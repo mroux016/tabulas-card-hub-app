@@ -1,0 +1,347 @@
+{
+  "version": "1.0",
+  "description": "Two-axis Color x Finish trading-card parallel taxonomy for zero-shot parallel inference.",
+  "default_color": "base_white",
+  "default_finish": "paper_base",
+  "matching_rules": {
+    "strategy": "longest_phrase_first",
+    "case_insensitive": true,
+    "word_boundaries": true,
+    "strip_serial_numbers": true
+  },
+  "base_names": [
+    "",
+    "base",
+    "base set",
+    "base card",
+    "base paper",
+    "paper base",
+    "paper",
+    "regular",
+    "standard",
+    "common"
+  ],
+  "colors": {
+    "base_white": {
+      "label": "Base / White",
+      "synonyms": [
+        "base white",
+        "white",
+        "ivory",
+        "pearl",
+        "snow",
+        "clear",
+        "acetate",
+        "base"
+      ]
+    },
+    "orange": {
+      "label": "Orange",
+      "synonyms": [
+        "burnt orange",
+        "neon orange",
+        "tangerine",
+        "orange",
+        "copper",
+        "bronze"
+      ]
+    },
+    "black": {
+      "label": "Black",
+      "synonyms": [
+        "midnight black",
+        "pitch black",
+        "matte black",
+        "black",
+        "obsidian",
+        "onyx",
+        "midnight",
+        "charcoal",
+        "stealth"
+      ]
+    },
+    "gold": {
+      "label": "Gold",
+      "synonyms": [
+        "yellow gold",
+        "rose gold",
+        "gold mirror",
+        "superfractor",
+        "champagne",
+        "golden",
+        "gold"
+      ]
+    },
+    "blue": {
+      "label": "Blue",
+      "synonyms": [
+        "father's day powder blue",
+        "fathers day powder blue",
+        "father's day blue",
+        "fathers day blue",
+        "powder blue",
+        "royal blue",
+        "navy blue",
+        "sky blue",
+        "light blue",
+        "dark blue",
+        "true blue",
+        "ice blue",
+        "sapphire",
+        "cobalt",
+        "indigo",
+        "blue"
+      ]
+    },
+    "red": {
+      "label": "Red",
+      "synonyms": [
+        "independence day",
+        "team color red",
+        "cherry red",
+        "dark red",
+        "crimson",
+        "scarlet",
+        "ruby",
+        "red"
+      ]
+    },
+    "green": {
+      "label": "Green",
+      "synonyms": [
+        "memorial day camo",
+        "forest green",
+        "kelly green",
+        "neon green",
+        "lime green",
+        "mint green",
+        "emerald",
+        "camo",
+        "green"
+      ]
+    },
+    "purple": {
+      "label": "Purple",
+      "synonyms": [
+        "royal purple",
+        "dark purple",
+        "amethyst",
+        "lavender",
+        "magenta",
+        "violet",
+        "purple",
+        "plum"
+      ]
+    },
+    "pink": {
+      "label": "Pink",
+      "synonyms": [
+        "mother's day hot pink",
+        "mothers day hot pink",
+        "mother's day pink",
+        "mothers day pink",
+        "bubblegum pink",
+        "hot pink",
+        "fuchsia",
+        "pink",
+        "rose"
+      ]
+    },
+    "yellow": {
+      "label": "Yellow",
+      "synonyms": [
+        "canary yellow",
+        "sunburst",
+        "canary",
+        "yellow",
+        "lemon"
+      ]
+    },
+    "aqua": {
+      "label": "Aqua",
+      "synonyms": [
+        "turquoise",
+        "seafoam",
+        "aqua",
+        "teal",
+        "cyan",
+        "mint"
+      ]
+    },
+    "silver": {
+      "label": "Silver",
+      "synonyms": [
+        "metallic silver",
+        "platinum",
+        "silver",
+        "pewter",
+        "steel",
+        "gray",
+        "grey"
+      ]
+    },
+    "sepia": {
+      "label": "Sepia",
+      "synonyms": [
+        "vintage stock",
+        "sepia",
+        "amber",
+        "brown",
+        "cream",
+        "wood",
+        "tan"
+      ]
+    }
+  },
+  "finishes": {
+    "paper_base": {
+      "label": "Paper / Base",
+      "synonyms": [
+        "paper base",
+        "base paper",
+        "base set",
+        "base card",
+        "standard",
+        "regular",
+        "paper",
+        "matte",
+        "base"
+      ]
+    },
+    "rainbow_foil": {
+      "label": "Rainbow Foil",
+      "synonyms": [
+        "rainbow foilboard",
+        "rainbow foil",
+        "prism foil",
+        "silver foil",
+        "gold foil",
+        "color foil",
+        "foil board",
+        "foilboard",
+        "rainbow",
+        "foil"
+      ]
+    },
+    "sandglitter": {
+      "label": "Sandglitter",
+      "synonyms": [
+        "sandglitter foil",
+        "sand glitter foil",
+        "sand-glitter foil",
+        "sand glitter",
+        "sand-glitter",
+        "sandglitter",
+        "stardust",
+        "glitter",
+        "sparkle",
+        "speckle"
+      ]
+    },
+    "refractor": {
+      "label": "Refractor",
+      "synonyms": [
+        "negative refractor",
+        "atomic refractor",
+        "chrome refractor",
+        "superfractor",
+        "refractor",
+        "x-fractor",
+        "xfractor",
+        "prizm",
+        "prism",
+        "hyper"
+      ]
+    },
+    "crackle": {
+      "label": "Crackle",
+      "synonyms": [
+        "crackle foilboard",
+        "crackle board",
+        "crackleboard",
+        "crackle foil",
+        "shattered ice",
+        "cracked ice",
+        "frozenfractor",
+        "ice foil",
+        "crackle",
+        "ice"
+      ]
+    },
+    "holofoil": {
+      "label": "Holofoil",
+      "synonyms": [
+        "holographic foil",
+        "snowflake foil",
+        "holiday foil",
+        "spring training",
+        "holographic",
+        "starfractor",
+        "holo foil",
+        "holo-foil",
+        "hologram",
+        "holofoil",
+        "holo"
+      ]
+    },
+    "shimmer": {
+      "label": "Shimmer",
+      "synonyms": [
+        "shimmer refractor",
+        "shimmer foil",
+        "mini-diamond",
+        "mini diamond",
+        "shimmer",
+        "satin"
+      ]
+    },
+    "wave": {
+      "label": "Wave",
+      "synonyms": [
+        "raywave refractor",
+        "wave refractor",
+        "ray-wave",
+        "ray wave",
+        "raywave",
+        "ripple",
+        "sonar",
+        "wave",
+        "lava"
+      ]
+    },
+    "mojo": {
+      "label": "Mojo",
+      "synonyms": [
+        "silver pack mojo",
+        "mojo refractor",
+        "geometric",
+        "mosaic",
+        "scope",
+        "disco",
+        "mojo"
+      ]
+    },
+    "pulsar": {
+      "label": "Pulsar",
+      "synonyms": [
+        "pulsar refractor",
+        "starburst",
+        "pulsar",
+        "cosmic",
+        "galaxy",
+        "nebula"
+      ]
+    },
+    "diamante": {
+      "label": "Diamante",
+      "synonyms": [
+        "diamante foil",
+        "diamond foil",
+        "diamante",
+        "diamond",
+        "crystal",
+        "gem"
+      ]
+    }
+  }
+}

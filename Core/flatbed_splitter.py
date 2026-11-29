@@ -1164,6 +1164,32 @@ def crop_oriented_box(page_img: Image.Image, box: dict[str, Any]) -> Image.Image
     return Image.fromarray(rotated[y1:y2, x1:x2])
 
 
+def crop_canonical_card_for_id(
+    page_img: Image.Image,
+    box: dict[str, Any],
+    out_size: tuple[int, int] = (560, 784),
+) -> np.ndarray:
+    """
+    In-memory canonical 5:7 perspective crop for Card ID v2 after oriented flatbed slicing.
+    Preserves `crop_oriented_box` on-disk output untouched and falls back cleanly if
+    `enable_hybrid_card_warp` is disabled or quad detection fails.
+    """
+    cropped_im = crop_oriented_box(page_img, box)
+    arr = np.ascontiguousarray(cropped_im.convert("RGB"), dtype=np.uint8)
+    if bool(RUNTIME_CONFIG.get("enable_hybrid_card_warp", True)):
+        try:
+            from Core.card_geometry import detect_card_quad_hybrid, warp_card_to_canonical
+
+            quad = detect_card_quad_hybrid(arr)
+            if quad.method in ("hybrid_4edge", "hybrid_3edge_snap", "obb_onnx"):
+                return warp_card_to_canonical(arr, quad, out_size=out_size)
+        except Exception:
+            pass
+    if out_size is not None:
+        return cv2.resize(arr, (int(out_size[0]), int(out_size[1])), interpolation=cv2.INTER_AREA)
+    return arr
+
+
 def _match_proposed_to_approved(
     proposed: list[dict],
     approved: list[dict],

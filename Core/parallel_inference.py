@@ -1,0 +1,1265 @@
+from __future__ import annotations
+
+"""
+Core/parallel_inference.py — Card ID v2 Zero-Shot Parallel Inference Engine.
+
+Provides:
+  - Externalized Color x Finish parallel taxonomy decomposition (`Core/parallel_taxonomy.json`)
+  - Structured patch embedding extraction (`PatchEmbeddingExtractor`) supporting:
+      1. Optional injected `backend_fn`
+      2. Frozen DINOv2 ONNX (`DmlExecutionProvider` -> `CPUExecutionProvider`, never assuming CUDA)
+      3. Fast deterministic offline lightweight patch extractor (<5 ms/card, zero downloads)
+  - Zero-shot parallel ranking (`ZeroShotParallelInferencer`) fusing:
+      1. `interior_sim` (player photo identity anchor)
+      2. `direct_sim` (when Player A has a direct reference for candidate P)
+      3. `style_delta_sim` (cross-player border patch delta `v_{A,Base} + mean_i(v_{i,P} - v_{i,Base})`)
+      4. `factorized_score` (conjunction-aware Color x Finish compositional match)
+      5. Optional `prototype_sim` via `LocalScannerPrototypeBank.score_subset(...)`
+"""
+
+import json
+import math
+import re
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Callable, Optional
+
+import cv2
+import numpy as np
+
+try:
+    from PIL import Image
+except Exception:  # pragma: no cover - Pillow is always installed in project env
+    Image = None  # type: ignore[assignment]
+
+__version__ = "2.0.0-phase0"
+
+DEFAULT_TAXONOMY_PATH = Path(__file__).resolve().parent / "parallel_taxonomy.json"
+
+_IMAGENET_MEAN = np.array([0.485, 0.456, 0.406], dtype=np.float32).reshape(1, 3, 1, 1)
+_IMAGENET_STD = np.array([0.229, 0.224, 0.225], dtype=np.float32).reshape(1, 3, 1, 1)
+
+_TAXONOMY_CACHE: dict[str, dict[str, Any]] = {}
+_SERIAL_RE = re.compile(r"(?:#\s*/\s*\d+|\b\d+\s*/\s*\d+\b|/\s*\d+\b)", re.IGNORECASE)
+_NON_WORD_SPACE_RE = re.compile(r"[^\w\s'-]+")
+_MULTI_SPACE_RE = re.compile(r"\s+")
+
+COLOR_DIM = 32
+FINISH_DIM = 32
+SPATIAL_DIM = 64
+EMBED_DIM = COLOR_DIM + FINISH_DIM + SPATIAL_DIM  # 128
+
+# Subspace weights for unit-norm border patch vectors (sqrt(0.62^2 + 0.62^2 + 0.48^2) ~= 1.0)
+_SUBSPACE_WEIGHTS = (0.62, 0.62, 0.48)
+_SUBSPACE_NORM = math.sqrt(sum(w * w for w in _SUBSPACE_WEIGHTS))
+
+
+# ==============================================================================
+# TAXONOMY LOADING & TWO-AXIS PARALLEL DECOMPOSITION
+# ==============================================================================
+@dataclass(frozen=True)
+class ParallelTaxonomyMatch:
+    raw_name: str
+    color: str
+    finish: str
+    is_base: bool
+
+
+def load_parallel_taxonomy(taxonomy_path: Optional[Path | str] = None) -> dict[str, Any]:
+    """Loads and caches the external Color x Finish parallel taxonomy JSON."""
+    path = Path(taxonomy_path) if taxonomy_path is not None else DEFAULT_TAXONOMY_PATH
+    cache_key = str(path.resolve())
+    cached = _TAXONOMY_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+    raw = json.loads(path.read_text(encoding="utf-8-sig"))
+    if not isinstance(raw, dict):
+        raise ValueError(f"Invalid parallel taxonomy JSON at {path}")
+    _TAXONOMY_CACHE[cache_key] = raw
+    return raw
+
+
+def _normalize_parallel_text(text: str, strip_serials: bool = True) -> str:
+    s = str(text or "").strip().lower()
+    if strip_serials:
+        s = _SERIAL_RE.sub(" ", s)
+    s = s.replace("_", " ")
+    s = _NON_WORD_SPACE_RE.sub(" ", s)
+    s = _MULTI_SPACE_RE.sub(" ", s).strip()
+    return s
+
+
+def _build_phrase_table(axis_map: dict[str, Any], default_key: str) -> tuple[list[tuple[str, str, re.Pattern[str]]], list[tuple[str, str, re.Pattern[str]]]]:
+    """
+    Returns `(non_default_rules, default_rules)` each sorted longest-phrase-first
+    so specific multi-word phrases (e.g. 'rainbow foil', 'sandglitter foil',
+    'rose gold') always win over shorter tokens ('foil', 'gold', 'base').
+    """
+    non_default: list[tuple[str, str, re.Pattern[str]]] = []
+    default_entries: list[tuple[str, str, re.Pattern[str]]] = []
+
+    for canonical, spec in axis_map.items():
+        if isinstance(spec, dict):
+            syns = list(spec.get("synonyms", []))
+        elif isinstance(spec, (list, tuple)):
+            syns = list(spec)
+        else:
+            syns = []
+        canon_phrase = canonical.replace("_", " ").strip().lower()
+        if canon_phrase and canon_phrase not in [str(x).strip().lower() for x in syns]:
+            syns.append(canon_phrase)
+
+        target_list = default_entries if canonical == default_key else non_default
+        for syn in syns:
+            phrase = _normalize_parallel_text(str(syn), strip_serials=False)
+            if not phrase:
+                continue
+            pattern = re.compile(rf"(?<!\w){re.escape(phrase)}(?!\w)", re.IGNORECASE)
+            target_list.append((phrase, canonical, pattern))
+
+    non_default.sort(key=lambda item: (-len(item[0]), item[1], item[0]))
+    default_entries.sort(key=lambda item: (-len(item[0]), item[1], item[0]))
+    return non_default, default_entries
+
+
+def _match_axis(
+    normalized_text: str,
+    axis_map: dict[str, Any],
+    default_key: str,
+) -> tuple[str, bool, bool]:
+    """
+    Matches `normalized_text` against an axis dictionary using longest-phrase-first rules.
+    Returns `(canonical_key, matched_non_default, matched_default_explicit)`.
+    """
+    if not normalized_text:
+        return default_key, False, False
+
+    non_default, default_entries = _build_phrase_table(axis_map, default_key)
+    for _phrase, canonical, pattern in non_default:
+        if pattern.search(normalized_text):
+            return canonical, True, False
+
+    for _phrase, canonical, pattern in default_entries:
+        if pattern.search(normalized_text):
+            return canonical, False, True
+
+    return default_key, False, False
+
+
+def decompose_parallel_name(
+    subset_name: str,
+    taxonomy: Optional[dict[str, Any]] = None,
+) -> ParallelTaxonomyMatch:
+    """
+    Decomposes a trading-card parallel/subset name into `(color, finish, is_base)`
+    using longest-phrase-first rules from `Core/parallel_taxonomy.json`.
+    """
+    tax = taxonomy if taxonomy is not None else load_parallel_taxonomy()
+    default_color = str(tax.get("default_color") or "base_white")
+    default_finish = str(tax.get("default_finish") or "paper_base")
+    rules = tax.get("matching_rules") or {}
+    strip_serials = bool(rules.get("strip_serial_numbers", True))
+
+    raw = str(subset_name or "")
+    cleaned = _normalize_parallel_text(raw, strip_serials=strip_serials)
+    base_names = {
+        _normalize_parallel_text(str(n), strip_serials=False)
+        for n in tax.get("base_names", ["", "base", "base set", "paper base"])
+    }
+
+    colors_map = tax.get("colors") or {}
+    finishes_map = tax.get("finishes") or {}
+
+    color_key, color_non_default, color_default_hit = _match_axis(cleaned, colors_map, default_color)
+    finish_key, finish_non_default, finish_default_hit = _match_axis(cleaned, finishes_map, default_finish)
+
+    # Check whether the card represents the base paper card vs a non-base parallel
+    if not cleaned or cleaned in base_names:
+        is_base = True
+        color_key = default_color
+        finish_key = default_finish
+    elif color_non_default or finish_non_default:
+        is_base = False
+    else:
+        # Only default axis phrases matched (or unrecognized text)
+        # Treat explicit base-paper phrases as base; unknown mystery names as non-base
+        is_base = bool(
+            (color_key == default_color and finish_key == default_finish)
+            and (
+                "base" in cleaned.split()
+                or "paper" in cleaned.split()
+                or (finish_default_hit and not color_default_hit)
+                or (finish_default_hit and color_default_hit)
+            )
+        )
+
+    return ParallelTaxonomyMatch(
+        raw_name=raw,
+        color=color_key,
+        finish=finish_key,
+        is_base=is_base,
+    )
+
+
+# ==============================================================================
+# IMAGE & LINEAR ALGEBRA UTILITIES
+# ==============================================================================
+def _ensure_rgb_uint8(img: Any) -> np.ndarray:
+    """Converts a PIL Image or ndarray into a contiguous `(H, W, 3)` RGB `uint8` array."""
+    if Image is not None and isinstance(img, Image.Image):
+        arr = np.asarray(img.convert("RGB"), dtype=np.uint8)
+    else:
+        arr = np.asarray(img)
+        if arr.ndim == 2:
+            arr = np.stack([arr, arr, arr], axis=-1)
+        elif arr.ndim == 3 and arr.shape[2] == 4:
+            arr = arr[:, :, :3]
+        elif arr.ndim != 3 or arr.shape[2] != 3:
+            raise ValueError(f"Expected RGB image (H, W, 3), got shape {arr.shape}")
+        if arr.dtype != np.uint8:
+            arr_f = arr.astype(np.float32)
+            if arr_f.size > 0 and float(arr_f.max()) <= 1.0:
+                arr_f = arr_f * 255.0
+            arr = np.clip(np.round(arr_f), 0, 255).astype(np.uint8)
+    return np.ascontiguousarray(arr, dtype=np.uint8)
+
+
+def _l2_normalize(vec: np.ndarray, eps: float = 1e-6) -> np.ndarray:
+    arr = np.asarray(vec, dtype=np.float32)
+    norm = float(np.linalg.norm(arr))
+    if norm < eps:
+        return np.zeros_like(arr, dtype=np.float32)
+    return (arr / norm).astype(np.float32)
+
+
+def _l2_normalize_rows(mat: np.ndarray, eps: float = 1e-6) -> np.ndarray:
+    arr = np.asarray(mat, dtype=np.float32)
+    norms = np.linalg.norm(arr, axis=-1, keepdims=True)
+    safe = np.where(norms < eps, 1.0, norms)
+    out = arr / safe
+    out = np.where(norms < eps, 0.0, out)
+    return out.astype(np.float32)
+
+
+def _cosine_sim_1d(a: np.ndarray, b: np.ndarray) -> float:
+    va = _l2_normalize(a)
+    vb = _l2_normalize(b)
+    if float(np.linalg.norm(va)) < 1e-6 or float(np.linalg.norm(vb)) < 1e-6:
+        return 0.0
+    return float(np.clip(np.dot(va, vb), -1.0, 1.0))
+
+
+def _patch_grid_cosine_sim(grid_a: np.ndarray, grid_b: np.ndarray) -> float:
+    """Mean per-patch cosine similarity across aligned border patch grids `(N, D)`."""
+    a = np.asarray(grid_a, dtype=np.float32)
+    b = np.asarray(grid_b, dtype=np.float32)
+    if a.shape != b.shape or a.ndim != 2 or a.shape[0] == 0:
+        return _cosine_sim_1d(a.reshape(-1), b.reshape(-1))
+    a_n = _l2_normalize_rows(a)
+    b_n = _l2_normalize_rows(b)
+    per_patch = np.sum(a_n * b_n, axis=1)
+    return float(np.clip(np.mean(per_patch), -1.0, 1.0))
+
+
+def _deterministic_projection_matrix(in_dim: int, out_dim: int, seed: int = 42071) -> np.ndarray:
+    """Builds a fixed deterministic semi-orthogonal projection matrix `(in_dim, out_dim)`."""
+    rng = np.random.default_rng(seed + in_dim * 31 + out_dim * 7)
+    mat = rng.standard_normal((in_dim, out_dim)).astype(np.float32)
+    q, _ = np.linalg.qr(mat, mode="reduced")
+    if q.shape == (in_dim, out_dim):
+        return q.astype(np.float32)
+    # Fallback when in_dim < out_dim
+    norms = np.maximum(1e-6, np.linalg.norm(mat, axis=0, keepdims=True))
+    return (mat / norms).astype(np.float32)
+
+
+# ==============================================================================
+# PATCH EMBEDDING EXTRACTOR (ONNX DINOv2 + FAST DETERMINISTIC OFFLINE FALLBACK)
+# ==============================================================================
+class PatchEmbeddingExtractor:
+    """
+    Extracts structured patch embeddings from a canonical card RGB image:
+      - `interior_vec`: `float32` `(D,)` L2-normalized player-identity vector
+      - `border_patch_grid`: `float32` `(N_border, D)` structured as
+            `[color_subspace | finish_texture_subspace | backbone_spatial_subspace]`
+      - `full_vec`: `float32` `(D,)` L2-normalized whole-card vector
+
+    Supports:
+      1. Custom injected `backend_fn(card_rgb)`
+      2. Frozen DINOv2 ONNX via `DmlExecutionProvider` -> `CPUExecutionProvider`
+         (never assuming CUDA)
+      3. Deterministic lightweight offline fallback (<5 ms/card, zero downloads)
+    """
+
+    def __init__(
+        self,
+        model_path: Optional[Path | str] = None,
+        backend_fn: Optional[Callable[[np.ndarray], tuple[np.ndarray, np.ndarray, np.ndarray]]] = None,
+        prefer_gpu: bool = True,
+        border_rings: int = 2,
+        grid_hw: tuple[int, int] = (21, 15),
+    ) -> None:
+        self.model_path: Optional[Path] = Path(model_path) if model_path is not None else None
+        self.backend_fn = backend_fn
+        self.prefer_gpu = bool(prefer_gpu)
+        self.grid_hw = (max(5, int(grid_hw[0])), max(5, int(grid_hw[1])))
+        max_rings = max(1, min(self.grid_hw[0], self.grid_hw[1]) // 2 - 1)
+        self.border_rings = max(1, min(int(border_rings), max_rings))
+
+        self.cell_px = 12
+        self.color_dim = COLOR_DIM
+        self.finish_dim = FINISH_DIM
+        self.spatial_dim = SPATIAL_DIM
+        self.embed_dim = EMBED_DIM
+        self.color_slice = slice(0, COLOR_DIM)
+        self.finish_slice = slice(COLOR_DIM, COLOR_DIM + FINISH_DIM)
+        self.spatial_slice = slice(COLOR_DIM + FINISH_DIM, EMBED_DIM)
+
+        # Precompute border / interior patch grid masks
+        gh, gw = self.grid_hw
+        rr, cc = np.meshgrid(np.arange(gh), np.arange(gw), indexing="ij")
+        br = self.border_rings
+        self._border_mask = (rr < br) | (rr >= gh - br) | (cc < br) | (cc >= gw - br)
+        self._interior_mask = ~self._border_mask
+        self.n_border_patches = int(np.sum(self._border_mask))
+        self.n_interior_patches = int(np.sum(self._interior_mask))
+
+        # Precompute normalized spatial coordinates for patches
+        self._r_norm = (rr.astype(np.float32) / max(1, gh - 1)) * 2.0 - 1.0
+        self._c_norm = (cc.astype(np.float32) / max(1, gw - 1)) * 2.0 - 1.0
+        self._dist_center = np.sqrt(self._r_norm ** 2 + self._c_norm ** 2) / math.sqrt(2.0)
+        edge_d = np.minimum(
+            np.minimum(rr, gh - 1 - rr) / max(1.0, gh / 2.0),
+            np.minimum(cc, gw - 1 - cc) / max(1.0, gw / 2.0),
+        )
+        self._edge_prox = (1.0 - edge_d).astype(np.float32)
+
+        # Runtime ONNX session state
+        self._session: Any = None
+        self._input_name: Optional[str] = None
+        self._input_size_hw: tuple[int, int] = (224, 224)
+        self._proj_cache: dict[tuple[int, int], np.ndarray] = {}
+        self.backend_mode: str = "offline_fallback"
+        self.provider: str = "offline_cpu"
+        self.load_error: Optional[str] = None
+
+        if self.backend_fn is not None:
+            self.backend_mode = "custom_fn"
+            self.provider = "custom_fn"
+        elif self.model_path is not None:
+            self._init_onnx_session(self.model_path)
+
+    def _init_onnx_session(self, model_path: Path) -> None:
+        """
+        Loads an ONNX model preferring `DmlExecutionProvider` -> `CPUExecutionProvider`.
+        Never assumes CUDA is installed; falls back cleanly to offline mode on any error.
+        """
+        if not model_path.is_file():
+            self.backend_mode = "offline_fallback"
+            self.provider = "offline_cpu"
+            self.load_error = f"ONNX weights not found: {model_path}"
+            return
+
+        try:
+            import onnxruntime as ort
+        except Exception as exc:
+            self.backend_mode = "offline_fallback"
+            self.provider = "offline_cpu"
+            self.load_error = f"onnxruntime unavailable: {exc}"
+            return
+
+        avail = list(ort.get_available_providers() or [])
+        session = None
+        active_provider = "CPUExecutionProvider"
+
+        # Prefer DmlExecutionProvider -> CPUExecutionProvider (never assume CUDA)
+        if self.prefer_gpu and "DmlExecutionProvider" in avail:
+            try:
+                opts = ort.SessionOptions()
+                opts.enable_mem_pattern = False
+                opts.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
+                session = ort.InferenceSession(
+                    str(model_path),
+                    sess_options=opts,
+                    providers=["DmlExecutionProvider", "CPUExecutionProvider"],
+                )
+                used = session.get_providers() or []
+                active_provider = used[0] if used else "DmlExecutionProvider"
+            except Exception:
+                session = None
+
+        if session is None:
+            try:
+                session = ort.InferenceSession(
+                    str(model_path),
+                    providers=["CPUExecutionProvider"],
+                )
+                active_provider = "CPUExecutionProvider"
+            except Exception as exc:
+                self.backend_mode = "offline_fallback"
+                self.provider = "offline_cpu"
+                self.load_error = f"ONNX session init failed: {exc}"
+                return
+
+        try:
+            inp = session.get_inputs()[0]
+            self._input_name = inp.name
+            shape = inp.shape
+            if isinstance(shape, (list, tuple)) and len(shape) == 4:
+                h_dim, w_dim = shape[2], shape[3]
+                if isinstance(h_dim, int) and isinstance(w_dim, int) and h_dim >= 32 and w_dim >= 32:
+                    self._input_size_hw = (h_dim, w_dim)
+            self._session = session
+            self.backend_mode = "onnx"
+            self.provider = active_provider
+            self.load_error = None
+        except Exception as exc:
+            self._session = None
+            self.backend_mode = "offline_fallback"
+            self.provider = "offline_cpu"
+            self.load_error = f"ONNX input introspection failed: {exc}"
+
+    def _to_cells(self, arr_2d: np.ndarray) -> np.ndarray:
+        """Reshapes `(grid_h*cell_px, grid_w*cell_px)` into `(grid_h, grid_w, cell_px*cell_px)`."""
+        gh, gw = self.grid_hw
+        cp = self.cell_px
+        return (
+            arr_2d.reshape(gh, cp, gw, cp)
+            .transpose(0, 2, 1, 3)
+            .reshape(gh, gw, cp * cp)
+        )
+
+    def _to_quads(self, arr_2d: np.ndarray) -> np.ndarray:
+        """Reshapes `(grid_h*cell_px, grid_w*cell_px)` into `(grid_h, grid_w, 4, (cell_px/2)^2)`."""
+        gh, gw = self.grid_hw
+        cp = self.cell_px
+        half = cp // 2
+        return (
+            arr_2d.reshape(gh, 2, half, gw, 2, half)
+            .transpose(0, 3, 1, 4, 2, 5)
+            .reshape(gh, gw, 4, half * half)
+        )
+
+    def _extract_offline_grids(self, rgb: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        """
+        Computes vectorized `(color_grid, finish_grid, spatial_grid, interior_vec)`
+        with zero Python pixel/patch loops (~1.5-3 ms per card).
+        """
+        gh, gw = self.grid_hw
+        cp = self.cell_px
+        work_h, work_w = gh * cp, gw * cp
+
+        interp = cv2.INTER_AREA if (rgb.shape[0] > work_h or rgb.shape[1] > work_w) else cv2.INTER_LINEAR
+        work_rgb = cv2.resize(rgb, (work_w, work_h), interpolation=interp)
+
+        # ------------------------------------------------------------------
+        # 1. COLOR SUBSPACE (32-d) — smoothed lightly to ignore micro-sparkles
+        # ------------------------------------------------------------------
+        smooth_rgb = cv2.GaussianBlur(work_rgb, (5, 5), 1.2)
+        lab_s = cv2.cvtColor(smooth_rgb, cv2.COLOR_RGB2LAB).astype(np.float32)
+        hsv_s = cv2.cvtColor(smooth_rgb, cv2.COLOR_RGB2HSV).astype(np.float32)
+        rgb_s_f = smooth_rgb.astype(np.float32) * (1.0 / 255.0)
+
+        l_c = (lab_s[:, :, 0] / 255.0 - 0.5) * 2.0
+        a_c = (lab_s[:, :, 1] - 128.0) / 128.0
+        b_c = (lab_s[:, :, 2] - 128.0) / 128.0
+        chroma_map = np.sqrt(a_c * a_c + b_c * b_c)
+
+        h_map = hsv_s[:, :, 0]  # [0, 179]
+        s_map = hsv_s[:, :, 1] / 255.0
+        v_map = hsv_s[:, :, 2] / 255.0
+
+        r_c = (rgb_s_f[:, :, 0] - 0.5) * 2.0
+        g_c = (rgb_s_f[:, :, 1] - 0.5) * 2.0
+        bl_c = (rgb_s_f[:, :, 2] - 0.5) * 2.0
+
+        l_cells = self._to_cells(l_c)
+        a_cells = self._to_cells(a_c)
+        b_cells = self._to_cells(b_c)
+        r_cells = self._to_cells(r_c)
+        g_cells = self._to_cells(g_c)
+        bl_cells = self._to_cells(bl_c)
+        h_cells = self._to_cells(h_map)
+        s_cells = self._to_cells(s_map)
+        v_cells = self._to_cells(v_map)
+        ch_cells = self._to_cells(chroma_map)
+
+        # Soft 12-bin hue histogram weighted by saturation
+        h_pos = (h_cells / 180.0) * 12.0
+        h_bin0 = np.floor(h_pos).astype(np.int32) % 12
+        h_bin1 = (h_bin0 + 1) % 12
+        h_frac = (h_pos - np.floor(h_pos)).astype(np.float32)
+        hue_hist = np.empty((gh, gw, 12), dtype=np.float32)
+        for k in range(12):
+            w_k = np.where(h_bin0 == k, 1.0 - h_frac, 0.0) + np.where(h_bin1 == k, h_frac, 0.0)
+            hue_hist[:, :, k] = np.mean(s_cells * w_k, axis=-1) * 3.0
+
+        # 3 achromatic luminance bins weighted by (1 - S)
+        achrom_w = np.clip(1.0 - s_cells, 0.0, 1.0)
+        achrom_dark = np.mean(achrom_w * np.clip(1.0 - 2.5 * v_cells, 0.0, 1.0), axis=-1) * 1.6
+        achrom_mid = np.mean(achrom_w * np.exp(-((v_cells - 0.52) / 0.22) ** 2), axis=-1) * 1.4
+        achrom_light = np.mean(achrom_w * np.clip((v_cells - 0.62) / 0.38, 0.0, 1.0), axis=-1) * 1.6
+
+        color_feats = np.empty((gh, gw, COLOR_DIM), dtype=np.float32)
+        color_feats[:, :, 0] = np.mean(l_cells, axis=-1)
+        color_feats[:, :, 1] = np.mean(a_cells, axis=-1) * 2.2
+        color_feats[:, :, 2] = np.mean(b_cells, axis=-1) * 2.2
+        color_feats[:, :, 3] = np.median(l_cells, axis=-1)
+        color_feats[:, :, 4] = np.median(a_cells, axis=-1) * 2.2
+        color_feats[:, :, 5] = np.median(b_cells, axis=-1) * 2.2
+        color_feats[:, :, 6] = np.mean(r_cells, axis=-1)
+        color_feats[:, :, 7] = np.mean(g_cells, axis=-1)
+        color_feats[:, :, 8] = np.mean(bl_cells, axis=-1)
+        color_feats[:, :, 9] = np.median(r_cells, axis=-1)
+        color_feats[:, :, 10] = np.median(g_cells, axis=-1)
+        color_feats[:, :, 11] = np.median(bl_cells, axis=-1)
+        color_feats[:, :, 12:24] = hue_hist
+        color_feats[:, :, 24] = achrom_dark
+        color_feats[:, :, 25] = achrom_mid
+        color_feats[:, :, 26] = achrom_light
+        color_feats[:, :, 27] = np.mean(s_cells, axis=-1) * 2.0 - 1.0
+        color_feats[:, :, 28] = np.mean(ch_cells, axis=-1) * 2.5 - 0.5
+        color_feats[:, :, 29] = np.mean(v_cells, axis=-1) * 2.0 - 1.0
+        color_feats[:, :, 30] = np.percentile(s_cells, 75, axis=-1) * 2.0 - 1.0
+        color_feats[:, :, 31] = np.percentile(ch_cells, 75, axis=-1) * 2.5 - 0.5
+
+        color_norm = _l2_normalize_rows(color_feats)
+
+        # ------------------------------------------------------------------
+        # 2. FINISH / MICRO-TEXTURE SUBSPACE (32-d) — color-invariant physics
+        # ------------------------------------------------------------------
+        lab_raw = cv2.cvtColor(work_rgb, cv2.COLOR_RGB2LAB).astype(np.float32)
+        gray = lab_raw[:, :, 0] / 255.0
+        a_raw = (lab_raw[:, :, 1] - 128.0) / 128.0
+        b_raw = (lab_raw[:, :, 2] - 128.0) / 128.0
+
+        # Multi-scale Difference-of-Gaussians (fine speckle vs mid crackle vs broad foil sheen)
+        g_fine = cv2.GaussianBlur(gray, (3, 3), 0.75)
+        g_mid = cv2.GaussianBlur(gray, (7, 7), 1.6)
+        g_broad = cv2.GaussianBlur(gray, (17, 17), 4.0)
+        hp1 = gray - g_fine
+        hp2 = g_fine - g_mid
+        hp3 = g_mid - g_broad
+
+        lap = np.abs(cv2.Laplacian(gray, cv2.CV_32F, ksize=3))
+        gx = cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3)
+        gy = cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3)
+        g_mag = np.sqrt(gx * gx + gy * gy)
+
+        # Pinpoint glitter / sparkle detectors via 3x3 morphological top-hat & black-hat
+        ell3 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+        tophat = cv2.morphologyEx(gray, cv2.MORPH_TOPHAT, ell3)
+        blackhat = cv2.morphologyEx(gray, cv2.MORPH_BLACKHAT, ell3)
+
+        # Chromatic gradient & low-frequency iridescent hue sweep (Rainbow Foil / Holofoil)
+        a_sm = cv2.GaussianBlur(a_raw, (9, 9), 2.5)
+        b_sm = cv2.GaussianBlur(b_raw, (9, 9), 2.5)
+        ca_gx = cv2.Sobel(a_raw, cv2.CV_32F, 1, 0, ksize=3)
+        ca_gy = cv2.Sobel(a_raw, cv2.CV_32F, 0, 1, ksize=3)
+        cb_gx = cv2.Sobel(b_raw, cv2.CV_32F, 1, 0, ksize=3)
+        cb_gy = cv2.Sobel(b_raw, cv2.CV_32F, 0, 1, ksize=3)
+        chroma_grad = np.sqrt(ca_gx * ca_gx + ca_gy * ca_gy + cb_gx * cb_gx + cb_gy * cb_gy)
+
+        cas_gx = cv2.Sobel(a_sm, cv2.CV_32F, 1, 0, ksize=3)
+        cas_gy = cv2.Sobel(a_sm, cv2.CV_32F, 0, 1, ksize=3)
+        cbs_gx = cv2.Sobel(b_sm, cv2.CV_32F, 1, 0, ksize=3)
+        cbs_gy = cv2.Sobel(b_sm, cv2.CV_32F, 0, 1, ksize=3)
+        chroma_lf_grad = np.sqrt(cas_gx * cas_gx + cas_gy * cas_gy + cbs_gx * cbs_gx + cbs_gy * cbs_gy)
+
+        hp1_c = self._to_cells(hp1)
+        hp2_c = self._to_cells(hp2)
+        hp3_c = self._to_cells(hp3)
+        lap_c = self._to_cells(lap)
+        gx_c = self._to_cells(gx)
+        gy_c = self._to_cells(gy)
+        gmag_c = self._to_cells(g_mag)
+        th_c = self._to_cells(tophat)
+        bh_c = self._to_cells(blackhat)
+        cg_c = self._to_cells(chroma_grad)
+        clfg_c = self._to_cells(chroma_lf_grad)
+        asm_c = self._to_cells(a_sm)
+        bsm_c = self._to_cells(b_sm)
+
+        e1 = np.sqrt(np.mean(hp1_c * hp1_c, axis=-1))
+        e2 = np.sqrt(np.mean(hp2_c * hp2_c, axis=-1))
+        e3 = np.sqrt(np.mean(hp3_c * hp3_c, axis=-1))
+        e_tot = np.sqrt(e1 * e1 + e2 * e2 + e3 * e3) + 1e-4
+
+        lap_m = np.mean(lap_c, axis=-1)
+        th_m = np.mean(th_c, axis=-1)
+        bh_m = np.mean(bh_c, axis=-1)
+        cg_m = np.mean(cg_c, axis=-1)
+        clfg_m = np.mean(clfg_c, axis=-1)
+        asm_std = np.std(asm_c, axis=-1)
+        bsm_std = np.std(bsm_c, axis=-1)
+
+        # Smoothness indicator (high ~1.0 for flat Paper Base, ~0.0 for textured foils/glitter)
+        texture_activity = 1.6 * e1 + 1.2 * e2 + 0.8 * e3 + 2.0 * clfg_m + 1.0 * (asm_std + bsm_std)
+        smooth_ind = np.exp(-26.0 * texture_activity)
+        tex_w = 1.0 - smooth_ind
+
+        # Structure tensor coherence (isotropic Sandglitter -> ~0, directional Foil/Wave -> high)
+        jxx = np.mean(gx_c * gx_c, axis=-1)
+        jyy = np.mean(gy_c * gy_c, axis=-1)
+        jxy = np.mean(gx_c * gy_c, axis=-1)
+        j_trace = jxx + jyy + 1e-5
+        coherence = np.sqrt(np.maximum(0.0, (jxx - jyy) ** 2 + 4.0 * jxy * jxy)) / j_trace
+
+        # 4-bin gradient orientation histogram
+        ang = np.arctan2(gy_c, gx_c) % np.pi  # [0, pi)
+        ori_bin = np.floor((ang / np.pi) * 4.0).astype(np.int32) % 4
+        gsum = np.sum(gmag_c, axis=-1) + 1e-5
+        ori_hist = np.empty((gh, gw, 4), dtype=np.float32)
+        for k in range(4):
+            ori_hist[:, :, k] = (np.sum(np.where(ori_bin == k, gmag_c, 0.0), axis=-1) / gsum) * tex_w
+
+        hp1_abs = np.abs(hp1_c)
+        hp1_p95 = np.percentile(hp1_abs, 95, axis=-1)
+        hp1_abs_m = np.mean(hp1_abs, axis=-1)
+        hp1_peak = np.clip((hp1_p95 / (hp1_abs_m + 0.004) - 1.5) / 3.5, 0.0, 1.0) * tex_w
+
+        irid_energy = clfg_m + 0.75 * (asm_std + bsm_std)
+        irid_ratio = (irid_energy / (e1 + irid_energy + 0.008)) * tex_w
+        speckle_ratio = (e1 / (e1 + irid_energy + 0.008)) * tex_w
+
+        # Signed physics contrast channels to orthogonalize Glitter vs Foil vs Smooth Paper
+        speckle_vs_irid = (speckle_ratio - irid_ratio) * 2.2
+        iso_vs_aniso = (1.0 - 2.0 * coherence) * tex_w * 1.8
+        fine_vs_broad = ((e1 - e3) / e_tot) * tex_w * 2.0
+        tex_vs_smooth = (tex_w - smooth_ind) * 1.8
+
+        finish_feats = np.empty((gh, gw, FINISH_DIM), dtype=np.float32)
+        # Multi-scale ratios
+        finish_feats[:, :, 0] = (e1 / e_tot) * tex_w * 1.8
+        finish_feats[:, :, 1] = (e2 / e_tot) * tex_w * 1.4
+        finish_feats[:, :, 2] = (e3 / e_tot) * tex_w * 1.6
+        # Log-compressed amplitudes
+        finish_feats[:, :, 3] = np.log1p(22.0 * e1)
+        finish_feats[:, :, 4] = np.log1p(18.0 * e2)
+        finish_feats[:, :, 5] = np.log1p(18.0 * e3)
+        finish_feats[:, :, 6] = np.log1p(14.0 * lap_m)
+        finish_feats[:, :, 7] = np.log1p(28.0 * th_m)
+        finish_feats[:, :, 8] = np.log1p(28.0 * bh_m)
+        # Sparkle / pinpoint glitter detectors
+        finish_feats[:, :, 9] = np.log1p(18.0 * np.percentile(th_c, 95, axis=-1))
+        finish_feats[:, :, 10] = np.log1p(18.0 * np.percentile(bh_c, 95, axis=-1))
+        finish_feats[:, :, 11] = np.mean(th_c > 0.032, axis=-1) * 2.5
+        finish_feats[:, :, 12] = np.mean(bh_c > 0.032, axis=-1) * 2.5
+        finish_feats[:, :, 13] = hp1_peak * 1.4
+        # Isotropic vs directional structure
+        finish_feats[:, :, 14] = coherence * tex_w * 1.6
+        finish_feats[:, :, 15] = (1.0 - coherence) * tex_w * 1.4
+        finish_feats[:, :, 16:20] = ori_hist
+        # Chromatic iridescence / foil sheen
+        finish_feats[:, :, 20] = np.log1p(20.0 * clfg_m) * 1.6
+        finish_feats[:, :, 21] = np.log1p(14.0 * cg_m)
+        finish_feats[:, :, 22] = np.log1p(18.0 * asm_std) * 1.5
+        finish_feats[:, :, 23] = np.log1p(18.0 * bsm_std) * 1.5
+        finish_feats[:, :, 24] = irid_ratio * 2.0
+        finish_feats[:, :, 25] = speckle_ratio * 2.0
+        # Signed contrast channels & smooth matte Paper Base regime
+        finish_feats[:, :, 26] = speckle_vs_irid
+        finish_feats[:, :, 27] = iso_vs_aniso
+        finish_feats[:, :, 28] = fine_vs_broad
+        finish_feats[:, :, 29] = tex_vs_smooth
+        finish_feats[:, :, 30] = smooth_ind * 2.2
+        finish_feats[:, :, 31] = (smooth_ind * smooth_ind) * 1.8
+
+        finish_norm = _l2_normalize_rows(finish_feats)
+
+        # ------------------------------------------------------------------
+        # 3. BACKBONE SPATIAL SUBSPACE (64-d) — 2x2 sub-block structure + stats
+        # ------------------------------------------------------------------
+        l_q = self._to_quads(l_c)
+        a_q = self._to_quads(a_c)
+        b_q = self._to_quads(b_c)
+        gx_q = self._to_quads(gx)
+        gy_q = self._to_quads(gy)
+        gm_q = self._to_quads(g_mag)
+
+        spatial_feats = np.empty((gh, gw, SPATIAL_DIM), dtype=np.float32)
+        idx = 0
+        for q_i in range(4):
+            spatial_feats[:, :, idx] = np.mean(l_q[:, :, q_i, :], axis=-1)
+            spatial_feats[:, :, idx + 1] = np.mean(a_q[:, :, q_i, :], axis=-1) * 1.8
+            spatial_feats[:, :, idx + 2] = np.mean(b_q[:, :, q_i, :], axis=-1) * 1.8
+            spatial_feats[:, :, idx + 3] = np.std(l_q[:, :, q_i, :], axis=-1) * 2.0
+            spatial_feats[:, :, idx + 4] = np.std(a_q[:, :, q_i, :], axis=-1) * 2.5
+            spatial_feats[:, :, idx + 5] = np.std(b_q[:, :, q_i, :], axis=-1) * 2.5
+            spatial_feats[:, :, idx + 6] = np.mean(gm_q[:, :, q_i, :], axis=-1) * 2.0
+            spatial_feats[:, :, idx + 7] = np.mean(gx_q[:, :, q_i, :], axis=-1) * 2.0
+            spatial_feats[:, :, idx + 8] = np.mean(gy_q[:, :, q_i, :], axis=-1) * 2.0
+            spatial_feats[:, :, idx + 9] = np.mean(np.abs(gx_q[:, :, q_i, :]), axis=-1) * 2.0
+            spatial_feats[:, :, idx + 10] = np.mean(np.abs(gy_q[:, :, q_i, :]), axis=-1) * 2.0
+            spatial_feats[:, :, idx + 11] = np.mean(np.abs(gx_q[:, :, q_i, :] + gy_q[:, :, q_i, :]), axis=-1) * 1.5
+            idx += 12  # 48 dims
+
+        spatial_feats[:, :, 48] = np.percentile(l_cells, 10, axis=-1)
+        spatial_feats[:, :, 49] = np.percentile(l_cells, 25, axis=-1)
+        spatial_feats[:, :, 50] = np.percentile(l_cells, 75, axis=-1)
+        spatial_feats[:, :, 51] = np.percentile(l_cells, 90, axis=-1)
+        spatial_feats[:, :, 52] = np.percentile(a_cells, 25, axis=-1) * 1.8
+        spatial_feats[:, :, 53] = np.percentile(a_cells, 75, axis=-1) * 1.8
+        spatial_feats[:, :, 54] = np.percentile(b_cells, 25, axis=-1) * 1.8
+        spatial_feats[:, :, 55] = np.percentile(b_cells, 75, axis=-1) * 1.8
+        spatial_feats[:, :, 56] = np.log1p(14.0 * lap_m)
+        spatial_feats[:, :, 57] = np.log1p(18.0 * e1)
+        spatial_feats[:, :, 58] = np.log1p(18.0 * e2)
+        spatial_feats[:, :, 59] = np.log1p(18.0 * e3)
+        spatial_feats[:, :, 60] = self._r_norm * 0.15
+        spatial_feats[:, :, 61] = self._c_norm * 0.15
+        spatial_feats[:, :, 62] = self._dist_center * 0.15
+        spatial_feats[:, :, 63] = self._edge_prox * 0.15
+
+        spatial_norm = _l2_normalize_rows(spatial_feats)
+
+        # ------------------------------------------------------------------
+        # 4. INTERIOR PLAYER-IDENTITY VECTOR (128-d = 4x2 spatial pyramid x 16)
+        # ------------------------------------------------------------------
+        br = self.border_rings
+        int_color = color_feats[br : gh - br, br : gw - br, :6]
+        int_spatial = spatial_feats[br : gh - br, br : gw - br, :10]
+        int_combined = np.concatenate([int_color, int_spatial], axis=-1)  # (Hi, Wi, 16)
+
+        row_splits = np.array_split(int_combined, 4, axis=0)
+        pyramid_chunks: list[np.ndarray] = []
+        for r_block in row_splits:
+            for c_block in np.array_split(r_block, 2, axis=1):
+                if c_block.size == 0:
+                    pyramid_chunks.append(np.zeros((16,), dtype=np.float32))
+                else:
+                    pyramid_chunks.append(np.mean(c_block, axis=(0, 1)).astype(np.float32))
+        interior_vec = _l2_normalize(np.concatenate(pyramid_chunks, axis=0))
+
+        return color_norm, finish_norm, spatial_norm, interior_vec
+
+    def _run_onnx_spatial_tokens(
+        self,
+        rgb: np.ndarray,
+    ) -> Optional[tuple[np.ndarray, np.ndarray, np.ndarray]]:
+        """
+        Runs the loaded DINOv2 ONNX session and returns
+        `(spatial_grid_norm (gh, gw, SPATIAL_DIM), onnx_interior_vec (EMBED_DIM,), onnx_cls_vec (EMBED_DIM,))`
+        or `None` on any runtime error (triggering clean offline fallback).
+        """
+        if self._session is None or not self._input_name:
+            return None
+        try:
+            in_h, in_w = self._input_size_hw
+            resized = cv2.resize(rgb, (in_w, in_h), interpolation=cv2.INTER_AREA)
+            arr = resized.astype(np.float32) * (1.0 / 255.0)
+            arr = np.transpose(arr, (2, 0, 1))[None, ...]
+            tensor = np.ascontiguousarray((arr - _IMAGENET_MEAN) / _IMAGENET_STD, dtype=np.float32)
+            outputs = self._session.run(None, {self._input_name: tensor})
+            raw = np.asarray(outputs[0], dtype=np.float32)
+        except Exception as exc:
+            # Automatically demote to offline fallback on any GPU/DirectML/ONNX runtime error
+            self._session = None
+            self.backend_mode = "offline_fallback"
+            self.provider = "offline_cpu"
+            self.load_error = f"ONNX runtime fallback: {exc}"
+            return None
+
+        gh, gw = self.grid_hw
+
+        def _get_proj(in_d: int, out_d: int) -> np.ndarray:
+            key = (in_d, out_d)
+            if key not in self._proj_cache:
+                self._proj_cache[key] = _deterministic_projection_matrix(in_d, out_d)
+            return self._proj_cache[key]
+
+        if raw.ndim == 3 and raw.shape[1] >= 2:
+            cls_tok = raw[0, 0, :]  # (C,)
+            patch_toks = raw[0, 1:, :]  # (N_tok, C)
+            n_tok, c_dim = patch_toks.shape
+            side = int(round(math.sqrt(n_tok)))
+            if side * side == n_tok and side >= 2:
+                tok_grid = patch_toks.reshape(side, side, c_dim)
+            else:
+                tok_grid = np.broadcast_to(patch_toks.mean(axis=0, keepdims=True), (4, 4, c_dim)).copy()
+            # Resize token grid to (gh, gw, c_dim) via channel-wise bilinear resize
+            proj_s = _get_proj(c_dim, SPATIAL_DIM)
+            tok_proj = tok_grid @ proj_s  # (side, side, SPATIAL_DIM)
+            resized_grid = cv2.resize(tok_proj, (gw, gh), interpolation=cv2.INTER_LINEAR)
+            spatial_grid_norm = _l2_normalize_rows(resized_grid)
+
+            proj_e = _get_proj(c_dim, EMBED_DIM)
+            cls_e = _l2_normalize(cls_tok @ proj_e)
+            int_tok_mean = (tok_grid @ proj_e)
+            int_grid_e = cv2.resize(int_tok_mean, (gw, gh), interpolation=cv2.INTER_LINEAR)
+            int_e = _l2_normalize(np.mean(int_grid_e[self._interior_mask], axis=0))
+            return spatial_grid_norm, int_e, cls_e
+
+        # 2D pooled backbone output `(1, C)`
+        vec = raw.reshape(-1)
+        c_dim = int(vec.shape[0])
+        proj_s = _get_proj(c_dim, SPATIAL_DIM)
+        proj_e = _get_proj(c_dim, EMBED_DIM)
+        sp_vec = _l2_normalize(vec @ proj_s)
+        spatial_grid_norm = np.broadcast_to(sp_vec[None, None, :], (gh, gw, SPATIAL_DIM)).copy()
+        full_e = _l2_normalize(vec @ proj_e)
+        return spatial_grid_norm, full_e, full_e
+
+    def extract(self, card_rgb: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """
+        Extracts `(interior_vec, border_patch_grid, full_vec)` from an RGB card image.
+          - `interior_vec`: `float32` `(D,)` L2-normalized
+          - `border_patch_grid`: `float32` `(N_border, D)` structured as
+                `[color_subspace | finish_texture_subspace | backbone_spatial_subspace]`
+          - `full_vec`: `float32` `(D,)` L2-normalized
+        """
+        rgb = _ensure_rgb_uint8(card_rgb)
+
+        if self.backend_fn is not None:
+            int_v, border_g, full_v = self.backend_fn(rgb)
+            return (
+                _l2_normalize(np.asarray(int_v, dtype=np.float32)),
+                np.asarray(border_g, dtype=np.float32),
+                _l2_normalize(np.asarray(full_v, dtype=np.float32)),
+            )
+
+        color_norm, finish_norm, spatial_norm, interior_vec = self._extract_offline_grids(rgb)
+
+        onnx_cls: Optional[np.ndarray] = None
+        if self._session is not None:
+            onnx_out = self._run_onnx_spatial_tokens(rgb)
+            if onnx_out is not None:
+                onnx_spatial, onnx_interior, onnx_cls = onnx_out
+                spatial_norm = _l2_normalize_rows(0.65 * onnx_spatial + 0.35 * spatial_norm)
+                interior_vec = _l2_normalize(0.55 * onnx_interior + 0.45 * interior_vec)
+
+        w_c, w_f, w_s = _SUBSPACE_WEIGHTS
+        scale = 1.0 / _SUBSPACE_NORM
+        border_color = color_norm[self._border_mask] * (w_c * scale)
+        border_finish = finish_norm[self._border_mask] * (w_f * scale)
+        border_spatial = spatial_norm[self._border_mask] * (w_s * scale)
+
+        border_patch_grid = np.ascontiguousarray(
+            np.concatenate([border_color, border_finish, border_spatial], axis=1),
+            dtype=np.float32,
+        )
+
+        pooled_border = self.pool_border_embedding(border_patch_grid)
+        if onnx_cls is not None:
+            full_vec = _l2_normalize(0.45 * onnx_cls + 0.30 * interior_vec + 0.25 * pooled_border)
+        else:
+            full_vec = _l2_normalize(0.50 * interior_vec + 0.50 * pooled_border)
+
+        return interior_vec, border_patch_grid, full_vec
+
+    def pool_border_embedding(self, border_patch_grid: np.ndarray) -> np.ndarray:
+        """Pools `(N_border, D)` border patch grid into a single L2-normalized `(D,)` vector."""
+        grid = np.asarray(border_patch_grid, dtype=np.float32)
+        if grid.ndim == 1:
+            return _l2_normalize(grid)
+        if grid.shape[0] == 0:
+            return np.zeros((grid.shape[1],), dtype=np.float32)
+        return _l2_normalize(np.mean(grid, axis=0))
+
+    def extract_color_finish_vectors(
+        self,
+        border_patch_grid: np.ndarray,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """
+        Extracts L2-normalized `(color_vec, finish_vec)` from a structured
+        `border_patch_grid` of shape `(N_border, D)`.
+        """
+        grid = np.asarray(border_patch_grid, dtype=np.float32)
+        if grid.ndim == 1:
+            grid = grid[None, :]
+        dim = int(grid.shape[1]) if grid.ndim == 2 else 0
+        if dim == self.embed_dim:
+            c_slice = self.color_slice
+            f_slice = self.finish_slice
+        else:
+            c_end = max(1, dim // 4)
+            f_end = max(c_end + 1, dim // 2) if dim >= 2 else c_end
+            c_slice = slice(0, c_end)
+            f_slice = slice(c_end, min(dim, f_end))
+
+        color_sub = grid[:, c_slice]
+        finish_sub = grid[:, f_slice]
+        color_vec = _l2_normalize(np.mean(color_sub, axis=0))
+        finish_vec = _l2_normalize(np.mean(finish_sub, axis=0))
+        return color_vec, finish_vec
+
+
+# ==============================================================================
+# ZERO-SHOT PARALLEL INFERENCER
+# ==============================================================================
+@dataclass
+class ParallelCandidateScore:
+    subset_name: str
+    total_score: float
+    interior_sim: float
+    direct_sim: Optional[float]
+    style_delta_sim: Optional[float]
+    factorized_score: Optional[float]
+    color_sim: Optional[float]
+    finish_sim: Optional[float]
+    prototype_sim: Optional[float]
+    taxonomy: ParallelTaxonomyMatch
+    breakdown: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass
+class _ExtractedRef:
+    subset_name: str
+    norm_key: str
+    taxonomy: ParallelTaxonomyMatch
+    interior_vec: np.ndarray
+    border_grid: np.ndarray
+    full_vec: np.ndarray
+    color_vec: np.ndarray
+    finish_vec: np.ndarray
+
+
+def _norm_subset_key(name: str) -> str:
+    return _normalize_parallel_text(name, strip_serials=False)
+
+
+class ZeroShotParallelInferencer:
+    """
+    Ranks candidate parallels for a scanned card even when Player A has ZERO
+    reference scans of the target parallel, by combining:
+      1. `interior_sim`: Player A photo identity match
+      2. `direct_sim`: Direct border patch match when Player A has candidate P
+      3. `style_delta_sim`: Cross-player border style delta
+            `Delta_P = mean_i(v_{i,P} - v_{i,Base})`, `v_hat_{A,P} = v_{A,Base} + Delta_P`
+      4. `factorized_score`: Conjunction-aware Color x Finish compositional match
+            `0.35 * mean(color_sim, finish_sim) + 0.65 * sqrt(max(0, color_sim) * max(0, finish_sim))`
+      5. `prototype_sim`: Optional `LocalScannerPrototypeBank.score_subset(...)`
+    """
+
+    # Fusion weights over parallel-specific evidence (renormalized over available signals)
+    SIGNAL_WEIGHTS: dict[str, float] = {
+        "direct_sim": 0.32,
+        "style_delta_sim": 0.32,
+        "factorized_score": 0.28,
+        "prototype_sim": 0.22,
+    }
+    INTERIOR_BLEND_WEIGHT: float = 0.10
+
+    def __init__(
+        self,
+        extractor: Optional[PatchEmbeddingExtractor] = None,
+        taxonomy_path: Optional[Path | str] = None,
+        prototype_bank: Optional[Any] = None,
+    ) -> None:
+        self.extractor = extractor if extractor is not None else PatchEmbeddingExtractor()
+        self.taxonomy = load_parallel_taxonomy(taxonomy_path)
+        self.prototype_bank = prototype_bank
+
+    def _extract_ref(self, subset_name: str, img: Any) -> _ExtractedRef:
+        int_v, border_g, full_v = self.extractor.extract(img)
+        color_v, finish_v = self.extractor.extract_color_finish_vectors(border_g)
+        tax = decompose_parallel_name(subset_name, taxonomy=self.taxonomy)
+        return _ExtractedRef(
+            subset_name=subset_name,
+            norm_key=_norm_subset_key(subset_name),
+            taxonomy=tax,
+            interior_vec=int_v,
+            border_grid=border_g,
+            full_vec=full_v,
+            color_vec=color_v,
+            finish_vec=finish_v,
+        )
+
+    @staticmethod
+    def _as_image_list(val: Any) -> list[Any]:
+        if val is None:
+            return []
+        if isinstance(val, (list, tuple)):
+            return [x for x in val if x is not None]
+        return [val]
+
+    def _find_base_border_grid(self, refs_by_key: dict[str, list[_ExtractedRef]]) -> Optional[np.ndarray]:
+        """Finds the Base reference border grid for a player (averaging if multiple Base scans)."""
+        # Prefer exact "base" key first
+        if "base" in refs_by_key and refs_by_key["base"]:
+            grids = [r.border_grid for r in refs_by_key["base"]]
+            return np.mean(grids, axis=0).astype(np.float32)
+        base_grids: list[np.ndarray] = []
+        for ref_list in refs_by_key.values():
+            for ref in ref_list:
+                if ref.taxonomy.is_base:
+                    base_grids.append(ref.border_grid)
+        if not base_grids:
+            return None
+        return np.mean(base_grids, axis=0).astype(np.float32)
+
+    def _query_prototype_bank(
+        self,
+        set_name: str,
+        subset_name: str,
+        border_embedding: np.ndarray,
+        card_rgb: np.ndarray,
+        scanner_source: Optional[str],
+    ) -> Optional[float]:
+        bank = self.prototype_bank
+        if bank is None or not hasattr(bank, "score_subset"):
+            return None
+        try:
+            score = bank.score_subset(
+                set_name=set_name,
+                subset_name=subset_name,
+                border_embedding=border_embedding,
+                card_rgb=card_rgb,
+                scanner_source=scanner_source,
+            )
+        except TypeError:
+            # Graceful fallback for lightweight duck-typed mocks with narrower kwargs
+            try:
+                score = bank.score_subset(set_name, subset_name, border_embedding)
+            except Exception:
+                return None
+        except Exception:
+            return None
+
+        if score is None:
+            return None
+        try:
+            val = float(score)
+        except Exception:
+            return None
+        if not math.isfinite(val):
+            return None
+        return float(np.clip(val, 0.0, 1.0))
+
+    def infer(
+        self,
+        query_rgb: np.ndarray,
+        candidate_parallels: list[str],
+        player_refs: dict[str, np.ndarray | list[np.ndarray]],
+        peer_refs: Optional[dict[str, dict[str, np.ndarray]]] = None,
+        set_name: str = "",
+        card_number: str = "",
+        scanner_source: Optional[str] = None,
+    ) -> list[ParallelCandidateScore]:
+        """
+        Scores and ranks all `candidate_parallels` descending by `total_score`
+        with full transparent score breakdowns.
+        """
+        if not candidate_parallels:
+            return []
+
+        q_rgb = _ensure_rgb_uint8(query_rgb)
+        q_interior, q_border, _q_full = self.extractor.extract(q_rgb)
+        q_color, q_finish = self.extractor.extract_color_finish_vectors(q_border)
+        q_border_pooled = self.extractor.pool_border_embedding(q_border)
+
+        # 1. Extract all Player A references
+        player_by_key: dict[str, list[_ExtractedRef]] = {}
+        all_player_refs: list[_ExtractedRef] = []
+        for sub_name, img_or_list in (player_refs or {}).items():
+            imgs = self._as_image_list(img_or_list)
+            if not imgs:
+                continue
+            nk = _norm_subset_key(sub_name)
+            extracted_list = [self._extract_ref(sub_name, im) for im in imgs]
+            player_by_key.setdefault(nk, []).extend(extracted_list)
+            all_player_refs.extend(extracted_list)
+
+        player_base_grid = self._find_base_border_grid(player_by_key)
+
+        # 2. Extract all Peer player references
+        peers_extracted: dict[str, dict[str, list[_ExtractedRef]]] = {}
+        all_peer_refs: list[_ExtractedRef] = []
+        for peer_id, p_map in (peer_refs or {}).items():
+            if not isinstance(p_map, dict):
+                continue
+            p_by_key: dict[str, list[_ExtractedRef]] = {}
+            for sub_name, img_or_list in p_map.items():
+                imgs = self._as_image_list(img_or_list)
+                if not imgs:
+                    continue
+                nk = _norm_subset_key(sub_name)
+                extracted_list = [self._extract_ref(sub_name, im) for im in imgs]
+                p_by_key.setdefault(nk, []).extend(extracted_list)
+                all_peer_refs.extend(extracted_list)
+            if p_by_key:
+                peers_extracted[str(peer_id)] = p_by_key
+
+        # 3. Build color & finish reference pools across Player A + all Peers
+        color_pools: dict[str, list[np.ndarray]] = {}
+        finish_pools: dict[str, list[np.ndarray]] = {}
+        for ref in all_player_refs + all_peer_refs:
+            color_pools.setdefault(ref.taxonomy.color, []).append(ref.color_vec)
+            finish_pools.setdefault(ref.taxonomy.finish, []).append(ref.finish_vec)
+
+        color_protos: dict[str, np.ndarray] = {
+            c_key: _l2_normalize(np.mean(vecs, axis=0))
+            for c_key, vecs in color_pools.items()
+            if vecs
+        }
+        finish_protos: dict[str, np.ndarray] = {
+            f_key: _l2_normalize(np.mean(vecs, axis=0))
+            for f_key, vecs in finish_pools.items()
+            if vecs
+        }
+
+        # Baseline Player A interior similarity across all available Player A refs
+        if all_player_refs:
+            player_best_interior = max(_cosine_sim_1d(q_interior, r.interior_vec) for r in all_player_refs)
+        else:
+            player_best_interior = 0.0
+
+        # Deduplicate candidates while preserving input order
+        seen_cands: set[str] = set()
+        unique_candidates: list[str] = []
+        for cand in candidate_parallels:
+            nk = _norm_subset_key(cand)
+            if nk not in seen_cands:
+                seen_cands.add(nk)
+                unique_candidates.append(cand)
+
+        results: list[ParallelCandidateScore] = []
+
+        for cand in unique_candidates:
+            cand_nk = _norm_subset_key(cand)
+            cand_tax = decompose_parallel_name(cand, taxonomy=self.taxonomy)
+
+            # (a) interior_sim against Player A
+            direct_refs = player_by_key.get(cand_nk, [])
+            if direct_refs:
+                interior_sim = max(_cosine_sim_1d(q_interior, r.interior_vec) for r in direct_refs)
+            else:
+                interior_sim = player_best_interior
+
+            # (b) direct_sim when Player A has candidate P
+            direct_sim: Optional[float] = None
+            if direct_refs:
+                direct_sim = max(_patch_grid_cosine_sim(q_border, r.border_grid) for r in direct_refs)
+
+            # (c) style_delta_sim: Delta_P = mean_i(v_{i,P} - v_{i,Base}), v_hat = v_{A,Base} + Delta_P
+            style_delta_sim: Optional[float] = None
+            style_delta_peer_count = 0
+            if not cand_tax.is_base and player_base_grid is not None and peers_extracted:
+                deltas: list[np.ndarray] = []
+                for p_by_key in peers_extracted.values():
+                    peer_p_refs = p_by_key.get(cand_nk)
+                    if not peer_p_refs:
+                        continue
+                    peer_base_grid = self._find_base_border_grid(p_by_key)
+                    if peer_base_grid is None:
+                        continue
+                    peer_p_grid = np.mean([r.border_grid for r in peer_p_refs], axis=0).astype(np.float32)
+                    if peer_p_grid.shape == peer_base_grid.shape == player_base_grid.shape:
+                        deltas.append(peer_p_grid - peer_base_grid)
+                if deltas:
+                    style_delta_peer_count = len(deltas)
+                    delta_p = np.mean(deltas, axis=0).astype(np.float32)
+                    synthesized_grid = player_base_grid + delta_p
+                    style_delta_sim = _patch_grid_cosine_sim(q_border, synthesized_grid)
+
+            # (d) color_sim, finish_sim, and conjunction-aware factorized_score
+            c_proto = color_protos.get(cand_tax.color)
+            f_proto = finish_protos.get(cand_tax.finish)
+            color_sim: Optional[float] = _cosine_sim_1d(q_color, c_proto) if c_proto is not None else None
+            finish_sim: Optional[float] = _cosine_sim_1d(q_finish, f_proto) if f_proto is not None else None
+
+            factorized_score: Optional[float] = None
+            if color_sim is not None and finish_sim is not None:
+                mean_cf = 0.5 * (color_sim + finish_sim)
+                geom_cf = math.sqrt(max(0.0, color_sim) * max(0.0, finish_sim))
+                factorized_score = float(0.35 * mean_cf + 0.65 * geom_cf)
+            elif color_sim is not None:
+                # Single-axis fallback discounted so partial matches cannot beat dual-axis matches
+                factorized_score = float(0.35 * 0.5 * color_sim)
+            elif finish_sim is not None:
+                factorized_score = float(0.35 * 0.5 * finish_sim)
+
+            # (e) Optional LocalScannerPrototypeBank integration
+            prototype_sim = self._query_prototype_bank(
+                set_name=set_name,
+                subset_name=cand,
+                border_embedding=q_border_pooled,
+                card_rgb=q_rgb,
+                scanner_source=scanner_source,
+            )
+
+            # (f) Weighted renormalized fusion over available parallel signals
+            #     (never penalizing unseen candidates for missing direct_sim)
+            active_signals: dict[str, float] = {}
+            if direct_sim is not None:
+                active_signals["direct_sim"] = direct_sim
+            if style_delta_sim is not None:
+                active_signals["style_delta_sim"] = style_delta_sim
+            if factorized_score is not None:
+                active_signals["factorized_score"] = factorized_score
+            if prototype_sim is not None:
+                active_signals["prototype_sim"] = prototype_sim
+
+            active_weights: dict[str, float] = {}
+            if active_signals:
+                w_sum = sum(self.SIGNAL_WEIGHTS[k] for k in active_signals)
+                parallel_score = 0.0
+                for k, val in active_signals.items():
+                    w_norm = self.SIGNAL_WEIGHTS[k] / w_sum
+                    active_weights[k] = round(w_norm, 4)
+                    parallel_score += w_norm * val
+            else:
+                parallel_score = 0.0
+
+            w_int = self.INTERIOR_BLEND_WEIGHT
+            total_score = float((1.0 - w_int) * parallel_score + w_int * interior_sim)
+
+            breakdown = {
+                "parallel_score": round(float(parallel_score), 6),
+                "interior_sim": round(float(interior_sim), 6),
+                "direct_sim": round(float(direct_sim), 6) if direct_sim is not None else None,
+                "style_delta_sim": round(float(style_delta_sim), 6) if style_delta_sim is not None else None,
+                "factorized_score": round(float(factorized_score), 6) if factorized_score is not None else None,
+                "color_sim": round(float(color_sim), 6) if color_sim is not None else None,
+                "finish_sim": round(float(finish_sim), 6) if finish_sim is not None else None,
+                "prototype_sim": round(float(prototype_sim), 6) if prototype_sim is not None else None,
+                "active_weights": active_weights,
+                "color_ref_count": len(color_pools.get(cand_tax.color, [])),
+                "finish_ref_count": len(finish_pools.get(cand_tax.finish, [])),
+                "style_delta_peer_count": style_delta_peer_count,
+                "has_player_direct_ref": bool(direct_refs),
+                "taxonomy": {
+                    "color": cand_tax.color,
+                    "finish": cand_tax.finish,
+                    "is_base": cand_tax.is_base,
+                },
+                "backend": self.extractor.backend_mode,
+                "provider": self.extractor.provider,
+                "set_name": set_name,
+                "card_number": card_number,
+                "scanner_source": scanner_source,
+            }
+
+            results.append(
+                ParallelCandidateScore(
+                    subset_name=cand,
+                    total_score=total_score,
+                    interior_sim=float(interior_sim),
+                    direct_sim=float(direct_sim) if direct_sim is not None else None,
+                    style_delta_sim=float(style_delta_sim) if style_delta_sim is not None else None,
+                    factorized_score=float(factorized_score) if factorized_score is not None else None,
+                    color_sim=float(color_sim) if color_sim is not None else None,
+                    finish_sim=float(finish_sim) if finish_sim is not None else None,
+                    prototype_sim=float(prototype_sim) if prototype_sim is not None else None,
+                    taxonomy=cand_tax,
+                    breakdown=breakdown,
+                )
+            )
+
+        results.sort(key=lambda r: r.total_score, reverse=True)
+        return results
+
+
+__all__ = [
+    "COLOR_DIM",
+    "DEFAULT_TAXONOMY_PATH",
+    "EMBED_DIM",
+    "FINISH_DIM",
+    "SPATIAL_DIM",
+    "ParallelCandidateScore",
+    "ParallelTaxonomyMatch",
+    "PatchEmbeddingExtractor",
+    "ZeroShotParallelInferencer",
+    "decompose_parallel_name",
+    "load_parallel_taxonomy",
+]

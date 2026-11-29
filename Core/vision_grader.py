@@ -3509,10 +3509,12 @@ _LEGACY_TMPL_FILENAME_RE = re.compile(
 def _crop_inner_card_for_id(
     img: Image.Image | np.ndarray,
     card_box: Optional[tuple[int, int, int, int]] = None,
+    canonical_size: Optional[tuple[int, int]] = None,
 ) -> np.ndarray:
     """
     Fast, purely in-memory physical-card cropper for visual matching and border-color analysis.
-    Strips dark scanner-mat / toploader margins around the card without ever modifying disk files.
+    Strips dark scanner-mat / toploader margins around the card using hybrid 4-corner/3-edge
+    perspective warp (when enabled) with bounding-box fallback, without ever modifying disk files.
     """
     if isinstance(img, Image.Image):
         arr = np.array(img.convert("RGB"))
@@ -3538,6 +3540,8 @@ def _crop_inner_card_for_id(
 
     h, w = arr.shape[:2]
     if h < 48 or w < 48:
+        if canonical_size is not None and arr.size > 0:
+            return cv2.resize(arr, (int(canonical_size[0]), int(canonical_size[1])), interpolation=cv2.INTER_AREA)
         return arr
 
     scale = min(1.0, 400.0 / float(max(w, h)))
@@ -3558,8 +3562,27 @@ def _crop_inner_card_for_id(
     bg_gray_med = float(np.median(gray[perim_mask]))
     bg_v_med = float(np.median(hsv[:, :, 2][perim_mask]))
 
+    # Perimeter is already bright/colored (no dark scanner mat to strip): never crop into inner artwork!
     if bg_v_med >= 78.0 and bg_gray_med >= 72.0:
+        if canonical_size is not None:
+            return cv2.resize(arr, (int(canonical_size[0]), int(canonical_size[1])), interpolation=cv2.INTER_AREA)
         return arr
+
+    if bool(RUNTIME_CONFIG.get("enable_hybrid_card_warp", True)):
+        try:
+            from Core.card_geometry import detect_card_quad_hybrid, warp_card_to_canonical
+
+            quad = detect_card_quad_hybrid(arr)
+            if quad.method in ("hybrid_4edge", "hybrid_3edge_snap", "obb_onnx"):
+                pts = quad.corners
+                qx = pts[:, 0]
+                qy = pts[:, 1]
+                q_area = abs(0.5 * float(np.sum(qx * np.roll(qy, -1) - np.roll(qx, -1) * qy)))
+                q_ratio = q_area / max(1.0, float(w * h))
+                if 0.25 <= q_ratio <= 0.985:
+                    return warp_card_to_canonical(arr, quad, out_size=canonical_size)
+        except Exception:
+            pass
 
     fg_thresh = max(45.0, bg_gray_med + 22.0)
     fg = ((gray.astype(np.float32) > fg_thresh) | (hsv[:, :, 1] > 40)).astype(np.uint8) * 255
@@ -4523,6 +4546,155 @@ def _search_set_visually(
     }
 
 
+def _load_canonical_rgb_for_zs(img_path: str, out_size: tuple[int, int] = (560, 784)) -> Optional[np.ndarray]:
+    """Load a card image from disk and resize in memory to canonical 5:7 RGB without mutating disk files."""
+    if not img_path or not Path(img_path).exists():
+        return None
+    try:
+        with Image.open(img_path) as im_ref:
+            arr = np.ascontiguousarray(im_ref.convert("RGB"), dtype=np.uint8)
+        if arr.size == 0:
+            return None
+        if (arr.shape[1], arr.shape[0]) != out_size:
+            arr = cv2.resize(arr, out_size, interpolation=cv2.INTER_AREA)
+        return arr
+    except Exception:
+        return None
+
+
+def _run_zeroshot_parallel_tournament(
+    scan_front_cal: np.ndarray,
+    set_name: str,
+    card_number: str,
+    candidates_to_check: list[str],
+    set_tmpls: dict,
+    exact_card_revs: list,
+    set_rev_pars: dict,
+    max_peers: int = 10,
+) -> dict[str, Any]:
+    """
+    Runs Card ID v2 `ZeroShotParallelInferencer` across `candidates_to_check` when at least
+    one candidate lacks direct Player A reference imagery, returning `{sub_canon: ParallelCandidateScore}`.
+    """
+    try:
+        from Core.parallel_inference import PatchEmbeddingExtractor, ZeroShotParallelInferencer
+    except Exception:
+        return {}
+
+    extractor = None
+    if is_neural_embeddings_enabled():
+        try:
+            from Core.config import NEURAL_MODELS_DIR
+            from Core.neural_vision import DINOV2_MODEL_FILENAME
+
+            dino_path = NEURAL_MODELS_DIR / DINOV2_MODEL_FILENAME
+            if dino_path.exists() and dino_path.is_file():
+                extractor = PatchEmbeddingExtractor(model_path=dino_path, prefer_gpu=True)
+        except Exception:
+            extractor = None
+
+    n_cnum = norm(card_number)
+    canon_size = (560, 784)
+    query_canon = cv2.resize(scan_front_cal, canon_size, interpolation=cv2.INTER_AREA)
+
+    player_refs_map: dict[str, list[np.ndarray]] = {}
+    exact_canons: set[str] = set()
+    for t_sub, t_bkt in (set_tmpls or {}).items():
+        if not isinstance(t_bkt, dict):
+            continue
+        c_list = (t_bkt.get("cards") or {}).get(n_cnum, [])
+        for c_rec in c_list[:1]:
+            fp = c_rec.get("front_path") or ""
+            arr_ref = _load_canonical_rgb_for_zs(fp, out_size=canon_size)
+            if arr_ref is not None:
+                player_refs_map.setdefault(t_sub, []).append(arr_ref)
+                exact_canons.add(canonical_subset_key(t_sub, set_name))
+
+    for r_item in exact_card_revs or []:
+        if len(r_item) >= 4 and r_item[3]:
+            r_sub = str(r_item[0] or "Base")
+            arr_ref = _load_canonical_rgb_for_zs(r_item[3], out_size=canon_size)
+            if arr_ref is not None:
+                player_refs_map.setdefault(r_sub, []).append(arr_ref)
+                exact_canons.add(canonical_subset_key(r_sub, set_name))
+
+    if not player_refs_map:
+        return {}
+
+    has_missing_direct = any(
+        canonical_subset_key(c, set_name) not in exact_canons for c in (candidates_to_check or [])
+    )
+    if not has_missing_direct:
+        return {}
+
+    # Gather paired Peer Players (B..F) with Base + parallel images for vector-space delta transfer
+    cand_canon_set = {canonical_subset_key(c, set_name): c for c in (candidates_to_check or [])}
+    peer_paths: dict[str, dict[str, str]] = {}
+    for t_sub, t_bkt in (set_tmpls or {}).items():
+        if not isinstance(t_bkt, dict):
+            continue
+        sub_canon = canonical_subset_key(t_sub, set_name)
+        if sub_canon != "BASE" and sub_canon not in cand_canon_set:
+            continue
+        sub_label = "Base" if sub_canon == "BASE" else cand_canon_set[sub_canon]
+        for k_cn, c_list in (t_bkt.get("cards") or {}).items():
+            if k_cn == n_cnum or k_cn == "_GENERIC" or not c_list:
+                continue
+            fp = c_list[0].get("front_path") or ""
+            if fp:
+                peer_paths.setdefault(str(k_cn), {})[sub_label] = fp
+
+    # Prioritize peers that have Base + at least one non-Base parallel
+    ranked_peers = sorted(
+        peer_paths.items(),
+        key=lambda kv: (
+            int("Base" in kv[1] and len(kv[1]) >= 2),
+            len(kv[1]),
+        ),
+        reverse=True,
+    )[:max_peers]
+
+    peer_refs_map: dict[str, dict[str, np.ndarray]] = {}
+    for p_id, sub_fp_map in ranked_peers:
+        loaded_sub_map: dict[str, np.ndarray] = {}
+        for sub_lbl, fp in sub_fp_map.items():
+            arr_p = _load_canonical_rgb_for_zs(fp, out_size=canon_size)
+            if arr_p is not None:
+                loaded_sub_map[sub_lbl] = arr_p
+        if loaded_sub_map:
+            peer_refs_map[f"peer_{p_id}"] = loaded_sub_map
+
+    # Supplement with unpaired reviewed_parallels if peer_refs_map is sparse
+    if len(peer_refs_map) < max_peers:
+        unpaired_idx = 0
+        for p_sub, p_list in (set_rev_pars or {}).items():
+            sub_canon = canonical_subset_key(p_sub, set_name)
+            if sub_canon not in cand_canon_set:
+                continue
+            sub_lbl = cand_canon_set[sub_canon]
+            for p_it in (p_list or [])[:2]:
+                fp_p = p_it.get("front_path", "") if isinstance(p_it, dict) else ""
+                arr_p = _load_canonical_rgb_for_zs(fp_p, out_size=canon_size)
+                if arr_p is not None:
+                    unpaired_idx += 1
+                    peer_refs_map[f"rev_{unpaired_idx}"] = {sub_lbl: arr_p}
+                    if len(peer_refs_map) >= max_peers:
+                        break
+            if len(peer_refs_map) >= max_peers:
+                break
+
+    inferencer = ZeroShotParallelInferencer(extractor=extractor)
+    ranked = inferencer.infer(
+        query_rgb=query_canon,
+        candidate_parallels=list(candidates_to_check),
+        player_refs=player_refs_map,
+        peer_refs=peer_refs_map,
+        set_name=set_name,
+        card_number=card_number,
+    )
+    return {canonical_subset_key(r.subset_name, set_name): r for r in ranked}
+
+
 def verify_and_correct_parallel_match(
     front_img: Image.Image,
     front_box: tuple[int, int, int, int],
@@ -4630,7 +4802,7 @@ def verify_and_correct_parallel_match(
     pr_map = print_run_map or {}
     walk_this_way_checked: Optional[tuple[bool, str]] = None
 
-    # Locate a Base reference image (if available) for border-ring color comparison
+    # Locate a Base reference image (if available) for border-ring color comparison & Lab calibration
     base_ref_rgb: Optional[np.ndarray] = None
     if has_base_valid:
         for t_sub_b, t_bkt_b in set_tmpls.items():
@@ -4657,6 +4829,33 @@ def verify_and_correct_parallel_match(
                             break
                         except Exception:
                             pass
+
+    # Interior-anchored CIELAB calibration (fixes scanner exposure/white balance without washing out borders)
+    scan_front_cal = scan_front_crop
+    if base_ref_rgb is not None and bool(RUNTIME_CONFIG.get("enable_lab_interior_calibration", True)):
+        try:
+            from Core.color_calibration import calibrate_scan_to_reference
+
+            base_ref_inner = _crop_inner_card_for_id(base_ref_rgb)
+            scan_front_cal = calibrate_scan_to_reference(scan_front_crop, base_ref_inner, interior_margin=0.15)
+        except Exception:
+            scan_front_cal = scan_front_crop
+
+    # Zero-shot parallel inference when at least one candidate lacks direct Player A reference imagery
+    zs_by_canon: dict[str, Any] = {}
+    if bool(RUNTIME_CONFIG.get("enable_zeroshot_parallel_inference", True)):
+        try:
+            zs_by_canon = _run_zeroshot_parallel_tournament(
+                scan_front_cal=scan_front_cal,
+                set_name=set_name,
+                card_number=card_number,
+                candidates_to_check=candidates_to_check,
+                set_tmpls=set_tmpls,
+                exact_card_revs=exact_card_revs,
+                set_rev_pars=set_rev_pars,
+            )
+        except Exception:
+            zs_by_canon = {}
 
     for sub_cand in candidates_to_check:
         sub_canon = canonical_subset_key(sub_cand, set_name)
@@ -4747,8 +4946,35 @@ def verify_and_correct_parallel_match(
                         if len(exemplar_front_paths) >= sample_limit:
                             break
 
+        zs_cand = zs_by_canon.get(sub_canon)
+        has_zs_evidence = (
+            zs_cand is not None
+            and not is_var
+            and not is_relic
+            and not is_gm
+            and not is_back_diff
+            and (
+                zs_cand.style_delta_sim is not None
+                or zs_cand.prototype_sim is not None
+                or (zs_cand.color_sim is not None and zs_cand.finish_sim is not None)
+            )
+        )
+
         if not exact_pairs and not exemplar_front_paths:
-            if sn_matches_cand:
+            if has_zs_evidence and not (sn_matches_cand and zs_cand.style_delta_sim is None and zs_cand.breakdown.get("color_ref_count", 0) == 0):
+                front_combined = float(zs_cand.total_score)
+                detail = (
+                    f"ZS:{zs_cand.total_score:.2f}"
+                    f"(C={zs_cand.color_sim if zs_cand.color_sim is not None else 0.0:.2f},"
+                    f"F={zs_cand.finish_sim if zs_cand.finish_sim is not None else 0.0:.2f})"
+                )
+                src_kind = "ZeroShotFactorized"
+                group_back_sim = None
+                best_exact_whole = None
+                best_exact_front = None
+                best_exact_back = None
+                best_fp, best_bp = "", ""
+            elif sn_matches_cand:
                 # Allow a serial-matched parallel into scoring even without reference imagery
                 prior_bonus_sn, sn_note_sn = _compute_rarity_and_sn_prior_adjustment(
                     subset_name=sub_cand,
@@ -4759,7 +4985,7 @@ def verify_and_correct_parallel_match(
                     is_ordinary_root=(sub_cand in ordinary_roots),
                     parallel_heavy_mode=parallel_heavy_mode,
                 )
-                bdr_sn = score_border_ring_parallel(scan_front_crop, subset_name=sub_cand, base_ref=base_ref_rgb)
+                bdr_sn = score_border_ring_parallel(scan_front_cal, subset_name=sub_cand, base_ref=base_ref_rgb)
                 raw_sn = 0.78
                 adj_sn = raw_sn + prior_bonus_sn + float(bdr_sn["score_delta"])
                 detail_sn = f"SN_Only(#/{det_sn_clean})"
@@ -4790,101 +5016,118 @@ def verify_and_correct_parallel_match(
                     "front_rel": "",
                     "back_rel": "",
                 })
-            continue
-
-        if q_par_desc is not None and is_neural_embeddings_enabled():
-            par_batch_paths = [fp_s for fp_s, _ in exact_pairs[:2] if fp_s] + [
-                ex_fp for ex_fp in exemplar_front_paths[:sample_limit] if ex_fp
-            ]
-            if par_batch_paths:
-                precompute_batch_image_descriptors(par_batch_paths, require_multiregion=True)
-
-        par_match_mode = "variation" if is_var else ("back_diff" if is_back_diff else "parallel")
-        best_exact_whole = None
-        best_exact_front = None
-        best_exact_back = None
-        best_exact_border = None
-        best_fp, best_bp = "", ""
-        for fp_s, bp_s in exact_pairs[:2]:
-            if not fp_s or not Path(fp_s).exists():
                 continue
-            try:
-                with Image.open(fp_s) as tf_im:
-                    tf_arr = np.array(tf_im.convert("RGB"))
-                f_sim_raw = _compute_single_side_whole_image_similarity(scan_front_crop, tf_arr)
-                # Blend DINOv2 multi-region similarity strongly for Image/Photo Variations (60%) & parallel checks (38%)
-                n_wt_par = 0.60 if is_var else (0.38 if not is_back_diff else 0.22)
-                f_sim, _ = _compute_hybrid_neural_sim(
-                    scan_front_crop,
-                    f_sim_raw,
-                    ref_path=fp_s,
-                    ref_crop_rgb=tf_arr,
-                    neural_weight=n_wt_par,
-                    scan_desc=q_par_desc,
-                    match_mode=par_match_mode,
-                )
-                b_sim = None
-                if scan_back_crop is not None and bp_s and Path(bp_s).exists():
-                    with Image.open(bp_s) as tb_im:
-                        tb_arr = np.array(tb_im.convert("RGB"))
-                    b_sim = _compute_single_side_whole_image_similarity(scan_back_crop, tb_arr)
-                whole_s = (fw_wt * f_sim + bw_wt * b_sim) if b_sim is not None else f_sim
-                ref_bsig = _get_lazy_border_foil_signature(fp_s)
-                b_foil_s = float(np.dot(q_border_sig, ref_bsig)) if ref_bsig is not None else whole_s
-                if best_exact_whole is None or whole_s > best_exact_whole:
-                    best_exact_whole = whole_s
-                    best_exact_front = f_sim
-                    best_exact_back = b_sim
-                    best_exact_border = b_foil_s
-                    best_fp, best_bp = fp_s, bp_s
-            except Exception:
-                continue
-
-        ex_scores = []
-        parallel_consistency = None
-        if q_par_desc is not None and exemplar_front_paths and is_neural_embeddings_enabled():
-            parallel_consistency = score_parallel_group_vectorized(
-                q_par_desc, exemplar_front_paths[:sample_limit], top_k=5
-            )
-        if parallel_consistency is None:
-            for ex_fp in exemplar_front_paths[:sample_limit]:
-                ex_sig = _get_lazy_border_foil_signature(ex_fp)
-                if ex_sig is not None:
-                    ex_scores.append(float(np.dot(q_border_sig, ex_sig)))
-            ex_scores.sort(reverse=True)
-            top_k_grp = ex_scores[: min(5, len(ex_scores))]
-            parallel_consistency = float(np.mean(top_k_grp)) if top_k_grp else None
-        ex_count_n = len(ex_scores) if ex_scores else len(exemplar_front_paths[:sample_limit])
-
-        # Compute group back similarity across ALL back-differentiated AND competing Mini/Base subsets!
-        group_back_sim = best_exact_back
-        need_group_back = is_back_diff or (has_ag_back_tournament and (is_mini_sub or is_base))
-        if need_group_back and group_back_sim is None and scan_back_crop is not None and exemplar_back_paths:
-            group_back_sim = _compute_subset_group_back_similarity(scan_back_crop, exemplar_back_paths, max_samples=8)
-
-        if not best_fp and exemplar_front_paths:
-            best_fp = exemplar_front_paths[0]
-        if not best_bp and exemplar_back_paths:
-            best_bp = exemplar_back_paths[0]
-
-        if best_exact_whole is not None:
-            if parallel_consistency is not None:
-                front_combined = 0.54 * best_exact_whole + 0.28 * float(best_exact_border or best_exact_whole) + 0.18 * parallel_consistency
-                detail = f"1v1:{best_exact_whole:.2f}|Foil:{best_exact_border:.2f}|Grp:{parallel_consistency:.2f}(n={ex_count_n})"
             else:
-                front_combined = 0.64 * best_exact_whole + 0.36 * float(best_exact_border or best_exact_whole)
-                detail = f"1v1:{best_exact_whole:.2f}|Foil:{best_exact_border:.2f}"
-            src_kind = "Exact1v1"
-        elif parallel_consistency is not None:
-            front_combined = parallel_consistency
-            detail = f"ParGrp:{parallel_consistency:.2f}(n={ex_count_n})"
-            src_kind = "ParallelGroup"
-        elif group_back_sim is not None:
-            front_combined = group_back_sim
-            detail = f"BackOnly:{group_back_sim:.2f}"
-            src_kind = "BackExemplars"
+                continue
+
+        if not exact_pairs and not exemplar_front_paths:
+            pass
         else:
-            continue
+            if q_par_desc is not None and is_neural_embeddings_enabled():
+                par_batch_paths = [fp_s for fp_s, _ in exact_pairs[:2] if fp_s] + [
+                    ex_fp for ex_fp in exemplar_front_paths[:sample_limit] if ex_fp
+                ]
+                if par_batch_paths:
+                    precompute_batch_image_descriptors(par_batch_paths, require_multiregion=True)
+
+            par_match_mode = "variation" if is_var else ("back_diff" if is_back_diff else "parallel")
+            best_exact_whole = None
+            best_exact_front = None
+            best_exact_back = None
+            best_exact_border = None
+            best_fp, best_bp = "", ""
+            for fp_s, bp_s in exact_pairs[:2]:
+                if not fp_s or not Path(fp_s).exists():
+                    continue
+                try:
+                    with Image.open(fp_s) as tf_im:
+                        tf_arr = np.array(tf_im.convert("RGB"))
+                    f_sim_raw = _compute_single_side_whole_image_similarity(scan_front_crop, tf_arr)
+                    # Blend DINOv2 multi-region similarity strongly for Image/Photo Variations (60%) & parallel checks (38%)
+                    n_wt_par = 0.60 if is_var else (0.38 if not is_back_diff else 0.22)
+                    f_sim, _ = _compute_hybrid_neural_sim(
+                        scan_front_crop,
+                        f_sim_raw,
+                        ref_path=fp_s,
+                        ref_crop_rgb=tf_arr,
+                        neural_weight=n_wt_par,
+                        scan_desc=q_par_desc,
+                        match_mode=par_match_mode,
+                    )
+                    b_sim = None
+                    if scan_back_crop is not None and bp_s and Path(bp_s).exists():
+                        with Image.open(bp_s) as tb_im:
+                            tb_arr = np.array(tb_im.convert("RGB"))
+                        b_sim = _compute_single_side_whole_image_similarity(scan_back_crop, tb_arr)
+                    whole_s = (fw_wt * f_sim + bw_wt * b_sim) if b_sim is not None else f_sim
+                    ref_bsig = _get_lazy_border_foil_signature(fp_s)
+                    b_foil_s = float(np.dot(q_border_sig, ref_bsig)) if ref_bsig is not None else whole_s
+                    if best_exact_whole is None or whole_s > best_exact_whole:
+                        best_exact_whole = whole_s
+                        best_exact_front = f_sim
+                        best_exact_back = b_sim
+                        best_exact_border = b_foil_s
+                        best_fp, best_bp = fp_s, bp_s
+                except Exception:
+                    continue
+
+            ex_scores = []
+            parallel_consistency = None
+            if q_par_desc is not None and exemplar_front_paths and is_neural_embeddings_enabled():
+                parallel_consistency = score_parallel_group_vectorized(
+                    q_par_desc, exemplar_front_paths[:sample_limit], top_k=5
+                )
+            if parallel_consistency is None:
+                for ex_fp in exemplar_front_paths[:sample_limit]:
+                    ex_sig = _get_lazy_border_foil_signature(ex_fp)
+                    if ex_sig is not None:
+                        ex_scores.append(float(np.dot(q_border_sig, ex_sig)))
+                ex_scores.sort(reverse=True)
+                top_k_grp = ex_scores[: min(5, len(ex_scores))]
+                parallel_consistency = float(np.mean(top_k_grp)) if top_k_grp else None
+            ex_count_n = len(ex_scores) if ex_scores else len(exemplar_front_paths[:sample_limit])
+
+            # Compute group back similarity across ALL back-differentiated AND competing Mini/Base subsets!
+            group_back_sim = best_exact_back
+            need_group_back = is_back_diff or (has_ag_back_tournament and (is_mini_sub or is_base))
+            if need_group_back and group_back_sim is None and scan_back_crop is not None and exemplar_back_paths:
+                group_back_sim = _compute_subset_group_back_similarity(scan_back_crop, exemplar_back_paths, max_samples=8)
+
+            if not best_fp and exemplar_front_paths:
+                best_fp = exemplar_front_paths[0]
+            if not best_bp and exemplar_back_paths:
+                best_bp = exemplar_back_paths[0]
+
+            if best_exact_whole is not None:
+                if parallel_consistency is not None:
+                    front_combined = 0.54 * best_exact_whole + 0.28 * float(best_exact_border or best_exact_whole) + 0.18 * parallel_consistency
+                    detail = f"1v1:{best_exact_whole:.2f}|Foil:{best_exact_border:.2f}|Grp:{parallel_consistency:.2f}(n={ex_count_n})"
+                else:
+                    front_combined = 0.64 * best_exact_whole + 0.36 * float(best_exact_border or best_exact_whole)
+                    detail = f"1v1:{best_exact_whole:.2f}|Foil:{best_exact_border:.2f}"
+                if zs_cand is not None and not is_base and not is_var and not is_relic and not is_gm and not is_back_diff:
+                    front_combined = 0.62 * front_combined + 0.38 * float(zs_cand.total_score)
+                    detail = f"{detail}|ZS:{zs_cand.total_score:.2f}"
+                src_kind = "Exact1v1"
+            elif parallel_consistency is not None:
+                if has_zs_evidence:
+                    front_combined = 0.72 * float(zs_cand.total_score) + 0.28 * parallel_consistency
+                    detail = f"ParGrp:{parallel_consistency:.2f}(n={ex_count_n})|ZS:{zs_cand.total_score:.2f}"
+                    src_kind = "ZeroShot+Group"
+                else:
+                    front_combined = parallel_consistency
+                    detail = f"ParGrp:{parallel_consistency:.2f}(n={ex_count_n})"
+                    src_kind = "ParallelGroup"
+            elif has_zs_evidence:
+                front_combined = float(zs_cand.total_score)
+                detail = f"ZS:{zs_cand.total_score:.2f}"
+                src_kind = "ZeroShotFactorized"
+            elif group_back_sim is not None:
+                front_combined = group_back_sim
+                detail = f"BackOnly:{group_back_sim:.2f}"
+                src_kind = "BackExemplars"
+            else:
+                continue
 
         # Integrate Back Visual Similarity directly into raw_score for A&G Back / Brooklyn / Mini Back tournaments!
         if has_ag_back_tournament and group_back_sim is not None and (is_back_diff or is_ord_mini or (card_geom["is_mini"] and is_mini_sub and not is_black_bdr and not is_gold_bdr)):
@@ -4966,7 +5209,7 @@ def verify_and_correct_parallel_match(
             except Exception:
                 cand_ref_rgb = None
         bdr_ring_res = score_border_ring_parallel(
-            scan_front_crop,
+            scan_front_cal,
             subset_name=sub_cand,
             base_ref=base_ref_rgb,
             candidate_ref=cand_ref_rgb,

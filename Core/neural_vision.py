@@ -78,6 +78,13 @@ RECOMMENDED_ONNX_MODELS = [
         "input_size": (512, 512),
         "embedding_dim": 0,
     },
+    {
+        "key": "yolo26n_card_obb",
+        "filename": "yolo26n_card_obb.onnx",
+        "role": "Card ID v2: YOLO26n-OBB 4-Corner Oriented Card Boundary Detector",
+        "input_size": (640, 640),
+        "embedding_dim": 0,
+    },
 ]
 
 NEURAL_CACHE_SCHEMA_V24 = "v24_dinov2_fp16"
@@ -1558,6 +1565,25 @@ class LocalDefectModelInterface:
                 else:
                     pos += 1
         return results
+
+
+def extract_dinov2_patch_tokens(crop_rgb: np.ndarray) -> Optional[np.ndarray]:
+    """
+    Extracts normalized spatial patch tokens `(N_patches, D)` (e.g. `(256, 384)`) from
+    the singleton DINOv2 ONNX engine when installed & enabled, or returns `None` cleanly.
+    """
+    if crop_rgb is None or crop_rgb.size == 0 or not is_neural_embeddings_enabled():
+        return None
+    try:
+        eng = get_neural_embedding_engine(load_now=True)
+        if eng is None or not eng.is_ready:
+            return None
+        desc = eng.extract_descriptor(crop_rgb, include_color_foil=False, include_patch_tokens=True)
+        if isinstance(desc, dict):
+            return desc.get("patch_tokens")
+        return None
+    except Exception:
+        return None
 
 
 def get_local_defect_model(load_now: bool = False, claim_slot: bool = True) -> LocalDefectModelInterface:
