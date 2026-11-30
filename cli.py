@@ -103,6 +103,10 @@ from Core.scraper_engine import (
     set_stop_check_callback,
     sync_set_library_download_status,
 )
+from Core.batch_processor import (
+    discover_incoming_scan_batches,
+    process_scan_batch,
+)
 from Core.vision_grader import (
     fix_card_rotations_and_regrade,
     index_set_templates_and_reviewed_cards,
@@ -1550,25 +1554,38 @@ def run_background_job_from_file(payload_path: Path):
         if job_type in ("system_startup", "system_maintenance"):
             run_startup_maintenance(lane=target_lane)
         elif job_type == "scan_ingest":
-            _worker_log_cb(f"🔍 Batch Scan Processor worker initialized (PID {my_pid}). Discovering incoming PDF batches...")
+            _worker_log_cb(f"🔍 Batch Scan Processor worker initialized (PID {my_pid}). Discovering incoming scan batches...")
             if "enable_cardsight_fallback" in payload:
                 RUNTIME_CONFIG["enable_cardsight_fallback"] = bool(payload.get("enable_cardsight_fallback", True))
             target_batch_names = set(payload.get("batch_names") or [])
-            discovered = find_unarchived_scan_batches()
-            batches_to_run = [(b_n, b_d, b_p) for b_n, b_d, b_p in discovered if not target_batch_names or b_n in target_batch_names]
+            discovered = discover_incoming_scan_batches()
+            batches_to_run = [b for b in discovered if not target_batch_names or b.batch_name in target_batch_names]
 
             if not batches_to_run:
-                _worker_log_cb("⚠️ No matching PDF scan batches found in Incoming_Scans. Nothing to ingest.")
+                _worker_log_cb("⚠️ No matching scan batches found in Incoming_Scans. Nothing to ingest.")
             else:
                 from Core.config import BATCHES_DIR
-                # Pre-check existing batch manifests so completed batches are skipped and ETA reflects true remaining PDFs
+                # Pre-check existing batch manifests so completed batches are skipped and ETA reflects true remaining card units
                 active_batches_to_run = []
-                total_remaining_pdfs = 0
-                for b_n, b_d, b_p in batches_to_run:
+                total_remaining_units = 0
+                for batch_obj in batches_to_run:
+                    b_n = batch_obj.batch_name
+                    if batch_obj.orphan_files:
+                        orphan_preview = ", ".join(
+                            f"{o.path.name} ({o.reason})" for o in batch_obj.orphan_files[:8]
+                        )
+                        extra = f" (+{len(batch_obj.orphan_files) - 8} more)" if len(batch_obj.orphan_files) > 8 else ""
+                        _worker_log_cb(
+                            f"⚠️ [{b_n}] {len(batch_obj.orphan_files)} orphan scan file(s) skipped (zero-shift protected): {orphan_preview}{extra}"
+                        )
+                    if batch_obj.total_card_units == 0:
+                        _worker_log_cb(f"⏭️ [SKIP EMPTY BATCH] '{b_n}': 0 paired card units found (orphans only) — skipping!")
+                        continue
+
                     b_out_dir = BATCHES_DIR / sanitize_filename_part(b_n)
                     b_man = b_out_dir / "Batch_Inventory_Manifest.csv"
                     b_cp = b_out_dir / ".processed_pdfs.json"
-                    rem_est = len(b_p)
+                    rem_est = batch_obj.total_card_units
                     if b_man.exists():
                         try:
                             b_df_chk = pd.read_csv(b_man, dtype=str, keep_default_na=False)
@@ -1576,122 +1593,142 @@ def run_background_job_from_file(payload_path: Path):
                             if b_cp.exists():
                                 cp_m = json.loads(b_cp.read_text(encoding="utf-8-sig"))
                                 if isinstance(cp_m, dict):
-                                    rem_est = sum(1 for p in b_p if p.name.lower() not in {str(k).lower() for k in cp_m.keys()})
+                                    done_keys = {str(k).lower() for k in cp_m.keys()}
+                                    rem_est = sum(
+                                        1
+                                        for unit in batch_obj.card_units
+                                        if unit.source_key.lower() not in done_keys
+                                        and unit.front_path.name.lower() not in done_keys
+                                    )
                                 else:
-                                    rem_est = max(0, len(b_p) - done_rows)
+                                    rem_est = max(0, batch_obj.total_card_units - done_rows)
                             else:
-                                rem_est = max(0, len(b_p) - done_rows)
+                                rem_est = max(0, batch_obj.total_card_units - done_rows)
                         except Exception:
-                            rem_est = len(b_p)
+                            rem_est = batch_obj.total_card_units
                     if rem_est == 0 and b_man.exists():
                         _worker_log_cb(
-                            f"⏭️ [SKIP COMPLETE BATCH] '{b_n}': All {len(b_p):,} PDF(s) already in Batch_Inventory_Manifest.csv — skipping!"
+                            f"⏭️ [SKIP COMPLETE BATCH] '{b_n}': All {batch_obj.total_card_units:,} card unit(s) already in Batch_Inventory_Manifest.csv — skipping!"
                         )
                     else:
-                        active_batches_to_run.append((b_n, b_d, b_p, rem_est))
-                        total_remaining_pdfs += rem_est
+                        active_batches_to_run.append((batch_obj, rem_est))
+                        total_remaining_units += rem_est
 
-                batches_to_run = [(x[0], x[1], x[2]) for x in active_batches_to_run]
-                total_pdfs_all = max(1, total_remaining_pdfs)
-                locked_set_arg = str(payload.get("locked_set") or "").strip()
-                locked_sub_arg = str(payload.get("locked_subset") or "").strip()
-                _worker_log_cb(
-                    f"📂 Active batch(es) to ingest/resume: {len(batches_to_run)} ({total_remaining_pdfs:,} remaining PDFs) | "
-                    f"Locked Set: {locked_set_arg or 'Auto'} | Locked Subset: {locked_sub_arg or 'Auto'}"
-                )
+                active_batches = [x[0] for x in active_batches_to_run]
+                if not active_batches:
+                    _worker_log_cb("✅ All matching incoming batches are already completed or have no paired cards to ingest.")
+                else:
+                    total_units_all = max(1, total_remaining_units)
+                    locked_set_arg = str(payload.get("locked_set") or "").strip()
+                    locked_sub_arg = str(payload.get("locked_subset") or "").strip()
+                    _worker_log_cb(
+                        f"📂 Active batch(es) to ingest/resume: {len(active_batches)} ({total_remaining_units:,} remaining card units) | "
+                        f"Locked Set: {locked_set_arg or 'Auto'} | Locked Subset: {locked_sub_arg or 'Auto'}"
+                    )
 
-                # Fast-load individual Set Checklist CSV when a Set is pre-selected (<0.2s vs full Master Checklist!)
-                chk_target_path = CHECKLIST_PATH
-                if locked_set_arg:
-                    cand_set_csv = SET_CHECKLISTS_DIR / f"{sanitize_filename_part(locked_set_arg)}.csv"
-                    if cand_set_csv.exists():
-                        chk_target_path = cand_set_csv
-                _worker_log_cb(f"📚 Loading checklist from {chk_target_path.name}...")
-                t_chk = time.time()
-                root_df, parallels_map, ordinary_roots, print_run_map = load_master_checklist(chk_target_path)
-                _worker_log_cb(f"  ✅ Checklist ready ({len(root_df):,} unique card roots in {time.time() - t_chk:.2f}s).")
+                    # Fast-load individual Set Checklist CSV when a Set is pre-selected (<0.2s vs full Master Checklist!)
+                    chk_target_path = CHECKLIST_PATH
+                    if locked_set_arg:
+                        cand_set_csv = SET_CHECKLISTS_DIR / f"{sanitize_filename_part(locked_set_arg)}.csv"
+                        if cand_set_csv.exists():
+                            chk_target_path = cand_set_csv
+                    _worker_log_cb(f"📚 Loading checklist from {chk_target_path.name}...")
+                    t_chk = time.time()
+                    root_df, parallels_map, ordinary_roots, print_run_map = load_master_checklist(chk_target_path)
+                    _worker_log_cb(f"  ✅ Checklist ready ({len(root_df):,} unique card roots in {time.time() - t_chk:.2f}s).")
 
-                _worker_log_cb("🗂️ Fast-indexing Reference Library & Collection image paths (lazy on-demand vectors)...")
-                template_catalog, reviewed_by_card, reviewed_parallels = index_set_templates_and_reviewed_cards(
-                    REFERENCE_TEMPLATES_DIR,
-                    REVIEWED_CARDS_DIR,
-                    locked_set=locked_set_arg or None,
-                    lazy_vectors=True,
-                    log_cb=_worker_log_cb,
-                )
-
-                total_b = len(batches_to_run)
-                cards_done_all = 0
-                state_tracker["total"] = max(1, total_pdfs_all)
-
-                for b_idx, (b_name, b_dir, b_pdfs) in enumerate(batches_to_run, 1):
-                    batch_t0 = time.time()
-                    _worker_log_cb(f"🚀 Batch {b_idx}/{total_b}: '{b_name}' ({len(b_pdfs):,} PDFs) — Starting OCR & Pre-Grading...")
-
-                    def _on_scan_card(c_i: int, t_i: int, rec: dict, _bn=b_name, _bi=b_idx, _bt0=batch_t0):
-                        nonlocal cards_done_all
-                        cards_done_all += 1
-                        tot_all_dyn = max(total_pdfs_all, cards_done_all)
-                        rev_badge = " | 🚩 Review" if str(rec.get("Needs_Review", "")).lower() == "true" else ""
-                        vis_pct_str = _fmt_vis_pct(rec)
-                        card_line = (
-                            f"[{c_i}/{t_i}] SKU {rec.get('SKU','')} — {rec.get('Set','')} {rec.get('Card_Number','')} "
-                            f"{rec.get('Player','')} [{rec.get('Subset_Parallel','Base')}] | "
-                            f"PSA {rec.get('Est_PSA','')} / BGS {rec.get('Est_BGS','')} | OCR {rec.get('OCR_Confidence','0')} | Vis {vis_pct_str}{rev_badge}"
-                        )
-                        append_job_log(f"  {card_line}", lane=target_lane, run_log_file=run_log_path)
-                        now_ep = time.time()
-                        run_el = max(0.1, now_ep - start_ep)
-                        b_el = max(0.1, now_ep - _bt0)
-                        cps = round(cards_done_all / run_el, 3)
-                        t1_eta = round((run_el / float(cards_done_all)) * max(0, tot_all_dyn - cards_done_all), 1)
-                        t2_eta = round((b_el / float(max(1, c_i))) * max(0, t_i - c_i), 1)
-                        write_job_state(
-                            "RUNNING",
-                            job_type,
-                            title,
-                            current=cards_done_all,
-                            total=tot_all_dyn,
-                            current_item=card_line,
-                            start_epoch=start_ep,
-                            pid=my_pid,
-                            lane=target_lane,
-                            sub_current=c_i,
-                            sub_total=t_i,
-                            sub_label=_bn,
-                            sub_start_epoch=_bt0,
-                            active_set_name=str(rec.get("Set") or locked_set_arg or _bn),
-                            set_index=_bi,
-                            total_sets=total_b,
-                            completed_cards=cards_done_all,
-                            total_cards=tot_all_dyn,
-                            cards_per_sec=cps,
-                            eta_override=t1_eta,
-                            sub_eta_override=t2_eta,
-                            percent_override=min(99.5, (float(cards_done_all) / float(tot_all_dyn)) * 100.0),
-                        )
-
-                    process_single_batch(
-                        batch_name=b_name,
-                        source_folder=b_dir,
-                        pdf_files=b_pdfs,
-                        root_df=root_df,
-                        parallels_map=parallels_map,
-                        ordinary_roots=ordinary_roots,
-                        print_run_map=print_run_map,
-                        template_catalog=template_catalog,
-                        reviewed_by_card=reviewed_by_card,
-                        reviewed_parallels=reviewed_parallels,
-                        parallel_heavy_mode=bool(payload.get("parallel_heavy_mode", False)),
-                        default_raw_price=float(payload.get("default_raw_price", 1.00)),
+                    _worker_log_cb("🗂️ Fast-indexing Reference Library & Collection image paths (lazy on-demand vectors)...")
+                    template_catalog, reviewed_by_card, reviewed_parallels = index_set_templates_and_reviewed_cards(
+                        REFERENCE_TEMPLATES_DIR,
+                        REVIEWED_CARDS_DIR,
                         locked_set=locked_set_arg or None,
-                        locked_subset=locked_sub_arg or None,
-                        auto_split_flatbed=bool(payload.get("auto_split_flatbed", True)),
-                        flatbed_flip_mode=str(payload.get("flatbed_flip_mode", "auto")),
-                        progress_callback=_on_scan_card,
+                        lazy_vectors=True,
                         log_cb=_worker_log_cb,
                     )
-                    _worker_log_cb(f"✅ Completed batch '{b_name}' in {round(time.time() - batch_t0, 1)}s!")
+
+                    total_b = len(active_batches)
+                    cards_done_all = 0
+                    state_tracker["total"] = max(1, total_units_all)
+
+                    for b_idx, batch_obj in enumerate(active_batches, 1):
+                        if _stop_check_cb():
+                            _worker_log_cb("🛑 Stop requested — halting remaining incoming scan batches.")
+                            break
+                        b_name = batch_obj.batch_name
+                        b_dir = batch_obj.folder_path
+                        batch_t0 = time.time()
+                        badges_str = f" [{', '.join(batch_obj.holder_badges)}]" if batch_obj.holder_badges else ""
+                        _worker_log_cb(
+                            f"🚀 Batch {b_idx}/{total_b}: '{b_name}' ({batch_obj.total_card_units:,} card units: "
+                            f"{batch_obj.png_pair_count} PNG pairs, {batch_obj.jpg_pair_count} JPG pairs, {batch_obj.pdf_unit_count} PDFs{badges_str}) — Starting OCR & Pre-Grading..."
+                        )
+
+                        def _on_scan_card(c_i: int, t_i: int, rec: dict, _bn=b_name, _bi=b_idx, _bt0=batch_t0):
+                            nonlocal cards_done_all
+                            cards_done_all += 1
+                            tot_all_dyn = max(total_units_all, cards_done_all)
+                            rev_badge = " | 🚩 Review" if str(rec.get("Needs_Review", "")).lower() == "true" else ""
+                            vis_pct_str = _fmt_vis_pct(rec)
+                            card_line = (
+                                f"[{c_i}/{t_i}] SKU {rec.get('SKU','')} — {rec.get('Set','')} {rec.get('Card_Number','')} "
+                                f"{rec.get('Player','')} [{rec.get('Subset_Parallel','Base')}] | "
+                                f"PSA {rec.get('Est_PSA','')} / BGS {rec.get('Est_BGS','')} | OCR {rec.get('OCR_Confidence','0')} | Vis {vis_pct_str}{rev_badge}"
+                            )
+                            append_job_log(f"  {card_line}", lane=target_lane, run_log_file=run_log_path)
+                            now_ep = time.time()
+                            run_el = max(0.1, now_ep - start_ep)
+                            b_el = max(0.1, now_ep - _bt0)
+                            cps = round(cards_done_all / run_el, 3)
+                            t1_eta = round((run_el / float(cards_done_all)) * max(0, tot_all_dyn - cards_done_all), 1)
+                            t2_eta = round((b_el / float(max(1, c_i))) * max(0, t_i - c_i), 1)
+                            write_job_state(
+                                "RUNNING",
+                                job_type,
+                                title,
+                                current=cards_done_all,
+                                total=tot_all_dyn,
+                                current_item=card_line,
+                                start_epoch=start_ep,
+                                pid=my_pid,
+                                lane=target_lane,
+                                sub_current=c_i,
+                                sub_total=t_i,
+                                sub_label=_bn,
+                                sub_start_epoch=_bt0,
+                                active_set_name=str(rec.get("Set") or locked_set_arg or _bn),
+                                set_index=_bi,
+                                total_sets=total_b,
+                                completed_cards=cards_done_all,
+                                total_cards=tot_all_dyn,
+                                cards_per_sec=cps,
+                                eta_override=t1_eta,
+                                sub_eta_override=t2_eta,
+                                percent_override=min(99.5, (float(cards_done_all) / float(tot_all_dyn)) * 100.0),
+                            )
+
+                        process_scan_batch(
+                            batch_name=b_name,
+                            source_folder=b_dir,
+                            card_units=batch_obj.card_units,
+                            pdf_files=batch_obj.pdf_files,
+                            root_df=root_df,
+                            parallels_map=parallels_map,
+                            ordinary_roots=ordinary_roots,
+                            print_run_map=print_run_map,
+                            template_catalog=template_catalog,
+                            reviewed_by_card=reviewed_by_card,
+                            reviewed_parallels=reviewed_parallels,
+                            parallel_heavy_mode=bool(payload.get("parallel_heavy_mode", False)),
+                            default_raw_price=float(payload.get("default_raw_price", 1.00)),
+                            locked_set=locked_set_arg or None,
+                            locked_subset=locked_sub_arg or None,
+                            auto_split_flatbed=bool(payload.get("auto_split_flatbed", True)),
+                            flatbed_flip_mode=str(payload.get("flatbed_flip_mode", "auto")),
+                            progress_callback=_on_scan_card,
+                            log_cb=_worker_log_cb,
+                            should_stop_cb=_stop_check_cb,
+                        )
+                        _worker_log_cb(f"✅ Completed batch '{b_name}' in {round(time.time() - batch_t0, 1)}s!")
         elif job_type == "reidentify_batch":
             reidentify_batch_cards(
                 batch_dir=Path(payload.get("batch_dir", "")),
@@ -2256,20 +2293,33 @@ def main():
         save_inventory_df(updated_inv)
         return
     if args.process_scans:
-        discovered = find_unarchived_scan_batches()
+        discovered = discover_incoming_scan_batches()
         if not discovered:
-            print("[Scan Ingest] No unarchived scanner PDF batches found in Incoming_Scans.")
+            print("[Scan Ingest] No unarchived scanner batches found in Incoming_Scans.")
             return
         root_df, parallels_map, ordinary_roots, print_run_map = load_master_checklist(CHECKLIST_PATH)
         template_catalog, reviewed_by_card, reviewed_parallels = index_set_templates_and_reviewed_cards(
             REFERENCE_TEMPLATES_DIR, REVIEWED_CARDS_DIR
         )
-        for b_name, b_dir, b_pdfs in discovered:
-            print(f"[Scan Ingest] Processing '{b_name}' ({len(b_pdfs)} PDFs)...")
-            process_single_batch(
-                batch_name=b_name,
-                source_folder=b_dir,
-                pdf_files=b_pdfs,
+        for batch_obj in discovered:
+            if batch_obj.orphan_files:
+                print(
+                    f"[Scan Ingest] Warning: '{batch_obj.batch_name}' has {len(batch_obj.orphan_files)} orphan scan file(s) skipped: "
+                    + ", ".join(f"{o.path.name} ({o.reason})" for o in batch_obj.orphan_files[:5])
+                )
+            if batch_obj.total_card_units == 0:
+                print(f"[Scan Ingest] Skipping '{batch_obj.batch_name}' (0 paired card units).")
+                continue
+            badges_str = f" [{', '.join(batch_obj.holder_badges)}]" if batch_obj.holder_badges else ""
+            print(
+                f"[Scan Ingest] Processing '{batch_obj.batch_name}' ({batch_obj.total_card_units} card units: "
+                f"{batch_obj.png_pair_count} PNG pairs, {batch_obj.jpg_pair_count} JPG pairs, {batch_obj.pdf_unit_count} PDFs{badges_str})..."
+            )
+            process_scan_batch(
+                batch_name=batch_obj.batch_name,
+                source_folder=batch_obj.folder_path,
+                card_units=batch_obj.card_units,
+                pdf_files=batch_obj.pdf_files,
                 root_df=root_df,
                 parallels_map=parallels_map,
                 ordinary_roots=ordinary_roots,

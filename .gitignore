@@ -20,3 +20,5 @@ Thumbs.db
 
 # Real-card calibration scan fixtures
 tests/fixtures/real_cards/
+
+_sandbox_fixtures/

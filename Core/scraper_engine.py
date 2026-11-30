@@ -1763,7 +1763,13 @@ _MONTH_ABBREV_MAP = {
 
 
 def normalize_release_date(raw_val: str) -> str:
-    """Normalizes a TCDB release date string into canonical ISO `YYYY-MM-DD`, or `""` if unknown."""
+    """
+    Normalizes a TCDB release date string into canonical ISO format:
+      - Full date -> `YYYY-MM-DD` (e.g. `November 4, 2026` or `11/04/2026` -> `2026-11-04`)
+      - Partial month/year -> `YYYY-MM` (e.g. `November 2026` -> `2026-11`)
+      - Year-only -> `YYYY` (e.g. `1993` -> `1993`)
+      - Missing / TBA / unknown -> `""`
+    """
     s = trim_clean(raw_val)
     if not s or s.lower() in _RELEASE_DATE_IGNORED_TOKENS:
         return ""
@@ -1808,27 +1814,53 @@ def normalize_release_date(raw_val: str) -> str:
             except ValueError:
                 pass
 
-    # Month YYYY -> YYYY-MM-01
-    m_my = re.search(r"\b([A-Za-z]+)\.?\s+((?:18|19|20)\d{2})\b", s)
+    # ISO partial YYYY-MM (or YYYY/MM)
+    m_iso_ym = re.search(r"\b((?:18|19|20)\d{2})[-/](\d{1,2})\b", s)
+    if m_iso_ym:
+        yr_i, mo_i = int(m_iso_ym.group(1)), int(m_iso_ym.group(2))
+        if 1 <= mo_i <= 12:
+            return f"{yr_i:04d}-{mo_i:02d}"
+
+    # Month YYYY -> YYYY-MM
+    m_my = re.search(r"\b([A-Za-z]+)\.?,?\s+((?:18|19|20)\d{2})\b", s)
     if m_my:
         mon_abbr = _MONTH_ABBREV_MAP.get(m_my.group(1).lower())
         if mon_abbr:
             try:
-                return datetime.strptime(f"{mon_abbr} 1 {m_my.group(2)}", "%b %d %Y").date().isoformat()
+                dt_my = datetime.strptime(f"{mon_abbr} 1 {m_my.group(2)}", "%b %d %Y").date()
+                return f"{dt_my.year:04d}-{dt_my.month:02d}"
             except ValueError:
                 pass
+
+    # Year-only YYYY (e.g. "1993" or "2026")
+    m_yr = re.fullmatch(r"((?:18|19|20)\d{2})", s)
+    if m_yr:
+        return m_yr.group(1)
 
     return ""
 
 
 def format_release_date_display(iso_date: str) -> str:
-    """Formats ISO `YYYY-MM-DD` as `'Mon D, YYYY'` (e.g. `'Feb 12, 2025'`), or `''` if blank/invalid."""
+    """
+    Formats normalized release dates for display:
+      - `YYYY-MM-DD` -> `'Mon D, YYYY'` (e.g. `'Feb 12, 2025'`)
+      - `YYYY-MM` -> `'Mon YYYY'` (e.g. `'Oct 2026'`)
+      - `YYYY` -> `'YYYY'` (e.g. `'1993'`)
+      - Blank/invalid -> `''`
+    """
     norm_iso = normalize_release_date(iso_date)
     if not norm_iso:
         return ""
     try:
-        dt = datetime.strptime(norm_iso, "%Y-%m-%d").date()
-        return f"{dt.strftime('%b')} {dt.day}, {dt.year}"
+        if len(norm_iso) == 10:
+            dt = datetime.strptime(norm_iso, "%Y-%m-%d").date()
+            return f"{dt.strftime('%b')} {dt.day}, {dt.year}"
+        if len(norm_iso) == 7:
+            dt = datetime.strptime(f"{norm_iso}-01", "%Y-%m-%d").date()
+            return f"{dt.strftime('%b')} {dt.year}"
+        if len(norm_iso) == 4:
+            return norm_iso
+        return ""
     except Exception:
         return ""
 
@@ -1845,9 +1877,16 @@ def is_pre_release_set(
     if not norm_iso:
         return False
     try:
-        rel_dt = datetime.strptime(norm_iso, "%Y-%m-%d").date()
         ref_dt = reference_date or date.today()
-        return rel_dt > ref_dt
+        if len(norm_iso) == 10:
+            rel_dt = datetime.strptime(norm_iso, "%Y-%m-%d").date()
+            return rel_dt > ref_dt
+        if len(norm_iso) == 7:
+            yr_i, mo_i = int(norm_iso[:4]), int(norm_iso[5:7])
+            return (yr_i, mo_i) > (ref_dt.year, ref_dt.month)
+        if len(norm_iso) == 4:
+            return int(norm_iso) > ref_dt.year
+        return False
     except Exception:
         return False
 
@@ -1969,8 +2008,13 @@ def sort_sets_by_release_date(
         ).lower()
         if not iso:
             return (1, "", disp_name)
-        # Negate YYYYMMDD integer so newest dates sort first while name stays ascending
-        ymd_int = int(iso.replace("-", ""))
+        # Pad partial dates (YYYY-MM -> YYYYMM00, YYYY -> YYYY0000) so newest sorts first
+        digits = iso.replace("-", "")
+        if len(digits) == 4:
+            digits = f"{digits}0000"
+        elif len(digits) == 6:
+            digits = f"{digits}00"
+        ymd_int = int(digits[:8])
         return (0, f"{99999999 - ymd_int:08d}", disp_name)
 
     return sorted(list(items or []), key=_sort_key)
@@ -2252,8 +2296,7 @@ def save_all_tracked_sets(tracked_dict: dict[str, dict]) -> dict[str, dict]:
                 "release_date_display": format_release_date_display(rel_iso),
                 "release_status": "Pre-Release" if is_pre_release_set(rel_iso, is_unreleased_flag=rel_unrel) else "",
             }
-    with open(TRACKING_FILE, "w", encoding="utf-8") as f:
-        json.dump(merged, f, indent=2)
+    atomic_write_text(TRACKING_FILE, json.dumps(merged, indent=2), encoding="utf-8")
     return merged
 
 
@@ -2789,7 +2832,11 @@ def persist_set_release_date(set_url: str, release_date_iso: str, is_unreleased:
                     df_dir.loc[mask, "Release_Date"] = rel_iso
                 df_dir.loc[mask, "Release_Status"] = rel_status
                 clean_df, _ = _normalize_and_deduplicate_directory_df(df_dir)
-                clean_df.to_csv(MASTER_DIRECTORY_FILE, index=False, encoding="utf-8-sig")
+                atomic_write_text(
+                    MASTER_DIRECTORY_FILE,
+                    clean_df.to_csv(index=False),
+                    encoding="utf-8-sig",
+                )
     except Exception:
         pass
 

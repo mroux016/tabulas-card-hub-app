@@ -690,6 +690,18 @@ def merge_inventory_updates_by_sku(
     return update_inventory_df_atomic(_apply_merge, timeout=timeout)
 
 
+_CARD_IMAGE_EXTENSIONS = (".jpg", ".jpeg", ".png")
+_RESTORABLE_SCAN_EXTENSIONS = (".pdf", ".png", ".jpg", ".jpeg")
+
+
+def _extract_card_image_ext(filename: str | Path | None, default: str = ".jpg") -> str:
+    raw = str(filename or "").strip()
+    if not raw:
+        return default
+    suf = Path(raw).suffix.lower()
+    return suf if suf in _CARD_IMAGE_EXTENSIONS else default
+
+
 def get_next_sku_int() -> int:
     """Finds the highest existing 7-digit SKU across Inventory, Batches, and _Cards and returns max + 1."""
     ensure_directories()
@@ -711,8 +723,10 @@ def get_next_sku_int() -> int:
                 pass
 
     if REVIEWED_CARDS_DIR.exists():
-        sku_re = re.compile(r"_\[(\d{7})\]_[FBC]\.jpg$", re.IGNORECASE)
-        for p in REVIEWED_CARDS_DIR.rglob("*.jpg"):
+        sku_re = re.compile(r"_\[(\d{7})\]_[FBC]\.(?:jpe?g|png)$", re.IGNORECASE)
+        for p in REVIEWED_CARDS_DIR.rglob("*"):
+            if not p.is_file() or p.suffix.lower() not in _CARD_IMAGE_EXTENSIONS:
+                continue
             m = sku_re.search(p.name)
             if m:
                 max_sku = max(max_sku, int(m.group(1)))
@@ -765,15 +779,20 @@ def assign_missing_skus(df: pd.DataFrame) -> pd.DataFrame:
 
 
 def _index_reviewed_cards_by_sku() -> dict[tuple[str, str], Path]:
-    """Builds a fast lookup {(sku_str, side_tag): Path} across all files in _Cards."""
+    """Builds a fast lookup {(sku_str, side_tag): Path} across all image files (.jpg/.jpeg/.png) in _Cards."""
     index_map: dict[tuple[str, str], Path] = {}
     if not REVIEWED_CARDS_DIR.exists():
         return index_map
-    pat = re.compile(r"_\[(\d{7})\]_([FBC])\.jpg$", re.IGNORECASE)
-    for p in REVIEWED_CARDS_DIR.rglob("*.jpg"):
+    pat = re.compile(r"_\[(\d{7})\]_([FBC])\.(?:jpe?g|png)$", re.IGNORECASE)
+    for p in REVIEWED_CARDS_DIR.rglob("*"):
+        if not p.is_file() or p.suffix.lower() not in _CARD_IMAGE_EXTENSIONS:
+            continue
         m = pat.search(p.name)
         if m:
-            index_map[(m.group(1), m.group(2).upper())] = p
+            key = (m.group(1), m.group(2).upper())
+            existing = index_map.get(key)
+            if existing is None or (p.suffix.lower() == ".png" and existing.suffix.lower() != ".png"):
+                index_map[key] = p
     return index_map
 
 
@@ -784,14 +803,24 @@ def _locate_card_image_in_repository(
     candidate_sets: list[str],
     sku_file_index: dict[tuple[str, str], Path],
 ) -> Optional[Path]:
-    """Finds a physical card image in _Cards by exact set folder path or by 7-digit SKU."""
+    """Finds a physical card image (.jpg/.jpeg/.png) in _Cards by exact set folder path or by 7-digit SKU."""
     if old_filename:
+        old_p = Path(old_filename)
+        old_suf = old_p.suffix.lower()
         for s_name in candidate_sets:
             if not s_name:
                 continue
-            cand_p = REVIEWED_CARDS_DIR / sanitize_filename_part(s_name) / old_filename
+            s_dir = REVIEWED_CARDS_DIR / sanitize_filename_part(s_name)
+            cand_p = s_dir / old_filename
             if cand_p.exists():
                 return cand_p
+            if old_suf in _CARD_IMAGE_EXTENSIONS:
+                for alt_ext in (".png", ".jpg", ".jpeg"):
+                    if alt_ext == old_suf:
+                        continue
+                    alt_p = s_dir / f"{old_p.stem}{alt_ext}"
+                    if alt_p.exists():
+                        return alt_p
     if (sku_str, side_tag.upper()) in sku_file_index:
         p = sku_file_index[(sku_str, side_tag.upper())]
         if p.exists():
@@ -971,24 +1000,27 @@ def sync_inventory_copy_numbers_and_files(
         if not has_linked_files:
             continue
 
+        src_f = _locate_card_image_in_repository(old_f, sku_str, "F", [old_set, set_name], sku_file_index)
+        src_b = _locate_card_image_in_repository(old_b, sku_str, "B", [old_set, set_name], sku_file_index)
+        src_c = _locate_card_image_in_repository(old_c, sku_str, "C", [old_set, set_name], sku_file_index)
+
+        f_ext = _extract_card_image_ext(src_f.name if src_f is not None else old_f)
+        b_ext = _extract_card_image_ext(src_b.name if src_b is not None else (old_b or f_ext))
         new_f, new_b, new_c = build_card_image_filenames(
-            set_name, sub_name, cnum_str, player_name, sku_str
+            set_name, sub_name, cnum_str, player_name, sku_str, ext=f_ext
         )
+        if b_ext != f_ext:
+            _, new_b, _ = build_card_image_filenames(
+                set_name, sub_name, cnum_str, player_name, sku_str, ext=b_ext
+            )
         target_set_dir = REVIEWED_CARDS_DIR / sanitize_filename_part(set_name)
 
         card_renamed = False
-        for old_fname, new_fname, side_tag in (
-            (old_f, new_f, "F"),
-            (old_b, new_b, "B"),
-            (old_c, new_c, "C"),
+        for src_path, new_fname, side_tag in (
+            (src_f, new_f, "F"),
+            (src_b, new_b, "B"),
+            (src_c, new_c, "C"),
         ):
-            src_path = _locate_card_image_in_repository(
-                old_fname,
-                sku_str,
-                side_tag,
-                [old_set, set_name],
-                sku_file_index,
-            )
             if src_path is not None and src_path.exists():
                 target_set_dir.mkdir(parents=True, exist_ok=True)
                 dst_path = target_set_dir / new_fname
@@ -1088,8 +1120,8 @@ def get_existing_copy_count(set_name: str, subset_name: str, card_number: str, p
     set_folder = REVIEWED_CARDS_DIR / sanitize_filename_part(set_name)
     if set_folder.exists():
         stem_prefix = build_card_image_stem(set_name, subset_name, cnum_clean, player_name)
-        for p in set_folder.glob("*_F*.jpg"):
-            if p.name.startswith(stem_prefix):
+        for p in set_folder.glob("*_F*"):
+            if p.is_file() and p.suffix.lower() in _CARD_IMAGE_EXTENSIONS and p.name.startswith(stem_prefix):
                 cards_dir_count += 1
 
     return max(inv_count, cards_dir_count)
@@ -1169,9 +1201,10 @@ def clear_uncommitted_batch(
             if arc_raw.exists() and arc_raw.is_dir():
                 dst_inc = INPUT_PATH / b_name
                 dst_inc.mkdir(parents=True, exist_ok=True)
-                for pdf_f in sorted(arc_raw.glob("*.pdf")):
-                    if _safe_move_file(pdf_f, dst_inc / pdf_f.name):
-                        restored_pdfs += 1
+                for scan_f in sorted(arc_raw.iterdir()):
+                    if scan_f.is_file() and scan_f.suffix.lower() in _RESTORABLE_SCAN_EXTENSIONS:
+                        if _safe_move_file(scan_f, dst_inc / scan_f.name):
+                            restored_pdfs += 1
 
         try:
             def _on_rm_err(func, p, _exc):
@@ -1353,7 +1386,15 @@ def apply_manifest_overrides_and_rename(
         copy_tracker[card_stem] += 1
         copy_num = copy_tracker[card_stem]
 
-        new_f, new_b, new_c = build_card_image_filenames(set_name, final_sub, cnum_final, player_final, sku_str)
+        f_ext = _extract_card_image_ext(old_f)
+        b_ext = _extract_card_image_ext(old_b or old_f)
+        new_f, new_b, new_c = build_card_image_filenames(
+            set_name, final_sub, cnum_final, player_final, sku_str, ext=f_ext
+        )
+        if b_ext != f_ext:
+            _, new_b, _ = build_card_image_filenames(
+                set_name, final_sub, cnum_final, player_final, sku_str, ext=b_ext
+            )
 
         df.at[row_idx, "Copy_Number"] = str(copy_num)
         df.at[row_idx, "Front_File"] = new_f
@@ -1372,7 +1413,8 @@ def apply_manifest_overrides_and_rename(
                 if not old_name:
                     continue
                 src_p = batch_dir / old_name
-                tmp_p = batch_dir / f"__tmp_rename_{row_idx}_{tag}.jpg"
+                tmp_ext = Path(new_name).suffix or ".jpg"
+                tmp_p = batch_dir / f"__tmp_rename_{row_idx}_{tag}{tmp_ext}"
                 dst_p = batch_dir / new_name
                 if src_p.exists():
                     _safe_move_file(src_p, tmp_p)
@@ -1424,13 +1466,27 @@ def commit_batch_to_inventory(
             target_set_dir = REVIEWED_CARDS_DIR / set_folder_name
             target_set_dir.mkdir(parents=True, exist_ok=True)
 
+            old_f_name = str(row.get("Front_File") or "").strip()
+            old_b_name = str(row.get("Back_File") or "").strip()
+            f_ext = _extract_card_image_ext(old_f_name)
+            b_ext = _extract_card_image_ext(old_b_name or old_f_name)
             f_name, b_name, c_name = build_card_image_filenames(
                 row["Set"],
                 row["Subset_Parallel"],
                 str(row["Card_Number"]).lstrip("#"),
                 row["Player"],
                 sku_str,
+                ext=f_ext,
             )
+            if b_ext != f_ext:
+                _, b_name, _ = build_card_image_filenames(
+                    row["Set"],
+                    row["Subset_Parallel"],
+                    str(row["Card_Number"]).lstrip("#"),
+                    row["Player"],
+                    sku_str,
+                    ext=b_ext,
+                )
 
             for col_name, final_fname in [("Front_File", f_name), ("Back_File", b_name), ("Corners_File", c_name)]:
                 src_img = batch_dir / str(row.get(col_name, ""))
@@ -1640,12 +1696,12 @@ def remove_cards_from_batch(
                             deleted_files += 1
                         except Exception:
                             pass
-            # Also catch any orphaned _[{SKU}]_{F|B|C}.jpg or legacy _{SKU}_{F|B|C}.jpg matching the removed SKU
+            # Also catch any orphaned _[{SKU}]_{F|B|C}.{jpg|jpeg|png} or legacy _{SKU}_{F|B|C}.{jpg|jpeg|png} matching the removed SKU
             sk_s = str(r.get("SKU") or "").strip()
             if sk_s:
                 sk_up = sk_s.upper()
-                for cand_f in batch_dir.glob("*.jpg"):
-                    if not cand_f.is_file():
+                for cand_f in batch_dir.iterdir():
+                    if not cand_f.is_file() or cand_f.suffix.lower() not in _CARD_IMAGE_EXTENSIONS:
                         continue
                     n_up = cand_f.name.upper()
                     if f"_[{sk_up}]_" not in n_up and f"_{sk_up}_" not in n_up:
@@ -1761,7 +1817,17 @@ def commit_batch_to_inventory_v2(
 
         dest_set_dir = REVIEWED_CARDS_DIR / sanitize_filename_part(set_n)
         dest_set_dir.mkdir(parents=True, exist_ok=True)
-        canon_f, canon_b, canon_c = build_card_image_filenames(set_n, sub_n, cnum_n, plr_n, sku_s)
+        old_f_v2 = str(r.get("Front_File") or "").strip()
+        old_b_v2 = str(r.get("Back_File") or "").strip()
+        f_ext_v2 = _extract_card_image_ext(old_f_v2)
+        b_ext_v2 = _extract_card_image_ext(old_b_v2 or old_f_v2)
+        canon_f, canon_b, canon_c = build_card_image_filenames(
+            set_n, sub_n, cnum_n, plr_n, sku_s, ext=f_ext_v2
+        )
+        if b_ext_v2 != f_ext_v2:
+            _, canon_b, _ = build_card_image_filenames(
+                set_n, sub_n, cnum_n, plr_n, sku_s, ext=b_ext_v2
+            )
 
         final_files = {"Front_File": "", "Back_File": "", "Corners_File": ""}
         for col_f, canon_fn in (("Front_File", canon_f), ("Back_File", canon_b), ("Corners_File", canon_c)):
