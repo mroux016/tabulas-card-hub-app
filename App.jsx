@@ -5698,11 +5698,15 @@ export default function App() {
   const [nameAuditFilter, setNameAuditFilter] = useState('all');
   const [nameAuditSelectedSkus, setNameAuditSelectedSkus] = useState({});
   const [releaseDateSyncForce, setReleaseDateSyncForce] = useState(false);
+  const [releaseDateSyncScope, setReleaseDateSyncScope] = useState('tracked');
+  const [releaseDateSyncMinYear, setReleaseDateSyncMinYear] = useState(2024);
   const [releaseDateSyncBusy, setReleaseDateSyncBusy] = useState(false);
   const [releaseDateSyncStatus, setReleaseDateSyncStatus] = useState({
     status: 'idle',
     running: false,
     force_refresh: false,
+    scope: 'tracked',
+    min_year: 2024,
     total: 0,
     processed: 0,
     updated: 0,
@@ -5737,19 +5741,27 @@ export default function App() {
   const startReleaseDateSync = () => {
     if (releaseDateSyncBusy || releaseDateSyncStatus.running) return;
     setReleaseDateSyncBusy(true);
+    const parsedMinYear = Math.max(1900, Math.min(2100, Number(releaseDateSyncMinYear) || 2024));
     fetch(`${NODE_API_BASE}/maintenance/release-dates/start`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ force_refresh: releaseDateSyncForce }),
+      body: JSON.stringify({
+        force_refresh: releaseDateSyncForce,
+        scope: releaseDateSyncScope,
+        min_year: parsedMinYear,
+      }),
     })
       .then((r) => r.json())
       .then((res) => {
         if (res && typeof res === 'object') {
           releaseDateSyncWasRunningRef.current = Boolean(res.running || res.status === 'running');
           setReleaseDateSyncStatus(res);
+          const scopeDesc = releaseDateSyncScope === 'tracked'
+            ? 'Tracked & Cart Only'
+            : (releaseDateSyncScope === 'modern_directory' ? `Modern Directory (Year >= ${parsedMinYear})` : 'All Directory Sets');
           pushNotification(
             'Release Date Sync Started',
-            releaseDateSyncForce ? 'Force-refreshing all sets from TCDB.' : 'Filling missing release dates from TCDB.',
+            `${releaseDateSyncForce ? 'Force-refreshing' : 'Filling missing'} release dates (${scopeDesc}).`,
             'Maintenance',
             'info'
           );
@@ -6769,7 +6781,8 @@ export default function App() {
     return m;
   }, [trackedSets, selectedTrackedUrls]);
 
-  const anyLaneRunning = Object.values(liveLanes).some((l) => l?.status === 'RUNNING');
+  const anyLaneRunning = Object.values(liveLanes).some((l) => l?.status === 'RUNNING')
+    || liveInlineTasks.some((t) => t?.status === 'RUNNING');
 
   useEffect(() => {
     if (!anyLaneRunning) return;
@@ -7615,8 +7628,83 @@ export default function App() {
             );
           };
 
+          const activeInlineTasks = (Array.isArray(liveInlineTasks) ? liveInlineTasks : []).filter((t) => t && t.status === 'RUNNING');
+
+          const renderInlineTaskCard = (t, layoutMode = 'sidebar') => {
+            const tid = t.task_id || t.job_type || 'inline_task';
+            const isSel = selectedMonitorLane === tid;
+            const tot = safeNum(t.total, 0);
+            const proc = safeNum(t.processed != null ? t.processed : t.current, 0);
+            const pct = t.percent != null ? safeNum(t.percent, 0) : (tot > 0 ? Math.min(100, Math.round((proc / tot) * 100)) : 0);
+            const elapsedSec = t.elapsed_seconds != null
+              ? safeNum(t.elapsed_seconds, 0)
+              : (t.start_epoch ? Math.max(0, Math.round(liveClockSec - safeNum(t.start_epoch, 0))) : 0);
+            const curLabel = t.current_set || t.current_item || t.detail || '';
+            const widthCls = layoutMode === 'running_row' ? 'flex-1 min-w-[260px]' : 'w-full';
+            const canStop = Boolean(t.stoppable || t.job_type === 'release_date_sync');
+            return (
+              <div
+                key={tid}
+                onClick={() => setSelectedMonitorLane(tid)}
+                className={`${widthCls} min-w-0 overflow-hidden p-3 rounded-xl border cursor-pointer transition-all duration-200 flex flex-col justify-start gap-2 ${
+                  isSel
+                    ? 'bg-cyan-950/65 border-cyan-400/70 text-cyan-100 ring-1 ring-cyan-400/50 shadow-lg'
+                    : 'bg-cyan-950/40 border-cyan-500/45 text-cyan-100 shadow'
+                }`}
+              >
+                <div className="flex items-start justify-between gap-2 text-[11px] min-w-0">
+                  <span className="font-bold leading-snug break-words whitespace-normal min-w-0 text-white">
+                    {t.job_icon || '⚙️'} {t.title || t.process_name || 'Running Task'}
+                  </span>
+                  <span className="font-mono text-[10px] shrink-0 text-cyan-300 font-extrabold">
+                    {tot > 0 ? `🟢 ${pct}%` : '🟢 LIVE'}
+                  </span>
+                </div>
+                <div className="space-y-1.5 min-w-0">
+                  <div className="flex flex-wrap items-center justify-between gap-1 text-[10px] font-mono text-slate-200">
+                    <span>{tot > 0 ? `Overall (${proc.toLocaleString()}/${tot.toLocaleString()})` : (t.detail || 'Running...')}</span>
+                    <span className="text-slate-300 font-semibold shrink-0">⏱️ {fmtEta(elapsedSec)}</span>
+                  </div>
+                  <div className="w-full h-1.5 bg-slate-900 rounded-full overflow-hidden">
+                    <div
+                      className="h-full bg-gradient-to-r from-cyan-400 to-sky-500 transition-all duration-300"
+                      style={{ width: `${tot > 0 ? pct : 100}%` }}
+                    />
+                  </div>
+                  <div className="flex items-start justify-between gap-2 text-[10px] text-slate-300 pt-0.5 min-w-0">
+                    <span className="flex-1 min-w-0 leading-snug [overflow-wrap:anywhere] whitespace-normal">
+                      {curLabel}
+                    </span>
+                    {canStop && (
+                      <button
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          fetch(`${NODE_API_BASE}/jobs/stop`, {
+                            method: 'POST',
+                            headers: { 'Content-Type': 'application/json' },
+                            body: JSON.stringify({ task_id: tid, job_type: t.job_type || '' }),
+                          })
+                            .then((r) => r.json())
+                            .then((res) => {
+                              if (res?.lanes?.lanes) setLiveLanes(res.lanes.lanes);
+                              if (res?.lanes?.logs) setLiveLogs(res.lanes.logs);
+                              if (Array.isArray(res?.lanes?.inline_tasks)) setLiveInlineTasks(res.lanes.inline_tasks);
+                            })
+                            .catch(() => {});
+                        }}
+                        className="px-2 py-0.5 rounded bg-rose-900/90 text-rose-100 hover:bg-rose-700 font-bold shrink-0"
+                      >
+                        Stop
+                      </button>
+                    )}
+                  </div>
+                </div>
+              </div>
+            );
+          };
+
           if (!isMonitorPage) {
-            if (activeEntries.length === 0) {
+            if (activeEntries.length === 0 && activeInlineTasks.length === 0) {
               return (
                 <div className="p-3 rounded-xl bg-slate-950/70 border border-slate-800/90 text-[11px] text-slate-400 space-y-2 shrink-0">
                   <div className="flex items-center justify-between">
@@ -7646,12 +7734,13 @@ export default function App() {
             }
             return (
               <div className="space-y-2 overflow-y-auto max-h-[48%] pr-0.5 shrink-0">
+                {activeInlineTasks.map((t) => renderInlineTaskCard(t, 'sidebar'))}
                 {activeEntries.map((entry) => renderLaneCard(entry, 'sidebar'))}
               </div>
             );
           }
 
-          if (activeEntries.length === 0) {
+          if (activeEntries.length === 0 && activeInlineTasks.length === 0) {
             return (
               <div className="px-4 py-3 rounded-xl bg-slate-950/75 border border-slate-800 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-400 shrink-0">
                 <span>💤 All 8 parallel workers are currently idle and ready for tasks.</span>
@@ -7679,6 +7768,7 @@ export default function App() {
 
           return (
             <div className="flex flex-wrap lg:flex-nowrap gap-3 items-stretch shrink-0">
+              {activeInlineTasks.map((t) => renderInlineTaskCard(t, 'running_row'))}
               {activeEntries.map((entry) => renderLaneCard(entry, 'running_row'))}
             </div>
           );
@@ -7687,7 +7777,16 @@ export default function App() {
         {/* Live Lane Terminal Output */}
         <pre className="flex-1 min-h-0 bg-slate-950 border border-slate-800 rounded-xl p-3 text-[11px] font-mono text-emerald-300 overflow-y-auto whitespace-pre-wrap break-words">
           {(() => {
-            const lines = (liveLogs[selectedMonitorLane] || 'Ready.').split(/\r?\n/).filter(Boolean);
+            const matchedInline = (Array.isArray(liveInlineTasks) ? liveInlineTasks : []).find(
+              (t) => t && (t.task_id === selectedMonitorLane || t.job_type === selectedMonitorLane)
+            );
+            const fallbackInline = !matchedInline && !liveLogs[selectedMonitorLane]
+              ? (Array.isArray(liveInlineTasks) ? liveInlineTasks : []).find((t) => t && Array.isArray(t.logs) && t.logs.length > 0)
+              : null;
+            const inlineSrc = matchedInline || fallbackInline;
+            const lines = inlineSrc && Array.isArray(inlineSrc.logs) && inlineSrc.logs.length > 0
+              ? inlineSrc.logs.filter(Boolean)
+              : (liveLogs[selectedMonitorLane] || 'Ready.').split(/\r?\n/).filter(Boolean);
             return (invertTerminalLogs ? [...lines].reverse() : lines).join('\n');
           })()}
         </pre>
@@ -7999,19 +8098,27 @@ export default function App() {
                       const elapsedSec = t.elapsed_seconds != null
                         ? t.elapsed_seconds
                         : (t.start_epoch ? Math.max(0, Math.floor(Date.now() / 1000) - Number(t.start_epoch)) : 0);
+                      const tot = safeNum(t.total, 0);
+                      const proc = safeNum(t.processed != null ? t.processed : t.current, 0);
+                      const pct = t.percent != null ? safeNum(t.percent, 0) : (tot > 0 ? Math.min(100, Math.round((proc / tot) * 100)) : 0);
                       return (
-                        <div
+                        <button
+                          type="button"
                           key={t.task_id || `${t.job_type}_${idx}`}
-                          title={t.title || 'Active Task'}
-                          className="rounded-xl border bg-cyan-950/75 border-cyan-500/60 text-cyan-100 px-2.5 py-1 shadow-md flex items-center gap-1.5 shrink-0"
+                          onClick={() => openMonitorPage(t.task_id || t.job_type || 'slot_1')}
+                          title={`${t.title || 'Active Task'}${t.detail ? `: ${t.detail}` : ''} — Click to open Live Task Monitor`}
+                          className="rounded-xl border bg-cyan-950/75 hover:bg-cyan-900/80 border-cyan-500/60 text-cyan-100 px-2.5 py-1 shadow-md flex items-center gap-1.5 shrink-0 transition"
                         >
                           <span className="inline-block w-3 h-3 border-2 border-cyan-300 border-t-transparent rounded-full animate-spin shrink-0" />
                           <span className="text-xs">{t.job_icon || '⚙️'}</span>
                           <span className="font-bold text-[10.5px] text-white max-w-[190px] truncate">{t.title || 'Running...'}</span>
+                          {tot > 0 && (
+                            <span className="font-mono font-extrabold text-[10px] text-emerald-300 shrink-0">{pct}%</span>
+                          )}
                           {elapsedSec > 0 && (
                             <span className="font-mono text-[10px] text-cyan-300 shrink-0">⏱️ {fmtEta(elapsedSec)}</span>
                           )}
-                        </div>
+                        </button>
                       );
                     })}
                     {activeTopBar.map(([lk, meta]) => {
@@ -15134,6 +15241,50 @@ export default function App() {
                                         ⏹ Stop
                                       </button>
                                     </div>
+                                  </div>
+
+                                  <div className="flex flex-wrap items-center gap-2 pt-1 border-t border-slate-800/80 text-[11px]">
+                                    <span className="text-[10.5px] font-bold uppercase tracking-wider text-slate-400">Scope:</span>
+                                    <div className="inline-flex flex-wrap items-center rounded-xl bg-slate-950 border border-slate-700 p-0.5 gap-0.5">
+                                      <button
+                                        type="button"
+                                        disabled={releaseDateSyncStatus.running}
+                                        onClick={() => setReleaseDateSyncScope('tracked')}
+                                        className={`px-2.5 py-1 rounded-lg font-bold transition ${releaseDateSyncScope === 'tracked' ? 'bg-emerald-700 text-white' : 'text-slate-400 hover:text-slate-200'}`}
+                                      >
+                                        Tracked &amp; Cart Only
+                                      </button>
+                                      <button
+                                        type="button"
+                                        disabled={releaseDateSyncStatus.running}
+                                        onClick={() => setReleaseDateSyncScope('modern_directory')}
+                                        className={`px-2.5 py-1 rounded-lg font-bold transition ${releaseDateSyncScope === 'modern_directory' ? 'bg-sky-700 text-white' : 'text-slate-400 hover:text-slate-200'}`}
+                                      >
+                                        Modern Directory (Year &gt;= {releaseDateSyncMinYear})
+                                      </button>
+                                      <button
+                                        type="button"
+                                        disabled={releaseDateSyncStatus.running}
+                                        onClick={() => setReleaseDateSyncScope('all')}
+                                        className={`px-2.5 py-1 rounded-lg font-bold transition ${releaseDateSyncScope === 'all' ? 'bg-amber-700 text-white' : 'text-slate-400 hover:text-slate-200'}`}
+                                      >
+                                        All Directory Sets
+                                      </button>
+                                    </div>
+                                    {releaseDateSyncScope === 'modern_directory' && (
+                                      <label className="inline-flex items-center gap-1.5 text-[11px] text-slate-300 font-semibold">
+                                        <span>Min Year:</span>
+                                        <input
+                                          type="number"
+                                          min="1900"
+                                          max="2035"
+                                          disabled={releaseDateSyncStatus.running}
+                                          value={releaseDateSyncMinYear}
+                                          onChange={(e) => setReleaseDateSyncMinYear(e.target.value)}
+                                          className="w-20 px-2 py-1 rounded-lg bg-slate-950 border border-slate-700 text-white font-mono text-[11px] focus:outline-none focus:border-sky-500"
+                                        />
+                                      </label>
+                                    )}
                                   </div>
 
                                   {(() => {

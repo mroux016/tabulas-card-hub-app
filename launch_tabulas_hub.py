@@ -1086,11 +1086,41 @@ def _begin_inline_task(task_type: str, title: str, icon: str = "✂️", detail:
     return task_id
 
 
+def _update_inline_task(task_id: str, **updates) -> None:
+    if not task_id:
+        return
+    from datetime import datetime
+    with _INLINE_TASKS_LOCK:
+        rec = _INLINE_ACTIVE_TASKS.get(task_id)
+        if rec is None:
+            return
+        for k, v in updates.items():
+            rec[k] = list(v) if k == "logs" and isinstance(v, list) else v
+        rec["updated_at"] = datetime.now().isoformat()
+
+
 def _end_inline_task(task_id: str) -> None:
     if not task_id:
         return
     with _INLINE_TASKS_LOCK:
         _INLINE_ACTIVE_TASKS.pop(task_id, None)
+
+
+def _end_inline_tasks_by_type(task_type: str) -> None:
+    if not task_type:
+        return
+    with _INLINE_TASKS_LOCK:
+        to_remove = [tid for tid, rec in _INLINE_ACTIVE_TASKS.items() if rec.get("job_type") == task_type]
+        for tid in to_remove:
+            _INLINE_ACTIVE_TASKS.pop(tid, None)
+
+
+def _is_inline_task_type(task_id: str, task_type: str) -> bool:
+    if not task_id or not task_type:
+        return False
+    with _INLINE_TASKS_LOCK:
+        rec = _INLINE_ACTIVE_TASKS.get(task_id)
+        return bool(rec and rec.get("job_type") == task_type)
 
 
 def _get_active_inline_tasks() -> list[dict]:
@@ -1099,6 +1129,8 @@ def _get_active_inline_tasks() -> list[dict]:
         out = []
         for t in _INLINE_ACTIVE_TASKS.values():
             cp = dict(t)
+            if isinstance(cp.get("logs"), list):
+                cp["logs"] = list(cp["logs"])
             cp["elapsed_seconds"] = max(0, int(now_ep - float(t.get("start_epoch") or now_ep)))
             out.append(cp)
         return out
@@ -4030,23 +4062,94 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
             return
 
         if route == "/api/maintenance/release-dates/start":
-            from Core.release_date_sync import start_release_date_sync_job
-            force_refresh = bool((payload or {}).get("force_refresh", False)) if isinstance(payload, dict) else False
+            from Core.release_date_sync import (
+                DEFAULT_MIN_YEAR,
+                get_release_date_sync_status,
+                normalize_min_year,
+                normalize_sync_scope,
+                start_release_date_sync_job,
+            )
+            p_dict = payload if isinstance(payload, dict) else {}
+            force_refresh = bool(p_dict.get("force_refresh", False))
+            scope = normalize_sync_scope(p_dict.get("scope"), default="tracked")
+            min_year = normalize_min_year(p_dict.get("min_year"), default=DEFAULT_MIN_YEAR)
 
-            def _invalidate_dir_cache(_st=None):
+            cur_st = get_release_date_sync_status()
+            if cur_st.get("running"):
+                cur_st["already_running"] = True
+                self._send_json({"success": True, **cur_st})
+                return
+
+            scope_lbl = (
+                "Tracked & Cart"
+                if scope == "tracked"
+                else (f"Modern >= {min_year}" if scope == "modern_directory" else "All Directory")
+            )
+            task_id = _begin_inline_task(
+                "release_date_sync",
+                f"Sync Set Release Dates ({scope_lbl})",
+                icon="📅",
+                detail="Queued...",
+            )
+            _update_inline_task(
+                task_id,
+                processed=0,
+                total=0,
+                current=0,
+                percent=0,
+                current_set="",
+                current_item="",
+                scope=scope,
+                min_year=min_year,
+                logs=[],
+                stoppable=True,
+                stop_endpoint="/api/maintenance/release-dates/stop",
+            )
+
+            def _on_progress(st_prog: dict):
+                tot = int(st_prog.get("total") or 0)
+                proc = int(st_prog.get("processed") or 0)
+                pct = min(100, int(round((proc / tot) * 100))) if tot > 0 else 0
+                cur_set = str(st_prog.get("current_set") or "")
+                detail_txt = f"{proc}/{tot}" + (f" • {cur_set}" if cur_set else "")
+                _update_inline_task(
+                    task_id,
+                    processed=proc,
+                    total=tot,
+                    current=proc,
+                    percent=pct,
+                    current_set=cur_set,
+                    current_item=cur_set,
+                    detail=detail_txt,
+                    updated=int(st_prog.get("updated") or 0),
+                    skipped=int(st_prog.get("skipped") or 0),
+                    not_found=int(st_prog.get("not_found") or 0),
+                    errors=int(st_prog.get("errors") or 0),
+                    logs=list(st_prog.get("logs") or []),
+                )
+
+            def _on_complete(_st=None):
                 with _MEM_CACHE_LOCK:
                     _DIR_MEM_CACHE["mtime"] = -1.0
+                _end_inline_task(task_id)
 
             st = start_release_date_sync_job(
                 force_refresh=force_refresh,
-                on_complete=_invalidate_dir_cache,
+                scope=scope,
+                min_year=min_year,
+                on_progress=_on_progress,
+                on_complete=_on_complete,
             )
+            if st.get("already_running"):
+                _end_inline_task(task_id)
             self._send_json({"success": True, **st})
             return
 
         if route == "/api/maintenance/release-dates/stop":
             from Core.release_date_sync import stop_release_date_sync_job
             st = stop_release_date_sync_job()
+            if not st.get("running"):
+                _end_inline_tasks_by_type("release_date_sync")
             self._send_json({"success": True, **st})
             return
 
@@ -4166,6 +4269,20 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
             self._send_json({"success": False, "error": f"Unknown devtools action: {act}"}, status=400)
             return
         if route == "/api/jobs/stop" and isinstance(payload, dict):
+            lane_arg = str(payload.get("lane") or "").strip()
+            task_id_arg = str(payload.get("task_id") or "").strip()
+            job_type_arg = str(payload.get("job_type") or "").strip()
+            if (
+                lane_arg == "release_date_sync"
+                or job_type_arg == "release_date_sync"
+                or (task_id_arg and _is_inline_task_type(task_id_arg, "release_date_sync"))
+            ):
+                from Core.release_date_sync import stop_release_date_sync_job
+                st_stop = stop_release_date_sync_job()
+                if not st_stop.get("running"):
+                    _end_inline_tasks_by_type("release_date_sync")
+                self._send_json({"success": True, "lanes": _get_live_lanes_and_logs()})
+                return
             import cli
             cli.stop_active_job(lane=str(payload.get("lane") or "slot_1"))
             self._send_json({"success": True, "lanes": _get_live_lanes_and_logs()})
