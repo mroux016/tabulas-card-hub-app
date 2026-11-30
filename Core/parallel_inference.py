@@ -1226,13 +1226,22 @@ class ZeroShotParallelInferencer:
         #    Exclude fallback default axes on non-base references whose color or
         #    finish did not match so unrecognized inserts/relics never pollute
         #    the `base_white` or `paper_base` pools.
+        default_color = str(self.taxonomy.get("default_color") or "base_white")
+        default_finish = str(self.taxonomy.get("default_finish") or "paper_base")
+
         color_pools: dict[str, list[np.ndarray]] = {}
         finish_pools: dict[str, list[np.ndarray]] = {}
+        implied_paper_refs: list[np.ndarray] = []
         for ref in all_player_refs + all_peer_refs:
             if ref.taxonomy.is_base or ref.taxonomy.color_matched:
                 color_pools.setdefault(ref.taxonomy.color, []).append(ref.color_vec)
             if ref.taxonomy.is_base or ref.taxonomy.finish_matched:
                 finish_pools.setdefault(ref.taxonomy.finish, []).append(ref.finish_vec)
+            elif ref.taxonomy.color_matched and ref.taxonomy.color != default_color:
+                implied_paper_refs.append(ref.finish_vec)
+
+        if default_finish not in finish_pools and implied_paper_refs:
+            finish_pools[default_finish] = implied_paper_refs
 
         color_protos: dict[str, np.ndarray] = {
             c_key: _l2_normalize(np.mean(vecs, axis=0))
@@ -1300,10 +1309,21 @@ class ZeroShotParallelInferencer:
                     style_delta_sim = _patch_grid_cosine_sim(q_border, synthesized_grid)
 
             # (d) color_sim, finish_sim, and conjunction-aware factorized_score
-            #     Non-base candidates with unmatched color/finish axes must NOT
-            #     inherit similarity from the `base_white` / `paper_base` pools.
+            #     - Unrecognized non-base subsets where neither axis matched keep
+            #       color_sim=None, finish_sim=None, factorized_score=None.
+            #     - Non-base color-only parallels with a distinct color (e.g., "Mini Black Border",
+            #       "Silver Portrait") treat their implied finish as `paper_base` and score
+            #       `finish_sim` against `finish_protos.get("paper_base")` normally.
+            #     - Non-base finish-only parallels (e.g., "Chrome Refractor", "Filagree Foil")
+            #       compute `factorized_score` cleanly from `finish_sim` without a 0.175x crush.
+            implied_paper_finish = bool(
+                not cand_tax.is_base
+                and cand_tax.color_matched
+                and not cand_tax.finish_matched
+                and cand_tax.color != default_color
+            )
             use_color = bool(cand_tax.is_base or cand_tax.color_matched)
-            use_finish = bool(cand_tax.is_base or cand_tax.finish_matched)
+            use_finish = bool(cand_tax.is_base or cand_tax.finish_matched or implied_paper_finish)
             c_proto = color_protos.get(cand_tax.color) if use_color else None
             f_proto = finish_protos.get(cand_tax.finish) if use_finish else None
             color_sim: Optional[float] = _cosine_sim_1d(q_color, c_proto) if c_proto is not None else None
@@ -1314,11 +1334,22 @@ class ZeroShotParallelInferencer:
                 mean_cf = 0.5 * (color_sim + finish_sim)
                 geom_cf = math.sqrt(max(0.0, color_sim) * max(0.0, finish_sim))
                 factorized_score = float(0.35 * mean_cf + 0.65 * geom_cf)
-            elif color_sim is not None:
-                # Single-axis fallback discounted so partial matches cannot beat dual-axis matches
-                factorized_score = float(0.35 * 0.5 * color_sim)
             elif finish_sim is not None:
-                factorized_score = float(0.35 * 0.5 * finish_sim)
+                if not cand_tax.is_base and cand_tax.finish_matched and not cand_tax.color_matched:
+                    # Finish-only parallel (e.g., "Chrome Refractor", "Filagree Foil"):
+                    # score directly from finish_sim without an artificial 0.85 ceiling so
+                    # strong finish matches + style_delta_sim cleanly beat Base and mismatched
+                    # colored foils.
+                    factorized_score = float(max(0.0, finish_sim))
+                else:
+                    factorized_score = float(0.85 * max(0.0, finish_sim))
+            elif color_sim is not None:
+                if implied_paper_finish:
+                    factorized_score = float(0.85 * max(0.0, color_sim))
+                else:
+                    # Non-base default-color without finish (e.g., "Clear /10") stays discounted
+                    # so it cannot masquerade as Base on white paper scans.
+                    factorized_score = float(0.35 * 0.5 * color_sim)
 
             # (e) Optional LocalScannerPrototypeBank integration
             prototype_sim = self._query_prototype_bank(

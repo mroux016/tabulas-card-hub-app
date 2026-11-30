@@ -888,3 +888,352 @@ def test_benchmark_reuses_single_inferencer_instance_per_run(
     assert len(created_ids) == 1
     assert len(infer_instance_ids) == 1 + 2 * 1
     assert set(infer_instance_ids) == {id(supplied)}
+
+
+def test_benchmark_inner_crop_strips_scanner_margins_and_no_inner_crop_flag(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    Verifies default inner-card cropping strips outer dark scanner/sleeve margins
+    before CIELAB calibration and inference, while `--no-inner-crop` disables it.
+    """
+    scans_dir = tmp_path / "padded_scans"
+    ref_dir = tmp_path / "tight_refs"
+    set_ref = ref_dir / "2024_Topps_Allen_and_Ginter"
+    set_scan = scans_dir / "2024_Topps_Allen_and_Ginter"
+
+    styles = [
+        ("Base", "Base"),
+        ("Orange Rainbow Foil", "Orange_Rainbow_Foil"),
+        ("Orange Sandglitter", "Orange_Sandglitter"),
+    ]
+    players = [
+        (1, "10", "Player_A"),
+        (2, "11", "Player_B"),
+        (3, "12", "Player_C"),
+        (4, "13", "Player_D"),
+    ]
+
+    cid = 501
+    for p_seed, cnum, pname in players:
+        for style_label, style_slug in styles:
+            tight_rgb = _render_parallel_card(player_seed=p_seed, parallel_style=style_label, scan_seed=cid)
+            _save_img(
+                set_ref
+                / f"[2024_Topps_Allen_and_Ginter]_[{style_slug}]_[#{cnum}]_[{pname}]_[TCDB{cid}]_F.jpg",
+                tight_rgb,
+            )
+            cid += 1
+
+    # Save full-frame scans surrounded by a thick dark scanner-mat margin (48px top/bot, 40px left/right)
+    for idx, (style_label, style_slug) in enumerate(styles):
+        inner_card = _render_parallel_card(
+            player_seed=1,
+            parallel_style=style_label,
+            scan_seed=9100 + idx,
+            darken_factor=0.86,
+            noise_sigma=1.5,
+        )
+        ch, cw = inner_card.shape[:2]
+        pad_y, pad_x = 48, 40
+        full_frame = np.full((ch + 2 * pad_y, cw + 2 * pad_x, 3), 12, dtype=np.uint8)
+        full_frame[pad_y : pad_y + ch, pad_x : pad_x + cw] = inner_card
+        _save_img(
+            set_scan
+            / f"[2024_Topps_Allen_and_Ginter]_[{style_slug}]_[#10]_[Player_A]_[800000{idx + 1}]_F.png",
+            full_frame,
+        )
+
+    detect_calls: list[tuple[int, int]] = []
+    crop_calls: list[tuple[int, int]] = []
+    real_detect = bench_mod.detect_physical_card_box
+    real_crop = bench_mod._crop_inner_card_for_id
+
+    def _spy_detect(pil_img, *args, **kwargs):
+        detect_calls.append((int(pil_img.height), int(pil_img.width)))
+        return real_detect(pil_img, *args, **kwargs)
+
+    def _spy_crop(img, *args, **kwargs):
+        crop_calls.append((int(img.shape[0]), int(img.shape[1])))
+        return real_crop(img, *args, **kwargs)
+
+    monkeypatch.setattr(bench_mod, "detect_physical_card_box", _spy_detect)
+    monkeypatch.setattr(bench_mod, "_crop_inner_card_for_id", _spy_crop)
+
+    # 1. Default inner_crop=True strips dark margins and recovers 100% Top-1
+    out_cropped = tmp_path / "cropped_report.json"
+    rc_cropped = main(
+        [
+            "--scans-dir",
+            str(scans_dir),
+            "--ref-dir",
+            str(ref_dir),
+            "--out-json",
+            str(out_cropped),
+        ]
+    )
+    assert rc_cropped == 0
+    rep_cropped = json.loads(out_cropped.read_text(encoding="utf-8"))
+    assert rep_cropped["inner_crop"] is True
+    assert len(detect_calls) == 3
+    assert rep_cropped["base_top1"] == 1.0
+    assert rep_cropped["exact_parallel_top1"] == 1.0
+    assert rep_cropped["zeroshot_masked_parallel_top1"] == 1.0
+
+    # 2. --no-inner-crop disables both detect_physical_card_box and _crop_inner_card_for_id
+    detect_calls.clear()
+    crop_calls.clear()
+    out_nocrop = tmp_path / "nocrop_report.json"
+    rc_nocrop = main(
+        [
+            "--scans-dir",
+            str(scans_dir),
+            "--ref-dir",
+            str(ref_dir),
+            "--no-inner-crop",
+            "--out-json",
+            str(out_nocrop),
+        ]
+    )
+    assert rc_nocrop == 0
+    rep_nocrop = json.loads(out_nocrop.read_text(encoding="utf-8"))
+    assert rep_nocrop["inner_crop"] is False
+    assert len(detect_calls) == 0
+    assert len(crop_calls) == 0
+
+
+def test_benchmark_inner_crop_strips_light_ricoh_margins_via_detect_physical_card_box(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    Verifies `_load_scan_rgb_canonical` strips light/gray Ricoh scanner & sleeve
+    margins using `detect_physical_card_box` first (which `_crop_inner_card_for_id`
+    alone skips on bright perimeters), falls back to `_crop_inner_card_for_id` when
+    `detect_physical_card_box` returns a full-frame box, and bypasses cropping with
+    `--no-inner-crop`.
+    """
+    scans_dir = tmp_path / "ricoh_light_scans"
+    ref_dir = tmp_path / "ricoh_tight_refs"
+    set_ref = ref_dir / "2024_Topps_Allen_and_Ginter"
+    set_scan = scans_dir / "2024_Topps_Allen_and_Ginter"
+
+    styles = [
+        ("Base", "Base"),
+        ("Orange Rainbow Foil", "Orange_Rainbow_Foil"),
+        ("Orange Sandglitter", "Orange_Sandglitter"),
+    ]
+    players = [
+        (1, "10", "Player_A"),
+        (2, "11", "Player_B"),
+        (3, "12", "Player_C"),
+        (4, "13", "Player_D"),
+    ]
+
+    cid = 601
+    for p_seed, cnum, pname in players:
+        for style_label, style_slug in styles:
+            tight_rgb = _render_parallel_card(player_seed=p_seed, parallel_style=style_label, scan_seed=cid)
+            _save_img(
+                set_ref
+                / f"[2024_Topps_Allen_and_Ginter]_[{style_slug}]_[#{cnum}]_[{pname}]_[TCDB{cid}]_F.jpg",
+                tight_rgb,
+            )
+            cid += 1
+
+    # Save scans surrounded by a light/gray Ricoh scanner & sleeve margin (RGB 172, 178, 188;
+    # bright enough that _crop_inner_card_for_id alone skips it, requiring detect_physical_card_box)
+    # with a realistic 2px card-edge drop shadow.
+    for idx, (style_label, style_slug) in enumerate(styles):
+        inner_card = _render_parallel_card(
+            player_seed=1,
+            parallel_style=style_label,
+            scan_seed=9200 + idx,
+            darken_factor=0.92,
+            noise_sigma=1.4,
+        )
+        ch, cw = inner_card.shape[:2]
+        pad_y, pad_x = 44, 36
+        light_frame = np.empty((ch + 2 * pad_y, cw + 2 * pad_x, 3), dtype=np.uint8)
+        light_frame[:, :, 0] = 172
+        light_frame[:, :, 1] = 178
+        light_frame[:, :, 2] = 188
+        light_frame[pad_y - 2 : pad_y + ch + 2, pad_x - 2 : pad_x + cw + 2] = (118, 122, 128)
+        light_frame[pad_y : pad_y + ch, pad_x : pad_x + cw] = inner_card
+        _save_img(
+            set_scan
+            / f"[2024_Topps_Allen_and_Ginter]_[{style_slug}]_[#10]_[Player_A]_[810000{idx + 1}]_F.png",
+            light_frame,
+        )
+
+    detect_boxes: list[tuple[int, int, int, int]] = []
+    real_detect = bench_mod.detect_physical_card_box
+
+    def _spy_detect(pil_img, *args, **kwargs):
+        box = real_detect(pil_img, *args, **kwargs)
+        detect_boxes.append(tuple(int(v) for v in box))
+        return box
+
+    monkeypatch.setattr(bench_mod, "detect_physical_card_box", _spy_detect)
+
+    # 1. Default inner_crop=True strips light Ricoh margins via detect_physical_card_box -> 100% Top-1
+    out_cropped = tmp_path / "ricoh_cropped.json"
+    rc_cropped = main(
+        [
+            "--scans-dir",
+            str(scans_dir),
+            "--ref-dir",
+            str(ref_dir),
+            "--out-json",
+            str(out_cropped),
+        ]
+    )
+    assert rc_cropped == 0
+    rep_cropped = json.loads(out_cropped.read_text(encoding="utf-8"))
+    assert rep_cropped["inner_crop"] is True
+    assert len(detect_boxes) == 3
+    # Confirm detect_physical_card_box actually tightened the light-margin scans
+    assert any(x1 > 5 or y1 > 5 for x1, y1, _x2, _y2 in detect_boxes)
+    assert rep_cropped["base_top1"] == 1.0
+    assert rep_cropped["exact_parallel_top1"] == 1.0
+    assert rep_cropped["zeroshot_masked_parallel_top1"] == 1.0
+
+    # 2. --no-inner-crop skips detect_physical_card_box completely
+    detect_boxes.clear()
+    out_nocrop = tmp_path / "ricoh_nocrop.json"
+    rc_nocrop = main(
+        [
+            "--scans-dir",
+            str(scans_dir),
+            "--ref-dir",
+            str(ref_dir),
+            "--no-inner-crop",
+            "--out-json",
+            str(out_nocrop),
+        ]
+    )
+    assert rc_nocrop == 0
+    rep_nocrop = json.loads(out_nocrop.read_text(encoding="utf-8"))
+    assert rep_nocrop["inner_crop"] is False
+    assert len(detect_boxes) == 0
+
+    # 3. Fallback check: if detect_physical_card_box returns full frame, falls back to _crop_inner_card_for_id
+    fallback_calls: list[tuple[int, int]] = []
+    real_crop = bench_mod._crop_inner_card_for_id
+
+    def _full_frame_detect(pil_img, *args, **kwargs):
+        return (0, 0, pil_img.width, pil_img.height)
+
+    def _spy_fallback_crop(img, *args, **kwargs):
+        fallback_calls.append((int(img.shape[0]), int(img.shape[1])))
+        return real_crop(img, *args, **kwargs)
+
+    monkeypatch.setattr(bench_mod, "detect_physical_card_box", _full_frame_detect)
+    monkeypatch.setattr(bench_mod, "_crop_inner_card_for_id", _spy_fallback_crop)
+
+    sample_scan = next(set_scan.glob("*_F.png"))
+    res_fb = bench_mod._load_scan_rgb_canonical(sample_scan, {}, inner_crop=True)
+    assert res_fb.shape == (784, 560, 3)
+    assert len(fallback_calls) == 1
+
+
+def test_benchmark_include_and_exclude_subsets_cli(tmp_path: Path) -> None:
+    """
+    Verifies `--exclude-subsets` cleanly removes front-identical size/back subsets
+    (`Mini`, `Mini A&G Back`) and standalone inserts (`Career 250`) from both
+    evaluated scans and candidate pools without colliding with `Mini Black Border`,
+    and `--include-subsets` restricts evaluated scans as expected.
+    """
+    scans_dir, ref_dir = _build_synthetic_benchmark_fixture(tmp_path)
+    topps_ref_sub = ref_dir / "2026_Topps_Baseball"
+    topps_scan_sub = scans_dir / "2026_Topps_Baseball"
+
+    # Add front-identical size/back subsets ("Mini", "Mini_A&G_Back") and insert ("Career_250")
+    # plus a genuine visual Mini parallel ("Mini_Black_Border" using Black Sandglitter border)
+    base_ref_img = _render_parallel_card(player_seed=1, parallel_style="Base", scan_seed=101)
+    for decoy_slug in ("Mini", "Mini_A&G_Back", "Career_250"):
+        _save_img(
+            topps_ref_sub
+            / f"[2026_Topps_Baseball]_[{decoy_slug}]_[#10]_[Player_A]_[TCDB950_{decoy_slug}]_F.jpg",
+            base_ref_img,
+        )
+        _save_img(
+            topps_scan_sub
+            / f"[2026_Topps_Baseball]_[{decoy_slug}]_[#10]_[Player_A]_[770_{decoy_slug}]_F.png",
+            base_ref_img,
+        )
+
+    # Also add Mini_Black_Border references + scan to ensure excluding "Mini" does NOT exclude "Mini Black Border"
+    for idx, (p_seed, cnum, pname) in enumerate([(1, "10", "Player_A"), (2, "11", "Player_B")]):
+        mbb_ref = _render_parallel_card(player_seed=p_seed, parallel_style="Black Sandglitter", scan_seed=960 + idx)
+        _save_img(
+            topps_ref_sub
+            / f"[2026_Topps_Baseball]_[Mini_Black_Border]_[#{cnum}]_[{pname}]_[TCDB96{idx}]_F.jpg",
+            mbb_ref,
+        )
+    mbb_scan = _render_parallel_card(
+        player_seed=1,
+        parallel_style="Black Sandglitter",
+        scan_seed=970,
+        darken_factor=0.86,
+        noise_sigma=1.4,
+    )
+    _save_img(
+        topps_scan_sub / "[2026_Topps_Baseball]_[Mini_Black_Border]_[#10]_[Player_A]_[770999]_F.png",
+        mbb_scan,
+    )
+
+    # 1. --exclude-subsets via CLI removes Mini, Mini A&G Back, Career 250 while keeping Mini Black Border
+    out_excl = tmp_path / "excluded.json"
+    rc_excl = main(
+        [
+            "--scans-dir",
+            str(scans_dir),
+            "--ref-dir",
+            str(ref_dir),
+            "--set-filter",
+            "2026 Topps Baseball",
+            "--exclude-subsets",
+            "Mini, Mini A&G Back, Career 250",
+            "--out-json",
+            str(out_excl),
+        ]
+    )
+    assert rc_excl == 0
+    rep_excl = json.loads(out_excl.read_text(encoding="utf-8"))
+    assert rep_excl["exclude_subsets"] == ["Mini", "Mini A&G Back", "Career 250"]
+    assert rep_excl["include_subsets"] == []
+    # 1 Base + 4 Parallels (Orange Rainbow Foil, Black Sandglitter, Orange Sandglitter, Mini Black Border) = 5
+    assert rep_excl["base_count"] == 1
+    assert rep_excl["parallel_count"] == 4
+    assert rep_excl["evaluated_cards"] == 5
+    assert rep_excl["base_top1"] == 1.0
+
+    # 2. --include-subsets via CLI evaluates ONLY the requested subsets
+    out_incl = tmp_path / "included.json"
+    rc_incl = main(
+        [
+            "--scans-dir",
+            str(scans_dir),
+            "--ref-dir",
+            str(ref_dir),
+            "--set-filter",
+            "2026 Topps Baseball",
+            "--include-subsets",
+            "Base, Orange Sandglitter",
+            "--exclude-subsets",
+            "Mini, Mini A&G Back, Career 250",
+            "--out-json",
+            str(out_incl),
+        ]
+    )
+    assert rc_incl == 0
+    rep_incl = json.loads(out_incl.read_text(encoding="utf-8"))
+    assert rep_incl["include_subsets"] == ["Base", "Orange Sandglitter"]
+    assert rep_incl["base_count"] == 1
+    assert rep_incl["parallel_count"] == 1
+    assert rep_incl["evaluated_cards"] == 2
+    assert rep_incl["base_top1"] == 1.0
+    assert rep_incl["exact_parallel_top1"] == 1.0
+    assert rep_incl["zeroshot_masked_parallel_top1"] == 1.0

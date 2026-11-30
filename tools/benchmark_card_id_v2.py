@@ -29,6 +29,7 @@ if str(_REPO_ROOT) not in sys.path:
 
 import cv2
 import numpy as np
+from PIL import Image
 
 from Core.color_calibration import calibrate_scan_to_reference
 from Core.config import (
@@ -43,6 +44,7 @@ from Core.parallel_inference import (
     ZeroShotParallelInferencer,
     decompose_parallel_name,
 )
+from Core.vision_grader import _crop_inner_card_for_id, detect_physical_card_box
 
 _IMAGE_EXTS = {".jpg", ".jpeg", ".png"}
 _CANONICAL_SIZE_WH = (560, 784)  # (width, height) portrait 2.5" x 3.5"
@@ -146,15 +148,42 @@ def _matches_set_filter(record: _ParsedCardFile, set_filter: str) -> bool:
     return False
 
 
-def _load_rgb_canonical(path: Path, cache: dict[Path, np.ndarray]) -> np.ndarray:
-    """
-    Loads an image strictly read-only into an in-memory RGB uint8 ndarray
-    resized to `(560, 784)` (`width=560, height=784`) using `cv2.INTER_AREA`.
-    """
-    cached = cache.get(path)
-    if cached is not None:
-        return cached
+def _parse_subset_filter_list(raw_filter: Optional[str | Sequence[str]]) -> list[str]:
+    if raw_filter is None:
+        return []
+    parts = [raw_filter] if isinstance(raw_filter, str) else list(raw_filter)
+    out: list[str] = []
+    for part in parts:
+        for token in str(part or "").split(","):
+            cleaned = token.strip()
+            if cleaned:
+                out.append(cleaned)
+    return out
 
+
+def _normalize_subset_token(text: str) -> str:
+    return " ".join(str(text or "").replace("_", " ").strip().lower().split())
+
+
+def _subset_matches_filter(
+    subset_name: str,
+    set_name: str,
+    filter_tokens: Sequence[str],
+) -> bool:
+    if not filter_tokens:
+        return False
+    sub_norm = _normalize_subset_token(subset_name)
+    sub_canon = canonical_subset_key(subset_name, set_name)
+    for tok in filter_tokens:
+        if _normalize_subset_token(tok) == sub_norm:
+            return True
+        tok_canon = canonical_subset_key(tok, set_name)
+        if tok_canon and sub_canon == tok_canon:
+            return True
+    return False
+
+
+def _decode_rgb_readonly(path: Path) -> np.ndarray:
     raw_bytes = np.fromfile(str(path), dtype=np.uint8)
     bgr = cv2.imdecode(raw_bytes, cv2.IMREAD_COLOR) if raw_bytes.size > 0 else None
     if bgr is not None:
@@ -164,13 +193,100 @@ def _load_rgb_canonical(path: Path, cache: dict[Path, np.ndarray]) -> np.ndarray
 
         with Image.open(path) as pil_im:
             rgb = np.asarray(pil_im.convert("RGB"), dtype=np.uint8)
+    return np.ascontiguousarray(rgb, dtype=np.uint8)
 
+
+def _resize_to_canonical(rgb: np.ndarray) -> np.ndarray:
     if (rgb.shape[1], rgb.shape[0]) != _CANONICAL_SIZE_WH:
         rgb = cv2.resize(rgb, _CANONICAL_SIZE_WH, interpolation=cv2.INTER_AREA)
+    return np.ascontiguousarray(rgb, dtype=np.uint8)
 
-    rgb = np.ascontiguousarray(rgb, dtype=np.uint8)
+
+def _interior_zncc(img_a: np.ndarray, img_b: np.ndarray) -> float:
+    """Computes zero-mean normalized cross-correlation over the central [18%, 82%] interior."""
+    h, w = img_a.shape[:2]
+    if img_b.shape[:2] != (h, w) or h < 16 or w < 16:
+        return 0.0
+    y1, y2 = int(round(h * 0.18)), int(round(h * 0.82))
+    x1, x2 = int(round(w * 0.18)), int(round(w * 0.82))
+    ga = cv2.cvtColor(img_a[y1:y2, x1:x2], cv2.COLOR_RGB2GRAY).astype(np.float32)
+    gb = cv2.cvtColor(img_b[y1:y2, x1:x2], cv2.COLOR_RGB2GRAY).astype(np.float32)
+    ga -= float(np.mean(ga))
+    gb -= float(np.mean(gb))
+    denom = float(np.linalg.norm(ga) * np.linalg.norm(gb))
+    if denom < 1e-6:
+        return 0.0
+    return float(np.sum(ga * gb) / denom)
+
+
+def _load_rgb_canonical(path: Path, cache: dict[Path, np.ndarray]) -> np.ndarray:
+    """
+    Loads an image strictly read-only into an in-memory RGB uint8 ndarray
+    resized to `(560, 784)` (`width=560, height=784`) using `cv2.INTER_AREA`.
+    """
+    cached = cache.get(path)
+    if cached is not None:
+        return cached
+
+    rgb = _resize_to_canonical(_decode_rgb_readonly(path))
     cache[path] = rgb
     return rgb
+
+
+def _load_scan_rgb_canonical(
+    path: Path,
+    raw_cache: dict[Path, np.ndarray],
+    inner_crop: bool = True,
+    ref_anchor_rgb: Optional[np.ndarray] = None,
+) -> np.ndarray:
+    """
+    Loads a query scan strictly read-only, optionally stripping outer scanner/sleeve
+    margins (both light/gray Ricoh beds and dark scanner mats) via
+    `detect_physical_card_box(Image.fromarray(scan_rgb))` first, falling back to
+    `_crop_inner_card_for_id(scan_rgb)` / full image before resizing to `(560, 784)`.
+    Guards against over-cropping into the portrait of dark-bordered cards (`Black Sandglitter`,
+    `Mini Black Border`) when an anchor reference card is available.
+    """
+    raw_rgb = raw_cache.get(path)
+    if raw_rgb is None:
+        raw_rgb = _decode_rgb_readonly(path)
+        raw_cache[path] = raw_rgb
+
+    if not inner_crop:
+        return _resize_to_canonical(raw_rgb)
+
+    cropped_rgb: Optional[np.ndarray] = None
+    h, w = raw_rgb.shape[:2]
+    if h >= 60 and w >= 60:
+        try:
+            box = detect_physical_card_box(Image.fromarray(raw_rgb))
+            if isinstance(box, (tuple, list)) and len(box) == 4:
+                x1, y1, x2, y2 = (int(v) for v in box)
+                x1 = max(0, min(w - 1, x1))
+                y1 = max(0, min(h - 1, y1))
+                x2 = max(x1 + 1, min(w, x2))
+                y2 = max(y1 + 1, min(h, y2))
+                bw, bh = x2 - x1, y2 - y1
+                area_ratio = float(bw * bh) / max(1.0, float(w * h))
+                strictly_tighter = (x1 > 0 or y1 > 0 or x2 < w or y2 < h)
+                if strictly_tighter and bw >= 48 and bh >= 48 and 0.25 <= area_ratio <= 0.99:
+                    cropped_rgb = np.ascontiguousarray(raw_rgb[y1:y2, x1:x2], dtype=np.uint8)
+        except Exception:
+            cropped_rgb = None
+
+    if cropped_rgb is None:
+        cropped_rgb = _crop_inner_card_for_id(raw_rgb)
+
+    cropped_canon = _resize_to_canonical(cropped_rgb)
+
+    if cropped_rgb.shape[:2] != raw_rgb.shape[:2] and ref_anchor_rgb is not None:
+        raw_canon = _resize_to_canonical(raw_rgb)
+        zncc_raw = _interior_zncc(raw_canon, ref_anchor_rgb)
+        zncc_cropped = _interior_zncc(cropped_canon, ref_anchor_rgb)
+        if zncc_cropped < zncc_raw - 0.05:
+            return raw_canon
+
+    return cropped_canon
 
 
 def _select_peer_card_keys(
@@ -348,6 +464,9 @@ def run_benchmark(
     max_base: Optional[int] = None,
     max_parallels: Optional[int] = None,
     parallels_only: bool = False,
+    inner_crop: bool = True,
+    include_subsets: Optional[str | Sequence[str]] = None,
+    exclude_subsets: Optional[str | Sequence[str]] = None,
 ) -> dict[str, Any]:
     """
     Runs the strictly read-only Card ID v2 benchmark over `scans_dir` against `ref_dir`.
@@ -355,6 +474,9 @@ def run_benchmark(
     """
     scans_root = Path(scans_dir)
     refs_root = Path(ref_dir)
+
+    include_tokens = _parse_subset_filter_list(include_subsets)
+    exclude_tokens = _parse_subset_filter_list(exclude_subsets)
 
     all_scans = _iter_front_card_files(scans_root)
     all_refs = _iter_front_card_files(refs_root)
@@ -372,12 +494,16 @@ def run_benchmark(
             sub_map[sub_key] = display_name
 
     for ref in all_refs:
+        if exclude_tokens and _subset_matches_filter(ref.subset_name, ref.set_name, exclude_tokens):
+            continue
         _register_subset_display(ref.set_key, ref.subset_key, ref.subset_name)
         ref_index.setdefault(ref.set_key, {}).setdefault(ref.card_key, {}).setdefault(
             ref.subset_key, []
         ).append(ref.path)
 
     for scan in all_scans:
+        if exclude_tokens and _subset_matches_filter(scan.subset_name, scan.set_name, exclude_tokens):
+            continue
         _register_subset_display(scan.set_key, scan.subset_key, scan.subset_name)
 
     # Build per-set deduplicated candidate_parallels (Base first when present)
@@ -405,8 +531,14 @@ def run_benchmark(
         extractor = PatchEmbeddingExtractor(model_path=resolved_model_path)
         engine = ZeroShotParallelInferencer(extractor=extractor)
 
-    # Apply --set-filter then deterministic stratified sampling / --max-cards cap
-    filtered_scans = [s for s in all_scans if _matches_set_filter(s, set_filter)]
+    # Apply --set-filter, --include-subsets / --exclude-subsets, then stratified sampling / --max-cards cap
+    filtered_scans = [
+        s
+        for s in all_scans
+        if _matches_set_filter(s, set_filter)
+        and (not include_tokens or _subset_matches_filter(s.subset_name, s.set_name, include_tokens))
+        and (not exclude_tokens or not _subset_matches_filter(s.subset_name, s.set_name, exclude_tokens))
+    ]
     cap = max(0, int(max_cards or 0))
     eval_scans = _select_eval_scans(
         scans=filtered_scans,
@@ -418,6 +550,7 @@ def run_benchmark(
     )
 
     img_cache: dict[Path, np.ndarray] = {}
+    raw_scan_cache: dict[Path, np.ndarray] = {}
 
     base_count = 0
     base_correct = 0
@@ -481,8 +614,19 @@ def run_benchmark(
             if p_entry:
                 peer_refs[peer_ck] = p_entry
 
-        # Load query scan and apply interior-anchored CIELAB calibration when Player Base ref exists
-        query_rgb = _load_rgb_canonical(scan.path, img_cache)
+        # Load query scan (stripping outer scanner/sleeve margins by default) and apply
+        # interior-anchored CIELAB calibration when Player Base ref exists
+        ref_anchor_rgb = player_base_rgb
+        if ref_anchor_rgb is None and player_refs:
+            first_ref_val = next(iter(player_refs.values()))
+            ref_anchor_rgb = first_ref_val[0] if isinstance(first_ref_val, list) else first_ref_val
+
+        query_rgb = _load_scan_rgb_canonical(
+            scan.path,
+            raw_scan_cache,
+            inner_crop=bool(inner_crop),
+            ref_anchor_rgb=ref_anchor_rgb,
+        )
         if player_base_rgb is not None:
             calibrated_query_rgb = calibrate_scan_to_reference(
                 query_rgb,
@@ -598,6 +742,9 @@ def run_benchmark(
         "max_base": None if max_base is None else max(0, int(max_base)),
         "max_parallels": None if max_parallels is None else max(0, int(max_parallels)),
         "parallels_only": bool(parallels_only),
+        "inner_crop": bool(inner_crop),
+        "include_subsets": include_tokens,
+        "exclude_subsets": exclude_tokens,
         "model_path": str(
             resolved_model_path
             if resolved_model_path is not None
@@ -668,6 +815,32 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         help="Evaluate only non-Base parallel scans (skip all Base scans).",
     )
     parser.add_argument(
+        "--inner-crop",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help=(
+            "Strip outer scanner/sleeve margins from query scans using "
+            "detect_physical_card_box (with _crop_inner_card_for_id fallback) "
+            "before calibration and inference "
+            "(enabled by default; pass --no-inner-crop to disable)."
+        ),
+    )
+    parser.add_argument(
+        "--include-subsets",
+        type=str,
+        default="",
+        help="Optional comma-separated list of subset names to include in evaluation.",
+    )
+    parser.add_argument(
+        "--exclude-subsets",
+        type=str,
+        default="",
+        help=(
+            "Optional comma-separated list of subset names to exclude from evaluation "
+            "and candidate pools (e.g., 'Mini, Mini A&G Back')."
+        ),
+    )
+    parser.add_argument(
         "--model-path",
         type=Path,
         default=None,
@@ -700,6 +873,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         max_base=args.max_base,
         max_parallels=args.max_parallels,
         parallels_only=args.parallels_only,
+        inner_crop=args.inner_crop,
+        include_subsets=args.include_subsets,
+        exclude_subsets=args.exclude_subsets,
     )
     return 0
 

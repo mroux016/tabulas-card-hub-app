@@ -213,12 +213,16 @@
       "synonyms": [
         "rainbow foilboard",
         "rainbow foil",
+        "filagree foil",
+        "filigree foil",
         "prism foil",
         "silver foil",
         "gold foil",
         "color foil",
         "foil board",
         "foilboard",
+        "filagree",
+        "filigree",
         "rainbow",
         "foil"
       ]
@@ -243,11 +247,14 @@
       "synonyms": [
         "negative refractor",
         "atomic refractor",
+        "chrome refractors",
         "chrome refractor",
         "superfractor",
+        "refractors",
         "refractor",
         "x-fractor",
         "xfractor",
+        "chrome",
         "prizm",
         "prism",
         "hyper"
@@ -288,6 +295,7 @@
       "label": "Shimmer",
       "synonyms": [
         "shimmer refractor",
+        "chrome shimmer",
         "shimmer foil",
         "mini-diamond",
         "mini diamond",
@@ -300,6 +308,8 @@
       "synonyms": [
         "raywave refractor",
         "wave refractor",
+        "chrome wave",
+        "chrome lava",
         "ray-wave",
         "ray wave",
         "raywave",
@@ -314,6 +324,7 @@
       "synonyms": [
         "silver pack mojo",
         "mojo refractor",
+        "chrome mojo",
         "geometric",
         "mosaic",
         "scope",
@@ -325,6 +336,7 @@
       "label": "Pulsar",
       "synonyms": [
         "pulsar refractor",
+        "chrome pulsar",
         "starburst",
         "pulsar",
         "cosmic",

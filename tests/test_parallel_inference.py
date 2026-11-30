@@ -140,6 +140,55 @@ def _render_parallel_card(
         dark_pit = -rng.uniform(35.0, 75.0, size=(h, w, 1)).astype(np.float32) * dark_pit_mask
         border_canvas = border_canvas + grain + sparkle_amp + dark_pit
 
+    elif style_low == "filagree foil":
+        # Neutral metallic foil border with smooth diagonal iridescent rainbow sheen
+        base_rgb = np.array([196.0, 198.0, 204.0], dtype=np.float32)
+        phase = 2.0 * np.pi * (1.8 * xx + 1.4 * yy) + float(rng.uniform(-0.15, 0.15))
+        sheen_r = 24.0 * np.sin(phase)
+        sheen_g = 26.0 * np.sin(phase + 2.094)
+        sheen_b = 28.0 * np.sin(phase + 4.188)
+        spec_band = 16.0 * np.cos(2.0 * np.pi * (1.2 * xx - 0.9 * yy))
+        border_canvas[:, :, 0] = base_rgb[0] + sheen_r + spec_band
+        border_canvas[:, :, 1] = base_rgb[1] + sheen_g + 0.9 * spec_band
+        border_canvas[:, :, 2] = base_rgb[2] + sheen_b + 0.8 * spec_band
+
+    elif style_low == "filagree blue foil":
+        # Vivid blue foil border with the same diagonal iridescent rainbow sheen
+        base_rgb = np.array([34.0, 96.0, 224.0], dtype=np.float32)
+        phase = 2.0 * np.pi * (1.8 * xx + 1.4 * yy) + float(rng.uniform(-0.15, 0.15))
+        sheen_r = 20.0 * np.sin(phase)
+        sheen_g = 24.0 * np.sin(phase + 2.094)
+        sheen_b = 26.0 * np.sin(phase + 4.188)
+        spec_band = 16.0 * np.cos(2.0 * np.pi * (1.2 * xx - 0.9 * yy))
+        border_canvas[:, :, 0] = base_rgb[0] + sheen_r + 0.6 * spec_band
+        border_canvas[:, :, 1] = base_rgb[1] + sheen_g + 0.8 * spec_band
+        border_canvas[:, :, 2] = base_rgb[2] + sheen_b + spec_band
+
+    elif style_low == "chrome refractor":
+        # Mid-silver/gray metallic chrome border with strong directional refractor bands
+        base_rgb = np.array([138.0, 142.0, 150.0], dtype=np.float32)
+        phase = 2.0 * np.pi * (2.3 * xx - 1.8 * yy) + float(rng.uniform(-0.15, 0.15))
+        sheen_r = 38.0 * np.sin(phase)
+        sheen_g = 38.0 * np.sin(phase + 2.094)
+        sheen_b = 40.0 * np.sin(phase + 4.188)
+        border_canvas[:, :, 0] = base_rgb[0] + sheen_r
+        border_canvas[:, :, 1] = base_rgb[1] + sheen_g
+        border_canvas[:, :, 2] = base_rgb[2] + sheen_b
+
+    elif style_low == "mini black border":
+        # Smooth matte black paper border (color=black, finish=paper_base)
+        border_canvas[:, :, 0] = 24.0
+        border_canvas[:, :, 1] = 24.0
+        border_canvas[:, :, 2] = 28.0
+        border_canvas += rng.normal(0.0, 0.8, size=(h, w, 3)).astype(np.float32)
+
+    elif style_low == "silver portrait":
+        # Smooth matte silver/gray paper border (color=silver, finish=paper_base)
+        border_canvas[:, :, 0] = 172.0
+        border_canvas[:, :, 1] = 175.0
+        border_canvas[:, :, 2] = 182.0
+        border_canvas += rng.normal(0.0, 0.9, size=(h, w, 3)).astype(np.float32)
+
     else:
         raise ValueError(f"Unsupported synthetic style: {parallel_style}")
 
@@ -1169,3 +1218,227 @@ def test_reference_embedding_cache_avoids_redundant_extractions_and_is_bounded()
     # clear_ref_cache resets entries and counters
     bounded_inf.clear_ref_cache()
     assert bounded_inf.ref_cache_stats == {"size": 0, "max_size": 3, "hits": 0, "misses": 0}
+
+
+# ==============================================================================
+# TESTS: SINGLE-AXIS PARALLELS (FINISH-ONLY & COLOR-ONLY) VS UNRECOGNIZED SUBSETS
+# ==============================================================================
+@pytest.mark.parametrize(
+    ("raw", "exp_color", "exp_finish", "exp_base", "exp_color_matched", "exp_finish_matched"),
+    [
+        ("Filagree Foil", "base_white", "rainbow_foil", False, False, True),
+        ("Filigree Foil", "base_white", "rainbow_foil", False, False, True),
+        ("Filagree", "base_white", "rainbow_foil", False, False, True),
+        ("Filagree Blue Foil", "blue", "rainbow_foil", False, True, True),
+        ("Chrome Refractor", "base_white", "refractor", False, False, True),
+        ("Chrome", "base_white", "refractor", False, False, True),
+        ("Mini Black Border", "black", "paper_base", False, True, False),
+        ("Silver Portrait", "silver", "paper_base", False, True, False),
+        ("Autograph Relics", "base_white", "paper_base", False, False, False),
+        ("Career 250", "base_white", "paper_base", False, False, False),
+        ("Framed Mini Relics", "base_white", "paper_base", False, False, False),
+    ],
+)
+def test_allen_and_ginter_taxonomy_decomposition(
+    raw: str,
+    exp_color: str,
+    exp_finish: str,
+    exp_base: bool,
+    exp_color_matched: bool,
+    exp_finish_matched: bool,
+) -> None:
+    match = decompose_parallel_name(raw)
+    assert match.color == exp_color
+    assert match.finish == exp_finish
+    assert match.is_base is exp_base
+    assert match.color_matched is exp_color_matched
+    assert match.finish_matched is exp_finish_matched
+
+
+def test_single_axis_finish_only_parallels_not_crushed_and_win() -> None:
+    """
+    Verifies finish-only parallels (`Filagree Foil`, `Chrome Refractor`) are NOT
+    crushed by a 0.175 penalty:
+      - `Filagree Foil` beats `Filagree Blue Foil` and `Base` on a non-blue Filagree Foil scan.
+      - `Chrome Refractor` beats `Base` on a Chrome Refractor scan.
+    """
+    inferencer = ZeroShotParallelInferencer(auto_discover_model=False)
+
+    # 1. Non-blue Filagree Foil scan (leave-one-out: Player A only has Base)
+    player_a_refs = {
+        "Base": _render_parallel_card(player_seed=1, parallel_style="Base", scan_seed=10),
+    }
+    peer_refs_foil = {
+        f"Peer_{idx}": {
+            "Base": _render_parallel_card(player_seed=2 + idx, parallel_style="Base", scan_seed=20 + idx),
+            "Filagree Foil": _render_parallel_card(
+                player_seed=2 + idx, parallel_style="Filagree Foil", scan_seed=30 + idx
+            ),
+            "Filagree Blue Foil": _render_parallel_card(
+                player_seed=2 + idx, parallel_style="Filagree Blue Foil", scan_seed=40 + idx
+            ),
+        }
+        for idx in range(3)
+    }
+    query_filagree = _render_parallel_card(player_seed=1, parallel_style="Filagree Foil", scan_seed=701)
+
+    ranked_foil = inferencer.infer(
+        query_rgb=query_filagree,
+        candidate_parallels=["Base", "Filagree Blue Foil", "Filagree Foil", "Framed Mini Relics"],
+        player_refs=player_a_refs,
+        peer_refs=peer_refs_foil,
+        set_name="2024 Topps Allen & Ginter",
+        card_number="1",
+    )
+    by_foil = {r.subset_name: r for r in ranked_foil}
+    ff_res = by_foil["Filagree Foil"]
+    fbf_res = by_foil["Filagree Blue Foil"]
+    base_res = by_foil["Base"]
+    fmr_res = by_foil["Framed Mini Relics"]
+
+    assert ranked_foil[0].subset_name == "Filagree Foil"
+    assert ff_res.finish_sim is not None and ff_res.finish_sim > 0.85
+    # Must NOT be crushed to 0.175 * finish_sim or capped at 0.85 * finish_sim
+    assert ff_res.factorized_score is not None
+    assert ff_res.factorized_score > 0.85
+    assert ff_res.factorized_score > 0.85 * ff_res.finish_sim + 0.05
+    assert ff_res.factorized_score == pytest.approx(max(0.0, ff_res.finish_sim), abs=1e-5)
+    assert ff_res.style_delta_sim is not None and fbf_res.style_delta_sim is not None
+    assert ff_res.style_delta_sim > fbf_res.style_delta_sim
+    assert ff_res.total_score > fbf_res.total_score + 0.15
+    assert ff_res.total_score > base_res.total_score + 0.15
+    assert fmr_res.factorized_score is None
+
+    # 2. Chrome Refractor scan beats Base (both with peers and without direct ref)
+    peer_refs_chrome = {
+        f"Peer_{idx}": {
+            "Base": _render_parallel_card(player_seed=2 + idx, parallel_style="Base", scan_seed=50 + idx),
+            "Chrome Refractor": _render_parallel_card(
+                player_seed=2 + idx, parallel_style="Chrome Refractor", scan_seed=60 + idx
+            ),
+        }
+        for idx in range(3)
+    }
+    query_chrome = _render_parallel_card(player_seed=1, parallel_style="Chrome Refractor", scan_seed=702)
+    ranked_chrome = inferencer.infer(
+        query_rgb=query_chrome,
+        candidate_parallels=["Base", "Chrome Refractor", "Autograph Relics"],
+        player_refs=player_a_refs,
+        peer_refs=peer_refs_chrome,
+        set_name="2024 Topps Allen & Ginter",
+        card_number="1",
+    )
+    by_chrome = {r.subset_name: r for r in ranked_chrome}
+    cr_res = by_chrome["Chrome Refractor"]
+    assert ranked_chrome[0].subset_name == "Chrome Refractor"
+    assert cr_res.finish_sim is not None and cr_res.finish_sim > 0.85
+    assert cr_res.factorized_score is not None and cr_res.factorized_score > 0.85
+    assert cr_res.factorized_score > 0.85 * cr_res.finish_sim + 0.05
+    assert cr_res.factorized_score == pytest.approx(max(0.0, cr_res.finish_sim), abs=1e-5)
+    assert cr_res.total_score > by_chrome["Base"].total_score + 0.20
+
+
+def test_single_axis_color_only_parallels_use_implied_paper_base_and_unrecognized_stay_none() -> None:
+    """
+    Verifies color-only parallels (`Mini Black Border`, `Silver Portrait`) score
+    `finish_sim` against `paper_base` normally without a 0.175 penalty, while
+    unrecognized non-base subsets (`Autograph Relics`, `Framed Mini Relics`, `Career 250`)
+    still return `factorized_score = None` and lose decisively to `Base` on a Base scan.
+    """
+    inferencer = ZeroShotParallelInferencer(auto_discover_model=False)
+
+    # Player A has Base + Black Sandglitter (provides `black` color proto even with zero Mini Black Border refs!)
+    player_a_refs = {
+        "Base": _render_parallel_card(player_seed=1, parallel_style="Base", scan_seed=10),
+        "Black Sandglitter": _render_parallel_card(player_seed=1, parallel_style="Black Sandglitter", scan_seed=12),
+    }
+    peer_refs = {
+        "Peer_B": {
+            "Base": _render_parallel_card(player_seed=2, parallel_style="Base", scan_seed=20),
+            "Silver Portrait": _render_parallel_card(player_seed=2, parallel_style="Silver Portrait", scan_seed=30),
+            "Framed Mini Relics": _render_parallel_card(player_seed=2, parallel_style="Black Sandglitter", scan_seed=40),
+        },
+        "Peer_C": {
+            "Base": _render_parallel_card(player_seed=3, parallel_style="Base", scan_seed=21),
+            "Silver Portrait": _render_parallel_card(player_seed=3, parallel_style="Silver Portrait", scan_seed=31),
+        },
+    }
+    candidates = [
+        "Base",
+        "Black Sandglitter",
+        "Mini Black Border",
+        "Silver Portrait",
+        "Autograph Relics",
+        "Framed Mini Relics",
+        "Career 250",
+    ]
+
+    # 1. Mini Black Border scan (pure zero-shot compositional: black from Black Sandglitter + implied paper_base!)
+    query_mbb = _render_parallel_card(player_seed=1, parallel_style="Mini Black Border", scan_seed=801)
+    ranked_mbb = inferencer.infer(
+        query_rgb=query_mbb,
+        candidate_parallels=candidates,
+        player_refs=player_a_refs,
+        peer_refs=peer_refs,
+    )
+    by_mbb = {r.subset_name: r for r in ranked_mbb}
+    mbb_res = by_mbb["Mini Black Border"]
+    assert ranked_mbb[0].subset_name == "Mini Black Border"
+    assert mbb_res.color_sim is not None and mbb_res.color_sim > 0.85
+    assert mbb_res.finish_sim is not None and mbb_res.finish_sim > 0.85
+    assert mbb_res.factorized_score is not None and mbb_res.factorized_score > 0.85
+    assert by_mbb["Black Sandglitter"].factorized_score is not None
+    assert mbb_res.factorized_score > by_mbb["Black Sandglitter"].factorized_score + 0.15
+    assert mbb_res.total_score > by_mbb["Black Sandglitter"].total_score
+    assert mbb_res.total_score > by_mbb["Base"].total_score + 0.25
+
+    # Also verify leave-one-out with peer Mini Black Border refs wins by a wide total_score margin
+    peer_refs_with_mbb = {
+        **peer_refs,
+        "Peer_D": {
+            "Base": _render_parallel_card(player_seed=4, parallel_style="Base", scan_seed=22),
+            "Mini Black Border": _render_parallel_card(player_seed=4, parallel_style="Mini Black Border", scan_seed=32),
+        },
+    }
+    ranked_mbb_peer = inferencer.infer(
+        query_rgb=query_mbb,
+        candidate_parallels=candidates,
+        player_refs=player_a_refs,
+        peer_refs=peer_refs_with_mbb,
+    )
+    by_mbb_peer = {r.subset_name: r for r in ranked_mbb_peer}
+    assert ranked_mbb_peer[0].subset_name == "Mini Black Border"
+    assert by_mbb_peer["Mini Black Border"].total_score > by_mbb_peer["Black Sandglitter"].total_score + 0.12
+
+    # 2. Silver Portrait scan (color=silver + implied finish=paper_base)
+    query_sp = _render_parallel_card(player_seed=1, parallel_style="Silver Portrait", scan_seed=802)
+    ranked_sp = inferencer.infer(
+        query_rgb=query_sp,
+        candidate_parallels=candidates,
+        player_refs=player_a_refs,
+        peer_refs=peer_refs,
+    )
+    by_sp = {r.subset_name: r for r in ranked_sp}
+    sp_res = by_sp["Silver Portrait"]
+    assert ranked_sp[0].subset_name == "Silver Portrait"
+    assert sp_res.color_sim is not None and sp_res.color_sim > 0.85
+    assert sp_res.finish_sim is not None and sp_res.finish_sim > 0.85
+    assert sp_res.factorized_score is not None and sp_res.factorized_score > 0.85
+    assert sp_res.total_score > by_sp["Base"].total_score + 0.05
+
+    # 3. Base scan: unrecognized non-base subsets return factorized_score=None and lose to Base
+    query_base = _render_parallel_card(player_seed=1, parallel_style="Base", scan_seed=803)
+    ranked_base = inferencer.infer(
+        query_rgb=query_base,
+        candidate_parallels=candidates,
+        player_refs=player_a_refs,
+        peer_refs=peer_refs,
+    )
+    by_base = {r.subset_name: r for r in ranked_base}
+    assert ranked_base[0].subset_name == "Base"
+    for unrec in ("Autograph Relics", "Framed Mini Relics", "Career 250"):
+        u_res = by_base[unrec]
+        assert u_res.color_sim is None
+        assert u_res.finish_sim is None
+        assert u_res.factorized_score is None
+        assert by_base["Base"].total_score > u_res.total_score + 0.40
