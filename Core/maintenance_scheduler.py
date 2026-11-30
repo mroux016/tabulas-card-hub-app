@@ -16,6 +16,7 @@ import re
 import shutil
 import threading
 import time
+import uuid
 from copy import deepcopy
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -78,6 +79,226 @@ _VALID_INTERVALS = {"daily", "weekly", "hourly", "every_6h", "every_12h"}
 _DAEMON_LOCK = threading.Lock()
 _DAEMON_STARTED = False
 _DAEMON_STOP_EVENT = threading.Event()
+
+_TASK_ICONS: dict[str, str] = {
+    "neural_index_sync": "🧠",
+    "master_checklist_rollup": "📋",
+    "learned_set_priors_refresh": "🎯",
+    "housekeeping_hygiene": "🧹",
+}
+
+# ==============================================================================
+# SHARED THREAD-SAFE BACKGROUND TASK REGISTRY (LIVE TASK MONITOR VISIBILITY)
+# ==============================================================================
+_BG_TASKS_LOCK = threading.Lock()
+_BG_TASKS: dict[str, dict[str, Any]] = {}
+_BG_TASK_MAX_LOGS = 200
+_BG_TASK_MAX_FINISHED = 100
+_BG_TASK_RETENTION_SECONDS = 3600.0
+
+
+def _format_bg_log_line(line: str) -> str:
+    clean = str(line or "").strip()
+    if not clean:
+        return ""
+    if re.match(r"^\[\d{2}:\d{2}:\d{2}\]", clean):
+        return clean
+    ts = datetime.now().strftime("%H:%M:%S")
+    return f"[{ts}] {clean}"
+
+
+def _prune_finished_bg_tasks_locked(now_ep: float) -> None:
+    finished_keys = [
+        (float(rec.get("finished_epoch") or 0.0), rk)
+        for rk, rec in _BG_TASKS.items()
+        if rec.get("status") != "RUNNING"
+    ]
+    for fin_ep, rk in finished_keys:
+        if fin_ep > 0 and (now_ep - fin_ep) > _BG_TASK_RETENTION_SECONDS:
+            _BG_TASKS.pop(rk, None)
+    remaining = sorted(
+        (
+            (float(rec.get("finished_epoch") or 0.0), rk)
+            for rk, rec in _BG_TASKS.items()
+            if rec.get("status") != "RUNNING"
+        ),
+        key=lambda x: x[0],
+    )
+    overflow = len(remaining) - _BG_TASK_MAX_FINISHED
+    for _, rk in remaining[: max(0, overflow)]:
+        _BG_TASKS.pop(rk, None)
+
+
+def register_background_task(
+    task_id: str,
+    job_type: str,
+    title: str,
+    icon: str = "🛠️",
+    trigger: str = "background",
+    detail: str = "",
+) -> str:
+    """
+    Registers a running background/maintenance task in the thread-safe shared
+    registry so the Live Task Monitor can surface it alongside worker lanes.
+    Returns a unique `run_id`.
+    """
+    clean_tid = str(task_id or "background_task").strip() or "background_task"
+    clean_title = str(title or clean_tid).strip() or clean_tid
+    clean_trigger = str(trigger or "background").strip().lower()
+    if clean_trigger not in ("scheduled", "manual", "background"):
+        clean_trigger = "background"
+    run_id = f"bg_{clean_tid}_{uuid.uuid4().hex[:8]}"
+    now_ep = time.time()
+    init_logs: list[str] = []
+    first_line = _format_bg_log_line(detail or f"Started {clean_title} ({clean_trigger})")
+    if first_line:
+        init_logs.append(first_line)
+
+    rec: dict[str, Any] = {
+        "run_id": run_id,
+        "task_id": clean_tid,
+        "job_type": str(job_type or clean_tid),
+        "title": clean_title,
+        "process_name": clean_title,
+        "job_icon": str(icon or "🛠️"),
+        "status": "RUNNING",
+        "is_background": True,
+        "trigger": clean_trigger,
+        "detail": str(detail or ""),
+        "error_msg": "",
+        "current": 0,
+        "total": 0,
+        "percent": 0,
+        "start_epoch": now_ep,
+        "finished_epoch": None,
+        "elapsed_seconds": 0,
+        "updated_at": datetime.now().isoformat(),
+        "logs": init_logs,
+    }
+    with _BG_TASKS_LOCK:
+        _prune_finished_bg_tasks_locked(now_ep)
+        _BG_TASKS[run_id] = rec
+    return run_id
+
+
+def update_background_task(run_id: str, **updates: Any) -> None:
+    """
+    Updates fields on an active/registered background task.
+    Supports `log_line="..."` to append a timestamped line to the bounded `logs` list.
+    """
+    if not run_id:
+        return
+    log_line = updates.pop("log_line", None)
+    now_ep = time.time()
+    with _BG_TASKS_LOCK:
+        rec = _BG_TASKS.get(run_id)
+        if rec is None:
+            return
+        for k, v in updates.items():
+            if k == "logs" and isinstance(v, list):
+                rec["logs"] = [str(x) for x in v[-_BG_TASK_MAX_LOGS:]]
+            elif k in ("run_id", "is_background"):
+                continue
+            else:
+                rec[k] = v
+        if log_line is not None:
+            formatted = _format_bg_log_line(str(log_line))
+            if formatted:
+                logs = rec.setdefault("logs", [])
+                logs.append(formatted)
+                if len(logs) > _BG_TASK_MAX_LOGS:
+                    del logs[: len(logs) - _BG_TASK_MAX_LOGS]
+        if "percent" not in updates and ("current" in updates or "total" in updates):
+            try:
+                cur_v = int(rec.get("current") or 0)
+                tot_v = int(rec.get("total") or 0)
+                if tot_v > 0:
+                    rec["percent"] = max(0, min(100, int(round(100.0 * cur_v / tot_v))))
+            except Exception:
+                pass
+        if rec.get("status") == "RUNNING":
+            rec["elapsed_seconds"] = max(0, int(now_ep - float(rec.get("start_epoch") or now_ep)))
+        rec["updated_at"] = datetime.now().isoformat()
+
+
+def finish_background_task(
+    run_id: str,
+    status: str = "COMPLETED",
+    detail: str = "",
+    error_msg: str = "",
+) -> None:
+    """Marks a registered background task as COMPLETED, FAILED, or DEFERRED."""
+    if not run_id:
+        return
+    norm_status = str(status or "COMPLETED").strip().upper()
+    if norm_status not in ("COMPLETED", "FAILED", "DEFERRED"):
+        norm_status = "COMPLETED"
+    now_ep = time.time()
+    with _BG_TASKS_LOCK:
+        rec = _BG_TASKS.get(run_id)
+        if rec is None:
+            return
+        rec["status"] = norm_status
+        rec["finished_epoch"] = now_ep
+        rec["elapsed_seconds"] = max(0, int(now_ep - float(rec.get("start_epoch") or now_ep)))
+        if detail:
+            rec["detail"] = str(detail)
+        if error_msg:
+            rec["error_msg"] = str(error_msg)
+        if norm_status == "COMPLETED":
+            try:
+                tot_v = int(rec.get("total") or 0)
+                if tot_v > 0:
+                    rec["current"] = tot_v
+            except Exception:
+                pass
+            rec["percent"] = 100
+        rec["updated_at"] = datetime.now().isoformat()
+        summary_line = detail or error_msg or f"Finished with status {norm_status}"
+        formatted = _format_bg_log_line(f"[{norm_status}] {summary_line}")
+        if formatted:
+            logs = rec.setdefault("logs", [])
+            logs.append(formatted)
+            if len(logs) > _BG_TASK_MAX_LOGS:
+                del logs[: len(logs) - _BG_TASK_MAX_LOGS]
+        _prune_finished_bg_tasks_locked(now_ep)
+
+
+def get_active_background_tasks(include_recent_seconds: float = 0.0) -> list[dict[str, Any]]:
+    """
+    Returns snapshots of all currently RUNNING background tasks, plus recently
+    finished tasks completed within `include_recent_seconds` (> 0).
+    """
+    now_ep = time.time()
+    recent_window = max(0.0, float(include_recent_seconds or 0.0))
+    running_out: list[dict[str, Any]] = []
+    recent_out: list[dict[str, Any]] = []
+    with _BG_TASKS_LOCK:
+        _prune_finished_bg_tasks_locked(now_ep)
+        for rec in _BG_TASKS.values():
+            st = str(rec.get("status") or "").upper()
+            if st == "RUNNING":
+                snap = dict(rec)
+                snap["logs"] = list(rec.get("logs") or [])
+                snap["elapsed_seconds"] = max(0, int(now_ep - float(rec.get("start_epoch") or now_ep)))
+                snap["is_background"] = True
+                running_out.append(snap)
+            elif recent_window > 0.0:
+                fin_ep = float(rec.get("finished_epoch") or 0.0)
+                if fin_ep > 0.0 and (now_ep - fin_ep) <= recent_window:
+                    snap = dict(rec)
+                    snap["logs"] = list(rec.get("logs") or [])
+                    snap["is_background"] = True
+                    recent_out.append(snap)
+    running_out.sort(key=lambda x: float(x.get("start_epoch") or 0.0))
+    recent_out.sort(key=lambda x: float(x.get("finished_epoch") or 0.0), reverse=True)
+    return running_out + recent_out
+
+
+def clear_background_task_registry() -> None:
+    """Clears the in-memory background task registry (intended for test isolation)."""
+    with _BG_TASKS_LOCK:
+        _BG_TASKS.clear()
 
 
 def _default_task_entry(task_id: str) -> dict[str, Any]:
@@ -314,11 +535,19 @@ def _run_housekeeping_hygiene(
     lock_dirs: Optional[list[Path]] = None,
     json_files: Optional[list[Path]] = None,
     csv_files: Optional[list[Path]] = None,
+    log_cb: Optional[Callable[[str], None]] = None,
 ) -> dict[str, Any]:
     """
     Prunes daily logs & reports older than `keep_logs_days`, removes stale
     `driver_fixing.lock` & orphaned temp files, and checks CSV/JSON integrity.
     """
+    def _emit(msg: str) -> None:
+        if log_cb is not None:
+            try:
+                log_cb(msg)
+            except Exception:
+                pass
+
     d_logs = Path(daily_logs_dir) if daily_logs_dir is not None else DAILY_LOGS_ROOT
     r_dir = Path(reports_dir) if reports_dir is not None else REPORTS_DIR
     arc_dir = (
@@ -333,6 +562,7 @@ def _run_housekeeping_hygiene(
     cutoff_ymd = cutoff_dt.strftime("%Y%m%d")
     cutoff_ep = cutoff_dt.timestamp()
 
+    _emit(f"Pruning daily logs & reports older than {keep_logs_days} day(s)...")
     pruned_logs = 0
     if d_logs.exists():
         for entry in sorted(d_logs.iterdir()):
@@ -367,6 +597,7 @@ def _run_housekeeping_hygiene(
                     pass
 
     # Clear stale driver_fixing.lock files
+    _emit("Cleaning stale driver locks & orphaned temp files...")
     removed_driver_locks = 0
     if lock_dirs is not None:
         stale_cutoff = time.time() - 120.0
@@ -415,6 +646,7 @@ def _run_housekeeping_hygiene(
                 pass
 
     # Verify CSV/JSON integrity
+    _emit("Verifying core JSON & CSV data file integrity...")
     integrity_errors: list[str] = []
     checked_files = 0
     target_jsons = json_files if json_files is not None else [MAINTENANCE_SCHEDULE_FILE, LEARNED_SET_PRIORS_FILE]
@@ -450,6 +682,7 @@ def _run_housekeeping_hygiene(
     )
     if integrity_errors:
         summary += f" ({len(integrity_errors)} integrity issue(s): {'; '.join(integrity_errors[:3])})"
+    _emit(summary)
 
     return {
         "ok": len(integrity_errors) == 0,
@@ -463,36 +696,57 @@ def _run_housekeeping_hygiene(
     }
 
 
-def _default_task_runner(task_id: str) -> tuple[bool, str]:
+def _default_task_runner(
+    task_id: str,
+    log_cb: Optional[Callable[[str], None]] = None,
+) -> tuple[bool, str]:
+    def _emit(msg: str) -> None:
+        if log_cb is not None:
+            try:
+                log_cb(msg)
+            except Exception:
+                pass
+
     if task_id == "neural_index_sync":
         from Core.neural_vision import build_or_update_neural_embedding_index
 
+        _emit("Syncing incremental DINOv2 neural embeddings & visual index...")
         try:
             res = build_or_update_neural_embedding_index(force_rebuild=False, upgrade_legacy=True)
             indexed = int((res or {}).get("newly_embedded", (res or {}).get("indexed", 0)) or 0)
             skipped = int((res or {}).get("skipped_cached", 0) or 0)
-            return True, f"Synced neural index (newly_embedded={indexed}, skipped_cached={skipped})."
+            msg = f"Synced neural index (newly_embedded={indexed}, skipped_cached={skipped})."
+            _emit(msg)
+            return True, msg
         except RuntimeError as e:
             if "not installed" in str(e).lower():
-                return True, f"Skipped neural index sync: {e}"
+                msg = f"Skipped neural index sync: {e}"
+                _emit(msg)
+                return True, msg
             raise
 
     if task_id == "master_checklist_rollup":
         from Core.scraper_engine import sync_set_library_download_status
 
+        _emit("Scanning Reference Library & rolling up Master_Checklist.csv...")
         res = sync_set_library_download_status(rebuild_master_checklist=True)
         sets_cnt = int((res or {}).get("updated_sets", 0) or 0)
-        return True, f"Master Checklist rollup complete ({sets_cnt} set(s) synced)."
+        msg = f"Master Checklist rollup complete ({sets_cnt} set(s) synced)."
+        _emit(msg)
+        return True, msg
 
     if task_id == "learned_set_priors_refresh":
         from Core.vision_grader import rebuild_learned_set_priors
 
+        _emit("Rebuilding 3-tier learned_set_priors.json from grading feedback log...")
         res = rebuild_learned_set_priors()
         tiers = (res or {}).get("counts") or {}
-        return True, f"Refreshed learned_set_priors.json ({tiers or 'complete'})."
+        msg = f"Refreshed learned_set_priors.json ({tiers or 'complete'})."
+        _emit(msg)
+        return True, msg
 
     if task_id == "housekeeping_hygiene":
-        res = _run_housekeeping_hygiene()
+        res = _run_housekeeping_hygiene(log_cb=log_cb)
         return bool(res.get("ok")), str(res.get("message") or "Housekeeping complete.")
 
     raise ValueError(f"Unknown maintenance task_id: {task_id}")
@@ -508,7 +762,8 @@ def run_maintenance_task(
     now: Optional[datetime] = None,
 ) -> dict[str, Any]:
     """
-    Executes a single maintenance task with idle-guard deferral and atomic state persistence.
+    Executes a single maintenance task with idle-guard deferral, shared background
+    task registry tracking, and atomic state persistence.
     """
     if task_id not in TASK_DEFINITIONS:
         return {"success": False, "status": "error", "message": f"Unknown task_id: {task_id}"}
@@ -517,6 +772,11 @@ def run_maintenance_task(
     now_str = ref_now.strftime("%Y-%m-%d %H:%M:%S")
     cfg = load_maintenance_schedule(schedule_path)
     t_entry = cfg["tasks"][task_id]
+    meta = TASK_DEFINITIONS[task_id]
+    trigger = "manual" if manual else "scheduled"
+    icon = _TASK_ICONS.get(task_id, "🛠️")
+    title = meta["label"]
+    job_type = f"maintenance_{task_id}"
 
     if respect_idle_guard:
         busy, reason = is_worker_pool_busy(busy_checker=busy_checker)
@@ -524,29 +784,83 @@ def run_maintenance_task(
             t_entry["last_status"] = "deferred"
             t_entry["deferred_count"] = int(t_entry.get("deferred_count") or 0) + 1
             t_entry["last_message"] = f"Deferred at {now_str} (worker busy: {reason})"
+            run_id = register_background_task(
+                task_id=task_id,
+                job_type=job_type,
+                title=title,
+                icon=icon,
+                trigger=trigger,
+                detail=t_entry["last_message"],
+            )
+            finish_background_task(run_id, status="DEFERRED", detail=t_entry["last_message"])
             saved = save_maintenance_schedule(cfg, schedule_path)
             return {
                 "success": False,
                 "deferred": True,
                 "status": "deferred",
                 "task_id": task_id,
+                "run_id": run_id,
                 "message": t_entry["last_message"],
                 "schedule": saved,
             }
 
-    runner = task_runner or _default_task_runner
+    run_id = register_background_task(
+        task_id=task_id,
+        job_type=job_type,
+        title=title,
+        icon=icon,
+        trigger=trigger,
+        detail=f"Starting {title} ({trigger})...",
+    )
+    update_background_task(run_id, current=0, total=1, percent=10)
+
+    def _stream_log(msg: str) -> None:
+        update_background_task(run_id, detail=str(msg), log_line=str(msg))
+
+    ok = False
+    error_msg = ""
+    finished = False
     try:
-        ok, msg = runner(task_id)
+        if task_runner is not None:
+            _stream_log(f"Executing {title} ({trigger})...")
+            ok, msg = task_runner(task_id)
+        else:
+            ok, msg = _default_task_runner(task_id, log_cb=_stream_log)
         t_entry["last_run"] = now_str
         t_entry["last_status"] = "ok" if ok else "error"
         t_entry["last_message"] = f"{'[Manual] ' if manual else ''}{msg}".strip()
         if ok:
             t_entry["deferred_count"] = 0
+        else:
+            error_msg = t_entry["last_message"]
+        finish_background_task(
+            run_id,
+            status="COMPLETED" if ok else "FAILED",
+            detail=t_entry["last_message"],
+            error_msg=error_msg,
+        )
+        finished = True
     except Exception as exc:
         ok = False
+        error_msg = str(exc)
         t_entry["last_run"] = now_str
         t_entry["last_status"] = "error"
         t_entry["last_message"] = f"{'[Manual] ' if manual else ''}Error: {exc}"
+        finish_background_task(
+            run_id,
+            status="FAILED",
+            detail=t_entry["last_message"],
+            error_msg=error_msg,
+        )
+        finished = True
+    finally:
+        if not finished:
+            finish_background_task(
+                run_id,
+                status="FAILED",
+                detail=t_entry.get("last_message") or "Maintenance task interrupted",
+                error_msg=error_msg or "Interrupted",
+            )
 
     saved = save_maintenance_schedule(cfg, schedule_path)
     return {
@@ -554,6 +868,7 @@ def run_maintenance_task(
         "deferred": False,
         "status": t_entry["last_status"],
         "task_id": task_id,
+        "run_id": run_id,
         "message": t_entry["last_message"],
         "schedule": saved,
     }
@@ -589,6 +904,10 @@ def tick_maintenance_scheduler(
     return results
 
 
+# Alias for callers referencing `evaluate_and_run_due_tasks`
+evaluate_and_run_due_tasks = tick_maintenance_scheduler
+
+
 def start_maintenance_scheduler_daemon(poll_seconds: int = 60) -> bool:
     """Starts the singleton background maintenance scheduler thread."""
     global _DAEMON_STARTED
@@ -605,7 +924,7 @@ def start_maintenance_scheduler_daemon(poll_seconds: int = 60) -> bool:
             return
         while not _DAEMON_STOP_EVENT.is_set():
             try:
-                tick_maintenance_scheduler()
+                evaluate_and_run_due_tasks()
             except Exception:
                 pass
             if _DAEMON_STOP_EVENT.wait(timeout=interval):

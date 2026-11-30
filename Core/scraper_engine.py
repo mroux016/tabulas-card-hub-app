@@ -101,7 +101,13 @@ from Core.config import (
     sanitize_filename_part,
     strip_accents,
 )
-from Core.proxy_manager import ensure_proxies_ready, is_localhost_proxy
+from Core.proxy_manager import (
+    discover_wireproxy_configs,
+    ensure_proxies_ready,
+    format_proxy_profile_display,
+    is_localhost_proxy,
+    resolve_proxy_profile_label,
+)
 from Core.rate_learner import get_rate_learner
 
 SCRAPER_ENGINE_VERSION = f"v{__version__}"
@@ -203,16 +209,212 @@ _ACTIVE_PROXY_INDEX: int = 0
 _LAST_PROXY_SELF_HEAL_TS: float = 0.0
 _PROXY_SELF_HEAL_MIN_INTERVAL_S: float = 30.0
 
+_MONITOR_META_LOCK = threading.Lock()
+
+
+def _default_direct_proxy_profile() -> dict:
+    prof = resolve_proxy_profile_label("")
+    prof["display"] = format_proxy_profile_display(prof)
+    return prof
+
+
+_ACTIVE_PROXY_PROFILE: dict = _default_direct_proxy_profile()
+_PROXY_SWITCH_COUNT: int = 0
+_LAST_PROXY_EVENT: str = ""
+_CLOUDFLARE_ALERT_STATE: dict = {
+    "cloudflare_captcha_needed": False,
+    "cloudflare_captcha_ts": 0.0,
+    "cloudflare_captcha_reason": "",
+    "proxy_profile": "",
+}
+
+
+def get_active_proxy_profile() -> dict:
+    """Returns a thread-safe snapshot of the currently active scraper proxy profile."""
+    with _MONITOR_META_LOCK:
+        return dict(_ACTIVE_PROXY_PROFILE)
+
+
+def set_active_proxy_profile(
+    proxy_url: Union[str, dict] = "",
+    configs: Optional[dict] = None,
+    reason: str = "",
+    is_switch: bool = False,
+) -> dict:
+    """Updates the thread-safe active proxy profile metadata and returns a copy."""
+    global _ACTIVE_PROXY_PROFILE, _PROXY_SWITCH_COUNT, _LAST_PROXY_EVENT
+    if isinstance(proxy_url, dict):
+        prof = dict(proxy_url)
+        if "display" not in prof:
+            prof["display"] = format_proxy_profile_display(prof)
+    else:
+        prof = resolve_proxy_profile_label(str(proxy_url or ""), configs=configs)
+        prof["display"] = format_proxy_profile_display(prof)
+
+    clean_reason = str(reason or "").strip()
+    with _MONITOR_META_LOCK:
+        prev_display = str(_ACTIVE_PROXY_PROFILE.get("display") or _ACTIVE_PROXY_PROFILE.get("name") or "Direct (No Proxy)")
+        _ACTIVE_PROXY_PROFILE = dict(prof)
+        new_display = str(prof.get("display") or prof.get("name") or "Direct (No Proxy)")
+        if is_switch:
+            _PROXY_SWITCH_COUNT += 1
+            _LAST_PROXY_EVENT = (
+                f"Switched profile: {prev_display} -> {new_display} ({clean_reason})"
+                if clean_reason
+                else f"Switched profile: {prev_display} -> {new_display}"
+            )
+        elif clean_reason:
+            _LAST_PROXY_EVENT = f"Active profile: {new_display} ({clean_reason})"
+        else:
+            _LAST_PROXY_EVENT = f"Active profile: {new_display}"
+        return dict(_ACTIVE_PROXY_PROFILE)
+
+
+def _record_proxy_event(event_msg: str) -> None:
+    """Thread-safely records the latest proxy monitor event description."""
+    global _LAST_PROXY_EVENT
+    clean = str(event_msg or "").strip()
+    if not clean:
+        return
+    with _MONITOR_META_LOCK:
+        _LAST_PROXY_EVENT = clean
+
+
+def get_cloudflare_alert_state() -> dict:
+    """Returns a thread-safe snapshot of the manual Cloudflare verification alert state."""
+    with _MONITOR_META_LOCK:
+        return {
+            "cloudflare_captcha_needed": bool(_CLOUDFLARE_ALERT_STATE.get("cloudflare_captcha_needed", False)),
+            "cloudflare_captcha_ts": float(_CLOUDFLARE_ALERT_STATE.get("cloudflare_captcha_ts", 0.0) or 0.0),
+            "cloudflare_captcha_reason": str(_CLOUDFLARE_ALERT_STATE.get("cloudflare_captcha_reason") or ""),
+            "proxy_profile": str(_CLOUDFLARE_ALERT_STATE.get("proxy_profile") or ""),
+        }
+
+
+def mark_cloudflare_action_required(
+    reason: str = "",
+    proxy_profile: str = "",
+    emit_log: bool = True,
+) -> dict:
+    """
+    Flags that manual human Cloudflare verification/interaction is required,
+    recording a timestamp and emitting the structured `[CLOUDFLARE_ACTION_REQUIRED]`
+    log marker so live monitor polling and logs can trigger user notification.
+    """
+    clean_reason = str(reason or "Manual Cloudflare verification needed in browser window").strip()
+    prof_label = str(proxy_profile or "").strip()
+    if not prof_label:
+        active = get_active_proxy_profile()
+        prof_label = str(active.get("display") or active.get("name") or "Direct (No Proxy)")
+
+    now_ts = time.time()
+    with _MONITOR_META_LOCK:
+        _CLOUDFLARE_ALERT_STATE["cloudflare_captcha_needed"] = True
+        _CLOUDFLARE_ALERT_STATE["cloudflare_captcha_ts"] = now_ts
+        _CLOUDFLARE_ALERT_STATE["cloudflare_captcha_reason"] = clean_reason
+        _CLOUDFLARE_ALERT_STATE["proxy_profile"] = prof_label
+        snapshot = dict(_CLOUDFLARE_ALERT_STATE)
+
+    if emit_log:
+        log_msg(
+            f"🔔 [CLOUDFLARE_ACTION_REQUIRED] Manual Cloudflare verification needed in browser window "
+            f"({clean_reason} | profile={prof_label})"
+        )
+    return snapshot
+
+
+def clear_cloudflare_action_required() -> dict:
+    """Clears the manual Cloudflare verification alert flag after clearance/recovery/resume."""
+    with _MONITOR_META_LOCK:
+        _CLOUDFLARE_ALERT_STATE["cloudflare_captcha_needed"] = False
+        _CLOUDFLARE_ALERT_STATE["cloudflare_captcha_ts"] = 0.0
+        _CLOUDFLARE_ALERT_STATE["cloudflare_captcha_reason"] = ""
+        _CLOUDFLARE_ALERT_STATE["proxy_profile"] = ""
+        return dict(_CLOUDFLARE_ALERT_STATE)
+
+
+def get_live_scraper_monitor_meta() -> dict:
+    """
+    Returns unified thread-safe scraper monitor metadata for `cli.py` and
+    `launch_tabulas_hub.py` live job status payloads.
+    """
+    with _MONITOR_META_LOCK:
+        prof = dict(_ACTIVE_PROXY_PROFILE)
+        switch_count = int(_PROXY_SWITCH_COUNT)
+        last_event = str(_LAST_PROXY_EVENT or "")
+        cf = dict(_CLOUDFLARE_ALERT_STATE)
+    return {
+        "proxy_profile": str(prof.get("display") or prof.get("name") or "Direct (No Proxy)"),
+        "proxy_profile_id": str(prof.get("id") or "direct"),
+        "proxy_profile_name": str(prof.get("name") or "Direct (No Proxy)"),
+        "proxy_url": str(prof.get("proxy_url") or ""),
+        "proxy_host_port": str(prof.get("host_port") or ""),
+        "proxy_is_direct": bool(prof.get("is_direct", True)),
+        "proxy_switch_count": switch_count,
+        "last_proxy_event": last_event,
+        "cloudflare_captcha_needed": bool(cf.get("cloudflare_captcha_needed", False)),
+        "cloudflare_captcha_ts": float(cf.get("cloudflare_captcha_ts", 0.0) or 0.0),
+        "cloudflare_captcha_reason": str(cf.get("cloudflare_captcha_reason") or ""),
+    }
+
+
+def _resolve_session_proxy_display(req_session, configs: Optional[dict] = None) -> str:
+    """Derives the display profile name for a session object, falling back to live monitor metadata."""
+    if req_session is not None:
+        cached = str(getattr(req_session, "_proxy_profile_name", "") or "").strip()
+        if cached:
+            return cached
+        px = str(getattr(req_session, "_active_proxy", "") or "").strip()
+        if not px:
+            sess_proxies = getattr(req_session, "proxies", None) or {}
+            if isinstance(sess_proxies, dict):
+                px = str(sess_proxies.get("https") or sess_proxies.get("http") or "").strip()
+        if px:
+            return format_proxy_profile_display(resolve_proxy_profile_label(px, configs=configs))
+    active = get_active_proxy_profile()
+    return str(active.get("display") or active.get("name") or "Direct (No Proxy)")
+
+
+def _switch_active_proxy_profile(
+    old_prof: dict,
+    new_proxy_url: str,
+    configs: Optional[dict] = None,
+    reason: str = "",
+    pool_pos: Optional[tuple[int, int]] = None,
+) -> dict:
+    """Updates live monitor metadata and logs an explicit old -> new proxy profile switch."""
+    old_label = str(old_prof.get("display") or old_prof.get("name") or "Direct (No Proxy)")
+    reason_s = str(reason or "proxy rotation").strip()
+    new_prof = set_active_proxy_profile(new_proxy_url, configs=configs, reason=reason_s, is_switch=True)
+    new_label = str(new_prof.get("display") or new_prof.get("name") or "Direct (No Proxy)")
+    log_msg(f"  🔄 [Proxy] Switched profile: {old_label} -> {new_label} ({reason_s})")
+    if pool_pos is not None:
+        idx1, total = pool_pos
+        log_msg(
+            f"  🔄 [PROXY ROTATE] Switching to proxy {idx1}/{total} "
+            f"({format_proxy_host_port(new_proxy_url)})"
+        )
+    return new_prof
+
 
 def reset_proxy_pool_state():
-    """Resets the pinned proxy-pool index and mid-run self-heal rate-limit state."""
+    """Resets the pinned proxy-pool index, self-heal rate-limit state, and live monitor metadata."""
     global _ACTIVE_PROXY_INDEX, _LAST_PROXY_SELF_HEAL_TS
+    global _ACTIVE_PROXY_PROFILE, _PROXY_SWITCH_COUNT, _LAST_PROXY_EVENT
     _ACTIVE_PROXY_INDEX = 0
     _LAST_PROXY_SELF_HEAL_TS = 0.0
+    with _MONITOR_META_LOCK:
+        _ACTIVE_PROXY_PROFILE = _default_direct_proxy_profile()
+        _PROXY_SWITCH_COUNT = 0
+        _LAST_PROXY_EVENT = ""
+        _CLOUDFLARE_ALERT_STATE["cloudflare_captcha_needed"] = False
+        _CLOUDFLARE_ALERT_STATE["cloudflare_captcha_ts"] = 0.0
+        _CLOUDFLARE_ALERT_STATE["cloudflare_captcha_reason"] = ""
+        _CLOUDFLARE_ALERT_STATE["proxy_profile"] = ""
 
 
-def _apply_proxy_to_session(sess, proxy_url: str = ""):
-    """Configures `sess.proxies` for HTTP/HTTPS when `proxy_url` is provided."""
+def _apply_proxy_to_session(sess, proxy_url: str = "", configs: Optional[dict] = None):
+    """Configures `sess.proxies` for HTTP/HTTPS and attaches resolved proxy profile metadata."""
     if sess is None:
         return sess
     px = str(proxy_url or "").strip()
@@ -225,6 +427,13 @@ def _apply_proxy_to_session(sess, proxy_url: str = ""):
         pass
     try:
         setattr(sess, "_active_proxy", px)
+    except Exception:
+        pass
+    try:
+        prof = resolve_proxy_profile_label(px, configs=configs)
+        prof["display"] = format_proxy_profile_display(prof)
+        setattr(sess, "_proxy_profile", prof)
+        setattr(sess, "_proxy_profile_name", prof["display"])
     except Exception:
         pass
     return sess
@@ -424,6 +633,7 @@ def wait_if_paused(
             _PAUSE_STATE_CALLBACK(False, "")
         except Exception:
             pass
+    clear_cloudflare_action_required()
     log_msg("▶️ Worker resumed!")
     return True
 
@@ -926,8 +1136,22 @@ def connect_session(
     effective_pool = normalize_proxy_pool(
         proxy_pool if proxy_pool is not None else load_scraper_settings().get("scraper_proxy_pool", [])
     )
+    discovered_configs: dict = {}
+    if effective_pool and any(is_localhost_proxy(p) for p in effective_pool):
+        try:
+            discovered_configs = discover_wireproxy_configs().get("configs", {}) or {}
+        except Exception:
+            discovered_configs = {}
+
     if any(is_localhost_proxy(p) for p in effective_pool):
         pm_res = ensure_proxies_ready(effective_pool)
+        if isinstance(pm_res, dict) and isinstance(pm_res.get("profiles"), dict) and not discovered_configs:
+            for p_url, p_meta in pm_res["profiles"].items():
+                if isinstance(p_meta, dict):
+                    discovered_configs[p_url] = {
+                        "conf_name": p_meta.get("conf_name", ""),
+                        "wg_config": p_meta.get("wg_config", ""),
+                    }
         for res in pm_res.get("results") or []:
             hp = format_proxy_host_port(res.get("proxy", ""))
             if res.get("ok"):
@@ -944,12 +1168,17 @@ def connect_session(
     proxies_tried = 0
     local_proxy_self_healed = False
 
+    initial_proxy = effective_pool[cur_proxy_idx] if effective_pool else ""
+    active_prof = set_active_proxy_profile(initial_proxy, configs=discovered_configs, reason="session startup")
+    log_msg(f"🌐 [Proxy] Active profile: {active_prof['display']}")
+
     if SB is None:
         log_msg("  [!] SeleniumBase (SB) not installed — using curl_cffi TLS session.")
         active_proxy = effective_pool[cur_proxy_idx] if effective_pool else ""
         if existing_session is not None:
-            return _apply_proxy_to_session(existing_session, active_proxy)
-        return _create_http_session(proxy_url=active_proxy)
+            return _apply_proxy_to_session(existing_session, active_proxy, configs=discovered_configs)
+        sess_no_sb = _create_http_session(proxy_url=active_proxy)
+        return _apply_proxy_to_session(sess_no_sb, active_proxy, configs=discovered_configs)
 
     if require_image_probe is not None:
         effective_require_image_probe = bool(require_image_probe)
@@ -973,6 +1202,8 @@ def connect_session(
             raise CloudflareEdgeBlockPaused("Stopped while paused during stealth browser launch")
 
         active_proxy = effective_pool[cur_proxy_idx] if effective_pool else ""
+        active_prof = resolve_proxy_profile_label(active_proxy, configs=discovered_configs)
+        active_prof["display"] = format_proxy_profile_display(active_prof)
         use_fresh_profile = bool(rotate_profile or attempt > 1)
         temp_profile_dir: Optional[str] = None
         try:
@@ -991,6 +1222,7 @@ def connect_session(
                 log_msg("  🔄 Rotating to fresh isolated Stealth Browser profile for recovery...")
 
             clearance_ready = False
+            cf_alert_emitted_in_wait = False
             cookies: dict[str, str] = {}
             ua = ""
             try:
@@ -1012,6 +1244,7 @@ def connect_session(
                     max_wait = max(1.0, float(clearance_timeout_s or 20.0))
                     log_msg(f"⏳ Waiting up to {int(round(max_wait))}s for explicit TCDB Cloudflare clearance (Attempt {attempt}/{max_attempts})...")
                     wait_t0 = time.time()
+                    cf_wait_alert_threshold = min(6.0, max_wait * 0.5)
                     while (time.time() - wait_t0) < max_wait:
                         if is_stop_requested():
                             raise CloudflareEdgeBlockPaused("Cancelled during Cloudflare clearance wait")
@@ -1026,9 +1259,16 @@ def connect_session(
                             ready_state = str(sb.driver.execute_script("return document.readyState;") or "")
                             if _is_cloudflare_hard_block(title_s, src_head):
                                 log_msg("  🛡️ [CF HARD BLOCK] Cloudflare WAF hard-blocked this IP/proxy — skipping /Images/Large/ probe.")
+                                log_msg(
+                                    f"  ⚠️ [Proxy] [HARDBLOCK] Profile '{active_prof['display']}' hit Cloudflare WAF hardblock — consider swapping this profile"
+                                )
+                                _record_proxy_event(f"HARDBLOCK: {active_prof['display']} (Cloudflare WAF)")
                                 raise _CloudflareHardBlockError(f"Cloudflare WAF hard block ({title_s or 'HTTP 403'})")
                             if _is_browser_proxy_error(title_s, src_head):
-                                log_msg(f"  🔌 [PROXY ERROR] Browser reported local proxy error ({title_s or 'ERR_PROXY_CONNECTION_FAILED'}).")
+                                log_msg(
+                                    f"  🔌 [PROXY ERROR] Browser reported local proxy error on profile '{active_prof['display']}' ({title_s or 'ERR_PROXY_CONNECTION_FAILED'})."
+                                )
+                                _record_proxy_event(f"PROXY ERROR: {active_prof['display']} ({title_s or 'ERR_PROXY_CONNECTION_FAILED'})")
                                 raise _LocalProxyUnreachableError(f"Local proxy unreachable ({title_s or 'ERR_PROXY_CONNECTION_FAILED'})")
                             is_cf_page = (
                                 "just a moment" in title_s.lower()
@@ -1036,6 +1276,12 @@ def connect_session(
                                 or "just a moment..." in src_head.lower()
                             )
                             has_clearance = bool(cur_cookies.get("cf_clearance"))
+                            if is_cf_page and not cf_alert_emitted_in_wait and (time.time() - wait_t0) >= cf_wait_alert_threshold:
+                                cf_alert_emitted_in_wait = True
+                                mark_cloudflare_action_required(
+                                    reason="Cloudflare verification challenge requires manual attention in browser window",
+                                    proxy_profile=active_prof["display"],
+                                )
                             if not is_cf_page and (has_clearance or (ready_state in ("interactive", "complete") and len(src_head) > 100)):
                                 clearance_ready = True
                                 elapsed_c = time.time() - wait_t0
@@ -1062,6 +1308,11 @@ def connect_session(
                             _TRACKED_TEMP_PROFILE_DIRS.discard(temp_profile_dir)
 
             if not clearance_ready and not cookies.get("cf_clearance"):
+                if not cf_alert_emitted_in_wait:
+                    mark_cloudflare_action_required(
+                        reason=f"Cloudflare clearance timed out after {int(round(max_wait))}s",
+                        proxy_profile=active_prof["display"],
+                    )
                 raise RuntimeError(f"Cloudflare clearance timed out after {int(round(max_wait))}s")
 
             if existing_session is not None:
@@ -1069,9 +1320,10 @@ def connect_session(
                     existing_session.cookies.clear()
                 existing_session.headers.update({"User-Agent": ua})
                 existing_session.cookies.update(cookies)
-                target_sess = _apply_proxy_to_session(existing_session, active_proxy)
+                target_sess = _apply_proxy_to_session(existing_session, active_proxy, configs=discovered_configs)
             else:
                 target_sess = _create_http_session(proxy_url=active_proxy)
+                target_sess = _apply_proxy_to_session(target_sess, active_proxy, configs=discovered_configs)
                 target_sess.headers.update({"User-Agent": ua})
                 target_sess.cookies.update(cookies)
 
@@ -1089,12 +1341,17 @@ def connect_session(
                     cookies=cookies,
                 )
                 if probe.get("classification") == "403_cf_block":
+                    log_msg(
+                        f"  ⚠️ [Proxy] [HARDBLOCK] Profile '{active_prof['display']}' hit Cloudflare hardblock/403 on /Images/Large/ pre-flight — consider swapping this profile"
+                    )
+                    _record_proxy_event(f"HARDBLOCK: {active_prof['display']} (HTTP 403 pre-flight)")
                     raise RuntimeError(probe.get("message") or "Pre-flight /Images/Large/ returned HTTP 403")
                 if probe.get("classification") == "network_error" and _is_local_proxy_connection_refused(probe.get("message", ""), active_proxy):
                     raise _LocalProxyUnreachableError(probe.get("message") or "Local proxy unreachable")
             elif run_preflight and not effective_require_image_probe:
                 log_msg("  ℹ️ Skipping /Images/Large/ pre-flight gate (checklist/HTML-only mode; require_image_probe=False).")
 
+            clear_cloudflare_action_required()
             if existing_session is not None:
                 log_msg("✅ Cloudflare session refreshed in-place!")
             else:
@@ -1119,6 +1376,19 @@ def connect_session(
                         effective_pool = healed_pool
                         cur_proxy_idx = 0
                         _ACTIVE_PROXY_INDEX = 0
+                        if healed_pool[0] != active_proxy:
+                            active_prof = _switch_active_proxy_profile(
+                                active_prof,
+                                healed_pool[0],
+                                configs=discovered_configs,
+                                reason="local proxy self-heal",
+                            )
+                        else:
+                            active_prof = set_active_proxy_profile(
+                                healed_pool[0],
+                                configs=discovered_configs,
+                                reason="local proxy self-heal restored",
+                            )
                         rotate_profile = True
                         effective_max_attempts = max(effective_max_attempts, attempt + len(effective_pool))
                         continue
@@ -1127,9 +1397,12 @@ def connect_session(
                     cur_proxy_idx = (cur_proxy_idx + 1) % len(effective_pool)
                     _ACTIVE_PROXY_INDEX = cur_proxy_idx
                     rotate_profile = True
-                    log_msg(
-                        f"  🔄 [PROXY ROTATE] Switching to proxy {cur_proxy_idx + 1}/{len(effective_pool)} "
-                        f"({format_proxy_host_port(effective_pool[cur_proxy_idx])})"
+                    active_prof = _switch_active_proxy_profile(
+                        active_prof,
+                        effective_pool[cur_proxy_idx],
+                        configs=discovered_configs,
+                        reason="local proxy unreachable",
+                        pool_pos=(cur_proxy_idx + 1, len(effective_pool)),
                     )
                     time.sleep(min(4, 2 * attempt))
                     continue
@@ -1155,22 +1428,33 @@ def connect_session(
                     cur_proxy_idx = (cur_proxy_idx + 1) % len(effective_pool)
                     _ACTIVE_PROXY_INDEX = cur_proxy_idx
                     rotate_profile = True
-                    log_msg(
-                        f"  🔄 [PROXY ROTATE] Switching to proxy {cur_proxy_idx + 1}/{len(effective_pool)} "
-                        f"({format_proxy_host_port(effective_pool[cur_proxy_idx])})"
+                    active_prof = _switch_active_proxy_profile(
+                        active_prof,
+                        effective_pool[cur_proxy_idx],
+                        configs=discovered_configs,
+                        reason="Cloudflare WAF hardblock",
+                        pool_pos=(cur_proxy_idx + 1, len(effective_pool)),
                     )
                     time.sleep(min(4, 2 * attempt))
                     continue
                 pause_msg = "Auto-paused: IP hard-blocked by Cloudflare WAF — switch VPN node or update proxy, then click Resume"
+                mark_cloudflare_action_required(reason=pause_msg, proxy_profile=active_prof["display"])
                 request_auto_pause(pause_msg)
                 if _PAUSE_CHECK_CALLBACK is not None and is_pause_requested():
                     resumed = wait_if_paused(reason=pause_msg)
                     if resumed:
+                        clear_cloudflare_action_required()
                         consecutive_clearance_failures = 0
                         proxies_tried = 0
                         if effective_pool:
                             cur_proxy_idx = (cur_proxy_idx + 1) % len(effective_pool)
                             _ACTIVE_PROXY_INDEX = cur_proxy_idx
+                            active_prof = _switch_active_proxy_profile(
+                                active_prof,
+                                effective_pool[cur_proxy_idx],
+                                configs=discovered_configs,
+                                reason="resumed after Cloudflare hardblock",
+                            )
                         rotate_profile = True
                         attempt = 0
                         continue
@@ -1182,9 +1466,13 @@ def connect_session(
                     cur_proxy_idx = (cur_proxy_idx + 1) % len(effective_pool)
                     _ACTIVE_PROXY_INDEX = cur_proxy_idx
                     rotate_profile = True
-                    log_msg(
-                        f"  🔄 [PROXY ROTATE] Switching to proxy {cur_proxy_idx + 1}/{len(effective_pool)} "
-                        f"({format_proxy_host_port(effective_pool[cur_proxy_idx])})"
+                    switch_reason = "HTTP 403 block" if "403" in err_line else (err_line[:80] or "clearance failure")
+                    active_prof = _switch_active_proxy_profile(
+                        active_prof,
+                        effective_pool[cur_proxy_idx],
+                        configs=discovered_configs,
+                        reason=switch_reason,
+                        pool_pos=(cur_proxy_idx + 1, len(effective_pool)),
                     )
                     wait_s = min(4, 2 * attempt)
                     time.sleep(wait_s)
@@ -1193,14 +1481,22 @@ def connect_session(
                     f"Auto-paused after exhausting all {len(effective_pool)} configured proxies "
                     f"(last error: {err_line}) — switch VPN/proxy pool or clear CAPTCHA, then click Resume"
                 )
+                mark_cloudflare_action_required(reason=pause_msg, proxy_profile=active_prof["display"])
                 request_auto_pause(pause_msg)
                 if _PAUSE_CHECK_CALLBACK is not None and is_pause_requested():
                     resumed = wait_if_paused(reason=pause_msg)
                     if resumed:
+                        clear_cloudflare_action_required()
                         consecutive_clearance_failures = 0
                         proxies_tried = 0
                         cur_proxy_idx = (cur_proxy_idx + 1) % len(effective_pool)
                         _ACTIVE_PROXY_INDEX = cur_proxy_idx
+                        active_prof = _switch_active_proxy_profile(
+                            active_prof,
+                            effective_pool[cur_proxy_idx],
+                            configs=discovered_configs,
+                            reason="resumed after manual Cloudflare action",
+                        )
                         rotate_profile = True
                         attempt = 0
                         continue
@@ -1211,10 +1507,12 @@ def connect_session(
                     f"Auto-paused after {consecutive_clearance_failures} clearance failures — "
                     f"switch VPN node or clear CAPTCHA, then click Resume"
                 )
+                mark_cloudflare_action_required(reason=pause_msg, proxy_profile=active_prof["display"])
                 request_auto_pause(pause_msg)
                 if _PAUSE_CHECK_CALLBACK is not None and is_pause_requested():
                     resumed = wait_if_paused(reason=pause_msg)
                     if resumed:
+                        clear_cloudflare_action_required()
                         consecutive_clearance_failures = 0
                         rotate_profile = True
                         attempt = 0
@@ -1272,6 +1570,8 @@ class CloudflareImageCircuitBreaker:
         self.reauth_attempted_in_burst = False
         self.awaiting_post_reauth_probe = False
         self.cooldown_stage = 0
+        if get_cloudflare_alert_state().get("cloudflare_captcha_needed"):
+            clear_cloudflare_action_required()
 
     def interruptible_sleep(self, seconds: float, reason: str = "") -> bool:
         if not wait_if_paused(poll_interval=self.stop_poll_interval, sleep_fn=self.sleep_fn, reason=reason):
@@ -1292,11 +1592,16 @@ class CloudflareImageCircuitBreaker:
 
     def handle_block(self, status_code: int, url: str, req_session) -> str:
         self.consecutive_blocks += 1
+        prof_display = _resolve_session_proxy_display(req_session)
 
         if status_code == 403 and not self.reauth_attempted_in_burst:
             self.reauth_attempted_in_burst = True
             self.awaiting_post_reauth_probe = True
             self.total_reauths += 1
+            log_msg(
+                f"  ⚠️ [Proxy] [HARDBLOCK] Profile '{prof_display}' hit Cloudflare hardblock/403 on {url} — consider swapping this profile"
+            )
+            _record_proxy_event(f"HARDBLOCK: {prof_display} (HTTP 403)")
             log_msg(
                 f"  🛡️ [HTTP 403 Circuit Breaker] Burst #{self.consecutive_blocks} on {url} — "
                 f"Running single stealth-browser re-auth attempt (1/1)..."
@@ -1312,9 +1617,14 @@ class CloudflareImageCircuitBreaker:
             self.tripped_pause = True
             msg = "Cloudflare /Images/ rate-limit active — paused safely"
             log_msg(
+                f"  ⚠️ [Proxy] [HARDBLOCK] Profile '{prof_display}' exhausted all Cloudflare cooldowns (HTTP {status_code}) — consider swapping this profile"
+            )
+            _record_proxy_event(f"HARDBLOCK: {prof_display} (HTTP {status_code} exhausted cooldowns)")
+            log_msg(
                 f"🛑 {msg} (HTTP {status_code} persisted after {len(self.cooldown_schedule)} cooldowns: "
                 f"{' -> '.join(f'{int(s // 60)}m' for s in self.cooldown_schedule)})."
             )
+            mark_cloudflare_action_required(reason=msg, proxy_profile=prof_display)
             emit_progress(current_item=msg)
             raise CloudflareEdgeBlockPaused(msg)
 
@@ -1322,6 +1632,11 @@ class CloudflareImageCircuitBreaker:
         self.cooldown_stage += 1
         self.total_cooldowns += 1
         wait_mins = wait_s / 60.0
+        log_msg(
+            f"  ⚠️ [Proxy] [COOLDOWN] Profile '{prof_display}' hit persistent HTTP {status_code} — "
+            f"entering {wait_mins:.1f}m cooldown ({self.cooldown_stage}/{len(self.cooldown_schedule)}); consider swapping this profile"
+        )
+        _record_proxy_event(f"COOLDOWN: {prof_display} (HTTP {status_code}, {wait_mins:.1f}m)")
         log_msg(
             f"🛑 [Cloudflare Edge Block Circuit Breaker] HTTP {status_code} persisted on {url}. "
             f"Sleeping {wait_mins:.1f}m (cooldown {self.cooldown_stage}/{len(self.cooldown_schedule)})..."
@@ -1439,6 +1754,11 @@ def safe_get(
                                 continue
                             return None
                         net_attempt += 1
+                        prof_display = _resolve_session_proxy_display(req_session)
+                        log_msg(
+                            f"  ⚠️ [Proxy] [HARDBLOCK] Profile '{prof_display}' hit Cloudflare challenge/403 on {clean_url} — consider swapping this profile"
+                        )
+                        _record_proxy_event(f"HARDBLOCK: {prof_display} (CF challenge)")
                         log_msg(f"  🛡️ [HTTP 200 CF-Challenge | {elapsed_ms}ms] {clean_url} — Refreshing session ({net_attempt}/{retries})")
                         connect_session(
                             existing_session=req_session,
@@ -1451,6 +1771,8 @@ def safe_get(
                 learner.record_success(ep_key, elapsed_ms=elapsed_ms, status_code=200)
                 if circuit_breaker is not None:
                     circuit_breaker.record_success()
+                elif get_cloudflare_alert_state().get("cloudflare_captcha_needed"):
+                    clear_cloudflare_action_required()
                 return res
             elif res.status_code == 404:
                 _record_status(404, "404")
@@ -1473,6 +1795,11 @@ def safe_get(
                 if max_403_retries is not None and cf_403_attempt > max_403_retries:
                     log_msg(f"  ℹ️ [HTTP 403 Guard | {elapsed_ms}ms] {clean_url} still 403 after {max_403_retries} refresh(es) — skipping optional page.")
                     return None
+                prof_display = _resolve_session_proxy_display(req_session)
+                log_msg(
+                    f"  ⚠️ [Proxy] [HARDBLOCK] Profile '{prof_display}' hit Cloudflare hardblock/403 on {clean_url} — consider swapping this profile"
+                )
+                _record_proxy_event(f"HARDBLOCK: {prof_display} (HTTP 403)")
                 log_msg(f"  🛡️ [HTTP 403 Forbidden | {elapsed_ms}ms] {clean_url} — Re-authenticating Cloudflare ({net_attempt}/{retries})")
                 connect_session(
                     existing_session=req_session,
@@ -1486,6 +1813,11 @@ def safe_get(
                 rl_attempt += 1
                 ra_hdr = res.headers.get("Retry-After") if hasattr(res, "headers") else None
                 wait_time, learn_note = learner.record_rate_limit(ep_key, retry_after_header=ra_hdr)
+                prof_display = _resolve_session_proxy_display(req_session)
+                log_msg(
+                    f"  ⚠️ [Proxy] [COOLDOWN] Profile '{prof_display}' hit HTTP 429 rate limit — cooling down {wait_time:.0f}s ({rl_attempt}/{max_rl_retries})"
+                )
+                _record_proxy_event(f"COOLDOWN: {prof_display} (HTTP 429, {wait_time:.0f}s)")
                 log_msg(
                     f"  🛑 [HTTP 429 Rate Limit | {elapsed_ms}ms] {clean_url} — "
                     f"Window-aware cooldown {wait_time:.0f}s ({rl_attempt}/{max_rl_retries}) | 🧠 {learn_note}"
@@ -1546,6 +1878,16 @@ def safe_get(
                         _ACTIVE_PROXY_INDEX = healthy_proxies.index(chosen_proxy)
                     except ValueError:
                         _ACTIVE_PROXY_INDEX = 0
+                    if active_proxy and chosen_proxy != active_proxy:
+                        old_prof = resolve_proxy_profile_label(active_proxy)
+                        old_prof["display"] = format_proxy_profile_display(old_prof)
+                        _switch_active_proxy_profile(
+                            old_prof,
+                            chosen_proxy,
+                            reason="mid-run proxy self-heal failover",
+                        )
+                    else:
+                        set_active_proxy_profile(chosen_proxy, reason="mid-run proxy self-heal restored")
                     _apply_proxy_to_session(req_session, chosen_proxy)
                     log_msg(
                         f"  ✅ [PROXY SELF-HEAL] Active proxy restored to {format_proxy_host_port(chosen_proxy)} — retrying request..."

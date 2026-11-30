@@ -81,9 +81,12 @@ from Core.scraper_engine import (
     CloudflareEdgeBlockPaused,
     DEFAULT_MAX_CARDS_PER_RUN,
     archive_existing_checklists_for_clean_slate,
+    clear_cloudflare_action_required,
     crawl_tcdb_master_set_directory,
+    get_live_scraper_monitor_meta,
     load_schedule_config,
     load_tracked_sets,
+    mark_cloudflare_action_required,
     mode_download_all_catalog_images,
     mode_checklist_and_images_card_by_card,
     mode_image_update_pipeline,
@@ -414,6 +417,20 @@ def pause_active_job(lane: Optional[str] = None, reason: str = "") -> bool:
         state["current_item"] = pause_msg[:180]
         state["updated_epoch"] = time.time()
         state["updated_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        try:
+            meta = get_live_scraper_monitor_meta()
+            if meta.get("proxy_profile"):
+                state["proxy_profile"] = str(meta.get("proxy_profile") or "")
+                state["proxy_profile_id"] = str(meta.get("proxy_profile_id") or "")
+                state["proxy_profile_name"] = str(meta.get("proxy_profile_name") or "")
+                state["proxy_switch_count"] = int(meta.get("proxy_switch_count") or 0)
+                state["last_proxy_event"] = str(meta.get("last_proxy_event") or "")
+            if meta.get("cloudflare_captcha_needed"):
+                state["cloudflare_captcha_needed"] = True
+                state["cloudflare_captcha_ts"] = float(meta.get("cloudflare_captcha_ts") or time.time())
+                state["cloudflare_captcha_reason"] = str(meta.get("cloudflare_captcha_reason") or pause_msg)
+        except Exception:
+            pass
         _atomic_write_json_file(get_lane_state_file(target_lane), state)
         _atomic_write_json_file(ACTIVE_JOB_STATE_FILE, state)
     if prev_flag is None:
@@ -430,6 +447,10 @@ def resume_active_job(lane: Optional[str] = None) -> bool:
         pause_file.unlink(missing_ok=True)
     except Exception:
         pass
+    try:
+        clear_cloudflare_action_required()
+    except Exception:
+        pass
     state = get_active_job_state(lane=target_lane)
     if state.get("status") == "PAUSED":
         was_paused = True
@@ -437,6 +458,8 @@ def resume_active_job(lane: Optional[str] = None) -> bool:
         if pid == 0 or _is_pid_running(pid):
             state["status"] = "RUNNING"
             state["pause_reason"] = ""
+            state["cloudflare_captcha_needed"] = False
+            state["cloudflare_captcha_reason"] = ""
             state["current_item"] = "Resuming..."
             state["updated_epoch"] = time.time()
             state["updated_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
@@ -544,6 +567,15 @@ def _default_idle_state(lane: str) -> dict:
         "updated_at": "",
         "pid": 0,
         "error_msg": "",
+        "is_background": False,
+        "proxy_profile": "",
+        "proxy_profile_id": "",
+        "proxy_profile_name": "",
+        "proxy_switch_count": 0,
+        "last_proxy_event": "",
+        "cloudflare_captcha_needed": False,
+        "cloudflare_captcha_ts": 0.0,
+        "cloudflare_captcha_reason": "",
     }
 
 
@@ -1293,6 +1325,17 @@ def write_job_state(
         if sub_elapsed_val > 0.3:
             sub_eta_sec = round((sub_elapsed_val / float(sub_cur)) * float(sub_tot - sub_cur), 1)
 
+    scraper_meta = {}
+    try:
+        if status in ("RUNNING", "PAUSED"):
+            scraper_meta = get_live_scraper_monitor_meta() or {}
+    except Exception:
+        scraper_meta = {}
+
+    cf_needed = bool(scraper_meta.get("cloudflare_captcha_needed", False)) if status in ("RUNNING", "PAUSED") else False
+    cf_ts = float(scraper_meta.get("cloudflare_captcha_ts") or 0.0) if cf_needed else 0.0
+    cf_reason = str(scraper_meta.get("cloudflare_captcha_reason") or "") if cf_needed else ""
+
     state_payload = {
         "lane": lane,
         "base_lane": base_lane_from_slot(lane),
@@ -1329,6 +1372,15 @@ def write_job_state(
         "pid": int(pid),
         "error_msg": str(error_msg),
         "pause_reason": str(pause_reason or ""),
+        "is_background": False,
+        "proxy_profile": str(scraper_meta.get("proxy_profile") or ""),
+        "proxy_profile_id": str(scraper_meta.get("proxy_profile_id") or ""),
+        "proxy_profile_name": str(scraper_meta.get("proxy_profile_name") or ""),
+        "proxy_switch_count": int(scraper_meta.get("proxy_switch_count") or 0),
+        "last_proxy_event": str(scraper_meta.get("last_proxy_event") or ""),
+        "cloudflare_captcha_needed": cf_needed,
+        "cloudflare_captcha_ts": cf_ts,
+        "cloudflare_captcha_reason": cf_reason,
     }
     _atomic_write_json_file(get_lane_state_file(lane), state_payload)
     _atomic_write_json_file(ACTIVE_JOB_STATE_FILE, state_payload)
@@ -1513,6 +1565,19 @@ def run_background_job_from_file(payload_path: Path):
                         st_now["updated_epoch"] = now_h
                         st_now["elapsed_seconds"] = round(max(0.0, now_h - float(st_now.get("start_epoch", start_ep))), 1)
                         st_now["updated_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                        try:
+                            hb_meta = get_live_scraper_monitor_meta() or {}
+                            if hb_meta.get("proxy_profile"):
+                                st_now["proxy_profile"] = str(hb_meta.get("proxy_profile") or "")
+                                st_now["proxy_profile_id"] = str(hb_meta.get("proxy_profile_id") or "")
+                                st_now["proxy_profile_name"] = str(hb_meta.get("proxy_profile_name") or "")
+                                st_now["proxy_switch_count"] = int(hb_meta.get("proxy_switch_count") or 0)
+                                st_now["last_proxy_event"] = str(hb_meta.get("last_proxy_event") or "")
+                            st_now["cloudflare_captcha_needed"] = bool(hb_meta.get("cloudflare_captcha_needed", False))
+                            st_now["cloudflare_captcha_ts"] = float(hb_meta.get("cloudflare_captcha_ts") or 0.0) if st_now["cloudflare_captcha_needed"] else 0.0
+                            st_now["cloudflare_captcha_reason"] = str(hb_meta.get("cloudflare_captcha_reason") or "") if st_now["cloudflare_captcha_needed"] else ""
+                        except Exception:
+                            pass
                         _atomic_write_json_file(sf_hb, st_now)
             except Exception:
                 pass
@@ -2190,6 +2255,11 @@ def run_background_job_from_file(payload_path: Path):
             )
             append_job_log(f"FINISHED [OK]: {title} (PID {my_pid}) | Elapsed: {el_fmt} ({total_el_s}s).", lane=target_lane, run_log_file=run_log_path)
     except CloudflareEdgeBlockPaused as cf_pause:
+        try:
+            if not (get_live_scraper_monitor_meta() or {}).get("cloudflare_captcha_needed"):
+                mark_cloudflare_action_required(reason=str(cf_pause), emit_log=False)
+        except Exception:
+            pass
         append_job_log(f"⏸️ PAUSED SAFELY: {cf_pause}", lane=target_lane, run_log_file=run_log_path)
         write_job_state(
             "PAUSED",
