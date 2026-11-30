@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import json
+import sys
 import time
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Optional
 
 import cv2
@@ -603,3 +605,264 @@ def test_vision_grader_verify_and_correct_parallel_match_zeroshot_orange_sandgli
     assert res["subset"] == "Orange Sandglitter", f"Unexpected winner: {res}"
     assert res["self_corrected"] is True
     assert "ZS:" in res["top3_str"]
+
+
+# ==============================================================================
+# TESTS: AUTO-DISCOVERY, DML INFERENCE GUARD & INFERENCER CONFIG HOOKS
+# ==============================================================================
+def _make_stub_ort_module(
+    available_providers: list[str],
+    *,
+    run_error: Optional[Exception] = None,
+    init_lock_states: Optional[list[bool]] = None,
+    run_lock_states: Optional[list[bool]] = None,
+):
+    """Builds a lightweight offline stub `onnxruntime` module for unit tests."""
+    import Core.compute_backend as cb
+
+    class _FakeSessionOptions:
+        def __init__(self) -> None:
+            self.enable_mem_pattern = True
+            self.execution_mode = 0
+
+    class _FakeExecutionMode:
+        ORT_SEQUENTIAL = 0
+
+    class _FakeInferenceSession:
+        def __init__(self, model_path: str, sess_options=None, providers=None) -> None:
+            self.model_path = model_path
+            self.sess_options = sess_options
+            self._providers = list(providers or ["CPUExecutionProvider"])
+            if init_lock_states is not None:
+                init_lock_states.append(cb._DML_RUN_LOCK.locked())
+
+        def get_providers(self) -> list[str]:
+            return list(self._providers)
+
+        def get_inputs(self):
+            return [SimpleNamespace(name="pixel_values", shape=[1, 3, 224, 224])]
+
+        def run(self, output_names, feed_dict):
+            if run_lock_states is not None:
+                run_lock_states.append(cb._DML_RUN_LOCK.locked())
+            if run_error is not None:
+                raise run_error
+            # CLS + 4x4 spatial patch tokens (1, 17, 64)
+            rng = np.random.default_rng(12345)
+            tokens = rng.standard_normal((1, 17, 64)).astype(np.float32)
+            return [tokens]
+
+    return SimpleNamespace(
+        get_available_providers=lambda: list(available_providers),
+        SessionOptions=_FakeSessionOptions,
+        ExecutionMode=_FakeExecutionMode,
+        InferenceSession=_FakeInferenceSession,
+    )
+
+
+def test_extractor_auto_discover_model_missing_corrupt_disabled_and_stub_onnx(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import Core.config as core_cfg
+
+    models_dir = tmp_path / "models"
+    models_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(core_cfg, "NEURAL_MODELS_DIR", models_dir)
+
+    # 1. Missing dinov2_vits14.onnx -> fast offline fallback with load_error=None
+    ext_missing = PatchEmbeddingExtractor()
+    assert ext_missing.auto_discover_model is True
+    assert ext_missing.model_path is None
+    assert ext_missing.backend_mode == "offline_fallback"
+    assert ext_missing.provider == "offline_cpu"
+    assert ext_missing.load_error is None
+
+    # 2. Corrupt dinov2_vits14.onnx -> auto-discovered, falls back with load_error set
+    cand = models_dir / "dinov2_vits14.onnx"
+    cand.write_bytes(b"corrupt onnx weights payload")
+    ext_corrupt = PatchEmbeddingExtractor()
+    assert ext_corrupt.model_path == cand
+    assert ext_corrupt.backend_mode == "offline_fallback"
+    assert ext_corrupt.provider == "offline_cpu"
+    assert ext_corrupt.load_error is not None
+
+    # 3. auto_discover_model=False -> skips NEURAL_MODELS_DIR even when file exists
+    ext_disabled = PatchEmbeddingExtractor(auto_discover_model=False)
+    assert ext_disabled.auto_discover_model is False
+    assert ext_disabled.model_path is None
+    assert ext_disabled.backend_mode == "offline_fallback"
+    assert ext_disabled.provider == "offline_cpu"
+    assert ext_disabled.load_error is None
+
+    # 4. Valid (stubbed) ONNX session at NEURAL_MODELS_DIR / "dinov2_vits14.onnx" -> "onnx" mode
+    init_locks: list[bool] = []
+    fake_ort = _make_stub_ort_module(
+        ["DmlExecutionProvider", "CPUExecutionProvider"],
+        init_lock_states=init_locks,
+    )
+    monkeypatch.setitem(sys.modules, "onnxruntime", fake_ort)
+
+    ext_onnx = PatchEmbeddingExtractor(prefer_gpu=True, auto_discover_model=True)
+    assert ext_onnx.model_path == cand
+    assert ext_onnx.backend_mode == "onnx"
+    assert ext_onnx.provider == "DmlExecutionProvider"
+    assert ext_onnx.load_error is None
+    assert init_locks == [True]
+
+    card = _render_parallel_card(player_seed=1, parallel_style="Orange Sandglitter")
+    int_v, border_g, full_v = ext_onnx.extract(card)
+    assert int_v.shape == (EMBED_DIM,)
+    assert border_g.shape == (ext_onnx.n_border_patches, EMBED_DIM)
+    assert full_v.shape == (EMBED_DIM,)
+    assert abs(float(np.linalg.norm(int_v)) - 1.0) < 1e-4
+    assert abs(float(np.linalg.norm(full_v)) - 1.0) < 1e-4
+
+
+def test_dml_inference_guard_in_run_onnx_spatial_tokens_and_error_demotion(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import Core.compute_backend as cb
+
+    model_file = tmp_path / "dinov2_vits14.onnx"
+    model_file.write_bytes(b"stub-onnx-bytes")
+    card = _render_parallel_card(player_seed=2, parallel_style="Base")
+
+    # 1. DmlExecutionProvider acquires _DML_RUN_LOCK during session.run(...)
+    dml_run_locks: list[bool] = []
+    fake_ort_dml = _make_stub_ort_module(
+        ["DmlExecutionProvider", "CPUExecutionProvider"],
+        run_lock_states=dml_run_locks,
+    )
+    monkeypatch.setitem(sys.modules, "onnxruntime", fake_ort_dml)
+
+    ext_dml = PatchEmbeddingExtractor(model_path=model_file, prefer_gpu=True)
+    assert ext_dml.backend_mode == "onnx"
+    assert ext_dml.provider == "DmlExecutionProvider"
+    assert cb._DML_RUN_LOCK.locked() is False
+    ext_dml.extract(card)
+    assert dml_run_locks == [True]
+    assert cb._DML_RUN_LOCK.locked() is False
+
+    # 2. CPUExecutionProvider passes through without acquiring _DML_RUN_LOCK
+    cpu_run_locks: list[bool] = []
+    fake_ort_cpu = _make_stub_ort_module(
+        ["CPUExecutionProvider"],
+        run_lock_states=cpu_run_locks,
+    )
+    monkeypatch.setitem(sys.modules, "onnxruntime", fake_ort_cpu)
+
+    ext_cpu = PatchEmbeddingExtractor(model_path=model_file, prefer_gpu=False)
+    assert ext_cpu.backend_mode == "onnx"
+    assert ext_cpu.provider == "CPUExecutionProvider"
+    ext_cpu.extract(card)
+    assert cpu_run_locks == [False]
+    assert cb._DML_RUN_LOCK.locked() is False
+
+    # 3. Runtime error inside DirectML session.run releases _DML_RUN_LOCK and demotes cleanly
+    err_run_locks: list[bool] = []
+    fake_ort_err = _make_stub_ort_module(
+        ["DmlExecutionProvider", "CPUExecutionProvider"],
+        run_error=RuntimeError("DirectML device hung"),
+        run_lock_states=err_run_locks,
+    )
+    monkeypatch.setitem(sys.modules, "onnxruntime", fake_ort_err)
+
+    ext_err = PatchEmbeddingExtractor(model_path=model_file, prefer_gpu=True)
+    assert ext_err.backend_mode == "onnx"
+    assert ext_err.provider == "DmlExecutionProvider"
+
+    int_v, border_g, full_v = ext_err.extract(card)
+    assert err_run_locks == [True]
+    assert cb._DML_RUN_LOCK.locked() is False
+    assert ext_err.backend_mode == "offline_fallback"
+    assert ext_err.provider == "offline_cpu"
+    assert ext_err._session is None
+    assert ext_err.load_error is not None and "DirectML device hung" in ext_err.load_error
+    assert int_v.shape == (EMBED_DIM,)
+    assert border_g.shape == (ext_err.n_border_patches, EMBED_DIM)
+    assert full_v.shape == (EMBED_DIM,)
+
+
+def test_inferencer_config_and_weight_hooks(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import Core.config as core_cfg
+
+    models_dir = tmp_path / "models_hook"
+    models_dir.mkdir(parents=True, exist_ok=True)
+    corrupt_default = models_dir / "dinov2_vits14.onnx"
+    corrupt_default.write_bytes(b"invalid onnx bytes")
+    monkeypatch.setattr(core_cfg, "NEURAL_MODELS_DIR", models_dir)
+
+    # auto_discover_model=False skips NEURAL_MODELS_DIR and delegates backend_mode/provider
+    inf_no_auto = ZeroShotParallelInferencer(auto_discover_model=False)
+    assert inf_no_auto.backend_mode == "offline_fallback"
+    assert inf_no_auto.provider == "offline_cpu"
+    assert inf_no_auto.extractor.model_path is None
+    assert inf_no_auto.extractor.load_error is None
+
+    # model_path hook with stubbed ONNX session exposes onnx backend_mode & provider
+    custom_model = tmp_path / "custom_dinov2.onnx"
+    custom_model.write_bytes(b"stub-onnx")
+    fake_ort = _make_stub_ort_module(["DmlExecutionProvider", "CPUExecutionProvider"])
+    monkeypatch.setitem(sys.modules, "onnxruntime", fake_ort)
+
+    inf_onnx = ZeroShotParallelInferencer(model_path=custom_model, prefer_gpu=True)
+    assert inf_onnx.backend_mode == "onnx"
+    assert inf_onnx.provider == "DmlExecutionProvider"
+    assert inf_onnx.extractor.model_path == custom_model
+
+    # signal_weights and interior_blend_weight hooks are per-instance and affect scoring
+    orig_class_weights = dict(ZeroShotParallelInferencer.SIGNAL_WEIGHTS)
+    player_a_refs = {
+        "Base": _render_parallel_card(player_seed=1, parallel_style="Base", scan_seed=10),
+        "Orange Rainbow Foil": _render_parallel_card(player_seed=1, parallel_style="Orange Rainbow Foil", scan_seed=11),
+        "Black Sandglitter": _render_parallel_card(player_seed=1, parallel_style="Black Sandglitter", scan_seed=12),
+    }
+    peer_refs = {
+        "Player_B": {
+            "Base": _render_parallel_card(player_seed=2, parallel_style="Base", scan_seed=20),
+            "Orange Sandglitter": _render_parallel_card(player_seed=2, parallel_style="Orange Sandglitter", scan_seed=30),
+        }
+    }
+    query_scan = _render_parallel_card(player_seed=1, parallel_style="Orange Sandglitter", scan_seed=99)
+
+    inf_custom = ZeroShotParallelInferencer(
+        auto_discover_model=False,
+        signal_weights={"style_delta_sim": 0.90, "factorized_score": 0.10},
+        interior_blend_weight=0.50,
+    )
+    assert ZeroShotParallelInferencer.SIGNAL_WEIGHTS == orig_class_weights
+    assert inf_custom.signal_weights["style_delta_sim"] == pytest.approx(0.90)
+    assert inf_custom.signal_weights["factorized_score"] == pytest.approx(0.10)
+    assert inf_custom.signal_weights["direct_sim"] == pytest.approx(orig_class_weights["direct_sim"])
+    assert inf_custom.interior_blend_weight == pytest.approx(0.50)
+
+    ranked = inf_custom.infer(
+        query_rgb=query_scan,
+        candidate_parallels=["Base", "Orange Sandglitter"],
+        player_refs=player_a_refs,
+        peer_refs=peer_refs,
+    )
+    by_name = {r.subset_name: r for r in ranked}
+    osg = by_name["Orange Sandglitter"]
+    assert osg.breakdown["active_weights"]["style_delta_sim"] == pytest.approx(0.9, abs=1e-4)
+    assert osg.breakdown["active_weights"]["factorized_score"] == pytest.approx(0.1, abs=1e-4)
+    expected_total = 0.50 * osg.breakdown["parallel_score"] + 0.50 * osg.interior_sim
+    assert osg.total_score == pytest.approx(expected_total, abs=1e-4)
+
+    # interior_blend_weight=0.0 matches pure parallel_score
+    inf_zero_int = ZeroShotParallelInferencer(
+        auto_discover_model=False,
+        interior_blend_weight=0.0,
+    )
+    ranked_zero = inf_zero_int.infer(
+        query_rgb=query_scan,
+        candidate_parallels=["Orange Sandglitter"],
+        player_refs=player_a_refs,
+        peer_refs=peer_refs,
+    )
+    assert ranked_zero[0].total_score == pytest.approx(ranked_zero[0].breakdown["parallel_score"], abs=1e-5)

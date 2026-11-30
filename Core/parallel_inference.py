@@ -27,6 +27,9 @@ from typing import Any, Callable, Optional
 import cv2
 import numpy as np
 
+import Core.config
+from Core.compute_backend import dml_inference_guard
+
 try:
     from PIL import Image
 except Exception:  # pragma: no cover - Pillow is always installed in project env
@@ -298,10 +301,12 @@ class PatchEmbeddingExtractor:
         prefer_gpu: bool = True,
         border_rings: int = 2,
         grid_hw: tuple[int, int] = (21, 15),
+        auto_discover_model: bool = True,
     ) -> None:
         self.model_path: Optional[Path] = Path(model_path) if model_path is not None else None
         self.backend_fn = backend_fn
         self.prefer_gpu = bool(prefer_gpu)
+        self.auto_discover_model = bool(auto_discover_model)
         self.grid_hw = (max(5, int(grid_hw[0])), max(5, int(grid_hw[1])))
         max_rings = max(1, min(self.grid_hw[0], self.grid_hw[1]) // 2 - 1)
         self.border_rings = max(1, min(int(border_rings), max_rings))
@@ -348,6 +353,13 @@ class PatchEmbeddingExtractor:
             self.provider = "custom_fn"
         elif self.model_path is not None:
             self._init_onnx_session(self.model_path)
+        elif self.auto_discover_model:
+            models_dir = getattr(Core.config, "NEURAL_MODELS_DIR", None)
+            if models_dir is not None:
+                cand = Path(models_dir) / "dinov2_vits14.onnx"
+                if cand.is_file():
+                    self.model_path = cand
+                    self._init_onnx_session(cand)
 
     def _init_onnx_session(self, model_path: Path) -> None:
         """
@@ -378,11 +390,12 @@ class PatchEmbeddingExtractor:
                 opts = ort.SessionOptions()
                 opts.enable_mem_pattern = False
                 opts.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
-                session = ort.InferenceSession(
-                    str(model_path),
-                    sess_options=opts,
-                    providers=["DmlExecutionProvider", "CPUExecutionProvider"],
-                )
+                with dml_inference_guard("DmlExecutionProvider"):
+                    session = ort.InferenceSession(
+                        str(model_path),
+                        sess_options=opts,
+                        providers=["DmlExecutionProvider", "CPUExecutionProvider"],
+                    )
                 used = session.get_providers() or []
                 active_provider = used[0] if used else "DmlExecutionProvider"
             except Exception:
@@ -750,7 +763,8 @@ class PatchEmbeddingExtractor:
             arr = resized.astype(np.float32) * (1.0 / 255.0)
             arr = np.transpose(arr, (2, 0, 1))[None, ...]
             tensor = np.ascontiguousarray((arr - _IMAGENET_MEAN) / _IMAGENET_STD, dtype=np.float32)
-            outputs = self._session.run(None, {self._input_name: tensor})
+            with dml_inference_guard(self.provider):
+                outputs = self._session.run(None, {self._input_name: tensor})
             raw = np.asarray(outputs[0], dtype=np.float32)
         except Exception as exc:
             # Automatically demote to offline fallback on any GPU/DirectML/ONNX runtime error
@@ -945,10 +959,42 @@ class ZeroShotParallelInferencer:
         extractor: Optional[PatchEmbeddingExtractor] = None,
         taxonomy_path: Optional[Path | str] = None,
         prototype_bank: Optional[Any] = None,
+        model_path: Optional[Path | str] = None,
+        prefer_gpu: bool = True,
+        auto_discover_model: bool = True,
+        signal_weights: Optional[dict[str, float]] = None,
+        interior_blend_weight: Optional[float] = None,
     ) -> None:
-        self.extractor = extractor if extractor is not None else PatchEmbeddingExtractor()
+        self.extractor = (
+            extractor
+            if extractor is not None
+            else PatchEmbeddingExtractor(
+                model_path=model_path,
+                prefer_gpu=prefer_gpu,
+                auto_discover_model=auto_discover_model,
+            )
+        )
         self.taxonomy = load_parallel_taxonomy(taxonomy_path)
         self.prototype_bank = prototype_bank
+
+        weights = dict(self.SIGNAL_WEIGHTS)
+        if signal_weights:
+            for k, v in signal_weights.items():
+                weights[str(k)] = max(0.0, float(v))
+        self.signal_weights: dict[str, float] = weights
+
+        if interior_blend_weight is None:
+            self.interior_blend_weight: float = float(self.INTERIOR_BLEND_WEIGHT)
+        else:
+            self.interior_blend_weight = max(0.0, min(1.0, float(interior_blend_weight)))
+
+    @property
+    def backend_mode(self) -> str:
+        return self.extractor.backend_mode
+
+    @property
+    def provider(self) -> str:
+        return self.extractor.provider
 
     def _extract_ref(self, subset_name: str, img: Any) -> _ExtractedRef:
         int_v, border_g, full_v = self.extractor.extract(img)
@@ -1192,16 +1238,19 @@ class ZeroShotParallelInferencer:
 
             active_weights: dict[str, float] = {}
             if active_signals:
-                w_sum = sum(self.SIGNAL_WEIGHTS[k] for k in active_signals)
-                parallel_score = 0.0
-                for k, val in active_signals.items():
-                    w_norm = self.SIGNAL_WEIGHTS[k] / w_sum
-                    active_weights[k] = round(w_norm, 4)
-                    parallel_score += w_norm * val
+                w_sum = sum(self.signal_weights.get(k, 0.0) for k in active_signals)
+                if w_sum > 0.0:
+                    parallel_score = 0.0
+                    for k, val in active_signals.items():
+                        w_norm = self.signal_weights.get(k, 0.0) / w_sum
+                        active_weights[k] = round(w_norm, 4)
+                        parallel_score += w_norm * val
+                else:
+                    parallel_score = 0.0
             else:
                 parallel_score = 0.0
 
-            w_int = self.INTERIOR_BLEND_WEIGHT
+            w_int = self.interior_blend_weight
             total_score = float((1.0 - w_int) * parallel_score + w_int * interior_sim)
 
             breakdown = {

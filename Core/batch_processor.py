@@ -1158,6 +1158,9 @@ def process_scan_batch(
             resolved_scan_feed = _resolve_unit_scan_feed(unit, front_raw)
             pre_cnum = ""
 
+            front_id_crop_img = None
+            back_id_crop_img = None
+
             # 3. Pre-Rotation Edge Detection, Sub-Degree Deskew & CW Upright Orientation
             if callable(preprocess_fn):
                 prep = _call_with_supported_kwargs(
@@ -1179,6 +1182,8 @@ def process_scan_batch(
                 )
                 front_img = prep.front_upright_img
                 back_oriented = prep.back_upright_img
+                front_id_crop_img = getattr(prep, "front_id_crop_img", None)
+                back_id_crop_img = getattr(prep, "back_id_crop_img", None)
                 front_box_px = tuple(int(v) for v in prep.front_box_px)
                 back_box_px = tuple(int(v) for v in prep.back_box_px)
                 ocr_bundle = dict(prep.ocr_bundle or {})
@@ -1249,7 +1254,8 @@ def process_scan_batch(
                 }
 
             # 4. 5-Tier Card Identification & Parallel Verification Pipeline
-            id_res = vg.identify_and_verify_card_pipeline(
+            id_res = _call_with_supported_kwargs(
+                vg.identify_and_verify_card_pipeline,
                 front_img=front_img,
                 back_oriented=back_oriented,
                 front_box=front_box_px,
@@ -1268,6 +1274,8 @@ def process_scan_batch(
                 batch_visual_memory=batch_visual_memory,
                 log_cb=log_cb,
                 print_run_map=print_run_map,
+                front_id_crop_img=front_id_crop_img,
+                back_id_crop_img=back_id_crop_img,
             )
 
             # 5. Post-ID Front Orientation Guard (preserving exact CW batch_geometry invariance!)

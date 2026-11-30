@@ -291,3 +291,208 @@ def test_build_synthetic_parallel_preview_median_border_and_exact_interior():
     assert np.allclose(preview[:10, :10], np.array([255, 115, 0]), atol=2)
     assert np.allclose(preview[5, w // 2], np.array([255, 115, 0]), atol=2)
     assert np.allclose(preview[h - 5, w // 2], np.array([255, 115, 0]), atol=2)
+
+
+def test_prototype_bank_atomic_save_empty_and_no_leftover_tmp(tmp_path: Path):
+    """Atomic save() writes cleanly with zero leftover .tmp files and reloads empty banks."""
+    empty_dir = tmp_path / "empty_bank"
+    empty_bank = LocalScannerPrototypeBank(storage_dir=empty_dir)
+    assert len(empty_bank) == 0
+
+    vec_path, meta_path = empty_bank.save()
+    assert vec_path == empty_dir / "prototypes_vectors.npz"
+    assert meta_path == empty_dir / "prototypes_meta.json"
+    assert vec_path.exists()
+    assert meta_path.exists()
+    assert list(empty_dir.glob("*.tmp*")) == []
+    assert sorted(p.name for p in empty_dir.iterdir()) == [
+        "prototypes_meta.json",
+        "prototypes_vectors.npz",
+    ]
+
+    reloaded_empty = LocalScannerPrototypeBank(storage_dir=empty_dir)
+    assert len(reloaded_empty) == 0
+    assert reloaded_empty.load() is True
+    assert len(reloaded_empty) == 0
+    assert reloaded_empty.query("2025 Topps Chrome", np.array([1.0, 0.0], dtype=np.float32)) == []
+
+    # Add a prototype, save again, verify exact files and zero leftover .tmp files
+    orange_card = _make_synthetic_card(border_rgb=(255, 115, 0), seed=31)
+    reloaded_empty.add_prototype(
+        set_name="2025 Topps Chrome",
+        subset_name="Orange Sandglitter",
+        scanner_source="epson_v600",
+        border_embedding=np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32),
+        card_rgb=orange_card,
+    )
+    assert len(reloaded_empty) == 1
+    reloaded_empty.save()
+    assert list(empty_dir.glob("*.tmp*")) == []
+    assert sorted(p.name for p in empty_dir.iterdir()) == [
+        "prototypes_meta.json",
+        "prototypes_vectors.npz",
+    ]
+
+    reloaded_nonempty = LocalScannerPrototypeBank(storage_dir=empty_dir)
+    assert len(reloaded_nonempty) == 1
+
+
+def test_prototype_bank_atomic_save_mid_write_failure_preserves_previous(
+    tmp_path: Path, monkeypatch
+):
+    """A simulated mid-write failure inside atomic_write_bytes leaves prior files intact."""
+    import Core.color_calibration as cc_mod
+
+    bank_dir = tmp_path / "atomic_fail_bank"
+    bank = LocalScannerPrototypeBank(storage_dir=bank_dir)
+
+    orange_card = _make_synthetic_card(border_rgb=(255, 115, 0), seed=41)
+    black_card = _make_synthetic_card(border_rgb=(20, 20, 22), seed=42)
+
+    bank.add_prototype(
+        set_name="2025 Topps Chrome",
+        subset_name="Orange Sandglitter",
+        scanner_source="epson_v600",
+        border_embedding=np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32),
+        card_rgb=orange_card,
+    )
+    vec_path, meta_path = bank.save()
+    prev_vec_bytes = vec_path.read_bytes()
+    prev_meta_bytes = meta_path.read_bytes()
+
+    # Mutate in-memory bank, then fail mid-write during atomic_write_bytes callback
+    bank.add_prototype(
+        set_name="2025 Topps Chrome",
+        subset_name="Black Sandglitter",
+        scanner_source="epson_v600",
+        border_embedding=np.array([0.0, 1.0, 0.0, 0.0], dtype=np.float32),
+        card_rgb=black_card,
+    )
+    assert len(bank) == 2
+
+    def _failing_savez(file_obj, *args, **kwargs):
+        file_obj.write(b"CORRUPT_PARTIAL_NPZ_BYTES")
+        file_obj.flush()
+        raise RuntimeError("simulated mid-write crash")
+
+    monkeypatch.setattr(cc_mod.np, "savez", _failing_savez)
+
+    with pytest.raises(RuntimeError, match="simulated mid-write crash"):
+        bank.save()
+
+    # Zero leftover temp files and previous on-disk files remain byte-for-byte intact
+    assert list(bank_dir.glob("*.tmp*")) == []
+    assert vec_path.read_bytes() == prev_vec_bytes
+    assert meta_path.read_bytes() == prev_meta_bytes
+
+    # Fresh reload still succeeds cleanly with the previously persisted state
+    recovered = LocalScannerPrototypeBank(storage_dir=bank_dir)
+    assert len(recovered) == 1
+    matches = recovered.query(
+        set_name="2025 Topps Chrome",
+        border_embedding=np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32),
+        card_rgb=orange_card,
+        top_k=5,
+    )
+    assert len(matches) == 1
+    assert matches[0].subset_name == "Orange Sandglitter"
+    assert matches[0].sample_count == 1
+
+
+def test_record_confirmed_card_auto_save_behavior(tmp_path: Path):
+    """record_confirmed_card persists on auto_save=True and buffers in memory on auto_save=False."""
+    gold_card = _make_synthetic_card(border_rgb=(212, 175, 55), seed=51)
+    emb_1 = np.array([1.0, 0.1, 0.0, 0.0], dtype=np.float32)
+    emb_2 = np.array([0.96, 0.14, 0.0, 0.0], dtype=np.float32)
+
+    # auto_save=True persists immediately and increments sample_count across calls
+    auto_dir = tmp_path / "confirmed_auto"
+    auto_bank = LocalScannerPrototypeBank(storage_dir=auto_dir)
+    saved_paths = auto_bank.record_confirmed_card(
+        set_name="2025 Topps Chrome",
+        subset_name="Gold Refractor",
+        scanner_source="epson_v600",
+        border_embedding=emb_1,
+        card_rgb=gold_card,
+        auto_save=True,
+    )
+    assert saved_paths == (
+        auto_dir / "prototypes_vectors.npz",
+        auto_dir / "prototypes_meta.json",
+    )
+    assert saved_paths[0].exists()
+    assert saved_paths[1].exists()
+    assert list(auto_dir.glob("*.tmp*")) == []
+    assert len(auto_bank) == 1
+
+    fresh_1 = LocalScannerPrototypeBank(storage_dir=auto_dir)
+    assert len(fresh_1) == 1
+    m1 = fresh_1.query(
+        set_name="2025 Topps Chrome",
+        border_embedding=emb_1,
+        card_rgb=gold_card,
+    )
+    assert len(m1) == 1
+    assert m1[0].subset_name == "Gold Refractor"
+    assert m1[0].sample_count == 1
+
+    # Second confirmation for same key increments sample_count and persists
+    auto_bank.record_confirmed_card(
+        set_name="2025 Topps Chrome",
+        subset_name="Gold Refractor",
+        scanner_source="epson_v600",
+        border_embedding=emb_2,
+        card_rgb=gold_card,
+        auto_save=True,
+    )
+    assert len(auto_bank) == 1
+
+    fresh_2 = LocalScannerPrototypeBank(storage_dir=auto_dir)
+    assert len(fresh_2) == 1
+    m2 = fresh_2.query(
+        set_name="2025 Topps Chrome",
+        border_embedding=emb_2,
+        card_rgb=gold_card,
+    )
+    assert len(m2) == 1
+    assert m2[0].subset_name == "Gold Refractor"
+    assert m2[0].sample_count == 2
+
+    # auto_save=False updates in-memory queries without writing disk until save() is called
+    mem_dir = tmp_path / "confirmed_manual"
+    mem_bank = LocalScannerPrototypeBank(storage_dir=mem_dir)
+    result = mem_bank.record_confirmed_card(
+        set_name="2025 Topps Chrome",
+        subset_name="Gold Refractor",
+        scanner_source="fujitsu_fi7160",
+        border_embedding=emb_1,
+        card_rgb=gold_card,
+        auto_save=False,
+    )
+    assert result is None
+    assert len(mem_bank) == 1
+    assert not (mem_dir / "prototypes_vectors.npz").exists()
+    assert not (mem_dir / "prototypes_meta.json").exists()
+
+    in_mem_matches = mem_bank.query(
+        set_name="2025 Topps Chrome",
+        border_embedding=emb_1,
+        card_rgb=gold_card,
+    )
+    assert len(in_mem_matches) == 1
+    assert in_mem_matches[0].subset_name == "Gold Refractor"
+    assert in_mem_matches[0].scanner_source == "fujitsu_fi7160"
+
+    unpersisted_fresh = LocalScannerPrototypeBank(storage_dir=mem_dir)
+    assert len(unpersisted_fresh) == 0
+
+    mem_bank.save()
+    persisted_fresh = LocalScannerPrototypeBank(storage_dir=mem_dir)
+    assert len(persisted_fresh) == 1
+    assert persisted_fresh.score_subset(
+        set_name="2025 Topps Chrome",
+        subset_name="Gold Refractor",
+        border_embedding=emb_1,
+        card_rgb=gold_card,
+        scanner_source="fujitsu_fi7160",
+    ) is not None
