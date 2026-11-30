@@ -62,6 +62,7 @@ GPU_USING_JOB_TYPES = {
 _SETTINGS_LOCK = threading.Lock()
 _OCR_LOCK = threading.Lock()
 _ORT_PATCH_LOCK = threading.Lock()
+_DML_RUN_LOCK = threading.Lock()
 
 _CACHED_HW_PROBE: Optional[dict] = None
 _CACHED_OCR_ENGINE = None
@@ -69,6 +70,20 @@ _CACHED_OCR_PROVIDER = "CPUExecutionProvider"
 _PROCESS_FORCED_CPU = False
 _PROCESS_CLAIMED_GPU = False
 _OPENCL_ACTIVE_FOR_PROCESS = False
+
+
+@contextlib.contextmanager
+def dml_inference_guard(provider_name: str = ""):
+    """
+    Serializes DirectML (`DmlExecutionProvider`) ONNX Runtime inference calls across
+    threads via `_DML_RUN_LOCK` to prevent native Windows access violations (`0xC0000005`).
+    Acts as a no-op for non-DirectML providers (e.g. `CPUExecutionProvider`).
+    """
+    if "DmlExecutionProvider" in str(provider_name or ""):
+        with _DML_RUN_LOCK:
+            yield
+    else:
+        yield
 
 
 # ==============================================================================
@@ -738,6 +753,15 @@ def _scoped_onnx_provider_injection(target_provider: str, device_id: Optional[in
                 super().__init__(path_or_bytes, sess_options=opts, providers=desired, provider_options=desired_opts, **kwargs)
             except Exception:
                 super().__init__(path_or_bytes, sess_options=sess_options, providers=["CPUExecutionProvider"], **kwargs)
+            try:
+                active_provs = self.get_providers() or []
+            except Exception:
+                active_provs = []
+            self._tabulas_dml_provider = "DmlExecutionProvider" if "DmlExecutionProvider" in active_provs else ""
+
+        def run(self, *args, **kwargs):
+            with dml_inference_guard(getattr(self, "_tabulas_dml_provider", "")):
+                return super().run(*args, **kwargs)
 
     with _ORT_PATCH_LOCK:
         ort.InferenceSession = _TabulasAcceleratedOrtSession
@@ -901,12 +925,13 @@ def create_onnx_session(model_path: Path, prefer_gpu: bool = True, purpose: str 
             if target == "DmlExecutionProvider":
                 opts.enable_mem_pattern = False
                 opts.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
-            sess = ort.InferenceSession(
-                str(m_path),
-                sess_options=opts,
-                providers=[target, "CPUExecutionProvider"],
-                provider_options=[{"device_id": int(dev_id)}, {}],
-            )
+            with dml_inference_guard(target):
+                sess = ort.InferenceSession(
+                    str(m_path),
+                    sess_options=opts,
+                    providers=[target, "CPUExecutionProvider"],
+                    provider_options=[{"device_id": int(dev_id)}, {}],
+                )
             used_p = sess.get_providers()[0] if sess.get_providers() else target
             if used_p != "CPUExecutionProvider":
                 gpu_lbl = f"{used_p} [DXGI #{dev_id}: {dev_info.get('name', 'dGPU')} ({dev_info.get('adapter_type', 'dGPU')})]"
