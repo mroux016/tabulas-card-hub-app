@@ -1161,3 +1161,197 @@ def warp_card_to_canonical(
         borderMode=cv2.BORDER_REPLICATE,
     )
     return np.ascontiguousarray(warped, dtype=np.uint8)
+
+
+# ==============================================================================
+# EXACT CLOCKWISE QUARTER-TURN ROTATION & COORDINATE INVARIANCE HELPERS
+# ==============================================================================
+_CW_SIDE_ORDER: tuple[str, str, str, str] = ("top", "right", "bottom", "left")
+
+
+def pil_ccw_to_cw_deg(pil_deg: int) -> int:
+    """Convert PIL Image.rotate(pil_deg) counter-clockwise degrees to canonical CW degrees (0|90|180|270)."""
+    return (360 - (int(round(float(pil_deg))) % 360)) % 360
+
+
+def _normalize_cw_quarter_turn(cw_deg: int) -> int:
+    deg = int(round(float(cw_deg))) % 360
+    if deg not in (0, 90, 180, 270):
+        raise ValueError(f"Expected quarter-turn CW rotation in (0, 90, 180, 270), got {cw_deg}")
+    return deg
+
+
+def rotate_image_cw(img: Image.Image, cw_deg: int) -> Image.Image:
+    """
+    Exact lossless clockwise quarter-turn rotation using PIL Image.Transpose:
+      - 0   -> unchanged copy/reference
+      - 90  -> Image.Transpose.ROTATE_270 (90 deg CW)
+      - 180 -> Image.Transpose.ROTATE_180
+      - 270 -> Image.Transpose.ROTATE_90  (270 deg CW = 90 deg CCW)
+    """
+    deg = _normalize_cw_quarter_turn(cw_deg)
+    if deg == 0:
+        return img
+    if deg == 90:
+        return img.transpose(Image.Transpose.ROTATE_270)
+    if deg == 180:
+        return img.transpose(Image.Transpose.ROTATE_180)
+    return img.transpose(Image.Transpose.ROTATE_90)
+
+
+def rotate_point_cw(x: float, y: float, cw_deg: int, old_w: int, old_h: int) -> tuple[float, float]:
+    """
+    Exact clockwise quarter-turn point transform matching PIL Image.Transpose pixel bounds [0..W] x [0..H]:
+      - 0   -> (x, y)
+      - 90  -> (old_h - y, x)
+      - 180 -> (old_w - x, old_h - y)
+      - 270 -> (y, old_w - x)
+    """
+    deg = _normalize_cw_quarter_turn(cw_deg)
+    xf = float(x)
+    yf = float(y)
+    wf = float(old_w)
+    hf = float(old_h)
+    if deg == 0:
+        return (xf, yf)
+    if deg == 90:
+        return (hf - yf, xf)
+    if deg == 180:
+        return (wf - xf, hf - yf)
+    return (yf, wf - xf)
+
+
+def rotate_box_cw(
+    box: tuple[int, int, int, int],
+    cw_deg: int,
+    old_w: int,
+    old_h: int,
+) -> tuple[int, int, int, int]:
+    """Transform an axis-aligned pixel box (x1, y1, x2, y2) under exact CW quarter-turn rotation."""
+    deg = _normalize_cw_quarter_turn(cw_deg)
+    x1, y1, x2, y2 = [float(v) for v in box]
+    new_w, new_h = (int(old_h), int(old_w)) if deg in (90, 270) else (int(old_w), int(old_h))
+    pts = [
+        rotate_point_cw(x1, y1, deg, old_w, old_h),
+        rotate_point_cw(x2, y1, deg, old_w, old_h),
+        rotate_point_cw(x2, y2, deg, old_w, old_h),
+        rotate_point_cw(x1, y2, deg, old_w, old_h),
+    ]
+    xs = [p[0] for p in pts]
+    ys = [p[1] for p in pts]
+    nx1 = max(0, min(new_w - 1, int(round(min(xs)))))
+    ny1 = max(0, min(new_h - 1, int(round(min(ys)))))
+    nx2 = max(nx1 + 1, min(new_w, int(round(max(xs)))))
+    ny2 = max(ny1 + 1, min(new_h, int(round(max(ys)))))
+    return (nx1, ny1, nx2, ny2)
+
+
+def _rotate_side_name_cw(side_name: Optional[str], cw_deg: int) -> Optional[str]:
+    if not side_name:
+        return side_name
+    s = str(side_name).strip().lower()
+    if s not in _CW_SIDE_ORDER:
+        return side_name
+    steps = _normalize_cw_quarter_turn(cw_deg) // 90
+    return _CW_SIDE_ORDER[(_CW_SIDE_ORDER.index(s) + steps) % 4]
+
+
+def rotate_side_geometry_cw(
+    side_geom: dict,
+    cw_deg: int,
+    old_w: int,
+    old_h: int,
+) -> dict:
+    """
+    Transform a batch_geometry side dict (`front` or `back`) cleanly under an exact CW quarter-turn:
+    updates `corners_px` (re-ordered [tl, tr, br, bl]), `outer_card_box_px`, `image_size`,
+    `outer_card_rect`, `corners`, `edge_inferred_side`, `edge_confidence`, and `rotation_applied_deg`.
+    """
+    deg = _normalize_cw_quarter_turn(cw_deg)
+    ow = max(1, int(old_w))
+    oh = max(1, int(old_h))
+    new_w, new_h = (oh, ow) if deg in (90, 270) else (ow, oh)
+
+    out = dict(side_geom) if isinstance(side_geom, dict) else {}
+
+    # Resolve source corners_px in [tl, tr, br, bl] order
+    raw_cpx = out.get("corners_px")
+    src_cpx: dict[str, tuple[float, float]] = {}
+    if isinstance(raw_cpx, dict) and all(
+        isinstance(raw_cpx.get(k), (list, tuple)) and len(raw_cpx.get(k)) == 2
+        for k in ("tl", "tr", "br", "bl")
+    ):
+        for k in ("tl", "tr", "br", "bl"):
+            src_cpx[k] = (float(raw_cpx[k][0]), float(raw_cpx[k][1]))
+    elif isinstance(out.get("outer_card_box_px"), (list, tuple)) and len(out["outer_card_box_px"]) == 4:
+        bx1, by1, bx2, by2 = [float(v) for v in out["outer_card_box_px"]]
+        src_cpx = {"tl": (bx1, by1), "tr": (bx2, by1), "br": (bx2, by2), "bl": (bx1, by2)}
+    elif isinstance(out.get("corners"), dict) and all(
+        isinstance(out["corners"].get(k), (list, tuple)) and len(out["corners"].get(k)) == 2
+        for k in ("tl", "tr", "br", "bl")
+    ):
+        for k in ("tl", "tr", "br", "bl"):
+            src_cpx[k] = (float(out["corners"][k][0]) * ow, float(out["corners"][k][1]) * oh)
+    elif isinstance(out.get("outer_card_rect"), (list, tuple)) and len(out["outer_card_rect"]) == 4:
+        rx, ry, rw, rh = [float(v) for v in out["outer_card_rect"]]
+        bx1, by1 = rx * ow, ry * oh
+        bx2, by2 = (rx + rw) * ow, (ry + rh) * oh
+        src_cpx = {"tl": (bx1, by1), "tr": (bx2, by1), "br": (bx2, by2), "bl": (bx1, by2)}
+    else:
+        src_cpx = {"tl": (0.0, 0.0), "tr": (float(ow), 0.0), "br": (float(ow), float(oh)), "bl": (0.0, float(oh))}
+
+    rot_map = {k: rotate_point_cw(pt[0], pt[1], deg, ow, oh) for k, pt in src_cpx.items()}
+    if deg == 0:
+        reordered = {"tl": rot_map["tl"], "tr": rot_map["tr"], "br": rot_map["br"], "bl": rot_map["bl"]}
+    elif deg == 90:
+        reordered = {"tl": rot_map["bl"], "tr": rot_map["tl"], "br": rot_map["tr"], "bl": rot_map["br"]}
+    elif deg == 180:
+        reordered = {"tl": rot_map["br"], "tr": rot_map["bl"], "br": rot_map["tl"], "bl": rot_map["tr"]}
+    else:  # 270
+        reordered = {"tl": rot_map["tr"], "tr": rot_map["br"], "br": rot_map["bl"], "bl": rot_map["tl"]}
+
+    new_corners_px = {
+        k: [
+            round(float(np.clip(v[0], 0.0, float(new_w))), 2),
+            round(float(np.clip(v[1], 0.0, float(new_h))), 2),
+        ]
+        for k, v in reordered.items()
+    }
+    xs = [v[0] for v in new_corners_px.values()]
+    ys = [v[1] for v in new_corners_px.values()]
+    nx1 = max(0, min(new_w - 1, int(round(min(xs)))))
+    ny1 = max(0, min(new_h - 1, int(round(min(ys)))))
+    nx2 = max(nx1 + 1, min(new_w, int(round(max(xs)))))
+    ny2 = max(ny1 + 1, min(new_h, int(round(max(ys)))))
+
+    out["corners_px"] = new_corners_px
+    out["outer_card_box_px"] = [nx1, ny1, nx2, ny2]
+    out["image_size"] = [new_w, new_h]
+    out["outer_card_rect"] = [
+        round(nx1 / float(new_w), 4),
+        round(ny1 / float(new_h), 4),
+        round((nx2 - nx1) / float(new_w), 4),
+        round((ny2 - ny1) / float(new_h), 4),
+    ]
+    out["corners"] = {
+        k: [
+            round(float(np.clip(v[0] / float(new_w), 0.0, 1.0)), 4),
+            round(float(np.clip(v[1] / float(new_h), 0.0, 1.0)), 4),
+        ]
+        for k, v in new_corners_px.items()
+    }
+
+    if "edge_inferred_side" in out:
+        out["edge_inferred_side"] = _rotate_side_name_cw(out.get("edge_inferred_side"), deg)
+
+    raw_ec = out.get("edge_confidence")
+    if isinstance(raw_ec, dict):
+        new_ec = {}
+        for k_side, v_conf in raw_ec.items():
+            rk = _rotate_side_name_cw(k_side, deg)
+            new_ec[rk if rk is not None else k_side] = v_conf
+        out["edge_confidence"] = new_ec
+
+    prev_rot = int(round(float(out.get("rotation_applied_deg") or 0)))
+    out["rotation_applied_deg"] = (prev_rot + deg) % 360
+    return out

@@ -8217,7 +8217,8 @@ export default function App() {
               });
 
               // Smart Interactive Task To-Do Hub (Priority-Sorted: urgent -> action -> maintenance)
-              const incomingPdfTotal = incomingScans.reduce((a, b) => a + Number(b.pdfCount || 0), 0);
+              const incomingPdfTotal = incomingScans.reduce((a, b) => a + Number(b.cardCount !== undefined ? b.cardCount : (b.pdfCount || 0)), 0);
+              const incomingOrphanTotal = incomingScans.reduce((a, b) => a + Number(b.orphanCount || 0), 0);
               const alertCount = (marketData.alerts || []).length;
               const autoTasks = [];
 
@@ -8239,8 +8240,13 @@ export default function App() {
                   priority: 'urgent',
                   priorityOrder: 2,
                   icon: '📂',
-                  title: `Incoming Scans Ready to Process (${incomingScans.length} folder${incomingScans.length === 1 ? '' : 's'} • ${incomingPdfTotal.toLocaleString()} PDF${incomingPdfTotal === 1 ? '' : 's'})`,
-                  detail: incomingScans.slice(0, 3).map((b) => `${b.batchName} (${b.pdfCount || 0})`).join(' · '),
+                  title: `Incoming Scans Ready to Process (${incomingScans.length} folder${incomingScans.length === 1 ? '' : 's'} • ${incomingPdfTotal.toLocaleString()} card${incomingPdfTotal === 1 ? '' : 's'}${incomingOrphanTotal > 0 ? ` • ⚠️ ${incomingOrphanTotal} orphan${incomingOrphanTotal === 1 ? '' : 's'}` : ''})`,
+                  detail: incomingScans.slice(0, 3).map((b) => {
+                    const cnt = Number(b.cardCount !== undefined ? b.cardCount : (b.pdfCount || 0));
+                    const badges = Array.isArray(b.holderBadges) && b.holderBadges.length > 0 ? ` · ${b.holderBadges.join(' ')}` : '';
+                    const orph = Number(b.orphanCount || 0) > 0 ? ` · ⚠️ ${b.orphanCount} orphan` : '';
+                    return `${b.batchName} (${cnt}${badges}${orph})`;
+                  }).join(' | '),
                   primaryLabel: 'Open Processor',
                   onPrimary: () => setActivePage('scan_ingestion'),
                 });
@@ -9132,12 +9138,86 @@ export default function App() {
                         </label>
                       </div>
                     </div>
+                    {incomingScans.length > 0 && (() => {
+                      const targetBatches = selectedIncomingBatch === 'ALL'
+                        ? incomingScans
+                        : incomingScans.filter((b) => b.batchName === selectedIncomingBatch);
+                      const sumCards = targetBatches.reduce((a, b) => a + Number(b.cardCount !== undefined ? b.cardCount : (b.pdfCount || 0)), 0);
+                      const sumPng = targetBatches.reduce((a, b) => a + Number(b.pngPairCount || 0), 0);
+                      const sumJpg = targetBatches.reduce((a, b) => a + Number(b.jpgPairCount || 0), 0);
+                      const sumPdf = targetBatches.reduce((a, b) => a + Number(b.pdfOnlyCount || 0), 0);
+                      const sumOrphans = targetBatches.reduce((a, b) => a + Number(b.orphanCount || 0), 0);
+                      const orphanNames = targetBatches.reduce((acc, b) => acc.concat((b.orphanFiles || []).map((o) => `${o.fileName} (${o.reason})`)), []);
+                      const holderTotals = {};
+                      targetBatches.forEach((b) => {
+                        const hc = b.holderCounts || {};
+                        Object.keys(hc).forEach((k) => {
+                          holderTotals[k] = (holderTotals[k] || 0) + Number(hc[k] || 0);
+                        });
+                      });
+                      const holderCodeMap = { penny_sleeve: 'PS', toploader: 'TL', semi_rigid: 'SR', flatbed: 'FB' };
+                      const badgePills = ['penny_sleeve', 'toploader', 'semi_rigid', 'flatbed']
+                        .filter((k) => Number(holderTotals[k] || 0) > 0)
+                        .map((k) => `${holderCodeMap[k]}:${holderTotals[k]}`);
+                      return (
+                        <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                          <span className="px-2 py-0.5 rounded-full bg-slate-800/80 border border-slate-700 text-slate-200 font-medium">
+                            {sumCards.toLocaleString()} card{sumCards === 1 ? '' : 's'}
+                          </span>
+                          {sumPng > 0 && (
+                            <span className="px-2 py-0.5 rounded-full bg-emerald-950/70 border border-emerald-700/60 text-emerald-300">
+                              {sumPng.toLocaleString()} PNG pair{sumPng === 1 ? '' : 's'}
+                            </span>
+                          )}
+                          {sumJpg > 0 && (
+                            <span className="px-2 py-0.5 rounded-full bg-sky-950/70 border border-sky-700/60 text-sky-300">
+                              {sumJpg.toLocaleString()} JPG pair{sumJpg === 1 ? '' : 's'}
+                            </span>
+                          )}
+                          {sumPdf > 0 && (
+                            <span className="px-2 py-0.5 rounded-full bg-indigo-950/70 border border-indigo-700/60 text-indigo-300">
+                              {sumPdf.toLocaleString()} PDF{sumPdf === 1 ? '' : 's'}
+                            </span>
+                          )}
+                          {badgePills.map((bp) => (
+                            <span key={bp} className="px-2 py-0.5 rounded-full bg-cyan-950/70 border border-cyan-700/60 text-cyan-200 font-mono">
+                              {bp}
+                            </span>
+                          ))}
+                          {sumOrphans > 0 && (
+                            <span
+                              title={orphanNames.slice(0, 12).join('\n')}
+                              className="px-2 py-0.5 rounded-full bg-amber-950/80 border border-amber-500/70 text-amber-300 font-semibold"
+                            >
+                              ⚠️ {sumOrphans} orphan file{sumOrphans === 1 ? '' : 's'} skipped
+                            </span>
+                          )}
+                        </div>
+                      );
+                    })()}
                     <div className="grid grid-cols-1 md:grid-cols-5 gap-3">
                       <div>
                         <label className="block text-[11px] text-slate-400 mb-1">1. Incoming Batch</label>
                         <select value={selectedIncomingBatch} onChange={(e) => setSelectedIncomingBatch(e.target.value)} className="w-full bg-slate-950 border border-slate-700 rounded-xl px-2.5 py-1.5 text-xs">
                           <option value="ALL">ALL DISCOVERED ({incomingScans.length})</option>
-                          {incomingScans.map((b) => <option key={b.batchName} value={b.batchName}>{b.batchName} ({b.pdfCount} PDFs)</option>)}
+                          {incomingScans.map((b) => {
+                            const cardCnt = Number(b.cardCount !== undefined ? b.cardCount : (b.pdfCount || 0));
+                            const pngCnt = Number(b.pngPairCount || 0);
+                            const jpgCnt = Number(b.jpgPairCount || 0);
+                            const pdfOnlyCnt = Number(b.pdfOnlyCount || 0);
+                            const fmtParts = [];
+                            if (pngCnt > 0) fmtParts.push(`${pngCnt} PNG`);
+                            if (jpgCnt > 0) fmtParts.push(`${jpgCnt} JPG`);
+                            if (pdfOnlyCnt > 0) fmtParts.push(`${pdfOnlyCnt} PDF`);
+                            const fmtSuffix = fmtParts.length > 0 ? ` — ${fmtParts.join(', ')}` : '';
+                            const holderSuffix = Array.isArray(b.holderBadges) && b.holderBadges.length > 0 ? ` [${b.holderBadges.join(' ')}]` : '';
+                            const orphanSuffix = Number(b.orphanCount || 0) > 0 ? ` ⚠️ ${b.orphanCount} orphan` : '';
+                            return (
+                              <option key={b.batchName} value={b.batchName}>
+                                {b.batchName} ({cardCnt} card{cardCnt === 1 ? '' : 's'}{fmtSuffix}{holderSuffix}{orphanSuffix})
+                              </option>
+                            );
+                          })}
                         </select>
                       </div>
                       <div>

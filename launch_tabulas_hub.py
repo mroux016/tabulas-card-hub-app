@@ -961,11 +961,30 @@ def _write_json_file(json_path: Path, data):
 
 def _discover_incoming_scans() -> list[dict]:
     try:
-        from Core.database import find_unarchived_scan_batches
-        return [
-            {"batchName": b_name, "folderPath": str(b_dir), "pdfCount": len(b_pdfs), "samplePdfs": [p.name for p in b_pdfs[:5]]}
-            for b_name, b_dir, b_pdfs in find_unarchived_scan_batches()
-        ]
+        from Core.batch_processor import discover_incoming_scan_batches
+        out = []
+        for b in discover_incoming_scan_batches():
+            total_cards = int(b.total_card_units)
+            samples = list(b.sample_files or [])
+            out.append({
+                "batchName": b.batch_name,
+                "folderPath": str(b.folder_path),
+                "pdfCount": total_cards,
+                "samplePdfs": samples[:5],
+                "cardCount": total_cards,
+                "pngPairCount": int(b.png_pair_count),
+                "jpgPairCount": int(b.jpg_pair_count),
+                "pdfOnlyCount": int(b.pdf_unit_count),
+                "orphanCount": len(b.orphan_files),
+                "orphanFiles": [
+                    {"fileName": o.path.name, "reason": o.reason}
+                    for o in (b.orphan_files or [])
+                ],
+                "holderCounts": dict(b.holder_counts or {}),
+                "holderBadges": list(b.holder_badges or []),
+                "sampleFiles": samples,
+            })
+        return out
     except Exception:
         return []
 

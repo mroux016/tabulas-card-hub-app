@@ -512,6 +512,7 @@ INVENTORY_COLUMNS = [
 # Runtime flags
 RUNTIME_CONFIG = {
     "scanner_dpi": 600,
+    "batch_preserve_lossless_png": True,
     "save_debug_overlays": False,
     "save_review_sheets": False,
     "enable_pregrade_estimation": True,
@@ -810,12 +811,20 @@ def build_card_image_filenames(
     card_number: str,
     player_name: str,
     sku_str: str,
+    ext: str = ".jpg",
 ) -> tuple[str, str, str]:
     stem = build_card_image_stem(set_name, subset_name, card_number, player_name)
     clean_sku = sanitize_filename_part(sku_str)
+    norm_ext = str(ext or ".jpg").strip().lower()
+    if not norm_ext:
+        norm_ext = ".jpg"
+    if not norm_ext.startswith("."):
+        norm_ext = f".{norm_ext}"
+    if norm_ext not in (".jpg", ".jpeg", ".png"):
+        norm_ext = ".jpg"
     return (
-        f"{stem}_[{clean_sku}]_F.jpg",
-        f"{stem}_[{clean_sku}]_B.jpg",
+        f"{stem}_[{clean_sku}]_F{norm_ext}",
+        f"{stem}_[{clean_sku}]_B{norm_ext}",
         f"{stem}_[{clean_sku}]_C.jpg",
     )
 
@@ -879,7 +888,7 @@ def build_template_image_filenames(
 
 
 _UNIFIED_CARD_FILENAME_RE = re.compile(
-    r"^\[([^\]]+)\]_\[([^\]]+)\]_\[#?([^\]]+)\]_\[([^\]]+)\]_\[([^\]]+)\]_([FBC])\.jpe?g$",
+    r"^\[([^\]]+)\]_\[([^\]]+)\]_\[#?([^\]]+)\]_\[([^\]]+)\]_\[([^\]]+)\]_([FBC])\.(?:jpe?g|png)$",
     re.IGNORECASE,
 )
 

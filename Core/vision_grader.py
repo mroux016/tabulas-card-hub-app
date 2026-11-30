@@ -9,11 +9,19 @@ import pickle
 import re
 import time
 from collections import defaultdict
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Callable, Optional
+from typing import Any, Callable, Optional
 import json
 from concurrent.futures import ThreadPoolExecutor
+from Core.card_geometry import (
+    pil_ccw_to_cw_deg,
+    rotate_box_cw,
+    rotate_image_cw,
+    rotate_point_cw,
+    rotate_side_geometry_cw,
+)
 from Core.compute_backend import (
     demote_to_cpu_on_error,
     get_accelerated_rapidocr,
@@ -199,10 +207,12 @@ def _run_rapidocr_lines(img_np: np.ndarray) -> list[str]:
     return []
 
 
-def _run_rapidocr_detailed(img_np: np.ndarray) -> list[dict]:
+def _run_rapidocr_detailed(img_np: np.ndarray, use_cls: Optional[bool] = None) -> list[dict]:
     """
     Runs GPU-accelerated RapidOCR (with automatic CPU retry on GPU/OOM errors) and returns
     bounding-box geometry + confidence for each detected text line.
+    When `use_cls=False`, disables the 180-degree line angle classifier so upside-down text
+    scores far lower than upright text during orientation detection.
     """
     if img_np is None or img_np.size == 0:
         return []
@@ -214,7 +224,13 @@ def _run_rapidocr_detailed(img_np: np.ndarray) -> list[dict]:
         return []
     for attempt in range(2):
         try:
-            res, _ = ocr_engine(img_np)
+            if use_cls is not None:
+                try:
+                    res, _ = ocr_engine(img_np, use_cls=use_cls)
+                except TypeError:
+                    res, _ = ocr_engine(img_np)
+            else:
+                res, _ = ocr_engine(img_np)
             if not res:
                 return []
             out = []
@@ -423,7 +439,152 @@ def expand_flatbed_pdfs_in_batch_folder(
 # ==============================================================================
 # 2. PHYSICAL CARD BOUNDARY DETECTOR & 8-CORNER INSPECTION SHEET BUILDER
 # ==============================================================================
-def _build_edge_detection_channels(bgr: np.ndarray) -> dict[str, np.ndarray]:
+def _compute_holder_roi_and_masks(
+    small_rgb: np.ndarray,
+    holder_type: Optional[str],
+) -> tuple[tuple[int, int, int, int], Optional[np.ndarray]]:
+    """
+    Computes holder-aware active ROI `(roi_x1, roi_y1, roi_x2, roi_y2)` and optional
+    PVC rail suppression boolean mask on the downscaled RGB scan `small_rgb`:
+      - Excludes contiguous pure-white (`min(R,G,B) >= 254` on `>= 92%` of pixels)
+        scanner canvas padding bands along all 4 borders.
+      - `semi_rigid` (landscape `sw > sh`): excludes left embossed vinyl tab (`x < 0.19 * sw`).
+      - `toploader`: suppresses outer PVC rail ring (`~5%` outer border ring on all 4 sides)
+        plus cool-blue PVC rail columns/rows in outer `~9.5% L / ~7.5% R / ~6% T / ~9% B`.
+    """
+    sh, sw = small_rgb.shape[:2]
+    h_type = str(holder_type or "").strip().lower()
+    if h_type not in ("semi_rigid", "toploader", "penny_sleeve") or sw < 60 or sh < 60:
+        return (0, 0, sw, sh), None
+
+    roi_x1, roi_y1, roi_x2, roi_y2 = 0, 0, sw, sh
+    min_dim = 48
+
+    # 1. Pure-white scanner canvas padding band exclusion (contiguous from borders)
+    pure_white = np.min(small_rgb, axis=2) >= 254
+    row_white_frac = pure_white.mean(axis=1)
+    col_white_frac = pure_white.mean(axis=0)
+
+    while roi_y1 < roi_y2 - min_dim and float(row_white_frac[roi_y1]) >= 0.92:
+        roi_y1 += 1
+    while roi_y2 - 1 > roi_y1 + min_dim and float(row_white_frac[roi_y2 - 1]) >= 0.92:
+        roi_y2 -= 1
+    while roi_x1 < roi_x2 - min_dim and float(col_white_frac[roi_x1]) >= 0.92:
+        roi_x1 += 1
+    while roi_x2 - 1 > roi_x1 + min_dim and float(col_white_frac[roi_x2 - 1]) >= 0.92:
+        roi_x2 -= 1
+
+    # 2. Semi-rigid (Card Saver) left embossed vinyl tab & outer clear-vinyl suppression on raw landscape scans
+    if h_type == "semi_rigid":
+        if sw > sh:
+            sr_left = int(round(0.19 * sw))
+            if roi_x2 - sr_left >= min_dim:
+                roi_x1 = max(roi_x1, sr_left)
+        rw_sr = max(1, roi_x2 - roi_x1)
+        rh_sr = max(1, roi_y2 - roi_y1)
+        lab_sr = cv2.cvtColor(small_rgb, cv2.COLOR_RGB2LAB).astype(np.float32)
+        hsv_sr = cv2.cvtColor(small_rgb, cv2.COLOR_RGB2HSV).astype(np.float32)
+        l_sr = lab_sr[:, :, 0]
+        a_sr = lab_sr[:, :, 1]
+        b_sr = lab_sr[:, :, 2]
+        l_hp_sr = np.abs(l_sr - cv2.GaussianBlur(l_sr, (5, 5), 0))
+        clear_vinyl_px = (
+            (l_sr >= 155.0)
+            & (l_sr <= 220.0)
+            & (b_sr <= 125.0)
+            & (np.abs(a_sr - 128.0) <= 5.5)
+            & (hsv_sr[:, :, 1] <= 42.0)
+            & (l_hp_sr < 3.0)
+        )
+        outer_sr = np.zeros((sh, sw), dtype=bool)
+        outer_sr[:, :min(roi_x2, roi_x1 + int(round(0.11 * rw_sr)))] = True
+        outer_sr[:, max(roi_x1, roi_x2 - int(round(0.11 * rw_sr))):] = True
+        outer_sr[:min(roi_y2, roi_y1 + int(round(0.14 * rh_sr))), :] = True
+        outer_sr[max(roi_y1, roi_y2 - int(round(0.14 * rh_sr))):, :] = True
+        rail_mask_sr = np.zeros((sh, sw), dtype=bool)
+        rail_mask_sr[:, :roi_x1] = True
+        rail_mask_sr[:, roi_x2:] = True
+        rail_mask_sr[:roi_y1, :] = True
+        rail_mask_sr[roi_y2:, :] = True
+        rail_mask_sr |= (outer_sr & clear_vinyl_px)
+        return (roi_x1, roi_y1, roi_x2, roi_y2), rail_mask_sr
+
+    # 3. Toploader outer PVC rail ring & cool-blue PVC rail column/row suppression
+    if h_type == "toploader":
+        rw_roi = max(1, roi_x2 - roi_x1)
+        rh_roi = max(1, roi_y2 - roi_y1)
+        base_x1 = roi_x1
+        base_y1 = roi_y1
+        base_x2 = roi_x2
+        base_y2 = roi_y2
+
+        # Always suppress outer ~5% welded PVC rail border ring on all 4 sides
+        pad_l = int(round(0.050 * rw_roi))
+        pad_r = int(round(0.050 * rw_roi))
+        pad_t = int(round(0.050 * rh_roi))
+        pad_b = int(round(0.050 * rh_roi))
+        if (base_x2 - pad_r) - (base_x1 + pad_l) >= min_dim:
+            roi_x1 = base_x1 + pad_l
+            roi_x2 = base_x2 - pad_r
+        if (base_y2 - pad_b) - (base_y1 + pad_t) >= min_dim:
+            roi_y1 = base_y1 + pad_t
+            roi_y2 = base_y2 - pad_b
+
+        # Detect cool-blue PVC rail columns/rows in outer ~11.5% L / ~7.2% R / ~11% T / ~9% B
+        lab_tl = cv2.cvtColor(small_rgb, cv2.COLOR_RGB2LAB).astype(np.float32)
+        hsv_tl = cv2.cvtColor(small_rgb, cv2.COLOR_RGB2HSV)
+        r_f = small_rgb[:, :, 0].astype(np.float32)
+        b_f = small_rgb[:, :, 2].astype(np.float32)
+        cool_blue_px = (
+            (lab_tl[:, :, 0] < 214.0)
+            & (np.abs(lab_tl[:, :, 1] - 128.0) <= 7.0)
+            & (
+                ((lab_tl[:, :, 2] < 126.0) & ((b_f - r_f) >= 4.0) & (hsv_tl[:, :, 1] < 85))
+                | ((lab_tl[:, :, 2] < 124.5) & ((b_f - r_f) >= 2.5) & (hsv_tl[:, :, 1] < 75))
+            )
+        )
+
+        max_l = min(base_x2 - min_dim, base_x1 + int(round(0.115 * rw_roi)))
+        min_r = max(roi_x1 + min_dim, base_x2 - int(round(0.072 * rw_roi)))
+        max_t = min(base_y2 - min_dim, base_y1 + int(round(0.110 * rh_roi)))
+        min_b = max(roi_y1 + min_dim, base_y2 - int(round(0.090 * rh_roi)))
+
+        # Trim contiguous cool-blue PVC rail columns/rows inward from the 5% base ring
+        span_y0 = min(roi_y2 - 2, roi_y1 + int(round((roi_y2 - roi_y1) * 0.12)))
+        span_y1 = max(span_y0 + 2, roi_y2 - int(round((roi_y2 - roi_y1) * 0.12)))
+        span_x0 = min(roi_x2 - 2, roi_x1 + int(round((roi_x2 - roi_x1) * 0.12)))
+        span_x1 = max(span_x0 + 2, roi_x2 - int(round((roi_x2 - roi_x1) * 0.12)))
+
+        while roi_x1 < max_l and float(cool_blue_px[span_y0:span_y1, roi_x1].mean()) >= 0.35:
+            roi_x1 += 1
+        while roi_x2 - 1 > min_r and float(cool_blue_px[span_y0:span_y1, roi_x2 - 1].mean()) >= 0.35:
+            roi_x2 -= 1
+        while roi_y1 < max_t and float(cool_blue_px[roi_y1, span_x0:span_x1].mean()) >= 0.35:
+            roi_y1 += 1
+        while roi_y2 - 1 > min_b and float(cool_blue_px[roi_y2 - 1, span_x0:span_x1].mean()) >= 0.35:
+            roi_y2 -= 1
+
+        rail_mask = np.zeros((sh, sw), dtype=bool)
+        rail_mask[:, :roi_x1] = True
+        rail_mask[:, roi_x2:] = True
+        rail_mask[:roi_y1, :] = True
+        rail_mask[roi_y2:, :] = True
+        # Also suppress isolated cool-blue PVC pixels inside the extended rail bands
+        outer_band = np.zeros((sh, sw), dtype=bool)
+        outer_band[:, :max_l] = True
+        outer_band[:, min_r:] = True
+        outer_band[:max_t, :] = True
+        outer_band[min_b:, :] = True
+        rail_mask |= (outer_band & cool_blue_px)
+        return (roi_x1, roi_y1, roi_x2, roi_y2), rail_mask
+
+    return (roi_x1, roi_y1, roi_x2, roi_y2), None
+
+
+def _build_edge_detection_channels(
+    bgr: np.ndarray,
+    roi_bounds: Optional[tuple[int, int, int, int]] = None,
+) -> dict[str, np.ndarray]:
     """
     Fast in-memory desaturated + chroma-contrast pre-pass for physical card edge detection.
     Never writes to disk and never mutates the caller's original full-color image.
@@ -434,14 +595,29 @@ def _build_edge_detection_channels(bgr: np.ndarray) -> dict[str, np.ndarray]:
     lab_u8 = cv2.cvtColor(bgr, cv2.COLOR_BGR2LAB)
     lab_f = lab_u8.astype(np.float32)
 
-    cs_x = max(8, int(sw * 0.04))
-    cs_y = max(8, int(sh * 0.04))
-    bg_lab_samples = np.concatenate([
-        lab_f[:cs_y, :cs_x, :].reshape(-1, 3),
-        lab_f[:cs_y, -cs_x:, :].reshape(-1, 3),
-        lab_f[-cs_y:, :cs_x, :].reshape(-1, 3),
-        lab_f[-cs_y:, -cs_x:, :].reshape(-1, 3),
-    ], axis=0)
+    if roi_bounds is not None:
+        rx1, ry1, rx2, ry2 = roi_bounds
+        rx1 = max(0, min(sw - 16, int(rx1)))
+        ry1 = max(0, min(sh - 16, int(ry1)))
+        rx2 = max(rx1 + 16, min(sw, int(rx2)))
+        ry2 = max(ry1 + 16, min(sh, int(ry2)))
+        cs_x = max(6, int((rx2 - rx1) * 0.04))
+        cs_y = max(6, int((ry2 - ry1) * 0.04))
+        bg_lab_samples = np.concatenate([
+            lab_f[ry1:ry1 + cs_y, rx1:rx1 + cs_x, :].reshape(-1, 3),
+            lab_f[ry1:ry1 + cs_y, rx2 - cs_x:rx2, :].reshape(-1, 3),
+            lab_f[ry2 - cs_y:ry2, rx1:rx1 + cs_x, :].reshape(-1, 3),
+            lab_f[ry2 - cs_y:ry2, rx2 - cs_x:rx2, :].reshape(-1, 3),
+        ], axis=0)
+    else:
+        cs_x = max(8, int(sw * 0.04))
+        cs_y = max(8, int(sh * 0.04))
+        bg_lab_samples = np.concatenate([
+            lab_f[:cs_y, :cs_x, :].reshape(-1, 3),
+            lab_f[:cs_y, -cs_x:, :].reshape(-1, 3),
+            lab_f[-cs_y:, :cs_x, :].reshape(-1, 3),
+            lab_f[-cs_y:, -cs_x:, :].reshape(-1, 3),
+        ], axis=0)
     bg_lab = np.median(bg_lab_samples, axis=0)
 
     # Enhanced desaturated luminance: CLAHE + Unsharp Mask
@@ -483,6 +659,7 @@ def _detect_light_bed_shadow_edges(
     cgx: Optional[np.ndarray] = None,
     cgy: Optional[np.ndarray] = None,
     return_hits: bool = False,
+    roi_bounds: Optional[tuple[int, int, int, int]] = None,
 ) -> Optional[tuple[int, int, int, int]] | tuple[Optional[tuple[int, int, int, int]], dict[str, bool]]:
     """
     On light/white scanner beds (bg_lab[0] >= 150), scans inward from the outer
@@ -494,6 +671,15 @@ def _detect_light_bed_shadow_edges(
     if float(bg_lab[0]) < 150.0:
         return (None, empty_hits) if return_hits else None
     sh, sw = lab.shape[:2]
+    if roi_bounds is not None:
+        roi_x1 = max(0, min(sw - 16, int(roi_bounds[0])))
+        roi_y1 = max(0, min(sh - 16, int(roi_bounds[1])))
+        roi_x2 = max(roi_x1 + 16, min(sw, int(roi_bounds[2])))
+        roi_y2 = max(roi_y1 + 16, min(sh, int(roi_bounds[3])))
+    else:
+        roi_x1, roi_y1, roi_x2, roi_y2 = 0, 0, sw, sh
+    roi_w = max(16, roi_x2 - roi_x1)
+    roi_h = max(16, roi_y2 - roi_y1)
     bx1, by1, bx2, by2 = best_comp
     bw_c = max(40, bx2 - bx1)
     bh_c = max(40, by2 - by1)
@@ -503,19 +689,19 @@ def _detect_light_bed_shadow_edges(
     def _find_side_shadow(side: str) -> tuple[Optional[int], bool]:
         n_strips = 7
         if side in ("left", "right"):
-            span_lo = max(4, int(by1 + bh_c * 0.22))
-            span_hi = min(sh - 4, int(by2 - bh_c * 0.22))
+            span_lo = max(roi_y1 + 4, int(by1 + bh_c * 0.22))
+            span_hi = min(roi_y2 - 4, int(by2 - bh_c * 0.22))
             if span_hi - span_lo < 25:
                 return None, False
             step = (span_hi - span_lo) / float(n_strips)
-            limit_in = min(int(sw * 0.24), bx1 + 1) if side == "left" else max(int(sw * 0.76), bx2 - 1)
+            limit_in = min(roi_x1 + int(roi_w * 0.24), bx1 + 1) if side == "left" else max(roi_x2 - int(roi_w * 0.24), bx2 - 1)
         else:
-            span_lo = max(4, int(bx1 + bw_c * 0.22))
-            span_hi = min(sw - 4, int(bx2 - bw_c * 0.22))
+            span_lo = max(roi_x1 + 4, int(bx1 + bw_c * 0.22))
+            span_hi = min(roi_x2 - 4, int(bx2 - bw_c * 0.22))
             if span_hi - span_lo < 25:
                 return None, False
             step = (span_hi - span_lo) / float(n_strips)
-            limit_in = min(int(sh * 0.24), by1 + 1) if side == "top" else max(int(sh * 0.76), by2 - 1)
+            limit_in = min(roi_y1 + int(roi_h * 0.24), by1 + 1) if side == "top" else max(roi_y2 - int(roi_h * 0.24), by2 - 1)
 
         hits: list[tuple[int, int, bool]] = []
         for s_i in range(n_strips):
@@ -540,9 +726,12 @@ def _detect_light_bed_shadow_edges(
             best_pos = None
             best_score = 0.0
             best_is_bevel = False
+            roi_lo = roi_x1 if side in ("left", "right") else roi_y1
+            roi_hi = roi_x2 if side in ("left", "right") else roi_y2
+            roi_dim = max(16, roi_hi - roi_lo)
             if side in ("left", "top"):
-                lo = 2
-                hi = min(dim - 16, limit_in)
+                lo = max(2, roi_lo)
+                hi = min(roi_hi - 16, limit_in)
                 if hi <= lo + 4:
                     continue
                 for idx in range(lo + 2, hi):
@@ -551,15 +740,15 @@ def _detect_light_bed_shadow_edges(
                     has_c_step = False
                     c_step_val = 0.0
                     if c_prof is not None and cg_prof is not None and float(cg_prof[idx]) >= 4.0:
-                        c_out = float(np.median(c_prof[max(0, idx - 16):max(1, idx - 2)]))
+                        c_out = float(np.median(c_prof[max(roi_lo, idx - 16):max(roi_lo + 1, idx - 2)]))
                         c_in = float(np.median(c_prof[min(dim - 1, idx + 2):min(dim, idx + 14)]))
                         c_step_val = c_in - c_out
                         has_c_step = c_step_val >= 6.5
                     if not is_l_min and not has_c_step:
                         continue
-                    out_seg = prof[max(0, idx - 22):max(1, idx - 2)]
+                    out_seg = prof[max(roi_lo, idx - 22):max(roi_lo + 1, idx - 2)]
                     in_seg = prof[min(dim - 1, idx + 2):min(dim, idx + 14)]
-                    out_raw_seg = prof_raw[max(0, idx - 22):max(1, idx - 2)]
+                    out_raw_seg = prof_raw[max(roi_lo, idx - 22):max(roi_lo + 1, idx - 2)]
                     in_raw_seg = prof_raw[min(dim - 1, idx + 2):min(dim, idx + 14)]
                     if out_seg.size < 2 or in_seg.size < 2:
                         continue
@@ -587,17 +776,17 @@ def _detect_light_bed_shadow_edges(
                         continue
                     depth = min(dip_out, dip_in) if is_shadow_valley else (dip_out * 0.75 if is_dark_edge else c_step_val * 1.1)
                     # Prefer physical card-edge shadow over faint sleeve rim near extreme edge
-                    score = depth + (4.0 if l_in_raw >= 198.0 else 0.0) - (6.0 if idx < int(dim * 0.022) and depth < 12.0 else 0.0)
+                    score = depth + (4.0 if l_in_raw >= 198.0 else 0.0) - (6.0 if (idx - roi_lo) < int(roi_dim * 0.022) and depth < 12.0 else 0.0)
                     if score > best_score:
                         best_score = score
                         best_pos = idx
                         best_is_bevel = bool(is_shadow_valley or has_c_step)
                     depth_raw = min(dip_out_raw, dip_in_raw) if is_shadow_valley else 0.0
-                    if is_shadow_valley and ((idx >= int(dim * 0.022) and depth_raw >= 12.0) or depth_raw >= 18.0):
+                    if is_shadow_valley and (((idx - roi_lo) >= int(roi_dim * 0.022) and depth_raw >= 12.0) or depth_raw >= 18.0):
                         break
             else:
-                lo = max(16, limit_in)
-                hi = dim - 2
+                lo = max(roi_lo + 16, limit_in)
+                hi = min(dim - 2, roi_hi)
                 if hi <= lo + 4:
                     continue
                 for idx in range(hi - 3, lo, -1):
@@ -606,15 +795,15 @@ def _detect_light_bed_shadow_edges(
                     has_c_step = False
                     c_step_val = 0.0
                     if c_prof is not None and cg_prof is not None and float(cg_prof[idx]) >= 4.0:
-                        c_out = float(np.median(c_prof[min(dim - 1, idx + 2):min(dim, idx + 16)]))
+                        c_out = float(np.median(c_prof[min(roi_hi - 1, idx + 2):min(roi_hi, idx + 16)]))
                         c_in = float(np.median(c_prof[max(0, idx - 14):max(1, idx - 2)]))
                         c_step_val = c_in - c_out
                         has_c_step = c_step_val >= 6.5
                     if not is_l_min and not has_c_step:
                         continue
-                    out_seg = prof[min(dim - 1, idx + 2):min(dim, idx + 22)]
+                    out_seg = prof[min(roi_hi - 1, idx + 2):min(roi_hi, idx + 22)]
                     in_seg = prof[max(0, idx - 14):max(1, idx - 2)]
-                    out_raw_seg = prof_raw[min(dim - 1, idx + 2):min(dim, idx + 22)]
+                    out_raw_seg = prof_raw[min(roi_hi - 1, idx + 2):min(roi_hi, idx + 22)]
                     in_raw_seg = prof_raw[max(0, idx - 14):max(1, idx - 2)]
                     if out_seg.size < 2 or in_seg.size < 2:
                         continue
@@ -641,13 +830,13 @@ def _detect_light_bed_shadow_edges(
                     if not (is_shadow_valley or is_dark_edge or has_c_step):
                         continue
                     depth = min(dip_out, dip_in) if is_shadow_valley else (dip_out * 0.75 if is_dark_edge else c_step_val * 1.1)
-                    score = depth + (4.0 if l_in_raw >= 198.0 else 0.0) - (6.0 if (dim - idx) < int(dim * 0.022) and depth < 12.0 else 0.0)
+                    score = depth + (4.0 if l_in_raw >= 198.0 else 0.0) - (6.0 if (roi_hi - idx) < int(roi_dim * 0.022) and depth < 12.0 else 0.0)
                     if score > best_score:
                         best_score = score
                         best_pos = idx
                         best_is_bevel = bool(is_shadow_valley or has_c_step)
                     depth_raw = min(dip_out_raw, dip_in_raw) if is_shadow_valley else 0.0
-                    if is_shadow_valley and (((dim - idx) >= int(dim * 0.022) and depth_raw >= 12.0) or depth_raw >= 18.0):
+                    if is_shadow_valley and (((roi_hi - idx) >= int(roi_dim * 0.022) and depth_raw >= 12.0) or depth_raw >= 18.0):
                         break
 
             if best_pos is not None and best_score >= 7.0:
@@ -705,14 +894,27 @@ def _detect_light_bed_shadow_edges(
     return (res_box, shadow_hits) if return_hits else res_box
 
 
-def estimate_card_skew_deg(img: Image.Image, card_box: tuple[int, int, int, int]) -> float:
+def estimate_card_skew_deg(
+    img: Image.Image,
+    card_box: tuple[int, int, int, int],
+    holder_type: Optional[str] = None,
+    weak_edge_hint: Optional[str] = None,
+) -> float:
     """
     Estimates physical card rotation in degrees (clamped to [-6.0, +6.0]).
     Positive = clockwise tilt (matching SVG rotate(+deg)).
+    When `weak_edge_hint` is provided (e.g., 'bottom' on 0-deg fanfold scans),
+    fits skew ONLY on the 3 strong physical edges and skips interior HoughLinesP
+    fallback so card artwork never corrupts physical skew.
     """
     w, h = img.size
     if w < 60 or h < 60:
         return 0.0
+    h_type = str(holder_type or "").strip().lower() or None
+    w_hint = str(weak_edge_hint or "").strip().lower() or None
+    if w_hint not in ("top", "bottom", "left", "right"):
+        w_hint = None
+
     scale = 800.0 / max(w, h)
     sw, sh = max(80, int(round(w * scale))), max(80, int(round(h * scale)))
     small = cv2.resize(np.array(img.convert("RGB")), (sw, sh), interpolation=cv2.INTER_AREA)
@@ -722,12 +924,46 @@ def estimate_card_skew_deg(img: Image.Image, card_box: tuple[int, int, int, int]
     gx = np.abs(cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3))
     gy = np.abs(cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3))
 
-    cs_x, cs_y = max(6, int(sw * 0.04)), max(6, int(sh * 0.04))
-    bg_l = float(np.median(np.concatenate([
-        l_ch[:cs_y, :cs_x].ravel(), l_ch[:cs_y, -cs_x:].ravel(),
-        l_ch[-cs_y:, :cs_x].ravel(), l_ch[-cs_y:, -cs_x:].ravel(),
-    ])))
+    if h_type in ("semi_rigid", "toploader", "penny_sleeve"):
+        (rx1_b, ry1_b, rx2_b, ry2_b), _ = _compute_holder_roi_and_masks(small, h_type)
+        cs_x = max(6, int((rx2_b - rx1_b) * 0.04))
+        cs_y = max(6, int((ry2_b - ry1_b) * 0.04))
+        bg_l = float(np.median(np.concatenate([
+            l_ch[ry1_b:ry1_b + cs_y, rx1_b:rx1_b + cs_x].ravel(),
+            l_ch[ry1_b:ry1_b + cs_y, rx2_b - cs_x:rx2_b].ravel(),
+            l_ch[ry2_b - cs_y:ry2_b, rx1_b:rx1_b + cs_x].ravel(),
+            l_ch[ry2_b - cs_y:ry2_b, rx2_b - cs_x:rx2_b].ravel(),
+        ])))
+    else:
+        cs_x, cs_y = max(6, int(sw * 0.04)), max(6, int(sh * 0.04))
+        bg_l = float(np.median(np.concatenate([
+            l_ch[:cs_y, :cs_x].ravel(), l_ch[:cs_y, -cs_x:].ravel(),
+            l_ch[-cs_y:, :cs_x].ravel(), l_ch[-cs_y:, -cs_x:].ravel(),
+        ])))
     light_bed = bg_l >= 150.0
+
+    # Stage 1 Fanfold Orthogonal Grid-Snap fast path: use fine-grid 17-strip RANSAC
+    # sloped line fits on the 3 holder-aware physical edges (Top, Left, Right) with
+    # orthogonal angle consensus so internal artwork/Chrome patterns never corrupt skew.
+    if h_type in ("semi_rigid", "toploader", "penny_sleeve") and w_hint == "bottom" and light_bed:
+        ch_ff = _build_edge_detection_channels(small[:, :, ::-1].copy(), roi_bounds=(rx1_b, ry1_b, rx2_b, ry2_b))
+        ff_res = _detect_holder_fanfold_card_edges(
+            small,
+            ch_ff["lab"],
+            ch_ff["gx_enh"],
+            ch_ff["gy_enh"],
+            ch_ff["cgx"],
+            ch_ff["cgy"],
+            (rx1_b, ry1_b, rx2_b, ry2_b),
+            h_type,
+            return_line_fit=True,
+        )
+        if ff_res is not None:
+            _, _, _, ff_meta = ff_res
+            ff_skew = float(ff_meta.get("skew_deg", 0.0) or 0.0)
+            if abs(ff_skew) < 0.15:
+                return 0.0
+            return round(float(np.clip(ff_skew, -4.5, 4.5)), 2)
 
     x1 = int(round(card_box[0] * scale))
     y1 = int(round(card_box[1] * scale))
@@ -805,13 +1041,18 @@ def estimate_card_skew_deg(img: Image.Image, card_box: tuple[int, int, int, int]
             return None
         return deg
 
-    for s in ("top", "bottom", "left", "right"):
+    fit_sides = (
+        tuple(s for s in ("top", "bottom", "left", "right") if s != w_hint)
+        if w_hint is not None
+        else ("top", "bottom", "left", "right")
+    )
+    for s in fit_sides:
         d = _fit_edge_angle(s)
         if d is not None:
             angles.append(d)
 
-    # HoughLinesP corroboration if fewer than 2 clean edge fits
-    if len(angles) < 2:
+    # HoughLinesP corroboration if fewer than 2 clean edge fits (skipped when weak_edge_hint is set so interior artwork never corrupts physical skew)
+    if len(angles) < 2 and w_hint is None:
         edges = cv2.Canny(gray.astype(np.uint8), 30, 100)
         lines = cv2.HoughLinesP(edges, 1, np.pi / 720.0, threshold=60, minLineLength=int(min(cw, ch) * 0.30), maxLineGap=12)
         if lines is not None:
@@ -867,6 +1108,291 @@ def _deskew_image_and_box(
     M_inv = cv2.invertAffineTransform(M)
     warped = cv2.warpAffine(arr, M, (iw, ih), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
     return Image.fromarray(warped), card_box, M_inv
+
+
+def _infer_card_format_from_box_dims(cw: int, ch: int, expected_format: Optional[str] = None) -> str:
+    ef = str(expected_format or "").strip().lower()
+    if ef in ("standard", "mini", "non_standard"):
+        return ef
+    ar = float(max(1, cw)) / float(max(1, ch))
+    if (0.64 <= ar <= 0.79) or (1.26 <= ar <= 1.54):
+        return "standard"
+    if (0.49 <= ar <= 0.64) or (1.56 <= ar <= 1.94):
+        return "mini"
+    return "non_standard"
+
+
+def _polish_box_full_res(
+    rgb_arr: np.ndarray,
+    box: tuple[int, int, int, int],
+    inferred_side: Optional[str] = None,
+    inferred_snapped: bool = False,
+    card_format: str = "standard",
+    pad_px: int = 3,
+) -> tuple[int, int, int, int]:
+    """
+    Refines an axis-aligned card box to <= 1 px accuracy on full-resolution scans
+    (eliminating 800px downscale quantization) without jumping onto inner borders.
+    """
+    ih, iw = rgb_arr.shape[:2]
+    if max(iw, ih) <= 820:
+        return box
+    x1, y1, x2, y2 = [int(v) for v in box]
+    cw, ch = x2 - x1, y2 - y1
+    if cw < 60 or ch < 60:
+        return box
+
+    lab_l = cv2.cvtColor(rgb_arr, cv2.COLOR_RGB2LAB)[:, :, 0].astype(np.float32)
+    gray = cv2.cvtColor(rgb_arr, cv2.COLOR_RGB2GRAY).astype(np.float32)
+
+    mid_y0 = max(0, y1 + int(ch * 0.22))
+    mid_y1 = min(ih, y2 - int(ch * 0.22))
+    mid_x0 = max(0, x1 + int(cw * 0.22))
+    mid_x1 = min(iw, x2 - int(cw * 0.22))
+    if mid_y1 - mid_y0 < 24 or mid_x1 - mid_x0 < 24:
+        return box
+
+    def _refine_1d(pos: int, side: str) -> int:
+        dim = iw if side in ("left", "right") else ih
+        lo = max(1, pos - pad_px - 2)
+        hi = min(dim - 2, pos + pad_px + 2)
+        if hi <= lo + 4:
+            return pos
+        if side in ("left", "right"):
+            l_strip = np.median(lab_l[mid_y0:mid_y1, lo:hi + 1], axis=0)
+            g_patch = gray[mid_y0:mid_y1, lo:hi + 1]
+            g_strip = np.mean(np.abs(cv2.Sobel(g_patch, cv2.CV_32F, 1, 0, ksize=3)), axis=0)
+        else:
+            l_strip = np.median(lab_l[lo:hi + 1, mid_x0:mid_x1], axis=1)
+            g_patch = gray[lo:hi + 1, mid_x0:mid_x1]
+            g_strip = np.mean(np.abs(cv2.Sobel(g_patch, cv2.CV_32F, 0, 1, ksize=3)), axis=1)
+
+        inner_lo = max(1, pos - pad_px - lo)
+        inner_hi = min(len(l_strip) - 2, pos + pad_px - lo)
+        if inner_hi < inner_lo:
+            return pos
+
+        # Prefer clean dark drop-shadow valley on light beds (use contiguous trough centroid for wide/flat valleys)
+        sub_l = l_strip[inner_lo:inner_hi + 1]
+        min_rel = int(np.argmin(sub_l))
+        min_idx = inner_lo + min_rel
+        l_min = float(l_strip[min_idx])
+        l_left = float(np.max(l_strip[:min_idx])) if min_idx > 0 else l_min
+        l_right = float(np.max(l_strip[min_idx + 1:])) if min_idx + 1 < len(l_strip) else l_min
+        if (l_left - l_min) >= 6.0 and (l_right - l_min) >= 6.0:
+            trough_tol = min(10.0, max(0.8, 0.10 * min(l_left - l_min, l_right - l_min)))
+            plateau = np.where(sub_l <= l_min + trough_tol)[0]
+            if plateau.size > 1:
+                splits = np.where(np.diff(plateau) > 1)[0] + 1
+                for run in np.split(plateau, splits):
+                    if min_rel in run:
+                        min_rel = int(round(float(np.mean(run))))
+                        break
+            return lo + inner_lo + min_rel
+
+        # Otherwise snap to crisp step gradient peak
+        sub_g = g_strip[inner_lo:inner_hi + 1]
+        if float(np.max(sub_g)) >= 12.0:
+            return lo + inner_lo + int(np.argmax(sub_g))
+        return pos
+
+    nx1 = x1 if (inferred_side == "left" and not inferred_snapped) else _refine_1d(x1, "left")
+    nx2 = x2 if (inferred_side == "right" and not inferred_snapped) else _refine_1d(x2, "right")
+    ny1 = y1 if (inferred_side == "top" and not inferred_snapped) else _refine_1d(y1, "top")
+    ny2 = y2 if (inferred_side == "bottom" and not inferred_snapped) else _refine_1d(y2, "bottom")
+
+    # If one edge was aspect-projected (un-snapped), recompute exact projection at full resolution
+    if inferred_side in ("left", "right", "top", "bottom") and not inferred_snapped:
+        is_land = (nx2 - nx1) > (ny2 - ny1)
+        if card_format == "mini":
+            t_ar = (2.625 / 1.5) if is_land else (1.5 / 2.625)
+        elif card_format == "standard":
+            t_ar = 1.400 if is_land else (2.5 / 3.5)
+        else:
+            t_ar = None
+        if t_ar is not None:
+            if inferred_side == "bottom":
+                ny2 = int(np.clip(int(round(ny1 + (nx2 - nx1) / t_ar)), ny1 + 40, ih))
+            elif inferred_side == "top":
+                ny1 = int(np.clip(int(round(ny2 - (nx2 - nx1) / t_ar)), 0, ny2 - 40))
+            elif inferred_side == "right":
+                nx2 = int(np.clip(int(round(nx1 + (ny2 - ny1) * t_ar)), nx1 + 40, iw))
+            elif inferred_side == "left":
+                nx1 = int(np.clip(int(round(nx2 - (ny2 - ny1) * t_ar)), 0, nx2 - 40))
+
+    nx1 = max(0, min(iw - 40, nx1))
+    ny1 = max(0, min(ih - 40, ny1))
+    nx2 = max(nx1 + 40, min(iw, nx2))
+    ny2 = max(ny1 + 40, min(ih, ny2))
+    return (nx1, ny1, nx2, ny2)
+
+
+def deskew_scan_and_refine_geometry(
+    img: Image.Image,
+    box: tuple[int, int, int, int],
+    skew_deg: Optional[float] = None,
+    edge_meta: Optional[dict] = None,
+    holder_type: Optional[str] = None,
+    weak_edge_hint: Optional[str] = None,
+    min_abs_deg: float = 0.15,
+) -> tuple[Image.Image, tuple[int, int, int, int], dict]:
+    """
+    Stages 2 & 3 of Orthogonal Grid-Snap Alignment:
+      - Stage 2 (Snap to Orthogonal Grid First): resolves the Stage 1 rigid tilt angle
+        `skew_deg` (from explicit argument, `edge_meta["estimated_skew_deg"]`, or
+        `estimate_card_skew_deg`), clamps safely to `[-4.5, +4.5]`, and when
+        `abs(skew_deg) >= min_abs_deg` (`0.15 deg`), deskews the raw scan by `-skew_deg`
+        around the card center using `cv2.warpAffine(..., flags=cv2.INTER_LINEAR,
+        borderMode=cv2.BORDER_REPLICATE)` (zero black corners!).
+      - Stage 3 (Grid-Aligned Re-Snap & Missing Edge Projection): re-runs locked 1D edge
+        detection (`detect_physical_card_box`) on the squared-up orthogonal image so
+        Top/Left/Right lock coherently to <= 1-2 px and the weak edge (Bottom) projects
+        cleanly on the orthogonal pixel grid, followed by full-resolution micro-polish.
+
+    Returns `(deskewed_img, refined_box, side_geometry_dict)`.
+    """
+    iw, ih = img.size
+    x1, y1, x2, y2 = [int(v) for v in box]
+    x1 = max(0, min(iw - 1, x1))
+    y1 = max(0, min(ih - 1, y1))
+    x2 = max(x1 + 1, min(iw, x2))
+    y2 = max(y1 + 1, min(ih, y2))
+
+    if skew_deg is None:
+        meta_skew = edge_meta.get("estimated_skew_deg") if isinstance(edge_meta, dict) else None
+        if meta_skew is not None:
+            raw_skew = float(meta_skew)
+        else:
+            raw_skew = float(
+                estimate_card_skew_deg(
+                    img,
+                    (x1, y1, x2, y2),
+                    holder_type=holder_type,
+                    weak_edge_hint=weak_edge_hint,
+                )
+            )
+    else:
+        raw_skew = float(skew_deg or 0.0)
+    clamped_skew = float(np.clip(raw_skew, -4.5, 4.5))
+    deskew_applied = abs(clamped_skew) >= float(min_abs_deg)
+
+    final_edge_meta = dict(edge_meta) if isinstance(edge_meta, dict) else {}
+    refined_box = (x1, y1, x2, y2)
+    deskewed_img = img
+
+    if deskew_applied:
+        arr = np.array(img.convert("RGB"))
+        cx = 0.5 * (x1 + x2)
+        cy = 0.5 * (y1 + y2)
+        M_deskew = cv2.getRotationMatrix2D((cx, cy), clamped_skew, 1.0)
+        warped = cv2.warpAffine(
+            arr,
+            M_deskew,
+            (iw, ih),
+            flags=cv2.INTER_LINEAR,
+            borderMode=cv2.BORDER_REPLICATE,
+        )
+        deskewed_img = Image.fromarray(warped)
+
+        # Transform the 4 box corners forward through M_deskew as fallback/sanity anchor
+        orig_corners = np.array(
+            [[x1, y1, 1.0], [x2, y1, 1.0], [x2, y2, 1.0], [x1, y2, 1.0]],
+            dtype=np.float64,
+        )
+        fwd_pts = orig_corners @ M_deskew.T
+        fx1 = max(0, min(iw - 40, int(round(float(np.min(fwd_pts[:, 0]))))))
+        fy1 = max(0, min(ih - 40, int(round(float(np.min(fwd_pts[:, 1]))))))
+        fx2 = max(fx1 + 40, min(iw, int(round(float(np.max(fwd_pts[:, 0]))))))
+        fy2 = max(fy1 + 40, min(ih, int(round(float(np.max(fwd_pts[:, 1]))))))
+        fwd_box = (fx1, fy1, fx2, fy2)
+
+        # Re-detect on the straight deskewed scan with the same holder_type & weak_edge_hint
+        det_box, det_meta = detect_physical_card_box(
+            deskewed_img,
+            return_meta=True,
+            holder_type=holder_type,
+            weak_edge_hint=weak_edge_hint,
+        )
+        orig_area = float(max(1, (x2 - x1) * (y2 - y1)))
+        det_area = float(max(1, (det_box[2] - det_box[0]) * (det_box[3] - det_box[1])))
+        det_cx = 0.5 * (det_box[0] + det_box[2])
+        det_cy = 0.5 * (det_box[1] + det_box[3])
+        area_ratio = det_area / orig_area
+        center_ok = (abs(det_cx - cx) <= iw * 0.08) and (abs(det_cy - cy) <= ih * 0.08)
+        if 0.65 <= area_ratio <= 1.45 and center_ok and (det_box[2] - det_box[0]) >= 40 and (det_box[3] - det_box[1]) >= 40:
+            refined_box = det_box
+            final_edge_meta = dict(det_meta)
+        else:
+            refined_box = fwd_box
+
+        # Full-resolution micro-polish to eliminate 800px scale quantization (<= 1.5 px accuracy)
+        det_fmt = str(final_edge_meta.get("card_format") or _infer_card_format_from_box_dims(refined_box[2] - refined_box[0], refined_box[3] - refined_box[1]))
+        refined_box = _polish_box_full_res(
+            warped,
+            refined_box,
+            inferred_side=final_edge_meta.get("edge_inferred_side"),
+            inferred_snapped=bool(final_edge_meta.get("edge_solver_snapped", False)),
+            card_format=det_fmt,
+            pad_px=max(2, int(round(2.0 * max(iw, ih) / 800.0))),
+        )
+    else:
+        # Even when skew < min_abs_deg, run gentle full-res polish on large scans so coordinates stay <= 1.5 px
+        det_fmt = str(final_edge_meta.get("card_format") or _infer_card_format_from_box_dims(x2 - x1, y2 - y1))
+        if max(iw, ih) > 820:
+            refined_box = _polish_box_full_res(
+                np.array(img.convert("RGB")),
+                refined_box,
+                inferred_side=final_edge_meta.get("edge_inferred_side"),
+                inferred_snapped=bool(final_edge_meta.get("edge_solver_snapped", False)),
+                card_format=det_fmt,
+                pad_px=max(2, int(round(1.5 * max(iw, ih) / 800.0))),
+            )
+
+    rx1, ry1, rx2, ry2 = refined_box
+    card_fmt = str(
+        final_edge_meta.get("card_format")
+        or _infer_card_format_from_box_dims(rx2 - rx1, ry2 - ry1)
+    )
+    ec_raw = final_edge_meta.get("edge_confidence")
+    edge_conf_clean = (
+        {k: round(float(v), 4) for k, v in ec_raw.items()}
+        if isinstance(ec_raw, dict)
+        else {"top": 0.0, "right": 0.0, "bottom": 0.0, "left": 0.0}
+    )
+
+    side_geom = {
+        "outer_card_rect": [
+            round(rx1 / float(max(1, iw)), 4),
+            round(ry1 / float(max(1, ih)), 4),
+            round((rx2 - rx1) / float(max(1, iw)), 4),
+            round((ry2 - ry1) / float(max(1, ih)), 4),
+        ],
+        "outer_card_box_px": [int(rx1), int(ry1), int(rx2), int(ry2)],
+        "image_size": [int(iw), int(ih)],
+        "corners": {
+            "tl": [round(rx1 / float(max(1, iw)), 4), round(ry1 / float(max(1, ih)), 4)],
+            "tr": [round(rx2 / float(max(1, iw)), 4), round(ry1 / float(max(1, ih)), 4)],
+            "br": [round(rx2 / float(max(1, iw)), 4), round(ry2 / float(max(1, ih)), 4)],
+            "bl": [round(rx1 / float(max(1, iw)), 4), round(ry2 / float(max(1, ih)), 4)],
+        },
+        "corners_px": {
+            "tl": [float(rx1), float(ry1)],
+            "tr": [float(rx2), float(ry1)],
+            "br": [float(rx2), float(ry2)],
+            "bl": [float(rx1), float(ry2)],
+        },
+        "skew_deg": round(clamped_skew if deskew_applied else raw_skew, 2),
+        "deskew_applied": bool(deskew_applied),
+        "residual_skew_deg": 0.0 if deskew_applied else round(raw_skew, 2),
+        "rotation_applied_deg": 0,
+        "holder_type": str(holder_type or "penny_sleeve"),
+        "card_format": card_fmt,
+        "edge_confidence": edge_conf_clean,
+        "edge_inferred_side": final_edge_meta.get("edge_inferred_side"),
+        "edge_solver_used": bool(final_edge_meta.get("edge_solver_used", False)),
+        "weak_edge_hint_raw": weak_edge_hint,
+    }
+    return deskewed_img, refined_box, side_geom
 
 
 def _map_point_norm_inverse(pt_norm: list[float], iw: int, ih: int, M_inv: np.ndarray) -> list[float]:
@@ -1123,6 +1649,686 @@ def _search_micro_band_edge(
     return int(round(float(np.median(inliers))))
 
 
+def _strip_is_translucent_holder(
+    side: str,
+    pos: int,
+    span_lo: int,
+    span_hi: int,
+    l_raw: np.ndarray,
+    a_raw: np.ndarray,
+    b_raw: np.ndarray,
+    hsv_s: np.ndarray,
+    l_hp: np.ndarray,
+    holder_type: str,
+    g_along_map: Optional[np.ndarray] = None,
+) -> bool:
+    """
+    Inspects the immediate interior strip (`+4..+16 px` inward of `pos`) across `[span_lo, span_hi]`
+    and returns True when that interior is still translucent holder plastic/vinyl (or empty bed)
+    rather than opaque cardstock or printed card artwork.
+
+    Includes a Chrome / refractor / metallic-border specular-contrast & along-edge texture guard:
+    translucent empty PVC/vinyl is optically smooth along the edge (low along-edge Sobel gradient
+    energy, low per-line luminance dynamic range `p95 - p05`, and low chroma/saturation variance),
+    whereas metallic Chrome / checkerboard / wave borders exhibit strong texture/specular contrast
+    and immediately return False (card, NOT holder).
+    """
+    sh, sw = l_raw.shape[:2]
+    if span_hi - span_lo < 12:
+        return False
+    if side == "left":
+        p0, p1 = min(sw - 1, pos + 4), min(sw, pos + 16)
+        if p1 <= p0:
+            return False
+        sl = (slice(span_lo, span_hi), slice(p0, p1))
+    elif side == "right":
+        p0, p1 = max(0, pos - 16), max(1, pos - 4)
+        if p1 <= p0:
+            return False
+        sl = (slice(span_lo, span_hi), slice(p0, p1))
+    elif side == "top":
+        p0, p1 = min(sh - 1, pos + 4), min(sh, pos + 16)
+        if p1 <= p0:
+            return False
+        sl = (slice(p0, p1), slice(span_lo, span_hi))
+    else:
+        p0, p1 = max(0, pos - 16), max(1, pos - 4)
+        if p1 <= p0:
+            return False
+        sl = (slice(p0, p1), slice(span_lo, span_hi))
+
+    l_patch = l_raw[sl]
+    a_patch = a_raw[sl]
+    b_patch = b_raw[sl]
+    s_patch = hsv_s[sl]
+
+    # Chrome / refractor / printed-border texture & specular-contrast guard.
+    # Measure along-edge (horizontal for top/bottom, vertical for left/right) energy so
+    # clean across-edge PVC seams/card shadows never falsely trigger, while Chrome
+    # checkerboard, wave, refractor, or printed borders immediately return False.
+    along_axis = 1 if side in ("top", "bottom") else 0
+    if l_patch.shape[along_axis] >= 6:
+        row_p95 = np.percentile(l_patch, 95, axis=along_axis)
+        row_p05 = np.percentile(l_patch, 5, axis=along_axis)
+        along_l_rng = float(np.median(row_p95 - row_p05))
+        along_a_std = float(np.median(np.std(a_patch, axis=along_axis)))
+        along_b_std = float(np.median(np.std(b_patch, axis=along_axis)))
+        along_s_std = float(np.median(np.std(s_patch, axis=along_axis)))
+        if g_along_map is not None:
+            g_along = g_along_map[sl]
+        elif side in ("top", "bottom"):
+            g_along = np.abs(cv2.Sobel(l_patch, cv2.CV_32F, 1, 0, ksize=3))
+        else:
+            g_along = np.abs(cv2.Sobel(l_patch, cv2.CV_32F, 0, 1, ksize=3))
+        along_grad_mean = float(np.mean(g_along))
+        along_grad_std = float(np.std(g_along))
+
+        if (
+            (along_l_rng >= 52.0 and along_grad_mean >= 7.5)
+            or along_grad_mean >= 13.5
+            or (along_grad_mean >= 9.0 and along_grad_std >= 18.0)
+            or max(along_a_std, along_b_std) >= 3.8
+            or along_s_std >= 15.5
+        ):
+            return False
+
+    med_l = float(np.median(l_patch))
+    med_a = float(np.median(a_patch))
+    med_b = float(np.median(b_patch))
+    med_s = float(np.median(s_patch))
+    mean_tex = float(np.mean(l_hp[sl]))
+
+    if holder_type == "toploader":
+        # Translucent cool-blue PVC wall: cool Lab b* < 126, mid luminance (< 214), neutral a*, low-to-moderate sat
+        if 142.0 <= med_l <= 214.0 and med_b <= 125.5 and abs(med_a - 128.0) <= 6.5 and med_s <= 64.0:
+            return True
+        # Translucent blue-tinted clear PVC gap (e.g. uniform bright blue-gray sleeve interior with near-zero texture)
+        if med_l > 214.0 and med_b <= 120.0 and med_s >= 20.0 and mean_tex < 0.45:
+            return True
+        return False
+
+    if holder_type == "semi_rigid":
+        # Clear semi-rigid vinyl pouch margin: cool blue-gray tint (b* <= 125), L* ~ 155-220, low saturation
+        if 155.0 <= med_l <= 220.0 and med_b <= 125.0 and abs(med_a - 128.0) <= 5.5 and med_s <= 42.0:
+            return True
+        # Uniform neutral light scanner bed outside the card/vinyl (near-zero texture & neutral b*)
+        if med_l >= 232.0 and med_b <= 128.2 and abs(med_a - 128.0) <= 4.0 and med_s <= 12.0 and mean_tex < 0.45:
+            return True
+        return False
+
+    return False
+
+
+def _fit_ransac_line_2d(
+    hits: list[tuple[float, float]],
+    side: str,
+    u_center: float,
+    max_res: float = 2.0,
+    min_inliers: int = 6,
+    max_deg: float = 5.0,
+) -> Optional[dict]:
+    """
+    Fits a 2D line `v = slope * u + intercept` via exhaustive deterministic RANSAC
+    over sampled `(u_mid, pos)` strip detections along one physical card edge.
+    Converts line slope to rigid clockwise card tilt `angle_deg` (`+deg` = CW):
+      - `top`/`bottom`: `angle_deg = +atan(dy/dx)`
+      - `left`/`right`: `angle_deg = -atan(dx/dy)` (equivalently `angle(edge) - 90 deg`)
+    """
+    if len(hits) < max(3, min_inliers - 2):
+        return None
+    u_arr = np.array([h[0] for h in hits], dtype=np.float64)
+    v_arr = np.array([h[1] for h in hits], dtype=np.float64)
+    n_h = len(hits)
+    u_span = float(np.max(u_arr) - np.min(u_arr))
+    if u_span < 16.0:
+        return None
+    min_du = max(12.0, 0.15 * u_span)
+    max_slope = float(np.tan(np.radians(max_deg)))
+
+    def _run_pass(res_tol: float, req_inliers: int) -> Optional[np.ndarray]:
+        best_mask: Optional[np.ndarray] = None
+        best_cnt = 0
+        best_err = 1e9
+        for i in range(n_h):
+            ui, vi = float(u_arr[i]), float(v_arr[i])
+            for j in range(i + 1, n_h):
+                du = float(u_arr[j]) - ui
+                if abs(du) < min_du:
+                    continue
+                slope = (float(v_arr[j]) - vi) / du
+                if abs(slope) > max_slope:
+                    continue
+                intercept = vi - slope * ui
+                res = np.abs(v_arr - (slope * u_arr + intercept))
+                mask = res <= res_tol
+                cnt = int(np.sum(mask))
+                if cnt >= req_inliers:
+                    err = float(np.mean(res[mask]))
+                    if cnt > best_cnt or (cnt == best_cnt and err < best_err):
+                        best_cnt = cnt
+                        best_err = err
+                        best_mask = mask
+        return best_mask
+
+    inlier_mask = _run_pass(max_res, min_inliers)
+    if inlier_mask is None:
+        inlier_mask = _run_pass(max(3.2, max_res * 1.6), max(4, min_inliers - 2))
+    if inlier_mask is None:
+        return None
+
+    u_in = u_arr[inlier_mask]
+    v_in = v_arr[inlier_mask]
+    inlier_span = float(np.max(u_in) - np.min(u_in))
+    if u_in.size < 3 or inlier_span < 16.0:
+        return None
+
+    slope_ols, intercept_ols = np.polyfit(u_in, v_in, 1)
+    if abs(float(slope_ols)) > max_slope:
+        return None
+    res_ols = np.abs(v_in - (slope_ols * u_in + intercept_ols))
+    rmse = float(np.sqrt(np.mean(res_ols ** 2)))
+    deg = float(np.degrees(np.arctan(float(slope_ols))))
+    if side in ("left", "right"):
+        deg = -deg
+    pos_mid = float(slope_ols * float(u_center) + intercept_ols)
+    weight = float((u_in.size ** 1.5) * max(1.0, inlier_span) / (0.35 + rmse))
+    return {
+        "slope": float(slope_ols),
+        "intercept": float(intercept_ols),
+        "angle_deg": deg,
+        "pos_mid": pos_mid,
+        "inlier_count": int(u_in.size),
+        "rmse": rmse,
+        "weight": weight,
+    }
+
+
+def _compute_orthogonal_angle_consensus(
+    edge_fits: dict[str, Optional[dict]],
+    max_div_deg: float = 0.45,
+    clamp_deg: float = 4.5,
+) -> tuple[float, bool]:
+    """
+    Computes the card's rigid tilt angle `skew_deg` as the weighted consensus of the
+    3 sloped physical lines (`Top`, `Left - 90 deg`, `Right - 90 deg`), requiring
+    orthogonal agreement and strongly down-weighting any edge whose angle diverges by
+    `> max_div_deg` (`0.45 deg`) from the other two so internal artwork lines never
+    corrupt skew.
+    """
+    valid: list[tuple[str, float, float]] = []
+    for side in ("top", "left", "right"):
+        fit = edge_fits.get(side)
+        if isinstance(fit, dict) and fit.get("weight", 0.0) > 0.0:
+            valid.append((side, float(fit["angle_deg"]), float(fit["weight"])))
+
+    if len(valid) < 2:
+        return 0.0, False
+
+    if len(valid) == 2:
+        (_, a0, w0), (_, a1, w1) = valid
+        if abs(a0 - a1) <= max_div_deg:
+            ang = (w0 * a0 + w1 * a1) / max(1e-9, w0 + w1)
+            return round(float(np.clip(ang, -clamp_deg, clamp_deg)), 3), True
+        return 0.0, False
+
+    # 3 fitted edges: check pairwise orthogonal agreement
+    angles = [v[1] for v in valid]
+    weights = [v[2] for v in valid]
+    pairs = [(0, 1, abs(angles[0] - angles[1])), (0, 2, abs(angles[0] - angles[2])), (1, 2, abs(angles[1] - angles[2]))]
+    max_pair_diff = max(p[2] for p in pairs)
+    min_pair = min(pairs, key=lambda p: p[2])
+
+    if min_pair[2] > max_div_deg:
+        # No two edges agree orthogonally within 0.45 deg -> refuse to corrupt skew
+        return 0.0, False
+
+    if max_pair_diff <= max_div_deg:
+        # All 3 edges agree orthogonally
+        total_w = sum(weights)
+        ang = sum(w * a for w, a in zip(weights, angles)) / max(1e-9, total_w)
+        return round(float(np.clip(ang, -clamp_deg, clamp_deg)), 3), True
+
+    # Two edges agree within <= 0.45 deg; down-weight the diverging third edge
+    i, j, _ = min_pair
+    k = 3 - i - j
+    ref_ang = (weights[i] * angles[i] + weights[j] * angles[j]) / max(1e-9, weights[i] + weights[j])
+    div_k = abs(angles[k] - ref_ang)
+    if div_k <= max_div_deg:
+        wk_eff = weights[k]
+    elif div_k <= 2.0 * max_div_deg:
+        wk_eff = weights[k] * 0.05 * ((max_div_deg / div_k) ** 2)
+    else:
+        wk_eff = 0.0
+    ang = (weights[i] * angles[i] + weights[j] * angles[j] + wk_eff * angles[k]) / max(
+        1e-9, weights[i] + weights[j] + wk_eff
+    )
+    return round(float(np.clip(ang, -clamp_deg, clamp_deg)), 3), True
+
+
+def _detect_holder_fanfold_card_edges(
+    small_rgb: np.ndarray,
+    lab: np.ndarray,
+    gx: np.ndarray,
+    gy: np.ndarray,
+    cgx: np.ndarray,
+    cgy: np.ndarray,
+    roi_bounds: tuple[int, int, int, int],
+    holder_type: str,
+    return_line_fit: bool = False,
+) -> Optional[tuple[int, int, int] | tuple[int, int, int, dict]]:
+    """
+    Stage 1 Holder-Aware 3-Edge Sloped Line-Lock Detector for landscape 0-deg fanfold scans
+    (`weak_edge_hint == "bottom"` on light scanner beds):
+      - Samples 17 fine evenly spaced strips along the 3 high-confidence physical edges
+        (`Top`, `Left`, `Right`), rejecting outer 12% corner zones on each edge.
+      - Fits 3 sloped 2D lines via RANSAC (`_fit_ransac_line_2d`) and computes the card's
+        rigid tilt angle `skew_deg` via Orthogonal Angle Consensus (down-weighting any edge
+        diverging > 0.45 deg from the other two).
+      - `penny_sleeve`: steps inward past the faint outermost plastic sleeve rim (`L ~ 215-232`)
+        to lock onto the physical card drop-shadow valley (`Top L < 140`, `Left/Right L < 205`).
+      - `toploader`: starts inward of the outer PVC wall (`0.085-0.20` L/T, `0.80-0.935` R) and
+        rejects translucent blue-gray PVC strips while preserving Chrome/refractor borders via
+        local specular-contrast & along-edge texture gating.
+      - `semi_rigid`: preserves left embossed tab exclusion (`roi_x1 >= 0.19*sw`) and pure-white
+        padding stripping while rejecting clear-vinyl margins on Left, Top, and Right.
+
+    Returns `(x1, y1, x2)` (or `(x1, y1, x2, line_fit_meta)` when `return_line_fit=True`) on
+    `small_rgb` coordinates, or `None` if coherent 3-edge lock fails.
+    """
+    sh, sw = small_rgb.shape[:2]
+    roi_x1, roi_y1, roi_x2, roi_y2 = roi_bounds
+    roi_w = max(40, roi_x2 - roi_x1)
+    roi_h = max(40, roi_y2 - roi_y1)
+    if roi_w < 80 or roi_h < 60:
+        return None
+
+    l_raw = lab[:, :, 0]
+    a_raw = lab[:, :, 1]
+    b_raw = lab[:, :, 2]
+    hsv_s = cv2.cvtColor(small_rgb, cv2.COLOR_RGB2HSV)[:, :, 1].astype(np.float32)
+    l_hp = np.abs(l_raw - cv2.GaussianBlur(l_raw, (5, 5), 0))
+    # Precompute along-edge Sobel maps once for fast Chrome/refractor texture checks
+    g_along_tb = np.abs(cv2.Sobel(l_raw, cv2.CV_32F, 1, 0, ksize=3))
+    g_along_lr = np.abs(cv2.Sobel(l_raw, cv2.CV_32F, 0, 1, ksize=3))
+
+    # Coarse safe ROI spans for Pass 1 (before exact card-relative 12% corner rejection)
+    init_y0 = max(roi_y1 + 4, int(round(roi_y1 + roi_h * 0.22)))
+    init_y1 = min(roi_y2 - 4, int(round(roi_y2 - roi_h * 0.22)))
+    init_x0 = max(roi_x1 + 4, int(round(roi_x1 + roi_w * 0.16)))
+    init_x1 = min(roi_x2 - 4, int(round(roi_x2 - roi_w * 0.16)))
+    if init_y1 - init_y0 < 24 or init_x1 - init_x0 < 24:
+        return None
+
+    def _build_line_fit_meta(
+        fit_l: Optional[dict],
+        fit_r: Optional[dict],
+        fit_t: Optional[dict],
+    ) -> dict:
+        fits = {"top": fit_t, "left": fit_l, "right": fit_r}
+        skew_deg, ortho_ok = _compute_orthogonal_angle_consensus(fits, max_div_deg=0.45, clamp_deg=4.5)
+        return {
+            "skew_deg": skew_deg,
+            "orthogonal_agreement": ortho_ok,
+            "edge_line_angles": {
+                k: round(float(v["angle_deg"]), 3) for k, v in fits.items() if isinstance(v, dict)
+            },
+            "edge_inliers": {
+                k: int(v["inlier_count"]) for k, v in fits.items() if isinstance(v, dict)
+            },
+            "edge_rmse": {
+                k: round(float(v["rmse"]), 3) for k, v in fits.items() if isinstance(v, dict)
+            },
+        }
+
+    if holder_type == "penny_sleeve":
+        def _find_ps_side(
+            side: str,
+            s_lo: int,
+            s_hi: int,
+            n_strips: int = 17,
+        ) -> Optional[dict]:
+            if side in ("left", "right"):
+                dim = sw
+                lo = max(2, roi_x1) if side == "left" else max(roi_x1 + 40, roi_x2 - int(round(0.18 * roi_w)))
+                hi = min(roi_x2 - 40, roi_x1 + int(round(0.18 * roi_w))) if side == "left" else min(sw - 2, roi_x2)
+                max_val_thresh = 205.0
+                min_dip_out = 10.0
+                min_dip_in = 7.0
+            else:
+                dim = sh
+                lo = max(2, roi_y1)
+                hi = min(roi_y2 - 40, roi_y1 + int(round(0.16 * roi_h)))
+                max_val_thresh = 140.0
+                min_dip_out = 25.0
+                min_dip_in = 15.0
+
+            if hi <= lo + 6 or s_hi - s_lo < 24:
+                return None
+            step = (s_hi - s_lo) / float(n_strips)
+            hits: list[tuple[float, float]] = []
+            for s_i in range(n_strips):
+                s_mid = int(round(s_lo + (s_i + 0.5) * step))
+                s0 = max(0, s_mid - 2)
+                s1 = min((sh if side in ("left", "right") else sw), s_mid + 3)
+                if side in ("left", "right"):
+                    prof_raw = np.median(l_raw[s0:s1, :], axis=0)
+                else:
+                    prof_raw = np.median(l_raw[:, s0:s1], axis=1)
+
+                found_pos: Optional[int] = None
+                if side in ("left", "top"):
+                    idx = lo + 2
+                    while idx < hi:
+                        val_raw = float(prof_raw[idx])
+                        if val_raw < max_val_thresh and val_raw <= float(prof_raw[idx - 1]) and val_raw <= float(prof_raw[idx + 1]):
+                            t_end = min(hi, idx + 6)
+                            trough_ks = [idx]
+                            best_v = val_raw
+                            for k in range(idx + 1, t_end):
+                                kv = float(prof_raw[k])
+                                if kv >= max_val_thresh:
+                                    break
+                                trough_ks.append(k)
+                                if kv < best_v:
+                                    best_v = kv
+                            min_ks = [k for k in trough_ks if float(prof_raw[k]) <= best_v + 0.8]
+                            best_i = int(round(float(np.mean(min_ks)))) if min_ks else idx
+                            out_seg = prof_raw[max(roi_x1 if side == "left" else roi_y1, best_i - 22):max(1, best_i - 2)]
+                            in_seg = prof_raw[min(dim - 1, best_i + 2):min(dim, best_i + 16)]
+                            if out_seg.size >= 2 and in_seg.size >= 2:
+                                l_out_r = float(np.percentile(out_seg, 85))
+                                l_in_r = float(np.percentile(in_seg, 75))
+                                if (
+                                    l_out_r >= (180.0 if side == "top" else 195.0)
+                                    and (l_out_r - best_v) >= min_dip_out
+                                    and ((l_in_r - best_v) >= min_dip_in or l_in_r < 165.0)
+                                ):
+                                    found_pos = best_i
+                                    break
+                        idx += 1
+                else:
+                    idx = hi - 3
+                    while idx > lo:
+                        val_raw = float(prof_raw[idx])
+                        if val_raw < max_val_thresh and val_raw <= float(prof_raw[idx - 1]) and val_raw <= float(prof_raw[idx + 1]):
+                            t_end = max(lo, idx - 6)
+                            trough_ks = [idx]
+                            best_v = val_raw
+                            for k in range(idx - 1, t_end, -1):
+                                kv = float(prof_raw[k])
+                                if kv >= max_val_thresh:
+                                    break
+                                trough_ks.append(k)
+                                if kv < best_v:
+                                    best_v = kv
+                            min_ks = [k for k in trough_ks if float(prof_raw[k]) <= best_v + 0.8]
+                            best_i = int(round(float(np.mean(min_ks)))) if min_ks else idx
+                            out_seg = prof_raw[min(roi_x2 - 1, best_i + 2):min(roi_x2, best_i + 22)]
+                            in_seg = prof_raw[max(0, best_i - 16):max(1, best_i - 2)]
+                            if out_seg.size >= 2 and in_seg.size >= 2:
+                                l_out_r = float(np.percentile(out_seg, 85))
+                                l_in_r = float(np.percentile(in_seg, 75))
+                                if (
+                                    l_out_r >= 195.0
+                                    and (l_out_r - best_v) >= min_dip_out
+                                    and ((l_in_r - best_v) >= min_dip_in or l_in_r < 165.0)
+                                ):
+                                    found_pos = best_i
+                                    break
+                        idx -= 1
+
+                if found_pos is not None:
+                    hits.append((float(s_mid), float(found_pos)))
+
+            min_inl = max(4, int(round(n_strips * 0.35)))
+            return _fit_ransac_line_2d(
+                hits,
+                side=side,
+                u_center=0.5 * (s_lo + s_hi),
+                max_res=2.0,
+                min_inliers=min_inl,
+                max_deg=5.0,
+            )
+
+        # Pass 1: coarse lock to establish exact card-relative 12% corner-rejection spans
+        c_l = _find_ps_side("left", init_y0, init_y1, n_strips=9)
+        c_r = _find_ps_side("right", init_y0, init_y1, n_strips=9)
+        c_t = _find_ps_side("top", init_x0, init_x1, n_strips=9)
+        if c_l is None or c_r is None or c_t is None:
+            return None
+        cx1_0 = int(round(c_l["pos_mid"]))
+        cx2_0 = int(round(c_r["pos_mid"]))
+        cy1_0 = int(round(c_t["pos_mid"]))
+        cw_0 = cx2_0 - cx1_0
+        if cw_0 < int(roi_w * 0.50) or cw_0 > int(roi_w * 0.98):
+            return None
+        est_ch_0 = max(40, int(round(cw_0 / 1.400)))
+
+        # Pass 2 (Stage 1 Fine-Grid 17-Strip Sloped Line Fit, rejecting outer 12% corner zones)
+        top_u0 = max(roi_x1 + 4, int(round(cx1_0 + 0.12 * cw_0)))
+        top_u1 = min(roi_x2 - 4, int(round(cx2_0 - 0.12 * cw_0)))
+        lr_u0 = max(roi_y1 + 4, int(round(cy1_0 + 0.12 * est_ch_0)))
+        lr_u1 = min(roi_y2 - 4, int(round(cy1_0 + 0.88 * est_ch_0)))
+
+        fit_l = _find_ps_side("left", lr_u0, lr_u1, n_strips=17) or c_l
+        fit_r = _find_ps_side("right", lr_u0, lr_u1, n_strips=17) or c_r
+        fit_t = _find_ps_side("top", top_u0, top_u1, n_strips=17) or c_t
+
+        px1 = int(round(fit_l["pos_mid"]))
+        px2 = int(round(fit_r["pos_mid"]))
+        py1 = int(round(fit_t["pos_mid"]))
+        cw_ps = px2 - px1
+        if cw_ps < int(roi_w * 0.50) or cw_ps > int(roi_w * 0.98):
+            return None
+        if return_line_fit:
+            return (px1, py1, px2, _build_line_fit_meta(fit_l, fit_r, fit_t))
+        return (px1, py1, px2)
+
+    if holder_type in ("toploader", "semi_rigid"):
+        def _find_holder_margin_side(
+            side: str,
+            s_lo: int,
+            s_hi: int,
+            n_strips: int = 17,
+        ) -> Optional[dict]:
+            if holder_type == "toploader":
+                if side == "left":
+                    lo = max(roi_x1, int(round(0.085 * sw)))
+                    hi = min(roi_x2 - 40, int(round(0.20 * sw)))
+                    dim = sw
+                elif side == "right":
+                    lo = max(roi_x1 + 40, int(round(0.80 * sw)))
+                    hi = min(roi_x2, int(round(0.935 * sw)))
+                    dim = sw
+                else:
+                    lo = max(roi_y1, int(round(0.085 * sh)))
+                    hi = min(roi_y2 - 40, int(round(0.20 * sh)))
+                    dim = sh
+            else:
+                if side == "left":
+                    lo = max(2, roi_x1)
+                    hi = min(roi_x2 - 40, roi_x1 + int(round(0.18 * roi_w)))
+                    dim = sw
+                elif side == "right":
+                    lo = max(roi_x1 + 40, roi_x2 - int(round(0.18 * roi_w)))
+                    hi = min(sw - 2, roi_x2)
+                    dim = sw
+                else:
+                    lo = max(2, roi_y1)
+                    hi = min(roi_y2 - 40, roi_y1 + int(round(0.22 * roi_h)))
+                    dim = sh
+
+            if hi <= lo + 6 or s_hi - s_lo < 24:
+                return None
+
+            g_map = g_along_lr if side in ("left", "right") else g_along_tb
+            probe_step = 12 if side in ("left", "top") else -12
+
+            def _walk_holder_transition(
+                start_lo: int,
+                start_hi: int,
+                nb_lo: int,
+                nb_hi: int,
+            ) -> Optional[int]:
+                seq = range(start_lo, start_hi) if side in ("left", "top") else range(start_hi, start_lo, -1)
+                for idx in seq:
+                    if not _strip_is_translucent_holder(
+                        side, idx, nb_lo, nb_hi, l_raw, a_raw, b_raw, hsv_s, l_hp, holder_type, g_along_map=g_map
+                    ):
+                        idx_sust = int(np.clip(idx + probe_step, 0, dim - 1))
+                        if not _strip_is_translucent_holder(
+                            side, idx_sust, nb_lo, nb_hi, l_raw, a_raw, b_raw, hsv_s, l_hp, holder_type, g_along_map=g_map
+                        ):
+                            return idx
+                return None
+
+            # Global transition anchor across [s_lo, s_hi]
+            t_global = _walk_holder_transition(lo, hi, s_lo, s_hi)
+            if t_global is None:
+                return None
+
+            # Per-strip fine-grid search (handles tilted edges up to 4.5 deg cleanly!)
+            step = (s_hi - s_lo) / float(n_strips)
+            half_nb = min(48, max(18, (s_hi - s_lo) // 4))
+            hits: list[tuple[float, float]] = []
+            for s_i in range(n_strips):
+                s_mid = int(round(s_lo + (s_i + 0.5) * step))
+                s0 = max(0, s_mid - 2)
+                s1 = min((sh if side in ("left", "right") else sw), s_mid + 3)
+
+                nb_lo = max(s_lo, s_mid - half_nb)
+                nb_hi = min(s_hi, s_mid + half_nb)
+                if nb_hi - nb_lo < 24:
+                    nb_lo, nb_hi = s_lo, s_hi
+
+                # Bracket local transition around t_global so tilted edges stay locked at every strip
+                if side in ("left", "top"):
+                    loc_lo = max(lo, t_global - 16)
+                    loc_hi = min(hi, t_global + 28)
+                else:
+                    loc_lo = max(lo, t_global - 28)
+                    loc_hi = min(hi, t_global + 16)
+
+                t_loc = _walk_holder_transition(loc_lo, loc_hi, nb_lo, nb_hi)
+                if t_loc is None:
+                    t_loc = t_global
+
+                if side in ("left", "top"):
+                    at_start = (t_loc <= lo + 1)
+                    w_lo = max(lo, t_loc - 2)
+                    w_hi = min(hi, t_loc + (7 if at_start else 18))
+                else:
+                    at_start = (t_loc >= hi - 1)
+                    w_lo = max(lo, t_loc - (7 if at_start else 18))
+                    w_hi = min(hi, t_loc + 2)
+                if w_hi <= w_lo + 2:
+                    hits.append((float(s_mid), float(t_loc)))
+                    continue
+
+                if side in ("left", "right"):
+                    prof_raw = np.median(l_raw[s0:s1, :], axis=0)
+                    g_prof = np.mean(gx[s0:s1, :] + 1.5 * cgx[s0:s1, :], axis=0)
+                else:
+                    prof_raw = np.median(l_raw[:, s0:s1], axis=1)
+                    g_prof = np.mean(gy[:, s0:s1] + 1.5 * cgy[:, s0:s1], axis=1)
+
+                seg_l = prof_raw[w_lo:w_hi + 1]
+                max_v = float(np.max(seg_l))
+                best_strip_pos: Optional[int] = None
+                if side in ("left", "right"):
+                    scan_w = range(w_lo + 1, w_hi) if side == "left" else range(w_hi - 1, w_lo, -1)
+                    for cp in scan_w:
+                        cv_val = float(prof_raw[cp])
+                        prev_v = float(prof_raw[cp - 1])
+                        next_v = float(prof_raw[cp + 1])
+                        if cv_val <= prev_v and cv_val <= next_v and (max_v - cv_val) >= 14.0:
+                            l_flank = float(np.max(prof_raw[max(w_lo, cp - 5):cp]))
+                            r_flank = float(np.max(prof_raw[cp + 1:min(w_hi + 1, cp + 6)]))
+                            if min(l_flank - cv_val, r_flank - cv_val) >= 5.0 and not _strip_is_translucent_holder(
+                                side, cp, nb_lo, nb_hi, l_raw, a_raw, b_raw, hsv_s, l_hp, holder_type, g_along_map=g_map
+                            ):
+                                t0, t1 = max(w_lo, cp - 2), min(w_hi, cp + 2)
+                                t_rel = int(np.argmin(prof_raw[t0:t1 + 1]))
+                                best_strip_pos = t0 + t_rel
+                                break
+                if best_strip_pos is None:
+                    min_rel = int(np.argmin(seg_l))
+                    cand_min = w_lo + min_rel
+                    if (max_v - float(seg_l[min_rel])) >= 14.0 and not _strip_is_translucent_holder(
+                        side, cand_min, nb_lo, nb_hi, l_raw, a_raw, b_raw, hsv_s, l_hp, holder_type, g_along_map=g_map
+                    ):
+                        best_strip_pos = cand_min
+                if best_strip_pos is None:
+                    seg_g = g_prof[w_lo:w_hi + 1]
+                    order = np.argsort(seg_g)[::-1]
+                    for rel_i in order[:5]:
+                        cp = w_lo + int(rel_i)
+                        if float(seg_g[int(rel_i)]) >= 8.0 and not _strip_is_translucent_holder(
+                            side, cp, nb_lo, nb_hi, l_raw, a_raw, b_raw, hsv_s, l_hp, holder_type, g_along_map=g_map
+                        ):
+                            best_strip_pos = cp
+                            break
+                if best_strip_pos is not None:
+                    hits.append((float(s_mid), float(best_strip_pos)))
+
+            min_inl = max(4, int(round(n_strips * 0.35)))
+            fit = _fit_ransac_line_2d(
+                hits,
+                side=side,
+                u_center=0.5 * (s_lo + s_hi),
+                max_res=2.2,
+                min_inliers=min_inl,
+                max_deg=5.0,
+            )
+            if fit is not None:
+                return fit
+            return {
+                "slope": 0.0,
+                "intercept": float(t_global),
+                "angle_deg": 0.0,
+                "pos_mid": float(t_global),
+                "inlier_count": 0,
+                "rmse": 9.9,
+                "weight": 0.0,
+            }
+
+        # Pass 1: coarse lock to establish exact card-relative 12% corner-rejection spans
+        c_l = _find_holder_margin_side("left", init_y0, init_y1, n_strips=9)
+        c_r = _find_holder_margin_side("right", init_y0, init_y1, n_strips=9)
+        c_t = _find_holder_margin_side("top", init_x0, init_x1, n_strips=9)
+        if c_l is None or c_r is None or c_t is None:
+            return None
+        cx1_0 = int(round(c_l["pos_mid"]))
+        cx2_0 = int(round(c_r["pos_mid"]))
+        cy1_0 = int(round(c_t["pos_mid"]))
+        cw_0 = cx2_0 - cx1_0
+        if cw_0 < int(roi_w * 0.45) or cw_0 > roi_w:
+            return None
+        est_ch_0 = max(40, int(round(cw_0 / 1.400)))
+
+        # Pass 2 (Stage 1 Fine-Grid 17-Strip Sloped Line Fit, rejecting outer 12% corner zones)
+        top_u0 = max(roi_x1 + 4, int(round(cx1_0 + 0.12 * cw_0)))
+        top_u1 = min(roi_x2 - 4, int(round(cx2_0 - 0.12 * cw_0)))
+        lr_u0 = max(roi_y1 + 4, int(round(cy1_0 + 0.12 * est_ch_0)))
+        lr_u1 = min(roi_y2 - 4, int(round(cy1_0 + 0.88 * est_ch_0)))
+
+        fit_l = _find_holder_margin_side("left", lr_u0, lr_u1, n_strips=17) or c_l
+        fit_r = _find_holder_margin_side("right", lr_u0, lr_u1, n_strips=17) or c_r
+        fit_t = _find_holder_margin_side("top", top_u0, top_u1, n_strips=17) or c_t
+
+        hx1 = int(round(fit_l["pos_mid"]))
+        hx2 = int(round(fit_r["pos_mid"]))
+        hy1 = int(round(fit_t["pos_mid"]))
+        cw_h = hx2 - hx1
+        if cw_h < int(roi_w * 0.45) or cw_h > roi_w:
+            return None
+        if return_line_fit:
+            return (hx1, hy1, hx2, _build_line_fit_meta(fit_l, fit_r, fit_t))
+        return (hx1, hy1, hx2)
+
+    return None
+
+
 def detect_physical_card_box(
     img: Image.Image,
     return_meta: bool = False,
@@ -1130,6 +2336,8 @@ def detect_physical_card_box(
     side: str = "front",
     learned_prior: Optional[dict] = None,
     expected_format: Optional[str] = None,
+    holder_type: Optional[str] = None,
+    weak_edge_hint: Optional[str] = None,
 ) -> tuple[int, int, int, int] | tuple[tuple[int, int, int, int], dict]:
     """
     Two-stage multi-format physical card-stock boundary detector (Standard 2.5"x3.5",
@@ -1141,7 +2349,16 @@ def detect_physical_card_box(
       3. Scores each of the 4 edges with explicit confidence and applies the
          3-Solid-Edges -> 4th-Edge Solver (+/-2.0% micro-band search or aspect-projected
          lock) whenever 3 edges are strong and 1 is weak, or raw AR deviates > 2.5%.
+      4. When `holder_type` (`semi_rigid`, `toploader`, `penny_sleeve`) and/or
+         `weak_edge_hint` (`bottom`) are provided, applies holder-aware canvas/tab/PVC
+         masking and 3-edge solver locking prior to rotation.
     """
+    h_type = str(holder_type or "").strip().lower() or None
+    w_hint = str(weak_edge_hint or "").strip().lower() or None
+    if w_hint not in ("top", "bottom", "left", "right"):
+        w_hint = None
+    holder_aware = h_type in ("semi_rigid", "toploader", "penny_sleeve")
+
     active_prior = learned_prior
     if active_prior is None and isinstance(card_meta, dict):
         active_prior = lookup_learned_prior(
@@ -1167,6 +2384,7 @@ def detect_physical_card_box(
         "prior_used": False,
         "prior_key": None,
         "prior_sample_count": 0,
+        "card_format": _infer_card_format_from_box_dims(w, h, eff_fmt),
     }
     if w < 60 or h < 60:
         box = (0, 0, w, h)
@@ -1177,7 +2395,14 @@ def detect_physical_card_box(
     sw, sh = max(80, int(round(w * scale))), max(80, int(round(h * scale)))
     small = cv2.resize(arr, (sw, sh), interpolation=cv2.INTER_AREA)
 
-    ch = _build_edge_detection_channels(small[:, :, ::-1].copy())
+    roi_bounds: Optional[tuple[int, int, int, int]] = None
+    rail_suppress_mask: Optional[np.ndarray] = None
+    rx1_roi, ry1_roi, rx2_roi, ry2_roi = 0, 0, sw, sh
+    if holder_aware:
+        roi_bounds, rail_suppress_mask = _compute_holder_roi_and_masks(small, h_type)
+        rx1_roi, ry1_roi, rx2_roi, ry2_roi = roi_bounds
+
+    ch = _build_edge_detection_channels(small[:, :, ::-1].copy(), roi_bounds=roi_bounds)
     lab = ch["lab"]
     bg_lab = ch["bg_lab"]
     l_enh = ch["L_enh"]
@@ -1204,16 +2429,39 @@ def detect_physical_card_box(
         l_bright_diff = lab[:, :, 0] - bg_lab[0]
         opaque = ((c_warm > 7.5) | (l_bright_diff > 12.0) | (l_abs_diff > 22.0) | ((hsv[:, :, 1] > 36) & (hsv[:, :, 2] > 40))).astype(np.uint8) * 255
 
+    if holder_aware:
+        if rx1_roi > 0:
+            opaque[:, :rx1_roi] = 0
+        if rx2_roi < sw:
+            opaque[:, rx2_roi:] = 0
+        if ry1_roi > 0:
+            opaque[:ry1_roi, :] = 0
+        if ry2_roi < sh:
+            opaque[ry2_roi:, :] = 0
+        if rail_suppress_mask is not None:
+            opaque[rail_suppress_mask] = 0
+
     # Erase thin 1-4px sleeve rims/glare first, then bridge printed interior details
     k_open = cv2.getStructuringElement(cv2.MORPH_RECT, (11, 11))
     k_close = cv2.getStructuringElement(cv2.MORPH_RECT, (15, 15))
     opened = cv2.morphologyEx(opaque, cv2.MORPH_OPEN, k_open, iterations=1)
     cleaned = cv2.morphologyEx(opened, cv2.MORPH_CLOSE, k_close, iterations=1)
+    if holder_aware:
+        if rx1_roi > 0:
+            cleaned[:, :rx1_roi] = 0
+        if rx2_roi < sw:
+            cleaned[:, rx2_roi:] = 0
+        if ry1_roi > 0:
+            cleaned[:ry1_roi, :] = 0
+        if ry2_roi < sh:
+            cleaned[ry2_roi:, :] = 0
+        if rail_suppress_mask is not None:
+            cleaned[rail_suppress_mask] = 0
 
     n_lbl, _, stats, _ = cv2.connectedComponentsWithStats(cleaned, connectivity=8)
     best_comp = None
     best_area = 0
-    total_area = float(sw * sh)
+    total_area = float((rx2_roi - rx1_roi) * (ry2_roi - ry1_roi)) if holder_aware else float(sw * sh)
     for idx in range(1, n_lbl):
         a = int(stats[idx, cv2.CC_STAT_AREA])
         if a >= 0.16 * total_area and a > best_area:
@@ -1225,83 +2473,128 @@ def detect_physical_card_box(
                 best_area = a
                 best_comp = (bx, by, bx + bw, by + bh)
 
+    fanfold_edges: Optional[tuple[int, int, int]] = None
+    fanfold_line_fit: Optional[dict] = None
+    if holder_aware and w_hint == "bottom" and float(bg_lab[0]) >= 150.0:
+        ff_raw = _detect_holder_fanfold_card_edges(
+            small,
+            lab,
+            gx,
+            gy,
+            cgx,
+            cgy,
+            (rx1_roi, ry1_roi, rx2_roi, ry2_roi),
+            str(h_type),
+            return_line_fit=True,
+        )
+        if ff_raw is not None:
+            fanfold_edges = (ff_raw[0], ff_raw[1], ff_raw[2])
+            fanfold_line_fit = ff_raw[3] if len(ff_raw) >= 4 else None
+        if fanfold_edges is not None and best_comp is None:
+            fx1, fy1, fx2 = fanfold_edges
+            est_ar_ff = (2.625 / 1.5) if eff_fmt == "mini" else 1.400
+            fy2 = max(fy1 + 40, min(ry2_roi, int(round(fy1 + (fx2 - fx1) / est_ar_ff))))
+            best_comp = (fx1, fy1, fx2, fy2)
+
     if best_comp is not None:
         bx1, by1, bx2, by2 = best_comp
         bw_c = max(40, bx2 - bx1)
         bh_c = max(40, by2 - by1)
-
-        # Row/column projection trim: if a mini card sits inside a large sleeve where a sliver of
-        # sleeve shadow bridged across the empty half, trim columns/rows with <18% foreground occupancy
-        sub_mask = (cleaned[by1:by2, bx1:bx2] > 0)
-        col_fill = sub_mask.mean(axis=0)
-        row_fill = sub_mask.mean(axis=1)
-        valid_cols = np.where(col_fill >= 0.18)[0]
-        valid_rows = np.where(row_fill >= 0.18)[0]
-        if valid_cols.size >= 40:
-            bx1, bx2 = bx1 + int(valid_cols[0]), bx1 + int(valid_cols[-1]) + 1
-            bw_c = max(40, bx2 - bx1)
-        if valid_rows.size >= 40:
-            by1, by2 = by1 + int(valid_rows[0]), by1 + int(valid_rows[-1]) + 1
-            bh_c = max(40, by2 - by1)
-
-        # Dark-bed extent recovery: MORPH_OPEN(11x11) can erase thin white bio-text/graphics
-        # sitting on dark photo bottoms (e.g. Stadium Club backs), truncating by2.
-        # Only run when dark photo bottom truncated height (bw_c / bh_c > 0.74).
         is_dark_bed = float(bg_lab[0]) < 150.0
-        if is_dark_bed and (bw_c / float(max(1, bh_c))) > 0.74:
-            k_soft_open = cv2.getStructuringElement(cv2.MORPH_RECT, (3, 3))
-            opaque_soft = cv2.morphologyEx(
-                cv2.morphologyEx(opaque, cv2.MORPH_OPEN, k_soft_open, iterations=1),
-                cv2.MORPH_CLOSE, k_close, iterations=1,
-            )
-            span_x1 = max(0, bx1 + int(bw_c * 0.10))
-            span_x2 = min(sw, bx2 - int(bw_c * 0.10))
-            max_y2 = min(sh, by1 + int(round(bw_c / (2.5 / 3.5))) + 12)
-            if span_x2 - span_x1 >= 24:
-                last_hit = by2 - 1
-                gap = 0
-                for yy in range(by2, max_y2):
-                    if (opaque_soft[yy, span_x1:span_x2] > 0).mean() >= 0.25:
-                        last_hit = yy
-                        gap = 0
-                    else:
-                        gap += 1
-                        if gap > 14:
-                            break
-                by2 = max(by2, last_hit + 1)
+
+        if fanfold_edges is not None:
+            bx1, by1, bx2 = fanfold_edges
+            est_ar_ff = (2.625 / 1.5) if eff_fmt == "mini" else 1.400
+            by2 = max(by1 + 40, min(ry2_roi, int(round(by1 + (bx2 - bx1) / est_ar_ff))))
+            bw_c = max(40, bx2 - bx1)
+            bh_c = max(40, by2 - by1)
+            shadow_box = (bx1, by1, bx2, by2)
+            shadow_found = {"left": True, "right": True, "top": True, "bottom": False}
+            mid_y1, mid_y2 = int(by1 + bh_c * 0.2), int(by2 - bh_c * 0.2)
+            mid_x1, mid_x2 = int(bx1 + bw_c * 0.2), int(bx2 - bw_c * 0.2)
+            prof_x = np.mean(gx[max(0, mid_y1):max(1, mid_y2), :] + 1.5 * cgx[max(0, mid_y1):max(1, mid_y2), :], axis=0)
+            prof_y = np.mean(gy[:, max(0, mid_x1):max(1, mid_x2)] + 1.5 * cgy[:, max(0, mid_x1):max(1, mid_x2)], axis=1)
+            x1, y1, x2, y2 = bx1, by1, bx2, by2
+        else:
+            # Row/column projection trim: if a mini card sits inside a large sleeve where a sliver of
+            # sleeve shadow bridged across the empty half, trim columns/rows with <18% foreground occupancy
+            sub_mask = (cleaned[by1:by2, bx1:bx2] > 0)
+            col_fill = sub_mask.mean(axis=0)
+            row_fill = sub_mask.mean(axis=1)
+            valid_cols = np.where(col_fill >= 0.18)[0]
+            valid_rows = np.where(row_fill >= 0.18)[0]
+            if valid_cols.size >= 40:
+                bx1, bx2 = bx1 + int(valid_cols[0]), bx1 + int(valid_cols[-1]) + 1
+                bw_c = max(40, bx2 - bx1)
+            if valid_rows.size >= 40:
+                by1, by2 = by1 + int(valid_rows[0]), by1 + int(valid_rows[-1]) + 1
                 bh_c = max(40, by2 - by1)
 
-        shadow_box, shadow_found = _detect_light_bed_shadow_edges(
-            lab, gx, gy, (bx1, by1, bx2, by2), bg_lab,
-            l_enh=l_enh, c_warm=c_warm, cgx=cgx, cgy=cgy, return_hits=True,
-        )
-        if shadow_box is not None:
-            bx1, by1, bx2, by2 = shadow_box
-            bw_c = max(40, bx2 - bx1)
-            bh_c = max(40, by2 - by1)
+            # Dark-bed extent recovery: MORPH_OPEN(11x11) can erase thin white bio-text/graphics
+            # sitting on dark photo bottoms (e.g. Stadium Club backs), truncating by2.
+            # Only run when dark photo bottom truncated height (bw_c / bh_c > 0.74).
+            if is_dark_bed and (bw_c / float(max(1, bh_c))) > 0.74:
+                k_soft_open = cv2.getStructuringElement(cv2.MORPH_RECT, (3, 3))
+                opaque_soft = cv2.morphologyEx(
+                    cv2.morphologyEx(opaque, cv2.MORPH_OPEN, k_soft_open, iterations=1),
+                    cv2.MORPH_CLOSE, k_close, iterations=1,
+                )
+                span_x1 = max(0, bx1 + int(bw_c * 0.10))
+                span_x2 = min(sw, bx2 - int(bw_c * 0.10))
+                max_y2 = min(sh, by1 + int(round(bw_c / (2.5 / 3.5))) + 12)
+                if span_x2 - span_x1 >= 24:
+                    last_hit = by2 - 1
+                    gap = 0
+                    for yy in range(by2, max_y2):
+                        if (opaque_soft[yy, span_x1:span_x2] > 0).mean() >= 0.25:
+                            last_hit = yy
+                            gap = 0
+                        else:
+                            gap += 1
+                            if gap > 14:
+                                break
+                    by2 = max(by2, last_hit + 1)
+                    bh_c = max(40, by2 - by1)
 
-        mid_y1, mid_y2 = int(by1 + bh_c * 0.2), int(by2 - bh_c * 0.2)
-        mid_x1, mid_x2 = int(bx1 + bw_c * 0.2), int(bx2 - bw_c * 0.2)
-        prof_x = np.mean(gx[max(0, mid_y1):max(1, mid_y2), :] + 1.5 * cgx[max(0, mid_y1):max(1, mid_y2), :], axis=0)
-        prof_y = np.mean(gy[:, max(0, mid_x1):max(1, mid_x2)] + 1.5 * cgy[:, max(0, mid_x1):max(1, mid_x2)], axis=1)
+            shadow_box, shadow_found = _detect_light_bed_shadow_edges(
+                lab, gx, gy, (bx1, by1, bx2, by2), bg_lab,
+                l_enh=l_enh, c_warm=c_warm, cgx=cgx, cgy=cgy, return_hits=True,
+                roi_bounds=roi_bounds,
+            )
+            if shadow_box is not None:
+                bx1, by1, bx2, by2 = shadow_box
+                bw_c = max(40, bx2 - bx1)
+                bh_c = max(40, by2 - by1)
 
-        pad_x = 3 if shadow_box is not None else max(4, int(sw * 0.02))
-        pad_y = 3 if shadow_box is not None else max(4, int(sh * 0.02))
+            mid_y1, mid_y2 = int(by1 + bh_c * 0.2), int(by2 - bh_c * 0.2)
+            mid_x1, mid_x2 = int(bx1 + bw_c * 0.2), int(bx2 - bw_c * 0.2)
+            prof_x = np.mean(gx[max(0, mid_y1):max(1, mid_y2), :] + 1.5 * cgx[max(0, mid_y1):max(1, mid_y2), :], axis=0)
+            prof_y = np.mean(gy[:, max(0, mid_x1):max(1, mid_x2)] + 1.5 * cgy[:, max(0, mid_x1):max(1, mid_x2)], axis=1)
 
-        def _snap_local(prof: np.ndarray, approx: int, pad: int) -> int:
-            lo = max(0, approx - pad)
-            hi = min(len(prof) - 1, approx + pad)
-            if hi <= lo:
-                return approx
-            seg = prof[lo:hi + 1]
-            if float(np.max(seg)) < 6.0:
-                return approx
-            return lo + int(np.argmax(seg))
+            pad_x = 3 if shadow_box is not None else max(4, int(sw * 0.02))
+            pad_y = 3 if shadow_box is not None else max(4, int(sh * 0.02))
 
-        x1 = _snap_local(prof_x, bx1, pad_x)
-        x2 = _snap_local(prof_x, bx2, pad_x)
-        y1 = _snap_local(prof_y, by1, pad_y)
-        y2 = _snap_local(prof_y, by2, pad_y)
+            def _snap_local(prof: np.ndarray, approx: int, pad: int, min_bound: int = 0, max_bound: Optional[int] = None) -> int:
+                lim_hi = (len(prof) - 1) if max_bound is None else min(len(prof) - 1, max_bound)
+                lo = max(min_bound, approx - pad)
+                hi = min(lim_hi, approx + pad)
+                if hi <= lo:
+                    return int(np.clip(approx, min_bound, lim_hi))
+                seg = prof[lo:hi + 1]
+                if float(np.max(seg)) < 6.0:
+                    return int(np.clip(approx, min_bound, lim_hi))
+                return lo + int(np.argmax(seg))
+
+            if holder_aware:
+                x1 = _snap_local(prof_x, bx1, pad_x, rx1_roi, rx2_roi - 1)
+                x2 = _snap_local(prof_x, bx2, pad_x, rx1_roi + 1, rx2_roi)
+                y1 = _snap_local(prof_y, by1, pad_y, ry1_roi, ry2_roi - 1)
+                y2 = _snap_local(prof_y, by2, pad_y, ry1_roi + 1, ry2_roi)
+            else:
+                x1 = _snap_local(prof_x, bx1, pad_x)
+                x2 = _snap_local(prof_x, bx2, pad_x)
+                y1 = _snap_local(prof_y, by1, pad_y)
+                y2 = _snap_local(prof_y, by2, pad_y)
 
         cw_c = max(40, x2 - x1)
         ch_c = max(40, y2 - y1)
@@ -1379,11 +2672,101 @@ def detect_physical_card_box(
             for side in ("left", "right", "top", "bottom")
         }
 
+        # Holder-aware landscape/fanfold target_ar safeguard (e.g. when weak bottom collapsed upward or expanded onto sleeve)
+        if w_hint is not None and not eff_fmt:
+            if sw > sh and w_hint in ("top", "bottom"):
+                roi_w_eff = max(40, rx2_roi - rx1_roi)
+                if cw_c / float(roi_w_eff) < 0.68 and 1.56 <= cand_ar <= 1.96 and shadow_found.get(w_hint, False):
+                    target_ar = 2.625 / 1.5
+                else:
+                    target_ar = 1.400
+            elif sh >= sw and w_hint in ("top", "bottom") and target_ar is None:
+                target_ar = 2.5 / 3.5
+
         edge_inferred_side: Optional[str] = None
         edge_solver_used = False
         edge_solver_snapped = False
+        hint_solved = False
 
-        if target_ar is not None:
+        if w_hint in ("left", "right", "top", "bottom") and target_ar is not None:
+            ar_dev_hint = abs(cand_ar - target_ar) / target_ar
+            hint_needs_solve = (
+                edge_conf.get(w_hint, 0.0) < 0.62
+                or (not shadow_found.get(w_hint, False))
+                or ar_dev_hint > 0.02
+            )
+            if hint_needs_solve:
+                if w_hint == "bottom":
+                    raw_h_coord = int(round(y1 + cw_c / target_ar))
+                    dim_h, lo_b, hi_b = sh, y1 + 40, ry2_roi
+                elif w_hint == "top":
+                    raw_h_coord = int(round(y2 - cw_c / target_ar))
+                    dim_h, lo_b, hi_b = sh, ry1_roi, y2 - 40
+                elif w_hint == "right":
+                    raw_h_coord = int(round(x1 + ch_c * target_ar))
+                    dim_h, lo_b, hi_b = sw, x1 + 40, rx2_roi
+                else:
+                    raw_h_coord = int(round(x2 - ch_c * target_ar))
+                    dim_h, lo_b, hi_b = sw, rx1_roi, x2 - 40
+                if hi_b >= lo_b:
+                    exp_h_coord = int(np.clip(raw_h_coord, lo_b, hi_b))
+                    band_h = max(4, int(round(dim_h * 0.02)))
+                    proj_box = (
+                        (exp_h_coord, y1, x2, y2) if w_hint == "left" else
+                        (x1, y1, exp_h_coord, y2) if w_hint == "right" else
+                        (x1, exp_h_coord, x2, y2) if w_hint == "top" else
+                        (x1, y1, x2, exp_h_coord)
+                    )
+                    snapped_h = _search_micro_band_edge(
+                        w_hint, exp_h_coord, band_h, proj_box,
+                        l_enh, c_warm, gx, gy, cgx, cgy,
+                    )
+                    if snapped_h is not None and lo_b <= snapped_h <= hi_b:
+                        snap_ok = True
+                        if h_type in ("toploader", "semi_rigid") and w_hint == "bottom":
+                            l_hp_b = np.abs(lab[:, :, 0] - cv2.GaussianBlur(lab[:, :, 0], (5, 5), 0))
+                            if _strip_is_translucent_holder(
+                                "bottom",
+                                snapped_h,
+                                max(rx1_roi + 4, int(x1 + cw_c * 0.22)),
+                                min(rx2_roi - 4, int(x2 - cw_c * 0.22)),
+                                lab[:, :, 0],
+                                lab[:, :, 1],
+                                lab[:, :, 2],
+                                hsv[:, :, 1].astype(np.float32),
+                                l_hp_b,
+                                str(h_type),
+                            ):
+                                snap_ok = False
+                        if snap_ok:
+                            final_h = snapped_h
+                            edge_solver_snapped = True
+                        else:
+                            final_h = exp_h_coord
+                            edge_solver_snapped = False
+                    else:
+                        final_h = exp_h_coord
+                        edge_solver_snapped = False
+                    if w_hint == "left":
+                        x1 = final_h
+                    elif w_hint == "right":
+                        x2 = final_h
+                    elif w_hint == "top":
+                        y1 = final_h
+                    else:
+                        y2 = final_h
+                    cw_c = max(40, x2 - x1)
+                    ch_c = max(40, y2 - y1)
+                    cand_ar = cw_c / float(ch_c)
+                    edge_inferred_side = w_hint
+                    edge_solver_used = True
+                    edge_conf[w_hint] = _score_edge_confidence(
+                        w_hint, final_h, (x1, y1, x2, y2),
+                        l_enh, c_warm, gx, gy,
+                    )
+                    hint_solved = True
+
+        if target_ar is not None and not hint_solved:
             ar_dev = abs(cand_ar - target_ar) / target_ar
             sorted_edges = sorted(edge_conf.items(), key=lambda kv: kv[1])
             w_side, w_conf = sorted_edges[0]
@@ -1402,13 +2785,17 @@ def detect_physical_card_box(
                     return int(round(y1 + cw_c / target_ar))
 
                 def _is_valid_proj(side: str, p_val: int) -> bool:
+                    lo_x = rx1_roi if holder_aware else 0
+                    hi_x = rx2_roi if holder_aware else sw
+                    lo_y = ry1_roi if holder_aware else 0
+                    hi_y = ry2_roi if holder_aware else sh
                     if side == "left":
-                        return 0 <= p_val <= x2 - 40
+                        return lo_x <= p_val <= x2 - 40
                     if side == "right":
-                        return x1 + 40 <= p_val <= sw
+                        return x1 + 40 <= p_val <= hi_x
                     if side == "top":
-                        return 0 <= p_val <= y2 - 40
-                    return y1 + 40 <= p_val <= sh
+                        return lo_y <= p_val <= y2 - 40
+                    return y1 + 40 <= p_val <= hi_y
 
                 def _strip_fg_frac(side: str, a_pos: int, b_pos: int) -> float:
                     lo_p, hi_p = min(a_pos, b_pos), max(a_pos, b_pos)
@@ -1572,12 +2959,19 @@ def detect_physical_card_box(
                                 l_enh, c_warm, gx, gy,
                             )
 
+        if holder_aware:
+            x1 = max(rx1_roi, min(rx2_roi - 40, x1))
+            x2 = max(x1 + 40, min(rx2_roi, x2))
+            y1 = max(ry1_roi, min(ry2_roi - 40, y1))
+            y2 = max(y1 + 40, min(ry2_roi, y2))
+
         box = (
             max(0, int(round(x1 / scale))),
             max(0, int(round(y1 / scale))),
             min(w, int(round(x2 / scale))),
             min(h, int(round(y2 / scale))),
         )
+        det_card_format = _infer_card_format_from_box_dims(box[2] - box[0], box[3] - box[1], eff_fmt)
         meta = {
             "edge_confidence": edge_conf,
             "edge_inferred_side": edge_inferred_side,
@@ -1586,6 +2980,22 @@ def detect_physical_card_box(
             "prior_used": prior_used,
             "prior_key": prior_key,
             "prior_sample_count": prior_sample_count,
+            "card_format": det_card_format,
+            "estimated_skew_deg": (
+                round(float(fanfold_line_fit.get("skew_deg", 0.0)), 2)
+                if isinstance(fanfold_line_fit, dict)
+                else None
+            ),
+            "edge_line_angles": (
+                dict(fanfold_line_fit.get("edge_line_angles") or {})
+                if isinstance(fanfold_line_fit, dict)
+                else {}
+            ),
+            "orthogonal_agreement": (
+                bool(fanfold_line_fit.get("orthogonal_agreement", False))
+                if isinstance(fanfold_line_fit, dict)
+                else False
+            ),
         }
         return (box, meta) if return_meta else box
 
@@ -2163,6 +3573,513 @@ def orient_front_card_image(
         pass
 
     return front_img, 0, "Default(0deg)"
+
+
+def orient_scan_back_upright(
+    back_img: Image.Image,
+    back_box_px: Optional[tuple[int, int, int, int]] = None,
+    preferred_cw_deg: Optional[int] = None,
+    force_all_angles: bool = False,
+) -> tuple[Image.Image, int, str, dict]:
+    """
+    Deterministic clockwise upright orientation & OCR extractor for raw/deskewed card backs.
+    Scores OCR strictly on the cropped physical card region (`back_box_px`) so holder margins,
+    vinyl tabs, and PVC rails never pollute orientation scoring.
+    Tests `0 deg CW` fast-path first, falling back to `90/180/270 deg CW` when readability score
+    is below threshold or sideways text dominates.
+    Returns `(upright_back_img, cw_deg_applied, orientation_reason, ocr_bundle)`.
+    """
+    early_exit_thresh = float(RUNTIME_CONFIG.get("back_ocr_early_exit_score", 110.0))
+    bw_im, bh_im = back_img.size
+    use_box = (
+        isinstance(back_box_px, (tuple, list))
+        and len(back_box_px) == 4
+        and (int(back_box_px[2]) - int(back_box_px[0])) >= 40
+        and (int(back_box_px[3]) - int(back_box_px[1])) >= 40
+    )
+    if use_box:
+        bx1 = max(0, min(bw_im - 40, int(back_box_px[0])))
+        by1 = max(0, min(bh_im - 40, int(back_box_px[1])))
+        bx2 = max(bx1 + 40, min(bw_im, int(back_box_px[2])))
+        by2 = max(by1 + 40, min(bh_im, int(back_box_px[3])))
+        crop_base = back_img.crop((bx1, by1, bx2, by2))
+        norm_box = (bx1, by1, bx2, by2)
+    else:
+        crop_base = back_img
+        norm_box = (0, 0, bw_im, bh_im)
+
+    # Always evaluate BOTH 0 deg CW and 180 deg CW explicitly (with use_cls=False when supported)
+    # before fast-exiting away from 90/270 deg CW, so upside-down horizontal backs are never
+    # short-circuited by an angle-agnostic 0 deg OCR score!
+    vert_angles = [90, 270]
+    if preferred_cw_deg == 270:
+        vert_angles = [270, 90]
+    angle_order = [0, 180] + vert_angles
+
+    def _run_orient_ocr_detailed(arr_np: np.ndarray) -> list[dict]:
+        try:
+            return _run_rapidocr_detailed(arr_np, use_cls=False)
+        except TypeError:
+            return _run_rapidocr_detailed(arr_np)
+
+    best_cw = 0
+    best_crop = crop_base
+    best_lines: list[str] = []
+    best_score = -1e9
+    score_by_cw: dict[int, float] = {}
+    sideways_by_cw: dict[int, bool] = {}
+    score_0: float = -50.0
+    lines_0: list[str] = []
+    fast_exited = False
+
+    for cw_deg in angle_order:
+        rot_crop = rotate_image_cw(crop_base, cw_deg)
+        cw_r, ch_r = rot_crop.size
+        sc = min(1.0, 1150.0 / float(max(1, max(cw_r, ch_r))))
+        small_im = rot_crop.resize((max(80, int(cw_r * sc)), max(80, int(ch_r * sc))), Image.Resampling.BILINEAR)
+        items = _run_orient_ocr_detailed(np.array(small_im))
+        lines = [it["text"] for it in items]
+        read_sc = _score_upright_ocr_orientation(items)
+        horiz_cnt = sum(1 for it in items if it["bw"] >= it["bh"] * 1.15 and len(it["text"]) >= 3)
+        vert_cnt = sum(1 for it in items if it["bh"] >= it["bw"] * 1.15 and len(it["text"]) >= 3)
+        sideways_dom = (vert_cnt >= 2 and vert_cnt > horiz_cnt)
+
+        score_by_cw[cw_deg] = read_sc
+        sideways_by_cw[cw_deg] = sideways_dom
+
+        if cw_deg == 0:
+            score_0 = read_sc
+            lines_0 = lines
+
+        if read_sc > best_score:
+            best_score = read_sc
+            best_cw = cw_deg
+            best_crop = rot_crop
+            best_lines = lines
+
+        # Fast-exit away from 90/270 deg ONLY after BOTH 0 deg and 180 deg have been scored
+        # and the horizontal winner has strong upright confidence & clearly beats its 180-deg opposite.
+        if not force_all_angles and cw_deg == 180:
+            opp_cw = 180 if best_cw == 0 else 0
+            opp_sc = score_by_cw.get(opp_cw, -50.0)
+            if (
+                not sideways_by_cw.get(best_cw, False)
+                and best_score >= early_exit_thresh
+                and best_score >= opp_sc + 20.0
+                and len(best_lines) >= 4
+                and _has_expected_card_tokens(best_lines)
+            ):
+                if best_cw == 0:
+                    fast_exited = True
+                break
+
+    # Require positive gain over 0 deg before rotating away from 0 deg
+    if best_cw != 0 and best_score <= score_0:
+        best_cw = 0
+        best_crop = crop_base
+        best_lines = lines_0
+        best_score = score_0
+
+    upright_img = rotate_image_cw(back_img, best_cw)
+    upright_box = rotate_box_cw(norm_box, best_cw, bw_im, bh_im)
+    ux1, uy1, ux2, uy2 = upright_box
+    upright_card_crop = upright_img.crop((ux1, uy1, max(ux1 + 1, ux2), max(uy1 + 1, uy2)))
+
+    tw, th = upright_card_crop.size
+    hdr_crop = upright_card_crop.crop((int(tw * 0.02), int(th * 0.02), max(int(tw * 0.02) + 1, int(tw * 0.98)), max(int(th * 0.02) + 1, int(th * 0.32))))
+    hdr_np = np.array(hdr_crop)
+    hdr_norm = _run_rapidocr_lines(hdr_np)
+    hdr_inv = _run_rapidocr_lines(255 - hdr_np)
+
+    tr_crop = upright_card_crop.crop((int(tw * 0.62), int(th * 0.02), max(int(tw * 0.62) + 1, int(tw * 0.98)), max(int(th * 0.02) + 1, int(th * 0.28))))
+    tl_crop = upright_card_crop.crop((int(tw * 0.02), int(th * 0.02), max(int(tw * 0.02) + 1, int(tw * 0.38)), max(int(th * 0.02) + 1, int(th * 0.28))))
+    corner_lines = _run_rapidocr_lines(np.array(tl_crop)) + _run_rapidocr_lines(np.array(tr_crop))
+
+    ftr_crop = upright_card_crop.crop((int(tw * 0.05), int(th * 0.76), max(int(tw * 0.05) + 1, int(tw * 0.95)), max(int(th * 0.76) + 1, int(th * 0.98))))
+    ftr_lines = _run_rapidocr_lines(np.array(ftr_crop))
+
+    if fast_exited:
+        reason = f"FastExit0deg(score={best_score:.1f})"
+    elif best_cw == 0:
+        reason = f"BackOCR_0deg(score={best_score:.1f})"
+    else:
+        reason = f"BackOCR_Fallback({best_cw}deg_CW,score={best_score:.1f})"
+
+    ocr_bundle = {
+        "full_lines": hdr_norm + best_lines + ftr_lines,
+        "header_norm": hdr_norm,
+        "header_inv": hdr_inv,
+        "corner_zoom": corner_lines,
+        "ricoh_0deg": lines_0,
+        "back_rotation_angle": best_cw,
+        "back_rotation_cw": best_cw,
+        "back_score_0": score_0,
+        "back_best_score": best_score,
+        "back_is_landscape": bool(tw > th),
+        "orientation_reason": reason,
+    }
+    return upright_img, best_cw, reason, ocr_bundle
+
+
+def orient_scan_front_upright(
+    front_img: Image.Image,
+    front_box_px: Optional[tuple[int, int, int, int]] = None,
+    holder_type: str = "penny_sleeve",
+    scan_feed: str = "fanfold_0deg",
+    back_rotation_cw: int = 0,
+    set_name: str = "",
+    subset_name: str = "Base",
+    card_number: str = "",
+    template_catalog: Optional[dict] = None,
+    reviewed_by_card: Optional[dict] = None,
+    exclude_paths: Optional[set[str]] = None,
+) -> tuple[Image.Image, int, str]:
+    """
+    Deterministic clockwise upright orientation for raw/deskewed card fronts.
+    Scores OCR & template similarity strictly on the cropped physical card region (`front_box_px`)
+    so holder margins/tabs never interfere:
+      1. Reference-guided if `(set_name, subset_name, card_number)` resolves a `_F` template.
+      2. On `fanfold_0deg` (`raw_w > raw_h` and `holder_type != "flatbed"`), scores `90 deg CW`
+         (vertical card) & `180 deg CW` (horizontal card) first, then `(0, 270)` fallback,
+         defaulting to `90 deg CW` for textless graphic cards.
+      3. On flatbed/portrait scans, scores `(0, 180)` first then `(90, 270)` fallback.
+    Returns `(upright_front_img, cw_deg_applied, orientation_reason)`.
+    """
+    fw_im, fh_im = front_img.size
+    use_box = (
+        isinstance(front_box_px, (tuple, list))
+        and len(front_box_px) == 4
+        and (int(front_box_px[2]) - int(front_box_px[0])) >= 40
+        and (int(front_box_px[3]) - int(front_box_px[1])) >= 40
+    )
+    if use_box:
+        fx1 = max(0, min(fw_im - 40, int(front_box_px[0])))
+        fy1 = max(0, min(fh_im - 40, int(front_box_px[1])))
+        fx2 = max(fx1 + 40, min(fw_im, int(front_box_px[2])))
+        fy2 = max(fy1 + 40, min(fh_im, int(front_box_px[3])))
+        crop_base = front_img.crop((fx1, fy1, fx2, fy2))
+    else:
+        crop_base = front_img
+
+    h_type = str(holder_type or "penny_sleeve").strip().lower()
+    s_feed = str(scan_feed or "").strip().lower()
+    is_fanfold = (s_feed == "fanfold_0deg") or (fw_im > fh_im and h_type != "flatbed")
+
+    # 1. Reference-Guided Front Orientation (using exact CW rotation on holder-free card crop)
+    ref_p = (
+        _find_exact_front_reference_path(
+            set_name,
+            subset_name,
+            card_number,
+            template_catalog,
+            reviewed_by_card,
+            exclude_paths=exclude_paths,
+        )
+        if (set_name and card_number and template_catalog is not None and reviewed_by_card is not None)
+        else None
+    )
+    if ref_p is not None and ref_p.exists():
+        try:
+            with Image.open(ref_p) as ref_im:
+                ref_rgb = np.array(ref_im.convert("RGB"))
+            ref_h, ref_w = ref_rgb.shape[:2]
+            ref_is_landscape = ref_w > ref_h * 1.10
+            crop_is_landscape = crop_base.width > crop_base.height * 1.10
+            same_aspect = (ref_is_landscape == crop_is_landscape)
+            cand_angles = (0, 180) if same_aspect else (90, 270)
+            sim_by_cw: dict[int, float] = {}
+            for cw_ang in cand_angles:
+                rot_c = rotate_image_cw(crop_base, cw_ang)
+                sim_by_cw[cw_ang] = _compute_single_side_whole_image_similarity(np.array(rot_c), ref_rgb)
+
+            if same_aspect:
+                s0 = sim_by_cw.get(0, 0.0)
+                s180 = sim_by_cw.get(180, 0.0)
+                if is_fanfold and crop_is_landscape:
+                    best_cw = 180 if (s180 >= s0 - 0.015) else 0
+                else:
+                    best_cw = 180 if (s180 >= s0 + 0.035) else 0
+                best_sim = sim_by_cw[best_cw]
+            else:
+                s90 = sim_by_cw.get(90, 0.0)
+                s270 = sim_by_cw.get(270, 0.0)
+                best_cw = 90 if s90 >= s270 else 270
+                best_sim = sim_by_cw[best_cw]
+            reason = f"RefGuided({'Landscape' if ref_is_landscape else 'Portrait'}_{best_cw}deg_CW,sim={best_sim:.2f})"
+            return rotate_image_cw(front_img, best_cw), best_cw, reason
+        except Exception:
+            pass
+
+    # 2. Deterministic Cropped-Card OCR Orientation
+    def _eval_front_cw(cw_ang: int) -> tuple[float, list[str], int, int]:
+        rot_c = rotate_image_cw(crop_base, cw_ang)
+        rw, rh = rot_c.size
+        sc = min(1.0, 950.0 / float(max(1, max(rw, rh))))
+        sm = rot_c.resize((max(80, int(rw * sc)), max(80, int(rh * sc))), Image.Resampling.BILINEAR)
+        items = _run_rapidocr_detailed(np.array(sm))
+        lines = [it["text"] for it in items]
+        ocr_sc = _score_upright_ocr_orientation(items)
+        h_cnt = sum(1 for it in items if it["bw"] >= it["bh"] * 1.15 and len(it["text"]) >= 3)
+        v_cnt = sum(1 for it in items if it["bh"] >= it["bw"] * 1.15 and len(it["text"]) >= 3)
+        return ocr_sc, lines, h_cnt, v_cnt
+
+    try:
+        if is_fanfold:
+            # Primary fanfold angles: 90 deg CW (vertical card) & 180 deg CW (horizontal card)
+            sc_90, lines_90, h_90, v_90 = _eval_front_cw(90)
+            sc_180, lines_180, h_180, v_180 = _eval_front_cw(180)
+            primary_scores = {90: sc_90, 180: sc_180}
+            best_prim_cw = 180 if (sc_180 > sc_90 + 12.0 and h_180 >= 1) else 90
+            best_prim_sc = primary_scores[best_prim_cw]
+            best_prim_sideways = (v_180 >= 2 and v_180 > h_180) if best_prim_cw == 180 else (v_90 >= 2 and v_90 > h_90)
+            best_prim_lines = lines_180 if best_prim_cw == 180 else lines_90
+
+            strong_prim = (
+                best_prim_sc >= 45.0
+                and not best_prim_sideways
+                and (len(best_prim_lines) >= 2 or _has_expected_card_tokens(best_prim_lines))
+            )
+            if strong_prim:
+                return rotate_image_cw(front_img, best_prim_cw), best_prim_cw, f"FanfoldFrontOCR({best_prim_cw}deg_CW)"
+
+            # Fallback pair: (0, 270) CW
+            sc_0, _, _, _ = _eval_front_cw(0)
+            sc_270, _, _, _ = _eval_front_cw(270)
+            fb_best_cw = 270 if sc_270 >= sc_0 else 0
+            fb_best_sc = max(sc_0, sc_270)
+
+            if fb_best_sc > max(sc_90, sc_180) + 15.0 and fb_best_sc >= 20.0:
+                return rotate_image_cw(front_img, fb_best_cw), fb_best_cw, f"FanfoldFrontOCR_Fallback({fb_best_cw}deg_CW)"
+            if max(sc_90, sc_180, sc_0, sc_270) <= 0.0:
+                # Textless graphic card on 0-deg fanfold defaults to 90 deg CW (vertical upright)
+                return rotate_image_cw(front_img, 90), 90, "FanfoldFrontDefault(90deg_CW)"
+            chosen_cw = 180 if (sc_180 > sc_90 + 10.0) else 90
+            return rotate_image_cw(front_img, chosen_cw), chosen_cw, f"FanfoldFrontOCR({chosen_cw}deg_CW)"
+
+        # Flatbed / legacy portrait: score (0, 180) first, then (90, 270) fallback
+        sc_0, lines_0, h_0, v_0 = _eval_front_cw(0)
+        sc_180, lines_180, h_180, v_180 = _eval_front_cw(180)
+        req_180 = -5.0 if back_rotation_cw == 180 else 15.0
+        best_cw = 180 if (sc_180 >= sc_0 + req_180 and (sc_180 > 0.0 or back_rotation_cw == 180)) else 0
+        best_sc = sc_180 if best_cw == 180 else sc_0
+        sideways_0 = (v_0 >= 2 and v_0 > h_0)
+
+        if sideways_0 or (sc_0 < 35.0 and sc_180 < 35.0):
+            sc_90, _, _, _ = _eval_front_cw(90)
+            sc_270, _, _, _ = _eval_front_cw(270)
+            side_cw = 90 if sc_90 >= sc_270 else 270
+            side_sc = max(sc_90, sc_270)
+            if side_sc > max(sc_0, sc_180) + 18.0 and side_sc > 0.0:
+                return rotate_image_cw(front_img, side_cw), side_cw, f"FrontOCR_Sideways({side_cw}deg_CW)"
+
+        if best_cw == 180:
+            rsn = "BackInvertedFlip(180deg_CW)" if back_rotation_cw == 180 else "FrontOCR_Flip(180deg_CW)"
+            return rotate_image_cw(front_img, 180), 180, rsn
+        return front_img, 0, "FrontOCR_Default(0deg_CW)"
+    except Exception:
+        if is_fanfold:
+            return rotate_image_cw(front_img, 90), 90, "FanfoldFrontDefault(90deg_CW)"
+        return front_img, 0, "Default(0deg_CW)"
+
+
+@dataclass
+class PreprocessedCardPair:
+    """Output of pre-rotation edge detection, sub-degree deskew, and CW upright orientation for a scanned card pair."""
+    front_upright_img: Image.Image
+    back_upright_img: Image.Image
+    front_box_px: tuple[int, int, int, int]
+    back_box_px: tuple[int, int, int, int]
+    front_id_crop_img: Image.Image
+    back_id_crop_img: Image.Image
+    ocr_bundle: dict
+    batch_geometry: dict
+    pre_row: Any = None
+    pre_set: str = ""
+    pre_sub: str = "Base"
+    pre_cnum: str = ""
+    front_rotation_cw: int = 0
+    back_rotation_cw: int = 0
+
+
+def preprocess_raw_scan_pair_for_batch(
+    front_img: Image.Image,
+    back_img: Image.Image,
+    holder_type: str = "penny_sleeve",
+    scan_feed: Optional[str] = None,
+    source_unit_type: str = "png_pair",
+    source_files: Optional[list[str]] = None,
+    sku: str = "",
+    batch_name: str = "",
+    active_root_df: Optional[pd.DataFrame] = None,
+    clean_locked_set: str = "",
+    clean_locked_subset: str = "",
+    template_catalog: Optional[dict] = None,
+    reviewed_by_card: Optional[dict] = None,
+    last_back_angle: Optional[int] = None,
+    log_cb: Optional[Callable[[str], None]] = None,
+) -> PreprocessedCardPair:
+    """
+    End-to-end pre-rotation geometry, deskew, and upright orientation pipeline for a raw card pair:
+      1. Runs holder-aware `detect_physical_card_box` on raw Front & Back scans (masking pure-white
+         canvas padding, semi-rigid left vinyl tab, toploader PVC rails, and applying 3-Edge Solver
+         on weak `bottom` edge for `fanfold_0deg`).
+      2. Estimates physical skew on the strong edges and deskews via `BORDER_REPLICATE`, refining
+         `outer_card_rect` & `corners_px` to <= 1.5 px.
+      3. Orients Back upright (0 deg CW fast-path) and Front upright (reference-guided or cropped
+         OCR), transforming `batch_geometry` in exact lockstep via `rotate_side_geometry_cw`.
+      4. Produces holder-free `front_id_crop_img` / `back_id_crop_img` strictly cropped to the
+         upright card boxes and populates the Contract v1 `batch_geometry` schema.
+    """
+    h_type = str(holder_type or "penny_sleeve").strip().lower()
+    if h_type not in ("penny_sleeve", "toploader", "semi_rigid", "flatbed"):
+        h_type = "penny_sleeve"
+
+    eff_scan_feed = str(scan_feed or "").strip().lower()
+    if eff_scan_feed not in ("fanfold_0deg", "flatbed", "legacy_portrait"):
+        if h_type == "flatbed":
+            eff_scan_feed = "flatbed"
+        elif front_img.width > front_img.height:
+            eff_scan_feed = "fanfold_0deg"
+        else:
+            eff_scan_feed = "legacy_portrait"
+
+    raw_weak_hint: Optional[str] = (
+        "bottom"
+        if (eff_scan_feed == "fanfold_0deg" and h_type in ("penny_sleeve", "toploader", "semi_rigid"))
+        else None
+    )
+
+    # 1. Pre-rotation holder-aware physical edge detection
+    f_raw_box, f_raw_meta = detect_physical_card_box(
+        front_img,
+        return_meta=True,
+        side="front",
+        holder_type=h_type,
+        weak_edge_hint=raw_weak_hint,
+    )
+    b_raw_box, b_raw_meta = detect_physical_card_box(
+        back_img,
+        return_meta=True,
+        side="back",
+        holder_type=h_type,
+        weak_edge_hint=raw_weak_hint,
+    )
+
+    # 2. Stage 1 Orthogonal Angle Consensus -> Stage 2 Deskew-First -> Stage 3 Grid-Aligned Re-Snap
+    f_skew = f_raw_meta.get("estimated_skew_deg")
+    if f_skew is None:
+        f_skew = estimate_card_skew_deg(front_img, f_raw_box, holder_type=h_type, weak_edge_hint=raw_weak_hint)
+    b_skew = b_raw_meta.get("estimated_skew_deg")
+    if b_skew is None:
+        b_skew = estimate_card_skew_deg(back_img, b_raw_box, holder_type=h_type, weak_edge_hint=raw_weak_hint)
+
+    f_deskewed_img, f_deskewed_box, f_side_geom = deskew_scan_and_refine_geometry(
+        front_img,
+        f_raw_box,
+        f_skew,
+        edge_meta=f_raw_meta,
+        holder_type=h_type,
+        weak_edge_hint=raw_weak_hint,
+    )
+    b_deskewed_img, b_deskewed_box, b_side_geom = deskew_scan_and_refine_geometry(
+        back_img,
+        b_raw_box,
+        b_skew,
+        edge_meta=b_raw_meta,
+        holder_type=h_type,
+        weak_edge_hint=raw_weak_hint,
+    )
+
+    # 3. Back upright orientation & OCR on holder-free card crop
+    pref_back_cw = int(last_back_angle) % 360 if last_back_angle in (0, 90, 180, 270) else None
+    b_upright_img, b_rot_cw, b_orient_reason, ocr_bundle = orient_scan_back_upright(
+        b_deskewed_img,
+        back_box_px=b_deskewed_box,
+        preferred_cw_deg=pref_back_cw,
+    )
+    b_side_geom = rotate_side_geometry_cw(b_side_geom, b_rot_cw, b_deskewed_img.width, b_deskewed_img.height)
+    b_side_geom["orientation_reason"] = b_orient_reason
+    b_upright_box = tuple(int(v) for v in b_side_geom["outer_card_box_px"])
+
+    # 4. Quick Pre-ID from Back OCR to enable reference-guided Front orientation
+    pre_row = None
+    pre_set = str(clean_locked_set or "").strip()
+    pre_cnum = ""
+    pre_sub = str(clean_locked_subset or "").strip() or "Base"
+    if active_root_df is not None and not active_root_df.empty:
+        try:
+            pre_row, _, _ = match_card_identity(ocr_bundle, active_root_df)
+            if pre_row is not None:
+                pre_set = pre_set or str(pre_row["Set"]).strip()
+                pre_cnum = str(pre_row["Card Number"]).strip().lstrip("#")
+                pre_sub = str(clean_locked_subset or "").strip() or (str(pre_row["Subset"]).strip() or "Base")
+        except Exception:
+            pre_row = None
+
+    # 5. Front upright orientation on holder-free card crop
+    f_upright_img, f_rot_cw, f_orient_reason = orient_scan_front_upright(
+        f_deskewed_img,
+        front_box_px=f_deskewed_box,
+        holder_type=h_type,
+        scan_feed=eff_scan_feed,
+        back_rotation_cw=b_rot_cw,
+        set_name=pre_set,
+        subset_name=pre_sub,
+        card_number=pre_cnum,
+        template_catalog=template_catalog,
+        reviewed_by_card=reviewed_by_card,
+    )
+    f_side_geom = rotate_side_geometry_cw(f_side_geom, f_rot_cw, f_deskewed_img.width, f_deskewed_img.height)
+    f_side_geom["orientation_reason"] = f_orient_reason
+    f_upright_box = tuple(int(v) for v in f_side_geom["outer_card_box_px"])
+
+    # 6. Holder-free ID crops strictly within upright physical card boxes
+    fx1, fy1, fx2, fy2 = f_upright_box
+    bx1, by1, bx2, by2 = b_upright_box
+    front_id_crop_img = f_upright_img.crop((fx1, fy1, max(fx1 + 1, fx2), max(fy1 + 1, fy2)))
+    back_id_crop_img = b_upright_img.crop((bx1, by1, max(bx1 + 1, bx2), max(by1 + 1, by2)))
+
+    # 7. Populate Contract Section 1 batch_geometry payload
+    src_files = [str(s) for s in (source_files or [])]
+    f_side_geom["source_file"] = src_files[0] if len(src_files) >= 1 else ""
+    b_side_geom["source_file"] = src_files[1] if len(src_files) >= 2 else (src_files[0] if len(src_files) == 1 else "")
+
+    batch_geometry = {
+        "schema_version": 1,
+        "sku": str(sku or "").strip(),
+        "batch_name": str(batch_name or "").strip(),
+        "holder_type": h_type,
+        "scan_feed": eff_scan_feed,
+        "source_unit_type": str(source_unit_type or "png_pair"),
+        "source_files": src_files,
+        "front": f_side_geom,
+        "back": b_side_geom,
+    }
+
+    if log_cb and (f_rot_cw != 0 or b_rot_cw != 0 or f_side_geom.get("deskew_applied") or b_side_geom.get("deskew_applied")):
+        src_label = src_files[0] if src_files else (sku or "card")
+        log_cb(
+            f"    📐 [Preprocess {src_label}] holder={h_type} feed={eff_scan_feed} | "
+            f"Front: skew={f_side_geom['skew_deg']}° rot={f_rot_cw}° CW ({f_orient_reason}) | "
+            f"Back: skew={b_side_geom['skew_deg']}° rot={b_rot_cw}° CW ({b_orient_reason})"
+        )
+
+    return PreprocessedCardPair(
+        front_upright_img=f_upright_img,
+        back_upright_img=b_upright_img,
+        front_box_px=f_upright_box,
+        back_box_px=b_upright_box,
+        front_id_crop_img=front_id_crop_img,
+        back_id_crop_img=back_id_crop_img,
+        ocr_bundle=ocr_bundle,
+        batch_geometry=batch_geometry,
+        pre_row=pre_row,
+        pre_set=pre_set,
+        pre_sub=pre_sub,
+        pre_cnum=pre_cnum,
+        front_rotation_cw=f_rot_cw,
+        back_rotation_cw=b_rot_cw,
+    )
 
 
 _COMMON_PRINT_RUN_DENOMS = {
@@ -6050,7 +7967,9 @@ def index_set_templates_and_reviewed_cards(
 
         rev_buckets: dict[tuple[str, str, str, str], dict] = defaultdict(dict)
         for r_dir in rev_dirs:
-            for img_p in r_dir.glob("*.jpg"):
+            for img_p in r_dir.iterdir():
+                if not img_p.is_file() or img_p.suffix.lower() not in (".jpg", ".jpeg", ".png"):
+                    continue
                 indexed_rev_files += 1
                 parsed = parse_unified_card_filename(img_p.name)
                 if not parsed or parsed["side"] not in ("F", "B"):
@@ -7171,6 +9090,63 @@ def recompute_grades_from_diagnostics(
     return csv_grade, out_diag
 
 
+def _save_card_image_preserving_format(
+    img: Image.Image,
+    target_path: Path | str,
+    jpeg_quality: int = 94,
+) -> None:
+    """
+    Atomically saves a card image preserving lossless PNG format for `.png` files
+    and high-quality JPEG for `.jpg`/`.jpeg` files.
+    """
+    p_obj = Path(target_path)
+    p_obj.parent.mkdir(parents=True, exist_ok=True)
+    is_png = p_obj.suffix.lower() == ".png"
+    tmp_p = p_obj.with_name(f".{p_obj.name}.{os.getpid()}.tmp")
+    try:
+        if is_png:
+            img.save(tmp_p, format="PNG")
+        else:
+            img.save(tmp_p, format="JPEG", quality=jpeg_quality)
+        os.replace(str(tmp_p), str(p_obj))
+    except Exception:
+        if tmp_p.exists():
+            try:
+                tmp_p.unlink()
+            except Exception:
+                pass
+        raise
+
+
+def _derive_corners_filename(front_name: str) -> str:
+    """Derives the companion `_C.jpg` filename from a `_F.jpg`, `_F.jpeg`, or `_F.png` filename."""
+    s = str(front_name or "").strip()
+    m = re.match(r"^(.*)_F\.(jpg|jpeg|png)$", s, flags=re.IGNORECASE)
+    if m:
+        return f"{m.group(1)}_C.jpg"
+    p = Path(s)
+    return f"{p.stem}_C.jpg" if p.stem else "corners_C.jpg"
+
+
+def _load_batch_geometry_for_sku(batch_dir: Path | str, sku: str) -> Optional[dict]:
+    """Loads per-SKU `batch_geometry` from `<batch_dir>/batch_geometry_manifest.json` if present."""
+    sku_s = str(sku or "").strip()
+    if not sku_s:
+        return None
+    man_p = Path(batch_dir) / "batch_geometry_manifest.json"
+    if not man_p.exists():
+        return None
+    try:
+        data = json.loads(man_p.read_text(encoding="utf-8-sig"))
+        if isinstance(data, dict):
+            entry = data.get(sku_s)
+            if isinstance(entry, dict):
+                return entry
+    except Exception:
+        pass
+    return None
+
+
 def estimate_card_pregrade(
     front_img: Image.Image,
     back_img: Image.Image,
@@ -7186,6 +9162,7 @@ def estimate_card_pregrade(
     back_file: str = "",
     source_images_meta: Optional[dict] = None,
     card_meta: Optional[dict] = None,
+    batch_geometry: Optional[dict] = None,
 ) -> dict | tuple[dict, dict]:
     ov = _default_grading_overrides()
     if isinstance(overrides, dict):
@@ -7197,6 +9174,8 @@ def estimate_card_pregrade(
 
     front_has_manual = bool(fg.get("outer_card_rect") or fg.get("inner_frame_rect") or fg.get("corners") or fg.get("card_format"))
     back_has_manual = bool(bg.get("outer_card_rect") or bg.get("inner_frame_rect") or bg.get("corners") or bg.get("card_format"))
+    front_has_manual_outer = bool(fg.get("outer_card_rect") or fg.get("corners"))
+    back_has_manual_outer = bool(bg.get("outer_card_rect") or bg.get("corners"))
     front_prior: Optional[dict] = None
     back_prior: Optional[dict] = None
     if isinstance(card_meta, dict):
@@ -7218,34 +9197,119 @@ def estimate_card_pregrade(
         y2 = max(y1 + 40, min(ih, int(round((oy + oh) * ih))))
         return (x1, y1, x2, y2)
 
+    def _resolve_batch_side_box(side_dict: Any, im: Image.Image) -> tuple[Optional[tuple[int, int, int, int]], Optional[dict]]:
+        if not isinstance(side_dict, dict):
+            return None, None
+        iw, ih = im.size
+        img_sz = side_dict.get("image_size")
+        if isinstance(img_sz, (list, tuple)) and len(img_sz) == 2:
+            try:
+                if abs(int(img_sz[0]) - iw) > 2 or abs(int(img_sz[1]) - ih) > 2:
+                    return None, None
+            except Exception:
+                return None, None
+        box_px = side_dict.get("outer_card_box_px")
+        resolved_box: Optional[tuple[int, int, int, int]] = None
+        if isinstance(box_px, (list, tuple)) and len(box_px) == 4:
+            try:
+                bx1, by1, bx2, by2 = [int(round(float(v))) for v in box_px]
+                bx1 = max(0, min(iw - 40, bx1))
+                by1 = max(0, min(ih - 40, by1))
+                bx2 = max(bx1 + 40, min(iw, bx2))
+                by2 = max(by1 + 40, min(ih, by2))
+                if (bx2 - bx1) >= 40 and (by2 - by1) >= 40:
+                    resolved_box = (bx1, by1, bx2, by2)
+            except Exception:
+                resolved_box = None
+        if resolved_box is None:
+            resolved_box = _box_from_norm(side_dict.get("outer_card_rect"), im)
+        if resolved_box is None:
+            return None, None
+        em = {
+            "edge_confidence": side_dict.get("edge_confidence"),
+            "edge_inferred_side": side_dict.get("edge_inferred_side"),
+            "edge_solver_used": bool(side_dict.get("edge_solver_used", False)),
+            "card_format": side_dict.get("card_format"),
+        }
+        return resolved_box, em
+
+    bg_front_dict = batch_geometry.get("front") if isinstance(batch_geometry, dict) and isinstance(batch_geometry.get("front"), dict) else None
+    bg_back_dict = batch_geometry.get("back") if isinstance(batch_geometry, dict) and isinstance(batch_geometry.get("back"), dict) else None
+    bg_front_box, bg_front_em = _resolve_batch_side_box(bg_front_dict, front_img)
+    bg_back_box, bg_back_em = _resolve_batch_side_box(bg_back_dict, back_img)
+
     front_edge_meta: Optional[dict] = None
     back_edge_meta: Optional[dict] = None
-    if front_box is None:
-        man_f_box = _box_from_norm(fg.get("outer_card_rect"), front_img)
-        if man_f_box is not None:
-            front_box = man_f_box
-        else:
+
+    # Precedence per side: overrides.manual_geometry > batch_geometry > live detect_physical_card_box
+    if front_has_manual_outer:
+        front_geom_source = "manual_override"
+        if front_box is None:
+            man_f_box = _box_from_norm(fg.get("outer_card_rect"), front_img)
+            if man_f_box is not None:
+                front_box = man_f_box
+            elif isinstance(fg.get("corners"), dict):
+                xs_c = [float(fg["corners"][k][0]) for k in ("tl", "tr", "bl", "br") if k in fg["corners"]]
+                ys_c = [float(fg["corners"][k][1]) for k in ("tl", "tr", "bl", "br") if k in fg["corners"]]
+                if len(xs_c) == 4 and len(ys_c) == 4:
+                    front_box = _box_from_norm([min(xs_c), min(ys_c), max(xs_c) - min(xs_c), max(ys_c) - min(ys_c)], front_img)
+            if front_box is None:
+                front_box, front_edge_meta = detect_physical_card_box(
+                    front_img, return_meta=True, card_meta=card_meta, side="front", learned_prior=front_prior
+                )
+    elif bg_front_box is not None:
+        front_geom_source = "batch_geometry"
+        if front_box is None:
+            front_box = bg_front_box
+        front_edge_meta = bg_front_em
+    else:
+        front_geom_source = "live_detection"
+        if front_box is None:
             front_box, front_edge_meta = detect_physical_card_box(
                 front_img, return_meta=True, card_meta=card_meta, side="front", learned_prior=front_prior
             )
-    if back_box is None:
-        man_b_box = _box_from_norm(bg.get("outer_card_rect"), back_img)
-        if man_b_box is not None:
-            back_box = man_b_box
-        else:
+
+    if back_has_manual_outer:
+        back_geom_source = "manual_override"
+        if back_box is None:
+            man_b_box = _box_from_norm(bg.get("outer_card_rect"), back_img)
+            if man_b_box is not None:
+                back_box = man_b_box
+            elif isinstance(bg.get("corners"), dict):
+                xs_c = [float(bg["corners"][k][0]) for k in ("tl", "tr", "bl", "br") if k in bg["corners"]]
+                ys_c = [float(bg["corners"][k][1]) for k in ("tl", "tr", "bl", "br") if k in bg["corners"]]
+                if len(xs_c) == 4 and len(ys_c) == 4:
+                    back_box = _box_from_norm([min(xs_c), min(ys_c), max(xs_c) - min(xs_c), max(ys_c) - min(ys_c)], back_img)
+            if back_box is None:
+                back_box, back_edge_meta = detect_physical_card_box(
+                    back_img, return_meta=True, card_meta=card_meta, side="back", learned_prior=back_prior
+                )
+    elif bg_back_box is not None:
+        back_geom_source = "batch_geometry"
+        if back_box is None:
+            back_box = bg_back_box
+        back_edge_meta = bg_back_em
+    else:
+        back_geom_source = "live_detection"
+        if back_box is None:
             back_box, back_edge_meta = detect_physical_card_box(
                 back_img, return_meta=True, card_meta=card_meta, side="back", learned_prior=back_prior
             )
 
+    # Skew resolution: NEVER double-deskew when batch_geometry already applied deskew!
     front_manual_skew = fg.get("skew_deg") is not None
     if front_manual_skew:
         front_skew = round(float(np.clip(float(fg.get("skew_deg")), -6.0, 6.0)), 2)
+    elif front_geom_source == "batch_geometry" and isinstance(bg_front_dict, dict) and bool(bg_front_dict.get("deskew_applied")):
+        front_skew = round(float(np.clip(float(bg_front_dict.get("residual_skew_deg") or 0.0), -6.0, 6.0)), 2)
     else:
         front_skew = estimate_card_skew_deg(front_img, front_box)
 
     back_manual_skew = bg.get("skew_deg") is not None
     if back_manual_skew:
         back_skew = round(float(np.clip(float(bg.get("skew_deg")), -6.0, 6.0)), 2)
+    elif back_geom_source == "batch_geometry" and isinstance(bg_back_dict, dict) and bool(bg_back_dict.get("deskew_applied")):
+        back_skew = round(float(np.clip(float(bg_back_dict.get("residual_skew_deg") or 0.0), -6.0, 6.0)), 2)
     else:
         back_skew = estimate_card_skew_deg(back_img, back_box)
 
@@ -7311,6 +9375,8 @@ def estimate_card_pregrade(
         side="back",
         learned_prior=back_prior,
     )
+    f_cent["geometry_source"] = front_geom_source
+    b_cent["geometry_source"] = back_geom_source
 
     used_fallback = False
     fallback_subs: dict = {}
@@ -7406,6 +9472,7 @@ def estimate_card_pregrade(
         "_used_fallback_heuristics": used_fallback,
         "_fallback_subgrades": fallback_subs,
         "overrides": ov,
+        "batch_geometry": batch_geometry if isinstance(batch_geometry, dict) else None,
     }
 
     csv_grade, diag = recompute_grades_from_diagnostics(diag, overrides=ov)
@@ -7591,6 +9658,16 @@ def inspect_card_grading_diagnostics(
     if not reset_overrides and isinstance(existing_diag, dict) and isinstance(existing_diag.get("overrides"), dict):
         carried_overrides.update(existing_diag["overrides"])
 
+    carried_batch_geom: Optional[dict] = None
+    if not force_recompute:
+        if isinstance(existing_diag, dict) and isinstance(existing_diag.get("batch_geometry"), dict):
+            carried_batch_geom = existing_diag["batch_geometry"]
+        elif resolved["target_type"] == "batch" and resolved["batch_name"]:
+            carried_batch_geom = _load_batch_geometry_for_sku(
+                BATCHES_DIR / resolved["batch_name"],
+                resolved["sku"],
+            )
+
     with Image.open(f_p) as fim:
         f_img = fim.convert("RGB")
     with Image.open(b_p) as bim:
@@ -7618,6 +9695,7 @@ def inspect_card_grading_diagnostics(
             "set_name": str(row_d.get("Set") or ""),
             "subset": str(row_d.get("Subset") or row_d.get("Subset_Parallel") or ""),
         },
+        batch_geometry=carried_batch_geom,
     )
 
     if reset_overrides:
@@ -8285,6 +10363,7 @@ def update_card_grading_geometry(
         back_file=b_p.name,
         source_images_meta=diag.get("source_images"),
         card_meta=card_meta,
+        batch_geometry=diag.get("batch_geometry") if isinstance(diag.get("batch_geometry"), dict) else None,
     )
 
     df = _apply_csv_grade_and_cache_roi(df, r_idx, csv_grade, is_inventory=is_inv)
@@ -8452,6 +10531,32 @@ def process_single_batch(
     progress_callback: Optional[Callable[[int, int, dict], None]] = None,
     log_cb: Optional[Callable[[str], None]] = None,
 ) -> tuple[Path, pd.DataFrame]:
+    try:
+        from Core.batch_processor import process_scan_batch as _process_scan_batch
+    except Exception:
+        _process_scan_batch = None
+    if _process_scan_batch is not None:
+        return _process_scan_batch(
+            batch_name=batch_name,
+            source_folder=source_folder,
+            pdf_files=pdf_files,
+            root_df=root_df,
+            parallels_map=parallels_map,
+            ordinary_roots=ordinary_roots,
+            print_run_map=print_run_map,
+            template_catalog=template_catalog,
+            reviewed_by_card=reviewed_by_card,
+            reviewed_parallels=reviewed_parallels,
+            parallel_heavy_mode=parallel_heavy_mode,
+            default_raw_price=default_raw_price,
+            locked_set=locked_set,
+            locked_subset=locked_subset,
+            auto_split_flatbed=auto_split_flatbed,
+            flatbed_flip_mode=flatbed_flip_mode,
+            progress_callback=progress_callback,
+            log_cb=log_cb,
+        )
+
     ensure_directories()
     if auto_split_flatbed:
         pdf_files, split_created = expand_flatbed_pdfs_in_batch_folder(
@@ -9077,11 +11182,11 @@ def reidentify_batch_cards(
 
             # Save corrected rotations & regenerate 8-corner sheet + regrade whenever orientation changed
             if front_rot_ang != 0:
-                f_img.save(f_path, format="JPEG", quality=94)
+                _save_card_image_preserving_format(f_img, f_path, jpeg_quality=94)
             if back_rot_ang != 0:
-                b_oriented.save(b_path, format="JPEG", quality=94)
+                _save_card_image_preserving_format(b_oriented, b_path, jpeg_quality=94)
             if front_rot_ang != 0 or back_rot_ang != 0:
-                c_fname_r = str(row.get("Corners_File", "")).strip() or (f_path.name[:-6] + "_C.jpg")
+                c_fname_r = str(row.get("Corners_File", "")).strip() or _derive_corners_filename(f_path.name)
                 c_im_r = build_corners_inspection_sheet(f_img, b_oriented, front_box=f_box, back_box=b_box)
                 c_im_r.save(batch_dir / c_fname_r, format="JPEG", quality=92)
                 ov_r, diag_r = _load_card_sidecar_overrides("batch", str(row.get("SKU") or "").strip(), batch_name=batch_dir.name)
@@ -9151,21 +11256,38 @@ def regrade_batch_cards(
     for pos_i, (idx, row) in enumerate(df.iterrows(), 1):
         f_p = batch_dir / str(row.get("Front_File", "")).strip()
         b_p = batch_dir / str(row.get("Back_File", "")).strip()
-        c_p = batch_dir / str(row.get("Corners_File", "")).strip()
+        c_fname = str(row.get("Corners_File", "")).strip() or (_derive_corners_filename(f_p.name) if f_p.name else "")
+        c_p = (batch_dir / c_fname) if c_fname else None
         if f_p.exists():
             try:
                 f_im = Image.open(f_p).convert("RGB")
                 b_im = Image.open(b_p).convert("RGB") if b_p.exists() else f_im
-                f_box = detect_physical_card_box(f_im)
-                b_box = detect_physical_card_box(b_im)
-                ov_b, diag_b = _load_card_sidecar_overrides("batch", str(row.get("SKU") or "").strip(), batch_name=batch_dir.name)
+                sku_row = str(row.get("SKU") or "").strip()
+                bg_row = _load_batch_geometry_for_sku(batch_dir, sku_row)
+                f_box = None
+                b_box = None
+                if isinstance(bg_row, dict):
+                    fb_raw = (bg_row.get("front") or {}).get("outer_card_box_px")
+                    bb_raw = (bg_row.get("back") or {}).get("outer_card_box_px")
+                    fsz = (bg_row.get("front") or {}).get("image_size")
+                    bsz = (bg_row.get("back") or {}).get("image_size")
+                    if isinstance(fb_raw, (list, tuple)) and len(fb_raw) == 4 and (not fsz or (abs(int(fsz[0]) - f_im.width) <= 2 and abs(int(fsz[1]) - f_im.height) <= 2)):
+                        f_box = tuple(int(v) for v in fb_raw)
+                    if isinstance(bb_raw, (list, tuple)) and len(bb_raw) == 4 and (not bsz or (abs(int(bsz[0]) - b_im.width) <= 2 and abs(int(bsz[1]) - b_im.height) <= 2)):
+                        b_box = tuple(int(v) for v in bb_raw)
+                if f_box is None:
+                    f_box = detect_physical_card_box(f_im)
+                if b_box is None:
+                    b_box = detect_physical_card_box(b_im)
+                ov_b, diag_b = _load_card_sidecar_overrides("batch", sku_row, batch_name=batch_dir.name)
                 g_res = estimate_card_pregrade(
                     f_im, b_im, front_box=f_box, back_box=b_box,
                     overrides=ov_b, diagnostics_path=diag_b,
+                    batch_geometry=bg_row,
                 )
                 for k, v in g_res.items():
                     df.at[idx, k] = v
-                if regenerate_corner_sheets and c_p.name:
+                if regenerate_corner_sheets and c_p is not None and c_p.name:
                     c_im = build_corners_inspection_sheet(f_im, b_im, front_box=f_box, back_box=b_box)
                     c_im.save(c_p, format="JPEG", quality=92)
                 regraded_count += 1
@@ -9271,17 +11393,7 @@ def rotate_card_image_file(img_path: Path | str, degrees: int | float | str = 90
         out_w, out_h = rot_im.size
 
     if norm_deg != 0:
-        tmp_p = p_obj.with_name(f".{p_obj.name}.rot.{os.getpid()}.tmp")
-        try:
-            rot_im.save(tmp_p, format="JPEG", quality=94)
-            os.replace(tmp_p, p_obj)
-        except Exception:
-            if tmp_p.exists():
-                try:
-                    tmp_p.unlink()
-                except Exception:
-                    pass
-            raise
+        _save_card_image_preserving_format(rot_im, p_obj, jpeg_quality=94)
     invalidate_image_caches(p_obj)
     return {
         "success": True,
@@ -9423,9 +11535,9 @@ def reprocess_single_batch_card(
 
     # Persist corrected upright Front & Back images whenever rotation was needed
     if front_rot_ang != 0:
-        f_img.save(f_path, format="JPEG", quality=94)
+        _save_card_image_preserving_format(f_img, f_path, jpeg_quality=94)
     if back_rot_ang != 0:
-        b_oriented.save(b_path, format="JPEG", quality=94)
+        _save_card_image_preserving_format(b_oriented, b_path, jpeg_quality=94)
 
     chk_pr_single = (
         print_run_map.get((new_set, chosen_sub, norm(new_cnum)))
@@ -9450,7 +11562,7 @@ def reprocess_single_batch_card(
     df.at[r_idx, "Needs_Review"] = "True" if id_res["Needs_Review"] else "False"
 
     if regrade_too or front_rot_ang != 0 or back_rot_ang != 0:
-        c_fname_s = str(row.get("Corners_File", "")).strip() or (f_path.name[:-6] + "_C.jpg")
+        c_fname_s = str(row.get("Corners_File", "")).strip() or _derive_corners_filename(f_path.name)
         try:
             c_im_s = build_corners_inspection_sheet(f_img, b_oriented, front_box=f_box, back_box=b_box)
             c_im_s.save(batch_dir / c_fname_s, format="JPEG", quality=92)
@@ -9551,18 +11663,23 @@ def _locate_inventory_card_images(row: dict, sku_str: str) -> tuple[Optional[Pat
         c_p = None
 
     # Fallback lookup by exact 7-digit SKU suffix anywhere under _My_Collection
-    # Matches both unified `_[{sku}]_{F|B|C}.jpg` and legacy `_{sku}_{F|B|C}.jpg` without glob bracket wildcards
+    # Matches both unified `_[{sku}]_{F|B|C}.{jpg|jpeg|png}` and legacy `_{sku}_{F|B|C}.{jpg|jpeg|png}`
     if (f_p is None or b_p is None) and sku_str and REVIEWED_CARDS_DIR.exists():
         sku_up = sku_str.upper()
-        for cand in REVIEWED_CARDS_DIR.rglob("*.jpg"):
+        f_suffixes = tuple(f"{tag}_F.{ext}" for tag in (f"_[{sku_up}]", f"_{sku_up}") for ext in ("PNG", "JPG", "JPEG"))
+        b_suffixes = tuple(f"{tag}_B.{ext}" for tag in (f"_[{sku_up}]", f"_{sku_up}") for ext in ("PNG", "JPG", "JPEG"))
+        c_suffixes = tuple(f"{tag}_C.{ext}" for tag in (f"_[{sku_up}]", f"_{sku_up}") for ext in ("JPG", "JPEG", "PNG"))
+        for cand in REVIEWED_CARDS_DIR.rglob("*"):
+            if not cand.is_file() or cand.suffix.lower() not in (".jpg", ".jpeg", ".png"):
+                continue
             n_up = cand.name.upper()
             if f"_[{sku_up}]_" not in n_up and f"_{sku_up}_" not in n_up:
                 continue
-            if f_p is None and (n_up.endswith(f"_[{sku_up}]_F.JPG") or n_up.endswith(f"_{sku_up}_F.JPG")):
+            if f_p is None and n_up.endswith(f_suffixes):
                 f_p = cand
-            elif b_p is None and (n_up.endswith(f"_[{sku_up}]_B.JPG") or n_up.endswith(f"_{sku_up}_B.JPG")):
+            elif b_p is None and n_up.endswith(b_suffixes):
                 b_p = cand
-            elif c_p is None and (n_up.endswith(f"_[{sku_up}]_C.JPG") or n_up.endswith(f"_{sku_up}_C.JPG")):
+            elif c_p is None and n_up.endswith(c_suffixes):
                 c_p = cand
             if f_p is not None and b_p is not None and c_p is not None:
                 break
@@ -9705,12 +11822,12 @@ def reprocess_inventory_skus(
             if front_rot_ang != 0:
                 f_img = f_img_oriented
                 try:
-                    f_img.save(f_p, format="JPEG", quality=94)
+                    _save_card_image_preserving_format(f_img, f_p, jpeg_quality=94)
                 except Exception:
                     pass
             if back_rot_ang != 0 and b_p is not None and b_p.exists():
                 try:
-                    b_oriented.save(b_p, format="JPEG", quality=94)
+                    _save_card_image_preserving_format(b_oriented, b_p, jpeg_quality=94)
                 except Exception:
                     pass
             if log_cb and (front_rot_ang != 0 or back_rot_ang != 0):
@@ -9793,7 +11910,7 @@ def reprocess_inventory_skus(
                     f_img = f_img_2
                     front_rot_ang = (front_rot_ang + front_rot_2) % 360
                     try:
-                        f_img.save(f_p, format="JPEG", quality=94)
+                        _save_card_image_preserving_format(f_img, f_p, jpeg_quality=94)
                     except Exception:
                         pass
                     f_box = detect_physical_card_box(f_img)
@@ -9815,8 +11932,8 @@ def reprocess_inventory_skus(
                     if gk in inv_df.columns:
                         inv_df.at[r_idx, gk] = gv
                 target_c_p = c_p
-                if target_c_p is None and f_p.name.upper().endswith("_F.JPG"):
-                    target_c_p = f_p.with_name(f_p.name[:-6] + "_C.jpg")
+                if target_c_p is None and f_p.name.upper().endswith(("_F.JPG", "_F.JPEG", "_F.PNG")):
+                    target_c_p = f_p.with_name(_derive_corners_filename(f_p.name))
                 if target_c_p is not None and target_c_p.parent.exists():
                     try:
                         c_im = build_corners_inspection_sheet(f_img, b_oriented, front_box=f_box, back_box=b_box)
@@ -10051,16 +12168,16 @@ def fix_card_rotations_and_regrade(
             return {"dry_run": True}
 
         if front_rot_ang != 0:
-            f_oriented.save(f_p, format="JPEG", quality=94)
+            _save_card_image_preserving_format(f_oriented, f_p, jpeg_quality=94)
         if back_rot_ang != 0 and has_back_file:
-            b_oriented.save(b_p, format="JPEG", quality=94)
+            _save_card_image_preserving_format(b_oriented, b_p, jpeg_quality=94)
 
         f_box = detect_physical_card_box(f_oriented)
         b_box = detect_physical_card_box(b_oriented)
 
         target_c_p = c_p
-        if target_c_p is None and f_p.name.upper().endswith("_F.JPG"):
-            target_c_p = f_p.with_name(f_p.name[:-6] + "_C.jpg")
+        if target_c_p is None and f_p.name.upper().endswith(("_F.JPG", "_F.JPEG", "_F.PNG")):
+            target_c_p = f_p.with_name(_derive_corners_filename(f_p.name))
         if target_c_p is not None and target_c_p.parent.exists():
             try:
                 c_im = build_corners_inspection_sheet(f_oriented, b_oriented, front_box=f_box, back_box=b_box)
@@ -10376,14 +12493,14 @@ def replace_card_images_from_bytes(
                 exclude_paths=excl,
             )
 
-    # Persist replacement image(s) in-place
+    # Persist replacement image(s) in-place (preserving lossless PNG when target is .png)
     replaced_sides: list[str] = []
     if new_front_img is not None:
-        new_front_img.save(f_p, format="JPEG", quality=94)
+        _save_card_image_preserving_format(new_front_img, f_p, jpeg_quality=94)
         df.at[r_idx, "Front_File"] = f_p.name
         replaced_sides.append("Front")
     if new_back_img is not None:
-        new_back_img.save(b_p, format="JPEG", quality=94)
+        _save_card_image_preserving_format(new_back_img, b_p, jpeg_quality=94)
         df.at[r_idx, "Back_File"] = b_p.name
         replaced_sides.append("Back")
 
