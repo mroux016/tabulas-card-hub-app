@@ -3976,28 +3976,52 @@ function formatSetDisplayName(name) {
 
 function formatIsoDateDisplay(iso) {
   const s = String(iso || '').trim();
-  const m = s.match(/^(\d{4})-(\d{2})-(\d{2})$/);
-  if (!m) return '';
   const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
-  const yr = parseInt(m[1], 10);
-  const mo = parseInt(m[2], 10);
-  const dy = parseInt(m[3], 10);
-  if (mo < 1 || mo > 12 || dy < 1 || dy > 31) return '';
-  return `${months[mo - 1]} ${dy}, ${yr}`;
+  const mFull = s.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (mFull) {
+    const yr = parseInt(mFull[1], 10);
+    const mo = parseInt(mFull[2], 10);
+    const dy = parseInt(mFull[3], 10);
+    if (mo < 1 || mo > 12 || dy < 1 || dy > 31) return '';
+    return `${months[mo - 1]} ${dy}, ${yr}`;
+  }
+  const mMonth = s.match(/^(\d{4})-(\d{2})$/);
+  if (mMonth) {
+    const yr = parseInt(mMonth[1], 10);
+    const mo = parseInt(mMonth[2], 10);
+    if (mo < 1 || mo > 12) return '';
+    return `${months[mo - 1]} ${yr}`;
+  }
+  const mYear = s.match(/^(\d{4})$/);
+  if (mYear) {
+    return mYear[1];
+  }
+  return '';
+}
+
+function normalizeReleaseDateSortKey(iso) {
+  const s = String(iso || '').trim();
+  if (/^\d{4}-\d{2}-\d{2}$/.test(s)) return s;
+  if (/^\d{4}-\d{2}$/.test(s)) return `${s}-00`;
+  if (/^\d{4}$/.test(s)) return `${s}-00-00`;
+  return '';
 }
 
 function isRowPreRelease(row, todayIso) {
   if (!row) return false;
   if (String(row.Release_Status || '').trim().toLowerCase() === 'pre-release') return true;
-  const rd = String(row.Release_Date || '').trim();
-  return /^\d{4}-\d{2}-\d{2}$/.test(rd) && rd > todayIso;
+  const rd = String(row.Release_Date || row.release_date || '').trim();
+  if (/^\d{4}-\d{2}-\d{2}$/.test(rd)) return rd > todayIso;
+  if (/^\d{4}-\d{2}$/.test(rd)) return rd > String(todayIso || '').slice(0, 7);
+  if (/^\d{4}$/.test(rd)) return rd > String(todayIso || '').slice(0, 4);
+  return false;
 }
 
 function compareReleaseDateDescThenAlpha(a, b, nameGetter, dir = 'desc') {
-  const da = String(a?.Release_Date || '').trim();
-  const db = String(b?.Release_Date || '').trim();
-  const hasA = /^\d{4}-\d{2}-\d{2}$/.test(da);
-  const hasB = /^\d{4}-\d{2}-\d{2}$/.test(db);
+  const da = normalizeReleaseDateSortKey(a?.Release_Date || a?.release_date);
+  const db = normalizeReleaseDateSortKey(b?.Release_Date || b?.release_date);
+  const hasA = Boolean(da);
+  const hasB = Boolean(db);
   if (hasA !== hasB) return hasA ? -1 : 1; // blank/unknown dates always at bottom
   if (hasA && hasB && da !== db) {
     return dir === 'asc' ? da.localeCompare(db) : db.localeCompare(da);
@@ -5673,6 +5697,94 @@ export default function App() {
   const [nameAuditRepairing, setNameAuditRepairing] = useState(false);
   const [nameAuditFilter, setNameAuditFilter] = useState('all');
   const [nameAuditSelectedSkus, setNameAuditSelectedSkus] = useState({});
+  const [releaseDateSyncForce, setReleaseDateSyncForce] = useState(false);
+  const [releaseDateSyncBusy, setReleaseDateSyncBusy] = useState(false);
+  const [releaseDateSyncStatus, setReleaseDateSyncStatus] = useState({
+    status: 'idle',
+    running: false,
+    force_refresh: false,
+    total: 0,
+    processed: 0,
+    updated: 0,
+    skipped: 0,
+    not_found: 0,
+    errors: 0,
+    current_set: '',
+    logs: [],
+  });
+  const releaseDateSyncWasRunningRef = useRef(false);
+
+  const fetchReleaseDateSyncStatus = () => fetch(`${NODE_API_BASE}/maintenance/release-dates/status`)
+    .then((r) => r.json())
+    .then((res) => {
+      if (!res || typeof res !== 'object') return null;
+      const isNowRunning = Boolean(res.running || res.status === 'running');
+      if (releaseDateSyncWasRunningRef.current && !isNowRunning) {
+        refreshAllHubData();
+        pushNotification(
+          res.status === 'stopped' ? 'Release Date Sync Stopped' : 'Release Date Sync Complete',
+          `Updated ${res.updated || 0}, skipped ${res.skipped || 0}, missing ${res.not_found || 0}, errors ${res.errors || 0}.`,
+          'Maintenance',
+          res.errors > 0 ? 'warning' : 'success'
+        );
+      }
+      releaseDateSyncWasRunningRef.current = isNowRunning;
+      setReleaseDateSyncStatus(res);
+      return res;
+    })
+    .catch(() => null);
+
+  const startReleaseDateSync = () => {
+    if (releaseDateSyncBusy || releaseDateSyncStatus.running) return;
+    setReleaseDateSyncBusy(true);
+    fetch(`${NODE_API_BASE}/maintenance/release-dates/start`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ force_refresh: releaseDateSyncForce }),
+    })
+      .then((r) => r.json())
+      .then((res) => {
+        if (res && typeof res === 'object') {
+          releaseDateSyncWasRunningRef.current = Boolean(res.running || res.status === 'running');
+          setReleaseDateSyncStatus(res);
+          pushNotification(
+            'Release Date Sync Started',
+            releaseDateSyncForce ? 'Force-refreshing all sets from TCDB.' : 'Filling missing release dates from TCDB.',
+            'Maintenance',
+            'info'
+          );
+        }
+      })
+      .catch((err) => {
+        pushNotification('Release Date Sync Error', err?.message || 'Failed to start release date sync.', 'Maintenance', 'error');
+      })
+      .finally(() => setReleaseDateSyncBusy(false));
+  };
+
+  const stopReleaseDateSync = () => {
+    setReleaseDateSyncBusy(true);
+    fetch(`${NODE_API_BASE}/maintenance/release-dates/stop`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({}),
+    })
+      .then((r) => r.json())
+      .then((res) => {
+        if (res && typeof res === 'object') {
+          setReleaseDateSyncStatus(res);
+        }
+      })
+      .catch(() => {})
+      .finally(() => setReleaseDateSyncBusy(false));
+  };
+
+  useEffect(() => {
+    if (!showMaintenanceWidget && !releaseDateSyncStatus.running) return undefined;
+    fetchReleaseDateSyncStatus();
+    if (!releaseDateSyncStatus.running) return undefined;
+    const timer = setInterval(fetchReleaseDateSyncStatus, 1200);
+    return () => clearInterval(timer);
+  }, [showMaintenanceWidget, releaseDateSyncStatus.running]);
 
   const runInventoryNameAudit = (silent = false) => {
     setNameAuditLoading(true);
@@ -11747,11 +11859,35 @@ export default function App() {
               return (
                 <div className="flex-1 flex flex-col gap-3 min-h-0">
                   <div className={`${skin.cardBg} border ${skin.border} rounded-2xl p-4 space-y-3 shrink-0`}>
-                    <div className="flex items-center justify-between">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
                       <div>
                         <h2 className="text-sm font-bold text-white">🕷️ Unified TCDB Checklist &amp; Image Builder ({trackedSets.length} Tracked Sets)</h2>
                         <p className="text-xs text-slate-400 mt-0.5">Builds 11-column checklists with TCDB_CIDs and downloads Front &amp; Back template images to {SET_LIBRARY_ROOT}. Check rows below to target specific sets.</p>
                       </div>
+                      {(() => {
+                        const datedCount = enrichedTracked.filter((t) => Boolean(t.Release_Date || t.release_date)).length;
+                        const singleSel = selectedTrackedUrls.length === 1
+                          ? enrichedTracked.find((t) => t.TCDB_URL === selectedTrackedUrls[0])
+                          : null;
+                        if (singleSel) {
+                          const selRel = singleSel.Release_Date_Display || formatIsoDateDisplay(singleSel.Release_Date || singleSel.release_date);
+                          return (
+                            <div className="px-3 py-1.5 rounded-xl bg-slate-950/85 border border-sky-500/40 text-xs flex items-center gap-2">
+                              <span className="text-slate-400 font-semibold truncate max-w-[220px]" title={singleSel._dispName}>{singleSel._dispName}</span>
+                              <span className="text-slate-600">•</span>
+                              <span className="text-sky-300 font-bold">Release Date:</span>
+                              <span className="font-mono text-white">{selRel || '—'}</span>
+                            </div>
+                          );
+                        }
+                        return (
+                          <div className="px-3 py-1.5 rounded-xl bg-slate-950/75 border border-slate-700/80 text-xs flex items-center gap-2 text-slate-300">
+                            <span className="text-sky-300 font-bold">📅 Release Dates:</span>
+                            <span className="font-mono text-white">{datedCount}/{enrichedTracked.length}</span>
+                            <span className="text-slate-400">dated</span>
+                          </div>
+                        );
+                      })()}
                     </div>
                     <div className="flex flex-wrap items-center justify-between gap-3">
                       <div className="flex flex-wrap items-center gap-4">
@@ -12203,6 +12339,13 @@ export default function App() {
                           className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-emerald-300 text-xs font-semibold"
                         >
                           📊 Fast Backfill Img %
+                        </button>
+                        <button
+                          onClick={() => toggleDirSort('Release_Date')}
+                          title="Quickly sort Set Browser by TCDB Release Date (Newest ↔ Oldest)"
+                          className={`px-3 py-1.5 rounded-xl border text-xs font-bold transition ${dirSortBy === 'Release_Date' ? skin.accentActive : 'bg-slate-800 hover:bg-slate-700 border-slate-700 text-slate-200'}`}
+                        >
+                          📅 Release Date{dirSortBy === 'Release_Date' ? (dirSortDir === 'asc' ? ' ▲' : ' ▼') : ''}
                         </button>
                         <button
                           onClick={() => { setShowCrawlWidget(!showCrawlWidget); setShowQuickAddWidget(false); }}
@@ -14939,6 +15082,106 @@ export default function App() {
                                                 })}
                                               </tbody>
                                             </table>
+                                          </div>
+                                        )}
+                                      </div>
+                                    );
+                                  })()}
+                                </div>
+
+                                {/* SYNC SET RELEASE DATES (CHECKLIST BUILDER + SET BROWSER) */}
+                                <div className="mt-2 p-3 bg-slate-900/80 border border-sky-500/30 rounded-xl space-y-2.5">
+                                  <div className="flex flex-wrap items-center justify-between gap-2">
+                                    <div>
+                                      <div className="text-xs font-bold text-sky-300">📅 Sync Set Release Dates</div>
+                                      <div className="text-[10.5px] text-slate-400">
+                                        Fetches, normalizes, and atomically syncs TCDB release dates across both Checklist Builder and Set Browser (deduplicated by SID).
+                                      </div>
+                                    </div>
+                                    <div className="flex flex-wrap items-center gap-2">
+                                      <div className="inline-flex rounded-xl bg-slate-950 border border-slate-700 p-0.5 text-[11px]">
+                                        <button
+                                          type="button"
+                                          disabled={releaseDateSyncStatus.running}
+                                          onClick={() => setReleaseDateSyncForce(false)}
+                                          className={`px-2.5 py-1 rounded-lg font-bold transition ${!releaseDateSyncForce ? 'bg-sky-700 text-white' : 'text-slate-400 hover:text-slate-200'}`}
+                                        >
+                                          Fill Missing Only
+                                        </button>
+                                        <button
+                                          type="button"
+                                          disabled={releaseDateSyncStatus.running}
+                                          onClick={() => setReleaseDateSyncForce(true)}
+                                          className={`px-2.5 py-1 rounded-lg font-bold transition ${releaseDateSyncForce ? 'bg-amber-600 text-white' : 'text-slate-400 hover:text-slate-200'}`}
+                                        >
+                                          Force Refresh All
+                                        </button>
+                                      </div>
+                                      <button
+                                        type="button"
+                                        disabled={releaseDateSyncBusy || releaseDateSyncStatus.running}
+                                        onClick={startReleaseDateSync}
+                                        className="px-3 py-1.5 rounded-xl bg-emerald-700 hover:bg-emerald-600 disabled:opacity-45 text-white font-bold text-xs shadow"
+                                      >
+                                        {releaseDateSyncStatus.running ? '⏳ Syncing...' : '▶ Run'}
+                                      </button>
+                                      <button
+                                        type="button"
+                                        disabled={releaseDateSyncBusy || !releaseDateSyncStatus.running}
+                                        onClick={stopReleaseDateSync}
+                                        className="px-3 py-1.5 rounded-xl bg-rose-700 hover:bg-rose-600 disabled:opacity-40 text-white font-bold text-xs shadow"
+                                      >
+                                        ⏹ Stop
+                                      </button>
+                                    </div>
+                                  </div>
+
+                                  {(() => {
+                                    const st = releaseDateSyncStatus || {};
+                                    const tot = Number(st.total || 0);
+                                    const proc = Number(st.processed || 0);
+                                    const pct = tot > 0 ? Math.min(100, Math.round((proc / tot) * 100)) : 0;
+                                    const logsArr = Array.isArray(st.logs) ? st.logs : [];
+                                    const showDetails = st.status && st.status !== 'idle';
+                                    if (!showDetails && logsArr.length === 0) return null;
+                                    return (
+                                      <div className="space-y-2">
+                                        <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                                          <div className="flex flex-wrap items-center gap-2">
+                                            <span className={`px-2 py-0.5 rounded-full font-bold border text-[10px] uppercase ${
+                                              st.status === 'running'
+                                                ? 'bg-sky-950/90 border-sky-500/60 text-sky-200'
+                                                : st.status === 'completed'
+                                                  ? 'bg-emerald-950/90 border-emerald-500/60 text-emerald-200'
+                                                  : st.status === 'stopped'
+                                                    ? 'bg-amber-950/90 border-amber-500/60 text-amber-200'
+                                                    : 'bg-rose-950/90 border-rose-500/60 text-rose-200'
+                                            }`}>
+                                              {st.status || 'idle'}
+                                            </span>
+                                            <span className="font-mono text-slate-300">{proc}/{tot} ({pct}%)</span>
+                                            {st.current_set && (
+                                              <span className="text-sky-300 truncate max-w-[300px]" title={st.current_set}>• {st.current_set}</span>
+                                            )}
+                                          </div>
+                                          <div className="flex flex-wrap items-center gap-2 font-mono text-[10.5px]">
+                                            <span className="text-emerald-300">Updated: {st.updated || 0}</span>
+                                            <span className="text-slate-400">Skipped: {st.skipped || 0}</span>
+                                            <span className="text-amber-300">Missing: {st.not_found || 0}</span>
+                                            <span className="text-rose-300">Errors: {st.errors || 0}</span>
+                                          </div>
+                                        </div>
+                                        <div className="w-full h-2 rounded-full bg-slate-950 border border-slate-800 overflow-hidden">
+                                          <div
+                                            className={`h-full transition-all duration-300 ${st.status === 'stopped' ? 'bg-amber-500' : (st.status === 'error' ? 'bg-rose-500' : 'bg-sky-500')}`}
+                                            style={{ width: `${pct}%` }}
+                                          />
+                                        </div>
+                                        {logsArr.length > 0 && (
+                                          <div className="max-h-32 overflow-y-auto rounded-lg bg-slate-950/90 border border-slate-800 p-2 font-mono text-[10.5px] text-slate-300 space-y-0.5">
+                                            {logsArr.slice(-15).map((ln, idx) => (
+                                              <div key={idx} className="truncate" title={ln}>{ln}</div>
+                                            ))}
                                           </div>
                                         )}
                                       </div>

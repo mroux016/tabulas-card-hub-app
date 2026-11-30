@@ -302,6 +302,7 @@ if IS_REORGANIZED_V24:
     SPLITTER_LEARNING_PROFILE_FILE = CACHE_INVENTORY_DIR / "splitter_learning_profile.json"
     SPLITTER_STAGING_DIR = CACHE_INVENTORY_DIR / "Splitter_Review"
     SUBSET_STABILITY_CACHE_FILE = CACHE_CHECKLISTS_DIR / "subset_stability.json"
+    SET_RELEASE_DATES_FILE = CACHE_CHECKLISTS_DIR / "set_release_dates.json"
 
     GRADING_TIERS_CACHE_FILE = CACHE_SALES_MARKET_DIR / "grading_tiers_cache.json"
     MARKET_ALERTS_FILE = CACHE_SALES_MARKET_DIR / "market_alerts.json"
@@ -330,6 +331,7 @@ else:
     SPLITTER_LEARNING_PROFILE_FILE = LOGS_DIR / "splitter_learning_profile.json"
     SPLITTER_STAGING_DIR = LOGS_DIR / "Splitter_Review"
     SUBSET_STABILITY_CACHE_FILE = SET_LIBRARY_CACHE_DIR / "subset_stability.json"
+    SET_RELEASE_DATES_FILE = SET_LIBRARY_CACHE_DIR / "set_release_dates.json"
 
 
 def get_daily_log_dir(date_obj: Optional[datetime] = None) -> Path:

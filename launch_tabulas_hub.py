@@ -627,6 +627,7 @@ def _get_cached_directory_records() -> list[dict]:
     """mtime-validated in-memory cache for TCDB_Set_Directory.csv."""
     try:
         from Core.config import normalize_brand_name
+        from Core.release_date_sync import load_release_dates_store, lookup_cached_release_date
         from Core.scraper_engine import (
             format_release_date_display,
             is_pre_release_set,
@@ -635,14 +636,30 @@ def _get_cached_directory_records() -> list[dict]:
         )
 
         def _enrich_dir_rows(raw_rows: list[dict]) -> list[dict]:
+            rel_store = load_release_dates_store()
             enriched = []
             for row in raw_rows:
                 r = dict(row)
                 rel_iso = normalize_release_date(str(r.get("Release_Date") or ""))
                 rel_unrel = str(r.get("Release_Status") or "").strip().lower() == "pre-release"
+                if not rel_iso:
+                    cached_rel = lookup_cached_release_date(
+                        sid=str(r.get("SID") or ""),
+                        set_name=str(r.get("Set_Name") or ""),
+                        tcdb_url=str(r.get("TCDB_URL") or ""),
+                        store=rel_store,
+                    )
+                    if cached_rel.get("release_date"):
+                        rel_iso = cached_rel["release_date"]
+                    if not rel_unrel and str(cached_rel.get("release_status") or "").lower() == "pre-release":
+                        rel_unrel = True
+                rel_disp = format_release_date_display(rel_iso)
+                rel_status = "Pre-Release" if is_pre_release_set(rel_iso, is_unreleased_flag=rel_unrel) else ""
                 r["Release_Date"] = rel_iso
-                r["Release_Date_Display"] = format_release_date_display(rel_iso)
-                r["Release_Status"] = "Pre-Release" if is_pre_release_set(rel_iso, is_unreleased_flag=rel_unrel) else ""
+                r["Release_Date_Display"] = rel_disp
+                r["Release_Status"] = rel_status
+                r["release_date"] = rel_iso
+                r["release_date_display"] = rel_disp
                 r["Manufacturer"] = normalize_brand_name(
                     str(r.get("Set_Name") or ""),
                     url=str(r.get("TCDB_URL") or ""),
@@ -1390,6 +1407,7 @@ def _repair_inventory_names_from_checklist(
 
 def _load_tracked_sets_list() -> list[dict]:
     from Core.config import DEAD_BACKS_CACHE_PATH, DEAD_FRONTS_CACHE_PATH, format_display_set_name, normalize_brand_name
+    from Core.release_date_sync import load_release_dates_store, lookup_cached_release_date
     from Core.scraper_engine import (
         _stat_mtime_size,
         format_release_date_display,
@@ -1401,6 +1419,7 @@ def _load_tracked_sets_list() -> list[dict]:
     )
 
     meta = load_tracked_sets_meta(prioritize=True)
+    rel_store = load_release_dates_store()
     db_mt, _ = _stat_mtime_size(DEAD_BACKS_CACHE_PATH)
     df_mt, _ = _stat_mtime_size(DEAD_FRONTS_CACHE_PATH)
 
@@ -1411,6 +1430,17 @@ def _load_tracked_sets_list() -> list[dict]:
         chk_title = str(m.get("checklist_set_name") or disp_name).strip()
         rel_iso = normalize_release_date(str(m.get("release_date") or ""))
         rel_unrel = str(m.get("release_status") or "").strip().lower() == "pre-release"
+        if not rel_iso:
+            cached_rel = lookup_cached_release_date(
+                set_name=chk_title or disp_name,
+                tcdb_url=u,
+                store=rel_store,
+            )
+            if cached_rel.get("release_date"):
+                rel_iso = cached_rel["release_date"]
+            if not rel_unrel and str(cached_rel.get("release_status") or "").lower() == "pre-release":
+                rel_unrel = True
+        rel_disp = format_release_date_display(rel_iso)
         rel_status = "Pre-Release" if is_pre_release_set(rel_iso, is_unreleased_flag=rel_unrel) else ""
         try:
             q_metrics = get_tracked_set_queue_metrics(
@@ -1433,8 +1463,10 @@ def _load_tracked_sets_list() -> list[dict]:
             "Last_Scraped": m.get("last_scraped", "") or "NEVER",
             "Last_Upgraded": m.get("last_upgraded", "") or "NEVER",
             "Release_Date": rel_iso,
-            "Release_Date_Display": format_release_date_display(rel_iso),
+            "Release_Date_Display": rel_disp,
             "Release_Status": rel_status,
+            "release_date": rel_iso,
+            "release_date_display": rel_disp,
             "Subset_Updates_Needed": q_metrics["subset_updates_needed"],
             "Missing_Fronts": q_metrics["missing_fronts"],
             "Missing_Backs": q_metrics["missing_backs"],
@@ -2108,12 +2140,25 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
             offset = (page_num - 1) * limit_val
             rows = work_df.iloc[offset : offset + limit_val].to_dict(orient="records") if total_matching > 0 else []
 
+            from Core.release_date_sync import load_release_dates_store, lookup_cached_release_date
+            rel_store = load_release_dates_store()
+            set_rel_map = {}
+            for s_name in known_sets:
+                rel_info = lookup_cached_release_date(set_name=str(s_name), store=rel_store)
+                if rel_info.get("release_date"):
+                    set_rel_map[str(s_name)] = rel_info["release_date"]
+            selected_set_rel = ""
+            if set_filter:
+                selected_set_rel = set_rel_map.get(set_filter) or lookup_cached_release_date(set_name=set_filter, store=rel_store).get("release_date", "")
+
             self._send_json({
                 "masterPath": str(chk_path),
                 "setFiles": set_files,
                 "knownSets": known_sets,
                 "knownYears": known_years,
                 "knownSubsets": known_subsets,
+                "setReleaseDates": set_rel_map,
+                "release_date": selected_set_rel,
                 "totalRecords": total_records,
                 "totalMatchingCount": total_matching,
                 "page": page_num,
@@ -2369,6 +2414,11 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
 
         if route == "/api/maintenance/audit-inventory-names":
             self._send_json(_audit_inventory_names_against_checklist())
+            return
+
+        if route == "/api/maintenance/release-dates/status":
+            from Core.release_date_sync import get_release_date_sync_status
+            self._send_json(get_release_date_sync_status())
             return
 
         if route == "/api/config/tracked-sets":
@@ -3977,6 +4027,27 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
             from Core.maintenance_scheduler import update_maintenance_schedule
             saved_ms = update_maintenance_schedule(payload)
             self._send_json({"success": True, "schedule": saved_ms})
+            return
+
+        if route == "/api/maintenance/release-dates/start":
+            from Core.release_date_sync import start_release_date_sync_job
+            force_refresh = bool((payload or {}).get("force_refresh", False)) if isinstance(payload, dict) else False
+
+            def _invalidate_dir_cache(_st=None):
+                with _MEM_CACHE_LOCK:
+                    _DIR_MEM_CACHE["mtime"] = -1.0
+
+            st = start_release_date_sync_job(
+                force_refresh=force_refresh,
+                on_complete=_invalidate_dir_cache,
+            )
+            self._send_json({"success": True, **st})
+            return
+
+        if route == "/api/maintenance/release-dates/stop":
+            from Core.release_date_sync import stop_release_date_sync_job
+            st = stop_release_date_sync_job()
+            self._send_json({"success": True, **st})
             return
 
         if route == "/api/maintenance/repair-inventory-names" and isinstance(payload, dict):
