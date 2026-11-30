@@ -4,6 +4,7 @@ from __future__ import annotations
 # Core/release_date_sync.py - UNIFIED TCDB SET RELEASE DATE SYNC ENGINE
 # ==============================================================================
 import json
+import re
 import threading
 import time
 from datetime import datetime
@@ -19,6 +20,39 @@ __version__ = _cfg.APP_RELEASE_VERSION
 
 _MAX_LOG_LINES = 80
 _STORE_LOCK = threading.RLock()
+VALID_SYNC_SCOPES = ("tracked", "modern_directory", "all")
+DEFAULT_MIN_YEAR = 2024
+
+
+def normalize_sync_scope(scope: Any, default: str = "tracked") -> str:
+    val = str(scope or "").strip().lower()
+    if val in VALID_SYNC_SCOPES:
+        return val
+    return default if default in VALID_SYNC_SCOPES else "tracked"
+
+
+def normalize_min_year(min_year: Any, default: int = DEFAULT_MIN_YEAR) -> int:
+    try:
+        yr = int(str(min_year).strip())
+        if 1800 <= yr <= 2100:
+            return yr
+    except Exception:
+        pass
+    return int(default)
+
+
+def _extract_set_year(year_raw: str = "", set_name: str = "", folder_name: str = "") -> int:
+    for raw in (year_raw, set_name, folder_name):
+        s = str(raw or "").strip()
+        if not s:
+            continue
+        m = re.search(r"(?:^|[^0-9])((?:18|19|20)\d{2})(?:[^0-9]|$)", s)
+        if m:
+            try:
+                return int(m.group(1))
+            except Exception:
+                continue
+    return 0
 
 
 def _now_iso() -> str:
@@ -135,16 +169,22 @@ def collect_all_sets_for_release_date_sync(
     directory_path: Optional[Path] = None,
     cart_path: Optional[Path] = None,
     store_path: Optional[Path] = None,
+    *,
+    scope: str = "all",
+    min_year: int = DEFAULT_MIN_YEAR,
 ) -> list[dict[str, Any]]:
     """
-    Collects the deduplicated union of all sets across:
-      1. Checklist Builder (`tracked_sets.json`)
-      2. Set Browser (`TCDB_Set_Directory.csv`)
-      3. Staged Set Cart (`tcdb_set_cart.json`, if present)
+    Collects the deduplicated union of sets for release-date sync according to `scope`:
+      - `"tracked"`: Checklist Builder (`tracked_sets.json`) + Set Cart (`tcdb_set_cart.json`) only.
+      - `"modern_directory"`: Tracked Sets + Set Cart + `TCDB_Set_Directory.csv` sets with `year >= min_year`.
+      - `"all"`: Full deduplicated union across Tracked Sets, Set Cart, and all `TCDB_Set_Directory.csv` sets.
 
     Deduplicates primarily by TCDB `sid` (falling back to canonical set key when no SID exists)
-    so each set is fetched at most once.
+    so each set is fetched at most once. Always prioritizes Tracked Sets and Set Cart first,
+    then sorts newest year first (descending year, then alphabetical).
     """
+    scope_clean = normalize_sync_scope(scope, default="all")
+    min_year_clean = normalize_min_year(min_year)
     store = load_release_dates_store(store_path=store_path)
     by_dedup: dict[str, dict[str, Any]] = {}
 
@@ -155,6 +195,7 @@ def collect_all_sets_for_release_date_sync(
         tcdb_url: str,
         set_name: str,
         folder_name: str = "",
+        year_raw: str = "",
         release_date: str = "",
         release_status: str = "",
     ) -> None:
@@ -169,6 +210,8 @@ def collect_all_sets_for_release_date_sync(
             dedup_key = f"key:{ck}"
         else:
             return
+
+        yr_val = _extract_set_year(year_raw=year_raw, set_name=disp_name, folder_name=folder_name)
 
         rel_norm = _se.normalize_release_date(release_date)
         rel_stat = str(release_status or "").strip()
@@ -188,6 +231,7 @@ def collect_all_sets_for_release_date_sync(
                 "sid": sid_clean,
                 "set_name": disp_name,
                 "folder_name": str(folder_name or "").strip(),
+                "year": yr_val,
                 "canonical_key": ck,
                 "tcdb_url": canonical_url,
                 "existing_release_date": rel_norm,
@@ -203,6 +247,8 @@ def collect_all_sets_for_release_date_sync(
                 existing["tcdb_url"] = canonical_url
             if not existing["folder_name"] and folder_name:
                 existing["folder_name"] = str(folder_name).strip()
+            if not existing.get("year") and yr_val:
+                existing["year"] = yr_val
             if not existing["existing_release_date"] and rel_norm:
                 existing["existing_release_date"] = rel_norm
             if not existing["existing_release_status"] and rel_stat:
@@ -224,6 +270,7 @@ def collect_all_sets_for_release_date_sync(
                             tcdb_url=str(u),
                             set_name=title or fn,
                             folder_name=fn,
+                            year_raw=str(m.get("year") or ""),
                             release_date=str(m.get("release_date") or ""),
                             release_status=str(m.get("release_status") or ""),
                         )
@@ -238,25 +285,7 @@ def collect_all_sets_for_release_date_sync(
         except Exception:
             pass
 
-    # 2. Set Browser (TCDB_Set_Directory.csv)
-    dir_p = _get_directory_path(directory_path)
-    if dir_p.exists():
-        try:
-            df_dir = pd.read_csv(dir_p, dtype=str, keep_default_na=False)
-            for _, row in df_dir.iterrows():
-                _register(
-                    source="set_browser",
-                    sid=str(row.get("SID") or "").strip(),
-                    tcdb_url=str(row.get("TCDB_URL") or "").strip(),
-                    set_name=str(row.get("Set_Name") or row.get("Folder_Name") or "").strip(),
-                    folder_name=str(row.get("Folder_Name") or "").strip(),
-                    release_date=str(row.get("Release_Date") or "").strip(),
-                    release_status=str(row.get("Release_Status") or "").strip(),
-                )
-        except Exception:
-            pass
-
-    # 3. Staged Set Cart (optional)
+    # 2. Staged Set Cart (tcdb_set_cart.json, optional)
     crt_p = _get_cart_path(cart_path)
     if crt_p.exists():
         try:
@@ -270,15 +299,57 @@ def collect_all_sets_for_release_date_sync(
                             tcdb_url=str(item.get("TCDB_URL") or "").strip(),
                             set_name=str(item.get("Set_Name") or item.get("Folder_Name") or "").strip(),
                             folder_name=str(item.get("Folder_Name") or "").strip(),
+                            year_raw=str(item.get("Year") or "").strip(),
                             release_date=str(item.get("Release_Date") or "").strip(),
                             release_status=str(item.get("Release_Status") or "").strip(),
                         )
         except Exception:
             pass
 
+    # 3. Set Browser (TCDB_Set_Directory.csv) — included for modern_directory & all scopes
+    if scope_clean in ("modern_directory", "all"):
+        dir_p = _get_directory_path(directory_path)
+        if dir_p.exists():
+            try:
+                df_dir = pd.read_csv(dir_p, dtype=str, keep_default_na=False)
+                for _, row in df_dir.iterrows():
+                    sid_r = str(row.get("SID") or "").strip()
+                    url_r = str(row.get("TCDB_URL") or "").strip()
+                    name_r = str(row.get("Set_Name") or row.get("Folder_Name") or "").strip()
+                    folder_r = str(row.get("Folder_Name") or "").strip()
+                    year_r = str(row.get("Year") or "").strip()
+                    if scope_clean == "modern_directory":
+                        yr_num = _extract_set_year(year_raw=year_r, set_name=name_r, folder_name=folder_r)
+                        sid_check = sid_r or _se.extract_tcdb_sid(url_r)
+                        already_present = (f"sid:{sid_check}" in by_dedup) if sid_check else False
+                        if yr_num < min_year_clean and not already_present:
+                            continue
+                    _register(
+                        source="set_browser",
+                        sid=sid_r,
+                        tcdb_url=url_r,
+                        set_name=name_r,
+                        folder_name=folder_r,
+                        year_raw=year_r,
+                        release_date=str(row.get("Release_Date") or "").strip(),
+                        release_status=str(row.get("Release_Status") or "").strip(),
+                    )
+            except Exception:
+                pass
+
     items = list(by_dedup.values())
-    # Prioritize Checklist Builder sets first, then alphabetical by set_name
-    items.sort(key=lambda x: (0 if "checklist_builder" in x["sources"] else 1, x["set_name"].lower(), x["sid"]))
+
+    def _sort_key(x: dict[str, Any]) -> tuple[int, int, str, str]:
+        sources = x.get("sources") or []
+        if "checklist_builder" in sources:
+            prio = 0
+        elif "set_cart" in sources:
+            prio = 1
+        else:
+            prio = 2
+        return (prio, -int(x.get("year") or 0), str(x.get("set_name") or "").lower(), str(x.get("sid") or ""))
+
+    items.sort(key=_sort_key)
     return items
 
 
@@ -560,6 +631,8 @@ def persist_synced_release_dates(
 def sync_set_release_dates(
     *,
     force_refresh: bool = False,
+    scope: str = "all",
+    min_year: int = DEFAULT_MIN_YEAR,
     should_stop: Optional[Callable[[], bool]] = None,
     on_progress: Optional[Callable[[dict[str, Any]], None]] = None,
     fetcher: Optional[Callable[[str], Any]] = None,
@@ -579,7 +652,14 @@ def sync_set_release_dates(
     Modes:
       - `force_refresh=False` (Fill Missing Only, default): skips sets that already have a valid release date.
       - `force_refresh=True` (Force Refresh All): re-fetches all sets to pick up newly announced/corrected dates.
+
+    Scopes:
+      - `"tracked"`: Tracked Sets + Set Cart only.
+      - `"modern_directory"`: Tracked Sets + Set Cart + Directory sets with `year >= min_year`.
+      - `"all"`: Full deduplicated union across Tracked Sets, Set Cart, and all Directory sets.
     """
+    scope_clean = normalize_sync_scope(scope, default="all")
+    min_year_clean = normalize_min_year(min_year)
     logs: list[str] = []
 
     def _log(msg: str) -> None:
@@ -593,12 +673,16 @@ def sync_set_release_dates(
         directory_path=directory_path,
         cart_path=cart_path,
         store_path=store_path,
+        scope=scope_clean,
+        min_year=min_year_clean,
     )
     store = load_release_dates_store(store_path=store_path)
 
     state: dict[str, Any] = {
         "status": "running",
         "force_refresh": bool(force_refresh),
+        "scope": scope_clean,
+        "min_year": min_year_clean,
         "total": len(sets),
         "processed": 0,
         "updated": 0,
@@ -620,7 +704,12 @@ def sync_set_release_dates(
                 pass
 
     mode_lbl = "Force Refresh All" if force_refresh else "Fill Missing Only"
-    _log(f"Starting Release Date Sync ({mode_lbl}) across {len(sets)} unique set(s).")
+    scope_lbl = (
+        "Tracked & Cart Only"
+        if scope_clean == "tracked"
+        else (f"Modern Directory (Year >= {min_year_clean})" if scope_clean == "modern_directory" else "All Directory Sets")
+    )
+    _log(f"Starting Release Date Sync ({mode_lbl} • {scope_lbl}) across {len(sets)} unique set(s).")
     _emit()
 
     # Polite pacing: default 0.0 when a mock fetcher is supplied, 0.25s for live sessions
@@ -786,6 +875,8 @@ class ReleaseDateSyncManager:
         self._state: dict[str, Any] = {
             "status": "idle",
             "force_refresh": False,
+            "scope": "tracked",
+            "min_year": DEFAULT_MIN_YEAR,
             "total": 0,
             "processed": 0,
             "updated": 0,
@@ -813,9 +904,14 @@ class ReleaseDateSyncManager:
         self,
         *,
         force_refresh: bool = False,
+        scope: str = "tracked",
+        min_year: int = DEFAULT_MIN_YEAR,
         fetcher: Optional[Callable[[str], Any]] = None,
+        on_progress: Optional[Callable[[dict[str, Any]], None]] = None,
         on_complete: Optional[Callable[[dict[str, Any]], None]] = None,
     ) -> dict[str, Any]:
+        scope_clean = normalize_sync_scope(scope, default="tracked")
+        min_year_clean = normalize_min_year(min_year)
         with self._lock:
             if self.is_running():
                 snap = self.get_status()
@@ -826,6 +922,8 @@ class ReleaseDateSyncManager:
             self._state = {
                 "status": "running",
                 "force_refresh": bool(force_refresh),
+                "scope": scope_clean,
+                "min_year": min_year_clean,
                 "total": 0,
                 "processed": 0,
                 "updated": 0,
@@ -835,17 +933,27 @@ class ReleaseDateSyncManager:
                 "current_set": "",
                 "started_at": _now_iso(),
                 "finished_at": "",
-                "logs": [f"[{datetime.now().strftime('%H:%M:%S')}] Queued Release Date Sync..."],
+                "logs": [f"[{datetime.now().strftime('%H:%M:%S')}] Queued Release Date Sync ({scope_clean})..."],
             }
 
             def _on_progress(st: dict[str, Any]) -> None:
                 with self._lock:
                     self._state.update(st)
+                    snap = dict(self._state)
+                    snap["logs"] = list(self._state.get("logs") or [])
+                    snap["running"] = True
+                if on_progress is not None:
+                    try:
+                        on_progress(snap)
+                    except Exception:
+                        pass
 
             def _worker() -> None:
                 try:
                     final = sync_set_release_dates(
                         force_refresh=bool(force_refresh),
+                        scope=scope_clean,
+                        min_year=min_year_clean,
                         should_stop=self._stop_event.is_set,
                         on_progress=_on_progress,
                         fetcher=fetcher,
@@ -890,10 +998,20 @@ _SYNC_MANAGER = ReleaseDateSyncManager()
 
 def start_release_date_sync_job(
     force_refresh: bool = False,
+    scope: str = "tracked",
+    min_year: int = DEFAULT_MIN_YEAR,
     fetcher: Optional[Callable[[str], Any]] = None,
+    on_progress: Optional[Callable[[dict[str, Any]], None]] = None,
     on_complete: Optional[Callable[[dict[str, Any]], None]] = None,
 ) -> dict[str, Any]:
-    return _SYNC_MANAGER.start(force_refresh=force_refresh, fetcher=fetcher, on_complete=on_complete)
+    return _SYNC_MANAGER.start(
+        force_refresh=force_refresh,
+        scope=scope,
+        min_year=min_year,
+        fetcher=fetcher,
+        on_progress=on_progress,
+        on_complete=on_complete,
+    )
 
 
 def get_release_date_sync_status() -> dict[str, Any]:
