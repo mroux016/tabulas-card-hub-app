@@ -714,11 +714,103 @@ function AttributeBadges({ attributesStr, glossary = DEFAULT_GLOSSARY }) {
   );
 }
 
+function parseZeroShotBreakdown(card) {
+  if (!card || typeof card !== 'object') return [];
+  const defs = [
+    { key: 'interior', label: 'Interior', aliases: ['interior', 'interior_sim', 'ZS_Interior', 'zs_interior'], cls: 'bg-sky-950/90 border-sky-600/70 text-sky-200', tip: 'Player photo interior identity similarity' },
+    { key: 'style_delta', label: 'Style Δ', aliases: ['style_delta', 'style_delta_sim', 'ZS_Style_Delta', 'zs_style_delta'], cls: 'bg-violet-950/90 border-violet-600/70 text-violet-200', tip: 'Cross-player border patch style delta similarity' },
+    { key: 'color', label: 'Color', aliases: ['color', 'color_sim', 'ZS_Color', 'zs_color'], cls: 'bg-amber-950/90 border-amber-600/70 text-amber-200', tip: 'CIELAB calibrated border color match' },
+    { key: 'finish', label: 'Finish', aliases: ['finish', 'finish_sim', 'ZS_Finish', 'zs_finish'], cls: 'bg-emerald-950/90 border-emerald-600/70 text-emerald-200', tip: 'Foil / refractor / chrome finish descriptor match' },
+    { key: 'prototype', label: 'Prototype', aliases: ['prototype', 'prototype_sim', 'proto', 'ZS_Prototype', 'zs_prototype'], cls: 'bg-fuchsia-950/90 border-fuchsia-600/70 text-fuchsia-200', tip: 'Local Scanner Prototype Bank match score' },
+  ];
+  const parsedObj = {};
+  const rawJson = card.ZeroShot_Breakdown || card.zero_shot_breakdown || card.Parallel_Breakdown || card.score_breakdown;
+  if (rawJson && typeof rawJson === 'object') {
+    Object.assign(parsedObj, rawJson);
+  } else if (typeof rawJson === 'string' && rawJson.trim().startsWith('{')) {
+    try {
+      const obj = JSON.parse(rawJson);
+      if (obj && typeof obj === 'object') Object.assign(parsedObj, obj);
+    } catch (_e) {}
+  }
+  const combinedText = `${card.OCR_Signals || ''} ${card.Top_3_Template_Candidates || ''} ${card.ZeroShot_Breakdown || ''}`;
+  const chips = [];
+  defs.forEach((d) => {
+    let val = null;
+    for (let i = 0; i < d.aliases.length; i += 1) {
+      const k = d.aliases[i];
+      if (parsedObj[k] !== undefined && parsedObj[k] !== null && parsedObj[k] !== '') {
+        const n = Number(parsedObj[k]);
+        if (Number.isFinite(n)) { val = n; break; }
+      }
+      if (card[k] !== undefined && card[k] !== null && card[k] !== '') {
+        const n = Number(card[k]);
+        if (Number.isFinite(n)) { val = n; break; }
+      }
+    }
+    if (val === null && combinedText) {
+      for (let i = 0; i < d.aliases.length; i += 1) {
+        const rx = new RegExp(`(?:^|[\\s|,(;])${d.aliases[i]}\\s*[:=]\\s*([0-9]+(?:\\.[0-9]+)?)%?`, 'i');
+        const m = combinedText.match(rx);
+        if (m) {
+          const n = Number(m[1]);
+          if (Number.isFinite(n)) { val = n; break; }
+        }
+      }
+    }
+    if (val !== null) {
+      const pct = val <= 1.0 ? Math.round(val * 100) : Math.round(val);
+      chips.push({ ...d, pct, raw: val });
+    }
+  });
+  return chips;
+}
+
+function playCloudflareAlertChime() {
+  try {
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    if (!AudioCtx) return false;
+    const ctx = new AudioCtx();
+    const now = ctx.currentTime;
+    const notes = [
+      { freq: 880, start: 0.0, dur: 0.16, gain: 0.16 },
+      { freq: 1174.66, start: 0.15, dur: 0.18, gain: 0.18 },
+      { freq: 1567.98, start: 0.31, dur: 0.28, gain: 0.16 },
+    ];
+    notes.forEach((n) => {
+      const osc = ctx.createOscillator();
+      const g = ctx.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(n.freq, now + n.start);
+      g.gain.setValueAtTime(0.0001, now + n.start);
+      g.gain.exponentialRampToValueAtTime(n.gain, now + n.start + 0.02);
+      g.gain.exponentialRampToValueAtTime(0.0001, now + n.start + n.dur);
+      osc.connect(g);
+      g.connect(ctx.destination);
+      osc.start(now + n.start);
+      osc.stop(now + n.start + n.dur + 0.02);
+    });
+    setTimeout(() => {
+      try { ctx.close(); } catch (_e) {}
+    }, 900);
+    return true;
+  } catch (_e) {
+    return false;
+  }
+}
+
 function SideBySideCardComparison({
   scanFrontUrl, scanBackUrl, cornersUrl, setName, subsetName, cardNumber,
   initialTmplFrontRel, initialTmplBackRel, heightClass = 'h-48',
 }) {
-  const [tmplRef, setTmplRef] = useState({ front_rel: initialTmplFrontRel || '', back_rel: initialTmplBackRel || '', cid_tag: '' });
+  const [tmplRef, setTmplRef] = useState({
+    front_rel: initialTmplFrontRel || '',
+    back_rel: initialTmplBackRel || '',
+    cid_tag: '',
+    front_data_url: '',
+    is_synthetic_preview: false,
+    synthetic_peer_count: 0,
+  });
 
   useEffect(() => {
     if (!setName) return;
@@ -726,25 +818,45 @@ function SideBySideCardComparison({
     const params = new URLSearchParams({ set: setName, subset: subsetName || 'Base', cardNumber: String(cardNumber || '').replace(/^#/, '') });
     fetch(`${NODE_API_BASE}/templates/lookup?${params.toString()}`)
       .then((r) => r.json())
-      .then((res) => active && res && setTmplRef({ front_rel: res.front_rel || initialTmplFrontRel || '', back_rel: res.back_rel || initialTmplBackRel || '', cid_tag: res.cid_tag || '' }))
+      .then((res) => active && res && setTmplRef({
+        front_rel: res.front_rel || initialTmplFrontRel || '',
+        back_rel: res.back_rel || initialTmplBackRel || '',
+        cid_tag: res.cid_tag || '',
+        front_data_url: res.front_data_url || '',
+        is_synthetic_preview: Boolean(res.is_synthetic_preview),
+        synthetic_peer_count: Number(res.synthetic_peer_count || 0),
+      }))
       .catch(() => {});
     return () => { active = false; };
   }, [setName, subsetName, cardNumber, initialTmplFrontRel, initialTmplBackRel]);
 
-  const tmplFrontUrl = tmplRef.front_rel ? `${API_ORIGIN}/static/templates/${tmplRef.front_rel.split('/').map(encodeURIComponent).join('/')}` : '';
+  const isSynthFront = Boolean(tmplRef.is_synthetic_preview && tmplRef.front_data_url);
+  const tmplFrontUrl = isSynthFront
+    ? tmplRef.front_data_url
+    : (tmplRef.front_rel ? `${API_ORIGIN}/static/templates/${tmplRef.front_rel.split('/').map(encodeURIComponent).join('/')}` : '');
   const tmplBackUrl = tmplRef.back_rel ? `${API_ORIGIN}/static/templates/${tmplRef.back_rel.split('/').map(encodeURIComponent).join('/')}` : '';
   const cols = cornersUrl ? 'grid-cols-2 sm:grid-cols-5' : 'grid-cols-2 sm:grid-cols-4';
   return (
     <div className={`grid ${cols} gap-2`}>
       {[
-        ['Scan Front (_F)', scanFrontUrl, 'border-slate-700 text-slate-300'],
-        [`TCDB Front ${tmplRef.cid_tag ? `(${tmplRef.cid_tag})` : ''}`, tmplFrontUrl, 'border-sky-700/70 text-sky-300'],
-        ['Scan Back (_B)', scanBackUrl, 'border-slate-700 text-slate-300'],
-        [`TCDB Back ${tmplRef.cid_tag ? `(${tmplRef.cid_tag})` : ''}`, tmplBackUrl, 'border-sky-700/70 text-sky-300'],
-        ...(cornersUrl ? [['8-Corner Sheet (_C)', cornersUrl, 'border-amber-700/60 text-amber-300']] : []),
-      ].map(([lbl, u, cls], idx) => (
+        ['Scan Front (_F)', scanFrontUrl, 'border-slate-700 text-slate-300', false],
+        [`TCDB Front ${tmplRef.cid_tag ? `(${tmplRef.cid_tag})` : ''}`, tmplFrontUrl, isSynthFront ? 'border-fuchsia-500/75 text-fuchsia-200' : 'border-sky-700/70 text-sky-300', isSynthFront],
+        ['Scan Back (_B)', scanBackUrl, 'border-slate-700 text-slate-300', false],
+        [`TCDB Back ${tmplRef.cid_tag ? `(${tmplRef.cid_tag})` : ''}`, tmplBackUrl, 'border-sky-700/70 text-sky-300', false],
+        ...(cornersUrl ? [['8-Corner Sheet (_C)', cornersUrl, 'border-amber-700/60 text-amber-300', false]] : []),
+      ].map(([lbl, u, cls, showSynthBadge], idx) => (
         <div key={idx} className={`bg-slate-950/90 border ${cls} rounded-xl p-2 flex flex-col items-center shadow-inner`}>
-          <div className="text-[10px] font-bold mb-1 truncate max-w-full">{lbl}</div>
+          <div className="flex flex-wrap items-center justify-center gap-1 mb-1 max-w-full">
+            <span className="text-[10px] font-bold truncate max-w-full">{lbl}</span>
+            {showSynthBadge && (
+              <span
+                title={`Synthetic Peer Preview — composited in-memory from this player's Base interior + median border from ${tmplRef.synthetic_peer_count || 1} peer parallel scan(s).`}
+                className="px-1.5 py-0.5 rounded-full bg-fuchsia-950/90 border border-fuchsia-500/70 text-fuchsia-200 text-[9px] font-extrabold tracking-tight cursor-help"
+              >
+                ✨ Synthetic Peer Preview{tmplRef.synthetic_peer_count > 0 ? ` (${tmplRef.synthetic_peer_count})` : ''}
+              </span>
+            )}
+          </div>
           {u ? <img src={u} alt={lbl} className={`${heightClass} w-auto object-contain rounded`} /> : <div className={`${heightClass} flex items-center justify-center text-[10px] text-slate-500`}>No Image</div>}
         </div>
       ))}
@@ -1033,33 +1145,55 @@ function GuidedReviewCardItem({
         </div>
       </div>
 
-      {(card.OCR_Signals || candidatePills.length > 0) && (
-        <div className="flex flex-wrap items-center justify-between gap-2 text-[10.5px]">
-          {card.OCR_Signals && (
-            <div className="font-mono text-slate-400 truncate max-w-2xl" title={card.OCR_Signals}>
-              Signals: {card.OCR_Signals}
-            </div>
-          )}
-          {candidatePills.length > 0 && (
-            <div className="flex flex-wrap items-center gap-1">
-              <span className="text-slate-400 mr-0.5">Quick-Pick Parallel:</span>
-              {candidatePills.map((cp, idx) => (
-                <button
-                  key={idx}
-                  type="button"
-                  onClick={() => {
-                    onDraftChange({ ...draft, Subset_Parallel: cp.name, Manual_Override: cp.name, Needs_Review: 'False' });
-                    handleExactCardNumAutofill(curCnum, cp.name);
-                  }}
-                  className="px-2 py-0.5 rounded-md bg-sky-950/80 hover:bg-sky-800 border border-sky-700/70 text-sky-200 font-mono text-[10px]"
-                >
-                  {cp.name} ({cp.detail})
-                </button>
-              ))}
-            </div>
-          )}
-        </div>
-      )}
+      {(() => {
+        const zsChips = parseZeroShotBreakdown(card);
+        if (!card.OCR_Signals && candidatePills.length === 0 && zsChips.length === 0) return null;
+        return (
+          <div className="space-y-1.5 text-[10.5px]">
+            {(card.OCR_Signals || candidatePills.length > 0) && (
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                {card.OCR_Signals && (
+                  <div className="font-mono text-slate-400 truncate max-w-2xl" title={card.OCR_Signals}>
+                    Signals: {card.OCR_Signals}
+                  </div>
+                )}
+                {candidatePills.length > 0 && (
+                  <div className="flex flex-wrap items-center gap-1">
+                    <span className="text-slate-400 mr-0.5">Quick-Pick Parallel:</span>
+                    {candidatePills.map((cp, idx) => (
+                      <button
+                        key={idx}
+                        type="button"
+                        onClick={() => {
+                          onDraftChange({ ...draft, Subset_Parallel: cp.name, Manual_Override: cp.name, Needs_Review: 'False' });
+                          handleExactCardNumAutofill(curCnum, cp.name);
+                        }}
+                        className="px-2 py-0.5 rounded-md bg-sky-950/80 hover:bg-sky-800 border border-sky-700/70 text-sky-200 font-mono text-[10px]"
+                      >
+                        {cp.name} ({cp.detail})
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+            {zsChips.length > 0 && (
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span className="text-[10px] font-bold uppercase tracking-wider text-fuchsia-300">🧬 Zero-Shot Breakdown:</span>
+                {zsChips.map((chip) => (
+                  <span
+                    key={chip.key}
+                    title={`${chip.label}: ${chip.pct}% — ${chip.tip}`}
+                    className={`px-2 py-0.5 rounded-full border font-mono text-[10px] font-bold cursor-help ${chip.cls}`}
+                  >
+                    {chip.key}: {chip.pct}%
+                  </span>
+                ))}
+              </div>
+            )}
+          </div>
+        );
+      })()}
 
       <SideBySideCardComparison
         scanFrontUrl={card.Front_File ? `${API_ORIGIN}/static/batches/${bEnc}/${encodeURIComponent(card.Front_File)}${bustQ}` : ''}
@@ -5717,6 +5851,70 @@ export default function App() {
     logs: [],
   });
   const releaseDateSyncWasRunningRef = useRef(false);
+  const [cfAudioMuted, setCfAudioMuted] = useState(() => {
+    try { return localStorage.getItem('tabulas_cf_audio_muted') === '1'; } catch (_e) { return false; }
+  });
+  const cfAudioMutedRef = useRef(cfAudioMuted);
+  useEffect(() => {
+    cfAudioMutedRef.current = cfAudioMuted;
+    try { localStorage.setItem('tabulas_cf_audio_muted', cfAudioMuted ? '1' : '0'); } catch (_e) {}
+  }, [cfAudioMuted]);
+  const [cloudflareAlert, setCloudflareAlert] = useState({ needed: false, ts: 0, reason: '', proxy_profile: '', lane: '' });
+  const lastCfChimeTsRef = useRef(0);
+  const [reconcileBusy, setReconcileBusy] = useState(false);
+  const [reconcileApplying, setReconcileApplying] = useState(false);
+  const [reconcileSetFilter, setReconcileSetFilter] = useState('');
+  const [reconcileIncludeReviewed, setReconcileIncludeReviewed] = useState(true);
+  const [reconcileResult, setReconcileResult] = useState(null);
+  const [reconcileConfirmApply, setReconcileConfirmApply] = useState(false);
+  const [devOpsStatsBanner, setDevOpsStatsBanner] = useState('');
+
+  const runDownloadReconciliation = (applyFixes = false) => {
+    if (applyFixes) setReconcileApplying(true);
+    else setReconcileBusy(true);
+    setReconcileConfirmApply(false);
+    return fetch(`${NODE_API_BASE}/maintenance/reconcile-downloads`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        dry_run: !applyFixes,
+        apply: Boolean(applyFixes),
+        set_filter: reconcileSetFilter || '',
+        include_reviewed: Boolean(reconcileIncludeReviewed),
+      }),
+    })
+      .then((r) => r.json())
+      .then((res) => {
+        if (!res || !res.success) {
+          pushNotification('Reconcile Error', res?.error || 'Download ↔ Checklist reconciliation failed.', 'Maintenance', 'error');
+          return;
+        }
+        setReconcileResult(res);
+        if (applyFixes) {
+          refreshAllHubData();
+          pushNotification(
+            'Reconciliation Applied',
+            `Fixed ${res.fixed_count || 0} row(s) (cleared ${res.cleared_stale_flags_count || 0} stale, synced ${res.synced_missing_flags_count || 0} missing).`,
+            'Maintenance',
+            'success'
+          );
+        } else {
+          pushNotification(
+            'Reconcile Dry-Run Complete',
+            `Checked ${res.checked_rows || 0} row(s) & ${res.checked_files || 0} file(s): ${res.missing_on_disk_count || 0} missing on disk, ${res.unmarked_on_checklist_count || 0} unmarked in checklist, ${res.unaccounted_on_disk_count || 0} orphaned.`,
+            'Maintenance',
+            (res.missing_on_disk_count || 0) + (res.unmarked_on_checklist_count || 0) > 0 ? 'warning' : 'success'
+          );
+        }
+      })
+      .catch((err) => {
+        pushNotification('Reconcile Error', err?.message || 'Network error running reconciliation.', 'Maintenance', 'error');
+      })
+      .finally(() => {
+        setReconcileBusy(false);
+        setReconcileApplying(false);
+      });
+  };
 
   const fetchReleaseDateSyncStatus = () => fetch(`${NODE_API_BASE}/maintenance/release-dates/status`)
     .then((r) => r.json())
@@ -6454,6 +6652,41 @@ export default function App() {
           setLiveLanes(d.lanes);
           setLiveLogs(d.logs || {});
           setLiveInlineTasks(Array.isArray(d.inline_tasks) ? d.inline_tasks : []);
+
+          // Deduplicated Cloudflare Manual Action Audio Alert (plays once per new cloudflare_captcha_ts)
+          let cfAlertObj = (d.cloudflare_alert && d.cloudflare_alert.needed)
+            ? d.cloudflare_alert
+            : null;
+          if (!cfAlertObj) {
+            const alertEntry = Object.entries(d.lanes || {}).find(([, st]) => st && st.cloudflare_captcha_needed);
+            if (alertEntry) {
+              cfAlertObj = {
+                needed: true,
+                ts: Number(alertEntry[1].cloudflare_captcha_ts || 0),
+                reason: String(alertEntry[1].cloudflare_captcha_reason || alertEntry[1].pause_reason || 'Manual Cloudflare verification required'),
+                proxy_profile: String(alertEntry[1].proxy_profile || ''),
+                lane: alertEntry[0],
+              };
+            }
+          }
+          if (cfAlertObj && cfAlertObj.needed) {
+            setCloudflareAlert(cfAlertObj);
+            const alertTs = Number(cfAlertObj.ts || 0) || Date.now() / 1000;
+            if (alertTs > lastCfChimeTsRef.current) {
+              lastCfChimeTsRef.current = alertTs;
+              if (!cfAudioMutedRef.current) {
+                playCloudflareAlertChime();
+              }
+              pushNotification(
+                '🔔 Cloudflare Verification Needed',
+                `${cfAlertObj.reason || 'Complete verification in the browser window.'}${cfAlertObj.proxy_profile ? ` (Proxy: ${cfAlertObj.proxy_profile})` : ''}`,
+                PROCESS_LANES[cfAlertObj.lane]?.shortName || 'Cloudflare',
+                'warning'
+              );
+            }
+          } else {
+            setCloudflareAlert({ needed: false, ts: 0, reason: '', proxy_profile: '', lane: '' });
+          }
 
           if (pausedJobs.length > 0) {
             pausedJobs.forEach((pj) => {
@@ -7327,11 +7560,27 @@ export default function App() {
                 </span>
               )}
             </div>
-            <div className="flex items-center gap-2">
-              <button onClick={clearSelectedLaneLog} className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-amber-900/70 text-amber-300 border border-slate-700 text-xs font-semibold">
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setCfAudioMuted((m) => !m)}
+                title={cfAudioMuted ? 'Unmute Cloudflare audio alert chime (currently muted)' : 'Mute Cloudflare audio alert chime when manual browser verification is required'}
+                className={`px-2.5 py-1.5 rounded-xl border text-xs font-semibold ${cfAudioMuted ? 'bg-slate-900 border-slate-700 text-slate-400' : 'bg-amber-950/80 border-amber-600/70 text-amber-200 hover:bg-amber-900/70'}`}
+              >
+                {cfAudioMuted ? '🔕 Chime Muted' : '🔔 CF Chime ON'}
+              </button>
+              <button
+                type="button"
+                onClick={() => playCloudflareAlertChime()}
+                title="Play a test Cloudflare alert chime via Web Audio API (Read-Only)"
+                className="px-2.5 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-amber-300 border border-slate-700 text-xs font-semibold"
+              >
+                🎵 Test Chime
+              </button>
+              <button onClick={clearSelectedLaneLog} title="Clear the currently displayed log stream in the monitor" className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-amber-900/70 text-amber-300 border border-slate-700 text-xs font-semibold">
                 🧹 Clear
               </button>
-              <button onClick={() => setInvertTerminalLogs(!invertTerminalLogs)} className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-sky-300 border border-slate-700 text-xs font-semibold">
+              <button onClick={() => setInvertTerminalLogs(!invertTerminalLogs)} title="Toggle terminal log order between newest-first and oldest-first" className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-sky-300 border border-slate-700 text-xs font-semibold">
                 {invertTerminalLogs ? '⬇️ Newest Top' : '⬆️ Oldest Top'}
               </button>
               <button onClick={openLogsFolder} title={`Open ${STORAGE_ROOT}\\Logs\\Logs\\ in File Explorer`} className={`px-3 py-1.5 rounded-xl text-xs font-bold ${skin.accentBtn}`}>
@@ -7352,6 +7601,22 @@ export default function App() {
                 )}
               </div>
               <div className="flex items-center gap-1.5 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setCfAudioMuted((m) => !m)}
+                  title={cfAudioMuted ? 'Unmute Cloudflare audio alert chime' : 'Mute Cloudflare audio alert chime'}
+                  className={`w-7 h-7 rounded-lg border flex items-center justify-center text-xs transition ${cfAudioMuted ? 'bg-slate-900 text-slate-400 border-slate-700' : 'bg-amber-950/80 text-amber-300 border-amber-600/70 hover:bg-amber-900/70'}`}
+                >
+                  {cfAudioMuted ? '🔕' : '🔔'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => playCloudflareAlertChime()}
+                  title="Test Cloudflare Audio Chime (Web Audio API)"
+                  className="w-7 h-7 rounded-lg bg-slate-800 hover:bg-slate-700 text-amber-300 border border-slate-700 flex items-center justify-center text-xs"
+                >
+                  🎵
+                </button>
                 <button
                   onClick={() => setMonitorPinned(!monitorPinned)}
                   title={monitorPinned ? 'Unpin Monitor Sidebar' : 'Pin Monitor Sidebar'}
@@ -7377,16 +7642,38 @@ export default function App() {
             </div>
             {/* Row 2: Clean 3-column evenly spaced action toolbar */}
             <div className="grid grid-cols-3 gap-1.5">
-              <button onClick={clearSelectedLaneLog} className="py-1.5 px-2 rounded-lg bg-slate-800 hover:bg-amber-900/70 text-amber-300 border border-slate-700 text-[11px] font-semibold">
+              <button onClick={clearSelectedLaneLog} title="Clear displayed log stream" className="py-1.5 px-2 rounded-lg bg-slate-800 hover:bg-amber-900/70 text-amber-300 border border-slate-700 text-[11px] font-semibold">
                 🧹 Clear
               </button>
-              <button onClick={() => setInvertTerminalLogs(!invertTerminalLogs)} className="py-1.5 px-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-sky-300 border border-slate-700 text-[11px] font-semibold">
+              <button onClick={() => setInvertTerminalLogs(!invertTerminalLogs)} title="Toggle newest-top or oldest-top log order" className="py-1.5 px-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-sky-300 border border-slate-700 text-[11px] font-semibold">
                 {invertTerminalLogs ? '⬇️ Newest' : '⬆️ Oldest'}
               </button>
               <button onClick={openLogsFolder} title={`Open ${STORAGE_ROOT}\\Logs\\Logs\\ in File Explorer`} className="py-1.5 px-2 rounded-lg bg-sky-900/80 hover:bg-sky-700 text-sky-200 border border-sky-700 text-[11px] font-bold">
                 📂 View Logs
               </button>
             </div>
+          </div>
+        )}
+
+        {cloudflareAlert && cloudflareAlert.needed && (
+          <div className="px-3 py-2 rounded-xl bg-amber-950/90 border border-amber-400/80 text-amber-100 text-[11px] flex flex-wrap items-center justify-between gap-2 shadow-lg animate-pulse shrink-0">
+            <div className="min-w-0 flex-1">
+              <span className="font-extrabold text-amber-300 mr-1.5">🔔 CLOUDFLARE ACTION REQUIRED:</span>
+              <span className="break-words">{cloudflareAlert.reason || 'Complete manual Cloudflare verification in the browser window, then resume.'}</span>
+              {cloudflareAlert.proxy_profile && (
+                <span className="ml-2 px-1.5 py-0.5 rounded bg-slate-950/90 border border-amber-500/60 font-mono text-[10px] text-amber-200">
+                  🌐 {cloudflareAlert.proxy_profile}
+                </span>
+              )}
+            </div>
+            <button
+              type="button"
+              onClick={() => playCloudflareAlertChime()}
+              title="Replay alert chime"
+              className="px-2 py-0.5 rounded-lg bg-amber-600 hover:bg-amber-500 text-white text-[10px] font-bold shrink-0"
+            >
+              🔔 Replay
+            </button>
           </div>
         )}
 
@@ -7470,6 +7757,28 @@ export default function App() {
                     {isPaused ? `⏸️ PAUSED (${st.percent || 0}%)` : isRun ? `🟢 ${st.percent || 0}%` : (st.status || 'IDLE')}
                   </span>
                 </div>
+
+                {isActiveOrPaused && (st.proxy_profile || st.cloudflare_captcha_needed) && (
+                  <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+                    {st.proxy_profile && (
+                      <span
+                        title={`Active Proxy Profile: ${st.proxy_profile}${Number(st.proxy_switch_count || 0) > 0 ? ` • Switches: ${st.proxy_switch_count}` : ''}${st.last_proxy_event ? ` • Last event: ${st.last_proxy_event}` : ''}`}
+                        className="px-1.5 py-0.5 rounded-md bg-sky-950/90 border border-sky-600/60 text-sky-200 font-mono text-[9.5px] font-bold truncate max-w-full cursor-help"
+                      >
+                        🌐 Proxy: {st.proxy_profile}
+                        {Number(st.proxy_switch_count || 0) > 0 ? ` (↻${st.proxy_switch_count})` : ''}
+                      </span>
+                    )}
+                    {st.cloudflare_captcha_needed && (
+                      <span
+                        title={st.cloudflare_captcha_reason || 'Manual Cloudflare verification required in browser window'}
+                        className="px-1.5 py-0.5 rounded-md bg-amber-950/95 border border-amber-400/80 text-amber-200 font-mono text-[9.5px] font-extrabold animate-pulse cursor-help"
+                      >
+                        🔔 CF Action Needed
+                      </span>
+                    )}
+                  </div>
+                )}
 
                 {isActiveOrPaused ? (
                   <div className="space-y-2 min-w-0">
@@ -7628,11 +7937,15 @@ export default function App() {
             );
           };
 
-          const activeInlineTasks = (Array.isArray(liveInlineTasks) ? liveInlineTasks : []).filter((t) => t && t.status === 'RUNNING');
+          const activeInlineTasks = (Array.isArray(liveInlineTasks) ? liveInlineTasks : []).filter(
+            (t) => t && (t.status === 'RUNNING' || t.status === 'PAUSED')
+          );
 
           const renderInlineTaskCard = (t, layoutMode = 'sidebar') => {
-            const tid = t.task_id || t.job_type || 'inline_task';
+            const tid = t.task_id || t.run_id || t.job_type || 'inline_task';
             const isSel = selectedMonitorLane === tid;
+            const isBgTask = Boolean(t.is_background);
+            const triggerLbl = t.trigger === 'scheduled' ? 'Scheduled' : (t.trigger === 'manual' ? 'Manual' : '');
             const tot = safeNum(t.total, 0);
             const proc = safeNum(t.processed != null ? t.processed : t.current, 0);
             const pct = t.percent != null ? safeNum(t.percent, 0) : (tot > 0 ? Math.min(100, Math.round((proc / tot) * 100)) : 0);
@@ -7647,16 +7960,30 @@ export default function App() {
                 key={tid}
                 onClick={() => setSelectedMonitorLane(tid)}
                 className={`${widthCls} min-w-0 overflow-hidden p-3 rounded-xl border cursor-pointer transition-all duration-200 flex flex-col justify-start gap-2 ${
-                  isSel
-                    ? 'bg-cyan-950/65 border-cyan-400/70 text-cyan-100 ring-1 ring-cyan-400/50 shadow-lg'
-                    : 'bg-cyan-950/40 border-cyan-500/45 text-cyan-100 shadow'
+                  isBgTask
+                    ? (isSel
+                        ? 'bg-violet-950/65 border-violet-400/75 text-violet-100 ring-1 ring-violet-400/50 shadow-lg'
+                        : 'bg-violet-950/40 border-violet-500/45 text-violet-100 shadow')
+                    : (isSel
+                        ? 'bg-cyan-950/65 border-cyan-400/70 text-cyan-100 ring-1 ring-cyan-400/50 shadow-lg'
+                        : 'bg-cyan-950/40 border-cyan-500/45 text-cyan-100 shadow')
                 }`}
               >
                 <div className="flex items-start justify-between gap-2 text-[11px] min-w-0">
-                  <span className="font-bold leading-snug break-words whitespace-normal min-w-0 text-white">
-                    {t.job_icon || '⚙️'} {t.title || t.process_name || 'Running Task'}
-                  </span>
-                  <span className="font-mono text-[10px] shrink-0 text-cyan-300 font-extrabold">
+                  <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+                    <span className="font-bold leading-snug break-words whitespace-normal min-w-0 text-white">
+                      {t.job_icon || '⚙️'} {t.title || t.process_name || 'Running Task'}
+                    </span>
+                    {isBgTask && (
+                      <span
+                        title={`Background maintenance process${triggerLbl ? ` (${triggerLbl})` : ''}`}
+                        className="px-1.5 py-0.5 rounded-full bg-violet-900/90 border border-violet-400/60 text-violet-100 text-[9px] font-extrabold uppercase tracking-wider shrink-0"
+                      >
+                        Background{triggerLbl ? ` • ${triggerLbl}` : ''}
+                      </span>
+                    )}
+                  </div>
+                  <span className={`font-mono text-[10px] shrink-0 font-extrabold ${isBgTask ? 'text-violet-300' : 'text-cyan-300'}`}>
                     {tot > 0 ? `🟢 ${pct}%` : '🟢 LIVE'}
                   </span>
                 </div>
@@ -7774,11 +8101,11 @@ export default function App() {
           );
         })()}
 
-        {/* Live Lane Terminal Output */}
-        <pre className="flex-1 min-h-0 bg-slate-950 border border-slate-800 rounded-xl p-3 text-[11px] font-mono text-emerald-300 overflow-y-auto whitespace-pre-wrap break-words">
+        {/* Live Lane Terminal Output (with Proxy / Hardblock / Cloudflare Alert Highlighting) */}
+        <div className="flex-1 min-h-0 bg-slate-950 border border-slate-800 rounded-xl p-3 text-[11px] font-mono text-emerald-300 overflow-y-auto whitespace-pre-wrap break-words space-y-0.5 select-text">
           {(() => {
             const matchedInline = (Array.isArray(liveInlineTasks) ? liveInlineTasks : []).find(
-              (t) => t && (t.task_id === selectedMonitorLane || t.job_type === selectedMonitorLane)
+              (t) => t && (t.task_id === selectedMonitorLane || t.run_id === selectedMonitorLane || t.job_type === selectedMonitorLane)
             );
             const fallbackInline = !matchedInline && !liveLogs[selectedMonitorLane]
               ? (Array.isArray(liveInlineTasks) ? liveInlineTasks : []).find((t) => t && Array.isArray(t.logs) && t.logs.length > 0)
@@ -7787,9 +8114,23 @@ export default function App() {
             const lines = inlineSrc && Array.isArray(inlineSrc.logs) && inlineSrc.logs.length > 0
               ? inlineSrc.logs.filter(Boolean)
               : (liveLogs[selectedMonitorLane] || 'Ready.').split(/\r?\n/).filter(Boolean);
-            return (invertTerminalLogs ? [...lines].reverse() : lines).join('\n');
+            const orderedLines = invertTerminalLogs ? [...lines].reverse() : lines;
+            return orderedLines.map((ln, idx) => {
+              const s = String(ln);
+              let lineCls = 'text-emerald-300';
+              if (s.includes('[CLOUDFLARE_ACTION_REQUIRED]')) {
+                lineCls = 'text-amber-100 bg-amber-900/70 border border-amber-500/70 rounded px-1.5 py-0.5 font-extrabold';
+              } else if (s.includes('[HARDBLOCK]') || s.includes('[CF HARD BLOCK]') || s.includes('[COOLDOWN]')) {
+                lineCls = 'text-rose-200 bg-rose-950/80 border-l-2 border-rose-500 pl-1.5 font-bold';
+              } else if (s.includes('[Proxy] Switched profile:') || s.includes('[PROXY ROTATE]')) {
+                lineCls = 'text-amber-300 bg-amber-950/50 border-l-2 border-amber-400 pl-1.5 font-bold';
+              } else if (s.includes('[Proxy] Active profile:') || s.includes('[PROXY READY]')) {
+                lineCls = 'text-cyan-300 font-semibold';
+              }
+              return <div key={idx} className={lineCls}>{s}</div>;
+            });
           })()}
-        </pre>
+        </div>
       </div>
     );
   };
@@ -9846,6 +10187,33 @@ export default function App() {
                                     🚩 {b.needsReviewCount}
                                   </span>
                                 )}
+                                {Array.isArray(b.holder_badges || b.holderBadges) && (b.holder_badges || b.holderBadges).length > 0 && (
+                                  <span className="inline-flex items-center gap-0.5">
+                                    {(b.holder_badges || b.holderBadges).map((hb, hIdx) => {
+                                      const code = String(hb).split(':')[0].toUpperCase();
+                                      const hbCls = code === 'PS'
+                                        ? 'bg-emerald-950/90 border-emerald-600/60 text-emerald-200'
+                                        : code === 'TL'
+                                        ? 'bg-sky-950/90 border-sky-600/60 text-sky-200'
+                                        : code === 'SR'
+                                        ? 'bg-violet-950/90 border-violet-600/60 text-violet-200'
+                                        : 'bg-amber-950/90 border-amber-600/60 text-amber-200';
+                                      return (
+                                        <span key={hIdx} title="Batch v2 physical holder routing breakdown (PS=Penny Sleeve, TL=Toploader, SR=Semi-Rigid, FB=Flatbed)" className={`font-mono text-[9.5px] px-1 py-0.5 rounded border font-bold ${hbCls}`}>
+                                          {hb}
+                                        </span>
+                                      );
+                                    })}
+                                  </span>
+                                )}
+                                {Number(b.orphan_count || b.orphanCount || 0) > 0 && (
+                                  <span
+                                    title={(Array.isArray(b.orphans) ? b.orphans : []).slice(0, 10).map((o) => `${o.file || o.fileName || 'file'}: ${o.reason || 'unpaired'}`).join('\n') || 'Orphan scan files skipped during ingest'}
+                                    className="font-mono text-[10px] px-1.5 py-0.5 rounded bg-amber-950/90 border border-amber-500/70 text-amber-200 font-bold"
+                                  >
+                                    ⚠️ {Number(b.orphan_count || b.orphanCount)} orphan
+                                  </span>
+                                )}
                               </button>
                             </div>
                           );
@@ -9880,6 +10248,39 @@ export default function App() {
                             <span className="text-amber-300 font-bold">⚠️ &lt;185: {below190Skus.length.toLocaleString()}</span>
                             <span className="text-slate-600">•</span>
                             <span className="text-rose-300 font-bold">🚩 Review: {flaggedBatchSkus.length.toLocaleString()}</span>
+                            {Array.isArray(currentBatchObj?.holder_badges || currentBatchObj?.holderBadges) && (currentBatchObj.holder_badges || currentBatchObj.holderBadges).length > 0 && (
+                              <>
+                                <span className="text-slate-600">•</span>
+                                <span className="inline-flex flex-wrap items-center gap-1" title="Batch v2 Holder Breakdown from batch_ingest_report.json">
+                                  {(currentBatchObj.holder_badges || currentBatchObj.holderBadges).map((hb, hIdx) => {
+                                    const code = String(hb).split(':')[0].toUpperCase();
+                                    const hbCls = code === 'PS'
+                                      ? 'bg-emerald-950/90 border-emerald-600/60 text-emerald-200'
+                                      : code === 'TL'
+                                      ? 'bg-sky-950/90 border-sky-600/60 text-sky-200'
+                                      : code === 'SR'
+                                      ? 'bg-violet-950/90 border-violet-600/60 text-violet-200'
+                                      : 'bg-amber-950/90 border-amber-600/60 text-amber-200';
+                                    return (
+                                      <span key={hIdx} className={`px-1.5 py-0.5 rounded border text-[10px] font-bold ${hbCls}`}>
+                                        {hb}
+                                      </span>
+                                    );
+                                  })}
+                                </span>
+                              </>
+                            )}
+                            {Number(currentBatchObj?.orphan_count || currentBatchObj?.orphanCount || 0) > 0 && (
+                              <>
+                                <span className="text-slate-600">•</span>
+                                <span
+                                  title={(Array.isArray(currentBatchObj?.orphans) ? currentBatchObj.orphans : []).map((o) => `${o.file || o.fileName || 'file'} (${o.reason || 'unpaired'})`).join('\n')}
+                                  className="px-2 py-0.5 rounded-full bg-amber-950/90 border border-amber-500/70 text-amber-200 font-bold text-[10px] cursor-help"
+                                >
+                                  ⚠️ {Number(currentBatchObj.orphan_count || currentBatchObj.orphanCount)} Orphan Scan{Number(currentBatchObj.orphan_count || currentBatchObj.orphanCount) === 1 ? '' : 's'} Skipped
+                                </span>
+                              </>
+                            )}
                           </div>
                           <div className="flex flex-wrap items-center gap-1.5">
                             <button onClick={() => setBatchSelectedSkus(mergedBatchCards.map((c) => c.SKU))} className="px-2 py-0.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-[10.5px] font-semibold">☑️ All ({mergedBatchCards.length})</button>
@@ -15024,20 +15425,175 @@ export default function App() {
                           <div className="space-y-3">
                             {showMaintenanceWidget && (
                               <div className="p-3.5 bg-slate-950/85 border border-amber-500/30 rounded-xl space-y-2.5">
-                                <div className="text-xs font-bold text-amber-300">🛠️ Checklist &amp; Reference Library Maintenance Tools</div>
-                                <div className="grid grid-cols-1 md:grid-cols-3 lg:grid-cols-6 gap-2">
-                                  <button
-                                    onClick={() => triggerJob('set_scraper', 'Clean & Dedupe Tracked Sets & Directory', 'deduplicate_tracked_sets', { estimated_total: Math.max(1, trackedSets.length) })}
-                                    className="py-2 px-3 rounded-xl bg-amber-600 hover:bg-amber-500 text-white font-bold text-xs shadow"
-                                  >
-                                    🧹 Clean &amp; Dedupe Tracked Sets
-                                  </button>
-                                  <button onClick={() => triggerJob('set_scraper', 'Clean Reference Library Folders & Filenames', 'clean_reference_library', { estimated_total: Math.max(1, trackedSets.length) })} className={`py-2 px-3 rounded-xl font-bold text-xs ${skin.accentBtn}`}>🗂️ Clean Ref Library Folders &amp; Names</button>
-                                  <button onClick={() => triggerJob('set_scraper', 'Repair Existing Checklist CSVs', 'repair_checklists', { estimated_total: Math.max(1, trackedSets.length) })} className="py-2 px-3 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-sky-300 font-bold text-xs">🔧 Repair LL / CPC / Var CSVs</button>
-                                  <button onClick={() => triggerJob('set_scraper', 'Sync Set Library Download Status', 'sync_set_library_status', { estimated_total: Math.max(1, trackedSets.length) })} className="py-2 px-3 rounded-xl bg-emerald-700 hover:bg-emerald-600 text-white font-bold text-xs">🔄 Sync Download Status</button>
-                                  <button onClick={() => triggerJob('set_scraper', 'Rebuild Visual Feature Cache (.pkl)', 'rebuild_feature_cache', { estimated_total: 1 })} className="py-2 px-3 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-amber-300 font-bold text-xs">🧠 Rebuild Feature Cache</button>
-                                  <button onClick={() => triggerJob('system', 'Build / Update DINOv2 Neural Index (GPU)', 'build_neural_index', { batch_size: 32, force_rebuild: false, estimated_total: 1000 })} className="py-2 px-3 rounded-xl bg-indigo-950/90 hover:bg-indigo-800 border border-indigo-600/70 text-indigo-200 font-bold text-xs">🧬 Update Neural Index</button>
-                                </div>
+                                <div className="text-xs font-bold text-amber-300">🛠️ Maintenance Tools</div>
+                                {(() => {
+                                  const runDevAction = (action, title) => fetch(`${NODE_API_BASE}/devtools/action`, {
+                                    method: 'POST',
+                                    headers: { 'Content-Type': 'application/json' },
+                                    body: JSON.stringify({ action }),
+                                  })
+                                    .then((r) => r.json())
+                                    .then((res) => {
+                                      const msg = res?.message || res?.error || 'Done';
+                                      setDevOpsStatsBanner(`${title}: ${msg}`);
+                                      pushNotification(title, msg, 'Maintenance', res?.success ? 'info' : 'error');
+                                    })
+                                    .catch((e) => pushNotification(title, e?.message || 'Request failed', 'Maintenance', 'error'));
+                                  const modBadge = (mods) => (mods
+                                    ? <span className="ml-1 text-[9px] font-extrabold text-rose-300">✎</span>
+                                    : <span className="ml-1 text-[9px] font-extrabold text-emerald-300">👁</span>);
+                                  const btn = 'py-2 px-3 rounded-xl font-bold text-xs text-left border transition';
+                                  const sections = [
+                                    {
+                                      key: 'library',
+                                      label: '📚 Library & Checklists',
+                                      cls: 'border-amber-500/30',
+                                      items: [
+                                        { lbl: '🧹 Clean & Dedupe Tracked Sets', mods: true, cls: 'bg-amber-600 hover:bg-amber-500 text-white border-amber-500', tip: 'Removes duplicate tracked-set and Set Directory rows (same TCDB SID/URL). MODIFIES tracked_sets & TCDB_Set_Directory.csv.', run: () => triggerJob('set_scraper', 'Clean & Dedupe Tracked Sets & Directory', 'deduplicate_tracked_sets', { estimated_total: Math.max(1, trackedSets.length) }) },
+                                        { lbl: '🗂️ Clean Ref Library Folders & Names', mods: true, cls: `${skin.accentBtn} border-transparent`, tip: 'Normalizes Reference_Library folder and image filenames to canonical Set/Subset naming. MODIFIES (renames) files on disk.', run: () => triggerJob('set_scraper', 'Clean Reference Library Folders & Filenames', 'clean_reference_library', { estimated_total: Math.max(1, trackedSets.length) }) },
+                                        { lbl: '🔧 Repair LL / CPC / Var CSVs', mods: true, cls: 'bg-slate-800 hover:bg-slate-700 border-slate-700 text-sky-300', tip: 'Repairs corrupted Set_Checklists CSV rows (Lineup Leaders, Card-Per-Case, Variations). MODIFIES checklist CSVs.', run: () => triggerJob('set_scraper', 'Repair Existing Checklist CSVs', 'repair_checklists', { estimated_total: Math.max(1, trackedSets.length) }) },
+                                        { lbl: '🔄 Sync Download Status', mods: true, cls: 'bg-emerald-700 hover:bg-emerald-600 text-white border-emerald-600', tip: 'One-way sync: marks checklist Front/Back download flags from images found in Reference_Library. MODIFIES checklist CSVs.', run: () => triggerJob('set_scraper', 'Sync Set Library Download Status', 'sync_set_library_status', { estimated_total: Math.max(1, trackedSets.length) }) },
+                                        { lbl: '♻️ Refresh Template Cache', mods: false, cls: 'bg-slate-800 hover:bg-slate-700 border-slate-700 text-cyan-300', tip: 'Invalidates the in-memory checklist/template/directory/inventory caches so the next read reloads from disk. Read-only (no files changed).', run: () => runDevAction('refresh_template_cache', 'Template Cache Refresh') },
+                                      ],
+                                    },
+                                    {
+                                      key: 'images',
+                                      label: '🧬 Images & Neural Index',
+                                      cls: 'border-indigo-500/30',
+                                      items: [
+                                        { lbl: '🧬 Update Neural Index', mods: true, cls: 'bg-indigo-950/90 hover:bg-indigo-800 border-indigo-600/70 text-indigo-200', tip: 'Incrementally embeds newly downloaded reference images into the DINOv2 neural index (GPU w/ CPU fallback). Writes index cache files only.', run: () => triggerJob('system', 'Build / Update DINOv2 Neural Index (GPU)', 'build_neural_index', { batch_size: 32, force_rebuild: false, estimated_total: 1000 }) },
+                                        { lbl: '🔁 Full Neural Index Rebuild', mods: true, cls: 'bg-indigo-950/70 hover:bg-indigo-800 border-indigo-700/70 text-indigo-200', tip: 'Force-rebuilds the entire DINOv2 neural index from scratch. Slow; overwrites index cache files only.', run: () => triggerJob('system', 'Force Rebuild DINOv2 Neural Index (GPU)', 'build_neural_index', { batch_size: 32, force_rebuild: true, estimated_total: 1000 }) },
+                                        { lbl: '🧠 Rebuild Feature Cache', mods: true, cls: 'bg-slate-800 hover:bg-slate-700 border-slate-700 text-amber-300', tip: 'Rebuilds the visual feature (.pkl) cache used by template matching. Overwrites cache file only.', run: () => triggerJob('set_scraper', 'Rebuild Visual Feature Cache (.pkl)', 'rebuild_feature_cache', { estimated_total: 1 }) },
+                                        { lbl: '📊 Neural Index Stats', mods: false, cls: 'bg-slate-800 hover:bg-slate-700 border-slate-700 text-indigo-300', tip: 'Lists neural/visual cache files and sizes. Read-only.', run: () => runDevAction('neural_index_stats', 'Neural Index Stats') },
+                                        { lbl: '🖨️ Scanner Prototype Bank Stats', mods: false, cls: 'bg-slate-800 hover:bg-slate-700 border-slate-700 text-fuchsia-300', tip: 'Reloads and summarizes the Local Scanner Prototype Bank (prototypes, sets, confirmed samples). Read-only.', run: () => runDevAction('prototype_bank_stats', 'Prototype Bank Stats') },
+                                      ],
+                                    },
+                                    {
+                                      key: 'database',
+                                      label: '🗄️ Database & Inventory',
+                                      cls: 'border-emerald-500/30',
+                                      items: [
+                                        { lbl: '🛠️ System Maintenance', mods: true, cls: 'bg-emerald-950/80 hover:bg-emerald-800 border-emerald-700 text-emerald-200', tip: 'Runs housekeeping: prunes old logs, clears stale locks/temp files and verifies CSV/JSON integrity. MODIFIES logs/temp files.', run: () => triggerJob('system', 'System Maintenance & Housekeeping', 'system_maintenance', { estimated_total: 3 }) },
+                                        { lbl: '🗓️ Refresh Schedule Status', mods: false, cls: 'bg-slate-800 hover:bg-slate-700 border-slate-700 text-sky-300', tip: 'Reloads the local maintenance schedule and worker-busy status. Read-only.', run: () => refreshMaintenanceSchedule() },
+                                        { lbl: '🔎 Scan Player Name Mismatches', mods: false, cls: 'bg-cyan-800 hover:bg-cyan-700 border-cyan-600 text-white', tip: 'Compares Inventory names against Master_Checklist (dry-run, see audit panel below). Read-only until you click Repair.', run: () => runInventoryNameAudit(false) },
+                                      ],
+                                    },
+                                  ];
+                                  return (
+                                    <div className="space-y-2.5">
+                                      <div className="text-[10px] text-slate-400">
+                                        Hover any button for details. <span className="text-emerald-300 font-bold">👁 read-only</span> • <span className="text-rose-300 font-bold">✎ modifies files</span>
+                                      </div>
+                                      {sections.map((sec) => (
+                                        <div key={sec.key} className={`p-2.5 rounded-xl bg-slate-900/60 border ${sec.cls} space-y-2`}>
+                                          <div className="text-[11px] font-extrabold text-slate-200 uppercase tracking-wide">{sec.label}</div>
+                                          <div className="grid grid-cols-1 md:grid-cols-3 lg:grid-cols-5 gap-2">
+                                            {sec.items.map((it) => (
+                                              <button key={it.lbl} type="button" title={it.tip} onClick={it.run} className={`${btn} ${it.cls}`}>
+                                                {it.lbl}{modBadge(it.mods)}
+                                              </button>
+                                            ))}
+                                          </div>
+                                        </div>
+                                      ))}
+                                      {devOpsStatsBanner && (
+                                        <div className="px-3 py-1.5 rounded-lg bg-slate-950/90 border border-slate-700 text-[10.5px] font-mono text-slate-300 flex items-start justify-between gap-2">
+                                          <span className="break-words">{devOpsStatsBanner}</span>
+                                          <button type="button" onClick={() => setDevOpsStatsBanner('')} className="text-slate-500 hover:text-white shrink-0" title="Dismiss">✖</button>
+                                        </div>
+                                      )}
+
+                                      {/* TWO-WAY DOWNLOAD <-> CHECKLIST RECONCILIATION */}
+                                      <div className="p-3 bg-slate-900/80 border border-emerald-500/35 rounded-xl space-y-2.5">
+                                        <div className="flex flex-wrap items-center justify-between gap-2">
+                                          <div>
+                                            <div className="text-xs font-bold text-emerald-300">🔁 Two-Way Download ↔ Checklist Reconciliation</div>
+                                            <div className="text-[10.5px] text-slate-400">
+                                              Checklist → Disk: flags rows marked downloaded whose Front/Back images are missing, 0-byte or corrupt. Disk → Checklist: finds images on disk not marked downloaded, plus orphaned files with no checklist row. Corner sheets (_C.*) are skipped.
+                                            </div>
+                                          </div>
+                                          <div className="flex flex-wrap items-center gap-1.5">
+                                            <input
+                                              value={reconcileSetFilter}
+                                              onChange={(e) => setReconcileSetFilter(e.target.value)}
+                                              placeholder="Set filter (optional)"
+                                              title="Limit reconciliation to a single set name (leave blank for all sets)"
+                                              className="w-44 bg-slate-950 border border-slate-700 rounded-lg px-2 py-1 text-[11px]"
+                                            />
+                                            <label className="inline-flex items-center gap-1 text-[10.5px] text-slate-300" title="Also scan _My_Collection images when matching disk files to checklist rows">
+                                              <input type="checkbox" checked={reconcileIncludeReviewed} onChange={(e) => setReconcileIncludeReviewed(e.target.checked)} />
+                                              Include _My_Collection
+                                            </label>
+                                            <button
+                                              type="button"
+                                              disabled={reconcileBusy || reconcileApplying}
+                                              onClick={() => runDownloadReconciliation(false)}
+                                              title="Safe dry-run preview: reports mismatches without changing any file. Read-only."
+                                              className="px-3 py-1.5 rounded-xl bg-emerald-700 hover:bg-emerald-600 disabled:opacity-50 text-white font-bold text-xs shadow"
+                                            >
+                                              {reconcileBusy ? '⏳ Scanning...' : '🔍 Dry-Run Preview'}
+                                            </button>
+                                            {reconcileResult && !reconcileConfirmApply && (
+                                              <button
+                                                type="button"
+                                                disabled={reconcileBusy || reconcileApplying}
+                                                onClick={() => setReconcileConfirmApply(true)}
+                                                title="Apply fixes: clears stale downloaded flags and syncs missing flags in the checklist CSVs (atomic write). MODIFIES checklist files."
+                                                className="px-3 py-1.5 rounded-xl bg-rose-800 hover:bg-rose-700 disabled:opacity-50 text-white font-bold text-xs shadow"
+                                              >
+                                                ✎ Apply Fixes…
+                                              </button>
+                                            )}
+                                            {reconcileConfirmApply && (
+                                              <span className="inline-flex items-center gap-1">
+                                                <button
+                                                  type="button"
+                                                  disabled={reconcileApplying}
+                                                  onClick={() => runDownloadReconciliation(true)}
+                                                  className="px-3 py-1.5 rounded-xl bg-rose-600 hover:bg-rose-500 disabled:opacity-50 text-white font-extrabold text-xs shadow"
+                                                >
+                                                  {reconcileApplying ? '⏳ Applying...' : '⚠️ Confirm Apply'}
+                                                </button>
+                                                <button type="button" onClick={() => setReconcileConfirmApply(false)} className="px-2 py-1.5 rounded-xl bg-slate-800 text-slate-300 text-xs">Cancel</button>
+                                              </span>
+                                            )}
+                                          </div>
+                                        </div>
+                                        {reconcileResult && (
+                                          <div className="space-y-2 text-[11px]">
+                                            <div className="flex flex-wrap items-center gap-2 font-mono">
+                                              <span className={`px-2 py-0.5 rounded-full border text-[10px] font-bold ${reconcileResult.applied ? 'bg-rose-950/80 border-rose-500/60 text-rose-200' : 'bg-emerald-950/80 border-emerald-500/60 text-emerald-200'}`}>
+                                                {reconcileResult.applied ? 'APPLIED' : 'DRY-RUN'}
+                                              </span>
+                                              <span className="text-slate-300">Rows: {reconcileResult.checked_rows || 0}</span>
+                                              <span className="text-slate-300">Files: {reconcileResult.checked_files || 0}</span>
+                                              <span className="text-rose-300">Missing on disk: {reconcileResult.missing_on_disk_count || 0}</span>
+                                              <span className="text-amber-300">Unmarked in checklist: {reconcileResult.unmarked_on_checklist_count || 0}</span>
+                                              <span className="text-violet-300">Orphaned files: {reconcileResult.unaccounted_on_disk_count || 0}</span>
+                                              <span className="text-emerald-300">Fixed: {reconcileResult.fixed_count || 0}</span>
+                                            </div>
+                                            {[
+                                              ['Missing / corrupt on disk', reconcileResult.sample_missing, 'text-rose-300'],
+                                              ['On disk but not marked downloaded', reconcileResult.sample_unmarked, 'text-amber-300'],
+                                              ['Orphaned files (no checklist row)', reconcileResult.sample_unaccounted, 'text-violet-300'],
+                                            ].filter(([, arr]) => Array.isArray(arr) && arr.length > 0).map(([lbl, arr, cls]) => (
+                                              <div key={lbl} className="rounded-lg bg-slate-950/80 border border-slate-800 p-2">
+                                                <div className={`font-bold mb-1 ${cls}`}>{lbl} ({arr.length} shown)</div>
+                                                <div className="max-h-32 overflow-y-auto font-mono text-[10px] text-slate-400 space-y-0.5">
+                                                  {arr.slice(0, 50).map((s, i) => (
+                                                    <div key={i} className="truncate" title={JSON.stringify(s)}>
+                                                      {typeof s === 'string' ? s : [s.set || s.Set, s.subset || s.Subset, s.card_number || s['Card Number'], s.side, s.reason, s.path || s.file].filter(Boolean).join(' • ')}
+                                                    </div>
+                                                  ))}
+                                                </div>
+                                              </div>
+                                            ))}
+                                          </div>
+                                        )}
+                                      </div>
+                                    </div>
+                                  );
+                                })()}
 
                                 {/* AUDIT & REPAIR STALE PLAYER NAMES */}
                                 <div className="mt-2 p-3 bg-slate-900/80 border border-cyan-500/30 rounded-xl space-y-2.5">
@@ -15341,13 +15897,15 @@ export default function App() {
                                 </div>
                               </div>
                             )}
-                            <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2">
-                              <button onClick={() => fetch(`${NODE_API_BASE}/devtools/action`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'ast_audit' }) }).then((r) => r.json()).then((res) => { if (res.success) { setDevAuditResults(res.results || []); pushNotification('AST Audit Complete', `Checked ${(res.results || []).length} Python modules.`, 'DevTools', 'info'); } })} className="py-2 px-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs font-bold text-sky-300">🔍 Python AST Audit</button>
-                              <button onClick={() => fetch(`${NODE_API_BASE}/devtools/action`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'clear_cache' }) }).then((r) => r.json()).then((res) => pushNotification('Caches Cleared', res.message || 'Done', 'DevTools', 'warning'))} className="py-2 px-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs font-bold text-amber-300">🧹 Purge .pkl Caches</button>
-                              <button onClick={() => fetch(`${NODE_API_BASE}/devtools/action`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'cleanup_drivers' }) }).then((r) => r.json()).then((res) => pushNotification('Driver Cleanup', res.message || 'Done', 'DevTools', 'info'))} className="py-2 px-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs font-bold text-rose-300">🛑 Kill Orphan Drivers</button>
-                              <button onClick={() => fetch(`${NODE_API_BASE}/devtools/action`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'check_cardsight' }) }).then((r) => r.json()).then((res) => pushNotification('CardSightAI Check', res.message || 'Checked', 'DevTools', 'info'))} className="py-2 px-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs font-bold text-emerald-300">🤖 Check CardSightAI</button>
-                              <button onClick={() => triggerJob('system', 'System Maintenance & Housekeeping', 'system_maintenance', { estimated_total: 3 })} className="py-2 px-2.5 rounded-xl bg-emerald-950/80 hover:bg-emerald-800 border border-emerald-700 text-xs font-bold text-emerald-200">🛠️ System Maintenance</button>
-                              <button onClick={() => pushNotification('Test Dev Notification', 'Verified adaptive fast auto-dismiss toast (max 3 stacked) + Notifications_History.csv archive.', 'DevTools', 'info')} className="py-2 px-2.5 rounded-xl bg-fuchsia-950 hover:bg-fuchsia-900 border border-fuchsia-700 text-xs font-bold text-fuchsia-200">🔔 Emit Test Toast</button>
+                            <div className="text-[11px] font-extrabold text-fuchsia-200 uppercase tracking-wide">🧪 Diagnostics &amp; Dev Tools</div>
+                            <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-7 gap-2">
+                              <button onClick={() => fetch(`${NODE_API_BASE}/devtools/action`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'ast_audit' }) }).then((r) => r.json()).then((res) => { if (res.success) { setDevAuditResults(res.results || []); pushNotification('AST Audit Complete', `Checked ${(res.results || []).length} Python modules.`, 'DevTools', 'info'); } })} title="Parses every core Python module with ast.parse to catch syntax errors. Read-only." className="py-2 px-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs font-bold text-sky-300">🔍 Python AST Audit</button>
+                              <button onClick={() => fetch(`${NODE_API_BASE}/devtools/action`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'clear_cache' }) }).then((r) => r.json()).then((res) => pushNotification('Caches Cleared', res.message || 'Done', 'DevTools', 'warning'))} title="Deletes the checklist and visual feature .pkl cache files (rebuilt automatically on next use). MODIFIES (deletes) cache files." className="py-2 px-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs font-bold text-amber-300">🧹 Purge .pkl Caches</button>
+                              <button onClick={() => fetch(`${NODE_API_BASE}/devtools/action`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'cleanup_drivers' }) }).then((r) => r.json()).then((res) => pushNotification('Driver Cleanup', res.message || 'Done', 'DevTools', 'info'))} title="Terminates Chrome/UC driver processes registered by Tabulas that are left over from crashed scraper runs. Stops processes; no files changed." className="py-2 px-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs font-bold text-rose-300">🛑 Kill Orphan Drivers</button>
+                              <button onClick={() => fetch(`${NODE_API_BASE}/devtools/action`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'check_cardsight' }) }).then((r) => r.json()).then((res) => pushNotification('CardSightAI Check', res.message || 'Checked', 'DevTools', 'info'))} title="Checks whether CARDSIGHT_API_KEY is configured in the environment. Read-only; no network call." className="py-2 px-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs font-bold text-emerald-300">🤖 Check CardSightAI</button>
+                              <button onClick={() => triggerJob('system', 'System Maintenance & Housekeeping', 'system_maintenance', { estimated_total: 3 })} title="Prunes old logs, clears stale locks/temp files and verifies CSV/JSON integrity. MODIFIES logs/temp files." className="py-2 px-2.5 rounded-xl bg-emerald-950/80 hover:bg-emerald-800 border border-emerald-700 text-xs font-bold text-emerald-200">🛠️ System Maintenance</button>
+                              <button onClick={() => pushNotification('Test Dev Notification', 'Verified adaptive fast auto-dismiss toast (max 3 stacked) + Notifications_History.csv archive.', 'DevTools', 'info')} title="Shows a sample toast notification (appends to Notifications_History.csv)." className="py-2 px-2.5 rounded-xl bg-fuchsia-950 hover:bg-fuchsia-900 border border-fuchsia-700 text-xs font-bold text-fuchsia-200">🔔 Emit Test Toast</button>
+                              <button type="button" onClick={() => playCloudflareAlertChime()} title="Plays the Cloudflare manual-verification alert chime via the Web Audio API. Read-only." className="py-2 px-2.5 rounded-xl bg-amber-950/80 hover:bg-amber-900 border border-amber-700 text-xs font-bold text-amber-200">🎵 Test CF Chime</button>
                             </div>
                             {/* DEDICATED CARD ROTATION FIXER (NO RE-IDENTIFICATION — ROTATE + 8-CORNERS + RE-GRADE ONLY) */}
                             <div className="p-3 bg-slate-950/90 border border-cyan-500/35 rounded-xl flex flex-wrap items-center justify-between gap-2.5">

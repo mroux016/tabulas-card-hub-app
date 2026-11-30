@@ -61,6 +61,121 @@ def _tcp_port_open(host: str, port: int, timeout: float = 1.0) -> bool:
         return False
 
 
+def _build_proxy_profile_dict(
+    proxy_url: str = "",
+    conf_path: str = "",
+    wg_config: str = "",
+) -> dict:
+    """Builds a normalized proxy profile metadata dict from URL and optional wireproxy config details."""
+    norm_url = normalize_proxy_url(proxy_url)
+    if not norm_url:
+        return {
+            "id": "direct",
+            "name": "Direct (No Proxy)",
+            "proxy_url": "",
+            "host_port": "",
+            "conf_name": "",
+            "wg_config": "",
+            "is_direct": True,
+        }
+
+    host, port, _ = _parse_proxy_host_port(norm_url)
+    host_port = f"{host}:{port}" if (host and port > 0) else (host or norm_url)
+    conf_s = str(conf_path or "").strip()
+    conf_name = Path(conf_s).name if conf_s else ""
+    conf_stem = Path(conf_s).stem if conf_s else ""
+    wg_clean = str(wg_config or "").strip()
+    wg_stem = Path(wg_clean).stem if wg_clean else ""
+
+    if conf_stem and wg_stem:
+        profile_id = conf_stem
+        profile_name = conf_stem if wg_stem.lower() == conf_stem.lower() else f"{conf_stem} ({wg_stem})"
+    elif conf_stem:
+        profile_id = conf_stem
+        profile_name = conf_stem
+    elif wg_stem:
+        profile_id = wg_stem
+        profile_name = wg_stem
+    else:
+        profile_id = host_port
+        profile_name = host_port
+
+    return {
+        "id": profile_id,
+        "name": profile_name,
+        "proxy_url": norm_url,
+        "host_port": host_port,
+        "conf_name": conf_name,
+        "wg_config": wg_clean,
+        "is_direct": False,
+    }
+
+
+def format_proxy_profile_display(profile: Optional[dict]) -> str:
+    """Formats a resolved proxy profile dict into a concise human-readable display string."""
+    if not isinstance(profile, dict) or profile.get("is_direct"):
+        return "Direct (No Proxy)"
+    name = str(profile.get("name") or "").strip()
+    hp = str(profile.get("host_port") or "").strip()
+    if name and hp and hp not in name:
+        return f"{name} ({hp})"
+    return name or hp or "Direct (No Proxy)"
+
+
+def resolve_proxy_profile_label(
+    proxy_url: str = "",
+    configs: Optional[dict] = None,
+    proxy_dir: Optional[str | Path] = None,
+) -> dict:
+    """
+    Derives a human-readable proxy profile label/ID from `proxy_url` and discovered
+    wireproxy configs (`wp*.conf` / `WGConfig` stem, `host:port`, or `"Direct (No Proxy)"`
+    when empty).
+    """
+    norm_url = normalize_proxy_url(proxy_url)
+    if not norm_url:
+        return _build_proxy_profile_dict("")
+
+    cfg_map: dict = {}
+    if configs is None:
+        if is_localhost_proxy(norm_url) or proxy_dir is not None:
+            try:
+                cfg_map = discover_wireproxy_configs(proxy_dir=proxy_dir).get("configs", {}) or {}
+            except Exception:
+                cfg_map = {}
+    elif isinstance(configs, dict):
+        if isinstance(configs.get("configs"), dict):
+            cfg_map = configs["configs"]
+        else:
+            cfg_map = configs
+
+    matched_entry = cfg_map.get(norm_url) or cfg_map.get(str(proxy_url or "").strip())
+    if matched_entry is None and cfg_map:
+        host, port, _ = _parse_proxy_host_port(norm_url)
+        target_hp = (host.lower(), port) if (host and port > 0) else None
+        if target_hp is not None:
+            for k_url, entry in cfg_map.items():
+                kh, kp, _ = _parse_proxy_host_port(str(k_url or ""))
+                if (kh.lower(), kp) == target_hp:
+                    matched_entry = entry
+                    break
+                if isinstance(entry, dict) and entry.get("bind_address"):
+                    bh, bp, _ = _parse_proxy_host_port(str(entry.get("bind_address") or ""))
+                    if (bh.lower(), bp) == target_hp:
+                        matched_entry = entry
+                        break
+
+    conf_path = ""
+    wg_config = ""
+    if isinstance(matched_entry, dict):
+        conf_path = str(matched_entry.get("conf_path") or matched_entry.get("conf_name") or "").strip()
+        wg_config = str(matched_entry.get("wg_config") or "").strip()
+    elif isinstance(matched_entry, str):
+        conf_path = matched_entry.strip()
+
+    return _build_proxy_profile_dict(norm_url, conf_path=conf_path, wg_config=wg_config)
+
+
 def discover_wireproxy_configs(proxy_dir: Optional[str | Path] = None) -> dict:
     """
     Dynamically scans `proxy_dir` (defaults to `Core.config.PROXY_DIR`) for `wireproxy.exe`
@@ -71,6 +186,7 @@ def discover_wireproxy_configs(proxy_dir: Optional[str | Path] = None) -> dict:
     exe_path = pdir / "wireproxy.exe"
     proxies: dict[str, str] = {}
     configs: dict[str, dict] = {}
+    profiles: dict[str, dict] = {}
 
     if pdir.is_dir():
         for conf_path in sorted(pdir.glob("wp*.conf")):
@@ -106,13 +222,19 @@ def discover_wireproxy_configs(proxy_dir: Optional[str | Path] = None) -> dict:
                 proxy_url = normalize_proxy_url(f"{scheme}://{bind_addr}")
                 if not proxy_url:
                     continue
+                prof = _build_proxy_profile_dict(proxy_url, conf_path=str(conf_path), wg_config=wg_config)
                 proxies[proxy_url] = str(conf_path)
+                profiles[proxy_url] = prof
                 configs[proxy_url] = {
                     "proxy_url": proxy_url,
                     "conf_path": str(conf_path),
+                    "conf_name": prof["conf_name"],
                     "bind_address": bind_addr,
                     "wg_config": wg_config,
                     "scheme": scheme,
+                    "profile_id": prof["id"],
+                    "profile_name": prof["name"],
+                    "profile": prof,
                 }
 
     return {
@@ -120,6 +242,7 @@ def discover_wireproxy_configs(proxy_dir: Optional[str | Path] = None) -> dict:
         "exe_path": str(exe_path) if exe_path.is_file() else "",
         "proxies": proxies,
         "configs": configs,
+        "profiles": profiles,
     }
 
 
@@ -357,6 +480,22 @@ def _match_configs_for_proxies(local_proxies: list[str], discovered_proxies: dic
     return matched
 
 
+def _attach_profile_metadata(results: list[dict], pool: list[str], configs: Optional[dict] = None) -> dict[str, dict]:
+    """Attaches resolved profile metadata (`profile_id`, `profile_name`, `profile`) onto each result dict."""
+    profiles_map: dict[str, dict] = {}
+    for p in pool:
+        profiles_map[p] = resolve_proxy_profile_label(p, configs=configs)
+    for res in results:
+        p_url = str(res.get("proxy") or "").strip()
+        prof = profiles_map.get(p_url) or resolve_proxy_profile_label(p_url, configs=configs)
+        if p_url:
+            profiles_map[p_url] = prof
+        res["profile_id"] = prof["id"]
+        res["profile_name"] = prof["name"]
+        res["profile"] = prof
+    return profiles_map
+
+
 def ensure_proxies_ready(
     configured_pool: Iterable[str] | str | None,
     proxy_dir: Optional[str | Path] = None,
@@ -366,27 +505,35 @@ def ensure_proxies_ready(
 ) -> dict:
     """
     Ensures configured localhost `wireproxy` proxies are running and healthy.
-    Returns `{healthy_proxies: [...], results: [...], relaunched: bool}` so callers
-    route traffic only through verified-working proxies.
+    Returns `{healthy_proxies: [...], results: [...], relaunched: bool, profiles: {...}}` so callers
+    route traffic only through verified-working proxies and have profile metadata available.
     """
     pool = _dedupe_pool(configured_pool)
     local_proxies = [p for p in pool if is_localhost_proxy(p)]
     if not local_proxies:
-        return {"healthy_proxies": list(pool), "results": [], "relaunched": False}
+        profiles_map = _attach_profile_metadata([], pool, configs={})
+        return {"healthy_proxies": list(pool), "results": [], "relaunched": False, "profiles": profiles_map}
 
+    disc = discover_wireproxy_configs(proxy_dir=proxy_dir)
+    disc_configs = disc.get("configs", {})
     results: list[dict] = []
     relaunched = False
 
     if not force_relaunch:
         results = [validate_proxy(p, timeout=validate_timeout) for p in local_proxies]
         if all(r.get("ok") for r in results):
-            return {"healthy_proxies": list(pool), "results": results, "relaunched": False}
+            profiles_map = _attach_profile_metadata(results, pool, configs=disc_configs)
+            return {
+                "healthy_proxies": list(pool),
+                "results": results,
+                "relaunched": False,
+                "profiles": profiles_map,
+            }
 
     healthy_local = {r["proxy"] for r in results if r.get("ok")}
     unhealthy_local = [p for p in local_proxies if p not in healthy_local]
     should_kill = bool(force_relaunch or not healthy_local)
 
-    disc = discover_wireproxy_configs(proxy_dir=proxy_dir)
     exe_path = disc.get("exe_path", "")
     all_matched = _match_configs_for_proxies(local_proxies, disc.get("proxies", {}))
 
@@ -425,18 +572,26 @@ def ensure_proxies_ready(
             time.sleep(0.25)
 
     results = [validate_proxy(p, timeout=validate_timeout) for p in local_proxies]
+    profiles_map = _attach_profile_metadata(results, pool, configs=disc_configs)
     ok_map = {r["proxy"]: bool(r.get("ok")) for r in results}
     healthy_proxies = [p for p in pool if (not is_localhost_proxy(p)) or ok_map.get(p, False)]
     return {
         "healthy_proxies": healthy_proxies,
         "results": results,
         "relaunched": relaunched,
+        "profiles": profiles_map,
     }
 
 
-def get_proxies_status(configured_pool: Iterable[str] | str | None, timeout: float = 6.0) -> dict:
+def get_proxies_status(
+    configured_pool: Iterable[str] | str | None,
+    timeout: float = 6.0,
+    proxy_dir: Optional[str | Path] = None,
+) -> dict:
     """Validates every proxy in `configured_pool` without killing or launching processes."""
     pool = _dedupe_pool(configured_pool)
+    disc_configs = discover_wireproxy_configs(proxy_dir=proxy_dir).get("configs", {}) if any(is_localhost_proxy(p) for p in pool) else {}
     results = [validate_proxy(p, timeout=timeout) for p in pool]
+    profiles_map = _attach_profile_metadata(results, pool, configs=disc_configs)
     healthy = [r["proxy"] for r in results if r.get("ok")]
-    return {"healthy_proxies": healthy, "results": results}
+    return {"healthy_proxies": healthy, "results": results, "profiles": profiles_map}

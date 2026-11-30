@@ -1050,12 +1050,37 @@ def _discover_uncommitted_batches(include_cards_for: str = "") -> list[dict]:
     for d, rows, needs_rev, below_190 in valid_entries:
         should_load = include_all or (d.name == active_target)
         tagged_rows = [{**r, "_BatchName": d.name} for r in rows] if should_load else []
+        ingest_report = None
+        holder_badges: list[str] = []
+        holder_counts: dict[str, int] = {}
+        orphans_list: list[dict] = []
+        orphan_count = 0
+        ingest_report_p = d / "batch_ingest_report.json"
+        if ingest_report_p.exists():
+            try:
+                raw_rep = json.loads(ingest_report_p.read_text(encoding="utf-8-sig"))
+                if isinstance(raw_rep, dict):
+                    ingest_report = raw_rep
+                    holder_badges = list(raw_rep.get("holder_badges") or [])
+                    holder_counts = dict(raw_rep.get("holder_counts") or {})
+                    orphans_list = list(raw_rep.get("orphans") or [])
+                    orphan_count = int(raw_rep.get("orphan_count") if raw_rep.get("orphan_count") is not None else len(orphans_list))
+            except Exception:
+                pass
         out.append({
             "batchName": d.name,
             "folderPath": str(d),
             "cardCount": len(rows),
             "needsReviewCount": needs_rev,
             "below190Count": below_190,
+            "holder_badges": holder_badges,
+            "holderBadges": holder_badges,
+            "holder_counts": holder_counts,
+            "holderCounts": holder_counts,
+            "orphan_count": orphan_count,
+            "orphanCount": orphan_count,
+            "orphans": orphans_list,
+            "ingest_report": ingest_report,
             "cards": tagged_rows,
         })
     return out
@@ -1145,29 +1170,254 @@ def _track_inline_task(task_type: str, title: str, icon: str = "✂️", detail:
         _end_inline_task(task_id)
 
 
+def _lookup_template_with_synthetic_fallback(
+    set_name: str,
+    subset_name: str,
+    card_number: str,
+) -> dict:
+    """
+    Wraps `Core.database.resolve_template_reference_paths()` with an in-memory
+    synthetic parallel preview fallback (`Core.color_calibration.build_synthetic_parallel_preview`)
+    when an exact `(Player, Parallel)` Front reference image is missing.
+    """
+    from Core.database import resolve_template_reference_paths
+
+    res = dict(resolve_template_reference_paths(set_name, subset_name, card_number) or {})
+    res.setdefault("front_rel", "")
+    res.setdefault("back_rel", "")
+    res.setdefault("front_abs", "")
+    res.setdefault("back_abs", "")
+    res.setdefault("match_kind", "none")
+    res.setdefault("cid_tag", "")
+    res["is_synthetic_preview"] = False
+    res["synthetic_peer_count"] = 0
+    res["front_data_url"] = ""
+
+    if res.get("match_kind") == "exact_card" or not set_name or not card_number:
+        return res
+
+    try:
+        import base64
+        import io
+        import numpy as np
+        from PIL import Image
+        from Core.color_calibration import build_synthetic_parallel_preview
+        from Core.config import canonical_subset_key, norm, parse_unified_card_filename
+
+        sub_clean = str(subset_name or "Base").strip() or "Base"
+        target_sub_canon = canonical_subset_key(sub_clean, set_name)
+        base_sub_canon = canonical_subset_key("Base", set_name)
+        if not target_sub_canon or target_sub_canon == base_sub_canon:
+            return res
+
+        # Player A's own Base Front supplies the unmodified interior
+        base_res = resolve_template_reference_paths(set_name, "Base", card_number) or {}
+        base_front_abs = str(base_res.get("front_abs") or "")
+        if not base_front_abs or base_res.get("match_kind") != "exact_card":
+            return res
+        base_front_path = Path(base_front_abs)
+        if not base_front_path.is_file():
+            return res
+
+        # Peer Fronts of the requested parallel (other card numbers) live in the same set folder
+        s_dir = base_front_path.parent
+        target_cnum_norm = norm(str(card_number or "").lstrip("#"))
+        peer_paths: list[Path] = []
+        for p in sorted(s_dir.iterdir()):
+            if not p.is_file() or p.suffix.lower() not in (".jpg", ".jpeg", ".png"):
+                continue
+            parsed = parse_unified_card_filename(p.name)
+            if not parsed or parsed.get("side") != "F":
+                continue
+            if canonical_subset_key(parsed.get("subset") or "Base", set_name) != target_sub_canon:
+                continue
+            if norm(parsed.get("card_number") or "") == target_cnum_norm:
+                continue
+            peer_paths.append(p)
+            if len(peer_paths) >= 7:
+                break
+
+        if not peer_paths:
+            return res
+
+        with Image.open(base_front_path) as bim:
+            base_rgb = np.asarray(bim.convert("RGB"), dtype=np.uint8)
+
+        peer_rgbs: list[np.ndarray] = []
+        for pp in peer_paths:
+            try:
+                with Image.open(pp) as pim:
+                    peer_rgbs.append(np.asarray(pim.convert("RGB"), dtype=np.uint8))
+            except Exception:
+                continue
+
+        if not peer_rgbs:
+            return res
+
+        comp_rgb = build_synthetic_parallel_preview(base_rgb, peer_rgbs)
+        buf = io.BytesIO()
+        Image.fromarray(comp_rgb).save(buf, format="JPEG", quality=88)
+        b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+        res["front_data_url"] = f"data:image/jpeg;base64,{b64}"
+        res["is_synthetic_preview"] = True
+        res["synthetic_peer_count"] = len(peer_rgbs)
+        res["match_kind"] = "synthetic_preview"
+        res["synthetic_source_subset"] = sub_clean
+        if not res.get("back_rel") and (base_res or {}).get("back_rel"):
+            res["back_rel"] = str(base_res.get("back_rel") or "")
+            res["back_abs"] = str(base_res.get("back_abs") or "")
+    except Exception:
+        pass
+    return res
+
+
 def _get_live_lanes_and_logs() -> dict:
-    inline_tasks = _get_active_inline_tasks()
+    inline_tasks = []
+    for t in _get_active_inline_tasks():
+        cp = dict(t)
+        cp.setdefault("is_background", False)
+        inline_tasks.append(cp)
+
+    bg_tasks: list[dict] = []
+    try:
+        from Core.maintenance_scheduler import get_active_background_tasks
+        for bt in get_active_background_tasks(include_recent_seconds=12.0):
+            if isinstance(bt, dict):
+                bcp = dict(bt)
+                bcp["is_background"] = True
+                if not bcp.get("task_id"):
+                    bcp["task_id"] = str(bcp.get("run_id") or bcp.get("job_type") or "bg_task")
+                bg_tasks.append(bcp)
+    except Exception:
+        bg_tasks = []
+
+    seen_ids = {str(t.get("task_id") or "") for t in inline_tasks}
+    merged_inline = list(inline_tasks)
+    for bt in bg_tasks:
+        bid = str(bt.get("run_id") or bt.get("task_id") or "")
+        if bid and bid in seen_ids:
+            continue
+        seen_ids.add(bid)
+        entry = dict(bt)
+        if bt.get("run_id"):
+            entry["task_id"] = str(bt["run_id"])
+        merged_inline.append(entry)
+
+    live_scraper_meta: dict = {}
+    try:
+        from Core.scraper_engine import get_live_scraper_monitor_meta
+        live_scraper_meta = get_live_scraper_monitor_meta() or {}
+    except Exception:
+        live_scraper_meta = {}
+
+    cloudflare_alert = {
+        "needed": False,
+        "ts": 0.0,
+        "reason": "",
+        "proxy_profile": "",
+        "lane": "",
+    }
+    if live_scraper_meta.get("cloudflare_captcha_needed"):
+        cloudflare_alert = {
+            "needed": True,
+            "ts": float(live_scraper_meta.get("cloudflare_captcha_ts") or 0.0),
+            "reason": str(live_scraper_meta.get("cloudflare_captcha_reason") or "Manual Cloudflare verification required"),
+            "proxy_profile": str(live_scraper_meta.get("proxy_profile") or ""),
+            "lane": "",
+        }
+
+    active_processes: list[dict] = []
     try:
         import cli
         all_states = cli.get_all_lanes_state()
         safe_states = {}
+        logs_by_lane = {lk: cli.get_active_job_logs(max_lines=500, lane=lk) for lk in cli.PROCESS_LANES.keys()}
         for lk, st_obj in all_states.items():
             clean_st = {k: v for k, v in st_obj.items() if k != "parallel_workers"}
             clean_st["is_paused"] = (clean_st.get("status") == "PAUSED")
             clean_st["is_terminal"] = clean_st.get("status") in ("COMPLETED", "FAILED", "STOPPED", "INTERRUPTED")
+            clean_st.setdefault("is_background", False)
+            clean_st.setdefault("proxy_profile", "")
+            clean_st.setdefault("cloudflare_captcha_needed", False)
+            clean_st.setdefault("cloudflare_captcha_ts", 0.0)
+            clean_st.setdefault("cloudflare_captcha_reason", "")
+
+            if clean_st.get("status") in ("RUNNING", "PAUSED"):
+                lane_log_txt = str(logs_by_lane.get(lk) or "")
+                if not clean_st["cloudflare_captcha_needed"] and "[CLOUDFLARE_ACTION_REQUIRED]" in lane_log_txt:
+                    # Secondary log-marker detection if state heartbeat lagged
+                    if clean_st.get("status") == "PAUSED":
+                        clean_st["cloudflare_captcha_needed"] = True
+                        clean_st["cloudflare_captcha_ts"] = float(clean_st.get("updated_epoch") or time.time())
+                        clean_st["cloudflare_captcha_reason"] = str(clean_st.get("pause_reason") or "Manual Cloudflare verification required")
+                if clean_st["cloudflare_captcha_needed"]:
+                    cand_ts = float(clean_st.get("cloudflare_captcha_ts") or 0.0)
+                    if not cloudflare_alert["needed"] or cand_ts >= float(cloudflare_alert.get("ts") or 0.0):
+                        cloudflare_alert = {
+                            "needed": True,
+                            "ts": cand_ts,
+                            "reason": str(clean_st.get("cloudflare_captcha_reason") or clean_st.get("pause_reason") or "Manual Cloudflare verification required"),
+                            "proxy_profile": str(clean_st.get("proxy_profile") or ""),
+                            "lane": lk,
+                        }
+                active_processes.append({
+                    "id": lk,
+                    "title": str(clean_st.get("process_name") or clean_st.get("title") or lk),
+                    "job_type": str(clean_st.get("job_type") or ""),
+                    "status": str(clean_st.get("status") or ""),
+                    "is_background": False,
+                    "proxy_profile": str(clean_st.get("proxy_profile") or ""),
+                    "cloudflare_captcha_needed": bool(clean_st.get("cloudflare_captcha_needed", False)),
+                    "cloudflare_captcha_ts": float(clean_st.get("cloudflare_captcha_ts") or 0.0),
+                })
+
             clean_workers = []
             for w in st_obj.get("parallel_workers") or []:
                 if isinstance(w, dict):
                     cw = {wk: wv for wk, wv in w.items() if wk != "parallel_workers"}
                     cw["is_paused"] = (cw.get("status") == "PAUSED")
                     cw["is_terminal"] = cw.get("status") in ("COMPLETED", "FAILED", "STOPPED", "INTERRUPTED")
+                    cw.setdefault("is_background", False)
+                    cw.setdefault("proxy_profile", "")
+                    cw.setdefault("cloudflare_captcha_needed", False)
+                    cw.setdefault("cloudflare_captcha_ts", 0.0)
                     clean_workers.append(cw)
             clean_st["parallel_workers"] = clean_workers
             safe_states[lk] = clean_st
-        logs_by_lane = {lk: cli.get_active_job_logs(max_lines=500, lane=lk) for lk in cli.PROCESS_LANES.keys()}
-        return {"lanes": safe_states, "logs": logs_by_lane, "inline_tasks": inline_tasks, "runLogFiles": []}
+
+        for mt in merged_inline:
+            if mt.get("status") in ("RUNNING", "PAUSED"):
+                active_processes.append({
+                    "id": str(mt.get("task_id") or mt.get("run_id") or ""),
+                    "title": str(mt.get("title") or mt.get("process_name") or "Background Task"),
+                    "job_type": str(mt.get("job_type") or ""),
+                    "status": str(mt.get("status") or "RUNNING"),
+                    "is_background": bool(mt.get("is_background", False)),
+                    "trigger": str(mt.get("trigger") or ""),
+                    "proxy_profile": str(mt.get("proxy_profile") or ""),
+                    "cloudflare_captcha_needed": False,
+                    "cloudflare_captcha_ts": 0.0,
+                })
+
+        return {
+            "lanes": safe_states,
+            "logs": logs_by_lane,
+            "inline_tasks": merged_inline,
+            "background_tasks": bg_tasks,
+            "active_processes": active_processes,
+            "cloudflare_alert": cloudflare_alert,
+            "runLogFiles": [],
+        }
     except Exception as e:
-        return {"lanes": {}, "logs": {}, "inline_tasks": inline_tasks, "error": str(e)}
+        return {
+            "lanes": {},
+            "logs": {},
+            "inline_tasks": merged_inline,
+            "background_tasks": bg_tasks,
+            "active_processes": active_processes,
+            "cloudflare_alert": cloudflare_alert,
+            "error": str(e),
+        }
 
 
 def _normalize_player_alnum(name: str) -> str:
@@ -1840,11 +2090,10 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
             return
 
         if route == "/api/templates/lookup":
-            from Core.database import resolve_template_reference_paths
             set_n = (query.get("set") or [""])[0].strip()
             sub_n = (query.get("subset") or ["Base"])[0].strip()
             cnum_n = (query.get("cardNumber") or [""])[0].strip()
-            self._send_json(resolve_template_reference_paths(set_n, sub_n, cnum_n))
+            self._send_json(_lookup_template_with_synthetic_fallback(set_n, sub_n, cnum_n))
             return
 
         if route == "/api/expenses":
@@ -4153,6 +4402,42 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
             self._send_json({"success": True, **st})
             return
 
+        if route == "/api/maintenance/reconcile-downloads" and isinstance(payload, dict):
+            from Core.library_reconciler import reconcile_downloads_with_checklist
+
+            apply_fixes = bool(payload.get("apply", False)) or (
+                payload.get("dry_run") is not None and not bool(payload.get("dry_run"))
+            )
+            set_filter = str(payload.get("set_filter") or payload.get("set") or "").strip() or None
+            include_reviewed = bool(payload.get("include_reviewed", True))
+            title_lbl = (
+                f"Reconcile Downloads ↔ Checklist ({'Apply' if apply_fixes else 'Dry-Run'})"
+                + (f" — {set_filter}" if set_filter else "")
+            )
+            log_buf: list[str] = []
+            with _track_inline_task("reconcile_downloads", title_lbl, icon="🔁", detail="Scanning disk & checklist...") as tid:
+                def _rec_log(msg: str):
+                    log_buf.append(str(msg))
+                    _update_inline_task(tid, detail=str(msg)[:160], logs=log_buf[-200:])
+
+                try:
+                    res = reconcile_downloads_with_checklist(
+                        checklist_path=CHECKLIST_PATH,
+                        ref_dir=SET_LIBRARY_DIR,
+                        reviewed_dir=REVIEWED_CARDS_DIR if include_reviewed else None,
+                        set_filter=set_filter,
+                        apply_fixes=apply_fixes,
+                        log_cb=_rec_log,
+                    )
+                    if apply_fixes and res.get("csv_written"):
+                        with _MEM_CACHE_LOCK:
+                            _CHK_MASTER_CACHE["mtime"] = -1.0
+                            _CHK_SET_CACHE.clear()
+                    self._send_json({"success": bool(res.get("ok", True)), **res})
+                except Exception as e:
+                    self._send_json({"success": False, "ok": False, "error": str(e)}, status=500)
+            return
+
         if route == "/api/maintenance/repair-inventory-names" and isinstance(payload, dict):
             try:
                 skus_in = payload.get("skus") if isinstance(payload.get("skus"), list) else []
@@ -4230,7 +4515,7 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
             act = str(payload.get("action") or "")
             if act == "ast_audit":
                 results = []
-                for rel in ("Core/config.py", "Core/database.py", "Core/label_engine.py", "Core/scraper_engine.py", "Core/rate_learner.py", "Core/compute_backend.py", "Core/neural_vision.py", "Core/vision_grader.py", "Core/market_engine.py", "Core/sales_engine.py", "cli.py", "launch_tabulas_hub.py", "updater.py"):
+                for rel in ("Core/config.py", "Core/database.py", "Core/label_engine.py", "Core/scraper_engine.py", "Core/proxy_manager.py", "Core/library_reconciler.py", "Core/maintenance_scheduler.py", "Core/rate_learner.py", "Core/compute_backend.py", "Core/neural_vision.py", "Core/color_calibration.py", "Core/parallel_inference.py", "Core/vision_grader.py", "Core/market_engine.py", "Core/sales_engine.py", "cli.py", "launch_tabulas_hub.py", "updater.py"):
                     fp = (APP_DIR / rel) if (APP_DIR / rel).exists() else (HUB_DIR / rel)
                     if not fp.exists():
                         results.append({"file": rel, "ok": False, "message": "Missing"})
@@ -4265,6 +4550,64 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                 from Core.rate_learner import get_rate_learner
                 summary = get_rate_learner().reset_all()
                 self._send_json({"success": True, "message": "Reset Adaptive Rate Learner to clean defaults.", "rateLearner": summary})
+                return
+            elif act == "prototype_bank_stats":
+                from Core.color_calibration import LocalScannerPrototypeBank
+                from Core.config import CACHE_DIR as _CACHE_DIR
+                proto_dir = Path(_CACHE_DIR) / "Scanner_Prototypes"
+                bank = LocalScannerPrototypeBank(storage_dir=proto_dir)
+                entries = list(getattr(bank, "_meta", []) or [])
+                sets_seen = sorted({str(e.get("set_name") or "") for e in entries if e.get("set_name")})
+                total_samples = sum(int(e.get("sample_count") or 0) for e in entries)
+                self._send_json({
+                    "success": True,
+                    "storage_dir": str(proto_dir),
+                    "prototype_count": len(entries),
+                    "set_count": len(sets_seen),
+                    "total_samples": total_samples,
+                    "sets": sets_seen[:25],
+                    "message": (
+                        f"Scanner Prototype Bank: {len(entries)} prototype(s) across {len(sets_seen)} set(s) "
+                        f"({total_samples} confirmed sample(s))."
+                    ),
+                })
+                return
+            elif act == "refresh_template_cache":
+                with _MEM_CACHE_LOCK:
+                    _CHK_MASTER_CACHE["mtime"] = -1.0
+                    _CHK_SET_CACHE.clear()
+                    _DIR_MEM_CACHE["mtime"] = -1.0
+                    _INV_MEM_CACHE["mtime"] = -1.0
+                self._send_json({
+                    "success": True,
+                    "message": "Invalidated in-memory checklist, template, directory & inventory caches — next read will reload fresh from disk.",
+                })
+                return
+            elif act == "neural_index_stats":
+                from Core.config import CACHE_DIR as _CACHE_DIR
+                cdir = Path(_CACHE_DIR)
+                idx_files = []
+                if cdir.exists():
+                    for pat in ("*neural*", "*dinov2*", "*embed*", "*.npz", "*.pkl"):
+                        for p in cdir.glob(pat):
+                            if p.is_file():
+                                idx_files.append({
+                                    "name": p.name,
+                                    "size_mb": round(p.stat().st_size / (1024 * 1024), 2),
+                                })
+                # deduplicate by name
+                uniq = {f["name"]: f for f in idx_files}
+                items = sorted(uniq.values(), key=lambda x: x["name"])
+                self._send_json({
+                    "success": True,
+                    "cache_dir": str(cdir),
+                    "files": items,
+                    "message": (
+                        f"Neural & Visual Cache: {len(items)} cache file(s) ("
+                        + (", ".join(f"{f['name']} {f['size_mb']}MB" for f in items[:6]) or "none built yet")
+                        + ")."
+                    ),
+                })
                 return
             self._send_json({"success": False, "error": f"Unknown devtools action: {act}"}, status=400)
             return

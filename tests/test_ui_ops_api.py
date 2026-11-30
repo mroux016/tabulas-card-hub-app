@@ -1,0 +1,371 @@
+"""Isolated API unit tests for the UI & Operations Polish Sprint (Phase 2).
+
+Covers:
+1. POST /api/maintenance/reconcile-downloads (dry-run vs apply)
+2. GET  /api/templates/lookup (synthetic parallel preview fallback + exact match)
+3. GET  /api/batches (batch_ingest_report.json holder_badges, orphan_count, orphans)
+4. GET  /api/lanes (merged foreground CLI lanes + inline tasks + background maintenance tasks,
+   active proxy_profile, and cloudflare_captcha_needed / cloudflare_captcha_ts / cloudflare_alert)
+5. POST /api/devtools/action (prototype_bank_stats, refresh_template_cache, neural_index_stats)
+"""
+
+from __future__ import annotations
+
+import base64
+import csv
+import io
+import json
+from pathlib import Path
+from unittest import mock
+
+import numpy as np
+from PIL import Image
+
+
+def _make_rgb_image(path: Path, rgb: tuple[int, int, int], size: tuple[int, int] = (80, 112)) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    arr = np.full((size[1], size[0], 3), rgb, dtype=np.uint8)
+    Image.fromarray(arr).save(path, format="JPEG" if path.suffix.lower() in (".jpg", ".jpeg") else "PNG")
+    return path
+
+
+def _make_fake_handler(hub_mod):
+    class _FakeHandler(hub_mod._TabulasPythonApiAndReactHandler):
+        def __init__(self):
+            self.responses: list[tuple[int, object]] = []
+            self.wfile = io.BytesIO()
+
+        def _send_json(self, data, status: int = 200, no_cache: bool = False):
+            self.responses.append((status, data))
+
+    return _FakeHandler
+
+
+def _invoke_get(hub_mod, path: str):
+    cls = _make_fake_handler(hub_mod)
+    h = cls()
+    h.path = path
+    h.do_GET()
+    assert h.responses, f"No response recorded for GET {path}"
+    return h.responses[0]
+
+
+def _invoke_post(hub_mod, path: str, payload: dict):
+    cls = _make_fake_handler(hub_mod)
+    body = json.dumps(payload).encode("utf-8")
+    h = cls()
+    h.path = path
+    h.headers = {"Content-Length": str(len(body))}
+    h.rfile = io.BytesIO(body)
+    h.do_POST()
+    assert h.responses, f"No response recorded for POST {path}"
+    return h.responses[0]
+
+
+def test_reconcile_downloads_endpoint_dry_run_and_apply(tmp_path, monkeypatch):
+    import launch_tabulas_hub as hub
+
+    checklist_csv = tmp_path / "Master_Checklist.csv"
+    ref_dir = tmp_path / "Reference_Library"
+    reviewed_dir = tmp_path / "_My_Collection"
+    set_folder = ref_dir / "2025_Topps_Test"
+    set_folder.mkdir(parents=True, exist_ok=True)
+    reviewed_dir.mkdir(parents=True, exist_ok=True)
+
+    # Row 1: marked downloaded=True, but missing on disk (stale flag)
+    # Row 2: marked downloaded=False, but valid front image exists on disk (unmarked)
+    rows = [
+        {
+            "Set": "2025 Topps Test",
+            "Subset": "Base",
+            "Card Number": "1",
+            "Player": "Alice Alpha",
+            "Team": "Tigers",
+            "TCDB_CID": "10001",
+            "Front_Downloaded": "True",
+            "Back_Downloaded": "False",
+        },
+        {
+            "Set": "2025 Topps Test",
+            "Subset": "Base",
+            "Card Number": "2",
+            "Player": "Bob Beta",
+            "Team": "Tigers",
+            "TCDB_CID": "10002",
+            "Front_Downloaded": "False",
+            "Back_Downloaded": "False",
+        },
+    ]
+    with open(checklist_csv, "w", newline="", encoding="utf-8") as fh:
+        writer = csv.DictWriter(fh, fieldnames=list(rows[0].keys()))
+        writer.writeheader()
+        writer.writerows(rows)
+
+    _make_rgb_image(
+        set_folder / "[2025_Topps_Test]_[Base]_[#2]_[Bob_Beta]_[TCDB10002]_F.jpg",
+        (40, 120, 200),
+    )
+    # Orphan image with no matching checklist row
+    _make_rgb_image(
+        set_folder / "[2025_Topps_Test]_[Base]_[#999]_[Unknown_Player]_[TCDB99999]_F.jpg",
+        (200, 60, 60),
+    )
+
+    monkeypatch.setattr(hub, "CHECKLIST_PATH", checklist_csv)
+    monkeypatch.setattr(hub, "SET_LIBRARY_DIR", ref_dir)
+    monkeypatch.setattr(hub, "REVIEWED_CARDS_DIR", reviewed_dir)
+    monkeypatch.setattr(hub, "_log_ui_action_to_file", lambda *_a, **_kw: None)
+
+    # 1. Dry-run preview
+    status_dry, data_dry = _invoke_post(
+        hub,
+        "/api/maintenance/reconcile-downloads",
+        {"dry_run": True, "apply": False, "include_reviewed": True},
+    )
+    assert status_dry == 200
+    assert data_dry["success"] is True
+    assert data_dry["dry_run"] is True
+    assert data_dry["applied"] is False
+    assert data_dry["checked_rows"] == 2
+    assert data_dry["missing_on_disk_count"] >= 1
+    assert data_dry["unmarked_on_checklist_count"] >= 1
+    assert data_dry["unaccounted_on_disk_count"] >= 1
+
+    # Verify CSV untouched during dry-run
+    with open(checklist_csv, "r", encoding="utf-8") as fh:
+        dry_rows = list(csv.DictReader(fh))
+    assert dry_rows[0]["Front_Downloaded"] == "True"
+    assert dry_rows[1]["Front_Downloaded"] == "False"
+
+    # 2. Apply fixes atomically
+    status_app, data_app = _invoke_post(
+        hub,
+        "/api/maintenance/reconcile-downloads",
+        {"dry_run": False, "apply": True, "include_reviewed": True},
+    )
+    assert status_app == 200
+    assert data_app["success"] is True
+    assert data_app["applied"] is True
+    assert data_app["csv_written"] is True
+    assert data_app["fixed_count"] >= 2
+
+    with open(checklist_csv, "r", encoding="utf-8") as fh:
+        applied_rows = list(csv.DictReader(fh))
+    assert applied_rows[0]["Front_Downloaded"] == "No"
+    assert applied_rows[1]["Front_Downloaded"] == "Yes"
+
+
+def test_templates_lookup_synthetic_parallel_preview_fallback(tmp_path, monkeypatch):
+    import Core.database as db
+    import launch_tabulas_hub as hub
+
+    ref_dir = tmp_path / "Reference_Library"
+    set_dir = ref_dir / "2025_Topps_Chrome"
+    set_dir.mkdir(parents=True, exist_ok=True)
+
+    # Player #10 has Base Front + Back, but NO Gold Refractor image
+    _make_rgb_image(
+        set_dir / "[2025_Topps_Chrome]_[Base]_[#10]_[Jane_Doe]_[TCDB50010]_F.jpg",
+        (30, 60, 180),
+    )
+    _make_rgb_image(
+        set_dir / "[2025_Topps_Chrome]_[Base]_[#10]_[Jane_Doe]_[TCDB50010]_B.jpg",
+        (90, 90, 90),
+    )
+    # Two peer cards (#11, #12) DO have Gold Refractor Front images
+    _make_rgb_image(
+        set_dir / "[2025_Topps_Chrome]_[Gold_Refractor]_[#11]_[Peer_One]_[TCDB50011]_F.jpg",
+        (220, 185, 40),
+    )
+    _make_rgb_image(
+        set_dir / "[2025_Topps_Chrome]_[Gold_Refractor]_[#12]_[Peer_Two]_[TCDB50012]_F.jpg",
+        (230, 190, 50),
+    )
+
+    monkeypatch.setattr(db, "REFERENCE_TEMPLATES_DIR", ref_dir)
+    monkeypatch.setattr(hub, "SET_LIBRARY_DIR", ref_dir)
+    monkeypatch.setattr(hub, "_log_ui_action_to_file", lambda *_a, **_kw: None)
+
+    # 1. Exact Base lookup -> no synthetic preview
+    st_base, res_base = _invoke_get(
+        hub, "/api/templates/lookup?set=2025%20Topps%20Chrome&subset=Base&cardNumber=10"
+    )
+    assert st_base == 200
+    assert res_base["match_kind"] == "exact_card"
+    assert res_base["is_synthetic_preview"] is False
+    assert res_base["synthetic_peer_count"] == 0
+
+    # 2. Missing exact Gold Refractor for #10 -> triggers synthetic peer preview from Base #10 + 2 peers
+    st_syn, res_syn = _invoke_get(
+        hub, "/api/templates/lookup?set=2025%20Topps%20Chrome&subset=Gold%20Refractor&cardNumber=10"
+    )
+    assert st_syn == 200
+    assert res_syn["is_synthetic_preview"] is True
+    assert res_syn["synthetic_peer_count"] == 2
+    assert res_syn["match_kind"] == "synthetic_preview"
+    assert res_syn["front_data_url"].startswith("data:image/jpeg;base64,")
+    raw_b64 = res_syn["front_data_url"].split(",", 1)[1]
+    decoded = base64.b64decode(raw_b64)
+    with Image.open(io.BytesIO(decoded)) as im:
+        assert im.size == (80, 112)
+
+
+def test_batches_endpoint_surfaces_batch_ingest_report(tmp_path, monkeypatch):
+    import launch_tabulas_hub as hub
+
+    batches_root = tmp_path / "Batches"
+    b1 = batches_root / "Batch_2025_V2"
+    b1.mkdir(parents=True, exist_ok=True)
+
+    with open(b1 / "Batch_Inventory_Manifest.csv", "w", newline="", encoding="utf-8") as fh:
+        writer = csv.DictWriter(
+            fh,
+            fieldnames=["SKU", "Set", "Subset_Parallel", "Card_Number", "Player", "OCR_Confidence", "Needs_Review"],
+        )
+        writer.writeheader()
+        writer.writerow({
+            "SKU": "1000001",
+            "Set": "2025 Topps",
+            "Subset_Parallel": "Base",
+            "Card_Number": "#1",
+            "Player": "Test Player",
+            "OCR_Confidence": "200",
+            "Needs_Review": "False",
+        })
+
+    ingest_report = {
+        "schema_version": 1,
+        "batch_name": "Batch_2025_V2",
+        "holder_counts": {"penny_sleeve": 3, "toploader": 1},
+        "holder_badges": ["PS:3", "TL:1"],
+        "orphan_count": 2,
+        "orphans": [
+            {"file": "scan_009.png", "path": str(b1 / "scan_009.png"), "reason": "unpaired trailing image"},
+            {"file": "scan_011.jpg", "path": str(b1 / "scan_011.jpg"), "reason": "unpaired trailing image"},
+        ],
+    }
+    (b1 / "batch_ingest_report.json").write_text(json.dumps(ingest_report), encoding="utf-8")
+
+    # Second batch without an ingest report (legacy compatibility)
+    b2 = batches_root / "Batch_Legacy"
+    b2.mkdir(parents=True, exist_ok=True)
+    with open(b2 / "Batch_Inventory_Manifest.csv", "w", newline="", encoding="utf-8") as fh:
+        writer = csv.DictWriter(fh, fieldnames=["SKU", "OCR_Confidence", "Needs_Review"])
+        writer.writeheader()
+        writer.writerow({"SKU": "1000002", "OCR_Confidence": "195", "Needs_Review": "False"})
+
+    monkeypatch.setattr(hub, "BATCHES_DIR", batches_root)
+    monkeypatch.setattr(hub, "_log_ui_action_to_file", lambda *_a, **_kw: None)
+
+    st, payload = _invoke_get(hub, "/api/batches")
+    assert st == 200
+    assert isinstance(payload, list)
+    by_name = {b["batchName"]: b for b in payload}
+    assert "Batch_2025_V2" in by_name
+    assert by_name["Batch_2025_V2"]["holder_badges"] == ["PS:3", "TL:1"]
+    assert by_name["Batch_2025_V2"]["holderBadges"] == ["PS:3", "TL:1"]
+    assert by_name["Batch_2025_V2"]["orphan_count"] == 2
+    assert len(by_name["Batch_2025_V2"]["orphans"]) == 2
+    assert by_name["Batch_2025_V2"]["ingest_report"]["batch_name"] == "Batch_2025_V2"
+
+    assert by_name["Batch_Legacy"]["holder_badges"] == []
+    assert by_name["Batch_Legacy"]["orphan_count"] == 0
+    assert by_name["Batch_Legacy"]["orphans"] == []
+
+
+def test_lanes_monitor_merges_foreground_and_background_tasks_with_proxy_and_cf_alert(monkeypatch):
+    import cli
+    import Core.maintenance_scheduler as ms
+    import Core.scraper_engine as se
+    import launch_tabulas_hub as hub
+
+    ms.clear_background_task_registry()
+    se.clear_cloudflare_action_required()
+
+    bg_run_id = ms.register_background_task(
+        task_id="neural_index_sync",
+        job_type="neural_index_sync",
+        title="Neural Embedding Cache & Visual Index Rebuild",
+        icon="🧬",
+        trigger="scheduled",
+        detail="Embedding 120 new images...",
+    )
+    ms.update_background_task(bg_run_id, current=30, total=120, log_line="Processed 30/120 images")
+
+    fake_lanes = {
+        "slot_1": {
+            "lane": "slot_1",
+            "base_lane": "slot_1",
+            "status": "PAUSED",
+            "job_type": "tcdb_scrape",
+            "title": "TCDB Image Scraper",
+            "process_name": "TCDB Image Scraper",
+            "percent": 42,
+            "current_item": "Waiting for manual Cloudflare verification",
+            "pause_reason": "Cloudflare challenge requires user attention",
+            "proxy_profile": "wp1 (wg_ca) (127.0.0.1:8881)",
+            "proxy_switch_count": 2,
+            "cloudflare_captcha_needed": True,
+            "cloudflare_captcha_ts": 1700001234.5,
+            "cloudflare_captcha_reason": "Manual Cloudflare verification needed",
+            "parallel_workers": [],
+        }
+    }
+
+    inline_tid = hub._begin_inline_task("reconcile_downloads", "Reconcile Dry-Run", icon="🔁", detail="Scanning...")
+    try:
+        with mock.patch.object(cli, "get_all_lanes_state", return_value=fake_lanes), \
+             mock.patch.object(cli, "PROCESS_LANES", {"slot_1": {"short_name": "Worker 1", "icon": "⚡"}}), \
+             mock.patch.object(cli, "get_active_job_logs", return_value="[CLOUDFLARE_ACTION_REQUIRED] Manual check"), \
+             mock.patch.object(hub, "_log_ui_action_to_file", lambda *_a, **_kw: None):
+            st, data = _invoke_get(hub, "/api/lanes")
+    finally:
+        hub._end_inline_task(inline_tid)
+        ms.finish_background_task(bg_run_id, status="COMPLETED")
+        ms.clear_background_task_registry()
+
+    assert st == 200
+    # Foreground CLI lane preserves proxy_profile & Cloudflare alert fields
+    s1 = data["lanes"]["slot_1"]
+    assert s1["proxy_profile"] == "wp1 (wg_ca) (127.0.0.1:8881)"
+    assert s1["cloudflare_captcha_needed"] is True
+    assert s1["cloudflare_captcha_ts"] == 1700001234.5
+
+    # Top-level cloudflare_alert summary is populated
+    assert data["cloudflare_alert"]["needed"] is True
+    assert data["cloudflare_alert"]["ts"] == 1700001234.5
+    assert data["cloudflare_alert"]["lane"] == "slot_1"
+    assert data["cloudflare_alert"]["proxy_profile"] == "wp1 (wg_ca) (127.0.0.1:8881)"
+
+    # Merged inline_tasks contains BOTH the foreground inline task and the background scheduled task
+    by_id = {t.get("task_id"): t for t in data["inline_tasks"]}
+    assert inline_tid in by_id and by_id[inline_tid]["is_background"] is False
+    assert bg_run_id in by_id and by_id[bg_run_id]["is_background"] is True
+    assert by_id[bg_run_id]["trigger"] == "scheduled"
+    assert any("Processed 30/120 images" in ln for ln in (by_id[bg_run_id].get("logs") or []))
+
+    # Unified active_processes includes CLI lane, inline task, and background task
+    proc_ids = {p["id"] for p in data["active_processes"]}
+    assert {"slot_1", inline_tid, bg_run_id}.issubset(proc_ids)
+
+
+def test_devtools_refresh_and_stats_actions(tmp_path, monkeypatch):
+    import Core.config as cfg
+    import launch_tabulas_hub as hub
+
+    cache_dir = tmp_path / "Cache"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    (cache_dir / "dinov2_neural_index.npz").write_bytes(b"0" * 1024)
+
+    monkeypatch.setattr(cfg, "CACHE_DIR", cache_dir)
+    monkeypatch.setattr(hub, "_log_ui_action_to_file", lambda *_a, **_kw: None)
+
+    st1, r1 = _invoke_post(hub, "/api/devtools/action", {"action": "prototype_bank_stats"})
+    assert st1 == 200 and r1["success"] is True and r1["prototype_count"] == 0
+
+    st2, r2 = _invoke_post(hub, "/api/devtools/action", {"action": "refresh_template_cache"})
+    assert st2 == 200 and r2["success"] is True
+
+    st3, r3 = _invoke_post(hub, "/api/devtools/action", {"action": "neural_index_stats"})
+    assert st3 == 200 and r3["success"] is True
+    assert any(f["name"] == "dinov2_neural_index.npz" for f in r3["files"])
