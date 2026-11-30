@@ -11,7 +11,8 @@ import numpy as np
 import pytest
 from PIL import Image
 
-from tools.benchmark_card_id_v2 import main, run_benchmark
+import tools.benchmark_card_id_v2 as bench_mod
+from tools.benchmark_card_id_v2 import _iter_front_card_files, main, run_benchmark
 
 
 # ==============================================================================
@@ -492,3 +493,398 @@ def test_benchmark_direct_script_invocation(tmp_path: Path) -> None:
     assert payload["zeroshot_masked_parallel_top1"] == 1.0
     # Ensure isolated_base was NEVER created by ensure_directories()
     assert not (tmp_path / "isolated_base").exists()
+
+
+def test_benchmark_model_path_forwarding_and_missing_fallback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    Verifies `--model-path` is passed directly into `PatchEmbeddingExtractor(model_path=...)`
+    and falls back cleanly to offline mode when omitted or pointing to a missing file.
+    """
+    scans_dir, ref_dir = _build_synthetic_benchmark_fixture(tmp_path)
+    missing_model = tmp_path / "nonexistent_models" / "dinov2_vits14.onnx"
+    out_json = tmp_path / "missing_model_report.json"
+
+    observed_model_paths: list[Path | None] = []
+    real_extractor_cls = bench_mod.PatchEmbeddingExtractor
+
+    class _SpyExtractor(real_extractor_cls):
+        def __init__(self, *args, **kwargs) -> None:
+            observed_model_paths.append(kwargs.get("model_path"))
+            super().__init__(*args, **kwargs)
+
+    monkeypatch.setattr(bench_mod, "PatchEmbeddingExtractor", _SpyExtractor)
+
+    # 1. Explicit non-existent --model-path via CLI: forwarded directly & falls back cleanly
+    rc = main(
+        [
+            "--scans-dir",
+            str(scans_dir),
+            "--ref-dir",
+            str(ref_dir),
+            "--set-filter",
+            "2026 Bowman Baseball",
+            "--model-path",
+            str(missing_model),
+            "--out-json",
+            str(out_json),
+        ]
+    )
+    assert rc == 0
+    assert observed_model_paths == [missing_model]
+    report = json.loads(out_json.read_text(encoding="utf-8"))
+    assert report["model_path"] == str(missing_model)
+    assert report["backend_mode"] == "offline_fallback"
+    assert report["provider"] == "offline_cpu"
+    assert report["base_top1"] == 1.0
+    assert report["exact_parallel_top1"] == 1.0
+    assert report["zeroshot_masked_parallel_top1"] == 1.0
+
+    # 2. Omitted --model-path: forwarded as None & runs cleanly offline
+    observed_model_paths.clear()
+    rep_omitted = run_benchmark(
+        scans_dir=scans_dir,
+        ref_dir=ref_dir,
+        set_filter="2026 Bowman Baseball",
+        print_summary=False,
+    )
+    assert observed_model_paths == [None]
+    assert rep_omitted["backend_mode"] == "offline_fallback"
+    assert rep_omitted["provider"] == "offline_cpu"
+    assert rep_omitted["base_top1"] == 1.0
+
+
+def test_benchmark_stratified_sampling_and_parallels_only(tmp_path: Path) -> None:
+    """
+    Verifies `--max-base`, `--max-parallels`, `--parallels-only`, and harmonious
+    interaction with `--max-cards` when alphabetical ordering places all Base cards first.
+    """
+    scans_dir, ref_dir = _build_synthetic_benchmark_fixture(tmp_path)
+    topps_scan_sub = scans_dir / "2026_Topps_Baseball"
+
+    # Add 3 extra Base scans (total 4 Base scans) + 1 extra Parallel scan (total 4 Parallel scans)
+    # In sorted order, all 4 `[Base]` files precede `[Black_Sandglitter]` / `[Orange_*]`.
+    extra_base_players = [
+        (2, "11", "Player_B", "2000011"),
+        (3, "12", "Player_C", "2000012"),
+        (4, "13", "Player_D", "2000013"),
+    ]
+    for idx, (p_seed, cnum, pname, sku) in enumerate(extra_base_players):
+        rgb = _render_parallel_card(
+            player_seed=p_seed,
+            parallel_style="Base",
+            scan_seed=6100 + idx,
+            darken_factor=0.85,
+            noise_sigma=1.5,
+        )
+        _save_img(
+            topps_scan_sub / f"[2026_Topps_Baseball]_[Base]_[#{cnum}]_[{pname}]_[{sku}]_F.png",
+            rgb,
+        )
+
+    extra_parallel_rgb = _render_parallel_card(
+        player_seed=2,
+        parallel_style="Orange Sandglitter",
+        scan_seed=6200,
+        darken_factor=0.85,
+        noise_sigma=1.5,
+    )
+    _save_img(
+        topps_scan_sub
+        / "[2026_Topps_Baseball]_[Orange_Sandglitter]_[#11]_[Player_B]_[2000021]_F.png",
+        extra_parallel_rgb,
+    )
+
+    # Baseline unstratified --max-cards 3 takes first 3 alphabetical (all Base)
+    rep_legacy = run_benchmark(
+        scans_dir=scans_dir,
+        ref_dir=ref_dir,
+        set_filter="2026 Topps Baseball",
+        max_cards=3,
+        print_summary=False,
+    )
+    assert rep_legacy["evaluated_cards"] == 3
+    assert rep_legacy["base_count"] == 3
+    assert rep_legacy["parallel_count"] == 0
+
+    # 1. Stratified CLI: --max-base 2 --max-parallels 2
+    out_strat = tmp_path / "stratified.json"
+    rc = main(
+        [
+            "--scans-dir",
+            str(scans_dir),
+            "--ref-dir",
+            str(ref_dir),
+            "--set-filter",
+            "2026 Topps Baseball",
+            "--max-base",
+            "2",
+            "--max-parallels",
+            "2",
+            "--out-json",
+            str(out_strat),
+        ]
+    )
+    assert rc == 0
+    rep_strat = json.loads(out_strat.read_text(encoding="utf-8"))
+    assert rep_strat["evaluated_cards"] == 4
+    assert rep_strat["base_count"] == 2
+    assert rep_strat["parallel_count"] == 2
+    assert rep_strat["max_base"] == 2
+    assert rep_strat["max_parallels"] == 2
+    assert rep_strat["parallels_only"] is False
+    assert rep_strat["base_top1"] == 1.0
+    assert rep_strat["exact_parallel_top1"] == 1.0
+    assert rep_strat["zeroshot_masked_parallel_top1"] == 1.0
+
+    # 2. --parallels-only CLI excludes all Base cards cleanly
+    out_ponly = tmp_path / "parallels_only.json"
+    rc_ponly = main(
+        [
+            "--scans-dir",
+            str(scans_dir),
+            "--ref-dir",
+            str(ref_dir),
+            "--set-filter",
+            "2026 Topps Baseball",
+            "--parallels-only",
+            "--out-json",
+            str(out_ponly),
+        ]
+    )
+    assert rc_ponly == 0
+    rep_ponly = json.loads(out_ponly.read_text(encoding="utf-8"))
+    assert rep_ponly["base_count"] == 0
+    assert rep_ponly["parallel_count"] == 4
+    assert rep_ponly["evaluated_cards"] == 4
+    assert rep_ponly["parallels_only"] is True
+    assert rep_ponly["exact_parallel_top1"] == 1.0
+    assert rep_ponly["zeroshot_masked_parallel_top1"] == 1.0
+
+    # 3. --parallels-only combined with --max-parallels
+    rep_ponly_cap = run_benchmark(
+        scans_dir=scans_dir,
+        ref_dir=ref_dir,
+        set_filter="2026 Topps Baseball",
+        parallels_only=True,
+        max_parallels=2,
+        print_summary=False,
+    )
+    assert rep_ponly_cap["base_count"] == 0
+    assert rep_ponly_cap["parallel_count"] == 2
+    assert rep_ponly_cap["evaluated_cards"] == 2
+
+    # 4. --max-base 0 --max-parallels 3 selects only 3 parallels
+    rep_zero_base = run_benchmark(
+        scans_dir=scans_dir,
+        ref_dir=ref_dir,
+        set_filter="2026 Topps Baseball",
+        max_base=0,
+        max_parallels=3,
+        print_summary=False,
+    )
+    assert rep_zero_base["base_count"] == 0
+    assert rep_zero_base["parallel_count"] == 3
+    assert rep_zero_base["evaluated_cards"] == 3
+
+    # 5. Harmonious interaction: --max-base 3 --max-parallels 3 --max-cards 4 -> 2 Base + 2 Parallel
+    rep_harmony = run_benchmark(
+        scans_dir=scans_dir,
+        ref_dir=ref_dir,
+        set_filter="2026 Topps Baseball",
+        max_base=3,
+        max_parallels=3,
+        max_cards=4,
+        print_summary=False,
+    )
+    assert rep_harmony["evaluated_cards"] == 4
+    assert rep_harmony["base_count"] == 2
+    assert rep_harmony["parallel_count"] == 2
+
+    # 6. --parallels-only combined with --max-cards 2 -> 0 Base + 2 Parallel
+    rep_ponly_max_cards = run_benchmark(
+        scans_dir=scans_dir,
+        ref_dir=ref_dir,
+        set_filter="2026 Topps Baseball",
+        parallels_only=True,
+        max_cards=2,
+        print_summary=False,
+    )
+    assert rep_ponly_max_cards["base_count"] == 0
+    assert rep_ponly_max_cards["parallel_count"] == 2
+    assert rep_ponly_max_cards["evaluated_cards"] == 2
+
+
+def test_benchmark_png_jpg_jpeg_discovery_and_corner_sheet_skip(tmp_path: Path) -> None:
+    """
+    Verifies case-insensitive `.png`, `.jpg`, `.jpeg` discovery for both scans and
+    references while skipping `_C.` corner sheets and `_B.` back images.
+    """
+    scans_dir = tmp_path / "mixed_scans"
+    ref_dir = tmp_path / "mixed_refs"
+    set_ref = ref_dir / "2026_Topps_Baseball"
+    set_scan = scans_dir / "2026_Topps_Baseball"
+
+    styles = [
+        ("Base", "Base"),
+        ("Orange Rainbow Foil", "Orange_Rainbow_Foil"),
+        ("Black Sandglitter", "Black_Sandglitter"),
+        ("Orange Sandglitter", "Orange_Sandglitter"),
+    ]
+    ref_exts = [".png", ".PNG", ".jpg", ".JPG", ".jpeg", ".JPEG"]
+    players = [
+        (1, "10", "Player_A"),
+        (2, "11", "Player_B"),
+        (3, "12", "Player_C"),
+        (4, "13", "Player_D"),
+    ]
+
+    cid = 301
+    for p_idx, (p_seed, cnum, pname) in enumerate(players):
+        for s_idx, (style_label, style_slug) in enumerate(styles):
+            ext = ref_exts[(p_idx * len(styles) + s_idx) % len(ref_exts)]
+            rgb = _render_parallel_card(player_seed=p_seed, parallel_style=style_label, scan_seed=cid)
+            _save_img(
+                set_ref
+                / f"[2026_Topps_Baseball]_[{style_slug}]_[#{cnum}]_[{pname}]_[TCDB{cid}]_F{ext}",
+                rgb,
+            )
+            cid += 1
+
+    # Add corner-sheet and back decoys in ref_dir across all extensions & cases
+    decoy_rgb = _render_parallel_card(player_seed=1, parallel_style="Base", scan_seed=901)
+    for ext in (".png", ".PNG", ".jpg", ".JPG", ".jpeg", ".JPEG"):
+        _save_img(
+            set_ref / f"[2026_Topps_Baseball]_[Base]_[#10]_[Player_A]_[TCDB901]_C{ext}",
+            decoy_rgb,
+        )
+        _save_img(
+            set_ref / f"[2026_Topps_Baseball]_[Base]_[#10]_[Player_A]_[TCDB902]_B{ext}",
+            decoy_rgb,
+        )
+    _save_img(
+        set_ref / "[2026_Topps_Baseball]_[Base]_[#10]_[Player_A]_[TCDB903]_c.png",
+        decoy_rgb,
+    )
+
+    # Create front scans across .png, .PNG, .jpg, .JPEG
+    scan_specs = [
+        ("Base", "Base", ".png", "3000001"),
+        ("Orange Rainbow Foil", "Orange_Rainbow_Foil", ".PNG", "3000002"),
+        ("Black Sandglitter", "Black_Sandglitter", ".jpg", "3000003"),
+        ("Orange Sandglitter", "Orange_Sandglitter", ".JPEG", "3000004"),
+    ]
+    for idx, (style_label, style_slug, ext, sku) in enumerate(scan_specs):
+        rgb = _render_parallel_card(
+            player_seed=1,
+            parallel_style=style_label,
+            scan_seed=7100 + idx,
+            darken_factor=0.86,
+            noise_sigma=1.4,
+        )
+        _save_img(
+            set_scan
+            / f"[2026_Topps_Baseball]_[{style_slug}]_[#10]_[Player_A]_[{sku}]_F{ext}",
+            rgb,
+        )
+
+    # Add corner-sheet and back decoys in scans_dir across all extensions & cases
+    for ext in (".png", ".PNG", ".jpg", ".JPG", ".jpeg", ".JPEG"):
+        _save_img(
+            set_scan / f"[2026_Topps_Baseball]_[Base]_[#10]_[Player_A]_[3000001]_C{ext}",
+            decoy_rgb,
+        )
+        _save_img(
+            set_scan / f"[2026_Topps_Baseball]_[Base]_[#10]_[Player_A]_[3000001]_B{ext}",
+            decoy_rgb,
+        )
+    _save_img(
+        set_scan / "[2026_Topps_Baseball]_[Base]_[#10]_[Player_A]_[3000099]_c.png",
+        decoy_rgb,
+    )
+
+    discovered_refs = _iter_front_card_files(ref_dir)
+    discovered_scans = _iter_front_card_files(scans_dir)
+    assert len(discovered_refs) == len(players) * len(styles)
+    assert len(discovered_scans) == len(scan_specs)
+    assert all(not r.path.stem.upper().endswith("_C") for r in discovered_refs)
+    assert all(not s.path.stem.upper().endswith("_C") for s in discovered_scans)
+    assert {s.path.suffix.lower() for s in discovered_scans} == {".png", ".jpg", ".jpeg"}
+    assert {r.path.suffix.lower() for r in discovered_refs} == {".png", ".jpg", ".jpeg"}
+
+    scans_before = _snapshot_tree(scans_dir)
+    refs_before = _snapshot_tree(ref_dir)
+
+    report = run_benchmark(
+        scans_dir=scans_dir,
+        ref_dir=ref_dir,
+        print_summary=False,
+    )
+    assert report["evaluated_cards"] == 4
+    assert report["base_count"] == 1
+    assert report["parallel_count"] == 3
+    assert report["base_top1"] == 1.0
+    assert report["exact_parallel_top1"] == 1.0
+    assert report["zeroshot_masked_parallel_top1"] == 1.0
+    assert _snapshot_tree(scans_dir) == scans_before
+    assert _snapshot_tree(ref_dir) == refs_before
+
+
+def test_benchmark_reuses_single_inferencer_instance_per_run(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    Confirms `run_benchmark` instantiates a single `ZeroShotParallelInferencer` once
+    per run and reuses that exact instance across all Base and Parallel cards.
+    """
+    scans_dir, ref_dir = _build_synthetic_benchmark_fixture(tmp_path)
+
+    real_inferencer_cls = bench_mod.ZeroShotParallelInferencer
+    created_ids: list[int] = []
+    infer_instance_ids: list[int] = []
+
+    class _TrackingInferencer(real_inferencer_cls):
+        def __init__(self, *args, **kwargs) -> None:
+            super().__init__(*args, **kwargs)
+            created_ids.append(id(self))
+
+        def infer(self, *args, **kwargs):
+            infer_instance_ids.append(id(self))
+            return super().infer(*args, **kwargs)
+
+    monkeypatch.setattr(bench_mod, "ZeroShotParallelInferencer", _TrackingInferencer)
+
+    report = run_benchmark(
+        scans_dir=scans_dir,
+        ref_dir=ref_dir,
+        set_filter="2026 Topps Baseball",
+        print_summary=False,
+    )
+    assert report["base_count"] == 1
+    assert report["parallel_count"] == 3
+    # Exactly ONE inferencer instantiated for the entire run
+    assert len(created_ids) == 1
+    # 1 base call + 2 calls per parallel (exact + masked) = 7 calls on the SAME instance
+    assert len(infer_instance_ids) == 1 + 2 * 3
+    assert set(infer_instance_ids) == {created_ids[0]}
+
+    # Also verify caller-supplied inferencer is reused directly with zero extra instantiations
+    created_ids.clear()
+    infer_instance_ids.clear()
+    supplied = _TrackingInferencer()
+    assert len(created_ids) == 1
+
+    rep_supplied = run_benchmark(
+        scans_dir=scans_dir,
+        ref_dir=ref_dir,
+        set_filter="2026 Bowman Baseball",
+        inferencer=supplied,
+        print_summary=False,
+    )
+    assert rep_supplied["evaluated_cards"] == 2
+    assert len(created_ids) == 1
+    assert len(infer_instance_ids) == 1 + 2 * 1
+    assert set(infer_instance_ids) == {id(supplied)}

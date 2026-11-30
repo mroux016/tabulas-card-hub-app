@@ -39,6 +39,7 @@ from Core.config import (
 )
 from Core.parallel_inference import (
     ParallelCandidateScore,
+    PatchEmbeddingExtractor,
     ZeroShotParallelInferencer,
     decompose_parallel_name,
 )
@@ -61,10 +62,16 @@ class _ParsedCardFile:
     sku: str
 
 
+def _is_corner_sheet_file(path: Path) -> bool:
+    """Returns True for corner-sheet artifacts (`*_C.jpg`, `*_C.png`, `*_C.jpeg`, case-insensitive)."""
+    return path.stem.upper().endswith("_C")
+
+
 def _iter_front_card_files(root_dir: Path) -> list[_ParsedCardFile]:
     """
     Recursively discovers front card image files matching unified naming
-    `[Set]_[Subset]_[#Card]_[Player]_[ID]_F.(jpg|jpeg|png)` in deterministic sorted order.
+    `[Set]_[Subset]_[#Card]_[Player]_[ID]_F.(jpg|jpeg|png)` (case-insensitive)
+    in deterministic sorted order while skipping `_C.*` corner sheets and `_B.*` backs.
     Strictly read-only.
     """
     root = Path(root_dir)
@@ -76,6 +83,8 @@ def _iter_front_card_files(root_dir: Path) -> list[_ParsedCardFile]:
         if not path.is_file():
             continue
         if path.suffix.lower() not in _IMAGE_EXTS:
+            continue
+        if _is_corner_sheet_file(path):
             continue
         candidates.append(path)
 
@@ -259,6 +268,73 @@ def _format_summary_table(report: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def _is_base_scan(scan: _ParsedCardFile, taxonomy: dict[str, Any]) -> bool:
+    return (
+        scan.subset_key == "BASE"
+        or decompose_parallel_name(scan.subset_name, taxonomy=taxonomy).is_base
+    )
+
+
+def _select_eval_scans(
+    scans: Sequence[_ParsedCardFile],
+    taxonomy: dict[str, Any],
+    max_cards: int = 0,
+    max_base: Optional[int] = None,
+    max_parallels: Optional[int] = None,
+    parallels_only: bool = False,
+) -> list[_ParsedCardFile]:
+    """
+    Deterministically selects evaluation scans with optional stratified sampling:
+      - When `parallels_only` is False and neither `max_base` nor `max_parallels` is set,
+        preserves legacy sorted slicing via `max_cards`.
+      - When `parallels_only` is True, excludes all Base scans.
+      - When `max_base` and/or `max_parallels` are provided, caps each stratum
+        deterministically; if `max_cards > 0` is smaller than the combined strata,
+        balances across active strata via round-robin and restores original sorted
+        order to preserve per-set reference cache locality.
+    """
+    cap = max(0, int(max_cards or 0))
+    base_cap = None if max_base is None else max(0, int(max_base))
+    parallel_cap = None if max_parallels is None else max(0, int(max_parallels))
+
+    if not parallels_only and base_cap is None and parallel_cap is None:
+        selected = list(scans)
+        return selected[:cap] if cap > 0 else selected
+
+    indexed = list(enumerate(scans))
+    base_items = [(idx, s) for idx, s in indexed if _is_base_scan(s, taxonomy)]
+    parallel_items = [(idx, s) for idx, s in indexed if not _is_base_scan(s, taxonomy)]
+
+    if parallels_only:
+        chosen_base: list[tuple[int, _ParsedCardFile]] = []
+    elif base_cap is not None:
+        chosen_base = base_items[:base_cap]
+    else:
+        chosen_base = base_items
+
+    if parallel_cap is not None:
+        chosen_parallels = parallel_items[:parallel_cap]
+    else:
+        chosen_parallels = parallel_items
+
+    if cap > 0 and (len(chosen_base) + len(chosen_parallels) > cap):
+        combined: list[tuple[int, _ParsedCardFile]] = []
+        bi = 0
+        pi = 0
+        while len(combined) < cap and (bi < len(chosen_base) or pi < len(chosen_parallels)):
+            if bi < len(chosen_base) and len(combined) < cap:
+                combined.append(chosen_base[bi])
+                bi += 1
+            if pi < len(chosen_parallels) and len(combined) < cap:
+                combined.append(chosen_parallels[pi])
+                pi += 1
+    else:
+        combined = chosen_base + chosen_parallels
+
+    combined.sort(key=lambda item: item[0])
+    return [item[1] for item in combined]
+
+
 def run_benchmark(
     scans_dir: Path | str,
     ref_dir: Path | str,
@@ -268,6 +344,10 @@ def run_benchmark(
     inferencer: Optional[ZeroShotParallelInferencer] = None,
     max_peers: int = 12,
     print_summary: bool = True,
+    model_path: Optional[Path | str] = None,
+    max_base: Optional[int] = None,
+    max_parallels: Optional[int] = None,
+    parallels_only: bool = False,
 ) -> dict[str, Any]:
     """
     Runs the strictly read-only Card ID v2 benchmark over `scans_dir` against `ref_dir`.
@@ -313,13 +393,30 @@ def run_benchmark(
         cands.extend(others)
         candidates_by_set[s_key] = cands
 
-    # Apply --set-filter then deterministic --max-cards cap
-    eval_scans = [s for s in all_scans if _matches_set_filter(s, set_filter)]
-    cap = int(max_cards or 0)
-    if cap > 0:
-        eval_scans = eval_scans[:cap]
+    # Instantiate a single ZeroShotParallelInferencer per run so in-memory reference
+    # embedding caching is shared across all cards in this benchmark run.
+    resolved_model_path: Optional[Path] = None
+    if model_path is not None and str(model_path).strip():
+        resolved_model_path = Path(str(model_path).strip())
 
-    engine = inferencer if inferencer is not None else ZeroShotParallelInferencer()
+    if inferencer is not None:
+        engine = inferencer
+    else:
+        extractor = PatchEmbeddingExtractor(model_path=resolved_model_path)
+        engine = ZeroShotParallelInferencer(extractor=extractor)
+
+    # Apply --set-filter then deterministic stratified sampling / --max-cards cap
+    filtered_scans = [s for s in all_scans if _matches_set_filter(s, set_filter)]
+    cap = max(0, int(max_cards or 0))
+    eval_scans = _select_eval_scans(
+        scans=filtered_scans,
+        taxonomy=engine.taxonomy,
+        max_cards=cap,
+        max_base=max_base,
+        max_parallels=max_parallels,
+        parallels_only=bool(parallels_only),
+    )
+
     img_cache: dict[Path, np.ndarray] = {}
 
     base_count = 0
@@ -395,10 +492,7 @@ def run_benchmark(
         else:
             calibrated_query_rgb = query_rgb
 
-        is_base = (
-            scan.subset_key == "BASE"
-            or decompose_parallel_name(scan.subset_name, taxonomy=engine.taxonomy).is_base
-        )
+        is_base = _is_base_scan(scan, engine.taxonomy)
 
         if is_base:
             base_count += 1
@@ -501,6 +595,14 @@ def run_benchmark(
         "ref_dir": str(refs_root),
         "set_filter": str(set_filter or ""),
         "max_cards": cap,
+        "max_base": None if max_base is None else max(0, int(max_base)),
+        "max_parallels": None if max_parallels is None else max(0, int(max_parallels)),
+        "parallels_only": bool(parallels_only),
+        "model_path": str(
+            resolved_model_path
+            if resolved_model_path is not None
+            else (getattr(engine.extractor, "model_path", None) or "")
+        ),
         "backend_mode": str(getattr(engine.extractor, "backend_mode", "unknown")),
         "provider": str(getattr(engine.extractor, "provider", "unknown")),
         "sets_evaluated": sets_evaluated,
@@ -549,6 +651,33 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         help="Optional deterministic cap on evaluated scans (0 = all).",
     )
     parser.add_argument(
+        "--max-base",
+        type=int,
+        default=None,
+        help="Optional deterministic cap on evaluated Base scans.",
+    )
+    parser.add_argument(
+        "--max-parallels",
+        type=int,
+        default=None,
+        help="Optional deterministic cap on evaluated non-Base parallel scans.",
+    )
+    parser.add_argument(
+        "--parallels-only",
+        action="store_true",
+        help="Evaluate only non-Base parallel scans (skip all Base scans).",
+    )
+    parser.add_argument(
+        "--model-path",
+        type=Path,
+        default=None,
+        help=(
+            "Optional path to dinov2_vits14.onnx passed directly to "
+            "PatchEmbeddingExtractor(model_path=...) for read-only ONNX/DirectML "
+            "inference while keeping CARDS_BASE_DIR isolated."
+        ),
+    )
+    parser.add_argument(
         "--out-json",
         type=Path,
         default=None,
@@ -567,6 +696,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         max_cards=args.max_cards,
         out_json=args.out_json,
         print_summary=True,
+        model_path=args.model_path,
+        max_base=args.max_base,
+        max_parallels=args.max_parallels,
+        parallels_only=args.parallels_only,
     )
     return 0
 

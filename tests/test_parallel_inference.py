@@ -866,3 +866,306 @@ def test_inferencer_config_and_weight_hooks(
         peer_refs=peer_refs,
     )
     assert ranked_zero[0].total_score == pytest.approx(ranked_zero[0].breakdown["parallel_score"], abs=1e-5)
+
+
+# ==============================================================================
+# TESTS: TAXONOMY MATCH FLAGS, NON-BASE LEAK FIX, RENORMALIZATION & REF CACHE
+# ==============================================================================
+@pytest.mark.parametrize(
+    ("raw", "exp_color", "exp_finish", "exp_base", "exp_color_matched", "exp_finish_matched"),
+    [
+        ("Base", "base_white", "paper_base", True, True, True),
+        ("", "base_white", "paper_base", True, False, False),
+        ("Common", "base_white", "paper_base", True, False, False),
+        ("Autograph Relics", "base_white", "paper_base", False, False, False),
+        ("Numbered Parallel", "base_white", "paper_base", False, False, False),
+        ("1990 Topps Baseball", "base_white", "paper_base", False, False, False),
+        ("Orange Sandglitter", "orange", "sandglitter", False, True, True),
+        ("White Foil", "base_white", "rainbow_foil", False, True, True),
+        ("Rainbow Foil", "base_white", "rainbow_foil", False, False, True),
+        ("Sepia", "sepia", "paper_base", False, True, False),
+        ("Mother's Day Hot Pink /50", "pink", "paper_base", False, True, False),
+        ("Base Red", "red", "paper_base", False, True, True),
+        ("Clear /10", "base_white", "paper_base", False, True, False),
+    ],
+)
+def test_taxonomy_color_and_finish_matched_flags(
+    raw: str,
+    exp_color: str,
+    exp_finish: str,
+    exp_base: bool,
+    exp_color_matched: bool,
+    exp_finish_matched: bool,
+) -> None:
+    match = decompose_parallel_name(raw)
+    assert match.color == exp_color
+    assert match.finish == exp_finish
+    assert match.is_base is exp_base
+    assert match.color_matched is exp_color_matched
+    assert match.finish_matched is exp_finish_matched
+
+    # Backwards compatibility: 4-argument positional construction still works
+    legacy = ParallelTaxonomyMatch("Custom", "orange", "sandglitter", False)
+    assert legacy.color_matched is False
+    assert legacy.finish_matched is False
+
+
+def test_base_scan_with_autograph_relics_ranks_base_first_without_taxonomy_leak() -> None:
+    """
+    Base scan with unrecognized non-base subsets ('Autograph Relics', '1990 Topps Baseball')
+    and weak single-axis candidates must rank 'Base' #1, and unrecognized non-base subsets
+    must NOT inherit color_sim/finish_sim from the base_white/paper_base pools.
+    """
+    player_a_refs = {
+        "Base": _render_parallel_card(player_seed=1, parallel_style="Base", scan_seed=10),
+        "Orange Rainbow Foil": _render_parallel_card(player_seed=1, parallel_style="Orange Rainbow Foil", scan_seed=11),
+        "Black Sandglitter": _render_parallel_card(player_seed=1, parallel_style="Black Sandglitter", scan_seed=12),
+    }
+    peer_refs = {
+        "Player_B": {
+            "Base": _render_parallel_card(player_seed=2, parallel_style="Base", scan_seed=20),
+            "Orange Sandglitter": _render_parallel_card(player_seed=2, parallel_style="Orange Sandglitter", scan_seed=30),
+            # Unrecognized non-base ref with a very different border must NOT pollute base_white/paper_base pools
+            "Autograph Relics": _render_parallel_card(player_seed=2, parallel_style="Black Sandglitter", scan_seed=40),
+        }
+    }
+
+    query_base = _render_parallel_card(player_seed=1, parallel_style="Base", scan_seed=901)
+    inferencer = ZeroShotParallelInferencer(auto_discover_model=False)
+    candidates = [
+        "Autograph Relics",
+        "1990 Topps Baseball",
+        "Clear /10",
+        "Rainbow Foil",
+        "Base",
+        "Orange Rainbow Foil",
+        "Black Sandglitter",
+        "Orange Sandglitter",
+    ]
+    ranked = inferencer.infer(
+        query_rgb=query_base,
+        candidate_parallels=candidates,
+        player_refs=player_a_refs,
+        peer_refs=peer_refs,
+    )
+    by_name = {r.subset_name: r for r in ranked}
+
+    assert ranked[0].subset_name == "Base"
+    base_res = by_name["Base"]
+    relic_res = by_name["Autograph Relics"]
+    insert_res = by_name["1990 Topps Baseball"]
+    clear_res = by_name["Clear /10"]
+    rf_res = by_name["Rainbow Foil"]
+
+    # Base decisively beats Autograph Relics, inserts, and single-axis candidates
+    assert base_res.total_score > relic_res.total_score + 0.40
+    assert base_res.total_score > insert_res.total_score + 0.40
+    assert base_res.total_score > clear_res.total_score + 0.40
+    assert base_res.total_score > rf_res.total_score + 0.40
+
+    # Unrecognized non-base subsets do NOT pull color_sim/finish_sim from base_white/paper_base
+    assert relic_res.taxonomy.is_base is False
+    assert relic_res.taxonomy.color_matched is False
+    assert relic_res.taxonomy.finish_matched is False
+    assert relic_res.color_sim is None
+    assert relic_res.finish_sim is None
+    assert relic_res.factorized_score is None
+    assert relic_res.breakdown["color_ref_count"] == 0
+    assert relic_res.breakdown["finish_ref_count"] == 0
+    assert insert_res.color_sim is None
+    assert insert_res.finish_sim is None
+    assert insert_res.factorized_score is None
+
+    # Single-axis non-base candidates only pull the axis that actually matched
+    assert clear_res.color_sim is not None
+    assert clear_res.finish_sim is None
+    assert clear_res.breakdown["finish_ref_count"] == 0
+    assert rf_res.color_sim is None
+    assert rf_res.finish_sim is not None
+    assert rf_res.breakdown["color_ref_count"] == 0
+
+    # Base pools excluded the unrecognized Autograph Relics peer ref (only 2 Base refs: Player A + Player B)
+    assert base_res.breakdown["color_ref_count"] == 2
+    assert base_res.breakdown["finish_ref_count"] == 2
+
+
+def test_direct_evidence_beats_factorized_only_renormalization() -> None:
+    """
+    A candidate with strong `direct_sim` (even when `direct_sim < factorized_score`,
+    typical of real scanner-vs-TCDB crops) must beat a factorized-only candidate
+    with identical `factorized_score` and zero direct/peer/prototype evidence.
+    """
+    # Construct a deterministic backend where direct_sim (~0.72) is lower than
+    # pooled color_sim / finish_sim (~0.98) — replicating real scanner crop jitter.
+    def _jittered_direct_backend(rgb: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        rng_val = float(rgb[0, 0, 0]) / 255.0
+        int_v = np.zeros((EMBED_DIM,), dtype=np.float32)
+        int_v[0] = 1.0
+
+        grid = np.zeros((16, EMBED_DIM), dtype=np.float32)
+        # Identical color & finish subspaces (high pooled color_sim & finish_sim ~1.0)
+        grid[:, 0] = 0.62
+        grid[:, COLOR_DIM] = 0.62
+        # Slightly rotated spatial/noise subspace between query (rng_val > 0.5) and ref (rng_val <= 0.5)
+        if rng_val > 0.5:
+            grid[:, COLOR_DIM + FINISH_DIM] = 0.48
+        else:
+            grid[:, COLOR_DIM + FINISH_DIM + 1] = 0.48
+            # Mild per-patch alternating jitter so per-patch cosine is ~0.72 while mean color/finish is ~1.0
+            grid[0::2, 1] = 0.35
+            grid[1::2, 1] = -0.35
+            grid[0::2, COLOR_DIM + 1] = 0.35
+            grid[1::2, COLOR_DIM + 1] = -0.35
+
+        full_v = np.mean(grid, axis=0)
+        return int_v, grid, full_v
+
+    ext = PatchEmbeddingExtractor(backend_fn=_jittered_direct_backend)
+    inferencer = ZeroShotParallelInferencer(extractor=ext)
+
+    ref_img = np.full((64, 48, 3), 20, dtype=np.uint8)
+    query_img = np.full((64, 48, 3), 240, dtype=np.uint8)
+
+    # Compare seen "Base" (has direct_sim ~0.70 + factorized ~1.0) vs
+    # unseen factorized-only "White Paper" (same base_white + paper_base factorized ~1.0, NO direct ref!)
+    ranked_base = inferencer.infer(
+        query_rgb=query_img,
+        candidate_parallels=["White Paper", "Base", "Autograph Relics"],
+        player_refs={"Base": ref_img},
+        peer_refs=None,
+    )
+    by_name = {r.subset_name: r for r in ranked_base}
+    assert ranked_base[0].subset_name == "Base"
+    assert by_name["Base"].direct_sim is not None and 0.65 < by_name["Base"].direct_sim < 0.85
+    assert by_name["White Paper"].direct_sim is None
+    assert by_name["White Paper"].factorized_score == pytest.approx(by_name["Base"].factorized_score, abs=1e-4)
+    assert by_name["Base"].breakdown["evidence_confidence"] == pytest.approx(1.0)
+    assert by_name["White Paper"].breakdown["evidence_confidence"] == pytest.approx(
+        inferencer.factorized_only_discount
+    )
+    assert by_name["Base"].total_score > by_name["White Paper"].total_score
+
+    # Also verify on real synthetic cards: seen "Orange Rainbow Foil" beats unseen
+    # same-taxonomy factorized-only "Copper Foil" when scanning Orange Rainbow Foil
+    player_a_refs = {
+        "Base": _render_parallel_card(player_seed=1, parallel_style="Base", scan_seed=10),
+        "Orange Rainbow Foil": _render_parallel_card(player_seed=1, parallel_style="Orange Rainbow Foil", scan_seed=11),
+    }
+    query_orf = _render_parallel_card(player_seed=1, parallel_style="Orange Rainbow Foil", scan_seed=505)
+    real_inf = ZeroShotParallelInferencer(auto_discover_model=False)
+    ranked_orf = real_inf.infer(
+        query_rgb=query_orf,
+        candidate_parallels=["Copper Foil", "Orange Rainbow Foil", "Base"],
+        player_refs=player_a_refs,
+    )
+    assert ranked_orf[0].subset_name == "Orange Rainbow Foil"
+    assert ranked_orf[0].total_score > ranked_orf[1].total_score + 0.05
+
+
+def test_reference_embedding_cache_avoids_redundant_extractions_and_is_bounded() -> None:
+    """
+    Repeated `infer()` calls across cards in the same set reuse cached `_ExtractedRef`
+    entries (even when passed fresh array copies), and cache size stays bounded via LRU.
+    """
+    extractor = PatchEmbeddingExtractor(auto_discover_model=False)
+    orig_extract = extractor.extract
+    extract_calls = 0
+
+    def _counting_extract(card_rgb: np.ndarray):
+        nonlocal extract_calls
+        extract_calls += 1
+        return orig_extract(card_rgb)
+
+    extractor.extract = _counting_extract  # type: ignore[method-assign]
+
+    inferencer = ZeroShotParallelInferencer(extractor=extractor, ref_cache_max_size=64)
+
+    player_a_refs = {
+        "Base": _render_parallel_card(player_seed=1, parallel_style="Base", scan_seed=10),
+        "Orange Rainbow Foil": _render_parallel_card(player_seed=1, parallel_style="Orange Rainbow Foil", scan_seed=11),
+        "Black Sandglitter": _render_parallel_card(player_seed=1, parallel_style="Black Sandglitter", scan_seed=12),
+    }
+    peer_refs = {
+        f"Player_{chr(66 + idx)}": {
+            "Base": _render_parallel_card(player_seed=2 + idx, parallel_style="Base", scan_seed=20 + idx),
+            "Orange Sandglitter": _render_parallel_card(
+                player_seed=2 + idx, parallel_style="Orange Sandglitter", scan_seed=30 + idx
+            ),
+        }
+        for idx in range(3)
+    }
+    candidates = ["Base", "Orange Rainbow Foil", "Black Sandglitter", "Orange Sandglitter"]
+
+    # First infer: 1 query + 3 player refs + 6 peer refs = 10 extract() calls
+    query_1 = _render_parallel_card(player_seed=1, parallel_style="Orange Sandglitter", scan_seed=101)
+    ranked_1 = inferencer.infer(
+        query_rgb=query_1,
+        candidate_parallels=candidates,
+        player_refs=player_a_refs,
+        peer_refs=peer_refs,
+    )
+    assert ranked_1[0].subset_name == "Orange Sandglitter"
+    assert extract_calls == 10
+    stats_1 = inferencer.ref_cache_stats
+    assert stats_1["size"] == 9
+    assert stats_1["hits"] == 0
+    assert stats_1["misses"] == 9
+
+    # Second infer with a different query and freshly copied ref arrays:
+    # ONLY the new query should invoke extractor.extract() (+1 call = 11 total)!
+    query_2 = _render_parallel_card(player_seed=1, parallel_style="Base", scan_seed=102)
+    copied_player_refs = {k: v.copy() for k, v in player_a_refs.items()}
+    copied_peer_refs = {pid: {k: v.copy() for k, v in m.items()} for pid, m in peer_refs.items()}
+
+    ranked_2 = inferencer.infer(
+        query_rgb=query_2,
+        candidate_parallels=candidates,
+        player_refs=copied_player_refs,
+        peer_refs=copied_peer_refs,
+    )
+    assert ranked_2[0].subset_name == "Base"
+    assert extract_calls == 11
+    stats_2 = inferencer.ref_cache_stats
+    assert stats_2["size"] == 9
+    assert stats_2["hits"] == 9
+    assert stats_2["misses"] == 9
+
+    # Bounded LRU eviction check (max_size=3)
+    extract_calls_bounded = 0
+    ext_b = PatchEmbeddingExtractor(auto_discover_model=False)
+    orig_b = ext_b.extract
+
+    def _counting_b(card_rgb: np.ndarray):
+        nonlocal extract_calls_bounded
+        extract_calls_bounded += 1
+        return orig_b(card_rgb)
+
+    ext_b.extract = _counting_b  # type: ignore[method-assign]
+    bounded_inf = ZeroShotParallelInferencer(extractor=ext_b, ref_cache_max_size=3)
+
+    cards = [_render_parallel_card(player_seed=10 + i, parallel_style="Base", scan_seed=i) for i in range(5)]
+    for c in cards[:3]:
+        bounded_inf._extract_ref("Base", c)
+    assert bounded_inf.ref_cache_stats["size"] == 3
+    assert extract_calls_bounded == 3
+
+    # Touch cards[0] so it becomes MRU; cards[1] becomes LRU
+    bounded_inf._extract_ref("Base", cards[0])
+    assert extract_calls_bounded == 3
+    assert bounded_inf.ref_cache_stats["hits"] == 1
+
+    # Inserting cards[3] evicts LRU (cards[1]), keeping size bounded at 3
+    bounded_inf._extract_ref("Base", cards[3])
+    assert bounded_inf.ref_cache_stats["size"] == 3
+    assert extract_calls_bounded == 4
+
+    # cards[0] is still cached (no new extract), while cards[1] was evicted (triggers extract)
+    bounded_inf._extract_ref("Base", cards[0])
+    assert extract_calls_bounded == 4
+    bounded_inf._extract_ref("Base", cards[1])
+    assert extract_calls_bounded == 5
+    assert bounded_inf.ref_cache_stats["size"] == 3
+
+    # clear_ref_cache resets entries and counters
+    bounded_inf.clear_ref_cache()
+    assert bounded_inf.ref_cache_stats == {"size": 0, "max_size": 3, "hits": 0, "misses": 0}
