@@ -20,6 +20,8 @@ from typing import Any, Optional
 import cv2
 import numpy as np
 
+from Core.config import atomic_write_bytes, atomic_write_text
+
 
 @dataclass
 class CalibrationStats:
@@ -213,6 +215,9 @@ class LocalScannerPrototypeBank:
         ).exists():
             self.load()
 
+    def __len__(self) -> int:
+        return len(self._meta)
+
     def _resolve_lab_stats(
         self,
         card_rgb: Optional[np.ndarray],
@@ -289,6 +294,27 @@ class LocalScannerPrototypeBank:
             }
         )
 
+    def record_confirmed_card(
+        self,
+        set_name: str,
+        subset_name: str,
+        scanner_source: str,
+        border_embedding: np.ndarray,
+        card_rgb: Optional[np.ndarray] = None,
+        auto_save: bool = True,
+    ) -> Optional[tuple[Path, Path]]:
+        """Record a user-confirmed card prototype and optionally persist atomically."""
+        self.add_prototype(
+            set_name=set_name,
+            subset_name=subset_name,
+            scanner_source=scanner_source,
+            border_embedding=border_embedding,
+            card_rgb=card_rgb,
+        )
+        if auto_save:
+            return self.save()
+        return None
+
     def save(self) -> tuple[Path, Path]:
         """Persist prototype vectors (`prototypes_vectors.npz`) and metadata (`prototypes_meta.json`)."""
         self.storage_dir.mkdir(parents=True, exist_ok=True)
@@ -302,14 +328,18 @@ class LocalScannerPrototypeBank:
             emb_mat = np.zeros((0, 0), dtype=np.float32)
             lab_mat = np.zeros((0, 12), dtype=np.float32)
 
-        np.savez(vectors_path, embeddings=emb_mat, lab_stats=lab_mat)
         payload = {
             "version": 1,
             "count": len(self._meta),
             "prototypes": self._meta,
         }
-        with open(meta_path, "w", encoding="utf-8") as fh:
-            json.dump(payload, fh, indent=2)
+
+        def _write_vectors(tmp_p: Path) -> None:
+            with open(tmp_p, "wb") as fh:
+                np.savez(fh, embeddings=emb_mat, lab_stats=lab_mat)
+
+        atomic_write_bytes(vectors_path, _write_vectors)
+        atomic_write_text(meta_path, json.dumps(payload, indent=2), encoding="utf-8")
 
         return vectors_path, meta_path
 

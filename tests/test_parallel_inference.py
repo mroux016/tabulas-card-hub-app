@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import json
+import sys
 import time
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Optional
 
 import cv2
@@ -137,6 +139,55 @@ def _render_parallel_card(
         dark_pit_mask = rng.random((h, w, 1)) < 0.12
         dark_pit = -rng.uniform(35.0, 75.0, size=(h, w, 1)).astype(np.float32) * dark_pit_mask
         border_canvas = border_canvas + grain + sparkle_amp + dark_pit
+
+    elif style_low == "filagree foil":
+        # Neutral metallic foil border with smooth diagonal iridescent rainbow sheen
+        base_rgb = np.array([196.0, 198.0, 204.0], dtype=np.float32)
+        phase = 2.0 * np.pi * (1.8 * xx + 1.4 * yy) + float(rng.uniform(-0.15, 0.15))
+        sheen_r = 24.0 * np.sin(phase)
+        sheen_g = 26.0 * np.sin(phase + 2.094)
+        sheen_b = 28.0 * np.sin(phase + 4.188)
+        spec_band = 16.0 * np.cos(2.0 * np.pi * (1.2 * xx - 0.9 * yy))
+        border_canvas[:, :, 0] = base_rgb[0] + sheen_r + spec_band
+        border_canvas[:, :, 1] = base_rgb[1] + sheen_g + 0.9 * spec_band
+        border_canvas[:, :, 2] = base_rgb[2] + sheen_b + 0.8 * spec_band
+
+    elif style_low == "filagree blue foil":
+        # Vivid blue foil border with the same diagonal iridescent rainbow sheen
+        base_rgb = np.array([34.0, 96.0, 224.0], dtype=np.float32)
+        phase = 2.0 * np.pi * (1.8 * xx + 1.4 * yy) + float(rng.uniform(-0.15, 0.15))
+        sheen_r = 20.0 * np.sin(phase)
+        sheen_g = 24.0 * np.sin(phase + 2.094)
+        sheen_b = 26.0 * np.sin(phase + 4.188)
+        spec_band = 16.0 * np.cos(2.0 * np.pi * (1.2 * xx - 0.9 * yy))
+        border_canvas[:, :, 0] = base_rgb[0] + sheen_r + 0.6 * spec_band
+        border_canvas[:, :, 1] = base_rgb[1] + sheen_g + 0.8 * spec_band
+        border_canvas[:, :, 2] = base_rgb[2] + sheen_b + spec_band
+
+    elif style_low == "chrome refractor":
+        # Mid-silver/gray metallic chrome border with strong directional refractor bands
+        base_rgb = np.array([138.0, 142.0, 150.0], dtype=np.float32)
+        phase = 2.0 * np.pi * (2.3 * xx - 1.8 * yy) + float(rng.uniform(-0.15, 0.15))
+        sheen_r = 38.0 * np.sin(phase)
+        sheen_g = 38.0 * np.sin(phase + 2.094)
+        sheen_b = 40.0 * np.sin(phase + 4.188)
+        border_canvas[:, :, 0] = base_rgb[0] + sheen_r
+        border_canvas[:, :, 1] = base_rgb[1] + sheen_g
+        border_canvas[:, :, 2] = base_rgb[2] + sheen_b
+
+    elif style_low == "mini black border":
+        # Smooth matte black paper border (color=black, finish=paper_base)
+        border_canvas[:, :, 0] = 24.0
+        border_canvas[:, :, 1] = 24.0
+        border_canvas[:, :, 2] = 28.0
+        border_canvas += rng.normal(0.0, 0.8, size=(h, w, 3)).astype(np.float32)
+
+    elif style_low == "silver portrait":
+        # Smooth matte silver/gray paper border (color=silver, finish=paper_base)
+        border_canvas[:, :, 0] = 172.0
+        border_canvas[:, :, 1] = 175.0
+        border_canvas[:, :, 2] = 182.0
+        border_canvas += rng.normal(0.0, 0.9, size=(h, w, 3)).astype(np.float32)
 
     else:
         raise ValueError(f"Unsupported synthetic style: {parallel_style}")
@@ -603,3 +654,791 @@ def test_vision_grader_verify_and_correct_parallel_match_zeroshot_orange_sandgli
     assert res["subset"] == "Orange Sandglitter", f"Unexpected winner: {res}"
     assert res["self_corrected"] is True
     assert "ZS:" in res["top3_str"]
+
+
+# ==============================================================================
+# TESTS: AUTO-DISCOVERY, DML INFERENCE GUARD & INFERENCER CONFIG HOOKS
+# ==============================================================================
+def _make_stub_ort_module(
+    available_providers: list[str],
+    *,
+    run_error: Optional[Exception] = None,
+    init_lock_states: Optional[list[bool]] = None,
+    run_lock_states: Optional[list[bool]] = None,
+):
+    """Builds a lightweight offline stub `onnxruntime` module for unit tests."""
+    import Core.compute_backend as cb
+
+    class _FakeSessionOptions:
+        def __init__(self) -> None:
+            self.enable_mem_pattern = True
+            self.execution_mode = 0
+
+    class _FakeExecutionMode:
+        ORT_SEQUENTIAL = 0
+
+    class _FakeInferenceSession:
+        def __init__(self, model_path: str, sess_options=None, providers=None) -> None:
+            self.model_path = model_path
+            self.sess_options = sess_options
+            self._providers = list(providers or ["CPUExecutionProvider"])
+            if init_lock_states is not None:
+                init_lock_states.append(cb._DML_RUN_LOCK.locked())
+
+        def get_providers(self) -> list[str]:
+            return list(self._providers)
+
+        def get_inputs(self):
+            return [SimpleNamespace(name="pixel_values", shape=[1, 3, 224, 224])]
+
+        def run(self, output_names, feed_dict):
+            if run_lock_states is not None:
+                run_lock_states.append(cb._DML_RUN_LOCK.locked())
+            if run_error is not None:
+                raise run_error
+            # CLS + 4x4 spatial patch tokens (1, 17, 64)
+            rng = np.random.default_rng(12345)
+            tokens = rng.standard_normal((1, 17, 64)).astype(np.float32)
+            return [tokens]
+
+    return SimpleNamespace(
+        get_available_providers=lambda: list(available_providers),
+        SessionOptions=_FakeSessionOptions,
+        ExecutionMode=_FakeExecutionMode,
+        InferenceSession=_FakeInferenceSession,
+    )
+
+
+def test_extractor_auto_discover_model_missing_corrupt_disabled_and_stub_onnx(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import Core.config as core_cfg
+
+    models_dir = tmp_path / "models"
+    models_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(core_cfg, "NEURAL_MODELS_DIR", models_dir)
+
+    # 1. Missing dinov2_vits14.onnx -> fast offline fallback with load_error=None
+    ext_missing = PatchEmbeddingExtractor()
+    assert ext_missing.auto_discover_model is True
+    assert ext_missing.model_path is None
+    assert ext_missing.backend_mode == "offline_fallback"
+    assert ext_missing.provider == "offline_cpu"
+    assert ext_missing.load_error is None
+
+    # 2. Corrupt dinov2_vits14.onnx -> auto-discovered, falls back with load_error set
+    cand = models_dir / "dinov2_vits14.onnx"
+    cand.write_bytes(b"corrupt onnx weights payload")
+    ext_corrupt = PatchEmbeddingExtractor()
+    assert ext_corrupt.model_path == cand
+    assert ext_corrupt.backend_mode == "offline_fallback"
+    assert ext_corrupt.provider == "offline_cpu"
+    assert ext_corrupt.load_error is not None
+
+    # 3. auto_discover_model=False -> skips NEURAL_MODELS_DIR even when file exists
+    ext_disabled = PatchEmbeddingExtractor(auto_discover_model=False)
+    assert ext_disabled.auto_discover_model is False
+    assert ext_disabled.model_path is None
+    assert ext_disabled.backend_mode == "offline_fallback"
+    assert ext_disabled.provider == "offline_cpu"
+    assert ext_disabled.load_error is None
+
+    # 4. Valid (stubbed) ONNX session at NEURAL_MODELS_DIR / "dinov2_vits14.onnx" -> "onnx" mode
+    init_locks: list[bool] = []
+    fake_ort = _make_stub_ort_module(
+        ["DmlExecutionProvider", "CPUExecutionProvider"],
+        init_lock_states=init_locks,
+    )
+    monkeypatch.setitem(sys.modules, "onnxruntime", fake_ort)
+
+    ext_onnx = PatchEmbeddingExtractor(prefer_gpu=True, auto_discover_model=True)
+    assert ext_onnx.model_path == cand
+    assert ext_onnx.backend_mode == "onnx"
+    assert ext_onnx.provider == "DmlExecutionProvider"
+    assert ext_onnx.load_error is None
+    assert init_locks == [True]
+
+    card = _render_parallel_card(player_seed=1, parallel_style="Orange Sandglitter")
+    int_v, border_g, full_v = ext_onnx.extract(card)
+    assert int_v.shape == (EMBED_DIM,)
+    assert border_g.shape == (ext_onnx.n_border_patches, EMBED_DIM)
+    assert full_v.shape == (EMBED_DIM,)
+    assert abs(float(np.linalg.norm(int_v)) - 1.0) < 1e-4
+    assert abs(float(np.linalg.norm(full_v)) - 1.0) < 1e-4
+
+
+def test_dml_inference_guard_in_run_onnx_spatial_tokens_and_error_demotion(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import Core.compute_backend as cb
+
+    model_file = tmp_path / "dinov2_vits14.onnx"
+    model_file.write_bytes(b"stub-onnx-bytes")
+    card = _render_parallel_card(player_seed=2, parallel_style="Base")
+
+    # 1. DmlExecutionProvider acquires _DML_RUN_LOCK during session.run(...)
+    dml_run_locks: list[bool] = []
+    fake_ort_dml = _make_stub_ort_module(
+        ["DmlExecutionProvider", "CPUExecutionProvider"],
+        run_lock_states=dml_run_locks,
+    )
+    monkeypatch.setitem(sys.modules, "onnxruntime", fake_ort_dml)
+
+    ext_dml = PatchEmbeddingExtractor(model_path=model_file, prefer_gpu=True)
+    assert ext_dml.backend_mode == "onnx"
+    assert ext_dml.provider == "DmlExecutionProvider"
+    assert cb._DML_RUN_LOCK.locked() is False
+    ext_dml.extract(card)
+    assert dml_run_locks == [True]
+    assert cb._DML_RUN_LOCK.locked() is False
+
+    # 2. CPUExecutionProvider passes through without acquiring _DML_RUN_LOCK
+    cpu_run_locks: list[bool] = []
+    fake_ort_cpu = _make_stub_ort_module(
+        ["CPUExecutionProvider"],
+        run_lock_states=cpu_run_locks,
+    )
+    monkeypatch.setitem(sys.modules, "onnxruntime", fake_ort_cpu)
+
+    ext_cpu = PatchEmbeddingExtractor(model_path=model_file, prefer_gpu=False)
+    assert ext_cpu.backend_mode == "onnx"
+    assert ext_cpu.provider == "CPUExecutionProvider"
+    ext_cpu.extract(card)
+    assert cpu_run_locks == [False]
+    assert cb._DML_RUN_LOCK.locked() is False
+
+    # 3. Runtime error inside DirectML session.run releases _DML_RUN_LOCK and demotes cleanly
+    err_run_locks: list[bool] = []
+    fake_ort_err = _make_stub_ort_module(
+        ["DmlExecutionProvider", "CPUExecutionProvider"],
+        run_error=RuntimeError("DirectML device hung"),
+        run_lock_states=err_run_locks,
+    )
+    monkeypatch.setitem(sys.modules, "onnxruntime", fake_ort_err)
+
+    ext_err = PatchEmbeddingExtractor(model_path=model_file, prefer_gpu=True)
+    assert ext_err.backend_mode == "onnx"
+    assert ext_err.provider == "DmlExecutionProvider"
+
+    int_v, border_g, full_v = ext_err.extract(card)
+    assert err_run_locks == [True]
+    assert cb._DML_RUN_LOCK.locked() is False
+    assert ext_err.backend_mode == "offline_fallback"
+    assert ext_err.provider == "offline_cpu"
+    assert ext_err._session is None
+    assert ext_err.load_error is not None and "DirectML device hung" in ext_err.load_error
+    assert int_v.shape == (EMBED_DIM,)
+    assert border_g.shape == (ext_err.n_border_patches, EMBED_DIM)
+    assert full_v.shape == (EMBED_DIM,)
+
+
+def test_inferencer_config_and_weight_hooks(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import Core.config as core_cfg
+
+    models_dir = tmp_path / "models_hook"
+    models_dir.mkdir(parents=True, exist_ok=True)
+    corrupt_default = models_dir / "dinov2_vits14.onnx"
+    corrupt_default.write_bytes(b"invalid onnx bytes")
+    monkeypatch.setattr(core_cfg, "NEURAL_MODELS_DIR", models_dir)
+
+    # auto_discover_model=False skips NEURAL_MODELS_DIR and delegates backend_mode/provider
+    inf_no_auto = ZeroShotParallelInferencer(auto_discover_model=False)
+    assert inf_no_auto.backend_mode == "offline_fallback"
+    assert inf_no_auto.provider == "offline_cpu"
+    assert inf_no_auto.extractor.model_path is None
+    assert inf_no_auto.extractor.load_error is None
+
+    # model_path hook with stubbed ONNX session exposes onnx backend_mode & provider
+    custom_model = tmp_path / "custom_dinov2.onnx"
+    custom_model.write_bytes(b"stub-onnx")
+    fake_ort = _make_stub_ort_module(["DmlExecutionProvider", "CPUExecutionProvider"])
+    monkeypatch.setitem(sys.modules, "onnxruntime", fake_ort)
+
+    inf_onnx = ZeroShotParallelInferencer(model_path=custom_model, prefer_gpu=True)
+    assert inf_onnx.backend_mode == "onnx"
+    assert inf_onnx.provider == "DmlExecutionProvider"
+    assert inf_onnx.extractor.model_path == custom_model
+
+    # signal_weights and interior_blend_weight hooks are per-instance and affect scoring
+    orig_class_weights = dict(ZeroShotParallelInferencer.SIGNAL_WEIGHTS)
+    player_a_refs = {
+        "Base": _render_parallel_card(player_seed=1, parallel_style="Base", scan_seed=10),
+        "Orange Rainbow Foil": _render_parallel_card(player_seed=1, parallel_style="Orange Rainbow Foil", scan_seed=11),
+        "Black Sandglitter": _render_parallel_card(player_seed=1, parallel_style="Black Sandglitter", scan_seed=12),
+    }
+    peer_refs = {
+        "Player_B": {
+            "Base": _render_parallel_card(player_seed=2, parallel_style="Base", scan_seed=20),
+            "Orange Sandglitter": _render_parallel_card(player_seed=2, parallel_style="Orange Sandglitter", scan_seed=30),
+        }
+    }
+    query_scan = _render_parallel_card(player_seed=1, parallel_style="Orange Sandglitter", scan_seed=99)
+
+    inf_custom = ZeroShotParallelInferencer(
+        auto_discover_model=False,
+        signal_weights={"style_delta_sim": 0.90, "factorized_score": 0.10},
+        interior_blend_weight=0.50,
+    )
+    assert ZeroShotParallelInferencer.SIGNAL_WEIGHTS == orig_class_weights
+    assert inf_custom.signal_weights["style_delta_sim"] == pytest.approx(0.90)
+    assert inf_custom.signal_weights["factorized_score"] == pytest.approx(0.10)
+    assert inf_custom.signal_weights["direct_sim"] == pytest.approx(orig_class_weights["direct_sim"])
+    assert inf_custom.interior_blend_weight == pytest.approx(0.50)
+
+    ranked = inf_custom.infer(
+        query_rgb=query_scan,
+        candidate_parallels=["Base", "Orange Sandglitter"],
+        player_refs=player_a_refs,
+        peer_refs=peer_refs,
+    )
+    by_name = {r.subset_name: r for r in ranked}
+    osg = by_name["Orange Sandglitter"]
+    assert osg.breakdown["active_weights"]["style_delta_sim"] == pytest.approx(0.9, abs=1e-4)
+    assert osg.breakdown["active_weights"]["factorized_score"] == pytest.approx(0.1, abs=1e-4)
+    expected_total = 0.50 * osg.breakdown["parallel_score"] + 0.50 * osg.interior_sim
+    assert osg.total_score == pytest.approx(expected_total, abs=1e-4)
+
+    # interior_blend_weight=0.0 matches pure parallel_score
+    inf_zero_int = ZeroShotParallelInferencer(
+        auto_discover_model=False,
+        interior_blend_weight=0.0,
+    )
+    ranked_zero = inf_zero_int.infer(
+        query_rgb=query_scan,
+        candidate_parallels=["Orange Sandglitter"],
+        player_refs=player_a_refs,
+        peer_refs=peer_refs,
+    )
+    assert ranked_zero[0].total_score == pytest.approx(ranked_zero[0].breakdown["parallel_score"], abs=1e-5)
+
+
+# ==============================================================================
+# TESTS: TAXONOMY MATCH FLAGS, NON-BASE LEAK FIX, RENORMALIZATION & REF CACHE
+# ==============================================================================
+@pytest.mark.parametrize(
+    ("raw", "exp_color", "exp_finish", "exp_base", "exp_color_matched", "exp_finish_matched"),
+    [
+        ("Base", "base_white", "paper_base", True, True, True),
+        ("", "base_white", "paper_base", True, False, False),
+        ("Common", "base_white", "paper_base", True, False, False),
+        ("Autograph Relics", "base_white", "paper_base", False, False, False),
+        ("Numbered Parallel", "base_white", "paper_base", False, False, False),
+        ("1990 Topps Baseball", "base_white", "paper_base", False, False, False),
+        ("Orange Sandglitter", "orange", "sandglitter", False, True, True),
+        ("White Foil", "base_white", "rainbow_foil", False, True, True),
+        ("Rainbow Foil", "base_white", "rainbow_foil", False, False, True),
+        ("Sepia", "sepia", "paper_base", False, True, False),
+        ("Mother's Day Hot Pink /50", "pink", "paper_base", False, True, False),
+        ("Base Red", "red", "paper_base", False, True, True),
+        ("Clear /10", "base_white", "paper_base", False, True, False),
+    ],
+)
+def test_taxonomy_color_and_finish_matched_flags(
+    raw: str,
+    exp_color: str,
+    exp_finish: str,
+    exp_base: bool,
+    exp_color_matched: bool,
+    exp_finish_matched: bool,
+) -> None:
+    match = decompose_parallel_name(raw)
+    assert match.color == exp_color
+    assert match.finish == exp_finish
+    assert match.is_base is exp_base
+    assert match.color_matched is exp_color_matched
+    assert match.finish_matched is exp_finish_matched
+
+    # Backwards compatibility: 4-argument positional construction still works
+    legacy = ParallelTaxonomyMatch("Custom", "orange", "sandglitter", False)
+    assert legacy.color_matched is False
+    assert legacy.finish_matched is False
+
+
+def test_base_scan_with_autograph_relics_ranks_base_first_without_taxonomy_leak() -> None:
+    """
+    Base scan with unrecognized non-base subsets ('Autograph Relics', '1990 Topps Baseball')
+    and weak single-axis candidates must rank 'Base' #1, and unrecognized non-base subsets
+    must NOT inherit color_sim/finish_sim from the base_white/paper_base pools.
+    """
+    player_a_refs = {
+        "Base": _render_parallel_card(player_seed=1, parallel_style="Base", scan_seed=10),
+        "Orange Rainbow Foil": _render_parallel_card(player_seed=1, parallel_style="Orange Rainbow Foil", scan_seed=11),
+        "Black Sandglitter": _render_parallel_card(player_seed=1, parallel_style="Black Sandglitter", scan_seed=12),
+    }
+    peer_refs = {
+        "Player_B": {
+            "Base": _render_parallel_card(player_seed=2, parallel_style="Base", scan_seed=20),
+            "Orange Sandglitter": _render_parallel_card(player_seed=2, parallel_style="Orange Sandglitter", scan_seed=30),
+            # Unrecognized non-base ref with a very different border must NOT pollute base_white/paper_base pools
+            "Autograph Relics": _render_parallel_card(player_seed=2, parallel_style="Black Sandglitter", scan_seed=40),
+        }
+    }
+
+    query_base = _render_parallel_card(player_seed=1, parallel_style="Base", scan_seed=901)
+    inferencer = ZeroShotParallelInferencer(auto_discover_model=False)
+    candidates = [
+        "Autograph Relics",
+        "1990 Topps Baseball",
+        "Clear /10",
+        "Rainbow Foil",
+        "Base",
+        "Orange Rainbow Foil",
+        "Black Sandglitter",
+        "Orange Sandglitter",
+    ]
+    ranked = inferencer.infer(
+        query_rgb=query_base,
+        candidate_parallels=candidates,
+        player_refs=player_a_refs,
+        peer_refs=peer_refs,
+    )
+    by_name = {r.subset_name: r for r in ranked}
+
+    assert ranked[0].subset_name == "Base"
+    base_res = by_name["Base"]
+    relic_res = by_name["Autograph Relics"]
+    insert_res = by_name["1990 Topps Baseball"]
+    clear_res = by_name["Clear /10"]
+    rf_res = by_name["Rainbow Foil"]
+
+    # Base decisively beats Autograph Relics, inserts, and single-axis candidates
+    assert base_res.total_score > relic_res.total_score + 0.40
+    assert base_res.total_score > insert_res.total_score + 0.40
+    assert base_res.total_score > clear_res.total_score + 0.40
+    assert base_res.total_score > rf_res.total_score + 0.40
+
+    # Unrecognized non-base subsets do NOT pull color_sim/finish_sim from base_white/paper_base
+    assert relic_res.taxonomy.is_base is False
+    assert relic_res.taxonomy.color_matched is False
+    assert relic_res.taxonomy.finish_matched is False
+    assert relic_res.color_sim is None
+    assert relic_res.finish_sim is None
+    assert relic_res.factorized_score is None
+    assert relic_res.breakdown["color_ref_count"] == 0
+    assert relic_res.breakdown["finish_ref_count"] == 0
+    assert insert_res.color_sim is None
+    assert insert_res.finish_sim is None
+    assert insert_res.factorized_score is None
+
+    # Single-axis non-base candidates only pull the axis that actually matched
+    assert clear_res.color_sim is not None
+    assert clear_res.finish_sim is None
+    assert clear_res.breakdown["finish_ref_count"] == 0
+    assert rf_res.color_sim is None
+    assert rf_res.finish_sim is not None
+    assert rf_res.breakdown["color_ref_count"] == 0
+
+    # Base pools excluded the unrecognized Autograph Relics peer ref (only 2 Base refs: Player A + Player B)
+    assert base_res.breakdown["color_ref_count"] == 2
+    assert base_res.breakdown["finish_ref_count"] == 2
+
+
+def test_direct_evidence_beats_factorized_only_renormalization() -> None:
+    """
+    A candidate with strong `direct_sim` (even when `direct_sim < factorized_score`,
+    typical of real scanner-vs-TCDB crops) must beat a factorized-only candidate
+    with identical `factorized_score` and zero direct/peer/prototype evidence.
+    """
+    # Construct a deterministic backend where direct_sim (~0.72) is lower than
+    # pooled color_sim / finish_sim (~0.98) — replicating real scanner crop jitter.
+    def _jittered_direct_backend(rgb: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        rng_val = float(rgb[0, 0, 0]) / 255.0
+        int_v = np.zeros((EMBED_DIM,), dtype=np.float32)
+        int_v[0] = 1.0
+
+        grid = np.zeros((16, EMBED_DIM), dtype=np.float32)
+        # Identical color & finish subspaces (high pooled color_sim & finish_sim ~1.0)
+        grid[:, 0] = 0.62
+        grid[:, COLOR_DIM] = 0.62
+        # Slightly rotated spatial/noise subspace between query (rng_val > 0.5) and ref (rng_val <= 0.5)
+        if rng_val > 0.5:
+            grid[:, COLOR_DIM + FINISH_DIM] = 0.48
+        else:
+            grid[:, COLOR_DIM + FINISH_DIM + 1] = 0.48
+            # Mild per-patch alternating jitter so per-patch cosine is ~0.72 while mean color/finish is ~1.0
+            grid[0::2, 1] = 0.35
+            grid[1::2, 1] = -0.35
+            grid[0::2, COLOR_DIM + 1] = 0.35
+            grid[1::2, COLOR_DIM + 1] = -0.35
+
+        full_v = np.mean(grid, axis=0)
+        return int_v, grid, full_v
+
+    ext = PatchEmbeddingExtractor(backend_fn=_jittered_direct_backend)
+    inferencer = ZeroShotParallelInferencer(extractor=ext)
+
+    ref_img = np.full((64, 48, 3), 20, dtype=np.uint8)
+    query_img = np.full((64, 48, 3), 240, dtype=np.uint8)
+
+    # Compare seen "Base" (has direct_sim ~0.70 + factorized ~1.0) vs
+    # unseen factorized-only "White Paper" (same base_white + paper_base factorized ~1.0, NO direct ref!)
+    ranked_base = inferencer.infer(
+        query_rgb=query_img,
+        candidate_parallels=["White Paper", "Base", "Autograph Relics"],
+        player_refs={"Base": ref_img},
+        peer_refs=None,
+    )
+    by_name = {r.subset_name: r for r in ranked_base}
+    assert ranked_base[0].subset_name == "Base"
+    assert by_name["Base"].direct_sim is not None and 0.65 < by_name["Base"].direct_sim < 0.85
+    assert by_name["White Paper"].direct_sim is None
+    assert by_name["White Paper"].factorized_score == pytest.approx(by_name["Base"].factorized_score, abs=1e-4)
+    assert by_name["Base"].breakdown["evidence_confidence"] == pytest.approx(1.0)
+    assert by_name["White Paper"].breakdown["evidence_confidence"] == pytest.approx(
+        inferencer.factorized_only_discount
+    )
+    assert by_name["Base"].total_score > by_name["White Paper"].total_score
+
+    # Also verify on real synthetic cards: seen "Orange Rainbow Foil" beats unseen
+    # same-taxonomy factorized-only "Copper Foil" when scanning Orange Rainbow Foil
+    player_a_refs = {
+        "Base": _render_parallel_card(player_seed=1, parallel_style="Base", scan_seed=10),
+        "Orange Rainbow Foil": _render_parallel_card(player_seed=1, parallel_style="Orange Rainbow Foil", scan_seed=11),
+    }
+    query_orf = _render_parallel_card(player_seed=1, parallel_style="Orange Rainbow Foil", scan_seed=505)
+    real_inf = ZeroShotParallelInferencer(auto_discover_model=False)
+    ranked_orf = real_inf.infer(
+        query_rgb=query_orf,
+        candidate_parallels=["Copper Foil", "Orange Rainbow Foil", "Base"],
+        player_refs=player_a_refs,
+    )
+    assert ranked_orf[0].subset_name == "Orange Rainbow Foil"
+    assert ranked_orf[0].total_score > ranked_orf[1].total_score + 0.05
+
+
+def test_reference_embedding_cache_avoids_redundant_extractions_and_is_bounded() -> None:
+    """
+    Repeated `infer()` calls across cards in the same set reuse cached `_ExtractedRef`
+    entries (even when passed fresh array copies), and cache size stays bounded via LRU.
+    """
+    extractor = PatchEmbeddingExtractor(auto_discover_model=False)
+    orig_extract = extractor.extract
+    extract_calls = 0
+
+    def _counting_extract(card_rgb: np.ndarray):
+        nonlocal extract_calls
+        extract_calls += 1
+        return orig_extract(card_rgb)
+
+    extractor.extract = _counting_extract  # type: ignore[method-assign]
+
+    inferencer = ZeroShotParallelInferencer(extractor=extractor, ref_cache_max_size=64)
+
+    player_a_refs = {
+        "Base": _render_parallel_card(player_seed=1, parallel_style="Base", scan_seed=10),
+        "Orange Rainbow Foil": _render_parallel_card(player_seed=1, parallel_style="Orange Rainbow Foil", scan_seed=11),
+        "Black Sandglitter": _render_parallel_card(player_seed=1, parallel_style="Black Sandglitter", scan_seed=12),
+    }
+    peer_refs = {
+        f"Player_{chr(66 + idx)}": {
+            "Base": _render_parallel_card(player_seed=2 + idx, parallel_style="Base", scan_seed=20 + idx),
+            "Orange Sandglitter": _render_parallel_card(
+                player_seed=2 + idx, parallel_style="Orange Sandglitter", scan_seed=30 + idx
+            ),
+        }
+        for idx in range(3)
+    }
+    candidates = ["Base", "Orange Rainbow Foil", "Black Sandglitter", "Orange Sandglitter"]
+
+    # First infer: 1 query + 3 player refs + 6 peer refs = 10 extract() calls
+    query_1 = _render_parallel_card(player_seed=1, parallel_style="Orange Sandglitter", scan_seed=101)
+    ranked_1 = inferencer.infer(
+        query_rgb=query_1,
+        candidate_parallels=candidates,
+        player_refs=player_a_refs,
+        peer_refs=peer_refs,
+    )
+    assert ranked_1[0].subset_name == "Orange Sandglitter"
+    assert extract_calls == 10
+    stats_1 = inferencer.ref_cache_stats
+    assert stats_1["size"] == 9
+    assert stats_1["hits"] == 0
+    assert stats_1["misses"] == 9
+
+    # Second infer with a different query and freshly copied ref arrays:
+    # ONLY the new query should invoke extractor.extract() (+1 call = 11 total)!
+    query_2 = _render_parallel_card(player_seed=1, parallel_style="Base", scan_seed=102)
+    copied_player_refs = {k: v.copy() for k, v in player_a_refs.items()}
+    copied_peer_refs = {pid: {k: v.copy() for k, v in m.items()} for pid, m in peer_refs.items()}
+
+    ranked_2 = inferencer.infer(
+        query_rgb=query_2,
+        candidate_parallels=candidates,
+        player_refs=copied_player_refs,
+        peer_refs=copied_peer_refs,
+    )
+    assert ranked_2[0].subset_name == "Base"
+    assert extract_calls == 11
+    stats_2 = inferencer.ref_cache_stats
+    assert stats_2["size"] == 9
+    assert stats_2["hits"] == 9
+    assert stats_2["misses"] == 9
+
+    # Bounded LRU eviction check (max_size=3)
+    extract_calls_bounded = 0
+    ext_b = PatchEmbeddingExtractor(auto_discover_model=False)
+    orig_b = ext_b.extract
+
+    def _counting_b(card_rgb: np.ndarray):
+        nonlocal extract_calls_bounded
+        extract_calls_bounded += 1
+        return orig_b(card_rgb)
+
+    ext_b.extract = _counting_b  # type: ignore[method-assign]
+    bounded_inf = ZeroShotParallelInferencer(extractor=ext_b, ref_cache_max_size=3)
+
+    cards = [_render_parallel_card(player_seed=10 + i, parallel_style="Base", scan_seed=i) for i in range(5)]
+    for c in cards[:3]:
+        bounded_inf._extract_ref("Base", c)
+    assert bounded_inf.ref_cache_stats["size"] == 3
+    assert extract_calls_bounded == 3
+
+    # Touch cards[0] so it becomes MRU; cards[1] becomes LRU
+    bounded_inf._extract_ref("Base", cards[0])
+    assert extract_calls_bounded == 3
+    assert bounded_inf.ref_cache_stats["hits"] == 1
+
+    # Inserting cards[3] evicts LRU (cards[1]), keeping size bounded at 3
+    bounded_inf._extract_ref("Base", cards[3])
+    assert bounded_inf.ref_cache_stats["size"] == 3
+    assert extract_calls_bounded == 4
+
+    # cards[0] is still cached (no new extract), while cards[1] was evicted (triggers extract)
+    bounded_inf._extract_ref("Base", cards[0])
+    assert extract_calls_bounded == 4
+    bounded_inf._extract_ref("Base", cards[1])
+    assert extract_calls_bounded == 5
+    assert bounded_inf.ref_cache_stats["size"] == 3
+
+    # clear_ref_cache resets entries and counters
+    bounded_inf.clear_ref_cache()
+    assert bounded_inf.ref_cache_stats == {"size": 0, "max_size": 3, "hits": 0, "misses": 0}
+
+
+# ==============================================================================
+# TESTS: SINGLE-AXIS PARALLELS (FINISH-ONLY & COLOR-ONLY) VS UNRECOGNIZED SUBSETS
+# ==============================================================================
+@pytest.mark.parametrize(
+    ("raw", "exp_color", "exp_finish", "exp_base", "exp_color_matched", "exp_finish_matched"),
+    [
+        ("Filagree Foil", "base_white", "rainbow_foil", False, False, True),
+        ("Filigree Foil", "base_white", "rainbow_foil", False, False, True),
+        ("Filagree", "base_white", "rainbow_foil", False, False, True),
+        ("Filagree Blue Foil", "blue", "rainbow_foil", False, True, True),
+        ("Chrome Refractor", "base_white", "refractor", False, False, True),
+        ("Chrome", "base_white", "refractor", False, False, True),
+        ("Mini Black Border", "black", "paper_base", False, True, False),
+        ("Silver Portrait", "silver", "paper_base", False, True, False),
+        ("Autograph Relics", "base_white", "paper_base", False, False, False),
+        ("Career 250", "base_white", "paper_base", False, False, False),
+        ("Framed Mini Relics", "base_white", "paper_base", False, False, False),
+    ],
+)
+def test_allen_and_ginter_taxonomy_decomposition(
+    raw: str,
+    exp_color: str,
+    exp_finish: str,
+    exp_base: bool,
+    exp_color_matched: bool,
+    exp_finish_matched: bool,
+) -> None:
+    match = decompose_parallel_name(raw)
+    assert match.color == exp_color
+    assert match.finish == exp_finish
+    assert match.is_base is exp_base
+    assert match.color_matched is exp_color_matched
+    assert match.finish_matched is exp_finish_matched
+
+
+def test_single_axis_finish_only_parallels_not_crushed_and_win() -> None:
+    """
+    Verifies finish-only parallels (`Filagree Foil`, `Chrome Refractor`) are NOT
+    crushed by a 0.175 penalty:
+      - `Filagree Foil` beats `Filagree Blue Foil` and `Base` on a non-blue Filagree Foil scan.
+      - `Chrome Refractor` beats `Base` on a Chrome Refractor scan.
+    """
+    inferencer = ZeroShotParallelInferencer(auto_discover_model=False)
+
+    # 1. Non-blue Filagree Foil scan (leave-one-out: Player A only has Base)
+    player_a_refs = {
+        "Base": _render_parallel_card(player_seed=1, parallel_style="Base", scan_seed=10),
+    }
+    peer_refs_foil = {
+        f"Peer_{idx}": {
+            "Base": _render_parallel_card(player_seed=2 + idx, parallel_style="Base", scan_seed=20 + idx),
+            "Filagree Foil": _render_parallel_card(
+                player_seed=2 + idx, parallel_style="Filagree Foil", scan_seed=30 + idx
+            ),
+            "Filagree Blue Foil": _render_parallel_card(
+                player_seed=2 + idx, parallel_style="Filagree Blue Foil", scan_seed=40 + idx
+            ),
+        }
+        for idx in range(3)
+    }
+    query_filagree = _render_parallel_card(player_seed=1, parallel_style="Filagree Foil", scan_seed=701)
+
+    ranked_foil = inferencer.infer(
+        query_rgb=query_filagree,
+        candidate_parallels=["Base", "Filagree Blue Foil", "Filagree Foil", "Framed Mini Relics"],
+        player_refs=player_a_refs,
+        peer_refs=peer_refs_foil,
+        set_name="2024 Topps Allen & Ginter",
+        card_number="1",
+    )
+    by_foil = {r.subset_name: r for r in ranked_foil}
+    ff_res = by_foil["Filagree Foil"]
+    fbf_res = by_foil["Filagree Blue Foil"]
+    base_res = by_foil["Base"]
+    fmr_res = by_foil["Framed Mini Relics"]
+
+    assert ranked_foil[0].subset_name == "Filagree Foil"
+    assert ff_res.finish_sim is not None and ff_res.finish_sim > 0.85
+    # Must NOT be crushed to 0.175 * finish_sim or capped at 0.85 * finish_sim
+    assert ff_res.factorized_score is not None
+    assert ff_res.factorized_score > 0.85
+    assert ff_res.factorized_score > 0.85 * ff_res.finish_sim + 0.05
+    assert ff_res.factorized_score == pytest.approx(max(0.0, ff_res.finish_sim), abs=1e-5)
+    assert ff_res.style_delta_sim is not None and fbf_res.style_delta_sim is not None
+    assert ff_res.style_delta_sim > fbf_res.style_delta_sim
+    assert ff_res.total_score > fbf_res.total_score + 0.15
+    assert ff_res.total_score > base_res.total_score + 0.15
+    assert fmr_res.factorized_score is None
+
+    # 2. Chrome Refractor scan beats Base (both with peers and without direct ref)
+    peer_refs_chrome = {
+        f"Peer_{idx}": {
+            "Base": _render_parallel_card(player_seed=2 + idx, parallel_style="Base", scan_seed=50 + idx),
+            "Chrome Refractor": _render_parallel_card(
+                player_seed=2 + idx, parallel_style="Chrome Refractor", scan_seed=60 + idx
+            ),
+        }
+        for idx in range(3)
+    }
+    query_chrome = _render_parallel_card(player_seed=1, parallel_style="Chrome Refractor", scan_seed=702)
+    ranked_chrome = inferencer.infer(
+        query_rgb=query_chrome,
+        candidate_parallels=["Base", "Chrome Refractor", "Autograph Relics"],
+        player_refs=player_a_refs,
+        peer_refs=peer_refs_chrome,
+        set_name="2024 Topps Allen & Ginter",
+        card_number="1",
+    )
+    by_chrome = {r.subset_name: r for r in ranked_chrome}
+    cr_res = by_chrome["Chrome Refractor"]
+    assert ranked_chrome[0].subset_name == "Chrome Refractor"
+    assert cr_res.finish_sim is not None and cr_res.finish_sim > 0.85
+    assert cr_res.factorized_score is not None and cr_res.factorized_score > 0.85
+    assert cr_res.factorized_score > 0.85 * cr_res.finish_sim + 0.05
+    assert cr_res.factorized_score == pytest.approx(max(0.0, cr_res.finish_sim), abs=1e-5)
+    assert cr_res.total_score > by_chrome["Base"].total_score + 0.20
+
+
+def test_single_axis_color_only_parallels_use_implied_paper_base_and_unrecognized_stay_none() -> None:
+    """
+    Verifies color-only parallels (`Mini Black Border`, `Silver Portrait`) score
+    `finish_sim` against `paper_base` normally without a 0.175 penalty, while
+    unrecognized non-base subsets (`Autograph Relics`, `Framed Mini Relics`, `Career 250`)
+    still return `factorized_score = None` and lose decisively to `Base` on a Base scan.
+    """
+    inferencer = ZeroShotParallelInferencer(auto_discover_model=False)
+
+    # Player A has Base + Black Sandglitter (provides `black` color proto even with zero Mini Black Border refs!)
+    player_a_refs = {
+        "Base": _render_parallel_card(player_seed=1, parallel_style="Base", scan_seed=10),
+        "Black Sandglitter": _render_parallel_card(player_seed=1, parallel_style="Black Sandglitter", scan_seed=12),
+    }
+    peer_refs = {
+        "Peer_B": {
+            "Base": _render_parallel_card(player_seed=2, parallel_style="Base", scan_seed=20),
+            "Silver Portrait": _render_parallel_card(player_seed=2, parallel_style="Silver Portrait", scan_seed=30),
+            "Framed Mini Relics": _render_parallel_card(player_seed=2, parallel_style="Black Sandglitter", scan_seed=40),
+        },
+        "Peer_C": {
+            "Base": _render_parallel_card(player_seed=3, parallel_style="Base", scan_seed=21),
+            "Silver Portrait": _render_parallel_card(player_seed=3, parallel_style="Silver Portrait", scan_seed=31),
+        },
+    }
+    candidates = [
+        "Base",
+        "Black Sandglitter",
+        "Mini Black Border",
+        "Silver Portrait",
+        "Autograph Relics",
+        "Framed Mini Relics",
+        "Career 250",
+    ]
+
+    # 1. Mini Black Border scan (pure zero-shot compositional: black from Black Sandglitter + implied paper_base!)
+    query_mbb = _render_parallel_card(player_seed=1, parallel_style="Mini Black Border", scan_seed=801)
+    ranked_mbb = inferencer.infer(
+        query_rgb=query_mbb,
+        candidate_parallels=candidates,
+        player_refs=player_a_refs,
+        peer_refs=peer_refs,
+    )
+    by_mbb = {r.subset_name: r for r in ranked_mbb}
+    mbb_res = by_mbb["Mini Black Border"]
+    assert ranked_mbb[0].subset_name == "Mini Black Border"
+    assert mbb_res.color_sim is not None and mbb_res.color_sim > 0.85
+    assert mbb_res.finish_sim is not None and mbb_res.finish_sim > 0.85
+    assert mbb_res.factorized_score is not None and mbb_res.factorized_score > 0.85
+    assert by_mbb["Black Sandglitter"].factorized_score is not None
+    assert mbb_res.factorized_score > by_mbb["Black Sandglitter"].factorized_score + 0.15
+    assert mbb_res.total_score > by_mbb["Black Sandglitter"].total_score
+    assert mbb_res.total_score > by_mbb["Base"].total_score + 0.25
+
+    # Also verify leave-one-out with peer Mini Black Border refs wins by a wide total_score margin
+    peer_refs_with_mbb = {
+        **peer_refs,
+        "Peer_D": {
+            "Base": _render_parallel_card(player_seed=4, parallel_style="Base", scan_seed=22),
+            "Mini Black Border": _render_parallel_card(player_seed=4, parallel_style="Mini Black Border", scan_seed=32),
+        },
+    }
+    ranked_mbb_peer = inferencer.infer(
+        query_rgb=query_mbb,
+        candidate_parallels=candidates,
+        player_refs=player_a_refs,
+        peer_refs=peer_refs_with_mbb,
+    )
+    by_mbb_peer = {r.subset_name: r for r in ranked_mbb_peer}
+    assert ranked_mbb_peer[0].subset_name == "Mini Black Border"
+    assert by_mbb_peer["Mini Black Border"].total_score > by_mbb_peer["Black Sandglitter"].total_score + 0.12
+
+    # 2. Silver Portrait scan (color=silver + implied finish=paper_base)
+    query_sp = _render_parallel_card(player_seed=1, parallel_style="Silver Portrait", scan_seed=802)
+    ranked_sp = inferencer.infer(
+        query_rgb=query_sp,
+        candidate_parallels=candidates,
+        player_refs=player_a_refs,
+        peer_refs=peer_refs,
+    )
+    by_sp = {r.subset_name: r for r in ranked_sp}
+    sp_res = by_sp["Silver Portrait"]
+    assert ranked_sp[0].subset_name == "Silver Portrait"
+    assert sp_res.color_sim is not None and sp_res.color_sim > 0.85
+    assert sp_res.finish_sim is not None and sp_res.finish_sim > 0.85
+    assert sp_res.factorized_score is not None and sp_res.factorized_score > 0.85
+    assert sp_res.total_score > by_sp["Base"].total_score + 0.05
+
+    # 3. Base scan: unrecognized non-base subsets return factorized_score=None and lose to Base
+    query_base = _render_parallel_card(player_seed=1, parallel_style="Base", scan_seed=803)
+    ranked_base = inferencer.infer(
+        query_rgb=query_base,
+        candidate_parallels=candidates,
+        player_refs=player_a_refs,
+        peer_refs=peer_refs,
+    )
+    by_base = {r.subset_name: r for r in ranked_base}
+    assert ranked_base[0].subset_name == "Base"
+    for unrec in ("Autograph Relics", "Framed Mini Relics", "Career 250"):
+        u_res = by_base[unrec]
+        assert u_res.color_sim is None
+        assert u_res.finish_sim is None
+        assert u_res.factorized_score is None
+        assert by_base["Base"].total_score > u_res.total_score + 0.40

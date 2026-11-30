@@ -351,3 +351,391 @@ def test_multi_angle_rotate_and_reprocess_ignores_stale_set(tmp_path, monkeypatc
     assert reproc_res["card"]["Set"] == "2026 Topps Baseball"
     assert reproc_res["card"]["Player"] == "Junior Caminero"
     assert reproc_res["card"]["Card_Number"] == "#91A-JC"
+
+
+def test_front_and_back_id_crop_img_bypass_crop_inner_card_for_id(tmp_path, monkeypatch):
+    """Supplying front_id_crop_img / back_id_crop_img bypasses _crop_inner_card_for_id across
+    verify_and_correct_parallel_match, identify_and_verify_card_pipeline, and process_scan_batch,
+    while keeping front_upright_img / back_upright_img untouched on disk."""
+    import Core.batch_processor as bp
+    from Core.vision_grader import PreprocessedCardPair
+
+    monkeypatch.setattr(vg, "is_neural_embeddings_enabled", lambda: False)
+    monkeypatch.setattr(vg, "REFERENCE_TEMPLATES_DIR", tmp_path / "RefLib")
+    monkeypatch.setattr(vg, "REVIEWED_CARDS_DIR", tmp_path / "Reviewed")
+    monkeypatch.setattr(vg, "SCANNER_PROTOTYPES_DIR", tmp_path / "EmptyProtos")
+
+    # Tight yellow parallel card vs full-frame bordered upright scan (with wide dark scanner mat)
+    yellow_crop = _make_synthetic_card(border_rgb=(245, 210, 35), center_rgb=(180, 190, 200), w=200, h=280)
+    base_card = _make_synthetic_card(border_rgb=(242, 242, 242), center_rgb=(180, 190, 200), w=200, h=280)
+    back_crop = _make_synthetic_card(border_rgb=(235, 235, 230), center_rgb=(165, 170, 175), w=200, h=280)
+
+    full_front = np.full((360, 280, 3), 18, dtype=np.uint8)
+    full_front[40:320, 40:240] = yellow_crop
+    full_back = np.full((360, 280, 3), 18, dtype=np.uint8)
+    full_back[40:320, 40:240] = back_crop
+
+    base_p = tmp_path / "base_F.jpg"
+    yel_p = tmp_path / "yellow_F.jpg"
+    back_p = tmp_path / "base_B.jpg"
+    Image.fromarray(base_card).save(base_p, format="JPEG", quality=95)
+    Image.fromarray(yellow_crop).save(yel_p, format="JPEG", quality=95)
+    Image.fromarray(back_crop).save(back_p, format="JPEG", quality=95)
+
+    set_name = "2026 Topps Baseball"
+    tmpl_cat = {
+        vg.canonical_set_key(set_name): {
+            "Base": {"front_vecs": [], "back_vecs": [], "cards": {"10": [{"front_path": str(base_p), "back_path": str(back_p)}]}},
+            "Yellow": {"front_vecs": [], "back_vecs": [], "cards": {"10": [{"front_path": str(yel_p), "back_path": str(back_p)}]}},
+        }
+    }
+
+    def _forbid_crop(*args, **kwargs):
+        raise AssertionError("_crop_inner_card_for_id must not be called when front_id_crop_img/back_id_crop_img are provided")
+
+    monkeypatch.setattr(vg, "_crop_inner_card_for_id", _forbid_crop)
+
+    # 1. Direct verify_and_correct_parallel_match with PIL front_id_crop_img & ndarray back_id_crop_img
+    ver = vg.verify_and_correct_parallel_match(
+        front_img=Image.fromarray(full_front),
+        front_box=(40, 40, 240, 320),
+        back_img=Image.fromarray(full_back),
+        back_box=(40, 40, 240, 320),
+        set_name=set_name,
+        card_number="10",
+        current_subset="Base",
+        valid_subsets=["Base", "Yellow"],
+        ordinary_roots={"Base"},
+        template_catalog=tmpl_cat,
+        reviewed_by_card={},
+        reviewed_parallels={},
+        front_id_crop_img=Image.fromarray(yellow_crop),
+        back_id_crop_img=back_crop,
+    )
+    assert ver["subset"] == "Yellow"
+    assert ver["self_corrected"] is True
+
+    # 2. Full identify_and_verify_card_pipeline with pre-cropped ID images
+    root_df = _make_checklist_df([
+        {
+            "Set": set_name,
+            "Subset": "Base",
+            "Card Number": "10",
+            "Player": "Shohei Ohtani",
+            "Team": "Dodgers",
+            "Attributes": "",
+        }
+    ])
+    ocr_bundle = {
+        "full_lines": ["2026 TOPPS BASEBALL", "10", "SHOHEI OHTANI", "DODGERS", "MLBPA"],
+        "header_norm": ["10", "SHOHEI OHTANI"],
+        "header_inv": [],
+        "corner_zoom": ["10"],
+        "ricoh_0deg": [],
+    }
+    parallels_map = {(set_name, "10", "SHOHEIOHTANI"): ["Base", "Yellow"]}
+    batch_mem: dict = {}
+
+    id_res = vg.identify_and_verify_card_pipeline(
+        front_img=Image.fromarray(full_front),
+        back_oriented=Image.fromarray(full_back),
+        front_box=(40, 40, 240, 320),
+        back_box=(40, 40, 240, 320),
+        ocr_bundle=ocr_bundle,
+        active_root_df=root_df,
+        parallels_map=parallels_map,
+        ordinary_roots={"Base"},
+        template_catalog=tmpl_cat,
+        reviewed_by_card={},
+        reviewed_parallels={},
+        batch_visual_memory=batch_mem,
+        front_id_crop_img=Image.fromarray(yellow_crop),
+        back_id_crop_img=Image.fromarray(back_crop),
+    )
+    assert id_res["Card_Number"] == "10"
+    assert id_res["Subset"] == "Yellow"
+
+    # 3. Batch Processor v2 passes prep.front_id_crop_img / prep.back_id_crop_img and preserves full upright images on disk
+    src_dir = tmp_path / "Incoming_CropWire"
+    src_dir.mkdir()
+    Image.fromarray(full_front).save(src_dir / "PS_0001.png", format="PNG")
+    Image.fromarray(full_back).save(src_dir / "PS_0002.png", format="PNG")
+
+    monkeypatch.setattr(bp, "BATCHES_DIR", tmp_path / "Batches")
+    monkeypatch.setattr(bp, "ensure_directories", lambda: None)
+    monkeypatch.setattr(bp, "get_next_sku_int", lambda: 700001)
+    monkeypatch.setattr(bp, "get_existing_copy_count", lambda *a, **kw: 0)
+    monkeypatch.setattr(bp, "load_grading_tiers_cache", lambda: {})
+    monkeypatch.setattr(vg, "get_grading_diagnostics_path", lambda **kw: tmp_path / "diag.json")
+    monkeypatch.setattr(
+        vg,
+        "estimate_card_pregrade",
+        lambda *a, **kw: {
+            "Centering_LR": "50/50",
+            "Centering_TB": "50/50",
+            "Sub_Centering": "10.0",
+            "Sub_Corners": "10.0",
+            "Sub_Edges": "10.0",
+            "Sub_Surface": "10.0",
+            "Est_Grade": "10.0",
+            "Est_PSA": "10",
+            "Est_BGS": "9.5",
+            "Grading_Notes": "Mock",
+        },
+    )
+    monkeypatch.setattr(vg, "orient_front_card_image", lambda front_img, **kw: (front_img, 0, "Mock"))
+
+    prep_front_pil = Image.fromarray(full_front)
+    prep_back_pil = Image.fromarray(full_back)
+    prep_front_crop = Image.fromarray(yellow_crop)
+    prep_back_crop = Image.fromarray(back_crop)
+
+    def _fake_preprocess(*a, **kw):
+        return PreprocessedCardPair(
+            front_upright_img=prep_front_pil,
+            back_upright_img=prep_back_pil,
+            front_box_px=(40, 40, 240, 320),
+            back_box_px=(40, 40, 240, 320),
+            front_id_crop_img=prep_front_crop,
+            back_id_crop_img=prep_back_crop,
+            ocr_bundle=ocr_bundle,
+            batch_geometry={"schema_version": 1, "front": {}, "back": {}},
+        )
+
+    monkeypatch.setattr(vg, "preprocess_raw_scan_pair_for_batch", _fake_preprocess)
+
+    seen_kwargs: dict = {}
+    orig_pipeline = vg.identify_and_verify_card_pipeline
+
+    def _spy_pipeline(*args, **kwargs):
+        seen_kwargs["front_id_crop_img"] = kwargs.get("front_id_crop_img")
+        seen_kwargs["back_id_crop_img"] = kwargs.get("back_id_crop_img")
+        return orig_pipeline(*args, **kwargs)
+
+    monkeypatch.setattr(vg, "identify_and_verify_card_pipeline", _spy_pipeline)
+
+    out_dir, man_df = bp.process_scan_batch(
+        batch_name="CropWireBatch",
+        source_folder=src_dir,
+        root_df=root_df,
+        parallels_map=parallels_map,
+        ordinary_roots={"Base"},
+        print_run_map={},
+        template_catalog=tmpl_cat,
+        reviewed_by_card={},
+        reviewed_parallels={},
+        auto_split_flatbed=False,
+    )
+    assert len(man_df) == 1
+    assert seen_kwargs["front_id_crop_img"] is prep_front_crop
+    assert seen_kwargs["back_id_crop_img"] is prep_back_crop
+    assert man_df.iloc[0]["Subset_Parallel"] == "Yellow"
+
+    # Saved front & back upright images on disk must preserve the original full-frame dimensions untouched
+    with Image.open(out_dir / str(man_df.iloc[0]["Front_File"])) as saved_f:
+        assert saved_f.size == prep_front_pil.size
+    with Image.open(out_dir / str(man_df.iloc[0]["Back_File"])) as saved_b:
+        assert saved_b.size == prep_back_pil.size
+
+
+def _render_parallel_card_local(
+    player_seed: int,
+    parallel_style: str,
+    scan_seed: int = 0,
+    h: int = 280,
+    w: int = 200,
+    border_frac: float = 0.14,
+) -> np.ndarray:
+    """Self-contained synthetic parallel card renderer (avoids importing `tests.*`)."""
+    import cv2
+
+    rng_p = np.random.default_rng(10_000 + player_seed * 97)
+    img = np.zeros((h, w, 3), dtype=np.uint8)
+    bg_top = rng_p.integers(35, 225, size=3, dtype=np.int32)
+    bg_bot = rng_p.integers(35, 225, size=3, dtype=np.int32)
+    t_y = np.linspace(0.0, 1.0, h, dtype=np.float32)[:, None, None]
+    img[:, :, :] = np.clip(bg_top * (1.0 - t_y) + bg_bot * t_y, 0, 255).astype(np.uint8)
+    stripe_color = tuple(int(x) for x in rng_p.integers(25, 235, size=3))
+    offset = int(rng_p.integers(-30, 30))
+    cv2.line(img, (20, 60 + offset), (w - 20, 140 - offset), stripe_color, 8)
+    cv2.line(img, (20, 170 - offset), (w - 20, 95 + offset), stripe_color, 5)
+    jersey_color = tuple(int(x) for x in rng_p.integers(20, 240, size=3))
+    cap_color = tuple(int(x) for x in rng_p.integers(20, 240, size=3))
+    cx = w // 2 + int(rng_p.integers(-18, 19))
+    cy = int(h * 0.46) + int(rng_p.integers(-12, 13))
+    cv2.ellipse(img, (cx, cy + 52), (42, 58), 0, 0, 360, jersey_color, -1)
+    accent = tuple(int(255 - x) for x in jersey_color)
+    cv2.rectangle(img, (cx - 14, cy + 32), (cx + 14, cy + 68), accent, -1)
+    cv2.circle(img, (cx, cy - 12), 20, (210, 168, 140), -1)
+    cv2.ellipse(img, (cx, cy - 24), (21, 12), 0, 180, 360, cap_color, -1)
+    bat_dx = int(rng_p.integers(-45, 46))
+    cv2.line(img, (cx + 15, cy + 35), (cx + 15 + bat_dx, cy - 40), (165, 118, 68), 6)
+    banner_color = tuple(int(x) for x in rng_p.integers(15, 220, size=3))
+    cv2.rectangle(img, (30, h - 58), (w - 30, h - 36), banner_color, -1)
+
+    rng = np.random.default_rng(50_000 + player_seed * 131 + scan_seed * 7919)
+    card = img.astype(np.float32)
+    bx = max(8, int(round(w * border_frac)))
+    by = max(10, int(round(h * border_frac)))
+    border_mask = np.ones((h, w), dtype=bool)
+    border_mask[by : h - by, bx : w - bx] = False
+
+    yy, xx = np.meshgrid(
+        np.linspace(0.0, 1.0, h, dtype=np.float32),
+        np.linspace(0.0, 1.0, w, dtype=np.float32),
+        indexing="ij",
+    )
+    border_canvas = np.zeros((h, w, 3), dtype=np.float32)
+    style_low = parallel_style.strip().lower()
+    if style_low == "base":
+        border_canvas[:, :, 0] = 242.0
+        border_canvas[:, :, 1] = 240.0
+        border_canvas[:, :, 2] = 235.0
+        border_canvas += rng.normal(0.0, 0.8, size=(h, w, 3)).astype(np.float32)
+    elif style_low == "orange rainbow foil":
+        base_rgb = np.array([234.0, 118.0, 26.0], dtype=np.float32)
+        phase = 2.0 * np.pi * (1.8 * xx + 1.4 * yy) + float(rng.uniform(-0.15, 0.15))
+        spec_band = 18.0 * np.cos(2.0 * np.pi * (1.2 * xx - 0.9 * yy))
+        border_canvas[:, :, 0] = base_rgb[0] + 22.0 * np.sin(phase) + spec_band
+        border_canvas[:, :, 1] = base_rgb[1] + 28.0 * np.sin(phase + 2.094) + 0.8 * spec_band
+        border_canvas[:, :, 2] = base_rgb[2] + 34.0 * np.sin(phase + 4.188) + 0.5 * spec_band
+    elif style_low == "black sandglitter":
+        border_canvas[:, :, :] = np.array([24.0, 24.0, 28.0], dtype=np.float32)
+        grain = rng.normal(0.0, 10.0, size=(h, w, 1)).astype(np.float32)
+        sparkle = rng.uniform(55.0, 145.0, size=(h, w, 1)).astype(np.float32) * (rng.random((h, w, 1)) < 0.16)
+        pit = -rng.uniform(12.0, 22.0, size=(h, w, 1)).astype(np.float32) * (rng.random((h, w, 1)) < 0.08)
+        border_canvas = border_canvas + grain + sparkle + pit
+    elif style_low == "orange sandglitter":
+        border_canvas[:, :, :] = np.array([234.0, 118.0, 26.0], dtype=np.float32)
+        grain = rng.normal(0.0, 10.0, size=(h, w, 1)).astype(np.float32)
+        sparkle = rng.uniform(45.0, 115.0, size=(h, w, 1)).astype(np.float32) * (rng.random((h, w, 1)) < 0.16)
+        pit = -rng.uniform(35.0, 75.0, size=(h, w, 1)).astype(np.float32) * (rng.random((h, w, 1)) < 0.12)
+        border_canvas = border_canvas + grain + sparkle + pit
+    else:
+        raise ValueError(f"Unsupported style: {parallel_style}")
+
+    card[border_mask] = border_canvas[border_mask]
+    if scan_seed != 0:
+        card += rng.normal(0.0, 1.5, size=(h, w, 3)).astype(np.float32)
+    return np.clip(np.round(card), 0, 255).astype(np.uint8)
+
+
+def test_darkened_desaturated_orange_sandglitter_calibrates_and_self_corrects(tmp_path, monkeypatch):
+    """A darkened/desaturated scanned Orange Sandglitter card is interior-calibrated against Player A's
+    Base reference (interior_margin=0.15) and self-corrects from Base -> Orange Sandglitter via
+    verify_and_correct_parallel_match (both with and without a lazily-loaded LocalScannerPrototypeBank)."""
+    import cv2
+    import Core.color_calibration as cc
+    from Core.parallel_inference import PatchEmbeddingExtractor
+    _render_parallel_card = _render_parallel_card_local
+
+    monkeypatch.setattr(vg, "is_neural_embeddings_enabled", lambda: False)
+    monkeypatch.setattr(vg, "REFERENCE_TEMPLATES_DIR", tmp_path / "RefLib")
+    monkeypatch.setattr(vg, "REVIEWED_CARDS_DIR", tmp_path / "Reviewed")
+    proto_dir = tmp_path / "ProtoBank"
+    monkeypatch.setattr(vg, "SCANNER_PROTOTYPES_DIR", proto_dir)
+    vg._LAZY_PROTO_BANK_CACHE.clear()
+
+    set_name = "2026 Topps Baseball"
+    s_key = vg.canonical_set_key(set_name)
+
+    def _save_card(name: str, arr: np.ndarray) -> str:
+        p = tmp_path / f"{name}.jpg"
+        Image.fromarray(arr).save(p, format="JPEG", quality=96)
+        return str(p)
+
+    # Player A (card "10") has Base, Orange Rainbow Foil, Black Sandglitter (NO Orange Sandglitter ref!)
+    p_a_base = _save_card("A_base", _render_parallel_card(1, "Base", scan_seed=1))
+    p_a_orf = _save_card("A_orf", _render_parallel_card(1, "Orange Rainbow Foil", scan_seed=2))
+    p_a_bsg = _save_card("A_bsg", _render_parallel_card(1, "Black Sandglitter", scan_seed=3))
+
+    base_cards = {"10": [{"front_path": p_a_base, "back_path": ""}]}
+    osg_cards = {}
+    for idx, cnum in enumerate(["11", "12", "13", "14"], start=2):
+        base_cards[cnum] = [{"front_path": _save_card(f"P{cnum}_base", _render_parallel_card(idx, "Base", scan_seed=10 + idx)), "back_path": ""}]
+        osg_cards[cnum] = [{"front_path": _save_card(f"P{cnum}_osg", _render_parallel_card(idx, "Orange Sandglitter", scan_seed=20 + idx)), "back_path": ""}]
+
+    tmpl_cat = {
+        s_key: {
+            "Base": {"front_vecs": [], "back_vecs": [], "cards": base_cards},
+            "Orange Rainbow Foil": {"front_vecs": [], "back_vecs": [], "cards": {"10": [{"front_path": p_a_orf, "back_path": ""}]}},
+            "Black Sandglitter": {"front_vecs": [], "back_vecs": [], "cards": {"10": [{"front_path": p_a_bsg, "back_path": ""}]}},
+            "Orange Sandglitter": {"front_vecs": [], "back_vecs": [], "cards": osg_cards},
+        }
+    }
+
+    # Strongly darkened & desaturated scan of Player A's Orange Sandglitter card in CIELAB
+    clean_query = _render_parallel_card(1, "Orange Sandglitter", scan_seed=99)
+    lab = cv2.cvtColor(clean_query.astype(np.float32) / 255.0, cv2.COLOR_RGB2LAB)
+    lab[:, :, 0] = np.clip(lab[:, :, 0] * 0.62 - 8.0, 0.0, 100.0)
+    lab[:, :, 1] = np.clip(lab[:, :, 1] * 0.58, -127.0, 127.0)
+    lab[:, :, 2] = np.clip(lab[:, :, 2] * 0.58, -127.0, 127.0)
+    dark_query = np.clip(np.round(cv2.cvtColor(lab, cv2.COLOR_LAB2RGB) * 255.0), 0, 255).astype(np.uint8)
+
+    cal_calls: list[dict] = []
+    orig_cal = cc.calibrate_scan_to_reference
+
+    def _spy_calibrate(warped_scan, base_ref, interior_margin=0.15, return_stats=False):
+        cal_calls.append({"interior_margin": interior_margin, "base_shape": tuple(np.asarray(base_ref).shape)})
+        return orig_cal(warped_scan, base_ref, interior_margin=interior_margin, return_stats=return_stats)
+
+    monkeypatch.setattr(cc, "calibrate_scan_to_reference", _spy_calibrate)
+
+    # Pass 1: No prototypes on disk -> lazy bank returns None, interior calibration restores color & self-corrects
+    res_no_proto = vg.verify_and_correct_parallel_match(
+        front_img=Image.fromarray(dark_query),
+        front_box=(0, 0, dark_query.shape[1], dark_query.shape[0]),
+        back_img=None,
+        back_box=None,
+        set_name=set_name,
+        card_number="10",
+        current_subset="Base",
+        valid_subsets=["Base", "Orange Rainbow Foil", "Black Sandglitter", "Orange Sandglitter"],
+        ordinary_roots={"Base"},
+        template_catalog=tmpl_cat,
+        reviewed_by_card={},
+        reviewed_parallels={},
+        front_id_crop_img=dark_query,
+    )
+    assert len(cal_calls) >= 1
+    assert cal_calls[0]["interior_margin"] == 0.15
+    assert res_no_proto["subset"] == "Orange Sandglitter", f"Unexpected winner without prototypes: {res_no_proto}"
+    assert res_no_proto["self_corrected"] is True
+
+    # Pass 2: Seed LocalScannerPrototypeBank on disk -> lazy loader picks it up automatically & still self-corrects
+    ext = PatchEmbeddingExtractor(prefer_gpu=False, auto_discover_model=False)
+    bank = cc.LocalScannerPrototypeBank(storage_dir=proto_dir)
+    for p_seed in (2, 3, 4):
+        peer_card = _render_parallel_card(p_seed, "Orange Sandglitter", scan_seed=40 + p_seed)
+        _, b_grid, _ = ext.extract(peer_card)
+        bank.record_confirmed_card(
+            set_name=set_name,
+            subset_name="Orange Sandglitter",
+            scanner_source="epson_v600",
+            border_embedding=ext.pool_border_embedding(b_grid),
+            card_rgb=peer_card,
+            auto_save=True,
+        )
+
+    lazy_bank = vg._get_lazy_scanner_prototype_bank()
+    assert lazy_bank is not None and len(lazy_bank) == 1
+
+    res_with_proto = vg.verify_and_correct_parallel_match(
+        front_img=Image.fromarray(dark_query),
+        front_box=(0, 0, dark_query.shape[1], dark_query.shape[0]),
+        back_img=None,
+        back_box=None,
+        set_name=set_name,
+        card_number="10",
+        current_subset="Base",
+        valid_subsets=["Base", "Orange Rainbow Foil", "Black Sandglitter", "Orange Sandglitter"],
+        ordinary_roots={"Base"},
+        template_catalog=tmpl_cat,
+        reviewed_by_card={},
+        reviewed_parallels={},
+        front_id_crop_img=dark_query,
+        scanner_source="epson_v600",
+    )
+    assert res_with_proto["subset"] == "Orange Sandglitter", f"Unexpected winner with prototypes: {res_with_proto}"
+    assert res_with_proto["self_corrected"] is True
+

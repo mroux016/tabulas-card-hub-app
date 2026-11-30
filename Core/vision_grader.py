@@ -5507,10 +5507,11 @@ def _crop_inner_card_for_id(
     perim_mask[:, -strip_x:] = True
 
     bg_gray_med = float(np.median(gray[perim_mask]))
+    bg_s_med = float(np.median(hsv[:, :, 1][perim_mask]))
     bg_v_med = float(np.median(hsv[:, :, 2][perim_mask]))
 
-    # Perimeter is already bright/colored (no dark scanner mat to strip): never crop into inner artwork!
-    if bg_v_med >= 78.0 and bg_gray_med >= 72.0:
+    # Perimeter is already bright/colored (no achromatic dark scanner mat to strip): never crop into inner artwork!
+    if (bg_v_med >= 78.0 and bg_gray_med >= 72.0) or (bg_v_med >= 68.0 and bg_s_med >= 42.0):
         if canonical_size is not None:
             return cv2.resize(arr, (int(canonical_size[0]), int(canonical_size[1])), interpolation=cv2.INTER_AREA)
         return arr
@@ -5568,15 +5569,33 @@ def _crop_inner_card_for_id(
     return arr[oy1:oy2, ox1:ox2]
 
 
+def _coerce_id_crop_rgb(img: Image.Image | np.ndarray) -> np.ndarray:
+    """Coerces an already-cropped PIL Image or ndarray into a contiguous RGB uint8 array without re-cropping."""
+    if isinstance(img, Image.Image):
+        return np.ascontiguousarray(img.convert("RGB"), dtype=np.uint8)
+    arr = np.asarray(img)
+    if arr.ndim == 2:
+        arr = cv2.cvtColor(arr, cv2.COLOR_GRAY2RGB)
+    elif arr.ndim == 3 and arr.shape[2] == 4:
+        arr = arr[:, :, :3]
+    if arr.dtype != np.uint8:
+        arr_f = arr.astype(np.float32)
+        if arr_f.size > 0 and float(arr_f.max()) <= 1.0:
+            arr_f = arr_f * 255.0
+        arr = np.clip(np.round(arr_f), 0, 255).astype(np.uint8)
+    return np.ascontiguousarray(arr, dtype=np.uint8)
+
+
 def _extract_border_ring_color_stats(
     img: Image.Image | np.ndarray,
     card_box: Optional[tuple[int, int, int, int]] = None,
+    already_cropped: bool = False,
 ) -> dict:
     """
     Samples the outer 5%-14% perimeter ring of the inner-cropped card in HSV & Lab color space
     to characterize border color/chroma independently of the center player photo.
     """
-    crop_rgb = _crop_inner_card_for_id(img, card_box=card_box)
+    crop_rgb = _coerce_id_crop_rgb(img) if already_cropped else _crop_inner_card_for_id(img, card_box=card_box)
     if crop_rgb is None or crop_rgb.size == 0:
         return {
             "mean_h": 0.0, "mean_s": 0.0, "p75_s": 0.0, "mean_v": 0.0,
@@ -5674,14 +5693,16 @@ def score_border_ring_parallel(
     base_ref: Optional[Image.Image | np.ndarray] = None,
     candidate_ref: Optional[Image.Image | np.ndarray] = None,
     card_box: Optional[tuple[int, int, int, int]] = None,
+    scan_already_cropped: bool = False,
+    refs_already_cropped: bool = False,
 ) -> dict:
     """
     Compares the outer 5%-14% perimeter ring of the inner-cropped front card against
     Base (or neutral paper baseline) and an optional candidate reference in HSV/Lab space.
     """
-    scan_st = _extract_border_ring_color_stats(scan_front, card_box=card_box)
+    scan_st = _extract_border_ring_color_stats(scan_front, card_box=card_box, already_cropped=scan_already_cropped)
     if base_ref is not None:
-        base_st = _extract_border_ring_color_stats(base_ref)
+        base_st = _extract_border_ring_color_stats(base_ref, already_cropped=refs_already_cropped)
     else:
         base_st = {
             "mean_h": 0.0, "mean_s": 12.0, "p75_s": 18.0, "mean_v": 230.0,
@@ -5696,7 +5717,7 @@ def score_border_ring_parallel(
 
     ring_sim: Optional[float] = None
     if candidate_ref is not None:
-        cand_st = _extract_border_ring_color_stats(candidate_ref)
+        cand_st = _extract_border_ring_color_stats(candidate_ref, already_cropped=refs_already_cropped)
         de_cand = float(np.linalg.norm(scan_st["lab_vec"] - cand_st["lab_vec"]))
         sat_diff = abs(scan_st["mean_s"] - cand_st["mean_s"]) / 255.0
         ring_sim = float(np.clip(1.0 - (de_cand / 95.0) - 0.25 * sat_diff, 0.0, 1.0))
@@ -5747,8 +5768,16 @@ def score_border_ring_parallel(
     }
 
 
-def _compute_visual_feature_vector(img: Image.Image, card_box: Optional[tuple[int, int, int, int]] = None) -> np.ndarray:
-    crop_rgb = _crop_inner_card_for_id(img, card_box=card_box)
+def _compute_visual_feature_vector(
+    img: Image.Image,
+    card_box: Optional[tuple[int, int, int, int]] = None,
+    pre_cropped_rgb: Optional[Image.Image | np.ndarray] = None,
+) -> np.ndarray:
+    crop_rgb = (
+        _coerce_id_crop_rgb(pre_cropped_rgb)
+        if pre_cropped_rgb is not None
+        else _crop_inner_card_for_id(img, card_box=card_box)
+    )
     small_rgb = cv2.resize(crop_rgb, (128, 176), interpolation=cv2.INTER_AREA)
     hsv = cv2.cvtColor(small_rgb, cv2.COLOR_RGB2HSV)
     lab = cv2.cvtColor(small_rgb, cv2.COLOR_RGB2LAB).astype(np.float32) / 255.0
@@ -6235,6 +6264,8 @@ def _search_set_visually(
     batch_visual_memory: Optional[dict] = None,
     log_cb: Optional[Callable[[str], None]] = None,
     scan_front_desc: Optional[dict] = None,
+    front_id_crop_img: Optional[Image.Image | np.ndarray] = None,
+    back_id_crop_img: Optional[Image.Image | np.ndarray] = None,
 ) -> Optional[dict]:
     """
     Tier 4 Full-Set Visual Search:
@@ -6247,19 +6278,25 @@ def _search_set_visually(
     if active_root_df is None or active_root_df.empty:
         return None
 
-    fx1, fy1, fx2, fy2 = front_box
-    scan_front_crop = _crop_inner_card_for_id(front_img, card_box=(fx1, fy1, max(fx1 + 20, fx2), max(fy1 + 20, fy2)))
-    q_front_vec = _compute_visual_feature_vector(front_img, front_box)
+    if front_id_crop_img is not None:
+        scan_front_crop = _coerce_id_crop_rgb(front_id_crop_img)
+    else:
+        fx1, fy1, fx2, fy2 = front_box
+        scan_front_crop = _crop_inner_card_for_id(front_img, card_box=(fx1, fy1, max(fx1 + 20, fx2), max(fy1 + 20, fy2)))
+    q_front_vec = _compute_visual_feature_vector(front_img, front_box, pre_cropped_rgb=scan_front_crop)
 
     scan_back_crop = None
     q_back_vec = None
-    if back_img is not None:
+    if back_id_crop_img is not None:
+        scan_back_crop = _coerce_id_crop_rgb(back_id_crop_img)
+        q_back_vec = _compute_visual_feature_vector(back_img if back_img is not None else front_img, back_box, pre_cropped_rgb=scan_back_crop)
+    elif back_img is not None:
         if back_box is not None:
             bx1, by1, bx2, by2 = back_box
             scan_back_crop = _crop_inner_card_for_id(back_img, card_box=(bx1, by1, max(bx1 + 20, bx2), max(by1 + 20, by2)))
         else:
             scan_back_crop = _crop_inner_card_for_id(back_img)
-        q_back_vec = _compute_visual_feature_vector(back_img, back_box)
+        q_back_vec = _compute_visual_feature_vector(back_img, back_box, pre_cropped_rgb=scan_back_crop)
 
     s_key = canonical_set_key(set_name)
     pref_sub_canon = canonical_subset_key(preferred_subset or "Base", set_name)
@@ -6509,6 +6546,49 @@ def _load_canonical_rgb_for_zs(img_path: str, out_size: tuple[int, int] = (560, 
         return None
 
 
+SCANNER_PROTOTYPES_DIR: Optional[Path] = None
+_LAZY_PROTO_BANK_CACHE: dict[str, tuple[int, int, Any]] = {}
+
+
+def _get_lazy_scanner_prototype_bank(storage_dir: Optional[Path | str] = None) -> Optional[Any]:
+    """
+    Lazily loads `LocalScannerPrototypeBank` when `prototypes_vectors.npz` and
+    `prototypes_meta.json` exist on disk, returning `None` cleanly when absent.
+    Caches by `(resolved_dir, vec_mtime_ns, meta_mtime_ns)` so disk updates refresh automatically.
+    """
+    try:
+        if storage_dir is not None:
+            target_dir = Path(storage_dir)
+        elif SCANNER_PROTOTYPES_DIR is not None:
+            target_dir = Path(SCANNER_PROTOTYPES_DIR)
+        elif os.environ.get("CARDS_BASE_DIR"):
+            target_dir = Path(os.environ["CARDS_BASE_DIR"]) / "Cache" / "Scanner_Prototypes"
+        else:
+            from Core.config import CACHE_DIR
+            target_dir = Path(CACHE_DIR) / "Scanner_Prototypes"
+
+        vec_p = target_dir / "prototypes_vectors.npz"
+        meta_p = target_dir / "prototypes_meta.json"
+        if not vec_p.is_file() or not meta_p.is_file():
+            return None
+
+        cache_key = str(target_dir.resolve())
+        vec_mtime = int(vec_p.stat().st_mtime_ns)
+        meta_mtime = int(meta_p.stat().st_mtime_ns)
+        cached = _LAZY_PROTO_BANK_CACHE.get(cache_key)
+        if cached is not None and cached[0] == vec_mtime and cached[1] == meta_mtime:
+            bank = cached[2]
+            return bank if len(bank) > 0 else None
+
+        from Core.color_calibration import LocalScannerPrototypeBank
+
+        bank = LocalScannerPrototypeBank(storage_dir=target_dir)
+        _LAZY_PROTO_BANK_CACHE[cache_key] = (vec_mtime, meta_mtime, bank)
+        return bank if len(bank) > 0 else None
+    except Exception:
+        return None
+
+
 def _run_zeroshot_parallel_tournament(
     scan_front_cal: np.ndarray,
     set_name: str,
@@ -6518,6 +6598,8 @@ def _run_zeroshot_parallel_tournament(
     exact_card_revs: list,
     set_rev_pars: dict,
     max_peers: int = 10,
+    prototype_bank: Optional[Any] = None,
+    scanner_source: Optional[str] = None,
 ) -> dict[str, Any]:
     """
     Runs Card ID v2 `ZeroShotParallelInferencer` across `candidates_to_check` when at least
@@ -6531,14 +6613,11 @@ def _run_zeroshot_parallel_tournament(
     extractor = None
     if is_neural_embeddings_enabled():
         try:
-            from Core.config import NEURAL_MODELS_DIR
-            from Core.neural_vision import DINOV2_MODEL_FILENAME
-
-            dino_path = NEURAL_MODELS_DIR / DINOV2_MODEL_FILENAME
-            if dino_path.exists() and dino_path.is_file():
-                extractor = PatchEmbeddingExtractor(model_path=dino_path, prefer_gpu=True)
+            extractor = PatchEmbeddingExtractor(prefer_gpu=True, auto_discover_model=True)
         except Exception:
             extractor = None
+    else:
+        extractor = PatchEmbeddingExtractor(prefer_gpu=False, auto_discover_model=False)
 
     n_cnum = norm(card_number)
     canon_size = (560, 784)
@@ -6630,7 +6709,7 @@ def _run_zeroshot_parallel_tournament(
             if len(peer_refs_map) >= max_peers:
                 break
 
-    inferencer = ZeroShotParallelInferencer(extractor=extractor)
+    inferencer = ZeroShotParallelInferencer(extractor=extractor, prototype_bank=prototype_bank)
     ranked = inferencer.infer(
         query_rgb=query_canon,
         candidate_parallels=list(candidates_to_check),
@@ -6638,6 +6717,7 @@ def _run_zeroshot_parallel_tournament(
         peer_refs=peer_refs_map,
         set_name=set_name,
         card_number=card_number,
+        scanner_source=scanner_source,
     )
     return {canonical_subset_key(r.subset_name, set_name): r for r in ranked}
 
@@ -6662,6 +6742,10 @@ def verify_and_correct_parallel_match(
     card_attributes: str = "",
     cmp_hint_subset: str = "",
     scan_front_desc: Optional[dict] = None,
+    front_id_crop_img: Optional[Image.Image | np.ndarray] = None,
+    back_id_crop_img: Optional[Image.Image | np.ndarray] = None,
+    prototype_bank: Optional[Any] = None,
+    scanner_source: Optional[str] = None,
 ) -> dict:
     """
     Mandatory Visual Validation & Self-Correction Tournament for Parallels, Golden Mirrors,
@@ -6675,28 +6759,18 @@ def verify_and_correct_parallel_match(
       5. Mandatory Relic/Auto Gate: prevents plain numeric Base cards from falsely flipping to Relics.
       6. Restored Base Prior Advantage (`base_prior_bonus = 0.065`, `0.020` in Parallel-Heavy mode).
     """
-    fx1, fy1, fx2, fy2 = front_box
-    scan_front_crop = _crop_inner_card_for_id(front_img, card_box=(fx1, fy1, max(fx1 + 20, fx2), max(fy1 + 20, fy2)))
-    q_border_sig = _compute_border_foil_signature(scan_front_crop)
-    q_par_desc = scan_front_desc
-    if q_par_desc is None and is_neural_embeddings_enabled():
-        try:
-            eng_par = get_neural_embedding_engine(load_now=True)
-            if eng_par is not None and eng_par.is_ready:
-                q_par_desc = eng_par.extract_descriptor(scan_front_crop, include_color_foil=True)
-        except Exception:
-            q_par_desc = None
-    elif isinstance(q_par_desc, dict) and q_par_desc.get("color_foil_vec") is None and is_neural_embeddings_enabled():
-        try:
-            from Core.neural_vision import extract_color_foil_descriptor
-            q_par_desc = dict(q_par_desc)
-            q_par_desc["color_foil_vec"] = extract_color_foil_descriptor(scan_front_crop)
-        except Exception:
-            pass
+    if front_id_crop_img is not None:
+        scan_front_crop = _coerce_id_crop_rgb(front_id_crop_img)
+    else:
+        fx1, fy1, fx2, fy2 = front_box
+        scan_front_crop = _crop_inner_card_for_id(front_img, card_box=(fx1, fy1, max(fx1 + 20, fx2), max(fy1 + 20, fy2)))
 
     scan_back_crop = None
     gold_back_score = 0.0
-    if back_img is not None:
+    if back_id_crop_img is not None:
+        scan_back_crop = _coerce_id_crop_rgb(back_id_crop_img)
+        gold_back_score = _measure_gold_back_score(scan_back_crop)
+    elif back_img is not None:
         if back_box is not None:
             bx1, by1, bx2, by2 = back_box
             scan_back_crop = _crop_inner_card_for_id(back_img, card_box=(bx1, by1, max(bx1 + 20, bx2), max(by1 + 20, by2)))
@@ -6749,44 +6823,83 @@ def verify_and_correct_parallel_match(
     pr_map = print_run_map or {}
     walk_this_way_checked: Optional[tuple[bool, str]] = None
 
-    # Locate a Base reference image (if available) for border-ring color comparison & Lab calibration
+    # Locate Player A's exact Base reference (for interior-anchored CIELAB calibration)
+    # and a generic Base fallback (solely for neutral paper border-ring reference if Player A Base is absent)
+    player_base_rgb: Optional[np.ndarray] = None
     base_ref_rgb: Optional[np.ndarray] = None
     if has_base_valid:
         for t_sub_b, t_bkt_b in set_tmpls.items():
             if isinstance(t_bkt_b, dict) and canonical_subset_key(t_sub_b, set_name) == "BASE":
-                c_b_list = (t_bkt_b.get("cards") or {}).get(n_cnum, []) or (t_bkt_b.get("cards") or {}).get("_GENERIC", [])
-                for c_b in c_b_list[:2]:
+                c_b_exact = (t_bkt_b.get("cards") or {}).get(n_cnum, [])
+                for c_b in c_b_exact[:2]:
                     fp_b = c_b.get("front_path") or ""
                     if fp_b and Path(fp_b).exists():
                         try:
                             with Image.open(fp_b) as im_b_ref:
-                                base_ref_rgb = np.array(im_b_ref.convert("RGB"))
+                                player_base_rgb = np.array(im_b_ref.convert("RGB"))
                             break
                         except Exception:
                             pass
-                if base_ref_rgb is not None:
+                if player_base_rgb is not None:
                     break
-        if base_ref_rgb is None:
+        if player_base_rgb is None:
             for r_item_b in exact_card_revs:
                 if canonical_subset_key(r_item_b[0], set_name) == "BASE" and len(r_item_b) >= 4 and r_item_b[3]:
                     if Path(r_item_b[3]).exists():
                         try:
                             with Image.open(r_item_b[3]) as im_b_ref:
-                                base_ref_rgb = np.array(im_b_ref.convert("RGB"))
+                                player_base_rgb = np.array(im_b_ref.convert("RGB"))
                             break
                         except Exception:
                             pass
+        base_ref_rgb = player_base_rgb
+        if base_ref_rgb is None:
+            for t_sub_b, t_bkt_b in set_tmpls.items():
+                if isinstance(t_bkt_b, dict) and canonical_subset_key(t_sub_b, set_name) == "BASE":
+                    c_b_gen = (t_bkt_b.get("cards") or {}).get("_GENERIC", [])
+                    for c_b in c_b_gen[:2]:
+                        fp_b = c_b.get("front_path") or ""
+                        if fp_b and Path(fp_b).exists():
+                            try:
+                                with Image.open(fp_b) as im_b_ref:
+                                    base_ref_rgb = np.array(im_b_ref.convert("RGB"))
+                                break
+                            except Exception:
+                                pass
+                    if base_ref_rgb is not None:
+                        break
 
     # Interior-anchored CIELAB calibration (fixes scanner exposure/white balance without washing out borders)
     scan_front_cal = scan_front_crop
-    if base_ref_rgb is not None and bool(RUNTIME_CONFIG.get("enable_lab_interior_calibration", True)):
+    if player_base_rgb is not None and bool(RUNTIME_CONFIG.get("enable_lab_interior_calibration", True)):
         try:
             from Core.color_calibration import calibrate_scan_to_reference
 
-            base_ref_inner = _crop_inner_card_for_id(base_ref_rgb)
-            scan_front_cal = calibrate_scan_to_reference(scan_front_crop, base_ref_inner, interior_margin=0.15)
+            scan_front_cal = calibrate_scan_to_reference(
+                scan_front_crop, player_base_rgb, interior_margin=0.15
+            )
         except Exception:
             scan_front_cal = scan_front_crop
+
+    # Compute border foil signature and optional neural descriptor on the calibrated tight crop
+    q_border_sig = _compute_border_foil_signature(scan_front_cal)
+    q_par_desc = scan_front_desc
+    if q_par_desc is None and is_neural_embeddings_enabled():
+        try:
+            eng_par = get_neural_embedding_engine(load_now=True)
+            if eng_par is not None and eng_par.is_ready:
+                q_par_desc = eng_par.extract_descriptor(scan_front_cal, include_color_foil=True)
+        except Exception:
+            q_par_desc = None
+    elif isinstance(q_par_desc, dict) and q_par_desc.get("color_foil_vec") is None and is_neural_embeddings_enabled():
+        try:
+            from Core.neural_vision import extract_color_foil_descriptor
+            q_par_desc = dict(q_par_desc)
+            q_par_desc["color_foil_vec"] = extract_color_foil_descriptor(scan_front_cal)
+        except Exception:
+            pass
+
+    active_proto_bank = prototype_bank if prototype_bank is not None else _get_lazy_scanner_prototype_bank()
 
     # Zero-shot parallel inference when at least one candidate lacks direct Player A reference imagery
     zs_by_canon: dict[str, Any] = {}
@@ -6800,6 +6913,8 @@ def verify_and_correct_parallel_match(
                 set_tmpls=set_tmpls,
                 exact_card_revs=exact_card_revs,
                 set_rev_pars=set_rev_pars,
+                prototype_bank=active_proto_bank,
+                scanner_source=scanner_source,
             )
         except Exception:
             zs_by_canon = {}
@@ -6932,7 +7047,13 @@ def verify_and_correct_parallel_match(
                     is_ordinary_root=(sub_cand in ordinary_roots),
                     parallel_heavy_mode=parallel_heavy_mode,
                 )
-                bdr_sn = score_border_ring_parallel(scan_front_cal, subset_name=sub_cand, base_ref=base_ref_rgb)
+                bdr_sn = score_border_ring_parallel(
+                    scan_front_cal,
+                    subset_name=sub_cand,
+                    base_ref=base_ref_rgb,
+                    scan_already_cropped=True,
+                    refs_already_cropped=True,
+                )
                 raw_sn = 0.78
                 adj_sn = raw_sn + prior_bonus_sn + float(bdr_sn["score_delta"])
                 detail_sn = f"SN_Only(#/{det_sn_clean})"
@@ -6989,11 +7110,11 @@ def verify_and_correct_parallel_match(
                 try:
                     with Image.open(fp_s) as tf_im:
                         tf_arr = np.array(tf_im.convert("RGB"))
-                    f_sim_raw = _compute_single_side_whole_image_similarity(scan_front_crop, tf_arr)
+                    f_sim_raw = _compute_single_side_whole_image_similarity(scan_front_cal, tf_arr)
                     # Blend DINOv2 multi-region similarity strongly for Image/Photo Variations (60%) & parallel checks (38%)
                     n_wt_par = 0.60 if is_var else (0.38 if not is_back_diff else 0.22)
                     f_sim, _ = _compute_hybrid_neural_sim(
-                        scan_front_crop,
+                        scan_front_cal,
                         f_sim_raw,
                         ref_path=fp_s,
                         ref_crop_rgb=tf_arr,
@@ -7160,6 +7281,8 @@ def verify_and_correct_parallel_match(
             subset_name=sub_cand,
             base_ref=base_ref_rgb,
             candidate_ref=cand_ref_rgb,
+            scan_already_cropped=True,
+            refs_already_cropped=True,
         )
         if bdr_ring_res["score_delta"] != 0.0:
             prior_bonus += float(bdr_ring_res["score_delta"])
@@ -7357,6 +7480,8 @@ def identify_and_verify_card_pipeline(
     print_run_map: Optional[dict] = None,
     precomputed_front_desc: Optional[dict] = None,
     precomputed_back_desc: Optional[dict] = None,
+    front_id_crop_img: Optional[Image.Image | np.ndarray] = None,
+    back_id_crop_img: Optional[Image.Image | np.ndarray] = None,
 ) -> dict:
     """
     Unified 5-Tier Card Identification & 3-Step Parallel Verification Pipeline:
@@ -7374,10 +7499,17 @@ def identify_and_verify_card_pipeline(
     top_tier_thresh = int(RUNTIME_CONFIG.get("ocr_top_tier_threshold", 185))
     vis_confirm_thresh = float(RUNTIME_CONFIG.get("visual_confirm_threshold", 0.75))
 
-    fx1, fy1, fx2, fy2 = front_box
-    scan_front_crop = _crop_inner_card_for_id(front_img, card_box=(fx1, fy1, max(fx1 + 20, fx2), max(fy1 + 20, fy2)))
-    bx1, by1, bx2, by2 = back_box
-    scan_back_crop = _crop_inner_card_for_id(back_oriented, card_box=(bx1, by1, max(bx1 + 20, bx2), max(by1 + 20, by2)))
+    if front_id_crop_img is not None:
+        scan_front_crop = _coerce_id_crop_rgb(front_id_crop_img)
+    else:
+        fx1, fy1, fx2, fy2 = front_box
+        scan_front_crop = _crop_inner_card_for_id(front_img, card_box=(fx1, fy1, max(fx1 + 20, fx2), max(fy1 + 20, fy2)))
+
+    if back_id_crop_img is not None:
+        scan_back_crop = _coerce_id_crop_rgb(back_id_crop_img)
+    else:
+        bx1, by1, bx2, by2 = back_box
+        scan_back_crop = _crop_inner_card_for_id(back_oriented, card_box=(bx1, by1, max(bx1 + 20, bx2), max(by1 + 20, by2)))
 
     scan_front_desc = precomputed_front_desc
     scan_back_desc = precomputed_back_desc
@@ -7567,6 +7699,8 @@ def identify_and_verify_card_pipeline(
                     batch_visual_memory=batch_visual_memory,
                     log_cb=log_cb,
                     scan_front_desc=scan_front_desc,
+                    front_id_crop_img=scan_front_crop,
+                    back_id_crop_img=scan_back_crop,
                 )
                 if t4_res is not None:
                     set_name = t4_res["Set"]
@@ -7666,6 +7800,8 @@ def identify_and_verify_card_pipeline(
                 stamped_print_run=stamped_pr,
                 back_img=back_oriented,
                 back_box=back_box,
+                front_id_crop_img=scan_front_crop,
+                back_id_crop_img=scan_back_crop,
             )
             if is_ambig_m:
                 is_ambig = True
@@ -7679,7 +7815,11 @@ def identify_and_verify_card_pipeline(
             _is_unframed_mini_subset(s, set_name, template_catalog) or _is_ag_back_subset(s) or _is_brooklyn_back_subset(s)
             for s in (valid_subsets or [])
         )
-        bdr_probe = score_border_ring_parallel(scan_front_crop, subset_name="Base") if len(valid_subsets) > 1 else {"is_colored_border": False}
+        bdr_probe = (
+            score_border_ring_parallel(scan_front_crop, subset_name="Base", scan_already_cropped=True)
+            if len(valid_subsets) > 1
+            else {"is_colored_border": False}
+        )
 
         # Check Back & existing Front OCR for stamped serial numbers BEFORE deciding parallel tournament
         pre_sn_denom = stamped_pr or extract_stamped_serial_print_run(
@@ -7740,6 +7880,8 @@ def identify_and_verify_card_pipeline(
                 card_attributes=attr_str,
                 cmp_hint_subset=cmp_hint_sub,
                 scan_front_desc=scan_front_desc,
+                front_id_crop_img=scan_front_crop,
+                back_id_crop_img=scan_back_crop,
             )
             chosen_sub = par_res["subset"]
             if par_res["score"] > 0:
@@ -7792,8 +7934,8 @@ def identify_and_verify_card_pipeline(
         if mem_key not in batch_visual_memory:
             batch_visual_memory[mem_key] = {
                 "subset": chosen_sub,
-                "front_vec": _compute_visual_feature_vector(front_img, front_box),
-                "back_vec": _compute_visual_feature_vector(back_oriented, back_box),
+                "front_vec": _compute_visual_feature_vector(front_img, front_box, pre_cropped_rgb=scan_front_crop),
+                "back_vec": _compute_visual_feature_vector(back_oriented, back_box, pre_cropped_rgb=scan_back_crop),
                 "front_rgb": cv2.resize(scan_front_crop, (256, 356), interpolation=cv2.INTER_AREA),
                 "back_rgb": cv2.resize(scan_back_crop, (256, 356), interpolation=cv2.INTER_AREA),
                 "front_rel": matched_tmpl_front,
@@ -8102,6 +8244,8 @@ def match_front_to_templates(
     stamped_print_run: Optional[str] = None,
     back_img: Optional[Image.Image] = None,
     back_box: Optional[tuple[int, int, int, int]] = None,
+    front_id_crop_img: Optional[Image.Image | np.ndarray] = None,
+    back_id_crop_img: Optional[Image.Image | np.ndarray] = None,
 ) -> tuple[str, float, str, bool, float, float, str, str, str]:
     if not valid_subsets:
         return "Base", 0.90, "Base(0.900)", False, 0.90, 0.20, "DefaultBase", "", ""
@@ -8109,19 +8253,25 @@ def match_front_to_templates(
     if cmp_hint_subset and cmp_hint_subset in valid_subsets and not parallel_heavy_mode:
         return cmp_hint_subset, 0.92, f"{cmp_hint_subset}(0.920)", False, 0.92, 0.15, "CMP_Hint", "", ""
 
-    fx1, fy1, fx2, fy2 = front_box
-    scan_front_crop = _crop_inner_card_for_id(front_img, card_box=(fx1, fy1, max(fx1 + 20, fx2), max(fy1 + 20, fy2)))
-    q_front_vec = _compute_visual_feature_vector(front_img, front_box)
+    if front_id_crop_img is not None:
+        scan_front_crop = _coerce_id_crop_rgb(front_id_crop_img)
+    else:
+        fx1, fy1, fx2, fy2 = front_box
+        scan_front_crop = _crop_inner_card_for_id(front_img, card_box=(fx1, fy1, max(fx1 + 20, fx2), max(fy1 + 20, fy2)))
+    q_front_vec = _compute_visual_feature_vector(front_img, front_box, pre_cropped_rgb=scan_front_crop)
 
     scan_back_crop = None
     q_back_vec = None
-    if back_img is not None:
+    if back_id_crop_img is not None:
+        scan_back_crop = _coerce_id_crop_rgb(back_id_crop_img)
+        q_back_vec = _compute_visual_feature_vector(back_img if back_img is not None else front_img, back_box, pre_cropped_rgb=scan_back_crop)
+    elif back_img is not None:
         if back_box is not None:
             bx1, by1, bx2, by2 = back_box
             scan_back_crop = _crop_inner_card_for_id(back_img, card_box=(bx1, by1, max(bx1 + 20, bx2), max(by1 + 20, by2)))
         else:
             scan_back_crop = _crop_inner_card_for_id(back_img)
-        q_back_vec = _compute_visual_feature_vector(back_img, back_box)
+        q_back_vec = _compute_visual_feature_vector(back_img, back_box, pre_cropped_rgb=scan_back_crop)
 
     s_key = canonical_set_key(set_name)
     n_cnum = norm(card_number)
@@ -8327,6 +8477,8 @@ def match_front_to_templates(
             scan_front_crop,
             subset_name=sub_cand,
             candidate_ref=t_f_arr if (used_stage2 and 't_f_arr' in locals()) else None,
+            scan_already_cropped=True,
+            refs_already_cropped=True,
         )
         if bdr_s1["score_delta"] != 0.0:
             bonus += float(bdr_s1["score_delta"])

@@ -914,6 +914,35 @@ def _maybe_flush_lazy_cache(cache: dict):
         save_neural_embeddings_cache(cache)
 
 
+_SUPPORTED_IMAGE_SUFFIXES = (".jpg", ".jpeg", ".png")
+
+
+def _is_supported_card_image(p_obj: Path) -> bool:
+    return p_obj.is_file() and p_obj.suffix.lower() in _SUPPORTED_IMAGE_SUFFIXES
+
+
+def _is_corner_sheet_image(p_obj: Path) -> bool:
+    return p_obj.suffix.lower() in _SUPPORTED_IMAGE_SUFFIXES and p_obj.stem.upper().endswith("_C")
+
+
+def _infer_card_side(p_obj: Path, parsed: Optional[dict] = None) -> str:
+    if isinstance(parsed, dict):
+        p_side = str(parsed.get("side") or "").strip().upper()
+        if p_side in ("F", "B", "C"):
+            return p_side
+    if p_obj.suffix.lower() in _SUPPORTED_IMAGE_SUFFIXES and p_obj.stem.upper().endswith("_B"):
+        return "B"
+    return "F"
+
+
+def _iter_card_images(directory: Path) -> list[Path]:
+    """Discovers `.png`, `.jpg`, and `.jpeg` image files (case-insensitive) in `directory`."""
+    return sorted(
+        (p for p in directory.iterdir() if _is_supported_card_image(p)),
+        key=lambda p: p.name.lower(),
+    )
+
+
 def _build_cache_entry(p_obj: Path, k: str, cur_mt: float, desc: dict) -> dict:
     parsed = parse_unified_card_filename(p_obj.name) or {}
     s_name = parsed.get("set") or p_obj.parent.name.replace("_", " ")
@@ -923,7 +952,7 @@ def _build_cache_entry(p_obj: Path, k: str, cur_mt: float, desc: dict) -> dict:
         "set_key": canonical_set_key(s_name),
         "subset": parsed.get("subset") or "Base",
         "n_cnum": norm(parsed.get("card_number") or ""),
-        "side": parsed.get("side") or ("B" if p_obj.name.upper().endswith("_B.JPG") else "F"),
+        "side": _infer_card_side(p_obj, parsed),
         "source": "My_Collection" if str(REVIEWED_CARDS_DIR).lower() in k else "Reference_Library",
         "schema_v": 2,
         "vec": desc["vec"].astype(np.float16),
@@ -1080,7 +1109,8 @@ def build_or_update_neural_embedding_index(
 ) -> dict:
     """
     Batched GPU Neural Index Builder (RX 9070 XT DirectML):
-      - Incrementally embeds all new/changed Front (`_F.jpg`) & Back (`_B.jpg`) images across
+      - Incrementally embeds all new/changed Front (`_F`) & Back (`_B`) card images
+        (`.png`, `.jpg`, `.jpeg`, case-insensitive) across
         `D:\\Tabulas Set Library\\_My_Collection\\` and `D:\\Tabulas Set Library\\Reference_Library\\`.
       - Upgrades legacy v24 entries in-place to v25 multi-region descriptors (`border_vec`,
         `corner_vec`, `center_vec`, `color_foil_vec`) when `upgrade_legacy=True`.
@@ -1118,7 +1148,7 @@ def build_or_update_neural_embedding_index(
             f"(provider={eng.active_provider}, batch={eff_bs}, multiregion={want_mr}, set={clean_set_f or 'All Sets'})..."
         )
 
-    # Discover candidate Front & Back .jpg images (skip _C.jpg corner sheets!)
+    # Discover candidate Front & Back .png/.jpg/.jpeg images (skip _C corner sheets!)
     candidates: list[tuple[Path, str, float, dict]] = []
     skipped_cached = 0
     upgrading_legacy = 0
@@ -1135,9 +1165,8 @@ def build_or_update_neural_embedding_index(
             dir_sk = canonical_set_key(sub_dir.name.replace("_", " "))
             if target_sk and dir_sk != target_sk:
                 continue
-            for img_p in sub_dir.glob("*.jpg"):
-                up_n = img_p.name.upper()
-                if up_n.endswith("_C.JPG"):
+            for img_p in _iter_card_images(sub_dir):
+                if _is_corner_sheet_image(img_p):
                     continue
                 k = _norm_path_key(img_p)
                 try:
@@ -1152,7 +1181,9 @@ def build_or_update_neural_embedding_index(
                     upgrading_legacy += 1
                 parsed = parse_unified_card_filename(img_p.name) or {}
                 s_name = parsed.get("set") or sub_dir.name.replace("_", " ")
-                side_c = parsed.get("side") or ("B" if up_n.endswith("_B.JPG") else "F")
+                side_c = _infer_card_side(img_p, parsed)
+                if side_c == "C":
+                    continue
                 meta = {
                     "key": k,
                     "path": str(img_p),

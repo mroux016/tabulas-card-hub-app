@@ -17,15 +17,21 @@ Provides:
       5. Optional `prototype_sim` via `LocalScannerPrototypeBank.score_subset(...)`
 """
 
+from collections import OrderedDict
+import hashlib
 import json
 import math
 import re
+import threading
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Optional
 
 import cv2
 import numpy as np
+
+import Core.config
+from Core.compute_backend import dml_inference_guard
 
 try:
     from PIL import Image
@@ -63,6 +69,8 @@ class ParallelTaxonomyMatch:
     color: str
     finish: str
     is_base: bool
+    color_matched: bool = False
+    finish_matched: bool = False
 
 
 def load_parallel_taxonomy(taxonomy_path: Optional[Path | str] = None) -> dict[str, Any]:
@@ -173,11 +181,16 @@ def decompose_parallel_name(
     color_key, color_non_default, color_default_hit = _match_axis(cleaned, colors_map, default_color)
     finish_key, finish_non_default, finish_default_hit = _match_axis(cleaned, finishes_map, default_finish)
 
+    color_matched = bool(color_non_default or color_default_hit)
+    finish_matched = bool(finish_non_default or finish_default_hit)
+
     # Check whether the card represents the base paper card vs a non-base parallel
     if not cleaned or cleaned in base_names:
         is_base = True
         color_key = default_color
         finish_key = default_finish
+        color_matched = bool(color_default_hit)
+        finish_matched = bool(finish_default_hit)
     elif color_non_default or finish_non_default:
         is_base = False
     else:
@@ -198,6 +211,8 @@ def decompose_parallel_name(
         color=color_key,
         finish=finish_key,
         is_base=is_base,
+        color_matched=color_matched,
+        finish_matched=finish_matched,
     )
 
 
@@ -298,10 +313,12 @@ class PatchEmbeddingExtractor:
         prefer_gpu: bool = True,
         border_rings: int = 2,
         grid_hw: tuple[int, int] = (21, 15),
+        auto_discover_model: bool = True,
     ) -> None:
         self.model_path: Optional[Path] = Path(model_path) if model_path is not None else None
         self.backend_fn = backend_fn
         self.prefer_gpu = bool(prefer_gpu)
+        self.auto_discover_model = bool(auto_discover_model)
         self.grid_hw = (max(5, int(grid_hw[0])), max(5, int(grid_hw[1])))
         max_rings = max(1, min(self.grid_hw[0], self.grid_hw[1]) // 2 - 1)
         self.border_rings = max(1, min(int(border_rings), max_rings))
@@ -348,6 +365,13 @@ class PatchEmbeddingExtractor:
             self.provider = "custom_fn"
         elif self.model_path is not None:
             self._init_onnx_session(self.model_path)
+        elif self.auto_discover_model:
+            models_dir = getattr(Core.config, "NEURAL_MODELS_DIR", None)
+            if models_dir is not None:
+                cand = Path(models_dir) / "dinov2_vits14.onnx"
+                if cand.is_file():
+                    self.model_path = cand
+                    self._init_onnx_session(cand)
 
     def _init_onnx_session(self, model_path: Path) -> None:
         """
@@ -378,11 +402,12 @@ class PatchEmbeddingExtractor:
                 opts = ort.SessionOptions()
                 opts.enable_mem_pattern = False
                 opts.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
-                session = ort.InferenceSession(
-                    str(model_path),
-                    sess_options=opts,
-                    providers=["DmlExecutionProvider", "CPUExecutionProvider"],
-                )
+                with dml_inference_guard("DmlExecutionProvider"):
+                    session = ort.InferenceSession(
+                        str(model_path),
+                        sess_options=opts,
+                        providers=["DmlExecutionProvider", "CPUExecutionProvider"],
+                    )
                 used = session.get_providers() or []
                 active_provider = used[0] if used else "DmlExecutionProvider"
             except Exception:
@@ -750,7 +775,8 @@ class PatchEmbeddingExtractor:
             arr = resized.astype(np.float32) * (1.0 / 255.0)
             arr = np.transpose(arr, (2, 0, 1))[None, ...]
             tensor = np.ascontiguousarray((arr - _IMAGENET_MEAN) / _IMAGENET_STD, dtype=np.float32)
-            outputs = self._session.run(None, {self._input_name: tensor})
+            with dml_inference_guard(self.provider):
+                outputs = self._session.run(None, {self._input_name: tensor})
             raw = np.asarray(outputs[0], dtype=np.float32)
         except Exception as exc:
             # Automatically demote to offline fallback on any GPU/DirectML/ONNX runtime error
@@ -918,6 +944,12 @@ def _norm_subset_key(name: str) -> str:
     return _normalize_parallel_text(name, strip_serials=False)
 
 
+def _fingerprint_rgb(rgb: np.ndarray) -> tuple[tuple[int, ...], bytes]:
+    """Computes a fast, collision-resistant content fingerprint `(shape, blake2b_16)` for a contiguous RGB uint8 array."""
+    digest = hashlib.blake2b(memoryview(rgb).cast("B"), digest_size=16).digest()
+    return tuple(int(d) for d in rgb.shape), digest
+
+
 class ZeroShotParallelInferencer:
     """
     Ranks candidate parallels for a scanned card even when Player A has ZERO
@@ -939,22 +971,115 @@ class ZeroShotParallelInferencer:
         "prototype_sim": 0.22,
     }
     INTERIOR_BLEND_WEIGHT: float = 0.10
+    FACTORIZED_ONLY_DISCOUNT: float = 0.80
+    DEFAULT_REF_CACHE_MAX_SIZE: int = 512
 
     def __init__(
         self,
         extractor: Optional[PatchEmbeddingExtractor] = None,
         taxonomy_path: Optional[Path | str] = None,
         prototype_bank: Optional[Any] = None,
+        model_path: Optional[Path | str] = None,
+        prefer_gpu: bool = True,
+        auto_discover_model: bool = True,
+        signal_weights: Optional[dict[str, float]] = None,
+        interior_blend_weight: Optional[float] = None,
+        factorized_only_discount: Optional[float] = None,
+        ref_cache_max_size: int = DEFAULT_REF_CACHE_MAX_SIZE,
     ) -> None:
-        self.extractor = extractor if extractor is not None else PatchEmbeddingExtractor()
+        self.extractor = (
+            extractor
+            if extractor is not None
+            else PatchEmbeddingExtractor(
+                model_path=model_path,
+                prefer_gpu=prefer_gpu,
+                auto_discover_model=auto_discover_model,
+            )
+        )
         self.taxonomy = load_parallel_taxonomy(taxonomy_path)
         self.prototype_bank = prototype_bank
 
-    def _extract_ref(self, subset_name: str, img: Any) -> _ExtractedRef:
-        int_v, border_g, full_v = self.extractor.extract(img)
+        weights = dict(self.SIGNAL_WEIGHTS)
+        if signal_weights:
+            for k, v in signal_weights.items():
+                weights[str(k)] = max(0.0, float(v))
+        self.signal_weights: dict[str, float] = weights
+
+        if interior_blend_weight is None:
+            self.interior_blend_weight: float = float(self.INTERIOR_BLEND_WEIGHT)
+        else:
+            self.interior_blend_weight = max(0.0, min(1.0, float(interior_blend_weight)))
+
+        if factorized_only_discount is None:
+            self.factorized_only_discount: float = float(self.FACTORIZED_ONLY_DISCOUNT)
+        else:
+            self.factorized_only_discount = max(0.0, min(1.0, float(factorized_only_discount)))
+
+        self._ref_cache_max_size: int = max(0, int(ref_cache_max_size))
+        self._ref_cache: OrderedDict[Any, _ExtractedRef] = OrderedDict()
+        self._ref_cache_lock = threading.Lock()
+        self._ref_cache_hits: int = 0
+        self._ref_cache_misses: int = 0
+
+    @property
+    def backend_mode(self) -> str:
+        return self.extractor.backend_mode
+
+    @property
+    def provider(self) -> str:
+        return self.extractor.provider
+
+    @property
+    def ref_cache_stats(self) -> dict[str, int]:
+        """Returns current bounded reference cache size, capacity, hits, and misses."""
+        with self._ref_cache_lock:
+            return {
+                "size": len(self._ref_cache),
+                "max_size": self._ref_cache_max_size,
+                "hits": self._ref_cache_hits,
+                "misses": self._ref_cache_misses,
+            }
+
+    def clear_ref_cache(self) -> None:
+        """Clears cached reference embeddings and resets cache hit/miss counters."""
+        with self._ref_cache_lock:
+            self._ref_cache.clear()
+            self._ref_cache_hits = 0
+            self._ref_cache_misses = 0
+
+    def _extract_ref(
+        self,
+        subset_name: str,
+        img: Any,
+        ref_key: Optional[str] = None,
+    ) -> _ExtractedRef:
+        rgb: Optional[np.ndarray] = None
+        cache_enabled = self._ref_cache_max_size > 0
+        shape_key: Optional[tuple[int, ...]] = None
+        digest: Optional[bytes] = None
+
+        if cache_enabled:
+            if ref_key is not None:
+                lookup_key: Any = ("ref_key", self.extractor.backend_mode, subset_name, str(ref_key))
+            else:
+                rgb = _ensure_rgb_uint8(img)
+                shape_key, digest = _fingerprint_rgb(rgb)
+                lookup_key = ("img", self.extractor.backend_mode, subset_name, shape_key, digest)
+
+            with self._ref_cache_lock:
+                cached = self._ref_cache.get(lookup_key)
+                if cached is not None:
+                    self._ref_cache.move_to_end(lookup_key)
+                    self._ref_cache_hits += 1
+                    return cached
+
+        if rgb is None:
+            rgb = _ensure_rgb_uint8(img)
+
+        int_v, border_g, full_v = self.extractor.extract(rgb)
         color_v, finish_v = self.extractor.extract_color_finish_vectors(border_g)
         tax = decompose_parallel_name(subset_name, taxonomy=self.taxonomy)
-        return _ExtractedRef(
+        extracted = _ExtractedRef(
             subset_name=subset_name,
             norm_key=_norm_subset_key(subset_name),
             taxonomy=tax,
@@ -964,6 +1089,23 @@ class ZeroShotParallelInferencer:
             color_vec=color_v,
             finish_vec=finish_v,
         )
+
+        if cache_enabled:
+            if ref_key is not None:
+                store_key: Any = ("ref_key", self.extractor.backend_mode, subset_name, str(ref_key))
+            else:
+                store_key = ("img", self.extractor.backend_mode, subset_name, shape_key, digest)
+            with self._ref_cache_lock:
+                self._ref_cache_misses += 1
+                self._ref_cache[store_key] = extracted
+                self._ref_cache.move_to_end(store_key)
+                while len(self._ref_cache) > self._ref_cache_max_size:
+                    self._ref_cache.popitem(last=False)
+        else:
+            with self._ref_cache_lock:
+                self._ref_cache_misses += 1
+
+        return extracted
 
     @staticmethod
     def _as_image_list(val: Any) -> list[Any]:
@@ -1080,12 +1222,26 @@ class ZeroShotParallelInferencer:
             if p_by_key:
                 peers_extracted[str(peer_id)] = p_by_key
 
-        # 3. Build color & finish reference pools across Player A + all Peers
+        # 3. Build color & finish reference pools across Player A + all Peers.
+        #    Exclude fallback default axes on non-base references whose color or
+        #    finish did not match so unrecognized inserts/relics never pollute
+        #    the `base_white` or `paper_base` pools.
+        default_color = str(self.taxonomy.get("default_color") or "base_white")
+        default_finish = str(self.taxonomy.get("default_finish") or "paper_base")
+
         color_pools: dict[str, list[np.ndarray]] = {}
         finish_pools: dict[str, list[np.ndarray]] = {}
+        implied_paper_refs: list[np.ndarray] = []
         for ref in all_player_refs + all_peer_refs:
-            color_pools.setdefault(ref.taxonomy.color, []).append(ref.color_vec)
-            finish_pools.setdefault(ref.taxonomy.finish, []).append(ref.finish_vec)
+            if ref.taxonomy.is_base or ref.taxonomy.color_matched:
+                color_pools.setdefault(ref.taxonomy.color, []).append(ref.color_vec)
+            if ref.taxonomy.is_base or ref.taxonomy.finish_matched:
+                finish_pools.setdefault(ref.taxonomy.finish, []).append(ref.finish_vec)
+            elif ref.taxonomy.color_matched and ref.taxonomy.color != default_color:
+                implied_paper_refs.append(ref.finish_vec)
+
+        if default_finish not in finish_pools and implied_paper_refs:
+            finish_pools[default_finish] = implied_paper_refs
 
         color_protos: dict[str, np.ndarray] = {
             c_key: _l2_normalize(np.mean(vecs, axis=0))
@@ -1153,8 +1309,23 @@ class ZeroShotParallelInferencer:
                     style_delta_sim = _patch_grid_cosine_sim(q_border, synthesized_grid)
 
             # (d) color_sim, finish_sim, and conjunction-aware factorized_score
-            c_proto = color_protos.get(cand_tax.color)
-            f_proto = finish_protos.get(cand_tax.finish)
+            #     - Unrecognized non-base subsets where neither axis matched keep
+            #       color_sim=None, finish_sim=None, factorized_score=None.
+            #     - Non-base color-only parallels with a distinct color (e.g., "Mini Black Border",
+            #       "Silver Portrait") treat their implied finish as `paper_base` and score
+            #       `finish_sim` against `finish_protos.get("paper_base")` normally.
+            #     - Non-base finish-only parallels (e.g., "Chrome Refractor", "Filagree Foil")
+            #       compute `factorized_score` cleanly from `finish_sim` without a 0.175x crush.
+            implied_paper_finish = bool(
+                not cand_tax.is_base
+                and cand_tax.color_matched
+                and not cand_tax.finish_matched
+                and cand_tax.color != default_color
+            )
+            use_color = bool(cand_tax.is_base or cand_tax.color_matched)
+            use_finish = bool(cand_tax.is_base or cand_tax.finish_matched or implied_paper_finish)
+            c_proto = color_protos.get(cand_tax.color) if use_color else None
+            f_proto = finish_protos.get(cand_tax.finish) if use_finish else None
             color_sim: Optional[float] = _cosine_sim_1d(q_color, c_proto) if c_proto is not None else None
             finish_sim: Optional[float] = _cosine_sim_1d(q_finish, f_proto) if f_proto is not None else None
 
@@ -1163,11 +1334,22 @@ class ZeroShotParallelInferencer:
                 mean_cf = 0.5 * (color_sim + finish_sim)
                 geom_cf = math.sqrt(max(0.0, color_sim) * max(0.0, finish_sim))
                 factorized_score = float(0.35 * mean_cf + 0.65 * geom_cf)
-            elif color_sim is not None:
-                # Single-axis fallback discounted so partial matches cannot beat dual-axis matches
-                factorized_score = float(0.35 * 0.5 * color_sim)
             elif finish_sim is not None:
-                factorized_score = float(0.35 * 0.5 * finish_sim)
+                if not cand_tax.is_base and cand_tax.finish_matched and not cand_tax.color_matched:
+                    # Finish-only parallel (e.g., "Chrome Refractor", "Filagree Foil"):
+                    # score directly from finish_sim without an artificial 0.85 ceiling so
+                    # strong finish matches + style_delta_sim cleanly beat Base and mismatched
+                    # colored foils.
+                    factorized_score = float(max(0.0, finish_sim))
+                else:
+                    factorized_score = float(0.85 * max(0.0, finish_sim))
+            elif color_sim is not None:
+                if implied_paper_finish:
+                    factorized_score = float(0.85 * max(0.0, color_sim))
+                else:
+                    # Non-base default-color without finish (e.g., "Clear /10") stays discounted
+                    # so it cannot masquerade as Base on white paper scans.
+                    factorized_score = float(0.35 * 0.5 * color_sim)
 
             # (e) Optional LocalScannerPrototypeBank integration
             prototype_sim = self._query_prototype_bank(
@@ -1179,7 +1361,9 @@ class ZeroShotParallelInferencer:
             )
 
             # (f) Weighted renormalized fusion over available parallel signals
-            #     (never penalizing unseen candidates for missing direct_sim)
+            #     with a calibrated confidence discount for factorized-only
+            #     candidates (no direct/peer-delta/prototype evidence) so naive
+            #     weight renormalization to 1.0 cannot outrank strong direct_sim.
             active_signals: dict[str, float] = {}
             if direct_sim is not None:
                 active_signals["direct_sim"] = direct_sim
@@ -1190,18 +1374,34 @@ class ZeroShotParallelInferencer:
             if prototype_sim is not None:
                 active_signals["prototype_sim"] = prototype_sim
 
+            has_direct_evidence = (
+                direct_sim is not None
+                or style_delta_sim is not None
+                or prototype_sim is not None
+            )
+            evidence_confidence = 1.0
+
             active_weights: dict[str, float] = {}
             if active_signals:
-                w_sum = sum(self.SIGNAL_WEIGHTS[k] for k in active_signals)
-                parallel_score = 0.0
-                for k, val in active_signals.items():
-                    w_norm = self.SIGNAL_WEIGHTS[k] / w_sum
-                    active_weights[k] = round(w_norm, 4)
-                    parallel_score += w_norm * val
+                w_sum = sum(self.signal_weights.get(k, 0.0) for k in active_signals)
+                if w_sum > 0.0:
+                    parallel_score = 0.0
+                    for k, val in active_signals.items():
+                        w_norm = self.signal_weights.get(k, 0.0) / w_sum
+                        active_weights[k] = round(w_norm, 4)
+                        parallel_score += w_norm * val
+                    if not has_direct_evidence:
+                        evidence_confidence = self.factorized_only_discount
+                        if parallel_score > 0.0:
+                            parallel_score *= evidence_confidence
+                else:
+                    parallel_score = 0.0
+                    evidence_confidence = 0.0
             else:
                 parallel_score = 0.0
+                evidence_confidence = 0.0
 
-            w_int = self.INTERIOR_BLEND_WEIGHT
+            w_int = self.interior_blend_weight
             total_score = float((1.0 - w_int) * parallel_score + w_int * interior_sim)
 
             breakdown = {
@@ -1214,14 +1414,17 @@ class ZeroShotParallelInferencer:
                 "finish_sim": round(float(finish_sim), 6) if finish_sim is not None else None,
                 "prototype_sim": round(float(prototype_sim), 6) if prototype_sim is not None else None,
                 "active_weights": active_weights,
-                "color_ref_count": len(color_pools.get(cand_tax.color, [])),
-                "finish_ref_count": len(finish_pools.get(cand_tax.finish, [])),
+                "evidence_confidence": round(float(evidence_confidence), 4),
+                "color_ref_count": len(color_pools.get(cand_tax.color, [])) if use_color else 0,
+                "finish_ref_count": len(finish_pools.get(cand_tax.finish, [])) if use_finish else 0,
                 "style_delta_peer_count": style_delta_peer_count,
                 "has_player_direct_ref": bool(direct_refs),
                 "taxonomy": {
                     "color": cand_tax.color,
                     "finish": cand_tax.finish,
                     "is_base": cand_tax.is_base,
+                    "color_matched": cand_tax.color_matched,
+                    "finish_matched": cand_tax.finish_matched,
                 },
                 "backend": self.extractor.backend_mode,
                 "provider": self.extractor.provider,

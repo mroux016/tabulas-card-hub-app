@@ -694,6 +694,41 @@ _CARD_IMAGE_EXTENSIONS = (".jpg", ".jpeg", ".png")
 _RESTORABLE_SCAN_EXTENSIONS = (".pdf", ".png", ".jpg", ".jpeg")
 
 
+def _is_corner_sheet_image(path: Path | str) -> bool:
+    """Returns True if filename represents a `_C` corner inspection sheet (`.jpg`/`.jpeg`/`.png`, case-insensitive)."""
+    p = Path(path)
+    return p.suffix.lower() in _CARD_IMAGE_EXTENSIONS and p.stem.upper().endswith("_C")
+
+
+def _is_card_image_file(path: Path, *, skip_corner_sheets: bool = True) -> bool:
+    """Returns True for supported card image files (`.png`/`.jpg`/`.jpeg`, case-insensitive)."""
+    if not path.is_file():
+        return False
+    if path.suffix.lower() not in _CARD_IMAGE_EXTENSIONS:
+        return False
+    if skip_corner_sheets and path.stem.upper().endswith("_C"):
+        return False
+    return True
+
+
+def iter_reviewed_card_images(
+    root_dir: Optional[Path] = None,
+    *,
+    skip_corner_sheets: bool = True,
+) -> list[Path]:
+    """
+    Discovers all supported card images (`.png`, `.jpg`, `.jpeg`, case-insensitive) under
+    `REVIEWED_CARDS_DIR` (or `root_dir`), skipping `_C.` corner sheets by default.
+    """
+    target_root = Path(root_dir) if root_dir is not None else REVIEWED_CARDS_DIR
+    if not target_root.exists():
+        return []
+    return sorted(
+        p for p in target_root.rglob("*")
+        if _is_card_image_file(p, skip_corner_sheets=skip_corner_sheets)
+    )
+
+
 def _extract_card_image_ext(filename: str | Path | None, default: str = ".jpg") -> str:
     raw = str(filename or "").strip()
     if not raw:
@@ -723,10 +758,8 @@ def get_next_sku_int() -> int:
                 pass
 
     if REVIEWED_CARDS_DIR.exists():
-        sku_re = re.compile(r"_\[(\d{7})\]_[FBC]\.(?:jpe?g|png)$", re.IGNORECASE)
-        for p in REVIEWED_CARDS_DIR.rglob("*"):
-            if not p.is_file() or p.suffix.lower() not in _CARD_IMAGE_EXTENSIONS:
-                continue
+        sku_re = re.compile(r"_\[(\d{7})\]_[FB]\.(?:jpe?g|png)$", re.IGNORECASE)
+        for p in iter_reviewed_card_images(REVIEWED_CARDS_DIR, skip_corner_sheets=True):
             m = sku_re.search(p.name)
             if m:
                 max_sku = max(max_sku, int(m.group(1)))
@@ -778,15 +811,13 @@ def assign_missing_skus(df: pd.DataFrame) -> pd.DataFrame:
     return out
 
 
-def _index_reviewed_cards_by_sku() -> dict[tuple[str, str], Path]:
+def _index_reviewed_cards_by_sku(*, include_corner_sheets: bool = True) -> dict[tuple[str, str], Path]:
     """Builds a fast lookup {(sku_str, side_tag): Path} across all image files (.jpg/.jpeg/.png) in _Cards."""
     index_map: dict[tuple[str, str], Path] = {}
     if not REVIEWED_CARDS_DIR.exists():
         return index_map
     pat = re.compile(r"_\[(\d{7})\]_([FBC])\.(?:jpe?g|png)$", re.IGNORECASE)
-    for p in REVIEWED_CARDS_DIR.rglob("*"):
-        if not p.is_file() or p.suffix.lower() not in _CARD_IMAGE_EXTENSIONS:
-            continue
+    for p in iter_reviewed_card_images(REVIEWED_CARDS_DIR, skip_corner_sheets=not include_corner_sheets):
         m = pat.search(p.name)
         if m:
             key = (m.group(1), m.group(2).upper())
@@ -874,7 +905,7 @@ def resolve_template_reference_paths(
     exemplar_b: Optional[Path] = None
     exemplar_cid = ""
 
-    for img_p in sorted(s_dir.glob("*.jpg")):
+    for img_p in sorted(p for p in s_dir.iterdir() if _is_card_image_file(p, skip_corner_sheets=True)):
         parsed = parse_unified_card_filename(img_p.name)
         if not parsed:
             continue
@@ -1120,8 +1151,12 @@ def get_existing_copy_count(set_name: str, subset_name: str, card_number: str, p
     set_folder = REVIEWED_CARDS_DIR / sanitize_filename_part(set_name)
     if set_folder.exists():
         stem_prefix = build_card_image_stem(set_name, subset_name, cnum_clean, player_name)
-        for p in set_folder.glob("*_F*"):
-            if p.is_file() and p.suffix.lower() in _CARD_IMAGE_EXTENSIONS and p.name.startswith(stem_prefix):
+        for p in set_folder.iterdir():
+            if (
+                _is_card_image_file(p, skip_corner_sheets=True)
+                and p.stem.upper().endswith("_F")
+                and p.name.startswith(stem_prefix)
+            ):
                 cards_dir_count += 1
 
     return max(inv_count, cards_dir_count)
@@ -1745,6 +1780,146 @@ def remove_cards_from_batch(
     }
 
 
+def _load_batch_geometry_manifest(batch_dir: Path) -> dict[str, dict]:
+    """Safely loads `batch_geometry_manifest.json` from a batch directory if present."""
+    manifest_path = Path(batch_dir) / "batch_geometry_manifest.json"
+    if not manifest_path.is_file():
+        return {}
+    try:
+        raw = json.loads(manifest_path.read_text(encoding="utf-8-sig"))
+        if isinstance(raw, dict):
+            return {str(k).strip(): v for k, v in raw.items() if isinstance(v, dict)}
+    except Exception:
+        pass
+    return {}
+
+
+def _derive_scanner_source_from_geom(geom_entry: Optional[dict]) -> str:
+    """
+    Derives a normalized `scanner_source` label from a `batch_geometry_manifest.json`
+    card entry (`scan_feed` / `holder_type`), defaulting cleanly to `"local_scanner"`.
+    """
+    if not isinstance(geom_entry, dict):
+        return "local_scanner"
+
+    front_geom = geom_entry.get("front") if isinstance(geom_entry.get("front"), dict) else {}
+    scan_feed = str(geom_entry.get("scan_feed") or front_geom.get("scan_feed") or "").strip().lower()
+    holder_type = str(geom_entry.get("holder_type") or front_geom.get("holder_type") or "").strip().lower()
+
+    if scan_feed and holder_type:
+        return scan_feed if scan_feed == holder_type else f"{scan_feed}:{holder_type}"
+    if scan_feed:
+        return scan_feed
+    if holder_type:
+        return holder_type
+    return "local_scanner"
+
+
+def _record_committed_cards_to_prototype_bank(
+    committed_items: list[dict],
+    geom_manifest: Optional[dict[str, dict]] = None,
+    storage_dir: Optional[Path | str] = None,
+    log_cb: Optional[Callable[[str], None]] = None,
+) -> int:
+    """
+    Self-learning loop: records confirmed committed Front card images into
+    `LocalScannerPrototypeBank` via `PatchEmbeddingExtractor(auto_discover_model=True)`
+    and persists with a single atomic `bank.save()`.
+
+    Fully guarded in `try/except` so prototype extraction or I/O errors can NEVER block
+    or fail a batch commit.
+    """
+    if not committed_items:
+        return 0
+
+    try:
+        import numpy as np
+        from PIL import Image, ImageOps
+        from Core.color_calibration import LocalScannerPrototypeBank
+        from Core.parallel_inference import PatchEmbeddingExtractor
+
+        if storage_dir is not None:
+            target_storage_dir = Path(storage_dir)
+        elif os.environ.get("CARDS_BASE_DIR"):
+            target_storage_dir = Path(os.environ["CARDS_BASE_DIR"]) / "Cache" / "Scanner_Prototypes"
+        else:
+            from Core.config import CACHE_DIR
+            target_storage_dir = Path(CACHE_DIR) / "Scanner_Prototypes"
+
+        extractor = PatchEmbeddingExtractor(auto_discover_model=True)
+        bank = LocalScannerPrototypeBank(storage_dir=target_storage_dir)
+        geom_map = geom_manifest if isinstance(geom_manifest, dict) else {}
+
+        recorded_count = 0
+        for item in committed_items:
+            try:
+                set_name = str(item.get("set_name") or "").strip()
+                subset_name = str(item.get("subset_name") or "").strip()
+                if not set_name or set_name.lower() == "unknown set" or not subset_name:
+                    continue
+
+                front_path: Optional[Path] = None
+                for cand in item.get("front_paths") or ():
+                    if cand is None:
+                        continue
+                    cand_p = Path(cand)
+                    try:
+                        if (
+                            _is_card_image_file(cand_p, skip_corner_sheets=True)
+                            and cand_p.stat().st_size > 0
+                        ):
+                            front_path = cand_p
+                            break
+                    except OSError:
+                        continue
+
+                if front_path is None:
+                    continue
+
+                with Image.open(front_path) as raw_im:
+                    transposed = ImageOps.exif_transpose(raw_im)
+                    card_rgb = np.asarray(transposed.convert("RGB"), dtype=np.uint8)
+
+                if card_rgb.ndim != 3 or card_rgb.shape[0] <= 0 or card_rgb.shape[1] <= 0:
+                    continue
+
+                orig_sku = str(item.get("orig_sku") or "").strip()
+                final_sku = str(item.get("sku") or "").strip()
+                geom_entry = geom_map.get(orig_sku) or geom_map.get(final_sku)
+                scanner_source = _derive_scanner_source_from_geom(geom_entry)
+
+                # PatchEmbeddingExtractor internally wraps DirectML calls with dml_inference_guard
+                _, border_grid, _ = extractor.extract(card_rgb)
+                border_embedding = extractor.pool_border_embedding(border_grid)
+
+                bank.record_confirmed_card(
+                    set_name=set_name,
+                    subset_name=subset_name,
+                    scanner_source=scanner_source,
+                    border_embedding=border_embedding,
+                    card_rgb=card_rgb,
+                    auto_save=False,
+                )
+                recorded_count += 1
+            except Exception as card_proto_err:
+                if log_cb:
+                    log_cb(
+                        f"  [!] Warning: Skipped prototype update for SKU {item.get('sku', '?')}: {card_proto_err}"
+                    )
+
+        if recorded_count > 0:
+            bank.save()
+            if log_cb:
+                log_cb(
+                    f"  🧠 Recorded {recorded_count:,} confirmed card prototype(s) -> {target_storage_dir}"
+                )
+        return recorded_count
+    except Exception as proto_err:
+        if log_cb:
+            log_cb(f"  [!] Warning: LocalScannerPrototypeBank update skipped: {proto_err}")
+        return 0
+
+
 def commit_batch_to_inventory_v2(
     batch_dir: Path,
     move_images_and_archive: bool = True,
@@ -1757,9 +1932,10 @@ def commit_batch_to_inventory_v2(
       - Preserves each batch's exact `Source_Batch = batch_dir.name` so committing multiple
         or all batches keeps every batch cleanly separated in Inventory & Label Hub.
       - Auto-resolves any SKU collision against `Inventory.csv` before writing.
-      - Moves (or copies) `_F/_B/_C.jpg` scans safely into `D:\\Tabulas Set Library\\_My_Collection\\<Set>\\`.
+      - Moves (or copies) `_F/_B/_C.{jpg|jpeg|png}` scans safely into `D:\\Tabulas Set Library\\_My_Collection\\<Set>\\`.
       - Writes `_COMMITTED.lock` immediately and safely archives raw PDFs & batch manifests to
         `F:\\Tabulas Archive\\` without ever crashing on existing archive folders or Windows locks.
+      - Feeds confirmed non-empty Front card scans into `LocalScannerPrototypeBank` (self-learning loop).
     """
     from Core.config import (
         ARCHIVE_SCAN_PATH,
@@ -1783,6 +1959,9 @@ def commit_batch_to_inventory_v2(
     if batch_df.empty:
         return {"success": False, "batch_name": batch_name, "committed_cards": 0, "error": f"Batch '{batch_name}' has 0 cards to commit."}
 
+    # Capture batch_geometry_manifest.json before batch_dir is archived so scanner_source survives archive move
+    geom_manifest = _load_batch_geometry_manifest(batch_dir)
+
     prev_inv_df = load_inventory_df()
     existing_skus: set[str] = set()
     max_sku_num = 1000000
@@ -1795,6 +1974,7 @@ def commit_batch_to_inventory_v2(
 
     today_str = datetime.now().strftime("%Y-%m-%d")
     new_rows: list[dict] = []
+    proto_candidates: list[dict] = []
     moved_images = 0
     total_batch_rows = len(batch_df)
 
@@ -1802,7 +1982,8 @@ def commit_batch_to_inventory_v2(
         log_cb(f"📂 Committing batch '{batch_name}' ({total_batch_rows:,} card(s), move_and_archive={move_images_and_archive})...")
 
     for row_pos, (_, r) in enumerate(batch_df.iterrows(), 1):
-        sku_s = str(r.get("SKU") or "").strip()
+        orig_sku_s = str(r.get("SKU") or "").strip()
+        sku_s = orig_sku_s
         if not sku_s or sku_s in existing_skus:
             max_sku_num += 1
             sku_s = f"{max_sku_num:07d}"
@@ -1850,6 +2031,15 @@ def commit_batch_to_inventory_v2(
                         final_files[col_f] = old_fn
             elif old_fn:
                 final_files[col_f] = old_fn
+
+        proto_candidates.append({
+            "orig_sku": orig_sku_s,
+            "sku": sku_s,
+            "set_name": set_n,
+            "subset_name": sub_n,
+            "old_front_file": old_f_v2,
+            "initial_front_file": final_files["Front_File"],
+        })
 
         inv_rec = {col: "" for col in INVENTORY_COLUMNS}
         inv_rec.update({
@@ -1910,6 +2100,7 @@ def commit_batch_to_inventory_v2(
         log_cb(f"  💾 Moved {moved_images:,} scan image(s) to _My_Collection. Syncing copy numbers & writing Inventory.csv...")
 
     new_df = pd.DataFrame(new_rows, columns=INVENTORY_COLUMNS)
+    synced_df = new_df
     inv_lock = INVENTORY_FILE.with_suffix(".csv.lock")
     with interprocess_file_lock(inv_lock):
         latest_inv_df = load_inventory_df()
@@ -1942,6 +2133,55 @@ def commit_batch_to_inventory_v2(
             log_cb(f"  📦 Archiving committed batch folder -> {PROCESSED_ARCHIVE_DIR / batch_name} ...")
         archived_batch = _safe_archive_folder_move(batch_dir, PROCESSED_ARCHIVE_DIR / batch_name)
 
+    # Self-learning loop: feed confirmed Front scans into LocalScannerPrototypeBank (non-blocking)
+    prototypes_recorded = 0
+    try:
+        synced_by_sku: dict[str, dict] = {}
+        if isinstance(synced_df, pd.DataFrame) and not synced_df.empty and "SKU" in synced_df.columns:
+            for _, s_row in synced_df.iterrows():
+                s_key = str(s_row.get("SKU") or "").strip()
+                if s_key:
+                    synced_by_sku[s_key] = {
+                        "set_name": str(s_row.get("Set") or "").strip(),
+                        "subset_name": str(s_row.get("Subset") or "").strip(),
+                        "front_file": str(s_row.get("Front_File") or "").strip(),
+                    }
+
+        proto_items: list[dict] = []
+        for cand in proto_candidates:
+            s_info = synced_by_sku.get(cand["sku"], {})
+            final_set = s_info.get("set_name") or cand["set_name"]
+            final_sub = s_info.get("subset_name") or cand["subset_name"]
+            synced_front_fn = s_info.get("front_file") or ""
+            init_front_fn = cand["initial_front_file"]
+            old_front_fn = cand["old_front_file"]
+
+            candidate_paths: list[Path] = []
+            if synced_front_fn:
+                candidate_paths.append(REVIEWED_CARDS_DIR / sanitize_filename_part(final_set) / synced_front_fn)
+            if init_front_fn:
+                candidate_paths.append(REVIEWED_CARDS_DIR / sanitize_filename_part(cand["set_name"]) / init_front_fn)
+            if old_front_fn:
+                candidate_paths.append(batch_dir / old_front_fn)
+                candidate_paths.append(PROCESSED_ARCHIVE_DIR / batch_name / old_front_fn)
+
+            proto_items.append({
+                "orig_sku": cand["orig_sku"],
+                "sku": cand["sku"],
+                "set_name": final_set,
+                "subset_name": final_sub,
+                "front_paths": candidate_paths,
+            })
+
+        prototypes_recorded = _record_committed_cards_to_prototype_bank(
+            proto_items,
+            geom_manifest=geom_manifest,
+            log_cb=log_cb,
+        )
+    except Exception as proto_outer_err:
+        if log_cb:
+            log_cb(f"  [!] Warning: Prototype self-learning loop skipped: {proto_outer_err}")
+
     sales_strategy_res = None
     if recalculate_sales_strategy:
         try:
@@ -1966,7 +2206,7 @@ def commit_batch_to_inventory_v2(
     if log_cb:
         log_cb(
             f"  ✅ Batch '{batch_name}' committed: {len(new_rows):,} card(s) added to Inventory.csv "
-            f"(Source_Batch={batch_name} | images moved={moved_images:,} | raw PDFs archived={archived_scans})."
+            f"(Source_Batch={batch_name} | images moved={moved_images:,} | raw PDFs archived={archived_scans} | prototypes={prototypes_recorded:,})."
         )
 
     return {
@@ -1976,6 +2216,7 @@ def commit_batch_to_inventory_v2(
         "moved_images": moved_images,
         "archived_scans": archived_scans,
         "archived_batch": archived_batch,
+        "prototypes_recorded": prototypes_recorded,
         "sales_strategy_recalculated": bool(sales_strategy_res and sales_strategy_res.get("success")),
         "sales_strategy_summary": (sales_strategy_res or {}).get("summary", {}),
     }

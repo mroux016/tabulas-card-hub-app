@@ -475,6 +475,130 @@ class TestNeuralVisionWin2(unittest.TestCase):
                 raise RuntimeError("simulated inference error")
         self.assertFalse(cb._DML_RUN_LOCK.locked())
 
+    def test_9_png_jpeg_jpg_discovery_side_detection_and_corner_sheet_skip(self):
+        class _FakeInput:
+            def __init__(self):
+                self.name = "pixel_values"
+                self.shape = ["batch", 3, 224, 224]
+
+        class _FakeOutput:
+            def __init__(self):
+                self.name = "last_hidden_state"
+
+        class _FakeSession:
+            def get_inputs(self):
+                return [_FakeInput()]
+
+            def get_outputs(self):
+                return [_FakeOutput()]
+
+            def run(self, out_names, feed):
+                x = next(iter(feed.values()))
+                bs = x.shape[0]
+                out = np.ones((bs, 257, 384), dtype=np.float32)
+                return [out]
+
+        set_dir_rev = self.rev_dir / "2026_Topps_Baseball"
+        set_dir_ref = self.ref_dir / "2026_Topps_Baseball"
+        set_dir_rev.mkdir(parents=True, exist_ok=True)
+        set_dir_ref.mkdir(parents=True, exist_ok=True)
+
+        img_base = _make_synthetic_card("base", player_seed=1)
+        img_gold = _make_synthetic_card("gold", player_seed=2)
+
+        def _save(path: Path, arr: np.ndarray):
+            Image.fromarray(arr).save(path)
+
+        expected_indexed = [
+            (set_dir_rev / "card_F.png", "F", "", "My_Collection"),
+            (set_dir_rev / "card.png", "F", "", "My_Collection"),
+            (set_dir_rev / "card_B.png", "B", "", "My_Collection"),
+            (set_dir_rev / "card_upper_f.PNG", "F", "", "My_Collection"),
+            (set_dir_rev / "card_upper_b.PNG", "B", "", "My_Collection"),
+            (set_dir_rev / "[2026_Topps_Baseball]_[Base]_[#7]_[Player_Seven]_[1000007]_F.png", "F", "7", "My_Collection"),
+            (set_dir_rev / "[2026_Topps_Baseball]_[Base]_[#7]_[Player_Seven]_[1000007]_B.PNG", "B", "7", "My_Collection"),
+            (set_dir_ref / "ref_front.jpeg", "F", "", "Reference_Library"),
+            (set_dir_ref / "ref_back_b.JPEG", "B", "", "Reference_Library"),
+            (set_dir_ref / "ref_back_B.JPG", "B", "", "Reference_Library"),
+        ]
+        for p, _, _, _ in expected_indexed:
+            _save(p, img_base if p.parent == set_dir_rev else img_gold)
+
+        skipped_files = [
+            set_dir_rev / "card_C.png",
+            set_dir_rev / "card_upper_c.PNG",
+            set_dir_rev / "[2026_Topps_Baseball]_[Base]_[#7]_[Player_Seven]_[1000007]_C.png",
+            set_dir_ref / "ref_C.JPG",
+            set_dir_ref / "ref_c.jpeg",
+        ]
+        for p in skipped_files:
+            _save(p, img_base)
+
+        non_image = set_dir_rev / "notes.txt"
+        non_image.write_text("ignore me", encoding="utf-8")
+
+        dummy_model = self.tmp_dir / "dinov2_vits14.onnx"
+        dummy_model.write_bytes(b"0" * 2_000_000)
+
+        with mock.patch.object(nv, "create_onnx_session", return_value=(_FakeSession(), "CPUExecutionProvider")), \
+             mock.patch.object(nv, "ensure_directories"):
+            fake_eng = nv.NeuralEmbeddingEngine(model_path=dummy_model, prefer_gpu=False, claim_slot=False)
+            self.assertTrue(fake_eng.ensure_loaded())
+            with mock.patch.object(nv, "get_neural_embedding_engine", return_value=fake_eng):
+                res = nv.build_or_update_neural_embedding_index(set_filter="2026 Topps Baseball", batch_size=4)
+                self.assertTrue(res["success"])
+                self.assertEqual(res["newly_embedded"], len(expected_indexed))
+                self.assertEqual(res["total_cached"], len(expected_indexed))
+
+                # Incremental re-run must recognize all .png/.jpeg/.jpg entries as already cached
+                res2 = nv.build_or_update_neural_embedding_index(set_filter="2026 Topps Baseball", batch_size=4)
+                self.assertTrue(res2["success"])
+                self.assertEqual(res2["newly_embedded"], 0)
+                self.assertEqual(res2["skipped_cached"], len(expected_indexed))
+
+        cache = nv.load_neural_embeddings_cache(force_reload=True)
+        embs = cache["embeddings"]
+        self.assertEqual(len(embs), len(expected_indexed))
+
+        for p, exp_side, exp_cnum, exp_source in expected_indexed:
+            k = nv._norm_path_key(p)
+            self.assertIn(k, embs, f"Expected {p.name} to be indexed")
+            rec = embs[k]
+            self.assertEqual(rec["side"], exp_side, f"Wrong side for {p.name}")
+            self.assertEqual(rec["n_cnum"], exp_cnum, f"Wrong n_cnum for {p.name}")
+            self.assertEqual(rec["source"], exp_source, f"Wrong source for {p.name}")
+
+        for p in skipped_files + [non_image]:
+            self.assertNotIn(nv._norm_path_key(p), embs, f"Expected {p.name} to be skipped")
+
+        # Verify _build_cache_entry directly for .png / .jpeg / .jpg side inference
+        dummy_desc = {"vec": np.ones(384, dtype=np.float32)}
+        for fname, exp_side in (
+            ("card_F.png", "F"),
+            ("card.png", "F"),
+            ("card_B.png", "B"),
+            ("card_b.PNG", "B"),
+            ("card_B.jpeg", "B"),
+            ("card_b.JPEG", "B"),
+            ("card_B.JPG", "B"),
+            ("[2026_Topps_Baseball]_[Base]_[#7]_[Player_Seven]_[1000007]_B.png", "B"),
+            ("[2026_Topps_Baseball]_[Base]_[#7]_[Player_Seven]_[1000007]_F.PNG", "F"),
+        ):
+            p_test = set_dir_rev / fname
+            entry = nv._build_cache_entry(p_test, nv._norm_path_key(p_test), 123.0, dummy_desc)
+            self.assertEqual(entry["side"], exp_side, f"_build_cache_entry side mismatch for {fname}")
+
+        # Verify vectorized set search retrieves the unified .png Front and Back entries
+        q_vec = nv._l2_normalize_rows(np.ones(384, dtype=np.float32))
+        f_hits = nv.search_set_neural_embeddings(q_vec, "2026 Topps Baseball", side="F")
+        b_hits = nv.search_set_neural_embeddings(q_vec, "2026 Topps Baseball", side="B")
+        self.assertEqual(len(f_hits), 1)
+        self.assertEqual(f_hits[0][1]["n_cnum"], "7")
+        self.assertEqual(f_hits[0][1]["side"], "F")
+        self.assertEqual(len(b_hits), 1)
+        self.assertEqual(b_hits[0][1]["n_cnum"], "7")
+        self.assertEqual(b_hits[0][1]["side"], "B")
+
 
 if __name__ == "__main__":
     unittest.main()
