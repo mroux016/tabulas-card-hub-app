@@ -404,6 +404,77 @@ class TestNeuralVisionWin2(unittest.TestCase):
         var_vs_base = nv.score_multiregion_parallel_pair(descs_p1["variation"], descs_p1["base"], mode="variation")["score"]
         self.assertGreater(var_vs_var - var_vs_base, 0.15)
 
+    def test_8_dml_inference_guard_serializes_dml_and_passes_through_cpu(self):
+        t1_entered = threading.Event()
+        release_t1 = threading.Event()
+        t2_entered = threading.Event()
+        state_lock = threading.Lock()
+        active_dml = 0
+        max_concurrent_dml = 0
+        errors = []
+
+        def _dml_worker(entered_ev: threading.Event, wait_ev: threading.Event | None):
+            nonlocal active_dml, max_concurrent_dml
+            try:
+                with cb.dml_inference_guard("DmlExecutionProvider [Fake]"):
+                    with state_lock:
+                        active_dml += 1
+                        if active_dml > max_concurrent_dml:
+                            max_concurrent_dml = active_dml
+                    entered_ev.set()
+                    if wait_ev is not None:
+                        wait_ev.wait(timeout=2.0)
+                    else:
+                        time.sleep(0.02)
+                    with state_lock:
+                        active_dml -= 1
+            except Exception as exc:
+                errors.append(exc)
+
+        th1 = threading.Thread(target=_dml_worker, args=(t1_entered, release_t1))
+        th2 = threading.Thread(target=_dml_worker, args=(t2_entered, None))
+        th1.start()
+        self.assertTrue(t1_entered.wait(timeout=2.0), "First DirectML worker did not enter guard")
+
+        # Second DirectML worker must block while first holds _DML_RUN_LOCK
+        th2.start()
+        self.assertFalse(t2_entered.wait(timeout=0.15), "Second DirectML worker entered concurrently")
+
+        # CPUExecutionProvider must pass through without blocking even while _DML_RUN_LOCK is held,
+        # and multiple CPU workers must run concurrently without serializing against each other
+        cpu_barrier = threading.Barrier(2)
+        cpu_passed = []
+
+        def _cpu_worker(idx: int):
+            try:
+                with cb.dml_inference_guard("CPUExecutionProvider"):
+                    cpu_barrier.wait(timeout=2.0)
+                    cpu_passed.append(idx)
+            except Exception as exc:
+                errors.append(exc)
+
+        c1 = threading.Thread(target=_cpu_worker, args=(1,))
+        c2 = threading.Thread(target=_cpu_worker, args=(2,))
+        c1.start()
+        c2.start()
+        c1.join(timeout=2.0)
+        c2.join(timeout=2.0)
+        self.assertEqual(sorted(cpu_passed), [1, 2], "CPUExecutionProvider blocked unexpectedly")
+
+        # Release first DirectML worker; second should now enter and finish cleanly
+        release_t1.set()
+        th1.join(timeout=2.0)
+        th2.join(timeout=2.0)
+        self.assertTrue(t2_entered.is_set(), "Second DirectML worker never entered after release")
+        self.assertEqual(max_concurrent_dml, 1)
+        self.assertEqual(errors, [])
+
+        # Exception inside guard must still release _DML_RUN_LOCK
+        with self.assertRaises(RuntimeError):
+            with cb.dml_inference_guard("DmlExecutionProvider [Fake]"):
+                raise RuntimeError("simulated inference error")
+        self.assertFalse(cb._DML_RUN_LOCK.locked())
+
 
 if __name__ == "__main__":
     unittest.main()

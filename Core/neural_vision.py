@@ -25,6 +25,7 @@ __last_updated__ = "2026-11-21 22:40:00"
 
 from Core.compute_backend import (
     create_onnx_session,
+    dml_inference_guard,
     get_recommended_neural_batch_size,
     load_compute_settings,
     release_gpu_worker_slot,
@@ -548,7 +549,8 @@ class NeuralEmbeddingEngine:
                         pad_frames = np.repeat(tensor[-1:], pad_cnt, axis=0)
                         tensor = np.ascontiguousarray(np.concatenate([tensor, pad_frames], axis=0), dtype=np.float32)
 
-                raw_out = self.session.run([self.output_name], {self.input_name: tensor})[0]
+                with dml_inference_guard(self.active_provider):
+                    raw_out = self.session.run([self.output_name], {self.input_name: tensor})[0]
                 if raw_out.shape[0] > chunk_n:
                     raw_out = raw_out[:chunk_n]
                 mr = _extract_multiregion_patch_vectors(raw_out)
@@ -1534,7 +1536,9 @@ class LocalDefectModelInterface:
             chunk = patches_rgb[pos : pos + cur_bs]
             try:
                 tensor = preprocess_card_batch(chunk, input_size=self.input_size)
-                logits = np.asarray(self.session.run([self.output_name], {self.input_name: tensor})[0], dtype=np.float32)
+                with dml_inference_guard(self.active_provider):
+                    raw_logits = self.session.run([self.output_name], {self.input_name: tensor})[0]
+                logits = np.asarray(raw_logits, dtype=np.float32)
                 if logits.ndim == 1:
                     logits = logits[None, :]
                 exps = np.exp(logits - np.max(logits, axis=1, keepdims=True))
