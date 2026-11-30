@@ -1746,3 +1746,261 @@ def recalculate_sales_strategy_from_cache(
         "uncomped_cards_count": strat_res["uncomped_cards_count"],
         "inventory_df": updated_inv,
     }
+
+
+# ==============================================================================
+# 5. OUTBOUND LISTING UPLOAD IMAGE EXPORT (CENTERED SYMMETRICAL CROP ONLY)
+# ==============================================================================
+def _resolve_card_listing_geometry_context(
+    sku: str,
+    side: str = "front",
+    target_type: str = "inventory",
+    batch_name: str = "",
+    front_file: str = "",
+    source_path: Optional[Path] = None,
+) -> tuple[Optional[dict], Optional[dict], str]:
+    """
+    Read-only lookup of `(batch_geometry_side, manual_geometry_side, holder_type)` for a card SKU
+    from grading diagnostics / batch_geometry_manifest.json without mutating any archive files.
+    """
+    from Core.config import BATCHES_DIR
+    from Core.vision_grader import (
+        _load_batch_geometry_for_sku,
+        get_grading_diagnostics_path,
+        load_grading_diagnostics,
+    )
+
+    side_k = "back" if str(side or "front").strip().lower() == "back" else "front"
+    t_type = str(target_type or "inventory").strip().lower()
+    b_name = str(batch_name or "").strip()
+    sku_s = str(sku or "").strip()
+
+    manual_side: Optional[dict] = None
+    batch_side: Optional[dict] = None
+    holder_type = ""
+
+    # 1. Check persisted grading diagnostics JSON (carries both overrides.manual_geometry and batch_geometry)
+    try:
+        diag_p = get_grading_diagnostics_path(
+            sku=sku_s,
+            target_type=t_type,
+            batch_name=b_name,
+            front_file=str(front_file or (source_path.name if source_path is not None else "")),
+        )
+        diag = load_grading_diagnostics(diag_p)
+        if isinstance(diag, dict):
+            ov = diag.get("overrides") if isinstance(diag.get("overrides"), dict) else {}
+            man_geom = ov.get("manual_geometry") if isinstance(ov.get("manual_geometry"), dict) else {}
+            if isinstance(man_geom.get(side_k), dict):
+                manual_side = man_geom.get(side_k)
+            bg = diag.get("batch_geometry") if isinstance(diag.get("batch_geometry"), dict) else {}
+            if isinstance(bg.get(side_k), dict):
+                batch_side = bg.get(side_k)
+            if bg.get("holder_type"):
+                holder_type = str(bg.get("holder_type")).strip().lower()
+    except Exception:
+        pass
+
+    # 2. Check batch_geometry_manifest.json when target is a batch or source batch is known
+    if batch_side is None and b_name and sku_s:
+        try:
+            bg_man = _load_batch_geometry_for_sku(BATCHES_DIR / b_name, sku_s)
+            if isinstance(bg_man, dict):
+                if isinstance(bg_man.get(side_k), dict):
+                    batch_side = bg_man.get(side_k)
+                if not holder_type and bg_man.get("holder_type"):
+                    holder_type = str(bg_man.get("holder_type")).strip().lower()
+        except Exception:
+            pass
+
+    if not holder_type and isinstance(batch_side, dict) and batch_side.get("holder_type"):
+        holder_type = str(batch_side.get("holder_type")).strip().lower()
+    if not holder_type and source_path is not None:
+        try:
+            from Core.batch_processor import detect_holder_type
+
+            holder_type = detect_holder_type(source_path)
+        except Exception:
+            holder_type = "penny_sleeve"
+    if not holder_type:
+        holder_type = "penny_sleeve"
+
+    return batch_side, manual_side, holder_type
+
+
+def render_listing_upload_image_for_card(
+    sku: str = "",
+    side: str = "front",
+    target_type: str = "inventory",
+    batch_name: str = "",
+    image_path: Optional[Path | str] = None,
+    batch_geometry_side: Optional[dict] = None,
+    manual_geometry_side: Optional[dict] = None,
+    holder_type: Optional[str] = None,
+    padding_pct: Optional[float] = None,
+    image_format: str = "JPEG",
+    quality: int = 94,
+) -> tuple[bytes, str, dict]:
+    """
+    Renders an outbound marketplace listing upload image (eBay / CollX / Card Dealer Pro)
+    strictly into an in-memory buffer. Never alters or overwrites archived card files on disk.
+    Routes through `build_listing_upload_image(...)` whenever
+    `RUNTIME_CONFIG["listing_upload_centered_crop"]` is True.
+    """
+    import io
+    from PIL import Image, ImageOps
+    from Core.card_geometry import build_listing_upload_image
+    from Core.config import RUNTIME_CONFIG
+    from Core.vision_grader import resolve_card_row_and_images
+
+    side_k = "back" if str(side or "front").strip().lower() == "back" else "front"
+    src_path: Optional[Path] = Path(image_path) if image_path is not None else None
+    front_file = ""
+    eff_batch = str(batch_name or "").strip()
+
+    if src_path is None:
+        resolved = resolve_card_row_and_images(target_type, sku, batch_name=eff_batch)
+        if not resolved.get("success"):
+            raise FileNotFoundError(resolved.get("error") or f"SKU {sku} not found")
+        row_d = resolved.get("row") or {}
+        front_file = str(row_d.get("Front_File") or "").strip()
+        if not eff_batch:
+            eff_batch = str(row_d.get("Source_Batch") or resolved.get("batch_name") or "").strip()
+        src_path = resolved.get("back_path") if side_k == "back" else resolved.get("front_path")
+        if src_path is None:
+            src_path = resolved.get("front_path") or resolved.get("back_path")
+
+    if src_path is None or not Path(src_path).exists():
+        raise FileNotFoundError(f"Card {side_k} image not found for SKU {sku}")
+
+    src_path = Path(src_path)
+    with Image.open(src_path) as im_fh:
+        rgb_im = ImageOps.exif_transpose(im_fh).convert("RGB")
+        rgb_im.load()
+
+    ctx_batch, ctx_manual, ctx_holder = _resolve_card_listing_geometry_context(
+        sku=sku,
+        side=side_k,
+        target_type=target_type,
+        batch_name=eff_batch,
+        front_file=front_file,
+        source_path=src_path,
+    )
+    eff_batch_side = batch_geometry_side if batch_geometry_side is not None else ctx_batch
+    eff_manual_side = manual_geometry_side if manual_geometry_side is not None else ctx_manual
+    eff_holder = str(holder_type or ctx_holder or "penny_sleeve").strip().lower()
+
+    centered_enabled = bool(RUNTIME_CONFIG.get("listing_upload_centered_crop", True))
+    if centered_enabled:
+        out_im = build_listing_upload_image(
+            rgb_im,
+            batch_geometry_side=eff_batch_side,
+            manual_geometry_side=eff_manual_side,
+            holder_type=eff_holder,
+            padding_pct=padding_pct,
+        )
+    else:
+        out_im = rgb_im
+
+    fmt_up = str(image_format or "JPEG").strip().upper()
+    if fmt_up == "JPG":
+        fmt_up = "JPEG"
+    if fmt_up not in ("JPEG", "PNG"):
+        fmt_up = "JPEG"
+
+    buf = io.BytesIO()
+    if fmt_up == "PNG":
+        out_im.save(buf, format="PNG", compress_level=6)
+        ctype = "image/png"
+        ext = ".png"
+    else:
+        out_im.save(buf, format="JPEG", quality=max(75, min(98, int(quality))))
+        ctype = "image/jpeg"
+        ext = ".jpg"
+
+    meta = {
+        "sku": str(sku or "").strip(),
+        "side": side_k,
+        "holder_type": eff_holder,
+        "centered_crop_applied": centered_enabled,
+        "source_size": list(rgb_im.size),
+        "output_size": list(out_im.size),
+        "source_filename": src_path.name,
+        "output_filename": f"{src_path.stem}_listing{ext}",
+    }
+    return buf.getvalue(), ctype, meta
+
+
+def stage_listing_upload_images(
+    sku: str,
+    target_type: str = "inventory",
+    batch_name: str = "",
+    output_dir: Optional[Path | str] = None,
+    image_format: str = "JPEG",
+    quality: int = 94,
+    padding_pct: Optional[float] = None,
+) -> dict:
+    """
+    Stages outbound listing upload images (Front and Back) into an isolated staging directory
+    (never inside `_My_Collection` / `_Cards` / `Batches`) so archived full-frame scans remain
+    byte-for-byte untouched on disk.
+    """
+    import tempfile
+    from Core.config import BATCHES_DIR, REVIEWED_CARDS_DIR, atomic_write_bytes
+    from Core.vision_grader import resolve_card_row_and_images
+
+    resolved = resolve_card_row_and_images(target_type, sku, batch_name=batch_name)
+    if not resolved.get("success"):
+        return {"success": False, "error": resolved.get("error") or f"SKU {sku} not found"}
+
+    if output_dir is not None:
+        stage_dir = Path(output_dir)
+    else:
+        stage_dir = Path(tempfile.gettempdir()) / "tabulas_listing_uploads"
+
+    # Hard guardrail: never allow staging output to overwrite archived card or batch directories
+    stage_resolved = stage_dir.resolve()
+    for protected_root in (REVIEWED_CARDS_DIR, BATCHES_DIR):
+        try:
+            prot_res = Path(protected_root).resolve()
+            if stage_resolved == prot_res or stage_resolved.is_relative_to(prot_res):
+                raise ValueError(f"Refusing to stage listing exports inside protected archive directory: {stage_dir}")
+        except ValueError:
+            raise
+        except Exception:
+            pass
+
+    stage_dir.mkdir(parents=True, exist_ok=True)
+    row_d = resolved.get("row") or {}
+    eff_batch = str(batch_name or row_d.get("Source_Batch") or resolved.get("batch_name") or "").strip()
+
+    staged_files: dict[str, dict] = {}
+    for side_k, path_key in (("front", "front_path"), ("back", "back_path")):
+        src_p = resolved.get(path_key)
+        if src_p is None or not Path(src_p).exists():
+            continue
+        raw_bytes, ctype, meta = render_listing_upload_image_for_card(
+            sku=sku,
+            side=side_k,
+            target_type=target_type,
+            batch_name=eff_batch,
+            image_path=Path(src_p),
+            padding_pct=padding_pct,
+            image_format=image_format,
+            quality=quality,
+        )
+        out_path = stage_dir / meta["output_filename"]
+        atomic_write_bytes(out_path, lambda tmp_p, data=raw_bytes: Path(tmp_p).write_bytes(data))
+        staged_files[side_k] = {
+            **meta,
+            "staged_path": str(out_path),
+            "content_type": ctype,
+            "bytes": len(raw_bytes),
+        }
+
+    return {
+        "success": bool(staged_files),
+        "sku": str(sku or "").strip(),
+        "staging_dir": str(stage_dir),
+        "files": staged_files,
+    }

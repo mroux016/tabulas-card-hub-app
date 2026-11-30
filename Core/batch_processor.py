@@ -80,7 +80,7 @@ class ScanCardUnit:
     back_path: Optional[Path]
     source_key: str
     holder_type: str  # "penny_sleeve" | "toploader" | "semi_rigid" | "flatbed"
-    scan_feed: str  # "fanfold_0deg" | "flatbed"
+    scan_feed: str  # "fanfold_0deg" | "flatbed" | "auto_pdf" | "legacy_portrait_pdf" | "legacy_landscape_pdf"
     numeric_index: Optional[int] = None
 
 
@@ -321,7 +321,7 @@ def pair_scan_folder_inputs(
             if log_cb:
                 log_cb(f"  ⚠️ Unrecognized single scan image naming (no odd/even index or _F/_B): {entry.name}")
 
-    # Emit PDF units
+    # Emit PDF units (never blindly force fanfold_0deg on legacy 2-page PDFs; auto-detect from page dimensions)
     for pdf_p in sorted(pdf_paths, key=lambda p: _natural_sort_key(p.name)):
         holder = detect_holder_type(pdf_p, parent_folder=folder)
         units.append(
@@ -331,7 +331,7 @@ def pair_scan_folder_inputs(
                 back_path=None,
                 source_key=pdf_p.name,
                 holder_type=holder,
-                scan_feed="flatbed" if holder == "flatbed" else "fanfold_0deg",
+                scan_feed="flatbed" if holder == "flatbed" else "auto_pdf",
                 numeric_index=_extract_trailing_int(pdf_p.stem),
             )
         )
@@ -723,6 +723,28 @@ def _build_side_geometry_dict(
     }
 
 
+def _resolve_unit_scan_feed(unit: ScanCardUnit, front_img: Image.Image) -> str:
+    """
+    Determines the effective scan feed from unit metadata and extracted Front image dimensions:
+      - Flatbed-split PDFs (`_FBCard` / `holder_type == "flatbed"`) -> `"flatbed"`
+      - Legacy 2-page PDFs -> `"legacy_portrait_pdf"` when `height > width`, else `"legacy_landscape_pdf"`
+      - Paired PNG/JPG scans -> `"fanfold_0deg"` when landscape (`width >= height`), else `"legacy_portrait"`
+    """
+    h_type = str(unit.holder_type or "penny_sleeve").strip().lower()
+    raw_feed = str(unit.scan_feed or "").strip().lower()
+    fw, fh = front_img.size
+
+    if h_type == "flatbed" or raw_feed == "flatbed":
+        return "flatbed"
+    if unit.unit_type == "pdf":
+        return "legacy_portrait_pdf" if fh > fw else "legacy_landscape_pdf"
+    if raw_feed == "fanfold_0deg" and fh > fw:
+        return "legacy_portrait"
+    if raw_feed in ("fanfold_0deg", "legacy_portrait", "legacy_portrait_pdf", "legacy_landscape_pdf"):
+        return raw_feed
+    return "fanfold_0deg" if fw >= fh else "legacy_portrait"
+
+
 def _call_with_supported_kwargs(fn: Callable, /, *args, **kwargs):
     """Calls `fn(*args, **filtered_kwargs)` keeping only kwargs accepted by `fn` unless `fn` accepts `**kwargs`."""
     try:
@@ -844,7 +866,7 @@ def process_scan_batch(
                         back_path=None,
                         source_key=pdf_p.name,
                         holder_type=h_type,
-                        scan_feed="flatbed" if h_type == "flatbed" else "fanfold_0deg",
+                        scan_feed="flatbed" if h_type == "flatbed" else "auto_pdf",
                         numeric_index=_extract_trailing_int(pdf_p.stem),
                     )
                 )
@@ -1133,6 +1155,7 @@ def process_scan_batch(
                 back_raw = front_raw.copy()
 
             source_files_list = [unit.front_path.name] + ([unit.back_path.name] if unit.back_path is not None else [])
+            resolved_scan_feed = _resolve_unit_scan_feed(unit, front_raw)
             pre_cnum = ""
 
             # 3. Pre-Rotation Edge Detection, Sub-Degree Deskew & CW Upright Orientation
@@ -1142,7 +1165,7 @@ def process_scan_batch(
                     front_raw,
                     back_raw,
                     holder_type=unit.holder_type,
-                    scan_feed=unit.scan_feed,
+                    scan_feed=resolved_scan_feed,
                     source_unit_type=unit.unit_type,
                     source_files=source_files_list,
                     batch_name=batch_name,
@@ -1196,11 +1219,11 @@ def process_scan_batch(
                 )
                 front_box_px, f_meta = vg.detect_physical_card_box(front_img, return_meta=True)
                 back_box_px, b_meta = vg.detect_physical_card_box(back_oriented, return_meta=True)
-                weak_hint = "bottom" if unit.scan_feed == "fanfold_0deg" else None
+                weak_hint = "bottom" if resolved_scan_feed == "fanfold_0deg" else None
                 card_batch_geom = {
                     "schema_version": 1,
                     "holder_type": unit.holder_type,
-                    "scan_feed": unit.scan_feed,
+                    "scan_feed": resolved_scan_feed,
                     "source_unit_type": unit.unit_type,
                     "source_files": source_files_list,
                     "front": _build_side_geometry_dict(
@@ -1328,7 +1351,7 @@ def process_scan_batch(
             card_batch_geom["sku"] = sku_str
             card_batch_geom["batch_name"] = batch_name
             card_batch_geom["holder_type"] = unit.holder_type
-            card_batch_geom["scan_feed"] = unit.scan_feed
+            card_batch_geom["scan_feed"] = str(card_batch_geom.get("scan_feed") or resolved_scan_feed)
             card_batch_geom["source_unit_type"] = unit.unit_type
             card_batch_geom["source_files"] = source_files_list
 

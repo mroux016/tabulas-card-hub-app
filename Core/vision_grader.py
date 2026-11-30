@@ -16,6 +16,7 @@ from typing import Any, Callable, Optional
 import json
 from concurrent.futures import ThreadPoolExecutor
 from Core.card_geometry import (
+    build_listing_upload_image,
     pil_ccw_to_cw_deg,
     rotate_box_cw,
     rotate_image_cw,
@@ -3763,7 +3764,16 @@ def orient_scan_front_upright(
 
     h_type = str(holder_type or "penny_sleeve").strip().lower()
     s_feed = str(scan_feed or "").strip().lower()
-    is_fanfold = (s_feed == "fanfold_0deg") or (fw_im > fh_im and h_type != "flatbed")
+    is_portrait_feed = (
+        s_feed in ("legacy_portrait_pdf", "legacy_portrait")
+        or (fh_im > fw_im)
+    )
+    is_fanfold = (
+        (not is_portrait_feed)
+        and h_type != "flatbed"
+        and s_feed != "flatbed"
+        and (s_feed in ("fanfold_0deg", "legacy_landscape_pdf") or fw_im > fh_im)
+    )
 
     # 1. Reference-Guided Front Orientation (using exact CW rotation on holder-free card crop)
     ref_p = (
@@ -3856,7 +3866,7 @@ def orient_scan_front_upright(
             chosen_cw = 180 if (sc_180 > sc_90 + 10.0) else 90
             return rotate_image_cw(front_img, chosen_cw), chosen_cw, f"FanfoldFrontOCR({chosen_cw}deg_CW)"
 
-        # Flatbed / legacy portrait: score (0, 180) first, then (90, 270) fallback
+        # Flatbed / legacy portrait: evaluate 0 deg first, then 180 deg, then (90, 270) fallback only when sideways
         sc_0, lines_0, h_0, v_0 = _eval_front_cw(0)
         sc_180, lines_180, h_180, v_180 = _eval_front_cw(180)
         req_180 = -5.0 if back_rotation_cw == 180 else 15.0
@@ -3864,12 +3874,22 @@ def orient_scan_front_upright(
         best_sc = sc_180 if best_cw == 180 else sc_0
         sideways_0 = (v_0 >= 2 and v_0 > h_0)
 
-        if sideways_0 or (sc_0 < 35.0 and sc_180 < 35.0):
-            sc_90, _, _, _ = _eval_front_cw(90)
-            sc_270, _, _, _ = _eval_front_cw(270)
+        need_sideways_check = (
+            sideways_0
+            or (
+                (sc_0 <= 5.0 and sc_180 <= 5.0)
+                if s_feed in ("legacy_portrait_pdf", "legacy_portrait")
+                else (sc_0 < 35.0 and sc_180 < 35.0)
+            )
+        )
+        if need_sideways_check:
+            sc_90, _, h_90, v_90 = _eval_front_cw(90)
+            sc_270, _, h_270, v_270 = _eval_front_cw(270)
             side_cw = 90 if sc_90 >= sc_270 else 270
             side_sc = max(sc_90, sc_270)
-            if side_sc > max(sc_0, sc_180) + 18.0 and side_sc > 0.0:
+            side_h = h_90 if side_cw == 90 else h_270
+            min_side_sc = 45.0 if (s_feed in ("legacy_portrait_pdf", "legacy_portrait") and not sideways_0) else 0.0
+            if side_sc > max(sc_0, sc_180) + 18.0 and side_sc > min_side_sc and (sideways_0 or side_h >= 1):
                 return rotate_image_cw(front_img, side_cw), side_cw, f"FrontOCR_Sideways({side_cw}deg_CW)"
 
         if best_cw == 180:
@@ -3935,10 +3955,20 @@ def preprocess_raw_scan_pair_for_batch(
         h_type = "penny_sleeve"
 
     eff_scan_feed = str(scan_feed or "").strip().lower()
-    if eff_scan_feed not in ("fanfold_0deg", "flatbed", "legacy_portrait"):
-        if h_type == "flatbed":
-            eff_scan_feed = "flatbed"
-        elif front_img.width > front_img.height:
+    is_pdf_unit = str(source_unit_type or "").strip().lower() == "pdf"
+    if h_type == "flatbed" or eff_scan_feed == "flatbed":
+        eff_scan_feed = "flatbed"
+    elif is_pdf_unit:
+        # Legacy 2-page single-card PDFs: auto-detect portrait vs landscape from extracted Front dimensions.
+        # Never blindly force fanfold_0deg or weak_edge_hint="bottom" on legacy 2-page PDFs.
+        if front_img.height > front_img.width:
+            eff_scan_feed = "legacy_portrait_pdf"
+        else:
+            eff_scan_feed = "legacy_landscape_pdf"
+    elif eff_scan_feed == "fanfold_0deg" and front_img.height > front_img.width:
+        eff_scan_feed = "legacy_portrait"
+    elif eff_scan_feed not in ("fanfold_0deg", "flatbed", "legacy_portrait", "legacy_portrait_pdf", "legacy_landscape_pdf"):
+        if front_img.width > front_img.height:
             eff_scan_feed = "fanfold_0deg"
         else:
             eff_scan_feed = "legacy_portrait"

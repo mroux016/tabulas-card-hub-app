@@ -8,7 +8,7 @@ from typing import Any, Optional
 
 import cv2
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageOps
 
 DEFAULT_CONFIG_PATH = Path(__file__).resolve().parent / "card_geometry_config.json"
 
@@ -1355,3 +1355,303 @@ def rotate_side_geometry_cw(
     prev_rot = int(round(float(out.get("rotation_applied_deg") or 0)))
     out["rotation_applied_deg"] = (prev_rot + deg) % 360
     return out
+
+
+# ==============================================================================
+# EXPORT-ONLY SYMMETRICAL CENTERED CROP FOR LISTING UPLOADS
+# ==============================================================================
+def _resolve_listing_card_box_px(
+    side_geom: Any,
+    iw: int,
+    ih: int,
+) -> Optional[tuple[int, int, int, int]]:
+    """
+    Resolves a physical card bounding box `(x1, y1, x2, y2)` in pixels from a
+    `manual_geometry_side` or `batch_geometry_side` dict (or 4-element rect/box).
+    Checks normalized `outer_card_rect` first, then `outer_card_box_px` (when
+    `image_size` matches `(iw, ih)` within 2 px), then `corners` / `corners_px`.
+    """
+    if iw < 16 or ih < 16 or side_geom is None:
+        return None
+
+    def _clamp_box(bx1: float, by1: float, bx2: float, by2: float) -> Optional[tuple[int, int, int, int]]:
+        x1 = max(0, min(iw - 1, int(round(bx1))))
+        y1 = max(0, min(ih - 1, int(round(by1))))
+        x2 = max(x1 + 1, min(iw, int(round(bx2))))
+        y2 = max(y1 + 1, min(ih, int(round(by2))))
+        if (x2 - x1) < 24 or (y2 - y1) < 24:
+            return None
+        return (x1, y1, x2, y2)
+
+    def _from_norm_rect(rect: Any) -> Optional[tuple[int, int, int, int]]:
+        if not (isinstance(rect, (list, tuple)) and len(rect) == 4):
+            return None
+        try:
+            ox, oy, ow, oh = [float(v) for v in rect]
+        except Exception:
+            return None
+        if ow <= 0.05 or oh <= 0.05 or ow > 1.05 or oh > 1.05:
+            return None
+        return _clamp_box(ox * iw, oy * ih, (ox + ow) * iw, (oy + oh) * ih)
+
+    # Support direct 4-element normalized rect [ox, oy, ow, oh] or pixel box [x1, y1, x2, y2]
+    if isinstance(side_geom, (list, tuple)) and len(side_geom) == 4:
+        try:
+            vals = [float(v) for v in side_geom]
+            if max(abs(v) for v in vals) <= 1.05:
+                return _from_norm_rect(vals)
+            if vals[2] > vals[0] and vals[3] > vals[1]:
+                return _clamp_box(vals[0], vals[1], vals[2], vals[3])
+        except Exception:
+            return None
+        return None
+
+    if not isinstance(side_geom, dict):
+        return None
+
+    # 1. Normalized outer_card_rect [ox, oy, ow, oh]
+    box = _from_norm_rect(side_geom.get("outer_card_rect"))
+    if box is not None:
+        return box
+
+    # Check if pixel coordinates match current image dimensions
+    img_sz = side_geom.get("image_size")
+    size_ok = True
+    if isinstance(img_sz, (list, tuple)) and len(img_sz) == 2:
+        try:
+            if abs(int(round(float(img_sz[0]))) - iw) > 2 or abs(int(round(float(img_sz[1]))) - ih) > 2:
+                size_ok = False
+        except Exception:
+            size_ok = False
+
+    # 2. Pixel outer_card_box_px [x1, y1, x2, y2]
+    if size_ok:
+        raw_px = side_geom.get("outer_card_box_px")
+        if isinstance(raw_px, (list, tuple)) and len(raw_px) == 4:
+            try:
+                bx1, by1, bx2, by2 = [float(v) for v in raw_px]
+                box = _clamp_box(bx1, by1, bx2, by2)
+                if box is not None:
+                    return box
+            except Exception:
+                pass
+
+    # 3. Normalized corners dict {"tl": [x, y], ...}
+    raw_corners = side_geom.get("corners")
+    if isinstance(raw_corners, dict):
+        pts = [
+            raw_corners[k]
+            for k in ("tl", "tr", "br", "bl")
+            if isinstance(raw_corners.get(k), (list, tuple)) and len(raw_corners[k]) == 2
+        ]
+        if len(pts) == 4:
+            try:
+                xs = [float(p[0]) for p in pts]
+                ys = [float(p[1]) for p in pts]
+                box = _from_norm_rect([min(xs), min(ys), max(xs) - min(xs), max(ys) - min(ys)])
+                if box is not None:
+                    return box
+            except Exception:
+                pass
+
+    # 4. Pixel corners_px dict
+    if size_ok:
+        raw_cpx = side_geom.get("corners_px")
+        if isinstance(raw_cpx, dict):
+            pts = [
+                raw_cpx[k]
+                for k in ("tl", "tr", "br", "bl")
+                if isinstance(raw_cpx.get(k), (list, tuple)) and len(raw_cpx[k]) == 2
+            ]
+            if len(pts) == 4:
+                try:
+                    xs = [float(p[0]) for p in pts]
+                    ys = [float(p[1]) for p in pts]
+                    box = _clamp_box(min(xs), min(ys), max(xs), max(ys))
+                    if box is not None:
+                        return box
+                except Exception:
+                    pass
+
+    return None
+
+
+def _estimate_edge_matched_bed_rgb(
+    rgb_np: np.ndarray,
+    card_box: tuple[int, int, int, int],
+) -> tuple[int, int, int]:
+    """
+    Estimates scanner-bed RGB luminance/color from margin pixels just outside `card_box`
+    (preferring non-pure-white bed pixels when available) so boundary-overflow padding
+    blends cleanly with the scan background.
+    """
+    ih, iw = rgb_np.shape[:2]
+    x1, y1, x2, y2 = card_box
+    samples: list[np.ndarray] = []
+    band = 18
+
+    # Collect immediate background strips outside each side of the physical card
+    if x1 >= 2:
+        lx0 = max(0, x1 - band)
+        lx1 = max(lx0 + 1, x1 - 2) if x1 >= 4 else x1
+        strip = rgb_np[max(0, y1) : min(ih, y2), lx0:lx1]
+        if strip.size:
+            samples.append(strip.reshape(-1, 3))
+    if iw - x2 >= 2:
+        rx0 = min(iw - 1, x2 + 2) if (iw - x2) >= 4 else x2
+        rx1 = min(iw, x2 + band)
+        if rx1 > rx0:
+            strip = rgb_np[max(0, y1) : min(ih, y2), rx0:rx1]
+            if strip.size:
+                samples.append(strip.reshape(-1, 3))
+    if y1 >= 2:
+        ty0 = max(0, y1 - band)
+        ty1 = max(ty0 + 1, y1 - 2) if y1 >= 4 else y1
+        strip = rgb_np[ty0:ty1, max(0, x1) : min(iw, x2)]
+        if strip.size:
+            samples.append(strip.reshape(-1, 3))
+    if ih - y2 >= 2:
+        by0 = min(ih - 1, y2 + 2) if (ih - y2) >= 4 else y2
+        by1 = min(ih, y2 + band)
+        if by1 > by0:
+            strip = rgb_np[by0:by1, max(0, x1) : min(iw, x2)]
+            if strip.size:
+                samples.append(strip.reshape(-1, 3))
+
+    if samples:
+        all_px = np.concatenate(samples, axis=0)
+        # Prefer actual scanner bed pixels over pure-white >=254 canvas padding strips
+        non_pure_white = all_px[np.min(all_px, axis=1) < 254]
+        chosen = non_pure_white if non_pure_white.shape[0] >= 16 else all_px
+        med = np.median(chosen, axis=0)
+        return (int(round(float(med[0]))), int(round(float(med[1]))), int(round(float(med[2]))))
+
+    # Fallback: outer 4px perimeter of image
+    edge_strips = [
+        rgb_np[: min(4, ih), :].reshape(-1, 3),
+        rgb_np[max(0, ih - 4) :, :].reshape(-1, 3),
+        rgb_np[:, : min(4, iw)].reshape(-1, 3),
+        rgb_np[:, max(0, iw - 4) :].reshape(-1, 3),
+    ]
+    all_edge = np.concatenate([s for s in edge_strips if s.size], axis=0)
+    if all_edge.size:
+        med = np.median(all_edge, axis=0)
+        return (int(round(float(med[0]))), int(round(float(med[1]))), int(round(float(med[2]))))
+    return (240, 240, 240)
+
+
+def build_listing_upload_image(
+    img: Image.Image | np.ndarray | Path | str,
+    batch_geometry_side: Optional[dict] = None,
+    manual_geometry_side: Optional[dict] = None,
+    holder_type: str = "penny_sleeve",
+    padding_pct: Optional[float] = None,
+) -> Image.Image:
+    """
+    Export-only helper for outbound marketplace listing uploads (eBay / CollX / Card Dealer Pro).
+    Never alters or overwrites full-frame archived card images on disk.
+
+    1. Resolves the physical card box with strict precedence:
+       `manual_geometry_side` > `batch_geometry_side.outer_card_rect` > live `detect_physical_card_box()`.
+    2. Crops a symmetrical padded frame centered strictly on the physical card box
+       (`pad_x = card_w * pad_pct`, `pad_y = card_h * pad_pct`), reading default per-holder
+       padding percentages from `RUNTIME_CONFIG["listing_crop_padding_pct"]`.
+    3. When a card sits off-center (e.g. `SR_` semi-rigid scans with an embossed pull-tab on
+       one side), trims the excess opposite margin symmetrically; if a side reaches the image
+       boundary before `pad_x` / `pad_y`, pads cleanly with edge-matched bed luminance so all
+       4 corners remain visible and the card sits dead-center with uniform margins.
+    """
+    # 1. Load into fresh in-memory RGB PIL Image without mutating input or source file on disk
+    if isinstance(img, (Path, str)):
+        with Image.open(img) as im_fh:
+            rgb_im = ImageOps.exif_transpose(im_fh).convert("RGB")
+            rgb_im.load()
+    elif isinstance(img, Image.Image):
+        rgb_im = img.convert("RGB")
+    else:
+        rgb_im = Image.fromarray(_to_rgb_uint8(img), mode="RGB")
+
+    iw, ih = rgb_im.size
+    if iw < 16 or ih < 16:
+        return rgb_im.copy()
+
+    # 2. Resolve holder type & dynamic padding percentage from RUNTIME_CONFIG
+    eff_holder = str(holder_type or "").strip().lower()
+    if not eff_holder:
+        if isinstance(manual_geometry_side, dict) and manual_geometry_side.get("holder_type"):
+            eff_holder = str(manual_geometry_side.get("holder_type")).strip().lower()
+        elif isinstance(batch_geometry_side, dict) and batch_geometry_side.get("holder_type"):
+            eff_holder = str(batch_geometry_side.get("holder_type")).strip().lower()
+        else:
+            eff_holder = "default"
+
+    if padding_pct is not None:
+        pad_f = float(np.clip(float(padding_pct), 0.0, 0.35))
+    else:
+        pad_map: dict[str, Any] = {}
+        try:
+            from Core.config import RUNTIME_CONFIG
+
+            raw_pm = RUNTIME_CONFIG.get("listing_crop_padding_pct")
+            if isinstance(raw_pm, dict):
+                pad_map = raw_pm
+        except Exception:
+            pad_map = {}
+        default_pad = float(pad_map.get("default", 0.045))
+        pad_f = float(np.clip(float(pad_map.get(eff_holder, default_pad)), 0.0, 0.35))
+
+    # 3. Strict precedence physical card box resolution:
+    #    manual_geometry_side > batch_geometry_side > live detect_physical_card_box()
+    card_box = _resolve_listing_card_box_px(manual_geometry_side, iw, ih)
+    if card_box is None:
+        card_box = _resolve_listing_card_box_px(batch_geometry_side, iw, ih)
+    if card_box is None:
+        try:
+            from Core.vision_grader import detect_physical_card_box
+
+            det_holder = eff_holder if eff_holder in ("penny_sleeve", "toploader", "semi_rigid", "flatbed") else None
+            det_box = detect_physical_card_box(rgb_im, holder_type=det_holder)
+            card_box = _resolve_listing_card_box_px(list(det_box), iw, ih)
+        except Exception:
+            card_box = None
+    if card_box is None:
+        card_box = (0, 0, iw, ih)
+
+    x1, y1, x2, y2 = card_box
+    cw = max(1, x2 - x1)
+    ch = max(1, y2 - y1)
+
+    pad_x = max(1, int(round(cw * pad_f))) if pad_f > 0.0 else 0
+    pad_y = max(1, int(round(ch * pad_f))) if pad_f > 0.0 else 0
+
+    tx1 = x1 - pad_x
+    tx2 = x2 + pad_x
+    ty1 = y1 - pad_y
+    ty2 = y2 + pad_y
+    out_w = max(1, tx2 - tx1)
+    out_h = max(1, ty2 - ty1)
+
+    # 4. Exact symmetrical crop when full padded frame lies inside source bounds
+    if tx1 >= 0 and ty1 >= 0 and tx2 <= iw and ty2 <= ih:
+        return rgb_im.crop((tx1, ty1, tx2, ty2))
+
+    # 5. Clean edge-matched bed padding for any side that hits the image boundary before pad_x / pad_y
+    rgb_np = np.asarray(rgb_im, dtype=np.uint8)
+    bed_rgb = _estimate_edge_matched_bed_rgb(rgb_np, card_box)
+    canvas = np.empty((out_h, out_w, 3), dtype=np.uint8)
+    canvas[:, :, 0] = bed_rgb[0]
+    canvas[:, :, 1] = bed_rgb[1]
+    canvas[:, :, 2] = bed_rgb[2]
+
+    sx1 = max(0, tx1)
+    sy1 = max(0, ty1)
+    sx2 = min(iw, tx2)
+    sy2 = min(ih, ty2)
+    dx1 = sx1 - tx1
+    dy1 = sy1 - ty1
+    dx2 = dx1 + (sx2 - sx1)
+    dy2 = dy1 + (sy2 - sy1)
+    if sx2 > sx1 and sy2 > sy1:
+        canvas[dy1:dy2, dx1:dx2] = rgb_np[sy1:sy2, sx1:sx2]
+
+    return Image.fromarray(canvas, mode="RGB")

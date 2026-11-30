@@ -959,7 +959,13 @@ def _write_json_file(json_path: Path, data):
         atomic_write_text(json_path, json.dumps(data, indent=2), encoding="utf-8")
 
 
-def _discover_incoming_scans() -> list[dict]:
+def _discover_incoming_scans(force_refresh: bool = False) -> list[dict]:
+    """
+    Live filesystem discovery of all unarchived incoming scan batches.
+    Always reads directly from disk (no stale in-memory cache), returning updated
+    PNG/JPG/PDF counts, holder badges (`PS`/`TL`/`SR`/`FB`), and orphan counts.
+    """
+    _ = force_refresh
     try:
         from Core.batch_processor import discover_incoming_scan_batches
         out = []
@@ -1617,13 +1623,15 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
     def log_message(self, format_str, *args):
         pass
 
-    def _send_json(self, data, status: int = 200):
+    def _send_json(self, data, status: int = 200, no_cache: bool = False):
         body = json.dumps(data, default=str).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Access-Control-Allow-Origin", "*")
         self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
         self.send_header("Access-Control-Allow-Headers", "Content-Type")
+        if no_cache:
+            self.send_header("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
@@ -1959,7 +1967,11 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
             return
 
         if route == "/api/incoming-scans":
-            self._send_json(_discover_incoming_scans())
+            force_ref = (
+                (query.get("refresh") or ["false"])[0].strip().lower() in ("1", "true", "yes")
+                or (query.get("fresh") or ["false"])[0].strip().lower() in ("1", "true", "yes")
+            )
+            self._send_json(_discover_incoming_scans(force_refresh=force_ref), no_cache=True)
             return
 
         if route == "/api/batches":
@@ -2406,6 +2418,41 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
             force_ref = (query.get("forceRefresh") or ["false"])[0].lower() == "true"
             reset_def = (query.get("resetToDefault") or ["false"])[0].lower() == "true"
             self._send_json(fetch_and_cache_set_blurb(set_q, force_refresh=force_ref, reset_to_default=reset_def))
+            return
+
+        if route == "/api/sales/listing-image":
+            from Core.sales_engine import render_listing_upload_image_for_card
+
+            sku_v = (query.get("sku") or [""])[0].strip()
+            side_v = (query.get("side") or ["front"])[0].strip().lower()
+            t_type = (query.get("targetType") or ["inventory"])[0].strip().lower()
+            b_name = (query.get("batchName") or [""])[0].strip()
+            fmt_v = (query.get("format") or ["JPEG"])[0].strip().upper()
+            dl_flag = (query.get("download") or ["false"])[0].strip().lower() == "true"
+            if not sku_v:
+                self._send_json({"success": False, "error": "Missing required sku parameter."}, status=400)
+                return
+            try:
+                img_bytes, ctype, meta = render_listing_upload_image_for_card(
+                    sku=sku_v,
+                    side=side_v,
+                    target_type=t_type,
+                    batch_name=b_name,
+                    image_format=fmt_v,
+                )
+                self.send_response(200)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Access-Control-Allow-Origin", "*")
+                self.send_header("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0")
+                if dl_flag and meta.get("output_filename"):
+                    self.send_header("Content-Disposition", f'attachment; filename="{meta["output_filename"]}"')
+                self.send_header("Content-Length", str(len(img_bytes)))
+                self.end_headers()
+                self.wfile.write(img_bytes)
+            except FileNotFoundError as e:
+                self._send_json({"success": False, "error": str(e)}, status=404)
+            except Exception as e:
+                self._send_json({"success": False, "error": str(e)}, status=500)
             return
 
         if route == "/api/sales/lots":
@@ -3181,6 +3228,11 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                 self._send_json({"success": False, "error": f"Delete card failed: {e}"}, status=500)
             return
 
+        if route == "/api/incoming-scans/refresh":
+            scans = _discover_incoming_scans(force_refresh=True)
+            self._send_json({"success": True, "incomingScans": scans, "count": len(scans)}, no_cache=True)
+            return
+
         if route == "/api/batches/clear" and isinstance(payload, dict):
             from Core.database import clear_uncommitted_batch
             b_name = str(payload.get("batchName") or "").strip()
@@ -3877,6 +3929,42 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                 }])
                 save_listing_drafts_df(new_d if curr_d.empty else pd.concat([curr_d, new_d], ignore_index=True))
                 self._send_json({"success": True, "draftId": f"DRF-{lot_id}", **lot_copy})
+                return
+            elif act == "export_listing_images":
+                from Core.sales_engine import stage_listing_upload_images
+
+                skus_raw = payload.get("skus")
+                if isinstance(skus_raw, list) and skus_raw:
+                    sku_list = [str(s).strip() for s in skus_raw if str(s or "").strip()]
+                else:
+                    single_sku = str(payload.get("sku") or "").strip()
+                    sku_list = [single_sku] if single_sku else []
+                if not sku_list:
+                    self._send_json({"success": False, "error": "No SKU provided for listing image export."}, status=400)
+                    return
+                t_type = str(payload.get("targetType") or "inventory").strip().lower()
+                b_name = str(payload.get("batchName") or "").strip()
+                fmt_v = str(payload.get("format") or "JPEG").strip().upper()
+                out_dir_raw = str(payload.get("outputDir") or "").strip() or None
+                results = []
+                for sku_item in sku_list:
+                    try:
+                        results.append(
+                            stage_listing_upload_images(
+                                sku=sku_item,
+                                target_type=t_type,
+                                batch_name=b_name,
+                                output_dir=out_dir_raw,
+                                image_format=fmt_v,
+                            )
+                        )
+                    except Exception as ex_err:
+                        results.append({"success": False, "sku": sku_item, "error": str(ex_err)})
+                self._send_json({
+                    "success": any(r.get("success") for r in results),
+                    "exportedCount": sum(1 for r in results if r.get("success")),
+                    "results": results,
+                })
                 return
 
         if route == "/api/schedules" and isinstance(payload, list):

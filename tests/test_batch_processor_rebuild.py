@@ -1272,3 +1272,401 @@ def test_toploader_chrome_checkerboard_front_stops_at_outer_chrome_border():
     assert abs(bx2 - gx2) <= 14, f"Chrome bx2={bx2} vs true outer Chrome right gx2={gx2}"
     assert abs(by2 - gy2) <= 20, f"Chrome by2={by2} vs true outer Chrome bottom gy2={gy2}"
     assert meta.get("edge_solver_used") is True
+
+
+# ==============================================================================
+# 8. LISTING UPLOAD CENTERED CROP, LEGACY PORTRAIT PDF & FRESH DISCOVERY TESTS
+# ==============================================================================
+def test_build_listing_upload_image_centers_offcenter_semi_rigid_and_preserves_archive(tmp_path, monkeypatch):
+    """
+    Task 1 Verification:
+      1. `build_listing_upload_image()` symmetrically centers an off-center `SR_` semi-rigid card
+         (trimming the embossed left pull-tab and cleanly bed-padding any side that hits the
+         image boundary before `pad_x`), while leaving the archived source file on disk
+         byte-for-byte unchanged.
+      2. Strict box precedence: `manual_geometry_side` > `batch_geometry_side.outer_card_rect`
+         > live `detect_physical_card_box()`.
+      3. Outbound sales export helpers (`render_listing_upload_image_for_card` /
+         `stage_listing_upload_images`) honor `RUNTIME_CONFIG["listing_upload_centered_crop"]`
+         and never modify the archived source image.
+    """
+    import hashlib
+    import Core.card_geometry as cg
+    import Core.config as cfg
+    import Core.sales_engine as se
+
+    # Verify dynamic config keys exist in RUNTIME_CONFIG
+    assert cfg.RUNTIME_CONFIG.get("listing_upload_centered_crop") is True
+    pad_cfg = cfg.RUNTIME_CONFIG.get("listing_crop_padding_pct")
+    assert isinstance(pad_cfg, dict)
+    assert abs(float(pad_cfg["semi_rigid"]) - 0.055) < 1e-6
+    assert abs(float(pad_cfg["penny_sleeve"]) - 0.045) < 1e-6
+    assert abs(float(pad_cfg["toploader"]) - 0.055) < 1e-6
+    assert abs(float(pad_cfg["flatbed"]) - 0.045) < 1e-6
+    assert abs(float(pad_cfg["default"]) - 0.045) < 1e-6
+
+    # Build a synthetic off-center SR_ semi-rigid scan:
+    # Wide embossed pull-tab on left (x in [0..340]), physical card pushed near right edge (x in [520..1360], only 40px right margin)
+    cw, ch = 1400, 920
+    bed_rgb = (238, 239, 241)
+    arr = np.full((ch, cw, 3), bed_rgb, dtype=np.uint8)
+    # Pure-white scanner padding on far left + embossed pull-tab
+    arr[:, :50] = 255
+    arr[80 : ch - 80, 60:260] = (212, 218, 224)
+    arr[80 : ch - 80, 145:153] = (128, 134, 140)
+
+    gx1, gy1, gx2, gy2 = 520, 160, 1360, 760  # card_w=840, card_h=600; right margin=40px < pad_x=46px
+    arr[gy1:gy2, gx1:gx2] = (30, 140, 75)     # distinct solid green card body
+    arr[gy1 + 40 : gy2 - 40, gx1 + 60 : gx2 - 60] = (215, 175, 45)
+
+    archive_dir = tmp_path / "_My_Collection" / "2024_Topps"
+    archive_dir.mkdir(parents=True, exist_ok=True)
+    archive_path = archive_dir / "SR_1993_Topps_Bonds_100001_F.png"
+    Image.fromarray(arr, mode="RGB").save(archive_path, format="PNG")
+    orig_bytes = archive_path.read_bytes()
+    orig_sha = hashlib.sha256(orig_bytes).hexdigest()
+
+    batch_side = {
+        "outer_card_rect": [
+            round(gx1 / cw, 4),
+            round(gy1 / ch, 4),
+            round((gx2 - gx1) / cw, 4),
+            round((gy2 - gy1) / ch, 4),
+        ],
+        "holder_type": "semi_rigid",
+    }
+
+    # 1. Symmetrical crop using batch_geometry_side (semi_rigid -> 5.5% padding: pad_x=46, pad_y=33)
+    out_im = cg.build_listing_upload_image(
+        archive_path,
+        batch_geometry_side=batch_side,
+        holder_type="semi_rigid",
+    )
+    out_np = np.asarray(out_im, dtype=np.uint8)
+    oh, ow = out_np.shape[:2]
+
+    # Locate green card body pixels in output
+    card_mask = (out_np[:, :, 1] > 120) & (out_np[:, :, 0] < 80) & (out_np[:, :, 2] < 100)
+    ys, xs = np.where(card_mask)
+    assert xs.size > 1000 and ys.size > 1000
+    cx1, cx2 = int(xs.min()), int(xs.max()) + 1
+    cy1, cy2 = int(ys.min()), int(ys.max()) + 1
+
+    left_margin = cx1
+    right_margin = ow - cx2
+    top_margin = cy1
+    bottom_margin = oh - cy2
+
+    assert left_margin >= 40 and right_margin >= 40, f"Expected ~46px horizontal margin, got L={left_margin}, R={right_margin}"
+    assert top_margin >= 28 and bottom_margin >= 28, f"Expected ~33px vertical margin, got T={top_margin}, B={bottom_margin}"
+    assert abs(left_margin - right_margin) <= 2, f"Card not horizontally centered: L={left_margin}, R={right_margin}"
+    assert abs(top_margin - bottom_margin) <= 2, f"Card not vertically centered: T={top_margin}, B={bottom_margin}"
+    assert abs(((cx1 + cx2) / 2.0) - (ow / 2.0)) <= 1.5
+    assert abs(((cy1 + cy2) / 2.0) - (oh / 2.0)) <= 1.5
+
+    # Verify right-edge padded strip matches scanner bed luminance (~238-241), NOT black (0)
+    right_pad_med = np.median(out_np[cy1:cy2, ow - 5 : ow], axis=(0, 1))
+    assert all(abs(float(right_pad_med[c]) - float(bed_rgb[c])) <= 12.0 for c in range(3)), (
+        f"Expected edge-matched bed luminance ~{bed_rgb}, got {right_pad_med}"
+    )
+
+    # 2. Strict precedence: manual_geometry_side overrides batch_geometry_side
+    manual_side = {"outer_card_rect": [0.50, 0.25, 0.30, 0.40]}
+    man_out = cg.build_listing_upload_image(
+        archive_path,
+        batch_geometry_side=batch_side,
+        manual_geometry_side=manual_side,
+        holder_type="semi_rigid",
+        padding_pct=0.05,
+    )
+    # Manual box is 420x368 -> with 5% pad (21x18) output should be ~462x404 (distinct from 932x666)
+    assert abs(man_out.width - 462) <= 4
+    assert abs(man_out.height - 404) <= 4
+
+    # 3. Live detect_physical_card_box fallback when both geometry dicts are None
+    fb_out = cg.build_listing_upload_image(
+        archive_path,
+        batch_geometry_side=None,
+        manual_geometry_side=None,
+        holder_type="semi_rigid",
+    )
+    assert fb_out.width < cw and fb_out.height < ch
+
+    # 4. Outbound sales_engine export helper honors RUNTIME_CONFIG toggle and keeps archive untouched
+    raw_bytes_on, ctype_on, meta_on = se.render_listing_upload_image_for_card(
+        sku="100001",
+        side="front",
+        image_path=archive_path,
+        batch_geometry_side=batch_side,
+        holder_type="semi_rigid",
+        image_format="JPEG",
+    )
+    assert ctype_on == "image/jpeg" and len(raw_bytes_on) > 1000
+    assert meta_on["centered_crop_applied"] is True
+    assert tuple(meta_on["output_size"]) == (ow, oh)
+
+    monkeypatch.setitem(cfg.RUNTIME_CONFIG, "listing_upload_centered_crop", False)
+    _, _, meta_off = se.render_listing_upload_image_for_card(
+        sku="100001",
+        side="front",
+        image_path=archive_path,
+        batch_geometry_side=batch_side,
+        holder_type="semi_rigid",
+        image_format="JPEG",
+    )
+    assert meta_off["centered_crop_applied"] is False
+    assert tuple(meta_off["output_size"]) == (cw, ch)
+
+    # Confirm source archive file on disk is 100% byte-for-byte unchanged!
+    assert archive_path.read_bytes() == orig_bytes
+    assert hashlib.sha256(archive_path.read_bytes()).hexdigest() == orig_sha
+
+
+def test_legacy_portrait_two_page_pdf_end_to_end_and_resume(tmp_path, monkeypatch):
+    """
+    Task 2 Verification:
+      End-to-end processing of legacy portrait 2-page PDFs (upright portrait front +
+      sideways landscape back) inside `process_scan_batch`:
+        - Front stays `0 deg` CW upright (NEVER mistakenly rotated `90 deg CW` sideways).
+        - Sideways landscape back rotates cleanly upright (`90 deg CW`).
+        - `scan_feed == "legacy_portrait_pdf"` and `weak_edge_hint_raw` is NOT forced to `"bottom"`.
+        - `.processed_pdfs.json`, `Batch_Inventory_Manifest.csv`, `batch_geometry_manifest.json`,
+          and `batch_ingest_report.json` write cleanly and resume without double-processing.
+    """
+    import Core.batch_processor as bp
+    import Core.config as cfg
+    import Core.vision_grader as vg
+
+    base_dir = tmp_path / "Base"
+    set_lib = tmp_path / "SetLibrary"
+    batches_dir = set_lib / "Unprocessed_Cards" / "Batches"
+    input_dir = set_lib / "Unprocessed_Cards" / "Incoming_Scans"
+    diag_dir = base_dir / "Cache" / "Grading_Diagnostics"
+    for d in (base_dir, set_lib, batches_dir, input_dir, diag_dir):
+        d.mkdir(parents=True, exist_ok=True)
+
+    monkeypatch.setattr(cfg, "BATCHES_DIR", batches_dir)
+    monkeypatch.setattr(cfg, "INPUT_PATH", input_dir)
+    monkeypatch.setattr(cfg, "FALLBACK_SCAN_PATH", input_dir)
+    monkeypatch.setattr(cfg, "CACHE_GRADING_DIAGNOSTICS_DIR", diag_dir)
+    monkeypatch.setattr(bp, "BATCHES_DIR", batches_dir)
+    monkeypatch.setattr(bp, "INPUT_PATH", input_dir)
+    monkeypatch.setattr(bp, "FALLBACK_SCAN_PATH", input_dir)
+    monkeypatch.setattr(vg, "BATCHES_DIR", batches_dir)
+    monkeypatch.setattr(vg, "CACHE_GRADING_DIAGNOSTICS_DIR", diag_dir)
+    monkeypatch.setitem(cfg.RUNTIME_CONFIG, "scanner_dpi", 150)
+
+    def _make_legacy_portrait_pdf(pdf_path: Path) -> Path:
+        """
+        Builds a 2-page portrait PDF (600x840 px at 150 dpi):
+          - Page 0 (Front): already-upright portrait card with red top-orientation marker at TOP
+          - Page 1 (Back): sideways landscape card inside portrait frame with red top-orientation
+            marker along the LEFT edge (becomes TOP after 90 deg CW rotation)
+        """
+        pdf_path.parent.mkdir(parents=True, exist_ok=True)
+        pw, ph = 600, 840
+        # Page 0: upright portrait front
+        f_arr = np.full((ph, pw, 3), 240, dtype=np.uint8)
+        fx1, fy1, fx2, fy2 = 60, 70, 540, 770
+        f_arr[fy1 - 3 : fy2 + 3, fx1 - 3 : fx2 + 3] = (80, 80, 84)
+        f_arr[fy1:fy2, fx1:fx2] = (40, 82, 138)
+        f_arr[fy1 + 20 : fy1 + 65, fx1 + 120 : fx2 - 120] = (255, 0, 0)  # red TOP marker -> already 0 deg upright!
+
+        # Page 1: sideways landscape back (vertical text at 0 deg; becomes upright horizontal after 90 deg CW!)
+        b_arr = np.full((ph, pw, 3), 240, dtype=np.uint8)
+        bx1, by1, bx2, by2 = 60, 70, 540, 770
+        b_arr[by1 - 3 : by2 + 3, bx1 - 3 : bx2 + 3] = (80, 80, 84)
+        b_arr[by1:by2, bx1:bx2] = (232, 228, 214)
+        b_arr[by1 + 200 : by2 - 200, bx1 + 20 : bx1 + 65] = (255, 0, 0)  # red LEFT marker -> 90 deg CW puts it at TOP!
+
+        p_front = Image.fromarray(f_arr, mode="RGB")
+        p_back = Image.fromarray(b_arr, mode="RGB")
+        p_front.save(pdf_path, format="PDF", resolution=150.0, save_all=True, append_images=[p_back])
+        return pdf_path
+
+    legacy_folder = input_dir / "Legacy_2Page_PDFs"
+    legacy_folder.mkdir(parents=True, exist_ok=True)
+    _make_legacy_portrait_pdf(legacy_folder / "LegacyCard_0001.pdf")
+
+    # Verify discovery on a legacy PDF-only folder
+    discovered = bp.discover_incoming_scan_batches(scan_roots=[input_dir])
+    assert len(discovered) == 1
+    assert discovered[0].batch_name == "Legacy_2Page_PDFs"
+    assert discovered[0].pdf_unit_count == 1
+    assert discovered[0].total_card_units == 1
+    assert discovered[0].card_units[0].scan_feed != "fanfold_0deg"
+
+    # Mock OCR that detects the red marker in the TOP 18% of the rotated crop
+    def _marker_aware_ocr(img_np: np.ndarray, use_cls=None) -> list[dict]:
+        _ = use_cls
+        h_n, w_n = img_np.shape[:2]
+        top_strip = img_np[: max(1, int(h_n * 0.18)), :, :]
+        left_strip = img_np[:, : max(1, int(w_n * 0.18)), :]
+        red_top = bool(np.any((top_strip[:, :, 0] > 210) & (top_strip[:, :, 1] < 60) & (top_strip[:, :, 2] < 60)))
+        red_left = bool(np.any((left_strip[:, :, 0] > 210) & (left_strip[:, :, 1] < 60) & (left_strip[:, :, 2] < 60)))
+        if red_top:
+            return [
+                {"text": "TOPPS BASEBALL", "conf": 0.96, "bw": 180, "bh": 24, "cx": 0.5, "cy": 0.12},
+                {"text": "KEN GRIFFEY JR", "conf": 0.96, "bw": 200, "bh": 26, "cx": 0.5, "cy": 0.22},
+                {"text": "SEATTLE MARINERS", "conf": 0.95, "bw": 210, "bh": 22, "cx": 0.5, "cy": 0.45},
+                {"text": "1994 STATS HR 40 RBI 90", "conf": 0.95, "bw": 220, "bh": 22, "cx": 0.5, "cy": 0.65},
+                {"text": "THE TOPPS COMPANY MLBPA", "conf": 0.94, "bw": 210, "bh": 20, "cx": 0.5, "cy": 0.88},
+            ]
+        if red_left:
+            # Sideways vertical text boxes (bh > bw) -> signals orientation needs 90 deg CW!
+            return [
+                {"text": "SIDEWAYS TEXT A", "conf": 0.70, "bw": 22, "bh": 180, "cx": 0.2, "cy": 0.5},
+                {"text": "SIDEWAYS TEXT B", "conf": 0.70, "bw": 22, "bh": 180, "cx": 0.5, "cy": 0.5},
+                {"text": "SIDEWAYS TEXT C", "conf": 0.70, "bw": 22, "bh": 180, "cx": 0.8, "cy": 0.5},
+            ]
+        return [{"text": "x", "conf": 0.2, "bw": 10, "bh": 12, "cx": 0.5, "cy": 0.5}]
+
+    root_df = pd.DataFrame([
+        {
+            "Set": "1994 Topps Baseball",
+            "Subset": "Base",
+            "Card Number": "400",
+            "Player": "Ken Griffey Jr.",
+            "Team": "Seattle Mariners",
+            "Print Run": "",
+            "Attributes": "",
+            "norm_cnum": "400",
+            "norm_player": "ken griffey jr",
+            "norm_team": "seattle mariners",
+        }
+    ])
+    fake_id_res = {
+        "Set": "1994 Topps Baseball",
+        "Card_Number": "400",
+        "Player": "Ken Griffey Jr.",
+        "Team": "Seattle Mariners",
+        "Subset": "Base",
+        "Attributes": "",
+        "valid_subsets": ["Base"],
+        "OCR_Confidence": 215,
+        "OCR_Signals": "MockOCR",
+        "Template_Similarity": 0.0,
+        "Top_3_Template_Candidates": "",
+        "Matched_Template_Front": "",
+        "Matched_Template_Back": "",
+        "Needs_Review": False,
+    }
+
+    # Spy on detect_physical_card_box to prove weak_edge_hint is NEVER forced to "bottom"
+    seen_weak_hints = []
+    orig_detect = vg.detect_physical_card_box
+
+    def _spy_detect(*args, **kwargs):
+        seen_weak_hints.append(kwargs.get("weak_edge_hint"))
+        return orig_detect(*args, **kwargs)
+
+    with mock.patch.object(vg, "_run_rapidocr_detailed", side_effect=_marker_aware_ocr), \
+         mock.patch.object(vg, "_run_rapidocr_lines", return_value=["KEN GRIFFEY JR", "1994 TOPPS 400"]), \
+         mock.patch.object(vg, "identify_and_verify_card_pipeline", return_value=fake_id_res) as mock_id, \
+         mock.patch.object(vg, "detect_physical_card_box", side_effect=_spy_detect), \
+         mock.patch.object(bp, "get_next_sku_int", return_value=600001), \
+         mock.patch.object(bp, "get_existing_copy_count", return_value=0):
+
+        out_dir, df1 = bp.process_scan_batch(
+            batch_name="Legacy_2Page_PDFs",
+            source_folder=legacy_folder,
+            root_df=root_df,
+            auto_split_flatbed=True,
+        )
+
+        assert len(df1) == 1
+        assert "bottom" not in seen_weak_hints, f"weak_edge_hint should NOT be forced to 'bottom' on legacy portrait PDF: {seen_weak_hints}"
+
+        # Inspect persisted manifests & geometry
+        cp_data = json.loads((out_dir / ".processed_pdfs.json").read_text(encoding="utf-8"))
+        geom_data = json.loads((out_dir / "batch_geometry_manifest.json").read_text(encoding="utf-8"))
+        assert "legacycard_0001.pdf" in cp_data
+        sku1 = str(df1.iloc[0]["SKU"])
+        assert sku1 in geom_data
+        g1 = geom_data[sku1]
+
+        assert g1["scan_feed"] == "legacy_portrait_pdf"
+        assert g1["front"]["rotation_applied_deg"] == 0, f"Portrait front was mistakenly rotated: {g1['front']}"
+        assert g1["front"]["weak_edge_hint_raw"] is None
+        assert g1["back"]["rotation_applied_deg"] == 90, f"Sideways landscape back did not rotate 90 deg CW upright: {g1['back']}"
+        assert g1["back"]["weak_edge_hint_raw"] is None
+
+        # Verify saved front image remained portrait (h > w) and saved back image became landscape (w > h)
+        with Image.open(out_dir / str(df1.iloc[0]["Front_File"])) as f_saved:
+            assert f_saved.height > f_saved.width
+        with Image.open(out_dir / str(df1.iloc[0]["Back_File"])) as b_saved:
+            assert b_saved.width > b_saved.height
+
+        # Drop a 2nd legacy portrait PDF and re-run: must resume cleanly without double-processing card 1!
+        _make_legacy_portrait_pdf(legacy_folder / "LegacyCard_0002.pdf")
+        calls_before_resume = mock_id.call_count
+        _, df2 = bp.process_scan_batch(
+            batch_name="Legacy_2Page_PDFs",
+            source_folder=legacy_folder,
+            root_df=root_df,
+            auto_split_flatbed=True,
+        )
+        assert len(df2) == 2
+        assert mock_id.call_count == calls_before_resume + 1, "Resume should process ONLY the newly added PDF!"
+        cp_data_2 = json.loads((out_dir / ".processed_pdfs.json").read_text(encoding="utf-8"))
+        geom_data_2 = json.loads((out_dir / "batch_geometry_manifest.json").read_text(encoding="utf-8"))
+        assert "legacycard_0001.pdf" in cp_data_2 and "legacycard_0002.pdf" in cp_data_2
+        assert len(geom_data_2) == 2
+
+
+def test_fresh_incoming_scan_discovery_picks_up_newly_dropped_batches_immediately(tmp_path, monkeypatch):
+    """
+    Task 3 Verification:
+      Fresh incoming-scan discovery (`launch_tabulas_hub._discover_incoming_scans(force_refresh=True)`)
+      immediately detects newly dropped batch folders (and removals) without server restart,
+      reporting accurate PNG/JPG/PDF counts, holder badges, and orphan counts.
+    """
+    import shutil
+    import Core.batch_processor as bp
+    import Core.config as cfg
+    import launch_tabulas_hub as hub
+
+    input_dir = tmp_path / "Incoming_Scans"
+    input_dir.mkdir(parents=True, exist_ok=True)
+
+    monkeypatch.setattr(cfg, "INPUT_PATH", input_dir)
+    monkeypatch.setattr(cfg, "FALLBACK_SCAN_PATH", input_dir)
+    monkeypatch.setattr(bp, "INPUT_PATH", input_dir)
+    monkeypatch.setattr(bp, "FALLBACK_SCAN_PATH", input_dir)
+
+    # Initially empty
+    assert hub._discover_incoming_scans(force_refresh=True) == []
+
+    # Drop Batch A (1 PS PNG pair)
+    batch_a = input_dir / "Batch_A_Initial"
+    batch_a.mkdir()
+    _make_blank_png(batch_a / "PS_0001.png")
+    _make_blank_png(batch_a / "PS_0002.png")
+
+    scan_1 = hub._discover_incoming_scans(force_refresh=True)
+    assert [b["batchName"] for b in scan_1] == ["Batch_A_Initial"]
+    assert scan_1[0]["pngPairCount"] == 1
+    assert scan_1[0]["holderBadges"] == ["PS:1"]
+
+    # Drop Batch B (1 SR PNG pair + 1 legacy PDF + 1 orphan PNG) without restart
+    batch_b = input_dir / "Batch_B_NewlyDropped"
+    batch_b.mkdir()
+    _make_blank_png(batch_b / "SR_0001.png")
+    _make_blank_png(batch_b / "SR_0002.png")
+    _make_blank_png(batch_b / "TL_0003.png")  # orphan!
+    _make_two_page_pdf(batch_b / "Legacy_001.pdf", size=(300, 420))
+
+    scan_2 = hub._discover_incoming_scans(force_refresh=True)
+    by_name = {b["batchName"]: b for b in scan_2}
+    assert set(by_name.keys()) == {"Batch_A_Initial", "Batch_B_NewlyDropped"}
+    b_new = by_name["Batch_B_NewlyDropped"]
+    assert b_new["cardCount"] == 2
+    assert b_new["pngPairCount"] == 1
+    assert b_new["pdfOnlyCount"] == 1
+    assert b_new["orphanCount"] == 1
+    assert set(b_new["holderBadges"]) == {"SR:1", "PS:1"}
+
+    # Remove Batch B -> next refresh immediately reflects removal
+    shutil.rmtree(batch_b)
+    scan_3 = hub._discover_incoming_scans(force_refresh=True)
+    assert [b["batchName"] for b in scan_3] == ["Batch_A_Initial"]

@@ -5561,6 +5561,7 @@ export default function App() {
   const [chkSearchF, setChkSearchF] = useState('');
 
   const [selectedIncomingBatch, setSelectedIncomingBatch] = useState('ALL');
+  const [refreshingIncomingScans, setRefreshingIncomingScans] = useState(false);
   const [preselectSet, setPreselectSet] = useState('🌐 Mixed / Auto-Detect Set');
   const [preselectSubset, setPreselectSubset] = useState('🌐 Auto-Detect Subset / Parallel');
   const [defaultRawPrice, setDefaultRawPrice] = useState('1.00');
@@ -6165,6 +6166,42 @@ export default function App() {
     }).catch(() => {});
   };
 
+  const refreshIncomingScans = (opts = {}) => {
+    setRefreshingIncomingScans(true);
+    const ts = Date.now();
+    return fetch(`${NODE_API_BASE}/incoming-scans?refresh=true&_t=${ts}`, { cache: 'no-store' })
+      .then((r) => r.json())
+      .then((d) => {
+        if (Array.isArray(d)) {
+          setIncomingScans(d);
+          setSelectedIncomingBatch((prev) => {
+            if (!prev || prev === 'ALL') return 'ALL';
+            return d.some((b) => b && b.batchName === prev) ? prev : 'ALL';
+          });
+          if (opts && opts.notify) {
+            const totalCards = d.reduce((a, b) => a + Number(b.cardCount !== undefined ? b.cardCount : (b.pdfCount || 0)), 0);
+            pushNotification(
+              'Incoming Scans Refreshed',
+              d.length > 0
+                ? `Found ${d.length} incoming folder(s) • ${totalCards.toLocaleString()} card(s) ready.`
+                : 'No incoming scan folders found in Incoming_Scans.',
+              'Scan',
+              'info'
+            );
+          }
+          return d;
+        }
+        return null;
+      })
+      .catch((err) => {
+        if (opts && opts.notify) {
+          pushNotification('Refresh Failed', err?.message || 'Could not re-scan Incoming_Scans folder.', 'Scan', 'error');
+        }
+        return null;
+      })
+      .finally(() => setRefreshingIncomingScans(false));
+  };
+
   const refreshPendingSplitterReviews = (batchName = '') => {
     const qs = batchName ? `?batch=${encodeURIComponent(batchName)}` : '';
     return fetch(`${NODE_API_BASE}/splitter/pending${qs}`)
@@ -6195,7 +6232,7 @@ export default function App() {
         if (defaultSku) setWriterSku((prev) => prev || defaultSku);
       }
     }).catch(() => {});
-    fetch(`${NODE_API_BASE}/incoming-scans`).then((r) => r.json()).then((d) => Array.isArray(d) && setIncomingScans(d)).catch(() => {});
+    refreshIncomingScans();
     refreshPendingSplitterReviews();
     loadBatchesFromDisk(preferredBatch);
     if (!opts.preserveChecklist) fetchFilteredChecklists();
@@ -9198,27 +9235,39 @@ export default function App() {
                     <div className="grid grid-cols-1 md:grid-cols-5 gap-3">
                       <div>
                         <label className="block text-[11px] text-slate-400 mb-1">1. Incoming Batch</label>
-                        <select value={selectedIncomingBatch} onChange={(e) => setSelectedIncomingBatch(e.target.value)} className="w-full bg-slate-950 border border-slate-700 rounded-xl px-2.5 py-1.5 text-xs">
-                          <option value="ALL">ALL DISCOVERED ({incomingScans.length})</option>
-                          {incomingScans.map((b) => {
-                            const cardCnt = Number(b.cardCount !== undefined ? b.cardCount : (b.pdfCount || 0));
-                            const pngCnt = Number(b.pngPairCount || 0);
-                            const jpgCnt = Number(b.jpgPairCount || 0);
-                            const pdfOnlyCnt = Number(b.pdfOnlyCount || 0);
-                            const fmtParts = [];
-                            if (pngCnt > 0) fmtParts.push(`${pngCnt} PNG`);
-                            if (jpgCnt > 0) fmtParts.push(`${jpgCnt} JPG`);
-                            if (pdfOnlyCnt > 0) fmtParts.push(`${pdfOnlyCnt} PDF`);
-                            const fmtSuffix = fmtParts.length > 0 ? ` — ${fmtParts.join(', ')}` : '';
-                            const holderSuffix = Array.isArray(b.holderBadges) && b.holderBadges.length > 0 ? ` [${b.holderBadges.join(' ')}]` : '';
-                            const orphanSuffix = Number(b.orphanCount || 0) > 0 ? ` ⚠️ ${b.orphanCount} orphan` : '';
-                            return (
-                              <option key={b.batchName} value={b.batchName}>
-                                {b.batchName} ({cardCnt} card{cardCnt === 1 ? '' : 's'}{fmtSuffix}{holderSuffix}{orphanSuffix})
-                              </option>
-                            );
-                          })}
-                        </select>
+                        <div className="flex items-center gap-1.5">
+                          <select value={selectedIncomingBatch} onChange={(e) => setSelectedIncomingBatch(e.target.value)} className="flex-1 min-w-0 bg-slate-950 border border-slate-700 rounded-xl px-2.5 py-1.5 text-xs">
+                            <option value="ALL">ALL DISCOVERED ({incomingScans.length})</option>
+                            {incomingScans.map((b) => {
+                              const cardCnt = Number(b.cardCount !== undefined ? b.cardCount : (b.pdfCount || 0));
+                              const pngCnt = Number(b.pngPairCount || 0);
+                              const jpgCnt = Number(b.jpgPairCount || 0);
+                              const pdfOnlyCnt = Number(b.pdfOnlyCount || 0);
+                              const fmtParts = [];
+                              if (pngCnt > 0) fmtParts.push(`${pngCnt} PNG`);
+                              if (jpgCnt > 0) fmtParts.push(`${jpgCnt} JPG`);
+                              if (pdfOnlyCnt > 0) fmtParts.push(`${pdfOnlyCnt} PDF`);
+                              const fmtSuffix = fmtParts.length > 0 ? ` — ${fmtParts.join(', ')}` : '';
+                              const holderSuffix = Array.isArray(b.holderBadges) && b.holderBadges.length > 0 ? ` [${b.holderBadges.join(' ')}]` : '';
+                              const orphanSuffix = Number(b.orphanCount || 0) > 0 ? ` ⚠️ ${b.orphanCount} orphan` : '';
+                              return (
+                                <option key={b.batchName} value={b.batchName}>
+                                  {b.batchName} ({cardCnt} card{cardCnt === 1 ? '' : 's'}{fmtSuffix}{holderSuffix}{orphanSuffix})
+                                </option>
+                              );
+                            })}
+                          </select>
+                          <button
+                            type="button"
+                            disabled={refreshingIncomingScans}
+                            onClick={() => refreshIncomingScans({ notify: true })}
+                            title="Re-scan Incoming_Scans folder for newly dropped batches"
+                            className="px-2.5 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 disabled:opacity-50 border border-slate-700 text-xs font-semibold text-slate-200 shrink-0 flex items-center gap-1 transition-colors"
+                          >
+                            <span className={refreshingIncomingScans ? 'inline-block animate-spin' : ''}>🔄</span>
+                            <span className="hidden xl:inline">{refreshingIncomingScans ? 'Scanning...' : 'Refresh'}</span>
+                          </button>
+                        </div>
                       </div>
                       <div>
                         <label className="block text-[11px] text-slate-400 mb-1">2. Pre-Select Set</label>
@@ -15701,7 +15750,7 @@ export default function App() {
               refreshPendingSplitterReviews();
             }
             if (res?.learningProfile) setSplitterLearningProfile(res.learningProfile);
-            fetch(`${NODE_API_BASE}/incoming-scans`).then((r) => r.json()).then((d) => Array.isArray(d) && setIncomingScans(d)).catch(() => {});
+            refreshIncomingScans();
           }}
           onRefreshPending={() => refreshPendingSplitterReviews()}
           onClose={() => {
