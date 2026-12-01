@@ -3730,6 +3730,50 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                 self._send_json({"success": False, "error": str(e)}, status=500)
             return
 
+        if route == "/api/grading/micro-rotate-image" and isinstance(payload, dict):
+            from Core.image_deskew import apply_grading_micro_rotation
+            t_type = str(payload.get("targetType") or "inventory").strip().lower()
+            sku_v = str(payload.get("sku") or "").strip()
+            b_name = str(payload.get("batchName") or "").strip()
+            side_v = str(payload.get("side") or "Front").strip()
+            raw_angle = payload.get("angle_deg")
+            if raw_angle is None:
+                raw_angle = payload.get("angleDeg")
+            if raw_angle is None:
+                self._send_json({"success": False, "error": "Missing angle_deg parameter."}, status=400)
+                return
+            outer_rect = payload.get("outer_card_rect")
+            inner_rect = payload.get("inner_design_rect")
+            if inner_rect is None:
+                inner_rect = payload.get("inner_frame_rect")
+            recrop_v = bool(payload.get("recrop", True))
+            try:
+                res_mrot = apply_grading_micro_rotation(
+                    target_type=t_type,
+                    sku=sku_v,
+                    batch_name=b_name,
+                    side=side_v,
+                    angle_deg=raw_angle,
+                    outer_card_rect=outer_rect,
+                    inner_design_rect=inner_rect,
+                    recrop=recrop_v,
+                )
+                if res_mrot.get("success"):
+                    gb = res_mrot.get("gradesBefore") or {}
+                    ga = res_mrot.get("gradesAfter") or {}
+                    ang_applied = res_mrot.get("angleDeg", 0.0)
+                    _log_ui_action_to_file(
+                        "Grading",
+                        f"Micro-Rotate ({res_mrot.get('side', side_v)} {ang_applied:+.2f}°) — SKU {sku_v}",
+                        f"PSA {gb.get('Est_PSA', '?')}->{ga.get('Est_PSA', '?')} | BGS {gb.get('Est_BGS', '?')}->{ga.get('Est_BGS', '?')}",
+                    )
+                    self._send_json(res_mrot, status=200)
+                else:
+                    self._send_json(res_mrot, status=400)
+            except Exception as e:
+                self._send_json({"success": False, "error": str(e)}, status=500)
+            return
+
         if route == "/api/batches/commit" and isinstance(payload, dict):
             import cli
             try:

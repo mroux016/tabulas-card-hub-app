@@ -2449,13 +2449,27 @@ function GradingDeepDiveStudio({
   // Virtual Clear Centering Card Overlay (Legends-style transparent centering tool)
   const [showCenteringGauge, setShowCenteringGauge] = useState(false);
   const [gaugeOpacity, setGaugeOpacity] = useState(80);
-  const [gaugeRotate, setGaugeRotate] = useState(0.0);
   const [gaugeNudge, setGaugeNudge] = useState({ x: 0, y: 0 });
   const [gaugeFormatOverride, setGaugeFormatOverride] = useState('auto'); // 'auto' | 'standard' | 'mini'
   const [gaugeColorMode, setGaugeColorMode] = useState('contrast'); // 'contrast' | 'classic_black' | 'cyan'
   const [showLegendsChart, setShowLegendsChart] = useState(false);
   const [frontRotateBust, setFrontRotateBust] = useState(0);
   const [backRotateBust, setBackRotateBust] = useState(0);
+
+  // True Image Micro-Rotation (Straighten Image) state
+  const [microRotateDeg, setMicroRotateDeg] = useState(0.0);
+  const [showStraightenBar, setShowStraightenBar] = useState(false);
+  const [applyingStraighten, setApplyingStraighten] = useState(false);
+
+  // Draggable Vertical & Horizontal Alignment Guides (independent of Centering Gauge)
+  const [showAlignGuides, setShowAlignGuides] = useState(false);
+  const [alignGuides, setAlignGuides] = useState({
+    v: [{ id: 'v1', pos: 0.15 }, { id: 'v2', pos: 0.85 }],
+    h: [{ id: 'h1', pos: 0.15 }, { id: 'h2', pos: 0.85 }],
+  });
+  const [draggingGuide, setDraggingGuide] = useState(null);
+  const guideDragRef = useRef(null);
+  const guideSeqRef = useRef(10);
 
   const sku = String(card?.SKU || '').trim();
   const effectiveBatch = batchName || card?._BatchName || '';
@@ -2516,7 +2530,10 @@ function GradingDeepDiveStudio({
     setEditMode('none');
     setMainZoom(1.0);
     setMainPan({ x: 0, y: 0 });
-    setGaugeRotate(0.0);
+    setMicroRotateDeg(0.0);
+    setShowStraightenBar(false);
+    setDraggingGuide(null);
+    guideDragRef.current = null;
     setGaugeNudge({ x: 0, y: 0 });
     setGaugeFormatOverride('auto');
     setFlagPresetId('');
@@ -2539,18 +2556,19 @@ function GradingDeepDiveStudio({
     setEditMode('none');
     setMainZoom(1.0);
     setMainPan({ x: 0, y: 0 });
+    setMicroRotateDeg(0.0);
+    setDraggingGuide(null);
+    guideDragRef.current = null;
     setFlagPresetId('');
     setShowFlagModal(false);
     setLoupeZoom(2.0);
-    setFrontRotateBust(0);
-    setBackRotateBust(0);
     setDiagError('');
-    const sKey = activeSide === 'Back' ? 'back' : 'front';
-    const sc = diagnostics?.centering?.[sKey];
-    const mg = diagnostics?.overrides?.manual_geometry?.[sKey];
-    const initSkew = Number(sc?.skew_deg ?? mg?.skew_deg ?? 0);
-    setGaugeRotate(Number.isFinite(initSkew) ? Math.max(-6.0, Math.min(6.0, Number(initSkew.toFixed(2)))) : 0.0);
     setGaugeNudge({ x: 0, y: 0 });
+  }, [activeSide]);
+
+  useEffect(() => {
+    const sKey = activeSide === 'Back' ? 'back' : 'front';
+    const mg = diagnostics?.overrides?.manual_geometry?.[sKey];
     const initFmt = String(mg?.card_format || 'auto');
     setGaugeFormatOverride(['standard', 'mini', 'non_standard'].includes(initFmt) ? initFmt : 'auto');
   }, [activeSide, diagnostics?.updated_at, diagnostics?.sku]);
@@ -2589,7 +2607,7 @@ function GradingDeepDiveStudio({
     }
     window.addEventListener('resize', updateFit);
     return () => window.removeEventListener('resize', updateFit);
-  }, [naturalSize.w, naturalSize.h, showCenteringGauge, editMode]);
+  }, [naturalSize.w, naturalSize.h, showCenteringGauge, editMode, showStraightenBar, showAlignGuides]);
 
   const sFold = encodeURIComponent(sanitizeFolderName(card?.Set || ''));
   const frontCacheVer = diagnostics?.source_images?.front_mtime || diagnostics?.updated_at || '';
@@ -2742,7 +2760,109 @@ function GradingDeepDiveStudio({
     setEditMode('corners');
   };
 
+  const clampMicroDeg = (v) => Math.max(-10.0, Math.min(10.0, Number((Number(v) || 0).toFixed(1))));
+  const nudgeMicroRotate = (delta) => setMicroRotateDeg((prev) => clampMicroDeg(prev + delta));
+
+  const resetAlignGuides = () => {
+    setAlignGuides({
+      v: [{ id: 'v1', pos: 0.15 }, { id: 'v2', pos: 0.85 }],
+      h: [{ id: 'h1', pos: 0.15 }, { id: 'h2', pos: 0.85 }],
+    });
+  };
+
+  const addAlignGuide = (axis) => {
+    setAlignGuides((prev) => {
+      const list = Array.isArray(prev?.[axis]) ? prev[axis] : [];
+      const candidates = [0.5, 0.35, 0.65, 0.25, 0.75, 0.42, 0.58];
+      const chosen = candidates.find((c) => list.every((g) => Math.abs(g.pos - c) > 0.03)) ?? 0.5;
+      const nextId = `${axis}_${++guideSeqRef.current}`;
+      return { ...prev, [axis]: [...list, { id: nextId, pos: chosen }] };
+    });
+  };
+
+  const removeAlignGuide = (axis, id) => {
+    setAlignGuides((prev) => ({
+      ...prev,
+      [axis]: (prev?.[axis] || []).filter((g) => g.id !== id),
+    }));
+    if (draggingGuide && draggingGuide.axis === axis && draggingGuide.id === id) {
+      setDraggingGuide(null);
+      guideDragRef.current = null;
+    }
+  };
+
+  const applyMicroRotateImage = ({ includeRects = false, closeEditMode = false } = {}) => {
+    if (!sku || applyingStraighten || savingGeom) return;
+    const degVal = Number(Number(microRotateDeg || 0).toFixed(2));
+    if (Math.abs(degVal) < 0.05 && !includeRects) return;
+    setApplyingStraighten(true);
+    if (includeRects) setSavingGeom(true);
+    setDiagError('');
+    const body = {
+      targetType,
+      sku,
+      batchName: effectiveBatch,
+      side: activeSide,
+      angle_deg: degVal,
+    };
+    if (includeRects && Array.isArray(draftOuter)) {
+      body.outer_card_rect = draftOuter;
+    }
+    if (includeRects && Array.isArray(draftInner)) {
+      body.inner_design_rect = draftInner;
+    }
+    fetch(`${NODE_API_BASE}/grading/micro-rotate-image`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    })
+      .then((r) => r.json())
+      .then((res) => {
+        if (res?.success) {
+          const bust = res.imageCacheBust || Date.now();
+          if (activeSide === 'Back') setBackRotateBust(bust);
+          else setFrontRotateBust(bust);
+          setMicroRotateDeg(0.0);
+          if (Number(res.width) > 0 && Number(res.height) > 0) {
+            setNaturalSize({ w: Number(res.width), h: Number(res.height) });
+          }
+          if (res.diagnostics) {
+            setDiagnostics(res.diagnostics);
+            if (editMode === 'centering' && !closeEditMode) {
+              const sKey = activeSide === 'Back' ? 'back' : 'front';
+              const sc = res.diagnostics?.centering?.[sKey];
+              if (Array.isArray(sc?.outer_card_rect)) setDraftOuter([...sc.outer_card_rect]);
+              if (Array.isArray(sc?.inner_frame_rect)) setDraftInner([...sc.inner_frame_rect]);
+            }
+          }
+          if (onCardUpdated) onCardUpdated(res);
+          if (closeEditMode) setEditMode('none');
+          const gb = res.gradesBefore || {};
+          const ga = res.gradesAfter || {};
+          if (pushNotification) {
+            pushNotification(
+              `Image Straightened (${activeSide} ${degVal >= 0 ? '+' : ''}${degVal.toFixed(1)}°) — SKU ${sku}`,
+              `PSA ${gb.Est_PSA || '?'} → ${ga.Est_PSA || '?'} | BGS ${gb.Est_BGS || '?'} → ${ga.Est_BGS || '?'}`,
+              'Grading',
+              'success'
+            );
+          }
+        } else {
+          setDiagError(res?.error || 'Failed to apply image straighten.');
+        }
+      })
+      .catch((e) => setDiagError(e.message || 'Network error applying image straighten.'))
+      .finally(() => {
+        setApplyingStraighten(false);
+        if (includeRects) setSavingGeom(false);
+      });
+  };
+
   const saveGeometryEdit = () => {
+    if (editMode === 'centering' && Math.abs(microRotateDeg) >= 0.05) {
+      applyMicroRotateImage({ includeRects: true, closeEditMode: true });
+      return;
+    }
     setSavingGeom(true);
     const body = {
       targetType,
@@ -2786,7 +2906,7 @@ function GradingDeepDiveStudio({
   };
 
   const applyGaugeAndReevaluate = () => {
-    if (!sku || savingGeom) return;
+    if (!sku || savingGeom || applyingStraighten) return;
     setSavingGeom(true);
     setDiagError('');
     const body = {
@@ -2795,7 +2915,7 @@ function GradingDeepDiveStudio({
       batchName: effectiveBatch,
       side: activeSide,
       source: 'centering_gauge',
-      skew_deg: Number(Math.max(-6.0, Math.min(6.0, Number(gaugeRotate) || 0)).toFixed(2)),
+      skew_deg: 0.0,
       card_format: gaugeFormatOverride,
       outer_card_rect: [
         Number(gaugeGeometry.ox.toFixed(4)),
@@ -2868,7 +2988,9 @@ function GradingDeepDiveStudio({
 
   const handleSvgPointerUp = () => {
     geomDragRef.current = null;
+    guideDragRef.current = null;
     panDragRef.current = null;
+    setDraggingGuide(null);
   };
 
   // Non-passive wheel zoom listener so wheel zooming never scrolls the page
@@ -2899,11 +3021,23 @@ function GradingDeepDiveStudio({
   };
 
   const handleCanvasPointerDown = (e) => {
-    if (mainZoom <= 1.0 || geomDragRef.current) return;
+    if (mainZoom <= 1.0 || geomDragRef.current || guideDragRef.current) return;
     panDragRef.current = { startX: e.clientX, startY: e.clientY, origX: mainPan.x, origY: mainPan.y };
   };
 
   const handleCanvasPointerMove = (e) => {
+    const gdr = guideDragRef.current;
+    if (gdr) {
+      e.stopPropagation();
+      const [nx, ny] = clientToNorm(e.clientX, e.clientY);
+      const nextPos = Number(Math.max(0.01, Math.min(0.99, gdr.axis === 'v' ? nx : ny)).toFixed(4));
+      setAlignGuides((prev) => ({
+        ...prev,
+        [gdr.axis]: (prev?.[gdr.axis] || []).map((g) => (g.id === gdr.id ? { ...g, pos: nextPos } : g)),
+      }));
+      setDraggingGuide({ axis: gdr.axis, id: gdr.id, pos: nextPos });
+      return;
+    }
     if (geomDragRef.current) {
       handleSvgPointerMove(e);
       return;
@@ -3120,7 +3254,7 @@ function GradingDeepDiveStudio({
     { key: 'surface', title: 'Surface', icon: '✨', color: 'purple', text: notesByCat.surface },
   ];
 
-  // Compute physical card format ('standard' 2.5x3.5 vs 'mini' 1.5x2.625), orientation, and skew angle for Virtual Centering Gauge
+  // Compute physical card format ('standard' 2.5x3.5 vs 'mini' 1.5x2.625) and orientation for level Virtual Centering Gauge
   const gaugeGeometry = (() => {
     const baseRect = Array.isArray(activeOuterRect) && activeOuterRect.length === 4
       ? activeOuterRect
@@ -3136,20 +3270,7 @@ function GradingDeepDiveStudio({
     const autoIsMini = sideCent?.card_format === 'mini' || (!isFramedMini && shortLongAspect <= 0.635) || isNamedMini;
     const isMini = gaugeFormatOverride === 'mini' ? true : gaugeFormatOverride === 'standard' ? false : autoIsMini;
 
-    // Base skew angle from sideCent.skew_deg or detected TL->TR corner slope
-    let baseSkew = Number(sideCent?.skew_deg || 0);
-    if (!Number.isFinite(baseSkew)) baseSkew = 0;
-    if (baseSkew === 0 && sideCent?.corners?.tl && sideCent?.corners?.tr) {
-      const dx = (sideCent.corners.tr[0] - sideCent.corners.tl[0]) * (naturalSize.w || 1500);
-      const dy = (sideCent.corners.tr[1] - sideCent.corners.tl[1]) * (naturalSize.h || 2100);
-      if (Math.abs(dx) > 20) {
-        const calcDeg = (Math.atan2(dy, dx) * 180) / Math.PI;
-        if (Math.abs(calcDeg) <= 6.0) baseSkew = Number(calcDeg.toFixed(2));
-      }
-    }
-    const totalAngle = Number(Math.max(-6.0, Math.min(6.0, Number(gaugeRotate) || 0)).toFixed(2));
-
-    // Physical dimensions in inches
+    // Physical dimensions in inches (gauge stays dead-level 0° while card image micro-rotates underneath)
     const physShortIn = isMini ? 1.5 : 2.5;
     const physLongIn = isMini ? 2.625 : 3.5;
     const physWIn = isLandscape ? physLongIn : physShortIn;
@@ -3163,8 +3284,6 @@ function GradingDeepDiveStudio({
       isLandscape,
       isMini,
       autoIsMini,
-      baseSkew,
-      totalAngle,
       physWIn,
       physHIn,
       formatLabel: isMini ? 'Mini (1.5"×2.625")' : 'Standard (2.5"×3.5")',
@@ -3316,6 +3435,72 @@ function GradingDeepDiveStudio({
                 📏 Centering Gauge
               </button>
 
+              {/* DRAGGABLE VERTICAL & HORIZONTAL ALIGNMENT GUIDES TOGGLE + CONTROLS */}
+              <button
+                type="button"
+                onClick={() => {
+                  setShowAlignGuides((v) => {
+                    const next = !v;
+                    if (next && (!alignGuides?.v?.length && !alignGuides?.h?.length)) {
+                      resetAlignGuides();
+                    }
+                    return next;
+                  });
+                }}
+                title="Toggle draggable vertical & horizontal alignment guides (independent of Centering Gauge)"
+                className={`px-2 py-1 rounded-lg border font-bold transition ${
+                  showAlignGuides
+                    ? 'bg-fuchsia-500/25 border-fuchsia-400 text-fuchsia-100 ring-1 ring-fuchsia-400/40'
+                    : 'bg-slate-800 hover:bg-slate-700 border-slate-700 text-fuchsia-200'
+                }`}
+              >
+                ⊞ Guides
+              </button>
+              {showAlignGuides && (
+                <div className="flex items-center bg-slate-950 border border-fuchsia-500/45 rounded-lg px-1 py-0.5 gap-0.5 text-[10px]">
+                  <button
+                    type="button"
+                    onClick={() => addAlignGuide('v')}
+                    title="Add vertical alignment guide"
+                    className="px-1.5 py-0.5 rounded bg-slate-800 hover:bg-cyan-900/70 text-cyan-200 font-bold"
+                  >
+                    +V
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => addAlignGuide('h')}
+                    title="Add horizontal alignment guide"
+                    className="px-1.5 py-0.5 rounded bg-slate-800 hover:bg-fuchsia-900/70 text-fuchsia-200 font-bold"
+                  >
+                    +H
+                  </button>
+                  <button
+                    type="button"
+                    onClick={resetAlignGuides}
+                    title="Reset alignment guides to default 15% / 85% V & H lines"
+                    className="px-1.5 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-300 font-semibold"
+                  >
+                    Reset Guides
+                  </button>
+                </div>
+              )}
+
+              {/* STRAIGHTEN IMAGE MICRO-ROTATE BAR TOGGLE (ALWAYS SHOWN IN EDIT CENTERING) */}
+              {editMode !== 'centering' && (
+                <button
+                  type="button"
+                  onClick={() => setShowStraightenBar((v) => !v)}
+                  title="Open Straighten Image micro-rotation controls (-10° to +10° lossless disk deskew)"
+                  className={`px-2 py-1 rounded-lg border font-bold transition ${
+                    showStraightenBar || Math.abs(microRotateDeg) >= 0.05
+                      ? 'bg-amber-500/25 border-amber-400 text-amber-100 ring-1 ring-amber-400/40'
+                      : 'bg-slate-800 hover:bg-slate-700 border-slate-700 text-amber-200'
+                  }`}
+                >
+                  ↻ Straighten
+                </button>
+              )}
+
               {editMode === 'none' ? (
                 <>
                   <button type="button" onClick={startEditCentering} className="px-2 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-cyan-200 font-bold">
@@ -3327,10 +3512,10 @@ function GradingDeepDiveStudio({
                 </>
               ) : (
                 <>
-                  <button type="button" disabled={savingGeom} onClick={saveGeometryEdit} className="px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-bold">
-                    {savingGeom ? '⏳ Saving...' : '💾 Save & Recalculate'}
+                  <button type="button" disabled={savingGeom || applyingStraighten} onClick={saveGeometryEdit} className="px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-45 text-white font-bold">
+                    {(savingGeom || applyingStraighten) ? '⏳ Saving...' : '💾 Save & Recalculate'}
                   </button>
-                  <button type="button" disabled={savingGeom} onClick={() => setEditMode('none')} className="px-2 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 font-semibold">
+                  <button type="button" disabled={savingGeom || applyingStraighten} onClick={() => { setEditMode('none'); setMicroRotateDeg(0.0); }} className="px-2 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 font-semibold">
                     Cancel
                   </button>
                 </>
@@ -3353,7 +3538,86 @@ function GradingDeepDiveStudio({
             </div>
           </div>
 
-          {/* COMPACT CENTERING GAUGE CONTROLS BAR (OPACITY 20%-90%, ROTATE -3° TO +3°, NUDGE, FORMAT & LEGENDS % CHART) */}
+          {/* COMPACT STRAIGHTEN IMAGE MICRO-ROTATE BAR (ALWAYS AVAILABLE IN EDIT CENTERING OR WHEN TOGGLED, INDEPENDENT OF CENTERING GAUGE) */}
+          {(editMode === 'centering' || showStraightenBar) && (
+            <div className="px-2.5 py-1.5 rounded-xl bg-slate-950/95 border border-amber-500/50 flex flex-wrap items-center justify-between gap-2 text-[10.5px] shrink-0">
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span className="font-bold text-amber-300">↻ Straighten Image</span>
+                <button
+                  type="button"
+                  disabled={applyingStraighten || savingGeom}
+                  onClick={() => nudgeMicroRotate(-0.5)}
+                  title="Rotate image counter-clockwise by -0.5°"
+                  className="px-1.5 py-0.5 rounded bg-slate-800 hover:bg-slate-700 disabled:opacity-40 text-slate-200 font-mono font-bold"
+                >
+                  −0.5°
+                </button>
+                <button
+                  type="button"
+                  disabled={applyingStraighten || savingGeom}
+                  onClick={() => nudgeMicroRotate(-0.1)}
+                  title="Rotate image counter-clockwise by -0.1°"
+                  className="px-1.5 py-0.5 rounded bg-slate-800 hover:bg-slate-700 disabled:opacity-40 text-slate-200 font-mono font-bold"
+                >
+                  −0.1°
+                </button>
+                <input
+                  type="range"
+                  min={-10}
+                  max={10}
+                  step={0.1}
+                  disabled={applyingStraighten || savingGeom}
+                  value={microRotateDeg}
+                  onChange={(e) => setMicroRotateDeg(clampMicroDeg(e.target.value))}
+                  title="Micro-rotate card image (-10.0° to +10.0°; positive = clockwise)"
+                  className="w-28 sm:w-36 accent-amber-400 cursor-pointer"
+                />
+                <button
+                  type="button"
+                  disabled={applyingStraighten || savingGeom}
+                  onClick={() => nudgeMicroRotate(0.1)}
+                  title="Rotate image clockwise by +0.1°"
+                  className="px-1.5 py-0.5 rounded bg-slate-800 hover:bg-slate-700 disabled:opacity-40 text-slate-200 font-mono font-bold"
+                >
+                  +0.1°
+                </button>
+                <button
+                  type="button"
+                  disabled={applyingStraighten || savingGeom}
+                  onClick={() => nudgeMicroRotate(0.5)}
+                  title="Rotate image clockwise by +0.5°"
+                  className="px-1.5 py-0.5 rounded bg-slate-800 hover:bg-slate-700 disabled:opacity-40 text-slate-200 font-mono font-bold"
+                >
+                  +0.5°
+                </button>
+                <span className={`font-mono font-bold w-12 text-right ${Math.abs(microRotateDeg) >= 0.05 ? 'text-amber-300' : 'text-slate-400'}`}>
+                  {microRotateDeg >= 0 ? `+${microRotateDeg.toFixed(1)}°` : `${microRotateDeg.toFixed(1)}°`}
+                </span>
+              </div>
+
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  disabled={Math.abs(microRotateDeg) < 0.05 || applyingStraighten || savingGeom}
+                  onClick={() => setMicroRotateDeg(0.0)}
+                  className="px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 disabled:opacity-40 text-slate-200 font-semibold"
+                >
+                  Reset (0°)
+                </button>
+                <button
+                  type="button"
+                  disabled={Math.abs(microRotateDeg) < 0.05 || applyingStraighten || savingGeom}
+                  onClick={() => applyMicroRotateImage({ includeRects: false, closeEditMode: false })}
+                  title="Losslessly rotate the card image file on disk with background-matched corners and re-evaluate grading"
+                  className="px-2.5 py-0.5 rounded bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 disabled:cursor-not-allowed text-white font-bold"
+                >
+                  {applyingStraighten ? '⏳ Straightening...' : '💾 Apply Straighten'}
+                </button>
+              </div>
+            </div>
+          )}
+
+          {/* COMPACT CENTERING GAUGE CONTROLS BAR (LEVEL 0° OVERLAY: OPACITY 20%-90%, NUDGE, FORMAT & LEGENDS % CHART) */}
           {showCenteringGauge && (
             <div className="px-2.5 py-1 rounded-xl bg-slate-950/95 border border-cyan-500/45 flex flex-wrap items-center justify-between gap-2 text-[10.5px] shrink-0">
               <div className="flex items-center gap-1.5">
@@ -3406,52 +3670,12 @@ function GradingDeepDiveStudio({
                   <span className="font-mono text-cyan-300 w-7 text-right">{gaugeOpacity}%</span>
                 </label>
 
-                {/* ROTATE (-6° TO +6°, 0.1° GRANULARITY) */}
-                <div className="flex items-center gap-1 text-slate-300" title="Align Virtual Centering Card to skewed scans (-6° to +6°; Shift+Click ±0.5°)">
-                  <span className="text-slate-400">Rotate</span>
-                  <button
-                    type="button"
-                    title="Rotate -0.1° (Shift+Click -0.5°)"
-                    onClick={(e) => {
-                      const step = e.shiftKey ? 0.5 : 0.1;
-                      setGaugeRotate((r) => Math.max(-6.0, Number((r - step).toFixed(1))));
-                    }}
-                    className="px-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 font-bold"
-                  >
-                    −
-                  </button>
-                  <input
-                    type="range"
-                    min={-6}
-                    max={6}
-                    step={0.1}
-                    value={gaugeRotate}
-                    onChange={(e) => setGaugeRotate(Number(e.target.value))}
-                    className="w-16 accent-amber-400 cursor-pointer"
-                  />
-                  <button
-                    type="button"
-                    title="Rotate +0.1° (Shift+Click +0.5°)"
-                    onClick={(e) => {
-                      const step = e.shiftKey ? 0.5 : 0.1;
-                      setGaugeRotate((r) => Math.min(6.0, Number((r + step).toFixed(1))));
-                    }}
-                    className="px-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 font-bold"
-                  >
-                    +
-                  </button>
-                  <span className="font-mono text-amber-300 w-11 text-right">
-                    {gaugeGeometry.totalAngle >= 0 ? `+${gaugeGeometry.totalAngle.toFixed(1)}°` : `${gaugeGeometry.totalAngle.toFixed(1)}°`}
-                  </span>
-                </div>
-
                 {/* NUDGE X/Y, APPLY GAUGE & RESET */}
                 {(() => {
                   const sKey = activeSide === 'Back' ? 'back' : 'front';
-                  const savedSkew = Number(sideCent?.skew_deg ?? diagnostics?.overrides?.manual_geometry?.[sKey]?.skew_deg ?? 0);
                   const savedFmtRaw = String(diagnostics?.overrides?.manual_geometry?.[sKey]?.card_format || 'auto');
                   const savedFmt = ['standard', 'mini', 'non_standard'].includes(savedFmtRaw) ? savedFmtRaw : 'auto';
-                  const gaugeDirty = Math.abs(gaugeRotate - savedSkew) >= 0.05 || gaugeNudge.x !== 0 || gaugeNudge.y !== 0 || gaugeFormatOverride !== savedFmt;
+                  const gaugeDirty = gaugeNudge.x !== 0 || gaugeNudge.y !== 0 || gaugeFormatOverride !== savedFmt;
                   return (
                     <div className="flex items-center gap-0.5" title="Fine-nudge Virtual Centering Gauge position">
                       <button type="button" onClick={() => setGaugeNudge((p) => ({ ...p, x: Number(Math.max(-0.08, p.x - 0.0025).toFixed(4)) }))} className="px-1 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-200">◀</button>
@@ -3460,9 +3684,9 @@ function GradingDeepDiveStudio({
                       <button type="button" onClick={() => setGaugeNudge((p) => ({ ...p, x: Number(Math.min(0.08, p.x + 0.0025).toFixed(4)) }))} className="px-1 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-200">▶</button>
                       <button
                         type="button"
-                        disabled={!gaugeDirty || savingGeom}
+                        disabled={!gaugeDirty || savingGeom || applyingStraighten}
                         onClick={applyGaugeAndReevaluate}
-                        title="Persist gauge skew, nudge & format and re-run deskewed grading"
+                        title="Persist gauge nudge & format and re-evaluate grading"
                         className="ml-1 px-2 py-0.5 rounded bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 disabled:cursor-not-allowed text-white font-bold"
                       >
                         {savingGeom ? '⏳ Applying...' : '💾 Apply Gauge & Re-Evaluate'}
@@ -3470,7 +3694,7 @@ function GradingDeepDiveStudio({
                       {gaugeDirty && (
                         <button
                           type="button"
-                          onClick={() => { setGaugeRotate(Number.isFinite(savedSkew) ? savedSkew : 0.0); setGaugeNudge({ x: 0, y: 0 }); setGaugeFormatOverride(savedFmt); }}
+                          onClick={() => { setGaugeNudge({ x: 0, y: 0 }); setGaugeFormatOverride(savedFmt); }}
                           className="ml-0.5 px-1.5 py-0.5 rounded bg-amber-950/90 hover:bg-amber-800 border border-amber-600/60 text-amber-200 font-bold"
                         >
                           Reset
@@ -3508,6 +3732,10 @@ function GradingDeepDiveStudio({
                   src={activeImgUrl}
                   alt={`${activeSide} card`}
                   draggable={false}
+                  style={{
+                    transform: Math.abs(microRotateDeg) >= 0.01 ? `rotate(${microRotateDeg}deg)` : undefined,
+                    transformOrigin: 'center center',
+                  }}
                   onLoad={(e) => {
                     const nw = e.currentTarget.naturalWidth;
                     const nh = e.currentTarget.naturalHeight;
@@ -3676,7 +3904,7 @@ function GradingDeepDiveStudio({
                       className="absolute inset-0 w-full h-full pointer-events-none select-none"
                       style={{ opacity: Math.max(0.2, Math.min(0.9, gaugeOpacity / 100)) }}
                     >
-                      <g transform={`rotate(${gaugeGeometry.totalAngle}, ${cx}, ${cy})`}>
+                      <g>
                         {/* Clear Acrylic Card Tint */}
                         <rect
                           x={cardX}
@@ -3783,6 +4011,178 @@ function GradingDeepDiveStudio({
                     </svg>
                   );
                 })()}
+
+                {/* DRAGGABLE VERTICAL & HORIZONTAL ALIGNMENT GUIDES OVERLAY (DEAD-LEVEL 0°, INDEPENDENT OF CENTERING GAUGE) */}
+                {showAlignGuides && (() => {
+                  const W = Math.max(100, fittedBox.w);
+                  const H = Math.max(100, fittedBox.h);
+                  const vList = Array.isArray(alignGuides?.v) ? alignGuides.v : [];
+                  const hList = Array.isArray(alignGuides?.h) ? alignGuides.h : [];
+                  return (
+                    <svg
+                      viewBox={`0 0 ${W} ${H}`}
+                      className="absolute inset-0 w-full h-full select-none"
+                      style={{ pointerEvents: 'none', zIndex: 15 }}
+                    >
+                      {vList.map((g) => {
+                        const gx = Math.max(2, Math.min(W - 2, g.pos * W));
+                        const isDrag = draggingGuide && draggingGuide.axis === 'v' && draggingGuide.id === g.id;
+                        const pctTxt = `${(g.pos * 100).toFixed(1)}%`;
+                        const badgeX = Math.max(26, Math.min(W - 26, gx));
+                        return (
+                          <g key={`v-${g.id}`}>
+                            {/* High-contrast dual-stroke vertical line (dark halo + crisp cyan) */}
+                            <line
+                              x1={gx}
+                              y1={0}
+                              x2={gx}
+                              y2={H}
+                              stroke="rgba(2, 6, 23, 0.88)"
+                              strokeWidth={isDrag ? 4.2 : 3.2}
+                              style={{ pointerEvents: 'none' }}
+                            />
+                            <line
+                              x1={gx}
+                              y1={0}
+                              x2={gx}
+                              y2={H}
+                              stroke={isDrag ? '#67e8f9' : '#22d3ee'}
+                              strokeWidth={isDrag ? 2.1 : 1.4}
+                              style={{ pointerEvents: 'none' }}
+                            />
+                            {/* 12px invisible hit-strip for smooth dragging & double-click removal */}
+                            <line
+                              x1={gx}
+                              y1={0}
+                              x2={gx}
+                              y2={H}
+                              stroke="transparent"
+                              strokeWidth={12}
+                              style={{ pointerEvents: 'stroke', cursor: 'ew-resize' }}
+                              onPointerDown={(e) => {
+                                e.stopPropagation();
+                                guideDragRef.current = { axis: 'v', id: g.id };
+                                setDraggingGuide({ axis: 'v', id: g.id, pos: g.pos });
+                              }}
+                              onDoubleClick={(e) => {
+                                e.stopPropagation();
+                                removeAlignGuide('v', g.id);
+                              }}
+                            />
+                            {/* Small clickable top-edge remove handle */}
+                            <g
+                              style={{ pointerEvents: 'auto', cursor: 'pointer' }}
+                              onPointerDown={(e) => e.stopPropagation()}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                removeAlignGuide('v', g.id);
+                              }}
+                            >
+                              <title>Remove vertical guide (or double-click line)</title>
+                              <rect x={gx - 7} y={2} width={14} height={13} rx={3} fill="rgba(2, 6, 23, 0.85)" stroke="#22d3ee" strokeWidth={1} />
+                              <text x={gx} y={11.5} textAnchor="middle" fontSize={9} fill="#67e8f9" fontWeight={800}>×</text>
+                            </g>
+                            {/* Subtle % position badge while dragging */}
+                            {isDrag && (
+                              <g style={{ pointerEvents: 'none' }}>
+                                <rect x={badgeX - 22} y={20} width={44} height={16} rx={4} fill="rgba(2, 6, 23, 0.92)" stroke="#22d3ee" strokeWidth={1} />
+                                <text
+                                  x={badgeX}
+                                  y={31}
+                                  textAnchor="middle"
+                                  fontSize={9.5}
+                                  fill="#67e8f9"
+                                  fontFamily="ui-monospace, SFMono-Regular, Menlo, monospace"
+                                  fontWeight={800}
+                                >
+                                  {pctTxt}
+                                </text>
+                              </g>
+                            )}
+                          </g>
+                        );
+                      })}
+                      {hList.map((g) => {
+                        const gy = Math.max(2, Math.min(H - 2, g.pos * H));
+                        const isDrag = draggingGuide && draggingGuide.axis === 'h' && draggingGuide.id === g.id;
+                        const pctTxt = `${(g.pos * 100).toFixed(1)}%`;
+                        const badgeY = Math.max(18, Math.min(H - 12, gy - 6));
+                        return (
+                          <g key={`h-${g.id}`}>
+                            {/* High-contrast dual-stroke horizontal line (dark halo + crisp magenta) */}
+                            <line
+                              x1={0}
+                              y1={gy}
+                              x2={W}
+                              y2={gy}
+                              stroke="rgba(2, 6, 23, 0.88)"
+                              strokeWidth={isDrag ? 4.2 : 3.2}
+                              style={{ pointerEvents: 'none' }}
+                            />
+                            <line
+                              x1={0}
+                              y1={gy}
+                              x2={W}
+                              y2={gy}
+                              stroke={isDrag ? '#f9a8d4' : '#f472b6'}
+                              strokeWidth={isDrag ? 2.1 : 1.4}
+                              style={{ pointerEvents: 'none' }}
+                            />
+                            {/* 12px invisible hit-strip for smooth dragging & double-click removal */}
+                            <line
+                              x1={0}
+                              y1={gy}
+                              x2={W}
+                              y2={gy}
+                              stroke="transparent"
+                              strokeWidth={12}
+                              style={{ pointerEvents: 'stroke', cursor: 'ns-resize' }}
+                              onPointerDown={(e) => {
+                                e.stopPropagation();
+                                guideDragRef.current = { axis: 'h', id: g.id };
+                                setDraggingGuide({ axis: 'h', id: g.id, pos: g.pos });
+                              }}
+                              onDoubleClick={(e) => {
+                                e.stopPropagation();
+                                removeAlignGuide('h', g.id);
+                              }}
+                            />
+                            {/* Small clickable left-edge remove handle */}
+                            <g
+                              style={{ pointerEvents: 'auto', cursor: 'pointer' }}
+                              onPointerDown={(e) => e.stopPropagation()}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                removeAlignGuide('h', g.id);
+                              }}
+                            >
+                              <title>Remove horizontal guide (or double-click line)</title>
+                              <rect x={2} y={gy - 7} width={14} height={14} rx={3} fill="rgba(2, 6, 23, 0.85)" stroke="#f472b6" strokeWidth={1} />
+                              <text x={9} y={gy + 3} textAnchor="middle" fontSize={9} fill="#f9a8d4" fontWeight={800}>×</text>
+                            </g>
+                            {/* Subtle % position badge while dragging */}
+                            {isDrag && (
+                              <g style={{ pointerEvents: 'none' }}>
+                                <rect x={22} y={badgeY - 11} width={44} height={16} rx={4} fill="rgba(2, 6, 23, 0.92)" stroke="#f472b6" strokeWidth={1} />
+                                <text
+                                  x={44}
+                                  y={badgeY}
+                                  textAnchor="middle"
+                                  fontSize={9.5}
+                                  fill="#f9a8d4"
+                                  fontFamily="ui-monospace, SFMono-Regular, Menlo, monospace"
+                                  fontWeight={800}
+                                >
+                                  {pctTxt}
+                                </text>
+                              </g>
+                            )}
+                          </g>
+                        );
+                      })}
+                    </svg>
+                  );
+                })()}
               </div>
             )}
 
@@ -3823,16 +4223,17 @@ function GradingDeepDiveStudio({
             )}
 
             {/* CRISP HTML CENTERING RATIO BADGE (NEVER CLIPPED IN PORTRAIT OR LANDSCAPE) */}
-            {(activeLayers.centering || editMode === 'centering' || showCenteringGauge) && sideCent && (
+            {(activeLayers.centering || editMode === 'centering' || showCenteringGauge || Math.abs(microRotateDeg) >= 0.05) && sideCent && (
               <div className="absolute top-1.5 left-1/2 -translate-x-1/2 px-2.5 py-0.5 rounded-xl bg-slate-950/90 border border-cyan-500/70 text-cyan-200 font-mono text-[10.5px] font-bold shadow pointer-events-none whitespace-nowrap">
                 {activeSide} Centering: L/R {liveCentStats.lr} • T/B {liveCentStats.tb}
-                {showCenteringGauge ? ` • Gauge ${gaugeGeometry.isMini ? 'Mini' : 'Std'} (${gaugeGeometry.totalAngle >= 0 ? `+${gaugeGeometry.totalAngle.toFixed(1)}°` : `${gaugeGeometry.totalAngle.toFixed(1)}°`})` : ''}
+                {showCenteringGauge ? ` • Gauge ${gaugeGeometry.isMini ? 'Mini' : 'Std'}` : ''}
+                {Math.abs(microRotateDeg) >= 0.05 ? ` • Straighten ${microRotateDeg >= 0 ? `+${microRotateDeg.toFixed(1)}°` : `${microRotateDeg.toFixed(1)}°`}` : ''}
               </div>
             )}
 
             {editMode !== 'none' && (
               <div className="absolute bottom-1.5 left-1/2 -translate-x-1/2 px-2.5 py-0.5 rounded-xl bg-slate-950/90 border border-amber-500/70 text-amber-200 text-[10.5px] font-semibold pointer-events-none whitespace-nowrap">
-                {editMode === 'centering' ? 'Drag cyan (outer) & yellow (inner) edge handles, then Save & Recalculate' : 'Drag TL / TR / BL / BR corner brackets onto card tips, then Save & Recalculate'}
+                {editMode === 'centering' ? 'Use Straighten Image to level scan, drag cyan (outer) & yellow (inner) handles, then Save & Recalculate' : 'Drag TL / TR / BL / BR corner brackets onto card tips, then Save & Recalculate'}
               </div>
             )}
 
