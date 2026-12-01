@@ -1139,6 +1139,9 @@ def _begin_inline_task(task_type: str, title: str, icon: str = "✂️", detail:
         "status": "RUNNING",
         "detail": str(detail or ""),
         "start_epoch": now_ep,
+        "paused_at_epoch": None,
+        "total_paused_seconds": 0.0,
+        "active_elapsed_seconds": 0.0,
         "updated_at": datetime.now().isoformat(),
     }
     with _INLINE_TASKS_LOCK:
@@ -1150,12 +1153,26 @@ def _update_inline_task(task_id: str, **updates) -> None:
     if not task_id:
         return
     from datetime import datetime
+    now_ep = time.time()
     with _INLINE_TASKS_LOCK:
         rec = _INLINE_ACTIVE_TASKS.get(task_id)
         if rec is None:
             return
+        prev_status = str(rec.get("status") or "RUNNING").upper()
         for k, v in updates.items():
             rec[k] = list(v) if k == "logs" and isinstance(v, list) else v
+        new_status = str(rec.get("status") or prev_status).upper()
+        if new_status == "PAUSED" and prev_status != "PAUSED":
+            if not rec.get("paused_at_epoch"):
+                rec["paused_at_epoch"] = now_ep
+        elif new_status == "RUNNING" and prev_status == "PAUSED":
+            prev_p = rec.get("paused_at_epoch")
+            if prev_p is not None and float(prev_p or 0.0) > 0.0:
+                rec["total_paused_seconds"] = round(
+                    max(0.0, float(rec.get("total_paused_seconds") or 0.0)) + max(0.0, now_ep - float(prev_p)),
+                    3,
+                )
+            rec["paused_at_epoch"] = None
         rec["updated_at"] = datetime.now().isoformat()
 
 
@@ -1191,7 +1208,20 @@ def _get_active_inline_tasks() -> list[dict]:
             cp = dict(t)
             if isinstance(cp.get("logs"), list):
                 cp["logs"] = list(cp["logs"])
-            cp["elapsed_seconds"] = max(0, int(now_ep - float(t.get("start_epoch") or now_ep)))
+            s_ep = float(t.get("start_epoch") or now_ep)
+            tot_p = max(0.0, float(t.get("total_paused_seconds") or 0.0))
+            p_ep = t.get("paused_at_epoch")
+            st_u = str(t.get("status") or "RUNNING").upper()
+            if st_u == "PAUSED":
+                eff_p = float(p_ep) if (p_ep is not None and float(p_ep or 0.0) > 0.0) else now_ep
+                active_el = round(max(0.0, (eff_p - s_ep) - tot_p), 1)
+                cp["paused_at_epoch"] = eff_p
+            else:
+                active_el = round(max(0.0, (now_ep - s_ep) - tot_p), 1)
+                cp["paused_at_epoch"] = None
+            cp["total_paused_seconds"] = round(tot_p, 3)
+            cp["active_elapsed_seconds"] = active_el
+            cp["elapsed_seconds"] = active_el
             out.append(cp)
         return out
 
@@ -1627,6 +1657,19 @@ def _get_live_lanes_and_logs() -> dict:
             clean_st.setdefault("cloudflare_captcha_ts", 0.0)
             clean_st.setdefault("cloudflare_alert_id", "")
             clean_st.setdefault("cloudflare_captcha_reason", "")
+            clean_st["paused_at_epoch"] = clean_st.get("paused_at_epoch", None)
+            clean_st["total_paused_seconds"] = round(max(0.0, float(clean_st.get("total_paused_seconds") or 0.0)), 3)
+            active_el_val = clean_st.get("active_elapsed_seconds")
+            if active_el_val is None:
+                active_el_val = cli.compute_active_elapsed_seconds(
+                    str(clean_st.get("status") or "IDLE"),
+                    clean_st.get("start_epoch"),
+                    paused_at_epoch=clean_st.get("paused_at_epoch"),
+                    total_paused_seconds=clean_st["total_paused_seconds"],
+                    fallback_elapsed=float(clean_st.get("elapsed_seconds") or 0.0),
+                )
+            clean_st["active_elapsed_seconds"] = round(max(0.0, float(active_el_val)), 1)
+            clean_st["elapsed_seconds"] = clean_st["active_elapsed_seconds"]
 
             if clean_st.get("status") in ("RUNNING", "PAUSED"):
                 lane_log_txt = str(logs_by_lane.get(lk) or "")
@@ -1675,6 +1718,9 @@ def _get_live_lanes_and_logs() -> dict:
                     "job_type": str(clean_st.get("job_type") or ""),
                     "status": str(clean_st.get("status") or ""),
                     "is_background": False,
+                    "active_elapsed_seconds": clean_st["active_elapsed_seconds"],
+                    "paused_at_epoch": clean_st["paused_at_epoch"],
+                    "total_paused_seconds": clean_st["total_paused_seconds"],
                     "proxy_profile": str(clean_st.get("proxy_profile") or ""),
                     "cloudflare_captcha_needed": bool(clean_st.get("cloudflare_captcha_needed", False)),
                     "cloudflare_captcha_ts": float(clean_st.get("cloudflare_captcha_ts") or 0.0),
@@ -1696,11 +1742,27 @@ def _get_live_lanes_and_logs() -> dict:
                     cw.setdefault("proxy_profile", "")
                     cw.setdefault("cloudflare_captcha_needed", False)
                     cw.setdefault("cloudflare_captcha_ts", 0.0)
+                    cw["paused_at_epoch"] = cw.get("paused_at_epoch", None)
+                    cw["total_paused_seconds"] = round(max(0.0, float(cw.get("total_paused_seconds") or 0.0)), 3)
+                    cw_active_el = cw.get("active_elapsed_seconds")
+                    if cw_active_el is None:
+                        cw_active_el = cli.compute_active_elapsed_seconds(
+                            str(cw.get("status") or "IDLE"),
+                            cw.get("start_epoch"),
+                            paused_at_epoch=cw.get("paused_at_epoch"),
+                            total_paused_seconds=cw["total_paused_seconds"],
+                            fallback_elapsed=float(cw.get("elapsed_seconds") or 0.0),
+                        )
+                    cw["active_elapsed_seconds"] = round(max(0.0, float(cw_active_el)), 1)
+                    cw["elapsed_seconds"] = cw["active_elapsed_seconds"]
                     clean_workers.append(cw)
             clean_st["parallel_workers"] = clean_workers
             safe_states[lk] = clean_st
 
         for mt in merged_inline:
+            mt.setdefault("paused_at_epoch", None)
+            mt.setdefault("total_paused_seconds", 0.0)
+            mt.setdefault("active_elapsed_seconds", round(max(0.0, float(mt.get("elapsed_seconds") or 0.0)), 1))
             if mt.get("status") in ("RUNNING", "PAUSED"):
                 active_processes.append({
                     "id": str(mt.get("task_id") or mt.get("run_id") or ""),
@@ -1708,6 +1770,9 @@ def _get_live_lanes_and_logs() -> dict:
                     "job_type": str(mt.get("job_type") or ""),
                     "status": str(mt.get("status") or "RUNNING"),
                     "is_background": bool(mt.get("is_background", False)),
+                    "active_elapsed_seconds": float(mt.get("active_elapsed_seconds") or 0.0),
+                    "paused_at_epoch": mt.get("paused_at_epoch", None),
+                    "total_paused_seconds": float(mt.get("total_paused_seconds") or 0.0),
                     "trigger": str(mt.get("trigger") or ""),
                     "proxy_profile": str(mt.get("proxy_profile") or ""),
                     "cloudflare_captcha_needed": False,
@@ -3198,11 +3263,26 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
     def _do_post_inner(self):
         parsed = urlparse(self.path)
         route = unquote(parsed.path)
-        length = int(self.headers.get("Content-Length", 0))
-        raw_body = self.rfile.read(length).decode("utf-8") if length > 0 else "{}"
         try:
-            payload = json.loads(raw_body)
+            length = int(self.headers.get("Content-Length", 0) or 0)
         except Exception:
+            length = 0
+        if length > 0:
+            raw_bytes = self.rfile.read(length)
+            try:
+                raw_body = raw_bytes.decode("utf-8")
+            except Exception:
+                self._send_json({"success": False, "error": "Invalid JSON body"}, status=400)
+                return
+            if raw_body.strip():
+                try:
+                    payload = json.loads(raw_body)
+                except Exception:
+                    self._send_json({"success": False, "error": "Invalid JSON body"}, status=400)
+                    return
+            else:
+                payload = {}
+        else:
             payload = {}
 
         if route == "/api/updater/action" and isinstance(payload, dict):
@@ -4652,7 +4732,7 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                     "uncomped_cards_count": res_rec.get("uncomped_cards_count", 0),
                 })
                 return
-            if act == "auto_allocate":
+            elif act == "auto_allocate":
                 inv_df = load_inventory_df()
                 upd_inv, stats = auto_allocate_pc_and_sale_copies(inv_df, default_retain_qty=int(payload.get("defaultRetainQty") or 1))
                 save_inventory_df(upd_inv)
@@ -4770,6 +4850,9 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                     "exportedCount": sum(1 for r in results if r.get("success")),
                     "results": results,
                 })
+                return
+            else:
+                self._send_json({"success": False, "error": f"Unknown sales action: {act}"}, status=400)
                 return
 
         if route == "/api/schedules" and isinstance(payload, list):
@@ -5221,6 +5304,13 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
             resume_payload = dict(cp_payload)
             resume_payload["_checkpoint_id"] = cp_id
             resume_payload["_completed_keys"] = cp_completed
+            cp_started = cp.get("started_epoch")
+            if cp_started is not None and float(cp_started or 0.0) > 0.0:
+                prior_paused = max(0.0, float(cp.get("total_paused_seconds") or 0.0))
+                cp_paused_at = cp.get("paused_at_epoch") or cp.get("saved_epoch")
+                extra_paused = max(0.0, time.time() - float(cp_paused_at)) if (cp_paused_at is not None and float(cp_paused_at or 0.0) > 0.0) else 0.0
+                resume_payload["_resume_started_epoch"] = float(cp_started)
+                resume_payload["_resume_total_paused_seconds"] = round(prior_paused + extra_paused, 3)
             res_job = cli.start_or_queue_background_job(
                 job_type=cp_job_type,
                 title=cp_label,

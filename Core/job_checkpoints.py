@@ -111,6 +111,10 @@ def save_job_checkpoint(
     completed_keys: Optional[Iterable[Any]] = None,
     batch_name: str = "",
     reason: str = "paused",
+    started_epoch: Optional[float] = None,
+    paused_at_epoch: Optional[float] = None,
+    total_paused_seconds: float = 0.0,
+    active_elapsed_seconds: Optional[float] = None,
     logs_dir: Optional[Path | str] = None,
 ) -> dict[str, Any]:
     """Atomically write `checkpoint_<checkpoint_id>.json` under `LOGS_DIR / 'checkpoints'`."""
@@ -125,6 +129,23 @@ def save_job_checkpoint(
     cur_item = str(prog_in.get("current_item") or "").strip()[:240]
 
     now_ep = time.time()
+    norm_reason = _normalize_reason(reason)
+    start_ep_val = round(float(started_epoch), 3) if started_epoch is not None and float(started_epoch) > 0 else None
+    tot_paused_val = round(max(0.0, float(total_paused_seconds or 0.0)), 3)
+    if paused_at_epoch is not None and float(paused_at_epoch) > 0:
+        paused_ep_val: Optional[float] = round(float(paused_at_epoch), 3)
+    elif norm_reason in ("paused", "cloudflare_paused"):
+        paused_ep_val = round(now_ep, 3)
+    else:
+        paused_ep_val = None
+    if active_elapsed_seconds is not None:
+        active_el_val = round(max(0.0, float(active_elapsed_seconds)), 1)
+    elif start_ep_val is not None:
+        ref_ep = paused_ep_val if paused_ep_val is not None else now_ep
+        active_el_val = round(max(0.0, (ref_ep - start_ep_val) - tot_paused_val), 1)
+    else:
+        active_el_val = 0.0
+
     record: dict[str, Any] = {
         "checkpoint_id": cid,
         "lane": str(lane or "").strip(),
@@ -138,8 +159,12 @@ def save_job_checkpoint(
         },
         "completed_keys": _normalize_completed_keys(completed_keys),
         "batch_name": str(batch_name or "").strip(),
-        "reason": _normalize_reason(reason),
+        "reason": norm_reason,
         "status": "resumable",
+        "started_epoch": start_ep_val,
+        "paused_at_epoch": paused_ep_val,
+        "total_paused_seconds": tot_paused_val,
+        "active_elapsed_seconds": active_el_val,
         "saved_at": datetime.now().isoformat(timespec="seconds"),
         "saved_epoch": round(now_ep, 3),
     }
@@ -171,6 +196,10 @@ def load_job_checkpoint(
         data.setdefault("progress", {"done": 0, "total": 0, "current_item": ""})
         data.setdefault("batch_name", "")
         data.setdefault("reason", "paused")
+        data.setdefault("started_epoch", None)
+        data.setdefault("paused_at_epoch", None)
+        data.setdefault("total_paused_seconds", 0.0)
+        data.setdefault("active_elapsed_seconds", 0.0)
         return data
     except Exception:
         return None
@@ -202,6 +231,10 @@ def list_resumable_checkpoints(
             data.setdefault("progress", {"done": 0, "total": 0, "current_item": ""})
             data.setdefault("batch_name", "")
             data.setdefault("reason", "paused")
+            data.setdefault("started_epoch", None)
+            data.setdefault("paused_at_epoch", None)
+            data.setdefault("total_paused_seconds", 0.0)
+            data.setdefault("active_elapsed_seconds", 0.0)
             data.setdefault("saved_at", "")
             data.setdefault("saved_epoch", p.stat().st_mtime)
             out.append(data)
