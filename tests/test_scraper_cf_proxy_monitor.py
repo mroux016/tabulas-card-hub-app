@@ -493,3 +493,56 @@ def test_circuit_breaker_emits_cooldown_hardblock_and_cloudflare_action_required
     assert reset_meta["proxy_switch_count"] == 0
     assert reset_meta["cloudflare_captcha_needed"] is False
     assert reset_meta["cloudflare_captcha_ts"] == 0.0
+    assert reset_meta["cloudflare_alert_id"] == ""
+
+
+def test_cloudflare_alert_timestamp_and_id_immutable_until_cleared(isolated_env):
+    se = isolated_env["se"]
+    logs: list[str] = []
+    se.set_log_callback(logs.append)
+
+    fake_now = {"t": 1700005000.25}
+    with mock.patch.object(se.time, "time", side_effect=lambda: fake_now["t"]):
+        first = se.mark_cloudflare_action_required(
+            reason="Initial Cloudflare Turnstile",
+            proxy_profile="wp1 (wg_ca) (127.0.0.1:8881)",
+        )
+        assert first["cloudflare_captcha_needed"] is True
+        ts1 = first["cloudflare_captcha_ts"]
+        id1 = first["cloudflare_alert_id"]
+        assert ts1 == 1700005000.25
+        assert id1.startswith("cf_")
+        assert sum("[CLOUDFLARE_ACTION_REQUIRED]" in ln for ln in logs) == 1
+
+        # Subsequent calls while already active must NOT overwrite timestamp/alert_id or spam logs
+        fake_now["t"] = 1700005045.75
+        second = se.mark_cloudflare_action_required(
+            reason="Repeated poll/heartbeat while paused",
+            proxy_profile="wp1 (wg_ca) (127.0.0.1:8881)",
+        )
+        assert second["cloudflare_captcha_needed"] is True
+        assert second["cloudflare_captcha_ts"] == ts1
+        assert second["cloudflare_alert_id"] == id1
+        assert sum("[CLOUDFLARE_ACTION_REQUIRED]" in ln for ln in logs) == 1
+
+        meta_live = se.get_live_scraper_monitor_meta()
+        assert meta_live["cloudflare_captcha_ts"] == ts1
+        assert meta_live["cloudflare_alert_id"] == id1
+
+        # Clearing resets all alert fields
+        cleared = se.clear_cloudflare_action_required()
+        assert cleared["cloudflare_captcha_needed"] is False
+        assert cleared["cloudflare_captcha_ts"] == 0.0
+        assert cleared["cloudflare_alert_id"] == ""
+
+        # Re-triggering a genuinely new Cloudflare event produces a new timestamp and alert_id
+        fake_now["t"] = 1700005120.50
+        third = se.mark_cloudflare_action_required(
+            reason="New Cloudflare challenge after resume",
+            proxy_profile="wp2 (wg_us) (127.0.0.1:8882)",
+        )
+        assert third["cloudflare_captcha_needed"] is True
+        assert third["cloudflare_captcha_ts"] == 1700005120.50
+        assert third["cloudflare_captcha_ts"] > ts1
+        assert third["cloudflare_alert_id"] != id1
+        assert sum("[CLOUDFLARE_ACTION_REQUIRED]" in ln for ln in logs) == 2

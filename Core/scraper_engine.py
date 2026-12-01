@@ -221,9 +221,11 @@ def _default_direct_proxy_profile() -> dict:
 _ACTIVE_PROXY_PROFILE: dict = _default_direct_proxy_profile()
 _PROXY_SWITCH_COUNT: int = 0
 _LAST_PROXY_EVENT: str = ""
+_CLOUDFLARE_ALERT_SEQ: int = 0
 _CLOUDFLARE_ALERT_STATE: dict = {
     "cloudflare_captcha_needed": False,
     "cloudflare_captcha_ts": 0.0,
+    "cloudflare_alert_id": "",
     "cloudflare_captcha_reason": "",
     "proxy_profile": "",
 }
@@ -286,6 +288,7 @@ def get_cloudflare_alert_state() -> dict:
         return {
             "cloudflare_captcha_needed": bool(_CLOUDFLARE_ALERT_STATE.get("cloudflare_captcha_needed", False)),
             "cloudflare_captcha_ts": float(_CLOUDFLARE_ALERT_STATE.get("cloudflare_captcha_ts", 0.0) or 0.0),
+            "cloudflare_alert_id": str(_CLOUDFLARE_ALERT_STATE.get("cloudflare_alert_id") or ""),
             "cloudflare_captcha_reason": str(_CLOUDFLARE_ALERT_STATE.get("cloudflare_captcha_reason") or ""),
             "proxy_profile": str(_CLOUDFLARE_ALERT_STATE.get("proxy_profile") or ""),
         }
@@ -298,9 +301,11 @@ def mark_cloudflare_action_required(
 ) -> dict:
     """
     Flags that manual human Cloudflare verification/interaction is required,
-    recording a timestamp and emitting the structured `[CLOUDFLARE_ACTION_REQUIRED]`
-    log marker so live monitor polling and logs can trigger user notification.
+    recording an immutable incident timestamp and stable `cloudflare_alert_id`
+    (preserved if already active until `clear_cloudflare_action_required()` is called)
+    and emitting the structured `[CLOUDFLARE_ACTION_REQUIRED]` log marker once per incident.
     """
+    global _CLOUDFLARE_ALERT_SEQ
     clean_reason = str(reason or "Manual Cloudflare verification needed in browser window").strip()
     prof_label = str(proxy_profile or "").strip()
     if not prof_label:
@@ -308,14 +313,31 @@ def mark_cloudflare_action_required(
         prof_label = str(active.get("display") or active.get("name") or "Direct (No Proxy)")
 
     now_ts = time.time()
+    already_active = False
     with _MONITOR_META_LOCK:
-        _CLOUDFLARE_ALERT_STATE["cloudflare_captcha_needed"] = True
-        _CLOUDFLARE_ALERT_STATE["cloudflare_captcha_ts"] = now_ts
-        _CLOUDFLARE_ALERT_STATE["cloudflare_captcha_reason"] = clean_reason
-        _CLOUDFLARE_ALERT_STATE["proxy_profile"] = prof_label
+        already_active = bool(_CLOUDFLARE_ALERT_STATE.get("cloudflare_captcha_needed", False))
+        if already_active:
+            existing_ts = float(_CLOUDFLARE_ALERT_STATE.get("cloudflare_captcha_ts", 0.0) or 0.0)
+            if existing_ts <= 0.0:
+                existing_ts = now_ts
+                _CLOUDFLARE_ALERT_STATE["cloudflare_captcha_ts"] = existing_ts
+            if not str(_CLOUDFLARE_ALERT_STATE.get("cloudflare_alert_id") or "").strip():
+                _CLOUDFLARE_ALERT_SEQ += 1
+                _CLOUDFLARE_ALERT_STATE["cloudflare_alert_id"] = f"cf_{int(existing_ts * 1000)}_{_CLOUDFLARE_ALERT_SEQ}"
+            if clean_reason and not str(_CLOUDFLARE_ALERT_STATE.get("cloudflare_captcha_reason") or "").strip():
+                _CLOUDFLARE_ALERT_STATE["cloudflare_captcha_reason"] = clean_reason
+            if prof_label and not str(_CLOUDFLARE_ALERT_STATE.get("proxy_profile") or "").strip():
+                _CLOUDFLARE_ALERT_STATE["proxy_profile"] = prof_label
+        else:
+            _CLOUDFLARE_ALERT_SEQ += 1
+            _CLOUDFLARE_ALERT_STATE["cloudflare_captcha_needed"] = True
+            _CLOUDFLARE_ALERT_STATE["cloudflare_captcha_ts"] = now_ts
+            _CLOUDFLARE_ALERT_STATE["cloudflare_alert_id"] = f"cf_{int(now_ts * 1000)}_{_CLOUDFLARE_ALERT_SEQ}"
+            _CLOUDFLARE_ALERT_STATE["cloudflare_captcha_reason"] = clean_reason
+            _CLOUDFLARE_ALERT_STATE["proxy_profile"] = prof_label
         snapshot = dict(_CLOUDFLARE_ALERT_STATE)
 
-    if emit_log:
+    if emit_log and not already_active:
         log_msg(
             f"🔔 [CLOUDFLARE_ACTION_REQUIRED] Manual Cloudflare verification needed in browser window "
             f"({clean_reason} | profile={prof_label})"
@@ -328,6 +350,7 @@ def clear_cloudflare_action_required() -> dict:
     with _MONITOR_META_LOCK:
         _CLOUDFLARE_ALERT_STATE["cloudflare_captcha_needed"] = False
         _CLOUDFLARE_ALERT_STATE["cloudflare_captcha_ts"] = 0.0
+        _CLOUDFLARE_ALERT_STATE["cloudflare_alert_id"] = ""
         _CLOUDFLARE_ALERT_STATE["cloudflare_captcha_reason"] = ""
         _CLOUDFLARE_ALERT_STATE["proxy_profile"] = ""
         return dict(_CLOUDFLARE_ALERT_STATE)
@@ -354,6 +377,7 @@ def get_live_scraper_monitor_meta() -> dict:
         "last_proxy_event": last_event,
         "cloudflare_captcha_needed": bool(cf.get("cloudflare_captcha_needed", False)),
         "cloudflare_captcha_ts": float(cf.get("cloudflare_captcha_ts", 0.0) or 0.0),
+        "cloudflare_alert_id": str(cf.get("cloudflare_alert_id") or ""),
         "cloudflare_captcha_reason": str(cf.get("cloudflare_captcha_reason") or ""),
     }
 
@@ -409,6 +433,7 @@ def reset_proxy_pool_state():
         _LAST_PROXY_EVENT = ""
         _CLOUDFLARE_ALERT_STATE["cloudflare_captcha_needed"] = False
         _CLOUDFLARE_ALERT_STATE["cloudflare_captcha_ts"] = 0.0
+        _CLOUDFLARE_ALERT_STATE["cloudflare_alert_id"] = ""
         _CLOUDFLARE_ALERT_STATE["cloudflare_captcha_reason"] = ""
         _CLOUDFLARE_ALERT_STATE["proxy_profile"] = ""
 

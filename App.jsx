@@ -766,6 +766,20 @@ function parseZeroShotBreakdown(card) {
   return chips;
 }
 
+const _chimedCloudflareAlertKeys = new Set();
+const _dismissedCloudflareAlertKeys = new Set();
+
+function getCloudflareAlertKey(alertObj) {
+  if (!alertObj || !alertObj.needed) return '';
+  const alertId = String(alertObj.alert_id || '').trim();
+  if (alertId) return alertId;
+  const ts = Number(alertObj.ts || 0);
+  const lane = String(alertObj.lane || '').trim();
+  if (ts > 0) return `${lane}:${ts}`;
+  const reason = String(alertObj.reason || '').trim();
+  return `${lane}:${reason || 'cloudflare'}`;
+}
+
 function playCloudflareAlertChime() {
   try {
     const AudioCtx = window.AudioContext || window.webkitAudioContext;
@@ -6383,8 +6397,9 @@ export default function App() {
     cfAudioMutedRef.current = cfAudioMuted;
     try { localStorage.setItem('tabulas_cf_audio_muted', cfAudioMuted ? '1' : '0'); } catch (_e) {}
   }, [cfAudioMuted]);
-  const [cloudflareAlert, setCloudflareAlert] = useState({ needed: false, ts: 0, reason: '', proxy_profile: '', lane: '' });
-  const lastCfChimeTsRef = useRef(0);
+  const [cloudflareAlert, setCloudflareAlert] = useState({ needed: false, ts: 0, alert_id: '', reason: '', proxy_profile: '', lane: '' });
+  const [dismissedCfAlertKey, setDismissedCfAlertKey] = useState('');
+  const chimedCfAlertKeysRef = useRef(_chimedCloudflareAlertKeys);
   const [reconcileBusy, setReconcileBusy] = useState(false);
   const [reconcileApplying, setReconcileApplying] = useState(false);
   const [reconcileSetFilter, setReconcileSetFilter] = useState('');
@@ -7293,16 +7308,19 @@ export default function App() {
             setResumableCheckpoints(d.resumable_checkpoints);
           }
 
-          // Deduplicated Cloudflare Manual Action Audio Alert (plays once per new cloudflare_captcha_ts)
+          // Strict single-fire Cloudflare Manual Action Audio Alert (plays once per incident key)
           let cfAlertObj = (d.cloudflare_alert && d.cloudflare_alert.needed)
             ? d.cloudflare_alert
             : null;
           if (!cfAlertObj) {
-            const alertEntry = Object.entries(d.lanes || {}).find(([, st]) => st && st.cloudflare_captcha_needed);
+            const alertEntry = Object.entries(d.lanes || {}).find(
+              ([, st]) => st && (st.status === 'RUNNING' || st.status === 'PAUSED') && st.cloudflare_captcha_needed
+            );
             if (alertEntry) {
               cfAlertObj = {
                 needed: true,
                 ts: Number(alertEntry[1].cloudflare_captcha_ts || 0),
+                alert_id: String(alertEntry[1].cloudflare_alert_id || ''),
                 reason: String(alertEntry[1].cloudflare_captcha_reason || alertEntry[1].pause_reason || 'Manual Cloudflare verification required'),
                 proxy_profile: String(alertEntry[1].proxy_profile || ''),
                 lane: alertEntry[0],
@@ -7310,22 +7328,23 @@ export default function App() {
             }
           }
           if (cfAlertObj && cfAlertObj.needed) {
-            setCloudflareAlert(cfAlertObj);
-            const alertTs = Number(cfAlertObj.ts || 0) || Date.now() / 1000;
-            if (alertTs > lastCfChimeTsRef.current) {
-              lastCfChimeTsRef.current = alertTs;
+            const alertKey = getCloudflareAlertKey(cfAlertObj);
+            const normalizedAlert = { ...cfAlertObj, alert_id: String(cfAlertObj.alert_id || alertKey) };
+            setCloudflareAlert(normalizedAlert);
+            if (alertKey && !chimedCfAlertKeysRef.current.has(alertKey)) {
+              chimedCfAlertKeysRef.current.add(alertKey);
               if (!cfAudioMutedRef.current) {
                 playCloudflareAlertChime();
               }
               pushNotification(
                 '🔔 Cloudflare Verification Needed',
-                `${cfAlertObj.reason || 'Complete verification in the browser window.'}${cfAlertObj.proxy_profile ? ` (Proxy: ${cfAlertObj.proxy_profile})` : ''}`,
-                PROCESS_LANES[cfAlertObj.lane]?.shortName || 'Cloudflare',
+                `${normalizedAlert.reason || 'Complete verification in the browser window.'}${normalizedAlert.proxy_profile ? ` (Proxy: ${normalizedAlert.proxy_profile})` : ''}`,
+                PROCESS_LANES[normalizedAlert.lane]?.shortName || 'Cloudflare',
                 'warning'
               );
             }
           } else {
-            setCloudflareAlert({ needed: false, ts: 0, reason: '', proxy_profile: '', lane: '' });
+            setCloudflareAlert({ needed: false, ts: 0, alert_id: '', reason: '', proxy_profile: '', lane: '' });
           }
 
           if (pausedJobs.length > 0) {
@@ -8295,27 +8314,52 @@ export default function App() {
           </div>
         )}
 
-        {cloudflareAlert && cloudflareAlert.needed && (
-          <div className="px-3 py-2 rounded-xl bg-amber-950/90 border border-amber-400/80 text-amber-100 text-[11px] flex flex-wrap items-center justify-between gap-2 shadow-lg animate-pulse shrink-0">
-            <div className="min-w-0 flex-1">
-              <span className="font-extrabold text-amber-300 mr-1.5">🔔 CLOUDFLARE ACTION REQUIRED:</span>
-              <span className="break-words">{cloudflareAlert.reason || 'Complete manual Cloudflare verification in the browser window, then resume.'}</span>
-              {cloudflareAlert.proxy_profile && (
-                <span className="ml-2 px-1.5 py-0.5 rounded bg-slate-950/90 border border-amber-500/60 font-mono text-[10px] text-amber-200">
-                  🌐 {cloudflareAlert.proxy_profile}
-                </span>
-              )}
+        {(() => {
+          const activeCfAlertKey = getCloudflareAlertKey(cloudflareAlert);
+          const showCfBanner = Boolean(
+            cloudflareAlert
+            && cloudflareAlert.needed
+            && activeCfAlertKey
+            && !_dismissedCloudflareAlertKeys.has(activeCfAlertKey)
+            && dismissedCfAlertKey !== activeCfAlertKey
+          );
+          if (!showCfBanner) return null;
+          return (
+            <div className="px-3 py-2 rounded-xl bg-amber-950/90 border border-amber-400/80 text-amber-100 text-[11px] flex flex-wrap items-center justify-between gap-2 shadow-lg animate-pulse shrink-0">
+              <div className="min-w-0 flex-1">
+                <span className="font-extrabold text-amber-300 mr-1.5">🔔 CLOUDFLARE ACTION REQUIRED:</span>
+                <span className="break-words">{cloudflareAlert.reason || 'Complete manual Cloudflare verification in the browser window, then resume.'}</span>
+                {cloudflareAlert.proxy_profile && (
+                  <span className="ml-2 px-1.5 py-0.5 rounded bg-slate-950/90 border border-amber-500/60 font-mono text-[10px] text-amber-200">
+                    🌐 {cloudflareAlert.proxy_profile}
+                  </span>
+                )}
+              </div>
+              <div className="flex items-center gap-1.5 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => playCloudflareAlertChime()}
+                  title="Replay alert chime"
+                  className="px-2 py-0.5 rounded-lg bg-amber-600 hover:bg-amber-500 text-white text-[10px] font-bold shrink-0"
+                >
+                  🔔 Replay
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    _dismissedCloudflareAlertKeys.add(activeCfAlertKey);
+                    chimedCfAlertKeysRef.current.add(activeCfAlertKey);
+                    setDismissedCfAlertKey(activeCfAlertKey);
+                  }}
+                  title="Silence and dismiss this Cloudflare alert banner while completing verification (future new prompts will still alert)"
+                  className="px-2 py-0.5 rounded-lg bg-slate-900/90 hover:bg-slate-800 border border-amber-500/60 text-amber-200 text-[10px] font-bold shrink-0"
+                >
+                  ✓ Silence / Acknowledge
+                </button>
+              </div>
             </div>
-            <button
-              type="button"
-              onClick={() => playCloudflareAlertChime()}
-              title="Replay alert chime"
-              className="px-2 py-0.5 rounded-lg bg-amber-600 hover:bg-amber-500 text-white text-[10px] font-bold shrink-0"
-            >
-              🔔 Replay
-            </button>
-          </div>
-        )}
+          );
+        })()}
 
         {/* Dynamic Process Bubbles — ONLY Active/Queued Workers Shown (Unused Workers Hidden!) */}
         {(() => {

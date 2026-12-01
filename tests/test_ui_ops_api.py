@@ -403,3 +403,137 @@ def test_devtools_refresh_and_stats_actions(tmp_path, monkeypatch):
     st3, r3 = _invoke_post(hub, "/api/devtools/action", {"action": "neural_index_stats"})
     assert st3 == 200 and r3["success"] is True
     assert any(f["name"] == "dinov2_neural_index.npz" for f in r3["files"])
+
+
+def test_lanes_cloudflare_alert_stable_while_paused_and_silent_on_user_pause_or_stop(tmp_path, monkeypatch):
+    import cli
+    import Core.maintenance_scheduler as ms
+    import Core.scraper_engine as se
+    import launch_tabulas_hub as hub
+
+    ms.clear_background_task_registry()
+    se.clear_cloudflare_action_required()
+
+    # 1. Repeated /api/lanes polls while PAUSED on Cloudflare must return identical ts & alert_id
+    #    even when updated_epoch advances on heartbeats and even when cloudflare_captcha_ts is 0.0.
+    paused_cf_lane = {
+        "slot_1": {
+            "lane": "slot_1",
+            "base_lane": "slot_1",
+            "status": "PAUSED",
+            "job_type": "tcdb_scrape",
+            "title": "TCDB Image Scraper",
+            "process_name": "TCDB Image Scraper",
+            "start_epoch": 1700000000.0,
+            "updated_epoch": 1700000100.0,
+            "pause_reason": "Auto-paused: Cloudflare WAF challenge",
+            "proxy_profile": "wp1 (wg_ca) (127.0.0.1:8881)",
+            "cloudflare_captcha_needed": True,
+            "cloudflare_captcha_ts": 0.0,
+            "cloudflare_alert_id": "",
+            "cloudflare_captcha_reason": "Manual Cloudflare verification required",
+            "parallel_workers": [],
+        }
+    }
+
+    with mock.patch.object(cli, "get_all_lanes_state", side_effect=lambda: json.loads(json.dumps(paused_cf_lane))), \
+         mock.patch.object(cli, "PROCESS_LANES", {"slot_1": {"short_name": "Worker 1", "icon": "⚡"}}), \
+         mock.patch.object(cli, "get_active_job_logs", return_value="[CLOUDFLARE_ACTION_REQUIRED] Manual check"), \
+         mock.patch.object(hub, "_log_ui_action_to_file", lambda *_a, **_kw: None):
+        st1, d1 = _invoke_get(hub, "/api/lanes")
+        paused_cf_lane["slot_1"]["updated_epoch"] = 1700000155.0
+        st2, d2 = _invoke_get(hub, "/api/lanes")
+
+    assert st1 == 200 and st2 == 200
+    assert d1["cloudflare_alert"]["needed"] is True
+    assert d2["cloudflare_alert"]["needed"] is True
+    assert d1["cloudflare_alert"]["ts"] == 0.0
+    assert d2["cloudflare_alert"]["ts"] == 0.0
+    assert d1["cloudflare_alert"]["alert_id"] != ""
+    assert d1["cloudflare_alert"]["alert_id"] == d2["cloudflare_alert"]["alert_id"]
+
+    # 2. Routine user-initiated pause must return cloudflare_alert.needed == False,
+    #    even if an older [CLOUDFLARE_ACTION_REQUIRED] line exists in the lane log.
+    user_paused_lane = {
+        "slot_1": {
+            "lane": "slot_1",
+            "base_lane": "slot_1",
+            "status": "PAUSED",
+            "job_type": "tcdb_scrape",
+            "title": "TCDB Image Scraper",
+            "process_name": "TCDB Image Scraper",
+            "start_epoch": 1700000000.0,
+            "updated_epoch": 1700000200.0,
+            "pause_reason": "Paused by user — click Resume to continue",
+            "cloudflare_captcha_needed": False,
+            "cloudflare_captcha_ts": 0.0,
+            "cloudflare_alert_id": "",
+            "cloudflare_captcha_reason": "",
+            "parallel_workers": [],
+        }
+    }
+    with mock.patch.object(cli, "get_all_lanes_state", return_value=user_paused_lane), \
+         mock.patch.object(cli, "PROCESS_LANES", {"slot_1": {"short_name": "Worker 1", "icon": "⚡"}}), \
+         mock.patch.object(cli, "get_active_job_logs", return_value="[CLOUDFLARE_ACTION_REQUIRED] Earlier resolved block"), \
+         mock.patch.object(hub, "_log_ui_action_to_file", lambda *_a, **_kw: None):
+        st_up, d_up = _invoke_get(hub, "/api/lanes")
+    assert st_up == 200
+    assert d_up["cloudflare_alert"]["needed"] is False
+    assert d_up["lanes"]["slot_1"]["cloudflare_captcha_needed"] is False
+
+    # 3. Stopped / finished lanes must NEVER emit cloudflare_alert.needed == True
+    stopped_lane = {
+        "slot_1": {
+            "lane": "slot_1",
+            "base_lane": "slot_1",
+            "status": "STOPPED",
+            "job_type": "tcdb_scrape",
+            "title": "TCDB Image Scraper",
+            "process_name": "TCDB Image Scraper",
+            "cloudflare_captcha_needed": True,
+            "cloudflare_captcha_ts": 1700001234.5,
+            "cloudflare_alert_id": "cf_stale_1",
+            "parallel_workers": [],
+        }
+    }
+    with mock.patch.object(cli, "get_all_lanes_state", return_value=stopped_lane), \
+         mock.patch.object(cli, "PROCESS_LANES", {"slot_1": {"short_name": "Worker 1", "icon": "⚡"}}), \
+         mock.patch.object(cli, "get_active_job_logs", return_value="[CLOUDFLARE_ACTION_REQUIRED] Stale"), \
+         mock.patch.object(hub, "_log_ui_action_to_file", lambda *_a, **_kw: None):
+        st_stop, d_stop = _invoke_get(hub, "/api/lanes")
+    assert st_stop == 200
+    assert d_stop["cloudflare_alert"]["needed"] is False
+    assert d_stop["lanes"]["slot_1"]["cloudflare_captcha_needed"] is False
+
+    # 4. cli.pause_active_job (user pause) never sets cloudflare_captcha_needed=True,
+    #    and cli.stop_active_job clears a paused Cloudflare incident cleanly.
+    logs_dir = tmp_path / "Logs"
+    logs_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(cli, "LOGS_DIR", logs_dir)
+    monkeypatch.setattr(cli, "ACTIVE_JOB_STATE_FILE", logs_dir / "active_job_state.json")
+    monkeypatch.setattr(cli, "ACTIVE_JOB_LOG_FILE", logs_dir / "active_job.log")
+    monkeypatch.setattr(cli, "ensure_directories", lambda: None)
+
+    cli.write_job_state("RUNNING", "tcdb_scrape", "Test Scrape", current=1, total=10, pid=0, lane="slot_1")
+    se.mark_cloudflare_action_required(reason="Stale global alert", emit_log=False)
+    cli.pause_active_job(lane="slot_1", reason="Paused by user — click Resume to continue")
+    st_after_user_pause = cli.get_active_job_state(lane="slot_1")
+    assert st_after_user_pause["status"] == "PAUSED"
+    assert st_after_user_pause["cloudflare_captcha_needed"] is False
+
+    # Now simulate a real Cloudflare pause followed by explicit user stop
+    cli.resume_active_job(lane="slot_1")
+    cf_snap = se.mark_cloudflare_action_required(reason="Auto-paused: Cloudflare block", emit_log=False)
+    cli.pause_active_job(lane="slot_1", reason="Auto-paused: Cloudflare block", cloudflare_pause=True)
+    st_cf_paused = cli.get_active_job_state(lane="slot_1")
+    assert st_cf_paused["cloudflare_captcha_needed"] is True
+    assert st_cf_paused["cloudflare_captcha_ts"] == cf_snap["cloudflare_captcha_ts"]
+    assert st_cf_paused["cloudflare_alert_id"] == cf_snap["cloudflare_alert_id"]
+
+    cli.stop_active_job(lane="slot_1", wait_timeout=0.2)
+    st_after_stop = cli.get_active_job_state(lane="slot_1")
+    assert st_after_stop["status"] == "STOPPED"
+    assert st_after_stop["cloudflare_captcha_needed"] is False
+    assert st_after_stop["cloudflare_captcha_ts"] == 0.0
+    assert st_after_stop["cloudflare_alert_id"] == ""
+    assert se.get_cloudflare_alert_state()["cloudflare_captcha_needed"] is False

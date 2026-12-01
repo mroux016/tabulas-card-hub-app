@@ -1570,18 +1570,11 @@ def _get_live_lanes_and_logs() -> dict:
     cloudflare_alert = {
         "needed": False,
         "ts": 0.0,
+        "alert_id": "",
         "reason": "",
         "proxy_profile": "",
         "lane": "",
     }
-    if live_scraper_meta.get("cloudflare_captcha_needed"):
-        cloudflare_alert = {
-            "needed": True,
-            "ts": float(live_scraper_meta.get("cloudflare_captcha_ts") or 0.0),
-            "reason": str(live_scraper_meta.get("cloudflare_captcha_reason") or "Manual Cloudflare verification required"),
-            "proxy_profile": str(live_scraper_meta.get("proxy_profile") or ""),
-            "lane": "",
-        }
 
     active_processes: list[dict] = []
     try:
@@ -1597,23 +1590,47 @@ def _get_live_lanes_and_logs() -> dict:
             clean_st.setdefault("proxy_profile", "")
             clean_st.setdefault("cloudflare_captcha_needed", False)
             clean_st.setdefault("cloudflare_captcha_ts", 0.0)
+            clean_st.setdefault("cloudflare_alert_id", "")
             clean_st.setdefault("cloudflare_captcha_reason", "")
 
             if clean_st.get("status") in ("RUNNING", "PAUSED"):
                 lane_log_txt = str(logs_by_lane.get(lk) or "")
-                if not clean_st["cloudflare_captcha_needed"] and "[CLOUDFLARE_ACTION_REQUIRED]" in lane_log_txt:
-                    # Secondary log-marker detection if state heartbeat lagged
-                    if clean_st.get("status") == "PAUSED":
-                        clean_st["cloudflare_captcha_needed"] = True
-                        clean_st["cloudflare_captcha_ts"] = float(clean_st.get("updated_epoch") or time.time())
-                        clean_st["cloudflare_captcha_reason"] = str(clean_st.get("pause_reason") or "Manual Cloudflare verification required")
+                pause_reason_l = str(clean_st.get("pause_reason") or "").lower()
+                if (
+                    not clean_st["cloudflare_captcha_needed"]
+                    and clean_st.get("status") == "PAUSED"
+                    and "cloudflare" in pause_reason_l
+                    and "[CLOUDFLARE_ACTION_REQUIRED]" in lane_log_txt
+                ):
+                    # Secondary log-marker fallback ONLY when the lane is actually paused for Cloudflare.
+                    # Never fabricate time.time() or use advancing updated_epoch.
+                    clean_st["cloudflare_captcha_needed"] = True
+                    clean_st["cloudflare_captcha_ts"] = float(clean_st.get("cloudflare_captcha_ts") or 0.0)
+                    clean_st["cloudflare_captcha_reason"] = str(
+                        clean_st.get("pause_reason") or "Manual Cloudflare verification required"
+                    )
+
                 if clean_st["cloudflare_captcha_needed"]:
                     cand_ts = float(clean_st.get("cloudflare_captcha_ts") or 0.0)
-                    if not cloudflare_alert["needed"] or cand_ts >= float(cloudflare_alert.get("ts") or 0.0):
+                    cand_reason = str(
+                        clean_st.get("cloudflare_captcha_reason")
+                        or clean_st.get("pause_reason")
+                        or "Manual Cloudflare verification required"
+                    )
+                    cand_alert_id = str(clean_st.get("cloudflare_alert_id") or "").strip()
+                    if not cand_alert_id:
+                        if cand_ts > 0.0:
+                            cand_alert_id = f"{lk}:{cand_ts}"
+                        else:
+                            started_key = clean_st.get("start_epoch") or clean_st.get("started_at") or ""
+                            cand_alert_id = f"{lk}:{started_key}:{cand_reason}"
+                    clean_st["cloudflare_alert_id"] = cand_alert_id
+                    if not cloudflare_alert["needed"] or cand_ts > float(cloudflare_alert.get("ts") or 0.0):
                         cloudflare_alert = {
                             "needed": True,
                             "ts": cand_ts,
-                            "reason": str(clean_st.get("cloudflare_captcha_reason") or clean_st.get("pause_reason") or "Manual Cloudflare verification required"),
+                            "alert_id": cand_alert_id,
+                            "reason": cand_reason,
                             "proxy_profile": str(clean_st.get("proxy_profile") or ""),
                             "lane": lk,
                         }
@@ -1626,7 +1643,13 @@ def _get_live_lanes_and_logs() -> dict:
                     "proxy_profile": str(clean_st.get("proxy_profile") or ""),
                     "cloudflare_captcha_needed": bool(clean_st.get("cloudflare_captcha_needed", False)),
                     "cloudflare_captcha_ts": float(clean_st.get("cloudflare_captcha_ts") or 0.0),
+                    "cloudflare_alert_id": str(clean_st.get("cloudflare_alert_id") or ""),
                 })
+            else:
+                clean_st["cloudflare_captcha_needed"] = False
+                clean_st["cloudflare_captcha_ts"] = 0.0
+                clean_st["cloudflare_alert_id"] = ""
+                clean_st["cloudflare_captcha_reason"] = ""
 
             clean_workers = []
             for w in st_obj.get("parallel_workers") or []:

@@ -448,7 +448,7 @@ def _read_lane_pause_flag(lane: str) -> Optional[dict]:
     return {"reason": "Paused by user — click Resume to continue", "lane": str(lane)}
 
 
-def pause_active_job(lane: Optional[str] = None, reason: str = "") -> bool:
+def pause_active_job(lane: Optional[str] = None, reason: str = "", cloudflare_pause: bool = False) -> bool:
     ensure_directories()
     target_lane = str(lane or "slot_1").strip()
     pause_msg = str(reason or "Paused by user — click Resume to continue").strip()
@@ -474,10 +474,23 @@ def pause_active_job(lane: Optional[str] = None, reason: str = "") -> bool:
                 state["proxy_profile_name"] = str(meta.get("proxy_profile_name") or "")
                 state["proxy_switch_count"] = int(meta.get("proxy_switch_count") or 0)
                 state["last_proxy_event"] = str(meta.get("last_proxy_event") or "")
-            if meta.get("cloudflare_captcha_needed"):
+            if state.get("cloudflare_captcha_needed"):
+                # Preserve existing Cloudflare incident timestamp/ID without regenerating it
+                if not float(state.get("cloudflare_captcha_ts") or 0.0) and meta.get("cloudflare_captcha_ts"):
+                    state["cloudflare_captcha_ts"] = float(meta.get("cloudflare_captcha_ts") or 0.0)
+                if not str(state.get("cloudflare_alert_id") or "").strip() and meta.get("cloudflare_alert_id"):
+                    state["cloudflare_alert_id"] = str(meta.get("cloudflare_alert_id") or "")
+            elif cloudflare_pause and meta.get("cloudflare_captcha_needed"):
                 state["cloudflare_captcha_needed"] = True
-                state["cloudflare_captcha_ts"] = float(meta.get("cloudflare_captcha_ts") or time.time())
+                state["cloudflare_captcha_ts"] = float(meta.get("cloudflare_captcha_ts") or 0.0)
+                state["cloudflare_alert_id"] = str(meta.get("cloudflare_alert_id") or "")
                 state["cloudflare_captcha_reason"] = str(meta.get("cloudflare_captcha_reason") or pause_msg)
+            else:
+                # Routine user-initiated pause must NEVER set cloudflare_captcha_needed = True
+                state["cloudflare_captcha_needed"] = False
+                state["cloudflare_captcha_ts"] = 0.0
+                state["cloudflare_alert_id"] = ""
+                state["cloudflare_captcha_reason"] = ""
         except Exception:
             pass
         _atomic_write_json_file(get_lane_state_file(target_lane), state)
@@ -508,6 +521,8 @@ def resume_active_job(lane: Optional[str] = None) -> bool:
             state["status"] = "RUNNING"
             state["pause_reason"] = ""
             state["cloudflare_captcha_needed"] = False
+            state["cloudflare_captcha_ts"] = 0.0
+            state["cloudflare_alert_id"] = ""
             state["cloudflare_captcha_reason"] = ""
             state["current_item"] = "Resuming..."
             state["updated_epoch"] = time.time()
@@ -624,6 +639,7 @@ def _default_idle_state(lane: str) -> dict:
         "last_proxy_event": "",
         "cloudflare_captcha_needed": False,
         "cloudflare_captcha_ts": 0.0,
+        "cloudflare_alert_id": "",
         "cloudflare_captcha_reason": "",
     }
 
@@ -757,8 +773,16 @@ def stop_active_job(lane: Optional[str] = None, wait_timeout: float = 4.5) -> bo
         exited_cooperatively = True
 
     _clear_lane_stop_file(target_lane)
+    try:
+        clear_cloudflare_action_required()
+    except Exception:
+        pass
     latest_st = get_active_job_state(lane=target_lane)
-    if latest_st.get("status") != "STOPPED" or int(latest_st.get("pid", 0) or 0) != 0:
+    if (
+        latest_st.get("status") != "STOPPED"
+        or int(latest_st.get("pid", 0) or 0) != 0
+        or bool(latest_st.get("cloudflare_captcha_needed", False))
+    ):
         write_job_state(
             "STOPPED",
             state.get("job_type", "none"),
@@ -1493,9 +1517,45 @@ def write_job_state(
     except Exception:
         scraper_meta = {}
 
-    cf_needed = bool(scraper_meta.get("cloudflare_captcha_needed", False)) if status in ("RUNNING", "PAUSED") else False
-    cf_ts = float(scraper_meta.get("cloudflare_captcha_ts") or 0.0) if cf_needed else 0.0
-    cf_reason = str(scraper_meta.get("cloudflare_captcha_reason") or "") if cf_needed else ""
+    prev_cf_needed = False
+    prev_cf_ts = 0.0
+    prev_cf_alert_id = ""
+    prev_cf_reason = ""
+    if status in ("RUNNING", "PAUSED"):
+        try:
+            sf_prev = get_lane_state_file(lane)
+            if sf_prev.exists():
+                prev_obj = json.loads(sf_prev.read_text(encoding="utf-8-sig"))
+                if prev_obj.get("status") in ("RUNNING", "PAUSED") and bool(prev_obj.get("cloudflare_captcha_needed", False)):
+                    prev_cf_needed = True
+                    prev_cf_ts = float(prev_obj.get("cloudflare_captcha_ts") or 0.0)
+                    prev_cf_alert_id = str(prev_obj.get("cloudflare_alert_id") or "")
+                    prev_cf_reason = str(prev_obj.get("cloudflare_captcha_reason") or "")
+        except Exception:
+            pass
+
+    if status in ("RUNNING", "PAUSED"):
+        meta_cf_needed = bool(scraper_meta.get("cloudflare_captcha_needed", False))
+        if status == "PAUSED" and prev_cf_needed:
+            cf_needed = True
+            cf_ts = prev_cf_ts or float(scraper_meta.get("cloudflare_captcha_ts") or 0.0)
+            cf_alert_id = prev_cf_alert_id or str(scraper_meta.get("cloudflare_alert_id") or "")
+            cf_reason = prev_cf_reason or str(scraper_meta.get("cloudflare_captcha_reason") or pause_reason or "")
+        elif meta_cf_needed:
+            cf_needed = True
+            cf_ts = (prev_cf_ts if prev_cf_needed and prev_cf_ts > 0.0 else float(scraper_meta.get("cloudflare_captcha_ts") or 0.0))
+            cf_alert_id = (prev_cf_alert_id if prev_cf_needed and prev_cf_alert_id else str(scraper_meta.get("cloudflare_alert_id") or ""))
+            cf_reason = str(scraper_meta.get("cloudflare_captcha_reason") or prev_cf_reason or "")
+        else:
+            cf_needed = False
+            cf_ts = 0.0
+            cf_alert_id = ""
+            cf_reason = ""
+    else:
+        cf_needed = False
+        cf_ts = 0.0
+        cf_alert_id = ""
+        cf_reason = ""
 
     state_payload = {
         "lane": lane,
@@ -1541,6 +1601,7 @@ def write_job_state(
         "last_proxy_event": str(scraper_meta.get("last_proxy_event") or ""),
         "cloudflare_captcha_needed": cf_needed,
         "cloudflare_captcha_ts": cf_ts,
+        "cloudflare_alert_id": cf_alert_id,
         "cloudflare_captcha_reason": cf_reason,
     }
     _atomic_write_json_file(get_lane_state_file(lane), state_payload)
@@ -1737,9 +1798,38 @@ def run_background_job_from_file(payload_path: Path):
                                 st_now["proxy_profile_name"] = str(hb_meta.get("proxy_profile_name") or "")
                                 st_now["proxy_switch_count"] = int(hb_meta.get("proxy_switch_count") or 0)
                                 st_now["last_proxy_event"] = str(hb_meta.get("last_proxy_event") or "")
-                            st_now["cloudflare_captcha_needed"] = bool(hb_meta.get("cloudflare_captcha_needed", False))
-                            st_now["cloudflare_captcha_ts"] = float(hb_meta.get("cloudflare_captcha_ts") or 0.0) if st_now["cloudflare_captcha_needed"] else 0.0
-                            st_now["cloudflare_captcha_reason"] = str(hb_meta.get("cloudflare_captcha_reason") or "") if st_now["cloudflare_captcha_needed"] else ""
+                            meta_cf_needed = bool(hb_meta.get("cloudflare_captcha_needed", False))
+                            if st_now.get("status") == "PAUSED":
+                                if st_now.get("cloudflare_captcha_needed"):
+                                    # Preserve existing incident timestamp/ID while paused
+                                    if not float(st_now.get("cloudflare_captcha_ts") or 0.0) and hb_meta.get("cloudflare_captcha_ts"):
+                                        st_now["cloudflare_captcha_ts"] = float(hb_meta.get("cloudflare_captcha_ts") or 0.0)
+                                    if not str(st_now.get("cloudflare_alert_id") or "").strip() and hb_meta.get("cloudflare_alert_id"):
+                                        st_now["cloudflare_alert_id"] = str(hb_meta.get("cloudflare_alert_id") or "")
+                                elif meta_cf_needed and "cloudflare" in str(st_now.get("pause_reason") or "").lower():
+                                    st_now["cloudflare_captcha_needed"] = True
+                                    st_now["cloudflare_captcha_ts"] = float(hb_meta.get("cloudflare_captcha_ts") or 0.0)
+                                    st_now["cloudflare_alert_id"] = str(hb_meta.get("cloudflare_alert_id") or "")
+                                    st_now["cloudflare_captcha_reason"] = str(hb_meta.get("cloudflare_captcha_reason") or "")
+                                else:
+                                    st_now["cloudflare_captcha_needed"] = False
+                                    st_now["cloudflare_captcha_ts"] = 0.0
+                                    st_now["cloudflare_alert_id"] = ""
+                                    st_now["cloudflare_captcha_reason"] = ""
+                            else:
+                                if meta_cf_needed:
+                                    was_cf = bool(st_now.get("cloudflare_captcha_needed", False))
+                                    st_now["cloudflare_captcha_needed"] = True
+                                    if not (was_cf and float(st_now.get("cloudflare_captcha_ts") or 0.0) > 0.0):
+                                        st_now["cloudflare_captcha_ts"] = float(hb_meta.get("cloudflare_captcha_ts") or 0.0)
+                                    if not (was_cf and str(st_now.get("cloudflare_alert_id") or "").strip()):
+                                        st_now["cloudflare_alert_id"] = str(hb_meta.get("cloudflare_alert_id") or "")
+                                    st_now["cloudflare_captcha_reason"] = str(hb_meta.get("cloudflare_captcha_reason") or "")
+                                else:
+                                    st_now["cloudflare_captcha_needed"] = False
+                                    st_now["cloudflare_captcha_ts"] = 0.0
+                                    st_now["cloudflare_alert_id"] = ""
+                                    st_now["cloudflare_captcha_reason"] = ""
                         except Exception:
                             pass
                         _atomic_write_json_file(sf_hb, st_now)
@@ -1855,12 +1945,13 @@ def run_background_job_from_file(payload_path: Path):
 
     def _pause_state_cb(paused: bool, reason: str = ""):
         if paused:
-            cp_reason = "cloudflare_paused" if "cloudflare" in str(reason or "").lower() else "paused"
+            is_cf_pause = "cloudflare" in str(reason or "").lower()
+            cp_reason = "cloudflare_paused" if is_cf_pause else "paused"
             try:
                 _persist_checkpoint(reason=cp_reason, current_item_override=reason or cp_tracker["current_item"])
             except Exception:
                 pass
-            pause_active_job(lane=target_lane, reason=reason)
+            pause_active_job(lane=target_lane, reason=reason, cloudflare_pause=is_cf_pause)
         else:
             resume_active_job(lane=target_lane)
 
