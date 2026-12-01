@@ -537,3 +537,304 @@ def test_lanes_cloudflare_alert_stable_while_paused_and_silent_on_user_pause_or_
     assert st_after_stop["cloudflare_captcha_ts"] == 0.0
     assert st_after_stop["cloudflare_alert_id"] == ""
     assert se.get_cloudflare_alert_state()["cloudflare_captcha_needed"] is False
+
+
+def test_inventory_set_name_normalization_and_maintenance_api(tmp_path, monkeypatch):
+    import Core.database as db
+    import launch_tabulas_hub as hub
+
+    inv_csv = tmp_path / "Inventory.csv"
+    rows = [
+        {
+            "SKU": "1000001",
+            "Status": "In Stock",
+            "Hold_Tag": "For Sale",
+            "Set": "2026 Topps  Baseball",
+            "Subset": "Base",
+            "Card Number": "1",
+            "Player": "Shohei Ohtani",
+            "Team": "Dodgers",
+            "Print Run": "",
+            "Raw_Price": "5.00",
+            "Rec_Sale_Price": "6.00",
+        },
+        {
+            "SKU": "1000002",
+            "Status": "In Stock",
+            "Hold_Tag": "For Sale",
+            "Set": "2026 Topps\u00a0\u00a0Baseball",
+            "Subset": "Base",
+            "Card Number": "2",
+            "Player": "Aaron Judge",
+            "Team": "Yankees",
+            "Print Run": "",
+            "Raw_Price": "4.00",
+            "Rec_Sale_Price": "5.00",
+        },
+        {
+            "SKU": "1000003",
+            "Status": "In Stock",
+            "Hold_Tag": "For Sale",
+            "Set": "2026 Topps Baseball",
+            "Subset": "Base",
+            "Card Number": "3",
+            "Player": "Bobby Witt Jr.",
+            "Team": "Royals",
+            "Print Run": "",
+            "Raw_Price": "3.00",
+            "Rec_Sale_Price": "4.00",
+        },
+    ]
+    with open(inv_csv, "w", newline="", encoding="utf-8-sig") as fh:
+        w = csv.DictWriter(fh, fieldnames=list(rows[0].keys()))
+        w.writeheader()
+        w.writerows(rows)
+
+    monkeypatch.setattr(hub, "INVENTORY_FILE", inv_csv)
+    monkeypatch.setattr(db, "INVENTORY_FILE", inv_csv)
+    monkeypatch.setattr(hub, "_log_ui_action_to_file", lambda *_a, **_kw: None)
+    with hub._MEM_CACHE_LOCK:
+        hub._INV_MEM_CACHE["mtime"] = -1.0
+
+    # 1. GET /api/inventory returns whitespace-normalized Set names
+    st_get, inv_rows = _invoke_get(hub, "/api/inventory")
+    assert st_get == 200
+    assert len(inv_rows) == 3
+    assert {r["Set"] for r in inv_rows} == {"2026 Topps Baseball"}
+
+    # 2. Dry-run maintenance endpoint reports 2 rows needing cleanup without modifying disk
+    st_dry, res_dry = _invoke_post(hub, "/api/maintenance/normalize-inventory-sets", {"dry_run": True})
+    assert st_dry == 200
+    assert res_dry["success"] is True
+    assert res_dry["dry_run"] is True
+    assert res_dry["applied"] is False
+    assert res_dry["rows_changed"] == 2
+    assert res_dry["unique_sets_before"] == 3
+    assert res_dry["unique_sets_after"] == 1
+    with open(inv_csv, "r", encoding="utf-8-sig") as fh:
+        disk_before = list(csv.DictReader(fh))
+    assert disk_before[0]["Set"] == "2026 Topps  Baseball"
+
+    # 3. Apply cleanup atomically updates CSV while preserving SKUs and other columns
+    st_app, res_app = _invoke_post(hub, "/api/maintenance/normalize-inventory-sets", {"dry_run": False})
+    assert st_app == 200
+    assert res_app["success"] is True
+    assert res_app["applied"] is True
+    assert res_app["rows_changed"] == 2
+    with open(inv_csv, "r", encoding="utf-8-sig") as fh:
+        disk_after = list(csv.DictReader(fh))
+    assert [r["SKU"] for r in disk_after] == ["1000001", "1000002", "1000003"]
+    assert [r["Set"] for r in disk_after] == ["2026 Topps Baseball"] * 3
+
+    # 4. POST /api/inventory normalizes incoming multi-space Set names on save
+    disk_after[0]["Set"] = "2026   Topps   Baseball"
+    st_save, res_save = _invoke_post(hub, "/api/inventory", disk_after)
+    assert st_save == 200
+    assert res_save["success"] is True
+    assert {r["Set"] for r in res_save["rows"]} == {"2026 Topps Baseball"}
+
+
+def test_tcdb_directory_sid_matching_and_duplicate_sid_blocking_api(tmp_path, monkeypatch):
+    import Core.scraper_engine as se
+    import launch_tabulas_hub as hub
+
+    dir_csv = tmp_path / "TCDB_Set_Directory.csv"
+    trk_json = tmp_path / "tracked_sets.json"
+    cart_json = tmp_path / "tcdb_set_cart.json"
+    rel_json = tmp_path / "set_release_dates.json"
+    set_chk_dir = tmp_path / "Set_Checklists"
+    ref_dir = tmp_path / "Reference_Library"
+    set_chk_dir.mkdir(parents=True, exist_ok=True)
+    ref_dir.mkdir(parents=True, exist_ok=True)
+
+    # Directory has "2025 Topps Allen & Ginter" with SID 563439 and a different URL slug
+    dir_rows = [
+        {
+            "Sport": "Baseball",
+            "Year": "2025",
+            "Set_Name": "2025 Topps Allen & Ginter",
+            "Manufacturer": "Topps",
+            "Category": "Major Releases",
+            "SID": "563439",
+            "TCDB_URL": "https://www.tcdb.com/ViewSet.cfm/sid/563439/2025-Topps-Allen-&-Ginter",
+            "Image_Pct": "95%",
+            "Release_Date": "2025-11-01",
+            "Release_Status": "",
+        },
+        {
+            "Sport": "Baseball",
+            "Year": "2026",
+            "Set_Name": "2026 Topps Heritage",
+            "Manufacturer": "Topps",
+            "Category": "Major Releases",
+            "SID": "600001",
+            "TCDB_URL": "https://www.tcdb.com/ViewSet.cfm/sid/600001/2026-Topps-Heritage",
+            "Image_Pct": "50%",
+            "Release_Date": "2026-03-01",
+            "Release_Status": "",
+        },
+    ]
+    with open(dir_csv, "w", newline="", encoding="utf-8-sig") as fh:
+        w = csv.DictWriter(fh, fieldnames=list(dir_rows[0].keys()))
+        w.writeheader()
+        w.writerows(dir_rows)
+
+    # Tracked sets has "2025 Topps Allen & Ginter Baseball" with SAME SID 563439 (different URL slug)
+    trk_data = {
+        "https://www.tcdb.com/ViewSet.cfm/sid/563439/2025-Topps-Allen-and-Ginter-Baseball": {
+            "folder_name": "2025_Topps_Allen_and_Ginter_Baseball",
+            "sport": "Baseball",
+            "year": "2025",
+            "manufacturer": "Topps",
+            "checklist_source": "Auto",
+            "last_scraped": "2026-10-15 12:00:00",
+            "last_upgraded": "",
+            "release_date": "2025-11-01",
+            "release_status": "",
+        }
+    }
+    trk_json.write_text(json.dumps(trk_data, indent=2), encoding="utf-8")
+    cart_json.write_text("[]", encoding="utf-8")
+    rel_json.write_text("{}", encoding="utf-8")
+
+    monkeypatch.setattr(hub, "MASTER_DIRECTORY_CSV_FILE", dir_csv)
+    monkeypatch.setattr(hub, "TRACKING_FILE", trk_json)
+    monkeypatch.setattr(hub, "SET_CART_JSON_FILE", cart_json)
+    monkeypatch.setattr(se, "MASTER_DIRECTORY_FILE", dir_csv)
+    monkeypatch.setattr(se, "TRACKING_FILE", trk_json)
+    monkeypatch.setattr(se, "SET_CART_FILE", cart_json)
+    monkeypatch.setattr(se, "SET_CHECKLISTS_DIR", set_chk_dir)
+    monkeypatch.setattr(se, "REFERENCE_TEMPLATES_DIR", ref_dir)
+    monkeypatch.setattr(hub, "_log_ui_action_to_file", lambda *_a, **_kw: None)
+    import Core.release_date_sync as rds
+    monkeypatch.setattr(rds, "load_release_dates_store", lambda *_a, **_kw: {})
+    with hub._MEM_CACHE_LOCK:
+        hub._DIR_MEM_CACHE["mtime"] = -1.0
+
+    # 1. GET /api/directory matches Allen & Ginter (SID 563439) as Downloaded/Tracked via SID, NOT Available
+    st_dir, enriched_dir = _invoke_get(hub, "/api/directory")
+    assert st_dir == 200
+    ag_row = next(r for r in enriched_dir if r["SID"] == "563439")
+    her_row = next(r for r in enriched_dir if r["SID"] == "600001")
+    assert ag_row["Is_Tracked"] is True
+    assert ag_row["Is_Downloaded"] is True
+    assert ag_row["Status"] == "Downloaded"
+    assert ag_row["Matched_By"] == "sid"
+    assert her_row["Is_Tracked"] is False
+    assert her_row["Status"] == "Available"
+
+    # 2. GET /api/config/tracked-sets includes canonical SID
+    st_trk, trk_list = _invoke_get(hub, "/api/config/tracked-sets")
+    assert st_trk == 200
+    assert len(trk_list) == 1
+    assert trk_list[0]["SID"] == "563439"
+
+    # 3. POST /api/config/set-cart blocks staging duplicate SID 563439 while accepting new SID 600001
+    st_cart, cart_res = _invoke_post(
+        hub,
+        "/api/config/set-cart",
+        [
+            {
+                "SID": "563439",
+                "Set_Name": "2025 Topps Allen & Ginter",
+                "Folder_Name": "2025_Topps_Allen_Ginter",
+                "Sport": "Baseball",
+                "Year": "2025",
+                "TCDB_URL": "https://www.tcdb.com/ViewSet.cfm/sid/563439/2025-Topps-Allen-&-Ginter",
+            },
+            {
+                "SID": "600001",
+                "Set_Name": "2026 Topps Heritage",
+                "Folder_Name": "2026_Topps_Heritage",
+                "Sport": "Baseball",
+                "Year": "2026",
+                "TCDB_URL": "https://www.tcdb.com/ViewSet.cfm/sid/600001/2026-Topps-Heritage",
+            },
+        ],
+    )
+    assert st_cart == 200
+    assert cart_res["success"] is True
+    assert cart_res["skippedDuplicates"] == 1
+    assert len(cart_res["cart"]) == 1
+    assert cart_res["cart"][0]["SID"] == "600001"
+
+    # 4. POST /api/config/set-cart commit skips duplicate SID 563439 and adds only 600001
+    st_commit, commit_res = _invoke_post(
+        hub,
+        "/api/config/set-cart",
+        {
+            "action": "commit",
+            "cart": [
+                {
+                    "SID": "563439",
+                    "Folder_Name": "2025_Topps_Allen_Ginter",
+                    "Sport": "Baseball",
+                    "Year": "2025",
+                    "TCDB_URL": "https://www.tcdb.com/ViewSet.cfm/sid/563439/2025-Topps-Allen-&-Ginter",
+                },
+                {
+                    "SID": "600001",
+                    "Folder_Name": "2026_Topps_Heritage",
+                    "Sport": "Baseball",
+                    "Year": "2026",
+                    "TCDB_URL": "https://www.tcdb.com/ViewSet.cfm/sid/600001/2026-Topps-Heritage",
+                },
+            ],
+        },
+    )
+    assert st_commit == 200
+    assert commit_res["success"] is True
+    assert commit_res["committedCount"] == 1
+    assert commit_res["skippedDuplicates"] == 1
+    assert len(commit_res["trackedSets"]) == 2
+
+    # 5. POST /api/config/tracked-sets deduplicates duplicate SIDs and tolerates non-dict items (P0-2 guard)
+    st_save_trk, save_trk_res = _invoke_post(
+        hub,
+        "/api/config/tracked-sets",
+        [
+            "invalid-non-dict-entry",
+            {
+                "Folder_Name": "2025_Topps_Allen_Ginter_Old",
+                "Sport": "Baseball",
+                "Year": "2025",
+                "Last_Scraped": "2026-01-01 00:00:00",
+                "TCDB_URL": "https://www.tcdb.com/ViewSet.cfm/sid/563439/old-slug",
+            },
+            {
+                "Folder_Name": "2025_Topps_Allen_and_Ginter_Baseball",
+                "Sport": "Baseball",
+                "Year": "2025",
+                "Last_Scraped": "2026-10-15 12:00:00",
+                "TCDB_URL": "https://www.tcdb.com/ViewSet.cfm/sid/563439/2025-Topps-Allen-and-Ginter-Baseball",
+            },
+        ],
+    )
+    assert st_save_trk == 200
+    assert save_trk_res["success"] is True
+    assert save_trk_res["removedDuplicates"] == 1
+    assert len(save_trk_res["trackedSets"]) == 1
+    assert save_trk_res["trackedSets"][0]["Last_Scraped"] == "2026-10-15 12:00:00"
+
+
+def test_devtools_ast_audit_and_global_error_guard_regressions(monkeypatch):
+    import launch_tabulas_hub as hub
+
+    # 1. P0-1 regression: ast_audit must NOT raise UnboundLocalError for APP_DIR
+    st_ast, res_ast = _invoke_post(hub, "/api/devtools/action", {"action": "ast_audit"})
+    assert st_ast == 200
+    assert res_ast["success"] is True
+    results = res_ast.get("results") or []
+    assert len(results) >= 20
+    assert all(r.get("ok") is True for r in results), f"Failed AST audit entries: {[r for r in results if not r.get('ok')]}"
+    checked_files = {r["file"] for r in results}
+    assert "Core/tcdb_directory.py" in checked_files
+    assert "Core/batch_processor.py" in checked_files
+
+    # 2. P0-2 regression: unexpected exception inside do_GET returns HTTP 500 JSON cleanly instead of crashing
+    monkeypatch.setattr(hub, "_get_cached_inventory_records", mock.MagicMock(side_effect=RuntimeError("boom-test")))
+    st_err, res_err = _invoke_get(hub, "/api/inventory")
+    assert st_err == 500
+    assert res_err["success"] is False
+    assert "boom-test" in res_err["error"]
+

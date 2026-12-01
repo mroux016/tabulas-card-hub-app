@@ -41,6 +41,7 @@ from Core.config import (
 from Core.database import (
     get_existing_copy_count,
     get_next_sku_int,
+    normalize_set_name,
 )
 from Core.market_engine import (
     compute_tier_aware_roi_and_recommendation,
@@ -894,7 +895,7 @@ def process_scan_batch(
     out_dir = BATCHES_DIR / sanitize_filename_part(batch_name)
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    clean_locked_set = str(locked_set or "").strip()
+    clean_locked_set = normalize_set_name(locked_set)
     if clean_locked_set and ("MIXED" in clean_locked_set.upper() or "AUTO-DETECT" in clean_locked_set.upper()):
         clean_locked_set = ""
 
@@ -902,11 +903,16 @@ def process_scan_batch(
     if clean_locked_subset and ("AUTO-DETECT" in clean_locked_subset.upper() or "MIXED" in clean_locked_subset.upper()):
         clean_locked_subset = ""
 
-    active_root_df = (
-        root_df[root_df["Set"] == clean_locked_set]
-        if (clean_locked_set and not root_df.empty and not root_df[root_df["Set"] == clean_locked_set].empty)
-        else root_df
-    )
+    if clean_locked_set and not root_df.empty and "Set" in root_df.columns:
+        root_set_norm = root_df["Set"].map(normalize_set_name)
+        matched_locked = root_df[root_set_norm == clean_locked_set]
+        if not matched_locked.empty:
+            active_root_df = matched_locked.copy()
+            active_root_df["Set"] = clean_locked_set
+        else:
+            active_root_df = root_df
+    else:
+        active_root_df = root_df
 
     next_sku_i = get_next_sku_int()
     copy_tracker: dict[str, int] = defaultdict(int)
@@ -985,8 +991,13 @@ def process_scan_batch(
         try:
             existing_df = pd.read_csv(existing_man_path, dtype=str, keep_default_na=False)
             if not existing_df.empty:
+                if "Set" in existing_df.columns:
+                    existing_df["Set"] = existing_df["Set"].map(normalize_set_name)
                 existing_recs = [
-                    {col: str(r.get(col, "")) for col in BATCH_MANIFEST_COLUMNS}
+                    {
+                        col: (normalize_set_name(r.get(col, "")) if col == "Set" else str(r.get(col, "")))
+                        for col in BATCH_MANIFEST_COLUMNS
+                    }
                     for _, r in existing_df.iterrows()
                     if str(r.get("SKU", "")).strip()
                 ]
@@ -1114,7 +1125,11 @@ def process_scan_batch(
                     disk_r = disk_by_sku.get(sku_k)
                     if prev_w is not None and disk_r is not None:
                         changed_externally = any(
-                            str(disk_r.get(fld, "")).strip() != str(prev_w.get(fld, "")).strip()
+                            (
+                                normalize_set_name(disk_r.get(fld, "")) != normalize_set_name(prev_w.get(fld, ""))
+                                if fld == "Set"
+                                else str(disk_r.get(fld, "")).strip() != str(prev_w.get(fld, "")).strip()
+                            )
                             for fld in (
                                 "Set",
                                 "Subset_Parallel",
@@ -1128,12 +1143,21 @@ def process_scan_batch(
                             )
                         )
                         if changed_externally:
-                            records[r_i] = {col: str(disk_r.get(col, "")) for col in BATCH_MANIFEST_COLUMNS}
+                            records[r_i] = {
+                                col: (normalize_set_name(disk_r.get(col, "")) if col == "Set" else str(disk_r.get(col, "")))
+                                for col in BATCH_MANIFEST_COLUMNS
+                            }
             except Exception:
                 pass
 
+        for r_obj in records:
+            if "Set" in r_obj:
+                r_obj["Set"] = normalize_set_name(r_obj.get("Set", ""))
+
         try:
             live_df = pd.DataFrame(records, columns=BATCH_MANIFEST_COLUMNS)
+            if "Set" in live_df.columns and not live_df.empty:
+                live_df["Set"] = live_df["Set"].map(normalize_set_name)
             atomic_write_csv_df(man_path, live_df, encoding="utf-8-sig")
             for r_obj in records:
                 sku_k = str(r_obj.get("SKU", "")).strip()
@@ -1147,7 +1171,10 @@ def process_scan_batch(
                 atomic_write_json(ingest_report_path, _build_ingest_report())
         except Exception:
             if force_final:
-                pd.DataFrame(records, columns=BATCH_MANIFEST_COLUMNS).to_csv(
+                fallback_df = pd.DataFrame(records, columns=BATCH_MANIFEST_COLUMNS)
+                if "Set" in fallback_df.columns and not fallback_df.empty:
+                    fallback_df["Set"] = fallback_df["Set"].map(normalize_set_name)
+                fallback_df.to_csv(
                     man_path, index=False, encoding="utf-8-sig"
                 )
 
@@ -1273,7 +1300,7 @@ def process_scan_batch(
                 last_back_angle = back_rot_pil
 
                 pre_row, _, _ = vg.match_card_identity(ocr_bundle, active_root_df)
-                pre_set = clean_locked_set or (str(pre_row["Set"]).strip() if pre_row is not None else "")
+                pre_set = clean_locked_set or (normalize_set_name(pre_row["Set"]) if pre_row is not None else "")
                 pre_cnum = str(pre_row["Card Number"]).strip().lstrip("#") if pre_row is not None else ""
                 pre_sub = clean_locked_subset or (str(pre_row["Subset"]).strip() if pre_row is not None else "Base")
 
@@ -1342,13 +1369,16 @@ def process_scan_batch(
                 back_id_crop_img=back_id_crop_img,
             )
 
+            raw_id_set = str(id_res.get("Set") or "")
+            norm_id_set = normalize_set_name(raw_id_set)
+
             # 5. Post-ID Front Orientation Guard (preserving exact CW batch_geometry invariance!)
             if id_res["Card_Number"] != pre_cnum and id_res["Card_Number"] != "0":
                 old_fw, old_fh = front_img.size
                 front_img_2, front_rot_2, front_rsn_2 = vg.orient_front_card_image(
                     front_img=front_img,
                     back_rotation_angle=0,
-                    set_name=id_res["Set"],
+                    set_name=norm_id_set,
                     subset_name=id_res["Subset"],
                     card_number=id_res["Card_Number"],
                     template_catalog=template_catalog,
@@ -1381,7 +1411,7 @@ def process_scan_batch(
                             f"↻{cw_delta}° CW ({front_rsn_2})"
                         )
 
-            set_name = id_res["Set"]
+            set_name = norm_id_set
             cnum_str = id_res["Card_Number"]
             player_name = id_res["Player"]
             team_name = id_res["Team"]
@@ -1399,6 +1429,8 @@ def process_scan_batch(
             checklist_pr_val = (
                 print_run_map.get((set_name, chosen_sub, norm(cnum_str)))
                 or print_run_map.get((set_name, chosen_sub, cnum_str))
+                or print_run_map.get((raw_id_set, chosen_sub, norm(cnum_str)))
+                or print_run_map.get((raw_id_set, chosen_sub, cnum_str))
                 or ""
             )
             pr_val = "" if (canonical_subset_key(chosen_sub, set_name) == "BASE" or not checklist_pr_val) else checklist_pr_val
@@ -1571,4 +1603,6 @@ def process_scan_batch(
 
     _flush_batch_state_preserving_user_edits(force_final=True)
     manifest_df = pd.DataFrame(records, columns=BATCH_MANIFEST_COLUMNS)
+    if "Set" in manifest_df.columns and not manifest_df.empty:
+        manifest_df["Set"] = manifest_df["Set"].map(normalize_set_name)
     return out_dir, manifest_df

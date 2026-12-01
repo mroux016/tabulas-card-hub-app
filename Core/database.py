@@ -247,8 +247,25 @@ def _safe_archive_directory(src_dir: Path, dst_dir: Path) -> Path:
 
 
 # ==============================================================================
-# 1. NATURAL ALPHANUMERIC CARD NUMBER SORTING
+# 1. SET NAME NORMALIZATION & NATURAL ALPHANUMERIC CARD NUMBER SORTING
 # ==============================================================================
+def normalize_set_name(name: Optional[str]) -> str:
+    """
+    Canonicalizes a card Set name so whitespace variants never create duplicate sets:
+      - Converts None / NaN / pd.NA to "".
+      - Replaces NBSP (\u00a0) and other Unicode whitespace / tabs / newlines.
+      - Strips leading/trailing whitespace and collapses internal runs to a single space.
+    """
+    if name is None:
+        return ""
+    try:
+        if pd.isna(name):
+            return ""
+    except (TypeError, ValueError):
+        pass
+    return " ".join(str(name).replace("\u00a0", " ").split())
+
+
 def natural_card_sort_key(val) -> str:
     """Converts a card number like 'BCP-15' or '103' into a zero-padded natural sort string."""
     s = str(val or "").strip().lstrip("#").upper()
@@ -267,7 +284,7 @@ def sort_cards_df(df: pd.DataFrame) -> pd.DataFrame:
     cnum_col = "Card Number" if "Card Number" in out.columns else ("Card_Number" if "Card_Number" in out.columns else None)
     sub_col = "Subset" if "Subset" in out.columns else ("Subset_Parallel" if "Subset_Parallel" in out.columns else None)
 
-    out["_sort_set"] = out["Set"].astype(str) if "Set" in out.columns else ""
+    out["_sort_set"] = out["Set"].map(normalize_set_name) if "Set" in out.columns else ""
     out["_sort_cnum"] = out[cnum_col].map(natural_card_sort_key) if cnum_col else ""
     out["_sort_sub"] = out[sub_col].astype(str) if sub_col else ""
     out["_sort_copy"] = pd.to_numeric(out.get("Copy_Number", 1), errors="coerce").fillna(1).astype(int)
@@ -336,6 +353,7 @@ def load_master_checklist(
             df[col] = ""
         df[col] = df[col].map(strip_accents).str.strip()
 
+    df["Set"] = df["Set"].map(normalize_set_name)
     df["Subset"] = df["Subset"].replace("", "Base")
     df["Print Run"] = df["Print Run"].map(format_print_run)
     df["norm_cnum"] = df["Card Number"].map(norm)
@@ -464,10 +482,13 @@ def lookup_card_details(
         "attributes": "",
         "available_subsets": ["Base"],
     }
-    if master_df is None or master_df.empty or not set_name or not clean_cnum:
+    clean_set = normalize_set_name(set_name)
+    if master_df is None or master_df.empty or not clean_set or not clean_cnum:
         return default_out
 
-    set_slice = master_df[master_df["Set"] == set_name]
+    set_slice = master_df[master_df["Set"] == clean_set]
+    if set_slice.empty and "Set" in master_df.columns:
+        set_slice = master_df[master_df["Set"].map(normalize_set_name) == clean_set]
     if set_slice.empty:
         return default_out
 
@@ -567,6 +588,7 @@ def load_inventory_df() -> pd.DataFrame:
             else:
                 df[col] = ""
 
+    df["Set"] = df["Set"].map(normalize_set_name)
     df["Hold_Tag"] = df["Hold_Tag"].replace("", "For Sale")
     df["Min_Sale_Price"] = [
         msp if str(msp).strip() else str(raw or "").strip()
@@ -598,6 +620,7 @@ def save_inventory_df(df: pd.DataFrame) -> pd.DataFrame:
                 out[col] = out.get("Raw_Price", "")
             else:
                 out[col] = ""
+    out["Set"] = out["Set"].map(normalize_set_name)
     out["Hold_Tag"] = out["Hold_Tag"].replace("", "For Sale")
     out["Card Number"] = out["Card Number"].astype(str).str.strip().str.lstrip("#")
     out["Print Run"] = out["Print Run"].map(format_print_run)
@@ -677,9 +700,9 @@ def merge_inventory_updates_by_sku(
                 continue
             b_rec = base_lookup.get(u_sku)
             for col in allowed_cols:
-                new_val = u_row.get(col)
+                new_val = normalize_set_name(u_row.get(col)) if col == "Set" else u_row.get(col)
                 if b_rec is not None:
-                    old_val = b_rec.get(col, "")
+                    old_val = normalize_set_name(b_rec.get(col, "")) if col == "Set" else b_rec.get(col, "")
                     if str(new_val) == str(old_val):
                         continue
                 if col not in fresh_df.columns:
@@ -688,6 +711,133 @@ def merge_inventory_updates_by_sku(
         return fresh_df
 
     return update_inventory_df_atomic(_apply_merge, timeout=timeout)
+
+
+def normalize_inventory_set_names(
+    inventory_path: Optional[Path | str] = None,
+    dry_run: bool = False,
+) -> dict:
+    """
+    Safe, atomic maintenance helper that canonicalizes the `Set` column of an inventory CSV
+    using `normalize_set_name(...)` while leaving all SKUs, column ordering, and other columns
+    completely untouched.
+
+    - Defaults to `INVENTORY_FILE` when `inventory_path` is None.
+    - When `dry_run=True`, performs strictly read-only inspection (zero disk mutations or lockfiles).
+    - When `dry_run=False` and changes exist, acquires the inventory interprocess lock and writes
+      atomically via same-directory temp file + `os.replace` (`atomic_write_bytes`).
+    """
+    target_path = Path(inventory_path) if inventory_path is not None else INVENTORY_FILE
+
+    def _scan_and_build(df: pd.DataFrame) -> tuple[pd.DataFrame, dict]:
+        rows_scanned = int(len(df))
+        if df.empty or "Set" not in df.columns:
+            return df, {
+                "success": True,
+                "path": str(target_path),
+                "dry_run": bool(dry_run),
+                "applied": False,
+                "rows_scanned": rows_scanned,
+                "rows_changed": 0,
+                "unique_sets_before": 0,
+                "unique_sets_after": 0,
+                "duplicate_set_variants_collapsed": 0,
+                "changes": [],
+                "changed_examples": [],
+            }
+
+        raw_sets = df["Set"].tolist()
+        norm_sets = [normalize_set_name(val) for val in raw_sets]
+        skus = df["SKU"].tolist() if "SKU" in df.columns else [""] * rows_scanned
+
+        variant_counts: dict[tuple[str, str], int] = defaultdict(int)
+        variant_sample_skus: dict[tuple[str, str], list[str]] = defaultdict(list)
+        changed_examples: list[dict] = []
+        rows_changed = 0
+
+        for idx_pos, (raw_val, norm_val, sku_val) in enumerate(zip(raw_sets, norm_sets, skus)):
+            raw_str = "" if raw_val is None else str(raw_val)
+            if raw_str != norm_val:
+                rows_changed += 1
+                pair = (raw_str, norm_val)
+                variant_counts[pair] += 1
+                sku_str = str(sku_val or "").strip()
+                if sku_str and len(variant_sample_skus[pair]) < 5:
+                    variant_sample_skus[pair].append(sku_str)
+                if len(changed_examples) < 50:
+                    changed_examples.append({
+                        "sku": sku_str,
+                        "row_index": idx_pos,
+                        "before": raw_str,
+                        "after": norm_val,
+                    })
+
+        unique_before = len({str(s) for s in raw_sets if str(s or "") != ""})
+        unique_after = len({s for s in norm_sets if s != ""})
+
+        changes = [
+            {
+                "from": raw_k,
+                "to": norm_k,
+                "count": cnt,
+                "sample_skus": variant_sample_skus[(raw_k, norm_k)],
+            }
+            for (raw_k, norm_k), cnt in sorted(
+                variant_counts.items(),
+                key=lambda item: (-item[1], item[0][0], item[0][1]),
+            )
+        ]
+
+        out_df = df.copy()
+        if rows_changed > 0:
+            out_df["Set"] = norm_sets
+
+        report = {
+            "success": True,
+            "path": str(target_path),
+            "dry_run": bool(dry_run),
+            "applied": False,
+            "rows_scanned": rows_scanned,
+            "rows_changed": rows_changed,
+            "unique_sets_before": unique_before,
+            "unique_sets_after": unique_after,
+            "duplicate_set_variants_collapsed": max(0, unique_before - unique_after),
+            "changes": changes,
+            "changed_examples": changed_examples,
+        }
+        return out_df, report
+
+    if not target_path.exists():
+        return {
+            "success": True,
+            "path": str(target_path),
+            "dry_run": bool(dry_run),
+            "applied": False,
+            "rows_scanned": 0,
+            "rows_changed": 0,
+            "unique_sets_before": 0,
+            "unique_sets_after": 0,
+            "duplicate_set_variants_collapsed": 0,
+            "changes": [],
+            "changed_examples": [],
+        }
+
+    if dry_run:
+        raw_df = pd.read_csv(target_path, dtype=str, keep_default_na=False)
+        _, report = _scan_and_build(raw_df)
+        return report
+
+    inv_lock = target_path.with_name(f"{target_path.name}.lock")
+    with interprocess_file_lock(inv_lock, timeout=30.0):
+        raw_df = pd.read_csv(target_path, dtype=str, keep_default_na=False)
+        updated_df, report = _scan_and_build(raw_df)
+        if report["rows_changed"] > 0:
+            atomic_write_bytes(
+                target_path,
+                lambda tmp_p: updated_df.to_csv(tmp_p, index=False, encoding="utf-8-sig"),
+            )
+            report["applied"] = True
+        return report
 
 
 _CARD_IMAGE_EXTENSIONS = (".jpg", ".jpeg", ".png")
@@ -876,6 +1026,7 @@ def resolve_template_reference_paths(
         "match_kind": "none",
         "cid_tag": "",
     }
+    set_name = normalize_set_name(set_name)
     if not set_name or not REFERENCE_TEMPLATES_DIR.exists():
         return empty_res
 
@@ -989,7 +1140,7 @@ def sync_inventory_copy_numbers_and_files(
 
     for idx, row in out.iterrows():
         sku_str = str(row.get("SKU", "")).strip()
-        set_name = str(row.get("Set", "")).strip() or "Unknown_Set"
+        set_name = normalize_set_name(row.get("Set", "")) or "Unknown_Set"
         sub_name = str(row.get("Subset", "Base")).strip() or "Base"
         cnum_str = str(row.get("Card Number", "0")).strip().lstrip("#") or "0"
         player_name = str(row.get("Player", "Unknown Player")).strip() or "Unknown Player"
@@ -1014,7 +1165,7 @@ def sync_inventory_copy_numbers_and_files(
             copy_changed_count += 1
 
         prev_row = prev_by_sku.get(sku_str, {})
-        old_set = str(prev_row.get("Set", set_name)).strip()
+        old_set = normalize_set_name(prev_row.get("Set", set_name))
         old_sub = str(prev_row.get("Subset", sub_name)).strip() or "Base"
         old_cnum = str(prev_row.get("Card Number", cnum_str)).strip().lstrip("#") or "0"
         old_f = str(prev_row.get("Front_File") or row.get("Front_File") or "").strip()
@@ -1096,7 +1247,7 @@ def delete_inventory_skus(
     deleted_imgs = 0
     for _, r in to_remove_df.iterrows():
         if delete_card_images:
-            s_dir = REVIEWED_CARDS_DIR / sanitize_filename_part(str(r.get("Set", "")))
+            s_dir = REVIEWED_CARDS_DIR / sanitize_filename_part(normalize_set_name(r.get("Set", "")))
             for col in ("Front_File", "Back_File", "Corners_File"):
                 fn = str(r.get(col, "")).strip()
                 if fn and (s_dir / fn).exists():
@@ -1118,6 +1269,7 @@ def delete_inventory_skus(
 def get_existing_copy_count(set_name: str, subset_name: str, card_number: str, player_name: str) -> int:
     """Counts how many physical copies of (Set, Subset, Card Number, Player) already exist in Inventory or _Cards."""
     ensure_directories()
+    set_name = normalize_set_name(set_name)
     cnum_clean = str(card_number or "").strip().lstrip("#")
     target_set_norm = norm(set_name)
     target_sub_canon = canonical_subset_key(subset_name, set_name)
@@ -1323,6 +1475,8 @@ def apply_manifest_overrides_and_rename(
     batch_dir = Path(batch_dir)
     manifest_path = batch_dir / "Batch_Inventory_Manifest.csv"
     df = df_override.copy() if df_override is not None else pd.read_csv(manifest_path, dtype=str, keep_default_na=False)
+    if "Set" in df.columns and not df.empty:
+        df["Set"] = df["Set"].map(normalize_set_name)
 
     log_action_detail(
         f"Validating overrides & filenames in batch '{batch_dir.name}' ({len(target_skus) if target_skus else len(df)} target card(s))...",
@@ -1338,8 +1492,8 @@ def apply_manifest_overrides_and_rename(
         master_df = pd.read_csv(CHECKLIST_PATH, dtype=str, keep_default_na=False) if CHECKLIST_PATH.exists() else pd.DataFrame()
     set_slices_cache: dict[str, pd.DataFrame] = {}
     if not master_df.empty and "Set" in master_df.columns:
-        for s_k, grp in master_df.groupby("Set", sort=False):
-            set_slices_cache[str(s_k).strip()] = grp
+        for s_k, grp in master_df.groupby(master_df["Set"].map(normalize_set_name), sort=False):
+            set_slices_cache[str(s_k)] = grp
 
     override_cols = [c for c in df.columns if "override" in c.lower()]
     if not override_cols:
@@ -1356,7 +1510,8 @@ def apply_manifest_overrides_and_rename(
 
     for row_idx, row in df.iterrows():
         sku_str = str(row.get("SKU", "")).strip()
-        set_name = str(row.get("Set", "")).strip()
+        set_name = normalize_set_name(row.get("Set", ""))
+        df.at[row_idx, "Set"] = set_name
         cnum_raw = str(row.get("Card_Number", row.get("Card Number", ""))).strip().lstrip("#")
         player_name = str(row.get("Player", "")).strip()
         current_sub = str(row.get("Subset_Parallel", row.get("Subset", "Base"))).strip() or "Base"
@@ -1497,7 +1652,9 @@ def commit_batch_to_inventory(
     if move_images_and_archive:
         for row_idx, row in df.iterrows():
             sku_str = str(row["SKU"]).strip()
-            set_folder_name = sanitize_filename_part(row["Set"])
+            set_name_norm = normalize_set_name(row.get("Set", ""))
+            df.at[row_idx, "Set"] = set_name_norm
+            set_folder_name = sanitize_filename_part(set_name_norm)
             target_set_dir = REVIEWED_CARDS_DIR / set_folder_name
             target_set_dir.mkdir(parents=True, exist_ok=True)
 
@@ -1506,7 +1663,7 @@ def commit_batch_to_inventory(
             f_ext = _extract_card_image_ext(old_f_name)
             b_ext = _extract_card_image_ext(old_b_name or old_f_name)
             f_name, b_name, c_name = build_card_image_filenames(
-                row["Set"],
+                set_name_norm,
                 row["Subset_Parallel"],
                 str(row["Card_Number"]).lstrip("#"),
                 row["Player"],
@@ -1515,7 +1672,7 @@ def commit_batch_to_inventory(
             )
             if b_ext != f_ext:
                 _, b_name, _ = build_card_image_filenames(
-                    row["Set"],
+                    set_name_norm,
                     row["Subset_Parallel"],
                     str(row["Card_Number"]).lstrip("#"),
                     row["Player"],
@@ -1547,7 +1704,7 @@ def commit_batch_to_inventory(
             "SKU": sku_str,
             "Status": str(row.get("Status", "In Stock")).strip() or "In Stock",
             "Hold_Tag": str(row.get("Hold_Tag", "For Sale")).strip() or "For Sale",
-            "Set": str(row.get("Set", "")).strip(),
+            "Set": normalize_set_name(row.get("Set", "")),
             "Subset": str(row.get("Subset_Parallel", row.get("Subset", "Base"))).strip(),
             "Card Number": str(row.get("Card_Number", row.get("Card Number", ""))).strip().lstrip("#"),
             "Player": str(row.get("Player", "")).strip(),
@@ -1713,6 +1870,8 @@ def remove_cards_from_batch(
         return {"success": True, "removedCount": 0, "removedSkus": [], "deletedFiles": 0, "cards": []}
 
     df["SKU"] = df["SKU"].astype(str).str.strip()
+    if "Set" in df.columns and not df.empty:
+        df["Set"] = df["Set"].map(normalize_set_name)
     del_mask = df["SKU"].isin(sku_set)
     removed_df = df[del_mask].copy()
     kept_df = df[~del_mask].copy()
@@ -1853,7 +2012,7 @@ def _record_committed_cards_to_prototype_bank(
         recorded_count = 0
         for item in committed_items:
             try:
-                set_name = str(item.get("set_name") or "").strip()
+                set_name = normalize_set_name(item.get("set_name"))
                 subset_name = str(item.get("subset_name") or "").strip()
                 if not set_name or set_name.lower() == "unknown set" or not subset_name:
                     continue
@@ -1989,7 +2148,7 @@ def commit_batch_to_inventory_v2(
             sku_s = f"{max_sku_num:07d}"
         existing_skus.add(sku_s)
 
-        set_n = str(r.get("Set") or "").strip() or "Unknown Set"
+        set_n = normalize_set_name(r.get("Set")) or "Unknown Set"
         sub_n = str(r.get("Subset_Parallel") or r.get("Subset") or "Base").strip() or "Base"
         cnum_n = str(r.get("Card_Number") or r.get("Card Number") or "0").strip().lstrip("#")
         plr_n = str(r.get("Player") or "Unknown Player").strip()
@@ -2142,7 +2301,7 @@ def commit_batch_to_inventory_v2(
                 s_key = str(s_row.get("SKU") or "").strip()
                 if s_key:
                     synced_by_sku[s_key] = {
-                        "set_name": str(s_row.get("Set") or "").strip(),
+                        "set_name": normalize_set_name(s_row.get("Set")),
                         "subset_name": str(s_row.get("Subset") or "").strip(),
                         "front_file": str(s_row.get("Front_File") or "").strip(),
                     }

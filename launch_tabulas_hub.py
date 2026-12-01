@@ -612,34 +612,48 @@ def _get_cached_inventory_records() -> list[dict]:
     """mtime-validated in-memory cache for Inventory.csv (auto-reloads whenever disk file changes)."""
     if not INVENTORY_FILE.exists():
         return []
+    from Core.database import normalize_set_name
+
+    def _norm_rows(rows: list[dict]) -> list[dict]:
+        for r in rows:
+            if "Set" in r:
+                r["Set"] = normalize_set_name(r.get("Set"))
+        return rows
+
     try:
         with _MEM_CACHE_LOCK:
             mt = INVENTORY_FILE.stat().st_mtime
             if _INV_MEM_CACHE["mtime"] != mt:
-                _INV_MEM_CACHE["rows"] = _read_csv_records(INVENTORY_FILE, max_rows=50000)
+                _INV_MEM_CACHE["rows"] = _norm_rows(_read_csv_records(INVENTORY_FILE, max_rows=50000))
                 _INV_MEM_CACHE["mtime"] = mt
             return list(_INV_MEM_CACHE["rows"])
     except Exception:
-        return _read_csv_records(INVENTORY_FILE, max_rows=50000)
+        return _norm_rows(_read_csv_records(INVENTORY_FILE, max_rows=50000))
 
 
 def _get_cached_directory_records() -> list[dict]:
-    """mtime-validated in-memory cache for TCDB_Set_Directory.csv."""
+    """mtime-validated in-memory cache for TCDB_Set_Directory.csv enriched with live SID-first Tracked/Cart status."""
     try:
         from Core.config import normalize_brand_name
         from Core.release_date_sync import load_release_dates_store, lookup_cached_release_date
         from Core.scraper_engine import (
             format_release_date_display,
             is_pre_release_set,
+            load_set_cart,
             load_tcdb_master_directory,
+            load_tracked_sets_meta,
             normalize_release_date,
         )
+        from Core.tcdb_directory import canonical_tcdb_sid, enrich_directory_rows_with_status
 
         def _enrich_dir_rows(raw_rows: list[dict]) -> list[dict]:
             rel_store = load_release_dates_store()
             enriched = []
             for row in raw_rows:
                 r = dict(row)
+                canon_sid = canonical_tcdb_sid(sid=r.get("SID"), url=r.get("TCDB_URL"))
+                if canon_sid:
+                    r["SID"] = canon_sid
                 rel_iso = normalize_release_date(str(r.get("Release_Date") or ""))
                 rel_unrel = str(r.get("Release_Status") or "").strip().lower() == "pre-release"
                 if not rel_iso:
@@ -667,7 +681,19 @@ def _get_cached_directory_records() -> list[dict]:
                     category=str(r.get("Category") or ""),
                 )
                 enriched.append(r)
-            return enriched
+            try:
+                tracked_meta = load_tracked_sets_meta(prioritize=False)
+            except Exception:
+                tracked_meta = {}
+            try:
+                cart_rows = load_set_cart()
+            except Exception:
+                cart_rows = []
+            return enrich_directory_rows_with_status(
+                enriched,
+                tracked_rows=tracked_meta,
+                cart_rows=cart_rows,
+            )
 
         with _MEM_CACHE_LOCK:
             if MASTER_DIRECTORY_CSV_FILE.exists():
@@ -788,11 +814,16 @@ def _get_cached_checklist_df(set_name: str = ""):
     """
     import pandas as pd
     from Core.config import CHECKLIST_COLUMNS, CHECKLIST_PATH, SET_CHECKLISTS_DIR, sanitize_filename_part
+    from Core.database import normalize_set_name
+
+    set_name = normalize_set_name(set_name)
 
     def _ensure_cols(df_in):
         for col in CHECKLIST_COLUMNS:
             if col not in df_in.columns:
                 df_in[col] = ""
+        if not df_in.empty and "Set" in df_in.columns:
+            df_in["Set"] = df_in["Set"].map(normalize_set_name)
         return df_in
 
     with _MEM_CACHE_LOCK:
@@ -1029,6 +1060,10 @@ def _discover_uncommitted_batches(include_cards_for: str = "") -> list[dict]:
         if not man_p.exists():
             continue
         rows = _read_csv_records(man_p, max_rows=20000)
+        from Core.database import normalize_set_name
+        for r in rows:
+            if "Set" in r:
+                r["Set"] = normalize_set_name(r.get("Set"))
         needs_rev = sum(1 for r in rows if str(r.get("Needs_Review", "")).lower() == "true")
         below_185 = 0
         for r in rows:
@@ -1722,12 +1757,13 @@ def _normalize_player_alnum(name: str) -> str:
 
 def _build_unique_checklist_map(chk_df) -> tuple[dict[tuple[str, str, str], dict], set[tuple[str, str, str]]]:
     """Index Master_Checklist rows by exact (Set, Subset, Card Number), excluding ambiguous multi-row keys."""
+    from Core.database import normalize_set_name
     counts: dict[tuple[str, str, str], int] = {}
     first_row: dict[tuple[str, str, str], dict] = {}
     if chk_df is None or chk_df.empty:
         return {}, set()
     for _, row in chk_df.iterrows():
-        s_val = str(row.get("Set") or "").strip()
+        s_val = normalize_set_name(row.get("Set"))
         sub_val = str(row.get("Subset") or "Base").strip() or "Base"
         cn_val = str(row.get("Card Number") or "").strip().lstrip("#")
         if not s_val or not cn_val:
@@ -1749,7 +1785,7 @@ def _build_unique_checklist_map(chk_df) -> tuple[dict[tuple[str, str, str], dict
 
 def _audit_inventory_names_against_checklist(inv_df=None, chk_df=None) -> dict:
     """Compare Inventory SKUs against unambiguous Master_Checklist rows by exact (Set, Subset, Card Number)."""
-    from Core.database import load_inventory_df
+    from Core.database import load_inventory_df, normalize_set_name
 
     if inv_df is None:
         inv_df = load_inventory_df()
@@ -1767,7 +1803,7 @@ def _audit_inventory_names_against_checklist(inv_df=None, chk_df=None) -> dict:
     if inv_df is not None and not inv_df.empty:
         for _, row in inv_df.iterrows():
             sku_str = str(row.get("SKU") or "").strip()
-            s_val = str(row.get("Set") or "").strip()
+            s_val = normalize_set_name(row.get("Set"))
             sub_val = str(row.get("Subset") or "Base").strip() or "Base"
             cn_val = str(row.get("Card Number") or "").strip().lstrip("#")
             key = (s_val, sub_val, cn_val)
@@ -1862,6 +1898,7 @@ def _repair_inventory_names_from_checklist(
     from Core.database import (
         _index_reviewed_cards_by_sku,
         load_inventory_df,
+        normalize_set_name,
         save_inventory_df,
     )
 
@@ -1897,7 +1934,7 @@ def _repair_inventory_names_from_checklist(
             if not repair_all and sku_str not in target_skus:
                 continue
 
-            s_val = str(row.get("Set") or "").strip()
+            s_val = normalize_set_name(row.get("Set"))
             sub_val = str(row.get("Subset") or "Base").strip() or "Base"
             cn_val = str(row.get("Card Number") or "").strip().lstrip("#")
             key = (s_val, sub_val, cn_val)
@@ -1994,6 +2031,7 @@ def _load_tracked_sets_list() -> list[dict]:
         normalize_release_date,
         sort_sets_by_release_date,
     )
+    from Core.tcdb_directory import canonical_tcdb_sid
 
     meta = load_tracked_sets_meta(prioritize=True)
     rel_store = load_release_dates_store()
@@ -2031,6 +2069,7 @@ def _load_tracked_sets_list() -> list[dict]:
             q_metrics = {"subset_updates_needed": 0, "missing_fronts": 0, "missing_backs": 0}
 
         items.append({
+            "SID": canonical_tcdb_sid(sid=m.get("sid"), url=u),
             "Folder_Name": fn,
             "Display_Name": disp_name,
             "Sport": m.get("sport", "Baseball"),
@@ -2052,12 +2091,21 @@ def _load_tracked_sets_list() -> list[dict]:
     return sort_sets_by_release_date(items, date_key="Release_Date", name_key="Display_Name")
 
 
-def _save_tracked_sets_list(items: list[dict]):
+def _save_tracked_sets_list(items: list[dict]) -> dict:
     from Core.config import normalize_brand_name
     from Core.scraper_engine import is_pre_release_set, normalize_release_date, save_all_tracked_sets
+    from Core.tcdb_directory import deduplicate_tracked_sets
+
+    valid_items = [
+        r for r in (items or [])
+        if isinstance(r, dict)
+        and str(r.get("TCDB_URL") or "").strip()
+        and str(r.get("Folder_Name") or "").strip()
+    ]
+    deduped_items, removed_rows, stats = deduplicate_tracked_sets(valid_items, prefer_latest_scraped=True)
 
     new_dict = {}
-    for r in items:
+    for r in deduped_items:
         u = str(r.get("TCDB_URL") or "").strip()
         fn = str(r.get("Folder_Name") or "").strip().replace(" ", "_")
         if not u or not fn:
@@ -2076,6 +2124,21 @@ def _save_tracked_sets_list(items: list[dict]):
             "release_status": "Pre-Release" if is_pre_release_set(rel_iso, is_unreleased_flag=rel_unrel) else "",
         }
     save_all_tracked_sets(new_dict)
+    with _MEM_CACHE_LOCK:
+        _DIR_MEM_CACHE["mtime"] = -1.0
+    removed_count = len(removed_rows)
+    msg = (
+        f"Saved {len(new_dict)} set(s); skipped {removed_count} duplicate SID/set row(s)."
+        if removed_count > 0
+        else f"Saved {len(new_dict)} set(s) to tracked_sets.json."
+    )
+    return {
+        "saved_count": len(new_dict),
+        "removed_duplicates": removed_count,
+        "skipped_duplicates": removed_count,
+        "stats": stats,
+        "message": msg,
+    }
 
 
 def _build_dashboard_summary() -> dict:
@@ -2279,6 +2342,17 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
         self.end_headers()
 
     def do_GET(self):
+        try:
+            self._do_get_inner()
+        except Exception as exc:
+            import traceback
+            traceback.print_exc()
+            try:
+                self._send_json({"ok": False, "success": False, "error": f"Internal server error: {exc}"}, status=500)
+            except Exception:
+                pass
+
+    def _do_get_inner(self):
         parsed = urlparse(self.path)
         route = unquote(parsed.path)
         query = parse_qs(parsed.query)
@@ -2601,9 +2675,9 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
 
         if route == "/api/checklists/lookup":
             from Core.config import format_print_run
-            from Core.database import lookup_card_details
+            from Core.database import lookup_card_details, normalize_set_name
 
-            set_name = (query.get("set") or [""])[0].strip()
+            set_name = normalize_set_name((query.get("set") or [""])[0])
             q_txt = (query.get("q") or [""])[0].strip().lower()
             card_num = (query.get("cardNumber") or [""])[0].strip().lstrip("#")
             sub_hint = (query.get("subset") or [""])[0].strip()
@@ -2661,7 +2735,8 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
 
         if route == "/api/checklists":
             from Core.config import TCDB_STANDARD_GLOSSARY
-            set_filter = (query.get("set") or [""])[0].strip()
+            from Core.database import normalize_set_name
+            set_filter = normalize_set_name((query.get("set") or [""])[0])
             year_filter = (query.get("year") or [""])[0].strip()
             subset_filter = (query.get("subset") or [""])[0].strip()
             attr_filter = (query.get("attribute") or [""])[0].strip()
@@ -2746,10 +2821,10 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
 
         if route == "/api/completion":
             import pandas as pd
-            from Core.database import load_inventory_df
+            from Core.database import load_inventory_df, normalize_set_name
             from Core.market_engine import SET_COMPLETION_MODES, compute_set_completion_metrics
 
-            set_name = (query.get("set") or [""])[0].strip()
+            set_name = normalize_set_name((query.get("set") or [""])[0])
             mode_idx = max(0, min(4, int((query.get("modeIdx") or ["0"])[0] or 0)))
             excl_sn = (query.get("excludeSN") or ["false"])[0].lower() == "true"
 
@@ -3026,7 +3101,7 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
             return
 
         if route == "/api/sold-cards":
-            from Core.config import SOLD_CARDS_CSV, SOLD_CARDS_CSV_COLUMNS
+            from Core.config import SOLD_CARDS_CSV_COLUMNS
             if not SOLD_CARDS_CSV.exists():
                 _write_csv_records(SOLD_CARDS_CSV, [], explicit_cols=SOLD_CARDS_CSV_COLUMNS)
             sold_rows = _read_csv_records(SOLD_CARDS_CSV, max_rows=20000)
@@ -3110,6 +3185,17 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
         self._send_json({"ok": False, "error": f"Not found: {route}"}, status=404)
 
     def do_POST(self):
+        try:
+            self._do_post_inner()
+        except Exception as exc:
+            import traceback
+            traceback.print_exc()
+            try:
+                self._send_json({"ok": False, "success": False, "error": f"Internal server error: {exc}"}, status=500)
+            except Exception:
+                pass
+
+    def _do_post_inner(self):
         parsed = urlparse(self.path)
         route = unquote(parsed.path)
         length = int(self.headers.get("Content-Length", 0))
@@ -3243,7 +3329,6 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
             return
 
         if route == "/api/updater/apply-github" and isinstance(payload, dict):
-            from Core.config import APP_DIR
             import updater
             try:
                 cfg = updater.load_updater_config()
@@ -3302,17 +3387,21 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                     )
                     self._send_json({"success": True, **res_j, "asyncJob": True, "message": f"Launched Reference Library Folder & Filename Cleanup on {res_j.get('lane')}!"})
                 elif act == "repair_directory":
-                    from Core.scraper_engine import load_tcdb_master_directory, repair_tcdb_set_directory
+                    from Core.scraper_engine import repair_tcdb_set_directory
                     res_dir = repair_tcdb_set_directory(fetch_missing_image_pct=False)
+                    with _MEM_CACHE_LOCK:
+                        _DIR_MEM_CACHE["mtime"] = -1.0
                     _log_ui_action_to_file("Set Browser", "Repair Set Directory CSV", res_dir.get("message", ""))
                     self._send_json({
                         "success": True,
                         **res_dir,
-                        "directoryRows": load_tcdb_master_directory().to_dict(orient="records"),
+                        "directoryRows": _get_cached_directory_records(),
                     })
                 elif act == "deduplicate_tracked_sets":
-                    from Core.scraper_engine import deduplicate_tracked_sets_and_directory, load_tcdb_master_directory
+                    from Core.scraper_engine import deduplicate_tracked_sets_and_directory
                     res_dedup = deduplicate_tracked_sets_and_directory()
+                    with _MEM_CACHE_LOCK:
+                        _DIR_MEM_CACHE["mtime"] = -1.0
                     _log_ui_action_to_file(
                         "Maintenance",
                         "Deduplicate Tracked Sets & Directory",
@@ -3322,7 +3411,7 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                         "success": True,
                         **res_dedup,
                         "trackedSets": _load_tracked_sets_list(),
-                        "directoryRows": load_tcdb_master_directory().to_dict(orient="records"),
+                        "directoryRows": _get_cached_directory_records(),
                         "message": (
                             f"Cleaned Tracked Sets ({res_dedup['before_tracked']} -> {res_dedup['after_tracked']}: "
                             f"{res_dedup['removed_tracked']} duplicate(s) removed, {res_dedup['renamed_tracked']} standardized) "
@@ -3355,7 +3444,7 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
 
         if route == "/api/inventory" and isinstance(payload, list):
             import pandas as pd
-            from Core.database import load_inventory_df, save_inventory_df, sync_inventory_copy_numbers_and_files
+            from Core.database import load_inventory_df, normalize_set_name, save_inventory_df, sync_inventory_copy_numbers_and_files
             from Core.vision_grader import recalculate_dataframe_multi_grader_roi
 
             inv_lock = INVENTORY_FILE.with_suffix(".csv.lock")
@@ -3365,6 +3454,8 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
 
                 in_df = pd.DataFrame(payload)
                 if not in_df.empty:
+                    if "Set" in in_df.columns:
+                        in_df["Set"] = in_df["Set"].map(normalize_set_name)
                     recalc_indices = []
                     manual_price_overrides: dict[int, tuple[str | None, str | None]] = {}
 
@@ -3381,7 +3472,7 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                                 manual_price_overrides[idx_r] = (in_raw if in_raw else None, in_rec if in_rec else None)
                         else:
                             label_fields_changed = (
-                                str(row_r.get("Set") or "").strip() != str(prev_r.get("Set") or "").strip()
+                                normalize_set_name(row_r.get("Set")) != normalize_set_name(prev_r.get("Set"))
                                 or str(row_r.get("Subset") or "").strip() != str(prev_r.get("Subset") or "").strip()
                                 or str(row_r.get("Card Number") or "").strip().lstrip("#") != str(prev_r.get("Card Number") or "").strip().lstrip("#")
                                 or str(row_r.get("Player") or "").strip() != str(prev_r.get("Player") or "").strip()
@@ -3426,6 +3517,8 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
 
                 synced_df, renamed_cnt = sync_inventory_copy_numbers_and_files(in_df, previous_inv_df=prev_df)
                 saved_df = save_inventory_df(synced_df)
+                with _MEM_CACHE_LOCK:
+                    _INV_MEM_CACHE["mtime"] = -1.0
             self._send_json({"success": True, "count": len(saved_df), "renamedFiles": renamed_cnt, "rows": saved_df.to_dict(orient="records")})
             return
 
@@ -3437,7 +3530,7 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
 
         if route == "/api/batches/update" and isinstance(payload, dict):
             import pandas as pd
-            from Core.database import apply_manifest_overrides_and_rename
+            from Core.database import apply_manifest_overrides_and_rename, normalize_set_name
             from Core.vision_grader import recalculate_dataframe_multi_grader_roi
             b_name = str(payload.get("batchName") or "").strip()
             b_dir = BATCHES_DIR / b_name
@@ -3483,7 +3576,8 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                     upd_df["SKU"] = upd_df["SKU"].astype(str).str.strip()
                     target_skus_set = {s for s in upd_df["SKU"].tolist() if s}
                     if "Set" in upd_df.columns:
-                        touched_sets = {str(s).strip() for s in upd_df["Set"].tolist() if str(s).strip()}
+                        upd_df["Set"] = upd_df["Set"].map(normalize_set_name)
+                        touched_sets = {s for s in upd_df["Set"].tolist() if s}
                     for col_c in upd_df.columns:
                         if col_c not in full_df.columns:
                             full_df[col_c] = ""
@@ -3993,8 +4087,14 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
             return
 
         if route == "/api/config/tracked-sets" and isinstance(payload, list):
-            _save_tracked_sets_list(payload)
-            self._send_json({"success": True, "trackedSets": _load_tracked_sets_list()})
+            save_res = _save_tracked_sets_list(payload)
+            self._send_json({
+                "success": True,
+                "trackedSets": _load_tracked_sets_list(),
+                "removedDuplicates": save_res.get("removed_duplicates", 0),
+                "skippedDuplicates": save_res.get("skipped_duplicates", 0),
+                "message": save_res.get("message", ""),
+            })
             return
 
         if route == "/api/config/set-cart":
@@ -4003,12 +4103,37 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                 if isinstance(payload.get("cart"), list):
                     save_set_cart(payload["cart"])
                 res = commit_set_cart_to_tracked()
-                self._send_json({"success": True, "committedCount": res.get("committed_count", 0), "trackedSets": _load_tracked_sets_list()})
+                with _MEM_CACHE_LOCK:
+                    _DIR_MEM_CACHE["mtime"] = -1.0
+                self._send_json({
+                    "success": True,
+                    "committedCount": res.get("committed_count", 0),
+                    "skippedDuplicates": res.get("skipped_duplicates", 0),
+                    "skippedItems": res.get("skipped_items", []),
+                    "message": res.get("message", ""),
+                    "trackedSets": _load_tracked_sets_list(),
+                })
                 return
             elif isinstance(payload, list):
-                from Core.scraper_engine import save_set_cart
-                self._send_json({"success": True, "cart": save_set_cart(payload)})
+                from Core.scraper_engine import load_tracked_sets_meta, save_set_cart
+                from Core.tcdb_directory import filter_new_tracked_sets
+
+                valid_cart = [x for x in payload if isinstance(x, dict)]
+                trk_meta = load_tracked_sets_meta(prioritize=False)
+                accepted_cart, skipped_dups, filter_msg = filter_new_tracked_sets(trk_meta, valid_cart)
+                saved_cart = save_set_cart(accepted_cart)
+                with _MEM_CACHE_LOCK:
+                    _DIR_MEM_CACHE["mtime"] = -1.0
+                self._send_json({
+                    "success": True,
+                    "cart": saved_cart,
+                    "skippedDuplicates": len(skipped_dups),
+                    "skippedItems": skipped_dups,
+                    "message": filter_msg if skipped_dups else f"Staged {len(saved_cart)} set(s) in cart.",
+                })
                 return
+            self._send_json({"success": False, "error": "Expected cart array or {action: 'commit'}."}, status=400)
+            return
 
         if route == "/api/jobs/start" and isinstance(payload, dict):
             import cli
@@ -4080,7 +4205,7 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
 
         if route == "/api/sold-cards" and isinstance(payload, dict):
             from datetime import datetime
-            from Core.config import SOLD_CARDS_CSV, SOLD_CARDS_CSV_COLUMNS
+            from Core.config import SOLD_CARDS_CSV_COLUMNS
             from Core.database import load_inventory_df, save_inventory_df
             existing = _read_csv_records(SOLD_CARDS_CSV, max_rows=20000)
             sale_price = float(payload.get("Sale_Price") or 0.0)
@@ -4138,7 +4263,7 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
             return
 
         if route == "/api/sold-cards/delete" and isinstance(payload, dict):
-            from Core.config import SOLD_CARDS_CSV, SOLD_CARDS_CSV_COLUMNS
+            from Core.config import SOLD_CARDS_CSV_COLUMNS
             from Core.database import load_inventory_df, save_inventory_df
             target_sale_id = str(payload.get("Sale_ID") or payload.get("saleId") or "").strip()
             revert_inv = bool(payload.get("revertInventoryStatus", True))
@@ -4788,8 +4913,29 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                 self._send_json({"success": False, "error": str(exc)}, status=500)
             return
 
+        if route == "/api/maintenance/normalize-inventory-sets" and isinstance(payload, dict):
+            from Core.database import normalize_inventory_set_names
+            try:
+                dry_run_flag = bool(payload.get("dry_run", False))
+                with _track_inline_task("normalize_inventory_sets", "Normalizing Inventory Set Names", icon="🧹"):
+                    res_norm = normalize_inventory_set_names(
+                        inventory_path=INVENTORY_FILE,
+                        dry_run=dry_run_flag,
+                    )
+                if res_norm.get("applied"):
+                    with _MEM_CACHE_LOCK:
+                        _INV_MEM_CACHE["mtime"] = -1.0
+                    _log_ui_action_to_file(
+                        "Maintenance",
+                        "Normalize Inventory Set Names",
+                        f"Updated {res_norm.get('rows_changed', 0)} row(s) ({res_norm.get('unique_sets_before', 0)} -> {res_norm.get('unique_sets_after', 0)} unique sets)",
+                    )
+                self._send_json(res_norm)
+            except Exception as exc:
+                self._send_json({"success": False, "error": str(exc)}, status=500)
+            return
+
         if route == "/api/maintenance/run-now" and isinstance(payload, dict):
-            import threading
             from Core.maintenance_scheduler import (
                 TASK_DEFINITIONS,
                 is_worker_pool_busy,
@@ -4847,8 +4993,36 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
             act = str(payload.get("action") or "")
             if act == "ast_audit":
                 results = []
-                for rel in ("Core/config.py", "Core/database.py", "Core/label_engine.py", "Core/scraper_engine.py", "Core/proxy_manager.py", "Core/library_reconciler.py", "Core/maintenance_scheduler.py", "Core/rate_learner.py", "Core/compute_backend.py", "Core/neural_vision.py", "Core/color_calibration.py", "Core/parallel_inference.py", "Core/vision_grader.py", "Core/market_engine.py", "Core/sales_engine.py", "cli.py", "launch_tabulas_hub.py", "updater.py"):
-                    fp = (APP_DIR / rel) if (APP_DIR / rel).exists() else (HUB_DIR / rel)
+                for rel in (
+                    "Core/config.py",
+                    "Core/database.py",
+                    "Core/batch_processor.py",
+                    "Core/tcdb_directory.py",
+                    "Core/label_engine.py",
+                    "Core/scraper_engine.py",
+                    "Core/proxy_manager.py",
+                    "Core/library_reconciler.py",
+                    "Core/maintenance_scheduler.py",
+                    "Core/rate_learner.py",
+                    "Core/release_date_sync.py",
+                    "Core/job_checkpoints.py",
+                    "Core/compute_backend.py",
+                    "Core/neural_vision.py",
+                    "Core/color_calibration.py",
+                    "Core/parallel_inference.py",
+                    "Core/card_geometry.py",
+                    "Core/image_deskew.py",
+                    "Core/flatbed_splitter.py",
+                    "Core/surface_defect_engine.py",
+                    "Core/obb_dataset_tools.py",
+                    "Core/vision_grader.py",
+                    "Core/market_engine.py",
+                    "Core/sales_engine.py",
+                    "cli.py",
+                    "launch_tabulas_hub.py",
+                    "updater.py",
+                ):
+                    fp = (_SCRIPT_DIR / rel) if (_SCRIPT_DIR / rel).exists() else ((APP_DIR / rel) if (APP_DIR / rel).exists() else (HUB_DIR / rel))
                     if not fp.exists():
                         results.append({"file": rel, "ok": False, "message": "Missing"})
                         continue
