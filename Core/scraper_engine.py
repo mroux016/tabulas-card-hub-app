@@ -109,6 +109,13 @@ from Core.proxy_manager import (
     resolve_proxy_profile_label,
 )
 from Core.rate_learner import get_rate_learner
+from Core.tcdb_directory import (
+    _parse_timestamp_sortable,
+    _tracked_row_rank,
+    canonical_tcdb_sid,
+    filter_new_tracked_sets,
+    normalize_directory_set_name,
+)
 
 SCRAPER_ENGINE_VERSION = f"v{__version__}"
 BASE_URL = "https://www.tcdb.com"
@@ -696,8 +703,7 @@ def trim_clean(val) -> str:
 
 
 def extract_tcdb_sid(url: str) -> str:
-    m = re.search(r"/sid/(\d+)", str(url or ""), re.IGNORECASE)
-    return m.group(1) if m else ""
+    return canonical_tcdb_sid(url=url)
 
 
 def canonicalize_checklist_set_title(set_name: str) -> str:
@@ -2618,18 +2624,29 @@ def load_tracked_sets() -> dict[str, str]:
 def save_all_tracked_sets(tracked_dict: dict[str, dict]) -> dict[str, dict]:
     ensure_directories()
     existing = load_tracked_sets_meta(prioritize=False)
-    merged = {}
+    existing_by_sid: dict[str, dict] = {}
+    for ex_u, ex_m in existing.items():
+        ex_sid = canonical_tcdb_sid(url=ex_u)
+        if ex_sid and ex_sid not in existing_by_sid:
+            existing_by_sid[ex_sid] = ex_m
+
+    merged: dict[str, dict] = {}
+    seen_sid_to_url: dict[str, str] = {}
     for u, m in tracked_dict.items():
         u_clean = str(u).strip()
         if not u_clean:
             continue
-        prev = existing.get(u_clean, {})
+        sid_u = canonical_tcdb_sid(
+            sid=(m.get("sid") or m.get("SID")) if isinstance(m, dict) else None,
+            url=u_clean,
+        )
+        prev = existing.get(u_clean) or (existing_by_sid.get(sid_u) if sid_u else None) or {}
         if isinstance(m, str):
             fn = m.strip().replace(" ", "_")
             sp, yr, mfg = _infer_sport_year_mfg(fn, u_clean)
             rel_iso = normalize_release_date(prev.get("release_date", ""))
             rel_unrel = str(prev.get("release_status") or "").strip().lower() == "pre-release"
-            merged[u_clean] = {
+            entry_meta = {
                 "folder_name": fn,
                 "sport": prev.get("sport", sp),
                 "year": prev.get("year", yr),
@@ -2650,7 +2667,7 @@ def save_all_tracked_sets(tracked_dict: dict[str, dict]) -> dict[str, dict]:
             rel_iso = normalize_release_date(str(rel_raw or ""))
             raw_rel_st = str(m.get("release_status") if "release_status" in m else prev.get("release_status", "")).strip()
             rel_unrel = raw_rel_st.lower() == "pre-release"
-            merged[u_clean] = {
+            entry_meta = {
                 "folder_name": fn,
                 "sport": str(m.get("sport") or prev.get("sport") or sp).strip(),
                 "year": str(m.get("year") or prev.get("year") or yr).strip(),
@@ -2663,6 +2680,22 @@ def save_all_tracked_sets(tracked_dict: dict[str, dict]) -> dict[str, dict]:
                 "release_date_display": format_release_date_display(rel_iso),
                 "release_status": "Pre-Release" if is_pre_release_set(rel_iso, is_unreleased_flag=rel_unrel) else "",
             }
+
+        # Prevent duplicate canonical SIDs from being written under differing URL slugs
+        if sid_u and sid_u in seen_sid_to_url:
+            prev_u = seen_sid_to_url[sid_u]
+            prev_rank = _tracked_row_rank({**merged[prev_u], "TCDB_URL": prev_u})
+            new_rank = _tracked_row_rank({**entry_meta, "TCDB_URL": u_clean})
+            if new_rank > prev_rank:
+                merged.pop(prev_u, None)
+                merged[u_clean] = entry_meta
+                seen_sid_to_url[sid_u] = u_clean
+            continue
+
+        merged[u_clean] = entry_meta
+        if sid_u:
+            seen_sid_to_url[sid_u] = u_clean
+
     atomic_write_text(TRACKING_FILE, json.dumps(merged, indent=2), encoding="utf-8")
     return merged
 
@@ -2682,19 +2715,28 @@ def load_set_cart() -> list[dict]:
 def save_set_cart(cart_items: list[dict]) -> list[dict]:
     ensure_directories()
     cleaned = []
-    seen_urls = set()
+    seen_urls: set[str] = set()
+    seen_sids: set[str] = set()
     for item in cart_items or []:
         if not isinstance(item, dict):
             continue
         u = str(item.get("TCDB_URL") or "").strip()
-        if not u or u in seen_urls:
+        if not u:
+            continue
+        sid_s = canonical_tcdb_sid(sid=item.get("SID") or item.get("sid"), url=u)
+        if sid_s and sid_s in seen_sids:
+            continue
+        if u in seen_urls:
             continue
         seen_urls.add(u)
+        if sid_s:
+            seen_sids.add(sid_s)
         fn = str(item.get("Folder_Name") or item.get("Set_Name") or "Tracked_Set").strip().replace(" ", "_")
         set_nm = str(item.get("Set_Name") or fn.replace("_", " ")).strip()
         rel_iso = normalize_release_date(str(item.get("Release_Date") or ""))
         rel_unrel = str(item.get("Release_Status") or "").strip().lower() == "pre-release"
         cleaned.append({
+            "SID": sid_s,
             "Set_Name": set_nm,
             "Folder_Name": fn,
             "Sport": str(item.get("Sport") or "Baseball").strip(),
@@ -2704,8 +2746,7 @@ def save_set_cart(cart_items: list[dict]) -> list[dict]:
             "Release_Status": "Pre-Release" if is_pre_release_set(rel_iso, is_unreleased_flag=rel_unrel) else "",
             "TCDB_URL": u,
         })
-    with open(SET_CART_FILE, "w", encoding="utf-8") as f:
-        json.dump(cleaned, f, indent=2)
+    atomic_write_text(SET_CART_FILE, json.dumps(cleaned, indent=2), encoding="utf-8")
     return cleaned
 
 
@@ -2720,10 +2761,16 @@ def clear_set_cart():
 def commit_set_cart_to_tracked(auto_search_breakninja: bool = False) -> dict:
     cart = load_set_cart()
     if not cart:
-        return {"committed_count": 0}
+        return {
+            "committed_count": 0,
+            "skipped_duplicates": 0,
+            "skipped_items": [],
+            "message": "No sets in cart to commit.",
+        }
     trk = load_tracked_sets_meta(prioritize=False)
+    accepted, skipped, summary_msg = filter_new_tracked_sets(trk, cart)
     added = 0
-    for item in cart:
+    for item in accepted:
         u = str(item.get("TCDB_URL") or "").strip()
         fn = str(item.get("Folder_Name") or "").strip().replace(" ", "_")
         if not u or not fn:
@@ -2745,9 +2792,15 @@ def commit_set_cart_to_tracked(auto_search_breakninja: bool = False) -> dict:
             "release_status": "Pre-Release" if is_pre_release_set(rel_iso, is_unreleased_flag=rel_unrel) else "",
         }
         added += 1
-    save_all_tracked_sets(trk)
+    if added > 0:
+        save_all_tracked_sets(trk)
     clear_set_cart()
-    return {"committed_count": added}
+    return {
+        "committed_count": added,
+        "skipped_duplicates": len(skipped),
+        "skipped_items": skipped,
+        "message": summary_msg,
+    }
 
 
 # ==============================================================================
@@ -2846,7 +2899,7 @@ def _normalize_and_deduplicate_directory_df(df: pd.DataFrame) -> tuple[pd.DataFr
 
     for _, r in work.iterrows():
         u = str(r.get("TCDB_URL") or "").strip()
-        sid_s = str(r.get("SID") or "").strip() or extract_tcdb_sid(u)
+        sid_s = canonical_tcdb_sid(sid=r.get("SID"), url=u)
         sp_s = str(r.get("Sport") or "Baseball").strip() or "Baseball"
         yr_s = str(r.get("Year") or "").strip()
         raw_name = str(r.get("Set_Name") or r.get("Folder_Name") or "").strip()
@@ -2862,11 +2915,12 @@ def _normalize_and_deduplicate_directory_df(df: pd.DataFrame) -> tuple[pd.DataFr
 
         canon_folder = canonicalize_set_folder_name(canon_name, sport=sp_s, year=yr_s)
         c_set_key = canonical_set_key(canon_name)
-        canon_key = (yr_s, sp_s.lower(), c_set_key)
+        norm_dir_key = normalize_directory_set_name(canon_name, strip_sport=True)
+        canon_key = (yr_s, sp_s.lower(), norm_dir_key or c_set_key)
 
         if sid_s and sid_s in seen_sids:
             continue
-        if canon_key in seen_canon_keys:
+        if not sid_s and canon_key in seen_canon_keys:
             continue
 
         if sid_s:
@@ -2958,48 +3012,69 @@ def deduplicate_tracked_sets_and_directory() -> dict:
     level_rank = {"Full": 3, "Extended": 2, "Standard": 1}
 
     def _score_entry(url: str, m: dict) -> tuple:
-        ls = str(m.get("last_scraped") or "").strip()
-        has_scraped = 1 if (ls and ls.upper() != "NEVER") else 0
+        has_scraped, scraped_iso = _parse_timestamp_sortable(m.get("last_scraped"))
+        has_upgraded, upgraded_iso = _parse_timestamp_sortable(m.get("last_upgraded"))
+        has_sid = 1 if canonical_tcdb_sid(sid=m.get("sid") or m.get("SID"), url=url) else 0
         lvl_r = level_rank.get(normalize_download_level(m.get("download_level"), ""), 1)
         has_amp_url = 1 if "allen-&-ginter" in url.lower() else 0
-        return (has_scraped, ls, lvl_r, has_amp_url, len(url))
+        return (has_scraped, scraped_iso, has_upgraded, upgraded_iso, has_sid, lvl_r, has_amp_url, len(url))
 
     by_sid: dict[str, list[tuple[str, dict]]] = defaultdict(list)
     no_sid_items: list[tuple[str, dict]] = []
     for u, m in raw_meta.items():
-        sid_s = extract_tcdb_sid(u)
+        sid_s = canonical_tcdb_sid(sid=m.get("sid") or m.get("SID"), url=u)
         if sid_s:
             by_sid[sid_s].append((u, m))
         else:
             no_sid_items.append((u, m))
 
-    winners_phase1: list[tuple[str, dict]] = []
     removed_items: list[str] = []
+    final_groups: list[list[tuple[str, dict]]] = []
+    canon_to_group_idx: dict[tuple[str, str, str], int] = {}
+
+    def _entry_fallback_key(u: str, m: dict) -> tuple[str, str, str]:
+        sp = str(m.get("sport") or "Baseball").strip().lower()
+        raw_fn = str(m.get("folder_name") or m.get("checklist_set_name") or "").strip()
+        canon_title = canonicalize_checklist_set_title(raw_fn)
+        norm_nm = normalize_directory_set_name(canon_title, strip_sport=True)
+        yr = str(m.get("year") or "").strip()
+        if not yr and norm_nm:
+            m_yr = re.search(r"\b((?:18|19|20)\d{2}(?:-\d{2})?)\b", norm_nm)
+            yr = m_yr.group(1) if m_yr else ""
+        return (sp, yr, norm_nm)
 
     for sid_s, group in by_sid.items():
         group.sort(key=lambda kv: _score_entry(kv[0], kv[1]), reverse=True)
-        winners_phase1.append(group[0])
         for dup_u, dup_m in group[1:]:
             removed_items.append(f"{dup_m.get('folder_name', dup_u)} (duplicate SID {sid_s})")
+        grp_idx = len(final_groups)
+        final_groups.append(list(group))
+        fk = _entry_fallback_key(group[0][0], group[0][1])
+        if fk[2] and fk not in canon_to_group_idx:
+            canon_to_group_idx[fk] = grp_idx
 
-    winners_phase1.extend(no_sid_items)
+    no_sid_groups: dict[tuple[str, str, str], list[tuple[str, dict]]] = defaultdict(list)
+    for u, m in no_sid_items:
+        fk = _entry_fallback_key(u, m)
+        if fk[2] and fk in canon_to_group_idx:
+            final_groups[canon_to_group_idx[fk]].append((u, m))
+            removed_items.append(f"{m.get('folder_name', u)} (duplicate set name)")
+        else:
+            no_sid_groups[fk].append((u, m))
 
-    by_canon: dict[tuple[str, str], list[tuple[str, dict]]] = defaultdict(list)
-    for u, m in winners_phase1:
-        sp = str(m.get("sport") or "Baseball").strip()
-        raw_fn = str(m.get("folder_name") or "").strip()
-        canon_title = canonicalize_checklist_set_title(raw_fn)
-        canon_key = (sp.lower(), canonical_set_key(canon_title))
-        by_canon[canon_key].append((u, m))
+    for _, grp in no_sid_groups.items():
+        grp.sort(key=lambda kv: _score_entry(kv[0], kv[1]), reverse=True)
+        for dup_u, dup_m in grp[1:]:
+            removed_items.append(f"{dup_m.get('folder_name', dup_u)} (duplicate set name)")
+        final_groups.append(grp)
 
     final_tracked: dict[str, dict] = {}
     renamed_count = 0
 
-    for _, grp in by_canon.items():
+    for grp in final_groups:
         grp.sort(key=lambda kv: _score_entry(kv[0], kv[1]), reverse=True)
-        win_u, win_m = grp[0]
-        for dup_u, dup_m in grp[1:]:
-            removed_items.append(f"{dup_m.get('folder_name', dup_u)} (duplicate set name)")
+        sid_candidates = [kv for kv in grp if canonical_tcdb_sid(sid=kv[1].get("sid") or kv[1].get("SID"), url=kv[0])]
+        win_u, win_m = sid_candidates[0] if sid_candidates else grp[0]
 
         sp = str(win_m.get("sport") or "Baseball").strip() or "Baseball"
         yr = str(win_m.get("year") or "").strip()
@@ -3009,8 +3084,8 @@ def deduplicate_tracked_sets_and_directory() -> dict:
         if new_fn != old_fn:
             renamed_count += 1
 
-        best_scraped = max([str(x[1].get("last_scraped") or "") for x in grp])
-        best_upgraded = max([str(x[1].get("last_upgraded") or "") for x in grp])
+        best_scraped = max([str(x[1].get("last_scraped") or "") for x in grp], key=_parse_timestamp_sortable)
+        best_upgraded = max([str(x[1].get("last_upgraded") or "") for x in grp], key=_parse_timestamp_sortable)
         best_rel_date = max([normalize_release_date(str(x[1].get("release_date") or "")) for x in grp])
         any_pre_rel = any(str(x[1].get("release_status") or "").strip().lower() == "pre-release" for x in grp)
         rel_status = "Pre-Release" if is_pre_release_set(best_rel_date, is_unreleased_flag=any_pre_rel) else ""
@@ -3029,8 +3104,7 @@ def deduplicate_tracked_sets_and_directory() -> dict:
             "release_status": rel_status,
         }
 
-    with open(TRACKING_FILE, "w", encoding="utf-8") as f:
-        json.dump(final_tracked, f, indent=2)
+    atomic_write_text(TRACKING_FILE, json.dumps(final_tracked, indent=2), encoding="utf-8")
 
     dir_before, dir_after, dir_removed = 0, 0, 0
     if MASTER_DIRECTORY_FILE.exists():

@@ -386,6 +386,82 @@ function sanitizeFolderName(val) {
     .replace(/^_|_$/g, '') || 'Unknown';
 }
 
+function normalizeSetName(val) {
+  return String(val || '').replace(/\u00a0/g, ' ').replace(/\s+/g, ' ').trim();
+}
+
+function canonicalTcdbSid(sid, url) {
+  const parseDigits = (d) => {
+    if (!d) return '';
+    const n = parseInt(String(d), 10);
+    return Number.isFinite(n) && n > 0 ? String(n) : '';
+  };
+  if (sid !== null && sid !== undefined && typeof sid !== 'boolean') {
+    const sRaw = String(sid).trim();
+    if (sRaw && !/^(nan|none|null)$/i.test(sRaw)) {
+      const mNum = sRaw.match(/^0*(\d+)(?:\.0+)?$/);
+      if (mNum) {
+        const p = parseDigits(mNum[1]);
+        if (p) return p;
+      }
+      const mPath = sRaw.match(/\/sid\/0*(\d+)/i);
+      if (mPath) {
+        const p = parseDigits(mPath[1]);
+        if (p) return p;
+      }
+      const mQ = sRaw.match(/(?:[?&]|^)sid\s*[=:/]\s*0*(\d+)\b/i);
+      if (mQ) {
+        const p = parseDigits(mQ[1]);
+        if (p) return p;
+      }
+    }
+  }
+  if (url !== null && url !== undefined && typeof url !== 'boolean') {
+    const uRaw = String(url).trim();
+    if (uRaw && !/^(nan|none|null)$/i.test(uRaw)) {
+      const mPath = uRaw.match(/\/sid\/0*(\d+)/i);
+      if (mPath) {
+        const p = parseDigits(mPath[1]);
+        if (p) return p;
+      }
+      const mQ = uRaw.match(/(?:[?&]|^)sid\s*[=:/]\s*0*(\d+)\b/i);
+      if (mQ) {
+        const p = parseDigits(mQ[1]);
+        if (p) return p;
+      }
+    }
+  }
+  return '';
+}
+
+const _TRAILING_SPORT_SUFFIX_RE = /\s+(mixed martial arts|pro wrestling|auto racing|misc sports|multi sport|non sport|multisport|nonsport|basketball|wrestling|volleyball|baseball|football|softball|lacrosse|cricket|bowling|boxing|gaming|hockey|racing|soccer|tennis|rugby|golf|mma)$/i;
+
+function normalizeDirectorySetName(name, stripSport = true) {
+  let s = String(name || '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/_/g, ' ')
+    .trim()
+    .toLowerCase();
+  if (!s) return '';
+  s = s.replace(/\btopps\s+a\s*&\s*g\b/g, 'topps allen and ginter');
+  s = s.replace(/\ballen(?:'s|’s)?\s*(?:&|and|\+)?\s*ginter(?:'s|’s)?\b/g, 'allen and ginter');
+  s = s.replace(/[’'`]/g, '');
+  s = s.replace(/\s*[&+]\s*/g, ' and ');
+  s = s.replace(/\bseries\s+one\b/g, 'series 1');
+  s = s.replace(/\bseries\s+two\b/g, 'series 2');
+  s = s.replace(/[^a-z0-9]+/g, ' ').replace(/\s+/g, ' ').trim();
+  s = s.replace(/^((?:18|19|20)\d{2})\s+\1\b/, '$1');
+  if (stripSport && s) {
+    while (_TRAILING_SPORT_SUFFIX_RE.test(s)) {
+      const cand = s.replace(_TRAILING_SPORT_SUFFIX_RE, '').trim();
+      if (cand && /[a-z]/.test(cand)) s = cand;
+      else break;
+    }
+  }
+  return s.replace(/\s+/g, ' ').trim();
+}
+
 function expandSkuRangeTokens(rawInput) {
   const out = [];
   const seen = new Set();
@@ -988,7 +1064,7 @@ function GuidedReviewCardItem({
   const isReprocBusy = reprocessingOne || isReprocessingExternal;
 
   const hasFieldChanges = (
-    String(draft.Set || '').trim() !== String(card.Set || '').trim() ||
+    normalizeSetName(draft.Set) !== normalizeSetName(card.Set) ||
     String(draft.Subset_Parallel || 'Base').trim() !== String(card.Subset_Parallel || 'Base').trim() ||
     String(draft.Card_Number || '').replace(/^#/, '').trim() !== String(card.Card_Number || '').replace(/^#/, '').trim() ||
     String(draft.Player || '').trim() !== String(card.Player || '').trim() ||
@@ -6410,6 +6486,9 @@ export default function App() {
   const [reconcileConfirmApply, setReconcileConfirmApply] = useState(false);
   const reconcilePollTimerRef = useRef(null);
   const [devOpsStatsBanner, setDevOpsStatsBanner] = useState('');
+  const [setNormLoading, setSetNormLoading] = useState(false);
+  const [setNormResult, setSetNormResult] = useState(null);
+  const [dedupingTracked, setDedupingTracked] = useState(false);
 
   useEffect(() => () => {
     if (reconcilePollTimerRef.current) {
@@ -6714,6 +6793,84 @@ export default function App() {
         setNameAuditRepairing(false);
         endLocalTask(taskId);
       });
+  };
+
+  const runNormalizeInventorySetNames = (dryRun = true) => {
+    if (setNormLoading) return;
+    setSetNormLoading(true);
+    const taskId = dryRun ? null : startLocalTask('normalize_inventory_sets', 'Normalizing Inventory Set Names...', '🧹');
+    fetch(`${NODE_API_BASE}/maintenance/normalize-inventory-sets`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ dry_run: Boolean(dryRun) }),
+    })
+      .then((r) => r.json())
+      .then((res) => {
+        if (!res || !res.success) {
+          pushNotification('Set Normalization Error', res?.error || 'Failed to normalize inventory set names.', 'Maintenance', 'error');
+          return;
+        }
+        setSetNormResult(res);
+        const changed = Number(res.rows_changed || 0);
+        if (dryRun) {
+          pushNotification(
+            'Set Name Preview Complete',
+            changed > 0
+              ? `Found ${changed} row(s) with multi-space Set names (${res.unique_sets_before} → ${res.unique_sets_after} unique sets).`
+              : `Scanned ${res.rows_scanned || 0} row(s): all Inventory Set names are already clean.`,
+            'Maintenance',
+            changed > 0 ? 'warning' : 'success'
+          );
+        } else {
+          if (res.applied) refreshAllHubData();
+          pushNotification(
+            'Inventory Set Names Normalized',
+            changed > 0
+              ? `Atomically cleaned ${changed} row(s) (${res.unique_sets_before} → ${res.unique_sets_after} unique sets). SKUs preserved.`
+              : 'All Inventory Set names were already clean — no file changes needed.',
+            'Maintenance',
+            'success'
+          );
+        }
+      })
+      .catch((err) => {
+        pushNotification('Set Normalization Error', err?.message || 'Network error normalizing set names.', 'Maintenance', 'error');
+      })
+      .finally(() => {
+        setSetNormLoading(false);
+        if (taskId) endLocalTask(taskId);
+      });
+  };
+
+  const runDeduplicateTrackedSets = () => {
+    if (dedupingTracked) return;
+    setDedupingTracked(true);
+    fetch(`${NODE_API_BASE}/set-library/action`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'deduplicate_tracked_sets' }),
+    })
+      .then((r) => r.json())
+      .then((res) => {
+        if (!res || !res.success) {
+          pushNotification('Deduplicate Failed', res?.error || 'Could not deduplicate tracked sets.', 'Scraper', 'error');
+          return;
+        }
+        if (Array.isArray(res.trackedSets)) setTrackedSets(res.trackedSets);
+        if (Array.isArray(res.directoryRows)) setDirectoryRows(res.directoryRows);
+        setTrackedSetsDirty(false);
+        setTrackedDupOnly(false);
+        pushNotification(
+          'Tracked Sets Deduplicated',
+          res.message || `Removed ${res.removed_tracked || 0} duplicate set(s).`,
+          'Scraper',
+          'success'
+        );
+      })
+      .catch((err) => {
+        pushNotification('Deduplicate Error', err?.message || 'Network error deduplicating tracked sets.', 'Scraper', 'error');
+      })
+      .finally(() => setDedupingTracked(false));
   };
 
   const fetchScraperPlanPreview = (modeKey, targetMap, forceRefreshOverride) => {
@@ -7473,7 +7630,7 @@ export default function App() {
     if (!card) return;
     setSampleLabel({
       SKU: String(card.SKU || '').trim(),
-      Set: String(card.Set || '').trim(),
+      Set: normalizeSetName(card.Set),
       CardNumber: String(card['Card Number'] || '').replace(/^#/, '').trim(),
       Player: String(card.Player || '').trim(),
       Team: String(card.Team || '').trim(),
@@ -7588,15 +7745,28 @@ export default function App() {
 
   // Derived Collections
   const dynamicSetsNewestFirst = useMemo(() => {
-    const s = new Set(chkData.knownSets || ['2026 Topps Baseball']);
-    inventory.forEach((r) => r.Set && s.add(r.Set));
-    trackedSets.forEach((r) => r.Folder_Name && s.add(r.Folder_Name.replace(/_/g, ' ')));
+    const s = new Set();
+    (chkData.knownSets || ['2026 Topps Baseball']).forEach((k) => {
+      const n = normalizeSetName(k);
+      if (n) s.add(n);
+    });
+    inventory.forEach((r) => {
+      const n = normalizeSetName(r.Set);
+      if (n) s.add(n);
+    });
+    trackedSets.forEach((r) => {
+      const n = normalizeSetName(String(r.Folder_Name || '').replace(/_/g, ' '));
+      if (n) s.add(n);
+    });
     return sortSetsNewestFirst(Array.from(s));
   }, [chkData.knownSets, inventory, trackedSets]);
 
   const ownedSetsNewestFirst = useMemo(() => {
     const s = new Set();
-    inventory.forEach((r) => r.Set && s.add(r.Set));
+    inventory.forEach((r) => {
+      const n = normalizeSetName(r.Set);
+      if (n) s.add(n);
+    });
     return sortSetsNewestFirst(Array.from(s));
   }, [inventory]);
 
@@ -7604,7 +7774,7 @@ export default function App() {
   const batchCards = currentBatchObj?.cards || [];
 
   const filteredInventory = useMemo(() => inventory.filter((c) => {
-    if (invSetFilter !== 'All Sets' && c.Set !== invSetFilter) return false;
+    if (invSetFilter !== 'All Sets' && normalizeSetName(c.Set) !== normalizeSetName(invSetFilter)) return false;
     if (invHoldFilter !== 'All Hold Tags' && c.Hold_Tag !== invHoldFilter) return false;
     if (invStatusFilter !== 'All Statuses' && c.Status !== invStatusFilter) return false;
     if (invSearch.trim()) {
@@ -7616,7 +7786,7 @@ export default function App() {
 
   const gradingCandidates = useMemo(() => {
     const filtered = inventory.filter((c) => {
-      if (gradeRecSetFilter !== 'All Sets' && c.Set !== gradeRecSetFilter) return false;
+      if (gradeRecSetFilter !== 'All Sets' && normalizeSetName(c.Set) !== normalizeSetName(gradeRecSetFilter)) return false;
       const act = String(c.Recommended_Action || '').toUpperCase();
       return act.startsWith('GRADE') || act.startsWith('PC SLAB');
     });
@@ -7966,10 +8136,65 @@ export default function App() {
   };
 
   const stageSetIntoCart = (item) => {
-    const next = [...setCart.filter((x) => x.TCDB_URL !== item.TCDB_URL), item];
+    const itemSid = canonicalTcdbSid(item?.SID, item?.TCDB_URL);
+    const itemUrlLow = String(item?.TCDB_URL || '').trim().toLowerCase().replace(/\/+$/, '');
+    const itemSportLow = String(item?.Sport || '').trim().toLowerCase();
+    const itemNorm = normalizeDirectorySetName(item?.Set_Name || item?.Folder_Name, true);
+
+    const existingTracked = trackedSets.find((ts) => {
+      const tsSid = canonicalTcdbSid(ts?.SID, ts?.TCDB_URL);
+      if (itemSid && tsSid && itemSid === tsSid) return true;
+      const tsUrlLow = String(ts?.TCDB_URL || '').trim().toLowerCase().replace(/\/+$/, '');
+      if (itemUrlLow && tsUrlLow && itemUrlLow === tsUrlLow) return true;
+      if (!itemSid || !tsSid) {
+        const tsNorm = normalizeDirectorySetName(ts?.Display_Name || ts?.Folder_Name, true);
+        const tsSportLow = String(ts?.Sport || '').trim().toLowerCase();
+        if (itemNorm && tsNorm && itemNorm === tsNorm && (!itemSportLow || !tsSportLow || itemSportLow === tsSportLow)) {
+          return true;
+        }
+      }
+      return false;
+    });
+    if (existingTracked) {
+      pushNotification(
+        'Already in Tracked Sets',
+        `${item?.Set_Name || item?.Folder_Name || 'Set'}${itemSid ? ` (SID ${itemSid})` : ''} is already in your Tracked Sets Queue.`,
+        'Set Browser',
+        'warning'
+      );
+      return;
+    }
+
+    const alreadyInCart = setCart.some((x) => {
+      const xSid = canonicalTcdbSid(x?.SID, x?.TCDB_URL);
+      if (itemSid && xSid && itemSid === xSid) return true;
+      const xUrlLow = String(x?.TCDB_URL || '').trim().toLowerCase().replace(/\/+$/, '');
+      return Boolean(itemUrlLow && xUrlLow && itemUrlLow === xUrlLow);
+    });
+    if (alreadyInCart) {
+      setShowCartSidebar(true);
+      pushNotification(
+        'Already Staged in Cart',
+        `${item?.Set_Name || item?.Folder_Name || 'Set'}${itemSid ? ` (SID ${itemSid})` : ''} is already in your Staged Set Cart.`,
+        'Set Browser',
+        'info'
+      );
+      return;
+    }
+
+    const enrichedItem = itemSid ? { ...item, SID: itemSid } : { ...item };
+    const next = [...setCart, enrichedItem];
     setSetCart(next);
     setShowCartSidebar(true);
-    fetch(`${NODE_API_BASE}/config/set-cart`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(next) }).catch(() => {});
+    fetch(`${NODE_API_BASE}/config/set-cart`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(next) })
+      .then((r) => r.json())
+      .then((res) => {
+        if (res && Array.isArray(res.cart)) setSetCart(res.cart);
+        if (res && res.skippedDuplicates > 0) {
+          pushNotification('Duplicate Set Blocked', res.message || `Skipped ${res.skippedDuplicates} duplicate set(s).`, 'Set Browser', 'warning');
+        }
+      })
+      .catch(() => {});
   };
 
   const handleCheckForUpdates = () => {
@@ -11778,7 +12003,7 @@ export default function App() {
                           const nowStr = new Date().toISOString().replace('T', ' ').slice(0, 16);
                           const newRows = Array.from({ length: manualCard.Qty || 1 }).map(() => ({
                             SKU: '', Status: 'In Stock', Hold_Tag: manualCard.HoldTag || 'For Sale',
-                            Set: manualCard.Set, Subset: manualCard.Subset || 'Base',
+                            Set: normalizeSetName(manualCard.Set), Subset: manualCard.Subset || 'Base',
                             'Card Number': manualCard.CardNumber.replace(/^#/, ''), Player: manualCard.Player,
                             Team: manualCard.Team, 'Print Run': manualCard.PrintRun, Attributes: '',
                             Raw_Price: manualCard.RawPrice || '1.00', Grading_Notes: 'Manual Entry',
@@ -13039,24 +13264,18 @@ export default function App() {
               const scopeLbl = selectedTrackedUrls.length > 0 ? `${targetCount} Selected` : `All ${targetCount}`;
               const todayIso = new Date().toISOString().slice(0, 10);
 
-              const extractSid = (u) => {
-                const m = String(u || '').match(/\/sid\/(\d+)/i);
-                return m ? m[1] : '';
-              };
-              const canonSetNorm = (fn) => String(fn || '').toLowerCase().replace(/\b(and|&)\b/g, '').replace(/[^a-z0-9]/g, '');
-
               const sidCounts = {};
               const canonCounts = {};
               trackedSets.forEach((ts) => {
-                const sid = extractSid(ts.TCDB_URL);
+                const sid = canonicalTcdbSid(ts.SID, ts.TCDB_URL);
                 if (sid) sidCounts[sid] = (sidCounts[sid] || 0) + 1;
-                const ck = `${String(ts.Sport || '').toLowerCase()}|${canonSetNorm(ts.Folder_Name)}`;
+                const ck = `${String(ts.Sport || '').toLowerCase()}|${normalizeDirectorySetName(ts.Display_Name || ts.Folder_Name, true)}`;
                 canonCounts[ck] = (canonCounts[ck] || 0) + 1;
               });
 
               const enrichedTracked = trackedSets.map((ts) => {
-                const sid = extractSid(ts.TCDB_URL);
-                const ck = `${String(ts.Sport || '').toLowerCase()}|${canonSetNorm(ts.Folder_Name)}`;
+                const sid = canonicalTcdbSid(ts.SID, ts.TCDB_URL);
+                const ck = `${String(ts.Sport || '').toLowerCase()}|${normalizeDirectorySetName(ts.Display_Name || ts.Folder_Name, true)}`;
                 const isDupSid = !!(sid && sidCounts[sid] > 1);
                 const isDupName = canonCounts[ck] > 1;
                 const dispName = ts.Display_Name || formatSetDisplayName(ts.Folder_Name);
@@ -13296,6 +13515,17 @@ export default function App() {
                         >
                           ⚠️ Duplicates Only ({totalDupRows})
                         </button>
+                        {totalDupRows > 0 && (
+                          <button
+                            type="button"
+                            disabled={dedupingTracked}
+                            onClick={runDeduplicateTrackedSets}
+                            title="Removes duplicate SIDs/sets from tracked_sets.json, keeping the most recently scraped entry."
+                            className="px-2.5 py-1 rounded-lg text-[11px] font-bold bg-rose-700 hover:bg-rose-600 disabled:opacity-50 text-white border border-rose-400/70 transition shadow"
+                          >
+                            {dedupingTracked ? '⏳ Removing...' : '🧹 Remove Duplicates'}
+                          </button>
+                        )}
                       </div>
                       <button
                         onClick={() => fetch(`${NODE_API_BASE}/config/tracked-sets`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(trackedSets) })
@@ -13304,7 +13534,12 @@ export default function App() {
                             if (res && res.success) {
                               setTrackedSets(res.trackedSets || trackedSets);
                               setTrackedSetsDirty(false);
-                              pushNotification('Tracked Sets Saved', `Saved ${(res.trackedSets || trackedSets).length} set(s) to tracked_sets.json.`, 'Scraper', 'success');
+                              pushNotification(
+                                'Tracked Sets Saved',
+                                res.message || `Saved ${(res.trackedSets || trackedSets).length} set(s) to tracked_sets.json.`,
+                                'Scraper',
+                                res.removedDuplicates > 0 ? 'warning' : 'success'
+                              );
                             } else {
                               pushNotification('Save Queue Failed', res?.error || 'Could not save tracked sets.', 'Scraper', 'error');
                             }
@@ -13482,19 +13717,83 @@ export default function App() {
             {activePage === 'set_browser' && (() => {
               const curCalYear = new Date().getFullYear();
               const todayIso = new Date().toISOString().slice(0, 10);
-              const trkUrls = new Set(trackedSets.map((t) => t.TCDB_URL));
-              const cartUrls = new Set(setCart.map((c) => c.TCDB_URL));
 
-              // Compute auto-updating Era, Pre-Release status, and effective Status for every set
+              // Build SID-first, URL, and sport-aware normalized-name lookups from live trackedSets & setCart
+              const trkBySid = new Map();
+              const trkByUrl = new Map();
+              const trkBySportName = new Map();
+              const trkByName = new Map();
+              trackedSets.forEach((t) => {
+                const sid = canonicalTcdbSid(t.SID, t.TCDB_URL);
+                if (sid && !trkBySid.has(sid)) trkBySid.set(sid, t);
+                const uLow = String(t.TCDB_URL || '').trim().toLowerCase().replace(/\/+$/, '');
+                if (uLow && !trkByUrl.has(uLow)) trkByUrl.set(uLow, t);
+                const spLow = String(t.Sport || '').trim().toLowerCase();
+                [t.Display_Name, t.Folder_Name, t.Set_Name].forEach((rawN) => {
+                  const normN = normalizeDirectorySetName(rawN, true);
+                  if (!normN) return;
+                  const spKey = `${spLow}|${normN}`;
+                  if (!trkBySportName.has(spKey)) trkBySportName.set(spKey, t);
+                  if (!trkByName.has(normN)) trkByName.set(normN, t);
+                });
+              });
+
+              const cartSids = new Set();
+              const cartUrls = new Set();
+              const cartSportNames = new Set();
+              setCart.forEach((c) => {
+                const sid = canonicalTcdbSid(c.SID, c.TCDB_URL);
+                if (sid) cartSids.add(sid);
+                const uLow = String(c.TCDB_URL || '').trim().toLowerCase().replace(/\/+$/, '');
+                if (uLow) cartUrls.add(uLow);
+                const spLow = String(c.Sport || '').trim().toLowerCase();
+                const normN = normalizeDirectorySetName(c.Set_Name || c.Folder_Name, true);
+                if (normN) cartSportNames.add(`${spLow}|${normN}`);
+              });
+
+              const isScrapedRow = (ts) => {
+                if (!ts) return false;
+                const ls = String(ts.Last_Scraped || ts.last_scraped || '').trim().toLowerCase();
+                return Boolean(ls && !['never', 'none', 'null', 'nan', '-'].includes(ls));
+              };
+
+              // Compute auto-updating Era, Pre-Release status, and effective Status for every set (SID-first!)
               const rowsWithDynamicEra = directoryRows.map((d) => {
-                const isTrk = trkUrls.has(d.TCDB_URL);
-                const isInCart = cartUrls.has(d.TCDB_URL);
+                const dSid = canonicalTcdbSid(d.SID, d.TCDB_URL);
+                const dUrlLow = String(d.TCDB_URL || '').trim().toLowerCase().replace(/\/+$/, '');
+                const dSportLow = String(d.Sport || '').trim().toLowerCase();
+                const dNormName = normalizeDirectorySetName(d.Set_Name || d.Folder_Name, true);
+
+                let matchedTrk = null;
+                if (dSid && trkBySid.has(dSid)) {
+                  matchedTrk = trkBySid.get(dSid);
+                } else if (dUrlLow && trkByUrl.has(dUrlLow)) {
+                  matchedTrk = trkByUrl.get(dUrlLow);
+                } else if (dNormName) {
+                  matchedTrk = trkBySportName.get(`${dSportLow}|${dNormName}`)
+                    || trkBySportName.get(`|${dNormName}`)
+                    || (!dSportLow ? trkByName.get(dNormName) : null)
+                    || null;
+                }
+
+                const isDownloaded = Boolean(d.Is_Downloaded || isScrapedRow(matchedTrk));
+                const isTrk = Boolean(matchedTrk || d.Is_Tracked || isDownloaded);
+                const isInCart = Boolean(
+                  (dSid && cartSids.has(dSid))
+                  || (dUrlLow && cartUrls.has(dUrlLow))
+                  || (dNormName && cartSportNames.has(`${dSportLow}|${dNormName}`))
+                  || d.Is_In_Cart
+                );
                 const isPreRel = isRowPreRelease(d, todayIso);
-                const primaryStatus = isTrk ? 'Tracked' : (isInCart ? 'In Cart' : (isPreRel ? 'Pre-Release' : 'Available'));
+                const primaryStatus = isDownloaded
+                  ? 'Downloaded'
+                  : (isTrk ? 'Tracked' : (isInCart ? 'In Cart' : (isPreRel ? 'Pre-Release' : 'Available')));
                 return {
                   ...d,
+                  SID: dSid || d.SID || '',
                   _dynEra: computeDynamicEraForYear(d.Year, curCalYear),
                   _catNorm: d.Category || 'Major Releases',
+                  _isDownloaded: isDownloaded,
                   _isTrk: isTrk,
                   _isInCart: isInCart,
                   _isPreRelease: isPreRel,
@@ -13506,7 +13805,7 @@ export default function App() {
               const dirYearOptions = Array.from(new Set(rowsWithDynamicEra.map((d) => d.Year).filter(Boolean))).sort((a, b) => String(b).localeCompare(String(a), undefined, { numeric: true }));
               const dirMfgOptions = Array.from(new Set(rowsWithDynamicEra.map((d) => d.Manufacturer).filter(Boolean))).sort();
               const dirCategoryOptions = Array.from(new Set(['Major Releases', 'On-Demand', ...rowsWithDynamicEra.map((d) => d._catNorm).filter(Boolean)])).sort();
-              const dirStatusOptions = ['Available', 'Pre-Release', 'Tracked', 'In Cart'];
+              const dirStatusOptions = ['Available', 'Pre-Release', 'Tracked', 'Downloaded', 'In Cart'];
 
               const toggleDirSort = (colKey) => {
                 if (dirSortBy === colKey) {
@@ -13798,9 +14097,21 @@ export default function App() {
                             const relDisplay = d.Release_Date_Display || formatIsoDateDisplay(d.Release_Date);
                             return (
                               <tr key={d.SID || i} className="hover:bg-slate-800/40">
-                                <td className="p-2"><button onClick={() => stageSetIntoCart({ Set_Name: d.Set_Name, Folder_Name: d.Folder_Name || sanitizeFolderName(d.Set_Name), Sport: d.Sport, Year: d.Year, Manufacturer: d.Manufacturer, Release_Date: d.Release_Date || '', Release_Status: d.Release_Status || '', TCDB_URL: d.TCDB_URL })} className="px-2 py-0.5 rounded-lg bg-sky-900/70 hover:bg-sky-700 text-sky-200 text-[10px] font-bold">+ Stage</button></td>
                                 <td className="p-2">
-                                  {d._isTrk ? (
+                                  <button
+                                    type="button"
+                                    disabled={d._isTrk || d._isDownloaded || d._isInCart}
+                                    title={d._isDownloaded ? 'Already downloaded & tracked' : (d._isTrk ? 'Already in Tracked Sets Queue' : (d._isInCart ? 'Already in Staged Set Cart' : 'Stage set into cart'))}
+                                    onClick={() => stageSetIntoCart({ SID: d.SID || '', Set_Name: d.Set_Name, Folder_Name: d.Folder_Name || sanitizeFolderName(d.Set_Name), Sport: d.Sport, Year: d.Year, Manufacturer: d.Manufacturer, Release_Date: d.Release_Date || '', Release_Status: d.Release_Status || '', TCDB_URL: d.TCDB_URL })}
+                                    className={`px-2 py-0.5 rounded-lg text-[10px] font-bold ${(d._isTrk || d._isDownloaded || d._isInCart) ? 'bg-slate-800/80 text-slate-500 cursor-not-allowed' : 'bg-sky-900/70 hover:bg-sky-700 text-sky-200'}`}
+                                  >
+                                    {d._isDownloaded || d._isTrk ? 'Tracked' : (d._isInCart ? 'Staged' : '+ Stage')}
+                                  </button>
+                                </td>
+                                <td className="p-2">
+                                  {d._isDownloaded ? (
+                                    <span className="text-emerald-300 font-bold">✅ Downloaded</span>
+                                  ) : d._isTrk ? (
                                     <span className="text-emerald-400 font-bold">✅ Tracked</span>
                                   ) : d._isInCart ? (
                                     <span className="text-amber-300 font-bold">🛒 In Cart</span>
@@ -13809,7 +14120,7 @@ export default function App() {
                                   ) : (
                                     <span className="text-slate-400">Available</span>
                                   )}
-                                  {(d._isTrk || d._isInCart) && d._isPreRelease && (
+                                  {(d._isTrk || d._isDownloaded || d._isInCart) && d._isPreRelease && (
                                     <span className="ml-1.5 px-1.5 py-0.5 rounded-full bg-violet-950/90 border border-violet-500/60 text-violet-200 text-[9.5px] font-bold">Pre-Release</span>
                                   )}
                                 </td>
@@ -16551,6 +16862,61 @@ export default function App() {
                                   })()}
                                 </div>
 
+                                {/* NORMALIZE INVENTORY SET NAMES (WHITESPACE DEDUPLICATION) */}
+                                <div className="mt-2 p-3 bg-slate-900/80 border border-emerald-500/30 rounded-xl space-y-2">
+                                  <div className="flex flex-wrap items-center justify-between gap-2">
+                                    <div>
+                                      <div className="text-xs font-bold text-emerald-300">🧹 Normalize Inventory Set Names</div>
+                                      <div className="text-[10.5px] text-slate-400">
+                                        Collapses repeated/non-breaking spaces in Inventory.csv Set names (e.g. &ldquo;2026 Topps&nbsp;&nbsp;Baseball&rdquo; → &ldquo;2026 Topps Baseball&rdquo;) atomically without modifying SKUs or other columns.
+                                      </div>
+                                    </div>
+                                    <div className="flex flex-wrap items-center gap-1.5">
+                                      <button
+                                        type="button"
+                                        disabled={setNormLoading}
+                                        onClick={() => runNormalizeInventorySetNames(true)}
+                                        className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 disabled:opacity-50 text-sky-300 font-bold text-xs"
+                                      >
+                                        {setNormLoading ? '⏳ Checking...' : '🔎 Preview (Dry Run)'}
+                                      </button>
+                                      <button
+                                        type="button"
+                                        disabled={setNormLoading}
+                                        onClick={() => runNormalizeInventorySetNames(false)}
+                                        className="px-3 py-1.5 rounded-xl bg-emerald-700 hover:bg-emerald-600 disabled:opacity-50 text-white font-bold text-xs shadow"
+                                      >
+                                        {setNormLoading ? '⏳ Cleaning...' : '✨ Normalize Set Names'}
+                                      </button>
+                                    </div>
+                                  </div>
+                                  {setNormResult && (
+                                    <div className="p-2 rounded-lg bg-slate-950/80 border border-slate-800 text-[11px] space-y-1">
+                                      <div className="flex flex-wrap items-center gap-2 font-mono">
+                                        <span className={`px-2 py-0.5 rounded-full border text-[10px] font-bold ${setNormResult.applied ? 'bg-emerald-950/80 border-emerald-500/60 text-emerald-200' : 'bg-sky-950/80 border-sky-500/60 text-sky-200'}`}>
+                                          {setNormResult.applied ? 'APPLIED' : 'DRY-RUN PREVIEW'}
+                                        </span>
+                                        <span className="text-slate-300">Scanned: {(setNormResult.rows_scanned || 0).toLocaleString()}</span>
+                                        <span className={setNormResult.rows_changed > 0 ? 'text-amber-300 font-bold' : 'text-emerald-300 font-bold'}>
+                                          Changed Rows: {(setNormResult.rows_changed || 0).toLocaleString()}
+                                        </span>
+                                        <span className="text-slate-400">
+                                          Unique Sets: {setNormResult.unique_sets_before || 0} → {setNormResult.unique_sets_after || 0}
+                                        </span>
+                                      </div>
+                                      {Array.isArray(setNormResult.changed_examples) && setNormResult.changed_examples.length > 0 && (
+                                        <div className="max-h-24 overflow-y-auto font-mono text-[10px] text-slate-300 space-y-0.5 pt-1">
+                                          {setNormResult.changed_examples.slice(0, 10).map((ex, i) => (
+                                            <div key={i} className="truncate">
+                                              {ex.sku ? `[${ex.sku}] ` : ''}&ldquo;{ex.before}&rdquo; → &ldquo;{ex.after}&rdquo;
+                                            </div>
+                                          ))}
+                                        </div>
+                                      )}
+                                    </div>
+                                  )}
+                                </div>
+
                                 {/* SYNC SET RELEASE DATES (CHECKLIST BUILDER + SET BROWSER) */}
                                 <div className="mt-2 p-3 bg-slate-900/80 border border-sky-500/30 rounded-xl space-y-2.5">
                                   <div className="flex flex-wrap items-center justify-between gap-2">
@@ -17456,7 +17822,12 @@ export default function App() {
                           setShowCartSidebar(false);
                           setTrackedSetsDirty(false);
                           refreshAllHubData();
-                          pushNotification('Set Cart Committed', `Added ${res.committedCount ?? setCart.length} staged set(s) to tracked_sets.json.`, 'Set Browser', 'success');
+                          pushNotification(
+                            'Set Cart Committed',
+                            res.message || `Added ${res.committedCount ?? setCart.length} staged set(s) to tracked_sets.json${res.skippedDuplicates > 0 ? ` (skipped ${res.skippedDuplicates} duplicate SID(s))` : ''}.`,
+                            'Set Browser',
+                            res.skippedDuplicates > 0 ? 'warning' : 'success'
+                          );
                         } else {
                           pushNotification('Commit Cart Failed', res?.error || 'Could not commit set cart.', 'Set Browser', 'error');
                         }
