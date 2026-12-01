@@ -67,6 +67,10 @@ _IMAGE_EXT_TO_FAMILY = {
 
 _FBCARD_RE = re.compile(r"_fbcard\d*", re.IGNORECASE)
 _HOLDER_PREFIX_RE = re.compile(r"^(SR|TL|PS|FB)[_-]", re.IGNORECASE)
+_EXPLICIT_FRONT_ONLY_RE = re.compile(
+    r"^(?:(?P<base>.+?)[_\-\s]FRONT[_\-\s]?ONLY|(?P<pbase>paired[_\-\s]?\d+)[_\-\s]FO)$",
+    re.IGNORECASE,
+)
 _EXPLICIT_SIDE_RE = re.compile(
     r"^(?P<base>.+?)[_\-\s](?P<side>F|B|FRONT|BACK)$",
     re.IGNORECASE,
@@ -83,6 +87,7 @@ class ScanCardUnit:
     holder_type: str  # "penny_sleeve" | "toploader" | "semi_rigid" | "flatbed"
     scan_feed: str  # "fanfold_0deg" | "flatbed" | "auto_pdf" | "legacy_portrait_pdf" | "legacy_landscape_pdf"
     numeric_index: Optional[int] = None
+    single_sided: bool = False
 
 
 @dataclass
@@ -266,8 +271,13 @@ def pair_scan_folder_inputs(
     """
     Scans a single incoming scan folder and pairs raw scanner outputs into `ScanCardUnit`s:
       1. Legacy 2-page `.pdf` and flatbed-splitter `{stem}_FBCardNN.pdf` files.
-      2. Explicit `_F`/`_B` (or `-front`/`-back`, `_front`/`_back`) single-page `.png`/`.jpg`/`.jpeg` pairs.
-      3. Sequential single-page `.png` and `.jpg`/`.jpeg` pairs (`odd = Front`, `even = Back`),
+      2. Manually confirmed single-sided Front-only images (`paired_XXXX_FRONT_ONLY.<ext>`,
+         `*_FRONT_ONLY.<ext>`, or `paired_XXXX_FO.<ext>`) emitted with `back_path=None`
+         and `single_sided=True` (zero orphan flag).
+      3. Explicit `_F`/`_B` (or `-front`/`-back`, `_front`/`_back`, including manually
+         paired `paired_XXXX_F.<ext>` + `paired_XXXX_B.<ext>`) single-page `.png`/`.jpg`/`.jpeg`
+         pairs (same-extension first, then cross-extension fallback by exact base key).
+      4. Sequential single-page `.png` and `.jpg`/`.jpeg` pairs (`odd = Front`, `even = Back`),
          grouped by `(ext_family, prefix)` and sorted naturally by integer suffix, with strict
          orphan-file protection so a missing odd or even file NEVER shifts downstream pairs.
     """
@@ -279,6 +289,7 @@ def pair_scan_folder_inputs(
         return units, orphans
 
     pdf_paths: list[Path] = []
+    front_only_entries: list[tuple[str, str, Path]] = []
     explicit_groups: dict[tuple[str, str], dict[str, list[Path]]] = defaultdict(lambda: {"F": [], "B": []})
     sequential_groups: dict[tuple[str, str], list[tuple[int, Path]]] = defaultdict(list)
 
@@ -302,7 +313,14 @@ def pair_scan_folder_inputs(
         if re.search(r"_C$", entry.stem, re.IGNORECASE):
             continue
 
-        # 1. Check explicit Front/Back side suffix (`_F`/`_B`, `-front`/`-back`, `_front`/`_back`)
+        # 1. Check explicit Front-only confirmation (`paired_XXXX_FRONT_ONLY`, `*_FRONT_ONLY`, `paired_XXXX_FO`)
+        m_fo = _EXPLICIT_FRONT_ONLY_RE.match(entry.stem)
+        if m_fo:
+            base_key = (m_fo.group("base") or m_fo.group("pbase") or "").strip().lower()
+            front_only_entries.append((ext_family, base_key, entry))
+            continue
+
+        # 2. Check explicit Front/Back side suffix (`_F`/`_B`, `-front`/`-back`, `_front`/`_back`)
         m_side = _EXPLICIT_SIDE_RE.match(entry.stem)
         if m_side:
             base_key = m_side.group("base").strip().lower()
@@ -311,7 +329,7 @@ def pair_scan_folder_inputs(
             explicit_groups[(ext_family, base_key)][side_code].append(entry)
             continue
 
-        # 2. Sequential numeric suffix (`odd = Front`, `even = Back`)
+        # 3. Sequential numeric suffix (`odd = Front`, `even = Back`)
         m_num = _TRAILING_NUM_RE.match(entry.stem)
         if m_num:
             prefix_key = m_num.group("prefix").lower()
@@ -337,7 +355,26 @@ def pair_scan_folder_inputs(
             )
         )
 
-    # Emit explicit `_F`/`_B` pairs
+    # Emit explicitly confirmed single-sided Front-only units (zero orphan flag)
+    for ext_family, base_key, fp in sorted(front_only_entries, key=lambda item: _natural_sort_key(item[2].name)):
+        holder = detect_holder_type(fp, parent_folder=folder)
+        units.append(
+            ScanCardUnit(
+                unit_type="png_pair" if ext_family == "png" else "jpg_pair",
+                front_path=fp,
+                back_path=None,
+                source_key=fp.name,
+                holder_type=holder,
+                scan_feed="flatbed" if holder == "flatbed" else "fanfold_0deg",
+                numeric_index=_extract_trailing_int(base_key),
+                single_sided=True,
+            )
+        )
+
+    # Emit explicit `_F`/`_B` pairs (same-extension first, then cross-extension fallback by exact base_key)
+    leftover_explicit_f: dict[str, list[Path]] = defaultdict(list)
+    leftover_explicit_b: dict[str, list[Path]] = defaultdict(list)
+
     for (ext_family, base_key), sides in sorted(explicit_groups.items(), key=lambda kv: _natural_sort_key(kv[0][1])):
         f_list = sorted(sides["F"], key=lambda p: _natural_sort_key(p.name))
         b_list = sorted(sides["B"], key=lambda p: _natural_sort_key(p.name))
@@ -358,10 +395,36 @@ def pair_scan_folder_inputs(
                 )
             )
         for fp in f_list[pair_n:]:
+            leftover_explicit_f[base_key].append(fp)
+        for bp in b_list[pair_n:]:
+            leftover_explicit_b[base_key].append(bp)
+
+    # Cross-extension explicit pairing fallback (e.g., paired_0001_F.png + paired_0001_B.jpg)
+    for base_key in sorted(set(leftover_explicit_f.keys()) | set(leftover_explicit_b.keys()), key=_natural_sort_key):
+        f_rem = sorted(leftover_explicit_f.get(base_key, []), key=lambda p: _natural_sort_key(p.name))
+        b_rem = sorted(leftover_explicit_b.get(base_key, []), key=lambda p: _natural_sort_key(p.name))
+        pair_n = min(len(f_rem), len(b_rem))
+        for i in range(pair_n):
+            fp = f_rem[i]
+            bp = b_rem[i]
+            f_fam = _IMAGE_EXT_TO_FAMILY.get(fp.suffix.lower(), "jpg")
+            holder = detect_holder_type(fp, parent_folder=folder)
+            units.append(
+                ScanCardUnit(
+                    unit_type="png_pair" if f_fam == "png" else "jpg_pair",
+                    front_path=fp,
+                    back_path=bp,
+                    source_key=f"{fp.name}+{bp.name}",
+                    holder_type=holder,
+                    scan_feed="flatbed" if holder == "flatbed" else "fanfold_0deg",
+                    numeric_index=_extract_trailing_int(base_key),
+                )
+            )
+        for fp in f_rem[pair_n:]:
             orphans.append(OrphanScanFile(path=fp, reason="missing_explicit_back"))
             if log_cb:
                 log_cb(f"  ⚠️ Orphan front scan (missing explicit back pair): {fp.name}")
-        for bp in b_list[pair_n:]:
+        for bp in b_rem[pair_n:]:
             orphans.append(OrphanScanFile(path=bp, reason="missing_odd_front_for_even_back"))
             if log_cb:
                 log_cb(f"  ⚠️ Orphan back scan (missing explicit front pair): {bp.name}")
@@ -1458,6 +1521,8 @@ def process_scan_batch(
             card_batch_geom["scan_feed"] = str(card_batch_geom.get("scan_feed") or resolved_scan_feed)
             card_batch_geom["source_unit_type"] = unit.unit_type
             card_batch_geom["source_files"] = source_files_list
+            if unit.single_sided:
+                card_batch_geom["single_sided"] = True
 
             # 6. Pre-Grading with Pre-Rotation Geometry & Sidecar Persistence
             diag_path = vg.get_grading_diagnostics_path(

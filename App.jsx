@@ -1,8 +1,8 @@
 // @ts-nocheck
 import React, { useState, useEffect, useMemo, useRef } from 'react';
 
-const APP_VERSION = '0.24.0-beta.45';
-const LAST_UPDATED = '2026-11-21 15:05:00';
+const APP_VERSION = '0.25.0-beta.9';
+const LAST_UPDATED = '2026-12-01 15:00:00';
 const STORAGE_ROOT = 'C:\\Tabulas Card Hub';
 const SET_LIBRARY_ROOT = 'D:\\Tabulas Set Library';
 const API_ORIGIN = (typeof window !== 'undefined' && window.location && window.location.origin && !window.location.origin.startsWith('file://') && window.location.origin !== 'null') ? window.location.origin : 'http://localhost:5000';
@@ -271,6 +271,15 @@ const NAV_CATEGORIES = [
       { id: 'notification_history', label: 'Notification History', icon: '🔔', hiddenUntilLaunched: true },
     ],
   },
+  {
+    id: 'dev_tools_nav',
+    label: 'Dev Tools',
+    icon: '🧪',
+    directPage: 'dev_tools',
+    items: [
+      { id: 'dev_tools', label: 'Dev Tools & Diagnostics', icon: '🧪' },
+    ],
+  },
 ];
 
 const DEFAULT_GLOSSARY = {
@@ -507,17 +516,18 @@ function inferSportFromSet(setName) {
   return 'Baseball';
 }
 
+const MODERN_ERA_CUTOFF_YEAR = 1952;
 const ALL_TCDB_SPORTS = ['Baseball', 'Football', 'Basketball', 'Hockey', 'Soccer', 'Racing', 'Wrestling', 'MMA', 'Golf'];
 const SPORT_FIRST_CARD_YEAR = {
-  Baseball: 1880,
-  Football: 1894,
+  Baseball: 1886,
+  Football: 1933,
   Hockey: 1910,
   Golf: 1926,
   Basketball: 1948,
-  Racing: 1954,
+  Racing: 1950,
   Wrestling: 1954,
-  Soccer: 1958,
-  MMA: 2008,
+  Soccer: 1950,
+  MMA: 2006,
 };
 
 function computeDynamicEraForYear(yearStr, referenceYear = new Date().getFullYear()) {
@@ -6533,24 +6543,64 @@ export default function App() {
   const [nameAuditSelectedSkus, setNameAuditSelectedSkus] = useState({});
   const [releaseDateSyncForce, setReleaseDateSyncForce] = useState(false);
   const [releaseDateSyncScope, setReleaseDateSyncScope] = useState('tracked');
-  const [releaseDateSyncMinYear, setReleaseDateSyncMinYear] = useState(2024);
+  const [releaseDateSyncMinYear, setReleaseDateSyncMinYear] = useState(1952);
+  const [releaseDateSyncMaxYear, setReleaseDateSyncMaxYear] = useState('');
+  const [releaseDateSyncSport, setReleaseDateSyncSport] = useState('');
+  const [releaseDateSyncManufacturer, setReleaseDateSyncManufacturer] = useState('');
+  const [releaseDateSyncReleaseType, setReleaseDateSyncReleaseType] = useState('');
+  const [releaseDateSyncSkipOnDemand, setReleaseDateSyncSkipOnDemand] = useState(true);
+  const [releaseDateSyncFilterOpts, setReleaseDateSyncFilterOpts] = useState({
+    sports: [],
+    manufacturers: [],
+    release_types: [],
+    sport_era_min_year: {},
+    modern_era_cutoff_year: 1952,
+  });
+  const [showReleaseDateSyncPanel, setShowReleaseDateSyncPanel] = useState(false);
+  const [showVintageEraPanel, setShowVintageEraPanel] = useState(false);
+  const [vintageCrawlSports, setVintageCrawlSports] = useState(['Baseball', 'Football', 'Basketball', 'Hockey']);
+  const [vintageStartYear, setVintageStartYear] = useState(1886);
+  const [vintageEndYear, setVintageEndYear] = useState(1951);
   const [releaseDateSyncBusy, setReleaseDateSyncBusy] = useState(false);
   const [releaseDateSyncStatus, setReleaseDateSyncStatus] = useState({
     status: 'idle',
     running: false,
     force_refresh: false,
     scope: 'tracked',
-    min_year: 2024,
+    era_mode: 'modern',
+    min_year: 1952,
+    max_year: null,
+    include_on_demand: false,
     total: 0,
     processed: 0,
     updated: 0,
     skipped: 0,
+    skipped_on_demand: 0,
+    skipped_pre_modern: 0,
+    skipped_sport_era: 0,
+    skipped_by_filters: 0,
     not_found: 0,
     errors: 0,
     current_set: '',
     logs: [],
   });
   const releaseDateSyncWasRunningRef = useRef(false);
+
+  // Unified Updater Timeline state (merged GitHub Releases + CHANGELOG.json)
+  const [updaterTimeline, setUpdaterTimeline] = useState(null);
+  const [showGhConfigDrawer, setShowGhConfigDrawer] = useState(false);
+
+  // Manual PNG Orphan Front/Back Pairing Modal state
+  const [orphanModalOpen, setOrphanModalOpen] = useState(false);
+  const [orphanModalBatch, setOrphanModalBatch] = useState('');
+  const [orphanModalLoading, setOrphanModalLoading] = useState(false);
+  const [orphanModalSaving, setOrphanModalSaving] = useState(false);
+  const [orphanModalData, setOrphanModalData] = useState(null);
+  const [orphanModalError, setOrphanModalError] = useState('');
+  const [orphanSelectedFront, setOrphanSelectedFront] = useState('');
+  const [orphanStagedPairs, setOrphanStagedPairs] = useState([]);
+  const [orphanStagedFrontOnly, setOrphanStagedFrontOnly] = useState([]);
+  const [orphanLastSavedCount, setOrphanLastSavedCount] = useState(0);
   const [cfAudioMuted, setCfAudioMuted] = useState(() => {
     try { return localStorage.getItem('tabulas_cf_audio_muted') === '1'; } catch (_e) { return false; }
   });
@@ -6753,30 +6803,78 @@ export default function App() {
     })
     .catch(() => null);
 
-  const startReleaseDateSync = () => {
+  const fetchReleaseDateSyncFilterOptions = () => fetch(`${NODE_API_BASE}/maintenance/release-dates/options`)
+    .then((r) => r.json())
+    .then((res) => {
+      if (res && typeof res === 'object' && res.success !== false) {
+        setReleaseDateSyncFilterOpts(res);
+      }
+      return res;
+    })
+    .catch(() => null);
+
+  const startReleaseDateSync = (overrides = {}) => {
     if (releaseDateSyncBusy || releaseDateSyncStatus.running) return;
     setReleaseDateSyncBusy(true);
-    const parsedMinYear = Math.max(1900, Math.min(2100, Number(releaseDateSyncMinYear) || 2024));
+    const effEraMode = overrides.era_mode || 'modern';
+    const isVintage = effEraMode === 'pre_1952_vintage';
+    const effScope = overrides.scope || (isVintage ? 'all' : releaseDateSyncScope);
+    const rawMin = overrides.min_year !== undefined ? overrides.min_year : (isVintage ? vintageStartYear : releaseDateSyncMinYear);
+    const rawMax = overrides.max_year !== undefined ? overrides.max_year : (isVintage ? vintageEndYear : releaseDateSyncMaxYear);
+    const parsedMinYear = rawMin !== '' && rawMin !== null && rawMin !== undefined
+      ? Math.max(1880, Math.min(2100, Number(rawMin)))
+      : (isVintage ? 1886 : MODERN_ERA_CUTOFF_YEAR);
+    const parsedMaxYear = rawMax !== '' && rawMax !== null && rawMax !== undefined && !Number.isNaN(Number(rawMax))
+      ? Math.max(1880, Math.min(2100, Number(rawMax)))
+      : null;
+    const effSports = overrides.sports !== undefined
+      ? overrides.sports
+      : (releaseDateSyncSport ? [releaseDateSyncSport] : []);
+    const effManufacturers = overrides.manufacturers !== undefined
+      ? overrides.manufacturers
+      : (releaseDateSyncManufacturer ? [releaseDateSyncManufacturer] : []);
+    const effReleaseTypes = overrides.release_types !== undefined
+      ? overrides.release_types
+      : (releaseDateSyncReleaseType ? [releaseDateSyncReleaseType] : []);
+    const effIncludeOnDemand = overrides.include_on_demand !== undefined
+      ? Boolean(overrides.include_on_demand)
+      : !releaseDateSyncSkipOnDemand;
+
+    const payloadBody = {
+      force_refresh: overrides.force_refresh !== undefined ? Boolean(overrides.force_refresh) : releaseDateSyncForce,
+      scope: effScope,
+      era_mode: effEraMode,
+      vintage_pre_1952: isVintage,
+      min_year: parsedMinYear,
+      include_on_demand: effIncludeOnDemand,
+    };
+    if (parsedMaxYear !== null) payloadBody.max_year = parsedMaxYear;
+    if (effSports.length > 0) payloadBody.sports = effSports;
+    if (effManufacturers.length > 0) payloadBody.manufacturers = effManufacturers;
+    if (effReleaseTypes.length > 0) payloadBody.release_types = effReleaseTypes;
+
     fetch(`${NODE_API_BASE}/maintenance/release-dates/start`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        force_refresh: releaseDateSyncForce,
-        scope: releaseDateSyncScope,
-        min_year: parsedMinYear,
-      }),
+      body: JSON.stringify(payloadBody),
     })
-      .then((r) => r.json())
-      .then((res) => {
+      .then((r) => r.json().then((res) => ({ ok: r.ok, status: r.status, res })))
+      .then(({ ok, status, res }) => {
+        if (!ok || res?.success === false) {
+          pushNotification('Release Date Sync Error', res?.error || `HTTP ${status}`, 'Maintenance', 'error');
+          return;
+        }
         if (res && typeof res === 'object') {
           releaseDateSyncWasRunningRef.current = Boolean(res.running || res.status === 'running');
           setReleaseDateSyncStatus(res);
-          const scopeDesc = releaseDateSyncScope === 'tracked'
-            ? 'Tracked & Cart Only'
-            : (releaseDateSyncScope === 'modern_directory' ? `Modern Directory (Year >= ${parsedMinYear})` : 'All Directory Sets');
+          const scopeDesc = isVintage
+            ? `Pre-1952 / Vintage Era (${parsedMinYear}–${parsedMaxYear || 1951})`
+            : (effScope === 'tracked'
+              ? 'Tracked & Cart Only'
+              : `Modern Directory (${parsedMinYear}${parsedMaxYear ? `–${parsedMaxYear}` : '+'})`);
           pushNotification(
             'Release Date Sync Started',
-            `${releaseDateSyncForce ? 'Force-refreshing' : 'Filling missing'} release dates (${scopeDesc}).`,
+            `${payloadBody.force_refresh ? 'Force-refreshing' : 'Filling missing'} release dates (${scopeDesc}${effIncludeOnDemand ? '' : ' • Topps NOW/On-Demand skipped'}).`,
             'Maintenance',
             'info'
           );
@@ -6810,12 +6908,431 @@ export default function App() {
   };
 
   useEffect(() => {
-    if (!showMaintenanceWidget && !releaseDateSyncStatus.running) return undefined;
+    const relevantPage = activePage === 'set_scraper' || activePage === 'set_browser' || activePage === 'dev_tools';
+    if (!relevantPage && !showReleaseDateSyncPanel && !showVintageEraPanel && !releaseDateSyncStatus.running) return undefined;
     fetchReleaseDateSyncStatus();
+    if (showReleaseDateSyncPanel || showVintageEraPanel) {
+      fetchReleaseDateSyncFilterOptions();
+    }
     if (!releaseDateSyncStatus.running) return undefined;
     const timer = setInterval(fetchReleaseDateSyncStatus, 1200);
     return () => clearInterval(timer);
-  }, [showMaintenanceWidget, releaseDateSyncStatus.running]);
+  }, [activePage, showReleaseDateSyncPanel, showVintageEraPanel, releaseDateSyncStatus.running]);
+
+  const openOrphanPairingModal = (batchName) => {
+    const cleanName = String(batchName || '').trim();
+    if (!cleanName) return;
+    setOrphanModalBatch(cleanName);
+    setOrphanModalOpen(true);
+    setOrphanModalLoading(true);
+    setOrphanModalError('');
+    setOrphanSelectedFront('');
+    setOrphanStagedPairs([]);
+    setOrphanStagedFrontOnly([]);
+    setOrphanLastSavedCount(0);
+    fetch(`${NODE_API_BASE}/batches/orphans?batch=${encodeURIComponent(cleanName)}`)
+      .then((r) => r.json().then((res) => ({ ok: r.ok, status: r.status, res })))
+      .then(({ ok, status, res }) => {
+        if (!ok || res?.success === false) {
+          setOrphanModalError(res?.error || `HTTP ${status}`);
+          setOrphanModalData(null);
+        } else {
+          setOrphanModalData(res);
+        }
+      })
+      .catch((err) => {
+        setOrphanModalError(err?.message || 'Failed to load orphan scans.');
+        setOrphanModalData(null);
+      })
+      .finally(() => setOrphanModalLoading(false));
+  };
+
+  const handleSaveOrphanPairings = () => {
+    if (!orphanModalBatch || orphanModalSaving) return;
+    if (orphanStagedPairs.length === 0 && orphanStagedFrontOnly.length === 0) return;
+    setOrphanModalSaving(true);
+    setOrphanModalError('');
+    fetch(`${NODE_API_BASE}/batches/pair-orphans`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        batchName: orphanModalBatch,
+        pairs: orphanStagedPairs.map((p) => ({ front: p.front, back: p.back })),
+        front_only: orphanStagedFrontOnly,
+      }),
+    })
+      .then((r) => r.json().then((res) => ({ ok: r.ok, status: r.status, res })))
+      .then(({ ok, status, res }) => {
+        if (!ok || res?.success === false) {
+          setOrphanModalError(res?.error || `HTTP ${status}`);
+          return;
+        }
+        const savedCnt = (res.paired_units || []).length + (res.front_only_units || []).length;
+        setOrphanLastSavedCount((prev) => prev + savedCnt);
+        setOrphanStagedPairs([]);
+        setOrphanStagedFrontOnly([]);
+        setOrphanSelectedFront('');
+        setOrphanModalData((prev) => ({
+          ...(prev || {}),
+          batch_name: res.batch_name || orphanModalBatch,
+          batch_dir: res.batch_dir || prev?.batch_dir || '',
+          orphan_count: res.remaining_orphan_count ?? 0,
+          orphans: Array.isArray(res.remaining_orphans) ? res.remaining_orphans : [],
+        }));
+        if (Array.isArray(res.incomingScans)) setIncomingScans(res.incomingScans);
+        if (Array.isArray(res.batches)) setBatches(res.batches);
+        pushNotification(
+          'Orphan Scans Paired',
+          `Saved ${savedCnt} paired unit${savedCnt === 1 ? '' : 's'} in ${res.batch_name || orphanModalBatch} (${res.remaining_orphan_count ?? 0} orphan remaining).`,
+          'Batch Monitor',
+          'success'
+        );
+      })
+      .catch((err) => setOrphanModalError(err?.message || 'Failed to save orphan pairings.'))
+      .finally(() => setOrphanModalSaving(false));
+  };
+
+  const renderReleaseDateSyncAndVintagePanels = (targetQueueMapForVintage = null) => {
+    const optSports = (releaseDateSyncFilterOpts?.sports && releaseDateSyncFilterOpts.sports.length > 0)
+      ? releaseDateSyncFilterOpts.sports
+      : ALL_TCDB_SPORTS;
+    const optManufacturers = Array.from(new Set([
+      ...(releaseDateSyncFilterOpts?.manufacturers || []),
+      ...directoryRows.map((d) => d.Manufacturer).filter(Boolean),
+    ])).sort();
+    const optReleaseTypes = (releaseDateSyncFilterOpts?.release_types && releaseDateSyncFilterOpts.release_types.length > 0)
+      ? releaseDateSyncFilterOpts.release_types
+      : ['Flagship / Retail', 'Chrome / Hobby', 'Factory / Box Set', 'On-Demand / Topps NOW', 'Vintage', 'Other'];
+    const st = releaseDateSyncStatus || {};
+    const tot = Number(st.total || 0);
+    const proc = Number(st.processed || 0);
+    const pct = tot > 0 ? Math.min(100, Math.round((proc / tot) * 100)) : 0;
+    const logsArr = Array.isArray(st.logs) ? st.logs : [];
+    const showStatusBox = (st.status && st.status !== 'idle') || logsArr.length > 0;
+    const vintageSteps = (vintageCrawlSports || []).reduce((acc, sp) => {
+      const floorYr = SPORT_FIRST_CARD_YEAR[sp] || 1886;
+      if (floorYr >= MODERN_ERA_CUTOFF_YEAR) return acc;
+      const effStart = Math.max(Math.min(Number(vintageStartYear) || 1886, Number(vintageEndYear) || 1951), floorYr);
+      const effEnd = Math.min(MODERN_ERA_CUTOFF_YEAR - 1, Math.max(Number(vintageStartYear) || 1886, Number(vintageEndYear) || 1951));
+      return acc + (effEnd >= effStart ? effEnd - effStart + 1 : 0);
+    }, 0);
+
+    return (
+      <>
+        {showReleaseDateSyncPanel && (
+          <div className="p-3.5 bg-slate-950/90 border border-sky-500/40 rounded-xl space-y-3 shrink-0 shadow-lg">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <div className="text-xs font-bold text-sky-300">📅 Release Date Sync &amp; Modern-Era Filters</div>
+                <div className="text-[10.5px] text-slate-400">
+                  Syncs TCDB release dates across Checklist Builder &amp; Set Browser (Modern Era ≥ {MODERN_ERA_CUTOFF_YEAR}, sport-era guardrails enforced, Topps NOW / On-Demand skipped by default).
+                </div>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <div className="inline-flex rounded-xl bg-slate-900 border border-slate-700 p-0.5 text-[11px]">
+                  <button
+                    type="button"
+                    disabled={st.running}
+                    onClick={() => setReleaseDateSyncForce(false)}
+                    className={`px-2.5 py-1 rounded-lg font-bold transition ${!releaseDateSyncForce ? 'bg-sky-700 text-white' : 'text-slate-400 hover:text-slate-200'}`}
+                  >
+                    Fill Missing Only
+                  </button>
+                  <button
+                    type="button"
+                    disabled={st.running}
+                    onClick={() => setReleaseDateSyncForce(true)}
+                    className={`px-2.5 py-1 rounded-lg font-bold transition ${releaseDateSyncForce ? 'bg-amber-600 text-white' : 'text-slate-400 hover:text-slate-200'}`}
+                  >
+                    Force Refresh All
+                  </button>
+                </div>
+                <button
+                  type="button"
+                  disabled={releaseDateSyncBusy || st.running}
+                  onClick={() => startReleaseDateSync({ era_mode: 'modern' })}
+                  className="px-3 py-1.5 rounded-xl bg-emerald-700 hover:bg-emerald-600 disabled:opacity-45 text-white font-bold text-xs shadow"
+                >
+                  {st.running ? '⏳ Syncing...' : '▶ Run Modern Sync'}
+                </button>
+                <button
+                  type="button"
+                  disabled={releaseDateSyncBusy || !st.running}
+                  onClick={stopReleaseDateSync}
+                  className="px-3 py-1.5 rounded-xl bg-rose-700 hover:bg-rose-600 disabled:opacity-40 text-white font-bold text-xs shadow"
+                >
+                  ⏹ Stop
+                </button>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-2 md:grid-cols-6 gap-2 text-[11px] pt-1 border-t border-slate-800/80">
+              <div>
+                <label className="block text-[10px] text-slate-400 mb-1">Scope</label>
+                <select
+                  disabled={st.running}
+                  value={releaseDateSyncScope}
+                  onChange={(e) => setReleaseDateSyncScope(e.target.value)}
+                  className="w-full px-2 py-1.5 rounded-lg bg-slate-900 border border-slate-700 text-slate-100 text-xs"
+                >
+                  <option value="tracked">Tracked &amp; Cart Only</option>
+                  <option value="modern_directory">Modern Directory (≥ Min Yr)</option>
+                  <option value="all">All Modern Directory</option>
+                </select>
+              </div>
+              <div>
+                <label className="block text-[10px] text-slate-400 mb-1">Sport</label>
+                <select
+                  disabled={st.running}
+                  value={releaseDateSyncSport}
+                  onChange={(e) => setReleaseDateSyncSport(e.target.value)}
+                  className="w-full px-2 py-1.5 rounded-lg bg-slate-900 border border-slate-700 text-slate-100 text-xs"
+                >
+                  <option value="">All Sports</option>
+                  {optSports.map((sp) => (
+                    <option key={sp} value={sp}>{sp} ({SPORT_FIRST_CARD_YEAR[sp] || 1952}+)</option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label className="block text-[10px] text-slate-400 mb-1">Manufacturer</label>
+                <select
+                  disabled={st.running}
+                  value={releaseDateSyncManufacturer}
+                  onChange={(e) => setReleaseDateSyncManufacturer(e.target.value)}
+                  className="w-full px-2 py-1.5 rounded-lg bg-slate-900 border border-slate-700 text-slate-100 text-xs"
+                >
+                  <option value="">All Manufacturers</option>
+                  {optManufacturers.map((m) => <option key={m} value={m}>{m}</option>)}
+                </select>
+              </div>
+              <div>
+                <label className="block text-[10px] text-slate-400 mb-1">Release Type</label>
+                <select
+                  disabled={st.running}
+                  value={releaseDateSyncReleaseType}
+                  onChange={(e) => setReleaseDateSyncReleaseType(e.target.value)}
+                  className="w-full px-2 py-1.5 rounded-lg bg-slate-900 border border-slate-700 text-slate-100 text-xs"
+                >
+                  <option value="">All Release Types</option>
+                  {optReleaseTypes.map((rt) => <option key={rt} value={rt}>{rt}</option>)}
+                </select>
+              </div>
+              <div>
+                <label className="block text-[10px] text-slate-400 mb-1">Min Year (≥ {MODERN_ERA_CUTOFF_YEAR})</label>
+                <input
+                  type="number"
+                  min={MODERN_ERA_CUTOFF_YEAR}
+                  max="2035"
+                  disabled={st.running}
+                  value={releaseDateSyncMinYear}
+                  onChange={(e) => setReleaseDateSyncMinYear(e.target.value)}
+                  className="w-full px-2 py-1.5 rounded-lg bg-slate-900 border border-slate-700 text-white font-mono text-xs"
+                />
+              </div>
+              <div>
+                <label className="block text-[10px] text-slate-400 mb-1">Max Year (optional)</label>
+                <input
+                  type="number"
+                  min={MODERN_ERA_CUTOFF_YEAR}
+                  max="2035"
+                  placeholder="Any"
+                  disabled={st.running}
+                  value={releaseDateSyncMaxYear}
+                  onChange={(e) => setReleaseDateSyncMaxYear(e.target.value)}
+                  className="w-full px-2 py-1.5 rounded-lg bg-slate-900 border border-slate-700 text-white font-mono text-xs"
+                />
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+              <label className="inline-flex items-center gap-2 text-slate-200 font-semibold cursor-pointer">
+                <input
+                  type="checkbox"
+                  disabled={st.running}
+                  checked={releaseDateSyncSkipOnDemand}
+                  onChange={(e) => setReleaseDateSyncSkipOnDemand(e.target.checked)}
+                />
+                <span>🚫 Skip Topps NOW / On-Demand / Project 2020 / Living Set / Panini Instant (recommended)</span>
+              </label>
+              <span className="text-[10.5px] text-slate-400">
+                Pre-1952 sets are automatically excluded here — use <span className="text-amber-300 font-semibold">Pre-1952 / Vintage Era</span> to opt in.
+              </span>
+            </div>
+
+            {showStatusBox && (
+              <div className="space-y-2 pt-1 border-t border-slate-800/80">
+                <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className={`px-2 py-0.5 rounded-full font-bold border text-[10px] uppercase ${
+                      st.status === 'running'
+                        ? 'bg-sky-950/90 border-sky-500/60 text-sky-200'
+                        : st.status === 'completed'
+                          ? 'bg-emerald-950/90 border-emerald-500/60 text-emerald-200'
+                          : st.status === 'stopped'
+                            ? 'bg-amber-950/90 border-amber-500/60 text-amber-200'
+                            : 'bg-rose-950/90 border-rose-500/60 text-rose-200'
+                    }`}>
+                      {st.status || 'idle'} {st.era_mode === 'pre_1952_vintage' ? '• VINTAGE' : ''}
+                    </span>
+                    <span className="font-mono text-slate-300">{proc}/{tot} ({pct}%)</span>
+                    {st.current_set && (
+                      <span className="text-sky-300 truncate max-w-[280px]" title={st.current_set}>• {st.current_set}</span>
+                    )}
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2 font-mono text-[10.5px]">
+                    <span className="text-emerald-300">Updated: {st.updated || 0}</span>
+                    <span className="text-slate-400">Skipped: {st.skipped || 0}</span>
+                    {Number(st.skipped_on_demand || 0) > 0 && <span className="text-amber-300">On-Demand: {st.skipped_on_demand}</span>}
+                    {Number(st.skipped_pre_modern || 0) > 0 && <span className="text-violet-300">Pre-1952: {st.skipped_pre_modern}</span>}
+                    {Number(st.skipped_sport_era || 0) > 0 && <span className="text-cyan-300">Era-Guard: {st.skipped_sport_era}</span>}
+                    <span className="text-amber-300">Missing: {st.not_found || 0}</span>
+                    <span className="text-rose-300">Errors: {st.errors || 0}</span>
+                  </div>
+                </div>
+                <div className="w-full h-2 rounded-full bg-slate-900 border border-slate-800 overflow-hidden">
+                  <div
+                    className={`h-full transition-all duration-300 ${st.status === 'stopped' ? 'bg-amber-500' : (st.status === 'error' ? 'bg-rose-500' : 'bg-sky-500')}`}
+                    style={{ width: `${pct}%` }}
+                  />
+                </div>
+                {logsArr.length > 0 && (
+                  <div className="max-h-28 overflow-y-auto rounded-lg bg-slate-900/90 border border-slate-800 p-2 font-mono text-[10.5px] text-slate-300 space-y-0.5">
+                    {logsArr.slice(-12).map((ln, idx) => (
+                      <div key={idx} className="truncate" title={ln}>{ln}</div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        )}
+
+        {showVintageEraPanel && (
+          <div className="p-3.5 bg-amber-950/20 border border-amber-500/45 rounded-xl space-y-3 shrink-0 shadow-lg">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <div className="text-xs font-extrabold text-amber-300">🏛️ Vintage / Pre-1952 Era Sync &amp; Scrape (Explicit Opt-In Silo)</div>
+                <div className="text-[10.5px] text-amber-100/80">
+                  Pre-1952 and pre-sport-card-era sets NEVER run in standard syncs or directory/checklist scrapes. Use these controls only when you explicitly want vintage sets (sport-era plausibility floors still apply, e.g., Racing/F1 ≥ 1950, Basketball ≥ 1948, Football ≥ 1933, Hockey ≥ 1910).
+                </div>
+              </div>
+              <span className="px-2 py-0.5 rounded-full bg-amber-950 border border-amber-600/70 text-amber-200 text-[10px] font-bold uppercase">
+                Opt-In Only • &lt; 1952
+              </span>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-1.5">
+              {ALL_TCDB_SPORTS.filter((sp) => (SPORT_FIRST_CARD_YEAR[sp] || 1952) < MODERN_ERA_CUTOFF_YEAR).map((sp) => {
+                const activeSp = (vintageCrawlSports || []).includes(sp);
+                const minYr = SPORT_FIRST_CARD_YEAR[sp] || 1886;
+                return (
+                  <button
+                    key={sp}
+                    type="button"
+                    onClick={() => setVintageCrawlSports((prev) => (prev.includes(sp) ? prev.filter((x) => x !== sp) : [...prev, sp]))}
+                    className={`px-2.5 py-1 rounded-lg border text-xs font-semibold transition ${activeSp ? 'bg-amber-700/80 border-amber-400 text-white' : 'bg-slate-900 border-slate-700 text-slate-400 hover:text-slate-200'}`}
+                  >
+                    {activeSp ? '☑️' : '⬜'} {sp} <span className="font-mono text-[10px] opacity-80">({minYr}–1951)</span>
+                  </button>
+                );
+              })}
+              <span className="text-[10px] text-slate-400 ml-1">
+                (Sports without Pre-1952 cards like MMA/Wrestling are excluded automatically.)
+              </span>
+            </div>
+
+            <div className="flex flex-wrap items-end gap-3 text-xs">
+              <div>
+                <label className="block text-[10px] text-amber-200/80 mb-1">Vintage Start Year</label>
+                <input
+                  type="number"
+                  min="1880"
+                  max="1951"
+                  value={vintageStartYear}
+                  onChange={(e) => setVintageStartYear(Math.min(1951, parseInt(e.target.value, 10) || 1886))}
+                  className="w-24 px-2 py-1.5 rounded-lg bg-slate-950 border border-amber-600/50 text-white font-mono text-xs"
+                />
+              </div>
+              <div>
+                <label className="block text-[10px] text-amber-200/80 mb-1">Vintage End Year (&lt; 1952)</label>
+                <input
+                  type="number"
+                  min="1880"
+                  max="1951"
+                  value={vintageEndYear}
+                  onChange={(e) => setVintageEndYear(Math.min(1951, parseInt(e.target.value, 10) || 1951))}
+                  className="w-24 px-2 py-1.5 rounded-lg bg-slate-950 border border-amber-600/50 text-white font-mono text-xs"
+                />
+              </div>
+              <button
+                type="button"
+                disabled={releaseDateSyncBusy || st.running}
+                onClick={() => startReleaseDateSync({
+                  era_mode: 'pre_1952_vintage',
+                  scope: 'all',
+                  min_year: vintageStartYear,
+                  max_year: Math.min(1951, Number(vintageEndYear) || 1951),
+                  sports: vintageCrawlSports,
+                })}
+                className="px-3 py-1.5 rounded-xl bg-amber-700 hover:bg-amber-600 disabled:opacity-45 text-white font-bold text-xs shadow"
+              >
+                📅 Sync Pre-1952 Release Dates
+              </button>
+              <button
+                type="button"
+                disabled={vintageSteps <= 0}
+                onClick={() => {
+                  const sy = Math.min(Number(vintageStartYear) || 1886, Math.min(1951, Number(vintageEndYear) || 1951));
+                  const ey = Math.min(1951, Math.max(Number(vintageStartYear) || 1886, Number(vintageEndYear) || 1951));
+                  triggerJob(
+                    'set_browser',
+                    `Pre-1952 Vintage Directory Crawl (${vintageCrawlSports.join(', ')} ${sy}-${ey})`,
+                    'crawl_tcdb_directory',
+                    {
+                      sports: vintageCrawlSports,
+                      start_year: sy,
+                      end_year: ey,
+                      era_mode: 'pre_1952_vintage',
+                      vintage_pre_1952: true,
+                      fetch_set_image_pct: !!crawlOpts.fetchImagePct,
+                      max_image_pct_fetches: 0,
+                      estimated_total: Math.max(1, vintageSteps),
+                    }
+                  );
+                }}
+                className="px-3 py-1.5 rounded-xl bg-amber-900/90 hover:bg-amber-800 border border-amber-500/70 disabled:opacity-40 text-amber-100 font-bold text-xs"
+              >
+                🕷️ Crawl Pre-1952 Directory ({vintageSteps} pg)
+              </button>
+              {targetQueueMapForVintage && (
+                <button
+                  type="button"
+                  onClick={() => triggerJob(
+                    'set_scraper',
+                    'Pre-1952 Vintage Checklists Scrape',
+                    'tcdb_checklist_scrape',
+                    {
+                      selected_tcdb_sets: targetQueueMapForVintage,
+                      clean_slate_reset: cleanSlateChecklists,
+                      incremental: !forceFullReverify,
+                      force_refresh: forceFullReverify,
+                      era_mode: 'pre_1952_vintage',
+                      vintage_pre_1952: true,
+                      estimated_total: Math.max(1, Object.keys(targetQueueMapForVintage).length),
+                    }
+                  )}
+                  className="px-3 py-1.5 rounded-xl bg-slate-900 hover:bg-amber-950 border border-amber-600/70 text-amber-200 font-bold text-xs"
+                >
+                  🏛️ Scrape Pre-1952 Tracked Checklists
+                </button>
+              )}
+            </div>
+          </div>
+        )}
+      </>
+    );
+  };
 
   const runInventoryNameAudit = (silent = false) => {
     setNameAuditLoading(true);
@@ -7709,7 +8226,7 @@ export default function App() {
   useEffect(() => { setBatchPage(1); }, [activeBatchName, batchReviewFilter, batchConfFilter, batchSubsetFilter, batchSearchQ]);
 
   useEffect(() => {
-    if (activePage === 'general_settings' && devMode) {
+    if (activePage === 'dev_tools' || (activePage === 'general_settings' && devMode)) {
       fetch(`${NODE_API_BASE}/rate-learner`).then((r) => r.json()).then((rl) => rl && setRateLearnerStats(rl)).catch(() => {});
     }
   }, [activePage, devMode]);
@@ -8403,20 +8920,34 @@ export default function App() {
 
   useEffect(() => {
     if (activePage !== 'about') return;
-    fetch(`${NODE_API_BASE}/updater/config`)
+    fetch(`${NODE_API_BASE}/updater/timeline?includeRemote=false`)
       .then((r) => r.json())
       .then((res) => {
-        if (res && res.config) {
-          const c = res.config;
-          setGhConfig((prev) => ({
+        if (res && typeof res === 'object') {
+          setUpdaterTimeline(res);
+          setUpdaterInfo((prev) => ({
             ...prev,
-            repo: c.repo || '',
-            channel: c.channel || 'beta',
-            tokenInput: '',
-            hasToken: Boolean(c.has_token),
-            tokenSource: c.token_source || '',
-            maskedToken: c.github_token_masked || '',
+            current_version: res.current_version || prev.current_version || APP_VERSION,
+            current_release_date: res.current_release_date || prev.current_release_date || '',
+            current_release_title: res.current_release_title || prev.current_release_title || '',
+            latest_version: res.latest_version || prev.latest_version || APP_VERSION,
+            update_available: Boolean(res.update_available),
+            releases: Array.isArray(res.releases) ? res.releases : (prev.releases || []),
+            snapshots: Array.isArray(res.snapshots) ? res.snapshots : (prev.snapshots || []),
+            archived_snapshots_count: res.archived_snapshots_count ?? prev.archived_snapshots_count ?? 0,
           }));
+          if (res.config) {
+            const c = res.config;
+            setGhConfig((prev) => ({
+              ...prev,
+              repo: c.repo || '',
+              channel: c.channel || 'beta',
+              tokenInput: '',
+              hasToken: Boolean(c.has_token),
+              tokenSource: c.token_source || '',
+              maskedToken: c.github_token_masked || '',
+            }));
+          }
         }
       })
       .catch(() => {});
@@ -8480,6 +9011,22 @@ export default function App() {
       .then((res) => {
         if (res.success) {
           setGhReleaseInfo(res);
+          if (res.timeline || Array.isArray(res.releases)) {
+            const nextTimeline = res.timeline || {
+              current_version: res.current_version || APP_VERSION,
+              latest_version: res.latest_version || res.current_version || APP_VERSION,
+              update_available: Boolean(res.update_available),
+              releases: res.releases || [],
+            };
+            setUpdaterTimeline((prev) => ({ ...(prev || {}), ...nextTimeline }));
+            setUpdaterInfo((prev) => ({
+              ...prev,
+              current_version: nextTimeline.current_version || prev.current_version || APP_VERSION,
+              latest_version: nextTimeline.latest_version || prev.latest_version,
+              update_available: Boolean(res.update_available),
+              releases: Array.isArray(nextTimeline.releases) ? nextTimeline.releases : (prev.releases || []),
+            }));
+          }
           pushNotification(
             res.update_available ? 'GitHub Update Available' : 'GitHub Releases Up to Date',
             res.update_available ? `v${res.latest_version} is available (current: v${res.current_version}).` : `Running latest ${res.channel} release (v${res.current_version}).`,
@@ -9331,7 +9878,13 @@ export default function App() {
               return (
                 <div key={cat.id} className="space-y-1">
                   <button
-                    onClick={() => setToggledCats((prev) => ({ ...prev, [cat.id]: !isCatExpanded }))}
+                    onClick={() => {
+                      if (cat.directPage) {
+                        setActivePage(cat.directPage);
+                      } else {
+                        setToggledCats((prev) => ({ ...prev, [cat.id]: !isCatExpanded }));
+                      }
+                    }}
                     className={`relative w-full flex items-center ${navExpanded ? 'justify-between px-2' : 'justify-center'} py-1.5 rounded-xl border transition-all duration-150 ${
                       isCatActive ? `${skin.accentActive} shadow-md border-l-4` : 'border-transparent hover:bg-slate-800/70 text-slate-300'
                     }`}
@@ -9348,10 +9901,10 @@ export default function App() {
                       </div>
                       {navExpanded && <span className="text-xs font-bold truncate">{cat.label}</span>}
                     </div>
-                    {navExpanded && <span className="text-xs opacity-70">{isCatExpanded ? '⌄' : '›'}</span>}
+                    {navExpanded && !cat.directPage && <span className="text-xs opacity-70">{isCatExpanded ? '⌄' : '›'}</span>}
                   </button>
 
-                  {isCatExpanded && (
+                  {!cat.directPage && isCatExpanded && (
                     <div className="pl-3 space-y-1">
                       {visibleItems.map((item) => {
                         const isAct = activePage === item.id;
@@ -10926,14 +11479,21 @@ export default function App() {
                               {bp}
                             </span>
                           ))}
-                          {sumOrphans > 0 && (
-                            <span
-                              title={orphanNames.slice(0, 12).join('\n')}
-                              className="px-2 py-0.5 rounded-full bg-amber-950/80 border border-amber-500/70 text-amber-300 font-semibold"
-                            >
-                              ⚠️ {sumOrphans} orphan file{sumOrphans === 1 ? '' : 's'} skipped
-                            </span>
-                          )}
+                          {sumOrphans > 0 && (() => {
+                            const firstOrphanBatch = (selectedIncomingBatch !== 'ALL'
+                              ? targetBatches.find((b) => Number(b.orphanCount || 0) > 0)
+                              : null) || targetBatches.find((b) => Number(b.orphanCount || 0) > 0);
+                            return (
+                              <button
+                                type="button"
+                                onClick={() => firstOrphanBatch && openOrphanPairingModal(firstOrphanBatch.batchName)}
+                                title={`${orphanNames.slice(0, 12).join('\n')}\n\nClick to open Match Orphan Scans`}
+                                className="px-2.5 py-0.5 rounded-full bg-amber-950/90 hover:bg-amber-900 border border-amber-500/80 text-amber-200 font-bold cursor-pointer transition shadow-sm"
+                              >
+                                ⚠️ {sumOrphans} orphan file{sumOrphans === 1 ? '' : 's'} — Click to Pair
+                              </button>
+                            );
+                          })()}
                         </div>
                       );
                     })()}
@@ -11353,8 +11913,12 @@ export default function App() {
                                 )}
                                 {Number(b.orphan_count || b.orphanCount || 0) > 0 && (
                                   <span
-                                    title={(Array.isArray(b.orphans) ? b.orphans : []).slice(0, 10).map((o) => `${o.file || o.fileName || 'file'}: ${o.reason || 'unpaired'}`).join('\n') || 'Orphan scan files skipped during ingest'}
-                                    className="font-mono text-[10px] px-1.5 py-0.5 rounded bg-amber-950/90 border border-amber-500/70 text-amber-200 font-bold"
+                                    role="button"
+                                    tabIndex={0}
+                                    onClick={(e) => { e.stopPropagation(); openOrphanPairingModal(b.batchName); }}
+                                    onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); e.stopPropagation(); openOrphanPairingModal(b.batchName); } }}
+                                    title={`${(Array.isArray(b.orphans) ? b.orphans : []).slice(0, 10).map((o) => `${o.file || o.fileName || 'file'}: ${o.reason || 'unpaired'}`).join('\n') || 'Orphan scan files skipped during ingest'}\n\nClick to pair orphan scans`}
+                                    className="font-mono text-[10px] px-1.5 py-0.5 rounded bg-amber-950/90 hover:bg-amber-800 border border-amber-500/80 text-amber-200 font-bold cursor-pointer transition"
                                   >
                                     ⚠️ {Number(b.orphan_count || b.orphanCount)} orphan
                                   </span>
@@ -11418,12 +11982,14 @@ export default function App() {
                             {Number(currentBatchObj?.orphan_count || currentBatchObj?.orphanCount || 0) > 0 && (
                               <>
                                 <span className="text-slate-600">•</span>
-                                <span
-                                  title={(Array.isArray(currentBatchObj?.orphans) ? currentBatchObj.orphans : []).map((o) => `${o.file || o.fileName || 'file'} (${o.reason || 'unpaired'})`).join('\n')}
-                                  className="px-2 py-0.5 rounded-full bg-amber-950/90 border border-amber-500/70 text-amber-200 font-bold text-[10px] cursor-help"
+                                <button
+                                  type="button"
+                                  onClick={() => openOrphanPairingModal(currentBatchObj.batchName)}
+                                  title={`${(Array.isArray(currentBatchObj?.orphans) ? currentBatchObj.orphans : []).map((o) => `${o.file || o.fileName || 'file'} (${o.reason || 'unpaired'})`).join('\n')}\n\nClick to manually pair Front & Back orphan scans`}
+                                  className="px-2.5 py-0.5 rounded-full bg-amber-950/95 hover:bg-amber-900 border border-amber-500/80 text-amber-200 font-bold text-[10px] cursor-pointer transition"
                                 >
-                                  ⚠️ {Number(currentBatchObj.orphan_count || currentBatchObj.orphanCount)} Orphan Scan{Number(currentBatchObj.orphan_count || currentBatchObj.orphanCount) === 1 ? '' : 's'} Skipped
-                                </span>
+                                  ⚠️ {Number(currentBatchObj.orphan_count || currentBatchObj.orphanCount)} Orphan Scan{Number(currentBatchObj.orphan_count || currentBatchObj.orphanCount) === 1 ? '' : 's'} — Match Orphans
+                                </button>
                               </>
                             )}
                           </div>
@@ -13557,14 +14123,31 @@ export default function App() {
                           🔄 Force Full Re-Verify (Ignore Incremental Checkpoints)
                         </label>
                       </div>
-                      <button
-                        onClick={() => fetchScraperPlanPreview(planPreviewMode, targetScraperQueueMap)}
-                        disabled={planPreviewLoading}
-                        className="px-3 py-1.5 rounded-xl bg-sky-700/80 hover:bg-sky-600 disabled:opacity-50 text-white font-bold text-xs border border-sky-500/40"
-                      >
-                        {planPreviewLoading ? '⏳ Computing Plan...' : '📋 Preview Plan (Dry Run)'}
-                      </button>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => setShowReleaseDateSyncPanel((v) => !v)}
+                          className={`px-3 py-1.5 rounded-xl border text-xs font-bold transition ${showReleaseDateSyncPanel ? skin.accentActive : 'bg-slate-800 hover:bg-slate-700 border-slate-700 text-sky-300'}`}
+                        >
+                          📅 Release Date Sync {showReleaseDateSyncPanel ? '⌄' : '›'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setShowVintageEraPanel((v) => !v)}
+                          className={`px-3 py-1.5 rounded-xl border text-xs font-bold transition ${showVintageEraPanel ? 'bg-amber-800/90 border-amber-400 text-white' : 'bg-amber-950/60 hover:bg-amber-900/80 border-amber-600/60 text-amber-200'}`}
+                        >
+                          🏛️ Pre-1952 / Vintage Era {showVintageEraPanel ? '⌄' : '›'}
+                        </button>
+                        <button
+                          onClick={() => fetchScraperPlanPreview(planPreviewMode, targetScraperQueueMap)}
+                          disabled={planPreviewLoading}
+                          className="px-3 py-1.5 rounded-xl bg-sky-700/80 hover:bg-sky-600 disabled:opacity-50 text-white font-bold text-xs border border-sky-500/40"
+                        >
+                          {planPreviewLoading ? '⏳ Computing Plan...' : '📋 Preview Plan (Dry Run)'}
+                        </button>
+                      </div>
                     </div>
+                    {renderReleaseDateSyncAndVintagePanels(targetScraperQueueMap)}
                     <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-5 gap-2">
                       <button onClick={() => triggerJob('set_scraper', `Build Checklists Only (${scopeLbl})`, 'tcdb_checklist_scrape', { selected_tcdb_sets: targetScraperQueueMap, clean_slate_reset: cleanSlateChecklists, incremental: !forceFullReverify, force_refresh: forceFullReverify, estimated_total: Math.max(1, targetCount) })} className="py-2.5 px-3 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xs">
                         🏛️ Checklists Only ({scopeLbl})
@@ -14075,6 +14658,22 @@ export default function App() {
                           📅 Release Date{dirSortBy === 'Release_Date' ? (dirSortDir === 'asc' ? ' ▲' : ' ▼') : ''}
                         </button>
                         <button
+                          type="button"
+                          onClick={() => setShowReleaseDateSyncPanel((v) => !v)}
+                          title="Sync TCDB Release Dates with Manufacturer, Sport, Release Type, Year range, and Topps NOW / On-Demand skip filters"
+                          className={`px-3 py-1.5 rounded-xl border text-xs font-bold transition ${showReleaseDateSyncPanel ? skin.accentActive : 'bg-slate-800 hover:bg-slate-700 border-slate-700 text-sky-300'}`}
+                        >
+                          📅 Sync Dates {showReleaseDateSyncPanel ? '⌄' : '›'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setShowVintageEraPanel((v) => !v)}
+                          title="Opt-in Pre-1952 / Vintage Era Release Date Sync & Directory Crawl (never runs automatically)"
+                          className={`px-3 py-1.5 rounded-xl border text-xs font-bold transition ${showVintageEraPanel ? 'bg-amber-800/90 border-amber-400 text-white' : 'bg-amber-950/60 hover:bg-amber-900/80 border-amber-600/60 text-amber-200'}`}
+                        >
+                          🏛️ Pre-1952 Era {showVintageEraPanel ? '⌄' : '›'}
+                        </button>
+                        <button
                           onClick={() => { setShowCrawlWidget(!showCrawlWidget); setShowQuickAddWidget(false); }}
                           className={`px-3 py-1.5 rounded-xl border text-xs font-bold transition ${showCrawlWidget ? skin.accentActive : 'bg-slate-800 hover:bg-slate-700 border-slate-700 text-sky-300'}`}
                         >
@@ -14083,7 +14682,9 @@ export default function App() {
                       </div>
                     </div>
 
-                    {/* POP-DOWN: FULL CRAWL DIRECTORY OPTIONS PANEL */}
+                    {renderReleaseDateSyncAndVintagePanels(null)}
+
+                    {/* POP-DOWN: FULL CRAWL DIRECTORY OPTIONS PANEL (MODERN ERA >= 1952) */}
                     {showCrawlWidget && (
                       <div className="p-4 bg-slate-950/90 border border-sky-500/35 rounded-xl space-y-3 shrink-0 shadow-lg">
                         <div className="flex flex-wrap items-center justify-between gap-2">
@@ -14117,32 +14718,32 @@ export default function App() {
 
                         <div className="grid grid-cols-1 md:grid-cols-12 gap-3 items-end">
                           <div className="md:col-span-2">
-                            <label className="block text-[10.5px] text-slate-400 mb-1">Start Year</label>
+                            <label className="block text-[10.5px] text-slate-400 mb-1">Start Year (≥ {MODERN_ERA_CUTOFF_YEAR})</label>
                             <input
-                              type="number" min="1880" max={curCalYear + 1}
-                              value={crawlOpts.startYear}
-                              onChange={(e) => setCrawlOpts((p) => ({ ...p, startYear: parseInt(e.target.value, 10) || 1900 }))}
+                              type="number" min={MODERN_ERA_CUTOFF_YEAR} max={curCalYear + 1}
+                              value={Math.max(MODERN_ERA_CUTOFF_YEAR, Number(crawlOpts.startYear) || MODERN_ERA_CUTOFF_YEAR)}
+                              onChange={(e) => setCrawlOpts((p) => ({ ...p, startYear: Math.max(MODERN_ERA_CUTOFF_YEAR, parseInt(e.target.value, 10) || MODERN_ERA_CUTOFF_YEAR) }))}
                               className="w-full bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs font-mono"
                             />
                           </div>
                           <div className="md:col-span-2">
                             <label className="block text-[10.5px] text-slate-400 mb-1">End Year</label>
                             <input
-                              type="number" min="1880" max={curCalYear + 1}
+                              type="number" min={MODERN_ERA_CUTOFF_YEAR} max={curCalYear + 1}
                               value={crawlOpts.endYear}
-                              onChange={(e) => setCrawlOpts((p) => ({ ...p, endYear: parseInt(e.target.value, 10) || curCalYear }))}
+                              onChange={(e) => setCrawlOpts((p) => ({ ...p, endYear: Math.max(MODERN_ERA_CUTOFF_YEAR, parseInt(e.target.value, 10) || curCalYear) }))}
                               className="w-full bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs font-mono"
                             />
                           </div>
                           <div className="md:col-span-4 space-y-1">
-                            <div className="text-[10.5px] text-slate-400">Quick Year Range Presets</div>
+                            <div className="text-[10.5px] text-slate-400">Quick Modern Year Range Presets (Pre-1952 in Vintage Silo)</div>
                             <div className="flex flex-wrap gap-1">
                               {[
                                 [`${curCalYear}–${curCalYear + 1}`, curCalYear, curCalYear + 1],
                                 ['2020–Now', 2020, curCalYear],
                                 ['2000–Now', 2000, curCalYear],
                                 ['1980–Now', 1980, curCalYear],
-                                ['Full (1880–Now)', 1880, curCalYear],
+                                ['Modern (1952–Now)', MODERN_ERA_CUTOFF_YEAR, curCalYear],
                               ].map(([lbl, sy, ey]) => (
                                 <button
                                   key={lbl}
@@ -14165,8 +14766,8 @@ export default function App() {
                             <button
                               disabled={(crawlOpts.sports || []).length === 0 || crawlTotalSteps <= 0}
                               onClick={() => {
-                                const sy = Math.min(parseInt(crawlOpts.startYear, 10) || 2020, parseInt(crawlOpts.endYear, 10) || curCalYear);
-                                const ey = Math.max(parseInt(crawlOpts.startYear, 10) || 2020, parseInt(crawlOpts.endYear, 10) || curCalYear);
+                                const sy = Math.max(MODERN_ERA_CUTOFF_YEAR, Math.min(parseInt(crawlOpts.startYear, 10) || 2020, parseInt(crawlOpts.endYear, 10) || curCalYear));
+                                const ey = Math.max(sy, parseInt(crawlOpts.endYear, 10) || curCalYear);
                                 const spList = crawlOpts.sports || ['Baseball'];
                                 triggerJob(
                                   'set_browser',
@@ -14176,6 +14777,8 @@ export default function App() {
                                     sports: spList,
                                     start_year: sy,
                                     end_year: ey,
+                                    era_mode: 'modern',
+                                    vintage_pre_1952: false,
                                     fetch_set_image_pct: !!crawlOpts.fetchImagePct,
                                     max_image_pct_fetches: parseInt(crawlOpts.maxImagePctFetches, 10) || 0,
                                     estimated_total: Math.max(1, crawlTotalSteps),
@@ -16636,781 +17239,912 @@ export default function App() {
                       })()}
                     </div>
 
-                    {/* MODULE 5 (HIDDEN UNTIL DEVELOPER MODE = ON): DEVELOPER & DEBUGGING TOOLS */}
-                    {devMode && (
-                      <div className={`${modSpan('devtools', 'lg:col-span-12')} ${skin.cardBg} border border-fuchsia-500/45 rounded-2xl p-4 space-y-3 transition-all duration-200`}>
-                        <ModHeader
-                          modKey="devtools"
-                          icon="🧪"
-                          title="Developer & Debugging Tools"
-                          subtitle="System diagnostics, Python AST audit, cache purge & maintenance triggers"
-                          accentCls="text-fuchsia-300"
-                          extra={
-                            !settingsLayout.devtools?.collapsed && (
-                              <button
-                                type="button"
-                                onClick={() => setShowMaintenanceWidget(!showMaintenanceWidget)}
-                                className={`px-3 py-1 rounded-xl border text-xs font-bold flex items-center gap-1.5 transition ${showMaintenanceWidget ? skin.accentActive : 'bg-slate-800 hover:bg-slate-700 border-slate-700 text-slate-200'}`}
-                              >
-                                🔧 Maintenance {showMaintenanceWidget ? '⌄' : '›'}
-                              </button>
-                            )
-                          }
-                        />
-                        {!settingsLayout.devtools?.collapsed && (
-                          <div className="space-y-3">
-                            {showMaintenanceWidget && (
-                              <div className="p-3.5 bg-slate-950/85 border border-amber-500/30 rounded-xl space-y-2.5">
-                                <div className="text-xs font-bold text-amber-300">🛠️ Maintenance Tools</div>
-                                {(() => {
-                                  const runDevAction = (action, title) => fetch(`${NODE_API_BASE}/devtools/action`, {
-                                    method: 'POST',
-                                    headers: { 'Content-Type': 'application/json' },
-                                    body: JSON.stringify({ action }),
-                                  })
-                                    .then((r) => r.json())
-                                    .then((res) => {
-                                      const msg = res?.message || res?.error || 'Done';
-                                      setDevOpsStatsBanner(`${title}: ${msg}`);
-                                      pushNotification(title, msg, 'Maintenance', res?.success ? 'info' : 'error');
-                                    })
-                                    .catch((e) => pushNotification(title, e?.message || 'Request failed', 'Maintenance', 'error'));
-                                  const modBadge = (mods) => (mods
-                                    ? <span className="ml-1 text-[9px] font-extrabold text-rose-300">✎</span>
-                                    : <span className="ml-1 text-[9px] font-extrabold text-emerald-300">👁</span>);
-                                  const btn = 'py-2 px-3 rounded-xl font-bold text-xs text-left border transition';
-                                  const sections = [
-                                    {
-                                      key: 'library',
-                                      label: '📚 Library & Checklists',
-                                      cls: 'border-amber-500/30',
-                                      items: [
-                                        { lbl: '🧹 Clean & Dedupe Tracked Sets', mods: true, cls: 'bg-amber-600 hover:bg-amber-500 text-white border-amber-500', tip: 'Removes duplicate tracked-set and Set Directory rows (same TCDB SID/URL). MODIFIES tracked_sets & TCDB_Set_Directory.csv.', run: () => triggerJob('set_scraper', 'Clean & Dedupe Tracked Sets & Directory', 'deduplicate_tracked_sets', { estimated_total: Math.max(1, trackedSets.length) }) },
-                                        { lbl: setLibActionBusy === 'clean_reference_library' ? '⏳ Cleaning Ref Library...' : '🗂️ Clean Ref Library Folders & Names', mods: true, busy: setLibActionBusy === 'clean_reference_library', cls: `${skin.accentBtn} border-transparent`, tip: 'Calls POST /api/set-library/action (clean_reference_library): normalizes Reference_Library folder and image filenames to canonical Set/Subset naming. MODIFIES (renames) files on disk.', run: () => runSetLibraryAction('clean_reference_library', 'Clean Reference Library') },
-                                        { lbl: setLibActionBusy === 'repair_checklists' ? '⏳ Repairing Checklists...' : '🔧 Repair LL / CPC / Var CSVs', mods: true, busy: setLibActionBusy === 'repair_checklists', cls: 'bg-slate-800 hover:bg-slate-700 border-slate-700 text-sky-300', tip: 'Calls POST /api/set-library/action (repair_checklists): repairs corrupted Set_Checklists CSV rows (Lineup Leaders, Card-Per-Case, Variations). MODIFIES checklist CSVs.', run: () => runSetLibraryAction('repair_checklists', 'Repair Checklists') },
-                                        { lbl: setLibActionBusy === 'sync_status' ? '⏳ Syncing Status...' : '🔄 Sync Download Status', mods: true, busy: setLibActionBusy === 'sync_status', cls: 'bg-emerald-700 hover:bg-emerald-600 text-white border-emerald-600', tip: 'Calls POST /api/set-library/action (sync_status): marks checklist Front/Back download flags from images found in Reference_Library. MODIFIES checklist CSVs.', run: () => runSetLibraryAction('sync_status', 'Sync Set Library Status') },
-                                        { lbl: setLibActionBusy === 'repair_directory' ? '⏳ Repairing Directory...' : '📊 Repair Set Directory CSV', mods: true, busy: setLibActionBusy === 'repair_directory', cls: 'bg-sky-900/90 hover:bg-sky-800 border-sky-600/80 text-sky-100', tip: 'Calls POST /api/set-library/action (repair_directory): repairs and standardizes Manufacturer, Year, Sport, and duplicate rows in TCDB_Set_Directory.csv locally (offline). MODIFIES TCDB_Set_Directory.csv.', run: () => runSetLibraryAction('repair_directory', 'Repair Set Directory') },
-                                        { lbl: '♻️ Refresh Template Cache', mods: false, cls: 'bg-slate-800 hover:bg-slate-700 border-slate-700 text-cyan-300', tip: 'Invalidates the in-memory checklist/template/directory/inventory caches so the next read reloads from disk. Read-only (no files changed).', run: () => runDevAction('refresh_template_cache', 'Template Cache Refresh') },
-                                      ],
-                                    },
-                                    {
-                                      key: 'images',
-                                      label: '🧬 Images & Neural Index',
-                                      cls: 'border-indigo-500/30',
-                                      items: [
-                                        { lbl: '🧬 Update Neural Index', mods: true, cls: 'bg-indigo-950/90 hover:bg-indigo-800 border-indigo-600/70 text-indigo-200', tip: 'Incrementally embeds newly downloaded reference images into the DINOv2 neural index (GPU w/ CPU fallback). Writes index cache files only.', run: () => triggerJob('system', 'Build / Update DINOv2 Neural Index (GPU)', 'build_neural_index', { batch_size: 32, force_rebuild: false, estimated_total: 1000 }) },
-                                        { lbl: '🔁 Full Neural Index Rebuild', mods: true, cls: 'bg-indigo-950/70 hover:bg-indigo-800 border-indigo-700/70 text-indigo-200', tip: 'Force-rebuilds the entire DINOv2 neural index from scratch. Slow; overwrites index cache files only.', run: () => triggerJob('system', 'Force Rebuild DINOv2 Neural Index (GPU)', 'build_neural_index', { batch_size: 32, force_rebuild: true, estimated_total: 1000 }) },
-                                        { lbl: '🧠 Rebuild Feature Cache', mods: true, cls: 'bg-slate-800 hover:bg-slate-700 border-slate-700 text-amber-300', tip: 'Rebuilds the visual feature (.pkl) cache used by template matching. Overwrites cache file only.', run: () => triggerJob('set_scraper', 'Rebuild Visual Feature Cache (.pkl)', 'rebuild_feature_cache', { estimated_total: 1 }) },
-                                        { lbl: '📊 Neural Index Stats', mods: false, cls: 'bg-slate-800 hover:bg-slate-700 border-slate-700 text-indigo-300', tip: 'Lists neural/visual cache files and sizes. Read-only.', run: () => runDevAction('neural_index_stats', 'Neural Index Stats') },
-                                        { lbl: '🖨️ Scanner Prototype Bank Stats', mods: false, cls: 'bg-slate-800 hover:bg-slate-700 border-slate-700 text-fuchsia-300', tip: 'Reloads and summarizes the Local Scanner Prototype Bank (prototypes, sets, confirmed samples). Read-only.', run: () => runDevAction('prototype_bank_stats', 'Prototype Bank Stats') },
-                                      ],
-                                    },
-                                    {
-                                      key: 'database',
-                                      label: '🗄️ Database & Inventory',
-                                      cls: 'border-emerald-500/30',
-                                      items: [
-                                        { lbl: '🛠️ System Maintenance', mods: true, cls: 'bg-emerald-950/80 hover:bg-emerald-800 border-emerald-700 text-emerald-200', tip: 'Runs housekeeping: prunes old logs, clears stale locks/temp files and verifies CSV/JSON integrity. MODIFIES logs/temp files.', run: () => triggerJob('system', 'System Maintenance & Housekeeping', 'system_maintenance', { estimated_total: 3 }) },
-                                        { lbl: '🗓️ Refresh Schedule Status', mods: false, cls: 'bg-slate-800 hover:bg-slate-700 border-slate-700 text-sky-300', tip: 'Reloads the local maintenance schedule and worker-busy status. Read-only.', run: () => refreshMaintenanceSchedule() },
-                                        { lbl: '🔎 Scan Player Name Mismatches', mods: false, cls: 'bg-cyan-800 hover:bg-cyan-700 border-cyan-600 text-white', tip: 'Compares Inventory names against Master_Checklist (dry-run, see audit panel below). Read-only until you click Repair.', run: () => runInventoryNameAudit(false) },
-                                      ],
-                                    },
-                                  ];
-                                  return (
-                                    <div className="space-y-2.5">
-                                      <div className="text-[10px] text-slate-400">
-                                        Hover any button for details. <span className="text-emerald-300 font-bold">👁 read-only</span> • <span className="text-rose-300 font-bold">✎ modifies files</span>
-                                      </div>
-                                      {sections.map((sec) => (
-                                        <div key={sec.key} className={`p-2.5 rounded-xl bg-slate-900/60 border ${sec.cls} space-y-2`}>
-                                          <div className="text-[11px] font-extrabold text-slate-200 uppercase tracking-wide">{sec.label}</div>
-                                          <div className="grid grid-cols-1 md:grid-cols-3 lg:grid-cols-6 gap-2">
-                                            {sec.items.map((it) => (
-                                              <button key={it.tip} type="button" disabled={Boolean(it.busy)} title={it.tip} onClick={it.run} className={`${btn} ${it.cls} disabled:opacity-60`}>
-                                                {it.lbl}{modBadge(it.mods)}
-                                              </button>
-                                            ))}
-                                          </div>
-                                        </div>
-                                      ))}
-                                      {devOpsStatsBanner && (
-                                        <div className="px-3 py-1.5 rounded-lg bg-slate-950/90 border border-slate-700 text-[10.5px] font-mono text-slate-300 flex items-start justify-between gap-2">
-                                          <span className="break-words">{devOpsStatsBanner}</span>
-                                          <button type="button" onClick={() => setDevOpsStatsBanner('')} className="text-slate-500 hover:text-white shrink-0" title="Dismiss">✖</button>
-                                        </div>
-                                      )}
-
-                                      {/* TWO-WAY DOWNLOAD <-> CHECKLIST RECONCILIATION */}
-                                      <div className="p-3 bg-slate-900/80 border border-emerald-500/35 rounded-xl space-y-2.5">
-                                        <div className="flex flex-wrap items-center justify-between gap-2">
-                                          <div>
-                                            <div className="text-xs font-bold text-emerald-300">🔁 Two-Way Download ↔ Checklist Reconciliation</div>
-                                            <div className="text-[10.5px] text-slate-400">
-                                              Checklist → Disk: flags rows marked downloaded whose Front/Back images are missing, 0-byte or corrupt. Disk → Checklist: finds images on disk not marked downloaded, plus orphaned files with no checklist row. Corner sheets (_C.*) are skipped.
-                                            </div>
-                                          </div>
-                                          <div className="flex flex-wrap items-center gap-1.5">
-                                            <input
-                                              value={reconcileSetFilter}
-                                              onChange={(e) => setReconcileSetFilter(e.target.value)}
-                                              placeholder="Set filter (optional)"
-                                              title="Limit reconciliation to a single set name (leave blank for all sets)"
-                                              className="w-44 bg-slate-950 border border-slate-700 rounded-lg px-2 py-1 text-[11px]"
-                                            />
-                                            <label className="inline-flex items-center gap-1 text-[10.5px] text-slate-300" title="Also scan _My_Collection images when matching disk files to checklist rows">
-                                              <input type="checkbox" checked={reconcileIncludeReviewed} onChange={(e) => setReconcileIncludeReviewed(e.target.checked)} />
-                                              Include _My_Collection
-                                            </label>
-                                            <button
-                                              type="button"
-                                              disabled={reconcileBusy || reconcileApplying}
-                                              onClick={() => runDownloadReconciliation(false)}
-                                              title="Safe dry-run preview: reports mismatches without changing any file. Read-only."
-                                              className="px-3 py-1.5 rounded-xl bg-emerald-700 hover:bg-emerald-600 disabled:opacity-50 text-white font-bold text-xs shadow"
-                                            >
-                                              {reconcileBusy ? '⏳ Scanning...' : '🔍 Dry-Run Preview'}
-                                            </button>
-                                            {reconcileResult && !reconcileConfirmApply && (
-                                              <button
-                                                type="button"
-                                                disabled={reconcileBusy || reconcileApplying}
-                                                onClick={() => setReconcileConfirmApply(true)}
-                                                title="Apply fixes: clears stale downloaded flags and syncs missing flags in the checklist CSVs (atomic write). MODIFIES checklist files."
-                                                className="px-3 py-1.5 rounded-xl bg-rose-800 hover:bg-rose-700 disabled:opacity-50 text-white font-bold text-xs shadow"
-                                              >
-                                                ✎ Apply Fixes…
-                                              </button>
-                                            )}
-                                            {reconcileConfirmApply && (
-                                              <span className="inline-flex items-center gap-1">
-                                                <button
-                                                  type="button"
-                                                  disabled={reconcileApplying}
-                                                  onClick={() => runDownloadReconciliation(true)}
-                                                  className="px-3 py-1.5 rounded-xl bg-rose-600 hover:bg-rose-500 disabled:opacity-50 text-white font-extrabold text-xs shadow"
-                                                >
-                                                  {reconcileApplying ? '⏳ Applying...' : '⚠️ Confirm Apply'}
-                                                </button>
-                                                <button type="button" onClick={() => setReconcileConfirmApply(false)} className="px-2 py-1.5 rounded-xl bg-slate-800 text-slate-300 text-xs">Cancel</button>
-                                              </span>
-                                            )}
-                                          </div>
-                                        </div>
-                                        {reconcileError && (
-                                          <div className="px-3 py-2 rounded-lg bg-rose-950/90 border border-rose-500/70 text-rose-100 text-[11px] flex items-start justify-between gap-2">
-                                            <div className="min-w-0 flex-1 break-words">
-                                              <span className="font-extrabold text-rose-300 mr-1.5">⚠️ Reconciliation Error:</span>
-                                              <span>{reconcileError}</span>
-                                            </div>
-                                            <button
-                                              type="button"
-                                              onClick={() => setReconcileError('')}
-                                              className="text-rose-300 hover:text-white shrink-0 font-bold"
-                                              title="Dismiss error"
-                                            >
-                                              ✖
-                                            </button>
-                                          </div>
-                                        )}
-                                        {(reconcileBusy || reconcileApplying) && (
-                                          <div className="p-2.5 rounded-lg bg-slate-950/90 border border-emerald-500/50 space-y-1.5 text-[11px]">
-                                            <div className="flex items-center justify-between gap-2">
-                                              <div className="flex items-center gap-2 min-w-0">
-                                                <span className="inline-block w-3.5 h-3.5 rounded-full border-2 border-emerald-400 border-t-transparent animate-spin shrink-0" />
-                                                <span className="font-bold text-emerald-200 truncate">
-                                                  {reconcileApplying ? 'Applying reconciliation fixes...' : 'Running two-way dry-run scan...'}
-                                                </span>
-                                              </div>
-                                              <span className="font-mono text-[10px] text-emerald-300 font-bold shrink-0">
-                                                {reconcileProgress?.percent || 0}%
-                                              </span>
-                                            </div>
-                                            <div className="w-full h-1.5 bg-slate-800 rounded-full overflow-hidden">
-                                              <div
-                                                className="h-full bg-gradient-to-r from-emerald-400 to-cyan-400 transition-all duration-300"
-                                                style={{ width: `${Math.max(5, reconcileProgress?.percent || 5)}%` }}
-                                              />
-                                            </div>
-                                            <div className="flex flex-wrap items-center justify-between gap-2 font-mono text-[10px] text-slate-300">
-                                              <span className="truncate">
-                                                {reconcileProgress?.current_set ? `Set: ${reconcileProgress.current_set}` : (reconcileProgress?.detail || 'Scanning...')}
-                                              </span>
-                                              <span className="shrink-0">
-                                                Rows: {(reconcileProgress?.checked_rows || 0).toLocaleString()}
-                                                {reconcileProgress?.total_rows ? ` / ${Number(reconcileProgress.total_rows).toLocaleString()}` : ''}
-                                                {' • '}Files: {(reconcileProgress?.checked_files || 0).toLocaleString()}
-                                              </span>
-                                            </div>
-                                          </div>
-                                        )}
-                                        {reconcileResult && (
-                                          <div className="space-y-2 text-[11px] p-2.5 rounded-lg bg-slate-950/75 border border-emerald-500/35">
-                                            <div className="flex flex-wrap items-center gap-2 font-mono">
-                                              <span className={`px-2 py-0.5 rounded-full border text-[10px] font-bold ${reconcileResult.applied ? 'bg-rose-950/80 border-rose-500/60 text-rose-200' : 'bg-emerald-950/80 border-emerald-500/60 text-emerald-200'}`}>
-                                                {reconcileResult.applied ? 'APPLIED' : 'DRY-RUN COMPLETE'}
-                                              </span>
-                                              <span className="text-slate-300">Rows: {(reconcileResult.checked_rows || 0).toLocaleString()}</span>
-                                              <span className="text-slate-300">Files: {(reconcileResult.checked_files || 0).toLocaleString()}</span>
-                                              <span className="text-rose-300 font-bold">Missing on Disk: {(reconcileResult.missing_on_disk_count || 0).toLocaleString()}</span>
-                                              <span className="text-amber-300 font-bold">Unmarked in Checklist: {(reconcileResult.unmarked_on_checklist_count || 0).toLocaleString()}</span>
-                                              <span className="text-violet-300 font-bold">Unaccounted on Disk: {(reconcileResult.unaccounted_on_disk_count || 0).toLocaleString()}</span>
-                                              <span className="text-emerald-300 font-bold">Fixed: {(reconcileResult.fixed_count || 0).toLocaleString()}</span>
-                                              {reconcileResult.elapsed_seconds != null && (
-                                                <span className="text-slate-400">({reconcileResult.elapsed_seconds}s)</span>
-                                              )}
-                                            </div>
-                                            {[
-                                              ['Missing / corrupt on disk', reconcileResult.sample_missing, 'text-rose-300'],
-                                              ['On disk but not marked downloaded', reconcileResult.sample_unmarked, 'text-amber-300'],
-                                              ['Orphaned / unaccounted files (no checklist row)', reconcileResult.sample_unaccounted, 'text-violet-300'],
-                                            ].filter(([, arr]) => Array.isArray(arr) && arr.length > 0).map(([lbl, arr, cls]) => (
-                                              <div key={lbl} className="rounded-lg bg-slate-950/80 border border-slate-800 p-2">
-                                                <div className={`font-bold mb-1 ${cls}`}>{lbl} ({arr.length} shown)</div>
-                                                <div className="max-h-32 overflow-y-auto font-mono text-[10px] text-slate-400 space-y-0.5">
-                                                  {arr.slice(0, 50).map((s, i) => (
-                                                    <div key={i} className="truncate" title={JSON.stringify(s)}>
-                                                      {typeof s === 'string' ? s : [s.set || s.Set, s.subset || s.Subset, s.card_number || s['Card Number'], s.side, s.reason, s.path || s.file].filter(Boolean).join(' • ')}
-                                                    </div>
-                                                  ))}
-                                                </div>
-                                              </div>
-                                            ))}
-                                          </div>
-                                        )}
-                                      </div>
-                                    </div>
-                                  );
-                                })()}
-
-                                {/* AUDIT & REPAIR STALE PLAYER NAMES */}
-                                <div className="mt-2 p-3 bg-slate-900/80 border border-cyan-500/30 rounded-xl space-y-2.5">
-                                  <div className="flex flex-wrap items-center justify-between gap-2">
-                                    <div>
-                                      <div className="text-xs font-bold text-cyan-300">🔎 Audit &amp; Repair Stale Player Names</div>
-                                      <div className="text-[10.5px] text-slate-400">
-                                        Compares Inventory SKUs against unambiguous Master_Checklist.csv rows, separates name mismatches from punctuation-only diffs, and atomically renames _F/_B/_C images.
-                                      </div>
-                                    </div>
-                                    <div className="flex flex-wrap items-center gap-1.5">
-                                      <button
-                                        type="button"
-                                        disabled={nameAuditLoading}
-                                        onClick={() => runInventoryNameAudit(false)}
-                                        className="px-3 py-1.5 rounded-xl bg-cyan-700 hover:bg-cyan-600 disabled:opacity-50 text-white font-bold text-xs shadow"
-                                      >
-                                        {nameAuditLoading ? '⏳ Scanning...' : '🔎 Scan Mismatches'}
-                                      </button>
-                                      {nameAuditResult && (
-                                        <button
-                                          type="button"
-                                          disabled={nameAuditRepairing || Object.values(nameAuditSelectedSkus).filter(Boolean).length === 0}
-                                          onClick={repairSelectedInventoryNames}
-                                          className="px-3 py-1.5 rounded-xl bg-emerald-700 hover:bg-emerald-600 disabled:opacity-45 text-white font-bold text-xs shadow"
-                                        >
-                                          {nameAuditRepairing
-                                            ? '⏳ Repairing...'
-                                            : `🔧 Repair Selected (${Object.values(nameAuditSelectedSkus).filter(Boolean).length})`}
-                                        </button>
-                                      )}
-                                    </div>
-                                  </div>
-
-                                  {nameAuditResult && (() => {
-                                    const allRows = nameAuditResult.mismatches || [];
-                                    const filteredRows = allRows.filter((m) => nameAuditFilter === 'all' || m.category === nameAuditFilter);
-                                    return (
-                                      <div className="space-y-2">
-                                        <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
-                                          <div className="flex flex-wrap items-center gap-1.5">
-                                            {[
-                                              { id: 'all', label: `All (${allRows.length})` },
-                                              { id: 'name_mismatch', label: `Name Mismatches (${nameAuditResult.name_mismatch_count || 0})` },
-                                              { id: 'punctuation_only', label: `Punctuation Only (${nameAuditResult.punctuation_only_count || 0})` },
-                                            ].map((tab) => (
-                                              <button
-                                                key={tab.id}
-                                                type="button"
-                                                onClick={() => setNameAuditFilter(tab.id)}
-                                                className={`px-2.5 py-1 rounded-lg border font-semibold transition ${
-                                                  nameAuditFilter === tab.id
-                                                    ? 'bg-cyan-900/80 border-cyan-400/70 text-cyan-100'
-                                                    : 'bg-slate-950/70 border-slate-700 text-slate-300 hover:bg-slate-800'
-                                                }`}
-                                              >
-                                                {tab.label}
-                                              </button>
-                                            ))}
-                                          </div>
-                                          <div className="flex items-center gap-2 text-[10.5px] text-slate-400">
-                                            <span>Matched: {nameAuditResult.matched_unique || 0}</span>
-                                            <span>• Ambiguous skipped: {nameAuditResult.ambiguous_skipped || 0}</span>
-                                            {filteredRows.length > 0 && (
-                                              <React.Fragment>
-                                                <button
-                                                  type="button"
-                                                  onClick={() => {
-                                                    const next = { ...nameAuditSelectedSkus };
-                                                    filteredRows.forEach((m) => { if (m.sku) next[m.sku] = true; });
-                                                    setNameAuditSelectedSkus(next);
-                                                  }}
-                                                  className="text-cyan-300 hover:underline font-semibold"
-                                                >
-                                                  Select Visible
-                                                </button>
-                                                <button
-                                                  type="button"
-                                                  onClick={() => {
-                                                    const next = { ...nameAuditSelectedSkus };
-                                                    filteredRows.forEach((m) => { if (m.sku) next[m.sku] = false; });
-                                                    setNameAuditSelectedSkus(next);
-                                                  }}
-                                                  className="text-slate-400 hover:underline font-semibold"
-                                                >
-                                                  Uncheck Visible
-                                                </button>
-                                              </React.Fragment>
-                                            )}
-                                          </div>
-                                        </div>
-
-                                        {filteredRows.length === 0 ? (
-                                          <div className="p-3 rounded-lg bg-slate-950/70 border border-slate-800 text-xs text-slate-400 text-center">
-                                            No mismatches in this filter.
-                                          </div>
-                                        ) : (
-                                          <div className="max-h-72 overflow-y-auto rounded-lg border border-slate-800 bg-slate-950/80">
-                                            <table className="w-full text-left text-[11px] border-collapse">
-                                              <thead className="sticky top-0 bg-slate-900 text-slate-300 border-b border-slate-800">
-                                                <tr>
-                                                  <th className="p-2 w-8">Use</th>
-                                                  <th className="p-2">SKU</th>
-                                                  <th className="p-2">Set / Subset / #</th>
-                                                  <th className="p-2">Inventory → Checklist Player</th>
-                                                  <th className="p-2">Type</th>
-                                                </tr>
-                                              </thead>
-                                              <tbody className="divide-y divide-slate-800/70">
-                                                {filteredRows.map((m) => {
-                                                  const checked = Boolean(nameAuditSelectedSkus[m.sku]);
-                                                  return (
-                                                    <tr key={m.sku} className="hover:bg-slate-900/60">
-                                                      <td className="p-2">
-                                                        <input
-                                                          type="checkbox"
-                                                          checked={checked}
-                                                          onChange={(e) => setNameAuditSelectedSkus((prev) => ({ ...prev, [m.sku]: e.target.checked }))}
-                                                        />
-                                                      </td>
-                                                      <td className="p-2 font-mono text-slate-300 whitespace-nowrap">{m.sku}</td>
-                                                      <td className="p-2 text-slate-300">
-                                                        <div className="font-semibold truncate max-w-[220px]" title={m.set}>{m.set}</div>
-                                                        <div className="text-[10px] text-slate-400">{m.subset} • #{m.card_number}</div>
-                                                      </td>
-                                                      <td className="p-2">
-                                                        <div className="flex flex-wrap items-center gap-1.5">
-                                                          <span className="text-rose-300 line-through">{m.current_player || '—'}</span>
-                                                          <span className="text-slate-500">→</span>
-                                                          <span className="text-emerald-300 font-bold">{m.checklist_player}</span>
-                                                        </div>
-                                                        {m.checklist_team && m.current_team !== m.checklist_team && (
-                                                          <div className="text-[10px] text-slate-400">
-                                                            Team: {m.current_team || '—'} → {m.checklist_team}
-                                                          </div>
-                                                        )}
-                                                      </td>
-                                                      <td className="p-2 whitespace-nowrap">
-                                                        <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold border ${
-                                                          m.category === 'name_mismatch'
-                                                            ? 'bg-rose-950/80 border-rose-500/50 text-rose-200'
-                                                            : 'bg-sky-950/80 border-sky-500/50 text-sky-200'
-                                                        }`}>
-                                                          {m.category === 'name_mismatch' ? 'Name Mismatch' : 'Punctuation Only'}
-                                                        </span>
-                                                      </td>
-                                                    </tr>
-                                                  );
-                                                })}
-                                              </tbody>
-                                            </table>
-                                          </div>
-                                        )}
-                                      </div>
-                                    );
-                                  })()}
-                                </div>
-
-                                {/* NORMALIZE INVENTORY SET NAMES (WHITESPACE DEDUPLICATION) */}
-                                <div className="mt-2 p-3 bg-slate-900/80 border border-emerald-500/30 rounded-xl space-y-2">
-                                  <div className="flex flex-wrap items-center justify-between gap-2">
-                                    <div>
-                                      <div className="text-xs font-bold text-emerald-300">🧹 Normalize Inventory Set Names</div>
-                                      <div className="text-[10.5px] text-slate-400">
-                                        Collapses repeated/non-breaking spaces in Inventory.csv Set names (e.g. &ldquo;2026 Topps&nbsp;&nbsp;Baseball&rdquo; → &ldquo;2026 Topps Baseball&rdquo;) atomically without modifying SKUs or other columns.
-                                      </div>
-                                    </div>
-                                    <div className="flex flex-wrap items-center gap-1.5">
-                                      <button
-                                        type="button"
-                                        disabled={setNormLoading}
-                                        onClick={() => runNormalizeInventorySetNames(true)}
-                                        className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 disabled:opacity-50 text-sky-300 font-bold text-xs"
-                                      >
-                                        {setNormLoading ? '⏳ Checking...' : '🔎 Preview (Dry Run)'}
-                                      </button>
-                                      <button
-                                        type="button"
-                                        disabled={setNormLoading}
-                                        onClick={() => runNormalizeInventorySetNames(false)}
-                                        className="px-3 py-1.5 rounded-xl bg-emerald-700 hover:bg-emerald-600 disabled:opacity-50 text-white font-bold text-xs shadow"
-                                      >
-                                        {setNormLoading ? '⏳ Cleaning...' : '✨ Normalize Set Names'}
-                                      </button>
-                                    </div>
-                                  </div>
-                                  {setNormResult && (
-                                    <div className="p-2 rounded-lg bg-slate-950/80 border border-slate-800 text-[11px] space-y-1">
-                                      <div className="flex flex-wrap items-center gap-2 font-mono">
-                                        <span className={`px-2 py-0.5 rounded-full border text-[10px] font-bold ${setNormResult.applied ? 'bg-emerald-950/80 border-emerald-500/60 text-emerald-200' : 'bg-sky-950/80 border-sky-500/60 text-sky-200'}`}>
-                                          {setNormResult.applied ? 'APPLIED' : 'DRY-RUN PREVIEW'}
-                                        </span>
-                                        <span className="text-slate-300">Scanned: {(setNormResult.rows_scanned || 0).toLocaleString()}</span>
-                                        <span className={setNormResult.rows_changed > 0 ? 'text-amber-300 font-bold' : 'text-emerald-300 font-bold'}>
-                                          Changed Rows: {(setNormResult.rows_changed || 0).toLocaleString()}
-                                        </span>
-                                        <span className="text-slate-400">
-                                          Unique Sets: {setNormResult.unique_sets_before || 0} → {setNormResult.unique_sets_after || 0}
-                                        </span>
-                                      </div>
-                                      {Array.isArray(setNormResult.changed_examples) && setNormResult.changed_examples.length > 0 && (
-                                        <div className="max-h-24 overflow-y-auto font-mono text-[10px] text-slate-300 space-y-0.5 pt-1">
-                                          {setNormResult.changed_examples.slice(0, 10).map((ex, i) => (
-                                            <div key={i} className="truncate">
-                                              {ex.sku ? `[${ex.sku}] ` : ''}&ldquo;{ex.before}&rdquo; → &ldquo;{ex.after}&rdquo;
-                                            </div>
-                                          ))}
-                                        </div>
-                                      )}
-                                    </div>
-                                  )}
-                                </div>
-
-                                {/* SYNC SET RELEASE DATES (CHECKLIST BUILDER + SET BROWSER) */}
-                                <div className="mt-2 p-3 bg-slate-900/80 border border-sky-500/30 rounded-xl space-y-2.5">
-                                  <div className="flex flex-wrap items-center justify-between gap-2">
-                                    <div>
-                                      <div className="text-xs font-bold text-sky-300">📅 Sync Set Release Dates</div>
-                                      <div className="text-[10.5px] text-slate-400">
-                                        Fetches, normalizes, and atomically syncs TCDB release dates across both Checklist Builder and Set Browser (deduplicated by SID).
-                                      </div>
-                                    </div>
-                                    <div className="flex flex-wrap items-center gap-2">
-                                      <div className="inline-flex rounded-xl bg-slate-950 border border-slate-700 p-0.5 text-[11px]">
-                                        <button
-                                          type="button"
-                                          disabled={releaseDateSyncStatus.running}
-                                          onClick={() => setReleaseDateSyncForce(false)}
-                                          className={`px-2.5 py-1 rounded-lg font-bold transition ${!releaseDateSyncForce ? 'bg-sky-700 text-white' : 'text-slate-400 hover:text-slate-200'}`}
-                                        >
-                                          Fill Missing Only
-                                        </button>
-                                        <button
-                                          type="button"
-                                          disabled={releaseDateSyncStatus.running}
-                                          onClick={() => setReleaseDateSyncForce(true)}
-                                          className={`px-2.5 py-1 rounded-lg font-bold transition ${releaseDateSyncForce ? 'bg-amber-600 text-white' : 'text-slate-400 hover:text-slate-200'}`}
-                                        >
-                                          Force Refresh All
-                                        </button>
-                                      </div>
-                                      <button
-                                        type="button"
-                                        disabled={releaseDateSyncBusy || releaseDateSyncStatus.running}
-                                        onClick={startReleaseDateSync}
-                                        className="px-3 py-1.5 rounded-xl bg-emerald-700 hover:bg-emerald-600 disabled:opacity-45 text-white font-bold text-xs shadow"
-                                      >
-                                        {releaseDateSyncStatus.running ? '⏳ Syncing...' : '▶ Run'}
-                                      </button>
-                                      <button
-                                        type="button"
-                                        disabled={releaseDateSyncBusy || !releaseDateSyncStatus.running}
-                                        onClick={stopReleaseDateSync}
-                                        className="px-3 py-1.5 rounded-xl bg-rose-700 hover:bg-rose-600 disabled:opacity-40 text-white font-bold text-xs shadow"
-                                      >
-                                        ⏹ Stop
-                                      </button>
-                                    </div>
-                                  </div>
-
-                                  <div className="flex flex-wrap items-center gap-2 pt-1 border-t border-slate-800/80 text-[11px]">
-                                    <span className="text-[10.5px] font-bold uppercase tracking-wider text-slate-400">Scope:</span>
-                                    <div className="inline-flex flex-wrap items-center rounded-xl bg-slate-950 border border-slate-700 p-0.5 gap-0.5">
-                                      <button
-                                        type="button"
-                                        disabled={releaseDateSyncStatus.running}
-                                        onClick={() => setReleaseDateSyncScope('tracked')}
-                                        className={`px-2.5 py-1 rounded-lg font-bold transition ${releaseDateSyncScope === 'tracked' ? 'bg-emerald-700 text-white' : 'text-slate-400 hover:text-slate-200'}`}
-                                      >
-                                        Tracked &amp; Cart Only
-                                      </button>
-                                      <button
-                                        type="button"
-                                        disabled={releaseDateSyncStatus.running}
-                                        onClick={() => setReleaseDateSyncScope('modern_directory')}
-                                        className={`px-2.5 py-1 rounded-lg font-bold transition ${releaseDateSyncScope === 'modern_directory' ? 'bg-sky-700 text-white' : 'text-slate-400 hover:text-slate-200'}`}
-                                      >
-                                        Modern Directory (Year &gt;= {releaseDateSyncMinYear})
-                                      </button>
-                                      <button
-                                        type="button"
-                                        disabled={releaseDateSyncStatus.running}
-                                        onClick={() => setReleaseDateSyncScope('all')}
-                                        className={`px-2.5 py-1 rounded-lg font-bold transition ${releaseDateSyncScope === 'all' ? 'bg-amber-700 text-white' : 'text-slate-400 hover:text-slate-200'}`}
-                                      >
-                                        All Directory Sets
-                                      </button>
-                                    </div>
-                                    {releaseDateSyncScope === 'modern_directory' && (
-                                      <label className="inline-flex items-center gap-1.5 text-[11px] text-slate-300 font-semibold">
-                                        <span>Min Year:</span>
-                                        <input
-                                          type="number"
-                                          min="1900"
-                                          max="2035"
-                                          disabled={releaseDateSyncStatus.running}
-                                          value={releaseDateSyncMinYear}
-                                          onChange={(e) => setReleaseDateSyncMinYear(e.target.value)}
-                                          className="w-20 px-2 py-1 rounded-lg bg-slate-950 border border-slate-700 text-white font-mono text-[11px] focus:outline-none focus:border-sky-500"
-                                        />
-                                      </label>
-                                    )}
-                                  </div>
-
-                                  {(() => {
-                                    const st = releaseDateSyncStatus || {};
-                                    const tot = Number(st.total || 0);
-                                    const proc = Number(st.processed || 0);
-                                    const pct = tot > 0 ? Math.min(100, Math.round((proc / tot) * 100)) : 0;
-                                    const logsArr = Array.isArray(st.logs) ? st.logs : [];
-                                    const showDetails = st.status && st.status !== 'idle';
-                                    if (!showDetails && logsArr.length === 0) return null;
-                                    return (
-                                      <div className="space-y-2">
-                                        <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
-                                          <div className="flex flex-wrap items-center gap-2">
-                                            <span className={`px-2 py-0.5 rounded-full font-bold border text-[10px] uppercase ${
-                                              st.status === 'running'
-                                                ? 'bg-sky-950/90 border-sky-500/60 text-sky-200'
-                                                : st.status === 'completed'
-                                                  ? 'bg-emerald-950/90 border-emerald-500/60 text-emerald-200'
-                                                  : st.status === 'stopped'
-                                                    ? 'bg-amber-950/90 border-amber-500/60 text-amber-200'
-                                                    : 'bg-rose-950/90 border-rose-500/60 text-rose-200'
-                                            }`}>
-                                              {st.status || 'idle'}
-                                            </span>
-                                            <span className="font-mono text-slate-300">{proc}/{tot} ({pct}%)</span>
-                                            {st.current_set && (
-                                              <span className="text-sky-300 truncate max-w-[300px]" title={st.current_set}>• {st.current_set}</span>
-                                            )}
-                                          </div>
-                                          <div className="flex flex-wrap items-center gap-2 font-mono text-[10.5px]">
-                                            <span className="text-emerald-300">Updated: {st.updated || 0}</span>
-                                            <span className="text-slate-400">Skipped: {st.skipped || 0}</span>
-                                            <span className="text-amber-300">Missing: {st.not_found || 0}</span>
-                                            <span className="text-rose-300">Errors: {st.errors || 0}</span>
-                                          </div>
-                                        </div>
-                                        <div className="w-full h-2 rounded-full bg-slate-950 border border-slate-800 overflow-hidden">
-                                          <div
-                                            className={`h-full transition-all duration-300 ${st.status === 'stopped' ? 'bg-amber-500' : (st.status === 'error' ? 'bg-rose-500' : 'bg-sky-500')}`}
-                                            style={{ width: `${pct}%` }}
-                                          />
-                                        </div>
-                                        {logsArr.length > 0 && (
-                                          <div className="max-h-32 overflow-y-auto rounded-lg bg-slate-950/90 border border-slate-800 p-2 font-mono text-[10.5px] text-slate-300 space-y-0.5">
-                                            {logsArr.slice(-15).map((ln, idx) => (
-                                              <div key={idx} className="truncate" title={ln}>{ln}</div>
-                                            ))}
-                                          </div>
-                                        )}
-                                      </div>
-                                    );
-                                  })()}
-                                </div>
-                              </div>
-                            )}
-                            <div className="text-[11px] font-extrabold text-fuchsia-200 uppercase tracking-wide">🧪 Diagnostics &amp; Dev Tools</div>
-                            <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2">
-                              <button onClick={() => fetch(`${NODE_API_BASE}/devtools/action`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'ast_audit' }) }).then((r) => r.json().then((res) => ({ ok: r.ok, status: r.status, res }))).then(({ ok, status, res }) => { if (ok && res?.success) { setDevAuditResults(res.results || []); pushNotification('AST Audit Complete', `Checked ${(res.results || []).length} Python modules.`, 'DevTools', 'info'); } else { pushNotification('AST Audit Failed', res?.error || `HTTP ${status}`, 'DevTools', 'error'); } }).catch((err) => pushNotification('AST Audit Error', err?.message || 'Could not run AST audit.', 'DevTools', 'error'))} title="Parses every core Python module with ast.parse to catch syntax errors. Read-only." className="py-2 px-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs font-bold text-sky-300">🔍 Python AST Audit</button>
-                              <button onClick={() => fetch(`${NODE_API_BASE}/devtools/action`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'clear_cache' }) }).then((r) => r.json().then((res) => ({ ok: r.ok, status: r.status, res }))).then(({ ok, status, res }) => { if (ok && res?.success !== false) { pushNotification('Caches Cleared', res?.message || 'Done', 'DevTools', 'warning'); } else { pushNotification('Clear Cache Failed', res?.error || `HTTP ${status}`, 'DevTools', 'error'); } }).catch((err) => pushNotification('Clear Cache Error', err?.message || 'Could not purge caches.', 'DevTools', 'error'))} title="Deletes the checklist and visual feature .pkl cache files (rebuilt automatically on next use). MODIFIES (deletes) cache files." className="py-2 px-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs font-bold text-amber-300">🧹 Purge .pkl Caches</button>
-                              <button onClick={() => fetch(`${NODE_API_BASE}/devtools/action`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'cleanup_drivers' }) }).then((r) => r.json().then((res) => ({ ok: r.ok, status: r.status, res }))).then(({ ok, status, res }) => { if (ok && res?.success !== false) { pushNotification('Driver Cleanup', res?.message || 'Done', 'DevTools', 'info'); } else { pushNotification('Driver Cleanup Failed', res?.error || `HTTP ${status}`, 'DevTools', 'error'); } }).catch((err) => pushNotification('Driver Cleanup Error', err?.message || 'Could not run driver cleanup.', 'DevTools', 'error'))} title="Terminates Chrome/UC driver processes registered by Tabulas that are left over from crashed scraper runs. Stops processes; no files changed." className="py-2 px-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs font-bold text-rose-300">🛑 Kill Orphan Drivers</button>
-                              <button onClick={() => fetch(`${NODE_API_BASE}/devtools/action`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'check_cardsight' }) }).then((r) => r.json().then((res) => ({ ok: r.ok, status: r.status, res }))).then(({ ok, status, res }) => { if (ok && res?.success !== false) { pushNotification('CardSightAI Check', res?.message || 'Checked', 'DevTools', 'info'); } else { pushNotification('CardSightAI Check Failed', res?.error || `HTTP ${status}`, 'DevTools', 'error'); } }).catch((err) => pushNotification('CardSightAI Check Error', err?.message || 'Could not check CardSightAI.', 'DevTools', 'error'))} title="Checks whether CARDSIGHT_API_KEY is configured in the environment. Read-only; no network call." className="py-2 px-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs font-bold text-emerald-300">🤖 Check CardSightAI</button>
-                              <button onClick={() => triggerJob('system', 'System Maintenance & Housekeeping', 'system_maintenance', { estimated_total: 3 })} title="Prunes old logs, clears stale locks/temp files and verifies CSV/JSON integrity. MODIFIES logs/temp files." className="py-2 px-2.5 rounded-xl bg-emerald-950/80 hover:bg-emerald-800 border border-emerald-700 text-xs font-bold text-emerald-200">🛠️ System Maintenance</button>
-                              <button onClick={() => pushNotification('Test Dev Notification', 'Verified adaptive fast auto-dismiss toast (max 3 stacked) + Notifications_History.csv archive.', 'DevTools', 'info')} title="Shows a sample toast notification (appends to Notifications_History.csv)." className="py-2 px-2.5 rounded-xl bg-fuchsia-950 hover:bg-fuchsia-900 border border-fuchsia-700 text-xs font-bold text-fuchsia-200">🔔 Emit Test Toast</button>
-                              <button type="button" onClick={() => playCloudflareAlertChime()} title="Plays the Cloudflare manual-verification alert chime via the Web Audio API. Read-only." className="py-2 px-2.5 rounded-xl bg-amber-950/80 hover:bg-amber-900 border border-amber-700 text-xs font-bold text-amber-200">🎵 Test CF Chime</button>
-                              <button type="button" onClick={openLogsFolder} title={`Opens ${STORAGE_ROOT}\\Logs\\Logs\\ in File Explorer. Read-only.`} className="py-2 px-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs font-bold text-sky-300">📂 Open Logs Folder</button>
-                              <button type="button" onClick={openLogsViewerModal} title="Browse recent daily log files (GET /api/logs/list), preview tail content, and download directly (GET /api/logs/download). Read-only." className="py-2 px-2.5 rounded-xl bg-cyan-950/80 hover:bg-cyan-900 border border-cyan-600/80 text-xs font-bold text-cyan-200">📄 View / Download Logs</button>
-                            </div>
-                            {/* DEDICATED CARD ROTATION FIXER (NO RE-IDENTIFICATION — ROTATE + 8-CORNERS + RE-GRADE ONLY) */}
-                            <div className="p-3 bg-slate-950/90 border border-cyan-500/35 rounded-xl flex flex-wrap items-center justify-between gap-2.5">
-                              <div className="min-w-0">
-                                <div className="text-xs font-bold text-cyan-300">↻ Card Rotation Fixer (Rotate + 8-Corner Sheet + Re-Grade Only)</div>
-                                <div className="text-[10.5px] text-slate-400">
-                                  Checks Front &amp; Back orientation without changing card identity. Impacted cards get rotated in-place with a new 8-corner sheet &amp; fresh pre-grade.
-                                </div>
-                              </div>
-                              <div className="flex flex-wrap items-center gap-2">
-                                <select
-                                  value={rotFixScope}
-                                  onChange={(e) => setRotFixScope(e.target.value)}
-                                  className="bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs"
-                                >
-                                  <option value="all">All Cards (Inventory + Batches)</option>
-                                  <option value="inventory">Master Inventory Only (_My_Collection)</option>
-                                  <option value="batches">Uncommitted Batches Only</option>
-                                </select>
-                                <select
-                                  value={rotFixSet}
-                                  onChange={(e) => setRotFixSet(e.target.value)}
-                                  className="bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs max-w-[210px]"
-                                >
-                                  <option>All Sets</option>
-                                  {dynamicSetsNewestFirst.map((s) => <option key={s}>{s}</option>)}
-                                </select>
-                                <button
-                                  type="button"
-                                  onClick={() => triggerJob(
-                                    'system',
-                                    `Card Rotation Fixer (${rotFixScope === 'all' ? 'All' : rotFixScope}${rotFixSet !== 'All Sets' ? `: ${rotFixSet}` : ''})`,
-                                    'fix_card_rotations',
-                                    {
-                                      scope: rotFixScope,
-                                      set_filter: rotFixSet === 'All Sets' ? '' : rotFixSet,
-                                      dry_run: false,
-                                      estimated_total: Math.max(1, inventory.length),
-                                    }
-                                  )}
-                                  className={`px-3.5 py-1.5 rounded-xl font-bold text-xs ${skin.accentBtn}`}
-                                >
-                                  ↻ Run Rotation Fixer
-                                </button>
-                              </div>
-                            </div>
-                            {devAuditResults.length > 0 && (
-                              <div className="bg-slate-950 border border-slate-800 rounded-xl p-3 text-xs font-mono space-y-1">
-                                {devAuditResults.map((r, i) => (
-                                  <div key={i} className="flex justify-between">
-                                    <span className="text-slate-300">{r.file}</span>
-                                    <span className={r.ok ? 'text-emerald-400' : 'text-rose-400 font-bold'}>{r.ok ? `✅ ${r.message}` : `❌ ${r.message}`}</span>
-                                  </div>
-                                ))}
-                              </div>
-                            )}
-                          </div>
-                        )}
+                    {/* DEVELOPER & DIAGNOSTICS QUICK LINK (MOVED TO STANDALONE DEV TOOLS PAGE) */}
+                    <div className={`lg:col-span-12 ${skin.cardBg} border border-fuchsia-500/35 rounded-2xl p-4 flex flex-wrap items-center justify-between gap-3`}>
+                      <div className="min-w-0">
+                        <div className="text-sm font-bold text-fuchsia-300 flex items-center gap-2">
+                          <span>🧪</span>
+                          <span>Dev Tools &amp; System Diagnostics</span>
+                        </div>
+                        <p className="text-xs text-slate-400 mt-0.5">
+                          Library &amp; checklist maintenance, two-way download reconciliation, player &amp; set-name audits, neural index controls, card rotation fixer, log browser, and adaptive rate telemetry now live on their own dedicated page.
+                        </p>
                       </div>
-                    )}
-
-                    {/* MODULE 6 (HIDDEN UNTIL DEVELOPER MODE = ON): ADAPTIVE RATE & CARD-BASED ETA TELEMETRY */}
-                    {devMode && (
-                      <div className={`${modSpan('telemetry', 'lg:col-span-12')} ${skin.cardBg} border border-cyan-500/35 rounded-2xl p-4 space-y-3 transition-all duration-200`}>
-                        <ModHeader
-                          modKey="telemetry"
-                          icon="🧠"
-                          title="Adaptive Rate & Card-Based ETA Learner Telemetry"
-                          subtitle={`Saved Wasted 404 Probes: ${(rateLearnerStats.totalSaved404Probes || 0).toLocaleString()} • State: ${rateLearnerStats.stateFile || 'adaptive_rate_learner.json'}`}
-                          accentCls="text-cyan-300"
-                          extra={
-                            !settingsLayout.telemetry?.collapsed && (
-                              <div className="flex items-center gap-1.5">
-                                <button onClick={() => fetch(`${NODE_API_BASE}/rate-learner`).then((r) => r.json().then((rl) => ({ ok: r.ok, status: r.status, rl }))).then(({ ok, status, rl }) => { if (!ok || rl?.success === false) { pushNotification('Rate Learner Refresh Failed', rl?.error || `HTTP ${status}`, 'DevTools', 'error'); return; } if (rl) setRateLearnerStats(rl); }).catch((err) => pushNotification('Rate Learner Refresh Failed', err?.message || 'Could not refresh rate learner telemetry.', 'DevTools', 'error'))} className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-[11px] text-sky-300 font-semibold">🔄 Refresh</button>
-                                <button onClick={() => fetch(`${NODE_API_BASE}/devtools/action`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'reset_rate_learner' }) }).then((r) => r.json().then((res) => ({ ok: r.ok, status: r.status, res }))).then(({ ok, status, res }) => { if (!ok || res?.success === false) { pushNotification('Rate Learner Reset Failed', res?.error || `HTTP ${status}`, 'DevTools', 'error'); return; } if (res.rateLearner) setRateLearnerStats(res.rateLearner); pushNotification('Rate Learner Reset', res.message || 'Reset complete.', 'DevTools', 'warning'); }).catch((err) => pushNotification('Rate Learner Reset Error', err?.message || 'Could not reset rate learner.', 'DevTools', 'error'))} className="px-2.5 py-1 rounded-lg bg-rose-950/80 hover:bg-rose-800 border border-rose-700 text-rose-200 text-[11px] font-bold">♻️ Reset</button>
-                              </div>
-                            )
-                          }
-                        />
-                        {!settingsLayout.telemetry?.collapsed && (
-                          <div className="space-y-3">
-                            <div className="overflow-x-auto bg-slate-950 border border-slate-800 rounded-xl p-2">
-                              <table className="w-full text-left text-[11px] font-mono whitespace-nowrap">
-                                <thead className="text-slate-400 border-b border-slate-800">
-                                  <tr><th className="p-1.5">Endpoint</th><th className="p-1.5">Learned RPM</th><th className="p-1.5">Delay (s)</th><th className="p-1.5">429 Cliff</th><th className="p-1.5">Clean Streak</th><th className="p-1.5">Requests</th><th className="p-1.5">429s</th><th className="p-1.5">Latency</th></tr>
-                                </thead>
-                                <tbody className="divide-y divide-slate-800/70">
-                                  {(rateLearnerStats.endpoints || []).map((ep) => (
-                                    <tr key={ep.endpoint}>
-                                      <td className="p-1.5 text-sky-300 font-bold">{ep.endpoint}</td>
-                                      <td className="p-1.5 text-emerald-300 font-bold">{Number(ep.safe_rpm || 0).toFixed(1)}/min</td>
-                                      <td className="p-1.5 text-amber-300">{Number(ep.current_delay_s || 0).toFixed(2)}s</td>
-                                      <td className="p-1.5 text-slate-400">{ep.last_429_rpm ? `~${Number(ep.last_429_rpm).toFixed(0)}/min` : '—'}</td>
-                                      <td className="p-1.5 text-emerald-400">{ep.clean_streak}</td>
-                                      <td className="p-1.5 text-slate-200">{ep.total_requests}</td>
-                                      <td className="p-1.5 text-rose-400">{ep.total_429s}</td>
-                                      <td className="p-1.5 text-slate-400">{ep.ema_latency_ms ? `${ep.ema_latency_ms}ms` : '—'}</td>
-                                    </tr>
-                                  ))}
-                                </tbody>
-                              </table>
-                            </div>
-                            {Array.isArray(rateLearnerStats.setStats) && rateLearnerStats.setStats.length > 0 && (
-                              <div className="bg-slate-950 border border-slate-800 rounded-xl p-2.5 space-y-1.5">
-                                <div className="text-[11px] font-bold text-emerald-300">📊 Cached Set Card-Counts &amp; Run History ({rateLearnerStats.setStats.length} Sets in ETA Cache)</div>
-                                <div className="max-h-52 overflow-auto">
-                                  <table className="w-full text-left text-[10.5px] font-mono whitespace-nowrap">
-                                    <thead className="text-slate-400 border-b border-slate-800 sticky top-0 bg-slate-950">
-                                      <tr><th className="p-1">Set</th><th className="p-1">Total Cards</th><th className="p-1">Base</th><th className="p-1">Subsets</th><th className="p-1">Imgs DL (F/B)</th><th className="p-1">Last Run Speed</th></tr>
-                                    </thead>
-                                    <tbody className="divide-y divide-slate-800/60">
-                                      {rateLearnerStats.setStats.slice(0, 60).map((ss) => {
-                                        const lrEntries = Object.entries(ss.last_runs || {});
-                                        const lastRunStr = lrEntries.length > 0
-                                          ? lrEntries.map(([mk, rv]) => `${mk}: ${rv.cards_per_sec >= 1 ? `${rv.cards_per_sec}/s` : `${(rv.cards_per_sec * 60).toFixed(1)}/m`} (${fmtEta(rv.duration_sec)})`).join(' | ')
-                                          : '—';
-                                        return (
-                                          <tr key={ss.set_key}>
-                                            <td className="p-1 text-white font-sans font-semibold">{ss.set_name}</td>
-                                            <td className="p-1 text-sky-300 font-bold">{Number(ss.total_cards || 0).toLocaleString()}</td>
-                                            <td className="p-1 text-slate-300">{Number(ss.base_cards || 0).toLocaleString()}</td>
-                                            <td className="p-1 text-slate-400">{ss.total_subsets || 0}</td>
-                                            <td className="p-1 text-emerald-300">{Number(ss.fronts_downloaded || 0).toLocaleString()} / {Number(ss.backs_downloaded || 0).toLocaleString()}</td>
-                                            <td className="p-1 text-amber-300">{lastRunStr}</td>
-                                          </tr>
-                                        );
-                                      })}
-                                    </tbody>
-                                  </table>
-                                </div>
-                              </div>
-                            )}
-                          </div>
-                        )}
-                      </div>
-                    )}
+                      <button
+                        type="button"
+                        onClick={() => setActivePage('dev_tools')}
+                        className="px-4 py-2 rounded-xl bg-fuchsia-950/90 hover:bg-fuchsia-900 border border-fuchsia-500/70 text-fuchsia-100 font-bold text-xs shadow shrink-0 transition"
+                      >
+                        🧪 Open Dev Tools Page →
+                      </button>
+                    </div>
                   </div>
                 </div>
               );
             })()}
 
-            {/* 23. CHECK FOR UPDATES */}
+            {/* 22B. STANDALONE DEV TOOLS PAGE */}
+            {activePage === 'dev_tools' && (() => {
+              const runDevAction = (action, title) => fetch(`${NODE_API_BASE}/devtools/action`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ action }),
+              })
+                .then((r) => r.json().then((res) => ({ ok: r.ok, status: r.status, res })))
+                .then(({ ok, status, res }) => {
+                  if (action === 'ast_audit' && ok && res?.success) {
+                    setDevAuditResults(res.results || []);
+                  }
+                  if (action === 'reset_rate_learner' && res?.rateLearner) {
+                    setRateLearnerStats(res.rateLearner);
+                  }
+                  const msg = res?.message || res?.error || (ok ? 'Done' : `HTTP ${status}`);
+                  setDevOpsStatsBanner(`${title}: ${msg}`);
+                  pushNotification(title, msg, 'DevTools', ok && res?.success !== false ? 'info' : 'error');
+                })
+                .catch((e) => pushNotification(title, e?.message || 'Request failed', 'DevTools', 'error'));
+
+              const impactBadge = (mode) => {
+                if (mode === 'modifies') {
+                  return (
+                    <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-rose-950/90 border border-rose-500/60 text-rose-200 whitespace-nowrap">
+                      ✎ Modifies Files
+                    </span>
+                  );
+                }
+                if (mode === 'process') {
+                  return (
+                    <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-950/90 border border-amber-500/60 text-amber-200 whitespace-nowrap">
+                      ⚡ Stops Processes
+                    </span>
+                  );
+                }
+                return (
+                  <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-950/90 border border-emerald-600/60 text-emerald-200 whitespace-nowrap">
+                    👁 Read-Only
+                  </span>
+                );
+              };
+
+              const renderToolCard = (tool) => (
+                <div key={tool.id} className="p-3.5 rounded-xl bg-slate-950/85 border border-slate-800 hover:border-slate-700 flex flex-col justify-between gap-2.5 transition">
+                  <div className="space-y-1.5">
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="text-xs font-bold text-white flex items-center gap-1.5">
+                        <span>{tool.icon}</span>
+                        <span>{tool.title}</span>
+                      </div>
+                      {impactBadge(tool.impact)}
+                    </div>
+                    <p className="text-[11px] text-slate-300 leading-relaxed">{tool.summary}</p>
+                    <div className="text-[10.5px] text-slate-400 bg-slate-900/80 border border-slate-800/80 rounded-lg px-2.5 py-1.5">
+                      <span className="font-bold text-sky-300">When to use:</span> {tool.whenToUse}
+                    </div>
+                  </div>
+                  <div className="pt-1 flex items-center justify-end">
+                    <button
+                      type="button"
+                      disabled={Boolean(tool.busy)}
+                      onClick={tool.run}
+                      className={`w-full py-1.5 px-3 rounded-xl font-bold text-xs border transition disabled:opacity-55 ${tool.btnCls}`}
+                    >
+                      {tool.actionLabel}
+                    </button>
+                  </div>
+                </div>
+              );
+
+              const libraryTools = [
+                {
+                  id: 'dedupe_tracked',
+                  icon: '🧹',
+                  title: 'Clean & Dedupe Tracked Sets',
+                  impact: 'modifies',
+                  summary: 'Scans tracked_sets.json and TCDB_Set_Directory.csv to merge duplicate rows that share the same TCDB SID or canonical URL.',
+                  whenToUse: 'After importing or staging sets if a set appears twice in Checklist Builder or Set Browser.',
+                  actionLabel: '🧹 Clean & Dedupe Tracked Sets',
+                  btnCls: 'bg-amber-700 hover:bg-amber-600 text-white border-amber-500',
+                  run: () => triggerJob('set_scraper', 'Clean & Dedupe Tracked Sets & Directory', 'deduplicate_tracked_sets', { estimated_total: Math.max(1, trackedSets.length) }),
+                },
+                {
+                  id: 'clean_ref_library',
+                  icon: '🗂️',
+                  title: 'Clean Reference Library Folders & Names',
+                  impact: 'modifies',
+                  summary: 'Standardizes Reference_Library folder names and template image filenames to canonical Set/Subset/Card Number conventions.',
+                  whenToUse: 'After bulk template imports or if legacy folders use inconsistent spacing or punctuation.',
+                  actionLabel: setLibActionBusy === 'clean_reference_library' ? '⏳ Cleaning Ref Library...' : '🗂️ Clean Ref Library Folders & Names',
+                  busy: setLibActionBusy === 'clean_reference_library',
+                  btnCls: `${skin.accentBtn} border-transparent`,
+                  run: () => runSetLibraryAction('clean_reference_library', 'Clean Reference Library'),
+                },
+                {
+                  id: 'repair_checklists',
+                  icon: '🔧',
+                  title: 'Repair LL / CPC / Variation CSVs',
+                  impact: 'modifies',
+                  summary: 'Repairs malformed Set_Checklists CSV rows (League Leaders, Combo Player Cards, and Variation parsing quirks).',
+                  whenToUse: 'If a scraped set shows shifted columns, missing player names, or malformed card numbers.',
+                  actionLabel: setLibActionBusy === 'repair_checklists' ? '⏳ Repairing Checklists...' : '🔧 Repair LL / CPC / Var CSVs',
+                  busy: setLibActionBusy === 'repair_checklists',
+                  btnCls: 'bg-slate-800 hover:bg-slate-700 border-slate-700 text-sky-300',
+                  run: () => runSetLibraryAction('repair_checklists', 'Repair Checklists'),
+                },
+                {
+                  id: 'sync_dl_status',
+                  icon: '🔄',
+                  title: 'Sync Download Status Flags',
+                  impact: 'modifies',
+                  summary: 'Scans Reference_Library images on disk and updates Front_Downloaded / Back_Downloaded flags across Set_Checklists and Master_Checklist.csv.',
+                  whenToUse: 'After copying images manually or resuming an interrupted image download.',
+                  actionLabel: setLibActionBusy === 'sync_status' ? '⏳ Syncing Status...' : '🔄 Sync Download Status',
+                  busy: setLibActionBusy === 'sync_status',
+                  btnCls: 'bg-emerald-700 hover:bg-emerald-600 text-white border-emerald-600',
+                  run: () => runSetLibraryAction('sync_status', 'Sync Set Library Status'),
+                },
+                {
+                  id: 'repair_directory',
+                  icon: '📊',
+                  title: 'Repair Set Directory CSV (Offline)',
+                  impact: 'modifies',
+                  summary: 'Normalizes Manufacturer, Year, Sport, Category, and duplicate entries in TCDB_Set_Directory.csv locally without hitting TCDB.',
+                  whenToUse: 'Whenever Set Browser filters show unnormalized manufacturer names or duplicate directory entries.',
+                  actionLabel: setLibActionBusy === 'repair_directory' ? '⏳ Repairing Directory...' : '📊 Repair Set Directory CSV',
+                  busy: setLibActionBusy === 'repair_directory',
+                  btnCls: 'bg-sky-900/90 hover:bg-sky-800 border-sky-600/80 text-sky-100',
+                  run: () => runSetLibraryAction('repair_directory', 'Repair Set Directory'),
+                },
+                {
+                  id: 'refresh_template_cache',
+                  icon: '♻️',
+                  title: 'Refresh In-Memory Template Cache',
+                  impact: 'readonly',
+                  summary: 'Invalidates the server in-memory checklist, template, directory, and inventory caches so the next API request reloads fresh from disk.',
+                  whenToUse: 'After external edits or maintenance jobs if the UI still shows cached data.',
+                  actionLabel: '♻️ Refresh Template Cache',
+                  btnCls: 'bg-slate-800 hover:bg-slate-700 border-slate-700 text-cyan-300',
+                  run: () => runDevAction('refresh_template_cache', 'Template Cache Refresh'),
+                },
+              ];
+
+              const neuralTools = [
+                {
+                  id: 'update_neural_index',
+                  icon: '🧬',
+                  title: 'Incremental DINOv2 Neural Index Update',
+                  impact: 'modifies',
+                  summary: 'Embeds newly downloaded Reference_Library and _My_Collection card images into the DINOv2 visual index (DirectML GPU with automatic CPU fallback).',
+                  whenToUse: 'After downloading new reference template images or committing new batches to sharpen Tier-2 visual matching.',
+                  actionLabel: '🧬 Update Neural Index',
+                  btnCls: 'bg-indigo-900/90 hover:bg-indigo-800 border-indigo-500/70 text-indigo-100',
+                  run: () => triggerJob('system', 'Build / Update DINOv2 Neural Index (GPU)', 'build_neural_index', { batch_size: 32, force_rebuild: false, estimated_total: 1000 }),
+                },
+                {
+                  id: 'rebuild_neural_index',
+                  icon: '🔁',
+                  title: 'Full DINOv2 Neural Index Rebuild',
+                  impact: 'modifies',
+                  summary: 'Recomputes every single DINOv2 embedding from scratch across the entire Reference Library and Collection (writes cache index files only).',
+                  whenToUse: 'Only after upgrading the DINOv2 model, cleaning large portions of Reference_Library, or if visual index corruption is suspected.',
+                  actionLabel: '🔁 Full Neural Index Rebuild',
+                  btnCls: 'bg-indigo-950/90 hover:bg-indigo-900 border-indigo-700 text-indigo-200',
+                  run: () => triggerJob('system', 'Force Rebuild DINOv2 Neural Index (GPU)', 'build_neural_index', { batch_size: 32, force_rebuild: true, estimated_total: 1000 }),
+                },
+                {
+                  id: 'rebuild_feature_cache',
+                  icon: '🧠',
+                  title: 'Rebuild Visual Feature Cache (.pkl)',
+                  impact: 'modifies',
+                  summary: 'Regenerates the classical OpenCV/pHash visual feature .pkl cache used alongside neural matching.',
+                  whenToUse: 'After purging .pkl caches or if template matching reports stale visual feature lookups.',
+                  actionLabel: '🧠 Rebuild Feature Cache',
+                  btnCls: 'bg-slate-800 hover:bg-slate-700 border-slate-700 text-amber-300',
+                  run: () => triggerJob('set_scraper', 'Rebuild Visual Feature Cache (.pkl)', 'rebuild_feature_cache', { estimated_total: 1 }),
+                },
+                {
+                  id: 'purge_pkl_caches',
+                  icon: '🧹',
+                  title: 'Purge .pkl Cache Files',
+                  impact: 'modifies',
+                  summary: 'Deletes cached checklist and visual feature .pkl files in Cache\\ so they rebuild cleanly on next load.',
+                  whenToUse: 'When troubleshooting stale cache state or after major schema/library changes.',
+                  actionLabel: '🧹 Purge .pkl Caches',
+                  btnCls: 'bg-amber-950/90 hover:bg-amber-900 border-amber-700 text-amber-200',
+                  run: () => runDevAction('clear_cache', 'Purge .pkl Caches'),
+                },
+                {
+                  id: 'neural_index_stats',
+                  icon: '📊',
+                  title: 'Inspect Neural Index Stats',
+                  impact: 'readonly',
+                  summary: 'Lists all neural embedding and visual cache files, entry counts, and disk sizes without changing any files.',
+                  whenToUse: 'To verify how many templates are indexed and confirm cache health.',
+                  actionLabel: '📊 Neural Index Stats',
+                  btnCls: 'bg-slate-800 hover:bg-slate-700 border-slate-700 text-indigo-300',
+                  run: () => runDevAction('neural_index_stats', 'Neural Index Stats'),
+                },
+                {
+                  id: 'prototype_bank_stats',
+                  icon: '🖨️',
+                  title: 'Scanner Prototype Bank Stats',
+                  impact: 'readonly',
+                  summary: 'Reloads and summarizes the Local Scanner Prototype Bank (learned scanner prototypes, sets covered, and confirmed card samples).',
+                  whenToUse: 'To check how many confirmed card prototypes are active for your scanner hardware.',
+                  actionLabel: '🖨️ Prototype Bank Stats',
+                  btnCls: 'bg-slate-800 hover:bg-slate-700 border-slate-700 text-fuchsia-300',
+                  run: () => runDevAction('prototype_bank_stats', 'Prototype Bank Stats'),
+                },
+              ];
+
+              const diagTools = [
+                {
+                  id: 'ast_audit',
+                  icon: '🔍',
+                  title: 'Python AST Syntax Audit',
+                  impact: 'readonly',
+                  summary: 'Parses every core Python module with Python ast.parse() to verify zero syntax errors across the app.',
+                  whenToUse: 'After applying an update or editing scripts to verify all backend modules compile cleanly.',
+                  actionLabel: '🔍 Run Python AST Audit',
+                  btnCls: 'bg-slate-800 hover:bg-slate-700 border-slate-700 text-sky-300',
+                  run: () => runDevAction('ast_audit', 'Python AST Audit'),
+                },
+                {
+                  id: 'cleanup_drivers',
+                  icon: '🛑',
+                  title: 'Kill Orphaned Browser Drivers',
+                  impact: 'process',
+                  summary: 'Terminates leftover Chrome/Edge/UC driver processes spawned by Tabulas that stayed alive after an interrupted scrape.',
+                  whenToUse: 'If a scraper crashed or stalled and orphaned driver processes are holding memory or locks.',
+                  actionLabel: '🛑 Kill Orphan Drivers',
+                  btnCls: 'bg-rose-950/90 hover:bg-rose-900 border-rose-700 text-rose-200',
+                  run: () => runDevAction('cleanup_drivers', 'Driver Cleanup'),
+                },
+                {
+                  id: 'check_cardsight',
+                  icon: '🤖',
+                  title: 'Check CardSightAI Configuration',
+                  impact: 'readonly',
+                  summary: 'Verifies whether CARDSIGHT_API_KEY is present in the environment without making any external network call.',
+                  whenToUse: 'Before enabling Tier-5 CardSightAI fallback during scan ingestion.',
+                  actionLabel: '🤖 Check CardSightAI',
+                  btnCls: 'bg-slate-800 hover:bg-slate-700 border-slate-700 text-emerald-300',
+                  run: () => runDevAction('check_cardsight', 'CardSightAI Check'),
+                },
+                {
+                  id: 'view_logs_modal',
+                  icon: '📄',
+                  title: 'View & Download Daily Logs',
+                  impact: 'readonly',
+                  summary: 'Opens the in-app log browser to inspect recent daily server, scraper, and updater log tails or download full log files.',
+                  whenToUse: 'When debugging an error, checking scraper throughput, or sharing diagnostic logs.',
+                  actionLabel: '📄 View / Download Logs',
+                  btnCls: 'bg-cyan-950/90 hover:bg-cyan-900 border-cyan-600/80 text-cyan-200',
+                  run: () => openLogsViewerModal(),
+                },
+                {
+                  id: 'open_logs_folder',
+                  icon: '📂',
+                  title: 'Open Logs Folder in Explorer',
+                  impact: 'readonly',
+                  summary: `Opens ${STORAGE_ROOT}\\Logs\\Logs\\ directly in Windows File Explorer.`,
+                  whenToUse: 'When you want to browse or archive raw log directories directly on disk.',
+                  actionLabel: '📂 Open Logs Folder',
+                  btnCls: 'bg-slate-800 hover:bg-slate-700 border-slate-700 text-sky-300',
+                  run: () => openLogsFolder(),
+                },
+                {
+                  id: 'system_maintenance',
+                  icon: '🛠️',
+                  title: 'System Maintenance & Housekeeping',
+                  impact: 'modifies',
+                  summary: 'Archives old daily logs, removes stale lock/temp files, cleans orphaned dead-PID worker states, and verifies CSV/JSON integrity.',
+                  whenToUse: 'Periodically (or after a crash) to keep logs, locks, and snapshots tidy.',
+                  actionLabel: '🛠️ Run System Maintenance',
+                  btnCls: 'bg-emerald-950/90 hover:bg-emerald-800 border-emerald-700 text-emerald-200',
+                  run: () => triggerJob('system', 'System Maintenance & Housekeeping', 'system_maintenance', { estimated_total: 3 }),
+                },
+                {
+                  id: 'test_cf_chime',
+                  icon: '🎵',
+                  title: 'Test Cloudflare Alert Chime',
+                  impact: 'readonly',
+                  summary: 'Plays the Web Audio API alert chime used when a scraper pauses for manual Cloudflare verification.',
+                  whenToUse: 'To verify audio alerts are audible and not muted before starting a long scrape.',
+                  actionLabel: '🎵 Test CF Chime',
+                  btnCls: 'bg-amber-950/80 hover:bg-amber-900 border-amber-700 text-amber-200',
+                  run: () => playCloudflareAlertChime(),
+                },
+                {
+                  id: 'emit_test_toast',
+                  icon: '🔔',
+                  title: 'Emit Test Toast Notification',
+                  impact: 'modifies',
+                  summary: 'Triggers a sample toast notification and writes a test row to Notifications_History.csv.',
+                  whenToUse: 'To test toast stacking, auto-dismiss timing, and notification history logging.',
+                  actionLabel: '🔔 Emit Test Toast',
+                  btnCls: 'bg-fuchsia-950/90 hover:bg-fuchsia-900 border-fuchsia-700 text-fuchsia-200',
+                  run: () => pushNotification('Test Dev Notification', 'Verified adaptive fast auto-dismiss toast (max 3 stacked) + Notifications_History.csv archive.', 'DevTools', 'info'),
+                },
+                {
+                  id: 'refresh_maint_sched',
+                  icon: '🗓️',
+                  title: 'Refresh Maintenance Schedule Status',
+                  impact: 'readonly',
+                  summary: 'Reloads the local maintenance scheduler configuration and current worker-pool busy status from disk.',
+                  whenToUse: 'To verify whether scheduled background maintenance is pending or deferred.',
+                  actionLabel: '🗓️ Refresh Schedule Status',
+                  btnCls: 'bg-slate-800 hover:bg-slate-700 border-slate-700 text-sky-300',
+                  run: () => refreshMaintenanceSchedule(),
+                },
+              ];
+
+              return (
+                <div className="flex-1 flex flex-col gap-3 min-h-0 overflow-y-auto pr-1">
+                  {/* TOP HEADER BAR (MATCHES SETTINGS PAGE STYLE) */}
+                  <div title="Developer & Debugging Tools" className={`${skin.cardBg} border ${skin.border} rounded-2xl px-4 py-3 flex flex-wrap items-center justify-between gap-2 shrink-0`}>
+                    <div>
+                      <h2 className="text-sm font-bold text-white flex items-center gap-2">
+                        <span>🧪</span>
+                        <span>Dev Tools &amp; System Diagnostics</span>
+                      </h2>
+                      <p className="text-[11px] text-slate-400">
+                        Categorized maintenance, reconciliation, neural index, audit, and telemetry tools — every card documents what it does, whether it modifies files, and when to use it.
+                      </p>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2 text-[10.5px]">
+                      {impactBadge('readonly')}
+                      {impactBadge('modifies')}
+                      {impactBadge('process')}
+                      <button
+                        type="button"
+                        onClick={() => setShowMaintenanceWidget(!showMaintenanceWidget)}
+                        className={`px-2.5 py-1 rounded-lg border font-semibold transition ${showMaintenanceWidget ? skin.accentActive : 'bg-slate-800 hover:bg-slate-700 border-slate-700 text-amber-200'}`}
+                      >
+                        🔧 {showMaintenanceWidget ? 'Show All Sections' : 'Maintenance Only'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setActivePage('general_settings')}
+                        className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 font-semibold"
+                      >
+                        ⚙️ General Settings
+                      </button>
+                    </div>
+                  </div>
+
+                  {devOpsStatsBanner && (
+                    <div className="px-3.5 py-2 rounded-xl bg-slate-950/90 border border-cyan-500/45 text-xs font-mono text-cyan-100 flex items-start justify-between gap-2 shrink-0">
+                      <span className="break-words">{devOpsStatsBanner}</span>
+                      <button type="button" onClick={() => setDevOpsStatsBanner('')} className="text-slate-400 hover:text-white shrink-0" title="Dismiss">✖</button>
+                    </div>
+                  )}
+
+                  {/* SECTION 1: LIBRARY & CHECKLISTS MAINTENANCE */}
+                  <div className={`${skin.cardBg} border border-amber-500/35 rounded-2xl p-4 space-y-3`}>
+                    <div>
+                      <h3 className="text-xs font-extrabold text-amber-300 uppercase tracking-wide">📚 1. Library &amp; Checklists Maintenance</h3>
+                      <p className="text-[11px] text-slate-400">Tools for keeping Reference_Library folders, Set_Checklists CSVs, TCDB_Set_Directory.csv, and download flags accurate.</p>
+                    </div>
+                    <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3">
+                      {libraryTools.map(renderToolCard)}
+                    </div>
+
+                    {/* TWO-WAY DOWNLOAD <-> CHECKLIST RECONCILIATION */}
+                    <div className="p-3.5 bg-slate-950/90 border border-emerald-500/40 rounded-xl space-y-2.5">
+                      <div className="flex flex-wrap items-start justify-between gap-2">
+                        <div className="space-y-1 max-w-2xl">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="text-xs font-bold text-emerald-300">🔁 Two-Way Download ↔ Checklist Reconciliation</span>
+                            {impactBadge('readonly')}
+                            {impactBadge('modifies')}
+                          </div>
+                          <div className="text-[11px] text-slate-300">
+                            Audits Checklist → Disk (flags rows marked downloaded whose Front/Back images are missing, 0-byte, or corrupt) and Disk → Checklist (finds images on disk not marked downloaded plus orphaned files with no checklist row). Corner sheets (<code>_C.*</code>) are ignored.
+                          </div>
+                          <div className="text-[10.5px] text-slate-400">
+                            <span className="font-bold text-sky-300">When to use:</span> Run Dry-Run Preview first (100% read-only) after large scrapes or file moves; click Apply Fixes only after reviewing the mismatch counts.
+                          </div>
+                        </div>
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <input
+                            value={reconcileSetFilter}
+                            onChange={(e) => setReconcileSetFilter(e.target.value)}
+                            placeholder="Set filter (optional)"
+                            title="Limit reconciliation to a single set name (leave blank for all sets)"
+                            className="w-44 bg-slate-900 border border-slate-700 rounded-lg px-2 py-1 text-[11px]"
+                          />
+                          <label className="inline-flex items-center gap-1 text-[10.5px] text-slate-300">
+                            <input type="checkbox" checked={reconcileIncludeReviewed} onChange={(e) => setReconcileIncludeReviewed(e.target.checked)} />
+                            Include _My_Collection
+                          </label>
+                          <button
+                            type="button"
+                            disabled={reconcileBusy || reconcileApplying}
+                            onClick={() => runDownloadReconciliation(false)}
+                            className="px-3 py-1.5 rounded-xl bg-emerald-700 hover:bg-emerald-600 disabled:opacity-50 text-white font-bold text-xs shadow"
+                          >
+                            {reconcileBusy ? '⏳ Scanning...' : '🔍 Dry-Run Preview'}
+                          </button>
+                          {reconcileResult && !reconcileConfirmApply && (
+                            <button
+                              type="button"
+                              disabled={reconcileBusy || reconcileApplying}
+                              onClick={() => setReconcileConfirmApply(true)}
+                              className="px-3 py-1.5 rounded-xl bg-rose-800 hover:bg-rose-700 disabled:opacity-50 text-white font-bold text-xs shadow"
+                            >
+                              ✎ Apply Fixes…
+                            </button>
+                          )}
+                          {reconcileConfirmApply && (
+                            <span className="inline-flex items-center gap-1">
+                              <button
+                                type="button"
+                                disabled={reconcileApplying}
+                                onClick={() => runDownloadReconciliation(true)}
+                                className="px-3 py-1.5 rounded-xl bg-rose-600 hover:bg-rose-500 disabled:opacity-50 text-white font-extrabold text-xs shadow"
+                              >
+                                {reconcileApplying ? '⏳ Applying...' : '⚠️ Confirm Apply'}
+                              </button>
+                              <button type="button" onClick={() => setReconcileConfirmApply(false)} className="px-2 py-1.5 rounded-xl bg-slate-800 text-slate-300 text-xs">Cancel</button>
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                      {reconcileError && (
+                        <div className="px-3 py-2 rounded-lg bg-rose-950/90 border border-rose-500/70 text-rose-100 text-[11px] flex items-start justify-between gap-2">
+                          <div className="min-w-0 flex-1 break-words">
+                            <span className="font-extrabold text-rose-300 mr-1.5">⚠️ Reconciliation Error:</span>
+                            <span>{reconcileError}</span>
+                          </div>
+                          <button type="button" onClick={() => setReconcileError('')} className="text-rose-300 hover:text-white shrink-0 font-bold">✖</button>
+                        </div>
+                      )}
+                      {(reconcileBusy || reconcileApplying) && (
+                        <div className="p-2.5 rounded-lg bg-slate-900/90 border border-emerald-500/50 space-y-1.5 text-[11px]">
+                          <div className="flex items-center justify-between gap-2">
+                            <div className="flex items-center gap-2 min-w-0">
+                              <span className="inline-block w-3.5 h-3.5 rounded-full border-2 border-emerald-400 border-t-transparent animate-spin shrink-0" />
+                              <span className="font-bold text-emerald-200 truncate">
+                                {reconcileApplying ? 'Applying reconciliation fixes...' : 'Running two-way dry-run scan...'}
+                              </span>
+                            </div>
+                            <span className="font-mono text-[10px] text-emerald-300 font-bold shrink-0">{reconcileProgress?.percent || 0}%</span>
+                          </div>
+                          <div className="w-full h-1.5 bg-slate-800 rounded-full overflow-hidden">
+                            <div className="h-full bg-gradient-to-r from-emerald-400 to-cyan-400 transition-all duration-300" style={{ width: `${Math.max(5, reconcileProgress?.percent || 5)}%` }} />
+                          </div>
+                          <div className="flex flex-wrap items-center justify-between gap-2 font-mono text-[10px] text-slate-300">
+                            <span className="truncate">{reconcileProgress?.current_set ? `Set: ${reconcileProgress.current_set}` : (reconcileProgress?.detail || 'Scanning...')}</span>
+                            <span className="shrink-0">
+                              Rows: {(reconcileProgress?.checked_rows || 0).toLocaleString()}
+                              {reconcileProgress?.total_rows ? ` / ${Number(reconcileProgress.total_rows).toLocaleString()}` : ''}
+                              {' • '}Files: {(reconcileProgress?.checked_files || 0).toLocaleString()}
+                            </span>
+                          </div>
+                        </div>
+                      )}
+                      {reconcileResult && (
+                        <div className="space-y-2 text-[11px] p-2.5 rounded-lg bg-slate-900/80 border border-emerald-500/35">
+                          <div className="flex flex-wrap items-center gap-2 font-mono">
+                            <span className={`px-2 py-0.5 rounded-full border text-[10px] font-bold ${reconcileResult.applied ? 'bg-rose-950/80 border-rose-500/60 text-rose-200' : 'bg-emerald-950/80 border-emerald-500/60 text-emerald-200'}`}>
+                              {reconcileResult.applied ? 'APPLIED' : 'DRY-RUN COMPLETE'}
+                            </span>
+                            <span className="text-slate-300">Rows: {(reconcileResult.checked_rows || 0).toLocaleString()}</span>
+                            <span className="text-slate-300">Files: {(reconcileResult.checked_files || 0).toLocaleString()}</span>
+                            <span className="text-rose-300 font-bold">Missing on Disk: {(reconcileResult.missing_on_disk_count || 0).toLocaleString()}</span>
+                            <span className="text-amber-300 font-bold">Unmarked in Checklist: {(reconcileResult.unmarked_on_checklist_count || 0).toLocaleString()}</span>
+                            <span className="text-violet-300 font-bold">Unaccounted on Disk: {(reconcileResult.unaccounted_on_disk_count || 0).toLocaleString()}</span>
+                            <span className="text-emerald-300 font-bold">Fixed: {(reconcileResult.fixed_count || 0).toLocaleString()}</span>
+                            {reconcileResult.elapsed_seconds != null && <span className="text-slate-400">({reconcileResult.elapsed_seconds}s)</span>}
+                          </div>
+                          {[
+                            ['Missing / corrupt on disk', reconcileResult.sample_missing, 'text-rose-300'],
+                            ['On disk but not marked downloaded', reconcileResult.sample_unmarked, 'text-amber-300'],
+                            ['Orphaned / unaccounted files (no checklist row)', reconcileResult.sample_unaccounted, 'text-violet-300'],
+                          ].filter(([, arr]) => Array.isArray(arr) && arr.length > 0).map(([lbl, arr, cls]) => (
+                            <div key={lbl} className="rounded-lg bg-slate-950/80 border border-slate-800 p-2">
+                              <div className={`font-bold mb-1 ${cls}`}>{lbl} ({arr.length} shown)</div>
+                              <div className="max-h-32 overflow-y-auto font-mono text-[10px] text-slate-400 space-y-0.5">
+                                {arr.slice(0, 50).map((s, i) => (
+                                  <div key={i} className="truncate" title={JSON.stringify(s)}>
+                                    {typeof s === 'string' ? s : [s.set || s.Set, s.subset || s.Subset, s.card_number || s['Card Number'], s.side, s.reason, s.path || s.file].filter(Boolean).join(' • ')}
+                                  </div>
+                                ))}
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  </div>
+
+                  {/* SECTION 2: IMAGES, VISUAL CACHE & NEURAL INDEX */}
+                  <div className={`${skin.cardBg} border border-indigo-500/35 rounded-2xl p-4 space-y-3`}>
+                    <div>
+                      <h3 className="text-xs font-extrabold text-indigo-300 uppercase tracking-wide">🧬 2. Images, Visual Cache &amp; Neural Index</h3>
+                      <p className="text-[11px] text-slate-400">Controls for DINOv2 GPU/CPU neural embeddings, visual feature caches, prototype banks, and in-place card orientation repairs.</p>
+                    </div>
+                    <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3">
+                      {neuralTools.map(renderToolCard)}
+                    </div>
+
+                    {/* DEDICATED CARD ROTATION FIXER */}
+                    <div className="p-3.5 bg-slate-950/90 border border-cyan-500/40 rounded-xl flex flex-wrap items-center justify-between gap-3">
+                      <div className="min-w-0 space-y-1 max-w-2xl">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="text-xs font-bold text-cyan-300">↻ Card Rotation Fixer (Rotate + 8-Corner Sheet + Re-Grade Only)</span>
+                          {impactBadge('modifies')}
+                        </div>
+                        <div className="text-[11px] text-slate-300">
+                          Checks Front &amp; Back orientation without re-identifying or altering card identity. Mis-oriented cards are rotated in-place with a regenerated 8-corner sheet (<code>_C</code>) and fresh pre-grade.
+                        </div>
+                        <div className="text-[10.5px] text-slate-400">
+                          <span className="font-bold text-sky-300">When to use:</span> After scanning a horizontal/sideways card stack where orientation needs fixing without re-running OCR/ID.
+                        </div>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <select value={rotFixScope} onChange={(e) => setRotFixScope(e.target.value)} className="bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs">
+                          <option value="all">All Cards (Inventory + Batches)</option>
+                          <option value="inventory">Master Inventory Only (_My_Collection)</option>
+                          <option value="batches">Uncommitted Batches Only</option>
+                        </select>
+                        <select value={rotFixSet} onChange={(e) => setRotFixSet(e.target.value)} className="bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs max-w-[210px]">
+                          <option>All Sets</option>
+                          {dynamicSetsNewestFirst.map((s) => <option key={s}>{s}</option>)}
+                        </select>
+                        <button
+                          type="button"
+                          onClick={() => triggerJob(
+                            'system',
+                            `Card Rotation Fixer (${rotFixScope === 'all' ? 'All' : rotFixScope}${rotFixSet !== 'All Sets' ? `: ${rotFixSet}` : ''})`,
+                            'fix_card_rotations',
+                            {
+                              scope: rotFixScope,
+                              set_filter: rotFixSet === 'All Sets' ? '' : rotFixSet,
+                              dry_run: false,
+                              estimated_total: Math.max(1, inventory.length),
+                            }
+                          )}
+                          className={`px-3.5 py-1.5 rounded-xl font-bold text-xs ${skin.accentBtn}`}
+                        >
+                          ↻ Run Rotation Fixer
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* SECTION 3: DATABASE, INVENTORY & NAMING AUDITS */}
+                  <div className={`${skin.cardBg} border border-emerald-500/35 rounded-2xl p-4 space-y-3`}>
+                    <div>
+                      <h3 className="text-xs font-extrabold text-emerald-300 uppercase tracking-wide">🗄️ 3. Database, Inventory &amp; Naming Audits</h3>
+                      <p className="text-[11px] text-slate-400">Read-only previews and atomic repairs for Inventory.csv player names and whitespace-normalized set names.</p>
+                    </div>
+
+                    {/* AUDIT & REPAIR STALE PLAYER NAMES */}
+                    <div className="p-3.5 bg-slate-950/90 border border-cyan-500/35 rounded-xl space-y-2.5">
+                      <div className="flex flex-wrap items-start justify-between gap-2">
+                        <div className="space-y-1 max-w-2xl">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="text-xs font-bold text-cyan-300">🔎 Audit &amp; Repair Stale Player Names</span>
+                            {impactBadge('readonly')}
+                            {impactBadge('modifies')}
+                          </div>
+                          <div className="text-[11px] text-slate-300">
+                            Compares Inventory SKUs against unambiguous Master_Checklist.csv rows, separates genuine name mismatches from punctuation-only diffs, and atomically updates CSV + renames <code>_F/_B/_C</code> images when you confirm selected rows.
+                          </div>
+                          <div className="text-[10.5px] text-slate-400">
+                            <span className="font-bold text-sky-300">When to use:</span> After refreshing a checklist where TCDB fixed a player spelling or rookie name.
+                          </div>
+                        </div>
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <button
+                            type="button"
+                            disabled={nameAuditLoading}
+                            onClick={() => runInventoryNameAudit(false)}
+                            className="px-3 py-1.5 rounded-xl bg-cyan-700 hover:bg-cyan-600 disabled:opacity-50 text-white font-bold text-xs shadow"
+                          >
+                            {nameAuditLoading ? '⏳ Scanning...' : '🔎 Scan Mismatches'}
+                          </button>
+                          {nameAuditResult && (
+                            <button
+                              type="button"
+                              disabled={nameAuditRepairing || Object.values(nameAuditSelectedSkus).filter(Boolean).length === 0}
+                              onClick={repairSelectedInventoryNames}
+                              className="px-3 py-1.5 rounded-xl bg-emerald-700 hover:bg-emerald-600 disabled:opacity-45 text-white font-bold text-xs shadow"
+                            >
+                              {nameAuditRepairing
+                                ? '⏳ Repairing...'
+                                : `🔧 Repair Selected (${Object.values(nameAuditSelectedSkus).filter(Boolean).length})`}
+                            </button>
+                          )}
+                        </div>
+                      </div>
+
+                      {nameAuditResult && (() => {
+                        const allRows = nameAuditResult.mismatches || [];
+                        const filteredRows = allRows.filter((m) => nameAuditFilter === 'all' || m.category === nameAuditFilter);
+                        return (
+                          <div className="space-y-2">
+                            <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                {[
+                                  { id: 'all', label: `All (${allRows.length})` },
+                                  { id: 'name_mismatch', label: `Name Mismatches (${nameAuditResult.name_mismatch_count || 0})` },
+                                  { id: 'punctuation_only', label: `Punctuation Only (${nameAuditResult.punctuation_only_count || 0})` },
+                                ].map((tab) => (
+                                  <button
+                                    key={tab.id}
+                                    type="button"
+                                    onClick={() => setNameAuditFilter(tab.id)}
+                                    className={`px-2.5 py-1 rounded-lg border font-semibold transition ${
+                                      nameAuditFilter === tab.id
+                                        ? 'bg-cyan-900/80 border-cyan-400/70 text-cyan-100'
+                                        : 'bg-slate-900/70 border-slate-700 text-slate-300 hover:bg-slate-800'
+                                    }`}
+                                  >
+                                    {tab.label}
+                                  </button>
+                                ))}
+                              </div>
+                              <div className="flex items-center gap-2 text-[10.5px] text-slate-400">
+                                <span>Matched: {nameAuditResult.matched_unique || 0}</span>
+                                <span>• Ambiguous skipped: {nameAuditResult.ambiguous_skipped || 0}</span>
+                                {filteredRows.length > 0 && (
+                                  <React.Fragment>
+                                    <button type="button" onClick={() => { const next = { ...nameAuditSelectedSkus }; filteredRows.forEach((m) => { if (m.sku) next[m.sku] = true; }); setNameAuditSelectedSkus(next); }} className="text-cyan-300 hover:underline font-semibold">Select Visible</button>
+                                    <button type="button" onClick={() => { const next = { ...nameAuditSelectedSkus }; filteredRows.forEach((m) => { if (m.sku) next[m.sku] = false; }); setNameAuditSelectedSkus(next); }} className="text-slate-400 hover:underline font-semibold">Uncheck Visible</button>
+                                  </React.Fragment>
+                                )}
+                              </div>
+                            </div>
+                            {filteredRows.length === 0 ? (
+                              <div className="p-3 rounded-lg bg-slate-900/70 border border-slate-800 text-xs text-slate-400 text-center">No mismatches in this filter.</div>
+                            ) : (
+                              <div className="max-h-72 overflow-y-auto rounded-lg border border-slate-800 bg-slate-900/80">
+                                <table className="w-full text-left text-[11px] border-collapse">
+                                  <thead className="sticky top-0 bg-slate-900 text-slate-300 border-b border-slate-800">
+                                    <tr>
+                                      <th className="p-2 w-8">Use</th>
+                                      <th className="p-2">SKU</th>
+                                      <th className="p-2">Set / Subset / #</th>
+                                      <th className="p-2">Inventory → Checklist Player</th>
+                                      <th className="p-2">Type</th>
+                                    </tr>
+                                  </thead>
+                                  <tbody className="divide-y divide-slate-800/70">
+                                    {filteredRows.map((m) => {
+                                      const checked = Boolean(nameAuditSelectedSkus[m.sku]);
+                                      return (
+                                        <tr key={m.sku} className="hover:bg-slate-800/40">
+                                          <td className="p-2">
+                                            <input type="checkbox" checked={checked} onChange={(e) => setNameAuditSelectedSkus((prev) => ({ ...prev, [m.sku]: e.target.checked }))} />
+                                          </td>
+                                          <td className="p-2 font-mono text-slate-300 whitespace-nowrap">{m.sku}</td>
+                                          <td className="p-2 text-slate-300">
+                                            <div className="font-semibold truncate max-w-[220px]" title={m.set}>{m.set}</div>
+                                            <div className="text-[10px] text-slate-400">{m.subset} • #{m.card_number}</div>
+                                          </td>
+                                          <td className="p-2">
+                                            <div className="flex flex-wrap items-center gap-1.5">
+                                              <span className="text-rose-300 line-through">{m.current_player || '—'}</span>
+                                              <span className="text-slate-500">→</span>
+                                              <span className="text-emerald-300 font-bold">{m.checklist_player}</span>
+                                            </div>
+                                            {m.checklist_team && m.current_team !== m.checklist_team && (
+                                              <div className="text-[10px] text-slate-400">Team: {m.current_team || '—'} → {m.checklist_team}</div>
+                                            )}
+                                          </td>
+                                          <td className="p-2 whitespace-nowrap">
+                                            <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold border ${m.category === 'name_mismatch' ? 'bg-rose-950/80 border-rose-500/50 text-rose-200' : 'bg-sky-950/80 border-sky-500/50 text-sky-200'}`}>
+                                              {m.category === 'name_mismatch' ? 'Name Mismatch' : 'Punctuation Only'}
+                                            </span>
+                                          </td>
+                                        </tr>
+                                      );
+                                    })}
+                                  </tbody>
+                                </table>
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })()}
+                    </div>
+
+                    {/* NORMALIZE INVENTORY SET NAMES */}
+                    <div className="p-3.5 bg-slate-950/90 border border-emerald-500/35 rounded-xl space-y-2">
+                      <div className="flex flex-wrap items-start justify-between gap-2">
+                        <div className="space-y-1 max-w-2xl">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="text-xs font-bold text-emerald-300">🧹 Normalize Inventory Set Names</span>
+                            {impactBadge('readonly')}
+                            {impactBadge('modifies')}
+                          </div>
+                          <div className="text-[11px] text-slate-300">
+                            Collapses repeated or non-breaking spaces in <code>Inventory.csv</code> Set names (e.g. &ldquo;2026 Topps&nbsp;&nbsp;Baseball&rdquo; → &ldquo;2026 Topps Baseball&rdquo;) atomically without altering SKUs or other columns.
+                          </div>
+                          <div className="text-[10.5px] text-slate-400">
+                            <span className="font-bold text-sky-300">When to use:</span> If a set appears split into two near-identical dropdown entries in Inventory or Set Completion.
+                          </div>
+                        </div>
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <button type="button" disabled={setNormLoading} onClick={() => runNormalizeInventorySetNames(true)} className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 disabled:opacity-50 text-sky-300 font-bold text-xs">
+                            {setNormLoading ? '⏳ Checking...' : '🔎 Preview (Dry Run)'}
+                          </button>
+                          <button type="button" disabled={setNormLoading} onClick={() => runNormalizeInventorySetNames(false)} className="px-3 py-1.5 rounded-xl bg-emerald-700 hover:bg-emerald-600 disabled:opacity-50 text-white font-bold text-xs shadow">
+                            {setNormLoading ? '⏳ Cleaning...' : '✨ Normalize Set Names'}
+                          </button>
+                        </div>
+                      </div>
+                      {setNormResult && (
+                        <div className="p-2 rounded-lg bg-slate-900/80 border border-slate-800 text-[11px] space-y-1">
+                          <div className="flex flex-wrap items-center gap-2 font-mono">
+                            <span className={`px-2 py-0.5 rounded-full border text-[10px] font-bold ${setNormResult.applied ? 'bg-emerald-950/80 border-emerald-500/60 text-emerald-200' : 'bg-sky-950/80 border-sky-500/60 text-sky-200'}`}>
+                              {setNormResult.applied ? 'APPLIED' : 'DRY-RUN PREVIEW'}
+                            </span>
+                            <span className="text-slate-300">Scanned: {(setNormResult.rows_scanned || 0).toLocaleString()}</span>
+                            <span className={setNormResult.rows_changed > 0 ? 'text-amber-300 font-bold' : 'text-emerald-300 font-bold'}>Changed Rows: {(setNormResult.rows_changed || 0).toLocaleString()}</span>
+                            <span className="text-slate-400">Unique Sets: {setNormResult.unique_sets_before || 0} → {setNormResult.unique_sets_after || 0}</span>
+                          </div>
+                          {Array.isArray(setNormResult.changed_examples) && setNormResult.changed_examples.length > 0 && (
+                            <div className="max-h-24 overflow-y-auto font-mono text-[10px] text-slate-300 space-y-0.5 pt-1">
+                              {setNormResult.changed_examples.slice(0, 10).map((ex, i) => (
+                                <div key={i} className="truncate">{ex.sku ? `[${ex.sku}] ` : ''}&ldquo;{ex.before}&rdquo; → &ldquo;{ex.after}&rdquo;</div>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  </div>
+
+                  {!showMaintenanceWidget && (
+                    <>
+                      {/* SECTION 4: SYSTEM DIAGNOSTICS, LOGS & PROCESS HYGIENE */}
+                      <div className={`${skin.cardBg} border border-fuchsia-500/35 rounded-2xl p-4 space-y-3`}>
+                    <div>
+                      <h3 className="text-xs font-extrabold text-fuchsia-300 uppercase tracking-wide">🔍 4. System Diagnostics, Logs &amp; Process Hygiene</h3>
+                      <p className="text-[11px] text-slate-400">Syntax verification, browser driver hygiene, API key checks, housekeeping, alert tests, and daily log access.</p>
+                    </div>
+                    <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3">
+                      {diagTools.map(renderToolCard)}
+                    </div>
+                    {devAuditResults.length > 0 && (
+                      <div className="bg-slate-950 border border-slate-800 rounded-xl p-3 text-xs font-mono space-y-1">
+                        <div className="flex items-center justify-between mb-1">
+                          <span className="text-[11px] font-bold text-sky-300">Python AST Audit Results ({devAuditResults.length} modules)</span>
+                          <button type="button" onClick={() => setDevAuditResults([])} className="text-[11px] text-slate-400 hover:text-white">✖ Clear</button>
+                        </div>
+                        {devAuditResults.map((r, i) => (
+                          <div key={i} className="flex justify-between">
+                            <span className="text-slate-300">{r.file}</span>
+                            <span className={r.ok ? 'text-emerald-400' : 'text-rose-400 font-bold'}>{r.ok ? `✅ ${r.message}` : `❌ ${r.message}`}</span>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+
+                  {/* SECTION 5: ADAPTIVE RATE & CARD-BASED ETA TELEMETRY */}
+                  <div className={`${skin.cardBg} border border-cyan-500/35 rounded-2xl p-4 space-y-3`}>
+                    <div className="flex flex-wrap items-start justify-between gap-2">
+                      <div className="space-y-1">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <h3 className="text-xs font-extrabold text-cyan-300 uppercase tracking-wide">🧠 5. Adaptive Rate &amp; Card-Based ETA Telemetry</h3>
+                          {impactBadge('readonly')}
+                        </div>
+                        <p className="text-[11px] text-slate-400">
+                          Inspects learned per-endpoint RPM ceilings, 429 cliff history, and cached set card counts used for scrape ETA estimation. Saved Wasted 404 Probes: <span className="font-mono text-white font-bold">{(rateLearnerStats.totalSaved404Probes || 0).toLocaleString()}</span> • State: <span className="font-mono">{rateLearnerStats.stateFile || 'adaptive_rate_learner.json'}</span>
+                        </p>
+                      </div>
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => fetch(`${NODE_API_BASE}/rate-learner`).then((r) => r.json().then((rl) => ({ ok: r.ok, status: r.status, rl }))).then(({ ok, status, rl }) => { if (!ok || rl?.success === false) { pushNotification('Rate Learner Refresh Failed', rl?.error || `HTTP ${status}`, 'DevTools', 'error'); return; } if (rl) setRateLearnerStats(rl); }).catch((err) => pushNotification('Rate Learner Refresh Failed', err?.message || 'Could not refresh rate learner telemetry.', 'DevTools', 'error'))}
+                          className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-[11px] text-sky-300 font-semibold"
+                        >
+                          🔄 Refresh (Read-Only)
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => runDevAction('reset_rate_learner', 'Rate Learner Reset')}
+                          className="px-2.5 py-1 rounded-lg bg-rose-950/80 hover:bg-rose-800 border border-rose-700 text-rose-200 text-[11px] font-bold"
+                        >
+                          ♻️ Reset Learner (Modifies State)
+                        </button>
+                      </div>
+                    </div>
+                    <div className="overflow-x-auto bg-slate-950 border border-slate-800 rounded-xl p-2">
+                      <table className="w-full text-left text-[11px] font-mono whitespace-nowrap">
+                        <thead className="text-slate-400 border-b border-slate-800">
+                          <tr><th className="p-1.5">Endpoint</th><th className="p-1.5">Learned RPM</th><th className="p-1.5">Delay (s)</th><th className="p-1.5">429 Cliff</th><th className="p-1.5">Clean Streak</th><th className="p-1.5">Requests</th><th className="p-1.5">429s</th><th className="p-1.5">Latency</th></tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-800/70">
+                          {(rateLearnerStats.endpoints || []).map((ep) => (
+                            <tr key={ep.endpoint}>
+                              <td className="p-1.5 text-sky-300 font-bold">{ep.endpoint}</td>
+                              <td className="p-1.5 text-emerald-300 font-bold">{Number(ep.safe_rpm || 0).toFixed(1)}/min</td>
+                              <td className="p-1.5 text-amber-300">{Number(ep.current_delay_s || 0).toFixed(2)}s</td>
+                              <td className="p-1.5 text-slate-400">{ep.last_429_rpm ? `~${Number(ep.last_429_rpm).toFixed(0)}/min` : '—'}</td>
+                              <td className="p-1.5 text-emerald-400">{ep.clean_streak}</td>
+                              <td className="p-1.5 text-slate-200">{ep.total_requests}</td>
+                              <td className="p-1.5 text-rose-400">{ep.total_429s}</td>
+                              <td className="p-1.5 text-slate-400">{ep.ema_latency_ms ? `${ep.ema_latency_ms}ms` : '—'}</td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                    {Array.isArray(rateLearnerStats.setStats) && rateLearnerStats.setStats.length > 0 && (
+                      <div className="bg-slate-950 border border-slate-800 rounded-xl p-2.5 space-y-1.5">
+                        <div className="text-[11px] font-bold text-emerald-300">📊 Cached Set Card-Counts &amp; Run History ({rateLearnerStats.setStats.length} Sets in ETA Cache)</div>
+                        <div className="max-h-52 overflow-auto">
+                          <table className="w-full text-left text-[10.5px] font-mono whitespace-nowrap">
+                            <thead className="text-slate-400 border-b border-slate-800 sticky top-0 bg-slate-950">
+                              <tr><th className="p-1">Set</th><th className="p-1">Total Cards</th><th className="p-1">Base</th><th className="p-1">Subsets</th><th className="p-1">Imgs DL (F/B)</th><th className="p-1">Last Run Speed</th></tr>
+                            </thead>
+                            <tbody className="divide-y divide-slate-800/60">
+                              {rateLearnerStats.setStats.slice(0, 60).map((ss) => {
+                                const lrEntries = Object.entries(ss.last_runs || {});
+                                const lastRunStr = lrEntries.length > 0
+                                  ? lrEntries.map(([mk, rv]) => `${mk}: ${rv.cards_per_sec >= 1 ? `${rv.cards_per_sec}/s` : `${(rv.cards_per_sec * 60).toFixed(1)}/m`} (${fmtEta(rv.duration_sec)})`).join(' | ')
+                                  : '—';
+                                return (
+                                  <tr key={ss.set_key}>
+                                    <td className="p-1 text-white font-sans font-semibold">{ss.set_name}</td>
+                                    <td className="p-1 text-sky-300 font-bold">{Number(ss.total_cards || 0).toLocaleString()}</td>
+                                    <td className="p-1 text-slate-300">{Number(ss.base_cards || 0).toLocaleString()}</td>
+                                    <td className="p-1 text-slate-400">{ss.total_subsets || 0}</td>
+                                    <td className="p-1 text-emerald-300">{Number(ss.fronts_downloaded || 0).toLocaleString()} / {Number(ss.backs_downloaded || 0).toLocaleString()}</td>
+                                    <td className="p-1 text-amber-300">{lastRunStr}</td>
+                                  </tr>
+                                );
+                              })}
+                            </tbody>
+                          </table>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                    </>
+                  )}
+                </div>
+              );
+            })()}
+
+            {/* 23. CHECK FOR UPDATES (UNIFIED GITHUB RELEASES + MERGED CHANGELOG TIMELINE) */}
             {activePage === 'about' && (() => {
-              const rawEntries = Array.isArray(updaterInfo.changelog_entries) && updaterInfo.changelog_entries.length > 0
-                ? updaterInfo.changelog_entries
-                : [...(updaterInfo.packages || [])].reverse();
+              const curVer = updaterTimeline?.current_version || updaterInfo.current_version || APP_VERSION;
+              const curDate = updaterTimeline?.current_release_date || updaterInfo.current_release_date || '';
+              const curTitle = updaterTimeline?.current_release_title || updaterInfo.current_release_title || '';
+              const latestVer = ghReleaseInfo?.latest_version || updaterTimeline?.latest_version || updaterInfo.latest_version || curVer;
+              const hasUpdate = Boolean(ghReleaseInfo?.update_available ?? updaterTimeline?.update_available ?? updaterInfo.update_available);
+
+              const timelineReleases = Array.isArray(updaterTimeline?.releases) && updaterTimeline.releases.length > 0
+                ? updaterTimeline.releases
+                : (Array.isArray(updaterInfo.releases) && updaterInfo.releases.length > 0
+                  ? updaterInfo.releases
+                  : (Array.isArray(updaterInfo.changelog_entries) ? updaterInfo.changelog_entries : []));
+
               const clQuery = changelogSearch.trim().toLowerCase();
-              const filteredChangelogEntries = clQuery
-                ? rawEntries.filter((ent) => {
-                    const hay = `${ent.version || ''} ${ent.title || ''} ${ent.changelog_md || ''} ${(ent.changelog || []).join(' ')}`.toLowerCase();
+              const filteredReleases = clQuery
+                ? timelineReleases.filter((ent) => {
+                    const secTxt = ent.sections && typeof ent.sections === 'object'
+                      ? Object.values(ent.sections).flat().join(' ')
+                      : '';
+                    const hay = `${ent.version || ''} ${ent.title || ''} ${ent.summary || ''} ${ent.notes || ent.changelog_md || ''} ${secTxt} ${(ent.changelog || []).join(' ')}`.toLowerCase();
                     return hay.includes(clQuery);
                   })
-                : rawEntries;
+                : timelineReleases;
+
               const isEntryExpanded = (verKey, idx) => {
                 if (expandedChangelogVersions[verKey] !== undefined) return Boolean(expandedChangelogVersions[verKey]);
                 return idx < 2;
               };
               const setAllChangelogExpanded = (openState) => {
                 const next = {};
-                filteredChangelogEntries.forEach((ent, idx) => {
-                  const k = String(ent.version || ent.package_file || idx);
+                filteredReleases.forEach((ent, idx) => {
+                  const k = String(ent.version || ent.tag_name || idx);
                   next[k] = openState;
                 });
                 setExpandedChangelogVersions(next);
@@ -17418,152 +18152,111 @@ export default function App() {
               const moduleUpdatesCount = moduleList.filter((m) => String(m['New Version'] || '').trim() || String(m.Status || '').includes('Update Available')).length;
 
               return (
-              <div className={`flex-1 flex flex-col min-h-0 overflow-y-auto gap-3.5 ${skin.cardBg} border ${skin.border} rounded-2xl p-5`}>
-                <div className="flex flex-wrap items-center justify-between gap-3 shrink-0">
-                  <div>
-                    <h2 className="text-base font-bold text-white">🔄 Check for Updates — Tabulas Card Hub v{updaterInfo.current_version || APP_VERSION}</h2>
-                    <p className="text-xs text-slate-400">Incremental Atomic Code Updater ({STORAGE_ROOT}\Updates\) • {updaterInfo.message}</p>
-                  </div>
-                  <div className="flex flex-wrap items-center gap-2">
-                    <button
-                      onClick={() => setShowRollbackSnapshots(!showRollbackSnapshots)}
-                      className={`px-3 py-2 rounded-xl border font-bold text-xs transition ${showRollbackSnapshots ? 'bg-amber-950/90 border-amber-500 text-amber-200' : 'bg-slate-800 hover:bg-slate-700 border-slate-600 text-amber-300'}`}
-                    >
-                      ⏪ Rollback Snapshots ({(updaterInfo.snapshots || []).length}) {showRollbackSnapshots ? '▲' : '▼'}
-                    </button>
-                    <button onClick={handleCheckForUpdates} className="px-3.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-600 text-sky-300 font-bold text-xs">🔍 Check for Updates</button>
-                    <button onClick={handleApplyPendingUpdates} disabled={!updaterInfo.pending_count} className="px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 text-white font-bold text-xs shadow">🚀 Apply Pending Updates ({updaterInfo.pending_count || 0}) &amp; Reload App</button>
-                  </div>
-                </div>
-
-                {(pendingRestartRequired || isRestartingApp) && (
-                  <div className="p-3.5 rounded-xl bg-emerald-950/85 border border-emerald-500/70 text-emerald-100 text-xs flex flex-wrap items-center justify-between gap-3 shrink-0">
+                <div className={`flex-1 flex flex-col min-h-0 overflow-y-auto gap-3.5 ${skin.cardBg} border ${skin.border} rounded-2xl p-5`}>
+                  {/* TOP UNIFIED VERSION & UPDATE ACTIONS BAR */}
+                  <div className="flex flex-wrap items-center justify-between gap-3 shrink-0">
                     <div>
-                      <div className="font-bold text-sm">🔄 Restart Required to Activate Updated Server &amp; UI</div>
-                      <div className="text-[11px] text-emerald-200">
-                        {isRestartingApp
-                          ? (restartStatusMsg || 'Restarting Tabulas Card Hub server...')
-                          : 'Updates have been installed on disk. Click Restart App to cleanly reboot the local server and reload.'}
+                      <div className="flex flex-wrap items-center gap-2">
+                        <h2 className="text-base font-bold text-white">🔄 Check for Updates — Tabulas Card Hub</h2>
+                        <span className="font-mono text-xs font-bold px-2 py-0.5 rounded-lg bg-emerald-950/90 border border-emerald-600/70 text-emerald-300">
+                          v{curVer}
+                        </span>
+                        {hasUpdate ? (
+                          <span className="font-mono text-xs font-bold px-2 py-0.5 rounded-lg bg-amber-950/90 border border-amber-500/70 text-amber-200">
+                            🆕 v{latestVer} Available
+                          </span>
+                        ) : (
+                          <span className="text-[11px] font-semibold px-2 py-0.5 rounded-lg bg-slate-800 border border-slate-700 text-slate-300">
+                            🟢 Up to Date
+                          </span>
+                        )}
                       </div>
+                      <p className="text-xs text-slate-400 mt-0.5">
+                        {curTitle ? `${curTitle}` : 'Unified GitHub Releases OTA Updater & Version Changelog'}
+                        {curDate ? ` • Released ${curDate}` : ''}
+                        {ghConfig.repo ? ` • ${ghConfig.repo} (${ghConfig.channel})` : ''}
+                      </p>
                     </div>
-                    <button
-                      type="button"
-                      onClick={(e) => handleRestartApp(e)}
-                      disabled={isRestartingApp}
-                      className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white text-xs font-bold shadow"
-                    >
-                      {isRestartingApp ? '⏳ Restarting...' : '🔄 Restart App Now'}
-                    </button>
-                  </div>
-                )}
-
-                {showRollbackSnapshots && (
-                  <div className="bg-slate-950 border border-amber-500/40 rounded-xl p-3.5 space-y-2 max-h-60 overflow-y-auto shrink-0">
-                    <div className="flex items-center justify-between">
-                      <div className="text-xs font-bold text-amber-400 uppercase">⏪ Rollback Snapshots (Restores Code &amp; Archives Newer Packages to .rolledback.txt)</div>
-                      <button onClick={() => setShowRollbackSnapshots(false)} className="text-xs text-slate-400 hover:text-white">✖ Hide</button>
-                    </div>
-                    {(updaterInfo.snapshots || []).map((snap) => (
-                      <div key={snap.version} className="flex items-center justify-between border-b border-slate-800 pb-1.5 text-xs">
-                        <div>
-                          <span className="font-mono font-bold text-white">v{snap.version}</span>{' '}
-                          {snap.is_current && <span className="text-[10px] px-1.5 py-0.5 rounded bg-emerald-950 text-emerald-300 border border-emerald-700">ACTIVE</span>}
-                          <div className="text-[10px] text-slate-400">{snap.title} ({snap.created_at})</div>
-                        </div>
-                        {!snap.is_current && (
-                          <button onClick={() => handleRollbackVersion(snap.version)} className="px-2.5 py-1 rounded-lg bg-amber-950 hover:bg-amber-800 text-amber-200 border border-amber-700 text-[11px] font-semibold">⏪ Rollback</button>
-                        )}
-                      </div>
-                    ))}
-                    {(updaterInfo.archived_snapshots_count > 0 || archivedRollbackSnaps.length > 0) && (
-                      <div className="pt-1.5">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setShowGhConfigDrawer((v) => !v)}
+                        className={`px-3 py-2 rounded-xl border font-bold text-xs transition ${showGhConfigDrawer ? skin.accentActive : 'bg-slate-800 hover:bg-slate-700 border-slate-600 text-slate-200'}`}
+                      >
+                        ⚙️ Repo Config {showGhConfigDrawer ? '▲' : '▼'}
+                      </button>
+                      {(updaterInfo.snapshots || []).length > 0 && (
                         <button
-                          onClick={() => {
-                            if (showArchivedRollbacks) {
-                              setShowArchivedRollbacks(false);
-                              return;
-                            }
-                            fetch(`${NODE_API_BASE}/updater?includeArchived=true`)
-                              .then((r) => r.json().then((d) => ({ ok: r.ok, status: r.status, d })))
-                              .then(({ ok, status, d }) => {
-                                if (!ok || d?.success === false) {
-                                  pushNotification('Archived Snapshots Error', d?.error || `HTTP ${status}`, 'Updater', 'error');
-                                  return;
-                                }
-                                if (d && Array.isArray(d.archived_snapshots)) {
-                                  setArchivedRollbackSnaps(d.archived_snapshots);
-                                  setShowArchivedRollbacks(true);
-                                }
-                              })
-                              .catch((err) => pushNotification('Archived Snapshots Error', err?.message || 'Could not load archived rollback snapshots.', 'Updater', 'error'));
-                          }}
-                          className="text-xs text-sky-400 hover:text-sky-300 hover:underline font-semibold"
+                          type="button"
+                          onClick={() => setShowRollbackSnapshots(!showRollbackSnapshots)}
+                          className={`px-3 py-2 rounded-xl border font-bold text-xs transition ${showRollbackSnapshots ? 'bg-amber-950/90 border-amber-500 text-amber-200' : 'bg-slate-800 hover:bg-slate-700 border-slate-600 text-amber-300'}`}
                         >
-                          {showArchivedRollbacks
-                            ? '▲ Hide older archived snapshots from F:\\Tabulas Archive'
-                            : `📦 Show ${updaterInfo.archived_snapshots_count || archivedRollbackSnaps.length} more rollback option(s) from F:\\Tabulas Archive…`}
-                        </button>
-                        {showArchivedRollbacks && archivedRollbackSnaps.length > 0 && (
-                          <div className="mt-2 pl-2 border-l-2 border-slate-700 space-y-1.5">
-                            {archivedRollbackSnaps.map((snap) => (
-                              <div key={`arc-${snap.version}`} className="flex items-center justify-between border-b border-slate-800/70 pb-1.5 text-xs">
-                                <div>
-                                  <span className="font-mono font-bold text-slate-200">v{snap.version}</span>{' '}
-                                  <span className="text-[9.5px] px-1.5 py-0.5 rounded bg-slate-800 text-slate-400">F: Archive</span>
-                                  <div className="text-[10px] text-slate-400">{snap.title} ({snap.created_at})</div>
-                                </div>
-                                <button onClick={() => handleRollbackVersion(snap.version)} className="px-2.5 py-1 rounded-lg bg-amber-950 hover:bg-amber-800 text-amber-200 border border-amber-700 text-[11px] font-semibold">
-                                  ⏪ Restore
-                                </button>
-                              </div>
-                            ))}
-                          </div>
-                        )}
-                      </div>
-                    )}
-                  </div>
-                )}
-
-                <div className="bg-slate-950 border border-sky-500/30 rounded-xl p-3.5 space-y-3 shrink-0">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <button
-                      type="button"
-                      onClick={() => toggleAboutSection('githubOta')}
-                      className="flex items-center gap-2 text-left group"
-                    >
-                      <span className="text-xs text-sky-400">{aboutSections.githubOta ? '▼' : '▶'}</span>
-                      <div>
-                        <div className="text-xs font-bold text-sky-400 uppercase group-hover:text-sky-300">
-                          🐙 GitHub Releases (Remote OTA Updater)
-                          {ghConfig.repo && <span className="ml-2 font-mono text-[10.5px] text-slate-400 normal-case">({ghConfig.repo} • {ghConfig.channel})</span>}
-                        </div>
-                        {aboutSections.githubOta && (
-                          <div className="text-[11px] text-slate-400">Check &amp; install verified release zips with SHA-256 verification and pre-update backups. Local <span className="font-mono">Updates\*.txt</span> remains available above.</div>
-                        )}
-                      </div>
-                    </button>
-                    <div className="flex items-center gap-2">
-                      {aboutSections.githubOta && (
-                        <button
-                          onClick={() => handleSaveGithubUpdaterConfig(false)}
-                          disabled={ghConfigSaving}
-                          className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-600 text-slate-200 text-xs font-semibold disabled:opacity-50"
-                        >
-                          {ghConfigSaving ? '💾 Saving...' : '💾 Save Config'}
+                          ⏪ Rollback ({(updaterInfo.snapshots || []).length})
                         </button>
                       )}
                       <button
+                        type="button"
                         onClick={handleCheckGithubReleases}
                         disabled={ghChecking || !ghConfig.repo.trim()}
-                        className="px-3 py-1.5 rounded-lg bg-sky-700 hover:bg-sky-600 disabled:opacity-40 text-white text-xs font-bold shadow"
+                        title={ghConfig.repo.trim() ? 'Check GitHub Releases and merge remote release notes' : 'Configure owner/repo under Repo Config first'}
+                        className="px-3.5 py-2 rounded-xl bg-sky-700 hover:bg-sky-600 disabled:opacity-45 text-white font-bold text-xs shadow"
                       >
                         {ghChecking ? '⏳ Checking GitHub...' : '🔍 Check GitHub for Updates'}
                       </button>
+                      {ghReleaseInfo?.update_available && ghReleaseInfo?.zip_asset_api_url && (
+                        <button
+                          type="button"
+                          onClick={handleApplyGithubRelease}
+                          disabled={ghApplying}
+                          className="px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white font-bold text-xs shadow"
+                        >
+                          {ghApplying ? '⏳ Installing Update...' : `⬇️ Install v${ghReleaseInfo.latest_version}`}
+                        </button>
+                      )}
                     </div>
                   </div>
 
-                  {aboutSections.githubOta && (
-                    <div className="space-y-3">
+                  {/* RESTART REQUIRED BANNER */}
+                  {(pendingRestartRequired || isRestartingApp || ghApplyResult?.success) && (
+                    <div className="p-3.5 rounded-xl bg-emerald-950/85 border border-emerald-500/70 text-emerald-100 text-xs flex flex-wrap items-center justify-between gap-3 shrink-0">
+                      <div>
+                        <div className="font-bold text-sm">
+                          {ghApplyResult?.message ? `✅ ${ghApplyResult.message}` : '🔄 Restart Required to Activate Updated Server & UI'}
+                        </div>
+                        <div className="text-[11px] text-emerald-200">
+                          {isRestartingApp
+                            ? (restartStatusMsg || 'Restarting Tabulas Card Hub server...')
+                            : 'Updates have been installed on disk. Click Restart App to cleanly reboot the local server and reload.'}
+                          {ghApplyResult?.requirementsChanged && (
+                            <span className="ml-1 font-semibold text-amber-300">(requirements.txt changed — run pip install -r requirements.txt before restarting.)</span>
+                          )}
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={(e) => handleRestartApp(e)}
+                        disabled={isRestartingApp}
+                        className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white text-xs font-bold shadow"
+                      >
+                        {isRestartingApp ? '⏳ Restarting...' : '🔄 Restart App Now'}
+                      </button>
+                    </div>
+                  )}
+
+                  {/* COLLAPSIBLE GITHUB REPO / CHANNEL / TOKEN CONFIG DRAWER */}
+                  {showGhConfigDrawer && (
+                    <div className="bg-slate-950 border border-sky-500/35 rounded-xl p-3.5 space-y-3 shrink-0">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="text-xs font-bold text-sky-300">🐙 GitHub Releases OTA Configuration (SHA-256 Verified)</div>
+                        <button
+                          type="button"
+                          onClick={() => handleSaveGithubUpdaterConfig(false)}
+                          disabled={ghConfigSaving}
+                          className="px-3 py-1.5 rounded-lg bg-emerald-700 hover:bg-emerald-600 text-white text-xs font-bold disabled:opacity-50"
+                        >
+                          {ghConfigSaving ? '💾 Saving...' : '💾 Save Config'}
+                        </button>
+                      </div>
                       <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5 text-xs">
                         <div>
                           <label className="block text-[10.5px] text-slate-400 mb-1">Repository (<span className="font-mono">owner/repo</span>)</label>
@@ -17603,7 +18296,6 @@ export default function App() {
                                 type="button"
                                 onClick={() => handleSaveGithubUpdaterConfig(true)}
                                 className="px-2 py-1.5 rounded-lg bg-slate-800 hover:bg-rose-950 border border-slate-700 text-slate-300 hover:text-rose-200 text-[11px]"
-                                title="Clear saved token"
                               >
                                 Clear
                               </button>
@@ -17611,212 +18303,58 @@ export default function App() {
                           </div>
                         </div>
                       </div>
-
-                      {ghError && (
-                        <div className="p-2.5 rounded-lg bg-rose-950/70 border border-rose-600/60 text-rose-200 text-xs">
-                          ⚠️ {ghError}
-                        </div>
-                      )}
-
-                      {ghApplyResult?.success && (
-                        <div className="p-3 rounded-lg bg-emerald-950/80 border border-emerald-500/70 text-emerald-100 text-xs flex flex-wrap items-center justify-between gap-2">
-                          <div className="space-y-1">
-                            <div className="font-bold">✅ {ghApplyResult.message}</div>
-                            <div className="text-[11px] text-emerald-200">
-                              Restart Required: Click Restart App to activate all updated backend &amp; UI files.
-                              {ghApplyResult.requirementsChanged && (
-                                <span className="ml-1 font-semibold text-amber-300">
-                                  (requirements.txt changed — run pip install -r requirements.txt before restarting.)
-                                </span>
-                              )}
-                            </div>
-                          </div>
-                          <button
-                            type="button"
-                            onClick={(e) => handleRestartApp(e)}
-                            disabled={isRestartingApp}
-                            className="px-3.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white text-xs font-bold shadow"
-                          >
-                            {isRestartingApp ? '⏳ Restarting...' : '🔄 Restart App Now'}
-                          </button>
-                        </div>
-                      )}
-
-                      {ghReleaseInfo && (
-                        <div className="p-3.5 rounded-lg bg-slate-900/90 border border-slate-700 space-y-2.5 text-xs">
-                          <div className="flex flex-wrap items-center justify-between gap-2">
-                            <div className="flex flex-wrap items-center gap-2">
-                              <span className="font-bold text-white">{ghReleaseInfo.release_name || ghReleaseInfo.tag_name}</span>
-                              <span className="font-mono px-1.5 py-0.5 rounded bg-slate-800 text-sky-300 text-[11px]">v{ghReleaseInfo.latest_version}</span>
-                              {ghReleaseInfo.is_prerelease && (
-                                <span className="px-1.5 py-0.5 rounded bg-amber-950 border border-amber-600/60 text-amber-200 text-[10px] font-semibold">Pre-release</span>
-                              )}
-                              {ghReleaseInfo.update_available ? (
-                                <span className="px-1.5 py-0.5 rounded bg-emerald-950 border border-emerald-600/60 text-emerald-300 text-[10px] font-bold">🆕 Update Available</span>
-                              ) : (
-                                <span className="px-1.5 py-0.5 rounded bg-slate-800 text-slate-300 text-[10px]">🟢 Up to Date</span>
-                              )}
-                            </div>
-                            <div className="flex items-center gap-2">
-                              {(ghReleaseInfo.changelog_md || (ghReleaseInfo.changelog || []).length > 0) && (
-                                <button
-                                  type="button"
-                                  onClick={() => toggleAboutSection('ghReleaseNotes')}
-                                  className="px-2 py-1 rounded-md bg-slate-800 hover:bg-slate-700 border border-slate-700 text-[11px] text-slate-200"
-                                >
-                                  {aboutSections.ghReleaseNotes ? '▲ Collapse Notes' : '▼ Expand Notes'}
-                                </button>
-                              )}
-                              {ghReleaseInfo.html_url && (
-                                <a href={ghReleaseInfo.html_url} target="_blank" rel="noreferrer" className="text-[11px] text-sky-400 hover:underline">
-                                  View on GitHub ↗
-                                </a>
-                              )}
-                              {ghReleaseInfo.update_available && ghReleaseInfo.zip_asset_api_url && (
-                                <button
-                                  onClick={handleApplyGithubRelease}
-                                  disabled={ghApplying}
-                                  className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white text-xs font-bold shadow"
-                                >
-                                  {ghApplying ? '⏳ Installing Update...' : '⬇️ Download & Install Update'}
-                                </button>
-                              )}
-                            </div>
-                          </div>
-                          {aboutSections.ghReleaseNotes && (ghReleaseInfo.changelog_md || (ghReleaseInfo.changelog || []).length > 0) && (
-                            <div className="max-h-[420px] overflow-y-auto bg-slate-950/90 border border-slate-800 rounded-lg p-3.5">
-                              {renderRichChangelogBlock(ghReleaseInfo.changelog_md, ghReleaseInfo.changelog, ghReleaseInfo.changelog_sections)}
-                            </div>
-                          )}
-                        </div>
-                      )}
                     </div>
                   )}
-                </div>
 
-                {moduleList.length > 0 && (
-                  <div className="bg-slate-950 border border-slate-800 rounded-xl p-3.5 space-y-2 shrink-0">
-                    <div className="flex items-center justify-between gap-2">
-                      <button
-                        type="button"
-                        onClick={() => toggleAboutSection('moduleRegistry')}
-                        className="flex items-center gap-2 text-left group"
-                      >
-                        <span className="text-xs text-emerald-400">{aboutSections.moduleRegistry ? '▼' : '▶'}</span>
-                        <span className="text-xs font-bold text-emerald-400 uppercase group-hover:text-emerald-300">
-                          🧩 Installed Module Registry ({moduleList.length} Modules)
-                        </span>
-                      </button>
-                      <div className="flex items-center gap-2">
-                        {moduleUpdatesCount > 0 && (
-                          <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-950/90 border border-amber-500/70 text-amber-200">
-                            🆕 {moduleUpdatesCount} Module Update(s) Available
-                          </span>
-                        )}
-                        <button
-                          type="button"
-                          onClick={() => toggleAboutSection('moduleRegistry')}
-                          className="text-[11px] text-slate-400 hover:text-white"
-                        >
-                          {aboutSections.moduleRegistry ? 'Collapse' : 'Expand'}
-                        </button>
+                  {/* OPTIONAL ROLLBACK SNAPSHOTS DRAWER */}
+                  {showRollbackSnapshots && (
+                    <div className="bg-slate-950 border border-amber-500/40 rounded-xl p-3.5 space-y-2 max-h-56 overflow-y-auto shrink-0">
+                      <div className="flex items-center justify-between">
+                        <div className="text-xs font-bold text-amber-400 uppercase">⏪ Pre-Update Rollback Snapshots</div>
+                        <button type="button" onClick={() => setShowRollbackSnapshots(false)} className="text-xs text-slate-400 hover:text-white">✖ Hide</button>
                       </div>
+                      {(updaterInfo.snapshots || []).map((snap) => (
+                        <div key={snap.version} className="flex items-center justify-between border-b border-slate-800 pb-1.5 text-xs">
+                          <div>
+                            <span className="font-mono font-bold text-white">v{snap.version}</span>{' '}
+                            {snap.is_current && <span className="text-[10px] px-1.5 py-0.5 rounded bg-emerald-950 text-emerald-300 border border-emerald-700">ACTIVE</span>}
+                            <div className="text-[10px] text-slate-400">{snap.title} ({snap.created_at})</div>
+                          </div>
+                          {!snap.is_current && (
+                            <button type="button" onClick={() => handleRollbackVersion(snap.version)} className="px-2.5 py-1 rounded-lg bg-amber-950 hover:bg-amber-800 text-amber-200 border border-amber-700 text-[11px] font-semibold">⏪ Rollback</button>
+                          )}
+                        </div>
+                      ))}
                     </div>
-                    {aboutSections.moduleRegistry && (
-                      <div className="overflow-x-auto">
-                        <table className="w-full text-left text-[11px] whitespace-nowrap">
-                          <thead className="text-slate-400 border-b border-slate-800">
-                            <tr>
-                              <th className="p-1.5">Module</th>
-                              <th className="p-1.5">Role</th>
-                              <th className="p-1.5">Current Version</th>
-                              <th className="p-1.5">New Version</th>
-                              <th className="p-1.5">Last Modified</th>
-                              <th className="p-1.5">Size</th>
-                              <th className="p-1.5">Status</th>
-                            </tr>
-                          </thead>
-                          <tbody className="divide-y divide-slate-800/70">
-                            {moduleList.map((m, i) => {
-                              const newVer = String(m['New Version'] || '').trim();
-                              const hasUpd = Boolean(newVer) || String(m.Status || '').includes('Update Available');
-                              const isMissing = String(m.Status || '').includes('Missing');
-                              return (
-                                <tr key={i} className={hasUpd ? 'bg-amber-950/20' : ''}>
-                                  <td className="p-1.5 font-mono text-sky-300 font-semibold">{m.Module}</td>
-                                  <td className="p-1.5 text-slate-300">{m['Component Role']}</td>
-                                  <td className="p-1.5 font-mono text-emerald-300">{m['Disk Version'] ? `v${String(m['Disk Version']).replace(/^v/i, '')}` : '—'}</td>
-                                  <td className="p-1.5 font-mono">
-                                    {newVer ? (
-                                      <span className="px-1.5 py-0.5 rounded-md bg-amber-950/90 border border-amber-500/70 text-amber-200 font-bold">
-                                        v{newVer.replace(/^v/i, '')}
-                                      </span>
-                                    ) : (
-                                      <span className="text-slate-600">—</span>
-                                    )}
-                                  </td>
-                                  <td className="p-1.5 font-mono text-slate-400">{m['Disk Last Modified']}</td>
-                                  <td className="p-1.5 font-mono text-slate-400">{m.Size}</td>
-                                  <td className="p-1.5">
-                                    {hasUpd ? (
-                                      <span className="px-2 py-0.5 rounded-full bg-amber-950/90 border border-amber-500/70 text-amber-200 text-[10px] font-bold">
-                                        🆕 Update Available
-                                      </span>
-                                    ) : isMissing ? (
-                                      <span className="px-2 py-0.5 rounded-full bg-rose-950/90 border border-rose-600/70 text-rose-200 text-[10px] font-bold">
-                                        ❌ Missing
-                                      </span>
-                                    ) : (
-                                      <span className="px-2 py-0.5 rounded-full bg-emerald-950/80 border border-emerald-700/60 text-emerald-300 text-[10px] font-semibold">
-                                        🟢 Current
-                                      </span>
-                                    )}
-                                  </td>
-                                </tr>
-                              );
-                            })}
-                          </tbody>
-                        </table>
-                      </div>
-                    )}
-                  </div>
-                )}
+                  )}
 
-                <div className={`flex flex-col bg-slate-950 border border-slate-800 rounded-xl p-4 gap-3 ${aboutSections.changelogs ? (aboutSections.spaciousChangelog ? 'min-h-[620px]' : 'flex-1 min-h-[360px]') : 'shrink-0'}`}>
-                  <div className="flex flex-wrap items-center justify-between gap-2 shrink-0">
-                    <button
-                      type="button"
-                      onClick={() => toggleAboutSection('changelogs')}
-                      className="flex items-center gap-2 text-left group"
-                    >
-                      <span className="text-xs text-sky-400">{aboutSections.changelogs ? '▼' : '▶'}</span>
-                      <span className="text-xs font-bold text-sky-400 uppercase group-hover:text-sky-300">
-                        📜 Changelogs &amp; Release Notes ({filteredChangelogEntries.length} Release{filteredChangelogEntries.length === 1 ? '' : 's'})
-                      </span>
-                    </button>
-                    {aboutSections.changelogs && (
+                  {(ghError || updaterTimeline?.github_error) && (
+                    <div className="p-2.5 rounded-lg bg-rose-950/70 border border-rose-600/60 text-rose-200 text-xs shrink-0">
+                      ⚠️ {ghError || updaterTimeline?.github_error}
+                    </div>
+                  )}
+
+                  {/* UNIFIED GITHUB RELEASES & CHANGELOG TIMELINE (MERGED INTO ONE CLEAN PANEL) */}
+                  <div className={`flex flex-col bg-slate-950 border border-sky-500/30 rounded-xl p-4 gap-3 ${aboutSections.spaciousChangelog ? 'min-h-[620px]' : 'flex-1 min-h-[380px]'}`}>
+                    <div className="flex flex-wrap items-center justify-between gap-2 shrink-0">
+                      <div>
+                        <div className="text-xs font-bold text-sky-400 uppercase">
+                          🐙 GitHub Releases &amp; Changelog Timeline ({filteredReleases.length} Release{filteredReleases.length === 1 ? '' : 's'})
+                        </div>
+                        <div className="text-[11px] text-slate-400">
+                          Single unified timeline combining local <code>CHANGELOG.json</code> history with GitHub Releases release notes.
+                        </div>
+                      </div>
                       <div className="flex flex-wrap items-center gap-2">
                         <input
                           type="text"
                           value={changelogSearch}
                           onChange={(e) => setChangelogSearch(e.target.value)}
-                          placeholder="Filter releases..."
-                          className="px-2.5 py-1 rounded-lg bg-slate-900 border border-slate-700 text-slate-100 text-[11px] w-44"
+                          placeholder="Search versions or notes..."
+                          className="px-2.5 py-1 rounded-lg bg-slate-900 border border-slate-700 text-slate-100 text-[11px] w-48"
                         />
-                        <button
-                          type="button"
-                          onClick={() => setAllChangelogExpanded(true)}
-                          className="px-2 py-1 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-700 text-[11px] text-slate-300"
-                        >
-                          Expand All
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setAllChangelogExpanded(false)}
-                          className="px-2 py-1 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-700 text-[11px] text-slate-300"
-                        >
-                          Collapse All
-                        </button>
+                        <button type="button" onClick={() => setAllChangelogExpanded(true)} className="px-2 py-1 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-700 text-[11px] text-slate-300">Expand All</button>
+                        <button type="button" onClick={() => setAllChangelogExpanded(false)} className="px-2 py-1 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-700 text-[11px] text-slate-300">Collapse All</button>
                         <button
                           type="button"
                           onClick={() => toggleAboutSection('spaciousChangelog')}
@@ -17825,23 +18363,23 @@ export default function App() {
                           {aboutSections.spaciousChangelog ? '⤢ Compact Reader' : '⤢ Spacious Reader'}
                         </button>
                       </div>
-                    )}
-                  </div>
-                  {aboutSections.changelogs && (
-                    <div className="flex-1 min-h-0 overflow-y-auto space-y-3 pr-1">
-                      {filteredChangelogEntries.length === 0 ? (
-                        <div className="text-xs text-slate-500 py-6 text-center">No changelog entries match your filter.</div>
+                    </div>
+
+                    <div className="flex-1 min-h-0 overflow-y-auto space-y-2.5 pr-1">
+                      {filteredReleases.length === 0 ? (
+                        <div className="text-xs text-slate-500 py-8 text-center">No release entries match your search filter.</div>
                       ) : (
-                        filteredChangelogEntries.map((ent, idx) => {
-                          const verKey = String(ent.version || ent.package_file || idx);
+                        filteredReleases.map((ent, idx) => {
+                          const verKey = String(ent.version || ent.tag_name || idx);
                           const isOpen = isEntryExpanded(verKey, idx);
-                          const srcLabel = ent.source === 'github_release'
-                            ? 'GitHub Release'
-                            : ent.source === 'changelog_md'
-                            ? 'Release Notes'
-                            : 'Local Package';
+                          const isCur = Boolean(ent.is_current || String(ent.version || '').replace(/^v/i, '') === String(curVer || '').replace(/^v/i, ''));
+                          const srcLabel = ent.source === 'github+local'
+                            ? 'GitHub + Local'
+                            : (ent.source === 'github' || ent.source === 'github_release')
+                              ? 'GitHub Release'
+                              : 'Local Changelog';
                           return (
-                            <div key={verKey} className="rounded-xl bg-slate-900/65 border border-slate-800 overflow-hidden">
+                            <div key={verKey} className={`rounded-xl border overflow-hidden ${isCur ? 'bg-emerald-950/20 border-emerald-600/45' : 'bg-slate-900/65 border-slate-800'}`}>
                               <button
                                 type="button"
                                 onClick={() => setExpandedChangelogVersions((prev) => ({ ...prev, [verKey]: !isOpen }))}
@@ -17849,23 +18387,37 @@ export default function App() {
                               >
                                 <div className="flex flex-wrap items-center gap-2 min-w-0">
                                   <span className="text-xs text-sky-400">{isOpen ? '▼' : '▶'}</span>
-                                  <span className="font-mono font-bold text-sm text-white">v{ent.version}</span>
-                                  {ent.is_current && (
-                                    <span className="text-[10px] px-1.5 py-0.5 rounded bg-emerald-950 text-emerald-300 border border-emerald-700 font-bold">CURRENT</span>
+                                  <span className="font-mono font-bold text-sm text-white">v{String(ent.version || '').replace(/^v/i, '')}</span>
+                                  {isCur && (
+                                    <span className="text-[10px] px-1.5 py-0.5 rounded bg-emerald-950 text-emerald-300 border border-emerald-700 font-bold">INSTALLED</span>
                                   )}
-                                  {ent.is_rolled_back && (
-                                    <span className="text-[10px] px-1.5 py-0.5 rounded bg-rose-950 text-rose-300 border border-rose-700 font-bold">ROLLED BACK</span>
+                                  {ent.prerelease && (
+                                    <span className="text-[10px] px-1.5 py-0.5 rounded bg-amber-950 text-amber-200 border border-amber-700/70 font-semibold">Pre-release</span>
                                   )}
-                                  <span className="text-xs font-semibold text-slate-200 truncate">{renderFormattedChangelog(ent.title)}</span>
+                                  <span className="text-xs font-semibold text-slate-200 truncate">{renderFormattedChangelog(ent.title || ent.summary || '')}</span>
                                 </div>
                                 <div className="flex items-center gap-2 shrink-0">
+                                  {ent.html_url && (
+                                    <a
+                                      href={ent.html_url}
+                                      target="_blank"
+                                      rel="noreferrer"
+                                      onClick={(e) => e.stopPropagation()}
+                                      className="text-[10.5px] text-sky-400 hover:underline"
+                                    >
+                                      GitHub ↗
+                                    </a>
+                                  )}
                                   <span className="text-[10px] px-1.5 py-0.5 rounded bg-slate-800 border border-slate-700 text-slate-300">{srcLabel}</span>
                                   <span className="font-mono text-[10.5px] text-slate-400">{ent.date || ent.timestamp || ''}</span>
                                 </div>
                               </button>
                               {isOpen && (
-                                <div className="px-4 pb-3.5 pt-2 border-t border-slate-800/80 bg-slate-950/50">
-                                  {renderRichChangelogBlock(ent.changelog_md, ent.changelog, ent.sections)}
+                                <div className="px-4 pb-3.5 pt-2.5 border-t border-slate-800/80 bg-slate-950/60 space-y-2">
+                                  {ent.summary && ent.summary !== ent.title && (
+                                    <p className="text-xs text-slate-300">{ent.summary}</p>
+                                  )}
+                                  {renderRichChangelogBlock(ent.notes || ent.changelog_md, ent.changelog, ent.sections)}
                                 </div>
                               )}
                             </div>
@@ -17873,9 +18425,53 @@ export default function App() {
                         })
                       )}
                     </div>
+                  </div>
+
+                  {/* COMPACT COLLAPSIBLE MODULE REGISTRY */}
+                  {moduleList.length > 0 && (
+                    <div className="bg-slate-950 border border-slate-800 rounded-xl p-3 space-y-2 shrink-0">
+                      <div className="flex items-center justify-between gap-2">
+                        <button type="button" onClick={() => toggleAboutSection('moduleRegistry')} className="flex items-center gap-2 text-left group">
+                          <span className="text-xs text-emerald-400">{aboutSections.moduleRegistry ? '▼' : '▶'}</span>
+                          <span className="text-xs font-bold text-emerald-400 uppercase group-hover:text-emerald-300">
+                            🧩 Installed Module Registry ({moduleList.length} Modules)
+                          </span>
+                        </button>
+                        {moduleUpdatesCount > 0 && (
+                          <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-950/90 border border-amber-500/70 text-amber-200">
+                            🆕 {moduleUpdatesCount} Update(s)
+                          </span>
+                        )}
+                      </div>
+                      {aboutSections.moduleRegistry && (
+                        <div className="overflow-x-auto">
+                          <table className="w-full text-left text-[11px] whitespace-nowrap">
+                            <thead className="text-slate-400 border-b border-slate-800">
+                              <tr>
+                                <th className="p-1.5">Module</th>
+                                <th className="p-1.5">Role</th>
+                                <th className="p-1.5">Version</th>
+                                <th className="p-1.5">Last Modified</th>
+                                <th className="p-1.5">Size</th>
+                              </tr>
+                            </thead>
+                            <tbody className="divide-y divide-slate-800/70">
+                              {moduleList.map((m, i) => (
+                                <tr key={i}>
+                                  <td className="p-1.5 font-mono text-sky-300 font-semibold">{m.Module}</td>
+                                  <td className="p-1.5 text-slate-300">{m['Component Role']}</td>
+                                  <td className="p-1.5 font-mono text-emerald-300">{m['Disk Version'] ? `v${String(m['Disk Version']).replace(/^v/i, '')}` : '—'}</td>
+                                  <td className="p-1.5 font-mono text-slate-400">{m['Disk Last Modified']}</td>
+                                  <td className="p-1.5 font-mono text-slate-400">{m.Size}</td>
+                                </tr>
+                              ))}
+                            </tbody>
+                          </table>
+                        </div>
+                      )}
+                    </div>
                   )}
                 </div>
-              </div>
               );
             })()}
 
@@ -18197,6 +18793,256 @@ export default function App() {
           </div>
         </div>
       )}
+
+      {orphanModalOpen && (() => {
+        const allOrphans = Array.isArray(orphanModalData?.orphans) ? orphanModalData.orphans : [];
+        const usedFiles = new Set();
+        orphanStagedPairs.forEach((p) => { usedFiles.add(p.front); usedFiles.add(p.back); });
+        orphanStagedFrontOnly.forEach((f) => usedFiles.add(f));
+        const availableOrphans = allOrphans.filter((o) => !usedFiles.has(o.filename));
+        const frontCandidates = availableOrphans.filter((o) => o.side_hint === 'front' || o.side_hint === 'unknown');
+        const backCandidates = availableOrphans.filter((o) => o.side_hint === 'back' || o.side_hint === 'unknown');
+        // Fallback so user can still pair even if every remaining file has the same inferred side_hint
+        const displayFronts = frontCandidates.length > 0 ? frontCandidates : availableOrphans;
+        const displayBacks = backCandidates.length > 0 ? backCandidates : availableOrphans;
+        const stagedTotal = orphanStagedPairs.length + orphanStagedFrontOnly.length;
+
+        const handlePickFront = (fname) => {
+          setOrphanSelectedFront((prev) => (prev === fname ? '' : fname));
+        };
+        const handlePickBack = (fname) => {
+          if (!orphanSelectedFront) {
+            setOrphanSelectedFront(fname);
+            return;
+          }
+          if (orphanSelectedFront === fname) return;
+          setOrphanStagedPairs((prev) => [...prev, { front: orphanSelectedFront, back: fname }]);
+          setOrphanSelectedFront('');
+        };
+        const handleMarkFrontOnly = (fname) => {
+          if (orphanSelectedFront === fname) setOrphanSelectedFront('');
+          setOrphanStagedFrontOnly((prev) => (prev.includes(fname) ? prev : [...prev, fname]));
+        };
+
+        return (
+          <div className="fixed inset-0 z-50 bg-slate-950/85 backdrop-blur-sm flex items-center justify-center p-4">
+            <div className="w-full max-w-6xl max-h-[90vh] flex flex-col bg-slate-900 border border-amber-500/50 rounded-2xl shadow-2xl overflow-hidden">
+              <div className="px-4 py-3 border-b border-slate-800 flex flex-wrap items-center justify-between gap-2 shrink-0 bg-slate-950/90">
+                <div className="flex flex-wrap items-center gap-2">
+                  <h3 className="text-sm font-bold text-amber-300">🧩 Match Orphan Scans — {orphanModalBatch}</h3>
+                  <span className="font-mono text-[11px] px-2 py-0.5 rounded-full bg-amber-950 border border-amber-600/70 text-amber-200 font-bold">
+                    {availableOrphans.length} Unpaired
+                  </span>
+                  {stagedTotal > 0 && (
+                    <span className="font-mono text-[11px] px-2 py-0.5 rounded-full bg-emerald-950 border border-emerald-600/70 text-emerald-200 font-bold">
+                      {stagedTotal} Staged
+                    </span>
+                  )}
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setOrphanModalOpen(false)}
+                  className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs text-slate-300 font-semibold"
+                >
+                  ✖ Close
+                </button>
+              </div>
+
+              {/* RECOMMENDED NAPS2 PATTERN TIP BANNER */}
+              <div className="px-4 py-2 bg-sky-950/45 border-b border-sky-700/40 text-[11px] text-sky-200 flex flex-wrap items-center justify-between gap-2 shrink-0">
+                <span>
+                  💡 <strong>Tip:</strong> Use NAPS2 sequential filename pattern <code className="px-1.5 py-0.5 rounded bg-slate-950 border border-sky-700/60 font-mono text-sky-300">{orphanModalData?.recommended_pattern || 'scan_$(nnnn)'}</code> (odd = Front, even = Back) to avoid unpaired orphan scans automatically.
+                </span>
+                <span className="text-slate-300">
+                  Click one <strong>Front</strong> card on the left, then click its matching <strong>Back</strong> card on the right.
+                </span>
+              </div>
+
+              {orphanModalError && (
+                <div className="mx-4 mt-3 px-3 py-2 rounded-lg bg-rose-950/90 border border-rose-500/70 text-rose-100 text-xs shrink-0">
+                  ⚠️ {orphanModalError}
+                </div>
+              )}
+
+              <div className="flex-1 min-h-0 overflow-y-auto p-4 space-y-4">
+                {orphanModalLoading ? (
+                  <div className="py-16 text-center text-xs text-slate-400">⏳ Loading orphan scan images...</div>
+                ) : allOrphans.length === 0 ? (
+                  <div className="py-12 text-center space-y-3">
+                    <div className="text-emerald-300 text-sm font-bold">✅ No orphan scans remaining in {orphanModalBatch}!</div>
+                    <p className="text-xs text-slate-400">
+                      {orphanLastSavedCount > 0
+                        ? `Saved ${orphanLastSavedCount} paired unit(s). Click below to process the newly paired cards immediately.`
+                        : 'All image files in this batch are already cleanly paired.'}
+                    </p>
+                  </div>
+                ) : (
+                  <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+                    {/* LEFT COLUMN: FRONT CANDIDATES */}
+                    <div className="bg-slate-950/80 border border-emerald-600/35 rounded-xl p-3 space-y-2.5">
+                      <div className="flex items-center justify-between">
+                        <div className="text-xs font-bold text-emerald-300">1. Select Front Image ({displayFronts.length})</div>
+                        {orphanSelectedFront && (
+                          <span className="text-[10.5px] font-mono text-emerald-200 bg-emerald-950 px-2 py-0.5 rounded border border-emerald-600/60 truncate max-w-[200px]">
+                            Selected: {orphanSelectedFront}
+                          </span>
+                        )}
+                      </div>
+                      <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5">
+                        {displayFronts.map((item) => {
+                          const isSel = orphanSelectedFront === item.filename;
+                          const imgSrc = `${API_ORIGIN}${item.preview_url || `/api/batches/orphan-image?batch=${encodeURIComponent(orphanModalBatch)}&file=${encodeURIComponent(item.filename)}`}`;
+                          return (
+                            <div
+                              key={`f-${item.filename}`}
+                              onClick={() => handlePickFront(item.filename)}
+                              className={`rounded-xl p-2 border cursor-pointer transition flex flex-col gap-1.5 ${
+                                isSel
+                                  ? 'bg-emerald-950/60 border-emerald-400 ring-2 ring-emerald-400/60'
+                                  : 'bg-slate-900/90 border-slate-800 hover:border-emerald-500/60'
+                              }`}
+                            >
+                              <div className="aspect-[2.5/3.5] bg-slate-950 rounded-lg overflow-hidden flex items-center justify-center">
+                                <img src={imgSrc} alt={item.filename} className="w-full h-full object-contain" />
+                              </div>
+                              <div className="text-[10.5px] font-mono font-bold text-white truncate" title={item.filename}>{item.filename}</div>
+                              <div className="flex items-center justify-between text-[9.5px] text-slate-400 font-mono">
+                                <span>{item.width && item.height ? `${item.width}×${item.height}` : 'image'}</span>
+                                <span className="px-1 rounded bg-slate-800 text-slate-300">{item.side_hint}</span>
+                              </div>
+                              <button
+                                type="button"
+                                onClick={(e) => { e.stopPropagation(); handleMarkFrontOnly(item.filename); }}
+                                className="w-full py-1 rounded-lg bg-slate-800 hover:bg-sky-900 border border-slate-700 text-[10px] font-semibold text-sky-300"
+                              >
+                                Mark Front-Only
+                              </button>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+
+                    {/* RIGHT COLUMN: BACK CANDIDATES */}
+                    <div className="bg-slate-950/80 border border-sky-600/35 rounded-xl p-3 space-y-2.5">
+                      <div className="flex items-center justify-between">
+                        <div className="text-xs font-bold text-sky-300">2. Click Matching Back Image ({displayBacks.length})</div>
+                        <span className="text-[10px] text-slate-400">
+                          {orphanSelectedFront ? `Pairing with ${orphanSelectedFront}` : 'Select a Front first'}
+                        </span>
+                      </div>
+                      <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5">
+                        {displayBacks.map((item) => {
+                          const isSameAsFront = orphanSelectedFront === item.filename;
+                          const imgSrc = `${API_ORIGIN}${item.preview_url || `/api/batches/orphan-image?batch=${encodeURIComponent(orphanModalBatch)}&file=${encodeURIComponent(item.filename)}`}`;
+                          return (
+                            <div
+                              key={`b-${item.filename}`}
+                              onClick={() => !isSameAsFront && handlePickBack(item.filename)}
+                              className={`rounded-xl p-2 border transition flex flex-col gap-1.5 ${
+                                isSameAsFront
+                                  ? 'bg-slate-900/40 border-slate-800 opacity-40 cursor-not-allowed'
+                                  : orphanSelectedFront
+                                    ? 'bg-slate-900/90 border-sky-700/70 hover:border-sky-400 hover:bg-sky-950/40 cursor-pointer'
+                                    : 'bg-slate-900/90 border-slate-800 hover:border-slate-600 cursor-pointer'
+                              }`}
+                            >
+                              <div className="aspect-[2.5/3.5] bg-slate-950 rounded-lg overflow-hidden flex items-center justify-center">
+                                <img src={imgSrc} alt={item.filename} className="w-full h-full object-contain" />
+                              </div>
+                              <div className="text-[10.5px] font-mono font-bold text-white truncate" title={item.filename}>{item.filename}</div>
+                              <div className="flex items-center justify-between text-[9.5px] text-slate-400 font-mono">
+                                <span>{item.width && item.height ? `${item.width}×${item.height}` : 'image'}</span>
+                                <span className="px-1 rounded bg-slate-800 text-slate-300">{item.side_hint}</span>
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  </div>
+                )}
+
+                {/* STAGED PAIRINGS QUEUE */}
+                {stagedTotal > 0 && (
+                  <div className="bg-slate-950/90 border border-emerald-500/40 rounded-xl p-3 space-y-2">
+                    <div className="text-xs font-bold text-emerald-300">✅ Staged Pairings Ready to Save ({stagedTotal})</div>
+                    <div className="flex flex-wrap gap-2">
+                      {orphanStagedPairs.map((pair, idx) => (
+                        <div key={`sp-${idx}`} className="flex items-center gap-2 px-2.5 py-1.5 rounded-lg bg-slate-900 border border-emerald-700/60 text-[11px] font-mono">
+                          <span className="text-emerald-300 font-bold">F:</span>
+                          <span className="text-white truncate max-w-[140px]" title={pair.front}>{pair.front}</span>
+                          <span className="text-slate-500">↔</span>
+                          <span className="text-sky-300 font-bold">B:</span>
+                          <span className="text-white truncate max-w-[140px]" title={pair.back}>{pair.back}</span>
+                          <button
+                            type="button"
+                            onClick={() => setOrphanStagedPairs((prev) => prev.filter((_, i) => i !== idx))}
+                            className="text-rose-400 hover:text-rose-200 ml-1"
+                            title="Undo pair"
+                          >
+                            ✖
+                          </button>
+                        </div>
+                      ))}
+                      {orphanStagedFrontOnly.map((fname, idx) => (
+                        <div key={`fo-${idx}`} className="flex items-center gap-2 px-2.5 py-1.5 rounded-lg bg-slate-900 border border-sky-700/60 text-[11px] font-mono">
+                          <span className="text-sky-300 font-bold">FRONT-ONLY:</span>
+                          <span className="text-white truncate max-w-[160px]" title={fname}>{fname}</span>
+                          <button
+                            type="button"
+                            onClick={() => setOrphanStagedFrontOnly((prev) => prev.filter((_, i) => i !== idx))}
+                            className="text-rose-400 hover:text-rose-200 ml-1"
+                            title="Undo front-only"
+                          >
+                            ✖
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              <div className="px-4 py-3 border-t border-slate-800 bg-slate-950/90 flex flex-wrap items-center justify-between gap-2 shrink-0">
+                <div className="text-[11px] text-slate-400">
+                  Paired files are atomically renamed to <code className="font-mono text-slate-300">paired_XXXX_F/B</code> and recorded in <code className="font-mono text-slate-300">batch_ingest_report.json</code>.
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={orphanModalSaving || stagedTotal === 0}
+                    onClick={handleSaveOrphanPairings}
+                    className="px-4 py-2 rounded-xl bg-emerald-700 hover:bg-emerald-600 disabled:opacity-45 text-white font-bold text-xs shadow"
+                  >
+                    {orphanModalSaving ? '⏳ Saving Pairings...' : `💾 Save Pairings (${stagedTotal})`}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={orphanModalSaving || (orphanLastSavedCount === 0 && Number(orphanModalData?.paired_count || 0) === 0)}
+                    onClick={() => {
+                      const targetB = orphanModalBatch;
+                      setOrphanModalOpen(false);
+                      triggerJob('batch_ingest', `Process Newly Paired Cards (${targetB})`, 'scan_ingest', {
+                        batch_name: targetB,
+                        preselected_set: preselectSet,
+                        preselected_subset: preselectSubset,
+                        is_parallel_heavy: ingestParallelHeavy,
+                        auto_split_flatbed: ingestAutoSplitFlatbed,
+                        enable_cardsight_fallback: ingestCardSightFb,
+                        estimated_total: Math.max(1, orphanLastSavedCount || Number(orphanModalData?.paired_count || 1)),
+                      });
+                    }}
+                    className={`px-4 py-2 rounded-xl font-bold text-xs shadow disabled:opacity-40 ${skin.accentBtn}`}
+                  >
+                    🚀 Process Newly Paired Cards
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
 
       {showSplitterStudio && pendingSplitterReviews.length > 0 && (
         <MultiCardSplitterReviewStudio

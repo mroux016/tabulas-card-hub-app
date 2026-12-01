@@ -994,3 +994,229 @@ def test_sales_action_unknown_action_returns_400_and_no_dead_system_update():
     assert "system_update" not in cli.JOB_TYPE_TO_LANE
 
 
+def test_unified_updater_timeline_and_github_merge_api(monkeypatch):
+    import launch_tabulas_hub as hub
+    import updater
+    from Core.app_version import APP_VERSION
+
+    # 1. GET /api/updater/timeline (offline local CHANGELOG.json)
+    st_tl, tl = _invoke_get(hub, "/api/updater/timeline?includeRemote=false")
+    assert st_tl == 200
+    assert tl["success"] is True
+    assert tl["current_version"] == APP_VERSION
+    assert isinstance(tl["releases"], list) and len(tl["releases"]) >= 1
+    assert tl["releases"][0]["version"] == APP_VERSION
+    assert tl["releases"][0]["is_current"] is True
+    assert isinstance(tl.get("config"), dict)
+
+    # 2. POST /api/updater/check-github merges mocked GitHub release into timeline (zero network calls)
+    fake_remote_rel = {
+        "version": "9.9.9",
+        "tag_name": "v9.9.9",
+        "date": "2026-12-05",
+        "title": "Future Mock Release",
+        "summary": "Mocked remote release summary",
+        "notes": "### Features & Improvements\n- Added mock test capability",
+        "sections": {"Features & Improvements": ["Added mock test capability"]},
+        "source": "github",
+        "html_url": "https://github.com/example/tabulas/releases/tag/v9.9.9",
+        "prerelease": False,
+        "zip_asset_api_url": "https://api.github.com/repos/example/tabulas/releases/assets/1",
+        "zip_asset_name": "tabulas-v9.9.9.zip",
+        "checksum_asset_api_url": "https://api.github.com/repos/example/tabulas/releases/assets/2",
+    }
+    monkeypatch.setattr(
+        updater,
+        "check_github_release",
+        lambda cfg, cur_v: {
+            "current_version": cur_v,
+            "latest_version": "9.9.9",
+            "tag_name": "v9.9.9",
+            "release_name": "Future Mock Release",
+            "update_available": True,
+            "channel": cfg.get("channel", "beta"),
+            "html_url": fake_remote_rel["html_url"],
+            "zip_asset_api_url": fake_remote_rel["zip_asset_api_url"],
+        },
+    )
+    monkeypatch.setattr(updater, "fetch_github_releases_list", lambda cfg, limit=20: [fake_remote_rel])
+
+    st_gh, gh = _invoke_post(
+        hub,
+        "/api/updater/check-github",
+        {"repo": "example/tabulas", "channel": "beta", "include_timeline": True},
+    )
+    assert st_gh == 200
+    assert gh["success"] is True
+    assert gh["update_available"] is True
+    assert gh["latest_version"] == "9.9.9"
+    versions_in_timeline = [r["version"] for r in gh["releases"]]
+    assert "9.9.9" in versions_in_timeline
+    assert APP_VERSION in versions_in_timeline
+
+
+def test_release_date_sync_options_and_filter_era_payload_validation(monkeypatch):
+    import Core.release_date_sync as rds
+    import launch_tabulas_hub as hub
+
+    # 1. GET /api/maintenance/release-dates/options
+    st_opt, opts = _invoke_get(hub, "/api/maintenance/release-dates/options")
+    assert st_opt == 200
+    assert opts["success"] is True
+    assert opts["modern_era_cutoff_year"] == 1952
+    assert opts["on_demand_default_excluded"] is True
+    assert opts["sport_era_min_year"]["Racing"] >= 1950
+
+    # 2. Validation: invalid era_mode -> 400
+    st_bad_era, bad_era = _invoke_post(
+        hub,
+        "/api/maintenance/release-dates/start",
+        {"era_mode": "jurassic_era"},
+    )
+    assert st_bad_era == 400
+    assert bad_era["success"] is False
+
+    # 3. Validation: min_year > max_year -> 400
+    st_bad_yr, bad_yr = _invoke_post(
+        hub,
+        "/api/maintenance/release-dates/start",
+        {"min_year": 2025, "max_year": 2020},
+    )
+    assert st_bad_yr == 400
+    assert bad_yr["success"] is False
+
+    # 4. Valid filtered modern payload forwards cleanly (mocked job launcher — zero network)
+    captured = {}
+
+    def _fake_start_job(**kwargs):
+        captured.clear()
+        captured.update(kwargs)
+        return {
+            "status": "running",
+            "running": True,
+            "scope": kwargs.get("scope"),
+            "era_mode": kwargs.get("era_mode"),
+            "include_on_demand": kwargs.get("include_on_demand"),
+            "total": 0,
+            "processed": 0,
+        }
+
+    monkeypatch.setattr(rds, "get_release_date_sync_status", lambda: {"running": False, "status": "idle"})
+    monkeypatch.setattr(rds, "start_release_date_sync_job", _fake_start_job)
+
+    st_ok, res_ok = _invoke_post(
+        hub,
+        "/api/maintenance/release-dates/start",
+        {
+            "scope": "modern_directory",
+            "era_mode": "modern",
+            "sports": ["Baseball", "Basketball"],
+            "manufacturers": ["Topps"],
+            "release_types": ["Chrome / Hobby"],
+            "min_year": 2020,
+            "max_year": 2026,
+        },
+    )
+    assert st_ok == 200
+    assert res_ok["success"] is True
+    assert captured["era_mode"] == "modern"
+    assert captured["include_on_demand"] is False
+    assert captured["sports"] == ["Baseball", "Basketball"]
+    assert captured["manufacturers"] == ["Topps"]
+    assert captured["release_types"] == ["Chrome / Hobby"]
+    assert captured["min_year"] == 2020
+    assert captured["max_year"] == 2026
+
+    # 5. Dedicated Pre-1952 Vintage Era payload forwards era_mode="pre_1952_vintage"
+    st_vin, res_vin = _invoke_post(
+        hub,
+        "/api/maintenance/release-dates/start",
+        {
+            "scope": "all",
+            "vintage_pre_1952": True,
+            "min_year": 1933,
+            "max_year": 1951,
+            "sports": ["Baseball"],
+        },
+    )
+    assert st_vin == 200
+    assert res_vin["success"] is True
+    assert captured["era_mode"] == "pre_1952_vintage"
+    assert captured["min_year"] == 1933
+    assert captured["max_year"] == 1951
+
+
+def test_orphan_pairing_endpoints_list_preview_and_atomic_pair(tmp_path, monkeypatch):
+    import launch_tabulas_hub as hub
+
+    in_root = tmp_path / "Incoming_Scans"
+    batches_root = tmp_path / "Batches"
+    batch_dir = in_root / "Batch_Orphan_API"
+    batch_dir.mkdir(parents=True, exist_ok=True)
+    batches_root.mkdir(parents=True, exist_ok=True)
+
+    _make_rgb_image(batch_dir / "scan_0001.png", (30, 140, 210), size=(64, 90))
+    _make_rgb_image(batch_dir / "scan_0004.png", (180, 90, 40), size=(64, 90))
+    _make_rgb_image(batch_dir / "loose_front_scan.png", (60, 190, 120), size=(64, 90))
+
+    monkeypatch.setattr(hub, "INPUT_PATH", in_root)
+    monkeypatch.setattr(hub, "BATCHES_DIR", batches_root)
+    monkeypatch.setattr(hub, "_log_ui_action_to_file", lambda *_a, **_kw: None)
+
+    # 1. GET /api/batches/orphans?batch=...
+    st_list, data_list = _invoke_get(hub, "/api/batches/orphans?batch=Batch_Orphan_API")
+    assert st_list == 200
+    assert data_list["success"] is True
+    assert data_list["orphan_count"] == 3
+    assert data_list["recommended_pattern"] == "scan_$(nnnn)"
+    names = {o["filename"] for o in data_list["orphans"]}
+    assert names == {"scan_0001.png", "scan_0004.png", "loose_front_scan.png"}
+    assert all("/api/batches/orphan-image?" in o["preview_url"] for o in data_list["orphans"])
+
+    # 2. Path traversal blocked on both /api/batches/orphans and /api/batches/orphan-image
+    st_trav, _ = _invoke_get(hub, "/api/batches/orphans?batch=../escape")
+    assert st_trav == 400
+    st_img_trav, _ = _invoke_get(hub, "/api/batches/orphan-image?batch=Batch_Orphan_API&file=../secret.png")
+    assert st_img_trav == 404
+
+    # 3. Valid /api/batches/orphan-image serves PNG bytes
+    cls = _make_fake_handler(hub)
+    served = {}
+
+    class _StaticCapturingHandler(cls):
+        def _serve_static_file(self, file_path, root_dir=None):
+            served["path"] = Path(file_path)
+            served["bytes"] = Path(file_path).read_bytes()
+
+    h_img = _StaticCapturingHandler()
+    h_img.path = "/api/batches/orphan-image?batch=Batch_Orphan_API&file=scan_0001.png"
+    h_img.do_GET()
+    assert served["path"].name == "scan_0001.png"
+    assert len(served["bytes"]) > 0
+
+    # 4. POST /api/batches/pair-orphans pairs Front+Back and marks Front-only atomically
+    st_pair, res_pair = _invoke_post(
+        hub,
+        "/api/batches/pair-orphans",
+        {
+            "batchName": "Batch_Orphan_API",
+            "pairs": [{"front": "scan_0001.png", "back": "scan_0004.png"}],
+            "front_only": ["loose_front_scan.png"],
+        },
+    )
+    assert st_pair == 200
+    assert res_pair["success"] is True
+    assert len(res_pair["paired_units"]) == 1
+    assert len(res_pair["front_only_units"]) == 1
+    assert res_pair["remaining_orphan_count"] == 0
+    assert (batch_dir / "paired_0001_F.png").exists()
+    assert (batch_dir / "paired_0001_B.png").exists()
+    assert (batch_dir / "paired_0002_FRONT_ONLY.png").exists()
+
+    report_data = json.loads((batch_dir / "batch_ingest_report.json").read_text(encoding="utf-8"))
+    assert report_data["orphan_count"] == 0
+    assert report_data["orphans"] == []
+    assert len(report_data["manual_pairings"]) == 2
+
+
+

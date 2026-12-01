@@ -2,10 +2,10 @@ from __future__ import annotations
 # ==============================================================================
 # launch_tabulas_hub.py
 # Unified Python React + Full REST API Server & Launcher for C:\Tabulas Card Hub
-# Release: v0.25.0-beta.1
+# Release: v0.25.0-beta.9
 # ==============================================================================
-__version__ = "0.25.0-beta.1"
-__last_updated__ = "2026-11-21 18:45:00"
+__version__ = "0.25.0-beta.9"
+__last_updated__ = "2026-12-01 15:00:00"
 import argparse
 import contextlib
 import csv
@@ -23,7 +23,7 @@ import uuid
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs, unquote, urlparse
+from urllib.parse import parse_qs, quote as _url_quote, unquote, urlparse
 
 _ACTIVE_HTTP_SERVER = None
 _ACTIVE_SERVER_PORT = 5000
@@ -2461,21 +2461,34 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
             return
 
         if route == "/api/status":
-            from Core.config import APP_RELEASE_VERSION, inspect_all_module_versions
+            from Core.app_version import APP_RELEASE_DATE, APP_RELEASE_TITLE, APP_VERSION
+            from Core.config import inspect_all_module_versions
             from Core.scraper_engine import load_resume_state
             import updater
             upd_check = updater.check_and_apply_pending_updates(auto_apply=False)
             pending_mod_map = updater.get_pending_module_updates(upd_check.get("pending_packages"))
+            timeline = updater.build_unified_updater_timeline(
+                cfg=updater.load_updater_config(),
+                current_version=APP_VERSION,
+                include_remote=False,
+            )
             self._send_json({
                 "ok": True,
-                "version": APP_RELEASE_VERSION,
+                "version": APP_VERSION,
+                "release_date": APP_RELEASE_DATE,
+                "release_title": APP_RELEASE_TITLE,
                 "baseDir": str(HUB_DIR),
                 "setLibraryDir": str(SET_LIBRARY_DIR),
                 "modules": inspect_all_module_versions(pending_updates_map=pending_mod_map),
                 "resumeState": load_resume_state(),
                 "updater": {
                     "status": upd_check.get("status"),
-                    "current_version": upd_check.get("current_version"),
+                    "current_version": APP_VERSION,
+                    "current_release_date": APP_RELEASE_DATE,
+                    "current_release_title": APP_RELEASE_TITLE,
+                    "latest_version": timeline.get("latest_version"),
+                    "update_available": bool(timeline.get("update_available", False)),
+                    "releases": timeline.get("releases", []),
                     "pending_count": upd_check.get("pending_count", 0),
                     "message": upd_check.get("message", ""),
                     "packages": upd_check.get("all_packages", []),
@@ -2486,15 +2499,49 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
             })
             return
 
+        if route == "/api/updater/timeline":
+            from Core.app_version import APP_VERSION
+            import updater
+            inc_remote = (query.get("includeRemote") or query.get("include_remote") or ["false"])[0].lower() == "true"
+            cfg = updater.load_updater_config()
+            timeline = updater.build_unified_updater_timeline(
+                cfg=cfg,
+                current_version=APP_VERSION,
+                include_remote=inc_remote,
+            )
+            self._send_json({
+                "ok": True,
+                "success": True,
+                **timeline,
+                "config": updater.mask_updater_config(cfg),
+                "snapshots": updater.list_available_rollback_versions(include_archived=False),
+                "archived_snapshots_count": updater.count_archived_rollback_snapshots(),
+            }, no_cache=True)
+            return
+
         if route == "/api/updater":
+            from Core.app_version import APP_VERSION
             from Core.config import inspect_all_module_versions
             import updater
             inc_arc = (query.get("includeArchived") or ["false"])[0].lower() == "true"
             upd_check = updater.check_and_apply_pending_updates(auto_apply=False)
             pending_mod_map = updater.get_pending_module_updates(upd_check.get("pending_packages"))
             all_snaps = updater.list_available_rollback_versions(include_archived=inc_arc)
+            cfg = updater.load_updater_config()
+            timeline = updater.build_unified_updater_timeline(
+                cfg=cfg,
+                current_version=APP_VERSION,
+                include_remote=False,
+            )
             self._send_json({
                 **upd_check,
+                "current_version": APP_VERSION,
+                "current_release_date": timeline.get("current_release_date", ""),
+                "current_release_title": timeline.get("current_release_title", ""),
+                "latest_version": timeline.get("latest_version", APP_VERSION),
+                "update_available": bool(timeline.get("update_available", False)),
+                "releases": timeline.get("releases", []),
+                "timeline": timeline,
                 "modules": inspect_all_module_versions(pending_updates_map=pending_mod_map),
                 "changelog_entries": updater.get_unified_changelog_history(),
                 "snapshots": [s for s in all_snaps if not s.get("is_archived")],
@@ -2724,6 +2771,70 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
         if route == "/api/batches":
             batch_name = (query.get("batch") or [""])[0]
             self._send_json(_discover_uncommitted_batches(include_cards_for=batch_name))
+            return
+
+        if route == "/api/batches/orphans":
+            from Core.orphan_matcher import RECOMMENDED_SCAN_PATTERN, list_batch_orphans
+            batch_q = (query.get("batch") or query.get("batchName") or [""])[0].strip()
+            if batch_q:
+                try:
+                    res = list_batch_orphans(batch_q, input_root=INPUT_PATH, batches_root=BATCHES_DIR)
+                    for item in res.get("orphans") or []:
+                        fname = str(item.get("filename") or "")
+                        item["preview_url"] = (
+                            f"/api/batches/orphan-image?batch={_url_quote(res['batch_name'], safe='')}"
+                            f"&file={_url_quote(fname, safe='')}"
+                        )
+                    self._send_json({"ok": True, "success": True, **res}, no_cache=True)
+                except ValueError as exc:
+                    self._send_json({"ok": False, "success": False, "error": str(exc)}, status=400)
+                except FileNotFoundError as exc:
+                    self._send_json({"ok": False, "success": False, "error": str(exc)}, status=404)
+                return
+
+            # No batch specified: summarize all incoming/uncommitted batches with orphans
+            summaries = []
+            seen_names: set[str] = set()
+            total_orphans = 0
+            for inc in _discover_incoming_scans(force_refresh=True):
+                bname = str(inc.get("batchName") or "").strip()
+                if not bname or bname.lower() in seen_names:
+                    continue
+                seen_names.add(bname.lower())
+                try:
+                    info = list_batch_orphans(bname, input_root=INPUT_PATH, batches_root=BATCHES_DIR)
+                    for item in info.get("orphans") or []:
+                        fname = str(item.get("filename") or "")
+                        item["preview_url"] = (
+                            f"/api/batches/orphan-image?batch={_url_quote(info['batch_name'], safe='')}"
+                            f"&file={_url_quote(fname, safe='')}"
+                        )
+                    if int(info.get("orphan_count") or 0) > 0:
+                        total_orphans += int(info["orphan_count"])
+                        summaries.append(info)
+                except Exception:
+                    continue
+            self._send_json({
+                "ok": True,
+                "success": True,
+                "batches": summaries,
+                "total_orphans": total_orphans,
+                "recommended_pattern": RECOMMENDED_SCAN_PATTERN,
+            }, no_cache=True)
+            return
+
+        if route == "/api/batches/orphan-image":
+            from Core.orphan_matcher import resolve_orphan_image_path
+            batch_q = (query.get("batch") or query.get("batchName") or [""])[0].strip()
+            file_q = (query.get("file") or query.get("filename") or [""])[0].strip()
+            if not batch_q or not file_q:
+                self._send_json({"ok": False, "success": False, "error": "Missing batch or file query parameter."}, status=400)
+                return
+            img_path = resolve_orphan_image_path(batch_q, file_q, input_root=INPUT_PATH, batches_root=BATCHES_DIR)
+            if img_path is None:
+                self._send_json({"ok": False, "success": False, "error": "Orphan image not found or invalid path."}, status=404)
+                return
+            self._serve_static_file(img_path, root_dir=img_path.parent)
             return
 
         if route == "/api/splitter/pending":
@@ -3137,6 +3248,11 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
             self._send_json(get_release_date_sync_status())
             return
 
+        if route == "/api/maintenance/release-dates/options":
+            from Core.release_date_sync import get_release_date_sync_filter_options
+            self._send_json({"ok": True, "success": True, **get_release_date_sync_filter_options()})
+            return
+
         if route == "/api/maintenance/reconcile-downloads/status":
             jid = (query.get("job_id") or [""])[0].strip()
             self._send_json(_get_reconcile_job_status(job_id=jid), no_cache=True)
@@ -3377,7 +3493,7 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
             return
 
         if route == "/api/updater/check-github" and isinstance(payload, dict):
-            from Core.config import APP_RELEASE_VERSION
+            from Core.app_version import APP_VERSION
             import updater
             try:
                 cfg = updater.load_updater_config()
@@ -3396,13 +3512,26 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                 if tok_in and not tok_in.startswith("••••") and not set(tok_in).issubset({"*", "•"}):
                     cfg["github_token"] = tok_in
 
-                reg = updater.load_version_registry()
-                current_ver = str(reg.get("current_release_version") or APP_RELEASE_VERSION).lstrip("vV")
+                current_ver = str(APP_VERSION or "").lstrip("vV")
                 rel_info = updater.check_github_release(cfg, current_ver)
+                gh_list = None
+                if bool(payload.get("include_timeline", True)):
+                    try:
+                        gh_list = updater.fetch_github_releases_list(cfg, limit=20)
+                    except Exception:
+                        gh_list = [rel_info] if isinstance(rel_info, dict) and rel_info.get("latest_version") else []
+                timeline = updater.build_unified_updater_timeline(
+                    cfg=cfg,
+                    current_version=current_ver,
+                    github_releases=gh_list,
+                    include_remote=False,
+                )
                 self._send_json({
                     "ok": True,
                     "success": True,
                     **rel_info,
+                    "releases": timeline.get("releases", []),
+                    "timeline": timeline,
                 })
             except Exception as exc:
                 self._send_json({"ok": False, "success": False, "error": str(exc)}, status=400)
@@ -4099,6 +4228,55 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                 )
             _log_ui_action_to_file("Batch", f"Cleared {b_name or 'ALL'}", f"restored_pdfs={res_clr.get('restored_pdfs', 0)}")
             self._send_json({"success": True, **res_clr, "batches": _discover_uncommitted_batches()})
+            return
+
+        if route == "/api/batches/pair-orphans" and isinstance(payload, dict):
+            from Core.orphan_matcher import pair_orphan_scans
+            b_name = str(payload.get("batch") or payload.get("batchName") or payload.get("batch_name") or "").strip()
+            pairs_in = payload.get("pairs")
+            front_only_in = payload.get("front_only") if "front_only" in payload else payload.get("frontOnly")
+            if not b_name:
+                self._send_json({"ok": False, "success": False, "error": "batchName is required."}, status=400)
+                return
+            if pairs_in is not None and not isinstance(pairs_in, list):
+                self._send_json({"ok": False, "success": False, "error": "pairs must be a list of {front, back} objects."}, status=400)
+                return
+            if front_only_in is not None and not isinstance(front_only_in, list):
+                self._send_json({"ok": False, "success": False, "error": "front_only must be a list of filenames."}, status=400)
+                return
+            try:
+                res = pair_orphan_scans(
+                    b_name,
+                    pairs=pairs_in or [],
+                    front_only=front_only_in or [],
+                    input_root=INPUT_PATH,
+                    batches_root=BATCHES_DIR,
+                )
+                for item in res.get("remaining_orphans") or []:
+                    fname = str(item.get("filename") or "")
+                    item["preview_url"] = (
+                        f"/api/batches/orphan-image?batch={_url_quote(res['batch_name'], safe='')}"
+                        f"&file={_url_quote(fname, safe='')}"
+                    )
+                _log_ui_action_to_file(
+                    "OrphanPairing",
+                    f"Paired orphans in {res['batch_name']}",
+                    f"paired={len(res.get('paired_units') or [])}, front_only={len(res.get('front_only_units') or [])}, remaining={res.get('remaining_orphan_count', 0)}",
+                )
+                self._send_json({
+                    "ok": True,
+                    **res,
+                    "incomingScans": _discover_incoming_scans(force_refresh=True),
+                    "batches": _discover_uncommitted_batches(include_cards_for=res["batch_name"]),
+                })
+            except ValueError as exc:
+                self._send_json({"ok": False, "success": False, "error": str(exc)}, status=400)
+            except FileNotFoundError as exc:
+                self._send_json({"ok": False, "success": False, "error": str(exc)}, status=404)
+            except FileExistsError as exc:
+                self._send_json({"ok": False, "success": False, "error": str(exc)}, status=409)
+            except Exception as exc:
+                self._send_json({"ok": False, "success": False, "error": str(exc)}, status=500)
             return
 
         if route == "/api/batches/split-flatbed" and isinstance(payload, dict):
@@ -4870,15 +5048,78 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
         if route == "/api/maintenance/release-dates/start":
             from Core.release_date_sync import (
                 DEFAULT_MIN_YEAR,
+                VALID_ERA_MODES,
                 get_release_date_sync_status,
+                normalize_era_mode,
                 normalize_min_year,
                 normalize_sync_scope,
                 start_release_date_sync_job,
             )
             p_dict = payload if isinstance(payload, dict) else {}
+
+            raw_era_in = p_dict.get("era_mode")
+            if raw_era_in is not None and str(raw_era_in).strip():
+                era_low = str(raw_era_in).strip().lower()
+                if era_low not in VALID_ERA_MODES:
+                    self._send_json(
+                        {
+                            "ok": False,
+                            "success": False,
+                            "error": f"Invalid era_mode {raw_era_in!r}; allowed: {', '.join(VALID_ERA_MODES)}",
+                        },
+                        status=400,
+                    )
+                    return
+
             force_refresh = bool(p_dict.get("force_refresh", False))
             scope = normalize_sync_scope(p_dict.get("scope"), default="tracked")
-            min_year = normalize_min_year(p_dict.get("min_year"), default=DEFAULT_MIN_YEAR)
+            vintage_flag = bool(p_dict.get("vintage_pre_1952", False))
+            era_mode = normalize_era_mode(raw_era_in, vintage_pre_1952=vintage_flag, default="modern")
+            include_on_demand = bool(p_dict.get("include_on_demand", False))
+
+            def _parse_str_list(val) -> Optional[list[str]]:
+                if val is None or val == "":
+                    return None
+                if isinstance(val, str):
+                    items = [x.strip() for x in val.split(",") if x.strip()]
+                    return items or None
+                if isinstance(val, list):
+                    items = [str(x).strip() for x in val if str(x).strip()]
+                    return items or None
+                return None
+
+            manufacturers = _parse_str_list(p_dict.get("manufacturers"))
+            sports = _parse_str_list(p_dict.get("sports"))
+            release_types = _parse_str_list(p_dict.get("release_types"))
+
+            raw_min = p_dict.get("min_year")
+            raw_max = p_dict.get("max_year")
+            min_year: Optional[int] = None
+            max_year: Optional[int] = None
+            try:
+                if raw_min is not None and str(raw_min).strip() != "":
+                    min_year = normalize_min_year(raw_min, default=DEFAULT_MIN_YEAR)
+                elif era_mode == "modern" and scope == "modern_directory":
+                    min_year = DEFAULT_MIN_YEAR
+                if raw_max is not None and str(raw_max).strip() != "":
+                    max_year = int(str(raw_max).strip())
+            except Exception:
+                self._send_json(
+                    {"ok": False, "success": False, "error": "min_year and max_year must be valid integers."},
+                    status=400,
+                )
+                return
+
+            if min_year is not None and max_year is not None and min_year > max_year:
+                self._send_json(
+                    {
+                        "ok": False,
+                        "success": False,
+                        "error": f"min_year ({min_year}) cannot exceed max_year ({max_year}).",
+                    },
+                    status=400,
+                )
+                return
 
             cur_st = get_release_date_sync_status()
             if cur_st.get("running"):
@@ -4886,11 +5127,14 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                 self._send_json({"success": True, **cur_st})
                 return
 
-            scope_lbl = (
-                "Tracked & Cart"
-                if scope == "tracked"
-                else (f"Modern >= {min_year}" if scope == "modern_directory" else "All Directory")
-            )
+            if era_mode == "pre_1952_vintage":
+                scope_lbl = "Pre-1952 / Vintage Era"
+            elif scope == "tracked":
+                scope_lbl = "Tracked & Cart"
+            elif scope == "modern_directory":
+                scope_lbl = f"Modern >= {min_year or DEFAULT_MIN_YEAR}"
+            else:
+                scope_lbl = "Modern Directory"
             task_id = _begin_inline_task(
                 "release_date_sync",
                 f"Sync Set Release Dates ({scope_lbl})",
@@ -4906,7 +5150,19 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                 current_set="",
                 current_item="",
                 scope=scope,
+                era_mode=era_mode,
                 min_year=min_year,
+                max_year=max_year,
+                include_on_demand=include_on_demand,
+                active_filters={
+                    "manufacturers": manufacturers or [],
+                    "sports": sports or [],
+                    "release_types": release_types or [],
+                    "min_year": min_year,
+                    "max_year": max_year,
+                    "include_on_demand": include_on_demand,
+                    "era_mode": era_mode,
+                },
                 logs=[],
                 stoppable=True,
                 stop_endpoint="/api/maintenance/release-dates/stop",
@@ -4929,6 +5185,10 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                     detail=detail_txt,
                     updated=int(st_prog.get("updated") or 0),
                     skipped=int(st_prog.get("skipped") or 0),
+                    skipped_on_demand=int(st_prog.get("skipped_on_demand") or 0),
+                    skipped_pre_modern=int(st_prog.get("skipped_pre_modern") or 0),
+                    skipped_sport_era=int(st_prog.get("skipped_sport_era") or 0),
+                    skipped_by_filters=int(st_prog.get("skipped_by_filters") or 0),
                     not_found=int(st_prog.get("not_found") or 0),
                     errors=int(st_prog.get("errors") or 0),
                     logs=list(st_prog.get("logs") or []),
@@ -4943,6 +5203,12 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                 force_refresh=force_refresh,
                 scope=scope,
                 min_year=min_year,
+                max_year=max_year,
+                manufacturers=manufacturers,
+                sports=sports,
+                release_types=release_types,
+                include_on_demand=include_on_demand,
+                era_mode=era_mode,
                 on_progress=_on_progress,
                 on_complete=_on_complete,
             )

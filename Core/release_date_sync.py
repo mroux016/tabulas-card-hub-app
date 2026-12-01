@@ -15,13 +15,175 @@ import pandas as pd
 
 import Core.config as _cfg
 import Core.scraper_engine as _se
+from Core.tcdb_directory import (
+    MODERN_ERA_CUTOFF_YEAR,
+    SPORT_ERA_MIN_YEAR,
+    SPORT_PLAUSIBLE_MIN_YEAR,
+    VALID_ERA_MODES,
+    get_sport_era_min_year,
+    get_sport_plausible_min_year,
+    is_on_demand_or_topps_now,
+    is_plausible_sport_year,
+    is_pre_modern_era,
+    normalize_era_mode,
+)
 
 __version__ = _cfg.APP_RELEASE_VERSION
 
 _MAX_LOG_LINES = 80
 _STORE_LOCK = threading.RLock()
 VALID_SYNC_SCOPES = ("tracked", "modern_directory", "all")
-DEFAULT_MIN_YEAR = 2024
+DEFAULT_MIN_YEAR = MODERN_ERA_CUTOFF_YEAR
+
+CANONICAL_RELEASE_TYPES: tuple[str, ...] = (
+    "Flagship / Retail",
+    "Chrome / Hobby",
+    "On-Demand / Topps NOW",
+    "Factory / Box Set",
+    "Box / Multi-Sport",
+    "Vintage",
+    "Other",
+)
+
+
+def infer_manufacturer(set_name: str, manufacturer: str = "") -> str:
+    """Infers canonical card manufacturer/brand from set name and optional explicit manufacturer."""
+    ex_clean = str(manufacturer or "").strip()
+    name_clean = str(set_name or "").replace("_", " ").strip()
+    norm_brand = _cfg.normalize_brand_name(name_clean, existing_mfg=ex_clean)
+    if norm_brand and norm_brand != "Other":
+        return norm_brand
+    if ex_clean and ex_clean.lower() not in ("unknown", "none", "nan", "other", "n/a", "-"):
+        return ex_clean
+    return norm_brand or "Other"
+
+
+def infer_release_type(set_name: str, release_type: str = "", year: int = 0) -> str:
+    """
+    Infers a clean canonical release type label from `set_name`, explicit `release_type`,
+    and optional `year` so UI filters work accurately even when directory rows omit columns.
+    """
+    rt_clean = re.sub(r"\s+", " ", str(release_type or "").strip())
+    rt_low = rt_clean.lower()
+
+    if is_on_demand_or_topps_now(set_name, rt_clean):
+        return "On-Demand / Topps NOW"
+
+    for canon in CANONICAL_RELEASE_TYPES:
+        if rt_low == canon.lower():
+            return canon
+
+    low = f" {str(set_name or '').replace('_', ' ').lower()} {rt_low} "
+    if any(
+        tok in low
+        for tok in (
+            " chrome ",
+            " sapphire ",
+            " finest ",
+            " prizm ",
+            " optic ",
+            " select ",
+            " mosaic ",
+            " obsidian ",
+            " immaculate ",
+            " national treasures ",
+            " flawless ",
+            " inception ",
+            " tribute ",
+            " tier one ",
+            " museum collection ",
+            " dynasty ",
+            " definitive ",
+            " luminaries ",
+            " transcendent ",
+            " triple threads ",
+            " sp authentic ",
+            " the cup ",
+            " hobby ",
+        )
+    ):
+        return "Chrome / Hobby"
+
+    if any(
+        tok in low
+        for tok in (
+            " factory set ",
+            " box set ",
+            " boxed set ",
+            " complete set ",
+            " super box ",
+            " box sets ",
+        )
+    ):
+        return "Factory / Box Set"
+
+    if any(
+        tok in low
+        for tok in (
+            " multi-sport ",
+            " multisport ",
+            " multi sport ",
+            " sportkings ",
+            " goodwin champions ",
+            " repack ",
+            " super break ",
+            " jersey fusion ",
+            " pieces of the past ",
+        )
+    ):
+        return "Box / Multi-Sport"
+
+    if (year and 0 < int(year) < MODERN_ERA_CUTOFF_YEAR) or " vintage " in low:
+        return "Vintage"
+
+    if any(
+        tok in low
+        for tok in (
+            " series 1 ",
+            " series 2 ",
+            " update ",
+            " heritage ",
+            " archives ",
+            " opening day ",
+            " big league ",
+            " gypsy queen ",
+            " allen & ginter ",
+            " stadium club ",
+            " donruss ",
+            " score ",
+            " hoops ",
+            " o-pee-chee ",
+            " mvp ",
+            " flagship ",
+            " major releases ",
+            " retail ",
+            " base ",
+            " topps ",
+            " bowman ",
+            " upper deck ",
+            " panini ",
+            " fleer ",
+        )
+    ):
+        return "Flagship / Retail"
+
+    return "Other"
+
+
+def _normalize_filter_list(values: Optional[list[str] | tuple[str, ...] | set[str]]) -> list[str]:
+    if not values:
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for v in values:
+        s = str(v or "").strip()
+        if not s:
+            continue
+        low = s.lower()
+        if low not in seen:
+            seen.add(low)
+            out.append(s)
+    return out
 
 
 def normalize_sync_scope(scope: Any, default: str = "tracked") -> str:
@@ -171,20 +333,54 @@ def collect_all_sets_for_release_date_sync(
     store_path: Optional[Path] = None,
     *,
     scope: str = "all",
-    min_year: int = DEFAULT_MIN_YEAR,
+    min_year: Optional[int] = None,
+    max_year: Optional[int] = None,
+    manufacturers: Optional[list[str]] = None,
+    sports: Optional[list[str]] = None,
+    release_types: Optional[list[str]] = None,
+    include_on_demand: bool = False,
+    era_mode: Optional[str] = None,
+    stats_out: Optional[dict[str, Any]] = None,
 ) -> list[dict[str, Any]]:
     """
-    Collects the deduplicated union of sets for release-date sync according to `scope`:
+    Collects the deduplicated union of sets for release-date sync according to `scope`,
+    `era_mode`, and structured filters (`manufacturers`, `sports`, `release_types`,
+    `min_year`, `max_year`, `include_on_demand`).
+
+    Scopes:
       - `"tracked"`: Checklist Builder (`tracked_sets.json`) + Set Cart (`tcdb_set_cart.json`) only.
       - `"modern_directory"`: Tracked Sets + Set Cart + `TCDB_Set_Directory.csv` sets with `year >= min_year`.
       - `"all"`: Full deduplicated union across Tracked Sets, Set Cart, and all `TCDB_Set_Directory.csv` sets.
 
-    Deduplicates primarily by TCDB `sid` (falling back to canonical set key when no SID exists)
-    so each set is fetched at most once. Always prioritizes Tracked Sets and Set Cart first,
-    then sorts newest year first (descending year, then alphabetical).
+    Era Modes:
+      - `"modern"` (default): Excludes sets `< max(1952, min_year)` and `< get_sport_era_min_year(sport)`.
+      - `"pre_1952_vintage"`: Includes ONLY plausible vintage sets (`0 < year < 1952` and `is_plausible_sport_year(year, sport)`).
+      - `"all"`: Preserves all plausible years (used when `scope="all"` and `era_mode` is omitted).
     """
     scope_clean = normalize_sync_scope(scope, default="all")
-    min_year_clean = normalize_min_year(min_year)
+    if era_mode is None:
+        resolved_era = "all" if (scope_clean == "all" and min_year is None and max_year is None) else "modern"
+    else:
+        resolved_era = normalize_era_mode(era_mode, default="modern")
+
+    explicit_min_year = normalize_min_year(min_year, default=MODERN_ERA_CUTOFF_YEAR) if min_year is not None else None
+    explicit_max_year = normalize_min_year(max_year, default=2100) if max_year is not None else None
+    if resolved_era == "modern":
+        eff_min_year = max(MODERN_ERA_CUTOFF_YEAR, explicit_min_year or MODERN_ERA_CUTOFF_YEAR)
+    elif resolved_era == "pre_1952_vintage":
+        eff_min_year = explicit_min_year
+        if explicit_max_year is None or explicit_max_year >= MODERN_ERA_CUTOFF_YEAR:
+            explicit_max_year = MODERN_ERA_CUTOFF_YEAR - 1
+    else:
+        eff_min_year = explicit_min_year
+
+    mfg_filter = _normalize_filter_list(manufacturers)
+    sport_filter = _normalize_filter_list(sports)
+    rtype_filter = _normalize_filter_list(release_types)
+    mfg_filter_low = {m.lower() for m in mfg_filter}
+    sport_filter_low = {s.lower() for s in sport_filter}
+    rtype_filter_low = {r.lower() for r in rtype_filter}
+
     store = load_release_dates_store(store_path=store_path)
     by_dedup: dict[str, dict[str, Any]] = {}
 
@@ -196,6 +392,9 @@ def collect_all_sets_for_release_date_sync(
         set_name: str,
         folder_name: str = "",
         year_raw: str = "",
+        sport_raw: str = "",
+        manufacturer_raw: str = "",
+        release_type_raw: str = "",
         release_date: str = "",
         release_status: str = "",
     ) -> None:
@@ -212,6 +411,13 @@ def collect_all_sets_for_release_date_sync(
             return
 
         yr_val = _extract_set_year(year_raw=year_raw, set_name=disp_name, folder_name=folder_name)
+        sport_val = str(sport_raw or "").strip()
+        if not sport_val:
+            inferred_sp, _, _ = _se._infer_sport_year_mfg(disp_name or folder_name, url_clean)
+            sport_val = inferred_sp or "Baseball"
+        mfg_val = infer_manufacturer(disp_name or folder_name, manufacturer_raw)
+        rtype_val = infer_release_type(disp_name or folder_name, release_type_raw, year=yr_val)
+        on_demand_flag = is_on_demand_or_topps_now(disp_name or folder_name, release_type_raw)
 
         rel_norm = _se.normalize_release_date(release_date)
         rel_stat = str(release_status or "").strip()
@@ -232,6 +438,10 @@ def collect_all_sets_for_release_date_sync(
                 "set_name": disp_name,
                 "folder_name": str(folder_name or "").strip(),
                 "year": yr_val,
+                "sport": sport_val,
+                "manufacturer": mfg_val,
+                "release_type": rtype_val,
+                "is_on_demand": bool(on_demand_flag),
                 "canonical_key": ck,
                 "tcdb_url": canonical_url,
                 "existing_release_date": rel_norm,
@@ -249,6 +459,14 @@ def collect_all_sets_for_release_date_sync(
                 existing["folder_name"] = str(folder_name).strip()
             if not existing.get("year") and yr_val:
                 existing["year"] = yr_val
+            if not existing.get("sport") and sport_val:
+                existing["sport"] = sport_val
+            if (not existing.get("manufacturer") or existing.get("manufacturer") == "Other") and mfg_val:
+                existing["manufacturer"] = mfg_val
+            if (not existing.get("release_type") or existing.get("release_type") == "Other") and rtype_val:
+                existing["release_type"] = rtype_val
+            if on_demand_flag:
+                existing["is_on_demand"] = True
             if not existing["existing_release_date"] and rel_norm:
                 existing["existing_release_date"] = rel_norm
             if not existing["existing_release_status"] and rel_stat:
@@ -271,6 +489,9 @@ def collect_all_sets_for_release_date_sync(
                             set_name=title or fn,
                             folder_name=fn,
                             year_raw=str(m.get("year") or ""),
+                            sport_raw=str(m.get("sport") or ""),
+                            manufacturer_raw=str(m.get("manufacturer") or ""),
+                            release_type_raw=str(m.get("release_type") or m.get("category") or ""),
                             release_date=str(m.get("release_date") or ""),
                             release_status=str(m.get("release_status") or ""),
                         )
@@ -300,6 +521,9 @@ def collect_all_sets_for_release_date_sync(
                             set_name=str(item.get("Set_Name") or item.get("Folder_Name") or "").strip(),
                             folder_name=str(item.get("Folder_Name") or "").strip(),
                             year_raw=str(item.get("Year") or "").strip(),
+                            sport_raw=str(item.get("Sport") or "").strip(),
+                            manufacturer_raw=str(item.get("Manufacturer") or "").strip(),
+                            release_type_raw=str(item.get("Release_Type") or item.get("Category") or "").strip(),
                             release_date=str(item.get("Release_Date") or "").strip(),
                             release_status=str(item.get("Release_Status") or "").strip(),
                         )
@@ -318,11 +542,11 @@ def collect_all_sets_for_release_date_sync(
                     name_r = str(row.get("Set_Name") or row.get("Folder_Name") or "").strip()
                     folder_r = str(row.get("Folder_Name") or "").strip()
                     year_r = str(row.get("Year") or "").strip()
-                    if scope_clean == "modern_directory":
+                    if scope_clean == "modern_directory" and eff_min_year is not None:
                         yr_num = _extract_set_year(year_raw=year_r, set_name=name_r, folder_name=folder_r)
                         sid_check = sid_r or _se.extract_tcdb_sid(url_r)
                         already_present = (f"sid:{sid_check}" in by_dedup) if sid_check else False
-                        if yr_num < min_year_clean and not already_present:
+                        if yr_num < eff_min_year and not already_present:
                             continue
                     _register(
                         source="set_browser",
@@ -331,13 +555,85 @@ def collect_all_sets_for_release_date_sync(
                         set_name=name_r,
                         folder_name=folder_r,
                         year_raw=year_r,
+                        sport_raw=str(row.get("Sport") or "").strip(),
+                        manufacturer_raw=str(row.get("Manufacturer") or "").strip(),
+                        release_type_raw=str(row.get("Release_Type") or row.get("Category") or "").strip(),
                         release_date=str(row.get("Release_Date") or "").strip(),
                         release_status=str(row.get("Release_Status") or "").strip(),
                     )
             except Exception:
                 pass
 
-    items = list(by_dedup.values())
+    # 4. Apply Topps NOW / On-Demand, Era, Sport-Era, and Structured Filters
+    skipped_on_demand = 0
+    skipped_pre_modern = 0
+    skipped_sport_era = 0
+    skipped_by_filters = 0
+
+    filtered_items: list[dict[str, Any]] = []
+    for item in by_dedup.values():
+        yr = int(item.get("year") or 0)
+        sp = str(item.get("sport") or "").strip()
+        mfg = str(item.get("manufacturer") or "").strip()
+        rtype = str(item.get("release_type") or "").strip()
+        is_od = bool(item.get("is_on_demand"))
+
+        # Topps NOW / On-Demand automatic exclusion unless opted in
+        if not include_on_demand and is_od:
+            skipped_on_demand += 1
+            skipped_by_filters += 1
+            continue
+
+        # Era & Sport-Era Guardrails
+        if yr > 0:
+            if not is_plausible_sport_year(yr, sp):
+                skipped_sport_era += 1
+                skipped_by_filters += 1
+                continue
+
+            if resolved_era == "modern":
+                if yr < MODERN_ERA_CUTOFF_YEAR:
+                    skipped_pre_modern += 1
+                    skipped_by_filters += 1
+                    continue
+                if yr < get_sport_era_min_year(sp):
+                    skipped_sport_era += 1
+                    skipped_by_filters += 1
+                    continue
+            elif resolved_era == "pre_1952_vintage":
+                if yr >= MODERN_ERA_CUTOFF_YEAR:
+                    skipped_pre_modern += 1
+                    skipped_by_filters += 1
+                    continue
+
+        elif resolved_era == "pre_1952_vintage":
+            skipped_pre_modern += 1
+            skipped_by_filters += 1
+            continue
+
+        # Explicit min_year / max_year filters (respecting modern_directory tracked/cart priority)
+        sources = item.get("sources") or []
+        is_tracked_or_cart = ("checklist_builder" in sources) or ("set_cart" in sources)
+        if explicit_min_year is not None and yr > 0:
+            if not (scope_clean == "modern_directory" and is_tracked_or_cart) and yr < explicit_min_year:
+                skipped_by_filters += 1
+                continue
+        if explicit_max_year is not None and yr > 0 and yr > explicit_max_year:
+            skipped_by_filters += 1
+            continue
+
+        # Structured attribute filters
+        if mfg_filter_low and mfg.lower() not in mfg_filter_low:
+            skipped_by_filters += 1
+            continue
+        if sport_filter_low and sp.lower() not in sport_filter_low:
+            skipped_by_filters += 1
+            continue
+        if rtype_filter_low and rtype.lower() not in rtype_filter_low:
+            skipped_by_filters += 1
+            continue
+
+        filtered_items.append(item)
 
     def _sort_key(x: dict[str, Any]) -> tuple[int, int, str, str]:
         sources = x.get("sources") or []
@@ -349,8 +645,73 @@ def collect_all_sets_for_release_date_sync(
             prio = 2
         return (prio, -int(x.get("year") or 0), str(x.get("set_name") or "").lower(), str(x.get("sid") or ""))
 
-    items.sort(key=_sort_key)
-    return items
+    filtered_items.sort(key=_sort_key)
+
+    if isinstance(stats_out, dict):
+        stats_out.update(
+            {
+                "skipped_on_demand": skipped_on_demand,
+                "skipped_pre_modern": skipped_pre_modern,
+                "skipped_sport_era": skipped_sport_era,
+                "skipped_by_filters": skipped_by_filters,
+                "era_mode": resolved_era,
+                "active_filters": {
+                    "manufacturers": mfg_filter,
+                    "sports": sport_filter,
+                    "release_types": rtype_filter,
+                    "min_year": eff_min_year,
+                    "max_year": explicit_max_year,
+                    "include_on_demand": bool(include_on_demand),
+                    "era_mode": resolved_era,
+                },
+            }
+        )
+
+    return filtered_items
+
+
+def get_release_date_sync_filter_options(
+    tracking_path: Optional[Path] = None,
+    directory_path: Optional[Path] = None,
+    cart_path: Optional[Path] = None,
+) -> dict[str, Any]:
+    """
+    Returns available filter options (sports, manufacturers, release_types,
+    SPORT_ERA_MIN_YEAR, era_modes) discovered across Tracked Sets, Set Cart,
+    and TCDB_Set_Directory.csv.
+    """
+    all_items = collect_all_sets_for_release_date_sync(
+        tracking_path=tracking_path,
+        directory_path=directory_path,
+        cart_path=cart_path,
+        scope="all",
+        include_on_demand=True,
+        era_mode="all",
+    )
+    sports_set = set(SPORT_ERA_MIN_YEAR.keys())
+    mfgs_set = {"Topps", "Bowman", "Panini", "Upper Deck", "Donruss", "Fleer", "Leaf"}
+    rtypes_set = set(CANONICAL_RELEASE_TYPES)
+
+    for it in all_items:
+        sp = str(it.get("sport") or "").strip()
+        mf = str(it.get("manufacturer") or "").strip()
+        rt = str(it.get("release_type") or "").strip()
+        if sp:
+            sports_set.add(sp)
+        if mf:
+            mfgs_set.add(mf)
+        if rt:
+            rtypes_set.add(rt)
+
+    return {
+        "sports": sorted(sports_set),
+        "manufacturers": sorted(mfgs_set),
+        "release_types": [r for r in CANONICAL_RELEASE_TYPES if r in rtypes_set] + sorted(rtypes_set - set(CANONICAL_RELEASE_TYPES)),
+        "sport_era_min_year": dict(SPORT_ERA_MIN_YEAR),
+        "modern_era_cutoff_year": MODERN_ERA_CUTOFF_YEAR,
+        "era_modes": list(VALID_ERA_MODES),
+        "on_demand_default_excluded": True,
+    }
 
 
 def _unwrap_fetch_response(raw_resp: Any) -> tuple[int, str]:
@@ -632,7 +993,13 @@ def sync_set_release_dates(
     *,
     force_refresh: bool = False,
     scope: str = "all",
-    min_year: int = DEFAULT_MIN_YEAR,
+    min_year: Optional[int] = None,
+    max_year: Optional[int] = None,
+    manufacturers: Optional[list[str]] = None,
+    sports: Optional[list[str]] = None,
+    release_types: Optional[list[str]] = None,
+    include_on_demand: bool = False,
+    era_mode: str = "modern",
     should_stop: Optional[Callable[[], bool]] = None,
     on_progress: Optional[Callable[[dict[str, Any]], None]] = None,
     fetcher: Optional[Callable[[str], Any]] = None,
@@ -659,7 +1026,11 @@ def sync_set_release_dates(
       - `"all"`: Full deduplicated union across Tracked Sets, Set Cart, and all Directory sets.
     """
     scope_clean = normalize_sync_scope(scope, default="all")
-    min_year_clean = normalize_min_year(min_year)
+    era_clean = normalize_era_mode(era_mode, default="modern")
+    min_year_clean = normalize_min_year(min_year, default=MODERN_ERA_CUTOFF_YEAR) if min_year is not None else (
+        MODERN_ERA_CUTOFF_YEAR if era_clean == "modern" else None
+    )
+    max_year_clean = normalize_min_year(max_year, default=2100) if max_year is not None else None
     logs: list[str] = []
 
     def _log(msg: str) -> None:
@@ -668,13 +1039,21 @@ def sync_set_release_dates(
         if len(logs) > _MAX_LOG_LINES:
             del logs[: len(logs) - _MAX_LOG_LINES]
 
+    filter_stats: dict[str, Any] = {}
     sets = collect_all_sets_for_release_date_sync(
         tracking_path=tracking_path,
         directory_path=directory_path,
         cart_path=cart_path,
         store_path=store_path,
         scope=scope_clean,
-        min_year=min_year_clean,
+        min_year=min_year,
+        max_year=max_year_clean,
+        manufacturers=manufacturers,
+        sports=sports,
+        release_types=release_types,
+        include_on_demand=bool(include_on_demand),
+        era_mode=era_clean,
+        stats_out=filter_stats,
     )
     store = load_release_dates_store(store_path=store_path)
 
@@ -683,6 +1062,14 @@ def sync_set_release_dates(
         "force_refresh": bool(force_refresh),
         "scope": scope_clean,
         "min_year": min_year_clean,
+        "max_year": max_year_clean,
+        "era_mode": filter_stats.get("era_mode", era_clean),
+        "include_on_demand": bool(include_on_demand),
+        "skipped_on_demand": int(filter_stats.get("skipped_on_demand", 0)),
+        "skipped_pre_modern": int(filter_stats.get("skipped_pre_modern", 0)),
+        "skipped_sport_era": int(filter_stats.get("skipped_sport_era", 0)),
+        "skipped_by_filters": int(filter_stats.get("skipped_by_filters", 0)),
+        "active_filters": dict(filter_stats.get("active_filters") or {}),
         "total": len(sets),
         "processed": 0,
         "updated": 0,
@@ -877,6 +1264,14 @@ class ReleaseDateSyncManager:
             "force_refresh": False,
             "scope": "tracked",
             "min_year": DEFAULT_MIN_YEAR,
+            "max_year": None,
+            "era_mode": "modern",
+            "include_on_demand": False,
+            "skipped_on_demand": 0,
+            "skipped_pre_modern": 0,
+            "skipped_sport_era": 0,
+            "skipped_by_filters": 0,
+            "active_filters": {},
             "total": 0,
             "processed": 0,
             "updated": 0,
@@ -905,13 +1300,26 @@ class ReleaseDateSyncManager:
         *,
         force_refresh: bool = False,
         scope: str = "tracked",
-        min_year: int = DEFAULT_MIN_YEAR,
+        min_year: Optional[int] = None,
+        max_year: Optional[int] = None,
+        manufacturers: Optional[list[str]] = None,
+        sports: Optional[list[str]] = None,
+        release_types: Optional[list[str]] = None,
+        include_on_demand: bool = False,
+        era_mode: str = "modern",
         fetcher: Optional[Callable[[str], Any]] = None,
         on_progress: Optional[Callable[[dict[str, Any]], None]] = None,
         on_complete: Optional[Callable[[dict[str, Any]], None]] = None,
     ) -> dict[str, Any]:
         scope_clean = normalize_sync_scope(scope, default="tracked")
-        min_year_clean = normalize_min_year(min_year)
+        era_clean = normalize_era_mode(era_mode, default="modern")
+        min_year_clean = normalize_min_year(min_year, default=MODERN_ERA_CUTOFF_YEAR) if min_year is not None else (
+            MODERN_ERA_CUTOFF_YEAR if era_clean == "modern" else None
+        )
+        max_year_clean = normalize_min_year(max_year, default=2100) if max_year is not None else None
+        mfg_filter = _normalize_filter_list(manufacturers)
+        sport_filter = _normalize_filter_list(sports)
+        rtype_filter = _normalize_filter_list(release_types)
         with self._lock:
             if self.is_running():
                 snap = self.get_status()
@@ -924,6 +1332,22 @@ class ReleaseDateSyncManager:
                 "force_refresh": bool(force_refresh),
                 "scope": scope_clean,
                 "min_year": min_year_clean,
+                "max_year": max_year_clean,
+                "era_mode": era_clean,
+                "include_on_demand": bool(include_on_demand),
+                "skipped_on_demand": 0,
+                "skipped_pre_modern": 0,
+                "skipped_sport_era": 0,
+                "skipped_by_filters": 0,
+                "active_filters": {
+                    "manufacturers": mfg_filter,
+                    "sports": sport_filter,
+                    "release_types": rtype_filter,
+                    "min_year": min_year_clean,
+                    "max_year": max_year_clean,
+                    "include_on_demand": bool(include_on_demand),
+                    "era_mode": era_clean,
+                },
                 "total": 0,
                 "processed": 0,
                 "updated": 0,
@@ -933,7 +1357,7 @@ class ReleaseDateSyncManager:
                 "current_set": "",
                 "started_at": _now_iso(),
                 "finished_at": "",
-                "logs": [f"[{datetime.now().strftime('%H:%M:%S')}] Queued Release Date Sync ({scope_clean})..."],
+                "logs": [f"[{datetime.now().strftime('%H:%M:%S')}] Queued Release Date Sync ({scope_clean}, {era_clean})..."],
             }
 
             def _on_progress(st: dict[str, Any]) -> None:
@@ -953,7 +1377,13 @@ class ReleaseDateSyncManager:
                     final = sync_set_release_dates(
                         force_refresh=bool(force_refresh),
                         scope=scope_clean,
-                        min_year=min_year_clean,
+                        min_year=min_year,
+                        max_year=max_year_clean,
+                        manufacturers=mfg_filter or None,
+                        sports=sport_filter or None,
+                        release_types=rtype_filter or None,
+                        include_on_demand=bool(include_on_demand),
+                        era_mode=era_clean,
                         should_stop=self._stop_event.is_set,
                         on_progress=_on_progress,
                         fetcher=fetcher,
@@ -999,7 +1429,13 @@ _SYNC_MANAGER = ReleaseDateSyncManager()
 def start_release_date_sync_job(
     force_refresh: bool = False,
     scope: str = "tracked",
-    min_year: int = DEFAULT_MIN_YEAR,
+    min_year: Optional[int] = None,
+    max_year: Optional[int] = None,
+    manufacturers: Optional[list[str]] = None,
+    sports: Optional[list[str]] = None,
+    release_types: Optional[list[str]] = None,
+    include_on_demand: bool = False,
+    era_mode: str = "modern",
     fetcher: Optional[Callable[[str], Any]] = None,
     on_progress: Optional[Callable[[dict[str, Any]], None]] = None,
     on_complete: Optional[Callable[[dict[str, Any]], None]] = None,
@@ -1008,6 +1444,12 @@ def start_release_date_sync_job(
         force_refresh=force_refresh,
         scope=scope,
         min_year=min_year,
+        max_year=max_year,
+        manufacturers=manufacturers,
+        sports=sports,
+        release_types=release_types,
+        include_on_demand=include_on_demand,
+        era_mode=era_mode,
         fetcher=fetcher,
         on_progress=on_progress,
         on_complete=on_complete,

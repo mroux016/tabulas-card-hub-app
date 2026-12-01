@@ -32,6 +32,18 @@ except Exception:
     _PackagingVersion = None
     _PackagingInvalidVersion = ValueError
 
+from Core.app_version import (
+    APP_RELEASE_DATE,
+    APP_RELEASE_TITLE,
+    APP_VERSION,
+    compare_versions,
+    format_sections_to_markdown,
+    get_current_version_info,
+    get_local_releases,
+    is_newer_version as _app_is_newer_version,
+    normalize_version,
+    parse_version_tuple as _app_parse_version_tuple,
+)
 from Core.config import (
     UPDATER_CONFIG_FILE,
     atomic_write_bytes,
@@ -40,8 +52,8 @@ from Core.config import (
 )
 from Core.maintenance_scheduler import is_worker_pool_busy
 
-__version__ = "0.25.0-beta.1"
-__last_updated__ = "2026-11-21 18:45:00"
+__version__ = APP_VERSION
+__last_updated__ = APP_RELEASE_DATE
 
 _DEFAULT_HUB_DIR = r"C:\Tabulas Card Hub" if os.path.exists(r"C:\Tabulas Card Hub") else os.getcwd()
 BASE_DIR = Path(os.environ.get("CARDS_BASE_DIR", _DEFAULT_HUB_DIR))
@@ -102,25 +114,14 @@ TRACKED_APP_FILES = [
 # ==============================================================================
 def parse_version_tuple(ver_str: str) -> tuple:
     """
-    Converts a version string like 'v0.22.0-beta.9' or '0.21.0-beta.3' into a
-    comparable tuple: (0, 22, 0, 'beta', 9).
+    Converts a version string like 'v0.25.0-beta.9' into a comparable tuple
+    via Core.app_version.parse_version_tuple.
     """
-    s = str(ver_str or "").strip().lstrip("vV")
-    if not s:
-        return (0, 0, 0, "", 0)
-    m = re.match(r"^(\d+)\.(\d+)\.(\d+)(?:-([a-zA-Z]+)\.?(\d+)?)?", s)
-    if not m:
-        return (0, 0, 0, s, 0)
-    major = int(m.group(1))
-    minor = int(m.group(2))
-    patch = int(m.group(3))
-    tag = (m.group(4) or "zzz").lower()  # release > beta > alpha
-    tag_num = int(m.group(5) or 0)
-    return (major, minor, patch, tag, tag_num)
+    return _app_parse_version_tuple(ver_str)
 
 
 def is_newer_version(candidate_ver: str, current_ver: str) -> bool:
-    return parse_version_tuple(candidate_ver) > parse_version_tuple(current_ver)
+    return _app_is_newer_version(candidate_ver, current_ver)
 
 
 def compute_sha256(file_path: Path) -> str:
@@ -1228,33 +1229,9 @@ PROTECTED_UPDATE_ROOTS = {
     ".agents",
     ".env",
 }
-_PRE_STAGE_RANKS = {
-    "dev": 0,
-    "alpha": 1,
-    "a": 1,
-    "beta": 2,
-    "b": 2,
-    "rc": 3,
-    "c": 3,
-    "": 4,
-}
-
-
 def _fallback_parse_semver(ver_str: str) -> tuple:
     """Safe semver/beta tuple parser used when `packaging` is unavailable or fails."""
-    s = str(ver_str or "").strip().lstrip("vV")
-    if not s:
-        return (0, 0, 0, 0, 0)
-    m = re.match(r"^(\d+)(?:\.(\d+))?(?:\.(\d+))?(?:[-_.]?([a-zA-Z]+)[._-]?(\d+)?)?", s)
-    if not m:
-        return (0, 0, 0, 0, 0)
-    major = int(m.group(1) or 0)
-    minor = int(m.group(2) or 0)
-    patch = int(m.group(3) or 0)
-    stage = (m.group(4) or "").lower()
-    stage_rank = _PRE_STAGE_RANKS.get(stage, 1 if stage else 4)
-    pre_num = int(m.group(5) or 0)
-    return (major, minor, patch, stage_rank, pre_num)
+    return _app_parse_version_tuple(ver_str)
 
 
 def _parse_release_version(ver_str: str):
@@ -1560,27 +1537,64 @@ def extract_changelog_for_version(version_or_tag: str, changelog_path: Optional[
 def get_unified_changelog_history(
     changelog_path: Optional[Path] = None,
     registry_path: Optional[Path] = None,
+    manifest_path: Optional[Path] = None,
 ) -> list[dict]:
     """
-    Merges release history from `CHANGELOG.md`, `Updates/version_registry.json`, and
-    `Updates/*.txt` packages into a deduplicated newest-first list for the Updates UI.
+    Merges release history from `CHANGELOG.json` (primary), `CHANGELOG.md`,
+    `Updates/version_registry.json`, and `Updates/*.txt` packages into a deduplicated
+    newest-first list for the Updates UI.
     """
     merged: dict[str, dict] = {}
 
     def _norm_ver(v: Any) -> str:
-        return str(v or "").strip().lstrip("vV")
+        return normalize_version(v)
 
-    # 1. Start with CHANGELOG.md (richest user-facing formatting)
-    for entry in parse_changelog_markdown(changelog_path=changelog_path):
-        ver = _norm_ver(entry.get("version"))
-        if not ver:
-            continue
-        merged[ver] = {
-            **entry,
-            "is_applied": False,
-            "is_rolled_back": False,
-            "files_modified": [],
-        }
+    # 1. Start with CHANGELOG.json as primary source (unless an explicit changelog_path override is passed)
+    if changelog_path is None or manifest_path is not None:
+        for rel in get_local_releases(manifest_path=manifest_path):
+            ver = _norm_ver(rel.get("version"))
+            if not ver:
+                continue
+            sec_dict = rel.get("sections") or {}
+            sec_list = [{"heading": k, "items": list(v)} for k, v in sec_dict.items() if v]
+            flat_lines: list[str] = []
+            for sec in sec_list:
+                h = sec["heading"]
+                for item in sec["items"]:
+                    if h and h.lower() not in ("highlights", "release notes"):
+                        flat_lines.append(f"[{h}] {item}")
+                    else:
+                        flat_lines.append(item)
+            date_str = str(rel.get("date") or "")
+            merged[ver] = {
+                "version": ver,
+                "tag_name": f"v{ver}",
+                "date": date_str,
+                "timestamp": f"{date_str} 00:00:00" if date_str else "",
+                "title": str(rel.get("title") or f"Release v{ver}"),
+                "summary": str(rel.get("summary") or ""),
+                "source": "changelog_json",
+                "package_file": "CHANGELOG.json",
+                "changelog_md": str(rel.get("notes") or ""),
+                "changelog": flat_lines,
+                "sections": sec_list,
+                "is_applied": False,
+                "is_rolled_back": False,
+                "files_modified": [],
+            }
+
+    # 2. Enrich / fallback from CHANGELOG.md
+    if changelog_path is not None or not merged:
+        for entry in parse_changelog_markdown(changelog_path=changelog_path):
+            ver = _norm_ver(entry.get("version"))
+            if not ver or ver in merged:
+                continue
+            merged[ver] = {
+                **entry,
+                "is_applied": False,
+                "is_rolled_back": False,
+                "files_modified": [],
+            }
 
     # 2. Enrich / add from Updates/*.txt packages
     try:
@@ -1783,6 +1797,262 @@ def check_github_release(
         "checksum_asset_api_url": str((checksum_asset or {}).get("url") or ""),
         "is_prerelease": bool(selected.get("prerelease", False)),
         "channel": channel,
+    }
+
+
+def _sections_list_to_dict(sec_list: list[dict]) -> dict[str, list[str]]:
+    out: dict[str, list[str]] = {}
+    for sec in sec_list or []:
+        if not isinstance(sec, dict):
+            continue
+        heading = str(sec.get("heading") or "").strip() or "Release Notes"
+        items = [str(it).strip() for it in (sec.get("items") or []) if str(it).strip()]
+        if items:
+            out.setdefault(heading, []).extend(items)
+    return out
+
+
+def _normalize_github_release_item(raw: dict) -> Optional[dict[str, Any]]:
+    if not isinstance(raw, dict):
+        return None
+    if raw.get("draft"):
+        return None
+    tag_name = str(raw.get("tag_name") or raw.get("version") or "").strip()
+    ver = normalize_version(tag_name)
+    if not ver:
+        return None
+    if not tag_name.startswith(("v", "V")):
+        tag_name = f"v{ver}"
+
+    release_title = str(raw.get("name") or raw.get("title") or raw.get("release_name") or tag_name).strip()
+    published_at = str(raw.get("published_at") or raw.get("date") or "").strip()
+    date_str = published_at[:10] if published_at else ""
+
+    raw_body = str(raw.get("body") or raw.get("notes") or raw.get("changelog_md") or "").strip()
+    formatted = format_release_changelog(raw_body, fallback_title=release_title)
+    sections_dict = raw.get("sections") if isinstance(raw.get("sections"), dict) else _sections_list_to_dict(formatted["sections"])
+    notes_md = formatted["markdown"] or (format_sections_to_markdown(sections_dict) if sections_dict else f"- {release_title}")
+    summary = str(raw.get("summary") or "").strip() or release_title
+
+    assets = raw.get("assets") or []
+    zip_asset_api_url = str(raw.get("zip_asset_api_url") or "")
+    zip_asset_name = str(raw.get("zip_asset_name") or "")
+    checksum_asset_api_url = str(raw.get("checksum_asset_api_url") or "")
+    if isinstance(assets, list) and not zip_asset_api_url:
+        zip_asset: Optional[dict] = None
+        checksum_asset: Optional[dict] = None
+        for asset in assets:
+            if not isinstance(asset, dict):
+                continue
+            name = str(asset.get("name") or "")
+            low = name.lower()
+            if low == "sha256sums.txt":
+                checksum_asset = asset
+            elif low.endswith(".zip"):
+                if zip_asset is None or low.startswith("tabulas-hub-"):
+                    zip_asset = asset
+        zip_asset_api_url = str((zip_asset or {}).get("url") or "")
+        zip_asset_name = str((zip_asset or {}).get("name") or "")
+        checksum_asset_api_url = str((checksum_asset or {}).get("url") or "")
+
+    return {
+        "version": ver,
+        "tag_name": tag_name,
+        "date": date_str,
+        "published_at": published_at,
+        "title": release_title,
+        "summary": summary,
+        "notes": notes_md,
+        "sections": sections_dict,
+        "source": "github",
+        "html_url": str(raw.get("html_url") or ""),
+        "prerelease": bool(raw.get("prerelease", raw.get("is_prerelease", "-" in ver))),
+        "zip_asset_api_url": zip_asset_api_url,
+        "zip_asset_name": zip_asset_name,
+        "checksum_asset_api_url": checksum_asset_api_url,
+    }
+
+
+def fetch_github_releases_list(
+    cfg: dict,
+    limit: int = 20,
+    *,
+    session: Any = None,
+    timeout: float = 15.0,
+) -> list[dict[str, Any]]:
+    """
+    Fetches published GitHub Releases for the configured repo and filters by channel
+    (`stable` excludes prereleases; `beta` includes all non-draft releases).
+    """
+    owner = str((cfg or {}).get("github_owner") or "").strip()
+    repo = str((cfg or {}).get("github_repo") or "").strip()
+    if not owner or not repo:
+        raise ValueError("GitHub owner and repository must be configured (e.g. 'owner/repo').")
+
+    channel = str((cfg or {}).get("channel") or "beta").strip().lower()
+    if channel not in ("stable", "beta"):
+        channel = "beta"
+
+    per_page = max(1, min(int(limit or 20), 100))
+    http = session or requests
+    headers = _build_github_headers(cfg, "application/vnd.github+json")
+    url = f"https://api.github.com/repos/{owner}/{repo}/releases?per_page={per_page}"
+    resp = http.get(url, headers=headers, timeout=timeout)
+    if resp.status_code >= 400:
+        raise RuntimeError(f"GitHub API error {resp.status_code}: {resp.text[:250]}")
+
+    payload = resp.json()
+    if not isinstance(payload, list):
+        raise RuntimeError("Unexpected GitHub Releases API response.")
+
+    out: list[dict[str, Any]] = []
+    for raw in payload:
+        norm = _normalize_github_release_item(raw)
+        if not norm:
+            continue
+        if channel == "stable" and norm.get("prerelease"):
+            continue
+        out.append(norm)
+
+    out.sort(key=lambda r: _app_parse_version_tuple(r.get("version", "")), reverse=True)
+    return out
+
+
+def build_unified_updater_timeline(
+    cfg: Optional[dict] = None,
+    current_version: Optional[str] = None,
+    github_releases: Optional[list[dict]] = None,
+    include_remote: bool = False,
+    *,
+    manifest_path: Optional[Path] = None,
+    session: Any = None,
+    limit: int = 20,
+) -> dict[str, Any]:
+    """
+    Builds a unified Check Updates timeline merging local CHANGELOG.json releases
+    with GitHub Releases (deduplicated by normalized version).
+    """
+    current_info = get_current_version_info(manifest_path=manifest_path)
+    cur_ver = normalize_version(current_version) or current_info["version"] or APP_VERSION
+    cur_date = current_info["date"] if cur_ver == current_info["version"] else ""
+    cur_title = current_info["title"] if cur_ver == current_info["version"] else f"Release v{cur_ver}"
+
+    local_list = get_local_releases(manifest_path=manifest_path)
+    channel = str((cfg or {}).get("channel") or "beta").strip().lower()
+    if channel not in ("stable", "beta"):
+        channel = "beta"
+
+    remote_list: list[dict[str, Any]] = []
+    github_error: Optional[str] = None
+
+    if github_releases is not None:
+        for raw in github_releases:
+            norm = _normalize_github_release_item(raw)
+            if not norm:
+                continue
+            if channel == "stable" and norm.get("prerelease"):
+                continue
+            remote_list.append(norm)
+        remote_list.sort(key=lambda r: _app_parse_version_tuple(r.get("version", "")), reverse=True)
+    elif include_remote:
+        eff_cfg = cfg if cfg is not None else load_updater_config()
+        try:
+            remote_list = fetch_github_releases_list(eff_cfg, limit=limit, session=session)
+        except Exception as exc:
+            github_error = str(exc)
+            remote_list = []
+
+    merged: dict[str, dict[str, Any]] = {}
+
+    for loc in local_list:
+        ver = normalize_version(loc.get("version"))
+        if not ver:
+            continue
+        merged[ver] = {
+            "version": ver,
+            "tag_name": f"v{ver}",
+            "date": str(loc.get("date") or ""),
+            "title": str(loc.get("title") or f"Release v{ver}"),
+            "summary": str(loc.get("summary") or ""),
+            "notes": str(loc.get("notes") or ""),
+            "sections": dict(loc.get("sections") or {}),
+            "source": "local",
+            "html_url": "",
+            "prerelease": ("-" in ver),
+            "is_current": (ver == cur_ver),
+            "zip_asset_api_url": "",
+            "zip_asset_name": "",
+            "checksum_asset_api_url": "",
+        }
+
+    for rem in remote_list:
+        ver = normalize_version(rem.get("version"))
+        if not ver:
+            continue
+        existing = merged.get(ver)
+        if existing:
+            # Merge local + GitHub into a single rich entry
+            merged_sections = existing["sections"] or rem.get("sections") or {}
+            merged_notes = existing["notes"] if len(existing.get("notes", "")) >= len(rem.get("notes", "")) else rem.get("notes", "")
+            merged_summary = existing["summary"] or rem.get("summary") or existing["title"]
+            merged[ver] = {
+                "version": ver,
+                "tag_name": rem.get("tag_name") or existing["tag_name"],
+                "date": existing["date"] or rem.get("date") or "",
+                "title": existing["title"] or rem.get("title") or f"Release v{ver}",
+                "summary": merged_summary,
+                "notes": merged_notes,
+                "sections": merged_sections,
+                "source": "github+local",
+                "html_url": str(rem.get("html_url") or ""),
+                "prerelease": bool(rem.get("prerelease", existing["prerelease"])),
+                "is_current": (ver == cur_ver),
+                "zip_asset_api_url": str(rem.get("zip_asset_api_url") or ""),
+                "zip_asset_name": str(rem.get("zip_asset_name") or ""),
+                "checksum_asset_api_url": str(rem.get("checksum_asset_api_url") or ""),
+            }
+        else:
+            merged[ver] = {
+                "version": ver,
+                "tag_name": rem.get("tag_name") or f"v{ver}",
+                "date": str(rem.get("date") or ""),
+                "title": str(rem.get("title") or f"Release v{ver}"),
+                "summary": str(rem.get("summary") or ""),
+                "notes": str(rem.get("notes") or ""),
+                "sections": dict(rem.get("sections") or {}),
+                "source": "github",
+                "html_url": str(rem.get("html_url") or ""),
+                "prerelease": bool(rem.get("prerelease", "-" in ver)),
+                "is_current": (ver == cur_ver),
+                "zip_asset_api_url": str(rem.get("zip_asset_api_url") or ""),
+                "zip_asset_name": str(rem.get("zip_asset_name") or ""),
+                "checksum_asset_api_url": str(rem.get("checksum_asset_api_url") or ""),
+            }
+
+    timeline = list(merged.values())
+    timeline.sort(key=lambda r: _app_parse_version_tuple(r.get("version", "")), reverse=True)
+
+    # Determine update availability from remote releases
+    remote_newest = remote_list[0] if remote_list else None
+    update_available = bool(
+        remote_newest and is_newer_release_version(remote_newest["version"], cur_ver)
+    )
+    if update_available and remote_newest:
+        latest_release = merged.get(remote_newest["version"], remote_newest)
+        latest_version = latest_release["version"]
+    else:
+        latest_release = timeline[0] if timeline else None
+        latest_version = latest_release["version"] if latest_release else cur_ver
+
+    return {
+        "current_version": cur_ver,
+        "current_release_date": cur_date,
+        "current_release_title": cur_title,
+        "latest_version": latest_version,
+        "update_available": update_available,
+        "latest_release": latest_release,
+        "releases": timeline,
+        "github_error": github_error,
     }
 
 

@@ -110,11 +110,19 @@ from Core.proxy_manager import (
 )
 from Core.rate_learner import get_rate_learner
 from Core.tcdb_directory import (
+    MODERN_ERA_CUTOFF_YEAR,
+    SPORT_ERA_MIN_YEAR,
     _parse_timestamp_sortable,
     _tracked_row_rank,
+    build_directory_crawl_years,
     canonical_tcdb_sid,
     filter_new_tracked_sets,
+    get_sport_era_min_year,
+    is_on_demand_or_topps_now,
+    is_plausible_sport_year,
+    is_pre_modern_era,
     normalize_directory_set_name,
+    normalize_era_mode,
 )
 
 SCRAPER_ENGINE_VERSION = f"v{__version__}"
@@ -138,17 +146,17 @@ TCDB_SPORT_CODES = {
     "Golf": 9,
 }
 
-# Guardrail: earliest year each sport has card sets on TCDB (prevents wasted crawl requests on non-existent years)
+# Guardrail: earliest plausible year each sport has card sets on TCDB (prevents wasted crawl requests on non-existent years)
 SPORT_FIRST_CARD_YEAR = {
-    "Baseball": 1880,
-    "Football": 1894,
+    "Baseball": 1886,
+    "Football": 1933,
     "Hockey": 1910,
     "Golf": 1926,
     "Basketball": 1948,
-    "Racing": 1954,
+    "Racing": 1950,
     "Wrestling": 1954,
-    "Soccer": 1958,
-    "MMA": 2008,
+    "Soccer": 1950,
+    "MMA": 2006,
 }
 
 ERA_BUCKETS = (
@@ -3509,48 +3517,132 @@ def repair_tcdb_set_directory(fetch_missing_image_pct: bool = False, max_live_fe
     }
 
 
+def get_directory_crawl_plan(
+    sports: Optional[list[str]] = None,
+    start_year: int = 2020,
+    end_year: Optional[int] = None,
+    *,
+    era_mode: str = "modern",
+    vintage_pre_1952: bool = False,
+) -> dict[str, list[int]]:
+    """
+    Computes the exact `(sport -> [years...])` crawl plan enforcing `era_mode`,
+    `MODERN_ERA_CUTOFF_YEAR` (1952), `SPORT_ERA_MIN_YEAR`, and `is_plausible_sport_year`.
+    """
+    mode = normalize_era_mode(era_mode, vintage_pre_1952=vintage_pre_1952, default="modern")
+    resolved_end_yr = int(end_year) if end_year else datetime.now().year
+    if mode == "pre_1952_vintage":
+        resolved_end_yr = min(resolved_end_yr, MODERN_ERA_CUTOFF_YEAR - 1)
+        default_start = int(start_year) if start_year is not None else 1880
+    else:
+        default_start = int(start_year) if start_year is not None else 2020
+    sports_to_crawl = sports or ["Baseball", "Football", "Basketball"]
+
+    plan: dict[str, list[int]] = {}
+    for sp in sports_to_crawl:
+        yrs = build_directory_crawl_years(
+            sp,
+            start_year=default_start,
+            end_year=resolved_end_yr,
+            era_mode=mode,
+            vintage_pre_1952=vintage_pre_1952,
+        )
+        if yrs:
+            plan[sp] = yrs
+    return plan
+
+
+def filter_sets_by_era_guardrail(
+    selected_tcdb_sets: dict[str, str],
+    *,
+    era_mode: str = "modern",
+    vintage_pre_1952: bool = False,
+) -> tuple[dict[str, str], list[dict[str, Any]]]:
+    """
+    Filters `{set_url: folder_name}` by `era_mode` (`'modern'`, `'pre_1952_vintage'`, `'all'`)
+    and sport-era plausibility guardrails (`is_plausible_sport_year`, `get_sport_era_min_year`).
+    Returns `(kept_sets_dict, skipped_records)`.
+    """
+    mode = normalize_era_mode(era_mode, vintage_pre_1952=vintage_pre_1952, default="modern")
+    kept: dict[str, str] = {}
+    skipped: list[dict[str, Any]] = []
+
+    for set_url, folder_name in (selected_tcdb_sets or {}).items():
+        fn_str = str(folder_name or "").strip()
+        sp, yr_str, _ = _infer_sport_year_mfg(fn_str, str(set_url or ""))
+        yr_m = re.search(r"(?:^|[^0-9])((?:18|19|20)\d{2})(?:[^0-9]|$)", fn_str.replace("_", " "))
+        if not yr_m:
+            yr_m = re.search(r"((?:18|19|20)\d{2})", str(yr_str or ""))
+        yr_int = int(yr_m.group(1)) if yr_m else 0
+
+        if yr_int > 0:
+            if not is_plausible_sport_year(yr_int, sp):
+                skipped.append({"url": set_url, "folder_name": fn_str, "sport": sp, "year": yr_int, "reason": "implausible_sport_year"})
+                continue
+            if mode == "modern" and (yr_int < MODERN_ERA_CUTOFF_YEAR or yr_int < get_sport_era_min_year(sp)):
+                skipped.append({"url": set_url, "folder_name": fn_str, "sport": sp, "year": yr_int, "reason": "pre_modern_era"})
+                continue
+            if mode == "pre_1952_vintage" and yr_int >= MODERN_ERA_CUTOFF_YEAR:
+                skipped.append({"url": set_url, "folder_name": fn_str, "sport": sp, "year": yr_int, "reason": "modern_era_in_vintage_mode"})
+                continue
+        elif mode == "pre_1952_vintage":
+            skipped.append({"url": set_url, "folder_name": fn_str, "sport": sp, "year": 0, "reason": "missing_year_in_vintage_mode"})
+            continue
+
+        kept[set_url] = folder_name
+
+    return kept, skipped
+
+
 def crawl_tcdb_master_set_directory(
     sports: Optional[list[str]] = None,
     start_year: int = 2020,
     end_year: Optional[int] = None,
     fetch_set_image_pct: bool = True,
     max_image_pct_fetches: int = 150,
+    era_mode: str = "modern",
+    vintage_pre_1952: bool = False,
 ) -> pd.DataFrame:
     """
     Single-Pass TCDB Master Set Directory Crawler:
     Extracts every set's exact official `<h3 class="site">` Category, accurate Brand/Manufacturer,
     uniform Folder Name, AND exact `Image_Pct` (`0%`..`100%`) directly from each `ViewAll.cfm`
     page in a single HTTP request per `(Sport, Year)`.
+    Enforces `era_mode="modern"` by default (never crawls Pre-1952 or pre-sport-era years),
+    with explicit `era_mode="pre_1952_vintage"` / `vintage_pre_1952=True` opt-in support.
     """
     ensure_directories()
-    resolved_end_yr = int(end_year) if end_year else datetime.now().year
+    mode = normalize_era_mode(era_mode, vintage_pre_1952=vintage_pre_1952, default="modern")
+    resolved_end_yr = int(end_year) if end_year else (
+        MODERN_ERA_CUTOFF_YEAR - 1 if mode == "pre_1952_vintage" else datetime.now().year
+    )
     resolved_start_yr = min(int(start_year), resolved_end_yr)
     sports_to_crawl = sports or ["Baseball", "Football", "Basketball"]
     curr_df = load_tcdb_master_directory()
     existing_by_sid = {str(r["SID"]): r.to_dict() for _, r in curr_df.iterrows() if r.get("SID")}
     local_pct_map = _build_local_image_pct_lookup()
 
-    # Apply Sport Inception-Year Guardrails so we never crawl years before a sport had cards on TCDB
-    valid_ranges_by_sport: dict[str, tuple[int, int]] = {}
-    total_valid_pages = 0
-    skipped_guardrail_pages = 0
-    for sp in sports_to_crawl:
-        min_valid_yr = int(SPORT_FIRST_CARD_YEAR.get(sp, 1880))
-        eff_start = max(resolved_start_yr, min_valid_yr)
-        if eff_start > resolved_start_yr:
-            skipped_guardrail_pages += min(resolved_end_yr + 1, eff_start) - resolved_start_yr
-        if eff_start <= resolved_end_yr:
-            valid_ranges_by_sport[sp] = (eff_start, resolved_end_yr)
-            total_valid_pages += resolved_end_yr - eff_start + 1
+    # Apply Era & Sport Inception-Year Guardrails so we never crawl pre-1952 in modern mode
+    # or impossible sport-years (e.g., Racing/F1 before 1950)
+    years_by_sport = get_directory_crawl_plan(
+        sports=sports_to_crawl,
+        start_year=resolved_start_yr,
+        end_year=resolved_end_yr,
+        era_mode=mode,
+        vintage_pre_1952=vintage_pre_1952,
+    )
+    total_valid_pages = sum(len(yrs) for yrs in years_by_sport.values())
+    requested_pages_per_sport = max(0, resolved_end_yr - resolved_start_yr + 1)
+    skipped_guardrail_pages = max(0, (len(sports_to_crawl) * requested_pages_per_sport) - total_valid_pages)
 
     if skipped_guardrail_pages > 0:
         log_msg(
-            f"🛡️ Sport Inception-Year Guardrail active: skipped {skipped_guardrail_pages:,} impossible pre-inception "
-            f"(Sport, Year) page(s) — crawling {total_valid_pages:,} valid page(s)."
+            f"🛡️ Era & Sport-Year Guardrail ({mode}) active: skipped {skipped_guardrail_pages:,} "
+            f"excluded/impossible (Sport, Year) page(s) — crawling {total_valid_pages:,} valid page(s)."
         )
 
     if total_valid_pages <= 0:
-        log_msg("⚠️ No valid (Sport, Year) pages fall within TCDB sport inception guardrails.")
+        log_msg(f"⚠️ No valid (Sport, Year) pages fall within TCDB {mode} era & sport guardrails.")
         return curr_df
 
     sess = connect_session(target_domain=BASE_URL, require_image_probe=False)
@@ -3559,11 +3651,11 @@ def crawl_tcdb_master_set_directory(
 
     try:
         for sp in sports_to_crawl:
-            if sp not in valid_ranges_by_sport:
+            yrs_sp = years_by_sport.get(sp) or []
+            if not yrs_sp:
                 continue
-            eff_start_sp, eff_end_sp = valid_ranges_by_sport[sp]
             sp_code = TCDB_SPORT_CODES.get(sp, 1)
-            for yr in range(eff_end_sp, eff_start_sp - 1, -1):
+            for yr in yrs_sp:
                 step_i += 1
                 url = f"{BASE_URL}/ViewAll.cfm/sp/{quote(sp)}/year/{yr}?sp={sp_code}"
                 log_msg(f"[{step_i}/{total_steps}] Crawling TCDB {yr} {sp} directory -> {url}")
@@ -7143,6 +7235,8 @@ def run_tcdb_checklist_pipeline(
     clean_slate_reset: bool = False,
     incremental: bool = True,
     force_refresh: bool = False,
+    era_mode: str = "modern",
+    vintage_pre_1952: bool = False,
 ) -> pd.DataFrame:
     """
     Builds 11-column Set Checklists (`Set`, `Subset`, `Card Number`, `Player`, `Team`,
@@ -7155,6 +7249,17 @@ def run_tcdb_checklist_pipeline(
 
     if not selected_tcdb_sets:
         log_msg("[!] No tracked TCDB sets found to build checklists.")
+        return pd.DataFrame(columns=CHECKLIST_COLUMNS)
+
+    selected_tcdb_sets, skipped_era = filter_sets_by_era_guardrail(
+        selected_tcdb_sets,
+        era_mode=era_mode,
+        vintage_pre_1952=vintage_pre_1952,
+    )
+    if skipped_era:
+        log_msg(f"🛡️ Era Guardrail ({normalize_era_mode(era_mode, vintage_pre_1952=vintage_pre_1952)}) skipped {len(skipped_era)} out-of-era set(s).")
+    if not selected_tcdb_sets:
+        log_msg("[!] No tracked TCDB sets remain after era guardrail filtering.")
         return pd.DataFrame(columns=CHECKLIST_COLUMNS)
 
     if clean_slate_reset:
