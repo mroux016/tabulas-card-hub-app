@@ -172,7 +172,6 @@ JOB_TYPE_ICON_MAP = {
     "batch_generate_listings": "✍️",
     "system_startup": "🛠️",
     "system_maintenance": "🛠️",
-    "system_update": "🚀",
 }
 
 # ONLY TCDB web scrapers serialize against each other (respecting TCDB's ~25 req/min Cloudflare rate limit).
@@ -448,23 +447,94 @@ def _read_lane_pause_flag(lane: str) -> Optional[dict]:
     return {"reason": "Paused by user — click Resume to continue", "lane": str(lane)}
 
 
+def compute_active_elapsed_seconds(
+    status: str,
+    start_epoch: Optional[float],
+    *,
+    now_epoch: Optional[float] = None,
+    paused_at_epoch: Optional[float] = None,
+    total_paused_seconds: float = 0.0,
+    fallback_elapsed: float = 0.0,
+) -> float:
+    """Compute active (non-paused) elapsed seconds; completely frozen while PAUSED."""
+    st_u = str(status or "").upper()
+    if st_u == "IDLE":
+        return 0.0
+    now_val = float(now_epoch if now_epoch is not None else time.time())
+    s_ep = float(start_epoch or 0.0)
+    tot_paused = max(0.0, float(total_paused_seconds or 0.0))
+    p_ep = float(paused_at_epoch or 0.0) if paused_at_epoch is not None else 0.0
+    if s_ep <= 0.0:
+        return round(max(0.0, float(fallback_elapsed or 0.0)), 1)
+    if st_u == "PAUSED":
+        if p_ep > 0.0:
+            return round(max(0.0, (p_ep - s_ep) - tot_paused), 1)
+        if float(fallback_elapsed or 0.0) > 0.0:
+            return round(max(0.0, float(fallback_elapsed)), 1)
+        return round(max(0.0, (now_val - s_ep) - tot_paused), 1)
+    if st_u == "RUNNING":
+        return round(max(0.0, (now_val - s_ep) - tot_paused), 1)
+    # Terminal states (COMPLETED, STOPPED, FAILED, INTERRUPTED)
+    if p_ep > 0.0:
+        return round(max(0.0, (p_ep - s_ep) - tot_paused), 1)
+    if float(fallback_elapsed or 0.0) > 0.0:
+        return round(max(0.0, float(fallback_elapsed)), 1)
+    return round(max(0.0, (now_val - s_ep) - tot_paused), 1)
+
+
 def pause_active_job(lane: Optional[str] = None, reason: str = "", cloudflare_pause: bool = False) -> bool:
     ensure_directories()
     target_lane = str(lane or "slot_1").strip()
     pause_msg = str(reason or "Paused by user — click Resume to continue").strip()
     pause_file = get_lane_pause_file(target_lane)
     prev_flag = _read_lane_pause_flag(target_lane)
+    now_ep = time.time()
+    state = get_active_job_state(lane=target_lane)
+    existing_paused_ep = state.get("paused_at_epoch")
+    if existing_paused_ep is not None and float(existing_paused_ep or 0.0) > 0.0:
+        paused_at_ep = float(existing_paused_ep)
+    elif isinstance(prev_flag, dict) and prev_flag.get("paused_at_epoch"):
+        paused_at_ep = float(prev_flag["paused_at_epoch"])
+    else:
+        paused_at_ep = now_ep
     atomic_write_text(
         pause_file,
-        json.dumps({"paused_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"), "reason": pause_msg, "lane": target_lane}),
+        json.dumps({
+            "paused_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "paused_at_epoch": paused_at_ep,
+            "reason": pause_msg,
+            "lane": target_lane,
+        }),
         encoding="utf-8",
     )
-    state = get_active_job_state(lane=target_lane)
     if state.get("status") in ("RUNNING", "PAUSED"):
+        tot_paused = max(0.0, float(state.get("total_paused_seconds") or 0.0))
+        active_el = compute_active_elapsed_seconds(
+            "PAUSED",
+            state.get("start_epoch"),
+            now_epoch=now_ep,
+            paused_at_epoch=paused_at_ep,
+            total_paused_seconds=tot_paused,
+            fallback_elapsed=float(state.get("active_elapsed_seconds") or state.get("elapsed_seconds") or 0.0),
+        )
         state["status"] = "PAUSED"
         state["pause_reason"] = pause_msg
         state["current_item"] = pause_msg[:180]
-        state["updated_epoch"] = time.time()
+        state["paused_at_epoch"] = paused_at_ep
+        state["total_paused_seconds"] = round(tot_paused, 3)
+        state["active_elapsed_seconds"] = active_el
+        state["elapsed_seconds"] = active_el
+        if state.get("sub_start_epoch"):
+            sub_tot_paused = max(0.0, float(state.get("sub_total_paused_seconds") or 0.0))
+            state["sub_elapsed_seconds"] = compute_active_elapsed_seconds(
+                "PAUSED",
+                state.get("sub_start_epoch"),
+                now_epoch=now_ep,
+                paused_at_epoch=paused_at_ep,
+                total_paused_seconds=sub_tot_paused,
+                fallback_elapsed=float(state.get("sub_elapsed_seconds") or 0.0),
+            )
+        state["updated_epoch"] = now_ep
         state["updated_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         try:
             meta = get_live_scraper_monitor_meta()
@@ -504,7 +574,9 @@ def resume_active_job(lane: Optional[str] = None) -> bool:
     ensure_directories()
     target_lane = str(lane or "slot_1").strip()
     pause_file = get_lane_pause_file(target_lane)
+    prev_flag = _read_lane_pause_flag(target_lane)
     was_paused = pause_file.exists()
+    now_ep = time.time()
     try:
         pause_file.unlink(missing_ok=True)
     except Exception:
@@ -518,14 +590,50 @@ def resume_active_job(lane: Optional[str] = None) -> bool:
         was_paused = True
         pid = int(state.get("pid", 0) or 0)
         if pid == 0 or _is_pid_running(pid):
+            prev_paused_ep = state.get("paused_at_epoch")
+            if prev_paused_ep is None and isinstance(prev_flag, dict):
+                prev_paused_ep = prev_flag.get("paused_at_epoch")
+            prev_tot_paused = max(0.0, float(state.get("total_paused_seconds") or 0.0))
+            if prev_paused_ep is not None and float(prev_paused_ep or 0.0) > 0.0:
+                pause_delta = max(0.0, now_ep - float(prev_paused_ep))
+                new_tot_paused = round(prev_tot_paused + pause_delta, 3)
+                if state.get("sub_start_epoch"):
+                    sub_s_ep = float(state["sub_start_epoch"])
+                    sub_delta = max(0.0, now_ep - max(float(prev_paused_ep), sub_s_ep))
+                    state["sub_total_paused_seconds"] = round(
+                        max(0.0, float(state.get("sub_total_paused_seconds") or 0.0)) + sub_delta,
+                        3,
+                    )
+            else:
+                new_tot_paused = round(prev_tot_paused, 3)
+            active_el = compute_active_elapsed_seconds(
+                "RUNNING",
+                state.get("start_epoch"),
+                now_epoch=now_ep,
+                paused_at_epoch=None,
+                total_paused_seconds=new_tot_paused,
+            )
             state["status"] = "RUNNING"
             state["pause_reason"] = ""
+            state["paused_at_epoch"] = None
+            state["total_paused_seconds"] = new_tot_paused
+            state["active_elapsed_seconds"] = active_el
+            state["elapsed_seconds"] = active_el
+            if state.get("sub_start_epoch"):
+                sub_tot_paused = max(0.0, float(state.get("sub_total_paused_seconds") or 0.0))
+                state["sub_elapsed_seconds"] = compute_active_elapsed_seconds(
+                    "RUNNING",
+                    state.get("sub_start_epoch"),
+                    now_epoch=now_ep,
+                    paused_at_epoch=None,
+                    total_paused_seconds=sub_tot_paused,
+                )
             state["cloudflare_captcha_needed"] = False
             state["cloudflare_captcha_ts"] = 0.0
             state["cloudflare_alert_id"] = ""
             state["cloudflare_captcha_reason"] = ""
             state["current_item"] = "Resuming..."
-            state["updated_epoch"] = time.time()
+            state["updated_epoch"] = now_ep
             state["updated_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
             _atomic_write_json_file(get_lane_state_file(target_lane), state)
             _atomic_write_json_file(ACTIVE_JOB_STATE_FILE, state)
@@ -627,6 +735,9 @@ def _default_idle_state(lane: str) -> dict:
         "current_item": "Ready",
         "updated_epoch": 0.0,
         "elapsed_seconds": 0.0,
+        "active_elapsed_seconds": 0.0,
+        "paused_at_epoch": None,
+        "total_paused_seconds": 0.0,
         "eta_seconds": None,
         "updated_at": "",
         "pid": 0,
@@ -757,6 +868,10 @@ def stop_active_job(lane: Optional[str] = None, wait_timeout: float = 4.5) -> bo
                         completed_keys=list(meta.get("completed_keys") or []),
                         batch_name=str(meta.get("batch_name") or state.get("active_set_name") or ""),
                         reason="stopped",
+                        started_epoch=state.get("start_epoch"),
+                        paused_at_epoch=state.get("paused_at_epoch"),
+                        total_paused_seconds=float(state.get("total_paused_seconds") or 0.0),
+                        active_elapsed_seconds=float(state.get("active_elapsed_seconds") or state.get("elapsed_seconds") or 0.0),
                         logs_dir=LOGS_DIR,
                     )
                 except Exception:
@@ -992,7 +1107,9 @@ def start_or_queue_background_job(
         env["PYTHONIOENCODING"] = "utf-8"
         env["PYTHONUTF8"] = "1"
 
-        launch_ep = time.time()
+        resume_s_ep = run_payload.get("_resume_started_epoch")
+        launch_ep = float(resume_s_ep) if resume_s_ep is not None and float(resume_s_ep or 0.0) > 0.0 else time.time()
+        launch_tot_paused = max(0.0, float(run_payload.get("_resume_total_paused_seconds") or 0.0))
         est_total = max(1, int(payload.get("estimated_total", 1)))
         write_job_state(
             "RUNNING",
@@ -1004,6 +1121,7 @@ def start_or_queue_background_job(
             start_epoch=launch_ep,
             pid=0,
             lane=target_slot,
+            total_paused_seconds=launch_tot_paused,
         )
 
         log_fh = open(task_log_file, "a", encoding="utf-8")
@@ -1029,6 +1147,7 @@ def start_or_queue_background_job(
                 start_epoch=launch_ep,
                 pid=proc.pid,
                 lane=target_slot,
+                total_paused_seconds=launch_tot_paused,
             )
         return {
             "pid": proc.pid,
@@ -1445,9 +1564,64 @@ def get_active_job_state(lane: Optional[str] = None) -> dict:
                 state["pause_reason"] = p_reason
                 if not state.get("current_item"):
                     state["current_item"] = p_reason[:180]
-            state["elapsed_seconds"] = round(max(0.0, now_t - s_ep), 1)
-            if state.get("sub_start_epoch"):
-                state["sub_elapsed_seconds"] = round(max(0.0, now_t - float(state["sub_start_epoch"])), 1)
+                if not state.get("paused_at_epoch") and pause_info.get("paused_at_epoch"):
+                    state["paused_at_epoch"] = float(pause_info["paused_at_epoch"])
+            tot_paused = max(0.0, float(state.get("total_paused_seconds") or 0.0))
+            state["total_paused_seconds"] = round(tot_paused, 3)
+            if state.get("status") == "PAUSED":
+                p_ep = state.get("paused_at_epoch")
+                if p_ep is None or float(p_ep or 0.0) <= 0.0:
+                    p_ep = float(state.get("updated_epoch") or now_t)
+                    state["paused_at_epoch"] = p_ep
+                else:
+                    p_ep = float(p_ep)
+                active_el = compute_active_elapsed_seconds(
+                    "PAUSED",
+                    s_ep,
+                    now_epoch=now_t,
+                    paused_at_epoch=p_ep,
+                    total_paused_seconds=tot_paused,
+                    fallback_elapsed=float(state.get("active_elapsed_seconds") or state.get("elapsed_seconds") or 0.0),
+                )
+                state["active_elapsed_seconds"] = active_el
+                state["elapsed_seconds"] = active_el
+                if state.get("sub_start_epoch"):
+                    sub_tot_p = max(0.0, float(state.get("sub_total_paused_seconds") or 0.0))
+                    state["sub_elapsed_seconds"] = compute_active_elapsed_seconds(
+                        "PAUSED",
+                        state["sub_start_epoch"],
+                        now_epoch=now_t,
+                        paused_at_epoch=p_ep,
+                        total_paused_seconds=sub_tot_p,
+                        fallback_elapsed=float(state.get("sub_elapsed_seconds") or 0.0),
+                    )
+            else:
+                state["paused_at_epoch"] = None
+                active_el = compute_active_elapsed_seconds(
+                    "RUNNING",
+                    s_ep,
+                    now_epoch=now_t,
+                    paused_at_epoch=None,
+                    total_paused_seconds=tot_paused,
+                )
+                state["active_elapsed_seconds"] = active_el
+                state["elapsed_seconds"] = active_el
+                if state.get("sub_start_epoch"):
+                    sub_tot_p = max(0.0, float(state.get("sub_total_paused_seconds") or 0.0))
+                    state["sub_elapsed_seconds"] = compute_active_elapsed_seconds(
+                        "RUNNING",
+                        state["sub_start_epoch"],
+                        now_epoch=now_t,
+                        paused_at_epoch=None,
+                        total_paused_seconds=sub_tot_p,
+                    )
+    else:
+        state.setdefault("paused_at_epoch", None)
+        state["total_paused_seconds"] = round(max(0.0, float(state.get("total_paused_seconds") or 0.0)), 3)
+        state["active_elapsed_seconds"] = round(
+            max(0.0, float(state.get("active_elapsed_seconds") if state.get("active_elapsed_seconds") is not None else state.get("elapsed_seconds", 0.0))),
+            1,
+        )
     return state
 
 
@@ -1478,16 +1652,93 @@ def write_job_state(
     sub_eta_override: Optional[float] = None,
     percent_override: Optional[float] = None,
     pause_reason: str = "",
+    paused_at_epoch: Optional[float] = None,
+    total_paused_seconds: Optional[float] = None,
+    sub_total_paused_seconds: Optional[float] = None,
 ):
     """Atomic job state writer preventing half-written JSON reads by the live UI poller."""
     ensure_directories()
+    pause_info = {}
     if status == "RUNNING" and is_lane_paused(lane):
         pause_info = _read_lane_pause_flag(lane) or {}
         status = "PAUSED"
         pause_reason = str(pause_reason or pause_info.get("reason") or "Paused by user — click Resume to continue").strip()
+    elif status == "PAUSED":
+        pause_info = _read_lane_pause_flag(lane) or {}
     now_ep = time.time()
-    s_ep = float(start_epoch or now_ep)
-    elapsed = max(0.0, now_ep - s_ep)
+
+    prev_obj: dict = {}
+    try:
+        sf_prev = get_lane_state_file(lane)
+        if sf_prev.exists():
+            loaded_prev = json.loads(sf_prev.read_text(encoding="utf-8-sig"))
+            if isinstance(loaded_prev, dict):
+                prev_obj = loaded_prev
+    except Exception:
+        prev_obj = {}
+
+    if start_epoch is not None and float(start_epoch) > 0:
+        s_ep = float(start_epoch)
+    elif prev_obj.get("status") in ("RUNNING", "PAUSED") and float(prev_obj.get("start_epoch") or 0.0) > 0:
+        s_ep = float(prev_obj["start_epoch"])
+    else:
+        s_ep = now_ep
+
+    same_run = bool(
+        prev_obj
+        and prev_obj.get("status") in ("RUNNING", "PAUSED")
+        and (
+            abs(float(prev_obj.get("start_epoch") or 0.0) - s_ep) < 2.0
+            or (int(pid or 0) > 0 and int(prev_obj.get("pid") or 0) == int(pid))
+        )
+    )
+    prev_status = str(prev_obj.get("status") or "") if same_run else ""
+    prev_tot_paused = max(0.0, float(prev_obj.get("total_paused_seconds") or 0.0)) if same_run else 0.0
+    prev_paused_at = prev_obj.get("paused_at_epoch") if same_run else None
+    eff_tot_paused = max(0.0, float(total_paused_seconds)) if total_paused_seconds is not None else prev_tot_paused
+    if same_run and total_paused_seconds is not None:
+        eff_tot_paused = max(eff_tot_paused, prev_tot_paused)
+
+    same_sub = bool(
+        same_run
+        and sub_start_epoch
+        and prev_obj.get("sub_start_epoch")
+        and abs(float(prev_obj.get("sub_start_epoch") or 0.0) - float(sub_start_epoch)) < 1.0
+    )
+    prev_sub_tot_paused = max(0.0, float(prev_obj.get("sub_total_paused_seconds") or 0.0)) if same_sub else 0.0
+    eff_sub_tot_paused = max(0.0, float(sub_total_paused_seconds)) if sub_total_paused_seconds is not None else prev_sub_tot_paused
+    if same_sub and sub_total_paused_seconds is not None:
+        eff_sub_tot_paused = max(eff_sub_tot_paused, prev_sub_tot_paused)
+
+    eff_paused_at: Optional[float] = None
+    if status == "PAUSED":
+        if paused_at_epoch is not None and float(paused_at_epoch) > 0.0:
+            eff_paused_at = float(paused_at_epoch)
+        elif prev_paused_at is not None and float(prev_paused_at or 0.0) > 0.0:
+            eff_paused_at = float(prev_paused_at)
+        elif pause_info.get("paused_at_epoch"):
+            eff_paused_at = float(pause_info["paused_at_epoch"])
+        else:
+            eff_paused_at = now_ep
+    elif status == "RUNNING":
+        if prev_status == "PAUSED" and prev_paused_at is not None and float(prev_paused_at or 0.0) > 0.0 and total_paused_seconds is None:
+            eff_tot_paused += max(0.0, now_ep - float(prev_paused_at))
+            if same_sub and sub_start_epoch and sub_total_paused_seconds is None:
+                eff_sub_tot_paused += max(0.0, now_ep - max(float(prev_paused_at), float(sub_start_epoch)))
+        eff_paused_at = None
+    else:
+        if prev_status == "PAUSED" and prev_paused_at is not None and float(prev_paused_at or 0.0) > 0.0:
+            eff_paused_at = float(prev_paused_at)
+        else:
+            eff_paused_at = None
+
+    active_elapsed = compute_active_elapsed_seconds(
+        status,
+        s_ep,
+        now_epoch=now_ep,
+        paused_at_epoch=eff_paused_at,
+        total_paused_seconds=eff_tot_paused,
+    )
     tot = max(1, int(total))
     cur = min(tot, max(0, int(current)))
     if status == "COMPLETED":
@@ -1498,17 +1749,31 @@ def write_job_state(
         pct = min(99, int(round(100.0 * cur / tot)))
 
     eta_sec = eta_override
-    if eta_sec is None and status == "RUNNING" and cur > 0 and tot > cur and elapsed > 0.5:
-        eta_sec = round((elapsed / float(cur)) * float(tot - cur), 1)
+    if eta_sec is None and status == "RUNNING" and cur > 0 and tot > cur and active_elapsed > 0.5:
+        eta_sec = round((active_elapsed / float(cur)) * float(tot - cur), 1)
+    elif eta_sec is None and status == "PAUSED" and same_run:
+        eta_sec = prev_obj.get("eta_seconds")
 
     sub_tot = max(0, int(sub_total))
     sub_cur = min(sub_tot, max(0, int(sub_current))) if sub_tot > 0 else 0
     sub_pct = (100 if status == "COMPLETED" else min(99, int(round(100.0 * sub_cur / sub_tot)))) if sub_tot > 0 else 0
-    sub_elapsed_val = round(max(0.0, now_ep - float(sub_start_epoch)), 1) if sub_start_epoch else 0.0
+    sub_elapsed_val = (
+        compute_active_elapsed_seconds(
+            status,
+            float(sub_start_epoch),
+            now_epoch=now_ep,
+            paused_at_epoch=eff_paused_at,
+            total_paused_seconds=eff_sub_tot_paused,
+        )
+        if sub_start_epoch
+        else 0.0
+    )
     sub_eta_sec = sub_eta_override
     if sub_eta_sec is None and status == "RUNNING" and sub_tot > sub_cur > 0 and sub_start_epoch:
         if sub_elapsed_val > 0.3:
             sub_eta_sec = round((sub_elapsed_val / float(sub_cur)) * float(sub_tot - sub_cur), 1)
+    elif sub_eta_sec is None and status == "PAUSED" and same_sub:
+        sub_eta_sec = prev_obj.get("sub_eta_seconds")
 
     scraper_meta = {}
     try:
@@ -1521,18 +1786,11 @@ def write_job_state(
     prev_cf_ts = 0.0
     prev_cf_alert_id = ""
     prev_cf_reason = ""
-    if status in ("RUNNING", "PAUSED"):
-        try:
-            sf_prev = get_lane_state_file(lane)
-            if sf_prev.exists():
-                prev_obj = json.loads(sf_prev.read_text(encoding="utf-8-sig"))
-                if prev_obj.get("status") in ("RUNNING", "PAUSED") and bool(prev_obj.get("cloudflare_captcha_needed", False)):
-                    prev_cf_needed = True
-                    prev_cf_ts = float(prev_obj.get("cloudflare_captcha_ts") or 0.0)
-                    prev_cf_alert_id = str(prev_obj.get("cloudflare_alert_id") or "")
-                    prev_cf_reason = str(prev_obj.get("cloudflare_captcha_reason") or "")
-        except Exception:
-            pass
+    if status in ("RUNNING", "PAUSED") and prev_obj.get("status") in ("RUNNING", "PAUSED") and bool(prev_obj.get("cloudflare_captcha_needed", False)):
+        prev_cf_needed = True
+        prev_cf_ts = float(prev_obj.get("cloudflare_captcha_ts") or 0.0)
+        prev_cf_alert_id = str(prev_obj.get("cloudflare_alert_id") or "")
+        prev_cf_reason = str(prev_obj.get("cloudflare_captcha_reason") or "")
 
     if status in ("RUNNING", "PAUSED"):
         meta_cf_needed = bool(scraper_meta.get("cloudflare_captcha_needed", False))
@@ -1579,7 +1837,10 @@ def write_job_state(
         "current_item": str(current_item)[:180],
         "start_epoch": s_ep,
         "updated_epoch": now_ep,
-        "elapsed_seconds": round(elapsed, 1),
+        "elapsed_seconds": active_elapsed,
+        "active_elapsed_seconds": active_elapsed,
+        "paused_at_epoch": eff_paused_at,
+        "total_paused_seconds": round(eff_tot_paused, 3),
         "eta_seconds": eta_sec,
         "sub_current": sub_cur,
         "sub_total": sub_tot,
@@ -1588,6 +1849,7 @@ def write_job_state(
         "sub_label": str(sub_label)[:120],
         "sub_start_epoch": float(sub_start_epoch) if sub_start_epoch else None,
         "sub_elapsed_seconds": sub_elapsed_val,
+        "sub_total_paused_seconds": round(eff_sub_tot_paused, 3),
         "sub_eta_seconds": sub_eta_sec,
         "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         "pid": int(pid),
@@ -1636,7 +1898,9 @@ def run_background_job_from_file(payload_path: Path):
     payload = dict(job_spec.get("payload") or {})
     run_log_file_str = str(job_spec.get("run_log_file") or "").strip()
     run_log_path = Path(run_log_file_str) if run_log_file_str else None
-    start_ep = time.time()
+    resume_start_ep = payload.get("_resume_started_epoch")
+    start_ep = float(resume_start_ep) if resume_start_ep is not None and float(resume_start_ep or 0.0) > 0.0 else time.time()
+    init_total_paused = max(0.0, float(payload.get("_resume_total_paused_seconds") or 0.0))
     my_pid = os.getpid()
     learner = get_rate_learner()
     state_tracker = {
@@ -1657,10 +1921,37 @@ def run_background_job_from_file(payload_path: Path):
         "sub_start_epoch": None,
         "mode_key": "",
         "structured_active": False,
+        "total_paused_seconds": init_total_paused,
+        "sub_total_paused_seconds": 0.0,
     }
+
+    def _read_pause_accounting() -> tuple[float, float, Optional[float], str]:
+        """Return (total_paused_seconds, sub_total_paused_seconds, paused_at_epoch, status) synced from lane state."""
+        tot_p = max(0.0, float(state_tracker.get("total_paused_seconds") or 0.0))
+        sub_p = max(0.0, float(state_tracker.get("sub_total_paused_seconds") or 0.0))
+        p_ep: Optional[float] = None
+        st_name = "RUNNING"
+        try:
+            sf_cur = get_lane_state_file(target_lane)
+            if sf_cur.exists():
+                disk_st = json.loads(sf_cur.read_text(encoding="utf-8-sig"))
+                if isinstance(disk_st, dict):
+                    tot_p = max(tot_p, max(0.0, float(disk_st.get("total_paused_seconds") or 0.0)))
+                    state_tracker["total_paused_seconds"] = tot_p
+                    if state_tracker["sub_start_epoch"] and disk_st.get("sub_start_epoch"):
+                        if abs(float(disk_st["sub_start_epoch"]) - float(state_tracker["sub_start_epoch"])) < 1.0:
+                            sub_p = max(sub_p, max(0.0, float(disk_st.get("sub_total_paused_seconds") or 0.0)))
+                            state_tracker["sub_total_paused_seconds"] = sub_p
+                    if disk_st.get("paused_at_epoch") is not None and float(disk_st.get("paused_at_epoch") or 0.0) > 0.0:
+                        p_ep = float(disk_st["paused_at_epoch"])
+                    st_name = str(disk_st.get("status") or "RUNNING")
+        except Exception:
+            pass
+        return tot_p, sub_p, p_ep, st_name
 
     def _structured_progress_cb(ev: dict):
         state_tracker["structured_active"] = True
+        prev_sub_start = state_tracker.get("sub_start_epoch")
         for k in (
             "active_set_name", "active_set_key", "set_index", "total_sets",
             "completed_subsets", "total_subsets", "completed_cards", "total_cards",
@@ -1668,6 +1959,8 @@ def run_background_job_from_file(payload_path: Path):
         ):
             if k in ev and ev[k] is not None:
                 state_tracker[k] = ev[k]
+        if ev.get("sub_start_epoch") is not None and prev_sub_start != state_tracker.get("sub_start_epoch"):
+            state_tracker["sub_total_paused_seconds"] = 0.0
         if ev.get("sub_name") is not None:
             state_tracker["sub_label"] = str(ev["sub_name"])
 
@@ -1678,8 +1971,26 @@ def run_background_job_from_file(payload_path: Path):
         s_cur = int(state_tracker["sub_current"] or 0)
         s_tot = max(1, int(state_tracker["sub_total"] or 1))
         now_ep = time.time()
-        run_el = max(0.0, now_ep - start_ep)
-        sub_el = max(0.0, now_ep - float(state_tracker["sub_start_epoch"])) if state_tracker["sub_start_epoch"] else 0.0
+        tot_p, sub_p, p_ep, st_name = _read_pause_accounting()
+        eff_st = "PAUSED" if (st_name == "PAUSED" or is_lane_paused(target_lane)) else "RUNNING"
+        run_el = compute_active_elapsed_seconds(
+            eff_st,
+            start_ep,
+            now_epoch=now_ep,
+            paused_at_epoch=p_ep if eff_st == "PAUSED" else None,
+            total_paused_seconds=tot_p,
+        )
+        sub_el = (
+            compute_active_elapsed_seconds(
+                eff_st,
+                float(state_tracker["sub_start_epoch"]),
+                now_epoch=now_ep,
+                paused_at_epoch=p_ep if eff_st == "PAUSED" else None,
+                total_paused_seconds=sub_p,
+            )
+            if state_tracker["sub_start_epoch"]
+            else 0.0
+        )
         mk_str = str(state_tracker["mode_key"] or "checklist_and_images")
 
         if tot_cards > 0:
@@ -1775,6 +2086,7 @@ def run_background_job_from_file(payload_path: Path):
         "RUNNING", job_type, title,
         current=0, total=state_tracker["total"], current_item="Worker active...",
         start_epoch=start_ep, pid=my_pid, lane=target_lane,
+        total_paused_seconds=init_total_paused,
     )
     _hb_stop = threading.Event()
 
@@ -1788,7 +2100,44 @@ def run_background_job_from_file(payload_path: Path):
                         now_h = time.time()
                         st_now["pid"] = my_pid
                         st_now["updated_epoch"] = now_h
-                        st_now["elapsed_seconds"] = round(max(0.0, now_h - float(st_now.get("start_epoch", start_ep))), 1)
+                        tot_p_h = max(0.0, float(st_now.get("total_paused_seconds") or 0.0))
+                        st_now["total_paused_seconds"] = round(tot_p_h, 3)
+                        if st_now.get("status") == "PAUSED":
+                            # Never overwrite paused_at_epoch once set; keep active elapsed completely frozen
+                            p_ep_h = st_now.get("paused_at_epoch")
+                            if p_ep_h is None or float(p_ep_h or 0.0) <= 0.0:
+                                p_ep_h = float(st_now.get("updated_epoch") or now_h)
+                                st_now["paused_at_epoch"] = p_ep_h
+                            active_h = compute_active_elapsed_seconds(
+                                "PAUSED",
+                                st_now.get("start_epoch", start_ep),
+                                now_epoch=now_h,
+                                paused_at_epoch=float(p_ep_h),
+                                total_paused_seconds=tot_p_h,
+                                fallback_elapsed=float(st_now.get("active_elapsed_seconds") or st_now.get("elapsed_seconds") or 0.0),
+                            )
+                            st_now["active_elapsed_seconds"] = active_h
+                            st_now["elapsed_seconds"] = active_h
+                        else:
+                            st_now["paused_at_epoch"] = None
+                            active_h = compute_active_elapsed_seconds(
+                                "RUNNING",
+                                st_now.get("start_epoch", start_ep),
+                                now_epoch=now_h,
+                                paused_at_epoch=None,
+                                total_paused_seconds=tot_p_h,
+                            )
+                            st_now["active_elapsed_seconds"] = active_h
+                            st_now["elapsed_seconds"] = active_h
+                            if st_now.get("sub_start_epoch"):
+                                sub_p_h = max(0.0, float(st_now.get("sub_total_paused_seconds") or 0.0))
+                                st_now["sub_elapsed_seconds"] = compute_active_elapsed_seconds(
+                                    "RUNNING",
+                                    st_now["sub_start_epoch"],
+                                    now_epoch=now_h,
+                                    paused_at_epoch=None,
+                                    total_paused_seconds=sub_p_h,
+                                )
                         st_now["updated_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
                         try:
                             hb_meta = get_live_scraper_monitor_meta() or {}
@@ -1906,6 +2255,17 @@ def run_background_job_from_file(payload_path: Path):
             else (cp_tracker["current_item"] or state_tracker.get("active_set_name") or "")
         ).strip()
         bn_v = str(batch_name_override if batch_name_override is not None else (cp_tracker["batch_name"] or state_tracker.get("active_set_name") or "")).strip()
+        tot_p_cp, _sub_p_cp, p_ep_cp, st_name_cp = _read_pause_accounting()
+        now_cp = time.time()
+        cp_is_paused = (reason in ("paused", "cloudflare_paused") or st_name_cp == "PAUSED")
+        eff_p_cp = p_ep_cp if p_ep_cp is not None else (now_cp if cp_is_paused else None)
+        active_el_cp = compute_active_elapsed_seconds(
+            "PAUSED" if cp_is_paused else "STOPPED",
+            start_ep,
+            now_epoch=now_cp,
+            paused_at_epoch=eff_p_cp,
+            total_paused_seconds=tot_p_cp,
+        )
         cp_rec = save_job_checkpoint(
             active_checkpoint_id,
             lane=target_lane,
@@ -1920,6 +2280,10 @@ def run_background_job_from_file(payload_path: Path):
             completed_keys=cp_tracker["completed_keys"],
             batch_name=bn_v,
             reason=reason,
+            started_epoch=start_ep,
+            paused_at_epoch=eff_p_cp,
+            total_paused_seconds=tot_p_cp,
+            active_elapsed_seconds=active_el_cp,
             logs_dir=LOGS_DIR,
         )
         cp_tracker["checkpoint_saved"] = True
@@ -1947,13 +2311,14 @@ def run_background_job_from_file(payload_path: Path):
         if paused:
             is_cf_pause = "cloudflare" in str(reason or "").lower()
             cp_reason = "cloudflare_paused" if is_cf_pause else "paused"
+            pause_active_job(lane=target_lane, reason=reason, cloudflare_pause=is_cf_pause)
             try:
                 _persist_checkpoint(reason=cp_reason, current_item_override=reason or cp_tracker["current_item"])
             except Exception:
                 pass
-            pause_active_job(lane=target_lane, reason=reason, cloudflare_pause=is_cf_pause)
         else:
             resume_active_job(lane=target_lane)
+            _read_pause_accounting()
 
     def _wait_if_paused_or_raise_stop(on_flush_cb=None) -> None:
         """Cooperative pause/stop gate for per-item job callbacks."""
@@ -1974,6 +2339,7 @@ def run_background_job_from_file(payload_path: Path):
                     break
                 time.sleep(0.2)
             if not _stop_check_cb():
+                _read_pause_accounting()
                 append_job_log(f"▶️ Resuming '{title}'...", lane=target_lane, run_log_file=run_log_path)
 
         if _stop_check_cb():
@@ -2856,7 +3222,14 @@ def run_background_job_from_file(payload_path: Path):
         else:
             raise ValueError(f"Unsupported background job_type: '{job_type}'")
 
-        total_el_s = round(max(0.0, time.time() - start_ep), 1)
+        tot_p_fin, _sub_p_fin, p_ep_fin, _st_fin = _read_pause_accounting()
+        total_el_s = compute_active_elapsed_seconds(
+            "STOPPED" if (_stop_check_cb() or cp_tracker["stopped_cooperatively"]) else "COMPLETED",
+            start_ep,
+            now_epoch=time.time(),
+            paused_at_epoch=p_ep_fin,
+            total_paused_seconds=tot_p_fin,
+        )
         el_m, el_sec = divmod(int(total_el_s), 60)
         el_h, el_m = divmod(el_m, 60)
         el_fmt = f"{el_h}:{el_m:02d}:{el_sec:02d}" if el_h > 0 else f"{el_m:02d}:{el_sec:02d}"
@@ -2875,6 +3248,7 @@ def run_background_job_from_file(payload_path: Path):
                 lane=target_lane,
                 completed_cards=int(state_tracker.get("completed_cards") or 0),
                 total_cards=int(state_tracker.get("total_cards") or 0),
+                total_paused_seconds=tot_p_fin,
             )
             append_job_log(f"🛑 Job stopped cooperatively ({title}, PID {my_pid}) after {el_fmt}.", lane=target_lane, run_log_file=run_log_path)
         else:
@@ -2891,12 +3265,20 @@ def run_background_job_from_file(payload_path: Path):
                 lane=target_lane,
                 completed_cards=int(state_tracker.get("completed_cards") or 0),
                 total_cards=int(state_tracker.get("total_cards") or 0),
+                total_paused_seconds=tot_p_fin,
             )
             append_job_log(f"FINISHED [OK]: {title} (PID {my_pid}) | Elapsed: {el_fmt} ({total_el_s}s).", lane=target_lane, run_log_file=run_log_path)
     except _CooperativeJobStop:
         if not cp_tracker["checkpoint_saved"]:
             _persist_checkpoint(reason="stopped")
-        total_el_s = round(max(0.0, time.time() - start_ep), 1)
+        tot_p_stop, _sub_p_stop, p_ep_stop, _st_stop = _read_pause_accounting()
+        total_el_s = compute_active_elapsed_seconds(
+            "STOPPED",
+            start_ep,
+            now_epoch=time.time(),
+            paused_at_epoch=p_ep_stop,
+            total_paused_seconds=tot_p_stop,
+        )
         el_m, el_sec = divmod(int(total_el_s), 60)
         el_h, el_m = divmod(el_m, 60)
         el_fmt = f"{el_h}:{el_m:02d}:{el_sec:02d}" if el_h > 0 else f"{el_m:02d}:{el_sec:02d}"

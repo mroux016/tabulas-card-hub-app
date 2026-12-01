@@ -838,3 +838,159 @@ def test_devtools_ast_audit_and_global_error_guard_regressions(monkeypatch):
     assert res_err["success"] is False
     assert "boom-test" in res_err["error"]
 
+
+def test_paused_lane_elapsed_timer_frozen_and_excludes_paused_duration_on_resume(tmp_path, monkeypatch):
+    import cli
+    import launch_tabulas_hub as hub
+
+    logs_dir = tmp_path / "Logs"
+    logs_dir.mkdir(parents=True, exist_ok=True)
+
+    clock = [1000.0]
+    monkeypatch.setattr(cli.time, "time", lambda: clock[0])
+    monkeypatch.setattr(cli, "LOGS_DIR", logs_dir)
+    monkeypatch.setattr(cli, "DAILY_LOGS_ROOT", logs_dir / "Logs")
+    monkeypatch.setattr(cli, "ACTIVE_JOB_STATE_FILE", logs_dir / "active_job_state.json")
+    monkeypatch.setattr(cli, "ACTIVE_JOB_LOG_FILE", logs_dir / "active_job_terminal.log")
+    monkeypatch.setattr(cli, "ensure_directories", lambda: logs_dir.mkdir(parents=True, exist_ok=True))
+    monkeypatch.setattr(cli, "get_live_scraper_monitor_meta", lambda: {})
+    monkeypatch.setattr(cli, "clear_cloudflare_action_required", lambda: None)
+    monkeypatch.setattr(hub, "_get_active_inline_tasks", lambda: [])
+
+    # 1. Start running job at t=1000.0
+    cli.write_job_state(
+        "RUNNING",
+        "scan_ingest",
+        "Test Pause Timer Batch",
+        current=2,
+        total=10,
+        current_item="Card 2 of 10",
+        start_epoch=1000.0,
+        pid=0,
+        lane="slot_1",
+    )
+
+    # 2. Advance 20s while RUNNING -> active_elapsed_seconds == 20.0
+    clock[0] = 1020.0
+    st1, data1 = _invoke_get(hub, "/api/lanes")
+    assert st1 == 200
+    lane1 = data1["lanes"]["slot_1"]
+    assert lane1["status"] == "RUNNING"
+    assert lane1["active_elapsed_seconds"] == 20.0
+    assert lane1["paused_at_epoch"] is None
+    assert lane1["total_paused_seconds"] == 0.0
+
+    # 3. Pause at t=1020.0 via POST /api/jobs/pause
+    st_p, res_p = _invoke_post(hub, "/api/jobs/pause", {"lane": "slot_1", "reason": "User paused"})
+    assert st_p == 200
+    assert res_p["success"] is True
+    lane_p = res_p["lanes"]["lanes"]["slot_1"]
+    assert lane_p["status"] == "PAUSED"
+    assert lane_p["paused_at_epoch"] == 1020.0
+    assert lane_p["total_paused_seconds"] == 0.0
+    assert lane_p["active_elapsed_seconds"] == 20.0
+
+    # 4. Repeated GET /api/lanes polls at t=1080.0 and t=1140.0 keep active_elapsed_seconds completely frozen
+    clock[0] = 1080.0
+    st_poll1, data_poll1 = _invoke_get(hub, "/api/lanes")
+    assert st_poll1 == 200
+    assert data_poll1["lanes"]["slot_1"]["active_elapsed_seconds"] == 20.0
+    assert data_poll1["lanes"]["slot_1"]["elapsed_seconds"] == 20.0
+    assert data_poll1["lanes"]["slot_1"]["paused_at_epoch"] == 1020.0
+
+    clock[0] = 1140.0
+    # Re-calling pause while already paused must NOT overwrite paused_at_epoch
+    cli.pause_active_job(lane="slot_1", reason="Still paused")
+    st_poll2, data_poll2 = _invoke_get(hub, "/api/lanes")
+    assert st_poll2 == 200
+    assert data_poll2["lanes"]["slot_1"]["active_elapsed_seconds"] == 20.0
+    assert data_poll2["lanes"]["slot_1"]["paused_at_epoch"] == 1020.0
+    assert data_poll2["lanes"]["slot_1"]["total_paused_seconds"] == 0.0
+
+    # 5. Resume at t=1140.0 (120s paused) -> total_paused_seconds == 120.0, active_elapsed stays 20.0
+    st_r, res_r = _invoke_post(hub, "/api/jobs/resume", {"lane": "slot_1"})
+    assert st_r == 200
+    assert res_r["success"] is True
+    lane_r = res_r["lanes"]["lanes"]["slot_1"]
+    assert lane_r["status"] == "RUNNING"
+    assert lane_r["paused_at_epoch"] is None
+    assert lane_r["total_paused_seconds"] == 120.0
+    assert lane_r["active_elapsed_seconds"] == 20.0
+
+    # 6. Advance 10s after resume (t=1150.0) -> active_elapsed_seconds == 30.0 (excludes 120s pause)
+    clock[0] = 1150.0
+    st_after, data_after = _invoke_get(hub, "/api/lanes")
+    assert st_after == 200
+    lane_after = data_after["lanes"]["slot_1"]
+    assert lane_after["active_elapsed_seconds"] == 30.0
+    assert lane_after["elapsed_seconds"] == 30.0
+    assert lane_after["total_paused_seconds"] == 120.0
+
+    # 7. ETA calculation excludes paused duration: 3/10 items in 30s active -> ETA = 70.0s (not 350.0s)
+    cli.write_job_state(
+        "RUNNING",
+        "scan_ingest",
+        "Test Pause Timer Batch",
+        current=3,
+        total=10,
+        current_item="Card 3 of 10",
+        start_epoch=1000.0,
+        pid=0,
+        lane="slot_1",
+    )
+    st_eta, data_eta = _invoke_get(hub, "/api/lanes")
+    assert st_eta == 200
+    assert data_eta["lanes"]["slot_1"]["active_elapsed_seconds"] == 30.0
+    assert data_eta["lanes"]["slot_1"]["eta_seconds"] == 70.0
+
+
+def test_post_malformed_json_returns_400_and_empty_body_still_accepted(monkeypatch):
+    import launch_tabulas_hub as hub
+
+    cls = _make_fake_handler(hub)
+
+    # 1. Non-empty malformed JSON -> HTTP 400 JSON
+    bad_body = b"{invalid-json:"
+    h_bad = cls()
+    h_bad.path = "/api/sales/action"
+    h_bad.headers = {"Content-Length": str(len(bad_body))}
+    h_bad.rfile = io.BytesIO(bad_body)
+    h_bad.do_POST()
+    assert h_bad.responses == [(400, {"success": False, "error": "Invalid JSON body"})]
+
+    # 2. Empty POST body (Content-Length: 0) still accepted cleanly as {}
+    monkeypatch.setattr(hub, "_discover_incoming_scans", lambda force_refresh=False: [{"batchName": "B1"}])
+    h_empty = cls()
+    h_empty.path = "/api/incoming-scans/refresh"
+    h_empty.headers = {"Content-Length": "0"}
+    h_empty.rfile = io.BytesIO(b"")
+    h_empty.do_POST()
+    assert len(h_empty.responses) == 1
+    assert h_empty.responses[0][0] == 200
+    assert h_empty.responses[0][1]["success"] is True
+
+    # 3. Whitespace-only body also accepted cleanly as {}
+    h_ws = cls()
+    h_ws.path = "/api/incoming-scans/refresh"
+    ws_body = b"   \n\t  "
+    h_ws.headers = {"Content-Length": str(len(ws_body))}
+    h_ws.rfile = io.BytesIO(ws_body)
+    h_ws.do_POST()
+    assert len(h_ws.responses) == 1
+    assert h_ws.responses[0][0] == 200
+    assert h_ws.responses[0][1]["success"] is True
+
+
+def test_sales_action_unknown_action_returns_400_and_no_dead_system_update():
+    import cli
+    import launch_tabulas_hub as hub
+
+    status, res = _invoke_post(hub, "/api/sales/action", {"action": "totally_unknown_action"})
+    assert status == 400
+    assert res["success"] is False
+    assert "Unknown sales action" in str(res.get("error") or "")
+
+    assert "system_update" not in cli.JOB_TYPE_ICON_MAP
+    assert "system_update" not in cli.JOB_TYPE_TO_LANE
+
+

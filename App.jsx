@@ -6001,6 +6001,84 @@ export default function App() {
       .catch(() => pushNotification('Logs Folder', `Logs live at ${STORAGE_ROOT}\\Logs\\Logs\\`, 'System', 'info'));
   };
 
+  const [setLibActionBusy, setSetLibActionBusy] = useState('');
+  const [showLogsModal, setShowLogsModal] = useState(false);
+  const [logFilesList, setLogFilesList] = useState([]);
+  const [logsDirPath, setLogsDirPath] = useState('');
+  const [logsLoading, setLogsLoading] = useState(false);
+  const [logsSearch, setLogsSearch] = useState('');
+  const [selectedLogFile, setSelectedLogFile] = useState(null);
+  const [selectedLogContent, setSelectedLogContent] = useState('');
+  const [logPreviewLoading, setLogPreviewLoading] = useState(false);
+
+  const fetchLogsList = () => {
+    setLogsLoading(true);
+    fetch(`${NODE_API_BASE}/logs/list`)
+      .then((r) => r.json().then((res) => ({ ok: r.ok, status: r.status, res })))
+      .then(({ ok, status, res }) => {
+        if (!ok || res?.success === false) {
+          pushNotification('Logs List Failed', res?.error || `HTTP ${status} loading logs.`, 'System', 'error');
+          return;
+        }
+        setLogFilesList(Array.isArray(res?.files) ? res.files : []);
+        if (res?.logsDir) setLogsDirPath(res.logsDir);
+      })
+      .catch((err) => pushNotification('Logs List Error', err?.message || 'Could not load log files.', 'System', 'error'))
+      .finally(() => setLogsLoading(false));
+  };
+
+  const openLogsViewerModal = () => {
+    setShowLogsModal(true);
+    fetchLogsList();
+  };
+
+  const previewLogFile = (fileObj) => {
+    if (!fileObj?.relPath) return;
+    setSelectedLogFile(fileObj);
+    setLogPreviewLoading(true);
+    setSelectedLogContent('');
+    fetch(`${NODE_API_BASE}/logs/download?file=${encodeURIComponent(fileObj.relPath)}`)
+      .then((r) => {
+        if (!r.ok) throw new Error(`HTTP ${r.status} reading log file`);
+        return r.text();
+      })
+      .then((txt) => {
+        const lines = String(txt || '').split(/\r?\n/);
+        const tail = lines.length > 400 ? `... (${lines.length - 400} earlier lines omitted — use Download for full file) ...\n` + lines.slice(-400).join('\n') : txt;
+        setSelectedLogContent(tail || '(Log file is empty)');
+      })
+      .catch((err) => {
+        setSelectedLogContent(`Error loading log: ${err?.message || 'Failed to read log file'}`);
+        pushNotification('Log Preview Failed', err?.message || 'Could not preview log file.', 'System', 'error');
+      })
+      .finally(() => setLogPreviewLoading(false));
+  };
+
+  const runSetLibraryAction = (action, title) => {
+    if (!action || setLibActionBusy) return;
+    setSetLibActionBusy(action);
+    fetch(`${NODE_API_BASE}/set-library/action`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action }),
+    })
+      .then((r) => r.json().then((res) => ({ ok: r.ok, status: r.status, res })))
+      .then(({ ok, status, res }) => {
+        if (!ok || res?.success === false) {
+          pushNotification(`${title} Failed`, res?.error || `HTTP ${status}`, 'Maintenance', 'error');
+          return;
+        }
+        if (Array.isArray(res?.directoryRows)) setDirectoryRows(res.directoryRows);
+        if (Array.isArray(res?.trackedSets)) setTrackedSets(res.trackedSets);
+        if (res?.lane) setSelectedMonitorLane(res.lane);
+        const msg = res?.message || (res?.asyncJob ? `Launched ${title} in background.` : `${title} completed.`);
+        setDevOpsStatsBanner(`${title}: ${msg}`);
+        pushNotification(title, msg, 'Maintenance', 'success');
+      })
+      .catch((err) => pushNotification(`${title} Error`, err?.message || 'Request failed.', 'Maintenance', 'error'))
+      .finally(() => setSetLibActionBusy(''));
+  };
+
   const [notifications, setNotifications] = useState([]);
   const [showNotifPopup, setShowNotifPopup] = useState(false);
   const [activeToasts, setActiveToasts] = useState([]);
@@ -6080,11 +6158,15 @@ export default function App() {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ lane: laneKey }),
     })
-      .then((r) => r.json())
-      .then((res) => {
+      .then((r) => r.json().then((res) => ({ ok: r.ok, status: r.status, res })))
+      .then(({ ok, status, res }) => {
+        if (!ok || res?.success === false) {
+          pushNotification('Pause Failed', res?.error || `HTTP ${status} while pausing ${laneKey}.`, 'Worker', 'error');
+          return;
+        }
         if (res?.lanes) syncLanesPayload(res.lanes);
       })
-      .catch(() => {})
+      .catch((err) => pushNotification('Pause Failed', err?.message || `Could not pause worker ${laneKey}.`, 'Worker', 'error'))
       .finally(() => {
         setLanePendingAction((prev) => {
           const next = { ...prev };
@@ -6104,11 +6186,15 @@ export default function App() {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(bodyObj),
     })
-      .then((r) => r.json())
-      .then((res) => {
+      .then((r) => r.json().then((res) => ({ ok: r.ok, status: r.status, res })))
+      .then(({ ok, status, res }) => {
+        if (!ok || res?.success === false) {
+          pushNotification('Stop Failed', res?.error || `HTTP ${status} while stopping ${keyId}.`, 'Worker', 'error');
+          return;
+        }
         if (res?.lanes) syncLanesPayload(res.lanes);
       })
-      .catch(() => {})
+      .catch((err) => pushNotification('Stop Failed', err?.message || `Could not stop worker ${keyId}.`, 'Worker', 'error'))
       .finally(() => {
         setLanePendingAction((prev) => {
           const next = { ...prev };
@@ -6709,13 +6795,17 @@ export default function App() {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({}),
     })
-      .then((r) => r.json())
-      .then((res) => {
+      .then((r) => r.json().then((res) => ({ ok: r.ok, status: r.status, res })))
+      .then(({ ok, status, res }) => {
+        if (!ok || res?.success === false) {
+          pushNotification('Stop Release Date Sync Failed', res?.error || `HTTP ${status}`, 'Maintenance', 'error');
+          return;
+        }
         if (res && typeof res === 'object') {
           setReleaseDateSyncStatus(res);
         }
       })
-      .catch(() => {})
+      .catch((err) => pushNotification('Stop Release Date Sync Failed', err?.message || 'Could not stop release date sync.', 'Maintenance', 'error'))
       .finally(() => setReleaseDateSyncBusy(false));
   };
 
@@ -7130,7 +7220,8 @@ export default function App() {
       return [newToast, ...acceleratedPrev].slice(0, 3);
     });
     setNotifications((prev) => [obj, ...prev]);
-    fetch(`${NODE_API_BASE}/notifications`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(obj) }).catch(() => {});
+    fetch(`${NODE_API_BASE}/notifications`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(obj) })
+      .catch((err) => console.warn('Notification log mirror failed:', err));
   };
 
   const handleCopyNotification = (notif, e) => {
@@ -7244,9 +7335,15 @@ export default function App() {
 
   const clearNotification = (notificationId = '', clearAll = false) => {
     fetch(`${NODE_API_BASE}/notifications/clear`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ notificationId, clearAll }) })
-      .then((r) => r.json())
-      .then((res) => res && Array.isArray(res.notifications) && setNotifications(res.notifications))
-      .catch(() => {});
+      .then((r) => r.json().then((res) => ({ ok: r.ok, status: r.status, res })))
+      .then(({ ok, status, res }) => {
+        if (!ok || res?.success === false) {
+          pushNotification('Clear Notifications Failed', res?.error || `HTTP ${status}`, 'System', 'error');
+          return;
+        }
+        if (res && Array.isArray(res.notifications)) setNotifications(res.notifications);
+      })
+      .catch((err) => pushNotification('Clear Notifications Failed', err?.message || 'Could not clear notifications.', 'System', 'error'));
   };
 
   const openHiddenPage = (pageId) => {
@@ -7719,8 +7816,12 @@ export default function App() {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ lane: null, jobType, title, payload: payloadObj, executionMode: 'queue' }),
     })
-      .then((r) => r.json())
-      .then((res) => {
+      .then((r) => r.json().then((res) => ({ ok: r.ok, status: r.status, res })))
+      .then(({ ok, status, res }) => {
+        if (!ok || res?.success === false) {
+          pushNotification('Job Start Failed', res?.error || `HTTP ${status} while starting ${title}.`, 'Worker', 'error');
+          return;
+        }
         const assignedSlot = res?.lane || 'slot_1';
         setSelectedMonitorLane(assignedSlot);
         const slotLbl = PROCESS_LANES[assignedSlot]?.shortName || assignedSlot;
@@ -7740,7 +7841,7 @@ export default function App() {
           );
         }
       })
-      .catch((e) => pushNotification('Job Error', e.message, 'Worker', 'error'));
+      .catch((e) => pushNotification('Job Error', e?.message || `Could not start ${title}.`, 'Worker', 'error'));
   };
 
   // Derived Collections
@@ -7844,28 +7945,51 @@ export default function App() {
   }, [trackedSets, selectedTrackedUrls]);
 
   const anyLaneRunning = Object.values(liveLanes).some((l) => l?.status === 'RUNNING')
-    || liveInlineTasks.some((t) => t?.status === 'RUNNING');
+    || liveInlineTasks.some((t) => t?.status === 'RUNNING')
+    || localActiveTasks.some((t) => t?.status === 'RUNNING');
 
   useEffect(() => {
     if (!anyLaneRunning) return;
+    setLiveClockSec(Date.now() / 1000);
     const id = setInterval(() => setLiveClockSec(Date.now() / 1000), 1000);
     return () => clearInterval(id);
   }, [anyLaneRunning]);
 
   const getLaneElapsedSec = (st) => {
     if (!st) return 0;
-    if (st.status === 'RUNNING' && safeNum(st.start_epoch, 0) > 0) {
-      return Math.max(safeNum(st.elapsed_seconds, 0), Math.round(liveClockSec - safeNum(st.start_epoch, 0)));
+    const totalPaused = Math.max(0, safeNum(st.total_paused_seconds, 0));
+    const hasServerActive = st.active_elapsed_seconds != null;
+    const serverActive = hasServerActive
+      ? Math.max(0, safeNum(st.active_elapsed_seconds, 0))
+      : Math.max(0, safeNum(st.elapsed_seconds, 0));
+    if (st.status === 'PAUSED') {
+      if (hasServerActive) return Math.round(serverActive);
+      const startEp = safeNum(st.start_epoch, 0);
+      const pausedEp = safeNum(st.paused_at_epoch, 0);
+      if (startEp > 0 && pausedEp > 0) {
+        return Math.max(0, Math.round((pausedEp - startEp) - totalPaused));
+      }
+      return Math.round(serverActive);
     }
-    return safeNum(st.elapsed_seconds, 0);
+    if (st.status === 'RUNNING' && safeNum(st.start_epoch, 0) > 0) {
+      const liveActive = Math.max(0, (liveClockSec - safeNum(st.start_epoch, 0)) - totalPaused);
+      return Math.max(Math.round(serverActive), Math.round(liveActive));
+    }
+    return Math.round(serverActive);
   };
 
   const getSubElapsedSec = (st) => {
     if (!st) return 0;
-    if (st.status === 'RUNNING' && safeNum(st.sub_start_epoch, 0) > 0) {
-      return Math.max(safeNum(st.sub_elapsed_seconds, 0), Math.round(liveClockSec - safeNum(st.sub_start_epoch, 0)));
+    const subPaused = Math.max(0, safeNum(st.sub_total_paused_seconds, 0));
+    const serverSub = Math.max(0, safeNum(st.sub_elapsed_seconds, 0));
+    if (st.status === 'PAUSED') {
+      return Math.round(serverSub);
     }
-    return safeNum(st.sub_elapsed_seconds, 0);
+    if (st.status === 'RUNNING' && safeNum(st.sub_start_epoch, 0) > 0) {
+      const liveSub = Math.max(0, (liveClockSec - safeNum(st.sub_start_epoch, 0)) - subPaused);
+      return Math.max(Math.round(serverSub), Math.round(liveSub));
+    }
+    return Math.round(serverSub);
   };
 
   const financialSummary = useMemo(() => {
@@ -8086,13 +8210,18 @@ export default function App() {
     fetch(`${NODE_API_BASE}/expenses`, {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ expenses_ledger: ledgerToSave, pricing_strategy: stratToSave, applyToInventory: applyToInv }),
-    }).then((r) => r.json()).then((res) => {
-      if (res && res.success) {
-        if (res.inventoryRows) setInventory(res.inventoryRows);
-        fetch(`${NODE_API_BASE}/sales/strategy-recommendations`).then((r) => r.json()).then((sr) => sr && setStrategyRecs(sr)).catch(() => {});
-        pushNotification(applyToInv ? 'Strategy Applied' : 'Expenses.csv Saved', `Saved ${ledgerToSave.length} expense row(s) to Data\\Bookkeeping\\Expenses.csv.`, 'Bookkeeping', 'success');
-      }
-    }).catch(() => {});
+    })
+      .then((r) => r.json().then((res) => ({ ok: r.ok, status: r.status, res })))
+      .then(({ ok, status, res }) => {
+        if (ok && res && res.success) {
+          if (res.inventoryRows) setInventory(res.inventoryRows);
+          fetch(`${NODE_API_BASE}/sales/strategy-recommendations`).then((r) => r.json()).then((sr) => sr && setStrategyRecs(sr)).catch(() => {});
+          pushNotification(applyToInv ? 'Strategy Applied' : 'Expenses.csv Saved', `Saved ${ledgerToSave.length} expense row(s) to Data\\Bookkeeping\\Expenses.csv.`, 'Bookkeeping', 'success');
+        } else {
+          pushNotification('Save Expenses Failed', res?.error || `HTTP ${status} saving Expenses.csv.`, 'Bookkeeping', 'error');
+        }
+      })
+      .catch((err) => pushNotification('Save Expenses Error', err?.message || 'Could not save Expenses.csv.', 'Bookkeeping', 'error'));
   };
 
   const handleRecalculateSalesStrategy = () => {
@@ -8187,14 +8316,18 @@ export default function App() {
     setSetCart(next);
     setShowCartSidebar(true);
     fetch(`${NODE_API_BASE}/config/set-cart`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(next) })
-      .then((r) => r.json())
-      .then((res) => {
+      .then((r) => r.json().then((res) => ({ ok: r.ok, status: r.status, res })))
+      .then(({ ok, status, res }) => {
+        if (!ok || res?.success === false) {
+          pushNotification('Stage Set Failed', res?.error || `HTTP ${status} saving set cart.`, 'Set Browser', 'error');
+          return;
+        }
         if (res && Array.isArray(res.cart)) setSetCart(res.cart);
         if (res && res.skippedDuplicates > 0) {
           pushNotification('Duplicate Set Blocked', res.message || `Skipped ${res.skippedDuplicates} duplicate set(s).`, 'Set Browser', 'warning');
         }
       })
-      .catch(() => {});
+      .catch((err) => pushNotification('Stage Set Failed', err?.message || 'Could not save staged set to cart.', 'Set Browser', 'error'));
   };
 
   const handleCheckForUpdates = () => {
@@ -8418,12 +8551,16 @@ export default function App() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ lane: selectedMonitorLane }),
       })
-        .then((r) => r.json())
-        .then((res) => {
+        .then((r) => r.json().then((res) => ({ ok: r.ok, status: r.status, res })))
+        .then(({ ok, status, res }) => {
+          if (!ok || res?.success === false) {
+            pushNotification('Clear Monitor Log Failed', res?.error || `HTTP ${status}`, 'Monitor', 'error');
+            return;
+          }
           if (res?.lanes?.logs) setLiveLogs(res.lanes.logs);
           else setLiveLogs((prev) => ({ ...prev, [selectedMonitorLane]: '--- Monitor cleared ---' }));
         })
-        .catch(() => {});
+        .catch((err) => pushNotification('Clear Monitor Log Failed', err?.message || 'Could not clear monitor log.', 'Monitor', 'error'));
 
     return (
       <div className="flex flex-col gap-3 h-full min-h-0">
@@ -8772,11 +8909,15 @@ export default function App() {
                             onClick={(e) => {
                               e.stopPropagation();
                               fetch(`${NODE_API_BASE}/jobs/resume`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ lane: lk }) })
-                                .then((r) => r.json())
-                                .then((res) => {
+                                .then((r) => r.json().then((res) => ({ ok: r.ok, status: r.status, res })))
+                                .then(({ ok, status, res }) => {
+                                  if (!ok || res?.success === false) {
+                                    pushNotification('Resume Failed', res?.error || `HTTP ${status} resuming ${lk}.`, 'Worker', 'error');
+                                    return;
+                                  }
                                   if (res?.lanes) syncLanesPayload(res.lanes);
                                 })
-                                .catch(() => {});
+                                .catch((err) => pushNotification('Resume Failed', err?.message || `Could not resume worker ${lk}.`, 'Worker', 'error'));
                             }}
                             className="px-2.5 py-0.5 rounded bg-emerald-600 text-white hover:bg-emerald-500 font-extrabold shadow-sm shrink-0"
                           >
@@ -8813,7 +8954,16 @@ export default function App() {
                       <button
                         onClick={(e) => {
                           e.stopPropagation();
-                          fetch(`${NODE_API_BASE}/jobs/queue/clear`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ lane: lk }) }).catch(() => {});
+                          fetch(`${NODE_API_BASE}/jobs/queue/clear`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ lane: lk }) })
+                            .then((r) => r.json().then((res) => ({ ok: r.ok, status: r.status, res })))
+                            .then(({ ok, status, res }) => {
+                              if (!ok || res?.success === false) {
+                                pushNotification('Clear Queue Failed', res?.error || `HTTP ${status}`, 'Queue', 'error');
+                                return;
+                              }
+                              if (res?.lanes) syncLanesPayload(res.lanes);
+                            })
+                            .catch((err) => pushNotification('Clear Queue Failed', err?.message || 'Could not clear worker queue.', 'Queue', 'error'));
                         }}
                         className="text-[9.5px] text-rose-400 hover:text-rose-200"
                       >
@@ -8826,7 +8976,16 @@ export default function App() {
                         <button
                           onClick={(e) => {
                             e.stopPropagation();
-                            fetch(`${NODE_API_BASE}/jobs/queue/remove`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ lane: lk, queueId: qItem.queue_id }) }).catch(() => {});
+                            fetch(`${NODE_API_BASE}/jobs/queue/remove`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ lane: lk, queueId: qItem.queue_id }) })
+                              .then((r) => r.json().then((res) => ({ ok: r.ok, status: r.status, res })))
+                              .then(({ ok, status, res }) => {
+                                if (!ok || res?.success === false) {
+                                  pushNotification('Remove Queued Job Failed', res?.error || `HTTP ${status}`, 'Queue', 'error');
+                                  return;
+                                }
+                                if (res?.lanes) syncLanesPayload(res.lanes);
+                              })
+                              .catch((err) => pushNotification('Remove Queued Job Failed', err?.message || 'Could not remove queued job.', 'Queue', 'error'));
                           }}
                           className="text-rose-400 hover:text-rose-200 shrink-0"
                           title="Remove from queue"
@@ -8853,9 +9012,8 @@ export default function App() {
             const tot = safeNum(t.total, 0);
             const proc = safeNum(t.processed != null ? t.processed : t.current, 0);
             const pct = t.percent != null ? safeNum(t.percent, 0) : (tot > 0 ? Math.min(100, Math.round((proc / tot) * 100)) : 0);
-            const elapsedSec = t.elapsed_seconds != null
-              ? safeNum(t.elapsed_seconds, 0)
-              : (t.start_epoch ? Math.max(0, Math.round(liveClockSec - safeNum(t.start_epoch, 0))) : 0);
+            const isPausedInline = t.status === 'PAUSED';
+            const elapsedSec = getLaneElapsedSec(t);
             const curLabel = t.current_set || t.current_item || t.detail || '';
             const widthCls = layoutMode === 'running_row' ? 'flex-1 min-w-[260px]' : 'w-full';
             const canStop = Boolean(t.stoppable || t.job_type === 'release_date_sync');
@@ -8864,7 +9022,9 @@ export default function App() {
                 key={tid}
                 onClick={() => setSelectedMonitorLane(tid)}
                 className={`${widthCls} min-w-0 overflow-hidden p-3 rounded-xl border cursor-pointer transition-all duration-200 flex flex-col justify-start gap-2 ${
-                  isBgTask
+                  isPausedInline
+                    ? 'bg-amber-950/55 border-amber-500/60 text-amber-100 shadow'
+                    : isBgTask
                     ? (isSel
                         ? 'bg-violet-950/65 border-violet-400/75 text-violet-100 ring-1 ring-violet-400/50 shadow-lg'
                         : 'bg-violet-950/40 border-violet-500/45 text-violet-100 shadow')
@@ -8887,8 +9047,8 @@ export default function App() {
                       </span>
                     )}
                   </div>
-                  <span className={`font-mono text-[10px] shrink-0 font-extrabold ${isBgTask ? 'text-violet-300' : 'text-cyan-300'}`}>
-                    {tot > 0 ? `🟢 ${pct}%` : '🟢 LIVE'}
+                  <span className={`font-mono text-[10px] shrink-0 font-extrabold ${isPausedInline ? 'text-amber-300' : isBgTask ? 'text-violet-300' : 'text-cyan-300'}`}>
+                    {isPausedInline ? (tot > 0 ? `⏸️ PAUSED (${pct}%)` : '⏸️ PAUSED') : (tot > 0 ? `🟢 ${pct}%` : '🟢 LIVE')}
                   </span>
                 </div>
                 <div className="space-y-1.5 min-w-0">
@@ -9410,9 +9570,8 @@ export default function App() {
                 return (
                   <React.Fragment>
                     {mergedInlineTasks.map((t, idx) => {
-                      const elapsedSec = t.elapsed_seconds != null
-                        ? t.elapsed_seconds
-                        : (t.start_epoch ? Math.max(0, Math.floor(Date.now() / 1000) - Number(t.start_epoch)) : 0);
+                      const isPausedInlineTop = t.status === 'PAUSED';
+                      const elapsedSec = getLaneElapsedSec(t);
                       const tot = safeNum(t.total, 0);
                       const proc = safeNum(t.processed != null ? t.processed : t.current, 0);
                       const pct = t.percent != null ? safeNum(t.percent, 0) : (tot > 0 ? Math.min(100, Math.round((proc / tot) * 100)) : 0);
@@ -9422,16 +9581,28 @@ export default function App() {
                           key={t.task_id || `${t.job_type}_${idx}`}
                           onClick={() => openMonitorPage(t.task_id || t.job_type || 'slot_1')}
                           title={`${t.title || 'Active Task'}${t.detail ? `: ${t.detail}` : ''} — Click to open Live Task Monitor`}
-                          className="rounded-xl border bg-cyan-950/75 hover:bg-cyan-900/80 border-cyan-500/60 text-cyan-100 px-2.5 py-1 shadow-md flex items-center gap-1.5 shrink-0 transition"
+                          className={`rounded-xl border px-2.5 py-1 shadow-md flex items-center gap-1.5 shrink-0 transition ${
+                            isPausedInlineTop
+                              ? 'bg-amber-950/60 hover:bg-amber-900/70 border-amber-500/60 text-amber-200'
+                              : 'bg-cyan-950/75 hover:bg-cyan-900/80 border-cyan-500/60 text-cyan-100'
+                          }`}
                         >
-                          <span className="inline-block w-3 h-3 border-2 border-cyan-300 border-t-transparent rounded-full animate-spin shrink-0" />
+                          {isPausedInlineTop ? (
+                            <span className="text-xs shrink-0">⏸️</span>
+                          ) : (
+                            <span className="inline-block w-3 h-3 border-2 border-cyan-300 border-t-transparent rounded-full animate-spin shrink-0" />
+                          )}
                           <span className="text-xs">{t.job_icon || '⚙️'}</span>
                           <span className="font-bold text-[10.5px] text-white max-w-[190px] truncate">{t.title || 'Running...'}</span>
-                          {tot > 0 && (
-                            <span className="font-mono font-extrabold text-[10px] text-emerald-300 shrink-0">{pct}%</span>
+                          {isPausedInlineTop ? (
+                            <span className="font-mono font-extrabold text-[10px] text-amber-300 shrink-0">PAUSED</span>
+                          ) : (
+                            tot > 0 && (
+                              <span className="font-mono font-extrabold text-[10px] text-emerald-300 shrink-0">{pct}%</span>
+                            )
                           )}
                           {elapsedSec > 0 && (
-                            <span className="font-mono text-[10px] text-cyan-300 shrink-0">⏱️ {fmtEta(elapsedSec)}</span>
+                            <span className={`font-mono text-[10px] shrink-0 ${isPausedInlineTop ? 'text-slate-300' : 'text-cyan-300'}`}>⏱️ {fmtEta(elapsedSec)}</span>
                           )}
                         </button>
                       );
@@ -15693,7 +15864,7 @@ export default function App() {
                           </div>
                           <div className="flex flex-wrap gap-2">
                             <button onClick={() => fetch(`${NODE_API_BASE}/market/action`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'save_alert_settings', settings: alertCfg }) }).then((r) => r.json()).then((res) => { if (res && res.success) { pushNotification('Alert Settings Saved', 'Saved Market Alert thresholds & delivery method.', 'Settings', 'success'); } else { pushNotification('Save Alert Settings Failed', res?.error || 'Could not save alert settings.', 'Settings', 'error'); } }).catch((e) => pushNotification('Save Alert Settings Error', e.message, 'Settings', 'error'))} className={`px-3 py-1.5 rounded-xl font-bold text-xs ${skin.accentBtn}`}>💾 Save Alert Settings</button>
-                            <button onClick={() => fetch(`${NODE_API_BASE}/market/action`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'test_alert', settings: alertCfg }) }).then((r) => r.json()).then((res) => pushNotification(res.success ? 'Test Alert Sent' : 'Test Alert Notice', res.message || 'Done', 'Settings', res.success ? 'success' : 'warning'))} className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs font-semibold">🚀 Send Test Alert</button>
+                            <button onClick={() => fetch(`${NODE_API_BASE}/market/action`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'test_alert', settings: alertCfg }) }).then((r) => r.json().then((res) => ({ ok: r.ok, status: r.status, res }))).then(({ ok, status, res }) => { if (!ok || res?.success === false) { pushNotification('Test Alert Notice', res?.error || res?.message || `HTTP ${status}`, 'Settings', 'warning'); } else { pushNotification('Test Alert Sent', res?.message || 'Done', 'Settings', 'success'); } }).catch((err) => pushNotification('Test Alert Error', err?.message || 'Could not send test alert.', 'Settings', 'error'))} className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs font-semibold">🚀 Send Test Alert</button>
                           </div>
                         </div>
                       )}
@@ -15992,7 +16163,8 @@ export default function App() {
                           </div>
                           <div className="grid grid-cols-2 gap-2">
                             <button onClick={openLogsFolder} className="py-1.5 px-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs font-semibold text-sky-300">📂 Open Logs Folder</button>
-                            <button onClick={() => openHiddenPage('notification_history')} className="py-1.5 px-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs font-semibold text-slate-200">🔔 Notification Log</button>
+                            <button onClick={openLogsViewerModal} className="py-1.5 px-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-cyan-700/70 text-xs font-semibold text-cyan-300">📄 View / Download Logs</button>
+                            <button onClick={() => openHiddenPage('notification_history')} className="col-span-2 py-1.5 px-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs font-semibold text-slate-200">🔔 Notification Log</button>
                             <button onClick={() => setActivePage('about')} className="col-span-2 py-1.5 px-2.5 rounded-xl bg-emerald-950/70 hover:bg-emerald-900 border border-emerald-700 text-xs font-bold text-emerald-200">🔄 Open Check for Updates (v{updaterInfo.current_version || APP_VERSION})</button>
                           </div>
                         </div>
@@ -16073,15 +16245,17 @@ export default function App() {
                                   headers: { 'Content-Type': 'application/json' },
                                   body: JSON.stringify({ scraper_proxy_pool: [] }),
                                 })
-                                  .then((r) => r.json())
-                                  .then((res) => {
-                                    if (res && res.success && res.settings) {
+                                  .then((r) => r.json().then((res) => ({ ok: r.ok, status: r.status, res })))
+                                  .then(({ ok, status, res }) => {
+                                    if (ok && res && res.success && res.settings) {
                                       setScraperSettings(res.settings);
                                       setProxyStatuses([]);
                                       pushNotification('Proxy Pool Cleared', 'Scraper switched back to direct connection.', 'Settings', 'info');
+                                    } else {
+                                      pushNotification('Clear Proxy Pool Failed', res?.error || `HTTP ${status}`, 'Settings', 'error');
                                     }
                                   })
-                                  .catch(() => {})
+                                  .catch((err) => pushNotification('Clear Proxy Pool Error', err?.message || 'Could not clear proxy pool.', 'Settings', 'error'))
                                   .finally(() => setSavingScraperSettings(false));
                               }}
                               className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs font-semibold text-slate-300 disabled:opacity-50"
@@ -16206,14 +16380,16 @@ export default function App() {
                             headers: { 'Content-Type': 'application/json' },
                             body: JSON.stringify(next),
                           })
-                            .then((r) => r.json())
-                            .then((res) => {
-                              if (res?.success && res.status) {
+                            .then((r) => r.json().then((res) => ({ ok: r.ok, status: r.status, res })))
+                            .then(({ ok, status, res }) => {
+                              if (ok && res?.success && res.status) {
                                 setComputeStatus(res.status);
                                 pushNotification('Compute Settings Saved', `Mode: ${next.compute_mode} • Active OCR: ${res.status.active_ocr_provider}`, 'Compute', 'success');
+                              } else {
+                                pushNotification('Compute Settings Failed', res?.error || `HTTP ${status}`, 'Compute', 'error');
                               }
                             })
-                            .catch(() => {});
+                            .catch((err) => pushNotification('Compute Settings Error', err?.message || 'Could not save compute settings.', 'Compute', 'error'));
                         };
 
                         return (
@@ -16510,9 +16686,10 @@ export default function App() {
                                       cls: 'border-amber-500/30',
                                       items: [
                                         { lbl: '🧹 Clean & Dedupe Tracked Sets', mods: true, cls: 'bg-amber-600 hover:bg-amber-500 text-white border-amber-500', tip: 'Removes duplicate tracked-set and Set Directory rows (same TCDB SID/URL). MODIFIES tracked_sets & TCDB_Set_Directory.csv.', run: () => triggerJob('set_scraper', 'Clean & Dedupe Tracked Sets & Directory', 'deduplicate_tracked_sets', { estimated_total: Math.max(1, trackedSets.length) }) },
-                                        { lbl: '🗂️ Clean Ref Library Folders & Names', mods: true, cls: `${skin.accentBtn} border-transparent`, tip: 'Normalizes Reference_Library folder and image filenames to canonical Set/Subset naming. MODIFIES (renames) files on disk.', run: () => triggerJob('set_scraper', 'Clean Reference Library Folders & Filenames', 'clean_reference_library', { estimated_total: Math.max(1, trackedSets.length) }) },
-                                        { lbl: '🔧 Repair LL / CPC / Var CSVs', mods: true, cls: 'bg-slate-800 hover:bg-slate-700 border-slate-700 text-sky-300', tip: 'Repairs corrupted Set_Checklists CSV rows (Lineup Leaders, Card-Per-Case, Variations). MODIFIES checklist CSVs.', run: () => triggerJob('set_scraper', 'Repair Existing Checklist CSVs', 'repair_checklists', { estimated_total: Math.max(1, trackedSets.length) }) },
-                                        { lbl: '🔄 Sync Download Status', mods: true, cls: 'bg-emerald-700 hover:bg-emerald-600 text-white border-emerald-600', tip: 'One-way sync: marks checklist Front/Back download flags from images found in Reference_Library. MODIFIES checklist CSVs.', run: () => triggerJob('set_scraper', 'Sync Set Library Download Status', 'sync_set_library_status', { estimated_total: Math.max(1, trackedSets.length) }) },
+                                        { lbl: setLibActionBusy === 'clean_reference_library' ? '⏳ Cleaning Ref Library...' : '🗂️ Clean Ref Library Folders & Names', mods: true, busy: setLibActionBusy === 'clean_reference_library', cls: `${skin.accentBtn} border-transparent`, tip: 'Calls POST /api/set-library/action (clean_reference_library): normalizes Reference_Library folder and image filenames to canonical Set/Subset naming. MODIFIES (renames) files on disk.', run: () => runSetLibraryAction('clean_reference_library', 'Clean Reference Library') },
+                                        { lbl: setLibActionBusy === 'repair_checklists' ? '⏳ Repairing Checklists...' : '🔧 Repair LL / CPC / Var CSVs', mods: true, busy: setLibActionBusy === 'repair_checklists', cls: 'bg-slate-800 hover:bg-slate-700 border-slate-700 text-sky-300', tip: 'Calls POST /api/set-library/action (repair_checklists): repairs corrupted Set_Checklists CSV rows (Lineup Leaders, Card-Per-Case, Variations). MODIFIES checklist CSVs.', run: () => runSetLibraryAction('repair_checklists', 'Repair Checklists') },
+                                        { lbl: setLibActionBusy === 'sync_status' ? '⏳ Syncing Status...' : '🔄 Sync Download Status', mods: true, busy: setLibActionBusy === 'sync_status', cls: 'bg-emerald-700 hover:bg-emerald-600 text-white border-emerald-600', tip: 'Calls POST /api/set-library/action (sync_status): marks checklist Front/Back download flags from images found in Reference_Library. MODIFIES checklist CSVs.', run: () => runSetLibraryAction('sync_status', 'Sync Set Library Status') },
+                                        { lbl: setLibActionBusy === 'repair_directory' ? '⏳ Repairing Directory...' : '📊 Repair Set Directory CSV', mods: true, busy: setLibActionBusy === 'repair_directory', cls: 'bg-sky-900/90 hover:bg-sky-800 border-sky-600/80 text-sky-100', tip: 'Calls POST /api/set-library/action (repair_directory): repairs and standardizes Manufacturer, Year, Sport, and duplicate rows in TCDB_Set_Directory.csv locally (offline). MODIFIES TCDB_Set_Directory.csv.', run: () => runSetLibraryAction('repair_directory', 'Repair Set Directory') },
                                         { lbl: '♻️ Refresh Template Cache', mods: false, cls: 'bg-slate-800 hover:bg-slate-700 border-slate-700 text-cyan-300', tip: 'Invalidates the in-memory checklist/template/directory/inventory caches so the next read reloads from disk. Read-only (no files changed).', run: () => runDevAction('refresh_template_cache', 'Template Cache Refresh') },
                                       ],
                                     },
@@ -16547,9 +16724,9 @@ export default function App() {
                                       {sections.map((sec) => (
                                         <div key={sec.key} className={`p-2.5 rounded-xl bg-slate-900/60 border ${sec.cls} space-y-2`}>
                                           <div className="text-[11px] font-extrabold text-slate-200 uppercase tracking-wide">{sec.label}</div>
-                                          <div className="grid grid-cols-1 md:grid-cols-3 lg:grid-cols-5 gap-2">
+                                          <div className="grid grid-cols-1 md:grid-cols-3 lg:grid-cols-6 gap-2">
                                             {sec.items.map((it) => (
-                                              <button key={it.lbl} type="button" title={it.tip} onClick={it.run} className={`${btn} ${it.cls}`}>
+                                              <button key={it.tip} type="button" disabled={Boolean(it.busy)} title={it.tip} onClick={it.run} className={`${btn} ${it.cls} disabled:opacity-60`}>
                                                 {it.lbl}{modBadge(it.mods)}
                                               </button>
                                             ))}
@@ -17063,14 +17240,16 @@ export default function App() {
                               </div>
                             )}
                             <div className="text-[11px] font-extrabold text-fuchsia-200 uppercase tracking-wide">🧪 Diagnostics &amp; Dev Tools</div>
-                            <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-7 gap-2">
-                              <button onClick={() => fetch(`${NODE_API_BASE}/devtools/action`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'ast_audit' }) }).then((r) => r.json()).then((res) => { if (res.success) { setDevAuditResults(res.results || []); pushNotification('AST Audit Complete', `Checked ${(res.results || []).length} Python modules.`, 'DevTools', 'info'); } })} title="Parses every core Python module with ast.parse to catch syntax errors. Read-only." className="py-2 px-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs font-bold text-sky-300">🔍 Python AST Audit</button>
-                              <button onClick={() => fetch(`${NODE_API_BASE}/devtools/action`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'clear_cache' }) }).then((r) => r.json()).then((res) => pushNotification('Caches Cleared', res.message || 'Done', 'DevTools', 'warning'))} title="Deletes the checklist and visual feature .pkl cache files (rebuilt automatically on next use). MODIFIES (deletes) cache files." className="py-2 px-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs font-bold text-amber-300">🧹 Purge .pkl Caches</button>
-                              <button onClick={() => fetch(`${NODE_API_BASE}/devtools/action`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'cleanup_drivers' }) }).then((r) => r.json()).then((res) => pushNotification('Driver Cleanup', res.message || 'Done', 'DevTools', 'info'))} title="Terminates Chrome/UC driver processes registered by Tabulas that are left over from crashed scraper runs. Stops processes; no files changed." className="py-2 px-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs font-bold text-rose-300">🛑 Kill Orphan Drivers</button>
-                              <button onClick={() => fetch(`${NODE_API_BASE}/devtools/action`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'check_cardsight' }) }).then((r) => r.json()).then((res) => pushNotification('CardSightAI Check', res.message || 'Checked', 'DevTools', 'info'))} title="Checks whether CARDSIGHT_API_KEY is configured in the environment. Read-only; no network call." className="py-2 px-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs font-bold text-emerald-300">🤖 Check CardSightAI</button>
+                            <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2">
+                              <button onClick={() => fetch(`${NODE_API_BASE}/devtools/action`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'ast_audit' }) }).then((r) => r.json().then((res) => ({ ok: r.ok, status: r.status, res }))).then(({ ok, status, res }) => { if (ok && res?.success) { setDevAuditResults(res.results || []); pushNotification('AST Audit Complete', `Checked ${(res.results || []).length} Python modules.`, 'DevTools', 'info'); } else { pushNotification('AST Audit Failed', res?.error || `HTTP ${status}`, 'DevTools', 'error'); } }).catch((err) => pushNotification('AST Audit Error', err?.message || 'Could not run AST audit.', 'DevTools', 'error'))} title="Parses every core Python module with ast.parse to catch syntax errors. Read-only." className="py-2 px-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs font-bold text-sky-300">🔍 Python AST Audit</button>
+                              <button onClick={() => fetch(`${NODE_API_BASE}/devtools/action`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'clear_cache' }) }).then((r) => r.json().then((res) => ({ ok: r.ok, status: r.status, res }))).then(({ ok, status, res }) => { if (ok && res?.success !== false) { pushNotification('Caches Cleared', res?.message || 'Done', 'DevTools', 'warning'); } else { pushNotification('Clear Cache Failed', res?.error || `HTTP ${status}`, 'DevTools', 'error'); } }).catch((err) => pushNotification('Clear Cache Error', err?.message || 'Could not purge caches.', 'DevTools', 'error'))} title="Deletes the checklist and visual feature .pkl cache files (rebuilt automatically on next use). MODIFIES (deletes) cache files." className="py-2 px-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs font-bold text-amber-300">🧹 Purge .pkl Caches</button>
+                              <button onClick={() => fetch(`${NODE_API_BASE}/devtools/action`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'cleanup_drivers' }) }).then((r) => r.json().then((res) => ({ ok: r.ok, status: r.status, res }))).then(({ ok, status, res }) => { if (ok && res?.success !== false) { pushNotification('Driver Cleanup', res?.message || 'Done', 'DevTools', 'info'); } else { pushNotification('Driver Cleanup Failed', res?.error || `HTTP ${status}`, 'DevTools', 'error'); } }).catch((err) => pushNotification('Driver Cleanup Error', err?.message || 'Could not run driver cleanup.', 'DevTools', 'error'))} title="Terminates Chrome/UC driver processes registered by Tabulas that are left over from crashed scraper runs. Stops processes; no files changed." className="py-2 px-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs font-bold text-rose-300">🛑 Kill Orphan Drivers</button>
+                              <button onClick={() => fetch(`${NODE_API_BASE}/devtools/action`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'check_cardsight' }) }).then((r) => r.json().then((res) => ({ ok: r.ok, status: r.status, res }))).then(({ ok, status, res }) => { if (ok && res?.success !== false) { pushNotification('CardSightAI Check', res?.message || 'Checked', 'DevTools', 'info'); } else { pushNotification('CardSightAI Check Failed', res?.error || `HTTP ${status}`, 'DevTools', 'error'); } }).catch((err) => pushNotification('CardSightAI Check Error', err?.message || 'Could not check CardSightAI.', 'DevTools', 'error'))} title="Checks whether CARDSIGHT_API_KEY is configured in the environment. Read-only; no network call." className="py-2 px-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs font-bold text-emerald-300">🤖 Check CardSightAI</button>
                               <button onClick={() => triggerJob('system', 'System Maintenance & Housekeeping', 'system_maintenance', { estimated_total: 3 })} title="Prunes old logs, clears stale locks/temp files and verifies CSV/JSON integrity. MODIFIES logs/temp files." className="py-2 px-2.5 rounded-xl bg-emerald-950/80 hover:bg-emerald-800 border border-emerald-700 text-xs font-bold text-emerald-200">🛠️ System Maintenance</button>
                               <button onClick={() => pushNotification('Test Dev Notification', 'Verified adaptive fast auto-dismiss toast (max 3 stacked) + Notifications_History.csv archive.', 'DevTools', 'info')} title="Shows a sample toast notification (appends to Notifications_History.csv)." className="py-2 px-2.5 rounded-xl bg-fuchsia-950 hover:bg-fuchsia-900 border border-fuchsia-700 text-xs font-bold text-fuchsia-200">🔔 Emit Test Toast</button>
                               <button type="button" onClick={() => playCloudflareAlertChime()} title="Plays the Cloudflare manual-verification alert chime via the Web Audio API. Read-only." className="py-2 px-2.5 rounded-xl bg-amber-950/80 hover:bg-amber-900 border border-amber-700 text-xs font-bold text-amber-200">🎵 Test CF Chime</button>
+                              <button type="button" onClick={openLogsFolder} title={`Opens ${STORAGE_ROOT}\\Logs\\Logs\\ in File Explorer. Read-only.`} className="py-2 px-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs font-bold text-sky-300">📂 Open Logs Folder</button>
+                              <button type="button" onClick={openLogsViewerModal} title="Browse recent daily log files (GET /api/logs/list), preview tail content, and download directly (GET /api/logs/download). Read-only." className="py-2 px-2.5 rounded-xl bg-cyan-950/80 hover:bg-cyan-900 border border-cyan-600/80 text-xs font-bold text-cyan-200">📄 View / Download Logs</button>
                             </div>
                             {/* DEDICATED CARD ROTATION FIXER (NO RE-IDENTIFICATION — ROTATE + 8-CORNERS + RE-GRADE ONLY) */}
                             <div className="p-3 bg-slate-950/90 border border-cyan-500/35 rounded-xl flex flex-wrap items-center justify-between gap-2.5">
@@ -17144,8 +17323,8 @@ export default function App() {
                           extra={
                             !settingsLayout.telemetry?.collapsed && (
                               <div className="flex items-center gap-1.5">
-                                <button onClick={() => fetch(`${NODE_API_BASE}/rate-learner`).then((r) => r.json()).then((rl) => rl && setRateLearnerStats(rl)).catch(() => {})} className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-[11px] text-sky-300 font-semibold">🔄 Refresh</button>
-                                <button onClick={() => fetch(`${NODE_API_BASE}/devtools/action`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'reset_rate_learner' }) }).then((r) => r.json()).then((res) => { if (res.rateLearner) setRateLearnerStats(res.rateLearner); pushNotification('Rate Learner Reset', res.message || 'Reset complete.', 'DevTools', 'warning'); })} className="px-2.5 py-1 rounded-lg bg-rose-950/80 hover:bg-rose-800 border border-rose-700 text-rose-200 text-[11px] font-bold">♻️ Reset</button>
+                                <button onClick={() => fetch(`${NODE_API_BASE}/rate-learner`).then((r) => r.json().then((rl) => ({ ok: r.ok, status: r.status, rl }))).then(({ ok, status, rl }) => { if (!ok || rl?.success === false) { pushNotification('Rate Learner Refresh Failed', rl?.error || `HTTP ${status}`, 'DevTools', 'error'); return; } if (rl) setRateLearnerStats(rl); }).catch((err) => pushNotification('Rate Learner Refresh Failed', err?.message || 'Could not refresh rate learner telemetry.', 'DevTools', 'error'))} className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-[11px] text-sky-300 font-semibold">🔄 Refresh</button>
+                                <button onClick={() => fetch(`${NODE_API_BASE}/devtools/action`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'reset_rate_learner' }) }).then((r) => r.json().then((res) => ({ ok: r.ok, status: r.status, res }))).then(({ ok, status, res }) => { if (!ok || res?.success === false) { pushNotification('Rate Learner Reset Failed', res?.error || `HTTP ${status}`, 'DevTools', 'error'); return; } if (res.rateLearner) setRateLearnerStats(res.rateLearner); pushNotification('Rate Learner Reset', res.message || 'Reset complete.', 'DevTools', 'warning'); }).catch((err) => pushNotification('Rate Learner Reset Error', err?.message || 'Could not reset rate learner.', 'DevTools', 'error'))} className="px-2.5 py-1 rounded-lg bg-rose-950/80 hover:bg-rose-800 border border-rose-700 text-rose-200 text-[11px] font-bold">♻️ Reset</button>
                               </div>
                             )
                           }
@@ -17305,14 +17484,18 @@ export default function App() {
                               return;
                             }
                             fetch(`${NODE_API_BASE}/updater?includeArchived=true`)
-                              .then((r) => r.json())
-                              .then((d) => {
+                              .then((r) => r.json().then((d) => ({ ok: r.ok, status: r.status, d })))
+                              .then(({ ok, status, d }) => {
+                                if (!ok || d?.success === false) {
+                                  pushNotification('Archived Snapshots Error', d?.error || `HTTP ${status}`, 'Updater', 'error');
+                                  return;
+                                }
                                 if (d && Array.isArray(d.archived_snapshots)) {
                                   setArchivedRollbackSnaps(d.archived_snapshots);
                                   setShowArchivedRollbacks(true);
                                 }
                               })
-                              .catch(() => {});
+                              .catch((err) => pushNotification('Archived Snapshots Error', err?.message || 'Could not load archived rollback snapshots.', 'Updater', 'error'));
                           }}
                           className="text-xs text-sky-400 hover:text-sky-300 hover:underline font-semibold"
                         >
@@ -17797,9 +17980,21 @@ export default function App() {
                         <span className="font-bold text-white truncate">{c.Folder_Name}</span>
                         <button
                           onClick={() => {
+                            const prevCart = setCart;
                             const nextCart = setCart.filter((_, i) => i !== idx);
                             setSetCart(nextCart);
-                            fetch(`${NODE_API_BASE}/config/set-cart`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(nextCart) }).catch(() => {});
+                            fetch(`${NODE_API_BASE}/config/set-cart`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(nextCart) })
+                              .then((r) => r.json().then((res) => ({ ok: r.ok, status: r.status, res })))
+                              .then(({ ok, status, res }) => {
+                                if (!ok || res?.success === false) {
+                                  setSetCart(prevCart);
+                                  pushNotification('Remove Set Failed', res?.error || `HTTP ${status} saving set cart.`, 'Set Browser', 'error');
+                                }
+                              })
+                              .catch((err) => {
+                                setSetCart(prevCart);
+                                pushNotification('Remove Set Failed', err?.message || 'Could not remove set from cart.', 'Set Browser', 'error');
+                              });
                           }}
                           className="text-rose-400 hover:text-rose-200 text-[10px]"
                         >
@@ -17839,9 +18034,17 @@ export default function App() {
                   </button>
                   <button
                     onClick={() => {
-                      setSetCart([]);
-                      fetch(`${NODE_API_BASE}/config/set-cart`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify([]) }).catch(() => {});
-                      pushNotification('Set Cart Cleared', 'Emptied tcdb_set_cart.json.', 'Set Browser', 'info');
+                      fetch(`${NODE_API_BASE}/config/set-cart`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify([]) })
+                        .then((r) => r.json().then((res) => ({ ok: r.ok, status: r.status, res })))
+                        .then(({ ok, status, res }) => {
+                          if (!ok || res?.success === false) {
+                            pushNotification('Clear Cart Failed', res?.error || `HTTP ${status} clearing set cart.`, 'Set Browser', 'error');
+                            return;
+                          }
+                          setSetCart([]);
+                          pushNotification('Set Cart Cleared', 'Emptied tcdb_set_cart.json.', 'Set Browser', 'info');
+                        })
+                        .catch((err) => pushNotification('Clear Cart Failed', err?.message || 'Could not clear tcdb_set_cart.json.', 'Set Browser', 'error'));
                     }}
                     className="w-full py-1.5 rounded-xl bg-rose-950/70 hover:bg-rose-800 text-rose-200 border border-rose-800 text-xs font-semibold"
                   >
@@ -17860,6 +18063,140 @@ export default function App() {
           )}
         </div>
       </div>
+
+      {showLogsModal && (
+        <div
+          className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4"
+          onClick={() => setShowLogsModal(false)}
+        >
+          <div
+            className={`w-full max-w-5xl max-h-[85vh] ${skin.cardBg} border border-cyan-500/40 rounded-2xl shadow-2xl flex flex-col overflow-hidden`}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className={`px-4 py-3 border-b ${skin.border} flex flex-wrap items-center justify-between gap-2 shrink-0`}>
+              <div className="min-w-0">
+                <div className="text-sm font-extrabold text-cyan-200">📄 In-App Log Viewer &amp; Downloader</div>
+                <div className="text-[11px] font-mono text-slate-400 truncate">
+                  {logsDirPath || `${STORAGE_ROOT}\\Logs\\Logs`} • {logFilesList.length} recent file(s)
+                </div>
+              </div>
+              <div className="flex items-center gap-2">
+                <input
+                  value={logsSearch}
+                  onChange={(e) => setLogsSearch(e.target.value)}
+                  placeholder="Filter logs..."
+                  className="bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-1 text-xs text-slate-200 w-44"
+                />
+                <button
+                  type="button"
+                  disabled={logsLoading}
+                  onClick={fetchLogsList}
+                  className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs font-semibold text-sky-300 disabled:opacity-50"
+                >
+                  {logsLoading ? '⏳ Loading...' : '🔄 Refresh'}
+                </button>
+                <button
+                  type="button"
+                  onClick={openLogsFolder}
+                  className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs font-semibold text-slate-200"
+                >
+                  📂 Open Folder
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setShowLogsModal(false)}
+                  className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-rose-900 border border-slate-700 text-xs font-bold text-slate-300"
+                >
+                  ✖
+                </button>
+              </div>
+            </div>
+            <div className="flex-1 min-h-0 grid grid-cols-1 lg:grid-cols-12 divide-y lg:divide-y-0 lg:divide-x divide-slate-800 overflow-hidden">
+              <div className="lg:col-span-5 overflow-y-auto p-2.5 space-y-1.5 max-h-[65vh]">
+                {(() => {
+                  const q = logsSearch.trim().toLowerCase();
+                  const filtered = q
+                    ? logFilesList.filter((f) => `${f.name || ''} ${f.relPath || ''} ${f.modified || ''}`.toLowerCase().includes(q))
+                    : logFilesList;
+                  if (logsLoading && logFilesList.length === 0) {
+                    return <div className="text-xs text-slate-400 text-center py-8">Loading recent logs...</div>;
+                  }
+                  if (filtered.length === 0) {
+                    return <div className="text-xs text-slate-500 text-center py-8">No matching .log files found.</div>;
+                  }
+                  return filtered.map((f) => {
+                    const isSel = selectedLogFile?.relPath === f.relPath;
+                    const dlUrl = `${NODE_API_BASE}/logs/download?file=${encodeURIComponent(f.relPath)}`;
+                    return (
+                      <div
+                        key={f.relPath}
+                        className={`p-2 rounded-xl border text-xs transition ${
+                          isSel
+                            ? 'bg-cyan-950/70 border-cyan-500/70 text-white'
+                            : 'bg-slate-950/80 border-slate-800 hover:border-slate-700 text-slate-200'
+                        }`}
+                      >
+                        <div className="flex items-start justify-between gap-2">
+                          <button
+                            type="button"
+                            onClick={() => previewLogFile(f)}
+                            className="text-left min-w-0 flex-1"
+                            title={f.fullPath || f.relPath}
+                          >
+                            <div className="font-mono font-bold text-[11px] truncate text-cyan-200">{f.name}</div>
+                            <div className="text-[10px] font-mono text-slate-400 truncate">
+                              {f.relPath} • {f.sizeKb} KB • {f.modified}
+                            </div>
+                          </button>
+                          <div className="flex items-center gap-1 shrink-0">
+                            <button
+                              type="button"
+                              onClick={() => previewLogFile(f)}
+                              className="px-2 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-[10px] font-bold text-sky-300"
+                              title="Preview log tail in modal"
+                            >
+                              👁
+                            </button>
+                            <a
+                              href={dlUrl}
+                              download={f.name}
+                              className="px-2 py-1 rounded-lg bg-emerald-950 hover:bg-emerald-800 border border-emerald-700/70 text-[10px] font-bold text-emerald-200"
+                              title={`Download ${f.name}`}
+                            >
+                              ⬇
+                            </a>
+                          </div>
+                        </div>
+                      </div>
+                    );
+                  });
+                })()}
+              </div>
+              <div className="lg:col-span-7 flex flex-col min-h-0 bg-slate-950/90 max-h-[65vh]">
+                <div className="px-3 py-2 border-b border-slate-800 flex items-center justify-between gap-2 text-xs shrink-0">
+                  <span className="font-mono text-slate-300 truncate">
+                    {selectedLogFile ? selectedLogFile.relPath : 'Select a log file to preview or download'}
+                  </span>
+                  {selectedLogFile && (
+                    <a
+                      href={`${NODE_API_BASE}/logs/download?file=${encodeURIComponent(selectedLogFile.relPath)}`}
+                      download={selectedLogFile.name}
+                      className="px-2.5 py-1 rounded-lg bg-emerald-700 hover:bg-emerald-600 text-white text-[11px] font-bold shrink-0"
+                    >
+                      ⬇ Download {selectedLogFile.name}
+                    </a>
+                  )}
+                </div>
+                <pre className="flex-1 overflow-auto p-3 text-[11px] font-mono text-slate-300 whitespace-pre-wrap break-words leading-relaxed">
+                  {logPreviewLoading
+                    ? 'Loading log preview...'
+                    : selectedLogContent || 'Click any log file on the left to inspect its latest lines, or click ⬇ to download the complete file.'}
+                </pre>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
 
       {showSplitterStudio && pendingSplitterReviews.length > 0 && (
         <MultiCardSplitterReviewStudio
