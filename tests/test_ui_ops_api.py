@@ -116,14 +116,33 @@ def test_reconcile_downloads_endpoint_dry_run_and_apply(tmp_path, monkeypatch):
     monkeypatch.setattr(hub, "REVIEWED_CARDS_DIR", reviewed_dir)
     monkeypatch.setattr(hub, "_log_ui_action_to_file", lambda *_a, **_kw: None)
 
-    # 1. Dry-run preview
-    status_dry, data_dry = _invoke_post(
+    # 1. Async dry-run preview returns job_id + task_id immediately and registers in Task Monitor
+    status_dry, start_dry = _invoke_post(
         hub,
         "/api/maintenance/reconcile-downloads",
         {"dry_run": True, "apply": False, "include_reviewed": True},
     )
     assert status_dry == 200
-    assert data_dry["success"] is True
+    assert start_dry["success"] is True
+    assert start_dry["async"] is True
+    assert start_dry["job_id"].startswith("rec_")
+    assert start_dry["task_id"].startswith("inline_")
+
+    import time
+    data_dry = None
+    for _ in range(100):
+        st_poll, poll_res = _invoke_get(
+            hub, f"/api/maintenance/reconcile-downloads/status?job_id={start_dry['job_id']}"
+        )
+        assert st_poll == 200
+        if poll_res.get("status") == "COMPLETED":
+            data_dry = poll_res.get("result")
+            assert any("[Reconcile]" in ln for ln in (poll_res.get("logs") or []))
+            break
+        time.sleep(0.05)
+
+    assert data_dry is not None, "Dry-run reconcile background job did not complete in time"
+    assert data_dry["ok"] is True
     assert data_dry["dry_run"] is True
     assert data_dry["applied"] is False
     assert data_dry["checked_rows"] == 2
@@ -137,14 +156,29 @@ def test_reconcile_downloads_endpoint_dry_run_and_apply(tmp_path, monkeypatch):
     assert dry_rows[0]["Front_Downloaded"] == "True"
     assert dry_rows[1]["Front_Downloaded"] == "False"
 
-    # 2. Apply fixes atomically
-    status_app, data_app = _invoke_post(
+    # 2. Async apply fixes atomically
+    status_app, start_app = _invoke_post(
         hub,
         "/api/maintenance/reconcile-downloads",
         {"dry_run": False, "apply": True, "include_reviewed": True},
     )
     assert status_app == 200
-    assert data_app["success"] is True
+    assert start_app["success"] is True
+    assert start_app["job_id"].startswith("rec_")
+
+    data_app = None
+    for _ in range(100):
+        st_poll, poll_res = _invoke_get(
+            hub, f"/api/maintenance/reconcile-downloads/status?job_id={start_app['job_id']}"
+        )
+        assert st_poll == 200
+        if poll_res.get("status") == "COMPLETED":
+            data_app = poll_res.get("result")
+            break
+        time.sleep(0.05)
+
+    assert data_app is not None, "Apply reconcile background job did not complete in time"
+    assert data_app["ok"] is True
     assert data_app["applied"] is True
     assert data_app["csv_written"] is True
     assert data_app["fixed_count"] >= 2

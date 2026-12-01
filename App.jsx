@@ -5568,7 +5568,130 @@ export default function App() {
   const [liveLanes, setLiveLanes] = useState({});
   const [liveLogs, setLiveLogs] = useState({});
   const [liveInlineTasks, setLiveInlineTasks] = useState([]);
+  const [resumableCheckpoints, setResumableCheckpoints] = useState([]);
+  const [lanePendingAction, setLanePendingAction] = useState({});
+  const [checkpointActionBusy, setCheckpointActionBusy] = useState({});
   const [localActiveTasks, setLocalActiveTasks] = useState([]);
+
+  const syncLanesPayload = (lanesData) => {
+    if (!lanesData || typeof lanesData !== 'object') return;
+    if (lanesData.lanes) setLiveLanes(lanesData.lanes);
+    if (lanesData.logs) setLiveLogs(lanesData.logs);
+    if (Array.isArray(lanesData.inline_tasks)) setLiveInlineTasks(lanesData.inline_tasks);
+    if (Array.isArray(lanesData.resumable_checkpoints)) setResumableCheckpoints(lanesData.resumable_checkpoints);
+  };
+
+  const handlePauseLane = (laneKey) => {
+    if (!laneKey) return;
+    setLanePendingAction((prev) => ({ ...prev, [laneKey]: 'pausing' }));
+    fetch(`${NODE_API_BASE}/jobs/pause`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ lane: laneKey }),
+    })
+      .then((r) => r.json())
+      .then((res) => {
+        if (res?.lanes) syncLanesPayload(res.lanes);
+      })
+      .catch(() => {})
+      .finally(() => {
+        setLanePendingAction((prev) => {
+          const next = { ...prev };
+          delete next[laneKey];
+          return next;
+        });
+      });
+  };
+
+  const handleStopLane = (laneKey, extraBody = null) => {
+    const keyId = laneKey || extraBody?.task_id || '';
+    if (!keyId) return;
+    setLanePendingAction((prev) => ({ ...prev, [keyId]: 'stopping' }));
+    const bodyObj = extraBody ? { ...extraBody } : { lane: laneKey };
+    fetch(`${NODE_API_BASE}/jobs/stop`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(bodyObj),
+    })
+      .then((r) => r.json())
+      .then((res) => {
+        if (res?.lanes) syncLanesPayload(res.lanes);
+      })
+      .catch(() => {})
+      .finally(() => {
+        setLanePendingAction((prev) => {
+          const next = { ...prev };
+          delete next[keyId];
+          return next;
+        });
+      });
+  };
+
+  const handleResumeCheckpoint = (cp) => {
+    const cpId = cp?.checkpoint_id;
+    if (!cpId) return;
+    setCheckpointActionBusy((prev) => ({ ...prev, [cpId]: 'resuming' }));
+    fetch(`${NODE_API_BASE}/jobs/resume-checkpoint`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ checkpoint_id: cpId }),
+    })
+      .then((r) => r.json())
+      .then((res) => {
+        if (!res || !res.success) {
+          pushNotification('Resume Error', res?.error || 'Could not resume checkpoint.', 'Task Monitor', 'error');
+          return;
+        }
+        if (res.lanes) syncLanesPayload(res.lanes);
+        pushNotification(
+          'Checkpoint Resumed',
+          `Resumed ${cp.label || cp.job_type}${cp.batch_name ? ` (${cp.batch_name})` : ''}.`,
+          'Task Monitor',
+          'success'
+        );
+      })
+      .catch((err) => {
+        pushNotification('Resume Error', err?.message || 'Network error resuming checkpoint.', 'Task Monitor', 'error');
+      })
+      .finally(() => {
+        setCheckpointActionBusy((prev) => {
+          const next = { ...prev };
+          delete next[cpId];
+          return next;
+        });
+      });
+  };
+
+  const handleDiscardCheckpoint = (cp) => {
+    const cpId = cp?.checkpoint_id;
+    if (!cpId) return;
+    setCheckpointActionBusy((prev) => ({ ...prev, [cpId]: 'discarding' }));
+    fetch(`${NODE_API_BASE}/jobs/discard-checkpoint`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ checkpoint_id: cpId }),
+    })
+      .then((r) => r.json())
+      .then((res) => {
+        if (!res || !res.success) {
+          pushNotification('Discard Error', res?.error || 'Could not discard checkpoint.', 'Task Monitor', 'error');
+          return;
+        }
+        if (Array.isArray(res.checkpoints)) setResumableCheckpoints(res.checkpoints);
+        if (res.lanes) syncLanesPayload(res.lanes);
+        pushNotification('Checkpoint Discarded', `Removed saved checkpoint for ${cp.label || cp.job_type}.`, 'Task Monitor', 'info');
+      })
+      .catch((err) => {
+        pushNotification('Discard Error', err?.message || 'Network error discarding checkpoint.', 'Task Monitor', 'error');
+      })
+      .finally(() => {
+        setCheckpointActionBusy((prev) => {
+          const next = { ...prev };
+          delete next[cpId];
+          return next;
+        });
+      });
+  };
 
   const startLocalTask = (jobType, title, icon = '✂️') => {
     const taskId = `local_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
@@ -5866,13 +5989,63 @@ export default function App() {
   const [reconcileSetFilter, setReconcileSetFilter] = useState('');
   const [reconcileIncludeReviewed, setReconcileIncludeReviewed] = useState(true);
   const [reconcileResult, setReconcileResult] = useState(null);
+  const [reconcileProgress, setReconcileProgress] = useState(null);
+  const [reconcileError, setReconcileError] = useState('');
   const [reconcileConfirmApply, setReconcileConfirmApply] = useState(false);
+  const reconcilePollTimerRef = useRef(null);
   const [devOpsStatsBanner, setDevOpsStatsBanner] = useState('');
 
+  useEffect(() => () => {
+    if (reconcilePollTimerRef.current) {
+      clearInterval(reconcilePollTimerRef.current);
+      reconcilePollTimerRef.current = null;
+    }
+  }, []);
+
+  const _finalizeReconcilePayload = (resPayload, applyFixes) => {
+    setReconcileResult(resPayload);
+    setReconcileProgress(null);
+    setReconcileError('');
+    setReconcileBusy(false);
+    setReconcileApplying(false);
+    if (applyFixes) {
+      refreshAllHubData();
+      pushNotification(
+        'Reconciliation Applied',
+        `Fixed ${resPayload.fixed_count || 0} row(s) (cleared ${resPayload.cleared_stale_flags_count || 0} stale, synced ${resPayload.synced_missing_flags_count || 0} missing).`,
+        'Maintenance',
+        'success'
+      );
+    } else {
+      pushNotification(
+        'Reconcile Dry-Run Complete',
+        `Checked ${resPayload.checked_rows || 0} row(s) & ${resPayload.checked_files || 0} file(s): ${resPayload.missing_on_disk_count || 0} missing on disk, ${resPayload.unmarked_on_checklist_count || 0} unmarked in checklist, ${resPayload.unaccounted_on_disk_count || 0} orphaned.`,
+        'Maintenance',
+        (resPayload.missing_on_disk_count || 0) + (resPayload.unmarked_on_checklist_count || 0) > 0 ? 'warning' : 'success'
+      );
+    }
+  };
+
   const runDownloadReconciliation = (applyFixes = false) => {
+    if (reconcilePollTimerRef.current) {
+      clearInterval(reconcilePollTimerRef.current);
+      reconcilePollTimerRef.current = null;
+    }
+    setReconcileError('');
+    setReconcileConfirmApply(false);
     if (applyFixes) setReconcileApplying(true);
     else setReconcileBusy(true);
-    setReconcileConfirmApply(false);
+    setReconcileProgress({
+      status: 'RUNNING',
+      phase: 'starting',
+      checked_rows: 0,
+      total_rows: 0,
+      checked_files: 0,
+      current_set: reconcileSetFilter || 'Initializing...',
+      percent: 5,
+      detail: 'Starting two-way download <-> checklist reconciliation...',
+    });
+
     return fetch(`${NODE_API_BASE}/maintenance/reconcile-downloads`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -5883,36 +6056,99 @@ export default function App() {
         include_reviewed: Boolean(reconcileIncludeReviewed),
       }),
     })
-      .then((r) => r.json())
+      .then(async (r) => {
+        let data = null;
+        try {
+          data = await r.json();
+        } catch (_parseErr) {
+          throw new Error(`Invalid JSON response from server (HTTP ${r.status}).`);
+        }
+        if (!r.ok || !data || !data.success) {
+          throw new Error(data?.error || `Reconciliation request failed (HTTP ${r.status}).`);
+        }
+        return data;
+      })
       .then((res) => {
-        if (!res || !res.success) {
-          pushNotification('Reconcile Error', res?.error || 'Download ↔ Checklist reconciliation failed.', 'Maintenance', 'error');
+        if (res.job_id && (res.running || res.status === 'RUNNING' || res.async)) {
+          const jid = res.job_id;
+          const pollOnce = () => {
+            fetch(`${NODE_API_BASE}/maintenance/reconcile-downloads/status?job_id=${encodeURIComponent(jid)}`)
+              .then(async (pr) => {
+                let pdata = null;
+                try {
+                  pdata = await pr.json();
+                } catch (_pe) {
+                  throw new Error(`Invalid status response (HTTP ${pr.status}).`);
+                }
+                return pdata;
+              })
+              .then((st) => {
+                if (!st || typeof st !== 'object') return;
+                setReconcileProgress({
+                  status: st.status || 'RUNNING',
+                  phase: st.phase || 'running',
+                  checked_rows: st.checked_rows || 0,
+                  total_rows: st.total_rows || 0,
+                  checked_files: st.checked_files || 0,
+                  current_set: st.current_set || '',
+                  percent: st.percent || 0,
+                  detail: st.detail || '',
+                });
+                if (st.status === 'COMPLETED' && st.result) {
+                  if (reconcilePollTimerRef.current) {
+                    clearInterval(reconcilePollTimerRef.current);
+                    reconcilePollTimerRef.current = null;
+                  }
+                  _finalizeReconcilePayload(st.result, applyFixes);
+                } else if (st.status === 'FAILED') {
+                  if (reconcilePollTimerRef.current) {
+                    clearInterval(reconcilePollTimerRef.current);
+                    reconcilePollTimerRef.current = null;
+                  }
+                  const errMsg = st.error || 'Download ↔ Checklist reconciliation failed.';
+                  setReconcileError(errMsg);
+                  setReconcileProgress(null);
+                  setReconcileBusy(false);
+                  setReconcileApplying(false);
+                  pushNotification('Reconcile Error', errMsg, 'Maintenance', 'error');
+                } else if (st.status === 'STOPPED') {
+                  if (reconcilePollTimerRef.current) {
+                    clearInterval(reconcilePollTimerRef.current);
+                    reconcilePollTimerRef.current = null;
+                  }
+                  setReconcileError('Reconciliation stopped early — saved a resumable checkpoint in Live Task Monitor.');
+                  setReconcileProgress(null);
+                  setReconcileBusy(false);
+                  setReconcileApplying(false);
+                  pushNotification('Reconcile Stopped', 'Saved resumable checkpoint in Live Task Monitor.', 'Maintenance', 'warning');
+                }
+              })
+              .catch((pollErr) => {
+                if (reconcilePollTimerRef.current) {
+                  clearInterval(reconcilePollTimerRef.current);
+                  reconcilePollTimerRef.current = null;
+                }
+                const errMsg = pollErr?.message || 'Error polling reconciliation status.';
+                setReconcileError(errMsg);
+                setReconcileProgress(null);
+                setReconcileBusy(false);
+                setReconcileApplying(false);
+                pushNotification('Reconcile Error', errMsg, 'Maintenance', 'error');
+              });
+          };
+          pollOnce();
+          reconcilePollTimerRef.current = setInterval(pollOnce, 500);
           return;
         }
-        setReconcileResult(res);
-        if (applyFixes) {
-          refreshAllHubData();
-          pushNotification(
-            'Reconciliation Applied',
-            `Fixed ${res.fixed_count || 0} row(s) (cleared ${res.cleared_stale_flags_count || 0} stale, synced ${res.synced_missing_flags_count || 0} missing).`,
-            'Maintenance',
-            'success'
-          );
-        } else {
-          pushNotification(
-            'Reconcile Dry-Run Complete',
-            `Checked ${res.checked_rows || 0} row(s) & ${res.checked_files || 0} file(s): ${res.missing_on_disk_count || 0} missing on disk, ${res.unmarked_on_checklist_count || 0} unmarked in checklist, ${res.unaccounted_on_disk_count || 0} orphaned.`,
-            'Maintenance',
-            (res.missing_on_disk_count || 0) + (res.unmarked_on_checklist_count || 0) > 0 ? 'warning' : 'success'
-          );
-        }
+        _finalizeReconcilePayload(res.result || res, applyFixes);
       })
       .catch((err) => {
-        pushNotification('Reconcile Error', err?.message || 'Network error running reconciliation.', 'Maintenance', 'error');
-      })
-      .finally(() => {
+        const errMsg = err?.message || 'Network error running reconciliation.';
+        setReconcileError(errMsg);
+        setReconcileProgress(null);
         setReconcileBusy(false);
         setReconcileApplying(false);
+        pushNotification('Reconcile Error', errMsg, 'Maintenance', 'error');
       });
   };
 
@@ -6652,6 +6888,9 @@ export default function App() {
           setLiveLanes(d.lanes);
           setLiveLogs(d.logs || {});
           setLiveInlineTasks(Array.isArray(d.inline_tasks) ? d.inline_tasks : []);
+          if (Array.isArray(d.resumable_checkpoints)) {
+            setResumableCheckpoints(d.resumable_checkpoints);
+          }
 
           // Deduplicated Cloudflare Manual Action Audio Alert (plays once per new cloudflare_captcha_ts)
           let cfAlertObj = (d.cloudflare_alert && d.cloudflare_alert.needed)
@@ -7848,19 +8087,14 @@ export default function App() {
                       <div className="flex items-center gap-1 shrink-0">
                         {isRun && (
                           <button
+                            disabled={Boolean(lanePendingAction[lk])}
                             onClick={(e) => {
                               e.stopPropagation();
-                              fetch(`${NODE_API_BASE}/jobs/pause`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ lane: lk }) })
-                                .then((r) => r.json())
-                                .then((res) => {
-                                  if (res?.lanes?.lanes) setLiveLanes(res.lanes.lanes);
-                                  if (res?.lanes?.logs) setLiveLogs(res.lanes.logs);
-                                })
-                                .catch(() => {});
+                              handlePauseLane(lk);
                             }}
-                            className="px-2 py-0.5 rounded bg-amber-700/90 text-amber-50 hover:bg-amber-600 font-bold shrink-0"
+                            className="px-2 py-0.5 rounded bg-amber-700/90 text-amber-50 hover:bg-amber-600 disabled:opacity-60 font-bold shrink-0"
                           >
-                            Pause
+                            {lanePendingAction[lk] === 'pausing' ? '⏳ Saving checkpoint...' : 'Pause'}
                           </button>
                         )}
                         {isPaused && (
@@ -7870,8 +8104,7 @@ export default function App() {
                               fetch(`${NODE_API_BASE}/jobs/resume`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ lane: lk }) })
                                 .then((r) => r.json())
                                 .then((res) => {
-                                  if (res?.lanes?.lanes) setLiveLanes(res.lanes.lanes);
-                                  if (res?.lanes?.logs) setLiveLogs(res.lanes.logs);
+                                  if (res?.lanes) syncLanesPayload(res.lanes);
                                 })
                                 .catch(() => {});
                             }}
@@ -7881,13 +8114,14 @@ export default function App() {
                           </button>
                         )}
                         <button
+                          disabled={Boolean(lanePendingAction[lk])}
                           onClick={(e) => {
                             e.stopPropagation();
-                            fetch(`${NODE_API_BASE}/jobs/stop`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ lane: lk }) }).catch(() => {});
+                            handleStopLane(lk);
                           }}
-                          className="px-2 py-0.5 rounded bg-rose-900/90 text-rose-100 hover:bg-rose-700 font-bold shrink-0"
+                          className="px-2 py-0.5 rounded bg-rose-900/90 text-rose-100 hover:bg-rose-700 disabled:opacity-60 font-bold shrink-0"
                         >
-                          Stop
+                          {lanePendingAction[lk] === 'stopping' ? '⏳ Saving checkpoint...' : 'Stop'}
                         </button>
                       </div>
                     </div>
@@ -8004,24 +8238,14 @@ export default function App() {
                     </span>
                     {canStop && (
                       <button
+                        disabled={Boolean(lanePendingAction[tid])}
                         onClick={(e) => {
                           e.stopPropagation();
-                          fetch(`${NODE_API_BASE}/jobs/stop`, {
-                            method: 'POST',
-                            headers: { 'Content-Type': 'application/json' },
-                            body: JSON.stringify({ task_id: tid, job_type: t.job_type || '' }),
-                          })
-                            .then((r) => r.json())
-                            .then((res) => {
-                              if (res?.lanes?.lanes) setLiveLanes(res.lanes.lanes);
-                              if (res?.lanes?.logs) setLiveLogs(res.lanes.logs);
-                              if (Array.isArray(res?.lanes?.inline_tasks)) setLiveInlineTasks(res.lanes.inline_tasks);
-                            })
-                            .catch(() => {});
+                          handleStopLane(null, { task_id: tid, job_id: t.job_id || '', job_type: t.job_type || '' });
                         }}
-                        className="px-2 py-0.5 rounded bg-rose-900/90 text-rose-100 hover:bg-rose-700 font-bold shrink-0"
+                        className="px-2 py-0.5 rounded bg-rose-900/90 text-rose-100 hover:bg-rose-700 disabled:opacity-60 font-bold shrink-0"
                       >
-                        Stop
+                        {lanePendingAction[tid] === 'stopping' ? '⏳ Saving checkpoint...' : 'Stop'}
                       </button>
                     )}
                   </div>
@@ -8100,6 +8324,86 @@ export default function App() {
             </div>
           );
         })()}
+
+        {/* Resumable Checkpoints Section (Any Paused or Stopped Job) */}
+        {Array.isArray(resumableCheckpoints) && resumableCheckpoints.length > 0 && (
+          <div className="p-2.5 rounded-xl bg-amber-950/35 border border-amber-500/45 space-y-2 shrink-0">
+            <div className="flex items-center justify-between gap-2 text-[11px]">
+              <span className="font-extrabold text-amber-200 uppercase tracking-wide">
+                💾 Resumable Checkpoints ({resumableCheckpoints.length})
+              </span>
+              <span className="text-[10px] text-amber-300/80">One-click resume skips completed items</span>
+            </div>
+            <div className="space-y-1.5 max-h-40 overflow-y-auto pr-0.5">
+              {resumableCheckpoints.map((cp) => {
+                const cpId = cp.checkpoint_id;
+                const prog = cp.progress || {};
+                const doneN = safeNum(prog.done, 0);
+                const totN = safeNum(prog.total, 0);
+                const pctN = totN > 0 ? Math.min(100, Math.round((doneN / totN) * 100)) : 0;
+                const busyState = checkpointActionBusy[cpId];
+                const reasonLabel = cp.reason === 'cloudflare_paused'
+                  ? '🔔 CF Paused'
+                  : (cp.reason === 'paused' ? '⏸️ Paused' : '⏹️ Stopped');
+                return (
+                  <div
+                    key={cpId}
+                    className="p-2 rounded-lg bg-slate-950/85 border border-amber-500/30 flex flex-col gap-1 text-[10.5px]"
+                  >
+                    <div className="flex items-start justify-between gap-2 min-w-0">
+                      <div className="min-w-0 flex-1">
+                        <div className="font-bold text-white truncate" title={cp.label || cp.job_type}>
+                          {cp.label || cp.job_type}
+                        </div>
+                        <div className="flex flex-wrap items-center gap-1.5 text-[10px] text-slate-400 font-mono mt-0.5">
+                          <span className="px-1.5 py-0.2 rounded bg-amber-900/60 text-amber-200 border border-amber-500/40">
+                            {reasonLabel}
+                          </span>
+                          <span className="text-cyan-300">{cp.job_type}</span>
+                          {cp.batch_name && <span className="text-slate-200 truncate max-w-[160px]" title={cp.batch_name}>• {cp.batch_name}</span>}
+                          <span className="text-emerald-300 font-bold">
+                            {doneN.toLocaleString()} / {Math.max(totN, doneN).toLocaleString()}
+                          </span>
+                          {cp.saved_at && <span className="text-slate-500">• {cp.saved_at.replace('T', ' ')}</span>}
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-1 shrink-0">
+                        <button
+                          type="button"
+                          disabled={Boolean(busyState)}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            handleResumeCheckpoint(cp);
+                          }}
+                          className="px-2 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white font-extrabold text-[10px] shadow-sm"
+                        >
+                          {busyState === 'resuming' ? '⏳ Resuming...' : '▶ Resume'}
+                        </button>
+                        <button
+                          type="button"
+                          disabled={Boolean(busyState)}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            handleDiscardCheckpoint(cp);
+                          }}
+                          title="Discard this saved checkpoint"
+                          className="px-2 py-1 rounded-lg bg-slate-800 hover:bg-rose-800 disabled:opacity-50 text-slate-300 hover:text-white font-bold text-[10px]"
+                        >
+                          {busyState === 'discarding' ? '…' : '✕ Discard'}
+                        </button>
+                      </div>
+                    </div>
+                    {totN > 0 && (
+                      <div className="w-full h-1 bg-slate-900 rounded-full overflow-hidden">
+                        <div className="h-full bg-amber-400" style={{ width: `${pctN}%` }} />
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        )}
 
         {/* Live Lane Terminal Output (with Proxy / Hardblock / Cloudflare Alert Highlighting) */}
         <div className="flex-1 min-h-0 bg-slate-950 border border-slate-800 rounded-xl p-3 text-[11px] font-mono text-emerald-300 overflow-y-auto whitespace-pre-wrap break-words space-y-0.5 select-text">
@@ -15559,23 +15863,73 @@ export default function App() {
                                             )}
                                           </div>
                                         </div>
+                                        {reconcileError && (
+                                          <div className="px-3 py-2 rounded-lg bg-rose-950/90 border border-rose-500/70 text-rose-100 text-[11px] flex items-start justify-between gap-2">
+                                            <div className="min-w-0 flex-1 break-words">
+                                              <span className="font-extrabold text-rose-300 mr-1.5">⚠️ Reconciliation Error:</span>
+                                              <span>{reconcileError}</span>
+                                            </div>
+                                            <button
+                                              type="button"
+                                              onClick={() => setReconcileError('')}
+                                              className="text-rose-300 hover:text-white shrink-0 font-bold"
+                                              title="Dismiss error"
+                                            >
+                                              ✖
+                                            </button>
+                                          </div>
+                                        )}
+                                        {(reconcileBusy || reconcileApplying) && (
+                                          <div className="p-2.5 rounded-lg bg-slate-950/90 border border-emerald-500/50 space-y-1.5 text-[11px]">
+                                            <div className="flex items-center justify-between gap-2">
+                                              <div className="flex items-center gap-2 min-w-0">
+                                                <span className="inline-block w-3.5 h-3.5 rounded-full border-2 border-emerald-400 border-t-transparent animate-spin shrink-0" />
+                                                <span className="font-bold text-emerald-200 truncate">
+                                                  {reconcileApplying ? 'Applying reconciliation fixes...' : 'Running two-way dry-run scan...'}
+                                                </span>
+                                              </div>
+                                              <span className="font-mono text-[10px] text-emerald-300 font-bold shrink-0">
+                                                {reconcileProgress?.percent || 0}%
+                                              </span>
+                                            </div>
+                                            <div className="w-full h-1.5 bg-slate-800 rounded-full overflow-hidden">
+                                              <div
+                                                className="h-full bg-gradient-to-r from-emerald-400 to-cyan-400 transition-all duration-300"
+                                                style={{ width: `${Math.max(5, reconcileProgress?.percent || 5)}%` }}
+                                              />
+                                            </div>
+                                            <div className="flex flex-wrap items-center justify-between gap-2 font-mono text-[10px] text-slate-300">
+                                              <span className="truncate">
+                                                {reconcileProgress?.current_set ? `Set: ${reconcileProgress.current_set}` : (reconcileProgress?.detail || 'Scanning...')}
+                                              </span>
+                                              <span className="shrink-0">
+                                                Rows: {(reconcileProgress?.checked_rows || 0).toLocaleString()}
+                                                {reconcileProgress?.total_rows ? ` / ${Number(reconcileProgress.total_rows).toLocaleString()}` : ''}
+                                                {' • '}Files: {(reconcileProgress?.checked_files || 0).toLocaleString()}
+                                              </span>
+                                            </div>
+                                          </div>
+                                        )}
                                         {reconcileResult && (
-                                          <div className="space-y-2 text-[11px]">
+                                          <div className="space-y-2 text-[11px] p-2.5 rounded-lg bg-slate-950/75 border border-emerald-500/35">
                                             <div className="flex flex-wrap items-center gap-2 font-mono">
                                               <span className={`px-2 py-0.5 rounded-full border text-[10px] font-bold ${reconcileResult.applied ? 'bg-rose-950/80 border-rose-500/60 text-rose-200' : 'bg-emerald-950/80 border-emerald-500/60 text-emerald-200'}`}>
-                                                {reconcileResult.applied ? 'APPLIED' : 'DRY-RUN'}
+                                                {reconcileResult.applied ? 'APPLIED' : 'DRY-RUN COMPLETE'}
                                               </span>
-                                              <span className="text-slate-300">Rows: {reconcileResult.checked_rows || 0}</span>
-                                              <span className="text-slate-300">Files: {reconcileResult.checked_files || 0}</span>
-                                              <span className="text-rose-300">Missing on disk: {reconcileResult.missing_on_disk_count || 0}</span>
-                                              <span className="text-amber-300">Unmarked in checklist: {reconcileResult.unmarked_on_checklist_count || 0}</span>
-                                              <span className="text-violet-300">Orphaned files: {reconcileResult.unaccounted_on_disk_count || 0}</span>
-                                              <span className="text-emerald-300">Fixed: {reconcileResult.fixed_count || 0}</span>
+                                              <span className="text-slate-300">Rows: {(reconcileResult.checked_rows || 0).toLocaleString()}</span>
+                                              <span className="text-slate-300">Files: {(reconcileResult.checked_files || 0).toLocaleString()}</span>
+                                              <span className="text-rose-300 font-bold">Missing on Disk: {(reconcileResult.missing_on_disk_count || 0).toLocaleString()}</span>
+                                              <span className="text-amber-300 font-bold">Unmarked in Checklist: {(reconcileResult.unmarked_on_checklist_count || 0).toLocaleString()}</span>
+                                              <span className="text-violet-300 font-bold">Unaccounted on Disk: {(reconcileResult.unaccounted_on_disk_count || 0).toLocaleString()}</span>
+                                              <span className="text-emerald-300 font-bold">Fixed: {(reconcileResult.fixed_count || 0).toLocaleString()}</span>
+                                              {reconcileResult.elapsed_seconds != null && (
+                                                <span className="text-slate-400">({reconcileResult.elapsed_seconds}s)</span>
+                                              )}
                                             </div>
                                             {[
                                               ['Missing / corrupt on disk', reconcileResult.sample_missing, 'text-rose-300'],
                                               ['On disk but not marked downloaded', reconcileResult.sample_unmarked, 'text-amber-300'],
-                                              ['Orphaned files (no checklist row)', reconcileResult.sample_unaccounted, 'text-violet-300'],
+                                              ['Orphaned / unaccounted files (no checklist row)', reconcileResult.sample_unaccounted, 'text-violet-300'],
                                             ].filter(([, arr]) => Array.isArray(arr) && arr.length > 0).map(([lbl, arr, cls]) => (
                                               <div key={lbl} className="rounded-lg bg-slate-950/80 border border-slate-800 p-2">
                                                 <div className={`font-bold mb-1 ${cls}`}>{lbl} ({arr.length} shown)</div>

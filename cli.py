@@ -110,6 +110,14 @@ from Core.batch_processor import (
     discover_incoming_scan_batches,
     process_scan_batch,
 )
+from Core.job_checkpoints import (
+    delete_job_checkpoint,
+    list_resumable_checkpoints,
+    load_job_checkpoint,
+    make_checkpoint_id,
+    mark_checkpoint_completed,
+    save_job_checkpoint,
+)
 from Core.vision_grader import (
     fix_card_rotations_and_regrade,
     index_set_templates_and_reviewed_cards,
@@ -158,6 +166,7 @@ JOB_TYPE_ICON_MAP = {
     "sync_set_library_status": "🔄",
     "rebuild_feature_cache": "🧠",
     "repair_tcdb_directory": "📊",
+    "reconcile_downloads": "🔁",
     "crawl_tcdb_directory": "🌐",
     "refresh_market_valuations": "💰",
     "batch_generate_listings": "✍️",
@@ -382,8 +391,48 @@ def get_lane_pause_file(lane: str) -> Path:
     return LOGS_DIR / f"job_pause_{suffix}.flag"
 
 
+def get_lane_stop_file(lane: str) -> Path:
+    s = str(lane or "slot_1").strip()
+    base = base_lane_from_slot(s)
+    suffix = s if s.startswith(base + "__p") else base
+    return LOGS_DIR / f"job_stop_{suffix}.flag"
+
+
+def get_lane_meta_file(lane: str) -> Path:
+    s = str(lane or "slot_1").strip()
+    base = base_lane_from_slot(s)
+    suffix = s if s.startswith(base + "__p") else base
+    return LOGS_DIR / f"job_meta_{suffix}.json"
+
+
 def is_lane_paused(lane: str) -> bool:
     return get_lane_pause_file(lane).exists()
+
+
+def is_lane_stop_requested(lane: str) -> bool:
+    return get_lane_stop_file(lane).exists()
+
+
+def _clear_lane_stop_file(lane: str) -> None:
+    try:
+        get_lane_stop_file(lane).unlink(missing_ok=True)
+    except Exception:
+        pass
+
+
+def _read_lane_meta(lane: str) -> dict:
+    mf = get_lane_meta_file(lane)
+    if not mf.exists():
+        return {}
+    try:
+        data = json.loads(mf.read_text(encoding="utf-8-sig"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+class _CooperativeJobStop(BaseException):
+    """Internal control-flow signal raised when a worker honors a cooperative stop flag."""
 
 
 def _read_lane_pause_flag(lane: str) -> Optional[dict]:
@@ -634,23 +683,92 @@ def get_active_job_logs(max_lines: int = 500, lane: Optional[str] = None) -> str
         return f"Error reading log: {e}"
 
 
-def stop_active_job(lane: Optional[str] = None) -> bool:
+def stop_active_job(lane: Optional[str] = None, wait_timeout: float = 4.5) -> bool:
+    ensure_directories()
     state = get_active_job_state(lane=lane)
     target_lane = state.get("lane", lane or "slot_1")
+    meta = _read_lane_meta(target_lane)
+    pid = int(state.get("pid", 0) or 0)
+
+    # 1. Write cooperative stop flag first so the worker can flush its checkpoint & manifest cleanly
+    stop_file = get_lane_stop_file(target_lane)
+    try:
+        atomic_write_text(
+            stop_file,
+            json.dumps({
+                "stopped_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                "lane": target_lane,
+                "pid": pid,
+            }),
+            encoding="utf-8",
+        )
+    except Exception:
+        pass
+
+    # Release any pause flag so a paused worker wakes up and notices the stop flag immediately
     try:
         get_lane_pause_file(target_lane).unlink(missing_ok=True)
     except Exception:
         pass
-    pid = int(state.get("pid", 0))
+
+    append_job_log("⏹️ Stop requested — waiting for worker to save checkpoint...", lane=target_lane)
+
+    # 2. Wait briefly for cooperative exit before falling back to hard process termination
+    exited_cooperatively = False
     if pid > 0 and _is_pid_running(pid):
-        try:
-            if os.name == "nt":
-                subprocess.run(["taskkill", "/F", "/T", "/PID", str(pid)], capture_output=True, timeout=6)
-            else:
-                os.kill(pid, signal.SIGTERM)
-        except Exception:
-            pass
-    write_job_state("STOPPED", state.get("job_type", "none"), state.get("title", "Stopped"), current=0, total=1, current_item="Stopped by user.", pid=0, lane=target_lane)
+        deadline = time.monotonic() + max(0.2, float(wait_timeout))
+        while time.monotonic() < deadline:
+            if not _is_pid_running(pid):
+                exited_cooperatively = True
+                break
+            time.sleep(0.15)
+        if not exited_cooperatively and _is_pid_running(pid):
+            # Persist fallback checkpoint from lane metadata if worker did not finish flushing in time
+            cp_id = str(meta.get("checkpoint_id") or "").strip()
+            if cp_id and load_job_checkpoint(cp_id, logs_dir=LOGS_DIR) is None:
+                try:
+                    save_job_checkpoint(
+                        cp_id,
+                        lane=target_lane,
+                        job_type=str(meta.get("job_type") or state.get("job_type") or "task"),
+                        label=str(meta.get("title") or state.get("title") or "Stopped Job"),
+                        payload=dict(meta.get("payload") or {}),
+                        progress={
+                            "done": int(state.get("current", 0) or 0),
+                            "total": int(state.get("total", 0) or 0),
+                            "current_item": str(state.get("current_item") or "Stopped by user"),
+                        },
+                        completed_keys=list(meta.get("completed_keys") or []),
+                        batch_name=str(meta.get("batch_name") or state.get("active_set_name") or ""),
+                        reason="stopped",
+                        logs_dir=LOGS_DIR,
+                    )
+                except Exception:
+                    pass
+            try:
+                if os.name == "nt":
+                    subprocess.run(["taskkill", "/F", "/T", "/PID", str(pid)], capture_output=True, timeout=6)
+                else:
+                    os.kill(pid, signal.SIGTERM)
+            except Exception:
+                pass
+            append_job_log(f"🛑 Worker PID {pid} did not exit within {wait_timeout:.1f}s; terminated.", lane=target_lane)
+    else:
+        exited_cooperatively = True
+
+    _clear_lane_stop_file(target_lane)
+    latest_st = get_active_job_state(lane=target_lane)
+    if latest_st.get("status") != "STOPPED" or int(latest_st.get("pid", 0) or 0) != 0:
+        write_job_state(
+            "STOPPED",
+            state.get("job_type", "none"),
+            state.get("title", "Stopped"),
+            current=int(latest_st.get("current", state.get("current", 0)) or 0),
+            total=max(1, int(latest_st.get("total", state.get("total", 1)) or 1)),
+            current_item="Stopped by user (checkpoint saved)." if exited_cooperatively else "Stopped by user.",
+            pid=0,
+            lane=target_lane,
+        )
     clear_lane_job_queue(base_lane_from_slot(target_lane))
     append_job_log("🛑 Job stopped by user.", lane=target_lane)
     return True
@@ -779,6 +897,49 @@ def start_or_queue_background_job(
         with open(task_log_file, "a", encoding="utf-8") as tf:
             tf.write("\n" + header_line)
 
+        _clear_lane_stop_file(target_slot)
+        try:
+            get_lane_pause_file(target_slot).unlink(missing_ok=True)
+        except Exception:
+            pass
+
+        inferred_batch = ""
+        if isinstance(payload, dict):
+            if payload.get("batch_name"):
+                inferred_batch = str(payload.get("batch_name")).strip()
+            elif isinstance(payload.get("batch_names"), list) and payload.get("batch_names"):
+                inferred_batch = str(payload["batch_names"][0]).strip()
+            elif payload.get("batch_dir"):
+                inferred_batch = Path(str(payload["batch_dir"])).name
+            elif payload.get("set_filter"):
+                inferred_batch = str(payload.get("set_filter")).strip()
+
+        cp_id_for_run = str((payload or {}).get("_checkpoint_id") or "").strip() or make_checkpoint_id(
+            job_type, target_slot, inferred_batch
+        )
+        run_payload = dict(payload or {})
+        run_payload["_checkpoint_id"] = cp_id_for_run
+
+        try:
+            atomic_write_text(
+                get_lane_meta_file(target_slot),
+                json.dumps(
+                    {
+                        "checkpoint_id": cp_id_for_run,
+                        "lane": target_slot,
+                        "job_type": job_type,
+                        "title": title,
+                        "batch_name": inferred_batch,
+                        "payload": {k: v for k, v in run_payload.items() if not str(k).startswith("_")},
+                        "completed_keys": list(run_payload.get("_completed_keys") or []),
+                    },
+                    indent=2,
+                ),
+                encoding="utf-8",
+            )
+        except Exception:
+            pass
+
         payload_file = LOGS_DIR / f"bg_job_payload_{target_slot}_{int(time.time()*1000)}.json"
         payload_file.write_text(
             json.dumps(
@@ -787,7 +948,7 @@ def start_or_queue_background_job(
                     "base_lane": base_lane,
                     "job_type": job_type,
                     "title": title,
-                    "payload": payload,
+                    "payload": run_payload,
                     "run_log_file": str(task_log_file),
                 },
                 indent=2,
@@ -1489,6 +1650,9 @@ def run_background_job_from_file(payload_path: Path):
             cps = 0.0
             cur_primary, tot_primary = comp_subs, tot_subs
 
+        state_tracker["current"] = int(cur_primary)
+        state_tracker["total"] = max(1, int(tot_primary))
+
         write_job_state(
             "RUNNING",
             job_type,
@@ -1584,8 +1748,97 @@ def run_background_job_from_file(payload_path: Path):
 
     threading.Thread(target=_heartbeat_loop, name=f"hb-{target_lane}", daemon=True).start()
 
+    # Universal checkpoint tracking for cooperative Pause / Stop / Resume
+    def _infer_batch_label(pl: dict) -> str:
+        if not isinstance(pl, dict):
+            return ""
+        if pl.get("batch_name"):
+            return str(pl.get("batch_name")).strip()
+        if isinstance(pl.get("batch_names"), list) and pl.get("batch_names"):
+            return str(pl["batch_names"][0]).strip()
+        if pl.get("batch_dir"):
+            return Path(str(pl["batch_dir"])).name
+        if pl.get("set_filter"):
+            return str(pl.get("set_filter")).strip()
+        if isinstance(pl.get("target_queue"), dict) and pl.get("target_queue"):
+            return str(next(iter(pl["target_queue"].keys()))).strip()
+        if isinstance(pl.get("selected_tcdb_sets"), list) and pl.get("selected_tcdb_sets"):
+            return str(pl["selected_tcdb_sets"][0]).strip()
+        return ""
+
+    initial_batch_name = _infer_batch_label(payload)
+    active_checkpoint_id = str(payload.get("_checkpoint_id") or "").strip() or make_checkpoint_id(
+        job_type, target_lane, initial_batch_name
+    )
+    clean_payload = {k: v for k, v in payload.items() if not str(k).startswith("_")}
+    existing_cp = load_job_checkpoint(active_checkpoint_id, logs_dir=LOGS_DIR)
+    seed_keys: list[str] = []
+    if isinstance(payload.get("_completed_keys"), list):
+        seed_keys.extend(str(k).strip() for k in payload["_completed_keys"] if str(k).strip())
+    if existing_cp and isinstance(existing_cp.get("completed_keys"), list):
+        seed_keys.extend(str(k).strip() for k in existing_cp["completed_keys"] if str(k).strip())
+    dedup_seed_keys: list[str] = list(dict.fromkeys(seed_keys))
+
+    cp_tracker: dict = {
+        "checkpoint_id": active_checkpoint_id,
+        "completed_keys": list(dedup_seed_keys),
+        "completed_set": set(dedup_seed_keys),
+        "done": len(dedup_seed_keys),
+        "total": max(1, int(state_tracker["total"])),
+        "current_item": "",
+        "batch_name": initial_batch_name,
+        "checkpoint_saved": False,
+        "stopped_cooperatively": False,
+    }
+
+    def _record_completed_key(key_val: str) -> None:
+        k_s = str(key_val or "").strip()
+        if k_s and k_s not in cp_tracker["completed_set"]:
+            cp_tracker["completed_set"].add(k_s)
+            cp_tracker["completed_keys"].append(k_s)
+
+    def _persist_checkpoint(
+        reason: str = "paused",
+        done_override: Optional[int] = None,
+        total_override: Optional[int] = None,
+        current_item_override: Optional[str] = None,
+        batch_name_override: Optional[str] = None,
+        extra_completed_keys: Optional[list[str]] = None,
+    ) -> dict:
+        if extra_completed_keys:
+            for ek in extra_completed_keys:
+                _record_completed_key(ek)
+        done_v = int(done_override if done_override is not None else max(cp_tracker["done"], state_tracker["current"], len(cp_tracker["completed_keys"])))
+        total_v = int(total_override if total_override is not None else max(cp_tracker["total"], state_tracker["total"], done_v, 1))
+        cur_item_v = str(
+            current_item_override
+            if current_item_override is not None
+            else (cp_tracker["current_item"] or state_tracker.get("active_set_name") or "")
+        ).strip()
+        bn_v = str(batch_name_override if batch_name_override is not None else (cp_tracker["batch_name"] or state_tracker.get("active_set_name") or "")).strip()
+        cp_rec = save_job_checkpoint(
+            active_checkpoint_id,
+            lane=target_lane,
+            job_type=job_type,
+            label=title,
+            payload=clean_payload,
+            progress={
+                "done": done_v,
+                "total": total_v,
+                "current_item": cur_item_v,
+            },
+            completed_keys=cp_tracker["completed_keys"],
+            batch_name=bn_v,
+            reason=reason,
+            logs_dir=LOGS_DIR,
+        )
+        cp_tracker["checkpoint_saved"] = True
+        return cp_rec
+
     def _stop_check_cb() -> bool:
         if _hb_stop.is_set():
+            return True
+        if is_lane_stop_requested(target_lane):
             return True
         try:
             sf_chk = get_lane_state_file(target_lane)
@@ -1602,9 +1855,45 @@ def run_background_job_from_file(payload_path: Path):
 
     def _pause_state_cb(paused: bool, reason: str = ""):
         if paused:
+            cp_reason = "cloudflare_paused" if "cloudflare" in str(reason or "").lower() else "paused"
+            try:
+                _persist_checkpoint(reason=cp_reason, current_item_override=reason or cp_tracker["current_item"])
+            except Exception:
+                pass
             pause_active_job(lane=target_lane, reason=reason)
         else:
             resume_active_job(lane=target_lane)
+
+    def _wait_if_paused_or_raise_stop(on_flush_cb=None) -> None:
+        """Cooperative pause/stop gate for per-item job callbacks."""
+        if _pause_check_cb():
+            if on_flush_cb is not None:
+                try:
+                    on_flush_cb()
+                except Exception:
+                    pass
+            _persist_checkpoint(reason="paused")
+            append_job_log(
+                f"⏸️ Paused '{title}' at {cp_tracker['done']}/{cp_tracker['total']} — checkpoint saved ({active_checkpoint_id}).",
+                lane=target_lane,
+                run_log_file=run_log_path,
+            )
+            while _pause_check_cb():
+                if _stop_check_cb():
+                    break
+                time.sleep(0.2)
+            if not _stop_check_cb():
+                append_job_log(f"▶️ Resuming '{title}'...", lane=target_lane, run_log_file=run_log_path)
+
+        if _stop_check_cb():
+            if on_flush_cb is not None:
+                try:
+                    on_flush_cb()
+                except Exception:
+                    pass
+            cp_tracker["stopped_cooperatively"] = True
+            _persist_checkpoint(reason="stopped")
+            raise _CooperativeJobStop(f"Cooperative stop requested on {target_lane}")
 
     set_log_callback(_worker_log_cb)
     set_progress_callback(_structured_progress_cb)
@@ -1732,6 +2021,12 @@ def run_background_job_from_file(payload_path: Path):
                             nonlocal cards_done_all
                             cards_done_all += 1
                             tot_all_dyn = max(total_units_all, cards_done_all)
+                            src_k = str(rec.get("Source_PDF") or rec.get("SKU") or "").strip()
+                            if src_k:
+                                _record_completed_key(src_k)
+                            cp_tracker["batch_name"] = _bn
+                            cp_tracker["done"] = max(c_i, cards_done_all)
+                            cp_tracker["total"] = max(t_i, tot_all_dyn)
                             rev_badge = " | 🚩 Review" if str(rec.get("Needs_Review", "")).lower() == "true" else ""
                             vis_pct_str = _fmt_vis_pct(rec)
                             card_line = (
@@ -1739,6 +2034,7 @@ def run_background_job_from_file(payload_path: Path):
                                 f"{rec.get('Player','')} [{rec.get('Subset_Parallel','Base')}] | "
                                 f"PSA {rec.get('Est_PSA','')} / BGS {rec.get('Est_BGS','')} | OCR {rec.get('OCR_Confidence','0')} | Vis {vis_pct_str}{rev_badge}"
                             )
+                            cp_tracker["current_item"] = card_line
                             append_job_log(f"  {card_line}", lane=target_lane, run_log_file=run_log_path)
                             now_ep = time.time()
                             run_el = max(0.1, now_ep - start_ep)
@@ -1771,6 +2067,16 @@ def run_background_job_from_file(payload_path: Path):
                                 percent_override=min(99.5, (float(cards_done_all) / float(tot_all_dyn)) * 100.0),
                             )
 
+                        def _on_scan_pause(pinfo: dict, _bn=b_name):
+                            _persist_checkpoint(
+                                reason="paused",
+                                done_override=int(pinfo.get("done") or cp_tracker["done"]),
+                                total_override=int(pinfo.get("total") or cp_tracker["total"]),
+                                current_item_override=str(pinfo.get("current_item") or f"Paused batch {_bn}"),
+                                batch_name_override=str(pinfo.get("batch_name") or _bn),
+                                extra_completed_keys=list(pinfo.get("completed_keys") or []),
+                            )
+
                         process_scan_batch(
                             batch_name=b_name,
                             source_folder=b_dir,
@@ -1792,75 +2098,237 @@ def run_background_job_from_file(payload_path: Path):
                             progress_callback=_on_scan_card,
                             log_cb=_worker_log_cb,
                             should_stop_cb=_stop_check_cb,
+                            pause_check_cb=_pause_check_cb,
+                            on_pause_cb=_on_scan_pause,
+                            completed_keys=list(cp_tracker["completed_keys"]),
                         )
+                        if _stop_check_cb():
+                            cp_tracker["stopped_cooperatively"] = True
+                            b_cp_file = (BATCHES_DIR / sanitize_filename_part(b_name)) / ".processed_pdfs.json"
+                            extra_done_keys: list[str] = []
+                            if b_cp_file.exists():
+                                try:
+                                    raw_pm = json.loads(b_cp_file.read_text(encoding="utf-8-sig"))
+                                    if isinstance(raw_pm, dict):
+                                        extra_done_keys = list(raw_pm.keys())
+                                except Exception:
+                                    pass
+                            _persist_checkpoint(
+                                reason="stopped",
+                                batch_name_override=b_name,
+                                extra_completed_keys=extra_done_keys,
+                            )
+                            _worker_log_cb(f"⏹️ Stopped batch '{b_name}' cleanly — checkpoint saved ({active_checkpoint_id}).")
+                            break
                         _worker_log_cb(f"✅ Completed batch '{b_name}' in {round(time.time() - batch_t0, 1)}s!")
         elif job_type == "reidentify_batch":
-            reidentify_batch_cards(
-                batch_dir=Path(payload.get("batch_dir", "")),
-                target_mode=str(payload.get("target_mode", "flagged_and_suspect")),
-                selected_skus=payload.get("selected_skus") or [],
-                locked_set=payload.get("locked_set") or None,
-                locked_subset=payload.get("locked_subset") or None,
-                log_cb=_worker_log_cb,
-                progress_callback=lambda c_i, t_i, rec: _worker_log_cb(
-                    f"[{c_i}/{t_i}] Re-Identified SKU {rec.get('SKU','')} — {rec.get('Set','')} {rec.get('Card_Number','')} "
-                    f"{rec.get('Player','')} [{rec.get('Subset_Parallel','Base')}] | OCR {rec.get('OCR_Confidence','0')} | "
-                    f"Vis {_fmt_vis_pct(rec)}"
-                    f"{' | 🚩 Review' if str(rec.get('Needs_Review','')).lower() == 'true' else ''}"
-                ),
-            )
+            b_dir_ri = Path(payload.get("batch_dir", ""))
+            cp_tracker["batch_name"] = b_dir_ri.name
+            raw_sel_skus = [str(s).strip() for s in (payload.get("selected_skus") or []) if str(s).strip()]
+            rem_sel_skus = [s for s in raw_sel_skus if s not in cp_tracker["completed_set"]] if raw_sel_skus else []
+            if raw_sel_skus and not rem_sel_skus:
+                _worker_log_cb(f"⏭️ All {len(raw_sel_skus)} SKU(s) already completed in checkpoint — skipping.")
+            else:
+                def _on_reid_card(c_i: int, t_i: int, rec: dict):
+                    sku_v = str(rec.get("SKU") or "").strip()
+                    _record_completed_key(sku_v)
+                    msg_l = (
+                        f"[{c_i}/{t_i}] Re-Identified SKU {sku_v} — {rec.get('Set','')} {rec.get('Card_Number','')} "
+                        f"{rec.get('Player','')} [{rec.get('Subset_Parallel','Base')}] | OCR {rec.get('OCR_Confidence','0')} | "
+                        f"Vis {_fmt_vis_pct(rec)}"
+                        f"{' | 🚩 Review' if str(rec.get('Needs_Review','')).lower() == 'true' else ''}"
+                    )
+                    cp_tracker["done"] = len(cp_tracker["completed_keys"])
+                    cp_tracker["total"] = max(t_i, len(raw_sel_skus), cp_tracker["done"])
+                    cp_tracker["current_item"] = msg_l
+                    _worker_log_cb(msg_l)
+                    _wait_if_paused_or_raise_stop()
+
+                reidentify_batch_cards(
+                    batch_dir=b_dir_ri,
+                    target_mode=str(payload.get("target_mode", "flagged_and_suspect")),
+                    selected_skus=rem_sel_skus if raw_sel_skus else (payload.get("selected_skus") or []),
+                    locked_set=payload.get("locked_set") or None,
+                    locked_subset=payload.get("locked_subset") or None,
+                    log_cb=_worker_log_cb,
+                    progress_callback=_on_reid_card,
+                )
         elif job_type == "regrade_batch":
+            b_dir_rg = Path(payload.get("batch_dir", ""))
+            cp_tracker["batch_name"] = b_dir_rg.name
+            rg_partial_rows: dict[str, dict] = {}
+
+            def _flush_regrade_batch_partial():
+                if not rg_partial_rows:
+                    return
+                man_p = b_dir_rg / "Batch_Inventory_Manifest.csv"
+                if not man_p.exists():
+                    return
+                try:
+                    df_m = pd.read_csv(man_p, dtype=str, keep_default_na=False)
+                    if "SKU" in df_m.columns:
+                        for i_r, r_m in df_m.iterrows():
+                            sk_m = str(r_m.get("SKU") or "").strip()
+                            if sk_m in rg_partial_rows:
+                                for k_u, v_u in rg_partial_rows[sk_m].items():
+                                    if k_u in df_m.columns:
+                                        df_m.at[i_r, k_u] = str(v_u)
+                        with interprocess_file_lock(man_p.with_suffix(".csv.lock")):
+                            atomic_write_text(man_p, df_m.to_csv(index=False), encoding="utf-8-sig")
+                except Exception:
+                    pass
+
+            def _on_regrade_batch_card(c_i: int, t_i: int, rec: dict):
+                sku_v = str(rec.get("SKU") or "").strip()
+                if sku_v:
+                    rg_partial_rows[sku_v] = dict(rec)
+                    _record_completed_key(sku_v)
+                msg_l = f"[{c_i}/{t_i}] Re-Graded Batch SKU {sku_v} — PSA {rec.get('Est_PSA','')} / BGS {rec.get('Est_BGS','')} ({rec.get('Player','')})"
+                cp_tracker["done"] = c_i
+                cp_tracker["total"] = max(t_i, c_i)
+                cp_tracker["current_item"] = msg_l
+                _worker_log_cb(msg_l)
+                _wait_if_paused_or_raise_stop(on_flush_cb=_flush_regrade_batch_partial)
+
             regrade_batch_cards(
-                batch_dir=Path(payload.get("batch_dir", "")),
+                batch_dir=b_dir_rg,
                 regenerate_corner_sheets=bool(payload.get("regenerate_corner_sheets", True)),
                 log_cb=_worker_log_cb,
-                progress_callback=lambda c_i, t_i, rec: _worker_log_cb(
-                    f"[{c_i}/{t_i}] Re-Graded Batch SKU {rec.get('SKU','')} — PSA {rec.get('Est_PSA','')} / BGS {rec.get('Est_BGS','')} ({rec.get('Player','')})"
-                ),
+                progress_callback=_on_regrade_batch_card,
             )
         elif job_type == "regrade_inventory":
-            regrade_inventory_cards(
-                regenerate_corner_sheets=bool(payload.get("regenerate_corner_sheets", True)),
-                log_cb=_worker_log_cb,
-                progress_callback=lambda c_i, t_i, rec: _worker_log_cb(
-                    f"[{c_i}/{t_i}] Re-Graded SKU {rec.get('SKU','')} — PSA {rec.get('Est_PSA','')} / BGS {rec.get('Est_BGS','')} ({rec.get('Player','')})"
-                ),
-            )
+            inv_all_rg = load_inventory_df()
+            orig_total_rg = len(inv_all_rg)
+            if not inv_all_rg.empty and cp_tracker["completed_set"] and "SKU" in inv_all_rg.columns:
+                inv_rem_rg = inv_all_rg[~inv_all_rg["SKU"].astype(str).str.strip().isin(cp_tracker["completed_set"])].copy()
+            else:
+                inv_rem_rg = inv_all_rg
+            rgi_partial_rows: list[dict] = []
+
+            def _flush_regrade_inv_partial():
+                if not rgi_partial_rows:
+                    return
+                try:
+                    part_df = pd.DataFrame(rgi_partial_rows)
+                    merge_inventory_updates_by_sku(part_df)
+                except Exception:
+                    pass
+
+            def _on_regrade_inv_card(c_i: int, t_i: int, rec: dict):
+                sku_v = str(rec.get("SKU") or "").strip()
+                rgi_partial_rows.append(dict(rec))
+                _record_completed_key(sku_v)
+                done_tot = len(cp_tracker["completed_keys"])
+                tot_eff = max(orig_total_rg, t_i, done_tot)
+                msg_l = f"[{done_tot}/{tot_eff}] Re-Graded SKU {sku_v} — PSA {rec.get('Est_PSA','')} / BGS {rec.get('Est_BGS','')} ({rec.get('Player','')})"
+                cp_tracker["done"] = done_tot
+                cp_tracker["total"] = tot_eff
+                cp_tracker["current_item"] = msg_l
+                _worker_log_cb(msg_l)
+                _wait_if_paused_or_raise_stop(on_flush_cb=_flush_regrade_inv_partial)
+
+            if inv_rem_rg.empty and orig_total_rg > 0:
+                _worker_log_cb(f"⏭️ All {orig_total_rg:,} Inventory SKU(s) already re-graded in checkpoint.")
+            else:
+                regrade_inventory_cards(
+                    inv_df=inv_rem_rg,
+                    regenerate_corner_sheets=bool(payload.get("regenerate_corner_sheets", True)),
+                    log_cb=_worker_log_cb,
+                    progress_callback=_on_regrade_inv_card,
+                )
         elif job_type == "reprocess_inventory_skus":
-            reprocess_inventory_skus(
-                skus=payload.get("skus") or [],
-                locked_set=payload.get("locked_set") or None,
-                locked_subset=payload.get("locked_subset") or None,
-                regrade_too=bool(payload.get("regrade_too", True)),
-                log_cb=_worker_log_cb,
-                progress_callback=lambda c_i, t_i, rec: _worker_log_cb(
-                    f"[{c_i}/{t_i}] Reprocessed Inventory SKU {rec.get('SKU','')} — {rec.get('Set','')} #{rec.get('Card Number','')} "
-                    f"{rec.get('Player','')} [{rec.get('Subset','Base')}] | OCR {rec.get('OCR_Confidence','0')} | Vis {_fmt_vis_pct(rec)}"
-                ),
-            )
+            all_skus_inv = [str(s).strip() for s in (payload.get("skus") or []) if str(s).strip()]
+            rem_skus_inv = [s for s in all_skus_inv if s not in cp_tracker["completed_set"]]
+            rp_inv_partial: list[dict] = []
+
+            def _flush_rp_inv_partial():
+                if not rp_inv_partial:
+                    return
+                try:
+                    merge_inventory_updates_by_sku(pd.DataFrame(rp_inv_partial))
+                except Exception:
+                    pass
+
+            if all_skus_inv and not rem_skus_inv:
+                _worker_log_cb(f"⏭️ All {len(all_skus_inv)} Inventory SKU(s) already reprocessed in checkpoint.")
+            else:
+                def _on_rp_inv_card(c_i: int, t_i: int, rec: dict):
+                    sku_v = str(rec.get("SKU") or "").strip()
+                    rp_inv_partial.append(dict(rec))
+                    _record_completed_key(sku_v)
+                    done_tot = len(cp_tracker["completed_keys"])
+                    tot_eff = max(len(all_skus_inv), t_i, done_tot)
+                    msg_l = (
+                        f"[{done_tot}/{tot_eff}] Reprocessed Inventory SKU {sku_v} — {rec.get('Set','')} #{rec.get('Card Number','')} "
+                        f"{rec.get('Player','')} [{rec.get('Subset','Base')}] | OCR {rec.get('OCR_Confidence','0')} | Vis {_fmt_vis_pct(rec)}"
+                    )
+                    cp_tracker["done"] = done_tot
+                    cp_tracker["total"] = tot_eff
+                    cp_tracker["current_item"] = msg_l
+                    _worker_log_cb(msg_l)
+                    _wait_if_paused_or_raise_stop(on_flush_cb=_flush_rp_inv_partial)
+
+                reprocess_inventory_skus(
+                    skus=rem_skus_inv,
+                    locked_set=payload.get("locked_set") or None,
+                    locked_subset=payload.get("locked_subset") or None,
+                    regrade_too=bool(payload.get("regrade_too", True)),
+                    log_cb=_worker_log_cb,
+                    progress_callback=_on_rp_inv_card,
+                )
         elif job_type == "reprocess_batch_cards":
-            reprocess_batch_cards_list(
-                batch_dir=Path(payload.get("batch_dir", "")),
-                skus=payload.get("skus") or [],
-                locked_set=payload.get("locked_set") or None,
-                locked_subset=payload.get("locked_subset") or None,
-                regrade_too=bool(payload.get("regrade_too", True)),
-                log_cb=_worker_log_cb,
-                progress_callback=lambda c_i, t_i, rec: _worker_log_cb(
-                    f"[{c_i}/{t_i}] Reprocessed Batch SKU {rec.get('SKU','')} — {rec.get('Set','')} {rec.get('Card_Number','')} "
-                    f"{rec.get('Player','')} [{rec.get('Subset_Parallel','Base')}] | OCR {rec.get('OCR_Confidence','0')} | Vis {_fmt_vis_pct(rec)}"
-                ),
-            )
+            b_dir_rp = Path(payload.get("batch_dir", ""))
+            cp_tracker["batch_name"] = b_dir_rp.name
+            all_skus_b = [str(s).strip() for s in (payload.get("skus") or []) if str(s).strip()]
+            rem_skus_b = [s for s in all_skus_b if s not in cp_tracker["completed_set"]]
+            if all_skus_b and not rem_skus_b:
+                _worker_log_cb(f"⏭️ All {len(all_skus_b)} Batch SKU(s) already reprocessed in checkpoint.")
+            else:
+                def _on_rp_batch_card(c_i: int, t_i: int, rec: dict):
+                    sku_v = str(rec.get("SKU") or "").strip()
+                    _record_completed_key(sku_v)
+                    done_tot = len(cp_tracker["completed_keys"])
+                    tot_eff = max(len(all_skus_b), t_i, done_tot)
+                    msg_l = (
+                        f"[{done_tot}/{tot_eff}] Reprocessed Batch SKU {sku_v} — {rec.get('Set','')} {rec.get('Card_Number','')} "
+                        f"{rec.get('Player','')} [{rec.get('Subset_Parallel','Base')}] | OCR {rec.get('OCR_Confidence','0')} | Vis {_fmt_vis_pct(rec)}"
+                    )
+                    cp_tracker["done"] = done_tot
+                    cp_tracker["total"] = tot_eff
+                    cp_tracker["current_item"] = msg_l
+                    _worker_log_cb(msg_l)
+                    _wait_if_paused_or_raise_stop()
+
+                reprocess_batch_cards_list(
+                    batch_dir=b_dir_rp,
+                    skus=rem_skus_b,
+                    locked_set=payload.get("locked_set") or None,
+                    locked_subset=payload.get("locked_subset") or None,
+                    regrade_too=bool(payload.get("regrade_too", True)),
+                    log_cb=_worker_log_cb,
+                    progress_callback=_on_rp_batch_card,
+                )
         elif job_type == "fix_card_rotations":
+            def _on_rot_card(c_i: int, t_i: int, info: dict):
+                sku_v = str(info.get("SKU") or "").strip()
+                if sku_v:
+                    _record_completed_key(sku_v)
+                msg_l = (
+                    f"[{c_i}/{t_i}] Rotation Check ({info.get('scope_label','')}) — SKU {sku_v} "
+                    f"{info.get('Player','')} | Fixed so far: {info.get('impacted', 0)}"
+                )
+                cp_tracker["done"] = c_i
+                cp_tracker["total"] = max(t_i, c_i)
+                cp_tracker["current_item"] = msg_l
+                _worker_log_cb(msg_l)
+                _wait_if_paused_or_raise_stop()
+
             fix_card_rotations_and_regrade(
                 scope=str(payload.get("scope") or "all"),
                 set_filter=str(payload.get("set_filter") or "").strip() or None,
                 dry_run=bool(payload.get("dry_run", False)),
                 log_cb=_worker_log_cb,
-                progress_callback=lambda c_i, t_i, info: _worker_log_cb(
-                    f"[{c_i}/{t_i}] Rotation Check ({info.get('scope_label','')}) — SKU {info.get('SKU','')} "
-                    f"{info.get('Player','')} | Fixed so far: {info.get('impacted', 0)}"
-                ),
+                progress_callback=_on_rot_card,
             )
         elif job_type == "install_directml":
             _worker_log_cb("[1/3] Checking current ONNX Runtime installation...")
@@ -1893,14 +2361,77 @@ def run_background_job_from_file(payload_path: Path):
             )
             probe_system_hardware(force_refresh=True)
         elif job_type == "build_neural_index":
-            build_or_update_neural_embedding_index(
+            def _on_neural_pause(pinfo: dict):
+                _persist_checkpoint(
+                    reason="paused",
+                    done_override=int(pinfo.get("done") or cp_tracker["done"]),
+                    total_override=int(pinfo.get("total") or cp_tracker["total"]),
+                    current_item_override=str(pinfo.get("current_item") or "Paused neural index build"),
+                    extra_completed_keys=list(pinfo.get("completed_keys") or []),
+                )
+
+            def _on_neural_prog(cur_i: int, tot_i: int, msg: str):
+                cp_tracker["done"] = cur_i
+                cp_tracker["total"] = max(tot_i, cur_i)
+                cp_tracker["current_item"] = msg
+                _worker_log_cb(f"[{cur_i}/{tot_i}] {msg}")
+
+            ni_res = build_or_update_neural_embedding_index(
                 set_filter=str(payload.get("set_filter") or "").strip() or None,
                 batch_size=int(payload.get("batch_size") or get_recommended_neural_batch_size()),
                 force_rebuild=bool(payload.get("force_rebuild", False)),
                 log_cb=_worker_log_cb,
-                progress_callback=lambda cur_i, tot_i, msg: _worker_log_cb(f"[{cur_i}/{tot_i}] {msg}"),
+                progress_callback=_on_neural_prog,
+                should_stop_cb=_stop_check_cb,
+                pause_check_cb=_pause_check_cb,
+                on_pause_cb=_on_neural_pause,
+                completed_keys=list(cp_tracker["completed_keys"]),
             )
-            probe_system_hardware(force_refresh=True)
+            if isinstance(ni_res, dict) and (ni_res.get("stopped") or _stop_check_cb()):
+                cp_tracker["stopped_cooperatively"] = True
+                _persist_checkpoint(
+                    reason="stopped",
+                    extra_completed_keys=list(ni_res.get("completed_keys") or []),
+                )
+            else:
+                probe_system_hardware(force_refresh=True)
+        elif job_type == "reconcile_downloads":
+            from Core.library_reconciler import reconcile_downloads_with_checklist
+
+            apply_rec = bool(payload.get("apply", False)) or (
+                payload.get("dry_run") is not None and not bool(payload.get("dry_run"))
+            )
+            set_f_rec = str(payload.get("set_filter") or payload.get("set") or "").strip() or None
+            include_rev_rec = bool(payload.get("include_reviewed", True))
+
+            def _on_reconcile_prog(pinfo: dict):
+                cp_tracker["done"] = int(pinfo.get("checked_rows") or 0)
+                cp_tracker["total"] = max(1, int(pinfo.get("total_rows") or 1))
+                cur_s = str(pinfo.get("current_set") or "")
+                cp_tracker["current_item"] = cur_s or str(pinfo.get("phase") or "")
+                if cur_s:
+                    cp_tracker["batch_name"] = cur_s
+
+            def _reconcile_pause_check() -> bool:
+                if _pause_check_cb():
+                    _persist_checkpoint(reason="paused")
+                    return True
+                return False
+
+            rec_res = reconcile_downloads_with_checklist(
+                checklist_path=CHECKLIST_PATH,
+                ref_dir=REFERENCE_TEMPLATES_DIR,
+                reviewed_dir=REVIEWED_CARDS_DIR if include_rev_rec else None,
+                set_filter=set_f_rec,
+                apply_fixes=apply_rec,
+                log_cb=_worker_log_cb,
+                progress_cb=_on_reconcile_prog,
+                should_stop_cb=_stop_check_cb,
+                pause_check_cb=_reconcile_pause_check,
+            )
+            if isinstance(rec_res, dict) and (rec_res.get("stopped") or _stop_check_cb()):
+                cp_tracker["stopped_cooperatively"] = True
+                _persist_checkpoint(reason="stopped")
         elif job_type == "commit_batches":
             from Core.config import BATCHES_DIR
             from Core.database import commit_batch_to_inventory_v2
@@ -2181,6 +2712,9 @@ def run_background_job_from_file(payload_path: Path):
             tot_gen = max(1, len(rows_to_gen))
             for idx_g, (_, r) in enumerate(rows_to_gen.iterrows(), 1):
                 c_dict = r.to_dict()
+                sku_g = str(c_dict.get("SKU") or "").strip()
+                if sku_g and sku_g in cp_tracker["completed_set"]:
+                    continue
                 copy_res = generate_card_listing_copy(
                     c_dict,
                     platform=platform_target,
@@ -2188,9 +2722,8 @@ def run_background_job_from_file(payload_path: Path):
                     content_options=content_opts,
                     custom_set_blurb=custom_set_blurb,
                 )
-                _worker_log_cb(
-                    f"[{idx_g}/{tot_gen}] Drafted SKU {c_dict.get('SKU','')} (${copy_res.get('Recommended_Price','')}) — {copy_res.get('SEO_Title_80Char','')}"
-                )
+                msg_g = f"[{idx_g}/{tot_gen}] Drafted SKU {sku_g} (${copy_res.get('Recommended_Price','')}) — {copy_res.get('SEO_Title_80Char','')}"
+                _worker_log_cb(msg_g)
                 new_drafts.append({
                     "Draft_ID": f"DRF-{c_dict.get('SKU')}",
                     "Listing_Type": "Single Card",
@@ -2209,10 +2742,22 @@ def run_background_job_from_file(payload_path: Path):
                     "Back_File": str(c_dict.get("Back_File", "")),
                     "Created_At": datetime.now().strftime("%Y-%m-%d %H:%M"),
                 })
+                if sku_g:
+                    _record_completed_key(sku_g)
+                cp_tracker["done"] = len(cp_tracker["completed_keys"])
+                cp_tracker["total"] = max(tot_gen, cp_tracker["done"])
+                cp_tracker["current_item"] = msg_g
+
+                def _flush_drafts_now():
+                    nonlocal curr_drafts, new_drafts
+                    if new_drafts:
+                        nd_df = pd.DataFrame(new_drafts)
+                        curr_drafts = save_listing_drafts_df(nd_df if curr_drafts.empty else pd.concat([curr_drafts, nd_df], ignore_index=True))
+                        new_drafts = []
+
                 if idx_g % 25 == 0 and new_drafts:
-                    nd_df = pd.DataFrame(new_drafts)
-                    curr_drafts = save_listing_drafts_df(nd_df if curr_drafts.empty else pd.concat([curr_drafts, nd_df], ignore_index=True))
-                    new_drafts = []
+                    _flush_drafts_now()
+                _wait_if_paused_or_raise_stop(on_flush_cb=_flush_drafts_now)
             if new_drafts:
                 nd_df = pd.DataFrame(new_drafts)
                 save_listing_drafts_df(nd_df if curr_drafts.empty else pd.concat([curr_drafts, nd_df], ignore_index=True))
@@ -2224,14 +2769,16 @@ def run_background_job_from_file(payload_path: Path):
         el_m, el_sec = divmod(int(total_el_s), 60)
         el_h, el_m = divmod(el_m, 60)
         el_fmt = f"{el_h}:{el_m:02d}:{el_sec:02d}" if el_h > 0 else f"{el_m:02d}:{el_sec:02d}"
-        if _stop_check_cb():
+        if _stop_check_cb() or cp_tracker["stopped_cooperatively"]:
+            if not cp_tracker["checkpoint_saved"]:
+                _persist_checkpoint(reason="stopped")
             write_job_state(
                 "STOPPED",
                 job_type,
                 title,
-                current=state_tracker["current"],
-                total=state_tracker["total"],
-                current_item="Stopped by user.",
+                current=max(int(state_tracker["current"] or 0), int(cp_tracker["done"] or 0)),
+                total=max(1, int(state_tracker["total"] or 1), int(cp_tracker["total"] or 1)),
+                current_item="Stopped by user (checkpoint saved).",
                 start_epoch=start_ep,
                 pid=0,
                 lane=target_lane,
@@ -2240,6 +2787,7 @@ def run_background_job_from_file(payload_path: Path):
             )
             append_job_log(f"🛑 Job stopped cooperatively ({title}, PID {my_pid}) after {el_fmt}.", lane=target_lane, run_log_file=run_log_path)
         else:
+            mark_checkpoint_completed(active_checkpoint_id, logs_dir=LOGS_DIR)
             write_job_state(
                 "COMPLETED",
                 job_type,
@@ -2254,10 +2802,35 @@ def run_background_job_from_file(payload_path: Path):
                 total_cards=int(state_tracker.get("total_cards") or 0),
             )
             append_job_log(f"FINISHED [OK]: {title} (PID {my_pid}) | Elapsed: {el_fmt} ({total_el_s}s).", lane=target_lane, run_log_file=run_log_path)
+    except _CooperativeJobStop:
+        if not cp_tracker["checkpoint_saved"]:
+            _persist_checkpoint(reason="stopped")
+        total_el_s = round(max(0.0, time.time() - start_ep), 1)
+        el_m, el_sec = divmod(int(total_el_s), 60)
+        el_h, el_m = divmod(el_m, 60)
+        el_fmt = f"{el_h}:{el_m:02d}:{el_sec:02d}" if el_h > 0 else f"{el_m:02d}:{el_sec:02d}"
+        write_job_state(
+            "STOPPED",
+            job_type,
+            title,
+            current=max(int(state_tracker["current"] or 0), int(cp_tracker["done"] or 0)),
+            total=max(1, int(state_tracker["total"] or 1), int(cp_tracker["total"] or 1)),
+            current_item="Stopped by user (checkpoint saved).",
+            start_epoch=start_ep,
+            pid=0,
+            lane=target_lane,
+            completed_cards=int(state_tracker.get("completed_cards") or 0),
+            total_cards=int(state_tracker.get("total_cards") or 0),
+        )
+        append_job_log(f"🛑 Job stopped cooperatively ({title}, PID {my_pid}) after {el_fmt} — checkpoint saved ({active_checkpoint_id}).", lane=target_lane, run_log_file=run_log_path)
     except CloudflareEdgeBlockPaused as cf_pause:
         try:
             if not (get_live_scraper_monitor_meta() or {}).get("cloudflare_captcha_needed"):
                 mark_cloudflare_action_required(reason=str(cf_pause), emit_log=False)
+        except Exception:
+            pass
+        try:
+            _persist_checkpoint(reason="cloudflare_paused", current_item_override=str(cf_pause))
         except Exception:
             pass
         append_job_log(f"⏸️ PAUSED SAFELY: {cf_pause}", lane=target_lane, run_log_file=run_log_path)
@@ -2280,7 +2853,7 @@ def run_background_job_from_file(payload_path: Path):
         append_job_log(f"ERROR [EXCEPTION]: {e}\n{tb_str}", lane=target_lane, run_log_file=run_log_path)
         write_job_state("FAILED", job_type, title, current=state_tracker["current"], total=state_tracker["total"], current_item=f"Error: {e}", start_epoch=start_ep, pid=0, error_msg=str(e), lane=target_lane)
     finally:
-        was_stopped = _stop_check_cb()
+        was_stopped = _stop_check_cb() or bool(cp_tracker.get("stopped_cooperatively"))
         _hb_stop.set()
         release_gpu_worker_slot()
         set_log_callback(None)
@@ -2288,8 +2861,13 @@ def run_background_job_from_file(payload_path: Path):
         set_stop_check_callback(None)
         set_pause_check_callback(None)
         set_pause_state_callback(None)
+        _clear_lane_stop_file(target_lane)
         try:
             get_lane_pause_file(target_lane).unlink(missing_ok=True)
+        except Exception:
+            pass
+        try:
+            get_lane_meta_file(target_lane).unlink(missing_ok=True)
         except Exception:
             pass
         base_lane = base_lane_from_slot(target_lane)

@@ -782,6 +782,9 @@ def process_scan_batch(
     progress_callback: Optional[Callable[[int, int, dict], None]] = None,
     log_cb: Optional[Callable[[str], None]] = None,
     should_stop_cb: Optional[Callable[[], bool]] = None,
+    pause_check_cb: Optional[Callable[[], bool]] = None,
+    on_pause_cb: Optional[Callable[[dict], None]] = None,
+    completed_keys: Optional[list[str]] = None,
 ) -> tuple[Path, pd.DataFrame]:
     """
     Unified Batch Processor v2 orchestrator:
@@ -968,6 +971,13 @@ def process_scan_batch(
             "errors": ingest_errors,
         }
 
+    # Seed processed_unit_map with any checkpoint-provided completed keys
+    if completed_keys:
+        for ck in completed_keys:
+            ck_low = str(ck or "").strip().lower()
+            if ck_low:
+                processed_unit_map.setdefault(ck_low, "")
+
     # ==========================================================================
     # 2. MANIFEST RESUME & COMPLETED-BATCH SKIP CHECK
     # ==========================================================================
@@ -1070,6 +1080,21 @@ def process_scan_batch(
         except Exception as resume_err:
             if log_cb:
                 log_cb(f"  ⚠️ Manifest resume check note on '{batch_name}': {resume_err}")
+    elif processed_unit_map:
+        remaining_units = [
+            u
+            for u in units
+            if u.source_key.lower() not in processed_unit_map
+            and u.front_path.name.lower() not in processed_unit_map
+        ]
+        if len(remaining_units) < len(units):
+            already_done_cnt = len(units) - len(remaining_units)
+            units = remaining_units
+            if log_cb:
+                log_cb(
+                    f"♻️ [RESUME BATCH] '{batch_name}': Skipped {already_done_cnt:,} checkpointed unit(s) — "
+                    f"processing {len(units):,} remaining unit(s)."
+                )
 
     total_units = len(units)
 
@@ -1134,9 +1159,48 @@ def process_scan_batch(
     io_pool = ThreadPoolExecutor(max_workers=2)
     pending_save_futures = []
 
+    def _drain_pending_saves():
+        for fut in pending_save_futures:
+            try:
+                fut.result(timeout=30)
+            except Exception:
+                pass
+        pending_save_futures.clear()
+
     try:
         for idx, unit in enumerate(units, 1):
+            if pause_check_cb is not None and pause_check_cb():
+                _drain_pending_saves()
+                _flush_batch_state_preserving_user_edits(force_final=False)
+                done_now = already_done_cnt + idx - 1
+                tot_now = max(original_total_units, already_done_cnt + total_units)
+                if log_cb:
+                    log_cb(
+                        f"⏸️ [PAUSED] Flushed batch '{batch_name}' state after "
+                        f"{done_now:,}/{tot_now:,} card(s). Waiting for Resume or Stop..."
+                    )
+                if on_pause_cb is not None:
+                    try:
+                        on_pause_cb({
+                            "batch_name": batch_name,
+                            "done": done_now,
+                            "total": tot_now,
+                            "current_item": f"Paused before {unit.source_key}",
+                            "completed_keys": list(processed_unit_map.keys()),
+                        })
+                    except Exception:
+                        pass
+                while pause_check_cb():
+                    if should_stop_cb is not None and should_stop_cb():
+                        break
+                    time.sleep(0.2)
+                if should_stop_cb is None or not should_stop_cb():
+                    if log_cb:
+                        log_cb(f"▶️ [RESUMED] Continuing batch '{batch_name}' at unit {idx}/{total_units}...")
+
             if should_stop_cb is not None and should_stop_cb():
+                _drain_pending_saves()
+                _flush_batch_state_preserving_user_edits(force_final=False)
                 stopped_early = True
                 if log_cb:
                     log_cb(

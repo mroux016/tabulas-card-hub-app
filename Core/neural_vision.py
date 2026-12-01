@@ -1106,6 +1106,10 @@ def build_or_update_neural_embedding_index(
     upgrade_legacy: bool = True,
     log_cb: Optional[Callable[[str], None]] = None,
     progress_callback: Optional[Callable[[int, int, str], None]] = None,
+    should_stop_cb: Optional[Callable[[], bool]] = None,
+    pause_check_cb: Optional[Callable[[], bool]] = None,
+    on_pause_cb: Optional[Callable[[dict], None]] = None,
+    completed_keys: Optional[list[str]] = None,
 ) -> dict:
     """
     Batched GPU Neural Index Builder (RX 9070 XT DirectML):
@@ -1152,6 +1156,7 @@ def build_or_update_neural_embedding_index(
     candidates: list[tuple[Path, str, float, dict]] = []
     skipped_cached = 0
     upgrading_legacy = 0
+    completed_key_set = {str(k).strip() for k in (completed_keys or []) if str(k).strip()}
     roots = [(REVIEWED_CARDS_DIR, "My_Collection"), (REFERENCE_TEMPLATES_DIR, "Reference_Library")]
 
     for root_dir, src_lbl in roots:
@@ -1169,6 +1174,9 @@ def build_or_update_neural_embedding_index(
                 if _is_corner_sheet_image(img_p):
                     continue
                 k = _norm_path_key(img_p)
+                if k in completed_key_set and k in embs:
+                    skipped_cached += 1
+                    continue
                 try:
                     mt = img_p.stat().st_mtime
                 except Exception:
@@ -1250,10 +1258,40 @@ def build_or_update_neural_embedding_index(
         return crops, metas, errs
 
     slices = [candidates[i : i + bs] for i in range(0, total_new, bs)]
+    processed_keys: list[str] = list(completed_key_set)
+    stopped_early = False
     with ThreadPoolExecutor(max_workers=4) as decode_pool:
         next_future = decode_pool.submit(_decode_slice, decode_pool, slices[0]) if slices else None
         done_n = 0
         for s_idx, cur_slice in enumerate(slices):
+            if pause_check_cb is not None and pause_check_cb():
+                if items_since_flush > 0:
+                    save_neural_embeddings_cache(cache)
+                    items_since_flush = 0
+                    last_flush_ts = time.monotonic()
+                if log_cb:
+                    log_cb(f"⏸️ Neural index builder paused at {done_n:,}/{total_new:,} — checkpoint flushed.")
+                if on_pause_cb is not None:
+                    try:
+                        on_pause_cb({
+                            "done": done_n,
+                            "total": total_new,
+                            "current_item": f"Paused at {done_n:,}/{total_new:,} images",
+                            "completed_keys": list(processed_keys),
+                        })
+                    except Exception:
+                        pass
+                while pause_check_cb():
+                    if should_stop_cb is not None and should_stop_cb():
+                        break
+                    time.sleep(0.2)
+
+            if should_stop_cb is not None and should_stop_cb():
+                stopped_early = True
+                if log_cb:
+                    log_cb(f"⏹️ Neural index builder stop requested at {done_n:,}/{total_new:,} — flushing embeddings cache...")
+                break
+
             crops_rgb, valid_metas, dec_errs = next_future.result() if next_future else ([], [], 0)
             failed_cnt += dec_errs
             if s_idx + 1 < len(slices):
@@ -1280,6 +1318,7 @@ def build_or_update_neural_embedding_index(
                             if desc.get(sub_k) is not None:
                                 rec_entry[sub_k] = np.asarray(desc[sub_k], dtype=np.float16)
                         embs[meta["key"]] = rec_entry
+                        processed_keys.append(meta["key"])
                         embedded_ok += 1
                         items_since_flush += 1
                     else:
@@ -1314,9 +1353,10 @@ def build_or_update_neural_embedding_index(
         f"Total neural index: {len(embs):,} embeddings."
     )
     if log_cb:
-        log_cb(f"✅ {msg}")
+        log_cb(f"{'⏹️' if stopped_early else '✅'} {msg}")
     return {
         "success": True,
+        "stopped": stopped_early,
         "newly_embedded": embedded_ok,
         "upgraded_legacy": upgrading_legacy,
         "skipped_cached": skipped_cached,
@@ -1325,6 +1365,7 @@ def build_or_update_neural_embedding_index(
         "elapsed_sec": total_sec,
         "images_per_sec": final_ips,
         "provider": eng.active_provider,
+        "completed_keys": processed_keys,
         "message": msg,
     }
 

@@ -1170,6 +1170,263 @@ def _track_inline_task(task_type: str, title: str, icon: str = "✂️", detail:
         _end_inline_task(task_id)
 
 
+_RECONCILE_JOBS_LOCK = threading.Lock()
+_RECONCILE_JOBS: dict[str, dict] = {}
+_RECONCILE_STOP_EVENTS: dict[str, threading.Event] = {}
+_RECONCILE_LATEST_JOB_ID: str = ""
+
+
+def _start_async_reconcile_job(
+    *,
+    apply_fixes: bool,
+    set_filter: Optional[str],
+    include_reviewed: bool,
+    checkpoint_id: str = "",
+) -> dict:
+    """Launch two-way download <-> checklist reconciliation in a tracked background thread."""
+    global _RECONCILE_LATEST_JOB_ID
+    from datetime import datetime
+    from Core.job_checkpoints import make_checkpoint_id, mark_checkpoint_completed, save_job_checkpoint
+    from Core.library_reconciler import reconcile_downloads_with_checklist
+
+    job_id = f"rec_{uuid.uuid4().hex[:10]}"
+    title_lbl = (
+        f"Reconcile Downloads ↔ Checklist ({'Apply' if apply_fixes else 'Dry-Run'})"
+        + (f" — {set_filter}" if set_filter else "")
+    )
+    cp_id = str(checkpoint_id or "").strip() or make_checkpoint_id(
+        "reconcile_downloads", "inline", set_filter or ("apply" if apply_fixes else "dry_run")
+    )
+    task_id = _begin_inline_task("reconcile_downloads", title_lbl, icon="🔁", detail="Initializing reconciliation...")
+    _update_inline_task(
+        task_id,
+        stoppable=True,
+        job_id=job_id,
+        checked_rows=0,
+        checked_files=0,
+        current_set=set_filter or "",
+        percent=0,
+    )
+
+    stop_evt = threading.Event()
+    started_iso = datetime.now().isoformat(timespec="seconds")
+    rec_state = {
+        "job_id": job_id,
+        "task_id": task_id,
+        "checkpoint_id": cp_id,
+        "status": "RUNNING",
+        "running": True,
+        "dry_run": not apply_fixes,
+        "applied": False,
+        "apply_fixes": bool(apply_fixes),
+        "set_filter": set_filter,
+        "include_reviewed": bool(include_reviewed),
+        "phase": "starting",
+        "checked_rows": 0,
+        "total_rows": 0,
+        "checked_files": 0,
+        "current_set": set_filter or "",
+        "percent": 0,
+        "detail": "Starting two-way reconciliation...",
+        "logs": [],
+        "error": "",
+        "result": None,
+        "started_at": started_iso,
+        "finished_at": "",
+    }
+    with _RECONCILE_JOBS_LOCK:
+        _RECONCILE_JOBS[job_id] = rec_state
+        _RECONCILE_STOP_EVENTS[job_id] = stop_evt
+        _RECONCILE_LATEST_JOB_ID = job_id
+        # Bound history to most recent 20 jobs
+        if len(_RECONCILE_JOBS) > 20:
+            oldest_keys = list(_RECONCILE_JOBS.keys())[:-20]
+            for ok in oldest_keys:
+                if not _RECONCILE_JOBS.get(ok, {}).get("running"):
+                    _RECONCILE_JOBS.pop(ok, None)
+                    _RECONCILE_STOP_EVENTS.pop(ok, None)
+
+    chk_path = CHECKLIST_PATH
+    ref_dir = SET_LIBRARY_DIR
+    rev_dir = REVIEWED_CARDS_DIR if include_reviewed else None
+
+    def _worker():
+        log_buf: list[str] = []
+
+        def _rec_log(msg: str):
+            line = str(msg)
+            log_buf.append(line)
+            tail = log_buf[-250:]
+            with _RECONCILE_JOBS_LOCK:
+                st = _RECONCILE_JOBS.get(job_id)
+                if st is not None:
+                    st["detail"] = line[:200]
+                    st["logs"] = list(tail)
+            _update_inline_task(task_id, detail=line[:180], logs=tail)
+
+        def _rec_prog(pinfo: dict):
+            c_rows = int(pinfo.get("checked_rows") or 0)
+            t_rows = int(pinfo.get("total_rows") or 0)
+            c_files = int(pinfo.get("checked_files") or 0)
+            cur_s = str(pinfo.get("current_set") or "")
+            pct_v = int(pinfo.get("percent") or 0)
+            phase_v = str(pinfo.get("phase") or "running")
+            with _RECONCILE_JOBS_LOCK:
+                st = _RECONCILE_JOBS.get(job_id)
+                if st is not None:
+                    st["phase"] = phase_v
+                    st["checked_rows"] = c_rows
+                    st["total_rows"] = t_rows
+                    st["checked_files"] = c_files
+                    st["current_set"] = cur_s
+                    st["percent"] = pct_v
+            _update_inline_task(
+                task_id,
+                current=c_rows,
+                total=max(t_rows, 1) if t_rows > 0 else 0,
+                percent=pct_v,
+                checked_rows=c_rows,
+                checked_files=c_files,
+                current_set=cur_s,
+                detail=f"{cur_s or phase_v} ({c_rows:,} rows, {c_files:,} files)",
+            )
+
+        try:
+            res = reconcile_downloads_with_checklist(
+                checklist_path=chk_path,
+                ref_dir=ref_dir,
+                reviewed_dir=rev_dir,
+                set_filter=set_filter,
+                apply_fixes=apply_fixes,
+                log_cb=_rec_log,
+                progress_cb=_rec_prog,
+                should_stop_cb=stop_evt.is_set,
+            )
+            if apply_fixes and res.get("csv_written"):
+                with _MEM_CACHE_LOCK:
+                    _CHK_MASTER_CACHE["mtime"] = -1.0
+                    _CHK_SET_CACHE.clear()
+            was_stopped = bool(res.get("stopped") or stop_evt.is_set())
+            if was_stopped:
+                save_job_checkpoint(
+                    cp_id,
+                    lane="reconcile_downloads",
+                    job_type="reconcile_downloads",
+                    label=title_lbl,
+                    payload={
+                        "apply": bool(apply_fixes),
+                        "dry_run": not apply_fixes,
+                        "set_filter": set_filter or "",
+                        "include_reviewed": bool(include_reviewed),
+                    },
+                    progress={
+                        "done": int(res.get("checked_rows") or 0),
+                        "total": max(1, int(res.get("checked_rows") or 1)),
+                        "current_item": "Stopped reconciliation — ready to resume",
+                    },
+                    completed_keys=[],
+                    batch_name=set_filter or "",
+                    reason="stopped",
+                )
+            elif checkpoint_id:
+                mark_checkpoint_completed(cp_id)
+
+            final_status = "STOPPED" if was_stopped else ("COMPLETED" if res.get("ok", True) else "FAILED")
+            err_msg = "" if (was_stopped or res.get("ok", True)) else (
+                (res.get("messages") or ["Reconciliation failed."])[-1]
+            )
+            with _RECONCILE_JOBS_LOCK:
+                st = _RECONCILE_JOBS.get(job_id)
+                if st is not None:
+                    st["status"] = final_status
+                    st["running"] = False
+                    st["applied"] = bool(res.get("applied", False))
+                    st["checked_rows"] = int(res.get("checked_rows") or 0)
+                    st["checked_files"] = int(res.get("checked_files") or 0)
+                    st["percent"] = 100 if final_status == "COMPLETED" else st.get("percent", 0)
+                    st["result"] = res
+                    st["error"] = err_msg
+                    st["finished_at"] = datetime.now().isoformat(timespec="seconds")
+        except Exception as exc:
+            err_s = str(exc)
+            _rec_log(f"[Reconcile] ERROR: {err_s}")
+            with _RECONCILE_JOBS_LOCK:
+                st = _RECONCILE_JOBS.get(job_id)
+                if st is not None:
+                    st["status"] = "FAILED"
+                    st["running"] = False
+                    st["error"] = err_s
+                    st["finished_at"] = datetime.now().isoformat(timespec="seconds")
+        finally:
+            _end_inline_task(task_id)
+            with _RECONCILE_JOBS_LOCK:
+                _RECONCILE_STOP_EVENTS.pop(job_id, None)
+
+    threading.Thread(target=_worker, name=f"reconcile-{job_id}", daemon=True).start()
+    return {
+        "success": True,
+        "ok": True,
+        "async": True,
+        "status": "RUNNING",
+        "running": True,
+        "job_id": job_id,
+        "task_id": task_id,
+        "checkpoint_id": cp_id,
+        "dry_run": not apply_fixes,
+        "applied": False,
+        "set_filter": set_filter,
+    }
+
+
+def _get_reconcile_job_status(job_id: str = "") -> dict:
+    with _RECONCILE_JOBS_LOCK:
+        target_id = str(job_id or "").strip() or _RECONCILE_LATEST_JOB_ID
+        st = _RECONCILE_JOBS.get(target_id) if target_id else None
+        if st is None:
+            return {
+                "success": True,
+                "status": "IDLE",
+                "running": False,
+                "job_id": "",
+                "task_id": "",
+                "result": None,
+                "error": "",
+            }
+        cp = dict(st)
+        cp["logs"] = list(st.get("logs") or [])
+        cp["success"] = cp.get("status") != "FAILED"
+        return cp
+
+
+def _stop_reconcile_job(job_id: str = "", task_id: str = "", wait_timeout: float = 4.5) -> bool:
+    target_jid = ""
+    stop_evt = None
+    with _RECONCILE_JOBS_LOCK:
+        if job_id and job_id in _RECONCILE_STOP_EVENTS:
+            target_jid = job_id
+            stop_evt = _RECONCILE_STOP_EVENTS.get(job_id)
+        elif task_id:
+            for jid, rec in _RECONCILE_JOBS.items():
+                if rec.get("task_id") == task_id and jid in _RECONCILE_STOP_EVENTS:
+                    target_jid = jid
+                    stop_evt = _RECONCILE_STOP_EVENTS.get(jid)
+                    break
+        elif _RECONCILE_LATEST_JOB_ID in _RECONCILE_STOP_EVENTS:
+            target_jid = _RECONCILE_LATEST_JOB_ID
+            stop_evt = _RECONCILE_STOP_EVENTS.get(target_jid)
+    if stop_evt is None:
+        return False
+    stop_evt.set()
+    deadline = time.monotonic() + max(0.2, float(wait_timeout))
+    while time.monotonic() < deadline:
+        with _RECONCILE_JOBS_LOCK:
+            st = _RECONCILE_JOBS.get(target_jid)
+            if st is None or not st.get("running"):
+                return True
+        time.sleep(0.1)
+    return True
+
+
 def _lookup_template_with_synthetic_fallback(
     set_name: str,
     subset_name: str,
@@ -1399,22 +1656,37 @@ def _get_live_lanes_and_logs() -> dict:
                     "cloudflare_captcha_ts": 0.0,
                 })
 
+        resumable_cps: list[dict] = []
+        try:
+            from Core.job_checkpoints import list_resumable_checkpoints
+            resumable_cps = list_resumable_checkpoints()
+        except Exception:
+            resumable_cps = []
+
         return {
             "lanes": safe_states,
             "logs": logs_by_lane,
             "inline_tasks": merged_inline,
             "background_tasks": bg_tasks,
             "active_processes": active_processes,
+            "resumable_checkpoints": resumable_cps,
             "cloudflare_alert": cloudflare_alert,
             "runLogFiles": [],
         }
     except Exception as e:
+        resumable_cps_err: list[dict] = []
+        try:
+            from Core.job_checkpoints import list_resumable_checkpoints
+            resumable_cps_err = list_resumable_checkpoints()
+        except Exception:
+            resumable_cps_err = []
         return {
             "lanes": {},
             "logs": {},
             "inline_tasks": merged_inline,
             "background_tasks": bg_tasks,
             "active_processes": active_processes,
+            "resumable_checkpoints": resumable_cps_err,
             "cloudflare_alert": cloudflare_alert,
             "error": str(e),
         }
@@ -2700,6 +2972,16 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
         if route == "/api/maintenance/release-dates/status":
             from Core.release_date_sync import get_release_date_sync_status
             self._send_json(get_release_date_sync_status())
+            return
+
+        if route == "/api/maintenance/reconcile-downloads/status":
+            jid = (query.get("job_id") or [""])[0].strip()
+            self._send_json(_get_reconcile_job_status(job_id=jid), no_cache=True)
+            return
+
+        if route == "/api/jobs/checkpoints":
+            from Core.job_checkpoints import list_resumable_checkpoints
+            self._send_json({"success": True, "checkpoints": list_resumable_checkpoints()}, no_cache=True)
             return
 
         if route == "/api/config/tracked-sets":
@@ -4403,39 +4685,22 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
             return
 
         if route == "/api/maintenance/reconcile-downloads" and isinstance(payload, dict):
-            from Core.library_reconciler import reconcile_downloads_with_checklist
-
             apply_fixes = bool(payload.get("apply", False)) or (
                 payload.get("dry_run") is not None and not bool(payload.get("dry_run"))
             )
             set_filter = str(payload.get("set_filter") or payload.get("set") or "").strip() or None
             include_reviewed = bool(payload.get("include_reviewed", True))
-            title_lbl = (
-                f"Reconcile Downloads ↔ Checklist ({'Apply' if apply_fixes else 'Dry-Run'})"
-                + (f" — {set_filter}" if set_filter else "")
-            )
-            log_buf: list[str] = []
-            with _track_inline_task("reconcile_downloads", title_lbl, icon="🔁", detail="Scanning disk & checklist...") as tid:
-                def _rec_log(msg: str):
-                    log_buf.append(str(msg))
-                    _update_inline_task(tid, detail=str(msg)[:160], logs=log_buf[-200:])
-
-                try:
-                    res = reconcile_downloads_with_checklist(
-                        checklist_path=CHECKLIST_PATH,
-                        ref_dir=SET_LIBRARY_DIR,
-                        reviewed_dir=REVIEWED_CARDS_DIR if include_reviewed else None,
-                        set_filter=set_filter,
-                        apply_fixes=apply_fixes,
-                        log_cb=_rec_log,
-                    )
-                    if apply_fixes and res.get("csv_written"):
-                        with _MEM_CACHE_LOCK:
-                            _CHK_MASTER_CACHE["mtime"] = -1.0
-                            _CHK_SET_CACHE.clear()
-                    self._send_json({"success": bool(res.get("ok", True)), **res})
-                except Exception as e:
-                    self._send_json({"success": False, "ok": False, "error": str(e)}, status=500)
+            cp_id_arg = str(payload.get("checkpoint_id") or "").strip()
+            try:
+                started = _start_async_reconcile_job(
+                    apply_fixes=apply_fixes,
+                    set_filter=set_filter,
+                    include_reviewed=include_reviewed,
+                    checkpoint_id=cp_id_arg,
+                )
+                self._send_json(started)
+            except Exception as e:
+                self._send_json({"success": False, "ok": False, "error": str(e)}, status=500)
             return
 
         if route == "/api/maintenance/repair-inventory-names" and isinstance(payload, dict):
@@ -4614,6 +4879,7 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
         if route == "/api/jobs/stop" and isinstance(payload, dict):
             lane_arg = str(payload.get("lane") or "").strip()
             task_id_arg = str(payload.get("task_id") or "").strip()
+            job_id_arg = str(payload.get("job_id") or "").strip()
             job_type_arg = str(payload.get("job_type") or "").strip()
             if (
                 lane_arg == "release_date_sync"
@@ -4624,6 +4890,15 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                 st_stop = stop_release_date_sync_job()
                 if not st_stop.get("running"):
                     _end_inline_tasks_by_type("release_date_sync")
+                self._send_json({"success": True, "lanes": _get_live_lanes_and_logs()})
+                return
+            if (
+                lane_arg == "reconcile_downloads"
+                or job_type_arg == "reconcile_downloads"
+                or (task_id_arg and _is_inline_task_type(task_id_arg, "reconcile_downloads"))
+                or job_id_arg.startswith("rec_")
+            ):
+                _stop_reconcile_job(job_id=job_id_arg, task_id=task_id_arg)
                 self._send_json({"success": True, "lanes": _get_live_lanes_and_logs()})
                 return
             import cli
@@ -4644,6 +4919,98 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
             import cli
             cli.resume_active_job(lane=str(payload.get("lane") or "slot_1"))
             self._send_json({"success": True, "lanes": _get_live_lanes_and_logs()})
+            return
+
+        if route == "/api/jobs/resume-checkpoint" and isinstance(payload, dict):
+            from Core.job_checkpoints import load_job_checkpoint
+            import cli
+
+            cp_id = str(payload.get("checkpoint_id") or "").strip()
+            if not cp_id:
+                self._send_json({"success": False, "error": "checkpoint_id is required."}, status=400)
+                return
+            cp = load_job_checkpoint(cp_id)
+            if cp is None:
+                self._send_json({"success": False, "error": f"Checkpoint '{cp_id}' not found."}, status=404)
+                return
+
+            cp_lane = str(cp.get("lane") or "").strip()
+            cp_job_type = str(cp.get("job_type") or "task").strip()
+            cp_label = str(cp.get("label") or cp_job_type).strip()
+            cp_payload = dict(cp.get("payload") or {})
+            cp_completed = list(cp.get("completed_keys") or [])
+
+            # If the paused worker is still alive on that lane, unpause it in place
+            if cp_lane and cp_lane in cli.PROCESS_LANES:
+                st_cur = cli.get_active_job_state(lane=cp_lane)
+                pid_cur = int(st_cur.get("pid", 0) or 0)
+                if st_cur.get("status") == "PAUSED" and pid_cur > 0 and cli._is_pid_running(pid_cur):
+                    cli.resume_active_job(lane=cp_lane)
+                    self._send_json({
+                        "success": True,
+                        "resumed": True,
+                        "in_place": True,
+                        "checkpoint_id": cp_id,
+                        "lane": cp_lane,
+                        "lanes": _get_live_lanes_and_logs(),
+                    })
+                    return
+
+            if cp_job_type == "reconcile_downloads":
+                apply_f = bool(cp_payload.get("apply", False)) or (
+                    cp_payload.get("dry_run") is not None and not bool(cp_payload.get("dry_run"))
+                )
+                set_f = str(cp_payload.get("set_filter") or cp_payload.get("set") or "").strip() or None
+                inc_rev = bool(cp_payload.get("include_reviewed", True))
+                started_rec = _start_async_reconcile_job(
+                    apply_fixes=apply_f,
+                    set_filter=set_f,
+                    include_reviewed=inc_rev,
+                    checkpoint_id=cp_id,
+                )
+                self._send_json({
+                    "success": True,
+                    "resumed": True,
+                    "checkpoint_id": cp_id,
+                    **started_rec,
+                    "lanes": _get_live_lanes_and_logs(),
+                })
+                return
+
+            resume_payload = dict(cp_payload)
+            resume_payload["_checkpoint_id"] = cp_id
+            resume_payload["_completed_keys"] = cp_completed
+            res_job = cli.start_or_queue_background_job(
+                job_type=cp_job_type,
+                title=cp_label,
+                payload=resume_payload,
+                lane=None,
+                execution_mode="queue",
+            )
+            self._send_json({
+                "success": True,
+                "resumed": True,
+                "checkpoint_id": cp_id,
+                **res_job,
+                "lanes": _get_live_lanes_and_logs(),
+            })
+            return
+
+        if route == "/api/jobs/discard-checkpoint" and isinstance(payload, dict):
+            from Core.job_checkpoints import delete_job_checkpoint, list_resumable_checkpoints
+
+            cp_id = str(payload.get("checkpoint_id") or "").strip()
+            if not cp_id:
+                self._send_json({"success": False, "error": "checkpoint_id is required."}, status=400)
+                return
+            deleted = delete_job_checkpoint(cp_id)
+            self._send_json({
+                "success": True,
+                "deleted": bool(deleted),
+                "checkpoint_id": cp_id,
+                "checkpoints": list_resumable_checkpoints(),
+                "lanes": _get_live_lanes_and_logs(),
+            })
             return
 
         if route == "/api/lanes/clear" and isinstance(payload, dict):
