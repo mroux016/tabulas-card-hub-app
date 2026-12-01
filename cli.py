@@ -3075,8 +3075,27 @@ def run_background_job_from_file(payload_path: Path):
                 max_cards_per_run=max_cards,
             )
         elif job_type == "tcdb_checklist_and_images":
+            from Core.scraper_engine import filter_sets_by_era_guardrail
+            from Core.tcdb_directory import normalize_era_mode
+            raw_tq = payload.get("target_queue") or payload.get("selected_tcdb_sets")
+            eff_era = normalize_era_mode(
+                payload.get("era_mode"),
+                vintage_pre_1952=bool(payload.get("vintage_pre_1952", False)),
+                default="modern",
+            )
+            if isinstance(raw_tq, dict) and raw_tq:
+                filtered_tq, skipped_era = filter_sets_by_era_guardrail(
+                    raw_tq,
+                    era_mode=eff_era,
+                    vintage_pre_1952=(eff_era == "pre_1952_vintage"),
+                )
+                if skipped_era:
+                    _worker_log_cb(
+                        f"🛡️ Era guardrail ({eff_era}) skipped {len(skipped_era)} set(s) in checklist+images queue."
+                    )
+                raw_tq = filtered_tq
             mode_checklist_and_images_card_by_card(
-                target_queue=payload.get("target_queue") or payload.get("selected_tcdb_sets"),
+                target_queue=raw_tq,
                 clean_slate_reset=bool(payload.get("clean_slate_reset", False)),
                 cooldown_seconds=int(payload.get("cooldown_seconds", 5)),
                 incremental=bool(payload.get("incremental", True)),
@@ -3094,6 +3113,8 @@ def run_background_job_from_file(payload_path: Path):
                 clean_slate_reset=bool(payload.get("clean_slate_reset", False)),
                 incremental=bool(payload.get("incremental", True)),
                 force_refresh=bool(payload.get("force_refresh", False)),
+                era_mode=str(payload.get("era_mode") or "modern"),
+                vintage_pre_1952=bool(payload.get("vintage_pre_1952", False)),
             )
         elif job_type == "repair_checklists":
             repair_corrupted_checklists_and_processed_cards()
@@ -3107,12 +3128,17 @@ def run_background_job_from_file(payload_path: Path):
         elif job_type == "sync_set_library_status":
             sync_set_library_download_status(rebuild_master_checklist=True)
         elif job_type == "crawl_tcdb_directory":
+            eff_vintage = bool(payload.get("vintage_pre_1952", False)) or str(payload.get("era_mode") or "").strip().lower() == "pre_1952_vintage"
+            default_sy = 1886 if eff_vintage else 2020
+            default_ey = 1951 if eff_vintage else datetime.now().year
             crawl_tcdb_master_set_directory(
                 sports=payload.get("sports") or ["Baseball", "Football", "Basketball"],
-                start_year=int(payload.get("start_year", 2020)),
-                end_year=int(payload.get("end_year", datetime.now().year)),
+                start_year=int(payload.get("start_year", default_sy)),
+                end_year=int(payload.get("end_year", default_ey)),
                 fetch_set_image_pct=bool(payload.get("fetch_set_image_pct", True)),
                 max_image_pct_fetches=int(payload.get("max_image_pct_fetches", 150)),
+                era_mode="pre_1952_vintage" if eff_vintage else str(payload.get("era_mode") or "modern"),
+                vintage_pre_1952=eff_vintage,
             )
         elif job_type == "refresh_market_valuations":
             inv_df = load_inventory_df()

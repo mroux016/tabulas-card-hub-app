@@ -1016,3 +1016,513 @@ def deduplicate_tracked_sets_json(
         "removed_rows": removed_rows,
         "modified": modified,
     }
+
+
+# ==============================================================================
+# Era Guardrails, Sport-Era Min Years & On-Demand / Topps NOW Pure Filters
+# ==============================================================================
+MODERN_ERA_CUTOFF_YEAR = 1952
+
+SPORT_ERA_MIN_YEAR: dict[str, int] = {
+    "Baseball": 1952,
+    "Football": 1933,
+    "Basketball": 1948,
+    "Hockey": 1910,
+    "Soccer": 1950,
+    "Racing": 1950,
+    "Formula 1": 1950,
+    "F1": 1950,
+    "NASCAR": 1950,
+    "Wrestling": 1954,
+    "Golf": 1926,
+    "Tennis": 1926,
+    "Boxing": 1910,
+    "MMA": 2006,
+    "UFC": 2006,
+    "Multi-Sport": 1933,
+    "Gaming": 1993,
+    "TCG": 1993,
+    "Pokemon": 1996,
+    "Magic": 1993,
+    "Yu-Gi-Oh": 1999,
+    "Marvel": 1966,
+    "Star Wars": 1977,
+    "Disney": 1930,
+    "Entertainment": 1952,
+    "Non-Sport": 1952,
+    "MLS": 1996,
+    "WNBA": 1997,
+}
+
+# Absolute earliest plausible card year per sport (used even in pre_1952_vintage mode
+# so impossible combinations like 1886 Racing/F1 are always rejected).
+SPORT_PLAUSIBLE_MIN_YEAR: dict[str, int] = {
+    **SPORT_ERA_MIN_YEAR,
+    "Baseball": 1886,
+    "Non-Sport": 1880,
+}
+
+_SPORT_ALIAS_MAP: dict[str, str] = {
+    "baseball": "Baseball",
+    "football": "Football",
+    "basketball": "Basketball",
+    "hockey": "Hockey",
+    "soccer": "Soccer",
+    "racing": "Racing",
+    "auto racing": "Racing",
+    "formula 1": "Formula 1",
+    "formula1": "Formula 1",
+    "f1": "F1",
+    "nascar": "NASCAR",
+    "wrestling": "Wrestling",
+    "pro wrestling": "Wrestling",
+    "golf": "Golf",
+    "tennis": "Tennis",
+    "boxing": "Boxing",
+    "mma": "MMA",
+    "mixed martial arts": "MMA",
+    "ufc": "UFC",
+    "multi-sport": "Multi-Sport",
+    "multi sport": "Multi-Sport",
+    "multisport": "Multi-Sport",
+    "misc sports": "Multi-Sport",
+    "gaming": "Gaming",
+    "tcg": "TCG",
+    "pokemon": "Pokemon",
+    "pokémon": "Pokemon",
+    "magic": "Magic",
+    "magic: the gathering": "Magic",
+    "mtg": "Magic",
+    "yu-gi-oh": "Yu-Gi-Oh",
+    "yugioh": "Yu-Gi-Oh",
+    "yu-gi-oh!": "Yu-Gi-Oh",
+    "marvel": "Marvel",
+    "star wars": "Star Wars",
+    "disney": "Disney",
+    "entertainment": "Entertainment",
+    "non-sport": "Non-Sport",
+    "non sport": "Non-Sport",
+    "nonsport": "Non-Sport",
+    "mls": "MLS",
+    "wnba": "WNBA",
+}
+
+VALID_ERA_MODES = ("modern", "pre_1952_vintage", "all")
+
+_ON_DEMAND_RELEASE_TYPE_TOKENS = {
+    "on-demand",
+    "on_demand",
+    "on demand",
+    "on-demand / topps now",
+    "on_demand_topps_now",
+    "topps_now",
+    "topps now",
+    "topps-now",
+    "instant",
+    "panini instant",
+    "print-to-order",
+    "print_to_order",
+    "print to order",
+}
+
+_ON_DEMAND_SET_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"\btopps\s+now\b", re.IGNORECASE),
+    re.compile(r"\btopps\s+on[- ]?demand\b", re.IGNORECASE),
+    re.compile(r"\bon[- ]?demand\b", re.IGNORECASE),
+    re.compile(r"\bproject\s*(?:2020|70|100)\b", re.IGNORECASE),
+    re.compile(r"\b(?:topps\s+)?living\s+set\b", re.IGNORECASE),
+    re.compile(r"\b(?:topps\s+)?throwback\s+thursday\b", re.IGNORECASE),
+    re.compile(r"\btopps\s+total\b.*\b(?:online|on[- ]?demand)\b", re.IGNORECASE),
+    re.compile(r"\bpanini\s+instant\b", re.IGNORECASE),
+    re.compile(r"\b(?:leaf\s+)?print[- ]?to[- ]?order\b", re.IGNORECASE),
+    re.compile(r"\b(?:upper\s+deck\s+|ud\s+)?e[- ]?pack\s+instant\b", re.IGNORECASE),
+    re.compile(r"\bgame\s+dated\s+moments\b", re.IGNORECASE),
+)
+
+
+def is_on_demand_or_topps_now(
+    set_name: str,
+    release_type: str = "",
+    *,
+    extra_patterns: Optional[Iterable[str]] = None,
+) -> bool:
+    """
+    Pure, configurable filter matching Topps NOW, On-Demand, Project 2020/70/100,
+    Living Set, Throwback Thursday, Panini Instant, Leaf Print-to-Order,
+    Upper Deck e-Pack Instant / Game Dated Moments, and explicit on-demand release types.
+    """
+    rt_clean = re.sub(r"\s+", " ", str(release_type or "").strip().lower())
+    if rt_clean in _ON_DEMAND_RELEASE_TYPE_TOKENS or (
+        "on-demand" in rt_clean or "on_demand" in rt_clean or "topps now" in rt_clean or "topps_now" in rt_clean
+    ):
+        return True
+
+    name_clean = str(set_name or "").replace("_", " ").strip()
+    if not name_clean:
+        return False
+    for pat in _ON_DEMAND_SET_PATTERNS:
+        if pat.search(name_clean):
+            return True
+    if extra_patterns:
+        for raw_pat in extra_patterns:
+            p = str(raw_pat or "").strip()
+            if p and re.search(p, name_clean, re.IGNORECASE):
+                return True
+    return False
+
+
+def normalize_era_mode(era_mode: Any, *, vintage_pre_1952: bool = False, default: str = "modern") -> str:
+    """Normalizes era_mode to 'modern', 'pre_1952_vintage', or 'all'."""
+    if vintage_pre_1952:
+        return "pre_1952_vintage"
+    val = str(era_mode or "").strip().lower()
+    if val in ("pre_1952_vintage", "pre1952", "pre-1952", "vintage", "vintage_pre_1952", "pre_1952"):
+        return "pre_1952_vintage"
+    if val in ("modern", "modern_era"):
+        return "modern"
+    if val == "all":
+        return "all"
+    return default if default in VALID_ERA_MODES else "modern"
+
+
+def _canonical_sport_label(sport: str) -> str:
+    s = _strip_accents(str(sport or "")).strip()
+    if not s:
+        return ""
+    low = re.sub(r"\s+", " ", s.lower())
+    if low in _SPORT_ALIAS_MAP:
+        return _SPORT_ALIAS_MAP[low]
+    for k in SPORT_ERA_MIN_YEAR:
+        if k.lower() == low:
+            return k
+    return s
+
+
+def get_sport_era_min_year(sport: str) -> int:
+    """Returns the modern/era minimum year floor for the given sport/category."""
+    canon = _canonical_sport_label(sport)
+    if canon in SPORT_ERA_MIN_YEAR:
+        return int(SPORT_ERA_MIN_YEAR[canon])
+    return MODERN_ERA_CUTOFF_YEAR
+
+
+def get_sport_plausible_min_year(sport: str) -> int:
+    """Returns the absolute earliest plausible card year for the given sport/category."""
+    canon = _canonical_sport_label(sport)
+    if canon in SPORT_PLAUSIBLE_MIN_YEAR:
+        return int(SPORT_PLAUSIBLE_MIN_YEAR[canon])
+    return get_sport_era_min_year(sport)
+
+
+def is_plausible_sport_year(year: int, sport: str) -> bool:
+    """
+    Returns True if `year` is physically/historically plausible for `sport`.
+    Rejects impossible years like Racing/F1 in 1886 or 1940 even in vintage mode.
+    """
+    try:
+        yr = int(year)
+    except Exception:
+        return False
+    max_yr = datetime.now().year + 3
+    if yr < 1880 or yr > max_yr:
+        return False
+    return yr >= get_sport_plausible_min_year(sport)
+
+
+def is_pre_modern_era(year: int, sport: str = "") -> bool:
+    """Returns True when `year > 0` and `(year < MODERN_ERA_CUTOFF_YEAR or year < get_sport_era_min_year(sport))`."""
+    try:
+        yr = int(year)
+    except Exception:
+        return False
+    if yr <= 0:
+        return False
+    return yr < MODERN_ERA_CUTOFF_YEAR or yr < get_sport_era_min_year(sport)
+
+
+def build_directory_crawl_years(
+    sport: str,
+    start_year: Optional[int] = None,
+    end_year: Optional[int] = None,
+    *,
+    era_mode: str = "modern",
+    vintage_pre_1952: bool = False,
+) -> list[int]:
+    """
+    Builds the ordered (newest-first) list of valid crawl years for `(sport, era_mode)`
+    while strictly enforcing `SPORT_ERA_MIN_YEAR`, `is_plausible_sport_year`, and
+    `MODERN_ERA_CUTOFF_YEAR` (1952).
+    """
+    mode = normalize_era_mode(era_mode, vintage_pre_1952=vintage_pre_1952, default="modern")
+    now_yr = datetime.now().year
+    eff_end = int(end_year) if end_year is not None else now_yr
+
+    if mode == "pre_1952_vintage":
+        plausible_floor = get_sport_plausible_min_year(sport)
+        eff_start = max(int(start_year) if start_year is not None else plausible_floor, plausible_floor)
+        eff_end = min(eff_end, MODERN_ERA_CUTOFF_YEAR - 1)
+    elif mode == "modern":
+        sport_floor = max(MODERN_ERA_CUTOFF_YEAR, get_sport_era_min_year(sport))
+        eff_start = max(int(start_year) if start_year is not None else sport_floor, sport_floor)
+    else:
+        plausible_floor = get_sport_plausible_min_year(sport)
+        eff_start = max(int(start_year) if start_year is not None else plausible_floor, plausible_floor)
+
+    if eff_start > eff_end:
+        return []
+    return [yr for yr in range(eff_end, eff_start - 1, -1) if is_plausible_sport_year(yr, sport)]
+
+
+# ==============================================================================
+# Era Guardrails, Sport-Era Min Years & On-Demand / Topps NOW Pure Filters
+# ==============================================================================
+MODERN_ERA_CUTOFF_YEAR = 1952
+
+SPORT_ERA_MIN_YEAR: dict[str, int] = {
+    "Baseball": 1952,
+    "Football": 1933,
+    "Basketball": 1948,
+    "Hockey": 1910,
+    "Soccer": 1950,
+    "Racing": 1950,
+    "Formula 1": 1950,
+    "F1": 1950,
+    "NASCAR": 1950,
+    "Wrestling": 1954,
+    "Golf": 1926,
+    "Tennis": 1926,
+    "Boxing": 1910,
+    "MMA": 2006,
+    "UFC": 2006,
+    "Multi-Sport": 1933,
+    "Gaming": 1993,
+    "TCG": 1993,
+    "Pokemon": 1996,
+    "Magic": 1993,
+    "Yu-Gi-Oh": 1999,
+    "Marvel": 1966,
+    "Star Wars": 1977,
+    "Disney": 1930,
+    "Entertainment": 1952,
+    "Non-Sport": 1952,
+    "MLS": 1996,
+    "WNBA": 1997,
+}
+
+# Absolute earliest plausible card year per sport (used even in pre_1952_vintage mode
+# so impossible combinations like 1886 Racing/F1 are always rejected).
+SPORT_PLAUSIBLE_MIN_YEAR: dict[str, int] = {
+    **SPORT_ERA_MIN_YEAR,
+    "Baseball": 1886,
+    "Non-Sport": 1880,
+}
+
+_SPORT_ALIAS_MAP: dict[str, str] = {
+    "baseball": "Baseball",
+    "football": "Football",
+    "basketball": "Basketball",
+    "hockey": "Hockey",
+    "soccer": "Soccer",
+    "racing": "Racing",
+    "auto racing": "Racing",
+    "formula 1": "Formula 1",
+    "formula1": "Formula 1",
+    "f1": "F1",
+    "nascar": "NASCAR",
+    "wrestling": "Wrestling",
+    "pro wrestling": "Wrestling",
+    "golf": "Golf",
+    "tennis": "Tennis",
+    "boxing": "Boxing",
+    "mma": "MMA",
+    "mixed martial arts": "MMA",
+    "ufc": "UFC",
+    "multi-sport": "Multi-Sport",
+    "multi sport": "Multi-Sport",
+    "multisport": "Multi-Sport",
+    "misc sports": "Multi-Sport",
+    "gaming": "Gaming",
+    "tcg": "TCG",
+    "pokemon": "Pokemon",
+    "pokémon": "Pokemon",
+    "magic": "Magic",
+    "magic: the gathering": "Magic",
+    "mtg": "Magic",
+    "yu-gi-oh": "Yu-Gi-Oh",
+    "yugioh": "Yu-Gi-Oh",
+    "yu-gi-oh!": "Yu-Gi-Oh",
+    "marvel": "Marvel",
+    "star wars": "Star Wars",
+    "disney": "Disney",
+    "entertainment": "Entertainment",
+    "non-sport": "Non-Sport",
+    "non sport": "Non-Sport",
+    "nonsport": "Non-Sport",
+    "mls": "MLS",
+    "wnba": "WNBA",
+}
+
+VALID_ERA_MODES = ("modern", "pre_1952_vintage", "all")
+
+_ON_DEMAND_RELEASE_TYPE_TOKENS = {
+    "on-demand",
+    "on_demand",
+    "on demand",
+    "on-demand / topps now",
+    "on_demand_topps_now",
+    "topps_now",
+    "topps now",
+    "topps-now",
+    "instant",
+    "panini instant",
+    "print-to-order",
+    "print_to_order",
+    "print to order",
+}
+
+_ON_DEMAND_SET_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"\btopps\s+now\b", re.IGNORECASE),
+    re.compile(r"\btopps\s+on[- ]?demand\b", re.IGNORECASE),
+    re.compile(r"\bon[- ]?demand\b", re.IGNORECASE),
+    re.compile(r"\bproject\s*(?:2020|70|100)\b", re.IGNORECASE),
+    re.compile(r"\b(?:topps\s+)?living\s+set\b", re.IGNORECASE),
+    re.compile(r"\b(?:topps\s+)?throwback\s+thursday\b", re.IGNORECASE),
+    re.compile(r"\btopps\s+total\b.*\b(?:online|on[- ]?demand)\b", re.IGNORECASE),
+    re.compile(r"\bpanini\s+instant\b", re.IGNORECASE),
+    re.compile(r"\b(?:leaf\s+)?print[- ]?to[- ]?order\b", re.IGNORECASE),
+    re.compile(r"\b(?:upper\s+deck\s+|ud\s+)?e[- ]?pack\s+instant\b", re.IGNORECASE),
+    re.compile(r"\bgame\s+dated\s+moments\b", re.IGNORECASE),
+)
+
+
+def is_on_demand_or_topps_now(
+    set_name: str,
+    release_type: str = "",
+    *,
+    extra_patterns: Optional[Iterable[str]] = None,
+) -> bool:
+    """
+    Pure, configurable filter matching Topps NOW, On-Demand, Project 2020/70/100,
+    Living Set, Throwback Thursday, Panini Instant, Leaf Print-to-Order,
+    Upper Deck e-Pack Instant / Game Dated Moments, and explicit on-demand release types.
+    """
+    rt_clean = re.sub(r"\s+", " ", str(release_type or "").strip().lower())
+    if rt_clean in _ON_DEMAND_RELEASE_TYPE_TOKENS or (
+        "on-demand" in rt_clean or "on_demand" in rt_clean or "topps now" in rt_clean or "topps_now" in rt_clean
+    ):
+        return True
+
+    name_clean = str(set_name or "").replace("_", " ").strip()
+    if not name_clean:
+        return False
+    for pat in _ON_DEMAND_SET_PATTERNS:
+        if pat.search(name_clean):
+            return True
+    if extra_patterns:
+        for raw_pat in extra_patterns:
+            p = str(raw_pat or "").strip()
+            if p and re.search(p, name_clean, re.IGNORECASE):
+                return True
+    return False
+
+
+def normalize_era_mode(era_mode: Any, *, vintage_pre_1952: bool = False, default: str = "modern") -> str:
+    """Normalizes era_mode to 'modern', 'pre_1952_vintage', or 'all'."""
+    if vintage_pre_1952:
+        return "pre_1952_vintage"
+    val = str(era_mode or "").strip().lower()
+    if val in ("pre_1952_vintage", "pre1952", "pre-1952", "vintage", "vintage_pre_1952", "pre_1952"):
+        return "pre_1952_vintage"
+    if val in ("modern", "modern_era"):
+        return "modern"
+    if val == "all":
+        return "all"
+    return default if default in VALID_ERA_MODES else "modern"
+
+
+def _canonical_sport_label(sport: str) -> str:
+    s = _strip_accents(str(sport or "")).strip()
+    if not s:
+        return ""
+    low = re.sub(r"\s+", " ", s.lower())
+    if low in _SPORT_ALIAS_MAP:
+        return _SPORT_ALIAS_MAP[low]
+    for k in SPORT_ERA_MIN_YEAR:
+        if k.lower() == low:
+            return k
+    return s
+
+
+def get_sport_era_min_year(sport: str) -> int:
+    """Returns the modern/era minimum year floor for the given sport/category."""
+    canon = _canonical_sport_label(sport)
+    if canon in SPORT_ERA_MIN_YEAR:
+        return int(SPORT_ERA_MIN_YEAR[canon])
+    return MODERN_ERA_CUTOFF_YEAR
+
+
+def get_sport_plausible_min_year(sport: str) -> int:
+    """Returns the absolute earliest plausible card year for the given sport/category."""
+    canon = _canonical_sport_label(sport)
+    if canon in SPORT_PLAUSIBLE_MIN_YEAR:
+        return int(SPORT_PLAUSIBLE_MIN_YEAR[canon])
+    return get_sport_era_min_year(sport)
+
+
+def is_plausible_sport_year(year: int, sport: str) -> bool:
+    """
+    Returns True if `year` is physically/historically plausible for `sport`.
+    Rejects impossible years like Racing/F1 in 1886 or 1940 even in vintage mode.
+    """
+    try:
+        yr = int(year)
+    except Exception:
+        return False
+    max_yr = datetime.now().year + 3
+    if yr < 1880 or yr > max_yr:
+        return False
+    return yr >= get_sport_plausible_min_year(sport)
+
+
+def is_pre_modern_era(year: int, sport: str = "") -> bool:
+    """Returns True when `year > 0` and `(year < MODERN_ERA_CUTOFF_YEAR or year < get_sport_era_min_year(sport))`."""
+    try:
+        yr = int(year)
+    except Exception:
+        return False
+    if yr <= 0:
+        return False
+    return yr < MODERN_ERA_CUTOFF_YEAR or yr < get_sport_era_min_year(sport)
+
+
+def build_directory_crawl_years(
+    sport: str,
+    start_year: Optional[int] = None,
+    end_year: Optional[int] = None,
+    *,
+    era_mode: str = "modern",
+    vintage_pre_1952: bool = False,
+) -> list[int]:
+    """
+    Builds the ordered (newest-first) list of valid crawl years for `(sport, era_mode)`
+    while strictly enforcing `SPORT_ERA_MIN_YEAR`, `is_plausible_sport_year`, and
+    `MODERN_ERA_CUTOFF_YEAR` (1952).
+    """
+    mode = normalize_era_mode(era_mode, vintage_pre_1952=vintage_pre_1952, default="modern")
+    now_yr = datetime.now().year
+    eff_end = int(end_year) if end_year is not None else now_yr
+
+    if mode == "pre_1952_vintage":
+        plausible_floor = get_sport_plausible_min_year(sport)
+        eff_start = max(int(start_year) if start_year is not None else plausible_floor, plausible_floor)
+        eff_end = min(eff_end, MODERN_ERA_CUTOFF_YEAR - 1)
+    elif mode == "modern":
+        sport_floor = max(MODERN_ERA_CUTOFF_YEAR, get_sport_era_min_year(sport))
+        eff_start = max(int(start_year) if start_year is not None else sport_floor, sport_floor)
+    else:
+        plausible_floor = get_sport_plausible_min_year(sport)
+        eff_start = max(int(start_year) if start_year is not None else plausible_floor, plausible_floor)
+
+    if eff_start > eff_end:
+        return []
+    return [yr for yr in range(eff_end, eff_start - 1, -1) if is_plausible_sport_year(yr, sport)]
