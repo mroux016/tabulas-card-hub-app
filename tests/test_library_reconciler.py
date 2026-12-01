@@ -262,6 +262,54 @@ def test_direction2_extensions_unmarked_orphans_set_filter_and_reviewed_dir(tmp_
     assert after_all["300050"]["Front_Downloaded"] == "Yes"
 
 
+def test_reconciler_verbose_structured_logging_progress_and_stop(tmp_path: Path):
+    chk = tmp_path / "Data" / "Master_Checklist.csv"
+    ref_dir = tmp_path / "SetLibrary" / "Reference_Library"
+    set_a = "2025 Topps Baseball"
+    set_b = "2024 Bowman Baseball"
+
+    rows = [
+        _make_row(set_a, "Base", "1", "Aaron Judge", "500001", front_dl="Yes", back_dl="No"),
+        _make_row(set_b, "Base", "2", "Paul Skenes", "500002", front_dl="No", back_dl="No"),
+    ]
+    _write_checklist_csv(chk, rows)
+    (ref_dir / "2024_Bowman_Baseball").mkdir(parents=True)
+    f2 = ref_dir / "2024_Bowman_Baseball" / build_template_image_filename(set_b, "Base", "2", "Paul Skenes", "500002", "F")
+    f2.write_bytes(VALID_JPEG_BYTES)
+
+    logs: list[str] = []
+    progress_events: list[dict] = []
+    res = reconcile_downloads_with_checklist(
+        chk,
+        ref_dir,
+        apply_fixes=False,
+        log_cb=logs.append,
+        progress_cb=progress_events.append,
+    )
+    assert res["ok"] is True
+    assert res["stopped"] is False
+    assert isinstance(res.get("elapsed_seconds"), float)
+    assert any("[Reconcile] Starting two-way download <-> checklist reconciliation [DRY-RUN]" in ln for ln in logs)
+    assert any("[Reconcile] Scanning set 1/2: 2025 Topps Baseball" in ln for ln in logs)
+    assert any("[Reconcile] Scanning set 2/2: 2024 Bowman Baseball" in ln for ln in logs)
+    assert any("[Reconcile] Checklist->Disk: 1 missing/corrupt | Disk->Checklist: 1 unmarked, 0 orphaned" in ln for ln in logs)
+    assert any("[Reconcile] Completed [DRY-RUN] in " in ln for ln in logs)
+    assert any(ev.get("phase") == "reconciling_rows" for ev in progress_events)
+    assert progress_events[-1]["percent"] == 100
+
+    # Verify cooperative stop aborts cleanly without writing CSV even when apply_fixes=True
+    original_bytes = chk.read_bytes()
+    stopped_res = reconcile_downloads_with_checklist(
+        chk,
+        ref_dir,
+        apply_fixes=True,
+        should_stop_cb=lambda: True,
+    )
+    assert stopped_res["stopped"] is True
+    assert stopped_res["csv_written"] is False
+    assert chk.read_bytes() == original_bytes
+
+
 def test_background_task_registry_and_maintenance_visibility(tmp_path: Path):
     clear_background_task_registry()
     sched_path = tmp_path / "Data" / "maintenance_schedule.json"
