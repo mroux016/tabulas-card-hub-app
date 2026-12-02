@@ -3,6 +3,28 @@
   "product": "Tabulas Card Hub",
   "releases": [
     {
+      "version": "0.27.0-beta.9",
+      "date": "2026-12-02",
+      "title": "Sprint C: Multi-Token Search & Extended Paging, Dedicated Dev Tools, Notification Hygiene, Clickable Lot Details & Inventory Value Analytics",
+      "summary": "Upgrades full-inventory search to multi-token AND matching with extended page sizes (1,000, 2,500, Show All), adds Tracked Sets status filtering and one-click Never Scraped selection, moves Developer Tools to a dedicated Settings page with a clickable Dev Mode pill while removing the Skin Changer from the left nav rail, routes 43 minor UI/save/rotation notifications to bottom-only auto-dismissing toasts, adds clickable Lot & Set Details modals with exact included and missing card lists, launches Inventory Value & Grading Margin Uplift analytics graphs, and wires Collection Value bottom lists to click straight into filtered Inventory.",
+      "sections": {
+        "Features & Improvements": [
+          "Clickable Lot & Set Suggestions Details Backend (Core/sales_engine.py, launch_tabulas_hub.py): Enriched generate_lot_and_set_recommendations() and GET /api/sales/lots with deterministic Lot_ID, Target_Total_Cards, Included_Count, Missing_Count, Completion_Summary, Included_Cards, and naturally sorted Missing_Cards computed against Master_Checklist.csv across Base Set Builders, Team Sets/Lots, Insert Sets, and Player Rainbows.",
+          "Inventory Value & Grading Margin Uplift Analytics Engine (Core/inventory_analytics.py, launch_tabulas_hub.py): Added build_inventory_value_analytics() and GET /api/analytics/inventory-value computing active-only Raw vs. Graded portfolio worth, Selling-Price worth (Rec_Sale_Price), Optimal Graded worth (EV_PSA/EV_BGS), positive net Grading Margin Uplift across eligible raw candidates, per-set valuation breakdowns, grade value distribution, and chronological value history."
+        ],
+        "UI & Workflow": [
+          "Full-Inventory Multi-Token Search & Extended Pagination (App.jsx): Upgraded Master Inventory and Card-Level Inventory search to trimmed case-insensitive multi-token AND matching (stripping leading # on card numbers), removed the 200-row Values & Comps Quick Pick cap with live full-inventory filtering, and added 1,000, 2,500, and Show All (-1) page sizes across Inventory, Card-Level Inventory, Batch Review, Set Directory, and Set Completion.",
+          "Checklist Builder Tracked Sets Status Filter (App.jsx): Added a Status Filter dropdown (All Statuses, Never Scraped, Needs Update, Up to Date) with live counts plus a one-click Select All Never Scraped button in the Tracked Sets Queue toolbar.",
+          "Dedicated Developer Tools Page & Nav Rail Cleanup (App.jsx): Registered dev_tools (devOnly: true) under Settings, moved the entire Dev Tools suite (including the Centering & Corner Learning Inspector) out of General Settings with automatic redirect when Dev Mode turns OFF, made the left nav rail Dev Mode pill jump straight to Developer Tools, and removed the Skin Changer button/popover from the left nav rail while keeping Chrome-Pulse 3D Skins inside General Settings.",
+          "Clickable Lot & Set Details Modal, Inventory Analytics Graphs & Collection Value Drilldowns (App.jsx): Added a Lot & Set Suggestion Details modal showing exact included cards and missing cards to complete, upgraded Inventory Analytics with 4 portfolio KPI cards, inline SVG Portfolio Value Trend and Top Sets Uplift charts, and a sortable Set Valuation & Grading Margin table, and made all 4 Collection Value bottom summary panels click through directly into filtered Master Inventory with a dismissible drilldown banner."
+        ],
+        "Bug Fixes": [
+          "Notification Bell Hygiene (App.jsx): Routed all 43 minor action notifications (all 3 Image Rotation calls, both Up-to-Date update checks, and 38 quick-save/label/settings/UI confirmations) to bottom-only auto-dismissing toasts ({ toastOnly: true }) so the top notification bell inbox stays reserved for errors, warnings, job completions, Cloudflare pauses, and available updates.",
+          "Fixed Falsy Page-Size Fallback Bug (App.jsx): Replaced parseInt(e.target.value, 10) || 250 with explicit parsePageSizeValue() / effectivePageSize() helpers using sentinel -1 so Show All renders every matching row cleanly across all paginated tables."
+        ]
+      }
+    },
+    {
       "version": "0.27.0-beta.8",
       "date": "2026-12-02",
       "title": "Sprint B: Automatic Uniform Cropping, Mini Card ID Fixes, Visual Cache Auto-Refresh & Explicit-Only Centering/Corner Learning",

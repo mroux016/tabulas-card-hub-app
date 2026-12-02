@@ -3071,3 +3071,129 @@ def test_lanes_completed_commit_and_tcdb_jobs_sync_server_visual_caches_once(mon
     assert all(c["purge_disk_caches"] is False for c in inv_calls)
 
 
+def test_analytics_inventory_value_endpoint(tmp_path, monkeypatch):
+    import pandas as pd
+    import launch_tabulas_hub as hub
+    import Core.config as cfg
+    import Core.database as db
+    import Core.valuation_store as vs
+
+    hist_csv = tmp_path / "Collection_Value_History.csv"
+    hist_csv.write_text(
+        "Date,Total_Raw_Value,Total_Rec_Sale_Value,Total_Optimal_EV,Total_Cards\n"
+        "2026-11-30,100.00,120.00,150.00,2\n",
+        encoding="utf-8",
+    )
+    inv_df = pd.DataFrame([
+        {
+            "SKU": "SKU-ACT-1",
+            "Status": "In Stock",
+            "Set": "2026 Topps Baseball",
+            "Subset": "Base",
+            "Card Number": "1",
+            "Player": "Aaron Judge",
+            "Team": "Yankees",
+            "Raw_Price": "20.00",
+            "Rec_Sale_Price": "25.00",
+            "Est_PSA": "10",
+            "Est_Graded_PSA": "120.00",
+            "EV_PSA": "95.00",
+            "EV_BGS": "80.00",
+            "Is_Graded": "False",
+        },
+        {
+            "SKU": "SKU-SOLD-1",
+            "Status": "Sold",
+            "Set": "2026 Topps Baseball",
+            "Subset": "Base",
+            "Card Number": "2",
+            "Player": "Sold Player",
+            "Team": "Yankees",
+            "Raw_Price": "500.00",
+            "Rec_Sale_Price": "600.00",
+            "Est_PSA": "10",
+            "EV_PSA": "800.00",
+            "Is_Graded": "False",
+        },
+    ])
+
+    monkeypatch.setattr(cfg, "COLLECTION_HISTORY_FILE", hist_csv)
+    monkeypatch.setattr(db, "load_inventory_df", lambda *_a, **_kw: inv_df)
+    monkeypatch.setattr(vs, "load_valuation_overrides", lambda *_a, **_kw: {"manual_values": {}, "custom_comps": {}})
+
+    status, payload = _invoke_get(hub, "/api/analytics/inventory-value")
+    assert status == 200
+    assert payload["success"] is True
+    summary = payload["summary"]
+    assert summary["total_active_cards"] == 1
+    assert summary["excluded_inactive_count"] == 1
+    assert summary["current_total_worth"] == 20.0
+    assert summary["selling_price_portfolio_worth"] == 25.0
+    assert summary["grading_margin_uplift_usd"] == 75.0
+    assert summary["grading_uplift_candidates_count"] == 1
+    assert len(payload["set_valuation_breakdown"]) == 1
+    assert payload["set_valuation_breakdown"][0]["set_name"] == "2026 Topps Baseball"
+    assert len(payload["value_history_series"]) >= 2
+    assert len(payload["grade_value_distribution"]) == 5
+
+
+def test_sales_lots_endpoint_returns_included_and_missing_cards(tmp_path, monkeypatch):
+    import pandas as pd
+    import launch_tabulas_hub as hub
+    import Core.database as db
+    import Core.sales_engine as se
+
+    chk_csv = tmp_path / "Master_Checklist.csv"
+    chk_df = pd.DataFrame([
+        {"Set": "2026 Topps Baseball", "Subset": "Base", "Card Number": "1", "Player": "Aaron Judge", "Team": "Yankees"},
+        {"Set": "2026 Topps Baseball", "Subset": "Base", "Card Number": "2", "Player": "Juan Soto", "Team": "Yankees"},
+        {"Set": "2026 Topps Baseball", "Subset": "Base", "Card Number": "3", "Player": "Gerrit Cole", "Team": "Yankees"},
+        {"Set": "2026 Topps Baseball", "Subset": "Base", "Card Number": "4", "Player": "Anthony Volpe", "Team": "Yankees"},
+        {"Set": "2026 Topps Baseball", "Subset": "Base", "Card Number": "5", "Player": "Giancarlo Stanton", "Team": "Yankees"},
+    ])
+    chk_df.to_csv(chk_csv, index=False)
+
+    # 2 copies each of cards #1, #2, #3 (so 1 surplus copy each -> 3-card Yankees team lot missing #4 and #5)
+    inv_rows = []
+    for cnum, player in [("1", "Aaron Judge"), ("2", "Juan Soto"), ("3", "Gerrit Cole")]:
+        for copy_i in (1, 2):
+            inv_rows.append({
+                "SKU": f"SKU-{cnum}-{copy_i}",
+                "Status": "In Stock",
+                "Hold_Tag": "Personal Collection (PC)" if copy_i == 1 else "For Sale",
+                "Set": "2026 Topps Baseball",
+                "Subset": "Base",
+                "Card Number": cnum,
+                "Player": player,
+                "Team": "Yankees",
+                "Raw_Price": "4.00",
+                "Rec_Sale_Price": "5.50",
+                "Est_Grade": "9",
+                "Est_PSA": "9",
+            })
+    inv_df = pd.DataFrame(inv_rows)
+
+    monkeypatch.setattr(se, "CHECKLIST_PATH", chk_csv)
+    monkeypatch.setattr(se, "RECOMMENDED_LOTS_FILE", tmp_path / "recommended_lots.json")
+    monkeypatch.setattr(se, "load_card_level_targets", lambda: {})
+    monkeypatch.setattr(db, "load_inventory_df", lambda *_a, **_kw: inv_df)
+
+    status, payload = _invoke_get(hub, "/api/sales/lots?strictMulti=true")
+    assert status == 200
+    assert isinstance(payload.get("lots"), list)
+    team_lots = [l for l in payload["lots"] if l.get("Lot_Category") == "Team Set / Lot"]
+    assert len(team_lots) == 1
+    lot = team_lots[0]
+    assert lot["Lot_ID"].startswith("LOT-")
+    assert lot["Target_Total_Cards"] == 5
+    assert lot["Included_Count"] == 3
+    assert lot["Missing_Count"] == 2
+    assert "2 cards missing" in lot["Completion_Summary"].lower()
+    assert len(lot["Included_Cards"]) == 3
+    assert [m["card_number"] for m in lot["Missing_Cards"]] == ["4", "5"]
+    # Verify strict JSON serialization (no NaN/inf)
+    serialized = json.dumps(payload, allow_nan=False)
+    assert "LOT-" in serialized
+
+
+
