@@ -14,6 +14,9 @@ from __future__ import annotations
 
 import json
 import math
+import os
+import shutil
+import threading
 import time
 from datetime import datetime
 from pathlib import Path
@@ -51,6 +54,7 @@ def has_raw_original_backup(image_path: Optional[Path | str]) -> bool:
 def ensure_raw_original_backup(image_path: Path | str) -> Path:
     """Stores the untouched full-frame scan once into sibling `_Raw_Originals/` before
     any crop or rotation. NEVER overwrites an existing raw backup.
+    Uses `shutil.copy2` into an atomic temp file + `os.replace` for zero re-encoding.
     """
     src = Path(image_path)
     raw_p = get_raw_original_path(src)
@@ -58,8 +62,17 @@ def ensure_raw_original_backup(image_path: Path | str) -> Path:
         return raw_p
     if src.is_file():
         raw_p.parent.mkdir(parents=True, exist_ok=True)
-        raw_bytes = src.read_bytes()
-        _cfg.atomic_write_bytes(raw_p, lambda tmp_p: tmp_p.write_bytes(raw_bytes))
+        tmp_p = raw_p.with_name(f".{raw_p.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+        try:
+            shutil.copy2(str(src), str(tmp_p))
+            os.replace(str(tmp_p), str(raw_p))
+        except Exception:
+            try:
+                if tmp_p.exists():
+                    tmp_p.unlink()
+            except Exception:
+                pass
+            raise
     return raw_p
 
 
@@ -196,6 +209,59 @@ def apply_uniform_card_crop(
         "outer_card_rect": new_outer,
         "padded": padded,
     }
+
+
+def extract_tight_card_crop(
+    img: Image.Image,
+    outer_card_rect: Optional[list[float]] = None,
+    card_box_px: Optional[tuple[int, int, int, int] | list[int]] = None,
+    card_size: str = "auto",
+) -> Image.Image:
+    """Extracts a tight edge-to-edge card crop (0% margin, strictly inside `outer_card_rect`
+    or `card_box_px`) for visual embedding / DINOv2 / Tier 2 & Tier 4 matching.
+
+    Never mutates `img` or disk files and never adds breathable display margin.
+    """
+    rgb_img = img.convert("RGB") if img.mode != "RGB" else img
+    iw, ih = max(1, int(rgb_img.width)), max(1, int(rgb_img.height))
+
+    clean_outer = _clean_norm_rect(outer_card_rect)
+    if clean_outer is not None:
+        ox, oy, ow, oh = clean_outer
+        x1 = max(0, min(iw - 1, int(round(ox * iw))))
+        y1 = max(0, min(ih - 1, int(round(oy * ih))))
+        x2 = max(x1 + 1, min(iw, int(round((ox + ow) * iw))))
+        y2 = max(y1 + 1, min(ih, int(round((oy + oh) * ih))))
+        if (x2 - x1) >= 20 and (y2 - y1) >= 20:
+            return rgb_img.crop((x1, y1, x2, y2))
+
+    if isinstance(card_box_px, (tuple, list)) and len(card_box_px) == 4:
+        try:
+            x1 = max(0, min(iw - 1, int(round(float(card_box_px[0])))))
+            y1 = max(0, min(ih - 1, int(round(float(card_box_px[1])))))
+            x2 = max(x1 + 1, min(iw, int(round(float(card_box_px[2])))))
+            y2 = max(y1 + 1, min(ih, int(round(float(card_box_px[3])))))
+            if (x2 - x1) >= 20 and (y2 - y1) >= 20:
+                return rgb_img.crop((x1, y1, x2, y2))
+        except Exception:
+            pass
+
+    req_size = str(card_size or "auto").strip().lower()
+    exp_fmt = req_size if req_size in ("standard", "mini", "oversized") else None
+    try:
+        from Core.vision_grader import detect_physical_card_box
+
+        bx1, by1, bx2, by2 = detect_physical_card_box(rgb_img, expected_format=exp_fmt)
+        x1 = max(0, min(iw - 1, int(bx1)))
+        y1 = max(0, min(ih - 1, int(by1)))
+        x2 = max(x1 + 1, min(iw, int(bx2)))
+        y2 = max(y1 + 1, min(ih, int(by2)))
+        if (x2 - x1) >= 20 and (y2 - y1) >= 20:
+            return rgb_img.crop((x1, y1, x2, y2))
+    except Exception:
+        pass
+
+    return rgb_img.copy()
 
 
 def _sample_perimeter_background_rgb(arr: np.ndarray) -> tuple[tuple[int, int, int], float]:
@@ -390,7 +456,7 @@ def save_card_image_atomic(
 
     def _write(tmp_p: Path) -> None:
         if is_png:
-            img.save(tmp_p, format="PNG")
+            img.save(tmp_p, format="PNG", compress_level=1, optimize=False)
         else:
             img.convert("RGB").save(
                 tmp_p,

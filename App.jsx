@@ -1,7 +1,7 @@
 // @ts-nocheck
 import React, { useState, useEffect, useMemo, useRef } from 'react';
 
-const APP_VERSION = '0.27.0-beta.4';
+const APP_VERSION = '0.27.0-beta.5';
 
 function isCardGradedRow(card) {
   if (!card || typeof card !== 'object') return false;
@@ -12206,7 +12206,13 @@ export default function App() {
               const transitionedToTerminal = wasActive && isTerminalStatus(curStatus);
               const completedQuickly = !wasActive && curStatus === 'COMPLETED' && curUpd && curUpd !== prevSt.updated_at;
               if (transitionedToTerminal || completedQuickly) {
-                finishedJobs.push({ lane: lk, status: curStatus, title: st?.title || lk, jobType: st?.job_type || '' });
+                finishedJobs.push({
+                  lane: lk,
+                  status: curStatus,
+                  title: st?.title || lk,
+                  jobType: st?.job_type || '',
+                  archiveWarning: st?.archive_warning || '',
+                });
               }
             }
             if (curStatus === 'PAUSED') {
@@ -12357,6 +12363,14 @@ export default function App() {
                 PROCESS_LANES[fj.lane]?.shortName || 'Worker',
                 ok ? 'success' : 'warning'
               );
+              if (ok && fj.jobType === 'commit_batches' && fj.archiveWarning) {
+                pushNotification(
+                  '⚠️ Batch Archive Warning',
+                  fj.archiveWarning,
+                  'Batch',
+                  'warning'
+                );
+              }
             });
           }
         }
@@ -15668,6 +15682,14 @@ export default function App() {
                             'Batch',
                             'success'
                           );
+                          if (res.archive_warning) {
+                            pushNotification(
+                              '⚠️ Batch Archive Warning',
+                              res.archive_warning,
+                              'Batch',
+                              'warning'
+                            );
+                          }
                         }
                       } else {
                         pushNotification('Commit Failed', res?.error || 'Could not commit batch(es) to Inventory.', 'Batch', 'error');

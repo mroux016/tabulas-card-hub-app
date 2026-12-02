@@ -7,8 +7,9 @@ import io
 import os
 import pickle
 import re
+import threading
 import time
-from collections import defaultdict
+from collections import OrderedDict, defaultdict
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -3689,13 +3690,15 @@ def orient_scan_back_upright(
     back_box_px: Optional[tuple[int, int, int, int]] = None,
     preferred_cw_deg: Optional[int] = None,
     force_all_angles: bool = False,
+    learned_batch_cw_deg: Optional[int] = None,
 ) -> tuple[Image.Image, int, str, dict]:
     """
     Deterministic clockwise upright orientation & OCR extractor for raw/deskewed card backs.
     Scores OCR strictly on the cropped physical card region (`back_box_px`) so holder margins,
     vinyl tabs, and PVC rails never pollute orientation scoring.
-    Tests `0 deg CW` fast-path first, falling back to `90/180/270 deg CW` when readability score
-    is below threshold or sideways text dominates.
+    When `learned_batch_cw_deg` is provided (from consistent earlier cards in the batch), tries
+    that angle FIRST and fast-exits on strong upright readability (1 OCR pass instead of 4).
+    Otherwise tests `0 deg CW` & `180 deg CW` first, falling back to `90/270 deg CW`.
     Returns `(upright_back_img, cw_deg_applied, orientation_reason, ocr_bundle)`.
     """
     early_exit_thresh = float(RUNTIME_CONFIG.get("back_ocr_early_exit_score", 110.0))
@@ -3717,13 +3720,23 @@ def orient_scan_back_upright(
         crop_base = back_img
         norm_box = (0, 0, bw_im, bh_im)
 
-    # Always evaluate BOTH 0 deg CW and 180 deg CW explicitly (with use_cls=False when supported)
-    # before fast-exiting away from 90/270 deg CW, so upside-down horizontal backs are never
-    # short-circuited by an angle-agnostic 0 deg OCR score!
-    vert_angles = [90, 270]
-    if preferred_cw_deg == 270:
-        vert_angles = [270, 90]
-    angle_order = [0, 180] + vert_angles
+    learned_cw: Optional[int] = (
+        int(learned_batch_cw_deg) % 360
+        if (learned_batch_cw_deg in (0, 90, 180, 270) and not force_all_angles)
+        else None
+    )
+    if learned_cw is not None:
+        opp_learned = (learned_cw + 180) % 360
+        rem_angles = [a for a in (0, 180, 90, 270) if a not in (learned_cw, opp_learned)]
+        angle_order = [learned_cw, opp_learned] + rem_angles
+    else:
+        # Always evaluate BOTH 0 deg CW and 180 deg CW explicitly (with use_cls=False when supported)
+        # before fast-exiting away from 90/270 deg CW, so upside-down horizontal backs are never
+        # short-circuited by an angle-agnostic 0 deg OCR score!
+        vert_angles = [90, 270]
+        if preferred_cw_deg == 270:
+            vert_angles = [270, 90]
+        angle_order = [0, 180] + vert_angles
 
     def _run_orient_ocr_detailed(arr_np: np.ndarray) -> list[dict]:
         try:
@@ -3740,6 +3753,7 @@ def orient_scan_back_upright(
     score_0: float = -50.0
     lines_0: list[str] = []
     fast_exited = False
+    learned_fast_exited = False
 
     for cw_deg in angle_order:
         rot_crop = rotate_image_cw(crop_base, cw_deg)
@@ -3766,10 +3780,24 @@ def orient_scan_back_upright(
             best_crop = rot_crop
             best_lines = lines
 
-        # Fast-exit away from 90/270 deg ONLY after BOTH 0 deg and 180 deg have been scored
-        # and the horizontal winner has strong upright confidence & clearly beats its 180-deg opposite.
-        if not force_all_angles and cw_deg == 180:
-            opp_cw = 180 if best_cw == 0 else 0
+        # Fast-exit on batch-learned orientation when upright readability is decisively strong
+        if (
+            learned_cw is not None
+            and cw_deg == learned_cw
+            and not sideways_dom
+            and read_sc >= early_exit_thresh
+            and len(lines) >= 4
+            and _has_expected_card_tokens(lines)
+        ):
+            learned_fast_exited = True
+            break
+
+        # Fast-exit away from remaining angles once both learned & opposite (or 0 & 180) are scored
+        if not force_all_angles and (
+            (learned_cw is None and cw_deg == 180)
+            or (learned_cw is not None and cw_deg == (learned_cw + 180) % 360)
+        ):
+            opp_cw = (best_cw + 180) % 360
             opp_sc = score_by_cw.get(opp_cw, -50.0)
             if (
                 not sideways_by_cw.get(best_cw, False)
@@ -3782,8 +3810,8 @@ def orient_scan_back_upright(
                     fast_exited = True
                 break
 
-    # Require positive gain over 0 deg before rotating away from 0 deg
-    if best_cw != 0 and best_score <= score_0:
+    # Require positive gain over 0 deg before rotating away from 0 deg (only when 0 deg was scored)
+    if 0 in score_by_cw and best_cw != 0 and best_score <= score_0:
         best_cw = 0
         best_crop = crop_base
         best_lines = lines_0
@@ -3807,7 +3835,9 @@ def orient_scan_back_upright(
     ftr_crop = upright_card_crop.crop((int(tw * 0.05), int(th * 0.76), max(int(tw * 0.05) + 1, int(tw * 0.95)), max(int(th * 0.76) + 1, int(th * 0.98))))
     ftr_lines = _run_rapidocr_lines(np.array(ftr_crop))
 
-    if fast_exited:
+    if learned_fast_exited:
+        reason = f"BatchLearnedBackOCR({best_cw}deg_CW,score={best_score:.1f})"
+    elif fast_exited:
         reason = f"FastExit0deg(score={best_score:.1f})"
     elif best_cw == 0:
         reason = f"BackOCR_0deg(score={best_score:.1f})"
@@ -3842,6 +3872,7 @@ def orient_scan_front_upright(
     template_catalog: Optional[dict] = None,
     reviewed_by_card: Optional[dict] = None,
     exclude_paths: Optional[set[str]] = None,
+    learned_batch_cw_deg: Optional[int] = None,
 ) -> tuple[Image.Image, int, str]:
     """
     Deterministic clockwise upright orientation for raw/deskewed card fronts.
@@ -3905,10 +3936,19 @@ def orient_scan_front_upright(
             crop_is_landscape = crop_base.width > crop_base.height * 1.10
             same_aspect = (ref_is_landscape == crop_is_landscape)
             cand_angles = (0, 180) if same_aspect else (90, 270)
+            learned_f_cw = int(learned_batch_cw_deg) % 360 if learned_batch_cw_deg in (0, 90, 180, 270) else None
+            if learned_f_cw in cand_angles:
+                ordered_cands = (learned_f_cw,) + tuple(a for a in cand_angles if a != learned_f_cw)
+            else:
+                ordered_cands = cand_angles
             sim_by_cw: dict[int, float] = {}
-            for cw_ang in cand_angles:
+            for cw_ang in ordered_cands:
                 rot_c = rotate_image_cw(crop_base, cw_ang)
-                sim_by_cw[cw_ang] = _compute_single_side_whole_image_similarity(np.array(rot_c), ref_rgb)
+                sim_val = _compute_single_side_whole_image_similarity(np.array(rot_c), ref_rgb)
+                sim_by_cw[cw_ang] = sim_val
+                if learned_f_cw is not None and cw_ang == learned_f_cw and sim_val >= 0.72:
+                    reason = f"BatchLearnedRefGuided({'Landscape' if ref_is_landscape else 'Portrait'}_{cw_ang}deg_CW,sim={sim_val:.2f})"
+                    return rotate_image_cw(front_img, cw_ang), cw_ang, reason
 
             if same_aspect:
                 s0 = sim_by_cw.get(0, 0.0)
@@ -3928,9 +3968,14 @@ def orient_scan_front_upright(
         except Exception:
             pass
 
-    # 2. Deterministic Cropped-Card OCR Orientation
+    # 2. Deterministic Cropped-Card OCR Orientation (memoized per angle so no angle is ever OCR'd twice)
+    _front_eval_cache: dict[int, tuple[float, list[str], int, int]] = {}
+
     def _eval_front_cw(cw_ang: int) -> tuple[float, list[str], int, int]:
-        rot_c = rotate_image_cw(crop_base, cw_ang)
+        cw_norm = int(cw_ang) % 360
+        if cw_norm in _front_eval_cache:
+            return _front_eval_cache[cw_norm]
+        rot_c = rotate_image_cw(crop_base, cw_norm)
         rw, rh = rot_c.size
         sc = min(1.0, 950.0 / float(max(1, max(rw, rh))))
         sm = rot_c.resize((max(80, int(rw * sc)), max(80, int(rh * sc))), Image.Resampling.BILINEAR)
@@ -3939,9 +3984,22 @@ def orient_scan_front_upright(
         ocr_sc = _score_upright_ocr_orientation(items)
         h_cnt = sum(1 for it in items if it["bw"] >= it["bh"] * 1.15 and len(it["text"]) >= 3)
         v_cnt = sum(1 for it in items if it["bh"] >= it["bw"] * 1.15 and len(it["text"]) >= 3)
-        return ocr_sc, lines, h_cnt, v_cnt
+        res_t = (ocr_sc, lines, h_cnt, v_cnt)
+        _front_eval_cache[cw_norm] = res_t
+        return res_t
 
     try:
+        # Batch-learned orientation fast-path: try the learned angle first (1 OCR pass instead of 2-4)
+        learned_f_cw = int(learned_batch_cw_deg) % 360 if learned_batch_cw_deg in (0, 90, 180, 270) else None
+        if learned_f_cw is not None:
+            l_sc, l_lines, l_h, l_v = _eval_front_cw(learned_f_cw)
+            l_sideways = (l_v >= 2 and l_v > l_h)
+            if not l_sideways and (
+                (l_sc >= 35.0 and (len(l_lines) >= 2 or _has_expected_card_tokens(l_lines)))
+                or (is_fanfold and learned_f_cw in (90, 180) and l_sc >= 15.0 and len(l_lines) >= 1)
+            ):
+                return rotate_image_cw(front_img, learned_f_cw), learned_f_cw, f"BatchLearnedFrontOCR({learned_f_cw}deg_CW)"
+
         if is_fanfold:
             # Primary fanfold angles: 90 deg CW (vertical card) & 180 deg CW (horizontal card)
             sc_90, lines_90, h_90, v_90 = _eval_front_cw(90)
@@ -4044,6 +4102,8 @@ def preprocess_raw_scan_pair_for_batch(
     template_catalog: Optional[dict] = None,
     reviewed_by_card: Optional[dict] = None,
     last_back_angle: Optional[int] = None,
+    learned_back_cw: Optional[int] = None,
+    learned_front_cw: Optional[int] = None,
     log_cb: Optional[Callable[[str], None]] = None,
 ) -> PreprocessedCardPair:
     """
@@ -4134,6 +4194,7 @@ def preprocess_raw_scan_pair_for_batch(
         b_deskewed_img,
         back_box_px=b_deskewed_box,
         preferred_cw_deg=pref_back_cw,
+        learned_batch_cw_deg=learned_back_cw,
     )
     b_side_geom = rotate_side_geometry_cw(b_side_geom, b_rot_cw, b_deskewed_img.width, b_deskewed_img.height)
     b_side_geom["orientation_reason"] = b_orient_reason
@@ -4166,16 +4227,31 @@ def preprocess_raw_scan_pair_for_batch(
         card_number=pre_cnum,
         template_catalog=template_catalog,
         reviewed_by_card=reviewed_by_card,
+        learned_batch_cw_deg=learned_front_cw,
     )
     f_side_geom = rotate_side_geometry_cw(f_side_geom, f_rot_cw, f_deskewed_img.width, f_deskewed_img.height)
     f_side_geom["orientation_reason"] = f_orient_reason
     f_upright_box = tuple(int(v) for v in f_side_geom["outer_card_box_px"])
 
-    # 6. Holder-free ID crops strictly within upright physical card boxes
-    fx1, fy1, fx2, fy2 = f_upright_box
-    bx1, by1, bx2, by2 = b_upright_box
-    front_id_crop_img = f_upright_img.crop((fx1, fy1, max(fx1 + 1, fx2), max(fy1 + 1, fy2)))
-    back_id_crop_img = b_upright_img.crop((bx1, by1, max(bx1 + 1, bx2), max(by1 + 1, by2)))
+    # 6. Holder-free tight 0%-margin ID crops strictly inside upright `outer_card_rect`
+    try:
+        from Core.image_deskew import extract_tight_card_crop as _extract_tight_crop
+
+        front_id_crop_img = _extract_tight_crop(
+            f_upright_img,
+            outer_card_rect=f_side_geom.get("outer_card_rect"),
+            card_box_px=f_upright_box,
+        )
+        back_id_crop_img = _extract_tight_crop(
+            b_upright_img,
+            outer_card_rect=b_side_geom.get("outer_card_rect"),
+            card_box_px=b_upright_box,
+        )
+    except Exception:
+        fx1, fy1, fx2, fy2 = f_upright_box
+        bx1, by1, bx2, by2 = b_upright_box
+        front_id_crop_img = f_upright_img.crop((fx1, fy1, max(fx1 + 1, fx2), max(fy1 + 1, fy2)))
+        back_id_crop_img = b_upright_img.crop((bx1, by1, max(bx1 + 1, bx2), max(by1 + 1, by2)))
 
     # 7. Populate Contract Section 1 batch_geometry payload
     src_files = [str(s) for s in (source_files or [])]
@@ -5618,8 +5694,37 @@ def _crop_inner_card_for_id(
     bg_s_med = float(np.median(hsv[:, :, 1][perim_mask]))
     bg_v_med = float(np.median(hsv[:, :, 2][perim_mask]))
 
-    # Perimeter is already bright/colored (no achromatic dark scanner mat to strip): never crop into inner artwork!
+    # Perimeter is already bright/colored (no achromatic dark scanner mat to strip):
+    # If `card_box` wasn't passed and outer perimeter is uniform pure-white scanner bed
+    # (e.g. 5.5% uniform display crop), trim uniform outer white strips up to 10% per side.
     if (bg_v_med >= 78.0 and bg_gray_med >= 72.0) or (bg_v_med >= 68.0 and bg_s_med >= 42.0):
+        if card_box is None and bg_gray_med >= 232.0 and bg_s_med <= 18.0:
+            perim_std = float(np.std(gray[perim_mask]))
+            if perim_std <= 12.0:
+                non_white = (gray < (bg_gray_med - 14.0)) | (hsv[:, :, 1] > 28)
+                col_occ_w = non_white.mean(axis=0)
+                row_occ_w = non_white.mean(axis=1)
+                vc_w = np.where(col_occ_w >= 0.25)[0]
+                vr_w = np.where(row_occ_w >= 0.25)[0]
+                if vc_w.size >= 10 and vr_w.size >= 10:
+                    lx = int(vc_w[0])
+                    rx = int(vc_w[-1]) + 1
+                    ty = int(vr_w[0])
+                    by = int(vr_w[-1]) + 1
+                    max_trim_x = int(round(sw * 0.10))
+                    max_trim_y = int(round(sh * 0.10))
+                    if (
+                        0 < lx <= max_trim_x
+                        and 0 < (sw - rx) <= max_trim_x
+                        and 0 < ty <= max_trim_y
+                        and 0 < (sh - by) <= max_trim_y
+                    ):
+                        ox1 = max(0, int(round(lx / scale)))
+                        oy1 = max(0, int(round(ty / scale)))
+                        ox2 = min(w, int(round(rx / scale)))
+                        oy2 = min(h, int(round(by / scale)))
+                        if (ox2 - ox1) >= 48 and (oy2 - oy1) >= 48:
+                            arr = arr[oy1:oy2, ox1:ox2]
         if canonical_size is not None:
             return cv2.resize(arr, (int(canonical_size[0]), int(canonical_size[1])), interpolation=cv2.INTER_AREA)
         return arr
@@ -6697,6 +6802,96 @@ def _get_lazy_scanner_prototype_bank(storage_dir: Optional[Path | str] = None) -
         return None
 
 
+_SHARED_ZS_LOCK = threading.Lock()
+_SHARED_PATCH_EXTRACTORS: dict[bool, Any] = {}
+_SHARED_ZS_INFERENCER: dict[bool, Any] = {}
+_SET_PEER_PATHS_CACHE: OrderedDict[tuple[str, int], list[tuple[str, dict[str, str]]]] = OrderedDict()
+_CAND_REF_RGB_CACHE: OrderedDict[str, Optional[np.ndarray]] = OrderedDict()
+_CAND_REF_RGB_CACHE_LOCK = threading.Lock()
+
+
+def clear_zeroshot_caches() -> None:
+    """Clears in-memory shared ZeroShotParallelInferencer, peer-path, and candidate RGB caches."""
+    with _SHARED_ZS_LOCK:
+        for inf in _SHARED_ZS_INFERENCER.values():
+            try:
+                inf.clear_ref_cache()
+            except Exception:
+                pass
+        _SHARED_ZS_INFERENCER.clear()
+        _SHARED_PATCH_EXTRACTORS.clear()
+        _SET_PEER_PATHS_CACHE.clear()
+    with _CAND_REF_RGB_CACHE_LOCK:
+        _CAND_REF_RGB_CACHE.clear()
+
+
+def get_shared_zeroshot_inferencer(
+    use_neural: Optional[bool] = None,
+    prototype_bank: Optional[Any] = None,
+) -> Optional[Any]:
+    """Returns a process-wide cached `ZeroShotParallelInferencer` sharing a single loaded
+    `PatchEmbeddingExtractor` ONNX session and persistent 4,096-entry `_ref_cache` across
+    the entire batch run.
+    """
+    try:
+        from Core.parallel_inference import PatchEmbeddingExtractor, ZeroShotParallelInferencer
+    except Exception:
+        return None
+
+    want_neural = bool(is_neural_embeddings_enabled()) if use_neural is None else bool(use_neural)
+    with _SHARED_ZS_LOCK:
+        inf = _SHARED_ZS_INFERENCER.get(want_neural)
+        if inf is None:
+            ext = _SHARED_PATCH_EXTRACTORS.get(want_neural)
+            if ext is None:
+                try:
+                    ext = PatchEmbeddingExtractor(
+                        prefer_gpu=want_neural,
+                        auto_discover_model=want_neural,
+                    )
+                except Exception:
+                    ext = PatchEmbeddingExtractor(prefer_gpu=False, auto_discover_model=False)
+                _SHARED_PATCH_EXTRACTORS[want_neural] = ext
+            inf = ZeroShotParallelInferencer(
+                extractor=ext,
+                prototype_bank=prototype_bank,
+                ref_cache_max_size=4096,
+            )
+            _SHARED_ZS_INFERENCER[want_neural] = inf
+        else:
+            inf.prototype_bank = prototype_bank
+        return inf
+
+
+def _get_cached_cand_ref_rgb(img_path: str, out_size: tuple[int, int] = (200, 280)) -> Optional[np.ndarray]:
+    """Bounded LRU cache for small candidate reference RGB thumbnails used in border-ring scoring."""
+    p_str = str(img_path or "").strip()
+    if not p_str:
+        return None
+    with _CAND_REF_RGB_CACHE_LOCK:
+        if p_str in _CAND_REF_RGB_CACHE:
+            _CAND_REF_RGB_CACHE.move_to_end(p_str)
+            return _CAND_REF_RGB_CACHE[p_str]
+    arr: Optional[np.ndarray] = None
+    p_obj = Path(p_str)
+    if p_obj.exists():
+        try:
+            with Image.open(p_obj) as im_c:
+                rgb_a = np.asarray(im_c.convert("RGB"), dtype=np.uint8)
+            if rgb_a.size > 0:
+                if (rgb_a.shape[1], rgb_a.shape[0]) != out_size:
+                    rgb_a = cv2.resize(rgb_a, out_size, interpolation=cv2.INTER_AREA)
+                arr = np.ascontiguousarray(rgb_a, dtype=np.uint8)
+        except Exception:
+            arr = None
+    with _CAND_REF_RGB_CACHE_LOCK:
+        _CAND_REF_RGB_CACHE[p_str] = arr
+        _CAND_REF_RGB_CACHE.move_to_end(p_str)
+        while len(_CAND_REF_RGB_CACHE) > 256:
+            _CAND_REF_RGB_CACHE.popitem(last=False)
+    return arr
+
+
 def _run_zeroshot_parallel_tournament(
     scan_front_cal: np.ndarray,
     set_name: str,
@@ -6705,51 +6900,43 @@ def _run_zeroshot_parallel_tournament(
     set_tmpls: dict,
     exact_card_revs: list,
     set_rev_pars: dict,
-    max_peers: int = 10,
+    max_peers: int = 6,
     prototype_bank: Optional[Any] = None,
     scanner_source: Optional[str] = None,
 ) -> dict[str, Any]:
     """
     Runs Card ID v2 `ZeroShotParallelInferencer` across `candidates_to_check` when at least
     one candidate lacks direct Player A reference imagery, returning `{sub_canon: ParallelCandidateScore}`.
+    Reuses the process-wide cached `ZeroShotParallelInferencer` + `PatchEmbeddingExtractor`
+    and passes file paths so repeated cards from the same set hit `_ref_cache` with zero
+    disk I/O and zero redundant ONNX forward passes.
     """
-    try:
-        from Core.parallel_inference import PatchEmbeddingExtractor, ZeroShotParallelInferencer
-    except Exception:
+    inferencer = get_shared_zeroshot_inferencer(prototype_bank=prototype_bank)
+    if inferencer is None:
         return {}
-
-    extractor = None
-    if is_neural_embeddings_enabled():
-        try:
-            extractor = PatchEmbeddingExtractor(prefer_gpu=True, auto_discover_model=True)
-        except Exception:
-            extractor = None
-    else:
-        extractor = PatchEmbeddingExtractor(prefer_gpu=False, auto_discover_model=False)
 
     n_cnum = norm(card_number)
     canon_size = (560, 784)
     query_canon = cv2.resize(scan_front_cal, canon_size, interpolation=cv2.INTER_AREA)
 
-    player_refs_map: dict[str, list[np.ndarray]] = {}
+    player_refs_map: dict[str, list[Any]] = {}
     exact_canons: set[str] = set()
     for t_sub, t_bkt in (set_tmpls or {}).items():
         if not isinstance(t_bkt, dict):
             continue
         c_list = (t_bkt.get("cards") or {}).get(n_cnum, [])
         for c_rec in c_list[:1]:
-            fp = c_rec.get("front_path") or ""
-            arr_ref = _load_canonical_rgb_for_zs(fp, out_size=canon_size)
-            if arr_ref is not None:
-                player_refs_map.setdefault(t_sub, []).append(arr_ref)
+            fp = str(c_rec.get("front_path") or "").strip()
+            if fp and Path(fp).exists():
+                player_refs_map.setdefault(t_sub, []).append(fp)
                 exact_canons.add(canonical_subset_key(t_sub, set_name))
 
     for r_item in exact_card_revs or []:
         if len(r_item) >= 4 and r_item[3]:
-            r_sub = str(r_item[0] or "Base")
-            arr_ref = _load_canonical_rgb_for_zs(r_item[3], out_size=canon_size)
-            if arr_ref is not None:
-                player_refs_map.setdefault(r_sub, []).append(arr_ref)
+            fp_r = str(r_item[3]).strip()
+            if fp_r and Path(fp_r).exists():
+                r_sub = str(r_item[0] or "Base")
+                player_refs_map.setdefault(r_sub, []).append(fp_r)
                 exact_canons.add(canonical_subset_key(r_sub, set_name))
 
     if not player_refs_map:
@@ -6761,45 +6948,62 @@ def _run_zeroshot_parallel_tournament(
     if not has_missing_direct:
         return {}
 
-    # Gather paired Peer Players (B..F) with Base + parallel images for vector-space delta transfer
+    # Cache set-level ranked peer paths so parallel-heavy Chrome sets don't re-scan 80x300 cards per scan
+    eff_max_peers = max(1, min(int(max_peers), 6))
     cand_canon_set = {canonical_subset_key(c, set_name): c for c in (candidates_to_check or [])}
-    peer_paths: dict[str, dict[str, str]] = {}
-    for t_sub, t_bkt in (set_tmpls or {}).items():
-        if not isinstance(t_bkt, dict):
-            continue
-        sub_canon = canonical_subset_key(t_sub, set_name)
-        if sub_canon != "BASE" and sub_canon not in cand_canon_set:
-            continue
-        sub_label = "Base" if sub_canon == "BASE" else cand_canon_set[sub_canon]
-        for k_cn, c_list in (t_bkt.get("cards") or {}).items():
-            if k_cn == n_cnum or k_cn == "_GENERIC" or not c_list:
+    set_cache_key = (canonical_set_key(set_name), id(set_tmpls))
+    with _SHARED_ZS_LOCK:
+        cached_set_peers = _SET_PEER_PATHS_CACHE.get(set_cache_key)
+        if cached_set_peers is not None:
+            _SET_PEER_PATHS_CACHE.move_to_end(set_cache_key)
+
+    if cached_set_peers is None:
+        all_peer_paths: dict[str, dict[str, str]] = {}
+        for t_sub, t_bkt in (set_tmpls or {}).items():
+            if not isinstance(t_bkt, dict):
                 continue
-            fp = c_list[0].get("front_path") or ""
-            if fp:
-                peer_paths.setdefault(str(k_cn), {})[sub_label] = fp
+            sub_canon = canonical_subset_key(t_sub, set_name)
+            for k_cn, c_list in (t_bkt.get("cards") or {}).items():
+                if k_cn == "_GENERIC" or not c_list:
+                    continue
+                fp = str(c_list[0].get("front_path") or "").strip()
+                if fp:
+                    all_peer_paths.setdefault(str(k_cn), {})[sub_canon] = fp
+        ranked_all = sorted(
+            all_peer_paths.items(),
+            key=lambda kv: (int("BASE" in kv[1] and len(kv[1]) >= 2), len(kv[1])),
+            reverse=True,
+        )[:24]
+        with _SHARED_ZS_LOCK:
+            _SET_PEER_PATHS_CACHE[set_cache_key] = ranked_all
+            _SET_PEER_PATHS_CACHE.move_to_end(set_cache_key)
+            while len(_SET_PEER_PATHS_CACHE) > 64:
+                _SET_PEER_PATHS_CACHE.popitem(last=False)
+        cached_set_peers = ranked_all
 
-    # Prioritize peers that have Base + at least one non-Base parallel
-    ranked_peers = sorted(
-        peer_paths.items(),
-        key=lambda kv: (
-            int("Base" in kv[1] and len(kv[1]) >= 2),
-            len(kv[1]),
-        ),
-        reverse=True,
-    )[:max_peers]
-
-    peer_refs_map: dict[str, dict[str, np.ndarray]] = {}
-    for p_id, sub_fp_map in ranked_peers:
-        loaded_sub_map: dict[str, np.ndarray] = {}
-        for sub_lbl, fp in sub_fp_map.items():
-            arr_p = _load_canonical_rgb_for_zs(fp, out_size=canon_size)
-            if arr_p is not None:
-                loaded_sub_map[sub_lbl] = arr_p
+    peer_refs_map: dict[str, dict[str, Any]] = {}
+    for p_id, sub_canon_fp_map in cached_set_peers:
+        if p_id == n_cnum:
+            continue
+        loaded_sub_map: dict[str, Any] = {}
+        for sc_k, fp in sub_canon_fp_map.items():
+            if sc_k == "BASE":
+                sub_lbl = "Base"
+            elif sc_k in cand_canon_set:
+                sub_lbl = cand_canon_set[sc_k]
+            else:
+                continue
+            if len(loaded_sub_map) >= 12 and sub_lbl != "Base":
+                continue
+            if Path(fp).exists():
+                loaded_sub_map[sub_lbl] = fp
         if loaded_sub_map:
             peer_refs_map[f"peer_{p_id}"] = loaded_sub_map
+            if len(peer_refs_map) >= eff_max_peers:
+                break
 
     # Supplement with unpaired reviewed_parallels if peer_refs_map is sparse
-    if len(peer_refs_map) < max_peers:
+    if len(peer_refs_map) < eff_max_peers:
         unpaired_idx = 0
         for p_sub, p_list in (set_rev_pars or {}).items():
             sub_canon = canonical_subset_key(p_sub, set_name)
@@ -6807,17 +7011,15 @@ def _run_zeroshot_parallel_tournament(
                 continue
             sub_lbl = cand_canon_set[sub_canon]
             for p_it in (p_list or [])[:2]:
-                fp_p = p_it.get("front_path", "") if isinstance(p_it, dict) else ""
-                arr_p = _load_canonical_rgb_for_zs(fp_p, out_size=canon_size)
-                if arr_p is not None:
+                fp_p = str(p_it.get("front_path", "") if isinstance(p_it, dict) else "").strip()
+                if fp_p and Path(fp_p).exists():
                     unpaired_idx += 1
-                    peer_refs_map[f"rev_{unpaired_idx}"] = {sub_lbl: arr_p}
-                    if len(peer_refs_map) >= max_peers:
+                    peer_refs_map[f"rev_{unpaired_idx}"] = {sub_lbl: fp_p}
+                    if len(peer_refs_map) >= eff_max_peers:
                         break
-            if len(peer_refs_map) >= max_peers:
+            if len(peer_refs_map) >= eff_max_peers:
                 break
 
-    inferencer = ZeroShotParallelInferencer(extractor=extractor, prototype_bank=prototype_bank)
     ranked = inferencer.infer(
         query_rgb=query_canon,
         candidate_parallels=list(candidates_to_check),
@@ -7027,6 +7229,32 @@ def verify_and_correct_parallel_match(
         except Exception:
             zs_by_canon = {}
 
+    # For parallel-heavy sets (>18 candidates), shortlist to top 15 by ZeroShot score while
+    # ALWAYS preserving Base, current_subset, and any serial-number-matched subsets.
+    eff_sample_limit = min(sample_limit, 12) if len(candidates_to_check) > 20 else sample_limit
+    if len(candidates_to_check) > 18:
+        cur_canon_keep = canonical_subset_key(current_subset, set_name)
+        det_sn_keep = format_print_run(detected_serial_denom or "")
+        pinned_cands: list[str] = []
+        rankable_cands: list[tuple[float, str]] = []
+        for sc_c in candidates_to_check:
+            sc_canon = canonical_subset_key(sc_c, set_name)
+            exp_pr_c = (
+                pr_map.get((set_name, sc_c, n_cnum))
+                or pr_map.get((set_name, sc_c, str(card_number).lstrip("#")))
+                or ""
+            )
+            c_pr_d = _extract_subset_print_run_denom(sc_c, exp_pr_c)
+            is_sn_hit = bool(det_sn_keep and c_pr_d and det_sn_keep == c_pr_d)
+            if sc_canon == "BASE" or sc_canon == cur_canon_keep or is_sn_hit:
+                pinned_cands.append(sc_c)
+            else:
+                zs_sc_obj = zs_by_canon.get(sc_canon)
+                zs_sc_val = float(zs_sc_obj.total_score) if zs_sc_obj is not None else 0.0
+                rankable_cands.append((zs_sc_val, sc_c))
+        rankable_cands.sort(key=lambda kv: kv[0], reverse=True)
+        candidates_to_check = pinned_cands + [c for _, c in rankable_cands[:15]]
+
     for sub_cand in candidates_to_check:
         sub_canon = canonical_subset_key(sub_cand, set_name)
         sub_fmt = _classify_subset_physical_format(sub_cand, set_name=set_name, template_catalog=template_catalog)
@@ -7088,9 +7316,9 @@ def verify_and_correct_parallel_match(
                     c_list[0] for k_cn, c_list in cards_map.items()
                     if k_cn != n_cnum and c_list and c_list[0].get("front_path")
                 ]
-                if len(other_recs) > sample_limit:
-                    step = max(1, len(other_recs) // sample_limit)
-                    other_recs = other_recs[::step][:sample_limit]
+                if len(other_recs) > eff_sample_limit:
+                    step = max(1, len(other_recs) // eff_sample_limit)
+                    other_recs = other_recs[::step][:eff_sample_limit]
                 for rec_e in other_recs:
                     fp_e = rec_e.get("front_path") or ""
                     bp_e = rec_e.get("back_path") or ""
@@ -7103,7 +7331,7 @@ def verify_and_correct_parallel_match(
             if canonical_subset_key(r_item[0], set_name) == sub_canon and len(r_item) >= 4 and r_item[3]:
                 exact_pairs.append((r_item[3], r_item[4] if len(r_item) >= 5 else ""))
 
-        if len(exemplar_front_paths) < sample_limit:
+        if len(exemplar_front_paths) < eff_sample_limit:
             for p_sub, p_list in set_rev_pars.items():
                 if canonical_subset_key(p_sub, set_name) == sub_canon:
                     for p_it in p_list:
@@ -7113,7 +7341,7 @@ def verify_and_correct_parallel_match(
                             exemplar_front_paths.append(fp_p)
                         if bp_p and bp_p not in exemplar_back_paths:
                             exemplar_back_paths.append(bp_p)
-                        if len(exemplar_front_paths) >= sample_limit:
+                        if len(exemplar_front_paths) >= eff_sample_limit:
                             break
 
         zs_cand = zs_by_canon.get(sub_canon)
@@ -7201,7 +7429,7 @@ def verify_and_correct_parallel_match(
         else:
             if q_par_desc is not None and is_neural_embeddings_enabled():
                 par_batch_paths = [fp_s for fp_s, _ in exact_pairs[:2] if fp_s] + [
-                    ex_fp for ex_fp in exemplar_front_paths[:sample_limit] if ex_fp
+                    ex_fp for ex_fp in exemplar_front_paths[:eff_sample_limit] if ex_fp
                 ]
                 if par_batch_paths:
                     precompute_batch_image_descriptors(par_batch_paths, require_multiregion=True)
@@ -7251,17 +7479,17 @@ def verify_and_correct_parallel_match(
             parallel_consistency = None
             if q_par_desc is not None and exemplar_front_paths and is_neural_embeddings_enabled():
                 parallel_consistency = score_parallel_group_vectorized(
-                    q_par_desc, exemplar_front_paths[:sample_limit], top_k=5
+                    q_par_desc, exemplar_front_paths[:eff_sample_limit], top_k=5
                 )
             if parallel_consistency is None:
-                for ex_fp in exemplar_front_paths[:sample_limit]:
+                for ex_fp in exemplar_front_paths[:eff_sample_limit]:
                     ex_sig = _get_lazy_border_foil_signature(ex_fp)
                     if ex_sig is not None:
                         ex_scores.append(float(np.dot(q_border_sig, ex_sig)))
                 ex_scores.sort(reverse=True)
                 top_k_grp = ex_scores[: min(5, len(ex_scores))]
                 parallel_consistency = float(np.mean(top_k_grp)) if top_k_grp else None
-            ex_count_n = len(ex_scores) if ex_scores else len(exemplar_front_paths[:sample_limit])
+            ex_count_n = len(ex_scores) if ex_scores else len(exemplar_front_paths[:eff_sample_limit])
 
             # Compute group back similarity across ALL back-differentiated AND competing Mini/Base subsets!
             group_back_sim = best_exact_back
@@ -7378,12 +7606,8 @@ def verify_and_correct_parallel_match(
             prior_bonus += float(RUNTIME_CONFIG.get("cmp_match_bonus", 0.035))
 
         cand_ref_rgb: Optional[np.ndarray] = None
-        if best_fp and Path(best_fp).exists() and not is_base:
-            try:
-                with Image.open(best_fp) as im_c_ref:
-                    cand_ref_rgb = np.array(im_c_ref.convert("RGB"))
-            except Exception:
-                cand_ref_rgb = None
+        if best_fp and not is_base:
+            cand_ref_rgb = _get_cached_cand_ref_rgb(best_fp)
         bdr_ring_res = score_border_ring_parallel(
             scan_front_cal,
             subset_name=sub_cand,
@@ -7604,20 +7828,43 @@ def identify_and_verify_card_pipeline(
       - Parallel Verification: Any card identified as a non-Base parallel (or when subset isn't
         locked to Base) runs the 3-step Parallel Visual Verification & Self-Correction Tournament.
     """
+    t_id_start = time.perf_counter()
+    phase_timings: dict[str, float] = {
+        "t1_t2": 0.0,
+        "t3_ocr": 0.0,
+        "t4_vis": 0.0,
+        "t5_cs": 0.0,
+        "parallel": 0.0,
+        "total": 0.0,
+    }
     top_tier_thresh = int(RUNTIME_CONFIG.get("ocr_top_tier_threshold", 185))
     vis_confirm_thresh = float(RUNTIME_CONFIG.get("visual_confirm_threshold", 0.75))
 
     if front_id_crop_img is not None:
         scan_front_crop = _coerce_id_crop_rgb(front_id_crop_img)
     else:
-        fx1, fy1, fx2, fy2 = front_box
-        scan_front_crop = _crop_inner_card_for_id(front_img, card_box=(fx1, fy1, max(fx1 + 20, fx2), max(fy1 + 20, fy2)))
+        try:
+            from Core.image_deskew import extract_tight_card_crop as _extract_tight_id_crop
+
+            scan_front_crop = _coerce_id_crop_rgb(
+                _extract_tight_id_crop(front_img, card_box_px=front_box)
+            )
+        except Exception:
+            fx1, fy1, fx2, fy2 = front_box
+            scan_front_crop = _crop_inner_card_for_id(front_img, card_box=(fx1, fy1, max(fx1 + 20, fx2), max(fy1 + 20, fy2)))
 
     if back_id_crop_img is not None:
         scan_back_crop = _coerce_id_crop_rgb(back_id_crop_img)
     else:
-        bx1, by1, bx2, by2 = back_box
-        scan_back_crop = _crop_inner_card_for_id(back_oriented, card_box=(bx1, by1, max(bx1 + 20, bx2), max(by1 + 20, by2)))
+        try:
+            from Core.image_deskew import extract_tight_card_crop as _extract_tight_id_crop
+
+            scan_back_crop = _coerce_id_crop_rgb(
+                _extract_tight_id_crop(back_oriented, card_box_px=back_box)
+            )
+        except Exception:
+            bx1, by1, bx2, by2 = back_box
+            scan_back_crop = _crop_inner_card_for_id(back_oriented, card_box=(bx1, by1, max(bx1 + 20, bx2), max(by1 + 20, by2)))
 
     scan_front_desc = precomputed_front_desc
     scan_back_desc = precomputed_back_desc
@@ -7670,6 +7917,7 @@ def identify_and_verify_card_pipeline(
     set_name, cnum_str, player_name, team_name, attr_str, valid_subsets = _unpack_row(matched_row)
     tier_tag = "T1_OCR_Lock"
     force_needs_review = False
+    review_reasons: list[str] = []
     confirmed_vis_sim = 0.0
     matched_tmpl_front = ""
     matched_tmpl_back = ""
@@ -7685,6 +7933,7 @@ def identify_and_verify_card_pipeline(
     # ------------------------------------------------------------------
     # TIER 1 vs TIER 2..5 WATERFALL
     # ------------------------------------------------------------------
+    t_t12_start = time.perf_counter()
     if matched_row is not None and ocr_score >= top_tier_thresh:
         tier_tag = "T1_OCR_Lock"
         ocr_reasons = f"{ocr_reasons}+T1_OCR_Lock".strip("+")
@@ -7710,6 +7959,7 @@ def identify_and_verify_card_pipeline(
                 confirmed_vis_sim = t1_ver["sim"]
                 matched_tmpl_front = t1_ver.get("front_rel", "")
                 matched_tmpl_back = t1_ver.get("back_rel", "")
+        phase_timings["t1_t2"] = round(time.perf_counter() - t_t12_start, 3)
     else:
         # TIER 2: Direct Whole-Image Confirmation against reference images of the OCR candidate
         if card_geom["is_mini"] and not clean_locked_subset:
@@ -7717,8 +7967,12 @@ def identify_and_verify_card_pipeline(
                 (s for s in valid_subsets if _is_unframed_mini_subset(s, set_name, template_catalog)), None
             )
             target_sub_check = mini_t2_sub or (valid_subsets[0] if valid_subsets else "Base")
+        elif clean_locked_subset:
+            target_sub_check = clean_locked_subset
         else:
-            target_sub_check = clean_locked_subset or (valid_subsets[0] if valid_subsets else "Base")
+            # Always prefer "Base" for Tier-2 visual confirmation when Base is a valid subset
+            base_opt_t2 = next((s for s in (valid_subsets or []) if canonical_subset_key(s, set_name) == "BASE"), None)
+            target_sub_check = base_opt_t2 or (valid_subsets[0] if valid_subsets else "Base")
         t2_ver = (
             _verify_candidate_whole_image(
                 scan_front_crop, scan_back_crop, set_name, target_sub_check, cnum_str,
@@ -7728,6 +7982,7 @@ def identify_and_verify_card_pipeline(
             if (matched_row is not None and cnum_str != "0")
             else {"has_ref": False, "sim": 0.0}
         )
+        phase_timings["t1_t2"] = round(time.perf_counter() - t_t12_start, 3)
 
         # ALWAYS preserve the measured visual score & reference paths when a reference image exists (even if < 75%!)
         if t2_ver.get("has_ref"):
@@ -7748,13 +8003,20 @@ def identify_and_verify_card_pipeline(
                     f"(sim={t2_ver.get('sim', 0.0):.3f}) on #{cnum_str} {player_name} — running enhanced back + front OCR..."
                 )
             force_needs_review = True
+            review_reasons.append("low_vis_sim" if t2_ver.get("has_ref") else "tier3_reread")
+            t_t3_start = time.perf_counter()
             enh_bundle = _extract_enhanced_back_and_front_ocr(front_img, back_oriented, front_box, back_box, ocr_bundle)
             t3_row, t3_score, t3_reasons = match_card_identity(enh_bundle, active_root_df)
             t3_confirmed = False
+            t3_same_card_locked = False
 
             if t3_row is not None:
                 t3_set, t3_cn, t3_plr, t3_tm, t3_attr, t3_subs = _unpack_row(t3_row)
-                t3_sub_check = clean_locked_subset or (t3_subs[0] if t3_subs else "Base")
+                if clean_locked_subset:
+                    t3_sub_check = clean_locked_subset
+                else:
+                    base_opt_t3 = next((s for s in (t3_subs or []) if canonical_subset_key(s, t3_set) == "BASE"), None)
+                    t3_sub_check = base_opt_t3 or (t3_subs[0] if t3_subs else "Base")
                 t3_ver = _verify_candidate_whole_image(
                     scan_front_crop, scan_back_crop, t3_set, t3_sub_check, t3_cn,
                     template_catalog, reviewed_by_card, batch_visual_memory=batch_visual_memory,
@@ -7790,9 +8052,26 @@ def identify_and_verify_card_pipeline(
                     matched_tmpl_front = t3_ver.get("front_rel", "") or matched_tmpl_front
                     matched_tmpl_back = t3_ver.get("back_rel", "") or matched_tmpl_back
 
+                # If both initial OCR and Tier 3 Re-Read independently lock the exact same card
+                # with strong OCR (>=165) and reasonable visual similarity (>=0.55), cap worst-case
+                # Tier 4 1,200-image sweep & Tier 5 CardSight network call.
+                if (
+                    not t3_confirmed
+                    and matched_row is not None
+                    and cnum_str != "0"
+                    and canonical_set_key(t3_set) == canonical_set_key(set_name)
+                    and norm(t3_cn) == norm(cnum_str)
+                    and max(ocr_score, t3_score) >= 165
+                    and confirmed_vis_sim >= 0.55
+                ):
+                    t3_same_card_locked = True
+                    ocr_reasons = f"{ocr_reasons}+T3_OCRLockedSkipT4".strip("+")
+            phase_timings["t3_ocr"] = round(time.perf_counter() - t_t3_start, 3)
+
             # TIER 4: Still Unconfirmed -> Full-Set Visual Search (Batch + _My_Collection + Reference_Library)
             t4_confirmed = False
-            if not t3_confirmed:
+            if not t3_confirmed and not t3_same_card_locked:
+                t_t4_start = time.perf_counter()
                 t4_res = _search_set_visually(
                     front_img=front_img,
                     front_box=front_box,
@@ -7810,6 +8089,7 @@ def identify_and_verify_card_pipeline(
                     front_id_crop_img=scan_front_crop,
                     back_id_crop_img=scan_back_crop,
                 )
+                phase_timings["t4_vis"] = round(time.perf_counter() - t_t4_start, 3)
                 if t4_res is not None:
                     set_name = t4_res["Set"]
                     cnum_str = t4_res["Card_Number"]
@@ -7825,7 +8105,8 @@ def identify_and_verify_card_pipeline(
                     t4_confirmed = True
 
             # TIER 5: Still Unconfirmed -> CardSightAI Fallback
-            if not t3_confirmed and not t4_confirmed:
+            if not t3_confirmed and not t4_confirmed and not t3_same_card_locked:
+                t_t5_start = time.perf_counter()
                 cs_res = identify_card_with_cardsight_fallback(
                     front_img=front_img,
                     front_box=front_box,
@@ -7833,6 +8114,7 @@ def identify_and_verify_card_pipeline(
                     parallels_map=parallels_map,
                     locked_set=clean_locked_set,
                 )
+                phase_timings["t5_cs"] = round(time.perf_counter() - t_t5_start, 3)
                 if cs_res is not None:
                     set_name = cs_res["Set"]
                     cnum_str = cs_res["Card_Number"]
@@ -7855,10 +8137,12 @@ def identify_and_verify_card_pipeline(
                 else:
                     tier_tag = "T5_Unconfirmed"
                     is_ambig = True
+                    review_reasons.append("unconfirmed")
 
     # ------------------------------------------------------------------
     # SUBSET / PARALLEL MATCHING & MANDATORY VISUAL VALIDATION TOURNAMENT
     # ------------------------------------------------------------------
+    t_par_start = time.perf_counter()
     is_locked_base = bool(clean_locked_subset and canonical_subset_key(clean_locked_subset, set_name) == "BASE")
     if is_locked_base:
         chosen_sub = clean_locked_subset
@@ -8005,27 +8289,46 @@ def identify_and_verify_card_pipeline(
             if par_res["is_ambiguous"] and canonical_subset_key(chosen_sub, set_name) != "BASE":
                 is_ambig = True
                 force_needs_review = True
+                review_reasons.append("parallel_ambiguous")
             elif canonical_subset_key(chosen_sub, set_name) == "BASE" and not force_needs_review:
                 is_ambig = False
         else:
             if confirmed_vis_sim > tmpl_sim:
                 tmpl_sim = confirmed_vis_sim
-            # T1_OCR_Lock Base Guard: do NOT flag high-confidence (>=185 OCR) Base locks over minor template margins
-            if tier_tag == "T1_OCR_Lock" and canonical_subset_key(chosen_sub, set_name) == "BASE" and not force_needs_review:
+            # T1_OCR_Lock & T2_VisualConfirmed Base Guard: do NOT flag high-confidence
+            # OCR-locked or Tier-2 visually-confirmed Base cards over minor parallel template margins
+            is_confirmed_tier = (tier_tag == "T1_OCR_Lock") or str(tier_tag).startswith("T2_VisualConfirmed")
+            if is_confirmed_tier and canonical_subset_key(chosen_sub, set_name) == "BASE" and not force_needs_review:
                 is_ambig = False
+
+    phase_timings["parallel"] = round(time.perf_counter() - t_par_start, 3)
 
     # Evaluate final Visual Confidence threshold (< 75%) ONCE against the final chosen subset's actual visual score
     if canonical_subset_key(chosen_sub, set_name) == "BASE" and confirmed_vis_sim > tmpl_sim:
         tmpl_sim = confirmed_vis_sim
+    is_confirmed_tier_final = (tier_tag == "T1_OCR_Lock") or str(tier_tag).startswith("T2_VisualConfirmed")
     if tier_tag == "T1_OCR_Lock":
         if 0.0 < tmpl_sim < t1_low_vis_flag:
             force_needs_review = True
+            review_reasons.append("low_vis_sim")
             if "T1_LowVisWarn" not in ocr_reasons:
                 ocr_reasons = f"{ocr_reasons}+T1_LowVisWarn({tmpl_sim:.2f})"
         elif canonical_subset_key(chosen_sub, set_name) == "BASE" and not is_ambig:
             force_needs_review = False
+    elif is_confirmed_tier_final and canonical_subset_key(chosen_sub, set_name) == "BASE" and not is_ambig:
+        if tmpl_sim >= vis_confirm_thresh or confirmed_vis_sim >= vis_confirm_thresh:
+            force_needs_review = False
+
+    if is_ambig and "parallel_ambiguous" not in review_reasons and "unconfirmed" not in review_reasons:
+        review_reasons.append("parallel_ambiguous")
+    if cnum_str == "0" or player_name == "Unknown Player":
+        review_reasons.append("missing_identity")
 
     needs_review = bool(force_needs_review or is_ambig or cnum_str == "0" or player_name == "Unknown Player")
+    if needs_review and not review_reasons:
+        review_reasons.append("needs_verification")
+    review_reason_str = ",".join(dict.fromkeys(review_reasons)) if needs_review else ""
+    phase_timings["total"] = round(time.perf_counter() - t_id_start, 3)
 
     # Annotate physical card format (Mini vs Std) in OCR_Signals for clear inspection in Batch Review & Deep-Dive
     fmt_tag = f"Fmt({card_geom['format_label']})"
@@ -8065,7 +8368,9 @@ def identify_and_verify_card_pipeline(
         "Matched_Template_Front": matched_tmpl_front,
         "Matched_Template_Back": matched_tmpl_back,
         "Needs_Review": needs_review,
+        "Review_Reason": review_reason_str,
         "Tier_Tag": tier_tag,
+        "Phase_Timings": phase_timings,
         "front_patch_tokens": scan_front_desc.get("patch_tokens") if isinstance(scan_front_desc, dict) else None,
     }
 
@@ -8087,7 +8392,8 @@ def _format_rel_template_ref(img_path: Optional[Path], templates_dir: Path, revi
 
 
 _MEM_TEMPLATE_CACHE = None
-_LAZY_VEC_CACHE: dict[str, Optional[np.ndarray]] = {}
+_LAZY_VEC_CACHE: OrderedDict[str, Optional[np.ndarray]] = OrderedDict()
+_LAZY_VEC_CACHE_MAX_SIZE = 12000
 
 
 def _get_lazy_visual_feature_vector(img_path_str: str) -> Optional[np.ndarray]:
@@ -8096,6 +8402,7 @@ def _get_lazy_visual_feature_vector(img_path_str: str) -> Optional[np.ndarray]:
     if not p_str:
         return None
     if p_str in _LAZY_VEC_CACHE:
+        _LAZY_VEC_CACHE.move_to_end(p_str)
         return _LAZY_VEC_CACHE[p_str]
     p_obj = Path(p_str)
     if not p_obj.exists():
@@ -8104,9 +8411,10 @@ def _get_lazy_visual_feature_vector(img_path_str: str) -> Optional[np.ndarray]:
     try:
         with Image.open(p_obj) as im:
             vec = _compute_visual_feature_vector(im.convert("RGB"))
-        if len(_LAZY_VEC_CACHE) > 2500:
-            _LAZY_VEC_CACHE.clear()
         _LAZY_VEC_CACHE[p_str] = vec
+        _LAZY_VEC_CACHE.move_to_end(p_str)
+        while len(_LAZY_VEC_CACHE) > _LAZY_VEC_CACHE_MAX_SIZE:
+            _LAZY_VEC_CACHE.popitem(last=False)
         return vec
     except Exception:
         _LAZY_VEC_CACHE[p_str] = None
@@ -9526,7 +9834,7 @@ def _save_card_image_preserving_format(
     tmp_p = p_obj.with_name(f".{p_obj.name}.{os.getpid()}.tmp")
     try:
         if is_png:
-            img.save(tmp_p, format="PNG")
+            img.save(tmp_p, format="PNG", compress_level=1, optimize=False)
         else:
             img.save(tmp_p, format="JPEG", quality=jpeg_quality)
         os.replace(str(tmp_p), str(p_obj))
@@ -11755,8 +12063,20 @@ def reidentify_batch_cards(
             f"🔎 Selected {len(rows_to_check):,} card(s) to re-identify (seeded {len(batch_visual_memory):,} high-confidence visual templates from this batch)."
         )
 
+    # Load batch_geometry_manifest.json when present so re-identification extracts tight
+    # 0%-margin card crops strictly inside `outer_card_rect` (never feeding 5.5% display margin into DINOv2).
+    reid_geom_map: dict[str, dict] = {}
+    reid_gm_path = batch_dir / "batch_geometry_manifest.json"
+    if reid_gm_path.exists():
+        try:
+            raw_gm = json.loads(reid_gm_path.read_text(encoding="utf-8-sig"))
+            if isinstance(raw_gm, dict):
+                reid_geom_map = raw_gm
+        except Exception:
+            reid_geom_map = {}
+
     pre_front_descs: dict[str, dict] = {}
-    if rows_to_check and is_neural_embeddings_enabled():
+    if rows_to_check and is_neural_embeddings_enabled() and not reid_geom_map:
         reid_front_paths = [
             batch_dir / str(df.loc[ri].get("Front_File", "")).strip()
             for ri in rows_to_check
@@ -11813,6 +12133,27 @@ def reidentify_batch_cards(
             f_box = detect_physical_card_box(f_img, expected_format=_reid_fmt_arg)
             b_box = detect_physical_card_box(b_oriented, expected_format=_reid_fmt_arg)
 
+            sku_reid_k = str(row.get("SKU") or "").strip()
+            sku_geom = reid_geom_map.get(sku_reid_k) if isinstance(reid_geom_map, dict) else None
+            f_outer_rect = (
+                (sku_geom.get("front") or {}).get("outer_card_rect")
+                if (isinstance(sku_geom, dict) and front_rot_ang == 0)
+                else None
+            )
+            b_outer_rect = (
+                (sku_geom.get("back") or {}).get("outer_card_rect")
+                if (isinstance(sku_geom, dict) and back_rot_ang == 0)
+                else None
+            )
+            try:
+                from Core.image_deskew import extract_tight_card_crop as _extract_tight_reid
+
+                f_id_crop = _extract_tight_reid(f_img, outer_card_rect=f_outer_rect, card_box_px=f_box)
+                b_id_crop = _extract_tight_reid(b_oriented, outer_card_rect=b_outer_rect, card_box_px=b_box)
+            except Exception:
+                f_id_crop = None
+                b_id_crop = None
+
             f_desc_pre = pre_front_descs.get(str(f_path.resolve()).lower()) if pre_front_descs and front_rot_ang == 0 else None
             id_res = identify_and_verify_card_pipeline(
                 front_img=f_img,
@@ -11833,6 +12174,8 @@ def reidentify_batch_cards(
                 log_cb=log_cb,
                 print_run_map=print_run_map,
                 precomputed_front_desc=f_desc_pre,
+                front_id_crop_img=f_id_crop,
+                back_id_crop_img=b_id_crop,
             )
 
             new_set = id_res["Set"]
