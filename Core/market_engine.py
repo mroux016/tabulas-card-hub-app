@@ -469,12 +469,13 @@ def resolve_grading_tier_fee(
 # 2. CARD VALUES & GRADE-LEVEL COMPS ENGINE (SPORTSCARDSPRO / 130POINT)
 # ==============================================================================
 _SCP_NON_BASE_SLUG_TOKENS = (
-    "tin-type", "tintype", "mini", "silver-portrait", "foil-filigree", "filigree",
+    "tin-type", "tintype", "mini", "oversized", "jumbo", "box-loader", "boxloader",
+    "box-topper", "tall-boy", "silver-portrait", "foil-filigree", "filigree",
     "framed", "relic", "autograph", "auto", "chrome", "black-border", "gold-border",
     "no-number", "brooklyn-back", "ag-back", "a&g-back", "wood", "metal", "cloth",
     "silk", "rip-card", "glossy", "superfractor", "printing-plate", "refractor",
     "x-fractor", "xfractor", "logofractor", "frozenfractor", "foilfractor", "prizm", "prism",
-    "holo-foil", "holofoil", "rainbow-foil", "diamante", "confetti", "spring-training", "companion",
+    "holo-foil", "holofoil", "rainbow-foil", "foil", "diamante", "confetti", "spring-training", "companion",
     "golden-mirror", "true-photo", "image-variation", "design-variation", "img-var", "ssp", "sp",
     "short-print", "clear", "acetate", "canvas", "first-card", "vintage-stock", "independence-day",
     "mothers-day", "fathers-day", "memorial-day", "camo", "black-finite", "gold-vinyl",
@@ -487,7 +488,8 @@ _SCP_NON_BASE_SLUG_TOKENS = (
 
 _SCP_EXCLUSIVE_FINISH_TOKENS = (
     "chrome", "refractor", "x-fractor", "xfractor", "superfractor", "logofractor",
-    "frozenfractor", "foilfractor", "filigree", "portrait", "mini",
+    "frozenfractor", "foilfractor", "filigree", "portrait", "mini", "oversized", "jumbo",
+    "box-loader", "boxloader", "box-topper", "tall-boy",
     "framed", "relic", "autograph", "auto", "tin-type", "tintype",
     "wood", "metal", "cloth", "silk", "rip", "brooklyn", "no-number",
     "glossy", "diamante", "confetti", "holofoil", "sonar", "wave",
@@ -528,22 +530,77 @@ _SET_EDITION_MUTEX_GROUPS = (
     ("MUSEUM", "museum"),
     ("TIER ONE", "tier-one"),
     ("TRIPLE THREADS", "triple-threads"),
+    ("PANINI", "panini"),
+    ("LEAF", "leaf"),
+    ("UPPER DECK", "upper-deck"),
+    ("FLEER", "fleer"),
+    ("SCORE", "score"),
 )
 
 _NOISE_LOT_RE = re.compile(
-    r"(?:\b(?:lot|bundle|complete\s+set|team\s+set|set\s+of|pick\s+your|you\s+pick|u-?pick|"
-    r"complete\s+your\s+set|break|sealed\s+(?:box|pack|case)|hobby\s+box|blaster\s+box|"
-    r"repack|mystery|digital|bunt|reprint|custom)\b|"
+    r"(?:\b(?:lot|lots|bundle|complete\s+set|team\s+set|set\s+of|pick\s+your|you\s+pick|u-?pick|"
+    r"complete\s+your\s+set|break|breaks|case\s+break|box\s+break|random\s+team|pyt|"
+    r"sealed\s+(?:box|pack|case)|empty\s+(?:box|pack|tin|case)|"
+    r"(?:hobby|blaster|mega|retail|value|wax|booster|hanger|cello|rack|fat)\s+(?:box|pack|packs|case)|"
+    r"repack|mystery|digital|bunt|topps\s+bunt|nft|reprint|repro|reproduction|proxy|custom|aceo|fan\s+art)\b|"
     r"\b\d+\s*x\b|\bx\s*\d+\b|\(\s*\d+\s*(?:cards?)?\s*\)|\b\d+\s+cards?\b)",
     re.IGNORECASE,
 )
 
 _SLAB_TITLE_RE = re.compile(
-    r"(?:\b(?:psa|bgs|sgc|cgc|csg|bvg|hga|tag|bccg|gma|isa|ksa)\b|"
-    r"\bgem\s*mt\b|\bgem\s*mint\s*10\b|\bmint\s*9\b|\bnm-?mt\s*8\b|"
+    r"(?:\b(?:psa|bgs|beckett|sgc|cgc|csg|bvg|hga|tag|bccg|gma|isa|ksa)\b|"
+    r"\bgem\s*mt\b|\bgem\s*mint\s*10\b|\bmint\s*9(?:\.5)?\b|\bnm-?mt\s*8(?:\.5)?\b|"
     r"\bpristine\s*10\b|\bslab(?:bed)?\b|\bgraded\b|\bpop\s+\d+\b)",
     re.IGNORECASE,
 )
+
+_GRADER_GRADE_PAIR_RE = re.compile(
+    r"\b(psa|bgs|beckett|sgc|cgc|csg|bvg|hga|tag|bccg)\b"
+    r"[\s\-:#]*"
+    r"(?:(?:gem\s*mt|gem\s*mint|pristine|black\s*label|mint|nm-?mt\+?|nm\+?|ex-?mt\+?|ex\+?|vg-?ex\+?|vg\+?|good\+?|fair|poor|authentic)\s*)?"
+    r"(?<![\d.])(\d{1,2}(?:\.\d)?)(?![\d.])",
+    re.IGNORECASE,
+)
+
+_FULL_DATE_RE = re.compile(r"\b\d{1,2}/\d{1,2}/\d{2,4}\b")
+_SERIAL_FRACTION_STRIP_RE = re.compile(
+    r"(?:\b\d{1,4}\s*/\s*\d{1,4}\b|#\s*/\s*\d{1,4}\b|(?<!\w)/\s*\d{1,4}\b|"
+    r"\b1\s+of\s+1\b|\bone\s+of\s+one\b|\bout\s+of\s+\d{1,4}\b)",
+    re.IGNORECASE,
+)
+
+_GRADER_CANON_MAP = {
+    "psa": "psa",
+    "bgs": "bgs",
+    "beckett": "bgs",
+    "bvg": "bgs",
+    "bccg": "bgs",
+    "sgc": "sgc",
+    "cgc": "cgc",
+    "csg": "cgc",
+    "hga": "hga",
+    "tag": "tag",
+}
+
+
+def _normalize_grade_num(raw_grade: str) -> str:
+    s = str(raw_grade or "").strip()
+    if re.fullmatch(r"\d{1,2}\.0+", s):
+        return str(int(float(s)))
+    return s
+
+
+def _extract_grader_grade_pairs(text: str) -> list[tuple[str, str]]:
+    pairs: list[tuple[str, str]] = []
+    for m in _GRADER_GRADE_PAIR_RE.finditer(str(text or "")):
+        g_raw = m.group(1).lower()
+        g_canon = _GRADER_CANON_MAP.get(g_raw, g_raw)
+        gr_num = _normalize_grade_num(m.group(2))
+        if g_canon and gr_num:
+            pair = (g_canon, gr_num)
+            if pair not in pairs:
+                pairs.append(pair)
+    return pairs
 
 
 def _extract_serial_print_runs_from_text(text: str, is_slug: bool = False) -> set[str]:
@@ -558,9 +615,10 @@ def _extract_serial_print_runs_from_text(text: str, is_slug: bool = False) -> se
         for m in re.finditer(r"(?:out-of|numbered-to|to)-(\d{1,4})\b", s):
             found.add(m.group(1).lstrip("0") or "1")
     else:
-        if re.search(r"\b1\s*/\s*1\b|\b1\s+of\s+1\b", s):
+        s = _FULL_DATE_RE.sub(" ", s)
+        if re.search(r"\b1\s*/\s*1\b|\b1\s+of\s+1\b|\bone\s+of\s+one\b", s):
             found.add("1")
-        for m in re.finditer(r"(?:#\s*/\s*|(?:\d+\s*/\s*)|(?<!\w)/\s*|out\s+of\s+)(\d{1,4})\b", s):
+        for m in re.finditer(r"(?:#\s*/\s*|(?:\b\d{1,4}\s*/\s*)|(?<!\w)/\s*|\bout\s+of\s+)(\d{1,4})\b", s):
             denom = m.group(1).lstrip("0")
             if denom:
                 found.add(denom)
@@ -580,9 +638,9 @@ def is_comp_listing_exact_match(
 ) -> tuple[bool, str]:
     """
     Validates a completed-sale listing title against the exact card identity:
-      - Rejects multi-card lots, breaks, sealed boxes, digital/reprint/custom listings.
-      - Enforces Raw vs. Graded status (rejects slabs when pricing raw; requires matching grader+grade when pricing graded).
-      - Enforces Year, Set Brand/Edition, Card Number, Player, Subset/Parallel, and Print Run (#/N).
+      - Rejects multi-card lots, breaks, sealed/empty boxes, digital/reprint/proxy/custom listings.
+      - Enforces Raw vs. Graded status (rejects slabs when pricing raw; requires adjacent matching grader+grade when pricing graded).
+      - Enforces Year, Set Brand/Edition, Card Number (serial/grade-stripped), Player, Subset/Parallel, and Print Run (#/N).
     Returns `(True, "")` on exact match or `(False, reason)` on rejection.
     """
     t_clean = strip_accents(str(title or "")).strip()
@@ -601,42 +659,66 @@ def is_comp_listing_exact_match(
         if matched_w not in set_low and matched_w not in sub_low:
             return False, "lot_or_non_single"
 
-    # 2. Raw vs. Graded enforcement
+    # 2. Raw vs. Graded enforcement (adjacent grader+grade pairs prevent #10 or /10 matching PSA 10)
     has_slab = bool(_SLAB_TITLE_RE.search(t_low))
-    if expected_raw and has_slab:
+    grader_pairs = _extract_grader_grade_pairs(t_clean)
+    if expected_raw and (has_slab or grader_pairs):
         return False, "graded_slab"
-    if not expected_raw and expected_grader and expected_grade:
-        g_tok = str(expected_grader).strip().lower()
-        gr_num = str(expected_grade).strip().lower()
-        if not re.search(rf"\b{re.escape(g_tok)}\b", t_low):
-            return False, "grader_mismatch"
-        if not re.search(rf"(?<!\d){re.escape(gr_num)}(?!\d)", t_low):
-            return False, "grade_mismatch"
+    if not expected_raw:
+        if not has_slab and not grader_pairs:
+            return False, "missing_graded_slab"
+        if expected_grader and expected_grade:
+            g_raw = str(expected_grader).strip().lower()
+            g_tok = _GRADER_CANON_MAP.get(g_raw, g_raw)
+            gr_num = _normalize_grade_num(str(expected_grade).strip().lower())
+            if (g_tok, gr_num) not in grader_pairs:
+                has_grader = any(g == g_tok for g, _ in grader_pairs) or bool(
+                    re.search(rf"\b{re.escape(g_tok)}\b", t_low)
+                )
+                if not has_grader:
+                    return False, "grader_mismatch"
+                return False, "grade_mismatch"
 
-    # 3. Year match
-    yr_m = re.search(r"\b(19\d\d|20\d\d)\b", set_clean)
-    if yr_m and yr_m.group(1) not in t_low:
-        return False, "year_mismatch"
+    # 3. Year match (word-bounded + reject conflicting years not in set/subset)
+    target_years = set(re.findall(r"\b(19\d\d|20\d\d)\b", set_clean))
+    allowed_years = target_years | set(re.findall(r"\b(19\d\d|20\d\d)\b", sub_clean))
+    title_years = set(re.findall(r"\b(19\d\d|20\d\d)\b", t_clean))
+    if target_years:
+        if target_years - title_years:
+            return False, "year_mismatch"
+        if title_years - allowed_years:
+            return False, "year_conflict"
 
     # 4. Set Brand / Edition mutual exclusion
     set_up = set_clean.upper()
+    if "TOPPS" in set_up and not re.search(r"\btopps\b", t_low):
+        return False, "missing_set_edition:topps"
+    if "TOPPS" not in set_up and "BOWMAN" not in set_up and "topps" not in sub_low and re.search(r"\btopps\b", t_low):
+        return False, "unexpected_set_edition:topps"
+
     for kw_up, kw_slug in _SET_EDITION_MUTEX_GROUPS:
         kw_words = kw_slug.replace("-", " ")
         in_target = kw_up in set_up
-        in_title = bool(re.search(rf"\b{re.escape(kw_words)}\b", t_low))
+        if kw_up == "ALLEN":
+            in_title = bool(re.search(r"\ballen\b|\ba\s*&\s*g\b", t_low))
+        else:
+            in_title = bool(re.search(rf"\b{re.escape(kw_words)}\b", t_low))
         if in_target and not in_title:
             return False, f"missing_set_edition:{kw_words}"
         if not in_target and in_title and kw_words not in sub_low:
             return False, f"unexpected_set_edition:{kw_words}"
 
-    # 5. Exact Card Number boundary match
+    # 5. Exact Card Number boundary match (strip serial fractions and grader+grade tokens first)
     cn_clean = strip_accents(str(card_number or "")).strip().lstrip("#").lower()
     if cn_clean:
-        if not re.search(rf"(?<![a-z0-9])#?{re.escape(cn_clean)}(?![a-z0-9])", t_low):
+        scrubbed = _FULL_DATE_RE.sub(" ", t_low)
+        scrubbed = _SERIAL_FRACTION_STRIP_RE.sub(" ", scrubbed)
+        scrubbed = _GRADER_GRADE_PAIR_RE.sub(" ", scrubbed)
+        if not re.search(rf"(?<![a-z0-9.])#?{re.escape(cn_clean)}(?![a-z0-9.])", scrubbed):
             return False, "card_number_mismatch"
 
     # 6. Player match
-    p_tokens = [t for t in re.findall(r"[a-z0-9]{2,}", strip_accents(str(player_name or "")).lower()) if t not in ("jr", "sr", "ii", "iii", "iv")]
+    p_tokens = [t for t in re.findall(r"[a-z0-9]{2,}", strip_accents(str(player_name or "")).lower()) if t not in ("jr", "sr", "ii", "iii", "iv", "v")]
     if p_tokens:
         last_tok = p_tokens[-1]
         if not re.search(rf"\b{re.escape(last_tok)}\b", t_low):
@@ -650,7 +732,7 @@ def is_comp_listing_exact_match(
     pr_clean = format_print_run(print_run)
     title_prs = _extract_serial_print_runs_from_text(t_clean, is_slug=False)
     if pr_clean:
-        if title_prs and pr_clean not in title_prs:
+        if not title_prs or pr_clean not in title_prs:
             return False, "print_run_mismatch"
     else:
         if title_prs:

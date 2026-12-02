@@ -3,6 +3,27 @@
   "product": "Tabulas Card Hub",
   "releases": [
     {
+      "version": "0.27.0-beta.2",
+      "date": "2026-12-01",
+      "title": "Values & Comps Workspace, Historical Valuation Charts, Comp Sources Manager & Strict Comp Validation",
+      "summary": "Introduces the Collection -> Values & Comps workspace (card-level list plus Grid & Deep-Dive copy views with 3-image previews, side-by-side historical table & SVG trend chart, manual values, and custom comp card linking), adds a configurable Comp & Value Sources manager in Settings, and hardens comp-matching guardrails across Core/comp_validator.py, Core/market_engine.py, and Core/sales_engine.py.",
+      "sections": {
+        "Features & Improvements": [
+          "Values & Comps Workspace (Core/valuation_store.py & /api/values-comps/*): Added card-level valuation rollup showing highest-value copy across mixed Raw and Graded copies, atomic valuation snapshot history (valuation_history.json) with same-day deduplication, manual value overrides, and custom comp card linking with multipliers (valuation_overrides.json).",
+          "Configurable Comp & Value Sources (Core/comp_sources.py & /api/settings/comp-sources): Added atomic comp_sources.json seeded with SportsCardsPro, 130point, eBay Sold, PSA Price Guide, Card Ladder, and PWCC / Fanatics Collect, supporting enable/disable toggles, priority reordering, Raw/Graded capabilities, custom search URL templates, and user-added custom sites.",
+          "Strict Comp Matching Validator & Inventory Audit (Core/comp_validator.py & Core/sales_engine.py): Added validate_comp_candidate with strict guardrails rejecting lots, breaks, digital/bunt cards, empty boxes, reprints/proxies, wrong years, wrong card numbers (#1 vs #10 or 1/25), parallel/auto/numbered/mini mismatches, and Raw-vs-Graded or grade mismatches, plus audit_inventory_comp_accuracy and injectable refresh_single_card_valuation."
+        ],
+        "UI & Workflow": [
+          "Collection -> Values & Comps Navigation & List View: Placed Values & Comps directly between Collection Value and Set Completion with sortable/filterable columns (Set, Subset, Card #, Player, # Copies, Est. Grade, Raw/PSA/BGS Values, Value/Comp Type, Source) and a Validate Comps health audit modal.",
+          "Grid (Individual) & Deep-Dive Copy Details: Added responsive multi-column copy grid showing Front, Back, and Corner Sheet / Slab 3rd image with expandable details and one-click Open in Inventory Deep Dive, plus Deep-Dive mode defaulting to the highest-value copy with Set/Card/Parallel jump selectors, side-by-side Historical Values Table & inline SVG multi-series chart, Refresh Value, Manual Value, and Specify Comp Card modals.",
+          "Settings -> Comp & Value Sources Panel: Added in-app manager to toggle, reorder, add custom comp sites, delete custom sites, and reset defaults."
+        ],
+        "Bug Fixes": [
+          "Hardened Core/market_engine.py is_comp_listing_exact_match to prevent grade numbers from false-matching card numbers or serial denominators (e.g., #10 or 3/10 matching PSA 10, or #1 matching 1/25), require exact print-run presence on numbered targets, enforce year word boundaries and conflicting-year rejection, and expand slab/lot/variant exclusion tokens."
+        ]
+      }
+    },
+    {
       "version": "0.27.0-beta.1",
       "date": "2026-12-01",
       "title": "Graded Cards Architecture, Update Images with Auto Re-Grade, PaperStream _F/_B Pairing & Zoomable Orphan Matcher",
