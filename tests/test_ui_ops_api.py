@@ -2700,3 +2700,265 @@ def test_sprint_a_values_comps_audit_provenance_refresh_and_bulk_jobs_api(tmp_pa
     })
     assert st_j2 == 200 and res_j2["success"] is True
     assert captured_jobs[-1]["payload"]["force_refresh"] is True
+
+
+def test_sprint_a5_values_comps_flag_bind_and_remove_match_api(tmp_path, monkeypatch):
+    import pandas as pd
+    import Core.comp_provenance as cp_mod
+    import Core.config as cfg
+    import Core.database as db
+    import Core.market_engine as me
+    import Core.valuation_store as vs
+    import launch_tabulas_hub as hub
+
+    data_dir = tmp_path / "Data"
+    inv_dir = data_dir / "Inventory_Management"
+    inv_dir.mkdir(parents=True, exist_ok=True)
+    inv_csv = inv_dir / "Inventory.csv"
+    comps_csv = data_dir / "Market_Comps.csv"
+
+    monkeypatch.setattr(cfg, "DATA_DIR", data_dir)
+    monkeypatch.setattr(cfg, "INVENTORY_FILE", inv_csv)
+    monkeypatch.setattr(cfg, "MARKET_COMPS_CACHE_FILE", comps_csv)
+    monkeypatch.setattr(db, "INVENTORY_FILE", inv_csv)
+    monkeypatch.setattr(me, "MARKET_COMPS_CACHE_FILE", comps_csv)
+    monkeypatch.setattr(me, "ensure_directories", lambda: None)
+
+    rows = [
+        {
+            "SKU": "5000001",
+            "Status": "In Stock",
+            "Hold_Tag": "For Sale",
+            "Set": "2026 Topps Baseball",
+            "Subset": "Base",
+            "Card Number": "500",
+            "Player": "Shohei Ohtani",
+            "Print Run": "",
+            "Est_Grade": "PSA 9",
+            "Raw_Price": "45.00",
+            "PSA_9_Price": "80.00",
+            "PSA_10_Price": "160.00",
+            "BGS_9_5_Price": "110.00",
+            "Est_Graded_PSA": "160.00",
+            "Est_Graded_BGS": "110.00",
+            "Rec_Sale_Price": "45.00",
+            "Valuation_Source": "Verified SCP Exact",
+            "Is_Graded": "False",
+            "Grading_Company": "",
+            "Graded_Grade": "",
+        },
+        {
+            "SKU": "5000002",
+            "Status": "In Stock",
+            "Hold_Tag": "For Sale",
+            "Set": "2026 Topps Baseball",
+            "Subset": "Base",
+            "Card Number": "500",
+            "Player": "Shohei Ohtani",
+            "Print Run": "",
+            "Est_Grade": "PSA 9",
+            "Raw_Price": "45.00",
+            "PSA_9_Price": "80.00",
+            "PSA_10_Price": "160.00",
+            "BGS_9_5_Price": "110.00",
+            "Est_Graded_PSA": "160.00",
+            "Est_Graded_BGS": "110.00",
+            "Rec_Sale_Price": "45.00",
+            "Valuation_Source": "Verified SCP Exact",
+            "Is_Graded": "False",
+            "Grading_Company": "",
+            "Graded_Grade": "",
+        },
+        {
+            "SKU": "5000003",
+            "Status": "Sold",
+            "Hold_Tag": "For Sale",
+            "Set": "2026 Topps Baseball",
+            "Subset": "Base",
+            "Card Number": "500",
+            "Player": "Shohei Ohtani",
+            "Print Run": "",
+            "Est_Grade": "PSA 9",
+            "Raw_Price": "5.00",
+            "Est_Graded_PSA": "40.00",
+            "Est_Graded_BGS": "25.00",
+            "Rec_Sale_Price": "5.00",
+            "Valuation_Source": "Verified SCP Exact",
+            "Is_Graded": "False",
+            "Grading_Company": "",
+            "Graded_Grade": "",
+        },
+    ]
+    db.save_inventory_df(pd.DataFrame(rows))
+
+    comp_key = me.build_comp_key("2026 Topps Baseball", "Base", "500", "Shohei Ohtani")
+    card_key = vs.build_values_card_key(rows[0])
+    bad_url = "https://www.sportscardspro.com/game/baseball-cards-2026-topps-real-one-relic/shohei-ohtani-500"
+    good_s2_url = "https://www.sportscardspro.com/game/baseball-cards-2026-topps-series-2/shohei-ohtani-500"
+
+    me.save_market_comps_cache(
+        pd.DataFrame([
+            {
+                "Comp_Key": comp_key,
+                "Set": "2026 Topps Baseball",
+                "Subset": "Base",
+                "Card Number": "500",
+                "Player": "Shohei Ohtani",
+                "Print Run": "",
+                "Ungraded": "45.00",
+                "Valuation_Source": "Verified SCP Exact",
+                "Card_URL": bad_url,
+                "Source_URL": bad_url,
+                "Last_Updated": "2026-12-02 10:00",
+            }
+        ])
+    )
+    cp_mod.upsert_card_provenance(
+        comp_key,
+        {"sportscardspro": {"source_id": "sportscardspro", "raw_value": 45.00, "direct_url": bad_url}},
+        [],
+        card_key=card_key,
+        matched_title="Real One Relic Ohtani #500",
+        direct_url=bad_url,
+        match_kind="PRICE_GUIDE",
+    )
+
+    # 1. POST /api/values-comps/flag-mismatch blacklists bad_url, passes rejected_urls on re-search, updates active siblings
+    captured_rejected = []
+
+    def _fake_fetch_for_flag(**kw):
+        captured_rejected.append(set(kw.get("rejected_urls") or set()))
+        return {
+            "Comp_Key": comp_key,
+            "Ungraded": "4.75",
+            "Grade_9": "15.00",
+            "BGS_9_5": "25.00",
+            "PSA_10": "40.00",
+            "Valuation_Source": "Verified Median Comp",
+            "Card_URL": good_s2_url,
+            "Source_URL": good_s2_url,
+            "direct_url": good_s2_url,
+            "matched_title": "2026 Topps Series 2 Shohei Ohtani #500",
+            "match_kind": "VERIFIED_MEDIAN",
+            "comps_used": [
+                {
+                    "title": "2026 Topps Series 2 #500 Shohei Ohtani",
+                    "price": 4.75,
+                    "date": "2026-12-01",
+                    "grade_bucket": "Raw",
+                    "url": "https://www.ebay.com/itm/5001",
+                    "source": "SportsCardsPro",
+                }
+            ],
+            "source_quotes": {
+                "sportscardspro": {
+                    "source_id": "sportscardspro",
+                    "source_name": "SportsCardsPro",
+                    "raw_value": 4.75,
+                    "psa_value": 40.00,
+                    "bgs_value": 25.00,
+                    "direct_url": good_s2_url,
+                    "match_kind": "VERIFIED_MEDIAN",
+                    "comp_count": 1,
+                }
+            },
+        }
+
+    monkeypatch.setattr(me, "fetch_card_market_comps", _fake_fetch_for_flag)
+    st_flag, res_flag = _invoke_post(hub, "/api/values-comps/flag-mismatch", {
+        "sku": "5000001",
+        "card_key": card_key,
+        "research": True,
+    })
+    assert st_flag == 200 and res_flag["success"] is True
+    assert res_flag["flagged_url"] == bad_url
+    assert bad_url in res_flag["rejected_urls"]
+    assert captured_rejected and bad_url in captured_rejected[0]
+    assert res_flag["updated_skus_count"] == 2
+    assert bad_url in res_flag["detail"]["rejected_urls"]
+    assert res_flag["detail"]["direct_url"] == good_s2_url
+
+    inv_after_flag = db.load_inventory_df()
+    by_sku_flag = {str(r["SKU"]): r for _, r in inv_after_flag.iterrows()}
+    assert float(by_sku_flag["5000001"]["Raw_Price"]) == 4.75
+    assert float(by_sku_flag["5000002"]["Raw_Price"]) == 4.75
+    assert float(by_sku_flag["5000003"]["Raw_Price"]) == 5.00  # Sold untouched
+
+    # 2. POST /api/values-comps/bind-url validates URL, pins exact URL, parses mocked SCP HTML, propagates to active siblings
+    st_bad_url, res_bad_url = _invoke_post(hub, "/api/values-comps/bind-url", {
+        "sku": "5000001",
+        "card_key": card_key,
+        "url": "https://example.com/not-scp",
+    })
+    assert st_bad_url == 400 and res_bad_url["success"] is False
+
+    class _MockResp:
+        def __init__(self, text: str, url: str):
+            self.status_code = 200
+            self.text = text
+            self.url = url
+
+    mock_scp_html = """
+    <html>
+      <body>
+        <h1>2026 Topps Series 2 Shohei Ohtani #500</h1>
+        <table>
+          <tr>
+            <td id="used_price"><span class="price">$5.50</span></td>
+            <td id="graded_price"><span class="price">$19.00</span></td>
+            <td id="box_only_price"><span class="price">$30.00</span></td>
+            <td id="manual_only_price"><span class="price">$48.00</span></td>
+          </tr>
+        </table>
+        <table id="completed-auctions-used">
+          <tr>
+            <td class="date">2026-12-02</td>
+            <td class="title"><a href="https://www.ebay.com/itm/7777">2026 Topps Series 2 #500 Shohei Ohtani</a></td>
+            <td class="numeric">$5.25</td>
+          </tr>
+        </table>
+      </body>
+    </html>
+    """
+    monkeypatch.setattr(me, "_adaptive_http_get", lambda ep, url, **kw: _MockResp(mock_scp_html, url))
+
+    st_bind, res_bind = _invoke_post(hub, "/api/values-comps/bind-url", {
+        "sku": "5000001",
+        "card_key": card_key,
+        "url": good_s2_url,
+    })
+    assert st_bind == 200 and res_bind["success"] is True
+    assert res_bind["pinned_url"] == good_s2_url
+    assert res_bind["updated_skus_count"] == 2
+    assert res_bind["detail"]["pinned_url"] == good_s2_url
+    assert len(res_bind["comps_used"]) == 1
+    assert res_bind["comps_used"][0]["price"] == 5.25
+
+    inv_after_bind = db.load_inventory_df()
+    by_sku_bind = {str(r["SKU"]): r for _, r in inv_after_bind.iterrows()}
+    assert float(by_sku_bind["5000001"]["Raw_Price"]) == 5.25
+    assert float(by_sku_bind["5000002"]["Raw_Price"]) == 5.25
+    assert by_sku_bind["5000001"]["Valuation_Source"] == "Pinned SCP Match"
+    assert by_sku_bind["5000002"]["Valuation_Source"] == "Pinned SCP Match"
+    assert float(by_sku_bind["5000003"]["Raw_Price"]) == 5.00  # Sold untouched
+
+    # 3. POST /api/values-comps/remove-match clears cache/pin & resets active siblings to Uncomped (preserving Sold)
+    st_rem, res_rem = _invoke_post(hub, "/api/values-comps/remove-match", {
+        "sku": "5000001",
+        "card_key": card_key,
+        "blacklist_url": True,
+    })
+    assert st_rem == 200 and res_rem["success"] is True
+    assert res_rem["removed"] is True
+    assert res_rem["updated_skus_count"] == 2
+    assert res_rem["detail"]["pinned_url"] == ""
+    assert good_s2_url in res_rem["detail"]["rejected_urls"]
+
+    inv_after_rem = db.load_inventory_df()
+    by_sku_rem = {str(r["SKU"]): r for _, r in inv_after_rem.iterrows()}
+    assert str(by_sku_rem["5000001"]["Raw_Price"]).strip() == ""
+    assert str(by_sku_rem["5000002"]["Raw_Price"]).strip() == ""
+    assert by_sku_rem["5000001"]["Valuation_Source"] == "Uncomped"
+    assert by_sku_rem["5000002"]["Valuation_Source"] == "Uncomped"
+    assert float(by_sku_rem["5000003"]["Raw_Price"]) == 5.00  # Sold untouched
+

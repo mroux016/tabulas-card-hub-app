@@ -1,7 +1,7 @@
 // @ts-nocheck
 import React, { useState, useEffect, useMemo, useRef } from 'react';
 
-const APP_VERSION = '0.27.0-beta.6';
+const APP_VERSION = '0.27.0-beta.7';
 
 function isCardGradedRow(card) {
   if (!card || typeof card !== 'object') return false;
@@ -6762,6 +6762,18 @@ function ValuesCompsWorkspace({ skin, inventory, openInventoryEditorForSkus, pus
   const [lastRefreshDiag, setLastRefreshDiag] = useState(null);
   const [purgingComps, setPurgingComps] = useState(false);
 
+  const [flaggingMismatch, setFlaggingMismatch] = useState(false);
+  const [bindingUrl, setBindingUrl] = useState(false);
+  const [unpinningMatch, setUnpinningMatch] = useState(false);
+  const [removingMatch, setRemovingMatch] = useState(false);
+  const [clearingBlocklist, setClearingBlocklist] = useState(false);
+  const [bindModalOpen, setBindModalOpen] = useState(false);
+  const [bindUrlInput, setBindUrlInput] = useState('');
+  const [bindUrlError, setBindUrlError] = useState('');
+  const [removeConfirmOpen, setRemoveConfirmOpen] = useState(false);
+  const [removeBlacklistChecked, setRemoveBlacklistChecked] = useState(true);
+  const [blocklistExpanded, setBlocklistExpanded] = useState(false);
+
   const [manualModalOpen, setManualModalOpen] = useState(false);
   const [manualAmount, setManualAmount] = useState('');
   const [manualGradeCtx, setManualGradeCtx] = useState('raw');
@@ -6891,6 +6903,182 @@ function ValuesCompsWorkspace({ skin, inventory, openInventoryEditorForSkus, pus
       })
       .catch(() => {})
       .finally(() => setRefreshingSku(false));
+  };
+
+  const handleFlagMismatch = () => {
+    const skuUse = activeCopy?.sku;
+    if (!skuUse || flaggingMismatch) return;
+    setFlaggingMismatch(true);
+    fetch(`${NODE_API_BASE}/values-comps/flag-mismatch`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        sku: skuUse,
+        card_key: detail?.card_key || selectedCardKey,
+        url: detail?.direct_url || '',
+        research: true,
+      }),
+    })
+      .then((r) => r.json())
+      .then((res) => {
+        if (res && res.success) {
+          if (res.detail) setDetail(res.detail);
+          setLastRefreshDiag(res.valuation || null);
+          fetchList();
+          if (typeof onInventoryUpdated === 'function') onInventoryUpdated();
+          const newSrc = res.valuation?.source || 'Uncomped';
+          pushNotification(
+            'Wrong Match Flagged',
+            res.valuation?.active_value != null
+              ? `Blocked wrong URL and re-matched (${newSrc}, ${res.updated_skus_count || 0} SKU(s) updated).`
+              : `Blocked wrong URL and reset ${res.updated_skus_count || 0} active SKU(s) to Uncomped.`,
+            'Collection',
+            'success',
+            { toastOnly: true }
+          );
+        } else {
+          pushNotification('Flag Failed', res?.error || 'Could not flag mismatch.', 'Collection', 'warning');
+        }
+      })
+      .catch(() => {})
+      .finally(() => setFlaggingMismatch(false));
+  };
+
+  const openBindUrlModal = () => {
+    setBindUrlInput(detail?.pinned_url || detail?.direct_url || '');
+    setBindUrlError('');
+    setBindModalOpen(true);
+  };
+
+  const submitBindUrl = () => {
+    const skuUse = activeCopy?.sku;
+    const rawUrl = String(bindUrlInput || '').trim();
+    if (!skuUse || bindingUrl) return;
+    if (!rawUrl || !/sportscardspro\.com\/game\/[^/\s]+\/[^/\s]+/i.test(rawUrl)) {
+      setBindUrlError('Please paste a valid SportsCardsPro card URL (https://www.sportscardspro.com/game/<set>/<card>).');
+      return;
+    }
+    setBindUrlError('');
+    setBindingUrl(true);
+    fetch(`${NODE_API_BASE}/values-comps/bind-url`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        sku: skuUse,
+        card_key: detail?.card_key || selectedCardKey,
+        url: rawUrl,
+      }),
+    })
+      .then((r) => r.json())
+      .then((res) => {
+        if (res && res.success) {
+          if (res.detail) setDetail(res.detail);
+          setLastRefreshDiag(res.valuation || null);
+          setBindModalOpen(false);
+          fetchList();
+          if (typeof onInventoryUpdated === 'function') onInventoryUpdated();
+          pushNotification(
+            'Card URL Pinned',
+            `Pinned exact SportsCardsPro URL and updated ${res.updated_skus_count || 0} active SKU(s).`,
+            'Collection',
+            'success',
+            { toastOnly: true }
+          );
+        } else {
+          setBindUrlError(res?.error || 'Could not bind or fetch prices from that URL.');
+        }
+      })
+      .catch(() => setBindUrlError('Network error while binding URL.'))
+      .finally(() => setBindingUrl(false));
+  };
+
+  const handleUnpinMatch = () => {
+    const skuUse = activeCopy?.sku;
+    if (!skuUse || unpinningMatch) return;
+    setUnpinningMatch(true);
+    fetch(`${NODE_API_BASE}/values-comps/bind-url`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        sku: skuUse,
+        card_key: detail?.card_key || selectedCardKey,
+        action: 'unpin',
+      }),
+    })
+      .then((r) => r.json())
+      .then((res) => {
+        if (res && res.success) {
+          if (res.detail) setDetail(res.detail);
+          pushNotification('Match Unpinned', 'Removed pinned URL lock for this card.', 'Collection', 'info', { toastOnly: true });
+        } else {
+          pushNotification('Unpin Failed', res?.error || 'Could not unpin match.', 'Collection', 'warning');
+        }
+      })
+      .catch(() => {})
+      .finally(() => setUnpinningMatch(false));
+  };
+
+  const submitRemoveMatch = () => {
+    const skuUse = activeCopy?.sku;
+    if (!skuUse || removingMatch) return;
+    setRemovingMatch(true);
+    fetch(`${NODE_API_BASE}/values-comps/remove-match`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        sku: skuUse,
+        card_key: detail?.card_key || selectedCardKey,
+        blacklist_url: removeBlacklistChecked,
+      }),
+    })
+      .then((r) => r.json())
+      .then((res) => {
+        if (res && res.success) {
+          if (res.detail) setDetail(res.detail);
+          setLastRefreshDiag(null);
+          setRemoveConfirmOpen(false);
+          fetchList();
+          if (typeof onInventoryUpdated === 'function') onInventoryUpdated();
+          pushNotification(
+            'Match Removed',
+            `Cleared cached match and reset ${res.updated_skus_count || 0} active SKU(s) to Uncomped.`,
+            'Collection',
+            'success',
+            { toastOnly: true }
+          );
+        } else {
+          pushNotification('Remove Failed', res?.error || 'Could not remove match.', 'Collection', 'warning');
+        }
+      })
+      .catch(() => {})
+      .finally(() => setRemovingMatch(false));
+  };
+
+  const handleClearBlocklist = () => {
+    const skuUse = activeCopy?.sku;
+    if (!skuUse || clearingBlocklist) return;
+    setClearingBlocklist(true);
+    fetch(`${NODE_API_BASE}/values-comps/flag-mismatch`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        sku: skuUse,
+        card_key: detail?.card_key || selectedCardKey,
+        action: 'clear_blocklist',
+      }),
+    })
+      .then((r) => r.json())
+      .then((res) => {
+        if (res && res.success) {
+          if (res.detail) setDetail(res.detail);
+          setBlocklistExpanded(false);
+          pushNotification('Blocklist Cleared', 'Cleared rejected URL blocklist for this card.', 'Collection', 'info', { toastOnly: true });
+        } else {
+          pushNotification('Clear Failed', res?.error || 'Could not clear blocklist.', 'Collection', 'warning');
+        }
+      })
+      .catch(() => {})
+      .finally(() => setClearingBlocklist(false));
   };
 
   const startBulkValuationJob = (title, payloadObj) => {
@@ -7367,11 +7555,39 @@ function ValuesCompsWorkspace({ skin, inventory, openInventoryEditorForSkus, pus
                 <div className="flex flex-wrap items-center gap-2">
                   <button
                     type="button"
-                    disabled={refreshingSku}
+                    disabled={refreshingSku || flaggingMismatch || removingMatch}
                     onClick={() => handleRefreshValue(activeCopy.sku)}
                     className={`px-3 py-1.5 rounded-xl text-xs font-bold ${skin.accentBtn} disabled:opacity-50`}
+                    title="Bypass same-day cache and re-search while honoring rejected URLs and pinned matches"
                   >
-                    {refreshingSku ? '⏳ Refreshing...' : '🔄 Refresh Value'}
+                    {refreshingSku ? '⏳ Re-Searching...' : '🔄 Force Re-Search'}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={flaggingMismatch || refreshingSku || removingMatch}
+                    onClick={handleFlagMismatch}
+                    className="px-3 py-1.5 rounded-xl bg-amber-950/80 hover:bg-amber-900 border border-amber-700 text-amber-200 text-xs font-bold disabled:opacity-50"
+                    title="Blacklist the current matched URL for this card and immediately re-search"
+                  >
+                    {flaggingMismatch ? '⏳ Flagging...' : '🚩 Wrong Match / Re-Search'}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={bindingUrl || removingMatch}
+                    onClick={openBindUrlModal}
+                    className="px-3 py-1.5 rounded-xl bg-sky-950/80 hover:bg-sky-900 border border-sky-700 text-sky-200 text-xs font-bold disabled:opacity-50"
+                    title="Bind an exact SportsCardsPro card URL and pin it across refreshes and purges"
+                  >
+                    🔗 Bind Card URL
+                  </button>
+                  <button
+                    type="button"
+                    disabled={removingMatch || refreshingSku}
+                    onClick={() => setRemoveConfirmOpen((v) => !v)}
+                    className="px-3 py-1.5 rounded-xl bg-rose-950/80 hover:bg-rose-900 border border-rose-700 text-rose-200 text-xs font-bold disabled:opacity-50"
+                    title="Remove cached match and reset active sibling copies to Uncomped"
+                  >
+                    🗑️ Remove Match
                   </button>
                   <button
                     type="button"
@@ -7396,6 +7612,98 @@ function ValuesCompsWorkspace({ skin, inventory, openInventoryEditorForSkus, pus
                   </button>
                 </div>
               </div>
+
+              {/* ACTIVE MATCH CONTROL BADGES (PINNED / BLOCKLIST / REMOVE CONFIRM) */}
+              {(detail?.pinned_url || (Array.isArray(detail?.rejected_urls) && detail.rejected_urls.length > 0) || removeConfirmOpen) && (
+                <div className="space-y-2 pt-1 border-t border-slate-800/80">
+                  <div className="flex flex-wrap items-center gap-2 text-xs">
+                    {detail?.pinned_url && (
+                      <div className="inline-flex items-center gap-2 px-2.5 py-1 rounded-full bg-cyan-950/80 border border-cyan-600/70 text-cyan-200">
+                        <span className="font-bold">📌 Pinned Match</span>
+                        <a
+                          href={detail.pinned_url}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="text-[11px] font-mono text-cyan-300 hover:underline truncate max-w-[260px]"
+                          title={detail.pinned_url}
+                        >
+                          {detail.pinned_url.replace(/^https?:\/\/(www\.)?sportscardspro\.com/i, '')}
+                        </a>
+                        <button
+                          type="button"
+                          disabled={unpinningMatch}
+                          onClick={handleUnpinMatch}
+                          className="px-1.5 py-0.5 rounded-full bg-slate-900 hover:bg-rose-950 border border-cyan-700/60 hover:border-rose-700 text-[10px] font-bold text-slate-200 hover:text-rose-200 disabled:opacity-50"
+                        >
+                          {unpinningMatch ? '...' : 'Unpin'}
+                        </button>
+                      </div>
+                    )}
+
+                    {Array.isArray(detail?.rejected_urls) && detail.rejected_urls.length > 0 && (
+                      <div className="inline-flex items-center gap-2 px-2.5 py-1 rounded-full bg-amber-950/60 border border-amber-700/60 text-amber-200">
+                        <button
+                          type="button"
+                          onClick={() => setBlocklistExpanded((v) => !v)}
+                          className="text-[11px] font-bold hover:underline"
+                        >
+                          🚫 {detail.rejected_urls.length} rejected URL{detail.rejected_urls.length === 1 ? '' : 's'} blocked {blocklistExpanded ? '▲' : '▼'}
+                        </button>
+                        <button
+                          type="button"
+                          disabled={clearingBlocklist}
+                          onClick={handleClearBlocklist}
+                          className="text-[10.5px] font-semibold text-amber-300 hover:text-white underline disabled:opacity-50"
+                        >
+                          {clearingBlocklist ? 'Clearing...' : 'Clear Blocklist'}
+                        </button>
+                      </div>
+                    )}
+                  </div>
+
+                  {blocklistExpanded && Array.isArray(detail?.rejected_urls) && detail.rejected_urls.length > 0 && (
+                    <div className="rounded-xl bg-slate-950/80 border border-amber-800/40 p-2.5 space-y-1 text-[11px] font-mono text-amber-200/90">
+                      {detail.rejected_urls.map((u, idx) => (
+                        <div key={`${u}-${idx}`} className="truncate" title={u}>• {u}</div>
+                      ))}
+                    </div>
+                  )}
+
+                  {removeConfirmOpen && (
+                    <div className="rounded-xl bg-rose-950/40 border border-rose-700/60 p-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+                      <div className="flex flex-wrap items-center gap-3">
+                        <span className="font-bold text-rose-200">Remove active match &amp; reset active copies to Uncomped?</span>
+                        <label className="inline-flex items-center gap-1.5 text-slate-200 cursor-pointer select-none">
+                          <input
+                            type="checkbox"
+                            checked={removeBlacklistChecked}
+                            onChange={(e) => setRemoveBlacklistChecked(e.target.checked)}
+                            className="rounded border-slate-600 bg-slate-950"
+                          />
+                          <span>Also block this URL from re-matching</span>
+                        </label>
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => setRemoveConfirmOpen(false)}
+                          className="px-2.5 py-1 rounded-lg bg-slate-900 border border-slate-700 text-slate-300 text-xs font-semibold"
+                        >
+                          Cancel
+                        </button>
+                        <button
+                          type="button"
+                          disabled={removingMatch}
+                          onClick={submitRemoveMatch}
+                          className="px-3 py-1 rounded-lg bg-rose-700 hover:bg-rose-600 text-white text-xs font-bold disabled:opacity-50"
+                        >
+                          {removingMatch ? 'Removing...' : 'Confirm Remove'}
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
 
               <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 pt-1">
                 <div className="lg:col-span-7">
@@ -7806,6 +8114,61 @@ function ValuesCompsWorkspace({ skin, inventory, openInventoryEditorForSkus, pus
                     {savingComp ? 'Saving...' : '🔗 Save Comp Card'}
                   </button>
                 </div>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* BIND EXACT SPORTSCARDSPRO CARD URL MODAL */}
+        {bindModalOpen && activeCopy && (
+          <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4">
+            <div className={`${skin.cardBg} border ${skin.border} rounded-2xl p-5 w-full max-w-lg space-y-3 shadow-2xl`}>
+              <div className="flex items-center justify-between">
+                <h3 className="text-sm font-bold text-white">🔗 Bind Exact SportsCardsPro URL — {activeCopy.sku}</h3>
+                <button type="button" onClick={() => setBindModalOpen(false)} className="text-slate-400 hover:text-white text-sm">✕</button>
+              </div>
+              <div className="space-y-2 text-xs">
+                <p className="text-slate-400">
+                  Paste a direct SportsCardsPro card page URL to fetch its live prices &amp; completed comps, pin this match across automated refreshes/purges, and propagate values to all active copies.
+                </p>
+                {detail?.pinned_url && (
+                  <div className="p-2 rounded-xl bg-cyan-950/40 border border-cyan-700/50 flex items-center justify-between gap-2">
+                    <span className="text-[11px] font-mono text-cyan-200 truncate" title={detail.pinned_url}>
+                      📌 Current Pin: {detail.pinned_url}
+                    </span>
+                    <button
+                      type="button"
+                      disabled={unpinningMatch}
+                      onClick={() => { handleUnpinMatch(); setBindModalOpen(false); }}
+                      className="px-2 py-0.5 rounded-lg bg-rose-950 hover:bg-rose-900 border border-rose-700 text-rose-200 text-[10.5px] font-bold shrink-0"
+                    >
+                      Unpin
+                    </button>
+                  </div>
+                )}
+                <div>
+                  <label className="block text-slate-400 mb-1">SportsCardsPro Card URL</label>
+                  <input
+                    value={bindUrlInput}
+                    onChange={(e) => { setBindUrlInput(e.target.value); if (bindUrlError) setBindUrlError(''); }}
+                    placeholder="https://www.sportscardspro.com/game/baseball-cards-2026-topps-series-2/shohei-ohtani-500"
+                    className="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-1.5 font-mono text-xs"
+                  />
+                </div>
+                {bindUrlError && (
+                  <div className="text-rose-300 text-[11px] font-semibold">{bindUrlError}</div>
+                )}
+              </div>
+              <div className="flex items-center justify-end gap-2 pt-2">
+                <button type="button" onClick={() => setBindModalOpen(false)} className="px-3 py-1.5 rounded-xl bg-slate-900 border border-slate-700 text-xs">Cancel</button>
+                <button
+                  type="button"
+                  disabled={bindingUrl || !String(bindUrlInput || '').trim()}
+                  onClick={submitBindUrl}
+                  className={`px-3.5 py-1.5 rounded-xl text-xs font-bold ${skin.accentBtn} disabled:opacity-50`}
+                >
+                  {bindingUrl ? '⏳ Fetching & Binding...' : '🔗 Bind & Fetch Prices'}
+                </button>
               </div>
             </div>
           </div>

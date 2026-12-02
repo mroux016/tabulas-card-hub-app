@@ -727,7 +727,208 @@ def _build_hydrated_values_comps_detail(lookup_key: str, records: list[dict]) ->
     enriched_links = list(detail.get("source_links") or [])
     detail["source_links"] = enriched_links
     detail["comp_sources"] = enriched_links
+    detail["pinned_url"] = str((prov or {}).get("pinned_url") or detail.get("pinned_url") or "").strip()
+    detail["rejected_urls"] = list((prov or {}).get("rejected_urls") or detail.get("rejected_urls") or [])
     return detail
+
+
+def _resolve_values_comps_target_row(inv_df, sku_v: str, card_key_v: str):
+    """Resolves `(target_idx, card_dict, target_comp_key, target_card_key)` from `inv_df`."""
+    from Core.market_engine import build_comp_key
+    from Core.valuation_store import build_values_card_key, build_values_comps_detail
+
+    target_idx = None
+    if sku_v:
+        matches = inv_df.index[inv_df["SKU"].astype(str).str.strip().str.upper() == sku_v.upper()].tolist()
+        if matches:
+            target_idx = matches[0]
+    if target_idx is None and card_key_v:
+        tmp_detail = build_values_comps_detail(card_key_v, inv_df.to_dict(orient="records"))
+        top_copies = tmp_detail.get("copies") or []
+        if top_copies:
+            sku_pick = str(top_copies[0].get("sku") or "").strip()
+            matches = inv_df.index[inv_df["SKU"].astype(str).str.strip().str.upper() == sku_pick.upper()].tolist()
+            if matches:
+                target_idx = matches[0]
+    if target_idx is None:
+        return None, None, "", ""
+
+    card_dict = inv_df.loc[target_idx].to_dict()
+    target_comp_key = build_comp_key(
+        card_dict.get("Set", ""),
+        card_dict.get("Subset", "Base"),
+        card_dict.get("Card Number", ""),
+        card_dict.get("Player", ""),
+        print_run=card_dict.get("Print Run", ""),
+    )
+    target_card_key = build_values_card_key(card_dict)
+    return target_idx, card_dict, target_comp_key, target_card_key
+
+
+def _apply_valuation_to_active_siblings(
+    inv_df,
+    target_idx,
+    card_dict: dict,
+    val_res: Optional[dict],
+    *,
+    force_clear_if_uncomped: bool = False,
+) -> tuple[bool, int]:
+    """
+    Propagates `val_res` (or resets to `Uncomped` when `force_clear_if_uncomped=True`
+    and no price is present) across all active non-Sold sibling SKUs sharing that card,
+    preserving Sold rows and SKU-specific manual/custom overrides.
+    """
+    from Core.graded_cards import is_card_graded
+    from Core.market_engine import build_comp_key
+    from Core.valuation_store import build_values_card_key, load_valuation_overrides
+
+    target_comp_key = build_comp_key(
+        card_dict.get("Set", ""),
+        card_dict.get("Subset", "Base"),
+        card_dict.get("Card Number", ""),
+        card_dict.get("Player", ""),
+        print_run=card_dict.get("Print Run", ""),
+    )
+    target_card_key = build_values_card_key(card_dict)
+    target_pr = str(card_dict.get("Print Run") or "").strip()
+
+    overrides = load_valuation_overrides()
+    manual_skus = {str(k).strip().upper() for k in (overrides.get("manual_values") or {}).keys()}
+    comp_skus = {str(k).strip().upper() for k in (overrides.get("custom_comps") or {}).keys()}
+    overridden_skus = manual_skus | comp_skus
+
+    vr = val_res or {}
+    has_any_price = any(
+        vr.get(k) is not None
+        for k in ("raw_value", "psa_value", "bgs_value", "psa_9_value", "psa_10_value", "bgs_9_5_value")
+    )
+
+    for col_ensure in (
+        "Raw_Price", "PSA_9_Price", "PSA_10_Price", "BGS_9_5_Price",
+        "Est_Graded_PSA", "Est_Graded_BGS", "Rec_Sale_Price", "Valuation_Source",
+    ):
+        if col_ensure not in inv_df.columns:
+            inv_df[col_ensure] = ""
+
+    changed = False
+    updated_skus_count = 0
+
+    for row_idx, row_series in inv_df.iterrows():
+        row_status = str(row_series.get("Status") or "").strip().lower()
+        if row_status == "sold":
+            continue
+        row_dict = row_series.to_dict()
+        row_comp_key = build_comp_key(
+            row_dict.get("Set", ""),
+            row_dict.get("Subset", "Base"),
+            row_dict.get("Card Number", ""),
+            row_dict.get("Player", ""),
+            print_run=row_dict.get("Print Run", ""),
+        )
+        row_pr = str(row_dict.get("Print Run") or "").strip()
+        is_same_card = (
+            row_idx == target_idx
+            or row_comp_key == target_comp_key
+            or (not target_pr and not row_pr and build_values_card_key(row_dict) == target_card_key)
+        )
+        if not is_same_card:
+            continue
+
+        row_sku_up = str(row_dict.get("SKU") or "").strip().upper()
+        if row_idx != target_idx and row_sku_up in overridden_skus:
+            continue
+
+        row_changed = False
+        if not has_any_price and force_clear_if_uncomped:
+            if row_sku_up in overridden_skus:
+                continue
+            for col_clr in (
+                "Raw_Price", "PSA_9_Price", "PSA_10_Price", "BGS_9_5_Price",
+                "Est_Graded_PSA", "Est_Graded_BGS", "Rec_Sale_Price",
+            ):
+                inv_df.at[row_idx, col_clr] = ""
+            inv_df.at[row_idx, "Valuation_Source"] = "Uncomped"
+            row_changed = True
+        else:
+            if vr.get("raw_value") is not None:
+                raw_str = f"{float(vr['raw_value']):.2f}"
+                inv_df.at[row_idx, "Raw_Price"] = raw_str
+                if not is_card_graded(row_dict) and row_sku_up not in overridden_skus:
+                    inv_df.at[row_idx, "Rec_Sale_Price"] = raw_str
+                row_changed = True
+            if vr.get("psa_9_value") is not None:
+                inv_df.at[row_idx, "PSA_9_Price"] = f"{float(vr['psa_9_value']):.2f}"
+                row_changed = True
+            if vr.get("psa_10_value") is not None:
+                inv_df.at[row_idx, "PSA_10_Price"] = f"{float(vr['psa_10_value']):.2f}"
+                row_changed = True
+            if vr.get("bgs_9_5_value") is not None:
+                inv_df.at[row_idx, "BGS_9_5_Price"] = f"{float(vr['bgs_9_5_value']):.2f}"
+                row_changed = True
+            if vr.get("psa_value") is not None:
+                inv_df.at[row_idx, "Est_Graded_PSA"] = f"{float(vr['psa_value']):.2f}"
+                row_changed = True
+            if vr.get("bgs_value") is not None:
+                inv_df.at[row_idx, "Est_Graded_BGS"] = f"{float(vr['bgs_value']):.2f}"
+                row_changed = True
+            if vr.get("source"):
+                existing_raw = str(row_dict.get("Raw_Price") or "").strip()
+                existing_psa = str(row_dict.get("Est_Graded_PSA") or "").strip()
+                if has_any_price or (not existing_raw and not existing_psa):
+                    inv_df.at[row_idx, "Valuation_Source"] = str(vr["source"])
+                    row_changed = True
+
+        if row_changed:
+            changed = True
+            updated_skus_count += 1
+
+    return changed, updated_skus_count
+
+
+def _remove_market_comp_cache_entry(comp_key: str) -> bool:
+    """Removes a `Comp_Key` row from `Market_Comps.csv` safely."""
+    import pandas as pd
+    import Core.market_engine as _me
+
+    if not comp_key:
+        return False
+    cache_path = _me.MARKET_COMPS_CACHE_FILE
+    if not cache_path.exists():
+        return False
+    try:
+        df = pd.read_csv(cache_path, dtype=str, keep_default_na=False)
+        if df.empty or "Comp_Key" not in df.columns:
+            return False
+        mask = df["Comp_Key"].astype(str).str.strip() != str(comp_key).strip()
+        if int((~mask).sum()) == 0:
+            return False
+        _me.save_market_comps_cache(df[mask])
+        return True
+    except Exception:
+        return False
+
+
+def _upsert_market_comp_cache_entry(comp_row: dict) -> None:
+    """Atomically upserts a single comp row into `Market_Comps.csv`."""
+    import pandas as pd
+    import Core.market_engine as _me
+
+    ck = str((comp_row or {}).get("Comp_Key") or "").strip()
+    if not ck:
+        return
+    clean_row = {col: str(comp_row.get(col, "") or "") for col in _me.MARKET_COMPS_COLUMNS}
+    try:
+        cache_path = _me.MARKET_COMPS_CACHE_FILE
+        if cache_path.exists():
+            df = pd.read_csv(cache_path, dtype=str, keep_default_na=False)
+        else:
+            df = pd.DataFrame(columns=_me.MARKET_COMPS_COLUMNS)
+        if not df.empty and "Comp_Key" in df.columns:
+            df = df[df["Comp_Key"].astype(str).str.strip() != ck]
+        new_df = pd.concat([df, pd.DataFrame([clean_row])], ignore_index=True)
+        _me.save_market_comps_cache(new_df)
+    except Exception:
+        pass
 
 
 def _get_cached_directory_records() -> list[dict]:
@@ -4462,128 +4663,48 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                 return
 
         if route == "/api/values-comps/refresh" and isinstance(payload, dict):
+            from datetime import datetime as _dt
             from Core.database import load_inventory_df, save_inventory_df
-            from Core.graded_cards import is_card_graded
-            from Core.market_engine import build_comp_key
             from Core.sales_engine import refresh_single_card_valuation
-            from Core.valuation_store import (
-                build_values_card_key,
-                build_values_comps_detail,
-                load_valuation_overrides,
-                record_valuation_snapshot,
-            )
+            from Core.valuation_store import record_valuation_snapshot
+
             sku_v = str(payload.get("sku") or payload.get("SKU") or "").strip()
             card_key_v = str(payload.get("card_key") or "").strip()
             inv_df = load_inventory_df()
             if inv_df is None or inv_df.empty:
                 self._send_json({"success": False, "error": "Inventory is empty"}, status=404)
                 return
-            target_idx = None
-            if sku_v:
-                matches = inv_df.index[inv_df["SKU"].astype(str).str.strip().str.upper() == sku_v.upper()].tolist()
-                if matches:
-                    target_idx = matches[0]
-            if target_idx is None and card_key_v:
-                tmp_detail = build_values_comps_detail(card_key_v, inv_df.to_dict(orient="records"))
-                top_copies = tmp_detail.get("copies") or []
-                if top_copies:
-                    sku_v = str(top_copies[0].get("sku") or "").strip()
-                    matches = inv_df.index[inv_df["SKU"].astype(str).str.strip().str.upper() == sku_v.upper()].tolist()
-                    if matches:
-                        target_idx = matches[0]
+            target_idx, card_dict, target_comp_key, target_card_key = _resolve_values_comps_target_row(inv_df, sku_v, card_key_v)
             if target_idx is None:
                 self._send_json({"success": False, "error": "Target SKU/card not found in inventory"}, status=404)
                 return
 
-            card_dict = inv_df.loc[target_idx].to_dict()
-            val_res = refresh_single_card_valuation(card_dict, allow_live_scp=True)
-
-            target_comp_key = build_comp_key(
-                card_dict.get("Set", ""),
-                card_dict.get("Subset", "Base"),
-                card_dict.get("Card Number", ""),
-                card_dict.get("Player", ""),
-                print_run=card_dict.get("Print Run", ""),
+            val_res = refresh_single_card_valuation(card_dict, allow_live_scp=True, force_refresh=True)
+            changed, updated_skus_count = _apply_valuation_to_active_siblings(
+                inv_df, target_idx, card_dict, val_res, force_clear_if_uncomped=False
             )
-            target_card_key = build_values_card_key(card_dict)
-            target_pr = str(card_dict.get("Print Run") or "").strip()
-
-            overrides = load_valuation_overrides()
-            manual_skus = {str(k).strip().upper() for k in (overrides.get("manual_values") or {}).keys()}
-            comp_skus = {str(k).strip().upper() for k in (overrides.get("custom_comps") or {}).keys()}
-            overridden_skus = manual_skus | comp_skus
-
-            has_any_price = any(
-                val_res.get(k) is not None
-                for k in ("raw_value", "psa_value", "bgs_value", "psa_9_value", "psa_10_value", "bgs_9_5_value")
-            )
-
-            changed = False
-            updated_skus_count = 0
-            for col_ensure in ("Raw_Price", "PSA_9_Price", "PSA_10_Price", "BGS_9_5_Price", "Est_Graded_PSA", "Est_Graded_BGS", "Rec_Sale_Price", "Valuation_Source"):
-                if col_ensure not in inv_df.columns:
-                    inv_df[col_ensure] = ""
-
-            for row_idx, row_series in inv_df.iterrows():
-                row_status = str(row_series.get("Status") or "").strip().lower()
-                if row_status == "sold":
-                    continue
-                row_dict = row_series.to_dict()
-                row_comp_key = build_comp_key(
-                    row_dict.get("Set", ""),
-                    row_dict.get("Subset", "Base"),
-                    row_dict.get("Card Number", ""),
-                    row_dict.get("Player", ""),
-                    print_run=row_dict.get("Print Run", ""),
-                )
-                row_pr = str(row_dict.get("Print Run") or "").strip()
-                is_same_card = (
-                    row_idx == target_idx
-                    or row_comp_key == target_comp_key
-                    or (not target_pr and not row_pr and build_values_card_key(row_dict) == target_card_key)
-                )
-                if not is_same_card:
-                    continue
-
-                row_sku_up = str(row_dict.get("SKU") or "").strip().upper()
-                if row_idx != target_idx and row_sku_up in overridden_skus:
-                    continue
-
-                row_changed = False
-                if val_res.get("raw_value") is not None:
-                    raw_str = f"{float(val_res['raw_value']):.2f}"
-                    inv_df.at[row_idx, "Raw_Price"] = raw_str
-                    if not is_card_graded(row_dict) and row_sku_up not in overridden_skus:
-                        inv_df.at[row_idx, "Rec_Sale_Price"] = raw_str
-                    row_changed = True
-                if val_res.get("psa_9_value") is not None:
-                    inv_df.at[row_idx, "PSA_9_Price"] = f"{float(val_res['psa_9_value']):.2f}"
-                    row_changed = True
-                if val_res.get("psa_10_value") is not None:
-                    inv_df.at[row_idx, "PSA_10_Price"] = f"{float(val_res['psa_10_value']):.2f}"
-                    row_changed = True
-                if val_res.get("bgs_9_5_value") is not None:
-                    inv_df.at[row_idx, "BGS_9_5_Price"] = f"{float(val_res['bgs_9_5_value']):.2f}"
-                    row_changed = True
-                if val_res.get("psa_value") is not None:
-                    inv_df.at[row_idx, "Est_Graded_PSA"] = f"{float(val_res['psa_value']):.2f}"
-                    row_changed = True
-                if val_res.get("bgs_value") is not None:
-                    inv_df.at[row_idx, "Est_Graded_BGS"] = f"{float(val_res['bgs_value']):.2f}"
-                    row_changed = True
-                if val_res.get("source"):
-                    existing_raw = str(row_dict.get("Raw_Price") or "").strip()
-                    existing_psa = str(row_dict.get("Est_Graded_PSA") or "").strip()
-                    if has_any_price or (not existing_raw and not existing_psa):
-                        inv_df.at[row_idx, "Valuation_Source"] = str(val_res["source"])
-                        row_changed = True
-
-                if row_changed:
-                    changed = True
-                    updated_skus_count += 1
-
             if changed:
                 save_inventory_df(inv_df)
+
+            if val_res.get("raw_value") is not None and val_res.get("direct_url"):
+                _upsert_market_comp_cache_entry({
+                    "Comp_Key": target_comp_key,
+                    "Set": str(card_dict.get("Set") or ""),
+                    "Subset": str(card_dict.get("Subset") or "Base"),
+                    "Card Number": str(card_dict.get("Card Number") or "").lstrip("#"),
+                    "Player": str(card_dict.get("Player") or ""),
+                    "Print Run": str(card_dict.get("Print Run") or ""),
+                    "Ungraded": f"{float(val_res['raw_value']):.2f}",
+                    "Grade_9": f"{float(val_res['psa_9_value']):.2f}" if val_res.get("psa_9_value") is not None else "",
+                    "BGS_9_5": f"{float(val_res['bgs_9_5_value']):.2f}" if val_res.get("bgs_9_5_value") is not None else "",
+                    "PSA_10": f"{float(val_res['psa_10_value']):.2f}" if val_res.get("psa_10_value") is not None else "",
+                    "Valuation_Source": str(val_res.get("source") or "Verified SCP Exact"),
+                    "Comp_Count": str(len(val_res.get("comps_used") or [])),
+                    "Comp_Confidence": "High" if len(val_res.get("comps_used") or []) >= 3 else "Medium",
+                    "Card_URL": str(val_res.get("direct_url") or ""),
+                    "Source_URL": str(val_res.get("direct_url") or ""),
+                    "Last_Updated": _dt.now().strftime("%Y-%m-%d %H:%M"),
+                })
 
             record_valuation_snapshot(
                 str(card_dict.get("SKU") or sku_v),
@@ -4611,6 +4732,336 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                 "updated_skus_count": updated_skus_count,
                 "comps_used": detail.get("comps_used") or val_res.get("comps_used") or [],
                 "source_links": detail.get("source_links") or [],
+            })
+            return
+
+        if route == "/api/values-comps/flag-mismatch" and isinstance(payload, dict):
+            from datetime import datetime as _dt
+            from Core.comp_provenance import (
+                add_rejected_comp_url,
+                canonical_comp_url_key,
+                clear_card_active_provenance,
+                clear_pinned_comp_url,
+                clear_rejected_comp_urls,
+                get_card_provenance,
+                get_rejected_comp_urls,
+            )
+            from Core.database import load_inventory_df, save_inventory_df
+            from Core.sales_engine import refresh_single_card_valuation
+            from Core.valuation_store import record_valuation_snapshot
+
+            sku_v = str(payload.get("sku") or payload.get("SKU") or "").strip()
+            card_key_v = str(payload.get("card_key") or "").strip()
+            action_f = str(payload.get("action") or "flag").strip().lower()
+            inv_df = load_inventory_df()
+            if inv_df is None or inv_df.empty:
+                self._send_json({"success": False, "error": "Inventory is empty"}, status=404)
+                return
+            target_idx, card_dict, target_comp_key, target_card_key = _resolve_values_comps_target_row(inv_df, sku_v, card_key_v)
+            if target_idx is None:
+                self._send_json({"success": False, "error": "Target SKU/card not found in inventory"}, status=404)
+                return
+
+            if action_f == "clear_blocklist":
+                cleared = clear_rejected_comp_urls(target_comp_key)
+                records_after = inv_df.to_dict(orient="records")
+                detail = _build_hydrated_values_comps_detail(card_key_v or str(card_dict.get("SKU") or sku_v), records_after)
+                self._send_json({
+                    "success": True,
+                    "cleared": cleared,
+                    "detail": detail,
+                    "updated_skus_count": 0,
+                })
+                return
+
+            prov_curr = get_card_provenance(target_comp_key, card_key=target_card_key) or {}
+            bad_url = str(payload.get("url") or prov_curr.get("direct_url") or prov_curr.get("pinned_url") or "").strip()
+            if not bad_url:
+                comps_idx = _load_market_comps_index_safe()
+                c_row = comps_idx.get(target_comp_key) or {}
+                bad_url = str(c_row.get("Card_URL") or c_row.get("Source_URL") or "").strip()
+
+            if bad_url:
+                add_rejected_comp_url(target_comp_key, bad_url, card_key=target_card_key)
+                if prov_curr.get("pinned_url") and canonical_comp_url_key(prov_curr.get("pinned_url")) == canonical_comp_url_key(bad_url):
+                    clear_pinned_comp_url(target_comp_key)
+
+            _remove_market_comp_cache_entry(target_comp_key)
+            clear_card_active_provenance(target_comp_key, clear_pin=True, card_key=target_card_key)
+            rejected_list = get_rejected_comp_urls(target_comp_key, card_key=target_card_key)
+
+            do_research = bool(payload.get("research", True))
+            val_res = None
+            if do_research:
+                val_res = refresh_single_card_valuation(
+                    card_dict,
+                    allow_live_scp=True,
+                    force_refresh=True,
+                    rejected_urls=set(rejected_list),
+                )
+                changed, updated_skus_count = _apply_valuation_to_active_siblings(
+                    inv_df, target_idx, card_dict, val_res, force_clear_if_uncomped=True
+                )
+                if val_res.get("raw_value") is not None and val_res.get("direct_url"):
+                    _upsert_market_comp_cache_entry({
+                        "Comp_Key": target_comp_key,
+                        "Set": str(card_dict.get("Set") or ""),
+                        "Subset": str(card_dict.get("Subset") or "Base"),
+                        "Card Number": str(card_dict.get("Card Number") or "").lstrip("#"),
+                        "Player": str(card_dict.get("Player") or ""),
+                        "Print Run": str(card_dict.get("Print Run") or ""),
+                        "Ungraded": f"{float(val_res['raw_value']):.2f}",
+                        "Grade_9": f"{float(val_res['psa_9_value']):.2f}" if val_res.get("psa_9_value") is not None else "",
+                        "BGS_9_5": f"{float(val_res['bgs_9_5_value']):.2f}" if val_res.get("bgs_9_5_value") is not None else "",
+                        "PSA_10": f"{float(val_res['psa_10_value']):.2f}" if val_res.get("psa_10_value") is not None else "",
+                        "Valuation_Source": str(val_res.get("source") or "Verified SCP Exact"),
+                        "Comp_Count": str(len(val_res.get("comps_used") or [])),
+                        "Comp_Confidence": "High" if len(val_res.get("comps_used") or []) >= 3 else "Medium",
+                        "Card_URL": str(val_res.get("direct_url") or ""),
+                        "Source_URL": str(val_res.get("direct_url") or ""),
+                        "Last_Updated": _dt.now().strftime("%Y-%m-%d %H:%M"),
+                    })
+            else:
+                changed, updated_skus_count = _apply_valuation_to_active_siblings(
+                    inv_df, target_idx, card_dict, None, force_clear_if_uncomped=True
+                )
+
+            if changed:
+                save_inventory_df(inv_df)
+
+            record_valuation_snapshot(
+                str(card_dict.get("SKU") or sku_v),
+                {
+                    "timestamp": (val_res or {}).get("refreshed_at") or _dt.now().isoformat(timespec="seconds"),
+                    "raw_value": (val_res or {}).get("raw_value"),
+                    "psa_value": (val_res or {}).get("psa_value"),
+                    "bgs_value": (val_res or {}).get("bgs_value"),
+                    "active_value": (val_res or {}).get("active_value"),
+                    "value_kind": (val_res or {}).get("value_kind") or "comp",
+                    "source": (val_res or {}).get("source") or "Uncomped",
+                    "grade_label": str(card_dict.get("Graded_Grade") or card_dict.get("Est_Grade") or ""),
+                    "card_key": target_card_key,
+                    "note": f"Flagged bad match ({bad_url}) and re-searched ({updated_skus_count} SKU(s) updated)",
+                },
+                force=True,
+            )
+
+            records_after = inv_df.to_dict(orient="records")
+            detail = _build_hydrated_values_comps_detail(card_key_v or str(card_dict.get("SKU") or sku_v), records_after)
+            self._send_json({
+                "success": True,
+                "flagged_url": bad_url,
+                "rejected_urls": rejected_list,
+                "valuation": val_res,
+                "detail": detail,
+                "updated_skus_count": updated_skus_count,
+            })
+            return
+
+        if route == "/api/values-comps/bind-url" and isinstance(payload, dict):
+            from datetime import datetime as _dt
+            from Core.comp_provenance import (
+                clear_pinned_comp_url,
+                set_pinned_comp_url,
+                upsert_card_provenance,
+            )
+            from Core.database import load_inventory_df, save_inventory_df
+            from Core.graded_cards import is_card_graded
+            from Core.market_engine import (
+                fetch_valuation_from_pinned_url,
+                validate_sportscardspro_card_url,
+            )
+            from Core.valuation_store import record_valuation_snapshot
+
+            sku_v = str(payload.get("sku") or payload.get("SKU") or "").strip()
+            card_key_v = str(payload.get("card_key") or "").strip()
+            action_b = str(payload.get("action") or "bind").strip().lower()
+            inv_df = load_inventory_df()
+            if inv_df is None or inv_df.empty:
+                self._send_json({"success": False, "error": "Inventory is empty"}, status=404)
+                return
+            target_idx, card_dict, target_comp_key, target_card_key = _resolve_values_comps_target_row(inv_df, sku_v, card_key_v)
+            if target_idx is None:
+                self._send_json({"success": False, "error": "Target SKU/card not found in inventory"}, status=404)
+                return
+
+            if action_b == "unpin":
+                unpinned = clear_pinned_comp_url(target_comp_key)
+                records_after = inv_df.to_dict(orient="records")
+                detail = _build_hydrated_values_comps_detail(card_key_v or str(card_dict.get("SKU") or sku_v), records_after)
+                self._send_json({
+                    "success": True,
+                    "unpinned": unpinned,
+                    "detail": detail,
+                    "updated_skus_count": 0,
+                })
+                return
+
+            raw_url = str(payload.get("url") or "").strip()
+            try:
+                clean_url = validate_sportscardspro_card_url(raw_url)
+            except ValueError as ve:
+                self._send_json({"success": False, "error": str(ve)}, status=400)
+                return
+
+            try:
+                pinned_res = fetch_valuation_from_pinned_url(card_dict, clean_url)
+            except ValueError as ve:
+                self._send_json({"success": False, "error": str(ve)}, status=400)
+                return
+            except Exception as exc:
+                self._send_json({"success": False, "error": f"Failed to fetch pinned URL: {exc}"}, status=502)
+                return
+
+            set_pinned_comp_url(target_comp_key, clean_url, card_key=target_card_key)
+            upsert_card_provenance(
+                target_comp_key,
+                pinned_res.get("source_quotes") or {},
+                pinned_res.get("comps_used") or [],
+                card_key=target_card_key,
+                matched_title=str(pinned_res.get("matched_title") or ""),
+                direct_url=clean_url,
+                match_kind="PINNED_EXACT",
+                pinned_url=clean_url,
+            )
+            _upsert_market_comp_cache_entry(pinned_res)
+
+            def _opt_pos(v):
+                try:
+                    f = float(str(v or "").strip().replace("$", "").replace(",", ""))
+                    return round(f, 2) if f > 0 else None
+                except Exception:
+                    return None
+
+            raw_val = _opt_pos(pinned_res.get("Ungraded"))
+            psa_9_val = _opt_pos(pinned_res.get("Grade_9"))
+            psa_10_val = _opt_pos(pinned_res.get("PSA_10"))
+            bgs_9_5_val = _opt_pos(pinned_res.get("BGS_9_5"))
+            psa_val = psa_10_val if psa_10_val is not None else psa_9_val
+            bgs_val = bgs_9_5_val
+            graded = is_card_graded(card_dict)
+            active_val = (psa_val or bgs_val or raw_val) if graded else raw_val
+            ref_iso = _dt.now().isoformat(timespec="seconds")
+
+            val_res = {
+                "raw_value": raw_val,
+                "psa_value": psa_val,
+                "bgs_value": bgs_val,
+                "psa_9_value": psa_9_val,
+                "psa_10_value": psa_10_val,
+                "bgs_9_5_value": bgs_9_5_val,
+                "active_value": active_val,
+                "value_kind": "graded" if graded else "raw",
+                "source": "Pinned SCP Match",
+                "direct_url": clean_url,
+                "pinned_url": clean_url,
+                "matched_title": str(pinned_res.get("matched_title") or ""),
+                "match_kind": "PINNED_EXACT",
+                "comps_used": list(pinned_res.get("comps_used") or []),
+                "source_quotes": dict(pinned_res.get("source_quotes") or {}),
+                "refreshed_at": ref_iso,
+            }
+
+            changed, updated_skus_count = _apply_valuation_to_active_siblings(
+                inv_df, target_idx, card_dict, val_res, force_clear_if_uncomped=False
+            )
+            if changed:
+                save_inventory_df(inv_df)
+
+            record_valuation_snapshot(
+                str(card_dict.get("SKU") or sku_v),
+                {
+                    "timestamp": ref_iso,
+                    "raw_value": raw_val,
+                    "psa_value": psa_val,
+                    "bgs_value": bgs_val,
+                    "active_value": active_val,
+                    "value_kind": val_res["value_kind"],
+                    "source": "Pinned SCP Match",
+                    "grade_label": str(card_dict.get("Graded_Grade") or card_dict.get("Est_Grade") or ""),
+                    "card_key": target_card_key,
+                    "note": f"Pinned exact SportsCardsPro URL ({clean_url}) across {updated_skus_count} SKU(s)",
+                },
+                force=True,
+            )
+
+            records_after = inv_df.to_dict(orient="records")
+            detail = _build_hydrated_values_comps_detail(card_key_v or str(card_dict.get("SKU") or sku_v), records_after)
+            self._send_json({
+                "success": True,
+                "pinned_url": clean_url,
+                "valuation": val_res,
+                "detail": detail,
+                "updated_skus_count": updated_skus_count,
+                "comps_used": detail.get("comps_used") or val_res["comps_used"],
+                "source_links": detail.get("source_links") or [],
+            })
+            return
+
+        if route == "/api/values-comps/remove-match" and isinstance(payload, dict):
+            from datetime import datetime as _dt
+            from Core.comp_provenance import clear_card_active_provenance, get_card_provenance
+            from Core.database import load_inventory_df, save_inventory_df
+            from Core.valuation_store import record_valuation_snapshot
+
+            sku_v = str(payload.get("sku") or payload.get("SKU") or "").strip()
+            card_key_v = str(payload.get("card_key") or "").strip()
+            blacklist_url = bool(payload.get("blacklist_url", False))
+            inv_df = load_inventory_df()
+            if inv_df is None or inv_df.empty:
+                self._send_json({"success": False, "error": "Inventory is empty"}, status=404)
+                return
+            target_idx, card_dict, target_comp_key, target_card_key = _resolve_values_comps_target_row(inv_df, sku_v, card_key_v)
+            if target_idx is None:
+                self._send_json({"success": False, "error": "Target SKU/card not found in inventory"}, status=404)
+                return
+
+            prov_curr = get_card_provenance(target_comp_key, card_key=target_card_key) or {}
+            curr_url = str(payload.get("url") or prov_curr.get("direct_url") or prov_curr.get("pinned_url") or "").strip()
+            if not curr_url:
+                comps_idx = _load_market_comps_index_safe()
+                c_row = comps_idx.get(target_comp_key) or {}
+                curr_url = str(c_row.get("Card_URL") or c_row.get("Source_URL") or "").strip()
+
+            _remove_market_comp_cache_entry(target_comp_key)
+            clear_card_active_provenance(
+                target_comp_key,
+                clear_pin=True,
+                add_rejected_url=curr_url if blacklist_url else "",
+                card_key=target_card_key,
+            )
+
+            changed, updated_skus_count = _apply_valuation_to_active_siblings(
+                inv_df, target_idx, card_dict, None, force_clear_if_uncomped=True
+            )
+            if changed:
+                save_inventory_df(inv_df)
+
+            record_valuation_snapshot(
+                str(card_dict.get("SKU") or sku_v),
+                {
+                    "timestamp": _dt.now().isoformat(timespec="seconds"),
+                    "raw_value": None,
+                    "psa_value": None,
+                    "bgs_value": None,
+                    "active_value": None,
+                    "value_kind": "comp",
+                    "source": "Uncomped",
+                    "grade_label": str(card_dict.get("Graded_Grade") or card_dict.get("Est_Grade") or ""),
+                    "card_key": target_card_key,
+                    "note": f"Removed match ({updated_skus_count} SKU(s) reset to Uncomped)",
+                },
+                force=True,
+            )
+
+            records_after = inv_df.to_dict(orient="records")
+            detail = _build_hydrated_values_comps_detail(card_key_v or str(card_dict.get("SKU") or sku_v), records_after)
+            self._send_json({
+                "success": True,
+                "removed": True,
+                "blacklisted_url": curr_url if blacklist_url else "",
+                "detail": detail,
+                "updated_skus_count": updated_skus_count,
             })
             return
 

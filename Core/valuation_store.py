@@ -892,6 +892,8 @@ def build_values_comps_detail(
             "direct_url": "",
             "matched_title": "",
             "match_kind": "",
+            "pinned_url": "",
+            "rejected_urls": [],
             "source_links": [],
             "navigation": {
                 "sets": sets,
@@ -951,6 +953,10 @@ def build_values_comps_detail(
     direct_url = _clean_str(prov.get("direct_url")) or _clean_str(fallback_card_url) or ""
     matched_title = _clean_str(prov.get("matched_title")) or ""
     match_kind = _clean_str(prov.get("match_kind")) or ""
+    pinned_url = _clean_str(prov.get("pinned_url")) or ""
+    rejected_urls = [
+        _clean_str(u) for u in (prov.get("rejected_urls") or []) if _clean_str(u)
+    ]
 
     highest_copy = copies[0] if copies else {}
     rep_card = {
@@ -985,6 +991,8 @@ def build_values_comps_detail(
         "direct_url": direct_url,
         "matched_title": matched_title,
         "match_kind": match_kind,
+        "pinned_url": pinned_url,
+        "rejected_urls": rejected_urls,
         "source_links": source_links,
         "navigation": {
             "sets": sets,

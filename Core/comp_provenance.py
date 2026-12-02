@@ -26,6 +26,54 @@ def _clean_str(val: Any) -> str:
     return s
 
 
+def normalize_comp_url(url: Any) -> str:
+    """Normalizes a comp URL by stripping whitespace, query params, fragments, and trailing slash."""
+    s = _clean_str(url)
+    if not s:
+        return ""
+    s = s.split("#", 1)[0].split("?", 1)[0].strip().rstrip("/")
+    return s
+
+
+def canonical_comp_url_key(url: Any) -> str:
+    """
+    Returns a canonical lowercased comparison key for a SportsCardsPro URL or
+    `<set_slug>/<card_slug>` path so full URLs, http/https, www/non-www,
+    trailing slashes, query strings, and bare slug paths all match identically.
+    """
+    s = normalize_comp_url(url).lower()
+    if not s:
+        return ""
+    if "/game/" in s:
+        tail = s.split("/game/", 1)[-1].strip("/")
+        parts = [p for p in tail.split("/") if p]
+        if len(parts) >= 2:
+            return f"{parts[0]}/{parts[1]}"
+        return tail
+    if s.startswith("https://"):
+        s = s[len("https://"):]
+    elif s.startswith("http://"):
+        s = s[len("http://"):]
+    if s.startswith("www."):
+        s = s[4:]
+    return s.strip("/")
+
+
+def _normalize_rejected_urls(raw_urls: Any) -> list[str]:
+    if not isinstance(raw_urls, (list, tuple, set)):
+        return []
+    out: list[str] = []
+    seen_keys: set[str] = set()
+    for item in raw_urls:
+        clean_u = normalize_comp_url(item)
+        canon_k = canonical_comp_url_key(clean_u)
+        if not clean_u or not canon_k or canon_k in seen_keys:
+            continue
+        seen_keys.add(canon_k)
+        out.append(clean_u)
+    return out
+
+
 def _to_float_or_none(val: Any) -> Optional[float]:
     if val is None or isinstance(val, bool):
         return None
@@ -150,6 +198,8 @@ def _normalize_store(raw: dict[str, Any]) -> dict[str, Any]:
         ]
         quotes_clean = _normalize_source_quotes(entry.get("source_quotes"))
         card_key = _clean_str(entry.get("card_key"))
+        rejected_clean = _normalize_rejected_urls(entry.get("rejected_urls"))
+        pinned_clean = normalize_comp_url(entry.get("pinned_url"))
         by_comp_key[norm_ck] = {
             "comp_key": norm_ck,
             "card_key": card_key,
@@ -159,6 +209,8 @@ def _normalize_store(raw: dict[str, Any]) -> dict[str, Any]:
             "match_kind": _clean_str(entry.get("match_kind")),
             "comps_used": comps_clean,
             "source_quotes": quotes_clean,
+            "rejected_urls": rejected_clean,
+            "pinned_url": pinned_clean,
         }
         if card_key:
             card_key_index[card_key] = norm_ck
@@ -204,12 +256,14 @@ def upsert_card_provenance(
     matched_title: str = "",
     direct_url: str = "",
     match_kind: str = "",
+    rejected_urls: Optional[list[str]] = None,
+    pinned_url: Optional[str] = None,
     path: Optional[Path | str] = None,
 ) -> dict[str, Any]:
     """
     Atomically upserts provenance (individual sold comps + per-source quotes) for `comp_key`.
     Merges `source_quotes` with any previously stored quotes for other sources while
-    replacing quotes for the updated source_id(s).
+    replacing quotes for the updated source_id(s), and preserves `rejected_urls` & `pinned_url`.
     """
     norm_ck = _clean_str(comp_key)
     if not norm_ck:
@@ -235,6 +289,16 @@ def upsert_card_provenance(
         resolved_title = _clean_str(matched_title) or _clean_str(existing.get("matched_title"))
         resolved_url = _clean_str(direct_url) or _clean_str(existing.get("direct_url"))
         resolved_kind = _clean_str(match_kind) or _clean_str(existing.get("match_kind"))
+        resolved_rejected = (
+            _normalize_rejected_urls(rejected_urls)
+            if rejected_urls is not None
+            else _normalize_rejected_urls(existing.get("rejected_urls"))
+        )
+        resolved_pinned = (
+            normalize_comp_url(pinned_url)
+            if pinned_url is not None
+            else normalize_comp_url(existing.get("pinned_url"))
+        )
 
         entry: dict[str, Any] = {
             "comp_key": norm_ck,
@@ -245,6 +309,8 @@ def upsert_card_provenance(
             "match_kind": resolved_kind,
             "comps_used": new_comps,
             "source_quotes": merged_quotes,
+            "rejected_urls": resolved_rejected,
+            "pinned_url": resolved_pinned,
         }
 
         store["by_comp_key"][norm_ck] = entry
@@ -256,6 +322,7 @@ def upsert_card_provenance(
         **entry,
         "comps_used": [dict(c) for c in entry["comps_used"]],
         "source_quotes": {k: dict(v) for k, v in entry["source_quotes"].items()},
+        "rejected_urls": list(entry["rejected_urls"]),
     }
 
 
@@ -295,7 +362,221 @@ def get_card_provenance(
         **entry,
         "comps_used": [dict(c) for c in entry.get("comps_used") or []],
         "source_quotes": {k: dict(v) for k, v in (entry.get("source_quotes") or {}).items()},
+        "rejected_urls": list(entry.get("rejected_urls") or []),
+        "pinned_url": normalize_comp_url(entry.get("pinned_url")),
     }
+
+
+def _ensure_entry(store: dict[str, Any], norm_ck: str, card_key: str = "") -> dict[str, Any]:
+    existing = store["by_comp_key"].get(norm_ck)
+    if existing is None:
+        existing = {
+            "comp_key": norm_ck,
+            "card_key": _clean_str(card_key),
+            "updated_at": _now_iso(),
+            "matched_title": "",
+            "direct_url": "",
+            "match_kind": "",
+            "comps_used": [],
+            "source_quotes": {},
+            "rejected_urls": [],
+            "pinned_url": "",
+        }
+        store["by_comp_key"][norm_ck] = existing
+    elif card_key and not _clean_str(existing.get("card_key")):
+        existing["card_key"] = _clean_str(card_key)
+    if existing.get("card_key"):
+        store["card_key_index"][existing["card_key"]] = norm_ck
+    return existing
+
+
+def add_rejected_comp_url(
+    comp_key: str,
+    url: str,
+    *,
+    card_key: str = "",
+    path: Optional[Path | str] = None,
+) -> list[str]:
+    """Atomically appends `url` (deduplicated by canonical slug/path key) to `rejected_urls`."""
+    norm_ck = _clean_str(comp_key)
+    if not norm_ck:
+        raise ValueError("comp_key must be a non-empty string")
+    clean_u = normalize_comp_url(url)
+    if not clean_u:
+        return get_rejected_comp_urls(norm_ck, card_key=card_key, path=path)
+
+    target = resolve_comp_provenance_path(path)
+    lock_path = target.with_suffix(target.suffix + ".lock")
+    with _cfg.interprocess_file_lock(lock_path):
+        store = _normalize_store(_read_json_dict(target))
+        entry = _ensure_entry(store, norm_ck, card_key=card_key)
+        merged = _normalize_rejected_urls(list(entry.get("rejected_urls") or []) + [clean_u])
+        entry["rejected_urls"] = merged
+        entry["updated_at"] = _now_iso()
+        _write_json_dict(target, store)
+    return list(merged)
+
+
+def get_rejected_comp_urls(
+    comp_key: str = "",
+    *,
+    card_key: str = "",
+    data: Optional[dict[str, Any]] = None,
+    path: Optional[Path | str] = None,
+) -> list[str]:
+    """Returns the persisted `rejected_urls` list for `comp_key` (with `card_key` fallback)."""
+    entry = get_card_provenance(comp_key, card_key=card_key, data=data, path=path)
+    if not entry:
+        return []
+    return list(entry.get("rejected_urls") or [])
+
+
+def clear_rejected_comp_urls(
+    comp_key: str,
+    *,
+    path: Optional[Path | str] = None,
+) -> bool:
+    """Clears all `rejected_urls` for `comp_key`."""
+    norm_ck = _clean_str(comp_key)
+    if not norm_ck:
+        return False
+    target = resolve_comp_provenance_path(path)
+    if not target.exists():
+        return False
+    lock_path = target.with_suffix(target.suffix + ".lock")
+    with _cfg.interprocess_file_lock(lock_path):
+        store = _normalize_store(_read_json_dict(target))
+        entry = store["by_comp_key"].get(norm_ck)
+        if not entry or not entry.get("rejected_urls"):
+            return False
+        entry["rejected_urls"] = []
+        entry["updated_at"] = _now_iso()
+        _write_json_dict(target, store)
+    return True
+
+
+def set_pinned_comp_url(
+    comp_key: str,
+    url: str,
+    *,
+    card_key: str = "",
+    path: Optional[Path | str] = None,
+) -> str:
+    """Atomically persists `pinned_url` for `comp_key` and removes it from `rejected_urls` if present."""
+    norm_ck = _clean_str(comp_key)
+    if not norm_ck:
+        raise ValueError("comp_key must be a non-empty string")
+    clean_u = normalize_comp_url(url)
+    if not clean_u:
+        raise ValueError("url must be a non-empty string")
+    pin_key = canonical_comp_url_key(clean_u)
+
+    target = resolve_comp_provenance_path(path)
+    lock_path = target.with_suffix(target.suffix + ".lock")
+    with _cfg.interprocess_file_lock(lock_path):
+        store = _normalize_store(_read_json_dict(target))
+        entry = _ensure_entry(store, norm_ck, card_key=card_key)
+        entry["pinned_url"] = clean_u
+        entry["rejected_urls"] = [
+            u for u in (entry.get("rejected_urls") or [])
+            if canonical_comp_url_key(u) != pin_key
+        ]
+        entry["updated_at"] = _now_iso()
+        _write_json_dict(target, store)
+    return clean_u
+
+
+def get_pinned_comp_url(
+    comp_key: str = "",
+    *,
+    card_key: str = "",
+    data: Optional[dict[str, Any]] = None,
+    path: Optional[Path | str] = None,
+) -> str:
+    """Returns the persisted `pinned_url` for `comp_key` (or empty string if unpinned)."""
+    entry = get_card_provenance(comp_key, card_key=card_key, data=data, path=path)
+    if not entry:
+        return ""
+    return normalize_comp_url(entry.get("pinned_url"))
+
+
+def clear_pinned_comp_url(
+    comp_key: str,
+    *,
+    path: Optional[Path | str] = None,
+) -> bool:
+    """Clears `pinned_url` for `comp_key`."""
+    norm_ck = _clean_str(comp_key)
+    if not norm_ck:
+        return False
+    target = resolve_comp_provenance_path(path)
+    if not target.exists():
+        return False
+    lock_path = target.with_suffix(target.suffix + ".lock")
+    with _cfg.interprocess_file_lock(lock_path):
+        store = _normalize_store(_read_json_dict(target))
+        entry = store["by_comp_key"].get(norm_ck)
+        if not entry or not entry.get("pinned_url"):
+            return False
+        entry["pinned_url"] = ""
+        entry["updated_at"] = _now_iso()
+        _write_json_dict(target, store)
+    return True
+
+
+def clear_card_active_provenance(
+    comp_key: str,
+    *,
+    clear_pin: bool = True,
+    add_rejected_url: str = "",
+    card_key: str = "",
+    path: Optional[Path | str] = None,
+) -> dict[str, Any]:
+    """
+    Clears active quote/comps/match fields (`matched_title`, `direct_url`, `match_kind`,
+    `comps_used`, `source_quotes`) for `comp_key`. Optionally clears `pinned_url` and/or
+    appends `add_rejected_url` to `rejected_urls`. Preserves the entry if `pinned_url` or
+    `rejected_urls` remain non-empty; otherwise removes the entry cleanly.
+    """
+    norm_ck = _clean_str(comp_key)
+    if not norm_ck:
+        return {"cleared": False, "rejected_urls": [], "pinned_url": ""}
+    rej_u = normalize_comp_url(add_rejected_url)
+    target = resolve_comp_provenance_path(path)
+    lock_path = target.with_suffix(target.suffix + ".lock")
+    with _cfg.interprocess_file_lock(lock_path):
+        store = _normalize_store(_read_json_dict(target))
+        entry = store["by_comp_key"].get(norm_ck)
+        if entry is None and not rej_u:
+            return {"cleared": False, "rejected_urls": [], "pinned_url": ""}
+        if entry is None:
+            entry = _ensure_entry(store, norm_ck, card_key=card_key)
+        elif card_key and not _clean_str(entry.get("card_key")):
+            entry["card_key"] = _clean_str(card_key)
+            store["card_key_index"][entry["card_key"]] = norm_ck
+
+        entry["matched_title"] = ""
+        entry["direct_url"] = ""
+        entry["match_kind"] = ""
+        entry["comps_used"] = []
+        entry["source_quotes"] = {}
+        if clear_pin:
+            entry["pinned_url"] = ""
+        if rej_u:
+            entry["rejected_urls"] = _normalize_rejected_urls(list(entry.get("rejected_urls") or []) + [rej_u])
+        entry["updated_at"] = _now_iso()
+
+        rem_rejected = list(entry.get("rejected_urls") or [])
+        rem_pin = normalize_comp_url(entry.get("pinned_url"))
+        if not rem_rejected and not rem_pin:
+            store["by_comp_key"].pop(norm_ck, None)
+            store["card_key_index"] = {
+                ck_card: mapped_ck
+                for ck_card, mapped_ck in store["card_key_index"].items()
+                if mapped_ck in store["by_comp_key"]
+            }
+        _write_json_dict(target, store)
+    return {"cleared": True, "rejected_urls": rem_rejected, "pinned_url": rem_pin}
 
 
 def prune_comp_provenance(
@@ -304,8 +585,10 @@ def prune_comp_provenance(
     path: Optional[Path | str] = None,
 ) -> int:
     """
-    Removes provenance entries whose `comp_key` is not in `valid_comp_keys`.
-    Returns the number of removed entries.
+    Removes provenance entries whose `comp_key` is not in `valid_comp_keys`, while
+    preserving any entry that has `pinned_url` or `rejected_urls` set so user pins
+    and match-rejection blocklists are never wiped by a purge.
+    Returns the number of fully removed entries.
     """
     valid_set = {_clean_str(k) for k in (valid_comp_keys or []) if _clean_str(k)}
     target = resolve_comp_provenance_path(path)
@@ -317,12 +600,35 @@ def prune_comp_provenance(
         store = _normalize_store(_read_json_dict(target))
         old_keys = list(store["by_comp_key"].keys())
         removed = 0
+        dirty = False
         for ck in old_keys:
             if ck not in valid_set:
+                entry = store["by_comp_key"].get(ck) or {}
+                has_pin = bool(normalize_comp_url(entry.get("pinned_url")))
+                has_rejected = bool(entry.get("rejected_urls"))
+                if has_pin:
+                    continue
+                if has_rejected:
+                    if (
+                        entry.get("matched_title")
+                        or entry.get("direct_url")
+                        or entry.get("match_kind")
+                        or entry.get("comps_used")
+                        or entry.get("source_quotes")
+                    ):
+                        entry["matched_title"] = ""
+                        entry["direct_url"] = ""
+                        entry["match_kind"] = ""
+                        entry["comps_used"] = []
+                        entry["source_quotes"] = {}
+                        entry["updated_at"] = _now_iso()
+                        dirty = True
+                    continue
                 store["by_comp_key"].pop(ck, None)
                 removed += 1
+                dirty = True
 
-        if removed > 0:
+        if dirty:
             store["card_key_index"] = {
                 ck_card: mapped_ck
                 for ck_card, mapped_ck in store["card_key_index"].items()

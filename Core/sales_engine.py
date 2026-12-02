@@ -2213,6 +2213,9 @@ def refresh_single_card_valuation(
     fetcher: Optional[Callable] = None,
     now: Optional[datetime] = None,
     allow_live_scp: bool = False,
+    force_refresh: bool = False,
+    rejected_urls: Optional[set[str]] = None,
+    pinned_url: str = "",
 ) -> dict:
     """
     Refreshes valuation for a single card across enabled comp sources using an injectable
@@ -2289,14 +2292,19 @@ def refresh_single_card_valuation(
             str(s.get("id") or "").strip().lower() == "sportscardspro" for s in enabled_sources
         )
         if scp_enabled:
-            scp_res = fetch_card_market_comps(
-                set_name=set_val,
-                subset_name=subset_val,
-                card_number=card_num_val,
-                player_name=player_val,
-                print_run=print_run_val,
-                fallback_raw_price=0.0,
-            ) or {}
+            scp_kwargs: dict[str, Any] = {
+                "set_name": set_val,
+                "subset_name": subset_val,
+                "card_number": card_num_val,
+                "player_name": player_val,
+                "print_run": print_run_val,
+                "fallback_raw_price": 0.0,
+            }
+            if rejected_urls is not None:
+                scp_kwargs["rejected_urls"] = set(rejected_urls)
+            if pinned_url:
+                scp_kwargs["pinned_url"] = str(pinned_url).strip()
+            scp_res = fetch_card_market_comps(**scp_kwargs) or {}
 
             def _pos_float(val: Any) -> Optional[float]:
                 v = _safe_float(val, 0.0)

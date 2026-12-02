@@ -1336,3 +1336,293 @@ class TestPurgeAndBulkRefreshModes:
         assert set(fetched_calls) == {judge_ck, ohtani_ck}
         assert out_forced.loc[out_forced["SKU"] == "SKU-OHTANI-1", "Raw_Price"].iloc[0] == "7.50"
 
+
+# ==============================================================================
+# 10. Sprint A.5: SCP <set_slug> Hardening, Flagship Series-2, Blocklist & Pins
+# ==============================================================================
+class TestSprintA5SetSlugAndMatchControls:
+    def test_set_slug_rejects_real_one_relic_for_base_and_accepts_series_2_and_true_relic(self):
+        import Core.market_engine as me
+        from Core.comp_validator import compare_sportscardspro_set_slug
+
+        # 1. 2026 Topps Baseball Base #500 Shohei Ohtani REJECTS real-one-relic
+        bad_relic_url = "https://www.sportscardspro.com/game/baseball-cards-2026-topps-real-one-relic/shohei-ohtani-500"
+        good_s2_url = "https://www.sportscardspro.com/game/baseball-cards-2026-topps-series-2/shohei-ohtani-500"
+        good_s1_url = "https://www.sportscardspro.com/game/baseball-cards-2026-topps-series-1/aaron-judge-1"
+        good_bare_url = "https://www.sportscardspro.com/game/baseball-cards-2026-topps/aaron-judge-1"
+
+        cmp_bad = compare_sportscardspro_set_slug(
+            "2026 Topps Baseball", "Base", "baseball-cards-2026-topps-real-one-relic"
+        )
+        assert cmp_bad["is_match"] is False
+        assert cmp_bad["match_kind"] == "MISMATCH"
+        assert {"real", "one", "relic"}.issubset(cmp_bad["extra_tokens"])
+
+        assert (
+            me._classify_sportscardspro_slug_match(
+                bad_relic_url, "2026 Topps Baseball", "Base", "500", "Shohei Ohtani"
+            )
+            == "MISMATCH"
+        )
+
+        # 2. 2026 Topps Baseball Base #500 Shohei Ohtani ACCEPTS series-2 (and series-1 / bare flagship)
+        cmp_s2 = compare_sportscardspro_set_slug(
+            "2026 Topps Baseball", "Base", "baseball-cards-2026-topps-series-2"
+        )
+        assert cmp_s2["is_match"] is True
+        assert cmp_s2["match_kind"] == "EXACT"
+        assert (
+            me._classify_sportscardspro_slug_match(
+                good_s2_url, "2026 Topps Baseball", "Base", "500", "Shohei Ohtani"
+            )
+            == "EXACT"
+        )
+        assert (
+            me._classify_sportscardspro_slug_match(
+                good_s1_url, "2026 Topps Baseball", "Base", "1", "Aaron Judge"
+            )
+            == "EXACT"
+        )
+        assert (
+            me._classify_sportscardspro_slug_match(
+                good_bare_url, "2026 Topps Baseball", "Base", "1", "Aaron Judge"
+            )
+            == "EXACT"
+        )
+
+        # 3. 2026 Topps Baseball Real One Relic #500 Shohei Ohtani STILL ACCEPTS real-one-relic
+        cmp_true_relic = compare_sportscardspro_set_slug(
+            "2026 Topps Baseball", "Real One Relic", "baseball-cards-2026-topps-real-one-relic"
+        )
+        assert cmp_true_relic["is_match"] is True
+        assert {"real", "one", "relic"}.issubset(cmp_true_relic["matched_subset_tokens"])
+        assert (
+            me._classify_sportscardspro_slug_match(
+                bad_relic_url, "2026 Topps Baseball", "Real One Relic", "500", "Shohei Ohtani"
+            )
+            == "EXACT"
+        )
+
+        # 4. Other sub-product / insert / spin-off set_slugs must all hard-reject for Base
+        for bad_slug in (
+            "baseball-cards-2026-topps-update",
+            "baseball-cards-2026-topps-chrome",
+            "baseball-cards-2026-topps-heritage",
+            "baseball-cards-2026-topps-holiday",
+            "baseball-cards-2026-topps-celebracion",
+            "baseball-cards-2026-topps-all-star",
+            "baseball-cards-2026-topps-rookie-cup",
+            "baseball-cards-2026-topps-silver-pack",
+            "baseball-cards-2026-topps-1990",
+            "baseball-cards-2026-topps-now",
+            "baseball-cards-2026-topps-tier-one",
+            "baseball-cards-2026-topps-autographs",
+        ):
+            res = compare_sportscardspro_set_slug("2026 Topps Baseball", "Base", bad_slug)
+            assert res["is_match"] is False, f"Expected MISMATCH for {bad_slug}"
+
+        # 5. Flagship candidate URL ordering: #500 tries series-2 first, #10 tries series-1 first
+        cands_500 = me.build_sportscardspro_candidate_urls("2026 Topps Baseball", "Base", "500", "Shohei Ohtani")
+        assert cands_500[0] == good_s2_url
+        cands_10 = me.build_sportscardspro_candidate_urls("2026 Topps Baseball", "Base", "10", "Aaron Judge")
+        assert cands_10[0] == "https://www.sportscardspro.com/game/baseball-cards-2026-topps-series-1/aaron-judge-10"
+
+    def test_purge_evicts_real_one_relic_base_leak_and_preserves_pinned_cards_and_blocklist(
+        self, tmp_path: Path, monkeypatch
+    ):
+        import pandas as pd
+        import Core.config as cfg
+        import Core.market_engine as me
+        from Core.comp_provenance import (
+            add_rejected_comp_url,
+            get_pinned_comp_url,
+            get_rejected_comp_urls,
+            set_pinned_comp_url,
+            upsert_card_provenance,
+        )
+
+        data_dir = tmp_path / "Data"
+        data_dir.mkdir(parents=True, exist_ok=True)
+        monkeypatch.setattr(cfg, "DATA_DIR", data_dir)
+        monkeypatch.setattr(me, "MARKET_COMPS_CACHE_FILE", data_dir / "Market_Comps.csv")
+        monkeypatch.setattr(me, "COLLECTION_HISTORY_FILE", data_dir / "Collection_Value_History.csv")
+        monkeypatch.setattr(me, "GRADING_TIERS_CACHE_FILE", tmp_path / "grading_tiers.json")
+        monkeypatch.setattr(me, "MARKET_SETTINGS_FILE", tmp_path / "market_settings.json")
+        monkeypatch.setattr(me, "EXPENSES_PRICING_CONFIG_FILE", tmp_path / "pricing_cfg.json")
+        monkeypatch.setattr(me, "ensure_directories", lambda: None)
+
+        ohtani_ck = me.build_comp_key("2026 Topps Baseball", "Base", "500", "Shohei Ohtani")
+        cole_ck = me.build_comp_key("2026 Topps Baseball", "Base", "420", "Gerrit Cole")
+        bad_ohtani_url = "https://www.sportscardspro.com/game/baseball-cards-2026-topps-real-one-relic/shohei-ohtani-500"
+        pinned_cole_url = "https://www.sportscardspro.com/game/baseball-cards-2026-topps-custom-pin/gerrit-cole-420"
+
+        # Seed Market_Comps.csv with a leaked real-one-relic Base card and a user-pinned card
+        me.save_market_comps_cache(
+            pd.DataFrame(
+                [
+                    {
+                        "Comp_Key": ohtani_ck,
+                        "Set": "2026 Topps Baseball",
+                        "Subset": "Base",
+                        "Card Number": "500",
+                        "Player": "Shohei Ohtani",
+                        "Print Run": "",
+                        "Ungraded": "45.00",
+                        "Valuation_Source": "Verified SCP Exact",
+                        "Card_URL": bad_ohtani_url,
+                        "Source_URL": bad_ohtani_url,
+                        "Last_Updated": "2026-12-02 10:00",
+                    },
+                    {
+                        "Comp_Key": cole_ck,
+                        "Set": "2026 Topps Baseball",
+                        "Subset": "Base",
+                        "Card Number": "420",
+                        "Player": "Gerrit Cole",
+                        "Print Run": "",
+                        "Ungraded": "3.25",
+                        "Valuation_Source": "Pinned SCP Match",
+                        "Card_URL": pinned_cole_url,
+                        "Source_URL": pinned_cole_url,
+                        "Last_Updated": "2026-12-02 10:00",
+                    },
+                ]
+            )
+        )
+
+        # Persist a rejected URL on Ohtani and a pin on Cole
+        add_rejected_comp_url(ohtani_ck, bad_ohtani_url)
+        set_pinned_comp_url(cole_ck, pinned_cole_url)
+        upsert_card_provenance(
+            cole_ck,
+            {"sportscardspro": {"source_id": "sportscardspro", "raw_value": 3.25, "direct_url": pinned_cole_url}},
+            [],
+            direct_url=pinned_cole_url,
+            match_kind="PINNED_EXACT",
+        )
+
+        inv_df = pd.DataFrame(
+            [
+                {
+                    "SKU": "SKU-OHTANI-500",
+                    "Set": "2026 Topps Baseball",
+                    "Subset": "Base",
+                    "Card Number": "500",
+                    "Player": "Shohei Ohtani",
+                    "Print Run": "",
+                    "Raw_Price": "45.00",
+                    "Valuation_Source": "Verified SCP Exact",
+                    "Status": "In Stock",
+                },
+                {
+                    "SKU": "SKU-COLE-420",
+                    "Set": "2026 Topps Baseball",
+                    "Subset": "Base",
+                    "Card Number": "420",
+                    "Player": "Gerrit Cole",
+                    "Print Run": "",
+                    "Raw_Price": "3.25",
+                    "Valuation_Source": "Pinned SCP Match",
+                    "Status": "In Stock",
+                },
+            ]
+        )
+
+        updated_inv, reset_count = me.purge_mismatched_comps_and_recalculate_inventory(inv_df)
+        assert reset_count == 1
+
+        ohtani_row = updated_inv.loc[updated_inv["SKU"] == "SKU-OHTANI-500"].iloc[0]
+        assert ohtani_row["Valuation_Source"] == "Uncomped"
+        assert str(ohtani_row["Raw_Price"]).strip() == ""
+
+        # Pinned Cole row is preserved!
+        cole_row = updated_inv.loc[updated_inv["SKU"] == "SKU-COLE-420"].iloc[0]
+        assert cole_row["Valuation_Source"] == "Pinned SCP Match"
+        assert float(cole_row["Raw_Price"]) == 3.25
+
+        # Both Ohtani's rejected_urls and Cole's pinned_url survive prune_comp_provenance
+        assert get_rejected_comp_urls(ohtani_ck) == [bad_ohtani_url]
+        assert get_pinned_comp_url(cole_ck) == pinned_cole_url
+
+    def test_fetch_card_market_comps_honors_rejected_urls_and_pinned_url_offline(self, tmp_path: Path, monkeypatch):
+        import Core.config as cfg
+        import Core.market_engine as me
+
+        data_dir = tmp_path / "Data"
+        data_dir.mkdir(parents=True, exist_ok=True)
+        monkeypatch.setattr(cfg, "DATA_DIR", data_dir)
+
+        class _Resp:
+            def __init__(self, status_code: int, text: str, url: str):
+                self.status_code = status_code
+                self.text = text
+                self.url = url
+
+        s2_url = "https://www.sportscardspro.com/game/baseball-cards-2026-topps-series-2/shohei-ohtani-500"
+        bare_url = "https://www.sportscardspro.com/game/baseball-cards-2026-topps/shohei-ohtani-500"
+        pinned_url = "https://www.sportscardspro.com/game/baseball-cards-2026-topps-series-2/shohei-ohtani-500"
+
+        html_page = """
+        <html>
+          <body>
+            <h1>2026 Topps Series 2 Shohei Ohtani #500</h1>
+            <table>
+              <tr><th>Ungraded</th><th>Grade 9</th><th>PSA 10</th></tr>
+              <tr>
+                <td id="used_price"><span class="price">$4.25</span></td>
+                <td id="graded_price"><span class="price">$16.00</span></td>
+                <td id="manual_only_price"><span class="price">$42.00</span></td>
+              </tr>
+            </table>
+            <table id="completed-auctions-used">
+              <tr>
+                <td class="date">2026-11-30</td>
+                <td class="title"><a href="https://www.ebay.com/itm/9001">2026 Topps Series 2 #500 Shohei Ohtani</a></td>
+                <td class="numeric">$4.50</td>
+              </tr>
+            </table>
+          </body>
+        </html>
+        """
+
+        requested_urls: list[str] = []
+
+        def fake_http_get(url: str, headers=None):
+            requested_urls.append(url)
+            if url == bare_url:
+                return _Resp(200, html_page, bare_url)
+            if url == pinned_url:
+                return _Resp(200, html_page, pinned_url)
+            return _Resp(404, "", url)
+
+        # 1. When series-2 URL is in rejected_urls, fetcher skips it and falls through to bare_url
+        res_skip = me.fetch_card_market_comps(
+            "2026 Topps Baseball",
+            "Base",
+            "500",
+            "Shohei Ohtani",
+            rejected_urls={s2_url},
+            http_get=fake_http_get,
+        )
+        assert s2_url not in requested_urls
+        assert bare_url in requested_urls
+        assert res_skip["Ungraded"] == "4.50"
+        assert res_skip["Card_URL"] == bare_url
+
+        # 2. When pinned_url is set, fetch_valuation_from_pinned_url stamps Pinned SCP Match directly
+        requested_urls.clear()
+        res_pin = me.fetch_card_market_comps(
+            "2026 Topps Baseball",
+            "Base",
+            "500",
+            "Shohei Ohtani",
+            pinned_url=pinned_url,
+            http_get=fake_http_get,
+        )
+        assert requested_urls == [pinned_url]
+        assert res_pin["Valuation_Source"] == "Pinned SCP Match"
+        assert res_pin["Card_URL"] == pinned_url
+        assert res_pin["Ungraded"] == "4.50"
+        assert len(res_pin["comps_used"]) == 1
+
+

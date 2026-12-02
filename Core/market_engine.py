@@ -63,10 +63,20 @@ from Core.config import (
     norm,
     strip_accents,
 )
-from Core.comp_provenance import prune_comp_provenance, upsert_card_provenance
+from Core.comp_provenance import (
+    canonical_comp_url_key,
+    get_pinned_comp_url,
+    get_rejected_comp_urls,
+    load_comp_provenance,
+    normalize_comp_url,
+    prune_comp_provenance,
+    upsert_card_provenance,
+)
 from Core.comp_validator import (
     _contains_token_phrase,
+    compare_sportscardspro_set_slug,
     compare_variant_tokens,
+    is_unqualified_flagship_set,
     normalize_variant_tokens,
 )
 from Core.graded_cards import is_card_graded
@@ -209,7 +219,7 @@ def _resolve_comp_valuation_source(comp_row: Optional[dict]) -> tuple[str, bool]
     raw_src = str(comp_row.get("Valuation_Source") or "").strip()
     src_low = raw_src.lower()
     if raw_src:
-        if src_low in ("verified median comp", "verified scp exact"):
+        if src_low in ("verified median comp", "verified scp exact", "pinned scp match"):
             return raw_src, True
         if any(tok in src_low for tok in ("uncomped", "proxy", "estimated")):
             return "Uncomped", False
@@ -714,6 +724,7 @@ def is_comp_listing_exact_match(
     if "TOPPS" not in set_up and "BOWMAN" not in set_up and "topps" not in sub_low and re.search(r"\btopps\b", t_low):
         return False, "unexpected_set_edition:topps"
 
+    unqualified_flagship = is_unqualified_flagship_set(set_clean, sub_clean)
     for kw_up, kw_slug in _SET_EDITION_MUTEX_GROUPS:
         kw_words = kw_slug.replace("-", " ")
         in_target = kw_up in set_up
@@ -724,6 +735,8 @@ def is_comp_listing_exact_match(
         if in_target and not in_title:
             return False, f"missing_set_edition:{kw_words}"
         if not in_target and in_title and kw_words not in sub_low:
+            if unqualified_flagship and kw_up in ("SERIES 1", "SERIES 2"):
+                continue
             return False, f"unexpected_set_edition:{kw_words}"
 
     # 5. Exact Card Number boundary match (strip serial fractions and grader+grade tokens first)
@@ -914,21 +927,10 @@ def _classify_sportscardspro_slug_match(
         return "MISMATCH"
     set_slug, card_slug = parts[0], parts[1].split("?")[0].split("#")[0]
 
-    yr_m = re.search(r"\b(19\d\d|20\d\d)\b", str(set_name or ""))
-    if yr_m and yr_m.group(1) not in set_slug:
+    # 1. Hardened <set_slug> validation (rejects sub-product/relic/insert leaks like real-one-relic)
+    set_cmp = compare_sportscardspro_set_slug(set_name, subset_name, set_slug)
+    if not set_cmp["is_match"]:
         return "MISMATCH"
-
-    set_up = str(set_name or "").upper()
-    sub_clean = strip_accents(str(subset_name or "Base")).strip().lower()
-    sub_norm = sub_clean.replace("a&g", "ag").replace("a and g", "ag")
-
-    for kw_up, kw_slug in _SET_EDITION_MUTEX_GROUPS:
-        in_set = kw_up in set_up
-        in_slug = kw_slug in set_slug
-        if in_set and not in_slug:
-            return "MISMATCH"
-        if not in_set and in_slug and kw_slug.replace("-", " ") not in sub_norm:
-            return "MISMATCH"
 
     cn_clean = re.sub(r"[^a-z0-9]+", "-", strip_accents(str(card_number or "")).lower().lstrip("#")).strip("-")
     if cn_clean and not (
@@ -960,12 +962,18 @@ def _classify_sportscardspro_slug_match(
         rem_slug = re.sub(rf"(?<![a-z0-9]){re.escape(cn_clean)}(?![a-z0-9])", "", rem_slug)
     rem_slug = re.sub(r"-+", "-", rem_slug).strip("-")
 
+    # Combine subset tokens already satisfied by <set_slug> (e.g. real-one-relic for Real One Relic)
+    # with any remaining variant tokens from <card_slug>.
+    matched_sub_toks = sorted(set_cmp.get("matched_subset_tokens") or set())
+    cand_variant_parts = matched_sub_toks + ([rem_slug.replace("-", " ")] if rem_slug else [])
+    cand_variant_str = " ".join(p for p in cand_variant_parts if p).strip()
+
     # Unified symmetric token-set + print-run comparison for ALL subsets (Base and non-Base)
     # Note: SCP slugs rarely include /N except 1-of-1, so only enforce target_print_run on the slug when slug_prs is present.
     eff_target_pr = pr_clean if slug_prs else ""
     variant_cmp = compare_variant_tokens(
         subset_name,
-        rem_slug.replace("-", " "),
+        cand_variant_str,
         target_print_run=eff_target_pr,
         candidate_print_run=",".join(sorted(slug_prs)),
         context={
@@ -1010,6 +1018,10 @@ def load_market_comps_cache() -> pd.DataFrame:
                 modified = True
 
         if not df.empty:
+            try:
+                prov_store = load_comp_provenance()
+            except Exception:
+                prov_store = {}
             keep_rows = []
             for _, row in df.iterrows():
                 r_dict = row.to_dict()
@@ -1034,7 +1046,14 @@ def load_market_comps_cache() -> pd.DataFrame:
                     r_dict["Card_URL"] = exact_u
                     modified = True
 
-                match_kind = _classify_sportscardspro_slug_match(curr_src, s_n, sub_n, c_n, p_n, print_run=pr_n)
+                card_key_row = f"{norm(s_n)}|{canonical_subset_key(sub_n or 'Base', s_n)}|{norm(str(c_n).lstrip('#'))}|{norm(p_n)}|"
+                pinned_u = get_pinned_comp_url(r_dict.get("Comp_Key", ""), card_key=card_key_row, data=prov_store) if prov_store else ""
+                is_pinned_row = bool(pinned_u) and (
+                    str(r_dict.get("Valuation_Source") or "").strip().lower() == "pinned scp match"
+                    or canonical_comp_url_key(curr_src) == canonical_comp_url_key(pinned_u)
+                )
+
+                match_kind = "EXACT" if is_pinned_row else _classify_sportscardspro_slug_match(curr_src, s_n, sub_n, c_n, p_n, print_run=pr_n)
                 if match_kind == "MISMATCH":
                     modified = True
                     continue
@@ -1126,6 +1145,224 @@ def build_sportscardspro_url(
         card_slug = re.sub(r"[^a-z0-9]+", "-", f"{p_clean}-{sub_clean}-{c_clean}").strip("-")
 
     return f"{SPORTSCARDSPRO_BASE_URL}/game/{sport_prefix}-{set_slug}/{card_slug}"
+
+
+def build_sportscardspro_candidate_urls(
+    set_name: str,
+    subset_name: str,
+    card_number: str,
+    player_name: str,
+) -> list[str]:
+    """
+    Builds ordered direct SportsCardsPro candidate URLs.
+    For unqualified Flagship sets (e.g. `2026 Topps Baseball`), tries the numeric
+    series slug first (`series-2` for card `#351-700`, `series-1` for `#1-350`)
+    before falling back to the bare flagship slug.
+    """
+    direct_url = build_sportscardspro_url(set_name, subset_name, card_number, player_name, keep_literal_ampersand=True)
+    alt_direct_url = build_sportscardspro_url(set_name, subset_name, card_number, player_name, keep_literal_ampersand=False)
+
+    candidates: list[str] = []
+    cnum_digits = str(card_number or "").strip().lstrip("#")
+    if is_unqualified_flagship_set(set_name, subset_name) and cnum_digits.isdigit():
+        cnum_int = int(cnum_digits)
+        yr_m = re.search(r"\b(19\d\d|20\d\d)\b", str(set_name or ""))
+        set_low = strip_accents(str(set_name or "")).lower()
+        if yr_m and "topps" in set_low:
+            yr = yr_m.group(1)
+            sport_word = "Baseball"
+            for sp_k, sp_lbl in (
+                ("football", "Football"),
+                ("basketball", "Basketball"),
+                ("hockey", "Hockey"),
+                ("soccer", "Soccer"),
+                ("racing", "Racing"),
+            ):
+                if sp_k in set_low:
+                    sport_word = sp_lbl
+                    break
+            if 351 <= cnum_int <= 700:
+                candidates.append(
+                    build_sportscardspro_url(
+                        f"{yr} Topps Series 2 {sport_word}",
+                        subset_name,
+                        card_number,
+                        player_name,
+                        keep_literal_ampersand=True,
+                    )
+                )
+            elif 1 <= cnum_int <= 350:
+                candidates.append(
+                    build_sportscardspro_url(
+                        f"{yr} Topps Series 1 {sport_word}",
+                        subset_name,
+                        card_number,
+                        player_name,
+                        keep_literal_ampersand=True,
+                    )
+                )
+
+    candidates.extend([direct_url, alt_direct_url])
+    return list(dict.fromkeys(u for u in candidates if u))
+
+
+def validate_sportscardspro_card_url(url: str) -> str:
+    """
+    Validates that `url` is a direct SportsCardsPro card page URL
+    (`https://www.sportscardspro.com/game/<set_slug>/<card_slug>`).
+    Returns the normalized URL or raises `ValueError`.
+    """
+    clean = normalize_comp_url(url)
+    if not clean:
+        raise ValueError("SportsCardsPro card URL is required.")
+    m = re.match(
+        r"^https?://(?:www\.)?sportscardspro\.com/game/([^/\s?#]+)/([^/\s?#]+)$",
+        clean,
+        re.IGNORECASE,
+    )
+    if not m:
+        raise ValueError(
+            "URL must be a direct SportsCardsPro card page (e.g. https://www.sportscardspro.com/game/<set-slug>/<card-slug>)."
+        )
+    set_slug, card_slug = m.group(1), m.group(2)
+    return f"{SPORTSCARDSPRO_BASE_URL}/game/{set_slug}/{card_slug}"
+
+
+def _is_url_rejected(url: str, rejected_keys: set[str]) -> bool:
+    if not rejected_keys or not url:
+        return False
+    return canonical_comp_url_key(url) in rejected_keys
+
+
+def _call_scp_http_get(url: str, headers: dict, http_get: Optional[Callable] = None, timeout: int = 12, allow_redirects: bool = True):
+    if callable(http_get):
+        try:
+            return http_get(url, headers=headers)
+        except TypeError:
+            return http_get(url)
+    return _adaptive_http_get("sportscardspro", url, headers=headers, timeout=timeout, allow_redirects=allow_redirects)
+
+
+def fetch_valuation_from_pinned_url(
+    card_dict: dict,
+    url: str,
+    http_get: Optional[Callable] = None,
+) -> dict:
+    """
+    Fetches and parses live prices & `comps_used` directly from a user-pinned
+    SportsCardsPro card URL, bypassing search heuristics and slug rejection.
+    Stamps `Valuation_Source = "Pinned SCP Match"`.
+    """
+    clean_url = validate_sportscardspro_card_url(url)
+    set_name = str(card_dict.get("Set") or card_dict.get("set_name") or card_dict.get("set") or "").strip()
+    subset_name = str(card_dict.get("Subset") or card_dict.get("subset") or "Base").strip() or "Base"
+    card_number = str(card_dict.get("Card Number") or card_dict.get("Card_Number") or card_dict.get("card_number") or "").strip()
+    player_name = str(card_dict.get("Player") or card_dict.get("player") or "").strip()
+    pr_clean = format_print_run(card_dict.get("Print Run") or card_dict.get("Print_Run") or card_dict.get("print_run") or "")
+    comp_key = build_comp_key(set_name, subset_name, card_number, player_name, print_run=pr_clean)
+
+    headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+        )
+    }
+
+    resp = _call_scp_http_get(clean_url, headers=headers, http_get=http_get, timeout=12)
+    if not resp or getattr(resp, "status_code", 0) != 200 or not getattr(resp, "text", ""):
+        status_code = getattr(resp, "status_code", "no response")
+        raise ValueError(f"Could not fetch SportsCardsPro page ({status_code}) for {clean_url}")
+
+    parsed = _parse_sportscardspro_html(
+        resp.text,
+        url=clean_url,
+        set_name=set_name,
+        subset_name=subset_name,
+        card_number=card_number,
+        player_name=player_name,
+        print_run=pr_clean,
+    )
+    if not parsed:
+        # Fallback parse without strict identity filtering on auction rows so user-pinned pages always parse prices
+        parsed = _parse_sportscardspro_html(resp.text, url=clean_url)
+    if not parsed:
+        raise ValueError(f"No price table or market comps could be parsed from {clean_url}")
+
+    raw_val = _safe_float(parsed.get("Ungraded"), 0.0)
+    g7 = _safe_float(parsed.get("Grade_7"), 0.0)
+    g8 = _safe_float(parsed.get("Grade_8"), 0.0)
+    g9 = _safe_float(parsed.get("Grade_9"), 0.0)
+    psa10 = _safe_float(parsed.get("PSA_10"), 0.0)
+    bgs95 = _safe_float(parsed.get("BGS_9_5"), 0.0)
+    bgs10 = _safe_float(parsed.get("BGS_10"), 0.0)
+
+    if raw_val > 0:
+        g7_def = round(max(raw_val * DEFAULT_GRADE_MULTIPLIERS["PSA"][7.0], raw_val + 2.00), 2)
+        g8_def = round(max(raw_val * DEFAULT_GRADE_MULTIPLIERS["PSA"][8.0], raw_val + 4.50), 2)
+        g9_def = round(max(raw_val * DEFAULT_GRADE_MULTIPLIERS["PSA"][9.0], raw_val * 1.45 + 7.50), 2)
+        psa10_def = round(max(raw_val * DEFAULT_GRADE_MULTIPLIERS["PSA"][10.0], raw_val * 2.50 + 18.00), 2)
+        bgs95_def = round(max(raw_val * DEFAULT_GRADE_MULTIPLIERS["BGS"][9.5], psa10_def * 0.68), 2)
+        bgs10_def = round(max(raw_val * DEFAULT_GRADE_MULTIPLIERS["BGS"][10.0], psa10_def * 1.35), 2)
+        if g7 <= 0:
+            g7 = g7_def
+        if g8 <= 0:
+            g8 = g8_def
+        if g9 <= 0:
+            g9 = g9_def
+        if psa10 <= 0:
+            psa10 = psa10_def
+        if bgs95 <= 0:
+            bgs95 = round(psa10 * 0.68, 2) if parsed.get("PSA_10") else bgs95_def
+        if bgs10 <= 0:
+            bgs10 = round(psa10 * 1.35, 2) if parsed.get("PSA_10") else bgs10_def
+
+    comps_used = list(parsed.get("comps_used") or [])
+    matched_title = str(parsed.get("matched_title") or "").strip()
+    now_iso = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    psa_quote = psa10 if psa10 > 0 else (g9 if g9 > 0 else None)
+    source_quotes = {
+        "sportscardspro": {
+            "source_id": "sportscardspro",
+            "source_name": "SportsCardsPro",
+            "raw_value": round(raw_val, 2) if raw_val > 0 else None,
+            "psa_value": round(psa_quote, 2) if psa_quote else None,
+            "bgs_value": round(bgs95, 2) if bgs95 > 0 else None,
+            "direct_url": clean_url,
+            "fetched_at": now_iso,
+            "match_kind": "PINNED_EXACT",
+            "comp_count": len(comps_used),
+        }
+    }
+
+    return {
+        "Comp_Key": comp_key,
+        "Set": set_name,
+        "Subset": subset_name,
+        "Card Number": card_number.lstrip("#"),
+        "Player": player_name,
+        "Print Run": pr_clean,
+        "Ungraded": f"{raw_val:.2f}" if raw_val > 0 else "",
+        "Grade_7": f"{g7:.2f}" if g7 > 0 else "",
+        "Grade_8": f"{g8:.2f}" if g8 > 0 else "",
+        "Grade_9": f"{g9:.2f}" if g9 > 0 else "",
+        "BGS_9_5": f"{bgs95:.2f}" if bgs95 > 0 else "",
+        "PSA_10": f"{psa10:.2f}" if psa10 > 0 else "",
+        "BGS_10": f"{bgs10:.2f}" if bgs10 > 0 else "",
+        "Sales_Volume": parsed.get("Sales_Volume", "pinned_scp"),
+        "Valuation_Source": "Pinned SCP Match",
+        "Comp_Count": str(len(comps_used)),
+        "Comp_Confidence": "High" if len(comps_used) >= 3 else "Medium",
+        "Card_URL": clean_url,
+        "Comp_URL": "",
+        "Source_URL": clean_url,
+        "Last_Updated": datetime.now().strftime("%Y-%m-%d %H:%M"),
+        "comps_used": comps_used,
+        "direct_url": clean_url,
+        "pinned_url": clean_url,
+        "matched_title": matched_title,
+        "match_kind": "PINNED_EXACT",
+        "source_quotes": source_quotes,
+    }
 
 
 def _parse_comp_date_sort_key(date_str: str) -> str:
@@ -1442,6 +1679,7 @@ def _parse_sportscardspro_search_results(
     headers: dict,
     exact_card_url: str = "",
     print_run: str = "",
+    rejected_urls: Optional[set[str]] = None,
 ) -> Optional[dict]:
     if BeautifulSoup is None or not html_text:
         return None
@@ -1449,6 +1687,7 @@ def _parse_sportscardspro_search_results(
     target_cnum = str(card_number or "").strip().lstrip("#").lower()
     target_plr_tokens = [t.lower() for t in re.findall(r"[a-zA-Z]{3,}", strip_accents(str(player_name or "")))]
     target_sub = strip_accents(str(subset_name or "Base")).strip().lower()
+    rejected_keys = {canonical_comp_url_key(u) for u in (rejected_urls or set()) if u}
 
     exact_candidates = []
 
@@ -1458,6 +1697,17 @@ def _parse_sportscardspro_search_results(
             continue
         href = str(a_game.get("href", "")).strip()
         full_game_url = href if href.startswith("http") else f"{SPORTSCARDSPRO_BASE_URL}{href if href.startswith('/') else '/' + href}"
+
+        if _is_url_rejected(full_game_url, rejected_keys):
+            continue
+
+        # Direct <set_slug> validation before full slug classification
+        if "/game/" in full_game_url.lower():
+            slug_parts = full_game_url.lower().split("/game/", 1)[-1].split("/")
+            if len(slug_parts) >= 2:
+                set_cmp = compare_sportscardspro_set_slug(set_name, subset_name, slug_parts[0])
+                if not set_cmp["is_match"]:
+                    continue
 
         match_type = _classify_sportscardspro_slug_match(
             full_game_url, set_name, subset_name, card_number, player_name, print_run=print_run
@@ -1591,11 +1841,64 @@ def fetch_card_market_comps(
     player_name: str,
     print_run: str = "",
     fallback_raw_price: float = 0.0,
+    rejected_urls: Optional[set[str]] = None,
+    pinned_url: str = "",
+    ignore_pinned: bool = False,
+    http_get: Optional[Callable] = None,
 ) -> dict:
     pr_clean = format_print_run(print_run)
     comp_key = build_comp_key(set_name, subset_name, card_number, player_name, print_run=pr_clean)
-    direct_url = build_sportscardspro_url(set_name, subset_name, card_number, player_name, keep_literal_ampersand=True)
-    alt_direct_url = build_sportscardspro_url(set_name, subset_name, card_number, player_name, keep_literal_ampersand=False)
+    card_key = f"{norm(set_name)}|{canonical_subset_key(subset_name or 'Base', set_name)}|{norm(str(card_number).lstrip('#'))}|{norm(player_name)}|"
+
+    # Auto-load persisted rejected_urls and pinned_url from comp_provenance.json when omitted
+    if rejected_urls is None:
+        try:
+            loaded_rej = get_rejected_comp_urls(comp_key, card_key=card_key)
+        except Exception:
+            loaded_rej = []
+        rejected_keys = {canonical_comp_url_key(u) for u in loaded_rej if u}
+    else:
+        rejected_keys = {canonical_comp_url_key(u) for u in rejected_urls if u}
+
+    effective_pinned = normalize_comp_url(pinned_url)
+    if not effective_pinned and not ignore_pinned:
+        try:
+            effective_pinned = get_pinned_comp_url(comp_key, card_key=card_key)
+        except Exception:
+            effective_pinned = ""
+
+    if effective_pinned and not ignore_pinned:
+        try:
+            pinned_res = fetch_valuation_from_pinned_url(
+                {
+                    "Set": set_name,
+                    "Subset": subset_name,
+                    "Card Number": card_number,
+                    "Player": player_name,
+                    "Print Run": pr_clean,
+                },
+                effective_pinned,
+                http_get=http_get,
+            )
+            try:
+                upsert_card_provenance(
+                    comp_key,
+                    pinned_res.get("source_quotes") or {},
+                    pinned_res.get("comps_used") or [],
+                    card_key=card_key,
+                    matched_title=str(pinned_res.get("matched_title") or ""),
+                    direct_url=effective_pinned,
+                    match_kind="PINNED_EXACT",
+                    pinned_url=effective_pinned,
+                )
+            except Exception:
+                pass
+            return pinned_res
+        except Exception:
+            pass
+
+    candidate_urls = build_sportscardspro_candidate_urls(set_name, subset_name, card_number, player_name)
+    direct_url = candidate_urls[0] if candidate_urls else build_sportscardspro_url(set_name, subset_name, card_number, player_name, keep_literal_ampersand=True)
     headers = {
         "User-Agent": (
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -1603,20 +1906,25 @@ def fetch_card_market_comps(
         )
     }
 
-    verified_exact_url = direct_url
+    verified_exact_url = "" if _is_url_rejected(direct_url, rejected_keys) else direct_url
     extracted = None
 
-    for cand_u in dict.fromkeys([direct_url, alt_direct_url]):
+    for cand_u in candidate_urls:
+        if _is_url_rejected(cand_u, rejected_keys):
+            continue
         try:
-            resp = _adaptive_http_get("sportscardspro", cand_u, headers=headers, timeout=10)
+            resp = _call_scp_http_get(cand_u, headers=headers, http_get=http_get, timeout=10)
             if resp and resp.status_code == 200 and "Ungraded" in resp.text:
+                final_u = getattr(resp, "url", "") or cand_u
+                if _is_url_rejected(final_u, rejected_keys):
+                    continue
                 if _is_valid_sportscardspro_url_for_subset(
-                    resp.url, set_name, subset_name, card_number, player_name, print_run=pr_clean
+                    final_u, set_name, subset_name, card_number, player_name, print_run=pr_clean
                 ):
-                    verified_exact_url = resp.url
+                    verified_exact_url = final_u
                     extracted = _parse_sportscardspro_html(
                         resp.text,
-                        url=resp.url,
+                        url=final_u,
                         set_name=set_name,
                         subset_name=subset_name,
                         card_number=card_number,
@@ -1640,27 +1948,29 @@ def fetch_card_market_comps(
             q_parts.append(f"/{pr_clean}")
         search_url = f"{SPORTSCARDSPRO_BASE_URL}/search-products?q={quote(' '.join(q_parts))}&type=prices"
         try:
-            s_resp = _adaptive_http_get("sportscardspro", search_url, headers=headers, timeout=12, allow_redirects=True)
+            s_resp = _call_scp_http_get(search_url, headers=headers, http_get=http_get, timeout=12, allow_redirects=True)
             if s_resp and s_resp.status_code == 200:
-                if "/game/" in s_resp.url:
-                    match_kind = _classify_sportscardspro_slug_match(
-                        s_resp.url, set_name, subset_name, card_number, player_name, print_run=pr_clean
-                    )
-                    if match_kind == "EXACT":
-                        verified_exact_url = s_resp.url
-                        extracted = _parse_sportscardspro_html(
-                            s_resp.text,
-                            url=s_resp.url,
-                            set_name=set_name,
-                            subset_name=subset_name,
-                            card_number=card_number,
-                            player_name=player_name,
-                            print_run=pr_clean,
+                s_final_u = getattr(s_resp, "url", "") or search_url
+                if "/game/" in s_final_u:
+                    if not _is_url_rejected(s_final_u, rejected_keys):
+                        match_kind = _classify_sportscardspro_slug_match(
+                            s_final_u, set_name, subset_name, card_number, player_name, print_run=pr_clean
                         )
-                        if extracted:
-                            extracted["Card_URL"] = verified_exact_url
-                            extracted["Comp_URL"] = ""
-                            extracted["Source_URL"] = verified_exact_url
+                        if match_kind == "EXACT":
+                            verified_exact_url = s_final_u
+                            extracted = _parse_sportscardspro_html(
+                                s_resp.text,
+                                url=s_final_u,
+                                set_name=set_name,
+                                subset_name=subset_name,
+                                card_number=card_number,
+                                player_name=player_name,
+                                print_run=pr_clean,
+                            )
+                            if extracted:
+                                extracted["Card_URL"] = verified_exact_url
+                                extracted["Comp_URL"] = ""
+                                extracted["Source_URL"] = verified_exact_url
                 else:
                     extracted = _parse_sportscardspro_search_results(
                         s_resp.text,
@@ -1671,6 +1981,7 @@ def fetch_card_market_comps(
                         headers,
                         exact_card_url=verified_exact_url,
                         print_run=pr_clean,
+                        rejected_urls=rejected_keys,
                     )
         except Exception:
             extracted = None
@@ -1803,10 +2114,29 @@ def purge_mismatched_comps_and_recalculate_inventory(inv_df: pd.DataFrame) -> tu
     tiers_data = load_grading_tiers_cache()
     settings = load_market_alert_settings()
     pricing_cfg = _load_pricing_strategy_settings()
+    try:
+        prov_store = load_comp_provenance()
+    except Exception:
+        prov_store = {}
 
     for row_idx, row in out.iterrows():
         r_dict = row.to_dict()
         pr_s = format_print_run(r_dict.get("Print Run", ""))
+        row_ck = build_comp_key(
+            r_dict.get("Set", ""),
+            r_dict.get("Subset", "Base"),
+            r_dict.get("Card Number", ""),
+            r_dict.get("Player", ""),
+            print_run=pr_s,
+        )
+        row_card_key = (
+            f"{norm(r_dict.get('Set', ''))}|"
+            f"{canonical_subset_key(r_dict.get('Subset', 'Base') or 'Base', r_dict.get('Set', ''))}|"
+            f"{norm(str(r_dict.get('Card Number', '')).lstrip('#'))}|"
+            f"{norm(r_dict.get('Player', ''))}|"
+        )
+        is_pinned = bool(get_pinned_comp_url(row_ck, card_key=row_card_key, data=prov_store)) if prov_store else False
+
         comp_rec = _lookup_comp_row(
             comps_by_key,
             r_dict.get("Set", ""),
@@ -1817,15 +2147,21 @@ def purge_mismatched_comps_and_recalculate_inventory(inv_df: pd.DataFrame) -> tu
         )
         _, is_verified_comp = _resolve_comp_valuation_source(comp_rec)
         curr_raw = _safe_float(r_dict.get("Raw_Price"), 0.0)
-        is_manual = str(r_dict.get("Valuation_Source") or "").strip().lower() == "manual"
+        val_src_low = str(r_dict.get("Valuation_Source") or "").strip().lower()
+        is_manual = val_src_low == "manual"
+        is_pinned_val = is_pinned or (val_src_low == "pinned scp match" and curr_raw > 0.0)
 
-        if not is_verified_comp and not is_manual and curr_raw > 0.0:
+        if not is_verified_comp and not is_manual and not is_pinned_val and curr_raw > 0.0:
             r_dict["Raw_Price"] = ""
             r_dict["Valuation_Source"] = "Uncomped"
             r_dict["PSA_9_Price"] = ""
             r_dict["BGS_9_5_Price"] = ""
             r_dict["PSA_10_Price"] = ""
             reset_count += 1
+
+        if is_pinned_val and not is_verified_comp and curr_raw > 0.0:
+            # Preserve pinned card's existing inventory prices even if Market_Comps row was absent
+            continue
 
         roi_res = compute_tier_aware_roi_and_recommendation(
             r_dict,
