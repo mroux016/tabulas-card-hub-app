@@ -1,0 +1,97 @@
+name: Auto-Publish GitHub Release
+
+on:
+  push:
+    branches: [ main ]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Read APP_VERSION & Check Tag
+        id: ver
+        shell: python
+        run: |
+          import json, os, pathlib, re, subprocess
+
+          version = ""
+          app_ver = pathlib.Path("Core/app_version.py")
+          if app_ver.exists():
+              m = re.search(r'APP_VERSION\s*=\s*["\']([^"\']+)["\']', app_ver.read_text(encoding="utf-8"))
+              if m:
+                  version = m.group(1).strip().lstrip("v")
+
+          if not version:
+              print("No APP_VERSION found; skipping.")
+              raise SystemExit(0)
+
+          tag = f"v{version}"
+          existing = subprocess.run(["git", "tag", "-l", tag], capture_output=True, text=True).stdout.strip()
+          if existing == tag:
+              print(f"Tag {tag} already exists; skipping release.")
+              with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+                  fh.write("should_release=false\n")
+              raise SystemExit(0)
+
+          notes_path = pathlib.Path("release_notes.md")
+          notes_lines = []
+          cl_path = pathlib.Path("CHANGELOG.json")
+          if cl_path.exists():
+              data = json.loads(cl_path.read_text(encoding="utf-8"))
+              entries = data.get("releases", data) if isinstance(data, dict) else data
+              match = next((e for e in (entries if isinstance(entries, list) else []) if isinstance(e, dict) and str(e.get("version", "")).lstrip("v") == version), None)
+              if match:
+                  if match.get("title"):
+                      notes_lines.append(f"### {match['title']}\n")
+                  notes = match.get("notes") or match.get("changes") or match.get("sections") or []
+                  if isinstance(notes, str):
+                      notes_lines.append(notes.strip())
+                  elif isinstance(notes, list):
+                      for n in notes:
+                          if isinstance(n, str):
+                              notes_lines.append(f"- {n}")
+                          elif isinstance(n, dict):
+                              cat = n.get("category") or n.get("section") or n.get("title") or ""
+                              items = n.get("items") or n.get("entries") or ([n["text"]] if n.get("text") else [])
+                              if cat:
+                                  notes_lines.append(f"\n#### {cat}")
+                              for it in items:
+                                  notes_lines.append(f"- {it}")
+                  elif isinstance(notes, dict):
+                      for cat, items in notes.items():
+                          notes_lines.append(f"\n#### {cat}")
+                          for it in (items if isinstance(items, list) else [items]):
+                              notes_lines.append(f"- {it}")
+
+          if notes_lines:
+              notes_path.write_text("\n".join(notes_lines).strip() + "\n", encoding="utf-8")
+
+          is_pre = any(tok in version.lower() for tok in ("alpha", "beta", "rc"))
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write("should_release=true\n")
+              fh.write(f"tag={tag}\n")
+              fh.write(f"prerelease={'true' if is_pre else 'false'}\n")
+              fh.write(f"has_notes={'true' if notes_path.exists() else 'false'}\n")
+
+      - name: Create Tag & GitHub Release
+        if: steps.ver.outputs.should_release == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${{ steps.ver.outputs.tag }}"
+          FLAGS="--title $TAG"
+          if [ "${{ steps.ver.outputs.prerelease }}" = "true" ]; then
+            FLAGS="$FLAGS --prerelease"
+          fi
+          if [ "${{ steps.ver.outputs.has_notes }}" = "true" ]; then
+            gh release create "$TAG" $FLAGS --target "$GITHUB_SHA" --notes-file release_notes.md
+          else
+            gh release create "$TAG" $FLAGS --target "$GITHUB_SHA" --generate-notes
+          fi
