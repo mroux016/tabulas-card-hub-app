@@ -1655,6 +1655,7 @@ def write_job_state(
     paused_at_epoch: Optional[float] = None,
     total_paused_seconds: Optional[float] = None,
     sub_total_paused_seconds: Optional[float] = None,
+    extra_fields: Optional[dict] = None,
 ):
     """Atomic job state writer preventing half-written JSON reads by the live UI poller."""
     ensure_directories()
@@ -1866,6 +1867,10 @@ def write_job_state(
         "cloudflare_alert_id": cf_alert_id,
         "cloudflare_captcha_reason": cf_reason,
     }
+    if isinstance(extra_fields, dict) and extra_fields:
+        for ek, ev in extra_fields.items():
+            if ek not in state_payload:
+                state_payload[ek] = ev
     _atomic_write_json_file(get_lane_state_file(lane), state_payload)
     _atomic_write_json_file(ACTIVE_JOB_STATE_FILE, state_payload)
 
@@ -2487,7 +2492,8 @@ def run_background_job_from_file(payload_path: Path):
                             cp_tracker["batch_name"] = _bn
                             cp_tracker["done"] = max(c_i, cards_done_all)
                             cp_tracker["total"] = max(t_i, tot_all_dyn)
-                            rev_badge = " | 🚩 Review" if str(rec.get("Needs_Review", "")).lower() == "true" else ""
+                            from Core.batch_processor import format_review_badge
+                            rev_badge = format_review_badge(rec)
                             vis_pct_str = _fmt_vis_pct(rec)
                             card_line = (
                                 f"[{c_i}/{t_i}] SKU {rec.get('SKU','')} — {rec.get('Set','')} {rec.get('Card_Number','')} "
@@ -2616,11 +2622,12 @@ def run_background_job_from_file(payload_path: Path):
                 def _on_reid_card(c_i: int, t_i: int, rec: dict):
                     sku_v = str(rec.get("SKU") or "").strip()
                     _record_completed_key(sku_v)
+                    from Core.batch_processor import format_review_badge
                     msg_l = (
                         f"[{c_i}/{t_i}] Re-Identified SKU {sku_v} — {rec.get('Set','')} {rec.get('Card_Number','')} "
                         f"{rec.get('Player','')} [{rec.get('Subset_Parallel','Base')}] | OCR {rec.get('OCR_Confidence','0')} | "
                         f"Vis {_fmt_vis_pct(rec)}"
-                        f"{' | 🚩 Review' if str(rec.get('Needs_Review','')).lower() == 'true' else ''}"
+                        f"{format_review_badge(rec)}"
                     )
                     cp_tracker["done"] = len(cp_tracker["completed_keys"])
                     cp_tracker["total"] = max(t_i, len(raw_sel_skus), cp_tracker["done"])
@@ -2954,6 +2961,9 @@ def run_background_job_from_file(payload_path: Path):
             state_tracker["total_cards"] = total_cards_all
             cards_done_all = 0
             committed_batches_ok = 0
+            commit_archived_all = True
+            commit_archive_paths: list[dict] = []
+            commit_archive_warnings: list[str] = []
 
             _worker_log_cb(
                 f"🎉 Starting Commit to Inventory across {total_batches_cnt} batch(es) "
@@ -3053,11 +3063,25 @@ def run_background_job_from_file(payload_path: Path):
                 )
                 if res_one.get("success"):
                     committed_batches_ok += 1
+                    if move_imgs and not res_one.get("archived", False):
+                        commit_archived_all = False
+                    if isinstance(res_one.get("archive_paths"), dict):
+                        commit_archive_paths.append({"batch_name": bn, **res_one["archive_paths"]})
+                    warn_one = str(res_one.get("archive_warning") or "").strip()
+                    if warn_one:
+                        commit_archive_warnings.append(f"{bn}: {warn_one}")
+                        _worker_log_cb(f"⚠️ Archive Warning on '{bn}': {warn_one}")
                 else:
                     _worker_log_cb(f"⚠️ Failed committing batch '{bn}': {res_one.get('error')}")
 
             if committed_batches_ok == 0:
                 raise RuntimeError("No batches were successfully committed.")
+
+            state_tracker["extra_fields"] = {
+                "archived": bool(move_imgs and commit_archived_all and not commit_archive_warnings),
+                "archive_paths": commit_archive_paths,
+                "archive_warning": "; ".join(commit_archive_warnings),
+            }
 
             try:
                 from Core.sales_engine import recalculate_sales_strategy_from_cache
@@ -3306,6 +3330,7 @@ def run_background_job_from_file(payload_path: Path):
                 completed_cards=int(state_tracker.get("completed_cards") or 0),
                 total_cards=int(state_tracker.get("total_cards") or 0),
                 total_paused_seconds=tot_p_fin,
+                extra_fields=state_tracker.get("extra_fields") if isinstance(state_tracker.get("extra_fields"), dict) else None,
             )
             append_job_log(f"🛑 Job stopped cooperatively ({title}, PID {my_pid}) after {el_fmt}.", lane=target_lane, run_log_file=run_log_path)
         else:
@@ -3323,6 +3348,7 @@ def run_background_job_from_file(payload_path: Path):
                 completed_cards=int(state_tracker.get("completed_cards") or 0),
                 total_cards=int(state_tracker.get("total_cards") or 0),
                 total_paused_seconds=tot_p_fin,
+                extra_fields=state_tracker.get("extra_fields") if isinstance(state_tracker.get("extra_fields"), dict) else None,
             )
             append_job_log(f"FINISHED [OK]: {title} (PID {my_pid}) | Elapsed: {el_fmt} ({total_el_s}s).", lane=target_lane, run_log_file=run_log_path)
     except _CooperativeJobStop:

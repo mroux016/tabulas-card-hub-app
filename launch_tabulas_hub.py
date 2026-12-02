@@ -4895,6 +4895,51 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                     return
 
                 est_cards = max(1, sum(counts_by_name.get(bn, 0) for bn in valid_names))
+                sync_mode = bool(payload.get("sync", False))
+                if sync_mode:
+                    from Core.database import commit_batch_to_inventory_v2
+
+                    committed_cards_tot = 0
+                    committed_batches_ok = 0
+                    moved_images_tot = 0
+                    archived_all = True
+                    archive_paths_map: dict[str, Any] = {}
+                    archive_warnings: list[str] = []
+                    for bn in valid_names:
+                        res_one = commit_batch_to_inventory_v2(
+                            BATCHES_DIR / bn,
+                            move_images_and_archive=move_imgs,
+                            recalculate_sales_strategy=False,
+                        )
+                        if res_one.get("success"):
+                            committed_batches_ok += 1
+                            committed_cards_tot += int(res_one.get("committed_cards") or 0)
+                            moved_images_tot += int(res_one.get("moved_images") or 0)
+                            if move_imgs and not res_one.get("archived", False):
+                                archived_all = False
+                            archive_paths_map[bn] = res_one.get("archive_paths") or {}
+                            w_one = str(res_one.get("archive_warning") or "").strip()
+                            if w_one:
+                                archive_warnings.append(f"{bn}: {w_one}")
+                        else:
+                            archive_warnings.append(f"{bn}: {res_one.get('error') or 'Commit failed'}")
+                            archived_all = False
+
+                    archive_warning_str = "; ".join(archive_warnings)
+                    self._send_json({
+                        "success": committed_batches_ok > 0,
+                        "asyncJob": False,
+                        "batchNames": valid_names,
+                        "committed_batches": committed_batches_ok,
+                        "committed_cards": committed_cards_tot,
+                        "moved_images": moved_images_tot,
+                        "archived": bool(move_imgs and archived_all and not archive_warning_str),
+                        "archive_paths": archive_paths_map,
+                        "archive_warning": archive_warning_str,
+                        "batches": _discover_uncommitted_batches(),
+                    })
+                    return
+
                 job_title = (
                     f"Commit to Inventory ({valid_names[0]} • {est_cards:,} cards)"
                     if len(valid_names) == 1
@@ -4922,6 +4967,7 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                     "asyncJob": True,
                     "batchNames": valid_names,
                     "estimatedCards": est_cards,
+                    "archiveEnabled": move_imgs,
                     **res_job,
                     "lanes": _get_live_lanes_and_logs(),
                 })

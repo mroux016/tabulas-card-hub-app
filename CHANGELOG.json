@@ -3,6 +3,28 @@
   "product": "Tabulas Card Hub",
   "releases": [
     {
+      "version": "0.27.0-beta.5",
+      "date": "2026-12-02",
+      "title": "Batch Speedup, Tight Visual-ID Crops, False Review Flag Fixes & Hardened Post-Commit Archival",
+      "summary": "Eliminates the 8-15s preprocess PNG/orientation bottleneck and 56-101s Tier 3 Chrome parallel stalls via tight 0%-margin visual-ID crops, zero-reencode raw backups, fast lossless PNG writes, batch-learned orientation fast-path, and persistent per-set parallel embedding caches; fixes false Review flags on Tier 2 confirmed Base cards with explicit review-reason logging and folder-vs-prefix holder mismatch warnings; and fixes cross-drive post-commit batch archival with explicit status and UI warnings.",
+      "sections": {
+        "Features & Improvements": [
+          "Tight 0%-Margin Visual-ID Crops (Core/image_deskew.py, Core/vision_grader.py, Core/batch_processor.py): Decoupled visual embedding / DINOv2 / Tier 2 & Tier 4 matching from the 5.5% uniform display/grading crop via extract_tight_card_crop so white scanner bed & sleeve glare never dilute cosine similarity.",
+          "Fast Lossless PNG & Raw Backup I/O + Batch-Learned Orientation Fast-Path: Switched ensure_raw_original_backup and _save_raw_original_once to zero-reencode shutil.copy2 + atomic os.replace, switched working PNG writes to fast lossless compress_level=1 (optimize=False), and added batch-learned orientation fast-path so subsequent fanfold cards test the learned rotation first (1 pass instead of 4).",
+          "Persistent Per-Set Chrome Parallel Embedding Cache & Slow-Card Timing Diagnostics: Shared a process-wide PatchEmbeddingExtractor + ZeroShotParallelInferencer with a 4,096-entry path-keyed LRU ref cache, cached set-level peer paths & candidate RGB thumbnails, replaced _LAZY_VEC_CACHE wipe-at-2500 with a 12,000-entry LRU, capped worst-case Tier 4/5 sweeps when OCR locks the same card twice, and logged per-phase timing breakdowns whenever a card exceeds 15s.",
+          "Folder vs. Prefix Holder Mismatch Warning & Explicit Review Reasons: Added one-line batch-start warning when a folder name (e.g. Toploaders - ...) conflicts with explicit filename prefixes (PS_), and included concise review reasons directly in verbose Review log lines (e.g. | 🚩 Review (low_vis_sim))."
+        ],
+        "UI & Workflow": [
+          "Explicit Archival Status & Warning Toasts (launch_tabulas_hub.py, cli.py, App.jsx): Surfaced archived, archive_paths, and archive_warning across sync and async batch commits and added a clear Batch Archive Warning toast in App.jsx whenever archival encounters an error or leaves unresolved orphan scans in Incoming_Scans.",
+          "Actionable Batch Monitor Logs: Added concise Review reason badges (| 🚩 Review (<reason>)), batch-start folder-vs-prefix holder mismatch warnings, and per-phase timing breakdowns for any card exceeding 15 seconds."
+        ],
+        "Bug Fixes": [
+          "Fixed False Review Flags on Tier 2 Confirmed Base Cards: Extended the Base ambiguity guard to cover T2_VisualConfirmed cards (matching T1_OCR_Lock) and fixed Tier 2 & Tier 3 to prefer Base over alphabetical parallels when verifying Base cards.",
+          "Fixed Post-Commit Batch Archival Across Drives & Sanitized Folder Names: Resolved sanitized batch folder names back to original Incoming_Scans folders (via batch_ingest_report.json, Source_Batch, and sanitized matching), replaced silent rmtree(ignore_errors=True) with copy-verify-delete + retry + timestamped collision handling, guarded source archival when unresolved orphans/uncommitted units remain, and surfaced explicit archived / archive_paths / archive_warning status with UI warning toasts."
+        ]
+      }
+    },
+    {
       "version": "0.27.0-beta.4",
       "date": "2026-12-01",
       "title": "Marketplace Automation Foundation: Pluggable Connectors, Listing Queue & Scheduler, Auto-Repricing Engine, and CollX Messaging Hub",

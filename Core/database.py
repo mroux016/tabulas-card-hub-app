@@ -232,45 +232,102 @@ def _carry_raw_original_image(
         return False
 
 
-def _safe_archive_directory(src_dir: Path, dst_dir: Path) -> Path:
-    """Moves a directory into Archive without crashing on Windows/OneDrive file locks."""
+def _make_collision_safe_archive_path(dst_dir: Path) -> Path:
+    """Returns a non-colliding archive destination path, appending a timestamp (and counter if needed)."""
+    dst_dir = Path(dst_dir)
+    if not dst_dir.exists():
+        return dst_dir
+    ts_suf = datetime.now().strftime("%Y%m%d_%H%M%S")
+    cand = dst_dir.parent / f"{dst_dir.name}_{ts_suf}"
+    idx = 1
+    while cand.exists():
+        cand = dst_dir.parent / f"{dst_dir.name}_{ts_suf}_{idx}"
+        idx += 1
+    return cand
+
+
+def _is_same_filesystem(path_a: Path, path_b: Path) -> bool:
+    """Returns True when `path_a` and `path_b` reside on the same drive / filesystem."""
+    try:
+        a_res = Path(path_a).resolve()
+        b_parent = Path(path_b).parent.resolve()
+        if os.name == "nt":
+            return bool(a_res.drive and b_parent.drive and a_res.drive.lower() == b_parent.drive.lower())
+        return a_res.stat().st_dev == b_parent.stat().st_dev
+    except Exception:
+        return False
+
+
+def _verify_copied_tree(src_dir: Path, dst_dir: Path) -> tuple[bool, str]:
+    """Verifies every file under `src_dir` exists under `dst_dir` with matching byte size."""
+    try:
+        for item in src_dir.rglob("*"):
+            if not item.is_file():
+                continue
+            rel = item.relative_to(src_dir)
+            dst_item = dst_dir / rel
+            if not dst_item.is_file():
+                return False, f"Missing archived file: {rel}"
+            if dst_item.stat().st_size != item.stat().st_size:
+                return False, f"Size mismatch on archived file: {rel}"
+        return True, ""
+    except Exception as exc:
+        return False, f"Verification error: {exc}"
+
+
+def _archive_directory_atomic(
+    src_dir: Path,
+    dst_dir: Path,
+    retries: int = 4,
+) -> tuple[bool, Optional[Path], str]:
+    """
+    Cross-drive-safe atomic directory archival (`C:`/`D:` -> `F:` or same drive):
+      - Collision-safe timestamped target naming when `dst_dir` already exists.
+      - Same-drive fast `shutil.move` with retry on transient Windows locks.
+      - Cross-drive (or fallback) copy-verify-delete (`shutil.copytree(..., copy_function=shutil.copy2)`
+        -> full file/size verification -> retried `shutil.rmtree` clearing read-only attributes).
+      - NEVER silently reports success if source deletion fails or copy verification fails.
+    Returns `(ok, final_dst_path, warning_msg)`.
+    """
     src_dir = Path(src_dir)
     dst_dir = Path(dst_dir)
-    if not src_dir.exists():
-        return dst_dir
+    if not src_dir.exists() or not src_dir.is_dir():
+        return False, None, f"Source directory does not exist: {src_dir}"
 
-    dst_dir.parent.mkdir(parents=True, exist_ok=True)
-    if dst_dir.exists():
-        dst_dir = dst_dir.parent / f"{dst_dir.name}_{datetime.now().strftime('%H%M%S')}"
+    try:
+        dst_dir.parent.mkdir(parents=True, exist_ok=True)
+        final_dst = _make_collision_safe_archive_path(dst_dir)
+    except Exception as exc:
+        return False, None, f"Could not prepare archive destination for '{src_dir.name}': {exc}"
 
     gc.collect()
     _clear_readonly_flag(src_dir)
 
-    try:
-        os.rename(str(src_dir), str(dst_dir))
-        return dst_dir
-    except Exception:
-        pass
-
-    dst_dir.mkdir(parents=True, exist_ok=True)
-    for item in sorted(src_dir.rglob("*")):
-        if item.is_file():
-            rel = item.relative_to(src_dir)
-            target_p = dst_dir / rel
-            _safe_move_file(item, target_p)
-
-    manifest_leftover = src_dir / "Batch_Inventory_Manifest.csv"
-    if manifest_leftover.exists():
-        try:
-            _clear_readonly_flag(manifest_leftover)
-            manifest_leftover.unlink()
-        except Exception:
+    # 1. Same-drive fast path via shutil.move with brief retries on transient locks
+    if _is_same_filesystem(src_dir, final_dst):
+        for attempt in range(max(1, int(retries))):
             try:
-                manifest_leftover.rename(src_dir / "_COMMITTED_Manifest.bak")
+                shutil.move(str(src_dir), str(final_dst))
+                if final_dst.exists() and not src_dir.exists():
+                    return True, final_dst, ""
             except Exception:
-                pass
+                gc.collect()
+                _clear_readonly_flag(src_dir)
+                time.sleep(0.15 * (attempt + 1))
 
-    for attempt in range(4):
+    # 2. Cross-drive / fallback copy-verify-delete
+    try:
+        final_dst = _make_collision_safe_archive_path(dst_dir)
+        shutil.copytree(str(src_dir), str(final_dst), copy_function=shutil.copy2, dirs_exist_ok=False)
+    except Exception as exc:
+        return False, None, f"Failed copying '{src_dir.name}' to archive '{final_dst}': {exc}"
+
+    ok_ver, ver_err = _verify_copied_tree(src_dir, final_dst)
+    if not ok_ver:
+        return False, final_dst, f"Archive copy verification failed for '{src_dir.name}': {ver_err}"
+
+    last_rm_err: Optional[Exception] = None
+    for attempt in range(max(1, int(retries))):
         try:
             def _on_rm_error(func, p, _exc):
                 try:
@@ -279,21 +336,31 @@ def _safe_archive_directory(src_dir: Path, dst_dir: Path) -> Path:
                 except Exception:
                     pass
 
+            _clear_readonly_flag(src_dir)
             shutil.rmtree(str(src_dir), onexc=_on_rm_error)
             if not src_dir.exists():
-                break
-        except Exception:
+                return True, final_dst, ""
+        except Exception as rm_exc:
+            last_rm_err = rm_exc
             gc.collect()
-            time.sleep(0.25 * (attempt + 1))
+            time.sleep(0.15 * (attempt + 1))
 
-    if src_dir.exists():
-        try:
-            with open(src_dir / "_COMMITTED.lock", "w", encoding="utf-8") as f:
-                f.write(datetime.now().isoformat())
-        except Exception:
-            pass
+    if not src_dir.exists():
+        return True, final_dst, ""
 
-    return dst_dir
+    warn_msg = (
+        f"Archived copy verified at '{final_dst}', but could not remove source folder '{src_dir}'"
+        + (f": {last_rm_err}" if last_rm_err else " (files may still be open/locked)")
+    )
+    return False, final_dst, warn_msg
+
+
+def _safe_archive_directory(src_dir: Path, dst_dir: Path) -> Path:
+    """Moves a directory into Archive without crashing on Windows/OneDrive file locks."""
+    ok, final_dst, _warn = _archive_directory_atomic(src_dir, dst_dir)
+    if final_dst is not None:
+        return final_dst
+    return Path(dst_dir)
 
 
 # ==============================================================================
@@ -1897,19 +1964,55 @@ def commit_batch_to_inventory(
         except Exception:
             pass
 
+    archived_scans = False
+    archived_batch = False
+    archive_warnings: list[str] = []
+    archive_paths: dict[str, Any] = {"batch": None, "scans": []}
+
     if move_images_and_archive:
-        source_batches = set(df["Source_Batch"].dropna().unique()) if "Source_Batch" in df.columns else set()
-        for sb_name in source_batches:
-            if not sb_name:
+        ingest_report_v1 = _load_batch_ingest_report(batch_dir)
+        # Mark committed immediately before archive moves so UI never sees a ghost batch
+        try:
+            (batch_dir / "_COMMITTED.lock").write_text(
+                f"Committed {len(df)} cards to Inventory.csv on {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n",
+                encoding="utf-8",
+            )
+        except Exception:
+            pass
+
+        src_dirs_v1 = _resolve_source_scan_dirs_for_batch(
+            batch_dir=batch_dir,
+            batch_df=df,
+            input_path=INPUT_PATH,
+            fallback_scan_path=FALLBACK_SCAN_PATH,
+            ingest_report=ingest_report_v1,
+        )
+        for src_scan_dir in src_dirs_v1:
+            ready_ok, ready_warn = _check_source_scan_dir_ready_for_archive(src_scan_dir, batch_dir, df)
+            if not ready_ok:
+                archive_warnings.append(ready_warn)
                 continue
-            src_pdf_dir = INPUT_PATH / sb_name
-            if src_pdf_dir.exists() and src_pdf_dir.is_dir() and src_pdf_dir != INPUT_PATH:
-                ARCHIVE_SCAN_PATH.mkdir(parents=True, exist_ok=True)
-                _safe_archive_directory(src_pdf_dir, ARCHIVE_SCAN_PATH / sb_name)
+            ARCHIVE_SCAN_PATH.mkdir(parents=True, exist_ok=True)
+            ok_s, dst_s, warn_s = _archive_directory_atomic(src_scan_dir, ARCHIVE_SCAN_PATH / src_scan_dir.name)
+            if dst_s is not None:
+                archive_paths["scans"].append(str(dst_s))
+            if ok_s:
+                archived_scans = True
+            elif warn_s:
+                archive_warnings.append(warn_s)
 
         if batch_dir.exists() and batch_dir not in (BATCHES_DIR, INVENTORY_DIR):
             PROCESSED_ARCHIVE_DIR.mkdir(parents=True, exist_ok=True)
-            _safe_archive_directory(batch_dir, PROCESSED_ARCHIVE_DIR / batch_dir.name)
+            ok_b, dst_b, warn_b = _archive_directory_atomic(batch_dir, PROCESSED_ARCHIVE_DIR / batch_dir.name)
+            if dst_b is not None:
+                archive_paths["batch"] = str(dst_b)
+            if ok_b:
+                archived_batch = True
+            elif warn_b:
+                archive_warnings.append(warn_b)
+
+    archive_warning_str = "; ".join(w for w in archive_warnings if w)
+    archived_ok = bool(move_images_and_archive and archived_batch and not archive_warning_str)
 
     return {
         "committed_cards": len(df),
@@ -1917,6 +2020,11 @@ def commit_batch_to_inventory(
         "overrides_applied": overrides_applied,
         "renamed_sets": renamed_sets,
         "skus": df["SKU"].tolist(),
+        "archived": archived_ok,
+        "archived_batch": archived_batch,
+        "archived_scans": archived_scans,
+        "archive_paths": archive_paths,
+        "archive_warning": archive_warning_str,
     }
 
 
@@ -1950,22 +2058,178 @@ def _safe_move_file_overwrite(src: Path, dst: Path) -> bool:
 
 def _safe_archive_folder_move(src_dir: Path, dst_dir: Path) -> bool:
     """
-    Safely archives a folder (e.g. D: -> F:) without ever throwing `shutil.Error: Destination already exists`
-    or failing a commit due to a Windows Explorer lock.
+    Safely archives a folder (e.g. D: -> F:) with copy-verify-delete and collision-safe
+    timestamped target naming. Returns True only when source folder is fully moved/removed.
     """
-    if not src_dir.exists() or not src_dir.is_dir():
-        return False
+    ok, _final_dst, _warn = _archive_directory_atomic(src_dir, dst_dir)
+    return bool(ok)
+
+
+def _load_batch_ingest_report(batch_dir: Path) -> dict:
+    """Safely loads `batch_ingest_report.json` from `batch_dir` if present."""
+    rep_p = Path(batch_dir) / "batch_ingest_report.json"
+    if not rep_p.is_file():
+        return {}
     try:
-        dst_dir.parent.mkdir(parents=True, exist_ok=True)
-        final_dst = dst_dir
-        if final_dst.exists():
-            ts_suf = datetime.now().strftime("%Y%m%d_%H%M%S")
-            final_dst = dst_dir.parent / f"{dst_dir.name}_{ts_suf}"
-        shutil.copytree(str(src_dir), str(final_dst), dirs_exist_ok=True)
-        shutil.rmtree(str(src_dir), ignore_errors=True)
-        return True
+        raw = json.loads(rep_p.read_text(encoding="utf-8-sig"))
+        return raw if isinstance(raw, dict) else {}
     except Exception:
-        return False
+        return {}
+
+
+def _resolve_source_scan_dirs_for_batch(
+    batch_dir: Path,
+    batch_df: pd.DataFrame,
+    input_path: Path,
+    fallback_scan_path: Optional[Path] = None,
+    ingest_report: Optional[dict] = None,
+) -> list[Path]:
+    """
+    Resolves the original `Incoming_Scans/<batch>` source folder(s) corresponding to a
+    processed staging folder in `BATCHES_DIR`, handling sanitized vs. unsanitized folder
+    names (e.g. `Toploaders_-_2026_Chrome` <-> `Toploaders - 2026 Chrome`).
+    Never returns `input_path` or `fallback_scan_path` itself.
+    """
+    batch_dir = Path(batch_dir)
+    input_root = Path(input_path)
+    roots: list[Path] = [input_root]
+    if fallback_scan_path is not None:
+        roots.append(Path(fallback_scan_path))
+
+    resolved_roots: set[Path] = set()
+    for r in roots:
+        try:
+            resolved_roots.add(r.resolve())
+        except Exception:
+            resolved_roots.add(r)
+
+    def _is_valid_sub_dir(cand: Path) -> bool:
+        try:
+            if not cand.exists() or not cand.is_dir():
+                return False
+            c_res = cand.resolve()
+            if c_res in resolved_roots:
+                return False
+            # Must be inside one of the scan roots (never arbitrary system folders)
+            return any(rr in c_res.parents for rr in resolved_roots)
+        except Exception:
+            return False
+
+    candidates: list[Path] = []
+    seen_res: set[Path] = set()
+
+    def _add_cand(p: Optional[Path]) -> None:
+        if p is None or not _is_valid_sub_dir(p):
+            return
+        try:
+            rp = p.resolve()
+        except Exception:
+            rp = p
+        if rp not in seen_res:
+            seen_res.add(rp)
+            candidates.append(p)
+
+    # 1. Exact `source_folder` recorded in `batch_ingest_report.json`
+    rep = ingest_report if isinstance(ingest_report, dict) else {}
+    rep_src = str(rep.get("source_folder") or "").strip()
+    if rep_src:
+        _add_cand(Path(rep_src))
+    rep_bn = str(rep.get("batch_name") or "").strip()
+    if rep_bn:
+        for r in roots:
+            _add_cand(r / rep_bn)
+
+    # 2. Unique `Source_Batch` values in manifest CSV
+    if isinstance(batch_df, pd.DataFrame) and "Source_Batch" in batch_df.columns:
+        for sb_val in batch_df["Source_Batch"].dropna().unique().tolist():
+            sb_name = str(sb_val or "").strip()
+            if sb_name:
+                for r in roots:
+                    _add_cand(r / sb_name)
+
+    # 3. Exact `batch_dir.name` inside scan roots
+    for r in roots:
+        _add_cand(r / batch_dir.name)
+
+    # 4. Sanitized-name match against immediate subfolders (fixes spaces/punctuation -> `_`)
+    if not candidates:
+        target_san = sanitize_filename_part(batch_dir.name).lower()
+        for r in roots:
+            if not r.exists() or not r.is_dir():
+                continue
+            try:
+                for sub in r.iterdir():
+                    if not sub.is_dir():
+                        continue
+                    if sub.name.lower() in ("archive", "archive_flatbed_sheets") or sub.name.startswith("."):
+                        continue
+                    if sanitize_filename_part(sub.name).lower() == target_san:
+                        _add_cand(sub)
+            except Exception:
+                pass
+
+    return candidates
+
+
+def _check_source_scan_dir_ready_for_archive(
+    src_dir: Path,
+    batch_dir: Path,
+    batch_df: pd.DataFrame,
+) -> tuple[bool, str]:
+    """
+    Verifies a source `Incoming_Scans/<batch>` folder has no remaining unresolved orphan
+    scans or uncommitted scan units before archiving it out of `Incoming_Scans`.
+    """
+    try:
+        from Core.batch_processor import pair_scan_folder_inputs
+
+        units, orphans = pair_scan_folder_inputs(src_dir)
+    except Exception:
+        return True, ""
+
+    if orphans:
+        return (
+            False,
+            f"Source scan folder '{src_dir.name}' has {len(orphans)} unresolved orphan scan(s); kept in Incoming_Scans.",
+        )
+
+    committed_keys: set[str] = set()
+    if isinstance(batch_df, pd.DataFrame):
+        for col_s in ("Source_PDF", "Source_File", "PDF_File", "Original_PDF"):
+            if col_s in batch_df.columns:
+                for val in batch_df[col_s].dropna().tolist():
+                    s_v = str(val or "").strip().lower()
+                    if s_v:
+                        committed_keys.add(s_v)
+                        if "+" not in s_v:
+                            committed_keys.add(Path(s_v).name.lower())
+
+    cp_file = Path(batch_dir) / ".processed_pdfs.json"
+    if cp_file.is_file():
+        try:
+            cp_raw = json.loads(cp_file.read_text(encoding="utf-8-sig"))
+            if isinstance(cp_raw, dict):
+                for k_cp in cp_raw.keys():
+                    k_low = str(k_cp or "").strip().lower()
+                    if k_low:
+                        committed_keys.add(k_low)
+        except Exception:
+            pass
+
+    if committed_keys and units:
+        remaining = [
+            u
+            for u in units
+            if u.source_key.lower() not in committed_keys
+            and u.front_path.name.lower() not in committed_keys
+        ]
+        if remaining:
+            return (
+                False,
+                f"Source scan folder '{src_dir.name}' still has {len(remaining)} uncommitted scan unit(s); kept in Incoming_Scans.",
+            )
+
+    return True, ""
 
 
 def remove_cards_from_batch(
@@ -2222,17 +2486,24 @@ def commit_batch_to_inventory_v2(
       - Feeds confirmed non-empty Front card scans into `LocalScannerPrototypeBank` (self-learning loop).
     """
     from Core.config import (
-        ARCHIVE_SCAN_PATH,
-        INPUT_PATH,
+        ARCHIVE_SCAN_PATH as _CFG_ARCHIVE_SCAN_PATH,
+        FALLBACK_SCAN_PATH as _CFG_FALLBACK_SCAN_PATH,
+        INPUT_PATH as _CFG_INPUT_PATH,
         INVENTORY_COLUMNS,
-        PROCESSED_ARCHIVE_DIR,
-        REVIEWED_CARDS_DIR,
+        PROCESSED_ARCHIVE_DIR as _CFG_PROCESSED_ARCHIVE_DIR,
+        REVIEWED_CARDS_DIR as _CFG_REVIEWED_CARDS_DIR,
         ensure_directories,
         format_print_run,
         sanitize_filename_part,
     )
 
     ensure_directories()
+    eff_input_path = _CFG_INPUT_PATH
+    eff_fallback_scan_path = _CFG_FALLBACK_SCAN_PATH
+    eff_archive_scan_path = _CFG_ARCHIVE_SCAN_PATH
+    eff_processed_archive_dir = _CFG_PROCESSED_ARCHIVE_DIR
+    eff_reviewed_cards_dir = _CFG_REVIEWED_CARDS_DIR
+
     batch_dir = Path(batch_dir)
     batch_name = batch_dir.name
     man_p = batch_dir / "Batch_Inventory_Manifest.csv"
@@ -2243,8 +2514,9 @@ def commit_batch_to_inventory_v2(
     if batch_df.empty:
         return {"success": False, "batch_name": batch_name, "committed_cards": 0, "error": f"Batch '{batch_name}' has 0 cards to commit."}
 
-    # Capture batch_geometry_manifest.json before batch_dir is archived so scanner_source survives archive move
+    # Capture batch_geometry_manifest.json & batch_ingest_report.json BEFORE batch_dir is archived
     geom_manifest = _load_batch_geometry_manifest(batch_dir)
+    ingest_report = _load_batch_ingest_report(batch_dir)
 
     prev_inv_df = load_inventory_df()
     existing_skus: set[str] = set()
@@ -2280,7 +2552,7 @@ def commit_batch_to_inventory_v2(
         tm_n = str(r.get("Team") or "").strip()
         pr_n = "" if canonical_subset_key(sub_n, set_n) == "BASE" else format_print_run(r.get("Print_Run") or r.get("Print Run") or "")
 
-        dest_set_dir = REVIEWED_CARDS_DIR / sanitize_filename_part(set_n)
+        dest_set_dir = eff_reviewed_cards_dir / sanitize_filename_part(set_n)
         dest_set_dir.mkdir(parents=True, exist_ok=True)
         old_f_v2 = str(r.get("Front_File") or "").strip()
         old_b_v2 = str(r.get("Back_File") or "").strip()
@@ -2424,15 +2696,49 @@ def commit_batch_to_inventory_v2(
 
     archived_scans = False
     archived_batch = False
+    archive_warnings: list[str] = []
+    archive_paths: dict[str, Any] = {"batch": None, "scans": []}
     if move_images_and_archive:
-        raw_scan_dir = INPUT_PATH / batch_name
-        if raw_scan_dir.exists() and raw_scan_dir.is_dir():
+        src_scan_dirs = _resolve_source_scan_dirs_for_batch(
+            batch_dir=batch_dir,
+            batch_df=batch_df,
+            input_path=eff_input_path,
+            fallback_scan_path=eff_fallback_scan_path,
+            ingest_report=ingest_report,
+        )
+        for raw_scan_dir in src_scan_dirs:
+            ready_ok, ready_warn = _check_source_scan_dir_ready_for_archive(raw_scan_dir, batch_dir, batch_df)
+            if not ready_ok:
+                archive_warnings.append(ready_warn)
+                if log_cb:
+                    log_cb(f"  ⚠️ {ready_warn}")
+                continue
             if log_cb:
-                log_cb(f"  📦 Archiving raw scanner PDFs -> {ARCHIVE_SCAN_PATH / batch_name} ...")
-            archived_scans = _safe_archive_folder_move(raw_scan_dir, ARCHIVE_SCAN_PATH / batch_name)
+                log_cb(f"  📦 Archiving raw scanner folder '{raw_scan_dir.name}' -> {eff_archive_scan_path / raw_scan_dir.name} ...")
+            ok_s, dst_s, warn_s = _archive_directory_atomic(raw_scan_dir, eff_archive_scan_path / raw_scan_dir.name)
+            if dst_s is not None:
+                archive_paths["scans"].append(str(dst_s))
+            if ok_s:
+                archived_scans = True
+            elif warn_s:
+                archive_warnings.append(warn_s)
+                if log_cb:
+                    log_cb(f"  ⚠️ Archive warning (raw scans): {warn_s}")
+
         if log_cb:
-            log_cb(f"  📦 Archiving committed batch folder -> {PROCESSED_ARCHIVE_DIR / batch_name} ...")
-        archived_batch = _safe_archive_folder_move(batch_dir, PROCESSED_ARCHIVE_DIR / batch_name)
+            log_cb(f"  📦 Archiving committed batch folder -> {eff_processed_archive_dir / batch_name} ...")
+        ok_b, dst_b, warn_b = _archive_directory_atomic(batch_dir, eff_processed_archive_dir / batch_name)
+        if dst_b is not None:
+            archive_paths["batch"] = str(dst_b)
+        if ok_b:
+            archived_batch = True
+        elif warn_b:
+            archive_warnings.append(warn_b)
+            if log_cb:
+                log_cb(f"  ⚠️ Archive warning (batch folder): {warn_b}")
+
+    archive_warning_str = "; ".join(w for w in archive_warnings if w)
+    archived_ok = bool(move_images_and_archive and archived_batch and not archive_warning_str)
 
     # Self-learning loop: feed confirmed Front scans into LocalScannerPrototypeBank (non-blocking)
     prototypes_recorded = 0
@@ -2459,12 +2765,14 @@ def commit_batch_to_inventory_v2(
 
             candidate_paths: list[Path] = []
             if synced_front_fn:
-                candidate_paths.append(REVIEWED_CARDS_DIR / sanitize_filename_part(final_set) / synced_front_fn)
+                candidate_paths.append(eff_reviewed_cards_dir / sanitize_filename_part(final_set) / synced_front_fn)
             if init_front_fn:
-                candidate_paths.append(REVIEWED_CARDS_DIR / sanitize_filename_part(cand["set_name"]) / init_front_fn)
+                candidate_paths.append(eff_reviewed_cards_dir / sanitize_filename_part(cand["set_name"]) / init_front_fn)
             if old_front_fn:
                 candidate_paths.append(batch_dir / old_front_fn)
-                candidate_paths.append(PROCESSED_ARCHIVE_DIR / batch_name / old_front_fn)
+                if archive_paths.get("batch"):
+                    candidate_paths.append(Path(archive_paths["batch"]) / old_front_fn)
+                candidate_paths.append(eff_processed_archive_dir / batch_name / old_front_fn)
 
             proto_items.append({
                 "orig_sku": cand["orig_sku"],
@@ -2515,8 +2823,11 @@ def commit_batch_to_inventory_v2(
         "batch_name": batch_name,
         "committed_cards": len(new_rows),
         "moved_images": moved_images,
+        "archived": archived_ok,
         "archived_scans": archived_scans,
         "archived_batch": archived_batch,
+        "archive_paths": archive_paths,
+        "archive_warning": archive_warning_str,
         "prototypes_recorded": prototypes_recorded,
         "sales_strategy_recalculated": bool(sales_strategy_res and sales_strategy_res.get("success")),
         "sales_strategy_summary": (sales_strategy_res or {}).get("summary", {}),

@@ -46,6 +46,8 @@ _IMAGENET_MEAN = np.array([0.485, 0.456, 0.406], dtype=np.float32).reshape(1, 3,
 _IMAGENET_STD = np.array([0.229, 0.224, 0.225], dtype=np.float32).reshape(1, 3, 1, 1)
 
 _TAXONOMY_CACHE: dict[str, dict[str, Any]] = {}
+_PHRASE_TABLE_CACHE: OrderedDict[tuple[int, str, int], tuple[list[tuple[str, str, re.Pattern[str]]], list[tuple[str, str, re.Pattern[str]]]]] = OrderedDict()
+_PHRASE_TABLE_CACHE_LOCK = threading.Lock()
 _SERIAL_RE = re.compile(r"(?:#\s*/\s*\d+|\b\d+\s*/\s*\d+\b|/\s*\d+\b)", re.IGNORECASE)
 _NON_WORD_SPACE_RE = re.compile(r"[^\w\s'-]+")
 _MULTI_SPACE_RE = re.compile(r"\s+")
@@ -103,6 +105,13 @@ def _build_phrase_table(axis_map: dict[str, Any], default_key: str) -> tuple[lis
     so specific multi-word phrases (e.g. 'rainbow foil', 'sandglitter foil',
     'rose gold') always win over shorter tokens ('foil', 'gold', 'base').
     """
+    cache_key = (id(axis_map), str(default_key), len(axis_map))
+    with _PHRASE_TABLE_CACHE_LOCK:
+        cached = _PHRASE_TABLE_CACHE.get(cache_key)
+        if cached is not None:
+            _PHRASE_TABLE_CACHE.move_to_end(cache_key)
+            return cached
+
     non_default: list[tuple[str, str, re.Pattern[str]]] = []
     default_entries: list[tuple[str, str, re.Pattern[str]]] = []
 
@@ -127,7 +136,13 @@ def _build_phrase_table(axis_map: dict[str, Any], default_key: str) -> tuple[lis
 
     non_default.sort(key=lambda item: (-len(item[0]), item[1], item[0]))
     default_entries.sort(key=lambda item: (-len(item[0]), item[1], item[0]))
-    return non_default, default_entries
+    res = (non_default, default_entries)
+    with _PHRASE_TABLE_CACHE_LOCK:
+        _PHRASE_TABLE_CACHE[cache_key] = res
+        _PHRASE_TABLE_CACHE.move_to_end(cache_key)
+        while len(_PHRASE_TABLE_CACHE) > 64:
+            _PHRASE_TABLE_CACHE.popitem(last=False)
+    return res
 
 
 def _match_axis(
@@ -972,7 +987,7 @@ class ZeroShotParallelInferencer:
     }
     INTERIOR_BLEND_WEIGHT: float = 0.10
     FACTORIZED_ONLY_DISCOUNT: float = 0.80
-    DEFAULT_REF_CACHE_MAX_SIZE: int = 512
+    DEFAULT_REF_CACHE_MAX_SIZE: int = 4096
 
     def __init__(
         self,
@@ -1052,17 +1067,38 @@ class ZeroShotParallelInferencer:
         subset_name: str,
         img: Any,
         ref_key: Optional[str] = None,
-    ) -> _ExtractedRef:
+    ) -> Optional[_ExtractedRef]:
         rgb: Optional[np.ndarray] = None
         cache_enabled = self._ref_cache_max_size > 0
         shape_key: Optional[tuple[int, ...]] = None
         digest: Optional[bytes] = None
+        effective_ref_key = ref_key
+        img_source = img
+
+        # Support (ref_key, img_or_path) tuple or direct filesystem path (str / Path)
+        if (
+            effective_ref_key is None
+            and isinstance(img_source, tuple)
+            and len(img_source) == 2
+            and isinstance(img_source[0], str)
+        ):
+            effective_ref_key = img_source[0]
+            img_source = img_source[1]
+
+        is_path_source = isinstance(img_source, (str, Path))
+        if effective_ref_key is None and is_path_source:
+            p_src = Path(img_source)
+            try:
+                st = p_src.stat()
+                effective_ref_key = f"path:{str(p_src.resolve()).lower()}:{int(st.st_mtime_ns)}:{int(st.st_size)}"
+            except Exception:
+                effective_ref_key = f"path:{str(p_src).strip().lower()}"
 
         if cache_enabled:
-            if ref_key is not None:
-                lookup_key: Any = ("ref_key", self.extractor.backend_mode, subset_name, str(ref_key))
+            if effective_ref_key is not None:
+                lookup_key: Any = ("ref_key", self.extractor.backend_mode, subset_name, str(effective_ref_key))
             else:
-                rgb = _ensure_rgb_uint8(img)
+                rgb = _ensure_rgb_uint8(img_source)
                 shape_key, digest = _fingerprint_rgb(rgb)
                 lookup_key = ("img", self.extractor.backend_mode, subset_name, shape_key, digest)
 
@@ -1074,7 +1110,20 @@ class ZeroShotParallelInferencer:
                     return cached
 
         if rgb is None:
-            rgb = _ensure_rgb_uint8(img)
+            if is_path_source:
+                loaded = _load_rgb_image_any(img_source)
+                if loaded is None or loaded.size == 0:
+                    return None
+                if (loaded.shape[1], loaded.shape[0]) != (560, 784):
+                    loaded = cv2.resize(loaded, (560, 784), interpolation=cv2.INTER_AREA)
+                rgb = loaded
+            elif callable(img_source):
+                loaded = img_source()
+                if loaded is None:
+                    return None
+                rgb = _ensure_rgb_uint8(loaded)
+            else:
+                rgb = _ensure_rgb_uint8(img_source)
 
         int_v, border_g, full_v = self.extractor.extract(rgb)
         color_v, finish_v = self.extractor.extract_color_finish_vectors(border_g)
@@ -1091,8 +1140,8 @@ class ZeroShotParallelInferencer:
         )
 
         if cache_enabled:
-            if ref_key is not None:
-                store_key: Any = ("ref_key", self.extractor.backend_mode, subset_name, str(ref_key))
+            if effective_ref_key is not None:
+                store_key: Any = ("ref_key", self.extractor.backend_mode, subset_name, str(effective_ref_key))
             else:
                 store_key = ("img", self.extractor.backend_mode, subset_name, shape_key, digest)
             with self._ref_cache_lock:
@@ -1198,9 +1247,10 @@ class ZeroShotParallelInferencer:
             if not imgs:
                 continue
             nk = _norm_subset_key(sub_name)
-            extracted_list = [self._extract_ref(sub_name, im) for im in imgs]
-            player_by_key.setdefault(nk, []).extend(extracted_list)
-            all_player_refs.extend(extracted_list)
+            extracted_list = [r for r in (self._extract_ref(sub_name, im) for im in imgs) if r is not None]
+            if extracted_list:
+                player_by_key.setdefault(nk, []).extend(extracted_list)
+                all_player_refs.extend(extracted_list)
 
         player_base_grid = self._find_base_border_grid(player_by_key)
 
@@ -1216,9 +1266,10 @@ class ZeroShotParallelInferencer:
                 if not imgs:
                     continue
                 nk = _norm_subset_key(sub_name)
-                extracted_list = [self._extract_ref(sub_name, im) for im in imgs]
-                p_by_key.setdefault(nk, []).extend(extracted_list)
-                all_peer_refs.extend(extracted_list)
+                extracted_list = [r for r in (self._extract_ref(sub_name, im) for im in imgs) if r is not None]
+                if extracted_list:
+                    p_by_key.setdefault(nk, []).extend(extracted_list)
+                    all_peer_refs.extend(extracted_list)
             if p_by_key:
                 peers_extracted[str(peer_id)] = p_by_key
 

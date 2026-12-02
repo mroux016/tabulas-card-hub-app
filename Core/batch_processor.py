@@ -8,6 +8,8 @@ import inspect
 import json
 import os
 import re
+import shutil
+import threading
 import time
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
@@ -192,13 +194,13 @@ def _match_holder_tokens_in_text(text: str, allow_short_codes: bool = True) -> O
         return None
     if _FBCARD_RE.search(s):
         return "flatbed"
-    if re.search(r"(?:^|[\s_\-/\\])(?:semi[\s_-]?rigid|card[\s_-]?saver)(?:$|[\s_\-/\\])", s, re.IGNORECASE):
+    if re.search(r"(?:^|[\s_\-/\\])(?:semi[\s_-]?rigids?|card[\s_-]?savers?)(?:$|[\s_\-/\\])", s, re.IGNORECASE):
         return "semi_rigid"
-    if re.search(r"(?:^|[\s_\-/\\])top[\s_-]?loader(?:$|[\s_\-/\\])", s, re.IGNORECASE):
+    if re.search(r"(?:^|[\s_\-/\\])top[\s_-]?loaders?(?:$|[\s_\-/\\])", s, re.IGNORECASE):
         return "toploader"
-    if re.search(r"(?:^|[\s_\-/\\])penny[\s_-]?sleeve(?:$|[\s_\-/\\])", s, re.IGNORECASE):
+    if re.search(r"(?:^|[\s_\-/\\])penny[\s_-]?sleeves?(?:$|[\s_\-/\\])", s, re.IGNORECASE):
         return "penny_sleeve"
-    if re.search(r"(?:^|[\s_\-/\\])flatbed(?:$|[\s_\-/\\])", s, re.IGNORECASE):
+    if re.search(r"(?:^|[\s_\-/\\])flatbeds?(?:$|[\s_\-/\\])", s, re.IGNORECASE):
         return "flatbed"
     if allow_short_codes:
         m_short = re.search(r"(?:^|[\s_\-/\\])(SR|TL|PS|FB)(?:$|[\s_\-/\\])", s, re.IGNORECASE)
@@ -213,6 +215,81 @@ def _match_holder_tokens_in_text(text: str, allow_short_codes: bool = True) -> O
             if code == "FB":
                 return "flatbed"
     return None
+
+
+def detect_folder_prefix_holder_mismatch(
+    folder_name: str,
+    units: list[ScanCardUnit],
+) -> Optional[str]:
+    """Detects when a batch folder name explicitly indicates one holder type
+    (e.g. `Toploaders - ...`) while scan filenames carry a conflicting explicit
+    PaperStream prefix (`PS_`, `TL_`, `SR_`, `FB_`), returning a concise one-line warning.
+    """
+    folder_lbl = str(folder_name or "").strip()
+    if not folder_lbl or not units:
+        return None
+    folder_holder = _match_holder_tokens_in_text(folder_lbl, allow_short_codes=True)
+    if not folder_holder:
+        return None
+
+    code_to_holder = {
+        "SR": "semi_rigid",
+        "TL": "toploader",
+        "PS": "penny_sleeve",
+        "FB": "flatbed",
+    }
+    conflict_prefixes: dict[str, int] = defaultdict(int)
+    conflict_holders: dict[str, int] = defaultdict(int)
+    conflict_total = 0
+    for u in units:
+        stem = u.front_path.stem if u.front_path is not None else ""
+        m_pref = _HOLDER_PREFIX_RE.match(stem)
+        if not m_pref:
+            continue
+        code = m_pref.group(1).upper()
+        pref_holder = code_to_holder.get(code)
+        if pref_holder and pref_holder != folder_holder:
+            conflict_total += 1
+            conflict_prefixes[f"{code}_"] += 1
+            conflict_holders[pref_holder] += 1
+
+    if conflict_total == 0:
+        return None
+
+    pref_str = ", ".join(sorted(conflict_prefixes.keys()))
+    resolved_str = ", ".join(sorted(conflict_holders.keys()))
+    return (
+        f"⚠️ [Holder Mismatch] Batch folder '{folder_lbl}' indicates '{folder_holder}', "
+        f"but {conflict_total}/{len(units)} file(s) carry prefix {pref_str} "
+        f"(treated as '{resolved_str}') — check PaperStream Capture profile!"
+    )
+
+
+def format_review_badge(rec: dict) -> str:
+    """Formats the concise `🚩 Review (<reason>)` badge for verbose batch/re-ID logs."""
+    if str(rec.get("Needs_Review", "")).strip().lower() != "true":
+        return ""
+    rsn = str(rec.get("Review_Reason") or "").strip()
+    if not rsn:
+        # Infer concise reason from OCR_Signals / fields when Review_Reason isn't populated
+        sig = str(rec.get("OCR_Signals") or "")
+        cnum = str(rec.get("Card_Number") or "").strip().lstrip("#")
+        plr = str(rec.get("Player") or "").strip()
+        if cnum in ("", "0") or plr in ("", "Unknown Player"):
+            rsn = "missing_identity"
+        elif "T1_LowVisWarn" in sig:
+            rsn = "low_vis_sim"
+        elif "T5_Unconfirmed" in sig:
+            rsn = "unconfirmed"
+        elif "T3_" in sig:
+            rsn = "tier3_reread"
+        elif "T4_" in sig:
+            rsn = "tier4_visual"
+        elif "T5_" in sig:
+            rsn = "tier5_cardsight"
+        else:
+            rsn = "parallel_ambiguous"
+    return f" | 🚩 Review ({rsn})"
 
 
 def detect_holder_type(
@@ -1003,19 +1080,38 @@ def _save_raw_original_once(
     working_image_path: Path,
     save_ext: str,
     get_raw_path_fn: Optional[Callable] = None,
+    source_file_path: Optional[Path | str] = None,
 ) -> Optional[Path]:
     """
-    Atomically saves an untouched raw scan into `<batch_dir>/_Raw_Originals/<filename>`
+    Atomically stores an untouched raw scan into `<batch_dir>/_Raw_Originals/<filename>`
     ONLY if that raw backup does not already exist (never overwrites an existing raw backup).
+    When `source_file_path` already exists on disk with matching extension, copies directly
+    via `shutil.copy2` + `os.replace` (zero Pillow re-encoding!).
     """
-    if raw_img is None:
-        return None
     raw_dst = _get_raw_original_backup_path(working_image_path, get_raw_path_fn=get_raw_path_fn)
     if raw_dst.exists():
         return raw_dst
     raw_dst.parent.mkdir(parents=True, exist_ok=True)
+
+    if source_file_path is not None:
+        src_p = Path(source_file_path)
+        if src_p.is_file() and src_p.suffix.lower() == str(save_ext or "").lower():
+            tmp_p = raw_dst.with_name(f".{raw_dst.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+            try:
+                shutil.copy2(str(src_p), str(tmp_p))
+                os.replace(str(tmp_p), str(raw_dst))
+                return raw_dst
+            except Exception:
+                try:
+                    if tmp_p.exists():
+                        tmp_p.unlink()
+                except Exception:
+                    pass
+
+    if raw_img is None:
+        return None
     if save_ext == ".png":
-        _atomic_save_pil_image(raw_img, raw_dst, fmt="PNG", compress_level=6)
+        _atomic_save_pil_image(raw_img, raw_dst, fmt="PNG", compress_level=1, optimize=False)
     else:
         _atomic_save_pil_image(raw_img, raw_dst, fmt="JPEG", quality=96)
     return raw_dst
@@ -1279,6 +1375,12 @@ def process_scan_batch(
                 units, orphans = pair_scan_folder_inputs(source_folder, log_cb=log_cb)
 
     all_units_snapshot = list(units)
+    holder_mismatch_warning = (
+        detect_folder_prefix_holder_mismatch(source_folder.name, all_units_snapshot)
+        or detect_folder_prefix_holder_mismatch(batch_name, all_units_snapshot)
+    )
+    if holder_mismatch_warning and log_cb:
+        log_cb(f"  {holder_mismatch_warning}")
     out_dir = BATCHES_DIR / sanitize_filename_part(batch_name)
     out_dir.mkdir(parents=True, exist_ok=True)
 
@@ -1327,6 +1429,8 @@ def process_scan_batch(
     batch_visual_memory: dict = {}
     last_written_by_sku: dict[str, dict] = {}
     last_back_angle: Optional[int] = None
+    back_cw_counts: dict[int, int] = defaultdict(int)
+    front_cw_counts: dict[int, int] = defaultdict(int)
     processed_unit_map: dict[str, str] = {}
     batch_geometry_manifest: dict[str, dict] = {}
     ingest_errors: list[dict] = []
@@ -1371,6 +1475,7 @@ def process_scan_batch(
             },
             "holder_counts": h_counts,
             "holder_badges": h_badges,
+            "holder_mismatch_warning": holder_mismatch_warning or "",
             "orphan_count": len(orphans),
             "orphans": [
                 {"file": o.path.name, "path": str(o.path), "reason": o.reason}
@@ -1638,7 +1743,9 @@ def process_scan_batch(
                     )
                 break
 
+            t_card_start = time.perf_counter()
             front_raw, back_raw = load_scan_card_unit_images(unit, dpi=dpi_val)
+            t_load_s = time.perf_counter() - t_card_start
             if front_raw is None:
                 ingest_errors.append({"source_key": unit.source_key, "error": "Failed to load front image"})
                 if log_cb:
@@ -1654,7 +1761,20 @@ def process_scan_batch(
             front_id_crop_img = None
             back_id_crop_img = None
 
+            def _get_learned_cw(counts_map: dict[int, int]) -> Optional[int]:
+                tot_c = sum(counts_map.values())
+                if tot_c < 2:
+                    return None
+                top_ang, top_n = max(counts_map.items(), key=lambda kv: kv[1])
+                if top_n >= 2 and (float(top_n) / float(tot_c)) >= 0.75:
+                    return int(top_ang) % 360
+                return None
+
+            learned_back_cw = _get_learned_cw(back_cw_counts)
+            learned_front_cw = _get_learned_cw(front_cw_counts)
+
             # 3. Pre-Rotation Edge Detection, Sub-Degree Deskew & CW Upright Orientation
+            t_prep_start = time.perf_counter()
             if callable(preprocess_fn):
                 prep = _call_with_supported_kwargs(
                     preprocess_fn,
@@ -1671,6 +1791,8 @@ def process_scan_batch(
                     template_catalog=template_catalog,
                     reviewed_by_card=reviewed_by_card,
                     last_back_angle=last_back_angle,
+                    learned_back_cw=learned_back_cw,
+                    learned_front_cw=learned_front_cw,
                     log_cb=log_cb,
                 )
                 front_img = prep.front_upright_img
@@ -1682,14 +1804,21 @@ def process_scan_batch(
                 ocr_bundle = dict(prep.ocr_bundle or {})
                 card_batch_geom = copy.deepcopy(prep.batch_geometry) if isinstance(prep.batch_geometry, dict) else {}
                 prep_back_cw = getattr(prep, "back_rotation_cw", None)
+                prep_front_cw = getattr(prep, "front_rotation_cw", None)
                 if prep_back_cw is not None:
                     last_back_angle = int(prep_back_cw) % 360
+                    back_cw_counts[last_back_angle] += 1
                 else:
                     last_back_angle = int(
                         (card_batch_geom.get("back") or {}).get("rotation_applied_deg")
                         or ocr_bundle.get("back_rotation_angle")
                         or 0
                     ) % 360
+                    back_cw_counts[last_back_angle] += 1
+                if prep_front_cw is not None:
+                    front_cw_counts[int(prep_front_cw) % 360] += 1
+                elif isinstance(card_batch_geom.get("front"), dict):
+                    front_cw_counts[int(card_batch_geom["front"].get("rotation_applied_deg") or 0) % 360] += 1
                 pre_cnum = str(getattr(prep, "pre_cnum", "") or ocr_bundle.get("pre_card_number") or "").strip().lstrip("#")
                 if not pre_cnum and not active_root_df.empty:
                     pre_row_p, _, _ = vg.match_card_identity(ocr_bundle, active_root_df)
@@ -1745,6 +1874,31 @@ def process_scan_batch(
                         weak_edge_hint_raw=weak_hint,
                     ),
                 }
+            t_prep_s = time.perf_counter() - t_prep_start
+
+            # Guarantee tight 0%-margin visual-ID crops strictly inside outer_card_rect / card_box_px
+            if front_id_crop_img is None or back_id_crop_img is None:
+                try:
+                    from Core.image_deskew import extract_tight_card_crop as _extract_tight_bp
+
+                    if front_id_crop_img is None:
+                        front_id_crop_img = _extract_tight_bp(
+                            front_img,
+                            outer_card_rect=(card_batch_geom.get("front") or {}).get("outer_card_rect")
+                            if isinstance(card_batch_geom.get("front"), dict)
+                            else None,
+                            card_box_px=front_box_px,
+                        )
+                    if back_id_crop_img is None:
+                        back_id_crop_img = _extract_tight_bp(
+                            back_oriented,
+                            outer_card_rect=(card_batch_geom.get("back") or {}).get("outer_card_rect")
+                            if isinstance(card_batch_geom.get("back"), dict)
+                            else None,
+                            card_box_px=back_box_px,
+                        )
+                except Exception:
+                    pass
 
             # 3b. Physical Card Size Classification & Override Resolution
             front_holder_box = (
@@ -1827,6 +1981,7 @@ def process_scan_batch(
                 unit_parallels_map = parallels_map
 
             # 4. 5-Tier Card Identification & Parallel Verification Pipeline
+            t_id_start = time.perf_counter()
             id_res = _call_with_supported_kwargs(
                 vg.identify_and_verify_card_pipeline,
                 front_img=front_img,
@@ -1850,6 +2005,7 @@ def process_scan_batch(
                 front_id_crop_img=front_id_crop_img,
                 back_id_crop_img=back_id_crop_img,
             )
+            t_id_s = time.perf_counter() - t_id_start
 
             raw_id_set = str(id_res.get("Set") or "")
             norm_id_set = normalize_set_name(raw_id_set)
@@ -2199,6 +2355,7 @@ def process_scan_batch(
                     card_batch_geom["uniform_crop"] = uniform_crop_meta
 
             # 6b. Pre-Grading with Pre-Rotation Geometry & Sidecar Persistence (SKIPPED for graded slabs)
+            t_grade_start = time.perf_counter()
             if unit_is_graded:
                 grade_info = {
                     "Est_Grade": "",
@@ -2233,8 +2390,9 @@ def process_scan_batch(
                     front_patch_tokens=id_res.get("front_patch_tokens"),
                     card_meta={"set_name": set_name, "subset": chosen_sub, "card_size": effective_card_size},
                 )
+            t_grade_s = time.perf_counter() - t_grade_start
 
-            # 7. Background Atomic Image Saving (Raw Original Backup FIRST, then working Front/Back + optional Corners)
+            # 7. Background Atomic Image Saving (Raw Original Backup FIRST via fast copy2, then working Front/Back with fast PNG compress_level=1)
             def _save_card_images_bg(
                 f_raw_im,
                 b_raw_im,
@@ -2246,14 +2404,20 @@ def process_scan_batch(
                 bp: Path,
                 cp: Optional[Path],
                 save_ext: str,
+                src_fp: Optional[Path] = None,
+                src_bp: Optional[Path] = None,
             ):
                 try:
                     # Preserve untouched raw Front/Back scans once into `<batch_dir>/_Raw_Originals/`
-                    _save_raw_original_once(f_raw_im, fp, save_ext, get_raw_path_fn=_get_raw_path_fn)
-                    _save_raw_original_once(b_raw_im, bp, save_ext, get_raw_path_fn=_get_raw_path_fn)
+                    _save_raw_original_once(
+                        f_raw_im, fp, save_ext, get_raw_path_fn=_get_raw_path_fn, source_file_path=src_fp
+                    )
+                    _save_raw_original_once(
+                        b_raw_im, bp, save_ext, get_raw_path_fn=_get_raw_path_fn, source_file_path=src_bp
+                    )
                     if save_ext == ".png":
-                        _atomic_save_pil_image(f_work_im, fp, fmt="PNG", compress_level=6)
-                        _atomic_save_pil_image(b_work_im, bp, fmt="PNG", compress_level=6)
+                        _atomic_save_pil_image(f_work_im, fp, fmt="PNG", compress_level=1, optimize=False)
+                        _atomic_save_pil_image(b_work_im, bp, fmt="PNG", compress_level=1, optimize=False)
                     else:
                         _atomic_save_pil_image(f_work_im, fp, fmt="JPEG", quality=94)
                         _atomic_save_pil_image(b_work_im, bp, fmt="JPEG", quality=94)
@@ -2263,6 +2427,8 @@ def process_scan_batch(
                 except Exception:
                     pass
 
+            src_f_for_backup = unit.front_path if unit.unit_type != "pdf" else None
+            src_b_for_backup = unit.back_path if (unit.unit_type != "pdf" and unit.back_path is not None) else None
             pending_save_futures.append(
                 io_pool.submit(
                     _save_card_images_bg,
@@ -2276,6 +2442,8 @@ def process_scan_batch(
                     out_dir / b_fname,
                     None if unit_is_graded else (out_dir / c_fname),
                     out_ext,
+                    src_f_for_backup,
+                    src_b_for_backup,
                 )
             )
             if len(pending_save_futures) > 6:
@@ -2290,6 +2458,7 @@ def process_scan_batch(
                 "Status": "In Stock",
                 "Hold_Tag": "For Sale",
                 "Needs_Review": "True" if needs_rev else "False",
+                "Review_Reason": str(id_res.get("Review_Reason") or "") if needs_rev else "",
                 "Set": set_name,
                 "Subset_Parallel": chosen_sub,
                 "Card_Number": f"#{cnum_str}",
@@ -2362,6 +2531,20 @@ def process_scan_batch(
                         pass
                 pending_save_futures.clear()
                 _flush_batch_state_preserving_user_edits(force_final=False)
+
+            t_total_s = time.perf_counter() - t_card_start
+            if t_total_s > 15.0 and log_cb:
+                pt = id_res.get("Phase_Timings") if isinstance(id_res.get("Phase_Timings"), dict) else {}
+                pt_detail = (
+                    f"(t1/2={pt.get('t1_t2', 0.0):.1f}s t3={pt.get('t3_ocr', 0.0):.1f}s "
+                    f"t4={pt.get('t4_vis', 0.0):.1f}s t5={pt.get('t5_cs', 0.0):.1f}s par={pt.get('parallel', 0.0):.1f}s)"
+                    if pt
+                    else ""
+                )
+                log_cb(
+                    f"    ⏱️ [Slow Card {t_total_s:.1f}s] #{cnum_str} {player_name}: "
+                    f"load={t_load_s:.1f}s prep={t_prep_s:.1f}s id={t_id_s:.1f}s{pt_detail} grade={t_grade_s:.1f}s"
+                )
 
             if progress_callback is not None:
                 progress_callback(
