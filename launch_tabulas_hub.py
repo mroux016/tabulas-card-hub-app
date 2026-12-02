@@ -3589,6 +3589,39 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
             self._send_json(_read_json_file(SET_CART_JSON_FILE, []))
             return
 
+        if route == "/api/marketplace/overview":
+            from Core.collx_messaging import load_collx_messaging_state
+            from Core.database import load_inventory_df
+            from Core.marketplace_hub import build_marketplace_overview
+            from Core.valuation_store import load_valuation_overrides
+
+            inv_df = load_inventory_df()
+            inv_records = inv_df.to_dict(orient="records") if (inv_df is not None and not inv_df.empty) else []
+            overrides = load_valuation_overrides()
+            overview = build_marketplace_overview(inventory_records=inv_records, overrides=overrides)
+            collx_state = load_collx_messaging_state()
+            collx_summary = dict(collx_state.get("summary") or {})
+            overview_summary = dict(overview.get("summary") or {})
+            overview_summary["collx_outbox_count"] = int(collx_summary.get("total_outbox", 0))
+            overview_summary["collx_pending_approval_count"] = int(collx_summary.get("pending_approval_count", 0))
+            overview_summary["collx_approved_count"] = int(collx_summary.get("approved_count", 0))
+            overview_summary["collx_sent_today_count"] = int(collx_summary.get("sent_today_count", 0))
+            overview_summary["collx_daily_remaining"] = int(collx_summary.get("daily_remaining", 0))
+            overview["summary"] = overview_summary
+            overview["collx_messaging_summary"] = collx_summary
+            self._send_json({"success": True, **overview}, no_cache=True)
+            return
+
+        if route == "/api/marketplace/collx/messages":
+            from Core.collx_messaging import PLACEHOLDER_TOKENS, load_collx_messaging_state
+
+            state = load_collx_messaging_state()
+            self._send_json(
+                {"success": True, "placeholder_tokens": list(PLACEHOLDER_TOKENS), **state},
+                no_cache=True,
+            )
+            return
+
         self._send_json({"ok": False, "error": f"Not found: {route}"}, status=404)
 
     def do_POST(self):
@@ -6241,6 +6274,335 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
             res_del["drafts"] = load_listing_drafts_df().to_dict(orient="records")
             self._send_json(res_del, status=status_code)
             return
+
+        if route == "/api/marketplace/config":
+            if not isinstance(payload, dict):
+                self._send_json({"success": False, "error": "Invalid JSON object payload."}, status=400)
+                return
+            from Core.marketplace_hub import (
+                add_custom_marketplace,
+                build_marketplace_overview,
+                delete_custom_marketplace,
+                update_marketplace_config,
+            )
+
+            act = str(payload.get("action") or "update").strip().lower()
+            try:
+                if act == "add_custom":
+                    platform = add_custom_marketplace(payload)
+                    overview = build_marketplace_overview()
+                    self._send_json({"success": True, "platform": platform, "overview": overview}, no_cache=True)
+                    return
+                if act == "delete_custom":
+                    pid = str(payload.get("platform_id") or payload.get("id") or "").strip()
+                    if not pid:
+                        raise ValueError("platform_id is required to delete a custom marketplace.")
+                    del_res = delete_custom_marketplace(pid)
+                    overview = build_marketplace_overview()
+                    self._send_json({"success": True, **del_res, "overview": overview}, no_cache=True)
+                    return
+                if act in ("update", ""):
+                    pid = str(payload.get("platform_id") or payload.get("id") or "").strip()
+                    if not pid:
+                        raise ValueError("platform_id is required to update marketplace configuration.")
+                    if isinstance(payload.get("patch"), dict):
+                        patch = dict(payload["patch"])
+                    else:
+                        patch = {
+                            k: v
+                            for k, v in payload.items()
+                            if k not in ("action", "platform_id", "id")
+                        }
+                    if not patch:
+                        raise ValueError("No configuration fields provided to update.")
+                    platform = update_marketplace_config(pid, patch)
+                    overview = build_marketplace_overview()
+                    self._send_json({"success": True, "platform": platform, "overview": overview}, no_cache=True)
+                    return
+                raise ValueError(f"Unsupported marketplace config action: {act!r}")
+            except ValueError as exc:
+                self._send_json({"success": False, "error": str(exc)}, status=400)
+                return
+
+        if route == "/api/marketplace/queue":
+            if not isinstance(payload, dict):
+                self._send_json({"success": False, "error": "Invalid JSON object payload."}, status=400)
+                return
+            from Core.marketplace_hub import (
+                approve_queue_items,
+                build_marketplace_overview,
+                cancel_queue_items,
+                delete_queue_items,
+                enqueue_marketplace_actions,
+                pause_queue_items,
+                run_dry_run_dispatch,
+            )
+
+            act = str(payload.get("action") or "").strip().lower()
+            try:
+                if act == "enqueue":
+                    raw_items = payload.get("items")
+                    if raw_items is None and isinstance(payload.get("item"), dict):
+                        raw_items = [payload["item"]]
+                    elif raw_items is None and (payload.get("sku") or payload.get("card_title")):
+                        single_item = {
+                            "action": payload.get("queue_action") or payload.get("listing_action") or "post",
+                            "platform_id": payload.get("platform_id") or "ebay",
+                            "sku": payload.get("sku") or "",
+                            "card_title": payload.get("card_title") or "",
+                            "current_price": payload.get("current_price"),
+                            "target_price": payload.get("target_price"),
+                            "scheduled_for": payload.get("scheduled_for"),
+                            "notes": payload.get("notes") or "",
+                        }
+                        raw_items = [single_item]
+                    if not isinstance(raw_items, list) or not raw_items:
+                        raise ValueError("items must be a non-empty list of queue action objects.")
+                    res_q = enqueue_marketplace_actions(raw_items)
+                    overview = build_marketplace_overview()
+                    self._send_json({"success": True, **res_q, "overview": overview}, no_cache=True)
+                    return
+
+                def _extract_item_ids(body: dict) -> list[str]:
+                    raw = body.get("item_ids")
+                    if isinstance(raw, list):
+                        ids = [str(x or "").strip() for x in raw if str(x or "").strip()]
+                    else:
+                        single = str(body.get("item_id") or body.get("id") or "").strip()
+                        ids = [single] if single else []
+                    if not ids:
+                        raise ValueError("item_ids must contain at least one queue item ID.")
+                    return ids
+
+                if act == "approve":
+                    res_q = approve_queue_items(_extract_item_ids(payload))
+                    overview = build_marketplace_overview()
+                    self._send_json({"success": True, **res_q, "overview": overview}, no_cache=True)
+                    return
+                if act == "pause":
+                    res_q = pause_queue_items(_extract_item_ids(payload))
+                    overview = build_marketplace_overview()
+                    self._send_json({"success": True, **res_q, "overview": overview}, no_cache=True)
+                    return
+                if act == "cancel":
+                    res_q = cancel_queue_items(_extract_item_ids(payload))
+                    overview = build_marketplace_overview()
+                    self._send_json({"success": True, **res_q, "overview": overview}, no_cache=True)
+                    return
+                if act == "delete":
+                    res_q = delete_queue_items(_extract_item_ids(payload))
+                    overview = build_marketplace_overview()
+                    self._send_json({"success": True, **res_q, "overview": overview}, no_cache=True)
+                    return
+                if act == "simulate_dispatch":
+                    pid_filter = str(payload.get("platform_id") or "").strip() or None
+                    now_iso = str(payload.get("now_iso") or "").strip() or None
+                    report = run_dry_run_dispatch(platform_id=pid_filter, now_iso=now_iso)
+                    overview = build_marketplace_overview()
+                    self._send_json(
+                        {"success": True, "dispatch_report": report, **report, "overview": overview},
+                        no_cache=True,
+                    )
+                    return
+                raise ValueError(f"Unsupported marketplace queue action: {act!r}")
+            except ValueError as exc:
+                self._send_json({"success": False, "error": str(exc)}, status=400)
+                return
+
+        if route == "/api/marketplace/reprice-preview":
+            if not isinstance(payload, dict):
+                self._send_json({"success": False, "error": "Invalid JSON object payload."}, status=400)
+                return
+            from Core.database import load_inventory_df
+            from Core.marketplace_hub import evaluate_reprice_candidates
+            from Core.valuation_store import load_valuation_overrides
+
+            pid = str(payload.get("platform_id") or "ebay").strip() or "ebay"
+            rules_override = payload.get("rules_override") if isinstance(payload.get("rules_override"), dict) else None
+            if rules_override is None:
+                inline_rules = {}
+                for rk in ("markup_pct", "min_floor_price", "min_reprice_delta_pct", "refresh_interval_days", "max_daily_posts"):
+                    if rk in payload and payload[rk] is not None and payload[rk] != "":
+                        inline_rules[rk] = payload[rk]
+                if inline_rules:
+                    rules_override = inline_rules
+            try:
+                inv_df = load_inventory_df()
+                inv_records = inv_df.to_dict(orient="records") if (inv_df is not None and not inv_df.empty) else []
+                overrides = load_valuation_overrides()
+                res_rep = evaluate_reprice_candidates(
+                    inv_records,
+                    overrides=overrides,
+                    platform_id=pid,
+                    rules_override=rules_override,
+                )
+                self._send_json({"success": True, **res_rep}, no_cache=True)
+                return
+            except ValueError as exc:
+                self._send_json({"success": False, "error": str(exc)}, status=400)
+                return
+
+        if route == "/api/marketplace/collx/messages":
+            if not isinstance(payload, dict):
+                self._send_json({"success": False, "error": "Invalid JSON object payload."}, status=400)
+                return
+            from Core.collx_messaging import (
+                PLACEHOLDER_TOKENS,
+                CooldownBlockedError,
+                approve_collx_messages,
+                delete_collx_messages,
+                delete_template,
+                enqueue_collx_message,
+                export_collx_companion_batch,
+                load_collx_messaging_state,
+                mark_collx_message_sent,
+                reject_collx_messages,
+                reset_default_templates,
+                save_template,
+                simulate_collx_dispatch,
+                update_collx_settings,
+            )
+
+            act = str(payload.get("action") or "").strip().lower()
+
+            def _extract_msg_ids(body: dict) -> list[str]:
+                raw = body.get("msg_ids") or body.get("message_ids")
+                if isinstance(raw, list):
+                    ids = [str(x or "").strip() for x in raw if str(x or "").strip()]
+                else:
+                    single = str(body.get("msg_id") or body.get("id") or "").strip()
+                    ids = [single] if single else []
+                if not ids:
+                    raise ValueError("msg_ids must contain at least one message ID.")
+                return ids
+
+            try:
+                if act == "save_settings":
+                    patch = payload.get("settings") if isinstance(payload.get("settings"), dict) else {
+                        k: v for k, v in payload.items() if k != "action"
+                    }
+                    updated_settings = update_collx_settings(patch)
+                    state = load_collx_messaging_state()
+                    self._send_json(
+                        {"success": True, "settings": updated_settings, "placeholder_tokens": list(PLACEHOLDER_TOKENS), **state},
+                        no_cache=True,
+                    )
+                    return
+                if act == "save_template":
+                    tpl_data = payload.get("template") if isinstance(payload.get("template"), dict) else payload
+                    saved_tpl = save_template(tpl_data)
+                    state = load_collx_messaging_state()
+                    self._send_json(
+                        {"success": True, "template": saved_tpl, "placeholder_tokens": list(PLACEHOLDER_TOKENS), **state},
+                        no_cache=True,
+                    )
+                    return
+                if act == "delete_template":
+                    tid = str(payload.get("template_id") or payload.get("id") or "").strip()
+                    del_res = delete_template(tid)
+                    state = load_collx_messaging_state()
+                    self._send_json(
+                        {"success": True, **del_res, "placeholder_tokens": list(PLACEHOLDER_TOKENS), **state},
+                        no_cache=True,
+                    )
+                    return
+                if act == "reset_templates":
+                    rst_res = reset_default_templates()
+                    state = load_collx_messaging_state()
+                    self._send_json(
+                        {"success": True, "reset_count": rst_res.get("reset_count", 0), "placeholder_tokens": list(PLACEHOLDER_TOKENS), **state},
+                        no_cache=True,
+                    )
+                    return
+                if act == "enqueue":
+                    item = enqueue_collx_message(
+                        buyer_handle=str(payload.get("buyer_handle") or ""),
+                        template_id=str(payload.get("template_id") or ""),
+                        context=payload.get("context") if isinstance(payload.get("context"), dict) else {},
+                        sku=str(payload.get("sku") or ""),
+                        custom_body=payload.get("custom_body"),
+                        force=bool(payload.get("force", False)),
+                        now_iso=str(payload.get("now_iso") or "").strip() or None,
+                    )
+                    state = load_collx_messaging_state()
+                    self._send_json(
+                        {"success": True, "message": item, "placeholder_tokens": list(PLACEHOLDER_TOKENS), **state},
+                        no_cache=True,
+                    )
+                    return
+                if act == "approve":
+                    res_a = approve_collx_messages(_extract_msg_ids(payload))
+                    state = load_collx_messaging_state()
+                    self._send_json(
+                        {"success": True, **res_a, "placeholder_tokens": list(PLACEHOLDER_TOKENS), **state},
+                        no_cache=True,
+                    )
+                    return
+                if act == "reject":
+                    res_r = reject_collx_messages(_extract_msg_ids(payload), note=str(payload.get("note") or ""))
+                    state = load_collx_messaging_state()
+                    self._send_json(
+                        {"success": True, **res_r, "placeholder_tokens": list(PLACEHOLDER_TOKENS), **state},
+                        no_cache=True,
+                    )
+                    return
+                if act == "mark_sent":
+                    mid = str(payload.get("msg_id") or payload.get("id") or "").strip()
+                    if not mid:
+                        raise ValueError("msg_id is required.")
+                    sent_item = mark_collx_message_sent(
+                        mid,
+                        note=str(payload.get("note") or ""),
+                        now_iso=str(payload.get("now_iso") or "").strip() or None,
+                    )
+                    state = load_collx_messaging_state()
+                    self._send_json(
+                        {"success": True, "message": sent_item, "placeholder_tokens": list(PLACEHOLDER_TOKENS), **state},
+                        no_cache=True,
+                    )
+                    return
+                if act == "delete":
+                    res_d = delete_collx_messages(_extract_msg_ids(payload))
+                    state = load_collx_messaging_state()
+                    self._send_json(
+                        {"success": True, **res_d, "placeholder_tokens": list(PLACEHOLDER_TOKENS), **state},
+                        no_cache=True,
+                    )
+                    return
+                if act == "simulate_dispatch":
+                    now_iso = str(payload.get("now_iso") or "").strip() or None
+                    report = simulate_collx_dispatch(now_iso=now_iso)
+                    state = load_collx_messaging_state()
+                    self._send_json(
+                        {"success": True, "dispatch_report": report, "placeholder_tokens": list(PLACEHOLDER_TOKENS), **state},
+                        no_cache=True,
+                    )
+                    return
+                if act == "export_companion":
+                    raw_ids = payload.get("msg_ids")
+                    msg_ids = (
+                        [str(x or "").strip() for x in raw_ids if str(x or "").strip()]
+                        if isinstance(raw_ids, list)
+                        else None
+                    )
+                    export_payload = export_collx_companion_batch(msg_ids=msg_ids)
+                    self._send_json({"success": True, "companion_export": export_payload}, no_cache=True)
+                    return
+                raise ValueError(f"Unsupported CollX messaging action: {act!r}")
+            except CooldownBlockedError as exc:
+                self._send_json(
+                    {
+                        "success": False,
+                        "blocked_by_cooldown": True,
+                        "error": str(exc),
+                        "details": exc.details,
+                    },
+                    status=409,
+                )
+                return
+            except ValueError as exc:
+                self._send_json({"success": False, "error": str(exc)}, status=400)
+                return
 
         if route == "/api/devtools/action" and isinstance(payload, dict):
             import ast

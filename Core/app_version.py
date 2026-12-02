@@ -6,11 +6,11 @@ from pathlib import Path
 from typing import Any, Optional
 
 CHANGELOG_JSON_PATH = Path(__file__).resolve().parent.parent / "CHANGELOG.json"
-DEFAULT_FALLBACK_VERSION = "0.27.0-beta.3"
+DEFAULT_FALLBACK_VERSION = "0.27.0-beta.4"
 DEFAULT_FALLBACK_DATE = "2026-12-01"
 DEFAULT_FALLBACK_TITLE = (
-    "Bookkeeping Inventory Assets & Balance Sheet, Grading Recommendation "
-    "Filters & Badge Relocation, and Atomic Draft Deletion"
+    "Marketplace Automation Foundation: Pluggable Connectors, Listing Queue & Scheduler, "
+    "Auto-Repricing Engine, and CollX Messaging Hub"
 )
 
 _PRE_STAGE_RANKS = {

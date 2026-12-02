@@ -1,7 +1,7 @@
 // @ts-nocheck
 import React, { useState, useEffect, useMemo, useRef } from 'react';
 
-const APP_VERSION = '0.27.0-beta.3';
+const APP_VERSION = '0.27.0-beta.4';
 
 function isCardGradedRow(card) {
   if (!card || typeof card !== 'object') return false;
@@ -255,6 +255,7 @@ const NAV_CATEGORIES = [
       { id: 'grading_inspector', label: 'Grading Candidate Inspector', icon: '🔬', hiddenUntilLaunched: true },
       { id: 'lot_suggestions', label: 'Multi-Card, Lot & Set Suggestions', icon: '📚' },
       { id: 'listing_writer', label: 'Listing Writer', icon: '✍️' },
+      { id: 'marketplace_automation', label: 'Marketplace Automation', icon: '⚡' },
       { id: 'sales_strategy', label: 'Sales Strategy Hub', icon: '📈' },
       { id: 'sold_cards', label: 'Sold Cards', icon: '💵' },
     ],
@@ -702,6 +703,9 @@ function resolveNotificationTargetPage(notif) {
   }
   if (cat === 'batch' || /\b(batch|scan ingestion|guided review|unprocessed|incoming scan)\b/.test(text)) {
     return { pageId: 'scan_ingestion', label: 'Batches' };
+  }
+  if (cat === 'marketplace' || /\b(marketplace automation|collx|card dealer pro|reprice|dry-run dispatch)\b/.test(text)) {
+    return { pageId: 'marketplace_automation', label: 'Marketplace Automation' };
   }
   if (cat === 'sales strategy' || /\b(sales strategy|pricing strategy|recalculation)\b/.test(text)) {
     return { pageId: 'sales_strategy', label: 'Sales Strategy' };
@@ -7764,6 +7768,1986 @@ function ValuesCompsWorkspace({ skin, inventory, openInventoryEditorForSkus, pus
               <div className="py-8 text-center text-xs text-slate-500">No audit data available.</div>
             )}
           </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function MarketplaceAutomationWorkspace({ skin, inventory, pushNotification }) {
+  const [subTab, setSubTab] = useState('platforms'); // 'platforms' | 'queue' | 'repricing' | 'collx_messaging'
+  const [overview, setOverview] = useState({
+    platforms: [],
+    summary: {
+      total_platforms: 0,
+      enabled_platforms: 0,
+      sandbox_platforms: 0,
+      pending_approval_count: 0,
+      scheduled_drops_count: 0,
+      total_queue_items: 0,
+      collx_outbox_count: 0,
+      collx_pending_approval_count: 0,
+    },
+    queue: [],
+    scheduled_drops: [],
+    recent_activity: [],
+    collx_messaging_summary: {},
+  });
+  const [loadingOverview, setLoadingOverview] = useState(false);
+  const [savingPlatformId, setSavingPlatformId] = useState('');
+
+  // Platforms & Connections state
+  const [addModalOpen, setAddModalOpen] = useState(false);
+  const [newPlatform, setNewPlatform] = useState({
+    name: '',
+    id: '',
+    integration_mode: 'custom',
+    notes: '',
+    auto_post: true,
+    auto_refresh: false,
+    schedule_post: true,
+    auto_reprice: true,
+    messaging: false,
+  });
+  const [drawerPlatformId, setDrawerPlatformId] = useState('');
+  const [drawerForm, setDrawerForm] = useState({
+    name: '',
+    status: 'sandbox_ready',
+    notes: '',
+    refresh_interval_days: 7,
+    markup_pct: 10,
+    min_floor_price: 1.0,
+    min_reprice_delta_pct: 5.0,
+    max_daily_posts: 25,
+    credentials: {},
+  });
+
+  // Queue & Scheduler state
+  const [queueSearch, setQueueSearch] = useState('');
+  const [queueForm, setQueueForm] = useState({
+    sku: '',
+    card_title: '',
+    platform_id: 'ebay',
+    action: 'post',
+    current_price: '',
+    target_price: '',
+    scheduled_for: '',
+    notes: '',
+  });
+  const [queueFilterPlatform, setQueueFilterPlatform] = useState('');
+  const [queueFilterStatus, setQueueFilterStatus] = useState('');
+  const [queueFilterApproval, setQueueFilterApproval] = useState('');
+  const [queueBusy, setQueueBusy] = useState(false);
+  const [lastDispatchReport, setLastDispatchReport] = useState(null);
+
+  // Auto-Repricing Engine state
+  const [repricePlatform, setRepricePlatform] = useState('ebay');
+  const [repriceRules, setRepriceRules] = useState({
+    markup_pct: '10',
+    min_floor_price: '1.00',
+    min_reprice_delta_pct: '5',
+  });
+  const [repricePreview, setRepricePreview] = useState(null);
+  const [repriceLoading, setRepriceLoading] = useState(false);
+  const [selectedRepriceSkus, setSelectedRepriceSkus] = useState([]);
+
+  // CollX Messaging Hub state
+  const [collxState, setCollxState] = useState({
+    settings: {
+      enabled: false,
+      sandbox_mode: true,
+      require_manual_approval: true,
+      daily_send_cap: 25,
+      min_delay_seconds: 45,
+      dedupe_window_hours: 72,
+      quiet_hours_start: '21:00',
+      quiet_hours_end: '09:00',
+    },
+    templates: [],
+    outbox: [],
+    activity_log: [],
+    summary: {},
+    placeholder_tokens: [
+      '{buyer_name}', '{card_title}', '{set_name}', '{player}',
+      '{list_price}', '{offer_price}', '{bundle_discount}', '{tracking_number}',
+    ],
+  });
+  const [collxLoading, setCollxLoading] = useState(false);
+  const [collxSettingsDraft, setCollxSettingsDraft] = useState({
+    enabled: false,
+    sandbox_mode: true,
+    require_manual_approval: true,
+    daily_send_cap: 25,
+    min_delay_seconds: 45,
+    dedupe_window_hours: 72,
+    quiet_hours_start: '21:00',
+    quiet_hours_end: '09:00',
+  });
+  const [selectedTplId, setSelectedTplId] = useState('');
+  const [tplDraft, setTplDraft] = useState({ id: '', name: '', category: 'outreach', description: '', body: '' });
+  const [previewCtx, setPreviewCtx] = useState({
+    buyer_name: '@cardcollector23',
+    card_title: '2025 Topps Chrome #1 Aaron Judge',
+    set_name: '2025 Topps Chrome',
+    player: 'Aaron Judge',
+    list_price: '$24.99',
+    offer_price: '$20.00',
+    bundle_discount: '15%',
+    tracking_number: '9400111899220000123456',
+  });
+  const [composeForm, setComposeForm] = useState({
+    buyer_handle: '',
+    template_id: 'new_offer_followup',
+    sku: '',
+    card_title: '',
+    set_name: '',
+    player: '',
+    list_price: '',
+    offer_price: '',
+    bundle_discount: '15%',
+    tracking_number: '',
+    custom_body: '',
+    force: false,
+  });
+  const [composeCooldownError, setComposeCooldownError] = useState(null);
+  const [collxDispatchReport, setCollxDispatchReport] = useState(null);
+  const [companionModalData, setCompanionModalData] = useState(null);
+
+  const fmtMoney = (v) => (v === null || v === undefined || v === '' || Number.isNaN(Number(v)) ? '—' : `$${Number(v).toFixed(2)}`);
+
+  const INTEGRATION_BADGES = {
+    official_api: { label: 'Official API', cls: 'bg-sky-950 border-sky-700 text-sky-200' },
+    csv_selenium: { label: 'CSV / Selenium Sync', cls: 'bg-purple-950 border-purple-700 text-purple-200' },
+    companion_queue: { label: 'Companion Queue', cls: 'bg-amber-950 border-amber-700 text-amber-200' },
+    custom: { label: 'Custom Adapter', cls: 'bg-slate-900 border-slate-700 text-slate-300' },
+  };
+
+  const STATUS_BADGES = {
+    not_configured: { label: 'Not Configured', cls: 'bg-slate-900 border-slate-700 text-slate-400' },
+    sandbox_ready: { label: 'Sandbox Ready', cls: 'bg-amber-950/70 border-amber-700 text-amber-300' },
+    connected: { label: 'Connected', cls: 'bg-emerald-950 border-emerald-700 text-emerald-300' },
+  };
+
+  const CUSTOM_PRESETS = [
+    { name: 'COMC', id: 'comc', integration_mode: 'csv_selenium', notes: 'COMC consignment & batch CSV pricing sync.' },
+    { name: 'Fanatics Collect', id: 'fanatics_collect', integration_mode: 'official_api', notes: 'Vault & weekly auction listing adapter.' },
+    { name: 'MySlabs', id: 'myslabs', integration_mode: 'companion_queue', notes: 'Graded slab listing & repricing queue.' },
+    { name: 'Whatnot', id: 'whatnot', integration_mode: 'companion_queue', notes: 'Live break & Buy-It-Now drop scheduler.' },
+  ];
+
+  const loadOverview = () => {
+    setLoadingOverview(true);
+    fetch(`${NODE_API_BASE}/marketplace/overview`)
+      .then((r) => r.json())
+      .then((res) => {
+        if (res && res.success) {
+          setOverview({
+            platforms: Array.isArray(res.platforms) ? res.platforms : [],
+            summary: res.summary || {},
+            queue: Array.isArray(res.queue) ? res.queue : [],
+            scheduled_drops: Array.isArray(res.scheduled_drops) ? res.scheduled_drops : [],
+            recent_activity: Array.isArray(res.recent_activity) ? res.recent_activity : [],
+            collx_messaging_summary: res.collx_messaging_summary || {},
+          });
+        }
+      })
+      .catch(() => {})
+      .finally(() => setLoadingOverview(false));
+  };
+
+  const loadCollxState = () => {
+    setCollxLoading(true);
+    fetch(`${NODE_API_BASE}/marketplace/collx/messages`)
+      .then((r) => r.json())
+      .then((res) => {
+        if (res && res.success) {
+          const nextSettings = res.settings || collxState.settings;
+          const nextTemplates = Array.isArray(res.templates) ? res.templates : [];
+          setCollxState({
+            settings: nextSettings,
+            templates: nextTemplates,
+            outbox: Array.isArray(res.outbox) ? res.outbox : [],
+            activity_log: Array.isArray(res.activity_log) ? res.activity_log : [],
+            summary: res.summary || {},
+            placeholder_tokens: Array.isArray(res.placeholder_tokens) ? res.placeholder_tokens : collxState.placeholder_tokens,
+          });
+          setCollxSettingsDraft(nextSettings);
+          if (nextTemplates.length > 0 && !selectedTplId) {
+            const first = nextTemplates[0];
+            setSelectedTplId(first.id);
+            setTplDraft({
+              id: first.id,
+              name: first.name || '',
+              category: first.category || 'outreach',
+              description: first.description || '',
+              body: first.body || '',
+            });
+          }
+        }
+      })
+      .catch(() => {})
+      .finally(() => setCollxLoading(false));
+  };
+
+  useEffect(() => {
+    loadOverview();
+    loadCollxState();
+  }, []);
+
+  // Sync reprice rules when user switches target platform
+  useEffect(() => {
+    const plat = (overview.platforms || []).find((p) => p.id === repricePlatform);
+    if (plat && plat.automation_rules) {
+      setRepriceRules({
+        markup_pct: String(plat.automation_rules.markup_pct ?? 10),
+        min_floor_price: String(plat.automation_rules.min_floor_price ?? 1.0),
+        min_reprice_delta_pct: String(plat.automation_rules.min_reprice_delta_pct ?? 5.0),
+      });
+    }
+  }, [repricePlatform, overview.platforms]);
+
+  const activeInventoryOptions = useMemo(() => {
+    const list = Array.isArray(inventory) ? inventory : [];
+    const inactive = new Set(['sold', 'shipped', 'archived', 'disposed', 'deleted', 'returned', 'lost', 'canceled', 'cancelled']);
+    const q = queueSearch.trim().toLowerCase();
+    return list
+      .filter((row) => !inactive.has(String(row.Status || row.status || '').trim().toLowerCase()))
+      .filter((row) => {
+        if (!q) return true;
+        const hay = `${row.SKU || ''} ${row.Player || ''} ${row.Set || ''} ${row.Subset || ''} ${row['Card Number'] || row.Card_Number || ''}`.toLowerCase();
+        return hay.includes(q);
+      })
+      .slice(0, 60);
+  }, [inventory, queueSearch]);
+
+  const buildCardTitleFromRow = (row) => {
+    if (!row) return '';
+    const parts = [
+      row.Set || '',
+      row.Subset && String(row.Subset).toLowerCase() !== 'base' ? row.Subset : '',
+      row['Card Number'] || row.Card_Number ? `#${String(row['Card Number'] || row.Card_Number).replace(/^#/, '')}` : '',
+      row.Player || '',
+    ].filter(Boolean);
+    return parts.join(' ').trim() || String(row.SKU || '');
+  };
+
+  // --- Platform Config Actions ---
+  const patchPlatform = (platformId, patch, toastTitle = '') => {
+    setSavingPlatformId(platformId);
+    fetch(`${NODE_API_BASE}/marketplace/config`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'update', platform_id: platformId, patch }),
+    })
+      .then((r) => r.json())
+      .then((res) => {
+        if (res && res.success) {
+          if (res.overview) {
+            setOverview((prev) => ({
+              ...prev,
+              ...res.overview,
+              summary: { ...prev.summary, ...(res.overview.summary || {}) },
+            }));
+          } else {
+            loadOverview();
+          }
+          if (toastTitle) {
+            pushNotification(toastTitle, `Updated ${platformId} marketplace settings.`, 'Marketplace', 'success', { toastOnly: true });
+          }
+        } else {
+          pushNotification('Marketplace Config Error', res?.error || 'Failed to update platform.', 'Marketplace', 'warning');
+        }
+      })
+      .catch((err) => pushNotification('Marketplace Config Error', String(err), 'Marketplace', 'warning'))
+      .finally(() => setSavingPlatformId(''));
+  };
+
+  const openConfigureDrawer = (plat) => {
+    setDrawerPlatformId(plat.id);
+    const rules = plat.automation_rules || {};
+    const creds = plat.credentials || {};
+    const defaultCredKeys =
+      plat.id === 'ebay'
+        ? { client_id: '', client_secret: '', refresh_token: '' }
+        : plat.id === 'card_dealer_pro'
+          ? { account_email: '', api_key: '' }
+          : plat.id === 'collx'
+            ? { username: '', session_token: '' }
+            : { api_key: '', api_secret: '' };
+    setDrawerForm({
+      name: plat.name || plat.id,
+      status: plat.status || 'sandbox_ready',
+      notes: plat.notes || '',
+      refresh_interval_days: rules.refresh_interval_days ?? 7,
+      markup_pct: rules.markup_pct ?? 10,
+      min_floor_price: rules.min_floor_price ?? 1.0,
+      min_reprice_delta_pct: rules.min_reprice_delta_pct ?? 5.0,
+      max_daily_posts: rules.max_daily_posts ?? 25,
+      credentials: { ...defaultCredKeys, ...creds },
+    });
+  };
+
+  const handleSaveDrawer = () => {
+    if (!drawerPlatformId) return;
+    patchPlatform(
+      drawerPlatformId,
+      {
+        name: drawerForm.name,
+        status: drawerForm.status,
+        notes: drawerForm.notes,
+        automation_rules: {
+          refresh_interval_days: Number(drawerForm.refresh_interval_days),
+          markup_pct: Number(drawerForm.markup_pct),
+          min_floor_price: Number(drawerForm.min_floor_price),
+          min_reprice_delta_pct: Number(drawerForm.min_reprice_delta_pct),
+          max_daily_posts: Number(drawerForm.max_daily_posts),
+        },
+        credentials: drawerForm.credentials,
+      },
+      'Marketplace Configured'
+    );
+    setDrawerPlatformId('');
+  };
+
+  const handleAddCustomMarketplace = (e) => {
+    e.preventDefault();
+    if (!newPlatform.name.trim()) return;
+    fetch(`${NODE_API_BASE}/marketplace/config`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        action: 'add_custom',
+        name: newPlatform.name.trim(),
+        id: newPlatform.id.trim() || undefined,
+        integration_mode: newPlatform.integration_mode,
+        notes: newPlatform.notes.trim(),
+        capabilities: {
+          auto_post: !!newPlatform.auto_post,
+          auto_refresh: !!newPlatform.auto_refresh,
+          schedule_post: !!newPlatform.schedule_post,
+          auto_reprice: !!newPlatform.auto_reprice,
+          messaging: !!newPlatform.messaging,
+        },
+      }),
+    })
+      .then((r) => r.json())
+      .then((res) => {
+        if (res && res.success) {
+          setAddModalOpen(false);
+          setNewPlatform({
+            name: '', id: '', integration_mode: 'custom', notes: '',
+            auto_post: true, auto_refresh: false, schedule_post: true, auto_reprice: true, messaging: false,
+          });
+          loadOverview();
+          pushNotification('Marketplace Added', `Added ${res.platform?.name || 'custom marketplace'} in Sandbox Mode.`, 'Marketplace', 'success', { toastOnly: true });
+        } else {
+          pushNotification('Add Marketplace Error', res?.error || 'Could not add custom marketplace.', 'Marketplace', 'warning');
+        }
+      })
+      .catch((err) => pushNotification('Add Marketplace Error', String(err), 'Marketplace', 'warning'));
+  };
+
+  const handleDeleteCustomMarketplace = (platformId, name) => {
+    fetch(`${NODE_API_BASE}/marketplace/config`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'delete_custom', platform_id: platformId }),
+    })
+      .then((r) => r.json())
+      .then((res) => {
+        if (res && res.success) {
+          if (drawerPlatformId === platformId) setDrawerPlatformId('');
+          loadOverview();
+          pushNotification('Marketplace Removed', `Deleted custom marketplace ${name || platformId}.`, 'Marketplace', 'success', { toastOnly: true });
+        } else {
+          pushNotification('Delete Marketplace Error', res?.error || 'Cannot delete platform.', 'Marketplace', 'warning');
+        }
+      })
+      .catch((err) => pushNotification('Delete Marketplace Error', String(err), 'Marketplace', 'warning'));
+  };
+
+  // --- Queue & Scheduler Actions ---
+  const postQueueAction = (body, successTitle = '', onDone = null) => {
+    setQueueBusy(true);
+    fetch(`${NODE_API_BASE}/marketplace/queue`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    })
+      .then((r) => r.json())
+      .then((res) => {
+        if (res && res.success) {
+          if (res.overview) {
+            setOverview((prev) => ({
+              ...prev,
+              ...res.overview,
+              summary: { ...prev.summary, ...(res.overview.summary || {}) },
+            }));
+          } else {
+            loadOverview();
+          }
+          if (res.dispatch_report) setLastDispatchReport(res.dispatch_report);
+          if (successTitle) pushNotification(successTitle, 'Marketplace queue updated.', 'Marketplace', 'success', { toastOnly: true });
+          if (onDone) onDone(res);
+        } else {
+          pushNotification('Marketplace Queue Error', res?.error || 'Queue action failed.', 'Marketplace', 'warning');
+        }
+      })
+      .catch((err) => pushNotification('Marketplace Queue Error', String(err), 'Marketplace', 'warning'))
+      .finally(() => setQueueBusy(false));
+  };
+
+  const handleEnqueueSingle = (e) => {
+    e.preventDefault();
+    if (!queueForm.sku.trim() && !queueForm.card_title.trim()) {
+      pushNotification('Missing Card', 'Select an inventory SKU or enter a card title.', 'Marketplace', 'warning');
+      return;
+    }
+    const schedIso = queueForm.scheduled_for ? new Date(queueForm.scheduled_for).toISOString() : null;
+    postQueueAction(
+      {
+        action: 'enqueue',
+        items: [
+          {
+            platform_id: queueForm.platform_id,
+            action: queueForm.action,
+            sku: queueForm.sku.trim(),
+            card_title: queueForm.card_title.trim() || queueForm.sku.trim(),
+            current_price: queueForm.current_price !== '' ? Number(queueForm.current_price) : null,
+            target_price: queueForm.target_price !== '' ? Number(queueForm.target_price) : null,
+            scheduled_for: schedIso,
+            notes: queueForm.notes.trim(),
+          },
+        ],
+      },
+      'Action Queued',
+      () => {
+        setQueueForm((prev) => ({ ...prev, sku: '', card_title: '', current_price: '', target_price: '', scheduled_for: '', notes: '' }));
+      }
+    );
+  };
+
+  const filteredQueueItems = useMemo(() => {
+    return (overview.queue || []).filter((item) => {
+      if (queueFilterPlatform && item.platform_id !== queueFilterPlatform) return false;
+      if (queueFilterStatus && item.execution_status !== queueFilterStatus) return false;
+      if (queueFilterApproval && item.approval_status !== queueFilterApproval) return false;
+      return true;
+    });
+  }, [overview.queue, queueFilterPlatform, queueFilterStatus, queueFilterApproval]);
+
+  // --- Auto-Repricing Actions ---
+  const handlePreviewReprices = () => {
+    setRepriceLoading(true);
+    fetch(`${NODE_API_BASE}/marketplace/reprice-preview`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        platform_id: repricePlatform,
+        rules_override: {
+          markup_pct: Number(repriceRules.markup_pct || 0),
+          min_floor_price: Number(repriceRules.min_floor_price || 0),
+          min_reprice_delta_pct: Number(repriceRules.min_reprice_delta_pct || 0),
+        },
+      }),
+    })
+      .then((r) => r.json())
+      .then((res) => {
+        if (res && res.success) {
+          setRepricePreview(res);
+          setSelectedRepriceSkus((res.candidates || []).map((c) => c.sku));
+        } else {
+          pushNotification('Reprice Preview Error', res?.error || 'Could not compute repricing proposals.', 'Marketplace', 'warning');
+        }
+      })
+      .catch((err) => pushNotification('Reprice Preview Error', String(err), 'Marketplace', 'warning'))
+      .finally(() => setRepriceLoading(false));
+  };
+
+  const handleQueueSelectedReprices = () => {
+    const candidates = (repricePreview?.candidates || []).filter((c) => selectedRepriceSkus.includes(c.sku));
+    if (candidates.length === 0) return;
+    postQueueAction(
+      {
+        action: 'enqueue',
+        items: candidates.map((c) => ({
+          platform_id: repricePlatform,
+          action: 'reprice',
+          sku: c.sku,
+          card_title: c.card_title,
+          current_price: c.current_list_price,
+          target_price: c.proposed_price,
+          notes: c.reason,
+        })),
+      },
+      `Queued ${candidates.length} Reprice(s)`,
+      () => setSubTab('queue')
+    );
+  };
+
+  // --- CollX Messaging Actions ---
+  const postCollxAction = (body, successTitle = '', onDone = null) => {
+    setCollxLoading(true);
+    setComposeCooldownError(null);
+    fetch(`${NODE_API_BASE}/marketplace/collx/messages`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    })
+      .then(async (r) => ({ status: r.status, data: await r.json() }))
+      .then(({ status, data }) => {
+        if (data && data.success) {
+          if (data.settings || data.templates || data.outbox) {
+            setCollxState((prev) => ({
+              ...prev,
+              settings: data.settings || prev.settings,
+              templates: Array.isArray(data.templates) ? data.templates : prev.templates,
+              outbox: Array.isArray(data.outbox) ? data.outbox : prev.outbox,
+              activity_log: Array.isArray(data.activity_log) ? data.activity_log : prev.activity_log,
+              summary: data.summary || prev.summary,
+              placeholder_tokens: Array.isArray(data.placeholder_tokens) ? data.placeholder_tokens : prev.placeholder_tokens,
+            }));
+            if (data.settings) setCollxSettingsDraft(data.settings);
+          }
+          if (data.dispatch_report) setCollxDispatchReport(data.dispatch_report);
+          if (data.companion_export) setCompanionModalData(data.companion_export);
+          loadOverview();
+          if (successTitle) pushNotification(successTitle, 'CollX Messaging Hub updated.', 'Marketplace', 'success', { toastOnly: true });
+          if (onDone) onDone(data);
+        } else if (status === 409 && data?.blocked_by_cooldown) {
+          setComposeCooldownError(data);
+          pushNotification('Buyer Cooldown Guardrail', data.error || 'Buyer was contacted recently.', 'Marketplace', 'warning');
+        } else {
+          pushNotification('CollX Messaging Error', data?.error || 'Request failed.', 'Marketplace', 'warning');
+        }
+      })
+      .catch((err) => pushNotification('CollX Messaging Error', String(err), 'Marketplace', 'warning'))
+      .finally(() => setCollxLoading(false));
+  };
+
+  const renderClientPreview = (body, ctx) => {
+    const text = String(body || '');
+    return text.replace(/\{([A-Za-z0-9_]+)\}/g, (match, key) => {
+      const val = ctx && ctx[key] !== undefined && ctx[key] !== null ? String(ctx[key]).trim() : '';
+      return val || '';
+    });
+  };
+
+  const handleCopyText = (text, label = 'Copied') => {
+    if (navigator?.clipboard?.writeText) {
+      navigator.clipboard.writeText(String(text || '')).then(() => {
+        pushNotification(label, 'Copied rendered text to clipboard.', 'Marketplace', 'success', { toastOnly: true });
+      }).catch(() => {});
+    }
+  };
+
+  const summary = overview.summary || {};
+  const collxSummary = collxState.summary || overview.collx_messaging_summary || {};
+  const allPlatforms = overview.platforms || [];
+  const allSandbox = allPlatforms.length === 0 || allPlatforms.every((p) => p.sandbox_mode !== false);
+
+  return (
+    <div className="space-y-4">
+      {/* TOP FOUNDATION & SANDBOX MODE STATUS BAR */}
+      <div className={`${skin.cardBg} border ${skin.border} rounded-2xl p-4 space-y-3`}>
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="space-y-1">
+            <div className="flex flex-wrap items-center gap-2">
+              <h2 className="text-base font-extrabold text-white tracking-tight">⚡ Marketplace Automation Hub</h2>
+              <span className={`px-2.5 py-0.5 rounded-full text-[10px] font-bold uppercase border ${allSandbox ? 'bg-amber-950/80 border-amber-600/80 text-amber-200' : 'bg-emerald-950/80 border-emerald-600 text-emerald-200'}`}>
+                {allSandbox ? '🧪 Sandbox / Dry-Run Foundation' : '🔌 Mixed Sandbox / Live'}
+              </span>
+              <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-sky-950/70 border border-sky-700/70 text-sky-200">
+                🛡️ Manual Approval First
+              </span>
+            </div>
+            <p className="text-xs text-slate-400">
+              Unified connector hub for eBay, Card Dealer Pro, CollX, and custom marketplaces. Dry-run dispatches never send live outbound requests.
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={() => { loadOverview(); loadCollxState(); }}
+            disabled={loadingOverview || collxLoading}
+            className="px-3 py-1.5 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-700 text-xs font-bold text-slate-200"
+          >
+            {loadingOverview ? '⏳ Refreshing...' : '🔄 Refresh Hub'}
+          </button>
+        </div>
+
+        <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+          <div className="bg-slate-950 border border-slate-800 rounded-xl p-3">
+            <div className="text-[10px] text-slate-400 uppercase font-semibold">Active Platforms</div>
+            <div className="text-lg font-extrabold text-emerald-400 font-mono">
+              {summary.enabled_platforms ?? 0} <span className="text-xs text-slate-500">/ {summary.total_platforms ?? 0}</span>
+            </div>
+            <div className="text-[10px] text-slate-500">{summary.sandbox_platforms ?? 0} in Sandbox Mode</div>
+          </div>
+          <div className="bg-slate-950 border border-slate-800 rounded-xl p-3">
+            <div className="text-[10px] text-slate-400 uppercase font-semibold">Pending Approvals</div>
+            <div className="text-lg font-extrabold text-amber-300 font-mono">{summary.pending_approval_count ?? 0}</div>
+            <div className="text-[10px] text-slate-500">{summary.total_queue_items ?? 0} total queue action(s)</div>
+          </div>
+          <div className="bg-slate-950 border border-slate-800 rounded-xl p-3">
+            <div className="text-[10px] text-slate-400 uppercase font-semibold">Scheduled Drops</div>
+            <div className="text-lg font-extrabold text-sky-400 font-mono">{summary.scheduled_drops_count ?? 0}</div>
+            <div className="text-[10px] text-slate-500">Timed future releases</div>
+          </div>
+          <div className="bg-slate-950 border border-slate-800 rounded-xl p-3">
+            <div className="text-[10px] text-slate-400 uppercase font-semibold">CollX Outbox</div>
+            <div className="text-lg font-extrabold text-purple-300 font-mono">{collxSummary.total_outbox ?? summary.collx_outbox_count ?? 0}</div>
+            <div className="text-[10px] text-slate-500">
+              {collxSummary.pending_approval_count ?? summary.collx_pending_approval_count ?? 0} awaiting approval • {collxSummary.daily_remaining ?? 25} cap left
+            </div>
+          </div>
+        </div>
+
+        {/* 4 SUB-VIEW PILL TABS */}
+        <div className="flex flex-wrap gap-2 pt-1 border-t border-slate-800/80">
+          {[
+            { id: 'platforms', label: '🔌 Platforms & Connections' },
+            { id: 'queue', label: `📋 Queue & Scheduler (${summary.total_queue_items ?? 0})` },
+            { id: 'repricing', label: '💲 Auto-Repricing Engine' },
+            { id: 'collx_messaging', label: `💬 CollX Messaging Hub (${collxSummary.total_outbox ?? 0})` },
+          ].map((tab) => (
+            <button
+              key={tab.id}
+              type="button"
+              onClick={() => setSubTab(tab.id)}
+              className={`px-3.5 py-2 rounded-xl text-xs font-bold border transition ${
+                subTab === tab.id
+                  ? `${skin.accentActive} shadow-sm`
+                  : 'bg-slate-950 border-slate-800 text-slate-300 hover:border-slate-600'
+              }`}
+            >
+              {tab.label}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      {/* =================================================================== */}
+      {/* SUB-VIEW 1: PLATFORMS & CONNECTIONS                                 */}
+      {/* =================================================================== */}
+      {subTab === 'platforms' && (
+        <div className="space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h3 className="text-sm font-bold text-white">Connected Marketplaces &amp; Adapter Contracts</h3>
+              <p className="text-xs text-slate-400">Toggle Sandbox / Dry-Run, Manual Approval gates, and per-platform automation capabilities.</p>
+            </div>
+            <button
+              type="button"
+              onClick={() => setAddModalOpen(true)}
+              className="px-3.5 py-2 rounded-xl bg-sky-600 hover:bg-sky-500 text-white text-xs font-bold shadow-sm"
+            >
+              + Add Marketplace
+            </button>
+          </div>
+
+          <div className="grid grid-cols-1 lg:grid-cols-2 xl:grid-cols-3 gap-4">
+            {allPlatforms.map((plat) => {
+              const modeInfo = INTEGRATION_BADGES[plat.integration_mode] || INTEGRATION_BADGES.custom;
+              const statusInfo = STATUS_BADGES[plat.status] || STATUS_BADGES.not_configured;
+              const caps = plat.capabilities || {};
+              const rules = plat.automation_rules || {};
+              const isSaving = savingPlatformId === plat.id;
+              return (
+                <div key={plat.id} className={`${skin.cardBg} border ${skin.border} rounded-2xl p-4 flex flex-col justify-between gap-3`}>
+                  <div className="space-y-3">
+                    <div className="flex items-start justify-between gap-2">
+                      <div>
+                        <div className="flex items-center gap-2 flex-wrap">
+                          <h4 className="text-sm font-extrabold text-white">{plat.name}</h4>
+                          <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold border ${modeInfo.cls}`}>{modeInfo.label}</span>
+                        </div>
+                        <div className="flex items-center gap-2 mt-1">
+                          <span className={`px-2 py-0.5 rounded-full text-[10px] font-mono border ${statusInfo.cls}`}>{statusInfo.label}</span>
+                          {!plat.is_builtin && (
+                            <span className="px-1.5 py-0.5 rounded bg-slate-900 border border-slate-700 text-[10px] text-slate-400">Custom</span>
+                          )}
+                        </div>
+                      </div>
+                      <label className="flex items-center gap-1.5 text-xs font-bold text-slate-200 cursor-pointer shrink-0">
+                        <input
+                          type="checkbox"
+                          checked={!!plat.enabled}
+                          disabled={isSaving}
+                          onChange={(e) => patchPlatform(plat.id, { enabled: e.target.checked }, plat.name)}
+                          className="w-4 h-4 accent-emerald-500"
+                        />
+                        <span>{plat.enabled ? 'Enabled' : 'Disabled'}</span>
+                      </label>
+                    </div>
+
+                    {/* Safety Toggles */}
+                    <div className="grid grid-cols-2 gap-2 bg-slate-950 border border-slate-800 rounded-xl p-2.5 text-xs">
+                      <label className="flex items-center gap-2 cursor-pointer text-amber-200 font-semibold">
+                        <input
+                          type="checkbox"
+                          checked={plat.sandbox_mode !== false}
+                          disabled={isSaving}
+                          onChange={(e) => patchPlatform(plat.id, { sandbox_mode: e.target.checked }, plat.name)}
+                          className="w-3.5 h-3.5 accent-amber-500"
+                        />
+                        <span>Sandbox / Dry-Run</span>
+                      </label>
+                      <label className="flex items-center gap-2 cursor-pointer text-sky-200 font-semibold">
+                        <input
+                          type="checkbox"
+                          checked={plat.require_manual_approval !== false}
+                          disabled={isSaving}
+                          onChange={(e) => patchPlatform(plat.id, { require_manual_approval: e.target.checked }, plat.name)}
+                          className="w-3.5 h-3.5 accent-sky-500"
+                        />
+                        <span>Manual Approval</span>
+                      </label>
+                    </div>
+
+                    {/* Capabilities */}
+                    <div className="space-y-1.5">
+                      <div className="text-[10px] uppercase tracking-wider font-bold text-slate-400">Capabilities</div>
+                      <div className="flex flex-wrap gap-1.5">
+                        {[
+                          { key: 'auto_post', label: 'Auto-Post' },
+                          { key: 'auto_refresh', label: 'Auto-Refresh' },
+                          { key: 'schedule_post', label: 'Scheduler' },
+                          { key: 'auto_reprice', label: 'Auto-Reprice' },
+                          { key: 'messaging', label: 'Messaging' },
+                        ].map((cap) => (
+                          <button
+                            key={cap.key}
+                            type="button"
+                            disabled={isSaving}
+                            onClick={() => patchPlatform(plat.id, { capabilities: { [cap.key]: !caps[cap.key] } }, plat.name)}
+                            className={`px-2 py-1 rounded-lg text-[10px] font-bold border transition ${
+                              caps[cap.key]
+                                ? 'bg-emerald-950/70 border-emerald-700 text-emerald-200'
+                                : 'bg-slate-950 border-slate-800 text-slate-500 hover:text-slate-300'
+                            }`}
+                          >
+                            {caps[cap.key] ? '✓ ' : ''}{cap.label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    {/* Rules snapshot */}
+                    <div className="text-[11px] font-mono text-slate-400 bg-slate-950/60 border border-slate-800/80 rounded-xl px-2.5 py-2 flex flex-wrap gap-x-3 gap-y-1">
+                      <span>Refresh: {rules.refresh_interval_days ?? 7}d</span>
+                      <span>Markup: +{rules.markup_pct ?? 10}%</span>
+                      <span>Floor: {fmtMoney(rules.min_floor_price ?? 1)}</span>
+                      <span>Cap: {rules.max_daily_posts ?? 25}/day</span>
+                    </div>
+                  </div>
+
+                  <div className="flex items-center justify-between gap-2 pt-2 border-t border-slate-800/80">
+                    <button
+                      type="button"
+                      onClick={() => openConfigureDrawer(plat)}
+                      className="flex-1 py-1.5 px-3 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-700 text-xs font-bold text-white"
+                    >
+                      ⚙️ Configure Rules &amp; Credentials
+                    </button>
+                    {!plat.is_builtin && (
+                      <button
+                        type="button"
+                        onClick={() => handleDeleteCustomMarketplace(plat.id, plat.name)}
+                        className="py-1.5 px-2.5 rounded-xl bg-rose-950/70 hover:bg-rose-800 border border-rose-800/70 text-rose-200 text-xs font-bold"
+                        title="Delete custom marketplace"
+                      >
+                        🗑️
+                      </button>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+
+          {/* CONFIGURE DRAWER */}
+          {drawerPlatformId && (
+            <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex justify-end">
+              <div className={`${skin.cardBg} border-l ${skin.border} w-full max-w-lg h-full p-5 flex flex-col gap-4 overflow-y-auto shadow-2xl`}>
+                <div className="flex items-center justify-between border-b border-slate-800 pb-3">
+                  <div>
+                    <h3 className="text-sm font-extrabold text-white">⚙️ Configure: {drawerForm.name}</h3>
+                    <div className="text-[11px] font-mono text-slate-400">Platform ID: {drawerPlatformId} • Masked secrets stay preserved unless overwritten</div>
+                  </div>
+                  <button type="button" onClick={() => setDrawerPlatformId('')} className="text-slate-400 hover:text-white text-sm">✕</button>
+                </div>
+
+                <div className="space-y-3 text-xs">
+                  <div className="grid grid-cols-2 gap-2.5">
+                    <div>
+                      <label className="block text-[10px] uppercase font-bold text-slate-400 mb-1">Display Name</label>
+                      <input
+                        type="text"
+                        value={drawerForm.name}
+                        onChange={(e) => setDrawerForm((p) => ({ ...p, name: e.target.value }))}
+                        className="w-full px-2.5 py-2 rounded-xl bg-slate-950 border border-slate-700 text-white"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[10px] uppercase font-bold text-slate-400 mb-1">Connection Status</label>
+                      <select
+                        value={drawerForm.status}
+                        onChange={(e) => setDrawerForm((p) => ({ ...p, status: e.target.value }))}
+                        className="w-full px-2.5 py-2 rounded-xl bg-slate-950 border border-slate-700 text-white"
+                      >
+                        <option value="not_configured">Not Configured</option>
+                        <option value="sandbox_ready">Sandbox Ready</option>
+                        <option value="connected">Connected</option>
+                      </select>
+                    </div>
+                  </div>
+
+                  <div className="border-t border-slate-800 pt-3">
+                    <div className="text-[11px] font-bold text-sky-300 mb-2">Automation Rules</div>
+                    <div className="grid grid-cols-2 gap-2.5">
+                      <div>
+                        <label className="block text-[10px] text-slate-400 mb-1">Refresh Interval (Days)</label>
+                        <input
+                          type="number"
+                          min="1"
+                          value={drawerForm.refresh_interval_days}
+                          onChange={(e) => setDrawerForm((p) => ({ ...p, refresh_interval_days: e.target.value }))}
+                          className="w-full px-2.5 py-1.5 rounded-xl bg-slate-950 border border-slate-700 text-white font-mono"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[10px] text-slate-400 mb-1">Default Markup (%)</label>
+                        <input
+                          type="number"
+                          step="0.5"
+                          value={drawerForm.markup_pct}
+                          onChange={(e) => setDrawerForm((p) => ({ ...p, markup_pct: e.target.value }))}
+                          className="w-full px-2.5 py-1.5 rounded-xl bg-slate-950 border border-slate-700 text-white font-mono"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[10px] text-slate-400 mb-1">Min Floor Price ($)</label>
+                        <input
+                          type="number"
+                          min="0"
+                          step="0.25"
+                          value={drawerForm.min_floor_price}
+                          onChange={(e) => setDrawerForm((p) => ({ ...p, min_floor_price: e.target.value }))}
+                          className="w-full px-2.5 py-1.5 rounded-xl bg-slate-950 border border-slate-700 text-white font-mono"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[10px] text-slate-400 mb-1">Min Reprice Delta (%)</label>
+                        <input
+                          type="number"
+                          min="0"
+                          step="0.5"
+                          value={drawerForm.min_reprice_delta_pct}
+                          onChange={(e) => setDrawerForm((p) => ({ ...p, min_reprice_delta_pct: e.target.value }))}
+                          className="w-full px-2.5 py-1.5 rounded-xl bg-slate-950 border border-slate-700 text-white font-mono"
+                        />
+                      </div>
+                      <div className="col-span-2">
+                        <label className="block text-[10px] text-slate-400 mb-1">Max Daily Posts</label>
+                        <input
+                          type="number"
+                          min="1"
+                          value={drawerForm.max_daily_posts}
+                          onChange={(e) => setDrawerForm((p) => ({ ...p, max_daily_posts: e.target.value }))}
+                          className="w-full px-2.5 py-1.5 rounded-xl bg-slate-950 border border-slate-700 text-white font-mono"
+                        />
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="border-t border-slate-800 pt-3">
+                    <div className="text-[11px] font-bold text-amber-300 mb-2">Credentials (Stored Locally, Masked on Read)</div>
+                    <div className="space-y-2">
+                      {Object.keys(drawerForm.credentials || {}).map((ck) => (
+                        <div key={ck}>
+                          <label className="block text-[10px] font-mono text-slate-400 mb-1">{ck}</label>
+                          <input
+                            type="text"
+                            placeholder={`Enter ${ck} (masked values preserved)`}
+                            value={drawerForm.credentials[ck] || ''}
+                            onChange={(e) => setDrawerForm((p) => ({
+                              ...p,
+                              credentials: { ...p.credentials, [ck]: e.target.value },
+                            }))}
+                            className="w-full px-2.5 py-1.5 rounded-xl bg-slate-950 border border-slate-700 text-white font-mono"
+                          />
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div>
+                    <label className="block text-[10px] uppercase font-bold text-slate-400 mb-1">Notes</label>
+                    <textarea
+                      rows={2}
+                      value={drawerForm.notes}
+                      onChange={(e) => setDrawerForm((p) => ({ ...p, notes: e.target.value }))}
+                      className="w-full px-2.5 py-1.5 rounded-xl bg-slate-950 border border-slate-700 text-white"
+                    />
+                  </div>
+                </div>
+
+                <div className="flex items-center justify-end gap-2 mt-auto pt-3 border-t border-slate-800">
+                  <button type="button" onClick={() => setDrawerPlatformId('')} className="px-3.5 py-2 rounded-xl bg-slate-900 border border-slate-700 text-xs font-bold text-slate-300">Cancel</button>
+                  <button type="button" onClick={handleSaveDrawer} className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold">💾 Save Configuration</button>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* ADD CUSTOM MARKETPLACE MODAL */}
+          {addModalOpen && (
+            <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4">
+              <form onSubmit={handleAddCustomMarketplace} className={`${skin.cardBg} border ${skin.border} rounded-2xl p-5 w-full max-w-lg space-y-4 shadow-2xl`}>
+                <div className="flex items-center justify-between">
+                  <h3 className="text-sm font-extrabold text-white">+ Add Custom Marketplace</h3>
+                  <button type="button" onClick={() => setAddModalOpen(false)} className="text-slate-400 hover:text-white text-sm">✕</button>
+                </div>
+
+                <div>
+                  <div className="text-[10px] uppercase font-bold text-slate-400 mb-1.5">Quick Presets</div>
+                  <div className="flex flex-wrap gap-1.5">
+                    {CUSTOM_PRESETS.map((pr) => (
+                      <button
+                        key={pr.id}
+                        type="button"
+                        onClick={() => setNewPlatform((prev) => ({ ...prev, name: pr.name, id: pr.id, integration_mode: pr.integration_mode, notes: pr.notes }))}
+                        className="px-2.5 py-1 rounded-lg bg-slate-950 hover:bg-slate-800 border border-slate-700 text-xs font-semibold text-sky-300"
+                      >
+                        {pr.name}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-2 gap-2.5 text-xs">
+                  <div>
+                    <label className="block text-[10px] uppercase font-bold text-slate-400 mb-1">Marketplace Name *</label>
+                    <input
+                      type="text"
+                      required
+                      placeholder="e.g. COMC"
+                      value={newPlatform.name}
+                      onChange={(e) => setNewPlatform((p) => ({ ...p, name: e.target.value }))}
+                      className="w-full px-2.5 py-2 rounded-xl bg-slate-950 border border-slate-700 text-white"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[10px] uppercase font-bold text-slate-400 mb-1">Integration Mode</label>
+                    <select
+                      value={newPlatform.integration_mode}
+                      onChange={(e) => setNewPlatform((p) => ({ ...p, integration_mode: e.target.value }))}
+                      className="w-full px-2.5 py-2 rounded-xl bg-slate-950 border border-slate-700 text-white"
+                    >
+                      <option value="custom">Custom Adapter</option>
+                      <option value="official_api">Official API</option>
+                      <option value="csv_selenium">CSV / Selenium Sync</option>
+                      <option value="companion_queue">Companion Queue</option>
+                    </select>
+                  </div>
+                  <div className="col-span-2">
+                    <label className="block text-[10px] uppercase font-bold text-slate-400 mb-1">Notes</label>
+                    <input
+                      type="text"
+                      placeholder="Optional workflow notes..."
+                      value={newPlatform.notes}
+                      onChange={(e) => setNewPlatform((p) => ({ ...p, notes: e.target.value }))}
+                      className="w-full px-2.5 py-2 rounded-xl bg-slate-950 border border-slate-700 text-white"
+                    />
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap gap-3 text-xs text-slate-300">
+                  {[
+                    { key: 'auto_post', label: 'Auto-Post' },
+                    { key: 'auto_refresh', label: 'Auto-Refresh' },
+                    { key: 'schedule_post', label: 'Scheduler' },
+                    { key: 'auto_reprice', label: 'Auto-Reprice' },
+                    { key: 'messaging', label: 'Messaging' },
+                  ].map((cap) => (
+                    <label key={cap.key} className="flex items-center gap-1.5 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={!!newPlatform[cap.key]}
+                        onChange={(e) => setNewPlatform((p) => ({ ...p, [cap.key]: e.target.checked }))}
+                        className="accent-sky-500"
+                      />
+                      <span>{cap.label}</span>
+                    </label>
+                  ))}
+                </div>
+
+                <div className="flex justify-end gap-2 pt-2 border-t border-slate-800">
+                  <button type="button" onClick={() => setAddModalOpen(false)} className="px-3.5 py-2 rounded-xl bg-slate-900 border border-slate-700 text-xs font-bold text-slate-300">Cancel</button>
+                  <button type="submit" className="px-4 py-2 rounded-xl bg-sky-600 hover:bg-sky-500 text-white text-xs font-bold">Add in Sandbox Mode</button>
+                </div>
+              </form>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* =================================================================== */}
+      {/* SUB-VIEW 2: QUEUE & SCHEDULER                                       */}
+      {/* =================================================================== */}
+      {subTab === 'queue' && (
+        <div className="space-y-4">
+          {/* Compact Enqueue Form */}
+          <form onSubmit={handleEnqueueSingle} className={`${skin.cardBg} border ${skin.border} rounded-2xl p-4 space-y-3`}>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h3 className="text-sm font-bold text-white">+ Queue Inventory Card(s)</h3>
+              <button
+                type="button"
+                disabled={queueBusy}
+                onClick={() => postQueueAction({ action: 'simulate_dispatch', platform_id: queueFilterPlatform || undefined }, 'Dry-Run Dispatch Complete')}
+                className="px-3.5 py-1.5 rounded-xl bg-amber-600 hover:bg-amber-500 disabled:opacity-50 text-white text-xs font-extrabold shadow-sm"
+              >
+                {queueBusy ? '⏳ Running...' : '▶ Run Dry-Run Dispatch'}
+              </button>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-2.5 text-xs">
+              <div className="lg:col-span-2">
+                <label className="block text-[10px] uppercase font-bold text-slate-400 mb-1">Search Inventory Card / SKU</label>
+                <div className="flex gap-1.5">
+                  <input
+                    type="text"
+                    placeholder="Filter by SKU, player, set..."
+                    value={queueSearch}
+                    onChange={(e) => setQueueSearch(e.target.value)}
+                    className="w-40 px-2.5 py-1.5 rounded-xl bg-slate-950 border border-slate-700 text-white"
+                  />
+                  <select
+                    value={queueForm.sku}
+                    onChange={(e) => {
+                      const sku = e.target.value;
+                      const match = activeInventoryOptions.find((r) => String(r.SKU || '') === sku);
+                      setQueueForm((prev) => ({
+                        ...prev,
+                        sku,
+                        card_title: match ? buildCardTitleFromRow(match) : prev.card_title,
+                        current_price: match && (match.Listing_Price || match.Raw_Price) ? String(match.Listing_Price || match.Raw_Price) : prev.current_price,
+                        target_price: match && (match.Listing_Price || match.Raw_Price) ? String(match.Listing_Price || match.Raw_Price) : prev.target_price,
+                      }));
+                    }}
+                    className="flex-1 min-w-0 px-2.5 py-1.5 rounded-xl bg-slate-950 border border-slate-700 text-white"
+                  >
+                    <option value="">-- Select Inventory SKU (or type below) --</option>
+                    {activeInventoryOptions.map((r) => (
+                      <option key={r.SKU} value={r.SKU}>
+                        [{r.SKU}] {buildCardTitleFromRow(r)}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-[10px] uppercase font-bold text-slate-400 mb-1">Target Platform</label>
+                <select
+                  value={queueForm.platform_id}
+                  onChange={(e) => setQueueForm((p) => ({ ...p, platform_id: e.target.value }))}
+                  className="w-full px-2.5 py-1.5 rounded-xl bg-slate-950 border border-slate-700 text-white"
+                >
+                  {allPlatforms.map((p) => (
+                    <option key={p.id} value={p.id}>{p.name}</option>
+                  ))}
+                </select>
+              </div>
+
+              <div>
+                <label className="block text-[10px] uppercase font-bold text-slate-400 mb-1">Action</label>
+                <select
+                  value={queueForm.action}
+                  onChange={(e) => setQueueForm((p) => ({ ...p, action: e.target.value }))}
+                  className="w-full px-2.5 py-1.5 rounded-xl bg-slate-950 border border-slate-700 text-white"
+                >
+                  <option value="post">Post Listing</option>
+                  <option value="refresh">Refresh / Relist</option>
+                  <option value="reprice">Reprice</option>
+                  <option value="delist">Delist</option>
+                </select>
+              </div>
+
+              <div>
+                <label className="block text-[10px] uppercase font-bold text-slate-400 mb-1">Manual SKU / Title</label>
+                <input
+                  type="text"
+                  placeholder="Card title"
+                  value={queueForm.card_title}
+                  onChange={(e) => setQueueForm((p) => ({ ...p, card_title: e.target.value }))}
+                  className="w-full px-2.5 py-1.5 rounded-xl bg-slate-950 border border-slate-700 text-white"
+                />
+              </div>
+
+              <div>
+                <label className="block text-[10px] uppercase font-bold text-slate-400 mb-1">Target Price ($)</label>
+                <input
+                  type="number"
+                  step="0.01"
+                  min="0"
+                  placeholder="e.g. 19.99"
+                  value={queueForm.target_price}
+                  onChange={(e) => setQueueForm((p) => ({ ...p, target_price: e.target.value }))}
+                  className="w-full px-2.5 py-1.5 rounded-xl bg-slate-950 border border-slate-700 text-white font-mono"
+                />
+              </div>
+
+              <div>
+                <label className="block text-[10px] uppercase font-bold text-slate-400 mb-1">Schedule Drop (Optional)</label>
+                <input
+                  type="datetime-local"
+                  value={queueForm.scheduled_for}
+                  onChange={(e) => setQueueForm((p) => ({ ...p, scheduled_for: e.target.value }))}
+                  className="w-full px-2.5 py-1.5 rounded-xl bg-slate-950 border border-slate-700 text-white font-mono"
+                />
+              </div>
+
+              <div className="flex items-end">
+                <button
+                  type="submit"
+                  disabled={queueBusy}
+                  className="w-full py-1.5 px-3 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white font-bold"
+                >
+                  + Add to Queue
+                </button>
+              </div>
+            </div>
+          </form>
+
+          {/* Dry-Run Dispatch Result Summary Banner */}
+          {lastDispatchReport && (
+            <div className="bg-amber-950/40 border border-amber-700/70 rounded-2xl p-3.5 text-xs flex flex-wrap items-center justify-between gap-2">
+              <div className="space-y-0.5">
+                <div className="font-extrabold text-amber-200">
+                  🧪 Dry-Run Dispatch Complete ({lastDispatchReport.dispatched_at || 'now'})
+                </div>
+                <div className="font-mono text-slate-300">
+                  Simulated: <span className="text-emerald-300 font-bold">{lastDispatchReport.dispatched_count ?? 0}</span> •
+                  Skipped Unapproved: <span className="text-amber-300">{lastDispatchReport.skipped_unapproved ?? 0}</span> •
+                  Skipped Future Scheduled: <span className="text-sky-300">{lastDispatchReport.skipped_future_scheduled ?? 0}</span> •
+                  Skipped Paused: <span className="text-slate-400">{lastDispatchReport.skipped_paused ?? 0}</span>
+                </div>
+              </div>
+              <button type="button" onClick={() => setLastDispatchReport(null)} className="text-slate-400 hover:text-white text-xs">Dismiss ✕</button>
+            </div>
+          )}
+
+          {/* Filterable Queue Table */}
+          <div className={`${skin.cardBg} border ${skin.border} rounded-2xl p-4 space-y-3`}>
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+              <div className="flex flex-wrap items-center gap-2">
+                <select
+                  value={queueFilterPlatform}
+                  onChange={(e) => setQueueFilterPlatform(e.target.value)}
+                  className="px-2.5 py-1.5 rounded-xl bg-slate-950 border border-slate-700 text-white"
+                >
+                  <option value="">All Platforms</option>
+                  {allPlatforms.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
+                </select>
+                <select
+                  value={queueFilterStatus}
+                  onChange={(e) => setQueueFilterStatus(e.target.value)}
+                  className="px-2.5 py-1.5 rounded-xl bg-slate-950 border border-slate-700 text-white"
+                >
+                  <option value="">All Execution Statuses</option>
+                  <option value="queued">Queued</option>
+                  <option value="scheduled">Scheduled</option>
+                  <option value="paused">Paused</option>
+                  <option value="simulated_done">Simulated Done</option>
+                  <option value="cancelled">Cancelled</option>
+                </select>
+                <select
+                  value={queueFilterApproval}
+                  onChange={(e) => setQueueFilterApproval(e.target.value)}
+                  className="px-2.5 py-1.5 rounded-xl bg-slate-950 border border-slate-700 text-white"
+                >
+                  <option value="">All Approvals</option>
+                  <option value="pending_approval">Pending Approval</option>
+                  <option value="approved">Approved</option>
+                </select>
+              </div>
+              <div className="font-mono text-slate-400">Showing {filteredQueueItems.length} of {(overview.queue || []).length}</div>
+            </div>
+
+            <div className="overflow-x-auto">
+              <table className="w-full text-left text-xs border-collapse">
+                <thead>
+                  <tr className="border-b border-slate-800 text-[10px] uppercase text-slate-400">
+                    <th className="p-2">Card / SKU</th>
+                    <th className="p-2">Platform</th>
+                    <th className="p-2">Action</th>
+                    <th className="p-2">Price</th>
+                    <th className="p-2">Scheduled</th>
+                    <th className="p-2">Approval</th>
+                    <th className="p-2">Status</th>
+                    <th className="p-2 text-right">Controls</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-800/70">
+                  {filteredQueueItems.length === 0 ? (
+                    <tr>
+                      <td colSpan={8} className="p-6 text-center text-slate-500">
+                        No queued marketplace actions match the current filters.
+                      </td>
+                    </tr>
+                  ) : filteredQueueItems.map((it) => (
+                    <tr key={it.id} className="hover:bg-slate-900/50">
+                      <td className="p-2">
+                        <div className="font-bold text-white">{it.card_title || it.sku}</div>
+                        <div className="text-[10px] font-mono text-slate-400">{it.sku || '—'} • {it.id}</div>
+                      </td>
+                      <td className="p-2 font-mono text-sky-300">{it.platform_id}</td>
+                      <td className="p-2 uppercase font-mono font-bold text-slate-200">{it.action}</td>
+                      <td className="p-2 font-mono text-emerald-300">
+                        {it.target_price != null ? fmtMoney(it.target_price) : '—'}
+                        {it.current_price != null && (
+                          <span className="text-[10px] text-slate-500 block">was {fmtMoney(it.current_price)}</span>
+                        )}
+                      </td>
+                      <td className="p-2 font-mono text-[11px] text-slate-300">{it.scheduled_for ? it.scheduled_for.slice(0, 16).replace('T', ' ') : 'Immediate'}</td>
+                      <td className="p-2">
+                        <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold border ${
+                          it.approval_status === 'approved'
+                            ? 'bg-emerald-950 border-emerald-700 text-emerald-300'
+                            : 'bg-amber-950 border-amber-700 text-amber-200'
+                        }`}>
+                          {it.approval_status === 'approved' ? 'Approved' : 'Pending Approval'}
+                        </span>
+                      </td>
+                      <td className="p-2">
+                        <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold border ${
+                          it.execution_status === 'simulated_done'
+                            ? 'bg-emerald-950/70 border-emerald-700 text-emerald-300'
+                            : it.execution_status === 'scheduled'
+                              ? 'bg-sky-950 border-sky-700 text-sky-200'
+                              : it.execution_status === 'paused'
+                                ? 'bg-amber-950/60 border-amber-700 text-amber-300'
+                                : it.execution_status === 'cancelled'
+                                  ? 'bg-rose-950/60 border-rose-800 text-rose-300'
+                                  : 'bg-slate-900 border-slate-700 text-slate-300'
+                        }`}>
+                          {it.execution_status}
+                        </span>
+                      </td>
+                      <td className="p-2 text-right whitespace-nowrap space-x-1">
+                        {it.approval_status !== 'approved' && it.execution_status !== 'cancelled' && (
+                          <button
+                            type="button"
+                            onClick={() => postQueueAction({ action: 'approve', item_ids: [it.id] }, 'Approved')}
+                            className="px-2 py-1 rounded-lg bg-emerald-700 hover:bg-emerald-600 text-white text-[10px] font-bold"
+                          >
+                            ✓ Approve
+                          </button>
+                        )}
+                        {it.execution_status !== 'paused' && it.execution_status !== 'simulated_done' && it.execution_status !== 'cancelled' && (
+                          <button
+                            type="button"
+                            onClick={() => postQueueAction({ action: 'pause', item_ids: [it.id] }, 'Paused')}
+                            className="px-2 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-amber-300 text-[10px] font-bold"
+                          >
+                            ⏸ Pause
+                          </button>
+                        )}
+                        {it.execution_status !== 'cancelled' && it.execution_status !== 'simulated_done' && (
+                          <button
+                            type="button"
+                            onClick={() => postQueueAction({ action: 'cancel', item_ids: [it.id] }, 'Cancelled')}
+                            className="px-2 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-rose-300 text-[10px] font-bold"
+                          >
+                            ✕ Cancel
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => postQueueAction({ action: 'delete', item_ids: [it.id] }, 'Deleted')}
+                          className="px-2 py-1 rounded-lg bg-rose-950/70 hover:bg-rose-800 text-rose-200 text-[10px] font-bold"
+                        >
+                          🗑️
+                        </button>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+
+            {/* Recent Dry-Run Audit Log */}
+            {(overview.recent_activity || []).length > 0 && (
+              <div className="pt-3 border-t border-slate-800 space-y-1.5">
+                <div className="text-[11px] font-bold text-slate-300">Recent Dry-Run Dispatch Activity</div>
+                <div className="max-h-40 overflow-y-auto space-y-1 text-[11px] font-mono">
+                  {(overview.recent_activity || []).slice(0, 10).map((act) => (
+                    <div key={act.id} className="px-2.5 py-1.5 rounded-lg bg-slate-950 border border-slate-800/80 flex items-center justify-between gap-2">
+                      <span className="text-slate-300 truncate">{act.message || `${act.action} ${act.sku} on ${act.platform_id}`}</span>
+                      <span className="text-slate-500 shrink-0">{String(act.timestamp || '').slice(0, 19).replace('T', ' ')}</span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* =================================================================== */}
+      {/* SUB-VIEW 3: AUTO-REPRICING ENGINE                                   */}
+      {/* =================================================================== */}
+      {subTab === 'repricing' && (
+        <div className="space-y-4">
+          <div className={`${skin.cardBg} border ${skin.border} rounded-2xl p-4 space-y-3`}>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h3 className="text-sm font-bold text-white">💲 Auto-Repricing Engine (Current-State Market Valuations)</h3>
+                <p className="text-xs text-slate-400">Evaluates active Raw &amp; Graded inventory against Sprint 3 valuation overrides without mutating inventory.</p>
+              </div>
+              <button
+                type="button"
+                disabled={repriceLoading}
+                onClick={handlePreviewReprices}
+                className="px-4 py-2 rounded-xl bg-sky-600 hover:bg-sky-500 disabled:opacity-50 text-white text-xs font-bold shadow-sm"
+              >
+                {repriceLoading ? '⏳ Evaluating...' : '🔍 Preview Price Updates'}
+              </button>
+            </div>
+
+            <div className="grid grid-cols-2 md:grid-cols-4 gap-2.5 text-xs">
+              <div>
+                <label className="block text-[10px] uppercase font-bold text-slate-400 mb-1">Target Platform</label>
+                <select
+                  value={repricePlatform}
+                  onChange={(e) => setRepricePlatform(e.target.value)}
+                  className="w-full px-2.5 py-1.5 rounded-xl bg-slate-950 border border-slate-700 text-white"
+                >
+                  {allPlatforms.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
+                </select>
+              </div>
+              <div>
+                <label className="block text-[10px] uppercase font-bold text-slate-400 mb-1">Markup (%)</label>
+                <input
+                  type="number"
+                  step="0.5"
+                  value={repriceRules.markup_pct}
+                  onChange={(e) => setRepriceRules((r) => ({ ...r, markup_pct: e.target.value }))}
+                  className="w-full px-2.5 py-1.5 rounded-xl bg-slate-950 border border-slate-700 text-white font-mono"
+                />
+              </div>
+              <div>
+                <label className="block text-[10px] uppercase font-bold text-slate-400 mb-1">Floor Price ($)</label>
+                <input
+                  type="number"
+                  min="0"
+                  step="0.25"
+                  value={repriceRules.min_floor_price}
+                  onChange={(e) => setRepriceRules((r) => ({ ...r, min_floor_price: e.target.value }))}
+                  className="w-full px-2.5 py-1.5 rounded-xl bg-slate-950 border border-slate-700 text-white font-mono"
+                />
+              </div>
+              <div>
+                <label className="block text-[10px] uppercase font-bold text-slate-400 mb-1">Min Change Threshold (%)</label>
+                <input
+                  type="number"
+                  min="0"
+                  step="0.5"
+                  value={repriceRules.min_reprice_delta_pct}
+                  onChange={(e) => setRepriceRules((r) => ({ ...r, min_reprice_delta_pct: e.target.value }))}
+                  className="w-full px-2.5 py-1.5 rounded-xl bg-slate-950 border border-slate-700 text-white font-mono"
+                />
+              </div>
+            </div>
+          </div>
+
+          <div className={`${skin.cardBg} border ${skin.border} rounded-2xl p-4 space-y-3`}>
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+              <div className="font-mono text-slate-400">
+                {repricePreview
+                  ? `Evaluated ${repricePreview.evaluated_count ?? 0} active cards • ${repricePreview.candidate_count ?? 0} actionable proposal(s) • ${repricePreview.skipped_count ?? 0} skipped`
+                  : 'Click "Preview Price Updates" to calculate proposed prices from active inventory valuations.'}
+              </div>
+              {repricePreview && (repricePreview.candidates || []).length > 0 && (
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setSelectedRepriceSkus((repricePreview.candidates || []).map((c) => c.sku))}
+                    className="px-2.5 py-1 rounded-lg bg-slate-900 border border-slate-700 text-slate-300 font-semibold"
+                  >
+                    Select All
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setSelectedRepriceSkus([])}
+                    className="px-2.5 py-1 rounded-lg bg-slate-900 border border-slate-700 text-slate-400 font-semibold"
+                  >
+                    Clear
+                  </button>
+                  <button
+                    type="button"
+                    disabled={selectedRepriceSkus.length === 0 || queueBusy}
+                    onClick={handleQueueSelectedReprices}
+                    className="px-3.5 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white font-bold"
+                  >
+                    Queue Selected Reprices ({selectedRepriceSkus.length})
+                  </button>
+                </div>
+              )}
+            </div>
+
+            <div className="overflow-x-auto">
+              <table className="w-full text-left text-xs border-collapse">
+                <thead>
+                  <tr className="border-b border-slate-800 text-[10px] uppercase text-slate-400">
+                    <th className="p-2 w-8"></th>
+                    <th className="p-2">Card / SKU</th>
+                    <th className="p-2">State</th>
+                    <th className="p-2">Market Value</th>
+                    <th className="p-2">Current List</th>
+                    <th className="p-2">Proposed Price</th>
+                    <th className="p-2">Delta</th>
+                    <th className="p-2">Reason</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-800/70">
+                  {!repricePreview || (repricePreview.candidates || []).length === 0 ? (
+                    <tr>
+                      <td colSpan={8} className="p-6 text-center text-slate-500">
+                        {repricePreview ? 'No cards currently exceed the repricing threshold.' : 'No preview generated yet.'}
+                      </td>
+                    </tr>
+                  ) : (repricePreview.candidates || []).map((c) => {
+                    const checked = selectedRepriceSkus.includes(c.sku);
+                    return (
+                      <tr key={c.sku} className="hover:bg-slate-900/50">
+                        <td className="p-2">
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            onChange={(e) => setSelectedRepriceSkus((prev) => (e.target.checked ? [...prev, c.sku] : prev.filter((x) => x !== c.sku)))}
+                            className="accent-sky-500"
+                          />
+                        </td>
+                        <td className="p-2">
+                          <div className="font-bold text-white">{c.card_title}</div>
+                          <div className="text-[10px] font-mono text-slate-400">{c.sku}</div>
+                        </td>
+                        <td className="p-2">
+                          <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold uppercase border ${
+                            c.state === 'graded'
+                              ? 'bg-amber-950 border-amber-700 text-amber-300'
+                              : 'bg-slate-900 border-slate-700 text-slate-300'
+                          }`}>
+                            {c.grade_label || c.state}
+                          </span>
+                        </td>
+                        <td className="p-2 font-mono">
+                          <div className="text-sky-300 font-bold">{fmtMoney(c.market_value)}</div>
+                          <div className="text-[10px] text-slate-500">{c.market_source}</div>
+                        </td>
+                        <td className="p-2 font-mono text-slate-300">{c.current_list_price != null ? fmtMoney(c.current_list_price) : 'Unlisted'}</td>
+                        <td className="p-2 font-mono text-emerald-300 font-bold">
+                          {fmtMoney(c.proposed_price)}
+                          {c.floor_applied && <span className="ml-1 text-[9px] px-1.5 py-0.5 rounded bg-amber-950 border border-amber-700 text-amber-200">FLOOR</span>}
+                        </td>
+                        <td className="p-2 font-mono">
+                          {c.delta_usd != null ? (
+                            <span className={c.delta_usd >= 0 ? 'text-emerald-400 font-bold' : 'text-rose-400 font-bold'}>
+                              {c.delta_usd >= 0 ? '+' : ''}{fmtMoney(c.delta_usd)} ({c.delta_pct >= 0 ? '+' : ''}{Number(c.delta_pct || 0).toFixed(1)}%)
+                            </span>
+                          ) : (
+                            <span className="text-sky-300">Initial</span>
+                          )}
+                        </td>
+                        <td className="p-2 text-[11px] text-slate-400">{c.reason}</td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* =================================================================== */}
+      {/* SUB-VIEW 4: COLLX MESSAGING HUB                                     */}
+      {/* =================================================================== */}
+      {subTab === 'collx_messaging' && (
+        <div className="space-y-4">
+          {/* Anti-Spam & Manual Control Guardrails Bar */}
+          <div className={`${skin.cardBg} border ${skin.border} rounded-2xl p-4 space-y-3`}>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h3 className="text-sm font-bold text-white">🛡️ CollX Anti-Spam &amp; Manual Control Guardrails</h3>
+                <p className="text-xs text-slate-400">Enforces daily send caps, buyer dedupe cooldowns, quiet hours, and manual approval gates.</p>
+              </div>
+              <button
+                type="button"
+                disabled={collxLoading}
+                onClick={() => postCollxAction({ action: 'save_settings', settings: collxSettingsDraft }, 'CollX Guardrails Saved')}
+                className="px-3.5 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white text-xs font-bold"
+              >
+                💾 Save Guardrails
+              </button>
+            </div>
+
+            <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-2.5 text-xs items-end">
+              <label className="flex items-center gap-1.5 bg-slate-950 border border-slate-800 rounded-xl px-2.5 py-2 cursor-pointer text-amber-200 font-semibold">
+                <input
+                  type="checkbox"
+                  checked={!!collxSettingsDraft.require_manual_approval}
+                  onChange={(e) => setCollxSettingsDraft((s) => ({ ...s, require_manual_approval: e.target.checked }))}
+                  className="accent-amber-500"
+                />
+                <span>Manual Approval</span>
+              </label>
+              <label className="flex items-center gap-1.5 bg-slate-950 border border-slate-800 rounded-xl px-2.5 py-2 cursor-pointer text-sky-200 font-semibold">
+                <input
+                  type="checkbox"
+                  checked={!!collxSettingsDraft.sandbox_mode}
+                  onChange={(e) => setCollxSettingsDraft((s) => ({ ...s, sandbox_mode: e.target.checked }))}
+                  className="accent-sky-500"
+                />
+                <span>Sandbox Mode</span>
+              </label>
+              <div>
+                <label className="block text-[10px] text-slate-400 mb-1">Daily Send Cap</label>
+                <input
+                  type="number"
+                  min="1"
+                  value={collxSettingsDraft.daily_send_cap}
+                  onChange={(e) => setCollxSettingsDraft((s) => ({ ...s, daily_send_cap: Number(e.target.value) }))}
+                  className="w-full px-2 py-1.5 rounded-xl bg-slate-950 border border-slate-700 text-white font-mono"
+                />
+              </div>
+              <div>
+                <label className="block text-[10px] text-slate-400 mb-1">Cooldown (hrs)</label>
+                <input
+                  type="number"
+                  min="0"
+                  value={collxSettingsDraft.dedupe_window_hours}
+                  onChange={(e) => setCollxSettingsDraft((s) => ({ ...s, dedupe_window_hours: Number(e.target.value) }))}
+                  className="w-full px-2 py-1.5 rounded-xl bg-slate-950 border border-slate-700 text-white font-mono"
+                />
+              </div>
+              <div>
+                <label className="block text-[10px] text-slate-400 mb-1">Min Delay (sec)</label>
+                <input
+                  type="number"
+                  min="0"
+                  value={collxSettingsDraft.min_delay_seconds}
+                  onChange={(e) => setCollxSettingsDraft((s) => ({ ...s, min_delay_seconds: Number(e.target.value) }))}
+                  className="w-full px-2 py-1.5 rounded-xl bg-slate-950 border border-slate-700 text-white font-mono"
+                />
+              </div>
+              <div>
+                <label className="block text-[10px] text-slate-400 mb-1">Quiet Start</label>
+                <input
+                  type="text"
+                  placeholder="21:00"
+                  value={collxSettingsDraft.quiet_hours_start}
+                  onChange={(e) => setCollxSettingsDraft((s) => ({ ...s, quiet_hours_start: e.target.value }))}
+                  className="w-full px-2 py-1.5 rounded-xl bg-slate-950 border border-slate-700 text-white font-mono"
+                />
+              </div>
+              <div>
+                <label className="block text-[10px] text-slate-400 mb-1">Quiet End</label>
+                <input
+                  type="text"
+                  placeholder="09:00"
+                  value={collxSettingsDraft.quiet_hours_end}
+                  onChange={(e) => setCollxSettingsDraft((s) => ({ ...s, quiet_hours_end: e.target.value }))}
+                  className="w-full px-2 py-1.5 rounded-xl bg-slate-950 border border-slate-700 text-white font-mono"
+                />
+              </div>
+            </div>
+          </div>
+
+          {/* Templates & Live Preview */}
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
+            <div className={`lg:col-span-4 ${skin.cardBg} border ${skin.border} rounded-2xl p-4 space-y-3`}>
+              <div className="flex items-center justify-between gap-2">
+                <h4 className="text-sm font-bold text-white">📝 Message Templates</h4>
+                <div className="flex gap-1">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSelectedTplId('');
+                      setTplDraft({ id: '', name: '', category: 'custom', description: '', body: 'Hi {buyer_name}, ' });
+                    }}
+                    className="px-2 py-1 rounded-lg bg-sky-700 hover:bg-sky-600 text-white text-[10px] font-bold"
+                  >
+                    + New
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => postCollxAction({ action: 'reset_templates' }, 'Defaults Restored')}
+                    className="px-2 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 text-[10px] font-bold"
+                  >
+                    ↺ Reset
+                  </button>
+                </div>
+              </div>
+              <div className="space-y-1.5 max-h-72 overflow-y-auto">
+                {(collxState.templates || []).map((tpl) => (
+                  <div
+                    key={tpl.id}
+                    onClick={() => {
+                      setSelectedTplId(tpl.id);
+                      setTplDraft({
+                        id: tpl.id,
+                        name: tpl.name || '',
+                        category: tpl.category || 'custom',
+                        description: tpl.description || '',
+                        body: tpl.body || '',
+                      });
+                    }}
+                    className={`p-2.5 rounded-xl border cursor-pointer text-xs transition ${
+                      selectedTplId === tpl.id ? skin.accentActive : 'bg-slate-950 border-slate-800 hover:border-slate-700'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-1">
+                      <span className="font-bold text-white">{tpl.name}</span>
+                      <span className="text-[10px] font-mono text-slate-400 uppercase">{tpl.category}</span>
+                    </div>
+                    <div className="text-[11px] text-slate-400 truncate mt-0.5">{tpl.description || tpl.body}</div>
+                  </div>
+                ))}
+              </div>
+            </div>
+
+            <div className={`lg:col-span-8 ${skin.cardBg} border ${skin.border} rounded-2xl p-4 space-y-3 text-xs`}>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h4 className="text-sm font-bold text-white">✏️ Template Editor &amp; Live Preview</h4>
+                <div className="flex gap-1.5">
+                  {selectedTplId && (
+                    <button
+                      type="button"
+                      onClick={() => postCollxAction({ action: 'delete_template', template_id: selectedTplId }, 'Template Deleted', () => setSelectedTplId(''))}
+                      className="px-2.5 py-1 rounded-lg bg-rose-950/70 hover:bg-rose-800 border border-rose-800 text-rose-200 text-[11px] font-bold"
+                    >
+                      🗑️ Delete
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => postCollxAction({ action: 'save_template', template: tplDraft }, 'Template Saved', (res) => {
+                      if (res.template?.id) setSelectedTplId(res.template.id);
+                    })}
+                    className="px-3 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-[11px] font-bold"
+                  >
+                    💾 Save Template
+                  </button>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                <input
+                  type="text"
+                  placeholder="Template Name"
+                  value={tplDraft.name}
+                  onChange={(e) => setTplDraft((t) => ({ ...t, name: e.target.value }))}
+                  className="px-2.5 py-1.5 rounded-xl bg-slate-950 border border-slate-700 text-white"
+                />
+                <input
+                  type="text"
+                  placeholder="Category (offers, bundles, pricing...)"
+                  value={tplDraft.category}
+                  onChange={(e) => setTplDraft((t) => ({ ...t, category: e.target.value }))}
+                  className="px-2.5 py-1.5 rounded-xl bg-slate-950 border border-slate-700 text-white"
+                />
+                <input
+                  type="text"
+                  placeholder="Short description"
+                  value={tplDraft.description}
+                  onChange={(e) => setTplDraft((t) => ({ ...t, description: e.target.value }))}
+                  className="px-2.5 py-1.5 rounded-xl bg-slate-950 border border-slate-700 text-white"
+                />
+              </div>
+
+              <div className="space-y-1.5">
+                <div className="text-[10px] uppercase font-bold text-slate-400">Click to Insert Placeholder Chip:</div>
+                <div className="flex flex-wrap gap-1.5">
+                  {(collxState.placeholder_tokens || []).map((tok) => (
+                    <button
+                      key={tok}
+                      type="button"
+                      onClick={() => setTplDraft((t) => ({ ...t, body: `${t.body || ''}${t.body && !t.body.endsWith(' ') ? ' ' : ''}${tok}` }))}
+                      className="px-2 py-0.5 rounded-lg bg-slate-950 hover:bg-slate-800 border border-sky-800/70 text-sky-300 font-mono text-[11px]"
+                    >
+                      {tok}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <textarea
+                rows={3}
+                placeholder="Write reusable CollX message body..."
+                value={tplDraft.body}
+                onChange={(e) => setTplDraft((t) => ({ ...t, body: e.target.value }))}
+                className="w-full px-3 py-2 rounded-xl bg-slate-950 border border-slate-700 text-white font-sans"
+              />
+
+              <div className="bg-slate-950 border border-slate-800 rounded-xl p-3 space-y-1">
+                <div className="flex items-center justify-between">
+                  <span className="text-[10px] uppercase font-bold text-emerald-300">Live Rendered Preview</span>
+                  <button
+                    type="button"
+                    onClick={() => handleCopyText(renderClientPreview(tplDraft.body, previewCtx), 'Preview Copied')}
+                    className="text-[10px] text-sky-300 hover:underline font-bold"
+                  >
+                    📋 Copy Preview
+                  </button>
+                </div>
+                <p className="text-xs text-slate-200 whitespace-pre-wrap leading-relaxed">
+                  {renderClientPreview(tplDraft.body, previewCtx) || 'Select or type a template above to preview rendered buyer message.'}
+                </p>
+              </div>
+            </div>
+          </div>
+
+          {/* Compose & Approval Outbox */}
+          <div className={`${skin.cardBg} border ${skin.border} rounded-2xl p-4 space-y-4`}>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h4 className="text-sm font-bold text-white">📬 Compose &amp; Approval Outbox</h4>
+              <div className="flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  disabled={collxLoading}
+                  onClick={() => postCollxAction({ action: 'export_companion' }, 'Companion Batch Ready')}
+                  className="px-3 py-1.5 rounded-xl bg-purple-700 hover:bg-purple-600 disabled:opacity-50 text-white text-xs font-bold"
+                >
+                  📦 Export Companion JSON
+                </button>
+                <button
+                  type="button"
+                  disabled={collxLoading}
+                  onClick={() => postCollxAction({ action: 'simulate_dispatch' }, 'CollX Dry-Run Complete')}
+                  className="px-3.5 py-1.5 rounded-xl bg-amber-600 hover:bg-amber-500 disabled:opacity-50 text-white text-xs font-extrabold"
+                >
+                  ▶ Dry-Run Dispatch
+                </button>
+              </div>
+            </div>
+
+            {/* Quick Draft / Enqueue Form */}
+            <div className="bg-slate-950/80 border border-slate-800 rounded-xl p-3 space-y-2.5 text-xs">
+              <div className="text-[11px] font-bold text-sky-300">+ Draft / Enqueue CollX Buyer Message</div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-2">
+                <input
+                  type="text"
+                  placeholder="Buyer Handle (e.g. @cardfan99) *"
+                  value={composeForm.buyer_handle}
+                  onChange={(e) => setComposeForm((f) => ({ ...f, buyer_handle: e.target.value }))}
+                  className="px-2.5 py-1.5 rounded-xl bg-slate-900 border border-slate-700 text-white"
+                />
+                <select
+                  value={composeForm.template_id}
+                  onChange={(e) => setComposeForm((f) => ({ ...f, template_id: e.target.value }))}
+                  className="px-2.5 py-1.5 rounded-xl bg-slate-900 border border-slate-700 text-white"
+                >
+                  {(collxState.templates || []).map((t) => (
+                    <option key={t.id} value={t.id}>{t.name}</option>
+                  ))}
+                </select>
+                <select
+                  value={composeForm.sku}
+                  onChange={(e) => {
+                    const sku = e.target.value;
+                    const match = activeInventoryOptions.find((r) => String(r.SKU || '') === sku);
+                    setComposeForm((f) => ({
+                      ...f,
+                      sku,
+                      card_title: match ? buildCardTitleFromRow(match) : f.card_title,
+                      set_name: match ? String(match.Set || '') : f.set_name,
+                      player: match ? String(match.Player || '') : f.player,
+                      list_price: match && (match.Listing_Price || match.Raw_Price) ? fmtMoney(match.Listing_Price || match.Raw_Price) : f.list_price,
+                    }));
+                  }}
+                  className="px-2.5 py-1.5 rounded-xl bg-slate-900 border border-slate-700 text-white"
+                >
+                  <option value="">-- Optional Inventory Card --</option>
+                  {activeInventoryOptions.map((r) => (
+                    <option key={r.SKU} value={r.SKU}>[{r.SKU}] {buildCardTitleFromRow(r)}</option>
+                  ))}
+                </select>
+                <input
+                  type="text"
+                  placeholder="Offer Price (e.g. $18.00)"
+                  value={composeForm.offer_price}
+                  onChange={(e) => setComposeForm((f) => ({ ...f, offer_price: e.target.value }))}
+                  className="px-2.5 py-1.5 rounded-xl bg-slate-900 border border-slate-700 text-white font-mono"
+                />
+                <button
+                  type="button"
+                  disabled={collxLoading || !composeForm.buyer_handle.trim()}
+                  onClick={() => postCollxAction(
+                    {
+                      action: 'enqueue',
+                      buyer_handle: composeForm.buyer_handle.trim(),
+                      template_id: composeForm.template_id,
+                      sku: composeForm.sku,
+                      force: !!composeForm.force,
+                      context: {
+                        buyer_name: composeForm.buyer_handle.trim(),
+                        card_title: composeForm.card_title || previewCtx.card_title,
+                        set_name: composeForm.set_name || previewCtx.set_name,
+                        player: composeForm.player || previewCtx.player,
+                        list_price: composeForm.list_price || previewCtx.list_price,
+                        offer_price: composeForm.offer_price || previewCtx.offer_price,
+                        bundle_discount: composeForm.bundle_discount || '15%',
+                        tracking_number: composeForm.tracking_number || '',
+                      },
+                    },
+                    'Message Enqueued',
+                    () => setComposeForm((f) => ({ ...f, buyer_handle: '', offer_price: '', force: false }))
+                  )}
+                  className="px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white font-bold"
+                >
+                  + Enqueue Message
+                </button>
+              </div>
+
+              {composeCooldownError && (
+                <div className="p-2.5 rounded-xl bg-rose-950/50 border border-rose-700/80 flex flex-wrap items-center justify-between gap-2 text-rose-200">
+                  <span>⚠️ {composeCooldownError.error}</span>
+                  <label className="flex items-center gap-1.5 font-bold cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={!!composeForm.force}
+                      onChange={(e) => setComposeForm((f) => ({ ...f, force: e.target.checked }))}
+                      className="accent-rose-500"
+                    />
+                    <span>Override Cooldown on Next Enqueue</span>
+                  </label>
+                </div>
+              )}
+            </div>
+
+            {collxDispatchReport && (
+              <div className="bg-amber-950/40 border border-amber-700/70 rounded-xl p-3 text-xs flex flex-wrap items-center justify-between gap-2">
+                <div className="font-mono text-slate-200">
+                  🧪 CollX Dry-Run: <span className="text-emerald-300 font-bold">{collxDispatchReport.dispatched_count ?? 0} simulated</span> •
+                  Skipped Cap: <span className="text-amber-300">{collxDispatchReport.skipped_cap ?? 0}</span> •
+                  Skipped Quiet Hours: <span className="text-sky-300">{collxDispatchReport.skipped_quiet_hours ?? 0}</span> •
+                  Skipped Unapproved: <span className="text-slate-400">{collxDispatchReport.skipped_unapproved ?? 0}</span>
+                  {collxDispatchReport.in_quiet_hours ? ' (Quiet Hours Active)' : ''}
+                </div>
+                <button type="button" onClick={() => setCollxDispatchReport(null)} className="text-slate-400 hover:text-white">✕</button>
+              </div>
+            )}
+
+            {/* Outbox List */}
+            <div className="space-y-2">
+              {(collxState.outbox || []).length === 0 ? (
+                <div className="p-6 text-center text-xs text-slate-500 border border-dashed border-slate-800 rounded-xl">
+                  CollX approval outbox is empty. Draft a buyer message above to test anti-spam guardrails and companion export.
+                </div>
+              ) : (collxState.outbox || []).map((msg) => (
+                <div key={msg.id} className="p-3 rounded-xl bg-slate-950 border border-slate-800 space-y-2 text-xs">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="font-bold text-white">{msg.buyer_handle}</span>
+                      <span className="font-mono text-[10px] text-slate-400">{msg.template_name || msg.template_id || 'Custom'}</span>
+                      {msg.sku && <span className="font-mono text-[10px] px-1.5 py-0.5 rounded bg-slate-900 border border-slate-700 text-sky-300">SKU {msg.sku}</span>}
+                      <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold border ${
+                        msg.status === 'approved'
+                          ? 'bg-emerald-950 border-emerald-700 text-emerald-300'
+                          : msg.status === 'pending_approval'
+                            ? 'bg-amber-950 border-amber-700 text-amber-200'
+                            : msg.status === 'sent' || msg.status === 'simulated_sent'
+                              ? 'bg-sky-950 border-sky-700 text-sky-200'
+                              : 'bg-rose-950 border-rose-800 text-rose-300'
+                      }`}>
+                        {msg.status}
+                      </span>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-1">
+                      {msg.status === 'pending_approval' && (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => postCollxAction({ action: 'approve', msg_ids: [msg.id] }, 'Approved')}
+                            className="px-2 py-1 rounded-lg bg-emerald-700 hover:bg-emerald-600 text-white text-[10px] font-bold"
+                          >
+                            ✓ Approve
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => postCollxAction({ action: 'reject', msg_ids: [msg.id] }, 'Rejected')}
+                            className="px-2 py-1 rounded-lg bg-rose-900 hover:bg-rose-800 text-rose-100 text-[10px] font-bold"
+                          >
+                            ✕ Reject
+                          </button>
+                        </>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => handleCopyText(msg.rendered_body, 'Message Copied')}
+                        className="px-2 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-sky-300 text-[10px] font-bold"
+                      >
+                        📋 Copy Message
+                      </button>
+                      {msg.status !== 'sent' && msg.status !== 'rejected' && (
+                        <button
+                          type="button"
+                          onClick={() => postCollxAction({ action: 'mark_sent', msg_id: msg.id }, 'Marked Sent')}
+                          className="px-2 py-1 rounded-lg bg-sky-800 hover:bg-sky-700 text-white text-[10px] font-bold"
+                        >
+                          ✓ Mark Sent
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => postCollxAction({ action: 'delete', msg_ids: [msg.id] }, 'Deleted')}
+                        className="px-2 py-1 rounded-lg bg-rose-950/70 hover:bg-rose-800 text-rose-200 text-[10px] font-bold"
+                      >
+                        🗑️
+                      </button>
+                    </div>
+                  </div>
+                  <p className="text-slate-200 bg-slate-900/70 border border-slate-800/80 rounded-lg p-2.5 whitespace-pre-wrap">
+                    {msg.rendered_body}
+                  </p>
+                </div>
+              ))}
+            </div>
+          </div>
+
+          {/* Companion JSON Export Modal */}
+          {companionModalData && (
+            <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4">
+              <div className={`${skin.cardBg} border ${skin.border} rounded-2xl p-5 w-full max-w-2xl max-h-[82vh] flex flex-col gap-3 shadow-2xl`}>
+                <div className="flex items-center justify-between">
+                  <h3 className="text-sm font-extrabold text-purple-300">📦 CollX Companion Automation Batch ({companionModalData.count ?? 0} approved)</h3>
+                  <button type="button" onClick={() => setCompanionModalData(null)} className="text-slate-400 hover:text-white text-sm">✕</button>
+                </div>
+                <pre className="flex-1 overflow-auto bg-slate-950 border border-slate-800 rounded-xl p-3 text-[11px] font-mono text-emerald-300">
+                  {JSON.stringify(companionModalData, null, 2)}
+                </pre>
+                <div className="flex justify-end gap-2">
+                  <button
+                    type="button"
+                    onClick={() => handleCopyText(JSON.stringify(companionModalData, null, 2), 'Companion JSON Copied')}
+                    className="px-3.5 py-2 rounded-xl bg-sky-600 hover:bg-sky-500 text-white text-xs font-bold"
+                  >
+                    📋 Copy JSON
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setCompanionModalData(null)}
+                    className="px-3.5 py-2 rounded-xl bg-slate-900 border border-slate-700 text-slate-300 text-xs font-bold"
+                  >
+                    Close
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
         </div>
       )}
     </div>
@@ -18117,6 +20101,15 @@ export default function App() {
                 </div>
               );
             })()}
+
+            {/* 12b. MARKETPLACE AUTOMATION HUB */}
+            {activePage === 'marketplace_automation' && (
+              <MarketplaceAutomationWorkspace
+                skin={skin}
+                inventory={inventory}
+                pushNotification={pushNotification}
+              />
+            )}
 
             {/* 13. SALES STRATEGY HUB */}
             {activePage === 'sales_strategy' && (

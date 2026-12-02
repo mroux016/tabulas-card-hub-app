@@ -102,6 +102,8 @@ TRACKED_APP_FILES = [
     "Core/market_engine.py",
     "Core/sales_engine.py",
     "Core/bookkeeping_assets.py",
+    "Core/marketplace_hub.py",
+    "Core/collx_messaging.py",
     "cli.py",
     "launch_tabulas_hub.py",
     "App.jsx",

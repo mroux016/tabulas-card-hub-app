@@ -2127,3 +2127,281 @@ def test_sprint4_listing_drafts_delete_and_grading_recs_api(tmp_path, monkeypatc
     st_g3, res_g3 = _invoke_get(hub, "/api/sales/grading-recommendations?grader=Hold+Raw")
     assert st_g3 == 200 and res_g3["filtered_count"] == 1
     assert res_g3["items"][0]["SKU"] == "5000003"
+
+
+def test_sprint5_marketplace_hub_and_collx_messaging_api_endpoints(tmp_path, monkeypatch):
+    import pandas as pd
+
+    import Core.config as cfg
+    import Core.database as db
+    import Core.valuation_store as vs
+    import launch_tabulas_hub as hub
+
+    data_dir = tmp_path / "Data"
+    data_dir.mkdir(parents=True, exist_ok=True)
+    inv_csv = data_dir / "Inventory.csv"
+
+    monkeypatch.setattr(cfg, "DATA_DIR", data_dir)
+    monkeypatch.setattr(cfg, "INVENTORY_FILE", inv_csv)
+    monkeypatch.setattr(db, "INVENTORY_FILE", inv_csv)
+
+    # Seed isolated active + sold inventory and a Sprint 3 valuation override
+    inv_rows = [
+        {
+            "SKU": "6000001",
+            "Set": "2025 Topps Chrome",
+            "Subset": "Refractor",
+            "Card Number": "1",
+            "Player": "Aaron Judge",
+            "Status": "In Stock",
+            "Is_Graded": "False",
+            "Raw_Price": "20.00",
+            "Listing_Price": "18.00",
+        },
+        {
+            "SKU": "6000002",
+            "Set": "2025 Bowman Chrome",
+            "Subset": "Base",
+            "Card Number": "7",
+            "Player": "Paul Skenes",
+            "Status": "In Stock",
+            "Is_Graded": "True",
+            "Grading_Company": "PSA",
+            "Graded_Grade": "10",
+            "PSA_10_Price": "150.00",
+            "Listing_Price": "120.00",
+        },
+        {
+            "SKU": "6000003",
+            "Set": "2025 Topps Series 1",
+            "Subset": "Base",
+            "Card Number": "99",
+            "Player": "Low Value Card",
+            "Status": "In Stock",
+            "Is_Graded": "False",
+            "Raw_Price": "0.50",
+            "Listing_Price": "0.75",
+        },
+        {
+            "SKU": "6000004",
+            "Set": "2025 Topps Series 1",
+            "Subset": "Base",
+            "Card Number": "100",
+            "Player": "Already Sold",
+            "Status": "Sold",
+            "Is_Graded": "False",
+            "Raw_Price": "50.00",
+            "Listing_Price": "40.00",
+        },
+    ]
+    pd.DataFrame(inv_rows).to_csv(inv_csv, index=False, encoding="utf-8-sig")
+    vs.set_manual_value("6000001", 30.00, note="Sprint 5 reprice test")
+
+    # 1. GET /api/marketplace/overview
+    st_ov, res_ov = _invoke_get(hub, "/api/marketplace/overview")
+    assert st_ov == 200 and res_ov["success"] is True
+    platform_ids = [p["id"] for p in res_ov["platforms"]]
+    assert {"ebay", "card_dealer_pro", "collx"}.issubset(set(platform_ids))
+    assert all(p["sandbox_mode"] is True and p["require_manual_approval"] is True for p in res_ov["platforms"])
+    assert "collx_messaging_summary" in res_ov
+    assert res_ov["summary"]["collx_outbox_count"] == 0
+
+    # 2. POST /api/marketplace/config — update, mask secrets, add_custom, delete_custom, reject built-in delete
+    st_upd, res_upd = _invoke_post(
+        hub,
+        "/api/marketplace/config",
+        {
+            "action": "update",
+            "platform_id": "ebay",
+            "patch": {
+                "enabled": True,
+                "credentials": {"client_id": "ebay-client-9876", "client_secret": "super-secret-xyz1234"},
+                "automation_rules": {"markup_pct": 10.0, "min_floor_price": 2.0, "min_reprice_delta_pct": 5.0},
+            },
+        },
+    )
+    assert st_upd == 200 and res_upd["success"] is True
+    assert res_upd["platform"]["enabled"] is True
+    assert "super-secret-xyz1234" not in json.dumps(res_upd)
+
+    st_add, res_add = _invoke_post(
+        hub,
+        "/api/marketplace/config",
+        {"action": "add_custom", "name": "COMC", "integration_mode": "csv_selenium"},
+    )
+    assert st_add == 200 and res_add["success"] is True
+    assert res_add["platform"]["id"] == "comc"
+    assert res_add["platform"]["sandbox_mode"] is True
+
+    # Built-in deletion must return HTTP 400
+    st_bad_del, res_bad_del = _invoke_post(
+        hub,
+        "/api/marketplace/config",
+        {"action": "delete_custom", "platform_id": "ebay"},
+    )
+    assert st_bad_del == 400 and res_bad_del["success"] is False
+
+    st_del, res_del = _invoke_post(
+        hub,
+        "/api/marketplace/config",
+        {"action": "delete_custom", "platform_id": "comc"},
+    )
+    assert st_del == 200 and res_del["success"] is True
+
+    # Invalid action -> 400
+    st_bad_act, _ = _invoke_post(hub, "/api/marketplace/config", {"action": "nope"})
+    assert st_bad_act == 400
+
+    # 3. POST /api/marketplace/reprice-preview — respects overrides, Raw vs Graded, floor price, skips Sold
+    st_rep, res_rep = _invoke_post(
+        hub,
+        "/api/marketplace/reprice-preview",
+        {
+            "platform_id": "ebay",
+            "rules_override": {"markup_pct": 10.0, "min_floor_price": 2.0, "min_reprice_delta_pct": 5.0},
+        },
+    )
+    assert st_rep == 200 and res_rep["success"] is True
+    by_sku = {c["sku"]: c for c in res_rep["candidates"]}
+    assert "6000004" not in by_sku  # Sold card excluded
+    assert by_sku["6000001"]["market_value"] == 30.0  # Manual override applied
+    assert by_sku["6000001"]["proposed_price"] == 33.0
+    assert by_sku["6000002"]["state"] == "graded"
+    assert by_sku["6000002"]["proposed_price"] == 165.0
+    assert by_sku["6000003"]["proposed_price"] == 2.0  # Floor price enforced
+    assert by_sku["6000003"]["floor_applied"] is True
+
+    # 4. POST /api/marketplace/queue — enqueue, approve, pause, cancel, simulate_dispatch, delete
+    st_enq, res_enq = _invoke_post(
+        hub,
+        "/api/marketplace/queue",
+        {
+            "action": "enqueue",
+            "items": [
+                {
+                    "platform_id": "ebay",
+                    "action": "reprice",
+                    "sku": "6000001",
+                    "card_title": "2025 Topps Chrome #1 Aaron Judge",
+                    "current_price": 18.0,
+                    "target_price": 33.0,
+                },
+                {
+                    "platform_id": "ebay",
+                    "action": "post",
+                    "sku": "6000002",
+                    "card_title": "2025 Bowman Chrome #7 Paul Skenes",
+                    "target_price": 165.0,
+                    "scheduled_for": "2099-01-01T12:00:00Z",
+                },
+            ],
+        },
+    )
+    assert st_enq == 200 and res_enq["success"] is True and res_enq["enqueued_count"] == 2
+    id1 = res_enq["enqueued_items"][0]["id"]
+    id2 = res_enq["enqueued_items"][1]["id"]
+    assert res_enq["enqueued_items"][0]["approval_status"] == "pending_approval"
+
+    # Approve both, then dry-run dispatch -> only immediate due item simulates, future drop stays scheduled
+    st_app, _ = _invoke_post(hub, "/api/marketplace/queue", {"action": "approve", "item_ids": [id1, id2]})
+    assert st_app == 200
+    st_sim, res_sim = _invoke_post(
+        hub,
+        "/api/marketplace/queue",
+        {"action": "simulate_dispatch", "now_iso": "2026-12-01T15:00:00Z"},
+    )
+    assert st_sim == 200 and res_sim["success"] is True
+    assert res_sim["dispatched_count"] == 1
+    assert res_sim["skipped_future_scheduled"] == 1
+
+    st_pause, _ = _invoke_post(hub, "/api/marketplace/queue", {"action": "pause", "item_ids": [id2]})
+    assert st_pause == 200
+    st_can, _ = _invoke_post(hub, "/api/marketplace/queue", {"action": "cancel", "item_ids": [id2]})
+    assert st_can == 200
+    st_qdel, res_qdel = _invoke_post(hub, "/api/marketplace/queue", {"action": "delete", "item_ids": [id2]})
+    assert st_qdel == 200 and res_qdel["success"] is True
+
+    # 5. GET & POST /api/marketplace/collx/messages
+    st_cg, res_cg = _invoke_get(hub, "/api/marketplace/collx/messages")
+    assert st_cg == 200 and res_cg["success"] is True
+    assert len(res_cg["templates"]) == 5
+    assert "{buyer_name}" in res_cg["placeholder_tokens"]
+
+    st_cs, res_cs = _invoke_post(
+        hub,
+        "/api/marketplace/collx/messages",
+        {
+            "action": "save_settings",
+            "settings": {"daily_send_cap": 10, "dedupe_window_hours": 48, "quiet_hours_start": "21:00", "quiet_hours_end": "09:00"},
+        },
+    )
+    assert st_cs == 200 and res_cs["settings"]["daily_send_cap"] == 10
+
+    st_ct, res_ct = _invoke_post(
+        hub,
+        "/api/marketplace/collx/messages",
+        {
+            "action": "save_template",
+            "template": {"id": "custom_vip", "name": "VIP Ping", "body": "Hi {buyer_name}, special on {card_title}!"},
+        },
+    )
+    assert st_ct == 200 and res_ct["template"]["id"] == "custom_vip"
+
+    st_ce1, res_ce1 = _invoke_post(
+        hub,
+        "/api/marketplace/collx/messages",
+        {
+            "action": "enqueue",
+            "buyer_handle": "@collector_vip",
+            "template_id": "custom_vip",
+            "sku": "6000001",
+            "context": {"buyer_name": "Alex", "card_title": "Judge Refractor"},
+            "now_iso": "2026-12-01T14:00:00Z",
+        },
+    )
+    assert st_ce1 == 200 and res_ce1["success"] is True
+    msg_id = res_ce1["message"]["id"]
+    assert res_ce1["message"]["status"] == "pending_approval"
+
+    # Duplicate outreach within cooldown -> HTTP 409
+    st_cd, res_cd = _invoke_post(
+        hub,
+        "/api/marketplace/collx/messages",
+        {
+            "action": "enqueue",
+            "buyer_handle": "@collector_vip",
+            "template_id": "custom_vip",
+            "now_iso": "2026-12-01T15:00:00Z",
+        },
+    )
+    assert st_cd == 409 and res_cd["blocked_by_cooldown"] is True
+
+    # Approve, export companion JSON, simulate dispatch outside quiet hours, mark sent, delete template, reset templates
+    st_ca, _ = _invoke_post(hub, "/api/marketplace/collx/messages", {"action": "approve", "msg_ids": [msg_id]})
+    assert st_ca == 200
+
+    st_exp, res_exp = _invoke_post(hub, "/api/marketplace/collx/messages", {"action": "export_companion"})
+    assert st_exp == 200 and res_exp["companion_export"]["count"] == 1
+    assert res_exp["companion_export"]["platform"] == "collx"
+
+    st_csim, res_csim = _invoke_post(
+        hub,
+        "/api/marketplace/collx/messages",
+        {"action": "simulate_dispatch", "now_iso": "2026-12-01T15:00:00Z"},
+    )
+    assert st_csim == 200 and res_csim["dispatch_report"]["dispatched_count"] == 1
+
+    st_ms, res_ms = _invoke_post(
+        hub,
+        "/api/marketplace/collx/messages",
+        {"action": "mark_sent", "msg_id": msg_id, "note": "Copied manually"},
+    )
+    assert st_ms == 200 and res_ms["message"]["status"] == "sent"
+
+    st_tdel, _ = _invoke_post(hub, "/api/marketplace/collx/messages", {"action": "delete_template", "template_id": "custom_vip"})
+    assert st_tdel == 200
+    st_trst, res_trst = _invoke_post(hub, "/api/marketplace/collx/messages", {"action": "reset_templates"})
+    assert st_trst == 200 and res_trst["reset_count"] == 5
+
+    st_mdel, _ = _invoke_post(hub, "/api/marketplace/collx/messages", {"action": "delete", "msg_ids": [msg_id]})
+    assert st_mdel == 200
