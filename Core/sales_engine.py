@@ -10,7 +10,7 @@ import time
 from collections import defaultdict
 from datetime import datetime
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional
 from urllib.parse import quote
 
 import numpy as np
@@ -2003,4 +2003,220 @@ def stage_listing_upload_images(
         "sku": str(sku or "").strip(),
         "staging_dir": str(stage_dir),
         "files": staged_files,
+    }
+
+
+def refresh_single_card_valuation(
+    card: dict,
+    *,
+    sources: Optional[list[dict]] = None,
+    fetcher: Optional[Callable] = None,
+    now: Optional[datetime] = None,
+) -> dict:
+    """
+    Refreshes valuation for a single card across enabled comp sources using an injectable
+    `fetcher(source, search_url, card) -> list[dict]` (keeping HTTP calls 100% offline-testable).
+
+    Returns:
+      {
+        "raw_value": float | None,
+        "psa_value": float | None,
+        "bgs_value": float | None,
+        "active_value": float | None,
+        "value_kind": "raw" | "graded",
+        "source": str,
+        "matched_comps": list[dict],
+        "rejected_comps": list[dict],
+        "sources_checked": list[dict],
+        "refreshed_at": str,
+      }
+    """
+    from Core.comp_sources import build_source_search_url, load_comp_sources
+    from Core.comp_validator import validate_comp_candidate
+    from Core.graded_cards import canonicalize_grading_company, clean_grade_string, is_card_graded
+    from Core.market_engine import compute_trimmed_median_comp_price
+
+    ref_now = (now or datetime.now()).replace(tzinfo=None)
+    card_dict = dict(card or {})
+    graded = is_card_graded(card_dict)
+    value_kind = "graded" if graded else "raw"
+
+    target_grader = canonicalize_grading_company(
+        card_dict.get("Grading_Company") or card_dict.get("grading_company") or ""
+    ).upper()
+    target_grade = clean_grade_string(
+        card_dict.get("Graded_Grade") or card_dict.get("graded_grade") or "",
+        company=target_grader,
+    )
+
+    psa_target_grade = target_grade if (graded and target_grader == "PSA" and target_grade) else "10"
+    bgs_target_grade = target_grade if (graded and target_grader == "BGS" and target_grade) else "9.5"
+
+    source_list = list(sources) if sources is not None else load_comp_sources()
+    enabled_sources = [s for s in source_list if isinstance(s, dict) and s.get("enabled", True)]
+    enabled_sources.sort(key=lambda s: (int(s.get("priority", 9999)), str(s.get("id") or "")))
+
+    raw_prices: list[float] = []
+    psa_prices: list[float] = []
+    bgs_prices: list[float] = []
+    target_graded_prices: list[float] = []
+
+    matched_comps: list[dict] = []
+    rejected_comps: list[dict] = []
+    sources_checked: list[dict] = []
+    contributing_sources: list[str] = []
+
+    for src in enabled_sources:
+        src_id = str(src.get("id") or "").strip()
+        src_name = str(src.get("name") or src_id).strip()
+        supports_raw = bool(src.get("supports_raw", True))
+        supports_graded = bool(src.get("supports_graded", True))
+
+        if graded and not supports_graded:
+            continue
+        if not graded and not supports_raw and not supports_graded:
+            continue
+
+        search_url = build_source_search_url(src, card_dict)
+        candidates: list[dict] = []
+        fetch_error = ""
+        if callable(fetcher):
+            try:
+                fetched = fetcher(src, search_url, card_dict)
+                if isinstance(fetched, list):
+                    candidates = [c for c in fetched if isinstance(c, dict)]
+            except Exception as exc:
+                fetch_error = str(exc)
+
+        src_matched = 0
+        src_rejected = 0
+
+        for cand in candidates:
+            title = str(cand.get("title") or cand.get("Title") or "").strip()
+            price = _safe_float(cand.get("price") if "price" in cand else cand.get("Price"), 0.0)
+            if price <= 0.0:
+                src_rejected += 1
+                rejected_comps.append({
+                    "source_id": src_id,
+                    "source_name": src_name,
+                    "title": title,
+                    "price": price,
+                    "url": str(cand.get("url") or "").strip(),
+                    "rejection_reasons": ["invalid_price"],
+                })
+                continue
+
+            # Validate against raw, PSA, BGS, and active target bucket
+            matched_bucket = ""
+            best_res: Optional[dict] = None
+
+            if supports_raw:
+                res_raw = validate_comp_candidate(card_dict, title, {"target_mode": "raw"})
+                if res_raw["is_valid"]:
+                    raw_prices.append(price)
+                    matched_bucket = "raw"
+                    best_res = res_raw
+
+            if not matched_bucket and supports_graded:
+                res_psa = validate_comp_candidate(
+                    card_dict,
+                    title,
+                    {"target_mode": "graded", "expected_grader": "PSA", "expected_grade": psa_target_grade},
+                )
+                if res_psa["is_valid"]:
+                    psa_prices.append(price)
+                    if graded and target_grader == "PSA":
+                        target_graded_prices.append(price)
+                    matched_bucket = f"PSA {psa_target_grade}"
+                    best_res = res_psa
+
+            if not matched_bucket and supports_graded:
+                res_bgs = validate_comp_candidate(
+                    card_dict,
+                    title,
+                    {"target_mode": "graded", "expected_grader": "BGS", "expected_grade": bgs_target_grade},
+                )
+                if res_bgs["is_valid"]:
+                    bgs_prices.append(price)
+                    if graded and target_grader == "BGS":
+                        target_graded_prices.append(price)
+                    matched_bucket = f"BGS {bgs_target_grade}"
+                    best_res = res_bgs
+
+            if not matched_bucket and supports_graded and graded and target_grader not in ("", "PSA", "BGS"):
+                res_other = validate_comp_candidate(
+                    card_dict,
+                    title,
+                    {"target_mode": "graded", "expected_grader": target_grader, "expected_grade": target_grade},
+                )
+                if res_other["is_valid"]:
+                    target_graded_prices.append(price)
+                    matched_bucket = f"{target_grader} {target_grade}".strip()
+                    best_res = res_other
+
+            if matched_bucket and best_res is not None:
+                src_matched += 1
+                if src_name not in contributing_sources:
+                    contributing_sources.append(src_name)
+                matched_comps.append({
+                    "source_id": src_id,
+                    "source_name": src_name,
+                    "title": title,
+                    "price": round(price, 2),
+                    "url": str(cand.get("url") or "").strip(),
+                    "date": str(cand.get("date") or "").strip(),
+                    "bucket": matched_bucket,
+                    "match_score": best_res["match_score"],
+                    "matched_tokens": best_res["matched_tokens"],
+                })
+            else:
+                src_rejected += 1
+                diag_res = validate_comp_candidate(card_dict, title)
+                rejected_comps.append({
+                    "source_id": src_id,
+                    "source_name": src_name,
+                    "title": title,
+                    "price": round(price, 2),
+                    "url": str(cand.get("url") or "").strip(),
+                    "rejection_reasons": diag_res["rejection_reasons"] or ["unmatched_comp"],
+                })
+
+        sources_checked.append({
+            "id": src_id,
+            "name": src_name,
+            "search_url": search_url,
+            "supports_raw": supports_raw,
+            "supports_graded": supports_graded,
+            "fetched_count": len(candidates),
+            "matched_count": src_matched,
+            "rejected_count": src_rejected,
+            **({"error": fetch_error} if fetch_error else {}),
+        })
+
+    raw_value = compute_trimmed_median_comp_price(raw_prices)["price"]
+    psa_value = compute_trimmed_median_comp_price(psa_prices)["price"]
+    bgs_value = compute_trimmed_median_comp_price(bgs_prices)["price"]
+
+    if graded:
+        if target_grader == "PSA":
+            active_value = psa_value
+        elif target_grader == "BGS":
+            active_value = bgs_value
+        else:
+            active_value = compute_trimmed_median_comp_price(target_graded_prices)["price"]
+    else:
+        active_value = raw_value
+
+    primary_source = contributing_sources[0] if contributing_sources else "Uncomped"
+    return {
+        "raw_value": raw_value,
+        "psa_value": psa_value,
+        "bgs_value": bgs_value,
+        "active_value": active_value,
+        "value_kind": value_kind,
+        "source": primary_source,
+        "matched_comps": matched_comps,
+        "rejected_comps": rejected_comps,
+        "sources_checked": sources_checked,
+        "refreshed_at": ref_now.isoformat(timespec="seconds"),
     }

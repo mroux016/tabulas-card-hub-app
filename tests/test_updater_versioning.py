@@ -41,6 +41,7 @@ def test_app_version_single_source_of_truth_from_changelog_json():
     assert len(releases) >= 13
 
     versions = [r["version"] for r in releases]
+    assert "0.27.0-beta.2" in versions
     assert "0.27.0-beta.1" in versions
     assert "0.25.0-beta.10" in versions
     assert "0.25.0-beta.9" in versions
@@ -49,7 +50,7 @@ def test_app_version_single_source_of_truth_from_changelog_json():
     assert versions[0] == app_version.APP_VERSION
 
     info = app_version.get_current_version_info()
-    assert info["version"] == app_version.APP_VERSION == "0.27.0-beta.1"
+    assert info["version"] == app_version.APP_VERSION == "0.27.0-beta.2"
     assert info["date"] == app_version.APP_RELEASE_DATE == "2026-12-01"
     assert updater.__version__ == app_version.APP_VERSION
     assert "Features & Improvements" in info["sections"]

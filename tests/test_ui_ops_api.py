@@ -1719,3 +1719,201 @@ def test_sprint2_flip_orphan_side_api_with_paperstream_fb(tmp_path, monkeypatch)
     assert st_flip == 200 and res_flip["success"] is True
     assert res_flip["side_hint"] == "back"
     assert res_flip["orphans"][0]["side_hint"] == "back"
+
+
+def test_sprint3_values_comps_api_end_to_end(tmp_path, monkeypatch):
+    import pandas as pd
+    import Core.config as cfg
+    import Core.database as db
+    import Core.sales_engine as se
+    import launch_tabulas_hub as hub
+
+    data_dir = tmp_path / "Data"
+    inv_dir = data_dir / "Inventory_Management"
+    inv_dir.mkdir(parents=True, exist_ok=True)
+    inv_csv = inv_dir / "Inventory.csv"
+
+    monkeypatch.setattr(cfg, "DATA_DIR", data_dir)
+    monkeypatch.setattr(cfg, "INVENTORY_FILE", inv_csv)
+    monkeypatch.setattr(db, "INVENTORY_FILE", inv_csv)
+
+    rows = [
+        {
+            "SKU": "2000001",
+            "Status": "In Stock",
+            "Hold_Tag": "For Sale",
+            "Set": "2025 Topps Series 1",
+            "Subset": "Base",
+            "Card Number": "1",
+            "Player": "Aaron Judge",
+            "Est_Grade": "PSA 9",
+            "Raw_Price": "4.50",
+            "Est_Graded_PSA": "28.00",
+            "Est_Graded_BGS": "24.00",
+            "Valuation_Source": "SportsCardsPro",
+            "Front_File": "2000001_F.png",
+            "Back_File": "2000001_B.png",
+            "Corners_File": "2000001_C.png",
+            "Is_Graded": "False",
+            "Grading_Company": "",
+            "Graded_Grade": "",
+            "Cert_Number": "",
+        },
+        {
+            "SKU": "2000002",
+            "Status": "In Stock",
+            "Hold_Tag": "Personal Collection",
+            "Set": "2025 Topps Series 1",
+            "Subset": "Base",
+            "Card Number": "1",
+            "Player": "Aaron Judge",
+            "Est_Grade": "PSA 10",
+            "Raw_Price": "4.50",
+            "Est_Graded_PSA": "95.00",
+            "Est_Graded_BGS": "72.00",
+            "Valuation_Source": "SportsCardsPro",
+            "Front_File": "2000002_F.png",
+            "Back_File": "2000002_B.png",
+            "Corners_File": "",
+            "Is_Graded": "True",
+            "Grading_Company": "PSA",
+            "Graded_Grade": "10",
+            "Cert_Number": "88776655",
+        },
+    ]
+    db.save_inventory_df(pd.DataFrame(rows))
+
+    # 1. GET /api/values-comps/list
+    st_list, res_list = _invoke_get(hub, "/api/values-comps/list?search=judge")
+    assert st_list == 200 and res_list["success"] is True
+    assert res_list["total"] == 1
+    card_row = res_list["rows"][0]
+    assert card_row["copy_count"] == 2
+    assert card_row["highest_sku"] == "2000002"
+    assert card_row["highest_value"] == 95.0
+    ck = card_row["card_key"]
+
+    # 2. GET /api/values-comps/detail
+    st_det, res_det = _invoke_get(hub, f"/api/values-comps/detail?card_key={ck}")
+    assert st_det == 200 and res_det["success"] is True
+    detail = res_det["detail"]
+    assert len(detail["copies"]) == 2
+    assert detail["copies"][0]["sku"] == "2000002"  # highest copy first
+    assert detail["copies"][1]["front_url"].endswith("2000001_F.png")
+    assert detail["copies"][1]["back_url"].endswith("2000001_B.png")
+    assert detail["copies"][1]["corners_url"].endswith("2000001_C.png")
+    assert len(detail["comp_sources"]) >= 6
+    assert all(s.get("search_url") for s in detail["comp_sources"])
+
+    # 3. POST /api/values-comps/manual-value (set + clear)
+    st_m1, res_m1 = _invoke_post(hub, "/api/values-comps/manual-value", {
+        "sku": "2000001",
+        "card_key": ck,
+        "action": "set",
+        "amount": 12.50,
+        "grade_context": "raw",
+        "note": "Card show offer",
+    })
+    assert st_m1 == 200 and res_m1["success"] is True
+    cp1 = next(c for c in res_m1["detail"]["copies"] if c["sku"] == "2000001")
+    assert cp1["active_value"] == 12.5
+    assert cp1["value_source"] == "Manual Entry"
+
+    st_m2, res_m2 = _invoke_post(hub, "/api/values-comps/manual-value", {
+        "sku": "2000001",
+        "card_key": ck,
+        "action": "clear",
+    })
+    assert st_m2 == 200 and res_m2["success"] is True
+
+    # 4. POST /api/values-comps/set-comp (set + clear)
+    st_c1, res_c1 = _invoke_post(hub, "/api/values-comps/set-comp", {
+        "sku": "2000001",
+        "card_key": ck,
+        "action": "set",
+        "comp_spec": {
+            "set_name": "2024 Topps Series 1",
+            "subset": "Base",
+            "card_number": "99",
+            "player": "Aaron Judge",
+            "comp_value": 20.0,
+            "multiplier": 0.5,
+            "note": "Prior year base comp",
+        },
+    })
+    assert st_c1 == 200 and res_c1["success"] is True
+    cp1_c = next(c for c in res_c1["detail"]["copies"] if c["sku"] == "2000001")
+    assert cp1_c["active_value"] == 10.0
+    assert cp1_c["value_kind"] == "comp"
+
+    st_c2, res_c2 = _invoke_post(hub, "/api/values-comps/set-comp", {
+        "sku": "2000001",
+        "card_key": ck,
+        "action": "clear",
+    })
+    assert st_c2 == 200 and res_c2["success"] is True
+
+    # 5. POST /api/values-comps/refresh (mocked offline)
+    monkeypatch.setattr(se, "refresh_single_card_valuation", lambda card, **_kw: {
+        "raw_value": 6.25,
+        "psa_value": 34.0,
+        "bgs_value": 29.0,
+        "active_value": 6.25,
+        "value_kind": "comp",
+        "source": "130point",
+        "matched_comps": [{"title": "2025 Topps Series 1 #1 Aaron Judge", "price": 6.25}],
+        "rejected_comps": [{"title": "2025 Topps Series 1 #1 Aaron Judge PSA 10", "rejection_reasons": ["graded_slab_for_raw"]}],
+        "sources_checked": ["130point"],
+        "refreshed_at": "2026-12-01T18:00:00Z",
+    })
+    st_ref, res_ref = _invoke_post(hub, "/api/values-comps/refresh", {"sku": "2000001", "card_key": ck})
+    assert st_ref == 200 and res_ref["success"] is True
+    assert res_ref["valuation"]["raw_value"] == 6.25
+    assert len(res_ref["valuation"]["rejected_comps"]) == 1
+
+    # 6. GET /api/values-comps/audit
+    st_aud, res_aud = _invoke_get(hub, "/api/values-comps/audit")
+    assert st_aud == 200 and res_aud["success"] is True
+    assert res_aud["audit"]["total_cards"] == 2
+
+
+def test_sprint3_comp_sources_settings_api(tmp_path, monkeypatch):
+    import Core.config as cfg
+    import launch_tabulas_hub as hub
+
+    data_dir = tmp_path / "Data"
+    data_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(cfg, "DATA_DIR", data_dir)
+
+    st_g, res_g = _invoke_get(hub, "/api/settings/comp-sources")
+    assert st_g == 200 and res_g["success"] is True
+    assert len(res_g["sources"]) >= 6
+
+    st_add, res_add = _invoke_post(hub, "/api/settings/comp-sources", {
+        "action": "add",
+        "source": {
+            "name": "Alt.xyz",
+            "base_url": "https://app.alt.xyz",
+            "search_url_template": "https://app.alt.xyz/research?q={query}",
+            "source_type": "comp",
+            "supports_raw": False,
+            "supports_graded": True,
+        },
+    })
+    assert st_add == 200 and res_add["success"] is True
+    custom_id = res_add["source"]["id"]
+
+    st_tog, res_tog = _invoke_post(hub, "/api/settings/comp-sources", {"action": "toggle", "id": custom_id})
+    assert st_tog == 200 and res_tog["source"]["enabled"] is False
+
+    # Built-in deletion rejected
+    st_del_bi, res_del_bi = _invoke_post(hub, "/api/settings/comp-sources", {"action": "delete", "id": "sportscardspro"})
+    assert st_del_bi == 400 and res_del_bi["success"] is False
+
+    # Custom deletion succeeds
+    st_del_c, res_del_c = _invoke_post(hub, "/api/settings/comp-sources", {"action": "delete", "id": custom_id})
+    assert st_del_c == 200 and res_del_c["success"] is True
+    assert all(s["id"] != custom_id for s in res_del_c["sources"])
+
+    st_rst, res_rst = _invoke_post(hub, "/api/settings/comp-sources", {"action": "reset"})
+    assert st_rst == 200 and res_rst["success"] is True and len(res_rst["sources"]) == 6

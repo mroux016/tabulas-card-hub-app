@@ -2597,6 +2597,132 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
             self._send_json({"success": True, "settings": load_graded_settings(mask_token=True)})
             return
 
+        if route == "/api/settings/comp-sources":
+            from Core.comp_sources import load_comp_sources
+            self._send_json({"success": True, "sources": load_comp_sources()})
+            return
+
+        if route == "/api/values-comps/list":
+            from Core.database import load_inventory_df
+            from Core.valuation_store import build_values_comps_list
+            inv_df = load_inventory_df()
+            records = inv_df.to_dict(orient="records") if (inv_df is not None and not inv_df.empty) else []
+            all_rows = build_values_comps_list(records)
+
+            sets_opt = sorted({str(r.get("set_name") or "").strip() for r in all_rows if r.get("set_name")})
+            subsets_opt = sorted({str(r.get("subset") or "").strip() for r in all_rows if r.get("subset")})
+            sources_opt = sorted({str(r.get("value_source") or "").strip() for r in all_rows if r.get("value_source")})
+
+            search_q = (query.get("search") or [""])[0].strip().lower()
+            set_f = (query.get("set") or [""])[0].strip()
+            subset_f = (query.get("subset") or [""])[0].strip()
+            source_f = (query.get("source") or [""])[0].strip()
+            vkind_f = (query.get("value_kind") or [""])[0].strip().lower()
+            graded_f = (query.get("graded_filter") or [""])[0].strip().lower()
+            sort_by = (query.get("sort_by") or ["highest_value"])[0].strip()
+            sort_dir = (query.get("sort_dir") or ["desc"])[0].strip().lower()
+
+            filtered = []
+            for r in all_rows:
+                if set_f and str(r.get("set_name") or "").strip() != set_f:
+                    continue
+                if subset_f and str(r.get("subset") or "").strip() != subset_f:
+                    continue
+                if source_f and str(r.get("value_source") or "").strip() != source_f:
+                    continue
+                if vkind_f and str(r.get("value_kind") or "").strip().lower() != vkind_f:
+                    continue
+                if graded_f == "graded" and int(r.get("graded_copy_count") or 0) <= 0:
+                    continue
+                if graded_f == "raw" and int(r.get("raw_copy_count") or 0) <= 0:
+                    continue
+                if search_q:
+                    hay = " ".join([
+                        str(r.get("set_name") or ""),
+                        str(r.get("subset") or ""),
+                        str(r.get("card_number") or ""),
+                        str(r.get("player") or ""),
+                        str(r.get("parallel") or ""),
+                        str(r.get("est_grade") or ""),
+                        str(r.get("value_source") or ""),
+                    ]).lower()
+                    if search_q not in hay:
+                        continue
+                filtered.append(r)
+
+            numeric_keys = {"copy_count", "raw_copy_count", "graded_copy_count", "raw_value", "psa_value", "bgs_value", "highest_value"}
+            reverse = sort_dir != "asc"
+            if sort_by in numeric_keys:
+                filtered.sort(key=lambda r: float(r.get(sort_by) if r.get(sort_by) is not None else -1.0), reverse=reverse)
+            else:
+                filtered.sort(key=lambda r: str(r.get(sort_by) or "").lower(), reverse=reverse)
+
+            self._send_json({
+                "success": True,
+                "rows": filtered,
+                "total": len(filtered),
+                "total_all": len(all_rows),
+                "filters": {
+                    "sets": sets_opt,
+                    "subsets": subsets_opt,
+                    "sources": sources_opt,
+                    "value_kinds": ["value", "comp"],
+                },
+            })
+            return
+
+        if route == "/api/values-comps/detail":
+            from Core.comp_sources import build_source_search_url, load_comp_sources
+            from Core.config import sanitize_filename_part
+            from Core.database import load_inventory_df
+            from Core.valuation_store import build_values_comps_detail
+            card_key_q = (query.get("card_key") or [""])[0].strip()
+            sku_q = (query.get("sku") or [""])[0].strip()
+            lookup_q = card_key_q or sku_q
+            if not lookup_q:
+                self._send_json({"success": False, "error": "card_key or sku is required"}, status=400)
+                return
+            inv_df = load_inventory_df()
+            records = inv_df.to_dict(orient="records") if (inv_df is not None and not inv_df.empty) else []
+            detail = build_values_comps_detail(lookup_q, records)
+            if not detail.get("card_summary"):
+                self._send_json({"success": False, "error": f"Card not found for {lookup_q}", "detail": detail}, status=404)
+                return
+            summary_d = detail.get("card_summary") or {}
+            s_fold = sanitize_filename_part(summary_d.get("set_name") or "Unknown_Set")
+            for cp in detail.get("copies") or []:
+                f_name = str(cp.get("front_file") or "").strip()
+                b_name = str(cp.get("back_file") or "").strip()
+                c_name = str(cp.get("corners_file") or "").strip()
+                cp["front_url"] = f"/static/cards/{_url_quote(s_fold)}/{_url_quote(f_name)}" if f_name else ""
+                cp["back_url"] = f"/static/cards/{_url_quote(s_fold)}/{_url_quote(b_name)}" if b_name else ""
+                cp["corners_url"] = f"/static/cards/{_url_quote(s_fold)}/{_url_quote(c_name)}" if c_name else ""
+            card_ctx = {
+                "Set": summary_d.get("set_name") or "",
+                "Subset": summary_d.get("subset") or "Base",
+                "Card Number": summary_d.get("card_number") or "",
+                "Player": summary_d.get("player") or "",
+                "Parallel": summary_d.get("parallel") or "",
+                "Est_Grade": summary_d.get("est_grade") or "",
+            }
+            sources_enriched = []
+            for src in load_comp_sources():
+                s_item = dict(src)
+                s_item["search_url"] = build_source_search_url(src, card_ctx)
+                sources_enriched.append(s_item)
+            detail["comp_sources"] = sources_enriched
+            self._send_json({"success": True, "detail": detail})
+            return
+
+        if route == "/api/values-comps/audit":
+            from Core.comp_validator import audit_inventory_comp_accuracy
+            from Core.database import load_inventory_df
+            inv_df = load_inventory_df()
+            records = inv_df.to_dict(orient="records") if (inv_df is not None and not inv_df.empty) else []
+            audit_res = audit_inventory_comp_accuracy(records)
+            self._send_json({"success": True, "audit": audit_res})
+            return
+
         if route == "/api/scraper/proxies/status":
             from Core.proxy_manager import get_proxies_status
             pool = (load_scraper_settings() or {}).get("scraper_proxy_pool") or []
@@ -4111,6 +4237,238 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                 f"has_psa_api_token={bool(masked.get('has_psa_api_token'))}",
             )
             self._send_json({"success": True, "settings": masked})
+            return
+
+        if route == "/api/settings/comp-sources" and isinstance(payload, dict):
+            from Core.comp_sources import (
+                add_comp_source,
+                delete_comp_source,
+                load_comp_sources,
+                reorder_comp_sources,
+                reset_default_comp_sources,
+                update_comp_source,
+            )
+            action_s = str(payload.get("action") or "").strip().lower()
+            try:
+                if action_s == "add":
+                    src_in = payload.get("source") if isinstance(payload.get("source"), dict) else payload
+                    created = add_comp_source(src_in)
+                    self._send_json({"success": True, "source": created, "sources": load_comp_sources()})
+                    return
+                if action_s == "update":
+                    sid = str(payload.get("id") or payload.get("source_id") or "").strip()
+                    updates = payload.get("updates") if isinstance(payload.get("updates"), dict) else payload
+                    updated = update_comp_source(sid, updates)
+                    self._send_json({"success": True, "source": updated, "sources": load_comp_sources()})
+                    return
+                if action_s == "toggle":
+                    sid = str(payload.get("id") or payload.get("source_id") or "").strip()
+                    cur_list = load_comp_sources()
+                    cur_item = next((s for s in cur_list if s.get("id") == sid), None)
+                    if cur_item is None:
+                        self._send_json({"success": False, "error": f"Comp source not found: {sid}"}, status=404)
+                        return
+                    new_enabled = bool(payload["enabled"]) if "enabled" in payload else (not bool(cur_item.get("enabled", True)))
+                    updated = update_comp_source(sid, {"enabled": new_enabled})
+                    self._send_json({"success": True, "source": updated, "sources": load_comp_sources()})
+                    return
+                if action_s == "delete":
+                    sid = str(payload.get("id") or payload.get("source_id") or "").strip()
+                    remaining = delete_comp_source(sid)
+                    self._send_json({"success": True, "sources": remaining})
+                    return
+                if action_s == "reorder":
+                    ordered_ids = payload.get("ordered_ids") or payload.get("ids") or []
+                    reordered = reorder_comp_sources([str(x) for x in ordered_ids])
+                    self._send_json({"success": True, "sources": reordered})
+                    return
+                if action_s == "reset":
+                    reset_list = reset_default_comp_sources()
+                    self._send_json({"success": True, "sources": reset_list})
+                    return
+                self._send_json({"success": False, "error": f"Unknown comp-sources action: {action_s}"}, status=400)
+                return
+            except ValueError as ve:
+                self._send_json({"success": False, "error": str(ve)}, status=400)
+                return
+
+        if route == "/api/values-comps/refresh" and isinstance(payload, dict):
+            from Core.comp_sources import build_source_search_url, load_comp_sources
+            from Core.config import sanitize_filename_part
+            from Core.database import load_inventory_df, save_inventory_df
+            from Core.sales_engine import refresh_single_card_valuation
+            from Core.valuation_store import build_values_comps_detail, record_valuation_snapshot
+            sku_v = str(payload.get("sku") or payload.get("SKU") or "").strip()
+            card_key_v = str(payload.get("card_key") or "").strip()
+            inv_df = load_inventory_df()
+            if inv_df is None or inv_df.empty:
+                self._send_json({"success": False, "error": "Inventory is empty"}, status=404)
+                return
+            target_idx = None
+            if sku_v:
+                matches = inv_df.index[inv_df["SKU"].astype(str).str.strip().str.upper() == sku_v.upper()].tolist()
+                if matches:
+                    target_idx = matches[0]
+            if target_idx is None and card_key_v:
+                tmp_detail = build_values_comps_detail(card_key_v, inv_df.to_dict(orient="records"))
+                top_copies = tmp_detail.get("copies") or []
+                if top_copies:
+                    sku_v = str(top_copies[0].get("sku") or "").strip()
+                    matches = inv_df.index[inv_df["SKU"].astype(str).str.strip().str.upper() == sku_v.upper()].tolist()
+                    if matches:
+                        target_idx = matches[0]
+            if target_idx is None:
+                self._send_json({"success": False, "error": "Target SKU/card not found in inventory"}, status=404)
+                return
+
+            card_dict = inv_df.loc[target_idx].to_dict()
+            val_res = refresh_single_card_valuation(card_dict)
+
+            changed = False
+            if val_res.get("raw_value") is not None:
+                inv_df.at[target_idx, "Raw_Price"] = f"{float(val_res['raw_value']):.2f}"
+                changed = True
+            if val_res.get("psa_value") is not None:
+                inv_df.at[target_idx, "Est_Graded_PSA"] = f"{float(val_res['psa_value']):.2f}"
+                changed = True
+            if val_res.get("bgs_value") is not None:
+                inv_df.at[target_idx, "Est_Graded_BGS"] = f"{float(val_res['bgs_value']):.2f}"
+                changed = True
+            if val_res.get("source"):
+                inv_df.at[target_idx, "Valuation_Source"] = str(val_res["source"])
+                changed = True
+            if changed:
+                save_inventory_df(inv_df)
+
+            record_valuation_snapshot(
+                str(card_dict.get("SKU") or sku_v),
+                {
+                    "timestamp": val_res.get("refreshed_at"),
+                    "raw_value": val_res.get("raw_value"),
+                    "psa_value": val_res.get("psa_value"),
+                    "bgs_value": val_res.get("bgs_value"),
+                    "active_value": val_res.get("active_value"),
+                    "value_kind": val_res.get("value_kind") or "comp",
+                    "source": val_res.get("source") or "Comp Refresh",
+                    "grade_label": str(card_dict.get("Graded_Grade") or card_dict.get("Est_Grade") or ""),
+                    "note": f"Refreshed ({len(val_res.get('matched_comps') or [])} matched, {len(val_res.get('rejected_comps') or [])} rejected)",
+                },
+                force=True,
+            )
+
+            records_after = inv_df.to_dict(orient="records")
+            detail = build_values_comps_detail(card_key_v or str(card_dict.get("SKU") or sku_v), records_after)
+            summary_d = detail.get("card_summary") or {}
+            s_fold = sanitize_filename_part(summary_d.get("set_name") or "Unknown_Set")
+            for cp in detail.get("copies") or []:
+                f_name = str(cp.get("front_file") or "").strip()
+                b_name = str(cp.get("back_file") or "").strip()
+                c_name = str(cp.get("corners_file") or "").strip()
+                cp["front_url"] = f"/static/cards/{_url_quote(s_fold)}/{_url_quote(f_name)}" if f_name else ""
+                cp["back_url"] = f"/static/cards/{_url_quote(s_fold)}/{_url_quote(b_name)}" if b_name else ""
+                cp["corners_url"] = f"/static/cards/{_url_quote(s_fold)}/{_url_quote(c_name)}" if c_name else ""
+            card_ctx = {
+                "Set": summary_d.get("set_name") or "",
+                "Subset": summary_d.get("subset") or "Base",
+                "Card Number": summary_d.get("card_number") or "",
+                "Player": summary_d.get("player") or "",
+                "Parallel": summary_d.get("parallel") or "",
+                "Est_Grade": summary_d.get("est_grade") or "",
+            }
+            detail["comp_sources"] = [dict(src, search_url=build_source_search_url(src, card_ctx)) for src in load_comp_sources()]
+            self._send_json({"success": True, "valuation": val_res, "detail": detail})
+            return
+
+        if route == "/api/values-comps/manual-value" and isinstance(payload, dict):
+            from Core.comp_sources import build_source_search_url, load_comp_sources
+            from Core.config import sanitize_filename_part
+            from Core.database import load_inventory_df
+            from Core.valuation_store import build_values_comps_detail, clear_manual_value, set_manual_value
+            sku_v = str(payload.get("sku") or payload.get("SKU") or "").strip()
+            card_key_v = str(payload.get("card_key") or "").strip()
+            action_m = str(payload.get("action") or "set").strip().lower()
+            if not sku_v:
+                self._send_json({"success": False, "error": "sku is required"}, status=400)
+                return
+            inv_df = load_inventory_df()
+            records = inv_df.to_dict(orient="records") if (inv_df is not None and not inv_df.empty) else []
+            card_rec = next((r for r in records if str(r.get("SKU") or "").strip().upper() == sku_v.upper()), None)
+            try:
+                if action_m == "clear":
+                    ov_res = clear_manual_value(sku_v)
+                else:
+                    amt = float(payload.get("amount"))
+                    grade_ctx = str(payload.get("grade_context") or "raw").strip()
+                    note_s = str(payload.get("note") or "").strip()
+                    ov_res = set_manual_value(sku_v, amt, grade_context=grade_ctx, note=note_s, card_record=card_rec)
+            except (TypeError, ValueError) as ve:
+                self._send_json({"success": False, "error": str(ve)}, status=400)
+                return
+            detail = build_values_comps_detail(card_key_v or sku_v, records)
+            summary_d = detail.get("card_summary") or {}
+            s_fold = sanitize_filename_part(summary_d.get("set_name") or "Unknown_Set")
+            for cp in detail.get("copies") or []:
+                f_name = str(cp.get("front_file") or "").strip()
+                b_name = str(cp.get("back_file") or "").strip()
+                c_name = str(cp.get("corners_file") or "").strip()
+                cp["front_url"] = f"/static/cards/{_url_quote(s_fold)}/{_url_quote(f_name)}" if f_name else ""
+                cp["back_url"] = f"/static/cards/{_url_quote(s_fold)}/{_url_quote(b_name)}" if b_name else ""
+                cp["corners_url"] = f"/static/cards/{_url_quote(s_fold)}/{_url_quote(c_name)}" if c_name else ""
+            card_ctx = {
+                "Set": summary_d.get("set_name") or "",
+                "Subset": summary_d.get("subset") or "Base",
+                "Card Number": summary_d.get("card_number") or "",
+                "Player": summary_d.get("player") or "",
+                "Parallel": summary_d.get("parallel") or "",
+                "Est_Grade": summary_d.get("est_grade") or "",
+            }
+            detail["comp_sources"] = [dict(src, search_url=build_source_search_url(src, card_ctx)) for src in load_comp_sources()]
+            self._send_json({"success": True, "override": ov_res, "detail": detail})
+            return
+
+        if route == "/api/values-comps/set-comp" and isinstance(payload, dict):
+            from Core.comp_sources import build_source_search_url, load_comp_sources
+            from Core.config import sanitize_filename_part
+            from Core.database import load_inventory_df
+            from Core.valuation_store import build_values_comps_detail, clear_custom_comp_card, set_custom_comp_card
+            sku_v = str(payload.get("sku") or payload.get("SKU") or "").strip()
+            card_key_v = str(payload.get("card_key") or "").strip()
+            action_c = str(payload.get("action") or "set").strip().lower()
+            if not sku_v:
+                self._send_json({"success": False, "error": "sku is required"}, status=400)
+                return
+            inv_df = load_inventory_df()
+            records = inv_df.to_dict(orient="records") if (inv_df is not None and not inv_df.empty) else []
+            card_rec = next((r for r in records if str(r.get("SKU") or "").strip().upper() == sku_v.upper()), None)
+            try:
+                if action_c == "clear":
+                    ov_res = clear_custom_comp_card(sku_v)
+                else:
+                    comp_spec = payload.get("comp_spec") if isinstance(payload.get("comp_spec"), dict) else payload
+                    ov_res = set_custom_comp_card(sku_v, comp_spec, card_record=card_rec)
+            except (TypeError, ValueError) as ve:
+                self._send_json({"success": False, "error": str(ve)}, status=400)
+                return
+            detail = build_values_comps_detail(card_key_v or sku_v, records)
+            summary_d = detail.get("card_summary") or {}
+            s_fold = sanitize_filename_part(summary_d.get("set_name") or "Unknown_Set")
+            for cp in detail.get("copies") or []:
+                f_name = str(cp.get("front_file") or "").strip()
+                b_name = str(cp.get("back_file") or "").strip()
+                c_name = str(cp.get("corners_file") or "").strip()
+                cp["front_url"] = f"/static/cards/{_url_quote(s_fold)}/{_url_quote(f_name)}" if f_name else ""
+                cp["back_url"] = f"/static/cards/{_url_quote(s_fold)}/{_url_quote(b_name)}" if b_name else ""
+                cp["corners_url"] = f"/static/cards/{_url_quote(s_fold)}/{_url_quote(c_name)}" if c_name else ""
+            card_ctx = {
+                "Set": summary_d.get("set_name") or "",
+                "Subset": summary_d.get("subset") or "Base",
+                "Card Number": summary_d.get("card_number") or "",
+                "Player": summary_d.get("player") or "",
+                "Parallel": summary_d.get("parallel") or "",
+                "Est_Grade": summary_d.get("est_grade") or "",
+            }
+            detail["comp_sources"] = [dict(src, search_url=build_source_search_url(src, card_ctx)) for src in load_comp_sources()]
+            self._send_json({"success": True, "override": ov_res, "detail": detail})
             return
 
         if route == "/api/inventory/grading-info" and isinstance(payload, dict):

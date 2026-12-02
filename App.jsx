@@ -1,7 +1,7 @@
 // @ts-nocheck
 import React, { useState, useEffect, useMemo, useRef } from 'react';
 
-const APP_VERSION = '0.27.0-beta.1';
+const APP_VERSION = '0.27.0-beta.2';
 
 function isCardGradedRow(card) {
   if (!card || typeof card !== 'object') return false;
@@ -265,6 +265,7 @@ const NAV_CATEGORIES = [
     icon: '🏆',
     items: [
       { id: 'collection_value', label: 'Collection Value', icon: '💎' },
+      { id: 'values_comps', label: 'Values & Comps', icon: '💰' },
       { id: 'set_completion', label: 'Set Completion', icon: '📊' },
       { id: 'card_purchase_planner', label: 'Card Purchase Planner', icon: '🛒' },
     ],
@@ -6587,6 +6588,1358 @@ function MultiCardSplitterReviewStudio({
       <div className="flex-1 min-h-0 grid grid-cols-1 lg:grid-cols-2 gap-3 overflow-hidden">
         {renderPageCanvas('front')}
         {renderPageCanvas('back')}
+      </div>
+    </div>
+  );
+}
+
+function ValuesCompsHistoryChart({ history = [] }) {
+  const [hoverIdx, setHoverIdx] = useState(null);
+  const pts = Array.isArray(history) ? history : [];
+  if (pts.length === 0) {
+    return (
+      <div className="h-56 flex items-center justify-center rounded-xl border border-slate-800 bg-slate-950/70 text-xs text-slate-500">
+        No valuation history snapshots yet.
+      </div>
+    );
+  }
+
+  const seriesMeta = [
+    { key: 'active_value', label: 'Active Value', color: '#38bdf8' },
+    { key: 'raw_value', label: 'Raw', color: '#34d399' },
+    { key: 'psa_value', label: 'PSA', color: '#f59e0b' },
+    { key: 'bgs_value', label: 'BGS', color: '#a78bfa' },
+  ];
+
+  const allNums = [];
+  pts.forEach((p) => {
+    seriesMeta.forEach((s) => {
+      const v = Number(p?.[s.key]);
+      if (Number.isFinite(v) && v >= 0 && p?.[s.key] !== null && p?.[s.key] !== undefined && p?.[s.key] !== '') {
+        allNums.push(v);
+      }
+    });
+  });
+
+  const maxV = allNums.length ? Math.max(...allNums, 1) : 10;
+  const minV = allNums.length ? Math.min(...allNums, 0) : 0;
+  const spanV = Math.max(maxV - minV, 1);
+
+  const W = 560;
+  const H = 220;
+  const padL = 52;
+  const padR = 18;
+  const padT = 18;
+  const padB = 34;
+  const plotW = W - padL - padR;
+  const plotH = H - padT - padB;
+
+  const xFor = (idx) => (pts.length <= 1 ? padL + plotW / 2 : padL + (idx / (pts.length - 1)) * plotW);
+  const yFor = (val) => padT + plotH - ((val - minV) / spanV) * plotH;
+
+  const yTicks = [0, 0.25, 0.5, 0.75, 1].map((t) => ({
+    val: minV + t * spanV,
+    y: padT + plotH - t * plotH,
+  }));
+
+  const fmtShortDate = (ts) => {
+    const s = String(ts || '');
+    return s.length >= 10 ? s.slice(5, 10) : (s || 'Now');
+  };
+
+  const hovered = hoverIdx !== null && pts[hoverIdx] ? pts[hoverIdx] : null;
+
+  return (
+    <div className="rounded-xl border border-slate-800 bg-slate-950/80 p-3 space-y-2">
+      <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+        <div className="flex flex-wrap items-center gap-3">
+          {seriesMeta.map((s) => (
+            <span key={s.key} className="inline-flex items-center gap-1 text-slate-300 font-semibold">
+              <span className="inline-block w-2.5 h-2.5 rounded-full" style={{ backgroundColor: s.color }} />
+              {s.label}
+            </span>
+          ))}
+        </div>
+        {hovered && (
+          <div className="font-mono text-[10.5px] text-sky-300">
+            {String(hovered.timestamp || '').slice(0, 10)} • Active: {hovered.active_value != null ? `$${Number(hovered.active_value).toFixed(2)}` : '—'} • {hovered.source || ''}
+          </div>
+        )}
+      </div>
+
+      <svg viewBox={`0 0 ${W} ${H}`} className="w-full h-52 overflow-visible select-none">
+        {yTicks.map((tk, i) => (
+          <g key={i}>
+            <line x1={padL} y1={tk.y} x2={W - padR} y2={tk.y} stroke="#1e293b" strokeDasharray="3 3" strokeWidth="1" />
+            <text x={padL - 6} y={tk.y + 3} textAnchor="end" fill="#94a3b8" fontSize="10" fontFamily="monospace">
+              ${tk.val.toFixed(tk.val >= 100 ? 0 : 2)}
+            </text>
+          </g>
+        ))}
+
+        {seriesMeta.map((s) => {
+          const validCoords = pts
+            .map((p, idx) => {
+              const rawVal = p?.[s.key];
+              if (rawVal === null || rawVal === undefined || rawVal === '') return null;
+              const num = Number(rawVal);
+              if (!Number.isFinite(num)) return null;
+              return { idx, x: xFor(idx), y: yFor(num), num };
+            })
+            .filter(Boolean);
+
+          if (validCoords.length === 0) return null;
+          const pathD = validCoords.map((c, idx) => `${idx === 0 ? 'M' : 'L'} ${c.x.toFixed(1)} ${c.y.toFixed(1)}`).join(' ');
+          return (
+            <g key={s.key}>
+              {validCoords.length > 1 && (
+                <path d={pathD} fill="none" stroke={s.color} strokeWidth={s.key === 'active_value' ? '2.4' : '1.7'} strokeLinecap="round" strokeLinejoin="round" />
+              )}
+              {validCoords.map((c) => (
+                <circle
+                  key={`${s.key}-${c.idx}`}
+                  cx={c.x}
+                  cy={c.y}
+                  r={hoverIdx === c.idx ? 4.5 : 3}
+                  fill={s.color}
+                  stroke="#0f172a"
+                  strokeWidth="1.2"
+                  style={{ cursor: 'pointer' }}
+                  onMouseEnter={() => setHoverIdx(c.idx)}
+                  onMouseLeave={() => setHoverIdx(null)}
+                >
+                  <title>{`${s.label}: $${c.num.toFixed(2)} (${String(pts[c.idx]?.timestamp || '').slice(0, 10)})`}</title>
+                </circle>
+              ))}
+            </g>
+          );
+        })}
+
+        {pts.map((p, idx) => {
+          const step = Math.max(1, Math.ceil(pts.length / 6));
+          if (idx !== 0 && idx !== pts.length - 1 && idx % step !== 0) return null;
+          return (
+            <text key={`x-${idx}`} x={xFor(idx)} y={H - 10} textAnchor="middle" fill="#94a3b8" fontSize="10" fontFamily="monospace">
+              {fmtShortDate(p.timestamp)}
+            </text>
+          );
+        })}
+      </svg>
+    </div>
+  );
+}
+
+function ValuesCompsWorkspace({ skin, inventory, openInventoryEditorForSkus, pushNotification, onInventoryUpdated }) {
+  const [rows, setRows] = useState([]);
+  const [filterOpts, setFilterOpts] = useState({ sets: [], subsets: [], sources: [], value_kinds: ['value', 'comp'] });
+  const [loadingList, setLoadingList] = useState(false);
+
+  const [searchQ, setSearchQ] = useState('');
+  const [setFilter, setSetFilter] = useState('');
+  const [subsetFilter, setSubsetFilter] = useState('');
+  const [sourceFilter, setSourceFilter] = useState('');
+  const [kindFilter, setKindFilter] = useState('');
+  const [gradedFilter, setGradedFilter] = useState('');
+  const [sortBy, setSortBy] = useState('highest_value');
+  const [sortDir, setSortDir] = useState('desc');
+
+  const [selectedCardKey, setSelectedCardKey] = useState('');
+  const [detail, setDetail] = useState(null);
+  const [loadingDetail, setLoadingDetail] = useState(false);
+  const [detailMode, setDetailMode] = useState('deep_dive'); // 'grid' | 'deep_dive'
+  const [selectedCopySku, setSelectedCopySku] = useState('');
+  const [expandedGridSkus, setExpandedGridSkus] = useState({});
+
+  const [auditModalOpen, setAuditModalOpen] = useState(false);
+  const [auditLoading, setAuditLoading] = useState(false);
+  const [auditData, setAuditData] = useState(null);
+
+  const [refreshingSku, setRefreshingSku] = useState(false);
+  const [lastRefreshDiag, setLastRefreshDiag] = useState(null);
+
+  const [manualModalOpen, setManualModalOpen] = useState(false);
+  const [manualAmount, setManualAmount] = useState('');
+  const [manualGradeCtx, setManualGradeCtx] = useState('raw');
+  const [manualNote, setManualNote] = useState('');
+  const [savingManual, setSavingManual] = useState(false);
+
+  const [compModalOpen, setCompModalOpen] = useState(false);
+  const [compForm, setCompForm] = useState({
+    comp_sku: '',
+    set_name: '',
+    subset: '',
+    card_number: '',
+    player: '',
+    parallel: '',
+    grade: '',
+    comp_value: '',
+    multiplier: '1.0',
+    note: '',
+  });
+  const [savingComp, setSavingComp] = useState(false);
+
+  const fmtMoney = (v) => (v === null || v === undefined || v === '' || Number.isNaN(Number(v)) ? '—' : `$${Number(v).toFixed(2)}`);
+
+  const fetchList = () => {
+    setLoadingList(true);
+    const params = new URLSearchParams();
+    if (searchQ.trim()) params.set('search', searchQ.trim());
+    if (setFilter) params.set('set', setFilter);
+    if (subsetFilter) params.set('subset', subsetFilter);
+    if (sourceFilter) params.set('source', sourceFilter);
+    if (kindFilter) params.set('value_kind', kindFilter);
+    if (gradedFilter) params.set('graded_filter', gradedFilter);
+    params.set('sort_by', sortBy);
+    params.set('sort_dir', sortDir);
+    fetch(`${NODE_API_BASE}/values-comps/list?${params.toString()}`)
+      .then((r) => r.json())
+      .then((res) => {
+        if (res && res.success) {
+          setRows(Array.isArray(res.rows) ? res.rows : []);
+          if (res.filters) setFilterOpts(res.filters);
+        }
+      })
+      .catch(() => {})
+      .finally(() => setLoadingList(false));
+  };
+
+  const fetchDetail = (cardKeyToLoad, keepSelectedSku = '') => {
+    if (!cardKeyToLoad) return;
+    setLoadingDetail(true);
+    setSelectedCardKey(cardKeyToLoad);
+    setLastRefreshDiag(null);
+    fetch(`${NODE_API_BASE}/values-comps/detail?card_key=${encodeURIComponent(cardKeyToLoad)}`)
+      .then((r) => r.json())
+      .then((res) => {
+        if (res && res.success && res.detail) {
+          setDetail(res.detail);
+          const copiesList = Array.isArray(res.detail.copies) ? res.detail.copies : [];
+          if (keepSelectedSku && copiesList.some((c) => c.sku === keepSelectedSku)) {
+            setSelectedCopySku(keepSelectedSku);
+          } else {
+            setSelectedCopySku(copiesList[0]?.sku || '');
+          }
+        }
+      })
+      .catch(() => {})
+      .finally(() => setLoadingDetail(false));
+  };
+
+  useEffect(() => {
+    fetchList();
+  }, [searchQ, setFilter, subsetFilter, sourceFilter, kindFilter, gradedFilter, sortBy, sortDir]);
+
+  const toggleSort = (colKey) => {
+    if (sortBy === colKey) {
+      setSortDir((prev) => (prev === 'asc' ? 'desc' : 'asc'));
+    } else {
+      setSortBy(colKey);
+      setSortDir(['set_name', 'subset', 'card_number', 'player', 'est_grade', 'value_kind', 'value_source'].includes(colKey) ? 'asc' : 'desc');
+    }
+  };
+
+  const runCompAudit = () => {
+    setAuditModalOpen(true);
+    setAuditLoading(true);
+    fetch(`${NODE_API_BASE}/values-comps/audit`)
+      .then((r) => r.json())
+      .then((res) => {
+        if (res && res.success) setAuditData(res.audit || null);
+      })
+      .catch(() => {})
+      .finally(() => setAuditLoading(false));
+  };
+
+  const activeCopy = useMemo(() => {
+    const cps = detail?.copies || [];
+    if (!cps.length) return null;
+    return cps.find((c) => c.sku === selectedCopySku) || cps[0];
+  }, [detail, selectedCopySku]);
+
+  const handleRefreshValue = (targetSku) => {
+    const skuUse = targetSku || activeCopy?.sku;
+    if (!skuUse) return;
+    setRefreshingSku(true);
+    fetch(`${NODE_API_BASE}/values-comps/refresh`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ sku: skuUse, card_key: detail?.card_key || selectedCardKey }),
+    })
+      .then((r) => r.json())
+      .then((res) => {
+        if (res && res.success) {
+          if (res.detail) setDetail(res.detail);
+          setLastRefreshDiag(res.valuation || null);
+          fetchList();
+          if (typeof onInventoryUpdated === 'function') onInventoryUpdated();
+          pushNotification('Valuation Refreshed', `Updated valuation for SKU ${skuUse} (${res.valuation?.source || 'Comp Refresh'}).`, 'Collection', 'success', { toastOnly: true });
+        } else {
+          pushNotification('Refresh Failed', res?.error || 'Could not refresh card valuation.', 'Collection', 'warning');
+        }
+      })
+      .catch(() => {})
+      .finally(() => setRefreshingSku(false));
+  };
+
+  const openManualModalForCopy = (cp) => {
+    if (!cp) return;
+    setSelectedCopySku(cp.sku);
+    const existing = cp.manual_override || {};
+    setManualAmount(existing.amount != null ? String(existing.amount) : (cp.active_value != null ? String(cp.active_value) : ''));
+    setManualGradeCtx(existing.grade_context || (cp.is_graded ? `${cp.grading_company || 'PSA'} ${cp.graded_grade || ''}`.trim() : 'raw'));
+    setManualNote(existing.note || '');
+    setManualModalOpen(true);
+  };
+
+  const submitManualValue = (action = 'set') => {
+    if (!activeCopy?.sku) return;
+    setSavingManual(true);
+    fetch(`${NODE_API_BASE}/values-comps/manual-value`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        sku: activeCopy.sku,
+        card_key: detail?.card_key || selectedCardKey,
+        action,
+        amount: action === 'set' ? Number(manualAmount) : undefined,
+        grade_context: manualGradeCtx,
+        note: manualNote,
+      }),
+    })
+      .then((r) => r.json())
+      .then((res) => {
+        if (res && res.success) {
+          if (res.detail) setDetail(res.detail);
+          setManualModalOpen(false);
+          fetchList();
+          pushNotification(
+            action === 'clear' ? 'Manual Value Cleared' : 'Manual Value Saved',
+            action === 'clear' ? `Cleared manual override on SKU ${activeCopy.sku}.` : `Set manual value $${Number(manualAmount).toFixed(2)} on SKU ${activeCopy.sku}.`,
+            'Collection',
+            'success',
+            { toastOnly: true }
+          );
+        } else {
+          pushNotification('Manual Value Error', res?.error || 'Invalid manual value.', 'Collection', 'warning');
+        }
+      })
+      .catch(() => {})
+      .finally(() => setSavingManual(false));
+  };
+
+  const openCompModalForCopy = (cp) => {
+    if (!cp) return;
+    setSelectedCopySku(cp.sku);
+    const cc = cp.custom_comp || {};
+    setCompForm({
+      comp_sku: cc.comp_sku || '',
+      set_name: cc.set_name || detail?.card_summary?.set_name || '',
+      subset: cc.subset || detail?.card_summary?.subset || 'Base',
+      card_number: cc.card_number || '',
+      player: cc.player || detail?.card_summary?.player || '',
+      parallel: cc.parallel || '',
+      grade: cc.grade || (cp.is_graded ? `${cp.grading_company} ${cp.graded_grade}`.trim() : 'Raw'),
+      comp_value: cc.comp_value != null ? String(cc.comp_value) : '',
+      multiplier: cc.multiplier != null ? String(cc.multiplier) : '1.0',
+      note: cc.note || '',
+    });
+    setCompModalOpen(true);
+  };
+
+  const submitCustomComp = (action = 'set') => {
+    if (!activeCopy?.sku) return;
+    setSavingComp(true);
+    fetch(`${NODE_API_BASE}/values-comps/set-comp`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        sku: activeCopy.sku,
+        card_key: detail?.card_key || selectedCardKey,
+        action,
+        comp_spec: action === 'set' ? {
+          ...compForm,
+          comp_value: Number(compForm.comp_value),
+          multiplier: Number(compForm.multiplier || 1.0),
+        } : undefined,
+      }),
+    })
+      .then((r) => r.json())
+      .then((res) => {
+        if (res && res.success) {
+          if (res.detail) setDetail(res.detail);
+          setCompModalOpen(false);
+          fetchList();
+          pushNotification(
+            action === 'clear' ? 'Custom Comp Cleared' : 'Comp Card Linked',
+            action === 'clear' ? `Cleared custom comp on SKU ${activeCopy.sku}.` : `Linked custom comp to SKU ${activeCopy.sku}.`,
+            'Collection',
+            'success',
+            { toastOnly: true }
+          );
+        } else {
+          pushNotification('Comp Error', res?.error || 'Could not save custom comp.', 'Collection', 'warning');
+        }
+      })
+      .catch(() => {})
+      .finally(() => setSavingComp(false));
+  };
+
+  const renderThreeImages = (cp, compact = false) => {
+    const hCls = compact ? 'h-28' : 'h-48';
+    const frontSrc = cp?.front_url ? `${API_ORIGIN}${cp.front_url}` : '';
+    const backSrc = cp?.back_url ? `${API_ORIGIN}${cp.back_url}` : '';
+    const cornerSrc = cp?.corners_url ? `${API_ORIGIN}${cp.corners_url}` : '';
+    return (
+      <div className="grid grid-cols-3 gap-2">
+        <div className="rounded-xl bg-slate-950/90 border border-slate-800 p-1.5 flex flex-col items-center">
+          <div className="text-[10px] text-slate-400 font-semibold mb-1">Front</div>
+          {frontSrc ? (
+            <img src={frontSrc} alt="Front" className={`w-full ${hCls} object-contain rounded`} />
+          ) : (
+            <div className={`w-full ${hCls} flex items-center justify-center text-[10px] text-slate-600`}>No Front</div>
+          )}
+        </div>
+        <div className="rounded-xl bg-slate-950/90 border border-slate-800 p-1.5 flex flex-col items-center">
+          <div className="text-[10px] text-slate-400 font-semibold mb-1">Back</div>
+          {backSrc ? (
+            <img src={backSrc} alt="Back" className={`w-full ${hCls} object-contain rounded`} />
+          ) : (
+            <div className={`w-full ${hCls} flex items-center justify-center text-[10px] text-slate-600`}>No Back</div>
+          )}
+        </div>
+        <div className="rounded-xl bg-slate-950/90 border border-slate-800 p-1.5 flex flex-col items-center">
+          <div className="text-[10px] text-slate-400 font-semibold mb-1">{cp?.is_graded ? 'Slab / 3rd' : 'Corners / 3rd'}</div>
+          {cornerSrc ? (
+            <img src={cornerSrc} alt="Corners" className={`w-full ${hCls} object-contain rounded`} />
+          ) : cp?.is_graded ? (
+            <div className={`w-full ${hCls} flex flex-col items-center justify-center text-center px-1.5 rounded bg-amber-950/30 border border-amber-700/40`}>
+              <div className="text-xs font-extrabold text-amber-300">{cp.grading_company || 'SLAB'} {cp.graded_grade || ''}</div>
+              {cp.cert_number && <div className="text-[10px] font-mono text-amber-200/80 mt-0.5">Cert #{cp.cert_number}</div>}
+              <div className="text-[9.5px] text-slate-400 mt-1">Graded Slab</div>
+            </div>
+          ) : (
+            <div className={`w-full ${hCls} flex items-center justify-center text-[10px] text-slate-600`}>No Corner Sheet</div>
+          )}
+        </div>
+      </div>
+    );
+  };
+
+  // =========================================================================
+  // DETAIL VIEW (GRID + DEEP DIVE)
+  // =========================================================================
+  if (selectedCardKey && detail && detail.card_summary) {
+    const summary = detail.card_summary;
+    const nav = detail.navigation || {};
+    const copies = Array.isArray(detail.copies) ? detail.copies : [];
+    const compSources = Array.isArray(detail.comp_sources) ? detail.comp_sources : [];
+    const setsList = Array.isArray(nav.sets) ? nav.sets : [];
+    const cardsInSet = Array.isArray(nav.cards_in_set) ? nav.cards_in_set : [];
+    const parallelsForCard = Array.isArray(nav.parallels_for_card) ? nav.parallels_for_card : [];
+
+    return (
+      <div className="space-y-4">
+        {/* TOP NAVIGATION BAR */}
+        <div className={`${skin.cardBg} border ${skin.border} rounded-2xl p-3.5 space-y-3`}>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => { setSelectedCardKey(''); setDetail(null); }}
+                className="px-3 py-1.5 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-700 text-xs font-bold text-slate-200"
+              >
+                ← Back to Values &amp; Comps
+              </button>
+              <button
+                type="button"
+                disabled={!nav.prev_card_key || loadingDetail}
+                onClick={() => nav.prev_card_key && fetchDetail(nav.prev_card_key)}
+                className="px-2.5 py-1.5 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-700 text-xs font-semibold disabled:opacity-40"
+              >
+                ◀ Prev
+              </button>
+              <button
+                type="button"
+                disabled={!nav.next_card_key || loadingDetail}
+                onClick={() => nav.next_card_key && fetchDetail(nav.next_card_key)}
+                className="px-2.5 py-1.5 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-700 text-xs font-semibold disabled:opacity-40"
+              >
+                Next ▶
+              </button>
+              <span className="text-[11px] font-mono text-slate-400">
+                Card {(nav.card_index ?? 0) + 1} / {nav.total_cards || 1}
+              </span>
+            </div>
+
+            {/* MODE TOGGLE: GRID <-> DEEP DIVE */}
+            <div className="inline-flex rounded-xl bg-slate-950 border border-slate-800 p-1 text-xs">
+              <button
+                type="button"
+                onClick={() => setDetailMode('grid')}
+                className={`px-3 py-1 rounded-lg font-bold transition ${detailMode === 'grid' ? skin.accentActive : 'text-slate-400 hover:text-white'}`}
+              >
+                ⊞ Grid (Individual)
+              </button>
+              <button
+                type="button"
+                onClick={() => setDetailMode('deep_dive')}
+                className={`px-3 py-1 rounded-lg font-bold transition ${detailMode === 'deep_dive' ? skin.accentActive : 'text-slate-400 hover:text-white'}`}
+              >
+                🔎 Deep Dive
+              </button>
+            </div>
+          </div>
+
+          {/* JUMP DROPDOWNS: SET / CARD / PARALLEL */}
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-2">
+            <div>
+              <label className="block text-[10px] text-slate-400 font-bold mb-0.5">Set</label>
+              <select
+                value={summary.set_name || ''}
+                onChange={(e) => {
+                  const targetSet = e.target.value;
+                  const matchRow = rows.find((r) => r.set_name === targetSet);
+                  if (matchRow?.card_key) fetchDetail(matchRow.card_key);
+                }}
+                className="w-full bg-slate-950 border border-slate-700 rounded-xl px-2.5 py-1.5 text-xs"
+              >
+                {setsList.map((s) => <option key={s} value={s}>{s}</option>)}
+              </select>
+            </div>
+            <div>
+              <label className="block text-[10px] text-slate-400 font-bold mb-0.5">Card in Set</label>
+              <select
+                value={detail.card_key}
+                onChange={(e) => e.target.value && fetchDetail(e.target.value)}
+                className="w-full bg-slate-950 border border-slate-700 rounded-xl px-2.5 py-1.5 text-xs"
+              >
+                {cardsInSet.map((c) => (
+                  <option key={c.card_key} value={c.card_key}>
+                    #{c.card_number} {c.player} [{c.subset}{c.parallel ? ` • ${c.parallel}` : ''}] — {fmtMoney(c.highest_value)}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div>
+              <label className="block text-[10px] text-slate-400 font-bold mb-0.5">Parallel / Variant ({parallelsForCard.length})</label>
+              <select
+                value={detail.card_key}
+                onChange={(e) => e.target.value && fetchDetail(e.target.value)}
+                className="w-full bg-slate-950 border border-slate-700 rounded-xl px-2.5 py-1.5 text-xs"
+              >
+                {parallelsForCard.map((p) => (
+                  <option key={p.card_key} value={p.card_key}>
+                    {p.subset || 'Base'}{p.parallel ? ` — ${p.parallel}` : ''} ({p.copy_count} {p.copy_count === 1 ? 'copy' : 'copies'})
+                  </option>
+                ))}
+              </select>
+            </div>
+          </div>
+
+          {/* CARD HEADER SUMMARY */}
+          <div className="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-slate-800/80">
+            <div>
+              <h2 className="text-base font-extrabold text-white">
+                {summary.set_name} • #{summary.card_number} {summary.player}
+              </h2>
+              <div className="text-xs text-slate-400 flex flex-wrap items-center gap-2 mt-0.5">
+                <span className="px-2 py-0.5 rounded-full bg-slate-900 border border-slate-700 text-slate-200">{summary.subset || 'Base'}</span>
+                {summary.parallel && <span className="px-2 py-0.5 rounded-full bg-purple-950/70 border border-purple-700/70 text-purple-200">{summary.parallel}</span>}
+                <span>{summary.copy_count} {summary.copy_count === 1 ? 'Copy' : 'Copies'} ({summary.raw_copy_count} Raw • {summary.graded_copy_count} Graded)</span>
+              </div>
+            </div>
+            <div className="flex flex-wrap items-center gap-2 text-xs font-mono">
+              <span className="px-2.5 py-1 rounded-xl bg-emerald-950/60 border border-emerald-700/60 text-emerald-200">Highest: {fmtMoney(summary.highest_value)}</span>
+              <span className="px-2.5 py-1 rounded-xl bg-slate-900 border border-slate-700 text-slate-200">Raw: {fmtMoney(summary.raw_value)}</span>
+              <span className="px-2.5 py-1 rounded-xl bg-amber-950/60 border border-amber-700/60 text-amber-200">PSA: {fmtMoney(summary.psa_value)}</span>
+              <span className="px-2.5 py-1 rounded-xl bg-indigo-950/60 border border-indigo-700/60 text-indigo-200">BGS: {fmtMoney(summary.bgs_value)}</span>
+            </div>
+          </div>
+        </div>
+
+        {/* MODE A: GRID (INDIVIDUAL COPIES) */}
+        {detailMode === 'grid' && (
+          <div
+            className="grid gap-3.5"
+            style={{ gridTemplateColumns: 'repeat(auto-fill, minmax(320px, 1fr))' }}
+          >
+            {copies.map((cp, idx) => {
+              const isExp = Boolean(expandedGridSkus[cp.sku]);
+              return (
+                <div key={cp.sku} className={`${skin.cardBg} border ${idx === 0 ? 'border-emerald-500/50' : skin.border} rounded-2xl p-3.5 flex flex-col gap-2.5`}>
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5 min-w-0">
+                      <span className="font-mono text-xs font-bold text-sky-300">{cp.sku}</span>
+                      {idx === 0 && <span className="px-1.5 py-0.5 rounded bg-emerald-950 border border-emerald-700 text-[10px] font-bold text-emerald-300">Highest</span>}
+                    </div>
+                    <span className={`px-2 py-0.5 rounded-full text-[10.5px] font-bold border ${cp.is_graded ? 'bg-amber-950/80 border-amber-600/70 text-amber-200' : 'bg-slate-900 border-slate-700 text-slate-300'}`}>
+                      {cp.is_graded ? `${cp.grading_company || 'Graded'} ${cp.graded_grade || ''}`.trim() : `Est. ${cp.est_grade || 'Raw'}`}
+                    </span>
+                  </div>
+
+                  {renderThreeImages(cp, true)}
+
+                  <div className="grid grid-cols-3 gap-1.5 text-center text-[11px] font-mono">
+                    <div className="rounded-lg bg-slate-950/80 border border-slate-800 p-1.5">
+                      <div className="text-[9.5px] text-slate-400">Raw</div>
+                      <div className="font-bold text-emerald-300">{fmtMoney(cp.raw_value)}</div>
+                    </div>
+                    <div className="rounded-lg bg-slate-950/80 border border-slate-800 p-1.5">
+                      <div className="text-[9.5px] text-slate-400">PSA</div>
+                      <div className="font-bold text-amber-300">{fmtMoney(cp.psa_value)}</div>
+                    </div>
+                    <div className="rounded-lg bg-slate-950/80 border border-slate-800 p-1.5">
+                      <div className="text-[9.5px] text-slate-400">BGS</div>
+                      <div className="font-bold text-indigo-300">{fmtMoney(cp.bgs_value)}</div>
+                    </div>
+                  </div>
+
+                  <div className="flex items-center justify-between gap-2 text-[11px]">
+                    <span className={`px-2 py-0.5 rounded-full font-bold uppercase text-[10px] border ${cp.value_kind === 'value' ? 'bg-sky-950 border-sky-700 text-sky-200' : 'bg-purple-950 border-purple-700 text-purple-200'}`}>
+                      {cp.value_kind === 'value' ? 'Value' : 'Comp'}
+                    </span>
+                    <span className="text-slate-400 truncate" title={cp.value_source || ''}>{cp.value_source || 'Uncomped'}</span>
+                  </div>
+
+                  {isExp && (
+                    <div className="rounded-xl bg-slate-950/80 border border-slate-800 p-2.5 text-[11px] space-y-1 text-slate-300">
+                      <div className="flex justify-between"><span className="text-slate-500">Active Value:</span><span className="font-mono font-bold text-white">{fmtMoney(cp.active_value)}</span></div>
+                      <div className="flex justify-between"><span className="text-slate-500">Status / Hold:</span><span>{cp.status || 'In Stock'} • {cp.hold_tag || '—'}</span></div>
+                      {!cp.is_graded && (
+                        <>
+                          <div className="flex justify-between"><span className="text-slate-500">Centering:</span><span className="font-mono">L/R {cp.centering_lr || '—'} • T/B {cp.centering_tb || '—'}</span></div>
+                          <div className="flex justify-between"><span className="text-slate-500">Subscores:</span><span className="font-mono">C:{cp.sub_centering || '—'} Co:{cp.sub_corners || '—'} E:{cp.sub_edges || '—'} S:{cp.sub_surface || '—'}</span></div>
+                        </>
+                      )}
+                      {cp.is_graded && cp.cert_number && (
+                        <div className="flex justify-between"><span className="text-slate-500">Cert #:</span><span className="font-mono text-amber-300">{cp.cert_number}</span></div>
+                      )}
+                      {cp.notes && <div className="text-slate-400 italic pt-1 border-t border-slate-800">{cp.notes}</div>}
+                    </div>
+                  )}
+
+                  <div className="flex flex-wrap items-center gap-1.5 pt-1 mt-auto">
+                    <button
+                      type="button"
+                      onClick={() => setExpandedGridSkus((prev) => ({ ...prev, [cp.sku]: !prev[cp.sku] }))}
+                      className="px-2.5 py-1.5 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-700 text-[11px] font-semibold text-slate-300"
+                    >
+                      {isExp ? '▲ Less' : '▼ More Details'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => { setSelectedCopySku(cp.sku); setDetailMode('deep_dive'); }}
+                      className="px-2.5 py-1.5 rounded-xl bg-sky-950/80 hover:bg-sky-900 border border-sky-700 text-[11px] font-bold text-sky-200"
+                    >
+                      🔎 Deep Dive
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => openInventoryEditorForSkus([cp.sku], 'deep_dive')}
+                      className="flex-1 px-2.5 py-1.5 rounded-xl bg-indigo-950/80 hover:bg-indigo-900 border border-indigo-700 text-[11px] font-bold text-indigo-200 text-center"
+                    >
+                      🎯 Open in Inventory Deep Dive
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+
+        {/* MODE B: DEEP DIVE */}
+        {detailMode === 'deep_dive' && activeCopy && (
+          <div className="space-y-4">
+            {/* COPY SELECTOR & ACTION BAR */}
+            <div className={`${skin.cardBg} border ${skin.border} rounded-2xl p-4 space-y-3`}>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  <label className="text-xs font-bold text-slate-300">Active Copy (Highest First):</label>
+                  <select
+                    value={activeCopy.sku}
+                    onChange={(e) => setSelectedCopySku(e.target.value)}
+                    className="bg-slate-950 border border-slate-700 rounded-xl px-3 py-1.5 text-xs font-mono"
+                  >
+                    {copies.map((cp, i) => (
+                      <option key={cp.sku} value={cp.sku}>
+                        #{i + 1} • {cp.sku} • {cp.is_graded ? `${cp.grading_company} ${cp.graded_grade}` : `Est. ${cp.est_grade || 'Raw'}`} — {fmtMoney(cp.active_value)}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={refreshingSku}
+                    onClick={() => handleRefreshValue(activeCopy.sku)}
+                    className={`px-3 py-1.5 rounded-xl text-xs font-bold ${skin.accentBtn} disabled:opacity-50`}
+                  >
+                    {refreshingSku ? '⏳ Refreshing...' : '🔄 Refresh Value'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => openManualModalForCopy(activeCopy)}
+                    className="px-3 py-1.5 rounded-xl bg-emerald-950/80 hover:bg-emerald-900 border border-emerald-700 text-emerald-200 text-xs font-bold"
+                  >
+                    ✏️ Add/Edit Manual Value
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => openCompModalForCopy(activeCopy)}
+                    className="px-3 py-1.5 rounded-xl bg-purple-950/80 hover:bg-purple-900 border border-purple-700 text-purple-200 text-xs font-bold"
+                  >
+                    🔗 Specify Comp Card
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => openInventoryEditorForSkus([activeCopy.sku], 'deep_dive')}
+                    className="px-3 py-1.5 rounded-xl bg-indigo-950/80 hover:bg-indigo-900 border border-indigo-700 text-indigo-200 text-xs font-bold"
+                  >
+                    🎯 Open in Inventory Deep Dive
+                  </button>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 pt-1">
+                <div className="lg:col-span-7">
+                  {renderThreeImages(activeCopy, false)}
+                </div>
+                <div className="lg:col-span-5 rounded-xl bg-slate-950/75 border border-slate-800 p-3.5 space-y-2 text-xs">
+                  <div className="flex items-center justify-between">
+                    <span className="font-mono font-bold text-sky-300 text-sm">{activeCopy.sku}</span>
+                    <span className={`px-2 py-0.5 rounded-full text-[10.5px] font-bold border ${activeCopy.value_kind === 'value' ? 'bg-sky-950 border-sky-700 text-sky-200' : 'bg-purple-950 border-purple-700 text-purple-200'}`}>
+                      {activeCopy.value_kind === 'value' ? 'VALUE' : 'COMP'}
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-2 gap-2 font-mono">
+                    <div className="p-2 rounded-lg bg-slate-900 border border-slate-800">
+                      <div className="text-[10px] text-slate-400">Active Value</div>
+                      <div className="text-sm font-extrabold text-white">{fmtMoney(activeCopy.active_value)}</div>
+                    </div>
+                    <div className="p-2 rounded-lg bg-slate-900 border border-slate-800">
+                      <div className="text-[10px] text-slate-400">Grade / Slab</div>
+                      <div className="text-sm font-bold text-amber-300">{activeCopy.is_graded ? `${activeCopy.grading_company} ${activeCopy.graded_grade}` : (activeCopy.est_grade || 'Raw')}</div>
+                    </div>
+                    <div className="p-2 rounded-lg bg-slate-900 border border-slate-800">
+                      <div className="text-[10px] text-slate-400">Raw Value</div>
+                      <div className="font-bold text-emerald-300">{fmtMoney(activeCopy.raw_value)}</div>
+                    </div>
+                    <div className="p-2 rounded-lg bg-slate-900 border border-slate-800">
+                      <div className="text-[10px] text-slate-400">PSA / BGS</div>
+                      <div className="font-bold text-sky-200">{fmtMoney(activeCopy.psa_value)} / {fmtMoney(activeCopy.bgs_value)}</div>
+                    </div>
+                  </div>
+                  <div className="space-y-1 text-[11px] pt-1 border-t border-slate-800">
+                    <div className="flex justify-between"><span className="text-slate-400">Source:</span><span className="font-semibold text-slate-200">{activeCopy.value_source || 'Uncomped'}</span></div>
+                    <div className="flex justify-between"><span className="text-slate-400">Status / Hold:</span><span>{activeCopy.status || 'In Stock'} • {activeCopy.hold_tag || '—'}</span></div>
+                    {!activeCopy.is_graded && (
+                      <div className="flex justify-between"><span className="text-slate-400">Centering:</span><span className="font-mono">L/R {activeCopy.centering_lr || '—'} • T/B {activeCopy.centering_tb || '—'}</span></div>
+                    )}
+                    {activeCopy.is_graded && activeCopy.cert_number && (
+                      <div className="flex justify-between"><span className="text-slate-400">Cert Number:</span><span className="font-mono text-amber-300">{activeCopy.cert_number}</span></div>
+                    )}
+                    {activeCopy.manual_override && (
+                      <div className="p-2 rounded-lg bg-emerald-950/40 border border-emerald-700/50 text-emerald-200">
+                        Manual Override: <b>{fmtMoney(activeCopy.manual_override.amount)}</b> ({activeCopy.manual_override.grade_context || 'raw'}) {activeCopy.manual_override.note ? `— ${activeCopy.manual_override.note}` : ''}
+                      </div>
+                    )}
+                    {activeCopy.custom_comp && (
+                      <div className="p-2 rounded-lg bg-purple-950/40 border border-purple-700/50 text-purple-200">
+                        Linked Comp: <b>{activeCopy.custom_comp.card_label}</b> ({fmtMoney(activeCopy.custom_comp.comp_value)} × {activeCopy.custom_comp.multiplier ?? 1} = <b>{fmtMoney(activeCopy.custom_comp.effective_value)}</b>)
+                      </div>
+                    )}
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            {/* HISTORICAL VALUES: SIDE-BY-SIDE TABLE AND GRAPH */}
+            <div className={`${skin.cardBg} border ${skin.border} rounded-2xl p-4 space-y-3`}>
+              <div className="flex items-center justify-between">
+                <h3 className="text-sm font-bold text-white">📈 Historical Values ({(activeCopy.history || []).length} Snapshots)</h3>
+                <span className="text-[11px] text-slate-400">Side-by-side chronological table &amp; trend chart</span>
+              </div>
+              <div className="grid grid-cols-1 xl:grid-cols-2 gap-4 items-start">
+                <div className="overflow-x-auto max-h-64 overflow-y-auto rounded-xl border border-slate-800">
+                  <table className="w-full text-left text-[11px]">
+                    <thead className="bg-slate-950 text-slate-400 sticky top-0">
+                      <tr>
+                        <th className="p-2">Date</th>
+                        <th className="p-2">Active</th>
+                        <th className="p-2">Raw</th>
+                        <th className="p-2">PSA</th>
+                        <th className="p-2">BGS</th>
+                        <th className="p-2">Type</th>
+                        <th className="p-2">Source</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-800/80">
+                      {(activeCopy.history || []).slice().reverse().map((h, i) => (
+                        <tr key={`${h.timestamp || i}-${i}`} className="hover:bg-slate-900/60">
+                          <td className="p-2 font-mono text-slate-300">{String(h.timestamp || '').slice(0, 10) || '—'}</td>
+                          <td className="p-2 font-mono font-bold text-sky-300">{fmtMoney(h.active_value)}</td>
+                          <td className="p-2 font-mono text-emerald-300">{fmtMoney(h.raw_value)}</td>
+                          <td className="p-2 font-mono text-amber-300">{fmtMoney(h.psa_value)}</td>
+                          <td className="p-2 font-mono text-indigo-300">{fmtMoney(h.bgs_value)}</td>
+                          <td className="p-2 uppercase text-[10px] font-bold text-slate-300">{h.value_kind || '—'}</td>
+                          <td className="p-2 text-slate-400 truncate max-w-[160px]" title={h.note || h.source || ''}>{h.source || '—'}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+                <ValuesCompsHistoryChart history={activeCopy.history || []} />
+              </div>
+            </div>
+
+            {/* COMP & VALUE SOURCES + MATCH DIAGNOSTICS */}
+            <div className={`${skin.cardBg} border ${skin.border} rounded-2xl p-4 space-y-3`}>
+              <h3 className="text-sm font-bold text-white">🔗 Configured Comp &amp; Value Sources</h3>
+              <div className="flex flex-wrap gap-2">
+                {compSources.filter((s) => s.enabled !== false).map((src) => (
+                  <a
+                    key={src.id}
+                    href={src.search_url || src.base_url}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="px-3 py-1.5 rounded-xl bg-slate-950 hover:bg-slate-900 border border-slate-700 text-xs font-semibold text-sky-300 inline-flex items-center gap-1.5"
+                  >
+                    <span>↗ {src.name}</span>
+                    <span className="text-[10px] uppercase px-1.5 py-0.5 rounded bg-slate-800 text-slate-300">{src.source_type || 'comp'}</span>
+                  </a>
+                ))}
+              </div>
+              {lastRefreshDiag && (
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-3 pt-2 border-t border-slate-800 text-xs">
+                  <div className="rounded-xl bg-emerald-950/30 border border-emerald-800/50 p-3 space-y-1">
+                    <div className="font-bold text-emerald-300">✅ Matched Comps ({(lastRefreshDiag.matched_comps || []).length})</div>
+                    {(lastRefreshDiag.matched_comps || []).slice(0, 6).map((m, i) => (
+                      <div key={i} className="text-[11px] text-slate-300 flex justify-between gap-2">
+                        <span className="truncate">{m.title || m.source || 'Matched listing'}</span>
+                        <span className="font-mono text-emerald-300 shrink-0">{fmtMoney(m.price)}</span>
+                      </div>
+                    ))}
+                    {!(lastRefreshDiag.matched_comps || []).length && <div className="text-[11px] text-slate-500">No new matched listings returned.</div>}
+                  </div>
+                  <div className="rounded-xl bg-rose-950/30 border border-rose-800/50 p-3 space-y-1">
+                    <div className="font-bold text-rose-300">🛡️ Rejected Mismatches ({(lastRefreshDiag.rejected_comps || []).length})</div>
+                    {(lastRefreshDiag.rejected_comps || []).slice(0, 6).map((rj, i) => (
+                      <div key={i} className="text-[11px] text-slate-300 flex justify-between gap-2">
+                        <span className="truncate">{rj.title || 'Listing'}</span>
+                        <span className="font-mono text-rose-300 shrink-0">{(rj.rejection_reasons || []).join(', ')}</span>
+                      </div>
+                    ))}
+                    {!(lastRefreshDiag.rejected_comps || []).length && <div className="text-[11px] text-slate-500">No rejected mismatches in last refresh.</div>}
+                  </div>
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+
+        {/* MANUAL VALUE MODAL */}
+        {manualModalOpen && activeCopy && (
+          <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4">
+            <div className={`${skin.cardBg} border ${skin.border} rounded-2xl p-5 w-full max-w-md space-y-3 shadow-2xl`}>
+              <div className="flex items-center justify-between">
+                <h3 className="text-sm font-bold text-white">✏️ Manual Value — {activeCopy.sku}</h3>
+                <button type="button" onClick={() => setManualModalOpen(false)} className="text-slate-400 hover:text-white text-sm">✕</button>
+              </div>
+              <div className="space-y-2 text-xs">
+                <div>
+                  <label className="block text-slate-400 mb-1">Value (USD)</label>
+                  <input type="number" step="0.01" min="0" value={manualAmount} onChange={(e) => setManualAmount(e.target.value)} className="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-1.5 font-mono" />
+                </div>
+                <div>
+                  <label className="block text-slate-400 mb-1">Grade Context</label>
+                  <select value={manualGradeCtx} onChange={(e) => setManualGradeCtx(e.target.value)} className="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-1.5">
+                    <option value="raw">Raw</option>
+                    <option value="PSA 10">PSA 10</option>
+                    <option value="PSA 9">PSA 9</option>
+                    <option value="BGS 9.5">BGS 9.5</option>
+                    <option value="graded">Graded (Other)</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-slate-400 mb-1">Note</label>
+                  <input value={manualNote} onChange={(e) => setManualNote(e.target.value)} placeholder="e.g. Recent card show offer / auction comp" className="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-1.5" />
+                </div>
+              </div>
+              <div className="flex items-center justify-between gap-2 pt-2">
+                {activeCopy.manual_override ? (
+                  <button type="button" disabled={savingManual} onClick={() => submitManualValue('clear')} className="px-3 py-1.5 rounded-xl bg-rose-950 hover:bg-rose-900 border border-rose-700 text-rose-200 text-xs font-bold">
+                    🗑️ Clear Manual Value
+                  </button>
+                ) : <span />}
+                <div className="flex items-center gap-2">
+                  <button type="button" onClick={() => setManualModalOpen(false)} className="px-3 py-1.5 rounded-xl bg-slate-900 border border-slate-700 text-xs">Cancel</button>
+                  <button type="button" disabled={savingManual || manualAmount === ''} onClick={() => submitManualValue('set')} className={`px-3.5 py-1.5 rounded-xl text-xs font-bold ${skin.accentBtn} disabled:opacity-50`}>
+                    {savingManual ? 'Saving...' : '💾 Save Manual Value'}
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* SPECIFY COMP CARD MODAL */}
+        {compModalOpen && activeCopy && (
+          <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4">
+            <div className={`${skin.cardBg} border ${skin.border} rounded-2xl p-5 w-full max-w-lg space-y-3 shadow-2xl`}>
+              <div className="flex items-center justify-between">
+                <h3 className="text-sm font-bold text-white">🔗 Specify Comp Card — {activeCopy.sku}</h3>
+                <button type="button" onClick={() => setCompModalOpen(false)} className="text-slate-400 hover:text-white text-sm">✕</button>
+              </div>
+              <div className="grid grid-cols-2 gap-2 text-xs">
+                <div className="col-span-2">
+                  <label className="block text-slate-400 mb-1">Quick Pick from Inventory (Optional)</label>
+                  <select
+                    value={compForm.comp_sku}
+                    onChange={(e) => {
+                      const pickedSku = e.target.value;
+                      const picked = (inventory || []).find((c) => c.SKU === pickedSku);
+                      if (picked) {
+                        setCompForm((prev) => ({
+                          ...prev,
+                          comp_sku: picked.SKU,
+                          set_name: picked.Set || '',
+                          subset: picked.Subset || 'Base',
+                          card_number: picked['Card Number'] || '',
+                          player: picked.Player || '',
+                          comp_value: String(picked.Raw_Price || picked.Est_Graded_PSA || prev.comp_value || ''),
+                        }));
+                      } else {
+                        setCompForm((prev) => ({ ...prev, comp_sku: '' }));
+                      }
+                    }}
+                    className="w-full bg-slate-950 border border-slate-700 rounded-xl px-2.5 py-1.5"
+                  >
+                    <option value="">— Enter custom comp card manually —</option>
+                    {(inventory || []).slice(0, 200).map((c) => (
+                      <option key={c.SKU} value={c.SKU}>{c.SKU} • {c.Set} #{c['Card Number']} {c.Player} [{c.Subset}]</option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-slate-400 mb-0.5">Set</label>
+                  <input value={compForm.set_name} onChange={(e) => setCompForm((p) => ({ ...p, set_name: e.target.value }))} className="w-full bg-slate-950 border border-slate-700 rounded-xl px-2.5 py-1.5" />
+                </div>
+                <div>
+                  <label className="block text-slate-400 mb-0.5">Subset / Parallel</label>
+                  <input value={compForm.subset} onChange={(e) => setCompForm((p) => ({ ...p, subset: e.target.value }))} className="w-full bg-slate-950 border border-slate-700 rounded-xl px-2.5 py-1.5" />
+                </div>
+                <div>
+                  <label className="block text-slate-400 mb-0.5">Card #</label>
+                  <input value={compForm.card_number} onChange={(e) => setCompForm((p) => ({ ...p, card_number: e.target.value }))} className="w-full bg-slate-950 border border-slate-700 rounded-xl px-2.5 py-1.5" />
+                </div>
+                <div>
+                  <label className="block text-slate-400 mb-0.5">Player</label>
+                  <input value={compForm.player} onChange={(e) => setCompForm((p) => ({ ...p, player: e.target.value }))} className="w-full bg-slate-950 border border-slate-700 rounded-xl px-2.5 py-1.5" />
+                </div>
+                <div>
+                  <label className="block text-slate-400 mb-0.5">Comp Value (USD)</label>
+                  <input type="number" step="0.01" min="0" value={compForm.comp_value} onChange={(e) => setCompForm((p) => ({ ...p, comp_value: e.target.value }))} className="w-full bg-slate-950 border border-slate-700 rounded-xl px-2.5 py-1.5 font-mono" />
+                </div>
+                <div>
+                  <label className="block text-slate-400 mb-0.5">Multiplier (e.g. 1.0 or 0.85)</label>
+                  <input type="number" step="0.05" min="0" value={compForm.multiplier} onChange={(e) => setCompForm((p) => ({ ...p, multiplier: e.target.value }))} className="w-full bg-slate-950 border border-slate-700 rounded-xl px-2.5 py-1.5 font-mono" />
+                </div>
+                <div className="col-span-2">
+                  <label className="block text-slate-400 mb-0.5">Note</label>
+                  <input value={compForm.note} onChange={(e) => setCompForm((p) => ({ ...p, note: e.target.value }))} placeholder="Why this comp card is comparable" className="w-full bg-slate-950 border border-slate-700 rounded-xl px-2.5 py-1.5" />
+                </div>
+              </div>
+              <div className="flex items-center justify-between gap-2 pt-2">
+                {activeCopy.custom_comp ? (
+                  <button type="button" disabled={savingComp} onClick={() => submitCustomComp('clear')} className="px-3 py-1.5 rounded-xl bg-rose-950 hover:bg-rose-900 border border-rose-700 text-rose-200 text-xs font-bold">
+                    🗑️ Clear Comp Card
+                  </button>
+                ) : <span />}
+                <div className="flex items-center gap-2">
+                  <button type="button" onClick={() => setCompModalOpen(false)} className="px-3 py-1.5 rounded-xl bg-slate-900 border border-slate-700 text-xs">Cancel</button>
+                  <button type="button" disabled={savingComp || compForm.comp_value === ''} onClick={() => submitCustomComp('set')} className={`px-3.5 py-1.5 rounded-xl text-xs font-bold ${skin.accentBtn} disabled:opacity-50`}>
+                    {savingComp ? 'Saving...' : '🔗 Save Comp Card'}
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
+      </div>
+    );
+  }
+
+  // =========================================================================
+  // CARD-LEVEL LIST VIEW
+  // =========================================================================
+  const columns = [
+    { key: 'set_name', label: 'Set' },
+    { key: 'subset', label: 'Subset' },
+    { key: 'card_number', label: 'Card #' },
+    { key: 'player', label: 'Player' },
+    { key: 'copy_count', label: '# Copies' },
+    { key: 'est_grade', label: 'Est. Grade' },
+    { key: 'raw_value', label: 'Raw Value' },
+    { key: 'psa_value', label: 'PSA Value' },
+    { key: 'bgs_value', label: 'BGS Value' },
+    { key: 'value_kind', label: 'Type' },
+    { key: 'value_source', label: 'Source' },
+  ];
+
+  return (
+    <div className="space-y-4">
+      <div className={`${skin.cardBg} border ${skin.border} rounded-2xl p-4 space-y-3`}>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h2 className="text-base font-extrabold text-white flex items-center gap-2">
+              <span>💰 Values &amp; Comps</span>
+              <span className="text-xs font-mono px-2 py-0.5 rounded-full bg-slate-900 border border-slate-700 text-slate-300">
+                {rows.length} Unique Card{rows.length === 1 ? '' : 's'}
+              </span>
+            </h2>
+            <p className="text-xs text-slate-400">
+              Showing highest-value copy per card. Click any row for Grid &amp; Deep-Dive copy valuation details.
+            </p>
+          </div>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={runCompAudit}
+              className="px-3 py-1.5 rounded-xl bg-amber-950/80 hover:bg-amber-900 border border-amber-700 text-amber-200 text-xs font-bold"
+            >
+              🛡️ Validate Comps
+            </button>
+            <button
+              type="button"
+              onClick={fetchList}
+              className="px-3 py-1.5 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-700 text-slate-200 text-xs font-semibold"
+            >
+              ↻ Refresh List
+            </button>
+          </div>
+        </div>
+
+        {/* FILTER BAR */}
+        <div className="grid grid-cols-2 md:grid-cols-6 gap-2 text-xs">
+          <input
+            value={searchQ}
+            onChange={(e) => setSearchQ(e.target.value)}
+            placeholder="Search player, set, #..."
+            className="col-span-2 md:col-span-1 bg-slate-950 border border-slate-700 rounded-xl px-2.5 py-1.5"
+          />
+          <select value={setFilter} onChange={(e) => setSetFilter(e.target.value)} className="bg-slate-950 border border-slate-700 rounded-xl px-2.5 py-1.5">
+            <option value="">All Sets</option>
+            {(filterOpts.sets || []).map((s) => <option key={s} value={s}>{s}</option>)}
+          </select>
+          <select value={subsetFilter} onChange={(e) => setSubsetFilter(e.target.value)} className="bg-slate-950 border border-slate-700 rounded-xl px-2.5 py-1.5">
+            <option value="">All Subsets</option>
+            {(filterOpts.subsets || []).map((s) => <option key={s} value={s}>{s}</option>)}
+          </select>
+          <select value={kindFilter} onChange={(e) => setKindFilter(e.target.value)} className="bg-slate-950 border border-slate-700 rounded-xl px-2.5 py-1.5">
+            <option value="">Value &amp; Comp</option>
+            <option value="value">Value Only</option>
+            <option value="comp">Comp Only</option>
+          </select>
+          <select value={sourceFilter} onChange={(e) => setSourceFilter(e.target.value)} className="bg-slate-950 border border-slate-700 rounded-xl px-2.5 py-1.5">
+            <option value="">All Sources</option>
+            {(filterOpts.sources || []).map((s) => <option key={s} value={s}>{s}</option>)}
+          </select>
+          <select value={gradedFilter} onChange={(e) => setGradedFilter(e.target.value)} className="bg-slate-950 border border-slate-700 rounded-xl px-2.5 py-1.5">
+            <option value="">Raw + Graded</option>
+            <option value="raw">Has Raw Copy</option>
+            <option value="graded">Has Graded Slab</option>
+          </select>
+        </div>
+
+        {/* SORTABLE CARD-LEVEL TABLE */}
+        <div className="overflow-x-auto rounded-xl border border-slate-800">
+          <table className="w-full text-left text-xs">
+            <thead className="bg-slate-950/90 text-slate-400">
+              <tr>
+                {columns.map((col) => (
+                  <th
+                    key={col.key}
+                    onClick={() => toggleSort(col.key)}
+                    className="p-2.5 font-bold cursor-pointer hover:text-white select-none whitespace-nowrap"
+                  >
+                    {col.label} {sortBy === col.key ? (sortDir === 'asc' ? '▲' : '▼') : ''}
+                  </th>
+                ))}
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-800/80">
+              {loadingList && (
+                <tr><td colSpan={columns.length} className="p-6 text-center text-slate-400">Loading Values &amp; Comps...</td></tr>
+              )}
+              {!loadingList && rows.length === 0 && (
+                <tr><td colSpan={columns.length} className="p-6 text-center text-slate-500">No cards match the current filters.</td></tr>
+              )}
+              {!loadingList && rows.map((r) => (
+                <tr
+                  key={r.card_key}
+                  onClick={() => fetchDetail(r.card_key)}
+                  className="hover:bg-slate-900/75 cursor-pointer transition"
+                >
+                  <td className="p-2.5 text-slate-200 font-medium">{r.set_name}</td>
+                  <td className="p-2.5 text-slate-300">{r.subset}{r.parallel ? ` • ${r.parallel}` : ''}</td>
+                  <td className="p-2.5 font-mono text-sky-300">#{r.card_number}</td>
+                  <td className="p-2.5 font-bold text-white">{r.player}</td>
+                  <td className="p-2.5 font-mono text-center">
+                    <span className="px-2 py-0.5 rounded-full bg-slate-900 border border-slate-700 text-cyan-300 font-bold">{r.copy_count}</span>
+                  </td>
+                  <td className="p-2.5 font-mono text-amber-300 font-semibold">{r.est_grade || 'Raw'}</td>
+                  <td className="p-2.5 font-mono text-emerald-300">{fmtMoney(r.raw_value)}</td>
+                  <td className="p-2.5 font-mono text-amber-300">{fmtMoney(r.psa_value)}</td>
+                  <td className="p-2.5 font-mono text-indigo-300">{fmtMoney(r.bgs_value)}</td>
+                  <td className="p-2.5">
+                    <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold uppercase border ${r.value_kind === 'value' ? 'bg-sky-950 border-sky-700 text-sky-200' : 'bg-purple-950 border-purple-700 text-purple-200'}`}>
+                      {r.value_kind === 'value' ? 'Value' : 'Comp'}
+                    </span>
+                  </td>
+                  <td className="p-2.5 text-slate-400 truncate max-w-[180px]" title={r.value_source || ''}>{r.value_source || 'Uncomped'}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      {/* COMP VALIDATION AUDIT MODAL */}
+      {auditModalOpen && (
+        <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className={`${skin.cardBg} border ${skin.border} rounded-2xl p-5 w-full max-w-2xl max-h-[82vh] flex flex-col gap-3 shadow-2xl`}>
+            <div className="flex items-center justify-between">
+              <h3 className="text-sm font-bold text-amber-300">🛡️ Comp &amp; Value Accuracy Audit</h3>
+              <button type="button" onClick={() => setAuditModalOpen(false)} className="text-slate-400 hover:text-white text-sm">✕</button>
+            </div>
+            {auditLoading ? (
+              <div className="py-10 text-center text-xs text-slate-400">Scanning inventory valuations...</div>
+            ) : auditData ? (
+              <div className="space-y-3 overflow-y-auto pr-1">
+                <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 text-center text-xs font-mono">
+                  <div className="p-2.5 rounded-xl bg-slate-950 border border-slate-800">
+                    <div className="text-[10px] text-slate-400">Health Score</div>
+                    <div className="text-base font-extrabold text-emerald-300">{Number(auditData.health_score || 0).toFixed(0)}%</div>
+                  </div>
+                  <div className="p-2.5 rounded-xl bg-slate-950 border border-slate-800">
+                    <div className="text-[10px] text-slate-400">Total Cards</div>
+                    <div className="text-base font-bold text-white">{auditData.total_cards || 0}</div>
+                  </div>
+                  <div className="p-2.5 rounded-xl bg-slate-950 border border-slate-800">
+                    <div className="text-[10px] text-slate-400">Missing Val</div>
+                    <div className="text-base font-bold text-amber-300">{auditData.missing_value_count || 0}</div>
+                  </div>
+                  <div className="p-2.5 rounded-xl bg-slate-950 border border-slate-800">
+                    <div className="text-[10px] text-slate-400">Inversions</div>
+                    <div className="text-base font-bold text-rose-400">{auditData.inversion_count || 0}</div>
+                  </div>
+                  <div className="p-2.5 rounded-xl bg-slate-950 border border-slate-800">
+                    <div className="text-[10px] text-slate-400">Stale / Unval</div>
+                    <div className="text-base font-bold text-sky-300">{(auditData.stale_count || 0) + (auditData.unvalidated_source_count || 0)}</div>
+                  </div>
+                </div>
+                <div className="divide-y divide-slate-800 rounded-xl border border-slate-800 bg-slate-950/70 text-xs">
+                  {(auditData.warnings || []).length === 0 ? (
+                    <div className="p-4 text-center text-emerald-300">✅ No comp accuracy issues detected across inventory!</div>
+                  ) : (
+                    (auditData.warnings || []).slice(0, 80).map((w, i) => (
+                      <div key={`${w.sku}-${w.issue_type}-${i}`} className="p-2.5 flex items-center justify-between gap-2">
+                        <div className="min-w-0">
+                          <div className="font-bold text-white truncate">
+                            <span className="font-mono text-sky-300 mr-1.5">{w.sku}</span>
+                            {w.set_name} #{w.card_number} {w.player}
+                          </div>
+                          <div className="text-[11px] text-slate-400">{w.message}</div>
+                        </div>
+                        <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold uppercase shrink-0 ${w.severity === 'high' || w.severity === 'error' ? 'bg-rose-950 text-rose-300 border border-rose-700' : 'bg-amber-950 text-amber-300 border border-amber-700'}`}>
+                          {w.issue_type}
+                        </span>
+                      </div>
+                    ))
+                  )}
+                </div>
+              </div>
+            ) : (
+              <div className="py-8 text-center text-xs text-slate-500">No audit data available.</div>
+            )}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function CompSourcesSettingsPanel({ skin, pushNotification }) {
+  const [sources, setSources] = useState([]);
+  const [loading, setLoading] = useState(false);
+  const [showAddForm, setShowAddForm] = useState(false);
+  const [newSite, setNewSite] = useState({
+    name: '',
+    base_url: '',
+    search_url_template: '',
+    source_type: 'comp',
+    supports_raw: true,
+    supports_graded: true,
+    notes: '',
+  });
+
+  const loadSources = () => {
+    setLoading(true);
+    fetch(`${NODE_API_BASE}/settings/comp-sources`)
+      .then((r) => r.json())
+      .then((res) => {
+        if (res && res.success && Array.isArray(res.sources)) setSources(res.sources);
+      })
+      .catch(() => {})
+      .finally(() => setLoading(false));
+  };
+
+  useEffect(() => {
+    loadSources();
+  }, []);
+
+  const postAction = (body, successTitle) => {
+    fetch(`${NODE_API_BASE}/settings/comp-sources`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    })
+      .then((r) => r.json())
+      .then((res) => {
+        if (res && res.success && Array.isArray(res.sources)) {
+          setSources(res.sources);
+          if (successTitle) pushNotification(successTitle, 'Updated Comp & Value Sources configuration.', 'Settings', 'success', { toastOnly: true });
+        } else if (res?.error) {
+          pushNotification('Comp Sources Error', res.error, 'Settings', 'warning');
+        }
+      })
+      .catch(() => {});
+  };
+
+  const movePriority = (idx, dir) => {
+    const nextIdx = idx + dir;
+    if (nextIdx < 0 || nextIdx >= sources.length) return;
+    const ids = sources.map((s) => s.id);
+    const tmp = ids[idx];
+    ids[idx] = ids[nextIdx];
+    ids[nextIdx] = tmp;
+    postAction({ action: 'reorder', ordered_ids: ids });
+  };
+
+  return (
+    <div className={`lg:col-span-12 ${skin.cardBg} border border-sky-500/35 rounded-2xl p-4 space-y-3`}>
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div>
+          <div className="text-sm font-bold text-sky-300 flex items-center gap-2">
+            <span>💰</span>
+            <span>Comp &amp; Value Sources</span>
+          </div>
+          <p className="text-xs text-slate-400 mt-0.5">
+            Configure priority order, Raw/Graded support, and search URL templates for card pricing and comparable sales lookups.
+          </p>
+        </div>
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setShowAddForm((v) => !v)}
+            className={`px-3 py-1.5 rounded-xl text-xs font-bold ${skin.accentBtn}`}
+          >
+            {showAddForm ? '✕ Close' : '+ Add Site'}
+          </button>
+          <button
+            type="button"
+            onClick={() => postAction({ action: 'reset' }, 'Comp Sources Reset')}
+            className="px-3 py-1.5 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-700 text-xs font-semibold text-slate-300"
+          >
+            ↺ Reset Defaults
+          </button>
+        </div>
+      </div>
+
+      {showAddForm && (
+        <div className="rounded-xl bg-slate-950/90 border border-sky-700/50 p-3 grid grid-cols-1 md:grid-cols-6 gap-2 text-xs">
+          <input
+            value={newSite.name}
+            onChange={(e) => setNewSite((p) => ({ ...p, name: e.target.value }))}
+            placeholder="Site Name (e.g. Alt.xyz)"
+            className="md:col-span-2 bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5"
+          />
+          <input
+            value={newSite.base_url}
+            onChange={(e) => setNewSite((p) => ({ ...p, base_url: e.target.value }))}
+            placeholder="Base URL (https://...)"
+            className="md:col-span-2 bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 font-mono"
+          />
+          <select
+            value={newSite.source_type}
+            onChange={(e) => setNewSite((p) => ({ ...p, source_type: e.target.value }))}
+            className="bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5"
+          >
+            <option value="comp">Comp</option>
+            <option value="value">Value</option>
+          </select>
+          <div className="flex items-center gap-2 text-[11px]">
+            <label className="inline-flex items-center gap-1"><input type="checkbox" checked={newSite.supports_raw} onChange={(e) => setNewSite((p) => ({ ...p, supports_raw: e.target.checked }))} /> Raw</label>
+            <label className="inline-flex items-center gap-1"><input type="checkbox" checked={newSite.supports_graded} onChange={(e) => setNewSite((p) => ({ ...p, supports_graded: e.target.checked }))} /> Graded</label>
+          </div>
+          <input
+            value={newSite.search_url_template}
+            onChange={(e) => setNewSite((p) => ({ ...p, search_url_template: e.target.value }))}
+            placeholder="Search URL Template (e.g. https://site.com/search?q={query})"
+            className="md:col-span-5 bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 font-mono"
+          />
+          <button
+            type="button"
+            disabled={!newSite.name.trim()}
+            onClick={() => {
+              postAction({ action: 'add', source: newSite }, 'Comp Source Added');
+              setNewSite({ name: '', base_url: '', search_url_template: '', source_type: 'comp', supports_raw: true, supports_graded: true, notes: '' });
+              setShowAddForm(false);
+            }}
+            className="px-3 py-1.5 rounded-lg bg-emerald-700 hover:bg-emerald-600 text-white font-bold disabled:opacity-40"
+          >
+            Save Site
+          </button>
+        </div>
+      )}
+
+      <div className="divide-y divide-slate-800 rounded-xl border border-slate-800 bg-slate-950/70 text-xs">
+        {loading && <div className="p-4 text-center text-slate-400">Loading comp sources...</div>}
+        {!loading && sources.map((src, idx) => (
+          <div key={src.id} className="p-2.5 flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2.5 min-w-0 flex-1">
+              <input
+                type="checkbox"
+                checked={src.enabled !== false}
+                onChange={() => postAction({ action: 'toggle', id: src.id })}
+                className="accent-sky-400"
+              />
+              <div className="min-w-0 flex-1">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span className="font-mono text-[10px] text-slate-500">#{idx + 1}</span>
+                  <span className={`font-bold ${src.enabled !== false ? 'text-white' : 'text-slate-500 line-through'}`}>{src.name}</span>
+                  <span className={`px-1.5 py-0.5 rounded text-[9.5px] font-bold uppercase ${src.source_type === 'value' ? 'bg-sky-950 text-sky-300 border border-sky-800' : 'bg-purple-950 text-purple-300 border border-purple-800'}`}>
+                    {src.source_type || 'comp'}
+                  </span>
+                  {src.supports_raw && <span className="px-1.5 py-0.5 rounded bg-emerald-950/70 text-emerald-300 text-[9.5px]">Raw</span>}
+                  {src.supports_graded && <span className="px-1.5 py-0.5 rounded bg-amber-950/70 text-amber-300 text-[9.5px]">Graded</span>}
+                  {src.is_custom && <span className="px-1.5 py-0.5 rounded bg-slate-800 text-slate-300 text-[9.5px]">Custom</span>}
+                </div>
+                <div className="text-[10.5px] font-mono text-slate-400 truncate mt-0.5">{src.search_url_template || src.base_url}</div>
+              </div>
+            </div>
+            <div className="flex items-center gap-1 shrink-0">
+              <button type="button" disabled={idx === 0} onClick={() => movePriority(idx, -1)} className="px-2 py-1 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-700 disabled:opacity-30">↑</button>
+              <button type="button" disabled={idx === sources.length - 1} onClick={() => movePriority(idx, 1)} className="px-2 py-1 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-700 disabled:opacity-30">↓</button>
+              {src.is_custom && (
+                <button type="button" onClick={() => postAction({ action: 'delete', id: src.id }, 'Comp Source Deleted')} className="px-2 py-1 rounded-lg bg-rose-950 hover:bg-rose-900 border border-rose-700 text-rose-200">
+                  🗑️
+                </button>
+              )}
+            </div>
+          </div>
+        ))}
       </div>
     </div>
   );
@@ -16766,6 +18119,22 @@ export default function App() {
               );
             })()}
 
+            {/* 15b. VALUES & COMPS (LIST + GRID & DEEP-DIVE DETAILS) */}
+            {activePage === 'values_comps' && (
+              <ValuesCompsWorkspace
+                skin={skin}
+                inventory={inventory}
+                openInventoryEditorForSkus={openInventoryEditorForSkus}
+                pushNotification={pushNotification}
+                onInventoryUpdated={() => {
+                  fetch(`${NODE_API_BASE}/inventory`)
+                    .then((r) => r.json())
+                    .then((rows) => { if (Array.isArray(rows)) setInventory(rows); })
+                    .catch(() => {});
+                }}
+              />
+            )}
+
             {/* 16. SET COMPLETION */}
             {activePage === 'set_completion' && (
               <div className="flex-1 flex flex-col gap-3 min-h-0">
@@ -18113,6 +19482,9 @@ export default function App() {
                         </button>
                       </div>
                     </div>
+
+                    {/* COMP & VALUE SOURCES MANAGER */}
+                    <CompSourcesSettingsPanel skin={skin} pushNotification={pushNotification} />
 
                     {/* DEV TOOLS & SYSTEM DIAGNOSTICS (NESTED UNDER SETTINGS, GATED BY DEVELOPER MODE) */}
                     {devMode && (() => {
