@@ -6,11 +6,11 @@ from pathlib import Path
 from typing import Any, Optional
 
 CHANGELOG_JSON_PATH = Path(__file__).resolve().parent.parent / "CHANGELOG.json"
-DEFAULT_FALLBACK_VERSION = "0.27.0-beta.2"
+DEFAULT_FALLBACK_VERSION = "0.27.0-beta.3"
 DEFAULT_FALLBACK_DATE = "2026-12-01"
 DEFAULT_FALLBACK_TITLE = (
-    "Values & Comps Workspace, Historical Valuation Charts, "
-    "Comp Sources Manager & Strict Comp Validation"
+    "Bookkeeping Inventory Assets & Balance Sheet, Grading Recommendation "
+    "Filters & Badge Relocation, and Atomic Draft Deletion"
 )
 
 _PRE_STAGE_RANKS = {

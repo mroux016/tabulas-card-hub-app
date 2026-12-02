@@ -1917,3 +1917,213 @@ def test_sprint3_comp_sources_settings_api(tmp_path, monkeypatch):
 
     st_rst, res_rst = _invoke_post(hub, "/api/settings/comp-sources", {"action": "reset"})
     assert st_rst == 200 and res_rst["success"] is True and len(res_rst["sources"]) == 6
+
+
+def test_sprint4_bookkeeping_inventory_assets_api(tmp_path, monkeypatch):
+    import pandas as pd
+    import Core.config as cfg
+    import Core.database as db
+    import Core.sales_engine as se
+    import Core.valuation_store as vs
+    import launch_tabulas_hub as hub
+
+    data_dir = tmp_path / "Data"
+    data_dir.mkdir(parents=True, exist_ok=True)
+    inv_csv = data_dir / "Inventory.csv"
+    sold_csv = data_dir / "Sold_Cards.csv"
+    exp_csv = data_dir / "Expenses.csv"
+
+    monkeypatch.setattr(cfg, "DATA_DIR", data_dir)
+    monkeypatch.setattr(cfg, "INVENTORY_FILE", inv_csv)
+    monkeypatch.setattr(cfg, "SOLD_CARDS_CSV", sold_csv)
+    monkeypatch.setattr(cfg, "EXPENSES_CSV_FILE", exp_csv)
+    monkeypatch.setattr(hub, "SOLD_CARDS_CSV", sold_csv)
+    monkeypatch.setattr(db, "INVENTORY_FILE", inv_csv)
+
+    inv_rows = [
+        # Active Raw card with market price ($12.00)
+        {
+            "SKU": "4000001", "Set": "2025 Topps Series 1", "Subset": "Base",
+            "Card Number": "1", "Player": "Aaron Judge", "Status": "In Stock",
+            "Is_Graded": "False", "Raw_Price": "12.00", "PSA_10_Price": "80.00",
+        },
+        # Active Raw card with manual override ($25.00 overrides $4.00)
+        {
+            "SKU": "4000002", "Set": "2025 Topps Series 1", "Subset": "Rainbow Foil",
+            "Card Number": "2", "Player": "Shohei Ohtani", "Status": "In Stock",
+            "Is_Graded": "False", "Raw_Price": "4.00", "PSA_10_Price": "150.00",
+        },
+        # Active Graded PSA 10 slab ($180.00)
+        {
+            "SKU": "4000003", "Set": "2025 Bowman Chrome", "Subset": "Prospects",
+            "Card Number": "BCP-1", "Player": "Paul Skenes", "Status": "In Stock",
+            "Is_Graded": "True", "Grading_Company": "PSA", "Graded_Grade": "10",
+            "Raw_Price": "20.00", "PSA_10_Price": "180.00",
+        },
+        # Active Raw card awaiting valuation
+        {
+            "SKU": "4000004", "Set": "2025 Bowman Chrome", "Subset": "Base",
+            "Card Number": "50", "Player": "Unpriced Rookie", "Status": "In Stock",
+            "Is_Graded": "False", "Raw_Price": "", "PSA_10_Price": "",
+        },
+        # Sold card — MUST be excluded from active inventory assets
+        {
+            "SKU": "4000005", "Set": "2025 Topps Series 1", "Subset": "Base",
+            "Card Number": "99", "Player": "Sold Player", "Status": "Sold",
+            "Is_Graded": "False", "Raw_Price": "50.00",
+        },
+    ]
+    pd.DataFrame(inv_rows).to_csv(inv_csv, index=False, encoding="utf-8-sig")
+
+    overrides_json = data_dir / "valuation_overrides.json"
+    history_json = data_dir / "valuation_history.json"
+    vs.set_manual_value(
+        "4000002",
+        25.0,
+        note="Verified local show offer",
+        overrides_path=overrides_json,
+        history_path=history_json,
+    )
+    orig_load_overrides = vs.load_valuation_overrides
+    monkeypatch.setattr(vs, "load_valuation_overrides", lambda: orig_load_overrides(path=overrides_json))
+
+    sold_rows = [
+        {
+            "Sale_ID": "SALE-1", "Sale_Date": "2026-12-01", "SKU": "4000005",
+            "Sale_Price": "60.00", "Shipping_Collected": "5.00",
+            "Marketplace_Fees": "8.00", "Shipping_Cost": "4.00", "Cost_Basis": "10.00",
+        }
+    ]
+    with open(sold_csv, "w", newline="", encoding="utf-8-sig") as fh:
+        w = csv.DictWriter(fh, fieldnames=list(sold_rows[0].keys()))
+        w.writeheader()
+        w.writerows(sold_rows)
+
+    monkeypatch.setattr(se, "load_expenses_and_pricing_config", lambda: {
+        "expenses_ledger": [
+            {"Category": "Hobby Box / COGS", "Cost": "100.00"},
+            {"Category": "Supplies", "Cost": "15.00"},
+        ],
+        "pricing_strategy": {},
+    })
+
+    st, res = _invoke_get(hub, "/api/bookkeeping/inventory-assets")
+    assert st == 200 and res["success"] is True
+    assert res["raw_card_count"] == 3
+    assert res["raw_valued_count"] == 2
+    assert res["raw_market_value"] == 37.0  # 12.0 + 25.0 manual override
+    assert res["graded_card_count"] == 1
+    assert res["graded_valued_count"] == 1
+    assert res["graded_market_value"] == 180.0
+    assert res["total_active_cards"] == 4
+    assert res["unvalued_card_count"] == 1
+    assert res["excluded_inactive_count"] == 1
+    assert res["total_inventory_market_value"] == 217.0
+    # Expense COGS (100) minus sold cost basis (10) = 90.0
+    assert res["inventory_cost_basis"] == 90.0
+    assert res["unrealized_gain_loss"] == 127.0
+    assert len(res["set_breakdown"]) == 2
+    assert res["set_breakdown"][0]["set_name"] == "2025 Bowman Chrome"
+    assert res["balance_sheet_summary"]["total_inventory_market_value"] == 217.0
+    assert res["balance_sheet_summary"]["valuation_basis_label"] == "Market-Value Basis"
+
+
+def test_sprint4_listing_drafts_delete_and_grading_recs_api(tmp_path, monkeypatch):
+    import pandas as pd
+    import Core.config as cfg
+    import Core.database as db
+    import Core.sales_engine as se
+    import launch_tabulas_hub as hub
+
+    data_dir = tmp_path / "Data"
+    data_dir.mkdir(parents=True, exist_ok=True)
+    drafts_csv = data_dir / "Listing_Drafts.csv"
+    inv_csv = data_dir / "Inventory.csv"
+
+    monkeypatch.setattr(cfg, "DATA_DIR", data_dir)
+    monkeypatch.setattr(cfg, "LISTING_DRAFTS_FILE", drafts_csv)
+    monkeypatch.setattr(se, "LISTING_DRAFTS_FILE", drafts_csv)
+    monkeypatch.setattr(cfg, "INVENTORY_FILE", inv_csv)
+    monkeypatch.setattr(db, "INVENTORY_FILE", inv_csv)
+
+    inv_rows = [
+        {
+            "SKU": "5000001", "Set": "2025 Topps Series 1", "Subset": "Gold",
+            "Card Number": "1", "Player": "Aaron Judge", "Status": "In Stock",
+            "Est_PSA": "10", "Est_BGS": "9.5", "Est_Grade": "PSA 10",
+            "Best_Grader": "PSA", "Raw_Price": "20.00", "Max_Net_Gain": "65.00",
+            "Recommended_Action": "GRADE (PSA)",
+        },
+        {
+            "SKU": "5000002", "Set": "2025 Bowman Chrome", "Subset": "Refractor",
+            "Card Number": "7", "Player": "Paul Skenes", "Status": "In Stock",
+            "Est_PSA": "9", "Est_BGS": "9.5", "Est_Grade": "BGS 9.5",
+            "Best_Grader": "BGS", "Raw_Price": "30.00", "Max_Net_Gain": "35.00",
+            "Recommended_Action": "GRADE (BGS)",
+        },
+        {
+            "SKU": "5000003", "Set": "2025 Topps Series 1", "Subset": "Base",
+            "Card Number": "12", "Player": "Common Player", "Status": "In Stock",
+            "Est_PSA": "8", "Est_BGS": "8", "Est_Grade": "PSA 8",
+            "Best_Grader": "RAW", "Raw_Price": "2.00", "Max_Net_Gain": "-15.00",
+            "Recommended_Action": "SELL RAW",
+        },
+    ]
+    pd.DataFrame(inv_rows).to_csv(inv_csv, index=False, encoding="utf-8-sig")
+    inv_before = inv_csv.read_text(encoding="utf-8-sig")
+
+    draft_rows = [
+        {"Draft_ID": "DRF-5000001", "SKU_or_Lot_ID": "5000001", "SEO_Title_80Char": "Judge Gold", "Recommended_Price": "24.99"},
+        {"Draft_ID": "DRF-5000002", "SKU_or_Lot_ID": "5000002", "SEO_Title_80Char": "Skenes Ref", "Recommended_Price": "39.99"},
+        {"Draft_ID": "DRF-5000003", "SKU_or_Lot_ID": "5000003", "SEO_Title_80Char": "Common Base", "Recommended_Price": "1.99"},
+    ]
+    se.save_listing_drafts_df(pd.DataFrame(draft_rows))
+
+    # 1. Missing payload -> 400
+    st_bad, res_bad = _invoke_post(hub, "/api/sales/drafts/delete", {})
+    assert st_bad == 400 and res_bad["success"] is False
+
+    # 2. Missing single draft -> 404
+    st_404, res_404 = _invoke_post(hub, "/api/sales/drafts/delete", {"draft_id": "DRF-NOPE"})
+    assert st_404 == 404 and res_404["success"] is False
+
+    # 3. Single delete -> 200
+    st_one, res_one = _invoke_post(hub, "/api/sales/drafts/delete", {"draft_id": "DRF-5000001"})
+    assert st_one == 200 and res_one["success"] is True
+    assert res_one["deleted_id"] == "DRF-5000001"
+    assert res_one["remaining_count"] == 2
+    assert len(res_one["drafts"]) == 2
+
+    # 4. Bulk delete (with one missing ID) -> 200
+    st_bulk, res_bulk = _invoke_post(
+        hub,
+        "/api/sales/drafts/delete",
+        {"draft_ids": ["DRF-5000002", "DRF-MISSING"]},
+    )
+    assert st_bulk == 200 and res_bulk["success"] is True
+    assert res_bulk["deleted_ids"] == ["DRF-5000002"]
+    assert res_bulk["missing_ids"] == ["DRF-MISSING"]
+    assert res_bulk["remaining_count"] == 1
+
+    # 5. Action endpoint delete_draft -> 200
+    st_act, res_act = _invoke_post(hub, "/api/sales/action", {"action": "delete_draft", "draft_id": "DRF-5000003"})
+    assert st_act == 200 and res_act["success"] is True and res_act["remaining_count"] == 0
+
+    # Inventory CSV MUST be completely untouched
+    assert inv_csv.read_text(encoding="utf-8-sig") == inv_before
+
+    # 6. GET /api/sales/grading-recommendations with filters & filter_options
+    st_g1, res_g1 = _invoke_get(hub, "/api/sales/grading-recommendations")
+    assert st_g1 == 200 and res_g1["success"] is True
+    assert res_g1["total_count"] == 2 and res_g1["filtered_count"] == 2
+    assert "PSA" in res_g1["filter_options"]["graders"]
+    assert "BGS" in res_g1["filter_options"]["graders"]
+    assert "Hold Raw" in res_g1["filter_options"]["graders"]
+
+    st_g2, res_g2 = _invoke_get(hub, "/api/sales/grading-recommendations?player=judge&est_grade=PSA+10&min_net_profit=50")
+    assert st_g2 == 200 and res_g2["filtered_count"] == 1
+    assert res_g2["items"][0]["SKU"] == "5000001"
+
+    st_g3, res_g3 = _invoke_get(hub, "/api/sales/grading-recommendations?grader=Hold+Raw")
+    assert st_g3 == 200 and res_g3["filtered_count"] == 1
+    assert res_g3["items"][0]["SKU"] == "5000003"

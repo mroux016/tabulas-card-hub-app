@@ -3,6 +3,28 @@
   "product": "Tabulas Card Hub",
   "releases": [
     {
+      "version": "0.27.0-beta.3",
+      "date": "2026-12-01",
+      "title": "Bookkeeping Inventory Assets & Balance Sheet, Grading Recommendation Filters & Badge Relocation, and Atomic Draft Deletion",
+      "summary": "Adds Current-State Card Inventory Assets and an integrated Balance Sheet / Net Business Position view to Bookkeeping -> Accounting (respecting Raw vs. Graded slabs and manual/custom comp overrides while excluding sold/archived cards), upgrades the Grading Recommendation Engine with rich multi-criteria filters, relocates the grading notification dot directly onto the Grading Recommendation Engine nav item, and adds atomic single and bulk Listing Draft deletion.",
+      "sections": {
+        "Features & Improvements": [
+          "Current-State Inventory Assets & Balance Sheet (Core/bookkeeping_assets.py & GET /api/bookkeeping/inventory-assets): Computes Raw Card Inventory and Graded Slab Inventory current market values using active valuation_store manual/comp overrides and slab-matched values, excludes sold/shipped/archived cards to eliminate double-counting, tracks cost basis, unrealized gain/loss, unvalued card counts, per-set breakdowns, and total net business position (Market-Value Basis vs. Cost Basis).",
+          "Grading Recommendation Multi-Criteria Filtering (Core/sales_engine.py & GET /api/sales/grading-recommendations): Added pure filter_grading_recommendations helper and API endpoint supporting Player search, Set, Subset / Parallel, Estimated Grade (All, PSA 10, PSA 9+, BGS 9.5+, BGS 9+, or exact grades), Recommended Grader (All, PSA, BGS, Hold Raw), Min Net Profit ($), and Min ROI (%), with dynamic filter_options.",
+          "Atomic Listing Draft Deletion (Core/sales_engine.py & POST /api/sales/drafts/delete): Added delete_listing_draft and delete_listing_drafts_bulk (also wired under POST /api/sales/action) to atomically remove one or many saved drafts from Listing_Drafts.csv without touching Master_Inventory.csv / Inventory.csv."
+        ],
+        "UI & Workflow": [
+          "Financial Statements Balance Sheet & Set Breakdown: Expanded Bookkeeping -> Accounting to show side-by-side P&L and Balance Sheet / Inventory Assets cards, top KPI strip, unvalued cards alert with a one-click jump to Values & Comps, and a collapsible Inventory Assets by Set table.",
+          "Grading Recommendation Engine Filter Bar & Badge Relocation: Added a 7-control filter bar with one-click Clear Filters and live 'Showing X of Y recommendations' badge, removed the grading recommendation count dot from the Sales Hub sidebar icon, and placed the notification dot and count badge directly on the Grading Recommendation Engine nav item.",
+          "Listing Drafts Single & Bulk Delete Controls: Added per-draft Delete button with inline confirmation plus checkboxes, Select All, and a Delete Selected (N) bulk action bar with immediate list refresh and toast notifications."
+        ],
+        "Bug Fixes": [
+          "Decoupled sidebar and dashboard grading recommendation badge counts from table filters so filtering the Grading Recommendation Engine table never skews the total actionable recommendation count.",
+          "Ensured sold, shipped, archived, and disposed inventory rows (as well as SKUs recorded in Sold_Cards.csv) are strictly excluded from active Inventory Assets so sold cards are never double-counted between Revenue and Assets."
+        ]
+      }
+    },
+    {
       "version": "0.27.0-beta.2",
       "date": "2026-12-01",
       "title": "Values & Comps Workspace, Historical Valuation Charts, Comp Sources Manager & Strict Comp Validation",

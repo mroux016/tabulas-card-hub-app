@@ -1,7 +1,7 @@
 // @ts-nocheck
 import React, { useState, useEffect, useMemo, useRef } from 'react';
 
-const APP_VERSION = '0.27.0-beta.2';
+const APP_VERSION = '0.27.0-beta.3';
 
 function isCardGradedRow(card) {
   if (!card || typeof card !== 'object') return false;
@@ -9562,11 +9562,36 @@ export default function App() {
 
   const [availabilityExpanded, setAvailabilityExpanded] = useState(false);
   const [gradeRecSetFilter, setGradeRecSetFilter] = useState('All Sets');
+  const [gradeRecPlayerFilter, setGradeRecPlayerFilter] = useState('');
+  const [gradeRecSubsetFilter, setGradeRecSubsetFilter] = useState('All Subsets');
+  const [gradeRecEstGradeFilter, setGradeRecEstGradeFilter] = useState('All');
+  const [gradeRecGraderFilter, setGradeRecGraderFilter] = useState('All');
+  const [gradeRecMinProfit, setGradeRecMinProfit] = useState('');
+  const [gradeRecMinRoi, setGradeRecMinRoi] = useState('');
   const [gradeRecSortBy, setGradeRecSortBy] = useState('Max_Net_Gain');
   const [gradeRecSortDir, setGradeRecSortDir] = useState('desc');
   const [inspectorIdx, setInspectorIdx] = useState(0);
   const [inspectorMode, setInspectorMode] = useState('deep_dive');
   const [recalculatingStrategy, setRecalculatingStrategy] = useState(false);
+
+  const [selectedDraftIds, setSelectedDraftIds] = useState([]);
+  const [confirmDeleteDraftId, setConfirmDeleteDraftId] = useState('');
+  const [confirmBulkDeleteDrafts, setConfirmBulkDeleteDrafts] = useState(false);
+  const [deletingDrafts, setDeletingDrafts] = useState(false);
+
+  const [inventoryAssetsStatement, setInventoryAssetsStatement] = useState(null);
+  const [loadingInventoryAssets, setLoadingInventoryAssets] = useState(false);
+  const [assetsSetBreakdownExpanded, setAssetsSetBreakdownExpanded] = useState(true);
+
+  const clearGradeRecFilters = () => {
+    setGradeRecPlayerFilter('');
+    setGradeRecSetFilter('All Sets');
+    setGradeRecSubsetFilter('All Subsets');
+    setGradeRecEstGradeFilter('All');
+    setGradeRecGraderFilter('All');
+    setGradeRecMinProfit('');
+    setGradeRecMinRoi('');
+  };
 
   const [lotCatF, setLotCatF] = useState('All Categories');
   const [lotSportF, setLotSportF] = useState('All Sports');
@@ -10057,6 +10082,9 @@ export default function App() {
       }
     }).catch(() => {});
     fetch(`${NODE_API_BASE}/sold-cards`).then((r) => r.json()).then((sc) => sc && Array.isArray(sc.rows) && setSoldCards(sc.rows)).catch(() => {});
+    fetch(`${NODE_API_BASE}/bookkeeping/inventory-assets`).then((r) => r.json()).then((ia) => {
+      if (ia && ia.success) setInventoryAssetsStatement(ia);
+    }).catch(() => {});
     fetch(`${NODE_API_BASE}/schedules`).then((r) => r.json()).then((sc) => Array.isArray(sc) && setSchedules(sc)).catch(() => {});
     refreshMaintenanceSchedule();
     fetch(`${NODE_API_BASE}/notifications`).then((r) => r.json()).then((nt) => {
@@ -10091,6 +10119,89 @@ export default function App() {
 
   const refreshAllHubDataRef = useRef(refreshAllHubData);
   refreshAllHubDataRef.current = refreshAllHubData;
+
+  const refreshInventoryAssets = () => {
+    setLoadingInventoryAssets(true);
+    fetch(`${NODE_API_BASE}/bookkeeping/inventory-assets`)
+      .then((r) => r.json())
+      .then((ia) => {
+        if (ia && ia.success) setInventoryAssetsStatement(ia);
+      })
+      .catch(() => {})
+      .finally(() => setLoadingInventoryAssets(false));
+  };
+
+  useEffect(() => {
+    if (activePage === 'accounting') {
+      refreshInventoryAssets();
+    }
+  }, [activePage]);
+
+  const handleDeleteSingleDraft = (draftId) => {
+    const did = String(draftId || '').trim();
+    if (!did || deletingDrafts) return;
+    setDeletingDrafts(true);
+    fetch(`${NODE_API_BASE}/sales/drafts/delete`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ draft_id: did }),
+    })
+      .then((r) => r.json().then((res) => ({ ok: r.ok, res })))
+      .then(({ ok, res }) => {
+        if (ok && res && res.success) {
+          if (Array.isArray(res.drafts)) {
+            setListingDrafts(res.drafts);
+          } else {
+            setListingDrafts((prev) => prev.filter((d) => String(d.Draft_ID || '') !== did));
+          }
+          setSelectedDraftIds((prev) => prev.filter((id) => id !== did));
+          if (editingDraftId === did) {
+            setEditingDraftId('');
+            setWriterCopy({ SEO_Title_80Char: '', Description_Body: '', Recommended_Price: '' });
+          }
+          setConfirmDeleteDraftId('');
+          pushNotification('Listing Draft Deleted', `Removed draft ${did}. Underlying inventory SKU was untouched.`, 'Sales', 'success', { toastOnly: true });
+        } else {
+          pushNotification('Delete Draft Failed', res?.error || `Could not delete draft ${did}.`, 'Sales', 'error');
+        }
+      })
+      .catch((err) => pushNotification('Delete Draft Error', err?.message || 'Failed to delete draft.', 'Sales', 'error'))
+      .finally(() => setDeletingDrafts(false));
+  };
+
+  const handleDeleteSelectedDrafts = () => {
+    const ids = selectedDraftIds.map((x) => String(x || '').trim()).filter(Boolean);
+    if (ids.length === 0 || deletingDrafts) return;
+    setDeletingDrafts(true);
+    fetch(`${NODE_API_BASE}/sales/drafts/delete`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ draft_ids: ids }),
+    })
+      .then((r) => r.json().then((res) => ({ ok: r.ok, res })))
+      .then(({ ok, res }) => {
+        if (ok && res && res.success) {
+          const removedSet = new Set(Array.isArray(res.deleted_ids) ? res.deleted_ids : ids);
+          if (Array.isArray(res.drafts)) {
+            setListingDrafts(res.drafts);
+          } else {
+            setListingDrafts((prev) => prev.filter((d) => !removedSet.has(String(d.Draft_ID || ''))));
+          }
+          setSelectedDraftIds([]);
+          setConfirmBulkDeleteDrafts(false);
+          if (editingDraftId && removedSet.has(editingDraftId)) {
+            setEditingDraftId('');
+            setWriterCopy({ SEO_Title_80Char: '', Description_Body: '', Recommended_Price: '' });
+          }
+          const delCount = Number(res.deleted_count || removedSet.size);
+          pushNotification('Listing Drafts Deleted', `Deleted ${delCount} listing draft${delCount === 1 ? '' : 's'}. Inventory SKUs untouched.`, 'Sales', 'success', { toastOnly: true });
+        } else {
+          pushNotification('Bulk Delete Failed', res?.error || 'Could not delete selected drafts.', 'Sales', 'error');
+        }
+      })
+      .catch((err) => pushNotification('Bulk Delete Error', err?.message || 'Failed to delete selected drafts.', 'Sales', 'error'))
+      .finally(() => setDeletingDrafts(false));
+  };
 
   useEffect(() => { refreshAllHubData(); }, []);
 
@@ -10467,12 +10578,42 @@ export default function App() {
     return true;
   }), [inventory, invSetFilter, invHoldFilter, invStatusFilter, invSearch]);
 
-  const gradingCandidates = useMemo(() => {
-    const filtered = inventory.filter((c) => {
-      if (gradeRecSetFilter !== 'All Sets' && normalizeSetName(c.Set) !== normalizeSetName(gradeRecSetFilter)) return false;
-      const act = String(c.Recommended_Action || '').toUpperCase();
-      return act.startsWith('GRADE') || act.startsWith('PC SLAB');
+  const allGradingCandidates = useMemo(() => inventory.filter((c) => {
+    const st = String(c.Status || '').trim().toLowerCase();
+    if (['sold', 'shipped', 'archived', 'disposed', 'deleted'].includes(st)) return false;
+    const act = String(c.Recommended_Action || '').toUpperCase();
+    return act.startsWith('GRADE') || act.startsWith('PC SLAB');
+  }), [inventory]);
+
+  const gradeRecFilterOptions = useMemo(() => {
+    const pool = gradeRecGraderFilter === 'Hold Raw'
+      ? inventory.filter((c) => !['sold', 'shipped', 'archived', 'disposed', 'deleted'].includes(String(c.Status || '').trim().toLowerCase()))
+      : allGradingCandidates;
+    const sets = Array.from(new Set(pool.map((c) => String(c.Set || '').trim()).filter(Boolean))).sort((a, b) => a.localeCompare(b));
+    const subsets = Array.from(new Set(pool.map((c) => String(c.Subset || c.Subset_Parallel || c.Parallel || '').trim()).filter(Boolean))).sort((a, b) => a.localeCompare(b));
+    const exactGradesSet = new Set();
+    pool.forEach((c) => {
+      const psa = String(c.Est_PSA ?? '').trim();
+      const bgs = String(c.Est_BGS ?? '').trim();
+      const eg = String(c.Est_Grade ?? '').trim();
+      if (psa && !Number.isNaN(Number(psa))) exactGradesSet.add(`PSA ${psa}`);
+      if (bgs && !Number.isNaN(Number(bgs))) exactGradesSet.add(`BGS ${bgs}`);
+      if (eg) exactGradesSet.add(eg);
     });
+    const presetGrades = ['PSA 10', 'PSA 9+', 'BGS 9.5+', 'BGS 9+'];
+    const extraExactGrades = Array.from(exactGradesSet)
+      .filter((g) => !presetGrades.includes(g))
+      .sort((a, b) => b.localeCompare(a, undefined, { numeric: true }));
+    return {
+      sets,
+      subsets,
+      grades: [...presetGrades, ...extraExactGrades],
+      graders: ['PSA', 'BGS', 'Hold Raw'],
+      poolTotal: pool.length,
+    };
+  }, [allGradingCandidates, inventory, gradeRecGraderFilter]);
+
+  const gradingCandidates = useMemo(() => {
     const parseOptNum = (v) => {
       if (v === null || v === undefined || v === '') return NaN;
       if (typeof v === 'number') return Number.isFinite(v) ? v : NaN;
@@ -10481,6 +10622,62 @@ export default function App() {
       const n = Number(cleaned);
       return Number.isFinite(n) ? n : NaN;
     };
+    const normGrader = (c) => {
+      const g = String(c.Best_Grader || '').trim().toUpperCase();
+      if (g === 'PSA' || g === 'BGS') return g;
+      return 'Hold Raw';
+    };
+    const matchesEstGrade = (c, spec) => {
+      const s = String(spec || '').trim();
+      if (!s || s === 'All') return true;
+      const m = s.match(/^(PSA|BGS)\s*(\d+(?:\.\d+)?)(\+?)$/i);
+      if (m) {
+        const comp = m[1].toUpperCase();
+        const target = parseFloat(m[2]);
+        const isPlus = Boolean(m[3]);
+        const val = parseOptNum(comp === 'PSA' ? (c.Est_PSA ?? c.Est_Grade) : (c.Est_BGS ?? c.Est_Grade));
+        if (Number.isNaN(val)) return false;
+        return isPlus ? val >= target : Math.abs(val - target) < 1e-6;
+      }
+      const eg = String(c.Est_Grade || '').trim();
+      if (eg.toLowerCase() === s.toLowerCase()) return true;
+      const numSpec = parseOptNum(s);
+      const numEg = parseOptNum(eg);
+      return !Number.isNaN(numSpec) && !Number.isNaN(numEg) && Math.abs(numSpec - numEg) < 1e-6;
+    };
+
+    const basePool = gradeRecGraderFilter === 'Hold Raw'
+      ? inventory.filter((c) => !['sold', 'shipped', 'archived', 'disposed', 'deleted'].includes(String(c.Status || '').trim().toLowerCase()))
+      : allGradingCandidates;
+
+    const playerQ = String(gradeRecPlayerFilter || '').trim().toLowerCase();
+    const minProfNum = parseOptNum(gradeRecMinProfit);
+    const minRoiNum = parseOptNum(gradeRecMinRoi);
+
+    const filtered = basePool.filter((c) => {
+      if (playerQ && !String(c.Player || '').toLowerCase().includes(playerQ)) return false;
+      if (gradeRecSetFilter !== 'All Sets' && normalizeSetName(c.Set) !== normalizeSetName(gradeRecSetFilter)) return false;
+      if (gradeRecSubsetFilter !== 'All Subsets') {
+        const subVals = [c.Subset, c.Subset_Parallel, c.Parallel].map((x) => String(x || '').trim().toLowerCase()).filter(Boolean);
+        if (!subVals.includes(gradeRecSubsetFilter.toLowerCase())) return false;
+      }
+      if (!matchesEstGrade(c, gradeRecEstGradeFilter)) return false;
+      if (gradeRecGraderFilter !== 'All' && normGrader(c) !== gradeRecGraderFilter) return false;
+      if (!Number.isNaN(minProfNum)) {
+        const net = parseOptNum(c.Max_Net_Gain);
+        if (Number.isNaN(net) || net < minProfNum) return false;
+      }
+      if (!Number.isNaN(minRoiNum)) {
+        let roi = parseOptNum(c.ROI_Pct);
+        if (Number.isNaN(roi)) {
+          const net = parseOptNum(c.Max_Net_Gain);
+          const raw = parseOptNum(c.Raw_Price);
+          if (!Number.isNaN(net) && !Number.isNaN(raw) && raw > 0) roi = (net / raw) * 100;
+        }
+        if (Number.isNaN(roi) || roi < minRoiNum) return false;
+      }
+      return true;
+    });
     const cmpOptNum = (aVal, bVal, dir) => {
       const aNum = parseOptNum(aVal);
       const bNum = parseOptNum(bVal);
@@ -10516,7 +10713,19 @@ export default function App() {
       if (cmp !== 0) return cmp;
       return cmpOptNum(a.Max_Net_Gain, b.Max_Net_Gain, -1) || cmpOptStr(a.SKU, b.SKU, 1);
     });
-  }, [inventory, gradeRecSetFilter, gradeRecSortBy, gradeRecSortDir]);
+  }, [
+    allGradingCandidates,
+    inventory,
+    gradeRecPlayerFilter,
+    gradeRecSetFilter,
+    gradeRecSubsetFilter,
+    gradeRecEstGradeFilter,
+    gradeRecGraderFilter,
+    gradeRecMinProfit,
+    gradeRecMinRoi,
+    gradeRecSortBy,
+    gradeRecSortDir,
+  ]);
 
   const targetScraperQueueMap = useMemo(() => {
     const m = {};
@@ -11937,7 +12146,6 @@ export default function App() {
               const isCatExpanded = navExpanded && (toggledCats[cat.id] !== undefined ? toggledCats[cat.id] : isCatActive);
               const catBadge =
                 cat.id === 'inventory_mgmt' && batches.length > 0 ? batches.length :
-                cat.id === 'sales_hub' && gradingCandidates.length > 0 ? gradingCandidates.length :
                 cat.id === 'settings' && updaterInfo.pending_count > 0 ? updaterInfo.pending_count : 0;
 
               return (
@@ -11973,6 +12181,7 @@ export default function App() {
                     <div className="pl-3 space-y-1">
                       {visibleItems.map((item) => {
                         const isAct = activePage === item.id;
+                        const itemBadge = item.id === 'grading_engine' && allGradingCandidates.length > 0 ? allGradingCandidates.length : 0;
                         return (
                           <button
                             key={item.id}
@@ -11982,17 +12191,36 @@ export default function App() {
                             }`}
                           >
                             <span className="flex items-center gap-2 truncate">
-                              <span className="text-sm">{item.icon}</span>
+                              <span className="relative text-sm shrink-0">
+                                {item.icon}
+                                {itemBadge > 0 && (
+                                  <span
+                                    data-testid="grading-engine-nav-dot"
+                                    className="absolute -top-1 -right-1.5 w-2 h-2 rounded-full bg-rose-500 ring-2 ring-slate-950"
+                                  />
+                                )}
+                              </span>
                               <span className="truncate">{item.label}</span>
                             </span>
-                            {item.hiddenUntilLaunched && !devMode && (
-                              <span
-                                onClick={(e) => { e.stopPropagation(); setUnlockedHiddenPages((p) => ({ ...p, [item.id]: false })); if (activePage === item.id) setActivePage('inventory'); }}
-                                className="text-[10px] text-slate-400 hover:text-rose-400 ml-1"
-                              >
-                                ✖
-                              </span>
-                            )}
+                            <span className="flex items-center gap-1 shrink-0 ml-1">
+                              {itemBadge > 0 && (
+                                <span
+                                  data-testid="grading-engine-nav-badge"
+                                  title={`${itemBadge} grading recommendation${itemBadge === 1 ? '' : 's'} ready`}
+                                  className="min-w-[18px] h-[18px] px-1.5 rounded-full bg-rose-600 text-white text-[10px] font-extrabold flex items-center justify-center shadow"
+                                >
+                                  {itemBadge > 99 ? '99+' : itemBadge}
+                                </span>
+                              )}
+                              {item.hiddenUntilLaunched && !devMode && (
+                                <span
+                                  onClick={(e) => { e.stopPropagation(); setUnlockedHiddenPages((p) => ({ ...p, [item.id]: false })); if (activePage === item.id) setActivePage('inventory'); }}
+                                  className="text-[10px] text-slate-400 hover:text-rose-400"
+                                >
+                                  ✖
+                                </span>
+                              )}
+                            </span>
                           </button>
                         );
                       })}
@@ -12544,10 +12772,10 @@ export default function App() {
               const hasDashSummary = Boolean(dashboardSummary && dashboardSummary.generatedAt);
               const dashGradingCount = hasDashSummary
                 ? Number(dashboardSummary.gradingCandidatesCount || 0)
-                : gradingCandidates.length;
+                : allGradingCandidates.length;
               const dashGradingUpside = hasDashSummary
                 ? safeNum(dashboardSummary.gradingUpsideTotal, 0)
-                : gradingCandidates.reduce((a, c) => a + Math.max(0, safeNum(c.Max_Net_Gain, 0)), 0);
+                : allGradingCandidates.reduce((a, c) => a + Math.max(0, safeNum(c.Max_Net_Gain, 0)), 0);
               const dashUnprintedCount = hasDashSummary
                 ? Number(dashboardSummary.unprintedLabelsCount || 0)
                 : inventory.filter((c) => String(c.Label_Printed || '').trim().toLowerCase() !== 'true').length;
@@ -17221,14 +17449,91 @@ export default function App() {
 
                 <div className={`flex-1 min-h-0 flex flex-col gap-2.5 ${skin.cardBg} border ${skin.border} rounded-2xl p-4`}>
                   <div className="flex flex-wrap items-center justify-between gap-2 shrink-0">
-                    <h3 className="text-xs font-bold text-white uppercase">Recommended Candidates ({gradingCandidates.length} — &lt; 7.0 Grade Guard Active)</h3>
-                    <div className="flex items-center gap-2">
-                      <select value={gradeRecSetFilter} onChange={(e) => setGradeRecSetFilter(e.target.value)} className="bg-slate-950 border border-slate-700 rounded-xl px-2.5 py-1 text-xs">
-                        <option>All Sets</option>
-                        {ownedSetsNewestFirst.map((s) => <option key={s}>{s}</option>)}
-                      </select>
-                      <button onClick={() => setGradeRecSetFilter('All Sets')} className="px-2.5 py-1 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs text-slate-300">🧹 Clear Filters</button>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <h3 className="text-xs font-bold text-white uppercase">Recommended Candidates (&lt; 7.0 Grade Guard Active)</h3>
+                      <span className="px-2.5 py-0.5 rounded-full bg-sky-950/80 border border-sky-700/60 text-sky-200 text-[11px] font-mono font-bold">
+                        Showing {gradingCandidates.length.toLocaleString()} of {gradeRecFilterOptions.poolTotal.toLocaleString()} recommendations
+                      </span>
                     </div>
+                    <button
+                      type="button"
+                      onClick={clearGradeRecFilters}
+                      className="px-2.5 py-1 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs font-semibold text-slate-200"
+                    >
+                      🧹 Clear Filters
+                    </button>
+                  </div>
+                  <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-7 gap-2 shrink-0">
+                    <input
+                      type="text"
+                      value={gradeRecPlayerFilter}
+                      onChange={(e) => setGradeRecPlayerFilter(e.target.value)}
+                      placeholder="Player search..."
+                      aria-label="Filter by Player"
+                      className="bg-slate-950 border border-slate-700 rounded-xl px-2.5 py-1.5 text-xs text-white placeholder-slate-500"
+                    />
+                    <select
+                      value={gradeRecSetFilter}
+                      onChange={(e) => setGradeRecSetFilter(e.target.value)}
+                      aria-label="Filter by Set"
+                      className="bg-slate-950 border border-slate-700 rounded-xl px-2.5 py-1.5 text-xs text-slate-200"
+                    >
+                      <option value="All Sets">All Sets</option>
+                      {(gradeRecFilterOptions.sets.length > 0 ? gradeRecFilterOptions.sets : ownedSetsNewestFirst).map((s) => (
+                        <option key={s} value={s}>{s}</option>
+                      ))}
+                    </select>
+                    <select
+                      value={gradeRecSubsetFilter}
+                      onChange={(e) => setGradeRecSubsetFilter(e.target.value)}
+                      aria-label="Filter by Subset or Parallel"
+                      className="bg-slate-950 border border-slate-700 rounded-xl px-2.5 py-1.5 text-xs text-slate-200"
+                    >
+                      <option value="All Subsets">All Subsets / Parallels</option>
+                      {gradeRecFilterOptions.subsets.map((sub) => (
+                        <option key={sub} value={sub}>{sub}</option>
+                      ))}
+                    </select>
+                    <select
+                      value={gradeRecEstGradeFilter}
+                      onChange={(e) => setGradeRecEstGradeFilter(e.target.value)}
+                      aria-label="Filter by Estimated Grade"
+                      className="bg-slate-950 border border-slate-700 rounded-xl px-2.5 py-1.5 text-xs text-slate-200"
+                    >
+                      <option value="All">Est. Grade: All</option>
+                      {gradeRecFilterOptions.grades.map((g) => (
+                        <option key={g} value={g}>{g}</option>
+                      ))}
+                    </select>
+                    <select
+                      value={gradeRecGraderFilter}
+                      onChange={(e) => setGradeRecGraderFilter(e.target.value)}
+                      aria-label="Filter by Recommended Grader"
+                      className="bg-slate-950 border border-slate-700 rounded-xl px-2.5 py-1.5 text-xs text-slate-200"
+                    >
+                      <option value="All">Grader: All</option>
+                      {gradeRecFilterOptions.graders.map((gr) => (
+                        <option key={gr} value={gr}>{gr}</option>
+                      ))}
+                    </select>
+                    <input
+                      type="number"
+                      step="1"
+                      value={gradeRecMinProfit}
+                      onChange={(e) => setGradeRecMinProfit(e.target.value)}
+                      placeholder="Min Net Profit ($)"
+                      aria-label="Minimum Net Profit"
+                      className="bg-slate-950 border border-slate-700 rounded-xl px-2.5 py-1.5 text-xs font-mono text-emerald-300 placeholder-slate-500"
+                    />
+                    <input
+                      type="number"
+                      step="5"
+                      value={gradeRecMinRoi}
+                      onChange={(e) => setGradeRecMinRoi(e.target.value)}
+                      placeholder="Min ROI (%)"
+                      aria-label="Minimum ROI Percent"
+                      className="bg-slate-950 border border-slate-700 rounded-xl px-2.5 py-1.5 text-xs font-mono text-sky-300 placeholder-slate-500"
+                    />
                   </div>
                   <div className="flex-1 min-h-0 overflow-auto border border-slate-800 rounded-xl">
                     {(() => {
@@ -17683,16 +17988,130 @@ export default function App() {
                       </div>
                     )}
 
-                    <div className="flex-1 min-h-0 overflow-y-auto space-y-2">
-                      {listingDrafts.map((d) => (
-                        <div key={d.Draft_ID} onClick={() => { setEditingDraftId(d.Draft_ID); setWriterCopy({ SEO_Title_80Char: d.SEO_Title_80Char || '', Description_Body: d.Description_Body || '', Recommended_Price: d.Recommended_Price || '' }); }} className={`p-3 rounded-xl border cursor-pointer transition text-xs ${editingDraftId === d.Draft_ID ? skin.accentActive : 'bg-slate-950 border-slate-800 hover:border-slate-700'}`}>
-                          <div className="flex justify-between items-start gap-2">
-                            <span className="font-bold text-white">{d.SEO_Title_80Char}</span>
-                            <span className="font-mono text-emerald-400 font-bold shrink-0">{fmtCurrency(d.Recommended_Price)}</span>
-                          </div>
-                          <div className="text-[10px] text-slate-400 font-mono mt-1">{d.Draft_ID} • SKU {d.SKU_or_Lot_ID} • {d.Created_At}</div>
+                    {listingDrafts.length > 0 && (() => {
+                      const allDraftIds = listingDrafts.map((d) => String(d.Draft_ID || '').trim()).filter(Boolean);
+                      const selectedSet = new Set(selectedDraftIds);
+                      const activeSelectedCount = allDraftIds.filter((id) => selectedSet.has(id)).length;
+                      const allSelected = allDraftIds.length > 0 && activeSelectedCount === allDraftIds.length;
+                      return (
+                        <div className="flex flex-wrap items-center justify-between gap-2 px-2.5 py-1.5 bg-slate-950/90 border border-slate-800 rounded-xl text-xs shrink-0">
+                          <label className="flex items-center gap-2 text-slate-300 cursor-pointer select-none">
+                            <input
+                              type="checkbox"
+                              checked={allSelected}
+                              onChange={(e) => {
+                                setConfirmBulkDeleteDrafts(false);
+                                setSelectedDraftIds(e.target.checked ? allDraftIds : []);
+                              }}
+                              className="w-3.5 h-3.5 accent-sky-500"
+                            />
+                            <span className="font-semibold">Select All ({listingDrafts.length})</span>
+                          </label>
+                          {activeSelectedCount > 0 && (
+                            <div className="flex items-center gap-1.5">
+                              {!confirmBulkDeleteDrafts ? (
+                                <button
+                                  type="button"
+                                  disabled={deletingDrafts}
+                                  onClick={() => setConfirmBulkDeleteDrafts(true)}
+                                  className="px-2.5 py-1 rounded-lg bg-rose-950/80 hover:bg-rose-800 border border-rose-700/70 text-rose-200 font-bold text-[11px] disabled:opacity-40"
+                                >
+                                  🗑️ Delete Selected ({activeSelectedCount})
+                                </button>
+                              ) : (
+                                <>
+                                  <button
+                                    type="button"
+                                    disabled={deletingDrafts}
+                                    onClick={handleDeleteSelectedDrafts}
+                                    className="px-2.5 py-1 rounded-lg bg-rose-600 hover:bg-rose-500 text-white font-bold text-[11px] disabled:opacity-40"
+                                  >
+                                    {deletingDrafts ? 'Deleting...' : `Confirm Delete (${activeSelectedCount})`}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => setConfirmBulkDeleteDrafts(false)}
+                                    className="px-2 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 text-[11px]"
+                                  >
+                                    Cancel
+                                  </button>
+                                </>
+                              )}
+                            </div>
+                          )}
                         </div>
-                      ))}
+                      );
+                    })()}
+
+                    <div className="flex-1 min-h-0 overflow-y-auto space-y-2">
+                      {listingDrafts.length === 0 ? (
+                        <div className="p-6 text-center text-xs text-slate-500 border border-dashed border-slate-800 rounded-xl">
+                          No saved listing drafts yet. Generate copy on the left or run Batch Writer to create drafts.
+                        </div>
+                      ) : listingDrafts.map((d) => {
+                        const did = String(d.Draft_ID || '');
+                        const isChecked = selectedDraftIds.includes(did);
+                        const isConfirming = confirmDeleteDraftId === did;
+                        return (
+                          <div
+                            key={did}
+                            onClick={() => { setEditingDraftId(did); setWriterCopy({ SEO_Title_80Char: d.SEO_Title_80Char || '', Description_Body: d.Description_Body || '', Recommended_Price: d.Recommended_Price || '' }); }}
+                            className={`p-3 rounded-xl border cursor-pointer transition text-xs ${editingDraftId === did ? skin.accentActive : 'bg-slate-950 border-slate-800 hover:border-slate-700'}`}
+                          >
+                            <div className="flex items-start gap-2.5">
+                              <input
+                                type="checkbox"
+                                checked={isChecked}
+                                aria-label={`Select draft ${did}`}
+                                onClick={(e) => e.stopPropagation()}
+                                onChange={(e) => {
+                                  setConfirmBulkDeleteDrafts(false);
+                                  setSelectedDraftIds((prev) => (e.target.checked ? (prev.includes(did) ? prev : [...prev, did]) : prev.filter((x) => x !== did)));
+                                }}
+                                className="mt-0.5 w-3.5 h-3.5 accent-sky-500 shrink-0"
+                              />
+                              <div className="flex-1 min-w-0">
+                                <div className="flex justify-between items-start gap-2">
+                                  <span className="font-bold text-white break-words">{d.SEO_Title_80Char}</span>
+                                  <div className="flex items-center gap-1.5 shrink-0">
+                                    <span className="font-mono text-emerald-400 font-bold">{fmtCurrency(d.Recommended_Price)}</span>
+                                    {!isConfirming ? (
+                                      <button
+                                        type="button"
+                                        title={`Delete draft ${did}`}
+                                        disabled={deletingDrafts}
+                                        onClick={(e) => { e.stopPropagation(); setConfirmDeleteDraftId(did); }}
+                                        className="px-1.5 py-0.5 rounded-lg bg-rose-950/60 hover:bg-rose-800 border border-rose-800/60 text-rose-300 text-[10px] font-bold"
+                                      >
+                                        🗑️ Delete
+                                      </button>
+                                    ) : (
+                                      <span className="flex items-center gap-1" onClick={(e) => e.stopPropagation()}>
+                                        <button
+                                          type="button"
+                                          disabled={deletingDrafts}
+                                          onClick={() => handleDeleteSingleDraft(did)}
+                                          className="px-2 py-0.5 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-[10px] font-bold"
+                                        >
+                                          Confirm
+                                        </button>
+                                        <button
+                                          type="button"
+                                          onClick={() => setConfirmDeleteDraftId('')}
+                                          className="px-1.5 py-0.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 text-[10px]"
+                                        >
+                                          ✕
+                                        </button>
+                                      </span>
+                                    )}
+                                  </div>
+                                </div>
+                                <div className="text-[10px] text-slate-400 font-mono mt-1">{did} • SKU {d.SKU_or_Lot_ID} • {d.Created_At}</div>
+                              </div>
+                            </div>
+                          </div>
+                        );
+                      })}
                     </div>
                   </div>
                 </div>
@@ -18526,24 +18945,228 @@ export default function App() {
               </div>
             )}
 
-            {/* 20. ACCOUNTING */}
-            {activePage === 'accounting' && (
-              <div className={`${skin.cardBg} border ${skin.border} rounded-2xl p-5 space-y-4 max-w-3xl`}>
-                <h2 className="text-sm font-bold text-white">📒 Profit &amp; Loss (P&amp;L) Financial Statement</h2>
-                <div className="divide-y divide-slate-800 text-xs">
-                  <div className="py-2.5 flex justify-between"><span className="text-slate-300">Gross Card Sales ({soldCards.length.toLocaleString()} Sold)</span><span className="font-mono text-white">{fmtCurrency(financialSummary.grossSales)}</span></div>
-                  <div className="py-2.5 flex justify-between"><span className="text-slate-300">Shipping Collected</span><span className="font-mono text-white">{fmtCurrency(financialSummary.shipCollected)}</span></div>
-                  <div className="py-2.5 flex justify-between font-bold"><span className="text-sky-300">Total Gross Revenue</span><span className="font-mono text-sky-300">{fmtCurrency(financialSummary.totalRevenue)}</span></div>
-                  <div className="py-2.5 flex justify-between"><span className="text-slate-400">Less: Marketplace Fees</span><span className="font-mono text-rose-400">-{fmtCurrency(financialSummary.totalFees)}</span></div>
-                  <div className="py-2.5 flex justify-between"><span className="text-slate-400">Less: Seller-Paid Shipping Costs</span><span className="font-mono text-rose-400">-{fmtCurrency(financialSummary.sellerPaidShipTotal)}</span></div>
-                  <div className="py-2.5 flex justify-between"><span className="text-slate-400">Less: Logged Expenses &amp; COGS (Expenses.csv)</span><span className="font-mono text-rose-400">-{fmtCurrency(financialSummary.totalExpenses)}</span></div>
-                  <div className="py-3 flex justify-between text-base font-extrabold">
-                    <span className="text-white">Net Profit / (Loss)</span>
-                    <span className={`font-mono ${financialSummary.netProfit >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>{fmtCurrency(financialSummary.netProfit, true)}</span>
+            {/* 20. ACCOUNTING — P&L, CURRENT-STATE INVENTORY ASSETS & BALANCE SHEET */}
+            {activePage === 'accounting' && (() => {
+              const stmt = inventoryAssetsStatement;
+              const rawCount = stmt ? Number(stmt.raw_card_count || 0) : financialSummary.inStockCount;
+              const rawValued = stmt ? Number(stmt.raw_valued_count || 0) : 0;
+              const rawMarketVal = stmt ? safeNum(stmt.raw_market_value, 0) : financialSummary.totalRawVal;
+              const gradedCount = stmt ? Number(stmt.graded_card_count || 0) : 0;
+              const gradedValued = stmt ? Number(stmt.graded_valued_count || 0) : 0;
+              const gradedMarketVal = stmt ? safeNum(stmt.graded_market_value, 0) : 0;
+              const totalActiveCards = stmt ? Number(stmt.total_active_cards || 0) : financialSummary.inStockCount;
+              const unvaluedCount = stmt ? Number(stmt.unvalued_card_count || 0) : 0;
+              const excludedInactiveCount = stmt ? Number(stmt.excluded_inactive_count || 0) : soldCards.length;
+              const totalInventoryMarketVal = stmt ? safeNum(stmt.total_inventory_market_value, 0) : (rawMarketVal + gradedMarketVal);
+              const invCostBasis = stmt ? safeNum(stmt.inventory_cost_basis, 0) : financialSummary.cogsBoxes;
+              const costBasisSource = stmt?.cost_basis_source || (invCostBasis > 0 ? 'expense_cogs' : 'untracked');
+              const unrealizedGainLoss = stmt
+                ? (stmt.unrealized_gain_loss === null || stmt.unrealized_gain_loss === undefined ? null : safeNum(stmt.unrealized_gain_loss, 0))
+                : (invCostBasis > 0 ? totalInventoryMarketVal - invCostBasis : null);
+              const bs = stmt?.balance_sheet_summary || null;
+              const realizedNetCash = bs ? safeNum(bs.realized_net_cash, financialSummary.netProfit) : financialSummary.netProfit;
+              const netBusinessMarketBasis = bs ? safeNum(bs.total_net_business_value, realizedNetCash + totalInventoryMarketVal) : (realizedNetCash + totalInventoryMarketVal);
+              const netBusinessCostBasis = bs ? safeNum(bs.total_net_business_value_cost_basis, realizedNetCash + invCostBasis) : (realizedNetCash + invCostBasis);
+              const setBreakdown = Array.isArray(stmt?.set_breakdown) ? stmt.set_breakdown : [];
+              const costBasisLabel = costBasisSource === 'card_fields' ? 'Card Acquisition Fields' : costBasisSource === 'expense_cogs' ? 'Tracked Box/Card COGS' : 'Untracked';
+
+              return (
+                <div className="space-y-4 max-w-6xl">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <h2 className="text-sm font-extrabold text-white">📒 Financial Statements — P&amp;L &amp; Balance Sheet</h2>
+                      <p className="text-[11px] text-slate-400">
+                        Integrates realized cash P&amp;L with current-state on-hand card inventory assets (respecting Raw vs. Graded slabs and manual/custom comp overrides; sold &amp; archived cards excluded).
+                      </p>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setActivePage('values_comps')}
+                        className="px-3 py-1.5 rounded-xl bg-amber-950/70 hover:bg-amber-800/80 border border-amber-700/60 text-amber-200 text-xs font-bold"
+                      >
+                        💰 Values &amp; Comps
+                      </button>
+                      <button
+                        type="button"
+                        disabled={loadingInventoryAssets}
+                        onClick={refreshInventoryAssets}
+                        className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs font-semibold text-slate-200 disabled:opacity-50"
+                      >
+                        {loadingInventoryAssets ? '⏳ Refreshing...' : '🔄 Refresh Assets'}
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* TOP KPI STRIP */}
+                  <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+                    <div className={`${skin.cardBg} border ${skin.border} rounded-2xl p-3.5`}>
+                      <div className="text-[10px] text-slate-400 uppercase font-bold">Total Card Inventory Assets</div>
+                      <div className="text-lg font-extrabold text-sky-300 font-mono mt-0.5">{fmtCurrency(totalInventoryMarketVal)}</div>
+                      <div className="text-[10.5px] text-slate-400 mt-0.5">
+                        {totalActiveCards.toLocaleString()} active on-hand ({excludedInactiveCount.toLocaleString()} sold/inactive excl.)
+                      </div>
+                    </div>
+                    <div className={`${skin.cardBg} border ${skin.border} rounded-2xl p-3.5`}>
+                      <div className="text-[10px] text-slate-400 uppercase font-bold">Raw vs. Graded Assets</div>
+                      <div className="text-xs font-mono text-white mt-1">Raw: <span className="text-emerald-300 font-bold">{fmtCurrency(rawMarketVal)}</span> ({rawCount.toLocaleString()})</div>
+                      <div className="text-xs font-mono text-white mt-0.5">Graded: <span className="text-amber-300 font-bold">{fmtCurrency(gradedMarketVal)}</span> ({gradedCount.toLocaleString()})</div>
+                    </div>
+                    <div className={`${skin.cardBg} border ${skin.border} rounded-2xl p-3.5`}>
+                      <div className="text-[10px] text-slate-400 uppercase font-bold">Unrealized Inventory Gain / Loss</div>
+                      <div className={`text-lg font-extrabold font-mono mt-0.5 ${unrealizedGainLoss === null ? 'text-slate-400' : unrealizedGainLoss >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
+                        {unrealizedGainLoss === null ? 'N/A' : fmtCurrency(unrealizedGainLoss, true)}
+                      </div>
+                      <div className="text-[10.5px] text-slate-400 mt-0.5">
+                        Cost Basis: {fmtCurrency(invCostBasis)} ({costBasisLabel})
+                      </div>
+                    </div>
+                    <div className={`${skin.cardBg} border ${skin.border} rounded-2xl p-3.5`}>
+                      <div className="text-[10px] text-slate-400 uppercase font-bold">Net Business Position (Market)</div>
+                      <div className={`text-lg font-extrabold font-mono mt-0.5 ${netBusinessMarketBasis >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
+                        {fmtCurrency(netBusinessMarketBasis, true)}
+                      </div>
+                      <div className="text-[10.5px] text-slate-400 mt-0.5">
+                        Cost Basis Position: <span className="font-mono text-slate-300">{fmtCurrency(netBusinessCostBasis, true)}</span>
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* SIDE-BY-SIDE P&L + BALANCE SHEET / INVENTORY ASSETS */}
+                  <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 items-start">
+                    <div className={`${skin.cardBg} border ${skin.border} rounded-2xl p-5 space-y-4`}>
+                      <h3 className="text-sm font-bold text-white">📈 Profit &amp; Loss (P&amp;L) Financial Statement</h3>
+                      <div className="divide-y divide-slate-800 text-xs">
+                        <div className="py-2.5 flex justify-between"><span className="text-slate-300">Gross Card Sales ({soldCards.length.toLocaleString()} Sold)</span><span className="font-mono text-white">{fmtCurrency(financialSummary.grossSales)}</span></div>
+                        <div className="py-2.5 flex justify-between"><span className="text-slate-300">Shipping Collected</span><span className="font-mono text-white">{fmtCurrency(financialSummary.shipCollected)}</span></div>
+                        <div className="py-2.5 flex justify-between font-bold"><span className="text-sky-300">Total Gross Revenue</span><span className="font-mono text-sky-300">{fmtCurrency(financialSummary.totalRevenue)}</span></div>
+                        <div className="py-2.5 flex justify-between"><span className="text-slate-400">Less: Marketplace Fees</span><span className="font-mono text-rose-400">-{fmtCurrency(financialSummary.totalFees)}</span></div>
+                        <div className="py-2.5 flex justify-between"><span className="text-slate-400">Less: Seller-Paid Shipping Costs</span><span className="font-mono text-rose-400">-{fmtCurrency(financialSummary.sellerPaidShipTotal)}</span></div>
+                        <div className="py-2.5 flex justify-between"><span className="text-slate-400">Less: Logged Expenses &amp; COGS (Expenses.csv)</span><span className="font-mono text-rose-400">-{fmtCurrency(financialSummary.totalExpenses)}</span></div>
+                        <div className="py-3 flex justify-between text-base font-extrabold">
+                          <span className="text-white">Realized Net Profit / (Loss)</span>
+                          <span className={`font-mono ${financialSummary.netProfit >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>{fmtCurrency(financialSummary.netProfit, true)}</span>
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className={`${skin.cardBg} border ${skin.border} rounded-2xl p-5 space-y-4`}>
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <h3 className="text-sm font-bold text-white">🏛️ Balance Sheet &amp; Inventory Assets (Current State)</h3>
+                        <span className="px-2 py-0.5 rounded-lg bg-sky-950/70 border border-sky-700/60 text-sky-300 text-[10px] font-bold">
+                          Market-Value Basis
+                        </span>
+                      </div>
+                      <div className="divide-y divide-slate-800 text-xs">
+                        <div className="py-2.5 flex justify-between gap-2">
+                          <span className="text-slate-300">Raw Card Inventory ({rawCount.toLocaleString()} cards • {rawValued.toLocaleString()} valued)</span>
+                          <span className="font-mono text-emerald-300 font-semibold">{fmtCurrency(rawMarketVal)}</span>
+                        </div>
+                        <div className="py-2.5 flex justify-between gap-2">
+                          <span className="text-slate-300">Graded Slab Inventory ({gradedCount.toLocaleString()} slabs • {gradedValued.toLocaleString()} valued)</span>
+                          <span className="font-mono text-amber-300 font-semibold">{fmtCurrency(gradedMarketVal)}</span>
+                        </div>
+                        <div className="py-2.5 flex justify-between font-bold">
+                          <span className="text-sky-300">Total Card Inventory Assets (Market Value)</span>
+                          <span className="font-mono text-sky-300">{fmtCurrency(totalInventoryMarketVal)}</span>
+                        </div>
+                        <div className="py-2.5 flex justify-between gap-2">
+                          <span className="text-slate-400">Inventory Cost Basis / Acquisition Spend ({costBasisLabel})</span>
+                          <span className="font-mono text-slate-200">{fmtCurrency(invCostBasis)}</span>
+                        </div>
+                        <div className="py-2.5 flex justify-between gap-2">
+                          <span className="text-slate-400">Unrealized Inventory Gain / (Loss)</span>
+                          <span className={`font-mono font-semibold ${unrealizedGainLoss === null ? 'text-slate-500' : unrealizedGainLoss >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
+                            {unrealizedGainLoss === null ? 'Untracked' : fmtCurrency(unrealizedGainLoss, true)}
+                          </span>
+                        </div>
+                        <div className="py-2.5 flex justify-between gap-2">
+                          <span className="text-slate-400">Realized Net Cash / P&amp;L</span>
+                          <span className={`font-mono ${realizedNetCash >= 0 ? 'text-emerald-300' : 'text-rose-400'}`}>{fmtCurrency(realizedNetCash, true)}</span>
+                        </div>
+                        <div className="py-3 flex justify-between text-base font-extrabold">
+                          <span className="text-white">Total Net Business Position</span>
+                          <span className={`font-mono ${netBusinessMarketBasis >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>{fmtCurrency(netBusinessMarketBasis, true)}</span>
+                        </div>
+                      </div>
+                      <div className={`p-2.5 rounded-xl border flex flex-wrap items-center justify-between gap-2 text-xs ${unvaluedCount > 0 ? 'bg-amber-950/35 border-amber-700/50 text-amber-200' : 'bg-emerald-950/30 border-emerald-800/50 text-emerald-200'}`}>
+                        <span>
+                          {unvaluedCount > 0
+                            ? `⚠️ ${unvaluedCount.toLocaleString()} active card${unvaluedCount === 1 ? '' : 's'} awaiting valuation (not yet included in Market Value).`
+                            : '✅ All active inventory cards have current-state valuations.'}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => setActivePage('values_comps')}
+                          className="px-2.5 py-1 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-700 text-sky-300 font-bold text-[11px]"
+                        >
+                          Price in Values &amp; Comps →
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* COLLAPSIBLE INVENTORY ASSETS BY SET TABLE */}
+                  <div className={`${skin.cardBg} border ${skin.border} rounded-2xl p-4 space-y-3`}>
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <h3 className="text-xs font-bold text-white uppercase">📦 Inventory Assets Breakdown by Set (Raw vs. Graded)</h3>
+                        <div className="text-[11px] text-slate-400">{setBreakdown.length.toLocaleString()} active set{setBreakdown.length === 1 ? '' : 's'} • Sorted by total current-state market value</div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setAssetsSetBreakdownExpanded((v) => !v)}
+                        className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs font-semibold text-sky-300"
+                      >
+                        {assetsSetBreakdownExpanded ? '▲ Collapse Breakdown' : '▼ Expand Breakdown'}
+                      </button>
+                    </div>
+                    {assetsSetBreakdownExpanded && (
+                      <div className="overflow-auto max-h-80 border border-slate-800 rounded-xl">
+                        <table className="w-full text-left text-xs whitespace-nowrap">
+                          <thead className="bg-slate-950 text-slate-400 sticky top-0">
+                            <tr>
+                              <th className="p-2.5">Set</th>
+                              <th className="p-2.5 text-right">Raw Count</th>
+                              <th className="p-2.5 text-right">Raw Value</th>
+                              <th className="p-2.5 text-right">Graded Count</th>
+                              <th className="p-2.5 text-right">Graded Value</th>
+                              <th className="p-2.5 text-right">Total Active</th>
+                              <th className="p-2.5 text-right">Total Asset Value</th>
+                              <th className="p-2.5 text-right">Unvalued</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-slate-800">
+                            {setBreakdown.length === 0 ? (
+                              <tr>
+                                <td colSpan={8} className="p-4 text-center text-slate-500">No active on-hand inventory sets to display.</td>
+                              </tr>
+                            ) : setBreakdown.map((row) => (
+                              <tr key={row.set_name} className="hover:bg-slate-800/40">
+                                <td className="p-2.5 font-semibold text-white">{row.set_name}</td>
+                                <td className="p-2.5 text-right font-mono text-slate-300">{Number(row.raw_count || 0).toLocaleString()}</td>
+                                <td className="p-2.5 text-right font-mono text-emerald-300">{fmtCurrency(row.raw_value)}</td>
+                                <td className="p-2.5 text-right font-mono text-slate-300">{Number(row.graded_count || 0).toLocaleString()}</td>
+                                <td className="p-2.5 text-right font-mono text-amber-300">{fmtCurrency(row.graded_value)}</td>
+                                <td className="p-2.5 text-right font-mono text-slate-200">{Number(row.total_count || 0).toLocaleString()}</td>
+                                <td className="p-2.5 text-right font-mono font-bold text-sky-300">{fmtCurrency(row.total_value)}</td>
+                                <td className="p-2.5 text-right font-mono">
+                                  {Number(row.unvalued_count || 0) > 0 ? (
+                                    <span className="text-amber-300 font-semibold">{Number(row.unvalued_count).toLocaleString()}</span>
+                                  ) : (
+                                    <span className="text-slate-500">0</span>
+                                  )}
+                                </td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                    )}
                   </div>
                 </div>
-              </div>
-            )}
+              );
+            })()}
 
             {/* 21. GENERAL SETTINGS — FULL-WIDTH DYNAMIC COLLAGE LAYOUT */}
             {activePage === 'general_settings' && (() => {

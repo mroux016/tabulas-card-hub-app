@@ -1610,6 +1610,206 @@ def save_listing_drafts_df(df: pd.DataFrame) -> pd.DataFrame:
     return out
 
 
+def _read_drafts_for_delete(path: Path) -> pd.DataFrame:
+    if not path.exists():
+        return pd.DataFrame(columns=LISTING_DRAFTS_COLUMNS)
+    df = pd.read_csv(path, dtype=str, keep_default_na=False)
+    for c in LISTING_DRAFTS_COLUMNS:
+        if c not in df.columns:
+            df[c] = ""
+    return df[LISTING_DRAFTS_COLUMNS]
+
+
+def delete_listing_drafts_bulk(draft_ids, drafts_path=None) -> dict:
+    """Atomically removes multiple listing drafts (by Draft_ID) in a single write.
+
+    Only touches Listing_Drafts.csv (or `drafts_path`); never inventory files.
+    """
+    path = Path(drafts_path) if drafts_path else Path(LISTING_DRAFTS_FILE)
+    ids: list = []
+    for d in (draft_ids or []):
+        s = str(d).strip()
+        if s and s not in ids:
+            ids.append(s)
+    df = _read_drafts_for_delete(path)
+    existing = set(df["Draft_ID"].astype(str).str.strip())
+    deleted_ids = [i for i in ids if i in existing]
+    missing_ids = [i for i in ids if i not in existing]
+    if deleted_ids:
+        keep = ~df["Draft_ID"].astype(str).str.strip().isin(deleted_ids)
+        df = df[keep].reset_index(drop=True)
+        atomic_write_text(path, df.to_csv(index=False), encoding="utf-8-sig")
+    return {
+        "success": bool(deleted_ids),
+        "deleted_ids": deleted_ids,
+        "deleted_count": len(deleted_ids),
+        "missing_ids": missing_ids,
+        "remaining_count": int(len(df)),
+    }
+
+
+def delete_listing_draft(draft_id: str, drafts_path=None) -> dict:
+    """Atomically deletes a single listing draft by Draft_ID."""
+    did = str(draft_id or "").strip()
+    res = delete_listing_drafts_bulk([did] if did else [], drafts_path=drafts_path)
+    if res["deleted_count"] > 0:
+        return {"success": True, "deleted_id": did, "remaining_count": res["remaining_count"]}
+    return {
+        "success": False,
+        "not_found": True,
+        "error": f"Listing draft not found: {did}" if did else "No draft id provided",
+        "deleted_id": did,
+        "remaining_count": res["remaining_count"],
+    }
+
+
+# ------------------------------------------------------------------------------
+# GRADING RECOMMENDATION FILTERS (pure)
+# ------------------------------------------------------------------------------
+def _rec_get(rec: dict, *keys, default=""):
+    for k in keys:
+        if k in rec and rec[k] is not None and str(rec[k]).strip() != "":
+            return rec[k]
+    return default
+
+
+def _rec_num(v) -> Optional[float]:
+    if v is None:
+        return None
+    m = re.search(r"-?\d+(?:\.\d+)?", str(v).replace(",", "").replace("$", ""))
+    return float(m.group(0)) if m else None
+
+
+def _rec_net_profit(rec: dict) -> Optional[float]:
+    return _rec_num(_rec_get(rec, "Max_Net_Gain", "max_net_gain", "net_profit", "Net_Profit", "net_gain", default=None))
+
+
+def _rec_roi_pct(rec: dict) -> Optional[float]:
+    direct = _rec_num(_rec_get(rec, "ROI_Pct", "roi_pct", "ROI", "roi", "Max_ROI_Pct", default=None))
+    if direct is not None:
+        return direct
+    net = _rec_net_profit(rec)
+    base = _rec_num(_rec_get(rec, "Raw_Price", "raw_price", "raw_value", default=None))
+    if net is not None and base and base > 0:
+        return net / base * 100.0
+    return None
+
+
+def _rec_grader(rec: dict) -> str:
+    g = str(_rec_get(rec, "Best_Grader", "best_grader", "grader", "Grader", default="")).strip()
+    u = g.upper()
+    if u in ("PSA", "BGS"):
+        return u
+    if u in ("", "RAW", "HOLD", "HOLD RAW", "NONE"):
+        return "Hold Raw"
+    return g
+
+
+def _rec_grade_str(rec: dict) -> str:
+    return str(_rec_get(rec, "Est_Grade", "est_grade", "Est_Grade_Label", default="")).strip()
+
+
+def _rec_grade_for(rec: dict, company: str) -> Optional[float]:
+    key = "Est_PSA" if company == "PSA" else "Est_BGS"
+    v = _rec_num(_rec_get(rec, key, key.lower(), default=None))
+    if v is None:
+        v = _rec_num(_rec_grade_str(rec))
+    return v
+
+
+def _rec_matches_grade(rec: dict, est_grade: str) -> bool:
+    spec = str(est_grade or "").strip()
+    if not spec or spec.lower() == "all":
+        return True
+    m = re.match(r"^(PSA|BGS)\s*(\d+(?:\.\d+)?)(\+?)$", spec, re.I)
+    if m:
+        company, target, plus = m.group(1).upper(), float(m.group(2)), bool(m.group(3))
+        val = _rec_grade_for(rec, company)
+        if val is None:
+            return False
+        return val >= target if plus else abs(val - target) < 1e-9 or (company == "PSA" and val >= target and target >= 10)
+    if spec.endswith("+") and _rec_num(spec) is not None:
+        val = _rec_num(_rec_grade_str(rec))
+        return val is not None and val >= float(_rec_num(spec))
+    gs = _rec_grade_str(rec)
+    if gs.lower() == spec.lower():
+        return True
+    a, b = _rec_num(gs), _rec_num(spec)
+    return a is not None and b is not None and abs(a - b) < 1e-9
+
+
+def filter_grading_recommendations(recs, filters: Optional[dict] = None) -> dict:
+    """Pure filter over grading recommendation records (Inventory-style fields:
+    Player, Set, Subset/Subset_Parallel/Parallel, Est_Grade/Est_PSA/Est_BGS,
+    Best_Grader, Max_Net_Gain, optional ROI_Pct, Raw_Price).
+    Snake/camel aliases are tolerated for reads; records are returned unmodified.
+    """
+    recs = [r for r in (recs or []) if isinstance(r, dict)]
+    f = filters or {}
+
+    def _s(k):
+        return str(f.get(k) if f.get(k) is not None else "").strip()
+
+    def _active(v):
+        return bool(v) and v.lower() != "all"
+
+    player = _s("player").lower()
+    set_name = _s("set_name")
+    subset = _s("subset")
+    est_grade = _s("est_grade")
+    grader = _s("grader")
+    min_net = _rec_num(f.get("min_net_profit")) if f.get("min_net_profit") not in (None, "") else None
+    min_roi = _rec_num(f.get("min_roi_pct")) if f.get("min_roi_pct") not in (None, "") else None
+
+    def _rec_set(r):
+        return str(_rec_get(r, "Set", "set", "set_name", default="")).strip()
+
+    def _rec_subsets(r):
+        vals = [_rec_get(r, k, default="") for k in ("Subset", "subset", "Subset_Parallel", "Parallel", "parallel")]
+        return [str(v).strip() for v in vals if str(v).strip()]
+
+    items = []
+    for r in recs:
+        if player and player not in str(_rec_get(r, "Player", "player", "Player_or_Bundle", default="")).lower():
+            continue
+        if _active(set_name) and _rec_set(r).lower() != set_name.lower():
+            continue
+        if _active(subset) and subset.lower() not in [x.lower() for x in _rec_subsets(r)]:
+            continue
+        if not _rec_matches_grade(r, est_grade):
+            continue
+        if _active(grader) and _rec_grader(r).lower() != grader.lower():
+            continue
+        if min_net is not None:
+            n = _rec_net_profit(r)
+            if n is None or n < min_net:
+                continue
+        if min_roi is not None:
+            ro = _rec_roi_pct(r)
+            if ro is None or ro < min_roi:
+                continue
+        items.append(r)
+
+    def _sorted(vals):
+        return sorted({v for v in vals if v}, key=lambda x: x.lower())
+
+    def _grade_key(g):
+        n = _rec_num(g)
+        return (0, -n, g) if n is not None else (1, 0.0, g)
+
+    return {
+        "items": items,
+        "total_count": len(recs),
+        "filtered_count": len(items),
+        "filter_options": {
+            "sets": _sorted([_rec_set(r) for r in recs]),
+            "subsets": _sorted([s for r in recs for s in _rec_subsets(r)]),
+            "grades": sorted({_rec_grade_str(r) for r in recs if _rec_grade_str(r)}, key=_grade_key),
+            "graders": _sorted([_rec_grader(r) for r in recs]),
+        },
+    }
+
+
 def compute_expense_based_strategy_recommendations(inv_df: pd.DataFrame, cfg: Optional[dict] = None) -> dict:
     """
     Analyzes logged expenses (Inventory/Expenses.csv) against current For-Sale inventory

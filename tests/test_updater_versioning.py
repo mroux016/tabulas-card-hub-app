@@ -41,6 +41,7 @@ def test_app_version_single_source_of_truth_from_changelog_json():
     assert len(releases) >= 13
 
     versions = [r["version"] for r in releases]
+    assert "0.27.0-beta.3" in versions
     assert "0.27.0-beta.2" in versions
     assert "0.27.0-beta.1" in versions
     assert "0.25.0-beta.10" in versions
@@ -50,12 +51,16 @@ def test_app_version_single_source_of_truth_from_changelog_json():
     assert versions[0] == app_version.APP_VERSION
 
     info = app_version.get_current_version_info()
-    assert info["version"] == app_version.APP_VERSION == "0.27.0-beta.2"
+    assert info["version"] == app_version.APP_VERSION == "0.27.0-beta.3"
     assert info["date"] == app_version.APP_RELEASE_DATE == "2026-12-01"
     assert updater.__version__ == app_version.APP_VERSION
     assert "Features & Improvements" in info["sections"]
     assert "UI & Workflow" in info["sections"]
     assert "Bug Fixes" in info["sections"]
+
+    # Confirm App.jsx APP_VERSION stays synced with CHANGELOG.json / Core/app_version.py
+    app_jsx_text = (Path(__file__).resolve().parent.parent / "App.jsx").read_text(encoding="utf-8-sig")
+    assert f"const APP_VERSION = '{app_version.APP_VERSION}';" in app_jsx_text
 
 
 def test_version_027_beats_legacy_026_beta3_no_false_update_prompt(tmp_path: Path):
