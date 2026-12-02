@@ -166,7 +166,7 @@ def test_inventory_load_save_and_merge_collapse_duplicate_sets(monkeypatch, tmp_
 
     raw_after_save = pd.read_csv(inv_file, dtype=str, keep_default_na=False)
     assert list(raw_after_save["Set"]) == ["2026 Topps Baseball"] * 3
-    assert list(raw_after_save.columns) == INVENTORY_COLUMNS
+    assert list(raw_after_save.columns) == db.EFFECTIVE_INVENTORY_COLUMNS
 
     # merge_inventory_updates_by_sku normalizes incoming Set updates
     upd_df = pd.DataFrame([{"SKU": "1000002", "Set": "2026  Topps\tBaseball "}])

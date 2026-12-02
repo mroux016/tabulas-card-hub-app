@@ -3,6 +3,30 @@
   "product": "Tabulas Card Hub",
   "releases": [
     {
+      "version": "0.27.0-beta.1",
+      "date": "2026-12-01",
+      "title": "Graded Cards Architecture, Update Images with Auto Re-Grade, PaperStream _F/_B Pairing & Zoomable Orphan Matcher",
+      "summary": "Introduces end-to-end Graded Cards support (cert/QR extraction, PSA/BGS cert lookup, raw-vs-graded separation and per-grade grouping, and automatic Label Studio exclusion), adds Update Images and Input Grading Information modals to both Inventory editors, upgrades PaperStream _F/_B pairing with a full-screen zoomable Orphan Matcher, moves Dev Tools back under Settings gated by Developer Mode, and jumps version cleanly to 0.27.0-beta.1 past legacy pre-release tags.",
+      "sections": {
+        "Features & Improvements": [
+          "End-to-End Graded Cards Architecture (Core/graded_cards.py & Core/database.py): Added full graded slab schema (Is_Graded, Grading_Company, Graded_Grade, Cert_Number, Graded_Subgrades, Cert_Lookup_URL, Slab_Verified, Skip_Label), QR/OCR slab cert extraction, PSA/BGS cert lookup with optional PSA Public API token, and strict Raw vs. Graded separation with per-grade grouping (e.g., PSA 10 vs. PSA 9 vs. BGS 9.5).",
+          "Graded Slab Batch Processing: Added Graded Slab (Auto Cert/QR) card size option in Batch Processing and CLI scan ingest to extract cert metadata and automatically skip corner imaging, raw grade estimation, and label printing.",
+          "Update Images with Automatic Re-Grade (POST /api/inventory/update-images): Added Update Images workflow to both Individual and Deep Dive Inventory editors to atomically replace Front/Back scans, refresh _Raw_Originals/, and automatically regenerate corner crops and pre-grades for raw cards (skipping corner imaging and raw grading for graded slabs).",
+          "Input Grading Information (POST /api/inventory/grading-info & POST /api/graded/lookup-cert): Added Input Grading Information modal on both Inventory editors with one-click Lookup Cert auto-fill, BGS subgrades, and optional slab Front/Back uploads to convert returning graded cards into Graded Slabs.",
+          "PaperStream _F/_B Document-Stem Pairing: Prioritized explicit _F/_B (and compact digit-anchored F/B) document-stem pairing ahead of _1/_2 and legacy odd/even pairing so deleting a multifeed never shifts downstream pairs off by one.",
+          "Label Studio Auto-Skip for Graded Slabs: Excluded cert-numbered Graded Cards from SKU/QR label printing by default with a skipped-count indicator and an opt-in Include Graded Cards toggle."
+        ],
+        "UI & Workflow": [
+          "Full-Screen Zoomable Orphan Matcher: Upgraded Match Orphan Scans to a full-screen workspace with wheel/button zoom (50%-400%), click-drag pan, a Flip Side (Front <-> Back) toggle on every orphan, and PaperStream Capture naming tips.",
+          "Dev Tools Back Under Settings (Gated by Dev Mode): Moved categorized Dev Tools & System Diagnostics back inside General Settings and hid it completely whenever Developer Mode is OFF, removing the standalone left-sidebar Dev Tools nav icon.",
+          "Optional PSA Public API Key in Settings: Added a masked local settings panel for optional PSA Public API bearer token configuration."
+        ],
+        "Bug Fixes": [
+          "Resolved false update notifications caused by older GitHub pre-release tags up through v0.26.0-beta.3 by bumping APP_VERSION to 0.27.0-beta.1."
+        ]
+      }
+    },
+    {
       "version": "0.25.0-beta.10",
       "date": "2026-12-01",
       "title": "Mini & Oversized Card Detection, Deep Dive Centering & Revertible Crop Overhaul, and Routine Toast Routing",

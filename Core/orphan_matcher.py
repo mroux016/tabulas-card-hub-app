@@ -26,12 +26,20 @@ ALLOWED_ORPHAN_EXTENSIONS = (".png", ".jpg", ".jpeg")
 _ALLOWED_ORPHAN_EXT_SET = frozenset(ALLOWED_ORPHAN_EXTENSIONS)
 
 RECOMMENDED_SCAN_PATTERN = "scan_$(nnnn)"
+RECOMMENDED_PAPERSTREAM_PATTERN = "<Prefix>_[Document Counter]_[Output Side]"
 PAIRED_PREFIX = "paired_"
 FRONT_ONLY_TOKEN = "FRONT_ONLY"
 
 _EXPLICIT_SIDE_SUFFIX_RE = re.compile(
     r"^(?P<base>.+?)[_\-\s](?P<side>F|B|FRONT|BACK|FRONT[_\-\s]?ONLY|FO)$",
     re.IGNORECASE,
+)
+_COMPACT_SIDE_SUFFIX_RE = re.compile(
+    r"^(?P<base>.*?\d)(?P<side>[FB])$",
+    re.IGNORECASE,
+)
+_DOC_PAGE_SIDE_RE = re.compile(
+    r"^(?P<base>.+?\d)[_\-](?P<side>[12])$",
 )
 _WORD_SIDE_RE = re.compile(r"(?:^|[_\-\s])(front|back)(?:$|[_\-\s])", re.IGNORECASE)
 _TRAILING_INT_RE = re.compile(r"^(?P<prefix>.*?)(?P<num>\d+)$")
@@ -306,14 +314,15 @@ def resolve_orphan_image_path(
 def infer_orphan_side_hint(filename: str, reason: str = "") -> str:
     """
     Infers `"front"`, `"back"`, or `"unknown"` for an orphan scan image using:
-      1. Explicit side suffix/tokens in filename (`_F`/`_B`, `_front`/`_back`, etc.)
+      1. Explicit side suffix/tokens in filename (`_F`/`_B`, `_front`/`_back`, compact `0001F`/`0001B`,
+         and `_1`/`_2` document stems like `PS_0001_1`/`PS_0001_2`)
       2. Pairing reason (`missing_even_back_for_odd_front`, `missing_odd_front_for_even_back`, etc.)
       3. Trailing numeric index parity (`odd -> front`, `even -> back`).
     """
     stem = Path(str(filename or "")).stem
     rsn = str(reason or "").strip().lower()
 
-    # 1. Explicit side suffix in filename stem
+    # 1a. Explicit separator-delimited side suffix in filename stem
     m_suf = _EXPLICIT_SIDE_SUFFIX_RE.match(stem)
     if m_suf:
         tok = m_suf.group("side").strip().upper()
@@ -321,6 +330,16 @@ def infer_orphan_side_hint(filename: str, reason: str = "") -> str:
             return "front"
         if tok in ("B", "BACK"):
             return "back"
+
+    # 1b. Compact digit-anchored PaperStream F/B suffix (e.g., PS_0001F / PS_0001B)
+    m_compact = _COMPACT_SIDE_SUFFIX_RE.match(stem)
+    if m_compact:
+        return "front" if m_compact.group("side").upper() == "F" else "back"
+
+    # 1c. Explicit `_1` / `_2` document-stem suffix (e.g., PS_0001_1 / PS_0001_2)
+    m_doc12 = _DOC_PAGE_SIDE_RE.match(stem)
+    if m_doc12:
+        return "front" if m_doc12.group("side") == "1" else "back"
 
     # 2. Explicit word token ("front" / "back") in stem
     m_word = _WORD_SIDE_RE.search(stem)
@@ -349,12 +368,31 @@ def infer_orphan_side_hint(filename: str, reason: str = "") -> str:
     return "unknown"
 
 
+def _extract_side_overrides(report_paths: list[Path]) -> dict[str, str]:
+    """Reads and merges persisted `orphan_side_overrides` from report JSON files."""
+    overrides: dict[str, str] = {}
+    for rep_path in report_paths:
+        rep_data = _read_report_json_safe(rep_path)
+        if not isinstance(rep_data, dict):
+            continue
+        raw_ov = rep_data.get("orphan_side_overrides")
+        if not isinstance(raw_ov, dict):
+            continue
+        for k, v in raw_ov.items():
+            k_low = str(k or "").strip().lower()
+            v_low = str(v or "").strip().lower()
+            if k_low and v_low in ("front", "back") and k_low not in overrides:
+                overrides[k_low] = v_low
+    return overrides
+
+
 def _inspect_orphan_file_metadata(
     img_path: Path,
     *,
     batch_name: str,
     batch_dir: Path,
     reason: str,
+    side_overrides: Optional[dict[str, str]] = None,
 ) -> dict[str, Any]:
     width: Optional[int] = None
     height: Optional[int] = None
@@ -375,13 +413,23 @@ def _inspect_orphan_file_metadata(
         pass
 
     holder_hint = detect_holder_type(img_path, parent_folder=batch_dir)
-    side_hint = infer_orphan_side_hint(img_path.name, reason=reason)
+    inferred_side_hint = infer_orphan_side_hint(img_path.name, reason=reason)
+    override_side = (side_overrides or {}).get(img_path.name.lower())
+    if override_side in ("front", "back"):
+        side_hint = override_side
+        side_flipped = override_side != inferred_side_hint
+    else:
+        side_hint = inferred_side_hint
+        side_flipped = False
     safe_rel = f"{batch_name}/{img_path.name}"
 
     return {
         "filename": img_path.name,
+        "original_path": str(img_path),
         "rel_path": safe_rel,
         "side_hint": side_hint,
+        "inferred_side_hint": inferred_side_hint,
+        "side_flipped": side_flipped,
         "reason": str(reason or "unrecognized_single_image_naming"),
         "width": width,
         "height": height,
@@ -477,6 +525,7 @@ def list_batch_orphans(
 
     existing_reports = _collect_existing_report_paths(batch_dir, out_batch_dir)
     primary_report_path: Optional[Path] = existing_reports[0] if existing_reports else None
+    side_overrides = _extract_side_overrides(existing_reports)
 
     for rep_path in existing_reports:
         rep_data = _read_report_json_safe(rep_path)
@@ -510,6 +559,7 @@ def list_batch_orphans(
                 batch_name=batch_name,
                 batch_dir=batch_dir,
                 reason=reason,
+                side_overrides=side_overrides,
             )
         )
 
@@ -521,6 +571,7 @@ def list_batch_orphans(
         "paired_count": len(units),
         "report_path": str(primary_report_path) if primary_report_path is not None else None,
         "recommended_pattern": RECOMMENDED_SCAN_PATTERN,
+        "recommended_paperstream_pattern": RECOMMENDED_PAPERSTREAM_PATTERN,
     }
 
 
@@ -616,9 +667,108 @@ def _update_ingest_report_atomic(
     if not isinstance(existing_manual, list):
         existing_manual = []
     report["manual_pairings"] = existing_manual + list(audit_entries)
+
+    # Clean up consumed original filenames from persisted orphan_side_overrides
+    existing_overrides = report.get("orphan_side_overrides")
+    if isinstance(existing_overrides, dict):
+        cleaned_overrides = {
+            str(k).strip().lower(): str(v).strip().lower()
+            for k, v in existing_overrides.items()
+            if str(k or "").strip().lower() not in consumed_originals_low
+            and str(v or "").strip().lower() in ("front", "back")
+        }
+        report["orphan_side_overrides"] = cleaned_overrides
+
     report["updated_at"] = paired_at_iso
 
     atomic_write_json(report_path, report)
+
+
+def flip_orphan_side(
+    batch_name_or_dir: str | Path,
+    filename: str,
+    target_side: Optional[str] = None,
+    *,
+    input_root: Optional[Path] = None,
+    batches_root: Optional[Path] = None,
+) -> dict[str, Any]:
+    """
+    Flips (or explicitly sets) an orphan scan image's side assignment (`"front"` <-> `"back"`)
+    and persists the override atomically in `batch_ingest_report.json` under
+    `orphan_side_overrides[filename.lower()]`.
+    """
+    batch_name, resolved_dir, out_batch_dir = resolve_orphan_batch_dir(
+        batch_name_or_dir,
+        input_root=input_root,
+        batches_root=batches_root,
+    )
+    validated_path = _validate_existing_image_in_batch(resolved_dir, filename)
+    fname_key = validated_path.name.lower()
+
+    existing_reports = _collect_existing_report_paths(resolved_dir, out_batch_dir)
+    side_overrides = _extract_side_overrides(existing_reports)
+
+    # Determine current side from persisted override or live inferred side hint
+    if fname_key in side_overrides:
+        previous_side = side_overrides[fname_key]
+    else:
+        live_reason = ""
+        try:
+            _, live_orphans = pair_scan_folder_inputs(resolved_dir)
+            for o in live_orphans:
+                if o.path.name.lower() == fname_key:
+                    live_reason = o.reason
+                    break
+        except Exception:
+            pass
+        previous_side = infer_orphan_side_hint(validated_path.name, reason=live_reason)
+
+    if target_side is not None:
+        ts = str(target_side).strip().lower()
+        if ts not in ("front", "back"):
+            raise ValueError(f"Invalid target_side {target_side!r}; expected 'front' or 'back'.")
+        new_side = ts
+    else:
+        new_side = "back" if previous_side == "front" else "front"
+
+    now_iso = datetime.now().isoformat(timespec="seconds")
+    report_targets = list(existing_reports) if existing_reports else [resolved_dir / "batch_ingest_report.json"]
+
+    for rep_target in report_targets:
+        existing = _read_report_json_safe(rep_target) or {}
+        report: dict[str, Any] = dict(existing)
+        report.setdefault("schema_version", 1)
+        report.setdefault("batch_name", batch_name)
+        report.setdefault("source_folder", str(resolved_dir))
+        report.setdefault("generated_at", now_iso)
+
+        raw_ov = report.get("orphan_side_overrides")
+        ov_map: dict[str, str] = {}
+        if isinstance(raw_ov, dict):
+            for k, v in raw_ov.items():
+                k_low = str(k or "").strip().lower()
+                v_low = str(v or "").strip().lower()
+                if k_low and v_low in ("front", "back"):
+                    ov_map[k_low] = v_low
+        ov_map[fname_key] = new_side
+        report["orphan_side_overrides"] = ov_map
+        report["updated_at"] = now_iso
+        atomic_write_json(rep_target, report)
+
+    refreshed = list_batch_orphans(
+        resolved_dir,
+        input_root=input_root,
+        batches_root=batches_root,
+    )
+
+    return {
+        "success": True,
+        "batch_name": batch_name,
+        "filename": validated_path.name,
+        "previous_side": previous_side,
+        "side_hint": new_side,
+        "orphans": refreshed["orphans"],
+    }
 
 
 def pair_orphan_scans(

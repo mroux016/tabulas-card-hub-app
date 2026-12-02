@@ -2433,7 +2433,7 @@ def run_background_job_from_file(payload_path: Path):
                     locked_set_arg = str(payload.get("locked_set") or "").strip()
                     locked_sub_arg = str(payload.get("locked_subset") or "").strip()
                     _raw_card_size = str(payload.get("card_size") or "auto").strip().lower()
-                    card_size_arg = _raw_card_size if _raw_card_size in ("auto", "standard", "mini", "oversized") else "auto"
+                    card_size_arg = _raw_card_size if _raw_card_size in ("auto", "standard", "mini", "oversized", "graded") else "auto"
                     payload["card_size"] = card_size_arg
                     _worker_log_cb(
                         f"📂 Active batch(es) to ingest/resume: {len(active_batches)} ({total_remaining_units:,} remaining card units) | "
@@ -2537,6 +2537,25 @@ def run_background_job_from_file(payload_path: Path):
                                 extra_completed_keys=list(pinfo.get("completed_keys") or []),
                             )
 
+                        is_graded_batch_arg = (card_size_arg == "graded") or bool(payload.get("is_graded_batch", False))
+                        cert_extractor_cb = None
+                        cert_lookup_cb = None
+                        if is_graded_batch_arg or bool(payload.get("enable_cert_lookup", False)):
+                            try:
+                                from Core.graded_cards import (
+                                    extract_slab_cert_from_image,
+                                    load_graded_settings,
+                                    lookup_graded_cert,
+                                )
+                                cert_extractor_cb = extract_slab_cert_from_image
+                                _psa_tok = str((load_graded_settings(mask_token=False) or {}).get("psa_api_token") or "").strip()
+                                def _cert_lookup_wrapper(company: str, cert_num: str, _tok=_psa_tok):
+                                    return lookup_graded_cert(company, cert_num, api_token=_tok)
+                                cert_lookup_cb = _cert_lookup_wrapper
+                            except Exception:
+                                cert_extractor_cb = None
+                                cert_lookup_cb = None
+
                         process_scan_batch(
                             batch_name=b_name,
                             source_folder=b_dir,
@@ -2554,6 +2573,10 @@ def run_background_job_from_file(payload_path: Path):
                             locked_set=locked_set_arg or None,
                             locked_subset=locked_sub_arg or None,
                             card_size=card_size_arg,
+                            is_graded_batch=is_graded_batch_arg,
+                            cert_extractor_fn=cert_extractor_cb,
+                            cert_lookup_fn=cert_lookup_cb,
+                            enable_cert_lookup=bool(is_graded_batch_arg and cert_lookup_cb is not None),
                             auto_split_flatbed=bool(payload.get("auto_split_flatbed", True)),
                             flatbed_flip_mode=str(payload.get("flatbed_flip_mode", "auto")),
                             progress_callback=_on_scan_card,
@@ -2606,7 +2629,7 @@ def run_background_job_from_file(payload_path: Path):
                     _wait_if_paused_or_raise_stop()
 
                 _raw_ri_size = str(payload.get("card_size") or "auto").strip().lower()
-                card_size_ri = _raw_ri_size if _raw_ri_size in ("auto", "standard", "mini", "oversized") else "auto"
+                card_size_ri = _raw_ri_size if _raw_ri_size in ("auto", "standard", "mini", "oversized", "graded") else "auto"
                 payload["card_size"] = card_size_ri
                 reidentify_batch_cards(
                     batch_dir=b_dir_ri,

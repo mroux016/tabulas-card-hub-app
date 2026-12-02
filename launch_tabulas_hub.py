@@ -2592,6 +2592,11 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
             self._send_json({"success": True, "settings": load_scraper_settings()})
             return
 
+        if route == "/api/graded/settings":
+            from Core.graded_cards import load_graded_settings
+            self._send_json({"success": True, "settings": load_graded_settings(mask_token=True)})
+            return
+
         if route == "/api/scraper/proxies/status":
             from Core.proxy_manager import get_proxies_status
             pool = (load_scraper_settings() or {}).get("scraper_proxy_pool") or []
@@ -3304,13 +3309,42 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
             return
 
         if route == "/api/inventory/card-level":
-            from Core.database import load_inventory_df
+            import pandas as pd
+            from Core.database import group_inventory_with_graded_separation, load_inventory_df
+            from Core.graded_cards import is_card_graded
             from Core.sales_engine import build_card_level_inventory_df
             inv_df = load_inventory_df()
-            cl_df = build_card_level_inventory_df(inv_df, default_retain_qty=1)
+            if inv_df.empty:
+                self._send_json({"rows": [], "totalUniqueCards": 0})
+                return
+            graded_mask = inv_df.apply(lambda r: is_card_graded(r.to_dict()), axis=1)
+            raw_df = inv_df[~graded_mask].copy()
+            graded_df = inv_df[graded_mask].copy()
+            rows_out = []
+            if not raw_df.empty:
+                raw_cl = build_card_level_inventory_df(raw_df, default_retain_qty=1)
+                if not raw_cl.empty:
+                    for rec in raw_cl.to_dict(orient="records"):
+                        rec["Is_Graded"] = "False"
+                        rec["Grading_Company"] = ""
+                        rec["Graded_Grade"] = ""
+                        rec["Graded_Badge"] = ""
+                        rec["Cert_Numbers"] = ""
+                        rows_out.append(rec)
+            if not graded_df.empty:
+                gr_cl = group_inventory_with_graded_separation(graded_df)
+                if not gr_cl.empty:
+                    for rec in gr_cl.to_dict(orient="records"):
+                        # Align common sales_engine column names so existing UI tables render cleanly
+                        rec.setdefault("Owned_Qty", int(rec.get("Total_Owned") or 0))
+                        rec.setdefault("Retain_Qty", 1)
+                        rec.setdefault("Surplus_Qty", max(0, int(rec.get("Total_Owned") or 0) - 1))
+                        rec.setdefault("Avg_Raw_Price", float(rec.get("Avg_Value") or 0.0))
+                        rec.setdefault("Total_Market_Value", float(rec.get("Total_Value") or 0.0))
+                        rows_out.append(rec)
             self._send_json({
-                "rows": cl_df.to_dict(orient="records") if not cl_df.empty else [],
-                "totalUniqueCards": len(cl_df),
+                "rows": rows_out,
+                "totalUniqueCards": len(rows_out),
             })
             return
 
@@ -3395,19 +3429,49 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
             length = 0
         if length > 0:
             raw_bytes = self.rfile.read(length)
-            try:
-                raw_body = raw_bytes.decode("utf-8")
-            except Exception:
-                self._send_json({"success": False, "error": "Invalid JSON body"}, status=400)
-                return
-            if raw_body.strip():
+            ctype_hdr = str(self.headers.get("Content-Type") or "")
+            if "multipart/form-data" in ctype_hdr.lower():
                 try:
-                    payload = json.loads(raw_body)
+                    from email.parser import BytesParser
+                    from email.policy import default as _email_default
+                    msg = BytesParser(policy=_email_default).parsebytes(
+                        f"Content-Type: {ctype_hdr}\r\nMIME-Version: 1.0\r\n\r\n".encode("utf-8") + raw_bytes
+                    )
+                    payload = {"_multipart_files": {}}
+                    if msg.is_multipart():
+                        for part in msg.iter_parts():
+                            disp = part.get_content_disposition()
+                            if disp != "form-data":
+                                continue
+                            field_name = part.get_param("name", header="content-disposition")
+                            file_name = part.get_filename()
+                            if not field_name:
+                                continue
+                            part_bytes = part.get_payload(decode=True) or b""
+                            if file_name:
+                                payload["_multipart_files"][str(field_name)] = {
+                                    "filename": str(file_name),
+                                    "bytes": part_bytes,
+                                }
+                            else:
+                                payload[str(field_name)] = part_bytes.decode("utf-8", errors="replace")
+                except Exception:
+                    self._send_json({"success": False, "error": "Invalid multipart form-data body"}, status=400)
+                    return
+            else:
+                try:
+                    raw_body = raw_bytes.decode("utf-8")
                 except Exception:
                     self._send_json({"success": False, "error": "Invalid JSON body"}, status=400)
                     return
-            else:
-                payload = {}
+                if raw_body.strip():
+                    try:
+                        payload = json.loads(raw_body)
+                    except Exception:
+                        self._send_json({"success": False, "error": "Invalid JSON body"}, status=400)
+                        return
+                else:
+                    payload = {}
         else:
             payload = {}
 
@@ -3961,11 +4025,157 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                 self._send_json({"success": False, "error": str(e)}, status=500)
             return
 
+        def _extract_upload_bytes_and_ext(p_dict: dict, side: str) -> tuple[Optional[bytes], str]:
+            mp_files = p_dict.get("_multipart_files") if isinstance(p_dict.get("_multipart_files"), dict) else {}
+            mp_entry = mp_files.get(side) or mp_files.get(f"{side}_file") or mp_files.get(f"{side}File")
+            if isinstance(mp_entry, dict) and mp_entry.get("bytes"):
+                fn = str(mp_entry.get("filename") or f"{side}.png")
+                ext = Path(fn).suffix.lower() or ".png"
+                if ext not in (".png", ".jpg", ".jpeg", ".webp"):
+                    ext = ".png"
+                return bytes(mp_entry["bytes"]), ext
+            b64_raw = str(
+                p_dict.get(f"{side}Base64")
+                or p_dict.get(f"{side}_base64")
+                or p_dict.get(f"{side}DataUrl")
+                or ""
+            ).strip()
+            if not b64_raw:
+                return None, ".png"
+            fn_raw = str(p_dict.get(f"{side}FileName") or p_dict.get(f"{side}_filename") or "").strip()
+            ext = Path(fn_raw).suffix.lower() if fn_raw else ""
+            if "," in b64_raw and b64_raw.lower().startswith("data:"):
+                hdr, b64_data = b64_raw.split(",", 1)
+                if not ext:
+                    if "jpeg" in hdr.lower() or "jpg" in hdr.lower():
+                        ext = ".jpg"
+                    else:
+                        ext = ".png"
+            else:
+                b64_data = b64_raw
+            if ext not in (".png", ".jpg", ".jpeg"):
+                ext = ".png"
+            try:
+                import base64 as _b64
+                return _b64.b64decode(b64_data), ext
+            except Exception:
+                return None, ext
+
+        if route == "/api/inventory/update-images" and isinstance(payload, dict):
+            from Core.database import replace_inventory_card_images
+            sku_v = str(payload.get("sku") or payload.get("SKU") or "").strip()
+            f_bytes, f_ext = _extract_upload_bytes_and_ext(payload, "front")
+            b_bytes, b_ext = _extract_upload_bytes_and_ext(payload, "back")
+            raw_rerun = payload.get("rerunGrading", payload.get("rerun_grading", True))
+            if isinstance(raw_rerun, str):
+                rerun_flag = raw_rerun.strip().lower() not in ("false", "0", "no")
+            else:
+                rerun_flag = bool(raw_rerun)
+            res_upd = replace_inventory_card_images(
+                sku=sku_v,
+                front_bytes=f_bytes,
+                back_bytes=b_bytes,
+                front_ext=f_ext,
+                back_ext=b_ext,
+                rerun_grading=rerun_flag,
+            )
+            if res_upd.get("success"):
+                _log_ui_action_to_file(
+                    "Inventory",
+                    f"Updated {' & '.join(res_upd.get('replaced_sides') or [])} Image(s) — SKU {sku_v}",
+                    f"graded={res_upd.get('is_graded')} | skipped_grading={res_upd.get('skipped_grading')}",
+                )
+                self._send_json(res_upd)
+            else:
+                self._send_json(res_upd, status=400)
+            return
+
+        if route == "/api/graded/lookup-cert" and isinstance(payload, dict):
+            from Core.graded_cards import load_graded_settings, lookup_graded_cert
+            company_v = str(payload.get("company") or payload.get("gradingCompany") or "PSA").strip()
+            cert_v = str(payload.get("certNumber") or payload.get("cert_number") or payload.get("cert") or "").strip()
+            tok_v = str(payload.get("apiToken") or payload.get("api_token") or "").strip()
+            if not tok_v:
+                tok_v = str((load_graded_settings(mask_token=False) or {}).get("psa_api_token") or "").strip()
+            res_cert = lookup_graded_cert(company=company_v, cert_number=cert_v, api_token=tok_v)
+            self._send_json(res_cert, status=200 if res_cert.get("success") else 400 if not cert_v else 200)
+            return
+
+        if route == "/api/graded/settings" and isinstance(payload, dict):
+            from Core.graded_cards import load_graded_settings, save_graded_settings
+            save_graded_settings(payload)
+            masked = load_graded_settings(mask_token=True)
+            _log_ui_action_to_file(
+                "Settings",
+                "Saved Graded Cert Lookup Settings",
+                f"has_psa_api_token={bool(masked.get('has_psa_api_token'))}",
+            )
+            self._send_json({"success": True, "settings": masked})
+            return
+
+        if route == "/api/inventory/grading-info" and isinstance(payload, dict):
+            from Core.database import apply_grading_info_to_sku
+            sku_v = str(payload.get("sku") or payload.get("SKU") or "").strip()
+            f_bytes, f_ext = _extract_upload_bytes_and_ext(payload, "front")
+            b_bytes, b_ext = _extract_upload_bytes_and_ext(payload, "back")
+            subgrades_in = payload.get("subgrades") if "subgrades" in payload else payload.get("Graded_Subgrades")
+            if isinstance(subgrades_in, str) and subgrades_in.strip().startswith("{"):
+                try:
+                    subgrades_in = json.loads(subgrades_in)
+                except Exception:
+                    pass
+            grading_info = {
+                "Grading_Company": payload.get("company") or payload.get("gradingCompany") or payload.get("Grading_Company") or "",
+                "Graded_Grade": payload.get("grade") or payload.get("gradedGrade") or payload.get("Graded_Grade") or "",
+                "Cert_Number": payload.get("certNumber") or payload.get("cert_number") or payload.get("Cert_Number") or "",
+                "Graded_Subgrades": subgrades_in if subgrades_in is not None else "",
+                "Cert_Lookup_URL": payload.get("certUrl") or payload.get("cert_url") or payload.get("Cert_Lookup_URL") or "",
+                "Slab_Verified": payload.get("slabVerified", payload.get("Slab_Verified", False)),
+                "Estimated_Value": payload.get("estimatedValue") or payload.get("estimated_value") or payload.get("Raw_Price") or "",
+            }
+            res_gr = apply_grading_info_to_sku(
+                sku=sku_v,
+                grading_info=grading_info,
+                front_bytes=f_bytes,
+                back_bytes=b_bytes,
+                front_ext=f_ext,
+                back_ext=b_ext,
+            )
+            if res_gr.get("success"):
+                _log_ui_action_to_file(
+                    "Inventory",
+                    f"Applied Grading Info — SKU {sku_v}",
+                    f"{grading_info['Grading_Company']} {grading_info['Graded_Grade']} #{grading_info['Cert_Number']}",
+                )
+                self._send_json(res_gr)
+            else:
+                self._send_json(res_gr, status=400)
+            return
+
         if route in ("/api/inventory/replace-images", "/api/batches/replace-images") and isinstance(payload, dict):
+            from Core.database import load_inventory_df, replace_inventory_card_images
+            from Core.graded_cards import is_card_graded
             from Core.vision_grader import replace_card_images_from_bytes
             t_type = "inventory" if route == "/api/inventory/replace-images" else "batch"
             sku_v = str(payload.get("sku") or "").strip()
             b_name = str(payload.get("batchName") or "").strip()
+            # Guard graded inventory SKUs so corner imaging & raw pre-grading are always skipped
+            if t_type == "inventory" and sku_v and not str(payload.get("pdfBase64") or "").strip():
+                inv_chk = load_inventory_df()
+                hit_rows = inv_chk[inv_chk["SKU"].astype(str).str.strip() == sku_v] if not inv_chk.empty else inv_chk
+                if not hit_rows.empty and is_card_graded(hit_rows.iloc[0].to_dict()):
+                    f_bytes, f_ext = _extract_upload_bytes_and_ext(payload, "front")
+                    b_bytes, b_ext = _extract_upload_bytes_and_ext(payload, "back")
+                    res_rep = replace_inventory_card_images(
+                        sku=sku_v,
+                        front_bytes=f_bytes,
+                        back_bytes=b_bytes,
+                        front_ext=f_ext,
+                        back_ext=b_ext,
+                        rerun_grading=False,
+                    )
+                    self._send_json(res_rep, status=200 if res_rep.get("success") else 400)
+                    return
             res_rep = replace_card_images_from_bytes(
                 target_type=t_type,
                 sku=sku_v,
@@ -4391,6 +4601,37 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                 self._send_json({"ok": False, "success": False, "error": str(exc)}, status=500)
             return
 
+        if route == "/api/batches/flip-orphan-side" and isinstance(payload, dict):
+            from Core.orphan_matcher import flip_orphan_side
+            b_name = str(payload.get("batch") or payload.get("batchName") or payload.get("batch_name") or "").strip()
+            fname = str(payload.get("filename") or payload.get("file") or "").strip()
+            target_side = payload.get("targetSide") if "targetSide" in payload else payload.get("target_side")
+            if not b_name or not fname:
+                self._send_json({"ok": False, "success": False, "error": "batchName and filename are required."}, status=400)
+                return
+            try:
+                res_flip = flip_orphan_side(
+                    b_name,
+                    fname,
+                    target_side=str(target_side).strip().lower() if target_side else None,
+                    input_root=INPUT_PATH,
+                    batches_root=BATCHES_DIR,
+                )
+                for item in res_flip.get("orphans") or []:
+                    fn_i = str(item.get("filename") or "")
+                    item["preview_url"] = (
+                        f"/api/batches/orphan-image?batch={_url_quote(res_flip['batch_name'], safe='')}"
+                        f"&file={_url_quote(fn_i, safe='')}"
+                    )
+                self._send_json({"ok": True, **res_flip})
+            except ValueError as exc:
+                self._send_json({"ok": False, "success": False, "error": str(exc)}, status=400)
+            except FileNotFoundError as exc:
+                self._send_json({"ok": False, "success": False, "error": str(exc)}, status=404)
+            except Exception as exc:
+                self._send_json({"ok": False, "success": False, "error": str(exc)}, status=500)
+            return
+
         if route == "/api/batches/split-flatbed" and isinstance(payload, dict):
             from Core.database import find_unarchived_scan_batches
             from Core.flatbed_splitter import stage_flatbed_pdfs_for_review
@@ -4512,7 +4753,7 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                 job_payload["card_size"] = payload.get("card_size")
             if "card_size" in job_payload:
                 _cs_norm = str(job_payload.get("card_size") or "auto").strip().lower()
-                job_payload["card_size"] = _cs_norm if _cs_norm in ("auto", "standard", "mini", "oversized") else "auto"
+                job_payload["card_size"] = _cs_norm if _cs_norm in ("auto", "standard", "mini", "oversized", "graded") else "auto"
             res_job = cli.start_or_queue_background_job(
                 job_type=str(payload.get("jobType") or "tcdb_scrape"),
                 title=str(payload.get("title") or "Background Job"),
@@ -4755,12 +4996,14 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                 self._send_json({"success": True, "pdfName": pdf_p.name, "pdfUrl": f"/static/labels/{pdf_p.name}", "cardsPrinted": 1, "pagesRendered": 1, "printedSkus": []})
                 return
 
+            from Core.graded_cards import is_card_graded
             from Core.label_engine import resolve_template_spec
             inv_df = load_inventory_df()
             reprint_mode = str(payload.get("reprintMode") or "unprinted_only")
             source_batch = str(payload.get("sourceBatch") or "").strip()
             exact_skus = [str(s).strip() for s in (payload.get("exactSkus") or []) if str(s).strip()]
             reprint_skus = _expand_sku_tokens(payload.get("reprintSkus") or payload.get("skus") or [])
+            include_graded = bool(payload.get("includeGraded") or payload.get("include_graded") or False)
 
             if exact_skus and not inv_df.empty:
                 inv_by_sku = inv_df.drop_duplicates(subset=["SKU"], keep="first").set_index("SKU")
@@ -4783,6 +5026,32 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                     target_df = inv_df[inv_df["SKU"].isin(reprint_skus)].copy()
                 else:
                     target_df = unprinted_df
+
+            skipped_graded_count = 0
+            if not include_graded and not target_df.empty:
+                def _should_skip_label_row(r_series) -> bool:
+                    rd = r_series.to_dict()
+                    if is_card_graded(rd):
+                        return True
+                    return str(rd.get("Skip_Label") or "").strip().lower() in ("true", "1", "yes")
+                skip_mask = target_df.apply(_should_skip_label_row, axis=1)
+                skipped_graded_count = int(skip_mask.sum())
+                if skipped_graded_count > 0:
+                    target_df = target_df[~skip_mask].copy()
+
+            if target_df.empty and skipped_graded_count > 0:
+                self._send_json({
+                    "success": True,
+                    "pdfName": "",
+                    "pdfUrl": "",
+                    "cardsPrinted": 0,
+                    "pagesRendered": 0,
+                    "printedSkus": [],
+                    "skippedGradedCount": skipped_graded_count,
+                    "skipped_graded_count": skipped_graded_count,
+                    "message": f"{skipped_graded_count} graded card(s) excluded (cert-numbered).",
+                })
+                return
 
             used_by_page_raw = payload.get("usedCellsByPage") if isinstance(payload.get("usedCellsByPage"), dict) else {}
             has_multipage_skips = any(int(k) > 1 and len(v or []) > 0 for k, v in used_by_page_raw.items() if str(k).isdigit())
@@ -4807,6 +5076,8 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                     "cardsPrinted": res_lbl["cards_printed"],
                     "pagesRendered": res_lbl["pages_rendered"],
                     "printedSkus": res_lbl["printed_skus"],
+                    "skippedGradedCount": skipped_graded_count,
+                    "skipped_graded_count": skipped_graded_count,
                 })
                 return
 
@@ -4873,6 +5144,8 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                 "cardsPrinted": len(all_printed_skus),
                 "pagesRendered": pages_cnt,
                 "printedSkus": all_printed_skus,
+                "skippedGradedCount": skipped_graded_count,
+                "skipped_graded_count": skipped_graded_count,
             })
             return
 

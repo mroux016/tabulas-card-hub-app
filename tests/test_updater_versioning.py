@@ -41,6 +41,7 @@ def test_app_version_single_source_of_truth_from_changelog_json():
     assert len(releases) >= 13
 
     versions = [r["version"] for r in releases]
+    assert "0.27.0-beta.1" in versions
     assert "0.25.0-beta.10" in versions
     assert "0.25.0-beta.9" in versions
     assert "0.25.0-beta.8" in versions
@@ -48,12 +49,53 @@ def test_app_version_single_source_of_truth_from_changelog_json():
     assert versions[0] == app_version.APP_VERSION
 
     info = app_version.get_current_version_info()
-    assert info["version"] == app_version.APP_VERSION == "0.25.0-beta.10"
+    assert info["version"] == app_version.APP_VERSION == "0.27.0-beta.1"
     assert info["date"] == app_version.APP_RELEASE_DATE == "2026-12-01"
     assert updater.__version__ == app_version.APP_VERSION
     assert "Features & Improvements" in info["sections"]
     assert "UI & Workflow" in info["sections"]
     assert "Bug Fixes" in info["sections"]
+
+
+def test_version_027_beats_legacy_026_beta3_no_false_update_prompt(tmp_path: Path):
+    assert app_version.compare_versions("0.27.0-beta.1", "v0.26.0-beta.3") == 1
+    assert app_version.compare_versions("v0.26.0-beta.3", "0.27.0-beta.1") == -1
+    assert updater.is_newer_version("v0.26.0-beta.3", "0.27.0-beta.1") is False
+    assert updater.is_newer_version("0.27.0-beta.1", "v0.26.0-beta.3") is True
+
+    manifest = tmp_path / "CHANGELOG.json"
+    manifest.write_text(
+        json.dumps({
+            "schema_version": 1,
+            "releases": [
+                {
+                    "version": "0.27.0-beta.1",
+                    "date": "2026-12-01",
+                    "title": "Sprint 2",
+                    "sections": {"Features & Improvements": ["Graded cards"]},
+                }
+            ],
+        }),
+        encoding="utf-8",
+    )
+    timeline = updater.build_unified_updater_timeline(
+        cfg={"channel": "beta"},
+        manifest_path=manifest,
+        github_releases=[
+            {
+                "tag_name": "v0.26.0-beta.3",
+                "name": "v0.26.0-beta.3",
+                "prerelease": True,
+                "draft": False,
+                "published_at": "2025-11-24T12:00:00Z",
+                "body": "Legacy beta",
+                "html_url": "https://github.com/org/repo/releases/tag/v0.26.0-beta.3",
+                "assets": [{"name": "tabulas-hub-v0.26.0-beta.3.zip", "url": "https://api.github.com/assets/26"}],
+            }
+        ],
+    )
+    assert timeline["update_available"] is False
+    assert timeline["latest_version"] == "0.27.0-beta.1"
 
 
 def test_semver_ordering_and_comparison():

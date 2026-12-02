@@ -1467,3 +1467,255 @@ def test_notifications_toast_only_routing_and_error_warning_override(tmp_path, m
 
 
 
+
+
+# ==============================================================================
+# SPRINT 2 API REGRESSION TESTS (Graded Cards, Update Images, Labels, Orphans)
+# ==============================================================================
+def _make_png_b64(rgb: tuple[int, int, int], size: tuple[int, int] = (90, 126)) -> str:
+    arr = np.full((size[1], size[0], 3), rgb, dtype=np.uint8)
+    buf = io.BytesIO()
+    Image.fromarray(arr).save(buf, format="PNG")
+    return "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
+
+
+def test_sprint2_graded_settings_and_lookup_cert_api(tmp_path, monkeypatch):
+    import Core.config as cfg
+    import Core.graded_cards as gc_mod
+    import launch_tabulas_hub as hub
+
+    monkeypatch.setattr(cfg, "DATA_DIR", tmp_path / "Data")
+    monkeypatch.setattr(cfg, "LOGS_DIR", tmp_path / "Logs")
+    monkeypatch.setattr(hub, "_log_ui_action_to_file", lambda *_a, **_kw: None)
+
+    st_p, res_p = _invoke_post(hub, "/api/graded/settings", {"psa_api_token": "secret_psa_token_123456"})
+    assert st_p == 200 and res_p["success"] is True
+    assert res_p["settings"]["has_psa_api_token"] is True
+    assert "secret_psa_token_123456" not in str(res_p["settings"])
+
+    st_g, res_g = _invoke_get(hub, "/api/graded/settings")
+    assert st_g == 200 and res_g["settings"]["has_psa_api_token"] is True
+    assert "secret_psa_token_123456" not in str(res_g["settings"])
+
+    captured = {}
+
+    def _fake_lookup(company: str, cert_number: str, api_token: str = "", **_kw):
+        captured["company"] = company
+        captured["cert_number"] = cert_number
+        captured["api_token"] = api_token
+        return {
+            "success": True,
+            "company": "PSA",
+            "cert_number": cert_number,
+            "grade": "10",
+            "player": "Shohei Ohtani",
+            "cert_url": f"https://www.psacard.com/cert/{cert_number}",
+            "verified": True,
+            "error": "",
+        }
+
+    monkeypatch.setattr(gc_mod, "lookup_graded_cert", _fake_lookup)
+    st_l, res_l = _invoke_post(hub, "/api/graded/lookup-cert", {"company": "PSA", "certNumber": "84729103"})
+    assert st_l == 200 and res_l["success"] is True
+    assert res_l["grade"] == "10"
+    assert captured["api_token"] == "secret_psa_token_123456"
+
+
+def test_sprint2_update_images_and_grading_info_endpoints(tmp_path, monkeypatch):
+    import Core.config as cfg
+    import Core.database as db
+    import Core.vision_grader as vg
+    import launch_tabulas_hub as hub
+    import pandas as pd
+
+    inv_dir = tmp_path / "Data" / "Inventory_Management"
+    inv_csv = inv_dir / "Inventory.csv"
+    reviewed_dir = tmp_path / "_My_Collection"
+    diag_dir = tmp_path / "Cache" / "Grading_Diagnostics"
+    inv_dir.mkdir(parents=True, exist_ok=True)
+    reviewed_dir.mkdir(parents=True, exist_ok=True)
+    diag_dir.mkdir(parents=True, exist_ok=True)
+
+    monkeypatch.setattr(db, "INVENTORY_DIR", inv_dir)
+    monkeypatch.setattr(db, "INVENTORY_FILE", inv_csv)
+    monkeypatch.setattr(db, "REVIEWED_CARDS_DIR", reviewed_dir)
+    monkeypatch.setattr(db, "ensure_directories", lambda: None)
+    monkeypatch.setattr(cfg, "CACHE_GRADING_DIAGNOSTICS_DIR", diag_dir)
+    monkeypatch.setattr(hub, "_log_ui_action_to_file", lambda *_a, **_kw: None)
+
+    set_dir = reviewed_dir / "2025_Topps_Test"
+    _make_rgb_image(set_dir / "[2025_Topps_Test]_[Base]_[#1]_[Test_Player]_[1000001]_F.png", (20, 40, 60))
+    _make_rgb_image(set_dir / "[2025_Topps_Test]_[Base]_[#1]_[Test_Player]_[1000001]_B.png", (60, 40, 20))
+
+    df = pd.DataFrame([{
+        "SKU": "1000001",
+        "Status": "In Stock",
+        "Hold_Tag": "For Sale",
+        "Set": "2025 Topps Test",
+        "Subset": "Base",
+        "Card Number": "1",
+        "Player": "Test Player",
+        "Team": "Tigers",
+        "Front_File": "[2025_Topps_Test]_[Base]_[#1]_[Test_Player]_[1000001]_F.png",
+        "Back_File": "[2025_Topps_Test]_[Base]_[#1]_[Test_Player]_[1000001]_B.png",
+        "Corners_File": "",
+        "Label_Printed": "False",
+    }])
+    db.save_inventory_df(df)
+
+    corner_calls = []
+    grade_calls = []
+
+    def _fake_corners(f_im, b_im, **_kw):
+        corner_calls.append(True)
+        return Image.fromarray(np.full((60, 60, 3), (120, 120, 120), dtype=np.uint8))
+
+    def _fake_pregrade(f_im, b_im, **_kw):
+        grade_calls.append(True)
+        return {
+            "Centering_LR": "51/49",
+            "Centering_TB": "50/50",
+            "Sub_Centering": "9.5",
+            "Sub_Corners": "9.5",
+            "Sub_Edges": "9.5",
+            "Sub_Surface": "9.5",
+            "Est_Grade": "PSA 10",
+            "Est_PSA": "10",
+            "Est_BGS": "9.5",
+            "Grading_Notes": "Auto re-graded",
+        }
+
+    monkeypatch.setattr(vg, "build_corners_inspection_sheet", _fake_corners)
+    monkeypatch.setattr(vg, "estimate_card_pregrade", _fake_pregrade)
+
+    # 1. Raw card update-images triggers corner sheet + re-grade
+    st_u1, res_u1 = _invoke_post(hub, "/api/inventory/update-images", {
+        "sku": "1000001",
+        "frontBase64": _make_png_b64((200, 10, 10)),
+        "frontFileName": "new_front.png",
+    })
+    assert st_u1 == 200 and res_u1["success"] is True
+    assert res_u1["is_graded"] is False
+    assert res_u1["skipped_grading"] is False
+    assert len(corner_calls) == 1 and len(grade_calls) == 1
+    assert res_u1["card"]["Est_PSA"] == "10"
+
+    # 2. Convert to Graded Slab via /api/inventory/grading-info
+    st_g1, res_g1 = _invoke_post(hub, "/api/inventory/grading-info", {
+        "sku": "1000001",
+        "company": "PSA",
+        "grade": "10",
+        "certNumber": "99887766",
+        "slabVerified": True,
+    })
+    assert st_g1 == 200 and res_g1["success"] is True
+    assert res_g1["card"]["Is_Graded"] == "True"
+    assert res_g1["card"]["Skip_Label"] == "True"
+    assert res_g1["card"]["Grading_Company"] == "PSA"
+    assert res_g1["card"]["Graded_Grade"] == "10"
+    assert res_g1["card"]["Est_PSA"] == ""
+
+    # 3. Updating images on a Graded SKU skips corner imaging and raw pre-grading
+    st_u2, res_u2 = _invoke_post(hub, "/api/inventory/update-images", {
+        "sku": "1000001",
+        "backBase64": _make_png_b64((10, 200, 10)),
+        "backFileName": "slab_back.png",
+    })
+    assert st_u2 == 200 and res_u2["success"] is True
+    assert res_u2["is_graded"] is True
+    assert res_u2["skipped_grading"] is True
+    assert res_u2["skipped_corner_imaging"] is True
+    assert len(corner_calls) == 1 and len(grade_calls) == 1
+
+
+def test_sprint2_card_level_separation_and_label_exclusion(tmp_path, monkeypatch):
+    import Core.database as db
+    import Core.label_engine as le
+    import launch_tabulas_hub as hub
+    import pandas as pd
+
+    inv_dir = tmp_path / "Data" / "Inventory_Management"
+    inv_csv = inv_dir / "Inventory.csv"
+    labels_dir = inv_dir / "Labels"
+    inv_dir.mkdir(parents=True, exist_ok=True)
+    labels_dir.mkdir(parents=True, exist_ok=True)
+
+    monkeypatch.setattr(db, "INVENTORY_DIR", inv_dir)
+    monkeypatch.setattr(db, "INVENTORY_FILE", inv_csv)
+    monkeypatch.setattr(db, "REVIEWED_CARDS_DIR", tmp_path / "_My_Collection")
+    monkeypatch.setattr(db, "ensure_directories", lambda: None)
+    monkeypatch.setattr(hub, "LABELS_OUTPUT_DIR", labels_dir)
+    monkeypatch.setattr(hub, "_log_ui_action_to_file", lambda *_a, **_kw: None)
+
+    df = pd.DataFrame([
+        {"SKU": "1000001", "Set": "2025 Topps", "Subset": "Base", "Card Number": "1", "Player": "Aaron Judge", "Label_Printed": "False", "Is_Graded": "False"},
+        {"SKU": "1000002", "Set": "2025 Topps", "Subset": "Base", "Card Number": "1", "Player": "Aaron Judge", "Label_Printed": "False", "Is_Graded": "True", "Grading_Company": "PSA", "Graded_Grade": "10", "Cert_Number": "11111111", "Skip_Label": "True"},
+        {"SKU": "1000003", "Set": "2025 Topps", "Subset": "Base", "Card Number": "1", "Player": "Aaron Judge", "Label_Printed": "False", "Is_Graded": "True", "Grading_Company": "PSA", "Graded_Grade": "9", "Cert_Number": "22222222", "Skip_Label": "True"},
+        {"SKU": "1000004", "Set": "2025 Topps", "Subset": "Base", "Card Number": "1", "Player": "Aaron Judge", "Label_Printed": "False", "Is_Graded": "True", "Grading_Company": "BGS", "Graded_Grade": "9.5", "Cert_Number": "33333333", "Skip_Label": "True"},
+    ])
+    db.save_inventory_df(df)
+
+    # 1. GET /api/inventory/card-level separates Raw + PSA 10 + PSA 9 + BGS 9.5 into 4 distinct rows
+    st_cl, res_cl = _invoke_get(hub, "/api/inventory/card-level")
+    assert st_cl == 200
+    assert res_cl["totalUniqueCards"] == 4
+    badges = {(r.get("Is_Graded"), r.get("Grading_Company"), r.get("Graded_Grade")) for r in res_cl["rows"]}
+    assert ("False", "", "") in badges
+    assert ("True", "PSA", "10") in badges
+    assert ("True", "PSA", "9") in badges
+    assert ("True", "BGS", "9.5") in badges
+
+    # 2. POST /api/labels/generate excludes graded cards by default
+    printed_capture = []
+
+    def _fake_gen_pdf(target_df, **_kw):
+        skus = target_df["SKU"].astype(str).tolist()
+        printed_capture.append(skus)
+        out_p = labels_dir / "mock_labels.pdf"
+        out_p.write_bytes(b"%PDF-1.4\n")
+        return {"output_pdf_path": str(out_p), "cards_printed": len(skus), "pages_rendered": 1, "printed_skus": skus}
+
+    monkeypatch.setattr(le, "generate_labels_pdf", _fake_gen_pdf)
+
+    st_lb1, res_lb1 = _invoke_post(hub, "/api/labels/generate", {"mode": "production", "reprintMode": "unprinted_only"})
+    assert st_lb1 == 200 and res_lb1["success"] is True
+    assert res_lb1["skippedGradedCount"] == 3
+    assert res_lb1["printedSkus"] == ["1000001"]
+
+    # 3. Opt-in includeGraded=True includes all 4
+    st_lb2, res_lb2 = _invoke_post(hub, "/api/labels/generate", {"mode": "production", "reprintMode": "unprinted_only", "includeGraded": True})
+    assert st_lb2 == 200 and res_lb2["success"] is True
+    assert res_lb2["skippedGradedCount"] == 0
+    assert len(res_lb2["printedSkus"]) == 4
+
+
+def test_sprint2_flip_orphan_side_api_with_paperstream_fb(tmp_path, monkeypatch):
+    import launch_tabulas_hub as hub
+
+    in_root = tmp_path / "Incoming_Scans"
+    b_root = tmp_path / "Batches"
+    batch_dir = in_root / "PS_Batch_01"
+    batch_dir.mkdir(parents=True, exist_ok=True)
+    b_root.mkdir(parents=True, exist_ok=True)
+
+    _make_rgb_image(batch_dir / "PS_0001_F.png", (20, 80, 140))
+    _make_rgb_image(batch_dir / "PS_0001_B.png", (140, 80, 20))
+    _make_rgb_image(batch_dir / "PS_0003_F.png", (90, 90, 90))  # orphan front
+
+    monkeypatch.setattr(hub, "INPUT_PATH", in_root)
+    monkeypatch.setattr(hub, "BATCHES_DIR", b_root)
+    monkeypatch.setattr(hub, "_log_ui_action_to_file", lambda *_a, **_kw: None)
+
+    st_get, res_get = _invoke_get(hub, "/api/batches/orphans?batch=PS_Batch_01")
+    assert st_get == 200
+    assert res_get["orphan_count"] == 1
+    assert res_get["orphans"][0]["filename"] == "PS_0003_F.png"
+    assert res_get["orphans"][0]["side_hint"] == "front"
+
+    st_flip, res_flip = _invoke_post(hub, "/api/batches/flip-orphan-side", {
+        "batchName": "PS_Batch_01",
+        "filename": "PS_0003_F.png",
+    })
+    assert st_flip == 200 and res_flip["success"] is True
+    assert res_flip["side_hint"] == "back"
+    assert res_flip["orphans"][0]["side_hint"] == "back"
