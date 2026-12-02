@@ -2432,9 +2432,12 @@ def run_background_job_from_file(payload_path: Path):
                     total_units_all = max(1, total_remaining_units)
                     locked_set_arg = str(payload.get("locked_set") or "").strip()
                     locked_sub_arg = str(payload.get("locked_subset") or "").strip()
+                    _raw_card_size = str(payload.get("card_size") or "auto").strip().lower()
+                    card_size_arg = _raw_card_size if _raw_card_size in ("auto", "standard", "mini", "oversized") else "auto"
+                    payload["card_size"] = card_size_arg
                     _worker_log_cb(
                         f"📂 Active batch(es) to ingest/resume: {len(active_batches)} ({total_remaining_units:,} remaining card units) | "
-                        f"Locked Set: {locked_set_arg or 'Auto'} | Locked Subset: {locked_sub_arg or 'Auto'}"
+                        f"Locked Set: {locked_set_arg or 'Auto'} | Locked Subset: {locked_sub_arg or 'Auto'} | Card Size: {card_size_arg}"
                     )
 
                     # Fast-load individual Set Checklist CSV when a Set is pre-selected (<0.2s vs full Master Checklist!)
@@ -2550,6 +2553,7 @@ def run_background_job_from_file(payload_path: Path):
                             default_raw_price=float(payload.get("default_raw_price", 1.00)),
                             locked_set=locked_set_arg or None,
                             locked_subset=locked_sub_arg or None,
+                            card_size=card_size_arg,
                             auto_split_flatbed=bool(payload.get("auto_split_flatbed", True)),
                             flatbed_flip_mode=str(payload.get("flatbed_flip_mode", "auto")),
                             progress_callback=_on_scan_card,
@@ -2601,12 +2605,16 @@ def run_background_job_from_file(payload_path: Path):
                     _worker_log_cb(msg_l)
                     _wait_if_paused_or_raise_stop()
 
+                _raw_ri_size = str(payload.get("card_size") or "auto").strip().lower()
+                card_size_ri = _raw_ri_size if _raw_ri_size in ("auto", "standard", "mini", "oversized") else "auto"
+                payload["card_size"] = card_size_ri
                 reidentify_batch_cards(
                     batch_dir=b_dir_ri,
                     target_mode=str(payload.get("target_mode", "flagged_and_suspect")),
                     selected_skus=rem_sel_skus if raw_sel_skus else (payload.get("selected_skus") or []),
                     locked_set=payload.get("locked_set") or None,
                     locked_subset=payload.get("locked_subset") or None,
+                    card_size=card_size_ri,
                     log_cb=_worker_log_cb,
                     progress_callback=_on_reid_card,
                 )

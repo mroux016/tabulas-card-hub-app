@@ -49,6 +49,8 @@
     "black": {
       "label": "Black",
       "synonyms": [
+        "mini black border",
+        "black border",
         "midnight black",
         "pitch black",
         "matte black",
@@ -63,6 +65,8 @@
     "gold": {
       "label": "Gold",
       "synonyms": [
+        "mini gold border",
+        "gold border",
         "yellow gold",
         "rose gold",
         "gold mirror",

@@ -1219,4 +1219,251 @@ def test_orphan_pairing_endpoints_list_preview_and_atomic_pair(tmp_path, monkeyp
     assert len(report_data["manual_pairings"]) == 2
 
 
+def test_sprint15_grading_endpoints_save_only_auto_inner_crop_revert_and_mirror_rotate(tmp_path, monkeypatch):
+    """Covers Sprint 1.5 grading endpoints:
+      - POST /api/grading/flag-error (holder_edge_false_positive, no auto-reprocess)
+      - POST /api/grading/update-geometry (reprocess=False default vs True)
+      - POST /api/grading/auto-inner-box (strictly inside outer box, never mutates outer)
+      - POST /api/grading/apply-uniform-crop & POST /api/grading/revert-raw-image
+      - POST /api/grading/micro-rotate-image (mirror_opposite_side=True vs False)
+    """
+    import importlib
+    import numpy as np
+    import pandas as pd
+    from PIL import Image
+
+    base_dir = tmp_path / "base"
+    set_lib = tmp_path / "set_lib"
+    archive_dir = tmp_path / "archive"
+    (base_dir / "Data" / "Inventory_Management").mkdir(parents=True, exist_ok=True)
+    (base_dir / "Cache").mkdir(parents=True, exist_ok=True)
+    set_name = "2024 Topps Allen Ginter"
+
+    monkeypatch.setenv("CARDS_BASE_DIR", str(base_dir))
+    monkeypatch.setenv("TABULAS_SET_LIBRARY_DIR", str(set_lib))
+    monkeypatch.setenv("TABULAS_ARCHIVE_DIR", str(archive_dir))
+
+    import Core.config as cfg
+    import Core.database as db
+    import Core.image_deskew as ideskew
+    import Core.vision_grader as vg
+    importlib.reload(cfg)
+    importlib.reload(db)
+    importlib.reload(vg)
+    importlib.reload(ideskew)
+    cfg.ensure_directories()
+
+    rev_dir = cfg.REVIEWED_CARDS_DIR / cfg.sanitize_filename_part(set_name)
+    rev_dir.mkdir(parents=True, exist_ok=True)
+
+    import launch_tabulas_hub as hub
+    monkeypatch.setattr(hub, "_log_ui_action_to_file", lambda *_a, **_kw: None)
+
+    # Create synthetic card-on-scanner-bed images with clear outer border + inner artwork frame
+    def _make_card_scan(path: Path, inner_rgb: tuple[int, int, int]):
+        arr = np.full((600, 440, 3), 236, dtype=np.uint8)
+        arr[60:540, 60:380] = (248, 245, 238)
+        arr[60:64, 60:380] = (45, 45, 50)
+        arr[536:540, 60:380] = (45, 45, 50)
+        arr[60:540, 60:64] = (45, 45, 50)
+        arr[60:540, 376:380] = (45, 45, 50)
+        arr[104:496, 96:344] = inner_rgb
+        Image.fromarray(arr, mode="RGB").save(path, format="PNG")
+
+    sku = "1009915"
+    f_path = rev_dir / f"{sku}_F.png"
+    b_path = rev_dir / f"{sku}_B.png"
+    _make_card_scan(f_path, (35, 95, 165))
+    _make_card_scan(b_path, (130, 80, 55))
+    orig_front_bytes = f_path.read_bytes()
+    orig_back_bytes = b_path.read_bytes()
+
+    inv_row = {col: "" for col in cfg.INVENTORY_COLUMNS}
+    inv_row.update({
+        "SKU": sku,
+        "Status": "In Stock",
+        "Hold_Tag": "For Sale",
+        "Set": set_name,
+        "Subset": "Mini",
+        "Card Number": "101",
+        "Player": "Test Player",
+        "Front_File": f_path.name,
+        "Back_File": b_path.name,
+        "Est_PSA": "9",
+        "Est_BGS": "9.0",
+        "Sub_Centering": "9.0",
+        "Sub_Corners": "9.0",
+        "Sub_Edges": "9.0",
+        "Sub_Surface": "9.0",
+    })
+    db.save_inventory_df(pd.DataFrame([inv_row]))
+
+    # Seed initial diagnostics
+    st_insp, res_insp = _invoke_post(hub, "/api/grading/inspect-card", {
+        "targetType": "inventory",
+        "sku": sku,
+    })
+    assert st_insp == 200 and res_insp["success"] is True
+
+    # 1. POST /api/grading/flag-error with holder_edge_false_positive must NOT trigger full estimate_card_pregrade
+    pregrade_calls = {"n": 0}
+    real_est = vg.estimate_card_pregrade
+
+    def _spy_est(*a, **kw):
+        pregrade_calls["n"] += 1
+        return real_est(*a, **kw)
+
+    monkeypatch.setattr(vg, "estimate_card_pregrade", _spy_est)
+    st_flag, res_flag = _invoke_post(hub, "/api/grading/flag-error", {
+        "targetType": "inventory",
+        "sku": sku,
+        "errorType": "holder_edge_false_positive",
+        "side": "Front",
+        "notes": "Semi-rigid weld seam",
+    })
+    assert st_flag == 200 and res_flag["success"] is True
+    assert res_flag.get("reprocessed") is False
+    assert pregrade_calls["n"] == 0
+
+    # 2. POST /api/grading/update-geometry defaults to save-only (reprocess=False)
+    st_geom, res_geom = _invoke_post(hub, "/api/grading/update-geometry", {
+        "targetType": "inventory",
+        "sku": sku,
+        "side": "Front",
+        "outer_card_rect": [0.1364, 0.10, 0.7273, 0.80],
+        "inner_frame_rect": [0.2182, 0.1733, 0.5636, 0.6533],
+    })
+    assert st_geom == 200 and res_geom["success"] is True
+    assert res_geom.get("reprocessed") is False
+    assert pregrade_calls["n"] == 0
+
+    # 3. POST /api/grading/auto-inner-box places inner strictly inside saved outer without mutating outer
+    saved_outer = [0.1364, 0.10, 0.7273, 0.80]
+    st_ib, res_ib = _invoke_post(hub, "/api/grading/auto-inner-box", {
+        "targetType": "inventory",
+        "sku": sku,
+        "side": "Front",
+        "outer_card_rect": saved_outer,
+        "card_size": "standard",
+        "save": True,
+    })
+    assert st_ib == 200 and res_ib["success"] is True
+    assert res_ib["outer_card_rect"] == saved_outer
+    ib = res_ib["inner_design_rect"]
+    assert len(ib) == 4
+    assert ib[0] >= saved_outer[0] and ib[1] >= saved_outer[1]
+    assert ib[0] + ib[2] <= saved_outer[0] + saved_outer[2] + 1e-4
+    assert ib[1] + ib[3] <= saved_outer[1] + saved_outer[3] + 1e-4
+    assert pregrade_calls["n"] == 0
+
+    # 4. POST /api/grading/apply-uniform-crop + POST /api/grading/revert-raw-image
+    st_crop, res_crop = _invoke_post(hub, "/api/grading/apply-uniform-crop", {
+        "targetType": "inventory",
+        "sku": sku,
+        "side": "Both",
+        "card_size": "standard",
+    })
+    assert st_crop == 200 and res_crop["success"] is True
+    assert res_crop["has_raw_original"] is True
+    assert isinstance(res_crop.get("imageCacheBust"), int)
+    assert f_path.read_bytes() != orig_front_bytes
+
+    st_rev, res_rev = _invoke_post(hub, "/api/grading/revert-raw-image", {
+        "targetType": "inventory",
+        "sku": sku,
+        "side": "Both",
+    })
+    assert st_rev == 200 and res_rev["success"] is True
+    assert res_rev["has_raw_original"] is True
+    assert f_path.read_bytes() == orig_front_bytes
+    assert b_path.read_bytes() == orig_back_bytes
+
+    # 5. POST /api/grading/micro-rotate-image with mirror_opposite_side=True rotates Front +5.5 & Back -5.5
+    st_rot, res_rot = _invoke_post(hub, "/api/grading/micro-rotate-image", {
+        "targetType": "inventory",
+        "sku": sku,
+        "side": "Front",
+        "angle_deg": 5.5,
+        "mirror_opposite_side": True,
+    })
+    assert st_rot == 200 and res_rot["success"] is True
+    assert res_rot["mirrored"] is True
+    assert res_rot["mirroredSide"] == "Back"
+    assert abs(float(res_rot["mirroredAngleDeg"]) - (-5.5)) <= 0.05
+    assert isinstance(res_rot.get("frontCacheBust"), int) and isinstance(res_rot.get("backCacheBust"), int)
+    assert f_path.read_bytes() != orig_front_bytes
+    assert b_path.read_bytes() != orig_back_bytes
+
+    # 6. Independent rotation (mirror_opposite_side=False) rotates Front only, leaving Back untouched
+    back_before_indep = b_path.read_bytes()
+    st_ind, res_ind = _invoke_post(hub, "/api/grading/micro-rotate-image", {
+        "targetType": "inventory",
+        "sku": sku,
+        "side": "Front",
+        "angle_deg": -2.0,
+        "mirror_opposite_side": False,
+    })
+    assert st_ind == 200 and res_ind["success"] is True
+    assert res_ind["mirrored"] is False
+    assert b_path.read_bytes() == back_before_indep
+
+
+def test_notifications_toast_only_routing_and_error_warning_override(tmp_path, monkeypatch):
+    """Routine toast_only notifications archive in history while bypassing unread inbox;
+    errors & warnings always override toast_only and route into the inbox."""
+    import Core.config as cfg
+    import launch_tabulas_hub as hub
+
+    notif_csv = tmp_path / "Notifications_History.csv"
+    monkeypatch.setattr(cfg, "NOTIFICATIONS_HISTORY_CSV", notif_csv)
+    monkeypatch.setattr(hub, "_log_ui_action_to_file", lambda *_a, **_kw: None)
+
+    # 1. Routine edit toast_only=True -> archived in history, excluded from inbox notifications
+    st1, r1 = _invoke_post(hub, "/api/notifications", {
+        "Category": "Grading",
+        "Title": "Centering Saved (Front)",
+        "Message": "Saved centering box.",
+        "Severity": "success",
+        "toast_only": True,
+    })
+    assert st1 == 200 and r1["success"] is True
+    assert r1["notification"]["Toast_Only"] == "True"
+    assert r1["notification"]["Inbox"] == "False"
+
+    # 2. Error with toast_only=True -> forced into Inbox
+    st2, r2 = _invoke_post(hub, "/api/notifications", {
+        "Category": "System",
+        "Title": "Save Failed",
+        "Message": "Disk write failed.",
+        "Severity": "error",
+        "toast_only": True,
+    })
+    assert st2 == 200 and r2["success"] is True
+    assert r2["notification"]["Toast_Only"] == "False"
+    assert r2["notification"]["Inbox"] == "True"
+
+    # 3. Warning with toast_only=True -> forced into Inbox
+    st3, r3 = _invoke_post(hub, "/api/notifications", {
+        "Category": "Scraper",
+        "Title": "Cloudflare Prompt",
+        "Message": "Verify challenge.",
+        "Severity": "warning",
+        "toast_only": True,
+    })
+    assert st3 == 200 and r3["success"] is True
+    assert r3["notification"]["Toast_Only"] == "False"
+    assert r3["notification"]["Inbox"] == "True"
+
+    # 4. GET /api/notifications returns only the 2 inbox items in `notifications` and all 3 in `history`
+    st_get, data_get = _invoke_get(hub, "/api/notifications")
+    assert st_get == 200
+    assert len(data_get["notifications"]) == 2
+    assert len(data_get["history"]) == 3
+    inbox_titles = {n["Title"] for n in data_get["notifications"]}
+    assert inbox_titles == {"Save Failed", "Cloudflare Prompt"}
+    hist_titles = {n["Title"] for n in data_get["history"]}
+    assert hist_titles == {"Centering Saved (Front)", "Save Failed", "Cloudflare Prompt"}
+
+
+
 

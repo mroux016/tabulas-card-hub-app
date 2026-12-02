@@ -1453,6 +1453,496 @@ class ZeroShotParallelInferencer:
         return results
 
 
+# ==============================================================================
+# CARD SIZE-FAMILY CLASSIFICATION, FILTERING & MINI BACK DISAMBIGUATION
+# ==============================================================================
+_FRAMED_STANDARD_RE = re.compile(
+    r"(?<!\w)(?:framed\s+mini|framed\s+silk|framed\s+cloth|rip\s+cards?|full[\s\-]+size)(?!\w)",
+    re.IGNORECASE,
+)
+_OVERSIZED_RE = re.compile(
+    r"(?<!\w)(?:oversized|5\s*\"?\s*x\s*7\s*\"?|box\s*loader|boxloader|box\s*topper|boxtopper|jumbo)(?!\w)",
+    re.IGNORECASE,
+)
+_UNFRAMED_MINI_RE = re.compile(
+    r"(?<!\w)(?:minis?|a\s*&\s*g\s+back|brooklyn\s+back|no\s+number|chrome\s+mini|tobacco|t206|topps\s+206)(?!\w)",
+    re.IGNORECASE,
+)
+
+
+def classify_subset_size_family(subset_name: str, set_name: str = "") -> str:
+    """
+    Classifies a trading-card subset (with optional set context) into its physical
+    card size family: ``"mini"``, ``"oversized"``, or ``"standard"``.
+
+    Rules:
+      - Framed Minis (``framed mini``, ``framed silk``, ``framed cloth``, ``rip card``,
+        ``full-size``) -> ``"standard"`` (physical 2.5" x 3.5" frame).
+      - Oversized (``oversized``, ``5x7``, ``5"x7"``, ``5 x 7``, ``boxloader``,
+        ``box topper``, ``boxtopper``, ``jumbo``) -> ``"oversized"``.
+      - Unframed Minis (``mini``, ``a&g back``, ``brooklyn back``, ``no number``,
+        ``chrome mini``, ``tobacco``, ``t206``, ``topps 206``) -> ``"mini"``.
+      - Default -> ``"standard"``.
+    """
+    sub = str(subset_name or "").strip().lower()
+    st = str(set_name or "").strip().lower()
+    combined = f"{sub} {st}".strip()
+    if not combined:
+        return "standard"
+
+    # 1. Framed minis, rip cards, and explicit full-size cards are physically standard size
+    if _FRAMED_STANDARD_RE.search(sub) or _FRAMED_STANDARD_RE.search(combined):
+        return "standard"
+    if "framed" in sub and any(tok in sub for tok in ("mini", "silk", "cloth")):
+        return "standard"
+
+    # 2. Oversized / 5x7 / boxloaders / jumbo
+    if _OVERSIZED_RE.search(sub) or _OVERSIZED_RE.search(combined):
+        return "oversized"
+
+    # 3. Unframed Minis & tobacco-size cards
+    if _UNFRAMED_MINI_RE.search(sub) or _UNFRAMED_MINI_RE.search(combined):
+        return "mini"
+
+    return "standard"
+
+
+def filter_candidates_by_card_size(
+    candidates: Any,
+    effective_card_size: str,
+    size_confidence: float = 1.0,
+    explicit_override: bool = False,
+    subset_col: str = "Subset",
+    set_col: str = "Set",
+) -> Any:
+    """
+    Filters candidate checklist rows / dicts / subset names by physical card size family.
+
+    - Explicit override (``explicit_override=True``) always applies filtering.
+    - In automatic mode (``explicit_override=False``), filtering applies only when
+      ``size_confidence >= 0.75``.
+    - ``"mini"``: restricts strictly to Mini-family subsets when any exist.
+    - ``"standard"``: excludes Mini-only and Oversized-only subsets when standard
+      candidates exist.
+    - ``"oversized"``: restricts to Oversized subsets when any exist.
+    """
+    eff = str(effective_card_size or "auto").strip().lower()
+    if eff not in ("mini", "standard", "oversized"):
+        return candidates
+    if not explicit_override and float(size_confidence or 0.0) < 0.75:
+        return candidates
+
+    # 1. pandas DataFrame support
+    if hasattr(candidates, "iterrows") and hasattr(candidates, "columns"):
+        if len(candidates) == 0:
+            return candidates
+        cols = set(candidates.columns)
+        active_sub_col = subset_col if subset_col in cols else ("Subset_Parallel" if "Subset_Parallel" in cols else None)
+        if active_sub_col is None:
+            return candidates
+        has_set_col = set_col in cols
+
+        mask: list[bool] = []
+        for _, row in candidates.iterrows():
+            sub_val = str(row.get(active_sub_col, "") or "")
+            set_val = str(row.get(set_col, "") or "") if has_set_col else ""
+            fam = classify_subset_size_family(sub_val, set_val)
+            mask.append(fam == eff)
+
+        if any(mask):
+            return candidates.loc[mask].copy()
+        return candidates
+
+    # 2. Sequence of dicts or subset name strings
+    if isinstance(candidates, (list, tuple)):
+        if not candidates:
+            return list(candidates)
+        filtered: list[Any] = []
+        for item in candidates:
+            if isinstance(item, dict):
+                sub_val = str(
+                    item.get(subset_col)
+                    or item.get("Subset_Parallel")
+                    or item.get("subset")
+                    or item.get("subset_name")
+                    or ""
+                )
+                set_val = str(item.get(set_col) or item.get("set_name") or item.get("set") or "")
+            else:
+                sub_val = str(item or "")
+                set_val = ""
+            if classify_subset_size_family(sub_val, set_val) == eff:
+                filtered.append(item)
+        return filtered if filtered else list(candidates)
+
+    return candidates
+
+
+def _load_rgb_image_any(src: Any) -> Optional[np.ndarray]:
+    """Loads a PIL Image, numpy ndarray, or filesystem path into an RGB uint8 array."""
+    if src is None:
+        return None
+    if isinstance(src, (str, Path)):
+        p = Path(src)
+        if not p.exists() or not p.is_file():
+            return None
+        try:
+            if Image is not None:
+                with Image.open(p) as im:
+                    return _ensure_rgb_uint8(im)
+            bgr = cv2.imread(str(p), cv2.IMREAD_COLOR)
+            if bgr is None:
+                return None
+            return cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+        except Exception:
+            return None
+    try:
+        return _ensure_rgb_uint8(src)
+    except Exception:
+        return None
+
+
+def _extract_back_visual_signature(rgb: np.ndarray) -> dict[str, np.ndarray]:
+    """
+    Computes a compact, deterministic visual descriptor for a card Back image:
+      - ``color_hist``: L2-normalized HSV + LAB color histogram
+      - ``border_vec``: L2-normalized outer-perimeter color/tone descriptor
+      - ``spatial_vec``: L2-normalized 4x6 grid mean LAB + edge-energy layout vector
+    """
+    resized = cv2.resize(rgb, (96, 144), interpolation=cv2.INTER_AREA)
+    hsv = cv2.cvtColor(resized, cv2.COLOR_RGB2HSV)
+    lab = cv2.cvtColor(resized, cv2.COLOR_RGB2LAB).astype(np.float32)
+
+    # 1. Color histograms (HSV + LAB)
+    h_hist = cv2.calcHist([hsv], [0], None, [18], [0, 180]).flatten()
+    s_hist = cv2.calcHist([hsv], [1], None, [8], [0, 256]).flatten()
+    v_hist = cv2.calcHist([hsv], [2], None, [8], [0, 256]).flatten()
+    l_hist = cv2.calcHist([lab.astype(np.uint8)], [0], None, [8], [0, 256]).flatten()
+    a_hist = cv2.calcHist([lab.astype(np.uint8)], [1], None, [12], [0, 256]).flatten()
+    b_hist = cv2.calcHist([lab.astype(np.uint8)], [2], None, [12], [0, 256]).flatten()
+    color_hist = _l2_normalize(np.concatenate([h_hist, s_hist, v_hist, l_hist, a_hist, b_hist]).astype(np.float32))
+
+    # 2. Outer perimeter border tone (12% strips)
+    h_px, w_px = resized.shape[:2]
+    bh = max(4, int(round(h_px * 0.12)))
+    bw = max(4, int(round(w_px * 0.12)))
+    strips = np.concatenate(
+        [
+            lab[:bh, :, :].reshape(-1, 3),
+            lab[h_px - bh :, :, :].reshape(-1, 3),
+            lab[bh : h_px - bh, :bw, :].reshape(-1, 3),
+            lab[bh : h_px - bh, w_px - bw :, :].reshape(-1, 3),
+        ],
+        axis=0,
+    )
+    b_mean = strips.mean(axis=0) / 255.0
+    b_std = strips.std(axis=0) / 128.0
+    border_rgb_strips = np.concatenate(
+        [
+            resized[:bh, :, :].reshape(-1, 3),
+            resized[h_px - bh :, :, :].reshape(-1, 3),
+            resized[bh : h_px - bh, :bw, :].reshape(-1, 3),
+            resized[bh : h_px - bh, w_px - bw :, :].reshape(-1, 3),
+        ],
+        axis=0,
+    ).astype(np.float32)
+    b_rgb_mean = border_rgb_strips.mean(axis=0) / 255.0
+    border_vec = _l2_normalize(np.concatenate([b_mean, b_std, b_rgb_mean]).astype(np.float32))
+
+    # 3. Spatial 4x6 grid mean LAB + Sobel edge magnitude (captures back layout & top-number presence)
+    gray = cv2.cvtColor(resized, cv2.COLOR_RGB2GRAY).astype(np.float32) / 255.0
+    gx = cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3)
+    gy = cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3)
+    edge_mag = np.sqrt(gx * gx + gy * gy)
+
+    grid_feats: list[float] = []
+    rows, cols = 6, 4
+    rh, cw = h_px // rows, w_px // cols
+    for r_i in range(rows):
+        y0, y1 = r_i * rh, (r_i + 1) * rh if r_i < rows - 1 else h_px
+        for c_i in range(cols):
+            x0, x1 = c_i * cw, (c_i + 1) * cw if c_i < cols - 1 else w_px
+            cell_lab = lab[y0:y1, x0:x1, :].mean(axis=(0, 1)) / 255.0
+            cell_edge = float(edge_mag[y0:y1, x0:x1].mean())
+            grid_feats.extend([float(cell_lab[0]), float(cell_lab[1]), float(cell_lab[2]), cell_edge])
+    spatial_vec = _l2_normalize(np.asarray(grid_feats, dtype=np.float32))
+
+    return {
+        "color_hist": color_hist,
+        "border_vec": border_vec,
+        "spatial_vec": spatial_vec,
+        "mean_rgb": resized.astype(np.float32).mean(axis=(0, 1)),
+    }
+
+
+def _compare_back_signatures(sig_a: dict[str, np.ndarray], sig_b: dict[str, np.ndarray]) -> float:
+    c_sim = max(0.0, _cosine_sim_1d(sig_a["color_hist"], sig_b["color_hist"]))
+    b_sim = max(0.0, _cosine_sim_1d(sig_a["border_vec"], sig_b["border_vec"]))
+    s_sim = max(0.0, _cosine_sim_1d(sig_a["spatial_vec"], sig_b["spatial_vec"]))
+    # Penalize large global RGB shifts so distinct back tints (e.g. red Brooklyn vs cream A&G vs white) separate sharply
+    rgb_diff = float(np.linalg.norm(sig_a["mean_rgb"] - sig_b["mean_rgb"])) / 441.673
+    rgb_sim = max(0.0, 1.0 - rgb_diff)
+    return float(np.clip(0.40 * c_sim + 0.20 * b_sim + 0.25 * s_sim + 0.15 * rgb_sim, 0.0, 1.0))
+
+
+def _collect_back_refs_for_subset(
+    subset_name: str,
+    template_catalog: Optional[dict],
+    reviewed_by_card: Optional[dict],
+    set_name: str = "",
+    card_number: str = "",
+    max_refs: int = 4,
+) -> list[Any]:
+    """Collects back reference images/paths for a candidate subset from reviewed cards and template catalog."""
+    refs: list[Any] = []
+    seen_keys: set[str] = set()
+    sub_norm = _norm_subset_key(subset_name)
+    s_key = Core.config.canonical_set_key(set_name) if set_name else ""
+    n_cnum = Core.config.norm(str(card_number or "").lstrip("#")) if card_number else ""
+
+    def _add_ref(obj: Any):
+        if obj is None or len(refs) >= max_refs:
+            return
+        if isinstance(obj, (str, Path)):
+            s_p = str(obj).strip()
+            if not s_p or s_p in seen_keys:
+                return
+            seen_keys.add(s_p)
+            refs.append(s_p)
+        else:
+            refs.append(obj)
+
+    def _sub_matches(cand_sub: str) -> bool:
+        if _norm_subset_key(cand_sub) == sub_norm:
+            return True
+        if set_name:
+            try:
+                return Core.config.canonical_subset_key(cand_sub, set_name) == Core.config.canonical_subset_key(subset_name, set_name)
+            except Exception:
+                return False
+        return False
+
+    # 1. Reviewed cards (same scanner/lighting) — exact card first, then subset peers
+    if isinstance(reviewed_by_card, dict) and reviewed_by_card:
+        exact_keys = []
+        if s_key and n_cnum:
+            exact_keys.append((s_key, n_cnum))
+        if set_name and card_number:
+            exact_keys.append((set_name, str(card_number).lstrip("#")))
+        for ek in exact_keys:
+            for item in reviewed_by_card.get(ek, []) or []:
+                if isinstance(item, (list, tuple)) and len(item) >= 5 and _sub_matches(str(item[0])):
+                    _add_ref(item[4])
+                elif isinstance(item, dict) and _sub_matches(str(item.get("subset") or item.get("Subset") or "")):
+                    _add_ref(item.get("back_path") or item.get("back_img"))
+
+        if len(refs) < max_refs and s_key:
+            for k_rc, items in reviewed_by_card.items():
+                if len(refs) >= max_refs:
+                    break
+                if isinstance(k_rc, tuple) and len(k_rc) >= 1 and str(k_rc[0]) == s_key:
+                    for item in items or []:
+                        if len(refs) >= max_refs:
+                            break
+                        if isinstance(item, (list, tuple)) and len(item) >= 5 and _sub_matches(str(item[0])):
+                            _add_ref(item[4])
+                        elif isinstance(item, dict) and _sub_matches(str(item.get("subset") or item.get("Subset") or "")):
+                            _add_ref(item.get("back_path") or item.get("back_img"))
+
+    # 2. Template catalog (supports both full set->subset->cards schema and simple subset->img/path schema)
+    if isinstance(template_catalog, dict) and template_catalog and len(refs) < max_refs:
+        # Check direct subset mapping first (e.g. {"Mini A&G Back": Path(...) or PIL.Image})
+        for k_sub, val in template_catalog.items():
+            if len(refs) >= max_refs:
+                break
+            if isinstance(k_sub, str) and _sub_matches(k_sub):
+                if isinstance(val, dict):
+                    if "back_path" in val or "back_img" in val:
+                        _add_ref(val.get("back_path") or val.get("back_img"))
+                    for bp in val.get("back_paths", []) or []:
+                        _add_ref(bp)
+                    cards_map = val.get("cards")
+                    if isinstance(cards_map, dict):
+                        if n_cnum and n_cnum in cards_map:
+                            for rec in cards_map.get(n_cnum, []) or []:
+                                if isinstance(rec, dict):
+                                    _add_ref(rec.get("back_path") or rec.get("back_img"))
+                        for c_recs in cards_map.values():
+                            if len(refs) >= max_refs:
+                                break
+                            for rec in c_recs or []:
+                                if isinstance(rec, dict):
+                                    _add_ref(rec.get("back_path") or rec.get("back_img"))
+                elif isinstance(val, (list, tuple)):
+                    for item in val:
+                        _add_ref(item)
+                else:
+                    _add_ref(val)
+
+        # Check set-keyed catalog (canonical_set_key or raw set_name)
+        set_buckets: list[dict] = []
+        if s_key and isinstance(template_catalog.get(s_key), dict):
+            set_buckets.append(template_catalog[s_key])
+        if set_name and set_name != s_key and isinstance(template_catalog.get(set_name), dict):
+            set_buckets.append(template_catalog[set_name])
+
+        for sb in set_buckets:
+            for t_sub, t_bkt in sb.items():
+                if len(refs) >= max_refs:
+                    break
+                if not isinstance(t_sub, str) or not _sub_matches(t_sub):
+                    continue
+                if isinstance(t_bkt, dict):
+                    if "back_path" in t_bkt or "back_img" in t_bkt:
+                        _add_ref(t_bkt.get("back_path") or t_bkt.get("back_img"))
+                    for bp in t_bkt.get("back_paths", []) or []:
+                        _add_ref(bp)
+                    cards_map = t_bkt.get("cards")
+                    if isinstance(cards_map, dict):
+                        # Exact card number first
+                        for cn_k in (n_cnum, str(card_number or "").lstrip("#")):
+                            if cn_k and cn_k in cards_map:
+                                for rec in cards_map.get(cn_k, []) or []:
+                                    if isinstance(rec, dict):
+                                        _add_ref(rec.get("back_path") or rec.get("back_img"))
+                        # Fallback to subset-level peer backs (shared design across Mini back variations)
+                        for c_recs in cards_map.values():
+                            if len(refs) >= max_refs:
+                                break
+                            for rec in c_recs or []:
+                                if isinstance(rec, dict):
+                                    _add_ref(rec.get("back_path") or rec.get("back_img"))
+                elif isinstance(t_bkt, (list, tuple)):
+                    for item in t_bkt:
+                        _add_ref(item)
+                else:
+                    _add_ref(t_bkt)
+
+    return refs
+
+
+def disambiguate_mini_back_variation(
+    back_img: Any,
+    candidate_subsets: list[str] | tuple[str, ...],
+    template_catalog: Optional[dict] = None,
+    set_name: str = "",
+    card_number: str = "",
+    reviewed_by_card: Optional[dict] = None,
+) -> dict[str, Any]:
+    """
+    Disambiguates Mini card variations that share identical Fronts (e.g. ``Mini``,
+    ``Mini A&G Back``, ``Mini No Number``, ``Mini Brooklyn Back``) by comparing the
+    cropped Back image against candidate Back reference templates/embeddings, with
+    color-histogram & border-tone visual similarity fallback.
+
+    Returns::
+
+        {
+            "best_subset": str,
+            "scores": dict[str, float],
+            "confidence": float,
+            "used_back_templates": bool,
+        }
+    """
+    dedup_cands: list[str] = []
+    seen_c: set[str] = set()
+    for c in candidate_subsets or []:
+        s_c = str(c or "").strip()
+        if s_c and s_c.lower() not in seen_c:
+            seen_c.add(s_c.lower())
+            dedup_cands.append(s_c)
+
+    if not dedup_cands:
+        return {"best_subset": "", "scores": {}, "confidence": 0.0, "used_back_templates": False}
+    if len(dedup_cands) == 1:
+        return {
+            "best_subset": dedup_cands[0],
+            "scores": {dedup_cands[0]: 1.0},
+            "confidence": 1.0,
+            "used_back_templates": False,
+        }
+
+    q_rgb = _load_rgb_image_any(back_img)
+    if q_rgb is None or q_rgb.size == 0:
+        return {
+            "best_subset": dedup_cands[0],
+            "scores": {c: 0.0 for c in dedup_cands},
+            "confidence": 0.0,
+            "used_back_templates": False,
+        }
+
+    q_sig = _extract_back_visual_signature(q_rgb)
+
+    scores: dict[str, float] = {}
+    used_back_templates = False
+    for cand in dedup_cands:
+        ref_objs = _collect_back_refs_for_subset(
+            cand,
+            template_catalog=template_catalog,
+            reviewed_by_card=reviewed_by_card,
+            set_name=set_name,
+            card_number=card_number,
+        )
+        sims: list[float] = []
+        for robj in ref_objs:
+            ref_rgb = _load_rgb_image_any(robj)
+            if ref_rgb is None or ref_rgb.size == 0:
+                continue
+            ref_sig = _extract_back_visual_signature(ref_rgb)
+            sims.append(_compare_back_signatures(q_sig, ref_sig))
+        if sims:
+            used_back_templates = True
+            sims.sort(reverse=True)
+            top_k = sims[:2]
+            scores[cand] = round(float(sum(top_k) / len(top_k)), 4)
+
+    if used_back_templates:
+        for cand in dedup_cands:
+            scores.setdefault(cand, 0.0)
+        ranked = sorted(scores.items(), key=lambda kv: kv[1], reverse=True)
+        best_sub, top_s = ranked[0]
+        second_s = ranked[1][1] if len(ranked) > 1 else 0.0
+        margin = max(0.0, top_s - second_s)
+        confidence = round(float(np.clip(0.55 * top_s + 0.45 * min(1.0, margin * 4.0), 0.0, 1.0)), 4)
+        return {
+            "best_subset": best_sub,
+            "scores": scores,
+            "confidence": confidence,
+            "used_back_templates": True,
+        }
+
+    # Heuristic color/border-tone fallback when no back reference templates are available
+    mean_rgb = q_sig["mean_rgb"]
+    r_m, g_m, b_m = float(mean_rgb[0]), float(mean_rgb[1]), float(mean_rgb[2])
+    red_bias = max(0.0, (r_m - max(g_m, b_m)) / 255.0)
+    warm_sepia = max(0.0, ((r_m + g_m) * 0.5 - b_m) / 255.0)
+    light_neutral = max(0.0, 1.0 - (max(r_m, g_m, b_m) - min(r_m, g_m, b_m)) / 255.0)
+
+    for cand in dedup_cands:
+        cl = cand.lower()
+        if "brooklyn" in cl:
+            sc = 0.40 + 0.50 * red_bias
+        elif "a&g" in cl or "a & g" in cl:
+            sc = 0.40 + 0.45 * warm_sepia
+        elif "no number" in cl:
+            sc = 0.35 + 0.30 * light_neutral
+        else:
+            sc = 0.42 + 0.35 * light_neutral
+        scores[cand] = round(float(np.clip(sc, 0.0, 0.90)), 4)
+
+    ranked = sorted(scores.items(), key=lambda kv: kv[1], reverse=True)
+    best_sub, top_s = ranked[0]
+    second_s = ranked[1][1] if len(ranked) > 1 else 0.0
+    margin = max(0.0, top_s - second_s)
+    confidence = round(float(np.clip(0.35 * top_s + 0.45 * min(1.0, margin * 3.0), 0.0, 0.65)), 4)
+    return {
+        "best_subset": best_sub,
+        "scores": scores,
+        "confidence": confidence,
+        "used_back_templates": False,
+    }
+
+
 __all__ = [
     "COLOR_DIM",
     "DEFAULT_TAXONOMY_PATH",
@@ -1463,6 +1953,9 @@ __all__ = [
     "ParallelTaxonomyMatch",
     "PatchEmbeddingExtractor",
     "ZeroShotParallelInferencer",
+    "classify_subset_size_family",
     "decompose_parallel_name",
+    "disambiguate_mini_back_variation",
+    "filter_candidates_by_card_size",
     "load_parallel_taxonomy",
 ]

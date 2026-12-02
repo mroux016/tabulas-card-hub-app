@@ -47,10 +47,16 @@ from Core.market_engine import (
     compute_tier_aware_roi_and_recommendation,
     load_grading_tiers_cache,
 )
+from Core.parallel_inference import (
+    classify_subset_size_family,
+    disambiguate_mini_back_variation,
+    filter_candidates_by_card_size,
+)
 
 # ==============================================================================
 # 0. CONSTANTS & DATA STRUCTURES
 # ==============================================================================
+VALID_CARD_SIZE_MODES = ("auto", "standard", "mini", "oversized")
 HOLDER_TYPES = ("penny_sleeve", "toploader", "semi_rigid", "flatbed")
 HOLDER_BADGE_CODES = {
     "penny_sleeve": "PS",
@@ -822,6 +828,268 @@ def _call_with_supported_kwargs(fn: Callable, /, *args, **kwargs):
         return fn(*args, **kwargs)
 
 
+def _normalize_card_size_mode(value: Any) -> str:
+    """Normalizes a user/API card_size setting into 'auto' | 'standard' | 'mini' | 'oversized'."""
+    s = str(value or "auto").strip().lower()
+    if s in VALID_CARD_SIZE_MODES:
+        return s
+    return "auto"
+
+
+def _fallback_detect_card_size_class(
+    front_img: Image.Image,
+    back_img: Optional[Image.Image] = None,
+    front_box: Optional[tuple[int, int, int, int]] = None,
+    back_box: Optional[tuple[int, int, int, int]] = None,
+    holder_box: Optional[tuple[int, int, int, int]] = None,
+    dpi: Optional[int] = None,
+    card_size_hint: str = "auto",
+) -> dict[str, Any]:
+    """Clean fallback card-size detector used when Core.card_geometry.detect_card_size_class is unavailable."""
+    hint = _normalize_card_size_mode(card_size_hint)
+    fw, fh = front_img.size if front_img is not None else (0, 0)
+    if front_box is not None and len(front_box) == 4:
+        x1, y1, x2, y2 = [int(v) for v in front_box]
+        cw = max(1, x2 - x1)
+        ch = max(1, y2 - y1)
+    else:
+        cw, ch = max(1, fw), max(1, fh)
+
+    short_px, long_px = (cw, ch) if cw <= ch else (ch, cw)
+    aspect = round(float(short_px) / float(max(1, long_px)), 4)
+
+    holder_area_ratio = 1.0
+    if holder_box is not None and len(holder_box) == 4:
+        hx1, hy1, hx2, hy2 = [int(v) for v in holder_box]
+        h_area = max(1, (hx2 - hx1) * (hy2 - hy1))
+        holder_area_ratio = round(float(cw * ch) / float(h_area), 4)
+    elif fw > 0 and fh > 0:
+        holder_area_ratio = round(float(cw * ch) / float(fw * fh), 4)
+
+    phys_w = round(float(short_px) / float(dpi), 3) if dpi and dpi > 0 else None
+    phys_h = round(float(long_px) / float(dpi), 3) if dpi and dpi > 0 else None
+
+    detected = "standard"
+    conf = 0.50
+    reason = "fallback_default_standard"
+
+    # Physical dimensions check when DPI is available
+    if phys_w is not None and phys_h is not None:
+        if phys_w <= 1.85 and phys_h <= 2.95:
+            detected = "mini"
+            conf = 0.88
+            reason = f"fallback_dpi_mini({phys_w}x{phys_h}in)"
+        elif phys_w >= 4.2 and phys_h >= 6.0:
+            detected = "oversized"
+            conf = 0.88
+            reason = f"fallback_dpi_oversized({phys_w}x{phys_h}in)"
+        elif 2.2 <= phys_w <= 2.9 and 3.1 <= phys_h <= 3.9:
+            detected = "standard"
+            conf = 0.85
+            reason = f"fallback_dpi_standard({phys_w}x{phys_h}in)"
+    elif aspect <= 0.62:
+        # Tobacco/A&G mini aspect ratio ~1.5/2.625 = 0.571 vs standard 2.5/3.5 = 0.714
+        detected = "mini"
+        conf = 0.82
+        reason = f"fallback_aspect_mini({aspect:.3f})"
+
+    effective = hint if hint != "auto" else detected
+    eff_conf = 1.0 if hint != "auto" else conf
+    if hint != "auto":
+        reason = f"explicit_override:{hint}({reason})"
+
+    return {
+        "detected_card_size": detected,
+        "effective_card_size": effective,
+        "card_aspect_ratio": aspect,
+        "holder_area_ratio": holder_area_ratio,
+        "physical_width_in": phys_w,
+        "physical_height_in": phys_h,
+        "size_confidence": round(float(eff_conf), 4),
+        "reason": reason,
+    }
+
+
+def _resolve_detect_card_size_fn() -> Callable:
+    """Dynamically resolves Core.card_geometry.detect_card_size_class with clean fallback."""
+    try:
+        import Core.card_geometry as cg
+        fn = getattr(cg, "detect_card_size_class", None)
+        if callable(fn):
+            return fn
+    except Exception:
+        pass
+    return _fallback_detect_card_size_class
+
+
+def _resolve_deskew_crop_helpers() -> tuple[Optional[Callable], Optional[Callable], Optional[Callable]]:
+    """Dynamically resolves optional Core.image_deskew helpers with clean None fallbacks."""
+    try:
+        import Core.image_deskew as ideskew
+        return (
+            getattr(ideskew, "ensure_raw_original_backup", None),
+            getattr(ideskew, "get_raw_original_path", None),
+            getattr(ideskew, "apply_uniform_card_crop", None),
+        )
+    except Exception:
+        return None, None, None
+
+
+def _get_raw_original_backup_path(working_image_path: Path, get_raw_path_fn: Optional[Callable] = None) -> Path:
+    """Returns `<parent>/_Raw_Originals/<filename>` using Core.image_deskew if available."""
+    p = Path(working_image_path)
+    if callable(get_raw_path_fn):
+        try:
+            resolved = get_raw_path_fn(p)
+            if resolved:
+                return Path(resolved)
+        except Exception:
+            pass
+    return p.parent / "_Raw_Originals" / p.name
+
+
+def _save_raw_original_once(
+    raw_img: Optional[Image.Image],
+    working_image_path: Path,
+    save_ext: str,
+    get_raw_path_fn: Optional[Callable] = None,
+) -> Optional[Path]:
+    """
+    Atomically saves an untouched raw scan into `<batch_dir>/_Raw_Originals/<filename>`
+    ONLY if that raw backup does not already exist (never overwrites an existing raw backup).
+    """
+    if raw_img is None:
+        return None
+    raw_dst = _get_raw_original_backup_path(working_image_path, get_raw_path_fn=get_raw_path_fn)
+    if raw_dst.exists():
+        return raw_dst
+    raw_dst.parent.mkdir(parents=True, exist_ok=True)
+    if save_ext == ".png":
+        _atomic_save_pil_image(raw_img, raw_dst, fmt="PNG", compress_level=6)
+    else:
+        _atomic_save_pil_image(raw_img, raw_dst, fmt="JPEG", quality=96)
+    return raw_dst
+
+
+def _box_px_to_norm_rect(
+    box_px: Optional[tuple[int, int, int, int] | list[int]],
+    img_size: tuple[int, int],
+) -> Optional[list[float]]:
+    """Converts pixel `(x1, y1, x2, y2)` into normalized `[ox, oy, ow, oh]` in `[0, 1]`."""
+    if not box_px or len(box_px) != 4:
+        return None
+    iw, ih = max(1, int(img_size[0])), max(1, int(img_size[1]))
+    x1, y1, x2, y2 = [float(v) for v in box_px]
+    if x2 <= x1 or y2 <= y1:
+        return None
+    ox = max(0.0, min(1.0, x1 / float(iw)))
+    oy = max(0.0, min(1.0, y1 / float(ih)))
+    ow = max(0.01, min(1.0 - ox, (x2 - x1) / float(iw)))
+    oh = max(0.01, min(1.0 - oy, (y2 - y1) / float(ih)))
+    return [round(ox, 5), round(oy, 5), round(ow, 5), round(oh, 5)]
+
+
+def _update_side_geometry_after_uniform_crop(
+    side_geom: Optional[dict],
+    crop_meta: Optional[dict],
+    new_img: Image.Image,
+    fallback_box_px: tuple[int, int, int, int],
+) -> tuple[Optional[dict], tuple[int, int, int, int]]:
+    """
+    Transforms a `batch_geometry` side dict (`front` or `back`) to match the
+    cropped working image produced by `apply_uniform_card_crop(...)`.
+    """
+    out_w, out_h = max(1, int(new_img.width)), max(1, int(new_img.height))
+    if not isinstance(crop_meta, dict):
+        return side_geom, fallback_box_px
+
+    crop_box = crop_meta.get("crop_box_px")
+    card_box = crop_meta.get("card_box_px")
+    outer_rect = crop_meta.get("outer_card_rect")
+
+    if isinstance(crop_box, (list, tuple)) and len(crop_box) == 4:
+        tx1, ty1 = float(crop_box[0]), float(crop_box[1])
+    else:
+        tx1, ty1 = 0.0, 0.0
+
+    if isinstance(card_box, (list, tuple)) and len(card_box) == 4:
+        nx1 = max(0, min(out_w - 1, int(round(float(card_box[0]) - tx1))))
+        ny1 = max(0, min(out_h - 1, int(round(float(card_box[1]) - ty1))))
+        nx2 = max(nx1 + 1, min(out_w, int(round(float(card_box[2]) - tx1))))
+        ny2 = max(ny1 + 1, min(out_h, int(round(float(card_box[3]) - ty1))))
+        new_box_px = (nx1, ny1, nx2, ny2)
+    elif isinstance(outer_rect, (list, tuple)) and len(outer_rect) == 4:
+        ox, oy, ow, oh = [float(v) for v in outer_rect]
+        nx1 = max(0, min(out_w - 1, int(round(ox * out_w))))
+        ny1 = max(0, min(out_h - 1, int(round(oy * out_h))))
+        nx2 = max(nx1 + 1, min(out_w, int(round((ox + ow) * out_w))))
+        ny2 = max(ny1 + 1, min(out_h, int(round((oy + oh) * out_h))))
+        new_box_px = (nx1, ny1, nx2, ny2)
+    else:
+        nx1 = max(0, min(out_w - 1, int(round(fallback_box_px[0] - tx1))))
+        ny1 = max(0, min(out_h - 1, int(round(fallback_box_px[1] - ty1))))
+        nx2 = max(nx1 + 1, min(out_w, int(round(fallback_box_px[2] - tx1))))
+        ny2 = max(ny1 + 1, min(out_h, int(round(fallback_box_px[3] - ty1))))
+        new_box_px = (nx1, ny1, nx2, ny2)
+
+    if not isinstance(side_geom, dict):
+        return side_geom, new_box_px
+
+    updated = copy.deepcopy(side_geom)
+    orig_size = crop_meta.get("orig_size") or side_geom.get("image_size")
+    orig_w = float(orig_size[0]) if isinstance(orig_size, (list, tuple)) and len(orig_size) == 2 else float(out_w)
+    orig_h = float(orig_size[1]) if isinstance(orig_size, (list, tuple)) and len(orig_size) == 2 else float(out_h)
+
+    updated["image_size"] = [out_w, out_h]
+    updated["outer_card_box_px"] = [int(new_box_px[0]), int(new_box_px[1]), int(new_box_px[2]), int(new_box_px[3])]
+    if isinstance(outer_rect, (list, tuple)) and len(outer_rect) == 4:
+        updated["outer_card_rect"] = [round(float(v), 5) for v in outer_rect]
+    else:
+        updated["outer_card_rect"] = [
+            round(new_box_px[0] / float(out_w), 5),
+            round(new_box_px[1] / float(out_h), 5),
+            round((new_box_px[2] - new_box_px[0]) / float(out_w), 5),
+            round((new_box_px[3] - new_box_px[1]) / float(out_h), 5),
+        ]
+
+    # Transform pixel & normalized corners to remain 1:1 with the cropped working image
+    old_corners_px = updated.get("corners_px")
+    if isinstance(old_corners_px, (list, tuple)) and len(old_corners_px) == 4:
+        shifted_px = [
+            [round(float(pt[0]) - tx1, 2), round(float(pt[1]) - ty1, 2)]
+            for pt in old_corners_px
+            if isinstance(pt, (list, tuple)) and len(pt) == 2
+        ]
+        if len(shifted_px) == 4:
+            updated["corners_px"] = shifted_px
+            updated["corners"] = [
+                [round(pt[0] / float(out_w), 5), round(pt[1] / float(out_h), 5)]
+                for pt in shifted_px
+            ]
+    elif isinstance(updated.get("corners"), (list, tuple)) and len(updated["corners"]) == 4:
+        shifted_px = [
+            [round(float(pt[0]) * orig_w - tx1, 2), round(float(pt[1]) * orig_h - ty1, 2)]
+            for pt in updated["corners"]
+            if isinstance(pt, (list, tuple)) and len(pt) == 2
+        ]
+        if len(shifted_px) == 4:
+            updated["corners_px"] = shifted_px
+            updated["corners"] = [
+                [round(pt[0] / float(out_w), 5), round(pt[1] / float(out_h), 5)]
+                for pt in shifted_px
+            ]
+
+    old_holder_px = updated.get("holder_box_px")
+    if isinstance(old_holder_px, (list, tuple)) and len(old_holder_px) == 4:
+        hx1 = max(0, min(out_w - 1, int(round(float(old_holder_px[0]) - tx1))))
+        hy1 = max(0, min(out_h - 1, int(round(float(old_holder_px[1]) - ty1))))
+        hx2 = max(hx1 + 1, min(out_w, int(round(float(old_holder_px[2]) - tx1))))
+        hy2 = max(hy1 + 1, min(out_h, int(round(float(old_holder_px[3]) - ty1))))
+        updated["holder_box_px"] = [hx1, hy1, hx2, hy2]
+
+    return updated, new_box_px
+
+
 # ==============================================================================
 # 5. BATCH ORCHESTRATOR (`process_scan_batch`)
 # ==============================================================================
@@ -843,6 +1111,8 @@ def process_scan_batch(
     locked_subset: Optional[str] = None,
     auto_split_flatbed: bool = True,
     flatbed_flip_mode: str = "auto",
+    card_size: str = "auto",
+    apply_uniform_crop: Optional[bool] = None,
     progress_callback: Optional[Callable[[int, int, dict], None]] = None,
     log_cb: Optional[Callable[[str], None]] = None,
     should_stop_cb: Optional[Callable[[], bool]] = None,
@@ -966,6 +1236,19 @@ def process_scan_batch(
     if clean_locked_subset and ("AUTO-DETECT" in clean_locked_subset.upper() or "MIXED" in clean_locked_subset.upper()):
         clean_locked_subset = ""
 
+    norm_card_size = _normalize_card_size_mode(card_size)
+    explicit_card_size_override = norm_card_size != "auto"
+    do_uniform_crop = (
+        bool(apply_uniform_crop)
+        if apply_uniform_crop is not None
+        else bool(RUNTIME_CONFIG.get("batch_apply_uniform_crop", False))
+    )
+    manifest_columns = list(BATCH_MANIFEST_COLUMNS) + (
+        ["Card_Size"] if "Card_Size" not in BATCH_MANIFEST_COLUMNS else []
+    )
+    detect_card_size_fn = _resolve_detect_card_size_fn()
+    _ensure_raw_backup_fn, _get_raw_path_fn, _apply_uniform_crop_fn = _resolve_deskew_crop_helpers()
+
     if clean_locked_set and not root_df.empty and "Set" in root_df.columns:
         root_set_norm = root_df["Set"].map(normalize_set_name)
         matched_locked = root_df[root_set_norm == clean_locked_set]
@@ -1025,6 +1308,7 @@ def process_scan_batch(
             "newly_processed_count": max(0, len(records) - already_done_cnt),
             "stopped_early": stopped_early,
             "preserve_lossless_png": preserve_lossless_png,
+            "card_size_override": norm_card_size,
             "unit_counts": {
                 "png_pair": sum(1 for u in all_units_snapshot if u.unit_type == "png_pair"),
                 "jpg_pair": sum(1 for u in all_units_snapshot if u.unit_type == "jpg_pair"),
@@ -1059,7 +1343,7 @@ def process_scan_batch(
                 existing_recs = [
                     {
                         col: (normalize_set_name(r.get(col, "")) if col == "Set" else str(r.get(col, "")))
-                        for col in BATCH_MANIFEST_COLUMNS
+                        for col in manifest_columns
                     }
                     for _, r in existing_df.iterrows()
                     if str(r.get("SKU", "")).strip()
@@ -1208,7 +1492,7 @@ def process_scan_batch(
                         if changed_externally:
                             records[r_i] = {
                                 col: (normalize_set_name(disk_r.get(col, "")) if col == "Set" else str(disk_r.get(col, "")))
-                                for col in BATCH_MANIFEST_COLUMNS
+                                for col in manifest_columns
                             }
             except Exception:
                 pass
@@ -1218,7 +1502,7 @@ def process_scan_batch(
                 r_obj["Set"] = normalize_set_name(r_obj.get("Set", ""))
 
         try:
-            live_df = pd.DataFrame(records, columns=BATCH_MANIFEST_COLUMNS)
+            live_df = pd.DataFrame(records, columns=manifest_columns)
             if "Set" in live_df.columns and not live_df.empty:
                 live_df["Set"] = live_df["Set"].map(normalize_set_name)
             atomic_write_csv_df(man_path, live_df, encoding="utf-8-sig")
@@ -1234,7 +1518,7 @@ def process_scan_batch(
                 atomic_write_json(ingest_report_path, _build_ingest_report())
         except Exception:
             if force_final:
-                fallback_df = pd.DataFrame(records, columns=BATCH_MANIFEST_COLUMNS)
+                fallback_df = pd.DataFrame(records, columns=manifest_columns)
                 if "Set" in fallback_df.columns and not fallback_df.empty:
                     fallback_df["Set"] = fallback_df["Set"].map(normalize_set_name)
                 fallback_df.to_csv(
@@ -1407,6 +1691,83 @@ def process_scan_batch(
                     ),
                 }
 
+            # 3b. Physical Card Size Classification & Override Resolution
+            front_holder_box = (
+                (card_batch_geom.get("front") or {}).get("holder_box_px")
+                if isinstance(card_batch_geom.get("front"), dict)
+                else None
+            )
+            try:
+                size_info = _call_with_supported_kwargs(
+                    detect_card_size_fn,
+                    front_img,
+                    back_img=back_oriented,
+                    front_box=front_box_px,
+                    back_box=back_box_px,
+                    holder_box=front_holder_box,
+                    dpi=dpi_val,
+                    card_size_hint=norm_card_size,
+                )
+                if not isinstance(size_info, dict):
+                    size_info = _fallback_detect_card_size_class(
+                        front_img,
+                        back_img=back_oriented,
+                        front_box=front_box_px,
+                        back_box=back_box_px,
+                        holder_box=front_holder_box,
+                        dpi=dpi_val,
+                        card_size_hint=norm_card_size,
+                    )
+            except Exception:
+                size_info = _fallback_detect_card_size_class(
+                    front_img,
+                    back_img=back_oriented,
+                    front_box=front_box_px,
+                    back_box=back_box_px,
+                    holder_box=front_holder_box,
+                    dpi=dpi_val,
+                    card_size_hint=norm_card_size,
+                )
+
+            if explicit_card_size_override:
+                effective_card_size = norm_card_size
+                size_confidence = 1.0
+                size_info = dict(size_info)
+                size_info["effective_card_size"] = effective_card_size
+                size_info["size_confidence"] = 1.0
+            else:
+                det_eff = str(
+                    size_info.get("effective_card_size")
+                    or size_info.get("detected_card_size")
+                    or "standard"
+                ).strip().lower()
+                effective_card_size = det_eff if det_eff in ("standard", "mini", "oversized") else "standard"
+                try:
+                    size_confidence = float(size_info.get("size_confidence", 0.0) or 0.0)
+                except Exception:
+                    size_confidence = 0.0
+
+            should_filter_by_size = explicit_card_size_override or (size_confidence >= 0.75)
+            if should_filter_by_size and not clean_locked_subset:
+                unit_root_df = filter_candidates_by_card_size(
+                    active_root_df,
+                    effective_card_size,
+                    size_confidence=size_confidence,
+                    explicit_override=explicit_card_size_override,
+                )
+                unit_parallels_map = {
+                    pk: filter_candidates_by_card_size(
+                        subs,
+                        effective_card_size,
+                        size_confidence=size_confidence,
+                        explicit_override=explicit_card_size_override,
+                    )
+                    for pk, subs in parallels_map.items()
+                }
+            else:
+                unit_root_df = active_root_df
+                unit_parallels_map = parallels_map
+
             # 4. 5-Tier Card Identification & Parallel Verification Pipeline
             id_res = _call_with_supported_kwargs(
                 vg.identify_and_verify_card_pipeline,
@@ -1415,8 +1776,8 @@ def process_scan_batch(
                 front_box=front_box_px,
                 back_box=back_box_px,
                 ocr_bundle=ocr_bundle,
-                active_root_df=active_root_df,
-                parallels_map=parallels_map,
+                active_root_df=unit_root_df,
+                parallels_map=unit_parallels_map,
                 ordinary_roots=ordinary_roots,
                 template_catalog=template_catalog,
                 reviewed_by_card=reviewed_by_card,
@@ -1480,7 +1841,7 @@ def process_scan_batch(
             team_name = id_res["Team"]
             attr_str = id_res["Attributes"]
             chosen_sub = id_res["Subset"]
-            valid_subsets = id_res["valid_subsets"]
+            valid_subsets = list(id_res.get("valid_subsets") or [])
             ocr_score = id_res["OCR_Confidence"]
             ocr_reasons = id_res["OCR_Signals"]
             tmpl_sim = id_res["Template_Similarity"]
@@ -1488,6 +1849,68 @@ def process_scan_batch(
             matched_tmpl_front = id_res["Matched_Template_Front"]
             matched_tmpl_back = id_res["Matched_Template_Back"]
             needs_rev = id_res["Needs_Review"]
+
+            # 5b. Post-ID Card-Size Family Guard & Mini Back-Variation Disambiguation
+            if should_filter_by_size and not clean_locked_subset and valid_subsets:
+                filtered_valid_subs = filter_candidates_by_card_size(
+                    valid_subsets,
+                    effective_card_size,
+                    size_confidence=size_confidence,
+                    explicit_override=explicit_card_size_override,
+                )
+                if filtered_valid_subs:
+                    valid_subsets = list(filtered_valid_subs)
+                    if classify_subset_size_family(chosen_sub, set_name) != effective_card_size:
+                        matching_fam = [
+                            s for s in valid_subsets
+                            if classify_subset_size_family(s, set_name) == effective_card_size
+                        ]
+                        if matching_fam:
+                            if effective_card_size == "mini":
+                                chosen_sub = next(
+                                    (s for s in matching_fam if s.strip().lower() == "mini"),
+                                    matching_fam[0],
+                                )
+                            elif effective_card_size == "standard":
+                                chosen_sub = next(
+                                    (s for s in matching_fam if canonical_subset_key(s, set_name) == "BASE"),
+                                    matching_fam[0],
+                                )
+                            else:
+                                chosen_sub = matching_fam[0]
+
+            if (
+                not clean_locked_subset
+                and (
+                    effective_card_size == "mini"
+                    or classify_subset_size_family(chosen_sub, set_name) == "mini"
+                )
+            ):
+                mini_back_candidates = [
+                    s for s in valid_subsets
+                    if classify_subset_size_family(s, set_name) == "mini"
+                ]
+                if len(mini_back_candidates) >= 2:
+                    back_for_disamb = back_id_crop_img if back_id_crop_img is not None else back_oriented
+                    try:
+                        mini_disamb_res = disambiguate_mini_back_variation(
+                            back_for_disamb,
+                            mini_back_candidates,
+                            template_catalog=template_catalog,
+                            set_name=set_name,
+                            card_number=cnum_str,
+                            reviewed_by_card=reviewed_by_card,
+                        )
+                        card_batch_geom["mini_back_disambiguation"] = mini_disamb_res
+                        best_mini_sub = str(mini_disamb_res.get("best_subset") or "").strip()
+                        if (
+                            mini_disamb_res.get("used_back_templates")
+                            and best_mini_sub
+                            and float(mini_disamb_res.get("confidence", 0.0) or 0.0) >= 0.45
+                        ):
+                            chosen_sub = best_mini_sub
+                    except Exception:
+                        pass
 
             checklist_pr_val = (
                 print_run_map.get((set_name, chosen_sub, norm(cnum_str)))
@@ -1518,13 +1941,82 @@ def process_scan_batch(
             card_batch_geom["sku"] = sku_str
             card_batch_geom["batch_name"] = batch_name
             card_batch_geom["holder_type"] = unit.holder_type
+            card_batch_geom["card_size"] = effective_card_size
+            card_batch_geom["Card_Size"] = effective_card_size
+            card_batch_geom["card_size_detection"] = size_info
             card_batch_geom["scan_feed"] = str(card_batch_geom.get("scan_feed") or resolved_scan_feed)
             card_batch_geom["source_unit_type"] = unit.unit_type
             card_batch_geom["source_files"] = source_files_list
             if unit.single_sided:
                 card_batch_geom["single_sided"] = True
 
-            # 6. Pre-Grading with Pre-Rotation Geometry & Sidecar Persistence
+            # 6a. Uniform Card Crop (working images) BEFORE pre-grading so `card_batch_geom`
+            # stays 1:1 with the saved working Front/Back PNG/JPGs while `_Raw_Originals/`
+            # preserves the untouched raw scans.
+            working_front_img = front_img
+            working_back_img = back_oriented
+            working_front_box_px = front_box_px
+            working_back_box_px = back_box_px
+            if do_uniform_crop and callable(_apply_uniform_crop_fn):
+                uniform_crop_meta: dict[str, Any] = {}
+                try:
+                    front_norm_rect = (
+                        (card_batch_geom.get("front") or {}).get("outer_card_rect")
+                        if isinstance(card_batch_geom.get("front"), dict)
+                        else None
+                    ) or _box_px_to_norm_rect(front_box_px, front_img.size)
+                    cropped_f, f_crop_meta = _call_with_supported_kwargs(
+                        _apply_uniform_crop_fn,
+                        front_img,
+                        card_size=effective_card_size,
+                        outer_card_rect=front_norm_rect,
+                    )
+                    if isinstance(cropped_f, Image.Image):
+                        working_front_img = cropped_f
+                        if isinstance(f_crop_meta, dict):
+                            uniform_crop_meta["front"] = f_crop_meta
+                            if isinstance(card_batch_geom.get("front"), dict):
+                                updated_fg, working_front_box_px = _update_side_geometry_after_uniform_crop(
+                                    card_batch_geom["front"], f_crop_meta, working_front_img, front_box_px
+                                )
+                                card_batch_geom["front"] = updated_fg
+                            else:
+                                _, working_front_box_px = _update_side_geometry_after_uniform_crop(
+                                    None, f_crop_meta, working_front_img, front_box_px
+                                )
+                except Exception:
+                    pass
+                try:
+                    back_norm_rect = (
+                        (card_batch_geom.get("back") or {}).get("outer_card_rect")
+                        if isinstance(card_batch_geom.get("back"), dict)
+                        else None
+                    ) or _box_px_to_norm_rect(back_box_px, back_oriented.size)
+                    cropped_b, b_crop_meta = _call_with_supported_kwargs(
+                        _apply_uniform_crop_fn,
+                        back_oriented,
+                        card_size=effective_card_size,
+                        outer_card_rect=back_norm_rect,
+                    )
+                    if isinstance(cropped_b, Image.Image):
+                        working_back_img = cropped_b
+                        if isinstance(b_crop_meta, dict):
+                            uniform_crop_meta["back"] = b_crop_meta
+                            if isinstance(card_batch_geom.get("back"), dict):
+                                updated_bg, working_back_box_px = _update_side_geometry_after_uniform_crop(
+                                    card_batch_geom["back"], b_crop_meta, working_back_img, back_box_px
+                                )
+                                card_batch_geom["back"] = updated_bg
+                            else:
+                                _, working_back_box_px = _update_side_geometry_after_uniform_crop(
+                                    None, b_crop_meta, working_back_img, back_box_px
+                                )
+                except Exception:
+                    pass
+                if uniform_crop_meta:
+                    card_batch_geom["uniform_crop"] = uniform_crop_meta
+
+            # 6b. Pre-Grading with Pre-Rotation Geometry & Sidecar Persistence
             diag_path = vg.get_grading_diagnostics_path(
                 sku=sku_str,
                 target_type="batch",
@@ -1533,29 +2025,43 @@ def process_scan_batch(
             )
             grade_info = _call_with_supported_kwargs(
                 vg.estimate_card_pregrade,
-                front_img,
-                back_oriented,
-                front_box=front_box_px,
-                back_box=back_box_px,
+                working_front_img,
+                working_back_img,
+                front_box=working_front_box_px,
+                back_box=working_back_box_px,
                 batch_geometry=card_batch_geom,
                 diagnostics_path=diag_path,
                 sku=sku_str,
                 front_file=f_fname,
                 back_file=b_fname,
                 front_patch_tokens=id_res.get("front_patch_tokens"),
-                card_meta={"set_name": set_name, "subset": chosen_sub},
+                card_meta={"set_name": set_name, "subset": chosen_sub, "card_size": effective_card_size},
             )
 
-            # 7. Background Atomic Image Saving (Lossless PNG for png_pair, high-quality JPEG for others)
-            def _save_card_images_bg(f_im, b_im, fb, bb, fp: Path, bp: Path, cp: Path, save_ext: str):
+            # 7. Background Atomic Image Saving (Raw Original Backup FIRST, then working Front/Back + Corners)
+            def _save_card_images_bg(
+                f_raw_im,
+                b_raw_im,
+                f_work_im,
+                b_work_im,
+                fb,
+                bb,
+                fp: Path,
+                bp: Path,
+                cp: Path,
+                save_ext: str,
+            ):
                 try:
+                    # Preserve untouched raw Front/Back scans once into `<batch_dir>/_Raw_Originals/`
+                    _save_raw_original_once(f_raw_im, fp, save_ext, get_raw_path_fn=_get_raw_path_fn)
+                    _save_raw_original_once(b_raw_im, bp, save_ext, get_raw_path_fn=_get_raw_path_fn)
                     if save_ext == ".png":
-                        _atomic_save_pil_image(f_im, fp, fmt="PNG", compress_level=6)
-                        _atomic_save_pil_image(b_im, bp, fmt="PNG", compress_level=6)
+                        _atomic_save_pil_image(f_work_im, fp, fmt="PNG", compress_level=6)
+                        _atomic_save_pil_image(b_work_im, bp, fmt="PNG", compress_level=6)
                     else:
-                        _atomic_save_pil_image(f_im, fp, fmt="JPEG", quality=94)
-                        _atomic_save_pil_image(b_im, bp, fmt="JPEG", quality=94)
-                    c_im = vg.build_corners_inspection_sheet(f_im, b_im, front_box=fb, back_box=bb)
+                        _atomic_save_pil_image(f_work_im, fp, fmt="JPEG", quality=94)
+                        _atomic_save_pil_image(b_work_im, bp, fmt="JPEG", quality=94)
+                    c_im = vg.build_corners_inspection_sheet(f_work_im, b_work_im, front_box=fb, back_box=bb)
                     _atomic_save_pil_image(c_im, cp, fmt="JPEG", quality=92)
                 except Exception:
                     pass
@@ -1563,10 +2069,12 @@ def process_scan_batch(
             pending_save_futures.append(
                 io_pool.submit(
                     _save_card_images_bg,
-                    front_img,
-                    back_oriented,
-                    front_box_px,
-                    back_box_px,
+                    front_raw,
+                    back_raw,
+                    working_front_img,
+                    working_back_img,
+                    working_front_box_px,
+                    working_back_box_px,
                     out_dir / f_fname,
                     out_dir / b_fname,
                     out_dir / c_fname,
@@ -1623,6 +2131,7 @@ def process_scan_batch(
                 "Date_Added": now_str,
                 "Label_Printed": "False",
                 "Manual_Override": "",
+                "Card_Size": effective_card_size,
             }
             roi_info = compute_tier_aware_roi_and_recommendation(
                 base_rec,
@@ -1667,7 +2176,7 @@ def process_scan_batch(
             pass
 
     _flush_batch_state_preserving_user_edits(force_final=True)
-    manifest_df = pd.DataFrame(records, columns=BATCH_MANIFEST_COLUMNS)
+    manifest_df = pd.DataFrame(records, columns=manifest_columns)
     if "Set" in manifest_df.columns and not manifest_df.empty:
         manifest_df["Set"] = manifest_df["Set"].map(normalize_set_name)
     return out_dir, manifest_df

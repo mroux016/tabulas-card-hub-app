@@ -1,8 +1,8 @@
 // @ts-nocheck
 import React, { useState, useEffect, useMemo, useRef } from 'react';
 
-const APP_VERSION = '0.25.0-beta.9';
-const LAST_UPDATED = '2026-12-01 15:00:00';
+const APP_VERSION = '0.25.0-beta.10';
+const LAST_UPDATED = '2026-12-01 16:30:00';
 const STORAGE_ROOT = 'C:\\Tabulas Card Hub';
 const SET_LIBRARY_ROOT = 'D:\\Tabulas Set Library';
 const API_ORIGIN = (typeof window !== 'undefined' && window.location && window.location.origin && !window.location.origin.startsWith('file://') && window.location.origin !== 'null') ? window.location.origin : 'http://localhost:5000';
@@ -1148,6 +1148,12 @@ function GuidedReviewCardItem({
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="text-xs font-bold text-white">
           SKU <span className="font-mono text-sky-400">{card.SKU}</span> — {curSet} #{curCnum} {draft.Player} (<span className="text-amber-200">{curSub}</span>)
+          {String(card?.Card_Size || '').toLowerCase() === 'mini' && (
+            <span className="ml-2 px-1.5 py-0.5 rounded bg-fuchsia-950/90 border border-fuchsia-500/70 text-fuchsia-200 text-[10px] font-bold">📏 Mini</span>
+          )}
+          {String(card?.Card_Size || '').toLowerCase() === 'oversized' && (
+            <span className="ml-2 px-1.5 py-0.5 rounded bg-indigo-950/90 border border-indigo-500/70 text-indigo-200 text-[10px] font-bold">📐 Oversized</span>
+          )}
           {hasFieldChanges && <span className="ml-2 px-1.5 py-0.5 rounded bg-amber-950 border border-amber-600 text-amber-200 text-[10px]">Unsaved Edit</span>}
           {!hasFieldChanges && isAlreadyConfirmed && <span className="ml-2 px-1.5 py-0.5 rounded bg-emerald-950 border border-emerald-600 text-emerald-300 text-[10px]">✅ Confirmed</span>}
         </div>
@@ -2321,6 +2327,7 @@ function FlagGradingErrorModal({
       } : null,
       targetSubgrade: errorType === 'subgrade_calibration' ? targetSubgrade : '',
       correctedScore: errorType === 'subgrade_calibration' ? (parseFloat(correctedScore) || 9.5) : null,
+      reprocess: false,
       notes,
     };
     fetch(`${NODE_API_BASE}/grading/flag-error`, {
@@ -2365,6 +2372,7 @@ function FlagGradingErrorModal({
             <label className="block text-[11px] font-bold text-slate-300 mb-1">Error Category</label>
             <select value={errorType} onChange={(e) => setErrorType(e.target.value)} className="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-xs text-white">
               <option value="not_a_defect_artwork">Not a defect — part of card artwork / photo (e.g., uniform stripe, text, pattern)</option>
+              <option value="holder_edge_false_positive">Edge of Toploader / Semi-Rigid</option>
               <option value="centering_sleeve_rim">Centering measured from penny sleeve / holder rim</option>
               <option value="false_positive_artifact">Hair / dust / glare misclassified as real defect</option>
               <option value="scanner_streak">Scanner glass / sensor streak misclassified as scratch / print line</option>
@@ -2383,7 +2391,7 @@ function FlagGradingErrorModal({
             </select>
           </div>
 
-          {(errorType === 'not_a_defect_artwork' || errorType === 'false_positive_artifact' || errorType === 'false_light_border' || errorType === 'scanner_streak') && (
+          {(errorType === 'not_a_defect_artwork' || errorType === 'holder_edge_false_positive' || errorType === 'false_positive_artifact' || errorType === 'false_light_border' || errorType === 'scanner_streak') && (
             <div>
               <label className="block text-[11px] font-bold text-slate-300 mb-1">Target Detected Item</label>
               <select value={targetItemId} onChange={(e) => setTargetItemId(e.target.value)} className="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-xs text-white">
@@ -2489,7 +2497,7 @@ function FlagGradingErrorModal({
           <div className="flex items-center gap-2">
             <button type="button" disabled={submitting} onClick={onClose} className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 font-semibold">Cancel</button>
             <button type="button" disabled={submitting} onClick={() => submitFlag(null)} className="px-4 py-1.5 rounded-xl bg-rose-600 hover:bg-rose-500 text-white font-bold shadow">
-              {submitting ? '⏳ Re-Evaluating...' : '🚩 Submit & Re-Evaluate Grade'}
+              {submitting ? '⏳ Saving...' : '💾 Save Defect Report'}
             </button>
           </div>
         </div>
@@ -2550,16 +2558,32 @@ function GradingDeepDiveStudio({
   const [showCenteringGauge, setShowCenteringGauge] = useState(false);
   const [gaugeOpacity, setGaugeOpacity] = useState(80);
   const [gaugeNudge, setGaugeNudge] = useState({ x: 0, y: 0 });
-  const [gaugeFormatOverride, setGaugeFormatOverride] = useState('auto'); // 'auto' | 'standard' | 'mini'
+  const [gaugeFormatOverride, setGaugeFormatOverride] = useState('auto'); // 'auto' | 'standard' | 'mini' | 'oversized'
   const [gaugeColorMode, setGaugeColorMode] = useState('contrast'); // 'contrast' | 'classic_black' | 'cyan'
   const [showLegendsChart, setShowLegendsChart] = useState(false);
   const [frontRotateBust, setFrontRotateBust] = useState(0);
   const [backRotateBust, setBackRotateBust] = useState(0);
 
-  // True Image Micro-Rotation (Straighten Image) state
+  // True Image Micro-Rotation (Straighten Image) + Mirror Back + Uniform Crop / Revert Raw state
   const [microRotateDeg, setMicroRotateDeg] = useState(0.0);
   const [showStraightenBar, setShowStraightenBar] = useState(false);
   const [applyingStraighten, setApplyingStraighten] = useState(false);
+  const [mirrorOppositeSide, setMirrorOppositeSide] = useState(true);
+  const [hasRawOriginal, setHasRawOriginal] = useState(false);
+  const [autoPlacingInner, setAutoPlacingInner] = useState(false);
+  const [croppingBusy, setCroppingBusy] = useState(false);
+  const [revertingBusy, setRevertingBusy] = useState(false);
+
+  // Defect / Issues Overlay Toggle & Centering Box High-Contrast Line Color (Default: Chroma Green)
+  const [showIssuesOverlay, setShowIssuesOverlay] = useState(true);
+  const [centeringBoxColor, setCenteringBoxColor] = useState('#00FF41');
+  const CENTERING_COLOR_PRESETS = [
+    { label: 'Chroma Green', hex: '#00FF41' },
+    { label: 'Hot Magenta', hex: '#FF00E5' },
+    { label: 'High-Vis Yellow', hex: '#FFE600' },
+    { label: 'Cyan', hex: '#22D3EE' },
+    { label: 'Bright Red', hex: '#FF2D55' },
+  ];
 
   // Draggable Vertical & Horizontal Alignment Guides (independent of Centering Gauge)
   const [showAlignGuides, setShowAlignGuides] = useState(false);
@@ -2610,6 +2634,11 @@ function GradingDeepDiveStudio({
         if (resSku && String(resSku).trim() !== sku) return;
         if (res?.success && res.diagnostics) {
           setDiagnostics(res.diagnostics);
+          if (typeof res.has_raw_original === 'boolean') {
+            setHasRawOriginal(res.has_raw_original);
+          } else if (typeof res.diagnostics?.has_raw_original === 'boolean') {
+            setHasRawOriginal(res.diagnostics.has_raw_original);
+          }
           if (res.card && onCardUpdated) onCardUpdated(res);
         } else {
           setDiagError(res?.error || 'Could not load grading diagnostics.');
@@ -2904,6 +2933,7 @@ function GradingDeepDiveStudio({
       batchName: effectiveBatch,
       side: activeSide,
       angle_deg: degVal,
+      mirror_opposite_side: mirrorOppositeSide,
     };
     if (includeRects && Array.isArray(draftOuter)) {
       body.outer_card_rect = draftOuter;
@@ -2920,8 +2950,19 @@ function GradingDeepDiveStudio({
       .then((res) => {
         if (res?.success) {
           const bust = res.imageCacheBust || Date.now();
-          if (activeSide === 'Back') setBackRotateBust(bust);
-          else setFrontRotateBust(bust);
+          if (res.mirrored) {
+            setFrontRotateBust(res.frontCacheBust || bust);
+            setBackRotateBust(res.backCacheBust || bust);
+          } else if (activeSide === 'Back') {
+            setBackRotateBust(res.backCacheBust || bust);
+          } else {
+            setFrontRotateBust(res.frontCacheBust || bust);
+          }
+          if (typeof res.has_raw_original === 'boolean') {
+            setHasRawOriginal(res.has_raw_original);
+          } else {
+            setHasRawOriginal(true);
+          }
           setMicroRotateDeg(0.0);
           if (Number(res.width) > 0 && Number(res.height) > 0) {
             setNaturalSize({ w: Number(res.width), h: Number(res.height) });
@@ -2939,12 +2980,16 @@ function GradingDeepDiveStudio({
           if (closeEditMode) setEditMode('none');
           const gb = res.gradesBefore || {};
           const ga = res.gradesAfter || {};
+          const mirTxt = res.mirrored
+            ? ` (Mirrored ${res.mirroredSide || (activeSide === 'Front' ? 'Back' : 'Front')} ${Number(res.mirroredAngleDeg || -degVal) >= 0 ? '+' : ''}${Number(res.mirroredAngleDeg || -degVal).toFixed(1)}°)`
+            : '';
           if (pushNotification) {
             pushNotification(
-              `Image Straightened (${activeSide} ${degVal >= 0 ? '+' : ''}${degVal.toFixed(1)}°) — SKU ${sku}`,
+              `Image Straightened (${activeSide} ${degVal >= 0 ? '+' : ''}${degVal.toFixed(1)}°)${mirTxt} — SKU ${sku}`,
               `PSA ${gb.Est_PSA || '?'} → ${ga.Est_PSA || '?'} | BGS ${gb.Est_BGS || '?'} → ${ga.Est_BGS || '?'}`,
               'Grading',
-              'success'
+              'success',
+              { toastOnly: true }
             );
           }
         } else {
@@ -2958,7 +3003,7 @@ function GradingDeepDiveStudio({
       });
   };
 
-  const saveGeometryEdit = () => {
+  const saveGeometryEdit = ({ reprocess = false } = {}) => {
     if (editMode === 'centering' && Math.abs(microRotateDeg) >= 0.05) {
       applyMicroRotateImage({ includeRects: true, closeEditMode: true });
       return;
@@ -2969,6 +3014,7 @@ function GradingDeepDiveStudio({
       sku,
       batchName: effectiveBatch,
       side: activeSide,
+      reprocess: Boolean(reprocess),
     };
     if (editMode === 'centering') {
       body.outer_card_rect = draftOuter;
@@ -2991,10 +3037,11 @@ function GradingDeepDiveStudio({
           const ga = res.gradesAfter || {};
           if (pushNotification) {
             pushNotification(
-              `Geometry Saved (${activeSide}) — SKU ${sku}`,
+              reprocess ? `Centering Saved & Re-Evaluated (${activeSide}) — SKU ${sku}` : `Centering Saved (${activeSide}) — SKU ${sku}`,
               `PSA ${gb.Est_PSA || '?'} → ${ga.Est_PSA || '?'} | BGS ${gb.Est_BGS || '?'} → ${ga.Est_BGS || '?'}`,
               'Grading',
-              'success'
+              'success',
+              { toastOnly: true }
             );
           }
         } else {
@@ -3003,6 +3050,154 @@ function GradingDeepDiveStudio({
       })
       .catch((e) => setDiagError(e.message || 'Network error saving geometry.'))
       .finally(() => setSavingGeom(false));
+  };
+
+  const autoPlaceInnerBox = () => {
+    if (!sku || autoPlacingInner || savingGeom || !Array.isArray(draftOuter)) return;
+    setAutoPlacingInner(true);
+    setDiagError('');
+    const cardSizeHint = gaugeFormatOverride !== 'auto'
+      ? gaugeFormatOverride
+      : (String(card?.Card_Size || sideCent?.card_format || 'auto').toLowerCase());
+    fetch(`${NODE_API_BASE}/grading/auto-inner-box`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        targetType,
+        sku,
+        batchName: effectiveBatch,
+        side: activeSide,
+        outer_card_rect: draftOuter,
+        card_size: cardSizeHint,
+        save: true,
+      }),
+    })
+      .then((r) => r.json())
+      .then((res) => {
+        if (res?.success) {
+          const nextInner = res.inner_design_rect || res.inner_frame_rect;
+          if (Array.isArray(nextInner) && nextInner.length === 4) {
+            setDraftInner([...nextInner]);
+          }
+          if (res.diagnostics) setDiagnostics(res.diagnostics);
+          if (onCardUpdated) onCardUpdated(res);
+          if (pushNotification) {
+            const c = res.centering || {};
+            pushNotification(
+              `Outer Saved & Inner Auto-Placed (${activeSide}) — SKU ${sku}`,
+              `Detected inner border strictly inside outer box (${c.lr_text || liveCentStats.lr} L/R | ${c.tb_text || liveCentStats.tb} T/B).`,
+              'Grading',
+              'success',
+              { toastOnly: true }
+            );
+          }
+        } else {
+          setDiagError(res?.error || 'Failed to auto-place inner box.');
+        }
+      })
+      .catch((e) => setDiagError(e.message || 'Network error auto-placing inner box.'))
+      .finally(() => setAutoPlacingInner(false));
+  };
+
+  const applyUniformCrop = () => {
+    if (!sku || croppingBusy || revertingBusy || applyingStraighten) return;
+    setCroppingBusy(true);
+    setDiagError('');
+    const cardSizeHint = gaugeFormatOverride !== 'auto'
+      ? gaugeFormatOverride
+      : (String(card?.Card_Size || sideCent?.card_format || 'auto').toLowerCase());
+    const body = {
+      targetType,
+      sku,
+      batchName: effectiveBatch,
+      side: activeSide,
+      card_size: cardSizeHint,
+    };
+    if (editMode === 'centering' && Array.isArray(draftOuter)) {
+      body.outer_card_rect = draftOuter;
+    }
+    fetch(`${NODE_API_BASE}/grading/apply-uniform-crop`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    })
+      .then((r) => r.json())
+      .then((res) => {
+        if (res?.success) {
+          const bust = res.imageCacheBust || Date.now();
+          setFrontRotateBust(res.frontCacheBust || bust);
+          setBackRotateBust(res.backCacheBust || bust);
+          setHasRawOriginal(Boolean(res.has_raw_original ?? true));
+          if (res.diagnostics) setDiagnostics(res.diagnostics);
+          if (onCardUpdated) onCardUpdated(res);
+          if (pushNotification) {
+            pushNotification(
+              `Auto-Cropped Card (${activeSide}) — SKU ${sku}`,
+              `Applied uniform 5.5% margin crop (${res.cardSize || cardSizeHint}). Raw scan preserved for 1-click revert.`,
+              'Grading',
+              'success',
+              { toastOnly: true }
+            );
+          }
+        } else {
+          setDiagError(res?.error || 'Failed to auto-crop card image.');
+        }
+      })
+      .catch((e) => setDiagError(e.message || 'Network error auto-cropping card.'))
+      .finally(() => setCroppingBusy(false));
+  };
+
+  const revertToRawScan = () => {
+    if (!sku || revertingBusy || croppingBusy || applyingStraighten) return;
+    setRevertingBusy(true);
+    setDiagError('');
+    fetch(`${NODE_API_BASE}/grading/revert-raw-image`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        targetType,
+        sku,
+        batchName: effectiveBatch,
+        side: 'Both',
+      }),
+    })
+      .then((r) => r.json())
+      .then((res) => {
+        if (res?.success) {
+          const bust = res.imageCacheBust || Date.now();
+          setFrontRotateBust(res.frontCacheBust || bust);
+          setBackRotateBust(res.backCacheBust || bust);
+          setMicroRotateDeg(0.0);
+          setHasRawOriginal(Boolean(res.has_raw_original ?? true));
+          if (res.diagnostics) setDiagnostics(res.diagnostics);
+          if (onCardUpdated) onCardUpdated(res);
+          if (pushNotification) {
+            pushNotification(
+              `Reverted to Raw Scan — SKU ${sku}`,
+              `Restored untouched full-frame scan (${(res.revertedSides || ['Front', 'Back']).join(' & ')}).`,
+              'Grading',
+              'success',
+              { toastOnly: true }
+            );
+          }
+        } else {
+          setDiagError(res?.error || 'Failed to revert to raw scan.');
+        }
+      })
+      .catch((e) => setDiagError(e.message || 'Network error reverting to raw scan.'))
+      .finally(() => setRevertingBusy(false));
+  };
+
+  const handleReprocessCard = () => {
+    if (editMode !== 'none' || Math.abs(microRotateDeg) >= 0.05) {
+      const proceed = window.confirm('You have unsaved centering or straighten edits. Reprocess / Re-Evaluate anyway?');
+      if (!proceed) return;
+    }
+    if (onReprocess) {
+      onReprocess();
+    } else {
+      fetchDiagnostics(true);
+    }
   };
 
   const applyGaugeAndReevaluate = () => {
@@ -3017,6 +3212,7 @@ function GradingDeepDiveStudio({
       source: 'centering_gauge',
       skew_deg: 0.0,
       card_format: gaugeFormatOverride,
+      reprocess: false,
       outer_card_rect: [
         Number(gaugeGeometry.ox.toFixed(4)),
         Number(gaugeGeometry.oy.toFixed(4)),
@@ -3039,10 +3235,11 @@ function GradingDeepDiveStudio({
           const ga = res.gradesAfter || {};
           if (pushNotification) {
             pushNotification(
-              `Gauge Applied & Re-Evaluated (${activeSide}) — SKU ${sku}`,
+              `Gauge Applied (${activeSide}) — SKU ${sku}`,
               `PSA ${gb.Est_PSA || '?'} → ${ga.Est_PSA || '?'} | BGS ${gb.Est_BGS || '?'} → ${ga.Est_BGS || '?'}`,
               'Grading',
-              'success'
+              'success',
+              { toastOnly: true }
             );
           }
         } else {
@@ -3200,7 +3397,7 @@ function GradingDeepDiveStudio({
         ) : (
           <circle cx={cx} cy={cy} r={Math.max(20, Math.max(w, h) * 0.65)} fill={isSel ? 'rgba(250,204,21,0.18)' : 'rgba(239,68,68,0.14)'} stroke={strokeCol} strokeWidth={sw} />
         )}
-        <title>{`${d.label || d.type} (-${Number(d.penalty ?? d.severity ?? 0.5).toFixed(1)})`}</title>
+        <title>{`[${String(d.category || 'surface').toUpperCase()}] ${d.label || d.type}${d.zone ? ` • ${d.zone}` : ''} • Severity: -${Number(d.penalty ?? d.severity ?? 0.5).toFixed(1)}`}</title>
       </g>
     );
   };
@@ -3354,39 +3551,78 @@ function GradingDeepDiveStudio({
     { key: 'surface', title: 'Surface', icon: '✨', color: 'purple', text: notesByCat.surface },
   ];
 
-  // Compute physical card format ('standard' 2.5x3.5 vs 'mini' 1.5x2.625) and orientation for level Virtual Centering Gauge
+  // Compute physical card format ('standard' 2.5x3.5, 'mini' 1.5x2.625, 'oversized' 5x7) and true physical aspect ratio for level Virtual Centering Gauge
   const gaugeGeometry = (() => {
     const baseRect = Array.isArray(activeOuterRect) && activeOuterRect.length === 4
       ? activeOuterRect
       : [0.04, 0.03, 0.92, 0.94];
-    const [ox, oy, ow, oh] = baseRect;
-    const rawCardPxW = Math.max(10, ow * (naturalSize.w || 1500));
-    const rawCardPxH = Math.max(10, oh * (naturalSize.h || 2100));
-    const isLandscape = sideCent?.orientation === 'landscape' || rawCardPxW > rawCardPxH * 1.05 || (naturalSize.w || 1500) > (naturalSize.h || 2100) * 1.05;
+    const [rawOx, rawOy, rawOw, rawOh] = baseRect;
+    const natW = Math.max(100, naturalSize.w || 1500);
+    const natH = Math.max(100, naturalSize.h || 2100);
+    const rawCardPxW = Math.max(10, rawOw * natW);
+    const rawCardPxH = Math.max(10, rawOh * natH);
+    const isLandscape = sideCent?.orientation === 'landscape' || rawCardPxW > rawCardPxH * 1.05 || natW > natH * 1.05;
     const shortLongAspect = Math.min(rawCardPxW, rawCardPxH) / Math.max(1, Math.max(rawCardPxW, rawCardPxH));
     const metaStr = `${card?.Set || ''} ${card?.Subset || ''} ${card?.Subset_Parallel || ''}`;
-    const isFramedMini = /\b(framed|rip card|full[- ]size|boxloader)\b/i.test(metaStr);
+    const isFramedMini = /\b(framed|rip card|full[- ]size)\b/i.test(metaStr);
     const isNamedMini = !isFramedMini && /\b(mini|t206|topps 206|tobacco)\b/i.test(metaStr);
-    const autoIsMini = sideCent?.card_format === 'mini' || (!isFramedMini && shortLongAspect <= 0.635) || isNamedMini;
-    const isMini = gaugeFormatOverride === 'mini' ? true : gaugeFormatOverride === 'standard' ? false : autoIsMini;
+    const isNamedOversized = /\b(oversized|boxloader|box\s*topper|5x7|5"x7"|jumbo)\b/i.test(metaStr) || String(card?.Card_Size || '').toLowerCase() === 'oversized' || sideCent?.card_format === 'oversized';
+    const autoIsMini = !isNamedOversized && (sideCent?.card_format === 'mini' || String(card?.Card_Size || '').toLowerCase() === 'mini' || (!isFramedMini && shortLongAspect <= 0.625) || isNamedMini);
+    const resolvedFormat = gaugeFormatOverride === 'mini'
+      ? 'mini'
+      : gaugeFormatOverride === 'oversized'
+      ? 'oversized'
+      : gaugeFormatOverride === 'standard'
+      ? 'standard'
+      : (isNamedOversized ? 'oversized' : (autoIsMini ? 'mini' : 'standard'));
+    const isMini = resolvedFormat === 'mini';
+    const isOversized = resolvedFormat === 'oversized';
 
     // Physical dimensions in inches (gauge stays dead-level 0° while card image micro-rotates underneath)
-    const physShortIn = isMini ? 1.5 : 2.5;
-    const physLongIn = isMini ? 2.625 : 3.5;
+    const physShortIn = isMini ? 1.5 : isOversized ? 5.0 : 2.5;
+    const physLongIn = isMini ? 2.625 : isOversized ? 7.0 : 3.5;
     const physWIn = isLandscape ? physLongIn : physShortIn;
     const physHIn = isLandscape ? physShortIn : physLongIn;
 
+    // Dynamically resize the gauge's actual width/height aspect ratio in pixel space around the card center
+    // so switching Standard (0.714) <-> Mini (0.571) <-> Oversized (5"x7") visibly changes gauge proportions!
+    const targetPxAspect = physWIn / Math.max(0.1, physHIn);
+    let adjPxW = rawCardPxW;
+    let adjPxH = rawCardPxH;
+    if (isLandscape) {
+      adjPxH = rawCardPxW / targetPxAspect;
+      if (adjPxH > natH * 0.96) {
+        adjPxH = natH * 0.96;
+        adjPxW = adjPxH * targetPxAspect;
+      }
+    } else {
+      adjPxW = rawCardPxH * targetPxAspect;
+      if (adjPxW > natW * 0.96) {
+        adjPxW = natW * 0.96;
+        adjPxH = adjPxW / targetPxAspect;
+      }
+    }
+    const cxNorm = rawOx + rawOw * 0.5 + gaugeNudge.x;
+    const cyNorm = rawOy + rawOh * 0.5 + gaugeNudge.y;
+    const normOw = Math.max(0.05, Math.min(0.98, adjPxW / natW));
+    const normOh = Math.max(0.05, Math.min(0.98, adjPxH / natH));
+    const normOx = Math.max(0.0, Math.min(1.0 - normOw, cxNorm - normOw * 0.5));
+    const normOy = Math.max(0.0, Math.min(1.0 - normOh, cyNorm - normOh * 0.5));
+
     return {
-      ox: Math.max(0.0, Math.min(0.95, ox + gaugeNudge.x)),
-      oy: Math.max(0.0, Math.min(0.95, oy + gaugeNudge.y)),
-      ow: Math.max(0.05, Math.min(1.0, ow)),
-      oh: Math.max(0.05, Math.min(1.0, oh)),
+      ox: normOx,
+      oy: normOy,
+      ow: normOw,
+      oh: normOh,
       isLandscape,
       isMini,
+      isOversized,
+      resolvedFormat,
       autoIsMini,
+      autoIsOversized: isNamedOversized,
       physWIn,
       physHIn,
-      formatLabel: isMini ? 'Mini (1.5"×2.625")' : 'Standard (2.5"×3.5")',
+      formatLabel: isMini ? 'Mini (1.5"×2.625")' : isOversized ? 'Oversized (5"×7")' : 'Standard (2.5"×3.5")',
       orientLabel: isLandscape ? 'Landscape' : 'Portrait',
     };
   })();
@@ -3431,21 +3667,12 @@ function GradingDeepDiveStudio({
           <button
             type="button"
             disabled={loadingDiag}
-            onClick={() => fetchDiagnostics(true)}
-            className="px-2.5 py-1 rounded-lg bg-cyan-950/90 hover:bg-cyan-800 border border-cyan-600/70 text-cyan-200 font-bold text-xs disabled:opacity-45"
+            onClick={handleReprocessCard}
+            title="Re-run full OCR, visual confirmation & pre-grading (explicitly requested)"
+            className="px-2.5 py-1 rounded-lg bg-emerald-950/90 hover:bg-emerald-800 border border-emerald-600/70 text-emerald-200 font-bold text-xs disabled:opacity-45"
           >
-            {loadingDiag ? '⏳ Scanning...' : '🔄 Re-Scan'}
+            {loadingDiag ? '⏳ Re-Evaluating...' : '🔄 Reprocess / Re-Evaluate Card'}
           </button>
-          {onReprocess && (
-            <button
-              type="button"
-              onClick={() => onReprocess()}
-              title="Re-run OCR, visual confirmation & pre-grading using the current Front/Back scans"
-              className="px-2.5 py-1 rounded-lg bg-emerald-950/90 hover:bg-emerald-800 border border-emerald-600/70 text-emerald-200 font-bold text-xs"
-            >
-              🔄 Reprocess
-            </button>
-          )}
           <div className="flex items-center gap-1 text-xs">
             <button type="button" onClick={onPrev} disabled={cardIndex <= 0} className="px-2 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 disabled:opacity-35 font-bold">◀ Prev</button>
             {Array.isArray(cardOptions) && cardOptions.length > 1 && onSelectCardIndex ? (
@@ -3603,7 +3830,7 @@ function GradingDeepDiveStudio({
 
               {editMode === 'none' ? (
                 <>
-                  <button type="button" onClick={startEditCentering} className="px-2 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-cyan-200 font-bold">
+                  <button type="button" onClick={startEditCentering} className="px-2 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-emerald-300 font-bold">
                     📐 Edit Centering
                   </button>
                   <button type="button" onClick={startEditCorners} className="px-2 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-amber-200 font-bold">
@@ -3612,14 +3839,88 @@ function GradingDeepDiveStudio({
                 </>
               ) : (
                 <>
-                  <button type="button" disabled={savingGeom || applyingStraighten} onClick={saveGeometryEdit} className="px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-45 text-white font-bold">
-                    {(savingGeom || applyingStraighten) ? '⏳ Saving...' : '💾 Save & Recalculate'}
+                  {editMode === 'centering' && (
+                    <button
+                      type="button"
+                      disabled={autoPlacingInner || savingGeom || applyingStraighten}
+                      onClick={autoPlaceInnerBox}
+                      title="Save current Outer Box and auto-detect Inner Design Border strictly inside it"
+                      className="px-2.5 py-1 rounded-lg bg-sky-600 hover:bg-sky-500 disabled:opacity-45 text-white font-bold"
+                    >
+                      {autoPlacingInner ? '⏳ Detecting...' : '🎯 Save Outer & Auto-Place Inner Box'}
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    disabled={savingGeom || applyingStraighten}
+                    onClick={() => saveGeometryEdit({ reprocess: false })}
+                    title="Save centering / geometry edits immediately without running a full card reprocess"
+                    className="px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-45 text-white font-bold"
+                  >
+                    {(savingGeom || applyingStraighten) ? '⏳ Saving...' : '💾 Save Centering'}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={savingGeom || applyingStraighten}
+                    onClick={() => saveGeometryEdit({ reprocess: true })}
+                    title="Save centering edits and run full card grading re-evaluation"
+                    className="px-2 py-1 rounded-lg bg-cyan-900 hover:bg-cyan-800 border border-cyan-500/60 disabled:opacity-45 text-cyan-100 font-bold"
+                  >
+                    🔄 Reprocess / Re-Evaluate
                   </button>
                   <button type="button" disabled={savingGeom || applyingStraighten} onClick={() => { setEditMode('none'); setMicroRotateDeg(0.0); }} className="px-2 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 font-semibold">
                     Cancel
                   </button>
                 </>
               )}
+
+              {/* REVERTIBLE UNIFORM CROP & RAW RESTORE CONTROLS */}
+              <button
+                type="button"
+                disabled={croppingBusy || revertingBusy || applyingStraighten}
+                onClick={applyUniformCrop}
+                title="Crop uniformly to physical card box + 5.5% breathable margin (always preserves untouched raw scan for revert)"
+                className="px-2 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 disabled:opacity-40 border border-slate-700 text-emerald-200 font-bold"
+              >
+                {croppingBusy ? '⏳ Cropping...' : '✂️ Auto-Crop Card'}
+              </button>
+              <button
+                type="button"
+                disabled={!hasRawOriginal || revertingBusy || croppingBusy || applyingStraighten}
+                onClick={revertToRawScan}
+                title={hasRawOriginal ? 'Restore the untouched full-frame raw scan from _Raw_Originals' : 'No raw original backup stored for this card yet'}
+                className="px-2 py-1 rounded-lg bg-slate-800 hover:bg-amber-900/70 disabled:opacity-35 disabled:cursor-not-allowed border border-slate-700 text-amber-200 font-bold"
+              >
+                {revertingBusy ? '⏳ Reverting...' : '↩️ Revert to Raw Scan'}
+              </button>
+
+              {/* DEFECT / ISSUES OVERLAY TOGGLE */}
+              <button
+                type="button"
+                onClick={() => setShowIssuesOverlay((v) => !v)}
+                title="Toggle detected corner, edge & surface defect callouts on the card image"
+                className={`px-2 py-1 rounded-lg border font-bold transition ${
+                  showIssuesOverlay
+                    ? 'bg-rose-500/25 border-rose-400 text-rose-100 ring-1 ring-rose-400/40'
+                    : 'bg-slate-900 border-slate-700 text-slate-400'
+                }`}
+              >
+                ⚠️ Issues ({activeSideDefectsAll.length})
+              </button>
+
+              {/* CENTERING BOX HIGH-CONTRAST LINE COLOR PICKER */}
+              <div className="flex items-center bg-slate-950 border border-slate-800 rounded-lg px-1.5 py-0.5 gap-1" title="Centering Box Line Color">
+                {CENTERING_COLOR_PRESETS.map((cp) => (
+                  <button
+                    key={cp.hex}
+                    type="button"
+                    onClick={() => setCenteringBoxColor(cp.hex)}
+                    title={`Centering Box Color: ${cp.label}`}
+                    className={`w-3.5 h-3.5 rounded-full border transition ${centeringBoxColor === cp.hex ? 'border-white scale-110 ring-1 ring-white/70' : 'border-slate-700 opacity-75 hover:opacity-100'}`}
+                    style={{ backgroundColor: cp.hex }}
+                  />
+                ))}
+              </div>
 
               {anyFilteredOrIsolated && (
                 <button type="button" onClick={showAllMarkers} className="px-2 py-1 rounded-lg bg-sky-600 hover:bg-sky-500 text-white font-bold shadow">
@@ -3693,6 +3994,20 @@ function GradingDeepDiveStudio({
                 <span className={`font-mono font-bold w-12 text-right ${Math.abs(microRotateDeg) >= 0.05 ? 'text-amber-300' : 'text-slate-400'}`}>
                   {microRotateDeg >= 0 ? `+${microRotateDeg.toFixed(1)}°` : `${microRotateDeg.toFixed(1)}°`}
                 </span>
+                <label className="flex items-center gap-1 ml-1 px-2 py-0.5 rounded-lg bg-slate-900 border border-slate-700 text-[10px] text-cyan-200 font-semibold cursor-pointer select-none" title="When checked, rotating one side automatically rotates the opposite side by the inverse angle (-deg)">
+                  <input
+                    type="checkbox"
+                    checked={mirrorOppositeSide}
+                    onChange={(e) => setMirrorOppositeSide(e.target.checked)}
+                    className="accent-cyan-400"
+                  />
+                  <span>🔗 Mirror {activeSide === 'Front' ? 'Back' : 'Front'} (-deg)</span>
+                </label>
+                {mirrorOppositeSide && Math.abs(microRotateDeg) >= 0.05 && (
+                  <span className="text-[10px] font-mono text-cyan-300">
+                    {activeSide === 'Front' ? 'Back' : 'Front'} will auto-rotate {(-microRotateDeg) >= 0 ? `+${(-microRotateDeg).toFixed(1)}°` : `${(-microRotateDeg).toFixed(1)}°`}
+                  </span>
+                )}
               </div>
 
               <div className="flex items-center gap-1.5">
@@ -3708,7 +4023,7 @@ function GradingDeepDiveStudio({
                   type="button"
                   disabled={Math.abs(microRotateDeg) < 0.05 || applyingStraighten || savingGeom}
                   onClick={() => applyMicroRotateImage({ includeRects: false, closeEditMode: false })}
-                  title="Losslessly rotate the card image file on disk with background-matched corners and re-evaluate grading"
+                  title="Losslessly rotate the card image file on disk with background-matched corners"
                   className="px-2.5 py-0.5 rounded bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 disabled:cursor-not-allowed text-white font-bold"
                 >
                   {applyingStraighten ? '⏳ Straightening...' : '💾 Apply Straighten'}
@@ -3725,12 +4040,13 @@ function GradingDeepDiveStudio({
                 <select
                   value={gaugeFormatOverride}
                   onChange={(e) => setGaugeFormatOverride(e.target.value)}
-                  title="Card Physical Format (Auto-detects Standard 2.5x3.5 vs Mini 1.5x2.625)"
+                  title="Card Physical Format (dynamically resizes gauge aspect ratio for Standard 2.5×3.5, Mini 1.5×2.625, or Oversized 5×7)"
                   className="bg-slate-900 border border-slate-700 rounded px-1.5 py-0.5 text-[10px] text-slate-200 font-semibold"
                 >
-                  <option value="auto">Auto ({gaugeGeometry.autoIsMini ? 'Mini' : 'Std'})</option>
+                  <option value="auto">Auto ({gaugeGeometry.autoIsOversized ? '5×7' : gaugeGeometry.autoIsMini ? 'Mini' : 'Std'})</option>
                   <option value="standard">Std 2.5×3.5</option>
                   <option value="mini">Mini 1.5×2.625</option>
+                  <option value="oversized">Oversized 5×7</option>
                 </select>
                 <select
                   value={gaugeColorMode}
@@ -3844,19 +4160,21 @@ function GradingDeepDiveStudio({
                   className="w-full h-full block select-none rounded-lg"
                 />
                 <svg ref={svgRef} viewBox="0 0 1000 1000" preserveAspectRatio="none" className="absolute inset-0 w-full h-full">
-                  {/* CENTERING GUIDES (VIEW OR EDIT CENTERING MODE) */}
+                  {/* CENTERING GUIDES (VIEW OR EDIT CENTERING MODE) — CHROMA GREEN DEFAULT HAIRLINE */}
                   {(activeLayers.centering || editMode === 'centering') && Array.isArray(activeOuterRect) && Array.isArray(activeInnerRect) && (() => {
                     const [ox, oy, ow, oh] = activeOuterRect.map((v) => v * 1000);
                     const [ix, iy, iw, ih] = activeInnerRect.map((v) => v * 1000);
                     const isEditC = editMode === 'centering';
+                    const boxCol = centeringBoxColor || '#00FF41';
+                    const hairlineW = isEditC ? 2.2 : 1.5;
                     return (
                       <g>
-                        <rect x={ox} y={oy} width={ow} height={oh} fill="none" stroke="#22d3ee" strokeWidth={isEditC ? 3.5 : 2.5} strokeDasharray="10 6" />
-                        <rect x={ix} y={iy} width={iw} height={ih} fill="none" stroke="#38bdf8" strokeWidth={isEditC ? 3.5 : 2.5} />
-                        <line x1={ox} y1={oy + oh * 0.5} x2={ix} y2={oy + oh * 0.5} stroke="#22d3ee" strokeWidth="2.5" />
-                        <line x1={ix + iw} y1={oy + oh * 0.5} x2={ox + ow} y2={oy + oh * 0.5} stroke="#22d3ee" strokeWidth="2.5" />
-                        <line x1={ox + ow * 0.5} y1={oy} x2={ox + ow * 0.5} y2={iy} stroke="#22d3ee" strokeWidth="2.5" />
-                        <line x1={ox + ow * 0.5} y1={iy + ih} x2={ox + ow * 0.5} y2={oy + oh} stroke="#22d3ee" strokeWidth="2.5" />
+                        <rect x={ox} y={oy} width={ow} height={oh} fill="none" stroke={boxCol} strokeWidth={hairlineW} strokeDasharray="8 5" vectorEffect="non-scaling-stroke" />
+                        <rect x={ix} y={iy} width={iw} height={ih} fill="none" stroke={boxCol} strokeWidth={hairlineW} vectorEffect="non-scaling-stroke" />
+                        <line x1={ox} y1={oy + oh * 0.5} x2={ix} y2={oy + oh * 0.5} stroke={boxCol} strokeWidth={hairlineW} vectorEffect="non-scaling-stroke" />
+                        <line x1={ix + iw} y1={oy + oh * 0.5} x2={ox + ow} y2={oy + oh * 0.5} stroke={boxCol} strokeWidth={hairlineW} vectorEffect="non-scaling-stroke" />
+                        <line x1={ox + ow * 0.5} y1={oy} x2={ox + ow * 0.5} y2={iy} stroke={boxCol} strokeWidth={hairlineW} vectorEffect="non-scaling-stroke" />
+                        <line x1={ox + ow * 0.5} y1={iy + ih} x2={ox + ow * 0.5} y2={oy + oh} stroke={boxCol} strokeWidth={hairlineW} vectorEffect="non-scaling-stroke" />
 
                         {isEditC && (
                           <g>
@@ -3872,10 +4190,10 @@ function GradingDeepDiveStudio({
                             <line x1={ix} y1={iy + ih} x2={ix + iw} y2={iy + ih} stroke="transparent" strokeWidth="22" style={{ cursor: 'ns-resize' }} onPointerDown={(e) => { e.stopPropagation(); geomDragRef.current = { kind: 'inner', edge: 'bottom' }; }} />
                             {/* Visual Drag Handles */}
                             {[
-                              { cx: ox, cy: oy + oh * 0.5, c: '#22d3ee' },
-                              { cx: ox + ow, cy: oy + oh * 0.5, c: '#22d3ee' },
-                              { cx: ox + ow * 0.5, cy: oy, c: '#22d3ee' },
-                              { cx: ox + ow * 0.5, cy: oy + oh, c: '#22d3ee' },
+                              { cx: ox, cy: oy + oh * 0.5, c: boxCol },
+                              { cx: ox + ow, cy: oy + oh * 0.5, c: boxCol },
+                              { cx: ox + ow * 0.5, cy: oy, c: boxCol },
+                              { cx: ox + ow * 0.5, cy: oy + oh, c: boxCol },
                               { cx: ix, cy: iy + ih * 0.5, c: '#facc15' },
                               { cx: ix + iw, cy: iy + ih * 0.5, c: '#facc15' },
                               { cx: ix + iw * 0.5, cy: iy, c: '#facc15' },
@@ -3911,8 +4229,8 @@ function GradingDeepDiveStudio({
                     });
                   })()}
 
-                  {/* CONFIRMED DEFECT INDICATORS (HIDDEN DURING GEOMETRY EDIT) */}
-                  {editMode === 'none' && visibleSideDefects.map(renderSvgMarker)}
+                  {/* CONFIRMED DEFECT INDICATORS (TOGGLEABLE VIA ⚠️ ISSUES BUTTON, HIDDEN DURING GEOMETRY EDIT) */}
+                  {editMode === 'none' && showIssuesOverlay && visibleSideDefects.map(renderSvgMarker)}
 
                   {/* SUPERFICIAL HOLDER ARTIFACTS */}
                   {editMode === 'none' && sideArtifacts.map((a, ai) => {
@@ -3952,7 +4270,8 @@ function GradingDeepDiveStudio({
                   // 10 Concentric graduated lines (1..10) spaced uniformly in physical inches:
                   // Standard (2.5"x3.5"): 0.024" per line (Line 1 = 0.024" .. Line 10 = 0.240")
                   // Mini (1.5"x2.625")   : 0.0155" per line (Line 1 = 0.0155" .. Line 10 = 0.155")
-                  const unitStepIn = gaugeGeometry.isMini ? 0.0155 : 0.024;
+                  // Oversized (5"x7")    : 0.048" per line (Line 1 = 0.048" .. Line 10 = 0.480")
+                  const unitStepIn = gaugeGeometry.isMini ? 0.0155 : gaugeGeometry.isOversized ? 0.048 : 0.024;
                   const steps10 = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10].map((n) => ({
                     n,
                     isOdd: n % 2 === 1, // SOLID = ODD, DASHED = EVEN
@@ -4099,7 +4418,7 @@ function GradingDeepDiveStudio({
 
                         {/* Legends Header & Footer Callouts (50/50 through 65/35 + Dashed/Solid Legend) */}
                         <text x={cx} y={cardY - 4} textAnchor="middle" fontSize={Math.max(8, fontSizeNum)} fill="#38bdf8" style={txtStyle}>
-                          LEGENDS CENTERING GAUGE • {gaugeGeometry.isMini ? 'MINI 1.5×2.625' : 'STD 2.5×3.5'} • L/R {liveCentStats.lr} | T/B {liveCentStats.tb}
+                          LEGENDS CENTERING GAUGE • {gaugeGeometry.isMini ? 'MINI 1.5×2.625' : gaugeGeometry.isOversized ? 'OVERSIZED 5×7' : 'STD 2.5×3.5'} • L/R {liveCentStats.lr} | T/B {liveCentStats.tb}
                         </text>
                         <text x={cx} y={cy + bullseyeR + 13} textAnchor="middle" fontSize={Math.max(7.2, fontSizeNum * 0.88)} fill="#e2e8f0" style={txtStyle}>
                           SOLID = ODD (1,3,5,7,9) • DASHED = EVEN (2,4,6,8,10)
@@ -4534,6 +4853,7 @@ function GradingDeepDiveStudio({
                           errorType: 'not_a_defect_artwork',
                           side: isolatedDefect.side || activeSide,
                           targetItemId: isolatedDefect.id,
+                          reprocess: false,
                           notes: '1-click artwork/photo dismissal from loupe',
                         }),
                       })
@@ -4550,7 +4870,8 @@ function GradingDeepDiveStudio({
                                 `Dismissed Artwork False Positive — SKU ${sku}`,
                                 `PSA ${gb.Est_PSA || '?'} → ${ga.Est_PSA || '?'} | BGS ${gb.Est_BGS || '?'} → ${ga.Est_BGS || '?'}`,
                                 'Grading',
-                                'success'
+                                'success',
+                                { toastOnly: true }
                               );
                             }
                           }
@@ -4592,10 +4913,11 @@ function GradingDeepDiveStudio({
             const ga = res.gradesAfter || {};
             if (pushNotification) {
               pushNotification(
-                res.resetOverrides ? `Overrides Reset — SKU ${sku}` : `Grade Re-Evaluated — SKU ${sku}`,
+                res.resetOverrides ? `Overrides Reset — SKU ${sku}` : `Defect Report Saved — SKU ${sku}`,
                 `PSA ${gb.Est_PSA || '?'} → ${ga.Est_PSA || '?'} | BGS ${gb.Est_BGS || '?'} → ${ga.Est_BGS || '?'}`,
                 'Grading',
-                'success'
+                'success',
+                { toastOnly: true }
               );
             }
           }}
@@ -6090,6 +6412,8 @@ export default function App() {
   };
 
   const [notifications, setNotifications] = useState([]);
+  const [notificationHistory, setNotificationHistory] = useState([]);
+  const [notifHistoryFilter, setNotifHistoryFilter] = useState('all'); // 'all' | 'inbox' | 'activity'
   const [showNotifPopup, setShowNotifPopup] = useState(false);
   const [activeToasts, setActiveToasts] = useState([]);
   const notifContainerRef = useRef(null);
@@ -6432,6 +6756,7 @@ export default function App() {
   const [refreshingIncomingScans, setRefreshingIncomingScans] = useState(false);
   const [preselectSet, setPreselectSet] = useState('🌐 Mixed / Auto-Detect Set');
   const [preselectSubset, setPreselectSubset] = useState('🌐 Auto-Detect Subset / Parallel');
+  const [preselectCardSize, setPreselectCardSize] = useState('auto'); // 'auto' | 'standard' | 'mini' | 'oversized'
   const [defaultRawPrice, setDefaultRawPrice] = useState('1.00');
   const [ingestParallelHeavy, setIngestParallelHeavy] = useState(false);
   const [ingestAutoSplitFlatbed, setIngestAutoSplitFlatbed] = useState(true);
@@ -7721,12 +8046,30 @@ export default function App() {
     const nowMs = Date.now();
     const id = `NTF-${nowMs}-${Math.floor(Math.random() * 1000)}`;
     const ts = new Date().toISOString().replace('T', ' ').slice(0, 19);
-    const obj = { Notification_ID: id, Timestamp: ts, Category: category, Title: title, Message: message, Severity: severity, Cleared: 'False', ...extra };
+    const sevLow = String(severity || 'info').toLowerCase();
+    // Errors and warnings ALWAYS route to the notification bell/inbox
+    const isToastOnly = Boolean(extra && (extra.toastOnly || extra.toast_only)) && sevLow !== 'error' && sevLow !== 'warning';
+    const obj = {
+      Notification_ID: id,
+      Timestamp: ts,
+      Category: category,
+      Title: title,
+      Message: message,
+      Severity: severity,
+      Cleared: 'False',
+      Toast_Only: isToastOnly ? 'True' : 'False',
+      Inbox: isToastOnly ? 'False' : 'True',
+      ...extra,
+      toast_only: isToastOnly,
+      inbox: !isToastOnly,
+    };
     setActiveToasts((prev) => {
       const nextCount = Math.min(3, prev.length + 1);
-      const baseTtl = nextCount >= 3 ? 2000 : nextCount === 2 ? 2800 : 4000;
+      const baseTtl = isToastOnly
+        ? (nextCount >= 3 ? 2000 : nextCount === 2 ? 2600 : 3500)
+        : (nextCount >= 3 ? 2000 : nextCount === 2 ? 2800 : 4000);
       const errBonus = nextCount >= 3 ? 1000 : nextCount === 2 ? 1000 : 1200;
-      const newTtl = extra?.ActionType === 'restart_app' ? 15000 : (severity === 'error' ? baseTtl + errBonus : baseTtl);
+      const newTtl = extra?.ActionType === 'restart_app' ? 15000 : (sevLow === 'error' ? baseTtl + errBonus : baseTtl);
       const acceleratedPrev = prev.map((t) => {
         if (t.ActionType === 'restart_app') return t;
         const capForT = t.Severity === 'error' ? baseTtl + errBonus : baseTtl;
@@ -7736,7 +8079,10 @@ export default function App() {
       const newToast = { ...obj, _createdAt: nowMs, _expiresAt: nowMs + newTtl };
       return [newToast, ...acceleratedPrev].slice(0, 3);
     });
-    setNotifications((prev) => [obj, ...prev]);
+    setNotificationHistory((prev) => [obj, ...prev]);
+    if (!isToastOnly) {
+      setNotifications((prev) => [obj, ...prev]);
+    }
     fetch(`${NODE_API_BASE}/notifications`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(obj) })
       .catch((err) => console.warn('Notification log mirror failed:', err));
   };
@@ -7859,6 +8205,8 @@ export default function App() {
           return;
         }
         if (res && Array.isArray(res.notifications)) setNotifications(res.notifications);
+        if (res && Array.isArray(res.history)) setNotificationHistory(res.history);
+        else if (res && Array.isArray(res.notifications)) setNotificationHistory(res.notifications);
       })
       .catch((err) => pushNotification('Clear Notifications Failed', err?.message || 'Could not clear notifications.', 'System', 'error'));
   };
@@ -8004,7 +8352,11 @@ export default function App() {
     fetch(`${NODE_API_BASE}/sold-cards`).then((r) => r.json()).then((sc) => sc && Array.isArray(sc.rows) && setSoldCards(sc.rows)).catch(() => {});
     fetch(`${NODE_API_BASE}/schedules`).then((r) => r.json()).then((sc) => Array.isArray(sc) && setSchedules(sc)).catch(() => {});
     refreshMaintenanceSchedule();
-    fetch(`${NODE_API_BASE}/notifications`).then((r) => r.json()).then((nt) => nt && Array.isArray(nt.notifications) && setNotifications(nt.notifications)).catch(() => {});
+    fetch(`${NODE_API_BASE}/notifications`).then((r) => r.json()).then((nt) => {
+      if (nt && Array.isArray(nt.notifications)) setNotifications(nt.notifications);
+      if (nt && Array.isArray(nt.history)) setNotificationHistory(nt.history);
+      else if (nt && Array.isArray(nt.notifications)) setNotificationHistory(nt.notifications);
+    }).catch(() => {});
     fetch(`${NODE_API_BASE}/rate-learner`).then((r) => r.json()).then((rl) => rl && setRateLearnerStats(rl)).catch(() => {});
     fetch(`${NODE_API_BASE}/dashboard/summary`).then((r) => r.json()).then((ds) => {
       if (ds && typeof ds === 'object') setDashboardSummary(ds);
@@ -11549,7 +11901,26 @@ export default function App() {
                         </select>
                       </div>
                       <div>
-                        <label className="block text-[11px] text-slate-400 mb-1">4. Default Raw Price ($)</label>
+                        <label
+                          className="block text-[11px] text-slate-400 mb-1"
+                          title="Choose Auto to classify Standard vs Mini vs Oversized automatically, or lock a physical card size to filter subsets and apply uniform cropping"
+                        >
+                          4. Card Size
+                        </label>
+                        <select
+                          value={preselectCardSize}
+                          onChange={(e) => setPreselectCardSize(e.target.value)}
+                          title="Auto detects Standard, Mini (1.5x2.625), or Oversized (5x7). Selecting Mini restricts candidates strictly to Mini subsets."
+                          className="w-full bg-slate-950 border border-slate-700 rounded-xl px-2.5 py-1.5 text-xs"
+                        >
+                          <option value="auto">🌐 Auto</option>
+                          <option value="standard">🃏 Standard (2.5&quot;×3.5&quot;)</option>
+                          <option value="mini">📏 Mini (1.5&quot;×2.625&quot;)</option>
+                          <option value="oversized">📐 Oversized (5&quot;×7&quot;)</option>
+                        </select>
+                      </div>
+                      <div>
+                        <label className="block text-[11px] text-slate-400 mb-1">5. Default Raw Price ($)</label>
                         <div className="relative">
                           <span className="absolute left-2.5 top-1.5 text-xs text-emerald-400 font-bold">$</span>
                           <input type="number" step="0.25" min="0.25" value={defaultRawPrice} onChange={(e) => setDefaultRawPrice(e.target.value)} className="w-full bg-slate-950 border border-slate-700 rounded-xl pl-6 pr-2 py-1.5 text-xs font-mono" />
@@ -11561,6 +11932,7 @@ export default function App() {
                             batch_names: selectedIncomingBatch === 'ALL' ? [] : [selectedIncomingBatch],
                             locked_set: preselectSet.includes('Mixed') ? '' : preselectSet,
                             locked_subset: preselectSubset.includes('Auto-Detect') ? '' : preselectSubset,
+                            card_size: preselectCardSize,
                             parallel_heavy_mode: ingestParallelHeavy,
                             auto_split_flatbed: ingestAutoSplitFlatbed,
                             enable_cardsight_fallback: ingestCardSightFb,
@@ -11720,6 +12092,7 @@ export default function App() {
                                     batch_dir: bObj.folderPath,
                                     target_mode: batchSelectedSkus.length > 0 ? 'selected_skus' : 'flagged_and_suspect',
                                     selected_skus: skList,
+                                    card_size: preselectCardSize,
                                     estimated_total: Math.max(1, skList.length),
                                   });
                                 });
@@ -11728,6 +12101,7 @@ export default function App() {
                                   batch_dir: currentBatchObj.folderPath,
                                   target_mode: batchSelectedSkus.length > 0 ? 'selected_skus' : 'flagged_and_suspect',
                                   selected_skus: batchSelectedSkus,
+                                  card_size: preselectCardSize,
                                   estimated_total: Math.max(1, batchSelectedSkus.length || below190Skus.length || currentBatchObj.needsReviewCount || 1),
                                 });
                               }
@@ -12273,9 +12647,9 @@ export default function App() {
                     }
                     loadBatchesFromDisk(activeBatchName || bn);
                     if (isConfirmOnly) {
-                      pushNotification(`✅ Confirmed Correct (SKU ${singleUpdate.SKU})`, `Verified ${singleUpdate.Set} ${singleUpdate.Card_Number} ${singleUpdate.Player} [${singleUpdate.Subset_Parallel}].`, 'Batch', 'success');
+                      pushNotification(`✅ Confirmed Correct (SKU ${singleUpdate.SKU})`, `Verified ${singleUpdate.Set} ${singleUpdate.Card_Number} ${singleUpdate.Player} [${singleUpdate.Subset_Parallel}].`, 'Batch', 'success', { toastOnly: true });
                     } else {
-                      pushNotification(`Saved SKU ${singleUpdate.SKU}`, `${singleUpdate.Set} ${singleUpdate.Card_Number} ${singleUpdate.Player} [${singleUpdate.Subset_Parallel}] (${res.renamedCount || 0} renamed).`, 'Batch', 'success');
+                      pushNotification(`Saved SKU ${singleUpdate.SKU}`, `${singleUpdate.Set} ${singleUpdate.Card_Number} ${singleUpdate.Player} [${singleUpdate.Subset_Parallel}] (${res.renamedCount || 0} renamed).`, 'Batch', 'success', { toastOnly: true });
                     }
                     if (!dropsFromFlaggedScope) {
                       setDeepDiveIdx((idx) => Math.min(Math.max(0, ddSearched.length - 1), idx + 1));
@@ -12563,9 +12937,9 @@ export default function App() {
                               }
                               loadBatchesFromDisk(activeBatchName || cBatch);
                               if (isConfirmOnly) {
-                                pushNotification(`✅ Confirmed Correct (SKU ${card.SKU})`, `Verified ${singleUpdate.Set} ${singleUpdate.Card_Number} ${singleUpdate.Player} [${singleUpdate.Subset_Parallel}].`, 'Batch', 'success');
+                                pushNotification(`✅ Confirmed Correct (SKU ${card.SKU})`, `Verified ${singleUpdate.Set} ${singleUpdate.Card_Number} ${singleUpdate.Player} [${singleUpdate.Subset_Parallel}].`, 'Batch', 'success', { toastOnly: true });
                               } else {
-                                pushNotification(`Saved SKU ${card.SKU}`, `${singleUpdate.Set} ${singleUpdate.Card_Number} ${singleUpdate.Player} [${singleUpdate.Subset_Parallel}] (${res.renamedCount || 0} renamed).`, 'Batch', 'success');
+                                pushNotification(`Saved SKU ${card.SKU}`, `${singleUpdate.Set} ${singleUpdate.Card_Number} ${singleUpdate.Player} [${singleUpdate.Subset_Parallel}] (${res.renamedCount || 0} renamed).`, 'Batch', 'success', { toastOnly: true });
                               }
                             } else {
                               pushNotification(`Save Failed (SKU ${card.SKU})`, res?.error || 'Could not update batch manifest.', 'Batch', 'error');
@@ -18476,25 +18850,61 @@ export default function App() {
             })()}
 
             {/* 25. FULL NOTIFICATION HISTORY */}
-            {activePage === 'notification_history' && (
+            {activePage === 'notification_history' && (() => {
+              const allHist = notificationHistory.length > 0 ? notificationHistory : notifications;
+              const isActivityRow = (n) => String(n?.Toast_Only || '').toLowerCase() === 'true' || String(n?.Inbox || '').toLowerCase() === 'false';
+              const filteredHist = allHist.filter((n) => {
+                if (notifHistoryFilter === 'inbox') return !isActivityRow(n);
+                if (notifHistoryFilter === 'activity') return isActivityRow(n);
+                return true;
+              });
+              const activityCount = allHist.filter(isActivityRow).length;
+              const inboxCount = allHist.length - activityCount;
+              return (
               <div className={`flex-1 flex flex-col gap-3 min-h-0 ${skin.cardBg} border ${skin.border} rounded-2xl p-4`}>
-                <div className="flex items-center justify-between shrink-0">
+                <div className="flex flex-wrap items-center justify-between gap-2 shrink-0">
                   <div>
-                    <h2 className="text-sm font-bold text-white">🔔 Full Notification History ({notifications.length} Visible)</h2>
-                    <p className="text-xs text-slate-400">Click any notification to jump to its workspace. Clearing hides items in the UI while permanently preserving them in Inventory\Notifications_History.csv.</p>
+                    <h2 className="text-sm font-bold text-white">🔔 Full Notification History ({filteredHist.length} Shown / {allHist.length} Total)</h2>
+                    <p className="text-xs text-slate-400">Includes Inbox Alerts and routine Activity toasts. Clearing hides items in the UI while permanently preserving them in Notifications_History.csv.</p>
                   </div>
-                  {notifications.length > 0 && (
-                    <button onClick={() => clearNotification('', true)} className="px-3 py-1.5 rounded-xl bg-amber-950 hover:bg-amber-800 text-amber-200 border border-amber-700 text-xs font-semibold">🧹 Clear All Visible</button>
-                  )}
+                  <div className="flex items-center gap-2">
+                    <div className="flex items-center bg-slate-950 border border-slate-800 rounded-xl p-0.5 text-xs">
+                      <button
+                        type="button"
+                        onClick={() => setNotifHistoryFilter('all')}
+                        className={`px-2.5 py-1 rounded-lg font-semibold transition ${notifHistoryFilter === 'all' ? skin.accentActive : 'text-slate-400 hover:text-white'}`}
+                      >
+                        All ({allHist.length})
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setNotifHistoryFilter('inbox')}
+                        className={`px-2.5 py-1 rounded-lg font-semibold transition ${notifHistoryFilter === 'inbox' ? skin.accentActive : 'text-slate-400 hover:text-white'}`}
+                      >
+                        🔔 Inbox Alerts ({inboxCount})
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setNotifHistoryFilter('activity')}
+                        className={`px-2.5 py-1 rounded-lg font-semibold transition ${notifHistoryFilter === 'activity' ? skin.accentActive : 'text-slate-400 hover:text-white'}`}
+                      >
+                        ⚡ Activity ({activityCount})
+                      </button>
+                    </div>
+                    {allHist.length > 0 && (
+                      <button onClick={() => clearNotification('', true)} className="px-3 py-1.5 rounded-xl bg-amber-950 hover:bg-amber-800 text-amber-200 border border-amber-700 text-xs font-semibold">🧹 Clear All Visible</button>
+                    )}
+                  </div>
                 </div>
                 <div className="flex-1 min-h-0 overflow-auto border border-slate-800 rounded-xl">
                   <table className="w-full text-left text-xs">
                     <thead className="bg-slate-950 text-slate-400 sticky top-0"><tr><th className="p-2">Timestamp</th><th className="p-2">Category</th><th className="p-2">Title</th><th className="p-2">Message</th><th className="p-2 text-right">Actions</th></tr></thead>
                     <tbody className="divide-y divide-slate-800">
-                      {notifications.map((n) => {
+                      {filteredHist.map((n) => {
                         const navTarget = resolveNotificationTargetPage(n);
                         const needsRestart = isRestartNotification(n);
                         const isCopied = copiedNotifId === n.Notification_ID;
+                        const isAct = isActivityRow(n);
                         return (
                           <tr
                             key={n.Notification_ID}
@@ -18504,7 +18914,12 @@ export default function App() {
                           >
                             <td className="p-2 font-mono text-slate-400 whitespace-nowrap">{n.Timestamp}</td>
                             <td className="p-2 whitespace-nowrap">
-                              <span className="px-1.5 py-0.5 rounded bg-slate-900 border border-slate-700 text-[11px]">{n.Category}</span>
+                              <div className="flex items-center gap-1">
+                                <span className="px-1.5 py-0.5 rounded bg-slate-900 border border-slate-700 text-[11px]">{n.Category}</span>
+                                {isAct && (
+                                  <span className="px-1.5 py-0.5 rounded bg-emerald-950/80 border border-emerald-700/70 text-emerald-300 text-[10px] font-semibold">Activity</span>
+                                )}
+                              </div>
                             </td>
                             <td className="p-2 font-bold text-white">
                               <div className="flex items-center gap-1.5 flex-wrap">
@@ -18552,7 +18967,8 @@ export default function App() {
                   </table>
                 </div>
               </div>
-            )}
+              );
+            })()}
             </TabulasErrorBoundary>
           </main>
 

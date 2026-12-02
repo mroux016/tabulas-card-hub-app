@@ -17,6 +17,7 @@ import json
 from concurrent.futures import ThreadPoolExecutor
 from Core.card_geometry import (
     build_listing_upload_image,
+    detect_card_size_class,
     pil_ccw_to_cw_deg,
     rotate_box_cw,
     rotate_image_cw,
@@ -490,24 +491,44 @@ def _compute_holder_roi_and_masks(
         b_sr = lab_sr[:, :, 2]
         l_hp_sr = np.abs(l_sr - cv2.GaussianBlur(l_sr, (5, 5), 0))
         clear_vinyl_px = (
-            (l_sr >= 155.0)
-            & (l_sr <= 220.0)
-            & (b_sr <= 125.0)
-            & (np.abs(a_sr - 128.0) <= 5.5)
-            & (hsv_sr[:, :, 1] <= 42.0)
-            & (l_hp_sr < 3.0)
+            (l_sr >= 145.0)
+            & (l_sr <= 228.0)
+            & (b_sr <= 126.0)
+            & (np.abs(a_sr - 128.0) <= 6.0)
+            & (hsv_sr[:, :, 1] <= 46.0)
+            & (l_hp_sr < 3.5)
         )
         outer_sr = np.zeros((sh, sw), dtype=bool)
         outer_sr[:, :min(roi_x2, roi_x1 + int(round(0.11 * rw_sr)))] = True
         outer_sr[:, max(roi_x1, roi_x2 - int(round(0.11 * rw_sr))):] = True
         outer_sr[:min(roi_y2, roi_y1 + int(round(0.14 * rh_sr))), :] = True
         outer_sr[max(roi_y1, roi_y2 - int(round(0.14 * rh_sr))):, :] = True
+
+        # Perimeter-connected translucent vinyl pocket suppression:
+        # Strips wide empty clear-vinyl margins around Tobacco/A&G Minis (filling 15-36%
+        # of an Ultra PRO semi-rigid) without touching smooth interior card artwork.
+        pocket_vinyl = np.zeros((sh, sw), dtype=bool)
+        roi_vinyl = np.zeros((sh, sw), dtype=np.uint8)
+        roi_vinyl[roi_y1:roi_y2, roi_x1:roi_x2] = clear_vinyl_px[roi_y1:roi_y2, roi_x1:roi_x2].astype(np.uint8)
+        n_vl, v_lbls = cv2.connectedComponents(roi_vinyl, connectivity=4)
+        if n_vl > 1:
+            border_seed = np.zeros((sh, sw), dtype=bool)
+            b_pad_x = max(4, int(round(0.06 * rw_sr)))
+            b_pad_y = max(4, int(round(0.06 * rh_sr)))
+            border_seed[roi_y1:min(roi_y2, roi_y1 + b_pad_y), roi_x1:roi_x2] = True
+            border_seed[max(roi_y1, roi_y2 - b_pad_y):roi_y2, roi_x1:roi_x2] = True
+            border_seed[roi_y1:roi_y2, roi_x1:min(roi_x2, roi_x1 + b_pad_x)] = True
+            border_seed[roi_y1:roi_y2, max(roi_x1, roi_x2 - b_pad_x):roi_x2] = True
+            seed_labels = set(np.unique(v_lbls[border_seed & (v_lbls > 0)]).tolist())
+            if seed_labels:
+                pocket_vinyl = np.isin(v_lbls, list(seed_labels))
+
         rail_mask_sr = np.zeros((sh, sw), dtype=bool)
         rail_mask_sr[:, :roi_x1] = True
         rail_mask_sr[:, roi_x2:] = True
         rail_mask_sr[:roi_y1, :] = True
         rail_mask_sr[roi_y2:, :] = True
-        rail_mask_sr |= (outer_sr & clear_vinyl_px)
+        rail_mask_sr |= (outer_sr & clear_vinyl_px) | pocket_vinyl
         return (roi_x1, roi_y1, roi_x2, roi_y2), rail_mask_sr
 
     # 3. Toploader outer PVC rail ring & cool-blue PVC rail column/row suppression
@@ -1113,7 +1134,7 @@ def _deskew_image_and_box(
 
 def _infer_card_format_from_box_dims(cw: int, ch: int, expected_format: Optional[str] = None) -> str:
     ef = str(expected_format or "").strip().lower()
-    if ef in ("standard", "mini", "non_standard"):
+    if ef in ("standard", "mini", "oversized", "non_standard"):
         return ef
     ar = float(max(1, cw)) / float(max(1, ch))
     if (0.64 <= ar <= 0.79) or (1.26 <= ar <= 1.54):
@@ -1749,11 +1770,11 @@ def _strip_is_translucent_holder(
         return False
 
     if holder_type == "semi_rigid":
-        # Clear semi-rigid vinyl pouch margin: cool blue-gray tint (b* <= 125), L* ~ 155-220, low saturation
-        if 155.0 <= med_l <= 220.0 and med_b <= 125.0 and abs(med_a - 128.0) <= 5.5 and med_s <= 42.0:
+        # Clear semi-rigid vinyl pouch margin: cool blue-gray tint (b* <= 125.5), L* ~ 145-226, low saturation
+        if 145.0 <= med_l <= 226.0 and med_b <= 125.5 and abs(med_a - 128.0) <= 5.5 and med_s <= 42.0:
             return True
-        # Uniform neutral light scanner bed outside the card/vinyl (near-zero texture & neutral b*)
-        if med_l >= 232.0 and med_b <= 128.2 and abs(med_a - 128.0) <= 4.0 and med_s <= 12.0 and mean_tex < 0.45:
+        # Uniform neutral/off-white light scanner bed outside the card/vinyl (near-zero texture & low sat)
+        if med_l >= 236.0 and med_b <= 129.5 and abs(med_a - 128.0) <= 4.0 and med_s <= 10.0 and mean_tex < 0.40:
             return True
         return False
 
@@ -2148,15 +2169,15 @@ def _detect_holder_fanfold_card_edges(
             else:
                 if side == "left":
                     lo = max(2, roi_x1)
-                    hi = min(roi_x2 - 40, roi_x1 + int(round(0.18 * roi_w)))
+                    hi = min(roi_x2 - 40, roi_x1 + int(round(0.42 * roi_w)))
                     dim = sw
                 elif side == "right":
-                    lo = max(roi_x1 + 40, roi_x2 - int(round(0.18 * roi_w)))
+                    lo = max(roi_x1 + 40, roi_x2 - int(round(0.42 * roi_w)))
                     hi = min(sw - 2, roi_x2)
                     dim = sw
                 else:
                     lo = max(2, roi_y1)
-                    hi = min(roi_y2 - 40, roi_y1 + int(round(0.22 * roi_h)))
+                    hi = min(roi_y2 - 40, roi_y1 + int(round(0.42 * roi_h)))
                     dim = sh
 
             if hi <= lo + 6 or s_hi - s_lo < 24:
@@ -2303,9 +2324,11 @@ def _detect_holder_fanfold_card_edges(
         cx2_0 = int(round(c_r["pos_mid"]))
         cy1_0 = int(round(c_t["pos_mid"]))
         cw_0 = cx2_0 - cx1_0
-        if cw_0 < int(roi_w * 0.45) or cw_0 > roi_w:
+        min_cw_frac = 0.25 if holder_type == "semi_rigid" else 0.45
+        if cw_0 < int(roi_w * min_cw_frac) or cw_0 > roi_w:
             return None
-        est_ch_0 = max(40, int(round(cw_0 / 1.400)))
+        est_ar_0 = 1.750 if (holder_type == "semi_rigid" and cw_0 < int(roi_w * 0.68)) else 1.400
+        est_ch_0 = max(40, int(round(cw_0 / est_ar_0)))
 
         # Pass 2 (Stage 1 Fine-Grid 17-Strip Sloped Line Fit, rejecting outer 12% corner zones)
         top_u0 = max(roi_x1 + 4, int(round(cx1_0 + 0.12 * cw_0)))
@@ -2321,7 +2344,7 @@ def _detect_holder_fanfold_card_edges(
         hx2 = int(round(fit_r["pos_mid"]))
         hy1 = int(round(fit_t["pos_mid"]))
         cw_h = hx2 - hx1
-        if cw_h < int(roi_w * 0.45) or cw_h > roi_w:
+        if cw_h < int(roi_w * min_cw_frac) or cw_h > roi_w:
             return None
         if return_line_fit:
             return (hx1, hy1, hx2, _build_line_fit_meta(fit_l, fit_r, fit_t))
@@ -2430,6 +2453,7 @@ def detect_physical_card_box(
         l_bright_diff = lab[:, :, 0] - bg_lab[0]
         opaque = ((c_warm > 7.5) | (l_bright_diff > 12.0) | (l_abs_diff > 22.0) | ((hsv[:, :, 1] > 36) & (hsv[:, :, 2] > 40))).astype(np.uint8) * 255
 
+    translucent_pocket_stripped = False
     if holder_aware:
         if rx1_roi > 0:
             opaque[:, :rx1_roi] = 0
@@ -2440,7 +2464,42 @@ def detect_physical_card_box(
         if ry2_roi < sh:
             opaque[ry2_roi:, :] = 0
         if rail_suppress_mask is not None:
+            if h_type == "semi_rigid":
+                roi_area_px = float(max(1, (rx2_roi - rx1_roi) * (ry2_roi - ry1_roi)))
+                sup_in_roi = float(np.count_nonzero(rail_suppress_mask[ry1_roi:ry2_roi, rx1_roi:rx2_roi]))
+                if (sup_in_roi / roi_area_px) >= 0.22:
+                    translucent_pocket_stripped = True
             opaque[rail_suppress_mask] = 0
+    elif float(bg_lab[0]) >= 150.0:
+        # Auto-detect wide translucent semi-rigid vinyl pocket surrounding a Mini card
+        # (even when holder_type was not explicitly passed): strip perimeter-connected
+        # optically smooth cool-translucent vinyl only when a compact opaque card core remains.
+        l_hp_auto = np.abs(lab[:, :, 0] - cv2.GaussianBlur(lab[:, :, 0], (5, 5), 0))
+        auto_vinyl = (
+            (lab[:, :, 0] >= 145.0)
+            & (lab[:, :, 0] <= 228.0)
+            & (lab[:, :, 2] <= 125.5)
+            & (np.abs(lab[:, :, 1] - 128.0) <= 5.5)
+            & (hsv[:, :, 1] <= 42.0)
+            & (l_hp_auto < 3.2)
+        )
+        if float(np.mean(auto_vinyl)) >= 0.22:
+            n_av, av_lbls = cv2.connectedComponents(auto_vinyl.astype(np.uint8), connectivity=4)
+            if n_av > 1:
+                b_ring = np.zeros((sh, sw), dtype=bool)
+                bx_p = max(4, int(round(0.06 * sw)))
+                by_p = max(4, int(round(0.06 * sh)))
+                b_ring[:by_p, :] = True
+                b_ring[sh - by_p:, :] = True
+                b_ring[:, :bx_p] = True
+                b_ring[:, sw - bx_p:] = True
+                seed_av = set(np.unique(av_lbls[b_ring & (av_lbls > 0)]).tolist())
+                if seed_av:
+                    pocket_av = np.isin(av_lbls, list(seed_av))
+                    rem_opaque = (opaque > 0) & (~pocket_av)
+                    if float(np.mean(pocket_av)) >= 0.22 and float(np.mean(rem_opaque)) >= 0.10:
+                        opaque[pocket_av] = 0
+                        translucent_pocket_stripped = True
 
     # Erase thin 1-4px sleeve rims/glare first, then bridge printed interior details
     k_open = cv2.getStructuringElement(cv2.MORPH_RECT, (11, 11))
@@ -2463,9 +2522,10 @@ def detect_physical_card_box(
     best_comp = None
     best_area = 0
     total_area = float((rx2_roi - rx1_roi) * (ry2_roi - ry1_roi)) if holder_aware else float(sw * sh)
+    min_comp_area_frac = 0.10 if (h_type == "semi_rigid" or eff_fmt == "mini") else 0.11
     for idx in range(1, n_lbl):
         a = int(stats[idx, cv2.CC_STAT_AREA])
-        if a >= 0.16 * total_area and a > best_area:
+        if a >= min_comp_area_frac * total_area and a > best_area:
             bx = int(stats[idx, cv2.CC_STAT_LEFT])
             by = int(stats[idx, cv2.CC_STAT_TOP])
             bw = int(stats[idx, cv2.CC_STAT_WIDTH])
@@ -2489,8 +2549,20 @@ def detect_physical_card_box(
             return_line_fit=True,
         )
         if ff_raw is not None:
-            fanfold_edges = (ff_raw[0], ff_raw[1], ff_raw[2])
-            fanfold_line_fit = ff_raw[3] if len(ff_raw) >= 4 else None
+            cand_ff = (ff_raw[0], ff_raw[1], ff_raw[2])
+            # If translucent pocket stripping already isolated a compact Mini card inside a semi-rigid,
+            # do not let fanfold edges expand back out onto the semi-rigid outer weld seam.
+            if (
+                translucent_pocket_stripped
+                and h_type == "semi_rigid"
+                and best_comp is not None
+                and (cand_ff[2] - cand_ff[0]) > int(round((best_comp[2] - best_comp[0]) * 1.28))
+            ):
+                fanfold_edges = None
+                fanfold_line_fit = None
+            else:
+                fanfold_edges = cand_ff
+                fanfold_line_fit = ff_raw[3] if len(ff_raw) >= 4 else None
         if fanfold_edges is not None and best_comp is None:
             fx1, fy1, fx2 = fanfold_edges
             est_ar_ff = (2.625 / 1.5) if eff_fmt == "mini" else 1.400
@@ -2505,12 +2577,26 @@ def detect_physical_card_box(
 
         if fanfold_edges is not None:
             bx1, by1, bx2 = fanfold_edges
-            est_ar_ff = (2.625 / 1.5) if eff_fmt == "mini" else 1.400
+            roi_w_ff = max(40, rx2_roi - rx1_roi)
+            is_sr_mini_ff = (eff_fmt == "mini")
+            if not is_sr_mini_ff and not eff_fmt and h_type == "semi_rigid" and (bx2 - bx1) < int(roi_w_ff * 0.72):
+                # Check whether the opaque card core terminates at Mini height (~cw/1.75) inside the semi-rigid
+                in_x1_ff = max(bx1, bx1 + int(round((bx2 - bx1) * 0.12)))
+                in_x2_ff = min(bx2, bx2 - int(round((bx2 - bx1) * 0.12)))
+                if in_x2_ff > in_x1_ff + 10:
+                    row_occ_ff = (cleaned[by1:ry2_roi, in_x1_ff:in_x2_ff] > 0).mean(axis=1)
+                    occ_rows_ff = np.where(row_occ_ff >= 0.25)[0]
+                    if occ_rows_ff.size >= 30:
+                        obs_h_ff = int(occ_rows_ff[-1]) + 1
+                        obs_ar_ff = float(bx2 - bx1) / float(max(1, obs_h_ff))
+                        if 1.54 <= obs_ar_ff <= 1.98:
+                            is_sr_mini_ff = True
+            est_ar_ff = (2.625 / 1.5) if is_sr_mini_ff else 1.400
             by2 = max(by1 + 40, min(ry2_roi, int(round(by1 + (bx2 - bx1) / est_ar_ff))))
             bw_c = max(40, bx2 - bx1)
             bh_c = max(40, by2 - by1)
             shadow_box = (bx1, by1, bx2, by2)
-            shadow_found = {"left": True, "right": True, "top": True, "bottom": False}
+            shadow_found = {"left": True, "right": True, "top": True, "bottom": is_sr_mini_ff}
             mid_y1, mid_y2 = int(by1 + bh_c * 0.2), int(by2 - bh_c * 0.2)
             mid_x1, mid_x2 = int(bx1 + bw_c * 0.2), int(bx2 - bw_c * 0.2)
             prof_x = np.mean(gx[max(0, mid_y1):max(1, mid_y2), :] + 1.5 * cgx[max(0, mid_y1):max(1, mid_y2), :], axis=0)
@@ -2557,10 +2643,22 @@ def detect_physical_card_box(
                     by2 = max(by2, last_hit + 1)
                     bh_c = max(40, by2 - by1)
 
+            shadow_roi = roi_bounds
+            if translucent_pocket_stripped:
+                # Keep light-bed shadow search strictly tight around the opaque card core
+                # so it never jumps across the translucent semi-rigid pocket to the outer weld seam.
+                sh_pad_x = max(8, min(20, int(round(bw_c * 0.08))))
+                sh_pad_y = max(8, min(20, int(round(bh_c * 0.08))))
+                shadow_roi = (
+                    max(rx1_roi, bx1 - sh_pad_x),
+                    max(ry1_roi, by1 - sh_pad_y),
+                    min(rx2_roi, bx2 + sh_pad_x),
+                    min(ry2_roi, by2 + sh_pad_y),
+                )
             shadow_box, shadow_found = _detect_light_bed_shadow_edges(
                 lab, gx, gy, (bx1, by1, bx2, by2), bg_lab,
                 l_enh=l_enh, c_warm=c_warm, cgx=cgx, cgy=cgy, return_hits=True,
-                roi_bounds=roi_bounds,
+                roi_bounds=shadow_roi,
             )
             if shadow_box is not None:
                 bx1, by1, bx2, by2 = shadow_box
@@ -2609,7 +2707,7 @@ def detect_physical_card_box(
                 prior_used = True
                 prior_key = active_prior.get("prior_key")
                 prior_sample_count = int(active_prior.get("prior_sample_count") or active_prior.get("sample_count") or 0)
-        elif eff_fmt == "standard":
+        elif eff_fmt in ("standard", "oversized"):
             target_ar = 1.400 if (cw_c > ch_c) else (2.5 / 3.5)
             if isinstance(active_prior, dict):
                 prior_used = True
@@ -2631,15 +2729,25 @@ def detect_physical_card_box(
             no_dual_empty_margin = (left_m < 0.12 and right_m < 0.14) or ((left_m + right_m) < 0.21)
 
             has_outer_std_edges = False
-            if std_w <= int(sw * 0.96) and (x1 > int(sw * 0.10) or (sw - x2) > int(sw * 0.10)):
+            if (not translucent_pocket_stripped) and std_w <= int(sw * 0.96) and (x1 > int(sw * 0.10) or (sw - x2) > int(sw * 0.10)):
                 left_outer_band = prof_x[max(2, int(sw * 0.02)):max(3, x1 - int(sw * 0.03))]
                 right_outer_band = prof_x[min(sw - 3, x2 + int(sw * 0.03)):min(sw - 2, int(sw * 0.98))]
                 l_pk = float(np.max(left_outer_band)) if left_outer_band.size > 0 else 0.0
                 r_pk = float(np.max(right_outer_band)) if right_outer_band.size > 0 else 0.0
                 outer_l_patch = lab[max(0, mid_y1):max(1, mid_y2), max(2, int(sw * 0.03)):max(3, x1 - 4), 0]
-                outer_is_white_paper = outer_l_patch.size > 0 and float(np.median(outer_l_patch)) >= 210.0 and float(bg_lab[0]) >= 180.0
+                outer_b_patch = lab[max(0, mid_y1):max(1, mid_y2), max(2, int(sw * 0.03)):max(3, x1 - 4), 2]
+                outer_is_white_paper = (
+                    outer_l_patch.size > 0
+                    and float(np.median(outer_l_patch)) >= 212.0
+                    and float(np.median(outer_b_patch)) >= 126.0
+                    and float(bg_lab[0]) >= 180.0
+                )
                 if l_pk >= 7.5 and r_pk >= 7.5 and outer_is_white_paper:
-                    has_outer_std_edges = True
+                    cand_x1 = max(2, int(sw * 0.02)) + int(np.argmax(left_outer_band))
+                    cand_x2 = min(sw - 3, x2 + int(sw * 0.03)) + int(np.argmax(right_outer_band))
+                    cand_std_ar = float(max(1, cand_x2 - cand_x1)) / float(max(1, ch_c))
+                    if 0.63 <= cand_std_ar <= 0.84:
+                        has_outer_std_edges = True
 
             if (full_height_std_scan and no_dual_empty_margin) or has_outer_std_edges:
                 target_ar = 2.5 / 3.5
@@ -8656,7 +8764,7 @@ def _measure_side_centering(
         or (isinstance(manual_outer_rect, list) and len(manual_outer_rect) == 4)
     )
     has_manual_inner = bool(isinstance(manual_inner_rect, list) and len(manual_inner_rect) == 4)
-    has_manual_fmt = bool(manual_card_format in ("standard", "mini", "non_standard"))
+    has_manual_fmt = bool(manual_card_format in ("standard", "mini", "oversized", "non_standard"))
     has_any_manual = has_manual_outer or has_manual_inner or has_manual_fmt
 
     active_prior: Optional[dict] = None
@@ -8972,9 +9080,9 @@ def _measure_side_centering(
     sleeve_det = bool(has_holder_margin or x1 >= 8 or y1 >= 8 or (iw - x2) >= 8 or (ih - y2) >= 8)
 
     card_ar = cw / float(max(1, ch))
-    if manual_card_format in ("standard", "mini", "non_standard"):
+    if manual_card_format in ("standard", "mini", "oversized", "non_standard"):
         card_fmt = manual_card_format
-    elif isinstance(active_prior, dict) and active_prior.get("card_format") in ("standard", "mini", "non_standard"):
+    elif isinstance(active_prior, dict) and active_prior.get("card_format") in ("standard", "mini", "oversized", "non_standard"):
         card_fmt = str(active_prior["card_format"])
         fmt_prior_applied = True
     elif (0.64 <= card_ar <= 0.79) or (1.26 <= card_ar <= 1.54):
@@ -9021,6 +9129,137 @@ def _measure_side_centering(
         "prior_used": prior_used,
         "prior_key": prior_key,
         "prior_sample_count": prior_sample_count,
+    }
+
+
+def _compute_centering_from_norm_rects(
+    outer_rect: list[float],
+    inner_rect: list[float],
+    iw: int = 1000,
+    ih: int = 1400,
+) -> dict:
+    """Computes live centering ratios and subgrade strictly from normalized outer & inner rects."""
+    ox, oy, ow, oh = [float(v) for v in outer_rect]
+    ix, iy, inw, inh = [float(v) for v in inner_rect]
+    iw_f = float(max(40, iw))
+    ih_f = float(max(40, ih))
+
+    x1 = ox * iw_f
+    y1 = oy * ih_f
+    x2 = (ox + ow) * iw_f
+    y2 = (oy + oh) * ih_f
+
+    in_x1 = max(x1 + 1.0, min(x2 - 4.0, ix * iw_f))
+    in_y1 = max(y1 + 1.0, min(y2 - 4.0, iy * ih_f))
+    in_x2 = max(in_x1 + 2.0, min(x2 - 1.0, (ix + inw) * iw_f))
+    in_y2 = max(in_y1 + 2.0, min(y2 - 1.0, (iy + inh) * ih_f))
+
+    l_px = max(1.0, in_x1 - x1)
+    r_px = max(1.0, x2 - in_x2)
+    t_px = max(1.0, in_y1 - y1)
+    b_px = max(1.0, y2 - in_y2)
+
+    lr_l = int(np.clip(int(round((l_px / (l_px + r_px)) * 100.0)), 32, 68))
+    lr_r = 100 - lr_l
+    tb_t = int(np.clip(int(round((t_px / (t_px + b_px)) * 100.0)), 32, 68))
+    tb_b = 100 - tb_t
+
+    worst_axis = max(lr_l, lr_r, tb_t, tb_b)
+    if worst_axis <= 53:
+        sub_centering = 10.0
+    elif worst_axis <= 55:
+        sub_centering = 9.5
+    elif worst_axis <= 60:
+        sub_centering = 9.0
+    elif worst_axis <= 65:
+        sub_centering = 8.5
+    elif worst_axis <= 70:
+        sub_centering = 8.0
+    elif worst_axis <= 75:
+        sub_centering = 7.0
+    else:
+        sub_centering = 6.0
+
+    return {
+        "lr_ratio": [lr_l, lr_r],
+        "tb_ratio": [tb_t, tb_b],
+        "lr_text": f"{lr_l}/{lr_r}",
+        "tb_text": f"{tb_t}/{tb_b}",
+        "lr": f"{lr_l}/{lr_r}",
+        "tb": f"{tb_t}/{tb_b}",
+        "left_pct": lr_l,
+        "right_pct": lr_r,
+        "top_pct": tb_t,
+        "bottom_pct": tb_b,
+        "lr_left": lr_l,
+        "lr_right": lr_r,
+        "tb_top": tb_t,
+        "tb_bottom": tb_b,
+        "centering_subgrade": sub_centering,
+        "sub_centering": sub_centering,
+    }
+
+
+def redetect_inner_box_from_outer(
+    img: Image.Image,
+    outer_card_rect: list[float],
+    card_size: str = "standard",
+) -> dict:
+    """
+    Analyzes strictly inside the user-provided normalized `outer_card_rect` (`[ox, oy, ow, oh]`)
+    to locate `inner_design_rect` (also aliased as `inner_frame_rect`) and computes live
+    centering ratios WITHOUT altering `outer_card_rect`.
+    """
+    if not (isinstance(outer_card_rect, (list, tuple)) and len(outer_card_rect) == 4):
+        raise ValueError("outer_card_rect must be a 4-element normalized [ox, oy, ow, oh] list.")
+
+    rgb_im = img.convert("RGB") if img.mode != "RGB" else img
+    iw, ih = max(40, int(rgb_im.width)), max(40, int(rgb_im.height))
+
+    ox = float(np.clip(float(outer_card_rect[0]), 0.0, 0.95))
+    oy = float(np.clip(float(outer_card_rect[1]), 0.0, 0.95))
+    ow = float(np.clip(float(outer_card_rect[2]), 0.05, 1.0 - ox))
+    oh = float(np.clip(float(outer_card_rect[3]), 0.05, 1.0 - oy))
+    clean_outer = [round(ox, 4), round(oy, 4), round(ow, 4), round(oh, 4)]
+
+    x1 = max(0, min(iw - 40, int(round(ox * iw))))
+    y1 = max(0, min(ih - 40, int(round(oy * ih))))
+    x2 = max(x1 + 40, min(iw, int(round((ox + ow) * iw))))
+    y2 = max(y1 + 40, min(ih, int(round((oy + oh) * ih))))
+
+    sz_clean = str(card_size or "standard").strip().lower()
+    fmt_hint = sz_clean if sz_clean in ("standard", "mini", "oversized", "non_standard") else None
+
+    cent = _measure_side_centering(
+        rgb_im,
+        (x1, y1, x2, y2),
+        manual_outer_rect=clean_outer,
+        manual_inner_rect=None,
+        manual_card_format=fmt_hint,
+    )
+
+    raw_inner = cent.get("inner_frame_rect") or [
+        round(ox + ow * 0.05, 4),
+        round(oy + oh * 0.05, 4),
+        round(ow * 0.90, 4),
+        round(oh * 0.90, 4),
+    ]
+    # Guarantee strict containment inside clean_outer without altering clean_outer
+    ix = float(np.clip(float(raw_inner[0]), clean_outer[0] + 0.002, clean_outer[0] + clean_outer[2] - 0.02))
+    iy = float(np.clip(float(raw_inner[1]), clean_outer[1] + 0.002, clean_outer[1] + clean_outer[3] - 0.02))
+    inw = float(np.clip(float(raw_inner[2]), 0.015, (clean_outer[0] + clean_outer[2]) - ix - 0.002))
+    inh = float(np.clip(float(raw_inner[3]), 0.015, (clean_outer[1] + clean_outer[3]) - iy - 0.002))
+    clean_inner = [round(ix, 4), round(iy, 4), round(inw, 4), round(inh, 4)]
+
+    ratios = _compute_centering_from_norm_rects(clean_outer, clean_inner, iw=iw, ih=ih)
+    return {
+        "outer_card_rect": list(clean_outer),
+        "inner_design_rect": list(clean_inner),
+        "inner_frame_rect": list(clean_inner),
+        **ratios,
+        "borderless_detected": bool(cent.get("borderless_detected", False)),
+        "card_format": cent.get("card_format", fmt_hint or "standard"),
+        "orientation": cent.get("orientation", "landscape" if (x2 - x1) > (y2 - y1) else "portrait"),
     }
 
 
@@ -9819,6 +10058,11 @@ def inspect_card_grading_diagnostics(
     f_mtime = round(f_p.stat().st_mtime, 3) if f_p.exists() else 0.0
     b_mtime = round(b_p.stat().st_mtime, 3) if b_p.exists() else 0.0
 
+    from Core.image_deskew import has_raw_original_backup
+    raw_front = has_raw_original_backup(resolved["front_path"])
+    raw_back = has_raw_original_backup(resolved["back_path"]) if (resolved["back_path"] is not None and resolved["back_path"] != resolved["front_path"]) else False
+    raw_any = bool(raw_front or raw_back)
+
     existing_diag = load_grading_diagnostics(diag_path)
     if (
         existing_diag is not None
@@ -9834,6 +10078,9 @@ def inspect_card_grading_diagnostics(
                 "diagnostics": existing_diag,
                 "card": row_d,
                 "cached": True,
+                "has_raw_original": raw_any,
+                "has_raw_original_front": raw_front,
+                "has_raw_original_back": raw_back,
             }
 
     carried_overrides = _default_grading_overrides()
@@ -9899,6 +10146,9 @@ def inspect_card_grading_diagnostics(
         "diagnostics": diag,
         "card": row_d,
         "cached": False,
+        "has_raw_original": raw_any,
+        "has_raw_original_front": raw_front,
+        "has_raw_original_back": raw_back,
     }
 
 
@@ -9918,6 +10168,7 @@ def flag_grading_error_and_reevaluate(
     side_sel = str(p.get("side") or "Front").strip()
     target_item_id = str(p.get("targetItemId") or "").strip()
     notes_txt = str(p.get("notes") or "").strip()
+    reprocess = bool(p.get("reprocess", False))
 
     if err_type == "reset_overrides" or bool(p.get("resetOverrides", False)):
         res_reset = inspect_card_grading_diagnostics(
@@ -9933,6 +10184,7 @@ def flag_grading_error_and_reevaluate(
             **res_reset,
             "feedbackLogged": False,
             "resetOverrides": True,
+            "reprocessed": True,
         }
 
     insp = inspect_card_grading_diagnostics(target_type=target_type, sku=sku, batch_name=batch_name)
@@ -9977,7 +10229,6 @@ def flag_grading_error_and_reevaluate(
                 orig_detection = cand
                 break
 
-    needs_full_image_rescan = False
     if err_type in ("false_positive_artifact", "scanner_streak", "not_a_defect_artwork"):
         dismissed = list(ov.get("dismissed_defect_ids") or [])
         if target_item_id and target_item_id not in dismissed:
@@ -9991,6 +10242,16 @@ def flag_grading_error_and_reevaluate(
                     elif str(d.get("category") or "") == "surface":
                         dismissed.append(str(d.get("id")))
         ov["dismissed_defect_ids"] = dismissed
+    elif err_type == "holder_edge_false_positive":
+        dismissed = list(ov.get("dismissed_defect_ids") or [])
+        if target_item_id and target_item_id not in dismissed:
+            dismissed.append(target_item_id)
+        elif not target_item_id:
+            for d in (diag.get("confirmed_defects") or []):
+                if str(d.get("category") or "") in ("edges", "corners") and side_sel in ("Both", str(d.get("side") or "")):
+                    if str(d.get("id") or "") not in dismissed:
+                        dismissed.append(str(d.get("id")))
+        ov["dismissed_defect_ids"] = dismissed
     elif err_type == "false_light_border":
         ov["light_border_mode"] = True
         dismissed = list(ov.get("dismissed_defect_ids") or [])
@@ -10001,14 +10262,12 @@ def flag_grading_error_and_reevaluate(
                 if str(d.get("id") or "") not in dismissed:
                     dismissed.append(str(d.get("id")))
         ov["dismissed_defect_ids"] = dismissed
-        needs_full_image_rescan = True
     elif err_type == "centering_sleeve_rim":
         req_inset = p.get("sleeveInsetPct")
         if req_inset is not None:
             ov["sleeve_inset_pct"] = round(float(np.clip(float(req_inset), 0.0, 0.12)), 4)
         else:
             ov["sleeve_inset_pct"] = round(min(0.10, float(ov.get("sleeve_inset_pct") or 0.0) + 0.025), 4)
-        needs_full_image_rescan = True
     elif err_type == "missed_real_defect":
         md_in = p.get("manualDefect") if isinstance(p.get("manualDefect"), dict) else {}
         cat = str(md_in.get("category") or "surface").lower()
@@ -10046,7 +10305,7 @@ def flag_grading_error_and_reevaluate(
             sub_ov[tgt_sub] = _round_half_grade(float(corr_val), 1.0, 10.0)
         ov["subgrade_overrides"] = sub_ov
 
-    if needs_full_image_rescan and f_p is not None and b_p is not None:
+    if reprocess and f_p is not None and b_p is not None:
         with Image.open(f_p) as fim:
             f_img = fim.convert("RGB")
         with Image.open(b_p) as bim:
@@ -10066,9 +10325,11 @@ def flag_grading_error_and_reevaluate(
                 "subset": str(row_d.get("Subset") or row_d.get("Subset_Parallel") or ""),
             },
         )
+        did_reprocess = True
     else:
         csv_grade, updated_diag = recompute_grades_from_diagnostics(diag, overrides=ov)
         save_grading_diagnostics(diag_path, updated_diag)
+        did_reprocess = False
 
     df = _apply_csv_grade_and_cache_roi(df, r_idx, csv_grade, is_inventory=is_inv)
     if is_inv:
@@ -10132,6 +10393,7 @@ def flag_grading_error_and_reevaluate(
         "gradesBefore": grades_before,
         "gradesAfter": grades_after,
         "feedbackLogged": True,
+        "reprocessed": did_reprocess,
         **extra_rows,
     }
 
@@ -10215,7 +10477,7 @@ def rebuild_learned_set_priors(
                 )
             )
             fmt_raw = str(uc.get("card_format") or rg.get("card_format") or "").strip().lower()
-            fmt = fmt_raw if fmt_raw in ("standard", "mini", "non_standard") else ""
+            fmt = fmt_raw if fmt_raw in ("standard", "mini", "oversized", "non_standard") else ""
 
             img_sz = rec.get("image_size") if (isinstance(rec.get("image_size"), list) and len(rec.get("image_size")) == 2) else None
 
@@ -10398,7 +10660,7 @@ def lookup_learned_prior(
         candidates.append(("set_subset_side", f"{set_n}|{sub_n}|{side_n}", 3))
     if set_n:
         candidates.append(("set_side", f"{set_n}|{side_n}", 5))
-    if fmt_n in ("standard", "mini", "non_standard"):
+    if fmt_n in ("standard", "mini", "oversized", "non_standard"):
         candidates.append(("format_side", f"{fmt_n}|{side_n}", 5))
 
     for tier_name, b_key, min_cnt in candidates:
@@ -10433,6 +10695,7 @@ def update_card_grading_geometry(
     p = payload if isinstance(payload, dict) else {}
     side_raw = str(p.get("side") or "Front").strip().lower()
     side_key = "back" if side_raw == "back" else "front"
+    reprocess = bool(p.get("reprocess", False))
 
     insp = inspect_card_grading_diagnostics(target_type=target_type, sku=sku, batch_name=batch_name)
     if not insp.get("success"):
@@ -10472,7 +10735,7 @@ def update_card_grading_geometry(
     }
 
     def _clean_rect(raw_r):
-        if not (isinstance(raw_r, list) and len(raw_r) == 4):
+        if not (isinstance(raw_r, (list, tuple)) and len(raw_r) == 4):
             return None
         rx, ry, rw, rh = [float(v) for v in raw_r]
         rx = float(np.clip(rx, 0.0, 0.95))
@@ -10482,7 +10745,8 @@ def update_card_grading_geometry(
         return [round(rx, 4), round(ry, 4), round(rw, 4), round(rh, 4)]
 
     outer_r = _clean_rect(p.get("outer_card_rect"))
-    inner_r = _clean_rect(p.get("inner_frame_rect"))
+    raw_inner_in = p.get("inner_frame_rect") if p.get("inner_frame_rect") is not None else p.get("inner_design_rect")
+    inner_r = _clean_rect(raw_inner_in)
     raw_corners = p.get("corners")
 
     if isinstance(raw_corners, dict):
@@ -10517,7 +10781,7 @@ def update_card_grading_geometry(
 
     if "card_format" in p and p.get("card_format") is not None:
         fmt_val = str(p.get("card_format") or "").strip().lower()
-        if fmt_val in ("standard", "mini", "non_standard"):
+        if fmt_val in ("standard", "mini", "oversized", "non_standard"):
             side_geom["card_format"] = fmt_val
         elif fmt_val == "auto":
             side_geom.pop("card_format", None)
@@ -10525,28 +10789,94 @@ def update_card_grading_geometry(
     man_geom[side_key] = side_geom
     ov["manual_geometry"] = man_geom
 
-    with Image.open(f_p) as fim:
-        f_img = fim.convert("RGB")
-    with Image.open(b_p) as bim:
-        b_img = bim.convert("RGB")
-
     card_meta = {
         "set_name": str(row_d.get("Set") or ""),
         "subset": str(row_d.get("Subset") or row_d.get("Subset_Parallel") or ""),
     }
-    csv_grade, updated_diag = estimate_card_pregrade(
-        f_img,
-        b_img,
-        overrides=ov,
-        return_diagnostics=True,
-        diagnostics_path=diag_path,
-        sku=resolved["sku"],
-        front_file=f_p.name,
-        back_file=b_p.name,
-        source_images_meta=diag.get("source_images"),
-        card_meta=card_meta,
-        batch_geometry=diag.get("batch_geometry") if isinstance(diag.get("batch_geometry"), dict) else None,
-    )
+
+    if reprocess:
+        with Image.open(f_p) as fim:
+            f_img = fim.convert("RGB")
+        with Image.open(b_p) as bim:
+            b_img = bim.convert("RGB")
+        csv_grade, updated_diag = estimate_card_pregrade(
+            f_img,
+            b_img,
+            overrides=ov,
+            return_diagnostics=True,
+            diagnostics_path=diag_path,
+            sku=resolved["sku"],
+            front_file=f_p.name,
+            back_file=b_p.name,
+            source_images_meta=diag.get("source_images"),
+            card_meta=card_meta,
+            batch_geometry=diag.get("batch_geometry") if isinstance(diag.get("batch_geometry"), dict) else None,
+        )
+        side_w, side_h = (int(b_img.width), int(b_img.height)) if side_key == "back" else (int(f_img.width), int(f_img.height))
+        did_reprocess = True
+    else:
+        # Lightweight save: persist manual_geometry & update diagnostics["centering"][side_key]
+        # + live centering ratios WITHOUT triggering full estimate_card_pregrade image rescan.
+        side_p = b_p if side_key == "back" else f_p
+        src_imgs = diag.get("source_images") if isinstance(diag.get("source_images"), dict) else {}
+        sz_key = "back_size" if side_key == "back" else "front_size"
+        if isinstance(src_imgs.get(sz_key), (list, tuple)) and len(src_imgs[sz_key]) == 2:
+            side_w, side_h = int(src_imgs[sz_key][0]), int(src_imgs[sz_key][1])
+        else:
+            with Image.open(side_p) as sim_sz:
+                side_w, side_h = int(sim_sz.width), int(sim_sz.height)
+
+        diag_mut = json.loads(json.dumps(diag))
+        cent_all = dict(diag_mut.get("centering") or {})
+        sc = dict(cent_all.get(side_key) or {})
+
+        eff_outer = side_geom.get("outer_card_rect") or sc.get("outer_card_rect") or [0.05, 0.05, 0.90, 0.90]
+        sc["outer_card_rect"] = [round(float(v), 4) for v in eff_outer]
+        if isinstance(side_geom.get("corners"), dict) and len(side_geom["corners"]) == 4:
+            sc["corners"] = dict(side_geom["corners"])
+        elif outer_r is not None:
+            ox_c, oy_c, ow_c, oh_c = sc["outer_card_rect"]
+            sc["corners"] = {
+                "tl": [ox_c, oy_c],
+                "tr": [round(ox_c + ow_c, 4), oy_c],
+                "bl": [ox_c, round(oy_c + oh_c, 4)],
+                "br": [round(ox_c + ow_c, 4), round(oy_c + oh_c, 4)],
+            }
+        if "skew_deg" in side_geom:
+            sc["skew_deg"] = side_geom["skew_deg"]
+        if "card_format" in side_geom:
+            sc["card_format"] = side_geom["card_format"]
+        elif "card_format" in p and str(p.get("card_format") or "").strip().lower() == "auto":
+            sc["card_format"] = _infer_card_format_from_box_dims(
+                int(round(sc["outer_card_rect"][2] * side_w)),
+                int(round(sc["outer_card_rect"][3] * side_h)),
+            )
+
+        if side_geom.get("inner_frame_rect") is not None:
+            sc["inner_frame_rect"] = [round(float(v), 4) for v in side_geom["inner_frame_rect"]]
+            sc["inner_design_rect"] = list(sc["inner_frame_rect"])
+            ratios = _compute_centering_from_norm_rects(sc["outer_card_rect"], sc["inner_frame_rect"], iw=side_w, ih=side_h)
+            sc.update(ratios)
+        elif isinstance(sc.get("inner_frame_rect"), list) and len(sc["inner_frame_rect"]) == 4:
+            # Clamp existing inner rect inside updated outer rect and recompute live ratios
+            ox_c, oy_c, ow_c, oh_c = sc["outer_card_rect"]
+            ix_old, iy_old, iw_old, ih_old = [float(v) for v in sc["inner_frame_rect"]]
+            ix_n = float(np.clip(ix_old, ox_c + 0.002, ox_c + ow_c - 0.02))
+            iy_n = float(np.clip(iy_old, oy_c + 0.002, oy_c + oh_c - 0.02))
+            iw_n = float(np.clip(iw_old, 0.015, (ox_c + ow_c) - ix_n - 0.002))
+            ih_n = float(np.clip(ih_old, 0.015, (oy_c + oh_c) - iy_n - 0.002))
+            sc["inner_frame_rect"] = [round(ix_n, 4), round(iy_n, 4), round(iw_n, 4), round(ih_n, 4)]
+            sc["inner_design_rect"] = list(sc["inner_frame_rect"])
+            ratios = _compute_centering_from_norm_rects(sc["outer_card_rect"], sc["inner_frame_rect"], iw=side_w, ih=side_h)
+            sc.update(ratios)
+
+        sc["geometry_source"] = "manual_override"
+        cent_all[side_key] = sc
+        diag_mut["centering"] = cent_all
+
+        csv_grade, updated_diag = recompute_grades_from_diagnostics(diag_mut, overrides=ov)
+        save_grading_diagnostics(diag_path, updated_diag)
+        did_reprocess = False
 
     df = _apply_csv_grade_and_cache_roi(df, r_idx, csv_grade, is_inventory=is_inv)
     if is_inv:
@@ -10568,14 +10898,13 @@ def update_card_grading_geometry(
         "Sub_Surface": str(updated_card.get("Sub_Surface") or ""),
     }
 
-    side_img = b_img if side_key == "back" else f_img
     side_cent = (updated_diag.get("centering") or {}).get(side_key) or {}
     resolved_outer = side_cent.get("outer_card_rect")
     resolved_ar = None
     if isinstance(resolved_outer, list) and len(resolved_outer) == 4:
         try:
-            ow_px = float(resolved_outer[2]) * float(side_img.width)
-            oh_px = float(resolved_outer[3]) * float(side_img.height)
+            ow_px = float(resolved_outer[2]) * float(side_w)
+            oh_px = float(resolved_outer[3]) * float(side_h)
             if ow_px > 0.0 and oh_px > 0.0:
                 resolved_ar = round(ow_px / oh_px, 4)
         except Exception:
@@ -10592,7 +10921,7 @@ def update_card_grading_geometry(
             "Card_Number": str(row_d.get("Card Number") or row_d.get("Card_Number") or ""),
             "Player": str(row_d.get("Player") or ""),
         },
-        "image_size": [int(side_img.width), int(side_img.height)],
+        "image_size": [int(side_w), int(side_h)],
         "error_type": "manual_geometry_update",
         "side": "Back" if side_key == "back" else "Front",
         "user_correction": side_geom,
@@ -10622,6 +10951,165 @@ def update_card_grading_geometry(
         "gradesBefore": grades_before,
         "gradesAfter": grades_after,
         "feedbackLogged": True,
+        "reprocessed": did_reprocess,
+        **extra_rows,
+    }
+
+
+def auto_place_inner_box_for_card(
+    target_type: str,
+    sku: str,
+    batch_name: str = "",
+    side: str = "Front",
+    outer_card_rect: Any = None,
+    card_size: str = "auto",
+    save: bool = True,
+) -> dict:
+    """
+    Auto-detects `inner_design_rect` (aliased as `inner_frame_rect`) strictly inside the
+    provided or saved `outer_card_rect` for a single card side, updates `overrides.manual_geometry`
+    and `diagnostics["centering"][side_key]` WITHOUT triggering full `estimate_card_pregrade(...)`
+    or wiping confirmed defects, and optionally persists diagnostics & manifest/inventory centering.
+    """
+    side_raw = str(side or "Front").strip().lower()
+    side_key = "back" if side_raw == "back" else "front"
+    side_label = "Back" if side_key == "back" else "Front"
+
+    resolved = resolve_card_row_and_images(target_type, sku, batch_name=batch_name)
+    if not resolved.get("success"):
+        return resolved
+
+    df = resolved["df"]
+    r_idx = resolved["r_idx"]
+    row_d = resolved["row"]
+    is_inv = resolved["target_type"] == "inventory"
+    f_p: Optional[Path] = resolved["front_path"] or resolved["back_path"]
+    b_p: Optional[Path] = resolved["back_path"] or resolved["front_path"]
+    side_p = b_p if side_key == "back" else f_p
+    if side_p is None or not side_p.exists():
+        return {"success": False, "error": f"{side_label} image not found for SKU {resolved['sku']}."}
+
+    diag_path = get_grading_diagnostics_path(
+        sku=resolved["sku"],
+        target_type=resolved["target_type"],
+        batch_name=resolved["batch_name"],
+        front_file=str(row_d.get("Front_File") or (f_p.name if f_p else "")),
+    )
+    diag = load_grading_diagnostics(diag_path)
+    if diag is None:
+        insp = inspect_card_grading_diagnostics(target_type=target_type, sku=sku, batch_name=batch_name)
+        if not insp.get("success"):
+            return insp
+        diag = insp["diagnostics"]
+
+    ov = _default_grading_overrides()
+    if isinstance(diag.get("overrides"), dict):
+        ov.update(diag["overrides"])
+    man_geom = dict(ov.get("manual_geometry") or {})
+    side_geom = dict(man_geom.get(side_key) or {})
+    cent_all = dict(diag.get("centering") or {})
+    existing_sc = dict(cent_all.get(side_key) or {})
+
+    # Resolve outer_card_rect: explicit arg > manual_geometry > diagnostics centering > full frame
+    cand_outer = (
+        outer_card_rect
+        if (isinstance(outer_card_rect, (list, tuple)) and len(outer_card_rect) == 4)
+        else (
+            side_geom.get("outer_card_rect")
+            if (isinstance(side_geom.get("outer_card_rect"), (list, tuple)) and len(side_geom["outer_card_rect"]) == 4)
+            else (
+                existing_sc.get("outer_card_rect")
+                if (isinstance(existing_sc.get("outer_card_rect"), (list, tuple)) and len(existing_sc["outer_card_rect"]) == 4)
+                else [0.05, 0.05, 0.90, 0.90]
+            )
+        )
+    )
+
+    sz_clean = str(card_size or "auto").strip().lower()
+    if sz_clean == "auto":
+        sz_clean = str(side_geom.get("card_format") or existing_sc.get("card_format") or "standard").strip().lower()
+    if sz_clean not in ("standard", "mini", "oversized", "non_standard"):
+        sz_clean = "standard"
+
+    with Image.open(side_p) as sim:
+        side_img = sim.convert("RGB")
+        inner_res = redetect_inner_box_from_outer(side_img, list(cand_outer), card_size=sz_clean)
+
+    clean_outer = inner_res["outer_card_rect"]
+    clean_inner = inner_res["inner_design_rect"]
+
+    side_geom["outer_card_rect"] = list(clean_outer)
+    side_geom["inner_frame_rect"] = list(clean_inner)
+    if str(card_size or "auto").strip().lower() in ("standard", "mini", "oversized"):
+        side_geom["card_format"] = str(card_size).strip().lower()
+    man_geom[side_key] = side_geom
+    ov["manual_geometry"] = man_geom
+
+    diag_mut = json.loads(json.dumps(diag))
+    cent_mut = dict(diag_mut.get("centering") or {})
+    sc_mut = dict(cent_mut.get(side_key) or {})
+    sc_mut.update({
+        "outer_card_rect": list(clean_outer),
+        "inner_frame_rect": list(clean_inner),
+        "inner_design_rect": list(clean_inner),
+        "lr_left": inner_res["left_pct"],
+        "lr_right": inner_res["right_pct"],
+        "lr": inner_res["lr_text"],
+        "lr_ratio": inner_res["lr_ratio"],
+        "lr_text": inner_res["lr_text"],
+        "tb_top": inner_res["top_pct"],
+        "tb_bottom": inner_res["bottom_pct"],
+        "tb": inner_res["tb_text"],
+        "tb_ratio": inner_res["tb_ratio"],
+        "tb_text": inner_res["tb_text"],
+        "sub_centering": inner_res["centering_subgrade"],
+        "centering_subgrade": inner_res["centering_subgrade"],
+        "borderless_detected": inner_res["borderless_detected"],
+        "card_format": inner_res["card_format"],
+        "orientation": inner_res["orientation"],
+        "geometry_source": "manual_override",
+    })
+    if not isinstance(sc_mut.get("corners"), dict):
+        ox_c, oy_c, ow_c, oh_c = clean_outer
+        sc_mut["corners"] = {
+            "tl": [ox_c, oy_c],
+            "tr": [round(ox_c + ow_c, 4), oy_c],
+            "bl": [ox_c, round(oy_c + oh_c, 4)],
+            "br": [round(ox_c + ow_c, 4), round(oy_c + oh_c, 4)],
+        }
+    cent_mut[side_key] = sc_mut
+    diag_mut["centering"] = cent_mut
+
+    csv_grade, updated_diag = recompute_grades_from_diagnostics(diag_mut, overrides=ov)
+
+    extra_rows: dict[str, Any] = {}
+    if save:
+        save_grading_diagnostics(diag_path, updated_diag)
+        df = _apply_csv_grade_and_cache_roi(df, r_idx, csv_grade, is_inventory=is_inv)
+        if is_inv:
+            saved_df = save_inventory_df(df)
+            updated_card = saved_df[saved_df["SKU"].astype(str).str.strip() == resolved["sku"]].iloc[0].to_dict()
+            extra_rows = {"rows": saved_df.to_dict(orient="records")}
+        else:
+            man_p = resolved["manifest_path"]
+            atomic_write_text(man_p, df.to_csv(index=False), encoding="utf-8-sig")
+            updated_card = df.loc[r_idx].to_dict()
+            extra_rows = {"cards": df.to_dict(orient="records")}
+    else:
+        updated_card = dict(row_d)
+        updated_card.update(csv_grade)
+
+    return {
+        "success": True,
+        "sku": resolved["sku"],
+        "side": side_label,
+        "outer_card_rect": list(clean_outer),
+        "inner_design_rect": list(clean_inner),
+        "inner_frame_rect": list(clean_inner),
+        "centering": updated_diag["centering"][side_key],
+        "diagnostics": updated_diag,
+        "card": updated_card,
+        "reprocessed": False,
         **extra_rows,
     }
 
@@ -10712,13 +11200,15 @@ def process_single_batch(
     flatbed_flip_mode: str = "auto",
     progress_callback: Optional[Callable[[int, int, dict], None]] = None,
     log_cb: Optional[Callable[[str], None]] = None,
+    card_size: str = "auto",
 ) -> tuple[Path, pd.DataFrame]:
     try:
         from Core.batch_processor import process_scan_batch as _process_scan_batch
     except Exception:
         _process_scan_batch = None
     if _process_scan_batch is not None:
-        return _process_scan_batch(
+        import inspect
+        _psb_kwargs: dict[str, Any] = dict(
             batch_name=batch_name,
             source_folder=source_folder,
             pdf_files=pdf_files,
@@ -10738,6 +11228,9 @@ def process_single_batch(
             progress_callback=progress_callback,
             log_cb=log_cb,
         )
+        if "card_size" in inspect.signature(_process_scan_batch).parameters:
+            _psb_kwargs["card_size"] = card_size
+        return _process_scan_batch(**_psb_kwargs)
 
     ensure_directories()
     if auto_split_flatbed:
@@ -10964,8 +11457,10 @@ def process_single_batch(
                 rot_bits.append(f"Back ↻{back_rot_ang}° ({'Landscape' if back_oriented.width > back_oriented.height else 'Portrait'})")
             log_cb(f"    ↻ [Auto-Orient {pdf_p.name}] {' | '.join(rot_bits)}")
 
-        front_box = detect_physical_card_box(front_img)
-        back_box = detect_physical_card_box(back_oriented)
+        _exp_fmt_b = str(card_size or "auto").strip().lower()
+        _exp_fmt_arg = _exp_fmt_b if _exp_fmt_b in ("standard", "mini", "oversized") else None
+        front_box = detect_physical_card_box(front_img, expected_format=_exp_fmt_arg)
+        back_box = detect_physical_card_box(back_oriented, expected_format=_exp_fmt_arg)
 
         id_res = identify_and_verify_card_pipeline(
             front_img=front_img,
@@ -11158,6 +11653,7 @@ def reidentify_batch_cards(
     locked_subset: Optional[str] = None,
     progress_callback: Optional[Callable[[int, int, dict], None]] = None,
     log_cb: Optional[Callable[[str], None]] = None,
+    card_size: str = "auto",
 ) -> tuple[pd.DataFrame, int, int]:
     batch_dir = Path(batch_dir)
     manifest_path = batch_dir / "Batch_Inventory_Manifest.csv"
@@ -11312,8 +11808,10 @@ def reidentify_batch_cards(
                 exclude_paths={str(f_path.resolve())},
             )
 
-            f_box = detect_physical_card_box(f_img)
-            b_box = detect_physical_card_box(b_oriented)
+            _reid_fmt = str(card_size or "auto").strip().lower()
+            _reid_fmt_arg = _reid_fmt if _reid_fmt in ("standard", "mini", "oversized") else None
+            f_box = detect_physical_card_box(f_img, expected_format=_reid_fmt_arg)
+            b_box = detect_physical_card_box(b_oriented, expected_format=_reid_fmt_arg)
 
             f_desc_pre = pre_front_descs.get(str(f_path.resolve()).lower()) if pre_front_descs and front_rot_ang == 0 else None
             id_res = identify_and_verify_card_pipeline(
