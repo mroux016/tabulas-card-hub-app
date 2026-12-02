@@ -3,6 +3,26 @@
   "product": "Tabulas Card Hub",
   "releases": [
     {
+      "version": "0.27.0-beta.8",
+      "date": "2026-12-02",
+      "title": "Sprint B: Automatic Uniform Cropping, Mini Card ID Fixes, Visual Cache Auto-Refresh & Explicit-Only Centering/Corner Learning",
+      "summary": "Enables revertible automatic uniform cropping by default on batch ingest, resolves all 7 Mini card identification and Re-ID gaps (including PS/TL holder boxing, real DPI detection, set-name context, and Mini Back heuristics), adds automatic visual & DINOv2 neural cache invalidation on TCDB downloads and batch commits, and upgrades explicit-only centering/corner/defect-flag learning with a Dev Tools Learning Inspector and Deep Dive prior badge.",
+      "sections": {
+        "Features & Improvements": [
+          "Automatic Revertible Uniform Cropping on Batch Ingest (Core/config.py, Core/batch_processor.py, Core/image_deskew.py, cli.py, launch_tabulas_hub.py): Enabled batch_apply_uniform_crop=True by default across RUNTIME_CONFIG, CLI (--process-scans/--ingest with --no-uniform-crop override), and POST /api/jobs/start, hardened crop bounds for standard/mini/oversized without clipping corners, preserved untouched scans in _Raw_Originals/, and replaced silent exception swallowing with explicit structured warning logs.",
+          "Automatic Visual & Neural Cache Refresh (Core/vision_grader.py, Core/neural_vision.py, Core/scraper_engine.py, Core/tcdb_directory.py, Core/database.py, launch_tabulas_hub.py): Added invalidate_all_visual_caches() and invalidate_neural_caches() (with atomic set-key pruning and cross-process cache-generation sidecar) wired automatically into TCDB scrape completion, directory sync, v1/v2 batch commits, and Hub server completed-job sync so new cards are immediately visible without manual index rebuilds.",
+          "Explicit-Only Centering, Corner & Defect-Flag Learning (Core/vision_grader.py, launch_tabulas_hub.py): Strictly preserved zero training on untouched cards while extending rebuild_learned_set_priors() to compile explicit outer-box dimensions, corner insets (tl/tr/bl/br), and recurring flag-error priors (holder_edge_false_positive, sleeve_inset_pct, light_border_mode, ignored defect zones at 3+ explicit flags), actively applying them to future scans and exposing GET /api/grading/learning-status."
+        ],
+        "UI & Workflow": [
+          "Batch Auto-Crop Toggle (App.jsx): Added checked-by-default 'Auto-Crop Cards (Revertible)' checkbox in the Batch Scan Processor launch bar forwarding apply_uniform_crop to scan_ingest jobs.",
+          "Centering & Corner Learning Inspector & Deep Dive Badge (App.jsx): Added a Dev Tools Learning Inspector panel displaying the explicit-only policy banner, geometry/defect edit KPIs, active (3+ edits) vs pending (1-2 edits) learned sets, and active prior badges, plus a subtle 'Learned Prior Active' pill in Grading Deep Dive diagnostics."
+        ],
+        "Bug Fixes": [
+          "Resolved All 7 Mini Card ID Gaps (Core/card_geometry.py, Core/parallel_inference.py, Core/vision_grader.py, Core/batch_processor.py): Forwarded card_size/expected_format into preprocess_raw_scan_pair_for_batch and detect_physical_card_box; generalized translucent-pocket stripping, low-area thresholds, anti-weld-expansion, and Mini aspect heuristics across penny sleeves (PS_*) and toploaders (TL_*); synchronized _detect_card_format_geometry with card_size_override so locked Minis never incur is_standard penalties; read verified embedded image DPI before falling back to scanner_dpi (preventing 300-DPI Standard scans from misclassifying as Mini); passed set_name context into filter_candidates_by_card_size (fixing Mini-only sets like Topps 206); enabled Mini Back border-color heuristic fallback with full review/template field syncing; and wired Mini size detection, subset filtering, and Mini Back disambiguation into reidentify_batch_cards."
+        ]
+      }
+    },
+    {
       "version": "0.27.0-beta.7",
       "date": "2026-12-02",
       "title": "Sprint A.5: SCP Set-Slug Validation Hardening & Per-Card Match Override Controls",

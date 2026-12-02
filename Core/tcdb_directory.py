@@ -911,6 +911,30 @@ def _atomic_write_text_local(target_path: Path, text: str, encoding: str = "utf-
         raise
 
 
+def _trigger_directory_visual_cache_refresh(
+    reason: str = "tcdb_directory_sync",
+    changed_sets: Optional[list[str]] = None,
+) -> None:
+    """Safely invalidates visual pipeline caches after tracked-set directory syncs."""
+    clean_sets: list[str] = []
+    seen_s: set[str] = set()
+    for s in (changed_sets or []):
+        sv = str(s or "").strip()
+        if sv and sv.lower() not in seen_s:
+            seen_s.add(sv.lower())
+            clean_sets.append(sv)
+    try:
+        from Core.vision_grader import invalidate_all_visual_caches
+
+        invalidate_all_visual_caches(
+            reason=reason,
+            changed_sets=clean_sets or None,
+            purge_disk_caches=True,
+        )
+    except Exception:
+        pass
+
+
 def deduplicate_tracked_sets_csv(
     csv_path: Union[str, Path],
     *,
@@ -954,6 +978,15 @@ def deduplicate_tracked_sets_csv(
         writer.writeheader()
         writer.writerows(deduped_rows)
         _atomic_write_text_local(path, buf.getvalue(), encoding="utf-8-sig")
+        changed_names = [
+            _first_nonempty(r, _NAME_KEYS)
+            for r in (removed_rows or deduped_rows)
+            if isinstance(r, dict) and _first_nonempty(r, _NAME_KEYS)
+        ]
+        _trigger_directory_visual_cache_refresh(
+            reason="tcdb_directory_sync",
+            changed_sets=changed_names or None,
+        )
 
     return {
         **stats,
@@ -1009,6 +1042,15 @@ def deduplicate_tracked_sets_json(
             _atomic_write_text_local(path, json.dumps(out_dict, indent=2), encoding="utf-8")
         else:
             _atomic_write_text_local(path, json.dumps(deduped_rows, indent=2), encoding="utf-8")
+        changed_names = [
+            _first_nonempty(r, _NAME_KEYS)
+            for r in (removed_rows or deduped_rows)
+            if isinstance(r, dict) and _first_nonempty(r, _NAME_KEYS)
+        ]
+        _trigger_directory_visual_cache_refresh(
+            reason="tcdb_directory_sync",
+            changed_sets=changed_names or None,
+        )
 
     return {
         **stats,

@@ -4898,6 +4898,36 @@ def _check_or_rename_existing_cid_file(
     return None
 
 
+def _trigger_visual_cache_refresh(
+    reason: str,
+    changed_sets: Optional[list[str]] = None,
+    log_fn: Optional[Callable[[str], None]] = None,
+) -> None:
+    """Safely invalidates visual pipeline caches after TCDB checklist/reference writes."""
+    clean_sets: list[str] = []
+    seen_s: set[str] = set()
+    for s in (changed_sets or []):
+        sv = str(s or "").strip()
+        if sv and sv.lower() not in seen_s:
+            seen_s.add(sv.lower())
+            clean_sets.append(sv)
+    try:
+        from Core.vision_grader import invalidate_all_visual_caches
+
+        invalidate_all_visual_caches(
+            reason=reason,
+            changed_sets=clean_sets or None,
+            purge_disk_caches=True,
+        )
+        msg = f"🔄 Visual pipeline caches refreshed for {clean_sets or ['all sets']}"
+        if callable(log_fn):
+            log_fn(msg)
+        else:
+            log_msg(msg)
+    except Exception:
+        pass
+
+
 def sync_set_library_download_status(
     target_set_name: Optional[str] = None,
     rebuild_master_checklist: bool = True,
@@ -4938,6 +4968,7 @@ def sync_set_library_download_status(
     csv_files = sorted(SET_CHECKLISTS_DIR.glob("*.csv")) if SET_CHECKLISTS_DIR.exists() else []
     total_csvs = len(csv_files)
     updated_sets = 0
+    synced_set_titles: list[str] = []
     total_rows = 0
     fronts_yes = 0
     backs_yes = 0
@@ -5019,6 +5050,8 @@ def sync_set_library_download_status(
 
             dfs_all.append(df)
             updated_sets += 1
+            if set_title:
+                synced_set_titles.append(set_title)
             if not target_set_name:
                 f_set_now = sum(1 for x in f_flags if x == "Yes")
                 b_set_now = sum(1 for x in b_flags if x == "Yes")
@@ -5053,6 +5086,12 @@ def sync_set_library_download_status(
         f"📊 Set Library Status Synced ({updated_sets} sets, {total_rows:,} rows): "
         f"{fronts_yes:,} Fronts downloaded, {backs_yes:,} Backs downloaded, {missing_backs_cnt:,} missing backs."
     )
+    if updated_sets > 0:
+        _trigger_visual_cache_refresh(
+            reason="tcdb_reference_download",
+            changed_sets=synced_set_titles or ([target_set_name] if target_set_name else None),
+            log_fn=log_msg,
+        )
     return {
         "updated_sets": updated_sets,
         "total_rows": total_rows,
@@ -7227,6 +7266,12 @@ def scrape_tcdb_checklist_set(
             f"(Subsets: {subsets_fetched} fetched, {subsets_skipped} skipped, "
             f"{subsets_interpolated} interpolated, {pages_saved_by_interpolation} page(s) saved)!"
         )
+    if not final_df.empty or (img_stats["front_dl"] + img_stats["back_dl"]) > 0:
+        _trigger_visual_cache_refresh(
+            reason="tcdb_reference_download",
+            changed_sets=[checklist_set_name],
+            log_fn=log_msg,
+        )
     return final_df, all_raw_rows
 
 
@@ -8063,6 +8108,12 @@ def mode_image_update_pipeline(target_queue: Optional[dict[str, str]] = None):
                 f"  ✅ '{folder_name}' Upgrade Complete: Inspected {checked_hits:,} S-Tier image(s), "
                 f"surgically upgraded {upgraded:,} to High-Res R-Tier!"
             )
+            if upgraded > 0:
+                _trigger_visual_cache_refresh(
+                    reason="tcdb_reference_download",
+                    changed_sets=[folder_name],
+                    log_fn=log_msg,
+                )
     finally:
         cleanup_orphaned_drivers()
 

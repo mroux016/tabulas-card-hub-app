@@ -2440,9 +2440,17 @@ def run_background_job_from_file(payload_path: Path):
                     _raw_card_size = str(payload.get("card_size") or "auto").strip().lower()
                     card_size_arg = _raw_card_size if _raw_card_size in ("auto", "standard", "mini", "oversized", "graded") else "auto"
                     payload["card_size"] = card_size_arg
+                    _raw_uc = payload.get("apply_uniform_crop", payload.get("applyUniformCrop", None))
+                    apply_uniform_crop_arg = (
+                        bool(RUNTIME_CONFIG.get("batch_apply_uniform_crop", True))
+                        if _raw_uc is None
+                        else bool(_raw_uc)
+                    )
+                    payload["apply_uniform_crop"] = apply_uniform_crop_arg
                     _worker_log_cb(
                         f"📂 Active batch(es) to ingest/resume: {len(active_batches)} ({total_remaining_units:,} remaining card units) | "
-                        f"Locked Set: {locked_set_arg or 'Auto'} | Locked Subset: {locked_sub_arg or 'Auto'} | Card Size: {card_size_arg}"
+                        f"Locked Set: {locked_set_arg or 'Auto'} | Locked Subset: {locked_sub_arg or 'Auto'} | "
+                        f"Card Size: {card_size_arg} | Auto-Crop: {'ON' if apply_uniform_crop_arg else 'OFF'}"
                     )
 
                     # Fast-load individual Set Checklist CSV when a Set is pre-selected (<0.2s vs full Master Checklist!)
@@ -2579,6 +2587,7 @@ def run_background_job_from_file(payload_path: Path):
                             locked_set=locked_set_arg or None,
                             locked_subset=locked_sub_arg or None,
                             card_size=card_size_arg,
+                            apply_uniform_crop=apply_uniform_crop_arg,
                             is_graded_batch=is_graded_batch_arg,
                             cert_extractor_fn=cert_extractor_cb,
                             cert_lookup_fn=cert_lookup_cb,
@@ -3471,7 +3480,8 @@ def main():
     parser.add_argument("--force-refresh", action="store_true")
     parser.add_argument("--set-filter", type=str, default="")
     parser.add_argument("--stale-days", type=int, default=None)
-    parser.add_argument("--process-scans", action="store_true")
+    parser.add_argument("--process-scans", "--ingest", action="store_true", dest="process_scans")
+    parser.add_argument("--no-uniform-crop", action="store_true", dest="no_uniform_crop")
     parser.add_argument("--resume", action="store_true")
     args = parser.parse_args()
 
@@ -3553,6 +3563,11 @@ def main():
                 template_catalog=template_catalog,
                 reviewed_by_card=reviewed_by_card,
                 reviewed_parallels=reviewed_parallels,
+                apply_uniform_crop=(
+                    False
+                    if getattr(args, "no_uniform_crop", False)
+                    else bool(RUNTIME_CONFIG.get("batch_apply_uniform_crop", True))
+                ),
             )
         return
     if args.resume:

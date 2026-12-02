@@ -13,6 +13,7 @@ Provides:
 from __future__ import annotations
 
 import json
+import logging
 import math
 import os
 import shutil
@@ -110,6 +111,44 @@ def revert_card_image_to_original(image_path: Path | str) -> dict:
     }
 
 
+_LOGGER = logging.getLogger(__name__)
+
+
+def _validate_uniform_crop_box(
+    x1: int,
+    y1: int,
+    x2: int,
+    y2: int,
+    iw: int,
+    ih: int,
+    size_class: str,
+) -> tuple[bool, str]:
+    """Validates candidate card box bounds and aspect ratio sanity for uniform cropping."""
+    cw = x2 - x1
+    ch = y2 - y1
+    min_dim = max(16, int(round(min(iw, ih) * 0.12)))
+    if cw < min_dim or ch < min_dim:
+        return False, f"box_too_small({cw}x{ch} < {min_dim}px)"
+    area_frac = (cw * ch) / float(max(1, iw * ih))
+    if area_frac < 0.03:
+        return False, f"box_area_too_small({area_frac:.4f})"
+    short_side = float(min(cw, ch))
+    long_side = float(max(cw, ch))
+    ar = short_side / max(1.0, long_side)
+    # Valid orientation-normalized aspect ratio ranges (short / long) per card format
+    if size_class == "mini":
+        lo_ar, hi_ar = 0.36, 0.80
+    elif size_class == "oversized":
+        lo_ar, hi_ar = 0.48, 0.92
+    elif size_class == "standard":
+        lo_ar, hi_ar = 0.48, 0.90
+    else:
+        lo_ar, hi_ar = 0.36, 0.92
+    if not (lo_ar <= ar <= hi_ar):
+        return False, f"box_aspect_out_of_range({ar:.3f} not in [{lo_ar:.2f},{hi_ar:.2f}] for {size_class})"
+    return True, "ok"
+
+
 def apply_uniform_card_crop(
     img: Image.Image,
     card_size: str = "standard",
@@ -131,25 +170,77 @@ def apply_uniform_card_crop(
     if req_size not in ("standard", "mini", "oversized", "auto"):
         req_size = "standard"
 
+    fallback_used = False
+    fallback_reason = ""
+    box_source = "outer_card_rect"
+    x1 = y1 = 0
+    x2, y2 = iw, ih
+    box_valid = False
+
     clean_outer = _clean_norm_rect(outer_card_rect)
     if clean_outer is not None:
         ox, oy, ow, oh = clean_outer
-        x1 = max(0, min(iw - 1, int(round(ox * iw))))
-        y1 = max(0, min(ih - 1, int(round(oy * ih))))
-        x2 = max(x1 + 1, min(iw, int(round((ox + ow) * iw))))
-        y2 = max(y1 + 1, min(ih, int(round((oy + oh) * ih))))
-    else:
+        cand_x1 = max(0, min(iw - 1, int(round(ox * iw))))
+        cand_y1 = max(0, min(ih - 1, int(round(oy * ih))))
+        cand_x2 = max(cand_x1 + 1, min(iw, int(round((ox + ow) * iw))))
+        cand_y2 = max(cand_y1 + 1, min(ih, int(round((oy + oh) * ih))))
+        ok_box, reason_box = _validate_uniform_crop_box(cand_x1, cand_y1, cand_x2, cand_y2, iw, ih, req_size)
+        if ok_box:
+            x1, y1, x2, y2 = cand_x1, cand_y1, cand_x2, cand_y2
+            box_valid = True
+        else:
+            fallback_used = True
+            fallback_reason = f"invalid_outer_card_rect:{reason_box}"
+            _LOGGER.warning(
+                "apply_uniform_card_crop: rejecting outer_card_rect=%s (%s); falling back to live box detection",
+                outer_card_rect,
+                reason_box,
+            )
+    elif outer_card_rect is not None:
+        fallback_used = True
+        fallback_reason = "malformed_outer_card_rect"
+        _LOGGER.warning(
+            "apply_uniform_card_crop: malformed outer_card_rect=%r; falling back to live box detection",
+            outer_card_rect,
+        )
+
+    if not box_valid:
+        box_source = "detect_physical_card_box"
         try:
             from Core.vision_grader import detect_physical_card_box
 
             exp_fmt = req_size if req_size in ("standard", "mini", "oversized") else None
             bx1, by1, bx2, by2 = detect_physical_card_box(rgb_img, expected_format=exp_fmt)
-            x1 = max(0, min(iw - 1, int(bx1)))
-            y1 = max(0, min(ih - 1, int(by1)))
-            x2 = max(x1 + 1, min(iw, int(bx2)))
-            y2 = max(y1 + 1, min(ih, int(by2)))
-        except Exception:
-            x1, y1, x2, y2 = 0, 0, iw, ih
+            cand_x1 = max(0, min(iw - 1, int(bx1)))
+            cand_y1 = max(0, min(ih - 1, int(by1)))
+            cand_x2 = max(cand_x1 + 1, min(iw, int(bx2)))
+            cand_y2 = max(cand_y1 + 1, min(ih, int(by2)))
+            ok_det, reason_det = _validate_uniform_crop_box(cand_x1, cand_y1, cand_x2, cand_y2, iw, ih, req_size)
+            if ok_det:
+                x1, y1, x2, y2 = cand_x1, cand_y1, cand_x2, cand_y2
+                box_valid = True
+            else:
+                fallback_used = True
+                fallback_reason = (f"{fallback_reason}; " if fallback_reason else "") + f"invalid_detected_box:{reason_det}"
+                _LOGGER.warning(
+                    "apply_uniform_card_crop: detected box %s failed sanity (%s); preserving full image bounds",
+                    (cand_x1, cand_y1, cand_x2, cand_y2),
+                    reason_det,
+                )
+        except Exception as exc:
+            fallback_used = True
+            fallback_reason = (f"{fallback_reason}; " if fallback_reason else "") + f"detect_error:{exc}"
+            _LOGGER.warning("apply_uniform_card_crop: detect_physical_card_box failed (%s); preserving full image bounds", exc)
+
+    if not box_valid:
+        box_source = "full_image_fallback"
+        x1, y1, x2, y2 = 0, 0, iw, ih
+
+    # Final defensive clamp to image bounds
+    x1 = max(0, min(iw - 1, int(x1)))
+    y1 = max(0, min(ih - 1, int(y1)))
+    x2 = max(x1 + 1, min(iw, int(x2)))
+    y2 = max(y1 + 1, min(ih, int(y2)))
 
     cw = max(1, x2 - x1)
     ch = max(1, y2 - y1)
@@ -208,6 +299,9 @@ def apply_uniform_card_crop(
         "output_size": [int(out_w), int(out_h)],
         "outer_card_rect": new_outer,
         "padded": padded,
+        "source": box_source,
+        "fallback_used": fallback_used,
+        "fallback_reason": fallback_reason,
     }
 
 

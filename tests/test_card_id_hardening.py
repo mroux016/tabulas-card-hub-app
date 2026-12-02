@@ -525,6 +525,7 @@ def test_front_and_back_id_crop_img_bypass_crop_inner_card_for_id(tmp_path, monk
         reviewed_by_card={},
         reviewed_parallels={},
         auto_split_flatbed=False,
+        apply_uniform_crop=False,
     )
     assert len(man_df) == 1
     assert seen_kwargs["front_id_crop_img"] is prep_front_crop

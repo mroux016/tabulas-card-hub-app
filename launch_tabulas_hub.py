@@ -1893,6 +1893,74 @@ def _lookup_template_with_synthetic_fallback(
     return res
 
 
+_SYNCED_TERMINAL_VISUAL_JOBS_LOCK = threading.Lock()
+_SYNCED_TERMINAL_VISUAL_JOBS: set[str] = set()
+_VISUAL_CACHE_REFRESH_JOB_TYPES = frozenset({
+    "commit_batches",
+    "tcdb_scrape",
+    "tcdb_images",
+    "tcdb_checklists",
+    "tcdb_directory",
+    "image_update",
+    "download_all_images",
+    "tcdb_checklist_scrape",
+    "tcdb_image_upgrade",
+})
+
+
+def _sync_server_visual_caches_for_completed_lanes(safe_states: dict) -> list[str]:
+    """
+    Flushes this HTTP server process's in-memory visual/neural caches once per
+    completed commit or TCDB download worker job so the hub stays in sync with
+    worker subprocesses without deleting freshly rebuilt disk caches.
+    """
+    triggered: list[str] = []
+    candidates: list[tuple[str, dict]] = []
+    for lk, st_obj in (safe_states or {}).items():
+        if isinstance(st_obj, dict):
+            candidates.append((str(lk), st_obj))
+            for idx, pw in enumerate(st_obj.get("parallel_workers") or []):
+                if isinstance(pw, dict):
+                    pw_id = str(pw.get("lane") or pw.get("worker_id") or f"{lk}_w{idx}")
+                    candidates.append((pw_id, pw))
+
+    for lane_id, st_obj in candidates:
+        status_u = str(st_obj.get("status") or "").strip().upper()
+        job_type = str(st_obj.get("job_type") or "").strip().lower()
+        if status_u != "COMPLETED" or job_type not in _VISUAL_CACHE_REFRESH_JOB_TYPES:
+            continue
+        ts_tok = str(
+            st_obj.get("start_epoch")
+            or st_obj.get("finished_at")
+            or st_obj.get("started_at")
+            or st_obj.get("updated_epoch")
+            or "done"
+        )
+        sig_key = f"{lane_id}:{job_type}:{ts_tok}"
+        with _SYNCED_TERMINAL_VISUAL_JOBS_LOCK:
+            if sig_key in _SYNCED_TERMINAL_VISUAL_JOBS:
+                continue
+            if len(_SYNCED_TERMINAL_VISUAL_JOBS) >= 500:
+                _SYNCED_TERMINAL_VISUAL_JOBS.clear()
+            _SYNCED_TERMINAL_VISUAL_JOBS.add(sig_key)
+
+        changed_sets: list[str] = []
+        active_set_nm = str(st_obj.get("active_set_name") or "").strip()
+        if active_set_nm:
+            changed_sets.append(active_set_nm)
+        try:
+            from Core.vision_grader import invalidate_all_visual_caches
+            invalidate_all_visual_caches(
+                reason=f"hub_job_completed:{job_type}",
+                changed_sets=changed_sets or None,
+                purge_disk_caches=False,
+            )
+            triggered.append(sig_key)
+        except Exception:
+            pass
+    return triggered
+
+
 def _get_live_lanes_and_logs() -> dict:
     inline_tasks = []
     for t in _get_active_inline_tasks():
@@ -2058,6 +2126,8 @@ def _get_live_lanes_and_logs() -> dict:
                     clean_workers.append(cw)
             clean_st["parallel_workers"] = clean_workers
             safe_states[lk] = clean_st
+
+        _sync_server_visual_caches_for_completed_lanes(safe_states)
 
         for mt in merged_inline:
             mt.setdefault("paused_at_epoch", None)
@@ -3122,6 +3192,15 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(raw_bytes)))
             self.end_headers()
             self.wfile.write(raw_bytes)
+            return
+
+        if route == "/api/grading/learning-status":
+            try:
+                from Core.vision_grader import get_grading_learning_summary
+                summary = get_grading_learning_summary()
+                self._send_json({"success": True, **summary})
+            except Exception as exc:
+                self._send_json({"success": False, "error": str(exc)}, status=500)
             return
 
         if route == "/api/grading/crop":
@@ -5532,6 +5611,17 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                             archive_warnings.append(f"{bn}: {res_one.get('error') or 'Commit failed'}")
                             archived_all = False
 
+                    if committed_batches_ok > 0:
+                        try:
+                            from Core.vision_grader import invalidate_all_visual_caches
+                            invalidate_all_visual_caches(
+                                reason="hub_sync_batch_commit",
+                                changed_sets=None,
+                                purge_disk_caches=False,
+                            )
+                        except Exception:
+                            pass
+
                     archive_warning_str = "; ".join(archive_warnings)
                     self._send_json({
                         "success": committed_batches_ok > 0,
@@ -5848,17 +5938,27 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
 
         if route == "/api/jobs/start" and isinstance(payload, dict):
             import cli
+            job_type_str = str(payload.get("jobType") or "tcdb_scrape")
             job_payload = dict(payload.get("payload") or {"estimated_total": 10})
             if "card_size" in payload and "card_size" not in job_payload:
                 job_payload["card_size"] = payload.get("card_size")
             if "card_size" in job_payload:
                 _cs_norm = str(job_payload.get("card_size") or "auto").strip().lower()
                 job_payload["card_size"] = _cs_norm if _cs_norm in ("auto", "standard", "mini", "oversized", "graded") else "auto"
+            if "apply_uniform_crop" in payload and "apply_uniform_crop" not in job_payload:
+                job_payload["apply_uniform_crop"] = bool(payload.get("apply_uniform_crop"))
+            elif "applyUniformCrop" in payload and "apply_uniform_crop" not in job_payload:
+                job_payload["apply_uniform_crop"] = bool(payload.get("applyUniformCrop"))
+            elif "applyUniformCrop" in job_payload and "apply_uniform_crop" not in job_payload:
+                job_payload["apply_uniform_crop"] = bool(job_payload.get("applyUniformCrop"))
+            if job_type_str == "scan_ingest" and "apply_uniform_crop" not in job_payload:
+                from Core.config import RUNTIME_CONFIG as _rc
+                job_payload["apply_uniform_crop"] = bool(_rc.get("batch_apply_uniform_crop", True))
             for _val_flag in ("unvalued_only", "force_refresh", "set_filter", "stale_days"):
                 if _val_flag in payload and _val_flag not in job_payload:
                     job_payload[_val_flag] = payload.get(_val_flag)
             res_job = cli.start_or_queue_background_job(
-                job_type=str(payload.get("jobType") or "tcdb_scrape"),
+                job_type=job_type_str,
                 title=str(payload.get("title") or "Background Job"),
                 payload=job_payload,
                 lane=payload.get("lane") or None,

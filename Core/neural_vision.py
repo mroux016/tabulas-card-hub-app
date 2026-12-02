@@ -8,6 +8,7 @@ from __future__ import annotations
 #   - Sub-2ms Vectorized Set-Wide Cosine Search for Tier-4 Visual Recovery
 #   - 100% Optional & Safe Fallback (Classical pipeline runs cleanly if absent)
 # ==============================================================================
+import json
 import os
 import pickle
 import threading
@@ -41,6 +42,7 @@ from Core.config import (
     interprocess_file_lock,
     norm,
     parse_unified_card_filename,
+    sanitize_filename_part,
 )
 
 DINOV2_MODEL_FILENAME = "dinov2_vits14.onnx"
@@ -112,6 +114,7 @@ _INDEX_LOCK = threading.RLock()
 _SINGLETON_ENGINE: Optional["NeuralEmbeddingEngine"] = None
 _MEM_EMBED_CACHE: Optional[dict] = None
 _MEM_EMBED_MTIME: float = -1.0
+_MEM_CACHE_GEN_TOKEN: str = ""
 _MEM_EMBED_DIRTY_COUNT: int = 0
 _MEM_EMBED_LAST_FLUSH_TS: float = 0.0
 _SET_MATRIX_CACHE: dict[tuple[str, str], tuple[int, list[dict], np.ndarray]] = {}
@@ -820,33 +823,79 @@ def invalidate_neural_image_cache(img_path: Path | str) -> bool:
     return removed
 
 
+def _neural_cache_gen_path() -> Path:
+    return NEURAL_EMBEDDINGS_CACHE_FILE.with_name("neural_cache_gen.json")
+
+
+def _read_neural_cache_gen_token() -> str:
+    gen_p = _neural_cache_gen_path()
+    try:
+        if not gen_p.exists():
+            return ""
+        raw = gen_p.read_text(encoding="utf-8")
+        data = json.loads(raw)
+        if isinstance(data, dict) and data.get("generation"):
+            return str(data["generation"])
+        return str(gen_p.stat().st_mtime_ns)
+    except Exception:
+        return ""
+
+
+def _write_neural_cache_gen_sidecar(reason: str = "", changed_sets: Optional[list[str]] = None) -> str:
+    gen_p = _neural_cache_gen_path()
+    gen_tok = str(time.time_ns())
+    payload = {
+        "generation": gen_tok,
+        "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "reason": str(reason or ""),
+        "changed_sets": [str(s) for s in (changed_sets or []) if str(s).strip()],
+    }
+    try:
+        gen_p.parent.mkdir(parents=True, exist_ok=True)
+        raw_bytes = json.dumps(payload, indent=2).encode("utf-8")
+        atomic_write_bytes(gen_p, lambda tmp_p: tmp_p.write_bytes(raw_bytes))
+    except Exception:
+        pass
+    return gen_tok
+
+
 def load_neural_embeddings_cache(force_reload: bool = False) -> dict:
-    global _MEM_EMBED_CACHE, _MEM_EMBED_MTIME
+    global _MEM_EMBED_CACHE, _MEM_EMBED_MTIME, _MEM_CACHE_GEN_TOKEN
     with _INDEX_LOCK:
+        gen_tok = _read_neural_cache_gen_token()
         if not NEURAL_EMBEDDINGS_CACHE_FILE.exists():
             _MEM_EMBED_CACHE = {"schema": NEURAL_CACHE_SCHEMA_V25, "model": DINOV2_MODEL_FILENAME, "embeddings": {}}
             _MEM_EMBED_MTIME = -1.0
+            _MEM_CACHE_GEN_TOKEN = gen_tok
             return _MEM_EMBED_CACHE
         try:
             mt = NEURAL_EMBEDDINGS_CACHE_FILE.stat().st_mtime
-            if not force_reload and _MEM_EMBED_CACHE is not None and _MEM_EMBED_MTIME == mt:
+            if (
+                not force_reload
+                and _MEM_EMBED_CACHE is not None
+                and _MEM_EMBED_MTIME == mt
+                and _MEM_CACHE_GEN_TOKEN == gen_tok
+            ):
                 return _MEM_EMBED_CACHE
             with open(NEURAL_EMBEDDINGS_CACHE_FILE, "rb") as f:
                 data = pickle.load(f)
             if isinstance(data, dict) and isinstance(data.get("embeddings"), dict):
                 _MEM_EMBED_CACHE = data
                 _MEM_EMBED_MTIME = mt
+                _MEM_CACHE_GEN_TOKEN = gen_tok
                 _SET_MATRIX_CACHE.clear()
                 _PAR_GROUP_MATRIX_CACHE.clear()
                 return _MEM_EMBED_CACHE
         except Exception:
             pass
         _MEM_EMBED_CACHE = {"schema": NEURAL_CACHE_SCHEMA_V25, "model": DINOV2_MODEL_FILENAME, "embeddings": {}}
+        _MEM_EMBED_MTIME = -1.0
+        _MEM_CACHE_GEN_TOKEN = gen_tok
         return _MEM_EMBED_CACHE
 
 
 def save_neural_embeddings_cache(cache_obj: dict):
-    global _MEM_EMBED_CACHE, _MEM_EMBED_MTIME, _MEM_EMBED_DIRTY_COUNT, _MEM_EMBED_LAST_FLUSH_TS
+    global _MEM_EMBED_CACHE, _MEM_EMBED_MTIME, _MEM_CACHE_GEN_TOKEN, _MEM_EMBED_DIRTY_COUNT, _MEM_EMBED_LAST_FLUSH_TS
     with _INDEX_LOCK:
         try:
             with interprocess_file_lock(NEURAL_EMBEDDINGS_CACHE_FILE.with_suffix(".pkl.lock")):
@@ -872,12 +921,184 @@ def save_neural_embeddings_cache(cache_obj: dict):
                 atomic_write_bytes(NEURAL_EMBEDDINGS_CACHE_FILE, _dump_embs)
                 _MEM_EMBED_CACHE = cache_obj
                 _MEM_EMBED_MTIME = NEURAL_EMBEDDINGS_CACHE_FILE.stat().st_mtime
+                _MEM_CACHE_GEN_TOKEN = _read_neural_cache_gen_token()
                 _MEM_EMBED_DIRTY_COUNT = 0
                 _MEM_EMBED_LAST_FLUSH_TS = time.monotonic()
                 _SET_MATRIX_CACHE.clear()
                 _PAR_GROUP_MATRIX_CACHE.clear()
         except Exception:
             pass
+
+
+def invalidate_neural_caches(
+    reason: str = "",
+    changed_sets: Optional[list[str]] = None,
+    purge_disk_cache: bool = False,
+) -> dict:
+    """
+    Invalidates in-memory DINOv2 neural caches (`_MEM_EMBED_CACHE`, `_SET_MATRIX_CACHE`,
+    `_PAR_GROUP_MATRIX_CACHE`), updates the cross-process `neural_cache_gen.json` sidecar,
+    and either purges or atomically prunes `changed_sets` from `NEURAL_EMBEDDINGS_CACHE_FILE`.
+    """
+    global _MEM_EMBED_CACHE, _MEM_EMBED_MTIME, _MEM_CACHE_GEN_TOKEN, _MEM_EMBED_DIRTY_COUNT
+
+    clean_sets: list[str] = []
+    seen_s: set[str] = set()
+    for raw_s in (changed_sets or []):
+        s_val = str(raw_s or "").strip()
+        if s_val and s_val.lower() not in seen_s:
+            seen_s.add(s_val.lower())
+            clean_sets.append(s_val)
+
+    pruned_disk_entries = 0
+    purged_disk_file = False
+
+    with _INDEX_LOCK:
+        _MEM_EMBED_CACHE = None
+        _MEM_EMBED_MTIME = -1.0
+        _MEM_CACHE_GEN_TOKEN = ""
+        _MEM_EMBED_DIRTY_COUNT = 0
+        _SET_MATRIX_CACHE.clear()
+        _PAR_GROUP_MATRIX_CACHE.clear()
+
+        try:
+            with interprocess_file_lock(NEURAL_EMBEDDINGS_CACHE_FILE.with_suffix(".pkl.lock")):
+                if purge_disk_cache:
+                    if NEURAL_EMBEDDINGS_CACHE_FILE.exists():
+                        try:
+                            NEURAL_EMBEDDINGS_CACHE_FILE.unlink()
+                            purged_disk_file = True
+                        except Exception:
+                            pass
+                elif clean_sets and NEURAL_EMBEDDINGS_CACHE_FILE.exists():
+                    target_set_keys = {canonical_set_key(s) for s in clean_sets if canonical_set_key(s)}
+                    target_folder_tokens = {
+                        sanitize_filename_part(s).lower()
+                        for s in clean_sets
+                        if sanitize_filename_part(s)
+                    } | {s.lower() for s in clean_sets}
+
+                    try:
+                        with open(NEURAL_EMBEDDINGS_CACHE_FILE, "rb") as f_disk:
+                            disk_data = pickle.load(f_disk)
+                    except Exception:
+                        disk_data = None
+
+                    if isinstance(disk_data, dict) and isinstance(disk_data.get("embeddings"), dict):
+                        old_embs: dict = disk_data["embeddings"]
+                        kept_embs: dict = {}
+                        for k, rec in old_embs.items():
+                            drop_entry = False
+                            if isinstance(rec, dict):
+                                rec_sk = str(rec.get("set_key") or "").strip()
+                                if rec_sk and rec_sk in target_set_keys:
+                                    drop_entry = True
+                                if not drop_entry:
+                                    rec_path = str(rec.get("path") or k or "")
+                                    try:
+                                        parent_tok = Path(rec_path).parent.name.lower()
+                                        if parent_tok in target_folder_tokens:
+                                            drop_entry = True
+                                    except Exception:
+                                        pass
+                            if not drop_entry:
+                                k_low = str(k or "").lower()
+                                for tok in target_folder_tokens:
+                                    if f"/{tok}/" in k_low or f"\\{tok}\\" in k_low:
+                                        drop_entry = True
+                                        break
+                            if drop_entry:
+                                pruned_disk_entries += 1
+                            else:
+                                kept_embs[k] = rec
+
+                        if pruned_disk_entries > 0:
+                            disk_data["embeddings"] = kept_embs
+                            disk_data["schema"] = NEURAL_CACHE_SCHEMA_V25
+                            disk_data["updated_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+                            def _dump_pruned(tmp_p: Path):
+                                with open(tmp_p, "wb") as f_out:
+                                    pickle.dump(disk_data, f_out, protocol=pickle.HIGHEST_PROTOCOL)
+
+                            atomic_write_bytes(NEURAL_EMBEDDINGS_CACHE_FILE, _dump_pruned)
+        except Exception:
+            pass
+
+        _write_neural_cache_gen_sidecar(reason=reason, changed_sets=clean_sets)
+
+    return {
+        "ok": True,
+        "reason": str(reason or ""),
+        "changed_sets": clean_sets,
+        "cleared_memory": ["_MEM_EMBED_CACHE", "_SET_MATRIX_CACHE", "_PAR_GROUP_MATRIX_CACHE"],
+        "pruned_disk_entries": pruned_disk_entries,
+        "purged_disk_file": purged_disk_file,
+    }
+
+
+def refresh_neural_embeddings_for_sets(
+    set_names: list[str],
+    reference_dir: Optional[Path] = None,
+    reviewed_dir: Optional[Path] = None,
+    log_cb: Optional[Callable[[str], None]] = None,
+) -> dict:
+    """
+    Non-blocking, safe helper that incrementally indexes newly downloaded/committed card
+    images for `set_names` when the ONNX DINOv2 model is already available, falling back
+    cleanly to cache invalidation if the model is unavailable or offline.
+    """
+    clean_sets = [str(s or "").strip() for s in (set_names or []) if str(s or "").strip()]
+    inv_res = invalidate_neural_caches(
+        reason="incremental_refresh",
+        changed_sets=clean_sets,
+        purge_disk_cache=False,
+    )
+    if not clean_sets:
+        return {"ok": True, "refreshed": False, "reason": "no_sets", "indexed": 0, "invalidation": inv_res}
+
+    try:
+        eng = get_neural_embedding_engine(load_now=False)
+        if eng is None or not eng.is_ready:
+            return {
+                "ok": True,
+                "refreshed": False,
+                "reason": "model_unavailable",
+                "sets": clean_sets,
+                "indexed": 0,
+                "invalidation": inv_res,
+            }
+        indexed_total = 0
+        for s_name in clean_sets:
+            try:
+                res = build_or_update_neural_embedding_index(
+                    set_filter=s_name,
+                    force_rebuild=False,
+                    upgrade_legacy=False,
+                    log_cb=log_cb,
+                )
+                if isinstance(res, dict):
+                    indexed_total += int(res.get("newly_embedded", 0) or res.get("indexed", 0) or 0)
+            except Exception as _set_err:
+                if log_cb:
+                    log_cb(f"  [!] Neural refresh skipped for '{s_name}': {_set_err}")
+        return {
+            "ok": True,
+            "refreshed": True,
+            "reason": "indexed",
+            "sets": clean_sets,
+            "indexed": indexed_total,
+            "invalidation": inv_res,
+        }
+    except Exception as exc:
+        return {
+            "ok": True,
+            "refreshed": False,
+            "reason": f"fallback_invalidated:{exc}",
+            "sets": clean_sets,
+            "indexed": 0,
+            "invalidation": inv_res,
+        }
 
 
 def _record_to_descriptor(rec: dict) -> Optional[dict]:

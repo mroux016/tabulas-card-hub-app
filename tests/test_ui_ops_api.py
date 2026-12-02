@@ -2962,3 +2962,112 @@ def test_sprint_a5_values_comps_flag_bind_and_remove_match_api(tmp_path, monkeyp
     assert by_sku_rem["5000002"]["Valuation_Source"] == "Uncomped"
     assert float(by_sku_rem["5000003"]["Raw_Price"]) == 5.00  # Sold untouched
 
+
+def test_grading_learning_status_endpoint_and_explicit_only_policy(tmp_path, monkeypatch):
+    import Core.vision_grader as vg
+    import launch_tabulas_hub as hub
+
+    fb_log = tmp_path / "grading_feedback_log.jsonl"
+    priors_json = tmp_path / "learned_set_priors.json"
+    monkeypatch.setattr(vg, "GRADING_FEEDBACK_LOG_FILE", fb_log, raising=False)
+    monkeypatch.setattr(vg, "LEARNED_SET_PRIORS_FILE", priors_json, raising=False)
+
+    st, data = _invoke_get(hub, "/api/grading/learning-status")
+    assert st == 200
+    assert data["success"] is True
+    assert data["untouched_cards_ignored"] is True
+    assert data["explicit_geometry_edits"] == 0
+    assert data["explicit_defect_flags"] == 0
+    assert data["active_set_count"] == 0
+    assert data["pending_set_count"] == 0
+    assert isinstance(data["active_sets"], list)
+    assert isinstance(data["pending_sets"], list)
+
+
+def test_jobs_start_forwards_apply_uniform_crop_default_true_and_opt_out(monkeypatch):
+    import cli
+    import launch_tabulas_hub as hub
+
+    captured = []
+
+    def _fake_start_job(**kwargs):
+        captured.append(kwargs)
+        return {"lane": "slot_1", "pid": 99999, "status": "RUNNING"}
+
+    monkeypatch.setattr(cli, "start_or_queue_background_job", _fake_start_job)
+    monkeypatch.setattr(hub, "_get_live_lanes_and_logs", lambda: {"lanes": {}})
+
+    # 1. Default scan_ingest omits apply_uniform_crop -> defaults to True
+    st1, r1 = _invoke_post(hub, "/api/jobs/start", {
+        "jobType": "scan_ingest",
+        "title": "Batch Scan Processing (Test)",
+        "payload": {"batch_names": ["TestBatch"], "card_size": "mini"},
+    })
+    assert st1 == 200 and r1["success"] is True
+    assert captured[-1]["job_type"] == "scan_ingest"
+    assert captured[-1]["payload"]["apply_uniform_crop"] is True
+    assert captured[-1]["payload"]["card_size"] == "mini"
+
+    # 2. Explicit opt-out apply_uniform_crop=False is respected
+    st2, r2 = _invoke_post(hub, "/api/jobs/start", {
+        "jobType": "scan_ingest",
+        "title": "Batch Scan Processing (No Crop)",
+        "payload": {"batch_names": ["TestBatch"], "apply_uniform_crop": False},
+    })
+    assert st2 == 200 and r2["success"] is True
+    assert captured[-1]["payload"]["apply_uniform_crop"] is False
+
+
+def test_lanes_completed_commit_and_tcdb_jobs_sync_server_visual_caches_once(monkeypatch):
+    import cli
+    import Core.vision_grader as vg
+    import launch_tabulas_hub as hub
+
+    with hub._SYNCED_TERMINAL_VISUAL_JOBS_LOCK:
+        hub._SYNCED_TERMINAL_VISUAL_JOBS.clear()
+
+    inv_calls = []
+
+    def _fake_invalidate(reason="", changed_sets=None, purge_disk_caches=True):
+        inv_calls.append({
+            "reason": reason,
+            "changed_sets": changed_sets,
+            "purge_disk_caches": purge_disk_caches,
+        })
+        return {"ok": True}
+
+    monkeypatch.setattr(vg, "invalidate_all_visual_caches", _fake_invalidate)
+
+    fake_lanes = {
+        "slot_1": {
+            "lane": "slot_1",
+            "status": "COMPLETED",
+            "job_type": "commit_batches",
+            "start_epoch": 1700010001.0,
+            "active_set_name": "2026 Topps Allen & Ginter",
+            "parallel_workers": [],
+        },
+        "slot_2": {
+            "lane": "slot_2",
+            "status": "COMPLETED",
+            "job_type": "tcdb_scrape",
+            "start_epoch": 1700010002.0,
+            "active_set_name": "2024 Topps 206",
+            "parallel_workers": [],
+        },
+    }
+
+    with mock.patch.object(cli, "get_all_lanes_state", return_value=fake_lanes), \
+         mock.patch.object(cli, "PROCESS_LANES", {"slot_1": {}, "slot_2": {}}), \
+         mock.patch.object(cli, "get_active_job_logs", return_value=""):
+        hub._get_live_lanes_and_logs()
+        # Second poll with identical completed timestamps must NOT re-invalidate
+        hub._get_live_lanes_and_logs()
+
+    assert len(inv_calls) == 2
+    reasons = {c["reason"] for c in inv_calls}
+    assert "hub_job_completed:commit_batches" in reasons
+    assert "hub_job_completed:tcdb_scrape" in reasons
+    assert all(c["purge_disk_caches"] is False for c in inv_calls)
+
+
