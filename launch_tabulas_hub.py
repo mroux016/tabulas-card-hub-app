@@ -2582,6 +2582,26 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
             self._send_json(load_expenses_and_pricing_config())
             return
 
+        if route == "/api/bookkeeping/inventory-assets":
+            from Core.bookkeeping_assets import compute_inventory_asset_statement
+            from Core.database import load_inventory_df
+            from Core.sales_engine import load_expenses_and_pricing_config
+            from Core.valuation_store import load_valuation_overrides
+            inv_df = load_inventory_df()
+            inv_records = inv_df.to_dict(orient="records") if (inv_df is not None and not inv_df.empty) else []
+            overrides = load_valuation_overrides()
+            exp_cfg = load_expenses_and_pricing_config()
+            exp_records = exp_cfg.get("expenses_ledger", []) if isinstance(exp_cfg, dict) else []
+            sold_records = _read_csv_records(SOLD_CARDS_CSV, max_rows=20000) if SOLD_CARDS_CSV.exists() else []
+            statement = compute_inventory_asset_statement(
+                inv_records,
+                overrides=overrides,
+                expenses_records=exp_records,
+                sold_records=sold_records,
+            )
+            self._send_json({"success": True, **statement}, no_cache=True)
+            return
+
         if route == "/api/compute/status":
             from Core.compute_backend import probe_system_hardware
             force_p = (query.get("refresh") or ["false"])[0].lower() == "true"
@@ -3328,6 +3348,42 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
             from Core.sales_engine import compute_expense_based_strategy_recommendations
             inv_df = load_inventory_df()
             self._send_json(compute_expense_based_strategy_recommendations(inv_df))
+            return
+
+        if route == "/api/sales/grading-recommendations":
+            from Core.database import load_inventory_df
+            from Core.sales_engine import filter_grading_recommendations
+            inv_df = load_inventory_df()
+            records = inv_df.to_dict(orient="records") if (inv_df is not None and not inv_df.empty) else []
+            include_all = (query.get("include_all") or ["false"])[0].strip().lower() == "true"
+            grader_q = (query.get("grader") or [""])[0].strip()
+            active_recs = [
+                r for r in records
+                if str(r.get("Status") or "").strip().lower() not in ("sold", "shipped", "archived", "disposed", "deleted")
+            ]
+            if include_all or grader_q.lower() == "hold raw":
+                pool = active_recs
+            else:
+                pool = [
+                    r for r in active_recs
+                    if str(r.get("Recommended_Action") or "").strip().upper().startswith(("GRADE", "PC SLAB"))
+                ]
+            filters_dict = {
+                "player": (query.get("player") or [""])[0].strip(),
+                "set_name": (query.get("set_name") or query.get("set") or [""])[0].strip(),
+                "subset": (query.get("subset") or [""])[0].strip(),
+                "est_grade": (query.get("est_grade") or [""])[0].strip(),
+                "grader": grader_q,
+                "min_net_profit": (query.get("min_net_profit") or [""])[0].strip(),
+                "min_roi_pct": (query.get("min_roi_pct") or [""])[0].strip(),
+            }
+            res = filter_grading_recommendations(pool, filters_dict)
+            graders_opts = list(res.get("filter_options", {}).get("graders", []))
+            for std_g in ("PSA", "BGS", "Hold Raw"):
+                if std_g not in graders_opts:
+                    graders_opts.append(std_g)
+            res["filter_options"]["graders"] = graders_opts
+            self._send_json({"success": True, **res}, no_cache=True)
             return
 
         if route == "/api/directory":
@@ -5823,6 +5879,31 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                     "results": results,
                 })
                 return
+            elif act in ("delete_draft", "delete_drafts"):
+                from Core.sales_engine import delete_listing_draft, delete_listing_drafts_bulk
+                raw_ids = payload.get("draft_ids")
+                single_id = str(payload.get("draft_id") or payload.get("Draft_ID") or "").strip()
+                if isinstance(raw_ids, list):
+                    clean_ids = [str(x or "").strip() for x in raw_ids if str(x or "").strip()]
+                    if not clean_ids:
+                        self._send_json({"success": False, "error": "No draft_ids provided."}, status=400)
+                        return
+                    res_del = delete_listing_drafts_bulk(clean_ids)
+                    status_code = 200 if res_del.get("deleted_count", 0) > 0 else 404
+                    if status_code == 404:
+                        res_del.setdefault("not_found", True)
+                        res_del.setdefault("error", "No matching listing drafts found.")
+                    res_del["drafts"] = load_listing_drafts_df().to_dict(orient="records")
+                    self._send_json(res_del, status=status_code)
+                    return
+                if not single_id:
+                    self._send_json({"success": False, "error": "Missing draft_id or draft_ids."}, status=400)
+                    return
+                res_del = delete_listing_draft(single_id)
+                status_code = 200 if res_del.get("success") else 404
+                res_del["drafts"] = load_listing_drafts_df().to_dict(orient="records")
+                self._send_json(res_del, status=status_code)
+                return
             else:
                 self._send_json({"success": False, "error": f"Unknown sales action: {act}"}, status=400)
                 return
@@ -6131,6 +6212,36 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
             self._send_json({"success": False, "error": "Draft not found"}, status=404)
             return
 
+        if route == "/api/sales/drafts/delete" and isinstance(payload, dict):
+            from Core.sales_engine import (
+                delete_listing_draft,
+                delete_listing_drafts_bulk,
+                load_listing_drafts_df,
+            )
+            raw_ids = payload.get("draft_ids")
+            single_id = str(payload.get("draft_id") or payload.get("Draft_ID") or "").strip()
+            if isinstance(raw_ids, list):
+                clean_ids = [str(x or "").strip() for x in raw_ids if str(x or "").strip()]
+                if not clean_ids:
+                    self._send_json({"success": False, "error": "Missing draft_ids."}, status=400)
+                    return
+                res_del = delete_listing_drafts_bulk(clean_ids)
+                status_code = 200 if res_del.get("deleted_count", 0) > 0 else 404
+                if status_code == 404:
+                    res_del.setdefault("not_found", True)
+                    res_del.setdefault("error", "No matching listing drafts found.")
+                res_del["drafts"] = load_listing_drafts_df().to_dict(orient="records")
+                self._send_json(res_del, status=status_code)
+                return
+            if not single_id:
+                self._send_json({"success": False, "error": "Missing draft_id or draft_ids."}, status=400)
+                return
+            res_del = delete_listing_draft(single_id)
+            status_code = 200 if res_del.get("success") else 404
+            res_del["drafts"] = load_listing_drafts_df().to_dict(orient="records")
+            self._send_json(res_del, status=status_code)
+            return
+
         if route == "/api/devtools/action" and isinstance(payload, dict):
             import ast
             act = str(payload.get("action") or "")
@@ -6161,6 +6272,7 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                     "Core/vision_grader.py",
                     "Core/market_engine.py",
                     "Core/sales_engine.py",
+                    "Core/bookkeeping_assets.py",
                     "cli.py",
                     "launch_tabulas_hub.py",
                     "updater.py",
