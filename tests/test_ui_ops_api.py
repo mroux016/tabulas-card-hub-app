@@ -2405,3 +2405,298 @@ def test_sprint5_marketplace_hub_and_collx_messaging_api_endpoints(tmp_path, mon
 
     st_mdel, _ = _invoke_post(hub, "/api/marketplace/collx/messages", {"action": "delete", "msg_ids": [msg_id]})
     assert st_mdel == 200
+
+
+def test_sprint_a_values_comps_audit_provenance_refresh_and_bulk_jobs_api(tmp_path, monkeypatch):
+    import pandas as pd
+    import cli
+    import Core.comp_provenance as cp_mod
+    import Core.config as cfg
+    import Core.database as db
+    import Core.market_engine as me
+    import Core.valuation_store as vs
+    import launch_tabulas_hub as hub
+
+    data_dir = tmp_path / "Data"
+    inv_dir = data_dir / "Inventory_Management"
+    inv_dir.mkdir(parents=True, exist_ok=True)
+    inv_csv = inv_dir / "Inventory.csv"
+    comps_csv = data_dir / "Market_Comps.csv"
+
+    monkeypatch.setattr(cfg, "DATA_DIR", data_dir)
+    monkeypatch.setattr(cfg, "INVENTORY_FILE", inv_csv)
+    monkeypatch.setattr(cfg, "MARKET_COMPS_CACHE_FILE", comps_csv)
+    monkeypatch.setattr(db, "INVENTORY_FILE", inv_csv)
+    monkeypatch.setattr(me, "MARKET_COMPS_CACHE_FILE", comps_csv)
+
+    rows = [
+        {
+            "SKU": "3000001",
+            "Status": "In Stock",
+            "Hold_Tag": "For Sale",
+            "Set": "2026 Topps Series 1",
+            "Subset": "Base",
+            "Card Number": "1",
+            "Player": "Aaron Judge",
+            "Print Run": "",
+            "Est_Grade": "PSA 9",
+            "Raw_Price": "5.00",
+            "PSA_9_Price": "18.00",
+            "PSA_10_Price": "45.00",
+            "BGS_9_5_Price": "26.00",
+            "Est_Graded_PSA": "45.00",
+            "Est_Graded_BGS": "26.00",
+            "Rec_Sale_Price": "5.00",
+            "Valuation_Source": "Verified Median Comp",
+            "Is_Graded": "False",
+            "Grading_Company": "",
+            "Graded_Grade": "",
+        },
+        {
+            "SKU": "3000002",
+            "Status": "In Stock",
+            "Hold_Tag": "For Sale",
+            "Set": "2026 Topps Series 1",
+            "Subset": "Base",
+            "Card Number": "1",
+            "Player": "Aaron Judge",
+            "Print Run": "",
+            "Est_Grade": "PSA 9",
+            "Raw_Price": "",
+            "PSA_9_Price": "",
+            "PSA_10_Price": "",
+            "BGS_9_5_Price": "",
+            "Est_Graded_PSA": "",
+            "Est_Graded_BGS": "",
+            "Rec_Sale_Price": "",
+            "Valuation_Source": "Uncomped",
+            "Is_Graded": "False",
+            "Grading_Company": "",
+            "Graded_Grade": "",
+        },
+        {
+            "SKU": "3000003",
+            "Status": "In Stock",
+            "Hold_Tag": "Personal Collection",
+            "Set": "2026 Topps Series 1",
+            "Subset": "Base",
+            "Card Number": "1",
+            "Player": "Aaron Judge",
+            "Print Run": "",
+            "Est_Grade": "PSA 9",
+            "Raw_Price": "12.00",
+            "Est_Graded_PSA": "45.00",
+            "Est_Graded_BGS": "26.00",
+            "Rec_Sale_Price": "12.00",
+            "Valuation_Source": "Manual Entry",
+            "Is_Graded": "False",
+            "Grading_Company": "",
+            "Graded_Grade": "",
+        },
+        {
+            "SKU": "3000004",
+            "Status": "Sold",
+            "Hold_Tag": "For Sale",
+            "Set": "2026 Topps Series 1",
+            "Subset": "Base",
+            "Card Number": "1",
+            "Player": "Aaron Judge",
+            "Print Run": "",
+            "Est_Grade": "PSA 9",
+            "Raw_Price": "4.00",
+            "Est_Graded_PSA": "40.00",
+            "Est_Graded_BGS": "22.00",
+            "Rec_Sale_Price": "4.00",
+            "Valuation_Source": "Verified SCP Exact",
+            "Is_Graded": "False",
+            "Grading_Company": "",
+            "Graded_Grade": "",
+        },
+    ]
+    db.save_inventory_df(pd.DataFrame(rows))
+
+    # Set a manual override on SKU 3000003 so refresh must not overwrite it
+    vs.set_manual_value("3000003", 14.50, grade_context="raw", note="PC manual override")
+
+    comp_key = me.build_comp_key("2026 Topps Series 1", "Base", "1", "Aaron Judge")
+    card_key = vs.build_values_card_key(rows[0])
+    scp_url = "https://www.sportscardspro.com/game/baseball-cards-2026-topps-series-1/aaron-judge-1"
+
+    pd.DataFrame([
+        {
+            "Comp_Key": comp_key,
+            "Set": "2026 Topps Series 1",
+            "Subset": "Base",
+            "Card Number": "1",
+            "Player": "Aaron Judge",
+            "Print Run": "",
+            "Ungraded": "5.00",
+            "Grade_9": "18.00",
+            "BGS_9_5": "26.00",
+            "PSA_10": "45.00",
+            "Valuation_Source": "Verified Median Comp",
+            "Card_URL": scp_url,
+            "Source_URL": scp_url,
+            "Last_Updated": "2026-12-02 10:00:00",
+        }
+    ]).to_csv(comps_csv, index=False)
+
+    cp_mod.upsert_card_provenance(
+        comp_key,
+        source_quotes={
+            "sportscardspro": {
+                "source_id": "sportscardspro",
+                "source_name": "SportsCardsPro",
+                "raw_value": 5.00,
+                "psa_value": 45.00,
+                "bgs_value": 26.00,
+                "direct_url": scp_url,
+                "fetched_at": "2026-12-02T10:00:00Z",
+                "match_kind": "VERIFIED_MEDIAN",
+                "comp_count": 2,
+            }
+        },
+        comps_used=[
+            {
+                "title": "2026 Topps Series 1 #1 Aaron Judge Raw",
+                "price": 4.75,
+                "date": "2026-11-28",
+                "grade_bucket": "Raw",
+                "url": "https://www.ebay.com/itm/111",
+                "source": "SportsCardsPro",
+            },
+            {
+                "title": "2026 Topps Series 1 #1 Aaron Judge Base",
+                "price": 5.25,
+                "date": "2026-12-01",
+                "grade_bucket": "Raw",
+                "url": "https://www.ebay.com/itm/222",
+                "source": "SportsCardsPro",
+            },
+        ],
+        card_key=card_key,
+        matched_title="Aaron Judge #1",
+        direct_url=scp_url,
+        match_kind="VERIFIED_MEDIAN",
+    )
+
+    # 1. GET /api/values-comps/audit -> non-zero health, populated set_name/card_number/severity, SIBLING_UNALLOCATED
+    st_aud, res_aud = _invoke_get(hub, "/api/values-comps/audit")
+    assert st_aud == 200 and res_aud["success"] is True
+    aud = res_aud["audit"]
+    assert aud["health_score"] > 0.0
+    assert aud["sibling_unallocated_count"] >= 1
+    sib_warns = [w for w in aud["warnings"] if w["issue_type"] == "SIBLING_UNALLOCATED"]
+    assert len(sib_warns) >= 1
+    assert sib_warns[0]["sku"] == "3000002"
+    assert sib_warns[0]["set_name"] == "2026 Topps Series 1"
+    assert sib_warns[0]["card_number"] == "1"
+    assert sib_warns[0]["severity"] == "warning"
+
+    # 2. GET /api/values-comps/detail -> comps_used, direct_url, enriched source_links with inline values
+    st_det, res_det = _invoke_get(hub, f"/api/values-comps/detail?card_key={card_key}")
+    assert st_det == 200 and res_det["success"] is True
+    det = res_det["detail"]
+    assert det["direct_url"] == scp_url
+    assert len(det["comps_used"]) == 2
+    assert det["comps_used"][0]["date"] == "2026-12-01"
+    scp_link = next(s for s in det["source_links"] if s["id"] == "sportscardspro")
+    assert scp_link["has_direct_quote"] is True
+    assert scp_link["direct_url"] == scp_url
+    assert scp_link["effective_url"] == scp_url
+    assert scp_link["raw_value"] == 5.0
+    assert scp_link["psa_value"] == 45.0
+    assert scp_link["bgs_value"] == 26.0
+
+    # 3. POST /api/values-comps/refresh -> live SCP path (mocked offline) propagates to active siblings, skips Sold & manual-override sibling
+    def _fake_fetch_card_market_comps(**_kw):
+        return {
+            "Comp_Key": comp_key,
+            "Ungraded": "6.50",
+            "Grade_9": "21.00",
+            "BGS_9_5": "31.00",
+            "PSA_10": "52.00",
+            "Valuation_Source": "Verified Median Comp",
+            "Card_URL": scp_url,
+            "Source_URL": scp_url,
+            "direct_url": scp_url,
+            "matched_title": "Aaron Judge #1",
+            "match_kind": "VERIFIED_MEDIAN",
+            "comps_used": [
+                {
+                    "title": "2026 Topps Series 1 #1 Aaron Judge",
+                    "price": 6.50,
+                    "date": "2026-12-02",
+                    "grade_bucket": "Raw",
+                    "url": "https://www.ebay.com/itm/333",
+                    "source": "SportsCardsPro",
+                }
+            ],
+            "source_quotes": {
+                "sportscardspro": {
+                    "source_id": "sportscardspro",
+                    "source_name": "SportsCardsPro",
+                    "raw_value": 6.50,
+                    "psa_value": 52.00,
+                    "bgs_value": 31.00,
+                    "direct_url": scp_url,
+                    "fetched_at": "2026-12-02T12:00:00Z",
+                    "match_kind": "VERIFIED_MEDIAN",
+                    "comp_count": 1,
+                }
+            },
+        }
+
+    monkeypatch.setattr(me, "fetch_card_market_comps", _fake_fetch_card_market_comps)
+    st_ref, res_ref = _invoke_post(hub, "/api/values-comps/refresh", {"sku": "3000001", "card_key": card_key})
+    assert st_ref == 200 and res_ref["success"] is True
+    assert res_ref["updated_skus_count"] == 2  # 3000001 and 3000002 updated; 3000003 (manual override) & 3000004 (Sold) skipped
+    assert len(res_ref["comps_used"]) == 1
+    assert res_ref["comps_used"][0]["price"] == 6.5
+
+    inv_after = db.load_inventory_df()
+    row_by_sku = {str(r["SKU"]): r for _, r in inv_after.iterrows()}
+    assert float(row_by_sku["3000001"]["Raw_Price"]) == 6.50
+    assert float(row_by_sku["3000002"]["Raw_Price"]) == 6.50
+    assert float(row_by_sku["3000003"]["Raw_Price"]) == 12.00  # preserved manual-override sibling CSV
+    assert float(row_by_sku["3000004"]["Raw_Price"]) == 4.00   # preserved Sold row
+
+    # 4. POST /api/values-comps/manual-value with apply_to_all_copies=True propagates across active siblings
+    st_m_all, res_m_all = _invoke_post(hub, "/api/values-comps/manual-value", {
+        "sku": "3000001",
+        "card_key": card_key,
+        "action": "set",
+        "amount": 9.99,
+        "grade_context": "raw",
+        "note": "Bulk manual test",
+        "apply_to_all_copies": True,
+    })
+    assert st_m_all == 200 and res_m_all["success"] is True
+    ov_after = vs.load_valuation_overrides()
+    assert ov_after["manual_values"]["3000001"]["amount"] == 9.99
+    assert ov_after["manual_values"]["3000002"]["amount"] == 9.99
+    assert "3000004" not in ov_after["manual_values"]  # Sold copy excluded
+
+    # 5. POST /api/jobs/start forwards unvalued_only, force_refresh, and set_filter
+    captured_jobs = []
+    monkeypatch.setattr(
+        cli,
+        "start_or_queue_background_job",
+        lambda **kw: captured_jobs.append(kw) or {"lane": "slot_1", "queued": False},
+    )
+    st_j1, res_j1 = _invoke_post(hub, "/api/jobs/start", {
+        "jobType": "refresh_market_valuations",
+        "title": "Value Unvalued Cards",
+        "payload": {"unvalued_only": True, "set_filter": "2026 Topps Series 1"},
+    })
+    assert st_j1 == 200 and res_j1["success"] is True
+    assert captured_jobs[-1]["payload"]["unvalued_only"] is True
+    assert captured_jobs[-1]["payload"]["set_filter"] == "2026 Topps Series 1"
+
+    st_j2, res_j2 = _invoke_post(hub, "/api/jobs/start", {
+        "jobType": "refresh_market_valuations",
+        "title": "Refresh Existing Values",
+        "force_refresh": True,
+    })
+    assert st_j2 == 200 and res_j2["success"] is True
+    assert captured_jobs[-1]["payload"]["force_refresh"] is True

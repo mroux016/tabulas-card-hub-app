@@ -149,7 +149,60 @@ def _normalize_history_payload(raw: dict[str, Any]) -> dict[str, Any]:
         cleaned_list = [dict(e) for e in entries if isinstance(e, dict)]
         cleaned_list.sort(key=lambda item: _clean_str(item.get("timestamp")))
         skus[sku] = cleaned_list
-    return {"version": int(raw.get("version", 1) or 1), "skus": skus}
+
+    card_keys_raw = raw.get("card_keys") if isinstance(raw.get("card_keys"), dict) else {}
+    card_keys: dict[str, list[dict[str, Any]]] = {}
+    for k, entries in card_keys_raw.items():
+        ck = _clean_str(k)
+        if not ck or not isinstance(entries, list):
+            continue
+        cleaned_list = [dict(e) for e in entries if isinstance(e, dict)]
+        cleaned_list.sort(key=lambda item: _clean_str(item.get("timestamp")))
+        card_keys[ck] = cleaned_list
+
+    payload: dict[str, Any] = {"version": int(raw.get("version", 1) or 1), "skus": skus}
+    if card_keys:
+        payload["card_keys"] = card_keys
+    return payload
+
+
+def _collect_history_entries(
+    store: Mapping[str, Any],
+    sku_clean: str,
+    card_key_clean: str = "",
+) -> list[dict[str, Any]]:
+    collected: list[dict[str, Any]] = []
+    skus_map = store.get("skus") if isinstance(store.get("skus"), Mapping) else {}
+    if sku_clean:
+        for e in skus_map.get(sku_clean, []) or []:
+            if isinstance(e, Mapping):
+                collected.append(dict(e))
+
+    if card_key_clean:
+        card_keys_map = store.get("card_keys") if isinstance(store.get("card_keys"), Mapping) else {}
+        for e in card_keys_map.get(card_key_clean, []) or []:
+            if isinstance(e, Mapping):
+                collected.append(dict(e))
+        for sku_entries in skus_map.values():
+            for e in sku_entries or []:
+                if isinstance(e, Mapping) and _clean_str(e.get("card_key")) == card_key_clean:
+                    collected.append(dict(e))
+
+    deduped: list[dict[str, Any]] = []
+    seen: set[tuple[str, Optional[float], str]] = set()
+    for e in collected:
+        key = (
+            _clean_str(e.get("timestamp")),
+            _to_float_or_none(e.get("active_value")),
+            _clean_str(e.get("source")),
+        )
+        if key in seen:
+            continue
+        seen.add(key)
+        deduped.append(e)
+
+    deduped.sort(key=lambda item: _clean_str(item.get("timestamp")))
+    return deduped
 
 
 def load_valuation_history(path: Optional[Path | str] = None) -> dict[str, Any]:
@@ -228,26 +281,17 @@ def record_valuation_snapshot(
 
 def get_valuation_history(
     sku: str,
-    card_key: Optional[str] = None,
+    card_key: str = "",
     *,
     path: Optional[Path | str] = None,
 ) -> list[dict[str, Any]]:
-    """Returns chronological oldest-to-newest valuation snapshots for `sku` (or `card_key` fallback)."""
+    """
+    Returns chronological oldest-to-newest valuation snapshots for `sku`.
+    When `card_key` is provided, also merges card-key-level snapshots (from `card_keys`
+    or matching `entry['card_key']`) deduplicated by `(timestamp, active_value, source)`.
+    """
     store = load_valuation_history(path=path)
-    sku_clean = _clean_str(sku)
-    entries = store["skus"].get(sku_clean, [])
-    if entries:
-        return [dict(e) for e in entries]
-    if card_key:
-        ck = _clean_str(card_key)
-        matched: list[dict[str, Any]] = []
-        for sku_entries in store["skus"].values():
-            for e in sku_entries:
-                if _clean_str(e.get("card_key")) == ck:
-                    matched.append(dict(e))
-        matched.sort(key=lambda item: _clean_str(item.get("timestamp")))
-        return matched
-    return []
+    return _collect_history_entries(store, _clean_str(sku), _clean_str(card_key))
 
 
 # ==============================================================================
@@ -308,6 +352,17 @@ def _extract_record_base_prices(card_record: Optional[Mapping[str, Any]]) -> dic
     }
 
 
+def _collect_target_skus(primary_sku: str, propagate_skus: Optional[list[str]]) -> list[str]:
+    targets: list[str] = [primary_sku]
+    seen: set[str] = {primary_sku}
+    for raw in propagate_skus or []:
+        s = _clean_str(raw)
+        if s and s not in seen:
+            targets.append(s)
+            seen.add(s)
+    return targets
+
+
 def set_manual_value(
     sku: str,
     amount: float,
@@ -317,8 +372,12 @@ def set_manual_value(
     card_record: Optional[dict[str, Any]] = None,
     overrides_path: Optional[Path | str] = None,
     history_path: Optional[Path | str] = None,
+    propagate_skus: Optional[list[str]] = None,
 ) -> dict[str, Any]:
-    """Sets a manual valuation override for `sku` and records a valuation history snapshot."""
+    """
+    Sets a manual valuation override for `sku` (and any `propagate_skus` atomically)
+    and records valuation history snapshots.
+    """
     sku_clean = _clean_str(sku)
     if not sku_clean:
         raise ValueError("sku must be a non-empty string")
@@ -328,21 +387,25 @@ def set_manual_value(
 
     ctx = _clean_str(grade_context).lower() or "raw"
     now_ts = _now_iso()
-    entry = {
-        "sku": sku_clean,
-        "amount": amount_val,
-        "grade_context": ctx,
-        "value_kind": "value",
-        "source": "Manual Entry",
-        "note": _clean_str(note),
-        "updated_at": now_ts,
-    }
+    target_skus = _collect_target_skus(sku_clean, propagate_skus)
+
+    def _build_entry(target_sku: str) -> dict[str, Any]:
+        return {
+            "sku": target_sku,
+            "amount": amount_val,
+            "grade_context": ctx,
+            "value_kind": "value",
+            "source": "Manual Entry",
+            "note": _clean_str(note),
+            "updated_at": now_ts,
+        }
 
     target = _resolve_overrides_path(overrides_path)
     lock_path = target.with_suffix(target.suffix + ".lock")
     with _cfg.interprocess_file_lock(lock_path):
         store = _normalize_overrides_payload(_read_json_dict(target))
-        store["manual_values"][sku_clean] = entry
+        for target_sku in target_skus:
+            store["manual_values"][target_sku] = _build_entry(target_sku)
         _write_json_dict(target, store)
 
     base = _extract_record_base_prices(card_record)
@@ -350,24 +413,29 @@ def set_manual_value(
     psa_val = amount_val if "psa" in ctx else base["psa_value"]
     bgs_val = amount_val if "bgs" in ctx else base["bgs_value"]
 
-    record_valuation_snapshot(
-        sku_clean,
-        {
-            "timestamp": now_ts,
-            "raw_value": raw_val,
-            "psa_value": psa_val,
-            "bgs_value": bgs_val,
-            "active_value": amount_val,
-            "value_kind": "value",
-            "source": "Manual Entry",
-            "grade_label": base["grade_label"] or ctx.upper(),
-            "note": _clean_str(note),
-            "card_key": base["card_key"],
-        },
-        force=True,
-        path=history_path,
-    )
-    return dict(entry)
+    for target_sku in target_skus:
+        record_valuation_snapshot(
+            target_sku,
+            {
+                "timestamp": now_ts,
+                "raw_value": raw_val,
+                "psa_value": psa_val,
+                "bgs_value": bgs_val,
+                "active_value": amount_val,
+                "value_kind": "value",
+                "source": "Manual Entry",
+                "grade_label": base["grade_label"] or ctx.upper(),
+                "note": _clean_str(note),
+                "card_key": base["card_key"],
+            },
+            force=True,
+            path=history_path,
+        )
+
+    result = _build_entry(sku_clean)
+    if propagate_skus is not None:
+        result["applied_skus"] = list(target_skus)
+    return result
 
 
 def clear_manual_value(
@@ -421,11 +489,12 @@ def set_custom_comp_card(
     card_record: Optional[dict[str, Any]] = None,
     overrides_path: Optional[Path | str] = None,
     history_path: Optional[Path | str] = None,
+    propagate_skus: Optional[list[str]] = None,
 ) -> dict[str, Any]:
     """
-    Binds a custom comparable card (`comp_spec`) to `sku`, computes
-    `effective_value = round(comp_value * multiplier, 2)`, marks `value_kind="comp"`,
-    `source="Comp: <Card Label>"`, and records a valuation history snapshot.
+    Binds a custom comparable card (`comp_spec`) to `sku` (and any `propagate_skus` atomically),
+    computes `effective_value = round(comp_value * multiplier, 2)`, marks `value_kind="comp"`,
+    `source="Comp: <Card Label>"`, and records valuation history snapshots.
     """
     sku_clean = _clean_str(sku)
     if not sku_clean:
@@ -443,52 +512,60 @@ def set_custom_comp_card(
     label = _format_comp_card_label(comp_spec)
     source = f"Comp: {label}"
     now_ts = _now_iso()
+    target_skus = _collect_target_skus(sku_clean, propagate_skus)
 
-    entry = {
-        "sku": sku_clean,
-        "comp_sku": _clean_str(comp_spec.get("comp_sku")),
-        "set_name": _clean_str(comp_spec.get("set_name")),
-        "subset": _clean_str(comp_spec.get("subset")),
-        "card_number": _clean_str(comp_spec.get("card_number")),
-        "player": _clean_str(comp_spec.get("player")),
-        "parallel": _clean_str(comp_spec.get("parallel")),
-        "grade": _clean_str(comp_spec.get("grade")),
-        "comp_value": comp_val,
-        "multiplier": round(multiplier, 4),
-        "effective_value": effective_value,
-        "card_label": label,
-        "value_kind": "comp",
-        "source": source,
-        "note": _clean_str(comp_spec.get("note")),
-        "updated_at": now_ts,
-    }
+    def _build_entry(target_sku: str) -> dict[str, Any]:
+        return {
+            "sku": target_sku,
+            "comp_sku": _clean_str(comp_spec.get("comp_sku")),
+            "set_name": _clean_str(comp_spec.get("set_name")),
+            "subset": _clean_str(comp_spec.get("subset")),
+            "card_number": _clean_str(comp_spec.get("card_number")),
+            "player": _clean_str(comp_spec.get("player")),
+            "parallel": _clean_str(comp_spec.get("parallel")),
+            "grade": _clean_str(comp_spec.get("grade")),
+            "comp_value": comp_val,
+            "multiplier": round(multiplier, 4),
+            "effective_value": effective_value,
+            "card_label": label,
+            "value_kind": "comp",
+            "source": source,
+            "note": _clean_str(comp_spec.get("note")),
+            "updated_at": now_ts,
+        }
 
     target = _resolve_overrides_path(overrides_path)
     lock_path = target.with_suffix(target.suffix + ".lock")
     with _cfg.interprocess_file_lock(lock_path):
         store = _normalize_overrides_payload(_read_json_dict(target))
-        store["custom_comps"][sku_clean] = entry
+        for target_sku in target_skus:
+            store["custom_comps"][target_sku] = _build_entry(target_sku)
         _write_json_dict(target, store)
 
     base = _extract_record_base_prices(card_record)
-    record_valuation_snapshot(
-        sku_clean,
-        {
-            "timestamp": now_ts,
-            "raw_value": base["raw_value"],
-            "psa_value": base["psa_value"],
-            "bgs_value": base["bgs_value"],
-            "active_value": effective_value,
-            "value_kind": "comp",
-            "source": source,
-            "grade_label": entry["grade"] or base["grade_label"],
-            "note": entry["note"],
-            "card_key": base["card_key"],
-        },
-        force=True,
-        path=history_path,
-    )
-    return dict(entry)
+    primary_entry = _build_entry(sku_clean)
+    for target_sku in target_skus:
+        record_valuation_snapshot(
+            target_sku,
+            {
+                "timestamp": now_ts,
+                "raw_value": base["raw_value"],
+                "psa_value": base["psa_value"],
+                "bgs_value": base["bgs_value"],
+                "active_value": effective_value,
+                "value_kind": "comp",
+                "source": source,
+                "grade_label": primary_entry["grade"] or base["grade_label"],
+                "note": primary_entry["note"],
+                "card_key": base["card_key"],
+            },
+            force=True,
+            path=history_path,
+        )
+
+    if propagate_skus is not None:
+        primary_entry["applied_skus"] = list(target_skus)
+    return primary_entry
 
 
 def clear_custom_comp_card(
@@ -589,9 +666,9 @@ def _build_copy_entry(
     back_file = _get_first(rec, ("Back_File", "back_file"))
     corners_file = _get_first(rec, ("Corners_File", "corners_file"))
 
-    saved_hist = history_norm["skus"].get(sku, []) if sku else []
+    saved_hist = _collect_history_entries(history_norm, sku, card_key)
     if saved_hist:
-        copy_history = [dict(h) for h in saved_hist]
+        copy_history = saved_hist
     else:
         copy_history = [
             {
@@ -687,6 +764,17 @@ def _group_inventory_cards(
         highest = copies_sorted[0]
         raw_count = sum(1 for c in copies_sorted if not c["is_graded"])
         graded_count = sum(1 for c in copies_sorted if c["is_graded"])
+
+        active_copies = [c for c in copies_sorted if _clean_str(c.get("status")).lower() != "sold"]
+        active_copy_count = len(active_copies)
+        valued_active_count = sum(
+            1 for c in active_copies
+            if c.get("active_value") is not None and float(c["active_value"]) > 0
+        )
+        raw_unvalued_active_count = active_copy_count - valued_active_count
+        has_unallocated_siblings = valued_active_count > 0 and raw_unvalued_active_count > 0
+        unvalued_copy_count = raw_unvalued_active_count if has_unallocated_siblings else 0
+
         row = {
             "card_key": card_key,
             "set_name": grp["set_name"],
@@ -695,6 +783,9 @@ def _group_inventory_cards(
             "player": grp["player"],
             "parallel": grp["parallel"],
             "copy_count": len(copies_sorted),
+            "active_copy_count": active_copy_count,
+            "unvalued_copy_count": unvalued_copy_count,
+            "has_unallocated_siblings": has_unallocated_siblings,
             "raw_copy_count": raw_count,
             "graded_copy_count": graded_count,
             "highest_sku": highest["sku"],
@@ -729,11 +820,34 @@ def build_values_comps_list(
 ) -> list[dict[str, Any]]:
     """
     Groups inventory at the card level (Set, Subset, Card #, Player, Parallel),
-    counts raw vs graded copies, applies valuation overrides, identifies the
+    counts raw vs graded copies, computes `active_copy_count`, `unvalued_copy_count`
+    (non-Sold unvalued siblings when at least one active sibling is valued), and
+    `has_unallocated_siblings`, applies valuation overrides, identifies the
     highest-value copy, and returns summary rows for the Values & Comps list view.
     """
     rows, _ = _group_inventory_cards(inventory_records, overrides=overrides, history=history)
     return rows
+
+
+def _normalize_comps_used(raw_comps: Any) -> list[dict[str, Any]]:
+    if not isinstance(raw_comps, list):
+        return []
+    normalized: list[dict[str, Any]] = []
+    for item in raw_comps:
+        if not isinstance(item, Mapping):
+            continue
+        normalized.append(
+            {
+                "title": _clean_str(item.get("title")),
+                "price": _to_float_or_none(item.get("price")),
+                "date": _clean_str(item.get("date")),
+                "grade_bucket": _clean_str(item.get("grade_bucket") or item.get("bucket")),
+                "url": _clean_str(item.get("url")),
+                "source": _clean_str(item.get("source")),
+            }
+        )
+    normalized.sort(key=lambda c: _clean_str(c.get("date")), reverse=True)
+    return normalized
 
 
 def build_values_comps_detail(
@@ -741,10 +855,15 @@ def build_values_comps_detail(
     inventory_records: list[dict[str, Any]],
     overrides: Optional[dict[str, Any]] = None,
     history: Optional[dict[str, Any]] = None,
+    *,
+    provenance: Optional[dict[str, Any]] = None,
+    fallback_card_url: str = "",
+    sources: Optional[list[dict[str, Any]]] = None,
 ) -> dict[str, Any]:
     """
     Builds the card-level Values & Comps detail payload (`card_key`, `card_summary`,
-    `copies` sorted highest-value first, and `navigation` index).
+    `copies` sorted highest-value first, `navigation` index, plus `comps_used`,
+    `direct_url`, `matched_title`, `match_kind`, and enriched `source_links`).
     Accepts either a canonical `card_key` or an individual `sku`.
     """
     rows, groups = _group_inventory_cards(inventory_records, overrides=overrides, history=history)
@@ -769,6 +888,11 @@ def build_values_comps_detail(
             "card_key": lookup,
             "card_summary": None,
             "copies": [],
+            "comps_used": [],
+            "direct_url": "",
+            "matched_title": "",
+            "match_kind": "",
+            "source_links": [],
             "navigation": {
                 "sets": sets,
                 "cards_in_set": [],
@@ -822,10 +946,46 @@ def build_values_comps_detail(
     prev_key = ordered_keys[idx - 1] if idx > 0 else None
     next_key = ordered_keys[idx + 1] if idx + 1 < len(ordered_keys) else None
 
+    prov = provenance if isinstance(provenance, Mapping) else {}
+    comps_used = _normalize_comps_used(prov.get("comps_used"))
+    direct_url = _clean_str(prov.get("direct_url")) or _clean_str(fallback_card_url) or ""
+    matched_title = _clean_str(prov.get("matched_title")) or ""
+    match_kind = _clean_str(prov.get("match_kind")) or ""
+
+    highest_copy = copies[0] if copies else {}
+    rep_card = {
+        "Set": summary.get("set_name", ""),
+        "Subset": summary.get("subset", ""),
+        "Card Number": summary.get("card_number", ""),
+        "Player": summary.get("player", ""),
+        "Parallel": summary.get("parallel", ""),
+        "Raw_Price": summary.get("raw_value"),
+        "PSA_10_Price": summary.get("psa_value"),
+        "BGS_9_5_Price": summary.get("bgs_value"),
+        "Valuation_Source": summary.get("value_source", ""),
+        "Est_Grade": summary.get("est_grade", ""),
+        "Is_Graded": highest_copy.get("is_graded", False),
+        "Grading_Company": highest_copy.get("grading_company", ""),
+        "Graded_Grade": highest_copy.get("graded_grade", ""),
+    }
+    from Core.comp_sources import enrich_source_links_with_quotes
+
+    source_links = enrich_source_links_with_quotes(
+        sources,
+        rep_card,
+        provenance=prov or None,
+        fallback_card_url=fallback_card_url,
+    )
+
     return {
         "card_key": resolved_key,
         "card_summary": summary,
         "copies": copies,
+        "comps_used": comps_used,
+        "direct_url": direct_url,
+        "matched_title": matched_title,
+        "match_kind": match_kind,
+        "source_links": source_links,
         "navigation": {
             "sets": sets,
             "cards_in_set": cards_in_set,

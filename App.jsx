@@ -1,7 +1,7 @@
 // @ts-nocheck
 import React, { useState, useEffect, useMemo, useRef } from 'react';
 
-const APP_VERSION = '0.27.0-beta.5';
+const APP_VERSION = '0.27.0-beta.6';
 
 function isCardGradedRow(card) {
   if (!card || typeof card !== 'object') return false;
@@ -6733,7 +6733,7 @@ function ValuesCompsHistoryChart({ history = [] }) {
   );
 }
 
-function ValuesCompsWorkspace({ skin, inventory, openInventoryEditorForSkus, pushNotification, onInventoryUpdated }) {
+function ValuesCompsWorkspace({ skin, inventory, openInventoryEditorForSkus, pushNotification, onInventoryUpdated, triggerJob }) {
   const [rows, setRows] = useState([]);
   const [filterOpts, setFilterOpts] = useState({ sets: [], subsets: [], sources: [], value_kinds: ['value', 'comp'] });
   const [loadingList, setLoadingList] = useState(false);
@@ -6760,11 +6760,13 @@ function ValuesCompsWorkspace({ skin, inventory, openInventoryEditorForSkus, pus
 
   const [refreshingSku, setRefreshingSku] = useState(false);
   const [lastRefreshDiag, setLastRefreshDiag] = useState(null);
+  const [purgingComps, setPurgingComps] = useState(false);
 
   const [manualModalOpen, setManualModalOpen] = useState(false);
   const [manualAmount, setManualAmount] = useState('');
   const [manualGradeCtx, setManualGradeCtx] = useState('raw');
   const [manualNote, setManualNote] = useState('');
+  const [manualApplyAllCopies, setManualApplyAllCopies] = useState(false);
   const [savingManual, setSavingManual] = useState(false);
 
   const [compModalOpen, setCompModalOpen] = useState(false);
@@ -6780,7 +6782,13 @@ function ValuesCompsWorkspace({ skin, inventory, openInventoryEditorForSkus, pus
     multiplier: '1.0',
     note: '',
   });
+  const [compApplyAllCopies, setCompApplyAllCopies] = useState(false);
   const [savingComp, setSavingComp] = useState(false);
+
+  const unvaluedCardsCount = useMemo(
+    () => rows.filter((r) => !(Number(r.highest_value) > 0) || Number(r.unvalued_copy_count || 0) > 0).length,
+    [rows]
+  );
 
   const fmtMoney = (v) => (v === null || v === undefined || v === '' || Number.isNaN(Number(v)) ? '—' : `$${Number(v).toFixed(2)}`);
 
@@ -6885,6 +6893,82 @@ function ValuesCompsWorkspace({ skin, inventory, openInventoryEditorForSkus, pus
       .finally(() => setRefreshingSku(false));
   };
 
+  const startBulkValuationJob = (title, payloadObj) => {
+    if (typeof triggerJob === 'function') {
+      triggerJob('market_analytics', title, 'refresh_market_valuations', payloadObj);
+      return;
+    }
+    fetch(`${NODE_API_BASE}/jobs/start`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        lane: null,
+        jobType: 'refresh_market_valuations',
+        title,
+        payload: payloadObj,
+        executionMode: 'queue',
+      }),
+    })
+      .then((r) => r.json())
+      .then((res) => {
+        if (res && res.success) {
+          pushNotification('Valuation Job Started', `${title} queued in worker pool.`, 'Market', 'success', { toastOnly: true });
+        } else {
+          pushNotification('Job Start Failed', res?.error || `Could not start ${title}.`, 'Market', 'warning');
+        }
+      })
+      .catch(() => {});
+  };
+
+  const handleValueUnvaluedCards = (closeAudit = false) => {
+    const scopeLabel = setFilter ? ` (${setFilter})` : '';
+    startBulkValuationJob(`Value Unvalued Cards${scopeLabel}`, {
+      unvalued_only: true,
+      fetch_live_web_comps: true,
+      refresh_grading_tiers: true,
+      ...(setFilter ? { set_filter: setFilter } : {}),
+    });
+    if (closeAudit) setAuditModalOpen(false);
+  };
+
+  const handleRefreshExistingValues = () => {
+    const scopeLabel = setFilter ? ` (${setFilter})` : '';
+    startBulkValuationJob(`Refresh Existing Values${scopeLabel}`, {
+      force_refresh: true,
+      fetch_live_web_comps: true,
+      refresh_grading_tiers: true,
+      ...(setFilter ? { set_filter: setFilter } : {}),
+    });
+  };
+
+  const handlePurgeMismatchedComps = () => {
+    if (purgingComps) return;
+    setPurgingComps(true);
+    fetch(`${NODE_API_BASE}/market/action`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'purge_comps' }),
+    })
+      .then((r) => r.json())
+      .then((res) => {
+        if (res && res.success) {
+          fetchList();
+          if (typeof onInventoryUpdated === 'function') onInventoryUpdated();
+          pushNotification(
+            'Mismatched Comps Purged',
+            `Purged bad comp matches and reset ${res.resetCount || 0} inventory SKU(s) to Uncomped.`,
+            'Market',
+            'success',
+            { toastOnly: true }
+          );
+        } else {
+          pushNotification('Purge Failed', res?.error || 'Could not purge mismatched comps.', 'Market', 'warning');
+        }
+      })
+      .catch(() => {})
+      .finally(() => setPurgingComps(false));
+  };
+
   const openManualModalForCopy = (cp) => {
     if (!cp) return;
     setSelectedCopySku(cp.sku);
@@ -6892,6 +6976,7 @@ function ValuesCompsWorkspace({ skin, inventory, openInventoryEditorForSkus, pus
     setManualAmount(existing.amount != null ? String(existing.amount) : (cp.active_value != null ? String(cp.active_value) : ''));
     setManualGradeCtx(existing.grade_context || (cp.is_graded ? `${cp.grading_company || 'PSA'} ${cp.graded_grade || ''}`.trim() : 'raw'));
     setManualNote(existing.note || '');
+    setManualApplyAllCopies(false);
     setManualModalOpen(true);
   };
 
@@ -6908,6 +6993,7 @@ function ValuesCompsWorkspace({ skin, inventory, openInventoryEditorForSkus, pus
         amount: action === 'set' ? Number(manualAmount) : undefined,
         grade_context: manualGradeCtx,
         note: manualNote,
+        apply_to_all_copies: manualApplyAllCopies,
       }),
     })
       .then((r) => r.json())
@@ -6918,7 +7004,9 @@ function ValuesCompsWorkspace({ skin, inventory, openInventoryEditorForSkus, pus
           fetchList();
           pushNotification(
             action === 'clear' ? 'Manual Value Cleared' : 'Manual Value Saved',
-            action === 'clear' ? `Cleared manual override on SKU ${activeCopy.sku}.` : `Set manual value $${Number(manualAmount).toFixed(2)} on SKU ${activeCopy.sku}.`,
+            action === 'clear'
+              ? `Cleared manual override on ${manualApplyAllCopies ? 'all active copies' : `SKU ${activeCopy.sku}`}.`
+              : `Set manual value $${Number(manualAmount).toFixed(2)} on ${manualApplyAllCopies ? 'all active copies' : `SKU ${activeCopy.sku}`}.`,
             'Collection',
             'success',
             { toastOnly: true }
@@ -6947,6 +7035,7 @@ function ValuesCompsWorkspace({ skin, inventory, openInventoryEditorForSkus, pus
       multiplier: cc.multiplier != null ? String(cc.multiplier) : '1.0',
       note: cc.note || '',
     });
+    setCompApplyAllCopies(false);
     setCompModalOpen(true);
   };
 
@@ -6960,6 +7049,7 @@ function ValuesCompsWorkspace({ skin, inventory, openInventoryEditorForSkus, pus
         sku: activeCopy.sku,
         card_key: detail?.card_key || selectedCardKey,
         action,
+        apply_to_all_copies: compApplyAllCopies,
         comp_spec: action === 'set' ? {
           ...compForm,
           comp_value: Number(compForm.comp_value),
@@ -6975,7 +7065,9 @@ function ValuesCompsWorkspace({ skin, inventory, openInventoryEditorForSkus, pus
           fetchList();
           pushNotification(
             action === 'clear' ? 'Custom Comp Cleared' : 'Comp Card Linked',
-            action === 'clear' ? `Cleared custom comp on SKU ${activeCopy.sku}.` : `Linked custom comp to SKU ${activeCopy.sku}.`,
+            action === 'clear'
+              ? `Cleared custom comp on ${compApplyAllCopies ? 'all active copies' : `SKU ${activeCopy.sku}`}.`
+              : `Linked custom comp to ${compApplyAllCopies ? 'all active copies' : `SKU ${activeCopy.sku}`}.`,
             'Collection',
             'success',
             { toastOnly: true }
@@ -7397,48 +7489,174 @@ function ValuesCompsWorkspace({ skin, inventory, openInventoryEditorForSkus, pus
               </div>
             </div>
 
-            {/* COMP & VALUE SOURCES + MATCH DIAGNOSTICS */}
-            <div className={`${skin.cardBg} border ${skin.border} rounded-2xl p-4 space-y-3`}>
-              <h3 className="text-sm font-bold text-white">🔗 Configured Comp &amp; Value Sources</h3>
-              <div className="flex flex-wrap gap-2">
-                {compSources.filter((s) => s.enabled !== false).map((src) => (
-                  <a
-                    key={src.id}
-                    href={src.search_url || src.base_url}
-                    target="_blank"
-                    rel="noreferrer"
-                    className="px-3 py-1.5 rounded-xl bg-slate-950 hover:bg-slate-900 border border-slate-700 text-xs font-semibold text-sky-300 inline-flex items-center gap-1.5"
-                  >
-                    <span>↗ {src.name}</span>
-                    <span className="text-[10px] uppercase px-1.5 py-0.5 rounded bg-slate-800 text-slate-300">{src.source_type || 'comp'}</span>
-                  </a>
-                ))}
-              </div>
-              {lastRefreshDiag && (
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-3 pt-2 border-t border-slate-800 text-xs">
-                  <div className="rounded-xl bg-emerald-950/30 border border-emerald-800/50 p-3 space-y-1">
-                    <div className="font-bold text-emerald-300">✅ Matched Comps ({(lastRefreshDiag.matched_comps || []).length})</div>
-                    {(lastRefreshDiag.matched_comps || []).slice(0, 6).map((m, i) => (
-                      <div key={i} className="text-[11px] text-slate-300 flex justify-between gap-2">
-                        <span className="truncate">{m.title || m.source || 'Matched listing'}</span>
-                        <span className="font-mono text-emerald-300 shrink-0">{fmtMoney(m.price)}</span>
-                      </div>
-                    ))}
-                    {!(lastRefreshDiag.matched_comps || []).length && <div className="text-[11px] text-slate-500">No new matched listings returned.</div>}
+            {/* COMPARABLE SALES USED */}
+            {(() => {
+              const compsUsedList = Array.isArray(detail?.comps_used) && detail.comps_used.length > 0
+                ? detail.comps_used
+                : (Array.isArray(lastRefreshDiag?.matched_comps) ? lastRefreshDiag.matched_comps : []);
+              return (
+                <div className={`${skin.cardBg} border ${skin.border} rounded-2xl p-4 space-y-3`}>
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <h3 className="text-sm font-bold text-white">📊 Comparable Sales Used ({compsUsedList.length})</h3>
+                      {detail?.match_kind && (
+                        <span className="px-2 py-0.5 rounded-full text-[10px] font-bold uppercase bg-sky-950 border border-sky-700 text-sky-200">
+                          {detail.match_kind}
+                        </span>
+                      )}
+                    </div>
+                    {detail?.direct_url && (
+                      <a
+                        href={detail.direct_url}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="px-2.5 py-1 rounded-lg bg-emerald-950/70 hover:bg-emerald-900 border border-emerald-700 text-emerald-200 text-[11px] font-semibold"
+                      >
+                        Open Product Page ↗
+                      </a>
+                    )}
                   </div>
-                  <div className="rounded-xl bg-rose-950/30 border border-rose-800/50 p-3 space-y-1">
-                    <div className="font-bold text-rose-300">🛡️ Rejected Mismatches ({(lastRefreshDiag.rejected_comps || []).length})</div>
-                    {(lastRefreshDiag.rejected_comps || []).slice(0, 6).map((rj, i) => (
-                      <div key={i} className="text-[11px] text-slate-300 flex justify-between gap-2">
-                        <span className="truncate">{rj.title || 'Listing'}</span>
-                        <span className="font-mono text-rose-300 shrink-0">{(rj.rejection_reasons || []).join(', ')}</span>
-                      </div>
-                    ))}
-                    {!(lastRefreshDiag.rejected_comps || []).length && <div className="text-[11px] text-slate-500">No rejected mismatches in last refresh.</div>}
-                  </div>
+                  {compsUsedList.length > 0 ? (
+                    <div className="overflow-x-auto max-h-64 overflow-y-auto rounded-xl border border-slate-800">
+                      <table className="w-full text-left text-[11px]">
+                        <thead className="bg-slate-950 text-slate-400 sticky top-0">
+                          <tr>
+                            <th className="p-2">Listing Title</th>
+                            <th className="p-2">Date</th>
+                            <th className="p-2">Grade</th>
+                            <th className="p-2">Price</th>
+                            <th className="p-2">Source</th>
+                            <th className="p-2 text-right">Link</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-800/80">
+                          {compsUsedList.map((c, idx) => (
+                            <tr key={`${c.url || c.title || idx}-${idx}`} className="hover:bg-slate-900/60">
+                              <td className="p-2 text-slate-200 max-w-[320px] truncate" title={c.title || ''}>{c.title || 'Sold Listing'}</td>
+                              <td className="p-2 font-mono text-slate-400 whitespace-nowrap">{c.date || '—'}</td>
+                              <td className="p-2 font-mono text-amber-300 whitespace-nowrap">{c.grade_bucket || c.bucket || 'Raw'}</td>
+                              <td className="p-2 font-mono font-bold text-emerald-300 whitespace-nowrap">{fmtMoney(c.price)}</td>
+                              <td className="p-2 text-slate-400 whitespace-nowrap">{c.source || c.source_name || 'SportsCardsPro'}</td>
+                              <td className="p-2 text-right whitespace-nowrap">
+                                {c.url ? (
+                                  <a href={c.url} target="_blank" rel="noreferrer" className="text-sky-400 hover:underline font-semibold">
+                                    Open Listing ↗
+                                  </a>
+                                ) : (
+                                  <span className="text-slate-600">—</span>
+                                )}
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  ) : (
+                    <div className="rounded-xl bg-slate-950/70 border border-slate-800 p-3 text-xs text-slate-400">
+                      {activeCopy.manual_override
+                        ? 'Current valuation uses a Manual Entry override rather than raw completed sales.'
+                        : activeCopy.custom_comp
+                          ? 'Current valuation uses a linked Custom Comp card rather than raw completed sales.'
+                          : detail?.direct_url
+                            ? 'Current valuation comes from the verified Price Guide card page (no individual completed-auction rows recorded yet).'
+                            : 'No individual sold comps recorded yet. Click "Refresh Value" above to pull live verified comps.'}
+                    </div>
+                  )}
                 </div>
-              )}
-            </div>
+              );
+            })()}
+
+            {/* COMP & VALUE SOURCES + MATCH DIAGNOSTICS */}
+            {(() => {
+              const sourceLinksList = (Array.isArray(detail?.source_links) && detail.source_links.length > 0)
+                ? detail.source_links
+                : compSources;
+              return (
+                <div className={`${skin.cardBg} border ${skin.border} rounded-2xl p-4 space-y-3`}>
+                  <div className="flex items-center justify-between gap-2">
+                    <h3 className="text-sm font-bold text-white">🔗 Configured Comp &amp; Value Sources</h3>
+                    <span className="text-[11px] text-slate-400">Direct product links with inline values when fetched</span>
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
+                    {sourceLinksList.filter((s) => s.enabled !== false).map((src) => {
+                      const hasQuote = Boolean(src.has_direct_quote);
+                      const href = src.direct_url || src.effective_url || src.url || src.search_url || src.base_url;
+                      const quoteParts = [];
+                      if (src.raw_value != null && !Number.isNaN(Number(src.raw_value))) quoteParts.push(`Raw ${fmtMoney(src.raw_value)}`);
+                      if (src.psa_value != null && !Number.isNaN(Number(src.psa_value))) quoteParts.push(`PSA ${fmtMoney(src.psa_value)}`);
+                      if (src.bgs_value != null && !Number.isNaN(Number(src.bgs_value))) quoteParts.push(`BGS ${fmtMoney(src.bgs_value)}`);
+                      return (
+                        <a
+                          key={src.id}
+                          href={href}
+                          target="_blank"
+                          rel="noreferrer"
+                          className={`p-3 rounded-xl border transition flex flex-col justify-between gap-1.5 ${
+                            hasQuote
+                              ? 'bg-emerald-950/35 hover:bg-emerald-950/60 border-emerald-700/70 text-emerald-100'
+                              : 'bg-slate-950 hover:bg-slate-900 border-slate-700 text-sky-300'
+                          }`}
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-xs font-bold truncate">{src.name}</span>
+                            <div className="flex items-center gap-1 shrink-0">
+                              {hasQuote && src.match_kind && (
+                                <span className="text-[9.5px] uppercase px-1.5 py-0.5 rounded bg-emerald-900/80 border border-emerald-600/60 text-emerald-200 font-bold">
+                                  {src.match_kind}
+                                </span>
+                              )}
+                              <span className="text-[10px] uppercase px-1.5 py-0.5 rounded bg-slate-800 text-slate-300">
+                                {hasQuote ? 'Direct ↗' : 'Search ↗'}
+                              </span>
+                            </div>
+                          </div>
+                          {hasQuote && quoteParts.length > 0 ? (
+                            <div className="text-[11px] font-mono font-bold text-emerald-300">
+                              {quoteParts.join(' • ')}
+                              {Number(src.comp_count || 0) > 0 && (
+                                <span className="ml-1.5 text-[10px] text-slate-400 font-normal">({src.comp_count} comps)</span>
+                              )}
+                            </div>
+                          ) : (
+                            <div className="text-[11px] text-slate-400">
+                              {hasQuote ? 'Verified direct card page' : `Search ${src.source_type || 'comp'} listings`}
+                            </div>
+                          )}
+                        </a>
+                      );
+                    })}
+                  </div>
+                  {lastRefreshDiag && (
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-3 pt-2 border-t border-slate-800 text-xs">
+                      <div className="rounded-xl bg-emerald-950/30 border border-emerald-800/50 p-3 space-y-1">
+                        <div className="font-bold text-emerald-300">✅ Matched Comps ({(lastRefreshDiag.matched_comps || []).length})</div>
+                        {(lastRefreshDiag.matched_comps || []).slice(0, 6).map((m, i) => (
+                          <div key={i} className="text-[11px] text-slate-300 flex justify-between gap-2">
+                            {m.url ? (
+                              <a href={m.url} target="_blank" rel="noreferrer" className="truncate text-sky-300 hover:underline">{m.title || m.source || 'Matched listing'}</a>
+                            ) : (
+                              <span className="truncate">{m.title || m.source || 'Matched listing'}</span>
+                            )}
+                            <span className="font-mono text-emerald-300 shrink-0">{fmtMoney(m.price)}</span>
+                          </div>
+                        ))}
+                        {!(lastRefreshDiag.matched_comps || []).length && <div className="text-[11px] text-slate-500">No new matched listings returned.</div>}
+                      </div>
+                      <div className="rounded-xl bg-rose-950/30 border border-rose-800/50 p-3 space-y-1">
+                        <div className="font-bold text-rose-300">🛡️ Rejected Mismatches ({(lastRefreshDiag.rejected_comps || []).length})</div>
+                        {(lastRefreshDiag.rejected_comps || []).slice(0, 6).map((rj, i) => (
+                          <div key={i} className="text-[11px] text-slate-300 flex justify-between gap-2">
+                            <span className="truncate">{rj.title || 'Listing'}</span>
+                            <span className="font-mono text-rose-300 shrink-0">{(rj.rejection_reasons || []).join(', ')}</span>
+                          </div>
+                        ))}
+                        {!(lastRefreshDiag.rejected_comps || []).length && <div className="text-[11px] text-slate-500">No rejected mismatches in last refresh.</div>}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              );
+            })()}
           </div>
         )}
 
@@ -7469,6 +7687,17 @@ function ValuesCompsWorkspace({ skin, inventory, openInventoryEditorForSkus, pus
                   <label className="block text-slate-400 mb-1">Note</label>
                   <input value={manualNote} onChange={(e) => setManualNote(e.target.value)} placeholder="e.g. Recent card show offer / auction comp" className="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-1.5" />
                 </div>
+                {(copies || []).length > 1 && (
+                  <label className="flex items-center gap-2 pt-1 text-slate-300 cursor-pointer select-none">
+                    <input
+                      type="checkbox"
+                      checked={manualApplyAllCopies}
+                      onChange={(e) => setManualApplyAllCopies(e.target.checked)}
+                      className="rounded border-slate-600 bg-slate-950"
+                    />
+                    <span>Apply to all active copies of this card ({copies.length} copies)</span>
+                  </label>
+                )}
               </div>
               <div className="flex items-center justify-between gap-2 pt-2">
                 {activeCopy.manual_override ? (
@@ -7553,6 +7782,17 @@ function ValuesCompsWorkspace({ skin, inventory, openInventoryEditorForSkus, pus
                   <label className="block text-slate-400 mb-0.5">Note</label>
                   <input value={compForm.note} onChange={(e) => setCompForm((p) => ({ ...p, note: e.target.value }))} placeholder="Why this comp card is comparable" className="w-full bg-slate-950 border border-slate-700 rounded-xl px-2.5 py-1.5" />
                 </div>
+                {(copies || []).length > 1 && (
+                  <label className="col-span-2 flex items-center gap-2 pt-1 text-slate-300 cursor-pointer select-none">
+                    <input
+                      type="checkbox"
+                      checked={compApplyAllCopies}
+                      onChange={(e) => setCompApplyAllCopies(e.target.checked)}
+                      className="rounded border-slate-600 bg-slate-950"
+                    />
+                    <span>Apply to all active copies of this card ({copies.length} copies)</span>
+                  </label>
+                )}
               </div>
               <div className="flex items-center justify-between gap-2 pt-2">
                 {activeCopy.custom_comp ? (
@@ -7606,7 +7846,32 @@ function ValuesCompsWorkspace({ skin, inventory, openInventoryEditorForSkus, pus
               Showing highest-value copy per card. Click any row for Grid &amp; Deep-Dive copy valuation details.
             </p>
           </div>
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => handleValueUnvaluedCards(false)}
+              className="px-3 py-1.5 rounded-xl bg-emerald-700 hover:bg-emerald-600 text-white text-xs font-bold"
+              title="Fetch live comps only for cards currently missing a value"
+            >
+              🔍 Value Unvalued Cards{unvaluedCardsCount > 0 ? ` (${unvaluedCardsCount})` : ''}
+            </button>
+            <button
+              type="button"
+              onClick={handleRefreshExistingValues}
+              className={`px-3 py-1.5 rounded-xl text-xs font-bold ${skin.accentBtn}`}
+              title={setFilter ? `Force-refresh valuations for ${setFilter}` : 'Force-refresh valuations across active inventory'}
+            >
+              🔄 Refresh Existing Values{setFilter ? ' (Set)' : ''}
+            </button>
+            <button
+              type="button"
+              disabled={purgingComps}
+              onClick={handlePurgeMismatchedComps}
+              className="px-3 py-1.5 rounded-xl bg-rose-950/80 hover:bg-rose-900 border border-rose-700 text-rose-200 text-xs font-bold disabled:opacity-50"
+              title="Evict mismatched cached comps and reset affected SKUs to Uncomped"
+            >
+              {purgingComps ? '⏳ Purging...' : '🧹 Purge Mismatched Comps'}
+            </button>
             <button
               type="button"
               onClick={runCompAudit}
@@ -7690,7 +7955,17 @@ function ValuesCompsWorkspace({ skin, inventory, openInventoryEditorForSkus, pus
                   <td className="p-2.5 font-mono text-sky-300">#{r.card_number}</td>
                   <td className="p-2.5 font-bold text-white">{r.player}</td>
                   <td className="p-2.5 font-mono text-center">
-                    <span className="px-2 py-0.5 rounded-full bg-slate-900 border border-slate-700 text-cyan-300 font-bold">{r.copy_count}</span>
+                    <div className="inline-flex items-center gap-1.5">
+                      <span className="px-2 py-0.5 rounded-full bg-slate-900 border border-slate-700 text-cyan-300 font-bold">{r.copy_count}</span>
+                      {Number(r.unvalued_copy_count || 0) > 0 && (
+                        <span
+                          className="px-1.5 py-0.5 rounded-full bg-amber-950/80 border border-amber-700/80 text-amber-300 text-[10px] font-semibold whitespace-nowrap"
+                          title="Active sibling copies missing valuation"
+                        >
+                          {r.unvalued_copy_count}/{r.active_copy_count || r.copy_count} unvalued
+                        </span>
+                      )}
+                    </div>
                   </td>
                   <td className="p-2.5 font-mono text-amber-300 font-semibold">{r.est_grade || 'Raw'}</td>
                   <td className="p-2.5 font-mono text-emerald-300">{fmtMoney(r.raw_value)}</td>
@@ -7713,9 +7988,20 @@ function ValuesCompsWorkspace({ skin, inventory, openInventoryEditorForSkus, pus
       {auditModalOpen && (
         <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4">
           <div className={`${skin.cardBg} border ${skin.border} rounded-2xl p-5 w-full max-w-2xl max-h-[82vh] flex flex-col gap-3 shadow-2xl`}>
-            <div className="flex items-center justify-between">
+            <div className="flex items-center justify-between gap-2">
               <h3 className="text-sm font-bold text-amber-300">🛡️ Comp &amp; Value Accuracy Audit</h3>
-              <button type="button" onClick={() => setAuditModalOpen(false)} className="text-slate-400 hover:text-white text-sm">✕</button>
+              <div className="flex items-center gap-2">
+                {auditData && Number(auditData.missing_value_count || 0) > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => handleValueUnvaluedCards(true)}
+                    className="px-2.5 py-1 rounded-lg bg-emerald-700 hover:bg-emerald-600 text-white text-xs font-bold"
+                  >
+                    🔍 Value Unvalued Cards ({auditData.missing_value_count})
+                  </button>
+                )}
+                <button type="button" onClick={() => setAuditModalOpen(false)} className="text-slate-400 hover:text-white text-sm">✕</button>
+              </div>
             </div>
             {auditLoading ? (
               <div className="py-10 text-center text-xs text-slate-400">Scanning inventory valuations...</div>
@@ -7752,11 +8038,17 @@ function ValuesCompsWorkspace({ skin, inventory, openInventoryEditorForSkus, pus
                         <div className="min-w-0">
                           <div className="font-bold text-white truncate">
                             <span className="font-mono text-sky-300 mr-1.5">{w.sku}</span>
-                            {w.set_name} #{w.card_number} {w.player}
+                            {[w.set_name || w.set || '', w.card_number ? `#${w.card_number}` : '', w.player || ''].filter(Boolean).join(' ')}
                           </div>
                           <div className="text-[11px] text-slate-400">{w.message}</div>
                         </div>
-                        <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold uppercase shrink-0 ${w.severity === 'high' || w.severity === 'error' ? 'bg-rose-950 text-rose-300 border border-rose-700' : 'bg-amber-950 text-amber-300 border border-amber-700'}`}>
+                        <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold uppercase shrink-0 ${
+                          w.severity === 'high' || w.severity === 'error'
+                            ? 'bg-rose-950 text-rose-300 border border-rose-700'
+                            : w.severity === 'info'
+                              ? 'bg-sky-950 text-sky-300 border border-sky-700'
+                              : 'bg-amber-950 text-amber-300 border border-amber-700'
+                        }`}>
                           {w.issue_type}
                         </span>
                       </div>
@@ -20560,6 +20852,7 @@ export default function App() {
                 inventory={inventory}
                 openInventoryEditorForSkus={openInventoryEditorForSkus}
                 pushNotification={pushNotification}
+                triggerJob={triggerJob}
                 onInventoryUpdated={() => {
                   fetch(`${NODE_API_BASE}/inventory`)
                     .then((r) => r.json())

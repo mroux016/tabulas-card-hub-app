@@ -100,6 +100,7 @@ TRACKED_APP_FILES = [
     "Core/neural_vision.py",
     "Core/vision_grader.py",
     "Core/market_engine.py",
+    "Core/comp_provenance.py",
     "Core/sales_engine.py",
     "Core/bookkeeping_assets.py",
     "Core/marketplace_hub.py",

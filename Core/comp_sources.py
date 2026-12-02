@@ -386,3 +386,143 @@ def build_source_search_url(source: Mapping[str, Any], card: Mapping[str, Any]) 
         if placeholder in url:
             url = url.replace(placeholder, encoded)
     return url
+
+
+def _is_valid_http_url(url: Any) -> str:
+    s = str(url or "").strip()
+    if s.lower().startswith(("http://", "https://")):
+        return s
+    return ""
+
+
+def _to_float_or_none(val: Any) -> Optional[float]:
+    if val is None or isinstance(val, bool):
+        return None
+    s = str(val).strip().replace("$", "").replace(",", "")
+    if not s or s.lower() in ("nan", "none", "<na>", "null"):
+        return None
+    try:
+        num = float(s)
+    except (TypeError, ValueError):
+        return None
+    if num != num:
+        return None
+    return round(num, 2)
+
+
+def _normalize_source_quotes_map(raw_quotes: Any) -> dict[str, dict[str, Any]]:
+    """Normalizes `provenance['source_quotes']` whether passed as a dict or list of dicts."""
+    result: dict[str, dict[str, Any]] = {}
+    if isinstance(raw_quotes, Mapping):
+        for key, val in raw_quotes.items():
+            if not isinstance(val, Mapping):
+                continue
+            sid = str(val.get("source_id") or val.get("id") or key or "").strip().lower()
+            if sid:
+                result[sid] = dict(val)
+            sname = str(val.get("source_name") or val.get("name") or "").strip().lower()
+            if sname and sname not in result:
+                result[sname] = dict(val)
+    elif isinstance(raw_quotes, list):
+        for item in raw_quotes:
+            if not isinstance(item, Mapping):
+                continue
+            sid = str(item.get("source_id") or item.get("id") or "").strip().lower()
+            sname = str(item.get("source_name") or item.get("name") or "").strip().lower()
+            key = sid or _slugify_source_id(sname)
+            if key:
+                result[key] = dict(item)
+            if sname and sname not in result:
+                result[sname] = dict(item)
+    return result
+
+
+def enrich_source_links_with_quotes(
+    sources: Optional[list[dict[str, Any]]],
+    card: Mapping[str, Any],
+    provenance: Optional[Mapping[str, Any]] = None,
+    fallback_card_url: str = "",
+) -> list[dict[str, Any]]:
+    """
+    Enriches enabled comp/value sources with inline per-source quotes and direct URLs
+    from `provenance` (and `fallback_card_url` for SportsCardsPro when available).
+    """
+    if sources is None:
+        source_list = load_comp_sources()
+    else:
+        source_list = [dict(s) for s in sources if isinstance(s, Mapping)]
+
+    enabled_sources = [s for s in source_list if bool(s.get("enabled", True))]
+    enabled_sources.sort(
+        key=lambda s: (
+            int(s.get("priority", 9999) or 9999),
+            str(s.get("id") or "").strip().lower(),
+        )
+    )
+
+    prov = provenance if isinstance(provenance, Mapping) else {}
+    quotes_map = _normalize_source_quotes_map(prov.get("source_quotes"))
+    valid_fallback_url = _is_valid_http_url(fallback_card_url)
+
+    val_source_str = _card_field(card, "Valuation_Source", "value_source", "valuation_source").lower()
+    is_scp_card_source = any(tok in val_source_str for tok in ("sportscardspro", "scp", "median comp"))
+
+    enriched: list[dict[str, Any]] = []
+    for src in enabled_sources:
+        src_id = str(src.get("id") or "").strip().lower()
+        src_name = str(src.get("name") or src_id).strip()
+        src_type = str(src.get("source_type") or "comp").strip().lower()
+        search_url = build_source_search_url(src, card)
+
+        quote = quotes_map.get(src_id) or quotes_map.get(src_name.lower())
+        direct_url = _is_valid_http_url(quote.get("direct_url")) if quote else ""
+        raw_val = _to_float_or_none(quote.get("raw_value")) if quote else None
+        psa_val = _to_float_or_none(quote.get("psa_value")) if quote else None
+        bgs_val = _to_float_or_none(quote.get("bgs_value")) if quote else None
+        fetched_at = str(quote.get("fetched_at") or "").strip() if quote else ""
+        match_kind = str(quote.get("match_kind") or "").strip() if quote else ""
+        try:
+            comp_count = int(quote.get("comp_count") or 0) if quote else 0
+        except (TypeError, ValueError):
+            comp_count = 0
+
+        if src_id == "sportscardspro":
+            if not direct_url and valid_fallback_url:
+                direct_url = valid_fallback_url
+            if quote is None and valid_fallback_url and is_scp_card_source:
+                raw_val = _to_float_or_none(card.get("Raw_Price") or card.get("raw_value"))
+                psa_10 = _to_float_or_none(card.get("PSA_10_Price"))
+                psa_9 = _to_float_or_none(card.get("PSA_9_Price"))
+                est_psa = _to_float_or_none(card.get("Est_Graded_PSA") or card.get("psa_value"))
+                psa_val = psa_10 if psa_10 is not None else (est_psa if est_psa is not None else psa_9)
+                bgs_val = _to_float_or_none(
+                    card.get("BGS_9_5_Price") or card.get("Est_Graded_BGS") or card.get("bgs_value")
+                )
+
+        effective_url = direct_url or search_url
+        has_direct_quote = bool(
+            direct_url or raw_val is not None or psa_val is not None or bgs_val is not None
+        )
+
+        enriched.append(
+            {
+                "id": src_id,
+                "name": src_name,
+                "source_type": src_type,
+                "search_url": search_url,
+                "direct_url": direct_url,
+                "effective_url": effective_url,
+                "url": effective_url,
+                "has_direct_quote": has_direct_quote,
+                "raw_value": raw_val,
+                "psa_value": psa_val,
+                "bgs_value": bgs_val,
+                "fetched_at": fetched_at,
+                "match_kind": match_kind,
+                "comp_count": comp_count,
+                "supports_raw": bool(src.get("supports_raw", True)),
+                "supports_graded": bool(src.get("supports_graded", True)),
+            }
+        )
+
+    return enriched

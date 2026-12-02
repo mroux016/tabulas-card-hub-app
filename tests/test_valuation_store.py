@@ -301,3 +301,293 @@ def test_list_highest_value_copy_mixed_raw_psa_bgs_and_detail_navigation(isolate
     assert nav["prev_card_key"] is None
     assert nav["next_card_key"] == rows[1]["card_key"]
     assert nav["total_cards"] == 3
+
+
+def test_enrich_source_links_with_quotes_and_fallback_url(isolated_data_dir: Path):
+    from Core.comp_sources import enrich_source_links_with_quotes
+
+    sources = [
+        {
+            "id": "ebay_sold",
+            "name": "eBay Sold",
+            "search_url_template": "https://www.ebay.com/sch/i.html?_nkw={query}",
+            "enabled": True,
+            "priority": 3,
+            "source_type": "comp",
+        },
+        {
+            "id": "sportscardspro",
+            "name": "SportsCardsPro",
+            "search_url_template": "https://www.sportscardspro.com/search-products?q={query}",
+            "enabled": True,
+            "priority": 1,
+            "source_type": "value",
+        },
+        {
+            "id": "disabled_src",
+            "name": "Disabled Source",
+            "search_url_template": "https://example.com?q={query}",
+            "enabled": False,
+            "priority": 2,
+            "source_type": "comp",
+        },
+    ]
+    card = {
+        "Set": "2024 Topps",
+        "Subset": "Base",
+        "Card Number": "1",
+        "Player": "Aaron Judge",
+        "Raw_Price": "15.00",
+        "PSA_10_Price": "85.00",
+        "BGS_9_5_Price": "70.00",
+        "Valuation_Source": "Verified SCP Exact",
+    }
+    prov = {
+        "source_quotes": {
+            "sportscardspro": {
+                "source_id": "sportscardspro",
+                "source_name": "SportsCardsPro",
+                "raw_value": 16.5,
+                "psa_value": 90.0,
+                "bgs_value": 75.0,
+                "direct_url": "https://www.sportscardspro.com/game/baseball-cards-2024-topps/aaron-judge-1",
+                "fetched_at": "2026-12-01T12:00:00Z",
+                "match_kind": "EXACT",
+                "comp_count": 4,
+            }
+        }
+    }
+
+    links = enrich_source_links_with_quotes(sources, card, provenance=prov)
+    assert [l["id"] for l in links] == ["sportscardspro", "ebay_sold"]
+
+    scp = links[0]
+    assert scp["has_direct_quote"] is True
+    assert scp["raw_value"] == 16.5
+    assert scp["psa_value"] == 90.0
+    assert scp["bgs_value"] == 75.0
+    assert scp["direct_url"] == "https://www.sportscardspro.com/game/baseball-cards-2024-topps/aaron-judge-1"
+    assert scp["effective_url"] == scp["direct_url"]
+    assert scp["url"] == scp["direct_url"]
+    assert scp["comp_count"] == 4
+
+    ebay = links[1]
+    assert ebay["has_direct_quote"] is False
+    assert ebay["direct_url"] == ""
+    assert ebay["effective_url"] == ebay["search_url"]
+    assert ebay["raw_value"] is None
+
+    # Fallback card_url populates SportsCardsPro direct_url and card prices when no quote exists
+    links_fallback = enrich_source_links_with_quotes(
+        sources,
+        card,
+        provenance={"source_quotes": []},
+        fallback_card_url="https://www.sportscardspro.com/game/baseball-cards-2024-topps/aaron-judge-1",
+    )
+    scp_fb = links_fallback[0]
+    assert scp_fb["has_direct_quote"] is True
+    assert scp_fb["direct_url"] == "https://www.sportscardspro.com/game/baseball-cards-2024-topps/aaron-judge-1"
+    assert scp_fb["effective_url"] == scp_fb["direct_url"]
+    assert scp_fb["raw_value"] == 15.0
+    assert scp_fb["psa_value"] == 85.0
+    assert scp_fb["bgs_value"] == 70.0
+    # Never fabricate values for other sources
+    assert links_fallback[1]["raw_value"] is None
+
+
+def test_list_unvalued_siblings_ignores_sold_and_all_unvalued(isolated_data_dir: Path):
+    inventory = [
+        # Group 1: 2 valued active, 1 unvalued active, 1 unvalued Sold -> unvalued_copy_count == 1
+        {
+            "SKU": "JDG-1",
+            "Set": "2024 Topps",
+            "Subset": "Base",
+            "Card Number": "1",
+            "Player": "Aaron Judge",
+            "Raw_Price": "12.00",
+            "Status": "In Stock",
+        },
+        {
+            "SKU": "JDG-2",
+            "Set": "2024 Topps",
+            "Subset": "Base",
+            "Card Number": "1",
+            "Player": "Aaron Judge",
+            "Raw_Price": "12.00",
+            "Status": "In Stock",
+        },
+        {
+            "SKU": "JDG-3",
+            "Set": "2024 Topps",
+            "Subset": "Base",
+            "Card Number": "1",
+            "Player": "Aaron Judge",
+            "Raw_Price": "",
+            "Valuation_Source": "Uncomped",
+            "Status": "In Stock",
+        },
+        {
+            "SKU": "JDG-4-SOLD",
+            "Set": "2024 Topps",
+            "Subset": "Base",
+            "Card Number": "1",
+            "Player": "Aaron Judge",
+            "Raw_Price": "",
+            "Status": "Sold",
+        },
+        # Group 2: ALL active copies unvalued -> has_unallocated_siblings == False, unvalued_copy_count == 0
+        {
+            "SKU": "UNV-1",
+            "Set": "2024 Topps",
+            "Subset": "Base",
+            "Card Number": "2",
+            "Player": "Juan Soto",
+            "Raw_Price": "",
+            "Status": "In Stock",
+        },
+        {
+            "SKU": "UNV-2",
+            "Set": "2024 Topps",
+            "Subset": "Base",
+            "Card Number": "2",
+            "Player": "Juan Soto",
+            "Raw_Price": "",
+            "Status": "In Stock",
+        },
+    ]
+
+    rows = vs.build_values_comps_list(inventory)
+    by_player = {r["player"]: r for r in rows}
+
+    judge = by_player["Aaron Judge"]
+    assert judge["copy_count"] == 4
+    assert judge["active_copy_count"] == 3
+    assert judge["unvalued_copy_count"] == 1
+    assert judge["has_unallocated_siblings"] is True
+
+    soto = by_player["Juan Soto"]
+    assert soto["active_copy_count"] == 2
+    assert soto["unvalued_copy_count"] == 0
+    assert soto["has_unallocated_siblings"] is False
+
+
+def test_detail_surfaces_provenance_comps_used_and_enriched_sources(isolated_data_dir: Path):
+    inventory = [
+        {
+            "SKU": "OLS-1",
+            "Set": "2026 Topps Allen & Ginter",
+            "Subset": "Mini",
+            "Card Number": "254",
+            "Player": "Matt Olson",
+            "Raw_Price": "4.50",
+            "Valuation_Source": "Verified SCP Exact",
+            "Status": "In Stock",
+        }
+    ]
+    provenance = {
+        "direct_url": "https://www.sportscardspro.com/game/baseball-cards-2026-topps-allen-&-ginter/matt-olson-mini-254",
+        "matched_title": "Matt Olson [Mini] #254",
+        "match_kind": "EXACT",
+        "comps_used": [
+            {
+                "title": "Matt Olson Mini #254",
+                "price": 4.00,
+                "date": "2026-11-10",
+                "grade_bucket": "raw",
+                "url": "https://www.ebay.com/itm/111",
+                "source": "eBay",
+            },
+            {
+                "title": "Matt Olson Mini #254 Lot",
+                "price": 5.00,
+                "date": "2026-11-28",
+                "grade_bucket": "raw",
+                "url": "https://www.ebay.com/itm/222",
+                "source": "eBay",
+            },
+        ],
+        "source_quotes": {
+            "sportscardspro": {
+                "source_id": "sportscardspro",
+                "raw_value": 4.50,
+                "direct_url": "https://www.sportscardspro.com/game/baseball-cards-2026-topps-allen-&-ginter/matt-olson-mini-254",
+                "comp_count": 2,
+            }
+        },
+    }
+
+    detail = vs.build_values_comps_detail("OLS-1", inventory, provenance=provenance)
+    assert detail["direct_url"] == provenance["direct_url"]
+    assert detail["matched_title"] == "Matt Olson [Mini] #254"
+    assert detail["match_kind"] == "EXACT"
+    assert [c["date"] for c in detail["comps_used"]] == ["2026-11-28", "2026-11-10"]
+    assert len(detail["source_links"]) >= 1
+    scp_link = next(s for s in detail["source_links"] if s["id"] == "sportscardspro")
+    assert scp_link["raw_value"] == 4.50
+    assert scp_link["effective_url"] == provenance["direct_url"]
+
+    missing_detail = vs.build_values_comps_detail("NONEXISTENT-SKU", inventory, provenance=provenance)
+    assert missing_detail["comps_used"] == []
+    assert missing_detail["direct_url"] == ""
+    assert missing_detail["source_links"] == []
+
+
+def test_history_card_key_sharing_across_siblings(isolated_data_dir: Path):
+    card_key = "2024 topps|base|1|aaron judge|"
+    vs.record_valuation_snapshot(
+        "JDG-1",
+        {
+            "timestamp": "2026-11-01T10:00:00+00:00",
+            "active_value": 10.0,
+            "source": "Market Valuation",
+            "card_key": card_key,
+        },
+    )
+    vs.record_valuation_snapshot(
+        "JDG-2",
+        {
+            "timestamp": "2026-11-15T10:00:00+00:00",
+            "active_value": 14.0,
+            "source": "Manual Entry",
+        },
+    )
+
+    # JDG-2 sees both its own manual snapshot and JDG-1's card_key snapshot
+    hist_2 = vs.get_valuation_history("JDG-2", card_key=card_key)
+    assert [h["active_value"] for h in hist_2] == [10.0, 14.0]
+    assert [h["timestamp"] for h in hist_2] == [
+        "2026-11-01T10:00:00+00:00",
+        "2026-11-15T10:00:00+00:00",
+    ]
+
+
+def test_propagate_skus_for_manual_and_custom_comp(isolated_data_dir: Path):
+    res_man = vs.set_manual_value(
+        "SIB-1",
+        25.0,
+        grade_context="raw",
+        note="Propagated",
+        propagate_skus=["SIB-2", "SIB-3", "SIB-1", ""],
+    )
+    assert res_man["applied_skus"] == ["SIB-1", "SIB-2", "SIB-3"]
+    ov = vs.load_valuation_overrides()
+    assert ov["manual_values"]["SIB-1"]["amount"] == 25.0
+    assert ov["manual_values"]["SIB-2"]["amount"] == 25.0
+    assert ov["manual_values"]["SIB-3"]["amount"] == 25.0
+    assert len(vs.get_valuation_history("SIB-2")) == 1
+
+    res_comp = vs.set_custom_comp_card(
+        "SIB-1",
+        {
+            "player": "Aaron Judge",
+            "card_number": "1",
+            "comp_value": 50.0,
+            "multiplier": 0.9,
+        },
+        propagate_skus=["SIB-2"],
+    )
+    assert res_comp["applied_skus"] == ["SIB-1", "SIB-2"]
+    ov2 = vs.load_valuation_overrides()
+    assert ov2["custom_comps"]["SIB-1"]["effective_value"] == 45.0
+    assert ov2["custom_comps"]["SIB-2"]["effective_value"] == 45.0
+    assert len(vs.get_valuation_history("SIB-2")) == 2

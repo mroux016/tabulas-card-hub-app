@@ -10,11 +10,11 @@ import smtplib
 import subprocess
 import sys
 import time
-from datetime import datetime
+from datetime import datetime, timezone
 from email.message import EmailMessage
 from pathlib import Path
 from typing import Callable, Optional
-from urllib.parse import quote
+from urllib.parse import quote, urljoin
 
 import numpy as np
 import pandas as pd
@@ -63,6 +63,13 @@ from Core.config import (
     norm,
     strip_accents,
 )
+from Core.comp_provenance import prune_comp_provenance, upsert_card_provenance
+from Core.comp_validator import (
+    _contains_token_phrase,
+    compare_variant_tokens,
+    normalize_variant_tokens,
+)
+from Core.graded_cards import is_card_graded
 from Core.rate_learner import get_rate_learner
 
 
@@ -469,32 +476,43 @@ def resolve_grading_tier_fee(
 # 2. CARD VALUES & GRADE-LEVEL COMPS ENGINE (SPORTSCARDSPRO / 130POINT)
 # ==============================================================================
 _SCP_NON_BASE_SLUG_TOKENS = (
-    "tin-type", "tintype", "mini", "oversized", "jumbo", "box-loader", "boxloader",
-    "box-topper", "tall-boy", "silver-portrait", "foil-filigree", "filigree",
-    "framed", "relic", "autograph", "auto", "chrome", "black-border", "gold-border",
-    "no-number", "brooklyn-back", "ag-back", "a&g-back", "wood", "metal", "cloth",
-    "silk", "rip-card", "glossy", "superfractor", "printing-plate", "refractor",
+    "stained-glass", "stained", "glass", "unripped", "ripped", "rip-card", "double-rip",
+    "bazooka", "a&g-back", "ag-back", "brooklyn-back", "black-border", "gold-border",
+    "extended", "hot-box", "hotbox", "glow-in-the-dark", "xray", "x-ray", "nno",
+    "no-number", "in-action", "golden-mirror", "true-photo", "vintage-stock",
+    "printing-plate", "1-of-1", "black-finite", "gold-vinyl", "pulsar", "raywave",
+    "foil-filigree", "wood", "metal", "chrome", "gold", "mini",
+    "tin-type", "tintype", "oversized", "jumbo", "box-loader", "boxloader",
+    "box-topper", "tall-boy", "silver-portrait", "filigree",
+    "framed", "relic", "autograph", "auto", "cloth",
+    "silk", "glossy", "superfractor", "refractor",
     "x-fractor", "xfractor", "logofractor", "frozenfractor", "foilfractor", "prizm", "prism",
     "holo-foil", "holofoil", "rainbow-foil", "foil", "diamante", "confetti", "spring-training", "companion",
-    "golden-mirror", "true-photo", "image-variation", "design-variation", "img-var", "ssp", "sp",
-    "short-print", "clear", "acetate", "canvas", "first-card", "vintage-stock", "independence-day",
-    "mothers-day", "fathers-day", "memorial-day", "camo", "black-finite", "gold-vinyl",
-    "wave", "shimmer", "mojo", "sonar", "speckle", "pulsar", "raywave", "1-of-1",
-    "blue", "green", "orange", "purple", "red", "pink", "aqua", "yellow", "gold", "black",
+    "image-variation", "design-variation", "img-var", "ssp", "sp",
+    "short-print", "clear", "acetate", "canvas", "first-card", "independence-day",
+    "mothers-day", "fathers-day", "memorial-day", "camo",
+    "wave", "shimmer", "mojo", "sonar", "speckle",
+    "blue", "green", "orange", "purple", "red", "pink", "aqua", "yellow", "black",
     "silver", "emerald", "sapphire", "foilboard", "sepia", "negative", "atomic", "lava",
     "cracked-ice", "patch", "jersey", "memorabilia", "bat", "signed", "numbered", "golden",
     "geometric", "vintage", "logo",
 )
 
 _SCP_EXCLUSIVE_FINISH_TOKENS = (
-    "chrome", "refractor", "x-fractor", "xfractor", "superfractor", "logofractor",
-    "frozenfractor", "foilfractor", "filigree", "portrait", "mini", "oversized", "jumbo",
+    "stained-glass", "stained", "glass", "unripped", "ripped", "rip-card", "double-rip",
+    "bazooka", "a&g-back", "ag-back", "brooklyn-back", "black-border", "gold-border",
+    "extended", "hot-box", "hotbox", "glow-in-the-dark", "xray", "x-ray", "nno",
+    "no-number", "in-action", "golden-mirror", "true-photo", "vintage-stock",
+    "printing-plate", "1-of-1", "black-finite", "gold-vinyl", "pulsar", "raywave",
+    "foil-filigree", "wood", "metal", "chrome", "gold", "mini",
+    "refractor", "x-fractor", "xfractor", "superfractor", "logofractor",
+    "frozenfractor", "foilfractor", "filigree", "portrait", "oversized", "jumbo",
     "box-loader", "boxloader", "box-topper", "tall-boy",
     "framed", "relic", "autograph", "auto", "tin-type", "tintype",
-    "wood", "metal", "cloth", "silk", "rip", "brooklyn", "no-number",
+    "cloth", "silk", "rip", "brooklyn",
     "glossy", "diamante", "confetti", "holofoil", "sonar", "wave",
     "shimmer", "mojo", "speckle", "camo", "acetate", "clear", "canvas",
-    "silver", "gold", "blue", "green", "orange", "purple", "red", "pink", "aqua",
+    "silver", "blue", "green", "orange", "purple", "red", "pink", "aqua",
     "yellow", "black", "emerald", "sapphire", "foilboard", "sepia", "negative",
     "atomic", "lava", "cracked-ice", "patch", "jersey", "memorabilia", "prism", "prizm",
 )
@@ -738,27 +756,50 @@ def is_comp_listing_exact_match(
         if title_prs:
             return False, "unexpected_print_run"
 
-    # 8. Subset / Parallel match
-    set_words = set(re.findall(r"[a-z0-9]{2,}", set_low))
+    # 8. Subset / Parallel match (boundary-safe + bracket-aware via Core.comp_validator)
+    bracket_parts = re.findall(r"\[([^\]]+)\]", t_clean)
+    if bracket_parts:
+        bracket_cmp = compare_variant_tokens(
+            sub_clean,
+            " ".join(bracket_parts),
+            target_print_run=pr_clean,
+            candidate_print_run=",".join(sorted(title_prs)),
+            context={"set": set_clean, "player": player_name, "card_num": card_number},
+        )
+        if not bracket_cmp["is_match"]:
+            return False, f"variant_bracket_mismatch:{bracket_cmp['reason']}"
+
     if sub_low in ("", "base", "base set"):
         for bad_tok in _SCP_NON_BASE_SLUG_TOKENS:
             bad_w = bad_tok.replace("-", " ")
-            if bad_w in set_words or bad_w in set_low:
+            if _contains_token_phrase(set_low, bad_w):
                 continue
-            if re.search(rf"\b{re.escape(bad_w)}\b", t_low):
+            if _contains_token_phrase(t_low, bad_w):
                 return False, f"non_base_token:{bad_w}"
     else:
-        sub_tokens = [
-            t for t in re.findall(r"[a-z0-9]{2,}", sub_low)
-            if t not in ("base", "variation", "variations", "parallel", "card", "cards", "set", "the", "and", "back", "border", "bordered")
-        ]
-        if sub_tokens and not all(re.search(rf"\b{re.escape(st)}\b", t_low) for st in sub_tokens):
+        sub_tokens = normalize_variant_tokens(
+            sub_clean,
+            context_set=set_clean,
+            context_player=player_name,
+            context_card_num=card_number,
+        )
+        t_norm_for_sub = re.sub(r"\ba\s*&\s*g\b|\ba\s+and\s+g\b", " ag ", t_low)
+        t_var_tokens = normalize_variant_tokens(
+            t_clean,
+            context_set=set_clean,
+            context_player=player_name,
+            context_card_num=card_number,
+        )
+        if sub_tokens and not all(
+            (st in t_var_tokens or _contains_token_phrase(t_norm_for_sub, st))
+            for st in sub_tokens
+        ):
             return False, "subset_token_missing"
         for excl_tok in _SCP_EXCLUSIVE_FINISH_TOKENS:
             excl_w = excl_tok.replace("-", " ")
-            if excl_w in sub_low or excl_w in set_low:
+            if _contains_token_phrase(sub_low, excl_w) or _contains_token_phrase(set_low, excl_w):
                 continue
-            if re.search(rf"\b{re.escape(excl_w)}\b", t_low):
+            if _contains_token_phrase(t_low, excl_w):
                 return False, f"conflicting_finish:{excl_w}"
 
     return True, ""
@@ -914,47 +955,27 @@ def _classify_sportscardspro_slug_match(
 
     rem_slug = card_slug
     for p_tok in [t for t in p_slug.split("-") if len(t) >= 2]:
-        rem_slug = re.sub(rf"\b{re.escape(p_tok)}\b", "", rem_slug)
+        rem_slug = re.sub(rf"(?<![a-z0-9]){re.escape(p_tok)}(?![a-z0-9])", "", rem_slug)
     if cn_clean:
-        rem_slug = re.sub(rf"\b{re.escape(cn_clean)}\b", "", rem_slug)
+        rem_slug = re.sub(rf"(?<![a-z0-9]){re.escape(cn_clean)}(?![a-z0-9])", "", rem_slug)
     rem_slug = re.sub(r"-+", "-", rem_slug).strip("-")
 
-    if sub_clean in ("", "base", "base set"):
-        if rem_slug:
-            for bad_tok in _SCP_NON_BASE_SLUG_TOKENS:
-                if bad_tok in rem_slug or (bad_tok not in set_slug and re.search(rf"(?:^|-){re.escape(bad_tok)}(?:-|$)", card_slug)):
-                    return "MISMATCH"
-            allowed_base_extras = {"series-1", "series-2", "update", "base", "rc", "rookie"}
-            extra_words = {w for w in rem_slug.split("-") if len(w) >= 2}
-            if not extra_words.issubset(allowed_base_extras):
-                return "MISMATCH"
+    # Unified symmetric token-set + print-run comparison for ALL subsets (Base and non-Base)
+    # Note: SCP slugs rarely include /N except 1-of-1, so only enforce target_print_run on the slug when slug_prs is present.
+    eff_target_pr = pr_clean if slug_prs else ""
+    variant_cmp = compare_variant_tokens(
+        subset_name,
+        rem_slug.replace("-", " "),
+        target_print_run=eff_target_pr,
+        candidate_print_run=",".join(sorted(slug_prs)),
+        context={
+            "set": set_name,
+            "player": player_name,
+            "card_num": card_number,
+        },
+    )
+    if variant_cmp["is_match"]:
         return "EXACT"
-
-    for high_end_tok in ("tin-type", "tintype", "framed", "autograph", "auto", "relic", "superfractor", "1-of-1", "printing-plate"):
-        if high_end_tok in card_slug and high_end_tok.replace("-", " ") not in sub_norm and high_end_tok not in sub_norm:
-            return "MISMATCH"
-
-    sub_tokens = [
-        t for t in re.findall(r"[a-z0-9]{2,}", sub_norm)
-        if t not in ("base", "variation", "variations", "parallel", "card", "cards", "set", "the", "and", "back", "border", "bordered")
-    ]
-
-    has_conflicting_finish = False
-    for excl_tok in _SCP_EXCLUSIVE_FINISH_TOKENS:
-        if excl_tok in rem_slug and excl_tok.replace("-", " ") not in sub_norm and excl_tok not in sub_norm:
-            has_conflicting_finish = True
-            break
-
-    all_sub_tokens_present = bool(sub_tokens) and all(st in card_slug for st in sub_tokens)
-    if all_sub_tokens_present and not has_conflicting_finish:
-        return "EXACT"
-
-    shared_tokens = [st for st in sub_tokens if st in rem_slug]
-    if shared_tokens:
-        if ("mini" in rem_slug) != ("mini" in sub_norm):
-            return "MISMATCH"
-        return "PROXY_COMP"
-
     return "MISMATCH"
 
 
@@ -1107,6 +1128,55 @@ def build_sportscardspro_url(
     return f"{SPORTSCARDSPRO_BASE_URL}/game/{sport_prefix}-{set_slug}/{card_slug}"
 
 
+def _parse_comp_date_sort_key(date_str: str) -> str:
+    """Normalizes common sale date strings into a sortable YYYY-MM-DD key (empty if unparseable)."""
+    s = str(date_str or "").strip()
+    if not s:
+        return ""
+    for fmt in ("%Y-%m-%d", "%m/%d/%Y", "%m/%d/%y", "%b %d, %Y", "%B %d, %Y"):
+        try:
+            return datetime.strptime(s[:20], fmt).strftime("%Y-%m-%d")
+        except Exception:
+            continue
+    m_iso = re.search(r"(\d{4}-\d{2}-\d{2})", s)
+    if m_iso:
+        return m_iso.group(1)
+    return ""
+
+
+def _extract_row_date(tr, tds) -> str:
+    date_td = tr.find("td", class_=re.compile(r"date", re.IGNORECASE))
+    if date_td is not None:
+        txt = date_td.get_text(" ", strip=True)
+        if txt:
+            return txt
+    date_pat = re.compile(
+        r"\b(?:\d{4}-\d{2}-\d{2}|\d{1,2}/\d{1,2}/\d{2,4}|"
+        r"(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\s+\d{1,2},?\s+\d{4})\b",
+        re.IGNORECASE,
+    )
+    for td_c in tds:
+        txt = td_c.get_text(" ", strip=True)
+        m = date_pat.search(txt)
+        if m:
+            return m.group(0)
+    return ""
+
+
+def _extract_row_url(title_td, tr) -> str:
+    a_el = title_td.find("a", href=True) if title_td is not None else None
+    if a_el is None:
+        a_el = tr.find("a", href=True)
+    if a_el is None:
+        return ""
+    href = str(a_el.get("href") or "").strip()
+    if not href or href.startswith("#") or href.lower().startswith("javascript:"):
+        return ""
+    if href.startswith("http://") or href.startswith("https://"):
+        return href
+    return urljoin(f"{SPORTSCARDSPRO_BASE_URL}/", href)
+
+
 def _extract_completed_sales_median_from_table(
     soup,
     table_id: str,
@@ -1122,9 +1192,13 @@ def _extract_completed_sales_median_from_table(
     """Extracts and filters completed-sale rows from a SportsCardsPro auction table and computes trimmed median."""
     tbl = soup.find(id=table_id)
     if tbl is None:
-        return compute_trimmed_median_comp_price([])
+        empty_stats = compute_trimmed_median_comp_price([])
+        empty_stats["comps_used"] = []
+        return empty_stats
     matched_prices: list[float] = []
+    matched_comps: list[dict] = []
     has_identity = bool(set_name or player_name or card_number)
+    grade_bucket = "Raw" if expected_raw else f"{expected_grader} {expected_grade}".strip()
     for tr in tbl.find_all("tr"):
         tds = tr.find_all("td")
         if not tds:
@@ -1160,8 +1234,19 @@ def _extract_completed_sales_median_from_table(
             )
             if not is_ok:
                 continue
-        matched_prices.append(price_val)
-    return compute_trimmed_median_comp_price(matched_prices)
+        rounded_price = round(float(price_val), 2)
+        matched_prices.append(rounded_price)
+        matched_comps.append({
+            "title": row_title,
+            "price": rounded_price,
+            "date": _extract_row_date(tr, tds),
+            "grade_bucket": grade_bucket,
+            "url": _extract_row_url(title_td, tr),
+            "source": "SportsCardsPro",
+        })
+    stats = compute_trimmed_median_comp_price(matched_prices)
+    stats["comps_used"] = matched_comps
+    return stats
 
 
 def _parse_sportscardspro_html(
@@ -1286,14 +1371,46 @@ def _parse_sportscardspro_html(
         val_source = "Verified Median Comp"
         comp_cnt = str(raw_med_stats["sample_count"])
         comp_conf = raw_med_stats["confidence"]
+        match_kind = "VERIFIED_MEDIAN"
     elif raw_v > 0:
         val_source = "Verified SCP Exact"
         comp_cnt = "0"
         comp_conf = "Medium"
+        match_kind = "PRICE_GUIDE"
     else:
         val_source = "Uncomped"
         comp_cnt = "0"
         comp_conf = "None"
+        match_kind = "UNCOMPED"
+
+    all_comps_used: list[dict] = []
+    for st in (raw_med_stats, g9_med_stats, bgs95_med_stats, psa10_med_stats):
+        all_comps_used.extend(st.get("comps_used") or [])
+    all_comps_used.sort(key=lambda c: _parse_comp_date_sort_key(c.get("date", "")), reverse=True)
+
+    h1_el = soup.find("h1")
+    title_el = soup.find("title")
+    matched_title = ""
+    if h1_el is not None:
+        matched_title = h1_el.get_text(" ", strip=True)
+    elif title_el is not None:
+        matched_title = title_el.get_text(" ", strip=True)
+
+    now_iso = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    psa_quote_val = psa10_v if psa10_v > 0 else (prices.get("Grade_9", 0.0) or None)
+    source_quotes = {
+        "sportscardspro": {
+            "source_id": "sportscardspro",
+            "source_name": "SportsCardsPro",
+            "raw_value": round(raw_v, 2) if raw_v > 0 else None,
+            "psa_value": round(float(psa_quote_val), 2) if psa_quote_val else None,
+            "bgs_value": round(bgs95_v, 2) if bgs95_v > 0 else None,
+            "direct_url": url,
+            "fetched_at": now_iso,
+            "match_kind": match_kind,
+            "comp_count": len(all_comps_used),
+        }
+    }
 
     return {
         "Ungraded": f"{raw_v:.2f}" if raw_v > 0 else "",
@@ -1308,6 +1425,11 @@ def _parse_sportscardspro_html(
         "Comp_Count": comp_cnt,
         "Comp_Confidence": comp_conf,
         "Source_URL": url,
+        "comps_used": all_comps_used,
+        "direct_url": url,
+        "matched_title": matched_title,
+        "match_kind": match_kind,
+        "source_quotes": source_quotes,
     }
 
 
@@ -1344,12 +1466,29 @@ def _parse_sportscardspro_search_results(
             continue
 
         title_cell = tr.find("td", class_="title") or a_game
-        row_title = strip_accents(title_cell.get_text(" ", strip=True)).lower()
+        raw_row_title = title_cell.get_text(" ", strip=True)
+        row_title = strip_accents(raw_row_title).lower()
 
-        if target_sub in ("", "base", "base set") and "[" in row_title and "]" in row_title:
-            bracket_inside = re.findall(r"\[([^\]]+)\]", row_title)
-            if any(b.strip() not in ("base", "rc", "rookie") for b in bracket_inside):
-                continue
+        # Validate [Variant] brackets for ALL subsets (both Base and non-Base!)
+        if "[" in raw_row_title and "]" in raw_row_title:
+            bracket_inside = re.findall(r"\[([^\]]+)\]", raw_row_title)
+            bracket_text = " ".join(b.strip() for b in bracket_inside if b.strip())
+            if bracket_text:
+                row_prs = _extract_serial_print_runs_from_text(raw_row_title, is_slug=False)
+                eff_target_pr = format_print_run(print_run) if row_prs else ""
+                bracket_cmp = compare_variant_tokens(
+                    subset_name,
+                    bracket_text,
+                    target_print_run=eff_target_pr,
+                    candidate_print_run=",".join(sorted(row_prs)),
+                    context={
+                        "set": set_name,
+                        "player": player_name,
+                        "card_num": card_number,
+                    },
+                )
+                if not bracket_cmp["is_match"]:
+                    continue
 
         price_cells = tr.find_all("td", class_=re.compile(r"price", re.IGNORECASE))
         p_vals = [_safe_float(td.get_text(" ", strip=True), 0.0) for td in price_cells[:3]] if price_cells else []
@@ -1372,6 +1511,7 @@ def _parse_sportscardspro_search_results(
 
         exact_candidates.append({
             "url": full_game_url,
+            "title": raw_row_title,
             "score": score,
             "inline_prices": inline_prices,
             "has_price": has_inline_price,
@@ -1404,12 +1544,15 @@ def _parse_sportscardspro_search_results(
         if best_ex["has_price"]:
             ip = best_ex["inline_prices"]
             raw_v, g9_v, psa10_v = ip["Ungraded"], ip["Grade_9"], ip["PSA_10"]
+            bgs95_est = round(psa10_v * 0.65, 2) if psa10_v > 0 else 0.0
+            mk = "PRICE_GUIDE" if raw_v > 0 else "UNCOMPED"
+            now_iso = datetime.now(timezone.utc).isoformat(timespec="seconds")
             return {
                 "Ungraded": f"{raw_v:.2f}" if raw_v > 0 else "",
                 "Grade_7": "",
                 "Grade_8": "",
                 "Grade_9": f"{g9_v:.2f}" if g9_v > 0 else "",
-                "BGS_9_5": f"{psa10_v * 0.65:.2f}" if psa10_v > 0 else "",
+                "BGS_9_5": f"{bgs95_est:.2f}" if bgs95_est > 0 else "",
                 "PSA_10": f"{psa10_v:.2f}" if psa10_v > 0 else "",
                 "BGS_10": f"{psa10_v * 1.35:.2f}" if psa10_v > 0 else "",
                 "Sales_Volume": "Exact Match",
@@ -1419,6 +1562,23 @@ def _parse_sportscardspro_search_results(
                 "Card_URL": best_ex["url"],
                 "Comp_URL": "",
                 "Source_URL": best_ex["url"],
+                "comps_used": [],
+                "direct_url": best_ex["url"],
+                "matched_title": best_ex.get("title", ""),
+                "match_kind": mk,
+                "source_quotes": {
+                    "sportscardspro": {
+                        "source_id": "sportscardspro",
+                        "source_name": "SportsCardsPro",
+                        "raw_value": round(raw_v, 2) if raw_v > 0 else None,
+                        "psa_value": round(psa10_v or g9_v, 2) if (psa10_v or g9_v) else None,
+                        "bgs_value": bgs95_est if bgs95_est > 0 else None,
+                        "direct_url": best_ex["url"],
+                        "fetched_at": now_iso,
+                        "match_kind": mk,
+                        "comp_count": 0,
+                    }
+                },
             }
 
     return None
@@ -1542,6 +1702,11 @@ def fetch_card_market_comps(
             "Comp_URL": "",
             "Source_URL": final_card_url,
             "Last_Updated": datetime.now().strftime("%Y-%m-%d %H:%M"),
+            "comps_used": [],
+            "direct_url": final_card_url,
+            "matched_title": (extracted or {}).get("matched_title", ""),
+            "match_kind": "UNCOMPED",
+            "source_quotes": {},
         }
 
     g7_default = round(max(raw_val * DEFAULT_GRADE_MULTIPLIERS["PSA"][7.0], raw_val + 2.00), 2)
@@ -1557,6 +1722,38 @@ def fetch_card_market_comps(
     psa10 = _safe_float((extracted or {}).get("PSA_10"), psa10_default)
     bgs95 = _safe_float((extracted or {}).get("BGS_9_5"), round(psa10 * 0.68, 2) if (extracted or {}).get("PSA_10") else bgs95_default)
     bgs10 = _safe_float((extracted or {}).get("BGS_10"), round(psa10 * 1.35, 2) if (extracted or {}).get("PSA_10") else bgs10_default)
+
+    comps_used = list((extracted or {}).get("comps_used") or [])
+    matched_title = str((extracted or {}).get("matched_title") or "").strip()
+    match_kind = str((extracted or {}).get("match_kind") or ("VERIFIED_MEDIAN" if comps_used else "PRICE_GUIDE")).strip()
+    source_quotes = dict((extracted or {}).get("source_quotes") or {})
+    if "sportscardspro" not in source_quotes:
+        source_quotes["sportscardspro"] = {
+            "source_id": "sportscardspro",
+            "source_name": "SportsCardsPro",
+            "raw_value": round(raw_val, 2),
+            "psa_value": round(psa10, 2) if psa10 > 0 else (round(g9, 2) if g9 > 0 else None),
+            "bgs_value": round(bgs95, 2) if bgs95 > 0 else None,
+            "direct_url": final_card_url,
+            "fetched_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            "match_kind": match_kind,
+            "comp_count": len(comps_used),
+        }
+
+    # Build 5-part card_key compatible with Core.valuation_store.build_values_card_key
+    card_key = f"{norm(set_name)}|{canonical_subset_key(subset_name or 'Base', set_name)}|{norm(str(card_number).lstrip('#'))}|{norm(player_name)}|"
+    try:
+        upsert_card_provenance(
+            comp_key,
+            source_quotes,
+            comps_used,
+            card_key=card_key,
+            matched_title=matched_title,
+            direct_url=final_card_url,
+            match_kind=match_kind,
+        )
+    except Exception:
+        pass
 
     return {
         "Comp_Key": comp_key,
@@ -1580,12 +1777,21 @@ def fetch_card_market_comps(
         "Comp_URL": final_comp_url,
         "Source_URL": final_card_url,
         "Last_Updated": datetime.now().strftime("%Y-%m-%d %H:%M"),
+        "comps_used": comps_used,
+        "direct_url": final_card_url,
+        "matched_title": matched_title,
+        "match_kind": match_kind,
+        "source_quotes": source_quotes,
     }
 
 
 def purge_mismatched_comps_and_recalculate_inventory(inv_df: pd.DataFrame) -> tuple[pd.DataFrame, int]:
     comps_df = load_market_comps_cache()
     comps_by_key = {str(r["Comp_Key"]): r.to_dict() for _, r in comps_df.iterrows() if r.get("Comp_Key")}
+    try:
+        prune_comp_provenance(set(comps_by_key.keys()))
+    except Exception:
+        pass
 
     if inv_df is None or inv_df.empty:
         return inv_df, 0
@@ -2083,11 +2289,46 @@ def send_market_alert_email(alerts: list[dict], settings: Optional[dict] = None)
         return False, f"SMTP error: {e}"
 
 
+def _is_inventory_row_unvalued(row_dict: dict) -> bool:
+    """Returns True if an active inventory row lacks a valid valuation or is marked Uncomped."""
+    src_low = str(row_dict.get("Valuation_Source") or "").strip().lower()
+    if src_low in ("", "uncomped"):
+        return True
+    raw_p = _safe_float(row_dict.get("Raw_Price"), 0.0)
+    if is_card_graded(row_dict):
+        graded_p = max(
+            _safe_float(row_dict.get("PSA_10_Price"), 0.0),
+            _safe_float(row_dict.get("PSA_9_Price"), 0.0),
+            _safe_float(row_dict.get("BGS_9_5_Price"), 0.0),
+            _safe_float(row_dict.get("Est_Graded_PSA"), 0.0),
+            _safe_float(row_dict.get("Est_Graded_BGS"), 0.0),
+            raw_p,
+        )
+        return graded_p <= 0.0
+    return raw_p <= 0.0
+
+
+def _parse_comp_last_updated(raw_ts: str) -> Optional[datetime]:
+    s = str(raw_ts or "").strip()
+    if not s:
+        return None
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%dT%H:%M:%S", "%Y-%m-%d"):
+        try:
+            return datetime.strptime(s[:19], fmt)
+        except Exception:
+            continue
+    return None
+
+
 def refresh_inventory_market_valuations(
     inv_df: pd.DataFrame,
     fetch_live_web_comps: bool = True,
     refresh_grading_tiers: bool = True,
     progress_callback: Optional[Callable[[int, int, str], None]] = None,
+    unvalued_only: bool = False,
+    force_refresh: bool = False,
+    set_filter: str = "",
+    stale_days: Optional[int] = None,
 ) -> tuple[pd.DataFrame, list[dict], dict]:
     ensure_directories()
     if inv_df is None or inv_df.empty:
@@ -2110,21 +2351,30 @@ def refresh_inventory_market_valuations(
     if "Rec_Sale_Price" not in out.columns:
         out["Rec_Sale_Price"] = out.get("Raw_Price", "")
 
-    unique_cards = {}
+    set_filter_norm = norm(set_filter) if str(set_filter or "").strip() else ""
+
+    unique_cards: dict[str, dict] = {}
     for _, row in out.iterrows():
         if str(row.get("Status", "")).strip().lower() == "sold":
             continue
+        r_dict = row.to_dict()
+        if set_filter_norm and norm(r_dict.get("Set", "")) != set_filter_norm:
+            continue
+        if unvalued_only and not _is_inventory_row_unvalued(r_dict):
+            continue
         c_key = build_comp_key(
-            row.get("Set", ""),
-            row.get("Subset", "Base"),
-            row.get("Card Number", ""),
-            row.get("Player", ""),
-            print_run=row.get("Print Run", ""),
+            r_dict.get("Set", ""),
+            r_dict.get("Subset", "Base"),
+            r_dict.get("Card Number", ""),
+            r_dict.get("Player", ""),
+            print_run=r_dict.get("Print Run", ""),
         )
         if c_key not in unique_cards:
-            unique_cards[c_key] = row.to_dict()
+            unique_cards[c_key] = r_dict
 
-    today_prefix = datetime.now().strftime("%Y-%m-%d")
+    targeted_keys = set(unique_cards.keys())
+    now_dt = datetime.now()
+    today_prefix = now_dt.strftime("%Y-%m-%d")
     total_unique = max(1, len(unique_cards))
 
     for idx_u, (c_key, sample_row) in enumerate(unique_cards.items(), 1):
@@ -2139,7 +2389,16 @@ def refresh_inventory_market_valuations(
         already_fresh_today = bool(
             existing_comp and str(existing_comp.get("Last_Updated", "")).startswith(today_prefix)
         )
-        if fetch_live_web_comps and not already_fresh_today:
+        if force_refresh:
+            should_fetch = bool(fetch_live_web_comps)
+        elif stale_days is not None:
+            upd_dt = _parse_comp_last_updated(str((existing_comp or {}).get("Last_Updated", "")))
+            is_stale = upd_dt is None or (now_dt - upd_dt).days > int(stale_days)
+            should_fetch = bool(fetch_live_web_comps) and is_stale
+        else:
+            should_fetch = bool(fetch_live_web_comps) and not already_fresh_today
+
+        if should_fetch:
             comp_rec = fetch_card_market_comps(
                 set_name=sample_row.get("Set", ""),
                 subset_name=sample_row.get("Subset", "Base"),
@@ -2149,6 +2408,26 @@ def refresh_inventory_market_valuations(
                 fallback_raw_price=0.0,
             )
             comps_by_key[c_key] = comp_rec
+            # Persist provenance if returned (also covers mocked fetchers in tests)
+            if isinstance(comp_rec, dict) and (comp_rec.get("source_quotes") or comp_rec.get("comps_used")):
+                card_key = (
+                    f"{norm(sample_row.get('Set', ''))}|"
+                    f"{canonical_subset_key(sample_row.get('Subset', 'Base') or 'Base', sample_row.get('Set', ''))}|"
+                    f"{norm(str(sample_row.get('Card Number', '')).lstrip('#'))}|"
+                    f"{norm(sample_row.get('Player', ''))}|"
+                )
+                try:
+                    upsert_card_provenance(
+                        c_key,
+                        comp_rec.get("source_quotes") or {},
+                        comp_rec.get("comps_used") or [],
+                        card_key=card_key,
+                        matched_title=str(comp_rec.get("matched_title") or ""),
+                        direct_url=str(comp_rec.get("direct_url") or comp_rec.get("Card_URL") or ""),
+                        match_kind=str(comp_rec.get("match_kind") or ""),
+                    )
+                except Exception:
+                    pass
 
         if progress_callback:
             progress_callback(
@@ -2157,7 +2436,7 @@ def refresh_inventory_market_valuations(
                 f"Valued [{idx_u}/{total_unique}] {sample_row.get('Set','')} #{sample_row.get('Card Number','')} {sample_row.get('Player','')}",
             )
 
-    if fetch_live_web_comps:
+    if fetch_live_web_comps and comps_by_key:
         save_market_comps_cache(pd.DataFrame(list(comps_by_key.values())))
 
     new_alerts = []
@@ -2169,6 +2448,17 @@ def refresh_inventory_market_valuations(
         if str(row.get("Status", "")).strip().lower() == "sold":
             continue
         r_dict = row.to_dict()
+        if set_filter_norm and norm(r_dict.get("Set", "")) != set_filter_norm:
+            continue
+        row_ck = build_comp_key(
+            r_dict.get("Set", ""),
+            r_dict.get("Subset", "Base"),
+            r_dict.get("Card Number", ""),
+            r_dict.get("Player", ""),
+            print_run=r_dict.get("Print Run", ""),
+        )
+        if unvalued_only and row_ck not in targeted_keys:
+            continue
         comp_rec = _lookup_comp_row(
             comps_by_key,
             r_dict.get("Set", ""),

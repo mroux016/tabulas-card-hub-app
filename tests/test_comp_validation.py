@@ -669,3 +669,670 @@ class TestRefreshSingleCardValuation:
         assert res_offline["active_value"] is None
         assert res_offline["source"] == "Uncomped"
         assert res_offline["matched_comps"] == []
+
+
+# ==============================================================================
+# 6. Unified Smart Token-Set Variant Matcher & Word-Boundary Safety
+# ==============================================================================
+class TestVariantTokenMatcher:
+    def test_variant_token_normalization_and_comparison_matrix(self):
+        from Core.comp_validator import compare_variant_tokens, normalize_variant_tokens
+
+        # 1. Mini vs [Mini] -> EXACT
+        res_mini = compare_variant_tokens("Mini", "[Mini]")
+        assert res_mini["is_match"] is True
+        assert res_mini["match_kind"] == "EXACT"
+        assert res_mini["extra_tokens"] == set()
+        assert res_mini["missing_tokens"] == set()
+
+        # 2. Mini vs [Mini Stained Glass] -> MISMATCH with extra_tokens
+        res_sg = compare_variant_tokens("Mini", "[Mini Stained Glass]")
+        assert res_sg["is_match"] is False
+        assert res_sg["match_kind"] == "MISMATCH"
+        assert {"stained", "glass"}.issubset(res_sg["extra_tokens"])
+
+        # 3. Mini vs [Gold Mini Chrome] /50 -> MISMATCH on extra tokens AND print run
+        res_gmc = compare_variant_tokens("Mini", "[Gold Mini Chrome] /50")
+        assert res_gmc["is_match"] is False
+        assert res_gmc["match_kind"] == "MISMATCH"
+        assert {"gold", "chrome"}.issubset(res_gmc["extra_tokens"])
+        assert "unexpected_print_run:/50" in res_gmc["reason"]
+
+        # 4. X-Fractor vs [X-Fractors] -> EXACT
+        res_xf = compare_variant_tokens("X-Fractor", "[X-Fractors]")
+        assert res_xf["is_match"] is True
+        assert res_xf["match_kind"] == "EXACT"
+        assert normalize_variant_tokens("X-Fractor") == frozenset({"xfractor"})
+        assert normalize_variant_tokens("[X-Fractors]") == frozenset({"xfractor"})
+
+        # 5. Light Blue Foil vs [2025 Stadium Club Light Blue Foil] (with set context) -> EXACT
+        res_lbf = compare_variant_tokens(
+            "Light Blue Foil",
+            "[2025 Stadium Club Light Blue Foil]",
+            context={"set": "2025 Topps Stadium Club"},
+        )
+        assert res_lbf["is_match"] is True
+        assert res_lbf["match_kind"] == "EXACT"
+        assert res_lbf["candidate_tokens"] == {"light", "blue", "foil"}
+
+        # 6. Base Rainbow Foil - Yellow vs [Base Yellow Rainbow Foil] -> EXACT
+        res_rfy = compare_variant_tokens("Base Rainbow Foil - Yellow", "[Base Yellow Rainbow Foil]")
+        assert res_rfy["is_match"] is True
+        assert res_rfy["match_kind"] == "EXACT"
+        assert res_rfy["target_tokens"] == {"rainbow", "foil", "yellow"}
+
+        # 7. Mini A&G Back vs [Mini] -> MISMATCH (preserves ag + back!)
+        res_ag = compare_variant_tokens(
+            "Mini A&G Back",
+            "[Mini]",
+            context={"set": "2026 Topps Allen & Ginter Baseball"},
+        )
+        assert res_ag["is_match"] is False
+        assert {"ag", "back"}.issubset(res_ag["missing_tokens"])
+
+        # 8. Mini Black Border vs [Mini Gold Border] -> MISMATCH (preserves border!)
+        res_bb = compare_variant_tokens("Mini Black Border", "[Mini Gold Border]")
+        assert res_bb["is_match"] is False
+        assert res_bb["extra_tokens"] == {"gold"}
+        assert res_bb["missing_tokens"] == {"black"}
+
+        # 9. Base / Base Set / "" all normalize to empty frozenset
+        assert normalize_variant_tokens("Base") == frozenset()
+        assert normalize_variant_tokens("Base Set") == frozenset()
+        assert normalize_variant_tokens("") == frozenset()
+
+    def test_word_boundary_safety_red_vs_bordered_and_rip_vs_pinstripe(self):
+        from Core.comp_validator import _contains_token_phrase, compare_variant_tokens
+
+        # "red" must NOT match "bordered"; "rip" must NOT match "pinstripe"
+        assert _contains_token_phrase("Mini Black Bordered", "red") is False
+        assert _contains_token_phrase("Yankees Pinstripe Jersey", "rip") is False
+        assert _contains_token_phrase("Mini Rip Card", "rip") is True
+
+        # Black Bordered matches Black Border (singularized), NOT Red
+        assert compare_variant_tokens("Mini Black Border", "Mini Black Bordered")["is_match"] is True
+        assert compare_variant_tokens("Red", "Black Bordered")["is_match"] is False
+        assert compare_variant_tokens("Rip", "Pinstripe")["is_match"] is False
+
+        # validate_comp_candidate rejects Mini Stained Glass and Mini A&G Back when target is Mini
+        mini_olson = {
+            "Set": "2026 Topps Allen & Ginter Baseball",
+            "Subset": "Mini",
+            "Card Number": "254",
+            "Player": "Matt Olson",
+        }
+        assert validate_comp_candidate(
+            mini_olson, "2026 Topps Allen & Ginter Matt Olson [Mini Stained Glass] #254"
+        )["is_valid"] is False
+        assert validate_comp_candidate(
+            mini_olson, "2026 Topps Allen & Ginter Matt Olson [Mini A&G Back] #254"
+        )["is_valid"] is False
+        assert validate_comp_candidate(
+            mini_olson, "2026 Topps Allen & Ginter Matt Olson [Mini] #254"
+        )["is_valid"] is True
+
+
+# ==============================================================================
+# 7. SportsCardsPro Slug/Search Rejection & Comp Provenance Capture
+# ==============================================================================
+class TestSportsCardsProMatchingAndProvenance:
+    def test_slug_and_search_results_reject_mini_stained_glass(self, monkeypatch):
+        import Core.market_engine as me
+
+        bad_url = "https://www.sportscardspro.com/game/baseball-cards-2026-topps-allen-&-ginter/matt-olson-mini-stained-glass-254"
+        good_url = "https://www.sportscardspro.com/game/baseball-cards-2026-topps-allen-&-ginter/matt-olson-mini-254"
+
+        assert (
+            me._classify_sportscardspro_slug_match(
+                bad_url, "2026 Topps Allen & Ginter Baseball", "Mini", "254", "Matt Olson"
+            )
+            == "MISMATCH"
+        )
+        assert (
+            me._classify_sportscardspro_slug_match(
+                good_url, "2026 Topps Allen & Ginter Baseball", "Mini", "254", "Matt Olson"
+            )
+            == "EXACT"
+        )
+
+        # Search results HTML containing ONLY [Mini Stained Glass] must return None (no live HTTP!)
+        monkeypatch.setattr(me, "_adaptive_http_get", lambda *a, **kw: None)
+        search_html_bad = """
+        <table>
+          <tr>
+            <td class="title"><a href="/game/baseball-cards-2026-topps-allen-&-ginter/matt-olson-mini-stained-glass-254">Matt Olson [Mini Stained Glass] #254</a></td>
+            <td class="price">$178.25</td>
+            <td class="price">$250.00</td>
+            <td class="price">$400.00</td>
+          </tr>
+        </table>
+        """
+        res_bad = me._parse_sportscardspro_search_results(
+            search_html_bad,
+            set_name="2026 Topps Allen & Ginter Baseball",
+            card_number="254",
+            player_name="Matt Olson",
+            subset_name="Mini",
+            headers={},
+        )
+        assert res_bad is None
+
+        # Even if slug looked clean, [Mini Stained Glass] bracket in row title must be rejected
+        search_html_bracket_bad = """
+        <table>
+          <tr>
+            <td class="title"><a href="/game/baseball-cards-2026-topps-allen-&-ginter/matt-olson-mini-254">Matt Olson [Mini Stained Glass] #254</a></td>
+            <td class="price">$178.25</td>
+          </tr>
+        </table>
+        """
+        res_bracket_bad = me._parse_sportscardspro_search_results(
+            search_html_bracket_bad,
+            set_name="2026 Topps Allen & Ginter Baseball",
+            card_number="254",
+            player_name="Matt Olson",
+            subset_name="Mini",
+            headers={},
+        )
+        assert res_bracket_bad is None
+
+        # Clean [Mini] row returns inline match cleanly
+        search_html_good = """
+        <table>
+          <tr>
+            <td class="title"><a href="/game/baseball-cards-2026-topps-allen-&-ginter/matt-olson-mini-254">Matt Olson [Mini] #254</a></td>
+            <td class="price">$2.50</td>
+            <td class="price">$12.00</td>
+            <td class="price">$30.00</td>
+          </tr>
+        </table>
+        """
+        res_good = me._parse_sportscardspro_search_results(
+            search_html_good,
+            set_name="2026 Topps Allen & Ginter Baseball",
+            card_number="254",
+            player_name="Matt Olson",
+            subset_name="Mini",
+            headers={},
+        )
+        assert res_good is not None
+        assert res_good["Ungraded"] == "2.50"
+        assert res_good["direct_url"] == good_url
+
+    def test_parse_html_captures_comps_used_and_provenance_roundtrip(self, tmp_path: Path):
+        import Core.market_engine as me
+        from Core.comp_provenance import (
+            get_card_provenance,
+            prune_comp_provenance,
+            upsert_card_provenance,
+        )
+
+        html = """
+        <html>
+          <head><title>Aaron Judge #1 - 2024 Topps</title></head>
+          <body>
+            <h1>2024 Topps Aaron Judge #1</h1>
+            <table>
+              <tr>
+                <td id="used_price"><span class="price">$5.00</span></td>
+                <td id="graded_price"><span class="price">$18.00</span></td>
+                <td id="manual_only_price"><span class="price">$45.00</span></td>
+              </tr>
+            </table>
+            <table id="completed-auctions-used">
+              <tr>
+                <td class="date">2026-05-10</td>
+                <td class="title"><a href="/ebay/item/111">2024 Topps #1 Aaron Judge</a></td>
+                <td class="numeric">$4.50</td>
+              </tr>
+              <tr>
+                <td class="date">2026-05-18</td>
+                <td class="title"><a href="https://www.ebay.com/itm/222">2024 Topps #1 Aaron Judge</a></td>
+                <td class="numeric">$5.50</td>
+              </tr>
+              <tr>
+                <td class="date">2026-05-19</td>
+                <td class="title"><a href="https://www.ebay.com/itm/bad">2024 Topps #1 Aaron Judge Gold /2024</a></td>
+                <td class="numeric">$99.00</td>
+              </tr>
+            </table>
+            <table id="completed-auctions-manual-only">
+              <tr>
+                <td class="date">2026-05-20</td>
+                <td class="title"><a href="https://www.ebay.com/itm/333">2024 Topps #1 Aaron Judge PSA 10</a></td>
+                <td class="numeric">$48.00</td>
+              </tr>
+            </table>
+          </body>
+        </html>
+        """
+        direct_u = "https://www.sportscardspro.com/game/baseball-cards-2024-topps/aaron-judge-1"
+        parsed = me._parse_sportscardspro_html(
+            html,
+            url=direct_u,
+            set_name="2024 Topps",
+            subset_name="Base",
+            card_number="1",
+            player_name="Aaron Judge",
+        )
+        assert parsed is not None
+        assert parsed["Valuation_Source"] == "Verified Median Comp"
+        assert parsed["Ungraded"] == "5.00"
+        assert parsed["PSA_10"] == "48.00"
+        assert parsed["matched_title"] == "2024 Topps Aaron Judge #1"
+        assert parsed["direct_url"] == direct_u
+        assert parsed["match_kind"] == "VERIFIED_MEDIAN"
+        assert len(parsed["comps_used"]) == 3
+        # Sorted newest date first
+        assert parsed["comps_used"][0]["date"] == "2026-05-20"
+        assert parsed["comps_used"][0]["grade_bucket"] == "PSA 10"
+        assert parsed["comps_used"][0]["source"] == "SportsCardsPro"
+        assert parsed["comps_used"][2]["url"] == "https://www.sportscardspro.com/ebay/item/111"
+        assert "sportscardspro" in parsed["source_quotes"]
+        assert parsed["source_quotes"]["sportscardspro"]["comp_count"] == 3
+
+        # Atomic store round-trip + card_key fallback + source merging + prune
+        prov_path = tmp_path / "comp_provenance.json"
+        ck = me.build_comp_key("2024 Topps", "Base", "1", "Aaron Judge")
+        card_key = "2024 topps|base|1|aaron judge|"
+        upsert_card_provenance(
+            ck,
+            parsed["source_quotes"],
+            parsed["comps_used"],
+            card_key=card_key,
+            matched_title=parsed["matched_title"],
+            direct_url=direct_u,
+            match_kind=parsed["match_kind"],
+            path=prov_path,
+        )
+        # Merge a second source quote without clobbering sportscardspro
+        upsert_card_provenance(
+            ck,
+            [{"source_id": "130point", "source_name": "130point", "raw_value": 5.25, "direct_url": "https://130point.com/x", "comp_count": 2}],
+            parsed["comps_used"],
+            path=prov_path,
+        )
+        got_by_ck = get_card_provenance(ck, path=prov_path)
+        assert got_by_ck is not None
+        assert set(got_by_ck["source_quotes"].keys()) == {"sportscardspro", "130point"}
+        assert got_by_ck["source_quotes"]["130point"]["raw_value"] == 5.25
+
+        got_by_card_key = get_card_provenance("", card_key=card_key, path=prov_path)
+        assert got_by_card_key is not None
+        assert got_by_card_key["comp_key"] == ck
+
+        # Add a second entry and prune it
+        ck2 = me.build_comp_key("2026 Topps Allen & Ginter Baseball", "Mini", "254", "Matt Olson")
+        upsert_card_provenance(ck2, {}, [], path=prov_path)
+        removed = prune_comp_provenance({ck}, path=prov_path)
+        assert removed == 1
+        assert get_card_provenance(ck2, path=prov_path) is None
+        assert get_card_provenance(ck, path=prov_path) is not None
+
+
+# ==============================================================================
+# 8. Audit Modal Real Inventory.csv Columns, Overrides, Freshness & Siblings
+# ==============================================================================
+class TestAuditInventoryRealColumnsAndSiblings:
+    def test_audit_reads_inventory_columns_overrides_freshness_and_siblings(self):
+        import Core.market_engine as me
+
+        ref_now = datetime(2026, 6, 1, 12, 0, 0)
+        judge_ck = me.build_comp_key("2025 Topps", "Base", "1", "Aaron Judge")
+        soto_ck = me.build_comp_key("2025 Topps", "Base", "2", "Juan Soto")
+
+        records = [
+            # Copy 1 of Aaron Judge — valued via Inventory.csv Raw_Price
+            {
+                "SKU": "SKU-JUDGE-1",
+                "Set": "2025 Topps",
+                "Subset": "Base",
+                "Card Number": "1",
+                "Player": "Aaron Judge",
+                "Status": "In Stock",
+                "Is_Graded": "False",
+                "Raw_Price": "4.50",
+                "PSA_9_Price": "15.00",
+                "PSA_10_Price": "45.00",
+                "Valuation_Source": "Verified Median Comp",
+            },
+            # Copy 2 of Aaron Judge — unvalued sibling -> missing_value + SIBLING_UNALLOCATED
+            {
+                "SKU": "SKU-JUDGE-2",
+                "Set": "2025 Topps",
+                "Subset": "Base",
+                "Card Number": "1",
+                "Player": "Aaron Judge",
+                "Status": "In Stock",
+                "Is_Graded": "False",
+                "Raw_Price": "",
+                "Valuation_Source": "Uncomped",
+            },
+            # Juan Soto — valued but stale in market_comps_by_key (>45d)
+            {
+                "SKU": "SKU-SOTO-1",
+                "Set": "2025 Topps",
+                "Subset": "Base",
+                "Card Number": "2",
+                "Player": "Juan Soto",
+                "Status": "In Stock",
+                "Is_Graded": "False",
+                "Raw_Price": "3.00",
+                "PSA_10_Price": "30.00",
+                "Valuation_Source": "Verified SCP Exact",
+            },
+            # Shohei Ohtani — blank Raw_Price on CSV, but valued via manual override!
+            {
+                "SKU": "SKU-OHTANI-1",
+                "Set": "2025 Topps",
+                "Subset": "Base",
+                "Card Number": "17",
+                "Player": "Shohei Ohtani",
+                "Status": "In Stock",
+                "Is_Graded": "False",
+                "Raw_Price": "",
+                "Valuation_Source": "Uncomped",
+            },
+        ]
+
+        overrides = {
+            "manual_values": {
+                "SKU-OHTANI-1": {
+                    "sku": "SKU-OHTANI-1",
+                    "amount": 12.50,
+                    "grade_context": "raw",
+                    "source": "Manual Entry",
+                    "updated_at": "2026-05-30T10:00:00",
+                }
+            },
+            "custom_comps": {},
+        }
+        market_comps_by_key = {
+            judge_ck: {"Last_Updated": "2026-05-29 12:00"},
+            soto_ck: {"Last_Updated": "2026-03-01 12:00"},
+        }
+
+        report = audit_inventory_comp_accuracy(
+            records,
+            stale_days=45,
+            now=ref_now,
+            overrides=overrides,
+            market_comps_by_key=market_comps_by_key,
+        )
+
+        assert report["total_cards"] == 4
+        # Judge-1 and Ohtani-1 (via override) are clean -> 2/4 = 50.0%
+        assert report["validated_count"] == 2
+        assert report["health_score"] == 50.0
+        assert report["missing_value_count"] == 1
+        assert report["stale_count"] == 1
+        assert report["sibling_unallocated_count"] == 1
+
+        sib_warns = [w for w in report["warnings"] if w["issue_type"] == "SIBLING_UNALLOCATED"]
+        assert len(sib_warns) == 1
+        sw = sib_warns[0]
+        assert sw["sku"] == "SKU-JUDGE-2"
+        assert sw["set_name"] == "2025 Topps"
+        assert sw["set"] == "2025 Topps"
+        assert sw["card_number"] == "1"
+        assert sw["player"] == "Aaron Judge"
+        assert sw["severity"] == "warning"
+
+        for w in report["warnings"]:
+            assert {"sku", "set_name", "set", "card_number", "player", "subset", "issue_type", "severity", "message"}.issubset(w.keys())
+
+
+# ==============================================================================
+# 9. Purge Poisoned Comps & Bulk Refresh Modes (Offline / Mocked)
+# ==============================================================================
+class TestPurgeAndBulkRefreshModes:
+    def test_purge_evicts_poisoned_mini_stained_glass_and_prunes_provenance(self, tmp_path: Path, monkeypatch):
+        import pandas as pd
+        import Core.config as cfg
+        import Core.market_engine as me
+        from Core.comp_provenance import get_card_provenance, upsert_card_provenance
+
+        data_dir = tmp_path / "Data"
+        data_dir.mkdir(parents=True, exist_ok=True)
+        comps_csv = data_dir / "Market_Comps.csv"
+        hist_csv = data_dir / "Collection_Value_History.csv"
+        tiers_json = tmp_path / "grading_tiers.json"
+        settings_json = tmp_path / "market_settings.json"
+        pricing_json = tmp_path / "pricing_cfg.json"
+
+        monkeypatch.setattr(cfg, "DATA_DIR", data_dir)
+        monkeypatch.setattr(me, "MARKET_COMPS_CACHE_FILE", comps_csv)
+        monkeypatch.setattr(me, "COLLECTION_HISTORY_FILE", hist_csv)
+        monkeypatch.setattr(me, "GRADING_TIERS_CACHE_FILE", tiers_json)
+        monkeypatch.setattr(me, "MARKET_SETTINGS_FILE", settings_json)
+        monkeypatch.setattr(me, "EXPENSES_PRICING_CONFIG_FILE", pricing_json)
+        monkeypatch.setattr(me, "ensure_directories", lambda: None)
+
+        bad_ck = me.build_comp_key("2026 Topps Allen & Ginter Baseball", "Mini", "254", "Matt Olson")
+        good_ck = me.build_comp_key("2024 Topps", "Base", "1", "Aaron Judge")
+
+        poisoned_df = pd.DataFrame(
+            [
+                {
+                    "Comp_Key": bad_ck,
+                    "Set": "2026 Topps Allen & Ginter Baseball",
+                    "Subset": "Mini",
+                    "Card Number": "254",
+                    "Player": "Matt Olson",
+                    "Print Run": "",
+                    "Ungraded": "178.25",
+                    "Valuation_Source": "Verified SCP Exact",
+                    "Card_URL": "https://www.sportscardspro.com/game/baseball-cards-2026-topps-allen-&-ginter/matt-olson-mini-stained-glass-254",
+                    "Source_URL": "https://www.sportscardspro.com/game/baseball-cards-2026-topps-allen-&-ginter/matt-olson-mini-stained-glass-254",
+                    "Last_Updated": "2026-05-30 10:00",
+                },
+                {
+                    "Comp_Key": good_ck,
+                    "Set": "2024 Topps",
+                    "Subset": "Base",
+                    "Card Number": "1",
+                    "Player": "Aaron Judge",
+                    "Print Run": "",
+                    "Ungraded": "5.00",
+                    "Valuation_Source": "Verified SCP Exact",
+                    "Card_URL": "https://www.sportscardspro.com/game/baseball-cards-2024-topps/aaron-judge-1",
+                    "Source_URL": "https://www.sportscardspro.com/game/baseball-cards-2024-topps/aaron-judge-1",
+                    "Last_Updated": "2026-05-30 10:00",
+                },
+            ]
+        )
+        me.save_market_comps_cache(poisoned_df)
+
+        # Seed provenance for both keys
+        upsert_card_provenance(bad_ck, {"sportscardspro": {"source_id": "sportscardspro", "raw_value": 178.25}}, [])
+        upsert_card_provenance(good_ck, {"sportscardspro": {"source_id": "sportscardspro", "raw_value": 5.00}}, [])
+
+        inv_df = pd.DataFrame(
+            [
+                {
+                    "SKU": "SKU-OLSON",
+                    "Set": "2026 Topps Allen & Ginter Baseball",
+                    "Subset": "Mini",
+                    "Card Number": "254",
+                    "Player": "Matt Olson",
+                    "Print Run": "",
+                    "Raw_Price": "178.25",
+                    "Valuation_Source": "Verified SCP Exact",
+                    "Status": "In Stock",
+                },
+                {
+                    "SKU": "SKU-JUDGE",
+                    "Set": "2024 Topps",
+                    "Subset": "Base",
+                    "Card Number": "1",
+                    "Player": "Aaron Judge",
+                    "Print Run": "",
+                    "Raw_Price": "5.00",
+                    "Valuation_Source": "Verified SCP Exact",
+                    "Status": "In Stock",
+                },
+            ]
+        )
+
+        updated_inv, reset_count = me.purge_mismatched_comps_and_recalculate_inventory(inv_df)
+        assert reset_count == 1
+        olson_row = updated_inv.loc[updated_inv["SKU"] == "SKU-OLSON"].iloc[0]
+        assert olson_row["Valuation_Source"] == "Uncomped"
+        assert str(olson_row["Raw_Price"]).strip() in ("", "0", "0.0", "0.00")
+
+        # Poisoned provenance pruned; good provenance preserved
+        assert get_card_provenance(bad_ck) is None
+        assert get_card_provenance(good_ck) is not None
+
+    def test_refresh_inventory_unvalued_only_force_refresh_and_sibling_propagation(self, tmp_path: Path, monkeypatch):
+        import pandas as pd
+        import Core.config as cfg
+        import Core.market_engine as me
+        from Core.comp_provenance import get_card_provenance
+
+        data_dir = tmp_path / "Data"
+        data_dir.mkdir(parents=True, exist_ok=True)
+        monkeypatch.setattr(cfg, "DATA_DIR", data_dir)
+        monkeypatch.setattr(me, "MARKET_COMPS_CACHE_FILE", data_dir / "Market_Comps.csv")
+        monkeypatch.setattr(me, "COLLECTION_HISTORY_FILE", data_dir / "Collection_Value_History.csv")
+        monkeypatch.setattr(me, "GRADING_TIERS_CACHE_FILE", tmp_path / "grading_tiers.json")
+        monkeypatch.setattr(me, "MARKET_SETTINGS_FILE", tmp_path / "market_settings.json")
+        monkeypatch.setattr(me, "MARKET_ALERTS_FILE", tmp_path / "market_alerts.json")
+        monkeypatch.setattr(me, "EXPENSES_PRICING_CONFIG_FILE", tmp_path / "pricing_cfg.json")
+        monkeypatch.setattr(me, "ensure_directories", lambda: None)
+
+        # Ensure zero live HTTP requests can happen
+        def _forbid_http(*args, **kwargs):
+            raise AssertionError("Live HTTP call attempted during offline test!")
+
+        monkeypatch.setattr(me, "_adaptive_http_get", _forbid_http)
+
+        fetched_calls: list[str] = []
+
+        def fake_fetch(set_name, subset_name, card_number, player_name, print_run="", fallback_raw_price=0.0):
+            ck = me.build_comp_key(set_name, subset_name, card_number, player_name, print_run=print_run)
+            fetched_calls.append(ck)
+            price = "10.00" if "judge" in player_name.lower() else "7.50"
+            return {
+                "Comp_Key": ck,
+                "Set": set_name,
+                "Subset": subset_name,
+                "Card Number": card_number,
+                "Player": player_name,
+                "Print Run": print_run,
+                "Ungraded": price,
+                "Grade_7": "12.00",
+                "Grade_8": "15.00",
+                "Grade_9": "25.00",
+                "BGS_9_5": "40.00",
+                "PSA_10": "60.00",
+                "BGS_10": "80.00",
+                "Sales_Volume": "live_scp",
+                "Valuation_Source": "Verified Median Comp",
+                "Comp_Count": "3",
+                "Comp_Confidence": "High",
+                "Card_URL": f"https://www.sportscardspro.com/game/baseball-cards-2025-topps/{player_name.lower().replace(' ', '-')}-{card_number}",
+                "Comp_URL": "",
+                "Source_URL": f"https://www.sportscardspro.com/game/baseball-cards-2025-topps/{player_name.lower().replace(' ', '-')}-{card_number}",
+                "Last_Updated": datetime.now().strftime("%Y-%m-%d %H:%M"),
+                "comps_used": [{"title": f"{set_name} #{card_number} {player_name}", "price": float(price), "date": "2026-05-20", "grade_bucket": "Raw", "url": "https://ebay.com/1", "source": "SportsCardsPro"}],
+                "direct_url": f"https://www.sportscardspro.com/game/baseball-cards-2025-topps/{player_name.lower().replace(' ', '-')}-{card_number}",
+                "matched_title": f"{set_name} {player_name} #{card_number}",
+                "match_kind": "VERIFIED_MEDIAN",
+                "source_quotes": {"sportscardspro": {"source_id": "sportscardspro", "source_name": "SportsCardsPro", "raw_value": float(price), "comp_count": 1}},
+            }
+
+        monkeypatch.setattr(me, "fetch_card_market_comps", fake_fetch)
+
+        inv_df = pd.DataFrame(
+            [
+                # Already valued card
+                {
+                    "SKU": "SKU-OHTANI-1",
+                    "Set": "2025 Topps",
+                    "Subset": "Base",
+                    "Card Number": "17",
+                    "Player": "Shohei Ohtani",
+                    "Print Run": "",
+                    "Raw_Price": "9.00",
+                    "Valuation_Source": "Verified SCP Exact",
+                    "Status": "In Stock",
+                },
+                # Two active siblings of Aaron Judge (one valued, one unvalued) + one Sold copy
+                {
+                    "SKU": "SKU-JUDGE-1",
+                    "Set": "2025 Topps",
+                    "Subset": "Base",
+                    "Card Number": "1",
+                    "Player": "Aaron Judge",
+                    "Print Run": "",
+                    "Raw_Price": "4.00",
+                    "Valuation_Source": "Verified SCP Exact",
+                    "Status": "In Stock",
+                },
+                {
+                    "SKU": "SKU-JUDGE-2",
+                    "Set": "2025 Topps",
+                    "Subset": "Base",
+                    "Card Number": "1",
+                    "Player": "Aaron Judge",
+                    "Print Run": "",
+                    "Raw_Price": "",
+                    "Valuation_Source": "Uncomped",
+                    "Status": "In Stock",
+                },
+                {
+                    "SKU": "SKU-JUDGE-SOLD",
+                    "Set": "2025 Topps",
+                    "Subset": "Base",
+                    "Card Number": "1",
+                    "Player": "Aaron Judge",
+                    "Print Run": "",
+                    "Raw_Price": "",
+                    "Valuation_Source": "Uncomped",
+                    "Status": "Sold",
+                },
+            ]
+        )
+
+        # 1. unvalued_only=True should fetch ONLY Judge (skipping already-valued Ohtani)
+        #    and propagate to BOTH active Judge siblings while leaving Sold & Ohtani untouched!
+        out_unval, _, _ = me.refresh_inventory_market_valuations(
+            inv_df,
+            fetch_live_web_comps=True,
+            refresh_grading_tiers=False,
+            unvalued_only=True,
+        )
+        judge_ck = me.build_comp_key("2025 Topps", "Base", "1", "Aaron Judge")
+        ohtani_ck = me.build_comp_key("2025 Topps", "Base", "17", "Shohei Ohtani")
+        assert fetched_calls == [judge_ck]
+
+        assert out_unval.loc[out_unval["SKU"] == "SKU-OHTANI-1", "Raw_Price"].iloc[0] == "9.00"
+        assert out_unval.loc[out_unval["SKU"] == "SKU-JUDGE-1", "Raw_Price"].iloc[0] == "10.00"
+        assert out_unval.loc[out_unval["SKU"] == "SKU-JUDGE-2", "Raw_Price"].iloc[0] == "10.00"
+        assert out_unval.loc[out_unval["SKU"] == "SKU-JUDGE-SOLD", "Raw_Price"].iloc[0] == ""
+        assert get_card_provenance(judge_ck) is not None
+
+        # 2. Without force_refresh, Judge is fresh today so only Ohtani is fetched on full refresh
+        fetched_calls.clear()
+        out_normal, _, _ = me.refresh_inventory_market_valuations(
+            out_unval,
+            fetch_live_web_comps=True,
+            refresh_grading_tiers=False,
+            unvalued_only=False,
+            force_refresh=False,
+        )
+        assert fetched_calls == [ohtani_ck]
+
+        # 3. With force_refresh=True, BOTH Judge and Ohtani bypass same-day cache and re-fetch!
+        fetched_calls.clear()
+        out_forced, _, _ = me.refresh_inventory_market_valuations(
+            out_normal,
+            fetch_live_web_comps=True,
+            refresh_grading_tiers=False,
+            unvalued_only=False,
+            force_refresh=True,
+        )
+        assert set(fetched_calls) == {judge_ck, ohtani_ck}
+        assert out_forced.loc[out_forced["SKU"] == "SKU-OHTANI-1", "Raw_Price"].iloc[0] == "7.50"
+
