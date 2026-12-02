@@ -3,6 +3,25 @@
   "product": "Tabulas Card Hub",
   "releases": [
     {
+      "version": "0.27.0-beta.7",
+      "date": "2026-12-02",
+      "title": "Sprint A.5: SCP Set-Slug Validation Hardening & Per-Card Match Override Controls",
+      "summary": "Eliminates SportsCardsPro sub-product/relic set-slug leaks (e.g., 2026 Topps Base matching real-one-relic instead of series-2) via strict compare_sportscardspro_set_slug() validation and Flagship Series-1/2 candidate priority, and adds persistent per-card match controls (Flag Wrong Match & Re-Search, Force Re-Search, Bind Exact Card URL Pinning, and Remove Match) across backend APIs and Values & Comps Deep Dive.",
+      "sections": {
+        "Features & Improvements": [
+          "Hardened SCP <set_slug> Validation & Flagship Series-2 Resolution (Core/comp_validator.py, Core/market_engine.py): Added compare_sportscardspro_set_slug() to strip sport-card boilerplate, allow only benign Flagship series qualifiers (series-1/series-2) for unqualified Flagship sets, hard-reject any unexplained extra set-slug tokens (real-one-relic, auto, chrome, heritage, holiday, update, celebracion, all-star, rookie-cup, silver-pack, 1990, now, etc.), and prioritize numeric Flagship Series-1 (#1-350) and Series-2 (#351-700) direct slugs.",
+          "Persistent Rejected-URL Blocklist & Pinned-URL Overrides (Core/comp_provenance.py, Core/market_engine.py): Extended comp_provenance.json with per-card rejected_urls and pinned_url preserved across refreshes and prunes, added fetch_valuation_from_pinned_url() stamping Valuation_Source = 'Pinned SCP Match', and updated purge_mismatched_comps_and_recalculate_inventory() to evict sub-product leaks while preserving user-pinned matches.",
+          "Backend Match-Control Endpoints & Active Sibling Propagation (Core/sales_engine.py, Core/valuation_store.py, launch_tabulas_hub.py): Added POST /api/values-comps/flag-mismatch, POST /api/values-comps/bind-url, and POST /api/values-comps/remove-match, upgraded POST /api/values-comps/refresh with force_refresh=True, and propagated updates across all active non-Sold sibling SKUs while preserving Sold rows and SKU-specific manual overrides."
+        ],
+        "UI & Workflow": [
+          "Per-Card Match Controls in Values & Comps Deep Dive (App.jsx): Added Force Re-Search, Wrong Match / Re-Search, Bind Card URL modal (with live price fetch & pin lock), Remove Match inline confirm (with optional URL blocklist checkbox), a Pinned Match pill with one-click Unpin, and a collapsible rejected-URL blocklist badge with Clear Blocklist."
+        ],
+        "Bug Fixes": [
+          "Fixed 2026 Topps Baseball Base cards (#500 Shohei Ohtani, Gerrit Cole) locking to baseball-cards-2026-topps-real-one-relic/... instead of baseball-cards-2026-topps-series-2/..., while ensuring genuine Real One Relic subset cards still match their relic set_slug."
+        ]
+      }
+    },
+    {
       "version": "0.27.0-beta.6",
       "date": "2026-12-02",
       "title": "Sprint A: Valuation & Comp Pipeline Overhaul (Smart Token-Set Variant Matcher, Audit Fix, Comp Provenance, Live Refresh & Bulk Controls)",

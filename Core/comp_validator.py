@@ -215,7 +215,27 @@ _SINGULARIZE_MAP: dict[str, str] = {
     "stars": "star",
     "diamonds": "diamond",
     "chromes": "chrome",
+    "archives": "archive",
+    "promos": "promo",
+    "cards": "card",
 }
+
+_SCP_SPORT_WORDS = frozenset({
+    "baseball", "basketball", "football", "hockey", "soccer", "racing", "formula", "f1",
+})
+_SCP_LEADING_BOILERPLATE = _SCP_SPORT_WORDS | frozenset({"non", "sport", "cards", "card"})
+_SCP_FLAGSHIP_SERIES_NUMS = frozenset({"1", "2", "one", "two"})
+_SCP_FLAGSHIP_BRAND_SETS: tuple[frozenset[str], ...] = (
+    frozenset({"topps"}),
+    frozenset({"upper", "deck"}),
+    frozenset({"donruss"}),
+    frozenset({"score"}),
+    frozenset({"fleer"}),
+)
+_SCP_SET_DROP_STOPWORDS = _SCP_LEADING_BOILERPLATE | frozenset({"and", "the", "of", "set", "base"})
+_SCP_SUBSET_DROP_STOPWORDS = frozenset({
+    "base", "set", "card", "cards", "and", "the", "of", "in", "parallel", "variation",
+})
 
 _NAME_SUFFIXES = frozenset({"jr", "sr", "ii", "iii", "iv", "v"})
 
@@ -512,6 +532,164 @@ def compare_variant_tokens(
     }
 
 
+def is_unqualified_flagship_set(target_set: str, target_subset: str = "") -> bool:
+    """
+    Returns True when `target_set` is an unqualified Flagship set such as
+    '2026 Topps Baseball' or '2024 Topps' (i.e. does NOT specify Series 1/2,
+    Update, Chrome, Heritage, Allen & Ginter, etc.).
+    """
+    set_clean = strip_accents(str(target_set or "")).lower().strip()
+    if not set_clean:
+        return False
+    set_years = set(re.findall(r"\b(19\d\d|20\d\d)\b", set_clean))
+    set_tokens = {
+        _SINGULARIZE_MAP.get(t, t)
+        for t in re.findall(r"[a-z0-9]+", set_clean)
+        if t and t not in _SCP_SET_DROP_STOPWORDS
+    }
+    core_tokens = frozenset(set_tokens - set_years - {"flagship"})
+    if core_tokens not in _SCP_FLAGSHIP_BRAND_SETS:
+        return False
+    sub_clean = strip_accents(str(target_subset or "")).lower().strip()
+    sub_tokens = {
+        _SINGULARIZE_MAP.get(t, t)
+        for t in re.findall(r"[a-z0-9]+", sub_clean)
+        if t and t not in _SCP_SUBSET_DROP_STOPWORDS
+    }
+    if {"series", "update"} & sub_tokens:
+        return False
+    return True
+
+
+def compare_sportscardspro_set_slug(
+    target_set: str,
+    target_subset: str,
+    candidate_set_slug: str,
+) -> dict[str, Any]:
+    """
+    Strictly validates a SportsCardsPro `<set_slug>` segment (e.g.
+    `baseball-cards-2026-topps-real-one-relic` vs `baseball-cards-2026-topps-series-2`)
+    against the card's `target_set` and `target_subset`.
+
+    - Strips leading sport-card boilerplate (`baseball`, `basketball`, `football`,
+      `hockey`, `soccer`, `racing`, `formula`, `f1`, `non-sport`, `cards`, `card`).
+    - Strips tokens matching the card's normalized `target_set` + `target_subset` + year.
+    - Allows benign Flagship series qualifiers (`series`, `1`, `2`, `one`, `two`)
+      ONLY when `target_set` is an unqualified Flagship set AND `series` is present
+      in `candidate_set_slug` (preventing `real-one-relic` or `tier-one` from leaking).
+    - Hard-rejects (`MISMATCH`) whenever `candidate_set_slug` has ANY unexplained
+      extra tokens (e.g. `real-one-relic`, `relic`, `auto`, `chrome`, `heritage`,
+      `holiday`, `update`, `celebracion`, `all-star`, `rookie-cup`, `silver-pack`,
+      `1990`, `now`, `mini`, `insert`, `promo`, etc.) unless explicitly present in
+      `target_set` or `target_subset`.
+    """
+    raw_slug = strip_accents(str(candidate_set_slug or "")).strip().lower()
+    if not raw_slug:
+        return {
+            "is_match": False,
+            "match_kind": "MISMATCH",
+            "extra_tokens": set(),
+            "missing_tokens": set(),
+            "matched_subset_tokens": set(),
+            "reason": "empty_set_slug",
+        }
+
+    set_clean = strip_accents(str(target_set or "")).strip().lower()
+    sub_clean = strip_accents(str(target_subset or "")).strip().lower()
+
+    raw_cand_tokens = [t for t in re.findall(r"[a-z0-9]+", raw_slug) if t]
+
+    # Record leading sport word (before stripping boilerplate) to catch cross-sport mismatches
+    cand_sport = ""
+    idx_lead = 0
+    while idx_lead < len(raw_cand_tokens) and raw_cand_tokens[idx_lead] in _SCP_LEADING_BOILERPLATE:
+        if not cand_sport and raw_cand_tokens[idx_lead] in _SCP_SPORT_WORDS:
+            cand_sport = raw_cand_tokens[idx_lead]
+        idx_lead += 1
+    trimmed_cand_tokens = raw_cand_tokens[idx_lead:]
+
+    target_set_raw_tokens = [t for t in re.findall(r"[a-z0-9]+", set_clean) if t]
+    target_sports = {t for t in target_set_raw_tokens if t in _SCP_SPORT_WORDS}
+
+    reasons: list[str] = []
+    if cand_sport and target_sports and cand_sport not in target_sports:
+        reasons.append(f"sport_mismatch:{cand_sport}")
+
+    # Normalize & singularize candidate tokens (dropping connector "and")
+    cand_tokens_list: list[str] = []
+    for tok in trimmed_cand_tokens:
+        if tok == "and":
+            continue
+        norm_t = _SINGULARIZE_MAP.get(tok, tok)
+        if norm_t:
+            cand_tokens_list.append(norm_t)
+    cand_token_set = set(cand_tokens_list)
+
+    # 4-digit year parity
+    target_set_years = set(re.findall(r"\b(19\d\d|20\d\d)\b", set_clean))
+    target_sub_years = set(re.findall(r"\b(19\d\d|20\d\d)\b", sub_clean))
+    cand_years = set(re.findall(r"\b(19\d\d|20\d\d)\b", raw_slug))
+
+    if target_set_years:
+        missing_yrs = target_set_years - cand_years
+        if missing_yrs:
+            reasons.append(f"year_mismatch:{','.join(sorted(missing_yrs))}")
+        conflict_yrs = cand_years - (target_set_years | target_sub_years)
+        if conflict_yrs:
+            reasons.append(f"year_conflict:{','.join(sorted(conflict_yrs))}")
+
+    # Normalize target_set and target_subset tokens
+    target_set_tokens = {
+        _SINGULARIZE_MAP.get(t, t)
+        for t in target_set_raw_tokens
+        if t and t not in _SCP_SET_DROP_STOPWORDS
+    } | target_set_years
+
+    target_sub_raw_tokens = [t for t in re.findall(r"[a-z0-9]+", sub_clean) if t]
+    target_subset_tokens = {
+        _SINGULARIZE_MAP.get(t, t)
+        for t in target_sub_raw_tokens
+        if t and t not in _SCP_SUBSET_DROP_STOPWORDS
+    } | target_sub_years
+
+    # Allow benign Flagship series qualifiers ONLY for unqualified Flagship sets
+    # AND ONLY when "series" appears in candidate_set_slug alongside 1/2/one/two.
+    benign_flagship_tokens: set[str] = set()
+    if is_unqualified_flagship_set(set_clean, sub_clean) and "series" in cand_tokens_list:
+        benign_flagship_tokens.add("series")
+        for i, tok in enumerate(cand_tokens_list):
+            if tok == "series" and i + 1 < len(cand_tokens_list):
+                nxt = cand_tokens_list[i + 1]
+                if nxt in _SCP_FLAGSHIP_SERIES_NUMS:
+                    benign_flagship_tokens.add(nxt)
+
+    allowed_tokens = target_set_tokens | target_subset_tokens | benign_flagship_tokens
+    extra_tokens = cand_token_set - allowed_tokens
+    matched_subset_tokens = (cand_token_set - target_set_tokens - benign_flagship_tokens) & target_subset_tokens
+
+    # Required target_set tokens (allow omitting "topps" only when another distinct brand token is present)
+    required_set_tokens = set(target_set_tokens) - {"flagship"}
+    if "topps" in required_set_tokens and len(required_set_tokens - target_set_years) >= 2:
+        if (required_set_tokens - {"topps"}) <= cand_token_set:
+            required_set_tokens.discard("topps")
+    missing_tokens = required_set_tokens - cand_token_set
+
+    if extra_tokens:
+        reasons.append(f"extra_set_slug_tokens:{','.join(sorted(extra_tokens))}")
+    if missing_tokens:
+        reasons.append(f"missing_set_slug_tokens:{','.join(sorted(missing_tokens))}")
+
+    is_match = len(reasons) == 0
+    return {
+        "is_match": is_match,
+        "match_kind": "EXACT" if is_match else "MISMATCH",
+        "extra_tokens": extra_tokens,
+        "missing_tokens": missing_tokens,
+        "matched_subset_tokens": matched_subset_tokens,
+        "reason": "; ".join(reasons),
+    }
+
+
 def validate_comp_candidate(
     card: dict[str, Any],
     candidate_title: str,
@@ -651,6 +829,7 @@ def validate_comp_candidate(
         rejection_reasons.append("unexpected_set_edition:topps")
         edition_ok = False
 
+    unqualified_flagship = is_unqualified_flagship_set(set_clean, sub_combined)
     for kw_up, kw_words in _SET_BRAND_EDITION_GROUPS:
         in_target = kw_up in set_up
         if kw_up == "ALLEN":
@@ -661,8 +840,11 @@ def validate_comp_candidate(
             rejection_reasons.append(f"missing_set_edition:{kw_words}")
             edition_ok = False
         elif not in_target and in_title and not _contains_token_phrase(sub_low, kw_words):
-            rejection_reasons.append(f"unexpected_set_edition:{kw_words}")
-            edition_ok = False
+            if unqualified_flagship and kw_up in ("SERIES 1", "SERIES 2"):
+                matched_tokens.append(f"edition:{kw_words}")
+            else:
+                rejection_reasons.append(f"unexpected_set_edition:{kw_words}")
+                edition_ok = False
         elif in_target and in_title:
             matched_tokens.append(f"edition:{kw_words}")
 
