@@ -702,6 +702,107 @@ def auto_allocate_pc_and_sale_copies(
 # ==============================================================================
 # 2. ITEM #9: LOT, COMPLETE SET, TEAM SET, ROOKIE & RAINBOW RECOMMENDER
 # ==============================================================================
+def _clean_str(val, default: str = "") -> str:
+    if val is None:
+        return default
+    try:
+        if pd.isna(val):
+            return default
+    except Exception:
+        pass
+    s = str(val).strip()
+    if s.lower() == "nan":
+        return default
+    return s if s else default
+
+
+def _safe_round_float(val, default: float = 0.0) -> float:
+    f = float(_safe_float(val, default))
+    if not np.isfinite(f):
+        f = float(default)
+    return round(f, 2)
+
+
+def _natural_card_number_sort_key(card_number: str) -> tuple:
+    """Natural sort key for card numbers: numeric prefixes first (#2 before #10), then alphanumeric (BP-2 before BP-10)."""
+    raw = _clean_str(card_number).lstrip("#").strip()
+    if not raw:
+        return (2, 0, (), "")
+    m_num = re.match(r"^(\d+)(.*)$", raw)
+    if m_num:
+        num_val = int(m_num.group(1))
+        suffix = m_num.group(2).strip().upper()
+        suffix_parts = (
+            tuple(
+                (0, int(tok), "") if tok.isdigit() else (1, 0, tok)
+                for tok in re.split(r"(\d+)", suffix)
+                if tok
+            )
+            if suffix
+            else ()
+        )
+        return (0, num_val, suffix_parts, raw.upper())
+    parts = tuple(
+        (0, int(tok), "") if tok.isdigit() else (1, 0, tok.upper())
+        for tok in re.split(r"(\d+)", raw)
+        if tok
+    )
+    return (1, 0, parts, raw.upper())
+
+
+def _plural_count(count: int, singular: str, plural: str) -> str:
+    return f"{int(count)} {singular if int(count) == 1 else plural}"
+
+
+def _build_included_card_dict(item: dict) -> dict:
+    raw_val = _safe_round_float(item.get("Raw_Price"), 0.0)
+    rec_val_raw = item.get("Rec_Sale_Price")
+    if _clean_str(rec_val_raw):
+        rec_val = _safe_round_float(rec_val_raw, raw_val)
+    else:
+        rec_val = raw_val
+    est_grade = _clean_str(item.get("Est_Grade")) or _clean_str(item.get("Est_PSA"))
+    return {
+        "sku": _clean_str(item.get("SKU")),
+        "set_name": _clean_str(item.get("Set")),
+        "subset": _clean_str(item.get("Subset"), "Base"),
+        "card_number": _clean_str(item.get("Card Number")).lstrip("#").strip(),
+        "player": _clean_str(item.get("Player")),
+        "team": _clean_str(item.get("Team")),
+        "est_grade": est_grade,
+        "raw_value": raw_val,
+        "rec_sale_price": rec_val,
+        "status": _clean_str(item.get("Status"), "In Stock"),
+    }
+
+
+def _sort_included_cards(cards: list[dict]) -> list[dict]:
+    return sorted(
+        cards,
+        key=lambda c: (_natural_card_number_sort_key(c.get("card_number", "")), c.get("sku", "")),
+    )
+
+
+def _build_missing_card_dict(row) -> dict:
+    return {
+        "card_number": _clean_str(row.get("Card Number", "")).lstrip("#").strip(),
+        "player": _clean_str(row.get("Player", "")),
+        "team": _clean_str(row.get("Team", "")),
+        "subset": _clean_str(row.get("Subset", "Base"), "Base"),
+    }
+
+
+def _sort_missing_cards(cards: list[dict]) -> list[dict]:
+    return sorted(
+        cards,
+        key=lambda c: (
+            _natural_card_number_sort_key(c.get("card_number", "")),
+            c.get("subset", "").upper(),
+            c.get("player", "").upper(),
+        ),
+    )
+
+
 def generate_lot_and_set_recommendations(
     inv_df: pd.DataFrame,
     master_chk_df: Optional[pd.DataFrame] = None,
@@ -727,6 +828,12 @@ def generate_lot_and_set_recommendations(
         "Pricing_Strategy",
         "Rationale",
         "Included_SKUs",
+        "Target_Total_Cards",
+        "Included_Count",
+        "Missing_Count",
+        "Completion_Summary",
+        "Included_Cards",
+        "Missing_Cards",
     ]
     if inv_df is None or inv_df.empty:
         return pd.DataFrame(columns=cols)
@@ -779,6 +886,21 @@ def generate_lot_and_set_recommendations(
         if surplus_slice:
             surplus_skus_by_key[ck] = surplus_slice
 
+    # Pre-index checklist rows by set name for fast lookup across all categories
+    chk_by_set: dict[str, pd.DataFrame] = {}
+    if (
+        master_chk_df is not None
+        and not master_chk_df.empty
+        and "Set" in master_chk_df.columns
+    ):
+        relevant_sets = set(sellable_cards["Set"].astype(str).unique())
+        filtered_chk = master_chk_df[master_chk_df["Set"].astype(str).isin(relevant_sets)]
+        for s_name, s_df in filtered_chk.groupby("Set"):
+            chk_by_set[str(s_name)] = s_df.copy()
+
+    def _get_chk_set(set_name: str) -> pd.DataFrame:
+        return chk_by_set.get(str(set_name), pd.DataFrame())
+
     recommendations = []
     lot_seq = 1
     disc_mult = max(0.50, 1.0 - (float(lot_discount_pct) / 100.0))
@@ -786,159 +908,369 @@ def generate_lot_and_set_recommendations(
 
     # CATEGORY 1: COMPLETE BASE SETS & SET BUILDER LOTS
     for set_name, set_surplus_df in sellable_cards.groupby("Set"):
-        chk_set = (
-            master_chk_df[master_chk_df["Set"] == set_name].copy()
-            if (master_chk_df is not None and not master_chk_df.empty)
-            else pd.DataFrame()
-        )
+        set_name_str = _clean_str(set_name)
+        chk_set = _get_chk_set(set_name_str)
         base_surplus = set_surplus_df[set_surplus_df["Subset"].str.upper().isin(("BASE", "BASE SET"))]
-        surplus_base_cnums = {norm(cn) for cn in base_surplus["Card Number"]}
+        if base_surplus.empty:
+            continue
 
-        if not chk_set.empty:
-            chk_base = chk_set[chk_set["Subset"].str.upper().isin(("BASE", "BASE SET"))].drop_duplicates(subset=["Card Number"])
-            all_base_cnums = {norm(cn) for cn in chk_base["Card Number"]}
+        chosen_items = []
+        for _, b_row in base_surplus.iterrows():
+            ck = b_row["Card_Key"]
+            if surplus_skus_by_key.get(ck):
+                chosen_items.append(surplus_skus_by_key[ck][0])
 
-            if all_base_cnums and all_base_cnums.issubset(surplus_base_cnums):
-                max_complete_sets = int(base_surplus["Surplus_Sellable_Qty"].min())
-                chosen_skus = []
-                raw_sum = 0.0
-                for _, b_row in base_surplus.iterrows():
-                    ck = b_row["Card_Key"]
-                    if surplus_skus_by_key.get(ck):
-                        s_item = surplus_skus_by_key[ck][0]
-                        chosen_skus.append(str(s_item["SKU"]))
-                        raw_sum += _safe_float(s_item.get("Raw_Price"), 0.0)
+        included_cards = _sort_included_cards([_build_included_card_dict(item) for item in chosen_items])
+        if not included_cards:
+            continue
+        chosen_skus = [c["sku"] for c in included_cards]
+        included_cnums = {norm(c["card_number"]) for c in included_cards if norm(c["card_number"])}
+        raw_sum = _safe_round_float(sum(c["raw_value"] for c in included_cards), 0.0)
 
-                rec_price = round(raw_sum * prem_mult, 2)
-                recommendations.append({
-                    "Lot_ID": f"LOT-{lot_seq:03d}",
-                    "Lot_Category": "Complete Base Set",
-                    "Set": set_name,
-                    "Lot_Title": f"{set_name} Complete Base Set ({len(all_base_cnums)} Cards)",
-                    "Unique_Cards": len(all_base_cnums),
-                    "Total_Cards": len(all_base_cnums),
-                    "Sum_Individual_Raw_USD": round(raw_sum, 2),
-                    "Recommended_Lot_Price_USD": rec_price,
-                    "Pricing_Strategy": f"+{complete_set_premium_pct:.0f}% Complete Set Convenience Premium",
-                    "Rationale": f"100% of checklist present in duplicate/surplus inventory ({max_complete_sets} extra set(s) available while retaining PC set).",
-                    "Included_SKUs": ", ".join(chosen_skus),
-                })
-                lot_seq += 1
+        chk_base = pd.DataFrame()
+        all_base_cnums: set[str] = set()
+        if (
+            not chk_set.empty
+            and "Subset" in chk_set.columns
+            and "Card Number" in chk_set.columns
+        ):
+            chk_base = chk_set[
+                chk_set["Subset"].astype(str).str.strip().str.upper().isin(("BASE", "BASE SET"))
+            ].copy()
+            if not chk_base.empty:
+                chk_base["_norm_cn"] = chk_base["Card Number"].map(norm)
+                chk_base = chk_base[chk_base["_norm_cn"] != ""].drop_duplicates(subset=["_norm_cn"])
+                all_base_cnums = set(chk_base["_norm_cn"])
 
-            elif len(base_surplus) >= 15:
-                chosen_skus = []
-                raw_sum = 0.0
-                for _, b_row in base_surplus.iterrows():
-                    ck = b_row["Card_Key"]
-                    if surplus_skus_by_key.get(ck):
-                        s_item = surplus_skus_by_key[ck][0]
-                        chosen_skus.append(str(s_item["SKU"]))
-                        raw_sum += _safe_float(s_item.get("Raw_Price"), 0.0)
-                rec_price = round(raw_sum * disc_mult, 2)
-                recommendations.append({
-                    "Lot_ID": f"LOT-{lot_seq:03d}",
-                    "Lot_Category": "Base Set Builder Lot",
-                    "Set": set_name,
-                    "Lot_Title": f"{set_name} Base Set Builder Lot ({len(base_surplus)} Unique Cards, No Duplicates)",
-                    "Unique_Cards": len(base_surplus),
-                    "Total_Cards": len(base_surplus),
-                    "Sum_Individual_Raw_USD": round(raw_sum, 2),
-                    "Recommended_Lot_Price_USD": rec_price,
-                    "Pricing_Strategy": f"-{lot_discount_pct:.0f}% Set-Builder Bundle Discount",
-                    "Rationale": f"{len(base_surplus)} unique base cards with multiple copies in inventory (retains 1 copy of each for your PC).",
-                    "Included_SKUs": ", ".join(chosen_skus),
-                })
-                lot_seq += 1
+        if all_base_cnums and all_base_cnums.issubset(included_cnums):
+            max_complete_sets = int(base_surplus["Surplus_Sellable_Qty"].min())
+            rec_price = _safe_round_float(raw_sum * prem_mult, 0.0)
+            target_total = int(len(all_base_cnums))
+            recommendations.append({
+                "Lot_ID": f"LOT-{lot_seq:03d}",
+                "Lot_Category": "Complete Base Set",
+                "Set": set_name_str,
+                "Lot_Title": f"{set_name_str} Complete Base Set ({target_total} Cards)",
+                "Unique_Cards": target_total,
+                "Total_Cards": target_total,
+                "Sum_Individual_Raw_USD": raw_sum,
+                "Recommended_Lot_Price_USD": rec_price,
+                "Pricing_Strategy": f"+{complete_set_premium_pct:.0f}% Complete Set Convenience Premium",
+                "Rationale": f"100% of checklist present in duplicate/surplus inventory ({max_complete_sets} extra set(s) available while retaining PC set).",
+                "Included_SKUs": ", ".join(chosen_skus),
+                "Target_Total_Cards": target_total,
+                "Included_Count": int(len(included_cards)),
+                "Missing_Count": 0,
+                "Completion_Summary": f"Complete Base Set ({target_total}/{target_total})",
+                "Included_Cards": included_cards,
+                "Missing_Cards": [],
+            })
+            lot_seq += 1
+
+        elif len(base_surplus) >= 15:
+            rec_price = _safe_round_float(raw_sum * disc_mult, 0.0)
+            if all_base_cnums:
+                missing_cnums = all_base_cnums - included_cnums
+                missing_rows = chk_base[chk_base["_norm_cn"].isin(missing_cnums)]
+                missing_cards = _sort_missing_cards([_build_missing_card_dict(r) for _, r in missing_rows.iterrows()])
+                target_total = int(len(all_base_cnums))
+                missing_count = int(len(missing_cards))
+                completion_summary = (
+                    f"{_plural_count(missing_count, 'card', 'cards')} missing from full base set"
+                    if missing_count > 0
+                    else f"Complete Base Set ({target_total}/{target_total})"
+                )
+            else:
+                missing_cards = []
+                target_total = int(len(chosen_skus))
+                missing_count = 0
+                completion_summary = "No checklist reference"
+
+            recommendations.append({
+                "Lot_ID": f"LOT-{lot_seq:03d}",
+                "Lot_Category": "Base Set Builder Lot",
+                "Set": set_name_str,
+                "Lot_Title": f"{set_name_str} Base Set Builder Lot ({len(included_cards)} Unique Cards, No Duplicates)",
+                "Unique_Cards": int(len(included_cards)),
+                "Total_Cards": int(len(included_cards)),
+                "Sum_Individual_Raw_USD": raw_sum,
+                "Recommended_Lot_Price_USD": rec_price,
+                "Pricing_Strategy": f"-{lot_discount_pct:.0f}% Set-Builder Bundle Discount",
+                "Rationale": f"{len(included_cards)} unique base cards with multiple copies in inventory (retains 1 copy of each for your PC).",
+                "Included_SKUs": ", ".join(chosen_skus),
+                "Target_Total_Cards": target_total,
+                "Included_Count": int(len(included_cards)),
+                "Missing_Count": missing_count,
+                "Completion_Summary": completion_summary,
+                "Included_Cards": included_cards,
+                "Missing_Cards": missing_cards,
+            })
+            lot_seq += 1
 
     # CATEGORY 2: TEAM SETS & TEAM LOTS
     for (set_name, team_name), team_df in sellable_cards.groupby(["Set", "Team"]):
-        t_clean = str(team_name or "").strip()
+        set_name_str = _clean_str(set_name)
+        t_clean = _clean_str(team_name)
         if not t_clean or t_clean.upper() in ("NO TEAM", "UNKNOWN", "NAN"):
             continue
         if len(team_df) < 3:
             continue
 
-        chosen_skus = []
-        raw_sum = 0.0
+        chosen_items = []
         for _, t_row in team_df.iterrows():
             ck = t_row["Card_Key"]
             if surplus_skus_by_key.get(ck):
-                s_item = surplus_skus_by_key[ck][0]
-                chosen_skus.append(str(s_item["SKU"]))
-                raw_sum += _safe_float(s_item.get("Raw_Price"), 0.0)
+                chosen_items.append(surplus_skus_by_key[ck][0])
 
-        if len(chosen_skus) >= 3:
-            rec_price = max(3.99, round(raw_sum * disc_mult, 2))
+        included_cards = _sort_included_cards([_build_included_card_dict(item) for item in chosen_items])
+        if len(included_cards) >= 3:
+            chosen_skus = [c["sku"] for c in included_cards]
+            raw_sum = _safe_round_float(sum(c["raw_value"] for c in included_cards), 0.0)
+            rec_price = max(3.99, _safe_round_float(raw_sum * disc_mult, 0.0))
+
+            chk_set = _get_chk_set(set_name_str)
+            missing_cards: list[dict] = []
+            target_total = int(len(included_cards))
+            missing_count = 0
+            completion_summary = "No checklist reference"
+
+            if (
+                not chk_set.empty
+                and "Team" in chk_set.columns
+                and "Card Number" in chk_set.columns
+            ):
+                chk_team_all = chk_set[
+                    chk_set["Team"].astype(str).str.strip().str.upper() == t_clean.upper()
+                ].copy()
+                chk_team_base = (
+                    chk_team_all[
+                        chk_team_all["Subset"].astype(str).str.strip().str.upper().isin(("BASE", "BASE SET"))
+                    ].copy()
+                    if (not chk_team_all.empty and "Subset" in chk_team_all.columns)
+                    else pd.DataFrame()
+                )
+                if not chk_team_base.empty:
+                    chk_team_base["_norm_cn"] = chk_team_base["Card Number"].map(norm)
+                    chk_team_base = chk_team_base[chk_team_base["_norm_cn"] != ""].drop_duplicates(subset=["_norm_cn"])
+                    target_cnums = set(chk_team_base["_norm_cn"])
+                    included_team_base_cnums = {
+                        norm(c["card_number"])
+                        for c in included_cards
+                        if c["subset"].strip().upper() in ("BASE", "BASE SET") and norm(c["card_number"])
+                    }
+                    missing_cnums = target_cnums - included_team_base_cnums
+                    missing_rows = chk_team_base[chk_team_base["_norm_cn"].isin(missing_cnums)]
+                    missing_cards = _sort_missing_cards([_build_missing_card_dict(r) for _, r in missing_rows.iterrows()])
+                    target_total = int(len(target_cnums))
+                    missing_count = int(len(missing_cards))
+                    completion_summary = (
+                        f"Complete Team Set ({target_total}/{target_total})"
+                        if missing_count == 0
+                        else f"{_plural_count(missing_count, 'card', 'cards')} missing from full team set"
+                    )
+                elif not chk_team_all.empty:
+                    chk_team_all["_norm_cn"] = chk_team_all["Card Number"].map(norm)
+                    chk_team_all["_sub_k"] = (
+                        chk_team_all["Subset"].map(lambda s: canonical_subset_key(s, set_name_str))
+                        if "Subset" in chk_team_all.columns
+                        else "BASE"
+                    )
+                    chk_team_all = chk_team_all[chk_team_all["_norm_cn"] != ""].drop_duplicates(
+                        subset=["_norm_cn", "_sub_k"]
+                    )
+                    included_pairs = {
+                        (norm(c["card_number"]), canonical_subset_key(c["subset"], set_name_str))
+                        for c in included_cards
+                        if norm(c["card_number"])
+                    }
+                    missing_rows_list = [
+                        _build_missing_card_dict(r)
+                        for _, r in chk_team_all.iterrows()
+                        if (r["_norm_cn"], r["_sub_k"]) not in included_pairs
+                    ]
+                    missing_cards = _sort_missing_cards(missing_rows_list)
+                    target_total = int(len(chk_team_all))
+                    missing_count = int(len(missing_cards))
+                    completion_summary = (
+                        f"Complete Team Set ({target_total}/{target_total})"
+                        if missing_count == 0
+                        else f"{_plural_count(missing_count, 'card', 'cards')} missing from full team set"
+                    )
+
             recommendations.append({
                 "Lot_ID": f"LOT-{lot_seq:03d}",
                 "Lot_Category": "Team Set / Lot",
-                "Set": set_name,
-                "Lot_Title": f"{set_name} {t_clean} Team Lot ({len(chosen_skus)} Unique Cards)",
-                "Unique_Cards": len(chosen_skus),
-                "Total_Cards": len(chosen_skus),
-                "Sum_Individual_Raw_USD": round(raw_sum, 2),
+                "Set": set_name_str,
+                "Lot_Title": f"{set_name_str} {t_clean} Team Lot ({len(chosen_skus)} Unique Cards)",
+                "Unique_Cards": int(len(chosen_skus)),
+                "Total_Cards": int(len(chosen_skus)),
+                "Sum_Individual_Raw_USD": raw_sum,
                 "Recommended_Lot_Price_USD": rec_price,
                 "Pricing_Strategy": f"-{lot_discount_pct:.0f}% Team Fan Bundle",
                 "Rationale": f"Includes {len(chosen_skus)} unique {t_clean} cards pulled strictly from duplicate copies.",
                 "Included_SKUs": ", ".join(chosen_skus),
+                "Target_Total_Cards": target_total,
+                "Included_Count": int(len(included_cards)),
+                "Missing_Count": missing_count,
+                "Completion_Summary": completion_summary,
+                "Included_Cards": included_cards,
+                "Missing_Cards": missing_cards,
             })
             lot_seq += 1
 
     # CATEGORY 3: PARALLEL & PARTIAL RAINBOW LOTS
     for (set_name, cnum_str, player_name), rb_df in sellable_cards.groupby(["Set", "Card Number", "Player"]):
+        set_name_str = _clean_str(set_name)
+        cnum_clean = _clean_str(cnum_str).lstrip("#").strip()
+        player_clean = _clean_str(player_name)
         if len(rb_df) >= 2:
-            chosen_skus = []
-            raw_sum = 0.0
+            chosen_items = []
             subs_included = []
             for _, r_row in rb_df.iterrows():
                 ck = r_row["Card_Key"]
                 if surplus_skus_by_key.get(ck):
-                    s_item = surplus_skus_by_key[ck][0]
-                    chosen_skus.append(str(s_item["SKU"]))
-                    subs_included.append(str(r_row["Subset"]))
-                    raw_sum += _safe_float(s_item.get("Raw_Price"), 0.0)
-            if len(chosen_skus) >= 2:
-                rec_price = round(raw_sum * 1.05, 2)
+                    chosen_items.append(surplus_skus_by_key[ck][0])
+                    subs_included.append(_clean_str(r_row["Subset"], "Base"))
+
+            included_cards = _sort_included_cards([_build_included_card_dict(item) for item in chosen_items])
+            if len(included_cards) >= 2:
+                chosen_skus = [c["sku"] for c in included_cards]
+                raw_sum = _safe_round_float(sum(c["raw_value"] for c in included_cards), 0.0)
+                rec_price = _safe_round_float(raw_sum * 1.05, 0.0)
+
+                chk_set = _get_chk_set(set_name_str)
+                missing_cards = []
+                target_total = int(len(included_cards))
+                missing_count = 0
+                completion_summary = "No checklist reference"
+
+                if (
+                    not chk_set.empty
+                    and "Card Number" in chk_set.columns
+                    and "Subset" in chk_set.columns
+                ):
+                    target_cn = norm(cnum_clean)
+                    cn_matches = chk_set[chk_set["Card Number"].map(norm) == target_cn].copy()
+                    if not cn_matches.empty:
+                        p_matches = cn_matches
+                        if "Player" in cn_matches.columns and player_clean:
+                            exact_p = cn_matches[
+                                cn_matches["Player"].astype(str).str.strip().str.upper() == player_clean.upper()
+                            ]
+                            if not exact_p.empty:
+                                p_matches = exact_p.copy()
+                            else:
+                                norm_p = cn_matches[cn_matches["Player"].map(norm) == norm(player_clean)]
+                                if not norm_p.empty:
+                                    p_matches = norm_p.copy()
+                        p_matches["_sub_k"] = p_matches["Subset"].map(lambda s: canonical_subset_key(s, set_name_str))
+                        p_matches = p_matches.drop_duplicates(subset=["_sub_k"])
+                        target_sub_keys = set(p_matches["_sub_k"])
+                        included_sub_keys = {
+                            canonical_subset_key(c["subset"], set_name_str) for c in included_cards
+                        }
+                        missing_sub_keys = target_sub_keys - included_sub_keys
+                        missing_rows = p_matches[p_matches["_sub_k"].isin(missing_sub_keys)]
+                        missing_cards = _sort_missing_cards([_build_missing_card_dict(r) for _, r in missing_rows.iterrows()])
+                        target_total = int(len(target_sub_keys))
+                        missing_count = int(len(missing_cards))
+                        completion_summary = (
+                            f"Complete Rainbow ({target_total}/{target_total})"
+                            if missing_count == 0
+                            else f"{_plural_count(missing_count, 'parallel', 'parallels')} missing from full rainbow"
+                        )
+
                 recommendations.append({
                     "Lot_ID": f"LOT-{lot_seq:03d}",
                     "Lot_Category": "Player Rainbow Lot",
-                    "Set": set_name,
-                    "Lot_Title": f"{set_name} #{cnum_str} {player_name} Rainbow Starter Lot ({', '.join(subs_included[:4])})",
-                    "Unique_Cards": len(chosen_skus),
-                    "Total_Cards": len(chosen_skus),
-                    "Sum_Individual_Raw_USD": round(raw_sum, 2),
+                    "Set": set_name_str,
+                    "Lot_Title": f"{set_name_str} #{cnum_clean} {player_clean} Rainbow Starter Lot ({', '.join(subs_included[:4])})",
+                    "Unique_Cards": int(len(chosen_skus)),
+                    "Total_Cards": int(len(chosen_skus)),
+                    "Sum_Individual_Raw_USD": raw_sum,
                     "Recommended_Lot_Price_USD": rec_price,
                     "Pricing_Strategy": "+5% Rainbow Collector Premium",
-                    "Rationale": f"Bundles {len(chosen_skus)} surplus variations/parallels of #{cnum_str} {player_name}.",
+                    "Rationale": f"Bundles {len(chosen_skus)} surplus variations/parallels of #{cnum_clean} {player_clean}.",
                     "Included_SKUs": ", ".join(chosen_skus),
+                    "Target_Total_Cards": target_total,
+                    "Included_Count": int(len(included_cards)),
+                    "Missing_Count": missing_count,
+                    "Completion_Summary": completion_summary,
+                    "Included_Cards": included_cards,
+                    "Missing_Cards": missing_cards,
                 })
                 lot_seq += 1
 
     non_base_sellable = sellable_cards[~sellable_cards["Subset"].str.upper().isin(("BASE", "BASE SET"))]
     for (set_name, sub_name), sub_df in non_base_sellable.groupby(["Set", "Subset"]):
+        set_name_str = _clean_str(set_name)
+        sub_name_str = _clean_str(sub_name)
         if len(sub_df) >= 3:
-            chosen_skus = []
-            raw_sum = 0.0
+            chosen_items = []
             for _, s_row in sub_df.iterrows():
                 ck = s_row["Card_Key"]
                 if surplus_skus_by_key.get(ck):
-                    s_item = surplus_skus_by_key[ck][0]
-                    chosen_skus.append(str(s_item["SKU"]))
-                    raw_sum += _safe_float(s_item.get("Raw_Price"), 0.0)
-            if len(chosen_skus) >= 3:
-                rec_price = round(raw_sum * disc_mult, 2)
+                    chosen_items.append(surplus_skus_by_key[ck][0])
+
+            included_cards = _sort_included_cards([_build_included_card_dict(item) for item in chosen_items])
+            if len(included_cards) >= 3:
+                chosen_skus = [c["sku"] for c in included_cards]
+                raw_sum = _safe_round_float(sum(c["raw_value"] for c in included_cards), 0.0)
+                rec_price = _safe_round_float(raw_sum * disc_mult, 0.0)
+
+                chk_set = _get_chk_set(set_name_str)
+                missing_cards = []
+                target_total = int(len(included_cards))
+                missing_count = 0
+                completion_summary = "No checklist reference"
+
+                if (
+                    not chk_set.empty
+                    and "Subset" in chk_set.columns
+                    and "Card Number" in chk_set.columns
+                ):
+                    chk_sub = chk_set[
+                        chk_set["Subset"].astype(str).str.strip().str.upper() == sub_name_str.upper()
+                    ].copy()
+                    if chk_sub.empty:
+                        sub_ck = canonical_subset_key(sub_name_str, set_name_str)
+                        chk_sub = chk_set[
+                            chk_set["Subset"].map(lambda s: canonical_subset_key(s, set_name_str)) == sub_ck
+                        ].copy()
+                    if not chk_sub.empty:
+                        chk_sub["_norm_cn"] = chk_sub["Card Number"].map(norm)
+                        chk_sub = chk_sub[chk_sub["_norm_cn"] != ""].drop_duplicates(subset=["_norm_cn"])
+                        target_cnums = set(chk_sub["_norm_cn"])
+                        included_cnums = {norm(c["card_number"]) for c in included_cards if norm(c["card_number"])}
+                        missing_cnums = target_cnums - included_cnums
+                        missing_rows = chk_sub[chk_sub["_norm_cn"].isin(missing_cnums)]
+                        missing_cards = _sort_missing_cards([_build_missing_card_dict(r) for _, r in missing_rows.iterrows()])
+                        target_total = int(len(target_cnums))
+                        missing_count = int(len(missing_cards))
+                        completion_summary = (
+                            f"Complete Insert Set ({target_total}/{target_total})"
+                            if missing_count == 0
+                            else f"{_plural_count(missing_count, 'card', 'cards')} missing from full insert set"
+                        )
+
                 recommendations.append({
                     "Lot_ID": f"LOT-{lot_seq:03d}",
                     "Lot_Category": "Parallel / Insert Lot",
-                    "Set": set_name,
-                    "Lot_Title": f"{set_name} {sub_name} Parallel/Insert Lot ({len(chosen_skus)} Cards)",
-                    "Unique_Cards": len(chosen_skus),
-                    "Total_Cards": len(chosen_skus),
-                    "Sum_Individual_Raw_USD": round(raw_sum, 2),
+                    "Set": set_name_str,
+                    "Lot_Title": f"{set_name_str} {sub_name_str} Parallel/Insert Lot ({len(chosen_skus)} Cards)",
+                    "Unique_Cards": int(len(chosen_skus)),
+                    "Total_Cards": int(len(chosen_skus)),
+                    "Sum_Individual_Raw_USD": raw_sum,
                     "Recommended_Lot_Price_USD": rec_price,
                     "Pricing_Strategy": f"-{lot_discount_pct:.0f}% Parallel Lot Discount",
-                    "Rationale": f"{len(chosen_skus)} unique '{sub_name}' cards with duplicate copies in inventory.",
+                    "Rationale": f"{len(chosen_skus)} unique '{sub_name_str}' cards with duplicate copies in inventory.",
                     "Included_SKUs": ", ".join(chosen_skus),
+                    "Target_Total_Cards": target_total,
+                    "Included_Count": int(len(included_cards)),
+                    "Missing_Count": missing_count,
+                    "Completion_Summary": completion_summary,
+                    "Included_Cards": included_cards,
+                    "Missing_Cards": missing_cards,
                 })
                 lot_seq += 1
 
@@ -949,29 +1281,44 @@ def generate_lot_and_set_recommendations(
         surplus_list = surplus_skus_by_key.get(ck, [])
         if len(surplus_list) < 4:
             continue
-        lot_qty = min(10, len(surplus_list))
+        lot_qty = int(min(10, len(surplus_list)))
         picked_items = surplus_list[:lot_qty]
-        skus_str = ", ".join(str(x["SKU"]) for x in picked_items)
-        raw_sum = sum(_safe_float(x.get("Raw_Price"), 0.0) for x in picked_items)
-        rec_price = max(3.99, round(raw_sum * 0.80, 2))
+        included_cards = _sort_included_cards([_build_included_card_dict(x) for x in picked_items])
+        skus_str = ", ".join(c["sku"] for c in included_cards)
+        raw_sum = _safe_round_float(sum(c["raw_value"] for c in included_cards), 0.0)
+        rec_price = max(3.99, _safe_round_float(raw_sum * 0.80, 0.0))
+        set_name_str = _clean_str(d_row["Set"])
+        cnum_clean = _clean_str(d_row["Card Number"]).lstrip("#").strip()
+        player_clean = _clean_str(d_row["Player"])
+        sub_clean = _clean_str(d_row["Subset"], "Base")
         recommendations.append({
             "Lot_ID": f"LOT-{lot_seq:03d}",
             "Lot_Category": "Multi-Copy Player Lot",
-            "Set": d_row["Set"],
-            "Lot_Title": f"({lot_qty}) {d_row['Set']} #{d_row['Card Number']} {d_row['Player']} [{d_row['Subset']}] Lot",
+            "Set": set_name_str,
+            "Lot_Title": f"({lot_qty}) {set_name_str} #{cnum_clean} {player_clean} [{sub_clean}] Lot",
             "Unique_Cards": 1,
             "Total_Cards": lot_qty,
-            "Sum_Individual_Raw_USD": round(raw_sum, 2),
+            "Sum_Individual_Raw_USD": raw_sum,
             "Recommended_Lot_Price_USD": rec_price,
             "Pricing_Strategy": "-20% Multi-Copy Bulk Investor Lot",
-            "Rationale": f"Moves {lot_qty} surplus copies of #{d_row['Card Number']} {d_row['Player']} in one transaction while keeping {d_row['Target_Retain_Qty']} in PC.",
+            "Rationale": f"Moves {lot_qty} surplus copies of #{cnum_clean} {player_clean} in one transaction while keeping {int(d_row['Target_Retain_Qty'])} in PC.",
             "Included_SKUs": skus_str,
+            "Target_Total_Cards": lot_qty,
+            "Included_Count": lot_qty,
+            "Missing_Count": 0,
+            "Completion_Summary": f"Multi-copy bulk lot ({lot_qty} copies)",
+            "Included_Cards": included_cards,
+            "Missing_Cards": [],
         })
         lot_seq += 1
 
     rec_df = pd.DataFrame(recommendations, columns=cols)
     try:
-        atomic_write_text(RECOMMENDED_LOTS_FILE, json.dumps(recommendations, indent=2), encoding="utf-8")
+        atomic_write_text(
+            RECOMMENDED_LOTS_FILE,
+            json.dumps(recommendations, indent=2, allow_nan=False),
+            encoding="utf-8",
+        )
     except Exception:
         pass
     return rec_df

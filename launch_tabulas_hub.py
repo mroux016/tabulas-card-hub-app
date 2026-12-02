@@ -2972,6 +2972,29 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
             self._send_json({"success": True, **statement}, no_cache=True)
             return
 
+        if route == "/api/analytics/inventory-value":
+            from Core.config import COLLECTION_HISTORY_FILE
+            from Core.database import load_inventory_df
+            from Core.inventory_analytics import build_inventory_value_analytics
+            from Core.valuation_store import load_valuation_overrides
+
+            inv_df = load_inventory_df()
+            inv_records = inv_df.to_dict(orient="records") if (inv_df is not None and not inv_df.empty) else []
+            overrides = load_valuation_overrides()
+            history_rows = _read_csv_records(COLLECTION_HISTORY_FILE, max_rows=5000) if COLLECTION_HISTORY_FILE.exists() else []
+            try:
+                grading_fee = float((query.get("grading_fee") or ["25"])[0] or 25.0)
+            except (TypeError, ValueError):
+                grading_fee = 25.0
+            analytics = build_inventory_value_analytics(
+                inv_records,
+                overrides=overrides,
+                history_rows=history_rows,
+                grading_fee_default=grading_fee,
+            )
+            self._send_json({"success": True, **analytics}, no_cache=True)
+            return
+
         if route == "/api/compute/status":
             from Core.compute_backend import probe_system_hardware
             force_p = (query.get("refresh") or ["false"])[0].lower() == "true"
@@ -3934,14 +3957,38 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
             return
 
         if route == "/api/sales/lots":
+            import math
             from Core.database import load_inventory_df
             from Core.sales_engine import build_card_level_inventory_df, generate_lot_and_set_recommendations
+
+            def _sanitize_lot_val(v):
+                if isinstance(v, float):
+                    return 0.0 if (math.isnan(v) or math.isinf(v)) else v
+                if isinstance(v, list):
+                    return [_sanitize_lot_val(item) for item in v]
+                if isinstance(v, dict):
+                    return {str(k): _sanitize_lot_val(val) for k, val in v.items()}
+                return v
+
             inv_df = load_inventory_df()
             strict_multi = (query.get("strictMulti") or ["true"])[0].lower() == "true"
             lots_df = generate_lot_and_set_recommendations(inv_df, only_surplus_multi_copies=strict_multi)
             card_lvl_df = build_card_level_inventory_df(inv_df, default_retain_qty=1)
+            raw_lots = lots_df.to_dict(orient="records") if not lots_df.empty else []
+            clean_lots = []
+            for row in raw_lots:
+                cleaned = _sanitize_lot_val(row)
+                if not isinstance(cleaned.get("Included_Cards"), list):
+                    cleaned["Included_Cards"] = []
+                if not isinstance(cleaned.get("Missing_Cards"), list):
+                    cleaned["Missing_Cards"] = []
+                cleaned["Target_Total_Cards"] = int(cleaned.get("Target_Total_Cards") or cleaned.get("Total_Cards") or 0)
+                cleaned["Included_Count"] = int(cleaned.get("Included_Count") or len(cleaned["Included_Cards"]) or cleaned.get("Total_Cards") or 0)
+                cleaned["Missing_Count"] = int(cleaned.get("Missing_Count") or len(cleaned["Missing_Cards"]) or 0)
+                cleaned["Completion_Summary"] = str(cleaned.get("Completion_Summary") or "")
+                clean_lots.append(cleaned)
             self._send_json({
-                "lots": lots_df.to_dict(orient="records") if not lots_df.empty else [],
+                "lots": clean_lots,
                 "cardLevel": card_lvl_df.to_dict(orient="records") if not card_lvl_df.empty else [],
             })
             return

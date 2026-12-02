@@ -1,7 +1,33 @@
 // @ts-nocheck
 import React, { useState, useEffect, useMemo, useRef } from 'react';
 
-const APP_VERSION = '0.27.0-beta.8';
+const APP_VERSION = '0.27.0-beta.9';
+
+function matchesMultiTokenSearch(haystack, query) {
+  const trimmed = String(query || '').trim();
+  if (!trimmed) return true;
+  const hayLower = String(haystack || '').toLowerCase();
+  const tokens = trimmed
+    .split(/\s+/)
+    .map((tok) => {
+      const low = tok.toLowerCase();
+      const stripped = low.replace(/^#+/, '');
+      return stripped || low;
+    })
+    .filter(Boolean);
+  if (tokens.length === 0) return true;
+  return tokens.every((tok) => hayLower.includes(tok));
+}
+
+function parsePageSizeValue(raw, fallback = 250) {
+  const n = parseInt(raw, 10);
+  if (Number.isNaN(n)) return fallback;
+  return n <= 0 ? -1 : n;
+}
+
+function effectivePageSize(pageSize, totalCount) {
+  return pageSize <= 0 ? Math.max(1, Number(totalCount) || 0) : pageSize;
+}
 
 function isCardGradedRow(card) {
   if (!card || typeof card !== 'object') return false;
@@ -287,6 +313,7 @@ const NAV_CATEGORIES = [
     icon: '⚙️',
     items: [
       { id: 'general_settings', label: 'General Settings', icon: '⚙️' },
+      { id: 'dev_tools', label: 'Developer Tools', icon: '🛠️', devOnly: true },
       { id: 'about', label: 'Check for Updates', icon: '🔄' },
       { id: 'notification_history', label: 'Notification History', icon: '🔔', hiddenUntilLaunched: true },
     ],
@@ -6798,6 +6825,7 @@ function ValuesCompsWorkspace({ skin, inventory, openInventoryEditorForSkus, pus
   const [manualNote, setManualNote] = useState('');
   const [manualApplyAllCopies, setManualApplyAllCopies] = useState(false);
   const [savingManual, setSavingManual] = useState(false);
+  const [compQuickPickSearch, setCompQuickPickSearch] = useState('');
 
   const [compModalOpen, setCompModalOpen] = useState(false);
   const [compForm, setCompForm] = useState({
@@ -8051,8 +8079,14 @@ function ValuesCompsWorkspace({ skin, inventory, openInventoryEditorForSkus, pus
                 <button type="button" onClick={() => setCompModalOpen(false)} className="text-slate-400 hover:text-white text-sm">✕</button>
               </div>
               <div className="grid grid-cols-2 gap-2 text-xs">
-                <div className="col-span-2">
-                  <label className="block text-slate-400 mb-1">Quick Pick from Inventory (Optional)</label>
+                <div className="col-span-2 space-y-1.5">
+                  <label className="block text-slate-400">Quick Pick from Inventory (Optional)</label>
+                  <input
+                    value={compQuickPickSearch}
+                    onChange={(e) => setCompQuickPickSearch(e.target.value)}
+                    placeholder="Filter full inventory by Player, Set, Card #, Subset, SKU..."
+                    className="w-full bg-slate-950 border border-slate-700 rounded-xl px-2.5 py-1.5 text-xs"
+                  />
                   <select
                     value={compForm.comp_sku}
                     onChange={(e) => {
@@ -8075,9 +8109,11 @@ function ValuesCompsWorkspace({ skin, inventory, openInventoryEditorForSkus, pus
                     className="w-full bg-slate-950 border border-slate-700 rounded-xl px-2.5 py-1.5"
                   >
                     <option value="">— Enter custom comp card manually —</option>
-                    {(inventory || []).slice(0, 200).map((c) => (
-                      <option key={c.SKU} value={c.SKU}>{c.SKU} • {c.Set} #{c['Card Number']} {c.Player} [{c.Subset}]</option>
-                    ))}
+                    {(inventory || [])
+                      .filter((c) => matchesMultiTokenSearch(`${c.SKU || ''} ${c.Set || ''} ${c.Subset || ''} ${c['Card Number'] || ''} ${c.Player || ''} ${c.Team || ''}`, compQuickPickSearch))
+                      .map((c) => (
+                        <option key={c.SKU} value={c.SKU}>{c.SKU} • {c.Set} #{c['Card Number']} {c.Player} [{c.Subset}]</option>
+                      ))}
                   </select>
                 </div>
                 <div>
@@ -10683,7 +10719,7 @@ export default function App() {
       .then((res) => {
         if (!res?.success) pushNotification('Logs Folder', res?.error || 'Could not open Logs folder.', 'System', 'warning');
       })
-      .catch(() => pushNotification('Logs Folder', `Logs live at ${STORAGE_ROOT}\\Logs\\Logs\\`, 'System', 'info'));
+      .catch(() => pushNotification('Logs Folder', `Logs live at ${STORAGE_ROOT}\\Logs\\Logs\\`, 'System', 'info', { toastOnly: true }));
   };
 
   const [setLibActionBusy, setSetLibActionBusy] = useState('');
@@ -10943,7 +10979,7 @@ export default function App() {
         }
         if (Array.isArray(res.checkpoints)) setResumableCheckpoints(res.checkpoints);
         if (res.lanes) syncLanesPayload(res.lanes);
-        pushNotification('Checkpoint Discarded', `Removed saved checkpoint for ${cp.label || cp.job_type}.`, 'Task Monitor', 'info');
+        pushNotification('Checkpoint Discarded', `Removed saved checkpoint for ${cp.label || cp.job_type}.`, 'Task Monitor', 'info', { toastOnly: true });
       })
       .catch((err) => {
         pushNotification('Discard Error', err?.message || 'Network error discarding checkpoint.', 'Task Monitor', 'error');
@@ -10983,6 +11019,7 @@ export default function App() {
   const [trackedYearF, setTrackedYearF] = useState('All Years');
   const [trackedMfgF, setTrackedMfgF] = useState('All Manufacturers');
   const [trackedDupOnly, setTrackedDupOnly] = useState(false);
+  const [trackedStatusF, setTrackedStatusF] = useState('All Statuses');
   const [trackedSortBy, setTrackedSortBy] = useState('Release_Date');
   const [trackedSortDir, setTrackedSortDir] = useState('desc');
   const [showManualAddInv, setShowManualAddInv] = useState(false);
@@ -11152,6 +11189,18 @@ export default function App() {
   const [invHoldFilter, setInvHoldFilter] = useState('All Hold Tags');
   const [invStatusFilter, setInvStatusFilter] = useState('All Statuses');
   const [invSearch, setInvSearch] = useState('');
+  const [invDrilldownBanner, setInvDrilldownBanner] = useState(null);
+
+  const openFilteredInventoryFromCollection = ({ player = '', setName = '', cardNumber = '', subset = '', label = '' }) => {
+    setInvHoldFilter('All Hold Tags');
+    setInvStatusFilter('All Statuses');
+    setInvSetFilter(setName ? normalizeSetName(setName) : 'All Sets');
+    const tokens = [player, cardNumber ? String(cardNumber).replace(/^#/, '') : '', subset].map((s) => String(s || '').trim()).filter(Boolean);
+    setInvSearch(tokens.join(' '));
+    setInvDrilldownBanner({ label: label || tokens.join(' • ') || 'Collection Value Filter' });
+    setInvPage(1);
+    setActivePage('inventory');
+  };
   const [selectedInvSkus, setSelectedInvSkus] = useState([]);
   const [invEditorIdx, setInvEditorIdx] = useState(0);
   const [invEditorImgBust, setInvEditorImgBust] = useState(0);
@@ -11587,7 +11636,7 @@ export default function App() {
   };
 
   useEffect(() => {
-    const relevantPage = activePage === 'set_scraper' || activePage === 'set_browser' || (activePage === 'general_settings' && devMode);
+    const relevantPage = activePage === 'set_scraper' || activePage === 'set_browser' || (activePage === 'dev_tools' && devMode);
     if (!relevantPage && !showReleaseDateSyncPanel && !showVintageEraPanel && !releaseDateSyncStatus.running) return undefined;
     fetchReleaseDateSyncStatus();
     if (showReleaseDateSyncPanel || showVintageEraPanel) {
@@ -11596,7 +11645,7 @@ export default function App() {
     if (!releaseDateSyncStatus.running) return undefined;
     const timer = setInterval(fetchReleaseDateSyncStatus, 1200);
     return () => clearInterval(timer);
-  }, [activePage, showReleaseDateSyncPanel, showVintageEraPanel, releaseDateSyncStatus.running]);
+  }, [activePage, devMode, showReleaseDateSyncPanel, showVintageEraPanel, releaseDateSyncStatus.running]);
 
   const openOrphanPairingModal = (batchName) => {
     const cleanName = String(batchName || '').trim();
@@ -12252,6 +12301,7 @@ export default function App() {
   };
 
   const [lotCatF, setLotCatF] = useState('All Categories');
+  const [selectedLotDetail, setSelectedLotDetail] = useState(null);
   const [lotSportF, setLotSportF] = useState('All Sports');
   const [lotSetF, setLotSetF] = useState('All Sets');
   const [lotTeamF, setLotTeamF] = useState('');
@@ -12301,6 +12351,28 @@ export default function App() {
   const [plannerData, setPlannerData] = useState({ rows: [], summary: { owned_count: 0, total_count: 0, missing_count: 0, estimated_total_cost: 0 }, subsets: [], players: [] });
 
   const [analyticsTab, setAnalyticsTab] = useState('inventory');
+  const [invAnalytics, setInvAnalytics] = useState(null);
+  const [invAnalyticsLoading, setInvAnalyticsLoading] = useState(false);
+  const [invAnalyticsSort, setInvAnalyticsSort] = useState({ col: 'current_worth', dir: 'desc' });
+
+  const fetchInventoryAnalytics = () => {
+    setInvAnalyticsLoading(true);
+    fetch(`${NODE_API_BASE}/analytics/inventory-value`)
+      .then((r) => r.json())
+      .then((res) => {
+        if (res && res.success !== false && res.summary) {
+          setInvAnalytics(res);
+        }
+      })
+      .catch(() => {})
+      .finally(() => setInvAnalyticsLoading(false));
+  };
+
+  useEffect(() => {
+    if (activePage === 'analytics' && analyticsTab === 'inventory') {
+      fetchInventoryAnalytics();
+    }
+  }, [activePage, analyticsTab]);
   const [devAuditResults, setDevAuditResults] = useState([]);
   const [rotFixScope, setRotFixScope] = useState('all');
   const [rotFixSet, setRotFixSet] = useState('All Sets');
@@ -12406,7 +12478,7 @@ export default function App() {
       .then((r) => r.json())
       .then((res) => {
         if (res && res.schedule) setMaintenanceSchedule(res.schedule);
-        pushNotification('Maintenance Schedule Saved', 'Saved local-first maintenance configuration to Data/maintenance_schedule.json.', 'Scheduler', 'success');
+        pushNotification('Maintenance Schedule Saved', 'Saved local-first maintenance configuration to Data/maintenance_schedule.json.', 'Scheduler', 'success', { toastOnly: true });
       })
       .catch((e) => pushNotification('Maintenance Save Error', e.message || 'Failed to save schedule', 'Scheduler', 'error'))
       .finally(() => setSavingMaintSchedule(false));
@@ -12617,7 +12689,13 @@ export default function App() {
   };
 
   const changeSkin = (key) => { setSkinKey(key); localStorage.setItem('tabulas_skin', key); };
-  const toggleDevMode = (val) => { setDevMode(val); localStorage.setItem('tabulas_dev_mode', String(val)); };
+  const toggleDevMode = (val) => {
+    setDevMode(val);
+    localStorage.setItem('tabulas_dev_mode', String(val));
+    if (!val && activePage === 'dev_tools') {
+      setActivePage('general_settings');
+    }
+  };
 
   const fetchFilteredChecklists = (overrides = {}) => {
     const params = new URLSearchParams();
@@ -12679,7 +12757,8 @@ export default function App() {
                 ? `Found ${d.length} incoming folder(s) • ${totalCards.toLocaleString()} card(s) ready.`
                 : 'No incoming scan folders found in Incoming_Scans.',
               'Scan',
-              'info'
+              'info',
+              { toastOnly: true }
             );
           }
           return d;
@@ -13078,15 +13157,19 @@ export default function App() {
   useEffect(() => { setBatchPage(1); }, [activeBatchName, batchReviewFilter, batchConfFilter, batchSubsetFilter, batchSearchQ]);
 
   useEffect(() => {
+    if (!devMode && activePage === 'dev_tools') {
+      setActivePage('general_settings');
+      return;
+    }
     if (activePage === 'general_settings') {
       fetch(`${NODE_API_BASE}/graded/settings`)
         .then((r) => r.json())
         .then((d) => { if (d?.settings) setGradedSettings(d.settings); })
         .catch(() => {});
-      if (devMode) {
-        fetch(`${NODE_API_BASE}/rate-learner`).then((r) => r.json()).then((rl) => rl && setRateLearnerStats(rl)).catch(() => {});
-        refreshGradingLearningStatus();
-      }
+    }
+    if (activePage === 'dev_tools' && devMode) {
+      fetch(`${NODE_API_BASE}/rate-learner`).then((r) => r.json()).then((rl) => rl && setRateLearnerStats(rl)).catch(() => {});
+      refreshGradingLearningStatus();
     }
   }, [activePage, devMode]);
 
@@ -13255,8 +13338,8 @@ export default function App() {
     if (invHoldFilter !== 'All Hold Tags' && c.Hold_Tag !== invHoldFilter) return false;
     if (invStatusFilter !== 'All Statuses' && c.Status !== invStatusFilter) return false;
     if (invSearch.trim()) {
-      const q = invSearch.toLowerCase();
-      if (!`${c.SKU} ${c.Set} ${c.Subset} ${c['Card Number']} ${c.Player} ${c.Team} ${c.Attributes}`.toLowerCase().includes(q)) return false;
+      const hay = `${c.SKU || ''} ${c.Set || ''} ${c.Subset || ''} ${c['Card Number'] || ''} ${c.Player || ''} ${c.Team || ''} ${c.Attributes || ''} ${c.Cert_Number || ''} ${c.Grading_Company || ''}`;
+      if (!matchesMultiTokenSearch(hay, invSearch)) return false;
     }
     return true;
   }), [inventory, invSetFilter, invHoldFilter, invStatusFilter, invSearch]);
@@ -13535,7 +13618,7 @@ export default function App() {
     const targetSet = targetSkus ? new Set(targetSkus) : null;
     setInventory((prev) => prev.map((r) => (!targetSet || targetSet.has(r.SKU) ? { ...r, Rec_Sale_Price: computeRecommendedPriceForRow(r) } : r)));
     setInventoryDirty(true);
-    pushNotification('Recommended Prices Assigned', `Updated Sale Price for ${targetSet ? targetSet.size : inventory.length} card(s).`, 'Inventory', 'info');
+    pushNotification('Recommended Prices Assigned', `Updated Sale Price for ${targetSet ? targetSet.size : inventory.length} card(s).`, 'Inventory', 'info', { toastOnly: true });
   };
 
   const persistInventoryToDisk = (rowsToSave = inventory, msgTitle = 'Inventory Saved') => {
@@ -13545,7 +13628,7 @@ export default function App() {
         if (res && res.success) {
           setInventory(res.rows || rowsToSave);
           setInventoryDirty(false);
-          pushNotification(msgTitle, `Saved ${(res.rows || rowsToSave).length.toLocaleString()} SKU(s) (${res.renamedFiles || 0} _Cards renamed).`, 'Inventory', 'success');
+          pushNotification(msgTitle, `Saved ${(res.rows || rowsToSave).length.toLocaleString()} SKU(s) (${res.renamedFiles || 0} _Cards renamed).`, 'Inventory', 'success', { toastOnly: true });
           return true;
         }
         pushNotification('Save Error', res?.error || 'Failed to persist inventory to disk.', 'Inventory', 'error');
@@ -13597,7 +13680,7 @@ export default function App() {
       .then((r) => r.json())
       .then((res) => {
         if (res?.success) {
-          pushNotification('Image Rotated', `Rotated ${fileName} ${formatRotateDegreesLabel(degrees)}.`, 'Inventory', 'info');
+          pushNotification('Image Rotated', `Rotated ${fileName} ${formatRotateDegreesLabel(degrees)}.`, 'Inventory', 'info', { toastOnly: true });
           return res;
         }
         pushNotification('Rotate Failed', res?.error || 'Unable to rotate image.', 'Inventory', 'error');
@@ -13690,7 +13773,7 @@ export default function App() {
         if (ok && res && res.success) {
           if (res.inventoryRows) setInventory(res.inventoryRows);
           fetch(`${NODE_API_BASE}/sales/strategy-recommendations`).then((r) => r.json()).then((sr) => sr && setStrategyRecs(sr)).catch(() => {});
-          pushNotification(applyToInv ? 'Strategy Applied' : 'Expenses.csv Saved', `Saved ${ledgerToSave.length} expense row(s) to Data\\Bookkeeping\\Expenses.csv.`, 'Bookkeeping', 'success');
+          pushNotification(applyToInv ? 'Strategy Applied' : 'Expenses.csv Saved', `Saved ${ledgerToSave.length} expense row(s) to Data\\Bookkeeping\\Expenses.csv.`, 'Bookkeeping', 'success', { toastOnly: true });
         } else {
           pushNotification('Save Expenses Failed', res?.error || `HTTP ${status} saving Expenses.csv.`, 'Bookkeeping', 'error');
         }
@@ -13763,7 +13846,8 @@ export default function App() {
         'Already in Tracked Sets',
         `${item?.Set_Name || item?.Folder_Name || 'Set'}${itemSid ? ` (SID ${itemSid})` : ''} is already in your Tracked Sets Queue.`,
         'Set Browser',
-        'warning'
+        'info',
+        { toastOnly: true }
       );
       return;
     }
@@ -13780,7 +13864,8 @@ export default function App() {
         'Already Staged in Cart',
         `${item?.Set_Name || item?.Folder_Name || 'Set'}${itemSid ? ` (SID ${itemSid})` : ''} is already in your Staged Set Cart.`,
         'Set Browser',
-        'info'
+        'info',
+        { toastOnly: true }
       );
       return;
     }
@@ -13819,7 +13904,7 @@ export default function App() {
           snapshots: res.snapshots || [],
           archived_snapshots_count: res.archived_snapshots_count ?? prev.archived_snapshots_count ?? 0,
         }));
-        pushNotification('Update Check Complete', res.message || 'Checked ./Updates.', 'Updater', res.pending_count > 0 ? 'warning' : 'info');
+        pushNotification('Update Check Complete', res.message || 'Checked ./Updates.', 'Updater', res.pending_count > 0 ? 'warning' : 'info', { toastOnly: !(res.pending_count > 0) });
       })
       .catch((e) => pushNotification('Update Check Failed', e.message, 'Updater', 'error'));
   };
@@ -13939,7 +14024,7 @@ export default function App() {
             tokenSource: c.token_source || '',
             maskedToken: c.github_token_masked || '',
           });
-          pushNotification('GitHub Updater Saved', `Repo: ${c.repo || 'not set'} • Channel: ${c.channel}`, 'Updater', 'success');
+          pushNotification('GitHub Updater Saved', `Repo: ${c.repo || 'not set'} • Channel: ${c.channel}`, 'Updater', 'success', { toastOnly: true });
         } else {
           setGhError(res.error || 'Failed to save GitHub updater config.');
         }
@@ -13988,7 +14073,8 @@ export default function App() {
             res.update_available ? 'GitHub Update Available' : 'GitHub Releases Up to Date',
             res.update_available ? `v${res.latest_version} is available (current: v${res.current_version}).` : `Running latest ${res.channel} release (v${res.current_version}).`,
             'Updater',
-            res.update_available ? 'warning' : 'info'
+            res.update_available ? 'warning' : 'info',
+            { toastOnly: !res.update_available }
           );
         } else {
           setGhError(res.error || 'Failed to check GitHub Releases.');
@@ -14773,20 +14859,20 @@ export default function App() {
     );
   };
 
-  const navExpanded = navPinned || navHovered || showSkinPopover;
+  const navExpanded = navPinned || navHovered;
 
   return (
     <div className={`h-screen w-screen overflow-hidden flex ${skin.appBg} ${skin.textMain} font-sans select-none`}>
       {/* LEFT CHROME-PULSE AUTO-COLLAPSING & PINNABLE NAVIGATION RAIL */}
       <div
         onMouseEnter={() => setNavHovered(true)}
-        onMouseLeave={() => { setNavHovered(false); if (!navPinned && !showSkinPopover) setToggledCats({}); }}
+        onMouseLeave={() => { setNavHovered(false); if (!navPinned) setToggledCats({}); }}
         className={`relative z-30 h-full shrink-0 transition-all duration-200 ease-out ${navPinned ? 'w-64' : 'w-[74px]'}`}
       >
         <aside
           className={`h-full ${skin.railBg} border-r ${skin.border} flex flex-col transition-all duration-200 ease-out shadow-2xl ${
             navExpanded ? 'w-64' : 'w-[74px]'
-          } ${!navPinned && (navHovered || showSkinPopover) ? 'absolute left-0 top-0 bottom-0 z-40' : 'relative'}`}
+          } ${!navPinned && navHovered ? 'absolute left-0 top-0 bottom-0 z-40' : 'relative'}`}
         >
           <div className={`px-2.5 py-2.5 border-b ${skin.border} flex items-center ${navExpanded ? 'justify-between gap-2' : 'justify-center'} shrink-0`}>
             <button
@@ -14914,140 +15000,21 @@ export default function App() {
             })}
           </nav>
 
-          {/* Compact DEV Mode Pill (Live Disk API hidden unless disconnected/error in Top Bar) */}
+          {/* Compact DEV Mode Pill (Click to Open Dedicated Developer Tools Page) */}
           {devMode && (
-            <div className="px-2.5 pb-2 shrink-0 flex justify-center">
-              <span className="px-2.5 py-1 rounded-xl text-[10px] font-extrabold bg-fuchsia-950 text-fuchsia-300 border border-fuchsia-600/60 truncate">
-                {navExpanded ? '🧪 DEV MODE ON' : '🧪'}
-              </span>
-            </div>
-          )}
-
-          <div ref={skinPopoverRef} className={`relative p-2.5 border-t ${skin.border} shrink-0`}>
-            <button
-              type="button"
-              onClick={toggleSkinRail}
-              title={`Skins & 3D Themes (Current: ${skin.name})`}
-              className={`w-full flex items-center ${navExpanded ? 'justify-between px-2.5 py-2' : 'justify-center py-1.5'} rounded-xl border transition-all ${
-                showSkinPopover ? skin.accentActive : 'bg-slate-950/70 hover:bg-slate-800/80 border-slate-700/80 text-slate-200'
-              }`}
-            >
-              <div className="flex items-center gap-2.5 min-w-0">
-                <div
-                  style={{ background: skin.swatch }}
-                  className="w-8 h-8 rounded-xl ring-2 ring-white/30 flex items-center justify-center text-base shadow-lg shrink-0"
-                >
-                  🎨
-                </div>
-                {navExpanded && (
-                  <span className="text-xs font-bold text-slate-100 truncate">Skins &amp; 3D Themes</span>
-                )}
-              </div>
-              {navExpanded && (
-                <span className={`text-xs font-extrabold px-1.5 py-0.5 rounded-md ${skin.accentText}`}>
-                  {Object.keys(CHROME_PULSE_SKINS).length}
-                </span>
-              )}
-            </button>
-          </div>
-
-          {showSkinPopover && (
-            <div
-              ref={skinRailRef}
-              className="absolute left-full top-0 bottom-0 z-50 h-full w-[340px] bg-[#070b14] border-r border-slate-800/80 shadow-2xl flex flex-col"
-              style={{ backgroundColor: '#070b14' }}
-            >
-              {/* Header */}
-              <div
-                className="px-4 py-3.5 bg-[#070b14] border-b border-slate-800/80 flex items-center justify-between shrink-0"
-                style={{ backgroundColor: '#070b14' }}
+            <div className={`p-2.5 border-t ${skin.border} shrink-0 flex justify-center`}>
+              <button
+                type="button"
+                onClick={() => setActivePage('dev_tools')}
+                title="Open Developer Tools"
+                className={`w-full px-2.5 py-1.5 rounded-xl text-[10px] font-extrabold border transition truncate cursor-pointer flex items-center justify-center gap-1.5 ${
+                  activePage === 'dev_tools'
+                    ? 'bg-fuchsia-700/90 text-white border-fuchsia-300 ring-1 ring-fuchsia-300/60 shadow-md'
+                    : 'bg-fuchsia-950 hover:bg-fuchsia-900/90 text-fuchsia-200 border-fuchsia-600/60'
+                }`}
               >
-                <div className="flex items-center gap-2">
-                  <svg className="w-4 h-4 text-amber-300 shrink-0" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-                    <path d="M12 2l2.1 6.4L20.5 10.5l-6.4 2.1L12 19l-2.1-6.4L3.5 10.5l6.4-2.1L12 2zm7 13l1.1 3.2 3.2 1.1-3.2 1.1L19 23.6l-1.1-3.2-3.2-1.1 3.2-1.1L19 15z" />
-                  </svg>
-                  <span className="text-xs font-extrabold uppercase tracking-wider text-white">3D SKINS RAIL</span>
-                </div>
-                <button
-                  type="button"
-                  onClick={cancelSkinRail}
-                  title="Close 3D Skins Rail"
-                  className="w-7 h-7 rounded-lg flex items-center justify-center text-slate-400 hover:text-white hover:bg-white/10 transition text-base leading-none"
-                >
-                  ×
-                </button>
-              </div>
-
-              {/* Sub-header pill */}
-              <div className="mx-3.5 mt-3 mb-2 px-3.5 py-2 rounded-xl bg-black/50 border border-white/10 flex items-center justify-between shrink-0">
-                <span className="text-[11px] font-medium text-slate-400">Previewing Palette:</span>
-                <span className={`text-[11px] font-extrabold uppercase tracking-wider ${skin.accentText}`}>
-                  {devMode ? 'DEV PALETTE' : 'LIVE PALETTE'}
-                </span>
-              </div>
-
-              {/* Scrollable Skin Cards List */}
-              <div
-                onMouseLeave={() => setHoveredSkinKey(null)}
-                className="flex-1 overflow-y-auto px-3.5 py-1.5 space-y-3 bg-[#070b14]"
-                style={{ backgroundColor: '#070b14' }}
-              >
-                {Object.entries(CHROME_PULSE_SKINS).map(([k, sObj], idx) => {
-                  const isHighlighted = activePreviewSkinKey === k;
-                  return (
-                    <button
-                      key={k}
-                      type="button"
-                      onMouseEnter={() => setHoveredSkinKey(k)}
-                      onClick={() => setSelectedSkinKey(k)}
-                      className={`w-full rounded-2xl p-3.5 text-left transition-all duration-150 ${sObj.cardBg} ${
-                        isHighlighted
-                          ? 'border-2 border-white shadow-[0_0_22px_rgba(255,255,255,0.22)] ring-1 ring-white/40'
-                          : `border ${sObj.border} hover:border-white/50`
-                      }`}
-                    >
-                      <div className="flex items-center justify-between gap-2 mb-1.5">
-                        <span className={`text-[12px] font-extrabold leading-snug ${sObj.accentText}`}>
-                          {idx + 1}. {sObj.name}
-                        </span>
-                        <span className="flex items-center gap-1.5 shrink-0">
-                          {(sObj.swatches || []).slice(0, 4).map((hex, sIdx) => (
-                            <span
-                              key={sIdx}
-                              className="w-3.5 h-3.5 rounded-full border border-white/25 shadow-sm"
-                              style={{ backgroundColor: hex }}
-                            />
-                          ))}
-                        </span>
-                      </div>
-                      <p className={`text-[11.5px] leading-relaxed whitespace-normal break-words opacity-85 ${sObj.textMain}`}>
-                        {sObj.description || sObj.tagline}
-                      </p>
-                    </button>
-                  );
-                })}
-              </div>
-
-              {/* Sticky Footer */}
-              <div
-                className="p-3.5 border-t border-slate-800/80 bg-[#050912] shrink-0 flex items-center gap-2.5"
-                style={{ backgroundColor: '#050912' }}
-              >
-                <button
-                  type="button"
-                  onClick={applySkinRail}
-                  className={`flex-1 py-2.5 px-4 rounded-xl text-xs font-extrabold transition ${skin.accentBtn}`}
-                >
-                  Apply Skin
-                </button>
-                <button
-                  type="button"
-                  onClick={cancelSkinRail}
-                  className="flex-1 py-2.5 px-4 rounded-xl text-xs font-bold bg-slate-800/90 hover:bg-slate-700/90 text-slate-200 border border-slate-600/60 transition"
-                >
-                  Cancel
-                </button>
-              </div>
+                {navExpanded ? '🧪 DEV MODE ON • Tools' : '🧪'}
+              </button>
             </div>
           )}
         </aside>
@@ -16288,9 +16255,10 @@ export default function App() {
                 return true;
               });
 
-              const totalBatchPages = Math.max(1, Math.ceil(filteredBatchCards.length / batchPageSize));
+              const effBatchPageSize = effectivePageSize(batchPageSize, filteredBatchCards.length);
+              const totalBatchPages = Math.max(1, Math.ceil(filteredBatchCards.length / effBatchPageSize));
               const safeBatchPage = Math.min(batchPage, totalBatchPages);
-              const pageSliceBatch = filteredBatchCards.slice((safeBatchPage - 1) * batchPageSize, safeBatchPage * batchPageSize);
+              const pageSliceBatch = filteredBatchCards.slice((safeBatchPage - 1) * effBatchPageSize, safeBatchPage * effBatchPageSize);
 
               const updateBatchRowInline = (sku, field, value) => {
                 const orig = activeViewCards.find((x) => x.SKU === sku) || {};
@@ -16711,7 +16679,7 @@ export default function App() {
                                     if (res.ok) {
                                       setBatchDraftEdits({});
                                       loadBatchesFromDisk(activeBatchName || currentBatchObj.batchName);
-                                      pushNotification('Batch Edits Saved', `Applied ${res.count} edit(s) and renamed ${res.renamed} card set(s).`, 'Batch', 'success');
+                                      pushNotification('Batch Edits Saved', `Applied ${res.count} edit(s) and renamed ${res.renamed} card set(s).`, 'Batch', 'success', { toastOnly: true });
                                     } else {
                                       pushNotification('Save Failed', res.error, 'Batch', 'error');
                                     }
@@ -17204,12 +17172,12 @@ export default function App() {
                         {/* PAGINATION FOOTER */}
                         <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-400 shrink-0">
                           <span>
-                            Showing {filteredBatchCards.length === 0 ? 0 : ((safeBatchPage - 1) * batchPageSize + 1).toLocaleString()}–{Math.min(filteredBatchCards.length, safeBatchPage * batchPageSize).toLocaleString()} of {filteredBatchCards.length.toLocaleString()} matching card(s) in{' '}
+                            Showing {filteredBatchCards.length === 0 ? 0 : ((safeBatchPage - 1) * effBatchPageSize + 1).toLocaleString()}–{Math.min(filteredBatchCards.length, safeBatchPage * effBatchPageSize).toLocaleString()} of {filteredBatchCards.length.toLocaleString()} matching card(s) in{' '}
                             <span className="font-mono text-sky-300">{isAllBatchesView ? `All ${batches.length} Uncommitted Batches` : currentBatchObj.batchName}</span>
                           </span>
                           <div className="flex items-center gap-2">
-                            <select value={batchPageSize} onChange={(e) => { setBatchPageSize(parseInt(e.target.value, 10) || 250); setBatchPage(1); }} className="bg-slate-950 border border-slate-700 rounded-lg px-2 py-1 text-xs">
-                              <option value={100}>100 / page</option><option value={250}>250 / page</option><option value={500}>500 / page</option>
+                            <select value={batchPageSize} onChange={(e) => { setBatchPageSize(parsePageSizeValue(e.target.value, 250)); setBatchPage(1); }} className="bg-slate-950 border border-slate-700 rounded-lg px-2 py-1 text-xs">
+                              <option value={100}>100 / page</option><option value={250}>250 / page</option><option value={500}>500 / page</option><option value={1000}>1,000 / page</option><option value={2500}>2,500 / page</option><option value={-1}>Show All</option>
                             </select>
                             <button onClick={() => setBatchPage((p) => Math.max(1, p - 1))} disabled={safeBatchPage <= 1} className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 disabled:opacity-40 font-semibold">◀ Prev</button>
                             <span className="font-mono text-white">Page {safeBatchPage} / {totalBatchPages}</span>
@@ -17276,7 +17244,7 @@ export default function App() {
                   body: JSON.stringify({ batchName: ddCardBatch, fileName, degrees }),
                 }).then((r) => r.json()).then((res) => {
                   if (res?.success) {
-                    pushNotification('Image Rotated', `Rotated ${fileName} ${formatRotateDegreesLabel(degrees)}.`, 'Batch', 'info');
+                    pushNotification('Image Rotated', `Rotated ${fileName} ${formatRotateDegreesLabel(degrees)}.`, 'Batch', 'info', { toastOnly: true });
                     return res;
                   }
                   pushNotification('Rotate Failed', res?.error || 'Unable to rotate image.', 'Batch', 'error');
@@ -17514,9 +17482,9 @@ export default function App() {
                               loadBatchesFromDisk(activeBatchName || currentBatchObj.batchName);
                               const renTot = results.reduce((a, r) => a + Number(r.renamedCount || 0), 0);
                               if (isBulkConfirmOnly) {
-                                pushNotification('✅ Page Confirmed Correct', `Confirmed ${targetCards.length} card(s) on this page as correct.`, 'Batch', 'success');
+                                pushNotification('✅ Page Confirmed Correct', `Confirmed ${targetCards.length} card(s) on this page as correct.`, 'Batch', 'success', { toastOnly: true });
                               } else {
-                                pushNotification('Guided Overrides Saved', `Updated ${targetCards.length} card(s) and renamed ${renTot} card set(s).`, 'Batch', 'success');
+                                pushNotification('Guided Overrides Saved', `Updated ${targetCards.length} card(s) and renamed ${renTot} card set(s).`, 'Batch', 'success', { toastOnly: true });
                               }
                             } else {
                               pushNotification('Guided Save Failed', fail.error || 'Could not update batch manifest.', 'Batch', 'error');
@@ -17591,7 +17559,7 @@ export default function App() {
                             body: JSON.stringify({ batchName: cBatch, fileName, degrees }),
                           }).then((r) => r.json()).then((res) => {
                             if (res?.success) {
-                              pushNotification('Image Rotated', `Rotated ${fileName} ${formatRotateDegreesLabel(degrees)}.`, 'Batch', 'info');
+                              pushNotification('Image Rotated', `Rotated ${fileName} ${formatRotateDegreesLabel(degrees)}.`, 'Batch', 'info', { toastOnly: true });
                               return true;
                             }
                             pushNotification('Rotate Failed', res?.error || 'Unable to rotate image.', 'Batch', 'error');
@@ -17652,6 +17620,30 @@ export default function App() {
             {/* 3. INVENTORY */}
             {activePage === 'inventory' && (
               <div className="flex-1 flex flex-col gap-3 min-h-0">
+                {invDrilldownBanner && (
+                  <div className="px-3.5 py-2 rounded-xl bg-cyan-950/75 border border-cyan-500/60 flex flex-wrap items-center justify-between gap-2 text-xs shrink-0 shadow">
+                    <div className="flex items-center gap-2 text-cyan-100">
+                      <span>🔎</span>
+                      <span className="font-semibold">Filtered from Collection Value:</span>
+                      <span className="font-bold text-white">{invDrilldownBanner.label}</span>
+                      <span className="text-cyan-300 font-mono">({filteredInventory.length.toLocaleString()} SKU{filteredInventory.length === 1 ? '' : 's'})</span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setInvDrilldownBanner(null);
+                        setInvSearch('');
+                        setInvSetFilter('All Sets');
+                        setInvHoldFilter('All Hold Tags');
+                        setInvStatusFilter('All Statuses');
+                        setInvPage(1);
+                      }}
+                      className="px-2.5 py-1 rounded-lg bg-slate-900/90 hover:bg-slate-800 border border-cyan-400/50 text-cyan-200 font-bold text-[11px]"
+                    >
+                      ✕ Clear Filter
+                    </button>
+                  </div>
+                )}
                 <div className="flex flex-wrap items-center justify-between gap-2 shrink-0">
                   <h2 className="text-sm font-bold text-white">
                     🗂️ Master Inventory ({filteredInventory.length.toLocaleString()} / {inventory.length.toLocaleString()} SKUs)
@@ -17718,7 +17710,7 @@ export default function App() {
                         const firstPick = inventory.find((c) => c.SKU === selectedInvSkus[0]);
                         if (firstPick) prefillSampleLabelFromCard(firstPick);
                         setActivePage('label_hub');
-                        pushNotification('Labels Queued for Reprint', `Added ${selectedInvSkus.length} SKU(s) into Label Hub Reprint Queue.`, 'Labels', 'info');
+                        pushNotification('Labels Queued for Reprint', `Added ${selectedInvSkus.length} SKU(s) into Label Hub Reprint Queue.`, 'Labels', 'info', { toastOnly: true });
                       }}
                       disabled={selectedInvSkus.length === 0}
                       className="px-2.5 py-1.5 rounded-xl bg-sky-950/80 hover:bg-sky-900 border border-sky-700 text-sky-200 font-semibold text-xs disabled:opacity-40"
@@ -17838,9 +17830,10 @@ export default function App() {
                     </thead>
                     <tbody className="divide-y divide-slate-800/70">
                       {(() => {
-                        const invTotP = Math.max(1, Math.ceil(filteredInventory.length / invPageSize));
+                        const effInvSize = effectivePageSize(invPageSize, filteredInventory.length);
+                        const invTotP = Math.max(1, Math.ceil(filteredInventory.length / effInvSize));
                         const safeInvP = Math.min(invPage, invTotP);
-                        return filteredInventory.slice((safeInvP - 1) * invPageSize, safeInvP * invPageSize);
+                        return filteredInventory.slice((safeInvP - 1) * effInvSize, safeInvP * effInvSize);
                       })().map((card) => {
                         const isSel = selectedInvSkus.includes(card.SKU);
                         return (
@@ -17890,16 +17883,17 @@ export default function App() {
                   </table>
                 </div>
                 {(() => {
-                  const invTotP = Math.max(1, Math.ceil(filteredInventory.length / invPageSize));
+                  const effInvSize = effectivePageSize(invPageSize, filteredInventory.length);
+                  const invTotP = Math.max(1, Math.ceil(filteredInventory.length / effInvSize));
                   const safeInvP = Math.min(invPage, invTotP);
                   return (
                     <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-400 shrink-0 px-1">
                       <span>
-                        Showing {filteredInventory.length === 0 ? 0 : ((safeInvP - 1) * invPageSize + 1).toLocaleString()}–{Math.min(filteredInventory.length, safeInvP * invPageSize).toLocaleString()} of {filteredInventory.length.toLocaleString()} matching SKU(s)
+                        Showing {filteredInventory.length === 0 ? 0 : ((safeInvP - 1) * effInvSize + 1).toLocaleString()}–{Math.min(filteredInventory.length, safeInvP * effInvSize).toLocaleString()} of {filteredInventory.length.toLocaleString()} matching SKU(s)
                       </span>
                       <div className="flex items-center gap-2">
-                        <select value={invPageSize} onChange={(e) => { setInvPageSize(parseInt(e.target.value, 10) || 250); setInvPage(1); }} className="bg-slate-950 border border-slate-700 rounded-lg px-2 py-1 text-xs">
-                          <option value={100}>100 / page</option><option value={250}>250 / page</option><option value={500}>500 / page</option>
+                        <select value={invPageSize} onChange={(e) => { setInvPageSize(parsePageSizeValue(e.target.value, 250)); setInvPage(1); }} className="bg-slate-950 border border-slate-700 rounded-lg px-2 py-1 text-xs">
+                          <option value={100}>100 / page</option><option value={250}>250 / page</option><option value={500}>500 / page</option><option value={1000}>1,000 / page</option><option value={2500}>2,500 / page</option><option value={-1}>Show All</option>
                         </select>
                         <button onClick={() => setInvPage((p) => Math.max(1, Math.min(invTotP, p) - 1))} disabled={safeInvP <= 1} className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 disabled:opacity-40 font-semibold">◀ Prev</button>
                         <span className="font-mono text-white">Page {safeInvP} / {invTotP}</span>
@@ -18258,15 +18252,16 @@ export default function App() {
                 if (clSetF !== 'All Sets' && r.Set !== clSetF) return false;
                 if (clSurplusOnly && safeNum(r.Surplus_Sellable_Qty, 0) <= 0 && safeNum(r.Total_Copies, 0) < 2) return false;
                 if (clSearch.trim()) {
-                  const q = clSearch.toLowerCase();
-                  if (!`${r.Set} ${r.Subset} ${r['Card Number']} ${r.Player} ${r.Team} ${r.Attributes}`.toLowerCase().includes(q)) return false;
+                  const hay = `${r.Set || ''} ${r.Subset || ''} ${r['Card Number'] || ''} ${r.Player || ''} ${r.Team || ''} ${r.Attributes || ''}`;
+                  if (!matchesMultiTokenSearch(hay, clSearch)) return false;
                 }
                 return true;
               });
 
-              const totClPages = Math.max(1, Math.ceil(filteredCl.length / clPageSize));
+              const effClPageSize = effectivePageSize(clPageSize, filteredCl.length);
+              const totClPages = Math.max(1, Math.ceil(filteredCl.length / effClPageSize));
               const safeClPage = Math.min(clPage, totClPages);
-              const sliceCl = filteredCl.slice((safeClPage - 1) * clPageSize, safeClPage * clPageSize);
+              const sliceCl = filteredCl.slice((safeClPage - 1) * effClPageSize, safeClPage * effClPageSize);
 
               const totPhysicalCopies = mergedCl.reduce((a, r) => a + safeNum(r.Total_Copies, 0), 0);
               const totPcRetained = mergedCl.reduce((a, r) => a + safeNum(r.PC_Retained_Qty, 0), 0);
@@ -18298,7 +18293,8 @@ export default function App() {
                         reallocate ? 'Card-Level Saved & Allocated' : 'Card-Level Prices Saved',
                         `Updated ${res.updatedCards || updates.length} unique card(s) across ${res.updatedSkus || 0} physical SKU(s).`,
                         'Inventory',
-                        'success'
+                        'success',
+                        { toastOnly: true }
                       );
                     }
                   })
@@ -18402,10 +18398,10 @@ export default function App() {
                   </div>
 
                   <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-400 shrink-0 px-1">
-                    <span>Showing {filteredCl.length === 0 ? 0 : ((safeClPage - 1) * clPageSize + 1).toLocaleString()}–{Math.min(filteredCl.length, safeClPage * clPageSize).toLocaleString()} of {filteredCl.length.toLocaleString()} unique cards</span>
+                    <span>Showing {filteredCl.length === 0 ? 0 : ((safeClPage - 1) * effClPageSize + 1).toLocaleString()}–{Math.min(filteredCl.length, safeClPage * effClPageSize).toLocaleString()} of {filteredCl.length.toLocaleString()} unique cards</span>
                     <div className="flex items-center gap-2">
-                      <select value={clPageSize} onChange={(e) => { setClPageSize(parseInt(e.target.value, 10) || 250); setClPage(1); }} className="bg-slate-950 border border-slate-700 rounded-lg px-2 py-1 text-xs">
-                        <option value={100}>100 / page</option><option value={250}>250 / page</option><option value={500}>500 / page</option>
+                      <select value={clPageSize} onChange={(e) => { setClPageSize(parsePageSizeValue(e.target.value, 250)); setClPage(1); }} className="bg-slate-950 border border-slate-700 rounded-lg px-2 py-1 text-xs">
+                        <option value={100}>100 / page</option><option value={250}>250 / page</option><option value={500}>500 / page</option><option value={1000}>1,000 / page</option><option value={2500}>2,500 / page</option><option value={-1}>Show All</option>
                       </select>
                       <button onClick={() => setClPage((p) => Math.max(1, p - 1))} disabled={safeClPage <= 1} className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 disabled:opacity-40 font-semibold">◀ Prev</button>
                       <span className="font-mono text-white">Page {safeClPage} / {totClPages}</span>
@@ -18484,7 +18480,8 @@ export default function App() {
                   `Added ${matched.length} Label(s) to Print Batch`,
                   missingCnt > 0 ? `${matched.length} valid SKU(s) added (${missingCnt} not found in Inventory).` : `Queued ${matched.length} SKU(s) for printing.`,
                   'Labels',
-                  'success'
+                  'success',
+                  { toastOnly: true }
                 );
               };
 
@@ -18506,7 +18503,8 @@ export default function App() {
                         'Labels Marked Printed',
                         `Marked ${res.markedCount || cleanSkus.length} SKU(s)${labelDesc ? ` (${labelDesc})` : ''} as Label_Printed = True.`,
                         'Labels',
-                        'success'
+                        'success',
+                        { toastOnly: true }
                       );
                     }
                   })
@@ -18770,7 +18768,7 @@ export default function App() {
                               fetch(`${NODE_API_BASE}/labels/generate`, {
                                 method: 'POST', headers: { 'Content-Type': 'application/json' },
                                 body: JSON.stringify({ mode: 'sample', templateKey: labelTemplate, xOffsetMm: labelXOff, yOffsetMm: labelYOff, usedCellsPage1: getValidSkipsForPage(1), sampleCard: { SKU: sampleLabel.SKU, Set: sampleLabel.Set, 'Card Number': sampleLabel.CardNumber, Player: sampleLabel.Player, Team: sampleLabel.Team, Subset: sampleLabel.Subset, 'Print Run': sampleLabel.PrintRun } }),
-                              }).then((r) => r.json()).then((res) => { if (res.success) { setLastLabelPdf(res); pushNotification('Sample Label PDF Ready', `Rendered ${res.pdfName}`, 'Labels', 'success'); } });
+                              }).then((r) => r.json()).then((res) => { if (res.success) { setLastLabelPdf(res); pushNotification('Sample Label PDF Ready', `Rendered ${res.pdfName}`, 'Labels', 'success', { toastOnly: true }); } });
                             }}
                             className="px-2 py-0.5 rounded bg-amber-950 hover:bg-amber-800 text-amber-200 border border-amber-700 text-[10px] font-bold"
                           >
@@ -18859,7 +18857,7 @@ export default function App() {
                               }).then((r) => r.json()).then((res) => {
                                 if (res.success) {
                                   setLastLabelPdf(res);
-                                  pushNotification('Labels PDF Generated', `Rendered ${res.cardsPrinted} label(s) across ${res.pagesRendered} page(s).`, 'Labels', 'success');
+                                  pushNotification('Labels PDF Generated', `Rendered ${res.cardsPrinted} label(s) across ${res.pagesRendered} page(s).`, 'Labels', 'success', { toastOnly: true });
                                 }
                               });
                             }}
@@ -18871,7 +18869,7 @@ export default function App() {
                             type="button"
                             onClick={() => {
                               fetch(`${NODE_API_BASE}/labels/generate`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ mode: 'alignment', templateKey: labelTemplate, xOffsetMm: labelXOff, yOffsetMm: labelYOff, usedCellsPage1: getValidSkipsForPage(1) }) })
-                                .then((r) => r.json()).then((res) => { if (res.success) { setLastLabelPdf(res); pushNotification('Alignment Sheet Ready', `Generated ${res.pdfName}`, 'Labels', 'success'); } });
+                                .then((r) => r.json()).then((res) => { if (res.success) { setLastLabelPdf(res); pushNotification('Alignment Sheet Ready', `Generated ${res.pdfName}`, 'Labels', 'success', { toastOnly: true }); } });
                             }}
                             className="w-full py-1.5 px-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs font-semibold text-slate-200"
                           >
@@ -19123,6 +19121,10 @@ export default function App() {
                 const missF = Number(ts.Missing_Fronts || 0);
                 const missB = Number(ts.Missing_Backs || 0);
                 const subUpd = Number(ts.Subset_Updates_Needed || 0);
+                const lastScrapedRaw = String(ts.Last_Scraped || '').trim();
+                const isNeverScraped = !lastScrapedRaw || lastScrapedRaw.toUpperCase() === 'NEVER';
+                const isNeedsUpdate = !isNeverScraped && (subUpd > 0 || (missF + missB) > 0);
+                const trackedStatus = isNeverScraped ? 'Never Scraped' : (isNeedsUpdate ? 'Needs Update' : 'Up to Date');
                 return {
                   ...ts,
                   _sid: sid,
@@ -19134,10 +19136,14 @@ export default function App() {
                   _missingFronts: missF,
                   _missingBacks: missB,
                   _missingFbTotal: missF + missB,
+                  _status: trackedStatus,
                 };
               });
 
               const totalDupRows = enrichedTracked.filter((t) => t._isDup).length;
+              const neverScrapedTracked = enrichedTracked.filter((t) => t._status === 'Never Scraped');
+              const needsUpdateTrackedCount = enrichedTracked.filter((t) => t._status === 'Needs Update').length;
+              const upToDateTrackedCount = enrichedTracked.filter((t) => t._status === 'Up to Date').length;
               const trackedSports = Array.from(new Set(trackedSets.map((t) => t.Sport).filter(Boolean))).sort();
               const trackedYears = Array.from(new Set(trackedSets.map((t) => t.Year).filter(Boolean))).sort().reverse();
               const trackedMfgs = Array.from(new Set(trackedSets.map((t) => t.Manufacturer).filter(Boolean))).sort();
@@ -19157,6 +19163,7 @@ export default function App() {
                   if (trackedSportF !== 'All Sports' && ts.Sport !== trackedSportF) return false;
                   if (trackedYearF !== 'All Years' && ts.Year !== trackedYearF) return false;
                   if (trackedMfgF !== 'All Manufacturers' && ts.Manufacturer !== trackedMfgF) return false;
+                  if (trackedStatusF !== 'All Statuses' && ts._status !== trackedStatusF) return false;
                   if (trackedDupOnly && !ts._isDup) return false;
                   if (trackedSearch.trim() && !`${ts._dispName} ${ts.Folder_Name} ${ts.Sport} ${ts.Year} ${ts.Manufacturer} ${ts.Release_Date || ''} ${ts._sid} ${ts.TCDB_URL}`.toLowerCase().includes(trackedSearch.toLowerCase())) return false;
                   return true;
@@ -19365,7 +19372,21 @@ export default function App() {
                     <div className="flex flex-wrap items-center justify-between gap-2 shrink-0">
                       <div className="flex flex-wrap items-center gap-2">
                         <h3 className="text-xs font-bold text-white uppercase">📋 Tracked Sets Queue ({filteredTracked.length} / {trackedSets.length})</h3>
+                        {trackedStatusF !== 'All Statuses' && (
+                          <span className="px-2 py-0.5 rounded-full bg-cyan-950/80 border border-cyan-500/60 text-cyan-200 text-[10.5px] font-bold">
+                            {trackedStatusF}: {filteredTracked.length}
+                          </span>
+                        )}
                         <button onClick={() => setSelectedTrackedUrls(filteredTracked.map((t) => t.TCDB_URL))} className="px-2 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-[11px] font-semibold">☑️ Select Filtered ({filteredTracked.length})</button>
+                        <button
+                          type="button"
+                          disabled={neverScrapedTracked.length === 0}
+                          onClick={() => setSelectedTrackedUrls(neverScrapedTracked.map((t) => t.TCDB_URL))}
+                          title="Select all tracked sets that have never been scraped"
+                          className="px-2.5 py-1 rounded-lg bg-amber-950/80 hover:bg-amber-900 disabled:opacity-40 text-amber-200 border border-amber-600/60 text-[11px] font-bold transition"
+                        >
+                          ☑️ Select All Never Scraped ({neverScrapedTracked.length})
+                        </button>
                         <button onClick={() => setSelectedTrackedUrls([])} className="px-2 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-[11px]">⬜ Clear ({selectedTrackedUrls.length})</button>
                         <button
                           onClick={() => setTrackedDupOnly((v) => !v)}
@@ -19396,7 +19417,8 @@ export default function App() {
                                 'Tracked Sets Saved',
                                 res.message || `Saved ${(res.trackedSets || trackedSets).length} set(s) to tracked_sets.json.`,
                                 'Scraper',
-                                res.removedDuplicates > 0 ? 'warning' : 'success'
+                                res.removedDuplicates > 0 ? 'warning' : 'success',
+                                { toastOnly: !(res.removedDuplicates > 0) }
                               );
                             } else {
                               pushNotification('Save Queue Failed', res?.error || 'Could not save tracked sets.', 'Scraper', 'error');
@@ -19408,7 +19430,7 @@ export default function App() {
                         {trackedSetsDirty ? '💾 Save Queue (Unsaved Changes)' : '💾 Save Queue'}
                       </button>
                     </div>
-                    <div className="grid grid-cols-2 md:grid-cols-5 gap-2 shrink-0">
+                    <div className="grid grid-cols-2 md:grid-cols-6 gap-2 shrink-0">
                       <select value={trackedSportF} onChange={(e) => setTrackedSportF(e.target.value)} className="bg-slate-950 border border-slate-700 rounded-xl px-2 py-1 text-xs">
                         <option>All Sports</option>
                         {trackedSports.map((sp) => <option key={sp}>{sp}</option>)}
@@ -19421,9 +19443,15 @@ export default function App() {
                         <option>All Manufacturers</option>
                         {trackedMfgs.map((m) => <option key={m}>{m}</option>)}
                       </select>
+                      <select value={trackedStatusF} onChange={(e) => setTrackedStatusF(e.target.value)} className="bg-slate-950 border border-slate-700 rounded-xl px-2 py-1 text-xs">
+                        <option value="All Statuses">All Statuses ({enrichedTracked.length})</option>
+                        <option value="Never Scraped">Never Scraped ({neverScrapedTracked.length})</option>
+                        <option value="Needs Update">Needs Update ({needsUpdateTrackedCount})</option>
+                        <option value="Up to Date">Up to Date ({upToDateTrackedCount})</option>
+                      </select>
                       <input value={trackedSearch} onChange={(e) => setTrackedSearch(e.target.value)} placeholder="Search Folder, SID, URL..." className="bg-slate-950 border border-slate-700 rounded-xl px-2.5 py-1 text-xs" />
                       <button
-                        onClick={() => { setTrackedSportF('All Sports'); setTrackedYearF('All Years'); setTrackedMfgF('All Manufacturers'); setTrackedDupOnly(false); setTrackedSearch(''); }}
+                        onClick={() => { setTrackedSportF('All Sports'); setTrackedYearF('All Years'); setTrackedMfgF('All Manufacturers'); setTrackedStatusF('All Statuses'); setTrackedDupOnly(false); setTrackedSearch(''); }}
                         className="px-2.5 py-1 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs font-semibold text-slate-300"
                       >
                         🧹 Clear Filters
@@ -19709,9 +19737,10 @@ export default function App() {
                   const cmp = va.localeCompare(vb, undefined, { numeric: true }) * dir;
                   return cmp !== 0 ? cmp : compareReleaseDateDescThenAlpha(a, b, (x) => x.Set_Name, 'desc');
                 });
-              const totPages = Math.max(1, Math.ceil(finalDirRows.length / dirPageSize));
+              const effDirPageSize = effectivePageSize(dirPageSize, finalDirRows.length);
+              const totPages = Math.max(1, Math.ceil(finalDirRows.length / effDirPageSize));
               const safeDirPage = Math.min(dirPage, totPages);
-              const pageSliceDir = finalDirRows.slice((safeDirPage - 1) * dirPageSize, safeDirPage * dirPageSize);
+              const pageSliceDir = finalDirRows.slice((safeDirPage - 1) * effDirPageSize, safeDirPage * effDirPageSize);
 
               const crawlStartYrNum = parseInt(crawlOpts.startYear, 10) || curCalYear;
               const crawlEndYrNum = parseInt(crawlOpts.endYear, 10) || curCalYear;
@@ -20019,10 +20048,10 @@ export default function App() {
                     </div>
 
                     <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-400 shrink-0">
-                      <span>Showing {finalDirRows.length === 0 ? 0 : ((safeDirPage - 1) * dirPageSize + 1).toLocaleString()}–{Math.min(finalDirRows.length, safeDirPage * dirPageSize).toLocaleString()} of {finalDirRows.length.toLocaleString()} sets in {activeEraTab}</span>
+                      <span>Showing {finalDirRows.length === 0 ? 0 : ((safeDirPage - 1) * effDirPageSize + 1).toLocaleString()}–{Math.min(finalDirRows.length, safeDirPage * effDirPageSize).toLocaleString()} of {finalDirRows.length.toLocaleString()} sets in {activeEraTab}</span>
                       <div className="flex items-center gap-2">
-                        <select value={dirPageSize} onChange={(e) => { setDirPageSize(parseInt(e.target.value, 10) || 250); setDirPage(1); }} className="bg-slate-950 border border-slate-700 rounded-lg px-2 py-1 text-xs">
-                          <option value={100}>100 / page</option><option value={250}>250 / page</option><option value={500}>500 / page</option>
+                        <select value={dirPageSize} onChange={(e) => { setDirPageSize(parsePageSizeValue(e.target.value, 250)); setDirPage(1); }} className="bg-slate-950 border border-slate-700 rounded-lg px-2 py-1 text-xs">
+                          <option value={100}>100 / page</option><option value={250}>250 / page</option><option value={500}>500 / page</option><option value={1000}>1,000 / page</option><option value={2500}>2,500 / page</option><option value={-1}>Show All</option>
                         </select>
                         <button onClick={() => setDirPage((p) => Math.max(1, p - 1))} disabled={safeDirPage <= 1} className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 disabled:opacity-40 font-semibold">◀ Prev</button>
                         <span className="font-mono text-white">Page {safeDirPage} / {totPages}</span>
@@ -20042,8 +20071,8 @@ export default function App() {
                   <div className="flex flex-wrap items-center gap-2">
                     <button onClick={() => { setInspectorIdx(0); openHiddenPage('grading_inspector'); }} disabled={gradingCandidates.length === 0} className={`px-3 py-1.5 rounded-xl font-bold text-xs disabled:opacity-40 ${skin.accentBtn}`}>🔬 Launch Candidate Inspector ({gradingCandidates.length})</button>
                     <button onClick={() => setShowCompsExplorer(!showCompsExplorer)} className={`px-3 py-1.5 rounded-xl border text-xs font-semibold ${showCompsExplorer ? skin.accentActive : 'bg-slate-800 hover:bg-slate-700 border-slate-700 text-slate-200'}`}>📊 Comps Cache ({marketData.comps?.length || 0})</button>
-                    <button onClick={() => fetch(`${NODE_API_BASE}/market/action`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'purge_comps' }) }).then((r) => r.json()).then((res) => { if (res.success) { refreshAllHubData(); pushNotification('Comps Purged & Recalculated', `Reset ${res.resetCount || 0} mismatched comp(s) across inventory.`, 'Market', 'success'); } })} className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-amber-300 text-xs font-semibold">🧹 Purge Mismatched Comps</button>
-                    <button onClick={() => fetch(`${NODE_API_BASE}/market/action`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'refresh_tiers' }) }).then((r) => r.json()).then((res) => { if (res.success) { setMarketData((m) => ({ ...m, tiers: res.tiers })); pushNotification('Grading Tiers Updated', 'Refreshed live PSA & BGS availability.', 'Market', 'success'); } })} className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs font-semibold">🔄 Refresh Tiers</button>
+                    <button onClick={() => fetch(`${NODE_API_BASE}/market/action`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'purge_comps' }) }).then((r) => r.json()).then((res) => { if (res.success) { refreshAllHubData(); pushNotification('Comps Purged & Recalculated', `Reset ${res.resetCount || 0} mismatched comp(s) across inventory.`, 'Market', 'success', { toastOnly: true }); } })} className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-amber-300 text-xs font-semibold">🧹 Purge Mismatched Comps</button>
+                    <button onClick={() => fetch(`${NODE_API_BASE}/market/action`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'refresh_tiers' }) }).then((r) => r.json()).then((res) => { if (res.success) { setMarketData((m) => ({ ...m, tiers: res.tiers })); pushNotification('Grading Tiers Updated', 'Refreshed live PSA & BGS availability.', 'Market', 'success', { toastOnly: true }); } })} className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs font-semibold">🔄 Refresh Tiers</button>
                     <button onClick={() => triggerJob('market_analytics', 'Refresh Market Comps & Grading Availability', 'refresh_market_valuations')} className="px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xs">🚀 Refresh Comps &amp; ROI</button>
                   </div>
                 </div>
@@ -20399,7 +20428,7 @@ export default function App() {
                       <h2 className="text-sm font-bold text-white">📚 Multi-Card, Lot &amp; Set Suggestions ({lotsData.lots.length} Bundles)</h2>
                       <p className="text-xs text-slate-400">Retains your best-graded copy for PC and packages surplus duplicates into Complete Sets, Team Sets &amp; Rainbow Lots.</p>
                     </div>
-                    <button onClick={() => fetch(`${NODE_API_BASE}/sales/action`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'auto_allocate', defaultRetainQty: 1 }) }).then((r) => r.json()).then((res) => { if (res.success) { refreshAllHubData(); pushNotification('Auto-Allocation Complete', `Retained ${res.stats?.pc_tagged || 0} PC copies, marked ${res.stats?.for_sale_tagged || 0} surplus For Sale.`, 'Sales', 'success'); } })} className={`px-3 py-1.5 rounded-xl font-bold text-xs ${skin.accentBtn}`}>
+                    <button onClick={() => fetch(`${NODE_API_BASE}/sales/action`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'auto_allocate', defaultRetainQty: 1 }) }).then((r) => r.json()).then((res) => { if (res.success) { refreshAllHubData(); pushNotification('Auto-Allocation Complete', `Retained ${res.stats?.pc_tagged || 0} PC copies, marked ${res.stats?.for_sale_tagged || 0} surplus For Sale.`, 'Sales', 'success', { toastOnly: true }); } })} className={`px-3 py-1.5 rounded-xl font-bold text-xs ${skin.accentBtn}`}>
                       ⚡ Auto-Allocate PC (Best Grade) vs. For Sale
                     </button>
                   </div>
@@ -20426,20 +20455,46 @@ export default function App() {
                         if (lotPlayerF.trim() && !`${l.Lot_Title} ${l.Rationale}`.toLowerCase().includes(lotPlayerF.toLowerCase())) return false;
                         return true;
                       }).map((l) => (
-                        <tr key={l.Lot_ID} className="hover:bg-slate-800/40">
-                          <td className="p-2">
+                        <tr
+                          key={l.Lot_ID}
+                          onClick={() => setSelectedLotDetail(l)}
+                          title="Click to inspect included cards and exact missing cards"
+                          className="hover:bg-slate-800/55 cursor-pointer transition"
+                        >
+                          <td className="p-2" onClick={(e) => e.stopPropagation()}>
                             <button
-                              onClick={() => fetch(`${NODE_API_BASE}/sales/action`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'generate_lot_listing', lot: l }) }).then((r) => r.json()).then((res) => { if (res.success) { refreshAllHubData(); pushNotification('Lot Listing Staged', `Saved ${res.draftId} to Listing Writer drafts.`, 'Sales', 'success'); } })}
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                fetch(`${NODE_API_BASE}/sales/action`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'generate_lot_listing', lot: l }) })
+                                  .then((r) => r.json())
+                                  .then((res) => { if (res.success) { refreshAllHubData(); pushNotification('Lot Listing Staged', `Saved ${res.draftId} to Listing Writer drafts.`, 'Sales', 'success', { toastOnly: true }); } });
+                              }}
                               className="px-2 py-0.5 rounded-lg bg-emerald-950/80 hover:bg-emerald-800 text-emerald-200 border border-emerald-700 text-[10px] font-bold"
                             >
                               ✍️ Stage
                             </button>
                           </td>
-                          <td className="p-2 font-mono text-sky-400">{l.Lot_ID}</td>
+                          <td className="p-2 font-mono text-sky-400 font-bold underline decoration-sky-500/40">{l.Lot_ID}</td>
                           <td className="p-2">{l.Lot_Category}</td>
                           <td className="p-2 text-slate-400">{inferSportFromSet(l.Set)}</td>
-                          <td className="p-2 font-bold text-white">{l.Lot_Title}</td>
-                          <td className="p-2 font-mono">{l.Total_Cards}</td>
+                          <td className="p-2">
+                            <div className="flex items-center gap-2">
+                              <span className="font-bold text-white">{l.Lot_Title}</span>
+                              <span className="px-1.5 py-0.5 rounded-md bg-sky-950/80 border border-sky-700/60 text-sky-300 text-[10px] font-semibold">🔍 View Details</span>
+                            </div>
+                            {l.Completion_Summary && (
+                              <div className={`text-[10.5px] mt-0.5 ${(Number(l.Missing_Count || 0) === 0) ? 'text-emerald-400' : 'text-amber-300'}`}>
+                                {l.Completion_Summary}
+                              </div>
+                            )}
+                          </td>
+                          <td className="p-2 font-mono">
+                            {l.Total_Cards}
+                            {Number(l.Target_Total_Cards || 0) > Number(l.Total_Cards || 0) && (
+                              <span className="text-slate-400 text-[10px]"> / {l.Target_Total_Cards}</span>
+                            )}
+                          </td>
                           <td className="p-2 font-mono">{fmtCurrency(l.Sum_Individual_Raw_USD)}</td>
                           <td className="p-2 font-mono text-emerald-400 font-bold">{fmtCurrency(l.Recommended_Lot_Price_USD)}</td>
                           <td className="p-2 text-slate-300">{l.Pricing_Strategy}</td>
@@ -20448,6 +20503,156 @@ export default function App() {
                     </tbody>
                   </table>
                 </div>
+
+                {/* LOT & SET SUGGESTION DETAILS MODAL */}
+                {selectedLotDetail && (() => {
+                  const lot = selectedLotDetail;
+                  const incCards = Array.isArray(lot.Included_Cards) ? lot.Included_Cards : [];
+                  const missCards = Array.isArray(lot.Missing_Cards) ? lot.Missing_Cards : [];
+                  const incCnt = Number(lot.Included_Count ?? incCards.length ?? lot.Total_Cards ?? 0);
+                  const tgtCnt = Math.max(incCnt, Number(lot.Target_Total_Cards || incCnt || 1));
+                  const missCnt = Number(lot.Missing_Count ?? missCards.length ?? 0);
+                  const pctComplete = tgtCnt > 0 ? Math.min(100, Math.round((incCnt / tgtCnt) * 100)) : 100;
+                  return (
+                    <div
+                      onClick={() => setSelectedLotDetail(null)}
+                      className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4"
+                    >
+                      <div
+                        onClick={(e) => e.stopPropagation()}
+                        className={`${skin.cardBg} border ${skin.border} rounded-2xl w-full max-w-5xl max-h-[88vh] flex flex-col shadow-2xl overflow-hidden`}
+                      >
+                        {/* Modal Header */}
+                        <div className="px-5 py-3.5 bg-slate-950/90 border-b border-slate-800 flex flex-wrap items-center justify-between gap-2 shrink-0">
+                          <div className="min-w-0">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span className="px-2 py-0.5 rounded-lg bg-sky-950 border border-sky-600/70 font-mono text-sky-300 text-xs font-bold">{lot.Lot_ID}</span>
+                              <span className="px-2 py-0.5 rounded-lg bg-slate-800 border border-slate-700 text-slate-200 text-[11px] font-semibold">{lot.Lot_Category}</span>
+                              <span className="text-[11px] text-slate-400">{lot.Set}</span>
+                            </div>
+                            <h3 className="text-sm font-extrabold text-white mt-1 truncate">{lot.Lot_Title}</h3>
+                          </div>
+                          <div className="flex items-center gap-2 shrink-0">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                fetch(`${NODE_API_BASE}/sales/action`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'generate_lot_listing', lot }) })
+                                  .then((r) => r.json())
+                                  .then((res) => { if (res.success) { refreshAllHubData(); pushNotification('Lot Listing Staged', `Saved ${res.draftId} to Listing Writer drafts.`, 'Sales', 'success', { toastOnly: true }); } });
+                              }}
+                              className="px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold shadow"
+                            >
+                              ✍️ Stage Lot Listing
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setSelectedLotDetail(null)}
+                              className="w-8 h-8 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white text-sm font-bold"
+                            >
+                              ✕
+                            </button>
+                          </div>
+                        </div>
+
+                        {/* Modal Body */}
+                        <div className="flex-1 min-h-0 overflow-y-auto p-5 space-y-4">
+                          {/* Rationale & Completion Progress */}
+                          <div className="bg-slate-950/75 border border-slate-800 rounded-xl p-3.5 space-y-2.5">
+                            <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                              <span className="font-bold text-white">
+                                {lot.Completion_Summary || `${incCnt} / ${tgtCnt} cards`}
+                              </span>
+                              <span className="font-mono text-sky-300 font-bold">
+                                {incCnt} / {tgtCnt} ({pctComplete}%)
+                              </span>
+                            </div>
+                            <div className="w-full h-2.5 bg-slate-900 rounded-full overflow-hidden border border-slate-800">
+                              <div
+                                className={`h-full transition-all ${missCnt === 0 ? 'bg-gradient-to-r from-emerald-500 to-teal-400' : 'bg-gradient-to-r from-sky-500 to-amber-400'}`}
+                                style={{ width: `${pctComplete}%` }}
+                              />
+                            </div>
+                            {lot.Rationale && <p className="text-[11.5px] text-slate-300">{lot.Rationale}</p>}
+                            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 pt-1 text-xs">
+                              <div className="p-2 rounded-lg bg-slate-900/90 border border-slate-800"><div className="text-[10px] text-slate-400">Included Cards</div><div className="font-mono font-bold text-white">{incCnt}</div></div>
+                              <div className="p-2 rounded-lg bg-slate-900/90 border border-slate-800"><div className="text-[10px] text-slate-400">Missing to Complete</div><div className={`font-mono font-bold ${missCnt === 0 ? 'text-emerald-400' : 'text-amber-300'}`}>{missCnt}</div></div>
+                              <div className="p-2 rounded-lg bg-slate-900/90 border border-slate-800"><div className="text-[10px] text-slate-400">Indiv. Raw Sum</div><div className="font-mono font-bold text-sky-300">{fmtCurrency(lot.Sum_Individual_Raw_USD)}</div></div>
+                              <div className="p-2 rounded-lg bg-slate-900/90 border border-slate-800"><div className="text-[10px] text-slate-400">Rec. Lot Price</div><div className="font-mono font-bold text-emerald-400">{fmtCurrency(lot.Recommended_Lot_Price_USD)}</div></div>
+                            </div>
+                          </div>
+
+                          {/* Included Cards Table */}
+                          <div className="space-y-1.5">
+                            <h4 className="text-xs font-extrabold uppercase tracking-wider text-sky-300">📦 Included Cards in Lot ({incCards.length})</h4>
+                            <div className="max-h-60 overflow-auto border border-slate-800 rounded-xl bg-slate-950/60">
+                              <table className="w-full text-left text-xs whitespace-nowrap">
+                                <thead className="bg-slate-950 text-slate-400 sticky top-0 z-10">
+                                  <tr>
+                                    <th className="p-2">SKU</th>
+                                    <th className="p-2">Card #</th>
+                                    <th className="p-2">Player</th>
+                                    <th className="p-2">Subset</th>
+                                    <th className="p-2">Est. Grade</th>
+                                    <th className="p-2 text-right">Raw Value</th>
+                                    <th className="p-2 text-right">Rec. Price</th>
+                                  </tr>
+                                </thead>
+                                <tbody className="divide-y divide-slate-800/70">
+                                  {incCards.length === 0 ? (
+                                    <tr><td colSpan={7} className="p-4 text-center text-slate-500">Included SKUs: {lot.Included_SKUs || 'None'}</td></tr>
+                                  ) : incCards.map((c, idx) => (
+                                    <tr key={`${c.sku || idx}`} className="hover:bg-slate-800/40">
+                                      <td className="p-1.5 font-mono text-sky-400 font-semibold">{c.sku || '—'}</td>
+                                      <td className="p-1.5 font-mono">#{c.card_number || '—'}</td>
+                                      <td className="p-1.5 font-bold text-white">{c.player || '—'}</td>
+                                      <td className="p-1.5 text-slate-300">{c.subset || 'Base'}</td>
+                                      <td className="p-1.5 font-mono text-slate-300">{c.est_grade || '—'}</td>
+                                      <td className="p-1.5 font-mono text-right text-sky-300">{fmtCurrency(c.raw_value)}</td>
+                                      <td className="p-1.5 font-mono text-right text-emerald-400 font-semibold">{fmtCurrency(c.rec_sale_price)}</td>
+                                    </tr>
+                                  ))}
+                                </tbody>
+                              </table>
+                            </div>
+                          </div>
+
+                          {/* Missing Cards Table */}
+                          <div className="space-y-1.5">
+                            <h4 className="text-xs font-extrabold uppercase tracking-wider text-amber-300">🧩 Missing Cards to Complete ({missCards.length})</h4>
+                            {missCards.length === 0 ? (
+                              <div className="px-4 py-3 rounded-xl bg-emerald-950/60 border border-emerald-600/60 text-emerald-200 text-xs font-bold">
+                                ✅ Complete — 0 cards missing {lot.Completion_Summary ? `(${lot.Completion_Summary})` : ''}
+                              </div>
+                            ) : (
+                              <div className="max-h-56 overflow-auto border border-amber-800/60 rounded-xl bg-slate-950/60">
+                                <table className="w-full text-left text-xs whitespace-nowrap">
+                                  <thead className="bg-slate-950 text-slate-400 sticky top-0 z-10">
+                                    <tr>
+                                      <th className="p-2">Card #</th>
+                                      <th className="p-2">Player</th>
+                                      <th className="p-2">Team</th>
+                                      <th className="p-2">Subset</th>
+                                    </tr>
+                                  </thead>
+                                  <tbody className="divide-y divide-slate-800/70">
+                                    {missCards.map((mc, idx) => (
+                                      <tr key={`${mc.card_number}-${mc.subset}-${idx}`} className="hover:bg-slate-800/40">
+                                        <td className="p-1.5 font-mono text-amber-300 font-bold">#{mc.card_number || '—'}</td>
+                                        <td className="p-1.5 font-bold text-white">{mc.player || '—'}</td>
+                                        <td className="p-1.5 text-slate-300">{mc.team || '—'}</td>
+                                        <td className="p-1.5 text-slate-300">{mc.subset || 'Base'}</td>
+                                      </tr>
+                                    ))}
+                                  </tbody>
+                                </table>
+                              </div>
+                            )}
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })()}
               </div>
             )}
 
@@ -20527,7 +20732,7 @@ export default function App() {
                               customDescription: writerCopy.Description_Body,
                               saveDraft: true,
                             }),
-                          }).then((r) => r.json()).then((res) => { if (res.success) { setWriterCopy(res); refreshAllHubData(); pushNotification('Listing Draft Saved', `Saved draft for SKU ${writerSku}.`, 'Sales', 'success'); } })}
+                          }).then((r) => r.json()).then((res) => { if (res.success) { setWriterCopy(res); refreshAllHubData(); pushNotification('Listing Draft Saved', `Saved draft for SKU ${writerSku}.`, 'Sales', 'success', { toastOnly: true }); } })}
                           className="px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xs"
                         >
                           💾 Save Draft
@@ -20536,7 +20741,7 @@ export default function App() {
                     ) : (
                       <div className="flex items-center justify-between gap-2 bg-amber-950/40 border border-amber-700/50 rounded-xl px-3 py-2 text-xs shrink-0">
                         <span className="text-amber-200 font-semibold">Editing completed draft <code>{editingDraftId}</code></span>
-                        <button onClick={() => fetch(`${NODE_API_BASE}/sales/drafts/update`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ Draft_ID: editingDraftId, ...writerCopy }) }).then((r) => r.json()).then((res) => { if (res.success) { setListingDrafts(res.drafts || []); pushNotification('Draft Updated', `Updated ${editingDraftId} in Listing_Drafts.csv.`, 'Sales', 'success'); } })} className="px-3 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xs">💾 Save Edits</button>
+                        <button onClick={() => fetch(`${NODE_API_BASE}/sales/drafts/update`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ Draft_ID: editingDraftId, ...writerCopy }) }).then((r) => r.json()).then((res) => { if (res.success) { setListingDrafts(res.drafts || []); pushNotification('Draft Updated', `Updated ${editingDraftId} in Listing_Drafts.csv.`, 'Sales', 'success', { toastOnly: true }); } })} className="px-3 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xs">💾 Save Edits</button>
                       </div>
                     )}
 
@@ -20567,7 +20772,7 @@ export default function App() {
                           <div className="flex gap-1.5">
                             {setBlurbDirty && (
                               <button
-                                onClick={() => fetch(`${NODE_API_BASE}/sales/set-blurb`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ set: setBlurbSet, blurb: setBlurbText }) }).then((r) => r.json()).then((res) => { if (res?.success) { setSetBlurbDirty(false); pushNotification('Set Blurb Saved', `Saved custom collector blurb for ${setBlurbSet}.`, 'Sales', 'success'); } })}
+                                onClick={() => fetch(`${NODE_API_BASE}/sales/set-blurb`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ set: setBlurbSet, blurb: setBlurbText }) }).then((r) => r.json()).then((res) => { if (res?.success) { setSetBlurbDirty(false); pushNotification('Set Blurb Saved', `Saved custom collector blurb for ${setBlurbSet}.`, 'Sales', 'success', { toastOnly: true }); } })}
                                 className="px-2 py-0.5 rounded bg-emerald-600 hover:bg-emerald-500 text-white font-bold"
                               >
                                 💾 Save Blurb
@@ -20958,7 +21163,7 @@ export default function App() {
                                   Marketplace_Fees: '0.96', Shipping_Cost: '0.73', Seller_Paid_Shipping: false, Cost_Basis: '0.50', Notes: '',
                                 });
                                 refreshAllHubData();
-                                pushNotification('Sale Recorded', `Logged sale of ${soldLabel}.`, 'Sales', 'success');
+                                pushNotification('Sale Recorded', `Logged sale of ${soldLabel}.`, 'Sales', 'success', { toastOnly: true });
                               } else {
                                 pushNotification('Save Sale Failed', res?.error || 'Could not record sale.', 'Sales', 'error');
                               }
@@ -21192,51 +21397,151 @@ export default function App() {
                     </div>
                   </div>
 
-                  {/* 4 BOTTOM INSIGHT TABLES (2x2 GRID) */}
+                  {/* 4 BOTTOM INSIGHT TABLES (2x2 GRID — CLICK ANY ROW TO DRILL INTO FILTERED INVENTORY) */}
                   <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
                     <div className={`${skin.cardBg} border ${skin.border} rounded-2xl p-4 space-y-2.5`}>
-                      <h3 className="text-sm font-bold text-white">💎 Top 10 Most Valuable Cards</h3>
+                      <div className="flex items-center justify-between">
+                        <h3 className="text-sm font-bold text-white">💎 Top 10 Most Valuable Cards</h3>
+                        <span className="text-[10px] text-slate-400">Click to view in Inventory ↗</span>
+                      </div>
                       <div className="divide-y divide-slate-800 text-xs">
                         {topValuableCards.map((c, i) => (
-                          <div key={c.SKU} className="py-2 flex items-center justify-between gap-2">
+                          <div
+                            key={c.SKU}
+                            role="button"
+                            tabIndex={0}
+                            onClick={() => openFilteredInventoryFromCollection({
+                              player: c.Player,
+                              setName: c.Set,
+                              cardNumber: c['Card Number'],
+                              subset: c.Subset,
+                              label: `${c.Player} — ${c.Set} #${c['Card Number']} [${c.Subset}]`,
+                            })}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter' || e.key === ' ') {
+                                e.preventDefault();
+                                openFilteredInventoryFromCollection({
+                                  player: c.Player,
+                                  setName: c.Set,
+                                  cardNumber: c['Card Number'],
+                                  subset: c.Subset,
+                                  label: `${c.Player} — ${c.Set} #${c['Card Number']} [${c.Subset}]`,
+                                });
+                              }
+                            }}
+                            title="Filter Master Inventory to this card"
+                            className="py-2 px-2 -mx-2 rounded-lg flex items-center justify-between gap-2 cursor-pointer hover:bg-slate-800/60 transition"
+                          >
                             <div className="truncate"><span className="font-mono text-slate-500 mr-2">#{i + 1}</span><span className="font-bold text-white">{c.Player}</span> <span className="text-slate-400">{c.Set} #{c['Card Number']} [{c.Subset}]</span></div>
-                            <div className="font-mono text-emerald-400 font-bold shrink-0">{fmtCurrency(cardOptVal(c))}</div>
+                            <div className="font-mono text-emerald-400 font-bold shrink-0">{fmtCurrency(cardOptVal(c))} <span className="text-slate-500 text-[10px]">↗</span></div>
                           </div>
                         ))}
                       </div>
                     </div>
 
                     <div className={`${skin.cardBg} border ${skin.border} rounded-2xl p-4 space-y-2.5`}>
-                      <h3 className="text-sm font-bold text-white">🏆 Top 10 Players by Total Value (All Sets)</h3>
+                      <div className="flex items-center justify-between">
+                        <h3 className="text-sm font-bold text-white">🏆 Top 10 Players by Total Value (All Sets)</h3>
+                        <span className="text-[10px] text-slate-400">Click to view in Inventory ↗</span>
+                      </div>
                       <div className="divide-y divide-slate-800 text-xs">
                         {topPlayersByValue.map((p, i) => (
-                          <div key={p.player} className="py-2 flex items-center justify-between gap-2">
+                          <div
+                            key={p.player}
+                            role="button"
+                            tabIndex={0}
+                            onClick={() => openFilteredInventoryFromCollection({
+                              player: p.player,
+                              label: `Player: ${p.player} (${p.count} cards • ${p.sets.size} set${p.sets.size === 1 ? '' : 's'})`,
+                            })}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter' || e.key === ' ') {
+                                e.preventDefault();
+                                openFilteredInventoryFromCollection({
+                                  player: p.player,
+                                  label: `Player: ${p.player} (${p.count} cards • ${p.sets.size} set${p.sets.size === 1 ? '' : 's'})`,
+                                });
+                              }
+                            }}
+                            title={`Filter Master Inventory to ${p.player}`}
+                            className="py-2 px-2 -mx-2 rounded-lg flex items-center justify-between gap-2 cursor-pointer hover:bg-slate-800/60 transition"
+                          >
                             <div className="truncate"><span className="font-mono text-slate-500 mr-2">#{i + 1}</span><span className="font-bold text-white">{p.player}</span> <span className="text-slate-400">({p.count} cards • {p.sets.size} set{p.sets.size === 1 ? '' : 's'})</span></div>
-                            <div className="font-mono text-amber-300 font-bold shrink-0">{fmtCurrency(p.optVal)}</div>
+                            <div className="font-mono text-amber-300 font-bold shrink-0">{fmtCurrency(p.optVal)} <span className="text-slate-500 text-[10px]">↗</span></div>
                           </div>
                         ))}
                       </div>
                     </div>
 
                     <div className={`${skin.cardBg} border ${skin.border} rounded-2xl p-4 space-y-2.5`}>
-                      <h3 className="text-sm font-bold text-white">⭐ Most Collected Players (By Card Count)</h3>
+                      <div className="flex items-center justify-between">
+                        <h3 className="text-sm font-bold text-white">⭐ Most Collected Players (By Card Count)</h3>
+                        <span className="text-[10px] text-slate-400">Click to view in Inventory ↗</span>
+                      </div>
                       <div className="divide-y divide-slate-800 text-xs">
                         {mostCollectedPlayers.map((p, i) => (
-                          <div key={p.player} className="py-2 flex items-center justify-between gap-2">
+                          <div
+                            key={p.player}
+                            role="button"
+                            tabIndex={0}
+                            onClick={() => openFilteredInventoryFromCollection({
+                              player: p.player,
+                              label: `Player: ${p.player} (${p.count} cards • ${p.sets.size} set${p.sets.size === 1 ? '' : 's'})`,
+                            })}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter' || e.key === ' ') {
+                                e.preventDefault();
+                                openFilteredInventoryFromCollection({
+                                  player: p.player,
+                                  label: `Player: ${p.player} (${p.count} cards • ${p.sets.size} set${p.sets.size === 1 ? '' : 's'})`,
+                                });
+                              }
+                            }}
+                            title={`Filter Master Inventory to ${p.player}`}
+                            className="py-2 px-2 -mx-2 rounded-lg flex items-center justify-between gap-2 cursor-pointer hover:bg-slate-800/60 transition"
+                          >
                             <div className="truncate"><span className="font-mono text-slate-500 mr-2">#{i + 1}</span><span className="font-bold text-white">{p.player}</span> <span className="text-slate-400">({p.sets.size} set{p.sets.size === 1 ? '' : 's'})</span></div>
-                            <div className="font-mono text-sky-300 shrink-0">{p.count} cards • {fmtCurrency(p.recVal)}</div>
+                            <div className="font-mono text-sky-300 shrink-0">{p.count} cards • {fmtCurrency(p.recVal)} <span className="text-slate-500 text-[10px]">↗</span></div>
                           </div>
                         ))}
                       </div>
                     </div>
 
                     <div className={`${skin.cardBg} border ${skin.border} rounded-2xl p-4 space-y-2.5`}>
-                      <h3 className="text-sm font-bold text-white">📚 Most Copies of a Single Card</h3>
+                      <div className="flex items-center justify-between">
+                        <h3 className="text-sm font-bold text-white">📚 Most Copies of a Single Card</h3>
+                        <span className="text-[10px] text-slate-400">Click to view in Inventory ↗</span>
+                      </div>
                       <div className="divide-y divide-slate-800 text-xs">
                         {mostCopiesList.map((st, i) => (
-                          <div key={`${st.Set}-${st.Subset}-${st.CardNumber}-${i}`} className="py-2 flex items-center justify-between gap-2">
+                          <div
+                            key={`${st.Set}-${st.Subset}-${st.CardNumber}-${i}`}
+                            role="button"
+                            tabIndex={0}
+                            onClick={() => openFilteredInventoryFromCollection({
+                              player: st.Player,
+                              setName: st.Set,
+                              cardNumber: st.CardNumber,
+                              subset: st.Subset,
+                              label: `${st.copies}x ${st.Player} — ${st.Set} #${st.CardNumber} [${st.Subset}]`,
+                            })}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter' || e.key === ' ') {
+                                e.preventDefault();
+                                openFilteredInventoryFromCollection({
+                                  player: st.Player,
+                                  setName: st.Set,
+                                  cardNumber: st.CardNumber,
+                                  subset: st.Subset,
+                                  label: `${st.copies}x ${st.Player} — ${st.Set} #${st.CardNumber} [${st.Subset}]`,
+                                });
+                              }
+                            }}
+                            title={`Filter Master Inventory to all ${st.copies} copies`}
+                            className="py-2 px-2 -mx-2 rounded-lg flex items-center justify-between gap-2 cursor-pointer hover:bg-slate-800/60 transition"
+                          >
                             <div className="truncate"><span className="font-mono text-slate-500 mr-2">#{i + 1}</span><span className="font-bold text-white">{st.Player}</span> <span className="text-slate-400">{st.Set} #{st.CardNumber} [{st.Subset}]</span></div>
-                            <div className="font-mono shrink-0"><span className="text-cyan-300 font-bold">{st.copies}x</span> <span className="text-slate-400">({fmtCurrency(st.stackVal)})</span></div>
+                            <div className="font-mono shrink-0"><span className="text-cyan-300 font-bold">{st.copies}x</span> <span className="text-slate-400">({fmtCurrency(st.stackVal)})</span> <span className="text-slate-500 text-[10px]">↗</span></div>
                           </div>
                         ))}
                       </div>
@@ -21331,7 +21636,8 @@ export default function App() {
                     const compFiltered = (compTableView === 'missing' ? (completionData.missing || []) : (completionData.owned || []))
                       .filter((r) => (compSubsetF === 'All Subsets' || r.Subset === compSubsetF) && (!compSearch.trim() || `${r['Card Number']} ${r.Player} ${r.Team} ${r.Subset}`.toLowerCase().includes(compSearch.toLowerCase())));
                     const compFilteredCnt = compFiltered.length;
-                    const totPages = Math.max(1, Math.ceil(compFilteredCnt / compPageSize));
+                    const effCompPageSize = effectivePageSize(compPageSize, compFilteredCnt);
+                    const totPages = Math.max(1, Math.ceil(compFilteredCnt / effCompPageSize));
                     const safeCompP = Math.min(compPage, totPages);
                     return (
                       <>
@@ -21343,7 +21649,7 @@ export default function App() {
                                 <tr><td colSpan={6} className="p-6 text-center text-sky-300 font-semibold animate-pulse">⏳ Loading checklist &amp; inventory completion for {completionSet}...</td></tr>
                               ) : (
                                 compFiltered
-                                  .slice((safeCompP - 1) * compPageSize, safeCompP * compPageSize)
+                                  .slice((safeCompP - 1) * effCompPageSize, safeCompP * effCompPageSize)
                                   .map((r, i) => (
                                     <tr key={i} className="hover:bg-slate-800/40">
                                       <td className="p-2 font-mono">#{r['Card Number']}</td>
@@ -21359,10 +21665,10 @@ export default function App() {
                           </table>
                         </div>
                         <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-400 shrink-0">
-                          <span>Showing {compFilteredCnt === 0 ? 0 : ((safeCompP - 1) * compPageSize + 1).toLocaleString()}–{Math.min(compFilteredCnt, safeCompP * compPageSize).toLocaleString()} of {compFilteredCnt.toLocaleString()} cards</span>
+                          <span>Showing {compFilteredCnt === 0 ? 0 : ((safeCompP - 1) * effCompPageSize + 1).toLocaleString()}–{Math.min(compFilteredCnt, safeCompP * effCompPageSize).toLocaleString()} of {compFilteredCnt.toLocaleString()} cards</span>
                           <div className="flex items-center gap-2">
-                            <select value={compPageSize} onChange={(e) => { setCompPageSize(parseInt(e.target.value, 10) || 250); setCompPage(1); }} className="bg-slate-950 border border-slate-700 rounded-lg px-2 py-1 text-xs">
-                              <option value={100}>100 / page</option><option value={250}>250 / page</option><option value={500}>500 / page</option>
+                            <select value={compPageSize} onChange={(e) => { setCompPageSize(parsePageSizeValue(e.target.value, 250)); setCompPage(1); }} className="bg-slate-950 border border-slate-700 rounded-lg px-2 py-1 text-xs">
+                              <option value={100}>100 / page</option><option value={250}>250 / page</option><option value={500}>500 / page</option><option value={1000}>1,000 / page</option><option value={2500}>2,500 / page</option><option value={-1}>Show All</option>
                             </select>
                             <button onClick={() => setCompPage((p) => Math.max(1, Math.min(totPages, p) - 1))} disabled={safeCompP <= 1} className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 disabled:opacity-40 font-semibold">◀ Prev</button>
                             <span className="font-mono text-white">Page {safeCompP} / {totPages}</span>
@@ -21585,39 +21891,307 @@ export default function App() {
                   <button onClick={() => setAnalyticsTab('inventory')} className={`px-4 py-2 rounded-xl text-xs font-bold ${analyticsTab === 'inventory' ? skin.accentBtn : 'bg-slate-800 text-slate-300'}`}>📦 Inventory Analytics</button>
                   <button onClick={() => setAnalyticsTab('sales')} className={`px-4 py-2 rounded-xl text-xs font-bold ${analyticsTab === 'sales' ? skin.accentBtn : 'bg-slate-800 text-slate-300'}`}>💵 Sales &amp; Expense Analytics</button>
                 </div>
-                {analyticsTab === 'inventory' ? (
-                  <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-                    <div className={`${skin.cardBg} border ${skin.border} rounded-2xl p-4 space-y-3`}>
-                      <h3 className="text-sm font-bold text-white">📉 Top 10 Sets by Projected Sale Value</h3>
-                      {(() => {
-                        const bySet = {};
-                        inventory.filter((c) => c.Status !== 'Sold').forEach((c) => { bySet[c.Set] = (bySet[c.Set] || 0) + safeNum(c.Rec_Sale_Price, safeNum(c.Raw_Price, 0)); });
-                        const entries = Object.entries(bySet).sort((a, b) => b[1] - a[1]).slice(0, 10);
-                        const maxV = Math.max(1, ...entries.map((e) => e[1]));
-                        return entries.map(([sName, val]) => (
-                          <div key={sName} className="space-y-1">
-                            <div className="flex justify-between text-xs"><span className="truncate">{sName}</span><span className="font-mono text-emerald-400">{fmtCurrency(val)}</span></div>
-                            <div className="w-full h-2 bg-slate-950 rounded-full overflow-hidden"><div className="h-full bg-gradient-to-r from-cyan-500 to-blue-500" style={{ width: `${(val / maxV) * 100}%` }} /></div>
+                {analyticsTab === 'inventory' ? (() => {
+                  const summary = invAnalytics?.summary || {
+                    total_active_cards: financialSummary.inStockCount,
+                    valued_cards: 0,
+                    unvalued_cards: 0,
+                    raw_card_count: financialSummary.inStockCount,
+                    graded_card_count: 0,
+                    current_raw_worth: financialSummary.totalRawVal,
+                    current_graded_worth: 0,
+                    current_total_worth: financialSummary.totalRawVal,
+                    explicit_selling_price_total: financialSummary.totalRecVal,
+                    cards_with_selling_price: 0,
+                    selling_price_portfolio_worth: financialSummary.totalRecVal,
+                    selling_vs_current_delta: financialSummary.totalRecVal - financialSummary.totalRawVal,
+                    optimal_graded_worth: financialSummary.totalOptimalEv,
+                    grading_uplift_candidates_count: 0,
+                    grading_margin_uplift_usd: Math.max(0, financialSummary.totalOptimalEv - financialSummary.totalRawVal),
+                    grading_margin_uplift_pct: financialSummary.totalRawVal > 0 ? Number((((Math.max(0, financialSummary.totalOptimalEv - financialSummary.totalRawVal)) / financialSummary.totalRawVal) * 100).toFixed(1)) : 0,
+                  };
+                  const setRows = Array.isArray(invAnalytics?.set_valuation_breakdown) ? invAnalytics.set_valuation_breakdown : [];
+                  const histSeries = Array.isArray(invAnalytics?.value_history_series) ? invAnalytics.value_history_series.slice(-30) : [];
+                  const gradeDist = Array.isArray(invAnalytics?.grade_value_distribution) ? invAnalytics.grade_value_distribution : [];
+                  const topSetsChart = setRows.slice(0, 8);
+
+                  const toggleInvAnaSort = (col) => {
+                    setInvAnalyticsSort((prev) => (
+                      prev.col === col
+                        ? { col, dir: prev.dir === 'desc' ? 'asc' : 'desc' }
+                        : { col, dir: col === 'set_name' ? 'asc' : 'desc' }
+                    ));
+                  };
+                  const sortArrow = (col) => (invAnalyticsSort.col === col ? (invAnalyticsSort.dir === 'desc' ? ' ▼' : ' ▲') : '');
+                  const sortedSetRows = [...setRows].sort((a, b) => {
+                    const dir = invAnalyticsSort.dir === 'desc' ? -1 : 1;
+                    if (invAnalyticsSort.col === 'set_name') {
+                      return String(a.set_name || '').localeCompare(String(b.set_name || '')) * dir;
+                    }
+                    return (safeNum(a[invAnalyticsSort.col], 0) - safeNum(b[invAnalyticsSort.col], 0)) * dir;
+                  });
+                  const deltaSell = safeNum(summary.selling_vs_current_delta, 0);
+
+                  return (
+                    <div className="space-y-4">
+                      {/* Header Toolbar */}
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="text-xs text-slate-400">
+                          Active portfolio valuation ({Number(summary.total_active_cards || 0).toLocaleString()} active cards • {Number(summary.valued_cards || 0).toLocaleString()} valued • {Number(summary.unvalued_cards || 0).toLocaleString()} unvalued)
+                        </div>
+                        <button
+                          type="button"
+                          disabled={invAnalyticsLoading}
+                          onClick={fetchInventoryAnalytics}
+                          className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs font-bold text-sky-300 disabled:opacity-50"
+                        >
+                          {invAnalyticsLoading ? '⏳ Refreshing...' : '↻ Refresh Analytics'}
+                        </button>
+                      </div>
+
+                      {/* TOP 4 KPI CARDS */}
+                      <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-3">
+                        <div className={`${skin.cardBg} border ${skin.border} rounded-2xl p-4 space-y-1`}>
+                          <div className="text-[11px] font-semibold text-slate-400">Current Portfolio Worth</div>
+                          <div className="text-2xl font-extrabold font-mono text-sky-400">{fmtCurrency(summary.current_total_worth)}</div>
+                          <div className="text-[11px] text-slate-400">
+                            Raw: <span className="font-mono text-slate-200">{fmtCurrency(summary.current_raw_worth)}</span> ({Number(summary.raw_card_count || 0).toLocaleString()}) • Graded: <span className="font-mono text-amber-300">{fmtCurrency(summary.current_graded_worth)}</span> ({Number(summary.graded_card_count || 0).toLocaleString()})
                           </div>
-                        ));
-                      })()}
-                    </div>
-                    <div className={`${skin.cardBg} border ${skin.border} rounded-2xl p-4 space-y-3`}>
-                      <h3 className="text-sm font-bold text-white">🏷️ Inventory Distribution by Hold Tag</h3>
-                      {(() => {
-                        const byHold = {};
-                        inventory.filter((c) => c.Status !== 'Sold').forEach((c) => { const k = c.Hold_Tag || 'For Sale'; byHold[k] = (byHold[k] || 0) + 1; });
-                        const tot = Math.max(1, financialSummary.inStockCount);
-                        return Object.entries(byHold).map(([tag, cnt]) => (
-                          <div key={tag} className="space-y-1">
-                            <div className="flex justify-between text-xs"><span>{tag}</span><span className="font-mono text-sky-300">{cnt.toLocaleString()} ({((cnt / tot) * 100).toFixed(1)}%)</span></div>
-                            <div className="w-full h-2 bg-slate-950 rounded-full overflow-hidden"><div className="h-full bg-emerald-500" style={{ width: `${(cnt / tot) * 100}%` }} /></div>
+                        </div>
+                        <div className={`${skin.cardBg} border ${skin.border} rounded-2xl p-4 space-y-1`}>
+                          <div className="text-[11px] font-semibold text-slate-400">Selling-Price Worth (Rec. Sale)</div>
+                          <div className="text-2xl font-extrabold font-mono text-emerald-400">{fmtCurrency(summary.selling_price_portfolio_worth)}</div>
+                          <div className="text-[11px] text-slate-400">
+                            Spread vs. Current: <span className={`font-mono font-bold ${deltaSell >= 0 ? 'text-emerald-300' : 'text-rose-300'}`}>{deltaSell >= 0 ? '+' : ''}{fmtCurrency(deltaSell)}</span> • {Number(summary.cards_with_selling_price || 0).toLocaleString()} priced
                           </div>
-                        ));
-                      })()}
+                        </div>
+                        <div className={`${skin.cardBg} border ${skin.border} rounded-2xl p-4 space-y-1`}>
+                          <div className="text-[11px] font-semibold text-slate-400">Optimal Graded Worth (EV)</div>
+                          <div className="text-2xl font-extrabold font-mono text-amber-400">{fmtCurrency(summary.optimal_graded_worth)}</div>
+                          <div className="text-[11px] text-slate-400">
+                            Graded slabs + optimal net EV across raw inventory
+                          </div>
+                        </div>
+                        <div className={`${skin.cardBg} border ${skin.border} rounded-2xl p-4 space-y-1`}>
+                          <div className="text-[11px] font-semibold text-slate-400">Grading Margin Uplift</div>
+                          <div className="text-2xl font-extrabold font-mono text-fuchsia-300">
+                            +{fmtCurrency(summary.grading_margin_uplift_usd)}
+                            <span className="text-sm font-bold text-fuchsia-400 ml-1.5">(+{safeNum(summary.grading_margin_uplift_pct, 0).toFixed(1)}%)</span>
+                          </div>
+                          <div className="text-[11px] text-slate-400">
+                            Net gain across <span className="font-mono text-white font-bold">{Number(summary.grading_uplift_candidates_count || 0).toLocaleString()}</span> eligible raw candidate{Number(summary.grading_uplift_candidates_count || 0) === 1 ? '' : 's'}
+                          </div>
+                        </div>
+                      </div>
+
+                      {/* INLINE SVG CHARTS ROW: TREND GRAPH + TOP SETS GROUPED BAR CHART */}
+                      <div className="grid grid-cols-1 xl:grid-cols-2 gap-4">
+                        {/* Portfolio Value Trend Graph */}
+                        <div className={`${skin.cardBg} border ${skin.border} rounded-2xl p-4 space-y-2.5`}>
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <h3 className="text-sm font-bold text-white">📈 Card Value Trend ({histSeries.length} Point{histSeries.length === 1 ? '' : 's'})</h3>
+                            <div className="flex items-center gap-3 text-[10.5px] font-semibold">
+                              <span className="flex items-center gap-1 text-amber-300"><span className="w-2.5 h-2.5 rounded-full bg-amber-400" />Optimal Graded</span>
+                              <span className="flex items-center gap-1 text-emerald-300"><span className="w-2.5 h-2.5 rounded-full bg-emerald-400" />Selling Price</span>
+                              <span className="flex items-center gap-1 text-sky-300"><span className="w-2.5 h-2.5 rounded-full bg-sky-400" />Current Worth</span>
+                            </div>
+                          </div>
+                          {histSeries.length === 0 ? (
+                            <div className="text-xs text-slate-400 py-10 text-center">No value history points yet.</div>
+                          ) : (() => {
+                            const maxRaw = Math.max(10, ...histSeries.map((pt) => Math.max(safeNum(pt.current_worth), safeNum(pt.selling_price_worth), safeNum(pt.optimal_graded_worth))));
+                            const maxV = Math.ceil(maxRaw * 1.12);
+                            const W = 560, H = 220, padL = 58, padR = 18, padT = 16, padB = 30;
+                            const plotW = W - padL - padR;
+                            const plotH = H - padT - padB;
+                            const toX = (i) => (histSeries.length === 1 ? padL + plotW * 0.5 : padL + (i / (histSeries.length - 1)) * plotW);
+                            const toY = (v) => padT + plotH - (Math.max(0, v) / maxV) * plotH;
+                            const curPts = histSeries.map((pt, i) => `${toX(i)},${toY(safeNum(pt.current_worth))}`).join(' ');
+                            const sellPts = histSeries.map((pt, i) => `${toX(i)},${toY(safeNum(pt.selling_price_worth))}`).join(' ');
+                            const optPts = histSeries.map((pt, i) => `${toX(i)},${toY(safeNum(pt.optimal_graded_worth))}`).join(' ');
+                            const yTicks = [0, 0.25, 0.5, 0.75, 1.0].map((f) => ({ val: maxV * f, y: toY(maxV * f) }));
+                            const xTickIdx = Array.from(new Set([0, Math.floor((histSeries.length - 1) * 0.5), histSeries.length - 1]));
+                            return (
+                              <svg viewBox={`0 0 ${W} ${H}`} className="w-full h-56 bg-slate-950/90 rounded-xl border border-slate-800">
+                                {yTicks.map((t, ti) => (
+                                  <g key={ti}>
+                                    <line x1={padL} y1={t.y} x2={W - padR} y2={t.y} stroke="#1e293b" strokeDasharray="3 3" strokeWidth="1" />
+                                    <text x={padL - 7} y={t.y + 3.5} textAnchor="end" fill="#94a3b8" fontSize="9.5" fontFamily="monospace">
+                                      ${t.val >= 1000 ? `${(t.val / 1000).toFixed(1)}k` : Math.round(t.val)}
+                                    </text>
+                                  </g>
+                                ))}
+                                {xTickIdx.map((xi) => (
+                                  <text key={xi} x={toX(xi)} y={H - 9} textAnchor="middle" fill="#94a3b8" fontSize="9.5" fontFamily="monospace">
+                                    {histSeries[xi]?.label || String(histSeries[xi]?.date || '').slice(0, 10)}
+                                  </text>
+                                ))}
+                                {histSeries.length >= 2 && (
+                                  <>
+                                    <polyline fill="none" stroke="#f59e0b" strokeWidth="2.2" points={optPts} />
+                                    <polyline fill="none" stroke="#10b981" strokeWidth="2" points={sellPts} />
+                                    <polyline fill="none" stroke="#38bdf8" strokeWidth="2" points={curPts} />
+                                  </>
+                                )}
+                                {histSeries.map((pt, i) => (
+                                  <g key={i}>
+                                    <circle cx={toX(i)} cy={toY(safeNum(pt.optimal_graded_worth))} r="3" fill="#f59e0b"><title>{`${pt.label || pt.date}: Optimal Graded ${fmtCurrency(pt.optimal_graded_worth)}`}</title></circle>
+                                    <circle cx={toX(i)} cy={toY(safeNum(pt.selling_price_worth))} r="2.8" fill="#10b981"><title>{`${pt.label || pt.date}: Selling Price ${fmtCurrency(pt.selling_price_worth)}`}</title></circle>
+                                    <circle cx={toX(i)} cy={toY(safeNum(pt.current_worth))} r="2.8" fill="#38bdf8"><title>{`${pt.label || pt.date}: Current Worth ${fmtCurrency(pt.current_worth)}`}</title></circle>
+                                  </g>
+                                ))}
+                              </svg>
+                            );
+                          })()}
+                        </div>
+
+                        {/* Top Sets Grouped Comparison Bar Chart */}
+                        <div className={`${skin.cardBg} border ${skin.border} rounded-2xl p-4 space-y-2.5`}>
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <h3 className="text-sm font-bold text-white">📊 Top Sets: Current vs. Selling vs. Grading Uplift</h3>
+                            <div className="flex items-center gap-3 text-[10.5px] font-semibold">
+                              <span className="flex items-center gap-1 text-sky-300"><span className="w-2.5 h-2.5 rounded-sm bg-sky-400" />Current</span>
+                              <span className="flex items-center gap-1 text-emerald-300"><span className="w-2.5 h-2.5 rounded-sm bg-emerald-400" />Selling</span>
+                              <span className="flex items-center gap-1 text-fuchsia-300"><span className="w-2.5 h-2.5 rounded-sm bg-fuchsia-400" />+Uplift</span>
+                            </div>
+                          </div>
+                          {topSetsChart.length === 0 ? (
+                            <div className="text-xs text-slate-400 py-10 text-center">No active set valuations available yet.</div>
+                          ) : (() => {
+                            const maxSetVal = Math.max(10, ...topSetsChart.map((s) => Math.max(safeNum(s.current_worth), safeNum(s.selling_price_worth), safeNum(s.optimal_graded_worth))));
+                            const W = 560, H = 220, padL = 56, padR = 14, padT = 14, padB = 46;
+                            const plotW = W - padL - padR;
+                            const plotH = H - padT - padB;
+                            const grpW = plotW / topSetsChart.length;
+                            const barW = Math.max(6, Math.min(16, (grpW - 10) / 3));
+                            const toH = (v) => (Math.max(0, v) / (maxSetVal * 1.1)) * plotH;
+                            const yTicks = [0, 0.5, 1.0].map((f) => ({ val: maxSetVal * 1.1 * f, y: padT + plotH - f * plotH }));
+                            return (
+                              <svg viewBox={`0 0 ${W} ${H}`} className="w-full h-56 bg-slate-950/90 rounded-xl border border-slate-800">
+                                {yTicks.map((t, ti) => (
+                                  <g key={ti}>
+                                    <line x1={padL} y1={t.y} x2={W - padR} y2={t.y} stroke="#1e293b" strokeDasharray="3 3" strokeWidth="1" />
+                                    <text x={padL - 7} y={t.y + 3.5} textAnchor="end" fill="#94a3b8" fontSize="9.5" fontFamily="monospace">
+                                      ${t.val >= 1000 ? `${(t.val / 1000).toFixed(1)}k` : Math.round(t.val)}
+                                    </text>
+                                  </g>
+                                ))}
+                                {topSetsChart.map((s, idx) => {
+                                  const cx = padL + idx * grpW + grpW * 0.5;
+                                  const curH = toH(safeNum(s.current_worth));
+                                  const sellH = toH(safeNum(s.selling_price_worth));
+                                  const upH = toH(safeNum(s.grading_margin_uplift));
+                                  const shortLbl = String(s.set_name || '').length > 13 ? `${String(s.set_name).slice(0, 12)}…` : String(s.set_name || '');
+                                  return (
+                                    <g key={s.set_name || idx}>
+                                      <rect x={cx - barW * 1.6} y={padT + plotH - curH} width={barW} height={curH} rx="2" fill="#38bdf8">
+                                        <title>{`${s.set_name}\nCurrent Worth: ${fmtCurrency(s.current_worth)}`}</title>
+                                      </rect>
+                                      <rect x={cx - barW * 0.5} y={padT + plotH - sellH} width={barW} height={sellH} rx="2" fill="#10b981">
+                                        <title>{`${s.set_name}\nSelling Price Worth: ${fmtCurrency(s.selling_price_worth)}`}</title>
+                                      </rect>
+                                      <rect x={cx + barW * 0.6} y={padT + plotH - upH} width={barW} height={upH} rx="2" fill="#e879f9">
+                                        <title>{`${s.set_name}\nGrading Margin Uplift: +${fmtCurrency(s.grading_margin_uplift)} (${s.uplift_candidates} candidates)`}</title>
+                                      </rect>
+                                      <text x={cx} y={H - 22} textAnchor="middle" fill="#cbd5e1" fontSize="8.5" fontFamily="sans-serif">
+                                        {shortLbl}
+                                      </text>
+                                      <text x={cx} y={H - 9} textAnchor="middle" fill="#64748b" fontSize="8" fontFamily="monospace">
+                                        {s.card_count}c
+                                      </text>
+                                    </g>
+                                  );
+                                })}
+                              </svg>
+                            );
+                          })()}
+                        </div>
+                      </div>
+
+                      {/* GRADE VALUE DISTRIBUTION + HOLD TAG DISTRIBUTION */}
+                      <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+                        <div className={`${skin.cardBg} border ${skin.border} rounded-2xl p-4 space-y-2.5`}>
+                          <h3 className="text-sm font-bold text-white">🎯 Value &amp; Uplift by Grade Bucket</h3>
+                          {gradeDist.length === 0 ? (
+                            <div className="text-xs text-slate-500">No grade distribution data yet.</div>
+                          ) : (() => {
+                            const maxB = Math.max(1, ...gradeDist.map((b) => Math.max(safeNum(b.current_worth), safeNum(b.optimal_graded_worth))));
+                            return gradeDist.map((b) => (
+                              <div key={b.bucket} className="space-y-1">
+                                <div className="flex justify-between text-xs gap-2">
+                                  <span className="font-semibold text-slate-200">{b.bucket} <span className="text-slate-400 font-mono">({Number(b.count || 0).toLocaleString()})</span></span>
+                                  <span className="font-mono text-sky-300">
+                                    {fmtCurrency(b.current_worth)}
+                                    {safeNum(b.grading_margin_uplift, 0) > 0 && (
+                                      <span className="text-fuchsia-300 ml-1.5">(+{fmtCurrency(b.grading_margin_uplift)})</span>
+                                    )}
+                                  </span>
+                                </div>
+                                <div className="w-full h-2 bg-slate-950 rounded-full overflow-hidden">
+                                  <div className="h-full bg-gradient-to-r from-sky-500 to-fuchsia-400" style={{ width: `${Math.min(100, (safeNum(b.optimal_graded_worth, safeNum(b.current_worth)) / maxB) * 100)}%` }} />
+                                </div>
+                              </div>
+                            ));
+                          })()}
+                        </div>
+                        <div className={`${skin.cardBg} border ${skin.border} rounded-2xl p-4 space-y-2.5`}>
+                          <h3 className="text-sm font-bold text-white">🏷️ Inventory Distribution by Hold Tag</h3>
+                          {(() => {
+                            const byHold = {};
+                            inventory.filter((c) => c.Status !== 'Sold').forEach((c) => { const k = c.Hold_Tag || 'For Sale'; byHold[k] = (byHold[k] || 0) + 1; });
+                            const tot = Math.max(1, financialSummary.inStockCount);
+                            return Object.entries(byHold).map(([tag, cnt]) => (
+                              <div key={tag} className="space-y-1">
+                                <div className="flex justify-between text-xs"><span>{tag}</span><span className="font-mono text-sky-300">{cnt.toLocaleString()} ({((cnt / tot) * 100).toFixed(1)}%)</span></div>
+                                <div className="w-full h-2 bg-slate-950 rounded-full overflow-hidden"><div className="h-full bg-emerald-500" style={{ width: `${(cnt / tot) * 100}%` }} /></div>
+                              </div>
+                            ));
+                          })()}
+                        </div>
+                      </div>
+
+                      {/* SORTABLE PER-SET VALUATION & GRADING MARGIN BREAKDOWN TABLE */}
+                      <div className={`${skin.cardBg} border ${skin.border} rounded-2xl p-4 space-y-2.5`}>
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <h3 className="text-sm font-bold text-white">📋 Per-Set Valuation &amp; Grading Margin Breakdown ({sortedSetRows.length} Sets)</h3>
+                          <span className="text-[11px] text-slate-400">Click any column header to sort</span>
+                        </div>
+                        <div className="max-h-96 overflow-auto border border-slate-800 rounded-xl bg-slate-950/60">
+                          <table className="w-full text-left text-xs whitespace-nowrap">
+                            <thead className="bg-slate-950 text-slate-400 sticky top-0 z-10 select-none">
+                              <tr>
+                                <th onClick={() => toggleInvAnaSort('set_name')} className="p-2 cursor-pointer hover:text-white">Set{sortArrow('set_name')}</th>
+                                <th onClick={() => toggleInvAnaSort('card_count')} className="p-2 text-right cursor-pointer hover:text-white">Cards (R/G){sortArrow('card_count')}</th>
+                                <th onClick={() => toggleInvAnaSort('current_worth')} className="p-2 text-right cursor-pointer hover:text-white">Current Worth{sortArrow('current_worth')}</th>
+                                <th onClick={() => toggleInvAnaSort('selling_price_worth')} className="p-2 text-right cursor-pointer hover:text-white">Selling Price Worth{sortArrow('selling_price_worth')}</th>
+                                <th onClick={() => toggleInvAnaSort('optimal_graded_worth')} className="p-2 text-right cursor-pointer hover:text-white">Optimal Graded Worth{sortArrow('optimal_graded_worth')}</th>
+                                <th onClick={() => toggleInvAnaSort('grading_margin_uplift')} className="p-2 text-right cursor-pointer hover:text-white">Additional Grading Margin{sortArrow('grading_margin_uplift')}</th>
+                                <th onClick={() => toggleInvAnaSort('uplift_candidates')} className="p-2 text-right cursor-pointer hover:text-white">Candidates{sortArrow('uplift_candidates')}</th>
+                              </tr>
+                            </thead>
+                            <tbody className="divide-y divide-slate-800/70">
+                              {sortedSetRows.length === 0 ? (
+                                <tr><td colSpan={7} className="p-6 text-center text-slate-500">No active inventory sets found.</td></tr>
+                              ) : sortedSetRows.map((row) => (
+                                <tr key={row.set_name} className="hover:bg-slate-800/40">
+                                  <td className="p-2 font-semibold text-white">{row.set_name}</td>
+                                  <td className="p-2 text-right font-mono text-slate-300">{Number(row.card_count || 0).toLocaleString()} <span className="text-slate-500">({row.raw_count || 0}/{row.graded_count || 0})</span></td>
+                                  <td className="p-2 text-right font-mono text-sky-300">{fmtCurrency(row.current_worth)}</td>
+                                  <td className="p-2 text-right font-mono text-emerald-400">{fmtCurrency(row.selling_price_worth)}</td>
+                                  <td className="p-2 text-right font-mono text-amber-300">{fmtCurrency(row.optimal_graded_worth)}</td>
+                                  <td className={`p-2 text-right font-mono font-bold ${safeNum(row.grading_margin_uplift, 0) > 0 ? 'text-fuchsia-300' : 'text-slate-500'}`}>
+                                    {safeNum(row.grading_margin_uplift, 0) > 0 ? `+${fmtCurrency(row.grading_margin_uplift)}` : fmtCurrency(0)}
+                                  </td>
+                                  <td className="p-2 text-right font-mono text-slate-300">{Number(row.uplift_candidates || 0).toLocaleString()}</td>
+                                </tr>
+                              ))}
+                            </tbody>
+                          </table>
+                        </div>
+                      </div>
                     </div>
-                  </div>
-                ) : (
+                  );
+                })() : (
                   <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
                     <div className={`${skin.cardBg} border ${skin.border} rounded-2xl p-4 space-y-3`}>
                       <h3 className="text-sm font-bold text-white">💵 Sales Revenue by Platform</h3>
@@ -21991,8 +22565,8 @@ export default function App() {
                             <div className={settingsLayout.alerts?.wide ? 'md:col-span-1' : 'col-span-2'}><label className="block text-[10px] text-slate-400 mb-0.5">Recipient Email</label><input value={alertCfg.recipient_email || ''} onChange={(e) => setAlertCfg({ ...alertCfg, recipient_email: e.target.value })} className="w-full bg-slate-950 border border-slate-700 rounded-lg px-2 py-1.5" /></div>
                           </div>
                           <div className="flex flex-wrap gap-2">
-                            <button onClick={() => fetch(`${NODE_API_BASE}/market/action`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'save_alert_settings', settings: alertCfg }) }).then((r) => r.json()).then((res) => { if (res && res.success) { pushNotification('Alert Settings Saved', 'Saved Market Alert thresholds & delivery method.', 'Settings', 'success'); } else { pushNotification('Save Alert Settings Failed', res?.error || 'Could not save alert settings.', 'Settings', 'error'); } }).catch((e) => pushNotification('Save Alert Settings Error', e.message, 'Settings', 'error'))} className={`px-3 py-1.5 rounded-xl font-bold text-xs ${skin.accentBtn}`}>💾 Save Alert Settings</button>
-                            <button onClick={() => fetch(`${NODE_API_BASE}/market/action`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'test_alert', settings: alertCfg }) }).then((r) => r.json().then((res) => ({ ok: r.ok, status: r.status, res }))).then(({ ok, status, res }) => { if (!ok || res?.success === false) { pushNotification('Test Alert Notice', res?.error || res?.message || `HTTP ${status}`, 'Settings', 'warning'); } else { pushNotification('Test Alert Sent', res?.message || 'Done', 'Settings', 'success'); } }).catch((err) => pushNotification('Test Alert Error', err?.message || 'Could not send test alert.', 'Settings', 'error'))} className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs font-semibold">🚀 Send Test Alert</button>
+                            <button onClick={() => fetch(`${NODE_API_BASE}/market/action`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'save_alert_settings', settings: alertCfg }) }).then((r) => r.json()).then((res) => { if (res && res.success) { pushNotification('Alert Settings Saved', 'Saved Market Alert thresholds & delivery method.', 'Settings', 'success', { toastOnly: true }); } else { pushNotification('Save Alert Settings Failed', res?.error || 'Could not save alert settings.', 'Settings', 'error'); } }).catch((e) => pushNotification('Save Alert Settings Error', e.message, 'Settings', 'error'))} className={`px-3 py-1.5 rounded-xl font-bold text-xs ${skin.accentBtn}`}>💾 Save Alert Settings</button>
+                            <button onClick={() => fetch(`${NODE_API_BASE}/market/action`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'test_alert', settings: alertCfg }) }).then((r) => r.json().then((res) => ({ ok: r.ok, status: r.status, res }))).then(({ ok, status, res }) => { if (!ok || res?.success === false) { pushNotification('Test Alert Notice', res?.error || res?.message || `HTTP ${status}`, 'Settings', 'warning'); } else { pushNotification('Test Alert Sent', res?.message || 'Done', 'Settings', 'success', { toastOnly: true }); } }).catch((err) => pushNotification('Test Alert Error', err?.message || 'Could not send test alert.', 'Settings', 'error'))} className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs font-semibold">🚀 Send Test Alert</button>
                           </div>
                         </div>
                       )}
@@ -22045,7 +22619,8 @@ export default function App() {
                                       hasWarn ? 'Schedules Synced with Warnings' : 'Schedules Saved',
                                       msgs.length > 0 ? msgs.join(' | ') : 'Synced schedules with Windows Task Scheduler.',
                                       'Scheduler',
-                                      hasWarn ? 'warning' : 'success'
+                                      hasWarn ? 'warning' : 'success',
+                                      { toastOnly: !hasWarn }
                                     );
                                   })
                                   .catch((e) => pushNotification('Schedule Sync Error', e.message, 'Scheduler', 'error'))}
@@ -22349,7 +22924,8 @@ export default function App() {
                                           ? `Configured ${pool.length} proxy URL(s).`
                                           : 'Reset to direct connection (0 proxies).',
                                         'Settings',
-                                        'success'
+                                        'success',
+                                        { toastOnly: true }
                                       );
                                     } else {
                                       pushNotification('Save Failed', res?.error || 'Could not save scraper settings.', 'Settings', 'error');
@@ -22378,7 +22954,7 @@ export default function App() {
                                     if (ok && res && res.success && res.settings) {
                                       setScraperSettings(res.settings);
                                       setProxyStatuses([]);
-                                      pushNotification('Proxy Pool Cleared', 'Scraper switched back to direct connection.', 'Settings', 'info');
+                                      pushNotification('Proxy Pool Cleared', 'Scraper switched back to direct connection.', 'Settings', 'info', { toastOnly: true });
                                     } else {
                                       pushNotification('Clear Proxy Pool Failed', res?.error || `HTTP ${status}`, 'Settings', 'error');
                                     }
@@ -22460,7 +23036,7 @@ export default function App() {
                             <div className="flex items-center gap-1.5">
                               <button
                                 type="button"
-                                onClick={() => { refreshComputeStatus(true); pushNotification('Hardware Probe Refreshed', 'Re-scanned GPU, DirectML/CUDA & OpenCL capabilities.', 'Compute', 'info'); }}
+                                onClick={() => { refreshComputeStatus(true); pushNotification('Hardware Probe Refreshed', 'Re-scanned GPU, DirectML/CUDA & OpenCL capabilities.', 'Compute', 'info', { toastOnly: true }); }}
                                 className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-[11px] text-sky-300 font-semibold"
                               >
                                 🔍 Re-Probe
@@ -22512,7 +23088,7 @@ export default function App() {
                             .then(({ ok, status, res }) => {
                               if (ok && res?.success && res.status) {
                                 setComputeStatus(res.status);
-                                pushNotification('Compute Settings Saved', `Mode: ${next.compute_mode} • Active OCR: ${res.status.active_ocr_provider}`, 'Compute', 'success');
+                                pushNotification('Compute Settings Saved', `Mode: ${next.compute_mode} • Active OCR: ${res.status.active_ocr_provider}`, 'Compute', 'success', { toastOnly: true });
                               } else {
                                 pushNotification('Compute Settings Failed', res?.error || `HTTP ${status}`, 'Compute', 'error');
                               }
@@ -22817,9 +23393,13 @@ export default function App() {
 
                     {/* COMP & VALUE SOURCES MANAGER */}
                     <CompSourcesSettingsPanel skin={skin} pushNotification={pushNotification} />
+                  </div>
+                </div>
+              );
+            })()}
 
-                    {/* DEV TOOLS & SYSTEM DIAGNOSTICS (NESTED UNDER SETTINGS, GATED BY DEVELOPER MODE) */}
-                    {devMode && (() => {
+            {/* 22B. DEVELOPER TOOLS & SYSTEM DIAGNOSTICS (DEDICATED SETTINGS PAGE, GATED BY DEVELOPER MODE) */}
+            {activePage === 'dev_tools' && devMode && (() => {
                       const runDevAction = (action, title) => fetch(`${NODE_API_BASE}/devtools/action`, {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
@@ -23118,7 +23698,7 @@ export default function App() {
                   whenToUse: 'To test toast stacking, auto-dismiss timing, and notification history logging.',
                   actionLabel: '🔔 Emit Test Toast',
                   btnCls: 'bg-fuchsia-950/90 hover:bg-fuchsia-900 border-fuchsia-700 text-fuchsia-200',
-                  run: () => pushNotification('Test Dev Notification', 'Verified adaptive fast auto-dismiss toast (max 3 stacked) + Notifications_History.csv archive.', 'DevTools', 'info'),
+                  run: () => pushNotification('Test Dev Notification', 'Verified adaptive fast auto-dismiss toast (max 3 stacked) + Notifications_History.csv archive.', 'DevTools', 'info', { toastOnly: true }),
                 },
                 {
                   id: 'refresh_maint_sched',
@@ -23134,7 +23714,7 @@ export default function App() {
               ];
 
               return (
-                <div className="lg:col-span-12 flex flex-col gap-3 min-h-0">
+                <div className="flex-1 flex flex-col gap-3 min-h-0">
                   {/* TOP HEADER BAR (MATCHES SETTINGS PAGE STYLE) */}
                   <div title="Developer & Debugging Tools" className={`${skin.cardBg} border ${skin.border} rounded-2xl px-4 py-3 flex flex-wrap items-center justify-between gap-2 shrink-0`}>
                     <div>
@@ -23765,10 +24345,6 @@ export default function App() {
                   </div>
                     </>
                   )}
-                    </div>
-                      );
-                    })()}
-                  </div>
                 </div>
               );
             })()}
@@ -24320,7 +24896,8 @@ export default function App() {
                             'Set Cart Committed',
                             res.message || `Added ${res.committedCount ?? setCart.length} staged set(s) to tracked_sets.json${res.skippedDuplicates > 0 ? ` (skipped ${res.skippedDuplicates} duplicate SID(s))` : ''}.`,
                             'Set Browser',
-                            res.skippedDuplicates > 0 ? 'warning' : 'success'
+                            res.skippedDuplicates > 0 ? 'warning' : 'success',
+                            { toastOnly: !(res.skippedDuplicates > 0) }
                           );
                         } else {
                           pushNotification('Commit Cart Failed', res?.error || 'Could not commit set cart.', 'Set Browser', 'error');
@@ -24341,7 +24918,7 @@ export default function App() {
                             return;
                           }
                           setSetCart([]);
-                          pushNotification('Set Cart Cleared', 'Emptied tcdb_set_cart.json.', 'Set Browser', 'info');
+                          pushNotification('Set Cart Cleared', 'Emptied tcdb_set_cart.json.', 'Set Browser', 'info', { toastOnly: true });
                         })
                         .catch((err) => pushNotification('Clear Cart Failed', err?.message || 'Could not clear tcdb_set_cart.json.', 'Set Browser', 'error'));
                     }}
