@@ -41,13 +41,14 @@ def test_app_version_single_source_of_truth_from_changelog_json():
     assert len(releases) >= 13
 
     versions = [r["version"] for r in releases]
+    assert "0.25.0-beta.10" in versions
     assert "0.25.0-beta.9" in versions
     assert "0.25.0-beta.8" in versions
     assert "0.24.0-beta.45" in versions
-    assert versions[0] == "0.25.0-beta.9"
+    assert versions[0] == app_version.APP_VERSION
 
     info = app_version.get_current_version_info()
-    assert info["version"] == app_version.APP_VERSION == "0.25.0-beta.9"
+    assert info["version"] == app_version.APP_VERSION == "0.25.0-beta.10"
     assert info["date"] == app_version.APP_RELEASE_DATE == "2026-12-01"
     assert updater.__version__ == app_version.APP_VERSION
     assert "Features & Improvements" in info["sections"]
@@ -235,12 +236,12 @@ def test_unified_timeline_channel_filtering_and_error_fallback(tmp_path: Path):
 def test_get_unified_changelog_history_uses_changelog_json_primary(tmp_path: Path):
     reg_file = tmp_path / "version_registry.json"
     reg_file.write_text(
-        json.dumps({"current_release_version": "0.25.0-beta.9", "version_history": []}),
+        json.dumps({"current_release_version": app_version.APP_VERSION, "version_history": []}),
         encoding="utf-8",
     )
     history = updater.get_unified_changelog_history(registry_path=reg_file)
     assert len(history) >= 13
-    assert history[0]["version"] == "0.25.0-beta.9"
+    assert history[0]["version"] == app_version.APP_VERSION
     assert history[0]["is_current"] is True
     assert history[0]["source"] == "changelog_json"
     assert any(s["heading"] == "Features & Improvements" for s in history[0]["sections"])

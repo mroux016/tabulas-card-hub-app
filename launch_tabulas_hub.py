@@ -3269,13 +3269,23 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
 
         if route == "/api/notifications":
             from Core.config import NOTIFICATIONS_CSV_COLUMNS, NOTIFICATIONS_HISTORY_CSV
+            notif_cols = list(NOTIFICATIONS_CSV_COLUMNS)
+            for _extra_c in ("Toast_Only", "Inbox"):
+                if _extra_c not in notif_cols:
+                    notif_cols.append(_extra_c)
             if not NOTIFICATIONS_HISTORY_CSV.exists():
-                _write_csv_records(NOTIFICATIONS_HISTORY_CSV, [], explicit_cols=NOTIFICATIONS_CSV_COLUMNS)
+                _write_csv_records(NOTIFICATIONS_HISTORY_CSV, [], explicit_cols=notif_cols)
             all_notifs = _read_csv_records(NOTIFICATIONS_HISTORY_CSV, max_rows=5000)
-            visible_notifs = [n for n in all_notifs if str(n.get("Cleared", "False")).lower() != "true"]
-            visible_notifs.reverse()
+            visible_history = [n for n in all_notifs if str(n.get("Cleared", "False")).lower() != "true"]
+            visible_history.reverse()
+            inbox_notifs = [
+                n for n in visible_history
+                if str(n.get("Toast_Only", "False")).lower() != "true"
+                and str(n.get("Inbox", "True")).lower() != "false"
+            ]
             self._send_json({
-                "notifications": visible_notifs,
+                "notifications": inbox_notifs,
+                "history": visible_history,
                 "totalArchivedCount": len(all_notifs),
                 "csvPath": str(NOTIFICATIONS_HISTORY_CSV),
             })
@@ -4005,12 +4015,14 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
             t_type = str(payload.get("targetType") or "inventory").strip().lower()
             sku_v = str(payload.get("sku") or "").strip()
             b_name = str(payload.get("batchName") or "").strip()
+            flag_payload = dict(payload)
+            flag_payload["reprocess"] = bool(payload.get("reprocess", False))
             try:
                 res_flag = flag_grading_error_and_reevaluate(
                     target_type=t_type,
                     sku=sku_v,
                     batch_name=b_name,
-                    payload=payload,
+                    payload=flag_payload,
                 )
                 if res_flag.get("success"):
                     gb = res_flag.get("gradesBefore") or {}
@@ -4032,12 +4044,14 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
             t_type = str(payload.get("targetType") or "inventory").strip().lower()
             sku_v = str(payload.get("sku") or "").strip()
             b_name = str(payload.get("batchName") or "").strip()
+            geom_payload = dict(payload)
+            geom_payload["reprocess"] = bool(payload.get("reprocess", False))
             try:
                 res_geom = update_card_grading_geometry(
                     target_type=t_type,
                     sku=sku_v,
                     batch_name=b_name,
-                    payload=payload,
+                    payload=geom_payload,
                 )
                 if res_geom.get("success"):
                     gb = res_geom.get("gradesBefore") or {}
@@ -4052,6 +4066,94 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                     self._send_json(res_geom, status=200)
                 else:
                     self._send_json(res_geom, status=400)
+            except Exception as e:
+                self._send_json({"success": False, "error": str(e)}, status=500)
+            return
+
+        if route == "/api/grading/auto-inner-box" and isinstance(payload, dict):
+            from Core.vision_grader import auto_place_inner_box_for_card
+            t_type = str(payload.get("targetType") or "inventory").strip().lower()
+            sku_v = str(payload.get("sku") or "").strip()
+            b_name = str(payload.get("batchName") or "").strip()
+            side_v = str(payload.get("side") or "Front").strip()
+            outer_rect = payload.get("outer_card_rect")
+            c_size = str(payload.get("card_size") or payload.get("cardSize") or "auto").strip().lower()
+            save_v = bool(payload.get("save", True))
+            try:
+                res_ib = auto_place_inner_box_for_card(
+                    target_type=t_type,
+                    sku=sku_v,
+                    batch_name=b_name,
+                    side=side_v,
+                    outer_card_rect=outer_rect,
+                    card_size=c_size,
+                    save=save_v,
+                )
+                if res_ib.get("success"):
+                    _log_ui_action_to_file(
+                        "Grading",
+                        f"Auto-Place Inner Box ({side_v}) — SKU {sku_v}",
+                        f"outer={res_ib.get('outer_card_rect')} -> inner={res_ib.get('inner_design_rect')}",
+                    )
+                    self._send_json(res_ib, status=200)
+                else:
+                    self._send_json(res_ib, status=400)
+            except Exception as e:
+                self._send_json({"success": False, "error": str(e)}, status=500)
+            return
+
+        if route == "/api/grading/apply-uniform-crop" and isinstance(payload, dict):
+            from Core.image_deskew import apply_grading_uniform_crop
+            t_type = str(payload.get("targetType") or "inventory").strip().lower()
+            sku_v = str(payload.get("sku") or "").strip()
+            b_name = str(payload.get("batchName") or "").strip()
+            side_v = str(payload.get("side") or "Both").strip()
+            c_size = str(payload.get("card_size") or payload.get("cardSize") or "auto").strip().lower()
+            outer_rect = payload.get("outer_card_rect")
+            try:
+                res_crop = apply_grading_uniform_crop(
+                    target_type=t_type,
+                    sku=sku_v,
+                    batch_name=b_name,
+                    side=side_v,
+                    card_size=c_size,
+                    outer_card_rect=outer_rect,
+                )
+                if res_crop.get("success"):
+                    _log_ui_action_to_file(
+                        "Grading",
+                        f"Uniform Crop ({side_v}, {res_crop.get('cardSize', c_size)}) — SKU {sku_v}",
+                        f"has_raw_original={res_crop.get('has_raw_original')}",
+                    )
+                    self._send_json(res_crop, status=200)
+                else:
+                    self._send_json(res_crop, status=400)
+            except Exception as e:
+                self._send_json({"success": False, "error": str(e)}, status=500)
+            return
+
+        if route == "/api/grading/revert-raw-image" and isinstance(payload, dict):
+            from Core.image_deskew import revert_grading_card_raw_image
+            t_type = str(payload.get("targetType") or "inventory").strip().lower()
+            sku_v = str(payload.get("sku") or "").strip()
+            b_name = str(payload.get("batchName") or "").strip()
+            side_v = str(payload.get("side") or "Both").strip()
+            try:
+                res_rev = revert_grading_card_raw_image(
+                    target_type=t_type,
+                    sku=sku_v,
+                    batch_name=b_name,
+                    side=side_v,
+                )
+                if res_rev.get("success"):
+                    _log_ui_action_to_file(
+                        "Grading",
+                        f"Revert Raw Image ({side_v}) — SKU {sku_v}",
+                        f"reverted={res_rev.get('revertedSides')}",
+                    )
+                    self._send_json(res_rev, status=200)
+                else:
+                    self._send_json(res_rev, status=400)
             except Exception as e:
                 self._send_json({"success": False, "error": str(e)}, status=500)
             return
@@ -4073,6 +4175,12 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
             if inner_rect is None:
                 inner_rect = payload.get("inner_frame_rect")
             recrop_v = bool(payload.get("recrop", True))
+            mirror_raw = payload.get("mirror_opposite_side")
+            if mirror_raw is None:
+                mirror_raw = payload.get("mirrorOppositeSide", True)
+            mirror_v = bool(mirror_raw)
+            uniform_crop_v = bool(payload.get("apply_uniform_crop", payload.get("applyUniformCrop", False)))
+            c_size_v = str(payload.get("card_size") or payload.get("cardSize") or "auto").strip().lower()
             try:
                 res_mrot = apply_grading_micro_rotation(
                     target_type=t_type,
@@ -4083,14 +4191,18 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                     outer_card_rect=outer_rect,
                     inner_design_rect=inner_rect,
                     recrop=recrop_v,
+                    mirror_opposite_side=mirror_v,
+                    apply_uniform_crop=uniform_crop_v,
+                    card_size=c_size_v,
                 )
                 if res_mrot.get("success"):
                     gb = res_mrot.get("gradesBefore") or {}
                     ga = res_mrot.get("gradesAfter") or {}
                     ang_applied = res_mrot.get("angleDeg", 0.0)
+                    mir_txt = f" | mirrored {res_mrot.get('mirroredSide')} {res_mrot.get('mirroredAngleDeg', 0.0):+.2f}°" if res_mrot.get("mirrored") else ""
                     _log_ui_action_to_file(
                         "Grading",
-                        f"Micro-Rotate ({res_mrot.get('side', side_v)} {ang_applied:+.2f}°) — SKU {sku_v}",
+                        f"Micro-Rotate ({res_mrot.get('side', side_v)} {ang_applied:+.2f}°{mir_txt}) — SKU {sku_v}",
                         f"PSA {gb.get('Est_PSA', '?')}->{ga.get('Est_PSA', '?')} | BGS {gb.get('Est_BGS', '?')}->{ga.get('Est_BGS', '?')}",
                     )
                     self._send_json(res_mrot, status=200)
@@ -4395,10 +4507,16 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
 
         if route == "/api/jobs/start" and isinstance(payload, dict):
             import cli
+            job_payload = dict(payload.get("payload") or {"estimated_total": 10})
+            if "card_size" in payload and "card_size" not in job_payload:
+                job_payload["card_size"] = payload.get("card_size")
+            if "card_size" in job_payload:
+                _cs_norm = str(job_payload.get("card_size") or "auto").strip().lower()
+                job_payload["card_size"] = _cs_norm if _cs_norm in ("auto", "standard", "mini", "oversized") else "auto"
             res_job = cli.start_or_queue_background_job(
                 job_type=str(payload.get("jobType") or "tcdb_scrape"),
                 title=str(payload.get("title") or "Background Job"),
-                payload=dict(payload.get("payload") or {"estimated_total": 10}),
+                payload=job_payload,
                 lane=payload.get("lane") or None,
                 execution_mode=str(payload.get("executionMode") or "queue"),
             )
@@ -4427,25 +4545,60 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
         if route == "/api/notifications" and isinstance(payload, dict):
             from datetime import datetime
             from Core.config import NOTIFICATIONS_CSV_COLUMNS, NOTIFICATIONS_HISTORY_CSV
+            notif_cols = list(NOTIFICATIONS_CSV_COLUMNS)
+            for _extra_c in ("Toast_Only", "Inbox"):
+                if _extra_c not in notif_cols:
+                    notif_cols.append(_extra_c)
             existing = _read_csv_records(NOTIFICATIONS_HISTORY_CSV, max_rows=10000)
             new_id = str(payload.get("Notification_ID") or f"NTF-{int(time.time() * 1000)}")
+            sev_val = str(payload.get("Severity") or "info").strip()
+            sev_low = sev_val.lower()
+            raw_toast_only = payload.get("toast_only")
+            if raw_toast_only is None:
+                raw_toast_only = payload.get("toastOnly")
+            if raw_toast_only is None:
+                raw_toast_only = payload.get("Toast_Only")
+            if isinstance(raw_toast_only, str):
+                toast_only_flag = raw_toast_only.strip().lower() == "true"
+            elif raw_toast_only is not None:
+                toast_only_flag = bool(raw_toast_only)
+            else:
+                raw_inbox = payload.get("inbox")
+                if raw_inbox is None:
+                    raw_inbox = payload.get("Inbox")
+                if isinstance(raw_inbox, str):
+                    toast_only_flag = raw_inbox.strip().lower() == "false"
+                elif raw_inbox is not None:
+                    toast_only_flag = not bool(raw_inbox)
+                else:
+                    toast_only_flag = False
+            # Errors and warnings always route to the inbox/bell regardless of toast_only
+            if sev_low in ("error", "warning"):
+                toast_only_flag = False
+            inbox_flag = not toast_only_flag
             rec = {
                 "Notification_ID": new_id,
                 "Timestamp": str(payload.get("Timestamp") or datetime.now().strftime("%Y-%m-%d %H:%M:%S")),
                 "Category": str(payload.get("Category") or "System"),
                 "Title": str(payload.get("Title") or "Notification"),
                 "Message": str(payload.get("Message") or ""),
-                "Severity": str(payload.get("Severity") or "info"),
+                "Severity": sev_val,
                 "Cleared": "False",
+                "Toast_Only": "True" if toast_only_flag else "False",
+                "Inbox": "True" if inbox_flag else "False",
             }
             existing.append(rec)
-            _write_csv_records(NOTIFICATIONS_HISTORY_CSV, existing, explicit_cols=NOTIFICATIONS_CSV_COLUMNS)
+            _write_csv_records(NOTIFICATIONS_HISTORY_CSV, existing, explicit_cols=notif_cols)
             _log_ui_action_to_file(rec["Category"], rec["Title"], rec["Message"])
             self._send_json({"success": True, "notification": rec})
             return
 
         if route == "/api/notifications/clear" and isinstance(payload, dict):
             from Core.config import NOTIFICATIONS_CSV_COLUMNS, NOTIFICATIONS_HISTORY_CSV
+            notif_cols = list(NOTIFICATIONS_CSV_COLUMNS)
+            for _extra_c in ("Toast_Only", "Inbox"):
+                if _extra_c not in notif_cols:
+                    notif_cols.append(_extra_c)
             existing = _read_csv_records(NOTIFICATIONS_HISTORY_CSV, max_rows=10000)
             clear_all = bool(payload.get("clearAll", False))
             target_id = str(payload.get("notificationId") or "").strip()
@@ -4455,10 +4608,20 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                     if str(r.get("Cleared", "False")).lower() != "true":
                         r["Cleared"] = "True"
                         cleared_cnt += 1
-            _write_csv_records(NOTIFICATIONS_HISTORY_CSV, existing, explicit_cols=NOTIFICATIONS_CSV_COLUMNS)
-            visible_notifs = [n for n in existing if str(n.get("Cleared", "False")).lower() != "true"]
-            visible_notifs.reverse()
-            self._send_json({"success": True, "clearedCount": cleared_cnt, "notifications": visible_notifs})
+            _write_csv_records(NOTIFICATIONS_HISTORY_CSV, existing, explicit_cols=notif_cols)
+            visible_history = [n for n in existing if str(n.get("Cleared", "False")).lower() != "true"]
+            visible_history.reverse()
+            inbox_notifs = [
+                n for n in visible_history
+                if str(n.get("Toast_Only", "False")).lower() != "true"
+                and str(n.get("Inbox", "True")).lower() != "false"
+            ]
+            self._send_json({
+                "success": True,
+                "clearedCount": cleared_cnt,
+                "notifications": inbox_notifs,
+                "history": visible_history,
+            })
             return
 
         if route == "/api/sold-cards" and isinstance(payload, dict):

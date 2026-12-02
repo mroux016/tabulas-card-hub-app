@@ -182,6 +182,43 @@ def _safe_move_file(src: Path, dst: Path, retries: int = 5) -> bool:
         return False
 
 
+def _carry_raw_original_image(
+    src_dir: Path,
+    src_filename: str,
+    dst_dir: Path,
+    dst_filename: str,
+    *,
+    move_file: bool = True,
+) -> bool:
+    """
+    Carries a card's untouched `_Raw_Originals/<filename>` backup from `src_dir`
+    to `dst_dir / "_Raw_Originals" / dst_filename` when present.
+    Creates `_Raw_Originals/` if needed and never raises or fails commit if absent.
+    """
+    try:
+        src_fn = str(src_filename or "").strip()
+        dst_fn = str(dst_filename or "").strip()
+        if not src_fn or not dst_fn:
+            return False
+        raw_src = Path(src_dir) / "_Raw_Originals" / src_fn
+        if not raw_src.exists() or not raw_src.is_file():
+            return False
+        raw_dst_dir = Path(dst_dir) / "_Raw_Originals"
+        raw_dst_dir.mkdir(parents=True, exist_ok=True)
+        raw_dst = raw_dst_dir / dst_fn
+        try:
+            if raw_dst.exists() and raw_dst.resolve() == raw_src.resolve():
+                return True
+        except Exception:
+            pass
+        if move_file:
+            return _safe_move_file(raw_src, raw_dst)
+        shutil.copy2(str(raw_src), str(raw_dst))
+        return True
+    except Exception:
+        return False
+
+
 def _safe_archive_directory(src_dir: Path, dst_dir: Path) -> Path:
     """Moves a directory into Archive without crashing on Windows/OneDrive file locks."""
     src_dir = Path(src_dir)
@@ -1210,6 +1247,14 @@ def sync_inventory_copy_numbers_and_files(
                     if _safe_move_file(src_path, dst_path):
                         sku_file_index[(sku_str, side_tag)] = dst_path
                         card_renamed = True
+                        if side_tag in ("F", "B"):
+                            _carry_raw_original_image(
+                                src_path.parent,
+                                src_path.name,
+                                target_set_dir,
+                                new_fname,
+                                move_file=True,
+                            )
 
         if card_renamed or (old_f, old_b, old_c) != (new_f, new_b, new_c):
             renamed_sets_count += 1
@@ -1609,6 +1654,13 @@ def apply_manifest_overrides_and_rename(
                 if src_p.exists():
                     _safe_move_file(src_p, tmp_p)
                     temp_moves.append((tmp_p, dst_p))
+                if tag in ("F", "B"):
+                    raw_src_p = batch_dir / "_Raw_Originals" / old_name
+                    if raw_src_p.exists():
+                        raw_tmp_p = batch_dir / "_Raw_Originals" / f"__tmp_rename_{row_idx}_{tag}{tmp_ext}"
+                        raw_dst_p = batch_dir / "_Raw_Originals" / new_name
+                        _safe_move_file(raw_src_p, raw_tmp_p)
+                        temp_moves.append((raw_tmp_p, raw_dst_p))
 
     for tmp_p, dst_p in temp_moves:
         if tmp_p.exists():
@@ -1681,11 +1733,20 @@ def commit_batch_to_inventory(
                 )
 
             for col_name, final_fname in [("Front_File", f_name), ("Back_File", b_name), ("Corners_File", c_name)]:
-                src_img = batch_dir / str(row.get(col_name, ""))
+                old_col_fn = str(row.get(col_name, "") or "").strip()
+                src_img = (batch_dir / old_col_fn) if old_col_fn else None
                 dst_img = target_set_dir / final_fname
-                if src_img.exists():
+                if src_img is not None and src_img.exists():
                     if _safe_move_file(src_img, dst_img):
                         moved_img_count += 1
+                if col_name in ("Front_File", "Back_File") and old_col_fn:
+                    _carry_raw_original_image(
+                        batch_dir,
+                        old_col_fn,
+                        target_set_dir,
+                        final_fname,
+                        move_file=True,
+                    )
                 df.at[row_idx, col_name] = final_fname
 
     inv_df = load_inventory_df()
@@ -2188,8 +2249,24 @@ def commit_batch_to_inventory_v2(
                         final_files[col_f] = canon_fn
                     except Exception:
                         final_files[col_f] = old_fn
+                if col_f in ("Front_File", "Back_File"):
+                    _carry_raw_original_image(
+                        batch_dir,
+                        old_fn,
+                        dest_set_dir,
+                        final_files[col_f] or canon_fn,
+                        move_file=move_images_and_archive,
+                    )
             elif old_fn:
                 final_files[col_f] = old_fn
+                if col_f in ("Front_File", "Back_File"):
+                    _carry_raw_original_image(
+                        batch_dir,
+                        old_fn,
+                        dest_set_dir,
+                        canon_fn,
+                        move_file=move_images_and_archive,
+                    )
 
         proto_candidates.append({
             "orig_sku": orig_sku_s,

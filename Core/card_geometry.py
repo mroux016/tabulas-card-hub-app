@@ -1655,3 +1655,209 @@ def build_listing_upload_image(
         canvas[dy1:dy2, dx1:dx2] = rgb_np[sy1:sy2, sx1:sx2]
 
     return Image.fromarray(canvas, mode="RGB")
+
+
+# ==============================================================================
+# CARD SIZE CLASSIFICATION (STANDARD 2.5"x3.5", MINI 1.5"x2.625", OVERSIZED 5"x7")
+# ==============================================================================
+CARD_SIZE_SPECS_IN: dict[str, tuple[float, float]] = {
+    "standard": (2.5, 3.5),
+    "mini": (1.5, 2.625),
+    "oversized": (5.0, 7.0),
+}
+
+
+def _coerce_box_px(
+    raw_box: Optional[tuple[int, int, int, int] | list[float]],
+    iw: int,
+    ih: int,
+) -> Optional[tuple[int, int, int, int]]:
+    if raw_box is None or iw < 16 or ih < 16:
+        return None
+    if not (isinstance(raw_box, (list, tuple)) and len(raw_box) == 4):
+        return None
+    try:
+        vals = [float(v) for v in raw_box]
+    except Exception:
+        return None
+    if not all(math.isfinite(v) for v in vals):
+        return None
+    if max(abs(v) for v in vals) <= 1.05:
+        ox, oy, ow, oh = vals
+        if ow <= 0.02 or oh <= 0.02:
+            return None
+        x1 = max(0, min(iw - 1, int(round(ox * iw))))
+        y1 = max(0, min(ih - 1, int(round(oy * ih))))
+        x2 = max(x1 + 1, min(iw, int(round((ox + ow) * iw))))
+        y2 = max(y1 + 1, min(ih, int(round((oy + oh) * ih))))
+        return (x1, y1, x2, y2)
+    x1, y1, x2, y2 = vals
+    if x2 <= x1 or y2 <= y1:
+        return None
+    ix1 = max(0, min(iw - 1, int(round(x1))))
+    iy1 = max(0, min(ih - 1, int(round(y1))))
+    ix2 = max(ix1 + 1, min(iw, int(round(x2))))
+    iy2 = max(iy1 + 1, min(ih, int(round(y2))))
+    return (ix1, iy1, ix2, iy2)
+
+
+def detect_card_size_class(
+    front_img: Image.Image | np.ndarray,
+    back_img: Optional[Image.Image | np.ndarray] = None,
+    front_box: Optional[tuple[int, int, int, int] | list[float]] = None,
+    back_box: Optional[tuple[int, int, int, int] | list[float]] = None,
+    holder_box: Optional[tuple[int, int, int, int] | list[float]] = None,
+    dpi: Optional[float] = None,
+    card_size_hint: str = "auto",
+) -> dict:
+    """
+    Classifies a card scan into `"standard"` (2.5"x3.5"), `"mini"` (1.5"x2.625"),
+    or `"oversized"` (5"x7") using aspect ratio, holder-pocket occupancy ratio,
+    calibrated DPI physical dimensions, and optional explicit `card_size_hint`.
+
+    Detection rules:
+      - `"mini"`: orientation-normalized aspect <= 0.625 OR
+        (`holder_area_ratio > 0` and `holder_area_ratio <= 0.36` inside a holder) OR
+        (`physical_width_in > 0` and `min(physical_width_in, physical_height_in) < 2.1`).
+      - `"oversized"`: calibrated `min(physical_width_in, physical_height_in) >= 4.2` OR
+        explicit `card_size_hint == "oversized"`.
+      - Explicit `card_size_hint` in `("standard", "mini", "oversized")` always sets
+        `effective_card_size`.
+    """
+    if isinstance(front_img, Image.Image):
+        f_pil = front_img.convert("RGB")
+        pil_dpi_raw = front_img.info.get("dpi")
+    else:
+        f_pil = Image.fromarray(_to_rgb_uint8(front_img), mode="RGB")
+        pil_dpi_raw = None
+
+    fw, fh = max(1, int(f_pil.width)), max(1, int(f_pil.height))
+    f_box_px = _coerce_box_px(front_box, fw, fh)
+    if f_box_px is None:
+        try:
+            from Core.vision_grader import detect_physical_card_box
+
+            det_f = detect_physical_card_box(f_pil)
+            f_box_px = _coerce_box_px(det_f, fw, fh)
+        except Exception:
+            f_box_px = None
+    if f_box_px is None:
+        f_box_px = (0, 0, fw, fh)
+
+    cw_px = float(max(1, f_box_px[2] - f_box_px[0]))
+    ch_px = float(max(1, f_box_px[3] - f_box_px[1]))
+    card_area = cw_px * ch_px
+
+    # Blend with back_box aspect if provided and valid
+    card_ar = min(cw_px, ch_px) / max(cw_px, ch_px)
+    if back_img is not None and back_box is not None:
+        if isinstance(back_img, Image.Image):
+            bw, bh = max(1, int(back_img.width)), max(1, int(back_img.height))
+        else:
+            b_rgb = _to_rgb_uint8(back_img)
+            bh, bw = max(1, int(b_rgb.shape[0])), max(1, int(b_rgb.shape[1]))
+        b_box_px = _coerce_box_px(back_box, bw, bh)
+        if b_box_px is not None:
+            bcw = float(max(1, b_box_px[2] - b_box_px[0]))
+            bch = float(max(1, b_box_px[3] - b_box_px[1]))
+            b_ar = min(bcw, bch) / max(bcw, bch)
+            card_ar = 0.5 * (card_ar + b_ar)
+
+    # Holder occupancy ratio
+    h_box_px = _coerce_box_px(holder_box, fw, fh)
+    if h_box_px is not None:
+        h_area = float(max(1, (h_box_px[2] - h_box_px[0]) * (h_box_px[3] - h_box_px[1])))
+        holder_area_ratio = float(np.clip(card_area / h_area, 0.0, 1.0))
+        in_holder = True
+    else:
+        img_area = float(max(1, fw * fh))
+        occ = float(np.clip(card_area / img_area, 0.0, 1.0))
+        # Treat as inside a holder/bed frame when clear perimeter margins exist around the card
+        has_margin = (
+            f_box_px[0] >= max(8, int(round(fw * 0.03)))
+            or (fw - f_box_px[2]) >= max(8, int(round(fw * 0.03)))
+            or f_box_px[1] >= max(8, int(round(fh * 0.03)))
+            or (fh - f_box_px[3]) >= max(8, int(round(fh * 0.03)))
+        )
+        holder_area_ratio = occ if has_margin else 0.0
+        in_holder = bool(has_margin and occ < 0.88)
+
+    # Calibrated physical dimensions in inches
+    eff_dpi = 0.0
+    if dpi is not None:
+        try:
+            d_val = float(dpi)
+            if math.isfinite(d_val) and d_val >= 50.0:
+                eff_dpi = d_val
+        except Exception:
+            eff_dpi = 0.0
+    elif isinstance(pil_dpi_raw, (tuple, list)) and len(pil_dpi_raw) >= 1:
+        try:
+            d_val = float(pil_dpi_raw[0])
+            if math.isfinite(d_val) and d_val >= 72.0:
+                eff_dpi = d_val
+        except Exception:
+            eff_dpi = 0.0
+
+    if eff_dpi > 0.0:
+        phys_w = round(cw_px / eff_dpi, 3)
+        phys_h = round(ch_px / eff_dpi, 3)
+    else:
+        phys_w = 0.0
+        phys_h = 0.0
+
+    min_phys = min(phys_w, phys_h) if (phys_w > 0.0 and phys_h > 0.0) else 0.0
+    hint_clean = str(card_size_hint or "auto").strip().lower()
+    if hint_clean not in ("standard", "mini", "oversized", "auto"):
+        hint_clean = "auto"
+
+    reasons: list[str] = []
+    if min_phys >= 4.2:
+        detected_size = "oversized"
+        size_conf = 0.96
+        reasons.append(f"physical_short_side={min_phys:.2f}in>=4.2in")
+    else:
+        mini_signals = 0
+        if card_ar > 0.0 and card_ar <= 0.625:
+            mini_signals += 1
+            reasons.append(f"aspect={card_ar:.3f}<=0.625")
+        if in_holder and holder_area_ratio > 0.0 and holder_area_ratio <= 0.36:
+            mini_signals += 1
+            reasons.append(f"holder_area_ratio={holder_area_ratio:.3f}<=0.36")
+        if min_phys > 0.0 and min_phys < 2.1:
+            mini_signals += 1
+            reasons.append(f"physical_short_side={min_phys:.2f}in<2.1in")
+
+        if mini_signals > 0:
+            detected_size = "mini"
+            size_conf = 0.86 if mini_signals == 1 else (0.94 if mini_signals == 2 else 0.98)
+        elif hint_clean == "oversized":
+            detected_size = "oversized"
+            size_conf = 0.90
+            reasons.append("explicit_oversized_hint")
+        else:
+            detected_size = "standard"
+            if 0.65 <= card_ar <= 0.79:
+                size_conf = 0.92
+                reasons.append(f"standard_aspect={card_ar:.3f}")
+            else:
+                size_conf = 0.75
+                reasons.append(f"default_standard(aspect={card_ar:.3f})")
+
+    if hint_clean in ("standard", "mini", "oversized"):
+        effective_size = hint_clean
+        if hint_clean != detected_size:
+            reasons.append(f"hint_override={hint_clean}")
+    else:
+        effective_size = detected_size
+
+    return {
+        "detected_card_size": detected_size,
+        "effective_card_size": effective_size,
+        "card_aspect_ratio": round(float(card_ar), 4),
+        "holder_area_ratio": round(float(holder_area_ratio), 4),
+        "physical_width_in": float(phys_w),
+        "physical_height_in": float(phys_h),
+        "size_confidence": round(float(size_conf), 3),
+        "reason": "; ".join(reasons) if reasons else "standard",
+    }

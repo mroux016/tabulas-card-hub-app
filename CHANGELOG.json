@@ -3,6 +3,30 @@
   "product": "Tabulas Card Hub",
   "releases": [
     {
+      "version": "0.25.0-beta.10",
+      "date": "2026-12-01",
+      "title": "Mini & Oversized Card Detection, Deep Dive Centering & Revertible Crop Overhaul, and Routine Toast Routing",
+      "summary": "Fixes tobacco Mini boxing inside semi-rigid holders with card-size filtering and Back-image Mini disambiguation, introduces uniform revertible cropping with _Raw_Originals preservation, upgrades Deep Dive centering/straightening/issues overlays, and routes routine single-card edits to bottom auto-dismissing toasts instead of inbox spam.",
+      "sections": {
+        "Features & Improvements": [
+          "Semi-Rigid Mini Boxing & Card Size Classification: Fixed physical card boxing inside translucent semi-rigid holders so tobacco Minis (1.5\"x2.625\") box tightly without snapping to outer weld seams, and added detect_card_size_class for Standard, Mini, and Oversized (5\"x7\") cards.",
+          "Batch Card Size Filtering & Mini Back Disambiguation: Added Auto / Standard / Mini / Oversized card size selection in Batch Processing, strict Mini-family subset filtering, Mini Gold/Black Border taxonomy synonyms, and Back-image variation disambiguation (Mini vs Mini A&G Back / Brooklyn Back / No Number).",
+          "Uniform Revertible Cropping & _Raw_Originals Preservation: Preserves untouched full-frame raw scans once in _Raw_Originals/ before cropping or rotating, carries raw backups cleanly across batch commits into Inventory, and provides 1-click Auto-Crop Card (5.5% uniform margin) and Revert to Raw Scan.",
+          "Two-Step Auto-Place Inner Box & Linked Inverse Rotation: Added POST /api/grading/auto-inner-box to detect the inner border strictly inside a user's saved outer box, and linked inverse rotation (rotating Front +deg automatically rotates Back -deg, with an independent-rotation unlock checkbox)."
+        ],
+        "UI & Workflow": [
+          "Deep Dive Centering & Issues Overhaul: Split Save Centering from Reprocess / Re-Evaluate Card, added Save Outer & Auto-Place Inner Box, changed default centering box stroke to Chroma Green (#00FF41) with high-contrast color presets, added an independent Issues overlay toggle with hover tooltips, and fixed true physical aspect-ratio resizing on the Centering Gauge for Standard, Mini, and Oversized.",
+          "Batch Card Size Dropdown & Review Badges: Added Card Size dropdown next to Set/Subset pre-selection in Batch Processing and Mini / Oversized badges on Batch Review cards.",
+          "Defect Reporting Enhancements: Added \"Edge of Toploader / Semi-Rigid\" category and ensured saving a defect report never unexpectedly auto-reprocesses the card.",
+          "Bottom-of-Screen Routine Toasts vs. Notification Inbox: Routed routine single-card editing confirmations to non-blocking auto-dismissing bottom toasts archived in Notification History (with All / Inbox Alerts / Activity filters), bypassing the unread bell badge while keeping errors, warnings, jobs, Cloudflare prompts, and updates in the inbox."
+        ],
+        "Bug Fixes": [
+          "Prevented tobacco Minis in semi-rigid holders from defaulting to regular Base subsets or snapping outer boxes to holder weld seams.",
+          "Stopped routine centering, rotation, and defect saves from wiping edits or piling up dozens of unread notifications in the bell inbox."
+        ]
+      }
+    },
+    {
       "version": "0.25.0-beta.9",
       "date": "2026-12-01",
       "title": "Unified Versioning & Check Updates Overhaul, Release Date Sync Filters & Pre-1952 Vintage Era Silo, Standalone Dev Tools Page, and Manual PNG Orphan Front/Back Pairing",
