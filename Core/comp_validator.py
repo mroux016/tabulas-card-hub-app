@@ -6,14 +6,14 @@ import re
 from datetime import datetime
 from typing import Any, Mapping, Optional
 
-from Core.config import format_print_run, strip_accents
+from Core.config import canonical_subset_key, format_print_run, norm, strip_accents
 from Core.graded_cards import (
     canonicalize_grading_company,
     clean_grade_string,
     is_card_graded,
 )
 
-__version__ = "0.25.0-beta.1"
+__version__ = "0.27.0-sprint-a"
 
 _NOISE_LOT_RE = re.compile(
     r"(?:\b(?:lot|lots|bundle|complete\s+set|team\s+set|set\s+of|pick\s+your|you\s+pick|u-?pick|"
@@ -43,7 +43,8 @@ _GRADER_GRADE_PAIR_RE = re.compile(
 _FULL_DATE_RE = re.compile(r"\b\d{1,2}/\d{1,2}/\d{2,4}\b")
 _SERIAL_FRACTION_RE = re.compile(
     r"(?:\b\d{1,4}\s*/\s*\d{1,4}\b|#\s*/\s*\d{1,4}\b|(?<!\w)/\s*\d{1,4}\b|"
-    r"\b1\s+of\s+1\b|\bone\s+of\s+one\b|\bout\s+of\s+\d{1,4}\b)",
+    r"\b1\s+of\s+1\b|\bone\s+of\s+one\b|\bout\s+of\s+\d{1,4}\b|"
+    r"\b(?:out-of|numbered-to|to)-\d{1,4}\b)",
     re.IGNORECASE,
 )
 
@@ -86,39 +87,135 @@ _SET_BRAND_EDITION_GROUPS: tuple[tuple[str, str], ...] = (
 )
 
 _NON_BASE_TOKENS: tuple[str, ...] = (
-    "tin type", "tintype", "mini", "oversized", "jumbo", "box loader", "boxloader",
-    "box topper", "tall boy", "silver portrait", "foil filigree", "filigree",
-    "framed", "relic", "autograph", "auto", "chrome", "black border", "gold border",
-    "no number", "brooklyn back", "ag back", "a&g back", "wood", "metal", "cloth",
-    "silk", "rip card", "glossy", "superfractor", "printing plate", "refractor",
+    "stained-glass", "stained", "glass", "unripped", "ripped", "rip-card", "double-rip",
+    "bazooka", "a&g-back", "ag-back", "brooklyn-back", "black-border", "gold-border",
+    "extended", "hot-box", "hotbox", "glow-in-the-dark", "xray", "x-ray", "nno",
+    "no-number", "in-action", "golden-mirror", "true-photo", "vintage-stock",
+    "printing-plate", "1-of-1", "black-finite", "gold-vinyl", "pulsar", "raywave",
+    "foil-filigree", "wood", "metal", "chrome", "gold", "mini",
+    "tin type", "tintype", "oversized", "jumbo", "box loader", "boxloader",
+    "box topper", "tall boy", "silver portrait", "filigree",
+    "framed", "relic", "autograph", "auto", "cloth",
+    "silk", "glossy", "superfractor", "refractor",
     "x-fractor", "xfractor", "logofractor", "frozenfractor", "foilfractor", "prizm", "prism",
     "holo foil", "holofoil", "rainbow foil", "foil", "diamante", "confetti", "spring training",
-    "companion", "golden mirror", "true photo", "image variation", "design variation", "img var",
-    "ssp", "sp", "short print", "clear", "acetate", "canvas", "first card", "vintage stock",
-    "independence day", "mothers day", "fathers day", "memorial day", "camo", "black finite",
-    "gold vinyl", "wave", "shimmer", "mojo", "sonar", "speckle", "pulsar", "raywave", "1 of 1",
-    "blue", "green", "orange", "purple", "red", "pink", "aqua", "yellow", "gold", "black",
+    "companion", "image variation", "design variation", "img var",
+    "ssp", "sp", "short print", "clear", "acetate", "canvas", "first card",
+    "independence day", "mothers day", "fathers day", "memorial day", "camo",
+    "wave", "shimmer", "mojo", "sonar", "speckle", "1 of 1",
+    "blue", "green", "orange", "purple", "red", "pink", "aqua", "yellow", "black",
     "silver", "emerald", "sapphire", "foilboard", "sepia", "negative", "atomic", "lava",
     "cracked ice", "patch", "jersey", "memorabilia", "bat", "signed", "numbered", "golden",
     "geometric",
 )
 
 _EXCLUSIVE_FINISH_TOKENS: tuple[str, ...] = (
-    "chrome", "refractor", "x-fractor", "xfractor", "superfractor", "logofractor",
-    "frozenfractor", "foilfractor", "filigree", "portrait", "mini", "oversized", "jumbo",
+    "stained-glass", "stained", "glass", "unripped", "ripped", "rip-card", "double-rip",
+    "bazooka", "a&g-back", "ag-back", "brooklyn-back", "black-border", "gold-border",
+    "extended", "hot-box", "hotbox", "glow-in-the-dark", "xray", "x-ray", "nno",
+    "no-number", "in-action", "golden-mirror", "true-photo", "vintage-stock",
+    "printing-plate", "1-of-1", "black-finite", "gold-vinyl", "pulsar", "raywave",
+    "foil-filigree", "wood", "metal", "chrome", "gold", "mini",
+    "refractor", "x-fractor", "xfractor", "superfractor", "logofractor",
+    "frozenfractor", "foilfractor", "filigree", "portrait", "oversized", "jumbo",
     "box loader", "boxloader", "box topper", "tall boy", "framed", "relic", "autograph", "auto",
-    "tin type", "tintype", "wood", "metal", "cloth", "silk", "rip", "brooklyn", "no number",
+    "tin type", "tintype", "cloth", "silk", "rip", "brooklyn",
     "glossy", "diamante", "confetti", "holofoil", "sonar", "wave", "shimmer", "mojo",
-    "speckle", "camo", "acetate", "clear", "canvas", "silver", "gold", "blue", "green",
+    "speckle", "camo", "acetate", "clear", "canvas", "silver", "blue", "green",
     "orange", "purple", "red", "pink", "aqua", "yellow", "black", "emerald", "sapphire",
     "foilboard", "sepia", "negative", "atomic", "lava", "cracked ice", "patch", "jersey",
     "memorabilia", "prism", "prizm",
 )
 
+# Strictly preserve "back" and "border" so Mini A&G Back / Brooklyn Back / Black Border / Gold Border stay distinct!
 _SUBSET_STOPWORDS = frozenset({
     "base", "variation", "variations", "parallel", "card", "cards",
-    "set", "the", "and", "back", "border", "bordered", "insert",
+    "set", "the", "and", "of", "in", "insert", "rc", "rookie",
 })
+
+_VARIANT_BOILERPLATE_DROP = frozenset({
+    "base", "set", "card", "cards", "parallel", "insert", "variation",
+    "rc", "rookie", "the", "and", "of", "in",
+})
+
+# Brand/sport/set-edition words safe to strip when they appear in context_set
+# (never includes variant finish words like chrome, sapphire, mini, gold, silver, foil, refractor, ag, back, border)
+_STRIPPABLE_SET_BRAND_WORDS = frozenset({
+    "topps", "bowman", "panini", "donruss", "upper", "deck", "fleer", "score", "leaf",
+    "baseball", "football", "basketball", "hockey", "soccer", "racing",
+    "stadium", "club", "heritage", "update", "series", "allen", "ginter",
+    "archives", "archive", "gallery", "museum", "gypsy", "queen",
+    "opening", "day", "big", "league", "finest", "inception", "sterling",
+    "draft", "tier", "one", "triple", "threads", "cosmic", "select",
+    "optic", "mosaic", "prizm", "holiday", "flagship", "chrome",
+    "1", "2",
+})
+
+# Variant finish tokens that must NOT be stripped purely because they appear in context_set
+# (e.g., "Chrome" in "2025 Topps Chrome" when text itself is "Chrome" vs "Refractor")
+_PROTECTED_FINISH_WORDS = frozenset({
+    "chrome", "sapphire", "mini", "gold", "silver", "foil", "refractor", "xfractor",
+    "logofractor", "superfractor", "foilfractor", "frozenfractor", "prizm", "prism",
+    "mosaic", "optic", "ag", "back", "border", "stained", "glass", "rip", "bazooka",
+    "brooklyn", "wood", "metal", "cloth", "silk", "framed", "auto", "relic",
+})
+
+_COMPOUND_REPLACEMENTS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"\bx[\-\s]?fractors?\b", re.IGNORECASE), " xfractor "),
+    (re.compile(r"\b1\s*/\s*1\b|\b1[\-\s]+of[\-\s]+1\b|\bone[\-\s]+of[\-\s]+one\b", re.IGNORECASE), " 1of1 "),
+    (re.compile(r"\bno[\-\s]+number\b|\bnno\b", re.IGNORECASE), " nonumber "),
+    (re.compile(r"\bstained[\-\s]+glass\b", re.IGNORECASE), " stained glass "),
+    (re.compile(r"\bglow[\-\s]+in[\-\s]+the[\-\s]+dark\b", re.IGNORECASE), " glow dark "),
+    (re.compile(r"\bx[\-\s]?ray\b", re.IGNORECASE), " xray "),
+    (re.compile(r"\bdouble[\-\s]+rip(?:\s+card)?\b", re.IGNORECASE), " double rip "),
+    (re.compile(r"\brip[\-\s]+card\b", re.IGNORECASE), " rip "),
+    (re.compile(r"\bbox[\-\s]?loader\b", re.IGNORECASE), " boxloader "),
+    (re.compile(r"\btin[\-\s]?type\b", re.IGNORECASE), " tintype "),
+    (re.compile(r"\bhot[\-\s]?box\b", re.IGNORECASE), " hotbox "),
+    (re.compile(r"\bholo[\-\s]?foil\b", re.IGNORECASE), " holofoil "),
+    (re.compile(r"\bsuper[\-\s]?fractors?\b", re.IGNORECASE), " superfractor "),
+    (re.compile(r"\blogo[\-\s]?fractors?\b", re.IGNORECASE), " logofractor "),
+    (re.compile(r"\bfoil[\-\s]?fractors?\b", re.IGNORECASE), " foilfractor "),
+    (re.compile(r"\bfrozen[\-\s]?fractors?\b", re.IGNORECASE), " frozenfractor "),
+    (re.compile(r"\bprinting[\-\s]+plates?\b", re.IGNORECASE), " printing plate "),
+    (re.compile(r"\bfoil[\-\s]+filigree\b", re.IGNORECASE), " foil filigree "),
+    (re.compile(r"\bgolden[\-\s]+mirror\b", re.IGNORECASE), " golden mirror "),
+    (re.compile(r"\btrue[\-\s]+photo\b", re.IGNORECASE), " true photo "),
+    (re.compile(r"\bvintage[\-\s]+stock\b", re.IGNORECASE), " vintage stock "),
+    (re.compile(r"\bblack[\-\s]+finite\b", re.IGNORECASE), " black finite "),
+    (re.compile(r"\bgold[\-\s]+vinyl\b", re.IGNORECASE), " gold vinyl "),
+    (re.compile(r"\bin[\-\s]+action\b", re.IGNORECASE), " in action "),
+)
+
+_SINGULARIZE_MAP: dict[str, str] = {
+    "refractors": "refractor",
+    "foils": "foil",
+    "prizms": "prizm",
+    "prisms": "prism",
+    "minis": "mini",
+    "borders": "border",
+    "bordered": "border",
+    "backs": "back",
+    "parallels": "parallel",
+    "autographs": "auto",
+    "autograph": "auto",
+    "autos": "auto",
+    "relics": "relic",
+    "waves": "wave",
+    "shimmers": "shimmer",
+    "mosaics": "mosaic",
+    "sparkles": "sparkle",
+    "inserts": "insert",
+    "variations": "variation",
+    "xfractors": "xfractor",
+    "plates": "plate",
+    "mirrors": "mirror",
+    "photos": "photo",
+    "stripes": "stripe",
+    "stars": "star",
+    "diamonds": "diamond",
+    "chromes": "chrome",
+}
 
 _NAME_SUFFIXES = frozenset({"jr", "sr", "ii", "iii", "iv", "v"})
 
@@ -129,7 +226,7 @@ _UNVALIDATED_SOURCE_TOKENS = (
 
 
 def _safe_float(val: Any, default: float = 0.0) -> float:
-    if val is None:
+    if val is None or isinstance(val, bool):
         return default
     s = re.sub(r"[^0-9.\-]", "", str(val).strip())
     if not s or s in (".", "-", "-."):
@@ -145,9 +242,18 @@ def _card_field(card: Mapping[str, Any], *keys: str) -> str:
         val = card.get(key)
         if val is not None:
             s = str(val).strip()
-            if s and s.lower() not in ("nan", "none", "<na>"):
+            if s and s.lower() not in ("nan", "none", "<na>", "null"):
                 return s
     return ""
+
+
+def _first_positive_float(card: Mapping[str, Any], *keys: str) -> float:
+    for key in keys:
+        if key in card:
+            v = _safe_float(card.get(key), 0.0)
+            if v > 0.0:
+                return v
+    return 0.0
 
 
 def _canon_grader(raw: str) -> str:
@@ -157,15 +263,34 @@ def _canon_grader(raw: str) -> str:
     return up
 
 
+def _contains_token_phrase(text: str, phrase: str) -> bool:
+    """
+    Word/hyphen-boundary-safe phrase check (never bare substring `in`).
+    Matches spaces and hyphens interchangeably inside multi-word phrases.
+    """
+    t = strip_accents(str(text or "")).lower()
+    p = strip_accents(str(phrase or "")).strip().lower()
+    if not t or not p:
+        return False
+    parts = [re.escape(seg) for seg in re.split(r"[\s\-]+", p) if seg]
+    if not parts:
+        return False
+    pattern = r"(?<![a-z0-9])" + r"[\s\-]+".join(parts) + r"(?![a-z0-9])"
+    return bool(re.search(pattern, t))
+
+
 def extract_serial_denominators(text: str) -> set[str]:
     """Extracts serial-number denominators (e.g. '25', '99', '1') while ignoring full dates."""
     s = _FULL_DATE_RE.sub(" ", str(text or "").strip().lower())
     found: set[str] = set()
     if not s:
         return found
-    if re.search(r"\b1\s*/\s*1\b|\b1\s+of\s+1\b|\bone\s+of\s+one\b", s):
+    if re.search(r"\b1\s*/\s*1\b|\b1[\-\s]+of[\-\s]+1\b|\bone[\-\s]+of[\-\s]+one\b", s):
         found.add("1")
-    for m in re.finditer(r"(?:#\s*/\s*|(?:\b\d{1,4}\s*/\s*)|(?<!\w)/\s*|\bout\s+of\s+)(\d{1,4})\b", s):
+    for m in re.finditer(
+        r"(?:#\s*/\s*|(?:\b\d{1,4}\s*/\s*)|(?<!\w)/\s*|\bout\s+of\s+|\b(?:out-of|numbered-to|to)-)(\d{1,4})\b",
+        s,
+    ):
         denom = m.group(1).lstrip("0")
         if denom:
             found.add(denom)
@@ -193,6 +318,198 @@ def _strip_serials_and_grades(text: str) -> str:
     s = _SERIAL_FRACTION_RE.sub(" ", s)
     s = _GRADER_GRADE_PAIR_RE.sub(" ", s)
     return re.sub(r"\s+", " ", s).strip()
+
+
+# ==============================================================================
+# UNIFIED SMART TOKEN-SET VARIANT MATCHER
+# ==============================================================================
+def normalize_variant_tokens(
+    text: str,
+    *,
+    context_set: str = "",
+    context_year: str = "",
+    context_player: str = "",
+    context_card_num: str = "",
+) -> frozenset[str]:
+    """
+    Normalizes a subset/parallel/variant string into a canonical frozenset of tokens.
+    - Strips accents, lowercases, normalizes canonical compound spellings.
+    - Strips serial fraction patterns (`/50`, `12/50`, `#/25`, `out of 50`) while normalizing `1/1` -> `1of1`.
+    - Strips redundant context tokens (year, set-brand words, player, card number) without
+      stripping legitimate variant words (e.g. preserves `ag` in `Mini A&G Back`, `chrome` in `Chrome`).
+    - Singularizes common parallel nouns and drops boilerplate (`base`, `set`, `card`, etc.).
+    - Strictly preserves `back` and `border`.
+    """
+    s = strip_accents(str(text or "")).lower().strip()
+    if not s:
+        return frozenset()
+
+    # 1. Remove brackets/quotes while keeping inner text
+    s = s.replace("[", " ").replace("]", " ").replace("(", " ").replace(")", " ")
+
+    # 2. Strip leading context_set phrase before A&G / Allen & Ginter compound normalization
+    #    so "[2026 Topps Allen & Ginter Mini A&G Back]" strips "2026 topps allen & ginter"
+    #    but preserves "a&g" -> "ag" in "Mini A&G Back"!
+    ctx_set_clean = strip_accents(str(context_set or "")).lower().strip()
+    ctx_years: set[str] = set(re.findall(r"\b(19\d\d|20\d\d)\b", ctx_set_clean))
+    if context_year:
+        ctx_years.update(re.findall(r"\b(19\d\d|20\d\d)\b", str(context_year)))
+
+    if ctx_set_clean:
+        # Try stripping exact set phrase or set phrase without sport word from start of s
+        set_variants = [ctx_set_clean]
+        no_sport = re.sub(r"\b(?:baseball|football|basketball|hockey|soccer|racing)\b", "", ctx_set_clean).strip()
+        no_sport = re.sub(r"\s+", " ", no_sport)
+        if no_sport and no_sport not in set_variants:
+            set_variants.append(no_sport)
+        for sv in sorted(set_variants, key=len, reverse=True):
+            if sv and s.startswith(sv) and len(s) > len(sv):
+                remainder = s[len(sv):].lstrip(" -:/|")
+                if remainder:
+                    s = remainder
+                    break
+
+    # 3. Normalize 1/1 -> 1of1 BEFORE stripping general serial fractions
+    s = re.sub(r"\b1\s*/\s*1\b|\b1[\-\s]+of[\-\s]+1\b|\bone[\-\s]+of[\-\s]+one\b", " 1of1 ", s)
+    # Strip other serial fraction patterns (/50, 12/50, #/25, out of 50, out-of-50)
+    s = _FULL_DATE_RE.sub(" ", s)
+    s = _SERIAL_FRACTION_RE.sub(" ", s)
+
+    # 4. Normalize A&G / Allen & Ginter -> ag (only in variant/back context or explicit a&g)
+    s = re.sub(r"\ba\s*&\s*g\b|\ba\s+and\s+g\b|\ba[\-\s]+g(?=\s*[\-\s]+back\b)", " ag ", s)
+    if not ctx_set_clean or "allen" not in ctx_set_clean:
+        s = re.sub(r"\ballen\s*(?:&|and)\s*ginter\b", " ag ", s)
+    else:
+        # If Allen & Ginter appears right before "back" (e.g. "Mini Allen & Ginter Back"), keep as "ag back"
+        s = re.sub(r"\ballen\s*(?:&|and)\s*ginter(?=\s+back\b)", " ag ", s)
+
+    # 5. Canonical compound spelling normalizations
+    for pat, repl in _COMPOUND_REPLACEMENTS:
+        s = pat.sub(repl, s)
+
+    # 6. Strip context year, player, and card number tokens
+    ctx_player_tokens = {
+        t for t in re.findall(r"[a-z0-9]{2,}", strip_accents(str(context_player or "")).lower())
+        if t not in _NAME_SUFFIXES
+    }
+    ctx_cnum = strip_accents(str(context_card_num or "")).strip().lstrip("#").lower()
+    ctx_cnum_norm = re.sub(r"[^a-z0-9]+", "", ctx_cnum)
+
+    # Context set words eligible for stripping (exclude protected finish words!)
+    ctx_set_words = set(re.findall(r"[a-z0-9]+", ctx_set_clean))
+    strippable_ctx_words = (ctx_set_words - _PROTECTED_FINISH_WORDS) | ctx_years
+
+    # Split remaining text into alphanumeric tokens
+    raw_tokens = re.findall(r"[a-z0-9]+", s)
+
+    result: set[str] = set()
+    for tok in raw_tokens:
+        tok = _SINGULARIZE_MAP.get(tok, tok)
+        if not tok:
+            continue
+        if tok in _VARIANT_BOILERPLATE_DROP:
+            continue
+        if tok in ctx_years:
+            continue
+        if ctx_player_tokens and tok in ctx_player_tokens:
+            continue
+        if ctx_cnum_norm and tok == ctx_cnum_norm:
+            continue
+        if tok in strippable_ctx_words and tok in _STRIPPABLE_SET_BRAND_WORDS:
+            continue
+        result.add(tok)
+
+    return frozenset(result)
+
+
+def compare_variant_tokens(
+    target_subset: str,
+    candidate_variant: str,
+    *,
+    target_print_run: str = "",
+    candidate_print_run: str = "",
+    context: Optional[dict[str, Any]] = None,
+) -> dict[str, Any]:
+    """
+    Symmetric token-set + print-run comparison between a target subset/parallel
+    and a candidate variant string (e.g. bracketed `[Variant]` or URL `rem_slug`).
+    """
+    ctx = dict(context or {})
+    ctx_set = str(ctx.get("set") or ctx.get("set_name") or "").strip()
+    ctx_year = str(ctx.get("year") or "").strip()
+    ctx_player = str(ctx.get("player") or ctx.get("player_name") or "").strip()
+    ctx_cnum = str(ctx.get("card_num") or ctx.get("card_number") or "").strip()
+
+    # 1. Print-run parity extraction (explicit args + embedded serial fractions)
+    target_prs: set[str] = set(extract_serial_denominators(target_subset))
+    t_pr = format_print_run(target_print_run)
+    if t_pr:
+        target_prs.add(t_pr)
+
+    cand_prs: set[str] = set(extract_serial_denominators(candidate_variant))
+    c_pr_raw = str(candidate_print_run or "").strip()
+    if c_pr_raw:
+        for part in c_pr_raw.split(","):
+            c_pr = format_print_run(part)
+            if c_pr:
+                cand_prs.add(c_pr)
+
+    # 2. Token normalization
+    target_tokens = set(
+        normalize_variant_tokens(
+            target_subset,
+            context_set=ctx_set,
+            context_year=ctx_year,
+            context_player=ctx_player,
+            context_card_num=ctx_cnum,
+        )
+    )
+    candidate_tokens = set(
+        normalize_variant_tokens(
+            candidate_variant,
+            context_set=ctx_set,
+            context_year=ctx_year,
+            context_player=ctx_player,
+            context_card_num=ctx_cnum,
+        )
+    )
+
+    # If both sides agree on print run /1, treat "1of1" as satisfied by print-run parity
+    eff_target = set(target_tokens)
+    eff_cand = set(candidate_tokens)
+    if target_prs == {"1"} and cand_prs == {"1"}:
+        eff_target.discard("1of1")
+        eff_cand.discard("1of1")
+
+    extra_tokens = eff_cand - eff_target
+    missing_tokens = eff_target - eff_cand
+
+    reasons: list[str] = []
+    if target_prs != cand_prs:
+        if target_prs and not cand_prs:
+            reasons.append(f"print_run_missing:/{','.join(sorted(target_prs))}")
+        elif cand_prs and not target_prs:
+            reasons.append(f"unexpected_print_run:/{','.join(sorted(cand_prs))}")
+        else:
+            reasons.append(
+                f"print_run_mismatch:/{','.join(sorted(target_prs))}!=/ {','.join(sorted(cand_prs))}".replace("!=/ ", "!=/")
+            )
+
+    if extra_tokens:
+        reasons.append(f"extra_tokens:{','.join(sorted(extra_tokens))}")
+    if missing_tokens:
+        reasons.append(f"missing_tokens:{','.join(sorted(missing_tokens))}")
+
+    is_match = len(reasons) == 0
+    return {
+        "is_match": is_match,
+        "match_kind": "EXACT" if is_match else "MISMATCH",
+        "target_tokens": target_tokens,
+        "candidate_tokens": candidate_tokens,
+        "extra_tokens": extra_tokens,
+        "missing_tokens": missing_tokens,
+        "reason": "; ".join(reasons),
+    }
 
 
 def validate_comp_candidate(
@@ -261,7 +578,7 @@ def validate_comp_candidate(
     m_lot = _NOISE_LOT_RE.search(t_low)
     if m_lot:
         matched_noise = m_lot.group(0).strip().lower()
-        if matched_noise not in set_low and matched_noise not in sub_low:
+        if not _contains_token_phrase(set_low, matched_noise) and not _contains_token_phrase(sub_low, matched_noise):
             rejection_reasons.append(f"lot_or_non_single:{matched_noise}")
 
     # 2. 4-digit Year parity
@@ -330,7 +647,7 @@ def validate_comp_candidate(
         else:
             rejection_reasons.append("missing_set_edition:topps")
             edition_ok = False
-    elif re.search(r"\btopps\b", t_low) and "BOWMAN" not in set_up and "topps" not in sub_low:
+    elif re.search(r"\btopps\b", t_low) and "BOWMAN" not in set_up and not _contains_token_phrase(sub_low, "topps"):
         rejection_reasons.append("unexpected_set_edition:topps")
         edition_ok = False
 
@@ -339,11 +656,11 @@ def validate_comp_candidate(
         if kw_up == "ALLEN":
             in_title = bool(re.search(r"\ballen\b|\ba\s*&\s*g\b", t_low))
         else:
-            in_title = bool(re.search(rf"\b{re.escape(kw_words)}\b", t_low))
+            in_title = _contains_token_phrase(t_low, kw_words)
         if in_target and not in_title:
             rejection_reasons.append(f"missing_set_edition:{kw_words}")
             edition_ok = False
-        elif not in_target and in_title and kw_words not in sub_low:
+        elif not in_target and in_title and not _contains_token_phrase(sub_low, kw_words):
             rejection_reasons.append(f"unexpected_set_edition:{kw_words}")
             edition_ok = False
         elif in_target and in_title:
@@ -352,7 +669,7 @@ def validate_comp_candidate(
     if edition_ok:
         score += 15.0
 
-    # 6. Parallel / Subset / Size / Print Run parity
+    # 6. Parallel / Subset / Size / Print Run parity (boundary-safe + bracket-aware)
     variant_ok = True
     title_prs = extract_serial_denominators(t_clean)
     if print_run:
@@ -366,17 +683,30 @@ def validate_comp_candidate(
             rejection_reasons.append(f"unexpected_print_run:/{','.join(sorted(title_prs))}")
             variant_ok = False
 
+    # If the listing title contains explicit [Variant] brackets, validate via compare_variant_tokens
+    bracket_parts = re.findall(r"\[([^\]]+)\]", t_clean)
+    if bracket_parts:
+        bracket_cmp = compare_variant_tokens(
+            sub_combined,
+            " ".join(bracket_parts),
+            target_print_run=print_run,
+            candidate_print_run=",".join(sorted(title_prs)),
+            context={"set": set_clean, "player": player_name, "card_num": card_number},
+        )
+        if not bracket_cmp["is_match"]:
+            rejection_reasons.append(f"variant_bracket_mismatch:{bracket_cmp['reason']}")
+            variant_ok = False
+
     is_base_target = (
         sub_low in ("", "base", "base set")
         and not parallel_clean
         and not print_run
     )
-    set_words = set(re.findall(r"[a-z0-9]{2,}", set_low))
     if is_base_target:
         for bad_w in _NON_BASE_TOKENS:
-            if bad_w in set_words or bad_w in set_low:
+            if _contains_token_phrase(set_low, bad_w):
                 continue
-            if re.search(rf"\b{re.escape(bad_w)}\b", t_low):
+            if _contains_token_phrase(t_low, bad_w):
                 rejection_reasons.append(f"non_base_token:{bad_w}")
                 variant_ok = False
                 break
@@ -384,19 +714,24 @@ def validate_comp_candidate(
             matched_tokens.append("variant:base")
     else:
         sub_tokens = [
-            t for t in re.findall(r"[a-z0-9]{2,}", sub_low)
+            _SINGULARIZE_MAP.get(t, t)
+            for t in re.findall(r"[a-z0-9]{2,}", sub_low)
             if t not in _SUBSET_STOPWORDS
         ]
+        t_norm_for_sub = re.sub(r"\ba\s*&\s*g\b|\ba\s+and\s+g\b", " ag ", t_low)
+        t_norm_tokens = {
+            _SINGULARIZE_MAP.get(t, t) for t in re.findall(r"[a-z0-9]+", t_norm_for_sub)
+        }
         for st in sub_tokens:
-            if re.search(rf"\b{re.escape(st)}\b", t_low):
+            if st in t_norm_tokens or _contains_token_phrase(t_norm_for_sub, st):
                 matched_tokens.append(f"variant:{st}")
             else:
                 rejection_reasons.append(f"subset_token_missing:{st}")
                 variant_ok = False
         for excl_w in _EXCLUSIVE_FINISH_TOKENS:
-            if excl_w in sub_low or excl_w in set_low:
+            if _contains_token_phrase(sub_low, excl_w) or _contains_token_phrase(set_low, excl_w):
                 continue
-            if re.search(rf"\b{re.escape(excl_w)}\b", t_low):
+            if _contains_token_phrase(t_low, excl_w):
                 rejection_reasons.append(f"conflicting_finish:{excl_w}")
                 variant_ok = False
                 break
@@ -467,7 +802,7 @@ def validate_comp_candidate(
 
 def _parse_timestamp(raw: Any) -> Optional[datetime]:
     s = str(raw or "").strip()
-    if not s or s.lower() in ("nan", "none", "<na>"):
+    if not s or s.lower() in ("nan", "none", "<na>", "null"):
         return None
     for fmt in (
         "%Y-%m-%dT%H:%M:%S",
@@ -486,68 +821,195 @@ def _parse_timestamp(raw: Any) -> Optional[datetime]:
         return None
 
 
+def _build_audit_comp_keys(rec: Mapping[str, Any]) -> list[str]:
+    """Builds candidate Comp_Key lookup keys matching `Core.market_engine.build_comp_key`."""
+    keys: list[str] = []
+    explicit_ck = _card_field(rec, "Comp_Key", "comp_key")
+    if explicit_ck:
+        keys.append(explicit_ck)
+
+    set_val = _card_field(rec, "Set", "set_name", "set")
+    sub_val = _card_field(rec, "Subset", "subset") or "Base"
+    cnum_val = _card_field(rec, "Card Number", "Card_Number", "card_number")
+    player_val = _card_field(rec, "Player", "player")
+    pr_val = format_print_run(_card_field(rec, "Print Run", "Print_Run", "print_run"))
+
+    s_k = norm(set_val)
+    sub_k = canonical_subset_key(sub_val, set_val)
+    cn_k = norm(cnum_val.lstrip("#"))
+    p_k = norm(player_val)
+
+    if pr_val:
+        keys.append(f"{s_k}|{sub_k}|{cn_k}|{p_k}|/{pr_val}")
+    keys.append(f"{s_k}|{sub_k}|{cn_k}|{p_k}")
+    return keys
+
+
 def audit_inventory_comp_accuracy(
     records: list[dict[str, Any]],
     *,
     stale_days: int = 45,
     now: Optional[datetime] = None,
+    overrides: Optional[dict[str, Any]] = None,
+    market_comps_by_key: Optional[dict[str, Any]] = None,
 ) -> dict[str, Any]:
     """
     Audits inventory records for missing values, raw-vs-graded price inversions,
-    stale comps (> `stale_days`), and unvalidated valuation sources.
+    stale comps (> `stale_days`), unvalidated valuation sources, and unallocated
+    sibling copies (`SIBLING_UNALLOCATED`).
+
+    Supports canonical `Inventory.csv` columns (`Raw_Price`, `PSA_9_Price`, `PSA_10_Price`,
+    `BGS_9_5_Price`, `Est_Graded_PSA`, `Est_Graded_BGS`, `Rec_Sale_Price`, `Valuation_Source`)
+    as well as legacy/Market_Comps column names (`Ungraded`, `Grade_9`, `PSA_10`, etc.).
     """
     ref_now = (now or datetime.now()).replace(tzinfo=None)
     rows = list(records or [])
     total_cards = len(rows)
 
-    validated_count = 0
+    overrides_map = overrides if isinstance(overrides, Mapping) else {}
+    manual_values_map = (
+        overrides_map.get("manual_values")
+        if isinstance(overrides_map.get("manual_values"), Mapping)
+        else {}
+    )
+    custom_comps_map = (
+        overrides_map.get("custom_comps")
+        if isinstance(overrides_map.get("custom_comps"), Mapping)
+        else {}
+    )
+    comps_map = market_comps_by_key if isinstance(market_comps_by_key, Mapping) else {}
+
     missing_value_count = 0
     inversion_count = 0
     stale_count = 0
     unvalidated_source_count = 0
+    sibling_unallocated_count = 0
     warnings: list[dict[str, Any]] = []
+
+    def _make_warning(
+        *,
+        sku: str,
+        set_name: str,
+        card_number: str,
+        player: str,
+        subset: str,
+        issue_type: str,
+        severity: str,
+        message: str,
+    ) -> dict[str, Any]:
+        return {
+            "sku": sku,
+            "set_name": set_name,
+            "set": set_name,
+            "card_number": card_number,
+            "player": player,
+            "subset": subset,
+            "issue_type": issue_type,
+            "severity": severity,
+            "message": message,
+        }
+
+    # Track per-row issue state and active sibling groups for SIBLING_UNALLOCATED check
+    row_states: list[dict[str, Any]] = []
+    sibling_groups: dict[tuple[str, ...], list[dict[str, Any]]] = {}
 
     for idx, rec in enumerate(rows):
         if not isinstance(rec, Mapping):
             continue
         sku = _card_field(rec, "SKU", "sku") or f"row_{idx + 1}"
         player = _card_field(rec, "Player", "player")
-        set_name = _card_field(rec, "Set", "set")
+        set_name = _card_field(rec, "Set", "set_name", "set")
+        subset = _card_field(rec, "Subset", "subset") or "Base"
+        card_number = _card_field(rec, "Card Number", "Card_Number", "card_number").lstrip("#")
+        status_low = _card_field(rec, "Status", "status").lower()
         graded = is_card_graded(rec)
+        grading_co = canonicalize_grading_company(_card_field(rec, "Grading_Company", "grading_company")) if graded else ""
+        graded_grade = clean_grade_string(_card_field(rec, "Graded_Grade", "graded_grade"), company=grading_co) if graded else ""
 
-        raw_val = _safe_float(
-            rec.get("Ungraded") if "Ungraded" in rec else (
-                rec.get("Raw_Value") if "Raw_Value" in rec else rec.get("Market_Value")
-            ),
-            0.0,
+        # Read real Inventory.csv columns first, with backward-compatible fallback to Market_Comps.csv columns
+        raw_val = _first_positive_float(
+            rec, "Raw_Price", "Ungraded", "Raw_Value", "Market_Value", "Rec_Sale_Price"
         )
-        psa9_val = _safe_float(rec.get("Grade_9") if "Grade_9" in rec else rec.get("PSA_9"), 0.0)
-        psa10_val = _safe_float(rec.get("PSA_10"), 0.0)
-        bgs95_val = _safe_float(rec.get("BGS_9_5"), 0.0)
-        bgs10_val = _safe_float(rec.get("BGS_10"), 0.0)
-        graded_val = _safe_float(
-            rec.get("Graded_Value") if "Graded_Value" in rec else rec.get("Active_Value"),
-            0.0,
-        )
+        psa9_val = _first_positive_float(rec, "PSA_9_Price", "Grade_9", "PSA_9")
+        psa10_val = _first_positive_float(rec, "PSA_10_Price", "PSA_10")
+        est_psa_val = _first_positive_float(rec, "Est_Graded_PSA")
+        bgs95_val = _first_positive_float(rec, "BGS_9_5_Price", "BGS_9_5")
+        bgs10_val = _first_positive_float(rec, "BGS_10_Price", "BGS_10")
+        est_bgs_val = _first_positive_float(rec, "Est_Graded_BGS")
+        graded_val = _first_positive_float(rec, "Graded_Value", "Active_Value")
+        active_val_field = _first_positive_float(rec, "Active_Value")
+
+        val_src = _card_field(rec, "Valuation_Source", "Comp_Source", "Price_Source", "source")
+        override_updated_at = ""
+
+        # Merge SKU overrides (honoring newer updated_at if both manual_values and custom_comps exist)
+        manual_ov = manual_values_map.get(sku) if isinstance(manual_values_map.get(sku), Mapping) else None
+        custom_ov = custom_comps_map.get(sku) if isinstance(custom_comps_map.get(sku), Mapping) else None
+
+        use_custom = False
+        use_manual = False
+        if custom_ov and manual_ov:
+            if str(custom_ov.get("updated_at") or "") >= str(manual_ov.get("updated_at") or ""):
+                use_custom = True
+            else:
+                use_manual = True
+        elif custom_ov:
+            use_custom = True
+        elif manual_ov:
+            use_manual = True
+
+        override_effective_val = 0.0
+        if use_custom and custom_ov:
+            override_effective_val = _safe_float(custom_ov.get("effective_value"), 0.0)
+            val_src = _card_field(custom_ov, "source") or "Comp: Custom Comp"
+            override_updated_at = _card_field(custom_ov, "updated_at")
+        elif use_manual and manual_ov:
+            manual_amt = _safe_float(manual_ov.get("amount"), 0.0)
+            override_effective_val = manual_amt
+            val_src = _card_field(manual_ov, "source") or "Manual Entry"
+            override_updated_at = _card_field(manual_ov, "updated_at")
+            ctx = _card_field(manual_ov, "grade_context").lower()
+            if ctx == "raw" or not ctx:
+                raw_val = manual_amt
+            elif "psa" in ctx:
+                psa10_val = manual_amt
+            elif "bgs" in ctx:
+                bgs95_val = manual_amt
+
+        if graded:
+            effective_val = max(
+                override_effective_val,
+                graded_val,
+                psa10_val,
+                psa9_val,
+                est_psa_val,
+                bgs95_val,
+                bgs10_val,
+                est_bgs_val,
+                _safe_float(rec.get("Market_Value"), 0.0),
+                _safe_float(rec.get("Rec_Sale_Price"), 0.0),
+            )
+        else:
+            effective_val = max(override_effective_val, raw_val, active_val_field)
 
         card_has_issue = False
 
         # 1. Missing value check
-        if graded:
-            effective_val = max(graded_val, psa10_val, psa9_val, bgs95_val, bgs10_val, _safe_float(rec.get("Market_Value"), 0.0))
-        else:
-            effective_val = max(raw_val, _safe_float(rec.get("Active_Value"), 0.0))
-
         if effective_val <= 0.0:
             missing_value_count += 1
             card_has_issue = True
-            warnings.append({
-                "sku": sku,
-                "player": player,
-                "set": set_name,
-                "issue_type": "missing_value",
-                "message": f"Missing {'graded' if graded else 'raw'} market valuation.",
-            })
+            warnings.append(
+                _make_warning(
+                    sku=sku,
+                    set_name=set_name,
+                    card_number=card_number,
+                    player=player,
+                    subset=subset,
+                    issue_type="missing_value",
+                    severity="error",
+                    message=f"Missing {'graded' if graded else 'raw'} market valuation.",
+                )
+            )
 
         # 2. Raw-vs-graded inversion check
         inversion_pairs: list[str] = []
@@ -564,50 +1026,128 @@ def audit_inventory_comp_accuracy(
         if inversion_pairs:
             inversion_count += 1
             card_has_issue = True
-            warnings.append({
-                "sku": sku,
-                "player": player,
-                "set": set_name,
-                "issue_type": "raw_graded_inversion",
-                "message": "; ".join(inversion_pairs),
-            })
+            warnings.append(
+                _make_warning(
+                    sku=sku,
+                    set_name=set_name,
+                    card_number=card_number,
+                    player=player,
+                    subset=subset,
+                    issue_type="raw_graded_inversion",
+                    severity="error",
+                    message="; ".join(inversion_pairs),
+                )
+            )
 
-        # 3. Stale comp check
+        # 3. Stale comp check (direct record field -> override updated_at -> market_comps_by_key lookup)
         updated_raw = _card_field(
             rec, "Last_Updated", "Comp_Updated_At", "Valuation_Updated_At", "Price_Updated", "refreshed_at"
         )
+        if not updated_raw and override_updated_at:
+            updated_raw = override_updated_at
+        if not updated_raw and comps_map:
+            for cand_ck in _build_audit_comp_keys(rec):
+                comp_entry = comps_map.get(cand_ck)
+                if isinstance(comp_entry, Mapping):
+                    updated_raw = _card_field(
+                        comp_entry, "Last_Updated", "Comp_Updated_At", "updated_at", "refreshed_at"
+                    )
+                    if updated_raw:
+                        break
         updated_dt = _parse_timestamp(updated_raw)
         if updated_dt is not None and (ref_now - updated_dt).days > int(stale_days):
             age_days = (ref_now - updated_dt).days
             stale_count += 1
             card_has_issue = True
-            warnings.append({
-                "sku": sku,
-                "player": player,
-                "set": set_name,
-                "issue_type": "stale_comp",
-                "message": f"Comp data is {age_days} days old (threshold {stale_days}d).",
-            })
+            warnings.append(
+                _make_warning(
+                    sku=sku,
+                    set_name=set_name,
+                    card_number=card_number,
+                    player=player,
+                    subset=subset,
+                    issue_type="stale_comp",
+                    severity="warning",
+                    message=f"Comp data is {age_days} days old (threshold {stale_days}d).",
+                )
+            )
 
         # 4. Unvalidated source check
-        val_src = _card_field(rec, "Valuation_Source", "Comp_Source", "Price_Source", "source")
         src_low = val_src.lower()
         if effective_val > 0.0 and (
             not src_low or any(tok in src_low for tok in _UNVALIDATED_SOURCE_TOKENS)
         ):
             unvalidated_source_count += 1
             card_has_issue = True
-            warnings.append({
-                "sku": sku,
-                "player": player,
-                "set": set_name,
-                "issue_type": "unvalidated_source",
-                "message": f"Valuation source '{val_src or 'blank'}' is unvalidated.",
-            })
+            warnings.append(
+                _make_warning(
+                    sku=sku,
+                    set_name=set_name,
+                    card_number=card_number,
+                    player=player,
+                    subset=subset,
+                    issue_type="unvalidated_source",
+                    severity="warning",
+                    message=f"Valuation source '{val_src or 'blank'}' is unvalidated.",
+                )
+            )
 
-        if not card_has_issue:
-            validated_count += 1
+        state = {
+            "sku": sku,
+            "set_name": set_name,
+            "card_number": card_number,
+            "player": player,
+            "subset": subset,
+            "effective_val": effective_val,
+            "src_low": src_low,
+            "card_has_issue": card_has_issue,
+        }
+        row_states.append(state)
 
+        # Collect active (non-Sold) records for sibling unallocated detection
+        if status_low != "sold" and (set_name or player or card_number):
+            sib_key = (
+                norm(set_name),
+                canonical_subset_key(subset, set_name),
+                norm(card_number),
+                norm(player),
+                "1" if graded else "0",
+                grading_co.lower(),
+                graded_grade.lower(),
+            )
+            sibling_groups.setdefault(sib_key, []).append(state)
+
+    # 5. SIBLING_UNALLOCATED check across active non-Sold copies
+    for grp in sibling_groups.values():
+        if len(grp) < 2:
+            continue
+        valued = [st for st in grp if st["effective_val"] > 0.0]
+        unallocated = [
+            st for st in grp
+            if st["effective_val"] <= 0.0
+            or (st["effective_val"] <= 0.0 and st["src_low"] in ("", "uncomped"))
+        ]
+        if valued and unallocated:
+            for st in unallocated:
+                sibling_unallocated_count += 1
+                st["card_has_issue"] = True
+                warnings.append(
+                    _make_warning(
+                        sku=st["sku"],
+                        set_name=st["set_name"],
+                        card_number=st["card_number"],
+                        player=st["player"],
+                        subset=st["subset"],
+                        issue_type="SIBLING_UNALLOCATED",
+                        severity="warning",
+                        message=(
+                            f"Unallocated sibling copy: {len(valued)} of {len(grp)} active copies "
+                            f"are valued while {len(unallocated)} copy/copies have $0."
+                        ),
+                    )
+                )
+
+    validated_count = sum(1 for st in row_states if not st["card_has_issue"])
     health_score = 100.0 if total_cards == 0 else round(100.0 * validated_count / total_cards, 1)
     return {
         "total_cards": total_cards,
@@ -616,6 +1156,7 @@ def audit_inventory_comp_accuracy(
         "inversion_count": inversion_count,
         "stale_count": stale_count,
         "unvalidated_source_count": unvalidated_source_count,
+        "sibling_unallocated_count": sibling_unallocated_count,
         "health_score": health_score,
         "warnings": warnings,
     }

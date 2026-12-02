@@ -3198,15 +3198,25 @@ def run_background_job_from_file(payload_path: Path):
         elif job_type == "refresh_market_valuations":
             inv_df = load_inventory_df()
             orig_inv_df = inv_df.copy()
+            unvalued_only = bool(payload.get("unvalued_only", False))
+            force_refresh = bool(payload.get("force_refresh", False))
+            set_filter = str(payload.get("set_filter") or payload.get("set_name") or "").strip()
+            stale_days_raw = payload.get("stale_days")
+            stale_days = int(stale_days_raw) if stale_days_raw not in (None, "") else None
             _worker_log_cb(
                 f"💰 Starting Market Valuation & Grading Tiers Refresh across {len(inv_df):,} inventory SKU(s) "
-                f"(live_comps={bool(payload.get('fetch_live_web_comps', True))}, tiers={bool(payload.get('refresh_grading_tiers', True))})..."
+                f"(live_comps={bool(payload.get('fetch_live_web_comps', True))}, tiers={bool(payload.get('refresh_grading_tiers', True))}, "
+                f"unvalued_only={unvalued_only}, force_refresh={force_refresh}, set_filter={set_filter or 'ALL'}, stale_days={stale_days})..."
             )
             updated_inv, new_alerts, val_summary = refresh_inventory_market_valuations(
                 inv_df,
                 fetch_live_web_comps=bool(payload.get("fetch_live_web_comps", True)),
                 refresh_grading_tiers=bool(payload.get("refresh_grading_tiers", True)),
                 progress_callback=lambda c_i, t_i, msg: _worker_log_cb(f"[{c_i}/{t_i}] {msg}"),
+                unvalued_only=unvalued_only,
+                force_refresh=force_refresh,
+                set_filter=set_filter,
+                stale_days=stale_days,
             )
             updated_inv = merge_inventory_updates_by_sku(updated_inv, baseline_df=orig_inv_df)
             _worker_log_cb(
@@ -3457,6 +3467,10 @@ def main():
     parser.add_argument("--sync-library-status", action="store_true")
     parser.add_argument("--auto-directory", action="store_true")
     parser.add_argument("--auto-market", action="store_true")
+    parser.add_argument("--unvalued-only", action="store_true")
+    parser.add_argument("--force-refresh", action="store_true")
+    parser.add_argument("--set-filter", type=str, default="")
+    parser.add_argument("--stale-days", type=int, default=None)
     parser.add_argument("--process-scans", action="store_true")
     parser.add_argument("--resume", action="store_true")
     args = parser.parse_args()
@@ -3493,7 +3507,15 @@ def main():
         return
     if args.auto_market:
         inv_df = load_inventory_df()
-        updated_inv, _, _ = refresh_inventory_market_valuations(inv_df, fetch_live_web_comps=True, refresh_grading_tiers=True)
+        updated_inv, _, _ = refresh_inventory_market_valuations(
+            inv_df,
+            fetch_live_web_comps=True,
+            refresh_grading_tiers=True,
+            unvalued_only=bool(args.unvalued_only),
+            force_refresh=bool(args.force_refresh),
+            set_filter=str(args.set_filter or "").strip(),
+            stale_days=args.stale_days,
+        )
         save_inventory_df(updated_inv)
         return
     if args.process_scans:

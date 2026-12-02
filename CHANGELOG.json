@@ -3,6 +3,27 @@
   "product": "Tabulas Card Hub",
   "releases": [
     {
+      "version": "0.27.0-beta.6",
+      "date": "2026-12-02",
+      "title": "Sprint A: Valuation & Comp Pipeline Overhaul (Smart Token-Set Variant Matcher, Audit Fix, Comp Provenance, Live Refresh & Bulk Controls)",
+      "summary": "Overhauls the entire value and comp pipeline end-to-end with a unified smart token-set variant matcher across comp_validator.py and market_engine.py, accurate Inventory.csv comp auditing with unallocated sibling detection, atomic comp_provenance.json storage with direct source quotes and exact sold listings, live single-card refresh with active sibling allocation, and one-click bulk valuation controls in Values & Comps.",
+      "sections": {
+        "Features & Improvements": [
+          "Unified Smart Token-Set Variant Matcher (Core/comp_validator.py & Core/market_engine.py): Replaced substring and Base-only variant matching with canonical normalize_variant_tokens() and compare_variant_tokens() enforcing symmetric token-set equality, word/hyphen-boundary matching, print-run parity, and bracketed [Variant] parsing across ALL subsets (rejecting Mini -> [Mini Stained Glass] and [Gold Mini Chrome] /50 while matching plurals, word order, and repeated set context).",
+          "Full Comp Provenance & Direct Source Quotes (Core/comp_provenance.py, Core/comp_sources.py, Core/valuation_store.py): Added atomic comp_provenance.json capturing every individual sold listing used in medians (title, price, date, grade_bucket, url, source) plus per-source fetched dollar values and exact direct product/comp URLs via enrich_source_links_with_quotes().",
+          "Bulk Valuation Modes (Core/market_engine.py, cli.py, launch_tabulas_hub.py): Extended refresh_inventory_market_valuations(), --auto-market, and POST /api/jobs/start with unvalued_only, force_refresh, set_filter, and stale_days flags while propagating updated market values across all active non-Sold sibling SKUs."
+        ],
+        "UI & Workflow": [
+          "One-Click Bulk Valuation Controls in Values & Comps (App.jsx): Added Value Unvalued Cards, Refresh Existing Values (respecting active Set filter), and Purge Mismatched Comps buttons directly in the Values & Comps header, plus an unvalued-sibling pill on list rows and a one-click Value Unvalued Cards button inside the Audit Modal.",
+          "Comparable Sales Used & Rich Direct-Quote Source Tiles (App.jsx): Added a dedicated Comparable Sales Used table with clickable listing links in Values & Comps Deep Dive, upgraded Configured Comp & Value Sources tiles to display inline fetched Raw/PSA/BGS dollar values linking straight to verified card pages, and added Apply to all active copies checkboxes in the Manual Value and Specify Comp Card modals."
+        ],
+        "Bug Fixes": [
+          "Fixed Audit Modal 0% / 5,819 Missing Value & Blank '# Player' Warnings (Core/comp_validator.py, launch_tabulas_hub.py, App.jsx): Updated audit_inventory_comp_accuracy() to read canonical Inventory.csv price columns, merge valuation_overrides.json and Market_Comps.csv freshness timestamps, emit set_name/card_number/severity on every warning, and detect unallocated active sibling copies (SIBLING_UNALLOCATED).",
+          "Fixed Live Single-Card Refresh No-Op & Sibling Desync (Core/sales_engine.py, launch_tabulas_hub.py): Wired POST /api/values-comps/refresh to the live hardened SportsCardsPro fetcher (allow_live_scp=True), persisted provenance and card-key history snapshots, and allocated refreshed values across all active non-Sold sibling SKUs without overwriting SKU-specific manual overrides."
+        ]
+      }
+    },
+    {
       "version": "0.27.0-beta.5",
       "date": "2026-12-02",
       "title": "Batch Speedup, Tight Visual-ID Crops, False Review Flag Fixes & Hardened Post-Commit Archival",

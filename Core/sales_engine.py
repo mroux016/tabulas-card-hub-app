@@ -2212,34 +2212,61 @@ def refresh_single_card_valuation(
     sources: Optional[list[dict]] = None,
     fetcher: Optional[Callable] = None,
     now: Optional[datetime] = None,
+    allow_live_scp: bool = False,
 ) -> dict:
     """
     Refreshes valuation for a single card across enabled comp sources using an injectable
-    `fetcher(source, search_url, card) -> list[dict]` (keeping HTTP calls 100% offline-testable).
+    `fetcher(source, search_url, card) -> list[dict]` (keeping HTTP calls 100% offline-testable),
+    or invokes the hardened live SportsCardsPro fetcher when `fetcher is None` and
+    `allow_live_scp=True`.
 
     Returns:
       {
         "raw_value": float | None,
         "psa_value": float | None,
         "bgs_value": float | None,
+        "psa_9_value": float | None,
+        "psa_10_value": float | None,
+        "bgs_9_5_value": float | None,
         "active_value": float | None,
         "value_kind": "raw" | "graded",
         "source": str,
+        "direct_url": str,
+        "matched_title": str,
+        "match_kind": str,
+        "comps_used": list[dict],
+        "source_quotes": dict[str, dict],
         "matched_comps": list[dict],
         "rejected_comps": list[dict],
         "sources_checked": list[dict],
         "refreshed_at": str,
       }
     """
+    from Core.comp_provenance import upsert_card_provenance
     from Core.comp_sources import build_source_search_url, load_comp_sources
     from Core.comp_validator import validate_comp_candidate
     from Core.graded_cards import canonicalize_grading_company, clean_grade_string, is_card_graded
-    from Core.market_engine import compute_trimmed_median_comp_price
+    from Core.market_engine import (
+        build_comp_key,
+        compute_trimmed_median_comp_price,
+        fetch_card_market_comps,
+    )
+    from Core.valuation_store import build_values_card_key
 
     ref_now = (now or datetime.now()).replace(tzinfo=None)
+    ref_iso = ref_now.isoformat(timespec="seconds")
     card_dict = dict(card or {})
     graded = is_card_graded(card_dict)
     value_kind = "graded" if graded else "raw"
+
+    set_val = str(card_dict.get("Set") or card_dict.get("set_name") or card_dict.get("set") or "").strip()
+    subset_val = str(card_dict.get("Subset") or card_dict.get("subset") or "Base").strip() or "Base"
+    card_num_val = str(card_dict.get("Card Number") or card_dict.get("Card_Number") or card_dict.get("card_number") or "").strip()
+    player_val = str(card_dict.get("Player") or card_dict.get("player") or "").strip()
+    print_run_val = str(card_dict.get("Print Run") or card_dict.get("Print_Run") or card_dict.get("print_run") or "").strip()
+
+    comp_key = build_comp_key(set_val, subset_val, card_num_val, player_val, print_run=print_run_val)
+    card_key = build_values_card_key(card_dict)
 
     target_grader = canonicalize_grading_company(
         card_dict.get("Grading_Company") or card_dict.get("grading_company") or ""
@@ -2256,6 +2283,147 @@ def refresh_single_card_valuation(
     enabled_sources = [s for s in source_list if isinstance(s, dict) and s.get("enabled", True)]
     enabled_sources.sort(key=lambda s: (int(s.get("priority", 9999)), str(s.get("id") or "")))
 
+    # Live hardened SportsCardsPro path when explicitly opted in and no custom fetcher injected
+    if fetcher is None and allow_live_scp:
+        scp_enabled = (sources is None) or any(
+            str(s.get("id") or "").strip().lower() == "sportscardspro" for s in enabled_sources
+        )
+        if scp_enabled:
+            scp_res = fetch_card_market_comps(
+                set_name=set_val,
+                subset_name=subset_val,
+                card_number=card_num_val,
+                player_name=player_val,
+                print_run=print_run_val,
+                fallback_raw_price=0.0,
+            ) or {}
+
+            def _pos_float(val: Any) -> Optional[float]:
+                v = _safe_float(val, 0.0)
+                return round(v, 2) if v > 0.0 else None
+
+            raw_value = _pos_float(scp_res.get("Ungraded"))
+            psa_9_value = _pos_float(scp_res.get("Grade_9"))
+            psa_10_value = _pos_float(scp_res.get("PSA_10"))
+            bgs_9_5_value = _pos_float(scp_res.get("BGS_9_5"))
+            bgs_10_value = _pos_float(scp_res.get("BGS_10"))
+
+            if graded and target_grader == "PSA" and psa_target_grade == "9" and psa_9_value is not None:
+                psa_value = psa_9_value
+            else:
+                psa_value = psa_10_value if psa_10_value is not None else psa_9_value
+
+            if graded and target_grader == "BGS" and bgs_target_grade == "10" and bgs_10_value is not None:
+                bgs_value = bgs_10_value
+            else:
+                bgs_value = bgs_9_5_value if bgs_9_5_value is not None else bgs_10_value
+
+            if graded:
+                if target_grader == "PSA":
+                    active_value = psa_value if psa_value is not None else raw_value
+                elif target_grader == "BGS":
+                    active_value = bgs_value if bgs_value is not None else raw_value
+                else:
+                    active_value = psa_value or bgs_value or raw_value
+            else:
+                active_value = raw_value
+
+            comps_used = [dict(c) for c in (scp_res.get("comps_used") or []) if isinstance(c, dict)]
+            direct_url = str(
+                scp_res.get("direct_url")
+                or scp_res.get("Card_URL")
+                or scp_res.get("Source_URL")
+                or ""
+            ).strip()
+            matched_title = str(scp_res.get("matched_title") or "").strip()
+            match_kind = str(scp_res.get("match_kind") or "").strip()
+            source_quotes = dict(scp_res.get("source_quotes") or {}) if isinstance(scp_res.get("source_quotes"), dict) else {}
+
+            if not source_quotes and (direct_url or raw_value is not None or psa_value is not None or bgs_value is not None):
+                source_quotes["sportscardspro"] = {
+                    "source_id": "sportscardspro",
+                    "source_name": "SportsCardsPro",
+                    "raw_value": raw_value,
+                    "psa_value": psa_value,
+                    "bgs_value": bgs_value,
+                    "direct_url": direct_url,
+                    "fetched_at": ref_iso,
+                    "match_kind": match_kind or ("VERIFIED_MEDIAN" if comps_used else "PRICE_GUIDE"),
+                    "comp_count": len(comps_used),
+                }
+
+            if direct_url or comps_used or active_value is not None:
+                try:
+                    upsert_card_provenance(
+                        comp_key,
+                        source_quotes,
+                        comps_used,
+                        card_key=card_key,
+                        matched_title=matched_title,
+                        direct_url=direct_url,
+                        match_kind=match_kind,
+                    )
+                except Exception:
+                    pass
+
+            matched_comps_scp = [
+                {
+                    "source_id": "sportscardspro",
+                    "source_name": str(c.get("source") or "SportsCardsPro"),
+                    "title": str(c.get("title") or "").strip(),
+                    "price": round(_safe_float(c.get("price"), 0.0), 2),
+                    "url": str(c.get("url") or "").strip(),
+                    "date": str(c.get("date") or "").strip(),
+                    "bucket": str(c.get("grade_bucket") or c.get("bucket") or "Raw").strip(),
+                    "grade_bucket": str(c.get("grade_bucket") or c.get("bucket") or "Raw").strip(),
+                    "source": str(c.get("source") or "SportsCardsPro"),
+                }
+                for c in comps_used
+            ]
+
+            primary_source = str(scp_res.get("Valuation_Source") or "").strip()
+            if not primary_source:
+                primary_source = "SportsCardsPro" if active_value is not None else "Uncomped"
+
+            scp_src_cfg = next(
+                (s for s in enabled_sources if str(s.get("id") or "").strip().lower() == "sportscardspro"),
+                {"id": "sportscardspro", "name": "SportsCardsPro", "supports_raw": True, "supports_graded": True},
+            )
+            sources_checked_scp = [
+                {
+                    "id": "sportscardspro",
+                    "name": str(scp_src_cfg.get("name") or "SportsCardsPro"),
+                    "search_url": build_source_search_url(scp_src_cfg, card_dict),
+                    "direct_url": direct_url,
+                    "supports_raw": bool(scp_src_cfg.get("supports_raw", True)),
+                    "supports_graded": bool(scp_src_cfg.get("supports_graded", True)),
+                    "fetched_count": len(comps_used),
+                    "matched_count": len(comps_used),
+                    "rejected_count": 0,
+                }
+            ]
+
+            return {
+                "raw_value": raw_value,
+                "psa_value": psa_value,
+                "bgs_value": bgs_value,
+                "psa_9_value": psa_9_value,
+                "psa_10_value": psa_10_value,
+                "bgs_9_5_value": bgs_9_5_value,
+                "active_value": active_value,
+                "value_kind": value_kind,
+                "source": primary_source,
+                "direct_url": direct_url,
+                "matched_title": matched_title,
+                "match_kind": match_kind,
+                "comps_used": comps_used,
+                "source_quotes": source_quotes,
+                "matched_comps": matched_comps_scp,
+                "rejected_comps": [],
+                "sources_checked": sources_checked_scp,
+                "refreshed_at": ref_iso,
+            }
+
     raw_prices: list[float] = []
     psa_prices: list[float] = []
     bgs_prices: list[float] = []
@@ -2265,6 +2433,7 @@ def refresh_single_card_valuation(
     rejected_comps: list[dict] = []
     sources_checked: list[dict] = []
     contributing_sources: list[str] = []
+    per_source_prices: dict[str, dict[str, Any]] = {}
 
     for src in enabled_sources:
         src_id = str(src.get("id") or "").strip()
@@ -2290,6 +2459,10 @@ def refresh_single_card_valuation(
 
         src_matched = 0
         src_rejected = 0
+        src_raw_prices: list[float] = []
+        src_psa_prices: list[float] = []
+        src_bgs_prices: list[float] = []
+        src_direct_url = ""
 
         for cand in candidates:
             title = str(cand.get("title") or cand.get("Title") or "").strip()
@@ -2314,6 +2487,7 @@ def refresh_single_card_valuation(
                 res_raw = validate_comp_candidate(card_dict, title, {"target_mode": "raw"})
                 if res_raw["is_valid"]:
                     raw_prices.append(price)
+                    src_raw_prices.append(price)
                     matched_bucket = "raw"
                     best_res = res_raw
 
@@ -2325,6 +2499,7 @@ def refresh_single_card_valuation(
                 )
                 if res_psa["is_valid"]:
                     psa_prices.append(price)
+                    src_psa_prices.append(price)
                     if graded and target_grader == "PSA":
                         target_graded_prices.append(price)
                     matched_bucket = f"PSA {psa_target_grade}"
@@ -2338,6 +2513,7 @@ def refresh_single_card_valuation(
                 )
                 if res_bgs["is_valid"]:
                     bgs_prices.append(price)
+                    src_bgs_prices.append(price)
                     if graded and target_grader == "BGS":
                         target_graded_prices.append(price)
                     matched_bucket = f"BGS {bgs_target_grade}"
@@ -2358,12 +2534,15 @@ def refresh_single_card_valuation(
                 src_matched += 1
                 if src_name not in contributing_sources:
                     contributing_sources.append(src_name)
+                cand_url = str(cand.get("url") or "").strip()
+                if not src_direct_url and cand_url:
+                    src_direct_url = cand_url
                 matched_comps.append({
                     "source_id": src_id,
                     "source_name": src_name,
                     "title": title,
                     "price": round(price, 2),
-                    "url": str(cand.get("url") or "").strip(),
+                    "url": cand_url,
                     "date": str(cand.get("date") or "").strip(),
                     "bucket": matched_bucket,
                     "match_score": best_res["match_score"],
@@ -2380,6 +2559,19 @@ def refresh_single_card_valuation(
                     "url": str(cand.get("url") or "").strip(),
                     "rejection_reasons": diag_res["rejection_reasons"] or ["unmatched_comp"],
                 })
+
+        if src_matched > 0:
+            per_source_prices[src_id] = {
+                "source_id": src_id,
+                "source_name": src_name,
+                "raw_value": compute_trimmed_median_comp_price(src_raw_prices)["price"],
+                "psa_value": compute_trimmed_median_comp_price(src_psa_prices)["price"],
+                "bgs_value": compute_trimmed_median_comp_price(src_bgs_prices)["price"],
+                "direct_url": src_direct_url,
+                "fetched_at": ref_iso,
+                "match_kind": "VERIFIED_MEDIAN",
+                "comp_count": src_matched,
+            }
 
         sources_checked.append({
             "id": src_id,
@@ -2407,16 +2599,52 @@ def refresh_single_card_valuation(
     else:
         active_value = raw_value
 
+    comps_used = [
+        {
+            "title": str(m.get("title") or "").strip(),
+            "price": round(_safe_float(m.get("price"), 0.0), 2),
+            "date": str(m.get("date") or "").strip(),
+            "grade_bucket": "Raw" if str(m.get("bucket") or "").lower() == "raw" else str(m.get("bucket") or "Raw"),
+            "url": str(m.get("url") or "").strip(),
+            "source": str(m.get("source_name") or m.get("source_id") or "").strip(),
+        }
+        for m in matched_comps
+    ]
+    direct_url = next((q["direct_url"] for q in per_source_prices.values() if q.get("direct_url")), "")
+    match_kind = "VERIFIED_MEDIAN" if comps_used else ""
+
+    if comps_used or active_value is not None:
+        try:
+            upsert_card_provenance(
+                comp_key,
+                per_source_prices,
+                comps_used,
+                card_key=card_key,
+                matched_title="",
+                direct_url=direct_url,
+                match_kind=match_kind,
+            )
+        except Exception:
+            pass
+
     primary_source = contributing_sources[0] if contributing_sources else "Uncomped"
     return {
         "raw_value": raw_value,
         "psa_value": psa_value,
         "bgs_value": bgs_value,
+        "psa_9_value": psa_value if (graded and target_grader == "PSA" and psa_target_grade == "9") else None,
+        "psa_10_value": psa_value if (not graded or psa_target_grade == "10") else None,
+        "bgs_9_5_value": bgs_value if (not graded or bgs_target_grade == "9.5") else None,
         "active_value": active_value,
         "value_kind": value_kind,
         "source": primary_source,
+        "direct_url": direct_url,
+        "matched_title": "",
+        "match_kind": match_kind,
+        "comps_used": comps_used,
+        "source_quotes": per_source_prices,
         "matched_comps": matched_comps,
         "rejected_comps": rejected_comps,
         "sources_checked": sources_checked,
-        "refreshed_at": ref_now.isoformat(timespec="seconds"),
+        "refreshed_at": ref_iso,
     }
