@@ -6,11 +6,11 @@ from pathlib import Path
 from typing import Any, Optional
 
 CHANGELOG_JSON_PATH = Path(__file__).resolve().parent.parent / "CHANGELOG.json"
-DEFAULT_FALLBACK_VERSION = "0.25.0-beta.10"
+DEFAULT_FALLBACK_VERSION = "0.27.0-beta.1"
 DEFAULT_FALLBACK_DATE = "2026-12-01"
 DEFAULT_FALLBACK_TITLE = (
-    "Mini & Oversized Card Detection, Deep Dive Centering & Revertible Crop Overhaul, "
-    "and Routine Toast Routing"
+    "Graded Cards Architecture, Update Images with Auto Re-Grade, "
+    "PaperStream _F/_B Pairing & Zoomable Orphan Matcher"
 )
 
 _PRE_STAGE_RANKS = {

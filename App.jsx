@@ -1,7 +1,25 @@
 // @ts-nocheck
 import React, { useState, useEffect, useMemo, useRef } from 'react';
 
-const APP_VERSION = '0.25.0-beta.10';
+const APP_VERSION = '0.27.0-beta.1';
+
+function isCardGradedRow(card) {
+  if (!card || typeof card !== 'object') return false;
+  const ig = String(card.Is_Graded || '').trim().toLowerCase();
+  if (ig === 'true' || ig === '1' || ig === 'yes') return true;
+  const co = String(card.Grading_Company || '').trim();
+  const gr = String(card.Graded_Grade || '').trim();
+  return Boolean(co && gr);
+}
+
+function formatGradedBadgeLabel(card) {
+  if (!isCardGradedRow(card)) return '';
+  const co = String(card.Grading_Company || '').trim().toUpperCase();
+  const gr = String(card.Graded_Grade || '').trim();
+  const cert = String(card.Cert_Number || '').trim();
+  const base = [co, gr].filter(Boolean).join(' ') || 'GRADED';
+  return cert ? `${base} • #${cert}` : base;
+}
 const LAST_UPDATED = '2026-12-01 16:30:00';
 const STORAGE_ROOT = 'C:\\Tabulas Card Hub';
 const SET_LIBRARY_ROOT = 'D:\\Tabulas Set Library';
@@ -269,15 +287,6 @@ const NAV_CATEGORIES = [
       { id: 'general_settings', label: 'General Settings', icon: '⚙️' },
       { id: 'about', label: 'Check for Updates', icon: '🔄' },
       { id: 'notification_history', label: 'Notification History', icon: '🔔', hiddenUntilLaunched: true },
-    ],
-  },
-  {
-    id: 'dev_tools_nav',
-    label: 'Dev Tools',
-    icon: '🧪',
-    directPage: 'dev_tools',
-    items: [
-      { id: 'dev_tools', label: 'Dev Tools & Diagnostics', icon: '🧪' },
     ],
   },
 ];
@@ -1045,6 +1054,7 @@ function GuidedReviewCardItem({
   onSaveOne,
   onRotateSide,
   onReplaceImages,
+  onInputGradingInfo,
   onDeleteOne,
   onReprocessOne,
   onOpenDeepDive,
@@ -1154,6 +1164,23 @@ function GuidedReviewCardItem({
           {String(card?.Card_Size || '').toLowerCase() === 'oversized' && (
             <span className="ml-2 px-1.5 py-0.5 rounded bg-indigo-950/90 border border-indigo-500/70 text-indigo-200 text-[10px] font-bold">📐 Oversized</span>
           )}
+          {isCardGradedRow(card) && (
+            card.Cert_Lookup_URL ? (
+              <a
+                href={card.Cert_Lookup_URL}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="ml-2 px-1.5 py-0.5 rounded bg-amber-950/90 border border-amber-500/80 text-amber-200 hover:text-white text-[10px] font-bold font-mono"
+                title="Open cert verification page"
+              >
+                🏆 {formatGradedBadgeLabel(card)}
+              </a>
+            ) : (
+              <span className="ml-2 px-1.5 py-0.5 rounded bg-amber-950/90 border border-amber-500/80 text-amber-200 text-[10px] font-bold font-mono">
+                🏆 {formatGradedBadgeLabel(card)}
+              </span>
+            )
+          )}
           {hasFieldChanges && <span className="ml-2 px-1.5 py-0.5 rounded bg-amber-950 border border-amber-600 text-amber-200 text-[10px]">Unsaved Edit</span>}
           {!hasFieldChanges && isAlreadyConfirmed && <span className="ml-2 px-1.5 py-0.5 rounded bg-emerald-950 border border-emerald-600 text-emerald-300 text-[10px]">✅ Confirmed</span>}
         </div>
@@ -1202,10 +1229,20 @@ function GuidedReviewCardItem({
             <button
               type="button"
               onClick={() => onReplaceImages(card)}
-              title="Replace Front and/or Back scan images from files on your computer (JPG, PNG, or 2-Page PDF)"
+              title="Replace Front and/or Back image(s); automatically refreshes _Raw_Originals and re-runs corner crops & pre-grading for raw cards"
               className="px-2 py-0.5 rounded-lg bg-emerald-950/90 hover:bg-emerald-800 border border-emerald-600/70 text-emerald-200 text-[10.5px] font-bold"
             >
-              🖼️ Replace Scans
+              🖼️ Update Images
+            </button>
+          )}
+          {onInputGradingInfo && (
+            <button
+              type="button"
+              onClick={() => onInputGradingInfo(card)}
+              title="Convert raw card returning from grading into a Graded Slab (company, grade, cert #, Lookup Cert, optional slab images)"
+              className="px-2 py-0.5 rounded-lg bg-amber-950/90 hover:bg-amber-800 border border-amber-500/70 text-amber-200 text-[10.5px] font-bold"
+            >
+              🏆 Input Grading Info
             </button>
           )}
           {onDeleteOne && (
@@ -1247,7 +1284,11 @@ function GuidedReviewCardItem({
           <span className={`px-2 py-0.5 rounded-lg border font-mono font-bold ${tier.visBadgeCls}`} title={card.Top_3_Template_Candidates || 'Visual Match Confidence'}>
             👁️ Vis {tier.visPct !== null ? `${tier.visPct}%` : 'N/A'}
           </span>
-          <span className="font-mono text-slate-400">PSA {card.Est_PSA || '—'} / BGS {card.Est_BGS || '—'}</span>
+          {isCardGradedRow(card) ? (
+            <span className="font-mono text-amber-300 font-bold">🏆 {formatGradedBadgeLabel(card)}</span>
+          ) : (
+            <span className="font-mono text-slate-400">PSA {card.Est_PSA || '—'} / BGS {card.Est_BGS || '—'}</span>
+          )}
         </div>
       </div>
 
@@ -1304,7 +1345,7 @@ function GuidedReviewCardItem({
       <SideBySideCardComparison
         scanFrontUrl={card.Front_File ? `${API_ORIGIN}/static/batches/${bEnc}/${encodeURIComponent(card.Front_File)}${bustQ}` : ''}
         scanBackUrl={card.Back_File ? `${API_ORIGIN}/static/batches/${bEnc}/${encodeURIComponent(card.Back_File)}${bustQ}` : ''}
-        cornersUrl={card.Corners_File ? `${API_ORIGIN}/static/batches/${bEnc}/${encodeURIComponent(card.Corners_File)}${bustQ}` : ''}
+        cornersUrl={!isCardGradedRow(card) && card.Corners_File ? `${API_ORIGIN}/static/batches/${bEnc}/${encodeURIComponent(card.Corners_File)}${bustQ}` : ''}
         setName={curSet}
         subsetName={curSub}
         cardNumber={curCnum}
@@ -1511,6 +1552,7 @@ function InventoryGuidedCardItem({
   onSaveOne,
   onRotateSide,
   onReplaceImages,
+  onInputGradingInfo,
   onReprocessOne,
   onOpenDeepDive,
   onAutoAssignPrice,
@@ -1607,6 +1649,23 @@ function InventoryGuidedCardItem({
         <div className="text-xs font-bold text-white">
           SKU <span className="font-mono text-sky-400">{card.SKU}</span> — {curSet} #{curCnum} {draft.Player} (<span className="text-amber-200">{curSub}</span>)
           {card.Copy_Number && <span className="ml-1.5 font-mono text-[10px] text-slate-400">Copy #{card.Copy_Number}</span>}
+          {isCardGradedRow(card) && (
+            card.Cert_Lookup_URL ? (
+              <a
+                href={card.Cert_Lookup_URL}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="ml-2 px-1.5 py-0.5 rounded bg-amber-950/90 border border-amber-500/80 text-amber-200 hover:text-white text-[10px] font-bold font-mono"
+                title="Verify graded slab cert online"
+              >
+                🏆 {formatGradedBadgeLabel(card)}
+              </a>
+            ) : (
+              <span className="ml-2 px-1.5 py-0.5 rounded bg-amber-950/90 border border-amber-500/80 text-amber-200 text-[10px] font-bold font-mono">
+                🏆 {formatGradedBadgeLabel(card)}
+              </span>
+            )
+          )}
           {hasFieldChanges && <span className="ml-2 px-1.5 py-0.5 rounded bg-amber-950 border border-amber-600 text-amber-200 text-[10px]">Unsaved Edit</span>}
         </div>
         <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
@@ -1653,10 +1712,20 @@ function InventoryGuidedCardItem({
             <button
               type="button"
               onClick={() => onReplaceImages(card)}
-              title="Replace Front and/or Back scan images from files on your computer (JPG, PNG, or 2-Page PDF)"
+              title="Replace Front and/or Back image(s); automatically refreshes _Raw_Originals and re-runs corner crops & pre-grading for raw cards"
               className="px-2 py-0.5 rounded-lg bg-emerald-950/90 hover:bg-emerald-800 border border-emerald-600/70 text-emerald-200 text-[10.5px] font-bold"
             >
-              🖼️ Replace Scans
+              🖼️ Update Images
+            </button>
+          )}
+          {onInputGradingInfo && (
+            <button
+              type="button"
+              onClick={() => onInputGradingInfo(card)}
+              title="Convert raw card returning from grading into a Graded Slab (company, grade, cert #, Lookup Cert, optional slab images)"
+              className="px-2 py-0.5 rounded-lg bg-amber-950/90 hover:bg-amber-800 border border-amber-500/70 text-amber-200 text-[10.5px] font-bold"
+            >
+              🏆 Input Grading Info
             </button>
           )}
           <span className={`px-2 py-0.5 rounded-lg border font-mono font-bold ${tier.badgeCls}`}>
@@ -1665,7 +1734,11 @@ function InventoryGuidedCardItem({
           <span className={`px-2 py-0.5 rounded-lg border font-mono font-bold ${tier.visBadgeCls}`} title={card.Top_3_Template_Candidates || 'Visual Match Confidence'}>
             👁️ Vis {tier.visPct !== null ? `${tier.visPct}%` : 'N/A'}
           </span>
-          <span className="font-mono text-slate-400">PSA {draft.Est_PSA || '—'} / BGS {draft.Est_BGS || '—'}</span>
+          {isCardGradedRow(card) ? (
+            <span className="font-mono text-amber-300 font-bold">🏆 {formatGradedBadgeLabel(card)}</span>
+          ) : (
+            <span className="font-mono text-slate-400">PSA {draft.Est_PSA || '—'} / BGS {draft.Est_BGS || '—'}</span>
+          )}
         </div>
       </div>
 
@@ -1702,7 +1775,7 @@ function InventoryGuidedCardItem({
       <SideBySideCardComparison
         scanFrontUrl={card.Front_File ? `${API_ORIGIN}/static/cards/${sFold}/${encodeURIComponent(card.Front_File)}${bustQ}` : ''}
         scanBackUrl={card.Back_File ? `${API_ORIGIN}/static/cards/${sFold}/${encodeURIComponent(card.Back_File)}${bustQ}` : ''}
-        cornersUrl={card.Corners_File ? `${API_ORIGIN}/static/cards/${sFold}/${encodeURIComponent(card.Corners_File)}${bustQ}` : ''}
+        cornersUrl={!isCardGradedRow(card) && card.Corners_File ? `${API_ORIGIN}/static/cards/${sFold}/${encodeURIComponent(card.Corners_File)}${bustQ}` : ''}
         setName={curSet}
         subsetName={curSub}
         cardNumber={curCnum}
@@ -2094,11 +2167,16 @@ function ReplaceCardImagesModal({ target, skin, onClose, onReplaced }) {
 
   const canSubmit = !submitting && Boolean(pdfFile || frontFile || backFile);
 
+  const isTargetGraded = isCardGradedRow(target);
+
   const handleSubmit = () => {
     if (!canSubmit) return;
     setSubmitting(true);
     setErrMsg('');
-    const endpoint = target.type === 'inventory' ? `${NODE_API_BASE}/inventory/replace-images` : `${NODE_API_BASE}/batches/replace-images`;
+    const useInventoryUpdateApi = target.type === 'inventory' && !pdfFile;
+    const endpoint = useInventoryUpdateApi
+      ? `${NODE_API_BASE}/inventory/update-images`
+      : (target.type === 'inventory' ? `${NODE_API_BASE}/inventory/replace-images` : `${NODE_API_BASE}/batches/replace-images`);
     fetch(endpoint, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -2112,7 +2190,8 @@ function ReplaceCardImagesModal({ target, skin, onClose, onReplaced }) {
         backBase64: backFile?.dataUrl || '',
         backFileName: backFile?.name || '',
         autoOrient,
-        regradeToo,
+        regradeToo: isTargetGraded ? false : regradeToo,
+        rerunGrading: isTargetGraded ? false : regradeToo,
       }),
     })
       .then((r) => r.json())
@@ -2259,7 +2338,228 @@ function ReplaceCardImagesModal({ target, skin, onClose, onReplaced }) {
               onClick={handleSubmit}
               className={`px-4 py-2 rounded-xl font-bold disabled:opacity-40 ${skin.accentBtn}`}
             >
-              {submitting ? '⏳ Replacing & Re-Grading...' : '💾 Replace Images & Update Card'}
+              {submitting
+              ? (isTargetGraded ? '⏳ Updating slab images...' : '⏳ Updating images, re-running corner crops & re-grading...')
+              : (isTargetGraded ? '💾 Update Slab Images' : '💾 Update Images & Re-Grade Card')}
+            </button>
+          </div>
+        </div>
+
+        {errMsg && (
+          <div className="p-2.5 rounded-xl bg-rose-950/80 border border-rose-600/70 text-rose-200 text-[11px] font-semibold">
+            ❌ {errMsg}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function InputGradingInfoModal({ target, skin, onClose, onSaved }) {
+  const [company, setCompany] = useState(() => String(target?.Grading_Company || 'PSA').toUpperCase() || 'PSA');
+  const [grade, setGrade] = useState(() => String(target?.Graded_Grade || ''));
+  const [certNumber, setCertNumber] = useState(() => String(target?.Cert_Number || ''));
+  const [certUrl, setCertUrl] = useState(() => String(target?.Cert_Lookup_URL || ''));
+  const [slabVerified, setSlabVerified] = useState(() => String(target?.Slab_Verified || '').toLowerCase() === 'true');
+  const [subCentering, setSubCentering] = useState('');
+  const [subCorners, setSubCorners] = useState('');
+  const [subEdges, setSubEdges] = useState('');
+  const [subSurface, setSubSurface] = useState('');
+  const [estValue, setEstValue] = useState(() => String(target?.Raw_Price || ''));
+  const [frontFile, setFrontFile] = useState(null);
+  const [backFile, setBackFile] = useState(null);
+  const [lookingUp, setLookingUp] = useState(false);
+  const [lookupMsg, setLookupMsg] = useState('');
+  const [saving, setSaving] = useState(false);
+  const [errMsg, setErrMsg] = useState('');
+
+  useEffect(() => {
+    const rawSubs = String(target?.Graded_Subgrades || '').trim();
+    if (rawSubs.startsWith('{')) {
+      try {
+        const parsed = JSON.parse(rawSubs);
+        if (parsed.centering != null) setSubCentering(String(parsed.centering));
+        if (parsed.corners != null) setSubCorners(String(parsed.corners));
+        if (parsed.edges != null) setSubEdges(String(parsed.edges));
+        if (parsed.surface != null) setSubSurface(String(parsed.surface));
+      } catch (_e) {}
+    }
+  }, [target]);
+
+  const readImgFile = (file, side) => {
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      const info = { name: file.name, dataUrl: String(reader.result || '') };
+      if (side === 'front') setFrontFile(info);
+      else setBackFile(info);
+    };
+    reader.readAsDataURL(file);
+  };
+
+  const handleLookupCert = () => {
+    const cleanCert = String(certNumber || '').trim();
+    if (!cleanCert) {
+      setErrMsg('Enter a Cert Number before clicking Lookup Cert.');
+      return;
+    }
+    setLookingUp(true);
+    setErrMsg('');
+    setLookupMsg('');
+    fetch(`${NODE_API_BASE}/graded/lookup-cert`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ company, certNumber: cleanCert }),
+    })
+      .then((r) => r.json())
+      .then((res) => {
+        if (res?.cert_url) setCertUrl(res.cert_url);
+        if (res?.success) {
+          if (res.grade) setGrade(String(res.grade));
+          if (res.estimated_value) setEstValue(String(res.estimated_value));
+          if (res.subgrades && typeof res.subgrades === 'object') {
+            if (res.subgrades.centering != null) setSubCentering(String(res.subgrades.centering));
+            if (res.subgrades.corners != null) setSubCorners(String(res.subgrades.corners));
+            if (res.subgrades.edges != null) setSubEdges(String(res.subgrades.edges));
+            if (res.subgrades.surface != null) setSubSurface(String(res.subgrades.surface));
+          }
+          setSlabVerified(Boolean(res.verified !== false));
+          setLookupMsg(`✅ Verified ${res.company || company} #${res.cert_number || cleanCert}${res.grade ? ` — Grade ${res.grade}` : ''}${res.player ? ` (${res.player})` : ''}`);
+        } else {
+          setLookupMsg(`⚠️ ${res?.error || 'Online lookup unavailable — you can still enter grade manually.'}`);
+        }
+      })
+      .catch((e) => setLookupMsg(`⚠️ ${e?.message || 'Cert lookup failed (offline fallback).'}`))
+      .finally(() => setLookingUp(false));
+  };
+
+  const handleSave = () => {
+    if (!String(grade || '').trim()) {
+      setErrMsg('Grade is required (e.g. 10, 9.5, 9).');
+      return;
+    }
+    setSaving(true);
+    setErrMsg('');
+    const subgradesObj = {};
+    if (subCentering.trim()) subgradesObj.centering = subCentering.trim();
+    if (subCorners.trim()) subgradesObj.corners = subCorners.trim();
+    if (subEdges.trim()) subgradesObj.edges = subEdges.trim();
+    if (subSurface.trim()) subgradesObj.surface = subSurface.trim();
+
+    fetch(`${NODE_API_BASE}/inventory/grading-info`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        sku: target.SKU || target.sku,
+        company,
+        grade: grade.trim(),
+        certNumber: certNumber.trim(),
+        certUrl: certUrl.trim(),
+        slabVerified,
+        subgrades: Object.keys(subgradesObj).length > 0 ? subgradesObj : '',
+        estimatedValue: estValue.trim(),
+        frontBase64: frontFile?.dataUrl || '',
+        frontFileName: frontFile?.name || '',
+        backBase64: backFile?.dataUrl || '',
+        backFileName: backFile?.name || '',
+      }),
+    })
+      .then((r) => r.json())
+      .then((res) => {
+        if (res?.success) {
+          onSaved(res);
+          onClose();
+        } else {
+          setErrMsg(res?.error || 'Failed to save grading information.');
+        }
+      })
+      .catch((e) => setErrMsg(e?.message || 'Network error saving grading info.'))
+      .finally(() => setSaving(false));
+  };
+
+  return (
+    <div onClick={() => { if (!saving) onClose(); }} className="fixed inset-0 z-50 bg-slate-950/85 backdrop-blur-sm flex items-center justify-center p-4">
+      <div onClick={(e) => e.stopPropagation()} className={`w-full max-w-2xl ${skin.cardBg} border border-amber-500/60 rounded-2xl shadow-2xl p-5 space-y-4 text-xs`}>
+        <div className="flex items-center justify-between gap-2 border-b border-slate-800 pb-3">
+          <div>
+            <h3 className="text-sm font-bold text-amber-300">🏆 Input Grading Information — SKU {target.SKU || target.sku}</h3>
+            <p className="text-[11px] text-slate-400">
+              {target.Set || ''} #{String(target['Card Number'] || target.cardNumber || '').replace(/^#/, '')} {target.Player || ''} — Converts card to a Graded Slab (skips corner imaging, raw grade estimation, and SKU label printing).
+            </p>
+          </div>
+          <button type="button" disabled={saving} onClick={onClose} className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 font-semibold">✖</button>
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+          <div>
+            <label className="block text-[11px] text-slate-400 mb-1">Grading Company</label>
+            <select value={company} onChange={(e) => setCompany(e.target.value)} className="w-full bg-slate-950 border border-slate-700 rounded-xl px-2.5 py-1.5 text-xs font-bold">
+              <option value="PSA">PSA</option>
+              <option value="BGS">BGS (Beckett)</option>
+              <option value="CGC">CGC</option>
+              <option value="SGC">SGC</option>
+              <option value="Other">Other</option>
+            </select>
+          </div>
+          <div>
+            <label className="block text-[11px] text-slate-400 mb-1">Grade</label>
+            <input value={grade} onChange={(e) => setGrade(e.target.value)} placeholder="e.g. 10, 9.5, 9" className="w-full bg-slate-950 border border-slate-700 rounded-xl px-2.5 py-1.5 text-xs font-mono font-bold text-amber-200" />
+          </div>
+          <div>
+            <label className="block text-[11px] text-slate-400 mb-1">Estimated Value ($ optional)</label>
+            <input value={estValue} onChange={(e) => setEstValue(e.target.value)} placeholder="e.g. 125.00" className="w-full bg-slate-950 border border-slate-700 rounded-xl px-2.5 py-1.5 text-xs font-mono" />
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-12 gap-2 items-end">
+          <div className="sm:col-span-8">
+            <label className="block text-[11px] text-slate-400 mb-1">Cert Number</label>
+            <input value={certNumber} onChange={(e) => setCertNumber(e.target.value)} placeholder="e.g. 84729103" className="w-full bg-slate-950 border border-slate-700 rounded-xl px-2.5 py-1.5 text-xs font-mono" />
+          </div>
+          <div className="sm:col-span-4">
+            <button type="button" disabled={lookingUp || saving} onClick={handleLookupCert} className="w-full py-1.5 px-3 rounded-xl bg-sky-900 hover:bg-sky-800 border border-sky-500/70 text-sky-100 font-bold text-xs disabled:opacity-50">
+              {lookingUp ? '⏳ Looking up...' : '🔍 Lookup Cert'}
+            </button>
+          </div>
+        </div>
+
+        {lookupMsg && (
+          <div className="px-3 py-2 rounded-xl bg-slate-950/90 border border-sky-700/50 text-[11px] text-sky-200">
+            {lookupMsg}
+          </div>
+        )}
+
+        {/* Optional BGS Subgrades */}
+        <div className="p-3 rounded-xl bg-slate-950/70 border border-slate-800 space-y-2">
+          <div className="text-[11px] font-bold text-slate-300">Optional Subgrades (BGS / Beckett)</div>
+          <div className="grid grid-cols-4 gap-2">
+            <input value={subCentering} onChange={(e) => setSubCentering(e.target.value)} placeholder="Centering" className="bg-slate-900 border border-slate-700 rounded-lg px-2 py-1 text-xs font-mono" />
+            <input value={subCorners} onChange={(e) => setSubCorners(e.target.value)} placeholder="Corners" className="bg-slate-900 border border-slate-700 rounded-lg px-2 py-1 text-xs font-mono" />
+            <input value={subEdges} onChange={(e) => setSubEdges(e.target.value)} placeholder="Edges" className="bg-slate-900 border border-slate-700 rounded-lg px-2 py-1 text-xs font-mono" />
+            <input value={subSurface} onChange={(e) => setSubSurface(e.target.value)} placeholder="Surface" className="bg-slate-900 border border-slate-700 rounded-lg px-2 py-1 text-xs font-mono" />
+          </div>
+        </div>
+
+        {/* Optional Slab Image Uploads */}
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          <label className="p-3 rounded-xl bg-slate-950/70 border border-dashed border-slate-700 hover:border-amber-500/70 cursor-pointer flex flex-col gap-1">
+            <span className="font-bold text-emerald-300">📷 Optional Slab Front Image</span>
+            <span className="text-[10.5px] text-slate-400 truncate">{frontFile ? `Selected: ${frontFile.name}` : 'Click to choose PNG / JPG'}</span>
+            <input type="file" accept=".png,.jpg,.jpeg,.webp" className="hidden" onChange={(e) => { if (e.target.files?.[0]) readImgFile(e.target.files[0], 'front'); e.target.value = ''; }} />
+          </label>
+          <label className="p-3 rounded-xl bg-slate-950/70 border border-dashed border-slate-700 hover:border-amber-500/70 cursor-pointer flex flex-col gap-1">
+            <span className="font-bold text-sky-300">📷 Optional Slab Back Image</span>
+            <span className="text-[10.5px] text-slate-400 truncate">{backFile ? `Selected: ${backFile.name}` : 'Click to choose PNG / JPG'}</span>
+            <input type="file" accept=".png,.jpg,.jpeg,.webp" className="hidden" onChange={(e) => { if (e.target.files?.[0]) readImgFile(e.target.files[0], 'back'); e.target.value = ''; }} />
+          </label>
+        </div>
+
+        <div className="flex items-center justify-between pt-2 border-t border-slate-800">
+          <span className="text-[10.5px] text-slate-400">Graded slabs automatically skip corner imaging, raw grade estimation &amp; SKU labels.</span>
+          <div className="flex items-center gap-2">
+            <button type="button" disabled={saving} onClick={onClose} className="px-3.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 font-semibold">Cancel</button>
+            <button type="button" disabled={saving} onClick={handleSave} className="px-4 py-2 rounded-xl bg-amber-600 hover:bg-amber-500 text-slate-950 font-extrabold disabled:opacity-45">
+              {saving ? '⏳ Saving Slab Info...' : '🏆 Save Graded Slab'}
             </button>
           </div>
         </div>
@@ -2523,6 +2823,8 @@ function GradingDeepDiveStudio({
   onCardUpdated,
   onRotateSide,
   onReprocess,
+  onReplaceImages,
+  onInputGradingInfo,
   skin,
   pushNotification,
 }) {
@@ -3653,26 +3955,67 @@ function GradingDeepDiveStudio({
             <span className="text-xs font-extrabold text-white truncate">
               {card?.Set} #{cnumDisp} {card?.Player} <span className="text-slate-400 font-normal">({subDisp})</span>
             </span>
+            {isCardGradedRow(card) && (
+              card?.Cert_Lookup_URL ? (
+                <a
+                  href={card.Cert_Lookup_URL}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="px-2 py-0.5 rounded bg-amber-950/90 border border-amber-500/80 text-amber-200 hover:text-white text-[10.5px] font-bold font-mono shrink-0"
+                  title="Verify graded slab cert online"
+                >
+                  🏆 {formatGradedBadgeLabel(card)}
+                </a>
+              ) : (
+                <span className="px-2 py-0.5 rounded bg-amber-950/90 border border-amber-500/80 text-amber-200 text-[10.5px] font-bold font-mono shrink-0">
+                  🏆 {formatGradedBadgeLabel(card)}
+                </span>
+              )
+            )}
           </div>
         </div>
 
         <div className="flex flex-wrap items-center gap-1.5 shrink-0">
-          <button
-            type="button"
-            onClick={() => { setFlagPresetId(isolatedDefectId || ''); setShowFlagModal(true); }}
-            className="px-2.5 py-1 rounded-lg bg-rose-600 hover:bg-rose-500 text-white font-bold text-xs shadow"
-          >
-            🚩 Flag Error
-          </button>
-          <button
-            type="button"
-            disabled={loadingDiag}
-            onClick={handleReprocessCard}
-            title="Re-run full OCR, visual confirmation & pre-grading (explicitly requested)"
-            className="px-2.5 py-1 rounded-lg bg-emerald-950/90 hover:bg-emerald-800 border border-emerald-600/70 text-emerald-200 font-bold text-xs disabled:opacity-45"
-          >
-            {loadingDiag ? '⏳ Re-Evaluating...' : '🔄 Reprocess / Re-Evaluate Card'}
-          </button>
+          {onReplaceImages && (
+            <button
+              type="button"
+              onClick={() => onReplaceImages(card)}
+              title="Replace Front and/or Back image(s) and automatically re-run corner crops & re-grade for raw cards"
+              className="px-2.5 py-1 rounded-lg bg-emerald-950/90 hover:bg-emerald-800 border border-emerald-600/70 text-emerald-200 font-bold text-xs"
+            >
+              🖼️ Update Images
+            </button>
+          )}
+          {onInputGradingInfo && targetType === 'inventory' && (
+            <button
+              type="button"
+              onClick={() => onInputGradingInfo(card)}
+              title="Input PSA/BGS/CGC/SGC grading info, lookup cert, and convert card into a Graded Slab"
+              className="px-2.5 py-1 rounded-lg bg-amber-950/90 hover:bg-amber-800 border border-amber-500/70 text-amber-200 font-bold text-xs"
+            >
+              🏆 Input Grading Info
+            </button>
+          )}
+          {!isCardGradedRow(card) && (
+            <button
+              type="button"
+              onClick={() => { setFlagPresetId(isolatedDefectId || ''); setShowFlagModal(true); }}
+              className="px-2.5 py-1 rounded-lg bg-rose-600 hover:bg-rose-500 text-white font-bold text-xs shadow"
+            >
+              🚩 Flag Error
+            </button>
+          )}
+          {!isCardGradedRow(card) && (
+            <button
+              type="button"
+              disabled={loadingDiag}
+              onClick={handleReprocessCard}
+              title="Re-run full OCR, visual confirmation & pre-grading (explicitly requested)"
+              className="px-2.5 py-1 rounded-lg bg-emerald-950/90 hover:bg-emerald-800 border border-emerald-600/70 text-emerald-200 font-bold text-xs disabled:opacity-45"
+            >
+              {loadingDiag ? '⏳ Re-Evaluating...' : '🔄 Reprocess / Re-Evaluate Card'}
+            </button>
+          )}
           <div className="flex items-center gap-1 text-xs">
             <button type="button" onClick={onPrev} disabled={cardIndex <= 0} className="px-2 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 disabled:opacity-35 font-bold">◀ Prev</button>
             {Array.isArray(cardOptions) && cardOptions.length > 1 && onSelectCardIndex ? (
@@ -7233,7 +7576,7 @@ export default function App() {
   };
 
   useEffect(() => {
-    const relevantPage = activePage === 'set_scraper' || activePage === 'set_browser' || activePage === 'dev_tools';
+    const relevantPage = activePage === 'set_scraper' || activePage === 'set_browser' || (activePage === 'general_settings' && devMode);
     if (!relevantPage && !showReleaseDateSyncPanel && !showVintageEraPanel && !releaseDateSyncStatus.running) return undefined;
     fetchReleaseDateSyncStatus();
     if (showReleaseDateSyncPanel || showVintageEraPanel) {
@@ -7926,6 +8269,17 @@ export default function App() {
   const [rotFixScope, setRotFixScope] = useState('all');
   const [rotFixSet, setRotFixSet] = useState('All Sets');
   const [replaceImgTarget, setReplaceImgTarget] = useState(null);
+  const [gradingInfoTarget, setGradingInfoTarget] = useState(null);
+  const [includeGradedLabels, setIncludeGradedLabels] = useState(false);
+  const [gradedSettings, setGradedSettings] = useState({ has_psa_api_token: false, psa_api_token_masked: '' });
+  const [psaApiTokenInput, setPsaApiTokenInput] = useState('');
+  const [savingGradedSettings, setSavingGradedSettings] = useState(false);
+  // Full-Screen Zoomable Orphan Matcher state
+  const [orphanInspectorFile, setOrphanInspectorFile] = useState('');
+  const [orphanZoom, setOrphanZoom] = useState(1.0);
+  const [orphanPan, setOrphanPan] = useState({ x: 0, y: 0 });
+  const [orphanDragging, setOrphanDragging] = useState(false);
+  const orphanDragStartRef = useRef({ x: 0, y: 0, panX: 0, panY: 0 });
   const [rateLearnerStats, setRateLearnerStats] = useState({ endpoints: [], totalSaved404Probes: 0, stateFile: '' });
   const [settingsLayout, setSettingsLayout] = useState({
     skins: { collapsed: false, wide: false },
@@ -8578,8 +8932,14 @@ export default function App() {
   useEffect(() => { setBatchPage(1); }, [activeBatchName, batchReviewFilter, batchConfFilter, batchSubsetFilter, batchSearchQ]);
 
   useEffect(() => {
-    if (activePage === 'dev_tools' || (activePage === 'general_settings' && devMode)) {
-      fetch(`${NODE_API_BASE}/rate-learner`).then((r) => r.json()).then((rl) => rl && setRateLearnerStats(rl)).catch(() => {});
+    if (activePage === 'general_settings') {
+      fetch(`${NODE_API_BASE}/graded/settings`)
+        .then((r) => r.json())
+        .then((d) => { if (d?.settings) setGradedSettings(d.settings); })
+        .catch(() => {});
+      if (devMode) {
+        fetch(`${NODE_API_BASE}/rate-learner`).then((r) => r.json()).then((rl) => rl && setRateLearnerStats(rl)).catch(() => {});
+      }
     }
   }, [activePage, devMode]);
 
@@ -10677,11 +11037,20 @@ export default function App() {
             skin={skin}
             onClose={() => setReplaceImgTarget(null)}
             onReplaced={(res) => {
-              const sidesTxt = (res.replacedSides || []).join(' & ') || 'Image';
-              const gradeTxt = res.newPSA ? ` | Grade: PSA ${res.oldPSA || '?'}→${res.newPSA} / BGS ${res.oldBGS || '?'}→${res.newBGS}` : '';
+              const sidesTxt = (res.replacedSides || res.replaced_sides || []).join(' & ') || 'Image';
+              const gSum = res.grading_summary || {};
+              const newPsa = res.newPSA || gSum.Est_PSA || '';
+              const newBgs = res.newBGS || gSum.Est_BGS || '';
+              const gradeTxt = res.skipped_grading
+                ? ' | Graded Slab (corner imaging & raw grade skipped)'
+                : (newPsa ? ` | Grade: PSA ${newPsa}${newBgs ? ` / BGS ${newBgs}` : ''}` : '');
               if (replaceImgTarget.type === 'inventory') {
-                if (Array.isArray(res.rows)) setInventory(res.rows);
-                setInvEditorImgBust((v) => v + 1);
+                if (Array.isArray(res.rows)) {
+                  setInventory(res.rows);
+                } else if (res.card && res.card.SKU) {
+                  setInventory((prev) => prev.map((row) => (String(row.SKU) === String(res.card.SKU) ? { ...row, ...res.card } : row)));
+                }
+                setInvEditorImgBust(res.imageCacheBust || Date.now());
                 setInvEditorDrafts((prev) => {
                   const cp = { ...prev };
                   delete cp[replaceImgTarget.sku];
@@ -10706,10 +11075,35 @@ export default function App() {
                 loadBatchesFromDisk(replaceImgTarget.batchName);
               }
               pushNotification(
-                `🖼️ Replaced ${sidesTxt} (SKU ${replaceImgTarget.sku})`,
-                `Saved clean scan(s), rebuilt 8-Corner Sheet${gradeTxt}.`,
+                `🖼️ Updated ${sidesTxt} (SKU ${replaceImgTarget.sku})`,
+                res.skipped_grading
+                  ? `Saved slab image(s) and refreshed _Raw_Originals${gradeTxt}.`
+                  : `Saved scan(s), refreshed _Raw_Originals, rebuilt corner sheet${gradeTxt}.`,
                 replaceImgTarget.type === 'inventory' ? 'Inventory' : 'Batch',
-                'success'
+                'success',
+                { toastOnly: true }
+              );
+            }}
+          />
+        )}
+
+        {gradingInfoTarget && (
+          <InputGradingInfoModal
+            target={gradingInfoTarget}
+            skin={skin}
+            onClose={() => setGradingInfoTarget(null)}
+            onSaved={(res) => {
+              if (res?.card && res.card.SKU) {
+                setInventory((prev) => prev.map((row) => (String(row.SKU) === String(res.card.SKU) ? { ...row, ...res.card } : row)));
+              }
+              setInvEditorImgBust(res?.imageCacheBust || Date.now());
+              const badgeTxt = formatGradedBadgeLabel(res?.card || gradingInfoTarget);
+              pushNotification(
+                `🏆 Saved Graded Slab (SKU ${gradingInfoTarget.SKU || gradingInfoTarget.sku})`,
+                `${badgeTxt || 'Graded Card'} saved — corner imaging, raw grade estimation, and SKU label printing skipped.`,
+                'Inventory',
+                'success',
+                { toastOnly: true }
               );
             }}
           />
@@ -11917,6 +12311,7 @@ export default function App() {
                           <option value="standard">🃏 Standard (2.5&quot;×3.5&quot;)</option>
                           <option value="mini">📏 Mini (1.5&quot;×2.625&quot;)</option>
                           <option value="oversized">📐 Oversized (5&quot;×7&quot;)</option>
+                          <option value="graded">🏆 Graded Slab (Auto Cert/QR)</option>
                         </select>
                       </div>
                       <div>
@@ -12482,7 +12877,13 @@ export default function App() {
                                     <td className="p-1.5"><input value={c.Player || ''} onChange={(e) => updateBatchRowInline(c.SKU, 'Player', e.target.value)} className="w-36 bg-transparent hover:bg-slate-950 border border-transparent focus:border-slate-700 rounded px-1 py-0.5 font-bold text-white" /></td>
                                     <td className="p-1.5"><input value={c.Team || ''} onChange={(e) => updateBatchRowInline(c.SKU, 'Team', e.target.value)} className="w-28 bg-transparent hover:bg-slate-950 border border-transparent focus:border-slate-700 rounded px-1 py-0.5 text-slate-300" /></td>
                                     <td className="p-1.5"><input value={c.Print_Run || ''} onChange={(e) => updateBatchRowInline(c.SKU, 'Print_Run', e.target.value)} className="w-14 bg-transparent hover:bg-slate-950 border border-transparent focus:border-slate-700 rounded px-1 py-0.5 font-mono text-amber-300" /></td>
-                                    <td className="p-1.5 font-mono text-slate-200">PSA {c.Est_PSA || '—'} / BGS {c.Est_BGS || '—'}</td>
+                                    <td className="p-1.5 font-mono text-slate-200">
+                          {isCardGradedRow(c) ? (
+                            <span className="px-1.5 py-0.5 rounded bg-amber-950/90 border border-amber-500/70 text-amber-200 text-[10.5px] font-bold">🏆 {formatGradedBadgeLabel(c)}</span>
+                          ) : (
+                            `PSA ${c.Est_PSA || '—'} / BGS ${c.Est_BGS || '—'}`
+                          )}
+                        </td>
                                     <td className="p-1.5 text-[11px] text-slate-400 max-w-[240px] truncate" title={c.Grading_Notes || ''}>{c.Grading_Notes || '—'}</td>
                                     <td className="p-1.5 text-right">
                                       {confirmDeleteRowSku === c.SKU ? (
@@ -13185,7 +13586,13 @@ export default function App() {
                             <td className="p-1.5"><AttributeBadges attributesStr={card.Attributes} glossary={chkData.glossary} /></td>
                             <td className="p-1.5 font-mono text-slate-400">#{card.Copy_Number || '1'}</td>
                             <td className="p-1.5 font-mono text-[11px] text-slate-400">{card.Centering_LR || '—'}</td>
-                            <td className="p-1.5 font-mono text-slate-200">{card.Est_PSA || '—'} / {card.Est_BGS || '—'}</td>
+                            <td className="p-1.5 font-mono text-slate-200">
+                              {isCardGradedRow(card) ? (
+                                <span className="px-1.5 py-0.5 rounded bg-amber-950/90 border border-amber-500/70 text-amber-200 text-[10.5px] font-bold">🏆 {formatGradedBadgeLabel(card)}</span>
+                              ) : (
+                                `${card.Est_PSA || '—'} / ${card.Est_BGS || '—'}`
+                              )}
+                            </td>
                             <td className="p-1.5"><input type="number" step="0.25" value={card.Raw_Price || ''} onChange={(e) => updateInventoryRowInline(card.SKU, 'Raw_Price', e.target.value)} className="w-16 bg-slate-950 border border-slate-800 rounded px-1 py-0.5 font-mono" /></td>
                             <td className="p-1.5 font-mono text-slate-400">{fmtCurrency(card.Min_Sale_Price)}</td>
                             <td className="p-1.5">
@@ -13386,7 +13793,11 @@ export default function App() {
                             subset: cObj.Subset,
                             cardNumber: cObj['Card Number'],
                             player: cObj.Player,
+                            Is_Graded: cObj.Is_Graded,
+                            Grading_Company: cObj.Grading_Company,
+                            Graded_Grade: cObj.Graded_Grade,
                           })}
+                          onInputGradingInfo={(cObj) => setGradingInfoTarget(cObj)}
                           onAutoAssignPrice={(rowObj) => computeRecommendedPriceForRow(rowObj)}
                           onOpenDeepDive={(skuVal) => {
                             const idxHit = searchedEdCards.findIndex((x) => x.SKU === skuVal);
@@ -13437,6 +13848,18 @@ export default function App() {
                         }))}
                         onSelectCardIndex={(idx) => setInvEditorIdx(idx)}
                         onRotateSide={(fileName, deg) => rotateInventoryCardImage(ddEdCard.Set, fileName, deg)}
+                        onReplaceImages={(cObj) => setReplaceImgTarget({
+                          type: 'inventory',
+                          sku: cObj.SKU,
+                          set: cObj.Set,
+                          subset: cObj.Subset,
+                          cardNumber: cObj['Card Number'],
+                          player: cObj.Player,
+                          Is_Graded: cObj.Is_Graded,
+                          Grading_Company: cObj.Grading_Company,
+                          Graded_Grade: cObj.Graded_Grade,
+                        })}
+                        onInputGradingInfo={(cObj) => setGradingInfoTarget(cObj)}
                         onCardUpdated={(res) => {
                           if (Array.isArray(res?.rows)) {
                             setInventory(res.rows);
@@ -13732,9 +14155,16 @@ export default function App() {
                 return diffUnp !== 0 ? diffUnp : b.localeCompare(a);
               });
 
-              const scopedInventory = labelIntakeBatch === 'All Intake Batches'
+              const isExcludedGradedLabelCard = (c) => (
+                isCardGradedRow(c) || String(c?.Skip_Label || '').trim().toLowerCase() === 'true'
+              );
+              const scopedInventoryAll = labelIntakeBatch === 'All Intake Batches'
                 ? inventory
                 : inventory.filter((c) => (String(c.Source_Batch || 'Unspecified Batch').trim() || 'Unspecified Batch') === labelIntakeBatch);
+              const skippedGradedPoolCount = scopedInventoryAll.filter((c) => isExcludedGradedLabelCard(c)).length;
+              const scopedInventory = includeGradedLabels
+                ? scopedInventoryAll
+                : scopedInventoryAll.filter((c) => !isExcludedGradedLabelCard(c));
               const unprintedPool = scopedInventory.filter((c) => String(c.Label_Printed).toLowerCase() !== 'true');
               const stagedSet = new Set(stagedReprintSkus);
 
@@ -13743,10 +14173,15 @@ export default function App() {
               if (reprintMode === 'intake_batch_all') {
                 queuedCards = scopedInventory;
               } else if (reprintMode === 'reprint_only') {
-                queuedCards = stagedReprintSkus.map((s) => invBySku.get(s)).filter(Boolean);
+                queuedCards = stagedReprintSkus
+                  .map((s) => invBySku.get(s))
+                  .filter((c) => Boolean(c) && (includeGradedLabels || !isExcludedGradedLabelCard(c)));
               } else if (reprintMode === 'append_reprints') {
                 const seenQ = new Set(unprintedPool.map((c) => String(c.SKU).trim()));
-                const extras = stagedReprintSkus.filter((s) => !seenQ.has(s)).map((s) => invBySku.get(s)).filter(Boolean);
+                const extras = stagedReprintSkus
+                  .filter((s) => !seenQ.has(s))
+                  .map((s) => invBySku.get(s))
+                  .filter((c) => Boolean(c) && (includeGradedLabels || !isExcludedGradedLabelCard(c)));
                 queuedCards = [...unprintedPool, ...extras];
               }
 
@@ -13968,6 +14403,20 @@ export default function App() {
                         </div>
                       </div>
 
+                      <div className="flex flex-wrap items-center justify-between gap-2 pt-1 text-[11px]">
+                        <span className={`px-2 py-0.5 rounded-lg border font-semibold ${skippedGradedPoolCount > 0 ? 'bg-amber-950/70 border-amber-500/60 text-amber-200' : 'bg-slate-900 border-slate-800 text-slate-400'}`}>
+                          🏆 {includeGradedLabels ? `Including ${skippedGradedPoolCount} graded card(s)` : `${skippedGradedPoolCount} graded card${skippedGradedPoolCount === 1 ? '' : 's'} auto-skipped (cert-numbered)`}
+                        </span>
+                        <label className="flex items-center gap-1.5 text-slate-300 cursor-pointer select-none">
+                          <input
+                            type="checkbox"
+                            checked={includeGradedLabels}
+                            onChange={(e) => { setIncludeGradedLabels(e.target.checked); setLabelPreviewPage(1); }}
+                          />
+                          <span>Include Graded Cards</span>
+                        </label>
+                      </div>
+
                       {(reprintMode === 'append_reprints' || reprintMode === 'reprint_only') && (
                         <div className="space-y-1.5 pt-1">
                           <div className="flex items-center gap-1.5">
@@ -14125,6 +14574,7 @@ export default function App() {
                                   reprintMode,
                                   reprintSkus: stagedReprintSkus,
                                   exactSkus: queuedSkuList,
+                                  includeGraded: includeGradedLabels,
                                 }),
                               }).then((r) => r.json()).then((res) => {
                                 if (res.success) {
@@ -17613,33 +18063,60 @@ export default function App() {
                       })()}
                     </div>
 
-                    {/* DEVELOPER & DIAGNOSTICS QUICK LINK (MOVED TO STANDALONE DEV TOOLS PAGE) */}
-                    <div className={`lg:col-span-12 ${skin.cardBg} border border-fuchsia-500/35 rounded-2xl p-4 flex flex-wrap items-center justify-between gap-3`}>
-                      <div className="min-w-0">
-                        <div className="text-sm font-bold text-fuchsia-300 flex items-center gap-2">
-                          <span>🧪</span>
-                          <span>Dev Tools &amp; System Diagnostics</span>
+                    {/* OPTIONAL PSA PUBLIC API TOKEN FOR GRADED CERT LOOKUPS */}
+                    <div className={`lg:col-span-12 ${skin.cardBg} border border-amber-500/35 rounded-2xl p-4 space-y-2.5`}>
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div>
+                          <div className="text-sm font-bold text-amber-300 flex items-center gap-2">
+                            <span>🏆</span>
+                            <span>Graded Card Cert Lookup — Optional PSA Public API Key</span>
+                          </div>
+                          <p className="text-xs text-slate-400 mt-0.5">
+                            Stored locally for fast official PSA cert verification during Batch Processing and Input Grading Information. Leave blank to use standard cert page lookup / offline manual entry.
+                          </p>
                         </div>
-                        <p className="text-xs text-slate-400 mt-0.5">
-                          Library &amp; checklist maintenance, two-way download reconciliation, player &amp; set-name audits, neural index controls, card rotation fixer, log browser, and adaptive rate telemetry now live on their own dedicated page.
-                        </p>
+                        <span className={`font-mono text-[11px] px-2.5 py-0.5 rounded-full border ${gradedSettings?.has_psa_api_token ? 'bg-emerald-950 border-emerald-600/70 text-emerald-200' : 'bg-slate-900 border-slate-700 text-slate-400'}`}>
+                          {gradedSettings?.has_psa_api_token ? `Configured (${gradedSettings.psa_api_token_masked || '••••'})` : 'Not configured'}
+                        </span>
                       </div>
-                      <button
-                        type="button"
-                        onClick={() => setActivePage('dev_tools')}
-                        className="px-4 py-2 rounded-xl bg-fuchsia-950/90 hover:bg-fuchsia-900 border border-fuchsia-500/70 text-fuchsia-100 font-bold text-xs shadow shrink-0 transition"
-                      >
-                        🧪 Open Dev Tools Page →
-                      </button>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <input
+                          type="password"
+                          value={psaApiTokenInput}
+                          onChange={(e) => setPsaApiTokenInput(e.target.value)}
+                          placeholder={gradedSettings?.has_psa_api_token ? 'Enter new PSA API token to replace existing...' : 'Paste optional PSA Public API bearer token...'}
+                          className="flex-1 min-w-[240px] bg-slate-950 border border-slate-700 rounded-xl px-3 py-1.5 text-xs font-mono"
+                        />
+                        <button
+                          type="button"
+                          disabled={savingGradedSettings}
+                          onClick={() => {
+                            setSavingGradedSettings(true);
+                            fetch(`${NODE_API_BASE}/graded/settings`, {
+                              method: 'POST',
+                              headers: { 'Content-Type': 'application/json' },
+                              body: JSON.stringify({ psa_api_token: psaApiTokenInput.trim() }),
+                            })
+                              .then((r) => r.json())
+                              .then((res) => {
+                                if (res?.success && res.settings) {
+                                  setGradedSettings(res.settings);
+                                  setPsaApiTokenInput('');
+                                  pushNotification('PSA API Key Saved', res.settings.has_psa_api_token ? 'Saved PSA Public API token locally.' : 'Cleared saved PSA API token.', 'Settings', 'success', { toastOnly: true });
+                                }
+                              })
+                              .finally(() => setSavingGradedSettings(false));
+                          }}
+                          className={`px-3.5 py-1.5 rounded-xl font-bold text-xs ${skin.accentBtn} disabled:opacity-50`}
+                        >
+                          {savingGradedSettings ? '⏳ Saving...' : '💾 Save PSA Key'}
+                        </button>
+                      </div>
                     </div>
-                  </div>
-                </div>
-              );
-            })()}
 
-            {/* 22B. STANDALONE DEV TOOLS PAGE */}
-            {activePage === 'dev_tools' && (() => {
-              const runDevAction = (action, title) => fetch(`${NODE_API_BASE}/devtools/action`, {
+                    {/* DEV TOOLS & SYSTEM DIAGNOSTICS (NESTED UNDER SETTINGS, GATED BY DEVELOPER MODE) */}
+                    {devMode && (() => {
+                      const runDevAction = (action, title) => fetch(`${NODE_API_BASE}/devtools/action`, {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ action }),
@@ -17953,7 +18430,7 @@ export default function App() {
               ];
 
               return (
-                <div className="flex-1 flex flex-col gap-3 min-h-0 overflow-y-auto pr-1">
+                <div className="lg:col-span-12 flex flex-col gap-3 min-h-0">
                   {/* TOP HEADER BAR (MATCHES SETTINGS PAGE STYLE) */}
                   <div title="Developer & Debugging Tools" className={`${skin.cardBg} border ${skin.border} rounded-2xl px-4 py-3 flex flex-wrap items-center justify-between gap-2 shrink-0`}>
                     <div>
@@ -17975,13 +18452,6 @@ export default function App() {
                         className={`px-2.5 py-1 rounded-lg border font-semibold transition ${showMaintenanceWidget ? skin.accentActive : 'bg-slate-800 hover:bg-slate-700 border-slate-700 text-amber-200'}`}
                       >
                         🔧 {showMaintenanceWidget ? 'Show All Sections' : 'Maintenance Only'}
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setActivePage('general_settings')}
-                        className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 font-semibold"
-                      >
-                        ⚙️ General Settings
                       </button>
                     </div>
                   </div>
@@ -18482,6 +18952,10 @@ export default function App() {
                   </div>
                     </>
                   )}
+                    </div>
+                      );
+                    })()}
+                  </div>
                 </div>
               );
             })()}
@@ -19239,13 +19713,47 @@ export default function App() {
           if (orphanSelectedFront === fname) setOrphanSelectedFront('');
           setOrphanStagedFrontOnly((prev) => (prev.includes(fname) ? prev : [...prev, fname]));
         };
+        const handleFlipOrphanSide = (fname, currentSide) => {
+          const nextSide = currentSide === 'front' ? 'back' : 'front';
+          // Optimistically flip immediately, then persist via backend API
+          setOrphanModalData((prev) => {
+            if (!prev || !Array.isArray(prev.orphans)) return prev;
+            return {
+              ...prev,
+              orphans: prev.orphans.map((o) =>
+                o.filename === fname ? { ...o, side_hint: nextSide, side_flipped: !o.side_flipped } : o
+              ),
+            };
+          });
+          if (orphanSelectedFront === fname && nextSide === 'back') setOrphanSelectedFront('');
+          fetch(`${NODE_API_BASE}/batches/flip-orphan-side`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ batchName: orphanModalBatch, filename: fname, targetSide: nextSide }),
+          })
+            .then((r) => r.json())
+            .then((res) => {
+              if (res?.success && Array.isArray(res.orphans)) {
+                setOrphanModalData((prev) => ({ ...(prev || {}), orphans: res.orphans }));
+              }
+            })
+            .catch(() => {});
+        };
+
+        const activeInspectItem = allOrphans.find((o) => o.filename === orphanInspectorFile)
+          || allOrphans.find((o) => o.filename === orphanSelectedFront)
+          || availableOrphans[0]
+          || null;
+        const activeInspectSrc = activeInspectItem
+          ? `${API_ORIGIN}${activeInspectItem.preview_url || `/api/batches/orphan-image?batch=${encodeURIComponent(orphanModalBatch)}&file=${encodeURIComponent(activeInspectItem.filename)}`}`
+          : '';
 
         return (
-          <div className="fixed inset-0 z-50 bg-slate-950/85 backdrop-blur-sm flex items-center justify-center p-4">
-            <div className="w-full max-w-6xl max-h-[90vh] flex flex-col bg-slate-900 border border-amber-500/50 rounded-2xl shadow-2xl overflow-hidden">
-              <div className="px-4 py-3 border-b border-slate-800 flex flex-wrap items-center justify-between gap-2 shrink-0 bg-slate-950/90">
+          <div className="fixed inset-0 z-50 bg-slate-950/90 backdrop-blur-sm">
+            <div className="fixed inset-3 flex flex-col bg-slate-900 border border-amber-500/60 rounded-2xl shadow-2xl overflow-hidden">
+              <div className="px-4 py-3 border-b border-slate-800 flex flex-wrap items-center justify-between gap-2 shrink-0 bg-slate-950/95">
                 <div className="flex flex-wrap items-center gap-2">
-                  <h3 className="text-sm font-bold text-amber-300">🧩 Match Orphan Scans — {orphanModalBatch}</h3>
+                  <h3 className="text-sm font-bold text-amber-300">🧩 Match Orphan Scans (Full-Screen Zoom Workspace) — {orphanModalBatch}</h3>
                   <span className="font-mono text-[11px] px-2 py-0.5 rounded-full bg-amber-950 border border-amber-600/70 text-amber-200 font-bold">
                     {availableOrphans.length} Unpaired
                   </span>
@@ -19257,20 +19765,20 @@ export default function App() {
                 </div>
                 <button
                   type="button"
-                  onClick={() => setOrphanModalOpen(false)}
-                  className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs text-slate-300 font-semibold"
+                  onClick={() => { setOrphanModalOpen(false); setOrphanZoom(1.0); setOrphanPan({ x: 0, y: 0 }); }}
+                  className="px-3 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs text-slate-300 font-semibold"
                 >
                   ✖ Close
                 </button>
               </div>
 
-              {/* RECOMMENDED NAPS2 PATTERN TIP BANNER */}
+              {/* PAPERSTREAM 2-PAGE NAMING TIP BANNER */}
               <div className="px-4 py-2 bg-sky-950/45 border-b border-sky-700/40 text-[11px] text-sky-200 flex flex-wrap items-center justify-between gap-2 shrink-0">
                 <span>
-                  💡 <strong>Tip:</strong> Use NAPS2 sequential filename pattern <code className="px-1.5 py-0.5 rounded bg-slate-950 border border-sky-700/60 font-mono text-sky-300">{orphanModalData?.recommended_pattern || 'scan_$(nnnn)'}</code> (odd = Front, even = Back) to avoid unpaired orphan scans automatically.
+                  💡 <strong>PaperStream Capture Naming Rule:</strong> Set 2-page output to <code className="px-1.5 py-0.5 rounded bg-slate-950 border border-sky-700/60 font-mono text-sky-300">{orphanModalData?.recommended_paperstream_pattern || '<Prefix>_[Document Counter]_[Output Side]'}</code> (e.g. <code className="font-mono text-emerald-300">PS_0001_F.png</code> / <code className="font-mono text-sky-300">PS_0001_B.png</code>) so deleting a multifeed never shifts downstream pairs! (Also supports legacy <code className="font-mono text-slate-300">{orphanModalData?.recommended_pattern || 'scan_$(nnnn)'}</code>.)
                 </span>
                 <span className="text-slate-300">
-                  Click one <strong>Front</strong> card on the left, then click its matching <strong>Back</strong> card on the right.
+                  Use <strong>🔍 Inspect</strong> to zoom/pan up to 400%, or <strong>🔄 Flip Side</strong> to fix mislabeled Front ↔ Back scans.
                 </span>
               </div>
 
@@ -19280,11 +19788,11 @@ export default function App() {
                 </div>
               )}
 
-              <div className="flex-1 min-h-0 overflow-y-auto p-4 space-y-4">
+              <div className="flex-1 min-h-0 overflow-hidden grid grid-cols-1 xl:grid-cols-12 gap-3 p-3">
                 {orphanModalLoading ? (
-                  <div className="py-16 text-center text-xs text-slate-400">⏳ Loading orphan scan images...</div>
+                  <div className="xl:col-span-12 py-16 text-center text-xs text-slate-400">⏳ Loading orphan scan images...</div>
                 ) : allOrphans.length === 0 ? (
-                  <div className="py-12 text-center space-y-3">
+                  <div className="xl:col-span-12 py-12 text-center space-y-3">
                     <div className="text-emerald-300 text-sm font-bold">✅ No orphan scans remaining in {orphanModalBatch}!</div>
                     <p className="text-xs text-slate-400">
                       {orphanLastSavedCount > 0
@@ -19293,132 +19801,237 @@ export default function App() {
                     </p>
                   </div>
                 ) : (
-                  <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-                    {/* LEFT COLUMN: FRONT CANDIDATES */}
-                    <div className="bg-slate-950/80 border border-emerald-600/35 rounded-xl p-3 space-y-2.5">
-                      <div className="flex items-center justify-between">
-                        <div className="text-xs font-bold text-emerald-300">1. Select Front Image ({displayFronts.length})</div>
-                        {orphanSelectedFront && (
-                          <span className="text-[10.5px] font-mono text-emerald-200 bg-emerald-950 px-2 py-0.5 rounded border border-emerald-600/60 truncate max-w-[200px]">
-                            Selected: {orphanSelectedFront}
-                          </span>
+                  <>
+                    {/* LEFT/CENTER: ZOOMABLE & PANNABLE HIGH-RES INSPECTOR PANE */}
+                    <div className="xl:col-span-5 bg-slate-950/90 border border-amber-500/35 rounded-xl p-3 flex flex-col gap-2 min-h-0 overflow-hidden">
+                      <div className="flex flex-wrap items-center justify-between gap-2 shrink-0">
+                        <div className="min-w-0">
+                          <div className="text-xs font-bold text-amber-300 truncate">
+                            🔍 Zoom Inspector: <span className="font-mono text-white">{activeInspectItem?.filename || 'Select a scan'}</span>
+                          </div>
+                          {activeInspectItem && (
+                            <div className="text-[10px] text-slate-400 font-mono">
+                              {activeInspectItem.width && activeInspectItem.height ? `${activeInspectItem.width}×${activeInspectItem.height}px` : ''} • Side: <span className="text-sky-300 uppercase font-bold">{activeInspectItem.side_hint}</span>
+                            </div>
+                          )}
+                        </div>
+                        <div className="flex items-center gap-1 shrink-0">
+                          <button type="button" onClick={() => setOrphanZoom((z) => Math.max(0.5, Number((z - 0.25).toFixed(2))))} className="px-2 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs font-bold">−</button>
+                          <span className="font-mono text-[11px] text-amber-200 px-1.5 min-w-[46px] text-center">{Math.round(orphanZoom * 100)}%</span>
+                          <button type="button" onClick={() => setOrphanZoom((z) => Math.min(4.0, Number((z + 0.25).toFixed(2))))} className="px-2 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs font-bold">+</button>
+                          <button type="button" onClick={() => { setOrphanZoom(1.0); setOrphanPan({ x: 0, y: 0 }); }} className="px-2 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-[10.5px] font-semibold text-sky-300">Reset</button>
+                        </div>
+                      </div>
+                      <div
+                        className="flex-1 min-h-[260px] bg-black/80 rounded-xl border border-slate-800 overflow-hidden relative flex items-center justify-center select-none cursor-grab active:cursor-grabbing"
+                        onWheel={(e) => {
+                          e.preventDefault();
+                          const delta = e.deltaY < 0 ? 0.2 : -0.2;
+                          setOrphanZoom((z) => Math.min(4.0, Math.max(0.5, Number((z + delta).toFixed(2)))));
+                        }}
+                        onMouseDown={(e) => {
+                          setOrphanDragging(true);
+                          orphanDragStartRef.current = { x: e.clientX, y: e.clientY, panX: orphanPan.x, panY: orphanPan.y };
+                        }}
+                        onMouseMove={(e) => {
+                          if (!orphanDragging) return;
+                          setOrphanPan({
+                            x: orphanDragStartRef.current.panX + (e.clientX - orphanDragStartRef.current.x),
+                            y: orphanDragStartRef.current.panY + (e.clientY - orphanDragStartRef.current.y),
+                          });
+                        }}
+                        onMouseUp={() => setOrphanDragging(false)}
+                        onMouseLeave={() => setOrphanDragging(false)}
+                      >
+                        {activeInspectSrc ? (
+                          <img
+                            src={activeInspectSrc}
+                            alt={activeInspectItem?.filename || 'Inspect'}
+                            draggable={false}
+                            style={{
+                              transform: `translate(${orphanPan.x}px, ${orphanPan.y}px) scale(${orphanZoom})`,
+                              transformOrigin: 'center center',
+                            }}
+                            className="max-w-full max-h-full object-contain pointer-events-none transition-transform duration-75"
+                          />
+                        ) : (
+                          <span className="text-xs text-slate-500">Click any card to inspect full-size</span>
                         )}
                       </div>
-                      <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5">
-                        {displayFronts.map((item) => {
-                          const isSel = orphanSelectedFront === item.filename;
-                          const imgSrc = `${API_ORIGIN}${item.preview_url || `/api/batches/orphan-image?batch=${encodeURIComponent(orphanModalBatch)}&file=${encodeURIComponent(item.filename)}`}`;
-                          return (
-                            <div
-                              key={`f-${item.filename}`}
-                              onClick={() => handlePickFront(item.filename)}
-                              className={`rounded-xl p-2 border cursor-pointer transition flex flex-col gap-1.5 ${
-                                isSel
-                                  ? 'bg-emerald-950/60 border-emerald-400 ring-2 ring-emerald-400/60'
-                                  : 'bg-slate-900/90 border-slate-800 hover:border-emerald-500/60'
-                              }`}
-                            >
-                              <div className="aspect-[2.5/3.5] bg-slate-950 rounded-lg overflow-hidden flex items-center justify-center">
-                                <img src={imgSrc} alt={item.filename} className="w-full h-full object-contain" />
-                              </div>
-                              <div className="text-[10.5px] font-mono font-bold text-white truncate" title={item.filename}>{item.filename}</div>
-                              <div className="flex items-center justify-between text-[9.5px] text-slate-400 font-mono">
-                                <span>{item.width && item.height ? `${item.width}×${item.height}` : 'image'}</span>
-                                <span className="px-1 rounded bg-slate-800 text-slate-300">{item.side_hint}</span>
-                              </div>
-                              <button
-                                type="button"
-                                onClick={(e) => { e.stopPropagation(); handleMarkFrontOnly(item.filename); }}
-                                className="w-full py-1 rounded-lg bg-slate-800 hover:bg-sky-900 border border-slate-700 text-[10px] font-semibold text-sky-300"
+                      {activeInspectItem && (
+                        <div className="flex flex-wrap items-center justify-between gap-2 shrink-0 text-[11px]">
+                          <span className="text-slate-400">Scroll wheel to zoom (50%–400%), drag image to pan.</span>
+                          <button
+                            type="button"
+                            onClick={() => handleFlipOrphanSide(activeInspectItem.filename, activeInspectItem.side_hint)}
+                            className="px-2.5 py-1 rounded-lg bg-amber-950 hover:bg-amber-900 border border-amber-500/70 text-amber-200 font-bold text-[11px]"
+                          >
+                            🔄 Flip Side ({activeInspectItem.side_hint === 'front' ? 'Front → Back' : 'Back → Front'})
+                          </button>
+                        </div>
+                      )}
+                    </div>
+
+                    {/* RIGHT: FRONT & BACK CANDIDATE GRIDS */}
+                    <div className="xl:col-span-7 overflow-y-auto grid grid-cols-1 md:grid-cols-2 gap-3 min-h-0 pr-1">
+                      {/* FRONT CANDIDATES */}
+                      <div className="bg-slate-950/80 border border-emerald-600/35 rounded-xl p-3 space-y-2.5">
+                        <div className="flex items-center justify-between">
+                          <div className="text-xs font-bold text-emerald-300">1. Select Front Image ({displayFronts.length})</div>
+                          {orphanSelectedFront && (
+                            <span className="text-[10.5px] font-mono text-emerald-200 bg-emerald-950 px-2 py-0.5 rounded border border-emerald-600/60 truncate max-w-[180px]">
+                              Selected: {orphanSelectedFront}
+                            </span>
+                          )}
+                        </div>
+                        <div className="grid grid-cols-2 gap-2.5">
+                          {displayFronts.map((item) => {
+                            const isSel = orphanSelectedFront === item.filename;
+                            const imgSrc = `${API_ORIGIN}${item.preview_url || `/api/batches/orphan-image?batch=${encodeURIComponent(orphanModalBatch)}&file=${encodeURIComponent(item.filename)}`}`;
+                            return (
+                              <div
+                                key={`f-${item.filename}`}
+                                onClick={() => { handlePickFront(item.filename); setOrphanInspectorFile(item.filename); setOrphanZoom(1.0); setOrphanPan({ x: 0, y: 0 }); }}
+                                className={`rounded-xl p-2 border cursor-pointer transition flex flex-col gap-1.5 ${
+                                  isSel
+                                    ? 'bg-emerald-950/60 border-emerald-400 ring-2 ring-emerald-400/60'
+                                    : 'bg-slate-900/90 border-slate-800 hover:border-emerald-500/60'
+                                }`}
                               >
-                                Mark Front-Only
-                              </button>
-                            </div>
-                          );
-                        })}
-                      </div>
-                    </div>
-
-                    {/* RIGHT COLUMN: BACK CANDIDATES */}
-                    <div className="bg-slate-950/80 border border-sky-600/35 rounded-xl p-3 space-y-2.5">
-                      <div className="flex items-center justify-between">
-                        <div className="text-xs font-bold text-sky-300">2. Click Matching Back Image ({displayBacks.length})</div>
-                        <span className="text-[10px] text-slate-400">
-                          {orphanSelectedFront ? `Pairing with ${orphanSelectedFront}` : 'Select a Front first'}
-                        </span>
-                      </div>
-                      <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5">
-                        {displayBacks.map((item) => {
-                          const isSameAsFront = orphanSelectedFront === item.filename;
-                          const imgSrc = `${API_ORIGIN}${item.preview_url || `/api/batches/orphan-image?batch=${encodeURIComponent(orphanModalBatch)}&file=${encodeURIComponent(item.filename)}`}`;
-                          return (
-                            <div
-                              key={`b-${item.filename}`}
-                              onClick={() => !isSameAsFront && handlePickBack(item.filename)}
-                              className={`rounded-xl p-2 border transition flex flex-col gap-1.5 ${
-                                isSameAsFront
-                                  ? 'bg-slate-900/40 border-slate-800 opacity-40 cursor-not-allowed'
-                                  : orphanSelectedFront
-                                    ? 'bg-slate-900/90 border-sky-700/70 hover:border-sky-400 hover:bg-sky-950/40 cursor-pointer'
-                                    : 'bg-slate-900/90 border-slate-800 hover:border-slate-600 cursor-pointer'
-                              }`}
-                            >
-                              <div className="aspect-[2.5/3.5] bg-slate-950 rounded-lg overflow-hidden flex items-center justify-center">
-                                <img src={imgSrc} alt={item.filename} className="w-full h-full object-contain" />
+                                <div className="aspect-[2.5/3.5] bg-slate-950 rounded-lg overflow-hidden flex items-center justify-center">
+                                  <img src={imgSrc} alt={item.filename} className="w-full h-full object-contain" />
+                                </div>
+                                <div className="text-[10.5px] font-mono font-bold text-white truncate" title={item.filename}>{item.filename}</div>
+                                <div className="flex items-center justify-between text-[9.5px] text-slate-400 font-mono">
+                                  <span>{item.width && item.height ? `${item.width}×${item.height}` : 'image'}</span>
+                                  <span className="px-1 rounded bg-slate-800 text-emerald-300">{item.side_hint}</span>
+                                </div>
+                                <div className="grid grid-cols-2 gap-1">
+                                  <button
+                                    type="button"
+                                    onClick={(e) => { e.stopPropagation(); handleFlipOrphanSide(item.filename, item.side_hint); }}
+                                    title="Flip this scan between Front and Back"
+                                    className="py-1 rounded-lg bg-amber-950/80 hover:bg-amber-900 border border-amber-600/60 text-[10px] font-bold text-amber-200"
+                                  >
+                                    🔄 Flip Side
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={(e) => { e.stopPropagation(); handleMarkFrontOnly(item.filename); }}
+                                    className="py-1 rounded-lg bg-slate-800 hover:bg-sky-900 border border-slate-700 text-[10px] font-semibold text-sky-300"
+                                  >
+                                    Front-Only
+                                  </button>
+                                </div>
                               </div>
-                              <div className="text-[10.5px] font-mono font-bold text-white truncate" title={item.filename}>{item.filename}</div>
-                              <div className="flex items-center justify-between text-[9.5px] text-slate-400 font-mono">
-                                <span>{item.width && item.height ? `${item.width}×${item.height}` : 'image'}</span>
-                                <span className="px-1 rounded bg-slate-800 text-slate-300">{item.side_hint}</span>
+                            );
+                          })}
+                        </div>
+                      </div>
+
+                      {/* BACK CANDIDATES */}
+                      <div className="bg-slate-950/80 border border-sky-600/35 rounded-xl p-3 space-y-2.5">
+                        <div className="flex items-center justify-between">
+                          <div className="text-xs font-bold text-sky-300">2. Click Matching Back Image ({displayBacks.length})</div>
+                          <span className="text-[10px] text-slate-400">
+                            {orphanSelectedFront ? `Pairing with ${orphanSelectedFront}` : 'Select a Front first'}
+                          </span>
+                        </div>
+                        <div className="grid grid-cols-2 gap-2.5">
+                          {displayBacks.map((item) => {
+                            const isSameAsFront = orphanSelectedFront === item.filename;
+                            const imgSrc = `${API_ORIGIN}${item.preview_url || `/api/batches/orphan-image?batch=${encodeURIComponent(orphanModalBatch)}&file=${encodeURIComponent(item.filename)}`}`;
+                            return (
+                              <div
+                                key={`b-${item.filename}`}
+                                onClick={() => {
+                                  setOrphanInspectorFile(item.filename);
+                                  setOrphanZoom(1.0);
+                                  setOrphanPan({ x: 0, y: 0 });
+                                  if (!isSameAsFront) handlePickBack(item.filename);
+                                }}
+                                className={`rounded-xl p-2 border transition flex flex-col gap-1.5 ${
+                                  isSameAsFront
+                                    ? 'bg-slate-900/40 border-slate-800 opacity-40 cursor-not-allowed'
+                                    : orphanSelectedFront
+                                      ? 'bg-slate-900/90 border-sky-700/70 hover:border-sky-400 hover:bg-sky-950/40 cursor-pointer'
+                                      : 'bg-slate-900/90 border-slate-800 hover:border-slate-600 cursor-pointer'
+                                }`}
+                              >
+                                <div className="aspect-[2.5/3.5] bg-slate-950 rounded-lg overflow-hidden flex items-center justify-center">
+                                  <img src={imgSrc} alt={item.filename} className="w-full h-full object-contain" />
+                                </div>
+                                <div className="text-[10.5px] font-mono font-bold text-white truncate" title={item.filename}>{item.filename}</div>
+                                <div className="flex items-center justify-between text-[9.5px] text-slate-400 font-mono">
+                                  <span>{item.width && item.height ? `${item.width}×${item.height}` : 'image'}</span>
+                                  <span className="px-1 rounded bg-slate-800 text-sky-300">{item.side_hint}</span>
+                                </div>
+                                <div className="grid grid-cols-2 gap-1">
+                                  <button
+                                    type="button"
+                                    onClick={(e) => { e.stopPropagation(); handleFlipOrphanSide(item.filename, item.side_hint); }}
+                                    title="Flip this scan between Back and Front"
+                                    className="py-1 rounded-lg bg-amber-950/80 hover:bg-amber-900 border border-amber-600/60 text-[10px] font-bold text-amber-200"
+                                  >
+                                    🔄 Flip Side
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={(e) => { e.stopPropagation(); setOrphanInspectorFile(item.filename); setOrphanZoom(1.5); setOrphanPan({ x: 0, y: 0 }); }}
+                                    className="py-1 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-[10px] font-semibold text-slate-200"
+                                  >
+                                    🔍 Zoom
+                                  </button>
+                                </div>
                               </div>
-                            </div>
-                          );
-                        })}
+                            );
+                          })}
+                        </div>
                       </div>
                     </div>
-                  </div>
-                )}
-
-                {/* STAGED PAIRINGS QUEUE */}
-                {stagedTotal > 0 && (
-                  <div className="bg-slate-950/90 border border-emerald-500/40 rounded-xl p-3 space-y-2">
-                    <div className="text-xs font-bold text-emerald-300">✅ Staged Pairings Ready to Save ({stagedTotal})</div>
-                    <div className="flex flex-wrap gap-2">
-                      {orphanStagedPairs.map((pair, idx) => (
-                        <div key={`sp-${idx}`} className="flex items-center gap-2 px-2.5 py-1.5 rounded-lg bg-slate-900 border border-emerald-700/60 text-[11px] font-mono">
-                          <span className="text-emerald-300 font-bold">F:</span>
-                          <span className="text-white truncate max-w-[140px]" title={pair.front}>{pair.front}</span>
-                          <span className="text-slate-500">↔</span>
-                          <span className="text-sky-300 font-bold">B:</span>
-                          <span className="text-white truncate max-w-[140px]" title={pair.back}>{pair.back}</span>
-                          <button
-                            type="button"
-                            onClick={() => setOrphanStagedPairs((prev) => prev.filter((_, i) => i !== idx))}
-                            className="text-rose-400 hover:text-rose-200 ml-1"
-                            title="Undo pair"
-                          >
-                            ✖
-                          </button>
-                        </div>
-                      ))}
-                      {orphanStagedFrontOnly.map((fname, idx) => (
-                        <div key={`fo-${idx}`} className="flex items-center gap-2 px-2.5 py-1.5 rounded-lg bg-slate-900 border border-sky-700/60 text-[11px] font-mono">
-                          <span className="text-sky-300 font-bold">FRONT-ONLY:</span>
-                          <span className="text-white truncate max-w-[160px]" title={fname}>{fname}</span>
-                          <button
-                            type="button"
-                            onClick={() => setOrphanStagedFrontOnly((prev) => prev.filter((_, i) => i !== idx))}
-                            className="text-rose-400 hover:text-rose-200 ml-1"
-                            title="Undo front-only"
-                          >
-                            ✖
-                          </button>
-                        </div>
-                      ))}
-                    </div>
-                  </div>
+                  </>
                 )}
               </div>
+
+              {/* STAGED PAIRINGS QUEUE */}
+              {stagedTotal > 0 && (
+                <div className="mx-3 mb-2 bg-slate-950/90 border border-emerald-500/40 rounded-xl p-2.5 space-y-1.5 shrink-0 max-h-28 overflow-y-auto">
+                  <div className="text-xs font-bold text-emerald-300">✅ Staged Pairings Ready to Save ({stagedTotal})</div>
+                  <div className="flex flex-wrap gap-2">
+                    {orphanStagedPairs.map((pair, idx) => (
+                      <div key={`sp-${idx}`} className="flex items-center gap-2 px-2.5 py-1 rounded-lg bg-slate-900 border border-emerald-700/60 text-[11px] font-mono">
+                        <span className="text-emerald-300 font-bold">F:</span>
+                        <span className="text-white truncate max-w-[140px]" title={pair.front}>{pair.front}</span>
+                        <span className="text-slate-500">↔</span>
+                        <span className="text-sky-300 font-bold">B:</span>
+                        <span className="text-white truncate max-w-[140px]" title={pair.back}>{pair.back}</span>
+                        <button
+                          type="button"
+                          onClick={() => setOrphanStagedPairs((prev) => prev.filter((_, i) => i !== idx))}
+                          className="text-rose-400 hover:text-rose-200 ml-1"
+                          title="Undo pair"
+                        >
+                          ✖
+                        </button>
+                      </div>
+                    ))}
+                    {orphanStagedFrontOnly.map((fname, idx) => (
+                      <div key={`fo-${idx}`} className="flex items-center gap-2 px-2.5 py-1 rounded-lg bg-slate-900 border border-sky-700/60 text-[11px] font-mono">
+                        <span className="text-sky-300 font-bold">FRONT-ONLY:</span>
+                        <span className="text-white truncate max-w-[160px]" title={fname}>{fname}</span>
+                        <button
+                          type="button"
+                          onClick={() => setOrphanStagedFrontOnly((prev) => prev.filter((_, i) => i !== idx))}
+                          className="text-rose-400 hover:text-rose-200 ml-1"
+                          title="Undo front-only"
+                        >
+                          ✖
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
 
               <div className="px-4 py-3 border-t border-slate-800 bg-slate-950/90 flex flex-wrap items-center justify-between gap-2 shrink-0">
                 <div className="text-[11px] text-slate-400">

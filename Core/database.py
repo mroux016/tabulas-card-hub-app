@@ -3,6 +3,8 @@ from __future__ import annotations
 # Core/database.py - 1-CARD-PER-ROW INVENTORY, 7-DIGIT SKU & CHECKLIST ENGINE
 # ==============================================================================
 import gc
+import inspect
+import io
 import json
 import os
 import pickle
@@ -53,6 +55,17 @@ from Core.config import (
     sanitize_filename_part,
     strip_accents,
 )
+from Core.graded_cards import (
+    GRADED_INVENTORY_COLUMNS,
+    format_graded_badge,
+    graded_group_key,
+    is_card_graded,
+    normalize_graded_fields,
+)
+
+EFFECTIVE_INVENTORY_COLUMNS: list[str] = list(INVENTORY_COLUMNS) + [
+    c for c in GRADED_INVENTORY_COLUMNS if c not in INVENTORY_COLUMNS
+]
 
 ACTIVE_JOB_STATE_FILE = LOGS_DIR / "job_state_ingest_inventory.json"
 ACTIVE_JOB_LOG_FILE = LOGS_DIR / "job_log_ingest_inventory.log"
@@ -583,10 +596,10 @@ def lookup_card_details(
 # 3. 1-ROW-PER-CARD INVENTORY.CSV & 7-DIGIT SKU ALLOCATOR
 # ==============================================================================
 def load_inventory_df() -> pd.DataFrame:
-    """Loads Inventory/Inventory.csv ensuring all INVENTORY_COLUMNS exist and SKUs are assigned."""
+    """Loads Inventory/Inventory.csv ensuring all EFFECTIVE_INVENTORY_COLUMNS exist and SKUs are assigned."""
     ensure_directories()
     if not INVENTORY_FILE.exists():
-        empty_df = pd.DataFrame(columns=INVENTORY_COLUMNS)
+        empty_df = pd.DataFrame(columns=EFFECTIVE_INVENTORY_COLUMNS)
         inv_lock = INVENTORY_FILE.with_suffix(".csv.lock")
         with interprocess_file_lock(inv_lock):
             if not INVENTORY_FILE.exists():
@@ -599,7 +612,7 @@ def load_inventory_df() -> pd.DataFrame:
     try:
         df = pd.read_csv(INVENTORY_FILE, dtype=str, keep_default_na=False)
     except Exception:
-        return pd.DataFrame(columns=INVENTORY_COLUMNS)
+        return pd.DataFrame(columns=EFFECTIVE_INVENTORY_COLUMNS)
 
     if "Subset_Parallel" in df.columns and "Subset" not in df.columns:
         df.rename(columns={"Subset_Parallel": "Subset"}, inplace=True)
@@ -608,7 +621,7 @@ def load_inventory_df() -> pd.DataFrame:
     if "Print_Run" in df.columns and "Print Run" not in df.columns:
         df.rename(columns={"Print_Run": "Print Run"}, inplace=True)
 
-    for col in INVENTORY_COLUMNS:
+    for col in EFFECTIVE_INVENTORY_COLUMNS:
         if col not in df.columns:
             if col == "Status":
                 df[col] = "In Stock"
@@ -616,7 +629,7 @@ def load_inventory_df() -> pd.DataFrame:
                 df[col] = "For Sale"
             elif col == "Copy_Number":
                 df[col] = "1"
-            elif col in ("Needs_Review", "Label_Printed"):
+            elif col in ("Needs_Review", "Label_Printed", "Is_Graded", "Slab_Verified", "Skip_Label"):
                 df[col] = "False"
             elif col == "Valuation_Source":
                 df[col] = ""
@@ -627,6 +640,9 @@ def load_inventory_df() -> pd.DataFrame:
 
     df["Set"] = df["Set"].map(normalize_set_name)
     df["Hold_Tag"] = df["Hold_Tag"].replace("", "For Sale")
+    df["Is_Graded"] = df["Is_Graded"].replace("", "False")
+    df["Slab_Verified"] = df["Slab_Verified"].replace("", "False")
+    df["Skip_Label"] = df["Skip_Label"].replace("", "False")
     df["Min_Sale_Price"] = [
         msp if str(msp).strip() else str(raw or "").strip()
         for msp, raw in zip(df["Min_Sale_Price"], df["Raw_Price"])
@@ -642,26 +658,31 @@ def load_inventory_df() -> pd.DataFrame:
     df["Card Number"] = df["Card Number"].astype(str).str.strip().str.lstrip("#")
     df["Print Run"] = df["Print Run"].map(format_print_run)
     df = assign_missing_skus(df)
-    return df[INVENTORY_COLUMNS]
+    return df[EFFECTIVE_INVENTORY_COLUMNS]
 
 
 def save_inventory_df(df: pd.DataFrame) -> pd.DataFrame:
-    """Saves Inventory/Inventory.csv safely with all standard columns."""
+    """Saves Inventory/Inventory.csv safely with all standard and graded columns."""
     ensure_directories()
     out = df.copy()
-    for col in INVENTORY_COLUMNS:
+    for col in EFFECTIVE_INVENTORY_COLUMNS:
         if col not in out.columns:
             if col == "Hold_Tag":
                 out[col] = "For Sale"
             elif col == "Rec_Sale_Price":
                 out[col] = out.get("Raw_Price", "")
+            elif col in ("Is_Graded", "Slab_Verified", "Skip_Label"):
+                out[col] = "False"
             else:
                 out[col] = ""
     out["Set"] = out["Set"].map(normalize_set_name)
     out["Hold_Tag"] = out["Hold_Tag"].replace("", "For Sale")
+    out["Is_Graded"] = out["Is_Graded"].replace("", "False")
+    out["Slab_Verified"] = out["Slab_Verified"].replace("", "False")
+    out["Skip_Label"] = out["Skip_Label"].replace("", "False")
     out["Card Number"] = out["Card Number"].astype(str).str.strip().str.lstrip("#")
     out["Print Run"] = out["Print Run"].map(format_print_run)
-    out = out[INVENTORY_COLUMNS]
+    out = out[EFFECTIVE_INVENTORY_COLUMNS]
     inv_lock = INVENTORY_FILE.with_suffix(".csv.lock")
     with interprocess_file_lock(inv_lock):
         atomic_write_bytes(
@@ -1163,7 +1184,7 @@ def sync_inventory_copy_numbers_and_files(
         prev_by_sku = {str(r["SKU"]).strip(): r.to_dict() for _, r in previous_inv_df.iterrows()}
 
     sku_file_index = _index_reviewed_cards_by_sku()
-    copy_counts: dict[tuple[str, str, str, str], int] = defaultdict(int)
+    copy_counts: dict[tuple[str, str, str, str, tuple[str, str, str]], int] = defaultdict(int)
     renamed_sets_count = 0
     copy_changed_count = 0
 
@@ -1194,6 +1215,7 @@ def sync_inventory_copy_numbers_and_files(
             canonical_subset_key(sub_name, set_name),
             norm(cnum_str),
             norm(player_name),
+            graded_group_key(row),
         )
         copy_counts[design_key] += 1
         new_copy_str = str(copy_counts[design_key])
@@ -1263,7 +1285,9 @@ def sync_inventory_copy_numbers_and_files(
             out.at[idx, "Front_File"] = new_f
         if old_b or (sku_str, "B") in sku_file_index:
             out.at[idx, "Back_File"] = new_b
-        if old_c or (sku_str, "C") in sku_file_index:
+        if is_card_graded(row):
+            out.at[idx, "Corners_File"] = ""
+        elif old_c or (sku_str, "C") in sku_file_index:
             out.at[idx, "Corners_File"] = new_c
 
     log_action_detail(
@@ -1311,8 +1335,21 @@ def delete_inventory_skus(
 # ==============================================================================
 # 4. EXISTING COPY COUNTER & BATCH DISCOVERY
 # ==============================================================================
-def get_existing_copy_count(set_name: str, subset_name: str, card_number: str, player_name: str) -> int:
-    """Counts how many physical copies of (Set, Subset, Card Number, Player) already exist in Inventory or _Cards."""
+def get_existing_copy_count(
+    set_name: str,
+    subset_name: str,
+    card_number: str,
+    player_name: str,
+    graded_key: Optional[tuple[str, str, str]] = None,
+    is_graded: bool = False,
+    grading_company: str = "",
+    graded_grade: str = "",
+) -> int:
+    """
+    Counts how many physical copies of (Set, Subset, Card Number, Player, graded_group_key)
+    already exist in Inventory or _Cards. Raw and Graded copies (and distinct company/grade
+    combinations) are counted separately.
+    """
     ensure_directories()
     set_name = normalize_set_name(set_name)
     cnum_clean = str(card_number or "").strip().lstrip("#")
@@ -1320,40 +1357,64 @@ def get_existing_copy_count(set_name: str, subset_name: str, card_number: str, p
     target_sub_canon = canonical_subset_key(subset_name, set_name)
     target_cnum_norm = norm(cnum_clean)
     target_plr_norm = norm(player_name)
+    target_graded_key = (
+        graded_key
+        if graded_key is not None
+        else graded_group_key(
+            {
+                "Is_Graded": is_graded,
+                "Grading_Company": grading_company,
+                "Graded_Grade": graded_grade,
+            }
+        )
+    )
 
     inv_count = 0
+    graded_skus_in_inv: set[str] = set()
     if INVENTORY_FILE.exists():
         try:
             inv_df = pd.read_csv(INVENTORY_FILE, dtype=str, keep_default_na=False)
             if not inv_df.empty and "Set" in inv_df.columns:
                 c_col = "Card Number" if "Card Number" in inv_df.columns else "Card_Number"
                 s_col = "Subset" if "Subset" in inv_df.columns else "Subset_Parallel"
-                for s_v, sub_v, cn_v, p_v in zip(
-                    inv_df["Set"],
-                    inv_df.get(s_col, pd.Series(dtype=str)),
-                    inv_df.get(c_col, pd.Series(dtype=str)),
-                    inv_df.get("Player", pd.Series(dtype=str)),
-                ):
+                for _, row in inv_df.iterrows():
+                    row_gkey = graded_group_key(row)
+                    if row_gkey[0] == "GRADED":
+                        row_sku = str(row.get("SKU", "")).strip()
+                        if row_sku:
+                            graded_skus_in_inv.add(row_sku)
+                    s_v = row.get("Set", "")
+                    sub_v = row.get(s_col, "")
+                    cn_v = row.get(c_col, "")
+                    p_v = row.get("Player", "")
                     if (
                         norm(s_v) == target_set_norm
                         and canonical_subset_key(sub_v, s_v) == target_sub_canon
                         and norm(str(cn_v).lstrip("#")) == target_cnum_norm
                         and norm(p_v) == target_plr_norm
+                        and row_gkey == target_graded_key
                     ):
                         inv_count += 1
         except Exception:
             pass
 
+    if target_graded_key[0] == "GRADED":
+        return inv_count
+
     cards_dir_count = 0
     set_folder = REVIEWED_CARDS_DIR / sanitize_filename_part(set_name)
     if set_folder.exists():
         stem_prefix = build_card_image_stem(set_name, subset_name, cnum_clean, player_name)
+        sku_re = re.compile(r"_\[(\d{7})\]_F\.(?:jpe?g|png)$", re.IGNORECASE)
         for p in set_folder.iterdir():
             if (
                 _is_card_image_file(p, skip_corner_sheets=True)
                 and p.stem.upper().endswith("_F")
                 and p.name.startswith(stem_prefix)
             ):
+                m_sku = sku_re.search(p.name)
+                if m_sku and m_sku.group(1) in graded_skus_in_inv:
+                    continue
                 cards_dir_count += 1
 
     return max(inv_count, cards_dir_count)
@@ -1809,8 +1870,11 @@ def commit_batch_to_inventory(
             "Date_Added": str(row.get("Date_Added", now_str)).strip() or now_str,
             "Source_Batch": str(row.get("Source_Batch", batch_dir.name)).strip(),
         }
+        new_rec.update(normalize_graded_fields(row))
         if sku_str in existing_skus:
-            inv_df.loc[inv_df["SKU"] == sku_str, INVENTORY_COLUMNS] = [new_rec[c] for c in INVENTORY_COLUMNS]
+            inv_df.loc[inv_df["SKU"] == sku_str, EFFECTIVE_INVENTORY_COLUMNS] = [
+                new_rec[c] for c in EFFECTIVE_INVENTORY_COLUMNS
+            ]
         else:
             new_inv_rows.append(new_rec)
 
@@ -2277,7 +2341,7 @@ def commit_batch_to_inventory_v2(
             "initial_front_file": final_files["Front_File"],
         })
 
-        inv_rec = {col: "" for col in INVENTORY_COLUMNS}
+        inv_rec = {col: "" for col in EFFECTIVE_INVENTORY_COLUMNS}
         inv_rec.update({
             "SKU": sku_s,
             "Set": set_n,
@@ -2328,6 +2392,7 @@ def commit_batch_to_inventory_v2(
             "Max_Net_Gain": str(r.get("Max_Net_Gain") or "").strip(),
             "Recommended_Action": str(r.get("Recommended_Action") or "").strip(),
         })
+        inv_rec.update(normalize_graded_fields(r))
         new_rows.append(inv_rec)
         if progress_callback is not None:
             progress_callback(row_pos, total_batch_rows, inv_rec)
@@ -2335,7 +2400,7 @@ def commit_batch_to_inventory_v2(
     if log_cb:
         log_cb(f"  💾 Moved {moved_images:,} scan image(s) to _My_Collection. Syncing copy numbers & writing Inventory.csv...")
 
-    new_df = pd.DataFrame(new_rows, columns=INVENTORY_COLUMNS)
+    new_df = pd.DataFrame(new_rows, columns=EFFECTIVE_INVENTORY_COLUMNS)
     synced_df = new_df
     inv_lock = INVENTORY_FILE.with_suffix(".csv.lock")
     with interprocess_file_lock(inv_lock):
@@ -2455,4 +2520,513 @@ def commit_batch_to_inventory_v2(
         "prototypes_recorded": prototypes_recorded,
         "sales_strategy_recalculated": bool(sales_strategy_res and sales_strategy_res.get("success")),
         "sales_strategy_summary": (sales_strategy_res or {}).get("summary", {}),
+    }
+
+
+# ==============================================================================
+# 7. GRADED CARD GROUPING, IMAGE REPLACEMENT & SLAB CONVERSION HELPERS
+# ==============================================================================
+def _parse_numeric_price(val) -> Optional[float]:
+    if val is None:
+        return None
+    s = str(val).strip().replace("$", "").replace(",", "")
+    if not s:
+        return None
+    try:
+        num = float(s)
+        return num if num >= 0 else None
+    except ValueError:
+        return None
+
+
+def _normalize_image_ext(ext: str, default: str = ".png") -> str:
+    s = str(ext or "").strip().lower()
+    if s and not s.startswith("."):
+        s = "." + s
+    return s if s in _CARD_IMAGE_EXTENSIONS else default
+
+
+def _validate_pil_image_bytes(img_bytes: bytes, side_label: str) -> None:
+    if not isinstance(img_bytes, (bytes, bytearray)) or len(img_bytes) == 0:
+        raise ValueError(f"Empty {side_label} image bytes.")
+    from PIL import Image
+
+    try:
+        with Image.open(io.BytesIO(img_bytes)) as im:
+            im.load()
+    except Exception as exc:
+        raise ValueError(f"Invalid {side_label} image bytes: {exc}") from exc
+
+
+def group_inventory_with_graded_separation(inv_df: pd.DataFrame) -> pd.DataFrame:
+    """
+    Groups inventory rows by (Set, Subset, Card Number, Player, graded_group_key),
+    ensuring Raw cards never merge with Graded slabs and graded copies split strictly
+    by (Grading_Company, Graded_Grade).
+    """
+    out_cols = [
+        "Set",
+        "Subset",
+        "Card Number",
+        "Player",
+        "Is_Graded",
+        "Grading_Company",
+        "Graded_Grade",
+        "Graded_Badge",
+        "Total_Owned",
+        "SKUs",
+        "Cert_Numbers",
+        "Avg_Value",
+        "Total_Value",
+        "Front_File",
+        "Back_File",
+    ]
+    if inv_df is None or inv_df.empty:
+        return pd.DataFrame(columns=out_cols)
+
+    c_col = "Card Number" if "Card Number" in inv_df.columns else ("Card_Number" if "Card_Number" in inv_df.columns else None)
+    s_col = "Subset" if "Subset" in inv_df.columns else ("Subset_Parallel" if "Subset_Parallel" in inv_df.columns else None)
+
+    buckets: dict[tuple[str, str, str, str, tuple[str, str, str]], dict] = {}
+    for _, row in inv_df.iterrows():
+        set_name = normalize_set_name(row.get("Set", ""))
+        sub_name = str(row.get(s_col, "Base") if s_col else "Base").strip() or "Base"
+        cnum = str(row.get(c_col, "") if c_col else "").strip().lstrip("#")
+        player = str(row.get("Player", "")).strip()
+        g_key = graded_group_key(row)
+        norm_g = normalize_graded_fields(row)
+
+        bucket_key = (
+            norm(set_name),
+            canonical_subset_key(sub_name, set_name),
+            norm(cnum),
+            norm(player),
+            g_key,
+        )
+        if bucket_key not in buckets:
+            buckets[bucket_key] = {
+                "Set": set_name,
+                "Subset": sub_name,
+                "Card Number": cnum,
+                "Player": player,
+                "Is_Graded": norm_g["Is_Graded"],
+                "Grading_Company": norm_g["Grading_Company"],
+                "Graded_Grade": norm_g["Graded_Grade"],
+                "Graded_Badge": format_graded_badge(norm_g),
+                "Total_Owned": 0,
+                "SKUs": [],
+                "Cert_Numbers": [],
+                "_prices": [],
+                "Front_File": "",
+                "Back_File": "",
+            }
+
+        b = buckets[bucket_key]
+        b["Total_Owned"] += 1
+
+        sku_str = str(row.get("SKU", "")).strip()
+        if sku_str and sku_str not in b["SKUs"]:
+            b["SKUs"].append(sku_str)
+
+        cert_str = norm_g["Cert_Number"]
+        if cert_str and cert_str not in b["Cert_Numbers"]:
+            b["Cert_Numbers"].append(cert_str)
+
+        price_val = _parse_numeric_price(row.get("Rec_Sale_Price"))
+        if price_val is None:
+            price_val = _parse_numeric_price(row.get("Raw_Price"))
+        if price_val is not None:
+            b["_prices"].append(price_val)
+
+        if not b["Front_File"]:
+            ff = str(row.get("Front_File", "")).strip()
+            if ff:
+                b["Front_File"] = ff
+        if not b["Back_File"]:
+            bf = str(row.get("Back_File", "")).strip()
+            if bf:
+                b["Back_File"] = bf
+
+    rows_out = []
+    for b in buckets.values():
+        prices = b.pop("_prices")
+        total_val = round(sum(prices), 2) if prices else 0.0
+        avg_val = round(total_val / len(prices), 2) if prices else 0.0
+        b["Avg_Value"] = avg_val
+        b["Total_Value"] = total_val
+        rows_out.append(b)
+
+    return pd.DataFrame(rows_out, columns=out_cols)
+
+
+def _invoke_pregrade_fn(
+    pregrade_fn: Callable,
+    front_img,
+    back_img,
+    diagnostics_path: Optional[Path],
+    sku: str,
+    front_file: str,
+    back_file: str,
+) -> dict:
+    """Invokes `estimate_card_pregrade` or an injected test stub with only supported kwargs."""
+    candidate_kwargs = {
+        "diagnostics_path": diagnostics_path,
+        "sku": sku,
+        "front_file": front_file,
+        "back_file": back_file,
+    }
+    try:
+        sig = inspect.signature(pregrade_fn)
+        has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+        if has_varkw:
+            filtered = candidate_kwargs
+        else:
+            filtered = {k: v for k, v in candidate_kwargs.items() if k in sig.parameters}
+        res = pregrade_fn(front_img, back_img, **filtered)
+    except (TypeError, ValueError):
+        res = pregrade_fn(front_img, back_img)
+    if isinstance(res, tuple) and res:
+        res = res[0]
+    return res if isinstance(res, dict) else {}
+
+
+def replace_inventory_card_images(
+    sku: str,
+    front_bytes: Optional[bytes] = None,
+    back_bytes: Optional[bytes] = None,
+    front_ext: str = ".png",
+    back_ext: str = ".png",
+    rerun_grading: bool = True,
+    corner_sheet_fn=None,
+    pregrade_fn=None,
+) -> dict:
+    """
+    Atomically replaces Front and/or Back images for an existing inventory SKU in
+    `REVIEWED_CARDS_DIR / <Set>/` and `_Raw_Originals/`.
+      - For Raw cards with `rerun_grading=True`, regenerates `_C.jpg` and re-runs
+        `estimate_card_pregrade`, updating all grading fields in `Inventory.csv`.
+      - For Graded cards, explicitly skips corner imaging and raw grade estimation,
+        leaving `Corners_File` blank.
+    """
+    from PIL import Image
+
+    sku_str = str(sku or "").strip()
+    if not sku_str:
+        return {"success": False, "error": "SKU is required."}
+    if front_bytes is None and back_bytes is None:
+        return {"success": False, "error": "At least one of front_bytes or back_bytes must be provided."}
+
+    try:
+        if front_bytes is not None:
+            _validate_pil_image_bytes(front_bytes, "front")
+        if back_bytes is not None:
+            _validate_pil_image_bytes(back_bytes, "back")
+    except ValueError as exc:
+        return {"success": False, "error": str(exc)}
+
+    inv_df = load_inventory_df()
+    if inv_df.empty or "SKU" not in inv_df.columns:
+        return {"success": False, "error": f"SKU '{sku_str}' not found in Inventory.csv."}
+    matches = inv_df[inv_df["SKU"].astype(str).str.strip() == sku_str]
+    if matches.empty:
+        return {"success": False, "error": f"SKU '{sku_str}' not found in Inventory.csv."}
+
+    row = matches.iloc[0].to_dict()
+    set_name = normalize_set_name(row.get("Set", "")) or "Unknown Set"
+    sub_name = str(row.get("Subset", "Base")).strip() or "Base"
+    cnum_str = str(row.get("Card Number", "0")).strip().lstrip("#") or "0"
+    player_name = str(row.get("Player", "Unknown Player")).strip() or "Unknown Player"
+
+    target_set_dir = REVIEWED_CARDS_DIR / sanitize_filename_part(set_name)
+    raw_orig_dir = target_set_dir / "_Raw_Originals"
+    target_set_dir.mkdir(parents=True, exist_ok=True)
+    raw_orig_dir.mkdir(parents=True, exist_ok=True)
+
+    f_ext = _normalize_image_ext(front_ext, default=".png")
+    b_ext = _normalize_image_ext(back_ext, default=".png")
+
+    existing_f = str(row.get("Front_File", "")).strip()
+    existing_b = str(row.get("Back_File", "")).strip()
+
+    canon_f, _, canon_c = build_card_image_filenames(set_name, sub_name, cnum_str, player_name, sku_str, ext=f_ext)
+    _, canon_b, _ = build_card_image_filenames(set_name, sub_name, cnum_str, player_name, sku_str, ext=b_ext)
+
+    final_f = canon_f if front_bytes is not None else (existing_f or canon_f)
+    final_b = canon_b if back_bytes is not None else (existing_b or canon_b)
+    replaced_sides: list[str] = []
+
+    if front_bytes is not None:
+        atomic_write_bytes(target_set_dir / final_f, lambda tmp_p: tmp_p.write_bytes(front_bytes))
+        atomic_write_bytes(raw_orig_dir / final_f, lambda tmp_p: tmp_p.write_bytes(front_bytes))
+        replaced_sides.append("front")
+
+    if back_bytes is not None:
+        atomic_write_bytes(target_set_dir / final_b, lambda tmp_p: tmp_p.write_bytes(back_bytes))
+        atomic_write_bytes(raw_orig_dir / final_b, lambda tmp_p: tmp_p.write_bytes(back_bytes))
+        replaced_sides.append("back")
+
+    card_is_graded = is_card_graded(row)
+    skipped_grading = True
+    skipped_corner_imaging = True
+    grading_summary: dict = {}
+    updates: dict[str, str] = {}
+
+    if front_bytes is not None:
+        updates["Front_File"] = final_f
+    if back_bytes is not None:
+        updates["Back_File"] = final_b
+
+    if card_is_graded:
+        updates["Corners_File"] = ""
+    elif rerun_grading:
+        front_path = target_set_dir / final_f if final_f else None
+        back_path = target_set_dir / final_b if final_b else None
+
+        front_img = None
+        back_img = None
+        if front_path is not None and front_path.exists():
+            with Image.open(front_path) as im_f:
+                front_img = im_f.convert("RGB").copy()
+        if back_path is not None and back_path.exists():
+            with Image.open(back_path) as im_b:
+                back_img = im_b.convert("RGB").copy()
+
+        if front_img is None and back_img is not None:
+            front_img = back_img.copy()
+        if back_img is None and front_img is not None:
+            back_img = front_img.copy()
+
+        if front_img is not None and back_img is not None:
+            if corner_sheet_fn is None or pregrade_fn is None:
+                from Core import vision_grader as _vg
+                if corner_sheet_fn is None:
+                    corner_sheet_fn = _vg.build_corners_inspection_sheet
+                if pregrade_fn is None:
+                    pregrade_fn = _vg.estimate_card_pregrade
+                diag_path = _vg.get_grading_diagnostics_path(
+                    sku=sku_str,
+                    target_type="inventory",
+                    front_file=final_f,
+                )
+            else:
+                try:
+                    from Core.vision_grader import get_grading_diagnostics_path
+                    diag_path = get_grading_diagnostics_path(
+                        sku=sku_str,
+                        target_type="inventory",
+                        front_file=final_f,
+                    )
+                except Exception:
+                    diag_path = None
+
+            corners_img = corner_sheet_fn(front_img, back_img)
+            if corners_img is not None:
+                atomic_write_bytes(
+                    target_set_dir / canon_c,
+                    lambda tmp_p: corners_img.convert("RGB").save(tmp_p, format="JPEG", quality=92),
+                )
+                updates["Corners_File"] = canon_c
+                skipped_corner_imaging = False
+
+            grade_res = _invoke_pregrade_fn(
+                pregrade_fn,
+                front_img,
+                back_img,
+                diagnostics_path=diag_path,
+                sku=sku_str,
+                front_file=final_f,
+                back_file=final_b,
+            )
+            skipped_grading = False
+            grading_summary = dict(grade_res)
+            for g_col in (
+                "Est_Grade",
+                "Est_PSA",
+                "Est_BGS",
+                "Centering_LR",
+                "Centering_TB",
+                "Sub_Centering",
+                "Sub_Corners",
+                "Sub_Edges",
+                "Sub_Surface",
+                "Grading_Notes",
+            ):
+                if g_col in grade_res:
+                    updates[g_col] = str(grade_res.get(g_col, "") or "").strip()
+
+    updated_card_holder: dict = {}
+
+    def _mutate(df: pd.DataFrame) -> pd.DataFrame:
+        mask = df["SKU"].astype(str).str.strip() == sku_str
+        if not mask.any():
+            return df
+        idx = df.index[mask][0]
+        for k, v in updates.items():
+            if k in df.columns:
+                df.at[idx, k] = v
+        updated_card_holder.update(df.loc[idx].to_dict())
+        return df
+
+    update_inventory_df_atomic(_mutate)
+
+    return {
+        "success": True,
+        "sku": sku_str,
+        "replaced_sides": replaced_sides,
+        "is_graded": bool(card_is_graded),
+        "skipped_grading": bool(skipped_grading),
+        "skipped_corner_imaging": bool(skipped_corner_imaging),
+        "grading_summary": grading_summary,
+        "card": updated_card_holder,
+        "imageCacheBust": int(time.time() * 1000),
+    }
+
+
+def apply_grading_info_to_sku(
+    sku: str,
+    grading_info: dict,
+    front_bytes: Optional[bytes] = None,
+    back_bytes: Optional[bytes] = None,
+    front_ext: str = ".png",
+    back_ext: str = ".png",
+) -> dict:
+    """
+    Converts/updates an inventory SKU as a Graded Slab atomically:
+      - Sets Is_Graded="True", Skip_Label="True", and normalized graded metadata.
+      - Clears raw pre-grading fields (Est_*, Centering_*, Sub_*, Corners_File).
+      - Sets Best_Grader=<company>, Recommended_Action="GRADED SLAB".
+      - Optionally writes slab Front/Back images (+ _Raw_Originals/) WITHOUT corner
+        imaging or raw pre-grading.
+      - Syncs copy numbers so the newly graded SKU separates from raw copies.
+    """
+    sku_str = str(sku or "").strip()
+    if not sku_str:
+        return {"success": False, "error": "SKU is required."}
+
+    try:
+        if front_bytes is not None:
+            _validate_pil_image_bytes(front_bytes, "front")
+        if back_bytes is not None:
+            _validate_pil_image_bytes(back_bytes, "back")
+    except ValueError as exc:
+        return {"success": False, "error": str(exc)}
+
+    inv_df = load_inventory_df()
+    if inv_df.empty or "SKU" not in inv_df.columns:
+        return {"success": False, "error": f"SKU '{sku_str}' not found in Inventory.csv."}
+    matches = inv_df[inv_df["SKU"].astype(str).str.strip() == sku_str]
+    if matches.empty:
+        return {"success": False, "error": f"SKU '{sku_str}' not found in Inventory.csv."}
+
+    row = matches.iloc[0].to_dict()
+    info = grading_info if isinstance(grading_info, dict) else {}
+
+    merged_graded_input = {
+        "Is_Graded": "True",
+        "Grading_Company": info.get("Grading_Company", info.get("company", row.get("Grading_Company", ""))),
+        "Graded_Grade": info.get("Graded_Grade", info.get("grade", row.get("Graded_Grade", ""))),
+        "Cert_Number": info.get("Cert_Number", info.get("cert_number", row.get("Cert_Number", ""))),
+        "Graded_Subgrades": info.get("Graded_Subgrades", info.get("subgrades", row.get("Graded_Subgrades", ""))),
+        "Cert_Lookup_URL": info.get("Cert_Lookup_URL", info.get("cert_url", row.get("Cert_Lookup_URL", ""))),
+        "Slab_Verified": info.get("Slab_Verified", info.get("verified", row.get("Slab_Verified", "False"))),
+        "Skip_Label": "True",
+    }
+    norm_graded = normalize_graded_fields(merged_graded_input)
+    norm_graded["Is_Graded"] = "True"
+    norm_graded["Skip_Label"] = "True"
+
+    set_name = normalize_set_name(row.get("Set", "")) or "Unknown Set"
+    sub_name = str(row.get("Subset", "Base")).strip() or "Base"
+    cnum_str = str(row.get("Card Number", "0")).strip().lstrip("#") or "0"
+    player_name = str(row.get("Player", "Unknown Player")).strip() or "Unknown Player"
+
+    file_updates: dict[str, str] = {}
+    if front_bytes is not None or back_bytes is not None:
+        target_set_dir = REVIEWED_CARDS_DIR / sanitize_filename_part(set_name)
+        raw_orig_dir = target_set_dir / "_Raw_Originals"
+        target_set_dir.mkdir(parents=True, exist_ok=True)
+        raw_orig_dir.mkdir(parents=True, exist_ok=True)
+
+        if front_bytes is not None:
+            f_ext = _normalize_image_ext(front_ext, default=".png")
+            canon_f, _, _ = build_card_image_filenames(set_name, sub_name, cnum_str, player_name, sku_str, ext=f_ext)
+            atomic_write_bytes(target_set_dir / canon_f, lambda tmp_p: tmp_p.write_bytes(front_bytes))
+            atomic_write_bytes(raw_orig_dir / canon_f, lambda tmp_p: tmp_p.write_bytes(front_bytes))
+            file_updates["Front_File"] = canon_f
+
+        if back_bytes is not None:
+            b_ext = _normalize_image_ext(back_ext, default=".png")
+            _, canon_b, _ = build_card_image_filenames(set_name, sub_name, cnum_str, player_name, sku_str, ext=b_ext)
+            atomic_write_bytes(target_set_dir / canon_b, lambda tmp_p: tmp_p.write_bytes(back_bytes))
+            atomic_write_bytes(raw_orig_dir / canon_b, lambda tmp_p: tmp_p.write_bytes(back_bytes))
+            file_updates["Back_File"] = canon_b
+
+    valuation_updates: dict[str, str] = {}
+    for v_col in ("Raw_Price", "Rec_Sale_Price", "Min_Sale_Price", "Valuation_Source"):
+        if v_col in info and str(info.get(v_col, "") or "").strip():
+            valuation_updates[v_col] = str(info[v_col]).strip()
+    est_val = str(info.get("estimated_value", "") or "").strip()
+    if est_val:
+        clean_ev = est_val.lstrip("$").replace(",", "").strip()
+        if clean_ev:
+            valuation_updates.setdefault("Rec_Sale_Price", clean_ev)
+            valuation_updates.setdefault("Min_Sale_Price", clean_ev)
+
+    raw_clear_cols = (
+        "Est_Grade",
+        "Est_PSA",
+        "Est_BGS",
+        "Centering_LR",
+        "Centering_TB",
+        "Sub_Centering",
+        "Sub_Corners",
+        "Sub_Edges",
+        "Sub_Surface",
+        "Corners_File",
+    )
+
+    updated_card_holder: dict = {}
+
+    def _mutate(df: pd.DataFrame) -> pd.DataFrame:
+        prev_df = df.copy()
+        mask = df["SKU"].astype(str).str.strip() == sku_str
+        if not mask.any():
+            return df
+        idx = df.index[mask][0]
+
+        for k, v in norm_graded.items():
+            if k in df.columns:
+                df.at[idx, k] = v
+        for c_col in raw_clear_cols:
+            if c_col in df.columns:
+                df.at[idx, c_col] = ""
+        if "Best_Grader" in df.columns:
+            df.at[idx, "Best_Grader"] = norm_graded["Grading_Company"]
+        if "Recommended_Action" in df.columns:
+            df.at[idx, "Recommended_Action"] = "GRADED SLAB"
+        for k, v in valuation_updates.items():
+            if k in df.columns:
+                df.at[idx, k] = v
+        for k, v in file_updates.items():
+            if k in df.columns:
+                df.at[idx, k] = v
+
+        synced_df, _ = sync_inventory_copy_numbers_and_files(df, previous_inv_df=prev_df)
+        s_mask = synced_df["SKU"].astype(str).str.strip() == sku_str
+        if s_mask.any():
+            s_idx = synced_df.index[s_mask][0]
+            if "Corners_File" in synced_df.columns:
+                synced_df.at[s_idx, "Corners_File"] = ""
+            updated_card_holder.update(synced_df.loc[s_idx].to_dict())
+        return synced_df
+
+    update_inventory_df_atomic(_mutate)
+
+    return {
+        "success": True,
+        "sku": sku_str,
+        "card": updated_card_holder,
+        "skipped_grading": True,
+        "skipped_corner_imaging": True,
+        "imageCacheBust": int(time.time() * 1000),
     }

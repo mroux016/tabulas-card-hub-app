@@ -56,7 +56,17 @@ from Core.parallel_inference import (
 # ==============================================================================
 # 0. CONSTANTS & DATA STRUCTURES
 # ==============================================================================
-VALID_CARD_SIZE_MODES = ("auto", "standard", "mini", "oversized")
+VALID_CARD_SIZE_MODES = ("auto", "standard", "mini", "oversized", "graded")
+GRADED_MANIFEST_COLUMNS = (
+    "Is_Graded",
+    "Grading_Company",
+    "Graded_Grade",
+    "Cert_Number",
+    "Graded_Subgrades",
+    "Cert_Lookup_URL",
+    "Slab_Verified",
+    "Skip_Label",
+)
 HOLDER_TYPES = ("penny_sleeve", "toploader", "semi_rigid", "flatbed")
 HOLDER_BADGE_CODES = {
     "penny_sleeve": "PS",
@@ -81,6 +91,12 @@ _EXPLICIT_SIDE_RE = re.compile(
     r"^(?P<base>.+?)[_\-\s](?P<side>F|B|FRONT|BACK)$",
     re.IGNORECASE,
 )
+_COMPACT_SIDE_RE = re.compile(
+    r"^(?P<base>.*?\d)(?P<side>[FB])$",
+    re.IGNORECASE,
+)
+_DOC_PAGE_ANY_RE = re.compile(r"^(?P<base>.+?\d)[_\-](?P<page>\d+)$")
+_DOC_PAGE_12_RE = re.compile(r"^(?P<base>.+?\d)[_\-](?P<side>[12])$")
 _TRAILING_NUM_RE = re.compile(r"^(?P<prefix>.*?)(?P<num>\d+)$")
 
 
@@ -276,16 +292,20 @@ def pair_scan_folder_inputs(
 ) -> tuple[list[ScanCardUnit], list[OrphanScanFile]]:
     """
     Scans a single incoming scan folder and pairs raw scanner outputs into `ScanCardUnit`s:
-      1. Legacy 2-page `.pdf` and flatbed-splitter `{stem}_FBCardNN.pdf` files.
-      2. Manually confirmed single-sided Front-only images (`paired_XXXX_FRONT_ONLY.<ext>`,
-         `*_FRONT_ONLY.<ext>`, or `paired_XXXX_FO.<ext>`) emitted with `back_path=None`
-         and `single_sided=True` (zero orphan flag).
-      3. Explicit `_F`/`_B` (or `-front`/`-back`, `_front`/`_back`, including manually
-         paired `paired_XXXX_F.<ext>` + `paired_XXXX_B.<ext>`) single-page `.png`/`.jpg`/`.jpeg`
-         pairs (same-extension first, then cross-extension fallback by exact base key).
-      4. Sequential single-page `.png` and `.jpg`/`.jpeg` pairs (`odd = Front`, `even = Back`),
-         grouped by `(ext_family, prefix)` and sorted naturally by integer suffix, with strict
-         orphan-file protection so a missing odd or even file NEVER shifts downstream pairs.
+      - Legacy 2-page `.pdf` and flatbed-splitter `{stem}_FBCardNN.pdf` files.
+      - Manually confirmed single-sided Front-only images (`paired_XXXX_FRONT_ONLY.<ext>`,
+        `*_FRONT_ONLY.<ext>`, or `paired_XXXX_FO.<ext>`) emitted with `back_path=None`
+        and `single_sided=True` (zero orphan flag).
+      - Priority 1 — Explicit `_F`/`_B` Document-Stem Pairing (case-insensitive):
+        separator-delimited (`_F`/`_B`, `-F`/`-B`, ` F`/` B`, `_Front`/`_Back`, `-Front`/`-Back`)
+        and compact digit-anchored PaperStream form (`PS_0001F` + `PS_0001B`), paired
+        deterministically by exact normalized document stem (same-extension first, then
+        cross-extension fallback).
+      - Priority 2 — Explicit `_1`/`_2` Document-Stem Pairing (`<stem_ending_in_digit>_1` + `_2`,
+        e.g. `PS_0001_1.png` + `PS_0001_2.png`) when that same base stem has no `_3` or higher.
+      - Priority 3 — Legacy Sequential Odd/Even Fallback (`odd = Front`, `even = Back`),
+        grouped by `(ext_family, prefix)` and sorted naturally by integer suffix, with strict
+        orphan-file protection so a missing odd or even file NEVER shifts downstream pairs.
     """
     folder = Path(folder_path)
     units: list[ScanCardUnit] = []
@@ -297,6 +317,8 @@ def pair_scan_folder_inputs(
     pdf_paths: list[Path] = []
     front_only_entries: list[tuple[str, str, Path]] = []
     explicit_groups: dict[tuple[str, str], dict[str, list[Path]]] = defaultdict(lambda: {"F": [], "B": []})
+    doc12_groups: dict[tuple[str, str], dict[str, list[Path]]] = defaultdict(lambda: {"F": [], "B": []})
+    remaining_images: list[tuple[str, Path]] = []
     sequential_groups: dict[tuple[str, str], list[tuple[int, Path]]] = defaultdict(list)
 
     for entry in sorted(folder.iterdir(), key=lambda p: _natural_sort_key(p.name)):
@@ -319,15 +341,15 @@ def pair_scan_folder_inputs(
         if re.search(r"_C$", entry.stem, re.IGNORECASE):
             continue
 
-        # 1. Check explicit Front-only confirmation (`paired_XXXX_FRONT_ONLY`, `*_FRONT_ONLY`, `paired_XXXX_FO`)
+        # 0. Check explicit Front-only confirmation (`paired_XXXX_FRONT_ONLY`, `*_FRONT_ONLY`, `paired_XXXX_FO`)
         m_fo = _EXPLICIT_FRONT_ONLY_RE.match(entry.stem)
         if m_fo:
             base_key = (m_fo.group("base") or m_fo.group("pbase") or "").strip().lower()
             front_only_entries.append((ext_family, base_key, entry))
             continue
 
-        # 2. Check explicit Front/Back side suffix (`_F`/`_B`, `-front`/`-back`, `_front`/`_back`)
-        m_side = _EXPLICIT_SIDE_RE.match(entry.stem)
+        # Priority 1: Explicit Front/Back side suffix (separator-delimited or compact digit-anchored F/B)
+        m_side = _EXPLICIT_SIDE_RE.match(entry.stem) or _COMPACT_SIDE_RE.match(entry.stem)
         if m_side:
             base_key = m_side.group("base").strip().lower()
             side_tok = m_side.group("side").strip().upper()
@@ -335,7 +357,31 @@ def pair_scan_folder_inputs(
             explicit_groups[(ext_family, base_key)][side_code].append(entry)
             continue
 
-        # 3. Sequential numeric suffix (`odd = Front`, `even = Back`)
+        remaining_images.append((ext_family, entry))
+
+    # Priority 2 pre-scan: disqualify any `<stem_ending_in_digit>[_-]<page>` base that has `_3` or higher
+    disqualified_doc_stems: set[str] = set()
+    for _ext_family, entry in remaining_images:
+        m_any = _DOC_PAGE_ANY_RE.match(entry.stem)
+        if m_any:
+            try:
+                page_num = int(m_any.group("page"))
+            except Exception:
+                page_num = 0
+            if page_num >= 3 or page_num == 0:
+                disqualified_doc_stems.add(m_any.group("base").strip().lower())
+
+    for ext_family, entry in remaining_images:
+        # Priority 2: Explicit `_1` / `_2` document-stem pairing (no `_3`+ for same stem)
+        m_p12 = _DOC_PAGE_12_RE.match(entry.stem)
+        if m_p12:
+            base_key = m_p12.group("base").strip().lower()
+            if base_key not in disqualified_doc_stems:
+                side_code = "F" if m_p12.group("side") == "1" else "B"
+                doc12_groups[(ext_family, base_key)][side_code].append(entry)
+                continue
+
+        # Priority 3: Legacy sequential odd/even fallback (`odd = Front`, `even = Back`)
         m_num = _TRAILING_NUM_RE.match(entry.stem)
         if m_num:
             prefix_key = m_num.group("prefix").lower()
@@ -377,63 +423,67 @@ def pair_scan_folder_inputs(
             )
         )
 
-    # Emit explicit `_F`/`_B` pairs (same-extension first, then cross-extension fallback by exact base_key)
-    leftover_explicit_f: dict[str, list[Path]] = defaultdict(list)
-    leftover_explicit_b: dict[str, list[Path]] = defaultdict(list)
+    def _emit_stem_side_groups(groups: dict[tuple[str, str], dict[str, list[Path]]]) -> None:
+        leftover_f: dict[str, list[Path]] = defaultdict(list)
+        leftover_b: dict[str, list[Path]] = defaultdict(list)
 
-    for (ext_family, base_key), sides in sorted(explicit_groups.items(), key=lambda kv: _natural_sort_key(kv[0][1])):
-        f_list = sorted(sides["F"], key=lambda p: _natural_sort_key(p.name))
-        b_list = sorted(sides["B"], key=lambda p: _natural_sort_key(p.name))
-        pair_n = min(len(f_list), len(b_list))
-        for i in range(pair_n):
-            fp = f_list[i]
-            bp = b_list[i]
-            holder = detect_holder_type(fp, parent_folder=folder)
-            units.append(
-                ScanCardUnit(
-                    unit_type="png_pair" if ext_family == "png" else "jpg_pair",
-                    front_path=fp,
-                    back_path=bp,
-                    source_key=f"{fp.name}+{bp.name}",
-                    holder_type=holder,
-                    scan_feed="flatbed" if holder == "flatbed" else "fanfold_0deg",
-                    numeric_index=_extract_trailing_int(base_key),
+        for (ext_family, base_key), sides in sorted(groups.items(), key=lambda kv: _natural_sort_key(kv[0][1])):
+            f_list = sorted(sides["F"], key=lambda p: _natural_sort_key(p.name))
+            b_list = sorted(sides["B"], key=lambda p: _natural_sort_key(p.name))
+            pair_n = min(len(f_list), len(b_list))
+            for i in range(pair_n):
+                fp = f_list[i]
+                bp = b_list[i]
+                holder = detect_holder_type(fp, parent_folder=folder)
+                units.append(
+                    ScanCardUnit(
+                        unit_type="png_pair" if ext_family == "png" else "jpg_pair",
+                        front_path=fp,
+                        back_path=bp,
+                        source_key=f"{fp.name}+{bp.name}",
+                        holder_type=holder,
+                        scan_feed="flatbed" if holder == "flatbed" else "fanfold_0deg",
+                        numeric_index=_extract_trailing_int(base_key),
+                    )
                 )
-            )
-        for fp in f_list[pair_n:]:
-            leftover_explicit_f[base_key].append(fp)
-        for bp in b_list[pair_n:]:
-            leftover_explicit_b[base_key].append(bp)
+            for fp in f_list[pair_n:]:
+                leftover_f[base_key].append(fp)
+            for bp in b_list[pair_n:]:
+                leftover_b[base_key].append(bp)
 
-    # Cross-extension explicit pairing fallback (e.g., paired_0001_F.png + paired_0001_B.jpg)
-    for base_key in sorted(set(leftover_explicit_f.keys()) | set(leftover_explicit_b.keys()), key=_natural_sort_key):
-        f_rem = sorted(leftover_explicit_f.get(base_key, []), key=lambda p: _natural_sort_key(p.name))
-        b_rem = sorted(leftover_explicit_b.get(base_key, []), key=lambda p: _natural_sort_key(p.name))
-        pair_n = min(len(f_rem), len(b_rem))
-        for i in range(pair_n):
-            fp = f_rem[i]
-            bp = b_rem[i]
-            f_fam = _IMAGE_EXT_TO_FAMILY.get(fp.suffix.lower(), "jpg")
-            holder = detect_holder_type(fp, parent_folder=folder)
-            units.append(
-                ScanCardUnit(
-                    unit_type="png_pair" if f_fam == "png" else "jpg_pair",
-                    front_path=fp,
-                    back_path=bp,
-                    source_key=f"{fp.name}+{bp.name}",
-                    holder_type=holder,
-                    scan_feed="flatbed" if holder == "flatbed" else "fanfold_0deg",
-                    numeric_index=_extract_trailing_int(base_key),
+        # Cross-extension fallback by exact base_key (e.g., paired_0001_F.png + paired_0001_B.jpg)
+        for base_key in sorted(set(leftover_f.keys()) | set(leftover_b.keys()), key=_natural_sort_key):
+            f_rem = sorted(leftover_f.get(base_key, []), key=lambda p: _natural_sort_key(p.name))
+            b_rem = sorted(leftover_b.get(base_key, []), key=lambda p: _natural_sort_key(p.name))
+            pair_n = min(len(f_rem), len(b_rem))
+            for i in range(pair_n):
+                fp = f_rem[i]
+                bp = b_rem[i]
+                f_fam = _IMAGE_EXT_TO_FAMILY.get(fp.suffix.lower(), "jpg")
+                holder = detect_holder_type(fp, parent_folder=folder)
+                units.append(
+                    ScanCardUnit(
+                        unit_type="png_pair" if f_fam == "png" else "jpg_pair",
+                        front_path=fp,
+                        back_path=bp,
+                        source_key=f"{fp.name}+{bp.name}",
+                        holder_type=holder,
+                        scan_feed="flatbed" if holder == "flatbed" else "fanfold_0deg",
+                        numeric_index=_extract_trailing_int(base_key),
+                    )
                 )
-            )
-        for fp in f_rem[pair_n:]:
-            orphans.append(OrphanScanFile(path=fp, reason="missing_explicit_back"))
-            if log_cb:
-                log_cb(f"  ⚠️ Orphan front scan (missing explicit back pair): {fp.name}")
-        for bp in b_rem[pair_n:]:
-            orphans.append(OrphanScanFile(path=bp, reason="missing_odd_front_for_even_back"))
-            if log_cb:
-                log_cb(f"  ⚠️ Orphan back scan (missing explicit front pair): {bp.name}")
+            for fp in f_rem[pair_n:]:
+                orphans.append(OrphanScanFile(path=fp, reason="missing_explicit_back"))
+                if log_cb:
+                    log_cb(f"  ⚠️ Orphan front scan (missing explicit back pair): {fp.name}")
+            for bp in b_rem[pair_n:]:
+                orphans.append(OrphanScanFile(path=bp, reason="missing_odd_front_for_even_back"))
+                if log_cb:
+                    log_cb(f"  ⚠️ Orphan back scan (missing explicit front pair): {bp.name}")
+
+    # Emit Priority 1 (`_F`/`_B` & compact `F`/`B`) and Priority 2 (`_1`/`_2` document stems)
+    _emit_stem_side_groups(explicit_groups)
+    _emit_stem_side_groups(doc12_groups)
 
     # Emit sequential odd/even pairs with strict orphan protection (zero downstream shift)
     for (ext_family, _prefix_key), raw_items in sorted(
@@ -829,7 +879,7 @@ def _call_with_supported_kwargs(fn: Callable, /, *args, **kwargs):
 
 
 def _normalize_card_size_mode(value: Any) -> str:
-    """Normalizes a user/API card_size setting into 'auto' | 'standard' | 'mini' | 'oversized'."""
+    """Normalizes a user/API card_size setting into 'auto' | 'standard' | 'mini' | 'oversized' | 'graded'."""
     s = str(value or "auto").strip().lower()
     if s in VALID_CARD_SIZE_MODES:
         return s
@@ -1113,6 +1163,10 @@ def process_scan_batch(
     flatbed_flip_mode: str = "auto",
     card_size: str = "auto",
     apply_uniform_crop: Optional[bool] = None,
+    is_graded_batch: bool = False,
+    cert_extractor_fn: Optional[Callable] = None,
+    cert_lookup_fn: Optional[Callable] = None,
+    enable_cert_lookup: bool = False,
     progress_callback: Optional[Callable[[int, int, dict], None]] = None,
     log_cb: Optional[Callable[[str], None]] = None,
     should_stop_cb: Optional[Callable[[], bool]] = None,
@@ -1243,9 +1297,10 @@ def process_scan_batch(
         if apply_uniform_crop is not None
         else bool(RUNTIME_CONFIG.get("batch_apply_uniform_crop", False))
     )
-    manifest_columns = list(BATCH_MANIFEST_COLUMNS) + (
-        ["Card_Size"] if "Card_Size" not in BATCH_MANIFEST_COLUMNS else []
-    )
+    manifest_columns = list(BATCH_MANIFEST_COLUMNS)
+    for _extra_col in ("Card_Size",) + GRADED_MANIFEST_COLUMNS:
+        if _extra_col not in manifest_columns:
+            manifest_columns.append(_extra_col)
     detect_card_size_fn = _resolve_detect_card_size_fn()
     _ensure_raw_backup_fn, _get_raw_path_fn, _apply_uniform_crop_fn = _resolve_deskew_crop_helpers()
 
@@ -1747,7 +1802,10 @@ def process_scan_batch(
                 except Exception:
                     size_confidence = 0.0
 
-            should_filter_by_size = explicit_card_size_override or (size_confidence >= 0.75)
+            should_filter_by_size = (
+                effective_card_size in ("standard", "mini", "oversized")
+                and (explicit_card_size_override or (size_confidence >= 0.75))
+            )
             if should_filter_by_size and not clean_locked_subset:
                 unit_root_df = filter_candidates_by_card_size(
                     active_root_df,
@@ -1850,6 +1908,127 @@ def process_scan_batch(
             matched_tmpl_back = id_res["Matched_Template_Back"]
             needs_rev = id_res["Needs_Review"]
 
+            # 5a. Graded Card / Slab Cert Detection & Optional Cert Lookup
+            cert_extract_res: dict[str, Any] = {}
+            cert_lookup_res: dict[str, Any] = {}
+            cert_detected = False
+            active_cert_extractor = cert_extractor_fn
+            if active_cert_extractor is None and (norm_card_size == "graded" or is_graded_batch):
+                try:
+                    from Core.graded_cards import extract_slab_cert_from_image as _lazy_cert_extractor
+                    if callable(_lazy_cert_extractor):
+                        active_cert_extractor = _lazy_cert_extractor
+                except Exception:
+                    active_cert_extractor = None
+
+            if callable(active_cert_extractor):
+                try:
+                    raw_ce = _call_with_supported_kwargs(
+                        active_cert_extractor,
+                        front_img,
+                        back_img=back_oriented,
+                        ocr_bundle=ocr_bundle,
+                    )
+                    if isinstance(raw_ce, dict):
+                        cert_extract_res = raw_ce
+                        cert_detected = bool(raw_ce.get("detected")) or bool(
+                            str(raw_ce.get("cert_number") or "").strip()
+                        )
+                except Exception as _ce_err:
+                    if log_cb:
+                        log_cb(f"  ⚠️ Slab cert extraction skipped for {unit.source_key}: {_ce_err}")
+
+            unit_is_graded = (norm_card_size == "graded") or bool(is_graded_batch) or cert_detected
+            grading_company = str(
+                cert_extract_res.get("company") or cert_extract_res.get("grading_company") or ""
+            ).strip()
+            graded_grade = str(cert_extract_res.get("grade") or "").strip()
+            cert_number = str(cert_extract_res.get("cert_number") or "").strip()
+            graded_subgrades_raw = cert_extract_res.get("subgrades")
+            cert_lookup_url = str(
+                cert_extract_res.get("cert_url") or cert_extract_res.get("cert_lookup_url") or ""
+            ).strip()
+            slab_verified = False
+            cert_est_value_str = ""
+
+            if unit_is_graded and cert_number and (callable(cert_lookup_fn) or enable_cert_lookup):
+                active_cert_lookup = cert_lookup_fn
+                if active_cert_lookup is None and enable_cert_lookup:
+                    try:
+                        from Core.graded_cards import lookup_graded_cert as _lazy_cert_lookup
+                        if callable(_lazy_cert_lookup):
+                            active_cert_lookup = _lazy_cert_lookup
+                    except Exception:
+                        active_cert_lookup = None
+                if callable(active_cert_lookup):
+                    try:
+                        raw_cl = active_cert_lookup(grading_company, cert_number)
+                        if isinstance(raw_cl, dict):
+                            cert_lookup_res = raw_cl
+                    except Exception as _cl_err:
+                        if log_cb:
+                            log_cb(
+                                f"  ⚠️ Cert lookup failed for {grading_company or 'SLAB'} #{cert_number}: {_cl_err}"
+                            )
+
+            if unit_is_graded:
+                effective_card_size = "graded"
+                if cert_lookup_res:
+                    lk_company = str(
+                        cert_lookup_res.get("company") or cert_lookup_res.get("grading_company") or ""
+                    ).strip()
+                    if lk_company:
+                        grading_company = lk_company
+                    lk_grade = str(cert_lookup_res.get("grade") or "").strip()
+                    if lk_grade:
+                        graded_grade = lk_grade
+                    if cert_lookup_res.get("subgrades") not in (None, "", {}, []):
+                        graded_subgrades_raw = cert_lookup_res.get("subgrades")
+                    lk_url = str(
+                        cert_lookup_res.get("cert_url")
+                        or cert_lookup_res.get("cert_lookup_url")
+                        or cert_lookup_res.get("url")
+                        or ""
+                    ).strip()
+                    if lk_url:
+                        cert_lookup_url = lk_url
+                    if "verified" in cert_lookup_res:
+                        slab_verified = bool(cert_lookup_res.get("verified"))
+                    else:
+                        slab_verified = bool(
+                            lk_url
+                            or lk_grade
+                            or cert_lookup_res.get("player")
+                            or cert_lookup_res.get("set_name")
+                        )
+                    lk_set = normalize_set_name(cert_lookup_res.get("set_name") or "")
+                    if lk_set:
+                        set_name = lk_set
+                    lk_cnum = str(cert_lookup_res.get("card_number") or "").strip().lstrip("#")
+                    if lk_cnum:
+                        cnum_str = lk_cnum
+                    lk_player = str(cert_lookup_res.get("player") or "").strip()
+                    if lk_player:
+                        player_name = lk_player
+                    lk_var = str(cert_lookup_res.get("variety") or cert_lookup_res.get("subset") or "").strip()
+                    if lk_var:
+                        chosen_sub = lk_var
+                    lk_est = cert_lookup_res.get("estimated_value")
+                    if lk_est not in (None, ""):
+                        try:
+                            est_f = float(str(lk_est).replace("$", "").replace(",", "").strip())
+                            if est_f > 0:
+                                cert_est_value_str = f"{est_f:.2f}"
+                        except Exception:
+                            pass
+
+            if isinstance(graded_subgrades_raw, (dict, list)):
+                graded_subgrades_str = (
+                    json.dumps(graded_subgrades_raw, ensure_ascii=False) if graded_subgrades_raw else ""
+                )
+            else:
+                graded_subgrades_str = str(graded_subgrades_raw or "").strip()
+
             # 5b. Post-ID Card-Size Family Guard & Mini Back-Variation Disambiguation
             if should_filter_by_size and not clean_locked_subset and valid_subsets:
                 filtered_valid_subs = filter_candidates_by_card_size(
@@ -1935,6 +2114,8 @@ def process_scan_batch(
             f_fname, b_fname, c_fname = build_card_image_filenames(
                 set_name, chosen_sub, cnum_str, player_name, sku_str, ext=out_ext
             )
+            if unit_is_graded:
+                c_fname = ""
 
             # Stamp canonical Section-1 batch_geometry envelope metadata
             card_batch_geom["schema_version"] = 1
@@ -1943,6 +2124,7 @@ def process_scan_batch(
             card_batch_geom["holder_type"] = unit.holder_type
             card_batch_geom["card_size"] = effective_card_size
             card_batch_geom["Card_Size"] = effective_card_size
+            card_batch_geom["is_graded"] = bool(unit_is_graded)
             card_batch_geom["card_size_detection"] = size_info
             card_batch_geom["scan_feed"] = str(card_batch_geom.get("scan_feed") or resolved_scan_feed)
             card_batch_geom["source_unit_type"] = unit.unit_type
@@ -2016,29 +2198,43 @@ def process_scan_batch(
                 if uniform_crop_meta:
                     card_batch_geom["uniform_crop"] = uniform_crop_meta
 
-            # 6b. Pre-Grading with Pre-Rotation Geometry & Sidecar Persistence
-            diag_path = vg.get_grading_diagnostics_path(
-                sku=sku_str,
-                target_type="batch",
-                batch_name=batch_name,
-                front_file=f_fname,
-            )
-            grade_info = _call_with_supported_kwargs(
-                vg.estimate_card_pregrade,
-                working_front_img,
-                working_back_img,
-                front_box=working_front_box_px,
-                back_box=working_back_box_px,
-                batch_geometry=card_batch_geom,
-                diagnostics_path=diag_path,
-                sku=sku_str,
-                front_file=f_fname,
-                back_file=b_fname,
-                front_patch_tokens=id_res.get("front_patch_tokens"),
-                card_meta={"set_name": set_name, "subset": chosen_sub, "card_size": effective_card_size},
-            )
+            # 6b. Pre-Grading with Pre-Rotation Geometry & Sidecar Persistence (SKIPPED for graded slabs)
+            if unit_is_graded:
+                grade_info = {
+                    "Est_Grade": "",
+                    "Est_PSA": "",
+                    "Est_BGS": "",
+                    "Centering_LR": "",
+                    "Centering_TB": "",
+                    "Sub_Centering": "",
+                    "Sub_Corners": "",
+                    "Sub_Edges": "",
+                    "Sub_Surface": "",
+                    "Grading_Notes": "Graded slab — raw pre-grading skipped",
+                }
+            else:
+                diag_path = vg.get_grading_diagnostics_path(
+                    sku=sku_str,
+                    target_type="batch",
+                    batch_name=batch_name,
+                    front_file=f_fname,
+                )
+                grade_info = _call_with_supported_kwargs(
+                    vg.estimate_card_pregrade,
+                    working_front_img,
+                    working_back_img,
+                    front_box=working_front_box_px,
+                    back_box=working_back_box_px,
+                    batch_geometry=card_batch_geom,
+                    diagnostics_path=diag_path,
+                    sku=sku_str,
+                    front_file=f_fname,
+                    back_file=b_fname,
+                    front_patch_tokens=id_res.get("front_patch_tokens"),
+                    card_meta={"set_name": set_name, "subset": chosen_sub, "card_size": effective_card_size},
+                )
 
-            # 7. Background Atomic Image Saving (Raw Original Backup FIRST, then working Front/Back + Corners)
+            # 7. Background Atomic Image Saving (Raw Original Backup FIRST, then working Front/Back + optional Corners)
             def _save_card_images_bg(
                 f_raw_im,
                 b_raw_im,
@@ -2048,7 +2244,7 @@ def process_scan_batch(
                 bb,
                 fp: Path,
                 bp: Path,
-                cp: Path,
+                cp: Optional[Path],
                 save_ext: str,
             ):
                 try:
@@ -2061,8 +2257,9 @@ def process_scan_batch(
                     else:
                         _atomic_save_pil_image(f_work_im, fp, fmt="JPEG", quality=94)
                         _atomic_save_pil_image(b_work_im, bp, fmt="JPEG", quality=94)
-                    c_im = vg.build_corners_inspection_sheet(f_work_im, b_work_im, front_box=fb, back_box=bb)
-                    _atomic_save_pil_image(c_im, cp, fmt="JPEG", quality=92)
+                    if cp is not None:
+                        c_im = vg.build_corners_inspection_sheet(f_work_im, b_work_im, front_box=fb, back_box=bb)
+                        _atomic_save_pil_image(c_im, cp, fmt="JPEG", quality=92)
                 except Exception:
                     pass
 
@@ -2077,7 +2274,7 @@ def process_scan_batch(
                     working_back_box_px,
                     out_dir / f_fname,
                     out_dir / b_fname,
-                    out_dir / c_fname,
+                    None if unit_is_graded else (out_dir / c_fname),
                     out_ext,
                 )
             )
@@ -2103,9 +2300,13 @@ def process_scan_batch(
                 "Copy_Number": str(copy_num),
                 **grade_info,
                 "Raw_Price": "",
-                "Valuation_Source": "Uncomped",
+                "Valuation_Source": (
+                    (f"{grading_company} Cert Lookup" if grading_company else "Cert Lookup")
+                    if (unit_is_graded and cert_est_value_str)
+                    else "Uncomped"
+                ),
                 "Min_Sale_Price": "",
-                "Rec_Sale_Price": "",
+                "Rec_Sale_Price": cert_est_value_str if unit_is_graded else "",
                 "PSA_9_Price": "",
                 "BGS_9_5_Price": "",
                 "PSA_10_Price": "",
@@ -2113,9 +2314,9 @@ def process_scan_batch(
                 "Est_Graded_BGS": "",
                 "EV_PSA": "",
                 "EV_BGS": "",
-                "Best_Grader": "RAW",
+                "Best_Grader": (grading_company or "GRADED") if unit_is_graded else "RAW",
                 "Max_Net_Gain": "",
-                "Recommended_Action": "LIST RAW",
+                "Recommended_Action": "GRADED SLAB" if unit_is_graded else "LIST RAW",
                 "Template_Similarity": f"{tmpl_sim:.3f}",
                 "Top_3_Template_Candidates": top3_str,
                 "Valid_Checklist_Subsets": " | ".join(valid_subsets[:20]),
@@ -2123,7 +2324,7 @@ def process_scan_batch(
                 "OCR_Signals": ocr_reasons,
                 "Front_File": f_fname,
                 "Back_File": b_fname,
-                "Corners_File": c_fname,
+                "Corners_File": "" if unit_is_graded else c_fname,
                 "Matched_Template_Front": matched_tmpl_front,
                 "Matched_Template_Back": matched_tmpl_back,
                 "Source_Batch": batch_name,
@@ -2131,14 +2332,23 @@ def process_scan_batch(
                 "Date_Added": now_str,
                 "Label_Printed": "False",
                 "Manual_Override": "",
-                "Card_Size": effective_card_size,
+                "Card_Size": "graded" if unit_is_graded else effective_card_size,
+                "Is_Graded": "True" if unit_is_graded else "False",
+                "Grading_Company": grading_company if unit_is_graded else "",
+                "Graded_Grade": graded_grade if unit_is_graded else "",
+                "Cert_Number": cert_number if unit_is_graded else "",
+                "Graded_Subgrades": graded_subgrades_str if unit_is_graded else "",
+                "Cert_Lookup_URL": cert_lookup_url if unit_is_graded else "",
+                "Slab_Verified": ("True" if slab_verified else "False") if unit_is_graded else "False",
+                "Skip_Label": "True" if unit_is_graded else "False",
             }
-            roi_info = compute_tier_aware_roi_and_recommendation(
-                base_rec,
-                tiers_data=tiers_data_batch,
-                pricing_cfg=pricing_cfg_batch,
-            )
-            base_rec.update(roi_info)
+            if not unit_is_graded:
+                roi_info = compute_tier_aware_roi_and_recommendation(
+                    base_rec,
+                    tiers_data=tiers_data_batch,
+                    pricing_cfg=pricing_cfg_batch,
+                )
+                base_rec.update(roi_info)
             records.append(base_rec)
             batch_geometry_manifest[sku_str] = card_batch_geom
             processed_unit_map[unit.source_key.lower()] = sku_str
