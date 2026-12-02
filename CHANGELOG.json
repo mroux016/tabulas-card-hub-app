@@ -3,6 +3,26 @@
   "product": "Tabulas Card Hub",
   "releases": [
     {
+      "version": "0.27.0-beta.4",
+      "date": "2026-12-01",
+      "title": "Marketplace Automation Foundation: Pluggable Connectors, Listing Queue & Scheduler, Auto-Repricing Engine, and CollX Messaging Hub",
+      "summary": "Lays a manual-control-first, 100% sandbox-safe Marketplace Automation foundation for eBay, Card Dealer Pro, CollX, and custom marketplaces (COMC, Fanatics Collect, MySlabs, Whatnot), complete with a unified action queue & drop scheduler, current-state auto-repricing preview engine, and a CollX buyer messaging hub with anti-spam guardrails and companion JSON export.",
+      "sections": {
+        "Features & Improvements": [
+          "Pluggable Marketplace Connector Architecture (Core/marketplace_hub.py): Added BaseMarketplaceConnector contract and offline sandbox adapters for eBay (Official Inventory/Offer API), Card Dealer Pro (CSV/Selenium Sync), CollX (Companion Queue), and user-defined custom marketplaces with atomic marketplace_config.json persistence, masked credential storage, and secret preservation.",
+          "Unified Action Queue, Scheduler & Dry-Run Dispatcher (Core/marketplace_hub.py & /api/marketplace/*): Added atomic marketplace_queue.json supporting post, refresh, reprice, and delist actions with manual approval gating, future scheduled-drop enforcement, pause/cancel/delete controls, and structured dry-run dispatch simulation with audit logging.",
+          "Current-State Auto-Repricing Preview Engine (POST /api/marketplace/reprice-preview): Evaluates active Raw and Graded inventory against Sprint 3 manual/comp valuation overrides without mutating inventory, applying configurable markup %, minimum floor price protection, and minimum delta % thresholds.",
+          "CollX Messaging Hub & Anti-Spam Guardrails (Core/collx_messaging.py & /api/marketplace/collx/messages): Added atomic collx_messaging.json seeded with 5 reusable templates, safe placeholder rendering, daily send caps, buyer dedupe cooldown windows, overnight/daytime quiet hours, manual approval outbox, dry-run dispatch simulator, and companion automation JSON batch export."
+        ],
+        "UI & Workflow": [
+          "Sales Hub -> Marketplace Automation Workspace: Added a dedicated Marketplace Automation workspace with a top Sandbox / Dry-Run status bar and 4 sub-views — Platforms & Connections (cards, toggles, rules/credentials drawer, and + Add Marketplace preset modal), Queue & Scheduler, Auto-Repricing Engine, and CollX Messaging Hub (template editor with clickable placeholder chips, live rendered preview, guardrails bar, approval outbox, one-click copy, and companion JSON export)."
+        ],
+        "Bug Fixes": [
+          "Enforced Sandbox / Dry-Run mode and Manual Approval defaults across all built-in and newly created custom marketplace connectors so queued actions and CollX buyer outreach can never trigger unintended live dispatches."
+        ]
+      }
+    },
+    {
       "version": "0.27.0-beta.3",
       "date": "2026-12-01",
       "title": "Bookkeeping Inventory Assets & Balance Sheet, Grading Recommendation Filters & Badge Relocation, and Atomic Draft Deletion",

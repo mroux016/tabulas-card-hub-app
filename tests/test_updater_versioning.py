@@ -38,9 +38,10 @@ def test_app_version_single_source_of_truth_from_changelog_json():
     manifest = app_version.load_changelog_manifest()
     assert isinstance(manifest, dict)
     releases = app_version.get_local_releases()
-    assert len(releases) >= 13
+    assert len(releases) >= 14
 
     versions = [r["version"] for r in releases]
+    assert "0.27.0-beta.4" in versions
     assert "0.27.0-beta.3" in versions
     assert "0.27.0-beta.2" in versions
     assert "0.27.0-beta.1" in versions
@@ -51,9 +52,11 @@ def test_app_version_single_source_of_truth_from_changelog_json():
     assert versions[0] == app_version.APP_VERSION
 
     info = app_version.get_current_version_info()
-    assert info["version"] == app_version.APP_VERSION == "0.27.0-beta.3"
+    assert info["version"] == app_version.APP_VERSION == "0.27.0-beta.4"
     assert info["date"] == app_version.APP_RELEASE_DATE == "2026-12-01"
     assert updater.__version__ == app_version.APP_VERSION
+    assert "Core/marketplace_hub.py" in updater.TRACKED_APP_FILES
+    assert "Core/collx_messaging.py" in updater.TRACKED_APP_FILES
     assert "Features & Improvements" in info["sections"]
     assert "UI & Workflow" in info["sections"]
     assert "Bug Fixes" in info["sections"]
