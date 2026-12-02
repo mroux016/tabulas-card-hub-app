@@ -2014,6 +2014,27 @@ def commit_batch_to_inventory(
     archive_warning_str = "; ".join(w for w in archive_warnings if w)
     archived_ok = bool(move_images_and_archive and archived_batch and not archive_warning_str)
 
+    # Refresh visual pipeline caches after committing batch rows & images (non-blocking)
+    try:
+        committed_sets_v1: list[str] = []
+        if "Set" in df.columns and not df.empty:
+            seen_s1: set[str] = set()
+            for raw_s in df["Set"].tolist():
+                sv = normalize_set_name(raw_s)
+                if sv and sv.lower() not in seen_s1:
+                    seen_s1.add(sv.lower())
+                    committed_sets_v1.append(sv)
+        from Core.vision_grader import invalidate_all_visual_caches
+
+        invalidate_all_visual_caches(
+            reason="batch_commit",
+            changed_sets=committed_sets_v1 or None,
+            purge_disk_caches=True,
+        )
+        print(f"  🔄 Visual pipeline caches refreshed for {committed_sets_v1 or ['all sets']}")
+    except Exception:
+        pass
+
     return {
         "committed_cards": len(df),
         "moved_images": moved_img_count,
@@ -2790,6 +2811,28 @@ def commit_batch_to_inventory_v2(
     except Exception as proto_outer_err:
         if log_cb:
             log_cb(f"  [!] Warning: Prototype self-learning loop skipped: {proto_outer_err}")
+
+    # Refresh visual pipeline caches after committing batch rows & images (non-blocking)
+    try:
+        committed_sets_v2: list[str] = []
+        seen_s2: set[str] = set()
+        for r_item in new_rows:
+            sv = normalize_set_name(r_item.get("Set"))
+            if sv and sv.lower() not in seen_s2:
+                seen_s2.add(sv.lower())
+                committed_sets_v2.append(sv)
+        from Core.vision_grader import invalidate_all_visual_caches
+
+        invalidate_all_visual_caches(
+            reason="batch_commit",
+            changed_sets=committed_sets_v2 or None,
+            purge_disk_caches=True,
+        )
+        if log_cb:
+            log_cb(f"  🔄 Visual pipeline caches refreshed for {committed_sets_v2 or ['all sets']}")
+    except Exception as vis_err:
+        if log_cb:
+            log_cb(f"  [!] Warning: Visual pipeline cache refresh skipped: {vis_err}")
 
     sales_strategy_res = None
     if recalculate_sales_strategy:

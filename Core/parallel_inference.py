@@ -1561,10 +1561,11 @@ def classify_subset_size_family(subset_name: str, set_name: str = "") -> str:
 def filter_candidates_by_card_size(
     candidates: Any,
     effective_card_size: str,
-    size_confidence: float = 1.0,
+    size_confidence: float = 0.0,
     explicit_override: bool = False,
     subset_col: str = "Subset",
     set_col: str = "Set",
+    set_name: str = "",
 ) -> Any:
     """
     Filters candidate checklist rows / dicts / subset names by physical card size family.
@@ -1576,12 +1577,15 @@ def filter_candidates_by_card_size(
     - ``"standard"``: excludes Mini-only and Oversized-only subsets when standard
       candidates exist.
     - ``"oversized"``: restricts to Oversized subsets when any exist.
+    - Optional ``set_name`` provides set context for plain subset strings or dicts
+      lacking ``set_col`` (e.g. ``2024 Topps 206`` -> ``["Base", "Piedmont Back"]``).
     """
     eff = str(effective_card_size or "auto").strip().lower()
     if eff not in ("mini", "standard", "oversized"):
         return candidates
     if not explicit_override and float(size_confidence or 0.0) < 0.75:
         return candidates
+    fallback_set = str(set_name or "").strip()
 
     # 1. pandas DataFrame support
     if hasattr(candidates, "iterrows") and hasattr(candidates, "columns"):
@@ -1596,7 +1600,9 @@ def filter_candidates_by_card_size(
         mask: list[bool] = []
         for _, row in candidates.iterrows():
             sub_val = str(row.get(active_sub_col, "") or "")
-            set_val = str(row.get(set_col, "") or "") if has_set_col else ""
+            set_val = str(row.get(set_col, "") or "").strip() if has_set_col else ""
+            if not set_val:
+                set_val = fallback_set
             fam = classify_subset_size_family(sub_val, set_val)
             mask.append(fam == eff)
 
@@ -1618,10 +1624,10 @@ def filter_candidates_by_card_size(
                     or item.get("subset_name")
                     or ""
                 )
-                set_val = str(item.get(set_col) or item.get("set_name") or item.get("set") or "")
+                set_val = str(item.get(set_col) or item.get("set_name") or item.get("set") or fallback_set or "")
             else:
                 sub_val = str(item or "")
-                set_val = ""
+                set_val = fallback_set
             if classify_subset_size_family(sub_val, set_val) == eff:
                 filtered.append(item)
         return filtered if filtered else list(candidates)
@@ -1904,22 +1910,36 @@ def disambiguate_mini_back_variation(
             dedup_cands.append(s_c)
 
     if not dedup_cands:
-        return {"best_subset": "", "scores": {}, "confidence": 0.0, "used_back_templates": False}
+        return {
+            "best_subset": "",
+            "recommended_subset": "",
+            "method": "none",
+            "scores": {},
+            "confidence": 0.0,
+            "used_back_templates": False,
+            "reason": "no_candidates",
+        }
     if len(dedup_cands) == 1:
         return {
             "best_subset": dedup_cands[0],
+            "recommended_subset": dedup_cands[0],
+            "method": "none",
             "scores": {dedup_cands[0]: 1.0},
             "confidence": 1.0,
             "used_back_templates": False,
+            "reason": "single_candidate",
         }
 
     q_rgb = _load_rgb_image_any(back_img)
     if q_rgb is None or q_rgb.size == 0:
         return {
             "best_subset": dedup_cands[0],
+            "recommended_subset": dedup_cands[0],
+            "method": "none",
             "scores": {c: 0.0 for c in dedup_cands},
             "confidence": 0.0,
             "used_back_templates": False,
+            "reason": "invalid_back_image",
         }
 
     q_sig = _extract_back_visual_signature(q_rgb)
@@ -1957,40 +1977,117 @@ def disambiguate_mini_back_variation(
         confidence = round(float(np.clip(0.55 * top_s + 0.45 * min(1.0, margin * 4.0), 0.0, 1.0)), 4)
         return {
             "best_subset": best_sub,
+            "recommended_subset": best_sub,
+            "method": "back_template",
             "scores": scores,
             "confidence": confidence,
             "used_back_templates": True,
+            "reason": f"back_template_match({best_sub}={top_s:.3f}, margin={margin:.3f})",
         }
 
-    # Heuristic color/border-tone fallback when no back reference templates are available
+    # Upgraded border/color/emblem heuristic fallback when no TCDB back templates are available
+    resized_h = cv2.resize(q_rgb, (96, 144), interpolation=cv2.INTER_AREA)
+    hsv_h = cv2.cvtColor(resized_h, cv2.COLOR_RGB2HSV)
+    gray_h = cv2.cvtColor(resized_h, cv2.COLOR_RGB2GRAY).astype(np.float32) / 255.0
+    hh, ww = resized_h.shape[:2]
+    bh = max(4, int(round(hh * 0.12)))
+    bw = max(4, int(round(ww * 0.12)))
+
+    border_mask = np.zeros((hh, ww), dtype=bool)
+    border_mask[:bh, :] = True
+    border_mask[hh - bh :, :] = True
+    border_mask[:, :bw] = True
+    border_mask[:, ww - bw :] = True
+
+    b_rgb = resized_h[border_mask].astype(np.float32)
+    b_hsv = hsv_h[border_mask].astype(np.float32)
+    br_m, bg_m, bb_m = float(b_rgb[:, 0].mean()), float(b_rgb[:, 1].mean()), float(b_rgb[:, 2].mean())
+
+    # Outer border signals (Gold Border, Black Border)
+    black_border_score = float(np.mean((b_hsv[:, 2] <= 75.0) & (b_hsv[:, 1] <= 120.0)))
+    gold_border_score = float(
+        np.mean(
+            (b_hsv[:, 0] >= 12.0)
+            & (b_hsv[:, 0] <= 38.0)
+            & (b_hsv[:, 1] >= 75.0)
+            & (b_hsv[:, 2] >= 105.0)
+        )
+    )
+    gold_rgb_bias = max(0.0, ((br_m + bg_m) * 0.5 - bb_m) / 180.0)
+    gold_signal = float(np.clip(0.65 * gold_border_score + 0.35 * gold_rgb_bias, 0.0, 1.0))
+
+    # Global back tone signals (Brooklyn Red, A&G Back warm sepia + emblem density, neutral Mini Base)
     mean_rgb = q_sig["mean_rgb"]
     r_m, g_m, b_m = float(mean_rgb[0]), float(mean_rgb[1]), float(mean_rgb[2])
-    red_bias = max(0.0, (r_m - max(g_m, b_m)) / 255.0)
-    warm_sepia = max(0.0, ((r_m + g_m) * 0.5 - b_m) / 255.0)
-    light_neutral = max(0.0, 1.0 - (max(r_m, g_m, b_m) - min(r_m, g_m, b_m)) / 255.0)
+    red_bias = float(np.clip((r_m - max(g_m, b_m)) / 140.0, 0.0, 1.0))
+    warm_sepia = float(np.clip(((r_m + g_m) * 0.5 - b_m) / 110.0, 0.0, 1.0))
+    light_neutral = float(
+        np.clip(
+            (1.0 - (max(r_m, g_m, b_m) - min(r_m, g_m, b_m)) / 180.0) * (min(r_m, g_m, b_m) / 200.0),
+            0.0,
+            1.0,
+        )
+    )
+
+    # Central decorative emblem edge density (A&G Back has ornate central crest/ad vs sparse text)
+    center_gray = gray_h[int(hh * 0.22) : int(hh * 0.78), int(ww * 0.18) : int(ww * 0.82)]
+    gx_c = cv2.Sobel(center_gray, cv2.CV_32F, 1, 0, ksize=3)
+    gy_c = cv2.Sobel(center_gray, cv2.CV_32F, 0, 1, ksize=3)
+    emblem_density = float(np.clip(np.mean(np.hypot(gx_c, gy_c)) * 2.4, 0.0, 1.0))
 
     for cand in dedup_cands:
         cl = cand.lower()
-        if "brooklyn" in cl:
-            sc = 0.40 + 0.50 * red_bias
+        if "gold" in cl and "border" in cl:
+            sc = 0.25 + 0.65 * gold_signal - 0.25 * black_border_score - 0.15 * red_bias
+        elif "black" in cl and "border" in cl:
+            sc = 0.25 + 0.68 * black_border_score - 0.25 * gold_signal - 0.15 * red_bias
+        elif "brooklyn" in cl:
+            sc = 0.28 + 0.62 * red_bias - 0.20 * black_border_score
         elif "a&g" in cl or "a & g" in cl:
-            sc = 0.40 + 0.45 * warm_sepia
+            sc = 0.30 + 0.42 * warm_sepia + 0.22 * emblem_density - 0.25 * red_bias - 0.25 * black_border_score
         elif "no number" in cl:
-            sc = 0.35 + 0.30 * light_neutral
+            sc = 0.28 + 0.32 * light_neutral - 0.20 * red_bias - 0.20 * black_border_score
         else:
-            sc = 0.42 + 0.35 * light_neutral
-        scores[cand] = round(float(np.clip(sc, 0.0, 0.90)), 4)
+            # Ordinary Mini / Mini Base: high light_neutral, low border/red/emblem anomalies
+            sc = (
+                0.34
+                + 0.44 * light_neutral
+                - 0.22 * red_bias
+                - 0.25 * black_border_score
+                - 0.22 * gold_signal
+                - 0.14 * emblem_density
+            )
+        scores[cand] = round(float(np.clip(sc, 0.05, 0.92)), 4)
 
     ranked = sorted(scores.items(), key=lambda kv: kv[1], reverse=True)
     best_sub, top_s = ranked[0]
     second_s = ranked[1][1] if len(ranked) > 1 else 0.0
     margin = max(0.0, top_s - second_s)
-    confidence = round(float(np.clip(0.35 * top_s + 0.45 * min(1.0, margin * 3.0), 0.0, 0.65)), 4)
+
+    if margin >= 0.04 or (top_s >= 0.52 and margin >= 0.025):
+        confidence = round(
+            float(np.clip(0.45 + 0.16 * min(1.0, margin * 3.5) + 0.08 * max(0.0, top_s - 0.45), 0.45, 0.65)),
+            4,
+        )
+        method = "border_color_heuristic"
+        reason = (
+            f"border_color_heuristic({best_sub}={top_s:.3f}, margin={margin:.3f}, "
+            f"gold={gold_signal:.2f}, black={black_border_score:.2f}, red={red_bias:.2f}, "
+            f"sepia={warm_sepia:.2f}, emblem={emblem_density:.2f})"
+        )
+    else:
+        confidence = round(float(np.clip(0.25 * top_s + 0.25 * margin, 0.0, 0.35)), 4)
+        method = "none"
+        reason = f"inconclusive_heuristic(top={best_sub}:{top_s:.3f}, margin={margin:.3f})"
+
     return {
         "best_subset": best_sub,
+        "recommended_subset": best_sub,
+        "method": method,
         "scores": scores,
         "confidence": confidence,
         "used_back_templates": False,
+        "reason": reason,
     }
 
 

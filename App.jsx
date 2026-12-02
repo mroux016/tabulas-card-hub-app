@@ -1,7 +1,7 @@
 // @ts-nocheck
 import React, { useState, useEffect, useMemo, useRef } from 'react';
 
-const APP_VERSION = '0.27.0-beta.7';
+const APP_VERSION = '0.27.0-beta.8';
 
 function isCardGradedRow(card) {
   if (!card || typeof card !== 'object') return false;
@@ -4083,6 +4083,24 @@ function GradingDeepDiveStudio({
                   🛡️ Sleeve
                 </span>
               )}
+              {(() => {
+                const activePrior = (sideCent?.learned_prior_applied?.active ? sideCent.learned_prior_applied : null)
+                  || (diagnostics?.learned_prior_applied?.active ? diagnostics.learned_prior_applied : null);
+                if (!activePrior) return null;
+                const priorFields = Array.isArray(activePrior.fields_applied) && activePrior.fields_applied.length > 0
+                  ? activePrior.fields_applied.join(', ')
+                  : 'centering';
+                const priorBucket = String(activePrior.bucket || 'Set Prior');
+                const priorSamples = Number(activePrior.sample_count || 0);
+                return (
+                  <span
+                    title={`Learned Prior Active (${priorBucket}) — ${priorSamples} explicit edit(s) | Applied: ${priorFields}`}
+                    className="px-2 py-0.5 rounded-lg bg-violet-950/85 border border-violet-500/70 text-violet-200 text-[10px] font-semibold"
+                  >
+                    🧠 Learned Prior Active ({priorBucket}, {priorSamples} {priorSamples === 1 ? 'edit' : 'edits'})
+                  </span>
+                );
+              })()}
             </div>
 
             <div className="flex flex-wrap items-center gap-1 text-[11px]">
@@ -11096,6 +11114,7 @@ export default function App() {
   const [ingestParallelHeavy, setIngestParallelHeavy] = useState(false);
   const [ingestAutoSplitFlatbed, setIngestAutoSplitFlatbed] = useState(true);
   const [ingestCardSightFb, setIngestCardSightFb] = useState(true);
+  const [ingestAutoCrop, setIngestAutoCrop] = useState(true);
   const [pendingSplitterReviews, setPendingSplitterReviews] = useState([]);
   const [splitterLearningProfile, setSplitterLearningProfile] = useState(null);
   const [showSplitterStudio, setShowSplitterStudio] = useState(false);
@@ -12298,6 +12317,16 @@ export default function App() {
   const [orphanDragging, setOrphanDragging] = useState(false);
   const orphanDragStartRef = useRef({ x: 0, y: 0, panX: 0, panY: 0 });
   const [rateLearnerStats, setRateLearnerStats] = useState({ endpoints: [], totalSaved404Probes: 0, stateFile: '' });
+  const [gradingLearningStatus, setGradingLearningStatus] = useState(null);
+  const [gradingLearningLoading, setGradingLearningLoading] = useState(false);
+  const refreshGradingLearningStatus = () => {
+    setGradingLearningLoading(true);
+    fetch(`${NODE_API_BASE}/grading/learning-status`)
+      .then((r) => r.json())
+      .then((d) => { if (d && d.success !== false) setGradingLearningStatus(d); })
+      .catch(() => {})
+      .finally(() => setGradingLearningLoading(false));
+  };
   const [settingsLayout, setSettingsLayout] = useState({
     skins: { collapsed: false, wide: false },
     alerts: { collapsed: false, wide: false },
@@ -13056,6 +13085,7 @@ export default function App() {
         .catch(() => {});
       if (devMode) {
         fetch(`${NODE_API_BASE}/rate-learner`).then((r) => r.json()).then((rl) => rl && setRateLearnerStats(rl)).catch(() => {});
+        refreshGradingLearningStatus();
       }
     }
   }, [activePage, devMode]);
@@ -16407,6 +16437,13 @@ export default function App() {
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <h2 className="text-sm font-bold text-white">📥 Batch Scan Processor ({incomingScans.length} Incoming Folder(s))</h2>
                       <div className="flex flex-wrap items-center gap-3 text-[11px] text-slate-300">
+                        <label
+                          className="flex items-center gap-1.5 cursor-pointer"
+                          title="Automatically crops scans to physical card edges + breathable margin while preserving full-frame raw scans in _Raw_Originals/ for one-click revert"
+                        >
+                          <input type="checkbox" checked={ingestAutoCrop} onChange={(e) => setIngestAutoCrop(e.target.checked)} />
+                          ✂️ Auto-Crop Cards (Revertible)
+                        </label>
                         <label className="flex items-center gap-1.5 cursor-pointer">
                           <input type="checkbox" checked={ingestParallelHeavy} onChange={(e) => setIngestParallelHeavy(e.target.checked)} />
                           Parallel-Heavy Stack
@@ -16570,6 +16607,7 @@ export default function App() {
                             locked_set: preselectSet.includes('Mixed') ? '' : preselectSet,
                             locked_subset: preselectSubset.includes('Auto-Detect') ? '' : preselectSubset,
                             card_size: preselectCardSize,
+                            apply_uniform_crop: ingestAutoCrop,
                             parallel_heavy_mode: ingestParallelHeavy,
                             auto_split_flatbed: ingestAutoSplitFlatbed,
                             enable_cardsight_fallback: ingestCardSightFb,
@@ -23616,6 +23654,115 @@ export default function App() {
                       </div>
                     )}
                   </div>
+
+                  {/* SECTION 6: CENTERING & CORNER LEARNING INSPECTOR */}
+                  <div className={`${skin.cardBg} border border-violet-500/35 rounded-2xl p-4 space-y-3`}>
+                    <div className="flex flex-wrap items-start justify-between gap-2">
+                      <div className="space-y-1">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <h3 className="text-xs font-extrabold text-violet-300 uppercase tracking-wide">🧠 6. Centering &amp; Corner Learning Inspector</h3>
+                          {impactBadge('readonly')}
+                        </div>
+                        <p className="text-[11px] text-slate-300 bg-violet-950/55 border border-violet-500/40 rounded-lg px-2.5 py-1.5">
+                          🛡️ {gradingLearningStatus?.policy || 'Untouched cards are never assumed perfect or used for training — only your explicit centering, corner, and defect-flag edits teach the model.'}
+                        </p>
+                      </div>
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          disabled={gradingLearningLoading}
+                          onClick={refreshGradingLearningStatus}
+                          className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 disabled:opacity-50 border border-slate-700 text-[11px] text-violet-300 font-semibold"
+                        >
+                          {gradingLearningLoading ? '⏳ Refreshing...' : '🔄 Refresh (Read-Only)'}
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 text-[11px]">
+                      <div className="bg-slate-950 border border-slate-800 rounded-xl p-2.5">
+                        <div className="text-[10px] text-slate-400">Explicit Geometry Edits</div>
+                        <div className="text-base font-mono font-extrabold text-emerald-300">{Number(gradingLearningStatus?.explicit_geometry_edits || 0).toLocaleString()}</div>
+                      </div>
+                      <div className="bg-slate-950 border border-slate-800 rounded-xl p-2.5">
+                        <div className="text-[10px] text-slate-400">Explicit Defect Flags</div>
+                        <div className="text-base font-mono font-extrabold text-amber-300">{Number(gradingLearningStatus?.explicit_defect_flags || 0).toLocaleString()}</div>
+                      </div>
+                      <div className="bg-slate-950 border border-slate-800 rounded-xl p-2.5">
+                        <div className="text-[10px] text-slate-400">Active Learned Sets (3+ edits)</div>
+                        <div className="text-base font-mono font-extrabold text-violet-300">{Number(gradingLearningStatus?.active_set_count || 0).toLocaleString()}</div>
+                      </div>
+                      <div className="bg-slate-950 border border-slate-800 rounded-xl p-2.5">
+                        <div className="text-[10px] text-slate-400">Pending Sets (1–2 edits)</div>
+                        <div className="text-base font-mono font-extrabold text-sky-300">{Number(gradingLearningStatus?.pending_set_count || 0).toLocaleString()}</div>
+                      </div>
+                      <div className="bg-slate-950 border border-slate-800 rounded-xl p-2.5">
+                        <div className="text-[10px] text-slate-400">Last Rebuilt</div>
+                        <div className="text-[11px] font-mono font-bold text-slate-200 truncate" title={gradingLearningStatus?.last_rebuilt_at || 'Never'}>
+                          {gradingLearningStatus?.last_rebuilt_at ? String(gradingLearningStatus.last_rebuilt_at).replace('T', ' ').slice(0, 19) : 'Never'}
+                        </div>
+                      </div>
+                    </div>
+
+                    {(() => {
+                      const activeRows = (Array.isArray(gradingLearningStatus?.active_sets) ? gradingLearningStatus.active_sets : []).map((r) => ({ ...r, _status: 'ACTIVE' }));
+                      const pendingRows = (Array.isArray(gradingLearningStatus?.pending_sets) ? gradingLearningStatus.pending_sets : []).map((r) => ({ ...r, _status: 'PENDING' }));
+                      const combinedRows = [...activeRows, ...pendingRows];
+                      if (combinedRows.length === 0) {
+                        return (
+                          <div className="bg-slate-950 border border-slate-800 rounded-xl p-3 text-[11px] text-slate-400">
+                            No explicit centering, corner, or defect-flag edits recorded yet. Edit centering/corners or flag a false-positive defect in Grading Deep Dive to begin teaching per-set priors (activates at 3+ explicit edits).
+                          </div>
+                        );
+                      }
+                      return (
+                        <div className="overflow-x-auto bg-slate-950 border border-slate-800 rounded-xl p-2 max-h-64 overflow-y-auto">
+                          <table className="w-full text-left text-[11px] font-mono whitespace-nowrap">
+                            <thead className="text-slate-400 border-b border-slate-800 sticky top-0 bg-slate-950">
+                              <tr>
+                                <th className="p-1.5">Status</th>
+                                <th className="p-1.5">Set / Subset / Side</th>
+                                <th className="p-1.5">Samples (Geom / Flags)</th>
+                                <th className="p-1.5">Active Priors</th>
+                              </tr>
+                            </thead>
+                            <tbody className="divide-y divide-slate-800/70">
+                              {combinedRows.map((row, idx) => {
+                                const isAct = row._status === 'ACTIVE';
+                                const priorsList = Array.isArray(row.priors_active) ? row.priors_active : [];
+                                return (
+                                  <tr key={`${row.bucket || idx}-${row._status}`}>
+                                    <td className="p-1.5">
+                                      <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold border ${isAct ? 'bg-violet-950/90 border-violet-500/70 text-violet-200' : 'bg-slate-900 border-slate-700 text-slate-300'}`}>
+                                        {isAct ? 'ACTIVE' : 'PENDING'}
+                                      </span>
+                                    </td>
+                                    <td className="p-1.5 text-white font-sans font-semibold">
+                                      {row.set_name || row.bucket || '—'}
+                                      {row.subset ? <span className="text-slate-400 font-normal"> • {row.subset}</span> : null}
+                                      {row.side ? <span className="text-sky-300 font-mono text-[10px]"> [{row.side}]</span> : null}
+                                    </td>
+                                    <td className="p-1.5 text-slate-200">
+                                      {Number(row.sample_count || 0)} <span className="text-slate-400">({Number(row.geometry_samples || 0)}g / {Number(row.flag_samples || 0)}f)</span>
+                                    </td>
+                                    <td className="p-1.5">
+                                      <div className="flex flex-wrap gap-1">
+                                        {priorsList.length > 0 ? priorsList.map((p) => (
+                                          <span key={p} className="px-1.5 py-0.5 rounded bg-emerald-950/80 border border-emerald-600/60 text-emerald-200 text-[10px]">
+                                            {p}
+                                          </span>
+                                        )) : <span className="text-slate-500">Collecting ({Number(row.sample_count || 0)}/3)</span>}
+                                      </div>
+                                    </td>
+                                  </tr>
+                                );
+                              })}
+                            </tbody>
+                          </table>
+                        </div>
+                      );
+                    })()}
+                  </div>
                     </>
                   )}
                     </div>
@@ -24723,6 +24870,7 @@ export default function App() {
                         preselected_set: preselectSet,
                         preselected_subset: preselectSubset,
                         is_parallel_heavy: ingestParallelHeavy,
+                        apply_uniform_crop: ingestAutoCrop,
                         auto_split_flatbed: ingestAutoSplitFlatbed,
                         enable_cardsight_fallback: ingestCardSightFb,
                         estimated_total: Math.max(1, orphanLastSavedCount || Number(orphanModalData?.paired_count || 1)),

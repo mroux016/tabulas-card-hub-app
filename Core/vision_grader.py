@@ -1938,6 +1938,7 @@ def _detect_holder_fanfold_card_edges(
     roi_bounds: tuple[int, int, int, int],
     holder_type: str,
     return_line_fit: bool = False,
+    expected_format: Optional[str] = None,
 ) -> Optional[tuple[int, int, int] | tuple[int, int, int, dict]]:
     """
     Stage 1 Holder-Aware 3-Edge Sloped Line-Lock Detector for landscape 0-deg fanfold scans
@@ -1959,6 +1960,7 @@ def _detect_holder_fanfold_card_edges(
     `small_rgb` coordinates, or `None` if coherent 3-edge lock fails.
     """
     sh, sw = small_rgb.shape[:2]
+    exp_fmt_ff = str(expected_format or "").strip().lower()
     roi_x1, roi_y1, roi_x2, roi_y2 = roi_bounds
     roi_w = max(40, roi_x2 - roi_x1)
     roi_h = max(40, roi_y2 - roi_y1)
@@ -2010,17 +2012,19 @@ def _detect_holder_fanfold_card_edges(
             s_hi: int,
             n_strips: int = 17,
         ) -> Optional[dict]:
+            ps_span_lr = 0.42 if exp_fmt_ff == "mini" else 0.18
+            ps_span_tb = 0.36 if exp_fmt_ff == "mini" else 0.16
             if side in ("left", "right"):
                 dim = sw
-                lo = max(2, roi_x1) if side == "left" else max(roi_x1 + 40, roi_x2 - int(round(0.18 * roi_w)))
-                hi = min(roi_x2 - 40, roi_x1 + int(round(0.18 * roi_w))) if side == "left" else min(sw - 2, roi_x2)
+                lo = max(2, roi_x1) if side == "left" else max(roi_x1 + 40, roi_x2 - int(round(ps_span_lr * roi_w)))
+                hi = min(roi_x2 - 40, roi_x1 + int(round(ps_span_lr * roi_w))) if side == "left" else min(sw - 2, roi_x2)
                 max_val_thresh = 205.0
                 min_dip_out = 10.0
                 min_dip_in = 7.0
             else:
                 dim = sh
                 lo = max(2, roi_y1)
-                hi = min(roi_y2 - 40, roi_y1 + int(round(0.16 * roi_h)))
+                hi = min(roi_y2 - 40, roi_y1 + int(round(ps_span_tb * roi_h)))
                 max_val_thresh = 140.0
                 min_dip_out = 25.0
                 min_dip_in = 15.0
@@ -2123,9 +2127,11 @@ def _detect_holder_fanfold_card_edges(
         cx2_0 = int(round(c_r["pos_mid"]))
         cy1_0 = int(round(c_t["pos_mid"]))
         cw_0 = cx2_0 - cx1_0
-        if cw_0 < int(roi_w * 0.50) or cw_0 > int(roi_w * 0.98):
+        ps_min_cw_frac = 0.25 if exp_fmt_ff == "mini" else 0.50
+        if cw_0 < int(roi_w * ps_min_cw_frac) or cw_0 > int(roi_w * 0.98):
             return None
-        est_ch_0 = max(40, int(round(cw_0 / 1.400)))
+        ps_est_ar_0 = 1.750 if (exp_fmt_ff == "mini" or (exp_fmt_ff != "standard" and cw_0 < int(roi_w * 0.68))) else 1.400
+        est_ch_0 = max(40, int(round(cw_0 / ps_est_ar_0)))
 
         # Pass 2 (Stage 1 Fine-Grid 17-Strip Sloped Line Fit, rejecting outer 12% corner zones)
         top_u0 = max(roi_x1 + 4, int(round(cx1_0 + 0.12 * cw_0)))
@@ -2141,7 +2147,7 @@ def _detect_holder_fanfold_card_edges(
         px2 = int(round(fit_r["pos_mid"]))
         py1 = int(round(fit_t["pos_mid"]))
         cw_ps = px2 - px1
-        if cw_ps < int(roi_w * 0.50) or cw_ps > int(roi_w * 0.98):
+        if cw_ps < int(roi_w * ps_min_cw_frac) or cw_ps > int(roi_w * 0.98):
             return None
         if return_line_fit:
             return (px1, py1, px2, _build_line_fit_meta(fit_l, fit_r, fit_t))
@@ -2154,7 +2160,7 @@ def _detect_holder_fanfold_card_edges(
             s_hi: int,
             n_strips: int = 17,
         ) -> Optional[dict]:
-            if holder_type == "toploader":
+            if holder_type == "toploader" and exp_fmt_ff != "mini":
                 if side == "left":
                     lo = max(roi_x1, int(round(0.085 * sw)))
                     hi = min(roi_x2 - 40, int(round(0.20 * sw)))
@@ -2325,10 +2331,14 @@ def _detect_holder_fanfold_card_edges(
         cx2_0 = int(round(c_r["pos_mid"]))
         cy1_0 = int(round(c_t["pos_mid"]))
         cw_0 = cx2_0 - cx1_0
-        min_cw_frac = 0.25 if holder_type == "semi_rigid" else 0.45
+        min_cw_frac = 0.25 if (holder_type in ("semi_rigid", "toploader") or exp_fmt_ff == "mini") else 0.45
         if cw_0 < int(roi_w * min_cw_frac) or cw_0 > roi_w:
             return None
-        est_ar_0 = 1.750 if (holder_type == "semi_rigid" and cw_0 < int(roi_w * 0.68)) else 1.400
+        est_ar_0 = (
+            1.750
+            if (exp_fmt_ff == "mini" or (holder_type in ("semi_rigid", "toploader") and exp_fmt_ff != "standard" and cw_0 < int(roi_w * 0.68)))
+            else 1.400
+        )
         est_ch_0 = max(40, int(round(cw_0 / est_ar_0)))
 
         # Pass 2 (Stage 1 Fine-Grid 17-Strip Sloped Line Fit, rejecting outer 12% corner zones)
@@ -2399,6 +2409,7 @@ def detect_physical_card_box(
     prior_used = False
     prior_key: Optional[str] = None
     prior_sample_count = 0
+    prior_fields_applied: list[str] = []
 
     w, h = img.size
     default_meta = {
@@ -2465,12 +2476,71 @@ def detect_physical_card_box(
         if ry2_roi < sh:
             opaque[ry2_roi:, :] = 0
         if rail_suppress_mask is not None:
-            if h_type == "semi_rigid":
+            if h_type in ("semi_rigid", "toploader", "penny_sleeve"):
                 roi_area_px = float(max(1, (rx2_roi - rx1_roi) * (ry2_roi - ry1_roi)))
                 sup_in_roi = float(np.count_nonzero(rail_suppress_mask[ry1_roi:ry2_roi, rx1_roi:rx2_roi]))
                 if (sup_in_roi / roi_area_px) >= 0.22:
                     translucent_pocket_stripped = True
             opaque[rail_suppress_mask] = 0
+        if (
+            not translucent_pocket_stripped
+            and float(bg_lab[0]) >= 150.0
+            and eff_fmt != "standard"
+            and h_type in ("penny_sleeve", "toploader")
+        ):
+            # Generalize perimeter-connected translucent sleeve/pocket stripping for Minis inside
+            # penny sleeves or toploaders, guarded so Standard-proportioned cards are never degraded.
+            l_hp_h = np.abs(lab[:, :, 0] - cv2.GaussianBlur(lab[:, :, 0], (5, 5), 0))
+            auto_vinyl_h = (
+                (lab[:, :, 0] >= 145.0)
+                & (lab[:, :, 0] <= 232.0)
+                & (lab[:, :, 2] <= 126.5)
+                & (np.abs(lab[:, :, 1] - 128.0) <= 6.0)
+                & (hsv[:, :, 1] <= 42.0)
+                & (l_hp_h < 3.2)
+            )
+            roi_mask_h = np.zeros((sh, sw), dtype=bool)
+            roi_mask_h[ry1_roi:ry2_roi, rx1_roi:rx2_roi] = True
+            auto_vinyl_h &= roi_mask_h
+            roi_area_h = float(max(1, (rx2_roi - rx1_roi) * (ry2_roi - ry1_roi)))
+            if (float(np.count_nonzero(auto_vinyl_h)) / roi_area_h) >= 0.22:
+                n_av, av_lbls = cv2.connectedComponents(auto_vinyl_h.astype(np.uint8), connectivity=4)
+                if n_av > 1:
+                    b_ring = np.zeros((sh, sw), dtype=bool)
+                    bx_p = max(4, int(round(0.06 * max(1, rx2_roi - rx1_roi))))
+                    by_p = max(4, int(round(0.06 * max(1, ry2_roi - ry1_roi))))
+                    b_ring[ry1_roi : min(ry2_roi, ry1_roi + by_p), rx1_roi:rx2_roi] = True
+                    b_ring[max(ry1_roi, ry2_roi - by_p) : ry2_roi, rx1_roi:rx2_roi] = True
+                    b_ring[ry1_roi:ry2_roi, rx1_roi : min(rx2_roi, rx1_roi + bx_p)] = True
+                    b_ring[ry1_roi:ry2_roi, max(rx1_roi, rx2_roi - bx_p) : rx2_roi] = True
+                    # Also seed from translucent sleeve pixels directly bordering the outer scanner bed
+                    outer_bed_mask = ((opaque == 0) & roi_mask_h).astype(np.uint8)
+                    n_ob, ob_lbls = cv2.connectedComponents(outer_bed_mask, connectivity=4)
+                    if n_ob > 1:
+                        ob_seeds = set(np.unique(ob_lbls[b_ring & (ob_lbls > 0)]).tolist())
+                        if ob_seeds:
+                            ext_bed = np.isin(ob_lbls, list(ob_seeds)).astype(np.uint8)
+                            ext_bed_dil = cv2.dilate(ext_bed, np.ones((5, 5), dtype=np.uint8), iterations=1) > 0
+                            b_ring = b_ring | ext_bed_dil
+                    seed_av = set(np.unique(av_lbls[b_ring & (av_lbls > 0)]).tolist())
+                    if seed_av:
+                        pocket_av = np.isin(av_lbls, list(seed_av))
+                        rem_opaque = (opaque > 0) & (~pocket_av) & roi_mask_h
+                        rem_frac = float(np.count_nonzero(rem_opaque)) / roi_area_h
+                        pocket_frac = float(np.count_nonzero(pocket_av)) / roi_area_h
+                        if pocket_frac >= 0.22 and rem_frac >= 0.10:
+                            allow_strip = (eff_fmt == "mini")
+                            if not allow_strip:
+                                ys_r, xs_r = np.nonzero(rem_opaque)
+                                if xs_r.size >= 120:
+                                    rw_r = float(max(1, int(xs_r.max()) - int(xs_r.min()) + 1))
+                                    rh_r = float(max(1, int(ys_r.max()) - int(ys_r.min()) + 1))
+                                    ar_r = min(rw_r, rh_r) / max(rw_r, rh_r)
+                                    if ar_r <= 0.635:
+                                        allow_strip = True
+                            if allow_strip:
+                                opaque[pocket_av] = 0
+                                translucent_pocket_stripped = True
     elif float(bg_lab[0]) >= 150.0:
         # Auto-detect wide translucent semi-rigid vinyl pocket surrounding a Mini card
         # (even when holder_type was not explicitly passed): strip perimeter-connected
@@ -2523,7 +2593,7 @@ def detect_physical_card_box(
     best_comp = None
     best_area = 0
     total_area = float((rx2_roi - rx1_roi) * (ry2_roi - ry1_roi)) if holder_aware else float(sw * sh)
-    min_comp_area_frac = 0.10 if (h_type == "semi_rigid" or eff_fmt == "mini") else 0.11
+    min_comp_area_frac = 0.10 if (h_type in ("semi_rigid", "toploader", "penny_sleeve") or eff_fmt == "mini") else 0.11
     for idx in range(1, n_lbl):
         a = int(stats[idx, cv2.CC_STAT_AREA])
         if a >= min_comp_area_frac * total_area and a > best_area:
@@ -2548,14 +2618,15 @@ def detect_physical_card_box(
             (rx1_roi, ry1_roi, rx2_roi, ry2_roi),
             str(h_type),
             return_line_fit=True,
+            expected_format=eff_fmt or None,
         )
         if ff_raw is not None:
             cand_ff = (ff_raw[0], ff_raw[1], ff_raw[2])
-            # If translucent pocket stripping already isolated a compact Mini card inside a semi-rigid,
-            # do not let fanfold edges expand back out onto the semi-rigid outer weld seam.
+            # If translucent pocket stripping already isolated a compact Mini card inside a holder,
+            # do not let fanfold edges expand back out onto the outer sleeve/weld seam.
             if (
                 translucent_pocket_stripped
-                and h_type == "semi_rigid"
+                and h_type in ("semi_rigid", "toploader", "penny_sleeve")
                 and best_comp is not None
                 and (cand_ff[2] - cand_ff[0]) > int(round((best_comp[2] - best_comp[0]) * 1.28))
             ):
@@ -2580,7 +2651,7 @@ def detect_physical_card_box(
             bx1, by1, bx2 = fanfold_edges
             roi_w_ff = max(40, rx2_roi - rx1_roi)
             is_sr_mini_ff = (eff_fmt == "mini")
-            if not is_sr_mini_ff and not eff_fmt and h_type == "semi_rigid" and (bx2 - bx1) < int(roi_w_ff * 0.72):
+            if not is_sr_mini_ff and not eff_fmt and h_type in ("semi_rigid", "toploader", "penny_sleeve") and (bx2 - bx1) < int(roi_w_ff * 0.72):
                 # Check whether the opaque card core terminates at Mini height (~cw/1.75) inside the semi-rigid
                 in_x1_ff = max(bx1, bx1 + int(round((bx2 - bx1) * 0.12)))
                 in_x2_ff = min(bx2, bx2 - int(round((bx2 - bx1) * 0.12)))
@@ -3075,6 +3146,55 @@ def detect_physical_card_box(
             y1 = max(ry1_roi, min(ry2_roi - 40, y1))
             y2 = max(y1 + 40, min(ry2_roi, y2))
 
+        # Apply active learned outer_w_norm / outer_h_norm prior when detected box deviates
+        # significantly from the learned set/subset geometry and at least one edge is weak.
+        if (
+            isinstance(active_prior, dict)
+            and bool(active_prior.get("active", True))
+            and active_prior.get("outer_w_norm") is not None
+            and active_prior.get("outer_h_norm") is not None
+        ):
+            try:
+                p_ow = float(active_prior["outer_w_norm"])
+                p_oh = float(active_prior["outer_h_norm"])
+                if 0.15 <= p_ow <= 0.99 and 0.15 <= p_oh <= 0.99:
+                    det_ow = (x2 - x1) / float(max(1, sw))
+                    det_oh = (y2 - y1) / float(max(1, sh))
+                    dev_w = abs(det_ow - p_ow) / max(0.05, p_ow)
+                    dev_h = abs(det_oh - p_oh) / max(0.05, p_oh)
+                    min_ec = min(edge_conf.values()) if edge_conf else 0.0
+                    if (dev_w > 0.16 or dev_h > 0.16) and min_ec < 0.68:
+                        cx_p = 0.5 * (x1 + x2)
+                        cy_p = 0.5 * (y1 + y2)
+                        tgt_w = max(40.0, p_ow * sw)
+                        tgt_h = max(40.0, p_oh * sh)
+                        lo_x = rx1_roi if holder_aware else 0
+                        hi_x = rx2_roi if holder_aware else sw
+                        lo_y = ry1_roi if holder_aware else 0
+                        hi_y = ry2_roi if holder_aware else sh
+                        nx1 = int(round(max(lo_x, min(hi_x - 40, cx_p - 0.5 * tgt_w))))
+                        nx2 = int(round(max(nx1 + 40, min(hi_x, cx_p + 0.5 * tgt_w))))
+                        ny1 = int(round(max(lo_y, min(hi_y - 40, cy_p - 0.5 * tgt_h))))
+                        ny2 = int(round(max(ny1 + 40, min(hi_y, cy_p + 0.5 * tgt_h))))
+                        if dev_w > 0.16:
+                            x1, x2 = nx1, nx2
+                        if dev_h > 0.16:
+                            y1, y2 = ny1, ny2
+                        prior_used = True
+                        prior_key = active_prior.get("prior_key") or prior_key
+                        prior_sample_count = int(active_prior.get("prior_sample_count") or active_prior.get("sample_count") or prior_sample_count)
+                        if "outer_box" not in prior_fields_applied:
+                            prior_fields_applied.append("outer_box")
+                    elif dev_w <= 0.16 and dev_h <= 0.16:
+                        # Confirmed consistent with learned outer box prior
+                        prior_used = True
+                        prior_key = active_prior.get("prior_key") or prior_key
+                        prior_sample_count = int(active_prior.get("prior_sample_count") or active_prior.get("sample_count") or prior_sample_count)
+                        if "outer_box" not in prior_fields_applied:
+                            prior_fields_applied.append("outer_box")
+            except Exception:
+                pass
+
         box = (
             max(0, int(round(x1 / scale))),
             max(0, int(round(y1 / scale))),
@@ -3090,6 +3210,7 @@ def detect_physical_card_box(
             "prior_used": prior_used,
             "prior_key": prior_key,
             "prior_sample_count": prior_sample_count,
+            "prior_fields_applied": list(prior_fields_applied),
             "card_format": det_card_format,
             "estimated_skew_deg": (
                 round(float(fanfold_line_fit.get("skew_deg", 0.0)), 2)
@@ -4105,6 +4226,8 @@ def preprocess_raw_scan_pair_for_batch(
     learned_back_cw: Optional[int] = None,
     learned_front_cw: Optional[int] = None,
     log_cb: Optional[Callable[[str], None]] = None,
+    card_size: str = "auto",
+    expected_format: Optional[str] = None,
 ) -> PreprocessedCardPair:
     """
     End-to-end pre-rotation geometry, deskew, and upright orientation pipeline for a raw card pair:
@@ -4147,11 +4270,21 @@ def preprocess_raw_scan_pair_for_batch(
         else None
     )
 
+    _cs_norm = str(card_size or "auto").strip().lower()
+    _ef_norm = str(expected_format or "").strip().lower()
+    if _ef_norm in ("standard", "mini", "oversized"):
+        eff_expected_fmt: Optional[str] = _ef_norm
+    elif _cs_norm in ("standard", "mini", "oversized"):
+        eff_expected_fmt = _cs_norm
+    else:
+        eff_expected_fmt = None
+
     # 1. Pre-rotation holder-aware physical edge detection
     f_raw_box, f_raw_meta = detect_physical_card_box(
         front_img,
         return_meta=True,
         side="front",
+        expected_format=eff_expected_fmt,
         holder_type=h_type,
         weak_edge_hint=raw_weak_hint,
     )
@@ -4159,6 +4292,7 @@ def preprocess_raw_scan_pair_for_batch(
         back_img,
         return_meta=True,
         side="back",
+        expected_format=eff_expected_fmt,
         holder_type=h_type,
         weak_edge_hint=raw_weak_hint,
     )
@@ -4241,11 +4375,13 @@ def preprocess_raw_scan_pair_for_batch(
             f_upright_img,
             outer_card_rect=f_side_geom.get("outer_card_rect"),
             card_box_px=f_upright_box,
+            card_size=eff_expected_fmt or "auto",
         )
         back_id_crop_img = _extract_tight_crop(
             b_upright_img,
             outer_card_rect=b_side_geom.get("outer_card_rect"),
             card_box_px=b_upright_box,
+            card_size=eff_expected_fmt or "auto",
         )
     except Exception:
         fx1, fy1, fx2, fy2 = f_upright_box
@@ -4264,6 +4400,7 @@ def preprocess_raw_scan_pair_for_batch(
         "batch_name": str(batch_name or "").strip(),
         "holder_type": h_type,
         "scan_feed": eff_scan_feed,
+        "expected_format": eff_expected_fmt or "auto",
         "source_unit_type": str(source_unit_type or "png_pair"),
         "source_files": src_files,
         "front": f_side_geom,
@@ -5426,12 +5563,15 @@ def _detect_card_format_geometry(
     back_img: Optional[Image.Image],
     front_box: tuple[int, int, int, int],
     back_box: Optional[tuple[int, int, int, int]] = None,
+    card_size_override: str = "auto",
 ) -> dict:
     """
     Measures physical aspect ratio (`short_side / long_side`) from Front & Back crops + raw scans:
       - Standard trading card (2.50" x 3.50"): ~0.714 (typically 0.675 .. 0.755)
       - Allen & Ginter Mini / T206 (1.47" x 2.625"): ~0.560 (typically 0.515 .. 0.625)
     Completely DPI-independent and orientation-invariant (works for portrait & landscape scans).
+    When `card_size_override` is explicitly `"mini"`, `"standard"`, or `"oversized"`, it
+    synchronizes `is_mini` and `is_standard` so locked Minis are never penalized as Standard.
     """
     def _aspect_for_side(im: Optional[Image.Image], box: Optional[tuple[int, int, int, int]]) -> Optional[float]:
         if im is None:
@@ -5460,10 +5600,25 @@ def _detect_card_format_geometry(
     else:
         card_asp = f_asp if f_asp is not None else (b_asp if b_asp is not None else 0.714)
 
+    override_clean = str(card_size_override or "auto").strip().lower()
     mini_max = float(RUNTIME_CONFIG.get("mini_max_aspect_ratio", 0.635))
     std_min = float(RUNTIME_CONFIG.get("standard_min_aspect_ratio", 0.665))
-    is_mini = bool(card_asp <= mini_max)
-    is_standard = bool(card_asp >= std_min)
+    if override_clean == "mini":
+        is_mini = True
+        is_standard = False
+        fmt_lbl = f"Mini(Locked):{card_asp:.2f}"
+    elif override_clean == "standard":
+        is_mini = False
+        is_standard = True
+        fmt_lbl = f"Std(Locked):{card_asp:.2f}"
+    elif override_clean == "oversized":
+        is_mini = False
+        is_standard = False
+        fmt_lbl = f"Oversized(Locked):{card_asp:.2f}"
+    else:
+        is_mini = bool(card_asp <= mini_max)
+        is_standard = bool(card_asp >= std_min)
+        fmt_lbl = f"Mini:{card_asp:.2f}" if is_mini else (f"Std:{card_asp:.2f}" if is_standard else f"Mid:{card_asp:.2f}")
 
     return {
         "front_aspect": round(float(f_asp or card_asp), 4),
@@ -5471,7 +5626,8 @@ def _detect_card_format_geometry(
         "card_aspect": round(float(card_asp), 4),
         "is_mini": is_mini,
         "is_standard": is_standard,
-        "format_label": f"Mini:{card_asp:.2f}" if is_mini else (f"Std:{card_asp:.2f}" if is_standard else f"Mid:{card_asp:.2f}"),
+        "card_size_override": override_clean if override_clean in ("mini", "standard", "oversized") else "auto",
+        "format_label": fmt_lbl,
     }
 
 
@@ -6262,6 +6418,153 @@ def invalidate_image_caches(img_path: Path | str) -> None:
         invalidate_neural_image_cache(p_raw)
     except Exception:
         pass
+
+
+def invalidate_all_visual_caches(
+    reason: str = "",
+    changed_sets: Optional[list[str]] = None,
+    purge_disk_caches: bool = True,
+) -> dict:
+    """
+    Invalidates all in-memory (and optionally disk) visual matching & template caches
+    after TCDB reference image downloads or batch commits:
+      - `_MEM_TEMPLATE_CACHE`
+      - `_LAZY_VEC_CACHE`
+      - `_LAZY_BORDER_SIG_CACHE` (and `_BORDER_SIG_DISK_LOADED`)
+      - `_SET_PEER_PATHS_CACHE`, `_CAND_REF_RGB_CACHE`, `_SHARED_ZS_INFERENCER` via `clear_zeroshot_caches()`
+      - Disk caches: `FEATURE_CACHE_FILE` and `_BORDER_SIG_CACHE_FILE` (pruned by `changed_sets` or removed)
+      - Delegates to `Core.neural_vision.invalidate_neural_caches(...)` safely.
+    """
+    global _MEM_TEMPLATE_CACHE, _BORDER_SIG_DISK_LOADED, _BORDER_SIG_DIRTY_CNT
+
+    norm_sets = [str(s or "").strip() for s in (changed_sets or []) if str(s or "").strip()]
+    canon_set_keys = {canonical_set_key(s) for s in norm_sets if s}
+    lower_set_tokens = {s.lower() for s in norm_sets if s}
+
+    cleared_memory: list[str] = []
+    purged_disk: list[str] = []
+
+    if _MEM_TEMPLATE_CACHE is not None:
+        _MEM_TEMPLATE_CACHE = None
+        cleared_memory.append("_MEM_TEMPLATE_CACHE")
+    else:
+        cleared_memory.append("_MEM_TEMPLATE_CACHE")
+
+    _LAZY_VEC_CACHE.clear()
+    cleared_memory.append("_LAZY_VEC_CACHE")
+
+    _LAZY_BORDER_SIG_CACHE.clear()
+    _BORDER_SIG_DISK_LOADED = False
+    _BORDER_SIG_DIRTY_CNT = 0
+    cleared_memory.append("_LAZY_BORDER_SIG_CACHE")
+
+    try:
+        _SUBSET_FORMAT_CACHE.clear()
+        cleared_memory.append("_SUBSET_FORMAT_CACHE")
+    except Exception:
+        pass
+
+    try:
+        clear_zeroshot_caches()
+        cleared_memory.extend([
+            "_SET_PEER_PATHS_CACHE",
+            "_CAND_REF_RGB_CACHE",
+            "_SHARED_ZS_INFERENCER",
+            "_SHARED_PATCH_EXTRACTORS",
+        ])
+    except Exception:
+        pass
+
+    if purge_disk_caches:
+        # 1. FEATURE_CACHE_FILE (prune changed sets or unlink)
+        try:
+            if FEATURE_CACHE_FILE.exists():
+                if not canon_set_keys:
+                    FEATURE_CACHE_FILE.unlink(missing_ok=True)
+                    purged_disk.append(FEATURE_CACHE_FILE.name)
+                else:
+                    pruned_ok = False
+                    try:
+                        with open(FEATURE_CACHE_FILE, "rb") as f:
+                            cached = pickle.load(f)
+                        if isinstance(cached, dict) and cached.get("schema") == "v24_lazy" and isinstance(cached.get("data"), tuple) and len(cached["data"]) == 3:
+                            tc, rbc, rp = cached["data"]
+                            if isinstance(tc, dict):
+                                for ck in list(tc.keys()):
+                                    if ck in canon_set_keys or str(ck).lower() in lower_set_tokens:
+                                        tc.pop(ck, None)
+                            if isinstance(rbc, dict):
+                                for rk in list(rbc.keys()):
+                                    if isinstance(rk, tuple) and rk and (rk[0] in canon_set_keys or str(rk[0]).lower() in lower_set_tokens):
+                                        rbc.pop(rk, None)
+                            if isinstance(rp, dict):
+                                for pk in list(rp.keys()):
+                                    if pk in canon_set_keys or str(pk).lower() in lower_set_tokens:
+                                        rp.pop(pk, None)
+                            def _dump_pruned_feat(tmp_p: Path):
+                                with open(tmp_p, "wb") as wf:
+                                    pickle.dump({"schema": "v24_lazy", "data": (tc, rbc, rp)}, wf, protocol=pickle.HIGHEST_PROTOCOL)
+                            atomic_write_bytes(FEATURE_CACHE_FILE, _dump_pruned_feat)
+                            pruned_ok = True
+                    except Exception:
+                        pruned_ok = False
+                    if not pruned_ok:
+                        FEATURE_CACHE_FILE.unlink(missing_ok=True)
+                    purged_disk.append(FEATURE_CACHE_FILE.name)
+        except Exception:
+            pass
+
+        # 2. _BORDER_SIG_CACHE_FILE (prune changed sets or unlink)
+        try:
+            if _BORDER_SIG_CACHE_FILE.exists():
+                if not lower_set_tokens:
+                    _BORDER_SIG_CACHE_FILE.unlink(missing_ok=True)
+                    purged_disk.append(_BORDER_SIG_CACHE_FILE.name)
+                else:
+                    pruned_bs = False
+                    try:
+                        with open(_BORDER_SIG_CACHE_FILE, "rb") as f:
+                            bs_data = pickle.load(f)
+                        if isinstance(bs_data, dict):
+                            for bk in list(bs_data.keys()):
+                                bkl = str(bk).lower()
+                                if any(tok in bkl for tok in lower_set_tokens):
+                                    bs_data.pop(bk, None)
+                            def _dump_pruned_bs(tmp_p: Path):
+                                with open(tmp_p, "wb") as wf:
+                                    pickle.dump(bs_data, wf, protocol=pickle.HIGHEST_PROTOCOL)
+                            atomic_write_bytes(_BORDER_SIG_CACHE_FILE, _dump_pruned_bs)
+                            pruned_bs = True
+                    except Exception:
+                        pruned_bs = False
+                    if not pruned_bs:
+                        _BORDER_SIG_CACHE_FILE.unlink(missing_ok=True)
+                    purged_disk.append(_BORDER_SIG_CACHE_FILE.name)
+        except Exception:
+            pass
+
+    neural_res: Any = None
+    try:
+        import Core.neural_vision as _nv
+
+        inv_fn = getattr(_nv, "invalidate_neural_caches", None)
+        if callable(inv_fn):
+            neural_res = inv_fn(
+                reason=str(reason or ""),
+                changed_sets=norm_sets if norm_sets else None,
+                purge_disk_cache=False,
+            )
+    except Exception as exc:
+        neural_res = {"ok": False, "error": str(exc)}
+
+    return {
+        "ok": True,
+        "reason": str(reason or ""),
+        "changed_sets": norm_sets,
+        "cleared_memory": cleared_memory,
+        "purged_disk": purged_disk,
+        "neural": neural_res,
+    }
 
 
 def _extract_enhanced_back_and_front_ocr(
@@ -7056,6 +7359,7 @@ def verify_and_correct_parallel_match(
     back_id_crop_img: Optional[Image.Image | np.ndarray] = None,
     prototype_bank: Optional[Any] = None,
     scanner_source: Optional[str] = None,
+    card_size_override: str = "auto",
 ) -> dict:
     """
     Mandatory Visual Validation & Self-Correction Tournament for Parallels, Golden Mirrors,
@@ -7110,7 +7414,9 @@ def verify_and_correct_parallel_match(
     mini_base_prior = float(RUNTIME_CONFIG.get("mini_base_prior_bonus", 0.055))
     ag_back_wt = float(RUNTIME_CONFIG.get("ag_back_visual_weight", 0.78))
 
-    card_geom = _detect_card_format_geometry(front_img, back_img, front_box, back_box)
+    card_geom = _detect_card_format_geometry(
+        front_img, back_img, front_box, back_box, card_size_override=card_size_override
+    )
     ag_ocr = _analyze_ag_back_ocr_signals([back_ocr_blob], card_number=card_number)
 
     has_base_valid = any(canonical_subset_key(s, set_name) == "BASE" for s in (valid_subsets or []))
@@ -7814,6 +8120,7 @@ def identify_and_verify_card_pipeline(
     precomputed_back_desc: Optional[dict] = None,
     front_id_crop_img: Optional[Image.Image | np.ndarray] = None,
     back_id_crop_img: Optional[Image.Image | np.ndarray] = None,
+    card_size_override: str = "auto",
 ) -> dict:
     """
     Unified 5-Tier Card Identification & 3-Step Parallel Verification Pipeline:
@@ -7879,7 +8186,9 @@ def identify_and_verify_card_pipeline(
         except Exception:
             scan_front_desc = None
 
-    card_geom = _detect_card_format_geometry(front_img, back_oriented, front_box, back_box)
+    card_geom = _detect_card_format_geometry(
+        front_img, back_oriented, front_box, back_box, card_size_override=card_size_override
+    )
     ag_back_ocr = _analyze_ag_back_ocr_signals(ocr_bundle.get("full_lines", []))
 
     matched_row, ocr_score, ocr_reasons = match_card_identity(ocr_bundle, active_root_df)
@@ -8194,6 +8503,7 @@ def identify_and_verify_card_pipeline(
                 back_box=back_box,
                 front_id_crop_img=scan_front_crop,
                 back_id_crop_img=scan_back_crop,
+                card_size_override=card_size_override,
             )
             if is_ambig_m:
                 is_ambig = True
@@ -8274,6 +8584,7 @@ def identify_and_verify_card_pipeline(
                 scan_front_desc=scan_front_desc,
                 front_id_crop_img=scan_front_crop,
                 back_id_crop_img=scan_back_crop,
+                card_size_override=card_size_override,
             )
             chosen_sub = par_res["subset"]
             if par_res["score"] > 0:
@@ -8662,6 +8973,7 @@ def match_front_to_templates(
     back_box: Optional[tuple[int, int, int, int]] = None,
     front_id_crop_img: Optional[Image.Image | np.ndarray] = None,
     back_id_crop_img: Optional[Image.Image | np.ndarray] = None,
+    card_size_override: str = "auto",
 ) -> tuple[str, float, str, bool, float, float, str, str, str]:
     if not valid_subsets:
         return "Base", 0.90, "Base(0.900)", False, 0.90, 0.20, "DefaultBase", "", ""
@@ -8782,7 +9094,9 @@ def match_front_to_templates(
 
     stage1_candidates.sort(key=lambda x: (1 if x["has_exact_image"] else 0, x["stage1_sim"]), reverse=True)
 
-    card_geom_s1 = _detect_card_format_geometry(front_img, back_img, front_box, back_box)
+    card_geom_s1 = _detect_card_format_geometry(
+        front_img, back_img, front_box, back_box, card_size_override=card_size_override
+    )
     fmt_mismatch_pen = float(RUNTIME_CONFIG.get("mini_format_mismatch_penalty", -0.35))
     mini_base_prior = float(RUNTIME_CONFIG.get("mini_base_prior_bonus", 0.055))
     ag_back_wt = float(RUNTIME_CONFIG.get("ag_back_visual_weight", 0.78))
@@ -9376,6 +9690,30 @@ def _measure_side_centering(
         "bl": [ox, round(oy + oh, 4)],
         "br": [round(ox + ow, 4), round(oy + oh, 4)],
     }
+    corner_prior_applied = False
+    if (
+        not isinstance(manual_corners, dict)
+        and isinstance(active_prior, dict)
+        and isinstance(active_prior.get("corner_insets_norm"), dict)
+        and ow > 0.05
+        and oh > 0.05
+    ):
+        c_ins = active_prior["corner_insets_norm"]
+        if all(isinstance(c_ins.get(ck), (list, tuple)) and len(c_ins[ck]) == 2 for ck in ("tl", "tr", "bl", "br")):
+            try:
+                tl_dx, tl_dy = float(c_ins["tl"][0]), float(c_ins["tl"][1])
+                tr_dx, tr_dy = float(c_ins["tr"][0]), float(c_ins["tr"][1])
+                bl_dx, bl_dy = float(c_ins["bl"][0]), float(c_ins["bl"][1])
+                br_dx, br_dy = float(c_ins["br"][0]), float(c_ins["br"][1])
+                default_corners = {
+                    "tl": [round(float(np.clip(ox + tl_dx * ow, 0.0, 1.0)), 4), round(float(np.clip(oy + tl_dy * oh, 0.0, 1.0)), 4)],
+                    "tr": [round(float(np.clip((ox + ow) - tr_dx * ow, 0.0, 1.0)), 4), round(float(np.clip(oy + tr_dy * oh, 0.0, 1.0)), 4)],
+                    "bl": [round(float(np.clip(ox + bl_dx * ow, 0.0, 1.0)), 4), round(float(np.clip((oy + oh) - bl_dy * oh, 0.0, 1.0)), 4)],
+                    "br": [round(float(np.clip((ox + ow) - br_dx * ow, 0.0, 1.0)), 4), round(float(np.clip((oy + oh) - br_dy * oh, 0.0, 1.0)), 4)],
+                }
+                corner_prior_applied = True
+            except Exception:
+                corner_prior_applied = False
     if inv_matrix is not None and not isinstance(manual_corners, dict):
         for ck in ("tl", "tr", "bl", "br"):
             default_corners[ck] = _map_point_norm_inverse(default_corners[ck], iw, ih, inv_matrix)
@@ -9401,12 +9739,27 @@ def _measure_side_centering(
         card_fmt = "non_standard"
 
     em = edge_meta if isinstance(edge_meta, dict) else {}
-    prior_used = bool((not has_any_manual) and (em.get("prior_used") or fmt_prior_applied or inner_prior_applied))
+    side_fields_applied: list[str] = []
+    if not has_any_manual:
+        if inner_prior_applied:
+            side_fields_applied.append("inner_insets_norm")
+        if em.get("prior_used") or ("outer_box" in (em.get("prior_fields_applied") or [])):
+            side_fields_applied.append("outer_box")
+        if corner_prior_applied:
+            side_fields_applied.append("corner_insets")
+        if fmt_prior_applied:
+            side_fields_applied.append("card_format")
+    prior_used = bool((not has_any_manual) and (len(side_fields_applied) > 0))
     prior_key = (
         (active_prior.get("prior_key") if isinstance(active_prior, dict) else em.get("prior_key"))
         if prior_used
         else None
     )
+    prior_bucket = (
+        (active_prior.get("bucket") if isinstance(active_prior, dict) else None)
+        or prior_key
+        or ""
+    ) if prior_used else ""
     prior_sample_count = (
         int(
             (active_prior.get("prior_sample_count") or active_prior.get("sample_count") or 0)
@@ -9437,6 +9790,13 @@ def _measure_side_centering(
         "prior_used": prior_used,
         "prior_key": prior_key,
         "prior_sample_count": prior_sample_count,
+        "prior_fields_applied": side_fields_applied,
+        "learned_prior_applied": {
+            "active": prior_used,
+            "bucket": str(prior_bucket),
+            "sample_count": prior_sample_count,
+            "fields_applied": list(side_fields_applied),
+        },
     }
 
 
@@ -9915,6 +10275,28 @@ def estimate_card_pregrade(
         if not back_has_manual:
             back_prior = lookup_learned_prior(_sn, _sb, side="back")
 
+    # Apply learned holder/defect exclusion priors (only when not explicitly overridden on this card)
+    holder_defect_exclusions_applied = False
+    _active_flag_priors = [
+        p for p in (front_prior, back_prior)
+        if isinstance(p, dict) and bool(p.get("active"))
+    ]
+    for _fp in _active_flag_priors:
+        if sleeve_inset <= 0.0 and _fp.get("sleeve_inset_pct") is not None:
+            try:
+                _p_ins = float(_fp["sleeve_inset_pct"])
+                if _p_ins > 0.0:
+                    sleeve_inset = round(float(np.clip(_p_ins, 0.0, 0.12)), 4)
+                    ov["sleeve_inset_pct"] = sleeve_inset
+                    holder_defect_exclusions_applied = True
+            except Exception:
+                pass
+        if (not bool(ov.get("light_border_mode"))) and bool(_fp.get("light_border_mode")):
+            ov["light_border_mode"] = True
+            holder_defect_exclusions_applied = True
+        if bool(_fp.get("holder_edge_false_positive")) or bool(_fp.get("ignored_defect_regions")):
+            holder_defect_exclusions_applied = True
+
     def _box_from_norm(rect_norm, im: Image.Image) -> Optional[tuple[int, int, int, int]]:
         if not (isinstance(rect_norm, list) and len(rect_norm) == 4):
             return None
@@ -10180,6 +10562,109 @@ def estimate_card_pregrade(
         superficial_artifacts = []
         artifact_warning = ""
 
+    # Filter recurring false-positive defects using active learned holder/defect exclusion priors
+    if raw_confirmed and _active_flag_priors:
+        def _bbox_overlaps_prior_region(bb_a: Any, bb_b: Any) -> bool:
+            if not (isinstance(bb_a, (list, tuple)) and len(bb_a) == 4 and isinstance(bb_b, (list, tuple)) and len(bb_b) == 4):
+                return False
+            try:
+                ax, ay, aw, ah = [float(v) for v in bb_a]
+                bx, by, bw, bh = [float(v) for v in bb_b]
+                ix1, iy1 = max(ax, bx), max(ay, by)
+                ix2, iy2 = min(ax + aw, bx + bw), min(ay + ah, by + bh)
+                inter = max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1)
+                union = max(1e-6, aw * ah + bw * bh - inter)
+                if (inter / union) >= 0.25:
+                    return True
+                acx, acy = ax + 0.5 * aw, ay + 0.5 * ah
+                bcx, bcy = bx + 0.5 * bw, by + 0.5 * bh
+                return math.hypot(acx - bcx, acy - bcy) <= 0.12
+            except Exception:
+                return False
+
+        filtered_raw: list[dict] = []
+        for d_item in raw_confirmed:
+            if str(d_item.get("source") or "") == "user_flagged":
+                filtered_raw.append(d_item)
+                continue
+            d_side_l = "back" if str(d_item.get("side") or "Front").strip().lower() == "back" else "front"
+            side_p = back_prior if d_side_l == "back" else front_prior
+            if not isinstance(side_p, dict):
+                side_p = front_prior or back_prior
+            drop_it = False
+            if isinstance(side_p, dict):
+                if bool(side_p.get("holder_edge_false_positive")) and str(d_item.get("category") or "").lower() in ("edges", "corners"):
+                    if float(d_item.get("confidence", 0.5) or 0.5) < 0.85:
+                        drop_it = True
+                if not drop_it:
+                    for reg in (side_p.get("ignored_defect_regions") or []):
+                        if isinstance(reg, dict) and _bbox_overlaps_prior_region(d_item.get("bbox_norm"), reg.get("bbox_norm")):
+                            drop_it = True
+                            break
+            if not drop_it:
+                filtered_raw.append(d_item)
+        raw_confirmed = filtered_raw
+
+    # Build top-level & per-side `learned_prior_applied` metadata for Deep Dive badge
+    if holder_defect_exclusions_applied:
+        for _side_cent, _side_pr in ((f_cent, front_prior), (b_cent, back_prior)):
+            if isinstance(_side_pr, dict) and (
+                bool(_side_pr.get("holder_edge_false_positive"))
+                or bool(_side_pr.get("light_border_mode"))
+                or (_side_pr.get("sleeve_inset_pct") is not None and float(_side_pr.get("sleeve_inset_pct") or 0.0) > 0.0)
+                or bool(_side_pr.get("ignored_defect_regions"))
+            ):
+                _lpa = dict(_side_cent.get("learned_prior_applied") or {})
+                _flds = list(_lpa.get("fields_applied") or [])
+                if "holder_defect_exclusions" not in _flds:
+                    _flds.append("holder_defect_exclusions")
+                _lpa["active"] = True
+                _lpa["bucket"] = str(_lpa.get("bucket") or _side_pr.get("bucket") or _side_pr.get("prior_key") or "")
+                _lpa["sample_count"] = max(
+                    int(_lpa.get("sample_count") or 0),
+                    int(_side_pr.get("prior_sample_count") or _side_pr.get("sample_count") or 0),
+                )
+                _lpa["fields_applied"] = _flds
+                _side_cent["learned_prior_applied"] = _lpa
+                _side_cent["prior_used"] = True
+
+    _combined_fields: list[str] = []
+    for _sc in (f_cent, b_cent):
+        for _fld in ((_sc.get("learned_prior_applied") or {}).get("fields_applied") or []):
+            if _fld not in _combined_fields:
+                _combined_fields.append(_fld)
+    if holder_defect_exclusions_applied and "holder_defect_exclusions" not in _combined_fields:
+        _combined_fields.append("holder_defect_exclusions")
+
+    _primary_lpa = (
+        f_cent.get("learned_prior_applied")
+        if (f_cent.get("learned_prior_applied") or {}).get("active")
+        else (
+            b_cent.get("learned_prior_applied")
+            if (b_cent.get("learned_prior_applied") or {}).get("active")
+            else None
+        )
+    )
+    _fallback_active_pr = front_prior if (isinstance(front_prior, dict) and front_prior.get("active")) else (
+        back_prior if (isinstance(back_prior, dict) and back_prior.get("active")) else None
+    )
+    learned_prior_applied_top = {
+        "active": bool((_primary_lpa and _primary_lpa.get("active")) or (holder_defect_exclusions_applied and _fallback_active_pr is not None)),
+        "bucket": str(
+            (_primary_lpa.get("bucket") if isinstance(_primary_lpa, dict) else "")
+            or (_fallback_active_pr.get("bucket") if isinstance(_fallback_active_pr, dict) else "")
+            or (_fallback_active_pr.get("prior_key") if isinstance(_fallback_active_pr, dict) else "")
+            or ""
+        ),
+        "sample_count": int(
+            (_primary_lpa.get("sample_count") if isinstance(_primary_lpa, dict) else 0)
+            or (_fallback_active_pr.get("prior_sample_count") if isinstance(_fallback_active_pr, dict) else 0)
+            or (_fallback_active_pr.get("sample_count") if isinstance(_fallback_active_pr, dict) else 0)
+            or 0
+        ),
+        "fields_applied": _combined_fields,
+    }
+
     diag = {
         "schema_version": _GRADING_DIAG_SCHEMA_VERSION,
         "sku": str(sku or "").strip(),
@@ -10194,6 +10679,7 @@ def estimate_card_pregrade(
             "front": f_cent,
             "back": b_cent,
         },
+        "learned_prior_applied": learned_prior_applied_top,
         "raw_confirmed_defects": raw_confirmed,
         "confirmed_defects": raw_confirmed,
         "superficial_artifacts": superficial_artifacts,
@@ -10692,6 +11178,10 @@ def flag_grading_error_and_reevaluate(
     with interprocess_file_lock(GRADING_FEEDBACK_LOG_FILE.with_suffix(".lock")):
         with open(GRADING_FEEDBACK_LOG_FILE, "a", encoding="utf-8") as fb_f:
             fb_f.write(json.dumps(feedback_record, ensure_ascii=False) + "\n")
+    try:
+        rebuild_learned_set_priors()
+    except Exception:
+        pass
 
     return {
         "success": True,
@@ -10713,6 +11203,61 @@ def _norm_prior_token(val: str) -> str:
     return re.sub(r"\s+", " ", str(val or "").strip().lower())
 
 
+def _cluster_ignored_defect_regions(
+    raw_regions: list[dict],
+    min_count: int = 3,
+) -> list[dict]:
+    """Clusters recurring dismissed defect bboxes and returns regions with >= `min_count` explicit flags."""
+    clusters: list[dict] = []
+    for item in raw_regions:
+        bb = item.get("bbox_norm")
+        if not (isinstance(bb, (list, tuple)) and len(bb) == 4):
+            continue
+        try:
+            ax, ay, aw, ah = [float(v) for v in bb]
+            if aw <= 0.001 or ah <= 0.001:
+                continue
+        except Exception:
+            continue
+        et = str(item.get("error_type") or "false_positive_artifact")
+        acx, acy = ax + 0.5 * aw, ay + 0.5 * ah
+        matched_cluster = None
+        for cl in clusters:
+            bx, by, bw, bh = cl["bbox_norm"]
+            ix1, iy1 = max(ax, bx), max(ay, by)
+            ix2, iy2 = min(ax + aw, bx + bw), min(ay + ah, by + bh)
+            inter = max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1)
+            union = max(1e-6, aw * ah + bw * bh - inter)
+            bcx, bcy = bx + 0.5 * bw, by + 0.5 * bh
+            if (inter / union) >= 0.25 or math.hypot(acx - bcx, acy - bcy) <= 0.12:
+                matched_cluster = cl
+                break
+        if matched_cluster is not None:
+            matched_cluster["boxes"].append([ax, ay, aw, ah])
+            matched_cluster["error_types"].add(et)
+            bs = matched_cluster["boxes"]
+            matched_cluster["bbox_norm"] = [
+                round(float(np.median([b[i] for b in bs])), 4) for i in range(4)
+            ]
+        else:
+            clusters.append({
+                "boxes": [[ax, ay, aw, ah]],
+                "bbox_norm": [round(ax, 4), round(ay, 4), round(aw, 4), round(ah, 4)],
+                "error_types": {et},
+            })
+
+    active_regions: list[dict] = []
+    for cl in clusters:
+        cnt = len(cl["boxes"])
+        if cnt >= min_count:
+            active_regions.append({
+                "bbox_norm": cl["bbox_norm"],
+                "count": cnt,
+                "error_types": sorted(cl["error_types"]),
+            })
+    return active_regions
+
+
 def rebuild_learned_set_priors(
     feedback_log_path: Optional[Path] = None,
     priors_path: Optional[Path] = None,
@@ -10720,16 +11265,58 @@ def rebuild_learned_set_priors(
     """
     Compiles `Cache/Grading_Feedback/grading_feedback_log.jsonl` into
     `Cache/Grading_Feedback/learned_set_priors.json` across a 3-tier hierarchy:
-      1. `(set_name, subset, side)` (active when `sample_count >= 3`)
-      2. `(set_name, side)` (active when `sample_count >= 5`)
-      3. `(card_format, side)` (fallback when `sample_count >= 5`)
+      1. `(set_name, subset, side)` (active when `geometry_sample_count >= 3` or `flag_sample_count >= 3`)
+      2. `(set_name, side)` (active when `geometry_sample_count >= 5` or `flag_sample_count >= 3`)
+      3. `(card_format, side)` (fallback when `geometry_sample_count >= 5` or `flag_sample_count >= 3`)
+
+    STRICT INVARIANT: Only explicit user edits (`update_card_grading_geometry` and
+    `flag_grading_error_and_reevaluate`) are written to the feedback log and aggregated here.
+    Untouched cards are never assumed perfect and never used for training.
+
+    Corner inset normalization format (`corner_insets_norm`):
+      Each corner (`tl`, `tr`, `bl`, `br`) stores `[dx_frac, dy_frac]` representing the
+      inward offset from the corresponding outer card box corner, normalized by `(outer_w, outer_h)`:
+        - `tl`: `[(tl_x - ox) / ow, (tl_y - oy) / oh]`
+        - `tr`: `[((ox + ow) - tr_x) / ow, (tr_y - oy) / oh]`
+        - `bl`: `[(bl_x - ox) / ow, ((oy + oh) - bl_y) / oh]`
+        - `br`: `[((ox + ow) - br_x) / ow, ((oy + oh) - br_y) / oh]`
     """
     log_p = Path(feedback_log_path) if feedback_log_path is not None else GRADING_FEEDBACK_LOG_FILE
     out_p = Path(priors_path) if priors_path is not None else LEARNED_SET_PRIORS_FILE
 
-    buckets_sss: dict[str, list[dict]] = defaultdict(list)
-    buckets_ss: dict[str, list[dict]] = defaultdict(list)
-    buckets_fs: dict[str, list[dict]] = defaultdict(list)
+    _FLAG_ERROR_TYPES = {
+        "holder_edge_false_positive",
+        "false_light_border",
+        "centering_sleeve_rim",
+        "false_positive_artifact",
+        "scanner_streak",
+        "not_a_defect_artwork",
+        "missed_real_defect",
+        "subgrade_calibration",
+    }
+
+    buckets_sss: dict[str, dict] = {}
+    buckets_ss: dict[str, dict] = {}
+    buckets_fs: dict[str, dict] = {}
+
+    def _get_bkt(store: dict[str, dict], key: str, set_disp: str, sub_disp: str, side_disp: str) -> dict:
+        if key not in store:
+            store[key] = {
+                "set_name": set_disp,
+                "subset": sub_disp,
+                "side": side_disp,
+                "geom_samples": [],
+                "flag_samples": [],
+            }
+        else:
+            if set_disp and not store[key]["set_name"]:
+                store[key]["set_name"] = set_disp
+            if sub_disp and not store[key]["subset"]:
+                store[key]["subset"] = sub_disp
+        return store[key]
+
+    explicit_geometry_edits = 0
+    explicit_defect_flags = 0
 
     if log_p.exists():
         try:
@@ -10747,16 +11334,25 @@ def rebuild_learned_set_priors(
             if not isinstance(rec, dict):
                 continue
 
+            err_type = str(rec.get("error_type") or "").strip()
             uc = rec.get("user_correction") if isinstance(rec.get("user_correction"), dict) else {}
             rg = rec.get("resolved_geometry") if isinstance(rec.get("resolved_geometry"), dict) else {}
+
             has_geom = (
-                str(rec.get("error_type") or "").strip() == "manual_geometry_update"
+                err_type == "manual_geometry_update"
                 or isinstance(uc.get("outer_card_rect"), list)
                 or isinstance(rg.get("outer_card_rect"), list)
+                or isinstance(uc.get("corners"), dict)
+                or isinstance(rg.get("corners"), dict)
                 or bool(uc.get("card_format"))
                 or bool(rg.get("card_format"))
             )
-            if not has_geom:
+            is_flag = (not has_geom) and (
+                err_type in _FLAG_ERROR_TYPES
+                or bool(uc.get("light_border_mode"))
+                or (uc.get("sleeve_inset_pct") is not None and float(uc.get("sleeve_inset_pct") or 0.0) > 0.0)
+            )
+            if not has_geom and not is_flag:
                 continue
 
             meta = rec.get("card_metadata") if isinstance(rec.get("card_metadata"), dict) else {}
@@ -10764,105 +11360,171 @@ def rebuild_learned_set_priors(
             sub_raw = str(meta.get("Subset") or rec.get("subset") or rec.get("Subset") or "").strip()
             set_n = _norm_prior_token(set_raw)
             sub_n = _norm_prior_token(sub_raw)
-            side_n = "back" if str(rec.get("side") or "").strip().lower() == "back" else "front"
+            side_raw = str(rec.get("side") or "").strip().lower()
+            target_sides = ["front", "back"] if side_raw == "both" else (["back"] if side_raw == "back" else ["front"])
 
-            outer_r = (
-                uc.get("outer_card_rect")
-                if (isinstance(uc.get("outer_card_rect"), list) and len(uc.get("outer_card_rect")) == 4)
-                else (
-                    rg.get("outer_card_rect")
-                    if (isinstance(rg.get("outer_card_rect"), list) and len(rg.get("outer_card_rect")) == 4)
-                    else None
+            if has_geom:
+                explicit_geometry_edits += 1
+                outer_r = (
+                    uc.get("outer_card_rect")
+                    if (isinstance(uc.get("outer_card_rect"), list) and len(uc.get("outer_card_rect")) == 4)
+                    else (
+                        rg.get("outer_card_rect")
+                        if (isinstance(rg.get("outer_card_rect"), list) and len(rg.get("outer_card_rect")) == 4)
+                        else None
+                    )
                 )
-            )
-            inner_r = (
-                uc.get("inner_frame_rect")
-                if (isinstance(uc.get("inner_frame_rect"), list) and len(uc.get("inner_frame_rect")) == 4)
-                else (
-                    rg.get("inner_frame_rect")
-                    if (isinstance(rg.get("inner_frame_rect"), list) and len(rg.get("inner_frame_rect")) == 4)
-                    else None
+                inner_r = (
+                    uc.get("inner_frame_rect")
+                    if (isinstance(uc.get("inner_frame_rect"), list) and len(uc.get("inner_frame_rect")) == 4)
+                    else (
+                        rg.get("inner_frame_rect")
+                        if (isinstance(rg.get("inner_frame_rect"), list) and len(rg.get("inner_frame_rect")) == 4)
+                        else None
+                    )
                 )
-            )
-            fmt_raw = str(uc.get("card_format") or rg.get("card_format") or "").strip().lower()
-            fmt = fmt_raw if fmt_raw in ("standard", "mini", "oversized", "non_standard") else ""
+                corners_d = (
+                    uc.get("corners")
+                    if (isinstance(uc.get("corners"), dict) and len(uc.get("corners")) == 4)
+                    else (
+                        rg.get("corners")
+                        if (isinstance(rg.get("corners"), dict) and len(rg.get("corners")) == 4)
+                        else None
+                    )
+                )
+                fmt_raw = str(uc.get("card_format") or rg.get("card_format") or "").strip().lower()
+                fmt = fmt_raw if fmt_raw in ("standard", "mini", "oversized", "non_standard") else ""
+                img_sz = rec.get("image_size") if (isinstance(rec.get("image_size"), list) and len(rec.get("image_size")) == 2) else None
 
-            img_sz = rec.get("image_size") if (isinstance(rec.get("image_size"), list) and len(rec.get("image_size")) == 2) else None
-
-            outer_w_norm = None
-            outer_h_norm = None
-            if outer_r is not None:
-                try:
-                    ow = float(outer_r[2])
-                    oh = float(outer_r[3])
-                    if ow > 0.05 and oh > 0.05:
-                        outer_w_norm = ow
-                        outer_h_norm = oh
-                except Exception:
-                    outer_w_norm = None
-                    outer_h_norm = None
-
-            outer_ar = None
-            try:
-                if rg.get("outer_ar") is not None and float(rg.get("outer_ar")) > 0.1:
-                    outer_ar = float(rg.get("outer_ar"))
-            except Exception:
-                outer_ar = None
-            if outer_ar is None and outer_w_norm is not None and outer_h_norm is not None:
-                if img_sz is not None:
+                # Derive outer_r from corners if outer_r omitted
+                if outer_r is None and isinstance(corners_d, dict):
                     try:
-                        iw_s, ih_s = float(img_sz[0]), float(img_sz[1])
-                        if iw_s > 0 and ih_s > 0:
-                            outer_ar = (outer_w_norm * iw_s) / (outer_h_norm * ih_s)
+                        xs_c = [float(corners_d[k][0]) for k in ("tl", "tr", "bl", "br")]
+                        ys_c = [float(corners_d[k][1]) for k in ("tl", "tr", "bl", "br")]
+                        ow_d = max(xs_c) - min(xs_c)
+                        oh_d = max(ys_c) - min(ys_c)
+                        if ow_d > 0.05 and oh_d > 0.05:
+                            outer_r = [min(xs_c), min(ys_c), ow_d, oh_d]
                     except Exception:
-                        outer_ar = None
-                if outer_ar is None:
+                        outer_r = None
+
+                outer_w_norm = None
+                outer_h_norm = None
+                if outer_r is not None:
+                    try:
+                        ow = float(outer_r[2])
+                        oh = float(outer_r[3])
+                        if ow > 0.05 and oh > 0.05:
+                            outer_w_norm = ow
+                            outer_h_norm = oh
+                    except Exception:
+                        outer_w_norm = None
+                        outer_h_norm = None
+
+                outer_ar = None
+                try:
+                    if rg.get("outer_ar") is not None and float(rg.get("outer_ar")) > 0.1:
+                        outer_ar = float(rg.get("outer_ar"))
+                except Exception:
+                    outer_ar = None
+                if outer_ar is None and outer_w_norm is not None and outer_h_norm is not None:
+                    if img_sz is not None:
+                        try:
+                            iw_s, ih_s = float(img_sz[0]), float(img_sz[1])
+                            if iw_s > 0 and ih_s > 0:
+                                outer_ar = (outer_w_norm * iw_s) / (outer_h_norm * ih_s)
+                        except Exception:
+                            outer_ar = None
+                    if outer_ar is None:
+                        if fmt == "mini":
+                            outer_ar = 1.5 / 2.625
+                        elif fmt == "standard":
+                            outer_ar = 2.5 / 3.5
+                        else:
+                            outer_ar = outer_w_norm / outer_h_norm
+                elif outer_ar is None and fmt:
                     if fmt == "mini":
                         outer_ar = 1.5 / 2.625
                     elif fmt == "standard":
                         outer_ar = 2.5 / 3.5
-                    else:
-                        outer_ar = outer_w_norm / outer_h_norm
-            elif outer_ar is None and fmt:
-                if fmt == "mini":
-                    outer_ar = 1.5 / 2.625
-                elif fmt == "standard":
-                    outer_ar = 2.5 / 3.5
 
-            insets = None
-            if outer_r is not None and inner_r is not None and outer_w_norm is not None and outer_h_norm is not None:
+                insets = None
+                if outer_r is not None and inner_r is not None and outer_w_norm is not None and outer_h_norm is not None:
+                    try:
+                        ox, oy, ow, oh = [float(v) for v in outer_r]
+                        ix, iy, iw_n, ih_n = [float(v) for v in inner_r]
+                        insets = [
+                            float(np.clip((ix - ox) / ow, 0.0, 0.45)),
+                            float(np.clip(((ox + ow) - (ix + iw_n)) / ow, 0.0, 0.45)),
+                            float(np.clip((iy - oy) / oh, 0.0, 0.45)),
+                            float(np.clip(((oy + oh) - (iy + ih_n)) / oh, 0.0, 0.45)),
+                        ]
+                    except Exception:
+                        insets = None
+
+                corner_insets = None
+                if isinstance(corners_d, dict) and outer_r is not None and outer_w_norm is not None and outer_h_norm is not None:
+                    try:
+                        ox, oy, ow, oh = [float(v) for v in outer_r]
+                        tl_x, tl_y = float(corners_d["tl"][0]), float(corners_d["tl"][1])
+                        tr_x, tr_y = float(corners_d["tr"][0]), float(corners_d["tr"][1])
+                        bl_x, bl_y = float(corners_d["bl"][0]), float(corners_d["bl"][1])
+                        br_x, br_y = float(corners_d["br"][0]), float(corners_d["br"][1])
+                        corner_insets = {
+                            "tl": [float(np.clip((tl_x - ox) / ow, -0.15, 0.25)), float(np.clip((tl_y - oy) / oh, -0.15, 0.25))],
+                            "tr": [float(np.clip(((ox + ow) - tr_x) / ow, -0.15, 0.25)), float(np.clip((tr_y - oy) / oh, -0.15, 0.25))],
+                            "bl": [float(np.clip((bl_x - ox) / ow, -0.15, 0.25)), float(np.clip(((oy + oh) - bl_y) / oh, -0.15, 0.25))],
+                            "br": [float(np.clip(((ox + ow) - br_x) / ow, -0.15, 0.25)), float(np.clip(((oy + oh) - br_y) / oh, -0.15, 0.25))],
+                        }
+                    except Exception:
+                        corner_insets = None
+
+                sample = {
+                    "outer_ar": outer_ar,
+                    "outer_w_norm": outer_w_norm,
+                    "outer_h_norm": outer_h_norm,
+                    "inner_insets_norm": insets,
+                    "corner_insets_norm": corner_insets,
+                    "card_format": fmt,
+                }
+                for side_n in target_sides:
+                    if set_n and sub_n:
+                        _get_bkt(buckets_sss, f"{set_n}|{sub_n}|{side_n}", set_raw, sub_raw, side_n)["geom_samples"].append(sample)
+                    if set_n:
+                        _get_bkt(buckets_ss, f"{set_n}|{side_n}", set_raw, "", side_n)["geom_samples"].append(sample)
+                    if fmt:
+                        _get_bkt(buckets_fs, f"{fmt}|{side_n}", fmt, "", side_n)["geom_samples"].append(sample)
+            elif is_flag:
+                explicit_defect_flags += 1
+                s_ins_val = None
                 try:
-                    ox, oy, ow, oh = [float(v) for v in outer_r]
-                    ix, iy, iw_n, ih_n = [float(v) for v in inner_r]
-                    insets = [
-                        float(np.clip((ix - ox) / ow, 0.0, 0.45)),
-                        float(np.clip(((ox + ow) - (ix + iw_n)) / ow, 0.0, 0.45)),
-                        float(np.clip((iy - oy) / oh, 0.0, 0.45)),
-                        float(np.clip(((oy + oh) - (iy + ih_n)) / oh, 0.0, 0.45)),
-                    ]
+                    if uc.get("sleeve_inset_pct") is not None and float(uc.get("sleeve_inset_pct") or 0.0) > 0.0:
+                        s_ins_val = float(np.clip(float(uc["sleeve_inset_pct"]), 0.0, 0.12))
                 except Exception:
-                    insets = None
+                    s_ins_val = None
+                flag_sample = {
+                    "error_type": err_type,
+                    "holder_edge_false_positive": (err_type == "holder_edge_false_positive"),
+                    "light_border_mode": (err_type == "false_light_border" or bool(uc.get("light_border_mode"))),
+                    "sleeve_inset_pct": s_ins_val,
+                    "bbox_norm": rec.get("bbox_norm") if (isinstance(rec.get("bbox_norm"), list) and len(rec.get("bbox_norm")) == 4) else None,
+                }
+                for side_n in target_sides:
+                    if set_n and sub_n:
+                        _get_bkt(buckets_sss, f"{set_n}|{sub_n}|{side_n}", set_raw, sub_raw, side_n)["flag_samples"].append(flag_sample)
+                    if set_n:
+                        _get_bkt(buckets_ss, f"{set_n}|{side_n}", set_raw, "", side_n)["flag_samples"].append(flag_sample)
 
-            sample = {
-                "outer_ar": outer_ar,
-                "outer_w_norm": outer_w_norm,
-                "outer_h_norm": outer_h_norm,
-                "inner_insets_norm": insets,
-                "card_format": fmt,
-            }
-            if set_n and sub_n:
-                buckets_sss[f"{set_n}|{sub_n}|{side_n}"].append(sample)
-            if set_n:
-                buckets_ss[f"{set_n}|{side_n}"].append(sample)
-            if fmt:
-                buckets_fs[f"{fmt}|{side_n}"].append(sample)
+    def _aggregate_bucket(bkt: dict, tier_name: str, min_geom_samples: int, min_flag_samples: int = 3) -> dict:
+        g_samples = bkt["geom_samples"]
+        f_samples = bkt["flag_samples"]
 
-    def _aggregate_bucket(samples: list[dict], tier_name: str, min_samples: int) -> dict:
-        ar_vals = [s["outer_ar"] for s in samples if s.get("outer_ar") is not None]
-        w_vals = [s["outer_w_norm"] for s in samples if s.get("outer_w_norm") is not None]
-        h_vals = [s["outer_h_norm"] for s in samples if s.get("outer_h_norm") is not None]
-        inset_vals = [s["inner_insets_norm"] for s in samples if s.get("inner_insets_norm") is not None]
-        fmt_vals = [s["card_format"] for s in samples if s.get("card_format")]
+        ar_vals = [s["outer_ar"] for s in g_samples if s.get("outer_ar") is not None]
+        w_vals = [s["outer_w_norm"] for s in g_samples if s.get("outer_w_norm") is not None]
+        h_vals = [s["outer_h_norm"] for s in g_samples if s.get("outer_h_norm") is not None]
+        inset_vals = [s["inner_insets_norm"] for s in g_samples if s.get("inner_insets_norm") is not None]
+        corner_vals = [s["corner_insets_norm"] for s in g_samples if isinstance(s.get("corner_insets_norm"), dict)]
+        fmt_vals = [s["card_format"] for s in g_samples if s.get("card_format")]
 
         maj_fmt = None
         if fmt_vals:
@@ -10875,11 +11537,48 @@ def rebuild_learned_set_priors(
                     maj_fmt = fv
                     break
 
-        cnt = len(samples)
+        agg_corners = None
+        if corner_vals:
+            agg_corners = {
+                ck: [
+                    round(float(np.median([cv[ck][0] for cv in corner_vals])), 4),
+                    round(float(np.median([cv[ck][1] for cv in corner_vals])), 4),
+                ]
+                for ck in ("tl", "tr", "bl", "br")
+            }
+
+        he_fp_cnt = sum(1 for fs in f_samples if fs.get("holder_edge_false_positive"))
+        lb_cnt = sum(1 for fs in f_samples if fs.get("light_border_mode"))
+        si_vals = [fs["sleeve_inset_pct"] for fs in f_samples if fs.get("sleeve_inset_pct") is not None]
+        dismissed_regs = [
+            {"bbox_norm": fs["bbox_norm"], "error_type": fs["error_type"]}
+            for fs in f_samples
+            if fs.get("bbox_norm") is not None
+            and fs.get("error_type") in ("false_positive_artifact", "scanner_streak", "not_a_defect_artwork", "holder_edge_false_positive")
+        ]
+        active_ignored_regions = _cluster_ignored_defect_regions(dismissed_regs, min_count=min_flag_samples)
+
+        he_fp_active = bool(he_fp_cnt >= min_flag_samples)
+        lb_active = bool(lb_cnt >= min_flag_samples)
+        si_active = round(float(np.median(si_vals)), 4) if len(si_vals) >= min_flag_samples else None
+
+        geom_cnt = len(g_samples)
+        flag_cnt = len(f_samples)
+        tot_cnt = geom_cnt + flag_cnt
+        geom_active = bool(geom_cnt >= min_geom_samples)
+        flags_active = bool(he_fp_active or lb_active or (si_active is not None) or len(active_ignored_regions) > 0)
+
         return {
             "tier": tier_name,
-            "sample_count": cnt,
-            "active": bool(cnt >= min_samples),
+            "set_name": bkt["set_name"],
+            "subset": bkt["subset"],
+            "side": bkt["side"],
+            "geometry_sample_count": geom_cnt,
+            "flag_sample_count": flag_cnt,
+            "sample_count": tot_cnt,
+            "geometry_active": geom_active,
+            "flags_active": flags_active,
+            "active": bool(geom_active or flags_active),
             "outer_ar": round(float(np.median(ar_vals)), 4) if ar_vals else None,
             "outer_w_norm": round(float(np.median(w_vals)), 4) if w_vals else None,
             "outer_h_norm": round(float(np.median(h_vals)), 4) if h_vals else None,
@@ -10888,21 +11587,34 @@ def rebuild_learned_set_priors(
                 if inset_vals
                 else None
             ),
+            "corner_insets_norm": agg_corners,
             "card_format": maj_fmt,
+            "holder_edge_false_positive": he_fp_active,
+            "holder_edge_false_positive_count": he_fp_cnt,
+            "light_border_mode": lb_active,
+            "light_border_mode_count": lb_cnt,
+            "sleeve_inset_pct": si_active,
+            "sleeve_inset_count": len(si_vals),
+            "ignored_defect_regions": active_ignored_regions,
         }
 
+    now_iso = datetime.now().isoformat(timespec="seconds")
     payload = {
-        "schema_version": 1,
-        "updated_at": datetime.now().isoformat(timespec="seconds"),
+        "schema_version": 2,
+        "updated_at": now_iso,
+        "last_rebuilt_at": now_iso,
+        "explicit_geometry_edits": explicit_geometry_edits,
+        "explicit_defect_flags": explicit_defect_flags,
+        "total_explicit_edits": explicit_geometry_edits + explicit_defect_flags,
         "tiers": {
             "set_subset_side": {
-                k: _aggregate_bucket(v, "set_subset_side", 3) for k, v in buckets_sss.items()
+                k: _aggregate_bucket(v, "set_subset_side", 3, 3) for k, v in buckets_sss.items()
             },
             "set_side": {
-                k: _aggregate_bucket(v, "set_side", 5) for k, v in buckets_ss.items()
+                k: _aggregate_bucket(v, "set_side", 5, 3) for k, v in buckets_ss.items()
             },
             "format_side": {
-                k: _aggregate_bucket(v, "format_side", 5) for k, v in buckets_fs.items()
+                k: _aggregate_bucket(v, "format_side", 5, 3) for k, v in buckets_fs.items()
             },
         },
     }
@@ -10929,11 +11641,11 @@ def lookup_learned_prior(
     card_format_hint: str = "",
 ) -> Optional[dict]:
     """
-    Looks up an active learned geometry prior using mtime-based in-memory caching.
+    Looks up an active learned geometry & defect-exclusion prior using mtime-based caching.
     Follows the 3-tier hierarchy:
-      1. `(set_name, subset, side)` (`sample_count >= 3`)
-      2. `(set_name, side)` (`sample_count >= 5`)
-      3. `(card_format, side)` (`sample_count >= 5`)
+      1. `(set_name, subset, side)` (`geometry_sample_count >= 3` or `flags_active`)
+      2. `(set_name, side)` (`geometry_sample_count >= 5` or `flags_active`)
+      3. `(card_format, side)` (`geometry_sample_count >= 5` or `flags_active`)
     """
     p = Path(priors_path) if priors_path is not None else LEARNED_SET_PRIORS_FILE
     if not p.exists():
@@ -10979,13 +11691,154 @@ def lookup_learned_prior(
         if not isinstance(entry, dict):
             continue
         cnt = int(entry.get("sample_count") or 0)
-        if bool(entry.get("active")) and cnt >= min_cnt:
+        g_cnt = int(entry.get("geometry_sample_count", cnt) or 0)
+        f_active = bool(entry.get("flags_active", False))
+        g_active = bool(entry.get("geometry_active", g_cnt >= min_cnt))
+        if bool(entry.get("active")) and (g_active or f_active or cnt >= min_cnt):
             res = dict(entry)
             res["prior_key"] = f"{tier_name}:{b_key}"
             res["prior_sample_count"] = cnt
+            disp_set = str(entry.get("set_name") or set_name or b_key.split("|")[0]).strip()
+            disp_sub = str(entry.get("subset") or subset or "").strip()
+            if tier_name == "set_subset_side" and disp_sub:
+                res["bucket"] = f"{disp_set} | {disp_sub} | {side_n}"
+            else:
+                res["bucket"] = f"{disp_set} | {side_n}"
             return res
 
     return None
+
+
+def get_grading_learning_summary(
+    feedback_log_path: Optional[Path] = None,
+    priors_path: Optional[Path] = None,
+) -> dict:
+    """
+    Returns an explicit-only grading learning summary for the UI & diagnostics:
+      - Confirms untouched cards are NEVER assumed perfect or used for training.
+      - Reports explicit geometry edits, explicit defect flags, active learned sets
+        (>= 3 samples), and pending sets (1–2 samples).
+    """
+    log_p = Path(feedback_log_path) if feedback_log_path is not None else GRADING_FEEDBACK_LOG_FILE
+    out_p = Path(priors_path) if priors_path is not None else LEARNED_SET_PRIORS_FILE
+
+    data: Optional[dict] = None
+    if out_p.exists():
+        try:
+            loaded = json.loads(out_p.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict) and isinstance(loaded.get("tiers"), dict):
+                data = loaded
+        except Exception:
+            data = None
+
+    if data is None and log_p.exists():
+        try:
+            data = rebuild_learned_set_priors(feedback_log_path=log_p, priors_path=out_p)
+        except Exception:
+            data = None
+
+    explicit_geom = int((data or {}).get("explicit_geometry_edits") or 0)
+    explicit_flags = int((data or {}).get("explicit_defect_flags") or 0)
+    last_rebuilt_at = (data or {}).get("last_rebuilt_at") or (data or {}).get("updated_at") or None
+
+    # Fallback count from log if priors file was v1 schema without top-level counts
+    if data is not None and "explicit_geometry_edits" not in data and log_p.exists():
+        try:
+            for line in log_p.read_text(encoding="utf-8", errors="ignore").splitlines():
+                s = line.strip()
+                if not s:
+                    continue
+                rec = json.loads(s)
+                if not isinstance(rec, dict):
+                    continue
+                et = str(rec.get("error_type") or "").strip()
+                if et == "manual_geometry_update":
+                    explicit_geom += 1
+                elif et:
+                    explicit_flags += 1
+        except Exception:
+            pass
+
+    active_sets: list[dict] = []
+    pending_sets: list[dict] = []
+
+    tiers = (data or {}).get("tiers") if isinstance((data or {}).get("tiers"), dict) else {}
+    for tier_name in ("set_subset_side", "set_side", "format_side"):
+        tier_map = tiers.get(tier_name)
+        if not isinstance(tier_map, dict):
+            continue
+        for b_key, entry in tier_map.items():
+            if not isinstance(entry, dict):
+                continue
+            parts = str(b_key).split("|")
+            disp_set = str(entry.get("set_name") or (parts[0] if parts else "")).strip()
+            disp_sub = str(entry.get("subset") or (parts[1] if len(parts) >= 3 else "")).strip()
+            disp_side = str(entry.get("side") or (parts[-1] if parts else "front")).strip().lower()
+            bucket_label = (
+                f"{disp_set} | {disp_sub} | {disp_side}"
+                if (tier_name == "set_subset_side" and disp_sub)
+                else f"{disp_set} | {disp_side}"
+            )
+            g_cnt = int(entry.get("geometry_sample_count", entry.get("sample_count", 0)) or 0)
+            f_cnt = int(entry.get("flag_sample_count", 0) or 0)
+            tot_cnt = int(entry.get("sample_count", g_cnt + f_cnt) or 0)
+            if tot_cnt <= 0:
+                continue
+
+            priors_active: list[str] = []
+            if entry.get("inner_insets_norm") is not None:
+                priors_active.append("Inner Centering")
+            if entry.get("outer_w_norm") is not None and entry.get("outer_h_norm") is not None:
+                priors_active.append("Outer Box")
+            if entry.get("corner_insets_norm") is not None:
+                priors_active.append("Corner Insets")
+            if (
+                bool(entry.get("holder_edge_false_positive"))
+                or bool(entry.get("light_border_mode"))
+                or (entry.get("sleeve_inset_pct") is not None)
+                or bool(entry.get("ignored_defect_regions"))
+            ):
+                priors_active.append("Holder/Defect Exclusions")
+
+            row_summary = {
+                "bucket": bucket_label,
+                "tier": tier_name,
+                "set_name": disp_set,
+                "subset": disp_sub,
+                "side": disp_side,
+                "sample_count": tot_cnt,
+                "geometry_samples": g_cnt,
+                "flag_samples": f_cnt,
+                "priors_active": priors_active,
+                "holder_edge_false_positive": bool(entry.get("holder_edge_false_positive", False)),
+                "light_border_mode": bool(entry.get("light_border_mode", False)),
+                "sleeve_inset_pct": (
+                    float(entry["sleeve_inset_pct"])
+                    if entry.get("sleeve_inset_pct") is not None
+                    else None
+                ),
+            }
+            if bool(entry.get("active")):
+                active_sets.append(row_summary)
+            else:
+                pending_sets.append(row_summary)
+
+    active_sets.sort(key=lambda r: (-int(r["sample_count"]), r["tier"], r["bucket"]))
+    pending_sets.sort(key=lambda r: (-int(r["sample_count"]), r["tier"], r["bucket"]))
+
+    return {
+        "ok": True,
+        "untouched_cards_ignored": True,
+        "policy": "Untouched cards are never assumed perfect or used for training — only explicit centering, corner, and defect-flag edits teach the model.",
+        "explicit_geometry_edits": explicit_geom,
+        "explicit_defect_flags": explicit_flags,
+        "total_explicit_edits": explicit_geom + explicit_flags,
+        "active_set_count": len(active_sets),
+        "pending_set_count": len(pending_sets),
+        "last_rebuilt_at": last_rebuilt_at,
+        "active_sets": active_sets,
+        "pending_sets": pending_sets,
+    }
 
 
 def update_card_grading_geometry(
@@ -11236,6 +12089,7 @@ def update_card_grading_geometry(
         "resolved_geometry": {
             "outer_card_rect": resolved_outer,
             "inner_frame_rect": side_cent.get("inner_frame_rect"),
+            "corners": side_cent.get("corners"),
             "card_format": side_cent.get("card_format"),
             "outer_ar": resolved_ar,
         },
@@ -12093,8 +12947,11 @@ def reidentify_batch_cards(
             continue
 
         try:
-            f_img = Image.open(f_path).convert("RGB")
-            b_img = Image.open(b_path).convert("RGB")
+            with Image.open(f_path) as _fim_reid:
+                f_raw_dpi = _fim_reid.info.get("dpi")
+                f_img = _fim_reid.convert("RGB")
+            with Image.open(b_path) as _bim_reid:
+                b_img = _bim_reid.convert("RGB")
             b_oriented, ocr_bundle = extract_back_ocr_and_orient(b_img, force_all_angles=True)
             back_rot_ang = int(ocr_bundle.get("back_rotation_angle", 0) or 0)
             b_sc0 = ocr_bundle.get("back_score_0")
@@ -12133,6 +12990,57 @@ def reidentify_batch_cards(
             f_box = detect_physical_card_box(f_img, expected_format=_reid_fmt_arg)
             b_box = detect_physical_card_box(b_oriented, expected_format=_reid_fmt_arg)
 
+            # Detect physical card size class (respecting embedded DPI & explicit card_size lock)
+            reid_eff_size = _reid_fmt if _reid_fmt in ("standard", "mini", "oversized") else "auto"
+            reid_size_conf = 1.0 if reid_eff_size in ("standard", "mini", "oversized") else 0.0
+            reid_explicit_size = reid_eff_size in ("standard", "mini", "oversized")
+            try:
+                from Core.card_geometry import detect_card_size_class as _detect_card_size_reid
+
+                sz_reid = _detect_card_size_reid(
+                    f_img,
+                    back_img=b_oriented,
+                    front_box=f_box,
+                    back_box=b_box,
+                    dpi=float(RUNTIME_CONFIG.get("scanner_dpi", 600)),
+                    card_size_hint=_reid_fmt if _reid_fmt in ("standard", "mini", "oversized", "auto") else "auto",
+                    image_dpi=f_raw_dpi,
+                )
+                reid_eff_size = str(sz_reid.get("effective_card_size") or reid_eff_size or "standard")
+                reid_size_conf = float(sz_reid.get("size_confidence") or 0.0)
+            except Exception:
+                pass
+
+            # Filter checklist rows & parallel candidates by physical card size (preserving set_name context)
+            unit_row_root_df = row_root_df
+            unit_parallels_map = parallels_map
+            try:
+                from Core.parallel_inference import filter_candidates_by_card_size as _filter_cands_reid
+
+                if reid_eff_size in ("mini", "standard", "oversized") and (reid_explicit_size or reid_size_conf >= 0.75):
+                    unit_row_root_df = _filter_cands_reid(
+                        row_root_df,
+                        effective_card_size=reid_eff_size,
+                        size_confidence=reid_size_conf,
+                        explicit_override=reid_explicit_size,
+                        set_name=row_set_hint or pre_set,
+                    )
+                    if isinstance(parallels_map, dict) and parallels_map:
+                        filtered_pmap = {}
+                        for pm_k, pm_subs in parallels_map.items():
+                            pm_set = str(pm_k[0]) if (isinstance(pm_k, tuple) and len(pm_k) >= 1) else (row_set_hint or pre_set)
+                            filtered_pmap[pm_k] = _filter_cands_reid(
+                                pm_subs,
+                                effective_card_size=reid_eff_size,
+                                size_confidence=reid_size_conf,
+                                explicit_override=reid_explicit_size,
+                                set_name=pm_set,
+                            )
+                        unit_parallels_map = filtered_pmap
+            except Exception:
+                unit_row_root_df = row_root_df
+                unit_parallels_map = parallels_map
+
             sku_reid_k = str(row.get("SKU") or "").strip()
             sku_geom = reid_geom_map.get(sku_reid_k) if isinstance(reid_geom_map, dict) else None
             f_outer_rect = (
@@ -12148,8 +13056,8 @@ def reidentify_batch_cards(
             try:
                 from Core.image_deskew import extract_tight_card_crop as _extract_tight_reid
 
-                f_id_crop = _extract_tight_reid(f_img, outer_card_rect=f_outer_rect, card_box_px=f_box)
-                b_id_crop = _extract_tight_reid(b_oriented, outer_card_rect=b_outer_rect, card_box_px=b_box)
+                f_id_crop = _extract_tight_reid(f_img, outer_card_rect=f_outer_rect, card_box_px=f_box, card_size=reid_eff_size)
+                b_id_crop = _extract_tight_reid(b_oriented, outer_card_rect=b_outer_rect, card_box_px=b_box, card_size=reid_eff_size)
             except Exception:
                 f_id_crop = None
                 b_id_crop = None
@@ -12161,8 +13069,8 @@ def reidentify_batch_cards(
                 front_box=f_box,
                 back_box=b_box,
                 ocr_bundle=ocr_bundle,
-                active_root_df=row_root_df,
-                parallels_map=parallels_map,
+                active_root_df=unit_row_root_df,
+                parallels_map=unit_parallels_map,
                 ordinary_roots=ordinary_roots,
                 template_catalog=template_catalog,
                 reviewed_by_card=reviewed_by_card,
@@ -12176,6 +13084,7 @@ def reidentify_batch_cards(
                 precomputed_front_desc=f_desc_pre,
                 front_id_crop_img=f_id_crop,
                 back_id_crop_img=b_id_crop,
+                card_size_override=reid_eff_size if (reid_explicit_size or reid_size_conf >= 0.75) else "auto",
             )
 
             new_set = id_res["Set"]
@@ -12184,6 +13093,44 @@ def reidentify_batch_cards(
             new_tm = id_res["Team"]
             new_attr = id_res["Attributes"]
             chosen_sub = id_res["Subset"]
+
+            # Mini Back disambiguation during Re-ID (matches batch ingest behavior)
+            if reid_eff_size == "mini" and not clean_locked_subset:
+                try:
+                    from Core.parallel_inference import disambiguate_mini_back_variation as _disambig_mini_reid
+
+                    pk_reid = (new_set, norm(new_cnum), norm(new_plr))
+                    cand_mini_subs = list(
+                        unit_parallels_map.get(pk_reid)
+                        or unit_parallels_map.get((new_set, new_cnum, new_plr))
+                        or []
+                    )
+                    if len(cand_mini_subs) > 1:
+                        mb_res = _disambig_mini_reid(
+                            back_img=b_id_crop if b_id_crop is not None else b_oriented,
+                            candidate_subsets=cand_mini_subs,
+                            template_catalog=template_catalog,
+                            set_name=new_set,
+                            card_number=new_cnum,
+                            reviewed_by_card=reviewed_by_card,
+                        )
+                        mb_sub = str(mb_res.get("recommended_subset") or mb_res.get("best_subset") or "").strip()
+                        mb_conf = float(mb_res.get("confidence") or 0.0)
+                        mb_method = str(mb_res.get("method") or "none")
+                        if mb_sub and mb_conf >= 0.45 and mb_method in ("back_template", "border_color_heuristic"):
+                            chosen_sub = mb_sub
+                            id_res["Subset"] = mb_sub
+                            if mb_conf > float(id_res.get("Template_Similarity") or 0.0):
+                                id_res["Template_Similarity"] = mb_conf
+                            if mb_method == "back_template" and mb_conf >= 0.65:
+                                id_res["Needs_Review"] = False
+                            scores_mb = mb_res.get("scores") or {}
+                            if isinstance(scores_mb, dict) and scores_mb:
+                                top3_mb = sorted(scores_mb.items(), key=lambda kv: float(kv[1]), reverse=True)[:3]
+                                id_res["Top_3_Template_Candidates"] = " | ".join(f"{k}({float(v):.3f})" for k, v in top3_mb)
+                except Exception:
+                    pass
+
             old_cnum = str(row.get("Card_Number", "")).strip().lstrip("#")
             old_plr = str(row.get("Player", "")).strip()
 

@@ -1709,20 +1709,22 @@ def detect_card_size_class(
     holder_box: Optional[tuple[int, int, int, int] | list[float]] = None,
     dpi: Optional[float] = None,
     card_size_hint: str = "auto",
+    image_dpi: Optional[tuple[float, float] | list[float] | float] = None,
 ) -> dict:
     """
     Classifies a card scan into `"standard"` (2.5"x3.5"), `"mini"` (1.5"x2.625"),
     or `"oversized"` (5"x7") using aspect ratio, holder-pocket occupancy ratio,
     calibrated DPI physical dimensions, and optional explicit `card_size_hint`.
 
-    Detection rules:
-      - `"mini"`: orientation-normalized aspect <= 0.625 OR
-        (`holder_area_ratio > 0` and `holder_area_ratio <= 0.36` inside a holder) OR
-        (`physical_width_in > 0` and `min(physical_width_in, physical_height_in) < 2.1`).
-      - `"oversized"`: calibrated `min(physical_width_in, physical_height_in) >= 4.2` OR
-        explicit `card_size_hint == "oversized"`.
-      - Explicit `card_size_hint` in `("standard", "mini", "oversized")` always sets
-        `effective_card_size`.
+    DPI resolution rules:
+      - Prefers valid embedded image DPI (`image_dpi` or `front_img.info.get("dpi")`,
+        `72.0 <= d <= 2400.0`) over an unverified fallback `dpi` (e.g. default 600).
+      - When no verified embedded DPI is available, relies on orientation-normalized
+        aspect ratio (`~0.571` / `1.75` mini vs `~0.714` / `1.40` standard) and
+        holder-area ratio rather than blindly dividing pixel width by 600 DPI
+        (preventing 300-DPI Standard scans from being misclassified as Mini).
+      - Explicit `card_size_hint` in `("standard", "mini", "oversized")` always locks
+        `effective_card_size` with high confidence.
     """
     if isinstance(front_img, Image.Image):
         f_pil = front_img.convert("RGB")
@@ -1782,22 +1784,38 @@ def detect_card_size_class(
         holder_area_ratio = occ if has_margin else 0.0
         in_holder = bool(has_margin and occ < 0.88)
 
-    # Calibrated physical dimensions in inches
-    eff_dpi = 0.0
-    if dpi is not None:
+    # Calibrated physical dimensions in inches:
+    # Prefer verified embedded image DPI (`image_dpi` or `front_img.info["dpi"]`) in [72, 2400]
+    # over an unverified fallback `dpi` argument.
+    def _parse_dpi_value(raw_val: Any, min_d: float = 72.0, max_d: float = 2400.0) -> float:
+        if raw_val is None:
+            return 0.0
         try:
-            d_val = float(dpi)
-            if math.isfinite(d_val) and d_val >= 50.0:
-                eff_dpi = d_val
+            if isinstance(raw_val, (tuple, list)):
+                if not raw_val:
+                    return 0.0
+                vals = [float(v) for v in raw_val[:2] if v is not None]
+                vals = [v for v in vals if math.isfinite(v) and min_d <= v <= max_d]
+                if not vals:
+                    return 0.0
+                return float(sum(vals) / len(vals))
+            d_v = float(raw_val)
+            if math.isfinite(d_v) and min_d <= d_v <= max_d:
+                return d_v
         except Exception:
-            eff_dpi = 0.0
-    elif isinstance(pil_dpi_raw, (tuple, list)) and len(pil_dpi_raw) >= 1:
-        try:
-            d_val = float(pil_dpi_raw[0])
-            if math.isfinite(d_val) and d_val >= 72.0:
-                eff_dpi = d_val
-        except Exception:
-            eff_dpi = 0.0
+            return 0.0
+        return 0.0
+
+    embedded_src = image_dpi if image_dpi is not None else pil_dpi_raw
+    verified_dpi = _parse_dpi_value(embedded_src, min_d=72.0, max_d=2400.0)
+    fallback_dpi = _parse_dpi_value(dpi, min_d=50.0, max_d=2400.0)
+
+    if verified_dpi > 0.0:
+        eff_dpi = verified_dpi
+        dpi_verified = True
+    else:
+        eff_dpi = fallback_dpi
+        dpi_verified = False
 
     if eff_dpi > 0.0:
         phys_w = round(cw_px / eff_dpi, 3)
@@ -1811,33 +1829,47 @@ def detect_card_size_class(
     if hint_clean not in ("standard", "mini", "oversized", "auto"):
         hint_clean = "auto"
 
+    is_std_aspect = bool(0.65 <= card_ar <= 0.79)
+    is_mini_aspect = bool(card_ar > 0.0 and card_ar <= 0.625)
+    is_mini_holder = bool(in_holder and holder_area_ratio > 0.0 and holder_area_ratio <= 0.36)
+
     reasons: list[str] = []
-    if min_phys >= 4.2:
+    if min_phys >= 4.2 and (dpi_verified or not is_mini_aspect):
         detected_size = "oversized"
-        size_conf = 0.96
+        size_conf = 0.96 if dpi_verified else 0.85
         reasons.append(f"physical_short_side={min_phys:.2f}in>=4.2in")
     else:
         mini_signals = 0
-        if card_ar > 0.0 and card_ar <= 0.625:
+        if is_mini_aspect:
             mini_signals += 1
             reasons.append(f"aspect={card_ar:.3f}<=0.625")
-        if in_holder and holder_area_ratio > 0.0 and holder_area_ratio <= 0.36:
+        if is_mini_holder:
             mini_signals += 1
             reasons.append(f"holder_area_ratio={holder_area_ratio:.3f}<=0.36")
         if min_phys > 0.0 and min_phys < 2.1:
-            mini_signals += 1
-            reasons.append(f"physical_short_side={min_phys:.2f}in<2.1in")
+            if dpi_verified:
+                mini_signals += 1
+                reasons.append(f"verified_physical_short_side={min_phys:.2f}in<2.1in")
+            elif (not is_std_aspect) or eff_dpi < 550.0:
+                # Trust explicit lower-DPI calibration (<550 DPI) or non-standard AR;
+                # ignore unverified high-DPI fallback (e.g. default 600 DPI) when AR matches Standard (~1.40)
+                mini_signals += 1
+                reasons.append(f"fallback_physical_short_side={min_phys:.2f}in<2.1in")
+            else:
+                reasons.append(
+                    f"ignored_unverified_dpi_phys={min_phys:.2f}in(std_aspect={card_ar:.3f})"
+                )
 
         if mini_signals > 0:
             detected_size = "mini"
             size_conf = 0.86 if mini_signals == 1 else (0.94 if mini_signals == 2 else 0.98)
         elif hint_clean == "oversized":
             detected_size = "oversized"
-            size_conf = 0.90
+            size_conf = 0.95
             reasons.append("explicit_oversized_hint")
         else:
             detected_size = "standard"
-            if 0.65 <= card_ar <= 0.79:
+            if is_std_aspect:
                 size_conf = 0.92
                 reasons.append(f"standard_aspect={card_ar:.3f}")
             else:
@@ -1846,6 +1878,7 @@ def detect_card_size_class(
 
     if hint_clean in ("standard", "mini", "oversized"):
         effective_size = hint_clean
+        size_conf = max(size_conf, 0.95)
         if hint_clean != detected_size:
             reasons.append(f"hint_override={hint_clean}")
     else:
@@ -1858,6 +1891,8 @@ def detect_card_size_class(
         "holder_area_ratio": round(float(holder_area_ratio), 4),
         "physical_width_in": float(phys_w),
         "physical_height_in": float(phys_h),
+        "dpi_used": round(float(eff_dpi), 2),
+        "dpi_verified": bool(dpi_verified),
         "size_confidence": round(float(size_conf), 3),
         "reason": "; ".join(reasons) if reasons else "standard",
     }

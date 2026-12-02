@@ -515,6 +515,7 @@ INVENTORY_COLUMNS = [
 RUNTIME_CONFIG = {
     "scanner_dpi": 600,
     "batch_preserve_lossless_png": True,
+    "batch_apply_uniform_crop": True,
     "listing_upload_centered_crop": True,
     "listing_crop_padding_pct": {
         "semi_rigid": 0.055,
