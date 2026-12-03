@@ -1896,3 +1896,486 @@ def detect_card_size_class(
         "size_confidence": round(float(size_conf), 3),
         "reason": "; ".join(reasons) if reasons else "standard",
     }
+
+
+# ==============================================================================
+# FRONT <-> BACK HORIZONTAL GEOMETRY MIRRORING & ASSISTED EDGE SNAP
+# ==============================================================================
+def mirror_geometry_across_card(
+    outer_card_rect_norm: list[float] | tuple[float, float, float, float],
+    corners_norm: Optional[dict[str, list[float] | tuple[float, float]]] = None,
+) -> dict:
+    """Horizontally mirrors normalized outer card boundary `[x1, y1, x2, y2]` and
+    optional 4-corner quad `{"tl", "tr", "bl", "br"}` across `x -> 1.0 - x` for
+    Front <-> Back physical alignment. Never touches inner artwork box.
+    """
+    if not (isinstance(outer_card_rect_norm, (list, tuple)) and len(outer_card_rect_norm) == 4):
+        raise ValueError(f"outer_card_rect_norm must be [x1, y1, x2, y2], got {outer_card_rect_norm!r}")
+    x1, y1, x2, y2 = [float(v) for v in outer_card_rect_norm]
+    if not all(math.isfinite(v) for v in (x1, y1, x2, y2)):
+        raise ValueError(f"outer_card_rect_norm contains non-finite values: {outer_card_rect_norm!r}")
+
+    cx1 = float(np.clip(min(x1, x2), 0.0, 1.0))
+    cy1 = float(np.clip(min(y1, y2), 0.0, 1.0))
+    cx2 = float(np.clip(max(x1, x2), 0.0, 1.0))
+    cy2 = float(np.clip(max(y1, y2), 0.0, 1.0))
+
+    mx1 = round(float(np.clip(1.0 - cx2, 0.0, 1.0)), 4)
+    my1 = round(float(np.clip(cy1, 0.0, 1.0)), 4)
+    mx2 = round(float(np.clip(1.0 - cx1, 0.0, 1.0)), 4)
+    my2 = round(float(np.clip(cy2, 0.0, 1.0)), 4)
+    mw = round(float(np.clip(mx2 - mx1, 0.0, 1.0)), 4)
+    mh = round(float(np.clip(my2 - my1, 0.0, 1.0)), 4)
+
+    src_corners: dict[str, tuple[float, float]] = {
+        "tl": (cx1, cy1),
+        "tr": (cx2, cy1),
+        "bl": (cx1, cy2),
+        "br": (cx2, cy2),
+    }
+    if isinstance(corners_norm, dict) and all(
+        isinstance(corners_norm.get(k), (list, tuple)) and len(corners_norm[k]) == 2
+        for k in ("tl", "tr", "bl", "br")
+    ):
+        parsed_c: dict[str, tuple[float, float]] = {}
+        valid_c = True
+        for k in ("tl", "tr", "bl", "br"):
+            try:
+                px, py = float(corners_norm[k][0]), float(corners_norm[k][1])
+                if not (math.isfinite(px) and math.isfinite(py)):
+                    valid_c = False
+                    break
+                parsed_c[k] = (float(np.clip(px, 0.0, 1.0)), float(np.clip(py, 0.0, 1.0)))
+            except Exception:
+                valid_c = False
+                break
+        if valid_c:
+            src_corners = parsed_c
+
+    def _m_pt(pt: tuple[float, float]) -> list[float]:
+        return [
+            round(float(np.clip(1.0 - pt[0], 0.0, 1.0)), 4),
+            round(float(np.clip(pt[1], 0.0, 1.0)), 4),
+        ]
+
+    mirrored_corners = {
+        "tl": _m_pt(src_corners["tr"]),
+        "tr": _m_pt(src_corners["tl"]),
+        "bl": _m_pt(src_corners["br"]),
+        "br": _m_pt(src_corners["bl"]),
+    }
+
+    return {
+        "outer_card_rect_norm": [mx1, my1, mx2, my2],
+        "outer_card_rect": [mx1, my1, mw, mh],
+        "corners_norm": mirrored_corners,
+    }
+
+
+def _parabolic_subpixel_peak(arr: np.ndarray, idx: int) -> float:
+    """3-point parabolic sub-pixel refinement around integer peak `idx`."""
+    n = int(arr.size)
+    if idx <= 0 or idx >= n - 1:
+        return float(idx)
+    y_m = float(arr[idx - 1])
+    y_0 = float(arr[idx])
+    y_p = float(arr[idx + 1])
+    denom = y_m - 2.0 * y_0 + y_p
+    if abs(denom) < 1e-6 or denom >= 0.0:
+        return float(idx)
+    delta = float(np.clip(0.5 * (y_m - y_p) / denom, -0.5, 0.5))
+    return float(idx) + delta
+
+
+def assisted_snap_card_edges(
+    image_path: Path | str | Image.Image | np.ndarray,
+    rough_outer_rect_norm: list[float] | tuple[float, float, float, float],
+    *,
+    straighten_deg: float = 0.0,
+    band_ratio: float = 0.028,
+    card_format: Optional[str] = None,
+) -> dict:
+    """Snaps a user-supplied rough outer card box `[x1, y1, x2, y2]` (normalized `0..1`)
+    strictly within a narrow `±band_ratio` (clamped `8..48px`) corridor around each of
+    the 4 rough sides using directional Scharr gradients, dust/glare-resistant aggregation,
+    3-point parabolic sub-pixel peak refinement, and Huber line fitting.
+    """
+    _ = card_format  # reserved for format-aware telemetry/future tuning
+
+    if not (isinstance(rough_outer_rect_norm, (list, tuple)) and len(rough_outer_rect_norm) == 4):
+        raise ValueError(f"rough_outer_rect_norm must be [x1, y1, x2, y2], got {rough_outer_rect_norm!r}")
+    rx1, ry1, rx2, ry2 = [float(v) for v in rough_outer_rect_norm]
+    if not all(math.isfinite(v) for v in (rx1, ry1, rx2, ry2)):
+        raise ValueError(f"rough_outer_rect_norm contains non-finite values: {rough_outer_rect_norm!r}")
+
+    rx1 = float(np.clip(rx1, 0.0, 0.98))
+    ry1 = float(np.clip(ry1, 0.0, 0.98))
+    rx2 = float(np.clip(rx2, rx1 + 0.02, 1.0))
+    ry2 = float(np.clip(ry2, ry1 + 0.02, 1.0))
+
+    # Load image into RGB uint8
+    if isinstance(image_path, (Path, str)):
+        with Image.open(image_path) as im_fh:
+            pil_rgb = ImageOps.exif_transpose(im_fh).convert("RGB")
+            pil_rgb.load()
+    elif isinstance(image_path, Image.Image):
+        pil_rgb = image_path.convert("RGB")
+    else:
+        pil_rgb = Image.fromarray(_to_rgb_uint8(image_path), mode="RGB")
+
+    # Virtually rotate working copy if user has active straighten preview angle
+    s_deg = float(straighten_deg or 0.0)
+    if math.isfinite(s_deg) and abs(s_deg) >= 1e-4:
+        from Core.image_deskew import micro_rotate_card_image
+
+        pil_rgb, _ = micro_rotate_card_image(pil_rgb, s_deg, recrop=True)
+
+    rgb = np.ascontiguousarray(pil_rgb, dtype=np.uint8)
+    ih, iw = int(rgb.shape[0]), int(rgb.shape[1])
+    if ih < 16 or iw < 16:
+        fallback_rect = [round(rx1, 4), round(ry1, 4), round(rx2, 4), round(ry2, 4)]
+        return {
+            "success": True,
+            "snapped_outer_rect_norm": fallback_rect,
+            "snapped_outer_rect": [round(rx1, 4), round(ry1, 4), round(rx2 - rx1, 4), round(ry2 - ry1, 4)],
+            "snapped_corners_norm": {
+                "tl": [round(rx1, 4), round(ry1, 4)],
+                "tr": [round(rx2, 4), round(ry1, 4)],
+                "bl": [round(rx1, 4), round(ry2, 4)],
+                "br": [round(rx2, 4), round(ry2, 4)],
+            },
+            "suggested_delta_skew_deg": 0.0,
+            "edge_confidence": {"left": 0.0, "right": 0.0, "top": 0.0, "bottom": 0.0, "overall": 0.0},
+            "edge_telemetry": {
+                "gradient_polarity": {"left": 0, "right": 0, "top": 0, "bottom": 0, "dominant": "mixed"},
+                "mean_edge_strength": 0.0,
+                "border_luma_delta": 0.0,
+                "card_aspect_ratio": round(min(rx2 - rx1, ry2 - ry1) / max(1e-4, max(rx2 - rx1, ry2 - ry1)), 4),
+                "corridor_px": {"x": 8, "y": 8},
+            },
+            "used_fallback_sides": ["left", "right", "top", "bottom"],
+        }
+
+    band_r = float(np.clip(float(band_ratio), 0.005, 0.12))
+    corr_x = int(np.clip(round(iw * band_r), 8, 48))
+    corr_y = int(np.clip(round(ih * band_r), 8, 48))
+
+    # Effective clamp in pixels so snapped edge never exceeds ±band_ratio OR ±corr_px
+    max_dx = float(min(corr_x, max(1, int(math.floor(iw * band_r + 1e-6))))) if iw * band_r >= 8.0 else float(corr_x)
+    max_dy = float(min(corr_y, max(1, int(math.floor(ih * band_r + 1e-6))))) if ih * band_r >= 8.0 else float(corr_y)
+
+    px1 = rx1 * iw
+    py1 = ry1 * ih
+    px2 = rx2 * iw
+    py2 = ry2 * ih
+
+    # Compute Lab directional Scharr gradients (perpendicular to each edge)
+    lab = cv2.cvtColor(rgb, cv2.COLOR_RGB2LAB).astype(np.float32)
+    l_ch = lab[:, :, 0]
+    a_ch = lab[:, :, 1]
+    b_ch = lab[:, :, 2]
+
+    # Mild Gaussian blur (sigma=0.8) suppresses single-pixel scanner sensor noise without shifting edges
+    l_sm = cv2.GaussianBlur(l_ch, (3, 3), 0.8)
+    a_sm = cv2.GaussianBlur(a_ch, (3, 3), 0.8)
+    b_sm = cv2.GaussianBlur(b_ch, (3, 3), 0.8)
+
+    gx_l = cv2.Scharr(l_sm, cv2.CV_32F, 1, 0) / 16.0
+    gy_l = cv2.Scharr(l_sm, cv2.CV_32F, 0, 1) / 16.0
+    gx_a = cv2.Scharr(a_sm, cv2.CV_32F, 1, 0) / 16.0
+    gy_a = cv2.Scharr(a_sm, cv2.CV_32F, 0, 1) / 16.0
+    gx_b = cv2.Scharr(b_sm, cv2.CV_32F, 1, 0) / 16.0
+    gy_b = cv2.Scharr(b_sm, cv2.CV_32F, 0, 1) / 16.0
+
+    gx_mag = np.sqrt(gx_l * gx_l + 0.75 * gx_a * gx_a + 0.75 * gx_b * gx_b)
+    gy_mag = np.sqrt(gy_l * gy_l + 0.75 * gy_a * gy_a + 0.75 * gy_b * gy_b)
+
+    def _find_side_edge(
+        side_name: str,
+        rough_c: float,
+        corr_px: int,
+        max_delta: float,
+        span_lo_f: float,
+        span_hi_f: float,
+    ) -> dict[str, Any]:
+        is_horiz = side_name in ("top", "bottom")
+        inward_sign = 1 if side_name in ("left", "top") else -1
+        dim_lim = ih if is_horiz else iw
+        ortho_lim = iw if is_horiz else ih
+
+        span_len_raw = max(8.0, span_hi_f - span_lo_f)
+        s0 = max(0, min(ortho_lim - 2, int(round(span_lo_f + 0.08 * span_len_raw))))
+        s1 = max(s0 + 2, min(ortho_lim, int(round(span_hi_f - 0.08 * span_len_raw))))
+
+        lo = max(0, int(math.floor(rough_c - corr_px)))
+        hi = min(dim_lim, int(math.ceil(rough_c + corr_px)) + 1)
+        if hi <= lo + 2 or s1 <= s0 + 4:
+            line_fb = (0.0, 1.0, -rough_c) if is_horiz else (1.0, 0.0, -rough_c)
+            return {
+                "coord": rough_c,
+                "line": line_fb,
+                "conf": 0.0,
+                "strength": 0.0,
+                "polarity": 0,
+                "luma_delta": 0.0,
+                "fallback": True,
+            }
+
+        if is_horiz:
+            g_strip = gy_mag[lo:hi, s0:s1]  # shape (N_search, N_span)
+            gs_strip = gy_l[lo:hi, s0:s1]
+        else:
+            g_strip = gx_mag[s0:s1, lo:hi].T  # shape (N_search, N_span)
+            gs_strip = gx_l[s0:s1, lo:hi].T
+
+        n_search, n_span = g_strip.shape
+        # Dust-resistant robust profile: clip top 10% outliers per candidate offset
+        p90 = np.percentile(g_strip, 90, axis=1, keepdims=True)
+        trimmed = np.mean(np.minimum(g_strip, p90), axis=1)
+
+        # Consistency: fraction of span positions with active gradient near candidate offset
+        g_max_strip = float(np.max(trimmed)) if trimmed.size else 0.0
+        active_thr = max(6.0, 0.28 * g_max_strip)
+        # Allow ±1px wobble along span for slight card tilt
+        g_pad = np.pad(g_strip, ((1, 1), (0, 0)), mode="edge")
+        local_max = np.maximum(np.maximum(g_pad[:-2, :], g_pad[1:-1, :]), g_pad[2:, :])
+        consistency = np.mean(local_max >= active_thr, axis=1)
+
+        # Evaluate sustained step-edge support (distinguishes true card edge from thin bright sleeve glare)
+        step_support = np.zeros(n_search, dtype=np.float32)
+        luma_deltas = np.zeros(n_search, dtype=np.float32)
+        band_step = max(3, min(8, dim_lim // 40))
+        for i in range(n_search):
+            c_pos = lo + i
+            out_a = max(0, min(dim_lim, c_pos - inward_sign * (band_step + 2)))
+            out_b = max(0, min(dim_lim, c_pos - inward_sign * 2))
+            in_a = max(0, min(dim_lim, c_pos + inward_sign * 2))
+            in_b = max(0, min(dim_lim, c_pos + inward_sign * (band_step + 2)))
+            oa, ob = min(out_a, out_b), max(out_a, out_b)
+            ia, ib = min(in_a, in_b), max(in_a, in_b)
+            if ob > oa and ib > ia:
+                if is_horiz:
+                    out_med = np.median(lab[oa:ob, s0:s1, :], axis=(0, 1))
+                    in_med = np.median(lab[ia:ib, s0:s1, :], axis=(0, 1))
+                else:
+                    out_med = np.median(lab[s0:s1, oa:ob, :], axis=(0, 1))
+                    in_med = np.median(lab[s0:s1, ia:ib, :], axis=(0, 1))
+                diff_lab = float(np.linalg.norm(in_med - out_med))
+                step_support[i] = min(1.0, diff_lab / 18.0)
+                luma_deltas[i] = abs(float(in_med[0] - out_med[0]))
+
+        # Combined score: dust-trimmed gradient * consistency * step-edge factor
+        # Thin specular glare line has near-zero step_support (same bed color on both sides),
+        # so weighting by (0.20 + 0.80 * step_support) cleanly rejects outer sleeve glare!
+        score = trimmed * (0.30 + 0.70 * consistency) * (0.20 + 0.80 * step_support)
+
+        if score.size == 0 or float(np.max(score)) < 1.5:
+            line_fb = (0.0, 1.0, -rough_c) if is_horiz else (1.0, 0.0, -rough_c)
+            return {
+                "coord": rough_c,
+                "line": line_fb,
+                "conf": 0.0,
+                "strength": 0.0,
+                "polarity": 0,
+                "luma_delta": 0.0,
+                "fallback": True,
+            }
+
+        best_idx = int(np.argmax(score))
+        best_score = float(score[best_idx])
+
+        # If an inward candidate peak has strong score (>= 0.78 * best) and significantly better step_support
+        # (e.g. outer sleeve glare vs true card border), prefer the true inner step edge.
+        inward_indices = range(best_idx + 1, n_search) if inward_sign > 0 else range(best_idx - 1, -1, -1)
+        for cand_i in inward_indices:
+            if float(score[cand_i]) >= 0.78 * best_score and float(step_support[cand_i]) > float(step_support[best_idx]) + 0.18:
+                best_idx = cand_i
+                best_score = float(score[cand_i])
+                break
+
+        sub_idx = _parabolic_subpixel_peak(score, best_idx)
+        snapped_c = float(np.clip(lo + sub_idx, rough_c - max_delta, rough_c + max_delta))
+        snapped_c = float(np.clip(snapped_c, 0.0, float(dim_lim - 1)))
+
+        med_score = float(np.median(score))
+        snr = (best_score - med_score) / max(med_score, 0.5)
+        cons_best = float(consistency[best_idx])
+        step_best = float(step_support[best_idx])
+        abs_factor = min(1.0, best_score / 12.0)
+        conf = float(np.clip(abs_factor * (0.45 * cons_best + 0.30 * step_best + 0.25 * min(1.0, snr / 3.0)), 0.0, 1.0))
+
+        if conf < 0.22:
+            line_fb = (0.0, 1.0, -rough_c) if is_horiz else (1.0, 0.0, -rough_c)
+            return {
+                "coord": rough_c,
+                "line": line_fb,
+                "conf": round(conf, 4),
+                "strength": round(min(1.0, float(trimmed[best_idx]) / 40.0), 4),
+                "polarity": 0,
+                "luma_delta": round(float(luma_deltas[best_idx]), 2),
+                "fallback": True,
+            }
+
+        # Signed luma polarity across snapped edge going inward (+1 dark->bright, -1 bright->dark)
+        signed_med = float(np.median(gs_strip[best_idx, :])) * float(inward_sign)
+        polarity = 1 if signed_med > 1.5 else (-1 if signed_med < -1.5 else 0)
+
+        # Fit clean Huber line along the snapped edge within ±3px band
+        n_bins = min(24, max(8, n_span // 12))
+        edges_idx = np.linspace(0, n_span, n_bins + 1, dtype=int)
+        band_half = 3
+        b_lo = max(0, best_idx - band_half)
+        b_hi = min(n_search, best_idx + band_half + 1)
+        fit_pts: list[tuple[float, float]] = []
+        for bi in range(n_bins):
+            bs0, bs1 = int(edges_idx[bi]), int(edges_idx[bi + 1])
+            if bs1 <= bs0:
+                continue
+            bin_prof = np.mean(g_strip[b_lo:b_hi, bs0:bs1], axis=1)
+            if bin_prof.size == 0 or float(np.max(bin_prof)) < active_thr * 0.6:
+                continue
+            pk_local = int(np.argmax(bin_prof))
+            pk_sub = _parabolic_subpixel_peak(bin_prof, pk_local)
+            c_fit = float(lo + b_lo + pk_sub)
+            o_fit = float(s0 + 0.5 * (bs0 + bs1))
+            if is_horiz:
+                fit_pts.append((o_fit, c_fit))
+            else:
+                fit_pts.append((c_fit, o_fit))
+
+        line_abc: tuple[float, float, float]
+        if len(fit_pts) >= 5:
+            pts_np = np.asarray(fit_pts, dtype=np.float32).reshape(-1, 1, 2)
+            vx, vy, x0, y0 = [float(v) for v in cv2.fitLine(pts_np, cv2.DIST_HUBER, 0, 0.01, 0.01).reshape(4)]
+            max_slope = math.tan(math.radians(4.5))
+            if is_horiz and abs(vx) > 0.7 and abs(vy / max(abs(vx), 1e-6)) <= max_slope:
+                a, b = -vy, vx
+                nrm = math.hypot(a, b) or 1.0
+                a, b = a / nrm, b / nrm
+                c = -(a * x0 + b * y0)
+                line_abc = (a, b, c)
+            elif (not is_horiz) and abs(vy) > 0.7 and abs(vx / max(abs(vy), 1e-6)) <= max_slope:
+                a, b = -vy, vx
+                nrm = math.hypot(a, b) or 1.0
+                a, b = a / nrm, b / nrm
+                c = -(a * x0 + b * y0)
+                line_abc = (a, b, c)
+            else:
+                line_abc = (0.0, 1.0, -snapped_c) if is_horiz else (1.0, 0.0, -snapped_c)
+        else:
+            line_abc = (0.0, 1.0, -snapped_c) if is_horiz else (1.0, 0.0, -snapped_c)
+
+        return {
+            "coord": snapped_c,
+            "line": line_abc,
+            "conf": round(conf, 4),
+            "strength": round(min(1.0, float(trimmed[best_idx]) / 40.0), 4),
+            "polarity": int(polarity),
+            "luma_delta": round(float(luma_deltas[best_idx]), 2),
+            "fallback": False,
+        }
+
+    res_l = _find_side_edge("left", px1, corr_x, max_dx, py1, py2)
+    res_r = _find_side_edge("right", px2, corr_x, max_dx, py1, py2)
+    res_t = _find_side_edge("top", py1, corr_y, max_dy, px1, px2)
+    res_b = _find_side_edge("bottom", py2, corr_y, max_dy, px1, px2)
+
+    sides_map = {"left": res_l, "right": res_r, "top": res_t, "bottom": res_b}
+    used_fallback = [k for k in ("left", "right", "top", "bottom") if sides_map[k]["fallback"]]
+
+    # Intersect fitted lines to extract 4 corners, clamped strictly within corridor
+    def _clamp_pt(pt: Optional[tuple[float, float]], ref_x: float, ref_y: float) -> tuple[float, float]:
+        if pt is None or not (math.isfinite(pt[0]) and math.isfinite(pt[1])):
+            return (ref_x, ref_y)
+        cx = float(np.clip(pt[0], max(0.0, ref_x - max_dx), min(float(iw), ref_x + max_dx)))
+        cy = float(np.clip(pt[1], max(0.0, ref_y - max_dy), min(float(ih), ref_y + max_dy)))
+        return (cx, cy)
+
+    tl_px = _clamp_pt(_intersect_lines(res_t["line"], res_l["line"]), px1, py1)
+    tr_px = _clamp_pt(_intersect_lines(res_t["line"], res_r["line"]), px2, py1)
+    bl_px = _clamp_pt(_intersect_lines(res_b["line"], res_l["line"]), px1, py2)
+    br_px = _clamp_pt(_intersect_lines(res_b["line"], res_r["line"]), px2, py2)
+
+    # Final snapped outer rect clamped strictly within corridor & valid ordering
+    sx1 = float(np.clip(res_l["coord"], max(0.0, px1 - max_dx), min(float(iw - 2), px1 + max_dx)))
+    sx2 = float(np.clip(res_r["coord"], max(sx1 + 2.0, px2 - max_dx), min(float(iw), px2 + max_dx)))
+    sy1 = float(np.clip(res_t["coord"], max(0.0, py1 - max_dy), min(float(ih - 2), py1 + max_dy)))
+    sy2 = float(np.clip(res_b["coord"], max(sy1 + 2.0, py2 - max_dy), min(float(ih), py2 + max_dy)))
+
+    nx1 = round(float(np.clip(sx1 / float(iw), 0.0, 1.0)), 4)
+    ny1 = round(float(np.clip(sy1 / float(ih), 0.0, 1.0)), 4)
+    nx2 = round(float(np.clip(sx2 / float(iw), nx1, 1.0)), 4)
+    ny2 = round(float(np.clip(sy2 / float(ih), ny1, 1.0)), 4)
+    nw = round(float(np.clip(nx2 - nx1, 0.0, 1.0)), 4)
+    nh = round(float(np.clip(ny2 - ny1, 0.0, 1.0)), 4)
+
+    def _norm_pt(pt: tuple[float, float]) -> list[float]:
+        return [
+            round(float(np.clip(pt[0] / float(iw), 0.0, 1.0)), 4),
+            round(float(np.clip(pt[1] / float(ih), 0.0, 1.0)), 4),
+        ]
+
+    snapped_corners_norm = {
+        "tl": _norm_pt(tl_px),
+        "tr": _norm_pt(tr_px),
+        "bl": _norm_pt(bl_px),
+        "br": _norm_pt(br_px),
+    }
+
+    # Residual skew estimate from snapped edges (clamped to [-4.0, +4.0])
+    ang_samples: list[tuple[float, float]] = []
+    if not res_t["fallback"] and (tr_px[0] - tl_px[0]) > 8.0:
+        ang_samples.append((math.degrees(math.atan2(tr_px[1] - tl_px[1], tr_px[0] - tl_px[0])), max(0.1, res_t["conf"])))
+    if not res_b["fallback"] and (br_px[0] - bl_px[0]) > 8.0:
+        ang_samples.append((math.degrees(math.atan2(br_px[1] - bl_px[1], br_px[0] - bl_px[0])), max(0.1, res_b["conf"])))
+    if not res_l["fallback"] and (bl_px[1] - tl_px[1]) > 8.0:
+        ang_samples.append((-math.degrees(math.atan2(bl_px[0] - tl_px[0], bl_px[1] - tl_px[1])), max(0.1, res_l["conf"])))
+    if not res_r["fallback"] and (br_px[1] - tr_px[1]) > 8.0:
+        ang_samples.append((-math.degrees(math.atan2(br_px[0] - tr_px[0], br_px[1] - tr_px[1])), max(0.1, res_r["conf"])))
+
+    if ang_samples:
+        w_sum = sum(w for _, w in ang_samples)
+        raw_skew = sum(a * w for a, w in ang_samples) / max(1e-6, w_sum)
+        suggested_delta_skew_deg = round(float(np.clip(raw_skew, -4.0, 4.0)), 3)
+    else:
+        suggested_delta_skew_deg = 0.0
+
+    confs = [float(sides_map[k]["conf"]) for k in ("left", "right", "top", "bottom")]
+    overall_conf = round(float(np.mean(confs)), 4)
+    pol_sum = sum(int(sides_map[k]["polarity"]) for k in ("left", "right", "top", "bottom"))
+    dominant_pol = "dark_to_light" if pol_sum > 0 else ("light_to_dark" if pol_sum < 0 else "mixed")
+    mean_strength = round(float(np.mean([float(sides_map[k]["strength"]) for k in ("left", "right", "top", "bottom")])), 4)
+    luma_vals = [float(sides_map[k]["luma_delta"]) for k in ("left", "right", "top", "bottom") if not sides_map[k]["fallback"]]
+    border_luma_delta = round(float(np.mean(luma_vals)) if luma_vals else 0.0, 2)
+    sw_px = max(1.0, sx2 - sx1)
+    sh_px = max(1.0, sy2 - sy1)
+    card_ar = round(min(sw_px, sh_px) / max(sw_px, sh_px), 4)
+
+    return {
+        "success": True,
+        "snapped_outer_rect_norm": [nx1, ny1, nx2, ny2],
+        "snapped_outer_rect": [nx1, ny1, nw, nh],
+        "snapped_corners_norm": snapped_corners_norm,
+        "suggested_delta_skew_deg": suggested_delta_skew_deg,
+        "edge_confidence": {
+            "left": round(float(res_l["conf"]), 4),
+            "right": round(float(res_r["conf"]), 4),
+            "top": round(float(res_t["conf"]), 4),
+            "bottom": round(float(res_b["conf"]), 4),
+            "overall": overall_conf,
+        },
+        "edge_telemetry": {
+            "gradient_polarity": {
+                "left": int(res_l["polarity"]),
+                "right": int(res_r["polarity"]),
+                "top": int(res_t["polarity"]),
+                "bottom": int(res_b["polarity"]),
+                "dominant": dominant_pol,
+            },
+            "mean_edge_strength": mean_strength,
+            "border_luma_delta": border_luma_delta,
+            "card_aspect_ratio": card_ar,
+            "corridor_px": {"x": int(corr_x), "y": int(corr_y)},
+        },
+        "used_fallback_sides": used_fallback,
+    }

@@ -3225,4 +3225,128 @@ def test_market_data_and_inventory_value_analytics_no_unbound_local_error(tmp_pa
     assert p2.get("success") is True
 
 
+def test_deep_dive_save_assisted_snap_revert_session_and_learning_status_api(tmp_path, monkeypatch):
+    import numpy as np
+    import pandas as pd
+    from PIL import Image, ImageDraw
+    import Core.config as cfg
+    import Core.database as db
+    import Core.image_deskew as idesk
+    import Core.vision_grader as vg
+    import launch_tabulas_hub as hub
+
+    base_dir = tmp_path / "base"
+    set_lib = tmp_path / "set_lib"
+    arc_dir = tmp_path / "archive"
+    cache_dir = base_dir / "Cache"
+    reviewed_dir = set_lib / "_My_Collection" / "2026_Topps_Baseball"
+    reviewed_dir.mkdir(parents=True, exist_ok=True)
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    arc_dir.mkdir(parents=True, exist_ok=True)
+
+    monkeypatch.setattr(cfg, "BASE_DIR", base_dir)
+    monkeypatch.setattr(cfg, "DATA_DIR", base_dir / "Data")
+    monkeypatch.setattr(cfg, "CACHE_DIR", cache_dir)
+    monkeypatch.setattr(cfg, "REVIEWED_CARDS_DIR", reviewed_dir.parent)
+    monkeypatch.setattr(cfg, "ARCHIVE_DIR", arc_dir)
+    if hasattr(cfg, "RAW_ORIGINALS_ARCHIVE_ROOT"):
+        monkeypatch.setattr(cfg, "RAW_ORIGINALS_ARCHIVE_ROOT", arc_dir / "_Raw_Originals")
+    monkeypatch.setattr(idesk, "CACHE_SESSION_SNAPSHOTS_DIR", cache_dir / "Session_Undo")
+    monkeypatch.setattr(vg, "REVIEWED_CARDS_DIR", reviewed_dir.parent)
+    monkeypatch.setattr(vg, "ARCHIVE_DIR", arc_dir)
+    monkeypatch.setattr(vg, "CACHE_GRADING_DIAGNOSTICS_DIR", cache_dir / "Grading_Diagnostics")
+    monkeypatch.setattr(vg, "CACHE_GRADING_FEEDBACK_DIR", cache_dir / "Grading_Feedback")
+    monkeypatch.setattr(vg, "GRADING_FEEDBACK_LOG_FILE", cache_dir / "grading_feedback_log.jsonl")
+    monkeypatch.setattr(vg, "LEARNED_SET_PRIORS_FILE", cache_dir / "learned_set_priors.json")
+
+    def _make_card(path: Path, inner_col=(40, 120, 210)):
+        im = Image.new("RGB", (500, 700), (22, 24, 28))
+        d = ImageDraw.Draw(im)
+        d.rectangle([50, 50, 449, 649], fill=(242, 240, 234), outline=(190, 190, 190), width=2)
+        d.rectangle([90, 95, 409, 604], fill=inner_col)
+        im.save(path, format="JPEG", quality=95)
+
+    f_path = reviewed_dir / "SKU001_F.jpg"
+    b_path = reviewed_dir / "SKU001_B.jpg"
+    _make_card(f_path, (30, 110, 200))
+    _make_card(b_path, (180, 140, 70))
+    orig_front_bytes = f_path.read_bytes()
+
+    inv_csv = base_dir / "Data" / "Inventory.csv"
+    inv_csv.parent.mkdir(parents=True, exist_ok=True)
+    inv_df = pd.DataFrame([{
+        "SKU": "SKU001",
+        "Status": "In Stock",
+        "Set": "2026 Topps Baseball",
+        "Subset": "Base",
+        "Card Number": "1",
+        "Player": "Test Player",
+        "Front_File": "SKU001_F.jpg",
+        "Back_File": "SKU001_B.jpg",
+        "Card_Size": "Standard",
+        "Est_PSA": "9",
+        "Est_BGS": "9.0",
+        "Sub_Centering": "9.0",
+        "Sub_Corners": "9.0",
+        "Sub_Edges": "9.0",
+        "Sub_Surface": "9.0",
+    }])
+    inv_df.to_csv(inv_csv, index=False)
+    monkeypatch.setattr(db, "INVENTORY_FILE", inv_csv)
+    monkeypatch.setattr(db, "load_inventory_df", lambda *_a, **_kw: pd.read_csv(inv_csv, dtype=str).fillna(""))
+    monkeypatch.setattr(db, "save_inventory_df", lambda df_in, **_kw: (df_in.to_csv(inv_csv, index=False), df_in)[1])
+    monkeypatch.setattr(vg, "load_inventory_df", lambda *_a, **_kw: pd.read_csv(inv_csv, dtype=str).fillna(""))
+
+    # 1. Read-only Assisted Edge Snap
+    st_snap, res_snap = _invoke_post(hub, "/api/grading/assisted-edge-snap", {
+        "targetType": "inventory",
+        "sku": "SKU001",
+        "side": "Front",
+        "rough_outer_rect_norm": [0.09, 0.065, 0.91, 0.935],
+    })
+    assert st_snap == 200
+    assert res_snap.get("success") is True
+    assert len(res_snap.get("snapped_outer_rect_norm") or []) == 4
+    assert f_path.read_bytes() == orig_front_bytes
+
+    # 2. Unified Deep-Dive Save with session_id + assisted snap telemetry + mirroring
+    sess_id = "test_sess_ui_ops"
+    st_save, res_save = _invoke_post(hub, "/api/grading/deep-dive-save", {
+        "targetType": "inventory",
+        "sku": "SKU001",
+        "session_id": sess_id,
+        "side": "Front",
+        "straighten_deg": 1.2,
+        "crop_mode": "auto",
+        "mirror_straighten": True,
+        "mirror_outer_corners": True,
+        "outer_card_rect_norm": res_snap["snapped_outer_rect_norm"],
+        "used_assisted_snap": True,
+        "edge_telemetry": res_snap["edge_telemetry"],
+        "edge_confidence": res_snap["edge_confidence"],
+    })
+    assert st_save == 200
+    assert res_save.get("success") is True
+    assert res_save.get("has_session_snapshot") is True
+    assert abs(res_save["diagnostics"]["transform_state"]["front"]["straighten_deg"] - 1.2) < 1e-4
+    assert abs(res_save["diagnostics"]["transform_state"]["back"]["straighten_deg"] - (-1.2)) < 1e-4
+
+    # 3. Learning status surfaces assisted_edge_snap_priors
+    st_learn, res_learn = _invoke_get(hub, "/api/grading/learning-status")
+    assert st_learn == 200
+    assert res_learn.get("assisted_edge_snap_edits", 0) >= 1
+
+    # 4. Revert Session restores pre-session bytes cleanly
+    st_rev, res_rev = _invoke_post(hub, "/api/grading/revert-session", {
+        "targetType": "inventory",
+        "sku": "SKU001",
+        "session_id": sess_id,
+    })
+    assert st_rev == 200
+    assert res_rev.get("success") is True
+    assert res_rev.get("has_session_snapshot") is False
+    assert f_path.read_bytes() == orig_front_bytes
+
+
+
 

@@ -1,7 +1,7 @@
 // @ts-nocheck
 import React, { useState, useEffect, useMemo, useRef } from 'react';
 
-const APP_VERSION = '0.27.0-beta.10';
+const APP_VERSION = '0.27.0-beta.11';
 
 function matchesMultiTokenSearch(haystack, query) {
   const trimmed = String(query || '').trim();
@@ -2859,6 +2859,9 @@ function GradingDeepDiveStudio({
   onInputGradingInfo,
   skin,
   pushNotification,
+  devMode = false,
+  editorMode = 'overlay',
+  onChangeEditorMode = null,
 }) {
   const [activeSide, setActiveSide] = useState('Front');
   const [diagnostics, setDiagnostics] = useState(null);
@@ -2873,20 +2876,57 @@ function GradingDeepDiveStudio({
   const [naturalSize, setNaturalSize] = useState({ w: 1500, h: 2100 });
   const canvasWrapRef = useRef(null);
   const svgRef = useRef(null);
+  const modeBSvgRef = useRef(null);
   const [fittedBox, setFittedBox] = useState({ w: 340, h: 476 });
+  const [canvasWrapSize, setCanvasWrapSize] = useState({ w: 520, h: 580 });
 
-  // Main Card Zoom & Pan
+  // Main Card Zoom & Pan (Mode A)
   const [mainZoom, setMainZoom] = useState(1.0);
   const [mainPan, setMainPan] = useState({ x: 0, y: 0 });
   const panDragRef = useRef(null);
 
-  // Interactive Geometry Edit Modes ('none' | 'centering' | 'corners')
+  // Interactive Geometry Edit Modes ('none' | 'centering' | 'corners' | 'manual_crop')
   const [editMode, setEditMode] = useState('none');
   const [draftOuter, setDraftOuter] = useState(null);
   const [draftInner, setDraftInner] = useState(null);
   const [draftCorners, setDraftCorners] = useState(null);
+  const [draftCropMode, setDraftCropMode] = useState('none');
+  const [draftManualCropBox, setDraftManualCropBox] = useState(null); // [x1, y1, x2, y2]
+  const [expandManualBorder, setExpandManualBorder] = useState(true);
+  const [manualCropLockAspect, setManualCropLockAspect] = useState(true);
   const [savingGeom, setSavingGeom] = useState(false);
   const geomDragRef = useRef(null);
+  const dragStartSnapRef = useRef(null);
+
+  // Session Undo Snapshot + Draft Undo/Redo Stack
+  const sku = String(card?.SKU || '').trim();
+  const effectiveBatch = batchName || card?._BatchName || '';
+  const sessionIdRef = useRef(`dd_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`);
+  const [hasSessionSnapshot, setHasSessionSnapshot] = useState(false);
+  const [undoStack, setUndoStack] = useState([]);
+  const [redoStack, setRedoStack] = useState([]);
+  const [savedBaseline, setSavedBaseline] = useState(null);
+
+  // Assisted Edge Snap State
+  const [snappingEdges, setSnappingEdges] = useState(false);
+  const [autoSnapOnRelease, setAutoSnapOnRelease] = useState(false);
+  const [usedAssistedSnap, setUsedAssistedSnap] = useState(false);
+  const [snapEdgeTelemetry, setSnapEdgeTelemetry] = useState(null);
+  const [snapEdgeConfidence, setSnapEdgeConfidence] = useState(null);
+
+  // Mode B (Static 1:1 Physical Frame) State
+  const FRAME_PRESETS = {
+    std_v: { label: 'Standard Vertical (2.5"×3.5")', aspect: 2.5 / 3.5, format: 'standard', orient: 'portrait' },
+    std_h: { label: 'Standard Horizontal (3.5"×2.5")', aspect: 3.5 / 2.5, format: 'standard', orient: 'landscape' },
+    mini_v: { label: 'Mini Vertical (1.5"×2.625")', aspect: 1.5 / 2.625, format: 'mini', orient: 'portrait' },
+    mini_h: { label: 'Mini Horizontal (2.625"×1.5")', aspect: 2.625 / 1.5, format: 'mini', orient: 'landscape' },
+    over_v: { label: 'Oversized Vertical (3.5"×5.0")', aspect: 3.5 / 5.0, format: 'oversized', orient: 'portrait' },
+    over_h: { label: 'Oversized Horizontal (5.0"×3.5")', aspect: 5.0 / 3.5, format: 'oversized', orient: 'landscape' },
+  };
+  const [framePreset, setFramePreset] = useState('std_v');
+  const [framePan, setFramePan] = useState({ x: 0, y: 0 });
+  const [frameZoom, setFrameZoom] = useState(1.0);
+  const frameDragRef = useRef(null);
 
   // Virtual Clear Centering Card Overlay (Legends-style transparent centering tool)
   const [showCenteringGauge, setShowCenteringGauge] = useState(false);
@@ -2898,15 +2938,18 @@ function GradingDeepDiveStudio({
   const [frontRotateBust, setFrontRotateBust] = useState(0);
   const [backRotateBust, setBackRotateBust] = useState(0);
 
-  // True Image Micro-Rotation (Straighten Image) + Mirror Back + Uniform Crop / Revert Raw state
+  // True Image Micro-Rotation (Straighten Image) + Mirror Straighten + Mirror Outer/Corners + Uniform Crop / Revert Raw state
   const [microRotateDeg, setMicroRotateDeg] = useState(0.0);
+  const [savedStraightenDeg, setSavedStraightenDeg] = useState(0.0);
   const [showStraightenBar, setShowStraightenBar] = useState(false);
   const [applyingStraighten, setApplyingStraighten] = useState(false);
   const [mirrorOppositeSide, setMirrorOppositeSide] = useState(true);
+  const [mirrorOuterCorners, setMirrorOuterCorners] = useState(true);
   const [hasRawOriginal, setHasRawOriginal] = useState(false);
   const [autoPlacingInner, setAutoPlacingInner] = useState(false);
   const [croppingBusy, setCroppingBusy] = useState(false);
   const [revertingBusy, setRevertingBusy] = useState(false);
+  const [revertingSessionBusy, setRevertingSessionBusy] = useState(false);
 
   // Defect / Issues Overlay Toggle & Centering Box High-Contrast Line Color (Default: Chroma Green)
   const [showIssuesOverlay, setShowIssuesOverlay] = useState(true);
@@ -2929,8 +2972,6 @@ function GradingDeepDiveStudio({
   const guideDragRef = useRef(null);
   const guideSeqRef = useRef(10);
 
-  const sku = String(card?.SKU || '').trim();
-  const effectiveBatch = batchName || card?._BatchName || '';
   const reqSeqRef = useRef(0);
   const abortCtrlRef = useRef(null);
   const mountedRef = useRef(true);
@@ -2945,6 +2986,156 @@ function GradingDeepDiveStudio({
     };
   }, []);
 
+  const rectsNearlyEqual = (a, b, tol = 0.0008) => {
+    if (!a && !b) return true;
+    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+    return a.every((v, i) => Math.abs(Number(v) - Number(b[i])) <= tol);
+  };
+  const cornersNearlyEqual = (a, b, tol = 0.0008) => {
+    if (!a && !b) return true;
+    if (!a || !b) return false;
+    return ['tl', 'tr', 'bl', 'br'].every((k) => rectsNearlyEqual(a[k], b[k], tol));
+  };
+
+  const isDraftDirty = useMemo(() => {
+    if (!savedBaseline) return false;
+    if (Math.abs((Number(microRotateDeg) || 0) - (Number(savedBaseline.straightenDeg) || 0)) >= 0.05) return true;
+    if (!rectsNearlyEqual(draftOuter, savedBaseline.outer)) return true;
+    if (!rectsNearlyEqual(draftInner, savedBaseline.inner)) return true;
+    if (!cornersNearlyEqual(draftCorners, savedBaseline.corners)) return true;
+    if (editMode === 'manual_crop' && draftManualCropBox && !rectsNearlyEqual(draftManualCropBox, savedBaseline.manualCropBox)) return true;
+    if (gaugeFormatOverride !== (savedBaseline.cardFormat || 'auto')) return true;
+    if (usedAssistedSnap) return true;
+    return false;
+  }, [savedBaseline, microRotateDeg, draftOuter, draftInner, draftCorners, editMode, draftManualCropBox, gaugeFormatOverride, usedAssistedSnap]);
+
+  const captureDraftSnapshot = () => ({
+    draftOuter: Array.isArray(draftOuter) ? [...draftOuter] : null,
+    draftInner: Array.isArray(draftInner) ? [...draftInner] : null,
+    draftCorners: draftCorners
+      ? {
+          tl: [...(draftCorners.tl || [0, 0])],
+          tr: [...(draftCorners.tr || [1, 0])],
+          bl: [...(draftCorners.bl || [0, 1])],
+          br: [...(draftCorners.br || [1, 1])],
+        }
+      : null,
+    microRotateDeg: Number(microRotateDeg || 0),
+    draftCropMode,
+    draftManualCropBox: Array.isArray(draftManualCropBox) ? [...draftManualCropBox] : null,
+    gaugeFormatOverride,
+    framePan: { ...framePan },
+    frameZoom,
+    usedAssistedSnap,
+    snapEdgeTelemetry,
+    snapEdgeConfidence,
+  });
+
+  const applyDraftSnapshot = (snap) => {
+    if (!snap) return;
+    setDraftOuter(snap.draftOuter ? [...snap.draftOuter] : null);
+    setDraftInner(snap.draftInner ? [...snap.draftInner] : null);
+    setDraftCorners(snap.draftCorners ? JSON.parse(JSON.stringify(snap.draftCorners)) : null);
+    setMicroRotateDeg(Number(snap.microRotateDeg || 0));
+    if (snap.draftCropMode) setDraftCropMode(snap.draftCropMode);
+    setDraftManualCropBox(snap.draftManualCropBox ? [...snap.draftManualCropBox] : null);
+    if (snap.gaugeFormatOverride) setGaugeFormatOverride(snap.gaugeFormatOverride);
+    if (snap.framePan) setFramePan({ ...snap.framePan });
+    if (typeof snap.frameZoom === 'number') setFrameZoom(snap.frameZoom);
+    setUsedAssistedSnap(Boolean(snap.usedAssistedSnap));
+    setSnapEdgeTelemetry(snap.snapEdgeTelemetry || null);
+    setSnapEdgeConfidence(snap.snapEdgeConfidence || null);
+  };
+
+  const pushUndoSnapshot = (snapToPush = null) => {
+    const snap = snapToPush || captureDraftSnapshot();
+    setUndoStack((prev) => [...prev.slice(-49), snap]);
+    setRedoStack([]);
+  };
+
+  const handleUndo = () => {
+    if (undoStack.length === 0) return;
+    const prevSnap = undoStack[undoStack.length - 1];
+    const curSnap = captureDraftSnapshot();
+    setUndoStack((prev) => prev.slice(0, -1));
+    setRedoStack((prev) => [...prev.slice(-49), curSnap]);
+    applyDraftSnapshot(prevSnap);
+  };
+
+  const handleRedo = () => {
+    if (redoStack.length === 0) return;
+    const nextSnap = redoStack[redoStack.length - 1];
+    const curSnap = captureDraftSnapshot();
+    setRedoStack((prev) => prev.slice(0, -1));
+    setUndoStack((prev) => [...prev.slice(-49), curSnap]);
+    applyDraftSnapshot(nextSnap);
+  };
+
+  const hydrateDraftFromDiagnostics = (diagObj, sideLbl = activeSide) => {
+    if (!diagObj) return;
+    const sKey = sideLbl === 'Back' ? 'back' : 'front';
+    const sc = diagObj?.centering?.[sKey] || {};
+    const mg = diagObj?.overrides?.manual_geometry?.[sKey] || {};
+    const ts = diagObj?.transform_state?.[sKey] || {};
+    const oc = Array.isArray(sc.outer_card_rect) ? [...sc.outer_card_rect] : [0.04, 0.03, 0.92, 0.94];
+    const ic = Array.isArray(sc.inner_frame_rect) ? [...sc.inner_frame_rect] : [0.09, 0.08, 0.82, 0.84];
+    const rawC = sc.corners || {
+      tl: [oc[0], oc[1]],
+      tr: [oc[0] + oc[2], oc[1]],
+      bl: [oc[0], oc[1] + oc[3]],
+      br: [oc[0] + oc[2], oc[1] + oc[3]],
+    };
+    const cornersCopy = {
+      tl: [...(rawC.tl || [oc[0], oc[1]])],
+      tr: [...(rawC.tr || [oc[0] + oc[2], oc[1]])],
+      bl: [...(rawC.bl || [oc[0], oc[1] + oc[3]])],
+      br: [...(rawC.br || [oc[0] + oc[2], oc[1] + oc[3]])],
+    };
+    const sDeg = Number(ts.straighten_deg ?? 0.0) || 0.0;
+    const cMode = String(ts.crop_mode || 'none');
+    const mBox = Array.isArray(ts.manual_crop_box_norm) ? [...ts.manual_crop_box_norm] : null;
+    const rawFmt = String(mg.card_format || sc.card_format || 'auto');
+    const fmt = ['standard', 'mini', 'oversized'].includes(rawFmt) ? rawFmt : 'auto';
+    const mgFmt = ['standard', 'mini', 'oversized'].includes(String(mg.card_format || '')) ? String(mg.card_format) : 'auto';
+
+    setDraftOuter(oc);
+    setDraftInner(ic);
+    setDraftCorners(cornersCopy);
+    setMicroRotateDeg(sDeg);
+    setSavedStraightenDeg(sDeg);
+    setDraftCropMode(cMode);
+    setDraftManualCropBox(mBox);
+    setGaugeFormatOverride(mgFmt);
+    setUsedAssistedSnap(false);
+    setSnapEdgeTelemetry(null);
+    setSnapEdgeConfidence(null);
+    setUndoStack([]);
+    setRedoStack([]);
+    setSavedBaseline({
+      outer: [...oc],
+      inner: [...ic],
+      corners: JSON.parse(JSON.stringify(cornersCopy)),
+      straightenDeg: sDeg,
+      coarseRotDeg: Number(ts.coarse_rot_deg || 0),
+      cropMode: cMode,
+      manualCropBox: mBox ? [...mBox] : null,
+      cardFormat: mgFmt,
+      effectiveFormat: fmt,
+    });
+
+    // Auto-select Mode B preset from card format + orientation
+    const srcSizes = diagObj?.source_images || {};
+    const sideSz = sKey === 'back' ? (srcSizes.back_size || srcSizes.front_size) : (srcSizes.front_size || srcSizes.back_size);
+    const nw = Array.isArray(sideSz) && sideSz[0] > 0 ? Number(sideSz[0]) : 1500;
+    const nh = Array.isArray(sideSz) && sideSz[1] > 0 ? Number(sideSz[1]) : 2100;
+    const isLand = sc.orientation === 'landscape' || (oc[2] * nw > oc[3] * nh * 1.05);
+    const metaStr = `${card?.Set || ''} ${card?.Subset || ''} ${card?.Subset_Parallel || ''}`;
+    const isMini = fmt === 'mini' || String(card?.Card_Size || '').toLowerCase() === 'mini' || /\b(mini|t206|topps 206)\b/i.test(metaStr);
+    const isOver = fmt === 'oversized' || String(card?.Card_Size || '').toLowerCase() === 'oversized';
+    const pKey = isOver ? (isLand ? 'over_h' : 'over_v') : isMini ? (isLand ? 'mini_h' : 'mini_v') : (isLand ? 'std_h' : 'std_v');
+    setFramePreset(pKey);
+  };
+
   const fetchDiagnostics = (forceRecompute = false) => {
     if (!sku) return;
     if (abortCtrlRef.current) {
@@ -2958,7 +3149,13 @@ function GradingDeepDiveStudio({
     fetch(`${NODE_API_BASE}/grading/inspect-card`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ targetType, sku, batchName: effectiveBatch, forceRecompute }),
+      body: JSON.stringify({
+        targetType,
+        sku,
+        batchName: effectiveBatch,
+        forceRecompute,
+        session_id: sessionIdRef.current,
+      }),
       signal: ctrl ? ctrl.signal : undefined,
     })
       .then((r) => r.json())
@@ -2968,6 +3165,10 @@ function GradingDeepDiveStudio({
         if (resSku && String(resSku).trim() !== sku) return;
         if (res?.success && res.diagnostics) {
           setDiagnostics(res.diagnostics);
+          hydrateDraftFromDiagnostics(res.diagnostics, activeSide);
+          if (typeof res.has_session_snapshot === 'boolean') {
+            setHasSessionSnapshot(res.has_session_snapshot);
+          }
           if (typeof res.has_raw_original === 'boolean') {
             setHasRawOriginal(res.has_raw_original);
           } else if (typeof res.diagnostics?.has_raw_original === 'boolean') {
@@ -2989,11 +3190,14 @@ function GradingDeepDiveStudio({
   };
 
   useEffect(() => {
+    sessionIdRef.current = `dd_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+    setHasSessionSnapshot(false);
     setIsolatedDefectId('');
     setEditMode('none');
     setMainZoom(1.0);
     setMainPan({ x: 0, y: 0 });
     setMicroRotateDeg(0.0);
+    setSavedStraightenDeg(0.0);
     setShowStraightenBar(false);
     setDraggingGuide(null);
     guideDragRef.current = null;
@@ -3004,6 +3208,12 @@ function GradingDeepDiveStudio({
     setLoupeZoom(2.0);
     setFrontRotateBust(0);
     setBackRotateBust(0);
+    setUndoStack([]);
+    setRedoStack([]);
+    setSavedBaseline(null);
+    setUsedAssistedSnap(false);
+    setSnapEdgeTelemetry(null);
+    setSnapEdgeConfidence(null);
     setDiagError('');
     setDiagnostics(null);
     fetchDiagnostics(false);
@@ -3019,7 +3229,6 @@ function GradingDeepDiveStudio({
     setEditMode('none');
     setMainZoom(1.0);
     setMainPan({ x: 0, y: 0 });
-    setMicroRotateDeg(0.0);
     setDraggingGuide(null);
     guideDragRef.current = null;
     setFlagPresetId('');
@@ -3027,14 +3236,16 @@ function GradingDeepDiveStudio({
     setLoupeZoom(2.0);
     setDiagError('');
     setGaugeNudge({ x: 0, y: 0 });
-  }, [activeSide]);
-
-  useEffect(() => {
-    const sKey = activeSide === 'Back' ? 'back' : 'front';
-    const mg = diagnostics?.overrides?.manual_geometry?.[sKey];
-    const initFmt = String(mg?.card_format || 'auto');
-    setGaugeFormatOverride(['standard', 'mini', 'non_standard'].includes(initFmt) ? initFmt : 'auto');
-  }, [activeSide, diagnostics?.updated_at, diagnostics?.sku]);
+    if (diagnostics) {
+      hydrateDraftFromDiagnostics(diagnostics, activeSide);
+    } else {
+      const metaStr = `${card?.Set || ''} ${card?.Subset || ''} ${card?.Subset_Parallel || ''}`;
+      const isMini = String(card?.Card_Size || '').toLowerCase() === 'mini' || /\b(mini|t206|topps 206)\b/i.test(metaStr);
+      const isOver = String(card?.Card_Size || '').toLowerCase() === 'oversized';
+      const isLand = (naturalSize.w || 1500) > (naturalSize.h || 2100) * 1.05;
+      setFramePreset(isOver ? (isLand ? 'over_h' : 'over_v') : isMini ? (isLand ? 'mini_h' : 'mini_v') : (isLand ? 'std_h' : 'std_v'));
+    }
+  }, [activeSide, sku]);
 
   useEffect(() => {
     const srcSizes = diagnostics?.source_images || {};
@@ -3049,6 +3260,9 @@ function GradingDeepDiveStudio({
     if (!el) return;
     const updateFit = () => {
       const rect = el.getBoundingClientRect();
+      const wrapW = Math.max(200, Math.floor(rect.width));
+      const wrapH = Math.max(200, Math.floor(rect.height));
+      setCanvasWrapSize({ w: wrapW, h: wrapH });
       const availW = Math.max(80, Math.floor((rect.width - 24) * 0.96));
       const availH = Math.max(80, Math.floor((rect.height - 48) * 0.95));
       const natW = Math.max(1, naturalSize.w || 1500);
@@ -3070,7 +3284,75 @@ function GradingDeepDiveStudio({
     }
     window.addEventListener('resize', updateFit);
     return () => window.removeEventListener('resize', updateFit);
-  }, [naturalSize.w, naturalSize.h, showCenteringGauge, editMode, showStraightenBar, showAlignGuides]);
+  }, [naturalSize.w, naturalSize.h, showCenteringGauge, editMode, showStraightenBar, showAlignGuides, editorMode]);
+
+  // Mode B (Static 1:1 Physical Frame) Layout & Alignment Math
+  const modeBLayout = useMemo(() => {
+    const preset = FRAME_PRESETS[framePreset] || FRAME_PRESETS.std_v;
+    const availW = Math.max(180, canvasWrapSize.w - 48);
+    const availH = Math.max(180, canvasWrapSize.h - 76);
+    let frameH = Math.floor(availH * 0.88);
+    let frameW = Math.floor(frameH * preset.aspect);
+    if (frameW > availW * 0.88) {
+      frameW = Math.floor(availW * 0.88);
+      frameH = Math.floor(frameW / preset.aspect);
+    }
+    const natW = Math.max(1, naturalSize.w || 1500);
+    const natH = Math.max(1, naturalSize.h || 2100);
+    const natAspect = natW / natH;
+    // Render base image at exact natural aspect ratio inside wrap
+    let baseImgH = frameH;
+    let baseImgW = baseImgH * natAspect;
+    if (baseImgW < frameW * 0.7) {
+      baseImgW = frameW;
+      baseImgH = baseImgW / natAspect;
+    }
+    return {
+      preset,
+      frameW: Math.max(80, frameW),
+      frameH: Math.max(80, frameH),
+      baseImgW: Math.max(80, baseImgW),
+      baseImgH: Math.max(80, baseImgH),
+    };
+  }, [framePreset, canvasWrapSize.w, canvasWrapSize.h, naturalSize.w, naturalSize.h]);
+
+  const syncModeBFromOuter = (outerRect, layoutObj = modeBLayout) => {
+    if (!Array.isArray(outerRect) || outerRect.length !== 4) return;
+    const [ox, oy, ow, oh] = outerRect;
+    const zW = layoutObj.frameW / Math.max(10, ow * layoutObj.baseImgW);
+    const zH = layoutObj.frameH / Math.max(10, oh * layoutObj.baseImgH);
+    const initZoom = Number(Math.max(0.45, Math.min(2.8, (zW + zH) * 0.5)).toFixed(3));
+    const cardCenterNormX = ox + ow * 0.5;
+    const cardCenterNormY = oy + oh * 0.5;
+    const px = Number(((0.5 - cardCenterNormX) * layoutObj.baseImgW * initZoom).toFixed(1));
+    const py = Number(((0.5 - cardCenterNormY) * layoutObj.baseImgH * initZoom).toFixed(1));
+    setFrameZoom(initZoom);
+    setFramePan({ x: px, y: py });
+  };
+
+  const computeOuterFromModeB = (panVal, zoomVal, layoutObj = modeBLayout) => {
+    const z = Math.max(0.35, Number(zoomVal) || 1.0);
+    const dispW = layoutObj.baseImgW * z;
+    const dispH = layoutObj.baseImgH * z;
+    const ox = Math.max(0.0, Math.min(0.95, 0.5 - (layoutObj.frameW * 0.5 + panVal.x) / Math.max(1, dispW)));
+    const oy = Math.max(0.0, Math.min(0.95, 0.5 - (layoutObj.frameH * 0.5 + panVal.y) / Math.max(1, dispH)));
+    const ow = Math.max(0.05, Math.min(1.0 - ox, layoutObj.frameW / Math.max(1, dispW)));
+    const oh = Math.max(0.05, Math.min(1.0 - oy, layoutObj.frameH / Math.max(1, dispH)));
+    const rect = [Number(ox.toFixed(4)), Number(oy.toFixed(4)), Number(ow.toFixed(4)), Number(oh.toFixed(4))];
+    const corners = {
+      tl: [rect[0], rect[1]],
+      tr: [Number((rect[0] + rect[2]).toFixed(4)), rect[1]],
+      bl: [rect[0], Number((rect[1] + rect[3]).toFixed(4))],
+      br: [Number((rect[0] + rect[2]).toFixed(4)), Number((rect[1] + rect[3]).toFixed(4))],
+    };
+    return { rect, corners };
+  };
+
+  useEffect(() => {
+    if (editorMode === 'frame' && Array.isArray(draftOuter)) {
+      syncModeBFromOuter(draftOuter, modeBLayout);
+    }
+  }, [editorMode, framePreset, activeSide, diagnostics?.updated_at]);
 
   const sFold = encodeURIComponent(sanitizeFolderName(card?.Set || ''));
   const frontCacheVer = diagnostics?.source_images?.front_mtime || diagnostics?.updated_at || '';
@@ -3098,6 +3380,66 @@ function GradingDeepDiveStudio({
   const activeImgUrl = activeSide === 'Back' ? (backUrl || frontUrl) : (frontUrl || backUrl);
 
   const handleStudioRotate = (sideLbl, fileName, degrees) => {
+    if (!sku) return Promise.resolve(false);
+    if (diagnostics) {
+      const sKey = sideLbl === 'Back' ? 'back' : 'front';
+      const curCoarse = Number(diagnostics?.transform_state?.[sKey]?.coarse_rot_deg || 0);
+      const nextCoarse = (((curCoarse + Number(degrees || 90)) % 360) + 360) % 360;
+      setSavingGeom(true);
+      setDiagError('');
+      return fetch(`${NODE_API_BASE}/grading/deep-dive-save`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          targetType,
+          sku,
+          batchName: effectiveBatch,
+          session_id: sessionIdRef.current,
+          side: sideLbl,
+          coarse_rot_deg: nextCoarse,
+          mirror_straighten: false,
+          mirror_outer_corners: false,
+          mirror_crop: false,
+          force_render: true,
+        }),
+      })
+        .then((r) => r.json())
+        .then((res) => {
+          if (res?.success) {
+            const bust = res.imageCacheBust || Date.now();
+            if (sideLbl === 'Front') setFrontRotateBust(res.frontCacheBust || bust);
+            else setBackRotateBust(res.backCacheBust || bust);
+            if (typeof res.has_session_snapshot === 'boolean') setHasSessionSnapshot(res.has_session_snapshot);
+            if (typeof res.has_raw_original === 'boolean') setHasRawOriginal(res.has_raw_original);
+            if (res.diagnostics) {
+              setDiagnostics(res.diagnostics);
+              if (activeSide === sideLbl) {
+                const sz = res.diagnostics?.source_images?.[sKey === 'back' ? 'back_size' : 'front_size'];
+                if (Array.isArray(sz) && sz[0] > 0 && sz[1] > 0) setNaturalSize({ w: Number(sz[0]), h: Number(sz[1]) });
+                hydrateDraftFromDiagnostics(res.diagnostics, sideLbl);
+              }
+            }
+            if (onCardUpdated) onCardUpdated(res);
+            if (pushNotification) {
+              pushNotification(
+                `Rotated ${sideLbl} ${degrees}° — SKU ${sku}`,
+                `Opposite side left unchanged.`,
+                'Grading',
+                'success',
+                { toastOnly: true }
+              );
+            }
+            return res;
+          }
+          setDiagError(res?.error || `Failed to rotate ${sideLbl}.`);
+          return false;
+        })
+        .catch((e) => {
+          setDiagError(e?.message || `Network error rotating ${sideLbl}.`);
+          return false;
+        })
+        .finally(() => setSavingGeom(false));
+    }
     if (!onRotateSide || !fileName) return Promise.resolve(false);
     return Promise.resolve(onRotateSide(fileName, degrees)).then((res) => {
       if (res !== false && (!res || res.success !== false)) {
@@ -3199,16 +3541,16 @@ function GradingDeepDiveStudio({
 
   // Interactive Geometry Edit helpers
   const startEditCentering = () => {
-    const oc = Array.isArray(sideCent?.outer_card_rect) ? [...sideCent.outer_card_rect] : [0.04, 0.03, 0.92, 0.94];
-    const ic = Array.isArray(sideCent?.inner_frame_rect) ? [...sideCent.inner_frame_rect] : [0.09, 0.08, 0.82, 0.84];
+    const oc = Array.isArray(draftOuter) ? [...draftOuter] : (Array.isArray(sideCent?.outer_card_rect) ? [...sideCent.outer_card_rect] : [0.04, 0.03, 0.92, 0.94]);
+    const ic = Array.isArray(draftInner) ? [...draftInner] : (Array.isArray(sideCent?.inner_frame_rect) ? [...sideCent.inner_frame_rect] : [0.09, 0.08, 0.82, 0.84]);
     setDraftOuter(oc);
     setDraftInner(ic);
     setEditMode('centering');
   };
 
   const startEditCorners = () => {
-    const oc = Array.isArray(sideCent?.outer_card_rect) ? sideCent.outer_card_rect : [0.04, 0.03, 0.92, 0.94];
-    const c = sideCent?.corners || {
+    const oc = Array.isArray(draftOuter) ? draftOuter : (Array.isArray(sideCent?.outer_card_rect) ? sideCent.outer_card_rect : [0.04, 0.03, 0.92, 0.94]);
+    const c = draftCorners || sideCent?.corners || {
       tl: [oc[0], oc[1]],
       tr: [oc[0] + oc[2], oc[1]],
       bl: [oc[0], oc[1] + oc[3]],
@@ -3223,8 +3565,31 @@ function GradingDeepDiveStudio({
     setEditMode('corners');
   };
 
+  const startManualCropMode = () => {
+    if (editMode === 'manual_crop') {
+      setEditMode('none');
+      return;
+    }
+    const oc = Array.isArray(draftOuter) ? draftOuter : (Array.isArray(sideCent?.outer_card_rect) ? sideCent.outer_card_rect : [0.05, 0.04, 0.90, 0.92]);
+    const initBox = Array.isArray(draftManualCropBox) && draftManualCropBox.length === 4
+      ? [...draftManualCropBox]
+      : [
+          Number(Math.max(0.0, oc[0] - oc[2] * 0.055).toFixed(4)),
+          Number(Math.max(0.0, oc[1] - oc[3] * 0.055).toFixed(4)),
+          Number(Math.min(1.0, oc[0] + oc[2] * 1.055).toFixed(4)),
+          Number(Math.min(1.0, oc[1] + oc[3] * 1.055).toFixed(4)),
+        ];
+    pushUndoSnapshot();
+    setDraftManualCropBox(initBox);
+    setDraftCropMode('manual');
+    setEditMode('manual_crop');
+  };
+
   const clampMicroDeg = (v) => Math.max(-10.0, Math.min(10.0, Number((Number(v) || 0).toFixed(1))));
-  const nudgeMicroRotate = (delta) => setMicroRotateDeg((prev) => clampMicroDeg(prev + delta));
+  const nudgeMicroRotate = (delta) => {
+    pushUndoSnapshot();
+    setMicroRotateDeg((prev) => clampMicroDeg(prev + delta));
+  };
 
   const resetAlignGuides = () => {
     setAlignGuides({
@@ -3254,28 +3619,51 @@ function GradingDeepDiveStudio({
     }
   };
 
-  const applyMicroRotateImage = ({ includeRects = false, closeEditMode = false } = {}) => {
-    if (!sku || applyingStraighten || savingGeom) return;
-    const degVal = Number(Number(microRotateDeg || 0).toFixed(2));
-    if (Math.abs(degVal) < 0.05 && !includeRects) return;
-    setApplyingStraighten(true);
-    if (includeRects) setSavingGeom(true);
+  const saveDeepDiveUnified = ({ cropModeOverride = null, reprocess = false, closeEditMode = true } = {}) => {
+    if (!sku || savingGeom || applyingStraighten || croppingBusy || revertingBusy || revertingSessionBusy) return;
+    setSavingGeom(true);
+    if (cropModeOverride === 'auto') setCroppingBusy(true);
     setDiagError('');
+
+    const effCropMode = cropModeOverride || (editMode === 'manual_crop' ? 'manual' : draftCropMode || 'none');
+    const cardSizeHint = gaugeFormatOverride !== 'auto'
+      ? gaugeFormatOverride
+      : (String(card?.Card_Size || sideCent?.card_format || 'auto').toLowerCase());
+
     const body = {
       targetType,
       sku,
       batchName: effectiveBatch,
+      session_id: sessionIdRef.current,
       side: activeSide,
-      angle_deg: degVal,
-      mirror_opposite_side: mirrorOppositeSide,
+      straighten_deg: Number(Number(microRotateDeg || 0).toFixed(2)),
+      crop_mode: effCropMode,
+      expand_manual_border: Boolean(expandManualBorder),
+      mirror_straighten: Boolean(mirrorOppositeSide),
+      mirror_outer_corners: Boolean(mirrorOuterCorners),
+      mirror_crop: Boolean(mirrorOppositeSide || mirrorOuterCorners),
+      card_format: gaugeFormatOverride !== 'auto' ? gaugeFormatOverride : cardSizeHint,
+      reprocess: Boolean(reprocess),
+      used_assisted_snap: Boolean(usedAssistedSnap),
     };
-    if (includeRects && Array.isArray(draftOuter)) {
-      body.outer_card_rect = draftOuter;
+    if (effCropMode === 'manual' && Array.isArray(draftManualCropBox) && draftManualCropBox.length === 4) {
+      body.manual_crop_box_norm = [...draftManualCropBox];
     }
-    if (includeRects && Array.isArray(draftInner)) {
-      body.inner_design_rect = draftInner;
+    if (Array.isArray(draftOuter) && draftOuter.length === 4) {
+      body.outer_card_rect = [...draftOuter];
     }
-    fetch(`${NODE_API_BASE}/grading/micro-rotate-image`, {
+    if (Array.isArray(draftInner) && draftInner.length === 4) {
+      body.inner_frame_rect = [...draftInner];
+    }
+    if (draftCorners && typeof draftCorners === 'object') {
+      body.corners = draftCorners;
+    }
+    if (usedAssistedSnap && snapEdgeTelemetry) {
+      body.edge_telemetry = snapEdgeTelemetry;
+      body.edge_confidence = snapEdgeConfidence;
+    }
+
+    fetch(`${NODE_API_BASE}/grading/deep-dive-save`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body),
@@ -3284,106 +3672,104 @@ function GradingDeepDiveStudio({
       .then((res) => {
         if (res?.success) {
           const bust = res.imageCacheBust || Date.now();
-          if (res.mirrored) {
-            setFrontRotateBust(res.frontCacheBust || bust);
-            setBackRotateBust(res.backCacheBust || bust);
-          } else if (activeSide === 'Back') {
-            setBackRotateBust(res.backCacheBust || bust);
-          } else {
+          if (res.frontCacheBust || (res.applied_sides || []).includes('front')) {
             setFrontRotateBust(res.frontCacheBust || bust);
           }
-          if (typeof res.has_raw_original === 'boolean') {
-            setHasRawOriginal(res.has_raw_original);
-          } else {
-            setHasRawOriginal(true);
+          if (res.backCacheBust || (res.applied_sides || []).includes('back')) {
+            setBackRotateBust(res.backCacheBust || bust);
           }
-          setMicroRotateDeg(0.0);
-          if (Number(res.width) > 0 && Number(res.height) > 0) {
-            setNaturalSize({ w: Number(res.width), h: Number(res.height) });
-          }
+          if (typeof res.has_session_snapshot === 'boolean') setHasSessionSnapshot(res.has_session_snapshot);
+          if (typeof res.has_raw_original === 'boolean') setHasRawOriginal(res.has_raw_original);
           if (res.diagnostics) {
             setDiagnostics(res.diagnostics);
-            if (editMode === 'centering' && !closeEditMode) {
-              const sKey = activeSide === 'Back' ? 'back' : 'front';
-              const sc = res.diagnostics?.centering?.[sKey];
-              if (Array.isArray(sc?.outer_card_rect)) setDraftOuter([...sc.outer_card_rect]);
-              if (Array.isArray(sc?.inner_frame_rect)) setDraftInner([...sc.inner_frame_rect]);
+            const sKey = activeSide === 'Back' ? 'back' : 'front';
+            const sz = res.diagnostics?.source_images?.[sKey === 'back' ? 'back_size' : 'front_size'];
+            if (Array.isArray(sz) && sz[0] > 0 && sz[1] > 0) {
+              setNaturalSize({ w: Number(sz[0]), h: Number(sz[1]) });
             }
+            hydrateDraftFromDiagnostics(res.diagnostics, activeSide);
           }
           if (onCardUpdated) onCardUpdated(res);
           if (closeEditMode) setEditMode('none');
-          const gb = res.gradesBefore || {};
-          const ga = res.gradesAfter || {};
-          const mirTxt = res.mirrored
-            ? ` (Mirrored ${res.mirroredSide || (activeSide === 'Front' ? 'Back' : 'Front')} ${Number(res.mirroredAngleDeg || -degVal) >= 0 ? '+' : ''}${Number(res.mirroredAngleDeg || -degVal).toFixed(1)}°)`
-            : '';
           if (pushNotification) {
+            const pGrade = res.diagnostics?.grades?.psa?.overall ?? res.card?.Est_PSA ?? '?';
+            const bGrade = res.diagnostics?.grades?.bgs?.overall ?? res.card?.Est_BGS ?? '?';
             pushNotification(
-              `Image Straightened (${activeSide} ${degVal >= 0 ? '+' : ''}${degVal.toFixed(1)}°)${mirTxt} — SKU ${sku}`,
-              `PSA ${gb.Est_PSA || '?'} → ${ga.Est_PSA || '?'} | BGS ${gb.Est_BGS || '?'} → ${ga.Est_BGS || '?'}`,
+              cropModeOverride === 'auto'
+                ? `Auto-Cropped & Saved (${activeSide}) — SKU ${sku}`
+                : `Saved & Applied (${activeSide}) — SKU ${sku}`,
+              `PSA ${pGrade} | BGS ${bGrade}${mirrorOuterCorners ? ' • Mirrored outer/corners' : ''}`,
               'Grading',
               'success',
               { toastOnly: true }
             );
           }
         } else {
-          setDiagError(res?.error || 'Failed to apply image straighten.');
+          setDiagError(res?.error || 'Failed to save Deep-Dive edits.');
         }
       })
-      .catch((e) => setDiagError(e.message || 'Network error applying image straighten.'))
+      .catch((e) => setDiagError(e?.message || 'Network error saving Deep-Dive edits.'))
       .finally(() => {
-        setApplyingStraighten(false);
-        if (includeRects) setSavingGeom(false);
+        setSavingGeom(false);
+        setCroppingBusy(false);
       });
   };
 
-  const saveGeometryEdit = ({ reprocess = false } = {}) => {
-    if (editMode === 'centering' && Math.abs(microRotateDeg) >= 0.05) {
-      applyMicroRotateImage({ includeRects: true, closeEditMode: true });
-      return;
-    }
-    setSavingGeom(true);
-    const body = {
-      targetType,
-      sku,
-      batchName: effectiveBatch,
-      side: activeSide,
-      reprocess: Boolean(reprocess),
-    };
-    if (editMode === 'centering') {
-      body.outer_card_rect = draftOuter;
-      body.inner_frame_rect = draftInner;
-    } else if (editMode === 'corners') {
-      body.corners = draftCorners;
-    }
-    fetch(`${NODE_API_BASE}/grading/update-geometry`, {
+  const runAssistedEdgeSnap = ({ roughRectOverride = null } = {}) => {
+    if (!sku || snappingEdges || savingGeom) return;
+    const baseRect = Array.isArray(roughRectOverride) && roughRectOverride.length === 4
+      ? roughRectOverride
+      : (Array.isArray(draftOuter) ? draftOuter : (sideCent?.outer_card_rect || [0.05, 0.04, 0.90, 0.92]));
+    const roughXyxy = [
+      Number(baseRect[0]),
+      Number(baseRect[1]),
+      Number((baseRect[0] + baseRect[2]).toFixed(4)),
+      Number((baseRect[1] + baseRect[3]).toFixed(4)),
+    ];
+    const deltaStraighten = Number((Number(microRotateDeg || 0) - Number(savedStraightenDeg || 0)).toFixed(2));
+    const cardSizeHint = gaugeFormatOverride !== 'auto'
+      ? gaugeFormatOverride
+      : (String(card?.Card_Size || sideCent?.card_format || 'auto').toLowerCase());
+
+    setSnappingEdges(true);
+    setDiagError('');
+    fetch(`${NODE_API_BASE}/grading/assisted-edge-snap`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(body),
+      body: JSON.stringify({
+        targetType,
+        sku,
+        batchName: effectiveBatch,
+        side: activeSide,
+        rough_outer_rect_norm: roughXyxy,
+        straighten_deg: deltaStraighten,
+        band_ratio: 0.028,
+        card_format: cardSizeHint === 'auto' ? null : cardSizeHint,
+      }),
     })
       .then((r) => r.json())
       .then((res) => {
-        if (res?.success) {
-          if (res.diagnostics) setDiagnostics(res.diagnostics);
-          if (onCardUpdated) onCardUpdated(res);
-          setEditMode('none');
-          const gb = res.gradesBefore || {};
-          const ga = res.gradesAfter || {};
-          if (pushNotification) {
-            pushNotification(
-              reprocess ? `Centering Saved & Re-Evaluated (${activeSide}) — SKU ${sku}` : `Centering Saved (${activeSide}) — SKU ${sku}`,
-              `PSA ${gb.Est_PSA || '?'} → ${ga.Est_PSA || '?'} | BGS ${gb.Est_BGS || '?'} → ${ga.Est_BGS || '?'}`,
-              'Grading',
-              'success',
-              { toastOnly: true }
-            );
+        if (res?.success && Array.isArray(res.snapped_outer_rect)) {
+          pushUndoSnapshot();
+          setDraftOuter([...res.snapped_outer_rect]);
+          if (res.snapped_corners_norm) setDraftCorners(res.snapped_corners_norm);
+          if (typeof res.suggested_delta_skew_deg === 'number' && Math.abs(res.suggested_delta_skew_deg) >= 0.15) {
+            setMicroRotateDeg((prev) => clampMicroDeg(prev + res.suggested_delta_skew_deg));
           }
+          if (editorMode === 'frame') {
+            syncModeBFromOuter(res.snapped_outer_rect, modeBLayout);
+          } else if (editMode === 'none') {
+            setEditMode('centering');
+          }
+          setUsedAssistedSnap(true);
+          setSnapEdgeTelemetry(res.edge_telemetry || null);
+          setSnapEdgeConfidence(res.edge_confidence || null);
         } else {
-          setDiagError(res?.error || 'Failed to save manual geometry.');
+          setDiagError(res?.error || 'Assisted Edge Snap could not detect edges.');
         }
       })
-      .catch((e) => setDiagError(e.message || 'Network error saving geometry.'))
-      .finally(() => setSavingGeom(false));
+      .catch((e) => setDiagError(e?.message || 'Network error running Assisted Edge Snap.'))
+      .finally(() => setSnappingEdges(false));
   };
 
   const autoPlaceInnerBox = () => {
@@ -3403,7 +3789,7 @@ function GradingDeepDiveStudio({
         side: activeSide,
         outer_card_rect: draftOuter,
         card_size: cardSizeHint,
-        save: true,
+        save: false,
       }),
     })
       .then((r) => r.json())
@@ -3411,17 +3797,17 @@ function GradingDeepDiveStudio({
         if (res?.success) {
           const nextInner = res.inner_design_rect || res.inner_frame_rect;
           if (Array.isArray(nextInner) && nextInner.length === 4) {
+            pushUndoSnapshot();
             setDraftInner([...nextInner]);
+            if (editMode === 'none' && editorMode === 'overlay') setEditMode('centering');
           }
-          if (res.diagnostics) setDiagnostics(res.diagnostics);
-          if (onCardUpdated) onCardUpdated(res);
           if (pushNotification) {
             const c = res.centering || {};
             pushNotification(
-              `Outer Saved & Inner Auto-Placed (${activeSide}) — SKU ${sku}`,
-              `Detected inner border strictly inside outer box (${c.lr_text || liveCentStats.lr} L/R | ${c.tb_text || liveCentStats.tb} T/B).`,
+              `Inner Box Auto-Placed (${activeSide}) — Review & Save`,
+              `Detected inner border (${c.lr_text || liveCentStats.lr} L/R | ${c.tb_text || liveCentStats.tb} T/B). Click Save & Apply to commit.`,
               'Grading',
-              'success',
+              'info',
               { toastOnly: true }
             );
           }
@@ -3429,31 +3815,28 @@ function GradingDeepDiveStudio({
           setDiagError(res?.error || 'Failed to auto-place inner box.');
         }
       })
-      .catch((e) => setDiagError(e.message || 'Network error auto-placing inner box.'))
+      .catch((e) => setDiagError(e?.message || 'Network error auto-placing inner box.'))
       .finally(() => setAutoPlacingInner(false));
   };
 
   const applyUniformCrop = () => {
-    if (!sku || croppingBusy || revertingBusy || applyingStraighten) return;
-    setCroppingBusy(true);
+    if (!sku || croppingBusy || revertingBusy || applyingStraighten || savingGeom) return;
+    saveDeepDiveUnified({ cropModeOverride: 'auto', closeEditMode: true });
+  };
+
+  const revertToProcessedSession = () => {
+    if (!sku || !hasSessionSnapshot || revertingSessionBusy || revertingBusy || croppingBusy || savingGeom) return;
+    setRevertingSessionBusy(true);
     setDiagError('');
-    const cardSizeHint = gaugeFormatOverride !== 'auto'
-      ? gaugeFormatOverride
-      : (String(card?.Card_Size || sideCent?.card_format || 'auto').toLowerCase());
-    const body = {
-      targetType,
-      sku,
-      batchName: effectiveBatch,
-      side: activeSide,
-      card_size: cardSizeHint,
-    };
-    if (editMode === 'centering' && Array.isArray(draftOuter)) {
-      body.outer_card_rect = draftOuter;
-    }
-    fetch(`${NODE_API_BASE}/grading/apply-uniform-crop`, {
+    fetch(`${NODE_API_BASE}/grading/revert-session`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(body),
+      body: JSON.stringify({
+        targetType,
+        sku,
+        batchName: effectiveBatch,
+        session_id: sessionIdRef.current,
+      }),
     })
       .then((r) => r.json())
       .then((res) => {
@@ -3461,28 +3844,38 @@ function GradingDeepDiveStudio({
           const bust = res.imageCacheBust || Date.now();
           setFrontRotateBust(res.frontCacheBust || bust);
           setBackRotateBust(res.backCacheBust || bust);
-          setHasRawOriginal(Boolean(res.has_raw_original ?? true));
-          if (res.diagnostics) setDiagnostics(res.diagnostics);
+          setHasSessionSnapshot(Boolean(res.has_session_snapshot));
+          if (typeof res.has_raw_original === 'boolean') setHasRawOriginal(res.has_raw_original);
+          if (res.diagnostics) {
+            setDiagnostics(res.diagnostics);
+            const sKey = activeSide === 'Back' ? 'back' : 'front';
+            const sz = res.diagnostics?.source_images?.[sKey === 'back' ? 'back_size' : 'front_size'];
+            if (Array.isArray(sz) && sz[0] > 0 && sz[1] > 0) {
+              setNaturalSize({ w: Number(sz[0]), h: Number(sz[1]) });
+            }
+            hydrateDraftFromDiagnostics(res.diagnostics, activeSide);
+          }
+          setEditMode('none');
           if (onCardUpdated) onCardUpdated(res);
           if (pushNotification) {
             pushNotification(
-              `Auto-Cropped Card (${activeSide}) — SKU ${sku}`,
-              `Applied uniform 5.5% margin crop (${res.cardSize || cardSizeHint}). Raw scan preserved for 1-click revert.`,
+              `Reverted to Pre-Session State — SKU ${sku}`,
+              'Restored processed images & centering from before this Deep-Dive session.',
               'Grading',
               'success',
               { toastOnly: true }
             );
           }
         } else {
-          setDiagError(res?.error || 'Failed to auto-crop card image.');
+          setDiagError(res?.error || 'Failed to revert session.');
         }
       })
-      .catch((e) => setDiagError(e.message || 'Network error auto-cropping card.'))
-      .finally(() => setCroppingBusy(false));
+      .catch((e) => setDiagError(e?.message || 'Network error reverting session.'))
+      .finally(() => setRevertingSessionBusy(false));
   };
 
   const revertToRawScan = () => {
-    if (!sku || revertingBusy || croppingBusy || applyingStraighten) return;
+    if (!sku || revertingBusy || croppingBusy || applyingStraighten || savingGeom) return;
     setRevertingBusy(true);
     setDiagError('');
     fetch(`${NODE_API_BASE}/grading/revert-raw-image`, {
@@ -3493,6 +3886,7 @@ function GradingDeepDiveStudio({
         sku,
         batchName: effectiveBatch,
         side: 'Both',
+        session_id: sessionIdRef.current,
       }),
     })
       .then((r) => r.json())
@@ -3503,7 +3897,17 @@ function GradingDeepDiveStudio({
           setBackRotateBust(res.backCacheBust || bust);
           setMicroRotateDeg(0.0);
           setHasRawOriginal(Boolean(res.has_raw_original ?? true));
-          if (res.diagnostics) setDiagnostics(res.diagnostics);
+          if (typeof res.has_session_snapshot === 'boolean') setHasSessionSnapshot(res.has_session_snapshot);
+          if (res.diagnostics) {
+            setDiagnostics(res.diagnostics);
+            const sKey = activeSide === 'Back' ? 'back' : 'front';
+            const sz = res.diagnostics?.source_images?.[sKey === 'back' ? 'back_size' : 'front_size'];
+            if (Array.isArray(sz) && sz[0] > 0 && sz[1] > 0) {
+              setNaturalSize({ w: Number(sz[0]), h: Number(sz[1]) });
+            }
+            hydrateDraftFromDiagnostics(res.diagnostics, activeSide);
+          }
+          setEditMode('none');
           if (onCardUpdated) onCardUpdated(res);
           if (pushNotification) {
             pushNotification(
@@ -3518,13 +3922,21 @@ function GradingDeepDiveStudio({
           setDiagError(res?.error || 'Failed to revert to raw scan.');
         }
       })
-      .catch((e) => setDiagError(e.message || 'Network error reverting to raw scan.'))
+      .catch((e) => setDiagError(e?.message || 'Network error reverting to raw scan.'))
       .finally(() => setRevertingBusy(false));
   };
 
+  const guardUnsavedDraft = (actionFn) => {
+    if (isDraftDirty) {
+      const ok = window.confirm('You have unsaved Deep-Dive edits. Discard unsaved draft changes?');
+      if (!ok) return;
+    }
+    actionFn();
+  };
+
   const handleReprocessCard = () => {
-    if (editMode !== 'none' || Math.abs(microRotateDeg) >= 0.05) {
-      const proceed = window.confirm('You have unsaved centering or straighten edits. Reprocess / Re-Evaluate anyway?');
+    if (isDraftDirty || editMode !== 'none') {
+      const proceed = window.confirm('You have unsaved centering, crop, or straighten edits. Reprocess / Re-Evaluate anyway?');
       if (!proceed) return;
     }
     if (onReprocess) {
@@ -3542,6 +3954,7 @@ function GradingDeepDiveStudio({
       targetType,
       sku,
       batchName: effectiveBatch,
+      session_id: sessionIdRef.current,
       side: activeSide,
       source: 'centering_gauge',
       skew_deg: 0.0,
@@ -3562,7 +3975,11 @@ function GradingDeepDiveStudio({
       .then((r) => r.json())
       .then((res) => {
         if (res?.success) {
-          if (res.diagnostics) setDiagnostics(res.diagnostics);
+          if (res.diagnostics) {
+            setDiagnostics(res.diagnostics);
+            hydrateDraftFromDiagnostics(res.diagnostics, activeSide);
+          }
+          if (typeof res.has_session_snapshot === 'boolean') setHasSessionSnapshot(res.has_session_snapshot);
           if (onCardUpdated) onCardUpdated(res);
           setGaugeNudge({ x: 0, y: 0 });
           const gb = res.gradesBefore || {};
@@ -3580,9 +3997,51 @@ function GradingDeepDiveStudio({
           setDiagError(res?.error || 'Failed to apply centering gauge.');
         }
       })
-      .catch((e) => setDiagError(e.message || 'Network error applying centering gauge.'))
+      .catch((e) => setDiagError(e?.message || 'Network error applying centering gauge.'))
       .finally(() => setSavingGeom(false));
   };
+
+  // Global Keyboard Shortcuts (Ctrl+Z Undo, Ctrl+Y / Ctrl+Shift+Z Redo, Q/E/Arrows in Mode B)
+  useEffect(() => {
+    const onKeyDown = (e) => {
+      const tag = String(e.target?.tagName || '').toLowerCase();
+      if (tag === 'input' || tag === 'textarea' || tag === 'select') return;
+      if ((e.ctrlKey || e.metaKey) && !e.shiftKey && e.key.toLowerCase() === 'z') {
+        e.preventDefault();
+        handleUndo();
+        return;
+      }
+      if ((e.ctrlKey || e.metaKey) && (e.key.toLowerCase() === 'y' || (e.shiftKey && e.key.toLowerCase() === 'z'))) {
+        e.preventDefault();
+        handleRedo();
+        return;
+      }
+      if (editorMode === 'frame') {
+        if (e.key.toLowerCase() === 'q') {
+          e.preventDefault();
+          nudgeMicroRotate(-0.1);
+        } else if (e.key.toLowerCase() === 'e') {
+          e.preventDefault();
+          nudgeMicroRotate(0.1);
+        } else if (['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown'].includes(e.key)) {
+          e.preventDefault();
+          const step = e.shiftKey ? 8 : 2;
+          const dx = e.key === 'ArrowLeft' ? -step : e.key === 'ArrowRight' ? step : 0;
+          const dy = e.key === 'ArrowUp' ? -step : e.key === 'ArrowDown' ? step : 0;
+          pushUndoSnapshot();
+          setFramePan((prev) => {
+            const np = { x: Number((prev.x + dx).toFixed(1)), y: Number((prev.y + dy).toFixed(1)) };
+            const { rect, corners } = computeOuterFromModeB(np, frameZoom, modeBLayout);
+            setDraftOuter(rect);
+            setDraftCorners(corners);
+            return np;
+          });
+        }
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  });
 
   const clientToNorm = (clientX, clientY) => {
     const el = svgRef.current;
@@ -3597,9 +4056,86 @@ function GradingDeepDiveStudio({
     const gd = geomDragRef.current;
     if (!gd) return;
     e.stopPropagation();
+    if (gd.kind === 'frame_inner') {
+      const fEl = modeBSvgRef.current;
+      if (!fEl || !Array.isArray(activeOuterRect)) return;
+      const fr = fEl.getBoundingClientRect();
+      const relNx = Math.max(0.02, Math.min(0.98, (e.clientX - fr.left) / Math.max(1, fr.width)));
+      const relNy = Math.max(0.02, Math.min(0.98, (e.clientY - fr.top) / Math.max(1, fr.height)));
+      const [ox, oy, ow, oh] = activeOuterRect;
+      const imgNx = Math.max(ox + 0.01, Math.min(ox + ow - 0.01, ox + relNx * ow));
+      const imgNy = Math.max(oy + 0.01, Math.min(oy + oh - 0.01, oy + relNy * oh));
+      setDraftInner((prev) => {
+        const cur = Array.isArray(prev) ? prev : (Array.isArray(activeInnerRect) ? activeInnerRect : [ox + 0.05, oy + 0.05, ow - 0.1, oh - 0.1]);
+        let [x, y, w, h] = cur;
+        let x2 = x + w;
+        let y2 = y + h;
+        const minGap = 0.06;
+        if (gd.edge === 'left') x = Math.min(x2 - minGap, imgNx);
+        else if (gd.edge === 'right') x2 = Math.max(x + minGap, imgNx);
+        else if (gd.edge === 'top') y = Math.min(y2 - minGap, imgNy);
+        else if (gd.edge === 'bottom') y2 = Math.max(y + minGap, imgNy);
+        return [Number(x.toFixed(4)), Number(y.toFixed(4)), Number((x2 - x).toFixed(4)), Number((y2 - y).toFixed(4))];
+      });
+      return;
+    }
     const [nx, ny] = clientToNorm(e.clientX, e.clientY);
     if (gd.kind === 'corner') {
-      setDraftCorners((prev) => ({ ...(prev || {}), [gd.edge]: [nx, ny] }));
+      setDraftCorners((prev) => {
+        const next = { ...(prev || {}), [gd.edge]: [nx, ny] };
+        const pts = ['tl', 'tr', 'bl', 'br'].map((k) => next[k]).filter((pt) => Array.isArray(pt) && pt.length === 2);
+        if (pts.length === 4) {
+          const xs = pts.map((pt) => pt[0]);
+          const ys = pts.map((pt) => pt[1]);
+          const mnX = Math.min(...xs);
+          const mnY = Math.min(...ys);
+          setDraftOuter([Number(mnX.toFixed(4)), Number(mnY.toFixed(4)), Number(Math.max(0.05, Math.max(...xs) - mnX).toFixed(4)), Number(Math.max(0.05, Math.max(...ys) - mnY).toFixed(4))]);
+        }
+        return next;
+      });
+      return;
+    }
+    if (gd.kind === 'manual_crop') {
+      setDraftManualCropBox((prev) => {
+        if (!Array.isArray(prev) || prev.length !== 4) return prev;
+        let [x1, y1, x2, y2] = prev;
+        const minGap = 0.08;
+        const loBound = expandManualBorder ? -0.15 : 0.0;
+        const hiBound = expandManualBorder ? 1.15 : 1.0;
+        const cx = Math.max(loBound, Math.min(hiBound, nx));
+        const cy = Math.max(loBound, Math.min(hiBound, ny));
+        if (gd.edge === 'move' && Array.isArray(gd.startBox)) {
+          const dx = nx - gd.startNorm[0];
+          const dy = ny - gd.startNorm[1];
+          const bw = gd.startBox[2] - gd.startBox[0];
+          const bh = gd.startBox[3] - gd.startBox[1];
+          const nx1 = Math.max(loBound, Math.min(hiBound - bw, gd.startBox[0] + dx));
+          const ny1 = Math.max(loBound, Math.min(hiBound - bh, gd.startBox[1] + dy));
+          return [Number(nx1.toFixed(4)), Number(ny1.toFixed(4)), Number((nx1 + bw).toFixed(4)), Number((ny1 + bh).toFixed(4))];
+        }
+        if (gd.edge.includes('l')) x1 = Math.min(x2 - minGap, cx);
+        if (gd.edge.includes('r')) x2 = Math.max(x1 + minGap, cx);
+        if (gd.edge.includes('t')) y1 = Math.min(y2 - minGap, cy);
+        if (gd.edge.includes('b')) y2 = Math.max(y1 + minGap, cy);
+        if (manualCropLockAspect && Array.isArray(gd.startBox)) {
+          const origW = Math.max(0.05, gd.startBox[2] - gd.startBox[0]);
+          const origH = Math.max(0.05, gd.startBox[3] - gd.startBox[1]);
+          const targetNormRatio = origW / origH;
+          if (gd.edge === 'l' || gd.edge === 'r') {
+            const nw = x2 - x1;
+            const nh = nw / targetNormRatio;
+            const midY = (y1 + y2) * 0.5;
+            y1 = Math.max(loBound, midY - nh * 0.5);
+            y2 = Math.min(hiBound, y1 + nh);
+          } else {
+            const nh = y2 - y1;
+            const nw = nh * targetNormRatio;
+            if (gd.edge.includes('l')) x1 = Math.max(loBound, x2 - nw);
+            else x2 = Math.min(hiBound, x1 + nw);
+          }
+        }
+        return [Number(x1.toFixed(4)), Number(y1.toFixed(4)), Number(x2.toFixed(4)), Number(y2.toFixed(4))];
+      });
       return;
     }
     const setter = gd.kind === 'outer' ? setDraftOuter : setDraftInner;
@@ -3613,12 +4149,31 @@ function GradingDeepDiveStudio({
       else if (gd.edge === 'right') x2 = Math.max(x + minGap, nx);
       else if (gd.edge === 'top') y = Math.min(y2 - minGap, ny);
       else if (gd.edge === 'bottom') y2 = Math.max(y + minGap, ny);
-      return [Number(x.toFixed(4)), Number(y.toFixed(4)), Number((x2 - x).toFixed(4)), Number((y2 - y).toFixed(4))];
+      const nextR = [Number(x.toFixed(4)), Number(y.toFixed(4)), Number((x2 - x).toFixed(4)), Number((y2 - y).toFixed(4))];
+      if (gd.kind === 'outer') {
+        setDraftCorners({
+          tl: [nextR[0], nextR[1]],
+          tr: [Number((nextR[0] + nextR[2]).toFixed(4)), nextR[1]],
+          bl: [nextR[0], Number((nextR[1] + nextR[3]).toFixed(4))],
+          br: [Number((nextR[0] + nextR[2]).toFixed(4)), Number((nextR[1] + nextR[3]).toFixed(4))],
+        });
+      }
+      return nextR;
     });
   };
 
   const handleSvgPointerUp = () => {
+    const activeGeom = geomDragRef.current;
+    const activeFrame = frameDragRef.current;
+    if ((activeGeom || activeFrame) && dragStartSnapRef.current) {
+      pushUndoSnapshot(dragStartSnapRef.current);
+      if (autoSnapOnRelease && ((activeGeom && (activeGeom.kind === 'outer' || activeGeom.kind === 'corner')) || activeFrame)) {
+        runAssistedEdgeSnap();
+      }
+    }
+    dragStartSnapRef.current = null;
     geomDragRef.current = null;
+    frameDragRef.current = null;
     guideDragRef.current = null;
     panDragRef.current = null;
     setDraggingGuide(null);
@@ -3631,6 +4186,17 @@ function GradingDeepDiveStudio({
     const onWheel = (e) => {
       e.preventDefault();
       e.stopPropagation();
+      if (editorMode === 'frame') {
+        const delta = e.deltaY < 0 ? 0.06 : -0.06;
+        setFrameZoom((z) => {
+          const nz = Number(Math.max(0.45, Math.min(2.8, z + delta)).toFixed(3));
+          const { rect, corners } = computeOuterFromModeB(framePan, nz, modeBLayout);
+          setDraftOuter(rect);
+          setDraftCorners(corners);
+          return nz;
+        });
+        return;
+      }
       const delta = e.deltaY < 0 ? 0.25 : -0.25;
       setMainZoom((z) => {
         const nz = Number(Math.max(1.0, Math.min(4.0, z + delta)).toFixed(2));
@@ -3640,7 +4206,7 @@ function GradingDeepDiveStudio({
     };
     el.addEventListener('wheel', onWheel, { passive: false });
     return () => el.removeEventListener('wheel', onWheel);
-  }, []);
+  }, [editorMode, framePan, modeBLayout]);
 
   const clampPan = (px, py, z = mainZoom) => {
     const maxX = Math.max(0, fittedBox.w * Math.max(0, z - 1.0) * 0.55);
@@ -3652,7 +4218,13 @@ function GradingDeepDiveStudio({
   };
 
   const handleCanvasPointerDown = (e) => {
-    if (mainZoom <= 1.0 || geomDragRef.current || guideDragRef.current) return;
+    if (geomDragRef.current || guideDragRef.current) return;
+    if (editorMode === 'frame') {
+      dragStartSnapRef.current = captureDraftSnapshot();
+      frameDragRef.current = { startX: e.clientX, startY: e.clientY, origX: framePan.x, origY: framePan.y };
+      return;
+    }
+    if (mainZoom <= 1.0) return;
     panDragRef.current = { startX: e.clientX, startY: e.clientY, origX: mainPan.x, origY: mainPan.y };
   };
 
@@ -3673,15 +4245,30 @@ function GradingDeepDiveStudio({
       handleSvgPointerMove(e);
       return;
     }
+    const fdr = frameDragRef.current;
+    if (fdr) {
+      const np = {
+        x: Number((fdr.origX + (e.clientX - fdr.startX)).toFixed(1)),
+        y: Number((fdr.origY + (e.clientY - fdr.startY)).toFixed(1)),
+      };
+      setFramePan(np);
+      const { rect, corners } = computeOuterFromModeB(np, frameZoom, modeBLayout);
+      setDraftOuter(rect);
+      setDraftCorners(corners);
+      return;
+    }
     const pd = panDragRef.current;
     if (!pd) return;
     setMainPan(clampPan(pd.origX + (e.clientX - pd.startX), pd.origY + (e.clientY - pd.startY)));
   };
 
-  // Live centering calculation during Edit Centering
-  const activeOuterRect = editMode === 'centering' && draftOuter ? draftOuter : sideCent?.outer_card_rect;
-  const activeInnerRect = editMode === 'centering' && draftInner ? draftInner : sideCent?.inner_frame_rect;
+  // Live centering calculation (matches Core/vision_grader.py _compute_centering_from_norm_rects)
+  const activeOuterRect = Array.isArray(draftOuter) ? draftOuter : sideCent?.outer_card_rect;
+  const activeInnerRect = Array.isArray(draftInner) ? draftInner : sideCent?.inner_frame_rect;
   const liveCentStats = (() => {
+    if (!isDraftDirty && editMode === 'none' && editorMode !== 'frame' && sideCent?.lr && sideCent?.tb) {
+      return { lr: sideCent.lr, tb: sideCent.tb };
+    }
     if (!Array.isArray(activeOuterRect) || !Array.isArray(activeInnerRect)) {
       return { lr: sideCent?.lr || '50/50', tb: sideCent?.tb || '50/50' };
     }
@@ -3860,11 +4447,11 @@ function GradingDeepDiveStudio({
             <div className="text-[11px] font-black uppercase tracking-tight truncate">#{cnumDisp} {card?.Player || 'PLAYER'}</div>
             <div className="text-[8.5px] font-bold uppercase opacity-75 truncate">{subDisp}</div>
           </div>
-          <div className="grid grid-cols-2 gap-x-2.5 gap-y-0.5 text-[9px] font-mono font-black uppercase mt-1">
-            <div className="flex justify-between"><span>CENTERING</span><span>{subs.centering ?? '—'}</span></div>
-            <div className="flex justify-between"><span>CORNERS</span><span>{subs.corners ?? '—'}</span></div>
-            <div className="flex justify-between"><span>EDGES</span><span>{subs.edges ?? '—'}</span></div>
-            <div className="flex justify-between"><span>SURFACE</span><span>{subs.surface ?? '—'}</span></div>
+          <div className="grid grid-cols-2 gap-x-3 gap-y-0.5 text-[8.5px] font-mono font-black uppercase mt-1">
+            <div className="flex justify-between gap-1 min-w-0"><span className="truncate">CENTERING</span><span className="shrink-0">{subs.centering ?? '—'}</span></div>
+            <div className="flex justify-between gap-1 min-w-0"><span className="truncate">CORNERS</span><span className="shrink-0">{subs.corners ?? '—'}</span></div>
+            <div className="flex justify-between gap-1 min-w-0"><span className="truncate">EDGES</span><span className="shrink-0">{subs.edges ?? '—'}</span></div>
+            <div className="flex justify-between gap-1 min-w-0"><span className="truncate">SURFACE</span><span className="shrink-0">{subs.surface ?? '—'}</span></div>
           </div>
         </div>
 
@@ -3878,8 +4465,16 @@ function GradingDeepDiveStudio({
     );
   };
 
+  const frontCentRatio = activeSide === 'Front'
+    ? `${liveCentStats.lr} L/R | ${liveCentStats.tb} T/B`
+    : (diagnostics?.centering?.front ? `${diagnostics.centering.front.lr || '—'} L/R | ${diagnostics.centering.front.tb || '—'} T/B` : `${card?.Centering_LR || '—'} L/R | ${card?.Centering_TB || '—'} T/B`);
+  const backCentRatio = activeSide === 'Back'
+    ? `${liveCentStats.lr} L/R | ${liveCentStats.tb} T/B`
+    : (diagnostics?.centering?.back ? `${diagnostics.centering.back.lr || '—'} L/R | ${diagnostics.centering.back.tb || '—'} T/B` : '—');
+  const syncedCenteringNote = `Front ${frontCentRatio} • Back ${backCentRatio}`;
+
   const noteBoxes = [
-    { key: 'centering', title: 'Centering', icon: '📐', color: 'cyan', text: notesByCat.centering },
+    { key: 'centering', title: 'Centering', icon: '📐', color: 'cyan', text: syncedCenteringNote },
     { key: 'corners', title: 'Corners', icon: '⌜', color: 'rose', text: notesByCat.corners },
     { key: 'edges', title: 'Edges', icon: '║', color: 'amber', text: notesByCat.edges },
     { key: 'surface', title: 'Surface', icon: '✨', color: 'purple', text: notesByCat.surface },
@@ -4049,11 +4644,11 @@ function GradingDeepDiveStudio({
             </button>
           )}
           <div className="flex items-center gap-1 text-xs">
-            <button type="button" onClick={onPrev} disabled={cardIndex <= 0} className="px-2 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 disabled:opacity-35 font-bold">◀ Prev</button>
+            <button type="button" onClick={() => guardUnsavedDraft(onPrev)} disabled={cardIndex <= 0} className="px-2 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 disabled:opacity-35 font-bold">◀ Prev</button>
             {Array.isArray(cardOptions) && cardOptions.length > 1 && onSelectCardIndex ? (
               <select
                 value={cardIndex}
-                onChange={(e) => onSelectCardIndex(parseInt(e.target.value, 10) || 0)}
+                onChange={(e) => guardUnsavedDraft(() => onSelectCardIndex(parseInt(e.target.value, 10) || 0))}
                 className="bg-slate-950 border border-slate-700 rounded-lg px-2 py-1 text-[11px] font-mono max-w-[210px] text-slate-200"
               >
                 {cardOptions.map((opt) => (
@@ -4063,29 +4658,29 @@ function GradingDeepDiveStudio({
             ) : (
               <span className="font-mono text-slate-300 px-1">{cardIndex + 1} / {Math.max(1, totalCards)}</span>
             )}
-            <button type="button" onClick={onNext} disabled={cardIndex >= totalCards - 1} className={`px-2 py-1 rounded-lg disabled:opacity-35 font-bold ${skin.accentBtn}`}>Next ▶</button>
+            <button type="button" onClick={() => guardUnsavedDraft(onNext)} disabled={cardIndex >= totalCards - 1} className={`px-2 py-1 rounded-lg disabled:opacity-35 font-bold ${skin.accentBtn}`}>Next ▶</button>
           </div>
         </div>
       </div>
 
       {/* MAIN SPLIT PANE */}
       <div className="flex-1 min-h-0 overflow-hidden grid grid-cols-1 lg:grid-cols-12 gap-2.5">
-        {/* LEFT PANE: FULL-HEIGHT SINGLE-SIDE IMAGE + ZOOM/PAN + CENTERING GAUGE + EDIT CENTERING/CORNERS */}
+        {/* LEFT PANE: FULL-HEIGHT SINGLE-SIDE IMAGE + MODE A / MODE B + UNIFIED SAVE/UNDO/REVERT */}
         <div className={`lg:col-span-6 ${skin.cardBg} border ${skin.border} rounded-2xl p-2.5 flex flex-col gap-1.5 min-h-0 h-full overflow-hidden`}>
           {/* LEFT TOOLBAR */}
           <div className="flex flex-wrap items-center justify-between gap-1.5 shrink-0">
-            <div className="flex items-center gap-1.5">
+            <div className="flex flex-wrap items-center gap-1.5">
               <div className="flex items-center bg-slate-950 border border-slate-800 rounded-xl p-0.5 text-xs">
                 <button
                   type="button"
-                  onClick={() => setActiveSide('Front')}
+                  onClick={() => activeSide !== 'Front' && guardUnsavedDraft(() => setActiveSide('Front'))}
                   className={`px-2.5 py-0.5 rounded-lg font-bold transition ${activeSide === 'Front' ? skin.accentActive : 'text-slate-400 hover:text-white'}`}
                 >
                   Front
                 </button>
                 <button
                   type="button"
-                  onClick={() => setActiveSide('Back')}
+                  onClick={() => activeSide !== 'Back' && guardUnsavedDraft(() => setActiveSide('Back'))}
                   className={`px-2.5 py-0.5 rounded-lg font-bold transition ${activeSide === 'Back' ? skin.accentActive : 'text-slate-400 hover:text-white'}`}
                 >
                   Back
@@ -4095,15 +4690,33 @@ function GradingDeepDiveStudio({
                 <RotateDropdownButton
                   label="Front"
                   onRotate={(deg) => handleStudioRotate('Front', card.Front_File, deg)}
-                  title="Rotate Front scan image on disk (+90°, 180°, -90°)"
+                  title="Rotate Front scan image on disk independently (+90°, 180°, -90°)"
                 />
               )}
               {onRotateSide && card?.Back_File && (
                 <RotateDropdownButton
                   label="Back"
                   onRotate={(deg) => handleStudioRotate('Back', card.Back_File, deg)}
-                  title="Rotate Back scan image on disk (+90°, 180°, -90°)"
+                  title="Rotate Back scan image on disk independently (+90°, 180°, -90°)"
                 />
+              )}
+              {devMode && onChangeEditorMode && (
+                <div className="flex items-center bg-slate-950 border border-cyan-500/40 rounded-lg p-0.5 text-[10px]" title="Switch Deep-Dive Editor A/B Mode">
+                  <button
+                    type="button"
+                    onClick={() => onChangeEditorMode('overlay')}
+                    className={`px-1.5 py-0.5 rounded font-bold transition ${editorMode !== 'frame' ? 'bg-cyan-600 text-white' : 'text-slate-400 hover:text-white'}`}
+                  >
+                    Mode A: Drag Overlay
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onChangeEditorMode('frame')}
+                    className={`px-1.5 py-0.5 rounded font-bold transition ${editorMode === 'frame' ? 'bg-violet-600 text-white' : 'text-slate-400 hover:text-white'}`}
+                  >
+                    Mode B: Static 1:1 Frame
+                  </button>
+                </div>
               )}
               {sideCent?.sleeve_detected && (
                 <span className="px-2 py-0.5 rounded-lg bg-cyan-950/80 border border-cyan-700/70 text-cyan-200 text-[10px] font-semibold">
@@ -4131,17 +4744,151 @@ function GradingDeepDiveStudio({
             </div>
 
             <div className="flex flex-wrap items-center gap-1 text-[11px]">
-              {/* ZOOM CONTROLS */}
-              <div className="flex items-center bg-slate-950 border border-slate-800 rounded-lg px-1 py-0.5 gap-1">
-                <button type="button" onClick={() => setMainZoom((z) => { const nz = Math.max(1.0, Number((z - 0.25).toFixed(2))); if (nz <= 1.0) setMainPan({ x: 0, y: 0 }); return nz; })} className="px-1.5 font-bold text-slate-300 hover:text-white">−</button>
-                <span className="font-mono text-[10px] text-sky-300 w-10 text-center">{Math.round(mainZoom * 100)}%</span>
-                <button type="button" onClick={() => setMainZoom((z) => Math.min(4.0, Number((z + 0.25).toFixed(2))))} className="px-1.5 font-bold text-slate-300 hover:text-white">+</button>
-                {mainZoom > 1.0 && (
-                  <button type="button" onClick={() => { setMainZoom(1.0); setMainPan({ x: 0, y: 0 }); }} className="px-1.5 text-[10px] text-amber-300 hover:text-amber-200 font-bold">Reset</button>
-                )}
-              </div>
+              {/* PRIMARY UNIFIED SAVE & APPLY + UNDO / REDO */}
+              <button
+                type="button"
+                disabled={savingGeom || applyingStraighten || croppingBusy || revertingBusy || revertingSessionBusy}
+                onClick={() => saveDeepDiveUnified({ reprocess: false, closeEditMode: true })}
+                title="Atomically save & apply straighten, outer/corner geometry, inner centering, manual crop & mirroring"
+                className={`px-2.5 py-1 rounded-lg font-bold text-white transition flex items-center gap-1 ${
+                  isDraftDirty
+                    ? 'bg-emerald-600 hover:bg-emerald-500 ring-2 ring-amber-400/70 shadow'
+                    : 'bg-emerald-700 hover:bg-emerald-600'
+                } disabled:opacity-45`}
+              >
+                <span>{savingGeom ? '⏳ Saving...' : '💾 Save & Apply'}</span>
+                {isDraftDirty && !savingGeom && <span className="w-2 h-2 rounded-full bg-amber-300 inline-block" title="Unsaved draft changes" />}
+              </button>
+              <button
+                type="button"
+                disabled={undoStack.length === 0 || savingGeom}
+                onClick={handleUndo}
+                title="Undo last draft edit (Ctrl+Z)"
+                className="px-2 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 disabled:opacity-35 border border-slate-700 text-slate-200 font-bold"
+              >
+                ↩️ Undo
+              </button>
+              <button
+                type="button"
+                disabled={redoStack.length === 0 || savingGeom}
+                onClick={handleRedo}
+                title="Redo draft edit (Ctrl+Y)"
+                className="px-2 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 disabled:opacity-35 border border-slate-700 text-slate-200 font-bold"
+              >
+                ↪️ Redo
+              </button>
 
-              {/* VIRTUAL CLEAR CENTERING CARD TOGGLE BUTTON */}
+              {/* TWO-LEVEL REVERT CONTROLS */}
+              <button
+                type="button"
+                disabled={!hasSessionSnapshot || revertingSessionBusy || revertingBusy || croppingBusy || savingGeom}
+                onClick={revertToProcessedSession}
+                title={hasSessionSnapshot ? 'Restore pre-session processed images & centering (undo all saved edits in this Deep-Dive session)' : 'No saved edits in this session yet'}
+                className="px-2 py-1 rounded-lg bg-slate-800 hover:bg-sky-900/70 disabled:opacity-35 disabled:cursor-not-allowed border border-slate-700 text-sky-200 font-bold"
+              >
+                {revertingSessionBusy ? '⏳ Reverting...' : '⏪ Revert to Processed'}
+              </button>
+              <button
+                type="button"
+                disabled={!hasRawOriginal || revertingBusy || croppingBusy || applyingStraighten || savingGeom}
+                onClick={revertToRawScan}
+                title={hasRawOriginal ? 'Restore the untouched full-frame raw scan from _Raw_Originals' : 'No raw original backup stored for this card yet'}
+                className="px-2 py-1 rounded-lg bg-slate-800 hover:bg-amber-900/70 disabled:opacity-35 disabled:cursor-not-allowed border border-slate-700 text-amber-200 font-bold"
+              >
+                {revertingBusy ? '⏳ Reverting...' : '⏮️ Revert to Raw Scan'}
+              </button>
+
+              {/* QUICK ASSIST ACTIONS: SNAP EDGES, AUTO-PLACE INNER, AUTO-CROP, MANUAL CROP */}
+              <button
+                type="button"
+                disabled={snappingEdges || savingGeom}
+                onClick={() => runAssistedEdgeSnap()}
+                title="Snap rough outer card edges & 4 corners to the real card border inside a ±2.8% corridor"
+                className="px-2 py-1 rounded-lg bg-cyan-900/90 hover:bg-cyan-800 disabled:opacity-45 border border-cyan-500/60 text-cyan-100 font-bold"
+              >
+                {snappingEdges ? '⏳ Snapping...' : '🧲 Snap Edges'}
+              </button>
+              <label className="flex items-center gap-1 px-1.5 py-1 rounded-lg bg-slate-950 border border-slate-800 text-[10px] text-cyan-200 cursor-pointer select-none" title="Automatically run Assisted Edge Snap when releasing outer box or Mode B drag">
+                <input type="checkbox" checked={autoSnapOnRelease} onChange={(e) => setAutoSnapOnRelease(e.target.checked)} className="accent-cyan-400" />
+                <span>Auto-Snap</span>
+              </label>
+              <button
+                type="button"
+                disabled={autoPlacingInner || savingGeom}
+                onClick={autoPlaceInnerBox}
+                title="Auto-detect inner design border strictly inside current outer box"
+                className="px-2 py-1 rounded-lg bg-sky-700 hover:bg-sky-600 disabled:opacity-45 text-white font-bold"
+              >
+                {autoPlacingInner ? '⏳ Detecting...' : '🎯 Auto-Place Inner'}
+              </button>
+              <button
+                type="button"
+                disabled={croppingBusy || revertingBusy || savingGeom}
+                onClick={applyUniformCrop}
+                title="Crop uniformly to physical card box + 5.5% breathable margin while preserving straighten & coarse rotation"
+                className="px-2 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 disabled:opacity-40 border border-slate-700 text-emerald-200 font-bold"
+              >
+                {croppingBusy ? '⏳ Cropping...' : '✂️ Auto-Crop'}
+              </button>
+              <button
+                type="button"
+                disabled={croppingBusy || revertingBusy || savingGeom}
+                onClick={startManualCropMode}
+                title="Interactive manual crop box with aspect-ratio lock and edge-expansion support"
+                className={`px-2 py-1 rounded-lg border font-bold transition ${
+                  editMode === 'manual_crop'
+                    ? 'bg-emerald-600/35 border-emerald-400 text-emerald-100 ring-1 ring-emerald-400/40'
+                    : 'bg-slate-800 hover:bg-slate-700 border-slate-700 text-emerald-200'
+                }`}
+              >
+                ✂️ Manual Crop
+              </button>
+
+              {/* MODE A EDIT MODES & STRAIGHTEN BAR */}
+              {editorMode !== 'frame' && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => (editMode === 'centering' ? setEditMode('none') : startEditCentering())}
+                    className={`px-2 py-1 rounded-lg border font-bold ${editMode === 'centering' ? 'bg-emerald-600/30 border-emerald-400 text-emerald-100' : 'bg-slate-800 hover:bg-slate-700 border-slate-700 text-emerald-300'}`}
+                  >
+                    📐 Edit Centering
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => (editMode === 'corners' ? setEditMode('none') : startEditCorners())}
+                    className={`px-2 py-1 rounded-lg border font-bold ${editMode === 'corners' ? 'bg-amber-600/30 border-amber-400 text-amber-100' : 'bg-slate-800 hover:bg-slate-700 border-slate-700 text-amber-200'}`}
+                  >
+                    📐 Edit Corners
+                  </button>
+                </>
+              )}
+              <button
+                type="button"
+                onClick={() => setShowStraightenBar((v) => !v)}
+                title="Open Straighten & Front↔Back Mirror controls (-10° to +10°)"
+                className={`px-2 py-1 rounded-lg border font-bold transition ${
+                  showStraightenBar || Math.abs(microRotateDeg - savedStraightenDeg) >= 0.05
+                    ? 'bg-amber-500/25 border-amber-400 text-amber-100 ring-1 ring-amber-400/40'
+                    : 'bg-slate-800 hover:bg-slate-700 border-slate-700 text-amber-200'
+                }`}
+              >
+                ↻ Straighten
+              </button>
+
+              {/* ZOOM CONTROLS (MODE A) */}
+              {editorMode !== 'frame' && (
+                <div className="flex items-center bg-slate-950 border border-slate-800 rounded-lg px-1 py-0.5 gap-1">
+                  <button type="button" onClick={() => setMainZoom((z) => { const nz = Math.max(1.0, Number((z - 0.25).toFixed(2))); if (nz <= 1.0) setMainPan({ x: 0, y: 0 }); return nz; })} className="px-1.5 font-bold text-slate-300 hover:text-white">−</button>
+                  <span className="font-mono text-[10px] text-sky-300 w-10 text-center">{Math.round(mainZoom * 100)}%</span>
+                  <button type="button" onClick={() => setMainZoom((z) => Math.min(4.0, Number((z + 0.25).toFixed(2))))} className="px-1.5 font-bold text-slate-300 hover:text-white">+</button>
+                  {mainZoom > 1.0 && (
+                    <button type="button" onClick={() => { setMainZoom(1.0); setMainPan({ x: 0, y: 0 }); }} className="px-1.5 text-[10px] text-amber-300 hover:text-amber-200 font-bold">Reset</button>
+                  )}
+                </div>
+              )}
+
+              {/* GAUGE, GUIDES, ISSUES, COLOR PICKER & ARTIFACTS */}
               <button
                 type="button"
                 onClick={() => setShowCenteringGauge((v) => !v)}
@@ -4154,8 +4901,6 @@ function GradingDeepDiveStudio({
               >
                 📏 Centering Gauge
               </button>
-
-              {/* DRAGGABLE VERTICAL & HORIZONTAL ALIGNMENT GUIDES TOGGLE + CONTROLS */}
               <button
                 type="button"
                 onClick={() => {
@@ -4178,116 +4923,11 @@ function GradingDeepDiveStudio({
               </button>
               {showAlignGuides && (
                 <div className="flex items-center bg-slate-950 border border-fuchsia-500/45 rounded-lg px-1 py-0.5 gap-0.5 text-[10px]">
-                  <button
-                    type="button"
-                    onClick={() => addAlignGuide('v')}
-                    title="Add vertical alignment guide"
-                    className="px-1.5 py-0.5 rounded bg-slate-800 hover:bg-cyan-900/70 text-cyan-200 font-bold"
-                  >
-                    +V
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => addAlignGuide('h')}
-                    title="Add horizontal alignment guide"
-                    className="px-1.5 py-0.5 rounded bg-slate-800 hover:bg-fuchsia-900/70 text-fuchsia-200 font-bold"
-                  >
-                    +H
-                  </button>
-                  <button
-                    type="button"
-                    onClick={resetAlignGuides}
-                    title="Reset alignment guides to default 15% / 85% V & H lines"
-                    className="px-1.5 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-300 font-semibold"
-                  >
-                    Reset Guides
-                  </button>
+                  <button type="button" onClick={() => addAlignGuide('v')} className="px-1.5 py-0.5 rounded bg-slate-800 hover:bg-cyan-900/70 text-cyan-200 font-bold">+V</button>
+                  <button type="button" onClick={() => addAlignGuide('h')} className="px-1.5 py-0.5 rounded bg-slate-800 hover:bg-fuchsia-900/70 text-fuchsia-200 font-bold">+H</button>
+                  <button type="button" onClick={resetAlignGuides} className="px-1.5 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-300 font-semibold">Reset Guides</button>
                 </div>
               )}
-
-              {/* STRAIGHTEN IMAGE MICRO-ROTATE BAR TOGGLE (ALWAYS SHOWN IN EDIT CENTERING) */}
-              {editMode !== 'centering' && (
-                <button
-                  type="button"
-                  onClick={() => setShowStraightenBar((v) => !v)}
-                  title="Open Straighten Image micro-rotation controls (-10° to +10° lossless disk deskew)"
-                  className={`px-2 py-1 rounded-lg border font-bold transition ${
-                    showStraightenBar || Math.abs(microRotateDeg) >= 0.05
-                      ? 'bg-amber-500/25 border-amber-400 text-amber-100 ring-1 ring-amber-400/40'
-                      : 'bg-slate-800 hover:bg-slate-700 border-slate-700 text-amber-200'
-                  }`}
-                >
-                  ↻ Straighten
-                </button>
-              )}
-
-              {editMode === 'none' ? (
-                <>
-                  <button type="button" onClick={startEditCentering} className="px-2 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-emerald-300 font-bold">
-                    📐 Edit Centering
-                  </button>
-                  <button type="button" onClick={startEditCorners} className="px-2 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-amber-200 font-bold">
-                    📐 Edit Corners
-                  </button>
-                </>
-              ) : (
-                <>
-                  {editMode === 'centering' && (
-                    <button
-                      type="button"
-                      disabled={autoPlacingInner || savingGeom || applyingStraighten}
-                      onClick={autoPlaceInnerBox}
-                      title="Save current Outer Box and auto-detect Inner Design Border strictly inside it"
-                      className="px-2.5 py-1 rounded-lg bg-sky-600 hover:bg-sky-500 disabled:opacity-45 text-white font-bold"
-                    >
-                      {autoPlacingInner ? '⏳ Detecting...' : '🎯 Save Outer & Auto-Place Inner Box'}
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    disabled={savingGeom || applyingStraighten}
-                    onClick={() => saveGeometryEdit({ reprocess: false })}
-                    title="Save centering / geometry edits immediately without running a full card reprocess"
-                    className="px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-45 text-white font-bold"
-                  >
-                    {(savingGeom || applyingStraighten) ? '⏳ Saving...' : '💾 Save Centering'}
-                  </button>
-                  <button
-                    type="button"
-                    disabled={savingGeom || applyingStraighten}
-                    onClick={() => saveGeometryEdit({ reprocess: true })}
-                    title="Save centering edits and run full card grading re-evaluation"
-                    className="px-2 py-1 rounded-lg bg-cyan-900 hover:bg-cyan-800 border border-cyan-500/60 disabled:opacity-45 text-cyan-100 font-bold"
-                  >
-                    🔄 Reprocess / Re-Evaluate
-                  </button>
-                  <button type="button" disabled={savingGeom || applyingStraighten} onClick={() => { setEditMode('none'); setMicroRotateDeg(0.0); }} className="px-2 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 font-semibold">
-                    Cancel
-                  </button>
-                </>
-              )}
-
-              {/* REVERTIBLE UNIFORM CROP & RAW RESTORE CONTROLS */}
-              <button
-                type="button"
-                disabled={croppingBusy || revertingBusy || applyingStraighten}
-                onClick={applyUniformCrop}
-                title="Crop uniformly to physical card box + 5.5% breathable margin (always preserves untouched raw scan for revert)"
-                className="px-2 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 disabled:opacity-40 border border-slate-700 text-emerald-200 font-bold"
-              >
-                {croppingBusy ? '⏳ Cropping...' : '✂️ Auto-Crop Card'}
-              </button>
-              <button
-                type="button"
-                disabled={!hasRawOriginal || revertingBusy || croppingBusy || applyingStraighten}
-                onClick={revertToRawScan}
-                title={hasRawOriginal ? 'Restore the untouched full-frame raw scan from _Raw_Originals' : 'No raw original backup stored for this card yet'}
-                className="px-2 py-1 rounded-lg bg-slate-800 hover:bg-amber-900/70 disabled:opacity-35 disabled:cursor-not-allowed border border-slate-700 text-amber-200 font-bold"
-              >
-                {revertingBusy ? '⏳ Reverting...' : '↩️ Revert to Raw Scan'}
-              </button>
-
-              {/* DEFECT / ISSUES OVERLAY TOGGLE */}
               <button
                 type="button"
                 onClick={() => setShowIssuesOverlay((v) => !v)}
@@ -4300,8 +4940,6 @@ function GradingDeepDiveStudio({
               >
                 ⚠️ Issues ({activeSideDefectsAll.length})
               </button>
-
-              {/* CENTERING BOX HIGH-CONTRAST LINE COLOR PICKER */}
               <div className="flex items-center bg-slate-950 border border-slate-800 rounded-lg px-1.5 py-0.5 gap-1" title="Centering Box Line Color">
                 {CENTERING_COLOR_PRESETS.map((cp) => (
                   <button
@@ -4314,7 +4952,6 @@ function GradingDeepDiveStudio({
                   />
                 ))}
               </div>
-
               {anyFilteredOrIsolated && (
                 <button type="button" onClick={showAllMarkers} className="px-2 py-1 rounded-lg bg-sky-600 hover:bg-sky-500 text-white font-bold shadow">
                   👁️ Show All
@@ -4332,94 +4969,126 @@ function GradingDeepDiveStudio({
             </div>
           </div>
 
-          {/* COMPACT STRAIGHTEN IMAGE MICRO-ROTATE BAR (ALWAYS AVAILABLE IN EDIT CENTERING OR WHEN TOGGLED, INDEPENDENT OF CENTERING GAUGE) */}
-          {(editMode === 'centering' || showStraightenBar) && (
+          {/* ASSISTED SNAP CONFIDENCE PILL & MANUAL CROP OPTIONS BAR */}
+          {(snapEdgeConfidence || editMode === 'manual_crop') && (
+            <div className="px-2.5 py-1 rounded-xl bg-slate-950/95 border border-cyan-500/45 flex flex-wrap items-center justify-between gap-2 text-[10.5px] shrink-0">
+              {snapEdgeConfidence ? (
+                <div className="flex items-center gap-2 font-mono text-cyan-200">
+                  <span className="font-bold text-cyan-300">🧲 Edge Snap Confidence:</span>
+                  <span>
+                    L {Math.round((snapEdgeConfidence.left || 0) * 100)}% • R {Math.round((snapEdgeConfidence.right || 0) * 100)}% • T {Math.round((snapEdgeConfidence.top || 0) * 100)}% • B {Math.round((snapEdgeConfidence.bottom || 0) * 100)}%
+                  </span>
+                </div>
+              ) : <div />}
+              {editMode === 'manual_crop' && (
+                <div className="flex flex-wrap items-center gap-2.5 text-emerald-200">
+                  <span className="font-bold">✂️ Manual Crop Box</span>
+                  <label className="flex items-center gap-1 cursor-pointer select-none">
+                    <input type="checkbox" checked={manualCropLockAspect} onChange={(e) => setManualCropLockAspect(e.target.checked)} className="accent-emerald-400" />
+                    <span>🔒 Lock Aspect</span>
+                  </label>
+                  <label className="flex items-center gap-1 cursor-pointer select-none">
+                    <input type="checkbox" checked={expandManualBorder} onChange={(e) => setExpandManualBorder(e.target.checked)} className="accent-emerald-400" />
+                    <span>🖼️ Expand border if near edge</span>
+                  </label>
+                  <button type="button" onClick={() => setEditMode('none')} className="px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-300 font-semibold">Done Box</button>
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* MODE B (STATIC 1:1 PHYSICAL FRAME) CONTROLS BAR */}
+          {editorMode === 'frame' && (
+            <div className="px-2.5 py-1.5 rounded-xl bg-slate-950/95 border border-violet-500/50 flex flex-wrap items-center justify-between gap-2 text-[10.5px] shrink-0">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="font-bold text-violet-300">🖼️ Mode B: Static 1:1 Frame</span>
+                <select
+                  value={framePreset}
+                  onChange={(e) => {
+                    const nextKey = e.target.value;
+                    const pDef = FRAME_PRESETS[nextKey];
+                    setFramePreset(nextKey);
+                    if (pDef) setGaugeFormatOverride(pDef.format);
+                  }}
+                  className="bg-slate-900 border border-slate-700 rounded px-1.5 py-0.5 text-[10px] text-slate-200 font-semibold"
+                >
+                  {Object.entries(FRAME_PRESETS).map(([k, v]) => (
+                    <option key={k} value={k}>{v.label}</option>
+                  ))}
+                </select>
+                <label className="flex items-center gap-1 text-slate-300">
+                  <span>Zoom</span>
+                  <input
+                    type="range"
+                    min={0.5}
+                    max={2.5}
+                    step={0.01}
+                    value={frameZoom}
+                    onChange={(e) => {
+                      const nz = Number(e.target.value);
+                      setFrameZoom(nz);
+                      const { rect, corners } = computeOuterFromModeB(framePan, nz, modeBLayout);
+                      setDraftOuter(rect);
+                      setDraftCorners(corners);
+                    }}
+                    className="w-24 accent-violet-400 cursor-pointer"
+                  />
+                  <span className="font-mono text-violet-300 w-10 text-right">{Math.round(frameZoom * 100)}%</span>
+                </label>
+                <button
+                  type="button"
+                  onClick={() => syncModeBFromOuter(draftOuter || [0.05, 0.04, 0.90, 0.92], modeBLayout)}
+                  className="px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 font-semibold"
+                >
+                  Reset Fit
+                </button>
+              </div>
+              <div className="text-[10px] text-slate-400">
+                Drag image or Arrow keys to pan • <span className="font-mono text-amber-300">Q/E</span> to straighten • Wheel to zoom
+              </div>
+            </div>
+          )}
+
+          {/* COMPACT STRAIGHTEN & FRONT↔BACK MIRROR BAR (SHOWN IN MODE A EDIT, MODE B, OR WHEN TOGGLED) */}
+          {(editMode === 'centering' || editorMode === 'frame' || showStraightenBar) && (
             <div className="px-2.5 py-1.5 rounded-xl bg-slate-950/95 border border-amber-500/50 flex flex-wrap items-center justify-between gap-2 text-[10.5px] shrink-0">
               <div className="flex flex-wrap items-center gap-1.5">
-                <span className="font-bold text-amber-300">↻ Straighten Image</span>
-                <button
-                  type="button"
-                  disabled={applyingStraighten || savingGeom}
-                  onClick={() => nudgeMicroRotate(-0.5)}
-                  title="Rotate image counter-clockwise by -0.5°"
-                  className="px-1.5 py-0.5 rounded bg-slate-800 hover:bg-slate-700 disabled:opacity-40 text-slate-200 font-mono font-bold"
-                >
-                  −0.5°
-                </button>
-                <button
-                  type="button"
-                  disabled={applyingStraighten || savingGeom}
-                  onClick={() => nudgeMicroRotate(-0.1)}
-                  title="Rotate image counter-clockwise by -0.1°"
-                  className="px-1.5 py-0.5 rounded bg-slate-800 hover:bg-slate-700 disabled:opacity-40 text-slate-200 font-mono font-bold"
-                >
-                  −0.1°
-                </button>
+                <span className="font-bold text-amber-300">↻ Straighten</span>
+                <button type="button" disabled={savingGeom} onClick={() => nudgeMicroRotate(-0.5)} className="px-1.5 py-0.5 rounded bg-slate-800 hover:bg-slate-700 disabled:opacity-40 text-slate-200 font-mono font-bold">−0.5°</button>
+                <button type="button" disabled={savingGeom} onClick={() => nudgeMicroRotate(-0.1)} className="px-1.5 py-0.5 rounded bg-slate-800 hover:bg-slate-700 disabled:opacity-40 text-slate-200 font-mono font-bold">−0.1°</button>
                 <input
                   type="range"
                   min={-10}
                   max={10}
                   step={0.1}
-                  disabled={applyingStraighten || savingGeom}
+                  disabled={savingGeom}
                   value={microRotateDeg}
                   onChange={(e) => setMicroRotateDeg(clampMicroDeg(e.target.value))}
                   title="Micro-rotate card image (-10.0° to +10.0°; positive = clockwise)"
                   className="w-28 sm:w-36 accent-amber-400 cursor-pointer"
                 />
-                <button
-                  type="button"
-                  disabled={applyingStraighten || savingGeom}
-                  onClick={() => nudgeMicroRotate(0.1)}
-                  title="Rotate image clockwise by +0.1°"
-                  className="px-1.5 py-0.5 rounded bg-slate-800 hover:bg-slate-700 disabled:opacity-40 text-slate-200 font-mono font-bold"
-                >
-                  +0.1°
-                </button>
-                <button
-                  type="button"
-                  disabled={applyingStraighten || savingGeom}
-                  onClick={() => nudgeMicroRotate(0.5)}
-                  title="Rotate image clockwise by +0.5°"
-                  className="px-1.5 py-0.5 rounded bg-slate-800 hover:bg-slate-700 disabled:opacity-40 text-slate-200 font-mono font-bold"
-                >
-                  +0.5°
-                </button>
+                <button type="button" disabled={savingGeom} onClick={() => nudgeMicroRotate(0.1)} className="px-1.5 py-0.5 rounded bg-slate-800 hover:bg-slate-700 disabled:opacity-40 text-slate-200 font-mono font-bold">+0.1°</button>
+                <button type="button" disabled={savingGeom} onClick={() => nudgeMicroRotate(0.5)} className="px-1.5 py-0.5 rounded bg-slate-800 hover:bg-slate-700 disabled:opacity-40 text-slate-200 font-mono font-bold">+0.5°</button>
                 <span className={`font-mono font-bold w-12 text-right ${Math.abs(microRotateDeg) >= 0.05 ? 'text-amber-300' : 'text-slate-400'}`}>
                   {microRotateDeg >= 0 ? `+${microRotateDeg.toFixed(1)}°` : `${microRotateDeg.toFixed(1)}°`}
                 </span>
-                <label className="flex items-center gap-1 ml-1 px-2 py-0.5 rounded-lg bg-slate-900 border border-slate-700 text-[10px] text-cyan-200 font-semibold cursor-pointer select-none" title="When checked, rotating one side automatically rotates the opposite side by the inverse angle (-deg)">
-                  <input
-                    type="checkbox"
-                    checked={mirrorOppositeSide}
-                    onChange={(e) => setMirrorOppositeSide(e.target.checked)}
-                    className="accent-cyan-400"
-                  />
-                  <span>🔗 Mirror {activeSide === 'Front' ? 'Back' : 'Front'} (-deg)</span>
+                <label className="flex items-center gap-1 ml-1 px-2 py-0.5 rounded-lg bg-slate-900 border border-slate-700 text-[10px] text-cyan-200 font-semibold cursor-pointer select-none" title="Mirror straighten (-deg) onto opposite side on Save & Apply">
+                  <input type="checkbox" checked={mirrorOppositeSide} onChange={(e) => setMirrorOppositeSide(e.target.checked)} className="accent-cyan-400" />
+                  <span>🪞 Mirror Straighten (-deg)</span>
                 </label>
-                {mirrorOppositeSide && Math.abs(microRotateDeg) >= 0.05 && (
-                  <span className="text-[10px] font-mono text-cyan-300">
-                    {activeSide === 'Front' ? 'Back' : 'Front'} will auto-rotate {(-microRotateDeg) >= 0 ? `+${(-microRotateDeg).toFixed(1)}°` : `${(-microRotateDeg).toFixed(1)}°`}
-                  </span>
-                )}
+                <label className="flex items-center gap-1 px-2 py-0.5 rounded-lg bg-slate-900 border border-slate-700 text-[10px] text-emerald-200 font-semibold cursor-pointer select-none" title="Mirror outer border & 4 corners horizontally onto opposite side (keeps opposite side inner artwork independent)">
+                  <input type="checkbox" checked={mirrorOuterCorners} onChange={(e) => setMirrorOuterCorners(e.target.checked)} className="accent-emerald-400" />
+                  <span>🪞 Mirror Outer &amp; Corners</span>
+                </label>
               </div>
-
               <div className="flex items-center gap-1.5">
                 <button
                   type="button"
-                  disabled={Math.abs(microRotateDeg) < 0.05 || applyingStraighten || savingGeom}
-                  onClick={() => setMicroRotateDeg(0.0)}
+                  disabled={Math.abs(microRotateDeg) < 0.05 || savingGeom}
+                  onClick={() => { pushUndoSnapshot(); setMicroRotateDeg(0.0); }}
                   className="px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 disabled:opacity-40 text-slate-200 font-semibold"
                 >
                   Reset (0°)
-                </button>
-                <button
-                  type="button"
-                  disabled={Math.abs(microRotateDeg) < 0.05 || applyingStraighten || savingGeom}
-                  onClick={() => applyMicroRotateImage({ includeRects: false, closeEditMode: false })}
-                  title="Losslessly rotate the card image file on disk with background-matched corners"
-                  className="px-2.5 py-0.5 rounded bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 disabled:cursor-not-allowed text-white font-bold"
-                >
-                  {applyingStraighten ? '⏳ Straightening...' : '💾 Apply Straighten'}
                 </button>
               </div>
             </div>
@@ -4527,6 +5196,79 @@ function GradingDeepDiveStudio({
           >
             {!activeImgUrl ? (
               <div className="text-xs text-slate-500">No {activeSide} scan image available.</div>
+            ) : (editorMode === 'frame' && editMode !== 'manual_crop') ? (
+              /* MODE B: STATIC 1:1 PHYSICAL FRAME (CARD PANS / ZOOMS / STRAIGHTENS UNDERNEATH STATIC FRAME) */
+              <div className="relative flex items-center justify-center w-full h-full select-none cursor-grab active:cursor-grabbing">
+                <div
+                  className="relative shrink-0 flex items-center justify-center"
+                  style={{
+                    width: `${modeBLayout.baseImgW}px`,
+                    height: `${modeBLayout.baseImgH}px`,
+                    transform: `translate(${framePan.x}px, ${framePan.y}px) scale(${frameZoom}) rotate(${Number((microRotateDeg - savedStraightenDeg).toFixed(2))}deg)`,
+                    transformOrigin: 'center center',
+                  }}
+                >
+                  <img
+                    src={activeImgUrl}
+                    alt={`${activeSide} card`}
+                    draggable={false}
+                    style={{
+                      width: `${modeBLayout.baseImgW}px`,
+                      height: `${modeBLayout.baseImgH}px`,
+                      aspectRatio: `${naturalSize.w} / ${naturalSize.h}`,
+                    }}
+                    onLoad={(e) => {
+                      const nw = e.currentTarget.naturalWidth;
+                      const nh = e.currentTarget.naturalHeight;
+                      if (nw > 0 && nh > 0) setNaturalSize({ w: nw, h: nh });
+                    }}
+                    className="block select-none rounded-lg"
+                  />
+                </div>
+                {/* Static Centered 1:1 Physical Card Frame + Draggable Inner Centering Box */}
+                <div
+                  className="absolute pointer-events-none rounded-md shadow-[0_0_0_9999px_rgba(2,6,23,0.45)]"
+                  style={{
+                    width: `${modeBLayout.frameW}px`,
+                    height: `${modeBLayout.frameH}px`,
+                    border: `2.5px dashed ${centeringBoxColor || '#00FF41'}`,
+                  }}
+                >
+                  <div className="absolute -top-5 left-1/2 -translate-x-1/2 px-2 py-0.5 rounded bg-slate-950/90 border border-violet-500/60 text-violet-200 font-mono text-[9.5px] font-bold whitespace-nowrap">
+                    {modeBLayout.preset.label}
+                  </div>
+                  {Array.isArray(activeOuterRect) && Array.isArray(activeInnerRect) && (() => {
+                    const [ox, oy, ow, oh] = activeOuterRect;
+                    const [ix, iy, iw, ih] = activeInnerRect;
+                    const relX = Math.max(0.01, Math.min(0.95, (ix - ox) / Math.max(0.05, ow))) * 1000;
+                    const relY = Math.max(0.01, Math.min(0.95, (iy - oy) / Math.max(0.05, oh))) * 1000;
+                    const relW = Math.max(40, Math.min(980, (iw / Math.max(0.05, ow)) * 1000));
+                    const relH = Math.max(40, Math.min(980, (ih / Math.max(0.05, oh)) * 1000));
+                    const boxCol = centeringBoxColor || '#00FF41';
+                    return (
+                      <svg ref={modeBSvgRef} viewBox="0 0 1000 1000" preserveAspectRatio="none" className="absolute inset-0 w-full h-full" style={{ pointerEvents: 'none' }}>
+                        <rect x={relX} y={relY} width={relW} height={relH} fill="none" stroke={boxCol} strokeWidth="2" vectorEffect="non-scaling-stroke" />
+                        <line x1={0} y1={500} x2={relX} y2={500} stroke={boxCol} strokeWidth="1.5" vectorEffect="non-scaling-stroke" />
+                        <line x1={relX + relW} y1={500} x2={1000} y2={500} stroke={boxCol} strokeWidth="1.5" vectorEffect="non-scaling-stroke" />
+                        <line x1={500} y1={0} x2={500} y2={relY} stroke={boxCol} strokeWidth="1.5" vectorEffect="non-scaling-stroke" />
+                        <line x1={500} y1={relY + relH} x2={500} y2={1000} stroke={boxCol} strokeWidth="1.5" vectorEffect="non-scaling-stroke" />
+                        <line x1={relX} y1={relY} x2={relX} y2={relY + relH} stroke="transparent" strokeWidth="24" style={{ pointerEvents: 'stroke', cursor: 'ew-resize' }} onPointerDown={(e) => { e.stopPropagation(); dragStartSnapRef.current = captureDraftSnapshot(); geomDragRef.current = { kind: 'frame_inner', edge: 'left' }; }} />
+                        <line x1={relX + relW} y1={relY} x2={relX + relW} y2={relY + relH} stroke="transparent" strokeWidth="24" style={{ pointerEvents: 'stroke', cursor: 'ew-resize' }} onPointerDown={(e) => { e.stopPropagation(); dragStartSnapRef.current = captureDraftSnapshot(); geomDragRef.current = { kind: 'frame_inner', edge: 'right' }; }} />
+                        <line x1={relX} y1={relY} x2={relX + relW} y2={relY} stroke="transparent" strokeWidth="24" style={{ pointerEvents: 'stroke', cursor: 'ns-resize' }} onPointerDown={(e) => { e.stopPropagation(); dragStartSnapRef.current = captureDraftSnapshot(); geomDragRef.current = { kind: 'frame_inner', edge: 'top' }; }} />
+                        <line x1={relX} y1={relY + relH} x2={relX + relW} y2={relY + relH} stroke="transparent" strokeWidth="24" style={{ pointerEvents: 'stroke', cursor: 'ns-resize' }} onPointerDown={(e) => { e.stopPropagation(); dragStartSnapRef.current = captureDraftSnapshot(); geomDragRef.current = { kind: 'frame_inner', edge: 'bottom' }; }} />
+                        {[
+                          { cx: relX, cy: relY + relH * 0.5 },
+                          { cx: relX + relW, cy: relY + relH * 0.5 },
+                          { cx: relX + relW * 0.5, cy: relY },
+                          { cx: relX + relW * 0.5, cy: relY + relH },
+                        ].map((h, hi) => (
+                          <circle key={hi} cx={h.cx} cy={h.cy} r="10" fill="#facc15" stroke="#020617" strokeWidth="2.5" style={{ pointerEvents: 'none' }} />
+                        ))}
+                      </svg>
+                    );
+                  })()}
+                </div>
+              </div>
             ) : (
               <div
                 className="relative shrink-0"
@@ -4542,7 +5284,8 @@ function GradingDeepDiveStudio({
                   alt={`${activeSide} card`}
                   draggable={false}
                   style={{
-                    transform: Math.abs(microRotateDeg) >= 0.01 ? `rotate(${microRotateDeg}deg)` : undefined,
+                    aspectRatio: `${naturalSize.w} / ${naturalSize.h}`,
+                    transform: Math.abs(microRotateDeg - savedStraightenDeg) >= 0.01 ? `rotate(${Number((microRotateDeg - savedStraightenDeg).toFixed(2))}deg)` : undefined,
                     transformOrigin: 'center center',
                   }}
                   onLoad={(e) => {
@@ -4572,15 +5315,15 @@ function GradingDeepDiveStudio({
                         {isEditC && (
                           <g>
                             {/* 4 Draggable Outer Edges */}
-                            <line x1={ox} y1={oy} x2={ox} y2={oy + oh} stroke="transparent" strokeWidth="22" style={{ cursor: 'ew-resize' }} onPointerDown={(e) => { e.stopPropagation(); geomDragRef.current = { kind: 'outer', edge: 'left' }; }} />
-                            <line x1={ox + ow} y1={oy} x2={ox + ow} y2={oy + oh} stroke="transparent" strokeWidth="22" style={{ cursor: 'ew-resize' }} onPointerDown={(e) => { e.stopPropagation(); geomDragRef.current = { kind: 'outer', edge: 'right' }; }} />
-                            <line x1={ox} y1={oy} x2={ox + ow} y2={oy} stroke="transparent" strokeWidth="22" style={{ cursor: 'ns-resize' }} onPointerDown={(e) => { e.stopPropagation(); geomDragRef.current = { kind: 'outer', edge: 'top' }; }} />
-                            <line x1={ox} y1={oy + oh} x2={ox + ow} y2={oy + oh} stroke="transparent" strokeWidth="22" style={{ cursor: 'ns-resize' }} onPointerDown={(e) => { e.stopPropagation(); geomDragRef.current = { kind: 'outer', edge: 'bottom' }; }} />
+                            <line x1={ox} y1={oy} x2={ox} y2={oy + oh} stroke="transparent" strokeWidth="22" style={{ cursor: 'ew-resize' }} onPointerDown={(e) => { e.stopPropagation(); dragStartSnapRef.current = captureDraftSnapshot(); geomDragRef.current = { kind: 'outer', edge: 'left' }; }} />
+                            <line x1={ox + ow} y1={oy} x2={ox + ow} y2={oy + oh} stroke="transparent" strokeWidth="22" style={{ cursor: 'ew-resize' }} onPointerDown={(e) => { e.stopPropagation(); dragStartSnapRef.current = captureDraftSnapshot(); geomDragRef.current = { kind: 'outer', edge: 'right' }; }} />
+                            <line x1={ox} y1={oy} x2={ox + ow} y2={oy} stroke="transparent" strokeWidth="22" style={{ cursor: 'ns-resize' }} onPointerDown={(e) => { e.stopPropagation(); dragStartSnapRef.current = captureDraftSnapshot(); geomDragRef.current = { kind: 'outer', edge: 'top' }; }} />
+                            <line x1={ox} y1={oy + oh} x2={ox + ow} y2={oy + oh} stroke="transparent" strokeWidth="22" style={{ cursor: 'ns-resize' }} onPointerDown={(e) => { e.stopPropagation(); dragStartSnapRef.current = captureDraftSnapshot(); geomDragRef.current = { kind: 'outer', edge: 'bottom' }; }} />
                             {/* 4 Draggable Inner Frame Edges */}
-                            <line x1={ix} y1={iy} x2={ix} y2={iy + ih} stroke="transparent" strokeWidth="22" style={{ cursor: 'ew-resize' }} onPointerDown={(e) => { e.stopPropagation(); geomDragRef.current = { kind: 'inner', edge: 'left' }; }} />
-                            <line x1={ix + iw} y1={iy} x2={ix + iw} y2={iy + ih} stroke="transparent" strokeWidth="22" style={{ cursor: 'ew-resize' }} onPointerDown={(e) => { e.stopPropagation(); geomDragRef.current = { kind: 'inner', edge: 'right' }; }} />
-                            <line x1={ix} y1={iy} x2={ix + iw} y2={iy} stroke="transparent" strokeWidth="22" style={{ cursor: 'ns-resize' }} onPointerDown={(e) => { e.stopPropagation(); geomDragRef.current = { kind: 'inner', edge: 'top' }; }} />
-                            <line x1={ix} y1={iy + ih} x2={ix + iw} y2={iy + ih} stroke="transparent" strokeWidth="22" style={{ cursor: 'ns-resize' }} onPointerDown={(e) => { e.stopPropagation(); geomDragRef.current = { kind: 'inner', edge: 'bottom' }; }} />
+                            <line x1={ix} y1={iy} x2={ix} y2={iy + ih} stroke="transparent" strokeWidth="22" style={{ cursor: 'ew-resize' }} onPointerDown={(e) => { e.stopPropagation(); dragStartSnapRef.current = captureDraftSnapshot(); geomDragRef.current = { kind: 'inner', edge: 'left' }; }} />
+                            <line x1={ix + iw} y1={iy} x2={ix + iw} y2={iy + ih} stroke="transparent" strokeWidth="22" style={{ cursor: 'ew-resize' }} onPointerDown={(e) => { e.stopPropagation(); dragStartSnapRef.current = captureDraftSnapshot(); geomDragRef.current = { kind: 'inner', edge: 'right' }; }} />
+                            <line x1={ix} y1={iy} x2={ix + iw} y2={iy} stroke="transparent" strokeWidth="22" style={{ cursor: 'ns-resize' }} onPointerDown={(e) => { e.stopPropagation(); dragStartSnapRef.current = captureDraftSnapshot(); geomDragRef.current = { kind: 'inner', edge: 'top' }; }} />
+                            <line x1={ix} y1={iy + ih} x2={ix + iw} y2={iy + ih} stroke="transparent" strokeWidth="22" style={{ cursor: 'ns-resize' }} onPointerDown={(e) => { e.stopPropagation(); dragStartSnapRef.current = captureDraftSnapshot(); geomDragRef.current = { kind: 'inner', edge: 'bottom' }; }} />
                             {/* Visual Drag Handles */}
                             {[
                               { cx: ox, cy: oy + oh * 0.5, c: boxCol },
@@ -4600,6 +5343,35 @@ function GradingDeepDiveStudio({
                     );
                   })()}
 
+                  {/* MANUAL CROP INTERACTIVE OVERLAY */}
+                  {editMode === 'manual_crop' && Array.isArray(draftManualCropBox) && (() => {
+                    const [cx1, cy1, cx2, cy2] = draftManualCropBox.map((v) => v * 1000);
+                    const cw = Math.max(20, cx2 - cx1);
+                    const ch = Math.max(20, cy2 - cy1);
+                    const startDrag = (edge, e) => {
+                      e.stopPropagation();
+                      dragStartSnapRef.current = captureDraftSnapshot();
+                      geomDragRef.current = { kind: 'manual_crop', edge, startBox: [...draftManualCropBox], startNorm: clientToNorm(e.clientX, e.clientY) };
+                    };
+                    return (
+                      <g>
+                        <rect x={cx1} y={cy1} width={cw} height={ch} fill="rgba(16,185,129,0.08)" stroke="#10b981" strokeWidth="3" strokeDasharray="10 5" style={{ cursor: 'move' }} onPointerDown={(e) => startDrag('move', e)} />
+                        {[
+                          { x: cx1, y: cy1, edge: 'tl', cur: 'nwse-resize' },
+                          { x: cx2, y: cy1, edge: 'tr', cur: 'nesw-resize' },
+                          { x: cx1, y: cy2, edge: 'bl', cur: 'nesw-resize' },
+                          { x: cx2, y: cy2, edge: 'br', cur: 'nwse-resize' },
+                          { x: cx1, y: cy1 + ch * 0.5, edge: 'l', cur: 'ew-resize' },
+                          { x: cx2, y: cy1 + ch * 0.5, edge: 'r', cur: 'ew-resize' },
+                          { x: cx1 + cw * 0.5, y: cy1, edge: 't', cur: 'ns-resize' },
+                          { x: cx1 + cw * 0.5, y: cy2, edge: 'b', cur: 'ns-resize' },
+                        ].map((h) => (
+                          <circle key={h.edge} cx={h.x} cy={h.y} r="11" fill="#10b981" stroke="#020617" strokeWidth="2.5" style={{ cursor: h.cur }} onPointerDown={(e) => startDrag(h.edge, e)} />
+                        ))}
+                      </g>
+                    );
+                  })()}
+
                   {/* EDIT CORNERS MODE: 4 DRAGGABLE L-SHAPED CORNER BRACKETS */}
                   {editMode === 'corners' && draftCorners && (() => {
                     const arm = 48;
@@ -4614,7 +5386,7 @@ function GradingDeepDiveStudio({
                       const px = pt[0] * 1000;
                       const py = pt[1] * 1000;
                       return (
-                        <g key={cd.k} style={{ cursor: 'move' }} onPointerDown={(e) => { e.stopPropagation(); geomDragRef.current = { kind: 'corner', edge: cd.k }; }}>
+                        <g key={cd.k} style={{ cursor: 'move' }} onPointerDown={(e) => { e.stopPropagation(); dragStartSnapRef.current = captureDraftSnapshot(); geomDragRef.current = { kind: 'corner', edge: cd.k }; }}>
                           <path d={`M ${px + cd.dx} ${py} L ${px} ${py} L ${px} ${py + cd.dy}`} fill="none" stroke="#facc15" strokeWidth="5" strokeLinecap="round" strokeLinejoin="round" />
                           <circle cx={px} cy={py} r="14" fill="rgba(250,204,21,0.35)" stroke="#facc15" strokeWidth="2.5" />
                         </g>
@@ -5043,20 +5815,31 @@ function GradingDeepDiveStudio({
               </div>
             )}
 
-            {editMode !== 'none' && (
-              <div className="absolute bottom-1.5 left-1/2 -translate-x-1/2 px-2.5 py-0.5 rounded-xl bg-slate-950/90 border border-amber-500/70 text-amber-200 text-[10.5px] font-semibold pointer-events-none whitespace-nowrap">
-                {editMode === 'centering' ? 'Use Straighten Image to level scan, drag cyan (outer) & yellow (inner) handles, then Save & Recalculate' : 'Drag TL / TR / BL / BR corner brackets onto card tips, then Save & Recalculate'}
-              </div>
-            )}
+            {(editMode !== 'none' || editorMode === 'frame') && (() => {
+              const activeColLabel = (CENTERING_COLOR_PRESETS.find((cp) => cp.hex === centeringBoxColor)?.label) || 'Chroma Green';
+              const helpMsg = editorMode === 'frame'
+                ? `Mode B (Static 1:1 Frame): Drag image / Arrows to pan, Q/E to straighten, Wheel to zoom, then 💾 Save & Apply`
+                : editMode === 'manual_crop'
+                ? `Manual Crop: Drag green crop handles (Shift/Lock Aspect supported), then 💾 Save & Apply`
+                : editMode === 'corners'
+                ? `Edit Corners: Drag TL / TR / BL / BR yellow brackets onto card tips, then 💾 Save & Apply`
+                : `Mode A (Drag Overlay): Drag ${activeColLabel} (outer) & Yellow (inner) handles or ↻ Straighten, then 💾 Save & Apply`;
+              return (
+                <div className="absolute bottom-1.5 left-1/2 -translate-x-1/2 px-2.5 py-0.5 rounded-xl bg-slate-950/90 border border-amber-500/70 text-amber-200 text-[10.5px] font-semibold pointer-events-none whitespace-nowrap">
+                  {helpMsg}
+                </div>
+              );
+            })()}
 
             {loadingDiag && (
-              <div className="absolute bottom-2 left-2 px-2.5 py-1 rounded-xl bg-slate-950/90 border border-sky-700 text-sky-300 text-xs font-bold">
+              <div className="absolute top-9 left-2 z-20 px-2.5 py-1 rounded-xl bg-slate-950/90 border border-sky-700 text-sky-300 text-xs font-bold">
                 ⏳ Analyzing surface &amp; centering geometry...
               </div>
             )}
             {diagError && (
-              <div className="absolute bottom-2 left-2 px-2.5 py-1 rounded-xl bg-rose-950/90 border border-rose-600 text-rose-200 text-xs font-bold">
-                ❌ {diagError}
+              <div className="absolute top-9 left-2 z-20 px-2.5 py-1 rounded-xl bg-rose-950/90 border border-rose-600 text-rose-200 text-xs font-bold flex items-center gap-2">
+                <span>❌ {diagError}</span>
+                <button type="button" onClick={() => setDiagError('')} className="text-rose-300 hover:text-white">✕</button>
               </div>
             )}
           </div>
@@ -10641,6 +11424,14 @@ function CompSourcesSettingsPanel({ skin, pushNotification }) {
 export default function App() {
   const [skinKey, setSkinKey] = useState(() => resolveChromePulseSkinKey(localStorage.getItem('tabulas_skin')));
   const [devMode, setDevMode] = useState(() => localStorage.getItem('tabulas_dev_mode') === 'true');
+  const [deepDiveEditorMode, setDeepDiveEditorMode] = useState(() =>
+    localStorage.getItem('tabulas_deep_dive_editor_mode') === 'frame' ? 'frame' : 'overlay'
+  );
+  const updateDeepDiveEditorMode = (mode) => {
+    const next = mode === 'frame' ? 'frame' : 'overlay';
+    setDeepDiveEditorMode(next);
+    try { localStorage.setItem('tabulas_deep_dive_editor_mode', next); } catch (_) {}
+  };
 
   const [activePage, setActivePage] = useState('dashboard');
   const [navPinned, setNavPinned] = useState(false);
@@ -17396,6 +18187,9 @@ export default function App() {
                       }}
                       skin={skin}
                       pushNotification={pushNotification}
+                      devMode={devMode}
+                      editorMode={deepDiveEditorMode}
+                      onChangeEditorMode={updateDeepDiveEditorMode}
                     />
                   )}
                 </div>
@@ -18185,6 +18979,9 @@ export default function App() {
                         }}
                         skin={skin}
                         pushNotification={pushNotification}
+                        devMode={devMode}
+                        editorMode={deepDiveEditorMode}
+                        onChangeEditorMode={updateDeepDiveEditorMode}
                       />
                     )
                   ) : (
@@ -20406,6 +21203,9 @@ export default function App() {
                         }}
                         skin={skin}
                         pushNotification={pushNotification}
+                        devMode={devMode}
+                        editorMode={deepDiveEditorMode}
+                        onChangeEditorMode={updateDeepDiveEditorMode}
                       />
                     );
                   }
@@ -24345,6 +25145,34 @@ export default function App() {
                     )}
                   </div>
 
+                  {/* SECTION 5B: DEEP-DIVE EDITOR A/B MODE SWITCHER */}
+                  <div className={`${skin.cardBg} border border-cyan-500/35 rounded-2xl p-4 space-y-2.5`}>
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <h3 className="text-xs font-extrabold text-cyan-300 uppercase tracking-wide">🧪 Deep-Dive Editor A/B Mode</h3>
+                        <p className="text-[11px] text-slate-400">
+                          Switch between Classic Drag Overlay (Mode A) and Static 1:1 Physical Frame (Mode B). Saved in <code>localStorage</code> and also toggleable directly inside the Deep-Dive toolbar.
+                        </p>
+                      </div>
+                      <div className="flex items-center bg-slate-950 border border-slate-800 rounded-xl p-1 gap-1 text-xs">
+                        <button
+                          type="button"
+                          onClick={() => updateDeepDiveEditorMode('overlay')}
+                          className={`px-3 py-1 rounded-lg font-bold transition ${deepDiveEditorMode === 'overlay' ? 'bg-cyan-600 text-white shadow' : 'text-slate-400 hover:text-white'}`}
+                        >
+                          Mode A: Classic Drag Overlay
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => updateDeepDiveEditorMode('frame')}
+                          className={`px-3 py-1 rounded-lg font-bold transition ${deepDiveEditorMode === 'frame' ? 'bg-violet-600 text-white shadow' : 'text-slate-400 hover:text-white'}`}
+                        >
+                          Mode B: Static 1:1 Physical Frame
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+
                   {/* SECTION 6: CENTERING & CORNER LEARNING INSPECTOR */}
                   <div className={`${skin.cardBg} border border-violet-500/35 rounded-2xl p-4 space-y-3`}>
                     <div className="flex flex-wrap items-start justify-between gap-2">
@@ -24369,10 +25197,14 @@ export default function App() {
                       </div>
                     </div>
 
-                    <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 text-[11px]">
+                    <div className="grid grid-cols-2 sm:grid-cols-6 gap-2 text-[11px]">
                       <div className="bg-slate-950 border border-slate-800 rounded-xl p-2.5">
                         <div className="text-[10px] text-slate-400">Explicit Geometry Edits</div>
                         <div className="text-base font-mono font-extrabold text-emerald-300">{Number(gradingLearningStatus?.explicit_geometry_edits || 0).toLocaleString()}</div>
+                      </div>
+                      <div className="bg-slate-950 border border-slate-800 rounded-xl p-2.5">
+                        <div className="text-[10px] text-slate-400">Assisted Edge Snap Priors</div>
+                        <div className="text-base font-mono font-extrabold text-cyan-300">{Number(gradingLearningStatus?.assisted_edge_snap_edits || 0).toLocaleString()}</div>
                       </div>
                       <div className="bg-slate-950 border border-slate-800 rounded-xl p-2.5">
                         <div className="text-[10px] text-slate-400">Explicit Defect Flags</div>

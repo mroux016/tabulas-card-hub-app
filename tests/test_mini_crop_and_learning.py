@@ -559,3 +559,321 @@ def test_explicit_only_learning_priors_and_summary(tmp_path):
         chrome_pending = [s for s in summary["pending_sets"] if s["set_name"] == "2026 Topps Chrome" and s["subset"] == "Base"]
         assert len(chrome_pending) == 1
         assert chrome_pending[0]["sample_count"] == 2
+
+
+def _setup_isolated_batch(tmp_path: Path, batch_name: str = "Test_Batch", sku: str = "2000001"):
+    import Core.vision_grader as vg
+
+    batches_dir = tmp_path / "Batches"
+    batch_dir = batches_dir / batch_name
+    batch_dir.mkdir(parents=True, exist_ok=True)
+    diag_dir = tmp_path / "Cache" / "Grading_Diagnostics"
+    fb_dir = tmp_path / "Cache" / "Grading_Feedback"
+    diag_dir.mkdir(parents=True, exist_ok=True)
+    fb_dir.mkdir(parents=True, exist_ok=True)
+
+    # Distinct Front (asymmetric inner box shifted left/top) & Back (shifted right/bottom)
+    f_img = Image.new("RGB", (600, 840), (246, 246, 246))
+    fd = ImageDraw.Draw(f_img)
+    fd.rectangle((60, 70, 510, 770), fill=(215, 185, 145), outline=(45, 40, 35), width=3)
+    fd.rectangle((95, 115, 445, 700), fill=(35, 80, 150), outline=(20, 30, 50), width=2)
+
+    b_img = Image.new("RGB", (600, 840), (246, 246, 246))
+    bd = ImageDraw.Draw(b_img)
+    bd.rectangle((90, 70, 540, 770), fill=(225, 220, 210), outline=(45, 40, 35), width=3)
+    bd.rectangle((165, 150, 495, 725), fill=(150, 55, 45), outline=(40, 20, 20), width=2)
+
+    f_path = batch_dir / "card_F.png"
+    b_path = batch_dir / "card_B.png"
+    c_path = batch_dir / "card_C.jpg"
+    f_img.save(f_path)
+    b_img.save(b_path)
+    Image.new("RGB", (200, 200), (120, 120, 120)).save(c_path, format="JPEG")
+
+    man_df = pd.DataFrame([{
+        "SKU": sku,
+        "Set": "2026 Topps Chrome",
+        "Subset_Parallel": "Base",
+        "Card_Number": "#42",
+        "Player": "Test Athlete",
+        "Team": "Dodgers",
+        "Front_File": "card_F.png",
+        "Back_File": "card_B.png",
+        "Corners_File": "card_C.jpg",
+        "Est_PSA": "9.0",
+        "Est_BGS": "9.0",
+        "Centering_LR": "50/50",
+        "Centering_TB": "50/50",
+        "Sub_Centering": "10.0",
+        "Sub_Corners": "9.5",
+        "Sub_Edges": "9.5",
+        "Sub_Surface": "9.5",
+        "Grading_Notes": "",
+    }])
+    man_df.to_csv(batch_dir / "Batch_Inventory_Manifest.csv", index=False)
+
+    return {
+        "batches_dir": batches_dir,
+        "batch_dir": batch_dir,
+        "diag_dir": diag_dir,
+        "fb_log": fb_dir / "grading_feedback_log.jsonl",
+        "priors_file": fb_dir / "learned_set_priors.json",
+        "f_path": f_path,
+        "b_path": b_path,
+        "c_path": c_path,
+        "sku": sku,
+        "batch_name": batch_name,
+    }
+
+
+def _assert_centering_parity(diag: dict, card_row: dict):
+    from Core.vision_grader import _compute_centering_from_norm_rects
+
+    f_c = diag["centering"]["front"]
+    b_c = diag["centering"]["back"]
+    for side_c in (f_c, b_c):
+        exp = _compute_centering_from_norm_rects(side_c["outer_card_rect"], side_c["inner_frame_rect"])
+        for k in ("lr", "lr_text", "tb", "tb_text", "lr_left", "lr_right", "tb_top", "tb_bottom", "left_pct", "right_pct", "top_pct", "bottom_pct", "sub_centering", "centering_subgrade"):
+            assert side_c[k] == exp[k], f"Mismatch on {k}: {side_c[k]} != {exp[k]}"
+
+    expected_note = f"Front {f_c['lr']} L/R, {f_c['tb']} T/B | Back {b_c['lr']} L/R, {b_c['tb']} T/B"
+    assert diag["notes_by_category"]["centering"].startswith(expected_note)
+    assert card_row["Centering_LR"] == f_c["lr"]
+    assert card_row["Centering_TB"] == f_c["tb"]
+    assert float(card_row["Sub_Centering"]) == float(diag["grades"]["psa"]["subgrades"]["centering"])
+
+
+def test_centering_readout_parity_across_operations(tmp_path):
+    import Core.vision_grader as vg
+    import Core.image_deskew as idesk
+
+    env = _setup_isolated_batch(tmp_path, sku="2000001")
+    snap_dir = tmp_path / "Session_Snapshots"
+
+    with mock.patch.object(vg, "BATCHES_DIR", env["batches_dir"]), \
+         mock.patch.object(vg, "CACHE_GRADING_DIAGNOSTICS_DIR", env["diag_dir"]), \
+         mock.patch.object(vg, "GRADING_FEEDBACK_LOG_FILE", env["fb_log"]), \
+         mock.patch.object(vg, "LEARNED_SET_PRIORS_FILE", env["priors_file"]), \
+         mock.patch.object(idesk, "CACHE_SESSION_SNAPSHOTS_DIR", snap_dir, create=True):
+        insp = vg.inspect_card_grading_diagnostics("batch", env["sku"], batch_name=env["batch_name"])
+        assert insp["success"] is True
+
+        # Inject deliberately stale/desynced Back tb/lr strings and verify recompute_grades_from_diagnostics fixes them
+        stale_diag = json.loads(json.dumps(insp["diagnostics"]))
+        stale_diag["centering"]["back"]["outer_card_rect"] = [0.15, 0.08, 0.70, 0.84]
+        stale_diag["centering"]["back"]["inner_frame_rect"] = [0.28, 0.22, 0.45, 0.50]
+        stale_diag["centering"]["back"]["tb"] = "62/38"
+        stale_diag["centering"]["back"]["tb_top"] = 62
+        stale_diag["centering"]["back"]["tb_bottom"] = 38
+        stale_diag["centering"]["front"]["outer_card_rect"] = [0.10, 0.08, 0.75, 0.84]
+        stale_diag["centering"]["front"]["inner_frame_rect"] = [0.16, 0.14, 0.58, 0.68]
+        stale_diag["centering"]["front"]["lr"] = "50/50"
+
+        csv_g, synced_diag = vg.recompute_grades_from_diagnostics(stale_diag)
+        _assert_centering_parity(synced_diag, csv_g)
+
+        # Verify parity after unified save (geometry + straighten + mirror)
+        save_res = vg.apply_deep_dive_unified_save(
+            env["sku"],
+            {
+                "target_type": "batch",
+                "batch_name": env["batch_name"],
+                "side": "Front",
+                "straighten_deg": 1.5,
+                "outer_card_rect_norm": [0.10, 0.08, 0.85, 0.92],
+                "inner_frame_rect_norm": [0.18, 0.16, 0.76, 0.84],
+                "mirror_outer_corners": True,
+                "mirror_straighten": True,
+            },
+            session_id="sess-parity",
+        )
+        assert save_res["success"] is True
+        _assert_centering_parity(save_res["diagnostics"], save_res["card"])
+
+        # Verify parity after revert
+        rev_res = vg.revert_deep_dive_session_for_sku(
+            env["sku"],
+            "sess-parity",
+            target_type="batch",
+            batch_name=env["batch_name"],
+        )
+        assert rev_res["success"] is True
+        _assert_centering_parity(rev_res["diagnostics"], rev_res["card"])
+
+
+def test_deep_dive_unified_save_transform_mirror_and_no_inner_copy(tmp_path):
+    import Core.vision_grader as vg
+    import Core.image_deskew as idesk
+
+    env = _setup_isolated_batch(tmp_path, sku="2000002")
+    snap_dir = tmp_path / "Session_Snapshots"
+
+    with mock.patch.object(vg, "BATCHES_DIR", env["batches_dir"]), \
+         mock.patch.object(vg, "CACHE_GRADING_DIAGNOSTICS_DIR", env["diag_dir"]), \
+         mock.patch.object(vg, "GRADING_FEEDBACK_LOG_FILE", env["fb_log"]), \
+         mock.patch.object(vg, "LEARNED_SET_PRIORS_FILE", env["priors_file"]), \
+         mock.patch.object(idesk, "CACHE_SESSION_SNAPSHOTS_DIR", snap_dir, create=True):
+        res = vg.apply_deep_dive_unified_save(
+            env["sku"],
+            {
+                "target_type": "batch",
+                "batch_name": env["batch_name"],
+                "side": "Front",
+                "coarse_rot_deg": 90,
+                "straighten_deg": 2.5,
+                "crop_mode": "manual",
+                "manual_crop_box_norm": [0.05, 0.05, 0.85, 0.95],
+                "outer_card_rect_norm": [0.10, 0.08, 0.82, 0.90],
+                "inner_frame_rect_norm": [0.16, 0.14, 0.72, 0.82],
+                "coords_post_crop": True,
+                "mirror_straighten": True,
+                "mirror_outer_corners": True,
+                "mirror_crop": True,
+            },
+            session_id="sess-mirror",
+        )
+        assert res["success"] is True
+        assert res["has_session_snapshot"] is True
+        assert res["has_raw_original"] is True
+        assert res["has_raw_original_front"] is True
+        assert res["has_raw_original_back"] is True
+
+        ts = res["transform_state"]
+        # Coarse 90-deg rotation is strictly independent per side (never mirrored)
+        assert ts["front"]["coarse_rot_deg"] == 90
+        assert ts["back"]["coarse_rot_deg"] == 0
+        # Straighten is mirrored as -straighten_deg
+        assert abs(ts["front"]["straighten_deg"] - 2.5) < 1e-3
+        assert abs(ts["back"]["straighten_deg"] - (-2.5)) < 1e-3
+        # Manual crop box is mirrored horizontally on back
+        assert ts["front"]["crop_mode"] == "manual"
+        assert ts["back"]["crop_mode"] == "manual"
+        assert abs(ts["back"]["manual_crop_box_norm"][0] - 0.15) < 1e-3
+        assert abs(ts["back"]["manual_crop_box_norm"][2] - 0.95) < 1e-3
+
+        f_c = res["diagnostics"]["centering"]["front"]
+        b_c = res["diagnostics"]["centering"]["back"]
+        # Back outer box is horizontally mirrored from Front: x_back = 1 - (x_front + w_front)
+        assert abs(b_c["outer_card_rect"][0] - round(1.0 - (f_c["outer_card_rect"][0] + f_c["outer_card_rect"][2]), 4)) < 1e-3
+        assert abs(b_c["outer_card_rect"][2] - f_c["outer_card_rect"][2]) < 1e-3
+        # Front's inner artwork box MUST NOT be copied onto Back
+        assert b_c["inner_frame_rect"] != f_c["inner_frame_rect"]
+        assert "inner_frame_rect" not in (res["diagnostics"]["overrides"]["manual_geometry"].get("back") or {})
+
+
+def test_assisted_edge_snap_readonly_and_explicit_learning_loop(tmp_path):
+    import Core.vision_grader as vg
+    import Core.image_deskew as idesk
+
+    env = _setup_isolated_batch(tmp_path, sku="2000003")
+    snap_dir = tmp_path / "Session_Snapshots"
+
+    with mock.patch.object(vg, "BATCHES_DIR", env["batches_dir"]), \
+         mock.patch.object(vg, "CACHE_GRADING_DIAGNOSTICS_DIR", env["diag_dir"]), \
+         mock.patch.object(vg, "GRADING_FEEDBACK_LOG_FILE", env["fb_log"]), \
+         mock.patch.object(vg, "LEARNED_SET_PRIORS_FILE", env["priors_file"]), \
+         mock.patch.object(idesk, "CACHE_SESSION_SNAPSHOTS_DIR", snap_dir, create=True):
+        before_bytes = env["f_path"].read_bytes()
+        snap_res = vg.run_assisted_edge_snap_for_sku(
+            env["sku"],
+            "Front",
+            [0.08, 0.06, 0.87, 0.94],
+            target_type="batch",
+            batch_name=env["batch_name"],
+        )
+        assert snap_res["success"] is True
+        assert snap_res["sku"] == env["sku"]
+        assert len(snap_res["snapped_outer_rect_norm"]) == 4
+        assert len(snap_res["snapped_outer_rect"]) == 4
+        assert set(snap_res["snapped_corners_norm"].keys()) == {"tl", "tr", "bl", "br"}
+        assert "edge_telemetry" in snap_res
+        # Strictly read-only: zero disk mutation
+        assert env["f_path"].read_bytes() == before_bytes
+        assert not env["fb_log"].exists()
+        assert not env["priors_file"].exists()
+
+        # Untouched inspection writes zero learning entries
+        vg.inspect_card_grading_diagnostics("batch", env["sku"], batch_name=env["batch_name"])
+        assert not env["fb_log"].exists()
+
+        # Confirm 3 assisted snaps via unified save -> builds active Assisted Edge Snap prior
+        for idx in range(3):
+            save_r = vg.apply_deep_dive_unified_save(
+                env["sku"],
+                {
+                    "target_type": "batch",
+                    "batch_name": env["batch_name"],
+                    "side": "Front",
+                    "outer_card_rect_norm": snap_res["snapped_outer_rect_norm"],
+                    "used_assisted_snap": True,
+                    "holder_type": "penny_sleeve",
+                    "edge_telemetry": snap_res["edge_telemetry"],
+                    "edge_confidence": snap_res["edge_confidence"],
+                },
+            )
+            assert save_r["success"] is True
+
+        assert env["fb_log"].exists()
+        log_lines = [json.loads(ln) for ln in env["fb_log"].read_text(encoding="utf-8").splitlines() if ln.strip()]
+        assert len(log_lines) == 3
+        assert all(rec["error_type"] == "assisted_edge_snap_confirmed" for rec in log_lines)
+
+        summary = vg.get_grading_learning_summary(feedback_log_path=env["fb_log"], priors_path=env["priors_file"])
+        assert summary["ok"] is True
+        assert summary["untouched_cards_ignored"] is True
+        assert summary["assisted_edge_snap_edits"] == 3
+        assert summary["assisted_edge_snap_prior_count"] == 1
+        p_entry = summary["assisted_edge_snap_priors"][0]
+        assert p_entry["active"] is True
+        assert p_entry["holder_type"] == "penny_sleeve"
+        assert p_entry["sample_count"] == 3
+        assert p_entry["mean_edge_strength"] is not None
+        assert p_entry["card_aspect_ratio"] is not None
+
+
+def test_revert_deep_dive_session_for_sku_restores_all(tmp_path):
+    import Core.vision_grader as vg
+    import Core.image_deskew as idesk
+
+    env = _setup_isolated_batch(tmp_path, sku="2000004")
+    snap_dir = tmp_path / "Session_Snapshots"
+
+    with mock.patch.object(vg, "BATCHES_DIR", env["batches_dir"]), \
+         mock.patch.object(vg, "CACHE_GRADING_DIAGNOSTICS_DIR", env["diag_dir"]), \
+         mock.patch.object(vg, "GRADING_FEEDBACK_LOG_FILE", env["fb_log"]), \
+         mock.patch.object(vg, "LEARNED_SET_PRIORS_FILE", env["priors_file"]), \
+         mock.patch.object(idesk, "CACHE_SESSION_SNAPSHOTS_DIR", snap_dir, create=True):
+        orig_insp = vg.inspect_card_grading_diagnostics("batch", env["sku"], batch_name=env["batch_name"])
+        assert orig_insp["success"] is True
+        f_before = env["f_path"].read_bytes()
+        b_before = env["b_path"].read_bytes()
+        c_before = env["c_path"].read_bytes()
+
+        vg.apply_deep_dive_unified_save(
+            env["sku"],
+            {
+                "target_type": "batch",
+                "batch_name": env["batch_name"],
+                "side": "Front",
+                "coarse_rot_deg": 90,
+                "straighten_deg": 3.0,
+                "crop_mode": "auto",
+            },
+            session_id="sess-revert",
+        )
+        assert env["f_path"].read_bytes() != f_before
+
+        rev = vg.revert_deep_dive_session_for_sku(
+            env["sku"],
+            "sess-revert",
+            target_type="batch",
+            batch_name=env["batch_name"],
+        )
+        assert rev["success"] is True
+        assert rev["has_session_snapshot"] is False
+        assert env["f_path"].read_bytes() == f_before
+        assert env["b_path"].read_bytes() == b_before
+        assert env["c_path"].read_bytes() == c_before
+        assert rev["diagnostics"]["transform_state"]["front"]["coarse_rot_deg"] == 0
+        assert rev["diagnostics"]["transform_state"]["front"]["crop_mode"] == "none"
+        _assert_centering_parity(rev["diagnostics"], rev["card"])

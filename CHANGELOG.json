@@ -3,6 +3,27 @@
   "product": "Tabulas Card Hub",
   "releases": [
     {
+      "version": "0.27.0-beta.11",
+      "date": "2026-12-02",
+      "title": "Deep-Dive Zero-Distortion Crop, Front↔Back Mirroring, Assisted Edge Snap, Session Undo & A/B Physical Frame Editor",
+      "summary": "Eliminates aspect-ratio stretching and lost straightening on Auto/Manual Crop via a non-destructive composable transform pipeline, adds Front↔Back horizontal geometry mirroring (keeping Back inner artwork independent), introduces narrow-band Assisted Edge Snap with explicit learning priors, adds Undo/Redo + two-level Session Revert, fixes toolbar vs. panel centering desync, and ships the Mode A/B Deep-Dive Editor switcher.",
+      "sections": {
+        "Features & Improvements": [
+          "Non-Destructive Composable Transform Pipeline (Core/image_deskew.py, Core/vision_grader.py): Added render_non_destructive_card_transform() enforcing a strict 1:1 pixel aspect-ratio invariant, composing independent per-side coarse_rot_deg -> edge-padded straighten_deg -> crop_mode ('none' | 'auto' | 'manual' with expand_manual_border), and persisting transform_state in diagnostics sidecars.",
+          "Targeted Narrow-Band Assisted Edge Snap & Explicit Learning Priors (Core/card_geometry.py, Core/image_deskew.py, Core/vision_grader.py): Added assisted_snap_card_edges() and run_assisted_edge_snap_for_sku() using Lab Scharr gradients, dust/sleeve-glare resistance, 3-point parabolic sub-pixel refinement, and strict ±2.8% corridor clamping, feeding explicit assisted_edge_snap_confirmed entries into rebuild_learned_set_priors().",
+          "Unified Atomic Deep-Dive Save, Mirroring & Session Undo Store (Core/image_deskew.py, Core/vision_grader.py, launch_tabulas_hub.py): Added mirror_geometry_across_card(), ensure/restore/has/prune_deep_dive_session_snapshot() under Cache/Session_Undo/, apply_deep_dive_unified_save(), revert_deep_dive_session_for_sku(), and POST /api/grading/deep-dive-save, /api/grading/assisted-edge-snap, and /api/grading/revert-session."
+        ],
+        "UI & Workflow": [
+          "Unified Deep-Dive Studio Toolbar, Manual Crop, Undo/Redo & Two-Level Revert (App.jsx): Consolidated Save/Apply into one primary button with unsaved badge, added Ctrl+Z/Ctrl+Y Undo/Redo stack, added ⏪ Revert to Processed alongside ⏮️ Revert to Raw Scan, interactive ✂️ Manual Crop overlay with aspect-ratio lock & edge expansion, 🧲 Snap Edges with confidence pill, and default-ON 🪞 Mirror Straighten (-deg) & 🪞 Mirror Outer & Corners checkboxes.",
+          "Dev Mode Deep-Dive A/B Editor Switcher (App.jsx): Added Mode A (Classic Drag Overlay) vs. Mode B (Static 1:1 Physical Frame with 6 Standard/Mini/Oversized Vertical & Horizontal presets, pan/zoom/Q-E straighten, and canonical outer-rect sync) in Developer Tools and the Deep-Dive toolbar."
+        ],
+        "Bug Fixes": [
+          "Fixed Mini & Raw-Orientation Aspect Distortion & Lost Straightening on Crop (Core/image_deskew.py, App.jsx): Guarded legacy raw-vs-working orientation mismatches, composed straighten_deg + coarse_rot_deg across recrops, and enforced live naturalWidth/naturalHeight aspect ratios on Deep-Dive <img> elements.",
+          "Fixed Centering Readout Desync & Stale Edit Hint Text (Core/vision_grader.py, App.jsx): Unified _compute_centering_from_norm_rects() with UI liveCentStats so canvas toolbar and right-hand CENTERING card always match identically, and updated bottom edit hints to reflect active overlay color and editor mode."
+        ]
+      }
+    },
+    {
       "version": "0.27.0-beta.10",
       "date": "2026-12-02",
       "title": "Archive-Backed _Raw_Originals Relocation, Multi-Root Migrator, Market-Data Scope Hotfix & Startup Updater Version Reconciliation",

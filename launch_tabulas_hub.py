@@ -4525,6 +4525,39 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
             })
             return
 
+        def _maybe_capture_deep_dive_snapshot(t_type: str, sku_val: str, b_name: str = "") -> bool:
+            sess_id = str(payload.get("session_id") or payload.get("sessionId") or "").strip()
+            if not sess_id or not sku_val:
+                return False
+            try:
+                from Core.image_deskew import ensure_deep_dive_session_snapshot
+                from Core.vision_grader import get_grading_diagnostics_path, resolve_card_row_and_images
+                resolved_snap = resolve_card_row_and_images(t_type, sku_val, batch_name=b_name)
+                if not resolved_snap.get("success"):
+                    return False
+                row_snap = resolved_snap.get("row") or {}
+                f_snap = resolved_snap.get("front_path")
+                b_snap = resolved_snap.get("back_path")
+                c_snap = resolved_snap.get("corners_path")
+                eff_f_snap = f_snap or b_snap
+                diag_snap = get_grading_diagnostics_path(
+                    sku=resolved_snap["sku"],
+                    target_type=resolved_snap["target_type"],
+                    batch_name=resolved_snap["batch_name"],
+                    front_file=str(row_snap.get("Front_File") or (eff_f_snap.name if eff_f_snap else "")),
+                )
+                snap_res = ensure_deep_dive_session_snapshot(
+                    sess_id,
+                    resolved_snap["sku"],
+                    f_snap,
+                    b_snap,
+                    corner_path=c_snap,
+                    diag_path=diag_snap,
+                )
+                return bool(snap_res.get("has_session_snapshot"))
+            except Exception:
+                return False
+
         if route == "/api/batches/rotate-image" and isinstance(payload, dict):
             from Core.vision_grader import rotate_card_image_file
             b_name = str(payload.get("batchName") or "").strip()
@@ -4535,7 +4568,10 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                 self._send_json({"success": False, "error": f"Image not found: {file_name}"}, status=404)
                 return
             try:
+                has_snap = _maybe_capture_deep_dive_snapshot("batch", str(payload.get("sku") or "").strip(), b_name)
                 rot_res = rotate_card_image_file(img_p, raw_deg)
+                if has_snap and isinstance(rot_res, dict):
+                    rot_res["has_session_snapshot"] = True
                 _log_ui_action_to_file("Batch", f"Rotated {file_name} {rot_res['rotatedDegrees']}° CW", f"Batch: {b_name}")
                 self._send_json(rot_res)
             except ValueError as ve:
@@ -4554,6 +4590,7 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                 self._send_json({"success": False, "error": f"Invalid batch '{b_name}' or empty SKU list."}, status=400)
                 return
 
+            has_snap = _maybe_capture_deep_dive_snapshot("batch", skus_list[0], b_name) if len(skus_list) == 1 else False
             job_title = (
                 f"Reprocess Batch SKU {skus_list[0]} ({b_name})"
                 if len(skus_list) == 1
@@ -4579,6 +4616,7 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                 "success": True,
                 "asyncJob": True,
                 "skus": skus_list,
+                **({"has_session_snapshot": True} if has_snap else {}),
                 **res_job,
                 "lanes": _get_live_lanes_and_logs(),
             })
@@ -4592,6 +4630,7 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                 self._send_json({"success": False, "error": "No SKU(s) provided for reprocessing."}, status=400)
                 return
 
+            has_snap = _maybe_capture_deep_dive_snapshot("inventory", skus_list[0]) if len(skus_list) == 1 else False
             job_title = (
                 f"Reprocess Inventory SKU {skus_list[0]}"
                 if len(skus_list) == 1
@@ -4615,6 +4654,7 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                 "success": True,
                 "asyncJob": True,
                 "skus": skus_list,
+                **({"has_session_snapshot": True} if has_snap else {}),
                 **res_job,
                 "lanes": _get_live_lanes_and_logs(),
             })
@@ -4639,7 +4679,10 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                 return
 
             try:
+                has_snap = _maybe_capture_deep_dive_snapshot("inventory", str(payload.get("sku") or "").strip())
                 rot_res = rotate_card_image_file(img_p, raw_deg)
+                if has_snap and isinstance(rot_res, dict):
+                    rot_res["has_session_snapshot"] = True
                 _log_ui_action_to_file("Inventory", f"Rotated {file_name} {rot_res['rotatedDegrees']}° CW", f"Set: {set_name}")
                 self._send_json(rot_res)
             except ValueError as ve:
@@ -5382,12 +5425,14 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
             return
 
         if route == "/api/grading/inspect-card" and isinstance(payload, dict):
+            from Core.image_deskew import has_deep_dive_session_snapshot
             from Core.vision_grader import inspect_card_grading_diagnostics
             t_type = str(payload.get("targetType") or "inventory").strip().lower()
             sku_v = str(payload.get("sku") or "").strip()
             b_name = str(payload.get("batchName") or "").strip()
             force_r = bool(payload.get("forceRecompute", False))
             reset_ov = bool(payload.get("resetOverrides", False))
+            sess_id = str(payload.get("session_id") or payload.get("sessionId") or "").strip() or None
             try:
                 res_insp = inspect_card_grading_diagnostics(
                     target_type=t_type,
@@ -5396,7 +5441,98 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                     force_recompute=force_r,
                     reset_overrides=reset_ov,
                 )
+                if res_insp.get("success") and sess_id:
+                    res_insp["has_session_snapshot"] = has_deep_dive_session_snapshot(sess_id, res_insp.get("sku") or sku_v)
                 self._send_json(res_insp, status=200 if res_insp.get("success") else 404)
+            except Exception as e:
+                self._send_json({"success": False, "error": str(e)}, status=500)
+            return
+
+        if route == "/api/grading/deep-dive-save" and isinstance(payload, dict):
+            from Core.vision_grader import apply_deep_dive_unified_save
+            sku_v = str(payload.get("sku") or "").strip()
+            sess_id = str(payload.get("session_id") or payload.get("sessionId") or "").strip() or None
+            try:
+                res_dd = apply_deep_dive_unified_save(sku_v, payload, session_id=sess_id)
+                if res_dd.get("success"):
+                    side_lbl = str(res_dd.get("side") or payload.get("side") or "Front")
+                    applied_s = ",".join(res_dd.get("applied_sides") or [])
+                    _log_ui_action_to_file(
+                        "Grading",
+                        f"Deep-Dive Save ({side_lbl}) — SKU {sku_v}",
+                        f"applied={applied_s or 'geometry'} | has_session_snapshot={res_dd.get('has_session_snapshot')}",
+                    )
+                    self._send_json(res_dd, status=200)
+                else:
+                    self._send_json(res_dd, status=400)
+            except Exception as e:
+                self._send_json({"success": False, "error": str(e)}, status=500)
+            return
+
+        if route == "/api/grading/assisted-edge-snap" and isinstance(payload, dict):
+            from Core.vision_grader import run_assisted_edge_snap_for_sku
+            t_type = str(payload.get("targetType") or payload.get("target_type") or "inventory").strip().lower()
+            sku_v = str(payload.get("sku") or "").strip()
+            b_name = str(payload.get("batchName") or payload.get("batch_name") or "").strip()
+            side_v = str(payload.get("side") or "Front").strip()
+            rough_norm = payload.get("rough_outer_rect_norm")
+            if rough_norm is None:
+                rough_norm = payload.get("roughOuterRectNorm")
+            rect_fmt = str(payload.get("rect_format") or payload.get("rectFormat") or "auto").strip().lower()
+            if rough_norm is None and payload.get("outer_card_rect") is not None:
+                rough_norm = payload.get("outer_card_rect")
+                if rect_fmt == "auto":
+                    rect_fmt = "xywh"
+            try:
+                s_deg = float(payload.get("straighten_deg") if payload.get("straighten_deg") is not None else (payload.get("straightenDeg") or 0.0))
+            except Exception:
+                s_deg = 0.0
+            try:
+                b_ratio = float(payload.get("band_ratio") if payload.get("band_ratio") is not None else (payload.get("bandRatio") or 0.028))
+            except Exception:
+                b_ratio = 0.028
+            c_fmt = payload.get("card_format") or payload.get("cardFormat") or payload.get("card_size") or payload.get("cardSize")
+            if c_fmt is not None:
+                c_fmt = str(c_fmt).strip().lower() or None
+            try:
+                res_snap = run_assisted_edge_snap_for_sku(
+                    sku_v,
+                    side_v,
+                    rough_norm,
+                    straighten_deg=s_deg,
+                    band_ratio=b_ratio,
+                    card_format=c_fmt,
+                    target_type=t_type,
+                    batch_name=b_name,
+                    rect_format=rect_fmt,
+                )
+                self._send_json(res_snap, status=200 if res_snap.get("success") else 400)
+            except Exception as e:
+                self._send_json({"success": False, "error": str(e)}, status=500)
+            return
+
+        if route == "/api/grading/revert-session" and isinstance(payload, dict):
+            from Core.vision_grader import revert_deep_dive_session_for_sku
+            t_type = str(payload.get("targetType") or payload.get("target_type") or "inventory").strip().lower()
+            sku_v = str(payload.get("sku") or "").strip()
+            b_name = str(payload.get("batchName") or payload.get("batch_name") or "").strip()
+            sess_id = str(payload.get("session_id") or payload.get("sessionId") or "").strip()
+            try:
+                res_rev_s = revert_deep_dive_session_for_sku(
+                    sku_v,
+                    sess_id,
+                    target_type=t_type,
+                    batch_name=b_name,
+                )
+                if res_rev_s.get("success"):
+                    _log_ui_action_to_file(
+                        "Grading",
+                        f"Revert Session — SKU {sku_v}",
+                        f"restored={len(res_rev_s.get('restored_files') or [])} file(s)",
+                    )
+                    self._send_json(res_rev_s, status=200)
+                else:
+                    self._send_json(res_rev_s, status=400)
             except Exception as e:
                 self._send_json({"success": False, "error": str(e)}, status=500)
             return
@@ -5470,6 +5606,7 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
             outer_rect = payload.get("outer_card_rect")
             c_size = str(payload.get("card_size") or payload.get("cardSize") or "auto").strip().lower()
             save_v = bool(payload.get("save", True))
+            sess_id = str(payload.get("session_id") or payload.get("sessionId") or "").strip() or None
             try:
                 res_ib = auto_place_inner_box_for_card(
                     target_type=t_type,
@@ -5479,6 +5616,7 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                     outer_card_rect=outer_rect,
                     card_size=c_size,
                     save=save_v,
+                    session_id=sess_id,
                 )
                 if res_ib.get("success"):
                     _log_ui_action_to_file(
@@ -5501,6 +5639,7 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
             side_v = str(payload.get("side") or "Both").strip()
             c_size = str(payload.get("card_size") or payload.get("cardSize") or "auto").strip().lower()
             outer_rect = payload.get("outer_card_rect")
+            sess_id = str(payload.get("session_id") or payload.get("sessionId") or "").strip() or None
             try:
                 res_crop = apply_grading_uniform_crop(
                     target_type=t_type,
@@ -5509,6 +5648,7 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                     side=side_v,
                     card_size=c_size,
                     outer_card_rect=outer_rect,
+                    session_id=sess_id,
                 )
                 if res_crop.get("success"):
                     _log_ui_action_to_file(
@@ -5529,12 +5669,14 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
             sku_v = str(payload.get("sku") or "").strip()
             b_name = str(payload.get("batchName") or "").strip()
             side_v = str(payload.get("side") or "Both").strip()
+            sess_id = str(payload.get("session_id") or payload.get("sessionId") or "").strip() or None
             try:
                 res_rev = revert_grading_card_raw_image(
                     target_type=t_type,
                     sku=sku_v,
                     batch_name=b_name,
                     side=side_v,
+                    session_id=sess_id,
                 )
                 if res_rev.get("success"):
                     _log_ui_action_to_file(
@@ -5572,6 +5714,7 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
             mirror_v = bool(mirror_raw)
             uniform_crop_v = bool(payload.get("apply_uniform_crop", payload.get("applyUniformCrop", False)))
             c_size_v = str(payload.get("card_size") or payload.get("cardSize") or "auto").strip().lower()
+            sess_id = str(payload.get("session_id") or payload.get("sessionId") or "").strip() or None
             try:
                 res_mrot = apply_grading_micro_rotation(
                     target_type=t_type,
@@ -5585,6 +5728,7 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                     mirror_opposite_side=mirror_v,
                     apply_uniform_crop=uniform_crop_v,
                     card_size=c_size_v,
+                    session_id=sess_id,
                 )
                 if res_mrot.get("success"):
                     gb = res_mrot.get("gradesBefore") or {}
