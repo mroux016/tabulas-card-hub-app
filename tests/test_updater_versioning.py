@@ -41,6 +41,7 @@ def test_app_version_single_source_of_truth_from_changelog_json():
     assert len(releases) >= 14
 
     versions = [r["version"] for r in releases]
+    assert "0.27.0-beta.10" in versions
     assert "0.27.0-beta.9" in versions
     assert "0.27.0-beta.8" in versions
     assert "0.27.0-beta.7" in versions
@@ -57,7 +58,7 @@ def test_app_version_single_source_of_truth_from_changelog_json():
     assert versions[0] == app_version.APP_VERSION
 
     info = app_version.get_current_version_info()
-    assert info["version"] == app_version.APP_VERSION == "0.27.0-beta.9"
+    assert info["version"] == app_version.APP_VERSION == "0.27.0-beta.10"
     assert info["date"] == app_version.APP_RELEASE_DATE == "2026-12-02"
     assert updater.__version__ == app_version.APP_VERSION
     assert "Core/comp_provenance.py" in updater.TRACKED_APP_FILES
@@ -303,3 +304,33 @@ def test_get_unified_changelog_history_uses_changelog_json_primary(tmp_path: Pat
     assert history[0]["is_current"] is True
     assert history[0]["source"] == "changelog_json"
     assert any(s["heading"] == "Features & Improvements" for s in history[0]["sections"])
+
+
+def test_stale_version_registry_026_beta3_reconciled_to_live_app_version(tmp_path: Path, monkeypatch):
+    updates_dir = tmp_path / "Updates"
+    snaps_dir = updates_dir / ".snapshots"
+    reg_file = updates_dir / "version_registry.json"
+    updates_dir.mkdir(parents=True, exist_ok=True)
+    reg_file.write_text(
+        json.dumps({
+            "current_release_version": "0.26.0-beta.3",
+            "applied_packages": [],
+            "version_history": [],
+            "files": {},
+        }),
+        encoding="utf-8",
+    )
+
+    monkeypatch.setattr(updater, "UPDATES_DIR", updates_dir)
+    monkeypatch.setattr(updater, "SNAPSHOTS_DIR", snaps_dir)
+    monkeypatch.setattr(updater, "REGISTRY_FILE", reg_file)
+    monkeypatch.setattr(updater, "VERIFIED_BACKUPS_DIR", tmp_path / ".verified_backups")
+
+    reg = updater.load_version_registry()
+    assert reg["current_release_version"] == app_version.APP_VERSION == "0.27.0-beta.10"
+
+    res = updater.check_and_apply_pending_updates(auto_apply=True)
+    assert res["status"] == "UP_TO_DATE"
+    assert res["current_version"] == app_version.APP_VERSION
+    assert app_version.APP_VERSION in res["message"]
+    assert "0.26.0-beta.3" not in res["message"]

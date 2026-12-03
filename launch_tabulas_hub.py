@@ -2973,7 +2973,7 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
             return
 
         if route == "/api/analytics/inventory-value":
-            from Core.config import COLLECTION_HISTORY_FILE
+            import Core.config as _cfg_iv
             from Core.database import load_inventory_df
             from Core.inventory_analytics import build_inventory_value_analytics
             from Core.valuation_store import load_valuation_overrides
@@ -2981,7 +2981,8 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
             inv_df = load_inventory_df()
             inv_records = inv_df.to_dict(orient="records") if (inv_df is not None and not inv_df.empty) else []
             overrides = load_valuation_overrides()
-            history_rows = _read_csv_records(COLLECTION_HISTORY_FILE, max_rows=5000) if COLLECTION_HISTORY_FILE.exists() else []
+            _hist_file = _cfg_iv.COLLECTION_HISTORY_FILE
+            history_rows = _read_csv_records(_hist_file, max_rows=5000) if _hist_file.exists() else []
             try:
                 grading_fee = float((query.get("grading_fee") or ["25"])[0] or 25.0)
             except (TypeError, ValueError):
@@ -6991,6 +6992,28 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                         f"Updated {res_norm.get('rows_changed', 0)} row(s) ({res_norm.get('unique_sets_before', 0)} -> {res_norm.get('unique_sets_after', 0)} unique sets)",
                     )
                 self._send_json(res_norm)
+            except Exception as exc:
+                self._send_json({"success": False, "error": str(exc)}, status=500)
+            return
+
+        if route == "/api/maintenance/migrate-raw-originals" and isinstance(payload, dict):
+            from Core.image_deskew import migrate_legacy_raw_originals_to_archive
+            try:
+                dry_run_flag = bool(payload.get("dry_run", True))
+                task_label = (
+                    "Previewing Legacy _Raw_Originals Migration"
+                    if dry_run_flag
+                    else "Moving Legacy _Raw_Originals to Archive"
+                )
+                with _track_inline_task("migrate_raw_originals", task_label, icon="📦"):
+                    res_mig = migrate_legacy_raw_originals_to_archive(dry_run=dry_run_flag)
+                if not dry_run_flag:
+                    _log_ui_action_to_file(
+                        "Maintenance",
+                        "Migrate Legacy _Raw_Originals to Archive",
+                        f"Moved {res_mig.get('files_moved', 0)} file(s), deduplicated {res_mig.get('files_deduplicated', 0)}, freed {res_mig.get('mb_freed', 0)} MB -> {res_mig.get('archive_root', '')}",
+                    )
+                self._send_json(res_mig)
             except Exception as exc:
                 self._send_json({"success": False, "error": str(exc)}, status=500)
             return

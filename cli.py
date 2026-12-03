@@ -3482,6 +3482,8 @@ def main():
     parser.add_argument("--stale-days", type=int, default=None)
     parser.add_argument("--process-scans", "--ingest", action="store_true", dest="process_scans")
     parser.add_argument("--no-uniform-crop", action="store_true", dest="no_uniform_crop")
+    parser.add_argument("--migrate-raw-originals", action="store_true", dest="migrate_raw_originals")
+    parser.add_argument("--apply", action="store_true", dest="apply_changes")
     parser.add_argument("--resume", action="store_true")
     args = parser.parse_args()
 
@@ -3569,6 +3571,12 @@ def main():
                     else bool(RUNTIME_CONFIG.get("batch_apply_uniform_crop", True))
                 ),
             )
+        return
+    if args.migrate_raw_originals:
+        from Core.image_deskew import migrate_legacy_raw_originals_to_archive
+
+        res_mig = migrate_legacy_raw_originals_to_archive(dry_run=not bool(args.apply_changes))
+        print(json.dumps(res_mig, indent=2))
         return
     if args.resume:
         resume_saved_run()

@@ -3196,4 +3196,33 @@ def test_sales_lots_endpoint_returns_included_and_missing_cards(tmp_path, monkey
     assert "LOT-" in serialized
 
 
+def test_market_data_and_inventory_value_analytics_no_unbound_local_error(tmp_path, monkeypatch):
+    import pandas as pd
+    import Core.database as db
+    import launch_tabulas_hub as hub
+
+    hist_csv = tmp_path / "Collection_Value_History.csv"
+    hist_csv.write_text(
+        "Date,Total_Raw_Value,Total_Graded_Value\n2026-12-01,100.00,50.00\n",
+        encoding="utf-8",
+    )
+    comps_csv = tmp_path / "Market_Comps.csv"
+    comps_csv.write_text("Set,Player,Raw_Price\n", encoding="utf-8")
+
+    monkeypatch.setattr(hub, "COLLECTION_HISTORY_FILE", hist_csv)
+    monkeypatch.setattr(hub, "MARKET_COMPS_CACHE_FILE", comps_csv)
+    monkeypatch.setattr(hub, "MARKET_ALERTS_FILE", tmp_path / "market_alerts.json")
+    monkeypatch.setattr(hub, "MARKET_SETTINGS_FILE", tmp_path / "market_alert_settings.json")
+    monkeypatch.setattr(db, "load_inventory_df", lambda *_a, **_kw: pd.DataFrame())
+
+    st1, p1 = _invoke_get(hub, "/api/market-data")
+    assert st1 == 200
+    assert isinstance(p1.get("history"), list)
+    assert len(p1["history"]) == 1
+
+    st2, p2 = _invoke_get(hub, "/api/analytics/inventory-value")
+    assert st2 == 200
+    assert p2.get("success") is True
+
+
 

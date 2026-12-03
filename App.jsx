@@ -1,7 +1,7 @@
 // @ts-nocheck
 import React, { useState, useEffect, useMemo, useRef } from 'react';
 
-const APP_VERSION = '0.27.0-beta.9';
+const APP_VERSION = '0.27.0-beta.10';
 
 function matchesMultiTokenSearch(haystack, query) {
   const trimmed = String(query || '').trim();
@@ -11353,6 +11353,48 @@ export default function App() {
   const [setNormLoading, setSetNormLoading] = useState(false);
   const [setNormResult, setSetNormResult] = useState(null);
   const [dedupingTracked, setDedupingTracked] = useState(false);
+  const [rawMigBusy, setRawMigBusy] = useState(false);
+  const [rawMigApplying, setRawMigApplying] = useState(false);
+  const [rawMigResult, setRawMigResult] = useState(null);
+  const [rawMigError, setRawMigError] = useState('');
+
+  const runRawOriginalsMigration = (applyChanges) => {
+    setRawMigError('');
+    if (applyChanges) setRawMigApplying(true);
+    else setRawMigBusy(true);
+    fetch(`${NODE_API_BASE}/maintenance/migrate-raw-originals`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ dry_run: !applyChanges }),
+    })
+      .then((r) => r.json().then((res) => ({ ok: r.ok, status: r.status, res })))
+      .then(({ ok, status, res }) => {
+        if (!ok || res?.success === false) {
+          const msg = res?.error || (Array.isArray(res?.errors) && res.errors[0]) || `HTTP ${status}`;
+          setRawMigError(msg);
+          pushNotification('Raw Originals Migration', msg, 'Maintenance', 'error');
+          return;
+        }
+        setRawMigResult(res);
+        if (applyChanges) {
+          pushNotification(
+            'Raw Originals Moved to Archive',
+            `Moved ${res.files_moved || 0} file(s), deduplicated ${res.files_deduplicated || 0}, freed ${res.mb_freed || 0} MB.`,
+            'Maintenance',
+            'info',
+          );
+        }
+      })
+      .catch((e) => {
+        const msg = e?.message || 'Request failed';
+        setRawMigError(msg);
+        pushNotification('Raw Originals Migration', msg, 'Maintenance', 'error');
+      })
+      .finally(() => {
+        setRawMigBusy(false);
+        setRawMigApplying(false);
+      });
+  };
 
   useEffect(() => () => {
     if (reconcilePollTimerRef.current) {
@@ -23881,6 +23923,74 @@ export default function App() {
                               </div>
                             </div>
                           ))}
+                        </div>
+                      )}
+                    </div>
+
+                    {/* MIGRATE LEGACY _RAW_ORIGINALS TO ARCHIVE */}
+                    <div className="p-3.5 bg-slate-950/90 border border-sky-500/40 rounded-xl space-y-2.5">
+                      <div className="flex flex-wrap items-start justify-between gap-2">
+                        <div className="space-y-1 max-w-2xl">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="text-xs font-bold text-sky-300">📦 Migrate Legacy <code>_Raw_Originals</code> to Archive</span>
+                            {impactBadge('readonly')}
+                            {impactBadge('modifies')}
+                          </div>
+                          <div className="text-[11px] text-slate-300">
+                            Scans both <code>TABULAS_SET_LIBRARY_DIR</code> (<code>_My_Collection</code>, <code>Batches</code>) and <code>CARDS_BASE_DIR</code> for legacy <code>_Raw_Originals</code> folders and moves them to <code>TABULAS_ARCHIVE_DIR\_Raw_Originals</code> with byte-size verification, deduplication, and empty folder cleanup.
+                          </div>
+                        </div>
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <button
+                            type="button"
+                            disabled={rawMigBusy || rawMigApplying}
+                            onClick={() => runRawOriginalsMigration(false)}
+                            className="px-3 py-1.5 rounded-xl bg-sky-800 hover:bg-sky-700 disabled:opacity-50 text-white font-bold text-xs shadow"
+                          >
+                            {rawMigBusy ? '⏳ Scanning...' : '🔍 Preview Migration (Dry Run)'}
+                          </button>
+                          <button
+                            type="button"
+                            disabled={rawMigBusy || rawMigApplying}
+                            onClick={() => runRawOriginalsMigration(true)}
+                            className="px-3 py-1.5 rounded-xl bg-amber-700 hover:bg-amber-600 disabled:opacity-50 text-white font-bold text-xs shadow"
+                          >
+                            {rawMigApplying ? '⏳ Moving...' : '🚚 Move All to Archive'}
+                          </button>
+                        </div>
+                      </div>
+                      {rawMigError && (
+                        <div className="px-3 py-2 rounded-lg bg-rose-950/90 border border-rose-500/70 text-rose-100 text-[11px] flex items-start justify-between gap-2">
+                          <span className="break-words">⚠️ {rawMigError}</span>
+                          <button type="button" onClick={() => setRawMigError('')} className="text-rose-300 hover:text-white shrink-0 font-bold">✖</button>
+                        </div>
+                      )}
+                      {rawMigResult && (
+                        <div className="px-3 py-2 rounded-lg bg-slate-900/90 border border-slate-700 text-[11px] text-slate-200 space-y-1">
+                          <div className="flex flex-wrap items-center gap-3 font-mono">
+                            <span className="text-sky-300 font-bold">{rawMigResult.dry_run ? 'DRY-RUN PREVIEW' : 'MIGRATION APPLIED'}</span>
+                            <span>Folders: <strong>{rawMigResult.folders_found ?? 0}</strong></span>
+                            {rawMigResult.dry_run ? (
+                              <>
+                                <span>To Move: <strong>{rawMigResult.files_to_move ?? 0}</strong></span>
+                                <span>Already in Archive: <strong>{rawMigResult.files_already_in_archive ?? 0}</strong></span>
+                                <span>To Free: <strong>{(Number(rawMigResult.total_mb || 0) >= 1024 ? `${(Number(rawMigResult.total_mb || 0) / 1024).toFixed(2)} GB` : `${Number(rawMigResult.total_mb || 0).toFixed(2)} MB`)}</strong></span>
+                              </>
+                            ) : (
+                              <>
+                                <span>Moved: <strong>{rawMigResult.files_moved ?? 0}</strong></span>
+                                <span>Deduplicated: <strong>{rawMigResult.files_deduplicated ?? 0}</strong></span>
+                                <span>Folders Removed: <strong>{rawMigResult.folders_removed ?? 0}</strong></span>
+                                <span>Freed: <strong>{(Number(rawMigResult.mb_freed || 0) >= 1024 ? `${(Number(rawMigResult.mb_freed || 0) / 1024).toFixed(2)} GB` : `${Number(rawMigResult.mb_freed || 0).toFixed(2)} MB`)}</strong></span>
+                              </>
+                            )}
+                            {(rawMigResult.files_skipped_conflict ?? 0) > 0 && (
+                              <span className="text-amber-300">Conflicts Preserved: <strong>{rawMigResult.files_skipped_conflict}</strong></span>
+                            )}
+                          </div>
+                          <div className="text-[10.5px] text-slate-400 font-mono break-all">
+                            Target: {rawMigResult.archive_root} | Roots: {(rawMigResult.roots_scanned || []).join(', ') || 'none'}
+                          </div>
                         </div>
                       )}
                     </div>

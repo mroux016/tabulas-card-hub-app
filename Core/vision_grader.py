@@ -13152,8 +13152,18 @@ def reidentify_batch_cards(
 
             # Save corrected rotations & regenerate 8-corner sheet + regrade whenever orientation changed
             if front_rot_ang != 0:
+                try:
+                    from Core.image_deskew import ensure_raw_original_backup as _ensure_raw_reid
+                    _ensure_raw_reid(f_path)
+                except Exception:
+                    pass
                 _save_card_image_preserving_format(f_img, f_path, jpeg_quality=94)
             if back_rot_ang != 0:
+                try:
+                    from Core.image_deskew import ensure_raw_original_backup as _ensure_raw_reid
+                    _ensure_raw_reid(b_path)
+                except Exception:
+                    pass
                 _save_card_image_preserving_format(b_oriented, b_path, jpeg_quality=94)
             if front_rot_ang != 0 or back_rot_ang != 0:
                 c_fname_r = str(row.get("Corners_File", "")).strip() or _derive_corners_filename(f_path.name)

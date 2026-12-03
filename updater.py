@@ -157,6 +157,17 @@ def detect_file_version_on_disk(rel_path: str) -> str:
     return "0.22.0-beta.8"
 
 
+def _resolve_live_app_version() -> str:
+    """Returns the live canonical application version from Core.app_version / CHANGELOG.json."""
+    try:
+        info_v = normalize_version((get_current_version_info() or {}).get("version"))
+        if info_v:
+            return info_v
+    except Exception:
+        pass
+    return normalize_version(APP_VERSION)
+
+
 # ==============================================================================
 # 2. VERSION REGISTRY DATABASE (Updates/version_registry.json)
 # ==============================================================================
@@ -169,20 +180,29 @@ def ensure_updater_dirs():
 def load_version_registry() -> dict:
     """
     Loads `Updates/version_registry.json`, auto-initializing it from the current
-    files on disk if it does not exist yet.
+    files on disk if it does not exist yet, and reconciling stale persisted
+    `current_release_version` values upward to live `Core.app_version.APP_VERSION`.
     """
     ensure_updater_dirs()
+    live_ver = _resolve_live_app_version()
     if REGISTRY_FILE.exists():
         try:
             data = json.loads(REGISTRY_FILE.read_text(encoding="utf-8-sig"))
             if isinstance(data, dict) and "current_release_version" in data:
+                reg_ver = normalize_version(data.get("current_release_version"))
+                if live_ver and (not reg_ver or is_newer_version(live_ver, reg_ver)):
+                    data["current_release_version"] = live_ver
+                    try:
+                        save_version_registry(data)
+                    except Exception:
+                        pass
                 return data
         except Exception:
             pass
 
-    # Initialize baseline registry from current files on disk
+    # Initialize baseline registry from current live version + files on disk
     files_meta = {}
-    highest_ver = "0.22.0-beta.8"
+    highest_ver = live_ver or "0.22.0-beta.8"
     for rel in TRACKED_APP_FILES:
         p = _resolve_disk_path(rel)
         if p.exists() and p.is_file():
@@ -750,7 +770,15 @@ def check_and_apply_pending_updates(auto_apply: bool = True, dry_run: bool = Fal
     Skips any `.rolledback.txt` packages automatically.
     """
     reg = load_version_registry()
-    start_ver = reg.get("current_release_version", "0.22.0-beta.8")
+    live_ver = _resolve_live_app_version()
+    reg_ver = normalize_version(reg.get("current_release_version"))
+    start_ver = live_ver if (live_ver and (not reg_ver or is_newer_version(live_ver, reg_ver))) else (reg_ver or "0.22.0-beta.8")
+    if start_ver and reg_ver != start_ver:
+        reg["current_release_version"] = start_ver
+        try:
+            save_version_registry(reg)
+        except Exception:
+            pass
     applied_set = set(reg.get("applied_packages", []))
 
     all_active_packages = discover_update_packages(include_rolled_back=False)

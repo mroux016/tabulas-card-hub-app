@@ -457,8 +457,10 @@ def test_batch_ingest_mini_filtering_disambiguation_and_raw_originals(monkeypatc
     with Image.open(out_dir / b_fname) as wb:
         assert wb.size == (260, 440)
 
-    raw_f_path = out_dir / "_Raw_Originals" / f_fname
-    raw_b_path = out_dir / "_Raw_Originals" / b_fname
+    import Core.image_deskew as ideskew
+    assert not (out_dir / "_Raw_Originals").exists()
+    raw_f_path = ideskew.get_raw_original_path(out_dir / f_fname)
+    raw_b_path = ideskew.get_raw_original_path(out_dir / b_fname)
     assert raw_f_path.exists()
     assert raw_b_path.exists()
     with Image.open(raw_f_path) as rf:
@@ -523,12 +525,16 @@ def test_commit_v2_and_v1_preserve_raw_originals(monkeypatch: pytest.MonkeyPatch
     assert res_v2["success"] is True
     assert res_v2["committed_cards"] == 1
 
+    import Core.image_deskew as ideskew
     dest_set_dir = env["reviewed_dir"] / cfg.sanitize_filename_part(set_name)
     assert (dest_set_dir / f_name).exists()
     assert (dest_set_dir / b_name).exists()
-    assert (dest_set_dir / "_Raw_Originals" / f_name).exists()
-    assert (dest_set_dir / "_Raw_Originals" / b_name).exists()
-    with Image.open(dest_set_dir / "_Raw_Originals" / f_name) as rf_inv:
+    assert not (dest_set_dir / "_Raw_Originals").exists()
+    raw_inv_f = ideskew.get_raw_original_path(dest_set_dir / f_name)
+    raw_inv_b = ideskew.get_raw_original_path(dest_set_dir / b_name)
+    assert raw_inv_f.exists()
+    assert raw_inv_b.exists()
+    with Image.open(raw_inv_f) as rf_inv:
         assert rf_inv.size == (320, 520)
 
     # --- Test commit_batch_to_inventory (v1) with _Raw_Originals present ---
@@ -576,9 +582,11 @@ def test_commit_v2_and_v1_preserve_raw_originals(monkeypatch: pytest.MonkeyPatch
         recalculate_sales_strategy=False,
     )
     assert res_v1["committed_cards"] == 1
-    assert (dest_set_dir / "_Raw_Originals" / f1).exists()
-    assert (dest_set_dir / "_Raw_Originals" / b1).exists()
-    with Image.open(dest_set_dir / "_Raw_Originals" / f1) as rf_v1:
+    raw_v1_f = ideskew.get_raw_original_path(dest_set_dir / f1)
+    raw_v1_b = ideskew.get_raw_original_path(dest_set_dir / b1)
+    assert raw_v1_f.exists()
+    assert raw_v1_b.exists()
+    with Image.open(raw_v1_f) as rf_v1:
         assert rf_v1.size == (310, 510)
 
     # --- Test commit_batch_to_inventory_v2 succeeds cleanly when _Raw_Originals is absent ---
@@ -624,4 +632,4 @@ def test_commit_v2_and_v1_preserve_raw_originals(monkeypatch: pytest.MonkeyPatch
     assert res_v3["success"] is True
     assert res_v3["committed_cards"] == 1
     assert (dest_set_dir / f3).exists()
-    assert not (dest_set_dir / "_Raw_Originals" / f3).exists()
+    assert not ideskew.get_raw_original_path(dest_set_dir / f3).exists()

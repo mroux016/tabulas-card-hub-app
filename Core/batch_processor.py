@@ -1109,7 +1109,7 @@ def _resolve_deskew_crop_helpers() -> tuple[Optional[Callable], Optional[Callabl
 
 
 def _get_raw_original_backup_path(working_image_path: Path, get_raw_path_fn: Optional[Callable] = None) -> Path:
-    """Returns `<parent>/_Raw_Originals/<filename>` using Core.image_deskew if available."""
+    """Returns the Archive `_Raw_Originals` backup path via Core.image_deskew."""
     p = Path(working_image_path)
     if callable(get_raw_path_fn):
         try:
@@ -1118,7 +1118,8 @@ def _get_raw_original_backup_path(working_image_path: Path, get_raw_path_fn: Opt
                 return Path(resolved)
         except Exception:
             pass
-    return p.parent / "_Raw_Originals" / p.name
+    from Core.image_deskew import get_raw_original_path
+    return get_raw_original_path(p)
 
 
 def _save_raw_original_once(
@@ -1129,10 +1130,10 @@ def _save_raw_original_once(
     source_file_path: Optional[Path | str] = None,
 ) -> Optional[Path]:
     """
-    Atomically stores an untouched raw scan into `<batch_dir>/_Raw_Originals/<filename>`
+    Atomically stores an untouched raw scan into `TABULAS_ARCHIVE_DIR/_Raw_Originals/...`
     ONLY if that raw backup does not already exist (never overwrites an existing raw backup).
     When `source_file_path` already exists on disk with matching extension, copies directly
-    via `shutil.copy2` + `os.replace` (zero Pillow re-encoding!).
+    via `shutil.copy2` + size verification + `os.replace` (zero Pillow re-encoding!).
     """
     raw_dst = _get_raw_original_backup_path(working_image_path, get_raw_path_fn=get_raw_path_fn)
     if raw_dst.exists():
@@ -1145,6 +1146,8 @@ def _save_raw_original_once(
             tmp_p = raw_dst.with_name(f".{raw_dst.name}.{os.getpid()}.{threading.get_ident()}.tmp")
             try:
                 shutil.copy2(str(src_p), str(tmp_p))
+                if tmp_p.stat().st_size != src_p.stat().st_size:
+                    raise IOError("Raw original copy size mismatch")
                 os.replace(str(tmp_p), str(raw_dst))
                 return raw_dst
             except Exception:

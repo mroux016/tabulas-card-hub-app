@@ -665,12 +665,15 @@ def test_commit_v2_archives_sanitized_batch_and_preserves_raw_originals(isolated
     after_batches = [b["batchName"] for b in hub._discover_uncommitted_batches()]
     assert san_name not in after_batches
 
-    # _Raw_Originals preserved in Inventory's _My_Collection/<Set>/_Raw_Originals/
+    # _Raw_Originals preserved in TABULAS_ARCHIVE_DIR/_Raw_Originals/ (not in _My_Collection/)
+    import Core.image_deskew as ideskew
     set_inv_dir = cfg.REVIEWED_CARDS_DIR / cfg.sanitize_filename_part("2026 Topps Chrome")
     inv_raw_dir = set_inv_dir / "_Raw_Originals"
-    assert inv_raw_dir.is_dir()
-    raw_files = list(inv_raw_dir.glob("*.png"))
-    assert len(raw_files) == 2
+    assert not inv_raw_dir.exists()
+    f_fn = "[2026_Topps_Chrome]_[Base]_[#1]_[Test_Player]_[1000001]_F.png"
+    b_fn = "[2026_Topps_Chrome]_[Base]_[#1]_[Test_Player]_[1000001]_B.png"
+    assert ideskew.get_raw_original_path(set_inv_dir / f_fn).is_file()
+    assert ideskew.get_raw_original_path(set_inv_dir / b_fn).is_file()
 
 
 def test_commit_v1_archives_cleanly_and_orphan_guard_warns(isolated_env):

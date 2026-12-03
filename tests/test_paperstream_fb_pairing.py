@@ -403,12 +403,14 @@ def test_process_scan_batch_graded_skips_corners_and_pregrade(tmp_path, monkeypa
     assert row["Recommended_Action"] == "GRADED SLAB"
 
     # Working Front/Back and _Raw_Originals/ saved atomically; ZERO corner sheets created
+    import Core.image_deskew as ideskew
     front_file = out_dir / row["Front_File"]
     back_file = out_dir / row["Back_File"]
     assert front_file.exists()
     assert back_file.exists()
-    assert (out_dir / "_Raw_Originals" / row["Front_File"]).exists()
-    assert (out_dir / "_Raw_Originals" / row["Back_File"]).exists()
+    assert not (out_dir / "_Raw_Originals").exists()
+    assert ideskew.get_raw_original_path(front_file).exists()
+    assert ideskew.get_raw_original_path(back_file).exists()
     assert list(out_dir.glob("*_C.jpg")) == []
 
 
