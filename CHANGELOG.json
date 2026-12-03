@@ -3,6 +3,25 @@
   "product": "Tabulas Card Hub",
   "releases": [
     {
+      "version": "0.27.0-beta.10",
+      "date": "2026-12-02",
+      "title": "Archive-Backed _Raw_Originals Relocation, Multi-Root Migrator, Market-Data Scope Hotfix & Startup Updater Version Reconciliation",
+      "summary": "Relocates all _Raw_Originals scan backups to TABULAS_ARCHIVE_DIR/_Raw_Originals across both Set Library and Base roots with a safe multi-root legacy migrator, fixes the COLLECTION_HISTORY_FILE UnboundLocalError in GET /api/market-data, and reconciles stale local updater registry state so startup always reports the live APP_VERSION.",
+      "sections": {
+        "Features & Improvements": [
+          "Archive-Backed _Raw_Originals Storage & Lifecycle (Core/config.py, Core/image_deskew.py, Core/batch_processor.py, Core/database.py, Core/vision_grader.py): Mirrored _Raw_Originals backups dynamically into TABULAS_ARCHIVE_DIR/_Raw_Originals (SetLibrary/, Base/, and _external/) with cross-drive atomic size-verified copies, seamless legacy fallback, batch commit relocation, and copy-number/image-replacement sync.",
+          "Multi-Root Legacy _Raw_Originals Migrator (Core/image_deskew.py, cli.py, launch_tabulas_hub.py): Added migrate_legacy_raw_originals_to_archive() scanning both TABULAS_SET_LIBRARY_DIR and CARDS_BASE_DIR with dry-run preview, size-verified atomic moves, identical-size deduplication, conflict preservation, empty folder pruning, CLI --migrate-raw-originals [--apply], and POST /api/maintenance/migrate-raw-originals."
+        ],
+        "UI & Workflow": [
+          "Developer Tools Legacy _Raw_Originals Migration Card (App.jsx): Added a compact Migrate Legacy _Raw_Originals to Archive panel in Developer Tools with Preview Migration (Dry Run) and Move All to Archive controls displaying scanned roots, file counts, MB/GB to be freed, and target Archive path."
+        ],
+        "Bug Fixes": [
+          "Fixed UnboundLocalError on COLLECTION_HISTORY_FILE in GET /api/market-data (launch_tabulas_hub.py): Removed the shadowing inner import from Core.config inside _do_get_inner()'s /api/analytics/inventory-value handler.",
+          "Fixed Stale Startup Updater Version Banner (updater.py): Reconciled Updates/version_registry.json against live Core.app_version.APP_VERSION on load and startup pre-flight checks so stale local state never prints an older version like v0.26.0-beta.3."
+        ]
+      }
+    },
+    {
       "version": "0.27.0-beta.9",
       "date": "2026-12-02",
       "title": "Sprint C: Multi-Token Search & Extended Paging, Dedicated Dev Tools, Notification Hygiene, Clickable Lot Details & Inventory Value Analytics",

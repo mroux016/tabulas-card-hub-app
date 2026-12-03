@@ -12,6 +12,7 @@ Provides:
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import math
@@ -33,67 +34,184 @@ MAX_MICRO_ROTATE_DEG = 15.0
 RAW_ORIGINALS_DIRNAME = "_Raw_Originals"
 
 
-def get_raw_original_path(image_path: Path | str) -> Path:
-    """Returns the sibling `_Raw_Originals/<filename>` backup path for a card image."""
+def _norm_abs_path(p: Path | str) -> str:
+    return os.path.normcase(os.path.abspath(str(p)))
+
+
+def _try_relative_to(path: Path | str, root: Path | str) -> Optional[Path]:
+    """Windows-safe, case-insensitive relative path helper. Returns None if outside `root`."""
+    try:
+        abs_p = os.path.abspath(str(path))
+        abs_r = os.path.abspath(str(root))
+        common = os.path.commonpath([os.path.normcase(abs_p), os.path.normcase(abs_r)])
+        if common != os.path.normcase(abs_r):
+            return None
+        rel_str = os.path.relpath(abs_p, abs_r)
+        if not rel_str or rel_str == "." or rel_str.startswith(".."):
+            return None
+        return Path(rel_str)
+    except Exception:
+        return None
+
+
+def _atomic_copy_file_verified(src: Path, dst: Path) -> Path:
+    """Cross-drive-safe atomic copy: copies `src` into a temp file in `dst.parent`,
+    verifies exact byte size, and atomically replaces `dst`.
+    """
+    src_p = Path(src)
+    dst_p = Path(dst)
+    dst_p.parent.mkdir(parents=True, exist_ok=True)
+    tmp_p = dst_p.with_name(f".{dst_p.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    try:
+        shutil.copy2(str(src_p), str(tmp_p))
+        src_size = src_p.stat().st_size
+        tmp_size = tmp_p.stat().st_size
+        if tmp_size != src_size:
+            raise IOError(f"Size mismatch copying {src_p} ({src_size}B) -> {tmp_p} ({tmp_size}B)")
+        os.replace(str(tmp_p), str(dst_p))
+        return dst_p
+    except Exception:
+        try:
+            if tmp_p.exists():
+                tmp_p.unlink()
+        except Exception:
+            pass
+        raise
+
+
+def _prune_empty_dirs_upward(start_dir: Path, stop_at: Optional[Path] = None) -> int:
+    """Removes empty directories upward from `start_dir`, stopping before `stop_at`."""
+    removed = 0
+    stop_norm = _norm_abs_path(stop_at) if stop_at is not None else None
+    cur = Path(start_dir)
+    while True:
+        cur_norm = _norm_abs_path(cur)
+        if stop_norm is not None and cur_norm == stop_norm:
+            break
+        if cur == cur.parent:
+            break
+        try:
+            if not cur.is_dir():
+                break
+            if any(cur.iterdir()):
+                break
+            cur.rmdir()
+            removed += 1
+        except Exception:
+            break
+        cur = cur.parent
+    return removed
+
+
+def get_legacy_local_raw_original_path(image_path: Path | str) -> Path:
+    """Returns the legacy sibling `<parent>/_Raw_Originals/<filename>` backup path."""
     p = Path(image_path)
     return p.parent / RAW_ORIGINALS_DIRNAME / p.name
 
 
-def has_raw_original_backup(image_path: Optional[Path | str]) -> bool:
-    """Returns True if an untouched raw-original backup exists for `image_path`."""
+def get_raw_original_path(
+    image_path: Path | str,
+    archive_root: Optional[Path | str] = None,
+) -> Path:
+    """Returns the canonical Archive `_Raw_Originals` backup path for a card image,
+    mirroring paths from both `TABULAS_SET_LIBRARY_DIR` (`SetLibrary/...`) and
+    `CARDS_BASE_DIR` (`Base/...`), or `_external/<parent>_<sha1_8>/` for external folders.
+    """
+    arc_root = Path(archive_root) if archive_root is not None else _cfg.get_raw_originals_archive_root()
+    p = Path(image_path)
+
+    rel_sl = _try_relative_to(p, _cfg.get_live_set_library_root())
+    if rel_sl is not None:
+        return arc_root / "SetLibrary" / rel_sl
+
+    rel_base = _try_relative_to(p, _cfg.get_live_base_dir())
+    if rel_base is not None:
+        return arc_root / "Base" / rel_base
+
+    abs_parent = str(Path(os.path.abspath(str(p))).parent).replace("\\", "/").lower()
+    sha1_8 = hashlib.sha1(abs_parent.encode("utf-8")).hexdigest()[:8]
+    parent_label = _cfg.sanitize_filename_part(p.parent.name or "root")
+    return arc_root / "_external" / f"{parent_label}_{sha1_8}" / p.name
+
+
+def resolve_existing_raw_original_path(
+    image_path: Optional[Path | str],
+    archive_root: Optional[Path | str] = None,
+) -> Optional[Path]:
+    """Resolves an existing raw original backup, checking Archive first and falling
+    back to legacy sibling `<parent>/_Raw_Originals/<filename>` if present.
+    """
     if image_path is None:
-        return False
+        return None
     s = str(image_path).strip()
     if not s:
-        return False
+        return None
     try:
-        return get_raw_original_path(s).is_file()
+        arc_p = get_raw_original_path(s, archive_root=archive_root)
+        if arc_p.is_file():
+            return arc_p
+        leg_p = get_legacy_local_raw_original_path(s)
+        if leg_p.is_file():
+            return leg_p
     except Exception:
-        return False
+        return None
+    return None
 
 
-def ensure_raw_original_backup(image_path: Path | str) -> Path:
-    """Stores the untouched full-frame scan once into sibling `_Raw_Originals/` before
-    any crop or rotation. NEVER overwrites an existing raw backup.
-    Uses `shutil.copy2` into an atomic temp file + `os.replace` for zero re-encoding.
+def has_raw_original_backup(image_path: Optional[Path | str]) -> bool:
+    """Returns True if an untouched raw-original backup exists for `image_path`."""
+    return resolve_existing_raw_original_path(image_path) is not None
+
+
+def ensure_raw_original_backup(
+    image_path: Path | str,
+    force_overwrite: bool = False,
+) -> Path:
+    """Stores the untouched full-frame scan into `TABULAS_ARCHIVE_DIR/_Raw_Originals/...`.
+    When `force_overwrite=False`, never overwrites an existing Archive backup and prefers
+    an existing legacy local `_Raw_Originals` file over the working image.
+    When `force_overwrite=True`, overwrites the Archive copy and removes any stale legacy local copy.
     """
     src = Path(image_path)
-    raw_p = get_raw_original_path(src)
-    if raw_p.is_file():
-        return raw_p
+    arc_p = get_raw_original_path(src)
+    leg_p = get_legacy_local_raw_original_path(src)
+
+    if not force_overwrite:
+        if arc_p.is_file():
+            return arc_p
+        copy_src = leg_p if leg_p.is_file() else src
+        if copy_src.is_file():
+            _atomic_copy_file_verified(copy_src, arc_p)
+        return arc_p
+
     if src.is_file():
-        raw_p.parent.mkdir(parents=True, exist_ok=True)
-        tmp_p = raw_p.with_name(f".{raw_p.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+        _atomic_copy_file_verified(src, arc_p)
+    if leg_p.is_file() and _norm_abs_path(leg_p) != _norm_abs_path(arc_p):
         try:
-            shutil.copy2(str(src), str(tmp_p))
-            os.replace(str(tmp_p), str(raw_p))
+            leg_p.unlink()
+            _prune_empty_dirs_upward(leg_p.parent, stop_at=src.parent)
         except Exception:
-            try:
-                if tmp_p.exists():
-                    tmp_p.unlink()
-            except Exception:
-                pass
-            raise
-    return raw_p
+            pass
+    return arc_p
 
 
 def revert_card_image_to_original(image_path: Path | str) -> dict:
-    """Atomically restores a working card image from sibling `_Raw_Originals/` while
-    keeping the raw backup intact for future reverts.
+    """Atomically restores a working card image from `_Raw_Originals` (Archive or legacy)
+    while keeping the raw backup intact for future reverts.
     """
     dst = Path(image_path)
-    raw_p = get_raw_original_path(dst)
-    if not raw_p.is_file():
+    raw_p = resolve_existing_raw_original_path(dst)
+    if raw_p is None or not raw_p.is_file():
+        expected_p = get_raw_original_path(dst)
         return {
             "success": False,
             "reverted": False,
-            "error": f"No raw original backup found at {raw_p}",
+            "error": f"No raw original backup found at {expected_p}",
             "path": str(dst),
-            "raw_path": str(raw_p),
+            "raw_path": str(expected_p),
             "has_raw_original": False,
         }
-    raw_bytes = raw_p.read_bytes()
-    _cfg.atomic_write_bytes(dst, lambda tmp_p: tmp_p.write_bytes(raw_bytes))
+    _atomic_copy_file_verified(raw_p, dst)
     w, h = 0, 0
     try:
         with Image.open(dst) as im:
@@ -108,6 +226,253 @@ def revert_card_image_to_original(image_path: Path | str) -> dict:
         "has_raw_original": True,
         "width": w,
         "height": h,
+    }
+
+
+def relocate_raw_original_backup(
+    old_image_path: Path | str,
+    new_image_path: Path | str,
+    remove_source: bool = True,
+) -> Optional[Path]:
+    """Moves or copies a card's raw original backup from `old_image_path` to `new_image_path`
+    under `TABULAS_ARCHIVE_DIR/_Raw_Originals/`, verifying size before removing the source
+    and pruning empty `_Raw_Originals` directories.
+    """
+    src_raw = resolve_existing_raw_original_path(old_image_path)
+    if src_raw is None or not src_raw.is_file():
+        return None
+    dst_raw = get_raw_original_path(new_image_path)
+    if _norm_abs_path(src_raw) == _norm_abs_path(dst_raw):
+        return dst_raw
+
+    _atomic_copy_file_verified(src_raw, dst_raw)
+    if remove_source:
+        try:
+            if dst_raw.is_file() and dst_raw.stat().st_size == src_raw.stat().st_size:
+                src_raw.unlink()
+                arc_root = _cfg.get_raw_originals_archive_root()
+                if _try_relative_to(src_raw, arc_root) is not None:
+                    _prune_empty_dirs_upward(src_raw.parent, stop_at=arc_root)
+                elif src_raw.parent.name == RAW_ORIGINALS_DIRNAME:
+                    _prune_empty_dirs_upward(src_raw.parent, stop_at=Path(old_image_path).parent)
+                # Also clean up duplicate legacy local backup if src_raw came from Archive
+                leg_old = get_legacy_local_raw_original_path(old_image_path)
+                if leg_old.is_file() and _norm_abs_path(leg_old) != _norm_abs_path(dst_raw):
+                    if leg_old.stat().st_size == dst_raw.stat().st_size:
+                        leg_old.unlink()
+                        _prune_empty_dirs_upward(leg_old.parent, stop_at=Path(old_image_path).parent)
+        except Exception:
+            pass
+    return dst_raw
+
+
+def prune_empty_raw_originals_for_dir(working_dir: Path | str) -> int:
+    """Prunes empty mirrored `_Raw_Originals` folders in Archive (and any empty local
+    `<working_dir>/_Raw_Originals`) after batch commit or rename.
+    """
+    removed = 0
+    try:
+        wd = Path(working_dir)
+        arc_root = _cfg.get_raw_originals_archive_root()
+        mirrored_dir = get_raw_original_path(wd / "__placeholder__").parent
+        if _try_relative_to(mirrored_dir, arc_root) is not None:
+            removed += _prune_empty_dirs_upward(mirrored_dir, stop_at=arc_root)
+        leg_dir = wd / RAW_ORIGINALS_DIRNAME
+        if leg_dir.is_dir():
+            removed += _prune_empty_dirs_upward(leg_dir, stop_at=wd)
+    except Exception:
+        pass
+    return removed
+
+
+def _format_bytes_mb(num_bytes: int) -> float:
+    return round(float(max(0, num_bytes)) / (1024.0 * 1024.0), 3)
+
+
+def migrate_legacy_raw_originals_to_archive(
+    search_roots: Optional[list[Path | str]] = None,
+    archive_root: Optional[Path | str] = None,
+    dry_run: bool = True,
+) -> dict:
+    """Scans `TABULAS_SET_LIBRARY_DIR` and `CARDS_BASE_DIR` (or `search_roots`) for legacy
+    `<parent>/_Raw_Originals/<filename>` directories and safely migrates all files into
+    `TABULAS_ARCHIVE_DIR/_Raw_Originals` with size verification, deduplication, and
+    conflict protection.
+    """
+    arc_root = Path(archive_root) if archive_root is not None else _cfg.get_raw_originals_archive_root()
+    arc_norm = _norm_abs_path(arc_root)
+
+    if search_roots is None:
+        raw_candidates: list[Path] = [_cfg.get_live_set_library_root(), _cfg.get_live_base_dir()]
+    else:
+        raw_candidates = [Path(r) for r in search_roots if r is not None and str(r).strip()]
+
+    # Filter existing directories outside archive_root and deduplicate nested/identical roots
+    unique_candidates: list[Path] = []
+    seen_root_norms: set[str] = set()
+    for cand in raw_candidates:
+        if not cand.exists() or not cand.is_dir():
+            continue
+        cn = _norm_abs_path(cand)
+        if cn in seen_root_norms:
+            continue
+        if cn == arc_norm or _try_relative_to(cand, arc_root) is not None:
+            continue
+        seen_root_norms.add(cn)
+        unique_candidates.append(cand)
+
+    unique_candidates.sort(key=lambda p: len(os.path.abspath(str(p))))
+    deduped_roots: list[Path] = []
+    for cand in unique_candidates:
+        if any(_try_relative_to(cand, existing) is not None for existing in deduped_roots):
+            continue
+        deduped_roots.append(cand)
+
+    roots_scanned = [str(r) for r in deduped_roots]
+    folders_found = 0
+    files_to_move = 0
+    files_already_in_archive = 0
+    files_moved = 0
+    files_deduplicated = 0
+    files_skipped_conflict = 0
+    folders_removed = 0
+    total_bytes = 0
+    bytes_freed = 0
+    sample_mappings: list[dict[str, Any]] = []
+    errors: list[str] = []
+    seen_raw_dirs: set[str] = set()
+    seen_files: set[str] = set()
+
+    skip_dir_names = {".git", ".venv", "node_modules", "__pycache__"}
+
+    for root in deduped_roots:
+        for cur_root, dirnames, _ in os.walk(str(root), topdown=True):
+            cur_path = Path(cur_root)
+            # Prune archive_root and VCS/env dirs from traversal
+            kept_dirs: list[str] = []
+            raw_dirs_here: list[Path] = []
+            for dname in dirnames:
+                d_path = cur_path / dname
+                d_norm = _norm_abs_path(d_path)
+                if d_norm == arc_norm or _try_relative_to(d_path, arc_root) is not None:
+                    continue
+                if dname in skip_dir_names:
+                    continue
+                if dname == RAW_ORIGINALS_DIRNAME:
+                    raw_dirs_here.append(d_path)
+                    continue
+                kept_dirs.append(dname)
+            dirnames[:] = kept_dirs
+
+            for raw_dir in raw_dirs_here:
+                raw_dir_norm = _norm_abs_path(raw_dir)
+                if raw_dir_norm in seen_raw_dirs:
+                    continue
+                seen_raw_dirs.add(raw_dir_norm)
+                folders_found += 1
+
+                try:
+                    entries = sorted(raw_dir.iterdir(), key=lambda x: x.name.lower())
+                except Exception as exc:
+                    errors.append(f"Failed listing {raw_dir}: {exc}")
+                    continue
+
+                for src_file in entries:
+                    if not src_file.is_file():
+                        continue
+                    src_norm = _norm_abs_path(src_file)
+                    if src_norm in seen_files:
+                        continue
+                    seen_files.add(src_norm)
+
+                    working_img = raw_dir.parent / src_file.name
+                    target = get_raw_original_path(working_img, archive_root=arc_root)
+                    if _norm_abs_path(target) == src_norm:
+                        continue
+
+                    try:
+                        src_size = int(src_file.stat().st_size)
+                    except Exception as exc:
+                        errors.append(f"Stat failed for {src_file}: {exc}")
+                        continue
+
+                    target_exists = target.is_file()
+                    target_size = int(target.stat().st_size) if target_exists else -1
+
+                    if dry_run:
+                        if not target_exists:
+                            files_to_move += 1
+                            total_bytes += src_size
+                            status = "move"
+                        elif target_size == src_size:
+                            files_already_in_archive += 1
+                            total_bytes += src_size
+                            status = "deduplicate"
+                        else:
+                            files_skipped_conflict += 1
+                            status = "conflict"
+                        if len(sample_mappings) < 25:
+                            sample_mappings.append({
+                                "source": str(src_file),
+                                "target": str(target),
+                                "bytes": src_size,
+                                "status": status,
+                            })
+                    else:
+                        try:
+                            if not target_exists:
+                                _atomic_copy_file_verified(src_file, target)
+                                if not target.is_file() or target.stat().st_size != src_size:
+                                    raise IOError(f"Post-copy verification failed for {target}")
+                                src_file.unlink()
+                                files_moved += 1
+                                bytes_freed += src_size
+                            elif target_size == src_size:
+                                src_file.unlink()
+                                files_deduplicated += 1
+                                bytes_freed += src_size
+                            else:
+                                files_skipped_conflict += 1
+                        except Exception as exc:
+                            errors.append(f"Migration failed for {src_file} -> {target}: {exc}")
+
+                if not dry_run:
+                    try:
+                        if raw_dir.is_dir() and not any(raw_dir.iterdir()):
+                            raw_dir.rmdir()
+                            folders_removed += 1
+                    except Exception as exc:
+                        errors.append(f"Failed removing empty folder {raw_dir}: {exc}")
+
+    if dry_run:
+        return {
+            "success": len(errors) == 0,
+            "dry_run": True,
+            "roots_scanned": roots_scanned,
+            "folders_found": folders_found,
+            "files_to_move": files_to_move,
+            "files_already_in_archive": files_already_in_archive,
+            "files_skipped_conflict": files_skipped_conflict,
+            "total_bytes": total_bytes,
+            "total_mb": _format_bytes_mb(total_bytes),
+            "archive_root": str(arc_root),
+            "sample_mappings": sample_mappings,
+            "errors": errors,
+        }
+
+    return {
+        "success": len(errors) == 0,
+        "dry_run": False,
+        "roots_scanned": roots_scanned,
+        "folders_found": folders_found,
+        "files_moved": files_moved,
+        "files_deduplicated": files_deduplicated,
+        "files_skipped_conflict": files_skipped_conflict,
+        "folders_removed": folders_removed,
+        "bytes_freed": bytes_freed,
+        "mb_freed": _format_bytes_mb(bytes_freed),
+        "archive_root": str(arc_root),
+        "errors": errors,
     }
 
 
@@ -999,7 +1364,7 @@ def apply_grading_uniform_crop(
 
     for sk, sp in valid_sides:
         raw_p = ensure_raw_original_backup(sp)
-        src_p = raw_p if raw_p.is_file() else sp
+        src_p = resolve_existing_raw_original_path(sp) or (raw_p if raw_p.is_file() else sp)
         side_outer = explicit_outer if (len(valid_sides) == 1 or side_norm == sk) else None
         with Image.open(src_p) as src_im:
             cropped_img, c_meta = apply_uniform_card_crop(

@@ -6,10 +6,10 @@ from pathlib import Path
 from typing import Any, Optional
 
 CHANGELOG_JSON_PATH = Path(__file__).resolve().parent.parent / "CHANGELOG.json"
-DEFAULT_FALLBACK_VERSION = "0.27.0-beta.9"
+DEFAULT_FALLBACK_VERSION = "0.27.0-beta.10"
 DEFAULT_FALLBACK_DATE = "2026-12-02"
 DEFAULT_FALLBACK_TITLE = (
-    "Sprint C: Multi-Token Search & Extended Paging, Dedicated Dev Tools, Notification Hygiene, Clickable Lot Details & Inventory Value Analytics"
+    "Archive-Backed _Raw_Originals Relocation, Multi-Root Migrator, Market-Data Scope Hotfix & Startup Updater Version Reconciliation"
 )
 
 _PRE_STAGE_RANKS = {

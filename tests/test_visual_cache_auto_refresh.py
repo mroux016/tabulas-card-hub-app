@@ -233,10 +233,12 @@ def test_batch_uniform_crop_default_opt_out_and_logging(tmp_path: Path, monkeypa
     assert len(crop_calls) == 2
     df1 = res1[1]
     assert len(df1) == 1
+    import Core.image_deskew as ideskew
     out_b1 = env["batches_dir"] / "Batch_Default_Crop"
-    assert (out_b1 / "_Raw_Originals").exists()
-    assert any((out_b1 / "_Raw_Originals").iterdir())
     saved_f = out_b1 / df1.iloc[0]["Front_File"]
+    assert not (out_b1 / "_Raw_Originals").exists()
+    assert ideskew.has_raw_original_backup(saved_f)
+    assert ideskew.get_raw_original_path(saved_f).is_file()
     with Image.open(saved_f) as im_out:
         assert im_out.size == (380, 540)
 

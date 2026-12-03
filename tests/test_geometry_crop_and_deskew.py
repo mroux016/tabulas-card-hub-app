@@ -467,7 +467,7 @@ def test_uniform_revertible_crop_raw_backup_and_non_degrading_recrop(isolated_en
 
     raw_f = ideskew.get_raw_original_path(f_path)
     raw_b = ideskew.get_raw_original_path(b_path)
-    assert raw_f.parent.name == ideskew.RAW_ORIGINALS_DIRNAME
+    assert ideskew.RAW_ORIGINALS_DIRNAME in raw_f.parts
     assert raw_f.read_bytes() == orig_f_bytes
     assert raw_b.read_bytes() == orig_b_bytes
     assert f_path.read_bytes() != orig_f_bytes

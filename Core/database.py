@@ -204,30 +204,23 @@ def _carry_raw_original_image(
     move_file: bool = True,
 ) -> bool:
     """
-    Carries a card's untouched `_Raw_Originals/<filename>` backup from `src_dir`
-    to `dst_dir / "_Raw_Originals" / dst_filename` when present.
-    Creates `_Raw_Originals/` if needed and never raises or fails commit if absent.
+    Relocates or copies a card's untouched `_Raw_Originals` backup from `src_dir / src_filename`
+    to `dst_dir / dst_filename` inside `TABULAS_ARCHIVE_DIR/_Raw_Originals/` (falling back
+    seamlessly to any legacy local `_Raw_Originals` file). Never raises or fails commit if absent.
     """
     try:
         src_fn = str(src_filename or "").strip()
         dst_fn = str(dst_filename or "").strip()
         if not src_fn or not dst_fn:
             return False
-        raw_src = Path(src_dir) / "_Raw_Originals" / src_fn
-        if not raw_src.exists() or not raw_src.is_file():
-            return False
-        raw_dst_dir = Path(dst_dir) / "_Raw_Originals"
-        raw_dst_dir.mkdir(parents=True, exist_ok=True)
-        raw_dst = raw_dst_dir / dst_fn
-        try:
-            if raw_dst.exists() and raw_dst.resolve() == raw_src.resolve():
-                return True
-        except Exception:
-            pass
-        if move_file:
-            return _safe_move_file(raw_src, raw_dst)
-        shutil.copy2(str(raw_src), str(raw_dst))
-        return True
+        from Core.image_deskew import relocate_raw_original_backup
+
+        res = relocate_raw_original_backup(
+            Path(src_dir) / src_fn,
+            Path(dst_dir) / dst_fn,
+            remove_source=bool(move_file),
+        )
+        return res is not None
     except Exception:
         return False
 
@@ -1783,16 +1776,23 @@ def apply_manifest_overrides_and_rename(
                     _safe_move_file(src_p, tmp_p)
                     temp_moves.append((tmp_p, dst_p))
                 if tag in ("F", "B"):
-                    raw_src_p = batch_dir / "_Raw_Originals" / old_name
-                    if raw_src_p.exists():
-                        raw_tmp_p = batch_dir / "_Raw_Originals" / f"__tmp_rename_{row_idx}_{tag}{tmp_ext}"
-                        raw_dst_p = batch_dir / "_Raw_Originals" / new_name
+                    from Core.image_deskew import get_raw_original_path, resolve_existing_raw_original_path
+                    raw_src_p = resolve_existing_raw_original_path(batch_dir / old_name)
+                    if raw_src_p is not None and raw_src_p.exists():
+                        raw_dst_p = get_raw_original_path(batch_dir / new_name)
+                        raw_dst_p.parent.mkdir(parents=True, exist_ok=True)
+                        raw_tmp_p = raw_dst_p.with_name(f"__tmp_rename_{row_idx}_{tag}{tmp_ext}")
                         _safe_move_file(raw_src_p, raw_tmp_p)
                         temp_moves.append((raw_tmp_p, raw_dst_p))
 
     for tmp_p, dst_p in temp_moves:
         if tmp_p.exists():
             _safe_move_file(tmp_p, dst_p)
+    try:
+        from Core.image_deskew import prune_empty_raw_originals_for_dir
+        prune_empty_raw_originals_for_dir(batch_dir)
+    except Exception:
+        pass
 
     cols_to_drop = [c for c in override_cols if c != "Manual_Override"]
     if cols_to_drop:
@@ -1876,6 +1876,11 @@ def commit_batch_to_inventory(
                         move_file=True,
                     )
                 df.at[row_idx, col_name] = final_fname
+        try:
+            from Core.image_deskew import prune_empty_raw_originals_for_dir
+            prune_empty_raw_originals_for_dir(batch_dir)
+        except Exception:
+            pass
 
     inv_df = load_inventory_df()
     existing_skus = set(inv_df["SKU"].astype(str).tolist())
@@ -2746,6 +2751,11 @@ def commit_batch_to_inventory_v2(
                 if log_cb:
                     log_cb(f"  ⚠️ Archive warning (raw scans): {warn_s}")
 
+        try:
+            from Core.image_deskew import prune_empty_raw_originals_for_dir
+            prune_empty_raw_originals_for_dir(batch_dir)
+        except Exception:
+            pass
         if log_cb:
             log_cb(f"  📦 Archiving committed batch folder -> {eff_processed_archive_dir / batch_name} ...")
         ok_b, dst_b, warn_b = _archive_directory_atomic(batch_dir, eff_processed_archive_dir / batch_name)
@@ -3092,9 +3102,7 @@ def replace_inventory_card_images(
     player_name = str(row.get("Player", "Unknown Player")).strip() or "Unknown Player"
 
     target_set_dir = REVIEWED_CARDS_DIR / sanitize_filename_part(set_name)
-    raw_orig_dir = target_set_dir / "_Raw_Originals"
     target_set_dir.mkdir(parents=True, exist_ok=True)
-    raw_orig_dir.mkdir(parents=True, exist_ok=True)
 
     f_ext = _normalize_image_ext(front_ext, default=".png")
     b_ext = _normalize_image_ext(back_ext, default=".png")
@@ -3109,14 +3117,18 @@ def replace_inventory_card_images(
     final_b = canon_b if back_bytes is not None else (existing_b or canon_b)
     replaced_sides: list[str] = []
 
+    from Core.image_deskew import ensure_raw_original_backup
+
     if front_bytes is not None:
-        atomic_write_bytes(target_set_dir / final_f, lambda tmp_p: tmp_p.write_bytes(front_bytes))
-        atomic_write_bytes(raw_orig_dir / final_f, lambda tmp_p: tmp_p.write_bytes(front_bytes))
+        front_dst = target_set_dir / final_f
+        atomic_write_bytes(front_dst, lambda tmp_p: tmp_p.write_bytes(front_bytes))
+        ensure_raw_original_backup(front_dst, force_overwrite=True)
         replaced_sides.append("front")
 
     if back_bytes is not None:
-        atomic_write_bytes(target_set_dir / final_b, lambda tmp_p: tmp_p.write_bytes(back_bytes))
-        atomic_write_bytes(raw_orig_dir / final_b, lambda tmp_p: tmp_p.write_bytes(back_bytes))
+        back_dst = target_set_dir / final_b
+        atomic_write_bytes(back_dst, lambda tmp_p: tmp_p.write_bytes(back_bytes))
+        ensure_raw_original_backup(back_dst, force_overwrite=True)
         replaced_sides.append("back")
 
     card_is_graded = is_card_graded(row)
@@ -3297,22 +3309,23 @@ def apply_grading_info_to_sku(
     file_updates: dict[str, str] = {}
     if front_bytes is not None or back_bytes is not None:
         target_set_dir = REVIEWED_CARDS_DIR / sanitize_filename_part(set_name)
-        raw_orig_dir = target_set_dir / "_Raw_Originals"
         target_set_dir.mkdir(parents=True, exist_ok=True)
-        raw_orig_dir.mkdir(parents=True, exist_ok=True)
+        from Core.image_deskew import ensure_raw_original_backup
 
         if front_bytes is not None:
             f_ext = _normalize_image_ext(front_ext, default=".png")
             canon_f, _, _ = build_card_image_filenames(set_name, sub_name, cnum_str, player_name, sku_str, ext=f_ext)
-            atomic_write_bytes(target_set_dir / canon_f, lambda tmp_p: tmp_p.write_bytes(front_bytes))
-            atomic_write_bytes(raw_orig_dir / canon_f, lambda tmp_p: tmp_p.write_bytes(front_bytes))
+            front_dst = target_set_dir / canon_f
+            atomic_write_bytes(front_dst, lambda tmp_p: tmp_p.write_bytes(front_bytes))
+            ensure_raw_original_backup(front_dst, force_overwrite=True)
             file_updates["Front_File"] = canon_f
 
         if back_bytes is not None:
             b_ext = _normalize_image_ext(back_ext, default=".png")
             _, canon_b, _ = build_card_image_filenames(set_name, sub_name, cnum_str, player_name, sku_str, ext=b_ext)
-            atomic_write_bytes(target_set_dir / canon_b, lambda tmp_p: tmp_p.write_bytes(back_bytes))
-            atomic_write_bytes(raw_orig_dir / canon_b, lambda tmp_p: tmp_p.write_bytes(back_bytes))
+            back_dst = target_set_dir / canon_b
+            atomic_write_bytes(back_dst, lambda tmp_p: tmp_p.write_bytes(back_bytes))
+            ensure_raw_original_backup(back_dst, force_overwrite=True)
             file_updates["Back_File"] = canon_b
 
     valuation_updates: dict[str, str] = {}

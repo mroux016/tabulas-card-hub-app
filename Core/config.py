@@ -228,6 +228,38 @@ _RAW_SET_LIB_ENV = Path(os.environ.get("TABULAS_SET_LIBRARY_DIR", _DEFAULT_SET_L
 SET_LIBRARY_ROOT = _RAW_SET_LIB_ENV.parent if _RAW_SET_LIB_ENV.name.lower() == "reference_library" else _RAW_SET_LIB_ENV
 LEGACY_SET_TEMPLATES_DIR = BASE_DIR / "Set_Templates"
 
+_INITIAL_BASE_DIR = BASE_DIR
+_INITIAL_ARCHIVE_DIR = ARCHIVE_DIR
+_INITIAL_SET_LIBRARY_ROOT = SET_LIBRARY_ROOT
+
+
+def get_raw_originals_archive_root() -> Path:
+    """Returns `<TABULAS_ARCHIVE_DIR>/_Raw_Originals` dynamically at call time."""
+    if ARCHIVE_DIR != _INITIAL_ARCHIVE_DIR:
+        return Path(ARCHIVE_DIR) / "_Raw_Originals"
+    env_arc = str(os.environ.get("TABULAS_ARCHIVE_DIR") or "").strip()
+    arc_base = Path(env_arc) if env_arc else Path(ARCHIVE_DIR)
+    return arc_base / "_Raw_Originals"
+
+
+def get_live_set_library_root() -> Path:
+    """Returns active `TABULAS_SET_LIBRARY_DIR` root dynamically at call time."""
+    if SET_LIBRARY_ROOT != _INITIAL_SET_LIBRARY_ROOT:
+        return Path(SET_LIBRARY_ROOT)
+    env_sl = str(os.environ.get("TABULAS_SET_LIBRARY_DIR") or "").strip()
+    if env_sl:
+        p = Path(env_sl)
+        return p.parent if p.name.lower() == "reference_library" else p
+    return Path(SET_LIBRARY_ROOT)
+
+
+def get_live_base_dir() -> Path:
+    """Returns active `CARDS_BASE_DIR` root dynamically at call time."""
+    if BASE_DIR != _INITIAL_BASE_DIR:
+        return Path(BASE_DIR)
+    env_b = str(os.environ.get("CARDS_BASE_DIR") or "").strip()
+    return Path(env_b) if env_b else Path(BASE_DIR)
+
 # Singular unified Cache & Daily Logs structure on C:
 CACHE_DIR = BASE_DIR / "Cache"
 CACHE_LIBRARY_DIR = CACHE_DIR / "Library"

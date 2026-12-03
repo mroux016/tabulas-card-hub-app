@@ -570,12 +570,14 @@ def test_replace_inventory_card_images_raw_reruns_corners_and_pregrade(isolated_
     assert calls["corners"] == 1
     assert calls["pregrade"] == 1
 
+    import Core.image_deskew as ideskew
     set_dir = isolated_env.reviewed_dir / cfg.sanitize_filename_part("2024 Topps Chrome")
     card = res["card"]
+    assert not (set_dir / "_Raw_Originals").exists()
     assert (set_dir / card["Front_File"]).read_bytes() == front_bytes
-    assert (set_dir / "_Raw_Originals" / card["Front_File"]).read_bytes() == front_bytes
+    assert ideskew.get_raw_original_path(set_dir / card["Front_File"]).read_bytes() == front_bytes
     assert (set_dir / card["Back_File"]).read_bytes() == back_bytes
-    assert (set_dir / "_Raw_Originals" / card["Back_File"]).read_bytes() == back_bytes
+    assert ideskew.get_raw_original_path(set_dir / card["Back_File"]).read_bytes() == back_bytes
     assert card["Corners_File"] != ""
     assert (set_dir / card["Corners_File"]).exists()
     assert card["Est_Grade"] == "9.5"
@@ -616,9 +618,11 @@ def test_replace_inventory_card_images_graded_skips_corners_and_pregrade(isolate
     assert res["skipped_corner_imaging"] is True
     assert res["card"]["Corners_File"] == ""
 
+    import Core.image_deskew as ideskew
     set_dir = isolated_env.reviewed_dir / cfg.sanitize_filename_part("2024 Topps Chrome")
+    assert not (set_dir / "_Raw_Originals").exists()
     assert (set_dir / res["card"]["Front_File"]).read_bytes() == front_bytes
-    assert (set_dir / "_Raw_Originals" / res["card"]["Front_File"]).read_bytes() == front_bytes
+    assert ideskew.get_raw_original_path(set_dir / res["card"]["Front_File"]).read_bytes() == front_bytes
 
 
 def test_replace_inventory_card_images_validation_errors(isolated_env):
@@ -723,8 +727,10 @@ def test_apply_grading_info_to_sku_without_and_with_images(isolated_env):
     assert card2["Graded_Grade"] == "9.5"
     assert card2["Corners_File"] == ""
 
+    import Core.image_deskew as ideskew
     set_dir = isolated_env.reviewed_dir / cfg.sanitize_filename_part("2024 Topps Chrome")
+    assert not (set_dir / "_Raw_Originals").exists()
     assert (set_dir / card2["Front_File"]).read_bytes() == slab_front
-    assert (set_dir / "_Raw_Originals" / card2["Front_File"]).read_bytes() == slab_front
+    assert ideskew.get_raw_original_path(set_dir / card2["Front_File"]).read_bytes() == slab_front
     assert (set_dir / card2["Back_File"]).read_bytes() == slab_back
-    assert (set_dir / "_Raw_Originals" / card2["Back_File"]).read_bytes() == slab_back
+    assert ideskew.get_raw_original_path(set_dir / card2["Back_File"]).read_bytes() == slab_back
