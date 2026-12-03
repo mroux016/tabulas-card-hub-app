@@ -6,10 +6,10 @@ from pathlib import Path
 from typing import Any, Optional
 
 CHANGELOG_JSON_PATH = Path(__file__).resolve().parent.parent / "CHANGELOG.json"
-DEFAULT_FALLBACK_VERSION = "0.27.0-beta.10"
+DEFAULT_FALLBACK_VERSION = "0.27.0-beta.11"
 DEFAULT_FALLBACK_DATE = "2026-12-02"
 DEFAULT_FALLBACK_TITLE = (
-    "Archive-Backed _Raw_Originals Relocation, Multi-Root Migrator, Market-Data Scope Hotfix & Startup Updater Version Reconciliation"
+    "Deep-Dive Zero-Distortion Crop, Front↔Back Mirroring, Assisted Edge Snap, Session Undo & A/B Physical Frame Editor"
 )
 
 _PRE_STAGE_RANKS = {

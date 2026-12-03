@@ -29,9 +29,330 @@ import numpy as np
 from PIL import Image
 
 import Core.config as _cfg
+from Core.card_geometry import (
+    assisted_snap_card_edges,
+    mirror_geometry_across_card,
+)
 
 MAX_MICRO_ROTATE_DEG = 15.0
 RAW_ORIGINALS_DIRNAME = "_Raw_Originals"
+SESSION_UNDO_DIRNAME = "Session_Undo"
+CACHE_SESSION_SNAPSHOTS_DIR: Optional[Path] = None
+
+
+def rect_xywh_to_xyxy(rect: Any) -> Optional[list[float]]:
+    """Converts normalized `[x, y, w, h]` to `[x1, y1, x2, y2]` clamped to `[0, 1]` at 4dp."""
+    if not (isinstance(rect, (list, tuple)) and len(rect) == 4):
+        return None
+    try:
+        rx, ry, rw, rh = [float(v) for v in rect]
+    except Exception:
+        return None
+    if not all(math.isfinite(v) for v in (rx, ry, rw, rh)):
+        return None
+    if rw <= 0.0 or rh <= 0.0:
+        return None
+    x1 = float(np.clip(rx, 0.0, 1.0))
+    y1 = float(np.clip(ry, 0.0, 1.0))
+    x2 = float(np.clip(rx + rw, 0.0, 1.0))
+    y2 = float(np.clip(ry + rh, 0.0, 1.0))
+    if x2 <= x1 or y2 <= y1:
+        return None
+    return [round(x1, 4), round(y1, 4), round(x2, 4), round(y2, 4)]
+
+
+def rect_xyxy_to_xywh(rect: Any) -> Optional[list[float]]:
+    """Converts normalized `[x1, y1, x2, y2]` to `[x, y, w, h]` clamped to `[0, 1]` at 4dp."""
+    if not (isinstance(rect, (list, tuple)) and len(rect) == 4):
+        return None
+    try:
+        x1, y1, x2, y2 = [float(v) for v in rect]
+    except Exception:
+        return None
+    if not all(math.isfinite(v) for v in (x1, y1, x2, y2)):
+        return None
+    x1 = float(np.clip(x1, 0.0, 1.0))
+    y1 = float(np.clip(y1, 0.0, 1.0))
+    x2 = float(np.clip(x2, 0.0, 1.0))
+    y2 = float(np.clip(y2, 0.0, 1.0))
+    if x2 <= x1 or y2 <= y1:
+        return None
+    return [round(x1, 4), round(y1, 4), round(x2 - x1, 4), round(y2 - y1, 4)]
+
+
+# Backward-compatible alias for callers using short name
+rect_xyxy_to_wh = rect_xyxy_to_xywh
+
+
+def _clean_norm_rect_xyxy(raw_r: Any, *, allow_outside: bool = False) -> Optional[list[float]]:
+    """Validates `[x1, y1, x2, y2]` normalized rect. When `allow_outside=True`, allows
+    controlled expansion outside `[0, 1]` (clamped to `[-0.35, 1.35]`) for edge-expanded manual crops.
+    """
+    if not (isinstance(raw_r, (list, tuple)) and len(raw_r) == 4):
+        return None
+    try:
+        x1, y1, x2, y2 = [float(v) for v in raw_r]
+    except Exception:
+        return None
+    if not all(math.isfinite(v) for v in (x1, y1, x2, y2)):
+        return None
+    lo, hi = (-0.35, 1.35) if allow_outside else (0.0, 1.0)
+    x1 = float(np.clip(x1, lo, hi))
+    y1 = float(np.clip(y1, lo, hi))
+    x2 = float(np.clip(x2, lo, hi))
+    y2 = float(np.clip(y2, lo, hi))
+    if (x2 - x1) < 0.02 or (y2 - y1) < 0.02:
+        return None
+    return [round(x1, 4), round(y1, 4), round(x2, 4), round(y2, 4)]
+
+
+def _normalize_coarse_rot_deg(raw_deg: Any) -> int:
+    try:
+        val = float(raw_deg or 0)
+        if not math.isfinite(val):
+            return 0
+    except Exception:
+        return 0
+    snapped = (int(round(val / 90.0)) * 90) % 360
+    return snapped if snapped in (0, 90, 180, 270) else 0
+
+
+# ==============================================================================
+# DEEP-DIVE SESSION UNDO SNAPSHOT STORE (NEVER MUTATES _Raw_Originals)
+# ==============================================================================
+def _get_session_undo_root() -> Path:
+    if CACHE_SESSION_SNAPSHOTS_DIR is not None:
+        return Path(CACHE_SESSION_SNAPSHOTS_DIR)
+    live_base = _cfg.get_live_base_dir()
+    if _norm_abs_path(live_base) != _norm_abs_path(_cfg.BASE_DIR):
+        return live_base / "Cache" / SESSION_UNDO_DIRNAME
+    return Path(_cfg.CACHE_DIR) / SESSION_UNDO_DIRNAME
+
+
+def _get_session_snapshot_dir(session_id: str, sku: str) -> Path:
+    safe_sid = _cfg.sanitize_filename_part(str(session_id or "").strip()) or "default_session"
+    safe_sku = _cfg.sanitize_filename_part(str(sku or "").strip()) or "unknown_sku"
+    return _get_session_undo_root() / safe_sid / safe_sku
+
+
+def has_deep_dive_session_snapshot(session_id: str, sku: str) -> bool:
+    """Returns True if an active Deep-Dive session undo snapshot exists for `(session_id, sku)`."""
+    if not str(session_id or "").strip() or not str(sku or "").strip():
+        return False
+    snap_dir = _get_session_snapshot_dir(session_id, sku)
+    return (snap_dir / "manifest.json").is_file()
+
+
+def ensure_deep_dive_session_snapshot(
+    session_id: str,
+    sku: str,
+    front_path: Optional[Path | str],
+    back_path: Optional[Path | str],
+    corner_path: Optional[Path | str] = None,
+    diag_path: Optional[Path | str] = None,
+) -> dict:
+    """Idempotently captures a byte-for-byte pre-edit session snapshot for `(session_id, sku)`
+    under `CACHE_DIR/Session_Undo/<safe_session_id>/<safe_sku>/`. Never touches `_Raw_Originals`.
+    """
+    if not str(session_id or "").strip() or not str(sku or "").strip():
+        return {
+            "success": False,
+            "created": False,
+            "existed": False,
+            "snapshot_dir": "",
+            "has_session_snapshot": False,
+            "error": "session_id and sku are required",
+        }
+
+    snap_dir = _get_session_snapshot_dir(session_id, sku)
+    manifest_p = snap_dir / "manifest.json"
+    if manifest_p.is_file():
+        return {
+            "success": True,
+            "created": False,
+            "existed": True,
+            "snapshot_dir": str(snap_dir),
+            "has_session_snapshot": True,
+        }
+
+    snap_dir.mkdir(parents=True, exist_ok=True)
+    slots: list[tuple[str, Optional[Path | str]]] = [
+        ("front", front_path),
+        ("back", back_path),
+        ("corner", corner_path),
+        ("diag", diag_path),
+    ]
+    files_meta: dict[str, dict[str, Any]] = {}
+    seen_targets: dict[str, str] = {}
+
+    for slot_key, raw_p in slots:
+        if raw_p is None or not str(raw_p).strip():
+            files_meta[slot_key] = {"original_path": None, "existed": False, "snapshot_file": None}
+            continue
+        src_p = Path(raw_p)
+        norm_src = _norm_abs_path(src_p)
+        if not src_p.is_file():
+            files_meta[slot_key] = {"original_path": str(src_p), "existed": False, "snapshot_file": None}
+            continue
+        if norm_src in seen_targets:
+            files_meta[slot_key] = {
+                "original_path": str(src_p),
+                "existed": True,
+                "snapshot_file": seen_targets[norm_src],
+                "size_bytes": int(src_p.stat().st_size),
+            }
+            continue
+        ext = src_p.suffix or ".bin"
+        snap_fname = f"{slot_key}{ext}"
+        snap_dst = snap_dir / snap_fname
+        _atomic_copy_file_verified(src_p, snap_dst)
+        seen_targets[norm_src] = snap_fname
+        files_meta[slot_key] = {
+            "original_path": str(src_p),
+            "existed": True,
+            "snapshot_file": snap_fname,
+            "size_bytes": int(src_p.stat().st_size),
+        }
+
+    manifest = {
+        "session_id": str(session_id),
+        "sku": str(sku),
+        "created_at": datetime.now().isoformat(timespec="seconds"),
+        "created_at_epoch": time.time(),
+        "files": files_meta,
+    }
+    _cfg.atomic_write_text(manifest_p, json.dumps(manifest, indent=2), encoding="utf-8")
+    return {
+        "success": True,
+        "created": True,
+        "existed": False,
+        "snapshot_dir": str(snap_dir),
+        "has_session_snapshot": True,
+    }
+
+
+def restore_deep_dive_session_snapshot(session_id: str, sku: str) -> dict:
+    """Atomically restores all snapshotted files for `(session_id, sku)` byte-for-byte,
+    then removes the snapshot directory so `has_deep_dive_session_snapshot` is False afterward.
+    """
+    if not str(session_id or "").strip() or not str(sku or "").strip():
+        return {
+            "success": False,
+            "error": "session_id and sku are required",
+            "restored_files": [],
+            "front_path": None,
+            "back_path": None,
+            "corner_path": None,
+            "diag_path": None,
+            "has_session_snapshot": False,
+        }
+
+    snap_dir = _get_session_snapshot_dir(session_id, sku)
+    manifest_p = snap_dir / "manifest.json"
+    if not manifest_p.is_file():
+        return {
+            "success": False,
+            "error": f"No session snapshot found for session={session_id}, sku={sku}",
+            "restored_files": [],
+            "front_path": None,
+            "back_path": None,
+            "corner_path": None,
+            "diag_path": None,
+            "has_session_snapshot": False,
+        }
+
+    manifest = json.loads(manifest_p.read_text(encoding="utf-8"))
+    files_meta = manifest.get("files") if isinstance(manifest.get("files"), dict) else {}
+
+    restored_files: list[str] = []
+    restored_norms: set[str] = set()
+    slot_paths: dict[str, Optional[str]] = {
+        "front": None,
+        "back": None,
+        "corner": None,
+        "diag": None,
+    }
+
+    for slot_key in ("front", "back", "corner", "diag"):
+        entry = files_meta.get(slot_key)
+        if not isinstance(entry, dict):
+            continue
+        orig_str = entry.get("original_path")
+        slot_paths[slot_key] = str(orig_str) if orig_str else None
+        if not orig_str or not entry.get("existed"):
+            continue
+        snap_fname = entry.get("snapshot_file")
+        if not snap_fname:
+            continue
+        snap_src = snap_dir / snap_fname
+        orig_dst = Path(orig_str)
+        norm_dst = _norm_abs_path(orig_dst)
+        if snap_src.is_file() and norm_dst not in restored_norms:
+            _atomic_copy_file_verified(snap_src, orig_dst)
+            restored_norms.add(norm_dst)
+            restored_files.append(str(orig_dst))
+
+    try:
+        shutil.rmtree(str(snap_dir), ignore_errors=True)
+        _prune_empty_dirs_upward(snap_dir.parent, stop_at=_get_session_undo_root())
+    except Exception:
+        pass
+
+    return {
+        "success": True,
+        "restored_files": restored_files,
+        "front_path": slot_paths["front"],
+        "back_path": slot_paths["back"],
+        "corner_path": slot_paths["corner"],
+        "diag_path": slot_paths["diag"],
+        "has_session_snapshot": has_deep_dive_session_snapshot(session_id, sku),
+    }
+
+
+def prune_stale_session_snapshots(max_age_hours: float = 24.0) -> int:
+    """Removes session undo snapshot directories older than `max_age_hours` and returns count removed."""
+    root = _get_session_undo_root()
+    if not root.is_dir():
+        return 0
+    cutoff = time.time() - max(0.0, float(max_age_hours)) * 3600.0
+    pruned = 0
+    for session_dir in list(root.iterdir()):
+        if not session_dir.is_dir():
+            continue
+        for sku_dir in list(session_dir.iterdir()):
+            if not sku_dir.is_dir():
+                continue
+            man_p = sku_dir / "manifest.json"
+            created_epoch: Optional[float] = None
+            if man_p.is_file():
+                try:
+                    data = json.loads(man_p.read_text(encoding="utf-8"))
+                    if isinstance(data, dict) and data.get("created_at_epoch") is not None:
+                        created_epoch = float(data["created_at_epoch"])
+                except Exception:
+                    created_epoch = None
+                if created_epoch is None:
+                    try:
+                        created_epoch = float(man_p.stat().st_mtime)
+                    except Exception:
+                        created_epoch = None
+            else:
+                try:
+                    created_epoch = float(sku_dir.stat().st_mtime)
+                except Exception:
+                    created_epoch = None
+
+            if created_epoch is not None and created_epoch <= cutoff:
+                try:
+                    shutil.rmtree(str(sku_dir), ignore_errors=True)
+                    pruned += 1
+                except Exception:
+                    pass
+        try:
+            _prune_empty_dirs_upward(session_dir, stop_at=root)
+        except Exception:
+            pass
+    return pruned
 
 
 def _norm_abs_path(p: Path | str) -> str:
@@ -654,6 +975,7 @@ def apply_uniform_card_crop(
         round(cw / float(out_w), 4),
         round(ch / float(out_h), 4),
     ]
+    new_outer_xyxy = rect_xywh_to_xyxy(new_outer) or [0.0, 0.0, 1.0, 1.0]
     return out_img, {
         "card_size": eff_size,
         "orientation": "landscape" if is_landscape else "portrait",
@@ -663,6 +985,7 @@ def apply_uniform_card_crop(
         "orig_size": [int(iw), int(ih)],
         "output_size": [int(out_w), int(out_h)],
         "outer_card_rect": new_outer,
+        "outer_card_rect_norm": new_outer_xyxy,
         "padded": padded,
         "source": box_source,
         "fallback_used": fallback_used,
@@ -782,6 +1105,7 @@ def micro_rotate_card_image(
     img: Image.Image,
     angle_deg: float,
     recrop: bool = True,
+    pad_edge_rotations: bool = True,
 ) -> tuple[Image.Image, dict]:
     """Micro-rotates a card image by `angle_deg` in `[-15.0, +15.0]`.
 
@@ -792,7 +1116,7 @@ def micro_rotate_card_image(
         (zero black triangles).
       - Expands the working canvas during rotation so corners near the image edge are
         never clipped, then recrops cleanly back to a tight-with-margin frame when
-        `recrop=True`.
+        `recrop=True` and `pad_edge_rotations=True`.
     """
     req_deg = float(angle_deg)
     if not math.isfinite(req_deg):
@@ -810,6 +1134,7 @@ def micro_rotate_card_image(
             "applied_angle_deg": 0.0,
             "rotated": False,
             "recropped": bool(recrop),
+            "padded": False,
             "bg_rgb": list(bg_rgb),
             "orig_size": [int(w), int(h)],
             "expanded_size": [int(w), int(h)],
@@ -820,8 +1145,8 @@ def micro_rotate_card_image(
     rad = math.radians(abs(applied_deg))
     cos_a = abs(math.cos(rad))
     sin_a = abs(math.sin(rad))
-    exp_w = max(w, int(math.ceil(w * cos_a + h * sin_a)))
-    exp_h = max(h, int(math.ceil(h * cos_a + w * sin_a)))
+    exp_w = max(w, int(math.ceil(w * cos_a + h * sin_a))) if pad_edge_rotations else w
+    exp_h = max(h, int(math.ceil(h * cos_a + w * sin_a))) if pad_edge_rotations else h
 
     # OpenCV getRotationMatrix2D uses positive angles for CCW; negate for CW (CSS parity).
     mat = cv2.getRotationMatrix2D((w * 0.5, h * 0.5), -applied_deg, 1.0)
@@ -837,13 +1162,14 @@ def micro_rotate_card_image(
         borderValue=(float(bg_rgb[0]), float(bg_rgb[1]), float(bg_rgb[2])),
     )
 
-    if not recrop:
+    if (not recrop) or (not pad_edge_rotations):
         out_img = Image.fromarray(expanded, mode="RGB")
         return out_img, {
             "requested_angle_deg": req_deg,
             "applied_angle_deg": applied_deg,
             "rotated": True,
             "recropped": False,
+            "padded": bool(exp_w > w or exp_h > h),
             "bg_rgb": list(bg_rgb),
             "orig_size": [int(w), int(h)],
             "expanded_size": [int(exp_w), int(exp_h)],
@@ -856,13 +1182,14 @@ def micro_rotate_card_image(
     cy1 = max(0, int(round((exp_h - h) * 0.5)))
     cx2 = min(exp_w, cx1 + w)
     cy2 = min(exp_h, cy1 + h)
+    padded_for_edge = False
 
     fg_bbox = _detect_foreground_bbox(expanded, bg_rgb, bg_mad)
     if fg_bbox is not None:
         fx1, fy1, fx2, fy2 = fg_bbox
         fw = fx2 - fx1
         fh = fy2 - fy1
-        if fw >= int(w * 0.35) and fh >= int(h * 0.35):
+        if fw >= int(w * 0.15) and fh >= int(h * 0.15):
             pad_x = max(6, int(round(fw * 0.025)))
             pad_y = max(6, int(round(fh * 0.025)))
             req_x1 = max(0, fx1 - pad_x)
@@ -874,6 +1201,7 @@ def micro_rotate_card_image(
 
             # Expand/shift only if the card + margin would clip against the centered (W, H) frame.
             if req_x1 < cx1 or req_x2 > cx2 or req_y1 < cy1 or req_y2 > cy2:
+                padded_for_edge = True
                 scale = max(1.0, req_w / float(max(1, w)), req_h / float(max(1, h)))
                 target_w = min(exp_w, max(req_w, int(math.ceil(w * scale))))
                 target_h = min(exp_h, max(req_h, int(math.ceil(h * scale))))
@@ -896,6 +1224,7 @@ def micro_rotate_card_image(
         "applied_angle_deg": applied_deg,
         "rotated": True,
         "recropped": True,
+        "padded": bool(padded_for_edge or out_img.width > w or out_img.height > h),
         "bg_rgb": list(bg_rgb),
         "orig_size": [int(w), int(h)],
         "expanded_size": [int(exp_w), int(exp_h)],
@@ -949,6 +1278,300 @@ def _clean_norm_rect(raw_r: Any) -> Optional[list[float]]:
     return [round(rx, 4), round(ry, 4), round(rw, 4), round(rh, 4)]
 
 
+def render_non_destructive_card_transform(
+    image_path: Path | str | Image.Image,
+    *,
+    coarse_rot_deg: int = 0,
+    straighten_deg: float = 0.0,
+    crop_mode: str = "none",
+    manual_crop_box_norm: Optional[list[float]] = None,
+    outer_card_rect_norm: Optional[list[float]] = None,
+    margin_ratio: float = 0.055,
+    pad_edge_rotations: bool = True,
+    card_size: str = "auto",
+    expand_manual_border: bool = True,
+    save_to_path: Optional[Path | str] = None,
+) -> dict:
+    """Non-destructive unified transform renderer.
+
+    Always composes deterministically from the untouched `_Raw_Originals` backup
+    (when `image_path` is a file path with an existing backup) in strict order:
+      1. `coarse_rot_deg` (`0 | 90 | 180 | 270` CW lossless quarter-turn)
+      2. `straighten_deg` (fine CW rotation with edge-safe scanner-bed padding)
+      3. `crop_mode` (`"none"` | `"auto"` | `"manual"`)
+
+    Strict 1:1 pixel aspect-ratio invariant: NEVER non-uniformly scales or stretches
+    pixels (only lossless quarter-turns, rigid rotations, integer crops, and uniform-RGB
+    scanner-bed padding).
+    """
+    from Core.card_geometry import detect_card_size_class
+
+    source_path_str = ""
+    if isinstance(image_path, Image.Image):
+        base_img = image_path.convert("RGB")
+    else:
+        img_p = Path(image_path)
+        raw_p = resolve_existing_raw_original_path(img_p)
+        src_p = raw_p if (raw_p is not None and raw_p.is_file()) else img_p
+        source_path_str = str(src_p)
+        with Image.open(src_p) as im_fh:
+            base_img = im_fh.convert("RGB")
+            base_img.load()
+
+    orig_w, orig_h = int(base_img.width), int(base_img.height)
+
+    # 1. Coarse lossless 90-deg CW quarter-turn (matches Tabulas rotation convention)
+    norm_coarse = _normalize_coarse_rot_deg(coarse_rot_deg)
+    if norm_coarse == 90:
+        working_img = base_img.transpose(Image.Transpose.ROTATE_270)
+    elif norm_coarse == 180:
+        working_img = base_img.transpose(Image.Transpose.ROTATE_180)
+    elif norm_coarse == 270:
+        working_img = base_img.transpose(Image.Transpose.ROTATE_90)
+    else:
+        working_img = base_img.copy()
+
+    # 2. Fine straighten rotation with edge-safe scanner-bed padding
+    try:
+        s_req = float(straighten_deg or 0.0)
+    except Exception:
+        s_req = 0.0
+    if not math.isfinite(s_req):
+        s_req = 0.0
+    applied_straighten = round(float(np.clip(s_req, -MAX_MICRO_ROTATE_DEG, MAX_MICRO_ROTATE_DEG)), 4)
+
+    padded = False
+    if abs(applied_straighten) >= 1e-4:
+        working_img, rot_meta = micro_rotate_card_image(
+            working_img,
+            applied_straighten,
+            recrop=True,
+            pad_edge_rotations=bool(pad_edge_rotations),
+        )
+        padded = bool(padded or rot_meta.get("padded", False))
+
+    rot_w, rot_h = max(1, int(working_img.width)), max(1, int(working_img.height))
+
+    # 3. Aspect-preserving crop stage
+    mode = str(crop_mode or "none").strip().lower()
+    if mode not in ("none", "auto", "manual"):
+        mode = "none"
+
+    req_size = str(card_size or "auto").strip().lower()
+    if req_size not in ("standard", "mini", "oversized", "auto"):
+        req_size = "auto"
+
+    clean_outer_in = _clean_norm_rect_xyxy(outer_card_rect_norm, allow_outside=False)
+    eff_card_size = req_size if req_size != "auto" else "standard"
+    crop_box_px = [0, 0, rot_w, rot_h]
+
+    if mode == "auto":
+        outer_xywh_in = rect_xyxy_to_xywh(clean_outer_in) if clean_outer_in is not None else None
+        out_img, c_meta = apply_uniform_card_crop(
+            working_img,
+            card_size=req_size,
+            outer_card_rect=outer_xywh_in,
+            margin_ratio=float(margin_ratio),
+        )
+        crop_box_px = list(c_meta["crop_box_px"])
+        out_outer_xywh = list(c_meta["outer_card_rect"])
+        out_outer_xyxy = rect_xywh_to_xyxy(out_outer_xywh) or [0.0, 0.0, 1.0, 1.0]
+        eff_card_size = str(c_meta.get("card_size") or eff_card_size)
+        padded = bool(padded or c_meta.get("padded", False))
+    elif mode == "manual":
+        clean_man = _clean_norm_rect_xyxy(manual_crop_box_norm, allow_outside=bool(expand_manual_border))
+        if clean_man is None:
+            out_img = working_img
+            crop_box_px = [0, 0, rot_w, rot_h]
+            out_outer_xyxy = clean_outer_in or [0.0, 0.0, 1.0, 1.0]
+            out_outer_xywh = rect_xyxy_to_xywh(out_outer_xyxy) or [0.0, 0.0, 1.0, 1.0]
+        else:
+            mx1, my1, mx2, my2 = clean_man
+            tx1 = int(round(mx1 * rot_w))
+            ty1 = int(round(my1 * rot_h))
+            tx2 = int(round(mx2 * rot_w))
+            ty2 = int(round(my2 * rot_h))
+            if not expand_manual_border:
+                tx1 = max(0, min(rot_w - 1, tx1))
+                ty1 = max(0, min(rot_h - 1, ty1))
+                tx2 = max(tx1 + 1, min(rot_w, tx2))
+                ty2 = max(ty1 + 1, min(rot_h, ty2))
+            if (tx2 - tx1) < 16 or (ty2 - ty1) < 16:
+                tx1, ty1, tx2, ty2 = 0, 0, rot_w, rot_h
+
+            out_w_m = max(1, tx2 - tx1)
+            out_h_m = max(1, ty2 - ty1)
+            needs_pad = bool(tx1 < 0 or ty1 < 0 or tx2 > rot_w or ty2 > rot_h)
+            if not needs_pad:
+                out_img = working_img.crop((tx1, ty1, tx2, ty2))
+            else:
+                arr_w = np.asarray(working_img, dtype=np.uint8)
+                bg_rgb, _ = _sample_perimeter_background_rgb(arr_w)
+                canvas = np.empty((out_h_m, out_w_m, 3), dtype=np.uint8)
+                canvas[:, :, 0] = bg_rgb[0]
+                canvas[:, :, 1] = bg_rgb[1]
+                canvas[:, :, 2] = bg_rgb[2]
+                sx1 = max(0, tx1)
+                sy1 = max(0, ty1)
+                sx2 = min(rot_w, tx2)
+                sy2 = min(rot_h, ty2)
+                dx1 = sx1 - tx1
+                dy1 = sy1 - ty1
+                dx2 = dx1 + (sx2 - sx1)
+                dy2 = dy1 + (sy2 - sy1)
+                if sx2 > sx1 and sy2 > sy1:
+                    canvas[dy1:dy2, dx1:dx2] = arr_w[sy1:sy2, sx1:sx2]
+                out_img = Image.fromarray(canvas, mode="RGB")
+                padded = True
+
+            crop_box_px = [int(tx1), int(ty1), int(tx2), int(ty2)]
+            if clean_outer_in is not None:
+                ox1_px = clean_outer_in[0] * rot_w
+                oy1_px = clean_outer_in[1] * rot_h
+                ox2_px = clean_outer_in[2] * rot_w
+                oy2_px = clean_outer_in[3] * rot_h
+                nx1 = float(np.clip((ox1_px - tx1) / float(out_w_m), 0.0, 1.0))
+                ny1 = float(np.clip((oy1_px - ty1) / float(out_h_m), 0.0, 1.0))
+                nx2 = float(np.clip((ox2_px - tx1) / float(out_w_m), 0.0, 1.0))
+                ny2 = float(np.clip((oy2_px - ty1) / float(out_h_m), 0.0, 1.0))
+                if nx2 > nx1 + 0.02 and ny2 > ny1 + 0.02:
+                    out_outer_xyxy = [round(nx1, 4), round(ny1, 4), round(nx2, 4), round(ny2, 4)]
+                else:
+                    out_outer_xyxy = [0.0, 0.0, 1.0, 1.0]
+            else:
+                out_outer_xyxy = [0.0, 0.0, 1.0, 1.0]
+            out_outer_xywh = rect_xyxy_to_xywh(out_outer_xyxy) or [0.0, 0.0, 1.0, 1.0]
+            if req_size == "auto":
+                sz_info = detect_card_size_class(out_img, front_box=(0, 0, out_img.width, out_img.height))
+                eff_card_size = str(sz_info.get("effective_card_size") or "standard")
+    else:
+        # crop_mode == "none"
+        out_img = working_img
+        crop_box_px = [0, 0, rot_w, rot_h]
+        out_outer_xyxy = clean_outer_in or [0.0, 0.0, 1.0, 1.0]
+        out_outer_xywh = rect_xyxy_to_xywh(out_outer_xyxy) or [0.0, 0.0, 1.0, 1.0]
+        if req_size == "auto":
+            box_sz = (
+                int(round(out_outer_xyxy[0] * rot_w)),
+                int(round(out_outer_xyxy[1] * rot_h)),
+                int(round(out_outer_xyxy[2] * rot_w)),
+                int(round(out_outer_xyxy[3] * rot_h)),
+            )
+            sz_info = detect_card_size_class(out_img, front_box=box_sz)
+            eff_card_size = str(sz_info.get("effective_card_size") or "standard")
+
+    if save_to_path is not None:
+        save_p = Path(save_to_path)
+        if not isinstance(image_path, Image.Image) and _norm_abs_path(save_p) == _norm_abs_path(image_path):
+            ensure_raw_original_backup(save_p)
+        save_card_image_atomic(out_img, save_p, jpeg_quality=96)
+
+    out_w, out_h = max(1, int(out_img.width)), max(1, int(out_img.height))
+    orientation = "landscape" if out_w > out_h else "portrait"
+    aspect_ratio = round(float(out_w) / float(out_h), 4)
+
+    return {
+        "success": True,
+        "image": out_img,
+        "source_path": source_path_str,
+        "coarse_rot_deg": int(norm_coarse),
+        "straighten_deg": float(applied_straighten),
+        "crop_mode": mode,
+        "orig_size": [orig_w, orig_h],
+        "post_rot_size": [rot_w, rot_h],
+        "output_size": [out_w, out_h],
+        "outer_card_rect_norm": out_outer_xyxy,
+        "outer_card_rect": out_outer_xywh,
+        "crop_box_px": [int(v) for v in crop_box_px],
+        "card_size": str(eff_card_size),
+        "orientation": orientation,
+        "padded": bool(padded),
+        "aspect_ratio": aspect_ratio,
+    }
+
+
+def _extract_side_transform_state(
+    side_geom: Optional[dict],
+    side_bg: Optional[dict] = None,
+) -> dict[str, Any]:
+    """Reads persisted non-destructive transform_state for a side with backward-compatible fallback."""
+    ts_raw = (side_geom or {}).get("transform_state")
+    if not isinstance(ts_raw, dict):
+        ts_raw = (side_bg or {}).get("transform_state")
+    ts = dict(ts_raw) if isinstance(ts_raw, dict) else {}
+
+    coarse = _normalize_coarse_rot_deg(
+        ts.get("coarse_rot_deg")
+        if ts.get("coarse_rot_deg") is not None
+        else (side_bg or {}).get("rotation_applied_deg", 0)
+    )
+    try:
+        straighten = float(
+            ts.get("straighten_deg")
+            if ts.get("straighten_deg") is not None
+            else (side_bg or {}).get("micro_rotate_deg", 0.0)
+        )
+        if not math.isfinite(straighten):
+            straighten = 0.0
+    except Exception:
+        straighten = 0.0
+
+    crop_mode = str(ts.get("crop_mode") or "none").strip().lower()
+    if crop_mode not in ("none", "auto", "manual"):
+        crop_mode = "none"
+
+    manual_box = _clean_norm_rect_xyxy(ts.get("manual_crop_box_norm"), allow_outside=True)
+    return {
+        "coarse_rot_deg": int(coarse),
+        "straighten_deg": round(float(np.clip(straighten, -MAX_MICRO_ROTATE_DEG, MAX_MICRO_ROTATE_DEG)), 4),
+        "crop_mode": crop_mode,
+        "manual_crop_box_norm": manual_box,
+        "crop_box_px": ts.get("crop_box_px") if isinstance(ts.get("crop_box_px"), list) else None,
+        "post_rot_size": ts.get("post_rot_size") if isinstance(ts.get("post_rot_size"), list) else None,
+    }
+
+
+def _resolve_render_source_and_coarse_rot(
+    working_path: Path,
+    ts: dict[str, Any],
+) -> tuple[Path | Image.Image, int, float]:
+    """Guards against legacy raw-vs-working orientation mismatch (e.g., landscape `_Raw_Originals`
+    vs portrait working image rotated externally without recording `coarse_rot_deg`).
+    Returns `(source_for_render, effective_coarse_rot_deg, effective_straighten_deg)`.
+    """
+    raw_p = resolve_existing_raw_original_path(working_path)
+    coarse_deg = _normalize_coarse_rot_deg(ts.get("coarse_rot_deg", 0))
+    straighten_deg = float(ts.get("straighten_deg", 0.0))
+
+    if raw_p is None or not raw_p.is_file() or not working_path.is_file():
+        return working_path, coarse_deg, straighten_deg
+
+    try:
+        with Image.open(raw_p) as rim:
+            rw, rh = int(rim.width), int(rim.height)
+        with Image.open(working_path) as wim:
+            ww, wh = int(wim.width), int(wim.height)
+    except Exception:
+        return working_path, coarse_deg, straighten_deg
+
+    # After applying coarse_deg to raw, expected orientation is:
+    exp_w, exp_h = (rh, rw) if coarse_deg in (90, 270) else (rw, rh)
+    raw_post_is_land = exp_w > exp_h * 1.05
+    raw_post_is_port = exp_h > exp_w * 1.05
+    work_is_land = ww > wh * 1.05
+    work_is_port = wh > ww * 1.05
+
+    # If orientations conflict (legacy external 90-deg rotate without transform_state),
+    # operate cleanly on the current working image so we never flip the user's card sideways.
+    if (raw_post_is_land and work_is_port) or (raw_post_is_port and work_is_land):
+        with Image.open(working_path) as wim:
+            work_im = wim.convert("RGB")
+            work_im.load()
+        return work_im, 0, 0.0
+
+    return working_path, coarse_deg, straighten_deg
+
+
 def apply_grading_micro_rotation(
     target_type: str,
     sku: str,
@@ -961,11 +1584,13 @@ def apply_grading_micro_rotation(
     mirror_opposite_side: bool = True,
     apply_uniform_crop: bool = False,
     card_size: str = "auto",
+    session_id: Optional[str] = None,
 ) -> dict:
     """Physically micro-rotates a card side image on disk (backing up raw original once),
     optionally mirror-rotates the opposite side by `-angle_deg` (`mirror_opposite_side=True`),
-    resets `skew_deg` to `0.0`, updates `manual_geometry` & `batch_geometry_manifest.json`,
-    and re-evaluates grading.
+    composes non-destructively with persisted `transform_state` (`coarse_rot_deg`,
+    `straighten_deg`, `crop_mode`, `manual_crop_box_norm`), resets `skew_deg` to `0.0`,
+    updates `manual_geometry` & `batch_geometry_manifest.json`, and re-evaluates grading.
     """
     from Core.database import save_inventory_df
     import Core.vision_grader as vg
@@ -1010,6 +1635,15 @@ def apply_grading_micro_rotation(
         batch_name=resolved["batch_name"],
         front_file=str(row_d.get("Front_File") or (eff_f_p.name if eff_f_p else "")),
     )
+    if session_id:
+        ensure_deep_dive_session_snapshot(
+            session_id=session_id,
+            sku=resolved["sku"],
+            front_path=f_p,
+            back_path=b_p,
+            diag_path=diag_path,
+        )
+
     existing_diag = vg.load_grading_diagnostics(diag_path)
 
     existing_psa_subs = ((existing_diag or {}).get("grades") or {}).get("psa", {}).get("subgrades") or {}
@@ -1025,19 +1659,95 @@ def apply_grading_micro_rotation(
     outer_r = _clean_norm_rect(outer_card_rect)
     inner_r = _clean_norm_rect(inner_design_rect)
 
-    # 1. Back up raw original once, perform high-quality micro-rotation, and persist atomically
+    # Load existing overrides & transform_state before rendering so Straighten composes cleanly
+    ov = vg._default_grading_overrides()
+    if isinstance(existing_diag, dict) and isinstance(existing_diag.get("overrides"), dict):
+        ov.update(existing_diag["overrides"])
+    man_geom = dict(ov.get("manual_geometry") or {})
+    existing_bg_all = existing_diag.get("batch_geometry") if isinstance(existing_diag, dict) and isinstance(existing_diag.get("batch_geometry"), dict) else {}
+
+    prev_ts_primary = _extract_side_transform_state(man_geom.get(side_key), existing_bg_all.get(side_key))
+    prev_ts_opp = _extract_side_transform_state(man_geom.get(opp_key), existing_bg_all.get(opp_key))
+
+    # 1. Back up raw original once, compose non-destructively, and persist atomically
     ensure_raw_original_backup(target_img_path)
-    with Image.open(target_img_path) as src_im:
-        rotated_img, rot_meta = micro_rotate_card_image(src_im, angle_val, recrop=bool(recrop))
-    if apply_uniform_crop:
-        rotated_img, crop_meta_primary = apply_uniform_card_crop(
-            rotated_img,
+    src_primary, eff_coarse_p, eff_prev_straighten_p = _resolve_render_source_and_coarse_rot(
+        target_img_path,
+        prev_ts_primary,
+    )
+    new_straighten_p = round(
+        float(np.clip(eff_prev_straighten_p + angle_val, -MAX_MICRO_ROTATE_DEG, MAX_MICRO_ROTATE_DEG)),
+        4,
+    )
+    applied_delta_p = round(new_straighten_p - eff_prev_straighten_p, 4)
+    eff_crop_mode_p = "auto" if apply_uniform_crop else prev_ts_primary["crop_mode"]
+    outer_xyxy_p = rect_xywh_to_xyxy(outer_r) if (outer_r is not None and eff_crop_mode_p == "auto" and prev_ts_primary["crop_mode"] == "none") else None
+
+    if recrop:
+        render_p = render_non_destructive_card_transform(
+            src_primary,
+            coarse_rot_deg=eff_coarse_p,
+            straighten_deg=new_straighten_p,
+            crop_mode=eff_crop_mode_p,
+            manual_crop_box_norm=prev_ts_primary.get("manual_crop_box_norm") if eff_crop_mode_p == "manual" else None,
+            outer_card_rect_norm=outer_xyxy_p,
+            pad_edge_rotations=True,
             card_size=card_size,
-            outer_card_rect=outer_r,
         )
-        rot_meta["uniform_crop"] = crop_meta_primary
-        if outer_r is None:
-            outer_r = crop_meta_primary.get("outer_card_rect")
+        rotated_img = render_p["image"]
+        rot_meta = {
+            "requested_angle_deg": angle_val,
+            "applied_angle_deg": applied_delta_p,
+            "cumulative_straighten_deg": render_p["straighten_deg"],
+            "coarse_rot_deg": render_p["coarse_rot_deg"],
+            "crop_mode": render_p["crop_mode"],
+            "rotated": bool(abs(applied_delta_p) >= 1e-4),
+            "recropped": True,
+            "orig_size": render_p["orig_size"],
+            "output_size": render_p["output_size"],
+            "crop_box": render_p["crop_box_px"],
+        }
+        if eff_crop_mode_p == "auto":
+            rot_meta["uniform_crop"] = {
+                "card_size": render_p["card_size"],
+                "orientation": render_p["orientation"],
+                "outer_card_rect": render_p["outer_card_rect"],
+                "outer_card_rect_norm": render_p["outer_card_rect_norm"],
+                "crop_box_px": render_p["crop_box_px"],
+                "output_size": render_p["output_size"],
+                "padded": render_p["padded"],
+            }
+            if outer_r is None:
+                outer_r = list(render_p["outer_card_rect"])
+        new_ts_primary = {
+            "coarse_rot_deg": int(render_p["coarse_rot_deg"]),
+            "straighten_deg": float(render_p["straighten_deg"]),
+            "crop_mode": str(render_p["crop_mode"]),
+            "manual_crop_box_norm": prev_ts_primary.get("manual_crop_box_norm") if eff_crop_mode_p == "manual" else None,
+            "crop_box_px": list(render_p["crop_box_px"]),
+            "post_rot_size": list(render_p["post_rot_size"]),
+        }
+    else:
+        with Image.open(target_img_path) as src_im:
+            rotated_img, rot_meta = micro_rotate_card_image(src_im, angle_val, recrop=False)
+        if apply_uniform_crop:
+            rotated_img, crop_meta_primary = apply_uniform_card_crop(
+                rotated_img,
+                card_size=card_size,
+                outer_card_rect=outer_r,
+            )
+            rot_meta["uniform_crop"] = crop_meta_primary
+            if outer_r is None:
+                outer_r = crop_meta_primary.get("outer_card_rect")
+        new_ts_primary = {
+            "coarse_rot_deg": int(eff_coarse_p),
+            "straighten_deg": float(new_straighten_p),
+            "crop_mode": eff_crop_mode_p,
+            "manual_crop_box_norm": prev_ts_primary.get("manual_crop_box_norm") if eff_crop_mode_p == "manual" else None,
+            "crop_box_px": [0, 0, int(rotated_img.width), int(rotated_img.height)],
+            "post_rot_size": [int(rotated_img.width), int(rotated_img.height)],
+        }
+
     save_card_image_atomic(rotated_img, target_img_path, jpeg_quality=96)
     image_cache_bust = int(time.time() * 1000)
 
@@ -1047,6 +1757,7 @@ def apply_grading_micro_rotation(
     mirrored_angle_deg: float = 0.0
     opp_rot_meta: Optional[dict] = None
     opp_rot_size: Optional[tuple[int, int]] = None
+    new_ts_opp: Optional[dict[str, Any]] = None
     has_distinct_opp = (
         opp_img_path is not None
         and opp_img_path.exists()
@@ -1054,14 +1765,63 @@ def apply_grading_micro_rotation(
     )
     if bool(mirror_opposite_side) and has_distinct_opp and abs(angle_val) >= 1e-4:
         ensure_raw_original_backup(opp_img_path)
-        with Image.open(opp_img_path) as opp_im:
-            opp_rotated_img, opp_rot_meta = micro_rotate_card_image(opp_im, -angle_val, recrop=bool(recrop))
-        if apply_uniform_crop:
-            opp_rotated_img, opp_crop_meta = apply_uniform_card_crop(
-                opp_rotated_img,
+        src_opp, eff_coarse_o, eff_prev_straighten_o = _resolve_render_source_and_coarse_rot(
+            opp_img_path,
+            prev_ts_opp,
+        )
+        new_straighten_o = round(
+            float(np.clip(eff_prev_straighten_o - angle_val, -MAX_MICRO_ROTATE_DEG, MAX_MICRO_ROTATE_DEG)),
+            4,
+        )
+        applied_delta_o = round(new_straighten_o - eff_prev_straighten_o, 4)
+        eff_crop_mode_o = "auto" if apply_uniform_crop else prev_ts_opp["crop_mode"]
+        if recrop:
+            render_o = render_non_destructive_card_transform(
+                src_opp,
+                coarse_rot_deg=eff_coarse_o,
+                straighten_deg=new_straighten_o,
+                crop_mode=eff_crop_mode_o,
+                manual_crop_box_norm=prev_ts_opp.get("manual_crop_box_norm") if eff_crop_mode_o == "manual" else None,
+                pad_edge_rotations=True,
                 card_size=card_size,
             )
-            opp_rot_meta["uniform_crop"] = opp_crop_meta
+            opp_rotated_img = render_o["image"]
+            opp_rot_meta = {
+                "requested_angle_deg": -angle_val,
+                "applied_angle_deg": applied_delta_o,
+                "cumulative_straighten_deg": render_o["straighten_deg"],
+                "coarse_rot_deg": render_o["coarse_rot_deg"],
+                "crop_mode": render_o["crop_mode"],
+                "rotated": bool(abs(applied_delta_o) >= 1e-4),
+                "recropped": True,
+                "orig_size": render_o["orig_size"],
+                "output_size": render_o["output_size"],
+            }
+            new_ts_opp = {
+                "coarse_rot_deg": int(render_o["coarse_rot_deg"]),
+                "straighten_deg": float(render_o["straighten_deg"]),
+                "crop_mode": str(render_o["crop_mode"]),
+                "manual_crop_box_norm": prev_ts_opp.get("manual_crop_box_norm") if eff_crop_mode_o == "manual" else None,
+                "crop_box_px": list(render_o["crop_box_px"]),
+                "post_rot_size": list(render_o["post_rot_size"]),
+            }
+        else:
+            with Image.open(opp_img_path) as opp_im:
+                opp_rotated_img, opp_rot_meta = micro_rotate_card_image(opp_im, -angle_val, recrop=False)
+            if apply_uniform_crop:
+                opp_rotated_img, opp_crop_meta = apply_uniform_card_crop(
+                    opp_rotated_img,
+                    card_size=card_size,
+                )
+                opp_rot_meta["uniform_crop"] = opp_crop_meta
+            new_ts_opp = {
+                "coarse_rot_deg": int(eff_coarse_o),
+                "straighten_deg": float(new_straighten_o),
+                "crop_mode": eff_crop_mode_o,
+                "manual_crop_box_norm": prev_ts_opp.get("manual_crop_box_norm") if eff_crop_mode_o == "manual" else None,
+                "crop_box_px": [0, 0, int(opp_rotated_img.width), int(opp_rotated_img.height)],
+                "post_rot_size": [int(opp_rotated_img.width), int(opp_rotated_img.height)],
+            }
         save_card_image_atomic(opp_rotated_img, opp_img_path, jpeg_quality=96)
         opp_rot_size = (int(opp_rotated_img.width), int(opp_rotated_img.height))
         mirrored = True
@@ -1072,12 +1832,9 @@ def apply_grading_micro_rotation(
     back_cache_bust = image_cache_bust if (side_key == "back" or (mirrored and opp_key == "back")) else 0
 
     # 2. Update overrides.manual_geometry (always setting skew_deg=0.0 since image is now level)
-    ov = vg._default_grading_overrides()
-    if isinstance(existing_diag, dict) and isinstance(existing_diag.get("overrides"), dict):
-        ov.update(existing_diag["overrides"])
-    man_geom = dict(ov.get("manual_geometry") or {})
     side_geom = dict(man_geom.get(side_key) or {})
     side_geom["skew_deg"] = 0.0
+    side_geom["transform_state"] = new_ts_primary
 
     applied_abs = abs(float(rot_meta.get("applied_angle_deg") or 0.0))
 
@@ -1098,6 +1855,8 @@ def apply_grading_micro_rotation(
     if mirrored:
         opp_geom = dict(man_geom.get(opp_key) or {})
         opp_geom["skew_deg"] = 0.0
+        if new_ts_opp is not None:
+            opp_geom["transform_state"] = new_ts_opp
         if abs(mirrored_angle_deg) >= 0.05:
             opp_geom.pop("outer_card_rect", None)
             opp_geom.pop("corners", None)
@@ -1302,11 +2061,12 @@ def apply_grading_uniform_crop(
     card_size: str = "auto",
     outer_card_rect: Any = None,
     margin_ratio: float = 0.055,
+    session_id: Optional[str] = None,
 ) -> dict:
     """Applies a uniform revertible crop (5.5% default margin) to a card's Front, Back,
-    or Both sides. Backs up raw originals once into sibling `_Raw_Originals/` and always
-    sources re-crops from the untouched raw original when available so repeated crops
-    never degrade image quality.
+    or Both sides. Backs up raw originals once into `_Raw_Originals/` and composes
+    non-destructively via `render_non_destructive_card_transform` so prior `coarse_rot_deg`
+    and `straighten_deg` edits are strictly preserved with zero aspect distortion.
     """
     from Core.database import save_inventory_df
     import Core.vision_grader as vg
@@ -1346,6 +2106,15 @@ def apply_grading_uniform_crop(
         batch_name=resolved["batch_name"],
         front_file=str(row_d.get("Front_File") or (eff_f_p.name if eff_f_p else "")),
     )
+    if session_id:
+        ensure_deep_dive_session_snapshot(
+            session_id=session_id,
+            sku=resolved["sku"],
+            front_path=f_p,
+            back_path=b_p,
+            diag_path=diag_path,
+        )
+
     existing_diag = vg.load_grading_diagnostics(diag_path)
     if existing_diag is None:
         insp = vg.inspect_card_grading_diagnostics(target_type=target_type, sku=sku, batch_name=batch_name)
@@ -1357,22 +2126,72 @@ def apply_grading_uniform_crop(
     man_geom = dict(ov.get("manual_geometry") or {})
     diag_mut = json.loads(json.dumps(existing_diag)) if isinstance(existing_diag, dict) else {}
     cent_mut = dict(diag_mut.get("centering") or {})
+    existing_bg_all = diag_mut.get("batch_geometry") if isinstance(diag_mut.get("batch_geometry"), dict) else {}
 
     explicit_outer = _clean_norm_rect(outer_card_rect)
     crop_metas: dict[str, dict] = {}
     cropped_sides: list[str] = []
 
     for sk, sp in valid_sides:
-        raw_p = ensure_raw_original_backup(sp)
-        src_p = resolve_existing_raw_original_path(sp) or (raw_p if raw_p.is_file() else sp)
-        side_outer = explicit_outer if (len(valid_sides) == 1 or side_norm == sk) else None
-        with Image.open(src_p) as src_im:
-            cropped_img, c_meta = apply_uniform_card_crop(
-                src_im,
-                card_size=card_size,
-                outer_card_rect=side_outer,
-                margin_ratio=margin_ratio,
-            )
+        ensure_raw_original_backup(sp)
+        prev_ts = _extract_side_transform_state(man_geom.get(sk), existing_bg_all.get(sk))
+        src_for_render, eff_coarse, eff_straighten = _resolve_render_source_and_coarse_rot(sp, prev_ts)
+
+        # Project explicit_outer (measured on current working image) safely into post-rotation raw space
+        side_outer_xyxy: Optional[list[float]] = None
+        if explicit_outer is not None and (len(valid_sides) == 1 or side_norm == sk):
+            try:
+                with Image.open(sp) as wim:
+                    ww, wh = max(1, int(wim.width)), max(1, int(wim.height))
+                if prev_ts["crop_mode"] == "none" or isinstance(src_for_render, Image.Image):
+                    side_outer_xyxy = rect_xywh_to_xyxy(explicit_outer)
+                elif (
+                    isinstance(prev_ts.get("crop_box_px"), list)
+                    and len(prev_ts["crop_box_px"]) == 4
+                    and isinstance(prev_ts.get("post_rot_size"), list)
+                    and len(prev_ts["post_rot_size"]) == 2
+                ):
+                    cbx1, cby1, cbx2, cby2 = [float(v) for v in prev_ts["crop_box_px"]]
+                    prw, prh = max(1.0, float(prev_ts["post_rot_size"][0])), max(1.0, float(prev_ts["post_rot_size"][1]))
+                    cw_prev = max(1.0, cbx2 - cbx1)
+                    ch_prev = max(1.0, cby2 - cby1)
+                    ox, oy, ow, oh = explicit_outer
+                    rx1 = (cbx1 + ox * cw_prev) / prw
+                    ry1 = (cby1 + oy * ch_prev) / prh
+                    rx2 = (cbx1 + (ox + ow) * cw_prev) / prw
+                    ry2 = (cby1 + (oy + oh) * ch_prev) / prh
+                    side_outer_xyxy = _clean_norm_rect_xyxy([rx1, ry1, rx2, ry2], allow_outside=False)
+                else:
+                    # Unknown prior crop mapping; let fresh detection run on post-rotation frame
+                    side_outer_xyxy = None
+            except Exception:
+                side_outer_xyxy = None
+
+        render_res = render_non_destructive_card_transform(
+            src_for_render,
+            coarse_rot_deg=eff_coarse,
+            straighten_deg=eff_straighten,
+            crop_mode="auto",
+            outer_card_rect_norm=side_outer_xyxy,
+            margin_ratio=margin_ratio,
+            pad_edge_rotations=True,
+            card_size=card_size,
+        )
+        cropped_img = render_res["image"]
+        c_meta = {
+            "card_size": render_res["card_size"],
+            "orientation": render_res["orientation"],
+            "margin_ratio": round(float(margin_ratio), 4),
+            "crop_box_px": list(render_res["crop_box_px"]),
+            "orig_size": list(render_res["orig_size"]),
+            "output_size": list(render_res["output_size"]),
+            "outer_card_rect": list(render_res["outer_card_rect"]),
+            "outer_card_rect_norm": list(render_res["outer_card_rect_norm"]),
+            "padded": bool(render_res["padded"]),
+            "coarse_rot_deg": int(render_res["coarse_rot_deg"]),
+            "straighten_deg": float(render_res["straighten_deg"]),
+            "aspect_ratio": float(render_res["aspect_ratio"]),
+        }
         save_card_image_atomic(cropped_img, sp, jpeg_quality=96)
         crop_metas[sk] = c_meta
         cropped_sides.append(sk)
@@ -1380,6 +2199,14 @@ def apply_grading_uniform_crop(
         sg = dict(man_geom.get(sk) or {})
         sg["outer_card_rect"] = list(c_meta["outer_card_rect"])
         sg["card_format"] = c_meta["card_size"]
+        sg["transform_state"] = {
+            "coarse_rot_deg": int(render_res["coarse_rot_deg"]),
+            "straighten_deg": float(render_res["straighten_deg"]),
+            "crop_mode": "auto",
+            "manual_crop_box_norm": None,
+            "crop_box_px": list(render_res["crop_box_px"]),
+            "post_rot_size": list(render_res["post_rot_size"]),
+        }
         sg.pop("corners", None)
         sg.pop("inner_frame_rect", None)
         man_geom[sk] = sg
@@ -1472,10 +2299,11 @@ def revert_grading_card_raw_image(
     sku: str,
     batch_name: str = "",
     side: str = "Both",
+    session_id: Optional[str] = None,
 ) -> dict:
     """Restores a card's Front, Back, or Both working images from sibling `_Raw_Originals/`
-    while keeping the raw backup intact, clears stale manual geometry for reverted side(s),
-    and refreshes diagnostics + manifest/inventory rows.
+    while keeping the raw backup intact, clears stale manual geometry & transform_state for
+    reverted side(s), and refreshes diagnostics + manifest/inventory rows.
     """
     from Core.database import save_inventory_df
     import Core.vision_grader as vg
@@ -1490,6 +2318,23 @@ def revert_grading_card_raw_image(
     is_inv = resolved["target_type"] == "inventory"
     f_p: Optional[Path] = resolved["front_path"]
     b_p: Optional[Path] = resolved["back_path"]
+
+    eff_f_p = f_p or b_p
+    eff_b_p = b_p or f_p
+    diag_path = vg.get_grading_diagnostics_path(
+        sku=resolved["sku"],
+        target_type=resolved["target_type"],
+        batch_name=resolved["batch_name"],
+        front_file=str(row_d.get("Front_File") or (eff_f_p.name if eff_f_p else "")),
+    )
+    if session_id:
+        ensure_deep_dive_session_snapshot(
+            session_id=session_id,
+            sku=resolved["sku"],
+            front_path=f_p,
+            back_path=b_p,
+            diag_path=diag_path,
+        )
 
     side_norm = str(side or "Both").strip().lower()
     target_sides: list[tuple[str, Optional[Path]]] = []
@@ -1520,14 +2365,6 @@ def revert_grading_card_raw_image(
             "has_raw_original": False,
         }
 
-    eff_f_p = f_p or b_p
-    eff_b_p = b_p or f_p
-    diag_path = vg.get_grading_diagnostics_path(
-        sku=resolved["sku"],
-        target_type=resolved["target_type"],
-        batch_name=resolved["batch_name"],
-        front_file=str(row_d.get("Front_File") or (eff_f_p.name if eff_f_p else "")),
-    )
     existing_diag = vg.load_grading_diagnostics(diag_path) or {}
     ov = vg._default_grading_overrides()
     if isinstance(existing_diag.get("overrides"), dict):
@@ -1539,6 +2376,7 @@ def revert_grading_card_raw_image(
         sg.pop("inner_frame_rect", None)
         sg.pop("corners", None)
         sg.pop("skew_deg", None)
+        sg.pop("transform_state", None)
         if sg:
             man_geom[sk] = sg
         else:

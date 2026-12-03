@@ -9648,29 +9648,6 @@ def _measure_side_centering(
         in_x2 = max(in_x1 + 10, x2 - r_idx)
         in_y2 = max(in_y1 + 10, y2 - b_idx)
 
-    lr_tot = max(1, l_idx + r_idx)
-    tb_tot = max(1, t_idx + b_idx)
-    lr_l = int(np.clip(int(round((l_idx / float(lr_tot)) * 100.0)), 32, 68))
-    lr_r = 100 - lr_l
-    tb_t = int(np.clip(int(round((t_idx / float(tb_tot)) * 100.0)), 32, 68))
-    tb_b = 100 - tb_t
-
-    worst_axis = max(lr_l, lr_r, tb_t, tb_b)
-    if worst_axis <= 53:
-        sub_centering = 10.0
-    elif worst_axis <= 55:
-        sub_centering = 9.5
-    elif worst_axis <= 60:
-        sub_centering = 9.0
-    elif worst_axis <= 65:
-        sub_centering = 8.5
-    elif worst_axis <= 70:
-        sub_centering = 8.0
-    elif worst_axis <= 75:
-        sub_centering = 7.0
-    else:
-        sub_centering = 6.0
-
     outer_rect = [
         round(x1 / float(iw), 4),
         round(y1 / float(ih), 4),
@@ -9683,6 +9660,14 @@ def _measure_side_centering(
         round((in_x2 - in_x1) / float(iw), 4),
         round((in_y2 - in_y1) / float(ih), 4),
     ]
+    # Single canonical centering calculation from the saved normalized outer & inner rects
+    # so toolbar liveCentStats, diagnostics["centering"][side], notes_by_category, and CSV never diverge.
+    canon_ratios = _compute_centering_from_norm_rects(outer_rect, inner_rect, iw=iw, ih=ih)
+    lr_l = int(canon_ratios["lr_left"])
+    lr_r = int(canon_ratios["lr_right"])
+    tb_t = int(canon_ratios["tb_top"])
+    tb_b = int(canon_ratios["tb_bottom"])
+    sub_centering = float(canon_ratios["sub_centering"])
     ox, oy, ow, oh = outer_rect
     default_corners = {
         "tl": [ox, oy],
@@ -9772,19 +9757,14 @@ def _measure_side_centering(
     return {
         "outer_card_rect": outer_rect,
         "inner_frame_rect": inner_rect,
+        "inner_design_rect": list(inner_rect),
         "corners": default_corners,
         "orientation": "landscape" if cw > ch else "portrait",
         "card_format": card_fmt,
         "skew_deg": round(float(np.clip(float(skew_deg or 0.0), -6.0, 6.0)), 2),
-        "lr_left": lr_l,
-        "lr_right": lr_r,
-        "lr": f"{lr_l}/{lr_r}",
-        "tb_top": tb_t,
-        "tb_bottom": tb_b,
-        "tb": f"{tb_t}/{tb_b}",
+        **canon_ratios,
         "borderless_detected": borderless_det,
         "sleeve_detected": sleeve_det,
-        "sub_centering": sub_centering,
         "edge_confidence": em.get("edge_confidence"),
         "edge_inferred_side": em.get("edge_inferred_side"),
         "prior_used": prior_used,
@@ -9806,30 +9786,23 @@ def _compute_centering_from_norm_rects(
     iw: int = 1000,
     ih: int = 1400,
 ) -> dict:
-    """Computes live centering ratios and subgrade strictly from normalized outer & inner rects."""
+    """
+    Single canonical centering calculator from normalized `[x, y, w, h]` outer & inner rects.
+    Matches UI `liveCentStats` (`max(0.001, ...)` in normalized [0, 1] coordinates) so
+    canvas toolbar, right-side CENTERING panel, `notes_by_category.centering`, and CSV
+    subgrades never diverge.
+    """
     ox, oy, ow, oh = [float(v) for v in outer_rect]
     ix, iy, inw, inh = [float(v) for v in inner_rect]
-    iw_f = float(max(40, iw))
-    ih_f = float(max(40, ih))
 
-    x1 = ox * iw_f
-    y1 = oy * ih_f
-    x2 = (ox + ow) * iw_f
-    y2 = (oy + oh) * ih_f
+    l_norm = max(0.001, ix - ox)
+    r_norm = max(0.001, (ox + ow) - (ix + inw))
+    t_norm = max(0.001, iy - oy)
+    b_norm = max(0.001, (oy + oh) - (iy + inh))
 
-    in_x1 = max(x1 + 1.0, min(x2 - 4.0, ix * iw_f))
-    in_y1 = max(y1 + 1.0, min(y2 - 4.0, iy * ih_f))
-    in_x2 = max(in_x1 + 2.0, min(x2 - 1.0, (ix + inw) * iw_f))
-    in_y2 = max(in_y1 + 2.0, min(y2 - 1.0, (iy + inh) * ih_f))
-
-    l_px = max(1.0, in_x1 - x1)
-    r_px = max(1.0, x2 - in_x2)
-    t_px = max(1.0, in_y1 - y1)
-    b_px = max(1.0, y2 - in_y2)
-
-    lr_l = int(np.clip(int(round((l_px / (l_px + r_px)) * 100.0)), 32, 68))
+    lr_l = int(np.clip(int(round((l_norm / (l_norm + r_norm)) * 100.0)), 32, 68))
     lr_r = 100 - lr_l
-    tb_t = int(np.clip(int(round((t_px / (t_px + b_px)) * 100.0)), 32, 68))
+    tb_t = int(np.clip(int(round((t_norm / (t_norm + b_norm)) * 100.0)), 32, 68))
     tb_b = 100 - tb_t
 
     worst_axis = max(lr_l, lr_r, tb_t, tb_b)
@@ -9866,6 +9839,72 @@ def _compute_centering_from_norm_rects(
         "centering_subgrade": sub_centering,
         "sub_centering": sub_centering,
     }
+
+
+def _centering_subgrade_from_ratios(lr_l: int, lr_r: int, tb_t: int, tb_b: int) -> float:
+    worst_axis = max(int(lr_l), int(lr_r), int(tb_t), int(tb_b))
+    if worst_axis <= 53:
+        return 10.0
+    if worst_axis <= 55:
+        return 9.5
+    if worst_axis <= 60:
+        return 9.0
+    if worst_axis <= 65:
+        return 8.5
+    if worst_axis <= 70:
+        return 8.0
+    if worst_axis <= 75:
+        return 7.0
+    return 6.0
+
+
+def _sync_side_centering_fields(side_cent: Optional[dict], iw: int = 1000, ih: int = 1400) -> dict:
+    """
+    Canonicalizes and synchronizes all centering fields (`lr_left`, `lr_right`, `lr`,
+    `lr_text`, `lr_ratio`, `left_pct`, `right_pct`, `tb_top`, `tb_bottom`, `tb`,
+    `tb_text`, `tb_ratio`, `top_pct`, `bottom_pct`, `sub_centering`, `centering_subgrade`)
+    inside a single `diagnostics["centering"][side]` dict from `outer_card_rect` &
+    `inner_frame_rect` whenever both are present.
+    """
+    sc = dict(side_cent) if isinstance(side_cent, dict) else {}
+    outer_r = sc.get("outer_card_rect")
+    inner_r = sc.get("inner_frame_rect") if isinstance(sc.get("inner_frame_rect"), (list, tuple)) else sc.get("inner_design_rect")
+    if (
+        isinstance(outer_r, (list, tuple)) and len(outer_r) == 4
+        and isinstance(inner_r, (list, tuple)) and len(inner_r) == 4
+    ):
+        clean_outer = [round(float(v), 4) for v in outer_r]
+        clean_inner = [round(float(v), 4) for v in inner_r]
+        sc["outer_card_rect"] = clean_outer
+        sc["inner_frame_rect"] = clean_inner
+        sc["inner_design_rect"] = list(clean_inner)
+        sc.update(_compute_centering_from_norm_rects(clean_outer, clean_inner, iw=iw, ih=ih))
+        return sc
+
+    lr_l = int(np.clip(int(sc.get("lr_left", sc.get("left_pct", 50))), 32, 68))
+    lr_r = 100 - lr_l
+    tb_t = int(np.clip(int(sc.get("tb_top", sc.get("top_pct", 50))), 32, 68))
+    tb_b = 100 - tb_t
+    sub_c = _centering_subgrade_from_ratios(lr_l, lr_r, tb_t, tb_b)
+    sc.update({
+        "lr_ratio": [lr_l, lr_r],
+        "tb_ratio": [tb_t, tb_b],
+        "lr_text": f"{lr_l}/{lr_r}",
+        "tb_text": f"{tb_t}/{tb_b}",
+        "lr": f"{lr_l}/{lr_r}",
+        "tb": f"{tb_t}/{tb_b}",
+        "left_pct": lr_l,
+        "right_pct": lr_r,
+        "top_pct": tb_t,
+        "bottom_pct": tb_b,
+        "lr_left": lr_l,
+        "lr_right": lr_r,
+        "tb_top": tb_t,
+        "tb_bottom": tb_b,
+        "centering_subgrade": sub_c,
+        "sub_centering": sub_c,
+    })
+    return sc
 
 
 def redetect_inner_box_from_outer(
@@ -9972,6 +10011,66 @@ def save_grading_diagnostics(diag_path: Path, data: dict) -> Path:
     return diag_path
 
 
+def _default_side_transform_state() -> dict:
+    return {
+        "coarse_rot_deg": 0,
+        "straighten_deg": 0.0,
+        "crop_mode": "none",
+        "manual_crop_box_norm": None,
+        "expand_manual_border": True,
+    }
+
+
+def _default_transform_state() -> dict:
+    return {
+        "front": _default_side_transform_state(),
+        "back": _default_side_transform_state(),
+    }
+
+
+def _normalize_coarse_rot_deg(val: Any) -> int:
+    try:
+        deg = int(round(float(val or 0))) % 360
+    except Exception:
+        return 0
+    best = min((0, 90, 180, 270), key=lambda cand: min(abs(deg - cand), 360 - abs(deg - cand)))
+    return int(best) % 360
+
+
+def _normalize_side_transform_state(raw: Any) -> dict:
+    st = _default_side_transform_state()
+    if not isinstance(raw, dict):
+        return st
+    if "coarse_rot_deg" in raw and raw.get("coarse_rot_deg") is not None:
+        st["coarse_rot_deg"] = _normalize_coarse_rot_deg(raw.get("coarse_rot_deg"))
+    if "straighten_deg" in raw and raw.get("straighten_deg") is not None:
+        try:
+            st["straighten_deg"] = round(float(np.clip(float(raw.get("straighten_deg") or 0.0), -15.0, 15.0)), 2)
+        except Exception:
+            st["straighten_deg"] = 0.0
+    cm = str(raw.get("crop_mode") or "none").strip().lower()
+    st["crop_mode"] = cm if cm in ("none", "auto", "manual") else "none"
+    mcb = raw.get("manual_crop_box_norm")
+    if isinstance(mcb, (list, tuple)) and len(mcb) == 4:
+        try:
+            x1, y1, x2, y2 = [round(float(v), 4) for v in mcb]
+            if x2 > x1 + 0.01 and y2 > y1 + 0.01:
+                st["manual_crop_box_norm"] = [x1, y1, x2, y2]
+        except Exception:
+            st["manual_crop_box_norm"] = None
+    if "expand_manual_border" in raw:
+        st["expand_manual_border"] = bool(raw.get("expand_manual_border", True))
+    return st
+
+
+def _normalize_transform_state(raw: Any) -> dict:
+    ts = raw if isinstance(raw, dict) else {}
+    return {
+        "front": _normalize_side_transform_state(ts.get("front")),
+        "back": _normalize_side_transform_state(ts.get("back")),
+    }
+
+
 def _default_grading_overrides() -> dict:
     return {
         "dismissed_defect_ids": [],
@@ -10004,6 +10103,7 @@ def recompute_grades_from_diagnostics(
     ov["subgrade_overrides"] = dict(ov.get("subgrade_overrides") or {})
     ov["manual_geometry"] = dict(ov.get("manual_geometry") or {})
     out_diag["overrides"] = ov
+    out_diag["transform_state"] = _normalize_transform_state(out_diag.get("transform_state"))
 
     dismissed_set = set(ov["dismissed_defect_ids"])
     raw_defects = list(out_diag.get("raw_confirmed_defects") or out_diag.get("confirmed_defects") or [])
@@ -10013,9 +10113,14 @@ def recompute_grades_from_diagnostics(
             active_defects.append(md)
     out_diag["confirmed_defects"] = active_defects
 
+    src_imgs = out_diag.get("source_images") if isinstance(out_diag.get("source_images"), dict) else {}
+    f_sz = src_imgs.get("front_size") if isinstance(src_imgs.get("front_size"), (list, tuple)) and len(src_imgs.get("front_size")) == 2 else (1000, 1400)
+    b_sz = src_imgs.get("back_size") if isinstance(src_imgs.get("back_size"), (list, tuple)) and len(src_imgs.get("back_size")) == 2 else (1000, 1400)
+
     centering = out_diag.get("centering") or {}
-    f_cent = centering.get("front") or {}
-    b_cent = centering.get("back") or {}
+    f_cent = _sync_side_centering_fields(centering.get("front"), iw=int(f_sz[0]), ih=int(f_sz[1]))
+    b_cent = _sync_side_centering_fields(centering.get("back"), iw=int(b_sz[0]), ih=int(b_sz[1]))
+    out_diag["centering"] = {"front": f_cent, "back": b_cent}
 
     lr_l = int(f_cent.get("lr_left", 50))
     lr_r = int(f_cent.get("lr_right", 50))
@@ -10866,6 +10971,7 @@ def inspect_card_grading_diagnostics(
     ):
         src_m = existing_diag.get("source_images") or {}
         if float(src_m.get("front_mtime", -1)) == f_mtime and float(src_m.get("back_mtime", -1)) == b_mtime:
+            existing_diag["transform_state"] = _normalize_transform_state(existing_diag.get("transform_state"))
             return {
                 "success": True,
                 "sku": resolved["sku"],
@@ -10876,6 +10982,12 @@ def inspect_card_grading_diagnostics(
                 "has_raw_original_front": raw_front,
                 "has_raw_original_back": raw_back,
             }
+
+    carried_transform_state = (
+        _normalize_transform_state(existing_diag.get("transform_state"))
+        if isinstance(existing_diag, dict)
+        else _default_transform_state()
+    )
 
     carried_overrides = _default_grading_overrides()
     if not reset_overrides and isinstance(existing_diag, dict) and isinstance(existing_diag.get("overrides"), dict):
@@ -10920,6 +11032,9 @@ def inspect_card_grading_diagnostics(
         },
         batch_geometry=carried_batch_geom,
     )
+    if not reset_overrides and carried_transform_state != _default_transform_state():
+        diag["transform_state"] = carried_transform_state
+        save_grading_diagnostics(diag_path, diag)
 
     if reset_overrides:
         df = resolved["df"]
@@ -10951,6 +11066,8 @@ def flag_grading_error_and_reevaluate(
     sku: str,
     batch_name: str = "",
     payload: Optional[dict] = None,
+    *,
+    session_id: Optional[str] = None,
 ) -> dict:
     """
     Logs a user-flagged grading error to `Cache/Grading_Feedback/grading_feedback_log.jsonl`,
@@ -10958,6 +11075,7 @@ def flag_grading_error_and_reevaluate(
     returns the updated card & diagnostics to the UI.
     """
     p = payload if isinstance(payload, dict) else {}
+    eff_session_id = str(session_id or p.get("session_id") or p.get("sessionId") or "").strip() or None
     err_type = str(p.get("errorType") or "false_positive_artifact").strip()
     side_sel = str(p.get("side") or "Front").strip()
     target_item_id = str(p.get("targetItemId") or "").strip()
@@ -11001,6 +11119,16 @@ def flag_grading_error_and_reevaluate(
         batch_name=resolved["batch_name"],
         front_file=str(row_d.get("Front_File") or (f_p.name if f_p else "")),
     )
+    if eff_session_id:
+        from Core.image_deskew import ensure_deep_dive_session_snapshot
+        ensure_deep_dive_session_snapshot(
+            eff_session_id,
+            resolved["sku"],
+            resolved["front_path"],
+            resolved["back_path"],
+            corner_path=resolved.get("corners_path"),
+            diag_path=diag_path,
+        )
 
     diag = insp["diagnostics"]
     ov = _default_grading_overrides()
@@ -11195,7 +11323,6 @@ def flag_grading_error_and_reevaluate(
         **extra_rows,
     }
 
-
 _LEARNED_PRIORS_CACHE: dict = {"path": None, "sig": None, "data": None}
 
 
@@ -11317,6 +11444,8 @@ def rebuild_learned_set_priors(
 
     explicit_geometry_edits = 0
     explicit_defect_flags = 0
+    assisted_edge_snap_edits = 0
+    snap_buckets: dict[str, dict] = {}
 
     if log_p.exists():
         try:
@@ -11335,6 +11464,39 @@ def rebuild_learned_set_priors(
                 continue
 
             err_type = str(rec.get("error_type") or "").strip()
+            if err_type == "assisted_edge_snap_confirmed":
+                assisted_edge_snap_edits += 1
+                meta = rec.get("card_metadata") if isinstance(rec.get("card_metadata"), dict) else {}
+                set_raw = str(rec.get("set_name") or meta.get("Set") or rec.get("Set") or "").strip()
+                sub_raw = str(rec.get("subset") or meta.get("Subset") or rec.get("Subset") or "").strip()
+                holder_raw = str(rec.get("holder_type") or meta.get("Holder_Type") or "raw").strip() or "raw"
+                side_raw = str(rec.get("side") or "Front").strip().lower()
+                side_n = "back" if side_raw == "back" else "front"
+                set_n = _norm_prior_token(set_raw)
+                sub_n = _norm_prior_token(sub_raw)
+                holder_n = _norm_prior_token(holder_raw) or "raw"
+                snap_key = f"{set_n}|{sub_n}|{holder_n}|{side_n}"
+                if snap_key not in snap_buckets:
+                    snap_buckets[snap_key] = {
+                        "set_name": set_raw,
+                        "subset": sub_raw,
+                        "holder_type": holder_raw,
+                        "side": side_n,
+                        "samples": [],
+                    }
+                tel = rec.get("edge_telemetry") if isinstance(rec.get("edge_telemetry"), dict) else {}
+                outer_r_snap = rec.get("outer_card_rect") if (isinstance(rec.get("outer_card_rect"), list) and len(rec.get("outer_card_rect")) == 4) else None
+                snap_buckets[snap_key]["samples"].append({
+                    "gradient_polarity": str(tel.get("gradient_polarity") or "").strip(),
+                    "mean_edge_strength": tel.get("mean_edge_strength"),
+                    "border_luma_delta": tel.get("border_luma_delta"),
+                    "card_aspect_ratio": tel.get("card_aspect_ratio"),
+                    "outer_w_norm": float(outer_r_snap[2]) if outer_r_snap else None,
+                    "outer_h_norm": float(outer_r_snap[3]) if outer_r_snap else None,
+                    "card_format": str(rec.get("card_format") or "").strip().lower(),
+                })
+                continue
+
             uc = rec.get("user_correction") if isinstance(rec.get("user_correction"), dict) else {}
             rg = rec.get("resolved_geometry") if isinstance(rec.get("resolved_geometry"), dict) else {}
 
@@ -11598,6 +11760,43 @@ def rebuild_learned_set_priors(
             "ignored_defect_regions": active_ignored_regions,
         }
 
+    def _aggregate_snap_bucket(sbkt: dict) -> dict:
+        samps = sbkt.get("samples") or []
+        pols = [s["gradient_polarity"] for s in samps if s.get("gradient_polarity")]
+        maj_pol = None
+        if pols:
+            p_counts: dict[str, int] = {}
+            for pv in pols:
+                p_counts[pv] = p_counts.get(pv, 0) + 1
+            maj_pol = max(p_counts.items(), key=lambda kv: kv[1])[0]
+        strengths = [float(s["mean_edge_strength"]) for s in samps if s.get("mean_edge_strength") is not None]
+        lumas = [float(s["border_luma_delta"]) for s in samps if s.get("border_luma_delta") is not None]
+        ars = [float(s["card_aspect_ratio"]) for s in samps if s.get("card_aspect_ratio") is not None]
+        ws = [float(s["outer_w_norm"]) for s in samps if s.get("outer_w_norm") is not None]
+        hs = [float(s["outer_h_norm"]) for s in samps if s.get("outer_h_norm") is not None]
+        fmts = [s["card_format"] for s in samps if s.get("card_format")]
+        maj_fmt = fmts[-1] if fmts else None
+        cnt = len(samps)
+        return {
+            "set_name": sbkt["set_name"],
+            "subset": sbkt["subset"],
+            "holder_type": sbkt["holder_type"],
+            "side": sbkt["side"],
+            "card_format": maj_fmt,
+            "sample_count": cnt,
+            "active": bool(cnt >= 3),
+            "gradient_polarity": maj_pol,
+            "mean_edge_strength": round(float(np.median(strengths)), 4) if strengths else None,
+            "border_luma_delta": round(float(np.median(lumas)), 4) if lumas else None,
+            "card_aspect_ratio": round(float(np.median(ars)), 4) if ars else None,
+            "outer_w_norm": round(float(np.median(ws)), 4) if ws else None,
+            "outer_h_norm": round(float(np.median(hs)), 4) if hs else None,
+        }
+
+    assisted_edge_snap_priors = {
+        k: _aggregate_snap_bucket(v) for k, v in snap_buckets.items()
+    }
+
     now_iso = datetime.now().isoformat(timespec="seconds")
     payload = {
         "schema_version": 2,
@@ -11605,7 +11804,8 @@ def rebuild_learned_set_priors(
         "last_rebuilt_at": now_iso,
         "explicit_geometry_edits": explicit_geometry_edits,
         "explicit_defect_flags": explicit_defect_flags,
-        "total_explicit_edits": explicit_geometry_edits + explicit_defect_flags,
+        "assisted_edge_snap_edits": assisted_edge_snap_edits,
+        "total_explicit_edits": explicit_geometry_edits + explicit_defect_flags + assisted_edge_snap_edits,
         "tiers": {
             "set_subset_side": {
                 k: _aggregate_bucket(v, "set_subset_side", 3, 3) for k, v in buckets_sss.items()
@@ -11617,6 +11817,7 @@ def rebuild_learned_set_priors(
                 k: _aggregate_bucket(v, "format_side", 5, 3) for k, v in buckets_fs.items()
             },
         },
+        "assisted_edge_snap_priors": assisted_edge_snap_priors,
     }
 
     out_p.parent.mkdir(parents=True, exist_ok=True)
@@ -11826,18 +12027,53 @@ def get_grading_learning_summary(
     active_sets.sort(key=lambda r: (-int(r["sample_count"]), r["tier"], r["bucket"]))
     pending_sets.sort(key=lambda r: (-int(r["sample_count"]), r["tier"], r["bucket"]))
 
+    snap_priors_map = (data or {}).get("assisted_edge_snap_priors") if isinstance((data or {}).get("assisted_edge_snap_priors"), dict) else {}
+    assisted_edge_snap_priors_list: list[dict] = []
+    for skey, s_entry in snap_priors_map.items():
+        if not isinstance(s_entry, dict):
+            continue
+        s_cnt = int(s_entry.get("sample_count") or 0)
+        if s_cnt <= 0:
+            continue
+        s_set = str(s_entry.get("set_name") or "").strip()
+        s_sub = str(s_entry.get("subset") or "").strip()
+        s_holder = str(s_entry.get("holder_type") or "raw").strip()
+        s_side = str(s_entry.get("side") or "front").strip().lower()
+        assisted_edge_snap_priors_list.append({
+            "key": skey,
+            "bucket": " | ".join([p_x for p_x in (s_set, s_sub, s_holder, s_side) if p_x]),
+            "set_name": s_set,
+            "subset": s_sub,
+            "holder_type": s_holder,
+            "side": s_side,
+            "card_format": s_entry.get("card_format"),
+            "sample_count": s_cnt,
+            "active": bool(s_entry.get("active", s_cnt >= 3)),
+            "gradient_polarity": s_entry.get("gradient_polarity"),
+            "mean_edge_strength": s_entry.get("mean_edge_strength"),
+            "border_luma_delta": s_entry.get("border_luma_delta"),
+            "card_aspect_ratio": s_entry.get("card_aspect_ratio"),
+            "outer_w_norm": s_entry.get("outer_w_norm"),
+            "outer_h_norm": s_entry.get("outer_h_norm"),
+        })
+    assisted_edge_snap_priors_list.sort(key=lambda r: (-int(r["sample_count"]), r["bucket"]))
+    assisted_snap_edits = int((data or {}).get("assisted_edge_snap_edits") or sum(r["sample_count"] for r in assisted_edge_snap_priors_list))
+
     return {
         "ok": True,
         "untouched_cards_ignored": True,
         "policy": "Untouched cards are never assumed perfect or used for training — only explicit centering, corner, and defect-flag edits teach the model.",
         "explicit_geometry_edits": explicit_geom,
         "explicit_defect_flags": explicit_flags,
-        "total_explicit_edits": explicit_geom + explicit_flags,
+        "assisted_edge_snap_edits": assisted_snap_edits,
+        "total_explicit_edits": explicit_geom + explicit_flags + assisted_snap_edits,
         "active_set_count": len(active_sets),
         "pending_set_count": len(pending_sets),
         "last_rebuilt_at": last_rebuilt_at,
         "active_sets": active_sets,
         "pending_sets": pending_sets,
+        "assisted_edge_snap_prior_count": len(assisted_edge_snap_priors_list),
+        "assisted_edge_snap_priors": assisted_edge_snap_priors_list,
     }
 
 
@@ -11846,6 +12082,8 @@ def update_card_grading_geometry(
     sku: str,
     batch_name: str = "",
     payload: Optional[dict] = None,
+    *,
+    session_id: Optional[str] = None,
 ) -> dict:
     """
     Persists manual per-side `outer_card_rect`, `inner_frame_rect`, and/or 4 `corners`
@@ -11854,6 +12092,7 @@ def update_card_grading_geometry(
     PSA/BGS estimates, and cache-only ROI.
     """
     p = payload if isinstance(payload, dict) else {}
+    eff_session_id = str(session_id or p.get("session_id") or p.get("sessionId") or "").strip() or None
     side_raw = str(p.get("side") or "Front").strip().lower()
     side_key = "back" if side_raw == "back" else "front"
     reprocess = bool(p.get("reprocess", False))
@@ -11878,6 +12117,16 @@ def update_card_grading_geometry(
         batch_name=resolved["batch_name"],
         front_file=str(row_d.get("Front_File") or (f_p.name if f_p else "")),
     )
+    if eff_session_id:
+        from Core.image_deskew import ensure_deep_dive_session_snapshot
+        ensure_deep_dive_session_snapshot(
+            eff_session_id,
+            resolved["sku"],
+            resolved["front_path"],
+            resolved["back_path"],
+            corner_path=resolved.get("corners_path"),
+            diag_path=diag_path,
+        )
 
     diag = insp["diagnostics"]
     ov = _default_grading_overrides()
@@ -12117,7 +12366,6 @@ def update_card_grading_geometry(
         **extra_rows,
     }
 
-
 def auto_place_inner_box_for_card(
     target_type: str,
     sku: str,
@@ -12126,6 +12374,8 @@ def auto_place_inner_box_for_card(
     outer_card_rect: Any = None,
     card_size: str = "auto",
     save: bool = True,
+    *,
+    session_id: Optional[str] = None,
 ) -> dict:
     """
     Auto-detects `inner_design_rect` (aliased as `inner_frame_rect`) strictly inside the
@@ -12133,6 +12383,7 @@ def auto_place_inner_box_for_card(
     and `diagnostics["centering"][side_key]` WITHOUT triggering full `estimate_card_pregrade(...)`
     or wiping confirmed defects, and optionally persists diagnostics & manifest/inventory centering.
     """
+    eff_session_id = str(session_id or "").strip() or None
     side_raw = str(side or "Front").strip().lower()
     side_key = "back" if side_raw == "back" else "front"
     side_label = "Back" if side_key == "back" else "Front"
@@ -12157,6 +12408,16 @@ def auto_place_inner_box_for_card(
         batch_name=resolved["batch_name"],
         front_file=str(row_d.get("Front_File") or (f_p.name if f_p else "")),
     )
+    if eff_session_id:
+        from Core.image_deskew import ensure_deep_dive_session_snapshot
+        ensure_deep_dive_session_snapshot(
+            eff_session_id,
+            resolved["sku"],
+            resolved["front_path"],
+            resolved["back_path"],
+            corner_path=resolved.get("corners_path"),
+            diag_path=diag_path,
+        )
     diag = load_grading_diagnostics(diag_path)
     if diag is None:
         insp = inspect_card_grading_diagnostics(target_type=target_type, sku=sku, batch_name=batch_name)
@@ -12273,6 +12534,681 @@ def auto_place_inner_box_for_card(
         "card": updated_card,
         "reprocessed": False,
         **extra_rows,
+    }
+
+
+def _clean_xywh_rect(raw_r: Any) -> Optional[list[float]]:
+    if not (isinstance(raw_r, (list, tuple)) and len(raw_r) == 4):
+        return None
+    try:
+        rx, ry, rw, rh = [float(v) for v in raw_r]
+    except Exception:
+        return None
+    rx = float(np.clip(rx, 0.0, 0.95))
+    ry = float(np.clip(ry, 0.0, 0.95))
+    rw = float(np.clip(rw, 0.05, 1.0 - rx))
+    rh = float(np.clip(rh, 0.05, 1.0 - ry))
+    return [round(rx, 4), round(ry, 4), round(rw, 4), round(rh, 4)]
+
+
+def _clean_corners_dict(raw_corners: Any) -> Optional[dict[str, list[float]]]:
+    if not isinstance(raw_corners, dict):
+        return None
+    clean_c: dict[str, list[float]] = {}
+    for ck in ("tl", "tr", "bl", "br"):
+        pt = raw_corners.get(ck)
+        if not (isinstance(pt, (list, tuple)) and len(pt) == 2):
+            return None
+        try:
+            clean_c[ck] = [
+                round(float(np.clip(float(pt[0]), 0.0, 1.0)), 4),
+                round(float(np.clip(float(pt[1]), 0.0, 1.0)), 4),
+            ]
+        except Exception:
+            return None
+    return clean_c
+
+
+def _save_updated_card_row(resolved: dict, csv_grade: dict) -> tuple[dict, dict]:
+    df = resolved["df"]
+    r_idx = resolved["r_idx"]
+    is_inv = resolved["target_type"] == "inventory"
+    df = _apply_csv_grade_and_cache_roi(df, r_idx, csv_grade, is_inventory=is_inv)
+    if is_inv:
+        saved_df = save_inventory_df(df)
+        updated_card = saved_df[saved_df["SKU"].astype(str).str.strip() == resolved["sku"]].iloc[0].to_dict()
+        return updated_card, {"rows": saved_df.to_dict(orient="records")}
+    man_p = resolved["manifest_path"]
+    atomic_write_text(man_p, df.to_csv(index=False), encoding="utf-8-sig")
+    updated_card = df.loc[r_idx].to_dict()
+    return updated_card, {"cards": df.to_dict(orient="records")}
+
+
+def _rebuild_corners_sheet_safe(
+    f_p: Optional[Path],
+    b_p: Optional[Path],
+    c_p: Optional[Path],
+    f_outer_xywh: Optional[list[float]],
+    b_outer_xywh: Optional[list[float]],
+) -> Optional[Path]:
+    if c_p is None or f_p is None or b_p is None or not f_p.exists() or not b_p.exists():
+        return None
+    try:
+        with Image.open(f_p) as fim:
+            f_im = fim.convert("RGB")
+        with Image.open(b_p) as bim:
+            b_im = bim.convert("RGB")
+        f_box = _box_from_norm(f_outer_xywh, f_im) or detect_physical_card_box(f_im)
+        b_box = _box_from_norm(b_outer_xywh, b_im) or detect_physical_card_box(b_im)
+        c_im = build_corners_inspection_sheet(f_im, b_im, front_box=f_box, back_box=b_box)
+        tmp_c = c_p.with_suffix(".tmp.jpg")
+        c_im.save(tmp_c, format="JPEG", quality=92)
+        os.replace(str(tmp_c), str(c_p))
+        invalidate_image_caches(c_p)
+        return c_p
+    except Exception:
+        return None
+
+
+def run_assisted_edge_snap_for_sku(
+    sku: str,
+    side: str,
+    rough_outer_rect_norm: Any,
+    *,
+    straighten_deg: float = 0.0,
+    band_ratio: float = 0.028,
+    card_format: Optional[str] = None,
+    target_type: str = "inventory",
+    batch_name: str = "",
+    rect_format: str = "auto",
+) -> dict:
+    """
+    Read-only Assisted Edge Snap wrapper for a SKU/side.
+    NEVER mutates any image, diagnostics, or CSV on disk.
+    Accepts `[x1, y1, x2, y2]` (`*_norm`) or `[x, y, w, h]` when `rect_format="xywh"`.
+    """
+    from Core.image_deskew import assisted_snap_card_edges, rect_xywh_to_xyxy
+
+    resolved = resolve_card_row_and_images(target_type, sku, batch_name=batch_name)
+    if not resolved.get("success"):
+        return resolved
+
+    side_raw = str(side or "Front").strip().lower()
+    side_key = "back" if side_raw == "back" else "front"
+    side_label = "Back" if side_key == "back" else "Front"
+
+    side_p = (resolved["back_path"] or resolved["front_path"]) if side_key == "back" else (resolved["front_path"] or resolved["back_path"])
+    if side_p is None or not side_p.exists():
+        return {"success": False, "error": f"{side_label} image not found for SKU {resolved['sku']}."}
+
+    if not (isinstance(rough_outer_rect_norm, (list, tuple)) and len(rough_outer_rect_norm) == 4):
+        return {"success": False, "error": "rough_outer_rect_norm must be a 4-element rect."}
+
+    if str(rect_format or "auto").strip().lower() == "xywh":
+        rough_xyxy = rect_xywh_to_xyxy(list(rough_outer_rect_norm))
+    else:
+        rough_xyxy = [float(v) for v in rough_outer_rect_norm]
+
+    if not rough_xyxy:
+        return {"success": False, "error": "Invalid rough_outer_rect_norm."}
+
+    snap_res = assisted_snap_card_edges(
+        side_p,
+        rough_xyxy,
+        straighten_deg=float(straighten_deg or 0.0),
+        band_ratio=float(band_ratio or 0.028),
+        card_format=card_format,
+    )
+    return {
+        **snap_res,
+        "success": True,
+        "sku": resolved["sku"],
+        "side": side_label,
+    }
+
+
+def apply_deep_dive_unified_save(
+    sku: str,
+    payload: Optional[dict] = None,
+    *,
+    session_id: Optional[str] = None,
+) -> dict:
+    """
+    Unified atomic Deep-Dive save pipeline:
+      1. Lazily captures pre-session baseline snapshot if `session_id` is active.
+      2. Merges `transform_state` (`coarse_rot_deg` independent per side; `straighten_deg`
+         optionally mirrored `-straighten_deg`; `crop_mode` / `manual_crop_box_norm`
+         optionally mirrored horizontally) and renders non-destructive transforms.
+      3. Saves active-side geometry (`outer_card_rect` / `outer_card_rect_norm`,
+         `corners` / `corners_norm`, `inner_frame_rect` / `inner_frame_rect_norm`, `card_format`).
+      4. Optionally mirrors outer rect + 4 corners horizontally onto the opposite side
+         WITHOUT ever copying Front's inner artwork box onto Back (or vice versa), and
+         optionally re-detects opposite-side inner box inside the mirrored outer rect.
+      5. Rebuilds corner crops, recomputes canonical centering/grades, saves diagnostics + CSV,
+         logs explicit `assisted_edge_snap_confirmed` / `manual_geometry_update` feedback, and
+         returns cache-busted payload.
+    """
+    from Core.image_deskew import (
+        ensure_deep_dive_session_snapshot,
+        has_deep_dive_session_snapshot,
+        has_raw_original_backup,
+        mirror_geometry_across_card,
+        rect_xywh_to_xyxy,
+        rect_xyxy_to_xywh,
+        render_non_destructive_card_transform,
+    )
+
+    p = payload if isinstance(payload, dict) else {}
+    target_type = str(p.get("target_type") or p.get("targetType") or "inventory").strip().lower()
+    batch_name = str(p.get("batch_name") or p.get("batchName") or "").strip()
+    side_raw = str(p.get("side") or "Front").strip().lower()
+    side_key = "back" if side_raw == "back" else "front"
+    opp_key = "front" if side_key == "back" else "back"
+    side_label = "Back" if side_key == "back" else "Front"
+    eff_session_id = str(session_id or p.get("session_id") or p.get("sessionId") or "").strip() or None
+
+    resolved = resolve_card_row_and_images(target_type, sku, batch_name=batch_name)
+    if not resolved.get("success"):
+        return resolved
+
+    row_d = resolved["row"]
+    f_raw_p: Optional[Path] = resolved["front_path"]
+    b_raw_p: Optional[Path] = resolved["back_path"]
+    c_p: Optional[Path] = resolved.get("corners_path")
+    f_p = f_raw_p or b_raw_p
+    b_p = b_raw_p or f_raw_p
+    if f_p is None or not f_p.exists():
+        return {"success": False, "error": f"No card scan images found for SKU {resolved['sku']}."}
+
+    opp_exists = bool(
+        f_raw_p is not None
+        and b_raw_p is not None
+        and f_raw_p.exists()
+        and b_raw_p.exists()
+        and f_raw_p.resolve() != b_raw_p.resolve()
+    )
+
+    diag_path = get_grading_diagnostics_path(
+        sku=resolved["sku"],
+        target_type=resolved["target_type"],
+        batch_name=resolved["batch_name"],
+        front_file=str(row_d.get("Front_File") or f_p.name),
+    )
+
+    # Step 1: Lazy pre-session baseline snapshot BEFORE any mutation
+    if eff_session_id:
+        ensure_deep_dive_session_snapshot(
+            eff_session_id,
+            resolved["sku"],
+            f_raw_p,
+            b_raw_p,
+            corner_path=c_p,
+            diag_path=diag_path,
+        )
+
+    diag = load_grading_diagnostics(diag_path)
+    if diag is None:
+        insp = inspect_card_grading_diagnostics(
+            target_type=resolved["target_type"],
+            sku=resolved["sku"],
+            batch_name=resolved["batch_name"],
+        )
+        if not insp.get("success"):
+            return insp
+        diag = insp["diagnostics"]
+
+    diag_mut = json.loads(json.dumps(diag))
+    ov = _default_grading_overrides()
+    if isinstance(diag_mut.get("overrides"), dict):
+        ov.update(diag_mut["overrides"])
+    man_geom = dict(ov.get("manual_geometry") or {})
+    cent_all = dict(diag_mut.get("centering") or {})
+    ts_all = _normalize_transform_state(diag_mut.get("transform_state"))
+    prev_ts = json.loads(json.dumps(ts_all))
+
+    # Step 2: Merge transform_state
+    ts_in = p.get("transform_state") if isinstance(p.get("transform_state"), dict) else {}
+    ts_side_in = ts_in.get(side_key) if isinstance(ts_in.get(side_key), dict) else {}
+    ts_opp_in = ts_in.get(opp_key) if isinstance(ts_in.get(opp_key), dict) else {}
+
+    coarse_by_side = p.get("coarse_rot_by_side") if isinstance(p.get("coarse_rot_by_side"), dict) else {}
+    if "coarse_rot_deg" in p and p.get("coarse_rot_deg") is not None:
+        ts_all[side_key]["coarse_rot_deg"] = _normalize_coarse_rot_deg(p.get("coarse_rot_deg"))
+    elif "coarse_rot_deg" in ts_side_in and ts_side_in.get("coarse_rot_deg") is not None:
+        ts_all[side_key]["coarse_rot_deg"] = _normalize_coarse_rot_deg(ts_side_in.get("coarse_rot_deg"))
+    for s_k in ("front", "back"):
+        if s_k in coarse_by_side and coarse_by_side[s_k] is not None:
+            ts_all[s_k]["coarse_rot_deg"] = _normalize_coarse_rot_deg(coarse_by_side[s_k])
+    if "coarse_rot_deg" in ts_opp_in and ts_opp_in.get("coarse_rot_deg") is not None and opp_key not in coarse_by_side:
+        ts_all[opp_key]["coarse_rot_deg"] = _normalize_coarse_rot_deg(ts_opp_in.get("coarse_rot_deg"))
+
+    mirror_straighten = bool(p.get("mirror_straighten", True))
+    mirror_outer_corners = bool(p.get("mirror_outer_corners", True))
+    mirror_crop = bool(p.get("mirror_crop", mirror_outer_corners or mirror_straighten))
+
+    straighten_provided = ("straighten_deg" in p and p.get("straighten_deg") is not None) or (
+        "straighten_deg" in ts_side_in and ts_side_in.get("straighten_deg") is not None
+    )
+    if "straighten_deg" in p and p.get("straighten_deg") is not None:
+        ts_all[side_key]["straighten_deg"] = round(float(np.clip(float(p.get("straighten_deg")), -15.0, 15.0)), 2)
+    elif "straighten_deg" in ts_side_in and ts_side_in.get("straighten_deg") is not None:
+        ts_all[side_key]["straighten_deg"] = round(float(np.clip(float(ts_side_in.get("straighten_deg")), -15.0, 15.0)), 2)
+
+    if opp_exists and mirror_straighten and straighten_provided:
+        ts_all[opp_key]["straighten_deg"] = round(-float(ts_all[side_key]["straighten_deg"]), 2)
+    elif opp_exists and "straighten_deg" in ts_opp_in and ts_opp_in.get("straighten_deg") is not None:
+        ts_all[opp_key]["straighten_deg"] = round(float(np.clip(float(ts_opp_in.get("straighten_deg")), -15.0, 15.0)), 2)
+
+    crop_provided = (
+        ("crop_mode" in p and p.get("crop_mode") is not None)
+        or ("crop_mode" in ts_side_in and ts_side_in.get("crop_mode") is not None)
+        or ("manual_crop_box_norm" in p and p.get("manual_crop_box_norm") is not None)
+        or ("manual_crop_box_norm" in ts_side_in and ts_side_in.get("manual_crop_box_norm") is not None)
+    )
+    raw_cm = p.get("crop_mode") if "crop_mode" in p else ts_side_in.get("crop_mode")
+    if raw_cm is not None:
+        cm_clean = str(raw_cm).strip().lower()
+        if cm_clean in ("none", "auto", "manual"):
+            ts_all[side_key]["crop_mode"] = cm_clean
+            if cm_clean == "none":
+                ts_all[side_key]["manual_crop_box_norm"] = None
+    if "expand_manual_border" in p:
+        ts_all[side_key]["expand_manual_border"] = bool(p.get("expand_manual_border", True))
+    elif "expand_manual_border" in ts_side_in:
+        ts_all[side_key]["expand_manual_border"] = bool(ts_side_in.get("expand_manual_border", True))
+
+    raw_mcb = p.get("manual_crop_box_norm") if "manual_crop_box_norm" in p else ts_side_in.get("manual_crop_box_norm")
+    if isinstance(raw_mcb, (list, tuple)) and len(raw_mcb) == 4:
+        mcb_clean = [round(float(v), 4) for v in raw_mcb]
+        if mcb_clean[2] > mcb_clean[0] + 0.01 and mcb_clean[3] > mcb_clean[1] + 0.01:
+            ts_all[side_key]["manual_crop_box_norm"] = mcb_clean
+            if raw_cm is None:
+                ts_all[side_key]["crop_mode"] = "manual"
+
+    if opp_exists and mirror_crop and crop_provided:
+        if ts_all[side_key]["crop_mode"] != "none" or prev_ts[side_key]["crop_mode"] != "none":
+            ts_all[opp_key]["crop_mode"] = ts_all[side_key]["crop_mode"]
+            ts_all[opp_key]["expand_manual_border"] = ts_all[side_key]["expand_manual_border"]
+            if ts_all[side_key]["crop_mode"] == "manual" and ts_all[side_key]["manual_crop_box_norm"]:
+                mir_crop = mirror_geometry_across_card(ts_all[side_key]["manual_crop_box_norm"])
+                ts_all[opp_key]["manual_crop_box_norm"] = mir_crop["outer_card_rect_norm"]
+            elif ts_all[side_key]["crop_mode"] == "none":
+                ts_all[opp_key]["manual_crop_box_norm"] = None
+
+    # Resolve incoming active-side geometry inputs
+    raw_outer_norm = p.get("outer_card_rect_norm")
+    raw_outer_xywh = p.get("outer_card_rect")
+    outer_r = _clean_xywh_rect(rect_xyxy_to_xywh(raw_outer_norm)) if raw_outer_norm is not None else _clean_xywh_rect(raw_outer_xywh)
+
+    raw_corners_in = p.get("corners_norm") if p.get("corners_norm") is not None else p.get("corners")
+    clean_corners = _clean_corners_dict(raw_corners_in)
+    if outer_r is None and clean_corners is not None:
+        xs_c = [clean_corners[k][0] for k in ("tl", "tr", "bl", "br")]
+        ys_c = [clean_corners[k][1] for k in ("tl", "tr", "bl", "br")]
+        outer_r = _clean_xywh_rect([min(xs_c), min(ys_c), max(xs_c) - min(xs_c), max(ys_c) - min(ys_c)])
+
+    raw_inner_norm = p.get("inner_frame_rect_norm")
+    raw_inner_xywh = p.get("inner_frame_rect") if p.get("inner_frame_rect") is not None else p.get("inner_design_rect")
+    inner_r = _clean_xywh_rect(rect_xyxy_to_xywh(raw_inner_norm)) if raw_inner_norm is not None else _clean_xywh_rect(raw_inner_xywh)
+
+    fmt_raw = p.get("card_format") if p.get("card_format") is not None else p.get("card_size")
+    fmt_clean = str(fmt_raw or "").strip().lower() if fmt_raw is not None else None
+    card_size_hint = fmt_clean if fmt_clean in ("standard", "mini", "oversized", "non_standard") else "auto"
+
+    # Determine which sides need image re-rendering
+    force_render = bool(p.get("force_render", False))
+    touched_paths: list[str] = []
+    applied_sides: list[str] = []
+    render_results: dict[str, dict] = {}
+    sides_to_check = [side_key, opp_key] if opp_exists else [side_key]
+
+    for s_k in sides_to_check:
+        s_path = b_p if s_k == "back" else f_p
+        s_changed = (ts_all[s_k] != prev_ts[s_k])
+        if not s_changed and not force_render:
+            continue
+        sc_existing = cent_all.get(s_k) or {}
+        if s_k == side_key and outer_r is not None:
+            render_outer_norm = rect_xywh_to_xyxy(outer_r)
+        elif s_k == opp_key and mirror_outer_corners and outer_r is not None:
+            render_outer_norm = mirror_geometry_across_card(rect_xywh_to_xyxy(outer_r))["outer_card_rect_norm"]
+        elif isinstance(sc_existing.get("outer_card_rect"), list) and len(sc_existing["outer_card_rect"]) == 4:
+            render_outer_norm = rect_xywh_to_xyxy(sc_existing["outer_card_rect"])
+        else:
+            render_outer_norm = None
+
+        r_res = render_non_destructive_card_transform(
+            s_path,
+            coarse_rot_deg=ts_all[s_k]["coarse_rot_deg"],
+            straighten_deg=ts_all[s_k]["straighten_deg"],
+            crop_mode=ts_all[s_k]["crop_mode"],
+            manual_crop_box_norm=ts_all[s_k]["manual_crop_box_norm"],
+            outer_card_rect_norm=render_outer_norm,
+            card_size=card_size_hint,
+            expand_manual_border=ts_all[s_k]["expand_manual_border"],
+            save_to_path=s_path,
+        )
+        render_results[s_k] = r_res
+        invalidate_image_caches(s_path)
+        if str(s_path) not in touched_paths:
+            touched_paths.append(str(s_path))
+        if s_k not in applied_sides:
+            applied_sides.append(s_k)
+
+    # Step 3: Update active side geometry
+    side_p = b_p if side_key == "back" else f_p
+    with Image.open(side_p) as sim_sz:
+        side_w, side_h = int(sim_sz.width), int(sim_sz.height)
+
+    side_geom = dict(man_geom.get(side_key) or {})
+    sc = dict(cent_all.get(side_key) or {})
+
+    # If a crop was newly rendered on active side and caller did not pass post-crop coords,
+    # adopt the post-crop outer_card_rect from render_non_destructive_card_transform.
+    active_r_res = render_results.get(side_key)
+    if (
+        active_r_res
+        and ts_all[side_key]["crop_mode"] in ("auto", "manual")
+        and not bool(p.get("coords_post_crop", False))
+        and isinstance(active_r_res.get("outer_card_rect"), list)
+    ):
+        outer_r = _clean_xywh_rect(active_r_res["outer_card_rect"])
+        clean_corners = None
+
+    if clean_corners is not None:
+        side_geom["corners"] = clean_corners
+    if outer_r is not None:
+        side_geom["outer_card_rect"] = outer_r
+    if inner_r is not None:
+        side_geom["inner_frame_rect"] = inner_r
+    if fmt_clean in ("standard", "mini", "oversized", "non_standard"):
+        side_geom["card_format"] = fmt_clean
+    elif fmt_clean == "auto":
+        side_geom.pop("card_format", None)
+
+    eff_outer = side_geom.get("outer_card_rect") or sc.get("outer_card_rect") or [0.05, 0.05, 0.90, 0.90]
+    eff_outer = _clean_xywh_rect(eff_outer) or [0.05, 0.05, 0.90, 0.90]
+    sc["outer_card_rect"] = eff_outer
+
+    if clean_corners is not None:
+        sc["corners"] = clean_corners
+    elif outer_r is not None or not isinstance(sc.get("corners"), dict) or len(sc.get("corners") or {}) != 4:
+        ox_c, oy_c, ow_c, oh_c = eff_outer
+        sc["corners"] = {
+            "tl": [ox_c, oy_c],
+            "tr": [round(ox_c + ow_c, 4), oy_c],
+            "bl": [ox_c, round(oy_c + oh_c, 4)],
+            "br": [round(ox_c + ow_c, 4), round(oy_c + oh_c, 4)],
+        }
+        if outer_r is not None:
+            side_geom["corners"] = dict(sc["corners"])
+
+    if "card_format" in side_geom:
+        sc["card_format"] = side_geom["card_format"]
+    elif fmt_clean == "auto" or not sc.get("card_format"):
+        sc["card_format"] = _infer_card_format_from_box_dims(
+            int(round(eff_outer[2] * side_w)),
+            int(round(eff_outer[3] * side_h)),
+        )
+
+    if inner_r is not None:
+        sc["inner_frame_rect"] = inner_r
+        sc["inner_design_rect"] = list(inner_r)
+    elif bool(p.get("redetect_active_inner", False)) or (
+        active_r_res and ts_all[side_key]["crop_mode"] in ("auto", "manual") and not bool(p.get("coords_post_crop", False))
+    ):
+        with Image.open(side_p) as s_im_rd:
+            rd_act = redetect_inner_box_from_outer(s_im_rd.convert("RGB"), eff_outer, card_size=sc.get("card_format") or "standard")
+        sc["inner_frame_rect"] = list(rd_act["inner_frame_rect"])
+        sc["inner_design_rect"] = list(rd_act["inner_design_rect"])
+        side_geom.pop("inner_frame_rect", None)
+    elif isinstance(sc.get("inner_frame_rect"), list) and len(sc["inner_frame_rect"]) == 4:
+        ox_c, oy_c, ow_c, oh_c = eff_outer
+        ix_old, iy_old, iw_old, ih_old = [float(v) for v in sc["inner_frame_rect"]]
+        ix_n = float(np.clip(ix_old, ox_c + 0.002, ox_c + ow_c - 0.02))
+        iy_n = float(np.clip(iy_old, oy_c + 0.002, oy_c + oh_c - 0.02))
+        iw_n = float(np.clip(iw_old, 0.015, (ox_c + ow_c) - ix_n - 0.002))
+        ih_n = float(np.clip(ih_old, 0.015, (oy_c + oh_c) - iy_n - 0.002))
+        sc["inner_frame_rect"] = [round(ix_n, 4), round(iy_n, 4), round(iw_n, 4), round(ih_n, 4)]
+        sc["inner_design_rect"] = list(sc["inner_frame_rect"])
+
+    sc["skew_deg"] = ts_all[side_key]["straighten_deg"]
+    sc["geometry_source"] = "manual_override"
+    sc = _sync_side_centering_fields(sc, iw=side_w, ih=side_h)
+    cent_all[side_key] = sc
+    man_geom[side_key] = side_geom
+    if side_key not in applied_sides:
+        applied_sides.append(side_key)
+
+    # Step 4: Mirror outer rect + 4 corners onto opposite side (NEVER copy inner box!)
+    if opp_exists and mirror_outer_corners:
+        opp_p = b_p if opp_key == "back" else f_p
+        with Image.open(opp_p) as opp_im_sz:
+            opp_w, opp_h = int(opp_im_sz.width), int(opp_im_sz.height)
+            opp_rgb = opp_im_sz.convert("RGB") if bool(p.get("redetect_opposite_inner", True)) else None
+
+        mir_res = mirror_geometry_across_card(
+            rect_xywh_to_xyxy(eff_outer),
+            sc.get("corners"),
+        )
+        opp_outer = _clean_xywh_rect(mir_res["outer_card_rect"]) or list(eff_outer)
+        opp_corners = _clean_corners_dict(mir_res["corners_norm"]) or mir_res["corners_norm"]
+
+        opp_geom = dict(man_geom.get(opp_key) or {})
+        opp_sc = dict(cent_all.get(opp_key) or {})
+        opp_geom["outer_card_rect"] = list(opp_outer)
+        opp_geom["corners"] = dict(opp_corners)
+        opp_sc["outer_card_rect"] = list(opp_outer)
+        opp_sc["corners"] = dict(opp_corners)
+        opp_sc["skew_deg"] = ts_all[opp_key]["straighten_deg"]
+        if not opp_sc.get("card_format"):
+            opp_sc["card_format"] = sc.get("card_format") or _infer_card_format_from_box_dims(
+                int(round(opp_outer[2] * opp_w)),
+                int(round(opp_outer[3] * opp_h)),
+            )
+
+        # NEVER copy active side's inner artwork box onto opposite side!
+        if opp_rgb is not None and bool(p.get("redetect_opposite_inner", True)):
+            opp_rd = redetect_inner_box_from_outer(
+                opp_rgb,
+                opp_outer,
+                card_size=opp_sc.get("card_format") or "standard",
+            )
+            opp_sc["inner_frame_rect"] = list(opp_rd["inner_frame_rect"])
+            opp_sc["inner_design_rect"] = list(opp_rd["inner_design_rect"])
+            opp_geom.pop("inner_frame_rect", None)
+        elif isinstance(opp_sc.get("inner_frame_rect"), list) and len(opp_sc["inner_frame_rect"]) == 4:
+            ox_o, oy_o, ow_o, oh_o = opp_outer
+            ix_o, iy_o, iw_o, ih_o = [float(v) for v in opp_sc["inner_frame_rect"]]
+            ix_n = float(np.clip(ix_o, ox_o + 0.002, ox_o + ow_o - 0.02))
+            iy_n = float(np.clip(iy_o, oy_o + 0.002, oy_o + oh_o - 0.02))
+            iw_n = float(np.clip(iw_o, 0.015, (ox_o + ow_o) - ix_n - 0.002))
+            ih_n = float(np.clip(ih_o, 0.015, (oy_o + oh_o) - iy_n - 0.002))
+            opp_sc["inner_frame_rect"] = [round(ix_n, 4), round(iy_n, 4), round(iw_n, 4), round(ih_n, 4)]
+            opp_sc["inner_design_rect"] = list(opp_sc["inner_frame_rect"])
+
+        opp_sc["geometry_source"] = "mirrored_override"
+        opp_sc = _sync_side_centering_fields(opp_sc, iw=opp_w, ih=opp_h)
+        cent_all[opp_key] = opp_sc
+        man_geom[opp_key] = opp_geom
+        if opp_key not in applied_sides:
+            applied_sides.append(opp_key)
+
+    # Step 5: Atomic recompute, corner crops, save diagnostics + CSV, learning feedback
+    ov["manual_geometry"] = man_geom
+    diag_mut["centering"] = cent_all
+    diag_mut["transform_state"] = ts_all
+
+    with Image.open(f_p) as fim_fin:
+        fw_fin, fh_fin = int(fim_fin.width), int(fim_fin.height)
+    with Image.open(b_p) as bim_fin:
+        bw_fin, bh_fin = int(bim_fin.width), int(bim_fin.height)
+    diag_mut["source_images"] = {
+        "front_file": f_p.name,
+        "front_mtime": round(f_p.stat().st_mtime, 3) if f_p.exists() else 0.0,
+        "front_size": [fw_fin, fh_fin],
+        "back_file": b_p.name,
+        "back_mtime": round(b_p.stat().st_mtime, 3) if b_p.exists() else 0.0,
+        "back_size": [bw_fin, bh_fin],
+    }
+
+    rebuilt_c = _rebuild_corners_sheet_safe(
+        f_p,
+        b_p,
+        c_p,
+        (cent_all.get("front") or {}).get("outer_card_rect"),
+        (cent_all.get("back") or {}).get("outer_card_rect"),
+    )
+    if rebuilt_c is not None and str(rebuilt_c) not in touched_paths:
+        touched_paths.append(str(rebuilt_c))
+
+    csv_grade, updated_diag = recompute_grades_from_diagnostics(diag_mut, overrides=ov)
+    save_grading_diagnostics(diag_path, updated_diag)
+    if str(diag_path) not in touched_paths:
+        touched_paths.append(str(diag_path))
+
+    updated_card, extra_rows = _save_updated_card_row(resolved, csv_grade)
+
+    # Explicit learning loop: Assisted Edge Snap confirmed + manual geometry update
+    used_assisted_snap = bool(p.get("used_assisted_snap", False))
+    if used_assisted_snap:
+        snap_rec = {
+            "timestamp": datetime.now().isoformat(timespec="seconds"),
+            "error_type": "assisted_edge_snap_confirmed",
+            "target_type": resolved["target_type"],
+            "batch_name": resolved["batch_name"],
+            "sku": resolved["sku"],
+            "set_name": str(row_d.get("Set") or ""),
+            "subset": str(row_d.get("Subset") or row_d.get("Subset_Parallel") or ""),
+            "holder_type": str(p.get("holder_type") or row_d.get("Holder_Type") or "raw"),
+            "side": side_label,
+            "card_format": (updated_diag["centering"][side_key]).get("card_format") or "standard",
+            "outer_card_rect": (updated_diag["centering"][side_key]).get("outer_card_rect"),
+            "edge_telemetry": p.get("edge_telemetry") if isinstance(p.get("edge_telemetry"), dict) else {},
+            "edge_confidence": p.get("edge_confidence") if isinstance(p.get("edge_confidence"), dict) else {},
+            "card_metadata": {
+                "Set": str(row_d.get("Set") or ""),
+                "Subset": str(row_d.get("Subset") or row_d.get("Subset_Parallel") or ""),
+                "Holder_Type": str(p.get("holder_type") or row_d.get("Holder_Type") or "raw"),
+            },
+        }
+        CACHE_GRADING_FEEDBACK_DIR.mkdir(parents=True, exist_ok=True)
+        with interprocess_file_lock(GRADING_FEEDBACK_LOG_FILE.with_suffix(".lock")):
+            with open(GRADING_FEEDBACK_LOG_FILE, "a", encoding="utf-8") as fb_f:
+                fb_f.write(json.dumps(snap_rec, ensure_ascii=False) + "\n")
+        try:
+            rebuild_learned_set_priors()
+        except Exception:
+            pass
+
+    raw_front = has_raw_original_backup(f_raw_p) if f_raw_p is not None else False
+    raw_back = has_raw_original_backup(b_raw_p) if opp_exists else False
+    bust = int(time.time() * 1000)
+
+    return {
+        "success": True,
+        "sku": resolved["sku"],
+        "side": side_label,
+        "diagnostics": updated_diag,
+        "card": updated_card,
+        **extra_rows,
+        "transform_state": updated_diag["transform_state"],
+        "has_session_snapshot": has_deep_dive_session_snapshot(eff_session_id, resolved["sku"]) if eff_session_id else False,
+        "has_raw_original": bool(raw_front or raw_back),
+        "has_raw_original_front": raw_front,
+        "has_raw_original_back": raw_back,
+        "imageCacheBust": bust,
+        "frontCacheBust": bust,
+        "backCacheBust": bust,
+        "applied_sides": applied_sides,
+        "touched_paths": touched_paths,
+    }
+
+
+def revert_deep_dive_session_for_sku(
+    sku: str,
+    session_id: str,
+    *,
+    target_type: str = "inventory",
+    batch_name: str = "",
+) -> dict:
+    """
+    Restores the pre-session snapshot (`Front`, `Back`, `Corners`, and diagnostics sidecar)
+    for `(session_id, sku)`, refreshes CSV grade columns to match restored diagnostics,
+    and invalidates image caches.
+    """
+    from Core.image_deskew import has_raw_original_backup, restore_deep_dive_session_snapshot
+
+    resolved = resolve_card_row_and_images(target_type, sku, batch_name=batch_name)
+    if not resolved.get("success"):
+        return resolved
+
+    restored = restore_deep_dive_session_snapshot(session_id, resolved["sku"])
+    if not restored.get("success"):
+        return restored
+
+    f_raw_p: Optional[Path] = resolved["front_path"]
+    b_raw_p: Optional[Path] = resolved["back_path"]
+    c_p: Optional[Path] = resolved.get("corners_path")
+    f_p = f_raw_p or b_raw_p
+    b_p = b_raw_p or f_raw_p
+    for p_item in (f_p, b_p, c_p):
+        if p_item is not None and p_item.exists():
+            invalidate_image_caches(p_item)
+
+    row_d = resolved["row"]
+    diag_path = get_grading_diagnostics_path(
+        sku=resolved["sku"],
+        target_type=resolved["target_type"],
+        batch_name=resolved["batch_name"],
+        front_file=str(row_d.get("Front_File") or (f_p.name if f_p else "")),
+    )
+
+    restored_diag = load_grading_diagnostics(diag_path)
+    if restored_diag is None:
+        insp = inspect_card_grading_diagnostics(
+            target_type=resolved["target_type"],
+            sku=resolved["sku"],
+            batch_name=resolved["batch_name"],
+            force_recompute=True,
+        )
+        if not insp.get("success"):
+            return insp
+        restored_diag = insp["diagnostics"]
+
+    csv_grade, updated_diag = recompute_grades_from_diagnostics(restored_diag)
+    save_grading_diagnostics(diag_path, updated_diag)
+    updated_card, extra_rows = _save_updated_card_row(resolved, csv_grade)
+
+    opp_exists = bool(
+        f_raw_p is not None
+        and b_raw_p is not None
+        and f_raw_p.exists()
+        and b_raw_p.exists()
+        and f_raw_p.resolve() != b_raw_p.resolve()
+    )
+    raw_front = has_raw_original_backup(f_raw_p) if f_raw_p is not None else False
+    raw_back = has_raw_original_backup(b_raw_p) if opp_exists else False
+    bust = int(time.time() * 1000)
+
+    restored_files = list(restored.get("restored_files") or [])
+    touched_paths = list(dict.fromkeys([str(x) for x in restored_files] + [str(diag_path)]))
+
+    return {
+        "success": True,
+        "sku": resolved["sku"],
+        "diagnostics": updated_diag,
+        "card": updated_card,
+        **extra_rows,
+        "has_session_snapshot": False,
+        "has_raw_original": bool(raw_front or raw_back),
+        "has_raw_original_front": raw_front,
+        "has_raw_original_back": raw_back,
+        "imageCacheBust": bust,
+        "frontCacheBust": bust,
+        "backCacheBust": bust,
+        "restored_files": restored_files,
+        "touched_paths": touched_paths,
     }
 
 
