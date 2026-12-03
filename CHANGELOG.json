@@ -3,6 +3,26 @@
   "product": "Tabulas Card Hub",
   "releases": [
     {
+      "version": "0.27.0-beta.12",
+      "date": "2026-12-03",
+      "title": "Configurable 1-8 Parallel GPU Batch Workers, True Process-All Fan-Out Queue & Cross-Process Atomic SKU Safety",
+      "summary": "Raises the parallel GPU worker cap from 3 to a VRAM-aware configurable 1-8 (defaulting to 6 on >=12 GB VRAM GPUs with ~1.5s DirectML launch staggering), upgrades Process All into a true per-batch parallel fan-out queue with deduplication and work-stealing auto-promotion, adds a compact top-bar Queued (N) pill, fixes the orphan-modal dispatch payload, and hardens cross-process SKU reservation and per-batch locking.",
+      "sections": {
+        "Features & Improvements": [
+          "VRAM-Aware Configurable GPU Worker Pool (Core/compute_backend.py, cli.py): Added get_recommended_max_gpu_workers() and get_effective_max_gpu_workers() defaulting to 6 concurrent GPU workers on >=12 GB VRAM GPUs (configurable 1-8), 4 on 8-11 GB GPUs, and 2-3 on <8 GB / CPU fallback, plus a 1.5s DirectML subprocess launch stagger to prevent DXGI VRAM init spikes.",
+          "True Parallel Fan-Out Queue & Work-Stealing Promotion (cli.py, launch_tabulas_hub.py): Added start_batch_scan_fanout(), POST /api/jobs/start-batch-fanout, and fan_out_all_batches support on POST /api/jobs/start to dispatch one scan_ingest job per pending incoming batch (largest-first, skipping active/queued duplicates), cap active GPU workers at max_concurrent_gpu_workers, and auto-promote queued batches across idle slots.",
+          "Atomic Cross-Process SKU Reservation & Per-Batch Locking (Core/database.py, Core/batch_processor.py, Core/config.py): Added reserve_next_sku_int() backed by interprocess_file_lock and a persisted high-water counter cross-checked against Inventory.csv and batch manifests, plus acquire_batch_processing_lock() and manifest flush locking to eliminate SKU or folder collisions across 8 parallel workers."
+        ],
+        "UI & Workflow": [
+          "Compute Settings GPU Worker Selector & Compact Top-Bar Queue (App.jsx): Replaced the 1-3 GPU worker cap with a 1-8 Max Parallel GPU Workers selector showing the VRAM-recommended option, upgraded Process All to fan out in parallel, added a compact clickable Queued (N) pill + active worker overflow cap in the top header bar, and bounded Live Monitor queued lists."
+        ],
+        "Bug Fixes": [
+          "Fixed Orphan Modal Batch Dispatch Payload (App.jsx): Aligned Process Newly Paired Cards to use canonical 'ingest_inventory' and batch_names: [targetB] matching the main Scan Processor.",
+          "Hardened Windows Lock Release Under Heavy Multi-Process Contention (Core/config.py): Added transient PermissionError retry on interprocess_file_lock release so concurrent lock readers on Windows cannot block lock unlink across 8 parallel workers."
+        ]
+      }
+    },
+    {
       "version": "0.27.0-beta.11",
       "date": "2026-12-02",
       "title": "Deep-Dive Zero-Distortion Crop, Front↔Back Mirroring, Assisted Edge Snap, Session Undo & A/B Physical Frame Editor",

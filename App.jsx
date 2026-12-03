@@ -1,7 +1,7 @@
 // @ts-nocheck
 import React, { useState, useEffect, useMemo, useRef } from 'react';
 
-const APP_VERSION = '0.27.0-beta.11';
+const APP_VERSION = '0.27.0-beta.12';
 
 function matchesMultiTokenSearch(haystack, query) {
   const trimmed = String(query || '').trim();
@@ -14114,10 +14114,34 @@ export default function App() {
           pushNotification('Job Start Failed', res?.error || `HTTP ${status} while starting ${title}.`, 'Worker', 'error');
           return;
         }
+        if (res?.lanes) syncLanesPayload(res.lanes);
         const assignedSlot = res?.lane || 'slot_1';
         setSelectedMonitorLane(assignedSlot);
         const slotLbl = PROCESS_LANES[assignedSlot]?.shortName || assignedSlot;
-        if (res?.queued) {
+        if (res?.fanout) {
+          const startedN = Number(res.started_count || 0);
+          const queuedN = Number(res.queued_count || 0);
+          const skippedActiveN = Number(res.skipped_active_count || 0);
+          const maxGpuW = Number(res.max_gpu_workers || 6);
+          if (startedN === 0 && queuedN === 0) {
+            pushNotification(
+              'No New Batches to Process',
+              skippedActiveN > 0
+                ? `${skippedActiveN} pending batch(es) are already running or queued.`
+                : 'All discovered incoming batches are already completed or empty.',
+              'Queue',
+              'info'
+            );
+          } else {
+            const skipNote = skippedActiveN > 0 ? ` • Skipped ${skippedActiveN} already active/queued` : '';
+            pushNotification(
+              `Parallel Batch Fan-Out (${startedN + queuedN} Batches)`,
+              `Started ${startedN} GPU worker(s) (cap ${maxGpuW})${queuedN > 0 ? ` + ${queuedN} queued for auto-promotion` : ''}${skipNote}.`,
+              'Worker',
+              'success'
+            );
+          }
+        } else if (res?.queued) {
           pushNotification(
             `Queued (#${res.queuePosition || 1}) — ${title}`,
             `Waiting in ${slotLbl} behind an active job so files never collide.`,
@@ -15393,6 +15417,7 @@ export default function App() {
                         Clear
                       </button>
                     </div>
+                    <div className="max-h-36 overflow-y-auto space-y-1 pr-0.5">
                     {st.queued_jobs.map((qItem, qi) => (
                       <div key={qItem.queue_id || qi} className="flex items-center justify-between gap-1.5 text-[10px] bg-slate-900/90 px-1.5 py-0.5 rounded min-w-0">
                         <span className="flex-1 min-w-0 break-words whitespace-normal text-slate-300">#{qi + 1} {qItem.title}</span>
@@ -15417,6 +15442,7 @@ export default function App() {
                         </button>
                       </div>
                     ))}
+                    </div>
                   </div>
                 )}
               </div>
@@ -15882,10 +15908,19 @@ export default function App() {
             ) : (
               (() => {
                 const { ordered, primaryRunningKey } = getOrderedLanes();
-                const activeTopBar = ordered.filter(([lk]) => {
+                const runningTopBar = ordered.filter(([lk]) => {
                   const st = liveLanes[lk] || {};
-                  return st.status === 'RUNNING' || st.status === 'PAUSED' || (Array.isArray(st.queued_jobs) && st.queued_jobs.length > 0);
+                  return st.status === 'RUNNING' || st.status === 'PAUSED';
                 });
+                const totalQueuedCount = ordered.reduce((acc, [lk]) => {
+                  const qArr = liveLanes[lk]?.queued_jobs;
+                  return acc + (Array.isArray(qArr) ? qArr.length : 0);
+                }, 0);
+                const firstQueuedLaneKey = (ordered.find(([lk]) => Array.isArray(liveLanes[lk]?.queued_jobs) && liveLanes[lk].queued_jobs.length > 0) || [])[0] || primaryRunningKey || 'slot_1';
+                const maxVisibleTopBubbles = 4;
+                const visibleTopWorkers = runningTopBar.slice(0, maxVisibleTopBubbles);
+                const hiddenActiveCount = Math.max(0, runningTopBar.length - visibleTopWorkers.length);
+                const isCompactTopBar = runningTopBar.length >= 3;
                 const seenInlineTypes = new Set();
                 const mergedInlineTasks = [];
                 [...liveInlineTasks, ...localActiveTasks].forEach((t) => {
@@ -15895,7 +15930,7 @@ export default function App() {
                   if (jt) seenInlineTypes.add(jt);
                   mergedInlineTasks.push(t);
                 });
-                if (activeTopBar.length === 0 && mergedInlineTasks.length === 0) return null;
+                if (runningTopBar.length === 0 && totalQueuedCount === 0 && mergedInlineTasks.length === 0) return null;
                 return (
                   <React.Fragment>
                     {mergedInlineTasks.map((t, idx) => {
@@ -15936,7 +15971,7 @@ export default function App() {
                         </button>
                       );
                     })}
-                    {activeTopBar.map(([lk, meta]) => {
+                    {visibleTopWorkers.map(([lk, meta]) => {
                   const st = liveLanes[lk] || {};
                   const isRun = st.status === 'RUNNING';
                   const isPausedTop = st.status === 'PAUSED';
@@ -15951,22 +15986,26 @@ export default function App() {
                       onClick={() => openMonitorPage(lk)}
                       className={`rounded-xl border transition-all flex items-center gap-1.5 shrink-0 ${
                         isPausedTop
-                          ? 'bg-amber-950/60 border-amber-500/60 text-amber-200 px-2.5 py-1'
+                          ? 'bg-amber-950/60 border-amber-500/60 text-amber-200 px-2 py-1'
                           : isPrim
-                          ? `${skin.accentActive} px-2.5 py-1 shadow-md`
-                          : 'bg-emerald-950/60 border-emerald-600/60 text-emerald-200 px-2.5 py-1'
+                          ? `${skin.accentActive} px-2 py-1 shadow-md`
+                          : 'bg-emerald-950/60 border-emerald-600/60 text-emerald-200 px-2 py-1'
                       }`}
                     >
                       <span className="text-xs">{bIcon}</span>
                       <div className="flex items-center gap-1.5 text-[10.5px]">
-                        <span className="font-bold text-white max-w-[165px] truncate">{bTitle}</span>
+                        <span className={`font-bold text-white truncate ${isCompactTopBar ? 'max-w-[115px]' : 'max-w-[165px]'}`}>{bTitle}</span>
                         <span className={`font-mono font-extrabold ${isPausedTop ? 'text-amber-300' : 'text-emerald-300'}`}>{isPausedTop ? 'PAUSED' : `${st.percent || 0}%`}</span>
-                        <div className="w-10 h-1.5 bg-slate-900 rounded-full overflow-hidden hidden xl:block">
-                          <div className="h-full bg-gradient-to-r from-cyan-400 to-emerald-400" style={{ width: `${st.percent || 0}%` }} />
-                        </div>
-                        <span className="font-mono text-[10px] text-slate-300 shrink-0">
-                          ⏱️ {fmtEta(getLaneElapsedSec(st))}
-                        </span>
+                        {!isCompactTopBar && (
+                          <div className="w-10 h-1.5 bg-slate-900 rounded-full overflow-hidden hidden xl:block">
+                            <div className="h-full bg-gradient-to-r from-cyan-400 to-emerald-400" style={{ width: `${st.percent || 0}%` }} />
+                          </div>
+                        )}
+                        {!isCompactTopBar && (
+                          <span className="font-mono text-[10px] text-slate-300 shrink-0">
+                            ⏱️ {fmtEta(getLaneElapsedSec(st))}
+                          </span>
+                        )}
                         <span className="font-mono text-[10px] text-cyan-300 font-bold shrink-0">
                           ETA {fmtEta(st.eta_seconds)}
                         </span>
@@ -15974,6 +16013,27 @@ export default function App() {
                     </button>
                   );
                 })}
+                    {hiddenActiveCount > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => openMonitorPage(runningTopBar[maxVisibleTopBubbles]?.[0] || 'slot_1')}
+                        title={`${runningTopBar.length} active parallel workers running — Click to view all in Live Monitor`}
+                        className="rounded-xl border border-emerald-500/60 bg-emerald-950/75 hover:bg-emerald-900/80 text-emerald-200 px-2.5 py-1 text-[10.5px] font-mono font-extrabold shrink-0 transition"
+                      >
+                        ⚡ +{hiddenActiveCount} Active
+                      </button>
+                    )}
+                    {totalQueuedCount > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => openMonitorPage(firstQueuedLaneKey)}
+                        title={`${totalQueuedCount} batch/job(s) queued for automatic promotion — Click to inspect Process Queue`}
+                        className="rounded-xl border border-sky-500/60 bg-sky-950/75 hover:bg-sky-900/80 text-sky-200 px-2.5 py-1 text-[10.5px] font-mono font-extrabold shrink-0 transition flex items-center gap-1"
+                      >
+                        <span>📥</span>
+                        <span>Queued ({totalQueuedCount})</span>
+                      </button>
+                    )}
                   </React.Fragment>
                 );
               })()
@@ -17405,6 +17465,7 @@ export default function App() {
                         <button
                           onClick={() => triggerJob('ingest_inventory', `Batch Scan Processing (${selectedIncomingBatch})`, 'scan_ingest', {
                             batch_names: selectedIncomingBatch === 'ALL' ? [] : [selectedIncomingBatch],
+                            fan_out_all_batches: selectedIncomingBatch === 'ALL',
                             locked_set: preselectSet.includes('Mixed') ? '' : preselectSet,
                             locked_subset: preselectSubset.includes('Auto-Detect') ? '' : preselectSubset,
                             card_size: preselectCardSize,
@@ -17416,7 +17477,7 @@ export default function App() {
                           })}
                           className={`flex-1 py-2 px-2.5 rounded-xl font-bold text-xs ${skin.accentBtn}`}
                         >
-                          🚀 Process
+                          {selectedIncomingBatch === 'ALL' ? '🚀 Process All (Parallel)' : '🚀 Process'}
                         </button>
                         <button
                           onClick={() => {
@@ -23915,7 +23976,8 @@ export default function App() {
                       />
                       {!settingsLayout.hardware?.collapsed && (() => {
                         const cs = computeStatus || {};
-                        const cSet = cs.settings || { compute_mode: 'auto', enable_ocr_gpu: true, enable_opencl_cv: true, enable_neural_embeddings: true, enable_multiregion_neural: true, neural_batch_size: 32, max_concurrent_gpu_workers: 2 };
+                        const recGpuWorkers = Number(cs.recommended_gpu_workers || (Number(cs.primary_gpu?.vram_gb || 0) >= 12 ? 6 : (Number(cs.primary_gpu?.vram_gb || 0) >= 8 ? 4 : 2)));
+                        const cSet = cs.settings || { compute_mode: 'auto', enable_ocr_gpu: true, enable_opencl_cv: true, enable_neural_embeddings: true, enable_multiregion_neural: true, neural_batch_size: 32, max_concurrent_gpu_workers: recGpuWorkers };
                         const ort = cs.onnxruntime || {};
                         const ocl = cs.opencl || {};
                         const nf = cs.neural_foundation || {};
@@ -23977,9 +24039,9 @@ export default function App() {
                               <div className="bg-slate-950 border border-slate-800 rounded-xl p-3 space-y-0.5">
                                 <div className="text-[10px] text-slate-400 uppercase font-bold">VRAM Guardrail (Phase A)</div>
                                 <div className="text-xs font-extrabold font-mono text-sky-300">
-                                  {cs.active_gpu_worker_count || 0} / {cSet.max_concurrent_gpu_workers || 2} GPU Slots Active
+                                  {cs.active_gpu_worker_count || 0} / {cSet.max_concurrent_gpu_workers || recGpuWorkers} GPU Slots Active
                                 </div>
-                                <div className="text-[10px] text-slate-400">Overflow jobs auto-run on CPU</div>
+                                <div className="text-[10px] text-slate-400">Excess batches queue &amp; auto-promote</div>
                               </div>
                             </div>
 
@@ -24036,16 +24098,18 @@ export default function App() {
                                   ))}
                                 </select>
                               </div>
-                              <div className="md:col-span-2">
-                                <label className="block text-[10px] text-slate-400 mb-1">Max GPU Workers</label>
+                              <div className="md:col-span-3">
+                                <label className="block text-[10px] text-slate-400 mb-1">Max Parallel GPU Workers (1–8)</label>
                                 <select
-                                  value={cSet.max_concurrent_gpu_workers || 2}
-                                  onChange={(e) => updateComputeCfg({ max_concurrent_gpu_workers: parseInt(e.target.value, 10) || 2 })}
+                                  value={cSet.max_concurrent_gpu_workers || recGpuWorkers}
+                                  onChange={(e) => updateComputeCfg({ max_concurrent_gpu_workers: Math.max(1, Math.min(8, parseInt(e.target.value, 10) || recGpuWorkers)) })}
                                   className="w-full bg-slate-900 border border-slate-700 rounded-lg px-2 py-1.5 text-xs font-mono"
                                 >
-                                  <option value={1}>1 GPU Worker</option>
-                                  <option value={2}>2 GPU Workers</option>
-                                  <option value={3}>3 GPU Workers</option>
+                                  {[1, 2, 3, 4, 5, 6, 7, 8].map((wCnt) => (
+                                    <option key={wCnt} value={wCnt}>
+                                      {wCnt} GPU Worker{wCnt === 1 ? '' : 's'}{wCnt === recGpuWorkers ? ' (Recommended)' : ''}
+                                    </option>
+                                  ))}
                                 </select>
                               </div>
                               <div className="md:col-span-2">
@@ -26384,14 +26448,16 @@ export default function App() {
                     onClick={() => {
                       const targetB = orphanModalBatch;
                       setOrphanModalOpen(false);
-                      triggerJob('batch_ingest', `Process Newly Paired Cards (${targetB})`, 'scan_ingest', {
-                        batch_name: targetB,
-                        preselected_set: preselectSet,
-                        preselected_subset: preselectSubset,
-                        is_parallel_heavy: ingestParallelHeavy,
+                      triggerJob('ingest_inventory', `Process Newly Paired Cards (${targetB})`, 'scan_ingest', {
+                        batch_names: [targetB],
+                        locked_set: preselectSet.includes('Mixed') ? '' : preselectSet,
+                        locked_subset: preselectSubset.includes('Auto-Detect') ? '' : preselectSubset,
+                        card_size: preselectCardSize,
+                        parallel_heavy_mode: ingestParallelHeavy,
                         apply_uniform_crop: ingestAutoCrop,
                         auto_split_flatbed: ingestAutoSplitFlatbed,
                         enable_cardsight_fallback: ingestCardSightFb,
+                        default_raw_price: safeNum(defaultRawPrice, 1.0),
                         estimated_total: Math.max(1, orphanLastSavedCount || Number(orphanModalData?.paired_count || 1)),
                       });
                     }}

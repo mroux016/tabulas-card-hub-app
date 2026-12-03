@@ -6128,9 +6128,9 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
             self._send_json({"success": False, "error": "Expected cart array or {action: 'commit'}."}, status=400)
             return
 
-        if route == "/api/jobs/start" and isinstance(payload, dict):
+        if route in ("/api/jobs/start", "/api/jobs/start-batch-fanout") and isinstance(payload, dict):
             import cli
-            job_type_str = str(payload.get("jobType") or "tcdb_scrape")
+            job_type_str = "scan_ingest" if route == "/api/jobs/start-batch-fanout" else str(payload.get("jobType") or "tcdb_scrape")
             job_payload = dict(payload.get("payload") or {"estimated_total": 10})
             if "card_size" in payload and "card_size" not in job_payload:
                 job_payload["card_size"] = payload.get("card_size")
@@ -6149,13 +6149,32 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
             for _val_flag in ("unvalued_only", "force_refresh", "set_filter", "stale_days"):
                 if _val_flag in payload and _val_flag not in job_payload:
                     job_payload[_val_flag] = payload.get(_val_flag)
-            res_job = cli.start_or_queue_background_job(
-                job_type=job_type_str,
-                title=str(payload.get("title") or "Background Job"),
-                payload=job_payload,
-                lane=payload.get("lane") or None,
-                execution_mode=str(payload.get("executionMode") or "queue"),
+
+            want_fanout = (
+                route == "/api/jobs/start-batch-fanout"
+                or (
+                    job_type_str == "scan_ingest"
+                    and bool(
+                        payload.get("fan_out_all_batches")
+                        or payload.get("fanOutAllBatches")
+                        or job_payload.get("fan_out_all_batches")
+                        or job_payload.get("fanOutAllBatches")
+                    )
+                )
             )
+            if want_fanout:
+                res_job = cli.start_batch_scan_fanout(
+                    payload=job_payload,
+                    title_prefix="Batch Scan Processing",
+                )
+            else:
+                res_job = cli.start_or_queue_background_job(
+                    job_type=job_type_str,
+                    title=str(payload.get("title") or "Background Job"),
+                    payload=job_payload,
+                    lane=payload.get("lane") or None,
+                    execution_mode=str(payload.get("executionMode") or "queue"),
+                )
             self._send_json({
                 "success": True,
                 **res_job,

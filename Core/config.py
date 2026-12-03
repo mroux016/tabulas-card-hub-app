@@ -378,6 +378,7 @@ NEURAL_MODELS_DIR = (CACHE_LIBRARY_DIR if IS_REORGANIZED_V24 else SET_LIBRARY_CA
 NEURAL_EMBEDDINGS_CACHE_FILE = (CACHE_LIBRARY_DIR if IS_REORGANIZED_V24 else SET_LIBRARY_CACHE_DIR) / "neural_embeddings_v1.pkl"
 COMPUTE_SETTINGS_FILE = LOGS_DIR / "compute_settings.json"
 GPU_WORKER_CLAIMS_FILE = LOGS_DIR / "gpu_worker_claims.json"
+GPU_LAUNCH_STAGGER_FILE = LOGS_DIR / "gpu_last_launch.json"
 SCRAPER_SETTINGS_FILE = LOGS_DIR / "scraper_settings.json"
 DEFAULT_SCRAPER_SETTINGS = {"scraper_proxy_pool": []}
 STABLE_MISMATCH_CONFIRM_RUNS = 2
@@ -423,6 +424,7 @@ TABULAS_VENV_PYTHON = Path(
 )
 
 SKU_START = 1000001
+SKU_COUNTER_FILE = INVENTORY_FILE.parent / ".sku_counter.json"
 
 CARD_STATUS_OPTIONS = [
     "In Stock",
@@ -1313,7 +1315,7 @@ def interprocess_file_lock(
                     os.close(fd)
                 acquired_os_lock = True
                 break
-            except FileExistsError:
+            except (FileExistsError, PermissionError):
                 now_t = time.time()
                 should_break = False
                 try:
@@ -1342,20 +1344,27 @@ def interprocess_file_lock(
                     raise TimeoutError(
                         f"Timed out after {float(timeout):.2f}s waiting for interprocess file lock: {lp}"
                     )
-                time.sleep(0.04)
+                time.sleep(0.015)
 
         _LOCAL_LOCK_DEPTH[depth_key] = 1
         yield
     finally:
         _LOCAL_LOCK_DEPTH.pop(depth_key, None)
         if acquired_os_lock:
-            try:
-                if lp.exists():
+            for _rel_attempt in range(25):
+                try:
+                    if not lp.exists():
+                        break
                     cur_tok = lp.read_text(encoding="utf-8", errors="ignore").strip()
                     if cur_tok == token:
                         lp.unlink()
-            except Exception:
-                pass
+                    break
+                except FileNotFoundError:
+                    break
+                except PermissionError:
+                    time.sleep(0.01)
+                except Exception:
+                    break
         local_rlock.release()
 
 
