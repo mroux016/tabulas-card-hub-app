@@ -41,8 +41,10 @@ from Core.config import (
     PROCESSED_ARCHIVE_DIR,
     REFERENCE_TEMPLATES_DIR,
     REVIEWED_CARDS_DIR,
+    SKU_COUNTER_FILE,
     SKU_START,
     atomic_write_bytes,
+    atomic_write_text,
     build_card_image_filenames,
     build_card_image_stem,
     canonical_set_key,
@@ -1005,9 +1007,26 @@ def _extract_card_image_ext(filename: str | Path | None, default: str = ".jpg") 
     return suf if suf in _CARD_IMAGE_EXTENSIONS else default
 
 
-def get_next_sku_int() -> int:
-    """Finds the highest existing 7-digit SKU across Inventory, Batches, and _Cards and returns max + 1."""
-    ensure_directories()
+def _get_sku_counter_file() -> Path:
+    """Derives the persisted SKU counter path from live `INVENTORY_FILE` so isolated test paths auto-isolate."""
+    return Path(INVENTORY_FILE).parent / ".sku_counter.json"
+
+
+def _read_persisted_sku_high_water() -> int:
+    counter_file = _get_sku_counter_file()
+    if not counter_file.exists():
+        return SKU_START - 1
+    try:
+        raw = json.loads(counter_file.read_text(encoding="utf-8-sig"))
+        if isinstance(raw, dict):
+            return max(SKU_START - 1, int(raw.get("last_reserved_sku", SKU_START - 1) or (SKU_START - 1)))
+    except Exception:
+        pass
+    return SKU_START - 1
+
+
+def _scan_disk_max_sku_int(include_reviewed_images: bool = True) -> int:
+    """Scans Inventory.csv, Active_Staging_Batch.csv, staged batch manifests, and optionally reviewed images for max SKU."""
     max_sku = SKU_START - 1
 
     csv_candidates = [INVENTORY_FILE, ACTIVE_BATCH_FILE]
@@ -1025,14 +1044,62 @@ def get_next_sku_int() -> int:
             except Exception:
                 pass
 
-    if REVIEWED_CARDS_DIR.exists():
+    if include_reviewed_images and REVIEWED_CARDS_DIR.exists():
         sku_re = re.compile(r"_\[(\d{7})\]_[FB]\.(?:jpe?g|png)$", re.IGNORECASE)
         for p in iter_reviewed_card_images(REVIEWED_CARDS_DIR, skip_corner_sheets=True):
             m = sku_re.search(p.name)
             if m:
                 max_sku = max(max_sku, int(m.group(1)))
 
-    return max(SKU_START, max_sku + 1)
+    return max_sku
+
+
+def get_next_sku_int() -> int:
+    """Read-only peek of the next available 7-digit SKU across persisted counter, Inventory, Batches, and _My_Collection."""
+    ensure_directories()
+    persisted_max = _read_persisted_sku_high_water()
+    disk_max = _scan_disk_max_sku_int(include_reviewed_images=True)
+    return max(SKU_START, persisted_max + 1, disk_max + 1)
+
+
+def reserve_next_sku_int(count: int = 1) -> int:
+    """
+    Atomically reserves `count` strictly unique, monotonically increasing 7-digit SKU(s)
+    across concurrent worker processes using `interprocess_file_lock` + a persisted
+    high-water counter (`SKU_COUNTER_FILE`) cross-checked against live `Inventory.csv`
+    and staged batch manifests. Returns the first reserved integer SKU.
+    """
+    ensure_directories()
+    n_reserve = max(1, int(count or 1))
+    counter_file = _get_sku_counter_file()
+    counter_file.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = counter_file.with_suffix(".json.lock")
+    with interprocess_file_lock(lock_path, timeout=30.0):
+        counter_existed = counter_file.exists()
+        persisted_max = _read_persisted_sku_high_water()
+        # Full image scan on first initialization; fast CSV/manifest scan on every reservation
+        disk_max = _scan_disk_max_sku_int(include_reviewed_images=not counter_existed)
+        base_max = max(SKU_START - 1, persisted_max, disk_max)
+        first_sku = base_max + 1
+        new_high_water = base_max + n_reserve
+        atomic_write_text(
+            counter_file,
+            json.dumps(
+                {
+                    "last_reserved_sku": int(new_high_water),
+                    "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                    "pid": os.getpid(),
+                },
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+        return int(first_sku)
+
+
+def reserve_next_sku_str() -> str:
+    """Atomically reserves and returns a single zero-padded 7-digit SKU string."""
+    return f"{reserve_next_sku_int(1):07d}"
 
 
 def assign_missing_skus(df: pd.DataFrame) -> pd.DataFrame:

@@ -43,7 +43,7 @@ DEFAULT_COMPUTE_SETTINGS = {
     "enable_defect_ai": True,
     "holder_aware_inspection": True,
     "neural_batch_size": 32,
-    "max_concurrent_gpu_workers": 2,
+    "max_concurrent_gpu_workers": None,  # None = VRAM-aware auto-default (6 on >=12GB, 4 on 8-11GB, 2-3 on <8GB/CPU)
     "phase_b_shared_inference_server": False,
     "phase_b_endpoint_url": "http://127.0.0.1:5055",
 }
@@ -65,6 +65,7 @@ _ORT_PATCH_LOCK = threading.Lock()
 _DML_RUN_LOCK = threading.Lock()
 
 _CACHED_HW_PROBE: Optional[dict] = None
+_CACHED_PRIMARY_VRAM_GB: Optional[float] = None
 _CACHED_OCR_ENGINE = None
 _CACHED_OCR_PROVIDER = "CPUExecutionProvider"
 _PROCESS_FORCED_CPU = False
@@ -87,11 +88,82 @@ def dml_inference_guard(provider_name: str = ""):
 
 
 # ==============================================================================
-# SETTINGS PERSISTENCE
+# VRAM-AWARE GPU WORKER DEFAULTS & SETTINGS PERSISTENCE
 # ==============================================================================
+def _get_cached_primary_vram_gb(settings: Optional[dict] = None) -> float:
+    """Fast cached lookup of the primary discrete GPU's dedicated VRAM in GB (no PowerShell calls)."""
+    global _CACHED_PRIMARY_VRAM_GB
+    if _CACHED_PRIMARY_VRAM_GB is not None:
+        return _CACHED_PRIMARY_VRAM_GB
+    try:
+        adapters = _probe_dxgi_adapters()
+        if adapters:
+            _, best = resolve_target_gpu_device(settings=settings or {}, adapters=adapters)
+            vram = float(best.get("vram_gb", 0.0) or 0.0)
+            _CACHED_PRIMARY_VRAM_GB = max(0.0, vram)
+            return _CACHED_PRIMARY_VRAM_GB
+    except Exception:
+        pass
+    _CACHED_PRIMARY_VRAM_GB = 0.0
+    return 0.0
+
+
+def get_recommended_max_gpu_workers(
+    vram_gb: Optional[float] = None,
+    compute_mode: Optional[str] = None,
+) -> tuple[int, int]:
+    """
+    Returns `(recommended_default, tier_max_cap)` for parallel GPU workers based on dedicated VRAM:
+      - `>= 12 GB VRAM` (e.g. 16 GB RX 9070 XT): default 6, configurable 1-8
+      - `8-11 GB VRAM`: default 4, configurable 1-6
+      - `< 8 GB VRAM` / CPU fallback: conservative default 2-3 (3 for 6-8 GB, 2 for <6 GB or CPU)
+    """
+    mode = str(compute_mode or "auto").strip().lower()
+    if mode == "cpu":
+        return 2, 4
+    vram = float(vram_gb) if vram_gb is not None else _get_cached_primary_vram_gb()
+    if vram >= 12.0:
+        return 6, 8
+    if vram >= 8.0:
+        return 4, 6
+    if vram >= 6.0:
+        return 3, 4
+    return 2, 4
+
+
+def clamp_gpu_worker_count(val, fallback: int = 6) -> int:
+    """Clamps a requested parallel GPU worker count strictly into `[1..8]`."""
+    try:
+        parsed = int(val)
+    except Exception:
+        parsed = int(fallback)
+    return max(1, min(8, parsed))
+
+
+def get_effective_max_gpu_workers(
+    settings: Optional[dict] = None,
+    vram_gb: Optional[float] = None,
+) -> int:
+    """
+    Returns the active concurrent GPU worker limit in `[1..8]`:
+      - Honors explicit user-configured `max_concurrent_gpu_workers` (clamped to 1..8).
+      - Otherwise uses the VRAM-aware default (`6` on >=12 GB, `4` on 8-11 GB, `2-3` on <8 GB/CPU).
+    """
+    cfg = settings if isinstance(settings, dict) else load_compute_settings()
+    raw_val = cfg.get("max_concurrent_gpu_workers")
+    rec_default, _ = get_recommended_max_gpu_workers(
+        vram_gb=vram_gb,
+        compute_mode=cfg.get("compute_mode"),
+    )
+    if raw_val is None or str(raw_val).strip().lower() in ("", "auto", "none"):
+        return clamp_gpu_worker_count(rec_default, fallback=2)
+    return clamp_gpu_worker_count(raw_val, fallback=rec_default)
+
+
 def load_compute_settings() -> dict:
     ensure_directories()
     out = dict(DEFAULT_COMPUTE_SETTINGS)
+    has_explicit_gpu_workers = False
     if COMPUTE_SETTINGS_FILE.exists():
         try:
             raw = json.loads(COMPUTE_SETTINGS_FILE.read_text(encoding="utf-8-sig"))
@@ -99,6 +171,9 @@ def load_compute_settings() -> dict:
                 for k in DEFAULT_COMPUTE_SETTINGS:
                     if k in raw:
                         out[k] = raw[k]
+                if "max_concurrent_gpu_workers" in raw and raw["max_concurrent_gpu_workers"] is not None:
+                    if str(raw["max_concurrent_gpu_workers"]).strip().lower() not in ("", "auto", "none"):
+                        has_explicit_gpu_workers = True
         except Exception:
             pass
     out["compute_mode"] = str(out.get("compute_mode") or "auto").strip().lower()
@@ -118,16 +193,19 @@ def load_compute_settings() -> dict:
         out["preferred_gpu_device_id"] = max(-1, min(15, int(out.get("preferred_gpu_device_id", -1))))
     except Exception:
         out["preferred_gpu_device_id"] = -1
-    try:
-        out["max_concurrent_gpu_workers"] = max(1, min(8, int(out.get("max_concurrent_gpu_workers", 2))))
-    except Exception:
-        out["max_concurrent_gpu_workers"] = 2
+    rec_default, _ = get_recommended_max_gpu_workers(compute_mode=out["compute_mode"])
+    if has_explicit_gpu_workers:
+        out["max_concurrent_gpu_workers"] = clamp_gpu_worker_count(
+            out.get("max_concurrent_gpu_workers"), fallback=rec_default
+        )
+    else:
+        out["max_concurrent_gpu_workers"] = clamp_gpu_worker_count(rec_default, fallback=2)
     out["phase_b_shared_inference_server"] = bool(out.get("phase_b_shared_inference_server", False))
     return out
 
 
 def save_compute_settings(updates: dict) -> dict:
-    global _CACHED_OCR_ENGINE, _CACHED_HW_PROBE, _PROCESS_FORCED_CPU
+    global _CACHED_OCR_ENGINE, _CACHED_HW_PROBE, _CACHED_PRIMARY_VRAM_GB, _PROCESS_FORCED_CPU
     with _SETTINGS_LOCK:
         curr = load_compute_settings()
         if isinstance(updates, dict):
@@ -151,13 +229,19 @@ def save_compute_settings(updates: dict) -> dict:
             curr["neural_batch_size"] = max(4, min(64, int(curr.get("neural_batch_size", 32))))
         except Exception:
             curr["neural_batch_size"] = 32
-        curr["max_concurrent_gpu_workers"] = max(1, min(8, int(curr.get("max_concurrent_gpu_workers", 2))))
+        rec_default, _ = get_recommended_max_gpu_workers(compute_mode=curr["compute_mode"])
+        raw_gpu_w = curr.get("max_concurrent_gpu_workers")
+        if raw_gpu_w is None or str(raw_gpu_w).strip().lower() in ("", "auto", "none"):
+            curr["max_concurrent_gpu_workers"] = clamp_gpu_worker_count(rec_default, fallback=2)
+        else:
+            curr["max_concurrent_gpu_workers"] = clamp_gpu_worker_count(raw_gpu_w, fallback=rec_default)
         try:
             atomic_write_text(COMPUTE_SETTINGS_FILE, json.dumps(curr, indent=2), encoding="utf-8")
         except Exception:
             pass
     _PROCESS_FORCED_CPU = False
     _CACHED_HW_PROBE = None
+    _CACHED_PRIMARY_VRAM_GB = None
     with _OCR_LOCK:
         _CACHED_OCR_ENGINE = None
     try:
@@ -235,7 +319,7 @@ def claim_gpu_worker_slot(job_type: str = "vision") -> tuple[bool, int, int]:
     """
     global _PROCESS_CLAIMED_GPU
     cfg = load_compute_settings()
-    max_gpu = int(cfg.get("max_concurrent_gpu_workers", 2))
+    max_gpu = get_effective_max_gpu_workers(cfg)
     my_pid = str(os.getpid())
     claims_lock = GPU_WORKER_CLAIMS_FILE.with_suffix(".json.lock")
     with interprocess_file_lock(claims_lock):
@@ -663,6 +747,12 @@ def probe_system_hardware(force_refresh: bool = False) -> dict:
         res["active_ocr_provider"] = resolve_target_onnx_provider(settings, res.get("onnxruntime"))
         res["active_gpu_workers"] = claims
         res["active_gpu_worker_count"] = len(claims)
+        _pg_vram = float((res.get("primary_gpu") or {}).get("vram_gb", 0.0) or 0.0)
+        _rec_gpu_w, _cap_gpu_w = get_recommended_max_gpu_workers(
+            vram_gb=_pg_vram, compute_mode=settings.get("compute_mode")
+        )
+        res["recommended_gpu_workers"] = _rec_gpu_w
+        res["max_configurable_gpu_workers"] = _cap_gpu_w
         res["opencl"] = _probe_opencv_opencl_info()
         try:
             from Core.neural_vision import get_neural_foundation_status
@@ -701,6 +791,10 @@ def probe_system_hardware(force_refresh: bool = False) -> dict:
     except Exception:
         pass
 
+    rec_gpu_workers, max_cfg_gpu_workers = get_recommended_max_gpu_workers(
+        vram_gb=float(primary_gpu.get("vram_gb", 0.0) or 0.0),
+        compute_mode=settings.get("compute_mode"),
+    )
     probe_out = {
         "probed_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         "platform": sys.platform,
@@ -714,6 +808,8 @@ def probe_system_hardware(force_refresh: bool = False) -> dict:
         "onnxruntime": ort_info,
         "opencl": ocl_info,
         "settings": settings,
+        "recommended_gpu_workers": rec_gpu_workers,
+        "max_configurable_gpu_workers": max_cfg_gpu_workers,
         "active_ocr_provider": active_prov,
         "gpu_ocr_ready": active_prov in ("DmlExecutionProvider", "CUDAExecutionProvider"),
         "needs_directml_install": needs_directml_install,

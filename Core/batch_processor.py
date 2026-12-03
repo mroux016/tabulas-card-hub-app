@@ -38,6 +38,7 @@ from Core.config import (
     canonical_subset_key,
     ensure_directories,
     format_print_run,
+    interprocess_file_lock,
     norm,
     sanitize_filename_part,
 )
@@ -45,7 +46,9 @@ from Core.database import (
     get_existing_copy_count,
     get_next_sku_int,
     normalize_set_name,
+    reserve_next_sku_int,
 )
+_DEFAULT_GET_NEXT_SKU_INT = get_next_sku_int
 from Core.market_engine import (
     compute_tier_aware_roi_and_recommendation,
     load_grading_tiers_cache,
@@ -1108,6 +1111,95 @@ def _resolve_deskew_crop_helpers() -> tuple[Optional[Callable], Optional[Callabl
         return None, None, None
 
 
+def _is_batch_worker_pid_alive(pid: int) -> bool:
+    try:
+        pid_i = int(pid or 0)
+        if pid_i <= 0:
+            return False
+        if os.name == "nt":
+            import ctypes
+            k32 = ctypes.windll.kernel32
+            h = k32.OpenProcess(0x1000, False, pid_i)
+            if not h:
+                return ctypes.GetLastError() == 5
+            try:
+                code = ctypes.c_ulong()
+                if k32.GetExitCodeProcess(h, ctypes.byref(code)):
+                    return code.value == 259
+                return True
+            finally:
+                k32.CloseHandle(h)
+        os.kill(pid_i, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except Exception:
+        return False
+
+
+def acquire_batch_processing_lock(batch_name: str, out_dir: Path, stale_seconds: float = 43200.0) -> tuple[bool, int]:
+    """
+    Cross-process per-batch active lock so two workers can NEVER process the same batch folder
+    simultaneously. Returns `(acquired, holder_pid)`.
+    """
+    out_dir.mkdir(parents=True, exist_ok=True)
+    meta_file = out_dir / ".batch_worker.lock.json"
+    lock_file = out_dir / ".batch_worker.lock"
+    my_pid = os.getpid()
+    now_t = time.time()
+    with interprocess_file_lock(lock_file, timeout=10.0):
+        if meta_file.exists():
+            try:
+                raw = json.loads(meta_file.read_text(encoding="utf-8-sig"))
+                if isinstance(raw, dict):
+                    holder_pid = int(raw.get("pid", 0) or 0)
+                    acq_at = float(raw.get("acquired_at", 0.0) or 0.0)
+                    if (
+                        holder_pid > 0
+                        and holder_pid != my_pid
+                        and _is_batch_worker_pid_alive(holder_pid)
+                        and (now_t - acq_at) < stale_seconds
+                    ):
+                        return False, holder_pid
+            except Exception:
+                pass
+        atomic_write_text(
+            meta_file,
+            json.dumps(
+                {
+                    "pid": my_pid,
+                    "batch_name": str(batch_name or ""),
+                    "acquired_at": now_t,
+                    "started_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                },
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+        return True, my_pid
+
+
+def release_batch_processing_lock(out_dir: Path) -> None:
+    """Releases the per-batch active lock if held by the current worker PID."""
+    meta_file = out_dir / ".batch_worker.lock.json"
+    lock_file = out_dir / ".batch_worker.lock"
+    my_pid = os.getpid()
+    try:
+        with interprocess_file_lock(lock_file, timeout=10.0):
+            if meta_file.exists():
+                try:
+                    raw = json.loads(meta_file.read_text(encoding="utf-8-sig"))
+                    if isinstance(raw, dict) and int(raw.get("pid", 0) or 0) not in (0, my_pid):
+                        return
+                except Exception:
+                    pass
+                meta_file.unlink(missing_ok=True)
+    except Exception:
+        pass
+
+
 def _get_raw_original_backup_path(working_image_path: Path, get_raw_path_fn: Optional[Callable] = None) -> Path:
     """Returns the Archive `_Raw_Originals` backup path via Core.image_deskew."""
     p = Path(working_image_path)
@@ -1433,6 +1525,94 @@ def process_scan_batch(
     out_dir = BATCHES_DIR / sanitize_filename_part(batch_name)
     out_dir.mkdir(parents=True, exist_ok=True)
 
+    lock_acquired, holder_pid = acquire_batch_processing_lock(batch_name, out_dir)
+    if not lock_acquired:
+        if log_cb:
+            log_cb(
+                f"⏭️ [SKIP ACTIVE BATCH] '{batch_name}' is already locked by active worker PID {holder_pid} — skipping duplicate processing."
+            )
+        existing_man = out_dir / "Batch_Inventory_Manifest.csv"
+        if existing_man.exists():
+            try:
+                return out_dir, pd.read_csv(existing_man, dtype=str, keep_default_na=False)
+            except Exception:
+                pass
+        return out_dir, pd.DataFrame(columns=list(BATCH_MANIFEST_COLUMNS))
+
+    try:
+        return _process_batch_v2_locked(
+            source_folder=source_folder,
+            batch_name=batch_name,
+            out_dir=out_dir,
+            units=units,
+            orphans=orphans,
+            all_units_snapshot=all_units_snapshot,
+            holder_mismatch_warning=holder_mismatch_warning,
+            root_df=root_df,
+            parallels_map=parallels_map,
+            ordinary_roots=ordinary_roots,
+            print_run_map=print_run_map,
+            template_catalog=template_catalog,
+            reviewed_by_card=reviewed_by_card,
+            reviewed_parallels=reviewed_parallels,
+            locked_set=locked_set,
+            locked_subset=locked_subset,
+            card_size=card_size,
+            apply_uniform_crop=apply_uniform_crop,
+            is_graded_batch=is_graded_batch,
+            cert_extractor_fn=cert_extractor_fn,
+            cert_lookup_fn=cert_lookup_fn,
+            enable_cert_lookup=enable_cert_lookup,
+            parallel_heavy_mode=parallel_heavy_mode,
+            default_raw_price=default_raw_price,
+            progress_callback=progress_callback,
+            log_cb=log_cb,
+            should_stop_cb=should_stop_cb,
+            pause_check_cb=pause_check_cb,
+            on_pause_cb=on_pause_cb,
+            completed_keys=completed_keys,
+        )
+    finally:
+        release_batch_processing_lock(out_dir)
+
+
+def _process_batch_v2_locked(
+    *,
+    source_folder: Path,
+    batch_name: str,
+    out_dir: Path,
+    units: list[ScanCardUnit],
+    orphans: list[OrphanScanFile],
+    all_units_snapshot: list[ScanCardUnit],
+    holder_mismatch_warning: Optional[str],
+    root_df: pd.DataFrame,
+    parallels_map: dict,
+    ordinary_roots: set,
+    print_run_map: dict,
+    template_catalog: dict,
+    reviewed_by_card: dict,
+    reviewed_parallels: dict,
+    locked_set: str = "",
+    locked_subset: str = "",
+    card_size: str = "auto",
+    apply_uniform_crop: Optional[bool] = None,
+    is_graded_batch: bool = False,
+    cert_extractor_fn: Optional[Callable] = None,
+    cert_lookup_fn: Optional[Callable] = None,
+    enable_cert_lookup: bool = False,
+    parallel_heavy_mode: bool = False,
+    default_raw_price: float = 1.0,
+    progress_callback: Optional[Callable[[int, int, dict], None]] = None,
+    log_cb: Optional[Callable[[str], None]] = None,
+    should_stop_cb: Optional[Callable[[], bool]] = None,
+    pause_check_cb: Optional[Callable[[], bool]] = None,
+    on_pause_cb: Optional[Callable[[dict], None]] = None,
+    completed_keys: Optional[list[str]] = None,
+) -> tuple[Path, pd.DataFrame]:
+    import Core.vision_grader as vg
+    from Core.market_engine import _load_pricing_strategy_settings
+    from Core.neural_vision import flush_neural_embeddings_if_dirty
+
     clean_locked_set = normalize_set_name(locked_set)
     if clean_locked_set and ("MIXED" in clean_locked_set.upper() or "AUTO-DETECT" in clean_locked_set.upper()):
         clean_locked_set = ""
@@ -1667,72 +1847,73 @@ def process_scan_batch(
 
     def _flush_batch_state_preserving_user_edits(force_final: bool = False):
         man_path = out_dir / "Batch_Inventory_Manifest.csv"
-        if man_path.exists() and last_written_by_sku:
-            try:
-                disk_df = pd.read_csv(man_path, dtype=str, keep_default_na=False)
-                disk_by_sku = {
-                    str(r["SKU"]).strip(): r.to_dict()
-                    for _, r in disk_df.iterrows()
-                    if str(r.get("SKU", "")).strip()
-                }
-                for r_i, mem_rec in enumerate(records):
-                    sku_k = str(mem_rec.get("SKU", "")).strip()
-                    prev_w = last_written_by_sku.get(sku_k)
-                    disk_r = disk_by_sku.get(sku_k)
-                    if prev_w is not None and disk_r is not None:
-                        changed_externally = any(
-                            (
-                                normalize_set_name(disk_r.get(fld, "")) != normalize_set_name(prev_w.get(fld, ""))
-                                if fld == "Set"
-                                else str(disk_r.get(fld, "")).strip() != str(prev_w.get(fld, "")).strip()
+        with interprocess_file_lock(man_path.with_suffix(".csv.lock"), timeout=20.0):
+            if man_path.exists() and last_written_by_sku:
+                try:
+                    disk_df = pd.read_csv(man_path, dtype=str, keep_default_na=False)
+                    disk_by_sku = {
+                        str(r["SKU"]).strip(): r.to_dict()
+                        for _, r in disk_df.iterrows()
+                        if str(r.get("SKU", "")).strip()
+                    }
+                    for r_i, mem_rec in enumerate(records):
+                        sku_k = str(mem_rec.get("SKU", "")).strip()
+                        prev_w = last_written_by_sku.get(sku_k)
+                        disk_r = disk_by_sku.get(sku_k)
+                        if prev_w is not None and disk_r is not None:
+                            changed_externally = any(
+                                (
+                                    normalize_set_name(disk_r.get(fld, "")) != normalize_set_name(prev_w.get(fld, ""))
+                                    if fld == "Set"
+                                    else str(disk_r.get(fld, "")).strip() != str(prev_w.get(fld, "")).strip()
+                                )
+                                for fld in (
+                                    "Set",
+                                    "Subset_Parallel",
+                                    "Card_Number",
+                                    "Player",
+                                    "Team",
+                                    "Print_Run",
+                                    "Needs_Review",
+                                    "Front_File",
+                                    "Back_File",
+                                )
                             )
-                            for fld in (
-                                "Set",
-                                "Subset_Parallel",
-                                "Card_Number",
-                                "Player",
-                                "Team",
-                                "Print_Run",
-                                "Needs_Review",
-                                "Front_File",
-                                "Back_File",
-                            )
-                        )
-                        if changed_externally:
-                            records[r_i] = {
-                                col: (normalize_set_name(disk_r.get(col, "")) if col == "Set" else str(disk_r.get(col, "")))
-                                for col in manifest_columns
-                            }
-            except Exception:
-                pass
+                            if changed_externally:
+                                records[r_i] = {
+                                    col: (normalize_set_name(disk_r.get(col, "")) if col == "Set" else str(disk_r.get(col, "")))
+                                    for col in manifest_columns
+                                }
+                except Exception:
+                    pass
 
-        for r_obj in records:
-            if "Set" in r_obj:
-                r_obj["Set"] = normalize_set_name(r_obj.get("Set", ""))
-
-        try:
-            live_df = pd.DataFrame(records, columns=manifest_columns)
-            if "Set" in live_df.columns and not live_df.empty:
-                live_df["Set"] = live_df["Set"].map(normalize_set_name)
-            atomic_write_csv_df(man_path, live_df, encoding="utf-8-sig")
             for r_obj in records:
-                sku_k = str(r_obj.get("SKU", "")).strip()
-                if sku_k:
-                    last_written_by_sku[sku_k] = dict(r_obj)
-            if processed_unit_map:
-                atomic_write_json(checkpoint_file, processed_unit_map)
-            if batch_geometry_manifest:
-                atomic_write_json(geom_manifest_path, batch_geometry_manifest)
-            if force_final:
-                atomic_write_json(ingest_report_path, _build_ingest_report())
-        except Exception:
-            if force_final:
-                fallback_df = pd.DataFrame(records, columns=manifest_columns)
-                if "Set" in fallback_df.columns and not fallback_df.empty:
-                    fallback_df["Set"] = fallback_df["Set"].map(normalize_set_name)
-                fallback_df.to_csv(
-                    man_path, index=False, encoding="utf-8-sig"
-                )
+                if "Set" in r_obj:
+                    r_obj["Set"] = normalize_set_name(r_obj.get("Set", ""))
+
+            try:
+                live_df = pd.DataFrame(records, columns=manifest_columns)
+                if "Set" in live_df.columns and not live_df.empty:
+                    live_df["Set"] = live_df["Set"].map(normalize_set_name)
+                atomic_write_csv_df(man_path, live_df, encoding="utf-8-sig")
+                for r_obj in records:
+                    sku_k = str(r_obj.get("SKU", "")).strip()
+                    if sku_k:
+                        last_written_by_sku[sku_k] = dict(r_obj)
+                if processed_unit_map:
+                    atomic_write_json(checkpoint_file, processed_unit_map)
+                if batch_geometry_manifest:
+                    atomic_write_json(geom_manifest_path, batch_geometry_manifest)
+                if force_final:
+                    atomic_write_json(ingest_report_path, _build_ingest_report())
+            except Exception:
+                if force_final:
+                    fallback_df = pd.DataFrame(records, columns=manifest_columns)
+                    if "Set" in fallback_df.columns and not fallback_df.empty:
+                        fallback_df["Set"] = fallback_df["Set"].map(normalize_set_name)
+                    fallback_df.to_csv(
+                        man_path, index=False, encoding="utf-8-sig"
+                    )
 
     # Resolve Track 2 symbols dynamically so Track 1 stays resilient across module upgrades
     preprocess_fn = getattr(vg, "preprocess_raw_scan_pair_for_batch", None)
@@ -2406,8 +2587,13 @@ def process_scan_batch(
             )
             pr_val = "" if (canonical_subset_key(chosen_sub, set_name) == "BASE" or not checklist_pr_val) else checklist_pr_val
 
-            sku_str = f"{next_sku_i:07d}"
-            next_sku_i += 1
+            if get_next_sku_int is _DEFAULT_GET_NEXT_SKU_INT:
+                reserved_sku_i = reserve_next_sku_int(1)
+                sku_str = f"{reserved_sku_i:07d}"
+                next_sku_i = max(next_sku_i, reserved_sku_i + 1)
+            else:
+                sku_str = f"{next_sku_i:07d}"
+                next_sku_i += 1
 
             stem = build_card_image_stem(set_name, chosen_sub, cnum_str, player_name)
             if stem not in copy_tracker:

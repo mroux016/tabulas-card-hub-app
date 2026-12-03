@@ -39,8 +39,10 @@ from Core.config import (
     ARCHIVE_DIR,
     ARCHIVE_LOGS_DIR,
     BASE_DIR,
+    BATCHES_DIR,
     CHECKLIST_PATH,
     DAILY_LOGS_ROOT,
+    GPU_LAUNCH_STAGGER_FILE,
     LOGS_DIR,
     REFERENCE_TEMPLATES_DIR,
     REPORTS_DIR,
@@ -59,7 +61,14 @@ from Core.config import (
     sanitize_filename_part,
 )
 from Core.rate_learner import get_rate_learner
-from Core.compute_backend import get_recommended_neural_batch_size, init_worker_compute_backend, probe_system_hardware, release_gpu_worker_slot
+from Core.compute_backend import (
+    GPU_USING_JOB_TYPES,
+    get_effective_max_gpu_workers,
+    get_recommended_neural_batch_size,
+    init_worker_compute_backend,
+    probe_system_hardware,
+    release_gpu_worker_slot,
+)
 from Core.neural_vision import build_or_update_neural_embedding_index, download_dinov2_small_model
 from Core.database import (
     find_unarchived_scan_batches,
@@ -190,6 +199,138 @@ TCDB_RATE_LIMITED_JOB_TYPES = {
 HEAVY_TCDB_JOB_TYPES = TCDB_RATE_LIMITED_JOB_TYPES
 
 _SLOT_DISPATCH_LOCK = threading.Lock()
+GPU_WORKER_LAUNCH_STAGGER_SECONDS = 1.5
+_LAST_GPU_LAUNCH_TS = 0.0
+
+
+def _get_gpu_launch_stagger_seconds() -> float:
+    raw = os.environ.get("TABULAS_GPU_LAUNCH_STAGGER_SEC", "").strip()
+    if raw:
+        try:
+            return max(0.0, float(raw))
+        except Exception:
+            pass
+    return max(0.0, float(GPU_WORKER_LAUNCH_STAGGER_SECONDS))
+
+
+def _apply_gpu_worker_launch_stagger() -> float:
+    """
+    Spaces simultaneous GPU worker subprocess launches by ~1.5s so 6-8 DirectML
+    (`DmlExecutionProvider`) sessions initialize cleanly without transient DXGI VRAM spikes.
+    Returns actual seconds slept.
+    """
+    global _LAST_GPU_LAUNCH_TS
+    stagger_s = _get_gpu_launch_stagger_seconds()
+    now_t = time.time()
+    last_ts = _LAST_GPU_LAUNCH_TS
+    if GPU_LAUNCH_STAGGER_FILE.exists():
+        try:
+            raw_f = json.loads(GPU_LAUNCH_STAGGER_FILE.read_text(encoding="utf-8-sig"))
+            if isinstance(raw_f, dict):
+                last_ts = max(last_ts, float(raw_f.get("last_launch_ts", 0.0) or 0.0))
+        except Exception:
+            pass
+    slept = 0.0
+    if stagger_s > 0.0 and last_ts > 0.0:
+        elapsed = now_t - last_ts
+        if 0.0 <= elapsed < stagger_s:
+            slept = stagger_s - elapsed
+            time.sleep(slept)
+    launch_ts = time.time()
+    _LAST_GPU_LAUNCH_TS = launch_ts
+    try:
+        atomic_write_text(
+            GPU_LAUNCH_STAGGER_FILE,
+            json.dumps({"last_launch_ts": launch_ts, "pid": os.getpid()}),
+            encoding="utf-8",
+        )
+    except Exception:
+        pass
+    return slept
+
+
+def _get_running_gpu_slots(exclude_slot: Optional[str] = None) -> list[str]:
+    """Returns all worker slots (`slot_1`..`slot_8`) currently running/paused on a GPU-using job."""
+    excl = base_lane_from_slot(exclude_slot) if exclude_slot else None
+    running_gpu: list[str] = []
+    for sk in PROCESS_LANES.keys():
+        if excl and sk == excl:
+            continue
+        is_busy, st = _is_slot_currently_busy(sk)
+        if is_busy and str(st.get("job_type") or "").strip() in GPU_USING_JOB_TYPES:
+            running_gpu.append(sk)
+    return running_gpu
+
+
+def _extract_batch_names_from_job_payload(payload: Optional[dict], fallback_batch: str = "") -> set[str]:
+    names: set[str] = set()
+    if isinstance(payload, dict):
+        b_list = payload.get("batch_names")
+        if isinstance(b_list, list):
+            for b in b_list:
+                s = str(b or "").strip()
+                if s:
+                    names.add(s)
+        b_single = str(payload.get("batch_name") or "").strip()
+        if b_single:
+            names.add(b_single)
+    fb = str(fallback_batch or "").strip()
+    if fb:
+        names.add(fb)
+    return names
+
+
+def _get_active_or_queued_scan_batches() -> set[str]:
+    """
+    Returns the set of incoming batch names currently RUNNING, PAUSED, or QUEUED
+    in any `scan_ingest` worker slot so Process All fan-out never double-dispatches a batch.
+    """
+    active_batches: set[str] = set()
+    for sk in PROCESS_LANES.keys():
+        is_busy, st = _is_slot_currently_busy(sk)
+        if is_busy and str(st.get("job_type") or "").strip() == "scan_ingest":
+            meta = _read_lane_meta(sk)
+            active_batches.update(
+                _extract_batch_names_from_job_payload(
+                    meta.get("payload"),
+                    fallback_batch=str(meta.get("batch_name") or ""),
+                )
+            )
+        for q_item in load_lane_job_queue(sk):
+            if isinstance(q_item, dict) and str(q_item.get("job_type") or "").strip() == "scan_ingest":
+                active_batches.update(_extract_batch_names_from_job_payload(q_item.get("payload")))
+    return active_batches
+
+
+def _estimate_batch_remaining_units(batch_obj) -> int:
+    """Returns estimated remaining (unprocessed) card units for an incoming batch object."""
+    total_u = int(getattr(batch_obj, "total_card_units", 0) or 0)
+    if total_u <= 0:
+        return 0
+    b_n = str(getattr(batch_obj, "batch_name", "") or "").strip()
+    if not b_n:
+        return total_u
+    b_out_dir = BATCHES_DIR / sanitize_filename_part(b_n)
+    b_man = b_out_dir / "Batch_Inventory_Manifest.csv"
+    b_cp = b_out_dir / ".processed_pdfs.json"
+    if not b_man.exists():
+        return total_u
+    try:
+        b_df_chk = pd.read_csv(b_man, dtype=str, keep_default_na=False)
+        done_rows = int((b_df_chk["SKU"].astype(str).str.strip() != "").sum()) if "SKU" in b_df_chk.columns else len(b_df_chk)
+        if b_cp.exists():
+            cp_m = json.loads(b_cp.read_text(encoding="utf-8-sig"))
+            if isinstance(cp_m, dict):
+                done_keys = {str(k).lower() for k in cp_m.keys()}
+                return sum(
+                    1
+                    for unit in (getattr(batch_obj, "card_units", None) or [])
+                    if unit.source_key.lower() not in done_keys
+                    and unit.front_path.name.lower() not in done_keys
+                )
+        return max(0, total_u - done_rows)
+    except Exception:
+        return total_u
 
 
 def _is_tcdb_rate_limited_job(job_type: str, payload: Optional[dict] = None, title: str = "") -> bool:
@@ -718,6 +859,63 @@ def pop_next_queued_job(lane: str) -> Optional[dict]:
         return next_item
 
 
+def pop_next_queued_job_for_slot(lane: str) -> Optional[dict]:
+    """
+    Pops the next queued job for `lane`. If `lane`'s own queue is empty, work-steals
+    the next eligible non-TCDB (e.g. `scan_ingest`) queued job from any other slot so
+    parallel GPU workers stay saturated until the entire batch queue drains.
+    """
+    base_lane = base_lane_from_slot(lane)
+    own_item = pop_next_queued_job(base_lane)
+    if own_item is not None:
+        return own_item
+
+    for other_slot in PROCESS_LANES.keys():
+        if other_slot == base_lane:
+            continue
+        with interprocess_file_lock(_get_lane_queue_lock(other_slot)):
+            pending_q = load_lane_job_queue(other_slot)
+            if not pending_q:
+                continue
+            for idx, cand in enumerate(pending_q):
+                if not isinstance(cand, dict):
+                    continue
+                if _is_tcdb_rate_limited_job(
+                    cand.get("job_type", ""),
+                    payload=cand.get("payload"),
+                    title=cand.get("title", ""),
+                ):
+                    continue
+                stolen = pending_q.pop(idx)
+                save_lane_job_queue(other_slot, pending_q)
+                return stolen
+    return None
+
+
+def promote_next_queued_job(completed_lane: str, run_log_path: Optional[Path] = None) -> Optional[dict]:
+    """
+    Auto-promotes the next queued job onto `completed_lane` (using work-stealing if
+    `completed_lane`'s own queue is empty). Returns the dispatch result dict or None.
+    """
+    base_lane = base_lane_from_slot(completed_lane)
+    next_item = pop_next_queued_job_for_slot(base_lane)
+    if not next_item:
+        return None
+    append_job_log(
+        f"⏭️ Starting next queued task in {PROCESS_LANES[base_lane]['short_name']}: {next_item.get('title')}",
+        lane=base_lane,
+        run_log_file=run_log_path,
+    )
+    return start_or_queue_background_job(
+        job_type=str(next_item.get("job_type", "task")),
+        title=str(next_item.get("title", "Queued Task")),
+        payload=dict(next_item.get("payload", {})),
+        lane=base_lane,
+        execution_mode="queue",
+        is_queued_continuation=True,
+    )
+
+
 def _default_idle_state(lane: str) -> dict:
     base_lane = base_lane_from_slot(lane)
     lane_meta = PROCESS_LANES.get(base_lane) or next(iter(PROCESS_LANES.values()))
@@ -983,6 +1181,34 @@ def start_or_queue_background_job(
                     "taskLogFile": str(task_log_file),
                 }
 
+        # 1.5. Enforce configurable GPU worker cap (`max_concurrent_gpu_workers`, 1-8, VRAM-aware default)
+        #      for GPU-using vision jobs (`scan_ingest`, `regrade_*`, `reprocess_*`, `build_neural_index`, etc.)
+        #      so excess batches queue cleanly and auto-promote as active GPU workers finish.
+        is_gpu_job = str(job_type or "").strip() in GPU_USING_JOB_TYPES
+        if is_gpu_job:
+            exclude_gpu_sk = base_lane_from_slot(lane) if (is_queued_continuation and lane) else None
+            max_gpu_workers = get_effective_max_gpu_workers()
+            running_gpu_slots = _get_running_gpu_slots(exclude_slot=exclude_gpu_sk)
+            if len(running_gpu_slots) >= max_gpu_workers:
+                least_gpu_slot = min(running_gpu_slots, key=lambda sk: len(load_lane_job_queue(sk)))
+                st_gpu_busy = get_active_job_state(lane=least_gpu_slot)
+                active_gpu_pid = int(st_gpu_busy.get("pid", 0))
+                enqueue_job_for_lane(job_type, title, payload, lane=least_gpu_slot)
+                q_len = len(load_lane_job_queue(least_gpu_slot))
+                append_job_log(
+                    f"[QUEUED #{q_len} — GPU Worker Cap {len(running_gpu_slots)}/{max_gpu_workers} Active] '{title}' queued on {least_gpu_slot}.",
+                    lane=least_gpu_slot,
+                    run_log_file=task_log_file,
+                )
+                return {
+                    "pid": active_gpu_pid,
+                    "queued": True,
+                    "queuePosition": q_len,
+                    "lane": least_gpu_slot,
+                    "maxGpuWorkers": max_gpu_workers,
+                    "taskLogFile": str(task_log_file),
+                }
+
         # 2. Pick the first genuinely idle parallel worker across slot_1 .. slot_8
         explicit_s = str(lane or "").strip()
         preferred_s = explicit_s if explicit_s in PROCESS_LANES else None
@@ -1124,6 +1350,9 @@ def start_or_queue_background_job(
             total_paused_seconds=launch_tot_paused,
         )
 
+        if is_gpu_job:
+            _apply_gpu_worker_launch_stagger()
+
         log_fh = open(task_log_file, "a", encoding="utf-8")
         try:
             proc = subprocess.Popen(cmd, cwd=str(BASE_DIR), stdout=log_fh, stderr=log_fh, creationflags=creation_flags, env=env)
@@ -1175,6 +1404,99 @@ def start_background_job(
         is_queued_continuation=is_queued_continuation,
     )
     return int(res.get("pid", 0))
+
+
+def start_batch_scan_fanout(
+    payload: Optional[dict] = None,
+    title_prefix: str = "Batch Scan Processing",
+) -> dict:
+    """
+    True parallel fan-out dispatcher for "Process All" (`scan_ingest`):
+      - Discovers all pending incoming scan batches.
+      - Skips empty/completed batches and any batch already RUNNING or QUEUED (dedupe).
+      - Sorts pending batches largest-first (tie-broken naturally by name).
+      - Enqueues one distinct `scan_ingest` job per incoming batch so up to
+        `max_concurrent_gpu_workers` (default 6 on >=12 GB VRAM, configurable 1-8)
+        run simultaneously while the remaining batches stay cleanly QUEUED and auto-promote.
+    """
+    ensure_directories()
+    base_payload = dict(payload or {})
+    base_payload.pop("fan_out_all_batches", None)
+    base_payload.pop("fanOutAllBatches", None)
+
+    discovered = discover_incoming_scan_batches()
+    active_or_queued = _get_active_or_queued_scan_batches()
+    max_gpu = get_effective_max_gpu_workers()
+
+    pending_candidates: list[tuple[int, str, object]] = []
+    skipped_active: list[str] = []
+    skipped_empty_or_complete: list[str] = []
+
+    for batch_obj in discovered:
+        b_name = str(getattr(batch_obj, "batch_name", "") or "").strip()
+        if not b_name:
+            continue
+        if b_name in active_or_queued:
+            skipped_active.append(b_name)
+            continue
+        rem_est = _estimate_batch_remaining_units(batch_obj)
+        if rem_est <= 0:
+            skipped_empty_or_complete.append(b_name)
+            continue
+        pending_candidates.append((rem_est, b_name, batch_obj))
+
+    # Largest-first minimizes tail latency; tie-break by natural batch name
+    pending_candidates.sort(key=lambda item: (-item[0], item[1].lower()))
+
+    dispatched: list[dict] = []
+    started_count = 0
+    queued_count = 0
+    first_lane = "slot_1"
+    first_pid = 0
+
+    for rem_est, b_name, _batch_obj in pending_candidates:
+        job_payload = dict(base_payload)
+        job_payload["batch_names"] = [b_name]
+        job_payload["estimated_total"] = max(1, int(rem_est))
+        job_title = f"{title_prefix} ({b_name})"
+        res = start_or_queue_background_job(
+            job_type="scan_ingest",
+            title=job_title,
+            payload=job_payload,
+            lane=None,
+            execution_mode="queue",
+        )
+        if not dispatched:
+            first_lane = str(res.get("lane") or "slot_1")
+            first_pid = int(res.get("pid") or 0)
+        if res.get("queued"):
+            queued_count += 1
+        else:
+            started_count += 1
+        dispatched.append({
+            "batch_name": b_name,
+            "estimated_units": int(rem_est),
+            "title": job_title,
+            **res,
+        })
+
+    return {
+        "fanout": True,
+        "discovered_count": len(discovered),
+        "dispatched_count": len(dispatched),
+        "started_count": started_count,
+        "queued_count": queued_count,
+        "skipped_active_count": len(skipped_active),
+        "skipped_active_batches": skipped_active,
+        "skipped_empty_or_complete_count": len(skipped_empty_or_complete),
+        "skipped_empty_or_complete_batches": skipped_empty_or_complete,
+        "max_gpu_workers": max_gpu,
+        "jobs": dispatched,
+        "lane": first_lane,
+        "pid": first_pid,
+        "queued": (started_count == 0 and queued_count > 0),
+        "queuePosition": 1 if (started_count == 0 and queued_count > 0) else 0,
+    }
 
 
 def _query_windows_task_status(task_name: str) -> tuple[str, str]:
@@ -3447,21 +3769,7 @@ def run_background_job_from_file(payload_path: Path):
             pass
         base_lane = base_lane_from_slot(target_lane)
         if not was_stopped:
-            next_item = pop_next_queued_job(base_lane)
-            if next_item:
-                append_job_log(
-                    f"⏭️ Starting next queued task in {PROCESS_LANES[base_lane]['short_name']}: {next_item.get('title')}",
-                    lane=base_lane,
-                    run_log_file=run_log_path,
-                )
-                start_background_job(
-                    job_type=str(next_item.get("job_type", "task")),
-                    title=str(next_item.get("title", "Queued Task")),
-                    payload=dict(next_item.get("payload", {})),
-                    lane=base_lane,
-                    execution_mode="queue",
-                    is_queued_continuation=True,
-                )
+            promote_next_queued_job(base_lane, run_log_path=run_log_path)
 
 
 def main():
