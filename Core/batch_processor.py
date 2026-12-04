@@ -662,6 +662,41 @@ def _make_discovered_batch(
     )
 
 
+def _resolve_live_scan_roots() -> list[Path]:
+    import Core.config as _cfg_live
+
+    live_sl = _cfg_live.get_live_set_library_root()
+    init_sl = getattr(_cfg_live, "_INITIAL_SET_LIBRARY_ROOT", live_sl)
+    live_base = _cfg_live.get_live_base_dir()
+    init_base = getattr(_cfg_live, "_INITIAL_BASE_DIR", live_base)
+
+    init_in = Path(init_sl) / "Unprocessed_Cards" / "Incoming_Scans"
+    cur_in = Path(INPUT_PATH)
+    cfg_in = Path(getattr(_cfg_live, "INPUT_PATH", cur_in))
+    if cur_in != init_in:
+        eff_in = cur_in
+    elif cfg_in != init_in:
+        eff_in = cfg_in
+    elif Path(live_sl) != Path(init_sl):
+        eff_in = Path(live_sl) / "Unprocessed_Cards" / "Incoming_Scans"
+    else:
+        eff_in = cur_in
+
+    init_fb = Path(init_base) / "Raw_Scans"
+    cur_fb = Path(FALLBACK_SCAN_PATH)
+    cfg_fb = Path(getattr(_cfg_live, "FALLBACK_SCAN_PATH", cur_fb))
+    if cur_fb != init_fb:
+        eff_fb = cur_fb
+    elif cfg_fb != init_fb:
+        eff_fb = cfg_fb
+    elif Path(live_base) != Path(init_base):
+        eff_fb = Path(live_base) / "Raw_Scans"
+    else:
+        eff_fb = cur_fb
+
+    return [eff_in, eff_fb]
+
+
 def discover_incoming_scan_batches(
     scan_roots: Optional[list[Path]] = None,
 ) -> list[DiscoveredScanBatch]:
@@ -671,7 +706,7 @@ def discover_incoming_scan_batches(
     Supports paired `.png`, paired `.jpg`/`.jpeg`, and legacy/flatbed `.pdf` files.
     """
     ensure_directories()
-    roots = [Path(r) for r in scan_roots] if scan_roots is not None else [Path(INPUT_PATH), Path(FALLBACK_SCAN_PATH)]
+    roots = [Path(r) for r in scan_roots] if scan_roots is not None else _resolve_live_scan_roots()
 
     discovered: list[DiscoveredScanBatch] = []
     seen_dirs: set[Path] = set()
@@ -1707,6 +1742,13 @@ def _process_batch_v2_locked(
     pause_check_cb: Optional[Callable[[], bool]] = None,
     on_pause_cb: Optional[Callable[[dict], None]] = None,
     completed_keys: Optional[list[str]] = None,
+    _slice_mode: bool = False,
+    _slice_items_meta: Optional[list[dict[str, Any]]] = None,
+    _shared_learned_state: Optional[dict[str, Any]] = None,
+    _worker_batch_memory: Optional[dict[str, Any]] = None,
+    _skip_pre_ocr_multifeed_check: bool = False,
+    _on_slice_item_result_cb: Optional[Callable[[dict[str, Any]], None]] = None,
+    _slice_result_out: Optional[dict[str, Any]] = None,
 ) -> tuple[Path, pd.DataFrame]:
     import Core.vision_grader as vg
     from Core.fast_ingest_prep import (
@@ -1780,7 +1822,7 @@ def _process_batch_v2_locked(
     pricing_cfg_batch = _load_pricing_strategy_settings()
 
     records: list[dict] = []
-    batch_visual_memory: dict = {}
+    batch_visual_memory: dict = dict(_worker_batch_memory) if isinstance(_worker_batch_memory, dict) else {}
     last_written_by_sku: dict[str, dict] = {}
     last_back_angle: Optional[int] = None
     back_cw_counts: dict[int, int] = defaultdict(int)
@@ -1793,6 +1835,96 @@ def _process_batch_v2_locked(
         "portrait": defaultdict(int),
         "landscape": defaultdict(int),
     }
+    base_back_cw_by_orient: dict[str, dict[int, int]] = {"portrait": {}, "landscape": {}}
+    base_front_cw_by_orient: dict[str, dict[int, int]] = {"portrait": {}, "landscape": {}}
+    base_confirmed_counts: dict[tuple[str, str, str], int] = {
+        mk: int(mv.get("confirmed_count", 1) or 1)
+        for mk, mv in batch_visual_memory.items()
+        if isinstance(mk, tuple) and len(mk) == 3 and isinstance(mv, dict)
+    }
+    slice_confirmed_delta: dict[str, dict[str, Any]] = {}
+    slice_harvested_cmp_delta: dict[str, dict[str, Any]] = {}
+
+    if isinstance(_shared_learned_state, dict) and _shared_learned_state:
+        if _shared_learned_state.get("last_back_angle") is not None:
+            try:
+                last_back_angle = int(_shared_learned_state["last_back_angle"]) % 360
+            except Exception:
+                last_back_angle = None
+        for orient_k in ("portrait", "landscape"):
+            b_src = (_shared_learned_state.get("back_cw_counts_by_orient") or {}).get(orient_k)
+            if isinstance(b_src, dict):
+                for deg_k, cnt_v in b_src.items():
+                    try:
+                        di = int(deg_k) % 360
+                        ci = int(cnt_v or 0)
+                        if ci > 0:
+                            back_cw_counts_by_orient[orient_k][di] += ci
+                            back_cw_counts[di] += ci
+                            base_back_cw_by_orient[orient_k][di] = ci
+                    except Exception:
+                        pass
+            f_src = (_shared_learned_state.get("front_cw_counts_by_orient") or {}).get(orient_k)
+            if isinstance(f_src, dict):
+                for deg_k, cnt_v in f_src.items():
+                    try:
+                        di = int(deg_k) % 360
+                        ci = int(cnt_v or 0)
+                        if ci > 0:
+                            front_cw_counts_by_orient[orient_k][di] += ci
+                            front_cw_counts[di] += ci
+                            base_front_cw_by_orient[orient_k][di] = ci
+                    except Exception:
+                        pass
+        conf_src = _shared_learned_state.get("confirmed_cards")
+        if isinstance(conf_src, dict):
+            for ck_str, cv_d in conf_src.items():
+                if not isinstance(cv_d, dict) or "|||" not in str(ck_str):
+                    continue
+                parts = str(ck_str).split("|||", 2)
+                if len(parts) != 3:
+                    continue
+                mk_tup = (parts[0], parts[1], parts[2])
+                c_cnt_seed = max(1, int(cv_d.get("confirmed_count", 1) or 1))
+                base_confirmed_counts[mk_tup] = max(base_confirmed_counts.get(mk_tup, 0), c_cnt_seed)
+                if mk_tup in batch_visual_memory and isinstance(batch_visual_memory[mk_tup], dict):
+                    batch_visual_memory[mk_tup]["confirmed_count"] = max(
+                        int(batch_visual_memory[mk_tup].get("confirmed_count", 1) or 1),
+                        c_cnt_seed,
+                    )
+                else:
+                    fv_raw = cv_d.get("front_vec")
+                    bv_raw = cv_d.get("back_vec")
+                    f_rgb_loaded = None
+                    b_rgb_loaded = None
+                    pf_rel = str(cv_d.get("preview_f_path") or "").strip()
+                    pb_rel = str(cv_d.get("preview_b_path") or "").strip()
+                    if pf_rel and (out_dir / pf_rel).is_file():
+                        try:
+                            with Image.open(out_dir / pf_rel) as _pim_f:
+                                f_rgb_loaded = np.asarray(_pim_f.convert("RGB").resize((256, 356)), dtype=np.uint8)
+                        except Exception:
+                            f_rgb_loaded = None
+                    if pb_rel and (out_dir / pb_rel).is_file():
+                        try:
+                            with Image.open(out_dir / pb_rel) as _pim_b:
+                                b_rgb_loaded = np.asarray(_pim_b.convert("RGB").resize((256, 356)), dtype=np.uint8)
+                        except Exception:
+                            b_rgb_loaded = None
+                    batch_visual_memory[mk_tup] = {
+                        "set_name": str(cv_d.get("set_name") or ""),
+                        "subset": str(cv_d.get("subset") or "Base"),
+                        "confirmed_count": c_cnt_seed,
+                        "origin_source": str(cv_d.get("origin_source") or "Batch_Confirmed"),
+                        "front_vec": np.asarray(fv_raw, dtype=np.float32) if isinstance(fv_raw, list) and fv_raw else None,
+                        "back_vec": np.asarray(bv_raw, dtype=np.float32) if isinstance(bv_raw, list) and bv_raw else None,
+                        "front_rgb": f_rgb_loaded,
+                        "back_rgb": b_rgb_loaded,
+                        "front_desc": None,
+                        "back_desc": None,
+                        "front_rel": str(cv_d.get("front_rel") or ""),
+                        "back_rel": str(cv_d.get("back_rel") or ""),
+                    }
     processed_unit_map: dict[str, str] = {}
     batch_geometry_manifest: dict[str, dict] = {}
     batch_items_metadata: dict[str, dict] = {}
@@ -1810,15 +1942,15 @@ def _process_batch_v2_locked(
     already_done_cnt = 0
     stopped_early = False
 
-    # Load existing geometry & item metadata manifests if resuming
-    if geom_manifest_path.exists():
+    # Load existing geometry & item metadata manifests if resuming (standalone mode only)
+    if not _slice_mode and geom_manifest_path.exists():
         try:
             loaded_gm = json.loads(geom_manifest_path.read_text(encoding="utf-8-sig"))
             if isinstance(loaded_gm, dict):
                 batch_geometry_manifest = loaded_gm
         except Exception:
             batch_geometry_manifest = {}
-    if items_meta_path.exists():
+    if not _slice_mode and items_meta_path.exists():
         try:
             loaded_im = json.loads(items_meta_path.read_text(encoding="utf-8-sig"))
             if isinstance(loaded_im, dict):
@@ -1869,7 +2001,7 @@ def _process_batch_v2_locked(
     # ==========================================================================
     # 2. MANIFEST RESUME & COMPLETED-BATCH SKIP CHECK
     # ==========================================================================
-    if existing_man_path.exists():
+    if not _slice_mode and existing_man_path.exists():
         try:
             existing_df = pd.read_csv(existing_man_path, dtype=str, keep_default_na=False)
             if not existing_df.empty:
@@ -1973,7 +2105,7 @@ def _process_batch_v2_locked(
         except Exception as resume_err:
             if log_cb:
                 log_cb(f"  ⚠️ Manifest resume check note on '{batch_name}': {resume_err}")
-    elif processed_unit_map:
+    elif not _slice_mode and processed_unit_map:
         remaining_units = [
             u
             for u in units
@@ -2117,9 +2249,15 @@ def _process_batch_v2_locked(
 
     try:
         for idx, unit in enumerate(units, 1):
+            cur_slice_meta = (
+                _slice_items_meta[idx - 1]
+                if (_slice_mode and _slice_items_meta and (idx - 1) < len(_slice_items_meta))
+                else None
+            )
             if pause_check_cb is not None and pause_check_cb():
                 _drain_pending_saves()
-                _flush_batch_state_preserving_user_edits(force_final=False)
+                if not _slice_mode:
+                    _flush_batch_state_preserving_user_edits(force_final=False)
                 done_now = already_done_cnt + idx - 1
                 tot_now = max(original_total_units, already_done_cnt + total_units)
                 if log_cb:
@@ -2148,7 +2286,8 @@ def _process_batch_v2_locked(
 
             if should_stop_cb is not None and should_stop_cb():
                 _drain_pending_saves()
-                _flush_batch_state_preserving_user_edits(force_final=False)
+                if not _slice_mode:
+                    _flush_batch_state_preserving_user_edits(force_final=False)
                 stopped_early = True
                 if log_cb:
                     log_cb(
@@ -2166,6 +2305,16 @@ def _process_batch_v2_locked(
                 ingest_errors.append({"source_key": unit.source_key, "error": "Failed to load front image"})
                 if log_cb:
                     log_cb(f"  ⚠️ Skipping unreadable scan unit: {unit.source_key}")
+                if _slice_mode and cur_slice_meta is not None and _on_slice_item_result_cb is not None:
+                    _on_slice_item_result_cb(
+                        {
+                            "item_id": cur_slice_meta.get("item_id"),
+                            "scan_index": cur_slice_meta.get("scan_index", 0),
+                            "preassigned_sku": str(cur_slice_meta.get("preassigned_sku") or ""),
+                            "status": "error",
+                            "error_msg": "Failed to load front image",
+                        }
+                    )
                 continue
             if back_raw is None:
                 back_raw = front_raw.copy()
@@ -2232,8 +2381,9 @@ def _process_batch_v2_locked(
                 f_names_str = ", ".join(source_files_list) if source_files_list else unit.source_key
                 sig_str = ", ".join(mf_info.get("signals") or [])
                 rsn_str = str(mf_info.get("reason") or sig_str or "multifeed_detected")
+                mf_tag = "[MULTIFEED QUARANTINED]" if _slice_mode else "[MULTIFEED DELETED — NO SKU USED]"
                 log_line = (
-                    f"  🗑️ [MULTIFEED DELETED — NO SKU USED] {f_names_str} | "
+                    f"  🗑️ {mf_tag} {f_names_str} | "
                     f"{rsn_str} (signals=[{sig_str}], conf={float(mf_info.get('confidence', 0.0) or 0.0):.2f})"
                 )
                 if log_cb:
@@ -2266,10 +2416,20 @@ def _process_batch_v2_locked(
                         "permanent_delete": bool(permanent_delete_multifeeds),
                     }
                 )
+                if _slice_mode and cur_slice_meta is not None and _on_slice_item_result_cb is not None:
+                    _on_slice_item_result_cb(
+                        {
+                            "item_id": cur_slice_meta.get("item_id"),
+                            "scan_index": cur_slice_meta.get("scan_index", 0),
+                            "preassigned_sku": str(cur_slice_meta.get("preassigned_sku") or ""),
+                            "status": "quarantined_multifeed",
+                            "reason": rsn_str,
+                        }
+                    )
                 return True
 
             # 2c. Fast (<5ms) Pre-OCR / Pre-SKU Multifeed Check before spending OCR/DINOv2 time or allocating SKUs
-            if not is_graded_batch and norm_card_size != "graded":
+            if not _skip_pre_ocr_multifeed_check and not is_graded_batch and norm_card_size != "graded":
                 try:
                     pre_mf_res = detect_multifeed_pair(
                         front_raw,
@@ -3049,7 +3209,9 @@ def _process_batch_v2_locked(
             )
             pr_val = "" if (canonical_subset_key(chosen_sub, set_name) == "BASE" or not checklist_pr_val) else checklist_pr_val
 
-            if get_next_sku_int is _DEFAULT_GET_NEXT_SKU_INT:
+            if _slice_mode and cur_slice_meta is not None and str(cur_slice_meta.get("preassigned_sku") or "").strip():
+                sku_str = str(cur_slice_meta["preassigned_sku"]).strip()
+            elif get_next_sku_int is _DEFAULT_GET_NEXT_SKU_INT:
                 reserved_sku_i = reserve_next_sku_int(1)
                 sku_str = f"{reserved_sku_i:07d}"
                 next_sku_i = max(next_sku_i, reserved_sku_i + 1)
@@ -3309,8 +3471,13 @@ def _process_batch_v2_locked(
                 t_preview_save_s = (time.perf_counter() - t_save_submit) + t_post_meta_s
 
             t_flush_start = time.perf_counter()
+            eff_seq_order = (
+                int(cur_slice_meta["scan_index"]) + 1
+                if (_slice_mode and cur_slice_meta is not None and cur_slice_meta.get("scan_index") is not None)
+                else int(already_done_cnt + idx)
+            )
             base_rec = {
-                "Scan_Order": str(already_done_cnt + idx),
+                "Scan_Order": str(eff_seq_order),
                 "SKU": sku_str,
                 "Status": "In Stock",
                 "Hold_Tag": "For Sale",
@@ -3392,7 +3559,7 @@ def _process_batch_v2_locked(
             item_meta_entry = {
                 "sku": sku_str,
                 "batch_name": batch_name,
-                "queue_order": int(already_done_cnt + idx),
+                "queue_order": int(eff_seq_order),
                 "created_at": created_at_iso,
                 "fast_id_only": bool(do_fast_id_only),
                 "is_fb_swapped": bool(is_fb_swapped),
@@ -3430,19 +3597,73 @@ def _process_batch_v2_locked(
                     "total_s": round(time.perf_counter() - t_card_start + (batch_scope_setup_s if idx == 1 else 0.0), 4),
                 },
             }
+            if _slice_mode and cur_slice_meta is not None and cur_slice_meta.get("scan_index") is not None:
+                item_meta_entry["scan_index"] = int(cur_slice_meta["scan_index"])
             batch_items_metadata[sku_str] = item_meta_entry
             card_batch_geom.update(item_meta_entry)
             batch_geometry_manifest[sku_str] = card_batch_geom
 
-            # Stream cards live to Uncommitted Batches
-            if total_units <= 600 or idx % 2 == 0 or idx == total_units:
+            if _slice_mode:
                 for fut in pending_save_futures:
                     try:
                         fut.result(timeout=30)
                     except Exception:
                         pass
                 pending_save_futures.clear()
-                _flush_batch_state_preserving_user_edits(force_final=False)
+
+                det_cmp = str(id_res.get("detected_cmp_code") or "").strip().upper()
+                if det_cmp and not needs_rev and set_name:
+                    prev_cmp = slice_harvested_cmp_delta.get(det_cmp)
+                    if isinstance(prev_cmp, dict):
+                        prev_cmp["count"] = int(prev_cmp.get("count", 1) or 1) + 1
+                    else:
+                        slice_harvested_cmp_delta[det_cmp] = {
+                            "set_name": set_name,
+                            "subset": chosen_sub,
+                            "count": 1,
+                        }
+
+                if not needs_rev and cnum_str != "0" and player_name != "Unknown Player" and set_name:
+                    from Core.config import canonical_set_key as _csk_slice
+
+                    mk_s = (_csk_slice(set_name), canonical_subset_key(chosen_sub, set_name), norm(cnum_str))
+                    mem_entry = batch_visual_memory.get(mk_s)
+                    if isinstance(mem_entry, dict):
+                        if isinstance(_worker_batch_memory, dict):
+                            _worker_batch_memory[mk_s] = mem_entry
+                        ck_ser = f"{mk_s[0]}|||{mk_s[1]}|||{mk_s[2]}"
+                        fv_arr = mem_entry.get("front_vec")
+                        bv_arr = mem_entry.get("back_vec")
+                        cur_conf_entry = slice_confirmed_delta.get(ck_ser)
+                        if isinstance(cur_conf_entry, dict):
+                            cur_conf_entry["confirmed_count"] = int(cur_conf_entry.get("confirmed_count", 1) or 1) + 1
+                        else:
+                            slice_confirmed_delta[ck_ser] = {
+                                "set_name": set_name,
+                                "subset": chosen_sub,
+                                "confirmed_count": 1,
+                                "origin_source": str(mem_entry.get("origin_source") or "Batch_Confirmed"),
+                                "front_rel": str(mem_entry.get("front_rel") or ""),
+                                "back_rel": str(mem_entry.get("back_rel") or ""),
+                                "preview_f_path": str(preview_f_rel or ""),
+                                "preview_b_path": str(preview_b_rel or ""),
+                                "front_vec": [round(float(x), 5) for x in fv_arr.tolist()]
+                                if isinstance(fv_arr, np.ndarray) and fv_arr.size <= 512
+                                else None,
+                                "back_vec": [round(float(x), 5) for x in bv_arr.tolist()]
+                                if isinstance(bv_arr, np.ndarray) and bv_arr.size <= 512
+                                else None,
+                            }
+            else:
+                # Stream cards live to Uncommitted Batches
+                if total_units <= 600 or idx % 2 == 0 or idx == total_units:
+                    for fut in pending_save_futures:
+                        try:
+                            fut.result(timeout=30)
+                        except Exception:
+                            pass
+                    pending_save_futures.clear()
+                    _flush_batch_state_preserving_user_edits(force_final=False)
 
             t_card_end = time.perf_counter()
             t_manifest_flush_s = t_card_end - t_flush_start
@@ -3450,6 +3671,20 @@ def _process_batch_v2_locked(
             item_meta_entry["phase_timings"]["manifest_flush_s"] = round(t_manifest_flush_s, 4)
             item_meta_entry["phase_timings"]["total_s"] = round(t_total_s, 4)
             card_batch_geom["phase_timings"] = item_meta_entry["phase_timings"]
+
+            if _slice_mode and cur_slice_meta is not None and _on_slice_item_result_cb is not None:
+                _on_slice_item_result_cb(
+                    {
+                        "item_id": cur_slice_meta.get("item_id"),
+                        "scan_index": cur_slice_meta.get("scan_index", 0),
+                        "preassigned_sku": sku_str,
+                        "status": "done",
+                        "manifest_row": base_rec,
+                        "item_metadata": item_meta_entry,
+                        "card_geometry": card_batch_geom,
+                        "phase_timings": item_meta_entry["phase_timings"],
+                    }
+                )
 
             if log_cb:
                 pt_log = item_meta_entry["phase_timings"]
@@ -3492,9 +3727,183 @@ def _process_batch_v2_locked(
         except Exception:
             pass
 
-    _flush_batch_state_preserving_user_edits(force_final=True)
+    if _slice_mode:
+        if isinstance(_slice_result_out, dict):
+            back_delta: dict[str, dict[str, int]] = {"portrait": {}, "landscape": {}}
+            front_delta: dict[str, dict[str, int]] = {"portrait": {}, "landscape": {}}
+            for ok in ("portrait", "landscape"):
+                for deg_k, cur_cnt in back_cw_counts_by_orient[ok].items():
+                    diff_b = int(cur_cnt) - int(base_back_cw_by_orient[ok].get(deg_k, 0))
+                    if diff_b > 0:
+                        back_delta[ok][str(int(deg_k) % 360)] = diff_b
+                for deg_k, cur_cnt in front_cw_counts_by_orient[ok].items():
+                    diff_f = int(cur_cnt) - int(base_front_cw_by_orient[ok].get(deg_k, 0))
+                    if diff_f > 0:
+                        front_delta[ok][str(int(deg_k) % 360)] = diff_f
+            _slice_result_out["stopped_early"] = bool(stopped_early)
+            _slice_result_out["multifeeds_deleted"] = int(multifeeds_deleted)
+            _slice_result_out["learned_state_delta"] = {
+                "last_back_angle": last_back_angle,
+                "back_cw_counts_by_orient_delta": back_delta,
+                "front_cw_counts_by_orient_delta": front_delta,
+                "confirmed_cards_delta": slice_confirmed_delta,
+                "harvested_cmp_codes_delta": slice_harvested_cmp_delta,
+            }
+    else:
+        _flush_batch_state_preserving_user_edits(force_final=True)
     manifest_df = pd.DataFrame(records, columns=manifest_columns)
     if "Set" in manifest_df.columns and not manifest_df.empty:
         manifest_df["Set"] = manifest_df["Set"].map(normalize_set_name)
     manifest_df.attrs["multifeeds_deleted"] = multifeeds_deleted
     return out_dir, manifest_df
+
+
+def process_scan_micro_slice(
+    *,
+    batch_name: str,
+    source_folder: Path,
+    out_dir: Path,
+    slice_items: list[dict[str, Any]],
+    root_df: Optional[pd.DataFrame] = None,
+    parallels_map: Optional[dict] = None,
+    ordinary_roots: Optional[set] = None,
+    print_run_map: Optional[dict] = None,
+    template_catalog: Optional[dict] = None,
+    reviewed_by_card: Optional[dict] = None,
+    reviewed_parallels: Optional[dict] = None,
+    shared_learned_state: Optional[dict[str, Any]] = None,
+    worker_batch_memory: Optional[dict[str, Any]] = None,
+    locked_set: Optional[str] = None,
+    locked_subset: Optional[str] = None,
+    scope_filters: Optional[list[dict]] = None,
+    fast_id_only: bool = True,
+    card_size: str = "auto",
+    apply_uniform_crop: Optional[bool] = None,
+    is_graded_batch: bool = False,
+    cert_extractor_fn: Optional[Callable] = None,
+    cert_lookup_fn: Optional[Callable] = None,
+    enable_cert_lookup: bool = False,
+    auto_delete_multifeeds: bool = True,
+    permanent_delete_multifeeds: bool = False,
+    parallel_heavy_mode: bool = False,
+    default_raw_price: float = 1.0,
+    skip_pre_ocr_multifeed_check: bool = True,
+    on_item_result_cb: Optional[Callable[[dict[str, Any]], None]] = None,
+    progress_callback: Optional[Callable[[int, int, dict], None]] = None,
+    log_cb: Optional[Callable[[str], None]] = None,
+    should_stop_cb: Optional[Callable[[], bool]] = None,
+    pause_check_cb: Optional[Callable[[], bool]] = None,
+) -> dict[str, Any]:
+    """
+    Processes a claimed 8-card micro-slice from `Core.global_scan_queue`:
+      - Uses each card's `preassigned_sku` directly (ZERO `reserve_next_sku_int` calls).
+      - Preserves per-batch `scope_filters`, `BatchLearned` orientation priors, CMP harvesting,
+        and `Batch_Confirmed` duplicate caches across slices via `shared_learned_state` + `worker_batch_memory`.
+      - Skips redundant pre-SKU multifeed checks while still quarantining any post-OCR multifeeds
+        (`status='quarantined_multifeed'`) without crashing or shifting downstream pre-assigned SKUs.
+      - Never acquires exclusive per-batch `.batch_worker.lock.json` so multiple workers collaborate
+        simultaneously on disjoint slices of the same batch.
+    """
+    from Core.global_scan_queue import deserialize_scan_card_unit
+
+    ensure_directories()
+    src_folder = Path(source_folder)
+    target_out_dir = Path(out_dir)
+    target_out_dir.mkdir(parents=True, exist_ok=True)
+
+    if root_df is None:
+        root_df = pd.DataFrame(
+            columns=[
+                "Set",
+                "Subset",
+                "Card Number",
+                "Player",
+                "Team",
+                "Print Run",
+                "Attributes",
+                "norm_cnum",
+                "norm_player",
+                "norm_team",
+            ]
+        )
+
+    units: list[ScanCardUnit] = []
+    slice_meta_list: list[dict[str, Any]] = []
+    for raw_it in slice_items or []:
+        u_obj = raw_it.get("unit")
+        if not isinstance(u_obj, ScanCardUnit):
+            u_obj = deserialize_scan_card_unit(raw_it.get("unit_dict") or u_obj or {})
+        units.append(u_obj)
+        slice_meta_list.append(
+            {
+                "item_id": raw_it.get("item_id"),
+                "scan_index": int(raw_it.get("scan_index", 0) or 0),
+                "preassigned_sku": str(raw_it.get("preassigned_sku") or "").strip(),
+            }
+        )
+
+    collected_results: list[dict[str, Any]] = []
+
+    def _capture_item_result(ev: dict[str, Any]) -> None:
+        collected_results.append(ev)
+        if on_item_result_cb is not None:
+            on_item_result_cb(ev)
+
+    slice_out_box: dict[str, Any] = {}
+    _process_batch_v2_locked(
+        source_folder=src_folder,
+        batch_name=batch_name,
+        out_dir=target_out_dir,
+        units=units,
+        orphans=[],
+        all_units_snapshot=list(units),
+        holder_mismatch_warning=None,
+        root_df=root_df,
+        parallels_map=parallels_map or {},
+        ordinary_roots=ordinary_roots if ordinary_roots is not None else {"Base"},
+        print_run_map=print_run_map or {},
+        template_catalog=template_catalog or {},
+        reviewed_by_card=reviewed_by_card or {},
+        reviewed_parallels=reviewed_parallels or {},
+        locked_set=str(locked_set or ""),
+        locked_subset=str(locked_subset or ""),
+        scope_filters=scope_filters,
+        fast_id_only=fast_id_only,
+        card_size=card_size,
+        apply_uniform_crop=apply_uniform_crop,
+        is_graded_batch=is_graded_batch,
+        cert_extractor_fn=cert_extractor_fn,
+        cert_lookup_fn=cert_lookup_fn,
+        enable_cert_lookup=enable_cert_lookup,
+        auto_delete_multifeeds=auto_delete_multifeeds,
+        permanent_delete_multifeeds=permanent_delete_multifeeds,
+        parallel_heavy_mode=parallel_heavy_mode,
+        default_raw_price=default_raw_price,
+        progress_callback=progress_callback,
+        log_cb=log_cb,
+        should_stop_cb=should_stop_cb,
+        pause_check_cb=pause_check_cb,
+        _slice_mode=True,
+        _slice_items_meta=slice_meta_list,
+        _shared_learned_state=shared_learned_state,
+        _worker_batch_memory=worker_batch_memory,
+        _skip_pre_ocr_multifeed_check=skip_pre_ocr_multifeed_check,
+        _on_slice_item_result_cb=_capture_item_result,
+        _slice_result_out=slice_out_box,
+    )
+
+    done_ids = {ev.get("item_id") for ev in collected_results if ev.get("item_id") is not None}
+    unproc_ids = [
+        m["item_id"]
+        for m in slice_meta_list
+        if m.get("item_id") is not None and m["item_id"] not in done_ids
+    ]
+    return {
+        "batch_name": batch_name,
+        "out_dir": str(target_out_dir),
+        "item_results": collected_results,
+        "unprocessed_item_ids": unproc_ids,
+        "stopped_early": bool(slice_out_box.get("stopped_early", False)),
+        "multifeeds_deleted": int(slice_out_box.get("multifeeds_deleted", 0) or 0),
+        "learned_state_delta": slice_out_box.get("learned_state_delta") or {},
+    }

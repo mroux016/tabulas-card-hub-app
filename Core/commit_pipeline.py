@@ -81,8 +81,8 @@ def _is_pid_alive(pid: int) -> bool:
         return False
 
 
-def _read_lock_file_pid(lock_path: Path) -> tuple[int, float]:
-    """Extracts `(pid, mtime)` from a JSON or plain-text `.lock` file."""
+def _read_lock_file_meta(lock_path: Path) -> tuple[int, float, bool]:
+    """Extracts `(pid, mtime, queue_managed)` from a JSON or plain-text `.lock` file."""
     try:
         mtime = float(lock_path.stat().st_mtime)
     except Exception:
@@ -90,24 +90,31 @@ def _read_lock_file_pid(lock_path: Path) -> tuple[int, float]:
     try:
         raw = lock_path.read_text(encoding="utf-8-sig", errors="ignore").strip()
     except Exception:
-        return 0, mtime
+        return 0, mtime, False
     if not raw:
-        return 0, mtime
+        return 0, mtime, False
     if raw.startswith("{"):
         try:
             obj = json.loads(raw)
             if isinstance(obj, dict):
                 pid_val = int(obj.get("pid") or obj.get("worker_pid") or 0)
-                return pid_val, mtime
+                q_managed = bool(obj.get("queue_managed", False))
+                return pid_val, mtime, q_managed
         except Exception:
             pass
     m_pid = re.match(r"^\s*(\d+)", raw)
     if m_pid:
         try:
-            return int(m_pid.group(1)), mtime
+            return int(m_pid.group(1)), mtime, False
         except Exception:
             pass
-    return 0, mtime
+    return 0, mtime, False
+
+
+def _read_lock_file_pid(lock_path: Path) -> tuple[int, float]:
+    """Extracts `(pid, mtime)` from a JSON or plain-text `.lock` file."""
+    pid_val, mtime, _ = _read_lock_file_meta(lock_path)
+    return pid_val, mtime
 
 
 def _lane_state_references_batch(state: dict, batch_name: str, batch_dir: Path) -> bool:
@@ -177,14 +184,49 @@ def check_active_scan_locks(
     locked: dict[str, str] = {}
     now_ep = time.time()
 
+    get_locked_scan_batches_fn = None
+    try:
+        from Core.global_scan_queue import get_locked_scan_batches as _get_locked_scan_batches
+
+        get_locked_scan_batches_fn = _get_locked_scan_batches
+    except Exception:
+        get_locked_scan_batches_fn = None
+
+    def _query_queue_locks(names: list[str]) -> dict[str, str]:
+        if get_locked_scan_batches_fn is None or not names:
+            return {}
+        try:
+            res = get_locked_scan_batches_fn(list(names))
+            if isinstance(res, dict):
+                return {str(k): str(v or "Active global scan queue lock") for k, v in res.items() if k}
+            if isinstance(res, (list, tuple, set)):
+                return {str(k): "Active global scan queue lock" for k in res if k}
+        except Exception:
+            pass
+        return {}
+
+    # 0. Global SQLite Scan Queue locks (authoritative when present)
+    for q_bn, q_reason in _query_queue_locks(list(batch_names)).items():
+        if q_bn in batch_names and q_bn not in locked:
+            locked[q_bn] = q_reason
+
     # 1. Per-batch lockfiles (.batch_processing.lock and .batch_worker.lock.json)
     for bn in batch_names:
+        if bn in locked:
+            continue
         bdir = eff_batches_dir / bn
         for lock_name in (".batch_processing.lock", ".batch_worker.lock.json"):
             lp = bdir / lock_name
             if not lp.is_file():
                 continue
-            pid_val, mtime_val = _read_lock_file_pid(lp)
+            pid_val, mtime_val, is_queue_managed = _read_lock_file_meta(lp)
+            if is_queue_managed and get_locked_scan_batches_fn is not None:
+                q_single = _query_queue_locks([bn])
+                if bn in q_single:
+                    locked[bn] = q_single[bn]
+                    break
+                # Queue already marked batch READY_FOR_REVIEW / unlocked
+                continue
             if pid_val > 0 and _is_pid_alive(pid_val):
                 locked[bn] = f"Active scan_ingest lockfile {lock_name} held by live PID {pid_val}"
                 break
@@ -230,10 +272,18 @@ def check_active_scan_locks(
             if (now_ep - max(s_ep, upd_ep)) >= 20.0:
                 continue
 
+        payload_dict = st.get("payload") if isinstance(st.get("payload"), dict) else {}
+        slot_queue_managed = bool(st.get("queue_managed", False) or payload_dict.get("queue_managed", False))
+
         for bn in batch_names:
             if bn in locked:
                 continue
             if _lane_state_references_batch(st, bn, eff_batches_dir / bn):
+                if slot_queue_managed and get_locked_scan_batches_fn is not None:
+                    q_single = _query_queue_locks([bn])
+                    if bn in q_single:
+                        locked[bn] = q_single[bn]
+                    continue
                 locked[bn] = f"Active scan_ingest worker in {sf.name} (status={status_up}, pid={pid_val})"
 
     return locked
@@ -345,17 +395,14 @@ def _materialize_card_image(
         return True
 
     if move_file and not preserve_source_for_archive:
-        if _db._is_same_filesystem(src_p, dst_p):
-            try:
-                _db._clear_readonly_flag(src_p)
-                if dst_p.exists():
-                    _db._clear_readonly_flag(dst_p)
-                    dst_p.unlink()
-                os.replace(str(src_p), str(dst_p))
-                return True
-            except Exception:
-                pass
-        return bool(_db._safe_move_file_overwrite(src_p, dst_p))
+        ok_mv, _, _ = _cfg.fast_atomic_move_dir_or_file(
+            src_p,
+            dst_p,
+            merge_if_exists=False,
+            collision_safe_rename=False,
+            retries=3,
+        )
+        return bool(ok_mv)
 
     # Non-destructive copy (preserving raw original in Incoming_Scans for Phase 2 archive or move_images=False)
     try:

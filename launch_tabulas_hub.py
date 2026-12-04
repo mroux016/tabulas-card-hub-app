@@ -1884,37 +1884,18 @@ def _write_json_file(json_path: Path, data):
 def _discover_incoming_scans(force_refresh: bool = False) -> list[dict]:
     """
     Live filesystem discovery of all unarchived incoming scan batches.
-    Always reads directly from disk (no stale in-memory cache), returning updated
-    PNG/JPG/PDF counts, holder badges (`PS`/`TL`/`SR`/`FB`), and orphan counts.
+    Delegates to `Core.scope_staging.discover_incoming_scans_cached` (shared directory-mtime
+    cache; `force_refresh=True` bypasses the cache immediately).
     """
-    _ = force_refresh
     try:
-        from Core.batch_processor import discover_incoming_scan_batches
-        out = []
-        for b in discover_incoming_scan_batches():
-            total_cards = int(b.total_card_units)
-            samples = list(b.sample_files or [])
-            out.append({
-                "batchName": b.batch_name,
-                "folderPath": str(b.folder_path),
-                "pdfCount": total_cards,
-                "samplePdfs": samples[:5],
-                "cardCount": total_cards,
-                "pngPairCount": int(b.png_pair_count),
-                "jpgPairCount": int(b.jpg_pair_count),
-                "pdfOnlyCount": int(b.pdf_unit_count),
-                "orphanCount": len(b.orphan_files),
-                "orphanFiles": [
-                    {"fileName": o.path.name, "reason": o.reason}
-                    for o in (b.orphan_files or [])
-                ],
-                "holderCounts": dict(b.holder_counts or {}),
-                "holderBadges": list(b.holder_badges or []),
-                "sampleFiles": samples,
-            })
-        return out
+        from Core.scope_staging import discover_incoming_scans_cached
+
+        return discover_incoming_scans_cached(force_refresh=force_refresh)
     except Exception:
         return []
+
+
+setattr(_discover_incoming_scans, "_is_scope_staging_incoming_wrapper", True)
 
 
 def _discover_uncommitted_batches(include_cards_for: str = "") -> list[dict]:
@@ -3570,12 +3551,26 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                 raise
         return True
 
-    def _send_bytes(self, data: bytes, mime: str, status: int = 200):
+    def _send_bytes(
+        self,
+        data: bytes,
+        mime: str,
+        status: int = 200,
+        *,
+        etag: str | None = None,
+        cache_control: str | None = None,
+    ):
         self._last_http_status = int(status)
         try:
             self.send_response(status)
             self.send_header("Content-Type", mime or "application/octet-stream")
             self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Access-Control-Expose-Headers", "ETag, X-Tabulas-Revision")
+            if etag:
+                self.send_header("ETag", f'"{etag}"')
+                self.send_header("X-Tabulas-Revision", str(etag))
+            if cache_control:
+                self.send_header("Cache-Control", cache_control)
             self.send_header("Content-Length", str(len(data)))
             self.end_headers()
             self.wfile.write(data)
@@ -3848,6 +3843,46 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
             except ImportError:
                 self._send_json({"success": False, "error": "scope_filters module unavailable"}, status=501)
                 return
+
+        if route == "/api/scan-staging/state":
+            from Core.scope_staging import get_scan_staging_state
+
+            force_ref = (
+                (query.get("refresh") or ["false"])[0].strip().lower() in ("1", "true", "yes")
+                or (query.get("fresh") or ["false"])[0].strip().lower() in ("1", "true", "yes")
+            )
+            st_payload = get_scan_staging_state(force_refresh=force_ref)
+            rev_ss = str(st_payload.get("revision") or "")
+            if rev_ss and self._check_etag_304(rev_ss):
+                return
+            self._send_json_with_etag(st_payload, no_cache=True, etag=rev_ss or None)
+            return
+
+        if route == "/api/scan-staging/sample-image":
+            from Core.scope_staging import get_sample_image_response
+
+            b_q = (query.get("batch") or query.get("batchName") or query.get("batch_name") or [""])[0].strip()
+            side_q = (query.get("side") or ["F"])[0].strip().upper()
+            full_q = (query.get("full") or ["0"])[0].strip().lower() in ("1", "true", "yes")
+            res_img = get_sample_image_response(b_q, side=side_q, full=full_q)
+            st_code = int(res_img.get("status") or 404)
+            if st_code != 200:
+                self._send_json(
+                    {"ok": False, "success": False, "error": str(res_img.get("error") or "Sample image not found")},
+                    status=st_code,
+                )
+                return
+            etag_si = str(res_img.get("etag") or "")
+            if etag_si and self._check_etag_304(etag_si):
+                return
+            self._send_bytes(
+                res_img["bytes"],
+                res_img.get("mime") or "image/jpeg",
+                status=200,
+                etag=etag_si or None,
+                cache_control="public, max-age=0, must-revalidate",
+            )
+            return
 
         if self._maybe_dispatch_undo_memory_route("GET", route, query, {}):
             return
@@ -5217,6 +5252,47 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                     return
             except ImportError:
                 self._send_json({"success": False, "error": "scope_filters module unavailable"}, status=501)
+                return
+
+        if route.startswith("/api/scan-staging/"):
+            from Core.scope_staging import (
+                assign_batch_scopes,
+                reorder_scoped_batches,
+                start_scoped_batches,
+                unassign_batch_scopes,
+            )
+
+            body_obj = payload if isinstance(payload, dict) else {}
+            if route == "/api/scan-staging/assign":
+                st_code, st_body = assign_batch_scopes(body_obj)
+                if st_code == 200:
+                    self._send_json_with_etag(st_body, no_cache=True, etag=st_body.get("revision"))
+                else:
+                    self._send_json(st_body, status=int(st_code))
+                return
+            if route == "/api/scan-staging/unassign":
+                st_code, st_body = unassign_batch_scopes(body_obj)
+                if st_code == 200:
+                    self._send_json_with_etag(st_body, no_cache=True, etag=st_body.get("revision"))
+                else:
+                    self._send_json(st_body, status=int(st_code))
+                return
+            if route == "/api/scan-staging/reorder":
+                st_code, st_body = reorder_scoped_batches(body_obj)
+                if st_code == 200:
+                    self._send_json_with_etag(st_body, no_cache=True, etag=st_body.get("revision"))
+                else:
+                    self._send_json(st_body, status=int(st_code))
+                return
+            if route == "/api/scan-staging/start":
+                st_code, st_body = start_scoped_batches(body_obj)
+                if st_code == 200:
+                    _bump_revision("lanes")
+                    st_body = dict(st_body)
+                    st_body["lanes"] = _get_live_lanes_and_logs()
+                    self._send_json_with_etag(st_body, no_cache=True, etag=st_body.get("revision"))
+                else:
+                    self._send_json(st_body, status=int(st_code))
                 return
 
         if self._maybe_dispatch_undo_memory_route("POST", route, query, payload if isinstance(payload, dict) else {}):

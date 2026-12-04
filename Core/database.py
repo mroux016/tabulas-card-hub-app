@@ -50,6 +50,7 @@ from Core.config import (
     canonical_set_key,
     canonical_subset_key,
     ensure_directories,
+    fast_atomic_move_dir_or_file,
     format_print_run,
     interprocess_file_lock,
     norm,
@@ -153,48 +154,21 @@ def _clear_readonly_flag(path: Path):
 
 
 def _safe_move_file(src: Path, dst: Path, retries: int = 5) -> bool:
-    """Moves a single file safely across Windows/OneDrive folders with copy+unlink fallback."""
-    src = Path(src)
-    dst = Path(dst)
-    if not src.exists():
+    """Moves a single file safely using `fast_atomic_move_dir_or_file`."""
+    src_p = Path(src)
+    dst_p = Path(dst)
+    if not src_p.exists() or not src_p.is_file():
         return False
-    dst.parent.mkdir(parents=True, exist_ok=True)
-    try:
-        if src.resolve() == dst.resolve():
-            return True
-    except Exception:
-        pass
-
-    _clear_readonly_flag(src)
-    if dst.exists():
-        _clear_readonly_flag(dst)
-
-    for attempt in range(retries):
-        try:
-            if dst.exists():
-                dst.unlink()
-            os.replace(str(src), str(dst))
-            return True
-        except Exception:
-            if attempt == 1:
-                gc.collect()
-            time.sleep(0.15 * (attempt + 1))
-
-    try:
-        shutil.copy2(str(src), str(dst))
-        for _ in range(3):
-            try:
-                _clear_readonly_flag(src)
-                src.unlink()
-            except Exception:
-                gc.collect()
-                time.sleep(0.15)
-            else:
-                break
-        return True
-    except Exception as e:
-        log_action_detail(f"  [!] Warning: Could not move file {src.name} -> {dst}: {e}")
-        return False
+    ok, _final_dst, err = fast_atomic_move_dir_or_file(
+        src_p,
+        dst_p,
+        merge_if_exists=False,
+        collision_safe_rename=False,
+        retries=retries,
+    )
+    if not ok and err:
+        log_action_detail(f"  [!] Warning: Could not move file {src_p.name} -> {dst_p}: {err}")
+    return ok
 
 
 def _carry_raw_original_image(
@@ -276,78 +250,21 @@ def _archive_directory_atomic(
     retries: int = 4,
 ) -> tuple[bool, Optional[Path], str]:
     """
-    Cross-drive-safe atomic directory archival (`C:`/`D:` -> `F:` or same drive):
-      - Collision-safe timestamped target naming when `dst_dir` already exists.
-      - Same-drive fast `shutil.move` with retry on transient Windows locks.
-      - Cross-drive (or fallback) copy-verify-delete (`shutil.copytree(..., copy_function=shutil.copy2)`
-        -> full file/size verification -> retried `shutil.rmtree` clearing read-only attributes).
-      - NEVER silently reports success if source deletion fails or copy verification fails.
+    Cross-drive-safe atomic directory archival (`D:` -> `D:` via <5ms `os.replace`,
+    or cross-drive copy-verify-delete) backed by `Core.config.fast_atomic_move_dir_or_file`.
     Returns `(ok, final_dst_path, warning_msg)`.
     """
-    src_dir = Path(src_dir)
-    dst_dir = Path(dst_dir)
-    if not src_dir.exists() or not src_dir.is_dir():
-        return False, None, f"Source directory does not exist: {src_dir}"
-
-    try:
-        dst_dir.parent.mkdir(parents=True, exist_ok=True)
-        final_dst = _make_collision_safe_archive_path(dst_dir)
-    except Exception as exc:
-        return False, None, f"Could not prepare archive destination for '{src_dir.name}': {exc}"
-
-    gc.collect()
-    _clear_readonly_flag(src_dir)
-
-    # 1. Same-drive fast path via shutil.move with brief retries on transient locks
-    if _is_same_filesystem(src_dir, final_dst):
-        for attempt in range(max(1, int(retries))):
-            try:
-                shutil.move(str(src_dir), str(final_dst))
-                if final_dst.exists() and not src_dir.exists():
-                    return True, final_dst, ""
-            except Exception:
-                gc.collect()
-                _clear_readonly_flag(src_dir)
-                time.sleep(0.15 * (attempt + 1))
-
-    # 2. Cross-drive / fallback copy-verify-delete
-    try:
-        final_dst = _make_collision_safe_archive_path(dst_dir)
-        shutil.copytree(str(src_dir), str(final_dst), copy_function=shutil.copy2, dirs_exist_ok=False)
-    except Exception as exc:
-        return False, None, f"Failed copying '{src_dir.name}' to archive '{final_dst}': {exc}"
-
-    ok_ver, ver_err = _verify_copied_tree(src_dir, final_dst)
-    if not ok_ver:
-        return False, final_dst, f"Archive copy verification failed for '{src_dir.name}': {ver_err}"
-
-    last_rm_err: Optional[Exception] = None
-    for attempt in range(max(1, int(retries))):
-        try:
-            def _on_rm_error(func, p, _exc):
-                try:
-                    os.chmod(p, stat.S_IWRITE)
-                    func(p)
-                except Exception:
-                    pass
-
-            _clear_readonly_flag(src_dir)
-            shutil.rmtree(str(src_dir), onexc=_on_rm_error)
-            if not src_dir.exists():
-                return True, final_dst, ""
-        except Exception as rm_exc:
-            last_rm_err = rm_exc
-            gc.collect()
-            time.sleep(0.15 * (attempt + 1))
-
-    if not src_dir.exists():
-        return True, final_dst, ""
-
-    warn_msg = (
-        f"Archived copy verified at '{final_dst}', but could not remove source folder '{src_dir}'"
-        + (f": {last_rm_err}" if last_rm_err else " (files may still be open/locked)")
+    src_p = Path(src_dir)
+    dst_p = Path(dst_dir)
+    if not src_p.exists() or not src_p.is_dir():
+        return False, None, f"Source directory does not exist: {src_p}"
+    return fast_atomic_move_dir_or_file(
+        src_p,
+        dst_p,
+        merge_if_exists=False,
+        collision_safe_rename=True,
+        retries=retries,
     )
-    return False, final_dst, warn_msg
 
 
 def _safe_archive_directory(src_dir: Path, dst_dir: Path) -> Path:
@@ -2431,29 +2348,18 @@ def commit_batch_to_inventory(
 
 def _safe_move_file_overwrite(src: Path, dst: Path) -> bool:
     """Safely moves a file (even across Windows drives or over existing destinations)."""
-    if not src.exists() or not src.is_file():
+    src_p = Path(src)
+    dst_p = Path(dst)
+    if not src_p.exists() or not src_p.is_file():
         return False
-    dst.parent.mkdir(parents=True, exist_ok=True)
-    try:
-        if dst.exists() and dst.resolve() == src.resolve():
-            return True
-    except Exception:
-        pass
-    try:
-        if dst.exists():
-            dst.unlink()
-        shutil.move(str(src), str(dst))
-        return True
-    except Exception:
-        try:
-            shutil.copy2(str(src), str(dst))
-            try:
-                src.unlink()
-            except Exception:
-                pass
-            return True
-        except Exception:
-            return False
+    ok, _final_dst, _err = fast_atomic_move_dir_or_file(
+        src_p,
+        dst_p,
+        merge_if_exists=False,
+        collision_safe_rename=False,
+        retries=3,
+    )
+    return bool(ok)
 
 
 def _safe_archive_folder_move(src_dir: Path, dst_dir: Path) -> bool:

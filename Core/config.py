@@ -3,11 +3,15 @@ from __future__ import annotations
 # Core/config.py - CENTRALIZED PATHS, CONSTANTS, PSA/BGS MATRICES & VERSION REGISTRY
 # ==============================================================================
 import contextlib
+import errno
+import gc
 import json
 import os
 import re
 import shutil
+import stat
 import sys
+import tempfile
 import threading
 import time
 import unicodedata
@@ -210,10 +214,11 @@ CHECKLIST_COLUMNS = [
 ]
 
 # ==============================================================================
-# 3-DRIVE ARCHITECTURE PATHS (C: Hub/Cache/Data/Logs, D: Pure Media, F: Archive)
+# 3-DRIVE ARCHITECTURE PATHS (C: Hub/Cache/Data/Logs, D: Pure Media & Archive, F: Legacy Fallback)
 # ==============================================================================
-_DEFAULT_ARCHIVE = r"F:\Tabulas Archive" if (os.path.exists(r"F:\Tabulas Archive") or os.path.exists("F:\\")) else str(BASE_DIR / "Archive")
-ARCHIVE_DIR = Path(os.environ.get("TABULAS_ARCHIVE_DIR", _DEFAULT_ARCHIVE))
+_DEFAULT_ARCHIVE = r"D:\Tabulas Archive" if (os.path.exists(r"D:\Tabulas Archive") or os.path.exists("D:\\")) else str(BASE_DIR / "Archive")
+LEGACY_ARCHIVE_DIR_DEFAULT = Path(r"F:\Tabulas Archive")
+ARCHIVE_DIR = Path((os.environ.get("TABULAS_ARCHIVE_DIR") or "").strip() or _DEFAULT_ARCHIVE)
 ARCHIVE_SCAN_PATH = ARCHIVE_DIR / "Raw_Scans"
 PROCESSED_ARCHIVE_DIR = ARCHIVE_DIR / "Committed_Batches"
 ARCHIVE_LOGS_DIR = ARCHIVE_DIR / "Logs"
@@ -233,13 +238,93 @@ _INITIAL_ARCHIVE_DIR = ARCHIVE_DIR
 _INITIAL_SET_LIBRARY_ROOT = SET_LIBRARY_ROOT
 
 
+def _is_temp_override_path(p: Path) -> bool:
+    """Returns True when `p` points inside a temp/pytest directory (test isolation guard)."""
+    try:
+        p_res = Path(p).resolve()
+    except Exception:
+        p_res = Path(p)
+    temp_candidates: list[Path] = []
+    for raw_t in (
+        tempfile.gettempdir(),
+        os.environ.get("TEMP"),
+        os.environ.get("TMP"),
+        os.environ.get("TMPDIR"),
+    ):
+        if raw_t:
+            try:
+                temp_candidates.append(Path(raw_t).resolve())
+            except Exception:
+                pass
+    for tc in temp_candidates:
+        try:
+            if p_res == tc or p_res.is_relative_to(tc):
+                return True
+        except Exception:
+            pass
+    parts_low = [part.lower() for part in p_res.parts]
+    return any("pytest" in part or "tabulas_sandbox" in part for part in parts_low)
+
+
+def get_live_archive_dir() -> Path:
+    """Returns active `TABULAS_ARCHIVE_DIR` root dynamically at call time."""
+    if ARCHIVE_DIR != _INITIAL_ARCHIVE_DIR:
+        return Path(ARCHIVE_DIR)
+    env_arc = str(os.environ.get("TABULAS_ARCHIVE_DIR") or "").strip()
+    return Path(env_arc) if env_arc else Path(ARCHIVE_DIR)
+
+
+def get_legacy_archive_fallback_dirs() -> list[Path]:
+    """
+    Returns ordered read/restore fallback archive roots (e.g., legacy `F:\\Tabulas Archive`).
+    - When `TABULAS_LEGACY_ARCHIVE_DIR` is set in env, uses it deterministically (empty list for `""` or `"NONE"`).
+    - When active `ARCHIVE_DIR` is overridden to a `%TEMP%` directory without `TABULAS_LEGACY_ARCHIVE_DIR`,
+      returns `[]` so isolated tests never probe real `F:\\Tabulas Archive`.
+    - Otherwise returns `[LEGACY_ARCHIVE_DIR_DEFAULT]` if it differs from the live archive root.
+    """
+    live_arc = get_live_archive_dir()
+    try:
+        live_norm = str(live_arc.resolve()).lower()
+    except Exception:
+        live_norm = os.path.abspath(str(live_arc)).lower()
+
+    if "TABULAS_LEGACY_ARCHIVE_DIR" in os.environ:
+        raw_env = str(os.environ.get("TABULAS_LEGACY_ARCHIVE_DIR") or "").strip()
+        if not raw_env or raw_env.upper() == "NONE":
+            return []
+        out: list[Path] = []
+        seen: set[str] = set()
+        for chunk in raw_env.split(os.pathsep):
+            s_chunk = chunk.strip()
+            if not s_chunk or s_chunk.upper() == "NONE":
+                continue
+            cand = Path(s_chunk)
+            try:
+                c_norm = str(cand.resolve()).lower()
+            except Exception:
+                c_norm = os.path.abspath(str(cand)).lower()
+            if c_norm != live_norm and c_norm not in seen:
+                seen.add(c_norm)
+                out.append(cand)
+        return out
+
+    # Never probe live F:\Tabulas Archive during isolated %TEMP% tests
+    env_arc = str(os.environ.get("TABULAS_ARCHIVE_DIR") or "").strip()
+    if _is_temp_override_path(live_arc) or (env_arc and _is_temp_override_path(Path(env_arc))):
+        return []
+
+    try:
+        leg_norm = str(LEGACY_ARCHIVE_DIR_DEFAULT.resolve()).lower()
+    except Exception:
+        leg_norm = os.path.abspath(str(LEGACY_ARCHIVE_DIR_DEFAULT)).lower()
+    if leg_norm == live_norm:
+        return []
+    return [LEGACY_ARCHIVE_DIR_DEFAULT]
+
+
 def get_raw_originals_archive_root() -> Path:
     """Returns `<TABULAS_ARCHIVE_DIR>/_Raw_Originals` dynamically at call time."""
-    if ARCHIVE_DIR != _INITIAL_ARCHIVE_DIR:
-        return Path(ARCHIVE_DIR) / "_Raw_Originals"
-    env_arc = str(os.environ.get("TABULAS_ARCHIVE_DIR") or "").strip()
-    arc_base = Path(env_arc) if env_arc else Path(ARCHIVE_DIR)
-    return arc_base / "_Raw_Originals"
+    return get_live_archive_dir() / "_Raw_Originals"
 
 
 def get_live_set_library_root() -> Path:
@@ -1274,6 +1359,272 @@ def atomic_write_text(
         lambda tmp_p: tmp_p.write_text(text, encoding=encoding),
         retries=retries,
     )
+
+
+def _is_same_volume(src_path: Path, dst_path: Path) -> bool:
+    """Returns True when `src_path` and `dst_path` reside on the same drive/filesystem."""
+    try:
+        if os.name == "nt":
+            s_drv = os.path.splitdrive(os.path.abspath(str(src_path)))[0].lower()
+            d_drv = os.path.splitdrive(os.path.abspath(str(dst_path)))[0].lower()
+            if s_drv and d_drv:
+                return s_drv == d_drv
+        s_dev = os.stat(str(src_path)).st_dev
+        d_probe = dst_path if dst_path.exists() else dst_path.parent
+        while not d_probe.exists() and d_probe.parent != d_probe:
+            d_probe = d_probe.parent
+        return s_dev == os.stat(str(d_probe)).st_dev
+    except Exception:
+        return False
+
+
+def _compute_collision_safe_sibling(dst_path: Path, is_file: bool = False) -> Path:
+    """Computes a non-colliding sibling `<dst>_YYYYMMDD_HHMMSS[_N]` when `dst_path` exists."""
+    if not dst_path.exists():
+        return dst_path
+    ts_suf = datetime.now().strftime("%Y%m%d_%H%M%S")
+    if is_file and dst_path.suffix:
+        stem = dst_path.stem
+        suf = dst_path.suffix
+        cand = dst_path.parent / f"{stem}_{ts_suf}{suf}"
+        idx = 1
+        while cand.exists():
+            cand = dst_path.parent / f"{stem}_{ts_suf}_{idx}{suf}"
+            idx += 1
+        return cand
+    cand = dst_path.parent / f"{dst_path.name}_{ts_suf}"
+    idx = 1
+    while cand.exists():
+        cand = dst_path.parent / f"{dst_path.name}_{ts_suf}_{idx}"
+        idx += 1
+    return cand
+
+
+def _verify_copied_tree_sizes(src_dir: Path, dst_dir: Path) -> tuple[bool, str]:
+    """Verifies every file under `src_dir` exists under `dst_dir` with matching byte size."""
+    try:
+        for item in src_dir.rglob("*"):
+            if not item.is_file():
+                continue
+            rel = item.relative_to(src_dir)
+            dst_item = dst_dir / rel
+            if not dst_item.is_file():
+                return False, f"Missing archived file: {rel}"
+            if dst_item.stat().st_size != item.stat().st_size:
+                return False, f"Size mismatch on archived file: {rel}"
+        return True, ""
+    except Exception as exc:
+        return False, f"Verification error: {exc}"
+
+
+def _clear_readonly_attr(p: Path) -> None:
+    try:
+        if p.exists():
+            os.chmod(str(p), stat.S_IWRITE)
+    except Exception:
+        pass
+
+
+def fast_atomic_move_dir_or_file(
+    src: Path | str,
+    dst: Path | str,
+    *,
+    merge_if_exists: bool = False,
+    collision_safe_rename: bool = False,
+    retries: int = 3,
+) -> tuple[bool, Optional[Path], str]:
+    """
+    Fast same-volume atomic move using `os.replace()` first (O(1) NTFS directory pointer
+    rename in <5ms for 650+ card folders on `D:`), falling back to verified copy-delete
+    ONLY across different volumes (`EXDEV` / `WinError 17`) or when merging existing dirs.
+    Returns `(ok, final_dst_path, warning_or_error)`.
+    """
+    src_p = Path(src)
+    dst_p = Path(dst)
+    if not src_p.exists():
+        return False, None, f"Source path does not exist: {src_p}"
+
+    src_is_file = src_p.is_file()
+    src_is_dir = src_p.is_dir()
+
+    try:
+        if src_p.resolve() == dst_p.resolve():
+            return True, dst_p, ""
+    except Exception:
+        pass
+
+    try:
+        dst_p.parent.mkdir(parents=True, exist_ok=True)
+    except Exception as exc:
+        return False, None, f"Could not create destination parent for '{src_p.name}': {exc}"
+
+    final_dst = _compute_collision_safe_sibling(dst_p, is_file=src_is_file) if collision_safe_rename else dst_p
+    attempts = max(1, int(retries))
+
+    # 1. Fast same-volume O(1) rename via os.replace FIRST
+    same_vol = _is_same_volume(src_p, final_dst)
+    can_direct_replace = same_vol and (
+        not final_dst.exists() or (src_is_file and not final_dst.is_dir())
+    )
+    if can_direct_replace:
+        last_err: Optional[Exception] = None
+        for attempt in range(attempts):
+            try:
+                os.replace(str(src_p), str(final_dst))
+                if final_dst.exists() and not src_p.exists():
+                    return True, final_dst, ""
+            except OSError as exc:
+                last_err = exc
+                if getattr(exc, "errno", None) == errno.EXDEV or getattr(exc, "winerror", None) == 17:
+                    break
+                _clear_readonly_attr(src_p)
+                if src_is_file and final_dst.is_file():
+                    _clear_readonly_attr(final_dst)
+                if attempt == 0:
+                    gc.collect()
+                if attempt + 1 < attempts:
+                    time.sleep(0.1 * (attempt + 1))
+        # If same-volume os.replace failed due to non-EXDEV lock and src is a dir with existing dst, fall through carefully
+
+    # 2. Directory merge when destination already exists and merge_if_exists=True
+    if src_is_dir and final_dst.exists():
+        if not final_dst.is_dir():
+            return False, final_dst, f"Destination exists and is not a directory: {final_dst}"
+        if not merge_if_exists:
+            return False, final_dst, f"Destination directory already exists: {final_dst}"
+
+        merge_errors: list[str] = []
+        try:
+            for child in list(src_p.iterdir()):
+                child_dst = final_dst / child.name
+                ok_c, _, err_c = fast_atomic_move_dir_or_file(
+                    child,
+                    child_dst,
+                    merge_if_exists=True,
+                    collision_safe_rename=False,
+                    retries=attempts,
+                )
+                if not ok_c and err_c:
+                    merge_errors.append(err_c)
+        except Exception as exc:
+            merge_errors.append(str(exc))
+
+        if merge_errors:
+            return False, final_dst, "; ".join(merge_errors[:5])
+
+        def _on_rm_err(func, p, _exc):
+            try:
+                os.chmod(p, stat.S_IWRITE)
+                func(p)
+            except Exception:
+                pass
+
+        for attempt in range(attempts):
+            try:
+                if not src_p.exists():
+                    return True, final_dst, ""
+                _clear_readonly_attr(src_p)
+                shutil.rmtree(str(src_p), onexc=_on_rm_err)
+                if not src_p.exists():
+                    return True, final_dst, ""
+            except Exception as exc:
+                if attempt == 0:
+                    gc.collect()
+                if attempt + 1 < attempts:
+                    time.sleep(0.1 * (attempt + 1))
+                else:
+                    return False, final_dst, f"Merged contents into '{final_dst}', but failed removing '{src_p}': {exc}"
+        return True, final_dst, ""
+
+    # 3. Cross-volume / fallback for single file
+    if src_is_file:
+        if final_dst.is_dir():
+            return False, final_dst, f"Destination is a directory: {final_dst}"
+        _clear_readonly_attr(src_p)
+        if final_dst.exists():
+            _clear_readonly_attr(final_dst)
+        for attempt in range(attempts):
+            try:
+                if final_dst.exists():
+                    final_dst.unlink()
+                shutil.move(str(src_p), str(final_dst))
+                if final_dst.is_file() and not src_p.exists():
+                    return True, final_dst, ""
+            except Exception:
+                if attempt == 0:
+                    gc.collect()
+                if attempt + 1 < attempts:
+                    time.sleep(0.12 * (attempt + 1))
+        # Final verified copy2 + unlink fallback
+        tmp_dst = final_dst.with_name(f"{final_dst.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+        try:
+            src_size = src_p.stat().st_size
+            shutil.copy2(str(src_p), str(tmp_dst))
+            if tmp_dst.stat().st_size != src_size:
+                return False, final_dst, f"Size mismatch copying '{src_p.name}' to '{final_dst}'"
+            os.replace(str(tmp_dst), str(final_dst))
+        except Exception as exc:
+            return False, final_dst, f"Could not move file '{src_p}' -> '{final_dst}': {exc}"
+        finally:
+            try:
+                if tmp_dst.exists():
+                    tmp_dst.unlink()
+            except Exception:
+                pass
+        for _ in range(attempts):
+            try:
+                _clear_readonly_attr(src_p)
+                src_p.unlink()
+                return True, final_dst, ""
+            except Exception:
+                gc.collect()
+                time.sleep(0.1)
+        return (not src_p.exists()), final_dst, ("" if not src_p.exists() else f"Copied '{src_p}' to '{final_dst}', but could not delete source")
+
+    # 4. Cross-volume / fallback for directory (verified copytree -> rmtree)
+    if src_is_dir:
+        try:
+            if collision_safe_rename:
+                final_dst = _compute_collision_safe_sibling(dst_p, is_file=False)
+            shutil.copytree(str(src_p), str(final_dst), copy_function=shutil.copy2, dirs_exist_ok=False)
+        except Exception as exc:
+            return False, None, f"Failed copying '{src_p.name}' to '{final_dst}': {exc}"
+
+        ok_ver, ver_err = _verify_copied_tree_sizes(src_p, final_dst)
+        if not ok_ver:
+            return False, final_dst, f"Archive copy verification failed for '{src_p.name}': {ver_err}"
+
+        last_rm_err: Optional[Exception] = None
+
+        def _on_rm_error(func, p, _exc):
+            try:
+                os.chmod(p, stat.S_IWRITE)
+                func(p)
+            except Exception:
+                pass
+
+        for attempt in range(attempts):
+            try:
+                _clear_readonly_attr(src_p)
+                shutil.rmtree(str(src_p), onexc=_on_rm_error)
+                if not src_p.exists():
+                    return True, final_dst, ""
+            except Exception as rm_exc:
+                last_rm_err = rm_exc
+                gc.collect()
+                if attempt + 1 < attempts:
+                    time.sleep(0.15 * (attempt + 1))
+
+        if not src_p.exists():
+            return True, final_dst, ""
+
+        warn_msg = (
+            f"Archived copy verified at '{final_dst}', but could not remove source folder '{src_p}'"
+            + (f": {last_rm_err}" if last_rm_err else " (files may still be open/locked)")
+        )
+        return False, final_dst, warn_msg
+
+    return False, None, f"Unsupported source path type: {src_p}"
 
 
 @contextlib.contextmanager

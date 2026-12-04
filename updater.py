@@ -46,8 +46,12 @@ from Core.app_version import (
 )
 from Core.config import (
     UPDATER_CONFIG_FILE,
+    _is_temp_override_path,
     atomic_write_bytes,
     atomic_write_text,
+    fast_atomic_move_dir_or_file,
+    get_legacy_archive_fallback_dirs,
+    get_live_archive_dir,
     interprocess_file_lock,
 )
 from Core.maintenance_scheduler import is_worker_pool_busy
@@ -63,9 +67,35 @@ SNAPSHOTS_DIR = UPDATES_DIR / ".snapshots"
 REGISTRY_FILE = UPDATES_DIR / "version_registry.json"
 VERIFIED_BACKUPS_DIR = APP_DIR / "Core" / ".verified_backups"
 
-_DEFAULT_ARC_ROOT = Path(os.environ.get("TABULAS_ARCHIVE_DIR", r"F:\Tabulas Archive"))
+_DEFAULT_ARC_ROOT = Path((os.environ.get("TABULAS_ARCHIVE_DIR") or "").strip() or r"D:\Tabulas Archive")
 ARCHIVE_UPDATES_PACKAGES_DIR = _DEFAULT_ARC_ROOT / "Updates" / "Packages"
 ARCHIVE_UPDATES_SNAPSHOTS_DIR = _DEFAULT_ARC_ROOT / "Updates" / "Snapshots"
+
+
+def _get_archive_snapshot_dirs() -> list[Path]:
+    """
+    Returns ordered archived snapshot directories to search during rollback/listing:
+      1. Active `ARCHIVE_UPDATES_SNAPSHOTS_DIR` (`D:\\Tabulas Archive\\Updates\\Snapshots` or env override)
+      2. Dynamic `get_live_archive_dir() / "Updates" / "Snapshots"` (if env changed after import)
+      3. Legacy fallback roots (`F:\\Tabulas Archive\\Updates\\Snapshots` or `TABULAS_LEGACY_ARCHIVE_DIR`)
+    """
+    cands: list[Path] = [Path(ARCHIVE_UPDATES_SNAPSHOTS_DIR)]
+    is_temp_patched = _is_temp_override_path(ARCHIVE_UPDATES_SNAPSHOTS_DIR)
+    env_arc = str(os.environ.get("TABULAS_ARCHIVE_DIR") or "").strip()
+    if env_arc or not is_temp_patched:
+        cands.append(get_live_archive_dir() / "Updates" / "Snapshots")
+    if ("TABULAS_LEGACY_ARCHIVE_DIR" in os.environ) or not is_temp_patched:
+        for leg_root in get_legacy_archive_fallback_dirs():
+            cands.append(Path(leg_root) / "Updates" / "Snapshots")
+
+    out: list[Path] = []
+    seen: set[str] = set()
+    for p in cands:
+        norm_p = os.path.abspath(str(p)).lower()
+        if norm_p not in seen:
+            seen.add(norm_p)
+            out.append(p)
+    return out
 
 
 def _resolve_disk_path(rel_path: str) -> Path:
@@ -856,10 +886,10 @@ def archive_old_updates(keep_recent: int = 5) -> dict:
     """
     Keeps ONLY the `keep_recent` newest applied update `.txt` packages & `.snapshots/`
     locally inside `C:\\Tabulas Card Hub\\Updates\\`, moving older packages, `.rolledback.txt`,
-    and older snapshots to `F:\\Tabulas Archive\\Updates\\` (still 100% restorable!).
+    and older snapshots to `D:\\Tabulas Archive\\Updates\\` (still 100% restorable!).
     """
     ensure_updater_dirs()
-    if not _DEFAULT_ARC_ROOT.exists() and not os.path.exists("F:\\"):
+    if not _DEFAULT_ARC_ROOT.exists() and not _DEFAULT_ARC_ROOT.parent.exists() and not os.path.exists("D:\\"):
         return {"archived_packages": 0, "archived_snapshots": 0}
 
     ARCHIVE_UPDATES_PACKAGES_DIR.mkdir(parents=True, exist_ok=True)
@@ -875,8 +905,9 @@ def archive_old_updates(keep_recent: int = 5) -> dict:
         if is_rolled_back_package_file(txt_p):
             try:
                 dst = ARCHIVE_UPDATES_PACKAGES_DIR / txt_p.name
-                shutil.move(str(txt_p), str(dst))
-                archived_pkgs += 1
+                ok_mv, _, _ = fast_atomic_move_dir_or_file(txt_p, dst, merge_if_exists=False, collision_safe_rename=False)
+                if ok_mv:
+                    archived_pkgs += 1
             except Exception:
                 pass
             continue
@@ -890,8 +921,11 @@ def archive_old_updates(keep_recent: int = 5) -> dict:
     applied_local.sort(key=lambda x: x[0], reverse=True)
     for _, old_txt in applied_local[keep_recent:]:
         try:
-            shutil.move(str(old_txt), str(ARCHIVE_UPDATES_PACKAGES_DIR / old_txt.name))
-            archived_pkgs += 1
+            ok_mv, _, _ = fast_atomic_move_dir_or_file(
+                old_txt, ARCHIVE_UPDATES_PACKAGES_DIR / old_txt.name, merge_if_exists=False, collision_safe_rename=False
+            )
+            if ok_mv:
+                archived_pkgs += 1
         except Exception:
             pass
 
@@ -913,8 +947,9 @@ def archive_old_updates(keep_recent: int = 5) -> dict:
             dst_s = ARCHIVE_UPDATES_SNAPSHOTS_DIR / snap_d.name
             if dst_s.exists():
                 shutil.rmtree(dst_s, ignore_errors=True)
-            shutil.move(str(snap_d), str(dst_s))
-            archived_snaps += 1
+            ok_mv, _, _ = fast_atomic_move_dir_or_file(snap_d, dst_s, merge_if_exists=True, collision_safe_rename=False)
+            if ok_mv:
+                archived_snaps += 1
         except Exception:
             pass
 
@@ -955,13 +990,18 @@ def _scan_snapshot_dir(root_dir: Path, current_ver: str, hist_by_ver: dict, is_a
 
 
 def count_archived_rollback_snapshots() -> int:
-    if not ARCHIVE_UPDATES_SNAPSHOTS_DIR.exists():
-        return 0
-    return sum(1 for d in ARCHIVE_UPDATES_SNAPSHOTS_DIR.iterdir() if d.is_dir() and d.name.startswith("v"))
+    seen_names: set[str] = set()
+    for snap_root in _get_archive_snapshot_dirs():
+        if not snap_root.exists():
+            continue
+        for d in snap_root.iterdir():
+            if d.is_dir() and d.name.startswith("v"):
+                seen_names.add(d.name)
+    return len(seen_names)
 
 
 def list_available_rollback_versions(include_archived: bool = False) -> list[dict]:
-    """Lists local rollback snapshots on C: (and optionally extended archived snapshots on F:)."""
+    """Lists local rollback snapshots on C: (and optionally archived snapshots on D: / legacy F:)."""
     ensure_updater_dirs()
     reg = load_version_registry()
     current_ver = reg.get("current_release_version", "")
@@ -973,20 +1013,34 @@ def list_available_rollback_versions(include_archived: bool = False) -> list[dic
     if not include_archived:
         return local_snaps
     seen_vers = {s["version"] for s in local_snaps}
-    arc_snaps = [s for s in _scan_snapshot_dir(ARCHIVE_UPDATES_SNAPSHOTS_DIR, current_ver, hist_by_ver, is_archived=True) if s["version"] not in seen_vers]
+    arc_snaps: list[dict] = []
+    for snap_root in _get_archive_snapshot_dirs():
+        for s in _scan_snapshot_dir(snap_root, current_ver, hist_by_ver, is_archived=True):
+            if s["version"] not in seen_vers:
+                seen_vers.add(s["version"])
+                arc_snaps.append(s)
+    arc_snaps.sort(key=lambda x: parse_version_tuple(x["version"]), reverse=True)
     return local_snaps + arc_snaps
 
 
 def rollback_to_version(target_version: str) -> dict:
-    """Restores all tracked scripts from either C:\\...\\Updates\\.snapshots\\ OR F:\\Tabulas Archive\\Updates\\Snapshots\\."""
+    """Restores all tracked scripts from local `.snapshots`, `D:\\Tabulas Archive\\Updates\\Snapshots`, or legacy `F:\\Tabulas Archive\\Updates\\Snapshots`."""
     clean_target = str(target_version).strip().lstrip("vV")
     snap_dir = SNAPSHOTS_DIR / f"v{clean_target}"
     if not snap_dir.exists() or not snap_dir.is_dir():
-        arc_cand = ARCHIVE_UPDATES_SNAPSHOTS_DIR / f"v{clean_target}"
-        if arc_cand.exists() and arc_cand.is_dir():
-            snap_dir = arc_cand
+        found_arc: Optional[Path] = None
+        for arc_root in _get_archive_snapshot_dirs():
+            arc_cand = arc_root / f"v{clean_target}"
+            if arc_cand.exists() and arc_cand.is_dir():
+                found_arc = arc_cand
+                break
+        if found_arc is not None:
+            snap_dir = found_arc
         else:
-            return {"success": False, "error": f"Snapshot v{clean_target} not found on C: or F:\\Tabulas Archive."}
+            return {
+                "success": False,
+                "error": f"Snapshot v{clean_target} not found in local .snapshots, D:\\Tabulas Archive, or F:\\Tabulas Archive.",
+            }
 
     reg = load_version_registry()
     curr_ver = reg.get("current_release_version", "")
