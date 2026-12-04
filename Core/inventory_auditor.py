@@ -37,6 +37,7 @@ VALID_REPAIR_ACTIONS = (
     "rename_mismatched_files",
     "quarantine_orphan_images",
     "remove_ghost_duplicates",
+    "reunite_and_remove_ghost_duplicates",
     "purge_orphan_prototypes",
 )
 
@@ -323,6 +324,205 @@ def build_card_scan_signature(row: dict[str, Any]) -> tuple[str, ...]:
         canonicalize_scan_metric(row.get("OCR_Confidence")),
         canonicalize_scan_metric(row.get("Template_Similarity")),
     )
+
+
+def build_card_metrics_signature_no_batch(row: dict[str, Any]) -> tuple[str, ...]:
+    """
+    Builds the 9-field normalized card + scan metrics key (independent of `Source_Batch`):
+      `(norm_set, canonical_subset_key, norm_card_number, norm_player,
+        norm_centering_lr, norm_centering_tb, norm_est_psa, norm_ocr_conf, norm_template_sim)`
+    """
+    return build_card_scan_signature(row)[1:]
+
+
+def _derive_reunited_target_path(
+    orig_row: dict[str, Any],
+    orig_sku: str,
+    orig_c_path: Optional[Path],
+    src_file_path: Path,
+    side_tag: str,
+    rev_dir: Path,
+) -> Path:
+    """Derives target `[Set]_[Subset]_[#Card]_[Player]_[orig_sku]_{F|B}.ext` matching `orig_c_path` stem."""
+    side_u = side_tag.upper()
+    ext = src_file_path.suffix.lower() if src_file_path.suffix.lower() in _IMAGE_EXTENSIONS else ".jpg"
+    raw_set = str(orig_row.get("Set") or "").strip()
+    norm_set = _db.normalize_set_name(raw_set) or "Unknown_Set"
+    sub_s = str(orig_row.get("Subset") or "Base").strip() or "Base"
+    cnum_s = str(orig_row.get("Card Number") or "0").strip().lstrip("#") or "0"
+    plr_s = str(orig_row.get("Player") or "Unknown Player").strip() or "Unknown Player"
+
+    target_dir = (
+        orig_c_path.parent
+        if (orig_c_path is not None and orig_c_path.parent.is_dir())
+        else (rev_dir / _cfg.sanitize_filename_part(norm_set))
+    )
+    if orig_c_path is not None:
+        m_c = re.match(r"^(.*_\[\d{5,12}\])_C\.[A-Za-z0-9]+$", orig_c_path.name, flags=re.IGNORECASE)
+        if m_c:
+            stem_with_sku = re.sub(r"_\[(\d{5,12})\]$", f"_[{orig_sku}]", m_c.group(1))
+            return target_dir / f"{stem_with_sku}_{side_u}{ext}"
+
+    build_ext = ext if ext in (".jpg", ".jpeg", ".png") else ".jpg"
+    exp_f, exp_b, exp_c = _cfg.build_card_image_filenames(
+        norm_set, sub_s, cnum_s, plr_s, orig_sku, ext=build_ext
+    )
+    chosen = {"F": exp_f, "B": exp_b, "C": exp_c}[side_u]
+    if ext not in (".jpg", ".jpeg", ".png"):
+        chosen = f"{Path(chosen).stem}{ext}"
+    return target_dir / chosen
+
+
+def detect_split_asset_duplicates(
+    row_asset_records: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """
+    Detects Split-Asset Duplicates where legacy `Copy_Number` sync stole `_F` and `_B`
+    onto re-committed duplicate SKUs while leaving `_C` on the original SKUs:
+      1. `exact_metrics`: shares normalized `(Set, Subset, Card Number, Player, Centering_LR,
+         Centering_TB, Est_PSA, OCR_Confidence, Template_Similarity)` (+ graded key) where
+         `original_sku` owns `_C` (missing `_F` and/or `_B`) and `duplicate_sku` owns `_F + _B`
+         (without `_C` or newer SKU).
+      2. `cross_batch_card_identity`: shares normalized `(Set, Subset, Card Number, Player)`
+         (+ graded key) where `original_sku` owns `_C` only (missing `_F` and `_B`) while
+         `duplicate_sku` owns `_F + _B` without `_C`.
+    """
+    paired_skus: set[str] = set()
+    results: list[dict[str, Any]] = []
+
+    def _sku_num(sk: str) -> int:
+        s = str(sk or "").strip()
+        return int(s) if s.isdigit() else 999999999
+
+    def _record_pair(orig_rec: dict[str, Any], dup_rec: dict[str, Any], match_type: str) -> None:
+        orig_row = orig_rec["row"]
+        dup_row = dup_rec["row"]
+        orig_sku = orig_rec["sku"]
+        dup_sku = dup_rec["sku"]
+        orig_pl = _db.resolve_print_label_value(orig_row)
+        dup_pl = _db.resolve_print_label_value(dup_row)
+        preserved_pl = "No" if (orig_pl == "No" or dup_pl == "No") else orig_pl
+
+        orig_c: Optional[Path] = orig_rec["actual_c"]
+        dup_f: Optional[Path] = dup_rec["actual_f"]
+        dup_b: Optional[Path] = dup_rec["actual_b"]
+
+        results.append(
+            {
+                "original_sku": orig_sku,
+                "duplicate_sku": dup_sku,
+                "set": orig_rec["norm_set"],
+                "subset": orig_rec["subset"],
+                "card_number": orig_rec["card_number"],
+                "player": orig_rec["player"],
+                "source_batch": str(orig_row.get("Source_Batch") or dup_row.get("Source_Batch") or "").strip(),
+                "duplicate_source_batch": str(dup_row.get("Source_Batch") or "").strip(),
+                "original_c_file": orig_c.name if orig_c is not None else "",
+                "stolen_f_file": dup_f.name if dup_f is not None else "",
+                "stolen_b_file": dup_b.name if dup_b is not None else "",
+                "original_c_path": str(orig_c) if orig_c is not None else "",
+                "stolen_f_path": str(dup_f) if dup_f is not None else "",
+                "stolen_b_path": str(dup_b) if dup_b is not None else "",
+                "original_print_label": orig_pl,
+                "duplicate_print_label": dup_pl,
+                "preserved_print_label": preserved_pl,
+                "match_type": match_type,
+            }
+        )
+        paired_skus.add(orig_sku)
+        paired_skus.add(dup_sku)
+
+    # Tier 1: Exact 9-field card + scan metrics match
+    metrics_groups: dict[tuple[Any, ...], list[dict[str, Any]]] = defaultdict(list)
+    for rec in row_asset_records:
+        if not rec["sku"] or rec["is_graded"]:
+            continue
+        m_key = (build_card_metrics_signature_no_batch(rec["row"]), graded_group_key(rec["row"]))
+        metrics_groups[m_key].append(rec)
+
+    for _m_key, members in metrics_groups.items():
+        if len(members) < 2:
+            continue
+        orig_cands = sorted(
+            [
+                m
+                for m in members
+                if m["sku"] not in paired_skus
+                and m["actual_c"] is not None
+                and (m["actual_f"] is None or m["actual_b"] is None)
+            ],
+            key=lambda x: _sku_num(x["sku"]),
+        )
+        dup_cands = sorted(
+            [
+                m
+                for m in members
+                if m["sku"] not in paired_skus
+                and m["actual_f"] is not None
+                and m["actual_b"] is not None
+            ],
+            key=lambda x: (0 if x["actual_c"] is None else 1, _sku_num(x["sku"])),
+        )
+        for orig_m in orig_cands:
+            if orig_m["sku"] in paired_skus:
+                continue
+            for dup_m in dup_cands:
+                if dup_m["sku"] in paired_skus or _skus_match(orig_m["sku"], dup_m["sku"]):
+                    continue
+                if dup_m["actual_c"] is not None and _sku_num(dup_m["sku"]) <= _sku_num(orig_m["sku"]):
+                    continue
+                _record_pair(orig_m, dup_m, "exact_metrics")
+                break
+
+    # Tier 2: Cross-batch / re-scored same-card split-asset match (`_C` only vs `_F + _B` without `_C`)
+    identity_groups: dict[tuple[Any, ...], list[dict[str, Any]]] = defaultdict(list)
+    for rec in row_asset_records:
+        if not rec["sku"] or rec["sku"] in paired_skus or rec["is_graded"]:
+            continue
+        id_key = (
+            _cfg.norm(rec["norm_set"]),
+            _cfg.canonical_subset_key(rec["subset"], rec["norm_set"]),
+            _cfg.norm(rec["card_number"]),
+            _cfg.norm(rec["player"]),
+            graded_group_key(rec["row"]),
+        )
+        identity_groups[id_key].append(rec)
+
+    for _id_key, members in identity_groups.items():
+        if len(members) < 2:
+            continue
+        orig_cands = sorted(
+            [
+                m
+                for m in members
+                if m["sku"] not in paired_skus
+                and m["actual_c"] is not None
+                and m["actual_f"] is None
+                and m["actual_b"] is None
+            ],
+            key=lambda x: _sku_num(x["sku"]),
+        )
+        dup_cands = sorted(
+            [
+                m
+                for m in members
+                if m["sku"] not in paired_skus
+                and m["actual_f"] is not None
+                and m["actual_b"] is not None
+                and m["actual_c"] is None
+            ],
+            key=lambda x: _sku_num(x["sku"]),
+        )
+        for orig_m in orig_cands:
+            if orig_m["sku"] in paired_skus:
+                continue
+            for dup_m in dup_cands:
+                if dup_m["sku"] in paired_skus or _skus_match(orig_m["sku"], dup_m["sku"]):
+                    continue
+                _record_pair(orig_m, dup_m, "cross_batch_card_identity")
+                break
+
+    return results
 
 
 def _index_collection_directory(
@@ -663,6 +863,7 @@ def run_inventory_audit(
     missing_corners_non_critical: list[dict[str, Any]] = []
     filename_mismatches: list[dict[str, Any]] = []
     sig_groups: dict[tuple[str, ...], list[tuple[int, dict[str, Any], bool]]] = defaultdict(list)
+    row_asset_records: list[dict[str, Any]] = []
 
     for row_idx, row_ser in df.iterrows():
         row = row_ser.to_dict()
@@ -818,10 +1019,25 @@ def run_inventory_audit(
                     }
                 )
 
-        # 4. Collect signature group entry (real_image = owns _F or _B on disk)
+        # 4. Collect signature group entry (real_image = owns _F or _B on disk) & split-asset record
         owns_real_img = (actual_f is not None) or (actual_b is not None)
         sig_key = build_card_scan_signature(row)
         sig_groups[sig_key].append((int(row_idx), row, owns_real_img))
+        row_asset_records.append(
+            {
+                "row_idx": int(row_idx),
+                "row": row,
+                "sku": sku_s,
+                "norm_set": norm_set,
+                "subset": sub_s,
+                "card_number": cnum_s,
+                "player": plr_s,
+                "is_graded": bool(is_graded),
+                "actual_f": actual_f,
+                "actual_b": actual_b,
+                "actual_c": actual_c,
+            }
+        )
 
     # 3. Orphan Images in `_My_Collection`
     orphan_images: list[dict[str, Any]] = []
@@ -869,13 +1085,26 @@ def run_inventory_audit(
             }
         )
 
-    # 4. Finalize Signature Duplicates (Imageless Ghost Rows vs Real Imaged Rows)
+    # 4a. Detect Split-Asset Duplicates FIRST so `_C`-owning original SKUs are NEVER misclassified
+    # as imageless ghost rows!
+    split_asset_duplicates = detect_split_asset_duplicates(row_asset_records)
+    split_involved_skus: set[str] = set()
+    for sp_item in split_asset_duplicates:
+        split_involved_skus.add(sp_item["original_sku"])
+        split_involved_skus.add(sp_item["duplicate_sku"])
+
+    # 4b. Finalize Signature Duplicates (Imageless Ghost Rows vs Real Imaged Rows)
     signature_duplicates: list[dict[str, Any]] = []
     for _sig_key, members in sig_groups.items():
         if len(members) < 2:
             continue
-        real_rows = [m for m in members if m[2]]
-        ghost_rows = [m for m in members if not m[2]]
+        filtered_members = [
+            m for m in members if str(m[1].get("SKU") or "").strip() not in split_involved_skus
+        ]
+        if len(filtered_members) < 2:
+            continue
+        real_rows = [m for m in filtered_members if m[2]]
+        ghost_rows = [m for m in filtered_members if not m[2]]
         if not real_rows or not ghost_rows:
             continue
 
@@ -928,6 +1157,16 @@ def run_inventory_audit(
         inv_set_subset_pairs=inv_set_subset_pairs,
     )
 
+    issues_dict = {
+        "missing_images": missing_images,
+        "missing_corners_non_critical": missing_corners_non_critical,
+        "filename_mismatches": filename_mismatches,
+        "orphan_images": orphan_images,
+        "signature_duplicates": signature_duplicates,
+        "split_asset_duplicates": split_asset_duplicates,
+        "orphan_prototypes": orphan_prototypes,
+    }
+
     return {
         "ok": True,
         "success": True,
@@ -943,13 +1182,16 @@ def run_inventory_audit(
             "filename_mismatches_count": len(filename_mismatches),
             "orphan_images_count": len(orphan_images),
             "signature_duplicates_count": len(signature_duplicates),
+            "split_asset_duplicates_count": len(split_asset_duplicates),
             "orphan_prototypes_count": len(orphan_prototypes),
         },
+        "issues": issues_dict,
         "missing_images": missing_images,
         "missing_corners_non_critical": missing_corners_non_critical,
         "filename_mismatches": filename_mismatches,
         "orphan_images": orphan_images,
         "signature_duplicates": signature_duplicates,
+        "split_asset_duplicates": split_asset_duplicates,
         "orphan_prototypes": orphan_prototypes,
     }
 
@@ -1108,6 +1350,7 @@ def _parse_repair_actions(
     for item in raw_list:
         if item == "all":
             for canonical_a in (
+                "reunite_and_remove_ghost_duplicates",
                 "remove_ghost_duplicates",
                 "rename_mismatched_files",
                 "quarantine_orphan_images",
@@ -1216,11 +1459,26 @@ def repair_inventory_audit(
         and _matches_path_filter(o["path"])
     ] if "quarantine_orphan_images" in actions_run else []
 
+    run_dup_and_reunion = (
+        "remove_ghost_duplicates" in actions_run
+        or "reunite_and_remove_ghost_duplicates" in actions_run
+    )
+
+    planned_splits = [
+        sp
+        for sp in pre_audit["split_asset_duplicates"]
+        if (
+            skus_filter is None
+            or sp["original_sku"] in skus_filter
+            or sp["duplicate_sku"] in skus_filter
+        )
+    ] if run_dup_and_reunion else []
+
     planned_ghosts = [
         g
         for g in pre_audit["signature_duplicates"]
         if (skus_filter is None or g["ghost_sku"] in skus_filter)
-    ] if "remove_ghost_duplicates" in actions_run else []
+    ] if run_dup_and_reunion else []
 
     planned_protos = list(pre_audit["orphan_prototypes"]) if "purge_orphan_prototypes" in actions_run else []
 
@@ -1252,6 +1510,10 @@ def repair_inventory_audit(
             "renamed_files": preview_renames,
             "quarantined_images_count": len(planned_orphans),
             "quarantine_dir": str(planned_quarantine_dir) if planned_orphans else "",
+            "reunited_count": len(planned_splits),
+            "reunited_pairs": planned_splits,
+            "removed_rows": len(planned_ghosts) + len(planned_splits),
+            "removed_duplicate_skus": [sp["duplicate_sku"] for sp in planned_splits],
             "removed_ghost_count": len(planned_ghosts),
             "removed_ghost_skus": [g["ghost_sku"] for g in planned_ghosts],
             "purged_prototypes_count": len(planned_protos),
@@ -1263,6 +1525,8 @@ def repair_inventory_audit(
     backup_path_str = ""
     inventory_mutated = False
     renamed_files: list[dict[str, Any]] = []
+    reunited_pairs: list[dict[str, Any]] = []
+    removed_dup_skus: list[str] = []
     removed_ghost_skus: list[str] = []
     quarantined_count = 0
     quarantine_dir_used = ""
@@ -1272,7 +1536,7 @@ def repair_inventory_audit(
     # ------------------------------------------------------------------
     # Phase 1: CSV + Linked Collection File Repairs under Inventory Lock
     # ------------------------------------------------------------------
-    needs_csv_phase = bool(planned_ghosts or planned_mismatches)
+    needs_csv_phase = bool(planned_splits or planned_ghosts or planned_mismatches)
     if needs_csv_phase and inv_path.is_file():
         inv_lock = inv_path.with_suffix(inv_path.suffix + ".lock")
         with _cfg.interprocess_file_lock(inv_lock, timeout=30.0):
@@ -1286,11 +1550,21 @@ def repair_inventory_audit(
                     journal_file=j_path,
                     cache_dir=c_dir,
                 )
+                locked_splits = [
+                    sp
+                    for sp in locked_audit["split_asset_duplicates"]
+                    if (
+                        skus_filter is None
+                        or sp["original_sku"] in skus_filter
+                        or sp["duplicate_sku"] in skus_filter
+                    )
+                ] if run_dup_and_reunion else []
+
                 locked_ghosts = [
                     g
                     for g in locked_audit["signature_duplicates"]
                     if (skus_filter is None or g["ghost_sku"] in skus_filter)
-                ] if "remove_ghost_duplicates" in actions_run else []
+                ] if run_dup_and_reunion else []
 
                 locked_mismatches = [
                     m
@@ -1299,7 +1573,7 @@ def repair_inventory_audit(
                     and _matches_path_filter(m["current_path"])
                 ] if "rename_mismatched_files" in actions_run else []
 
-                if locked_ghosts or locked_mismatches:
+                if locked_splits or locked_ghosts or locked_mismatches:
                     bak_p = _create_inventory_backup(inv_path)
                     backup_path_str = str(bak_p)
 
@@ -1312,6 +1586,132 @@ def repair_inventory_audit(
                             print_label_by_sku[sk] = _db.resolve_print_label_value(r_d)
 
                     working_df = orig_df.copy()
+
+                    # 1A-0. Reunite Split-Asset Duplicates: atomically move stolen `_F` and `_B`
+                    # from duplicate SKU back onto original `_C`-owning SKU, preserve Print Label,
+                    # and delete the duplicate SKU row!
+                    if locked_splits and not working_df.empty:
+                        sku_to_idx_sp = {
+                            str(working_df.at[i, "SKU"]).strip(): i
+                            for i in working_df.index
+                            if str(working_df.at[i, "SKU"]).strip()
+                        }
+                        dup_skus_to_drop: set[str] = set()
+                        for sp in locked_splits:
+                            orig_sku = sp["original_sku"]
+                            dup_sku = sp["duplicate_sku"]
+                            if orig_sku not in sku_to_idx_sp or dup_sku not in sku_to_idx_sp:
+                                continue
+                            orig_idx = sku_to_idx_sp[orig_sku]
+                            dup_idx = sku_to_idx_sp[dup_sku]
+                            orig_row_d = working_df.loc[orig_idx].to_dict()
+                            dup_row_d = working_df.loc[dup_idx].to_dict()
+
+                            orig_c_p = Path(sp["original_c_path"]) if sp.get("original_c_path") else None
+                            src_f_p = Path(sp["stolen_f_path"]) if sp.get("stolen_f_path") else None
+                            src_b_p = Path(sp["stolen_b_path"]) if sp.get("stolen_b_path") else None
+
+                            if src_f_p is None or not src_f_p.is_file() or src_b_p is None or not src_b_p.is_file():
+                                continue
+
+                            dst_f_p = _derive_reunited_target_path(
+                                orig_row_d, orig_sku, orig_c_p, src_f_p, "F", rev_dir
+                            )
+                            dst_b_p = _derive_reunited_target_path(
+                                orig_row_d, orig_sku, orig_c_p, src_b_p, "B", rev_dir
+                            )
+
+                            moved_f = _safe_move_file(src_f_p, dst_f_p)
+                            if not moved_f:
+                                continue
+                            moved_b = _safe_move_file(src_b_p, dst_b_p)
+                            if not moved_b:
+                                # Rollback F move on unexpected B failure so files never split further
+                                _safe_move_file(dst_f_p, src_f_p)
+                                continue
+
+                            for s_old_p, s_new_p in ((src_f_p, dst_f_p), (src_b_p, dst_b_p)):
+                                try:
+                                    _db._carry_raw_original_image(
+                                        s_old_p.parent,
+                                        s_old_p.name,
+                                        s_new_p.parent,
+                                        s_new_p.name,
+                                        move_file=True,
+                                    )
+                                except Exception:
+                                    pass
+                                if s_old_p.parent != s_new_p.parent:
+                                    _prune_empty_dirs_under(s_old_p.parent, rev_dir)
+
+                            for col_nm, fn_val in (
+                                ("Front_File", dst_f_p.name),
+                                ("Back_File", dst_b_p.name),
+                                ("Corners_File", orig_c_p.name if orig_c_p is not None else orig_row_d.get("Corners_File", "")),
+                            ):
+                                if col_nm not in working_df.columns:
+                                    working_df[col_nm] = ""
+                                working_df.at[orig_idx, col_nm] = fn_val
+
+                            # Backfill any missing valuation/telemetry fields from duplicate row
+                            for fill_c in (
+                                "Raw_Price",
+                                "Rec_Sale_Price",
+                                "Min_Sale_Price",
+                                "Centering_LR",
+                                "Centering_TB",
+                                "Est_PSA",
+                                "Est_BGS",
+                                "Est_Grade",
+                                "OCR_Confidence",
+                                "Template_Similarity",
+                            ):
+                                if fill_c in working_df.columns and not str(working_df.at[orig_idx, fill_c] or "").strip():
+                                    cand_v = str(dup_row_d.get(fill_c) or "").strip()
+                                    if cand_v:
+                                        working_df.at[orig_idx, fill_c] = cand_v
+
+                            if (
+                                sp.get("preserved_print_label") == "No"
+                                or print_label_by_sku.get(orig_sku) == "No"
+                                or print_label_by_sku.get(dup_sku) == "No"
+                            ):
+                                print_label_by_sku[orig_sku] = "No"
+
+                            dup_skus_to_drop.add(dup_sku)
+                            removed_dup_skus.append(dup_sku)
+                            reunited_entry = dict(sp)
+                            reunited_entry["reunited_f_file"] = dst_f_p.name
+                            reunited_entry["reunited_b_file"] = dst_b_p.name
+                            reunited_entry["reunited_f_path"] = str(dst_f_p)
+                            reunited_entry["reunited_b_path"] = str(dst_b_p)
+                            reunited_pairs.append(reunited_entry)
+                            renamed_files.extend(
+                                [
+                                    {
+                                        "sku": orig_sku,
+                                        "side": "F",
+                                        "old_path": str(src_f_p),
+                                        "new_path": str(dst_f_p),
+                                        "old_filename": src_f_p.name,
+                                        "new_filename": dst_f_p.name,
+                                    },
+                                    {
+                                        "sku": orig_sku,
+                                        "side": "B",
+                                        "old_path": str(src_b_p),
+                                        "new_path": str(dst_b_p),
+                                        "old_filename": src_b_p.name,
+                                        "new_filename": dst_b_p.name,
+                                    },
+                                ]
+                            )
+
+                        if dup_skus_to_drop:
+                            working_df = working_df[
+                                ~working_df["SKU"].astype(str).str.strip().isin(dup_skus_to_drop)
+                            ].reset_index(drop=True)
+                            inventory_mutated = True
 
                     # 1A. Remove verified imageless ghost duplicates
                     if locked_ghosts:
@@ -1442,8 +1842,9 @@ def repair_inventory_audit(
 
     # ------------------------------------------------------------------
     # Phase 3: Purge Orphan `Scanner_Prototypes` Entries & Image Files
+    # (Also cleans up any orphan prototypes belonging to deleted split-asset duplicate SKUs)
     # ------------------------------------------------------------------
-    if "purge_orphan_prototypes" in actions_run:
+    if "purge_orphan_prototypes" in actions_run or removed_dup_skus:
         fresh_proto_audit = run_inventory_audit(
             inventory_file=inv_path,
             reviewed_dir=rev_dir,
@@ -1451,7 +1852,16 @@ def repair_inventory_audit(
             journal_file=j_path,
             cache_dir=c_dir,
         )
-        orphan_proto_items = fresh_proto_audit["orphan_prototypes"]
+        all_orphan_proto_items = fresh_proto_audit["orphan_prototypes"]
+        if "purge_orphan_prototypes" in actions_run:
+            orphan_proto_items = all_orphan_proto_items
+        else:
+            rm_dup_set = set(removed_dup_skus)
+            orphan_proto_items = [
+                it
+                for it in all_orphan_proto_items
+                if any(sk in rm_dup_set for sk in (it.get("orphan_skus") or []))
+            ]
         orphan_indices = {
             int(it["index"])
             for it in orphan_proto_items
@@ -1544,6 +1954,10 @@ def repair_inventory_audit(
         "renamed_files": renamed_files,
         "quarantined_images_count": quarantined_count,
         "quarantine_dir": quarantine_dir_used,
+        "reunited_count": len(reunited_pairs),
+        "reunited_pairs": reunited_pairs,
+        "removed_rows": len(removed_ghost_skus) + len(reunited_pairs),
+        "removed_duplicate_skus": list(removed_dup_skus),
         "removed_ghost_count": len(removed_ghost_skus),
         "removed_ghost_skus": removed_ghost_skus,
         "purged_prototypes_count": purged_prototypes_count,
@@ -1555,8 +1969,10 @@ def repair_inventory_audit(
 
 __all__ = [
     "VALID_REPAIR_ACTIONS",
+    "build_card_metrics_signature_no_batch",
     "build_card_scan_signature",
     "canonicalize_scan_metric",
+    "detect_split_asset_duplicates",
     "extract_sku_and_side_from_filename",
     "file_belongs_to_sku",
     "repair_inventory_audit",

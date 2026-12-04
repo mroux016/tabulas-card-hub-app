@@ -269,12 +269,9 @@ def test_release_workflow_uses_changelog_release_notes():
 
 def test_app_jsx_no_es_modules_and_contains_qol_features():
     jsx = (REPO_ROOT / "App.jsx").read_text(encoding="utf-8")
-    # Classic React/Babel invariant: only the two pre-existing bootloader-stripped lines, zero other ES import/export statements
+    # Classic React/Babel invariant: zero top-level ES import/export statements
     es_lines = [ln.strip() for ln in re.findall(r"^\s*(?:import|export)\s+.*$", jsx, re.MULTILINE)]
-    assert es_lines == [
-        "import React, { useState, useEffect, useMemo, useRef } from 'react';",
-        "export default function App() {",
-    ]
+    assert es_lines == []
     # Collapsible About sections & rich changelog reader
     assert "aboutSections" in jsx
     assert "renderRichChangelogBlock" in jsx

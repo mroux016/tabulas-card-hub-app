@@ -190,9 +190,9 @@ class DirectoryAndTrackedOverhaulTests(unittest.TestCase):
 
     def test_app_jsx_classic_babel_and_ui_requirements(self):
         app_src = (REPO_ROOT / "App.jsx").read_text(encoding="utf-8")
-        # Only line 2 may have the classic bootloader React import; zero new ES imports/exports
+        # Classic Babel runtime invariant: zero top-level ES imports/exports
         import_lines = [ln for ln in app_src.splitlines() if re.match(r"^\s*import\s+", ln)]
-        self.assertEqual(len(import_lines), 1, f"Unexpected ES imports: {import_lines}")
+        self.assertEqual(len(import_lines), 0, f"Unexpected ES imports: {import_lines}")
         export_lines = [ln for ln in app_src.splitlines() if re.match(r"^\s*export\s+(?!default\s+function\s+App\b)", ln)]
         self.assertEqual(export_lines, [], f"Unexpected ES exports: {export_lines}")
 

@@ -653,6 +653,26 @@ def _extract_serial_print_runs_from_text(text: str, is_slug: bool = False) -> se
     return found
 
 
+_MARKETPLACE_SOURCE_BRACKET_RE = re.compile(
+    r"\[\s*(?:ebay|pwcc|goldin(?:\s+auctions?)?|heritage(?:\s+auctions?)?|"
+    r"fanatics(?:\s+collect)?|comc|myslabs|alt|amazon|pristine(?:\s+auctions?)?|"
+    r"stockx|mercari|tcgplayer|whatnot|collectable|beckett\s+marketplace)\s*\]",
+    re.IGNORECASE,
+)
+_MARKETPLACE_BRACKET_LABELS = frozenset({
+    "ebay", "pwcc", "goldin", "goldin auction", "goldin auctions",
+    "heritage", "heritage auction", "heritage auctions",
+    "fanatics", "fanatics collect", "comc", "myslabs", "alt",
+    "amazon", "pristine", "pristine auction", "pristine auctions",
+    "stockx", "mercari", "tcgplayer", "whatnot", "collectable",
+    "beckett", "beckett marketplace",
+})
+
+
+def _strip_marketplace_source_brackets(text: str) -> str:
+    return re.sub(r"\s{2,}", " ", _MARKETPLACE_SOURCE_BRACKET_RE.sub(" ", str(text or ""))).strip()
+
+
 def is_comp_listing_exact_match(
     title: str,
     set_name: str,
@@ -671,7 +691,7 @@ def is_comp_listing_exact_match(
       - Enforces Year, Set Brand/Edition, Card Number (serial/grade-stripped), Player, Subset/Parallel, and Print Run (#/N).
     Returns `(True, "")` on exact match or `(False, reason)` on rejection.
     """
-    t_clean = strip_accents(str(title or "")).strip()
+    t_clean = _strip_marketplace_source_brackets(strip_accents(str(title or "")).strip())
     if not t_clean:
         return False, "empty_title"
     t_low = t_clean.lower()
@@ -770,7 +790,10 @@ def is_comp_listing_exact_match(
             return False, "unexpected_print_run"
 
     # 8. Subset / Parallel match (boundary-safe + bracket-aware via Core.comp_validator)
-    bracket_parts = re.findall(r"\[([^\]]+)\]", t_clean)
+    bracket_parts = [
+        bp_s for bp_s in re.findall(r"\[([^\]]+)\]", t_clean)
+        if re.sub(r"\s+", " ", bp_s.strip().lower()) not in _MARKETPLACE_BRACKET_LABELS
+    ]
     if bracket_parts:
         bracket_cmp = compare_variant_tokens(
             sub_clean,
@@ -1428,6 +1451,19 @@ def _extract_completed_sales_median_from_table(
 ) -> dict:
     """Extracts and filters completed-sale rows from a SportsCardsPro auction table and computes trimmed median."""
     tbl = soup.find(id=table_id)
+    if tbl is not None and getattr(tbl, "name", "") != "table":
+        inner_tbl = tbl.find("table")
+        if inner_tbl is not None:
+            tbl = inner_tbl
+    if tbl is None:
+        for cand_el in soup.find_all(class_=table_id):
+            if getattr(cand_el, "name", "") == "table":
+                tbl = cand_el
+                break
+            inner_tbl = cand_el.find("table")
+            if inner_tbl is not None:
+                tbl = inner_tbl
+                break
     if tbl is None:
         empty_stats = compute_trimmed_median_comp_price([])
         empty_stats["comps_used"] = []

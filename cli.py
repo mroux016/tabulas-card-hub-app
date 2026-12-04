@@ -378,6 +378,164 @@ ACTIVE_JOB_STATE_FILE = LOGS_DIR / "active_job_state.json"
 ACTIVE_JOB_LOG_FILE = LOGS_DIR / "active_job_terminal.log"
 RUN_LOGS_DIR = LOGS_DIR
 TASK_LOGS_DIR = LOGS_DIR
+_INITIAL_CLI_LOGS_DIR = LOGS_DIR
+_ACTIVE_WORKER_CONTEXT: dict[str, object] = {"lane": "", "job_type": "", "pid": 0}
+
+
+def _resolve_live_logs_dir() -> Path:
+    """Resolves `LOGS_DIR` dynamically across `cli`, `Core.config`, and `CARDS_BASE_DIR` overrides."""
+    import Core.config as _cfg_mod
+
+    if LOGS_DIR != _INITIAL_CLI_LOGS_DIR:
+        return Path(LOGS_DIR)
+    cfg_ld = Path(getattr(_cfg_mod, "LOGS_DIR", LOGS_DIR))
+    if cfg_ld != _INITIAL_CLI_LOGS_DIR:
+        return cfg_ld
+    live_base = _cfg_mod.get_live_base_dir()
+    init_base = getattr(_cfg_mod, "_INITIAL_BASE_DIR", live_base)
+    if live_base != init_base:
+        if (live_base / "App").exists() or (live_base / "Data").exists() or (live_base / "Cache").exists():
+            return live_base / "Cache" / "System"
+        return live_base / "Logs"
+    return Path(LOGS_DIR)
+
+
+def _resolve_live_active_job_log_file() -> Path:
+    if ACTIVE_JOB_LOG_FILE != (_INITIAL_CLI_LOGS_DIR / "active_job_terminal.log"):
+        return Path(ACTIVE_JOB_LOG_FILE)
+    return _resolve_live_logs_dir() / "active_job_terminal.log"
+
+
+def _resolve_live_active_job_state_file() -> Path:
+    if ACTIVE_JOB_STATE_FILE != (_INITIAL_CLI_LOGS_DIR / "active_job_state.json"):
+        return Path(ACTIVE_JOB_STATE_FILE)
+    return _resolve_live_logs_dir() / "active_job_state.json"
+
+
+def _safe_log_master_event(category: str, message: str, *, level: str = "INFO", extra: Optional[dict] = None) -> None:
+    try:
+        from Core.master_logger import log_master_event
+
+        log_master_event(category, message, level=level, extra=extra, source="cli")
+    except Exception:
+        pass
+
+
+def _safe_log_worker_event(
+    event: str,
+    *,
+    lane: str = "",
+    job_type: str = "",
+    pid: Optional[int] = None,
+    details: Optional[dict] = None,
+) -> None:
+    try:
+        from Core.master_logger import log_worker_event
+
+        log_worker_event(event, lane=lane, job_type=job_type, pid=pid, details=details)
+    except Exception:
+        pass
+
+
+def _safe_log_worker_line(lane: str, job_type: str, line: str, *, pid: Optional[int] = None) -> None:
+    try:
+        from Core.master_logger import log_worker_line
+
+        log_worker_line(lane, job_type, line, pid=pid)
+    except Exception:
+        pass
+
+
+def _safe_log_backend_exception(context: str, exc: Optional[BaseException] = None, *, tb_str: Optional[str] = None) -> None:
+    try:
+        from Core.master_logger import log_backend_exception
+
+        log_backend_exception(context, exc=exc, tb_str=tb_str)
+    except Exception:
+        pass
+
+
+class _WorkerStdoutTee:
+    """
+    Line-buffered stdout/stderr tee wrapper for child background workers (`--bg-job`) that
+    writes to the per-task verbose `.log` file AND mirrors complete lines into `master_logger`.
+    """
+
+    def __init__(self, fh, *, lane: str, job_type: str, pid: int) -> None:
+        self._fh = fh
+        self.lane = str(lane or "slot_1")
+        self.job_type = str(job_type or "")
+        self.pid = int(pid or os.getpid())
+        self.encoding = getattr(fh, "encoding", "utf-8")
+        self.errors = getattr(fh, "errors", "replace")
+        self._buf = ""
+        self._lock = threading.RLock()
+
+    @property
+    def closed(self) -> bool:
+        return bool(getattr(self._fh, "closed", False))
+
+    def writable(self) -> bool:
+        return True
+
+    def isatty(self) -> bool:
+        return False
+
+    def fileno(self) -> int:
+        return self._fh.fileno()
+
+    def reconfigure(self, **kwargs) -> None:
+        if hasattr(self._fh, "reconfigure"):
+            try:
+                self._fh.reconfigure(**kwargs)
+            except Exception:
+                pass
+
+    def write(self, data: str) -> int:
+        s = str(data or "")
+        if not s:
+            return 0
+        try:
+            if not self.closed:
+                self._fh.write(s)
+                if "\n" in s:
+                    self._fh.flush()
+        except (ValueError, OSError):
+            pass
+        except Exception:
+            pass
+
+        try:
+            with self._lock:
+                self._buf += s
+                while "\n" in self._buf:
+                    ln, self._buf = self._buf.split("\n", 1)
+                    clean_ln = ln.rstrip("\r").strip()
+                    if clean_ln:
+                        _safe_log_worker_line(self.lane, self.job_type, clean_ln, pid=self.pid)
+        except Exception:
+            pass
+        return len(s)
+
+    def flush(self) -> None:
+        try:
+            if not self.closed:
+                self._fh.flush()
+        except (ValueError, OSError):
+            pass
+        except Exception:
+            pass
+
+    def flush_pending_buffer(self) -> None:
+        try:
+            with self._lock:
+                rem = self._buf.rstrip("\r\n").strip()
+                self._buf = ""
+            if rem:
+                _safe_log_worker_line(self.lane, self.job_type, rem, pid=self.pid)
+        except Exception:
+            pass
+        self.flush()
 
 
 def _resolve_live_daily_logs_root() -> Path:
@@ -387,6 +545,10 @@ def _resolve_live_daily_logs_root() -> Path:
         init_dlr = getattr(_cfg_mod, "_INITIAL_BASE_DIR", Path("__none__")) / "Logs" / "Logs"
         if DAILY_LOGS_ROOT == init_dlr:
             return cfg_dlr
+    live_base = _cfg_mod.get_live_base_dir()
+    init_b = getattr(_cfg_mod, "_INITIAL_BASE_DIR", live_base)
+    if live_base != init_b and DAILY_LOGS_ROOT == init_b / "Logs" / "Logs":
+        return live_base / "Logs" / "Logs"
     return Path(DAILY_LOGS_ROOT)
 
 
@@ -442,6 +604,7 @@ def append_queue_event_log(msg: str, lane: str = "slot_1", job_type: str = "") -
                     qf.flush()
             except Exception:
                 pass
+        _safe_log_worker_event("QUEUED", lane=lane, job_type=job_type, details={"message": clean})
     return q_path
 
 
@@ -595,35 +758,35 @@ def get_lane_state_file(lane: str) -> Path:
     s = str(lane or "slot_1").strip()
     base = base_lane_from_slot(s)
     suffix = s if s.startswith(base + "__p") else base
-    return LOGS_DIR / f"job_state_{suffix}.json"
+    return _resolve_live_logs_dir() / f"job_state_{suffix}.json"
 
 
 def get_lane_log_file(lane: str) -> Path:
     s = str(lane or "slot_1").strip()
     base = base_lane_from_slot(s)
     suffix = s if s.startswith(base + "__p") else base
-    return LOGS_DIR / f"job_log_{suffix}.log"
+    return _resolve_live_logs_dir() / f"job_log_{suffix}.log"
 
 
 def get_lane_pause_file(lane: str) -> Path:
     s = str(lane or "slot_1").strip()
     base = base_lane_from_slot(s)
     suffix = s if s.startswith(base + "__p") else base
-    return LOGS_DIR / f"job_pause_{suffix}.flag"
+    return _resolve_live_logs_dir() / f"job_pause_{suffix}.flag"
 
 
 def get_lane_stop_file(lane: str) -> Path:
     s = str(lane or "slot_1").strip()
     base = base_lane_from_slot(s)
     suffix = s if s.startswith(base + "__p") else base
-    return LOGS_DIR / f"job_stop_{suffix}.flag"
+    return _resolve_live_logs_dir() / f"job_stop_{suffix}.flag"
 
 
 def get_lane_meta_file(lane: str) -> Path:
     s = str(lane or "slot_1").strip()
     base = base_lane_from_slot(s)
     suffix = s if s.startswith(base + "__p") else base
-    return LOGS_DIR / f"job_meta_{suffix}.json"
+    return _resolve_live_logs_dir() / f"job_meta_{suffix}.json"
 
 
 def is_lane_paused(lane: str) -> bool:
@@ -786,9 +949,16 @@ def pause_active_job(lane: Optional[str] = None, reason: str = "", cloudflare_pa
         except Exception:
             pass
         _atomic_write_json_file(get_lane_state_file(target_lane), state)
-        _atomic_write_json_file(ACTIVE_JOB_STATE_FILE, state)
+        _atomic_write_json_file(_resolve_live_active_job_state_file(), state)
     if prev_flag is None:
         append_job_log(f"⏸️ Pause requested ({pause_msg}).", lane=target_lane)
+        _safe_log_worker_event(
+            "PAUSED",
+            lane=target_lane,
+            job_type=str(state.get("job_type") or ""),
+            pid=int(state.get("pid") or 0) or None,
+            details={"reason": pause_msg, "cloudflare_pause": bool(cloudflare_pause)},
+        )
     return True
 
 
@@ -858,15 +1028,21 @@ def resume_active_job(lane: Optional[str] = None) -> bool:
             state["updated_epoch"] = now_ep
             state["updated_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
             _atomic_write_json_file(get_lane_state_file(target_lane), state)
-            _atomic_write_json_file(ACTIVE_JOB_STATE_FILE, state)
+            _atomic_write_json_file(_resolve_live_active_job_state_file(), state)
     if was_paused:
         append_job_log("▶️ Resume requested.", lane=target_lane)
+        _safe_log_worker_event(
+            "RESUMED",
+            lane=target_lane,
+            job_type=str(state.get("job_type") or ""),
+            pid=int(state.get("pid") or 0) or None,
+        )
     return True
 
 
 def get_lane_queue_file(lane: str) -> Path:
     base = base_lane_from_slot(lane)
-    return LOGS_DIR / f"job_queue_{base}.json"
+    return _resolve_live_logs_dir() / f"job_queue_{base}.json"
 
 
 def _get_lane_queue_lock(lane: str) -> Path:
@@ -1017,6 +1193,12 @@ def promote_next_queued_job(completed_lane: str, run_log_path: Optional[Path] = 
         lane=base_lane,
         run_log_file=run_log_path,
     )
+    _safe_log_worker_event(
+        "PROMOTE_QUEUED",
+        lane=base_lane,
+        job_type=str(next_item.get("job_type") or ""),
+        details={"title": str(next_item.get("title") or "")},
+    )
     return start_or_queue_background_job(
         job_type=str(next_item.get("job_type", "task")),
         title=str(next_item.get("title", "Queued Task")),
@@ -1070,7 +1252,7 @@ def append_job_log(msg: str, lane: str = "slot_1", run_log_file: Optional[Path] 
     if not clean:
         return
     line = f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] {clean}\n"
-    targets = [get_lane_log_file(lane), ACTIVE_JOB_LOG_FILE]
+    targets = [get_lane_log_file(lane), _resolve_live_active_job_log_file()]
     if run_log_file is not None:
         targets.append(Path(run_log_file))
     for lf in targets:
@@ -1080,6 +1262,57 @@ def append_job_log(msg: str, lane: str = "slot_1", run_log_file: Optional[Path] 
                 f.write(line)
         except Exception:
             pass
+    ctx_lane = str(_ACTIVE_WORKER_CONTEXT.get("lane") or "")
+    ctx_jt = str(_ACTIVE_WORKER_CONTEXT.get("job_type") or "") if ctx_lane in ("", str(lane)) else ""
+    ctx_pid = int(_ACTIVE_WORKER_CONTEXT.get("pid") or 0) or None
+    _safe_log_worker_line(str(lane or "slot_1"), ctx_jt, clean, pid=ctx_pid)
+
+
+def append_dev_tool_monitor_line(
+    line: str,
+    tool_name: str = "dev_tools",
+    lane: Optional[str] = None,
+) -> Optional[Path]:
+    """
+    Streams a live Dev Tool progress/summary line into the Task Monitor feed (`active_job_terminal.log`
+    + an idle/selected worker lane log so `GET /api/status` displays it immediately).
+    Compatible directly as `DevToolRunLogger(..., monitor_sink=append_dev_tool_monitor_line)`.
+    """
+    clean = str(line or "").rstrip("\r\n").strip()
+    if not clean:
+        return None
+    t_clean = str(tool_name or "dev_tools").strip() or "dev_tools"
+    formatted = clean if clean.startswith("[DEV") else f"[DEV:{t_clean}] {clean}"
+    ts_line = f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] {formatted}\n"
+
+    if lane and str(lane).strip() in PROCESS_LANES:
+        target_lane = str(lane).strip()
+    else:
+        try:
+            s1_busy, _ = _is_slot_currently_busy("slot_1")
+            if not s1_busy:
+                target_lane = "slot_1"
+            else:
+                target_lane = _pick_first_idle_slot(preferred="slot_8") or "slot_8"
+        except Exception:
+            target_lane = "slot_1"
+
+    active_log = _resolve_live_active_job_log_file()
+    lane_log = get_lane_log_file(target_lane)
+    written_path: Optional[Path] = None
+    for lf in (lane_log, active_log):
+        try:
+            lf.parent.mkdir(parents=True, exist_ok=True)
+            with open(lf, "a", encoding="utf-8") as f:
+                f.write(ts_line)
+                f.flush()
+            written_path = lf
+        except Exception:
+            pass
+    return written_path
+
+
+append_lane_monitor_log = append_dev_tool_monitor_line
 
 
 def get_all_lanes_state() -> dict[str, dict]:
@@ -1109,7 +1342,7 @@ def get_all_lanes_state() -> dict[str, dict]:
 
 def get_active_job_logs(max_lines: int = 500, lane: Optional[str] = None) -> str:
     ensure_directories()
-    log_f = get_lane_log_file(lane) if lane else ACTIVE_JOB_LOG_FILE
+    log_f = get_lane_log_file(lane) if lane else _resolve_live_active_job_log_file()
     if not log_f.exists():
         return "No log output recorded for this lane yet."
     try:
@@ -1219,6 +1452,13 @@ def stop_active_job(lane: Optional[str] = None, wait_timeout: float = 4.5) -> bo
         )
     clear_lane_job_queue(base_lane_from_slot(target_lane))
     append_job_log("🛑 Job stopped by user.", lane=target_lane)
+    _safe_log_worker_event(
+        "STOPPED",
+        lane=target_lane,
+        job_type=str(state.get("job_type") or ""),
+        pid=pid or None,
+        details={"exited_cooperatively": exited_cooperatively, "source": "stop_active_job"},
+    )
     return True
 
 
@@ -1450,7 +1690,12 @@ def start_or_queue_background_job(
         except OSError:
             _venv_ok = False
         worker_python = str(TABULAS_VENV_PYTHON) if _venv_ok else sys.executable
-        cli_exe_path = (APP_DIR / "cli.py") if (APP_DIR / "cli.py").exists() else (BASE_DIR / "cli.py")
+        _cli_self = Path(__file__).resolve()
+        cli_exe_path = (
+            (APP_DIR / "cli.py")
+            if (APP_DIR / "cli.py").exists()
+            else ((BASE_DIR / "cli.py") if (BASE_DIR / "cli.py").exists() else _cli_self)
+        )
         cmd = [worker_python, "-u", str(cli_exe_path), "--bg-job", str(payload_file)]
         creation_flags = 0
         if sys.platform.startswith("win"):
@@ -1495,11 +1740,28 @@ def start_or_queue_background_job(
             env=env,
         )
         worker_pid = int(getattr(proc, "pid", 0) or os.getpid())
+        try:
+            from Core.memory_manager import register_child_pid
+
+            register_child_pid(worker_pid)
+        except Exception:
+            pass
         task_log_file = get_task_log_file(
             job_type,
             worker_id=target_slot,
             pid=worker_pid,
             ts_str=log_ts,
+        )
+        _safe_log_worker_event(
+            "DISPATCHED",
+            lane=target_slot,
+            job_type=job_type,
+            pid=worker_pid,
+            details={
+                "title": title,
+                "task_log_file": str(task_log_file),
+                "is_queued_continuation": bool(is_queued_continuation),
+            },
         )
 
         lane_log_file = get_lane_log_file(target_slot)
@@ -1753,7 +2015,12 @@ def save_and_sync_all_scheduled_jobs(jobs_list: list[dict]) -> tuple[list[dict],
     prev_task_names = {str(j.get("Task_Name") or "").strip() for j in prev_jobs if str(j.get("Task_Name") or "").strip()}
 
     worker_py = str(TABULAS_VENV_PYTHON) if TABULAS_VENV_PYTHON.exists() else sys.executable
-    cli_script = str((APP_DIR / "cli.py") if (APP_DIR / "cli.py").exists() else (BASE_DIR / "cli.py"))
+    _cli_self = Path(__file__).resolve()
+    cli_script = str(
+        (APP_DIR / "cli.py")
+        if (APP_DIR / "cli.py").exists()
+        else ((BASE_DIR / "cli.py") if (BASE_DIR / "cli.py").exists() else _cli_self)
+    )
     sync_msgs: list[str] = []
     new_task_names: set[str] = set()
     cleaned_jobs: list[dict] = []
@@ -1907,7 +2174,7 @@ def run_startup_maintenance(keep_logs_days: int = 30, keep_recent_updates: int =
         archived_snaps = int(upd_arc.get("archived_snapshots", 0))
     except Exception as e:
         append_job_log(f"[!] Update archiving skipped: {e}", lane=sys_slot, run_log_file=log_file)
-    _sys_log(f"Update retention (keep {keep_recent_updates}): archived {archived_pkgs} package(s) & {archived_snaps} snapshot(s) -> F:\\Tabulas Archive\\Updates", 2, 3)
+    _sys_log(f"Update retention (keep {keep_recent_updates}): archived {archived_pkgs} package(s) & {archived_snaps} snapshot(s) -> {ARCHIVE_DIR / 'Updates'}", 2, 3)
 
     cleaned_payloads = 0
     cleaned_orphans = 0
@@ -1977,6 +2244,18 @@ def run_startup_maintenance(keep_logs_days: int = 30, keep_recent_updates: int =
 
     summary = f"System maintenance complete: {archived_log_dirs} log dir(s), {archived_pkgs} update(s), {archived_snaps} snapshot(s) archived; {cleaned_orphans} orphan(s) cleared."
     append_job_log(f"✅ {summary}", lane=sys_slot, run_log_file=log_file)
+    _safe_log_master_event(
+        "MAINTENANCE",
+        summary,
+        extra={
+            "archived_log_dirs": archived_log_dirs,
+            "archived_reports": archived_reports,
+            "archived_packages": archived_pkgs,
+            "archived_snapshots": archived_snaps,
+            "cleaned_orphans": cleaned_orphans,
+            "lane": sys_slot,
+        },
+    )
     write_job_state("COMPLETED", "system_startup", "System Maintenance & Housekeeping", current=3, total=3, current_item=summary, start_epoch=start_ep, pid=0, lane=sys_slot)
     return {
         "archived_log_dirs": archived_log_dirs,
@@ -2389,7 +2668,7 @@ def write_job_state(
             if ek not in state_payload:
                 state_payload[ek] = ev
     _atomic_write_json_file(get_lane_state_file(lane), state_payload)
-    _atomic_write_json_file(ACTIVE_JOB_STATE_FILE, state_payload)
+    _atomic_write_json_file(_resolve_live_active_job_state_file(), state_payload)
 
 
 def _fmt_vis_pct(rec: dict) -> str:
@@ -2658,6 +2937,9 @@ def run_background_job_from_file(payload_path: Path):
     title = str(job_spec.get("title") or job_type)
     payload = dict(job_spec.get("payload") or {})
     my_pid = os.getpid()
+    _ACTIVE_WORKER_CONTEXT["lane"] = target_lane
+    _ACTIVE_WORKER_CONTEXT["job_type"] = job_type
+    _ACTIVE_WORKER_CONTEXT["pid"] = my_pid
     run_log_file_str = str(job_spec.get("run_log_file") or "").strip()
     log_ts_str = str(job_spec.get("log_ts") or "").strip()
     if run_log_file_str:
@@ -2670,19 +2952,35 @@ def run_background_job_from_file(payload_path: Path):
             ts_str=log_ts_str or None,
         )
 
+    _safe_log_worker_event(
+        "STARTED",
+        lane=target_lane,
+        job_type=job_type,
+        pid=my_pid,
+        details={"title": title, "run_log_file": str(run_log_path)},
+    )
+
     _bg_redirect_fh = None
+    _bg_tee_stream: Optional[_WorkerStdoutTee] = None
     if os.environ.get("TABULAS_BG_SUBPROCESS") == "1" and run_log_path is not None:
         try:
             run_log_path.parent.mkdir(parents=True, exist_ok=True)
             _bg_redirect_fh = open(run_log_path, "a", encoding="utf-8", buffering=1)
-            sys.stdout = _bg_redirect_fh
-            sys.stderr = _bg_redirect_fh
+            _bg_tee_stream = _WorkerStdoutTee(
+                _bg_redirect_fh,
+                lane=target_lane,
+                job_type=job_type,
+                pid=my_pid,
+            )
+            sys.stdout = _bg_tee_stream  # type: ignore[assignment]
+            sys.stderr = _bg_tee_stream  # type: ignore[assignment]
             print(
                 f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] Worker {target_lane} (PID {my_pid}) stdout active -> {run_log_path.name}",
                 flush=True,
             )
         except Exception:
             _bg_redirect_fh = None
+            _bg_tee_stream = None
 
     resume_start_ep = payload.get("_resume_started_epoch")
     start_ep = float(resume_start_ep) if resume_start_ep is not None and float(resume_start_ep or 0.0) > 0.0 else time.time()
@@ -4325,6 +4623,13 @@ def run_background_job_from_file(payload_path: Path):
                 extra_fields=state_tracker.get("extra_fields") if isinstance(state_tracker.get("extra_fields"), dict) else None,
             )
             append_job_log(f"🛑 Job stopped cooperatively ({title}, PID {my_pid}) after {el_fmt}.", lane=target_lane, run_log_file=run_log_path)
+            _safe_log_worker_event(
+                "STOPPED",
+                lane=target_lane,
+                job_type=job_type,
+                pid=my_pid,
+                details={"title": title, "elapsed_seconds": total_el_s, "checkpoint_id": active_checkpoint_id},
+            )
         else:
             mark_checkpoint_completed(active_checkpoint_id, logs_dir=LOGS_DIR)
             write_job_state(
@@ -4343,6 +4648,13 @@ def run_background_job_from_file(payload_path: Path):
                 extra_fields=state_tracker.get("extra_fields") if isinstance(state_tracker.get("extra_fields"), dict) else None,
             )
             append_job_log(f"FINISHED [OK]: {title} (PID {my_pid}) | Elapsed: {el_fmt} ({total_el_s}s).", lane=target_lane, run_log_file=run_log_path)
+            _safe_log_worker_event(
+                "COMPLETED",
+                lane=target_lane,
+                job_type=job_type,
+                pid=my_pid,
+                details={"title": title, "elapsed_seconds": total_el_s},
+            )
     except _CooperativeJobStop:
         if not cp_tracker["checkpoint_saved"]:
             _persist_checkpoint(reason="stopped")
@@ -4371,6 +4683,13 @@ def run_background_job_from_file(payload_path: Path):
             total_cards=int(state_tracker.get("total_cards") or 0),
         )
         append_job_log(f"🛑 Job stopped cooperatively ({title}, PID {my_pid}) after {el_fmt} — checkpoint saved ({active_checkpoint_id}).", lane=target_lane, run_log_file=run_log_path)
+        _safe_log_worker_event(
+            "STOPPED",
+            lane=target_lane,
+            job_type=job_type,
+            pid=my_pid,
+            details={"title": title, "elapsed_seconds": total_el_s, "checkpoint_id": active_checkpoint_id},
+        )
     except CloudflareEdgeBlockPaused as cf_pause:
         try:
             if not (get_live_scraper_monitor_meta() or {}).get("cloudflare_captcha_needed"):
@@ -4382,6 +4701,13 @@ def run_background_job_from_file(payload_path: Path):
         except Exception:
             pass
         append_job_log(f"⏸️ PAUSED SAFELY: {cf_pause}", lane=target_lane, run_log_file=run_log_path)
+        _safe_log_worker_event(
+            "CLOUDFLARE_PAUSED",
+            lane=target_lane,
+            job_type=job_type,
+            pid=my_pid,
+            details={"reason": str(cf_pause)},
+        )
         write_job_state(
             "PAUSED",
             job_type,
@@ -4399,6 +4725,14 @@ def run_background_job_from_file(payload_path: Path):
     except Exception as e:
         tb_str = traceback.format_exc()
         append_job_log(f"ERROR [EXCEPTION]: {e}\n{tb_str}", lane=target_lane, run_log_file=run_log_path)
+        _safe_log_backend_exception(f"worker:{target_lane}:{job_type}", exc=e, tb_str=tb_str)
+        _safe_log_worker_event(
+            "FAILED",
+            lane=target_lane,
+            job_type=job_type,
+            pid=my_pid,
+            details={"title": title, "error": str(e)[:600]},
+        )
         write_job_state("FAILED", job_type, title, current=state_tracker["current"], total=state_tracker["total"], current_item=f"Error: {e}", start_epoch=start_ep, pid=0, error_msg=str(e), lane=target_lane)
     finally:
         was_stopped = _stop_check_cb() or bool(cp_tracker.get("stopped_cooperatively"))
@@ -4421,6 +4755,14 @@ def run_background_job_from_file(payload_path: Path):
         base_lane = base_lane_from_slot(target_lane)
         if not was_stopped:
             promote_next_queued_job(base_lane, run_log_path=run_log_path)
+        _ACTIVE_WORKER_CONTEXT["lane"] = ""
+        _ACTIVE_WORKER_CONTEXT["job_type"] = ""
+        _ACTIVE_WORKER_CONTEXT["pid"] = 0
+        if _bg_tee_stream is not None:
+            try:
+                _bg_tee_stream.flush_pending_buffer()
+            except Exception:
+                pass
         if _bg_redirect_fh is not None:
             try:
                 _bg_redirect_fh.flush()
@@ -4450,6 +4792,8 @@ def main():
     parser.add_argument("--apply", action="store_true", dest="apply_changes")
     parser.add_argument("--resume", action="store_true")
     args = parser.parse_args()
+    if len(sys.argv) > 1 and not args.bg_job:
+        _safe_log_master_event("CLI", f"CLI invoked: {' '.join(sys.argv[1:])}")
 
     if args.check_versions:
         print(f"=== Tabulas Card Management Hub — Release {APP_RELEASE_VERSION} ({APP_RELEASE_STAGE}) ===")

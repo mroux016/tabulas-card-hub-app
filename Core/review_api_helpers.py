@@ -5,6 +5,7 @@ import io
 import json
 import os
 import re
+import shutil
 import threading
 from datetime import datetime
 from pathlib import Path
@@ -63,54 +64,125 @@ PRICE_OR_GRADE_FIELDS: frozenset[str] = frozenset({
 })
 
 _IDENTITY_FIELDS: frozenset[str] = frozenset({
-    "Set", "Card_Number", "Card Number", "Player", "Subset_Parallel", "Subset",
-    "Manual_Override", "Team", "Print_Run", "Attributes",
+    "Set", "Card_Number", "Card Number", "Player", "Subset_Parallel", "Subset", "Parallel",
+    "Manual_Override", "Team", "Print_Run", "Print Run", "Attributes",
 })
+
+_MANIFEST_COLUMN_ALIASES: dict[str, str] = {
+    "Subset": "Subset_Parallel",
+    "Parallel": "Subset_Parallel",
+    "Card Number": "Card_Number",
+    "Print Run": "Print_Run",
+}
+
+
+_MANIFEST_MEM_CACHE_LOCK = threading.Lock()
+_MANIFEST_MEM_CACHE: dict[str, tuple[int, int, list[str], list[dict[str, str]]]] = {}
+_ITEMS_META_MEM_CACHE: dict[str, tuple[int, int, dict[str, dict]]] = {}
 
 
 def load_batch_items_metadata(b_dir: Path) -> dict[str, dict]:
-    """Load `batch_items_metadata.json` as a normalized `{sku: dict}` mapping."""
+    """Load `batch_items_metadata.json` as a normalized `{sku: dict}` mapping with mtime+size RAM cache."""
     meta_path = b_dir / "batch_items_metadata.json"
-    if not meta_path.is_file():
+    try:
+        st = meta_path.stat()
+    except OSError:
         return {}
+    key = str(meta_path)
+    with _MANIFEST_MEM_CACHE_LOCK:
+        cached = _ITEMS_META_MEM_CACHE.get(key)
+        if cached is not None and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
+            return {k: dict(v) for k, v in cached[2].items()}
     try:
         raw_meta = json.loads(meta_path.read_text(encoding="utf-8-sig"))
         if isinstance(raw_meta, dict):
-            return {str(k).strip(): dict(v) for k, v in raw_meta.items() if isinstance(v, dict)}
+            parsed = {str(k).strip(): dict(v) for k, v in raw_meta.items() if isinstance(v, dict)}
+            with _MANIFEST_MEM_CACHE_LOCK:
+                if len(_ITEMS_META_MEM_CACHE) > 64:
+                    _ITEMS_META_MEM_CACHE.clear()
+                _ITEMS_META_MEM_CACHE[key] = (st.st_mtime_ns, st.st_size, {k: dict(v) for k, v in parsed.items()})
+            return parsed
     except Exception:
         pass
     return {}
 
 
+def _fast_locked_write_bytes(target: Path, data: bytes) -> None:
+    """
+    Fastest locked file writer on Windows NTFS (<0.5ms): writes in-place under `_get_batch_lock`
+    when `target` already exists (avoiding Windows Defender `MoveFileExW` / `.tmp` scan latency),
+    falling back to atomic temp-file + `os.replace` when creating or on lock contention.
+    """
+    with _get_batch_lock(target.parent):
+        if target.exists():
+            try:
+                with open(target, "r+b") as fh:
+                    fh.seek(0)
+                    fh.write(data)
+                    fh.truncate()
+                return
+            except (PermissionError, OSError):
+                pass
+        _fast_atomic_write_bytes(target, data)
+
+
 def _fast_atomic_write_bytes(target: Path, data: bytes) -> None:
     """Fast single-write + `os.replace` atomic writer for already-existing batch directories."""
     tmp_p = target.with_name(f"{target.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    replaced = False
     try:
         with open(tmp_p, "wb") as fh:
             fh.write(data)
         os.replace(tmp_p, target)
+        replaced = True
     except (PermissionError, OSError):
         atomic_write_bytes(target, lambda p: p.write_bytes(data))
     finally:
-        try:
-            tmp_p.unlink()
-        except OSError:
-            pass
+        if not replaced:
+            try:
+                tmp_p.unlink()
+            except OSError:
+                pass
 
 
 def save_batch_items_metadata(b_dir: Path, items_meta: dict[str, dict]) -> None:
-    """Atomically write `batch_items_metadata.json`."""
+    """Write `batch_items_metadata.json` under per-batch lock and refresh RAM cache."""
     meta_path = b_dir / "batch_items_metadata.json"
-    payload_bytes = json.dumps(items_meta, indent=2, default=str).encode("utf-8")
-    _fast_atomic_write_bytes(meta_path, payload_bytes)
+    payload_bytes = json.dumps(items_meta, separators=(",", ":"), default=str).encode("utf-8")
+    _fast_locked_write_bytes(meta_path, payload_bytes)
+    try:
+        st = meta_path.stat()
+        with _MANIFEST_MEM_CACHE_LOCK:
+            _ITEMS_META_MEM_CACHE[str(meta_path)] = (
+                st.st_mtime_ns,
+                st.st_size,
+                {str(k): dict(v) for k, v in items_meta.items() if isinstance(v, dict)},
+            )
+    except OSError:
+        pass
 
 
 def read_manifest_csv_rows(man_p: Path) -> tuple[list[str], list[dict[str, str]]]:
-    """Fast stdlib CSV reader for `Batch_Inventory_Manifest.csv` (~0.3ms)."""
+    """Fast stdlib CSV reader for `Batch_Inventory_Manifest.csv` with mtime+size RAM cache."""
+    key = str(man_p)
+    try:
+        st = man_p.stat()
+    except OSError:
+        st = None
+    if st is not None:
+        with _MANIFEST_MEM_CACHE_LOCK:
+            cached = _MANIFEST_MEM_CACHE.get(key)
+            if cached is not None and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
+                return list(cached[2]), [dict(r) for r in cached[3]]
     with open(man_p, "r", encoding="utf-8-sig", newline="") as fh:
         reader = csv.DictReader(fh)
         fieldnames = list(reader.fieldnames or [])
         rows = [{k: ("" if v is None else str(v)) for k, v in r.items() if k is not None} for r in reader]
+    if st is not None:
+        with _MANIFEST_MEM_CACHE_LOCK:
+            if len(_MANIFEST_MEM_CACHE) > 64:
+                _MANIFEST_MEM_CACHE.clear()
+            _MANIFEST_MEM_CACHE[key] = (st.st_mtime_ns, st.st_size, list(fieldnames), [dict(r) for r in rows])
     return fieldnames, rows
 
 
@@ -152,20 +224,33 @@ def _fast_lookup_card_details(
         idx_map = _CHK_FAST_INDEX_CACHE.get(cache_key)
     if idx_map is None:
         built: dict[str, list[dict[str, str]]] = {}
+        has_par_col = "Parallel" in set_chk_df.columns
+        known_roots = _collect_known_insert_roots(set_chk_df) if has_par_col else set()
         sets_c = set_chk_df["Set"].tolist() if "Set" in set_chk_df.columns else []
         cns_c = set_chk_df["Card Number"].tolist() if "Card Number" in set_chk_df.columns else []
         subs_c = set_chk_df["Subset"].tolist() if "Subset" in set_chk_df.columns else []
+        pars_c = set_chk_df["Parallel"].tolist() if has_par_col else [""] * len(sets_c)
         plrs_c = set_chk_df["Player"].tolist() if "Player" in set_chk_df.columns else []
         tms_c = set_chk_df["Team"].tolist() if "Team" in set_chk_df.columns else []
         prs_c = set_chk_df["Print Run"].tolist() if "Print Run" in set_chk_df.columns else []
         attrs_c = set_chk_df["Attributes"].tolist() if "Attributes" in set_chk_df.columns else []
-        for s_v, cn_v, sub_v, p_v, t_v, pr_v, a_v in zip(sets_c, cns_c, subs_c, plrs_c, tms_c, prs_c, attrs_c):
+        for s_v, cn_v, sub_v, par_v, p_v, t_v, pr_v, a_v in zip(
+            sets_c, cns_c, subs_c, pars_c, plrs_c, tms_c, prs_c, attrs_c
+        ):
             if str(s_v or "").strip() != clean_set and normalize_set_name(s_v) != clean_set:
                 continue
             cn_s = str(cn_v or "").strip().lstrip("#")
+            sub_s = str(sub_v or "Base").strip() or "Base"
+            par_s = str(par_v or "").strip() if has_par_col else ""
+            if par_s:
+                r_sub, _, is_b = decompose_checklist_subset_and_parallel(sub_s, par_s, known_insert_roots=known_roots)
+                eff_sub = _effective_subset_name(sub_s, par_s, r_sub, is_b)
+            else:
+                eff_sub = sub_s
             row_d = {
                 "card_number": cn_s,
-                "subset": str(sub_v or "Base").strip() or "Base",
+                "subset": eff_sub,
+                "raw_subset": sub_s,
                 "player": str(p_v or "").strip(),
                 "team": str(t_v or "").strip(),
                 "print_run": format_print_run(pr_v or ""),
@@ -205,6 +290,12 @@ def _fast_lookup_card_details(
     if subset_name:
         sub_low = str(subset_name).strip().lower()
         sub_match = next((h for h in hits if h["subset"].lower() == sub_low), None)
+        if sub_match is None:
+            target_canon = canonical_subset_key(subset_name, clean_set)
+            sub_match = next(
+                (h for h in hits if canonical_subset_key(h["subset"], clean_set) == target_canon),
+                None,
+            )
         if sub_match is not None:
             chosen = sub_match
 
@@ -229,14 +320,24 @@ def _get_batch_lock(b_dir: Path) -> threading.RLock:
 
 
 def write_manifest_csv_rows(man_p: Path, fieldnames: list[str], rows: list[dict[str, Any]]) -> None:
-    """Fast atomic CSV writer for `Batch_Inventory_Manifest.csv`."""
+    """Fast locked CSV writer for `Batch_Inventory_Manifest.csv` with RAM cache refresh."""
     buf = io.StringIO()
     writer = csv.DictWriter(buf, fieldnames=fieldnames, extrasaction="ignore")
     writer.writeheader()
     writer.writerows(rows)
     data = buf.getvalue().encode("utf-8-sig")
-    with _get_batch_lock(man_p.parent):
-        _fast_atomic_write_bytes(man_p, data)
+    _fast_locked_write_bytes(man_p, data)
+    try:
+        st = man_p.stat()
+        with _MANIFEST_MEM_CACHE_LOCK:
+            _MANIFEST_MEM_CACHE[str(man_p)] = (
+                st.st_mtime_ns,
+                st.st_size,
+                list(fieldnames),
+                [{k: ("" if v is None else str(v)) for k, v in r.items() if k in fieldnames} for r in rows],
+            )
+    except OSError:
+        pass
 
 
 def hydrate_card_dict(row: dict[str, Any], b_name: str, m_entry: Optional[dict[str, Any]]) -> dict[str, Any]:
@@ -449,11 +550,24 @@ def fast_deferred_batch_update(
                     price_or_grade_changed = True
                     break
 
-        # Apply incoming non-meta column values
-        has_identity_update = False
+        # Normalize incoming alias column keys (`Subset`/`Parallel` -> `Subset_Parallel`, etc.)
+        normalized_u: dict[str, Any] = {}
         for k, v in u_raw.items():
             if k in META_ONLY_UPDATE_KEYS:
                 continue
+            canon_k = _MANIFEST_COLUMN_ALIASES.get(k)
+            if canon_k and k not in fieldnames:
+                # Explicit canonical key wins if both canonical & alias were sent
+                if canon_k in u_raw and str(u_raw.get(canon_k) or "").strip():
+                    continue
+                normalized_u[canon_k] = v
+            else:
+                normalized_u[k] = v
+
+        # Apply incoming non-meta column values
+        has_identity_update = False
+        explicit_pr_in_payload = ("Print_Run" in normalized_u) or ("Print Run" in normalized_u)
+        for k, v in normalized_u.items():
             if k not in fieldnames:
                 fieldnames.append(k)
             val_s = "" if v is None else str(v)
@@ -503,15 +617,27 @@ def fast_deferred_batch_update(
             team_final = final_details["team"] or str(row.get("Team") or "").strip()
             if canonical_subset_key(final_sub, set_name) == "BASE":
                 pr_final = ""
+            elif final_details["print_run"]:
+                pr_final = final_details["print_run"]
+            elif explicit_pr_in_payload:
+                pr_final = format_print_run(row.get("Print_Run") or row.get("Print Run") or "")
+            elif any(vs.lower() == final_sub.lower() for vs in valid_subsets):
+                pr_final = ""
             else:
-                pr_final = final_details["print_run"] or format_print_run(row.get("Print_Run") or "")
+                pr_final = format_print_run(row.get("Print_Run") or "")
             attr_final = final_details.get("attributes") or str(row.get("Attributes") or "").strip()
 
             row["Subset_Parallel"] = final_sub
+            if "Subset" in fieldnames:
+                row["Subset"] = final_sub
+            if "Parallel" in fieldnames:
+                row["Parallel"] = final_sub
             row["Card_Number"] = f"#{cnum_final}" if cnum_final else ""
             row["Player"] = player_final
             row["Team"] = team_final
             row["Print_Run"] = pr_final
+            if "Print Run" in fieldnames:
+                row["Print Run"] = pr_final
             row["Attributes"] = attr_final
 
             for oc in override_cols:
@@ -1166,16 +1292,29 @@ def build_parallel_options_payload(
     plr_clean = str(player_hint or "").strip()
 
     if set_df is None or set_df.empty:
+        fb_sub = sub_clean or "Base"
+        fb_is_insert = bool(sub_clean and sub_clean.lower() != "base")
+        fb_def_par = "Base" if not fb_is_insert else ""
         return {
             "ok": True,
             "success": True,
             "set": set_name,
             "cardNumber": cn_clean,
-            "subsetRoot": sub_clean or "Base",
-            "defaultSubset": sub_clean or "Base",
-            "defaultParallel": "Base" if (not sub_clean or sub_clean.lower() == "base") else "",
-            "isInsertOnly": bool(sub_clean and sub_clean.lower() != "base"),
-            "parallels": [sub_clean or "Base"],
+            "subsetRoot": fb_sub,
+            "defaultSubset": fb_sub,
+            "defaultParallel": fb_def_par,
+            "isInsertOnly": fb_is_insert,
+            "parallels": [fb_sub],
+            "options": [
+                {
+                    "name": fb_sub,
+                    "subset": fb_sub,
+                    "parallel": fb_def_par or fb_sub,
+                    "subsetRoot": fb_sub,
+                    "isInsertOnly": fb_is_insert,
+                    "printRun": "",
+                }
+            ],
             "printRuns": {},
             "totalCount": 1,
         }
@@ -1242,6 +1381,17 @@ def build_parallel_options_payload(
     default_sub = "Base" if eff_is_base else chosen_root
     default_par = "Base" if eff_is_base else ""
     parallels_sorted = _sort_parallels_with_root_first(parallels_raw, default_sub)
+    options_list = [
+        {
+            "name": p_name,
+            "subset": p_name,
+            "parallel": default_par if p_name.lower() == default_sub.lower() else p_name,
+            "subsetRoot": chosen_root,
+            "isInsertOnly": not eff_is_base,
+            "printRun": print_runs.get(p_name, ""),
+        }
+        for p_name in parallels_sorted
+    ]
 
     return {
         "ok": True,
@@ -1253,6 +1403,7 @@ def build_parallel_options_payload(
         "defaultParallel": default_par,
         "isInsertOnly": not eff_is_base,
         "parallels": parallels_sorted,
+        "options": options_list,
         "printRuns": print_runs,
         "totalCount": len(parallels_sorted),
     }
@@ -1353,3 +1504,255 @@ def scan_commit_phase2_jobs(cache_system_dir: Path, limit: int = 20) -> list[dic
             "committed_sets": list(raw.get("committed_sets") or []),
         })
     return jobs
+
+
+def _is_path_within_roots(candidate: Path, roots: list[Path]) -> bool:
+    try:
+        cand_res = candidate.resolve()
+    except OSError:
+        return False
+    for r in roots:
+        try:
+            if cand_res.is_relative_to(r.resolve()):
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def _fallback_quarantine_or_delete_files(
+    raw_paths: list[Path],
+    batch_name: str,
+    *,
+    permanent_delete: bool = False,
+    quarantine_root: Path,
+) -> dict[str, Any]:
+    quarantined: list[str] = []
+    deleted: list[str] = []
+    dest_dir = quarantine_root / batch_name
+    if not permanent_delete:
+        dest_dir.mkdir(parents=True, exist_ok=True)
+    for src in raw_paths:
+        if not src.exists() or not src.is_file():
+            continue
+        if permanent_delete:
+            try:
+                src.unlink(missing_ok=True)
+                deleted.append(str(src))
+            except OSError:
+                pass
+        else:
+            target = dest_dir / src.name
+            if target.exists():
+                stem, suf = src.stem, src.suffix
+                idx = 1
+                while target.exists():
+                    target = dest_dir / f"{stem}__{idx}{suf}"
+                    idx += 1
+            try:
+                shutil.move(str(src), str(target))
+                quarantined.append(str(target))
+            except OSError:
+                pass
+    return {
+        "quarantined_files": quarantined,
+        "deleted_files": deleted,
+    }
+
+
+def delete_multifeed_from_batch(
+    batches_dir: Path,
+    batch_name: str,
+    sku: str,
+    *,
+    permanent_delete: bool = False,
+    allowed_raw_roots: Optional[list[Path]] = None,
+) -> tuple[int, dict[str, Any]]:
+    """
+    Removes a multifeed-flagged `sku` from `<batches_dir>/<batch_name>/Batch_Inventory_Manifest.csv`
+    and `batch_items_metadata.json`, quarantining (into `<batches_dir>/_Quarantine_Multifeeds/<batch_name>/`)
+    or deleting (when `permanent_delete=True`) associated batch/preview/raw image files.
+    """
+    b_name = str(batch_name or "").strip()
+    sku_s = str(sku or "").strip()
+    if not b_name or not sku_s:
+        return 400, {
+            "ok": False,
+            "success": False,
+            "error": "Both 'batch_name' and 'sku' are required.",
+        }
+
+    batches_root = Path(batches_dir)
+    b_dir = batches_root / b_name
+    try:
+        if not b_dir.resolve().is_relative_to(batches_root.resolve()):
+            return 403, {"ok": False, "success": False, "error": "Invalid batch path."}
+    except OSError:
+        return 400, {"ok": False, "success": False, "error": "Invalid batch path."}
+
+    man_p = b_dir / "Batch_Inventory_Manifest.csv"
+    if not b_dir.is_dir() or not man_p.is_file():
+        return 404, {
+            "ok": False,
+            "success": False,
+            "error": f"Batch manifest not found for '{b_name}'.",
+        }
+
+    raw_roots = [b_dir]
+    for r in allowed_raw_roots or []:
+        if r is not None:
+            raw_roots.append(Path(r))
+
+    meta_lock = (b_dir / "batch_items_metadata.json").with_suffix(".json.lock")
+    with _get_batch_lock(b_dir), interprocess_file_lock(meta_lock):
+        fieldnames, rows = read_manifest_csv_rows(man_p)
+        sku_up = sku_s.upper()
+        matched_rows = [r for r in rows if str(r.get("SKU") or "").strip().upper() == sku_up]
+        if not matched_rows:
+            return 404, {
+                "ok": False,
+                "success": False,
+                "error": f"SKU '{sku_s}' not found in batch '{b_name}'.",
+            }
+        kept_rows = [r for r in rows if str(r.get("SKU") or "").strip().upper() != sku_up]
+
+        items_meta = load_batch_items_metadata(b_dir)
+        m_entry = None
+        for k_m in list(items_meta.keys()):
+            if str(k_m).strip().upper() == sku_up:
+                m_entry = items_meta.pop(k_m)
+                break
+
+        # Collect paths still referenced by remaining items so shared raw files aren't removed
+        remaining_raw_refs: set[Path] = set()
+        for rem_val in items_meta.values():
+            if not isinstance(rem_val, dict):
+                continue
+            for rk in ("raw_front_path", "raw_back_path"):
+                rv = str(rem_val.get(rk) or "").strip()
+                if rv:
+                    try:
+                        remaining_raw_refs.add(Path(rv).resolve())
+                    except OSError:
+                        pass
+
+        candidate_paths: list[Path] = []
+        seen_resolved: set[Path] = set()
+
+        def _add_candidate(cand: Optional[Path], *, check_raw_ref: bool = False) -> None:
+            if cand is None:
+                return
+            try:
+                res_p = cand.resolve()
+            except OSError:
+                return
+            if not cand.is_file():
+                return
+            if not _is_path_within_roots(cand, raw_roots):
+                return
+            if check_raw_ref and res_p in remaining_raw_refs:
+                return
+            if res_p not in seen_resolved:
+                seen_resolved.add(res_p)
+                candidate_paths.append(cand)
+
+        for trow in matched_rows:
+            for col_f in ("Front_File", "Back_File", "Corners_File"):
+                fn = str(trow.get(col_f) or "").strip()
+                if fn:
+                    _add_candidate(b_dir / fn)
+
+        sku_file_re = re.compile(
+            rf"(?:_\[{re.escape(sku_up)}\]_|(?:^|_){re.escape(sku_up)}_)(?:F|B|C)\.[A-Za-z0-9]+$",
+            re.IGNORECASE,
+        )
+        for scan_dir in (b_dir, b_dir / "_previews"):
+            if not scan_dir.is_dir():
+                continue
+            for fp in scan_dir.iterdir():
+                if fp.is_file() and sku_file_re.search(fp.name):
+                    _add_candidate(fp)
+
+        if isinstance(m_entry, dict):
+            for pk in ("preview_f_path", "preview_b_path", "deferred_front_file", "deferred_back_file"):
+                pv = str(m_entry.get(pk) or "").strip()
+                if pv:
+                    p_cand = Path(pv) if Path(pv).is_absolute() else (b_dir / pv.lstrip("/\\"))
+                    _add_candidate(p_cand)
+            for rk in ("raw_front_path", "raw_back_path"):
+                rv = str(m_entry.get(rk) or "").strip()
+                if rv:
+                    p_cand = Path(rv) if Path(rv).is_absolute() else (b_dir / rv.lstrip("/\\"))
+                    _add_candidate(p_cand, check_raw_ref=True)
+
+        quarantine_root = batches_root / "_Quarantine_Multifeeds"
+        q_res: dict[str, Any] = {}
+        try:
+            from Core.multifeed_detector import quarantine_or_delete_multifeed_files
+
+            q_res = quarantine_or_delete_multifeed_files(
+                candidate_paths,
+                b_name,
+                permanent_delete=bool(permanent_delete),
+                quarantine_root=quarantine_root,
+            ) or {}
+        except ImportError:
+            q_res = _fallback_quarantine_or_delete_files(
+                candidate_paths,
+                b_name,
+                permanent_delete=bool(permanent_delete),
+                quarantine_root=quarantine_root,
+            )
+
+        quarantined_files = list(
+            q_res.get("quarantined_files")
+            or q_res.get("moved")
+            or q_res.get("files")
+            or []
+        )
+        deleted_files = list(
+            q_res.get("deleted_files")
+            or q_res.get("deleted")
+            or ([] if not permanent_delete else [])
+        )
+
+        # Update manifest and metadata atomically
+        if not fieldnames:
+            fieldnames = list(matched_rows[0].keys())
+        write_manifest_csv_rows(man_p, fieldnames, kept_rows)
+        save_batch_items_metadata(b_dir, items_meta)
+
+        # Mark .processed_pdfs.json so batch resume won't re-ingest deleted multifeed scans
+        cp_file = b_dir / ".processed_pdfs.json"
+        if cp_file.is_file():
+            try:
+                cp_data = json.loads(cp_file.read_text(encoding="utf-8-sig"))
+                if isinstance(cp_data, dict):
+                    changed_cp = False
+                    for k_pdf, v_sku in list(cp_data.items()):
+                        if str(v_sku).strip().upper() == sku_up:
+                            cp_data[k_pdf] = f"DELETED_MULTIFEED_{sku_s}"
+                            changed_cp = True
+                    if changed_cp:
+                        _fast_atomic_write_bytes(
+                            cp_file,
+                            json.dumps(cp_data, indent=2).encode("utf-8"),
+                        )
+            except Exception:
+                pass
+
+    remaining_cards = [
+        hydrate_card_dict(r, b_name, items_meta.get(str(r.get("SKU") or "").strip()))
+        for r in kept_rows
+    ]
+    return 200, {
+        "ok": True,
+        "success": True,
+        "sku": sku_s,
+        "batch_name": b_name,
+        "permanent_delete": bool(permanent_delete),
+        "quarantined_files": quarantined_files,
+        "deleted_files": deleted_files,
+        "remaining_count": len(kept_rows),
+        "cards": remaining_cards,
+    }

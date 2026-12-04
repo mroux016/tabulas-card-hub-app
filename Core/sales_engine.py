@@ -2553,6 +2553,98 @@ def stage_listing_upload_images(
     }
 
 
+def _fetch_live_fallback_comp_candidates(source: dict, search_url: str, card_dict: dict, timeout: float = 6.0) -> list[dict]:
+    """
+    Polite, bounded-timeout live HTML candidate extractor for secondary comp providers
+    (`ebay_sold`, `130point`, `psa_price_guide`) when live SportsCardsPro is uncomped.
+    Never raises; every candidate is still strictly filtered through `validate_comp_candidate`.
+    """
+    src_id = str((source or {}).get("id") or "").strip().lower()
+    if not search_url or src_id in ("sportscardspro", "card_ladder", "pwcc_fanatics"):
+        return []
+    try:
+        import requests
+        from bs4 import BeautifulSoup
+    except Exception:
+        return []
+
+    headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+        ),
+        "Accept": "text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8",
+        "Accept-Language": "en-US,en;q=0.9",
+    }
+    try:
+        resp = requests.get(search_url, headers=headers, timeout=timeout)
+    except Exception:
+        return []
+    if int(getattr(resp, "status_code", 0) or 0) != 200:
+        return []
+    html_text = str(getattr(resp, "text", "") or "")
+    if not html_text.strip():
+        return []
+
+    soup = BeautifulSoup(html_text, "html.parser")
+    out: list[dict] = []
+
+    def _parse_first_usd(txt: str) -> float:
+        m_p = re.search(r"\$\s*([0-9][0-9,]*(?:\.\d{1,2})?)", str(txt or ""))
+        return _safe_float(m_p.group(1), 0.0) if m_p else 0.0
+
+    # 1. eBay Sold listings (`.s-item` / `.s-card`)
+    for item in soup.select("li.s-item, div.s-item__wrapper, div.s-card"):
+        title_el = item.select_one(".s-item__title, .s-card__title, h3")
+        price_el = item.select_one(".s-item__price, .s-card__price")
+        if title_el is None or price_el is None:
+            continue
+        raw_t = re.sub(r"^\s*New\s+Listing\s*", "", title_el.get_text(" ", strip=True), flags=re.IGNORECASE).strip()
+        if not raw_t or raw_t.lower() in ("shop on ebay", "results matching fewer words"):
+            continue
+        p_val = _parse_first_usd(price_el.get_text(" ", strip=True))
+        if p_val <= 0.0:
+            continue
+        link_el = item.select_one("a.s-item__link[href], a[href]")
+        date_el = item.select_one(".s-item__caption--signal, .s-item__ended-date, .POSITIVE")
+        out.append({
+            "title": raw_t,
+            "price": p_val,
+            "url": str(link_el.get("href") or "").split("?")[0] if link_el else "",
+            "date": date_el.get_text(" ", strip=True) if date_el else "",
+        })
+        if len(out) >= 40:
+            return out
+
+    # 2. Generic completed-sales / auction price table rows (`130point`, `psa_price_guide`, custom)
+    for tr in soup.find_all("tr"):
+        tds = tr.find_all("td")
+        if len(tds) < 2:
+            continue
+        row_txt = tr.get_text(" ", strip=True)
+        p_val = _parse_first_usd(row_txt)
+        if p_val <= 0.0:
+            continue
+        best_title = ""
+        for td in tds:
+            t_cand = td.get_text(" ", strip=True)
+            if len(t_cand) > len(best_title) and not re.fullmatch(r"[\$\d,.\s\-/]+", t_cand):
+                best_title = t_cand
+        if len(best_title) < 6:
+            continue
+        a_el = tr.find("a", href=True)
+        out.append({
+            "title": best_title,
+            "price": p_val,
+            "url": str(a_el.get("href") or "").strip() if a_el else "",
+            "date": "",
+        })
+        if len(out) >= 40:
+            break
+
+    return out
+
+
 def refresh_single_card_valuation(
     card: dict,
     *,
@@ -2633,12 +2725,27 @@ def refresh_single_card_valuation(
     enabled_sources = [s for s in source_list if isinstance(s, dict) and s.get("enabled", True)]
     enabled_sources.sort(key=lambda s: (int(s.get("priority", 9999)), str(s.get("id") or "")))
 
+    raw_prices: list[float] = []
+    psa_prices: list[float] = []
+    bgs_prices: list[float] = []
+    target_graded_prices: list[float] = []
+
+    matched_comps: list[dict] = []
+    rejected_comps: list[dict] = []
+    sources_checked: list[dict] = []
+    contributing_sources: list[str] = []
+    per_source_prices: dict[str, dict[str, Any]] = {}
+    scp_already_checked = False
+    scp_direct_url_seed = ""
+    scp_matched_title_seed = ""
+
     # Live hardened SportsCardsPro path when explicitly opted in and no custom fetcher injected
     if fetcher is None and allow_live_scp:
         scp_enabled = (sources is None) or any(
             str(s.get("id") or "").strip().lower() == "sportscardspro" for s in enabled_sources
         )
         if scp_enabled:
+            scp_already_checked = True
             scp_kwargs: dict[str, Any] = {
                 "set_name": set_val,
                 "subset_name": subset_val,
@@ -2707,20 +2814,6 @@ def refresh_single_card_valuation(
                     "comp_count": len(comps_used),
                 }
 
-            if direct_url or comps_used or active_value is not None:
-                try:
-                    upsert_card_provenance(
-                        comp_key,
-                        source_quotes,
-                        comps_used,
-                        card_key=card_key,
-                        matched_title=matched_title,
-                        direct_url=direct_url,
-                        match_kind=match_kind,
-                    )
-                except Exception:
-                    pass
-
             matched_comps_scp = [
                 {
                     "source_id": "sportscardspro",
@@ -2735,10 +2828,6 @@ def refresh_single_card_valuation(
                 }
                 for c in comps_used
             ]
-
-            primary_source = str(scp_res.get("Valuation_Source") or "").strip()
-            if not primary_source:
-                primary_source = "SportsCardsPro" if active_value is not None else "Uncomped"
 
             scp_src_cfg = next(
                 (s for s in enabled_sources if str(s.get("id") or "").strip().lower() == "sportscardspro"),
@@ -2758,40 +2847,59 @@ def refresh_single_card_valuation(
                 }
             ]
 
-            return {
-                "raw_value": raw_value,
-                "psa_value": psa_value,
-                "bgs_value": bgs_value,
-                "psa_9_value": psa_9_value,
-                "psa_10_value": psa_10_value,
-                "bgs_9_5_value": bgs_9_5_value,
-                "active_value": active_value,
-                "value_kind": value_kind,
-                "source": primary_source,
-                "direct_url": direct_url,
-                "matched_title": matched_title,
-                "match_kind": match_kind,
-                "comps_used": comps_used,
-                "source_quotes": source_quotes,
-                "matched_comps": matched_comps_scp,
-                "rejected_comps": [],
-                "sources_checked": sources_checked_scp,
-                "refreshed_at": ref_iso,
-            }
+            if active_value is not None:
+                if direct_url or comps_used or active_value is not None:
+                    try:
+                        upsert_card_provenance(
+                            comp_key,
+                            source_quotes,
+                            comps_used,
+                            card_key=card_key,
+                            matched_title=matched_title,
+                            direct_url=direct_url,
+                            match_kind=match_kind,
+                        )
+                    except Exception:
+                        pass
+                primary_source = str(scp_res.get("Valuation_Source") or "").strip() or "SportsCardsPro"
+                return {
+                    "raw_value": raw_value,
+                    "psa_value": psa_value,
+                    "bgs_value": bgs_value,
+                    "psa_9_value": psa_9_value,
+                    "psa_10_value": psa_10_value,
+                    "bgs_9_5_value": bgs_9_5_value,
+                    "active_value": active_value,
+                    "value_kind": value_kind,
+                    "source": primary_source,
+                    "direct_url": direct_url,
+                    "matched_title": matched_title,
+                    "match_kind": match_kind,
+                    "comps_used": comps_used,
+                    "source_quotes": source_quotes,
+                    "matched_comps": matched_comps_scp,
+                    "rejected_comps": [],
+                    "sources_checked": sources_checked_scp,
+                    "refreshed_at": ref_iso,
+                }
 
-    raw_prices: list[float] = []
-    psa_prices: list[float] = []
-    bgs_prices: list[float] = []
-    target_graded_prices: list[float] = []
-
-    matched_comps: list[dict] = []
-    rejected_comps: list[dict] = []
-    sources_checked: list[dict] = []
-    contributing_sources: list[str] = []
-    per_source_prices: dict[str, dict[str, Any]] = {}
+            # SCP was uncomped for active_value — carry forward partial SCP telemetry and continue fallback chain
+            sources_checked.extend(sources_checked_scp)
+            matched_comps.extend(matched_comps_scp)
+            per_source_prices.update(source_quotes)
+            scp_direct_url_seed = direct_url
+            scp_matched_title_seed = matched_title
+            if raw_value is not None:
+                raw_prices.append(raw_value)
+            if psa_value is not None:
+                psa_prices.append(psa_value)
+            if bgs_value is not None:
+                bgs_prices.append(bgs_value)
 
     for src in enabled_sources:
         src_id = str(src.get("id") or "").strip()
+        if scp_already_checked and src_id.lower() == "sportscardspro":
+            continue
         src_name = str(src.get("name") or src_id).strip()
         supports_raw = bool(src.get("supports_raw", True))
         supports_graded = bool(src.get("supports_graded", True))
@@ -2801,6 +2909,15 @@ def refresh_single_card_valuation(
         if not graded and not supports_raw and not supports_graded:
             continue
 
+        if fetcher is None and allow_live_scp:
+            has_live_active = bool(
+                (psa_prices if target_grader == "PSA" else bgs_prices if target_grader == "BGS" else target_graded_prices)
+                if graded
+                else raw_prices
+            )
+            if has_live_active:
+                break
+
         search_url = build_source_search_url(src, card_dict)
         candidates: list[dict] = []
         fetch_error = ""
@@ -2809,6 +2926,11 @@ def refresh_single_card_valuation(
                 fetched = fetcher(src, search_url, card_dict)
                 if isinstance(fetched, list):
                     candidates = [c for c in fetched if isinstance(c, dict)]
+            except Exception as exc:
+                fetch_error = str(exc)
+        elif allow_live_scp:
+            try:
+                candidates = _fetch_live_fallback_comp_candidates(src, search_url, card_dict)
             except Exception as exc:
                 fetch_error = str(exc)
 
@@ -2965,17 +3087,17 @@ def refresh_single_card_valuation(
         }
         for m in matched_comps
     ]
-    direct_url = next((q["direct_url"] for q in per_source_prices.values() if q.get("direct_url")), "")
+    direct_url = next((q["direct_url"] for q in per_source_prices.values() if q.get("direct_url")), "") or scp_direct_url_seed
     match_kind = "VERIFIED_MEDIAN" if comps_used else ""
 
-    if comps_used or active_value is not None:
+    if direct_url or comps_used or active_value is not None:
         try:
             upsert_card_provenance(
                 comp_key,
                 per_source_prices,
                 comps_used,
                 card_key=card_key,
-                matched_title="",
+                matched_title=scp_matched_title_seed,
                 direct_url=direct_url,
                 match_kind=match_kind,
             )
@@ -2994,7 +3116,7 @@ def refresh_single_card_valuation(
         "value_kind": value_kind,
         "source": primary_source,
         "direct_url": direct_url,
-        "matched_title": "",
+        "matched_title": scp_matched_title_seed,
         "match_kind": match_kind,
         "comps_used": comps_used,
         "source_quotes": per_source_prices,

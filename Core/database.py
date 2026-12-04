@@ -416,6 +416,32 @@ _CACHED_CHECKLIST_TUPLE = None
 _CACHED_CHECKLIST_MTIME = None
 
 
+def invalidate_master_checklist_cache(delete_disk_cache: bool = True) -> None:
+    """Invalidates in-RAM and binary pickle Master Checklist caches across `Core.database` and `Core.scope_filters`."""
+    global _CACHED_CHECKLIST_TUPLE, _CACHED_CHECKLIST_MTIME
+    _CACHED_CHECKLIST_TUPLE = None
+    _CACHED_CHECKLIST_MTIME = None
+    if delete_disk_cache:
+        import Core.config as _cfg_live
+
+        cand_caches = [CHECKLIST_CACHE_FILE, getattr(_cfg_live, "CHECKLIST_CACHE_FILE", CHECKLIST_CACHE_FILE)]
+        live_base = _cfg_live.get_live_base_dir()
+        cand_caches.append(live_base / "Cache" / "Checklists" / "master_checklist_cache_v18.pkl")
+        for cp in cand_caches:
+            try:
+                p_obj = Path(cp)
+                if p_obj.is_file():
+                    p_obj.unlink()
+            except Exception:
+                pass
+    try:
+        from Core.scope_filters import clear_scope_filter_caches
+
+        clear_scope_filter_caches()
+    except Exception:
+        pass
+
+
 def load_master_checklist(
     checklist_path: Path = CHECKLIST_PATH,
     force_reload: bool = False,
@@ -952,7 +978,15 @@ def set_inventory_print_label(
     else:
         raise ValueError(f"Invalid print_label value '{print_label}'; expected 'Yes' or 'No'.")
 
-    sku_set = {str(s).strip() for s in (skus or []) if str(s or "").strip()}
+    sku_set: set[str] = set()
+    for s in (skus or []):
+        s_clean = str(s or "").strip()
+        if not s_clean:
+            continue
+        sku_set.add(s_clean)
+        if s_clean.isdigit():
+            sku_set.add(s_clean.zfill(7))
+            sku_set.add(str(int(s_clean)))
 
     def _parse_opt_int(val) -> Optional[int]:
         if val is None or str(val).strip() == "":
@@ -1335,19 +1369,75 @@ def assign_missing_skus(df: pd.DataFrame) -> pd.DataFrame:
     return out
 
 
+_EMBEDDED_BRACKET_SKU_RE = re.compile(r"\[(\d{5,12})\]")
+_EMBEDDED_PLAIN_SKU_SIDE_RE = re.compile(r"(?:^|_)(\d{5,12})_([FBC])\.[A-Za-z0-9]+$", re.IGNORECASE)
+
+
+def _skus_equal(sku_a: str, sku_b: str) -> bool:
+    a = str(sku_a or "").strip()
+    b = str(sku_b or "").strip()
+    if not a or not b:
+        return False
+    if a == b:
+        return True
+    if a.isdigit() and b.isdigit():
+        return int(a) == int(b)
+    return False
+
+
+def _extract_embedded_skus_from_filename(path_or_name: Path | str) -> list[str]:
+    """Extracts all explicit `[digits]` or `_digits_{F|B|C}` SKU tokens embedded in a card image filename."""
+    fn = Path(str(path_or_name or "")).name
+    if not fn:
+        return []
+    found: list[str] = []
+    parsed = parse_unified_card_filename(fn)
+    if isinstance(parsed, dict) and not parsed.get("is_template"):
+        id_tag = str(parsed.get("id_tag") or "").strip()
+        if id_tag.isdigit():
+            found.append(id_tag)
+    for m_tok in _EMBEDDED_BRACKET_SKU_RE.findall(fn):
+        if m_tok not in found:
+            found.append(m_tok)
+    m_plain = _EMBEDDED_PLAIN_SKU_SIDE_RE.search(fn)
+    if m_plain and m_plain.group(1) not in found:
+        found.append(m_plain.group(1))
+    return found
+
+
+def _file_allowed_for_sku(path_or_name: Path | str, row_sku: str) -> bool:
+    """
+    HARD GUARD: If a filename embeds ANY `[OTHER_SKU]` token that differs from `row_sku`,
+    returns False so `sync_inventory_copy_numbers_and_files` NEVER matches, claims, or
+    renames another SKU's image file onto `row_sku`.
+    """
+    target_sku = str(row_sku or "").strip()
+    embedded = _extract_embedded_skus_from_filename(path_or_name)
+    if not embedded:
+        return True
+    if not target_sku:
+        return False
+    return all(_skus_equal(tok, target_sku) for tok in embedded)
+
+
 def _index_reviewed_cards_by_sku(*, include_corner_sheets: bool = True) -> dict[tuple[str, str], Path]:
     """Builds a fast lookup {(sku_str, side_tag): Path} across all image files (.jpg/.jpeg/.png) in _Cards."""
     index_map: dict[tuple[str, str], Path] = {}
     if not REVIEWED_CARDS_DIR.exists():
         return index_map
-    pat = re.compile(r"_\[(\d{7})\]_([FBC])\.(?:jpe?g|png)$", re.IGNORECASE)
+    pat = re.compile(r"_\[(\d{5,12})\]_([FBC])\.(?:jpe?g|png)$", re.IGNORECASE)
     for p in iter_reviewed_card_images(REVIEWED_CARDS_DIR, skip_corner_sheets=not include_corner_sheets):
         m = pat.search(p.name)
         if m:
-            key = (m.group(1), m.group(2).upper())
-            existing = index_map.get(key)
-            if existing is None or (p.suffix.lower() == ".png" and existing.suffix.lower() != ".png"):
-                index_map[key] = p
+            raw_sk = m.group(1)
+            side_u = m.group(2).upper()
+            if not _file_allowed_for_sku(p.name, raw_sk):
+                continue
+            for sk_var in ({raw_sk, f"{int(raw_sk):07d}"} if raw_sk.isdigit() else {raw_sk}):
+                key = (sk_var, side_u)
+                existing = index_map.get(key)
+                if existing is None or (p.suffix.lower() == ".png" and existing.suffix.lower() != ".png"):
+                    index_map[key] = p
     return index_map
 
 
@@ -1358,28 +1448,32 @@ def _locate_card_image_in_repository(
     candidate_sets: list[str],
     sku_file_index: dict[tuple[str, str], Path],
 ) -> Optional[Path]:
-    """Finds a physical card image (.jpg/.jpeg/.png) in _Cards by exact set folder path or by 7-digit SKU."""
-    if old_filename:
+    """
+    Finds a physical card image (.jpg/.jpeg/.png) in _Cards by exact set folder path or by SKU,
+    strictly rejecting any candidate file whose filename embeds a DIFFERENT `[OTHER_SKU]` token.
+    """
+    if old_filename and _file_allowed_for_sku(old_filename, sku_str):
         old_p = Path(old_filename)
         old_suf = old_p.suffix.lower()
         for s_name in candidate_sets:
             if not s_name:
                 continue
             s_dir = REVIEWED_CARDS_DIR / sanitize_filename_part(s_name)
-            cand_p = s_dir / old_filename
-            if cand_p.exists():
+            cand_p = s_dir / old_p.name
+            if cand_p.exists() and _file_allowed_for_sku(cand_p.name, sku_str):
                 return cand_p
             if old_suf in _CARD_IMAGE_EXTENSIONS:
                 for alt_ext in (".png", ".jpg", ".jpeg"):
                     if alt_ext == old_suf:
                         continue
                     alt_p = s_dir / f"{old_p.stem}{alt_ext}"
-                    if alt_p.exists():
+                    if alt_p.exists() and _file_allowed_for_sku(alt_p.name, sku_str):
                         return alt_p
-    if (sku_str, side_tag.upper()) in sku_file_index:
-        p = sku_file_index[(sku_str, side_tag.upper())]
-        if p.exists():
-            return p
+    for sk_key in ({sku_str, f"{int(sku_str):07d}"} if str(sku_str or "").isdigit() else {sku_str}):
+        if (sk_key, side_tag.upper()) in sku_file_index:
+            p = sku_file_index[(sk_key, side_tag.upper())]
+            if p.exists() and _file_allowed_for_sku(p.name, sku_str):
+                return p
     return None
 
 
@@ -1543,9 +1637,19 @@ def sync_inventory_copy_numbers_and_files(
         old_set = normalize_set_name(prev_row.get("Set", set_name))
         old_sub = str(prev_row.get("Subset", sub_name)).strip() or "Base"
         old_cnum = str(prev_row.get("Card Number", cnum_str)).strip().lstrip("#") or "0"
-        old_f = str(prev_row.get("Front_File") or row.get("Front_File") or "").strip()
-        old_b = str(prev_row.get("Back_File") or row.get("Back_File") or "").strip()
-        old_c = str(prev_row.get("Corners_File") or row.get("Corners_File") or "").strip()
+        old_f_raw = str(prev_row.get("Front_File") or row.get("Front_File") or "").strip()
+        old_b_raw = str(prev_row.get("Back_File") or row.get("Back_File") or "").strip()
+        old_c_raw = str(prev_row.get("Corners_File") or row.get("Corners_File") or "").strip()
+        # HARD GUARD: Strip any foreign `[OTHER_SKU]` file reference before locating or renaming
+        old_f = old_f_raw if _file_allowed_for_sku(old_f_raw, sku_str) else ""
+        old_b = old_b_raw if _file_allowed_for_sku(old_b_raw, sku_str) else ""
+        old_c = old_c_raw if _file_allowed_for_sku(old_c_raw, sku_str) else ""
+        if old_f_raw and not old_f:
+            out.at[idx, "Front_File"] = ""
+        if old_b_raw and not old_b:
+            out.at[idx, "Back_File"] = ""
+        if old_c_raw and not old_c:
+            out.at[idx, "Corners_File"] = ""
 
         # Re-resolve Set Library reference template paths whenever card identity changes
         if prev_row and (old_set != set_name or old_sub != sub_name or old_cnum != cnum_str):
@@ -1553,7 +1657,14 @@ def sync_inventory_copy_numbers_and_files(
             out.at[idx, "Matched_Template_Front"] = tmpl_ref.get("front_rel", "")
             out.at[idx, "Matched_Template_Back"] = tmpl_ref.get("back_rel", "")
 
-        has_linked_files = bool(old_f or old_b or old_c or (sku_str, "F") in sku_file_index)
+        has_linked_files = bool(
+            old_f
+            or old_b
+            or old_c
+            or (sku_str, "F") in sku_file_index
+            or (sku_str, "B") in sku_file_index
+            or (sku_str, "C") in sku_file_index
+        )
         if not has_linked_files:
             continue
 
@@ -1579,6 +1690,9 @@ def sync_inventory_copy_numbers_and_files(
             (src_c, new_c, "C"),
         ):
             if src_path is not None and src_path.exists():
+                # HARD GUARD: Never claim or rename a disk file tagged with a different SKU!
+                if not _file_allowed_for_sku(src_path.name, sku_str):
+                    continue
                 target_set_dir.mkdir(parents=True, exist_ok=True)
                 dst_path = target_set_dir / new_fname
                 if src_path.resolve() != dst_path.resolve():
@@ -1597,13 +1711,13 @@ def sync_inventory_copy_numbers_and_files(
         if card_renamed or (old_f, old_b, old_c) != (new_f, new_b, new_c):
             renamed_sets_count += 1
 
-        if old_f or (sku_str, "F") in sku_file_index:
+        if src_f is not None or old_f or (sku_str, "F") in sku_file_index:
             out.at[idx, "Front_File"] = new_f
-        if old_b or (sku_str, "B") in sku_file_index:
+        if src_b is not None or old_b or (sku_str, "B") in sku_file_index:
             out.at[idx, "Back_File"] = new_b
         if is_card_graded(row):
             out.at[idx, "Corners_File"] = ""
-        elif old_c or (sku_str, "C") in sku_file_index:
+        elif src_c is not None or old_c or (sku_str, "C") in sku_file_index:
             out.at[idx, "Corners_File"] = new_c
 
     out = normalize_print_label_df(out)

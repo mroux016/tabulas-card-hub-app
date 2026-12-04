@@ -245,7 +245,10 @@ class TargetedFixesTests(unittest.TestCase):
                 self.assertEqual(row1["Front_File"], new_f)
                 self.assertEqual(row1["Back_File"], new_b)
                 self.assertEqual(row1["Corners_File"], new_c)
-                self.assertEqual(row1["Label_Printed"], "False")
+                # Label only prints SKU/QR (not player), so already-printed labels stay printed ('Print Label' == 'No')
+                self.assertEqual(row1["Label_Printed"], "True")
+                if "Print Label" in row1.index:
+                    self.assertEqual(row1["Print Label"], "No")
                 # Excluded SKU-0002 remains untouched
                 self.assertEqual(row2["Player"], "Ronald Acuna Jr.")
                 self.assertTrue((set_dir / old2_f).exists())

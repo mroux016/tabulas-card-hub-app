@@ -209,7 +209,7 @@ def list_resumable_checkpoints(
     *,
     logs_dir: Optional[Path | str] = None,
 ) -> list[dict[str, Any]]:
-    """Return all active (non-completed) resumable checkpoints, newest first."""
+    """Return all active resumable checkpoints (`status == 'resumable'`), newest first."""
     cp_dir = get_checkpoints_dir(logs_dir=logs_dir)
     if not cp_dir.exists() or not cp_dir.is_dir():
         return []
@@ -221,7 +221,8 @@ def list_resumable_checkpoints(
             data = json.loads(p.read_text(encoding="utf-8-sig"))
             if not isinstance(data, dict):
                 continue
-            if str(data.get("status") or "resumable").lower() == "completed":
+            status_norm = str(data.get("status") or "resumable").strip().lower()
+            if status_norm != "resumable":
                 continue
             if not data.get("checkpoint_id"):
                 stem = p.stem
@@ -242,6 +243,31 @@ def list_resumable_checkpoints(
             continue
     out.sort(key=lambda r: (float(r.get("saved_epoch") or 0.0), str(r.get("saved_at") or "")), reverse=True)
     return out
+
+
+def mark_checkpoint_resumed(
+    checkpoint_id: str,
+    *,
+    logs_dir: Optional[Path | str] = None,
+) -> bool:
+    """
+    Atomically mark a checkpoint as `"resumed"` with `"resumed_at"` timestamp so it is
+    immediately excluded from `list_resumable_checkpoints()` while keeping `completed_keys`
+    and `payload` on disk for the resumed worker until `mark_checkpoint_completed()` runs.
+    """
+    if not str(checkpoint_id or "").strip():
+        return False
+    cp_path = get_checkpoint_path(checkpoint_id, logs_dir=logs_dir)
+    if not cp_path.exists() or not cp_path.is_file():
+        return False
+    existing = load_job_checkpoint(checkpoint_id, logs_dir=logs_dir)
+    if existing is None:
+        return False
+    existing["status"] = "resumed"
+    existing["resumed_at"] = datetime.now().isoformat(timespec="seconds")
+    existing["resumed_epoch"] = round(time.time(), 3)
+    _cfg.atomic_write_text(cp_path, json.dumps(existing, indent=2, ensure_ascii=False), encoding="utf-8")
+    return True
 
 
 def mark_checkpoint_completed(

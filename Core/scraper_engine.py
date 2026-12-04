@@ -2892,6 +2892,34 @@ def _normalize_and_deduplicate_directory_df(df: pd.DataFrame) -> tuple[pd.DataFr
 
     before_cnt = len(df)
     work = df.copy()
+    # Map common header aliases ("Set Name", "Set", "URL", "Set_ID", etc.) before ensuring canonical columns
+    alias_map = {
+        "Set_Name": ("Set Name", "Set", "set_name", "Title"),
+        "TCDB_URL": ("URL", "Url", "url", "tcdb_url", "Set_URL", "Set URL"),
+        "SID": ("Set_ID", "Set ID", "sid", "tcdb_sid"),
+        "Folder_Name": ("Folder Name", "folder_name"),
+        "Release_Date": ("Release Date", "release_date"),
+        "Release_Status": ("Release Status", "release_status"),
+        "Image_Pct": ("Image Pct", "image_pct"),
+        "Last_Crawled": ("Last Crawled", "last_crawled"),
+        "Year": ("year",),
+        "Sport": ("sport",),
+        "Manufacturer": ("manufacturer", "Brand"),
+        "Category": ("category",),
+    }
+    for canon_col, aliases in alias_map.items():
+        if canon_col not in work.columns:
+            for al in aliases:
+                if al in work.columns:
+                    work[canon_col] = work[al]
+                    break
+        else:
+            for al in aliases:
+                if al in work.columns:
+                    empty_mask = work[canon_col].astype(str).str.strip() == ""
+                    if empty_mask.any():
+                        work.loc[empty_mask, canon_col] = work.loc[empty_mask, al]
+
     for c in MASTER_DIRECTORY_COLUMNS:
         if c not in work.columns:
             work[c] = ""
@@ -2967,14 +2995,25 @@ def _normalize_and_deduplicate_directory_df(df: pd.DataFrame) -> tuple[pd.DataFr
 
 def load_tcdb_master_directory() -> pd.DataFrame:
     ensure_directories()
-    if not MASTER_DIRECTORY_FILE.exists():
+
+    def _seed_from_tracked() -> pd.DataFrame:
         trk = load_tracked_sets_meta(prioritize=False)
         rows = []
         for u, m in trk.items():
-            sid_s = extract_tcdb_sid(u)
-            yr_s = str(m.get("year") or "2026")
-            sp_s = m.get("sport", "Baseball")
-            s_name = canonicalize_checklist_set_title(m.get("folder_name", "").replace("_", " "))
+            m = m if isinstance(m, dict) else {}
+            url_s = str(m.get("url") or m.get("tcdb_url") or (u if str(u).lower().startswith("http") else "")).strip()
+            sid_s = canonical_tcdb_sid(sid=m.get("sid") or m.get("SID"), url=url_s or u)
+            yr_s = str(m.get("year") or "2026").strip()
+            sp_s = str(m.get("sport") or "Baseball").strip() or "Baseball"
+            raw_title = (
+                m.get("checklist_set_name")
+                or m.get("set_name")
+                or str(m.get("folder_name") or "").replace("_", " ")
+                or (str(u) if not str(u).lower().startswith("http") else "")
+            )
+            s_name = canonicalize_checklist_set_title(str(raw_title).strip())
+            if not s_name:
+                continue
             rel_iso = normalize_release_date(str(m.get("release_date") or ""))
             rel_unrel = str(m.get("release_status") or "").strip().lower() == "pre-release"
             rows.append({
@@ -2983,21 +3022,33 @@ def load_tcdb_master_directory() -> pd.DataFrame:
                 "Era": _year_to_era_bucket(yr_s),
                 "Sport": sp_s,
                 "Set_Name": s_name,
-                "Manufacturer": _infer_manufacturer(s_name, url=u, existing_mfg=m.get("manufacturer", "")),
+                "Manufacturer": _infer_manufacturer(s_name, url=url_s, existing_mfg=m.get("manufacturer", "")),
                 "Category": "Major Releases",
                 "Release_Date": rel_iso,
                 "Release_Status": "Pre-Release" if is_pre_release_set(rel_iso, is_unreleased_flag=rel_unrel) else "",
                 "Image_Pct": "100%",
                 "Folder_Name": canonicalize_set_folder_name(s_name, sport=sp_s, year=yr_s),
-                "TCDB_URL": u,
+                "TCDB_URL": url_s,
                 "Last_Crawled": datetime.now().strftime("%Y-%m-%d"),
             })
-        df, _ = _normalize_and_deduplicate_directory_df(pd.DataFrame(rows, columns=MASTER_DIRECTORY_COLUMNS))
+        df_s, _ = _normalize_and_deduplicate_directory_df(pd.DataFrame(rows, columns=MASTER_DIRECTORY_COLUMNS))
+        return df_s
+
+    if not MASTER_DIRECTORY_FILE.exists():
+        df = _seed_from_tracked()
         df.to_csv(MASTER_DIRECTORY_FILE, index=False, encoding="utf-8-sig")
         return df
     try:
         raw_df = pd.read_csv(MASTER_DIRECTORY_FILE, dtype=str, keep_default_na=False)
         clean_df, removed_cnt = _normalize_and_deduplicate_directory_df(raw_df)
+        if clean_df.empty:
+            seeded_df = _seed_from_tracked()
+            if not seeded_df.empty:
+                if len(raw_df) == 0:
+                    seeded_df.to_csv(MASTER_DIRECTORY_FILE, index=False, encoding="utf-8-sig")
+                return seeded_df[MASTER_DIRECTORY_COLUMNS]
+            # Never destructively overwrite a non-empty directory CSV on disk with 0 rows!
+            return clean_df[MASTER_DIRECTORY_COLUMNS]
         if removed_cnt > 0:
             clean_df.to_csv(MASTER_DIRECTORY_FILE, index=False, encoding="utf-8-sig")
         return clean_df[MASTER_DIRECTORY_COLUMNS]
@@ -5068,6 +5119,16 @@ def sync_set_library_download_status(
         master_df = pd.concat(dfs_all, ignore_index=True).drop_duplicates(
             subset=["Set", "Subset", "Card Number", "Player", "TCDB_CID"], keep="first"
         )
+        try:
+            from Core.checklist_cleaner import apply_auto_clean_to_dataframe
+
+            master_df, _ = apply_auto_clean_to_dataframe(
+                master_df,
+                quarantine_path=CHECKLIST_PATH.parent / "Master_Checklist_Quarantine.csv",
+                log_fn=log_msg,
+            )
+        except Exception as _ac_err:
+            log_msg(f"  [!] Auto-clean skipped during Master_Checklist rebuild: {_ac_err}")
         with interprocess_file_lock(CHECKLIST_PATH.with_suffix(".csv.lock")):
             atomic_write_bytes(
                 CHECKLIST_PATH,
@@ -5499,6 +5560,17 @@ def _merge_set_checklist_into_master(set_df: pd.DataFrame, checklist_set_name: s
                 merged_master = pd.concat([other_sets_df, set_df], ignore_index=True) if not other_sets_df.empty else set_df
         else:
             merged_master = set_df
+
+        try:
+            from Core.checklist_cleaner import apply_auto_clean_to_dataframe
+
+            merged_master, _ = apply_auto_clean_to_dataframe(
+                merged_master,
+                quarantine_path=CHECKLIST_PATH.parent / "Master_Checklist_Quarantine.csv",
+                log_fn=log_msg,
+            )
+        except Exception as _ac_err:
+            log_msg(f"  [!] Auto-clean skipped during Master_Checklist merge: {_ac_err}")
 
         atomic_write_bytes(
             CHECKLIST_PATH,

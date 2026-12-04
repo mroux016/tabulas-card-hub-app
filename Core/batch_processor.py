@@ -1402,6 +1402,8 @@ _LEGACY_PREPROCESS_TEST_MODULES = frozenset({
     "tests.test_batch_speed_and_review_flags",
     "test_card_size_and_mini_id",
     "tests.test_card_size_and_mini_id",
+    "test_visual_cache_auto_refresh",
+    "tests.test_visual_cache_auto_refresh",
 })
 
 
@@ -1485,6 +1487,8 @@ def process_scan_batch(
     cert_extractor_fn: Optional[Callable] = None,
     cert_lookup_fn: Optional[Callable] = None,
     enable_cert_lookup: bool = False,
+    auto_delete_multifeeds: bool = True,
+    permanent_delete_multifeeds: bool = False,
     progress_callback: Optional[Callable[[int, int, dict], None]] = None,
     log_cb: Optional[Callable[[str], None]] = None,
     should_stop_cb: Optional[Callable[[], bool]] = None,
@@ -1503,6 +1507,10 @@ def process_scan_batch(
     """
     import Core.vision_grader as vg
     from Core.market_engine import _load_pricing_strategy_settings
+    from Core.multifeed_detector import (
+        detect_multifeed_pair,
+        quarantine_or_delete_multifeed_files,
+    )
     from Core.neural_vision import flush_neural_embeddings_if_dirty
 
     ensure_directories()
@@ -1648,6 +1656,8 @@ def process_scan_batch(
             cert_extractor_fn=cert_extractor_fn,
             cert_lookup_fn=cert_lookup_fn,
             enable_cert_lookup=enable_cert_lookup,
+            auto_delete_multifeeds=auto_delete_multifeeds,
+            permanent_delete_multifeeds=permanent_delete_multifeeds,
             parallel_heavy_mode=parallel_heavy_mode,
             default_raw_price=default_raw_price,
             progress_callback=progress_callback,
@@ -1687,6 +1697,8 @@ def _process_batch_v2_locked(
     cert_extractor_fn: Optional[Callable] = None,
     cert_lookup_fn: Optional[Callable] = None,
     enable_cert_lookup: bool = False,
+    auto_delete_multifeeds: bool = True,
+    permanent_delete_multifeeds: bool = False,
     parallel_heavy_mode: bool = False,
     default_raw_price: float = 1.0,
     progress_callback: Optional[Callable[[int, int, dict], None]] = None,
@@ -1704,6 +1716,10 @@ def _process_batch_v2_locked(
         save_fast_stage1_previews,
     )
     from Core.market_engine import _load_pricing_strategy_settings
+    from Core.multifeed_detector import (
+        detect_multifeed_pair,
+        quarantine_or_delete_multifeed_files,
+    )
     from Core.neural_vision import flush_neural_embeddings_if_dirty
 
     clean_locked_set = normalize_set_name(locked_set)
@@ -1781,6 +1797,8 @@ def _process_batch_v2_locked(
     batch_geometry_manifest: dict[str, dict] = {}
     batch_items_metadata: dict[str, dict] = {}
     ingest_errors: list[dict] = []
+    multifeeds_deleted = 0
+    multifeed_events: list[dict[str, Any]] = []
 
     checkpoint_file = out_dir / ".processed_pdfs.json"
     existing_man_path = out_dir / "Batch_Inventory_Manifest.csv"
@@ -1836,6 +1854,8 @@ def _process_batch_v2_locked(
                 {"file": o.path.name, "path": str(o.path), "reason": o.reason}
                 for o in orphans
             ],
+            "multifeeds_deleted": multifeeds_deleted,
+            "multifeeds": multifeed_events,
             "errors": ingest_errors,
         }
 
@@ -2188,6 +2208,80 @@ def _process_batch_v2_locked(
             resolved_scan_feed = _resolve_unit_scan_feed(unit, front_raw)
             pre_cnum = ""
 
+            def _handle_detected_multifeed(mf_info: dict[str, Any]) -> bool:
+                nonlocal multifeeds_deleted
+                if not isinstance(mf_info, dict) or not bool(mf_info.get("is_multifeed")):
+                    return False
+                if not bool(auto_delete_multifeeds):
+                    return False
+
+                raw_unit_paths: list[Path] = []
+                if unit.front_path is not None:
+                    raw_unit_paths.append(unit.front_path)
+                if unit.back_path is not None and unit.back_path != unit.front_path:
+                    raw_unit_paths.append(unit.back_path)
+
+                q_res = quarantine_or_delete_multifeed_files(
+                    raw_unit_paths,
+                    batch_name,
+                    permanent_delete=bool(permanent_delete_multifeeds),
+                    quarantine_root=out_dir.parent / "_Quarantine_Multifeeds",
+                )
+                multifeeds_deleted += 1
+                processed_unit_map[unit.source_key.lower()] = "MULTIFEED_DELETED"
+                f_names_str = ", ".join(source_files_list) if source_files_list else unit.source_key
+                sig_str = ", ".join(mf_info.get("signals") or [])
+                rsn_str = str(mf_info.get("reason") or sig_str or "multifeed_detected")
+                log_line = (
+                    f"  🗑️ [MULTIFEED DELETED — NO SKU USED] {f_names_str} | "
+                    f"{rsn_str} (signals=[{sig_str}], conf={float(mf_info.get('confidence', 0.0) or 0.0):.2f})"
+                )
+                if log_cb:
+                    log_cb(log_line)
+                try:
+                    from Core.master_logger import log_master_event
+
+                    log_master_event(
+                        "MULTIFEED",
+                        log_line.strip(),
+                        level="WARN",
+                        extra={
+                            "batch_name": batch_name,
+                            "files": source_files_list,
+                            "signals": mf_info.get("signals", []),
+                            "reason": rsn_str,
+                            "quarantined_files": q_res.get("quarantined_files", []),
+                        },
+                    )
+                except Exception:
+                    pass
+                multifeed_events.append(
+                    {
+                        "source_key": unit.source_key,
+                        "files": source_files_list,
+                        "signals": mf_info.get("signals", []),
+                        "confidence": mf_info.get("confidence", 0.0),
+                        "reason": rsn_str,
+                        "quarantined_files": q_res.get("quarantined_files", []),
+                        "permanent_delete": bool(permanent_delete_multifeeds),
+                    }
+                )
+                return True
+
+            # 2c. Fast (<5ms) Pre-OCR / Pre-SKU Multifeed Check before spending OCR/DINOv2 time or allocating SKUs
+            if not is_graded_batch and norm_card_size != "graded":
+                try:
+                    pre_mf_res = detect_multifeed_pair(
+                        front_raw,
+                        None if unit.single_sided else back_raw,
+                        batch_holder_hint=unit.holder_type,
+                    )
+                    if _handle_detected_multifeed(pre_mf_res):
+                        continue
+                except Exception as _mf_pre_err:
+                    if log_cb:
+                        log_cb(f"  ⚠️ [Multifeed Check] Pre-OCR check skipped on {unit.source_key}: {_mf_pre_err}")
+
             front_id_crop_img = None
             back_id_crop_img = None
 
@@ -2391,6 +2485,38 @@ def _process_batch_v2_locked(
 
             back_cw_counts[eff_back_rot_cw] += 1
             back_cw_counts_by_orient[b_raw_aspect][eff_back_rot_cw] += 1
+
+            # 3a. Post-OCR / Pre-SKU Multifeed Re-Check (catches duplicate CMP / copyright / stat headers in OCR text BEFORE SKU allocation)
+            if not is_graded_batch and norm_card_size != "graded":
+                try:
+                    post_ocr_mf = getattr(prep, "multifeed_check", None) if "prep" in locals() else None
+                    if not isinstance(post_ocr_mf, dict) or not post_ocr_mf:
+                        ocr_single_blob: Optional[str] = None
+                        if isinstance(ocr_bundle, dict):
+                            for _kl in ("back_single_pass_lines", "lines", "ocr_lines"):
+                                _vl = ocr_bundle.get(_kl)
+                                if isinstance(_vl, (list, tuple)):
+                                    _cl = [str(x).strip() for x in _vl if str(x or "").strip()]
+                                    if _cl:
+                                        ocr_single_blob = "\n".join(_cl)
+                                        break
+                            if not ocr_single_blob:
+                                for _tk in ("raw_text", "text"):
+                                    _tv = ocr_bundle.get(_tk)
+                                    if isinstance(_tv, str) and _tv.strip():
+                                        ocr_single_blob = _tv.strip()
+                                        break
+                        if ocr_single_blob:
+                            post_ocr_mf = detect_multifeed_pair(
+                                front_img,
+                                None if unit.single_sided else back_oriented,
+                                batch_holder_hint=unit.holder_type,
+                                back_ocr_text=ocr_single_blob,
+                            )
+                    if isinstance(post_ocr_mf, dict) and _handle_detected_multifeed(post_ocr_mf):
+                        continue
+                except Exception:
+                    pass
 
             # Guarantee tight 0%-margin visual-ID crops strictly inside outer_card_rect / card_box_px
             if front_id_crop_img is None or back_id_crop_img is None:
@@ -3370,4 +3496,5 @@ def _process_batch_v2_locked(
     manifest_df = pd.DataFrame(records, columns=manifest_columns)
     if "Set" in manifest_df.columns and not manifest_df.empty:
         manifest_df["Set"] = manifest_df["Set"].map(normalize_set_name)
+    manifest_df.attrs["multifeeds_deleted"] = multifeeds_deleted
     return out_dir, manifest_df

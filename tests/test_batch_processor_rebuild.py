@@ -658,6 +658,7 @@ def test_end_to_end_process_scan_batch_and_pregrade_handoff(tmp_path, monkeypatc
             reviewed_by_card={},
             reviewed_parallels={},
             auto_split_flatbed=False,
+            fast_id_only=False,
         )
 
         assert len(df) == 2
@@ -700,6 +701,7 @@ def test_end_to_end_process_scan_batch_and_pregrade_handoff(tmp_path, monkeypatc
             reviewed_by_card={},
             reviewed_parallels={},
             auto_split_flatbed=False,
+            fast_id_only=False,
         )
         assert len(df_rerun) == 2
         assert mock_id.call_count == call_count_before, "Re-run should skip already-processed units!"
@@ -1572,6 +1574,7 @@ def test_legacy_portrait_two_page_pdf_end_to_end_and_resume(tmp_path, monkeypatc
             source_folder=legacy_folder,
             root_df=root_df,
             auto_split_flatbed=True,
+            fast_id_only=False,
         )
 
         assert len(df1) == 1
@@ -1605,6 +1608,7 @@ def test_legacy_portrait_two_page_pdf_end_to_end_and_resume(tmp_path, monkeypatc
             source_folder=legacy_folder,
             root_df=root_df,
             auto_split_flatbed=True,
+            fast_id_only=False,
         )
         assert len(df2) == 2
         assert mock_id.call_count == calls_before_resume + 1, "Resume should process ONLY the newly added PDF!"

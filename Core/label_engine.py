@@ -366,21 +366,22 @@ def ensure_and_load_fonts() -> tuple[str, str, str]:
 
     ensure_directories()
     win_fonts = Path(os.environ.get("WINDIR", r"C:\Windows")) / "Fonts"
+    bundled_fonts = Path(__file__).resolve().parent / "fonts"
 
     candidates = [
         (
             "ArialNarrow",
             "ArialNarrow-Bold",
             "Arial Narrow",
-            [win_fonts / "ARIALN.TTF", FONTS_DIR / "ARIALN.TTF"],
-            [win_fonts / "ARIALNB.TTF", FONTS_DIR / "ARIALNB.TTF"],
+            [win_fonts / "ARIALN.TTF", FONTS_DIR / "ARIALN.TTF", bundled_fonts / "ARIALN.TTF"],
+            [win_fonts / "ARIALNB.TTF", FONTS_DIR / "ARIALNB.TTF", bundled_fonts / "ARIALNB.TTF"],
         ),
         (
             "RobotoCondensed",
             "RobotoCondensed-Bold",
             "Roboto Condensed",
-            [FONTS_DIR / "RobotoCondensed-Regular.ttf"],
-            [FONTS_DIR / "RobotoCondensed-Bold.ttf"],
+            [FONTS_DIR / "RobotoCondensed-Regular.ttf", bundled_fonts / "RobotoCondensed-Regular.ttf"],
+            [FONTS_DIR / "RobotoCondensed-Bold.ttf", bundled_fonts / "RobotoCondensed-Bold.ttf"],
         ),
         (
             "Arial",
