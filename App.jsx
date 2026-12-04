@@ -940,6 +940,284 @@ function playCloudflareAlertChime() {
   }
 }
 
+function sortBatchesStatically(list) {
+  if (!Array.isArray(list)) return [];
+  return [...list].sort((a, b) => {
+    const qaRaw = a && a.queue_order !== undefined && a.queue_order !== null && a.queue_order !== '' ? Number(a.queue_order) : Number.MAX_SAFE_INTEGER;
+    const qbRaw = b && b.queue_order !== undefined && b.queue_order !== null && b.queue_order !== '' ? Number(b.queue_order) : Number.MAX_SAFE_INTEGER;
+    const qa = Number.isFinite(qaRaw) ? qaRaw : Number.MAX_SAFE_INTEGER;
+    const qb = Number.isFinite(qbRaw) ? qbRaw : Number.MAX_SAFE_INTEGER;
+    if (qa !== qb) return qa - qb;
+
+    const caRaw = a?.created_at ?? '';
+    const cbRaw = b?.created_at ?? '';
+    const caNum = typeof caRaw === 'number' ? caRaw : (caRaw && !Number.isNaN(Date.parse(caRaw)) ? Date.parse(caRaw) : null);
+    const cbNum = typeof cbRaw === 'number' ? cbRaw : (cbRaw && !Number.isNaN(Date.parse(cbRaw)) ? Date.parse(cbRaw) : null);
+    if (caNum !== null && cbNum !== null && caNum !== cbNum) return caNum - cbNum;
+    const caStr = String(caRaw || '');
+    const cbStr = String(cbRaw || '');
+    if (caStr !== cbStr) return caStr.localeCompare(cbStr);
+
+    return String(a?.batchName || '').localeCompare(String(b?.batchName || ''));
+  });
+}
+
+function buildBatchFullResUrl(u) {
+  if (!u || typeof u !== 'string') return '';
+  if (u.startsWith('data:') || u.includes('full=1')) return u;
+  return `${u}${u.includes('?') ? '&' : '?'}full=1`;
+}
+
+function ZoomableCardImagePane({ src, alt, heightClass = 'h-48', enableFullResUpgrade = false }) {
+  const [zoom, setZoom] = useState(1);
+  const [pan, setPan] = useState({ x: 0, y: 0 });
+  const [isDragging, setIsDragging] = useState(false);
+  const [fullLoadedForSrc, setFullLoadedForSrc] = useState('');
+  const containerRef = useRef(null);
+  const imgRef = useRef(null);
+  const dragRef = useRef(null);
+  const zoomRef = useRef(1);
+  const panRef = useRef({ x: 0, y: 0 });
+
+  useEffect(() => {
+    zoomRef.current = zoom;
+    panRef.current = pan;
+  }, [zoom, pan]);
+
+  useEffect(() => {
+    if (!enableFullResUpgrade || !src || src.startsWith('data:') || zoom <= 1.5) return undefined;
+    if (fullLoadedForSrc === src) return undefined;
+    let cancelled = false;
+    const fullUrl = buildBatchFullResUrl(src);
+    const preloader = new Image();
+    preloader.onload = () => {
+      if (!cancelled) setFullLoadedForSrc(src);
+    };
+    preloader.src = fullUrl;
+    return () => {
+      cancelled = true;
+    };
+  }, [enableFullResUpgrade, src, zoom, fullLoadedForSrc]);
+
+  const clampPan = (px, py, z) => {
+    if (z <= 1.01) return { x: 0, y: 0 };
+    const el = containerRef.current;
+    if (!el) return { x: px, y: py };
+    const rect = el.getBoundingClientRect();
+    const W = Math.max(40, rect.width);
+    const H = Math.max(40, rect.height);
+    const imgEl = imgRef.current;
+    const nw = imgEl?.naturalWidth || 0;
+    const nh = imgEl?.naturalHeight || 0;
+    let dispW = W;
+    let dispH = H;
+    let offX = 0;
+    let offY = 0;
+    if (nw > 0 && nh > 0) {
+      const sc = Math.min(W / nw, H / nh);
+      dispW = nw * sc;
+      dispH = nh * sc;
+      offX = (W - dispW) / 2;
+      offY = (H - dispH) / 2;
+    }
+    let nextX = px;
+    let nextY = py;
+    if (dispW * z <= W) {
+      nextX = W * 0.5 - (offX + dispW * 0.5) * z;
+    } else {
+      const minX = W - (offX + dispW) * z;
+      const maxX = -offX * z;
+      nextX = Math.max(minX, Math.min(maxX, px));
+    }
+    if (dispH * z <= H) {
+      nextY = H * 0.5 - (offY + dispH * 0.5) * z;
+    } else {
+      const minY = H - (offY + dispH) * z;
+      const maxY = -offY * z;
+      nextY = Math.max(minY, Math.min(maxY, py));
+    }
+    return { x: Number(nextX.toFixed(1)), y: Number(nextY.toFixed(1)) };
+  };
+
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el) return undefined;
+    const handleWheel = (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      const rect = el.getBoundingClientRect();
+      const cx = e.clientX - rect.left;
+      const cy = e.clientY - rect.top;
+      const oldZ = zoomRef.current;
+      const oldPan = panRef.current;
+      const factor = e.deltaY < 0 ? 1.22 : 1 / 1.22;
+      const rawZ = Math.max(1, Math.min(6, Number((oldZ * factor).toFixed(3))));
+      if (rawZ <= 1.03) {
+        setZoom(1);
+        setPan({ x: 0, y: 0 });
+        return;
+      }
+      const scaleRatio = rawZ / oldZ;
+      const rawPanX = cx - (cx - oldPan.x) * scaleRatio;
+      const rawPanY = cy - (cy - oldPan.y) * scaleRatio;
+      const clamped = clampPan(rawPanX, rawPanY, rawZ);
+      setZoom(rawZ);
+      setPan(clamped);
+    };
+    el.addEventListener('wheel', handleWheel, { passive: false });
+    return () => el.removeEventListener('wheel', handleWheel);
+  }, []);
+
+  useEffect(() => {
+    if (!isDragging) return undefined;
+    const onMove = (e) => {
+      if (!dragRef.current) return;
+      const dx = e.clientX - dragRef.current.startX;
+      const dy = e.clientY - dragRef.current.startY;
+      const clamped = clampPan(dragRef.current.origX + dx, dragRef.current.origY + dy, zoomRef.current);
+      setPan(clamped);
+    };
+    const onUp = () => {
+      dragRef.current = null;
+      setIsDragging(false);
+    };
+    document.addEventListener('mousemove', onMove);
+    document.addEventListener('mouseup', onUp);
+    return () => {
+      document.removeEventListener('mousemove', onMove);
+      document.removeEventListener('mouseup', onUp);
+    };
+  }, [isDragging]);
+
+  const handleReset = (e) => {
+    if (e) e.stopPropagation();
+    setZoom(1);
+    setPan({ x: 0, y: 0 });
+  };
+
+  const jumpToPreset = (nx, ny, targetZoom = 2.6) => {
+    const el = containerRef.current;
+    if (!el) return;
+    const rect = el.getBoundingClientRect();
+    const W = Math.max(40, rect.width);
+    const H = Math.max(40, rect.height);
+    const imgEl = imgRef.current;
+    const nw = imgEl?.naturalWidth || 0;
+    const nh = imgEl?.naturalHeight || 0;
+    let dispW = W;
+    let dispH = H;
+    let offX = 0;
+    let offY = 0;
+    if (nw > 0 && nh > 0) {
+      const sc = Math.min(W / nw, H / nh);
+      dispW = nw * sc;
+      dispH = nh * sc;
+      offX = (W - dispW) / 2;
+      offY = (H - dispH) / 2;
+    }
+    const ix = offX + nx * dispW;
+    const iy = offY + ny * dispH;
+    const rawX = W * 0.5 - ix * targetZoom;
+    const rawY = H * 0.5 - iy * targetZoom;
+    setZoom(targetZoom);
+    setPan(clampPan(rawX, rawY, targetZoom));
+  };
+
+  const isHdActive = Boolean(enableFullResUpgrade && zoom > 1.5 && fullLoadedForSrc === src);
+  const activeSrc = isHdActive ? buildBatchFullResUrl(src) : src;
+
+  return (
+    <div className="w-full flex flex-col items-center gap-1">
+      <div
+        ref={containerRef}
+        onDoubleClick={handleReset}
+        onMouseDown={(e) => {
+          if (e.button !== 0 || zoomRef.current <= 1.01) return;
+          e.preventDefault();
+          dragRef.current = { startX: e.clientX, startY: e.clientY, origX: panRef.current.x, origY: panRef.current.y };
+          setIsDragging(true);
+        }}
+        title={zoom > 1.01 ? 'Drag to pan • Scroll to zoom • Double-click to reset' : 'Scroll to zoom • Double-click or use TL/TR/BC corner presets'}
+        className={`${heightClass} w-full relative overflow-hidden rounded bg-slate-950/60 select-none ${
+          zoom > 1.01 ? (isDragging ? 'cursor-grabbing' : 'cursor-grab') : 'cursor-zoom-in'
+        }`}
+      >
+        <div
+          style={{
+            width: '100%',
+            height: '100%',
+            transformOrigin: '0 0',
+            transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom})`,
+            transition: isDragging ? 'none' : 'transform 110ms ease-out',
+          }}
+          className="flex items-center justify-center"
+        >
+          <img
+            ref={imgRef}
+            src={activeSrc}
+            alt={alt}
+            draggable={false}
+            className="max-h-full max-w-full w-auto h-full object-contain rounded select-none pointer-events-none"
+          />
+        </div>
+        <div className="absolute top-1 left-1 flex items-center gap-1 pointer-events-none">
+          <span className={`px-1.5 py-0.5 rounded text-[9.5px] font-mono font-bold border ${
+            zoom > 1.01
+              ? 'bg-sky-950/90 border-sky-500/80 text-sky-200'
+              : 'bg-slate-950/80 border-slate-700/80 text-slate-300'
+          }`}>
+            {zoom.toFixed(1)}x
+          </span>
+          {isHdActive && (
+            <span className="px-1 py-0.5 rounded text-[9px] font-mono font-bold bg-emerald-950/90 border border-emerald-500/70 text-emerald-200">
+              HD
+            </span>
+          )}
+        </div>
+      </div>
+      <div className="w-full flex flex-wrap items-center justify-center gap-1 text-[9.5px]">
+        <button
+          type="button"
+          onClick={() => jumpToPreset(0.14, 0.10, 2.6)}
+          title="Jump ~2.6x to Top-Left corner"
+          className="px-1.5 py-0.5 rounded bg-slate-800/90 hover:bg-sky-800 border border-slate-700 text-slate-200 font-mono font-bold"
+        >
+          TL
+        </button>
+        <button
+          type="button"
+          onClick={() => jumpToPreset(0.86, 0.10, 2.6)}
+          title="Jump ~2.6x to Top-Right corner"
+          className="px-1.5 py-0.5 rounded bg-slate-800/90 hover:bg-sky-800 border border-slate-700 text-slate-200 font-mono font-bold"
+        >
+          TR
+        </button>
+        <button
+          type="button"
+          onClick={() => jumpToPreset(0.50, 0.88, 2.6)}
+          title="Jump ~2.6x to Bottom-Center (card # / Topps CMP code)"
+          className="px-1.5 py-0.5 rounded bg-slate-800/90 hover:bg-sky-800 border border-slate-700 text-slate-200 font-mono font-bold"
+        >
+          BC
+        </button>
+        <button
+          type="button"
+          disabled={zoom <= 1.01}
+          onClick={handleReset}
+          title="Reset zoom to 1.0x"
+          className={`px-1.5 py-0.5 rounded border font-semibold disabled:opacity-40 ${
+            zoom > 1.01
+              ? 'bg-sky-900/90 hover:bg-sky-700 border-sky-500/80 text-white'
+              : 'bg-slate-900 border-slate-800 text-slate-400'
+          }`}
+        >
+          Reset
+        </button>
+      </div>
+    </div>
+  );
+}
+
 function SideBySideCardComparison({
   scanFrontUrl, scanBackUrl, cornersUrl, setName, subsetName, cardNumber,
   initialTmplFrontRel, initialTmplBackRel, heightClass = 'h-48',
@@ -980,12 +1258,12 @@ function SideBySideCardComparison({
   return (
     <div className={`grid ${cols} gap-2`}>
       {[
-        ['Scan Front (_F)', scanFrontUrl, 'border-slate-700 text-slate-300', false],
-        [`TCDB Front ${tmplRef.cid_tag ? `(${tmplRef.cid_tag})` : ''}`, tmplFrontUrl, isSynthFront ? 'border-fuchsia-500/75 text-fuchsia-200' : 'border-sky-700/70 text-sky-300', isSynthFront],
-        ['Scan Back (_B)', scanBackUrl, 'border-slate-700 text-slate-300', false],
-        [`TCDB Back ${tmplRef.cid_tag ? `(${tmplRef.cid_tag})` : ''}`, tmplBackUrl, 'border-sky-700/70 text-sky-300', false],
-        ...(cornersUrl ? [['8-Corner Sheet (_C)', cornersUrl, 'border-amber-700/60 text-amber-300', false]] : []),
-      ].map(([lbl, u, cls, showSynthBadge], idx) => (
+        ['Scan Front (_F)', scanFrontUrl, 'border-slate-700 text-slate-300', false, true],
+        [`TCDB Front ${tmplRef.cid_tag ? `(${tmplRef.cid_tag})` : ''}`, tmplFrontUrl, isSynthFront ? 'border-fuchsia-500/75 text-fuchsia-200' : 'border-sky-700/70 text-sky-300', isSynthFront, false],
+        ['Scan Back (_B)', scanBackUrl, 'border-slate-700 text-slate-300', false, true],
+        [`TCDB Back ${tmplRef.cid_tag ? `(${tmplRef.cid_tag})` : ''}`, tmplBackUrl, 'border-sky-700/70 text-sky-300', false, false],
+        ...(cornersUrl ? [['8-Corner Sheet (_C)', cornersUrl, 'border-amber-700/60 text-amber-300', false, false]] : []),
+      ].map(([lbl, u, cls, showSynthBadge, isZoomable], idx) => (
         <div key={idx} className={`bg-slate-950/90 border ${cls} rounded-xl p-2 flex flex-col items-center shadow-inner`}>
           <div className="flex flex-wrap items-center justify-center gap-1 mb-1 max-w-full">
             <span className="text-[10px] font-bold truncate max-w-full">{lbl}</span>
@@ -998,7 +1276,20 @@ function SideBySideCardComparison({
               </span>
             )}
           </div>
-          {u ? <img src={u} alt={lbl} className={`${heightClass} w-auto object-contain rounded`} /> : <div className={`${heightClass} flex items-center justify-center text-[10px] text-slate-500`}>No Image</div>}
+          {u ? (
+            isZoomable ? (
+              <ZoomableCardImagePane
+                src={u}
+                alt={lbl}
+                heightClass={heightClass}
+                enableFullResUpgrade={typeof u === 'string' && u.includes('/static/batches/')}
+              />
+            ) : (
+              <img src={u} alt={lbl} className={`${heightClass} w-auto object-contain rounded`} />
+            )
+          ) : (
+            <div className={`${heightClass} flex items-center justify-center text-[10px] text-slate-500`}>No Image</div>
+          )}
         </div>
       ))}
     </div>
@@ -1076,6 +1367,646 @@ function RotateDropdownButton({ label, onRotate, disabled = false, title = '', c
   );
 }
 
+function PortalParallelDropdown({
+  value = 'Base',
+  options = ['Base'],
+  printRuns = {},
+  loading = false,
+  onSelect,
+  onChangeText,
+  onBlurText,
+  placeholder = 'Select or type parallel...',
+}) {
+  const [open, setOpen] = useState(false);
+  const [filterQ, setFilterQ] = useState('');
+  const [menuPos, setMenuPos] = useState({ top: 0, left: 0, bottom: null, maxHeight: 320 });
+  const triggerRef = useRef(null);
+  const menuRef = useRef(null);
+  const filterInputRef = useRef(null);
+
+  const updatePosition = () => {
+    const el = triggerRef.current;
+    if (!el) return;
+    const rect = el.getBoundingClientRect();
+    const vw = window.innerWidth || 1280;
+    const vh = window.innerHeight || 800;
+    const desiredWidth = 420;
+    const clampedLeft = Math.max(8, Math.min(rect.left, vw - desiredWidth - 12));
+    const spaceBelow = vh - rect.bottom - 12;
+    const spaceAbove = rect.top - 12;
+    if (spaceBelow < 220 && spaceAbove > spaceBelow) {
+      setMenuPos({
+        top: null,
+        bottom: Math.max(8, vh - rect.top + 4),
+        left: clampedLeft,
+        maxHeight: Math.min(320, Math.max(160, spaceAbove)),
+      });
+    } else {
+      setMenuPos({
+        top: Math.min(vh - 80, rect.bottom + 4),
+        bottom: null,
+        left: clampedLeft,
+        maxHeight: Math.min(320, Math.max(160, spaceBelow)),
+      });
+    }
+  };
+
+  useEffect(() => {
+    if (!open) return undefined;
+    updatePosition();
+    setFilterQ('');
+    const focusT = setTimeout(() => {
+      if (filterInputRef.current) filterInputRef.current.focus();
+    }, 10);
+    const handleMouseDown = (e) => {
+      if (triggerRef.current && triggerRef.current.contains(e.target)) return;
+      if (menuRef.current && menuRef.current.contains(e.target)) return;
+      setOpen(false);
+    };
+    const handleKeyDown = (e) => {
+      if (e.key === 'Escape') setOpen(false);
+    };
+    const handleReposition = () => updatePosition();
+    document.addEventListener('mousedown', handleMouseDown);
+    document.addEventListener('keydown', handleKeyDown);
+    window.addEventListener('resize', handleReposition);
+    window.addEventListener('scroll', handleReposition, true);
+    return () => {
+      clearTimeout(focusT);
+      document.removeEventListener('mousedown', handleMouseDown);
+      document.removeEventListener('keydown', handleKeyDown);
+      window.removeEventListener('resize', handleReposition);
+      window.removeEventListener('scroll', handleReposition, true);
+    };
+  }, [open]);
+
+  const normalizedOptions = useMemo(() => {
+    const seen = new Set();
+    const out = [];
+    (Array.isArray(options) ? options : []).forEach((item) => {
+      const name = String(typeof item === 'string' ? item : (item?.name || '')).trim();
+      if (!name || seen.has(name)) return;
+      seen.add(name);
+      const pr = (typeof item === 'object' && item?.printRun) ? String(item.printRun) : String((printRuns && printRuns[name]) || '');
+      out.push({ name, printRun: pr });
+    });
+    return out;
+  }, [options, printRuns]);
+
+  const filteredOptions = useMemo(() => {
+    const q = filterQ.trim().toLowerCase();
+    if (!q) return normalizedOptions;
+    return normalizedOptions.filter((opt) => {
+      const hay = `${opt.name} ${opt.printRun}`.toLowerCase();
+      return hay.includes(q);
+    });
+  }, [normalizedOptions, filterQ]);
+
+  const exactInList = filterQ.trim() && normalizedOptions.some((o) => o.name.toLowerCase() === filterQ.trim().toLowerCase());
+
+  const menuEl = open ? (
+    <div
+      ref={menuRef}
+      style={{
+        position: 'fixed',
+        top: menuPos.top !== null ? `${menuPos.top}px` : 'auto',
+        bottom: menuPos.bottom !== null ? `${menuPos.bottom}px` : 'auto',
+        left: `${menuPos.left}px`,
+        maxHeight: `${menuPos.maxHeight}px`,
+      }}
+      className="min-w-[380px] w-max max-w-[640px] max-h-80 overflow-y-auto z-[9999] rounded-xl bg-slate-900 border border-sky-600/80 shadow-2xl flex flex-col"
+    >
+      <div className="sticky top-0 z-10 bg-slate-950/95 border-b border-slate-800 p-2 flex items-center gap-2">
+        <input
+          ref={filterInputRef}
+          type="text"
+          value={filterQ}
+          onChange={(e) => setFilterQ(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' && filteredOptions.length > 0) {
+              e.preventDefault();
+              const pick = filteredOptions[0];
+              setOpen(false);
+              if (onSelect) onSelect(pick.name, pick.printRun);
+            }
+          }}
+          placeholder="Filter parallels (e.g. Gold, Refractor, /50)..."
+          className="flex-1 bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1 text-xs text-white focus:outline-none focus:border-sky-500"
+        />
+        <span className="text-[10px] font-mono text-slate-400 shrink-0">
+          {loading ? '...' : `${filteredOptions.length}/${normalizedOptions.length}`}
+        </span>
+      </div>
+      <div className="py-1 divide-y divide-slate-800/50">
+        {filteredOptions.map((opt) => {
+          const isCur = String(opt.name).trim() === String(value || '').trim();
+          return (
+            <button
+              key={opt.name}
+              type="button"
+              onClick={() => {
+                setOpen(false);
+                if (onSelect) onSelect(opt.name, opt.printRun);
+              }}
+              className={`w-full px-3 py-1.5 text-left text-xs flex items-start justify-between gap-3 transition ${
+                isCur
+                  ? 'bg-sky-900/70 text-white font-bold'
+                  : 'text-slate-200 hover:bg-slate-800/90'
+              }`}
+            >
+              <span className="whitespace-normal break-words leading-snug">{opt.name}</span>
+              {opt.printRun && (
+                <span className="shrink-0 px-1.5 py-0.5 rounded bg-amber-950/90 border border-amber-600/70 text-amber-300 font-mono text-[10px] font-bold">
+                  {opt.printRun}
+                </span>
+              )}
+            </button>
+          );
+        })}
+        {filterQ.trim() && !exactInList && (
+          <button
+            type="button"
+            onClick={() => {
+              const customVal = filterQ.trim();
+              setOpen(false);
+              if (onSelect) onSelect(customVal, '');
+            }}
+            className="w-full px-3 py-1.5 text-left text-xs bg-indigo-950/60 hover:bg-indigo-900 text-indigo-200 font-semibold whitespace-normal break-words"
+          >
+            ✨ Use custom parallel: &ldquo;{filterQ.trim()}&rdquo;
+          </button>
+        )}
+        {filteredOptions.length === 0 && !filterQ.trim() && (
+          <div className="px-3 py-2 text-xs text-slate-400">No parallel options found.</div>
+        )}
+      </div>
+    </div>
+  ) : null;
+
+  return (
+    <div ref={triggerRef} className="relative flex items-center w-full">
+      <input
+        type="text"
+        value={value}
+        placeholder={placeholder}
+        onFocus={() => setOpen(true)}
+        onClick={() => setOpen(true)}
+        onChange={(e) => {
+          if (onChangeText) onChangeText(e.target.value);
+        }}
+        onBlur={(e) => {
+          if (onBlurText) onBlurText(e.target.value);
+        }}
+        className="w-full bg-slate-950 border border-sky-700 rounded-lg pl-2 pr-7 py-1.5 text-xs font-semibold text-sky-200 focus:outline-none focus:border-sky-400"
+      />
+      <button
+        type="button"
+        onClick={() => setOpen((v) => !v)}
+        title={`Browse all ${normalizedOptions.length} parallel(s)`}
+        className="absolute right-1 top-1/2 -translate-y-1/2 px-1.5 py-0.5 rounded text-[11px] text-sky-300 hover:bg-slate-800"
+      >
+        ▾
+      </button>
+      {menuEl && (typeof ReactDOM !== 'undefined' && typeof ReactDOM.createPortal === 'function'
+        ? ReactDOM.createPortal(menuEl, document.body)
+        : menuEl)}
+    </div>
+  );
+}
+
+function GuidedBulkConfirmButton({ dirtyCount, sliceCount, onClickAction }) {
+  const [bulkSaving, setBulkSaving] = useState(false);
+  const disabled = bulkSaving || (dirtyCount === 0 && sliceCount === 0);
+  return (
+    <button
+      type="button"
+      disabled={disabled}
+      onClick={() => {
+        if (bulkSaving) return;
+        setBulkSaving(true);
+        Promise.resolve(onClickAction()).finally(() => setBulkSaving(false));
+      }}
+      className="px-4 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white font-bold text-xs shadow"
+    >
+      {bulkSaving
+        ? (dirtyCount > 0 ? '⏳ Saving Overrides...' : '⏳ Confirming Page...')
+        : dirtyCount > 0
+        ? `💾 Apply ${dirtyCount} Edited Overrides & Rename`
+        : `✅ Confirm All on Page (${sliceCount}) Correct`}
+    </button>
+  );
+}
+
+function BatchDeepDiveSwapBar({
+  card,
+  batchName,
+  setBatches,
+  setBatchDraftEdits,
+  setBatchImgBust,
+  loadBatchesFromDisk,
+  activeBatchName,
+  pushNotification,
+  setLiveLanes,
+  setLiveLogs,
+}) {
+  const [swapping, setSwapping] = useState(false);
+  if (!card) return null;
+
+  const handleSwap = (reidentify) => {
+    if (swapping) return;
+    setSwapping(true);
+    const sku = card.SKU;
+    const prevFront = card.Front_File || '';
+    const prevBack = card.Back_File || '';
+    const prevSwapped = Boolean(card.is_fb_swapped);
+    // Optimistic flip in batches state
+    setBatches((prev) =>
+      prev.map((b) =>
+        b.batchName === batchName
+          ? {
+              ...b,
+              cards: (b.cards || []).map((c) =>
+                c.SKU === sku ? { ...c, Front_File: prevBack, Back_File: prevFront, is_fb_swapped: !prevSwapped } : c
+              ),
+            }
+          : b
+      )
+    );
+    fetch(`${NODE_API_BASE}/batches/swap-fb`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ batchName, sku, reidentify: Boolean(reidentify) }),
+    })
+      .then((r) => r.json())
+      .then((res) => {
+        if (res?.success) {
+          if (res.card) {
+            setBatches((prev) =>
+              prev.map((b) =>
+                b.batchName === batchName
+                  ? { ...b, cards: (b.cards || []).map((c) => (c.SKU === sku ? { ...c, ...res.card, _BatchName: batchName } : c)) }
+                  : b
+              )
+            );
+            if (reidentify && setBatchDraftEdits) {
+              setBatchDraftEdits((prev) => {
+                const cp = { ...prev };
+                delete cp[sku];
+                return cp;
+              });
+            }
+          }
+          if (res.reidentifyJob?.lanes && setLiveLanes) {
+            setLiveLanes(res.reidentifyJob.lanes);
+            if (res.reidentifyJob.logs && setLiveLogs) setLiveLogs(res.reidentifyJob.logs);
+          }
+          setBatchImgBust(Date.now());
+          loadBatchesFromDisk(activeBatchName || batchName);
+          pushNotification(
+            reidentify ? `⇄ Swapped F/B & Re-ID (SKU ${sku})` : `⇄ Swapped Front & Back (SKU ${sku})`,
+            reidentify ? 'Front/Back swapped and re-identification triggered.' : 'Front and Back images swapped cleanly.',
+            'Batch',
+            'success',
+            { toastOnly: true }
+          );
+        } else {
+          // Rollback optimistic flip
+          setBatches((prev) =>
+            prev.map((b) =>
+              b.batchName === batchName
+                ? {
+                    ...b,
+                    cards: (b.cards || []).map((c) =>
+                      c.SKU === sku ? { ...c, Front_File: prevFront, Back_File: prevBack, is_fb_swapped: prevSwapped } : c
+                    ),
+                  }
+                : b
+            )
+          );
+          pushNotification(`Swap F/B Failed (SKU ${sku})`, res?.error || 'Could not swap front/back.', 'Batch', 'error');
+        }
+      })
+      .catch((err) => {
+        setBatches((prev) =>
+          prev.map((b) =>
+            b.batchName === batchName
+              ? {
+                  ...b,
+                  cards: (b.cards || []).map((c) =>
+                    c.SKU === sku ? { ...c, Front_File: prevFront, Back_File: prevBack, is_fb_swapped: prevSwapped } : c
+                  ),
+                }
+              : b
+          )
+        );
+        pushNotification(`Swap F/B Error (SKU ${sku})`, err.message || 'Network error.', 'Batch', 'error');
+      })
+      .finally(() => setSwapping(false));
+  };
+
+  return (
+    <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-1.5 mb-2 rounded-xl bg-slate-900/90 border border-slate-800 text-xs shrink-0">
+      <div className="flex items-center gap-2 text-slate-300 font-semibold">
+        <span>Batch: <span className="font-mono text-sky-300">{batchName}</span></span>
+        <span className="text-slate-600">•</span>
+        <span>SKU <span className="font-mono text-white">{card.SKU}</span></span>
+        {card.is_fb_swapped && (
+          <span className="px-1.5 py-0.5 rounded bg-violet-950 border border-violet-600 text-violet-200 text-[10px] font-bold">
+            ⇄ F/B Swapped
+          </span>
+        )}
+      </div>
+      <div className="flex items-center gap-1.5">
+        <button
+          type="button"
+          disabled={swapping}
+          onClick={() => handleSwap(false)}
+          title="Swap Front and Back images for this card"
+          className="px-2.5 py-1 rounded-lg bg-violet-950/90 hover:bg-violet-800 border border-violet-600/70 text-violet-200 text-[11px] font-bold disabled:opacity-50"
+        >
+          {swapping ? '⏳ Swapping...' : '⇄ Swap F/B'}
+        </button>
+        <button
+          type="button"
+          disabled={swapping}
+          onClick={() => handleSwap(true)}
+          title="Swap Front and Back images and immediately re-run Stage-1 ID"
+          className="px-2.5 py-1 rounded-lg bg-cyan-950/90 hover:bg-cyan-800 border border-cyan-600/70 text-cyan-200 text-[11px] font-bold disabled:opacity-50"
+        >
+          {swapping ? '⏳ Working...' : '⇄ Swap & Re-ID'}
+        </button>
+      </div>
+    </div>
+  );
+}
+
+function Step1BToolbar({
+  sortedBatches,
+  currentBatchObj,
+  isAllBatchesView,
+  guidedScopeCount,
+  openHiddenPage,
+  setDeepDiveIdx,
+  dirtyEditCount,
+  flushDirtyEditsAcrossBatches,
+  setBatchDraftEdits,
+  loadBatchesFromDisk,
+  activeBatchName,
+  pushNotification,
+  batchSelectedSkus,
+  confirmDeleteBatchSkus,
+  setConfirmDeleteBatchSkus,
+  activeViewCards,
+  executeDeleteBatchCards,
+  below190Skus,
+  triggerJob,
+  preselectCardSize,
+  validSelectedCommitBatches,
+  commitTargetBatchNames,
+  commitTargetCardsCount,
+  batchMoveAndArchive,
+  committingBatches,
+  setCommittingBatches,
+  isCommitRunning,
+  setBatchSelectedSkus,
+  setSelectedCommitBatches,
+  setInventory,
+  setBatches,
+  refreshAllHubData,
+  executeCommitBatches,
+  confirmClearBatchName,
+  setConfirmClearBatchName,
+  skin,
+}) {
+  const [batchActionLock, setBatchActionLock] = useState('');
+  const anyTargetLocked = sortedBatches
+    .filter((b) => commitTargetBatchNames.includes(b.batchName))
+    .some((b) => Boolean(b.isLockedByScanIngest));
+  const isCurrentLocked = Boolean(currentBatchObj?.isLockedByScanIngest);
+
+  return (
+    <div className="flex flex-wrap items-center gap-1.5">
+      <button onClick={() => openHiddenPage('guided_batch_review')} className={`px-3 py-1.5 rounded-xl font-bold text-xs ${skin.accentBtn}`}>
+        🪟 Guided Review ({guidedScopeCount})
+      </button>
+      <button
+        onClick={() => { setDeepDiveIdx(0); openHiddenPage('batch_deep_dive'); }}
+        className="px-3 py-1.5 rounded-xl bg-indigo-950/90 hover:bg-indigo-800 border border-indigo-600/70 text-indigo-200 font-bold text-xs"
+      >
+        🔬 Deep-Dive Studio
+      </button>
+      {dirtyEditCount > 0 && (
+        <button
+          onClick={() => {
+            flushDirtyEditsAcrossBatches()
+              .then((res) => {
+                if (res.ok) {
+                  setBatchDraftEdits({});
+                  loadBatchesFromDisk(activeBatchName || currentBatchObj.batchName);
+                  pushNotification('Batch Edits Saved', `Applied ${res.count} edit(s) and renamed ${res.renamed} card set(s).`, 'Batch', 'success', { toastOnly: true });
+                } else {
+                  pushNotification('Save Failed', res.error, 'Batch', 'error');
+                }
+              })
+              .catch((err) => pushNotification('Save Error', err.message, 'Batch', 'error'));
+          }}
+          className="px-3 py-1.5 rounded-xl bg-amber-600 hover:bg-amber-500 text-white font-bold text-xs animate-pulse"
+        >
+          💾 Apply Edits &amp; Rename ({dirtyEditCount})
+        </button>
+      )}
+      {batchSelectedSkus.length > 0 && (
+        confirmDeleteBatchSkus ? (
+          <span className="inline-flex items-center gap-1">
+            <button
+              onClick={() => {
+                const itemsToDel = batchSelectedSkus.map((sk) => {
+                  const cObj = activeViewCards.find((x) => x.SKU === sk);
+                  return { batchName: cObj?._BatchName || currentBatchObj.batchName, sku: sk };
+                });
+                executeDeleteBatchCards(itemsToDel);
+              }}
+              className="px-2.5 py-1.5 rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-xs font-bold"
+            >
+              ⚠️ Confirm Delete ({batchSelectedSkus.length})
+            </button>
+            <button onClick={() => setConfirmDeleteBatchSkus(false)} className="px-2 py-1.5 rounded-xl bg-slate-800 text-xs text-slate-300">Cancel</button>
+          </span>
+        ) : (
+          <button
+            onClick={() => setConfirmDeleteBatchSkus(true)}
+            title="Delete selected card(s) and their scan images from the uncommitted batch"
+            className="px-2.5 py-1.5 rounded-xl bg-rose-950/90 hover:bg-rose-800 text-rose-200 border border-rose-700 text-xs font-bold"
+          >
+            🗑️ Remove ({batchSelectedSkus.length})
+          </button>
+        )
+      )}
+      <button
+        onClick={() => {
+          if (isAllBatchesView) {
+            const byBatch = {};
+            const targetList = batchSelectedSkus.length > 0 ? batchSelectedSkus : below190Skus;
+            targetList.forEach((sk) => {
+              const cObj = activeViewCards.find((x) => x.SKU === sk);
+              const bn = cObj?._BatchName || '';
+              if (bn) { if (!byBatch[bn]) byBatch[bn] = []; byBatch[bn].push(sk); }
+            });
+            Object.entries(byBatch).forEach(([bn, skList]) => {
+              const bObj = sortedBatches.find((b) => b.batchName === bn);
+              if (!bObj) return;
+              triggerJob('ingest_inventory', `Re-Identify Batch (${bn})`, 'reidentify_batch', {
+                batch_dir: bObj.folderPath,
+                target_mode: batchSelectedSkus.length > 0 ? 'selected_skus' : 'flagged_and_suspect',
+                selected_skus: skList,
+                card_size: preselectCardSize,
+                estimated_total: Math.max(1, skList.length),
+              });
+            });
+          } else {
+            triggerJob('ingest_inventory', `Re-Identify Batch (${currentBatchObj.batchName})`, 'reidentify_batch', {
+              batch_dir: currentBatchObj.folderPath,
+              target_mode: batchSelectedSkus.length > 0 ? 'selected_skus' : 'flagged_and_suspect',
+              selected_skus: batchSelectedSkus,
+              card_size: preselectCardSize,
+              estimated_total: Math.max(1, batchSelectedSkus.length || below190Skus.length || currentBatchObj.needsReviewCount || 1),
+            });
+          }
+        }}
+        className="px-2.5 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-sky-300 font-semibold text-xs"
+      >
+        🧠 Re-Identify {batchSelectedSkus.length > 0 ? `(${batchSelectedSkus.length})` : `Suspect (${below190Skus.length})`}
+      </button>
+      <button
+        onClick={() => {
+          const targets = isAllBatchesView ? sortedBatches : [currentBatchObj];
+          targets.forEach((bObj) => {
+            triggerJob('ingest_inventory', `Re-Grade Batch (${bObj.batchName})`, 'regrade_batch', {
+              batch_dir: bObj.folderPath,
+              regenerate_corner_sheets: true,
+              estimated_total: Math.max(1, Number(bObj.cardCount || 1)),
+            });
+          });
+        }}
+        className="px-2.5 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-amber-300 font-semibold text-xs"
+      >
+        🔄 Re-Grade {isAllBatchesView ? 'All' : 'Batch'}
+      </button>
+      {typeof TwoPhaseCommitActionGroup === 'function' ? (
+        <TwoPhaseCommitActionGroup
+          batches={sortedBatches}
+          validSelectedCommitBatches={validSelectedCommitBatches}
+          commitTargetBatchNames={commitTargetBatchNames}
+          commitTargetCardsCount={commitTargetCardsCount}
+          isAllBatchesView={isAllBatchesView}
+          currentBatchObj={currentBatchObj}
+          batchMoveAndArchive={batchMoveAndArchive}
+          dirtyEditCount={dirtyEditCount}
+          flushDirtyEditsAcrossBatches={flushDirtyEditsAcrossBatches}
+          batchActionLock={batchActionLock}
+          setBatchActionLock={setBatchActionLock}
+          committingBatches={committingBatches}
+          setCommittingBatches={setCommittingBatches}
+          isCommitRunning={isCommitRunning}
+          setBatchDraftEdits={setBatchDraftEdits}
+          setBatchSelectedSkus={setBatchSelectedSkus}
+          setSelectedCommitBatches={setSelectedCommitBatches}
+          setInventory={setInventory}
+          setBatches={setBatches}
+          refreshAllHubData={refreshAllHubData}
+          loadBatchesFromDisk={loadBatchesFromDisk}
+          activeBatchName={activeBatchName}
+          pushNotification={pushNotification}
+          skin={skin}
+        />
+      ) : (
+        <>
+          <button
+            disabled={batchActionLock !== '' || committingBatches || isCommitRunning || commitTargetBatchNames.length === 0 || anyTargetLocked}
+            onClick={() => {
+              if (batchActionLock !== '' || committingBatches || isCommitRunning || anyTargetLocked) return;
+              setBatchActionLock('committing');
+              Promise.resolve(executeCommitBatches(commitTargetBatchNames)).finally(() => setBatchActionLock(''));
+            }}
+            title={anyTargetLocked ? 'Target batch is locked while Scan/Ingest is running' : `Commit ${commitTargetBatchNames.join(', ')} to Inventory.csv (each batch keeps its own Source_Batch)`}
+            className="px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white font-bold text-xs shadow"
+          >
+            {batchActionLock === 'committing' || committingBatches || isCommitRunning
+              ? '⏳ Committing in Worker...'
+              : validSelectedCommitBatches.length > 1
+              ? `🎉 Commit ${validSelectedCommitBatches.length} Selected Batches (${commitTargetCardsCount.toLocaleString()})`
+              : isAllBatchesView
+              ? `🎉 Commit All ${sortedBatches.length} Batches (${commitTargetCardsCount.toLocaleString()})`
+              : `🎉 Commit (${commitTargetCardsCount.toLocaleString()})`}
+          </button>
+          {!isAllBatchesView && sortedBatches.length > 1 && validSelectedCommitBatches.length === 0 && (
+            <button
+              disabled={batchActionLock !== '' || committingBatches || isCommitRunning || sortedBatches.some((b) => Boolean(b.isLockedByScanIngest))}
+              onClick={() => {
+                if (batchActionLock !== '' || committingBatches || isCommitRunning) return;
+                setBatchActionLock('committing');
+                Promise.resolve(executeCommitBatches(sortedBatches.map((b) => b.batchName))).finally(() => setBatchActionLock(''));
+              }}
+              title="Commit all uncommitted batches to Inventory.csv while keeping each batch separate via Source_Batch"
+              className="px-2.5 py-1.5 rounded-xl bg-emerald-950/90 hover:bg-emerald-700 border border-emerald-600/80 text-emerald-200 hover:text-white font-bold text-xs disabled:opacity-50"
+            >
+              🎉 Commit All ({sortedBatches.length})
+            </button>
+          )}
+        </>
+      )}
+      {!isAllBatchesView && (
+        confirmClearBatchName === currentBatchObj.batchName ? (
+          <div className="flex items-center gap-1">
+            <button
+              disabled={batchActionLock !== '' || committingBatches || isCommitRunning || isCurrentLocked}
+              onClick={() => {
+                if (batchActionLock !== '' || committingBatches || isCommitRunning || isCurrentLocked) return;
+                const clearName = currentBatchObj.batchName;
+                setConfirmClearBatchName('');
+                setBatchActionLock('clearing');
+                fetch(`${NODE_API_BASE}/batches/clear`, {
+                  method: 'POST', headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({ batchName: clearName, clearAll: false }),
+                }).then((r) => r.json()).then((res) => {
+                  if (res && res.success) {
+                    setBatchDraftEdits({});
+                    setBatchSelectedSkus([]);
+                    refreshAllHubData('');
+                    pushNotification('Batch Cleared', `Cleared '${clearName}' and restored raw PDFs.`, 'Batch', 'warning');
+                  } else {
+                    pushNotification('Clear Batch Failed', res?.error || 'Could not clear batch.', 'Batch', 'error');
+                  }
+                }).catch((e) => pushNotification('Clear Batch Error', e.message, 'Batch', 'error'))
+                  .finally(() => setBatchActionLock(''));
+              }}
+              className="px-2.5 py-1.5 rounded-xl bg-rose-600 hover:bg-rose-500 disabled:opacity-50 text-white text-xs font-bold"
+            >
+              {batchActionLock === 'clearing' ? '⏳ Clearing...' : '⚠️ Confirm Clear'}
+            </button>
+            <button
+              disabled={batchActionLock === 'clearing'}
+              onClick={() => setConfirmClearBatchName('')}
+              className="px-2 py-1.5 rounded-xl bg-slate-800 text-xs text-slate-300 disabled:opacity-50"
+            >
+              Cancel
+            </button>
+          </div>
+        ) : (
+          <button
+            disabled={batchActionLock !== '' || committingBatches || isCommitRunning || isCurrentLocked}
+            onClick={() => setConfirmClearBatchName(currentBatchObj.batchName)}
+            title={batchActionLock === 'committing' ? 'Disabled while Commit is in flight' : isCurrentLocked ? 'Batch is locked while Scan/Ingest is running' : 'Clear uncommitted batch and restore raw scans'}
+            className="px-2.5 py-1.5 rounded-xl bg-rose-950 hover:bg-rose-800 disabled:opacity-50 text-rose-200 border border-rose-800 text-xs font-semibold"
+          >
+            {batchActionLock === 'clearing' ? '⏳ Clearing...' : '🗑️ Clear'}
+          </button>
+        )
+      )}
+    </div>
+  );
+}
+
 function GuidedReviewCardItem({
   card,
   draft,
@@ -1085,6 +2016,7 @@ function GuidedReviewCardItem({
   onDraftChange,
   onSaveOne,
   onRotateSide,
+  onSwapFB,
   onReplaceImages,
   onInputGradingInfo,
   onDeleteOne,
@@ -1098,7 +2030,11 @@ function GuidedReviewCardItem({
 }) {
   const [searchQ, setSearchQ] = useState('');
   const [lookupData, setLookupData] = useState({ subsets: ['Base'], matches: [] });
+  const [parallelOptsData, setParallelOptsData] = useState({ parallels: [], printRuns: {}, loading: false });
   const [savingOne, setSavingOne] = useState(false);
+  const [optimisticConfirmed, setOptimisticConfirmed] = useState(false);
+  const [swappingFB, setSwappingFB] = useState(false);
+  const [optimisticSwapped, setOptimisticSwapped] = useState(false);
   const [reprocessingOne, setReprocessingOne] = useState(false);
   const [confirmRemove, setConfirmRemove] = useState(false);
   const [deletingOne, setDeletingOne] = useState(false);
@@ -1123,7 +2059,14 @@ function GuidedReviewCardItem({
     String(draft.Team || '').trim() !== String(card.Team || '').trim() ||
     String(draft.Print_Run || '').trim() !== String(card.Print_Run || '').trim()
   );
-  const isAlreadyConfirmed = String(card.Needs_Review || '').toLowerCase() !== 'true' && String(card.OCR_Signals || '').includes('UserConfirmed');
+  const isAlreadyConfirmed = optimisticConfirmed || (String(card.Needs_Review || '').toLowerCase() !== 'true' && String(card.OCR_Signals || '').includes('UserConfirmed'));
+
+  // Clear optimistic confirmed badge once server state catches up or user edits fields
+  useEffect(() => {
+    if (hasFieldChanges && optimisticConfirmed) {
+      setOptimisticConfirmed(false);
+    }
+  }, [hasFieldChanges, optimisticConfirmed]);
 
   // Live debounced checklist lookup for type-ahead search & validated subset dropdown
   useEffect(() => {
@@ -1145,6 +2088,50 @@ function GuidedReviewCardItem({
     }, searchQ ? 180 : 0);
     return () => { active = false; clearTimeout(timer); };
   }, [curSet, searchQ]);
+
+  const fetchParallelOptions = (setVal, cnVal, subVal) => {
+    if (!setVal) {
+      setParallelOptsData({ parallels: [], printRuns: {}, loading: false });
+      return () => {};
+    }
+    let active = true;
+    setParallelOptsData((prev) => ({ ...prev, loading: true }));
+    const p = new URLSearchParams({
+      set: setVal,
+      cardNumber: String(cnVal || '').replace(/^#/, ''),
+      subset: subVal || 'Base',
+    });
+    fetch(`${NODE_API_BASE}/batches/parallel-options?${p.toString()}`)
+      .then((r) => r.json())
+      .then((d) => {
+        if (!active) return;
+        if (d && Array.isArray(d.parallels)) {
+          setParallelOptsData({
+            parallels: d.parallels,
+            printRuns: (d.printRuns && typeof d.printRuns === 'object') ? d.printRuns : {},
+            loading: false,
+          });
+        } else {
+          setParallelOptsData((prev) => ({ ...prev, loading: false }));
+        }
+      })
+      .catch(() => {
+        if (active) setParallelOptsData((prev) => ({ ...prev, loading: false }));
+      });
+    return () => { active = false; };
+  };
+
+  useEffect(() => {
+    if (!curSet) return undefined;
+    let cleanup = () => {};
+    const timer = setTimeout(() => {
+      cleanup = fetchParallelOptions(curSet, curCnum, curSub);
+    }, 120);
+    return () => {
+      clearTimeout(timer);
+      cleanup();
+    };
+  }, [curSet, curCnum, curSub]);
 
   const handleExactCardNumAutofill = (cnumVal, subVal = curSub) => {
     const cleanCn = String(cnumVal || '').trim().replace(/^#/, '');
@@ -1181,9 +2168,39 @@ function GuidedReviewCardItem({
 
   const validSubsetsList = useMemo(() => {
     const fromCard = String(card.Valid_Checklist_Subsets || '').split('|').map((s) => s.trim()).filter(Boolean);
-    const merged = Array.from(new Set([curSub, ...fromCard, ...(lookupData.subsets || []), 'Base'].filter(Boolean)));
+    const merged = Array.from(new Set([
+      ...(parallelOptsData.parallels || []),
+      curSub,
+      ...fromCard,
+      ...(lookupData.subsets || []),
+      'Base',
+    ].filter(Boolean)));
     return merged;
-  }, [curSub, card.Valid_Checklist_Subsets, lookupData.subsets]);
+  }, [parallelOptsData.parallels, curSub, card.Valid_Checklist_Subsets, lookupData.subsets]);
+
+  const rawFrontUrl = card.Front_File ? `${API_ORIGIN}/static/batches/${bEnc}/${encodeURIComponent(card.Front_File)}${bustQ}` : '';
+  const rawBackUrl = card.Back_File ? `${API_ORIGIN}/static/batches/${bEnc}/${encodeURIComponent(card.Back_File)}${bustQ}` : '';
+  const displayFrontUrl = optimisticSwapped ? rawBackUrl : rawFrontUrl;
+  const displayBackUrl = optimisticSwapped ? rawFrontUrl : rawBackUrl;
+
+  const triggerSwapFB = (reidentify = false) => {
+    if (!onSwapFB || swappingFB) return;
+    setSwappingFB(true);
+    setOptimisticSwapped((v) => !v);
+    Promise.resolve(onSwapFB(reidentify))
+      .then((res) => {
+        if (res && res.success) {
+          setOptimisticSwapped(false);
+          setImgBust(Date.now());
+        } else {
+          setOptimisticSwapped((v) => !v);
+        }
+      })
+      .catch(() => {
+        setOptimisticSwapped((v) => !v);
+      })
+      .finally(() => setSwappingFB(false));
+  };
 
   return (
     <div className={`${skin.cardBg} border ${isDirty ? 'border-amber-500/70' : skin.border} rounded-2xl p-4 space-y-3`}>
@@ -1195,6 +2212,9 @@ function GuidedReviewCardItem({
           )}
           {String(card?.Card_Size || '').toLowerCase() === 'oversized' && (
             <span className="ml-2 px-1.5 py-0.5 rounded bg-indigo-950/90 border border-indigo-500/70 text-indigo-200 text-[10px] font-bold">📐 Oversized</span>
+          )}
+          {(Boolean(card.is_fb_swapped) !== optimisticSwapped) && (
+            <span className="ml-2 px-1.5 py-0.5 rounded bg-violet-950/90 border border-violet-500/70 text-violet-200 text-[10px] font-bold">⇄ F/B Swapped</span>
           )}
           {isCardGradedRow(card) && (
             card.Cert_Lookup_URL ? (
@@ -1230,7 +2250,7 @@ function GuidedReviewCardItem({
           {onReprocessOne && (
             <button
               type="button"
-              disabled={isReprocBusy}
+              disabled={isReprocBusy || swappingFB}
               onClick={() => {
                 setReprocessingOne(true);
                 Promise.resolve(onReprocessOne(card.SKU, curSet))
@@ -1243,9 +2263,32 @@ function GuidedReviewCardItem({
               {isReprocBusy ? '⏳ Worker Running...' : '🔄 Reprocess'}
             </button>
           )}
+          {onSwapFB && (card.Front_File || card.Back_File) && (
+            <>
+              <button
+                type="button"
+                disabled={swappingFB || isReprocBusy}
+                onClick={() => triggerSwapFB(false)}
+                title="Swap Front and Back images (optimistic update)"
+                className="px-2 py-0.5 rounded-lg bg-violet-950/90 hover:bg-violet-800 border border-violet-600/70 text-violet-200 text-[10.5px] font-bold disabled:opacity-50"
+              >
+                {swappingFB ? '⏳ Swapping...' : '⇄ Swap F/B'}
+              </button>
+              <button
+                type="button"
+                disabled={swappingFB || isReprocBusy}
+                onClick={() => triggerSwapFB(true)}
+                title="Swap Front and Back images and immediately re-run Stage-1 card identification"
+                className="px-2 py-0.5 rounded-lg bg-fuchsia-950/90 hover:bg-fuchsia-800 border border-fuchsia-600/70 text-fuchsia-200 text-[10.5px] font-bold disabled:opacity-50"
+              >
+                {swappingFB ? '⏳ Working...' : '⇄ Swap & Re-ID'}
+              </button>
+            </>
+          )}
           {card.Front_File && (
             <RotateDropdownButton
               label="Front"
+              disabled={swappingFB}
               onRotate={(deg) => Promise.resolve(onRotateSide(card.Front_File, deg)).then((ok) => { if (ok !== false) setImgBust(Date.now()); })}
               title="Rotate Scan Front on disk (+90°, 180°, -90°)"
             />
@@ -1253,6 +2296,7 @@ function GuidedReviewCardItem({
           {card.Back_File && (
             <RotateDropdownButton
               label="Back"
+              disabled={swappingFB}
               onRotate={(deg) => Promise.resolve(onRotateSide(card.Back_File, deg)).then((ok) => { if (ok !== false) setImgBust(Date.now()); })}
               title="Rotate Scan Back on disk (+90°, 180°, -90°)"
             />
@@ -1375,8 +2419,8 @@ function GuidedReviewCardItem({
       })()}
 
       <SideBySideCardComparison
-        scanFrontUrl={card.Front_File ? `${API_ORIGIN}/static/batches/${bEnc}/${encodeURIComponent(card.Front_File)}${bustQ}` : ''}
-        scanBackUrl={card.Back_File ? `${API_ORIGIN}/static/batches/${bEnc}/${encodeURIComponent(card.Back_File)}${bustQ}` : ''}
+        scanFrontUrl={displayFrontUrl}
+        scanBackUrl={displayBackUrl}
         cornersUrl={!isCardGradedRow(card) && card.Corners_File ? `${API_ORIGIN}/static/batches/${bEnc}/${encodeURIComponent(card.Corners_File)}${bustQ}` : ''}
         setName={curSet}
         subsetName={curSub}
@@ -1405,25 +2449,29 @@ function GuidedReviewCardItem({
               const idxPick = parseInt(e.target.value, 10);
               const m = lookupData.matches?.[idxPick];
               if (!m) return;
-              const nextSub = m.subsets?.includes(curSub) ? curSub : (m.subsets?.includes('Base') ? 'Base' : (m.subsets?.[0] || 'Base'));
+              const nextSet = m.set || curSet;
+              const nextSub = m.defaultSubset || (m.subsets?.includes('Base') ? 'Base' : m.subsets?.[0]) || 'Base';
+              const nextPrintRun = (m.printRuns && m.printRuns[nextSub]) || '';
               onDraftChange({
                 ...draft,
+                Set: nextSet,
                 Card_Number: `#${m.cardNumber}`,
-                Player: m.player,
-                Team: m.team || draft.Team || '',
+                Player: m.player || '',
+                Team: m.team || '',
                 Subset_Parallel: nextSub,
                 Manual_Override: nextSub,
-                Print_Run: (m.printRuns && m.printRuns[nextSub]) || '',
-                Attributes: m.attributes || draft.Attributes || '',
+                Print_Run: nextPrintRun,
+                Attributes: m.attributes || '',
                 Needs_Review: 'False',
               });
+              fetchParallelOptions(nextSet, m.cardNumber, nextSub);
             }}
             className="w-full bg-slate-900 border border-sky-700/70 rounded-lg px-2.5 py-1.5 text-xs text-sky-200"
           >
             <option value="">-- Select from {(lookupData.matches || []).length} matching card(s) in {curSet || 'Checklist'} --</option>
             {(lookupData.matches || []).map((m, i) => (
-              <option key={`${m.cardNumber}-${m.player}-${i}`} value={i}>
-                #{m.cardNumber} — {m.player}{m.attributes ? ` [${m.attributes}]` : ''} ({m.team}) [{(m.subsets || []).length} parallel(s)]
+              <option key={`${m.cardNumber}-${m.player}-${m.subsetRoot || ''}-${i}`} value={i}>
+                #{m.cardNumber} — {m.player}{m.isInsertOnly && (m.defaultSubset || m.subsetRoot) ? ` [${m.defaultSubset || m.subsetRoot}]` : ''}{m.attributes ? ` [${m.attributes}]` : ''} ({m.team}) [{(m.subsets || []).length} parallel(s)]
               </option>
             ))}
           </select>
@@ -1469,6 +2517,7 @@ function GuidedReviewCardItem({
               disabled={savingOne}
               onClick={() => {
                 setSavingOne(true);
+                setOptimisticConfirmed(true);
                 const basePayload = {
                   ...card,
                   ...draft,
@@ -1480,12 +2529,16 @@ function GuidedReviewCardItem({
                 };
                 onDraftChange(basePayload);
                 Promise.resolve(onSaveOne(basePayload, { confirmOnly: false }))
+                  .then((ok) => {
+                    if (ok === false) setOptimisticConfirmed(false);
+                  })
+                  .catch(() => setOptimisticConfirmed(false))
                   .finally(() => {
                     setSavingOne(false);
                     setReviewTouched(false);
                   });
               }}
-              title="Set this card to Base, clear Print Run, and save & rename immediately"
+              title="Set this card to Base, clear Print Run, and save immediately"
               className={`px-2 py-0.5 rounded-full text-[10px] font-bold leading-none border transition disabled:opacity-40 ${
                 String(curSub || '').trim().toUpperCase() !== 'BASE'
                   ? 'bg-emerald-950/90 hover:bg-emerald-600 border-emerald-500/80 text-emerald-200 hover:text-white shadow-sm'
@@ -1495,14 +2548,27 @@ function GuidedReviewCardItem({
               {savingOne ? '...' : 'Base'}
             </button>
           </div>
-          <input
-            list={`gbr-subs-${card.SKU}`}
+          <PortalParallelDropdown
             value={curSub}
-            onChange={(e) => onDraftChange({ ...draft, Subset_Parallel: e.target.value, Manual_Override: e.target.value })}
-            onBlur={(e) => handleExactCardNumAutofill(curCnum, e.target.value)}
-            className="w-full bg-slate-950 border border-sky-700 rounded-lg px-2 py-1.5 text-xs font-semibold text-sky-200"
+            options={validSubsetsList}
+            printRuns={parallelOptsData.printRuns}
+            loading={parallelOptsData.loading}
+            onSelect={(nextPar, knownPrintRun) => {
+              const prVal = nextPar.trim().toLowerCase() === 'base'
+                ? ''
+                : (knownPrintRun || (parallelOptsData.printRuns && parallelOptsData.printRuns[nextPar]) || '');
+              onDraftChange({
+                ...draft,
+                Subset_Parallel: nextPar,
+                Manual_Override: nextPar,
+                Print_Run: prVal,
+                Needs_Review: 'False',
+              });
+              handleExactCardNumAutofill(curCnum, nextPar);
+            }}
+            onChangeText={(nextTxt) => onDraftChange({ ...draft, Subset_Parallel: nextTxt, Manual_Override: nextTxt })}
+            onBlurText={(val) => handleExactCardNumAutofill(curCnum, val)}
           />
-          <datalist id={`gbr-subs-${card.SKU}`}>{validSubsetsList.slice(0, 300).map((s) => <option key={s} value={s} />)}</datalist>
         </div>
         <div>
           <label className="block text-[10px] text-slate-400 mb-0.5">Team</label>
@@ -1537,9 +2603,11 @@ function GuidedReviewCardItem({
             type="button"
             disabled={savingOne}
             onClick={() => {
+              if (savingOne) return;
               setSavingOne(true);
               const isConfirmOnly = !hasFieldChanges && (!reviewTouched || String(draft.Needs_Review).toLowerCase() !== 'true');
               const finalNeedsRev = reviewTouched ? String(draft.Needs_Review || 'False') : 'False';
+              if (finalNeedsRev === 'False') setOptimisticConfirmed(true);
               const { _reviewTouched: _ignoredReviewTouched, ...cleanDraft } = draft || {};
               Promise.resolve(
                 onSaveOne(
@@ -1552,19 +2620,24 @@ function GuidedReviewCardItem({
                   },
                   { confirmOnly: isConfirmOnly }
                 )
-              ).finally(() => {
-                setSavingOne(false);
-                setReviewTouched(false);
-              });
+              )
+                .then((ok) => {
+                  if (ok === false) setOptimisticConfirmed(false);
+                })
+                .catch(() => setOptimisticConfirmed(false))
+                .finally(() => {
+                  setSavingOne(false);
+                  setReviewTouched(false);
+                });
             }}
-            className={`w-full py-1.5 px-3 rounded-xl font-bold text-xs ${
+            className={`w-full py-1.5 px-3 rounded-xl font-bold text-xs disabled:opacity-50 ${
               hasFieldChanges
                 ? skin.accentBtn
                 : 'bg-emerald-600 hover:bg-emerald-500 text-white shadow'
             }`}
           >
             {savingOne
-              ? (hasFieldChanges ? 'Saving...' : 'Confirming...')
+              ? (hasFieldChanges ? '⏳ Saving...' : '⏳ Confirming...')
               : hasFieldChanges
               ? (isDeepDive ? `💾 Save SKU ${card.SKU} & Next ▶` : `💾 Save SKU ${card.SKU} & Rename`)
               : (isDeepDive ? '✅ Confirm Correct & Next ▶' : `✅ Confirm SKU ${card.SKU} Correct`)}
@@ -6162,6 +7235,1669 @@ function compareReleaseDateDescThenAlpha(a, b, nameGetter, dir = 'desc') {
   const na = formatSetDisplayName(nameGetter(a)).toLowerCase();
   const nb = formatSetDisplayName(nameGetter(b)).toLowerCase();
   return na.localeCompare(nb, undefined, { numeric: true });
+}
+
+const CANONICAL_SCOPE_CARD_TYPES = ['Base', 'Insert', 'Parallel', 'Autograph', 'Relic', 'Numbered'];
+const COMMON_SCOPE_ATTRIBUTES = ['RC', 'SP', 'SSP', 'VAR', 'AU', 'MEM', 'SN', 'CL', 'RD', 'FS'];
+
+function cleanScopeStrArray(arr, forceUpper = false) {
+  if (!Array.isArray(arr)) return [];
+  const out = [];
+  const seen = new Set();
+  for (let i = 0; i < arr.length; i += 1) {
+    const raw = String(arr[i] == null ? '' : arr[i]).trim();
+    if (!raw) continue;
+    const val = forceUpper ? raw.toUpperCase() : raw;
+    const key = val.toLowerCase();
+    if (!seen.has(key)) {
+      seen.add(key);
+      out.push(val);
+    }
+  }
+  return out;
+}
+
+function createEmptyScopeFilterRule(setName) {
+  return {
+    set: formatSetDisplayName(setName),
+    mode: 'all',
+    include_subsets: [],
+    exclude_subsets: [],
+    include_parallels: [],
+    exclude_parallels: [],
+    include_parallel_keywords: [],
+    exclude_parallel_keywords: [],
+    include_card_types: [],
+    exclude_card_types: [],
+    include_attributes: [],
+    exclude_attributes: [],
+  };
+}
+
+function normalizeClientScopeRule(raw) {
+  if (!raw) return null;
+  if (typeof raw === 'string') {
+    const s = formatSetDisplayName(raw);
+    if (!s || ['all', 'all sets', 'auto', 'mixed', 'none'].includes(s.toLowerCase())) return null;
+    return createEmptyScopeFilterRule(s);
+  }
+  if (typeof raw !== 'object') return null;
+  const setStr = formatSetDisplayName(raw.set || raw.set_name || raw.setName || '');
+  if (!setStr || ['all', 'all sets', 'auto', 'mixed', 'none'].includes(setStr.toLowerCase())) return null;
+
+  const incSub = cleanScopeStrArray(raw.include_subsets || raw.includeSubsets);
+  const excSub = cleanScopeStrArray(raw.exclude_subsets || raw.excludeSubsets);
+  const incPar = cleanScopeStrArray(raw.include_parallels || raw.includeParallels);
+  const excPar = cleanScopeStrArray(raw.exclude_parallels || raw.excludeParallels);
+  const incKw = cleanScopeStrArray(raw.include_parallel_keywords || raw.includeParallelKeywords);
+  const excKw = cleanScopeStrArray(raw.exclude_parallel_keywords || raw.excludeParallelKeywords);
+  const incTypes = cleanScopeStrArray(raw.include_card_types || raw.includeCardTypes).filter((t) =>
+    CANONICAL_SCOPE_CARD_TYPES.some((ct) => ct.toLowerCase() === t.toLowerCase())
+  ).map((t) => CANONICAL_SCOPE_CARD_TYPES.find((ct) => ct.toLowerCase() === t.toLowerCase()) || t);
+  const excTypes = cleanScopeStrArray(raw.exclude_card_types || raw.excludeCardTypes).filter((t) =>
+    CANONICAL_SCOPE_CARD_TYPES.some((ct) => ct.toLowerCase() === t.toLowerCase())
+  ).map((t) => CANONICAL_SCOPE_CARD_TYPES.find((ct) => ct.toLowerCase() === t.toLowerCase()) || t);
+  const incAttr = cleanScopeStrArray(raw.include_attributes || raw.includeAttributes, true);
+  const excAttr = cleanScopeStrArray(raw.exclude_attributes || raw.excludeAttributes, true);
+
+  const hasSubfilters = Boolean(
+    incSub.length || excSub.length || incPar.length || excPar.length ||
+    incKw.length || excKw.length || incTypes.length || excTypes.length ||
+    incAttr.length || excAttr.length
+  );
+
+  return {
+    set: setStr,
+    mode: hasSubfilters ? 'filtered' : 'all',
+    include_subsets: incSub,
+    exclude_subsets: excSub,
+    include_parallels: incPar,
+    exclude_parallels: excPar,
+    include_parallel_keywords: incKw,
+    exclude_parallel_keywords: excKw,
+    include_card_types: incTypes,
+    exclude_card_types: excTypes,
+    include_attributes: incAttr,
+    exclude_attributes: excAttr,
+  };
+}
+
+function normalizeClientScopeFilters(list) {
+  if (!Array.isArray(list)) return [];
+  const out = [];
+  const seen = new Set();
+  for (let i = 0; i < list.length; i += 1) {
+    const normRule = normalizeClientScopeRule(list[i]);
+    if (!normRule) continue;
+    const key = normRule.set.toLowerCase();
+    if (!seen.has(key)) {
+      seen.add(key);
+      out.push(normRule);
+    }
+  }
+  return out;
+}
+
+function ScopeModeSegmentToggle({ mode, onChange }) {
+  return (
+    <div className="inline-flex items-center rounded-lg bg-slate-950 border border-slate-800 p-0.5 text-[10px] font-bold shrink-0">
+      <button
+        type="button"
+        onClick={() => onChange('include')}
+        className={`px-2 py-0.5 rounded-md transition ${mode === 'include' ? 'bg-emerald-600/30 border border-emerald-500/60 text-emerald-200' : 'text-slate-400 hover:text-slate-200'}`}
+      >
+        + Include
+      </button>
+      <button
+        type="button"
+        onClick={() => onChange('exclude')}
+        className={`px-2 py-0.5 rounded-md transition ${mode === 'exclude' ? 'bg-rose-600/30 border border-rose-500/60 text-rose-200' : 'text-slate-400 hover:text-slate-200'}`}
+      >
+        − Exclude
+      </button>
+    </div>
+  );
+}
+
+function MultiSetScopeFilterBar({
+  skin,
+  incomingScans,
+  selectedIncomingBatch,
+  setSelectedIncomingBatch,
+  refreshingIncomingScans,
+  refreshIncomingScans,
+  openOrphanPairingModal,
+  dynamicSetsNewestFirst,
+  setPreselectSet,
+  setPreselectSubset,
+  preselectCardSize,
+  setPreselectCardSize,
+  defaultRawPrice,
+  setDefaultRawPrice,
+  ingestAutoCrop,
+  setIngestAutoCrop,
+  ingestParallelHeavy,
+  setIngestParallelHeavy,
+  ingestAutoSplitFlatbed,
+  setIngestAutoSplitFlatbed,
+  ingestCardSightFb,
+  setIngestCardSightFb,
+  pendingSplitterReviews,
+  setPendingSplitterReviews,
+  refreshPendingSplitterReviews,
+  setShowSplitterStudio,
+  startLocalTask,
+  endLocalTask,
+  refreshAllHubData,
+  pushNotification,
+  onTriggerIngest,
+}) {
+  const [fastIdOnly, setFastIdOnly] = useState(true);
+  const [scopeApplyMode, setScopeApplyMode] = useState('all_batches'); // 'all_batches' | 'per_batch'
+  const [sharedScopeFilters, setSharedScopeFilters] = useState([]);
+  const [perBatchScopes, setPerBatchScopes] = useState({});
+
+  const [backendSets, setBackendSets] = useState([]);
+  const [globalTotalRows, setGlobalTotalRows] = useState(0);
+  const [previewStats, setPreviewStats] = useState({
+    totalRows: 0,
+    scopedRows: 0,
+    perSetCounts: {},
+    elapsedMs: 0,
+    loading: false,
+  });
+
+  const [setPickerOpen, setSetPickerOpen] = useState(false);
+  const [setSearchQuery, setSetSearchQuery] = useState('');
+  const [expandedSet, setExpandedSet] = useState('');
+  const [loadingSetOptions, setLoadingSetOptions] = useState(false);
+  const [activeSetOptions, setActiveSetOptions] = useState({
+    subsets: [],
+    parallels: [],
+    card_types: CANONICAL_SCOPE_CARD_TYPES,
+    attributes: [],
+    total_rows: 0,
+  });
+
+  const [cardTypeMode, setCardTypeMode] = useState('include');
+  const [subsetMode, setSubsetMode] = useState('include');
+  const [parallelMode, setParallelMode] = useState('include');
+  const [attrMode, setAttrMode] = useState('include');
+
+  const [subsetQuery, setSubsetQuery] = useState('');
+  const [parallelQuery, setParallelQuery] = useState('');
+  const [attrQuery, setAttrQuery] = useState('');
+
+  const [presets, setPresets] = useState([]);
+  const [presetMenuOpen, setPresetMenuOpen] = useState(false);
+  const [presetNameInput, setPresetNameInput] = useState('');
+  const [activePresetName, setActivePresetName] = useState('');
+  const [savingPreset, setSavingPreset] = useState(false);
+
+  const setPickerRef = useRef(null);
+  const setSearchInputRef = useRef(null);
+  const presetMenuRef = useRef(null);
+  const setOptionsCacheRef = useRef({});
+  const previewReqSeqRef = useRef(0);
+
+  const isPerBatchEditing = scopeApplyMode === 'per_batch' && Boolean(selectedIncomingBatch) && selectedIncomingBatch !== 'ALL';
+
+  const activeRules = useMemo(() => {
+    if (isPerBatchEditing) {
+      return normalizeClientScopeFilters(perBatchScopes[selectedIncomingBatch] || []);
+    }
+    return normalizeClientScopeFilters(sharedScopeFilters);
+  }, [isPerBatchEditing, perBatchScopes, selectedIncomingBatch, sharedScopeFilters]);
+
+  const allAvailableSets = useMemo(() => {
+    const merged = new Set();
+    (Array.isArray(dynamicSetsNewestFirst) ? dynamicSetsNewestFirst : []).forEach((s) => {
+      const f = formatSetDisplayName(s);
+      if (f) merged.add(f);
+    });
+    (Array.isArray(backendSets) ? backendSets : []).forEach((s) => {
+      const f = formatSetDisplayName(s);
+      if (f) merged.add(f);
+    });
+    activeRules.forEach((r) => {
+      if (r.set) merged.add(r.set);
+    });
+    return sortSetsNewestFirst(Array.from(merged));
+  }, [dynamicSetsNewestFirst, backendSets, activeRules]);
+
+  const filteredPickerSets = useMemo(() => {
+    if (!setSearchQuery.trim()) return allAvailableSets;
+    return allAvailableSets.filter((s) => matchesMultiTokenSearch(s, setSearchQuery));
+  }, [allAvailableSets, setSearchQuery]);
+
+  const activeSetMap = useMemo(() => {
+    const m = new Map();
+    activeRules.forEach((r) => m.set(r.set.toLowerCase(), r));
+    return m;
+  }, [activeRules]);
+
+  const expandedRule = useMemo(() => {
+    if (!expandedSet) return null;
+    return activeSetMap.get(expandedSet.toLowerCase()) || null;
+  }, [expandedSet, activeSetMap]);
+
+  // Keep legacy single-set state gracefully synced for Orphan Pairing fallback without locking multi-set batches
+  useEffect(() => {
+    if (typeof setPreselectSet !== 'function' || typeof setPreselectSubset !== 'function') return;
+    if (activeRules.length === 1 && activeRules[0].mode === 'all') {
+      setPreselectSet(activeRules[0].set);
+      setPreselectSubset('🌐 Auto-Detect Subset / Parallel');
+    } else {
+      setPreselectSet('🌐 Mixed / Auto-Detect Set');
+      setPreselectSubset('🌐 Auto-Detect Subset / Parallel');
+    }
+  }, [activeRules]);
+
+  // Initial load: global options + saved presets
+  useEffect(() => {
+    let cancelled = false;
+    fetch(`${NODE_API_BASE}/scope-filters/options`)
+      .then((r) => r.json())
+      .then((d) => {
+        if (cancelled || !d) return;
+        if (Array.isArray(d.sets)) setBackendSets(d.sets);
+        if (typeof d.total_rows === 'number') setGlobalTotalRows(d.total_rows);
+      })
+      .catch(() => {});
+
+    fetch(`${NODE_API_BASE}/scope-filters/presets`)
+      .then((r) => r.json())
+      .then((d) => {
+        if (cancelled || !d) return;
+        if (Array.isArray(d.presets)) setPresets(d.presets);
+      })
+      .catch(() => {});
+
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  // Close dropdown popovers on outside click / Escape
+  useEffect(() => {
+    if (!setPickerOpen && !presetMenuOpen) return undefined;
+    const onDocMouseDown = (e) => {
+      if (setPickerOpen && setPickerRef.current && !setPickerRef.current.contains(e.target)) {
+        setSetPickerOpen(false);
+      }
+      if (presetMenuOpen && presetMenuRef.current && !presetMenuRef.current.contains(e.target)) {
+        setPresetMenuOpen(false);
+      }
+    };
+    const onKeyDown = (e) => {
+      if (e.key === 'Escape') {
+        setSetPickerOpen(false);
+        setPresetMenuOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', onDocMouseDown);
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', onDocMouseDown);
+      document.removeEventListener('keydown', onKeyDown);
+    };
+  }, [setPickerOpen, presetMenuOpen]);
+
+  useEffect(() => {
+    if (setPickerOpen && setSearchInputRef.current) {
+      setSearchInputRef.current.focus();
+    }
+  }, [setPickerOpen]);
+
+  // Collapse expandedSet automatically if removed from activeRules
+  useEffect(() => {
+    if (expandedSet && !activeSetMap.has(expandedSet.toLowerCase())) {
+      setExpandedSet('');
+    }
+  }, [expandedSet, activeSetMap]);
+
+  // Fetch & locally cache per-set subfilter options when a set is opened for refinement
+  useEffect(() => {
+    if (!expandedRule) return undefined;
+    const targetSet = expandedRule.set;
+    const cacheKey = targetSet.toLowerCase();
+
+    setSubsetQuery('');
+    setParallelQuery('');
+    setAttrQuery('');
+    setCardTypeMode(expandedRule.exclude_card_types.length > 0 && expandedRule.include_card_types.length === 0 ? 'exclude' : 'include');
+    setSubsetMode(expandedRule.exclude_subsets.length > 0 && expandedRule.include_subsets.length === 0 ? 'exclude' : 'include');
+    setParallelMode(
+      (expandedRule.exclude_parallels.length > 0 || expandedRule.exclude_parallel_keywords.length > 0) &&
+      expandedRule.include_parallels.length === 0 && expandedRule.include_parallel_keywords.length === 0
+        ? 'exclude'
+        : 'include'
+    );
+    setAttrMode(expandedRule.exclude_attributes.length > 0 && expandedRule.include_attributes.length === 0 ? 'exclude' : 'include');
+
+    if (setOptionsCacheRef.current[cacheKey]) {
+      setActiveSetOptions(setOptionsCacheRef.current[cacheKey]);
+      setLoadingSetOptions(false);
+      return undefined;
+    }
+
+    let cancelled = false;
+    setLoadingSetOptions(true);
+    fetch(`${NODE_API_BASE}/scope-filters/options?set=${encodeURIComponent(targetSet)}`)
+      .then((r) => r.json())
+      .then((d) => {
+        if (cancelled) return;
+        const normalizedOpts = {
+          subsets: Array.isArray(d?.subsets) ? d.subsets : [],
+          parallels: Array.isArray(d?.parallels) ? d.parallels : [],
+          card_types: Array.isArray(d?.card_types) && d.card_types.length > 0 ? d.card_types : CANONICAL_SCOPE_CARD_TYPES,
+          attributes: Array.isArray(d?.attributes) ? d.attributes : [],
+          total_rows: Number(d?.total_rows || 0),
+        };
+        setOptionsCacheRef.current[cacheKey] = normalizedOpts;
+        setActiveSetOptions(normalizedOpts);
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setActiveSetOptions({
+            subsets: ['Base'],
+            parallels: [],
+            card_types: CANONICAL_SCOPE_CARD_TYPES,
+            attributes: COMMON_SCOPE_ATTRIBUTES,
+            total_rows: 0,
+          });
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setLoadingSetOptions(false);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [expandedRule ? expandedRule.set : '']);
+
+  // Live debounced (~150ms) preview count via POST /api/scope-filters/preview-count
+  useEffect(() => {
+    const seq = previewReqSeqRef.current + 1;
+    previewReqSeqRef.current = seq;
+    setPreviewStats((prev) => ({ ...prev, loading: true }));
+
+    const timer = setTimeout(() => {
+      fetch(`${NODE_API_BASE}/scope-filters/preview-count`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ scope_filters: activeRules }),
+      })
+        .then((r) => r.json())
+        .then((d) => {
+          if (previewReqSeqRef.current !== seq || !d) return;
+          const tRows = typeof d.total_rows === 'number' ? d.total_rows : globalTotalRows;
+          if (typeof d.total_rows === 'number' && d.total_rows > 0) setGlobalTotalRows(d.total_rows);
+          setPreviewStats({
+            totalRows: tRows,
+            scopedRows: typeof d.scoped_rows === 'number' ? d.scoped_rows : tRows,
+            perSetCounts: d.per_set_counts && typeof d.per_set_counts === 'object' ? d.per_set_counts : {},
+            elapsedMs: Number(d.elapsed_ms || 0),
+            loading: false,
+          });
+        })
+        .catch(() => {
+          if (previewReqSeqRef.current === seq) {
+            setPreviewStats((prev) => ({ ...prev, loading: false }));
+          }
+        });
+    }, 150);
+
+    return () => clearTimeout(timer);
+  }, [activeRules]);
+
+  const updateActiveRules = (updater, preservePresetLabel = false) => {
+    if (!preservePresetLabel) setActivePresetName('');
+    if (isPerBatchEditing) {
+      setPerBatchScopes((prev) => {
+        const cur = normalizeClientScopeFilters(prev[selectedIncomingBatch] || []);
+        const nextRaw = typeof updater === 'function' ? updater(cur) : updater;
+        return { ...prev, [selectedIncomingBatch]: normalizeClientScopeFilters(nextRaw) };
+      });
+    } else {
+      setSharedScopeFilters((prev) => {
+        const cur = normalizeClientScopeFilters(prev);
+        const nextRaw = typeof updater === 'function' ? updater(cur) : updater;
+        return normalizeClientScopeFilters(nextRaw);
+      });
+    }
+  };
+
+  const toggleSetInScope = (setName) => {
+    const clean = formatSetDisplayName(setName);
+    if (!clean) return;
+    const key = clean.toLowerCase();
+    updateActiveRules((prev) => {
+      const exists = prev.some((r) => r.set.toLowerCase() === key);
+      if (exists) {
+        return prev.filter((r) => r.set.toLowerCase() !== key);
+      }
+      return [...prev, createEmptyScopeFilterRule(clean)];
+    });
+  };
+
+  const removeSetFromScope = (setName) => {
+    const key = String(setName || '').toLowerCase();
+    updateActiveRules((prev) => prev.filter((r) => r.set.toLowerCase() !== key));
+  };
+
+  const mutateSetRule = (setName, mutatorFn) => {
+    const key = String(setName || '').toLowerCase();
+    updateActiveRules((prev) =>
+      prev.map((r) => {
+        if (r.set.toLowerCase() !== key) return r;
+        const draft = {
+          ...r,
+          include_subsets: [...r.include_subsets],
+          exclude_subsets: [...r.exclude_subsets],
+          include_parallels: [...r.include_parallels],
+          exclude_parallels: [...r.exclude_parallels],
+          include_parallel_keywords: [...r.include_parallel_keywords],
+          exclude_parallel_keywords: [...r.exclude_parallel_keywords],
+          include_card_types: [...r.include_card_types],
+          exclude_card_types: [...r.exclude_card_types],
+          include_attributes: [...r.include_attributes],
+          exclude_attributes: [...r.exclude_attributes],
+        };
+        mutatorFn(draft);
+        return normalizeClientScopeRule(draft);
+      })
+    );
+  };
+
+  const toggleRuleFacetValue = (setName, includeKey, excludeKey, mode, rawValue, forceUpper = false) => {
+    const val = forceUpper ? String(rawValue || '').trim().toUpperCase() : String(rawValue || '').trim();
+    if (!val) return;
+    const valLow = val.toLowerCase();
+    const targetKey = mode === 'exclude' ? excludeKey : includeKey;
+    const oppositeKey = mode === 'exclude' ? includeKey : excludeKey;
+    mutateSetRule(setName, (draft) => {
+      const inTarget = draft[targetKey].some((x) => x.toLowerCase() === valLow);
+      if (inTarget) {
+        draft[targetKey] = draft[targetKey].filter((x) => x.toLowerCase() !== valLow);
+      } else {
+        draft[targetKey] = [...draft[targetKey], val];
+        draft[oppositeKey] = draft[oppositeKey].filter((x) => x.toLowerCase() !== valLow);
+      }
+    });
+  };
+
+  const addParallelKeyword = (setName, mode, rawKeyword) => {
+    const kw = String(rawKeyword || '').trim();
+    if (!kw) return;
+    const kwLow = kw.toLowerCase();
+    const targetKey = mode === 'exclude' ? 'exclude_parallel_keywords' : 'include_parallel_keywords';
+    const oppositeKey = mode === 'exclude' ? 'include_parallel_keywords' : 'exclude_parallel_keywords';
+    mutateSetRule(setName, (draft) => {
+      if (!draft[targetKey].some((x) => x.toLowerCase() === kwLow)) {
+        draft[targetKey] = [...draft[targetKey], kw];
+      }
+      draft[oppositeKey] = draft[oppositeKey].filter((x) => x.toLowerCase() !== kwLow);
+    });
+    setParallelQuery('');
+  };
+
+  const removeSubfilterItem = (setName, arrayField, val) => {
+    const valLow = String(val || '').toLowerCase();
+    mutateSetRule(setName, (draft) => {
+      if (Array.isArray(draft[arrayField])) {
+        draft[arrayField] = draft[arrayField].filter((x) => String(x).toLowerCase() !== valLow);
+      }
+    });
+  };
+
+  const resetSetToAllCards = (setName) => {
+    mutateSetRule(setName, (draft) => {
+      draft.include_subsets = [];
+      draft.exclude_subsets = [];
+      draft.include_parallels = [];
+      draft.exclude_parallels = [];
+      draft.include_parallel_keywords = [];
+      draft.exclude_parallel_keywords = [];
+      draft.include_card_types = [];
+      draft.exclude_card_types = [];
+      draft.include_attributes = [];
+      draft.exclude_attributes = [];
+    });
+  };
+
+  const handleClearAllFilters = () => {
+    updateActiveRules([]);
+    setExpandedSet('');
+  };
+
+  const handleApplyCurrentScopeToAllBatches = () => {
+    const cloned = normalizeClientScopeFilters(activeRules);
+    setSharedScopeFilters(cloned);
+    const nextMap = {};
+    (Array.isArray(incomingScans) ? incomingScans : []).forEach((b) => {
+      if (b?.batchName) nextMap[b.batchName] = cloned;
+    });
+    setPerBatchScopes(nextMap);
+    setScopeApplyMode('all_batches');
+    if (pushNotification) {
+      pushNotification(
+        'Scope Applied to All Incoming Batches',
+        cloned.length > 0
+          ? `Applied ${cloned.length} set filter(s) across all ${incomingScans.length} incoming folder(s).`
+          : 'Cleared scope restrictions across all incoming folders.',
+        'Scan',
+        'success',
+        { toastOnly: true }
+      );
+    }
+  };
+
+  const handleSwitchScopeMode = (nextMode) => {
+    if (nextMode === scopeApplyMode) return;
+    if (nextMode === 'per_batch' && selectedIncomingBatch && selectedIncomingBatch !== 'ALL') {
+      setPerBatchScopes((prev) => {
+        if (Array.isArray(prev[selectedIncomingBatch]) && prev[selectedIncomingBatch].length > 0) return prev;
+        return { ...prev, [selectedIncomingBatch]: normalizeClientScopeFilters(sharedScopeFilters) };
+      });
+    }
+    setScopeApplyMode(nextMode);
+  };
+
+  const handleSavePreset = () => {
+    const nameTrim = presetNameInput.trim();
+    if (!nameTrim || savingPreset) return;
+    if (activeRules.length === 0) {
+      if (pushNotification) {
+        pushNotification('Add Sets First', 'Select at least one set or subfilter before saving a scope preset.', 'Scope', 'warning');
+      }
+      return;
+    }
+    setSavingPreset(true);
+    fetch(`${NODE_API_BASE}/scope-filters/presets`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name: nameTrim,
+        scope_filters: activeRules,
+      }),
+    })
+      .then((r) => r.json())
+      .then((res) => {
+        if (res && (res.ok || res.success)) {
+          if (Array.isArray(res.presets)) setPresets(res.presets);
+          setActivePresetName(res.preset?.name || nameTrim);
+          setPresetNameInput('');
+          if (pushNotification) {
+            pushNotification('Scope Preset Saved', `Saved "${nameTrim}" (${activeRules.length} set(s)).`, 'Scope', 'success', { toastOnly: true });
+          }
+        } else if (pushNotification) {
+          pushNotification('Preset Save Failed', res?.error || 'Could not save scope preset.', 'Scope', 'error');
+        }
+      })
+      .catch((err) => {
+        if (pushNotification) pushNotification('Preset Save Error', err?.message || 'Network error.', 'Scope', 'error');
+      })
+      .finally(() => setSavingPreset(false));
+  };
+
+  const handleLoadPreset = (preset) => {
+    if (!preset) return;
+    const loaded = normalizeClientScopeFilters(preset.scope_filters || []);
+    updateActiveRules(loaded, true);
+    setActivePresetName(preset.name || '');
+    setPresetMenuOpen(false);
+    if (loaded.length > 0 && expandedSet && !loaded.some((r) => r.set.toLowerCase() === expandedSet.toLowerCase())) {
+      setExpandedSet('');
+    }
+    if (pushNotification) {
+      pushNotification('Scope Preset Loaded', `Loaded "${preset.name}" (${loaded.length} set(s)).`, 'Scope', 'info', { toastOnly: true });
+    }
+  };
+
+  const handleDeletePreset = (preset, e) => {
+    if (e) e.stopPropagation();
+    const ident = preset?.id || preset?.name;
+    if (!ident) return;
+    fetch(`${NODE_API_BASE}/scope-filters/presets?id=${encodeURIComponent(ident)}`, {
+      method: 'DELETE',
+    })
+      .then((r) => r.json())
+      .then((res) => {
+        if (res && (res.ok || res.success)) {
+          if (Array.isArray(res.presets)) setPresets(res.presets);
+          if (activePresetName && activePresetName === preset.name) setActivePresetName('');
+          if (pushNotification) {
+            pushNotification('Preset Deleted', `Removed preset "${preset.name}".`, 'Scope', 'info', { toastOnly: true });
+          }
+        }
+      })
+      .catch(() => {});
+  };
+
+  const getPerSetCount = (setName) => {
+    const map = previewStats.perSetCounts || {};
+    if (Object.prototype.hasOwnProperty.call(map, setName)) return map[setName];
+    const targetLow = String(setName || '').toLowerCase();
+    const entry = Object.entries(map).find(([k]) => String(k).toLowerCase() === targetLow);
+    return entry ? entry[1] : undefined;
+  };
+
+  const handleProcessDispatch = () => {
+    let batchScopeMap;
+    if (scopeApplyMode === 'per_batch') {
+      if (selectedIncomingBatch === 'ALL') {
+        const built = {};
+        (Array.isArray(incomingScans) ? incomingScans : []).forEach((b) => {
+          const bName = b?.batchName;
+          if (!bName) return;
+          const custom = normalizeClientScopeFilters(perBatchScopes[bName] || []);
+          if (custom.length > 0) built[bName] = custom;
+          else if (sharedScopeFilters.length > 0) built[bName] = normalizeClientScopeFilters(sharedScopeFilters);
+        });
+        if (Object.keys(built).length > 0) batchScopeMap = built;
+      } else if (selectedIncomingBatch) {
+        batchScopeMap = { [selectedIncomingBatch]: activeRules };
+      }
+    }
+
+    onTriggerIngest({
+      scope_filters: activeRules,
+      fast_id_only: Boolean(fastIdOnly),
+      ...(batchScopeMap ? { batch_scope_filters: batchScopeMap } : {}),
+      locked_set: '',
+      locked_subset: '',
+    });
+  };
+
+  const handleSplitFlatbedClick = () => {
+    const taskId = startLocalTask('split_flatbed', `Splitting Flatbed PDFs (${selectedIncomingBatch || 'ALL'})...`, '✂️');
+    fetch(`${NODE_API_BASE}/batches/split-flatbed`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ batchName: selectedIncomingBatch }),
+    })
+      .then((r) => r.json())
+      .then((res) => {
+        if (res && res.success) {
+          if (res.status === 'PENDING_REVIEW') {
+            refreshPendingSplitterReviews().then((pd) => {
+              const items = Array.isArray(pd?.pending) ? pd.pending : (Array.isArray(res.stagedItems) ? res.stagedItems : []);
+              if (Array.isArray(res.stagedItems) && res.stagedItems.length > 0 && (!pd || !Array.isArray(pd.pending) || pd.pending.length === 0)) {
+                setPendingSplitterReviews(res.stagedItems);
+              }
+              if (items.length > 0 || (res.stagedItems && res.stagedItems.length > 0)) {
+                setShowSplitterStudio(true);
+                pushNotification('Flatbed Pages Staged for Review', `Staged ${res.pendingCount || items.length} multi-card page pair(s). Review boxes & pairs in the studio.`, 'Scan', 'info');
+              } else {
+                pushNotification('No Multi-Card Sheets Found', 'No multi-card flatbed PDFs required splitting in the selected batch.', 'Scan', 'info');
+              }
+            });
+          } else {
+            refreshAllHubData();
+            pushNotification('Flatbed Split Complete', `Created ${res.createdCount || 0} individual Front/Back card PDF(s).`, 'Scan', 'success');
+          }
+        } else {
+          pushNotification('Flatbed Split Error', res?.error || 'Failed to split flatbed PDFs.', 'Scan', 'error');
+        }
+      })
+      .catch((err) => {
+        pushNotification('Flatbed Split Error', err?.message || 'Network error while splitting flatbed PDFs.', 'Scan', 'error');
+      })
+      .finally(() => endLocalTask(taskId));
+  };
+
+  const displayTotalRows = previewStats.totalRows || globalTotalRows || 0;
+  const displayScopedRows = activeRules.length > 0 ? previewStats.scopedRows : displayTotalRows;
+
+  const filteredSubsetsList = useMemo(() => {
+    const baseList = Array.isArray(activeSetOptions.subsets) && activeSetOptions.subsets.length > 0
+      ? activeSetOptions.subsets
+      : ['Base'];
+    if (!subsetQuery.trim()) return baseList;
+    return baseList.filter((s) => matchesMultiTokenSearch(s, subsetQuery));
+  }, [activeSetOptions.subsets, subsetQuery]);
+
+  const filteredParallelsList = useMemo(() => {
+    const parList = Array.isArray(activeSetOptions.parallels) ? activeSetOptions.parallels : [];
+    if (!parallelQuery.trim()) return parList;
+    return parList.filter((p) => matchesMultiTokenSearch(p, parallelQuery));
+  }, [activeSetOptions.parallels, parallelQuery]);
+
+  const keywordMatchCount = useMemo(() => {
+    const kw = parallelQuery.trim().toLowerCase();
+    if (!kw) return 0;
+    const parList = Array.isArray(activeSetOptions.parallels) ? activeSetOptions.parallels : [];
+    return parList.filter((p) => String(p).toLowerCase().includes(kw)).length;
+  }, [activeSetOptions.parallels, parallelQuery]);
+
+  const availableAttrOptions = useMemo(() => {
+    const merged = new Set(COMMON_SCOPE_ATTRIBUTES);
+    (Array.isArray(activeSetOptions.attributes) ? activeSetOptions.attributes : []).forEach((a) => {
+      const up = String(a || '').trim().toUpperCase();
+      if (up) merged.add(up);
+    });
+    const arr = Array.from(merged).sort();
+    if (!attrQuery.trim()) return arr;
+    return arr.filter((a) => matchesMultiTokenSearch(a, attrQuery));
+  }, [activeSetOptions.attributes, attrQuery]);
+
+  const customPerBatchCount = useMemo(
+    () => Object.values(perBatchScopes).filter((arr) => Array.isArray(arr) && arr.length > 0).length,
+    [perBatchScopes]
+  );
+
+  return (
+    <>
+      {/* HEADER + STAGE-1 FAST ID TOGGLE + PIPELINE CHECKBOXES */}
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <h2 className="text-sm font-bold text-white">📥 Batch Scan Processor ({incomingScans.length} Incoming Folder(s))</h2>
+          <label
+            className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full border text-[11px] cursor-pointer select-none transition ${
+              fastIdOnly
+                ? 'bg-emerald-950/90 border-emerald-500/70 text-emerald-200 font-bold shadow-sm shadow-emerald-950/50'
+                : 'bg-slate-900/80 border-slate-700 text-slate-400 hover:border-slate-500'
+            }`}
+            title="Stage-1 Fast ID Only (Default ON): Rapid OCR + Topps CMP + scoped visual ID with ~800px WebP review previews, deferring disk renames & full surface grading until Commit / Prep."
+          >
+            <input
+              type="checkbox"
+              checked={fastIdOnly}
+              onChange={(e) => setFastIdOnly(e.target.checked)}
+              className="accent-emerald-400"
+            />
+            <span>⚡ Fast ID Only</span>
+          </label>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-3 text-[11px] text-slate-300">
+          <label
+            className="flex items-center gap-1.5 cursor-pointer"
+            title="Automatically crops scans to physical card edges + breathable margin while preserving full-frame raw scans in _Raw_Originals/ for one-click revert"
+          >
+            <input type="checkbox" checked={ingestAutoCrop} onChange={(e) => setIngestAutoCrop(e.target.checked)} />
+            ✂️ Auto-Crop Cards (Revertible)
+          </label>
+          <label className="flex items-center gap-1.5 cursor-pointer">
+            <input type="checkbox" checked={ingestParallelHeavy} onChange={(e) => setIngestParallelHeavy(e.target.checked)} />
+            Parallel-Heavy Stack
+          </label>
+          <label className="flex items-center gap-1.5 cursor-pointer">
+            <input type="checkbox" checked={ingestAutoSplitFlatbed} onChange={(e) => setIngestAutoSplitFlatbed(e.target.checked)} />
+            Auto-Split Flatbed PDFs
+          </label>
+          <label className="flex items-center gap-1.5 cursor-pointer">
+            <input type="checkbox" checked={ingestCardSightFb} onChange={(e) => setIngestCardSightFb(e.target.checked)} />
+            Tier-5 CardSightAI Fallback
+          </label>
+        </div>
+      </div>
+
+      {/* INCOMING SUMMARY PILLS */}
+      {incomingScans.length > 0 && (() => {
+        const targetBatches = selectedIncomingBatch === 'ALL'
+          ? incomingScans
+          : incomingScans.filter((b) => b.batchName === selectedIncomingBatch);
+        const sumCards = targetBatches.reduce((a, b) => a + Number(b.cardCount !== undefined ? b.cardCount : (b.pdfCount || 0)), 0);
+        const sumPng = targetBatches.reduce((a, b) => a + Number(b.pngPairCount || 0), 0);
+        const sumJpg = targetBatches.reduce((a, b) => a + Number(b.jpgPairCount || 0), 0);
+        const sumPdf = targetBatches.reduce((a, b) => a + Number(b.pdfOnlyCount || 0), 0);
+        const sumOrphans = targetBatches.reduce((a, b) => a + Number(b.orphanCount || 0), 0);
+        const orphanNames = targetBatches.reduce((acc, b) => acc.concat((b.orphanFiles || []).map((o) => `${o.fileName} (${o.reason})`)), []);
+        const holderTotals = {};
+        targetBatches.forEach((b) => {
+          const hc = b.holderCounts || {};
+          Object.keys(hc).forEach((k) => {
+            holderTotals[k] = (holderTotals[k] || 0) + Number(hc[k] || 0);
+          });
+        });
+        const holderCodeMap = { penny_sleeve: 'PS', toploader: 'TL', semi_rigid: 'SR', flatbed: 'FB' };
+        const badgePills = ['penny_sleeve', 'toploader', 'semi_rigid', 'flatbed']
+          .filter((k) => Number(holderTotals[k] || 0) > 0)
+          .map((k) => `${holderCodeMap[k]}:${holderTotals[k]}`);
+        return (
+          <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+            <span className="px-2 py-0.5 rounded-full bg-slate-800/80 border border-slate-700 text-slate-200 font-medium">
+              {sumCards.toLocaleString()} card{sumCards === 1 ? '' : 's'}
+            </span>
+            {sumPng > 0 && (
+              <span className="px-2 py-0.5 rounded-full bg-emerald-950/70 border border-emerald-700/60 text-emerald-300">
+                {sumPng.toLocaleString()} PNG pair{sumPng === 1 ? '' : 's'}
+              </span>
+            )}
+            {sumJpg > 0 && (
+              <span className="px-2 py-0.5 rounded-full bg-sky-950/70 border border-sky-700/60 text-sky-300">
+                {sumJpg.toLocaleString()} JPG pair{sumJpg === 1 ? '' : 's'}
+              </span>
+            )}
+            {sumPdf > 0 && (
+              <span className="px-2 py-0.5 rounded-full bg-indigo-950/70 border border-indigo-700/60 text-indigo-300">
+                {sumPdf.toLocaleString()} PDF{sumPdf === 1 ? '' : 's'}
+              </span>
+            )}
+            {badgePills.map((bp) => (
+              <span key={bp} className="px-2 py-0.5 rounded-full bg-cyan-950/70 border border-cyan-700/60 text-cyan-200 font-mono">
+                {bp}
+              </span>
+            ))}
+            {sumOrphans > 0 && (() => {
+              const firstOrphanBatch = (selectedIncomingBatch !== 'ALL'
+                ? targetBatches.find((b) => Number(b.orphanCount || 0) > 0)
+                : null) || targetBatches.find((b) => Number(b.orphanCount || 0) > 0);
+              return (
+                <button
+                  type="button"
+                  onClick={() => firstOrphanBatch && openOrphanPairingModal(firstOrphanBatch.batchName)}
+                  title={`${orphanNames.slice(0, 12).join('\n')}\n\nClick to open Match Orphan Scans`}
+                  className="px-2.5 py-0.5 rounded-full bg-amber-950/90 hover:bg-amber-900 border border-amber-500/80 text-amber-200 font-bold cursor-pointer transition shadow-sm"
+                >
+                  ⚠️ {sumOrphans} orphan file{sumOrphans === 1 ? '' : 's'} — Click to Pair
+                </button>
+              );
+            })()}
+          </div>
+        );
+      })()}
+
+      {/* E-COMMERCE MULTI-SET SCOPE FILTER BAR */}
+      <div className="bg-slate-950/75 border border-cyan-500/25 rounded-xl p-2.5 space-y-2">
+        {/* TOP FILTER CONTROLS & LIVE COUNT ROW */}
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            {/* MULTI-SET SEARCHABLE DROPDOWN */}
+            <div ref={setPickerRef} className="relative">
+              <button
+                type="button"
+                onClick={() => setSetPickerOpen((v) => !v)}
+                className={`flex items-center gap-2 px-3 py-1.5 rounded-xl border text-xs font-semibold transition ${
+                  activeRules.length > 0
+                    ? 'bg-cyan-950/70 border-cyan-400/70 text-cyan-100 shadow-sm shadow-cyan-950/60'
+                    : 'bg-slate-900 border-slate-700 text-slate-200 hover:border-cyan-500/50'
+                }`}
+              >
+                <span>🎯 {activeRules.length > 0 ? `Add / Edit Sets (${activeRules.length} Selected)` : 'Select Set(s) to Scope...'}</span>
+                <span className="text-[10px] text-slate-400">{setPickerOpen ? '▲' : '▼'}</span>
+              </button>
+
+              {setPickerOpen && (
+                <div className="absolute left-0 mt-1.5 w-[420px] max-w-[90vw] z-50 bg-slate-950 border border-cyan-500/40 rounded-xl shadow-2xl p-2.5 space-y-2">
+                  <div className="flex items-center gap-1.5">
+                    <input
+                      ref={setSearchInputRef}
+                      type="text"
+                      value={setSearchQuery}
+                      onChange={(e) => setSetSearchQuery(e.target.value)}
+                      placeholder="Search sets (e.g. 2026 Topps, Stadium Club, Chrome F1, Ginter)..."
+                      className="flex-1 bg-slate-900 border border-slate-700 focus:border-cyan-400 rounded-lg px-2.5 py-1.5 text-xs text-white outline-none"
+                    />
+                    {setSearchQuery && (
+                      <button
+                        type="button"
+                        onClick={() => setSetSearchQuery('')}
+                        className="px-2 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-[11px] text-slate-300"
+                      >
+                        ✕
+                      </button>
+                    )}
+                  </div>
+                  <div className="flex items-center justify-between text-[10.5px] text-slate-400 pb-1 border-b border-slate-800">
+                    <span>{filteredPickerSets.length.toLocaleString()} matching set{filteredPickerSets.length === 1 ? '' : 's'}</span>
+                    <div className="flex items-center gap-1.5">
+                      {activeRules.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={handleClearAllFilters}
+                          className="px-2 py-0.5 rounded bg-slate-900 hover:bg-rose-950/70 border border-slate-700 hover:border-rose-500/50 text-rose-300"
+                        >
+                          Clear Selected ({activeRules.length})
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => setSetPickerOpen(false)}
+                        className="px-2 py-0.5 rounded bg-cyan-950/80 hover:bg-cyan-900 border border-cyan-600/50 text-cyan-200 font-semibold"
+                      >
+                        Done
+                      </button>
+                    </div>
+                  </div>
+                  <div className="max-h-64 overflow-y-auto space-y-0.5 pr-0.5">
+                    {filteredPickerSets.length === 0 ? (
+                      <div className="text-xs text-slate-500 px-2 py-3 text-center">No checklist sets match &ldquo;{setSearchQuery}&rdquo;</div>
+                    ) : (
+                      filteredPickerSets.slice(0, 250).map((sName) => {
+                        const isSelected = activeSetMap.has(sName.toLowerCase());
+                        return (
+                          <div
+                            key={sName}
+                            className={`flex items-center justify-between gap-2 px-2 py-1.5 rounded-lg text-xs transition ${
+                              isSelected ? 'bg-cyan-950/60 text-cyan-100' : 'text-slate-200 hover:bg-slate-900'
+                            }`}
+                          >
+                            <label className="flex items-center gap-2 flex-1 min-w-0 cursor-pointer">
+                              <input
+                                type="checkbox"
+                                checked={isSelected}
+                                onChange={() => toggleSetInScope(sName)}
+                                className="accent-cyan-400 shrink-0"
+                              />
+                              <span className="truncate">{sName}</span>
+                            </label>
+                            {isSelected && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setExpandedSet(sName);
+                                  setSetPickerOpen(false);
+                                }}
+                                className="px-2 py-0.5 rounded bg-slate-900 hover:bg-cyan-900/80 border border-cyan-500/50 text-[10px] font-bold text-cyan-300 shrink-0"
+                              >
+                                ⚙ Refine
+                              </button>
+                            )}
+                          </div>
+                        );
+                      })
+                    )}
+                    {filteredPickerSets.length > 250 && (
+                      <div className="text-[10.5px] text-slate-500 px-2 py-1 text-center">
+                        Showing first 250 of {filteredPickerSets.length.toLocaleString()} sets — type above to narrow
+                      </div>
+                    )}
+                  </div>
+                </div>
+              )}
+            </div>
+
+            {/* MULTI-BATCH SCOPE TARGET TOGGLE */}
+            <div className="inline-flex items-center rounded-xl bg-slate-900 border border-slate-700/90 p-0.5 text-[11px]">
+              <button
+                type="button"
+                onClick={() => handleSwitchScopeMode('all_batches')}
+                title="Apply these Scope Filters uniformly to the selected batch and all queued / fanned-out incoming batches"
+                className={`px-2.5 py-1 rounded-lg font-semibold transition ${
+                  scopeApplyMode === 'all_batches'
+                    ? 'bg-cyan-500/20 border border-cyan-400/60 text-cyan-200'
+                    : 'text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                🌐 All Incoming Batches
+              </button>
+              <button
+                type="button"
+                onClick={() => handleSwitchScopeMode('per_batch')}
+                title="Configure distinct Scope Filters for each individual incoming batch folder"
+                className={`px-2.5 py-1 rounded-lg font-semibold transition ${
+                  scopeApplyMode === 'per_batch'
+                    ? 'bg-amber-500/20 border border-amber-400/60 text-amber-200'
+                    : 'text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                📁 Per-Batch{customPerBatchCount > 0 ? ` (${customPerBatchCount})` : ''}
+              </button>
+            </div>
+
+            {scopeApplyMode === 'per_batch' && (
+              <button
+                type="button"
+                onClick={handleApplyCurrentScopeToAllBatches}
+                title="Copy the currently displayed scope filters to all discovered incoming batches"
+                className="px-2.5 py-1 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-700 text-[11px] text-sky-300 font-semibold transition"
+              >
+                📋 Apply to All ({incomingScans.length})
+              </button>
+            )}
+          </div>
+
+          {/* RIGHT SIDE: LIVE PREVIEW COUNT BADGE + PRESETS + CLEAR ALL */}
+          <div className="flex flex-wrap items-center gap-2">
+            <span
+              data-testid="scope-preview-count-badge"
+              title={previewStats.elapsedMs ? `Vectorized checklist index evaluated in ${previewStats.elapsedMs}ms` : 'Live scoped candidate card count'}
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full border text-[11px] font-mono transition ${
+                activeRules.length > 0
+                  ? 'bg-emerald-950/75 border-emerald-500/50 text-emerald-200 font-semibold'
+                  : 'bg-slate-900/90 border-slate-700 text-slate-300'
+              }`}
+            >
+              {activeRules.length > 0 ? (
+                <span>
+                  {activeRules.length} set{activeRules.length === 1 ? '' : 's'} • {Number(displayScopedRows || 0).toLocaleString()} / {Number(displayTotalRows || 0).toLocaleString()} cards
+                </span>
+              ) : (
+                <span>All Sets (Unscoped) • {Number(displayTotalRows || 0).toLocaleString()} cards</span>
+              )}
+              {previewStats.loading && <span className="inline-block w-1.5 h-1.5 rounded-full bg-cyan-400 animate-ping" />}
+            </span>
+
+            {/* SAVE / LOAD PRESET DROPDOWN */}
+            <div ref={presetMenuRef} className="relative">
+              <button
+                type="button"
+                onClick={() => setPresetMenuOpen((v) => !v)}
+                className={`flex items-center gap-1.5 px-2.5 py-1 rounded-xl border text-xs font-semibold transition ${
+                  activePresetName
+                    ? 'bg-violet-950/75 border-violet-500/60 text-violet-200'
+                    : 'bg-slate-900 hover:bg-slate-800 border-slate-700 text-slate-200'
+                }`}
+              >
+                <span>📑 {activePresetName ? `Preset: ${activePresetName}` : `Presets${presets.length > 0 ? ` (${presets.length})` : ''}`}</span>
+                <span className="text-[10px] text-slate-400">{presetMenuOpen ? '▲' : '▼'}</span>
+              </button>
+
+              {presetMenuOpen && (
+                <div className="absolute right-0 mt-1.5 w-80 max-w-[90vw] z-50 bg-slate-950 border border-slate-700 rounded-xl shadow-2xl p-3 space-y-2.5">
+                  <div className="text-[11px] font-bold text-slate-200">💾 Save Current Scope Preset</div>
+                  <div className="flex items-center gap-1.5">
+                    <input
+                      type="text"
+                      value={presetNameInput}
+                      onChange={(e) => setPresetNameInput(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          e.preventDefault();
+                          handleSavePreset();
+                        }
+                      }}
+                      placeholder="Preset name (e.g. Mixed 4-Box Rip)..."
+                      className="flex-1 min-w-0 bg-slate-900 border border-slate-700 focus:border-cyan-400 rounded-lg px-2.5 py-1 text-xs text-white outline-none"
+                    />
+                    <button
+                      type="button"
+                      disabled={!presetNameInput.trim() || savingPreset || activeRules.length === 0}
+                      onClick={handleSavePreset}
+                      className="px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 text-slate-950 font-bold text-xs shrink-0"
+                    >
+                      {savingPreset ? '...' : 'Save'}
+                    </button>
+                  </div>
+
+                  <div className="border-t border-slate-800 pt-2 space-y-1">
+                    <div className="text-[10.5px] font-semibold text-slate-400">📂 Saved Presets ({presets.length})</div>
+                    {presets.length === 0 ? (
+                      <div className="text-[11px] text-slate-500 py-2 text-center">No saved presets yet.</div>
+                    ) : (
+                      <div className="max-h-48 overflow-y-auto space-y-1">
+                        {presets.map((p) => {
+                          const pCount = Array.isArray(p.scope_filters) ? p.scope_filters.length : 0;
+                          return (
+                            <div
+                              key={p.id || p.name}
+                              className="flex items-center justify-between gap-1.5 px-2 py-1.5 rounded-lg bg-slate-900/90 hover:bg-slate-800/90 border border-slate-800 text-xs"
+                            >
+                              <button
+                                type="button"
+                                onClick={() => handleLoadPreset(p)}
+                                className="flex-1 min-w-0 text-left truncate text-slate-100 hover:text-cyan-300 font-medium"
+                                title={`Load "${p.name}" (${pCount} set(s))`}
+                              >
+                                <span>{p.name}</span>
+                                <span className="ml-1.5 text-[10px] text-slate-400">({pCount} set{pCount === 1 ? '' : 's'})</span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => handleLoadPreset(p)}
+                                className="px-2 py-0.5 rounded bg-cyan-950/80 hover:bg-cyan-900 border border-cyan-600/50 text-[10.5px] text-cyan-200 font-semibold shrink-0"
+                              >
+                                Load
+                              </button>
+                              <button
+                                type="button"
+                                onClick={(e) => handleDeletePreset(p, e)}
+                                title={`Delete preset "${p.name}"`}
+                                className="px-1.5 py-0.5 rounded bg-slate-950 hover:bg-rose-950 border border-slate-800 hover:border-rose-500/60 text-[11px] text-slate-400 hover:text-rose-300 shrink-0"
+                              >
+                                ×
+                              </button>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                </div>
+              )}
+            </div>
+
+            {activeRules.length > 0 && (
+              <button
+                type="button"
+                onClick={handleClearAllFilters}
+                className="px-2.5 py-1 rounded-xl bg-rose-950/70 hover:bg-rose-900/80 border border-rose-500/50 text-rose-200 text-xs font-semibold transition"
+              >
+                Clear All
+              </button>
+            )}
+          </div>
+        </div>
+
+        {/* ACTIVE FILTER CHIPS BAR ACROSS THE TOP */}
+        {activeRules.length === 0 ? (
+          <div className="flex flex-wrap items-center justify-between gap-2 px-2 py-1 rounded-lg bg-slate-900/50 border border-slate-800/80 text-[11px] text-slate-400">
+            <span>
+              🌐 <strong className="text-slate-300">Mixed / Unscoped Auto-Detect</strong> — searching all checklist sets. Click <strong className="text-cyan-300">Select Set(s) to Scope...</strong> to lock sets, inserts, parallels, or card types.
+            </span>
+            {scopeApplyMode === 'per_batch' && selectedIncomingBatch === 'ALL' && (
+              <span className="text-amber-300 font-medium">Select a specific Incoming Batch below to edit its individual scope</span>
+            )}
+          </div>
+        ) : (
+          <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+            {activeRules.map((rule) => {
+              const isExpanded = expandedSet.toLowerCase() === rule.set.toLowerCase();
+              const setCnt = getPerSetCount(rule.set);
+              return (
+                <div
+                  key={rule.set}
+                  className={`inline-flex flex-wrap items-center gap-1 rounded-xl px-2 py-1 border transition ${
+                    isExpanded
+                      ? 'bg-slate-900/95 border-cyan-400/80 shadow-md shadow-cyan-950/50'
+                      : 'bg-slate-900/70 border-slate-700/80 hover:border-slate-600'
+                  }`}
+                >
+                  {/* SET CHIP (CLICK TO OPEN SCOPED SUBFILTER PANEL) */}
+                  <div className="inline-flex items-center gap-1">
+                    <button
+                      type="button"
+                      onClick={() => setExpandedSet(isExpanded ? '' : rule.set)}
+                      title={`Click to refine subsets, parallels, card types & attributes for ${rule.set}`}
+                      className="inline-flex items-center gap-1.5 text-xs font-bold text-white hover:text-cyan-200 transition"
+                    >
+                      <span>📚 {rule.set}</span>
+                      {setCnt !== undefined && (
+                        <span className="px-1.5 py-0.2 rounded-full bg-slate-950 border border-slate-700 text-[10px] font-mono text-cyan-300">
+                          {Number(setCnt).toLocaleString()}
+                        </span>
+                      )}
+                      <span className={`px-1.5 py-0.2 rounded text-[10px] font-semibold ${isExpanded ? 'bg-cyan-500/25 text-cyan-200' : 'bg-slate-800 text-slate-300'}`}>
+                        {isExpanded ? '▲ Refine' : '⚙ Refine'}
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        removeSetFromScope(rule.set);
+                      }}
+                      title={`Remove ${rule.set} from scope`}
+                      aria-label={`Remove ${rule.set}`}
+                      className="ml-0.5 px-1 rounded hover:bg-rose-900/80 text-slate-400 hover:text-rose-200 text-xs font-bold leading-none transition"
+                    >
+                      ×
+                    </button>
+                  </div>
+
+                  <span className="text-slate-700 text-xs select-none">|</span>
+
+                  {/* SUBFILTER CHIPS FOR THIS SET */}
+                  {rule.mode === 'all' ? (
+                    <button
+                      type="button"
+                      onClick={() => setExpandedSet(isExpanded ? '' : rule.set)}
+                      title="All cards in this set are included — click to refine"
+                      className="px-2 py-0.5 rounded-full bg-emerald-950/60 hover:bg-emerald-900/70 border border-emerald-600/50 text-emerald-300 text-[10.5px] font-semibold transition"
+                    >
+                      All Cards
+                    </button>
+                  ) : (
+                    <>
+                      {rule.include_card_types.map((t) => (
+                        <span key={`ict-${t}`} className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-emerald-950/85 border border-emerald-500/60 text-emerald-200 text-[10.5px] font-semibold">
+                          <span>+ {t}</span>
+                          <button type="button" onClick={() => removeSubfilterItem(rule.set, 'include_card_types', t)} className="hover:text-white font-bold leading-none">×</button>
+                        </span>
+                      ))}
+                      {rule.exclude_card_types.map((t) => (
+                        <span key={`ect-${t}`} className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-rose-950/85 border border-rose-500/60 text-rose-200 text-[10.5px] font-semibold">
+                          <span>− No {t}</span>
+                          <button type="button" onClick={() => removeSubfilterItem(rule.set, 'exclude_card_types', t)} className="hover:text-white font-bold leading-none">×</button>
+                        </span>
+                      ))}
+                      {rule.include_subsets.map((s) => (
+                        <span key={`isub-${s}`} className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-emerald-950/85 border border-emerald-500/60 text-emerald-200 text-[10.5px] font-medium">
+                          <span>+ Subset: {s}</span>
+                          <button type="button" onClick={() => removeSubfilterItem(rule.set, 'include_subsets', s)} className="hover:text-white font-bold leading-none">×</button>
+                        </span>
+                      ))}
+                      {rule.exclude_subsets.map((s) => (
+                        <span key={`esub-${s}`} className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-rose-950/85 border border-rose-500/60 text-rose-200 text-[10.5px] font-medium">
+                          <span>− Subset: {s}</span>
+                          <button type="button" onClick={() => removeSubfilterItem(rule.set, 'exclude_subsets', s)} className="hover:text-white font-bold leading-none">×</button>
+                        </span>
+                      ))}
+                      {rule.include_parallels.map((p) => (
+                        <span key={`ipar-${p}`} className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-emerald-950/85 border border-teal-500/60 text-teal-200 text-[10.5px] font-medium">
+                          <span>+ Parallel: {p}</span>
+                          <button type="button" onClick={() => removeSubfilterItem(rule.set, 'include_parallels', p)} className="hover:text-white font-bold leading-none">×</button>
+                        </span>
+                      ))}
+                      {rule.exclude_parallels.map((p) => (
+                        <span key={`epar-${p}`} className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-rose-950/85 border border-amber-500/60 text-amber-200 text-[10.5px] font-medium">
+                          <span>− Parallel: {p}</span>
+                          <button type="button" onClick={() => removeSubfilterItem(rule.set, 'exclude_parallels', p)} className="hover:text-white font-bold leading-none">×</button>
+                        </span>
+                      ))}
+                      {rule.include_parallel_keywords.map((kw) => (
+                        <span key={`ikw-${kw}`} className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-violet-950/90 border border-violet-400/70 text-violet-200 text-[10.5px] font-semibold">
+                          <span>Parallels ~ &quot;{kw}&quot;</span>
+                          <button type="button" onClick={() => removeSubfilterItem(rule.set, 'include_parallel_keywords', kw)} className="hover:text-white font-bold leading-none">×</button>
+                        </span>
+                      ))}
+                      {rule.exclude_parallel_keywords.map((kw) => (
+                        <span key={`ekw-${kw}`} className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-amber-950/90 border border-amber-400/70 text-amber-200 text-[10.5px] font-semibold">
+                          <span>No Parallels ~ &quot;{kw}&quot;</span>
+                          <button type="button" onClick={() => removeSubfilterItem(rule.set, 'exclude_parallel_keywords', kw)} className="hover:text-white font-bold leading-none">×</button>
+                        </span>
+                      ))}
+                      {rule.include_attributes.map((a) => (
+                        <span key={`iattr-${a}`} className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-emerald-950/85 border border-cyan-500/60 text-cyan-200 text-[10.5px] font-mono font-semibold">
+                          <span>+ {a}</span>
+                          <button type="button" onClick={() => removeSubfilterItem(rule.set, 'include_attributes', a)} className="hover:text-white font-bold leading-none">×</button>
+                        </span>
+                      ))}
+                      {rule.exclude_attributes.map((a) => (
+                        <span key={`eattr-${a}`} className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-rose-950/85 border border-amber-500/60 text-amber-200 text-[10.5px] font-mono font-semibold">
+                          <span>− No {a}</span>
+                          <button type="button" onClick={() => removeSubfilterItem(rule.set, 'exclude_attributes', a)} className="hover:text-white font-bold leading-none">×</button>
+                        </span>
+                      ))}
+                    </>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        )}
+
+        {/* PER-SET SCOPED SUBFILTER PANEL */}
+        {expandedRule && (
+          <div className="mt-2 pt-2.5 border-t border-cyan-500/30 bg-slate-900/75 rounded-xl p-3 space-y-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="text-xs font-bold text-cyan-200">
+                  🎛️ Scoped Subfilters — <span className="text-white">{expandedRule.set}</span>
+                </span>
+                <span className="px-2 py-0.5 rounded-full bg-slate-950 border border-slate-700 text-[10.5px] font-mono text-emerald-300">
+                  {Number(getPerSetCount(expandedRule.set) ?? activeSetOptions.total_rows ?? 0).toLocaleString()}
+                  {activeSetOptions.total_rows > 0 ? ` / ${Number(activeSetOptions.total_rows).toLocaleString()}` : ''} cards in set
+                </span>
+                {loadingSetOptions && (
+                  <span className="text-[11px] text-cyan-300 animate-pulse">Loading set checklist options...</span>
+                )}
+                {activeRules.length > 1 && (
+                  <div className="hidden lg:flex items-center gap-1 ml-1">
+                    {activeRules.map((r) => (
+                      <button
+                        key={`tab-${r.set}`}
+                        type="button"
+                        onClick={() => setExpandedSet(r.set)}
+                        className={`px-2 py-0.5 rounded-lg text-[10px] font-semibold border transition ${
+                          r.set.toLowerCase() === expandedRule.set.toLowerCase()
+                            ? 'bg-cyan-500/25 border-cyan-400 text-cyan-100'
+                            : 'bg-slate-950 border-slate-800 text-slate-400 hover:text-slate-200'
+                        }`}
+                      >
+                        {r.set}
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              <div className="flex items-center gap-1.5">
+                {expandedRule.mode !== 'all' && (
+                  <button
+                    type="button"
+                    onClick={() => resetSetToAllCards(expandedRule.set)}
+                    className="px-2.5 py-1 rounded-lg bg-slate-950 hover:bg-slate-800 border border-slate-700 text-[11px] text-amber-300 font-semibold"
+                  >
+                    ↺ Reset to All Cards
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setExpandedSet('')}
+                  className="px-2.5 py-1 rounded-lg bg-slate-950 hover:bg-slate-800 border border-slate-700 text-[11px] text-slate-200 font-semibold"
+                >
+                  Done ✕
+                </button>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-3">
+              {/* 1. CARD TYPES */}
+              <div className="bg-slate-950/85 border border-slate-800 rounded-xl p-2.5 space-y-2">
+                <div className="flex items-center justify-between gap-1">
+                  <span className="text-[11px] font-bold text-slate-200">1. Card Types</span>
+                  <ScopeModeSegmentToggle mode={cardTypeMode} onChange={setCardTypeMode} />
+                </div>
+                <div className="flex flex-wrap gap-1.5 pt-0.5">
+                  {CANONICAL_SCOPE_CARD_TYPES.map((ct) => {
+                    const isInc = expandedRule.include_card_types.includes(ct);
+                    const isExc = expandedRule.exclude_card_types.includes(ct);
+                    const inSet = !Array.isArray(activeSetOptions.card_types) || activeSetOptions.card_types.length === 0 || activeSetOptions.card_types.includes(ct);
+                    let cls = 'bg-slate-900 border-slate-700 text-slate-300 hover:border-slate-500';
+                    if (isInc) cls = 'bg-emerald-950/90 border-emerald-500 text-emerald-200 font-bold';
+                    else if (isExc) cls = 'bg-rose-950/90 border-rose-500 text-rose-200 font-bold';
+                    else if (!inSet) cls = 'bg-slate-950 border-slate-800/80 text-slate-500 hover:border-slate-700';
+                    return (
+                      <button
+                        key={ct}
+                        type="button"
+                        onClick={() => toggleRuleFacetValue(expandedRule.set, 'include_card_types', 'exclude_card_types', cardTypeMode, ct)}
+                        className={`px-2.5 py-1 rounded-lg border text-xs transition ${cls}`}
+                      >
+                        {isInc ? `+ ${ct}` : isExc ? `− ${ct}` : ct}
+                      </button>
+                    );
+                  })}
+                </div>
+                <div className="text-[10px] text-slate-500 leading-snug">
+                  Quickly include only specific card types or exclude types (e.g. Exclude Base, or Exclude Autograph / Relic / Numbered).
+                </div>
+              </div>
+
+              {/* 2. INSERTS / SUBSETS */}
+              <div className="bg-slate-950/85 border border-slate-800 rounded-xl p-2.5 space-y-1.5">
+                <div className="flex items-center justify-between gap-1">
+                  <span className="text-[11px] font-bold text-slate-200">
+                    2. Inserts / Subsets ({(activeSetOptions.subsets || []).length})
+                  </span>
+                  <ScopeModeSegmentToggle mode={subsetMode} onChange={setSubsetMode} />
+                </div>
+                <input
+                  type="text"
+                  value={subsetQuery}
+                  onChange={(e) => setSubsetQuery(e.target.value)}
+                  placeholder="Filter inserts / subsets..."
+                  className="w-full bg-slate-900 border border-slate-700 focus:border-cyan-400 rounded-lg px-2 py-1 text-[11px] text-white outline-none"
+                />
+                <div className="max-h-36 overflow-y-auto space-y-0.5 pr-0.5">
+                  {filteredSubsetsList.length === 0 ? (
+                    <div className="text-[11px] text-slate-500 px-2 py-2">No matching subsets</div>
+                  ) : (
+                    filteredSubsetsList.slice(0, 200).map((sub) => {
+                      const subLow = sub.toLowerCase();
+                      const isInc = expandedRule.include_subsets.some((x) => x.toLowerCase() === subLow);
+                      const isExc = expandedRule.exclude_subsets.some((x) => x.toLowerCase() === subLow);
+                      const checked = subsetMode === 'exclude' ? isExc : isInc;
+                      return (
+                        <label
+                          key={sub}
+                          className={`flex items-center justify-between gap-1.5 px-2 py-1 rounded-lg text-[11.5px] cursor-pointer ${
+                            isInc
+                              ? 'bg-emerald-950/60 text-emerald-100'
+                              : isExc
+                                ? 'bg-rose-950/60 text-rose-100'
+                                : 'text-slate-300 hover:bg-slate-900'
+                          }`}
+                        >
+                          <div className="flex items-center gap-1.5 min-w-0">
+                            <input
+                              type="checkbox"
+                              checked={checked}
+                              onChange={() => toggleRuleFacetValue(expandedRule.set, 'include_subsets', 'exclude_subsets', subsetMode, sub)}
+                              className="shrink-0"
+                            />
+                            <span className="truncate">{sub}</span>
+                          </div>
+                          {(isInc || isExc) && (
+                            <span className={`text-[9.5px] font-bold shrink-0 ${isInc ? 'text-emerald-300' : 'text-rose-300'}`}>
+                              {isInc ? 'INC' : 'EXC'}
+                            </span>
+                          )}
+                        </label>
+                      );
+                    })
+                  )}
+                </div>
+              </div>
+
+              {/* 3. PARALLELS + 1-CLICK KEYWORD MATCHER */}
+              <div className="bg-slate-950/85 border border-slate-800 rounded-xl p-2.5 space-y-1.5">
+                <div className="flex items-center justify-between gap-1">
+                  <span className="text-[11px] font-bold text-slate-200">
+                    3. Parallels ({(activeSetOptions.parallels || []).length})
+                  </span>
+                  <ScopeModeSegmentToggle mode={parallelMode} onChange={setParallelMode} />
+                </div>
+                <input
+                  type="text"
+                  value={parallelQuery}
+                  onChange={(e) => setParallelQuery(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' && parallelQuery.trim()) {
+                      e.preventDefault();
+                      addParallelKeyword(expandedRule.set, parallelMode, parallelQuery);
+                    }
+                  }}
+                  placeholder='Search or type keyword (e.g. "Mini", "Refractor")...'
+                  className="w-full bg-slate-900 border border-slate-700 focus:border-violet-400 rounded-lg px-2 py-1 text-[11px] text-white outline-none"
+                />
+                {parallelQuery.trim() && (
+                  <button
+                    type="button"
+                    onClick={() => addParallelKeyword(expandedRule.set, parallelMode, parallelQuery)}
+                    className={`w-full flex items-center justify-between gap-1.5 px-2.5 py-1 rounded-lg border text-[11px] font-bold transition ${
+                      parallelMode === 'exclude'
+                        ? 'bg-amber-950/90 hover:bg-amber-900 border-amber-400/70 text-amber-200'
+                        : 'bg-violet-950/90 hover:bg-violet-900 border-violet-400/70 text-violet-200'
+                    }`}
+                  >
+                    <span className="truncate">
+                      {parallelMode === 'exclude'
+                        ? `− Exclude all containing "${parallelQuery.trim()}"`
+                        : `+ Add all containing "${parallelQuery.trim()}"`}
+                    </span>
+                    <span className="text-[10px] font-mono opacity-90 shrink-0">
+                      ({keywordMatchCount} in set)
+                    </span>
+                  </button>
+                )}
+                <div className="max-h-32 overflow-y-auto space-y-0.5 pr-0.5">
+                  {filteredParallelsList.length === 0 ? (
+                    <div className="text-[11px] text-slate-500 px-2 py-2">
+                      {(activeSetOptions.parallels || []).length === 0
+                        ? 'No distinct parallels listed for set'
+                        : 'No exact parallel names match — use keyword button above'}
+                    </div>
+                  ) : (
+                    filteredParallelsList.slice(0, 200).map((par) => {
+                      const parLow = par.toLowerCase();
+                      const isInc = expandedRule.include_parallels.some((x) => x.toLowerCase() === parLow);
+                      const isExc = expandedRule.exclude_parallels.some((x) => x.toLowerCase() === parLow);
+                      const checked = parallelMode === 'exclude' ? isExc : isInc;
+                      return (
+                        <label
+                          key={par}
+                          className={`flex items-center justify-between gap-1.5 px-2 py-1 rounded-lg text-[11.5px] cursor-pointer ${
+                            isInc
+                              ? 'bg-emerald-950/60 text-emerald-100'
+                              : isExc
+                                ? 'bg-rose-950/60 text-rose-100'
+                                : 'text-slate-300 hover:bg-slate-900'
+                          }`}
+                        >
+                          <div className="flex items-center gap-1.5 min-w-0">
+                            <input
+                              type="checkbox"
+                              checked={checked}
+                              onChange={() => toggleRuleFacetValue(expandedRule.set, 'include_parallels', 'exclude_parallels', parallelMode, par)}
+                              className="shrink-0"
+                            />
+                            <span className="truncate">{par}</span>
+                          </div>
+                          {(isInc || isExc) && (
+                            <span className={`text-[9.5px] font-bold shrink-0 ${isInc ? 'text-emerald-300' : 'text-rose-300'}`}>
+                              {isInc ? 'INC' : 'EXC'}
+                            </span>
+                          )}
+                        </label>
+                      );
+                    })
+                  )}
+                </div>
+              </div>
+
+              {/* 4. ATTRIBUTES */}
+              <div className="bg-slate-950/85 border border-slate-800 rounded-xl p-2.5 space-y-1.5">
+                <div className="flex items-center justify-between gap-1">
+                  <span className="text-[11px] font-bold text-slate-200">4. Attributes</span>
+                  <ScopeModeSegmentToggle mode={attrMode} onChange={setAttrMode} />
+                </div>
+                <input
+                  type="text"
+                  value={attrQuery}
+                  onChange={(e) => setAttrQuery(e.target.value)}
+                  placeholder="Filter attributes (RC, SP, CL, AU...)"
+                  className="w-full bg-slate-900 border border-slate-700 focus:border-cyan-400 rounded-lg px-2 py-1 text-[11px] text-white outline-none"
+                />
+                <div className="flex flex-wrap gap-1 max-h-32 overflow-y-auto pt-0.5">
+                  {availableAttrOptions.map((attr) => {
+                    const isInc = expandedRule.include_attributes.includes(attr);
+                    const isExc = expandedRule.exclude_attributes.includes(attr);
+                    let cls = 'bg-slate-900 border-slate-700 text-slate-300 hover:border-slate-500';
+                    if (isInc) cls = 'bg-emerald-950/90 border-emerald-500 text-emerald-200 font-bold';
+                    else if (isExc) cls = 'bg-rose-950/90 border-rose-500 text-rose-200 font-bold';
+                    return (
+                      <button
+                        key={attr}
+                        type="button"
+                        onClick={() => toggleRuleFacetValue(expandedRule.set, 'include_attributes', 'exclude_attributes', attrMode, attr, true)}
+                        className={`px-2 py-0.5 rounded-lg border text-[11px] font-mono transition ${cls}`}
+                      >
+                        {isInc ? `+${attr}` : isExc ? `−${attr}` : attr}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
+      </div>
+
+      {/* BATCH SELECTION, CARD SIZE, RAW PRICE & EXECUTION ACTIONS */}
+      <div className="grid grid-cols-1 md:grid-cols-12 gap-3">
+        <div className="md:col-span-5">
+          <label className="flex items-center justify-between text-[11px] text-slate-400 mb-1">
+            <span>1. Incoming Batch</span>
+            {isPerBatchEditing && (
+              <span className="text-[10px] text-amber-300 font-semibold">
+                Editing Per-Batch Scope ({activeRules.length} set{activeRules.length === 1 ? '' : 's'})
+              </span>
+            )}
+          </label>
+          <div className="flex items-center gap-1.5">
+            <select
+              value={selectedIncomingBatch}
+              onChange={(e) => setSelectedIncomingBatch(e.target.value)}
+              className="flex-1 min-w-0 bg-slate-950 border border-slate-700 rounded-xl px-2.5 py-1.5 text-xs"
+            >
+              <option value="ALL">ALL DISCOVERED ({incomingScans.length})</option>
+              {incomingScans.map((b) => {
+                const cardCnt = Number(b.cardCount !== undefined ? b.cardCount : (b.pdfCount || 0));
+                const pngCnt = Number(b.pngPairCount || 0);
+                const jpgCnt = Number(b.jpgPairCount || 0);
+                const pdfOnlyCnt = Number(b.pdfOnlyCount || 0);
+                const fmtParts = [];
+                if (pngCnt > 0) fmtParts.push(`${pngCnt} PNG`);
+                if (jpgCnt > 0) fmtParts.push(`${jpgCnt} JPG`);
+                if (pdfOnlyCnt > 0) fmtParts.push(`${pdfOnlyCnt} PDF`);
+                const fmtSuffix = fmtParts.length > 0 ? ` — ${fmtParts.join(', ')}` : '';
+                const holderSuffix = Array.isArray(b.holderBadges) && b.holderBadges.length > 0 ? ` [${b.holderBadges.join(' ')}]` : '';
+                const orphanSuffix = Number(b.orphanCount || 0) > 0 ? ` ⚠️ ${b.orphanCount} orphan` : '';
+                const scopedBadge = scopeApplyMode === 'per_batch' && Array.isArray(perBatchScopes[b.batchName]) && perBatchScopes[b.batchName].length > 0
+                  ? ` 🎯[${perBatchScopes[b.batchName].length} set(s)]`
+                  : '';
+                return (
+                  <option key={b.batchName} value={b.batchName}>
+                    {b.batchName} ({cardCnt} card{cardCnt === 1 ? '' : 's'}{fmtSuffix}{holderSuffix}{orphanSuffix}){scopedBadge}
+                  </option>
+                );
+              })}
+            </select>
+            <button
+              type="button"
+              disabled={refreshingIncomingScans}
+              onClick={() => refreshIncomingScans({ notify: true })}
+              title="Re-scan Incoming_Scans folder for newly dropped batches"
+              className="px-2.5 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 disabled:opacity-50 border border-slate-700 text-xs font-semibold text-slate-200 shrink-0 flex items-center gap-1 transition-colors"
+            >
+              <span className={refreshingIncomingScans ? 'inline-block animate-spin' : ''}>🔄</span>
+              <span className="hidden xl:inline">{refreshingIncomingScans ? 'Scanning...' : 'Refresh'}</span>
+            </button>
+          </div>
+        </div>
+
+        <div className="md:col-span-3">
+          <label
+            className="block text-[11px] text-slate-400 mb-1"
+            title="Choose Auto to classify Standard vs Mini vs Oversized automatically, or lock a physical card size to filter subsets and apply uniform cropping"
+          >
+            2. Card Size
+          </label>
+          <select
+            value={preselectCardSize}
+            onChange={(e) => setPreselectCardSize(e.target.value)}
+            title="Auto detects Standard, Mini (1.5x2.625), or Oversized (5x7). Selecting Mini restricts candidates strictly to Mini subsets."
+            className="w-full bg-slate-950 border border-slate-700 rounded-xl px-2.5 py-1.5 text-xs"
+          >
+            <option value="auto">🌐 Auto</option>
+            <option value="standard">🃏 Standard (2.5&quot;×3.5&quot;)</option>
+            <option value="mini">📏 Mini (1.5&quot;×2.625&quot;)</option>
+            <option value="oversized">📐 Oversized (5&quot;×7&quot;)</option>
+            <option value="graded">🏆 Graded Slab (Auto Cert/QR)</option>
+          </select>
+        </div>
+
+        <div className="md:col-span-2">
+          <label className="block text-[11px] text-slate-400 mb-1">3. Default Raw Price ($)</label>
+          <div className="relative">
+            <span className="absolute left-2.5 top-1.5 text-xs text-emerald-400 font-bold">$</span>
+            <input
+              type="number"
+              step="0.25"
+              min="0.25"
+              value={defaultRawPrice}
+              onChange={(e) => setDefaultRawPrice(e.target.value)}
+              className="w-full bg-slate-950 border border-slate-700 rounded-xl pl-6 pr-2 py-1.5 text-xs font-mono"
+            />
+          </div>
+        </div>
+
+        <div className="md:col-span-2 flex items-end gap-1.5">
+          <button
+            type="button"
+            onClick={handleProcessDispatch}
+            className={`flex-1 py-2 px-2.5 rounded-xl font-bold text-xs ${skin.accentBtn}`}
+          >
+            {selectedIncomingBatch === 'ALL' ? '🚀 Process All (Parallel)' : '🚀 Process'}
+          </button>
+          <button
+            type="button"
+            onClick={handleSplitFlatbedClick}
+            title="Detect & review multi-card flatbed PDFs before splitting into individual 2-page card PDFs"
+            className="py-2 px-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs font-semibold shrink-0"
+          >
+            ✂️ Split
+          </button>
+          {pendingSplitterReviews.length > 0 && (
+            <button
+              type="button"
+              onClick={() => setShowSplitterStudio(true)}
+              className="py-2 px-2.5 rounded-xl bg-cyan-950/90 hover:bg-cyan-900 border border-cyan-500/60 text-cyan-200 text-xs font-bold shrink-0"
+              title="Open Visual Multi-Card Review Studio for staged flatbed scans"
+            >
+              ✂️ Review ({pendingSplitterReviews.length})
+            </button>
+          )}
+        </div>
+      </div>
+    </>
+  );
 }
 
 function MultiSelectFilter({ label, options, selected, onChange, searchable = false }) {
@@ -11421,6 +14157,1394 @@ function CompSourcesSettingsPanel({ skin, pushNotification }) {
   );
 }
 
+function resolveCardPrintLabel(card) {
+  if (!card || typeof card !== 'object') return 'Yes';
+  const raw = card['Print Label'] !== undefined && card['Print Label'] !== null && String(card['Print Label']).trim() !== ''
+    ? String(card['Print Label']).trim().toLowerCase()
+    : (card.Print_Label !== undefined && card.Print_Label !== null && String(card.Print_Label).trim() !== ''
+      ? String(card.Print_Label).trim().toLowerCase()
+      : '');
+  if (raw === 'yes' || raw === 'true' || raw === '1' || raw === 'y' || raw === 'on') return 'Yes';
+  if (raw === 'no' || raw === 'false' || raw === '0' || raw === 'n' || raw === 'off') return 'No';
+  if (isCardGradedRow(card)) return 'No';
+  if (String(card.Skip_Label || '').trim().toLowerCase() === 'true') return 'No';
+  return String(card.Label_Printed || '').trim().toLowerCase() === 'true' ? 'No' : 'Yes';
+}
+
+function BatchLockBadge({ batch }) {
+  if (!batch || !batch.isLockedByScanIngest) return null;
+  const tip = batch.lockReason || 'Locked by active scan_ingest worker — wait until scan completes before committing.';
+  return (
+    <span
+      title={tip}
+      className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-amber-950/90 border border-amber-500/80 text-amber-200 text-[9.5px] font-bold shrink-0"
+    >
+      <span>🔒</span>
+      <span>Scanning</span>
+    </span>
+  );
+}
+
+function TwoPhaseCommitActionGroup({
+  batches,
+  validSelectedCommitBatches,
+  commitTargetBatchNames,
+  commitTargetCardsCount,
+  isAllBatchesView,
+  currentBatchObj,
+  batchMoveAndArchive,
+  dirtyEditCount,
+  flushDirtyEditsAcrossBatches,
+  batchActionLock,
+  setBatchActionLock,
+  committingBatches,
+  setCommittingBatches,
+  isCommitRunning,
+  setBatchDraftEdits,
+  setBatchSelectedSkus,
+  setSelectedCommitBatches,
+  setInventory,
+  setBatches,
+  refreshAllHubData,
+  loadBatchesFromDisk,
+  activeBatchName,
+  pushNotification,
+  skin,
+}) {
+  const [confirmUnreviewedInfo, setConfirmUnreviewedInfo] = useState(null);
+  const [lockBanner, setLockBanner] = useState(null);
+  const [phase2Jobs, setPhase2Jobs] = useState([]);
+  const [showPhase2Popover, setShowPhase2Popover] = useState(false);
+  const [statusPollTick, setStatusPollTick] = useState(0);
+
+  const safeBatches = Array.isArray(batches) ? batches : [];
+  const targetNamesList = Array.isArray(commitTargetBatchNames) ? commitTargetBatchNames : [];
+  const targetSet = new Set(targetNamesList);
+  const targetBatchObjs = safeBatches.filter((b) => targetSet.has(b.batchName));
+  const lockedTargetBatches = targetBatchObjs.filter((b) => Boolean(b.isLockedByScanIngest));
+  const allLockedBatches = safeBatches.filter((b) => Boolean(b.isLockedByScanIngest));
+
+  const actionLocked = batchActionLock === 'clearing' || batchActionLock === 'committing';
+  const commitDisabled = Boolean(committingBatches || isCommitRunning || actionLocked || targetNamesList.length === 0 || lockedTargetBatches.length > 0);
+  const commitAllDisabled = Boolean(committingBatches || isCommitRunning || actionLocked || allLockedBatches.length > 0);
+
+  const fetchCommitStatus = () => {
+    return fetch(`${NODE_API_BASE}/batches/commit-status`)
+      .then((r) => (r.ok ? r.json() : null))
+      .then((res) => {
+        if (res && Array.isArray(res.jobs)) {
+          setPhase2Jobs(res.jobs);
+        }
+      })
+      .catch(() => {});
+  };
+
+  useEffect(() => {
+    fetchCommitStatus();
+  }, [statusPollTick]);
+
+  const activePhase2Jobs = phase2Jobs.filter((j) => j && (j.status === 'pending' || j.status === 'running'));
+  const recentCompletedPhase2 = phase2Jobs.filter((j) => j && j.status === 'completed').slice(0, 3);
+
+  useEffect(() => {
+    if (activePhase2Jobs.length === 0) return undefined;
+    const id = setInterval(() => {
+      fetchCommitStatus();
+    }, 2500);
+    return () => clearInterval(id);
+  }, [activePhase2Jobs.length]);
+
+  const performCommit = (namesList) => {
+    if (!namesList || namesList.length === 0 || committingBatches || isCommitRunning || batchActionLock === 'clearing') return;
+    setLockBanner(null);
+    setConfirmUnreviewedInfo(null);
+    setCommittingBatches(true);
+    if (typeof setBatchActionLock === 'function') setBatchActionLock('committing');
+
+    const runCommit = () =>
+      fetch(`${NODE_API_BASE}/batches/commit`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ batchNames: namesList, moveImages: batchMoveAndArchive }),
+      })
+        .then((r) => r.json().then((res) => ({ status: r.status, ok: r.ok, res })).catch(() => ({ status: r.status, ok: r.ok, res: null })))
+        .then(({ status, res }) => {
+          if (status === 409 || (res && Array.isArray(res.locked_batches) && res.locked_batches.length > 0)) {
+            const lockedList = res?.locked_batches || [];
+            const lockDetails = res?.lock_details || {};
+            const errMsg = res?.error || `Locked by active scan_ingest worker: ${lockedList.join(', ')}`;
+            setLockBanner({ error: errMsg, locked_batches: lockedList, lock_details: lockDetails });
+            pushNotification('🔒 Commit Blocked — Batch Locked', errMsg, 'Batch', 'warning');
+            if (typeof loadBatchesFromDisk === 'function') loadBatchesFromDisk(activeBatchName || '');
+            return;
+          }
+          if (res?.success) {
+            if (typeof setBatchDraftEdits === 'function') setBatchDraftEdits({});
+            if (typeof setBatchSelectedSkus === 'function') setBatchSelectedSkus([]);
+            if (typeof setSelectedCommitBatches === 'function') setSelectedCommitBatches([]);
+            if (res.asyncJob) {
+              if (typeof refreshAllHubData === 'function') refreshAllHubData('');
+              pushNotification(
+                `🎉 Committing ${namesList.length} Batch${namesList.length === 1 ? '' : 'es'} to Inventory`,
+                `Running commit worker (${Number(res.estimatedCards || 0).toLocaleString()} cards).`,
+                'Batch',
+                'info'
+              );
+            } else {
+              if (Array.isArray(res.inventoryRows) && typeof setInventory === 'function') setInventory(res.inventoryRows);
+              if (Array.isArray(res.batches) && typeof setBatches === 'function') setBatches(res.batches);
+              if (typeof refreshAllHubData === 'function') refreshAllHubData('');
+              const batchWord = Number(res.committed_batches || namesList.length) === 1 ? 'batch' : 'batches';
+              const phase2Note = res.phase2_detached ? ' Phase 2 archiving running in background.' : '';
+              pushNotification(
+                '✅ Phase 1 Committed to Inventory',
+                `Committed ${Number(res.committed_cards || 0).toLocaleString()} card(s) from ${res.committed_batches || namesList.length} ${batchWord}.${phase2Note}`,
+                'Batch',
+                'success'
+              );
+              if (res.archive_warning) {
+                pushNotification('⚠️ Batch Archive Warning', res.archive_warning, 'Batch', 'warning');
+              }
+              setStatusPollTick((t) => t + 1);
+            }
+          } else {
+            pushNotification('Commit Failed', res?.error || 'Could not commit batch(es) to Inventory.', 'Batch', 'error');
+          }
+        })
+        .catch((err) => pushNotification('Commit Error', err?.message || 'Network error while committing.', 'Batch', 'error'))
+        .finally(() => {
+          setCommittingBatches(false);
+          if (typeof setBatchActionLock === 'function') setBatchActionLock('');
+        });
+
+    if (dirtyEditCount > 0 && typeof flushDirtyEditsAcrossBatches === 'function') {
+      flushDirtyEditsAcrossBatches()
+        .then((saveRes) => {
+          if (!saveRes || !saveRes.ok) {
+            setCommittingBatches(false);
+            if (typeof setBatchActionLock === 'function') setBatchActionLock('');
+            pushNotification('Save Before Commit Failed', saveRes?.error || 'Could not flush batch edits.', 'Batch', 'error');
+            return;
+          }
+          runCommit();
+        })
+        .catch((err) => {
+          setCommittingBatches(false);
+          if (typeof setBatchActionLock === 'function') setBatchActionLock('');
+          pushNotification('Save Error', err?.message || 'Could not save batch edits.', 'Batch', 'error');
+        });
+    } else {
+      runCommit();
+    }
+  };
+
+  const requestCommit = (namesList) => {
+    if (!namesList || namesList.length === 0) return;
+    const targets = safeBatches.filter((b) => namesList.includes(b.batchName));
+    const locked = targets.filter((b) => Boolean(b.isLockedByScanIngest));
+    if (locked.length > 0) {
+      const msg = `Cannot commit while scan_ingest is active on: ${locked.map((b) => b.batchName).join(', ')}`;
+      setLockBanner({ error: msg, locked_batches: locked.map((b) => b.batchName), lock_details: {} });
+      pushNotification('🔒 Commit Blocked — Batch Locked', msg, 'Batch', 'warning');
+      return;
+    }
+    const unreviewed = targets.filter((b) => Number(b.needsReviewCount || 0) > 0);
+    if (unreviewed.length > 0) {
+      setConfirmUnreviewedInfo({
+        namesList,
+        batches: unreviewed.map((b) => ({
+          batchName: b.batchName,
+          needsReviewCount: Number(b.needsReviewCount || 0),
+          cardCount: Number(b.cardCount || 0),
+        })),
+        totalUnreviewed: unreviewed.reduce((acc, b) => acc + Number(b.needsReviewCount || 0), 0),
+      });
+      return;
+    }
+    performCommit(namesList);
+  };
+
+  return (
+    <div className="inline-flex flex-wrap items-center gap-1.5 relative">
+      <button
+        type="button"
+        disabled={commitDisabled}
+        onClick={() => requestCommit(targetNamesList)}
+        title={
+          lockedTargetBatches.length > 0
+            ? `🔒 Locked by active scan_ingest: ${lockedTargetBatches.map((b) => b.batchName).join(', ')}`
+            : batchActionLock === 'clearing'
+            ? 'Blocked while batch clear is in progress'
+            : `Commit ${targetNamesList.join(', ')} to Inventory.csv (each batch keeps its own Source_Batch)`
+        }
+        className="px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white font-bold text-xs shadow flex items-center gap-1"
+      >
+        {lockedTargetBatches.length > 0 ? (
+          <span>🔒 Locked ({lockedTargetBatches.length})</span>
+        ) : committingBatches || isCommitRunning || batchActionLock === 'committing' ? (
+          <span>⏳ Committing Phase 1...</span>
+        ) : validSelectedCommitBatches && validSelectedCommitBatches.length > 1 ? (
+          <span>🎉 Commit {validSelectedCommitBatches.length} Selected Batches ({Number(commitTargetCardsCount || 0).toLocaleString()})</span>
+        ) : isAllBatchesView ? (
+          <span>🎉 Commit All {safeBatches.length} Batches ({Number(commitTargetCardsCount || 0).toLocaleString()})</span>
+        ) : (
+          <span>🎉 Commit ({Number(commitTargetCardsCount || 0).toLocaleString()})</span>
+        )}
+      </button>
+
+      {!isAllBatchesView && safeBatches.length > 1 && (!validSelectedCommitBatches || validSelectedCommitBatches.length === 0) && (
+        <button
+          type="button"
+          disabled={commitAllDisabled}
+          onClick={() => requestCommit(safeBatches.map((b) => b.batchName))}
+          title={
+            allLockedBatches.length > 0
+              ? `🔒 Locked by active scan_ingest: ${allLockedBatches.map((b) => b.batchName).join(', ')}`
+              : 'Commit all uncommitted batches to Inventory.csv while keeping each batch separate via Source_Batch'
+          }
+          className="px-2.5 py-1.5 rounded-xl bg-emerald-950/90 hover:bg-emerald-700 border border-emerald-600/80 text-emerald-200 hover:text-white font-bold text-xs disabled:opacity-50"
+        >
+          {allLockedBatches.length > 0 ? `🔒 Commit All (${safeBatches.length})` : `🎉 Commit All (${safeBatches.length})`}
+        </button>
+      )}
+
+      {(activePhase2Jobs.length > 0 || recentCompletedPhase2.length > 0) && (
+        <div className="relative">
+          <button
+            type="button"
+            onClick={() => {
+              setShowPhase2Popover((v) => !v);
+              fetchCommitStatus();
+            }}
+            title="Async Phase 2 Archiving Progress (non-blocking — you can continue reviewing or committing)"
+            className={`px-2 py-1 rounded-xl border text-[10.5px] font-bold flex items-center gap-1 transition ${
+              activePhase2Jobs.length > 0
+                ? 'bg-sky-950/90 border-sky-500/70 text-sky-200 animate-pulse'
+                : 'bg-slate-900/90 border-emerald-600/50 text-emerald-300'
+            }`}
+          >
+            <span>{activePhase2Jobs.length > 0 ? '📦' : '✅'}</span>
+            <span>
+              {activePhase2Jobs.length > 0
+                ? `Archiving Phase 2 (${activePhase2Jobs.length})`
+                : `Phase 2 Done (${recentCompletedPhase2.length})`}
+            </span>
+          </button>
+          {showPhase2Popover && (
+            <div className="absolute right-0 mt-1.5 w-80 bg-slate-950 border border-slate-700 rounded-xl shadow-2xl p-2.5 z-50 space-y-1.5 text-[11px]">
+              <div className="flex items-center justify-between border-b border-slate-800 pb-1">
+                <span className="font-bold text-sky-300">📦 Phase 2 Archive Status</span>
+                <button type="button" onClick={() => setShowPhase2Popover(false)} className="text-slate-400 hover:text-white font-bold">✖</button>
+              </div>
+              {phase2Jobs.slice(0, 6).map((j, idx) => (
+                <div key={j.manifest || idx} className="p-1.5 rounded-lg bg-slate-900/80 border border-slate-800 space-y-0.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-mono text-white truncate">{Array.isArray(j.batches) && j.batches.length > 0 ? j.batches.join(', ') : (j.manifest || 'Phase 2 Job')}</span>
+                    <span className={`px-1.5 py-0.2 rounded text-[9.5px] font-bold uppercase ${
+                      j.status === 'completed' ? 'bg-emerald-950 text-emerald-300' : j.status === 'running' ? 'bg-sky-950 text-sky-300' : 'bg-amber-950 text-amber-300'
+                    }`}>
+                      {j.status || 'pending'}
+                    </span>
+                  </div>
+                  {j.completed_at && <div className="text-[9.5px] text-slate-400 font-mono">Completed: {j.completed_at}</div>}
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+
+      {lockBanner && (
+        <div className="px-2.5 py-1 rounded-xl bg-amber-950/95 border border-amber-500/80 text-amber-100 text-[11px] flex items-center gap-2">
+          <span>🔒 {lockBanner.error}</span>
+          <button type="button" onClick={() => setLockBanner(null)} className="text-amber-300 hover:text-white font-bold">✖</button>
+        </div>
+      )}
+
+      {confirmUnreviewedInfo && ReactDOM.createPortal(
+        <div className="fixed inset-0 z-[9999] bg-black/75 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className={`w-full max-w-lg ${skin?.cardBg || 'bg-slate-900'} border border-amber-500/70 rounded-2xl p-5 shadow-2xl space-y-4 text-xs`}>
+            <div className="flex items-start justify-between gap-2">
+              <div>
+                <h3 className="text-sm font-extrabold text-amber-300 flex items-center gap-2">
+                  <span>⚠️</span>
+                  <span>Unreviewed Cards Remaining ({confirmUnreviewedInfo.totalUnreviewed})</span>
+                </h3>
+                <p className="text-[11px] text-slate-300 mt-1">
+                  The following selected batch(es) still contain cards flagged <code className="text-amber-200">Needs_Review = True</code>. Commit anyway?
+                </p>
+              </div>
+              <button type="button" onClick={() => setConfirmUnreviewedInfo(null)} className="text-slate-400 hover:text-white font-bold">✖</button>
+            </div>
+            <div className="max-h-56 overflow-y-auto divide-y divide-slate-800 rounded-xl border border-slate-800 bg-slate-950/80">
+              {confirmUnreviewedInfo.batches.map((b) => (
+                <div key={b.batchName} className="px-3 py-2 flex items-center justify-between gap-2">
+                  <span className="font-mono font-bold text-white truncate">{b.batchName}</span>
+                  <span className="px-2 py-0.5 rounded-full bg-amber-950 border border-amber-600/70 text-amber-200 font-bold shrink-0">
+                    {b.needsReviewCount} unreviewed / {b.cardCount} cards
+                  </span>
+                </div>
+              ))}
+            </div>
+            <div className="flex items-center justify-end gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => setConfirmUnreviewedInfo(null)}
+                className="px-3.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 font-semibold"
+              >
+                Cancel &amp; Review
+              </button>
+              <button
+                type="button"
+                onClick={() => performCommit(confirmUnreviewedInfo.namesList)}
+                className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold shadow"
+              >
+                🎉 Commit Anyway (Phase 1)
+              </button>
+            </div>
+          </div>
+        </div>,
+        document.body
+      )}
+    </div>
+  );
+}
+
+function UndoCommitModal({ open, onClose, skin, pushNotification, onUndone }) {
+  const [loadingList, setLoadingList] = useState(false);
+  const [batchesList, setBatchesList] = useState([]);
+  const [listError, setListError] = useState('');
+  const [searchQ, setSearchQ] = useState('');
+  const [selectedBatch, setSelectedBatch] = useState(null);
+  const [undoMode, setUndoMode] = useState('restore_raw_for_reprocess');
+  const [previewLoading, setPreviewLoading] = useState(false);
+  const [previewData, setPreviewData] = useState(null);
+  const [previewError, setPreviewError] = useState('');
+  const [executing, setExecuting] = useState(false);
+
+  const loadCommittedBatches = () => {
+    setLoadingList(true);
+    setListError('');
+    fetch(`${NODE_API_BASE}/inventory/committed-batches`)
+      .then((r) => r.json().then((res) => ({ ok: r.ok, status: r.status, res })))
+      .then(({ ok, status, res }) => {
+        if (!ok || res?.ok === false) {
+          setListError(res?.error || `HTTP ${status} loading committed batches.`);
+          return;
+        }
+        setBatchesList(Array.isArray(res?.batches) ? res.batches : []);
+      })
+      .catch((e) => setListError(e?.message || 'Network error loading committed batches.'))
+      .finally(() => setLoadingList(false));
+  };
+
+  useEffect(() => {
+    if (open) {
+      setSelectedBatch(null);
+      setPreviewData(null);
+      setPreviewError('');
+      setUndoMode('restore_raw_for_reprocess');
+      loadCommittedBatches();
+    }
+  }, [open]);
+
+  const fetchPreview = (batchObj, modeVal) => {
+    if (!batchObj) return;
+    setSelectedBatch(batchObj);
+    setUndoMode(modeVal);
+    setPreviewLoading(true);
+    setPreviewError('');
+    fetch(`${NODE_API_BASE}/inventory/undo-commit/preview`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        source_batch: batchObj.source_batch,
+        commit_id: batchObj.commit_id || undefined,
+        mode: modeVal,
+      }),
+    })
+      .then((r) => r.json().then((res) => ({ ok: r.ok, status: r.status, res })))
+      .then(({ ok, status, res }) => {
+        if (!ok || res?.ok === false || res?.success === false) {
+          setPreviewError(res?.error || `HTTP ${status} previewing undo commit.`);
+          setPreviewData(null);
+          return;
+        }
+        setPreviewData(res);
+      })
+      .catch((e) => {
+        setPreviewError(e?.message || 'Network error previewing undo commit.');
+        setPreviewData(null);
+      })
+      .finally(() => setPreviewLoading(false));
+  };
+
+  const executeUndo = () => {
+    if (!selectedBatch || executing) return;
+    setExecuting(true);
+    setPreviewError('');
+    fetch(`${NODE_API_BASE}/inventory/undo-commit`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        source_batch: selectedBatch.source_batch,
+        commit_id: selectedBatch.commit_id || undefined,
+        mode: undoMode,
+      }),
+    })
+      .then((r) => r.json().then((res) => ({ ok: r.ok, status: r.status, res })))
+      .then(({ ok, status, res }) => {
+        if (!ok || res?.ok === false || res?.success === false) {
+          const errMsg = res?.error || `HTTP ${status} rolling back commit.`;
+          setPreviewError(errMsg);
+          if (typeof pushNotification === 'function') pushNotification('Undo Commit Failed', errMsg, 'Inventory', 'error');
+          return;
+        }
+        const dest = res?.restored_raw_path || res?.restored_batch_path || 'restored folder';
+        if (typeof pushNotification === 'function') {
+          pushNotification(
+            '↩️ Commit Rolled Back',
+            `Removed ${res?.removed_sku_count || 0} SKU(s), cleaned ${res?.cleaned_images_count || 0} image(s), purged ${res?.prototypes_purged || 0} prototype(s). Restored to ${dest}.`,
+            'Inventory',
+            'success'
+          );
+        }
+        if (typeof onUndone === 'function') onUndone(res);
+        setSelectedBatch(null);
+        setPreviewData(null);
+        loadCommittedBatches();
+      })
+      .catch((e) => {
+        setPreviewError(e?.message || 'Network error during undo commit.');
+        if (typeof pushNotification === 'function') pushNotification('Undo Commit Error', e?.message || 'Network error.', 'Inventory', 'error');
+      })
+      .finally(() => setExecuting(false));
+  };
+
+  if (!open) return null;
+
+  const filteredBatches = batchesList.filter((b) => {
+    if (!searchQ.trim()) return true;
+    const hay = `${b.source_batch || ''} ${b.commit_id || ''} ${(b.sets || []).join(' ')} ${b.date_added || ''}`.toLowerCase();
+    return hay.includes(searchQ.trim().toLowerCase());
+  });
+
+  return ReactDOM.createPortal(
+    <div className="fixed inset-0 z-[9998] bg-black/75 backdrop-blur-sm flex items-center justify-center p-4">
+      <div className={`w-full max-w-4xl max-h-[88vh] flex flex-col ${skin?.cardBg || 'bg-slate-900'} border border-cyan-500/40 rounded-2xl shadow-2xl overflow-hidden text-xs`}>
+        <div className="px-5 py-3.5 border-b border-slate-800 flex items-center justify-between gap-2 shrink-0">
+          <div>
+            <h3 className="text-sm font-extrabold text-white flex items-center gap-2">
+              <span>↩️</span>
+              <span>Undo Commit to Inventory (Safe Journaled &amp; Historical Rollback)</span>
+            </h3>
+            <p className="text-[11px] text-slate-400">
+              Creates a timestamped <code className="text-cyan-300">Inventory.*.bak.csv</code> backup, removes committed SKUs &amp; moved collection images, purges scanner prototypes, and restores raw scans or review batch.
+            </p>
+          </div>
+          <button type="button" onClick={onClose} className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 font-bold">✖</button>
+        </div>
+
+        <div className="flex-1 min-h-0 overflow-y-auto p-5 space-y-4">
+          {!selectedBatch ? (
+            <div className="space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <input
+                  value={searchQ}
+                  onChange={(e) => setSearchQ(e.target.value)}
+                  placeholder="Filter committed batches by Source_Batch, Set, or Date..."
+                  className="flex-1 min-w-[220px] bg-slate-950 border border-slate-700 rounded-xl px-3 py-1.5 text-xs"
+                />
+                <button
+                  type="button"
+                  disabled={loadingList}
+                  onClick={loadCommittedBatches}
+                  className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-sky-300 font-semibold"
+                >
+                  {loadingList ? '⏳ Loading...' : '🔄 Refresh'}
+                </button>
+              </div>
+
+              {listError && (
+                <div className="p-3 rounded-xl bg-rose-950/90 border border-rose-500/70 text-rose-100">{listError}</div>
+              )}
+
+              {loadingList ? (
+                <div className="p-8 text-center text-slate-400">Loading committed batches from journal &amp; Inventory.csv...</div>
+              ) : filteredBatches.length === 0 ? (
+                <div className="p-8 text-center text-slate-400 border border-slate-800 rounded-xl bg-slate-950/60">
+                  No committed batches found matching your filter.
+                </div>
+              ) : (
+                <div className="divide-y divide-slate-800 rounded-xl border border-slate-800 bg-slate-950/75">
+                  {filteredBatches.map((b, idx) => (
+                    <div key={`${b.source_batch}-${b.commit_id || idx}`} className="p-3 flex flex-wrap items-center justify-between gap-3 hover:bg-slate-900/60">
+                      <div className="min-w-0 flex-1 space-y-1">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="font-mono font-extrabold text-white text-xs">{b.source_batch}</span>
+                          <span className="px-1.5 py-0.5 rounded bg-sky-950 border border-sky-700 text-sky-200 font-mono text-[10px] font-bold">
+                            {Number(b.sku_count || 0).toLocaleString()} SKU{Number(b.sku_count || 0) === 1 ? '' : 's'}
+                          </span>
+                          <span className={`px-1.5 py-0.5 rounded border text-[10px] font-bold ${
+                            b.is_journaled
+                              ? 'bg-emerald-950/80 border-emerald-700 text-emerald-200'
+                              : 'bg-amber-950/80 border-amber-700 text-amber-200'
+                          }`}>
+                            {b.is_journaled ? '📓 Journaled' : '🕰️ Historical'}
+                          </span>
+                          <span className={`px-1.5 py-0.5 rounded border text-[10px] font-semibold ${
+                            b.raw_archive_available
+                              ? 'bg-emerald-950/60 border-emerald-700/60 text-emerald-300'
+                              : 'bg-slate-900 border-slate-700 text-slate-500'
+                          }`}>
+                            {b.raw_archive_available ? '📦 Raw Archive Ready' : 'No Raw Archive'}
+                          </span>
+                          <span className={`px-1.5 py-0.5 rounded border text-[10px] font-semibold ${
+                            b.batch_archive_available
+                              ? 'bg-cyan-950/60 border-cyan-700/60 text-cyan-300'
+                              : 'bg-slate-900 border-slate-700 text-slate-500'
+                          }`}>
+                            {b.batch_archive_available ? '🗂️ Batch Archive Ready' : 'No Batch Archive'}
+                          </span>
+                        </div>
+                        <div className="text-[10.5px] text-slate-400 flex flex-wrap items-center gap-2">
+                          <span>Date: <span className="font-mono text-slate-300">{b.date_added || b.timestamp || '—'}</span></span>
+                          {Array.isArray(b.sets) && b.sets.length > 0 && (
+                            <span className="truncate max-w-md">• Sets: {b.sets.slice(0, 3).join(', ')}{b.sets.length > 3 ? ` (+${b.sets.length - 3})` : ''}</span>
+                          )}
+                          {b.prototype_count > 0 && (
+                            <span className="text-fuchsia-300 font-semibold">• {b.prototype_count} prototype(s)</span>
+                          )}
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => fetchPreview(b, 'restore_raw_for_reprocess')}
+                        className="px-3 py-1.5 rounded-xl bg-amber-950/90 hover:bg-amber-800 border border-amber-600/80 text-amber-100 font-bold shrink-0"
+                      >
+                        ↩️ Undo Commit…
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          ) : (
+            <div className="space-y-4">
+              <div className="flex items-center justify-between gap-2">
+                <button
+                  type="button"
+                  disabled={executing}
+                  onClick={() => { setSelectedBatch(null); setPreviewData(null); setPreviewError(''); }}
+                  className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 font-semibold"
+                >
+                  ⬅ Back to Committed Batches
+                </button>
+                <span className="font-mono font-bold text-cyan-300">{selectedBatch.source_batch}</span>
+              </div>
+
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                <button
+                  type="button"
+                  disabled={executing || previewLoading}
+                  onClick={() => fetchPreview(selectedBatch, 'restore_raw_for_reprocess')}
+                  className={`p-3 rounded-xl border text-left transition ${
+                    undoMode === 'restore_raw_for_reprocess'
+                      ? 'bg-emerald-950/60 border-emerald-500 text-white'
+                      : 'bg-slate-950/80 border-slate-800 text-slate-300 hover:border-slate-600'
+                  }`}
+                >
+                  <div className="font-bold text-xs flex items-center justify-between">
+                    <span>🔄 Restore Raw Scans to Incoming (Re-Process)</span>
+                    {undoMode === 'restore_raw_for_reprocess' && <span className="text-emerald-300 text-[10px] font-extrabold">SELECTED</span>}
+                  </div>
+                  <div className="text-[10.5px] text-slate-400 mt-1">
+                    Restores archived raw scans back to <code className="text-slate-200">Unprocessed_Cards/Incoming_Scans/</code> so you can re-run scan ingestion from scratch.
+                  </div>
+                </button>
+                <button
+                  type="button"
+                  disabled={executing || previewLoading}
+                  onClick={() => fetchPreview(selectedBatch, 'restore_to_review_batch')}
+                  className={`p-3 rounded-xl border text-left transition ${
+                    undoMode === 'restore_to_review_batch'
+                      ? 'bg-sky-950/60 border-sky-500 text-white'
+                      : 'bg-slate-950/80 border-slate-800 text-slate-300 hover:border-slate-600'
+                  }`}
+                >
+                  <div className="font-bold text-xs flex items-center justify-between">
+                    <span>🔎 Restore to Review Batch</span>
+                    {undoMode === 'restore_to_review_batch' && <span className="text-sky-300 text-[10px] font-extrabold">SELECTED</span>}
+                  </div>
+                  <div className="text-[10.5px] text-slate-400 mt-1">
+                    Restores the committed batch folder &amp; manifest back into <code className="text-slate-200">Uncommitted_Batches/</code> for Guided Review.
+                  </div>
+                </button>
+              </div>
+
+              {previewLoading && (
+                <div className="p-6 text-center text-slate-300 border border-slate-800 rounded-xl bg-slate-950/70">
+                  ⏳ Computing dry-run rollback impact...
+                </div>
+              )}
+
+              {previewError && (
+                <div className="p-3 rounded-xl bg-rose-950/90 border border-rose-500/70 text-rose-100">{previewError}</div>
+              )}
+
+              {previewData && !previewLoading && (
+                <div className="p-4 rounded-xl bg-slate-950/90 border border-slate-800 space-y-3">
+                  <div className="text-xs font-bold text-white">📊 Dry-Run Rollback Preview</div>
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+                    <div className="p-2.5 rounded-lg bg-slate-900 border border-slate-800">
+                      <div className="text-[10px] text-slate-400">SKUs to Remove</div>
+                      <div className="text-base font-extrabold font-mono text-rose-300">{Number(previewData.sku_count || 0).toLocaleString()}</div>
+                    </div>
+                    <div className="p-2.5 rounded-lg bg-slate-900 border border-slate-800">
+                      <div className="text-[10px] text-slate-400">Collection Images</div>
+                      <div className="text-base font-extrabold font-mono text-amber-300">{Number(previewData.image_count || 0).toLocaleString()}</div>
+                    </div>
+                    <div className="p-2.5 rounded-lg bg-slate-900 border border-slate-800">
+                      <div className="text-[10px] text-slate-400">Scanner Prototypes</div>
+                      <div className="text-base font-extrabold font-mono text-fuchsia-300">{Number(previewData.prototype_count || 0).toLocaleString()}</div>
+                    </div>
+                    <div className="p-2.5 rounded-lg bg-slate-900 border border-slate-800">
+                      <div className="text-[10px] text-slate-400">Archive Status</div>
+                      <div className="text-[11px] font-bold mt-1 text-emerald-300">
+                        {undoMode === 'restore_raw_for_reprocess'
+                          ? (previewData.can_restore_raw ? '✅ Raw Ready' : '⚠️ Missing Raw')
+                          : (previewData.can_restore_review_batch ? '✅ Batch Ready' : '⚠️ Missing Batch')}
+                      </div>
+                    </div>
+                  </div>
+                  <div className="text-[11px] text-slate-300 space-y-1 font-mono bg-slate-900/60 p-2.5 rounded-lg border border-slate-800">
+                    <div>Raw Archive: {previewData.raw_archive_path || 'Not found'}</div>
+                    <div>Batch Archive: {previewData.batch_archive_path || 'Not found'}</div>
+                  </div>
+                  {Array.isArray(previewData.warnings) && previewData.warnings.length > 0 && (
+                    <div className="p-2.5 rounded-lg bg-amber-950/70 border border-amber-500/60 text-amber-100 space-y-1">
+                      <div className="font-bold">⚠️ Warnings:</div>
+                      {previewData.warnings.map((w, i) => <div key={i}>• {w}</div>)}
+                    </div>
+                  )}
+                  <div className="flex items-center justify-end gap-2 pt-2">
+                    <button
+                      type="button"
+                      disabled={executing}
+                      onClick={onClose}
+                      className="px-3.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 font-semibold"
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      type="button"
+                      disabled={executing || (undoMode === 'restore_raw_for_reprocess' && previewData.can_restore_raw === false) || (undoMode === 'restore_to_review_batch' && previewData.can_restore_review_batch === false)}
+                      onClick={executeUndo}
+                      className="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-500 disabled:opacity-45 text-white font-extrabold shadow"
+                    >
+                      {executing ? '⏳ Rolling Back...' : '⚠️ Confirm & Execute Undo Commit'}
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      </div>
+    </div>,
+    document.body
+  );
+}
+
+function PrintLabelBulkModal({ open, onClose, selectedSkus, skin, pushNotification, onUpdated }) {
+  const safeSel = Array.isArray(selectedSkus) ? selectedSkus : [];
+  const [targetVal, setTargetVal] = useState('Yes');
+  const [scopeMode, setScopeMode] = useState(safeSel.length > 0 ? 'selected' : 'range');
+  const [skuInput, setSkuInput] = useState('');
+  const [minSku, setMinSku] = useState('');
+  const [maxSku, setMaxSku] = useState('');
+  const [cutoffSku, setCutoffSku] = useState('');
+  const [sourceBatch, setSourceBatch] = useState('');
+  const [saving, setSaving] = useState(false);
+
+  useEffect(() => {
+    if (open) {
+      setScopeMode(safeSel.length > 0 ? 'selected' : 'range');
+    }
+  }, [open, safeSel.length]);
+
+  if (!open) return null;
+
+  const submitBulk = () => {
+    const body = { print_label: targetVal };
+    if (scopeMode === 'selected') {
+      const typed = skuInput.trim() ? expandSkuRangeTokens(skuInput) : [];
+      const merged = Array.from(new Set([...safeSel, ...typed]));
+      if (merged.length === 0) {
+        if (typeof pushNotification === 'function') {
+          pushNotification('No SKUs Selected', 'Select rows in Inventory or enter SKUs / ranges.', 'Labels', 'warning');
+        }
+        return;
+      }
+      body.skus = merged;
+    } else {
+      if (minSku.trim()) body.min_sku = minSku.trim();
+      if (maxSku.trim()) body.max_sku = maxSku.trim();
+      if (cutoffSku.trim()) body.cutoff_sku = cutoffSku.trim();
+      if (sourceBatch.trim()) body.source_batch = sourceBatch.trim();
+      if (!body.min_sku && !body.max_sku && !body.cutoff_sku && !body.source_batch) {
+        if (typeof pushNotification === 'function') {
+          pushNotification('Missing Filter', 'Enter a Min SKU, Max/Cutoff SKU, or Source Batch.', 'Labels', 'warning');
+        }
+        return;
+      }
+    }
+
+    setSaving(true);
+    fetch(`${NODE_API_BASE}/labels/set-print-label`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    })
+      .then((r) => r.json().then((res) => ({ ok: r.ok, status: r.status, res })))
+      .then(({ ok, status, res }) => {
+        if (!ok || !res?.success) {
+          if (typeof pushNotification === 'function') {
+            pushNotification('Print Label Update Failed', res?.error || `HTTP ${status}`, 'Labels', 'error');
+          }
+          return;
+        }
+        if (typeof pushNotification === 'function') {
+          pushNotification(
+            `Print Label = ${res.print_label || targetVal}`,
+            `Updated ${res.updatedCount || 0} SKU(s) in Inventory.csv.`,
+            'Labels',
+            'success',
+            { toastOnly: true }
+          );
+        }
+        if (typeof onUpdated === 'function') onUpdated(res);
+        onClose();
+      })
+      .catch((e) => {
+        if (typeof pushNotification === 'function') pushNotification('Print Label Error', e?.message || 'Request failed.', 'Labels', 'error');
+      })
+      .finally(() => setSaving(false));
+  };
+
+  return ReactDOM.createPortal(
+    <div className="fixed inset-0 z-[9998] bg-black/75 backdrop-blur-sm flex items-center justify-center p-4">
+      <div className={`w-full max-w-lg ${skin?.cardBg || 'bg-slate-900'} border border-cyan-500/40 rounded-2xl p-5 shadow-2xl space-y-4 text-xs`}>
+        <div className="flex items-center justify-between gap-2">
+          <h3 className="text-sm font-extrabold text-white">🏷️ Bulk Set Print Label</h3>
+          <button type="button" onClick={onClose} className="px-2 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 font-bold">✖</button>
+        </div>
+
+        <div className="space-y-1.5">
+          <label className="block text-[11px] font-bold text-slate-300">Target Print Label Value</label>
+          <div className="grid grid-cols-2 gap-2">
+            <button
+              type="button"
+              onClick={() => setTargetVal('Yes')}
+              className={`py-2 px-3 rounded-xl border font-bold transition ${
+                targetVal === 'Yes' ? 'bg-emerald-600 border-emerald-400 text-white shadow' : 'bg-slate-950 border-slate-700 text-slate-300'
+              }`}
+            >
+              ✅ Yes (Queue for Print)
+            </button>
+            <button
+              type="button"
+              onClick={() => setTargetVal('No')}
+              className={`py-2 px-3 rounded-xl border font-bold transition ${
+                targetVal === 'No' ? 'bg-amber-700 border-amber-400 text-white shadow' : 'bg-slate-950 border-slate-700 text-slate-300'
+              }`}
+            >
+              🚫 No (Skip / Printed)
+            </button>
+          </div>
+        </div>
+
+        <div className="flex items-center gap-1.5 bg-slate-950 p-1 rounded-xl border border-slate-800">
+          <button
+            type="button"
+            onClick={() => setScopeMode('selected')}
+            className={`flex-1 py-1.5 rounded-lg font-bold ${scopeMode === 'selected' ? (skin?.accentActive || 'bg-cyan-900 text-white') : 'text-slate-400'}`}
+          >
+            Selected / Explicit SKUs ({safeSel.length})
+          </button>
+          <button
+            type="button"
+            onClick={() => setScopeMode('range')}
+            className={`flex-1 py-1.5 rounded-lg font-bold ${scopeMode === 'range' ? (skin?.accentActive || 'bg-cyan-900 text-white') : 'text-slate-400'}`}
+          >
+            SKU Range / Cutoff / Batch
+          </button>
+        </div>
+
+        {scopeMode === 'selected' ? (
+          <div className="space-y-2">
+            <div className="text-[11px] text-slate-300">
+              Currently selected rows: <span className="font-mono font-bold text-cyan-300">{safeSel.length}</span>
+            </div>
+            <textarea
+              rows={2}
+              value={skuInput}
+              onChange={(e) => setSkuInput(e.target.value)}
+              placeholder="Optional extra SKUs or ranges (e.g. 1000001, 1000010-1000050)"
+              className="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-xs font-mono"
+            />
+          </div>
+        ) : (
+          <div className="grid grid-cols-2 gap-2">
+            <div>
+              <label className="block text-[10.5px] text-slate-400 mb-1">Min SKU (&gt;=)</label>
+              <input value={minSku} onChange={(e) => setMinSku(e.target.value)} placeholder="e.g. 1000001" className="w-full bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-1.5 font-mono" />
+            </div>
+            <div>
+              <label className="block text-[10.5px] text-slate-400 mb-1">Max SKU (&lt;=)</label>
+              <input value={maxSku} onChange={(e) => setMaxSku(e.target.value)} placeholder="e.g. 1000500" className="w-full bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-1.5 font-mono" />
+            </div>
+            <div>
+              <label className="block text-[10.5px] text-slate-400 mb-1">Cutoff SKU (all &lt;= cutoff)</label>
+              <input value={cutoffSku} onChange={(e) => setCutoffSku(e.target.value)} placeholder="e.g. 1000250" className="w-full bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-1.5 font-mono" />
+            </div>
+            <div>
+              <label className="block text-[10.5px] text-slate-400 mb-1">Source_Batch (exact)</label>
+              <input value={sourceBatch} onChange={(e) => setSourceBatch(e.target.value)} placeholder="Optional batch name" className="w-full bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-1.5 font-mono" />
+            </div>
+          </div>
+        )}
+
+        <div className="flex items-center justify-end gap-2 pt-1">
+          <button type="button" onClick={onClose} className="px-3.5 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 font-semibold">Cancel</button>
+          <button
+            type="button"
+            disabled={saving}
+            onClick={submitBulk}
+            className={`px-4 py-1.5 rounded-xl font-bold disabled:opacity-50 ${skin?.accentBtn || 'bg-cyan-500 text-slate-950'}`}
+          >
+            {saving ? '⏳ Updating...' : `Apply Print Label = ${targetVal}`}
+          </button>
+        </div>
+      </div>
+    </div>,
+    document.body
+  );
+}
+
+function CleanShutdownButton({ pushNotification, compact = true }) {
+  const [confirming, setConfirming] = useState(false);
+  const [shuttingDown, setShuttingDown] = useState(false);
+
+  const triggerShutdown = () => {
+    if (shuttingDown) return;
+    setShuttingDown(true);
+    fetch(`${NODE_API_BASE}/system/shutdown`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ force: false }),
+    })
+      .then((r) => r.json().then((res) => ({ ok: r.ok, res })).catch(() => ({ ok: r.ok, res: {} })))
+      .then(({ ok, res }) => {
+        if (ok && (res?.ok || res?.shutting_down)) {
+          if (typeof pushNotification === 'function') {
+            pushNotification('🔌 Clean Shutdown Initiated', res?.message || 'Stopping workers and Hub server cleanly...', 'System', 'warning');
+          }
+        } else {
+          setShuttingDown(false);
+          setConfirming(false);
+          if (typeof pushNotification === 'function') {
+            pushNotification('Shutdown Failed', res?.error || 'Could not initiate clean shutdown.', 'System', 'error');
+          }
+        }
+      })
+      .catch((e) => {
+        setShuttingDown(false);
+        setConfirming(false);
+        if (typeof pushNotification === 'function') pushNotification('Shutdown Error', e?.message || 'Request failed.', 'System', 'error');
+      });
+  };
+
+  if (shuttingDown) {
+    return (
+      <span className="px-2.5 py-1.5 rounded-xl bg-rose-950/90 border border-rose-500 text-rose-200 text-[11px] font-bold animate-pulse">
+        🔌 Shutting down cleanly...
+      </span>
+    );
+  }
+
+  if (confirming) {
+    return (
+      <div className="inline-flex items-center gap-1 bg-rose-950/90 border border-rose-500/80 rounded-xl px-2 py-1 text-[11px]">
+        <span className="text-rose-200 font-bold">Shut down Hub?</span>
+        <button type="button" onClick={triggerShutdown} className="px-2 py-0.5 rounded-lg bg-rose-600 hover:bg-rose-500 text-white font-extrabold">Yes</button>
+        <button type="button" onClick={() => setConfirming(false)} className="px-2 py-0.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300">Cancel</button>
+      </div>
+    );
+  }
+
+  return (
+    <button
+      type="button"
+      onClick={() => setConfirming(true)}
+      title="Gracefully terminate child workers, flush caches, and shut down Tabulas Card Hub cleanly"
+      className={compact
+        ? 'h-10 px-2.5 rounded-2xl bg-slate-800/90 hover:bg-rose-950 border border-slate-700 hover:border-rose-500/70 text-rose-300 text-xs font-bold flex items-center gap-1 transition'
+        : 'px-4 py-2 rounded-xl bg-rose-950/90 hover:bg-rose-800 border border-rose-600 text-rose-100 text-xs font-extrabold flex items-center gap-1.5 transition'
+      }
+    >
+      <span>🔌</span>
+      <span>{compact ? 'Quit' : 'Shut Down App Cleanly'}</span>
+    </button>
+  );
+}
+
+function DevToolsMemoryAndOrphansPanel({ skin, pushNotification }) {
+  const [memStats, setMemStats] = useState(null);
+  const [memLoading, setMemLoading] = useState(false);
+  const [purgingMode, setPurgingMode] = useState('');
+  const [clearDiskTemp, setClearDiskTemp] = useState(false);
+  const [lastPurgeResult, setLastPurgeResult] = useState(null);
+
+  const [orphanScanLoading, setOrphanScanLoading] = useState(false);
+  const [orphanResult, setOrphanResult] = useState(null);
+  const [orphanCleaning, setOrphanCleaning] = useState(false);
+  const [confirmDeleteOrphans, setConfirmDeleteOrphans] = useState(false);
+  const [lastCleanResult, setLastCleanResult] = useState(null);
+
+  const fetchMemoryStats = () => {
+    setMemLoading(true);
+    fetch(`${NODE_API_BASE}/dev/memory-stats`)
+      .then((r) => r.json())
+      .then((res) => {
+        if (res && res.ok !== false) setMemStats(res);
+      })
+      .catch(() => {})
+      .finally(() => setMemLoading(false));
+  };
+
+  useEffect(() => {
+    fetchMemoryStats();
+  }, []);
+
+  const runPurge = (mode) => {
+    if (purgingMode) return;
+    setPurgingMode(mode);
+    fetch(`${NODE_API_BASE}/dev/purge-memory`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mode, clear_disk_temp: clearDiskTemp }),
+    })
+      .then((r) => r.json().then((res) => ({ ok: r.ok, status: r.status, res })))
+      .then(({ ok, status, res }) => {
+        if (!ok || res?.ok === false) {
+          if (typeof pushNotification === 'function') pushNotification('Memory Purge Failed', res?.error || `HTTP ${status}`, 'DevTools', 'error');
+          return;
+        }
+        setLastPurgeResult(res);
+        if (res?.stats) setMemStats(res.stats);
+        else fetchMemoryStats();
+        if (typeof pushNotification === 'function') {
+          pushNotification(
+            mode === 'full_cold' ? '❄️ Full Cold RAM Reset Complete' : '🧹 Images & GPU Cache Purged',
+            `RAM: ${res.before_ram_mb ?? '?'} MB → ${res.after_ram_mb ?? '?'} MB (freed ${res.freed_ram_mb ?? 0} MB).`,
+            'DevTools',
+            'success'
+          );
+        }
+      })
+      .catch((e) => {
+        if (typeof pushNotification === 'function') pushNotification('Memory Purge Error', e?.message || 'Request failed.', 'DevTools', 'error');
+      })
+      .finally(() => setPurgingMode(''));
+  };
+
+  const scanOrphans = () => {
+    setOrphanScanLoading(true);
+    setConfirmDeleteOrphans(false);
+    fetch(`${NODE_API_BASE}/dev/orphan-collection-images`)
+      .then((r) => r.json())
+      .then((res) => {
+        if (res && res.ok !== false) {
+          setOrphanResult(res);
+        } else if (typeof pushNotification === 'function') {
+          pushNotification('Orphan Scan Failed', res?.error || 'Could not scan _My_Collection.', 'DevTools', 'error');
+        }
+      })
+      .catch((e) => {
+        if (typeof pushNotification === 'function') pushNotification('Orphan Scan Error', e?.message || 'Request failed.', 'DevTools', 'error');
+      })
+      .finally(() => setOrphanScanLoading(false));
+  };
+
+  const cleanOrphans = (action) => {
+    if (orphanCleaning) return;
+    setOrphanCleaning(true);
+    setConfirmDeleteOrphans(false);
+    fetch(`${NODE_API_BASE}/dev/orphan-collection-images/clean`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ dry_run: false, action }),
+    })
+      .then((r) => r.json().then((res) => ({ ok: r.ok, status: r.status, res })))
+      .then(({ ok, status, res }) => {
+        if (!ok || res?.ok === false) {
+          if (typeof pushNotification === 'function') pushNotification('Orphan Cleanup Failed', res?.error || `HTTP ${status}`, 'DevTools', 'error');
+          return;
+        }
+        setLastCleanResult(res);
+        if (typeof pushNotification === 'function') {
+          pushNotification(
+            action === 'quarantine' ? '📦 Orphans Quarantined' : '🗑️ Orphans Deleted',
+            `Cleaned ${res.cleaned_count || 0} file(s), freed ${res.freed_mb ?? 0} MB. Remaining: ${res.remaining_orphan_count ?? 0}.`,
+            'DevTools',
+            'success'
+          );
+        }
+        scanOrphans();
+      })
+      .catch((e) => {
+        if (typeof pushNotification === 'function') pushNotification('Orphan Cleanup Error', e?.message || 'Request failed.', 'DevTools', 'error');
+      })
+      .finally(() => setOrphanCleaning(false));
+  };
+
+  const workersList = Array.isArray(memStats?.workers) ? memStats.workers : [];
+  const cachesObj = memStats?.caches && typeof memStats.caches === 'object' ? memStats.caches : {};
+  const gpuObj = memStats?.gpu && typeof memStats.gpu === 'object' ? memStats.gpu : null;
+  const orphanItems = Array.isArray(orphanResult?.orphans) ? orphanResult.orphans : [];
+
+  return (
+    <div className={`${skin?.cardBg || 'bg-slate-900'} border border-cyan-500/40 rounded-2xl p-4 space-y-4 shrink-0`}>
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div>
+          <h3 className="text-xs font-extrabold text-cyan-300 uppercase tracking-wide flex items-center gap-2">
+            <span>🧠</span>
+            <span>0. RAM / VRAM Telemetry, Cache Purge, Orphan Cleanup &amp; Clean Shutdown</span>
+          </h3>
+          <p className="text-[11px] text-slate-400">
+            Inspect Hub &amp; worker process memory, purge image/GPU caches, scan orphan <code>_My_Collection</code> files, or shut down cleanly.
+          </p>
+        </div>
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            disabled={memLoading}
+            onClick={fetchMemoryStats}
+            className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-sky-300 font-bold text-xs"
+          >
+            {memLoading ? '⏳ Refreshing...' : '🔄 Refresh RAM Stats'}
+          </button>
+          <CleanShutdownButton pushNotification={pushNotification} compact={false} />
+        </div>
+      </div>
+
+      {/* MEMORY TELEMETRY GRID */}
+      <div className="grid grid-cols-2 md:grid-cols-4 gap-2.5 text-xs">
+        <div className="p-3 rounded-xl bg-slate-950/90 border border-slate-800">
+          <div className="text-[10px] text-slate-400">Backend Hub (PID {memStats?.backend?.pid || '—'})</div>
+          <div className="text-base font-extrabold font-mono text-cyan-300 mt-0.5">
+            {memStats?.backend?.rss_mb !== undefined ? `${memStats.backend.rss_mb} MB` : '—'}
+          </div>
+          {memStats?.backend?.private_mb !== undefined && (
+            <div className="text-[10px] text-slate-500 font-mono">Private: {memStats.backend.private_mb} MB</div>
+          )}
+        </div>
+        <div className="p-3 rounded-xl bg-slate-950/90 border border-slate-800">
+          <div className="text-[10px] text-slate-400">Frontend / WebView</div>
+          <div className="text-base font-extrabold font-mono text-sky-300 mt-0.5">
+            {memStats?.frontend?.detected ? `${memStats.frontend.rss_mb} MB` : 'Browser Tab'}
+          </div>
+          {memStats?.frontend?.detected && (
+            <div className="text-[10px] text-slate-500 font-mono">PID: {memStats.frontend.pid}</div>
+          )}
+        </div>
+        <div className="p-3 rounded-xl bg-slate-950/90 border border-slate-800">
+          <div className="text-[10px] text-slate-400">Total Hub Tree RSS</div>
+          <div className="text-base font-extrabold font-mono text-emerald-300 mt-0.5">
+            {memStats?.total_rss_mb !== undefined ? `${memStats.total_rss_mb} MB` : '—'}
+          </div>
+          <div className="text-[10px] text-slate-500 font-mono">{workersList.length} worker(s) tracked</div>
+        </div>
+        <div className="p-3 rounded-xl bg-slate-950/90 border border-slate-800">
+          <div className="text-[10px] text-slate-400">GPU / DirectML VRAM</div>
+          <div className="text-xs font-bold font-mono text-fuchsia-300 mt-0.5 truncate">
+            {gpuObj ? (gpuObj.device || gpuObj.adapter || gpuObj.backend || (gpuObj.vram_used_mb !== undefined && gpuObj.vram_used_mb !== null ? `${gpuObj.vram_used_mb} MB` : 'DirectML / CPU')) : '—'}
+          </div>
+          {gpuObj && gpuObj.vram_used_mb !== undefined && gpuObj.vram_used_mb !== null && (
+            <div className="text-[10px] text-slate-400 font-mono">
+              VRAM: {gpuObj.vram_used_mb} MB{gpuObj.vram_total_mb ? ` / ${gpuObj.vram_total_mb} MB` : ''}
+            </div>
+          )}
+        </div>
+      </div>
+
+      {/* LOADED CACHES & WORKERS */}
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-3 text-xs">
+        <div className="p-3 rounded-xl bg-slate-950/80 border border-slate-800 space-y-2">
+          <div className="font-bold text-slate-200">📦 Loaded Caches Summary</div>
+          {Object.keys(cachesObj).length === 0 ? (
+            <div className="text-[11px] text-slate-500">No cache telemetry reported yet.</div>
+          ) : (
+            <div className="flex flex-wrap gap-1.5">
+              {Object.entries(cachesObj).map(([k, v]) => (
+                <span key={k} className="px-2 py-0.5 rounded-lg bg-slate-900 border border-slate-700 text-[10.5px] font-mono text-slate-300">
+                  <span className="text-cyan-300">{k}:</span> {typeof v === 'object' && v !== null ? JSON.stringify(v) : String(v)}
+                </span>
+              ))}
+            </div>
+          )}
+        </div>
+
+        <div className="p-3 rounded-xl bg-slate-950/80 border border-slate-800 space-y-2">
+          <div className="font-bold text-slate-200">⚙️ Worker Subprocesses ({workersList.length})</div>
+          {workersList.length === 0 ? (
+            <div className="text-[11px] text-slate-500">No active/tracked worker subprocesses.</div>
+          ) : (
+            <div className="max-h-28 overflow-y-auto">
+              <table className="w-full text-left text-[10.5px] font-mono">
+                <thead className="text-slate-400 border-b border-slate-800">
+                  <tr><th className="py-1 pr-2">Slot</th><th className="py-1 pr-2">PID</th><th className="py-1 pr-2">Status</th><th className="py-1 text-right">RSS</th></tr>
+                </thead>
+                <tbody className="divide-y divide-slate-800/70">
+                  {workersList.map((w, idx) => (
+                    <tr key={`${w.slot || idx}-${w.pid || idx}`}>
+                      <td className="py-1 pr-2 text-cyan-300">{w.slot || `w${idx + 1}`}</td>
+                      <td className="py-1 pr-2 text-slate-300">{w.pid || '—'}</td>
+                      <td className="py-1 pr-2 text-amber-200">{w.status || 'unknown'}</td>
+                      <td className="py-1 text-right text-emerald-300">{w.rss_mb !== undefined ? `${w.rss_mb} MB` : '—'}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </div>
+      </div>
+
+      {/* PURGE ACTIONS */}
+      <div className="p-3 rounded-xl bg-slate-950/90 border border-slate-800 flex flex-wrap items-center justify-between gap-3 text-xs">
+        <label className="flex items-center gap-2 text-[11px] text-slate-300 cursor-pointer">
+          <input type="checkbox" checked={clearDiskTemp} onChange={(e) => setClearDiskTemp(e.target.checked)} />
+          <span>Also clear disk temp/thumbnails</span>
+        </label>
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            disabled={Boolean(purgingMode)}
+            onClick={() => runPurge('images_and_gpu')}
+            className="px-3.5 py-1.5 rounded-xl bg-amber-950/90 hover:bg-amber-800 border border-amber-600/80 text-amber-100 font-bold disabled:opacity-50"
+          >
+            {purgingMode === 'images_and_gpu' ? '⏳ Purging...' : '🧹 Dump Images & GPU/VRAM Cache'}
+          </button>
+          <button
+            type="button"
+            disabled={Boolean(purgingMode)}
+            onClick={() => runPurge('full_cold')}
+            className="px-3.5 py-1.5 rounded-xl bg-indigo-950/90 hover:bg-indigo-800 border border-indigo-600/80 text-indigo-100 font-bold disabled:opacity-50"
+          >
+            {purgingMode === 'full_cold' ? '⏳ Resetting...' : '❄️ Full Cold RAM Reset'}
+          </button>
+        </div>
+      </div>
+
+      {lastPurgeResult && (
+        <div className="px-3 py-2 rounded-xl bg-emerald-950/50 border border-emerald-600/60 text-emerald-100 text-[11px] font-mono flex flex-wrap items-center justify-between gap-2">
+          <span>
+            Before: <b>{lastPurgeResult.before_ram_mb} MB</b> → After: <b>{lastPurgeResult.after_ram_mb} MB</b> • Freed: <b className="text-emerald-300">{lastPurgeResult.freed_ram_mb} MB</b>
+            {lastPurgeResult.recycled_idle_workers ? ` • Recycled ${lastPurgeResult.recycled_idle_workers} idle worker(s)` : ''}
+          </span>
+          <button type="button" onClick={() => setLastPurgeResult(null)} className="text-emerald-300 hover:text-white font-bold">✖</button>
+        </div>
+      )}
+
+      {/* ORPHAN _My_Collection IMAGES SCANNER & CLEANER */}
+      <div className="p-3.5 rounded-xl bg-slate-950/85 border border-amber-500/35 space-y-2.5 text-xs">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <div className="font-bold text-amber-300">🖼️ Scan &amp; Clean Orphan <code>_My_Collection</code> Images</div>
+            <div className="text-[11px] text-slate-400">Finds card images in <code>_My_Collection</code> whose SKUs no longer exist in <code>Inventory.csv</code>.</div>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              disabled={orphanScanLoading || orphanCleaning}
+              onClick={scanOrphans}
+              className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-sky-300 font-bold"
+            >
+              {orphanScanLoading ? '⏳ Scanning...' : '🔍 Scan Orphan Images'}
+            </button>
+            {orphanResult && Number(orphanResult.orphan_count || 0) > 0 && (
+              <>
+                <button
+                  type="button"
+                  disabled={orphanCleaning}
+                  onClick={() => cleanOrphans('quarantine')}
+                  className="px-3 py-1.5 rounded-xl bg-amber-700 hover:bg-amber-600 text-white font-bold disabled:opacity-50"
+                >
+                  {orphanCleaning ? '⏳ Working...' : `📦 Quarantine (${orphanResult.orphan_count})`}
+                </button>
+                {confirmDeleteOrphans ? (
+                  <span className="inline-flex items-center gap-1">
+                    <button
+                      type="button"
+                      disabled={orphanCleaning}
+                      onClick={() => cleanOrphans('delete')}
+                      className="px-3 py-1.5 rounded-xl bg-rose-600 hover:bg-rose-500 text-white font-extrabold"
+                    >
+                      ⚠️ Confirm Delete
+                    </button>
+                    <button type="button" onClick={() => setConfirmDeleteOrphans(false)} className="px-2 py-1.5 rounded-xl bg-slate-800 text-slate-300">Cancel</button>
+                  </span>
+                ) : (
+                  <button
+                    type="button"
+                    disabled={orphanCleaning}
+                    onClick={() => setConfirmDeleteOrphans(true)}
+                    className="px-3 py-1.5 rounded-xl bg-rose-950/90 hover:bg-rose-800 border border-rose-600 text-rose-200 font-bold"
+                  >
+                    🗑️ Delete Orphans
+                  </button>
+                )}
+              </>
+            )}
+          </div>
+        </div>
+
+        {orphanResult && (
+          <div className="space-y-2">
+            <div className="text-[11px] font-mono text-slate-200">
+              Found <b className={Number(orphanResult.orphan_count || 0) > 0 ? 'text-amber-300' : 'text-emerald-300'}>{Number(orphanResult.orphan_count || 0).toLocaleString()}</b> orphan file(s) ({Number(orphanResult.total_mb || 0).toFixed(2)} MB)
+            </div>
+            {orphanItems.length > 0 && (
+              <div className="max-h-32 overflow-y-auto p-2 rounded-lg bg-slate-900/90 border border-slate-800 font-mono text-[10.5px] text-slate-300 space-y-0.5">
+                {orphanItems.slice(0, 50).map((it, idx) => {
+                  const label = typeof it === 'string' ? it : (it.path || it.filename || it.name || JSON.stringify(it));
+                  return <div key={idx} className="truncate">{label}</div>;
+                })}
+                {orphanItems.length > 50 && <div className="text-slate-500">...and {orphanItems.length - 50} more</div>}
+              </div>
+            )}
+          </div>
+        )}
+
+        {lastCleanResult && (
+          <div className="px-2.5 py-1.5 rounded-lg bg-emerald-950/60 border border-emerald-700 text-emerald-200 text-[11px] font-mono">
+            Cleaned {lastCleanResult.cleaned_count || 0} file(s), freed {lastCleanResult.freed_mb ?? 0} MB{lastCleanResult.quarantine_dir ? ` → ${lastCleanResult.quarantine_dir}` : ''}.
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function InventoryToolbarExtraControls({
+  selectedInvSkus,
+  inventory,
+  setInventory,
+  refreshAllHubData,
+  loadBatchesFromDisk,
+  triggerJob,
+  pushNotification,
+  skin,
+}) {
+  const [undoModalOpen, setUndoModalOpen] = useState(false);
+  const [bulkPrintModalOpen, setBulkPrintModalOpen] = useState(false);
+
+  const safeSel = Array.isArray(selectedInvSkus) ? selectedInvSkus : [];
+  const safeInv = Array.isArray(inventory) ? inventory : [];
+  const ungradedCount = safeInv.filter((c) => !isCardGradedRow(c)).length;
+
+  return (
+    <>
+      <button
+        type="button"
+        onClick={() => setBulkPrintModalOpen(true)}
+        title="Bulk set Print Label = Yes or No by selected SKUs, SKU range, cutoff, or batch"
+        className="px-2.5 py-1.5 rounded-xl bg-emerald-950/80 hover:bg-emerald-900 border border-emerald-700 text-emerald-200 font-bold text-xs"
+      >
+        🏷️ Bulk Print Label{safeSel.length > 0 ? ` (${safeSel.length})` : ''}
+      </button>
+      <button
+        type="button"
+        onClick={() => setUndoModalOpen(true)}
+        title="Safely roll back a committed batch (removes SKUs & _My_Collection images, restores raw scans or review batch)"
+        className="px-2.5 py-1.5 rounded-xl bg-amber-950/80 hover:bg-amber-900 border border-amber-700 text-amber-200 font-bold text-xs"
+      >
+        ↩️ Undo Commit
+      </button>
+      <button
+        type="button"
+        onClick={() => {
+          const countEst = safeSel.length > 0 ? safeSel.length : Math.max(1, ungradedCount);
+          const title = safeSel.length > 0
+            ? `Grade, Value & Sale Prep (${safeSel.length} SKU${safeSel.length === 1 ? '' : 's'})`
+            : `Grade, Value & Sale Prep (Ungraded: ${ungradedCount})`;
+          triggerJob('ingest_inventory', title, 'grading_valuation_sale_prep', {
+            skus: safeSel,
+            ungraded_only: safeSel.length === 0,
+            regenerate_corner_sheets: true,
+            estimated_total: countEst,
+          });
+        }}
+        title="Run Post-Inventory Grading, Valuation & Sale Prep on selected SKUs (or all ungraded SKUs when none selected)"
+        className="px-2.5 py-1.5 rounded-xl bg-indigo-950/90 hover:bg-indigo-800 border border-indigo-600/80 text-indigo-200 font-bold text-xs"
+      >
+        💎 Grade, Value &amp; Prep{safeSel.length > 0 ? ` (${safeSel.length})` : ''}
+      </button>
+
+      <PrintLabelBulkModal
+        open={bulkPrintModalOpen}
+        onClose={() => setBulkPrintModalOpen(false)}
+        selectedSkus={safeSel}
+        skin={skin}
+        pushNotification={pushNotification}
+        onUpdated={(res) => {
+          if (Array.isArray(res?.rows)) setInventory(res.rows);
+        }}
+      />
+
+      <UndoCommitModal
+        open={undoModalOpen}
+        onClose={() => setUndoModalOpen(false)}
+        skin={skin}
+        pushNotification={pushNotification}
+        onUndone={(res) => {
+          if (Array.isArray(res?.rows)) setInventory(res.rows);
+          if (typeof refreshAllHubData === 'function') refreshAllHubData('');
+          if (typeof loadBatchesFromDisk === 'function') loadBatchesFromDisk('');
+        }}
+      />
+    </>
+  );
+}
+
+function LabelHubBulkPrintButton({ queuedSkuList, setInventory, pushNotification, skin }) {
+  const [open, setOpen] = useState(false);
+  return (
+    <>
+      <button
+        type="button"
+        onClick={() => setOpen(true)}
+        title="Bulk set Print Label = Yes or No by SKU range, cutoff, or batch"
+        className="px-2 py-0.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-cyan-200 text-[10px] font-bold"
+      >
+        🏷️ Bulk Print Label
+      </button>
+      <PrintLabelBulkModal
+        open={open}
+        onClose={() => setOpen(false)}
+        selectedSkus={queuedSkuList || []}
+        skin={skin}
+        pushNotification={pushNotification}
+        onUpdated={(res) => {
+          if (Array.isArray(res?.rows)) setInventory(res.rows);
+        }}
+      />
+    </>
+  );
+}
+
 export default function App() {
   const [skinKey, setSkinKey] = useState(() => resolveChromePulseSkinKey(localStorage.getItem('tabulas_skin')));
   const [devMode, setDevMode] = useState(() => localStorage.getItem('tabulas_dev_mode') === 'true');
@@ -13554,8 +17678,9 @@ export default function App() {
   const loadBatchesFromDisk = (preferredBatch = null) => {
     const targetB = preferredBatch !== null ? preferredBatch : activeBatchNameRef.current;
     const url = targetB ? `${NODE_API_BASE}/batches?batch=${encodeURIComponent(targetB)}` : `${NODE_API_BASE}/batches`;
-    fetch(url).then((r) => r.json()).then((bList) => {
-      if (!Array.isArray(bList)) return;
+    fetch(url).then((r) => r.json()).then((rawList) => {
+      if (!Array.isArray(rawList)) return;
+      const bList = sortBatchesStatically(rawList);
       setBatches(bList);
       const validSet = new Set(bList.map((x) => x.batchName));
       setSelectedCommitBatches((prev) => prev.filter((bn) => validSet.has(bn)));
@@ -14190,16 +18315,19 @@ export default function App() {
   const currentBatchObj = useMemo(() => batches.find((b) => b.batchName === activeBatchName) || batches[0] || null, [batches, activeBatchName]);
   const batchCards = currentBatchObj?.cards || [];
 
+  const [invPrintLabelFilter, setInvPrintLabelFilter] = useState('All');
+
   const filteredInventory = useMemo(() => inventory.filter((c) => {
     if (invSetFilter !== 'All Sets' && normalizeSetName(c.Set) !== normalizeSetName(invSetFilter)) return false;
     if (invHoldFilter !== 'All Hold Tags' && c.Hold_Tag !== invHoldFilter) return false;
     if (invStatusFilter !== 'All Statuses' && c.Status !== invStatusFilter) return false;
+    if (invPrintLabelFilter !== 'All' && resolveCardPrintLabel(c) !== invPrintLabelFilter) return false;
     if (invSearch.trim()) {
       const hay = `${c.SKU || ''} ${c.Set || ''} ${c.Subset || ''} ${c['Card Number'] || ''} ${c.Player || ''} ${c.Team || ''} ${c.Attributes || ''} ${c.Cert_Number || ''} ${c.Grading_Company || ''}`;
       if (!matchesMultiTokenSearch(hay, invSearch)) return false;
     }
     return true;
-  }), [inventory, invSetFilter, invHoldFilter, invStatusFilter, invSearch]);
+  }), [inventory, invSetFilter, invHoldFilter, invStatusFilter, invPrintLabelFilter, invSearch]);
 
   const allGradingCandidates = useMemo(() => inventory.filter((c) => {
     const st = String(c.Status || '').trim().toLowerCase();
@@ -16046,6 +20174,7 @@ export default function App() {
                 ⏳ {restartStatusMsg || 'Restarting server...'}
               </span>
             )}
+            <CleanShutdownButton pushNotification={pushNotification} compact={true} />
             <div ref={notifContainerRef} className="relative">
               <button
                 onClick={() => setShowNotifPopup(!showNotifPopup)}
@@ -17094,11 +21223,12 @@ export default function App() {
 
             {/* 1. BATCH SCAN PROCESSOR & MULTI-BATCH / ALL-BATCHES UNCOMMITTED REVIEW */}
             {activePage === 'scan_ingestion' && (() => {
-              const isAllBatchesView = activeBatchName === '__ALL__' && batches.length > 0;
-              const allBatchesTotalCards = batches.reduce((acc, b) => acc + Number(b.cardCount || 0), 0);
-              const allBatchesTotalFlagged = batches.reduce((acc, b) => acc + Number(b.needsReviewCount || 0), 0);
+              const sortedBatches = sortBatchesStatically(batches);
+              const isAllBatchesView = activeBatchName === '__ALL__' && sortedBatches.length > 0;
+              const allBatchesTotalCards = sortedBatches.reduce((acc, b) => acc + Number(b.cardCount || 0), 0);
+              const allBatchesTotalFlagged = sortedBatches.reduce((acc, b) => acc + Number(b.needsReviewCount || 0), 0);
               const activeViewCards = isAllBatchesView
-                ? batches.flatMap((b) => (b.cards || []).map((c) => ({ ...c, _BatchName: c._BatchName || b.batchName })))
+                ? sortedBatches.flatMap((b) => (b.cards || []).map((c) => ({ ...c, _BatchName: c._BatchName || b.batchName })))
                 : (batchCards || []).map((c) => ({ ...c, _BatchName: c._BatchName || currentBatchObj?.batchName || '' }));
 
               const mergedBatchCards = activeViewCards.map((c) => (batchDraftEdits[c.SKU] ? { ...c, ...batchDraftEdits[c.SKU] } : c));
@@ -17115,13 +21245,13 @@ export default function App() {
               }).map((c) => c.SKU);
               const guidedScopeCount = batchSelectedSkus.length > 0 ? batchSelectedSkus.length : (flaggedBatchSkus.length > 0 ? flaggedBatchSkus.length : mergedBatchCards.length);
 
-              const validSelectedCommitBatches = selectedCommitBatches.filter((bn) => batches.some((b) => b.batchName === bn));
+              const validSelectedCommitBatches = selectedCommitBatches.filter((bn) => sortedBatches.some((b) => b.batchName === bn));
               const commitTargetBatchNames = validSelectedCommitBatches.length > 0
                 ? validSelectedCommitBatches
                 : isAllBatchesView
-                ? batches.map((b) => b.batchName)
+                ? sortedBatches.map((b) => b.batchName)
                 : (currentBatchObj ? [currentBatchObj.batchName] : []);
-              const commitTargetCardsCount = batches
+              const commitTargetCardsCount = sortedBatches
                 .filter((b) => commitTargetBatchNames.includes(b.batchName))
                 .reduce((acc, b) => acc + Number(b.cardCount || 0), 0);
 
@@ -17219,7 +21349,7 @@ export default function App() {
                           );
                         } else {
                           if (Array.isArray(res.inventoryRows)) setInventory(res.inventoryRows);
-                          if (Array.isArray(res.batches)) setBatches(res.batches);
+                          if (Array.isArray(res.batches)) setBatches(sortBatchesStatically(res.batches));
                           refreshAllHubData('');
                           const batchWord = Number(res.committed_batches || namesList.length) === 1 ? 'batch' : 'batches';
                           pushNotification(
@@ -17281,7 +21411,7 @@ export default function App() {
                       });
                       setConfirmDeleteBatchSkus(false);
                       setConfirmDeleteRowSku('');
-                      if (Array.isArray(res.batches)) setBatches(res.batches);
+                      if (Array.isArray(res.batches)) setBatches(sortBatchesStatically(res.batches));
                       loadBatchesFromDisk(activeBatchName || currentBatchObj?.batchName || '');
                       pushNotification('Card(s) Removed from Batch', `Deleted ${res.removedCount || rmSet.size} card(s) and scan image(s).`, 'Batch', 'warning');
                     } else {
@@ -17295,244 +21425,49 @@ export default function App() {
                 <div className="flex-1 flex flex-col gap-3 min-h-0">
                   {/* STEP 1A: INCOMING BATCH SCAN PROCESSOR */}
                   <div className={`${skin.cardBg} border ${skin.border} rounded-2xl p-4 space-y-2.5 shrink-0`}>
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <h2 className="text-sm font-bold text-white">📥 Batch Scan Processor ({incomingScans.length} Incoming Folder(s))</h2>
-                      <div className="flex flex-wrap items-center gap-3 text-[11px] text-slate-300">
-                        <label
-                          className="flex items-center gap-1.5 cursor-pointer"
-                          title="Automatically crops scans to physical card edges + breathable margin while preserving full-frame raw scans in _Raw_Originals/ for one-click revert"
-                        >
-                          <input type="checkbox" checked={ingestAutoCrop} onChange={(e) => setIngestAutoCrop(e.target.checked)} />
-                          ✂️ Auto-Crop Cards (Revertible)
-                        </label>
-                        <label className="flex items-center gap-1.5 cursor-pointer">
-                          <input type="checkbox" checked={ingestParallelHeavy} onChange={(e) => setIngestParallelHeavy(e.target.checked)} />
-                          Parallel-Heavy Stack
-                        </label>
-                        <label className="flex items-center gap-1.5 cursor-pointer">
-                          <input type="checkbox" checked={ingestAutoSplitFlatbed} onChange={(e) => setIngestAutoSplitFlatbed(e.target.checked)} />
-                          Auto-Split Flatbed PDFs
-                        </label>
-                        <label className="flex items-center gap-1.5 cursor-pointer">
-                          <input type="checkbox" checked={ingestCardSightFb} onChange={(e) => setIngestCardSightFb(e.target.checked)} />
-                          Tier-5 CardSightAI Fallback
-                        </label>
-                      </div>
-                    </div>
-                    {incomingScans.length > 0 && (() => {
-                      const targetBatches = selectedIncomingBatch === 'ALL'
-                        ? incomingScans
-                        : incomingScans.filter((b) => b.batchName === selectedIncomingBatch);
-                      const sumCards = targetBatches.reduce((a, b) => a + Number(b.cardCount !== undefined ? b.cardCount : (b.pdfCount || 0)), 0);
-                      const sumPng = targetBatches.reduce((a, b) => a + Number(b.pngPairCount || 0), 0);
-                      const sumJpg = targetBatches.reduce((a, b) => a + Number(b.jpgPairCount || 0), 0);
-                      const sumPdf = targetBatches.reduce((a, b) => a + Number(b.pdfOnlyCount || 0), 0);
-                      const sumOrphans = targetBatches.reduce((a, b) => a + Number(b.orphanCount || 0), 0);
-                      const orphanNames = targetBatches.reduce((acc, b) => acc.concat((b.orphanFiles || []).map((o) => `${o.fileName} (${o.reason})`)), []);
-                      const holderTotals = {};
-                      targetBatches.forEach((b) => {
-                        const hc = b.holderCounts || {};
-                        Object.keys(hc).forEach((k) => {
-                          holderTotals[k] = (holderTotals[k] || 0) + Number(hc[k] || 0);
-                        });
-                      });
-                      const holderCodeMap = { penny_sleeve: 'PS', toploader: 'TL', semi_rigid: 'SR', flatbed: 'FB' };
-                      const badgePills = ['penny_sleeve', 'toploader', 'semi_rigid', 'flatbed']
-                        .filter((k) => Number(holderTotals[k] || 0) > 0)
-                        .map((k) => `${holderCodeMap[k]}:${holderTotals[k]}`);
-                      return (
-                        <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
-                          <span className="px-2 py-0.5 rounded-full bg-slate-800/80 border border-slate-700 text-slate-200 font-medium">
-                            {sumCards.toLocaleString()} card{sumCards === 1 ? '' : 's'}
-                          </span>
-                          {sumPng > 0 && (
-                            <span className="px-2 py-0.5 rounded-full bg-emerald-950/70 border border-emerald-700/60 text-emerald-300">
-                              {sumPng.toLocaleString()} PNG pair{sumPng === 1 ? '' : 's'}
-                            </span>
-                          )}
-                          {sumJpg > 0 && (
-                            <span className="px-2 py-0.5 rounded-full bg-sky-950/70 border border-sky-700/60 text-sky-300">
-                              {sumJpg.toLocaleString()} JPG pair{sumJpg === 1 ? '' : 's'}
-                            </span>
-                          )}
-                          {sumPdf > 0 && (
-                            <span className="px-2 py-0.5 rounded-full bg-indigo-950/70 border border-indigo-700/60 text-indigo-300">
-                              {sumPdf.toLocaleString()} PDF{sumPdf === 1 ? '' : 's'}
-                            </span>
-                          )}
-                          {badgePills.map((bp) => (
-                            <span key={bp} className="px-2 py-0.5 rounded-full bg-cyan-950/70 border border-cyan-700/60 text-cyan-200 font-mono">
-                              {bp}
-                            </span>
-                          ))}
-                          {sumOrphans > 0 && (() => {
-                            const firstOrphanBatch = (selectedIncomingBatch !== 'ALL'
-                              ? targetBatches.find((b) => Number(b.orphanCount || 0) > 0)
-                              : null) || targetBatches.find((b) => Number(b.orphanCount || 0) > 0);
-                            return (
-                              <button
-                                type="button"
-                                onClick={() => firstOrphanBatch && openOrphanPairingModal(firstOrphanBatch.batchName)}
-                                title={`${orphanNames.slice(0, 12).join('\n')}\n\nClick to open Match Orphan Scans`}
-                                className="px-2.5 py-0.5 rounded-full bg-amber-950/90 hover:bg-amber-900 border border-amber-500/80 text-amber-200 font-bold cursor-pointer transition shadow-sm"
-                              >
-                                ⚠️ {sumOrphans} orphan file{sumOrphans === 1 ? '' : 's'} — Click to Pair
-                              </button>
-                            );
-                          })()}
-                        </div>
-                      );
-                    })()}
-                    <div className="grid grid-cols-1 md:grid-cols-5 gap-3">
-                      <div>
-                        <label className="block text-[11px] text-slate-400 mb-1">1. Incoming Batch</label>
-                        <div className="flex items-center gap-1.5">
-                          <select value={selectedIncomingBatch} onChange={(e) => setSelectedIncomingBatch(e.target.value)} className="flex-1 min-w-0 bg-slate-950 border border-slate-700 rounded-xl px-2.5 py-1.5 text-xs">
-                            <option value="ALL">ALL DISCOVERED ({incomingScans.length})</option>
-                            {incomingScans.map((b) => {
-                              const cardCnt = Number(b.cardCount !== undefined ? b.cardCount : (b.pdfCount || 0));
-                              const pngCnt = Number(b.pngPairCount || 0);
-                              const jpgCnt = Number(b.jpgPairCount || 0);
-                              const pdfOnlyCnt = Number(b.pdfOnlyCount || 0);
-                              const fmtParts = [];
-                              if (pngCnt > 0) fmtParts.push(`${pngCnt} PNG`);
-                              if (jpgCnt > 0) fmtParts.push(`${jpgCnt} JPG`);
-                              if (pdfOnlyCnt > 0) fmtParts.push(`${pdfOnlyCnt} PDF`);
-                              const fmtSuffix = fmtParts.length > 0 ? ` — ${fmtParts.join(', ')}` : '';
-                              const holderSuffix = Array.isArray(b.holderBadges) && b.holderBadges.length > 0 ? ` [${b.holderBadges.join(' ')}]` : '';
-                              const orphanSuffix = Number(b.orphanCount || 0) > 0 ? ` ⚠️ ${b.orphanCount} orphan` : '';
-                              return (
-                                <option key={b.batchName} value={b.batchName}>
-                                  {b.batchName} ({cardCnt} card{cardCnt === 1 ? '' : 's'}{fmtSuffix}{holderSuffix}{orphanSuffix})
-                                </option>
-                              );
-                            })}
-                          </select>
-                          <button
-                            type="button"
-                            disabled={refreshingIncomingScans}
-                            onClick={() => refreshIncomingScans({ notify: true })}
-                            title="Re-scan Incoming_Scans folder for newly dropped batches"
-                            className="px-2.5 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 disabled:opacity-50 border border-slate-700 text-xs font-semibold text-slate-200 shrink-0 flex items-center gap-1 transition-colors"
-                          >
-                            <span className={refreshingIncomingScans ? 'inline-block animate-spin' : ''}>🔄</span>
-                            <span className="hidden xl:inline">{refreshingIncomingScans ? 'Scanning...' : 'Refresh'}</span>
-                          </button>
-                        </div>
-                      </div>
-                      <div>
-                        <label className="block text-[11px] text-slate-400 mb-1">2. Pre-Select Set</label>
-                        <select value={preselectSet} onChange={(e) => setPreselectSet(e.target.value)} className="w-full bg-slate-950 border border-slate-700 rounded-xl px-2.5 py-1.5 text-xs">
-                          <option>🌐 Mixed / Auto-Detect Set</option>
-                          {dynamicSetsNewestFirst.map((s) => <option key={s}>{s}</option>)}
-                        </select>
-                      </div>
-                      <div>
-                        <label className="block text-[11px] text-slate-400 mb-1">3. Pre-Select Subset</label>
-                        <select value={preselectSubset} onChange={(e) => setPreselectSubset(e.target.value)} className="w-full bg-slate-950 border border-slate-700 rounded-xl px-2.5 py-1.5 text-xs">
-                          <option>🌐 Auto-Detect Subset / Parallel</option>
-                          {preselectSubsets.slice(0, 250).map((sub) => <option key={sub}>{sub}</option>)}
-                        </select>
-                      </div>
-                      <div>
-                        <label
-                          className="block text-[11px] text-slate-400 mb-1"
-                          title="Choose Auto to classify Standard vs Mini vs Oversized automatically, or lock a physical card size to filter subsets and apply uniform cropping"
-                        >
-                          4. Card Size
-                        </label>
-                        <select
-                          value={preselectCardSize}
-                          onChange={(e) => setPreselectCardSize(e.target.value)}
-                          title="Auto detects Standard, Mini (1.5x2.625), or Oversized (5x7). Selecting Mini restricts candidates strictly to Mini subsets."
-                          className="w-full bg-slate-950 border border-slate-700 rounded-xl px-2.5 py-1.5 text-xs"
-                        >
-                          <option value="auto">🌐 Auto</option>
-                          <option value="standard">🃏 Standard (2.5&quot;×3.5&quot;)</option>
-                          <option value="mini">📏 Mini (1.5&quot;×2.625&quot;)</option>
-                          <option value="oversized">📐 Oversized (5&quot;×7&quot;)</option>
-                          <option value="graded">🏆 Graded Slab (Auto Cert/QR)</option>
-                        </select>
-                      </div>
-                      <div>
-                        <label className="block text-[11px] text-slate-400 mb-1">5. Default Raw Price ($)</label>
-                        <div className="relative">
-                          <span className="absolute left-2.5 top-1.5 text-xs text-emerald-400 font-bold">$</span>
-                          <input type="number" step="0.25" min="0.25" value={defaultRawPrice} onChange={(e) => setDefaultRawPrice(e.target.value)} className="w-full bg-slate-950 border border-slate-700 rounded-xl pl-6 pr-2 py-1.5 text-xs font-mono" />
-                        </div>
-                      </div>
-                      <div className="flex items-end gap-1.5">
-                        <button
-                          onClick={() => triggerJob('ingest_inventory', `Batch Scan Processing (${selectedIncomingBatch})`, 'scan_ingest', {
-                            batch_names: selectedIncomingBatch === 'ALL' ? [] : [selectedIncomingBatch],
-                            fan_out_all_batches: selectedIncomingBatch === 'ALL',
-                            locked_set: preselectSet.includes('Mixed') ? '' : preselectSet,
-                            locked_subset: preselectSubset.includes('Auto-Detect') ? '' : preselectSubset,
-                            card_size: preselectCardSize,
-                            apply_uniform_crop: ingestAutoCrop,
-                            parallel_heavy_mode: ingestParallelHeavy,
-                            auto_split_flatbed: ingestAutoSplitFlatbed,
-                            enable_cardsight_fallback: ingestCardSightFb,
-                            default_raw_price: safeNum(defaultRawPrice, 1.0),
-                          })}
-                          className={`flex-1 py-2 px-2.5 rounded-xl font-bold text-xs ${skin.accentBtn}`}
-                        >
-                          {selectedIncomingBatch === 'ALL' ? '🚀 Process All (Parallel)' : '🚀 Process'}
-                        </button>
-                        <button
-                          onClick={() => {
-                            const taskId = startLocalTask('split_flatbed', `Splitting Flatbed PDFs (${selectedIncomingBatch || 'ALL'})...`, '✂️');
-                            fetch(`${NODE_API_BASE}/batches/split-flatbed`, {
-                              method: 'POST',
-                              headers: { 'Content-Type': 'application/json' },
-                              body: JSON.stringify({ batchName: selectedIncomingBatch }),
-                            })
-                              .then((r) => r.json())
-                              .then((res) => {
-                                if (res && res.success) {
-                                  if (res.status === 'PENDING_REVIEW') {
-                                    refreshPendingSplitterReviews().then((pd) => {
-                                      const items = Array.isArray(pd?.pending) ? pd.pending : (Array.isArray(res.stagedItems) ? res.stagedItems : []);
-                                      if (Array.isArray(res.stagedItems) && res.stagedItems.length > 0 && (!pd || !Array.isArray(pd.pending) || pd.pending.length === 0)) {
-                                        setPendingSplitterReviews(res.stagedItems);
-                                      }
-                                      if (items.length > 0 || (res.stagedItems && res.stagedItems.length > 0)) {
-                                        setShowSplitterStudio(true);
-                                        pushNotification('Flatbed Pages Staged for Review', `Staged ${res.pendingCount || items.length} multi-card page pair(s). Review boxes & pairs in the studio.`, 'Scan', 'info');
-                                      } else {
-                                        pushNotification('No Multi-Card Sheets Found', 'No multi-card flatbed PDFs required splitting in the selected batch.', 'Scan', 'info');
-                                      }
-                                    });
-                                  } else {
-                                    refreshAllHubData();
-                                    pushNotification('Flatbed Split Complete', `Created ${res.createdCount || 0} individual Front/Back card PDF(s).`, 'Scan', 'success');
-                                  }
-                                } else {
-                                  pushNotification('Flatbed Split Error', res?.error || 'Failed to split flatbed PDFs.', 'Scan', 'error');
-                                }
-                              })
-                              .catch((err) => {
-                                pushNotification('Flatbed Split Error', err?.message || 'Network error while splitting flatbed PDFs.', 'Scan', 'error');
-                              })
-                              .finally(() => endLocalTask(taskId));
-                          }}
-                          title="Detect & review multi-card flatbed PDFs before splitting into individual 2-page card PDFs"
-                          className="py-2 px-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs font-semibold shrink-0"
-                        >
-                          ✂️ Split
-                        </button>
-                        {pendingSplitterReviews.length > 0 && (
-                          <button
-                            type="button"
-                            onClick={() => setShowSplitterStudio(true)}
-                            className="py-2 px-2.5 rounded-xl bg-cyan-950/90 hover:bg-cyan-900 border border-cyan-500/60 text-cyan-200 text-xs font-bold shrink-0"
-                            title="Open Visual Multi-Card Review Studio for staged flatbed scans"
-                          >
-                            ✂️ Review ({pendingSplitterReviews.length})
-                          </button>
-                        )}
-                      </div>
-                    </div>
+                    <MultiSetScopeFilterBar
+                      skin={skin}
+                      incomingScans={incomingScans}
+                      selectedIncomingBatch={selectedIncomingBatch}
+                      setSelectedIncomingBatch={setSelectedIncomingBatch}
+                      refreshingIncomingScans={refreshingIncomingScans}
+                      refreshIncomingScans={refreshIncomingScans}
+                      openOrphanPairingModal={openOrphanPairingModal}
+                      dynamicSetsNewestFirst={dynamicSetsNewestFirst}
+                      setPreselectSet={setPreselectSet}
+                      setPreselectSubset={setPreselectSubset}
+                      preselectCardSize={preselectCardSize}
+                      setPreselectCardSize={setPreselectCardSize}
+                      defaultRawPrice={defaultRawPrice}
+                      setDefaultRawPrice={setDefaultRawPrice}
+                      ingestAutoCrop={ingestAutoCrop}
+                      setIngestAutoCrop={setIngestAutoCrop}
+                      ingestParallelHeavy={ingestParallelHeavy}
+                      setIngestParallelHeavy={setIngestParallelHeavy}
+                      ingestAutoSplitFlatbed={ingestAutoSplitFlatbed}
+                      setIngestAutoSplitFlatbed={setIngestAutoSplitFlatbed}
+                      ingestCardSightFb={ingestCardSightFb}
+                      setIngestCardSightFb={setIngestCardSightFb}
+                      pendingSplitterReviews={pendingSplitterReviews}
+                      setPendingSplitterReviews={setPendingSplitterReviews}
+                      refreshPendingSplitterReviews={refreshPendingSplitterReviews}
+                      setShowSplitterStudio={setShowSplitterStudio}
+                      startLocalTask={startLocalTask}
+                      endLocalTask={endLocalTask}
+                      refreshAllHubData={refreshAllHubData}
+                      pushNotification={pushNotification}
+                      onTriggerIngest={(extraScopePayload) => triggerJob('ingest_inventory', `Batch Scan Processing (${selectedIncomingBatch})`, 'scan_ingest', {
+                        batch_names: selectedIncomingBatch === 'ALL' ? [] : [selectedIncomingBatch],
+                        fan_out_all_batches: selectedIncomingBatch === 'ALL',
+                        card_size: preselectCardSize,
+                        apply_uniform_crop: ingestAutoCrop,
+                        parallel_heavy_mode: ingestParallelHeavy,
+                        auto_split_flatbed: ingestAutoSplitFlatbed,
+                        enable_cardsight_fallback: ingestCardSightFb,
+                        default_raw_price: safeNum(defaultRawPrice, 1.0),
+                        ...extraScopePayload,
+                      })}
+                    />
                   </div>
 
                   {/* STEP 1B: UNCOMMITTED BATCHES WITH "ALL" TAB + MULTI-BATCH COMMIT SELECTION */}
@@ -17555,180 +21490,51 @@ export default function App() {
                       </div>
 
                       {currentBatchObj && (
-                        <div className="flex flex-wrap items-center gap-1.5">
-                          <button onClick={() => openHiddenPage('guided_batch_review')} className={`px-3 py-1.5 rounded-xl font-bold text-xs ${skin.accentBtn}`}>
-                            🪟 Guided Review ({guidedScopeCount})
-                          </button>
-                          <button
-                            onClick={() => { setDeepDiveIdx(0); openHiddenPage('batch_deep_dive'); }}
-                            className="px-3 py-1.5 rounded-xl bg-indigo-950/90 hover:bg-indigo-800 border border-indigo-600/70 text-indigo-200 font-bold text-xs"
-                          >
-                            🔬 Deep-Dive Studio
-                          </button>
-                          {dirtyEditCount > 0 && (
-                            <button
-                              onClick={() => {
-                                flushDirtyEditsAcrossBatches()
-                                  .then((res) => {
-                                    if (res.ok) {
-                                      setBatchDraftEdits({});
-                                      loadBatchesFromDisk(activeBatchName || currentBatchObj.batchName);
-                                      pushNotification('Batch Edits Saved', `Applied ${res.count} edit(s) and renamed ${res.renamed} card set(s).`, 'Batch', 'success', { toastOnly: true });
-                                    } else {
-                                      pushNotification('Save Failed', res.error, 'Batch', 'error');
-                                    }
-                                  })
-                                  .catch((err) => pushNotification('Save Error', err.message, 'Batch', 'error'));
-                              }}
-                              className="px-3 py-1.5 rounded-xl bg-amber-600 hover:bg-amber-500 text-white font-bold text-xs animate-pulse"
-                            >
-                              💾 Apply Edits &amp; Rename ({dirtyEditCount})
-                            </button>
-                          )}
-                          {batchSelectedSkus.length > 0 && (
-                            confirmDeleteBatchSkus ? (
-                              <span className="inline-flex items-center gap-1">
-                                <button
-                                  onClick={() => {
-                                    const itemsToDel = batchSelectedSkus.map((sk) => {
-                                      const cObj = activeViewCards.find((x) => x.SKU === sk);
-                                      return { batchName: cObj?._BatchName || currentBatchObj.batchName, sku: sk };
-                                    });
-                                    executeDeleteBatchCards(itemsToDel);
-                                  }}
-                                  className="px-2.5 py-1.5 rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-xs font-bold"
-                                >
-                                  ⚠️ Confirm Delete ({batchSelectedSkus.length})
-                                </button>
-                                <button onClick={() => setConfirmDeleteBatchSkus(false)} className="px-2 py-1.5 rounded-xl bg-slate-800 text-xs text-slate-300">Cancel</button>
-                              </span>
-                            ) : (
-                              <button
-                                onClick={() => setConfirmDeleteBatchSkus(true)}
-                                title="Delete selected card(s) and their scan images from the uncommitted batch"
-                                className="px-2.5 py-1.5 rounded-xl bg-rose-950/90 hover:bg-rose-800 text-rose-200 border border-rose-700 text-xs font-bold"
-                              >
-                                🗑️ Remove ({batchSelectedSkus.length})
-                              </button>
-                            )
-                          )}
-                          <button
-                            onClick={() => {
-                              if (isAllBatchesView) {
-                                const byBatch = {};
-                                const targetList = batchSelectedSkus.length > 0 ? batchSelectedSkus : below190Skus;
-                                targetList.forEach((sk) => {
-                                  const cObj = activeViewCards.find((x) => x.SKU === sk);
-                                  const bn = cObj?._BatchName || '';
-                                  if (bn) { if (!byBatch[bn]) byBatch[bn] = []; byBatch[bn].push(sk); }
-                                });
-                                Object.entries(byBatch).forEach(([bn, skList]) => {
-                                  const bObj = batches.find((b) => b.batchName === bn);
-                                  if (!bObj) return;
-                                  triggerJob('ingest_inventory', `Re-Identify Batch (${bn})`, 'reidentify_batch', {
-                                    batch_dir: bObj.folderPath,
-                                    target_mode: batchSelectedSkus.length > 0 ? 'selected_skus' : 'flagged_and_suspect',
-                                    selected_skus: skList,
-                                    card_size: preselectCardSize,
-                                    estimated_total: Math.max(1, skList.length),
-                                  });
-                                });
-                              } else {
-                                triggerJob('ingest_inventory', `Re-Identify Batch (${currentBatchObj.batchName})`, 'reidentify_batch', {
-                                  batch_dir: currentBatchObj.folderPath,
-                                  target_mode: batchSelectedSkus.length > 0 ? 'selected_skus' : 'flagged_and_suspect',
-                                  selected_skus: batchSelectedSkus,
-                                  card_size: preselectCardSize,
-                                  estimated_total: Math.max(1, batchSelectedSkus.length || below190Skus.length || currentBatchObj.needsReviewCount || 1),
-                                });
-                              }
-                            }}
-                            className="px-2.5 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-sky-300 font-semibold text-xs"
-                          >
-                            🧠 Re-Identify {batchSelectedSkus.length > 0 ? `(${batchSelectedSkus.length})` : `Suspect (${below190Skus.length})`}
-                          </button>
-                          <button
-                            onClick={() => {
-                              const targets = isAllBatchesView ? batches : [currentBatchObj];
-                              targets.forEach((bObj) => {
-                                triggerJob('ingest_inventory', `Re-Grade Batch (${bObj.batchName})`, 'regrade_batch', {
-                                  batch_dir: bObj.folderPath,
-                                  regenerate_corner_sheets: true,
-                                  estimated_total: Math.max(1, Number(bObj.cardCount || 1)),
-                                });
-                              });
-                            }}
-                            className="px-2.5 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-amber-300 font-semibold text-xs"
-                          >
-                            🔄 Re-Grade {isAllBatchesView ? 'All' : 'Batch'}
-                          </button>
-                          <button
-                            disabled={committingBatches || isCommitRunning || commitTargetBatchNames.length === 0}
-                            onClick={() => executeCommitBatches(commitTargetBatchNames)}
-                            title={`Commit ${commitTargetBatchNames.join(', ')} to Inventory.csv (each batch keeps its own Source_Batch)`}
-                            className="px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white font-bold text-xs shadow"
-                          >
-                            {committingBatches || isCommitRunning
-                              ? '⏳ Committing in Worker...'
-                              : validSelectedCommitBatches.length > 1
-                              ? `🎉 Commit ${validSelectedCommitBatches.length} Selected Batches (${commitTargetCardsCount.toLocaleString()})`
-                              : isAllBatchesView
-                              ? `🎉 Commit All ${batches.length} Batches (${commitTargetCardsCount.toLocaleString()})`
-                              : `🎉 Commit (${commitTargetCardsCount.toLocaleString()})`}
-                          </button>
-                          {!isAllBatchesView && batches.length > 1 && validSelectedCommitBatches.length === 0 && (
-                            <button
-                              disabled={committingBatches || isCommitRunning}
-                              onClick={() => executeCommitBatches(batches.map((b) => b.batchName))}
-                              title="Commit all uncommitted batches to Inventory.csv while keeping each batch separate via Source_Batch"
-                              className="px-2.5 py-1.5 rounded-xl bg-emerald-950/90 hover:bg-emerald-700 border border-emerald-600/80 text-emerald-200 hover:text-white font-bold text-xs disabled:opacity-50"
-                            >
-                              🎉 Commit All ({batches.length})
-                            </button>
-                          )}
-                          {!isAllBatchesView && (
-                            confirmClearBatchName === currentBatchObj.batchName ? (
-                              <div className="flex items-center gap-1">
-                                <button
-                                  onClick={() => {
-                                    setConfirmClearBatchName('');
-                                    fetch(`${NODE_API_BASE}/batches/clear`, {
-                                      method: 'POST', headers: { 'Content-Type': 'application/json' },
-                                      body: JSON.stringify({ batchName: currentBatchObj.batchName, clearAll: false }),
-                                    }).then((r) => r.json()).then((res) => {
-                                      if (res && res.success) {
-                                        setBatchDraftEdits({});
-                                        setBatchSelectedSkus([]);
-                                        refreshAllHubData('');
-                                        pushNotification('Batch Cleared', `Cleared '${currentBatchObj.batchName}' and restored raw PDFs.`, 'Batch', 'warning');
-                                      } else {
-                                        pushNotification('Clear Batch Failed', res?.error || 'Could not clear batch.', 'Batch', 'error');
-                                      }
-                                    }).catch((e) => pushNotification('Clear Batch Error', e.message, 'Batch', 'error'));
-                                  }}
-                                  className="px-2.5 py-1.5 rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-xs font-bold"
-                                >
-                                  ⚠️ Confirm Clear
-                                </button>
-                                <button onClick={() => setConfirmClearBatchName('')} className="px-2 py-1.5 rounded-xl bg-slate-800 text-xs text-slate-300">Cancel</button>
-                              </div>
-                            ) : (
-                              <button
-                                onClick={() => setConfirmClearBatchName(currentBatchObj.batchName)}
-                                className="px-2.5 py-1.5 rounded-xl bg-rose-950 hover:bg-rose-800 text-rose-200 border border-rose-800 text-xs font-semibold"
-                              >
-                                🗑️ Clear
-                              </button>
-                            )
-                          )}
-                        </div>
+                        <Step1BToolbar
+                          sortedBatches={sortedBatches}
+                          currentBatchObj={currentBatchObj}
+                          isAllBatchesView={isAllBatchesView}
+                          guidedScopeCount={guidedScopeCount}
+                          openHiddenPage={openHiddenPage}
+                          setDeepDiveIdx={setDeepDiveIdx}
+                          dirtyEditCount={dirtyEditCount}
+                          flushDirtyEditsAcrossBatches={flushDirtyEditsAcrossBatches}
+                          setBatchDraftEdits={setBatchDraftEdits}
+                          loadBatchesFromDisk={loadBatchesFromDisk}
+                          activeBatchName={activeBatchName}
+                          pushNotification={pushNotification}
+                          batchSelectedSkus={batchSelectedSkus}
+                          confirmDeleteBatchSkus={confirmDeleteBatchSkus}
+                          setConfirmDeleteBatchSkus={setConfirmDeleteBatchSkus}
+                          activeViewCards={activeViewCards}
+                          executeDeleteBatchCards={executeDeleteBatchCards}
+                          below190Skus={below190Skus}
+                          triggerJob={triggerJob}
+                          preselectCardSize={preselectCardSize}
+                          validSelectedCommitBatches={validSelectedCommitBatches}
+                          commitTargetBatchNames={commitTargetBatchNames}
+                          commitTargetCardsCount={commitTargetCardsCount}
+                          batchMoveAndArchive={batchMoveAndArchive}
+                          committingBatches={committingBatches}
+                          setCommittingBatches={setCommittingBatches}
+                          isCommitRunning={isCommitRunning}
+                          setBatchSelectedSkus={setBatchSelectedSkus}
+                          setSelectedCommitBatches={setSelectedCommitBatches}
+                          setInventory={setInventory}
+                          setBatches={setBatches}
+                          refreshAllHubData={refreshAllHubData}
+                          executeCommitBatches={executeCommitBatches}
+                          confirmClearBatchName={confirmClearBatchName}
+                          setConfirmClearBatchName={setConfirmClearBatchName}
+                          skin={skin}
+                        />
                       )}
                     </div>
 
                     {/* "ALL BATCHES" TAB + INDIVIDUAL BATCH TABS WITH MULTI-BATCH COMMIT CHECKBOXES */}
-                    {batches.length > 0 && (
+                    {sortedBatches.length > 0 && (
                       <div className="flex items-center gap-1.5 overflow-x-auto pb-1 border-b border-slate-800 shrink-0">
-                        {batches.length > 1 && (
+                        {sortedBatches.length > 1 && (
                           <button
                             onClick={() => {
                               if (isAllBatchesView) return;
@@ -17743,7 +21549,7 @@ export default function App() {
                               isAllBatchesView ? skin.accentActive : 'bg-slate-950/70 border-slate-800 text-slate-300 hover:text-white hover:border-slate-700'
                             }`}
                           >
-                            <span>📚 All Batches ({batches.length})</span>
+                            <span>📚 All Batches ({sortedBatches.length})</span>
                             <span className="font-mono text-[10.5px] px-1.5 py-0.5 rounded bg-slate-900/90 text-sky-300">
                               {allBatchesTotalCards.toLocaleString()}
                             </span>
@@ -17754,9 +21560,10 @@ export default function App() {
                             )}
                           </button>
                         )}
-                        {batches.map((b) => {
+                        {sortedBatches.map((b) => {
                           const isTabAct = !isAllBatchesView && currentBatchObj?.batchName === b.batchName;
                           const isCheckedCommit = validSelectedCommitBatches.includes(b.batchName);
+                          const isTabLocked = Boolean(b.isLockedByScanIngest);
                           return (
                             <div
                               key={b.batchName}
@@ -17768,17 +21575,19 @@ export default function App() {
                                   : 'bg-slate-950/70 border-slate-800 text-slate-400 hover:text-white hover:border-slate-700'
                               }`}
                             >
-                              {batches.length > 1 && (
+                              {sortedBatches.length > 1 && (
                                 <input
                                   type="checkbox"
                                   checked={isCheckedCommit}
-                                  title={`Select '${b.batchName}' for multi-batch Commit`}
-                                  onChange={() =>
+                                  disabled={isTabLocked}
+                                  title={isTabLocked ? (b.lockReason || 'Locked while Scan/Ingest is active') : `Select '${b.batchName}' for multi-batch Commit`}
+                                  onChange={() => {
+                                    if (isTabLocked) return;
                                     setSelectedCommitBatches((prev) =>
                                       prev.includes(b.batchName) ? prev.filter((x) => x !== b.batchName) : [...prev, b.batchName]
-                                    )
-                                  }
-                                  className="accent-emerald-500 cursor-pointer"
+                                    );
+                                  }}
+                                  className="accent-emerald-500 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
                                 />
                               )}
                               <button
@@ -17803,6 +21612,16 @@ export default function App() {
                                     🚩 {b.needsReviewCount}
                                   </span>
                                 )}
+                                {typeof BatchLockBadge === 'function' ? (
+                                  <BatchLockBadge batch={b} />
+                                ) : isTabLocked ? (
+                                  <span
+                                    title={b.lockReason || 'Batch is currently being scanned/ingested'}
+                                    className="px-1.5 py-0.5 rounded bg-amber-950 border border-amber-500 text-amber-200 text-[9.5px] font-bold"
+                                  >
+                                    🔒 Scanning
+                                  </span>
+                                ) : null}
                                 {Array.isArray(b.holder_badges || b.holderBadges) && (b.holder_badges || b.holderBadges).length > 0 && (
                                   <span className="inline-flex items-center gap-0.5">
                                     {(b.holder_badges || b.holderBadges).map((hb, hIdx) => {
@@ -17838,17 +21657,20 @@ export default function App() {
                             </div>
                           );
                         })}
-                        {batches.length > 1 && (
+                        {sortedBatches.length > 1 && (
                           <button
                             type="button"
-                            onClick={() =>
+                            onClick={() => {
+                              const unlockedNames = sortedBatches.filter((b) => !b.isLockedByScanIngest).map((b) => b.batchName);
                               setSelectedCommitBatches(
-                                validSelectedCommitBatches.length === batches.length ? [] : batches.map((b) => b.batchName)
-                              )
-                            }
+                                validSelectedCommitBatches.length === unlockedNames.length && unlockedNames.length > 0 ? [] : unlockedNames
+                              );
+                            }}
                             className="ml-auto px-2 py-1 rounded-lg bg-slate-800/80 hover:bg-slate-700 text-[10.5px] font-semibold text-emerald-300 whitespace-nowrap shrink-0"
                           >
-                            {validSelectedCommitBatches.length === batches.length ? '⬜ Uncheck Batches' : `☑️ Check All ${batches.length} Batches`}
+                            {validSelectedCommitBatches.length === sortedBatches.filter((b) => !b.isLockedByScanIngest).length && validSelectedCommitBatches.length > 0
+                              ? '⬜ Uncheck Batches'
+                              : `☑️ Check All ${sortedBatches.length} Batches`}
                           </button>
                         )}
                       </div>
@@ -18220,38 +22042,52 @@ export default function App() {
                       </div>
                     </div>
                   ) : (
-                    <GradingDeepDiveStudio
-                      key={`batch-gdd-${ddCardBatch}-${ddCard.SKU}`}
-                      card={ddCard}
-                      targetType="batch"
-                      batchName={ddCardBatch}
-                      cardIndex={safeDdIdx}
-                      totalCards={ddSearched.length}
-                      onPrev={() => setDeepDiveIdx((i) => Math.max(0, i - 1))}
-                      onNext={() => setDeepDiveIdx((i) => Math.min(Math.max(0, ddSearched.length - 1), i + 1))}
-                      onBack={() => setActivePage('guided_batch_review')}
-                      backLabel="Guided Review"
-                      onSwitchIndividual={() => setActivePage('guided_batch_review')}
-                      cardOptions={ddSearched.map((sc, si) => ({
-                        index: si,
-                        label: `${si + 1}/${ddSearched.length} • SKU ${sc.SKU} — #${String(sc.Card_Number || '').replace(/^#/, '')} ${sc.Player}`,
-                      }))}
-                      onSelectCardIndex={(idx) => setDeepDiveIdx(idx)}
-                      onRotateSide={handleDdRotate}
-                      onReprocess={() => handleDdReprocess(ddCard.SKU, ddCard.Set)}
-                      onCardUpdated={(res) => {
-                        if (Array.isArray(res?.cards)) {
-                          setBatches((prev) => prev.map((b) => (b.batchName === ddCardBatch ? { ...b, cards: res.cards.map((x) => ({ ...x, _BatchName: ddCardBatch })) } : b)));
-                        } else if (res?.card) {
-                          setBatches((prev) => prev.map((b) => (b.batchName === ddCardBatch ? { ...b, cards: (b.cards || []).map((x) => (x.SKU === res.card.SKU ? { ...x, ...res.card, _BatchName: ddCardBatch } : x)) } : b)));
-                        }
-                      }}
-                      skin={skin}
-                      pushNotification={pushNotification}
-                      devMode={devMode}
-                      editorMode={deepDiveEditorMode}
-                      onChangeEditorMode={updateDeepDiveEditorMode}
-                    />
+                    <>
+                      <BatchDeepDiveSwapBar
+                        card={ddCard}
+                        batchName={ddCardBatch}
+                        setBatches={setBatches}
+                        setBatchDraftEdits={setBatchDraftEdits}
+                        setBatchImgBust={setBatchImgBust}
+                        loadBatchesFromDisk={loadBatchesFromDisk}
+                        activeBatchName={activeBatchName}
+                        pushNotification={pushNotification}
+                        setLiveLanes={setLiveLanes}
+                        setLiveLogs={setLiveLogs}
+                      />
+                      <GradingDeepDiveStudio
+                        key={`batch-gdd-${ddCardBatch}-${ddCard.SKU}-${batchImgBust}`}
+                        card={ddCard}
+                        targetType="batch"
+                        batchName={ddCardBatch}
+                        cardIndex={safeDdIdx}
+                        totalCards={ddSearched.length}
+                        onPrev={() => setDeepDiveIdx((i) => Math.max(0, i - 1))}
+                        onNext={() => setDeepDiveIdx((i) => Math.min(Math.max(0, ddSearched.length - 1), i + 1))}
+                        onBack={() => setActivePage('guided_batch_review')}
+                        backLabel="Guided Review"
+                        onSwitchIndividual={() => setActivePage('guided_batch_review')}
+                        cardOptions={ddSearched.map((sc, si) => ({
+                          index: si,
+                          label: `${si + 1}/${ddSearched.length} • SKU ${sc.SKU} — #${String(sc.Card_Number || '').replace(/^#/, '')} ${sc.Player}`,
+                        }))}
+                        onSelectCardIndex={(idx) => setDeepDiveIdx(idx)}
+                        onRotateSide={handleDdRotate}
+                        onReprocess={() => handleDdReprocess(ddCard.SKU, ddCard.Set)}
+                        onCardUpdated={(res) => {
+                          if (Array.isArray(res?.cards)) {
+                            setBatches((prev) => prev.map((b) => (b.batchName === ddCardBatch ? { ...b, cards: res.cards.map((x) => ({ ...x, _BatchName: ddCardBatch })) } : b)));
+                          } else if (res?.card) {
+                            setBatches((prev) => prev.map((b) => (b.batchName === ddCardBatch ? { ...b, cards: (b.cards || []).map((x) => (x.SKU === res.card.SKU ? { ...x, ...res.card, _BatchName: ddCardBatch } : x)) } : b)));
+                          }
+                        }}
+                        skin={skin}
+                        pushNotification={pushNotification}
+                        devMode={devMode}
+                        editorMode={deepDiveEditorMode}
+                        onChangeEditorMode={updateDeepDiveEditorMode}
+                      />
+                    </>
                   )}
                 </div>
               );
@@ -18348,8 +22184,10 @@ export default function App() {
                           🔄 Reprocess Page ({gSlice.length})
                         </button>
                       </div>
-                      <button
-                        onClick={() => {
+                      <GuidedBulkConfirmButton
+                        dirtyCount={dirtyGuidedSkus.length}
+                        sliceCount={gSlice.length}
+                        onClickAction={() => {
                           const isBulkConfirmOnly = dirtyGuidedSkus.length === 0;
                           const groupedUpd = {};
                           const targetCards = dirtyGuidedSkus.length > 0
@@ -18365,7 +22203,7 @@ export default function App() {
                             if (!groupedUpd[bn]) groupedUpd[bn] = [];
                             groupedUpd[bn].push(tc);
                           });
-                          Promise.all(
+                          return Promise.all(
                             Object.entries(groupedUpd).map(([bn, cardsArr]) =>
                               fetch(`${NODE_API_BASE}/batches/update`, {
                                 method: 'POST', headers: { 'Content-Type': 'application/json' },
@@ -18388,12 +22226,7 @@ export default function App() {
                             }
                           }).catch((err) => pushNotification('Guided Save Error', err.message, 'Batch', 'error'));
                         }}
-                        className="px-4 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xs shadow"
-                      >
-                        {dirtyGuidedSkus.length > 0
-                          ? `💾 Apply ${dirtyGuidedSkus.length} Edited Overrides & Rename`
-                          : `✅ Confirm All on Page (${gSlice.length}) Correct`}
-                      </button>
+                      />
                     </div>
 
                     <div className="grid grid-cols-1 md:grid-cols-6 gap-2">
@@ -18466,6 +22299,47 @@ export default function App() {
                             return false;
                           })
                         }
+                        onSwapFB={(reidentify = false) =>
+                          fetch(`${NODE_API_BASE}/batches/swap-fb`, {
+                            method: 'POST', headers: { 'Content-Type': 'application/json' },
+                            body: JSON.stringify({ batchName: cBatch, sku: card.SKU, reidentify: Boolean(reidentify) }),
+                          }).then((r) => r.json()).then((res) => {
+                            if (res?.success) {
+                              if (res.card) {
+                                setBatches((prev) => prev.map((b) => (
+                                  b.batchName === cBatch
+                                    ? { ...b, cards: (b.cards || []).map((x) => (x.SKU === card.SKU ? { ...x, ...res.card, _BatchName: cBatch } : x)) }
+                                    : b
+                                )));
+                                if (reidentify) {
+                                  setBatchDraftEdits((prev) => {
+                                    const cp = { ...prev };
+                                    delete cp[card.SKU];
+                                    return cp;
+                                  });
+                                }
+                              }
+                              if (res.reidentifyJob?.lanes) {
+                                setLiveLanes(res.reidentifyJob.lanes);
+                                if (res.reidentifyJob.logs) setLiveLogs(res.reidentifyJob.logs);
+                              }
+                              loadBatchesFromDisk(activeBatchName || cBatch);
+                              pushNotification(
+                                reidentify ? `⇄ Swapped F/B & Re-ID (SKU ${card.SKU})` : `⇄ Swapped F/B (SKU ${card.SKU})`,
+                                reidentify ? 'Front/Back swapped and Stage-1 ID refreshed.' : 'Front and Back images swapped cleanly.',
+                                'Batch',
+                                'success',
+                                { toastOnly: true }
+                              );
+                              return res;
+                            }
+                            pushNotification(`Swap F/B Failed (SKU ${card.SKU})`, res?.error || 'Could not swap front/back.', 'Batch', 'error');
+                            return false;
+                          }).catch((err) => {
+                            pushNotification(`Swap F/B Error (SKU ${card.SKU})`, err.message, 'Batch', 'error');
+                            return false;
+                          })
+                        }
                         onSaveOne={(singleUpdate, opts = {}) => {
                           const isConfirmOnly = Boolean(opts?.confirmOnly);
                           return fetch(`${NODE_API_BASE}/batches/update`, {
@@ -18487,10 +22361,15 @@ export default function App() {
                               } else {
                                 pushNotification(`Saved SKU ${card.SKU}`, `${singleUpdate.Set} ${singleUpdate.Card_Number} ${singleUpdate.Player} [${singleUpdate.Subset_Parallel}] (${res.renamedCount || 0} renamed).`, 'Batch', 'success', { toastOnly: true });
                               }
+                              return true;
                             } else {
                               pushNotification(`Save Failed (SKU ${card.SKU})`, res?.error || 'Could not update batch manifest.', 'Batch', 'error');
+                              return false;
                             }
-                          }).catch((err) => pushNotification(`Save Error (SKU ${card.SKU})`, err.message, 'Batch', 'error'));
+                          }).catch((err) => {
+                            pushNotification(`Save Error (SKU ${card.SKU})`, err.message, 'Batch', 'error');
+                            return false;
+                          });
                         }}
                       />
                     );
@@ -18533,6 +22412,7 @@ export default function App() {
                         setInvSetFilter('All Sets');
                         setInvHoldFilter('All Hold Tags');
                         setInvStatusFilter('All Statuses');
+                        setInvPrintLabelFilter('All');
                         setInvPage(1);
                       }}
                       className="px-2.5 py-1 rounded-lg bg-slate-900/90 hover:bg-slate-800 border border-cyan-400/50 text-cyan-200 font-bold text-[11px]"
@@ -18643,7 +22523,17 @@ export default function App() {
                         💾 Save Inline Edits
                       </button>
                     )}
-                    <button onClick={() => triggerJob('ingest_inventory', `Re-Grade All Inventory (${inventory.length})`, 'regrade_inventory')} className="px-2.5 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs">🔄 Re-Grade All</button>
+                      <button onClick={() => triggerJob('ingest_inventory', `Re-Grade All Inventory (${inventory.length})`, 'regrade_inventory')} className="px-2.5 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs">🔄 Re-Grade All</button>
+                      <InventoryToolbarExtraControls
+                        selectedInvSkus={selectedInvSkus}
+                        inventory={inventory}
+                        setInventory={setInventory}
+                        refreshAllHubData={refreshAllHubData}
+                        loadBatchesFromDisk={loadBatchesFromDisk}
+                        triggerJob={triggerJob}
+                        pushNotification={pushNotification}
+                        skin={skin}
+                      />
                   </div>
                 </div>
 
@@ -18701,28 +22591,55 @@ export default function App() {
                   </div>
                 )}
 
-                <div className={`grid grid-cols-1 md:grid-cols-5 gap-2.5 ${skin.cardBg} border ${skin.border} p-3 rounded-2xl shrink-0`}>
-                  <select value={invSetFilter} onChange={(e) => setInvSetFilter(e.target.value)} className="bg-slate-950 border border-slate-700 rounded-xl px-2.5 py-1.5 text-xs">
-                    <option>All Sets</option>
-                    {ownedSetsNewestFirst.map((s) => <option key={s}>{s}</option>)}
-                  </select>
-                  <select value={invHoldFilter} onChange={(e) => setInvHoldFilter(e.target.value)} className="bg-slate-950 border border-slate-700 rounded-xl px-2.5 py-1.5 text-xs">
-                    <option>All Hold Tags</option><option>For Sale</option><option>Make Me an Offer</option><option>Personal Collection (PC)</option>
-                  </select>
-                  <select value={invStatusFilter} onChange={(e) => setInvStatusFilter(e.target.value)} className="bg-slate-950 border border-slate-700 rounded-xl px-2.5 py-1.5 text-xs">
-                    <option>All Statuses</option><option>In Stock</option><option>Listed</option><option>Grading</option><option>Sold</option><option>PC / Hold</option>
-                  </select>
-                  <input value={invSearch} onChange={(e) => setInvSearch(e.target.value)} placeholder="Search SKU, Player, Card #, Subset, Team..." className="bg-slate-950 border border-slate-700 rounded-xl px-3 py-1.5 text-xs" />
-                  <button onClick={() => { setInvSetFilter('All Sets'); setInvHoldFilter('All Hold Tags'); setInvStatusFilter('All Statuses'); setInvSearch(''); }} className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs text-slate-300 font-semibold">
-                    🧹 Clear Filters
-                  </button>
+                <div className={`space-y-2 ${skin.cardBg} border ${skin.border} p-3 rounded-2xl shrink-0`}>
+                  <div className="grid grid-cols-1 md:grid-cols-5 gap-2.5">
+                    <select value={invSetFilter} onChange={(e) => setInvSetFilter(e.target.value)} className="bg-slate-950 border border-slate-700 rounded-xl px-2.5 py-1.5 text-xs">
+                      <option>All Sets</option>
+                      {ownedSetsNewestFirst.map((s) => <option key={s}>{s}</option>)}
+                    </select>
+                    <select value={invHoldFilter} onChange={(e) => setInvHoldFilter(e.target.value)} className="bg-slate-950 border border-slate-700 rounded-xl px-2.5 py-1.5 text-xs">
+                      <option>All Hold Tags</option><option>For Sale</option><option>Make Me an Offer</option><option>Personal Collection (PC)</option>
+                    </select>
+                    <select value={invStatusFilter} onChange={(e) => setInvStatusFilter(e.target.value)} className="bg-slate-950 border border-slate-700 rounded-xl px-2.5 py-1.5 text-xs">
+                      <option>All Statuses</option><option>In Stock</option><option>Listed</option><option>Grading</option><option>Sold</option><option>PC / Hold</option>
+                    </select>
+                    <input value={invSearch} onChange={(e) => setInvSearch(e.target.value)} placeholder="Search SKU, Player, Card #, Subset, Team..." className="bg-slate-950 border border-slate-700 rounded-xl px-3 py-1.5 text-xs" />
+                    <button onClick={() => { setInvSetFilter('All Sets'); setInvHoldFilter('All Hold Tags'); setInvStatusFilter('All Statuses'); setInvPrintLabelFilter('All'); setInvSearch(''); }} className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs text-slate-300 font-semibold">
+                      🧹 Clear Filters
+                    </button>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                    <span className="text-slate-400 font-semibold mr-1">🏷️ Print Label:</span>
+                    {[
+                      { key: 'All', label: `All (${inventory.length.toLocaleString()})` },
+                      { key: 'Yes', label: `Print Label: Yes (${inventory.filter((c) => resolveCardPrintLabel(c) === 'Yes').length.toLocaleString()})` },
+                      { key: 'No', label: `Print Label: No (${inventory.filter((c) => resolveCardPrintLabel(c) === 'No').length.toLocaleString()})` },
+                    ].map((chip) => (
+                      <button
+                        key={chip.key}
+                        type="button"
+                        onClick={() => { setInvPrintLabelFilter(chip.key); setInvPage(1); }}
+                        className={`px-2.5 py-0.5 rounded-full border font-bold transition ${
+                          invPrintLabelFilter === chip.key
+                            ? (chip.key === 'Yes'
+                              ? 'bg-emerald-600 border-emerald-400 text-white'
+                              : chip.key === 'No'
+                              ? 'bg-amber-700 border-amber-400 text-white'
+                              : skin.accentActive)
+                            : 'bg-slate-950 border-slate-700 text-slate-300 hover:border-slate-500'
+                        }`}
+                      >
+                        {chip.label}
+                      </button>
+                    ))}
+                  </div>
                 </div>
 
                 <div className="flex-1 min-h-0 overflow-auto border border-slate-800 rounded-2xl bg-slate-900/60">
                   <table className="w-full text-left text-xs whitespace-nowrap">
                     <thead className="bg-slate-950 text-slate-400 border-b border-slate-800 sticky top-0 z-10">
                       <tr>
-                        <th className="p-2">Sel</th><th className="p-2">SKU</th><th className="p-2">Status</th><th className="p-2">Hold Tag</th><th className="p-2">Set</th><th className="p-2">Subset</th><th className="p-2">Card #</th><th className="p-2">Player</th><th className="p-2">Team</th><th className="p-2">Print Run</th><th className="p-2">Attributes</th><th className="p-2">Copy</th><th className="p-2">Centering</th><th className="p-2">PSA / BGS</th><th className="p-2">Raw ($)</th><th className="p-2">Min ($)</th><th className="p-2">Sale Price ($)</th><th className="p-2">Action</th><th className="p-2">Label?</th>
+                        <th className="p-2">Sel</th><th className="p-2">SKU</th><th className="p-2">Status</th><th className="p-2">Hold Tag</th><th className="p-2">Set</th><th className="p-2">Subset</th><th className="p-2">Card #</th><th className="p-2">Player</th><th className="p-2">Team</th><th className="p-2">Print Run</th><th className="p-2">Attributes</th><th className="p-2">Copy</th><th className="p-2">Centering</th><th className="p-2">PSA / BGS</th><th className="p-2">Raw ($)</th><th className="p-2">Min ($)</th><th className="p-2">Sale Price ($)</th><th className="p-2">Action</th><th className="p-2">Print Label</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-800/70">
@@ -18772,7 +22689,64 @@ export default function App() {
                               </div>
                             </td>
                             <td className="p-1.5 text-[11px] text-sky-300">{card.Recommended_Action}</td>
-                            <td className="p-1.5 font-mono text-[11px]">{String(card.Label_Printed).toLowerCase() === 'true' ? '✅' : 'No'}</td>
+                            <td className="p-1.5 font-mono text-[10.5px]">
+                              {(() => {
+                                const plVal = resolveCardPrintLabel(card);
+                                const isGraded = isCardGradedRow(card);
+                                const setCardPl = (nextVal) => {
+                                  fetch(`${NODE_API_BASE}/labels/set-print-label`, {
+                                    method: 'POST',
+                                    headers: { 'Content-Type': 'application/json' },
+                                    body: JSON.stringify({ print_label: nextVal, skus: [card.SKU] }),
+                                  })
+                                    .then((r) => r.json())
+                                    .then((res) => {
+                                      if (res?.success && Array.isArray(res.rows)) {
+                                        setInventory(res.rows);
+                                        pushNotification(
+                                          `SKU ${card.SKU}: Print Label = ${res.print_label || nextVal}`,
+                                          isGraded && nextVal === 'Yes' ? 'Graded slabs stay Print Label = No.' : `Updated Print Label to ${res.print_label || nextVal}.`,
+                                          'Labels',
+                                          'info',
+                                          { toastOnly: true }
+                                        );
+                                      } else {
+                                        pushNotification('Print Label Error', res?.error || 'Could not update Print Label.', 'Labels', 'error');
+                                      }
+                                    })
+                                    .catch((e) => pushNotification('Print Label Error', e?.message || 'Request failed.', 'Labels', 'error'));
+                                };
+                                return (
+                                  <div className="inline-flex items-center gap-1">
+                                    <button
+                                      type="button"
+                                      disabled={isGraded}
+                                      onClick={() => setCardPl('Yes')}
+                                      title={isGraded ? 'Graded slab — Print Label stays No' : `Set SKU ${card.SKU} Print Label = Yes`}
+                                      className={`px-1.5 py-0.5 rounded font-bold border transition ${
+                                        plVal === 'Yes'
+                                          ? 'bg-emerald-600 border-emerald-400 text-white shadow-sm'
+                                          : 'bg-slate-950 border-slate-700 text-slate-400 hover:text-emerald-300 disabled:opacity-35'
+                                      }`}
+                                    >
+                                      [Yes]
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => setCardPl('No')}
+                                      title={`Set SKU ${card.SKU} Print Label = No`}
+                                      className={`px-1.5 py-0.5 rounded font-bold border transition ${
+                                        plVal === 'No'
+                                          ? 'bg-amber-800/90 border-amber-500 text-amber-100 shadow-sm'
+                                          : 'bg-slate-950 border-slate-700 text-slate-400 hover:text-amber-300'
+                                      }`}
+                                    >
+                                      [No]
+                                    </button>
+                                  </div>
+                                );
+                              })()}
+                            </td>
                           </tr>
                         );
                       })}
@@ -19324,7 +23298,7 @@ export default function App() {
                 const bn = String(c.Source_Batch || 'Unspecified Batch').trim() || 'Unspecified Batch';
                 if (!batchStatsMap[bn]) batchStatsMap[bn] = { total: 0, unprinted: 0 };
                 batchStatsMap[bn].total += 1;
-                if (String(c.Label_Printed).toLowerCase() !== 'true') batchStatsMap[bn].unprinted += 1;
+                if (resolveCardPrintLabel(c) === 'Yes') batchStatsMap[bn].unprinted += 1;
               });
               const intakeBatchNames = Object.keys(batchStatsMap).sort((a, b) => {
                 const diffUnp = (batchStatsMap[b]?.unprinted || 0) - (batchStatsMap[a]?.unprinted || 0);
@@ -19341,7 +23315,7 @@ export default function App() {
               const scopedInventory = includeGradedLabels
                 ? scopedInventoryAll
                 : scopedInventoryAll.filter((c) => !isExcludedGradedLabelCard(c));
-              const unprintedPool = scopedInventory.filter((c) => String(c.Label_Printed).toLowerCase() !== 'true');
+              const unprintedPool = scopedInventory.filter((c) => resolveCardPrintLabel(c) === 'Yes');
               const stagedSet = new Set(stagedReprintSkus);
 
               // Resolve live print queue in exact order
@@ -19383,6 +23357,36 @@ export default function App() {
                   'success',
                   { toastOnly: true }
                 );
+              };
+
+              const handleBulkSetPrintLabel = (skusList, targetVal, desc = '') => {
+                const cleanSkus = Array.from(new Set((skusList || []).map((s) => String(s).trim()).filter(Boolean)));
+                if (cleanSkus.length === 0) return;
+                fetch(`${NODE_API_BASE}/labels/set-print-label`, {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({ print_label: targetVal, skus: cleanSkus }),
+                })
+                  .then((r) => r.json())
+                  .then((res) => {
+                    if (res?.success) {
+                      if (Array.isArray(res.rows)) setInventory(res.rows);
+                      if (targetVal === 'No') {
+                        const clearedSet = new Set(cleanSkus);
+                        setStagedReprintSkus((prev) => prev.filter((s) => !clearedSet.has(s)));
+                      }
+                      pushNotification(
+                        `Print Label = ${res.print_label || targetVal}`,
+                        `Updated ${res.updatedCount || cleanSkus.length} SKU(s)${desc ? ` (${desc})` : ''}.`,
+                        'Labels',
+                        'success',
+                        { toastOnly: true }
+                      );
+                    } else {
+                      pushNotification('Print Label Error', res?.error || 'Could not update Print Label.', 'Labels', 'error');
+                    }
+                  })
+                  .catch((e) => pushNotification('Print Label Error', e.message, 'Labels', 'error'));
               };
 
               const handleMarkSkusPrinted = (skusToMark, labelDesc = '') => {
@@ -19558,10 +23562,10 @@ export default function App() {
                             onChange={(e) => { setLabelIntakeBatch(e.target.value); setLabelPreviewPage(1); }}
                             className="w-full bg-slate-900 border border-slate-700 rounded-lg px-2 py-1.5 text-xs"
                           >
-                            <option value="All Intake Batches">All Intake Batches ({inventory.filter((c) => String(c.Label_Printed).toLowerCase() !== 'true').length} unprinted)</option>
+                            <option value="All Intake Batches">All Intake Batches ({inventory.filter((c) => resolveCardPrintLabel(c) === 'Yes').length} Print Label: Yes)</option>
                             {intakeBatchNames.map((bn) => (
                               <option key={bn} value={bn}>
-                                {bn} ({batchStatsMap[bn].unprinted} unp / {batchStatsMap[bn].total})
+                                {bn} ({batchStatsMap[bn].unprinted} Yes / {batchStatsMap[bn].total})
                               </option>
                             ))}
                           </select>
@@ -19573,9 +23577,9 @@ export default function App() {
                             onChange={(e) => { setReprintMode(e.target.value); setLabelPreviewPage(1); }}
                             className="w-full bg-slate-900 border border-slate-700 rounded-lg px-2 py-1.5 text-xs"
                           >
-                            <option value="unprinted_only">Unprinted Labels Only ({unprintedPool.length})</option>
+                            <option value="unprinted_only">Print Label = Yes Queue ({unprintedPool.length})</option>
                             <option value="intake_batch_all">All Labels in Selected Batch ({scopedInventory.length})</option>
-                            <option value="append_reprints">Append Specific Labels to Unprinted ({unprintedPool.length} + {stagedReprintSkus.length})</option>
+                            <option value="append_reprints">Append Specific Labels to Queue ({unprintedPool.length} + {stagedReprintSkus.length})</option>
                             <option value="reprint_only">Reprint Specific Labels Only ({stagedReprintSkus.length})</option>
                           </select>
                         </div>
@@ -19650,6 +23654,7 @@ export default function App() {
                                         Team: sampleLabel.Team,
                                         Subset: sampleLabel.Subset || 'Base',
                                         'Print Run': sampleLabel.PrintRun,
+                                        'Print Label': 'Yes',
                                         Label_Printed: 'False',
                                       }
                                     : r
@@ -19793,18 +23798,45 @@ export default function App() {
                       </div>
                     )}
 
-                    {/* 4. LIVE SYNCED PRINT BATCH QUEUE LIST + MARK PRINTED CONTROLS */}
+                    {/* 4. LIVE SYNCED PRINT BATCH QUEUE LIST + MARK PRINTED & PRINT LABEL CONTROLS */}
                     <div className="flex-1 min-h-[190px] flex flex-col gap-2 p-3 bg-slate-950/80 border border-slate-800 rounded-xl">
                       <div className="flex flex-wrap items-center justify-between gap-1.5 shrink-0">
-                        <span className="text-[11px] font-bold text-white">
-                          📋 Labels in Print Batch ({queuedCards.length.toLocaleString()})
-                        </span>
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="text-[11px] font-bold text-white">
+                            📋 Labels in Print Batch ({queuedCards.length.toLocaleString()})
+                          </span>
+                          <span className="px-1.5 py-0.5 rounded bg-emerald-950/80 border border-emerald-700/70 text-emerald-300 text-[9.5px] font-bold">
+                            Yes: {unprintedPool.length}
+                          </span>
+                          <span className="px-1.5 py-0.5 rounded bg-slate-900 border border-slate-700 text-slate-400 text-[9.5px] font-bold">
+                            No: {Math.max(0, scopedInventory.length - unprintedPool.length)}
+                          </span>
+                        </div>
                         <div className="flex flex-wrap items-center gap-1">
+                          <LabelHubBulkPrintButton queuedSkuList={queuedSkuList} setInventory={setInventory} pushNotification={pushNotification} skin={skin} />
+                          <button
+                            type="button"
+                            disabled={scopedInventory.length === 0}
+                            onClick={() => handleBulkSetPrintLabel(scopedInventory.map((c) => c.SKU), 'Yes', labelIntakeBatch)}
+                            title="Set Print Label = Yes on all eligible cards in the selected batch"
+                            className="px-2 py-0.5 rounded-lg bg-emerald-950/80 hover:bg-emerald-800 border border-emerald-700 text-emerald-200 text-[10px] font-bold disabled:opacity-40"
+                          >
+                            🏷️ Set Print = Yes ({scopedInventory.length})
+                          </button>
+                          <button
+                            type="button"
+                            disabled={queuedSkuList.length === 0}
+                            onClick={() => handleBulkSetPrintLabel(queuedSkuList, 'No', labelIntakeBatch)}
+                            title="Set Print Label = No on all queued cards"
+                            className="px-2 py-0.5 rounded-lg bg-amber-950/80 hover:bg-amber-800 border border-amber-700 text-amber-200 text-[10px] font-bold disabled:opacity-40"
+                          >
+                            🚫 Set Print = No ({queuedSkuList.length})
+                          </button>
                           <button
                             type="button"
                             disabled={activePageSkus.length === 0}
                             onClick={() => handleMarkSkusPrinted(activePageSkus, `Page ${safePreviewPage}`)}
-                            title={`Mark the ${activePageSkus.length} label(s) on Page ${safePreviewPage} as Printed`}
+                            title={`Mark the ${activePageSkus.length} label(s) on Page ${safePreviewPage} as Printed (Print Label = No)`}
                             className="px-2 py-0.5 rounded-lg bg-sky-950/80 hover:bg-sky-800 border border-sky-700 text-sky-200 text-[10px] font-bold disabled:opacity-40"
                           >
                             ✅ Mark P{safePreviewPage} ({activePageSkus.length})
@@ -19813,7 +23845,7 @@ export default function App() {
                             type="button"
                             disabled={queuedSkuList.length === 0}
                             onClick={() => handleMarkSkusPrinted(queuedSkuList, labelIntakeBatch)}
-                            title="Mark all labels in this print batch as Printed in Inventory.csv"
+                            title="Mark all labels in this print batch as Printed (Print Label = No) in Inventory.csv"
                             className="px-2 py-0.5 rounded-lg bg-emerald-700 hover:bg-emerald-600 text-white text-[10px] font-bold disabled:opacity-40"
                           >
                             ✅ Mark All Printed ({queuedSkuList.length})
@@ -19850,7 +23882,8 @@ export default function App() {
                               filteredQueueList.slice(0, 300).map((c) => {
                                 const skuStr = String(c.SKU).trim();
                                 const isAddedReprint = stagedSet.has(skuStr);
-                                const isAlreadyPrinted = String(c.Label_Printed).toLowerCase() === 'true';
+                                const plStatus = resolveCardPrintLabel(c);
+                                const isAlreadyPrinted = plStatus === 'No';
                                 const isSelectedSample = String(sampleLabel.SKU).trim() === skuStr;
                                 return (
                                   <tr
@@ -19863,21 +23896,38 @@ export default function App() {
                                     <td className="p-1.5 text-white font-semibold max-w-[135px] truncate">#{c['Card Number']} {c.Player}</td>
                                     <td className="p-1.5 text-amber-200 max-w-[95px] truncate">{c.Subset || 'Base'}</td>
                                     <td className="p-1.5">
-                                      {isAddedReprint ? (
-                                        <span className="px-1.5 py-0.5 rounded bg-sky-950 border border-sky-700 text-sky-200 text-[9.5px] font-bold">🔁 Reprint</span>
-                                      ) : isAlreadyPrinted ? (
-                                        <span className="px-1.5 py-0.5 rounded bg-slate-800 text-slate-400 text-[9.5px]">Printed</span>
-                                      ) : (
-                                        <span className="px-1.5 py-0.5 rounded bg-emerald-950 border border-emerald-700 text-emerald-300 text-[9.5px] font-bold">🆕 Unprinted</span>
-                                      )}
+                                      <div className="inline-flex items-center gap-1">
+                                        {isAddedReprint && (
+                                          <span className="px-1.5 py-0.5 rounded bg-sky-950 border border-sky-700 text-sky-200 text-[9.5px] font-bold">🔁 Reprint</span>
+                                        )}
+                                        <span className={`px-1.5 py-0.5 rounded border text-[9.5px] font-bold ${
+                                          plStatus === 'Yes'
+                                            ? 'bg-emerald-950 border-emerald-700 text-emerald-300'
+                                            : 'bg-slate-800 border-slate-700 text-slate-400'
+                                        }`}>
+                                          Print: {plStatus}
+                                        </span>
+                                      </div>
                                     </td>
                                     <td className="p-1.5 text-right" onClick={(e) => e.stopPropagation()}>
                                       <div className="inline-flex items-center gap-1">
+                                        <button
+                                          type="button"
+                                          onClick={() => handleBulkSetPrintLabel([skuStr], plStatus === 'Yes' ? 'No' : 'Yes', `SKU ${skuStr}`)}
+                                          title={`Toggle SKU ${skuStr} Print Label to ${plStatus === 'Yes' ? 'No' : 'Yes'}`}
+                                          className={`px-1.5 py-0.5 rounded text-[10px] font-bold border ${
+                                            plStatus === 'Yes'
+                                              ? 'bg-emerald-950 hover:bg-amber-900 border-emerald-700 text-emerald-300'
+                                              : 'bg-slate-900 hover:bg-emerald-900 border-slate-700 text-slate-300'
+                                          }`}
+                                        >
+                                          {plStatus === 'Yes' ? 'No' : 'Yes'}
+                                        </button>
                                         {!isAlreadyPrinted && (
                                           <button
                                             type="button"
                                             onClick={() => handleMarkSkusPrinted([skuStr], `SKU ${skuStr}`)}
-                                            title={`Mark SKU ${skuStr} as Printed`}
+                                            title={`Mark SKU ${skuStr} as Printed (Print Label = No)`}
                                             className="px-1.5 py-0.5 rounded bg-emerald-950 hover:bg-emerald-700 text-emerald-300 text-[10px] font-bold"
                                           >
                                             ✅
@@ -24652,6 +28702,8 @@ export default function App() {
                       <button type="button" onClick={() => setDevOpsStatsBanner('')} className="text-slate-400 hover:text-white shrink-0" title="Dismiss">✖</button>
                     </div>
                   )}
+
+                  <DevToolsMemoryAndOrphansPanel skin={skin} pushNotification={pushNotification} />
 
                   {/* SECTION 1: LIBRARY & CHECKLISTS MAINTENANCE */}
                   <div className={`${skin.cardBg} border border-amber-500/35 rounded-2xl p-4 space-y-3`}>

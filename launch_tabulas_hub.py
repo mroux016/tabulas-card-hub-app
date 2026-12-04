@@ -252,12 +252,15 @@ if str(_SCRIPT_DIR) not in sys.path or sys.path[0] != str(_SCRIPT_DIR):
 from Core.config import (
     APP_DIR,
     ARCHIVE_DIR,
+    ARCHIVE_SCAN_PATH,
     BATCHES_DIR,
+    CACHE_SYSTEM_DIR,
     CARD_LEVEL_TARGETS_FILE,
     CHECKLIST_PATH,
     COLLECTION_HISTORY_FILE,
     DAILY_LOGS_ROOT,
     EXPENSES_CSV_FILE,
+    FALLBACK_SCAN_PATH,
     INPUT_PATH,
     INVENTORY_FILE,
     LABELS_OUTPUT_DIR,
@@ -606,6 +609,88 @@ _CHK_MASTER_CACHE = {"mtime": -1.0, "path": "", "df": None, "known_sets": [], "k
 _CHK_SET_CACHE: dict[str, tuple[float, object]] = {}
 _INV_MEM_CACHE = {"mtime": -1.0, "rows": []}
 _DIR_MEM_CACHE = {"mtime": -1.0, "rows": []}
+
+
+def _build_undo_memory_server_context() -> dict:
+    """Provides cache stats, cache purge, and HTTP/webview shutdown callbacks for Core.undo_memory_routes & Core.memory_manager."""
+    def _get_hub_cache_stats() -> dict:
+        with _MEM_CACHE_LOCK:
+            master_df = _CHK_MASTER_CACHE.get("df")
+            master_rows = int(len(master_df)) if master_df is not None else 0
+            set_cache_count = len(_CHK_SET_CACHE)
+            set_cache_rows = sum(
+                int(len(v[1]))
+                for v in _CHK_SET_CACHE.values()
+                if isinstance(v, tuple) and len(v) >= 2 and v[1] is not None
+            )
+            inv_rows = len(_INV_MEM_CACHE.get("rows") or [])
+            dir_rows = len(_DIR_MEM_CACHE.get("rows") or [])
+        return {
+            "checklist_master_loaded": master_df is not None,
+            "checklist_master_rows": master_rows,
+            "checklist_set_caches": set_cache_count,
+            "checklist_set_rows": set_cache_rows,
+            "inventory_cached_rows": inv_rows,
+            "directory_cached_rows": dir_rows,
+        }
+
+    def _clear_hub_caches(mode: str = "full_cold") -> dict:
+        cleared: list[str] = []
+        mode_s = str(mode or "full_cold").strip().lower()
+        with _MEM_CACHE_LOCK:
+            if mode_s == "inventory":
+                _INV_MEM_CACHE["mtime"] = -1.0
+                _INV_MEM_CACHE["rows"] = []
+                cleared.append("inventory_mem_cache")
+            else:
+                _CHK_MASTER_CACHE["mtime"] = -1.0
+                _CHK_MASTER_CACHE["path"] = ""
+                _CHK_MASTER_CACHE["df"] = None
+                _CHK_MASTER_CACHE["known_sets"] = []
+                _CHK_MASTER_CACHE["known_years"] = []
+                _CHK_SET_CACHE.clear()
+                _INV_MEM_CACHE["mtime"] = -1.0
+                _INV_MEM_CACHE["rows"] = []
+                _DIR_MEM_CACHE["mtime"] = -1.0
+                _DIR_MEM_CACHE["rows"] = []
+                cleared.extend([
+                    "chk_master_cache",
+                    "chk_set_cache",
+                    "inventory_mem_cache",
+                    "directory_mem_cache",
+                ])
+        return {"cleared": cleared}
+
+    def _stop_http_server() -> None:
+        global _ACTIVE_HTTP_SERVER, _ACTIVE_WEBVIEW_WINDOW
+        win = _ACTIVE_WEBVIEW_WINDOW
+        _ACTIVE_WEBVIEW_WINDOW = None
+        if win is not None:
+            try:
+                win.destroy()
+            except Exception:
+                pass
+        srv = _ACTIVE_HTTP_SERVER
+        _ACTIVE_HTTP_SERVER = None
+        if srv is not None:
+            def _do_srv_stop():
+                try:
+                    srv.shutdown()
+                except Exception:
+                    pass
+                try:
+                    srv.server_close()
+                except Exception:
+                    pass
+
+            threading.Thread(target=_do_srv_stop, daemon=True, name="tabulas-http-stop").start()
+
+    return {
+        "get_hub_cache_stats": _get_hub_cache_stats,
+        "clear_hub_caches": _clear_hub_caches,
+        "stop_http_server": _stop_http_server,
+        "server_pid": os.getpid(),
+    }
 
 
 def _get_cached_inventory_records() -> list[dict]:
@@ -1166,7 +1251,13 @@ def _get_cached_checklist_df(set_name: str = ""):
 
         master_df = _CHK_MASTER_CACHE["df"]
         if set_name:
-            return master_df[master_df["Set"] == set_name]
+            slice_key = f"__master_slice__::{set_name}"
+            cached_slice = _CHK_SET_CACHE.get(slice_key)
+            if cached_slice is not None and cached_slice[0] == mt_master:
+                return cached_slice[1]
+            df_slice = master_df[master_df["Set"] == set_name]
+            _CHK_SET_CACHE[slice_key] = (mt_master, df_slice)
+            return df_slice
         return master_df
 
 
@@ -1344,80 +1435,21 @@ def _discover_incoming_scans(force_refresh: bool = False) -> list[dict]:
 
 
 def _discover_uncommitted_batches(include_cards_for: str = "") -> list[dict]:
+    from Core.database import normalize_set_name
+    from Core.review_api_helpers import HYDRATE_META_KEYS, extract_batch_sort_metadata
+
     batches_dir = BATCHES_DIR
     if not batches_dir.exists():
         return []
-    dirs = sorted(
-        [d for d in batches_dir.iterdir() if d.is_dir() and d.name.lower() != "archive"],
-        key=lambda p: p.stat().st_mtime,
-        reverse=True,
-    )
-    valid_entries = []
+    dirs = [d for d in batches_dir.iterdir() if d.is_dir() and d.name.lower() != "archive"]
+    raw_entries = []
     for d in dirs:
         if (d / "_COMMITTED.lock").exists():
             continue
         man_p = d / "Batch_Inventory_Manifest.csv"
         if not man_p.exists():
             continue
-        rows = _read_csv_records(man_p, max_rows=20000)
-        from Core.database import normalize_set_name
-        for r in rows:
-            if "Set" in r:
-                r["Set"] = normalize_set_name(r.get("Set"))
-        needs_rev = sum(1 for r in rows if str(r.get("Needs_Review", "")).lower() == "true")
-        below_185 = 0
-        for r in rows:
-            try:
-                if int(float(str(r.get("OCR_Confidence") or "0"))) < 185:
-                    below_185 += 1
-            except Exception:
-                below_185 += 1
-        valid_entries.append((d, rows, needs_rev, below_185))
 
-    if not valid_entries:
-        return []
-
-    include_all = str(include_cards_for or "").strip() == "__ALL__"
-    valid_names = {d.name for d, _, _, _ in valid_entries}
-    active_target = include_cards_for if include_cards_for in valid_names else valid_entries[0][0].name
-
-    out = []
-    _HYDRATE_META_KEYS = (
-        "is_fb_swapped",
-        "preview_f_path",
-        "preview_b_path",
-        "id_vis_sim",
-        "parallel_conf",
-        "created_at",
-        "queue_order",
-        "pending_rename",
-        "front_rotation_cw",
-        "back_rotation_cw",
-        "fast_id_only",
-    )
-    for d, rows, needs_rev, below_190 in valid_entries:
-        should_load = include_all or (d.name == active_target)
-        items_meta: dict = {}
-        if should_load:
-            meta_p = d / "batch_items_metadata.json"
-            if meta_p.is_file():
-                try:
-                    raw_meta = json.loads(meta_p.read_text(encoding="utf-8-sig"))
-                    if isinstance(raw_meta, dict):
-                        items_meta = {str(k).strip(): v for k, v in raw_meta.items() if isinstance(v, dict)}
-                except Exception:
-                    items_meta = {}
-        tagged_rows = []
-        if should_load:
-            for r in rows:
-                row_copy = {**r, "_BatchName": d.name}
-                sku_k = str(r.get("SKU") or "").strip()
-                m_entry = items_meta.get(sku_k)
-                if m_entry:
-                    for mk in _HYDRATE_META_KEYS:
-                        if mk in m_entry and m_entry[mk] is not None:
-                            row_copy[mk] = m_entry[mk]
-                tagged_rows.append(row_copy)
         ingest_report = None
         holder_badges: list[str] = []
         holder_counts: dict[str, int] = {}
@@ -1435,12 +1467,105 @@ def _discover_uncommitted_batches(include_cards_for: str = "") -> list[dict]:
                     orphan_count = int(raw_rep.get("orphan_count") if raw_rep.get("orphan_count") is not None else len(orphans_list))
             except Exception:
                 pass
+
+        items_meta: dict = {}
+        meta_p = d / "batch_items_metadata.json"
+        if meta_p.is_file():
+            try:
+                raw_meta = json.loads(meta_p.read_text(encoding="utf-8-sig"))
+                if isinstance(raw_meta, dict):
+                    items_meta = {str(k).strip(): v for k, v in raw_meta.items() if isinstance(v, dict)}
+            except Exception:
+                items_meta = {}
+
+        q_order, created_at, folder_ctime = extract_batch_sort_metadata(
+            d, ingest_report=ingest_report, items_meta=items_meta
+        )
+        sort_key = (
+            0 if q_order is not None else 1,
+            int(q_order) if q_order is not None else 0,
+            str(created_at or ""),
+            float(folder_ctime),
+            d.name.lower(),
+        )
+        raw_entries.append((
+            sort_key,
+            d,
+            q_order,
+            created_at,
+            ingest_report,
+            holder_badges,
+            holder_counts,
+            orphans_list,
+            orphan_count,
+            items_meta,
+        ))
+
+    if not raw_entries:
+        return []
+
+    raw_entries.sort(key=lambda item: item[0])
+
+    valid_entries = []
+    for item in raw_entries:
+        _, d, q_order, created_at, ingest_report, holder_badges, holder_counts, orphans_list, orphan_count, items_meta = item
+        man_p = d / "Batch_Inventory_Manifest.csv"
+        rows = _read_csv_records(man_p, max_rows=20000)
+        for r in rows:
+            if "Set" in r:
+                r["Set"] = normalize_set_name(r.get("Set"))
+        needs_rev = sum(1 for r in rows if str(r.get("Needs_Review", "")).lower() == "true")
+        below_185 = 0
+        for r in rows:
+            try:
+                if int(float(str(r.get("OCR_Confidence") or "0"))) < 185:
+                    below_185 += 1
+            except Exception:
+                below_185 += 1
+        valid_entries.append((
+            d, rows, needs_rev, below_185, q_order, created_at,
+            ingest_report, holder_badges, holder_counts, orphans_list, orphan_count, items_meta,
+        ))
+
+    lock_map: dict[str, str] = {}
+    try:
+        from Core.commit_pipeline import check_active_scan_locks
+        lock_map = check_active_scan_locks([v[0].name for v in valid_entries], batches_dir=batches_dir)
+    except Exception:
+        lock_map = {}
+
+    include_all = str(include_cards_for or "").strip() == "__ALL__"
+    valid_names = {v[0].name for v in valid_entries}
+    active_target = include_cards_for if include_cards_for in valid_names else valid_entries[0][0].name
+
+    out = []
+    for (
+        d, rows, needs_rev, below_190, q_order, created_at,
+        ingest_report, holder_badges, holder_counts, orphans_list, orphan_count, items_meta,
+    ) in valid_entries:
+        should_load = include_all or (d.name == active_target)
+        tagged_rows = []
+        if should_load:
+            for r in rows:
+                row_copy = {**r, "_BatchName": d.name}
+                sku_k = str(r.get("SKU") or "").strip()
+                m_entry = items_meta.get(sku_k)
+                if m_entry:
+                    for mk in HYDRATE_META_KEYS:
+                        if mk in m_entry and m_entry[mk] is not None:
+                            row_copy[mk] = m_entry[mk]
+                tagged_rows.append(row_copy)
+        lock_reason = str(lock_map.get(d.name) or "")
         out.append({
             "batchName": d.name,
             "folderPath": str(d),
             "cardCount": len(rows),
             "needsReviewCount": needs_rev,
             "below190Count": below_190,
+            "created_at": created_at,
+            "queue_order": q_order,
+            "isLockedByScanIngest": bool(lock_reason),
+            "lockReason": lock_reason,
             "holder_badges": holder_badges,
             "holderBadges": holder_badges,
             "holder_counts": holder_counts,
@@ -2850,9 +2975,91 @@ def _forward_scope_and_fast_id_fields(payload: dict, job_payload: dict) -> dict:
     return job_payload
 
 
+_UNDO_MEMORY_ROUTE_PREFIXES = (
+    "/api/inventory/committed-batches",
+    "/api/inventory/undo-commit",
+    "/api/dev/orphan-collection-images",
+    "/api/dev/memory-stats",
+    "/api/dev/purge-memory",
+    "/api/system/shutdown",
+)
+
+
+def _get_allowed_raw_scan_roots() -> list[Path]:
+    import Core.config as _cfg
+
+    roots: list[Path] = []
+    for p in (
+        BATCHES_DIR, INPUT_PATH, FALLBACK_SCAN_PATH, ARCHIVE_SCAN_PATH,
+        getattr(_cfg, "BATCHES_DIR", None),
+        getattr(_cfg, "INPUT_PATH", None),
+        getattr(_cfg, "FALLBACK_SCAN_PATH", None),
+        getattr(_cfg, "ARCHIVE_SCAN_PATH", None),
+    ):
+        if p is not None:
+            p_obj = Path(p)
+            if p_obj not in roots:
+                roots.append(p_obj)
+    return roots
+
+
 class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
     def log_message(self, format_str, *args):
         pass
+
+    def _send_bytes(self, data: bytes, mime: str, status: int = 200):
+        self.send_response(status)
+        self.send_header("Content-Type", mime or "application/octet-stream")
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _maybe_dispatch_undo_memory_route(self, method: str, route: str, query: dict, payload: dict) -> bool:
+        if not any(route.startswith(pfx) for pfx in _UNDO_MEMORY_ROUTE_PREFIXES):
+            return False
+        try:
+            from Core.undo_memory_routes import handle_undo_memory_http_request
+
+            res = handle_undo_memory_http_request(
+                method,
+                route,
+                query,
+                payload if isinstance(payload, dict) else {},
+                server_context=_build_undo_memory_server_context(),
+            )
+            if res is not None:
+                st_code, st_body = res
+                self._send_json(st_body, status=int(st_code), no_cache=True)
+                return True
+        except ImportError:
+            self._send_json({"ok": False, "success": False, "error": "undo_memory_routes module unavailable"}, status=501)
+            return True
+        return False
+
+    def _serve_resolved_batch_image(self, res: dict, as_json_errors: bool = False):
+        status = int(res.get("status") or 404)
+        if status != 200:
+            if as_json_errors:
+                self._send_json({"ok": False, "success": False, "error": res.get("error", "Not found")}, status=status)
+            else:
+                self.send_response(status)
+                self.end_headers()
+            return
+        if res.get("is_pdf"):
+            try:
+                from Core.review_api_helpers import rasterize_pdf_page_bytes
+
+                img_bytes, mime = rasterize_pdf_page_bytes(res["path"], page_index=int(res.get("pdf_page") or 0))
+                self._send_bytes(img_bytes, mime, status=200)
+            except Exception as exc:
+                if as_json_errors:
+                    self._send_json({"ok": False, "success": False, "error": f"PDF rasterization failed: {exc}"}, status=500)
+                else:
+                    self.send_response(500)
+                    self.end_headers()
+            return
+        self._serve_static_file(res["path"], root_dir=res.get("root_dir"))
 
     def _send_json(self, data, status: int = 200, no_cache: bool = False):
         body = json.dumps(data, default=str).encode("utf-8")
@@ -2944,13 +3151,23 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
             self._serve_static_file(SET_LIBRARY_DIR / rel_part, root_dir=SET_LIBRARY_DIR)
             return
         if route.startswith("/static/batches/"):
+            from Core.review_api_helpers import resolve_batch_card_image
+
             rel_part = route[len("/static/batches/"):].lstrip("/\\")
-            target_batch_file = BATCHES_DIR / rel_part
-            if not target_batch_file.exists():
-                preview_fallback = _resolve_batch_preview_fallback(BATCHES_DIR, rel_part)
-                if preview_fallback is not None:
-                    target_batch_file = preview_fallback
-            self._serve_static_file(target_batch_file, root_dir=BATCHES_DIR)
+            clean_rel = rel_part.replace("\\", "/")
+            if "/" in clean_rel:
+                b_part, f_part = clean_rel.split("/", 1)
+                full_q = (query.get("full") or ["0"])[0].strip().lower() in ("1", "true", "yes")
+                res_img = resolve_batch_card_image(
+                    BATCHES_DIR,
+                    _get_allowed_raw_scan_roots(),
+                    b_part,
+                    rel_file=f_part,
+                    full=full_q,
+                )
+                self._serve_resolved_batch_image(res_img, as_json_errors=False)
+                return
+            self._serve_static_file(BATCHES_DIR / rel_part, root_dir=BATCHES_DIR)
             return
         if route.startswith("/static/labels/"):
             rel_part = route[len("/static/labels/"):].lstrip("/\\")
@@ -2973,6 +3190,9 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
             except ImportError:
                 self._send_json({"success": False, "error": "scope_filters module unavailable"}, status=501)
                 return
+
+        if self._maybe_dispatch_undo_memory_route("GET", route, query, {}):
+            return
 
         if route == "/api/status":
             from Core.app_version import APP_RELEASE_DATE, APP_RELEASE_TITLE, APP_VERSION
@@ -3449,7 +3669,56 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
 
         if route == "/api/batches":
             batch_name = (query.get("batch") or [""])[0]
-            self._send_json(_discover_uncommitted_batches(include_cards_for=batch_name))
+            self._send_json(_discover_uncommitted_batches(include_cards_for=batch_name), no_cache=True)
+            return
+
+        if route == "/api/batches/card-image":
+            from Core.review_api_helpers import resolve_batch_card_image
+
+            b_q = (query.get("batch") or query.get("batchName") or [""])[0].strip()
+            sku_q = (query.get("sku") or [""])[0].strip()
+            side_q = (query.get("side") or ["F"])[0].strip().upper()
+            full_q = (query.get("full") or ["0"])[0].strip().lower() in ("1", "true", "yes")
+            res_img = resolve_batch_card_image(
+                BATCHES_DIR,
+                _get_allowed_raw_scan_roots(),
+                b_q,
+                sku=sku_q,
+                side=side_q,
+                full=full_q,
+            )
+            self._serve_resolved_batch_image(res_img, as_json_errors=True)
+            return
+
+        if route == "/api/batches/commit-status":
+            import Core.config as _cfg
+            from Core.review_api_helpers import scan_commit_phase2_jobs
+
+            sys_dir = Path(getattr(_cfg, "CACHE_SYSTEM_DIR", CACHE_SYSTEM_DIR))
+            if CACHE_SYSTEM_DIR != Path(getattr(_cfg, "CACHE_SYSTEM_DIR", CACHE_SYSTEM_DIR)):
+                sys_dir = CACHE_SYSTEM_DIR
+            jobs = scan_commit_phase2_jobs(sys_dir)
+            self._send_json({"ok": True, "success": True, "jobs": jobs}, no_cache=True)
+            return
+
+        if route in ("/api/batches/parallel-options", "/api/checklists/parallel-options"):
+            from Core.database import normalize_set_name
+            from Core.review_api_helpers import build_parallel_options_payload
+
+            set_name = normalize_set_name((query.get("set") or [""])[0])
+            card_num = (query.get("cardNumber") or [""])[0].strip().lstrip("#")
+            sub_hint = (query.get("subset") or [""])[0].strip()
+            plr_hint = (query.get("player") or [""])[0].strip()
+            set_df = _get_cached_checklist_df(set_name) if set_name else None
+            self._send_json(
+                build_parallel_options_payload(
+                    set_df,
+                    set_name,
+                    card_number=card_num,
+                    subset_hint=sub_hint,
+                    player_hint=plr_hint,
+                )
+            )
             return
 
         if route == "/api/batches/orphans":
@@ -3529,8 +3798,8 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
             return
 
         if route == "/api/checklists/lookup":
-            from Core.config import format_print_run
             from Core.database import lookup_card_details, normalize_set_name
+            from Core.review_api_helpers import build_checklist_lookup_matches
 
             set_name = normalize_set_name((query.get("set") or [""])[0])
             q_txt = (query.get("q") or [""])[0].strip().lower()
@@ -3558,32 +3827,10 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                 )
                 view = view[mask]
 
-            grouped: dict[tuple[str, str], dict] = {}
-            for _, r in view.head(1500).iterrows():
-                cn = str(r.get("Card Number") or "").strip().lstrip("#")
-                plr = str(r.get("Player") or "").strip()
-                sub = str(r.get("Subset") or "Base").strip() or "Base"
-                pr = format_print_run(r.get("Print Run") or "")
-                k = (cn, plr)
-                if k not in grouped:
-                    if len(grouped) >= lim:
-                        continue
-                    grouped[k] = {
-                        "cardNumber": cn,
-                        "player": plr,
-                        "team": str(r.get("Team") or "").strip(),
-                        "attributes": str(r.get("Attributes") or "").strip(),
-                        "subsets": [],
-                        "printRuns": {},
-                    }
-                if sub not in grouped[k]["subsets"]:
-                    grouped[k]["subsets"].append(sub)
-                if pr:
-                    grouped[k]["printRuns"][sub] = pr
-
+            matches = build_checklist_lookup_matches(view, set_df, lim=lim)
             self._send_json({
                 "subsets": subsets_sorted,
-                "matches": list(grouped.values()),
+                "matches": matches,
                 "exact": exact_info,
             })
             return
@@ -4258,6 +4505,9 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                 self._send_json({"success": False, "error": "scope_filters module unavailable"}, status=501)
                 return
 
+        if self._maybe_dispatch_undo_memory_route("POST", route, query, payload if isinstance(payload, dict) else {}):
+            return
+
         if route == "/api/updater/action" and isinstance(payload, dict):
             import importlib
             import updater
@@ -4614,16 +4864,19 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
             return
 
         if route == "/api/batches/update" and isinstance(payload, dict):
-            import pandas as pd
-            from Core.database import apply_manifest_overrides_and_rename, normalize_set_name
-            from Core.vision_grader import recalculate_dataframe_multi_grader_roi
+            from Core.review_api_helpers import (
+                PRICE_OR_GRADE_FIELDS,
+                fast_confirm_batch_cards,
+                fast_deferred_batch_update,
+            )
+
             b_name = str(payload.get("batchName") or "").strip()
             b_dir = BATCHES_DIR / b_name
             man_p = b_dir / "Batch_Inventory_Manifest.csv"
-            if not man_p.exists():
+            if not b_name or not man_p.exists():
                 self._send_json({"success": False, "error": f"Batch manifest not found in {BATCHES_DIR}: {b_name}"}, status=404)
                 return
-            full_df = pd.read_csv(man_p, dtype=str, keep_default_na=False)
+
             updates_list = payload.get("cards") or []
             confirm_only = bool(payload.get("confirmOnly", False))
             explicit_defer = (
@@ -4631,8 +4884,47 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                 if "deferRenames" in payload
                 else payload.get("defer_renames")
             )
+            if explicit_defer is None:
+                any_deferred = True
+            elif isinstance(explicit_defer, str):
+                any_deferred = explicit_defer.strip().lower() not in ("false", "0", "no", "")
+            else:
+                any_deferred = bool(explicit_defer)
+
+            if confirm_only and updates_list:
+                res_confirm = fast_confirm_batch_cards(b_dir, b_name, updates_list)
+                _log_ui_action_to_file("Batch", f"Confirmed {res_confirm['confirmedCount']} card(s) correct in {b_name}", "confirmOnly=True")
+                self._send_json(res_confirm)
+                return
+
+            if any_deferred:
+                def _lazy_recalc_roi(sub_df):
+                    from Core.vision_grader import recalculate_dataframe_multi_grader_roi
+                    return recalculate_dataframe_multi_grader_roi(sub_df)
+
+                res_def = fast_deferred_batch_update(
+                    b_dir,
+                    b_name,
+                    updates_list,
+                    get_checklist_df_fn=_get_cached_checklist_df,
+                    recalc_roi_fn=_lazy_recalc_roi,
+                )
+                _log_ui_action_to_file(
+                    "Batch",
+                    f"Updated {len(updates_list) or len(res_def['cards'])} card(s) in {b_name}",
+                    f"deferred=True, overrides={res_def['overridesApplied']}, renamed={res_def['renamedCount']}",
+                )
+                self._send_json(res_def)
+                return
+
+            import pandas as pd
+            from Core.database import apply_manifest_overrides_and_rename, normalize_set_name
+            from Core.vision_grader import recalculate_dataframe_multi_grader_roi
+
+            full_df = pd.read_csv(man_p, dtype=str, keep_default_na=False)
             target_skus_set: set[str] = set()
             touched_sets: set[str] = set()
+            price_or_grade_changed = False
 
             meta_path = b_dir / "batch_items_metadata.json"
             items_meta: dict[str, dict] = {}
@@ -4645,6 +4937,7 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                     items_meta = {}
 
             prev_row_files: dict[str, tuple[str, str]] = {}
+            prev_row_map: dict[str, dict] = {}
             if not full_df.empty and "SKU" in full_df.columns:
                 for _, pr_row in full_df.iterrows():
                     psku = str(pr_row.get("SKU") or "").strip()
@@ -4653,8 +4946,8 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                             str(pr_row.get("Front_File") or "").strip(),
                             str(pr_row.get("Back_File") or "").strip(),
                         )
+                        prev_row_map[psku] = pr_row.to_dict()
 
-            any_deferred = bool(explicit_defer) if explicit_defer is not None else False
             swapped_skus: set[str] = set()
             clean_updates: list[dict] = []
             _META_ONLY_KEYS = {
@@ -4668,43 +4961,18 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
 
             if updates_list and not full_df.empty:
                 full_df["SKU"] = full_df["SKU"].astype(str).str.strip()
-                if confirm_only:
-                    # Fast-path confirmation when nothing changed: mark Needs_Review = False & tag UserConfirmed
-                    target_skus_set = {str(u.get("SKU") or "").strip() for u in updates_list if str(u.get("SKU") or "").strip()}
-                    for r_idx, row in full_df.iterrows():
-                        if str(row.get("SKU") or "").strip() in target_skus_set:
-                            full_df.at[r_idx, "Needs_Review"] = "False"
-                            sig_now = str(row.get("OCR_Signals") or "").strip()
-                            if "UserConfirmed" not in sig_now:
-                                full_df.at[r_idx, "OCR_Signals"] = f"{sig_now}+UserConfirmed".strip("+")
-                    with interprocess_file_lock(man_p.with_suffix(".csv.lock")):
-                        atomic_write_bytes(
-                            man_p,
-                            lambda tmp_p: full_df.to_csv(tmp_p, index=False, encoding="utf-8-sig"),
-                        )
-                    _log_ui_action_to_file("Batch", f"Confirmed {len(target_skus_set)} card(s) correct in {b_name}", "confirmOnly=True")
-                    self._send_json({
-                        "success": True,
-                        "confirmedOnly": True,
-                        "confirmedCount": len(target_skus_set),
-                        "overridesApplied": 0,
-                        "renamedCount": 0,
-                        "cards": full_df.to_dict(orient="records"),
-                    })
-                    return
-
                 for u_raw in updates_list:
                     if not isinstance(u_raw, dict):
                         continue
                     u_sku = str(u_raw.get("SKU") or "").strip()
                     if u_sku:
+                        old_r = prev_row_map.get(u_sku) or {}
+                        for pg_k in PRICE_OR_GRADE_FIELDS:
+                            if pg_k in u_raw and str(u_raw.get(pg_k) or "").strip() != str(old_r.get(pg_k) or "").strip():
+                                price_or_grade_changed = True
+                                break
                         m_entry = items_meta.setdefault(u_sku, {"sku": u_sku, "batch_name": b_name})
                         prev_f_fn, prev_b_fn = prev_row_files.get(u_sku, ("", ""))
-                        is_stage1 = bool(m_entry.get("fast_id_only", False)) or (
-                            bool(prev_f_fn) and not (b_dir / prev_f_fn).is_file()
-                        )
-                        if explicit_defer is None and is_stage1:
-                            any_deferred = True
 
                         prev_swapped = bool(m_entry.get("is_fb_swapped", False))
                         req_swap_toggle = bool(u_raw.get("swapFb") or u_raw.get("swap_fb"))
@@ -4765,18 +5033,16 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                     idx_full.update(idx_upd)
                     full_df = idx_full.reset_index()
 
-            # Use cached single-set checklist when all updated rows belong to 1 set (instant save!)
             cached_chk = _get_cached_checklist_df(next(iter(touched_sets))) if len(touched_sets) == 1 else _get_cached_checklist_df("")
             res_df, ovr_c, ren_c = apply_manifest_overrides_and_rename(
                 b_dir,
                 df_override=full_df,
                 target_skus=target_skus_set if target_skus_set else None,
                 master_df_override=cached_chk,
-                defer_renames=any_deferred,
+                defer_renames=False,
             )
 
-            # When non-deferred legacy F/B swap ran on disk files, swap physical files cleanly
-            if swapped_skus and not any_deferred:
+            if swapped_skus:
                 for sw_sku in swapped_skus:
                     m_e = items_meta.get(sw_sku) or {}
                     old_f_p, old_b_p = prev_row_files.get(sw_sku, ("", ""))
@@ -4799,8 +5065,7 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                         m_e["raw_front_path"] = str(b_dir / new_f_fn)
                         m_e["raw_back_path"] = str(b_dir / new_b_fn)
 
-            # Recalculate ROI only on modified rows for snappy response
-            if target_skus_set and not res_df.empty:
+            if price_or_grade_changed and target_skus_set and not res_df.empty:
                 mod_mask = res_df["SKU"].astype(str).isin(target_skus_set)
                 if mod_mask.any():
                     sub_roi = recalculate_dataframe_multi_grader_roi(res_df.loc[mod_mask].copy())
@@ -4814,8 +5079,7 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                             lambda tmp_p: res_df.to_csv(tmp_p, index=False, encoding="utf-8-sig"),
                         )
 
-            # Persist batch_items_metadata.json (recording deferred renames & F/B swaps)
-            if (any_deferred or swapped_skus or meta_path.is_file()) and not res_df.empty:
+            if (swapped_skus or meta_path.is_file()) and not res_df.empty:
                 for _, r_m in res_df.iterrows():
                     r_sku = str(r_m.get("SKU") or "").strip()
                     if not r_sku or (target_skus_set and r_sku not in target_skus_set):
@@ -4825,8 +5089,6 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                     m_e["batch_name"] = b_name
                     m_e["deferred_front_file"] = str(r_m.get("Front_File") or "").strip()
                     m_e["deferred_back_file"] = str(r_m.get("Back_File") or "").strip()
-                    if any_deferred or r_sku in swapped_skus:
-                        m_e["pending_rename"] = True
                 try:
                     atomic_write_bytes(
                         meta_path,
@@ -4851,7 +5113,7 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
             _log_ui_action_to_file("Batch", f"Updated {len(target_skus_set) or len(res_df)} card(s) in {b_name}", f"overrides={ovr_c}, renamed={ren_c}")
             self._send_json({
                 "success": True,
-                "deferred": bool(any_deferred),
+                "deferred": False,
                 "overridesApplied": ovr_c,
                 "renamedCount": ren_c,
                 "cards": out_cards,
@@ -4892,25 +5154,85 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                 return False
 
         if route == "/api/batches/rotate-image" and isinstance(payload, dict):
+            from Core.review_api_helpers import rotate_batch_card_or_preview
             from Core.vision_grader import rotate_card_image_file
-            b_name = str(payload.get("batchName") or "").strip()
-            file_name = str(payload.get("fileName") or "").strip()
+
+            b_name = str(payload.get("batchName") or payload.get("batch_name") or "").strip()
+            file_name = str(payload.get("fileName") or payload.get("file_name") or "").strip()
+            sku_hint = str(payload.get("sku") or "").strip()
+            side_hint = str(payload.get("side") or "").strip()
             raw_deg = payload.get("degrees") if payload.get("degrees") is not None else payload.get("angle", 90)
-            img_p = (BATCHES_DIR / b_name / file_name).resolve()
-            if not b_name or not file_name or not str(img_p).startswith(str(BATCHES_DIR.resolve())) or not img_p.exists():
-                self._send_json({"success": False, "error": f"Image not found: {file_name}"}, status=404)
-                return
             try:
-                has_snap = _maybe_capture_deep_dive_snapshot("batch", str(payload.get("sku") or "").strip(), b_name)
-                rot_res = rotate_card_image_file(img_p, raw_deg)
-                if has_snap and isinstance(rot_res, dict):
-                    rot_res["has_session_snapshot"] = True
-                _log_ui_action_to_file("Batch", f"Rotated {file_name} {rot_res['rotatedDegrees']}° CW", f"Batch: {b_name}")
-                self._send_json(rot_res)
+                st_code, rot_res = rotate_batch_card_or_preview(
+                    BATCHES_DIR,
+                    b_name,
+                    file_name,
+                    raw_deg,
+                    sku_hint=sku_hint,
+                    side_hint=side_hint,
+                    rotate_fn=rotate_card_image_file,
+                    snapshot_cb=lambda s_v: _maybe_capture_deep_dive_snapshot("batch", s_v, b_name),
+                )
+                if st_code == 200:
+                    _log_ui_action_to_file(
+                        "Batch",
+                        f"Rotated {rot_res.get('fileName') or file_name} {rot_res.get('rotatedDegrees', 0)}° CW",
+                        f"Batch: {b_name}, deferred={rot_res.get('deferred', False)}",
+                    )
+                self._send_json(rot_res, status=st_code)
             except ValueError as ve:
                 self._send_json({"success": False, "error": str(ve)}, status=400)
+            except FileNotFoundError as fnf:
+                self._send_json({"success": False, "error": str(fnf)}, status=404)
             except Exception as e:
                 self._send_json({"success": False, "error": str(e)}, status=500)
+            return
+
+        if route == "/api/batches/swap-fb" and isinstance(payload, dict):
+            from Core.review_api_helpers import swap_batch_card_front_back
+
+            b_name = str(payload.get("batchName") or payload.get("batch_name") or "").strip()
+            sku_v = str(payload.get("sku") or "").strip()
+            reidentify = bool(
+                payload.get("reidentify") if "reidentify" in payload else payload.get("re_identify", False)
+            )
+            if not b_name or not sku_v:
+                self._send_json({"ok": False, "success": False, "error": "batchName and sku are required."}, status=400)
+                return
+            st_code, swap_res = swap_batch_card_front_back(BATCHES_DIR, b_name, sku_v)
+            if st_code != 200:
+                self._send_json(swap_res, status=st_code)
+                return
+
+            if reidentify:
+                try:
+                    import cli
+
+                    b_dir = BATCHES_DIR / b_name
+                    reid_job = cli.start_or_queue_background_job(
+                        job_type="reprocess_batch_cards",
+                        title=f"Re-ID Swapped SKU {sku_v} ({b_name})",
+                        payload={
+                            "batch_dir": str(b_dir),
+                            "batch_name": b_name,
+                            "skus": [sku_v],
+                            "fast_id_only": True,
+                            "regrade_too": False,
+                            "estimated_total": 1,
+                        },
+                        lane=None,
+                        execution_mode="queue",
+                    )
+                    swap_res["reidentifyJob"] = reid_job
+                except Exception as exc:
+                    swap_res["reidentifyJob"] = {"success": False, "error": str(exc)}
+
+            _log_ui_action_to_file(
+                "Batch",
+                f"Swapped Front/Back for SKU {sku_v} in {b_name}",
+                f"is_fb_swapped={swap_res.get('is_fb_swapped')}, reidentify={reidentify}",
+            )
+            self._send_json(swap_res, status=200)
             return
 
         if route == "/api/batches/reprocess-card" and isinstance(payload, dict):
@@ -8409,6 +8731,9 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                 self._send_json({"success": False, "error": "scope_filters module unavailable"}, status=501)
                 return
 
+        if self._maybe_dispatch_undo_memory_route("DELETE", route, query, payload if isinstance(payload, dict) else {}):
+            return
+
         self._send_json({"success": False, "error": f"Not found: {route}"}, status=404)
 
 
@@ -8486,10 +8811,32 @@ def launch_zero_node_python_react_server(port: int = 5000, force_browser: bool =
     _start_background_cache_prewarm()
     _start_background_proxy_bootstrap()
     try:
+        from Core.memory_manager import register_graceful_shutdown_hooks
+
+        register_graceful_shutdown_hooks(server_context_provider=_build_undo_memory_server_context)
+    except ImportError:
+        pass
+    except Exception:
+        pass
+    try:
         from Core.maintenance_scheduler import start_maintenance_scheduler_daemon
         start_maintenance_scheduler_daemon(poll_seconds=60)
     except Exception:
         pass
+
+    def _teardown_resources(reason: str = "server_teardown"):
+        try:
+            from Core.memory_manager import shutdown_all_resources
+
+            shutdown_all_resources(
+                server_context=_build_undo_memory_server_context(),
+                reason=reason,
+                exit_process=False,
+            )
+        except ImportError:
+            pass
+        except Exception:
+            pass
 
     if not open_window:
         try:
@@ -8498,6 +8845,7 @@ def launch_zero_node_python_react_server(port: int = 5000, force_browser: bool =
             pass
         finally:
             server.server_close()
+            _teardown_resources()
         return
 
     if not force_browser:
@@ -8521,8 +8869,12 @@ def launch_zero_node_python_react_server(port: int = 5000, force_browser: bool =
                 webview.start(func=lambda: _apply_pywebview_windows_icon(win))
             finally:
                 _ACTIVE_WEBVIEW_WINDOW = None
-            server.shutdown()
+            try:
+                server.shutdown()
+            except Exception:
+                pass
             server.server_close()
+            _teardown_resources()
             return
         except Exception as e:
             print(f"  [Window] pywebview unavailable ({e}); trying standalone Edge Desktop App window...")
@@ -8550,6 +8902,7 @@ def launch_zero_node_python_react_server(port: int = 5000, force_browser: bool =
                 pass
             finally:
                 server.server_close()
+                _teardown_resources()
             return
 
     # Mode 3: Explicit --browser flag or last-resort fallback
@@ -8560,6 +8913,7 @@ def launch_zero_node_python_react_server(port: int = 5000, force_browser: bool =
         pass
     finally:
         server.server_close()
+        _teardown_resources()
 
 
 def main():

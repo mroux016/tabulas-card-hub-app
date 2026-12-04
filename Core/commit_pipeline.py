@@ -602,6 +602,52 @@ def run_phase2_from_manifest(
     archive_warning_str = "; ".join(w for w in archive_warnings if w)
     archived_ok = bool(move_images and archived_batches_all and not archive_warning_str)
 
+    # Update Commit Journal (commit_history.json) with Phase 2 archive paths & recorded prototypes
+    try:
+        from Core.undo_commit import update_commit_journal_phase2
+
+        inv_file_env = env_paths.get("INVENTORY_FILE")
+        eff_journal_path = (
+            (Path(str(inv_file_env)).parent / "commit_history.json")
+            if inv_file_env
+            else (paths["inventory_file"].parent / "commit_history.json")
+        )
+        for b_spec in batches_info:
+            if not isinstance(b_spec, dict):
+                continue
+            b_name = str(b_spec.get("batch_name") or "").strip()
+            b_cid = str(b_spec.get("commit_id") or "").strip() or None
+            if not b_name and not b_cid:
+                continue
+            b_arc = archive_paths_map.get(b_name) or {}
+            b_geom = b_spec.get("geom_manifest") if isinstance(b_spec.get("geom_manifest"), dict) else {}
+            b_protos: list[dict[str, str]] = []
+            for p_it in b_spec.get("proto_items") or []:
+                if not isinstance(p_it, dict):
+                    continue
+                s_n = _db.normalize_set_name(p_it.get("set_name") or "")
+                sub_n = str(p_it.get("subset_name") or "").strip()
+                if not s_n or s_n.lower() == "unknown set" or not sub_n:
+                    continue
+                g_ent = b_geom.get(str(p_it.get("orig_sku") or "")) or b_geom.get(str(p_it.get("sku") or ""))
+                b_protos.append({
+                    "set_name": s_n,
+                    "subset_name": sub_n,
+                    "scanner_source": _db._derive_scanner_source_from_geom(g_ent),
+                })
+            update_commit_journal_phase2(
+                commit_id=b_cid,
+                source_batch=b_name or None,
+                raw_archive_paths=[str(x) for x in (b_arc.get("scans") or []) if str(x or "").strip()],
+                batch_archive_path=str(b_arc.get("batch") or "") or None,
+                scanner_prototypes=b_protos if prototypes_recorded > 0 else None,
+                prototypes_recorded=prototypes_recorded,
+                archived=archived_ok,
+                journal_path=eff_journal_path,
+            )
+    except Exception:
+        pass
+
     try:
         manifest["status"] = "completed"
         manifest["completed_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
@@ -975,6 +1021,7 @@ def commit_batches(
             "items_meta": items_meta,
             "geom_manifest": geom_manifest,
             "final_skus": batch_final_skus,
+            "new_rows": batch_new_rows,
             "new_rows_count": len(batch_new_rows),
             "proto_candidates": batch_proto_candidates,
             "source_scan_dirs": [str(p) for p in src_scan_dirs],
@@ -1062,7 +1109,15 @@ def commit_batches(
                     "set_name": _db.normalize_set_name(s_row.get("Set")),
                     "subset_name": str(s_row.get("Subset") or "").strip(),
                     "front_file": str(s_row.get("Front_File") or "").strip(),
+                    "back_file": str(s_row.get("Back_File") or "").strip(),
+                    "corners_file": str(s_row.get("Corners_File") or "").strip(),
                 }
+
+    paths["cache_system_dir"].mkdir(parents=True, exist_ok=True)
+    ts_tag = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+    p2_manifest_path = paths["cache_system_dir"] / f"commit_phase2_{ts_tag}_{os.getpid()}.json"
+    committed_sku_set_final = {str(r.get("SKU") or "").strip() for r in all_new_rows if str(r.get("SKU") or "").strip()}
+    commit_ids_out: list[str] = []
 
     phase2_batches: list[dict] = []
     for rec in batch_commit_records:
@@ -1094,17 +1149,71 @@ def commit_batches(
                 "front_paths": cand_paths,
             })
 
+        # Record Phase 1 commit journal entry (guarded so journal errors never block commit)
+        rec_commit_id = ""
+        rec_rows = [
+            nr for nr in (rec.get("new_rows") or [])
+            if str(nr.get("SKU") or "").strip() in committed_sku_set_final
+        ]
+        if rec_rows:
+            try:
+                from Core.undo_commit import record_commit_journal_entry
+
+                rec_skus: list[str] = []
+                rec_sets: list[str] = []
+                rec_moved_files: list[dict[str, str]] = []
+                for nr in rec_rows:
+                    sk_v = str(nr.get("SKU") or "").strip()
+                    if not sk_v:
+                        continue
+                    rec_skus.append(sk_v)
+                    s_info = synced_by_sku.get(sk_v, {})
+                    fin_set = s_info.get("set_name") or _db.normalize_set_name(nr.get("Set") or "")
+                    if fin_set and fin_set not in rec_sets:
+                        rec_sets.append(fin_set)
+                    rec_moved_files.append({
+                        "sku": sk_v,
+                        "set_name": fin_set,
+                        "front_file": s_info.get("front_file") or str(nr.get("Front_File") or "").strip(),
+                        "back_file": s_info.get("back_file") or str(nr.get("Back_File") or "").strip(),
+                        "corners_file": s_info.get("corners_file") or str(nr.get("Corners_File") or "").strip(),
+                    })
+                init_protos: list[dict[str, str]] = []
+                g_man = rec.get("geom_manifest") if isinstance(rec.get("geom_manifest"), dict) else {}
+                for p_it in proto_items:
+                    sn_p = _db.normalize_set_name(p_it.get("set_name") or "")
+                    sub_p = str(p_it.get("subset_name") or "").strip()
+                    if sn_p and sn_p.lower() != "unknown set" and sub_p:
+                        g_ent = g_man.get(str(p_it.get("orig_sku") or "")) or g_man.get(str(p_it.get("sku") or ""))
+                        init_protos.append({
+                            "set_name": sn_p,
+                            "subset_name": sub_p,
+                            "scanner_source": _db._derive_scanner_source_from_geom(g_ent),
+                        })
+                j_ent = record_commit_journal_entry(
+                    source_batch=bn,
+                    skus=rec_skus,
+                    moved_files=rec_moved_files,
+                    sets=rec_sets,
+                    scanner_prototypes=init_protos,
+                    phase2_manifest=str(p2_manifest_path),
+                    journal_path=paths["inventory_file"].parent / "commit_history.json",
+                )
+                rec_commit_id = str(j_ent.get("commit_id") or "")
+                if rec_commit_id:
+                    commit_ids_out.append(rec_commit_id)
+            except Exception:
+                rec_commit_id = ""
+
         phase2_batches.append({
             "batch_name": bn,
+            "commit_id": rec_commit_id,
             "batch_dir": str(bdir),
             "source_scan_dirs": rec["source_scan_dirs"],
             "proto_items": proto_items,
             "geom_manifest": rec["geom_manifest"],
         })
 
-    paths["cache_system_dir"].mkdir(parents=True, exist_ok=True)
-    ts_tag = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
-    p2_manifest_path = paths["cache_system_dir"] / f"commit_phase2_{ts_tag}_{os.getpid()}.json"
     p2_payload = {
         "created_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         "status": "pending",
@@ -1121,6 +1230,7 @@ def commit_batches(
             "INPUT_PATH": str(paths["input_path"]),
             "FALLBACK_SCAN_PATH": str(paths["fallback_scan_path"]),
             "CACHE_DIR": str(paths["cache_dir"]),
+            "INVENTORY_FILE": str(paths["inventory_file"]),
         },
     }
     _cfg.atomic_write_text(p2_manifest_path, json.dumps(p2_payload, indent=2), encoding="utf-8")
@@ -1146,6 +1256,7 @@ def commit_batches(
         "skipped_duplicate_skus": skipped_duplicate_skus,
         "moved_images": moved_images_tot,
         "skus": [str(r.get("SKU") or "") for r in all_new_rows],
+        "commit_ids": commit_ids_out,
         "locked_batches": [],
         "phase2_detached": bool((not wait_phase2) and phase2_pid > 0),
         "phase2_pid": phase2_pid,

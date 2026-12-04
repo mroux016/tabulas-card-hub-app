@@ -695,7 +695,7 @@ def normalize_print_label_df(df: pd.DataFrame) -> pd.DataFrame:
     """
     if df is None:
         return pd.DataFrame(columns=EFFECTIVE_INVENTORY_COLUMNS)
-    out = df.copy()
+    out = df.fillna("").copy()
     if out.empty:
         if "Print Label" not in out.columns:
             out["Print Label"] = ""
@@ -705,7 +705,7 @@ def normalize_print_label_df(df: pd.DataFrame) -> pd.DataFrame:
 
     idx = out.index
     col_or_empty = lambda c: (
-        out[c].astype(str).str.strip().str.lower()
+        out[c].fillna("").astype(str).str.strip().str.lower().replace({"nan": "", "none": "", "<na>": ""})
         if c in out.columns
         else pd.Series("", index=idx, dtype=str)
     )
@@ -795,7 +795,7 @@ def load_inventory_df() -> pd.DataFrame:
 def save_inventory_df(df: pd.DataFrame) -> pd.DataFrame:
     """Saves Inventory/Inventory.csv safely with all standard and graded columns."""
     ensure_directories()
-    out = df.copy()
+    out = df.fillna("").copy()
     for col in EFFECTIVE_INVENTORY_COLUMNS:
         if col not in out.columns:
             if col == "Hold_Tag":
