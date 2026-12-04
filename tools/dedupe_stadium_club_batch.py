@@ -20,9 +20,12 @@ import Core.config as _cfg
 import Core.database as _db
 from Core.graded_cards import graded_group_key
 from Core.inventory_auditor import (
+    _derive_reunited_target_path,
     _index_collection_directory,
     _resolve_runtime_paths,
+    _safe_move_file,
     build_card_scan_signature,
+    detect_split_asset_duplicates,
     file_belongs_to_sku,
     resolve_row_owned_image,
 )
@@ -102,6 +105,8 @@ def dedupe_batch_inventory_rows(
             "scope_rows_before": 0,
             "scope_rows_after": 0,
             "duplicates_removed": 0,
+            "reunited_count": 0,
+            "reunited_pairs": [],
             "removed_skus": [],
             "kept_skus": [],
             "print_label_no_preserved": 0,
@@ -137,6 +142,8 @@ def dedupe_batch_inventory_rows(
             "scope_rows_before": scope_before,
             "scope_rows_after": scope_before,
             "duplicates_removed": 0,
+            "reunited_count": 0,
+            "reunited_pairs": [],
             "removed_skus": [],
             "kept_skus": [str(df.at[i, "SKU"]).strip() for i in scope_indices if "SKU" in df.columns],
             "print_label_no_preserved": 0,
@@ -162,10 +169,44 @@ def dedupe_batch_inventory_rows(
             for k in ("Centering_LR", "Centering_TB", "Est_PSA", "OCR_Confidence", "Template_Similarity")
         )
 
-    # Group scoped indices by 10-field card+scan signature (+ graded key + non-empty provenance)
+    # First detect any Split-Asset Duplicates in scope (where original SKU owns _C and
+    # duplicate SKU stole _F + _B) so original _C-owning SKUs are reunited rather than dropped!
+    scope_asset_records: list[dict] = []
+    sku_to_scope_idx: dict[str, int] = {}
+    for idx in scope_indices:
+        row_d = df.loc[idx].to_dict()
+        sk_s = str(row_d.get("SKU") or "").strip()
+        if sk_s:
+            sku_to_scope_idx[sk_s] = idx
+        scope_asset_records.append(
+            {
+                "row_idx": int(idx),
+                "row": row_d,
+                "sku": sk_s,
+                "norm_set": _db.normalize_set_name(row_d.get("Set") or "") or "Unknown_Set",
+                "subset": str(row_d.get("Subset") or row_d.get("Subset_Parallel") or "Base").strip() or "Base",
+                "card_number": str(row_d.get("Card Number") or row_d.get("Card_Number") or "0").strip().lstrip("#") or "0",
+                "player": str(row_d.get("Player") or "Unknown Player").strip() or "Unknown Player",
+                "is_graded": bool(_db.is_card_graded(row_d)),
+                "actual_f": resolve_row_owned_image(row_d, "F", reviewed_root, sku_side_map),
+                "actual_b": resolve_row_owned_image(row_d, "B", reviewed_root, sku_side_map),
+                "actual_c": resolve_row_owned_image(row_d, "C", reviewed_root, sku_side_map),
+            }
+        )
+
+    split_pairs = detect_split_asset_duplicates(scope_asset_records)
+    split_handled_skus: set[str] = set()
+    for sp in split_pairs:
+        split_handled_skus.add(sp["original_sku"])
+        split_handled_skus.add(sp["duplicate_sku"])
+
+    # Group remaining scoped indices by 10-field card+scan signature (+ graded key + non-empty provenance)
     groups: dict[tuple, list[int]] = defaultdict(list)
     for idx in scope_indices:
         row_d = df.loc[idx].to_dict()
+        sk_s = str(row_d.get("SKU") or "").strip()
+        if sk_s in split_handled_skus:
+            continue
         prov = _row_provenance(row_d)
         sig_key = (
             build_card_scan_signature(row_d),
@@ -190,6 +231,8 @@ def dedupe_batch_inventory_rows(
     indices_to_drop: set[int] = set()
     kept_skus: list[str] = []
     removed_skus: list[str] = []
+    reunited_pairs_out: list[dict] = []
+    pending_split_moves: list[tuple[Path, Path, Path, Path]] = []
     preserved_no_count = 0
     out_df = df.copy()
 
@@ -198,6 +241,50 @@ def dedupe_batch_inventory_rows(
         int(idx): _db.resolve_print_label_value(out_df.loc[idx].to_dict())
         for idx in out_df.index
     }
+
+    for sp in split_pairs:
+        orig_sku = sp["original_sku"]
+        dup_sku = sp["duplicate_sku"]
+        orig_idx = sku_to_scope_idx.get(orig_sku)
+        dup_idx = sku_to_scope_idx.get(dup_sku)
+        if orig_idx is None or dup_idx is None:
+            continue
+        orig_row_d = out_df.loc[orig_idx].to_dict()
+        dup_row_d = out_df.loc[dup_idx].to_dict()
+        orig_c_p = Path(sp["original_c_path"]) if sp.get("original_c_path") else None
+        src_f_p = Path(sp["stolen_f_path"]) if sp.get("stolen_f_path") else None
+        src_b_p = Path(sp["stolen_b_path"]) if sp.get("stolen_b_path") else None
+        if src_f_p is None or src_b_p is None:
+            continue
+
+        dst_f_p = _derive_reunited_target_path(orig_row_d, orig_sku, orig_c_p, src_f_p, "F", reviewed_root)
+        dst_b_p = _derive_reunited_target_path(orig_row_d, orig_sku, orig_c_p, src_b_p, "B", reviewed_root)
+        pending_split_moves.append((src_f_p, dst_f_p, src_b_p, dst_b_p))
+
+        if "Front_File" in out_df.columns:
+            out_df.at[orig_idx, "Front_File"] = dst_f_p.name
+        if "Back_File" in out_df.columns:
+            out_df.at[orig_idx, "Back_File"] = dst_b_p.name
+        if "Corners_File" in out_df.columns and orig_c_p is not None:
+            out_df.at[orig_idx, "Corners_File"] = orig_c_p.name
+
+        for fill_col in ("Raw_Price", "Rec_Sale_Price", "Min_Sale_Price"):
+            if fill_col in out_df.columns and not str(out_df.at[orig_idx, fill_col] or "").strip():
+                cand_v = str(dup_row_d.get(fill_col) or "").strip()
+                if cand_v:
+                    out_df.at[orig_idx, fill_col] = cand_v
+
+        if surviving_print_label.get(int(orig_idx)) == "No" or surviving_print_label.get(int(dup_idx)) == "No":
+            surviving_print_label[int(orig_idx)] = "No"
+            preserved_no_count += 1
+
+        kept_skus.append(orig_sku)
+        removed_skus.append(dup_sku)
+        indices_to_drop.add(dup_idx)
+        sp_out = dict(sp)
+        sp_out["reunited_f_file"] = dst_f_p.name
+        sp_out["reunited_b_file"] = dst_b_p.name
+        reunited_pairs_out.append(sp_out)
 
     for _, grp_idxs in groups.items():
         if len(grp_idxs) == 1:
@@ -295,6 +382,11 @@ def dedupe_batch_inventory_rows(
             orig_bytes = target_csv.read_bytes()
             _cfg.atomic_write_bytes(bak_path, lambda tmp_p: tmp_p.write_bytes(orig_bytes))
             backup_path_str = str(bak_path)
+            for src_f_p, dst_f_p, src_b_p, dst_b_p in pending_split_moves:
+                if src_f_p.is_file() and src_b_p.is_file():
+                    if _safe_move_file(src_f_p, dst_f_p):
+                        if not _safe_move_file(src_b_p, dst_b_p):
+                            _safe_move_file(dst_f_p, src_f_p)
             _cfg.atomic_write_bytes(
                 target_csv,
                 lambda tmp_p: out_df.to_csv(tmp_p, index=False, encoding="utf-8-sig"),
@@ -313,6 +405,8 @@ def dedupe_batch_inventory_rows(
         "scope_rows_before": scope_before,
         "scope_rows_after": scope_after,
         "duplicates_removed": removed_count,
+        "reunited_count": len(reunited_pairs_out),
+        "reunited_pairs": reunited_pairs_out,
         "removed_skus": removed_skus,
         "kept_skus": kept_skus,
         "print_label_no_preserved": preserved_no_count,

@@ -20,6 +20,7 @@ STRICT PROCESS SAFETY INVARIANT:
 import atexit
 import ctypes
 from datetime import datetime
+import errno
 import gc
 import json
 import logging
@@ -31,6 +32,7 @@ import stat
 import sys
 import threading
 import time
+import traceback
 from typing import Any, Callable, Optional
 
 import cv2
@@ -53,12 +55,55 @@ _TRACKED_LOCK = threading.Lock()
 _TRACKED_CHILD_PIDS: set[int] = set()
 _TRACKED_FRONTEND_PID: Optional[int] = None
 
-_SHUTDOWN_LOCK = threading.Lock()
+_SHUTDOWN_LOCK = threading.RLock()
 _SHUTDOWN_COMPLETED: bool = False
+_LAST_SHUTDOWN_LOG_PATH: Optional[Path] = None
 _HOOKS_LOCK = threading.Lock()
 _ATEXIT_REGISTERED: bool = False
 _REGISTERED_SIGNALS: set[int] = set()
 _SERVER_CONTEXT_PROVIDER: Optional[Callable[[], dict[str, Any]]] = None
+
+_STATS_CACHE_LOCK = threading.Lock()
+_STATS_CACHE_TS: float = 0.0
+_STATS_CACHE_KEY: Optional[tuple[int, str]] = None
+_STATS_CACHE_DATA: Optional[dict[str, Any]] = None
+DEFAULT_MEMORY_STATS_TTL_SECONDS: float = 2.5
+
+
+def is_benign_socket_disconnect(exc: Optional[BaseException]) -> bool:
+    """
+    Returns `True` when `exc` represents a benign client-side socket disconnect / aborted pipe
+    (e.g. browser refresh, polling cancellation, or client closing during server shutdown).
+    """
+    if exc is None or not isinstance(exc, BaseException):
+        return False
+
+    seen: set[int] = set()
+    cur: Optional[BaseException] = exc
+    for _ in range(4):
+        if cur is None or id(cur) in seen:
+            break
+        seen.add(id(cur))
+        if isinstance(cur, (BrokenPipeError, ConnectionResetError, ConnectionAbortedError)):
+            return True
+        if isinstance(cur, OSError):
+            winerr = getattr(cur, "winerror", None)
+            if winerr in (10053, 10054, 10038):
+                return True
+            err_no = getattr(cur, "errno", None)
+            if err_no in (errno.EPIPE, errno.ECONNRESET, errno.ECONNABORTED, errno.EBADF):
+                return True
+        cur = getattr(cur, "__cause__", None) or getattr(cur, "__context__", None)
+    return False
+
+
+def invalidate_memory_stats_cache() -> None:
+    """Invalidates the short-lived `get_memory_stats` TTL cache."""
+    global _STATS_CACHE_TS, _STATS_CACHE_KEY, _STATS_CACHE_DATA
+    with _STATS_CACHE_LOCK:
+        _STATS_CACHE_TS = 0.0
+        _STATS_CACHE_KEY = None
+        _STATS_CACHE_DATA = None
 
 
 # ==============================================================================
@@ -66,7 +111,7 @@ _SERVER_CONTEXT_PROVIDER: Optional[Callable[[], dict[str, Any]]] = None
 # ==============================================================================
 def _resolve_runtime_paths() -> dict[str, Path]:
     """Resolves active 3-drive paths dynamically so env overrides & pytest monkeypatches apply."""
-    cfg_base = Path(getattr(_cfg, "BASE_DIR", _cfg.get_live_base_dir()))
+    cfg_base = Path(_cfg.get_live_base_dir())
     cache_dir = Path(getattr(_db, "CACHE_DIR", getattr(_cfg, "CACHE_DIR", cfg_base / "Cache")))
     if cfg_base != _cfg._INITIAL_BASE_DIR and cache_dir == _cfg._INITIAL_BASE_DIR / "Cache":
         cache_dir = cfg_base / "Cache"
@@ -79,14 +124,25 @@ def _resolve_runtime_paths() -> dict[str, Path]:
         cache_system_dir = cache_dir / "System"
 
     logs_dir = Path(getattr(_db, "LOGS_DIR", getattr(_cfg, "LOGS_DIR", cache_system_dir)))
-    if cfg_base != _cfg._INITIAL_BASE_DIR and logs_dir == _cfg._INITIAL_BASE_DIR / "Cache" / "System":
-        logs_dir = cache_system_dir
+    if cfg_base != _cfg._INITIAL_BASE_DIR and logs_dir in (
+        _cfg._INITIAL_BASE_DIR / "Cache" / "System",
+        _cfg._INITIAL_BASE_DIR / "Logs",
+    ):
+        logs_dir = cache_system_dir if (cfg_base / "Cache").exists() or not (cfg_base / "Logs").exists() else (cfg_base / "Logs")
+
+    init_dlr = _cfg._INITIAL_BASE_DIR / "Logs" / "Logs"
+    cfg_dlr = Path(getattr(_cfg, "DAILY_LOGS_ROOT", cfg_base / "Logs" / "Logs"))
+    if cfg_dlr != init_dlr:
+        daily_logs_root = cfg_dlr
+    else:
+        daily_logs_root = cfg_base / "Logs" / "Logs"
 
     return {
         "base_dir": cfg_base,
         "cache_dir": cache_dir,
         "cache_system_dir": cache_system_dir,
         "logs_dir": logs_dir,
+        "daily_logs_root": daily_logs_root,
     }
 
 
@@ -113,10 +169,12 @@ def register_frontend_pid(pid: Optional[int]) -> None:
 
 
 def reset_shutdown_state_for_tests() -> None:
-    """Resets the idempotent shutdown guard strictly for isolated unit tests."""
-    global _SHUTDOWN_COMPLETED
+    """Resets the idempotent shutdown guard & stats TTL cache strictly for isolated unit tests."""
+    global _SHUTDOWN_COMPLETED, _LAST_SHUTDOWN_LOG_PATH
     with _SHUTDOWN_LOCK:
         _SHUTDOWN_COMPLETED = False
+        _LAST_SHUTDOWN_LOG_PATH = None
+    invalidate_memory_stats_cache()
 
 
 # ==============================================================================
@@ -847,14 +905,33 @@ def _inspect_loaded_caches(server_context: Optional[dict[str, Any]] = None) -> d
     }
 
 
-def get_memory_stats(server_context: Optional[dict[str, Any]] = None) -> dict[str, Any]:
+def get_memory_stats(
+    server_context: Optional[dict[str, Any]] = None,
+    use_ttl_cache: bool = True,
+    ttl_seconds: float = DEFAULT_MEMORY_STATS_TTL_SECONDS,
+) -> dict[str, Any]:
     """
     Reports live RSS / Private Working Set RAM (MB) for the backend server, detected direct
     frontend window process, Hub worker subprocesses, in-memory cache counts, and GPU VRAM stats.
+    Supports a fast 2.5s TTL cache (`use_ttl_cache=True`) invalidated automatically by `purge_memory`.
     """
+    global _STATS_CACHE_TS, _STATS_CACHE_KEY, _STATS_CACHE_DATA
+
     rt = _resolve_runtime_paths()
     ctx = server_context if isinstance(server_context, dict) else {}
     server_pid = int(ctx.get("server_pid") or os.getpid())
+    cache_key = (server_pid, str(rt["base_dir"]))
+    eff_ttl = max(0.0, float(ttl_seconds or 0.0))
+
+    if use_ttl_cache and eff_ttl > 0.0:
+        now_mono = time.monotonic()
+        with _STATS_CACHE_LOCK:
+            if (
+                _STATS_CACHE_DATA is not None
+                and _STATS_CACHE_KEY == cache_key
+                and (now_mono - _STATS_CACHE_TS) < eff_ttl
+            ):
+                return dict(_STATS_CACHE_DATA)
 
     b_rss, b_priv = _get_process_memory_mb(server_pid)
     backend_info = {
@@ -874,7 +951,7 @@ def get_memory_stats(server_context: Optional[dict[str, Any]] = None) -> dict[st
     total_rss_mb = round(b_rss + f_rss + w_rss, 2)
     total_priv_mb = round(b_priv + f_priv + w_priv, 2)
 
-    return {
+    result = {
         "ok": True,
         "success": True,
         "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
@@ -888,6 +965,13 @@ def get_memory_stats(server_context: Optional[dict[str, Any]] = None) -> dict[st
         "caches": _inspect_loaded_caches(server_context=ctx),
         "gpu": _get_gpu_stats_fast(),
     }
+
+    with _STATS_CACHE_LOCK:
+        _STATS_CACHE_TS = time.monotonic()
+        _STATS_CACHE_KEY = cache_key
+        _STATS_CACHE_DATA = dict(result)
+
+    return result
 
 
 # ==============================================================================
@@ -1011,6 +1095,7 @@ def purge_memory(
     if clean_mode not in VALID_PURGE_MODES:
         raise ValueError(f"Invalid purge mode '{clean_mode}'. Expected one of {VALID_PURGE_MODES}.")
 
+    invalidate_memory_stats_cache()
     rt = _resolve_runtime_paths()
     ctx = server_context if isinstance(server_context, dict) else {}
     server_pid = int(ctx.get("server_pid") or os.getpid())
@@ -1173,7 +1258,8 @@ def purge_memory(
     after_ram_mb = round(b_after + w_after, 2)
     freed_ram_mb = round(before_ram_mb - after_ram_mb, 2)
 
-    fresh_stats = get_memory_stats(server_context=ctx)
+    invalidate_memory_stats_cache()
+    fresh_stats = get_memory_stats(server_context=ctx, use_ttl_cache=False)
 
     return {
         "ok": True,
@@ -1242,25 +1328,24 @@ def _mark_slot_files_stopped(paths: dict[str, Path], terminated_pids: set[int], 
 
 
 def _flush_logs_and_streams(closing_process: bool) -> None:
-    """Flushes all logging handlers, `sys.stdout`, and `sys.stderr` safely."""
+    """
+    Safely flushes open logging handlers, `sys.stdout`, and `sys.stderr` WITHOUT closing
+    `sys.stdout` or `sys.stderr`. Only invokes `logging.shutdown()` right before final
+    process exit (`closing_process=True`) with `logging.raiseExceptions = False` so late
+    daemon unwinding NEVER triggers `ValueError: I/O operation on closed file`.
+    """
     try:
         for h_ref in list(getattr(logging, "_handlerList", [])):
             try:
                 h = h_ref() if callable(h_ref) else h_ref
                 if h is not None and hasattr(h, "flush"):
-                    h.flush()
+                    stream_obj = getattr(h, "stream", None)
+                    if stream_obj is None or not getattr(stream_obj, "closed", False):
+                        h.flush()
+            except (ValueError, OSError):
+                pass
             except Exception:
                 pass
-        if closing_process or "pytest" not in sys.modules:
-            logging.shutdown()
-        else:
-            # Flush & close non-pytest handlers so pytest's own live log capture stays healthy
-            safe_handlers = [
-                hr
-                for hr in list(getattr(logging, "_handlerList", []))
-                if "_pytest" not in getattr(type(hr() if callable(hr) else hr), "__module__", "")
-            ]
-            logging.shutdown(safe_handlers)
     except Exception:
         pass
 
@@ -1268,8 +1353,61 @@ def _flush_logs_and_streams(closing_process: bool) -> None:
         try:
             if stream is not None and not getattr(stream, "closed", False):
                 stream.flush()
+        except (ValueError, OSError):
+            pass
         except Exception:
             pass
+
+    if closing_process:
+        try:
+            logging.raiseExceptions = False
+            logging.shutdown()
+        except Exception:
+            pass
+
+
+def _open_shutdown_log_file(now_dt: datetime, fallback_daily_root: Path) -> tuple[Path, Optional[Any]]:
+    """
+    Opens `<DAILY_LOG_DIR>/<YYYYMMDD>_<HHMMSS>_system_shutdown.log` using a dedicated
+    file handle independent of `sys.stdout` and `logging` handlers.
+    """
+    ymd = now_dt.strftime("%Y%m%d")
+    hms = now_dt.strftime("%H%M%S")
+    try:
+        from Core.master_logger import get_daily_master_log_dir
+
+        day_dir = get_daily_master_log_dir(now=now_dt)
+    except Exception:
+        day_dir = Path(fallback_daily_root) / ymd
+        try:
+            day_dir.mkdir(parents=True, exist_ok=True)
+        except Exception:
+            pass
+
+    log_path = day_dir / f"{ymd}_{hms}_system_shutdown.log"
+    try:
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        fh = open(log_path, "a", encoding="utf-8", errors="replace")
+        return log_path, fh
+    except Exception:
+        return log_path, None
+
+
+def _write_shutdown_log_line(fh: Optional[Any], message: str) -> None:
+    """Writes a timestamped line directly to `fh` with immediate `flush()` + `os.fsync()`."""
+    if fh is None:
+        return
+    try:
+        now = datetime.now()
+        ts = f"{now.strftime('%Y-%m-%d %H:%M:%S')}.{now.microsecond // 1000:03d}"
+        fh.write(f"[{ts}] [PID:{os.getpid()}] {message}\n")
+        fh.flush()
+        try:
+            os.fsync(fh.fileno())
+        except OSError:
+            pass
+    except Exception:
+        pass
 
 
 def shutdown_all_resources(
@@ -1279,15 +1417,18 @@ def shutdown_all_resources(
 ) -> dict[str, Any]:
     """
     Idempotent graceful shutdown manager protected by `_SHUTDOWN_LOCK`:
-      1. Terminates ONLY child worker process trees belonging to this Hub instance
-         (`slot_1..slot_8` PIDs + tracked child PIDs + direct Hub workers) with
-         `terminate -> wait -> kill` fallback (zero zombie child workers).
-      2. Runs `purge_memory(mode="full_cold", server_context=ctx)`.
-      3. Flushes `logging.shutdown()`, `sys.stdout.flush()`, and `sys.stderr.flush()`.
-      4. Calls `server_context["stop_http_server"]()` if provided.
-      5. Exits cleanly if `exit_process=True`.
+      Step 0: Opens dedicated `<DAILY_LOG_DIR>/<YYYYMMDD>_<HHMMSS>_system_shutdown.log`
+              (`flush() + os.fsync()` on every step) & mirrors start to `<YYYYMMDD>_master.log`.
+      Step 1: Records before-RAM/VRAM snapshot & terminates ONLY Hub-owned child worker
+              process trees (`slot_1..slot_8` + registered child PIDs — NEVER external python.exe).
+      Step 2: Stops HTTP server (`stop_http_server`) BEFORE touching logging/streams.
+      Step 3: Runs `purge_memory(mode="full_cold", server_context=ctx)` and logs freed RAM/VRAM.
+      Step 4: Flushes `sys.stdout` & `sys.stderr` safely without closing them, and guards
+              `logging.shutdown()` right at the end when `exit_process=True`.
+      Step 5: Writes `SHUTDOWN_COMPLETE status=OK exit_code=0 elapsed_ms=...`, syncs & closes
+              the shutdown log, and calls `os._exit(0)` if `exit_process=True`.
     """
-    global _SHUTDOWN_COMPLETED
+    global _SHUTDOWN_COMPLETED, _LAST_SHUTDOWN_LOG_PATH
 
     with _SHUTDOWN_LOCK:
         if _SHUTDOWN_COMPLETED:
@@ -1300,8 +1441,13 @@ def shutdown_all_resources(
                 "reason": str(reason),
                 "terminated_workers": [],
                 "terminated_tree_pids": [],
+                "shutdown_log_path": str(_LAST_SHUTDOWN_LOG_PATH) if _LAST_SHUTDOWN_LOG_PATH else "",
             }
         _SHUTDOWN_COMPLETED = True
+
+        t0_mono = time.monotonic()
+        started_dt = datetime.now()
+        step_errors: list[str] = []
 
         ctx: dict[str, Any] = {}
         try:
@@ -1316,40 +1462,151 @@ def shutdown_all_resources(
 
         rt = _resolve_runtime_paths()
         server_pid = int(ctx.get("server_pid") or os.getpid())
+        shutdown_log_path, sd_fh = _open_shutdown_log_file(started_dt, rt["daily_logs_root"])
+        _LAST_SHUTDOWN_LOG_PATH = shutdown_log_path
 
-        # 1. Terminate all Hub-owned child worker process trees (active + idle)
-        workers = _discover_hub_workers(server_pid, rt)
+        _write_shutdown_log_line(
+            sd_fh,
+            f"SHUTDOWN_START reason={reason} server_pid={server_pid} caller_pid={os.getpid()} "
+            f"exit_process={bool(exit_process)} base_dir={rt['base_dir']}",
+        )
+
+        try:
+            from Core.master_logger import log_master_event as _log_master_sd
+
+            _log_master_sd(
+                "SHUTDOWN",
+                f"Initiating graceful shutdown (reason={reason}, server_pid={server_pid}, exit_process={bool(exit_process)})",
+                extra={"shutdown_log_path": str(shutdown_log_path), "reason": str(reason)},
+            )
+        except Exception:
+            _log_master_sd = None  # type: ignore
+
         terminated_workers: list[int] = []
         terminated_tree_pids: list[int] = []
-        for w in workers:
-            w_pid = int(w.get("pid") or 0)
-            if w_pid > 0:
-                tree_killed = _terminate_pid_tree_safely(w_pid, timeout_sec=1.5)
-                if tree_killed:
-                    terminated_workers.append(w_pid)
-                    terminated_tree_pids.extend(tree_killed)
-
-        _mark_slot_files_stopped(rt, set(terminated_workers), reason=reason)
-
-        # 2. Full cold RAM & GPU session purge
-        purge_res: dict[str, Any] = {}
-        try:
-            purge_res = purge_memory(mode="full_cold", server_context=ctx)
-        except Exception:
-            pass
-
-        # 3. Flush logging, stdout, stderr
-        _flush_logs_and_streams(closing_process=bool(exit_process))
-
-        # 4. Stop HTTP server & desktop window if callback provided
-        stop_srv = ctx.get("stop_http_server")
+        dedup_tree_pids: list[int] = []
         server_stopped = False
+        purge_res: dict[str, Any] = {}
+
+        # Step 1: Before-RAM/VRAM snapshot & terminate ONLY Hub-owned child worker trees
+        try:
+            b_rss_before, b_priv_before = _get_process_memory_mb(server_pid)
+            gpu_before = _get_gpu_stats_fast()
+            workers = _discover_hub_workers(server_pid, rt)
+            _write_shutdown_log_line(
+                sd_fh,
+                f"STEP_1_SNAPSHOT backend_rss_mb={b_rss_before} backend_private_mb={b_priv_before} "
+                f"discovered_workers={len(workers)} worker_pids={[int(w.get('pid') or 0) for w in workers]} "
+                f"gpu_used_vram_mb={gpu_before.get('used_vram_mb')} gpu_name={gpu_before.get('name')}",
+            )
+            for w in workers:
+                w_pid = int(w.get("pid") or 0)
+                if w_pid > 0:
+                    tree_killed = _terminate_pid_tree_safely(w_pid, timeout_sec=1.5)
+                    if tree_killed:
+                        terminated_workers.append(w_pid)
+                        terminated_tree_pids.extend(tree_killed)
+            dedup_tree_pids = list(dict.fromkeys(terminated_tree_pids))
+            _mark_slot_files_stopped(rt, set(terminated_workers), reason=reason)
+            _write_shutdown_log_line(
+                sd_fh,
+                f"STEP_1_WORKERS_TERMINATED terminated_workers={terminated_workers} "
+                f"terminated_tree_pids={dedup_tree_pids}",
+            )
+        except Exception:
+            tb_s1 = traceback.format_exc()
+            step_errors.append(f"step1_workers: {tb_s1}")
+            _write_shutdown_log_line(sd_fh, f"STEP_1_ERROR\n{tb_s1.rstrip()}")
+
+        # Step 2: Stop HTTP server cleanly BEFORE shutting down logging/streams
+        stop_srv = ctx.get("stop_http_server")
         if callable(stop_srv):
             try:
                 stop_srv()
                 server_stopped = True
+                _write_shutdown_log_line(sd_fh, "STEP_2_HTTP_SERVER stopped=True")
+            except BaseException as srv_exc:
+                if is_benign_socket_disconnect(srv_exc):
+                    server_stopped = True
+                    _write_shutdown_log_line(
+                        sd_fh,
+                        f"STEP_2_HTTP_SERVER stopped=True benign_disconnect={type(srv_exc).__name__}",
+                    )
+                else:
+                    server_stopped = False
+                    tb_s2 = traceback.format_exc()
+                    step_errors.append(f"step2_http_server: {tb_s2}")
+                    _write_shutdown_log_line(sd_fh, f"STEP_2_HTTP_SERVER_ERROR\n{tb_s2.rstrip()}")
+        else:
+            _write_shutdown_log_line(sd_fh, "STEP_2_HTTP_SERVER skipped=no_callback")
+
+        # Step 3: Full cold RAM & GPU session purge
+        try:
+            purge_res = purge_memory(mode="full_cold", server_context=ctx)
+            gpu_after = (purge_res.get("stats") or {}).get("gpu") or {}
+            _write_shutdown_log_line(
+                sd_fh,
+                f"STEP_3_PURGE_MEMORY mode=full_cold before_ram_mb={purge_res.get('before_ram_mb')} "
+                f"after_ram_mb={purge_res.get('after_ram_mb')} freed_ram_mb={purge_res.get('freed_ram_mb')} "
+                f"backend_before_mb={purge_res.get('backend_before_ram_mb')} "
+                f"backend_after_mb={purge_res.get('backend_after_ram_mb')} "
+                f"cleared_caches={purge_res.get('cleared_caches')} "
+                f"gpu_used_vram_after_mb={gpu_after.get('used_vram_mb')}",
+            )
+        except Exception:
+            tb_s3 = traceback.format_exc()
+            step_errors.append(f"step3_purge_memory: {tb_s3}")
+            _write_shutdown_log_line(sd_fh, f"STEP_3_PURGE_ERROR\n{tb_s3.rstrip()}")
+
+        elapsed_pre_flush_ms = round((time.monotonic() - t0_mono) * 1000.0, 2)
+        if callable(_log_master_sd):
+            try:
+                _log_master_sd(
+                    "SHUTDOWN",
+                    f"Graceful shutdown complete (reason={reason}, elapsed={elapsed_pre_flush_ms}ms, "
+                    f"terminated_workers={terminated_workers}, freed_ram_mb={purge_res.get('freed_ram_mb', 0.0)})",
+                    level="WARN" if step_errors else "INFO",
+                    extra={
+                        "reason": str(reason),
+                        "terminated_workers": terminated_workers,
+                        "terminated_tree_pids": dedup_tree_pids,
+                        "server_stopped": server_stopped,
+                        "shutdown_log_path": str(shutdown_log_path),
+                        "errors_count": len(step_errors),
+                    },
+                )
             except Exception:
-                server_stopped = False
+                pass
+
+        # Step 4: Flush stdout/stderr WITHOUT closing them, and guard logging.shutdown() at end
+        try:
+            _flush_logs_and_streams(closing_process=bool(exit_process))
+            _write_shutdown_log_line(
+                sd_fh,
+                f"STEP_4_STREAMS_FLUSHED closing_process={bool(exit_process)} stdout_closed={getattr(sys.stdout, 'closed', False)}",
+            )
+        except Exception:
+            tb_s4 = traceback.format_exc()
+            step_errors.append(f"step4_flush: {tb_s4}")
+            _write_shutdown_log_line(sd_fh, f"STEP_4_FLUSH_ERROR\n{tb_s4.rstrip()}")
+
+        # Step 5: Final SHUTDOWN_COMPLETE record + fsync + close + optional clean exit(0)
+        elapsed_ms = round((time.monotonic() - t0_mono) * 1000.0, 2)
+        _write_shutdown_log_line(
+            sd_fh,
+            f"SHUTDOWN_COMPLETE status=OK exit_code=0 elapsed_ms={elapsed_ms} "
+            f"reason={reason} errors={len(step_errors)}",
+        )
+        if sd_fh is not None:
+            try:
+                sd_fh.flush()
+                try:
+                    os.fsync(sd_fh.fileno())
+                except OSError:
+                    pass
+                sd_fh.close()
+            except Exception:
+                pass
 
         res = {
             "ok": True,
@@ -1357,9 +1614,12 @@ def shutdown_all_resources(
             "already_shut_down": False,
             "reason": str(reason),
             "terminated_workers": terminated_workers,
-            "terminated_tree_pids": list(dict.fromkeys(terminated_tree_pids)),
+            "terminated_tree_pids": dedup_tree_pids,
             "server_stopped": server_stopped,
             "purge": purge_res,
+            "shutdown_log_path": str(shutdown_log_path),
+            "elapsed_ms": elapsed_ms,
+            "errors": step_errors,
         }
 
         if exit_process:
@@ -1423,8 +1683,11 @@ def register_graceful_shutdown_hooks(
 
 
 __all__ = [
+    "DEFAULT_MEMORY_STATS_TTL_SECONDS",
     "VALID_PURGE_MODES",
     "get_memory_stats",
+    "invalidate_memory_stats_cache",
+    "is_benign_socket_disconnect",
     "purge_memory",
     "register_child_pid",
     "register_frontend_pid",

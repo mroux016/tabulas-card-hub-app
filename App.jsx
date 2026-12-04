@@ -1,5 +1,5 @@
 // @ts-nocheck
-import React, { useState, useEffect, useMemo, useRef } from 'react';
+const { useState, useEffect, useMemo, useRef, useCallback, memo } = React;
 
 const APP_VERSION = '0.27.0-beta.12';
 
@@ -403,6 +403,152 @@ function fmtEta(sec) {
   const rem = s % 60;
   return h > 0 ? `${h}:${String(m).padStart(2, '0')}:${String(rem).padStart(2, '0')}` : `${String(m).padStart(2, '0')}:${String(rem).padStart(2, '0')}`;
 }
+
+const _POLL_ETAG_CACHE = new Map();
+
+function invalidatePollETagCache(prefix = '') {
+  if (!prefix) {
+    _POLL_ETAG_CACHE.clear();
+    return;
+  }
+  Array.from(_POLL_ETAG_CACHE.keys()).forEach((k) => {
+    if (k.startsWith(prefix) || k.includes(prefix)) {
+      _POLL_ETAG_CACHE.delete(k);
+    }
+  });
+}
+
+function _fastJsonDigest(val) {
+  try {
+    const s = JSON.stringify(val);
+    let h = 2166136261;
+    const step = s.length > 4096 ? Math.max(1, Math.floor(s.length / 2048)) : 1;
+    for (let i = 0; i < s.length; i += step) {
+      h ^= s.charCodeAt(i);
+      h = Math.imul(h, 16777619);
+    }
+    return `${s.length}:${(h >>> 0).toString(16)}`;
+  } catch (_e) {
+    return '';
+  }
+}
+
+function fetchPolledJsonWithETag(url, cacheKey = '') {
+  const key = cacheKey || url;
+  const prev = _POLL_ETAG_CACHE.get(key);
+  const headers = prev && prev.etag ? { 'If-None-Match': prev.etag } : undefined;
+  return fetch(url, headers ? { headers } : undefined).then((r) => {
+    if (r.status === 304) {
+      return { ok: true, status: 304, notModified: true, changed: false, data: prev ? prev.data : null };
+    }
+    if (!r.ok) {
+      return { ok: false, status: r.status, notModified: false, changed: false, data: null };
+    }
+    const etag = r.headers && typeof r.headers.get === 'function' ? (r.headers.get('ETag') || '') : '';
+    return r.json().then((data) => {
+      const rev = data && typeof data === 'object' && !Array.isArray(data) && data.revision != null
+        ? String(data.revision)
+        : '';
+      const digest = !etag && !rev ? _fastJsonDigest(data) : '';
+      const unchanged = Boolean(
+        prev && (
+          (etag && prev.etag && etag === prev.etag)
+          || (rev && prev.revision && rev === prev.revision)
+          || (digest && prev.digest && digest === prev.digest)
+        )
+      );
+      _POLL_ETAG_CACHE.set(key, { etag, revision: rev, digest, data });
+      return { ok: true, status: r.status, notModified: false, changed: !unchanged, data };
+    });
+  });
+}
+
+function computeLaneElapsedSecAt(st, nowSec = Date.now() / 1000) {
+  if (!st) return 0;
+  const totalPaused = Math.max(0, safeNum(st.total_paused_seconds, 0));
+  const hasServerActive = st.active_elapsed_seconds != null;
+  const serverActive = hasServerActive
+    ? Math.max(0, safeNum(st.active_elapsed_seconds, 0))
+    : Math.max(0, safeNum(st.elapsed_seconds, 0));
+  if (st.status === 'PAUSED') {
+    if (hasServerActive) return Math.round(serverActive);
+    const startEp = safeNum(st.start_epoch, 0);
+    const pausedEp = safeNum(st.paused_at_epoch, 0);
+    if (startEp > 0 && pausedEp > 0) {
+      return Math.max(0, Math.round((pausedEp - startEp) - totalPaused));
+    }
+    return Math.round(serverActive);
+  }
+  if (st.status === 'RUNNING' && safeNum(st.start_epoch, 0) > 0) {
+    const liveActive = Math.max(0, (nowSec - safeNum(st.start_epoch, 0)) - totalPaused);
+    return Math.max(Math.round(serverActive), Math.round(liveActive));
+  }
+  return Math.round(serverActive);
+}
+
+function computeSubElapsedSecAt(st, nowSec = Date.now() / 1000) {
+  if (!st) return 0;
+  const subPaused = Math.max(0, safeNum(st.sub_total_paused_seconds, 0));
+  const serverSub = Math.max(0, safeNum(st.sub_elapsed_seconds, 0));
+  if (st.status === 'PAUSED') return Math.round(serverSub);
+  if (st.status === 'RUNNING' && safeNum(st.sub_start_epoch, 0) > 0) {
+    const liveSub = Math.max(0, (nowSec - safeNum(st.sub_start_epoch, 0)) - subPaused);
+    return Math.max(Math.round(serverSub), Math.round(liveSub));
+  }
+  return Math.round(serverSub);
+}
+
+const LiveElapsedTimer = memo(function LiveElapsedTimer({
+  st,
+  prefix = '⏱️ ',
+  suffix = '',
+  className = '',
+  hideWhenZero = false,
+  isSub = false,
+}) {
+  const isRunning = st?.status === 'RUNNING';
+  const [nowSec, setNowSec] = useState(() => Date.now() / 1000);
+
+  useEffect(() => {
+    if (!isRunning) return undefined;
+    setNowSec(Date.now() / 1000);
+    const tick = () => {
+      if (typeof document !== 'undefined' && document.hidden) return;
+      setNowSec(Date.now() / 1000);
+    };
+    const id = setInterval(tick, 1000);
+    const onVis = () => {
+      if (typeof document !== 'undefined' && !document.hidden) {
+        setNowSec(Date.now() / 1000);
+      }
+    };
+    document.addEventListener('visibilitychange', onVis);
+    return () => {
+      clearInterval(id);
+      document.removeEventListener('visibilitychange', onVis);
+    };
+  }, [isRunning, st?.start_epoch, st?.sub_start_epoch]);
+
+  const sec = isSub ? computeSubElapsedSecAt(st, nowSec) : computeLaneElapsedSecAt(st, nowSec);
+  if (hideWhenZero && sec <= 0) return null;
+  return <span className={className}>{prefix}{fmtEta(sec)}{suffix}</span>;
+});
+
+const MemoChecklistTableRow = memo(function MemoChecklistTableRow({ row, glossary }) {
+  return (
+    <tr className="hover:bg-slate-800/40">
+      <td className="p-2">{row.Set}</td>
+      <td className="p-2 font-semibold">{row.Subset}</td>
+      <td className="p-2 font-mono">#{row['Card Number']}</td>
+      <td className="p-2 font-bold text-white">{row.Player}</td>
+      <td className="p-2 text-slate-300">{row.Team}</td>
+      <td className="p-2"><AttributeBadges attributesStr={row.Attributes} glossary={glossary} /></td>
+      <td className="p-2 font-mono text-amber-300">{row.TCDB_CID ? `TCDB${row.TCDB_CID}` : '—'}</td>
+      <td className="p-2">{String(row.Front_Downloaded).toLowerCase() === 'yes' ? '✅' : '—'}</td>
+      <td className="p-2">{String(row.Back_Downloaded).toLowerCase() === 'yes' ? '✅' : '—'}</td>
+    </tr>
+  );
+});
 
 function ThumbtackPinIcon({ pinned, className = 'w-3.5 h-3.5' }) {
   return (
@@ -1304,28 +1450,397 @@ function formatRotateDegreesLabel(deg) {
   return `${deg}°`;
 }
 
+function useFloatingPortalPosition({
+  open,
+  anchorRef,
+  menuRef,
+  align = 'left',
+  matchTriggerWidth = false,
+  minWidth = 0,
+  maxWidth = 640,
+  preferredMaxHeight = 360,
+  offset = 6,
+}) {
+  const [pos, setPos] = useState({
+    top: 0,
+    bottom: null,
+    left: 8,
+    minWidth: minWidth || 0,
+    maxWidth: maxWidth || 640,
+    maxHeight: preferredMaxHeight || 360,
+    ready: false,
+  });
+
+  const updatePosition = useCallback(() => {
+    if (typeof window === 'undefined') return;
+    const anchorEl = anchorRef && anchorRef.current;
+    if (!anchorEl || typeof anchorEl.getBoundingClientRect !== 'function') return;
+    const rect = anchorEl.getBoundingClientRect();
+    const vw = window.innerWidth || 1280;
+    const vh = window.innerHeight || 800;
+    const margin = 8;
+    const availW = Math.max(120, vw - margin * 2);
+    const effMaxW = Math.min(availW, maxWidth > 0 ? maxWidth : availW);
+    const effMinW = Math.min(
+      effMaxW,
+      Math.max(minWidth || 0, matchTriggerWidth ? Math.round(rect.width) : 0)
+    );
+
+    const menuEl = menuRef && menuRef.current;
+    const measuredW = menuEl ? Math.max(menuEl.offsetWidth || 0, effMinW) : Math.max(effMinW, Math.min(effMaxW, 260));
+    const estWidth = Math.min(effMaxW, measuredW);
+    const measuredH = menuEl ? (menuEl.scrollHeight || menuEl.offsetHeight || preferredMaxHeight) : preferredMaxHeight;
+    const menuHeight = Math.min(preferredMaxHeight, Math.max(120, measuredH));
+
+    let rawLeft = align === 'right' ? rect.right - estWidth : rect.left;
+    const clampedLeft = Math.max(margin, Math.min(rawLeft, vw - estWidth - margin));
+
+    const spaceBelow = vh - rect.bottom - offset - margin;
+    const spaceAbove = rect.top - offset - margin;
+    const flipUp = spaceBelow < menuHeight && spaceAbove > spaceBelow;
+
+    if (flipUp) {
+      setPos({
+        top: null,
+        bottom: Math.max(margin, Math.round(vh - rect.top + offset)),
+        left: Math.round(clampedLeft),
+        minWidth: effMinW,
+        maxWidth: effMaxW,
+        maxHeight: Math.max(110, Math.min(preferredMaxHeight, Math.floor(spaceAbove))),
+        ready: true,
+      });
+    } else {
+      setPos({
+        top: Math.max(margin, Math.min(vh - 60, Math.round(rect.bottom + offset))),
+        bottom: null,
+        left: Math.round(clampedLeft),
+        minWidth: effMinW,
+        maxWidth: effMaxW,
+        maxHeight: Math.max(110, Math.min(preferredMaxHeight, Math.floor(Math.max(110, spaceBelow)))),
+        ready: true,
+      });
+    }
+  }, [anchorRef, menuRef, align, matchTriggerWidth, minWidth, maxWidth, preferredMaxHeight, offset]);
+
+  useEffect(() => {
+    if (!open) return undefined;
+    updatePosition();
+    const rafId = typeof window !== 'undefined' && window.requestAnimationFrame
+      ? window.requestAnimationFrame(() => updatePosition())
+      : null;
+    const handleReposition = () => updatePosition();
+    window.addEventListener('scroll', handleReposition, true);
+    window.addEventListener('resize', handleReposition);
+    return () => {
+      if (rafId !== null && typeof window !== 'undefined' && window.cancelAnimationFrame) {
+        window.cancelAnimationFrame(rafId);
+      }
+      window.removeEventListener('scroll', handleReposition, true);
+      window.removeEventListener('resize', handleReposition);
+    };
+  }, [open, updatePosition]);
+
+  return { pos, updatePosition };
+}
+
+function FloatingPortalPopover({
+  open,
+  onClose,
+  anchorRef,
+  extraRefs = [],
+  align = 'left',
+  matchTriggerWidth = false,
+  minWidth = 0,
+  maxWidth = 640,
+  preferredMaxHeight = 360,
+  offset = 6,
+  closeOnEscape = true,
+  className = '',
+  style = {},
+  children,
+}) {
+  const internalMenuRef = useRef(null);
+  const { pos } = useFloatingPortalPosition({
+    open,
+    anchorRef,
+    menuRef: internalMenuRef,
+    align,
+    matchTriggerWidth,
+    minWidth,
+    maxWidth,
+    preferredMaxHeight,
+    offset,
+  });
+
+  useEffect(() => {
+    if (!open) return undefined;
+    const isInsideAnyRef = (target) => {
+      if (!target) return false;
+      if (anchorRef?.current && anchorRef.current.contains(target)) return true;
+      if (internalMenuRef.current && internalMenuRef.current.contains(target)) return true;
+      if (Array.isArray(extraRefs)) {
+        for (let i = 0; i < extraRefs.length; i += 1) {
+          const r = extraRefs[i];
+          if (r?.current && r.current.contains(target)) return true;
+        }
+      }
+      return false;
+    };
+    const handleOutsideDown = (e) => {
+      if (isInsideAnyRef(e.target)) return;
+      if (typeof onClose === 'function') onClose();
+    };
+    const handleKeyDown = (e) => {
+      if (closeOnEscape && e.key === 'Escape') {
+        if (typeof onClose === 'function') onClose();
+      }
+    };
+    document.addEventListener('pointerdown', handleOutsideDown, true);
+    document.addEventListener('mousedown', handleOutsideDown, true);
+    document.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('pointerdown', handleOutsideDown, true);
+      document.removeEventListener('mousedown', handleOutsideDown, true);
+      document.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [open, onClose, anchorRef, extraRefs, closeOnEscape]);
+
+  if (!open) return null;
+
+  const portalNode = (
+    <div
+      ref={internalMenuRef}
+      style={{
+        position: 'fixed',
+        zIndex: 100000,
+        top: pos.top !== null ? `${pos.top}px` : 'auto',
+        bottom: pos.bottom !== null ? `${pos.bottom}px` : 'auto',
+        left: `${pos.left}px`,
+        minWidth: pos.minWidth > 0 ? `${pos.minWidth}px` : undefined,
+        maxWidth: `${pos.maxWidth}px`,
+        maxHeight: `${pos.maxHeight}px`,
+        overflowY: 'auto',
+        ...style,
+      }}
+      className={className}
+    >
+      {children}
+    </div>
+  );
+
+  if (typeof ReactDOM !== 'undefined' && typeof ReactDOM.createPortal === 'function' && typeof document !== 'undefined' && document.body) {
+    return ReactDOM.createPortal(portalNode, document.body);
+  }
+  return portalNode;
+}
+
+function PortalAutocompleteInput({
+  value = '',
+  options = [],
+  onChange,
+  onSelectOption,
+  onBlur,
+  onKeyDown,
+  placeholder = '',
+  inputClassName = 'w-full bg-slate-950 border border-slate-700 rounded-lg px-2 py-1.5 text-xs',
+  wrapperClassName = 'relative flex items-center w-full',
+  minWidth = 240,
+  maxWidth = 520,
+  maxItems = 150,
+  showChevron = true,
+}) {
+  const [open, setOpen] = useState(false);
+  const [typedFilter, setTypedFilter] = useState(false);
+  const triggerRef = useRef(null);
+
+  const normalizedOpts = useMemo(() => {
+    const seen = new Set();
+    const out = [];
+    (Array.isArray(options) ? options : []).forEach((item) => {
+      const s = String(typeof item === 'string' ? item : (item?.value ?? item?.label ?? '')).trim();
+      if (!s || seen.has(s)) return;
+      seen.add(s);
+      const sub = typeof item === 'object' && item?.sub ? String(item.sub) : '';
+      const label = typeof item === 'object' && item?.label ? String(item.label) : s;
+      out.push({ value: s, label, sub });
+    });
+    return out;
+  }, [options]);
+
+  const filteredOpts = useMemo(() => {
+    const q = typedFilter ? String(value || '').trim().toLowerCase() : '';
+    if (!q) return normalizedOpts.slice(0, maxItems);
+    return normalizedOpts
+      .filter((o) => `${o.label} ${o.value} ${o.sub}`.toLowerCase().includes(q))
+      .slice(0, maxItems);
+  }, [normalizedOpts, value, typedFilter, maxItems]);
+
+  return (
+    <div ref={triggerRef} className={wrapperClassName}>
+      <input
+        type="text"
+        value={value}
+        placeholder={placeholder}
+        onFocus={() => { setTypedFilter(false); setOpen(true); }}
+        onClick={() => setOpen(true)}
+        onChange={(e) => {
+          setTypedFilter(true);
+          setOpen(true);
+          if (onChange) onChange(e.target.value);
+        }}
+        onBlur={(e) => {
+          if (onBlur) onBlur(e);
+        }}
+        onKeyDown={(e) => {
+          if (e.key === 'Escape') setOpen(false);
+          if (onKeyDown) onKeyDown(e);
+        }}
+        className={`${inputClassName} ${showChevron ? 'pr-6' : ''}`}
+      />
+      {showChevron && normalizedOpts.length > 0 && (
+        <button
+          type="button"
+          tabIndex={-1}
+          onClick={() => { setTypedFilter(false); setOpen((v) => !v); }}
+          className="px-1.5 py-0.5 -ml-6 rounded text-[10px] text-slate-400 hover:text-sky-300 shrink-0"
+          title={`Browse ${normalizedOpts.length} option(s)`}
+        >
+          ▾
+        </button>
+      )}
+      <FloatingPortalPopover
+        open={open && filteredOpts.length > 0}
+        onClose={() => setOpen(false)}
+        anchorRef={triggerRef}
+        matchTriggerWidth={true}
+        minWidth={minWidth}
+        maxWidth={maxWidth}
+        preferredMaxHeight={280}
+        className="rounded-xl bg-slate-900 border border-slate-700 shadow-2xl py-1 divide-y divide-slate-800/50"
+      >
+        {filteredOpts.map((opt) => {
+          const isCur = String(opt.value) === String(value || '').trim();
+          return (
+            <button
+              key={opt.value}
+              type="button"
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => {
+                setOpen(false);
+                setTypedFilter(false);
+                if (onSelectOption) onSelectOption(opt.value, opt);
+                else if (onChange) onChange(opt.value);
+              }}
+              className={`w-full px-3 py-1.5 text-left text-xs flex items-center justify-between gap-2 transition ${
+                isCur ? 'bg-sky-900/70 text-white font-bold' : 'text-slate-200 hover:bg-slate-800/90'
+              }`}
+            >
+              <span className="truncate">{opt.label}</span>
+              {opt.sub && <span className="text-[10px] font-mono text-slate-400 shrink-0">{opt.sub}</span>}
+            </button>
+          );
+        })}
+      </FloatingPortalPopover>
+    </div>
+  );
+}
+
+function PortalChecklistMatchDropdown({
+  matches = [],
+  setName = '',
+  onPickMatch,
+}) {
+  const [open, setOpen] = useState(false);
+  const [q, setQ] = useState('');
+  const triggerRef = useRef(null);
+  const safeMatches = Array.isArray(matches) ? matches : [];
+
+  const filteredMatches = useMemo(() => {
+    const trimmed = q.trim().toLowerCase();
+    if (!trimmed) return safeMatches;
+    return safeMatches.filter((m) =>
+      `${m.cardNumber || ''} ${m.player || ''} ${m.team || ''} ${m.defaultSubset || ''} ${m.subsetRoot || ''} ${m.attributes || ''}`
+        .toLowerCase()
+        .includes(trimmed)
+    );
+  }, [safeMatches, q]);
+
+  return (
+    <div ref={triggerRef} className="w-full">
+      <button
+        type="button"
+        onClick={() => setOpen((v) => !v)}
+        className="w-full flex items-center justify-between gap-2 bg-slate-900 hover:bg-slate-800/90 border border-sky-700/70 rounded-lg px-2.5 py-1.5 text-xs text-sky-200 text-left transition"
+      >
+        <span className="truncate">
+          -- Select from {safeMatches.length} matching card(s) in {setName || 'Checklist'} --
+        </span>
+        <span className="text-[10px] text-sky-300 shrink-0">{open ? '▲' : '▼'}</span>
+      </button>
+      <FloatingPortalPopover
+        open={open}
+        onClose={() => setOpen(false)}
+        anchorRef={triggerRef}
+        matchTriggerWidth={true}
+        minWidth={380}
+        maxWidth={720}
+        preferredMaxHeight={340}
+        className="rounded-xl bg-slate-950 border border-sky-600/75 shadow-2xl flex flex-col"
+      >
+        {safeMatches.length > 6 && (
+          <div className="sticky top-0 z-10 bg-slate-950/95 border-b border-slate-800 p-2">
+            <input
+              type="text"
+              value={q}
+              onChange={(e) => setQ(e.target.value)}
+              placeholder="Narrow checklist matches (#, Player, Team, Insert)..."
+              className="w-full bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1 text-xs text-white focus:outline-none focus:border-sky-500"
+            />
+          </div>
+        )}
+        <div className="py-1 divide-y divide-slate-800/60">
+          {filteredMatches.length === 0 ? (
+            <div className="px-3 py-2.5 text-xs text-slate-400">
+              No matching checklist rows yet — type a Card # or Player in the search box.
+            </div>
+          ) : (
+            filteredMatches.map((m, i) => (
+              <button
+                key={`${m.cardNumber}-${m.player}-${m.subsetRoot || ''}-${i}`}
+                type="button"
+                onClick={() => {
+                  setOpen(false);
+                  setQ('');
+                  if (onPickMatch) onPickMatch(m);
+                }}
+                className="w-full px-3 py-1.5 text-left text-xs text-slate-200 hover:bg-sky-950/80 hover:text-white flex items-center justify-between gap-2 transition"
+              >
+                <span className="min-w-0 truncate">
+                  <span className="font-mono text-sky-300 font-bold">#{m.cardNumber}</span>
+                  {' — '}
+                  <span className="font-bold text-white">{m.player}</span>
+                  {m.isInsertOnly && (m.defaultSubset || m.subsetRoot) ? (
+                    <span className="text-amber-300"> [{m.defaultSubset || m.subsetRoot}]</span>
+                  ) : null}
+                  {m.attributes ? <span className="text-cyan-300"> [{m.attributes}]</span> : null}
+                  {m.team ? <span className="text-slate-400"> ({m.team})</span> : null}
+                </span>
+                <span className="shrink-0 font-mono text-[10px] text-slate-400">
+                  [{(m.subsets || []).length} parallel(s)]
+                </span>
+              </button>
+            ))
+          )}
+        </div>
+      </FloatingPortalPopover>
+    </div>
+  );
+}
+
 function RotateDropdownButton({ label, onRotate, disabled = false, title = '', className = '' }) {
   const [open, setOpen] = useState(false);
   const [busy, setBusy] = useState(false);
   const wrapRef = useRef(null);
-
-  useEffect(() => {
-    if (!open) return undefined;
-    const handleMouseDown = (e) => {
-      if (wrapRef.current && !wrapRef.current.contains(e.target)) {
-        setOpen(false);
-      }
-    };
-    const handleKeyDown = (e) => {
-      if (e.key === 'Escape') setOpen(false);
-    };
-    document.addEventListener('mousedown', handleMouseDown);
-    document.addEventListener('keydown', handleKeyDown);
-    return () => {
-      document.removeEventListener('mousedown', handleMouseDown);
-      document.removeEventListener('keydown', handleKeyDown);
-    };
-  }, [open]);
 
   const handleSelect = (angle) => {
     setOpen(false);
@@ -1334,7 +1849,7 @@ function RotateDropdownButton({ label, onRotate, disabled = false, title = '', c
   };
 
   return (
-    <div ref={wrapRef} className="relative inline-flex">
+    <div ref={wrapRef} className="inline-flex">
       <button
         type="button"
         disabled={disabled || busy}
@@ -1344,25 +1859,32 @@ function RotateDropdownButton({ label, onRotate, disabled = false, title = '', c
       >
         {busy ? '⏳ Rotating...' : `↻ ${label} ▾`}
       </button>
-      {open && !busy && (
-        <div className="absolute right-0 top-full mt-1 z-50 min-w-[116px] rounded-xl bg-slate-900 border border-slate-700 shadow-2xl py-1 text-[11px]">
-          {[
-            { angle: 90, text: '+90°', hint: 'CW' },
-            { angle: 180, text: '180°', hint: 'Flip' },
-            { angle: -90, text: '-90°', hint: 'CCW' },
-          ].map((opt) => (
-            <button
-              key={opt.angle}
-              type="button"
-              onClick={() => handleSelect(opt.angle)}
-              className="w-full px-2.5 py-1 text-left hover:bg-slate-800 text-slate-200 flex items-center justify-between gap-2 font-semibold"
-            >
-              <span>{opt.text}</span>
-              <span className="text-[10px] text-slate-400 font-mono">{opt.hint}</span>
-            </button>
-          ))}
-        </div>
-      )}
+      <FloatingPortalPopover
+        open={open && !busy}
+        onClose={() => setOpen(false)}
+        anchorRef={wrapRef}
+        align="right"
+        minWidth={124}
+        maxWidth={180}
+        preferredMaxHeight={200}
+        className="rounded-xl bg-slate-900 border border-slate-700 shadow-2xl py-1 text-[11px]"
+      >
+        {[
+          { angle: 90, text: '+90°', hint: 'CW' },
+          { angle: 180, text: '180°', hint: 'Flip' },
+          { angle: -90, text: '-90°', hint: 'CCW' },
+        ].map((opt) => (
+          <button
+            key={opt.angle}
+            type="button"
+            onClick={() => handleSelect(opt.angle)}
+            className="w-full px-2.5 py-1 text-left hover:bg-slate-800 text-slate-200 flex items-center justify-between gap-2 font-semibold"
+          >
+            <span>{opt.text}</span>
+            <span className="text-[10px] text-slate-400 font-mono">{opt.hint}</span>
+          </button>
+        ))}
+      </FloatingPortalPopover>
     </div>
   );
 }
@@ -1379,65 +1901,16 @@ function PortalParallelDropdown({
 }) {
   const [open, setOpen] = useState(false);
   const [filterQ, setFilterQ] = useState('');
-  const [menuPos, setMenuPos] = useState({ top: 0, left: 0, bottom: null, maxHeight: 320 });
   const triggerRef = useRef(null);
-  const menuRef = useRef(null);
   const filterInputRef = useRef(null);
-
-  const updatePosition = () => {
-    const el = triggerRef.current;
-    if (!el) return;
-    const rect = el.getBoundingClientRect();
-    const vw = window.innerWidth || 1280;
-    const vh = window.innerHeight || 800;
-    const desiredWidth = 420;
-    const clampedLeft = Math.max(8, Math.min(rect.left, vw - desiredWidth - 12));
-    const spaceBelow = vh - rect.bottom - 12;
-    const spaceAbove = rect.top - 12;
-    if (spaceBelow < 220 && spaceAbove > spaceBelow) {
-      setMenuPos({
-        top: null,
-        bottom: Math.max(8, vh - rect.top + 4),
-        left: clampedLeft,
-        maxHeight: Math.min(320, Math.max(160, spaceAbove)),
-      });
-    } else {
-      setMenuPos({
-        top: Math.min(vh - 80, rect.bottom + 4),
-        bottom: null,
-        left: clampedLeft,
-        maxHeight: Math.min(320, Math.max(160, spaceBelow)),
-      });
-    }
-  };
 
   useEffect(() => {
     if (!open) return undefined;
-    updatePosition();
     setFilterQ('');
     const focusT = setTimeout(() => {
       if (filterInputRef.current) filterInputRef.current.focus();
     }, 10);
-    const handleMouseDown = (e) => {
-      if (triggerRef.current && triggerRef.current.contains(e.target)) return;
-      if (menuRef.current && menuRef.current.contains(e.target)) return;
-      setOpen(false);
-    };
-    const handleKeyDown = (e) => {
-      if (e.key === 'Escape') setOpen(false);
-    };
-    const handleReposition = () => updatePosition();
-    document.addEventListener('mousedown', handleMouseDown);
-    document.addEventListener('keydown', handleKeyDown);
-    window.addEventListener('resize', handleReposition);
-    window.addEventListener('scroll', handleReposition, true);
-    return () => {
-      clearTimeout(focusT);
-      document.removeEventListener('mousedown', handleMouseDown);
-      document.removeEventListener('keydown', handleKeyDown);
-      window.removeEventListener('resize', handleReposition);
-      window.removeEventListener('scroll', handleReposition, true);
-    };
+    return () => clearTimeout(focusT);
   }, [open]);
 
   const normalizedOptions = useMemo(() => {
@@ -1464,87 +1937,8 @@ function PortalParallelDropdown({
 
   const exactInList = filterQ.trim() && normalizedOptions.some((o) => o.name.toLowerCase() === filterQ.trim().toLowerCase());
 
-  const menuEl = open ? (
-    <div
-      ref={menuRef}
-      style={{
-        position: 'fixed',
-        top: menuPos.top !== null ? `${menuPos.top}px` : 'auto',
-        bottom: menuPos.bottom !== null ? `${menuPos.bottom}px` : 'auto',
-        left: `${menuPos.left}px`,
-        maxHeight: `${menuPos.maxHeight}px`,
-      }}
-      className="min-w-[380px] w-max max-w-[640px] max-h-80 overflow-y-auto z-[9999] rounded-xl bg-slate-900 border border-sky-600/80 shadow-2xl flex flex-col"
-    >
-      <div className="sticky top-0 z-10 bg-slate-950/95 border-b border-slate-800 p-2 flex items-center gap-2">
-        <input
-          ref={filterInputRef}
-          type="text"
-          value={filterQ}
-          onChange={(e) => setFilterQ(e.target.value)}
-          onKeyDown={(e) => {
-            if (e.key === 'Enter' && filteredOptions.length > 0) {
-              e.preventDefault();
-              const pick = filteredOptions[0];
-              setOpen(false);
-              if (onSelect) onSelect(pick.name, pick.printRun);
-            }
-          }}
-          placeholder="Filter parallels (e.g. Gold, Refractor, /50)..."
-          className="flex-1 bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1 text-xs text-white focus:outline-none focus:border-sky-500"
-        />
-        <span className="text-[10px] font-mono text-slate-400 shrink-0">
-          {loading ? '...' : `${filteredOptions.length}/${normalizedOptions.length}`}
-        </span>
-      </div>
-      <div className="py-1 divide-y divide-slate-800/50">
-        {filteredOptions.map((opt) => {
-          const isCur = String(opt.name).trim() === String(value || '').trim();
-          return (
-            <button
-              key={opt.name}
-              type="button"
-              onClick={() => {
-                setOpen(false);
-                if (onSelect) onSelect(opt.name, opt.printRun);
-              }}
-              className={`w-full px-3 py-1.5 text-left text-xs flex items-start justify-between gap-3 transition ${
-                isCur
-                  ? 'bg-sky-900/70 text-white font-bold'
-                  : 'text-slate-200 hover:bg-slate-800/90'
-              }`}
-            >
-              <span className="whitespace-normal break-words leading-snug">{opt.name}</span>
-              {opt.printRun && (
-                <span className="shrink-0 px-1.5 py-0.5 rounded bg-amber-950/90 border border-amber-600/70 text-amber-300 font-mono text-[10px] font-bold">
-                  {opt.printRun}
-                </span>
-              )}
-            </button>
-          );
-        })}
-        {filterQ.trim() && !exactInList && (
-          <button
-            type="button"
-            onClick={() => {
-              const customVal = filterQ.trim();
-              setOpen(false);
-              if (onSelect) onSelect(customVal, '');
-            }}
-            className="w-full px-3 py-1.5 text-left text-xs bg-indigo-950/60 hover:bg-indigo-900 text-indigo-200 font-semibold whitespace-normal break-words"
-          >
-            ✨ Use custom parallel: &ldquo;{filterQ.trim()}&rdquo;
-          </button>
-        )}
-        {filteredOptions.length === 0 && !filterQ.trim() && (
-          <div className="px-3 py-2 text-xs text-slate-400">No parallel options found.</div>
-        )}
-      </div>
-    </div>
-  ) : null;
-
   return (
-    <div ref={triggerRef} className="relative flex items-center w-full">
+    <div ref={triggerRef} className="flex items-center w-full">
       <input
         type="text"
         value={value}
@@ -1563,13 +1957,85 @@ function PortalParallelDropdown({
         type="button"
         onClick={() => setOpen((v) => !v)}
         title={`Browse all ${normalizedOptions.length} parallel(s)`}
-        className="absolute right-1 top-1/2 -translate-y-1/2 px-1.5 py-0.5 rounded text-[11px] text-sky-300 hover:bg-slate-800"
+        className="px-1.5 py-0.5 -ml-7 mr-0.5 rounded text-[11px] text-sky-300 hover:bg-slate-800 shrink-0"
       >
         ▾
       </button>
-      {menuEl && (typeof ReactDOM !== 'undefined' && typeof ReactDOM.createPortal === 'function'
-        ? ReactDOM.createPortal(menuEl, document.body)
-        : menuEl)}
+      <FloatingPortalPopover
+        open={open}
+        onClose={() => setOpen(false)}
+        anchorRef={triggerRef}
+        matchTriggerWidth={true}
+        minWidth={380}
+        maxWidth={640}
+        preferredMaxHeight={320}
+        className="rounded-xl bg-slate-900 border border-sky-600/80 shadow-2xl flex flex-col"
+      >
+        <div className="sticky top-0 z-10 bg-slate-950/95 border-b border-slate-800 p-2 flex items-center gap-2">
+          <input
+            ref={filterInputRef}
+            type="text"
+            value={filterQ}
+            onChange={(e) => setFilterQ(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' && filteredOptions.length > 0) {
+                e.preventDefault();
+                const pick = filteredOptions[0];
+                setOpen(false);
+                if (onSelect) onSelect(pick.name, pick.printRun);
+              }
+            }}
+            placeholder="Filter parallels (e.g. Gold, Refractor, /50)..."
+            className="flex-1 bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1 text-xs text-white focus:outline-none focus:border-sky-500"
+          />
+          <span className="text-[10px] font-mono text-slate-400 shrink-0">
+            {loading ? '...' : `${filteredOptions.length}/${normalizedOptions.length}`}
+          </span>
+        </div>
+        <div className="py-1 divide-y divide-slate-800/50">
+          {filteredOptions.map((opt) => {
+            const isCur = String(opt.name).trim() === String(value || '').trim();
+            return (
+              <button
+                key={opt.name}
+                type="button"
+                onClick={() => {
+                  setOpen(false);
+                  if (onSelect) onSelect(opt.name, opt.printRun);
+                }}
+                className={`w-full px-3 py-1.5 text-left text-xs flex items-start justify-between gap-3 transition ${
+                  isCur
+                    ? 'bg-sky-900/70 text-white font-bold'
+                    : 'text-slate-200 hover:bg-slate-800/90'
+                }`}
+              >
+                <span className="whitespace-normal break-words leading-snug">{opt.name}</span>
+                {opt.printRun && (
+                  <span className="shrink-0 px-1.5 py-0.5 rounded bg-amber-950/90 border border-amber-600/70 text-amber-300 font-mono text-[10px] font-bold">
+                    {opt.printRun}
+                  </span>
+                )}
+              </button>
+            );
+          })}
+          {filterQ.trim() && !exactInList && (
+            <button
+              type="button"
+              onClick={() => {
+                const customVal = filterQ.trim();
+                setOpen(false);
+                if (onSelect) onSelect(customVal, '');
+              }}
+              className="w-full px-3 py-1.5 text-left text-xs bg-indigo-950/60 hover:bg-indigo-900 text-indigo-200 font-semibold whitespace-normal break-words"
+            >
+              ✨ Use custom parallel: &ldquo;{filterQ.trim()}&rdquo;
+            </button>
+          )}
+          {filteredOptions.length === 0 && !filterQ.trim() && (
+            <div className="px-3 py-2 text-xs text-slate-400">No parallel options found.</div>
+          )}
+        </div>
+      </FloatingPortalPopover>
     </div>
   );
 }
@@ -1608,8 +2074,10 @@ function BatchDeepDiveSwapBar({
   pushNotification,
   setLiveLanes,
   setLiveLogs,
+  onDeleteMultifeed,
 }) {
   const [swapping, setSwapping] = useState(false);
+  const [deletingMultifeed, setDeletingMultifeed] = useState(false);
   if (!card) return null;
 
   const handleSwap = (reidentify) => {
@@ -1728,13 +2196,27 @@ function BatchDeepDiveSwapBar({
         </button>
         <button
           type="button"
-          disabled={swapping}
+          disabled={swapping || deletingMultifeed}
           onClick={() => handleSwap(true)}
           title="Swap Front and Back images and immediately re-run Stage-1 ID"
           className="px-2.5 py-1 rounded-lg bg-cyan-950/90 hover:bg-cyan-800 border border-cyan-600/70 text-cyan-200 text-[11px] font-bold disabled:opacity-50"
         >
           {swapping ? '⏳ Working...' : '⇄ Swap & Re-ID'}
         </button>
+        {onDeleteMultifeed && (
+          <button
+            type="button"
+            disabled={swapping || deletingMultifeed}
+            onClick={() => {
+              setDeletingMultifeed(true);
+              Promise.resolve(onDeleteMultifeed(card)).finally(() => setDeletingMultifeed(false));
+            }}
+            title="Quarantine multifeed scan files and remove this card from the batch immediately"
+            className="px-2.5 py-1 rounded-lg bg-rose-950/90 hover:bg-rose-800 border border-rose-500/80 text-rose-100 text-[11px] font-bold disabled:opacity-50"
+          >
+            {deletingMultifeed ? '⏳ Deleting...' : '🗑️ Delete Multifeed'}
+          </button>
+        )}
       </div>
     </div>
   );
@@ -2020,6 +2502,7 @@ function GuidedReviewCardItem({
   onReplaceImages,
   onInputGradingInfo,
   onDeleteOne,
+  onDeleteMultifeed,
   onReprocessOne,
   onOpenDeepDive,
   isDirty,
@@ -2038,6 +2521,7 @@ function GuidedReviewCardItem({
   const [reprocessingOne, setReprocessingOne] = useState(false);
   const [confirmRemove, setConfirmRemove] = useState(false);
   const [deletingOne, setDeletingOne] = useState(false);
+  const [deletingMultifeed, setDeletingMultifeed] = useState(false);
   const [reviewTouched, setReviewTouched] = useState(false);
   const [imgBust, setImgBust] = useState(0);
 
@@ -2354,6 +2838,20 @@ function GuidedReviewCardItem({
               </button>
             )
           )}
+          {onDeleteMultifeed && (
+            <button
+              type="button"
+              disabled={deletingMultifeed || deletingOne}
+              onClick={() => {
+                setDeletingMultifeed(true);
+                Promise.resolve(onDeleteMultifeed(card)).finally(() => setDeletingMultifeed(false));
+              }}
+              title="Quarantine multifeed double-scan files to _Quarantine_Multifeeds and remove this card immediately"
+              className="px-2 py-0.5 rounded-lg bg-rose-900/90 hover:bg-rose-700 border border-rose-500/80 text-rose-100 text-[10.5px] font-bold disabled:opacity-50"
+            >
+              {deletingMultifeed ? '⏳ Deleting...' : '🗑️ Delete Multifeed'}
+            </button>
+          )}
           <span className={`px-2 py-0.5 rounded-lg border font-mono font-bold ${tier.badgeCls}`}>
             {tier.label} • OCR {tier.ocr}
           </span>
@@ -2443,11 +2941,10 @@ function GuidedReviewCardItem({
         </div>
         <div className="md:col-span-8">
           <label className="block text-[10px] text-sky-300 font-bold mb-0.5">✨ Pick Checklist Match (Auto-Fills Card #, Player, Team, Subset, Print Run &amp; Ref Image)</label>
-          <select
-            value=""
-            onChange={(e) => {
-              const idxPick = parseInt(e.target.value, 10);
-              const m = lookupData.matches?.[idxPick];
+          <PortalChecklistMatchDropdown
+            matches={lookupData.matches || []}
+            setName={curSet}
+            onPickMatch={(m) => {
               if (!m) return;
               const nextSet = m.set || curSet;
               const nextSub = m.defaultSubset || (m.subsets?.includes('Base') ? 'Base' : m.subsets?.[0]) || 'Base';
@@ -2466,15 +2963,7 @@ function GuidedReviewCardItem({
               });
               fetchParallelOptions(nextSet, m.cardNumber, nextSub);
             }}
-            className="w-full bg-slate-900 border border-sky-700/70 rounded-lg px-2.5 py-1.5 text-xs text-sky-200"
-          >
-            <option value="">-- Select from {(lookupData.matches || []).length} matching card(s) in {curSet || 'Checklist'} --</option>
-            {(lookupData.matches || []).map((m, i) => (
-              <option key={`${m.cardNumber}-${m.player}-${m.subsetRoot || ''}-${i}`} value={i}>
-                #{m.cardNumber} — {m.player}{m.isInsertOnly && (m.defaultSubset || m.subsetRoot) ? ` [${m.defaultSubset || m.subsetRoot}]` : ''}{m.attributes ? ` [${m.attributes}]` : ''} ({m.team}) [{(m.subsets || []).length} parallel(s)]
-              </option>
-            ))}
-          </select>
+          />
         </div>
       </div>
 
@@ -2482,13 +2971,16 @@ function GuidedReviewCardItem({
       <div className="grid grid-cols-2 md:grid-cols-8 gap-2 items-end">
         <div className="md:col-span-2">
           <label className="block text-[10px] text-slate-400 mb-0.5">Set</label>
-          <input
-            list={`gbr-sets-${card.SKU}`}
+          <PortalAutocompleteInput
             value={curSet}
-            onChange={(e) => onDraftChange({ ...draft, Set: e.target.value })}
-            className="w-full bg-slate-950 border border-slate-700 rounded-lg px-2 py-1.5 text-xs"
+            options={dynamicSets}
+            onChange={(nextVal) => onDraftChange({ ...draft, Set: nextVal })}
+            onSelectOption={(pickedSet) => onDraftChange({ ...draft, Set: pickedSet })}
+            placeholder="Select or type Set..."
+            inputClassName="w-full bg-slate-950 border border-slate-700 rounded-lg px-2 py-1.5 text-xs"
+            minWidth={300}
+            maxWidth={520}
           />
-          <datalist id={`gbr-sets-${card.SKU}`}>{dynamicSets.map((s) => <option key={s} value={s} />)}</datalist>
         </div>
         <div>
           <label className="block text-[10px] text-slate-400 mb-0.5">Card # (Auto-Fill)</label>
@@ -2913,11 +3405,10 @@ function InventoryGuidedCardItem({
         </div>
         <div className="md:col-span-8">
           <label className="block text-[10px] text-sky-300 font-bold mb-0.5">✨ Pick Checklist Match (Auto-Fills Card #, Player, Team, Subset, Print Run &amp; Attributes)</label>
-          <select
-            value=""
-            onChange={(e) => {
-              const idxPick = parseInt(e.target.value, 10);
-              const m = lookupData.matches?.[idxPick];
+          <PortalChecklistMatchDropdown
+            matches={lookupData.matches || []}
+            setName={curSet}
+            onPickMatch={(m) => {
               if (!m) return;
               const nextSub = m.subsets?.includes(curSub) ? curSub : (m.subsets?.includes('Base') ? 'Base' : (m.subsets?.[0] || 'Base'));
               onDraftChange({
@@ -2931,15 +3422,7 @@ function InventoryGuidedCardItem({
                 Needs_Review: 'False',
               });
             }}
-            className="w-full bg-slate-900 border border-sky-700/70 rounded-lg px-2.5 py-1.5 text-xs text-sky-200"
-          >
-            <option value="">-- Select from {(lookupData.matches || []).length} matching card(s) in {curSet || 'Checklist'} --</option>
-            {(lookupData.matches || []).map((m, i) => (
-              <option key={`${m.cardNumber}-${m.player}-${i}`} value={i}>
-                #{m.cardNumber} — {m.player}{m.attributes ? ` [${m.attributes}]` : ''} ({m.team}) [{(m.subsets || []).length} parallel(s)]
-              </option>
-            ))}
-          </select>
+          />
         </div>
       </div>
 
@@ -2947,8 +3430,16 @@ function InventoryGuidedCardItem({
       <div className="grid grid-cols-2 md:grid-cols-12 gap-2 items-end">
         <div className="md:col-span-3">
           <label className="block text-[10px] text-slate-400 mb-0.5">Set</label>
-          <input list={`inv-g-sets-${card.SKU}`} value={curSet} onChange={(e) => onDraftChange({ ...draft, Set: e.target.value })} className="w-full bg-slate-950 border border-slate-700 rounded-lg px-2 py-1.5 text-xs" />
-          <datalist id={`inv-g-sets-${card.SKU}`}>{dynamicSets.map((s) => <option key={s} value={s} />)}</datalist>
+          <PortalAutocompleteInput
+            value={curSet}
+            options={dynamicSets}
+            onChange={(nextVal) => onDraftChange({ ...draft, Set: nextVal })}
+            onSelectOption={(pickedSet) => onDraftChange({ ...draft, Set: pickedSet })}
+            placeholder="Select or type Set..."
+            inputClassName="w-full bg-slate-950 border border-slate-700 rounded-lg px-2 py-1.5 text-xs"
+            minWidth={300}
+            maxWidth={520}
+          />
         </div>
         <div className="md:col-span-1">
           <label className="block text-[10px] text-slate-400 mb-0.5">Card #</label>
@@ -2986,14 +3477,16 @@ function InventoryGuidedCardItem({
               Base
             </button>
           </div>
-          <input
-            list={`inv-g-subs-${card.SKU}`}
+          <PortalParallelDropdown
             value={curSub}
-            onChange={(e) => onDraftChange({ ...draft, Subset: e.target.value })}
-            onBlur={(e) => handleExactCardNumAutofill(curCnum, e.target.value)}
-            className="w-full bg-slate-950 border border-sky-700 rounded-lg px-2 py-1.5 text-xs font-semibold text-sky-200"
+            options={validSubsetsList}
+            onSelect={(nextPar) => {
+              onDraftChange({ ...draft, Subset: nextPar, Needs_Review: 'False' });
+              handleExactCardNumAutofill(curCnum, nextPar);
+            }}
+            onChangeText={(nextTxt) => onDraftChange({ ...draft, Subset: nextTxt })}
+            onBlurText={(val) => handleExactCardNumAutofill(curCnum, val)}
           />
-          <datalist id={`inv-g-subs-${card.SKU}`}>{validSubsetsList.slice(0, 300).map((s) => <option key={s} value={s} />)}</datalist>
         </div>
         <div className="md:col-span-2">
           <label className="block text-[10px] text-slate-400 mb-0.5">Team</label>
@@ -3922,6 +4415,95 @@ function FlagGradingErrorModal({
   );
 }
 
+const DEEP_DIVE_PREFS_STORAGE_KEY = 'tabulas.deepDivePrefs.v2';
+const DEFAULT_DEEP_DIVE_PREFS_V2 = {
+  syncFrontBack: false,
+  mirrorOppositeSide: false,
+  mirrorOuterCorners: false,
+  editorMode: 'overlay',
+  activeLayers: { centering: true, corners: true, edges: true, surface: true },
+  showIssuesOverlay: true,
+  showArtifacts: false,
+  loupeZoom: 1.0,
+  mainZoom: 1.0,
+  autoSnapOnRelease: false,
+  expandManualBorder: true,
+  manualCropLockAspect: true,
+  framePreset: 'std_v',
+  showCenteringGauge: false,
+  gaugeOpacity: 80,
+  gaugeFormatOverride: 'auto',
+  gaugeColorMode: 'contrast',
+  showLegendsChart: false,
+  showStraightenBar: false,
+  centeringBoxColor: '#00FF41',
+  showAlignGuides: false,
+  alignGuides: {
+    v: [{ id: 'v1', pos: 0.15 }, { id: 'v2', pos: 0.85 }],
+    h: [{ id: 'h1', pos: 0.15 }, { id: 'h2', pos: 0.85 }],
+  },
+};
+
+function loadDeepDivePrefsV2() {
+  try {
+    const raw = typeof localStorage !== 'undefined' ? localStorage.getItem(DEEP_DIVE_PREFS_STORAGE_KEY) : null;
+    if (!raw) {
+      const legacyMode = typeof localStorage !== 'undefined' ? localStorage.getItem('tabulas_deep_dive_editor_mode') : null;
+      return {
+        ...DEFAULT_DEEP_DIVE_PREFS_V2,
+        editorMode: legacyMode === 'frame' ? 'frame' : 'overlay',
+      };
+    }
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object') return { ...DEFAULT_DEEP_DIVE_PREFS_V2 };
+    const savedLayers = parsed.activeLayers && typeof parsed.activeLayers === 'object' ? parsed.activeLayers : {};
+    return {
+      ...DEFAULT_DEEP_DIVE_PREFS_V2,
+      ...parsed,
+      syncFrontBack: parsed.syncFrontBack === true,
+      mirrorOppositeSide: parsed.mirrorOppositeSide === true,
+      mirrorOuterCorners: parsed.mirrorOuterCorners === true,
+      editorMode: parsed.editorMode === 'frame' ? 'frame' : 'overlay',
+      activeLayers: {
+        centering: savedLayers.centering !== false,
+        corners: savedLayers.corners !== false,
+        edges: savedLayers.edges !== false,
+        surface: savedLayers.surface !== false,
+      },
+      showIssuesOverlay: parsed.showIssuesOverlay !== false,
+      showArtifacts: parsed.showArtifacts === true,
+      loupeZoom: Number.isFinite(Number(parsed.loupeZoom)) ? Math.max(1.0, Math.min(4.0, Number(parsed.loupeZoom))) : 1.0,
+      mainZoom: Number.isFinite(Number(parsed.mainZoom)) ? Math.max(1.0, Math.min(4.0, Number(parsed.mainZoom))) : 1.0,
+      autoSnapOnRelease: parsed.autoSnapOnRelease === true,
+      expandManualBorder: parsed.expandManualBorder !== false,
+      manualCropLockAspect: parsed.manualCropLockAspect !== false,
+      framePreset: typeof parsed.framePreset === 'string' && parsed.framePreset ? parsed.framePreset : 'std_v',
+      showCenteringGauge: parsed.showCenteringGauge === true,
+      gaugeOpacity: Number.isFinite(Number(parsed.gaugeOpacity)) ? Math.max(20, Math.min(90, Number(parsed.gaugeOpacity))) : 80,
+      gaugeFormatOverride: typeof parsed.gaugeFormatOverride === 'string' && parsed.gaugeFormatOverride ? parsed.gaugeFormatOverride : 'auto',
+      gaugeColorMode: typeof parsed.gaugeColorMode === 'string' && parsed.gaugeColorMode ? parsed.gaugeColorMode : 'contrast',
+      showLegendsChart: parsed.showLegendsChart === true,
+      showStraightenBar: parsed.showStraightenBar === true,
+      centeringBoxColor: typeof parsed.centeringBoxColor === 'string' && parsed.centeringBoxColor ? parsed.centeringBoxColor : '#00FF41',
+      showAlignGuides: parsed.showAlignGuides === true,
+      alignGuides: parsed.alignGuides && Array.isArray(parsed.alignGuides.v) && Array.isArray(parsed.alignGuides.h)
+        ? parsed.alignGuides
+        : DEFAULT_DEEP_DIVE_PREFS_V2.alignGuides,
+    };
+  } catch (_e) {
+    return { ...DEFAULT_DEEP_DIVE_PREFS_V2 };
+  }
+}
+
+function saveDeepDivePrefsV2(patch) {
+  try {
+    if (typeof localStorage === 'undefined') return;
+    const cur = loadDeepDivePrefsV2();
+    const next = { ...cur, ...(patch || {}) };
+    localStorage.setItem(DEEP_DIVE_PREFS_STORAGE_KEY, JSON.stringify(next));
+  } catch (_e) {}
+}
+
 function GradingDeepDiveStudio({
   card,
   targetType = 'inventory',
@@ -3948,14 +4530,20 @@ function GradingDeepDiveStudio({
   editorMode = 'overlay',
   onChangeEditorMode = null,
 }) {
+  const initialPrefsRef = useRef(null);
+  if (!initialPrefsRef.current) {
+    initialPrefsRef.current = loadDeepDivePrefsV2();
+  }
+  const initPrefs = initialPrefsRef.current;
+
   const [activeSide, setActiveSide] = useState('Front');
   const [diagnostics, setDiagnostics] = useState(null);
   const [loadingDiag, setLoadingDiag] = useState(false);
   const [diagError, setDiagError] = useState('');
-  const [activeLayers, setActiveLayers] = useState({ centering: true, corners: true, edges: true, surface: true });
-  const [showArtifacts, setShowArtifacts] = useState(false);
+  const [activeLayers, setActiveLayers] = useState(() => initPrefs.activeLayers);
+  const [showArtifacts, setShowArtifacts] = useState(() => initPrefs.showArtifacts);
   const [isolatedDefectId, setIsolatedDefectId] = useState('');
-  const [loupeZoom, setLoupeZoom] = useState(1.0);
+  const [loupeZoom, setLoupeZoom] = useState(() => initPrefs.loupeZoom);
   const [showFlagModal, setShowFlagModal] = useState(false);
   const [flagPresetId, setFlagPresetId] = useState('');
   const [naturalSize, setNaturalSize] = useState({ w: 1500, h: 2100 });
@@ -3966,7 +4554,7 @@ function GradingDeepDiveStudio({
   const [canvasWrapSize, setCanvasWrapSize] = useState({ w: 520, h: 580 });
 
   // Main Card Zoom & Pan (Mode A)
-  const [mainZoom, setMainZoom] = useState(1.0);
+  const [mainZoom, setMainZoom] = useState(() => initPrefs.mainZoom);
   const [mainPan, setMainPan] = useState({ x: 0, y: 0 });
   const panDragRef = useRef(null);
 
@@ -3977,8 +4565,8 @@ function GradingDeepDiveStudio({
   const [draftCorners, setDraftCorners] = useState(null);
   const [draftCropMode, setDraftCropMode] = useState('none');
   const [draftManualCropBox, setDraftManualCropBox] = useState(null); // [x1, y1, x2, y2]
-  const [expandManualBorder, setExpandManualBorder] = useState(true);
-  const [manualCropLockAspect, setManualCropLockAspect] = useState(true);
+  const [expandManualBorder, setExpandManualBorder] = useState(() => initPrefs.expandManualBorder);
+  const [manualCropLockAspect, setManualCropLockAspect] = useState(() => initPrefs.manualCropLockAspect);
   const [savingGeom, setSavingGeom] = useState(false);
   const geomDragRef = useRef(null);
   const dragStartSnapRef = useRef(null);
@@ -3994,7 +4582,7 @@ function GradingDeepDiveStudio({
 
   // Assisted Edge Snap State
   const [snappingEdges, setSnappingEdges] = useState(false);
-  const [autoSnapOnRelease, setAutoSnapOnRelease] = useState(false);
+  const [autoSnapOnRelease, setAutoSnapOnRelease] = useState(() => initPrefs.autoSnapOnRelease);
   const [usedAssistedSnap, setUsedAssistedSnap] = useState(false);
   const [snapEdgeTelemetry, setSnapEdgeTelemetry] = useState(null);
   const [snapEdgeConfidence, setSnapEdgeConfidence] = useState(null);
@@ -4008,28 +4596,29 @@ function GradingDeepDiveStudio({
     over_v: { label: 'Oversized Vertical (3.5"×5.0")', aspect: 3.5 / 5.0, format: 'oversized', orient: 'portrait' },
     over_h: { label: 'Oversized Horizontal (5.0"×3.5")', aspect: 5.0 / 3.5, format: 'oversized', orient: 'landscape' },
   };
-  const [framePreset, setFramePreset] = useState('std_v');
+  const [framePreset, setFramePreset] = useState(() => initPrefs.framePreset);
   const [framePan, setFramePan] = useState({ x: 0, y: 0 });
   const [frameZoom, setFrameZoom] = useState(1.0);
   const frameDragRef = useRef(null);
 
   // Virtual Clear Centering Card Overlay (Legends-style transparent centering tool)
-  const [showCenteringGauge, setShowCenteringGauge] = useState(false);
-  const [gaugeOpacity, setGaugeOpacity] = useState(80);
+  const [showCenteringGauge, setShowCenteringGauge] = useState(() => initPrefs.showCenteringGauge);
+  const [gaugeOpacity, setGaugeOpacity] = useState(() => initPrefs.gaugeOpacity);
   const [gaugeNudge, setGaugeNudge] = useState({ x: 0, y: 0 });
-  const [gaugeFormatOverride, setGaugeFormatOverride] = useState('auto'); // 'auto' | 'standard' | 'mini' | 'oversized'
-  const [gaugeColorMode, setGaugeColorMode] = useState('contrast'); // 'contrast' | 'classic_black' | 'cyan'
-  const [showLegendsChart, setShowLegendsChart] = useState(false);
+  const [gaugeFormatOverride, setGaugeFormatOverride] = useState(() => initPrefs.gaugeFormatOverride); // 'auto' | 'standard' | 'mini' | 'oversized'
+  const [gaugeColorMode, setGaugeColorMode] = useState(() => initPrefs.gaugeColorMode); // 'contrast' | 'classic_black' | 'cyan'
+  const [showLegendsChart, setShowLegendsChart] = useState(() => initPrefs.showLegendsChart);
+  const legendsChartBtnRef = useRef(null);
   const [frontRotateBust, setFrontRotateBust] = useState(0);
   const [backRotateBust, setBackRotateBust] = useState(0);
 
   // True Image Micro-Rotation (Straighten Image) + Mirror Straighten + Mirror Outer/Corners + Uniform Crop / Revert Raw state
   const [microRotateDeg, setMicroRotateDeg] = useState(0.0);
   const [savedStraightenDeg, setSavedStraightenDeg] = useState(0.0);
-  const [showStraightenBar, setShowStraightenBar] = useState(false);
+  const [showStraightenBar, setShowStraightenBar] = useState(() => initPrefs.showStraightenBar);
   const [applyingStraighten, setApplyingStraighten] = useState(false);
-  const [mirrorOppositeSide, setMirrorOppositeSide] = useState(true);
-  const [mirrorOuterCorners, setMirrorOuterCorners] = useState(true);
+  const [mirrorOppositeSide, setMirrorOppositeSide] = useState(() => initPrefs.mirrorOppositeSide === true);
+  const [mirrorOuterCorners, setMirrorOuterCorners] = useState(() => initPrefs.mirrorOuterCorners === true);
   const [hasRawOriginal, setHasRawOriginal] = useState(false);
   const [autoPlacingInner, setAutoPlacingInner] = useState(false);
   const [croppingBusy, setCroppingBusy] = useState(false);
@@ -4037,8 +4626,8 @@ function GradingDeepDiveStudio({
   const [revertingSessionBusy, setRevertingSessionBusy] = useState(false);
 
   // Defect / Issues Overlay Toggle & Centering Box High-Contrast Line Color (Default: Chroma Green)
-  const [showIssuesOverlay, setShowIssuesOverlay] = useState(true);
-  const [centeringBoxColor, setCenteringBoxColor] = useState('#00FF41');
+  const [showIssuesOverlay, setShowIssuesOverlay] = useState(() => initPrefs.showIssuesOverlay);
+  const [centeringBoxColor, setCenteringBoxColor] = useState(() => initPrefs.centeringBoxColor);
   const CENTERING_COLOR_PRESETS = [
     { label: 'Chroma Green', hex: '#00FF41' },
     { label: 'Hot Magenta', hex: '#FF00E5' },
@@ -4048,14 +4637,61 @@ function GradingDeepDiveStudio({
   ];
 
   // Draggable Vertical & Horizontal Alignment Guides (independent of Centering Gauge)
-  const [showAlignGuides, setShowAlignGuides] = useState(false);
-  const [alignGuides, setAlignGuides] = useState({
-    v: [{ id: 'v1', pos: 0.15 }, { id: 'v2', pos: 0.85 }],
-    h: [{ id: 'h1', pos: 0.15 }, { id: 'h2', pos: 0.85 }],
-  });
+  const [showAlignGuides, setShowAlignGuides] = useState(() => initPrefs.showAlignGuides);
+  const [alignGuides, setAlignGuides] = useState(() => initPrefs.alignGuides);
   const [draggingGuide, setDraggingGuide] = useState(null);
   const guideDragRef = useRef(null);
   const guideSeqRef = useRef(10);
+
+  // Persist all Deep-Dive button & toggle preferences in localStorage ('tabulas.deepDivePrefs.v2')
+  useEffect(() => {
+    saveDeepDivePrefsV2({
+      syncFrontBack: Boolean(mirrorOppositeSide && mirrorOuterCorners),
+      mirrorOppositeSide: Boolean(mirrorOppositeSide),
+      mirrorOuterCorners: Boolean(mirrorOuterCorners),
+      editorMode: editorMode === 'frame' ? 'frame' : 'overlay',
+      activeLayers,
+      showIssuesOverlay: Boolean(showIssuesOverlay),
+      showArtifacts: Boolean(showArtifacts),
+      loupeZoom,
+      mainZoom,
+      autoSnapOnRelease: Boolean(autoSnapOnRelease),
+      expandManualBorder: Boolean(expandManualBorder),
+      manualCropLockAspect: Boolean(manualCropLockAspect),
+      framePreset,
+      showCenteringGauge: Boolean(showCenteringGauge),
+      gaugeOpacity,
+      gaugeFormatOverride,
+      gaugeColorMode,
+      showLegendsChart: Boolean(showLegendsChart),
+      showStraightenBar: Boolean(showStraightenBar),
+      centeringBoxColor,
+      showAlignGuides: Boolean(showAlignGuides),
+      alignGuides,
+    });
+  }, [
+    mirrorOppositeSide,
+    mirrorOuterCorners,
+    editorMode,
+    activeLayers,
+    showIssuesOverlay,
+    showArtifacts,
+    loupeZoom,
+    mainZoom,
+    autoSnapOnRelease,
+    expandManualBorder,
+    manualCropLockAspect,
+    framePreset,
+    showCenteringGauge,
+    gaugeOpacity,
+    gaugeFormatOverride,
+    gaugeColorMode,
+    showLegendsChart,
+    showStraightenBar,
+    centeringBoxColor,
+    showAlignGuides,
+    alignGuides,
+  ]);
 
   const reqSeqRef = useRef(0);
   const abortCtrlRef = useRef(null);
@@ -6216,6 +6852,7 @@ function GradingDeepDiveStudio({
                   <option value="cyan">Cyan Glow</option>
                 </select>
                 <button
+                  ref={legendsChartBtnRef}
                   type="button"
                   onClick={() => setShowLegendsChart((v) => !v)}
                   title="Toggle Legends 1-10 Line Pair Centering Percentages Chart (Red = 60/40 or Better)"
@@ -6865,10 +7502,18 @@ function GradingDeepDiveStudio({
               </div>
             )}
 
-            {/* LEGENDS CENTERING PERCENTAGES REFERENCE CARD POPOVER (MATCHING PHYSICAL CHART: RED = 60/40 OR BETTER) */}
-            {showCenteringGauge && showLegendsChart && (
-              <div className="absolute top-9 right-2.5 z-20 w-72 bg-slate-950/95 backdrop-blur-md border border-cyan-500/60 rounded-xl p-2.5 shadow-2xl text-[10px] select-none">
-                <div className="flex items-center justify-between border-b border-slate-800 pb-1 mb-1.5">
+            {/* LEGENDS CENTERING PERCENTAGES REFERENCE CARD POPOVER (PORTAL — NEVER CLIPPED) */}
+            <FloatingPortalPopover
+              open={Boolean(showCenteringGauge && showLegendsChart)}
+              onClose={() => setShowLegendsChart(false)}
+              anchorRef={legendsChartBtnRef}
+              align="right"
+              minWidth={288}
+              maxWidth={320}
+              preferredMaxHeight={380}
+              className="w-72 bg-slate-950/95 backdrop-blur-md border border-cyan-500/60 rounded-xl p-2.5 shadow-2xl text-[10px] select-none"
+            >
+              <div className="flex items-center justify-between border-b border-slate-800 pb-1 mb-1.5">
                   <div>
                     <div className="font-black text-white uppercase tracking-wide text-[10.5px]">📏 Centering Percentages</div>
                     <div className="text-[9px] text-slate-400 font-semibold">RIGHT/LEFT + TOP/BOTTOM LINE PAIRS</div>
@@ -6898,8 +7543,7 @@ function GradingDeepDiveStudio({
                 <div className="mt-1.5 pt-1 border-t border-slate-800 text-center font-extrabold text-[9.5px] text-rose-400 uppercase tracking-wider">
                   RED INDICATES 60/40 OR BETTER
                 </div>
-              </div>
-            )}
+            </FloatingPortalPopover>
 
             {/* CRISP HTML CENTERING RATIO BADGE (NEVER CLIPPED IN PORTRAIT OR LANDSCAPE) */}
             {(activeLayers.centering || editMode === 'centering' || showCenteringGauge || Math.abs(microRotateDeg) >= 0.05) && sideCent && (
@@ -7459,6 +8103,9 @@ function MultiSetScopeFilterBar({
   const setPickerRef = useRef(null);
   const setSearchInputRef = useRef(null);
   const presetMenuRef = useRef(null);
+  const scopeChipsBarRef = useRef(null);
+  const activeSubfilterAnchorRef = useRef(null);
+  const setChipRefsMap = useRef({});
   const setOptionsCacheRef = useRef({});
   const previewReqSeqRef = useRef(0);
 
@@ -7540,36 +8187,18 @@ function MultiSetScopeFilterBar({
     };
   }, []);
 
-  // Close dropdown popovers on outside click / Escape
-  useEffect(() => {
-    if (!setPickerOpen && !presetMenuOpen) return undefined;
-    const onDocMouseDown = (e) => {
-      if (setPickerOpen && setPickerRef.current && !setPickerRef.current.contains(e.target)) {
-        setSetPickerOpen(false);
-      }
-      if (presetMenuOpen && presetMenuRef.current && !presetMenuRef.current.contains(e.target)) {
-        setPresetMenuOpen(false);
-      }
-    };
-    const onKeyDown = (e) => {
-      if (e.key === 'Escape') {
-        setSetPickerOpen(false);
-        setPresetMenuOpen(false);
-      }
-    };
-    document.addEventListener('mousedown', onDocMouseDown);
-    document.addEventListener('keydown', onKeyDown);
-    return () => {
-      document.removeEventListener('mousedown', onDocMouseDown);
-      document.removeEventListener('keydown', onKeyDown);
-    };
-  }, [setPickerOpen, presetMenuOpen]);
-
   useEffect(() => {
     if (setPickerOpen && setSearchInputRef.current) {
       setSearchInputRef.current.focus();
     }
   }, [setPickerOpen]);
+
+  useEffect(() => {
+    if (expandedSet) {
+      const chipEl = setChipRefsMap.current[expandedSet.toLowerCase()] || scopeChipsBarRef.current || setPickerRef.current;
+      activeSubfilterAnchorRef.current = chipEl;
+    }
+  }, [expandedSet]);
 
   // Collapse expandedSet automatically if removed from activeRules
   useEffect(() => {
@@ -8143,8 +8772,16 @@ function MultiSetScopeFilterBar({
                 <span className="text-[10px] text-slate-400">{setPickerOpen ? '▲' : '▼'}</span>
               </button>
 
-              {setPickerOpen && (
-                <div className="absolute left-0 mt-1.5 w-[420px] max-w-[90vw] z-50 bg-slate-950 border border-cyan-500/40 rounded-xl shadow-2xl p-2.5 space-y-2">
+              <FloatingPortalPopover
+                open={setPickerOpen}
+                onClose={() => setSetPickerOpen(false)}
+                anchorRef={setPickerRef}
+                align="left"
+                minWidth={420}
+                maxWidth={540}
+                preferredMaxHeight={420}
+                className="w-[420px] max-w-[90vw] bg-slate-950 border border-cyan-500/40 rounded-xl shadow-2xl p-2.5 space-y-2"
+              >
                   <div className="flex items-center gap-1.5">
                     <input
                       ref={setSearchInputRef}
@@ -8229,8 +8866,7 @@ function MultiSetScopeFilterBar({
                       </div>
                     )}
                   </div>
-                </div>
-              )}
+              </FloatingPortalPopover>
             </div>
 
             {/* MULTI-BATCH SCOPE TARGET TOGGLE */}
@@ -8309,8 +8945,16 @@ function MultiSetScopeFilterBar({
                 <span className="text-[10px] text-slate-400">{presetMenuOpen ? '▲' : '▼'}</span>
               </button>
 
-              {presetMenuOpen && (
-                <div className="absolute right-0 mt-1.5 w-80 max-w-[90vw] z-50 bg-slate-950 border border-slate-700 rounded-xl shadow-2xl p-3 space-y-2.5">
+              <FloatingPortalPopover
+                open={presetMenuOpen}
+                onClose={() => setPresetMenuOpen(false)}
+                anchorRef={presetMenuRef}
+                align="right"
+                minWidth={320}
+                maxWidth={380}
+                preferredMaxHeight={380}
+                className="w-80 max-w-[90vw] bg-slate-950 border border-slate-700 rounded-xl shadow-2xl p-3 space-y-2.5"
+              >
                   <div className="text-[11px] font-bold text-slate-200">💾 Save Current Scope Preset</div>
                   <div className="flex items-center gap-1.5">
                     <input
@@ -8379,8 +9023,7 @@ function MultiSetScopeFilterBar({
                       </div>
                     )}
                   </div>
-                </div>
-              )}
+              </FloatingPortalPopover>
             </div>
 
             {activeRules.length > 0 && (
@@ -8406,24 +9049,30 @@ function MultiSetScopeFilterBar({
             )}
           </div>
         ) : (
-          <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+          <div ref={scopeChipsBarRef} className="flex flex-wrap items-center gap-1.5 pt-0.5">
             {activeRules.map((rule) => {
               const isExpanded = expandedSet.toLowerCase() === rule.set.toLowerCase();
               const setCnt = getPerSetCount(rule.set);
               return (
                 <div
                   key={rule.set}
+                  ref={(el) => {
+                    if (el) setChipRefsMap.current[rule.set.toLowerCase()] = el;
+                  }}
                   className={`inline-flex flex-wrap items-center gap-1 rounded-xl px-2 py-1 border transition ${
                     isExpanded
                       ? 'bg-slate-900/95 border-cyan-400/80 shadow-md shadow-cyan-950/50'
                       : 'bg-slate-900/70 border-slate-700/80 hover:border-slate-600'
                   }`}
                 >
-                  {/* SET CHIP (CLICK TO OPEN SCOPED SUBFILTER PANEL) */}
+                  {/* SET CHIP (CLICK TO OPEN SCOPED SUBFILTER POPOVER) */}
                   <div className="inline-flex items-center gap-1">
                     <button
                       type="button"
-                      onClick={() => setExpandedSet(isExpanded ? '' : rule.set)}
+                      onClick={(e) => {
+                        activeSubfilterAnchorRef.current = setChipRefsMap.current[rule.set.toLowerCase()] || e.currentTarget;
+                        setExpandedSet(isExpanded ? '' : rule.set);
+                      }}
                       title={`Click to refine subsets, parallels, card types & attributes for ${rule.set}`}
                       className="inline-flex items-center gap-1.5 text-xs font-bold text-white hover:text-cyan-200 transition"
                     >
@@ -8533,9 +9182,20 @@ function MultiSetScopeFilterBar({
           </div>
         )}
 
-        {/* PER-SET SCOPED SUBFILTER PANEL */}
-        {expandedRule && (
-          <div className="mt-2 pt-2.5 border-t border-cyan-500/30 bg-slate-900/75 rounded-xl p-3 space-y-2.5">
+        {/* PER-SET SCOPED SUBFILTER POPOVER (FLOATING PORTAL — NEVER CLIPPED) */}
+        <FloatingPortalPopover
+          open={Boolean(expandedRule)}
+          onClose={() => setExpandedSet('')}
+          anchorRef={activeSubfilterAnchorRef}
+          extraRefs={[scopeChipsBarRef]}
+          align="left"
+          minWidth={660}
+          maxWidth={1060}
+          preferredMaxHeight={500}
+          className="w-[92vw] max-w-[1040px] bg-slate-950 border border-cyan-500/50 rounded-2xl shadow-2xl p-3.5 space-y-2.5"
+        >
+          {expandedRule && (
+            <div className="space-y-2.5">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex flex-wrap items-center gap-2">
                 <span className="text-xs font-bold text-cyan-200">
@@ -8797,8 +9457,9 @@ function MultiSetScopeFilterBar({
                 </div>
               </div>
             </div>
-          </div>
-        )}
+            </div>
+          )}
+        </FloatingPortalPopover>
       </div>
 
       {/* BATCH SELECTION, CARD SIZE, RAW PRICE & EXECUTION ACTIONS */}
@@ -8927,15 +9588,6 @@ function MultiSelectFilter({ label, options, selected, onChange, searchable = fa
   const [q, setQ] = useState('');
   const boxRef = useRef(null);
 
-  useEffect(() => {
-    if (!open) return undefined;
-    const onDocDown = (e) => {
-      if (boxRef.current && !boxRef.current.contains(e.target)) setOpen(false);
-    };
-    document.addEventListener('mousedown', onDocDown);
-    return () => document.removeEventListener('mousedown', onDocDown);
-  }, [open]);
-
   const selArr = Array.isArray(selected) ? selected : [];
   const selSet = new Set(selArr);
   const filteredOpts = (options || []).filter((o) => !q.trim() || String(o).toLowerCase().includes(q.toLowerCase()));
@@ -8949,7 +9601,7 @@ function MultiSelectFilter({ label, options, selected, onChange, searchable = fa
   };
 
   return (
-    <div ref={boxRef} className="relative">
+    <div ref={boxRef}>
       <button
         type="button"
         onClick={() => setOpen((v) => !v)}
@@ -8958,35 +9610,42 @@ function MultiSelectFilter({ label, options, selected, onChange, searchable = fa
         <span className="truncate">{summary}</span>
         <span className="text-[10px] text-slate-400 shrink-0">{open ? '▲' : '▼'}</span>
       </button>
-      {open && (
-        <div className="absolute left-0 mt-1 w-56 max-w-[80vw] z-40 bg-slate-950 border border-slate-700 rounded-xl shadow-2xl p-2 space-y-1.5">
-          <div className="flex items-center justify-between gap-1 pb-1 border-b border-slate-800 text-[10.5px]">
-            <button type="button" onClick={() => onChange([...(options || [])])} className="px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-sky-300 font-semibold">Select All</button>
-            <button type="button" onClick={() => onChange([])} className="px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-300">Clear</button>
-          </div>
-          {searchable && (
-            <input
-              value={q}
-              onChange={(e) => setQ(e.target.value)}
-              placeholder={`Filter ${label}...`}
-              className="w-full bg-slate-900 border border-slate-700 rounded-lg px-2 py-1 text-[11px] text-white"
-            />
-          )}
-          <div className="max-h-52 overflow-y-auto space-y-0.5">
-            {filteredOpts.length === 0 ? (
-              <div className="text-[11px] text-slate-500 px-2 py-1">No options</div>
-            ) : filteredOpts.map((opt) => {
-              const checked = selSet.has(opt);
-              return (
-                <label key={opt} className={`flex items-center gap-2 px-2 py-1 rounded-lg text-xs cursor-pointer ${checked ? 'bg-cyan-950/60 text-cyan-100' : 'text-slate-300 hover:bg-slate-900'}`}>
-                  <input type="checkbox" checked={checked} onChange={() => toggleOpt(opt)} className="shrink-0" />
-                  <span className="truncate">{opt}</span>
-                </label>
-              );
-            })}
-          </div>
+      <FloatingPortalPopover
+        open={open}
+        onClose={() => setOpen(false)}
+        anchorRef={boxRef}
+        matchTriggerWidth={true}
+        minWidth={224}
+        maxWidth={340}
+        preferredMaxHeight={320}
+        className="w-56 max-w-[85vw] bg-slate-950 border border-slate-700 rounded-xl shadow-2xl p-2 space-y-1.5"
+      >
+        <div className="flex items-center justify-between gap-1 pb-1 border-b border-slate-800 text-[10.5px]">
+          <button type="button" onClick={() => onChange([...(options || [])])} className="px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-sky-300 font-semibold">Select All</button>
+          <button type="button" onClick={() => onChange([])} className="px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-300">Clear</button>
         </div>
-      )}
+        {searchable && (
+          <input
+            value={q}
+            onChange={(e) => setQ(e.target.value)}
+            placeholder={`Filter ${label}...`}
+            className="w-full bg-slate-900 border border-slate-700 rounded-lg px-2 py-1 text-[11px] text-white"
+          />
+        )}
+        <div className="max-h-52 overflow-y-auto space-y-0.5">
+          {filteredOpts.length === 0 ? (
+            <div className="text-[11px] text-slate-500 px-2 py-1">No options</div>
+          ) : filteredOpts.map((opt) => {
+            const checked = selSet.has(opt);
+            return (
+              <label key={opt} className={`flex items-center gap-2 px-2 py-1 rounded-lg text-xs cursor-pointer ${checked ? 'bg-cyan-950/60 text-cyan-100' : 'text-slate-300 hover:bg-slate-900'}`}>
+                <input type="checkbox" checked={checked} onChange={() => toggleOpt(opt)} className="shrink-0" />
+                <span className="truncate">{opt}</span>
+              </label>
+            );
+          })}
+        </div>
+      </FloatingPortalPopover>
     </div>
   );
 }
@@ -9182,6 +9841,7 @@ function MultiCardSplitterReviewStudio({
   const [selected, setSelected] = useState(null); // { side: 'front'|'back', index: number } | null
   const [hoveredPairId, setHoveredPairId] = useState(null);
   const [pickerTarget, setPickerTarget] = useState(null); // { side: 'front'|'back', index: number } | null
+  const pickerAnchorElRef = useRef(null);
   const [drawModeSide, setDrawModeSide] = useState(null); // null | 'front' | 'back'
   const [drawDraft, setDrawDraft] = useState(null); // { side, x1, y1, x2, y2 } | null
   const [committing, setCommitting] = useState(false);
@@ -9745,6 +10405,7 @@ function MultiCardSplitterReviewStudio({
                         style={{ cursor: 'pointer' }}
                         onPointerDown={(e) => {
                           e.stopPropagation();
+                          pickerAnchorElRef.current = e.currentTarget;
                           setSelected({ side, index: idx });
                           setPickerTarget((cur) =>
                             cur && cur.side === side && cur.index === idx ? null : { side, index: idx }
@@ -9894,15 +10555,21 @@ function MultiCardSplitterReviewStudio({
             </div>
           )}
 
-          {/* Inline One-Click Pair Number Picker / Swap Popover */}
+          {/* Floating Portal One-Click Pair Number Picker / Swap Popover */}
           {pickerTarget && pickerTarget.side === side && boxes[pickerTarget.index] && (() => {
             const targetBox = boxes[pickerTarget.index];
             const choiceMax = Math.max(maxPairNum + 1, boxes.length + 1);
             const choices = Array.from({ length: choiceMax }, (_, k) => k + 1);
             return (
-              <div
-                onPointerDown={(e) => e.stopPropagation()}
-                className="absolute top-3 left-3 z-30 w-64 bg-slate-950/95 border border-slate-700 rounded-xl p-2.5 shadow-2xl space-y-2"
+              <FloatingPortalPopover
+                open={true}
+                onClose={() => setPickerTarget(null)}
+                anchorRef={pickerAnchorElRef.current ? pickerAnchorElRef : wrapRef}
+                align="left"
+                minWidth={256}
+                maxWidth={300}
+                preferredMaxHeight={300}
+                className="w-64 bg-slate-950/95 border border-slate-700 rounded-xl p-2.5 shadow-2xl space-y-2"
               >
                 <div className="flex items-center justify-between gap-2 border-b border-slate-800 pb-1.5">
                   <span className="text-[11px] font-bold text-white">
@@ -9942,7 +10609,7 @@ function MultiCardSplitterReviewStudio({
                     );
                   })}
                 </div>
-              </div>
+              </FloatingPortalPopover>
             );
           })()}
         </div>
@@ -14238,6 +14905,7 @@ function TwoPhaseCommitActionGroup({
   const [phase2Jobs, setPhase2Jobs] = useState([]);
   const [showPhase2Popover, setShowPhase2Popover] = useState(false);
   const [statusPollTick, setStatusPollTick] = useState(0);
+  const phase2BtnRef = useRef(null);
 
   const safeBatches = Array.isArray(batches) ? batches : [];
   const targetNamesList = Array.isArray(commitTargetBatchNames) ? commitTargetBatchNames : [];
@@ -14250,31 +14918,41 @@ function TwoPhaseCommitActionGroup({
   const commitDisabled = Boolean(committingBatches || isCommitRunning || actionLocked || targetNamesList.length === 0 || lockedTargetBatches.length > 0);
   const commitAllDisabled = Boolean(committingBatches || isCommitRunning || actionLocked || allLockedBatches.length > 0);
 
-  const fetchCommitStatus = () => {
-    return fetch(`${NODE_API_BASE}/batches/commit-status`)
-      .then((r) => (r.ok ? r.json() : null))
-      .then((res) => {
-        if (res && Array.isArray(res.jobs)) {
-          setPhase2Jobs(res.jobs);
+  const fetchCommitStatus = (force = false) => {
+    if (!force && typeof document !== 'undefined' && document.hidden) return Promise.resolve();
+    if (force) invalidatePollETagCache('/api/batches/commit-status');
+    return fetchPolledJsonWithETag(`${API_ORIGIN}/api/batches/commit-status`, '/api/batches/commit-status')
+      .then(({ changed, data }) => {
+        if (changed && data && Array.isArray(data.jobs)) {
+          setPhase2Jobs(data.jobs);
         }
       })
       .catch(() => {});
   };
 
   useEffect(() => {
-    fetchCommitStatus();
+    fetchCommitStatus(statusPollTick > 0);
   }, [statusPollTick]);
 
   const activePhase2Jobs = phase2Jobs.filter((j) => j && (j.status === 'pending' || j.status === 'running'));
   const recentCompletedPhase2 = phase2Jobs.filter((j) => j && j.status === 'completed').slice(0, 3);
+  const shouldPollCommitStatus = Boolean(committingBatches || isCommitRunning || activePhase2Jobs.length > 0);
 
   useEffect(() => {
-    if (activePhase2Jobs.length === 0) return undefined;
+    if (!shouldPollCommitStatus) return undefined;
     const id = setInterval(() => {
-      fetchCommitStatus();
+      if (typeof document !== 'undefined' && document.hidden) return;
+      fetchCommitStatus(false);
     }, 2500);
-    return () => clearInterval(id);
-  }, [activePhase2Jobs.length]);
+    const onVis = () => {
+      if (typeof document !== 'undefined' && !document.hidden) fetchCommitStatus(false);
+    };
+    document.addEventListener('visibilitychange', onVis);
+    return () => {
+      clearInterval(id);
+      document.removeEventListener('visibilitychange', onVis);
+    };
+  }, [shouldPollCommitStatus]);
 
   const performCommit = (namesList) => {
     if (!namesList || namesList.length === 0 || committingBatches || isCommitRunning || batchActionLock === 'clearing') return;
@@ -14431,7 +15109,7 @@ function TwoPhaseCommitActionGroup({
       )}
 
       {(activePhase2Jobs.length > 0 || recentCompletedPhase2.length > 0) && (
-        <div className="relative">
+        <div ref={phase2BtnRef}>
           <button
             type="button"
             onClick={() => {
@@ -14452,27 +15130,34 @@ function TwoPhaseCommitActionGroup({
                 : `Phase 2 Done (${recentCompletedPhase2.length})`}
             </span>
           </button>
-          {showPhase2Popover && (
-            <div className="absolute right-0 mt-1.5 w-80 bg-slate-950 border border-slate-700 rounded-xl shadow-2xl p-2.5 z-50 space-y-1.5 text-[11px]">
-              <div className="flex items-center justify-between border-b border-slate-800 pb-1">
-                <span className="font-bold text-sky-300">📦 Phase 2 Archive Status</span>
-                <button type="button" onClick={() => setShowPhase2Popover(false)} className="text-slate-400 hover:text-white font-bold">✖</button>
-              </div>
-              {phase2Jobs.slice(0, 6).map((j, idx) => (
-                <div key={j.manifest || idx} className="p-1.5 rounded-lg bg-slate-900/80 border border-slate-800 space-y-0.5">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="font-mono text-white truncate">{Array.isArray(j.batches) && j.batches.length > 0 ? j.batches.join(', ') : (j.manifest || 'Phase 2 Job')}</span>
-                    <span className={`px-1.5 py-0.2 rounded text-[9.5px] font-bold uppercase ${
-                      j.status === 'completed' ? 'bg-emerald-950 text-emerald-300' : j.status === 'running' ? 'bg-sky-950 text-sky-300' : 'bg-amber-950 text-amber-300'
-                    }`}>
-                      {j.status || 'pending'}
-                    </span>
-                  </div>
-                  {j.completed_at && <div className="text-[9.5px] text-slate-400 font-mono">Completed: {j.completed_at}</div>}
-                </div>
-              ))}
+          <FloatingPortalPopover
+            open={showPhase2Popover}
+            onClose={() => setShowPhase2Popover(false)}
+            anchorRef={phase2BtnRef}
+            align="right"
+            minWidth={320}
+            maxWidth={380}
+            preferredMaxHeight={340}
+            className="w-80 bg-slate-950 border border-slate-700 rounded-xl shadow-2xl p-2.5 space-y-1.5 text-[11px]"
+          >
+            <div className="flex items-center justify-between border-b border-slate-800 pb-1">
+              <span className="font-bold text-sky-300">📦 Phase 2 Archive Status</span>
+              <button type="button" onClick={() => setShowPhase2Popover(false)} className="text-slate-400 hover:text-white font-bold">✖</button>
             </div>
-          )}
+            {phase2Jobs.slice(0, 6).map((j, idx) => (
+              <div key={j.manifest || idx} className="p-1.5 rounded-lg bg-slate-900/80 border border-slate-800 space-y-0.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-mono text-white truncate">{Array.isArray(j.batches) && j.batches.length > 0 ? j.batches.join(', ') : (j.manifest || 'Phase 2 Job')}</span>
+                  <span className={`px-1.5 py-0.2 rounded text-[9.5px] font-bold uppercase ${
+                    j.status === 'completed' ? 'bg-emerald-950 text-emerald-300' : j.status === 'running' ? 'bg-sky-950 text-sky-300' : 'bg-amber-950 text-amber-300'
+                  }`}>
+                    {j.status || 'pending'}
+                  </span>
+                </div>
+                {j.completed_at && <div className="text-[9.5px] text-slate-400 font-mono">Completed: {j.completed_at}</div>}
+              </div>
+            ))}
+          </FloatingPortalPopover>
         </div>
       )}
 
@@ -15139,7 +15824,13 @@ function DevToolsInventoryAuditPanel({ skin, pushNotification, setInventory, ref
 
   const pickBestCategory = (res) => {
     const s = res?.summary || {};
+    const splitCnt = Number(
+      s.split_asset_duplicates_count
+      ?? (Array.isArray(res?.issues?.split_asset_duplicates) ? res.issues.split_asset_duplicates.length : 0)
+      ?? (Array.isArray(res?.split_asset_duplicates) ? res.split_asset_duplicates.length : 0)
+    );
     const order = [
+      ['split_asset_duplicates', splitCnt],
       ['filename_mismatches', Number(s.filename_mismatches_count || 0)],
       ['missing_images', Number(s.missing_images_count || 0)],
       ['orphan_images', Number(s.orphan_images_count || 0)],
@@ -15174,12 +15865,17 @@ function DevToolsInventoryAuditPanel({ skin, pushNotification, setInventory, ref
         pickBestCategory(res);
         if (!silent && typeof pushNotification === 'function') {
           const s = res.summary || {};
+          const splitCnt = Number(
+            s.split_asset_duplicates_count
+            ?? (Array.isArray(res?.issues?.split_asset_duplicates) ? res.issues.split_asset_duplicates.length : 0)
+          );
           const totalIssues =
             Number(s.missing_images_count || 0) +
             Number(s.filename_mismatches_count || 0) +
             Number(s.orphan_images_count || 0) +
             Number(s.signature_duplicates_count || 0) +
-            Number(s.orphan_prototypes_count || 0);
+            Number(s.orphan_prototypes_count || 0) +
+            splitCnt;
           pushNotification(
             totalIssues === 0 ? '✅ Inventory Audit Clean' : '🔍 Inventory Audit Complete',
             `Scanned ${Number(s.total_inventory_rows || 0).toLocaleString()} Inventory row(s) & ${Number(s.total_collection_files || 0).toLocaleString()} file(s). Found ${totalIssues.toLocaleString()} issue(s).`,
@@ -15261,6 +15957,8 @@ function DevToolsInventoryAuditPanel({ skin, pushNotification, setInventory, ref
         }
         if (typeof pushNotification === 'function') {
           const summaryBits = [
+            res.reunited_count ? `Reunited ${res.reunited_count} split-asset pair(s)` : '',
+            res.removed_rows ? `Removed ${res.removed_rows} duplicate row(s)` : '',
             res.renamed_files_count ? `Renamed ${res.renamed_files_count} file(s)` : '',
             res.quarantined_images_count ? `Quarantined ${res.quarantined_images_count} orphan(s)` : '',
             res.removed_ghost_count ? `Removed ${res.removed_ghost_count} ghost duplicate(s)` : '',
@@ -15283,12 +15981,26 @@ function DevToolsInventoryAuditPanel({ skin, pushNotification, setInventory, ref
   };
 
   const summary = auditData?.summary || {};
-  const missingImages = Array.isArray(auditData?.missing_images) ? auditData.missing_images : [];
+  const missingImages = Array.isArray(auditData?.missing_images)
+    ? auditData.missing_images
+    : (Array.isArray(auditData?.issues?.missing_images) ? auditData.issues.missing_images : []);
   const missingCornersOnly = Array.isArray(auditData?.missing_corners_non_critical) ? auditData.missing_corners_non_critical : [];
-  const filenameMismatches = Array.isArray(auditData?.filename_mismatches) ? auditData.filename_mismatches : [];
-  const orphanImages = Array.isArray(auditData?.orphan_images) ? auditData.orphan_images : [];
-  const ghostDuplicates = Array.isArray(auditData?.signature_duplicates) ? auditData.signature_duplicates : [];
-  const orphanPrototypes = Array.isArray(auditData?.orphan_prototypes) ? auditData.orphan_prototypes : [];
+  const filenameMismatches = Array.isArray(auditData?.filename_mismatches)
+    ? auditData.filename_mismatches
+    : (Array.isArray(auditData?.issues?.filename_mismatches) ? auditData.issues.filename_mismatches : []);
+  const orphanImages = Array.isArray(auditData?.orphan_images)
+    ? auditData.orphan_images
+    : (Array.isArray(auditData?.issues?.orphan_images) ? auditData.issues.orphan_images : []);
+  const ghostDuplicates = Array.isArray(auditData?.signature_duplicates)
+    ? auditData.signature_duplicates
+    : (Array.isArray(auditData?.issues?.signature_duplicates) ? auditData.issues.signature_duplicates : []);
+  const orphanPrototypes = Array.isArray(auditData?.orphan_prototypes)
+    ? auditData.orphan_prototypes
+    : (Array.isArray(auditData?.issues?.orphan_prototypes) ? auditData.issues.orphan_prototypes : []);
+  const splitAssetDuplicates = Array.isArray(auditData?.issues?.split_asset_duplicates)
+    ? auditData.issues.split_asset_duplicates
+    : (Array.isArray(auditData?.split_asset_duplicates) ? auditData.split_asset_duplicates : []);
+  const splitAssetCount = Number(summary.split_asset_duplicates_count ?? splitAssetDuplicates.length ?? 0);
 
   const fmtBytes = (b) => {
     const n = Number(b || 0);
@@ -15341,6 +16053,14 @@ function DevToolsInventoryAuditPanel({ skin, pushNotification, setInventory, ref
       accent: 'border-fuchsia-500/50 text-fuchsia-300',
       activeRing: 'ring-2 ring-fuchsia-400/70 bg-fuchsia-950/35',
     },
+    {
+      key: 'split_asset_duplicates',
+      label: 'Split-Asset Duplicates',
+      count: splitAssetCount,
+      subNote: 'Original _C + stolen _F / _B',
+      accent: 'border-cyan-500/50 text-cyan-300',
+      activeRing: 'ring-2 ring-cyan-400/70 bg-cyan-950/35',
+    },
   ];
 
   const getRepairAffectedCount = (act, prev) => {
@@ -15349,6 +16069,7 @@ function DevToolsInventoryAuditPanel({ skin, pushNotification, setInventory, ref
     if (act === 'quarantine_orphan_images') return Number(prev.quarantined_images_count ?? prev.audit?.summary?.orphan_images_count ?? 0);
     if (act === 'remove_ghost_duplicates') return Number(prev.removed_ghost_count ?? prev.audit?.summary?.signature_duplicates_count ?? 0);
     if (act === 'purge_orphan_prototypes') return Number(prev.purged_prototypes_count ?? prev.audit?.summary?.orphan_prototypes_count ?? 0);
+    if (act === 'reunite_and_remove_ghost_duplicates') return Number(prev.reunited_count ?? prev.removed_rows ?? splitAssetCount);
     return 0;
   };
 
@@ -15390,8 +16111,8 @@ function DevToolsInventoryAuditPanel({ skin, pushNotification, setInventory, ref
 
       {auditData && (
         <>
-          {/* 5 SUMMARY KPI CARDS */}
-          <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2.5">
+          {/* 6 SUMMARY KPI CARDS */}
+          <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5">
             {kpiCards.map((card) => {
               const isAct = activeCategory === card.key;
               return (
@@ -15449,6 +16170,14 @@ function DevToolsInventoryAuditPanel({ skin, pushNotification, setInventory, ref
               >
                 🧬 Purge Orphan Prototypes ({Number(summary.orphan_prototypes_count || 0).toLocaleString()})
               </button>
+              <button
+                type="button"
+                disabled={repairBusy || splitAssetCount === 0}
+                onClick={() => requestRepairPreview('reunite_and_remove_ghost_duplicates', 'Reunite Split-Asset Duplicates')}
+                className="px-3 py-1.5 rounded-xl bg-cyan-950/90 hover:bg-cyan-800 border border-cyan-500/80 text-cyan-100 font-bold disabled:opacity-40"
+              >
+                🔗 Reunite Split-Asset Duplicates ({splitAssetCount.toLocaleString()})
+              </button>
             </div>
           </div>
 
@@ -15488,11 +16217,14 @@ function DevToolsInventoryAuditPanel({ skin, pushNotification, setInventory, ref
             <div className="px-3 py-2 rounded-xl bg-emerald-950/60 border border-emerald-600/70 text-emerald-100 text-[11px] font-mono flex flex-wrap items-center justify-between gap-2">
               <span>
                 ✅ Applied <b>{lastRepairResult.action || (lastRepairResult.actions_run || []).join(', ')}</b>
+                {lastRepairResult.reunited_count ? ` • Reunited Pairs: ${lastRepairResult.reunited_count}` : ''}
+                {lastRepairResult.removed_rows ? ` • Duplicate Rows Removed: ${lastRepairResult.removed_rows}` : ''}
                 {lastRepairResult.renamed_files_count ? ` • Renamed: ${lastRepairResult.renamed_files_count}` : ''}
                 {lastRepairResult.quarantined_images_count ? ` • Quarantined: ${lastRepairResult.quarantined_images_count}` : ''}
                 {lastRepairResult.removed_ghost_count ? ` • Ghosts Removed: ${lastRepairResult.removed_ghost_count}` : ''}
                 {lastRepairResult.purged_prototypes_count ? ` • Prototypes Purged: ${lastRepairResult.purged_prototypes_count}` : ''}
                 {lastRepairResult.backup_path ? ` • Backup: ${lastRepairResult.backup_path}` : ''}
+                {lastRepairResult.dev_log_path ? ` • Log: ${lastRepairResult.dev_log_path}` : ''}
               </span>
               <button type="button" onClick={() => setLastRepairResult(null)} className="text-emerald-300 hover:text-white font-bold">✖</button>
             </div>
@@ -15778,6 +16510,84 @@ function DevToolsInventoryAuditPanel({ skin, pushNotification, setInventory, ref
                 )}
               </div>
             )}
+
+            {activeCategory === 'split_asset_duplicates' && (
+              <div className="space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="font-bold text-cyan-300">
+                    🔗 Split-Asset Duplicate Pairs ({splitAssetDuplicates.length.toLocaleString()})
+                  </div>
+                  {splitAssetDuplicates.length > 0 && (
+                    <button
+                      type="button"
+                      disabled={repairBusy}
+                      onClick={() => requestRepairPreview('reunite_and_remove_ghost_duplicates', 'Reunite Split-Asset Duplicates')}
+                      className="px-2.5 py-1 rounded-lg bg-cyan-900/90 hover:bg-cyan-700 border border-cyan-500/80 text-cyan-100 text-[11px] font-bold disabled:opacity-50"
+                    >
+                      🔗 Reunite Split-Asset Duplicates ({splitAssetDuplicates.length.toLocaleString()})
+                    </button>
+                  )}
+                </div>
+                {splitAssetDuplicates.length === 0 ? (
+                  <div className="text-[11px] text-emerald-300">
+                    ✅ Zero split-asset duplicate SKUs found — every SKU owns its own <code>_F</code>, <code>_B</code>, and <code>_C</code> assets cleanly.
+                  </div>
+                ) : (
+                  <div className="max-h-72 overflow-auto rounded-lg border border-slate-800">
+                    <table className="w-full text-left text-[11px] border-collapse">
+                      <thead className="sticky top-0 bg-slate-900 text-slate-300 border-b border-slate-800">
+                        <tr>
+                          <th className="p-2">Original SKU (_C) ← Duplicate SKU (_F/_B)</th>
+                          <th className="p-2">Set / Subset</th>
+                          <th className="p-2">#Card / Player</th>
+                          <th className="p-2">Split Asset Files</th>
+                          <th className="p-2">Match / Print Label</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-800/70">
+                        {splitAssetDuplicates.slice(0, 200).map((pair, idx) => {
+                          const pres = String(pair.preserved_print_label || 'Yes');
+                          return (
+                            <tr key={`${pair.original_sku}-${pair.duplicate_sku}-${idx}`} className="hover:bg-slate-900/60 align-top">
+                              <td className="p-2 font-mono whitespace-nowrap">
+                                <span className="text-emerald-300 font-bold">{pair.original_sku}</span>
+                                <span className="text-slate-500 mx-1">←</span>
+                                <span className="text-rose-300 line-through">{pair.duplicate_sku}</span>
+                              </td>
+                              <td className="p-2">
+                                <div className="text-slate-200">{pair.set || '—'}</div>
+                                <div className="text-[10px] text-slate-400">{pair.subset || 'Base'}</div>
+                              </td>
+                              <td className="p-2">
+                                <span className="font-mono text-slate-300 mr-1.5">#{pair.card_number || '—'}</span>
+                                <span className="font-bold text-white">{pair.player || '—'}</span>
+                              </td>
+                              <td className="p-2 font-mono text-[10px] space-y-0.5 max-w-[300px]">
+                                <div className="text-emerald-300 truncate" title={pair.original_c_file || ''}>_C: {pair.original_c_file || '—'}</div>
+                                <div className="text-amber-300 truncate" title={pair.stolen_f_file || ''}>_F: {pair.stolen_f_file || '—'}</div>
+                                <div className="text-amber-300 truncate" title={pair.stolen_b_file || ''}>_B: {pair.stolen_b_file || '—'}</div>
+                              </td>
+                              <td className="p-2 whitespace-nowrap space-y-1">
+                                {pair.match_type && (
+                                  <div className="text-[10px] font-mono text-cyan-300">{pair.match_type}</div>
+                                )}
+                                <span className={`inline-block px-2 py-0.5 rounded-full border text-[10px] font-bold ${
+                                  pres === 'No'
+                                    ? 'bg-amber-950/90 border-amber-500/70 text-amber-200'
+                                    : 'bg-emerald-950/90 border-emerald-600/70 text-emerald-200'
+                                }`}>
+                                  Print Label: {pres}
+                                </span>
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </div>
+            )}
           </div>
         </>
       )}
@@ -15785,17 +16595,487 @@ function DevToolsInventoryAuditPanel({ skin, pushNotification, setInventory, ref
   );
 }
 
-function DevToolsMemoryAndShutdownPanel({ skin, pushNotification, onRunDevAction }) {
+function DevToolsChecklistCleanupPanel({ skin, pushNotification, onChecklistCleaned }) {
+  const [scanData, setScanData] = useState(null);
+  const [loadingScan, setLoadingScan] = useState(false);
+  const [scanError, setScanError] = useState('');
+  const [selectedCats, setSelectedCats] = useState({});
+  const [autoCleanOnRebuild, setAutoCleanOnRebuild] = useState(true);
+  const [savingRules, setSavingRules] = useState(false);
+  const [expandedCatKey, setExpandedCatKey] = useState('');
+  const [confirmClean, setConfirmClean] = useState(false);
+  const [applyingClean, setApplyingClean] = useState(false);
+  const [restoringBusy, setRestoringBusy] = useState(false);
+  const [lastActionBanner, setLastActionBanner] = useState(null);
+
+  const CANONICAL_CAT_ORDER = [
+    'blank_or_placeholder_player',
+    'gift_and_prize_redemptions',
+    'malformed_or_exact_duplicates',
+    'vintage_buyback_hijackers',
+    'team_name_in_player_anomalies',
+  ];
+
+  const fetchPreview = (silent = false) => {
+    setLoadingScan(true);
+    setScanError('');
+    fetch(`${API_ORIGIN}/api/dev/checklist-cleanup/preview`)
+      .then((r) => r.json().then((res) => ({ ok: r.ok, status: r.status, res })))
+      .then(({ ok, status, res }) => {
+        if (!ok || !res || res.ok === false || res.success === false) {
+          const msg = res?.error || `HTTP ${status}`;
+          setScanError(msg);
+          if (!silent && typeof pushNotification === 'function') {
+            pushNotification('Checklist Scan Failed', msg, 'DevTools', 'error');
+          }
+          return;
+        }
+        setScanData(res);
+        const rulesObj = res.rules && typeof res.rules === 'object' ? res.rules : {};
+        const ruleCats = rulesObj.categories && typeof rulesObj.categories === 'object' ? rulesObj.categories : {};
+        setAutoCleanOnRebuild(rulesObj.auto_clean_on_rebuild !== false);
+        const catsPayload = res.categories && typeof res.categories === 'object' ? res.categories : {};
+        const initSel = {};
+        Object.entries(catsPayload).forEach(([k, meta]) => {
+          if (meta?.informational_only) {
+            initSel[k] = false;
+          } else if (ruleCats[k] !== undefined) {
+            initSel[k] = Boolean(ruleCats[k]);
+          } else {
+            initSel[k] = Boolean(meta?.default_enabled);
+          }
+        });
+        setSelectedCats(initSel);
+      })
+      .catch((e) => {
+        const msg = e?.message || 'Failed to scan Master_Checklist.csv.';
+        setScanError(msg);
+      })
+      .finally(() => setLoadingScan(false));
+  };
+
+  useEffect(() => {
+    fetchPreview(true);
+  }, []);
+
+  const persistRules = (nextAuto, nextCatMap) => {
+    setSavingRules(true);
+    fetch(`${API_ORIGIN}/api/dev/checklist-cleanup/rules`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        auto_clean_on_rebuild: Boolean(nextAuto),
+        categories: nextCatMap,
+      }),
+    })
+      .then((r) => r.json().then((res) => ({ ok: r.ok, res })))
+      .then(({ ok, res }) => {
+        if (!ok || res?.ok === false || res?.success === false) {
+          if (typeof pushNotification === 'function') {
+            pushNotification('Save Rules Failed', res?.error || 'Could not save checklist cleanup rules.', 'DevTools', 'error');
+          }
+          return;
+        }
+        if (typeof pushNotification === 'function') {
+          pushNotification(
+            'Checklist Rules Saved',
+            `Auto-clean on Master Checklist rebuild: ${nextAuto ? 'ENABLED' : 'DISABLED'}.`,
+            'DevTools',
+            'info',
+            { toastOnly: true }
+          );
+        }
+      })
+      .catch(() => {})
+      .finally(() => setSavingRules(false));
+  };
+
+  const toggleCategoryCheck = (catKey) => {
+    const next = { ...selectedCats, [catKey]: !selectedCats[catKey] };
+    setSelectedCats(next);
+    persistRules(autoCleanOnRebuild, next);
+  };
+
+  const toggleAutoClean = (checked) => {
+    setAutoCleanOnRebuild(checked);
+    persistRules(checked, selectedCats);
+  };
+
+  const categoriesObj = scanData?.categories && typeof scanData.categories === 'object' ? scanData.categories : {};
+  const actionableKeys = [
+    ...CANONICAL_CAT_ORDER.filter((k) => categoriesObj[k] && !categoriesObj[k].informational_only),
+    ...Object.keys(categoriesObj).filter((k) => !CANONICAL_CAT_ORDER.includes(k) && !categoriesObj[k]?.informational_only),
+  ];
+  const infoProtectedMeta = categoriesObj.real_auto_relic_redemptions_info || null;
+  const activeSelectedKeys = actionableKeys.filter((k) => Boolean(selectedCats[k]));
+  const selectedIssueTotal = activeSelectedKeys.reduce((acc, k) => acc + Number(categoriesObj[k]?.count || 0), 0);
+  const quarantineCount = Number(scanData?.quarantine_count || 0);
+
+  const runApplyCleanup = (dryRun = false) => {
+    if (applyingClean || activeSelectedKeys.length === 0) return;
+    setApplyingClean(true);
+    setScanError('');
+    fetch(`${API_ORIGIN}/api/dev/checklist-cleanup/apply`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ categories: activeSelectedKeys, dry_run: Boolean(dryRun) }),
+    })
+      .then((r) => r.json().then((res) => ({ ok: r.ok, status: r.status, res })))
+      .then(({ ok, status, res }) => {
+        if (!ok || !res || res.ok === false || res.success === false) {
+          const msg = res?.error || `HTTP ${status}`;
+          setScanError(msg);
+          if (typeof pushNotification === 'function') pushNotification('Checklist Cleanup Failed', msg, 'DevTools', 'error');
+          return;
+        }
+        setLastActionBanner({
+          kind: dryRun ? 'dry_run' : 'cleaned',
+          ...res,
+        });
+        if (!dryRun) {
+          setConfirmClean(false);
+          fetchPreview(true);
+          if (typeof onChecklistCleaned === 'function') onChecklistCleaned();
+          if (typeof pushNotification === 'function') {
+            pushNotification(
+              '🧹 Master Checklist Cleaned',
+              `Quarantined ${Number(res.removed_count || 0).toLocaleString()} poison-pill row(s) (${Number(res.before_rows || 0).toLocaleString()} → ${Number(res.after_rows || 0).toLocaleString()}).`,
+              'DevTools',
+              'success'
+            );
+          }
+        }
+      })
+      .catch((e) => setScanError(e?.message || 'Cleanup request failed.'))
+      .finally(() => setApplyingClean(false));
+  };
+
+  const runRestoreQuarantine = () => {
+    if (restoringBusy || quarantineCount <= 0) return;
+    setRestoringBusy(true);
+    setScanError('');
+    fetch(`${API_ORIGIN}/api/dev/checklist-cleanup/restore`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ restore_all: true }),
+    })
+      .then((r) => r.json().then((res) => ({ ok: r.ok, status: r.status, res })))
+      .then(({ ok, status, res }) => {
+        if (!ok || !res || res.ok === false || res.success === false) {
+          const msg = res?.error || `HTTP ${status}`;
+          setScanError(msg);
+          if (typeof pushNotification === 'function') pushNotification('Quarantine Restore Failed', msg, 'DevTools', 'error');
+          return;
+        }
+        setLastActionBanner({
+          kind: 'restored',
+          ...res,
+        });
+        fetchPreview(true);
+        if (typeof onChecklistCleaned === 'function') onChecklistCleaned();
+        if (typeof pushNotification === 'function') {
+          pushNotification(
+            '♻️ Quarantined Checklist Rows Restored',
+            `Restored ${Number(res.restored_count || 0).toLocaleString()} row(s) back into Master_Checklist.csv (${Number(res.after_rows || 0).toLocaleString()} total rows).`,
+            'DevTools',
+            'success'
+          );
+        }
+      })
+      .catch((e) => setScanError(e?.message || 'Restore request failed.'))
+      .finally(() => setRestoringBusy(false));
+  };
+
+  const renderSampleRowsTable = (samples) => {
+    const arr = Array.isArray(samples) ? samples : [];
+    if (arr.length === 0) {
+      return <div className="text-[11px] text-slate-500 py-1.5">No sample rows in this category.</div>;
+    }
+    return (
+      <div className="max-h-52 overflow-auto rounded-lg border border-slate-800 mt-2">
+        <table className="w-full text-left text-[10.5px] border-collapse">
+          <thead className="sticky top-0 bg-slate-900 text-slate-300 border-b border-slate-800">
+            <tr>
+              <th className="p-1.5">Set</th>
+              <th className="p-1.5">Subset</th>
+              <th className="p-1.5">Card #</th>
+              <th className="p-1.5">Player</th>
+              <th className="p-1.5">Team</th>
+              <th className="p-1.5">Attributes</th>
+            </tr>
+          </thead>
+          <tbody className="divide-y divide-slate-800/70 font-mono">
+            {arr.slice(0, 25).map((r, idx) => (
+              <tr key={idx} className="hover:bg-slate-900/60">
+                <td className="p-1.5 font-sans text-slate-200">{r.Set || r.set || '—'}</td>
+                <td className="p-1.5 font-sans text-amber-200">{r.Subset || r.subset || 'Base'}</td>
+                <td className="p-1.5 text-sky-300">#{r['Card Number'] ?? r.Card_Number ?? r.card_number ?? '—'}</td>
+                <td className="p-1.5 font-sans font-bold text-white">{r.Player || r.player || '—'}</td>
+                <td className="p-1.5 font-sans text-slate-300">{r.Team || r.team || '—'}</td>
+                <td className="p-1.5 text-cyan-300">{r.Attributes || r.attributes || '—'}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    );
+  };
+
+  return (
+    <div className={`${skin?.cardBg || 'bg-slate-900'} border border-amber-500/40 rounded-2xl p-4 space-y-3.5 shrink-0`}>
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div>
+          <h3 className="text-xs font-extrabold text-amber-300 uppercase tracking-wide flex items-center gap-2">
+            <span>🧹</span>
+            <span>Master Checklist Poison-Pill Cleanup &amp; Quarantine</span>
+          </h3>
+          <p className="text-[11px] text-slate-400">
+            Scans <code>Master_Checklist.csv</code> for blank/placeholder players, gift/prize redemptions, HTML/URL &amp; exact duplicates, vintage buyback hijackers, and franchise-in-player anomalies — with timestamped <code>.bak.csv</code> backups and restorable quarantine. Real Autograph &amp; Relic redemptions are strictly protected.
+          </p>
+        </div>
+        <div className="flex flex-wrap items-center gap-2">
+          {scanData && (
+            <span className="px-2.5 py-1 rounded-lg bg-slate-950 border border-slate-800 font-mono text-[10.5px] text-slate-300">
+              {Number(scanData.total_rows || 0).toLocaleString()} checklist rows • {quarantineCount.toLocaleString()} quarantined
+            </span>
+          )}
+          <button
+            type="button"
+            disabled={loadingScan || applyingClean || restoringBusy}
+            onClick={() => fetchPreview(false)}
+            className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-sky-300 font-bold text-xs disabled:opacity-50"
+          >
+            {loadingScan ? '⏳ Scanning...' : '🔄 Scan Master Checklist'}
+          </button>
+        </div>
+      </div>
+
+      {/* AUTO-CLEAN ON REBUILD RULE BAR + PRIMARY ACTIONS */}
+      <div className="p-3 rounded-xl bg-slate-950/85 border border-slate-800 flex flex-wrap items-center justify-between gap-2 text-xs">
+        <label className="flex items-center gap-2 cursor-pointer select-none text-slate-200 font-semibold">
+          <input
+            type="checkbox"
+            checked={autoCleanOnRebuild}
+            disabled={savingRules}
+            onChange={(e) => toggleAutoClean(e.target.checked)}
+            className="accent-emerald-400 w-3.5 h-3.5"
+          />
+          <span>🛡️ Auto-clean enabled categories whenever <code>Master_Checklist.csv</code> is rebuilt</span>
+          {savingRules && <span className="text-[10px] font-mono text-cyan-300">Saving...</span>}
+        </label>
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            disabled={applyingClean || restoringBusy || activeSelectedKeys.length === 0 || selectedIssueTotal === 0}
+            onClick={() => setConfirmClean(true)}
+            className="px-3.5 py-1.5 rounded-xl bg-amber-600 hover:bg-amber-500 disabled:opacity-40 text-slate-950 font-extrabold text-xs shadow"
+          >
+            🧹 Clean Selected Checklist Issues ({selectedIssueTotal.toLocaleString()})
+          </button>
+          <button
+            type="button"
+            disabled={restoringBusy || applyingClean || quarantineCount <= 0}
+            onClick={runRestoreQuarantine}
+            className="px-3 py-1.5 rounded-xl bg-emerald-950/90 hover:bg-emerald-800 border border-emerald-600/80 text-emerald-100 font-bold text-xs disabled:opacity-40"
+          >
+            {restoringBusy ? '⏳ Restoring...' : `♻️ Restore Quarantined Rows (${quarantineCount.toLocaleString()})`}
+          </button>
+        </div>
+      </div>
+
+      {confirmClean && (
+        <div className="p-3 rounded-xl bg-amber-950/60 border border-amber-500/80 text-xs flex flex-wrap items-center justify-between gap-3">
+          <div className="space-y-0.5 min-w-0">
+            <div className="font-extrabold text-amber-200">
+              ⚠️ Confirm Master Checklist Cleanup ({selectedIssueTotal.toLocaleString()} row(s) across {activeSelectedKeys.length} selected categor{activeSelectedKeys.length === 1 ? 'y' : 'ies'})
+            </div>
+            <div className="text-[11px] text-amber-100/90">
+              Creates a timestamped <code>Master_Checklist.&lt;YYYYMMDD_HHMMSS&gt;.bak.csv</code> backup and moves removed rows into restorable <code>Master_Checklist_Quarantine.csv</code>. Real Autograph &amp; Relic redemptions are never touched.
+            </div>
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              disabled={applyingClean}
+              onClick={() => runApplyCleanup(true)}
+              className="px-2.5 py-1.5 rounded-xl bg-slate-900 hover:bg-slate-800 border border-amber-500/60 text-amber-200 font-bold"
+            >
+              👁️ Dry-Run
+            </button>
+            <button
+              type="button"
+              disabled={applyingClean}
+              onClick={() => runApplyCleanup(false)}
+              className="px-3.5 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-extrabold disabled:opacity-50"
+            >
+              {applyingClean ? '⏳ Cleaning...' : '✅ Confirm & Clean'}
+            </button>
+            <button
+              type="button"
+              disabled={applyingClean}
+              onClick={() => setConfirmClean(false)}
+              className="px-2.5 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 font-semibold"
+            >
+              Cancel
+            </button>
+          </div>
+        </div>
+      )}
+
+      {scanError && (
+        <div className="px-3 py-2 rounded-xl bg-rose-950/85 border border-rose-500/70 text-rose-100 text-xs flex items-center justify-between gap-2">
+          <span className="break-words">⚠️ {scanError}</span>
+          <button type="button" onClick={() => setScanError('')} className="text-rose-300 hover:text-white font-bold">✖</button>
+        </div>
+      )}
+
+      {lastActionBanner && (
+        <div className="px-3 py-2 rounded-xl bg-emerald-950/60 border border-emerald-600/70 text-emerald-100 text-[11px] font-mono flex flex-wrap items-start justify-between gap-2">
+          <div className="space-y-0.5 break-all">
+            {lastActionBanner.kind === 'restored' ? (
+              <div>
+                ✅ Restored <b>{Number(lastActionBanner.restored_count || 0).toLocaleString()}</b> row(s) • Active Checklist: <b>{Number(lastActionBanner.after_rows || 0).toLocaleString()}</b> • Remaining Quarantined: <b>{Number(lastActionBanner.remaining_quarantined || 0).toLocaleString()}</b>
+              </div>
+            ) : (
+              <div>
+                {lastActionBanner.kind === 'dry_run' ? '👁️ Dry-Run Preview:' : '✅ Cleaned Master Checklist:'}{' '}
+                Removed <b>{Number(lastActionBanner.removed_count || 0).toLocaleString()}</b> row(s) ({Number(lastActionBanner.before_rows || 0).toLocaleString()} → {Number(lastActionBanner.after_rows || 0).toLocaleString()})
+              </div>
+            )}
+            {lastActionBanner.removed_by_category && typeof lastActionBanner.removed_by_category === 'object' && (
+              <div className="text-[10px] text-emerald-200/90">
+                Breakdown: {Object.entries(lastActionBanner.removed_by_category).map(([k, v]) => `${k}=${v}`).join(' • ') || 'none'}
+              </div>
+            )}
+            {lastActionBanner.backup_path && <div className="text-[10px] text-slate-300">Backup: {lastActionBanner.backup_path}</div>}
+            {lastActionBanner.quarantine_path && <div className="text-[10px] text-slate-300">Quarantine: {lastActionBanner.quarantine_path}</div>}
+            {lastActionBanner.dev_log_path && <div className="text-[10px] text-cyan-300">Log: {lastActionBanner.dev_log_path}</div>}
+          </div>
+          <button type="button" onClick={() => setLastActionBanner(null)} className="text-emerald-300 hover:text-white font-bold shrink-0">✖</button>
+        </div>
+      )}
+
+      {/* ACTIONABLE ISSUE CATEGORIES */}
+      {scanData && (
+        <div className="space-y-2">
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+            {actionableKeys.map((catKey) => {
+              const meta = categoriesObj[catKey] || {};
+              const cnt = Number(meta.count || 0);
+              const checked = Boolean(selectedCats[catKey]);
+              const isExp = expandedCatKey === catKey;
+              return (
+                <div
+                  key={catKey}
+                  className={`p-3 rounded-xl border transition space-y-1.5 ${
+                    checked
+                      ? 'bg-slate-950/95 border-amber-500/60'
+                      : 'bg-slate-950/75 border-slate-800'
+                  }`}
+                >
+                  <div className="flex items-start justify-between gap-2">
+                    <label className="flex items-start gap-2 cursor-pointer min-w-0 flex-1">
+                      <input
+                        type="checkbox"
+                        checked={checked}
+                        onChange={() => toggleCategoryCheck(catKey)}
+                        className="mt-0.5 accent-amber-400 shrink-0"
+                      />
+                      <div className="min-w-0">
+                        <div className="text-xs font-bold text-white">{meta.label || catKey}</div>
+                        <div className="text-[10.5px] text-slate-400 leading-snug">{meta.description || ''}</div>
+                      </div>
+                    </label>
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <span className={`px-2 py-0.5 rounded-full font-mono text-[11px] font-extrabold border ${
+                        cnt > 0 ? 'bg-amber-950/90 border-amber-500/70 text-amber-200' : 'bg-emerald-950/70 border-emerald-600/50 text-emerald-300'
+                      }`}>
+                        {cnt.toLocaleString()}
+                      </span>
+                      {(meta.samples || []).length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => setExpandedCatKey(isExp ? '' : catKey)}
+                          className="px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-[10px] font-bold text-sky-300"
+                        >
+                          {isExp ? '▲ Hide' : `▼ Samples (${(meta.samples || []).length})`}
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                  {isExp && renderSampleRowsTable(meta.samples)}
+                </div>
+              );
+            })}
+          </div>
+
+          {/* READ-ONLY PROTECTED REAL AUTOGRAPH / RELIC REDEMPTIONS BADGE */}
+          {infoProtectedMeta && (
+            <div className="p-3 rounded-xl bg-emerald-950/30 border border-emerald-500/50 space-y-1.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2 min-w-0">
+                  <span className="px-2 py-0.5 rounded-full bg-emerald-900/90 border border-emerald-400/70 text-emerald-100 text-[10px] font-extrabold uppercase tracking-wide shrink-0">
+                    🛡️ Protected / Excluded
+                  </span>
+                  <span className="text-xs font-bold text-emerald-200">
+                    {infoProtectedMeta.label || 'Real Autograph & Relic Redemptions'}
+                  </span>
+                  <span className="font-mono text-xs font-extrabold text-white">
+                    ({Number(infoProtectedMeta.count || 0).toLocaleString()} preserved)
+                  </span>
+                </div>
+                {(infoProtectedMeta.samples || []).length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setExpandedCatKey(expandedCatKey === 'real_auto_relic_redemptions_info' ? '' : 'real_auto_relic_redemptions_info')}
+                    className="px-2 py-0.5 rounded bg-slate-900 hover:bg-slate-800 border border-emerald-600/50 text-[10px] font-bold text-emerald-200"
+                  >
+                    {expandedCatKey === 'real_auto_relic_redemptions_info'
+                      ? '▲ Hide Protected Samples'
+                      : `▼ Preview Protected Rows (${(infoProtectedMeta.samples || []).length})`}
+                  </button>
+                )}
+              </div>
+              <div className="text-[10.5px] text-emerald-200/80">
+                {infoProtectedMeta.description || 'Legitimate Autograph & Relic Redemption checklist rows are read-only informational and are strictly excluded from cleanup.'}
+              </div>
+              {expandedCatKey === 'real_auto_relic_redemptions_info' && renderSampleRowsTable(infoProtectedMeta.samples)}
+            </div>
+          )}
+
+          {scanData.quarantine_path && (
+            <div className="text-[10px] font-mono text-slate-500 flex flex-wrap items-center justify-between gap-2 pt-0.5">
+              <span>Quarantine File: {scanData.quarantine_path}</span>
+              {scanData.dev_log_path && <span>Last Scan Log: {scanData.dev_log_path}</span>}
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function DevToolsMemoryAndShutdownPanel({ skin, pushNotification, onRunDevAction, activePage = 'dev_tools', devMode = true }) {
   const [memStats, setMemStats] = useState(null);
   const [memLoading, setMemLoading] = useState(false);
   const [purgingMode, setPurgingMode] = useState('');
   const [clearDiskTemp, setClearDiskTemp] = useState(false);
   const [lastPurgeResult, setLastPurgeResult] = useState(null);
+  const memEtagRef = useRef('');
 
-  const fetchMemoryStats = () => {
+  const fetchMemoryStats = (force = false) => {
+    if (activePage !== 'dev_tools' || !devMode) return;
+    if (!force && typeof document !== 'undefined' && document.hidden) return;
     setMemLoading(true);
-    fetch(`${NODE_API_BASE}/dev/memory-stats`)
-      .then((r) => r.json())
+    const url = force ? `${API_ORIGIN}/api/dev/memory-stats?force=1` : `${API_ORIGIN}/api/dev/memory-stats`;
+    const headers = !force && memEtagRef.current ? { 'If-None-Match': memEtagRef.current } : undefined;
+    fetch(url, headers ? { headers } : undefined)
+      .then((r) => {
+        if (r.status === 304) return null;
+        const et = r.headers && typeof r.headers.get === 'function' ? (r.headers.get('ETag') || '') : '';
+        if (et) memEtagRef.current = et;
+        return r.json();
+      })
       .then((res) => {
         if (res && res.ok !== false) setMemStats(res);
       })
@@ -15804,8 +17084,16 @@ function DevToolsMemoryAndShutdownPanel({ skin, pushNotification, onRunDevAction
   };
 
   useEffect(() => {
-    fetchMemoryStats();
-  }, []);
+    if (activePage !== 'dev_tools' || !devMode) return undefined;
+    fetchMemoryStats(false);
+    const onVis = () => {
+      if (!document.hidden && activePage === 'dev_tools' && devMode) {
+        fetchMemoryStats(false);
+      }
+    };
+    document.addEventListener('visibilitychange', onVis);
+    return () => document.removeEventListener('visibilitychange', onVis);
+  }, [activePage, devMode]);
 
   const runPurge = (mode) => {
     if (purgingMode) return;
@@ -15859,7 +17147,7 @@ function DevToolsMemoryAndShutdownPanel({ skin, pushNotification, onRunDevAction
           <button
             type="button"
             disabled={memLoading}
-            onClick={fetchMemoryStats}
+            onClick={() => fetchMemoryStats(true)}
             className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-sky-300 font-bold text-xs"
           >
             {memLoading ? '⏳ Refreshing...' : '🔄 Refresh RAM Stats'}
@@ -16769,19 +18057,84 @@ function LabelHubBulkPrintButton({ queuedSkuList, setInventory, pushNotification
   );
 }
 
-export default function App() {
+function App() {
   const [skinKey, setSkinKey] = useState(() => resolveChromePulseSkinKey(localStorage.getItem('tabulas_skin')));
   const [devMode, setDevMode] = useState(() => localStorage.getItem('tabulas_dev_mode') === 'true');
-  const [deepDiveEditorMode, setDeepDiveEditorMode] = useState(() =>
-    localStorage.getItem('tabulas_deep_dive_editor_mode') === 'frame' ? 'frame' : 'overlay'
-  );
+  const [deepDiveEditorMode, setDeepDiveEditorMode] = useState(() => loadDeepDivePrefsV2().editorMode);
   const updateDeepDiveEditorMode = (mode) => {
     const next = mode === 'frame' ? 'frame' : 'overlay';
     setDeepDiveEditorMode(next);
+    saveDeepDivePrefsV2({ editorMode: next });
     try { localStorage.setItem('tabulas_deep_dive_editor_mode', next); } catch (_) {}
   };
 
   const [activePage, setActivePage] = useState('dashboard');
+  const activePageRef = useRef('dashboard');
+  activePageRef.current = activePage;
+
+  // Global client error & unhandled promise rejection telemetry (deduped + rate-limited)
+  useEffect(() => {
+    if (typeof window === 'undefined') return undefined;
+    const seenSigs = new Map();
+    let windowStartMs = Date.now();
+    let sentInWindow = 0;
+
+    const sendClientErrorPayload = (payload) => {
+      const now = Date.now();
+      if (now - windowStartMs > 60000) {
+        windowStartMs = now;
+        sentInWindow = 0;
+      }
+      if (sentInWindow >= 12) return;
+      const sig = `${payload.type}|${payload.message}|${payload.source}|${payload.lineno}`;
+      const prevTs = seenSigs.get(sig) || 0;
+      if (now - prevTs < 30000) return;
+      seenSigs.set(sig, now);
+      sentInWindow += 1;
+      try {
+        fetch(`${API_ORIGIN}/api/logs/client-error`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        }).catch(() => {});
+      } catch (_e) {}
+    };
+
+    const onWindowError = (ev) => {
+      const errObj = ev?.error;
+      sendClientErrorPayload({
+        type: 'error',
+        message: String(ev?.message || errObj?.message || 'Unhandled window error'),
+        source: String(ev?.filename || ''),
+        lineno: Number(ev?.lineno || 0),
+        colno: Number(ev?.colno || 0),
+        stack: String(errObj?.stack || ''),
+        page: String(activePageRef.current || 'dashboard'),
+        timestamp: new Date().toISOString(),
+      });
+    };
+
+    const onUnhandledRejection = (ev) => {
+      const reason = ev?.reason;
+      sendClientErrorPayload({
+        type: 'unhandledrejection',
+        message: String(reason?.message || reason || 'Unhandled promise rejection'),
+        source: '',
+        lineno: 0,
+        colno: 0,
+        stack: String(reason?.stack || ''),
+        page: String(activePageRef.current || 'dashboard'),
+        timestamp: new Date().toISOString(),
+      });
+    };
+
+    window.addEventListener('error', onWindowError);
+    window.addEventListener('unhandledrejection', onUnhandledRejection);
+    return () => {
+      window.removeEventListener('error', onWindowError);
+      window.removeEventListener('unhandledrejection', onUnhandledRejection);
+    };
+  }, []);
   const [navPinned, setNavPinned] = useState(false);
   const [navHovered, setNavHovered] = useState(false);
   const [unlockedHiddenPages, setUnlockedHiddenPages] = useState({});
@@ -16946,16 +18299,6 @@ export default function App() {
   const [activeToasts, setActiveToasts] = useState([]);
   const notifContainerRef = useRef(null);
 
-  useEffect(() => {
-    const onDocClick = (e) => {
-      if (showNotifPopup && notifContainerRef.current && !notifContainerRef.current.contains(e.target)) {
-        setShowNotifPopup(false);
-      }
-    };
-    document.addEventListener('mousedown', onDocClick);
-    return () => document.removeEventListener('mousedown', onDocClick);
-  }, [showNotifPopup]);
-
   const [backendConnected, setBackendConnected] = useState(null);
   const [inventory, setInventory] = useState([]);
   const [inventoryDirty, setInventoryDirty] = useState(false);
@@ -17003,13 +18346,26 @@ export default function App() {
   const [lanePendingAction, setLanePendingAction] = useState({});
   const [checkpointActionBusy, setCheckpointActionBusy] = useState({});
   const [localActiveTasks, setLocalActiveTasks] = useState([]);
+  const dismissedCheckpointIdsRef = useRef(new Map());
+
+  const filterDismissedCheckpoints = useCallback((list) => {
+    if (!Array.isArray(list)) return [];
+    const now = Date.now();
+    const map = dismissedCheckpointIdsRef.current;
+    Array.from(map.entries()).forEach(([id, exp]) => {
+      if (now > exp) map.delete(id);
+    });
+    return list.filter((item) => item && !map.has(item.checkpoint_id));
+  }, []);
 
   const syncLanesPayload = (lanesData) => {
     if (!lanesData || typeof lanesData !== 'object') return;
     if (lanesData.lanes) setLiveLanes(lanesData.lanes);
     if (lanesData.logs) setLiveLogs(lanesData.logs);
     if (Array.isArray(lanesData.inline_tasks)) setLiveInlineTasks(lanesData.inline_tasks);
-    if (Array.isArray(lanesData.resumable_checkpoints)) setResumableCheckpoints(lanesData.resumable_checkpoints);
+    if (Array.isArray(lanesData.resumable_checkpoints)) {
+      setResumableCheckpoints(filterDismissedCheckpoints(lanesData.resumable_checkpoints));
+    }
   };
 
   const handlePauseLane = (laneKey) => {
@@ -17069,6 +18425,9 @@ export default function App() {
   const handleResumeCheckpoint = (cp) => {
     const cpId = cp?.checkpoint_id;
     if (!cpId) return;
+    // Optimistically dismiss checkpoint immediately (0ms latency) and guard against in-flight polls
+    dismissedCheckpointIdsRef.current.set(cpId, Date.now() + 20000);
+    setResumableCheckpoints((prev) => prev.filter((item) => item?.checkpoint_id !== cpId));
     setCheckpointActionBusy((prev) => ({ ...prev, [cpId]: 'resuming' }));
     fetch(`${NODE_API_BASE}/jobs/resume-checkpoint`, {
       method: 'POST',
@@ -17078,8 +18437,13 @@ export default function App() {
       .then((r) => r.json())
       .then((res) => {
         if (!res || !res.success) {
+          dismissedCheckpointIdsRef.current.delete(cpId);
+          setResumableCheckpoints((prev) => (prev.some((x) => x?.checkpoint_id === cpId) ? prev : [cp, ...prev]));
           pushNotification('Resume Error', res?.error || 'Could not resume checkpoint.', 'Task Monitor', 'error');
           return;
+        }
+        if (Array.isArray(res.checkpoints)) {
+          setResumableCheckpoints(filterDismissedCheckpoints(res.checkpoints));
         }
         if (res.lanes) syncLanesPayload(res.lanes);
         pushNotification(
@@ -17090,6 +18454,8 @@ export default function App() {
         );
       })
       .catch((err) => {
+        dismissedCheckpointIdsRef.current.delete(cpId);
+        setResumableCheckpoints((prev) => (prev.some((x) => x?.checkpoint_id === cpId) ? prev : [cp, ...prev]));
         pushNotification('Resume Error', err?.message || 'Network error resuming checkpoint.', 'Task Monitor', 'error');
       })
       .finally(() => {
@@ -17104,6 +18470,8 @@ export default function App() {
   const handleDiscardCheckpoint = (cp) => {
     const cpId = cp?.checkpoint_id;
     if (!cpId) return;
+    dismissedCheckpointIdsRef.current.set(cpId, Date.now() + 20000);
+    setResumableCheckpoints((prev) => prev.filter((item) => item?.checkpoint_id !== cpId));
     setCheckpointActionBusy((prev) => ({ ...prev, [cpId]: 'discarding' }));
     fetch(`${NODE_API_BASE}/jobs/discard-checkpoint`, {
       method: 'POST',
@@ -17113,14 +18481,18 @@ export default function App() {
       .then((r) => r.json())
       .then((res) => {
         if (!res || !res.success) {
+          dismissedCheckpointIdsRef.current.delete(cpId);
+          setResumableCheckpoints((prev) => (prev.some((x) => x?.checkpoint_id === cpId) ? prev : [cp, ...prev]));
           pushNotification('Discard Error', res?.error || 'Could not discard checkpoint.', 'Task Monitor', 'error');
           return;
         }
-        if (Array.isArray(res.checkpoints)) setResumableCheckpoints(res.checkpoints);
+        if (Array.isArray(res.checkpoints)) setResumableCheckpoints(filterDismissedCheckpoints(res.checkpoints));
         if (res.lanes) syncLanesPayload(res.lanes);
         pushNotification('Checkpoint Discarded', `Removed saved checkpoint for ${cp.label || cp.job_type}.`, 'Task Monitor', 'info', { toastOnly: true });
       })
       .catch((err) => {
+        dismissedCheckpointIdsRef.current.delete(cpId);
+        setResumableCheckpoints((prev) => (prev.some((x) => x?.checkpoint_id === cpId) ? prev : [cp, ...prev]));
         pushNotification('Discard Error', err?.message || 'Network error discarding checkpoint.', 'Task Monitor', 'error');
       })
       .finally(() => {
@@ -17318,7 +18690,6 @@ export default function App() {
   const [guidedPageSize, setGuidedPageSize] = useState(15);
   const [deepDiveIdx, setDeepDiveIdx] = useState(0);
   const mainScrollRef = useRef(null);
-  const [liveClockSec, setLiveClockSec] = useState(() => Date.now() / 1000);
 
   useEffect(() => {
     activeBatchNameRef.current = activeBatchName;
@@ -17361,21 +18732,12 @@ export default function App() {
     Label_Printed: 'False', Needs_Review: 'False', Grading_Notes: '',
   });
 
-  useEffect(() => {
-    const onOutsideInvEdit = (e) => {
-      if (showInvEditMenu && invEditMenuRef.current && !invEditMenuRef.current.contains(e.target)) {
-        setShowInvEditMenu(false);
-      }
-    };
-    document.addEventListener('mousedown', onOutsideInvEdit);
-    return () => document.removeEventListener('mousedown', onOutsideInvEdit);
-  }, [showInvEditMenu]);
-
   const [labelTemplate, setLabelTemplate] = useState('R037L');
   const [labelXOff, setLabelXOff] = useState(0.0);
   const [labelYOff, setLabelYOff] = useState(0.0);
   const [labelDrawOutlines, setLabelDrawOutlines] = useState(false);
   const [showLabelSettingsGear, setShowLabelSettingsGear] = useState(false);
+  const labelGearBtnRef = useRef(null);
   const [labelIntakeBatch, setLabelIntakeBatch] = useState('All Intake Batches');
   const [peeledCellsByPage, setPeeledCellsByPage] = useState({ 1: {} });
   const [labelPreviewPage, setLabelPreviewPage] = useState(1);
@@ -17842,7 +19204,10 @@ export default function App() {
       fetchReleaseDateSyncFilterOptions();
     }
     if (!releaseDateSyncStatus.running) return undefined;
-    const timer = setInterval(fetchReleaseDateSyncStatus, 1200);
+    const timer = setInterval(() => {
+      if (typeof document !== 'undefined' && document.hidden) return;
+      fetchReleaseDateSyncStatus();
+    }, 1200);
     return () => clearInterval(timer);
   }, [activePage, devMode, showReleaseDateSyncPanel, showVintageEraPanel, releaseDateSyncStatus.running]);
 
@@ -18892,7 +20257,7 @@ export default function App() {
     setDevMode(val);
     localStorage.setItem('tabulas_dev_mode', String(val));
     if (!val && activePage === 'dev_tools') {
-      setActivePage('general_settings');
+      setActivePage('dashboard');
     }
   };
 
@@ -18917,10 +20282,16 @@ export default function App() {
     fetch(`${NODE_API_BASE}/checklists?${params.toString()}`).then((r) => r.json()).then((d) => d && setChkData(d)).catch(() => {});
   };
 
-  const loadBatchesFromDisk = (preferredBatch = null) => {
+  const loadBatchesFromDisk = (preferredBatch = null, opts = {}) => {
     const targetB = preferredBatch !== null ? preferredBatch : activeBatchNameRef.current;
     const url = targetB ? `${NODE_API_BASE}/batches?batch=${encodeURIComponent(targetB)}` : `${NODE_API_BASE}/batches`;
-    fetch(url).then((r) => r.json()).then((rawList) => {
+    const isBackgroundPoll = Boolean(opts && opts.backgroundPoll);
+    if (isBackgroundPoll && typeof document !== 'undefined' && document.hidden) return;
+    if (!isBackgroundPoll) invalidatePollETagCache('/api/batches');
+    const reqPromise = isBackgroundPoll
+      ? fetchPolledJsonWithETag(url, `/api/batches|${targetB || ''}`).then(({ changed, data }) => (changed ? data : null))
+      : fetch(url).then((r) => r.json());
+    reqPromise.then((rawList) => {
       if (!Array.isArray(rawList)) return;
       const bList = sortBatchesStatically(rawList);
       setBatches(bList);
@@ -18987,7 +20358,7 @@ export default function App() {
   };
 
   const refreshAllHubData = (preferredBatch = null, opts = {}) => {
-    fetch(`${NODE_API_BASE}/status`).then((r) => r.json()).then((d) => {
+    fetchPolledJsonWithETag(`${NODE_API_BASE}/status`, '/api/status').then(({ data: d }) => {
       if (d && d.ok) {
         setBackendConnected(true);
         if (Array.isArray(d.modules)) setModuleList(d.modules);
@@ -19153,8 +20524,11 @@ export default function App() {
   useEffect(() => { refreshAllHubData(); }, []);
 
   useEffect(() => {
-    const poll = () => {
-      fetch(`${NODE_API_BASE}/lanes`).then((r) => r.json()).then((d) => {
+    const poll = (force = false) => {
+      if (!force && typeof document !== 'undefined' && document.hidden) return;
+      if (force) invalidatePollETagCache('/api/lanes');
+      fetchPolledJsonWithETag(`${NODE_API_BASE}/lanes`, '/api/lanes').then(({ changed, data: d }) => {
+        if (!changed || !d || !d.lanes) return;
         if (d && d.lanes) {
           const prevMap = prevLaneStatesRef.current || {};
           const finishedJobs = [];
@@ -19199,7 +20573,7 @@ export default function App() {
           setLiveLogs(d.logs || {});
           setLiveInlineTasks(Array.isArray(d.inline_tasks) ? d.inline_tasks : []);
           if (Array.isArray(d.resumable_checkpoints)) {
-            setResumableCheckpoints(d.resumable_checkpoints);
+            setResumableCheckpoints(filterDismissedCheckpoints(d.resumable_checkpoints));
           }
 
           // Strict single-fire Cloudflare Manual Action Audio Alert (plays once per incident key)
@@ -19339,10 +20713,17 @@ export default function App() {
         }
       }).catch(() => {});
     };
-    poll();
-    const id = setInterval(poll, 1000);
-    return () => clearInterval(id);
-  }, []);
+    poll(true);
+    const id = setInterval(() => poll(false), 1000);
+    const onVis = () => {
+      if (typeof document !== 'undefined' && !document.hidden) poll(false);
+    };
+    document.addEventListener('visibilitychange', onVis);
+    return () => {
+      clearInterval(id);
+      document.removeEventListener('visibilitychange', onVis);
+    };
+  }, [filterDismissedCheckpoints]);
 
   useEffect(() => {
     if (activePage !== 'unified_checklist_viewer') return;
@@ -19358,7 +20739,7 @@ export default function App() {
 
   useEffect(() => {
     if (!devMode && activePage === 'dev_tools') {
-      setActivePage('general_settings');
+      setActivePage('dashboard');
       return;
     }
     if (activePage === 'general_settings') {
@@ -19418,14 +20799,24 @@ export default function App() {
       .catch(() => {});
   }, [activePage, writerSku, inventory, setBlurbSet]);
   useEffect(() => {
-    if (!isIngestLaneRunning) return;
-    if (!['scan_ingestion', 'guided_batch_review', 'batch_deep_dive'].includes(activePage)) return;
+    if (!isIngestLaneRunning) return undefined;
+    if (!['scan_ingestion', 'guided_batch_review', 'batch_deep_dive'].includes(activePage)) return undefined;
     const id = setInterval(() => {
+      if (typeof document !== 'undefined' && document.hidden) return;
       if (Object.keys(batchDraftEdits).length === 0) {
-        loadBatchesFromDisk(activeBatchNameRef.current || '');
+        loadBatchesFromDisk(activeBatchNameRef.current || '', { backgroundPoll: true });
       }
     }, 1500);
-    return () => clearInterval(id);
+    const onVis = () => {
+      if (typeof document !== 'undefined' && !document.hidden && Object.keys(batchDraftEdits).length === 0) {
+        loadBatchesFromDisk(activeBatchNameRef.current || '', { backgroundPoll: true });
+      }
+    };
+    document.addEventListener('visibilitychange', onVis);
+    return () => {
+      clearInterval(id);
+      document.removeEventListener('visibilitychange', onVis);
+    };
   }, [isIngestLaneRunning, activePage, batchDraftEdits]);
 
   useEffect(() => {
@@ -19732,49 +21123,17 @@ export default function App() {
     || liveInlineTasks.some((t) => t?.status === 'RUNNING')
     || localActiveTasks.some((t) => t?.status === 'RUNNING');
 
-  useEffect(() => {
-    if (!anyLaneRunning) return;
-    setLiveClockSec(Date.now() / 1000);
-    const id = setInterval(() => setLiveClockSec(Date.now() / 1000), 1000);
-    return () => clearInterval(id);
-  }, [anyLaneRunning]);
+  const getLaneElapsedSec = (st) => computeLaneElapsedSecAt(st, Date.now() / 1000);
+  const getSubElapsedSec = (st) => computeSubElapsedSecAt(st, Date.now() / 1000);
 
-  const getLaneElapsedSec = (st) => {
-    if (!st) return 0;
-    const totalPaused = Math.max(0, safeNum(st.total_paused_seconds, 0));
-    const hasServerActive = st.active_elapsed_seconds != null;
-    const serverActive = hasServerActive
-      ? Math.max(0, safeNum(st.active_elapsed_seconds, 0))
-      : Math.max(0, safeNum(st.elapsed_seconds, 0));
-    if (st.status === 'PAUSED') {
-      if (hasServerActive) return Math.round(serverActive);
-      const startEp = safeNum(st.start_epoch, 0);
-      const pausedEp = safeNum(st.paused_at_epoch, 0);
-      if (startEp > 0 && pausedEp > 0) {
-        return Math.max(0, Math.round((pausedEp - startEp) - totalPaused));
-      }
-      return Math.round(serverActive);
-    }
-    if (st.status === 'RUNNING' && safeNum(st.start_epoch, 0) > 0) {
-      const liveActive = Math.max(0, (liveClockSec - safeNum(st.start_epoch, 0)) - totalPaused);
-      return Math.max(Math.round(serverActive), Math.round(liveActive));
-    }
-    return Math.round(serverActive);
-  };
-
-  const getSubElapsedSec = (st) => {
-    if (!st) return 0;
-    const subPaused = Math.max(0, safeNum(st.sub_total_paused_seconds, 0));
-    const serverSub = Math.max(0, safeNum(st.sub_elapsed_seconds, 0));
-    if (st.status === 'PAUSED') {
-      return Math.round(serverSub);
-    }
-    if (st.status === 'RUNNING' && safeNum(st.sub_start_epoch, 0) > 0) {
-      const liveSub = Math.max(0, (liveClockSec - safeNum(st.sub_start_epoch, 0)) - subPaused);
-      return Math.max(Math.round(serverSub), Math.round(liveSub));
-    }
-    return Math.round(serverSub);
-  };
+  const batchSelectedSkuSet = useMemo(() => new Set(batchSelectedSkus), [batchSelectedSkus]);
+  const selectedInvSkuSet = useMemo(() => new Set(selectedInvSkus), [selectedInvSkus]);
+  const pagedInventoryRows = useMemo(() => {
+    const effInvSize = effectivePageSize(invPageSize, filteredInventory.length);
+    const invTotP = Math.max(1, Math.ceil(filteredInventory.length / effInvSize));
+    const safeInvP = Math.min(invPage, invTotP);
+    return filteredInventory.slice((safeInvP - 1) * effInvSize, safeInvP * effInvSize);
+  }, [filteredInventory, invPage, invPageSize]);
 
   const financialSummary = useMemo(() => {
     const totalExpenses = expensesLedger.reduce((acc, r) => acc + safeNum(r.Cost, 0), 0);
@@ -20640,7 +21999,7 @@ export default function App() {
                             : `Overall (${st.current || 0}/${st.total || 1})`}
                         </span>
                         <span className="flex items-center gap-2 shrink-0">
-                          <span className="text-slate-300 font-semibold">⏱️ {fmtEta(getLaneElapsedSec(st))}</span>
+                          <LiveElapsedTimer st={st} className="text-slate-300 font-semibold" />
                           <span className="text-cyan-300 font-bold">ETA {fmtEta(st.eta_seconds)}</span>
                         </span>
                       </div>
@@ -20671,7 +22030,7 @@ export default function App() {
                             ↳ {subDisplayName} ({Number(st.sub_current || 0).toLocaleString()}/{Number(st.sub_total).toLocaleString()} Cards)
                           </span>
                           <span className="flex items-center gap-2 shrink-0">
-                            {getSubElapsedSec(st) > 0 && <span className="text-amber-200/80">⏱️ {fmtEta(getSubElapsedSec(st))}</span>}
+                            <LiveElapsedTimer st={st} isSub={true} hideWhenZero={true} className="text-amber-200/80" />
                             <span className="font-bold">ETA {fmtEta(st.sub_eta_seconds)}</span>
                           </span>
                         </div>
@@ -20857,7 +22216,7 @@ export default function App() {
                 <div className="space-y-1.5 min-w-0">
                   <div className="flex flex-wrap items-center justify-between gap-1 text-[10px] font-mono text-slate-200">
                     <span>{tot > 0 ? `Overall (${proc.toLocaleString()}/${tot.toLocaleString()})` : (t.detail || 'Running...')}</span>
-                    <span className="text-slate-300 font-semibold shrink-0">⏱️ {fmtEta(elapsedSec)}</span>
+                    <LiveElapsedTimer st={t} className="text-slate-300 font-semibold shrink-0" />
                   </div>
                   <div className="w-full h-1.5 bg-slate-900 rounded-full overflow-hidden">
                     <div
@@ -21319,9 +22678,11 @@ export default function App() {
                               <span className="font-mono font-extrabold text-[10px] text-emerald-300 shrink-0">{pct}%</span>
                             )
                           )}
-                          {elapsedSec > 0 && (
-                            <span className={`font-mono text-[10px] shrink-0 ${isPausedInlineTop ? 'text-slate-300' : 'text-cyan-300'}`}>⏱️ {fmtEta(elapsedSec)}</span>
-                          )}
+                          <LiveElapsedTimer
+                            st={t}
+                            hideWhenZero={true}
+                            className={`font-mono text-[10px] shrink-0 ${isPausedInlineTop ? 'text-slate-300' : 'text-cyan-300'}`}
+                          />
                         </button>
                       );
                     })}
@@ -21356,9 +22717,7 @@ export default function App() {
                           </div>
                         )}
                         {!isCompactTopBar && (
-                          <span className="font-mono text-[10px] text-slate-300 shrink-0">
-                            ⏱️ {fmtEta(getLaneElapsedSec(st))}
-                          </span>
+                          <LiveElapsedTimer st={st} className="font-mono text-[10px] text-slate-300 shrink-0" />
                         )}
                         <span className="font-mono text-[10px] text-cyan-300 font-bold shrink-0">
                           ETA {fmtEta(st.eta_seconds)}
@@ -21400,26 +22759,22 @@ export default function App() {
                 ⏳ {restartStatusMsg || 'Restarting server...'}
               </span>
             )}
-            <button
-              type="button"
-              onClick={() => {
-                if (!devMode) toggleDevMode(true);
-                setActivePage('dev_tools');
-              }}
-              title={devMode ? 'Open Developer Tools & Inventory Integrity Auditor' : 'Enable Dev Mode & Open Developer Tools'}
-              className={`h-10 px-2.5 rounded-2xl border text-xs font-bold flex items-center gap-1 transition ${
-                activePage === 'dev_tools' && devMode
-                  ? 'bg-fuchsia-700/90 border-fuchsia-400 text-white shadow'
-                  : devMode
-                  ? 'bg-fuchsia-950/80 hover:bg-fuchsia-900 border-fuchsia-600/70 text-fuchsia-200'
-                  : 'bg-slate-800/75 hover:bg-slate-700 border-slate-700 text-slate-400 hover:text-fuchsia-200'
-              }`}
-            >
-              <span>🧪</span>
-              {devMode && <span className="hidden xl:inline text-[11px]">Dev</span>}
-            </button>
+            {devMode && (
+              <button
+                type="button"
+                onClick={() => setActivePage('dev_tools')}
+                title="Open Developer Tools & Inventory Integrity Auditor"
+                className={`h-10 px-2.5 rounded-2xl border text-xs font-bold flex items-center gap-1 transition ${
+                  activePage === 'dev_tools'
+                    ? 'bg-fuchsia-700/90 border-fuchsia-400 text-white shadow'
+                    : 'bg-fuchsia-950/80 hover:bg-fuchsia-900 border-fuchsia-600/70 text-fuchsia-200'
+                }`}
+              >
+                <span className="text-[11px]">🧪 Dev</span>
+              </button>
+            )}
             <CleanShutdownButton pushNotification={pushNotification} compact={true} />
-            <div ref={notifContainerRef} className="relative">
+            <div ref={notifContainerRef}>
               <button
                 onClick={() => setShowNotifPopup(!showNotifPopup)}
                 className="relative w-10 h-10 rounded-2xl bg-slate-800/90 hover:bg-slate-700 border border-slate-700 text-lg flex items-center justify-center shadow transition hover:scale-105"
@@ -21432,8 +22787,16 @@ export default function App() {
                   </span>
                 )}
               </button>
-              {showNotifPopup && (
-                <div className="absolute right-0 mt-2 w-96 bg-slate-900/95 backdrop-blur-xl border border-slate-700 rounded-2xl shadow-2xl z-50 overflow-hidden">
+              <FloatingPortalPopover
+                open={showNotifPopup}
+                onClose={() => setShowNotifPopup(false)}
+                anchorRef={notifContainerRef}
+                align="right"
+                minWidth={384}
+                maxWidth={420}
+                preferredMaxHeight={420}
+                className="w-96 bg-slate-900/95 backdrop-blur-xl border border-slate-700 rounded-2xl shadow-2xl overflow-hidden"
+              >
                   <div className="p-3 border-b border-slate-800 flex items-center justify-between">
                     <span className="text-xs font-bold text-white">🔔 Notifications ({notifications.length})</span>
                     <div className="flex items-center gap-2">
@@ -21496,8 +22859,7 @@ export default function App() {
                       })
                     )}
                   </div>
-                </div>
-              )}
+              </FloatingPortalPopover>
             </div>
 
             {setCart.length > 0 && (
@@ -22418,7 +23780,7 @@ export default function App() {
                               <div className="flex items-center justify-between gap-2 text-[10.5px] font-mono text-slate-400">
                                 <span className="truncate">{st.current_item || st.status || 'Running...'}</span>
                                 <span className="shrink-0 text-cyan-300">
-                                  ⏱️ {fmtEta(getLaneElapsedSec(st))} • ETA {fmtEta(st.eta_seconds)}
+                                  <LiveElapsedTimer st={st} suffix={` • ETA ${fmtEta(st.eta_seconds)}`} />
                                 </span>
                               </div>
                             </button>
@@ -23039,7 +24401,7 @@ export default function App() {
                             </thead>
                             <tbody className="divide-y divide-slate-800/80">
                               {pageSliceBatch.map((c) => {
-                                const isSel = batchSelectedSkus.includes(c.SKU);
+                                const isSel = batchSelectedSkuSet.has(c.SKU);
                                 const isDirty = !!batchDraftEdits[c.SKU];
                                 const tier = parseCardIdTier(c);
                                 const rowBatch = c._BatchName || currentBatchObj.batchName;
@@ -23214,8 +24576,70 @@ export default function App() {
                   return false;
                 });
 
-              const handleDdReprocess = (skuVal, lockedSetVal) =>
-                triggerBatchCardsReprocess(ddCardBatch, [skuVal], lockedSetVal || '');
+              const handleDdDeleteMultifeed = (cObj) => {
+                if (!cObj?.SKU) return Promise.resolve(false);
+                const bn = cObj._BatchName || currentBatchObj.batchName;
+                const targetSku = cObj.SKU;
+                // Optimistically remove multifeed card from local batch state & advance cleanly
+                setBatchSelectedSkus((prev) => prev.filter((s) => s !== targetSku));
+                setBatchDraftEdits((prev) => { const cp = { ...prev }; delete cp[targetSku]; return cp; });
+                setBatches((prev) =>
+                  prev.map((b) => {
+                    if (b.batchName !== bn) return b;
+                    const nextCards = (b.cards || []).filter((x) => x.SKU !== targetSku);
+                    return {
+                      ...b,
+                      cards: nextCards,
+                      cardCount: nextCards.length,
+                      needsReviewCount: nextCards.filter((x) => String(x.Needs_Review).toLowerCase() === 'true').length,
+                    };
+                  })
+                );
+                setDeepDiveIdx((idx) => Math.max(0, Math.min(idx, Math.max(0, ddSearched.length - 2))));
+                return fetch(`${API_ORIGIN}/api/review/delete-multifeed`, {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({ batch_name: bn, sku: targetSku }),
+                })
+                  .then((r) => r.json())
+                  .then((res) => {
+                    if (res?.success || res?.ok) {
+                      if (Array.isArray(res.cards)) {
+                        setBatches((prev) =>
+                          prev.map((b) =>
+                            b.batchName === bn
+                              ? {
+                                  ...b,
+                                  cards: res.cards.map((x) => ({ ...x, _BatchName: bn })),
+                                  cardCount: res.cards.length,
+                                  needsReviewCount: res.cards.filter((x) => String(x.Needs_Review).toLowerCase() === 'true').length,
+                                }
+                              : b
+                          )
+                        );
+                      } else {
+                        loadBatchesFromDisk(activeBatchName || bn);
+                      }
+                      const qCnt = Array.isArray(res.quarantined_files) ? res.quarantined_files.length : 0;
+                      pushNotification(
+                        `🗑️ Multifeed Deleted (SKU ${targetSku})`,
+                        `Quarantined ${qCnt || 'scan'} file(s) from '${bn}' (${res.remaining_count ?? 'updated'} remaining).`,
+                        'Batch',
+                        'warning',
+                        { toastOnly: true }
+                      );
+                      return true;
+                    }
+                    loadBatchesFromDisk(activeBatchName || bn);
+                    pushNotification('Delete Multifeed Failed', res?.error || 'Could not delete multifeed card.', 'Batch', 'error');
+                    return false;
+                  })
+                  .catch((err) => {
+                    loadBatchesFromDisk(activeBatchName || bn);
+                    pushNotification('Delete Multifeed Error', err?.message || 'Request failed.', 'Batch', 'error');
+                    return false;
+                  });
+              };
 
               const handleDdDelete = (cObj) => {
                 const bn = cObj._BatchName || currentBatchObj.batchName;
@@ -23298,6 +24722,7 @@ export default function App() {
                         pushNotification={pushNotification}
                         setLiveLanes={setLiveLanes}
                         setLiveLogs={setLiveLogs}
+                        onDeleteMultifeed={handleDdDeleteMultifeed}
                       />
                       <GradingDeepDiveStudio
                         key={`batch-gdd-${ddCardBatch}-${ddCard.SKU}-${batchImgBust}`}
@@ -23317,7 +24742,7 @@ export default function App() {
                         }))}
                         onSelectCardIndex={(idx) => setDeepDiveIdx(idx)}
                         onRotateSide={handleDdRotate}
-                        onReprocess={() => handleDdReprocess(ddCard.SKU, ddCard.Set)}
+                        onReprocess={() => triggerBatchCardsReprocess(ddCardBatch, [ddCard.SKU], ddCard.Set || '')}
                         onCardUpdated={(res) => {
                           if (Array.isArray(res?.cards)) {
                             setBatches((prev) => prev.map((b) => (b.batchName === ddCardBatch ? { ...b, cards: res.cards.map((x) => ({ ...x, _BatchName: ddCardBatch })) } : b)));
@@ -23375,9 +24800,68 @@ export default function App() {
               const gSlice = searchedGuided.slice((gSafePage - 1) * guidedPageSize, gSafePage * guidedPageSize);
               const dirtyGuidedSkus = Object.keys(batchDraftEdits).filter((k) => gPool.some((c) => c.SKU === k));
 
-              const goGuidedPage = (nextPg) => {
-                setGuidedPage(Math.max(1, Math.min(gTotalPages, nextPg)));
-                if (mainScrollRef.current) mainScrollRef.current.scrollTo({ top: 0, behavior: 'smooth' });
+              const handleDeleteGuidedMultifeed = (cObj) => {
+                if (!cObj?.SKU) return Promise.resolve(false);
+                const bn = cObj._BatchName || currentBatchObj.batchName;
+                const targetSku = cObj.SKU;
+                // Optimistically remove card from local batch state immediately so Guided Review advances seamlessly
+                setBatchSelectedSkus((prev) => prev.filter((s) => s !== targetSku));
+                setBatchDraftEdits((prev) => { const cp = { ...prev }; delete cp[targetSku]; return cp; });
+                setBatches((prev) =>
+                  prev.map((b) => {
+                    if (b.batchName !== bn) return b;
+                    const nextCards = (b.cards || []).filter((x) => x.SKU !== targetSku);
+                    return {
+                      ...b,
+                      cards: nextCards,
+                      cardCount: nextCards.length,
+                      needsReviewCount: nextCards.filter((x) => String(x.Needs_Review).toLowerCase() === 'true').length,
+                    };
+                  })
+                );
+                return fetch(`${API_ORIGIN}/api/review/delete-multifeed`, {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({ batch_name: bn, sku: targetSku }),
+                })
+                  .then((r) => r.json())
+                  .then((res) => {
+                    if (res?.success || res?.ok) {
+                      if (Array.isArray(res.cards)) {
+                        setBatches((prev) =>
+                          prev.map((b) =>
+                            b.batchName === bn
+                              ? {
+                                  ...b,
+                                  cards: res.cards.map((x) => ({ ...x, _BatchName: bn })),
+                                  cardCount: res.cards.length,
+                                  needsReviewCount: res.cards.filter((x) => String(x.Needs_Review).toLowerCase() === 'true').length,
+                                }
+                              : b
+                          )
+                        );
+                      } else {
+                        loadBatchesFromDisk(activeBatchName || bn);
+                      }
+                      const qCnt = Array.isArray(res.quarantined_files) ? res.quarantined_files.length : 0;
+                      pushNotification(
+                        `🗑️ Multifeed Deleted (SKU ${targetSku})`,
+                        `Quarantined ${qCnt || 'scan'} file(s) from '${bn}' (${res.remaining_count ?? 'updated'} remaining).`,
+                        'Batch',
+                        'warning',
+                        { toastOnly: true }
+                      );
+                      return true;
+                    }
+                    loadBatchesFromDisk(activeBatchName || bn);
+                    pushNotification('Delete Multifeed Failed', res?.error || 'Could not delete multifeed card.', 'Batch', 'error');
+                    return false;
+                  })
+                  .catch((err) => {
+                    loadBatchesFromDisk(activeBatchName || bn);
+                    pushNotification('Delete Multifeed Error', err?.message || 'Request failed.', 'Batch', 'error');
+                    return false;
+                  });
               };
 
               const handleDeleteGuidedCard = (cObj) => {
@@ -23513,6 +24997,7 @@ export default function App() {
                         onDraftChange={(nextCard) => setBatchDraftEdits((p) => ({ ...p, [card.SKU]: nextCard }))}
                         onReprocessOne={(skuVal, lockedSetVal) => triggerBatchCardsReprocess(cBatch, [skuVal], lockedSetVal || '')}
                         onDeleteOne={handleDeleteGuidedCard}
+                        onDeleteMultifeed={handleDeleteGuidedMultifeed}
                         onReplaceImages={(cObj) => setReplaceImgTarget({
                           type: 'batch',
                           batchName: cBatch,
@@ -23626,9 +25111,9 @@ export default function App() {
                         Showing {((gSafePage - 1) * guidedPageSize + 1).toLocaleString()}–{Math.min(searchedGuided.length, gSafePage * guidedPageSize).toLocaleString()} of {searchedGuided.length.toLocaleString()} review card(s)
                       </span>
                       <div className="flex flex-wrap items-center gap-2">
-                        <button onClick={() => goGuidedPage(gSafePage - 1)} disabled={gSafePage <= 1} className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 disabled:opacity-40 font-bold">◀ Prev Page</button>
+                        <button onClick={() => { setGuidedPage(Math.max(1, gSafePage - 1)); if (mainScrollRef.current) mainScrollRef.current.scrollTo({ top: 0, behavior: 'smooth' }); }} disabled={gSafePage <= 1} className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 disabled:opacity-40 font-bold">◀ Prev Page</button>
                         <span className="font-mono text-white px-2">Page {gSafePage} / {gTotalPages}</span>
-                        <button onClick={() => goGuidedPage(gSafePage + 1)} disabled={gSafePage >= gTotalPages} className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 disabled:opacity-40 font-bold">Next Page ▶</button>
+                        <button onClick={() => { setGuidedPage(Math.min(gTotalPages, gSafePage + 1)); if (mainScrollRef.current) mainScrollRef.current.scrollTo({ top: 0, behavior: 'smooth' }); }} disabled={gSafePage >= gTotalPages} className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 disabled:opacity-40 font-bold">Next Page ▶</button>
                         <button onClick={() => mainScrollRef.current && mainScrollRef.current.scrollTo({ top: 0, behavior: 'smooth' })} className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-sky-300 font-semibold">▲ Top</button>
                       </div>
                     </div>
@@ -23676,7 +25161,7 @@ export default function App() {
                     <button onClick={() => setShowManualAddInv(!showManualAddInv)} className="px-2.5 py-1.5 rounded-xl bg-emerald-950/80 hover:bg-emerald-900 border border-emerald-700 text-emerald-200 font-bold text-xs">
                       {showManualAddInv ? '▲ Close Manual Entry' : '➕ Add Card'}
                     </button>
-                    <div ref={invEditMenuRef} className="relative">
+                    <div ref={invEditMenuRef}>
                       <button
                         type="button"
                         disabled={selectedInvSkus.length === 0}
@@ -23692,8 +25177,16 @@ export default function App() {
                         <span>✏️ Edit ({selectedInvSkus.length})</span>
                         {selectedInvSkus.length > 1 && <span className="text-[10px]">▾</span>}
                       </button>
-                      {showInvEditMenu && selectedInvSkus.length > 1 && (
-                        <div className="absolute right-0 mt-1.5 w-64 bg-slate-900/95 backdrop-blur-xl border border-slate-700 rounded-2xl shadow-2xl p-1.5 z-50 space-y-1">
+                      <FloatingPortalPopover
+                        open={showInvEditMenu && selectedInvSkus.length > 1}
+                        onClose={() => setShowInvEditMenu(false)}
+                        anchorRef={invEditMenuRef}
+                        align="right"
+                        minWidth={264}
+                        maxWidth={320}
+                        preferredMaxHeight={320}
+                        className="w-64 bg-slate-900/95 backdrop-blur-xl border border-slate-700 rounded-2xl shadow-2xl p-1.5 space-y-1"
+                      >
                           <button
                             type="button"
                             onClick={() => openInventoryEditorForSkus(selectedInvSkus, 'individual')}
@@ -23719,8 +25212,7 @@ export default function App() {
                             <div className="text-xs font-bold text-amber-200">📋 Bulk Edit ({selectedInvSkus.length} SKUs)</div>
                             <div className="text-[10px] text-slate-400">Selectively apply shared Set, Subset, Status, Hold Tag or Prices to all {selectedInvSkus.length} cards</div>
                           </button>
-                        </div>
-                      )}
+                      </FloatingPortalPopover>
                     </div>
                     <button
                       type="button"
@@ -23809,8 +25301,16 @@ export default function App() {
                       <select value={manualCard.Set} onChange={(e) => setManualCard({ ...manualCard, Set: e.target.value })} className="md:col-span-2 bg-slate-950 border border-slate-700 rounded-lg px-2 py-1.5 text-xs">
                         {dynamicSetsNewestFirst.map((s) => <option key={s}>{s}</option>)}
                       </select>
-                      <input list="manual-subsets-datalist" value={manualCard.Subset} onChange={(e) => setManualCard({ ...manualCard, Subset: e.target.value })} placeholder="Subset (Base)" className="bg-slate-950 border border-slate-700 rounded-lg px-2 py-1.5 text-xs" />
-                      <datalist id="manual-subsets-datalist">{manualSubsets.slice(0, 250).map((s) => <option key={s} value={s} />)}</datalist>
+                      <PortalAutocompleteInput
+                        value={manualCard.Subset}
+                        options={manualSubsets}
+                        onChange={(nextVal) => setManualCard({ ...manualCard, Subset: nextVal })}
+                        onSelectOption={(pickedSub) => setManualCard({ ...manualCard, Subset: pickedSub })}
+                        placeholder="Subset (Base)"
+                        inputClassName="w-full bg-slate-950 border border-slate-700 rounded-lg px-2 py-1.5 text-xs"
+                        minWidth={240}
+                        maxWidth={440}
+                      />
                       <input
                         value={manualCard.CardNumber}
                         onChange={(e) => setManualCard({ ...manualCard, CardNumber: e.target.value })}
@@ -23908,13 +25408,8 @@ export default function App() {
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-800/70">
-                      {(() => {
-                        const effInvSize = effectivePageSize(invPageSize, filteredInventory.length);
-                        const invTotP = Math.max(1, Math.ceil(filteredInventory.length / effInvSize));
-                        const safeInvP = Math.min(invPage, invTotP);
-                        return filteredInventory.slice((safeInvP - 1) * effInvSize, safeInvP * effInvSize);
-                      })().map((card) => {
-                        const isSel = selectedInvSkus.includes(card.SKU);
+                      {pagedInventoryRows.map((card) => {
+                        const isSel = selectedInvSkuSet.has(card.SKU);
                         return (
                           <tr key={card.SKU} className={isSel ? 'bg-cyan-950/35' : 'hover:bg-slate-800/40'}>
                             <td className="p-1.5"><input type="checkbox" checked={isSel} onChange={() => setSelectedInvSkus((p) => (p.includes(card.SKU) ? p.filter((x) => x !== card.SKU) : [...p, card.SKU]))} /></td>
@@ -24353,10 +25848,16 @@ export default function App() {
                                   {fld.options.map((o) => <option key={o} value={o}>{o}</option>)}
                                 </select>
                               ) : fld.type === 'set' ? (
-                                <>
-                                  <input list="bulk-sets-list" value={bulkEditVals.Set ?? ''} onChange={(e) => setBulkField('Set', e.target.value)} className="w-full bg-slate-900 border border-slate-700 rounded-lg px-2 py-1.5 text-xs" />
-                                  <datalist id="bulk-sets-list">{dynamicSetsNewestFirst.map((s) => <option key={s} value={s} />)}</datalist>
-                                </>
+                                <PortalAutocompleteInput
+                                  value={bulkEditVals.Set ?? ''}
+                                  options={dynamicSetsNewestFirst}
+                                  onChange={(nextVal) => setBulkField('Set', nextVal)}
+                                  onSelectOption={(pickedSet) => setBulkField('Set', pickedSet)}
+                                  placeholder="Select or type Set..."
+                                  inputClassName="w-full bg-slate-900 border border-slate-700 rounded-lg px-2 py-1.5 text-xs"
+                                  minWidth={280}
+                                  maxWidth={500}
+                                />
                               ) : (
                                 <input type={fld.type} step={fld.type === 'number' ? '0.25' : undefined} value={bulkEditVals[fld.key] ?? ''} onChange={(e) => setBulkField(fld.key, e.target.value)} className="w-full bg-slate-900 border border-slate-700 rounded-lg px-2 py-1.5 text-xs font-mono" />
                               )}
@@ -24792,6 +26293,7 @@ export default function App() {
                           {Object.entries(LABEL_TEMPLATES).map(([k, v]) => <option key={k} value={k}>{k} — {v.name}</option>)}
                         </select>
                         <button
+                          ref={labelGearBtnRef}
                           type="button"
                           onClick={() => setShowLabelSettingsGear((v) => !v)}
                           title="Printer X/Y Offset Calibration & Cell Outline Settings"
@@ -24807,8 +26309,16 @@ export default function App() {
                           )}
                         </button>
                       </div>
-                      {showLabelSettingsGear && (
-                        <div className="p-2.5 bg-slate-950/90 border border-cyan-500/35 rounded-xl space-y-2 text-xs">
+                      <FloatingPortalPopover
+                        open={showLabelSettingsGear}
+                        onClose={() => setShowLabelSettingsGear(false)}
+                        anchorRef={labelGearBtnRef}
+                        align="right"
+                        minWidth={290}
+                        maxWidth={340}
+                        preferredMaxHeight={280}
+                        className="p-2.5 bg-slate-950/95 border border-cyan-500/45 rounded-xl shadow-2xl space-y-2 text-xs"
+                      >
                           <div className="flex items-center justify-between">
                             <span className="text-[11px] font-bold text-cyan-300">⚙️ Printer Offset Calibration</span>
                             <button
@@ -24827,8 +26337,7 @@ export default function App() {
                             <input type="checkbox" checked={labelDrawOutlines} onChange={(e) => setLabelDrawOutlines(e.target.checked)} />
                             Draw faint sticker cell outlines on production PDF
                           </label>
-                        </div>
-                      )}
+                      </FloatingPortalPopover>
                     </div>
 
                     {/* 2. INTAKE BATCH + BATCH/REPRINT MODE + ADDITIVE REPRINT INPUT */}
@@ -25798,17 +27307,11 @@ export default function App() {
                     </thead>
                     <tbody className="divide-y divide-slate-800">
                       {(chkData.rows || []).map((r, i) => (
-                        <tr key={i} className="hover:bg-slate-800/40">
-                          <td className="p-2">{r.Set}</td>
-                          <td className="p-2 font-semibold">{r.Subset}</td>
-                          <td className="p-2 font-mono">#{r['Card Number']}</td>
-                          <td className="p-2 font-bold text-white">{r.Player}</td>
-                          <td className="p-2 text-slate-300">{r.Team}</td>
-                          <td className="p-2"><AttributeBadges attributesStr={r.Attributes} glossary={chkData.glossary} /></td>
-                          <td className="p-2 font-mono text-amber-300">{r.TCDB_CID ? `TCDB${r.TCDB_CID}` : '—'}</td>
-                          <td className="p-2">{String(r.Front_Downloaded).toLowerCase() === 'yes' ? '✅' : '—'}</td>
-                          <td className="p-2">{String(r.Back_Downloaded).toLowerCase() === 'yes' ? '✅' : '—'}</td>
-                        </tr>
+                        <MemoChecklistTableRow
+                          key={`${r.Set || ''}-${r.Subset || ''}-${r['Card Number'] || ''}-${i}`}
+                          row={r}
+                          glossary={chkData.glossary}
+                        />
                       ))}
                     </tbody>
                   </table>
@@ -28072,11 +29575,16 @@ export default function App() {
                                     <td className="p-1.5"><input value={expenseRowDraft.Vendor || ''} onChange={(e) => setExpenseRowDraft({ ...expenseRowDraft, Vendor: e.target.value })} placeholder="Vendor" className="w-28 bg-slate-950 border border-amber-600/70 rounded-lg px-1.5 py-1" /></td>
                                     <td className="p-1.5"><input value={expenseRowDraft.Description || ''} onChange={(e) => setExpenseRowDraft({ ...expenseRowDraft, Description: e.target.value })} placeholder="Description" className="w-48 bg-slate-950 border border-amber-600/70 rounded-lg px-1.5 py-1" /></td>
                                     <td className="p-1.5">
-                                      <input list="exp-set-scope-list" value={expenseRowDraft['Set Scope'] || ''} onChange={(e) => setExpenseRowDraft({ ...expenseRowDraft, 'Set Scope': e.target.value })} className="w-44 bg-slate-950 border border-amber-600/70 rounded-lg px-1.5 py-1" />
-                                      <datalist id="exp-set-scope-list">
-                                        <option value="All Sets (Global Overhead)" />
-                                        {dynamicSetsNewestFirst.map((s) => <option key={s} value={s} />)}
-                                      </datalist>
+                                      <PortalAutocompleteInput
+                                        value={expenseRowDraft['Set Scope'] || ''}
+                                        options={['All Sets (Global Overhead)', ...dynamicSetsNewestFirst]}
+                                        onChange={(nextVal) => setExpenseRowDraft({ ...expenseRowDraft, 'Set Scope': nextVal })}
+                                        onSelectOption={(pickedScope) => setExpenseRowDraft({ ...expenseRowDraft, 'Set Scope': pickedScope })}
+                                        placeholder="Set Scope..."
+                                        inputClassName="w-44 bg-slate-950 border border-amber-600/70 rounded-lg px-1.5 py-1"
+                                        minWidth={260}
+                                        maxWidth={480}
+                                      />
                                     </td>
                                     <td className="p-1.5 text-right"><input type="number" step="0.01" value={expenseRowDraft.Cost || '0.00'} onChange={(e) => setExpenseRowDraft({ ...expenseRowDraft, Cost: e.target.value })} className="w-24 bg-slate-950 border border-emerald-600 rounded-lg px-1.5 py-1 font-mono text-right" /></td>
                                     <td className="p-1.5 text-right">
@@ -29970,11 +31478,23 @@ export default function App() {
                     onAuditData={setDevAuditData}
                   />
 
+                  {/* SECTION 1B: MASTER CHECKLIST POISON-PILL CLEANUP & QUARANTINE */}
+                  <DevToolsChecklistCleanupPanel
+                    skin={skin}
+                    pushNotification={pushNotification}
+                    onChecklistCleaned={() => {
+                      fetchFilteredChecklists();
+                      refreshAllHubData('', { preserveChecklist: false });
+                    }}
+                  />
+
                   {/* SECTION 2: MEMORY & CACHE / SHUTDOWN */}
                   <DevToolsMemoryAndShutdownPanel
                     skin={skin}
                     pushNotification={pushNotification}
                     onRunDevAction={runDevAction}
+                    activePage={activePage}
+                    devMode={devMode}
                   />
 
                   {/* SECTION 3: ORPHAN & PROTOTYPE CLEANUP */}

@@ -12,8 +12,8 @@ Follow these rules strictly on every task in this workspace (`C:\Tabulas Card Hu
 - During live browser checks on `http://localhost:5000`, **NEVER** click Commit, Clear, Delete, Save, Reset, or trigger destructive endpoints.
 
 ## 2. External Web & TCDB Rate-Limit Protection
-- **NEVER** launch live TCDB scrapers, TCDB directory crawls, SportsCardsPro comps, or external web scraping jobs during audits or automated tests.
-- Never open `tcdb.com` in the browser subagent (Cloudflare ~25 req/min IP limit).
+##- **NEVER** launch live TCDB scrapers, TCDB directory crawls, SportsCardsPro comps, or external web scraping jobs during audits or automated tests.
+##- Never open `tcdb.com` in the browser subagent (Cloudflare ~25 req/min IP limit).
 
 ## 3. Architecture & Runtime Invariants
 - **Python Environment:** Always execute Python using `C:\Users\micha\tabulas_env\Scripts\python.exe` (or `C:\Tabulas Card Hub\.venv\Scripts\python.exe` if present).

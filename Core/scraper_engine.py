@@ -5068,6 +5068,16 @@ def sync_set_library_download_status(
         master_df = pd.concat(dfs_all, ignore_index=True).drop_duplicates(
             subset=["Set", "Subset", "Card Number", "Player", "TCDB_CID"], keep="first"
         )
+        try:
+            from Core.checklist_cleaner import apply_auto_clean_to_dataframe
+
+            master_df, _ = apply_auto_clean_to_dataframe(
+                master_df,
+                quarantine_path=CHECKLIST_PATH.parent / "Master_Checklist_Quarantine.csv",
+                log_fn=log_msg,
+            )
+        except Exception as _ac_err:
+            log_msg(f"  [!] Auto-clean skipped during Master_Checklist rebuild: {_ac_err}")
         with interprocess_file_lock(CHECKLIST_PATH.with_suffix(".csv.lock")):
             atomic_write_bytes(
                 CHECKLIST_PATH,
@@ -5499,6 +5509,17 @@ def _merge_set_checklist_into_master(set_df: pd.DataFrame, checklist_set_name: s
                 merged_master = pd.concat([other_sets_df, set_df], ignore_index=True) if not other_sets_df.empty else set_df
         else:
             merged_master = set_df
+
+        try:
+            from Core.checklist_cleaner import apply_auto_clean_to_dataframe
+
+            merged_master, _ = apply_auto_clean_to_dataframe(
+                merged_master,
+                quarantine_path=CHECKLIST_PATH.parent / "Master_Checklist_Quarantine.csv",
+                log_fn=log_msg,
+            )
+        except Exception as _ac_err:
+            log_msg(f"  [!] Auto-clean skipped during Master_Checklist merge: {_ac_err}")
 
         atomic_write_bytes(
             CHECKLIST_PATH,

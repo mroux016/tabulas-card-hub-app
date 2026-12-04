@@ -5,6 +5,7 @@ import io
 import json
 import os
 import re
+import shutil
 import threading
 from datetime import datetime
 from pathlib import Path
@@ -1353,3 +1354,255 @@ def scan_commit_phase2_jobs(cache_system_dir: Path, limit: int = 20) -> list[dic
             "committed_sets": list(raw.get("committed_sets") or []),
         })
     return jobs
+
+
+def _is_path_within_roots(candidate: Path, roots: list[Path]) -> bool:
+    try:
+        cand_res = candidate.resolve()
+    except OSError:
+        return False
+    for r in roots:
+        try:
+            if cand_res.is_relative_to(r.resolve()):
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def _fallback_quarantine_or_delete_files(
+    raw_paths: list[Path],
+    batch_name: str,
+    *,
+    permanent_delete: bool = False,
+    quarantine_root: Path,
+) -> dict[str, Any]:
+    quarantined: list[str] = []
+    deleted: list[str] = []
+    dest_dir = quarantine_root / batch_name
+    if not permanent_delete:
+        dest_dir.mkdir(parents=True, exist_ok=True)
+    for src in raw_paths:
+        if not src.exists() or not src.is_file():
+            continue
+        if permanent_delete:
+            try:
+                src.unlink(missing_ok=True)
+                deleted.append(str(src))
+            except OSError:
+                pass
+        else:
+            target = dest_dir / src.name
+            if target.exists():
+                stem, suf = src.stem, src.suffix
+                idx = 1
+                while target.exists():
+                    target = dest_dir / f"{stem}__{idx}{suf}"
+                    idx += 1
+            try:
+                shutil.move(str(src), str(target))
+                quarantined.append(str(target))
+            except OSError:
+                pass
+    return {
+        "quarantined_files": quarantined,
+        "deleted_files": deleted,
+    }
+
+
+def delete_multifeed_from_batch(
+    batches_dir: Path,
+    batch_name: str,
+    sku: str,
+    *,
+    permanent_delete: bool = False,
+    allowed_raw_roots: Optional[list[Path]] = None,
+) -> tuple[int, dict[str, Any]]:
+    """
+    Removes a multifeed-flagged `sku` from `<batches_dir>/<batch_name>/Batch_Inventory_Manifest.csv`
+    and `batch_items_metadata.json`, quarantining (into `<batches_dir>/_Quarantine_Multifeeds/<batch_name>/`)
+    or deleting (when `permanent_delete=True`) associated batch/preview/raw image files.
+    """
+    b_name = str(batch_name or "").strip()
+    sku_s = str(sku or "").strip()
+    if not b_name or not sku_s:
+        return 400, {
+            "ok": False,
+            "success": False,
+            "error": "Both 'batch_name' and 'sku' are required.",
+        }
+
+    batches_root = Path(batches_dir)
+    b_dir = batches_root / b_name
+    try:
+        if not b_dir.resolve().is_relative_to(batches_root.resolve()):
+            return 403, {"ok": False, "success": False, "error": "Invalid batch path."}
+    except OSError:
+        return 400, {"ok": False, "success": False, "error": "Invalid batch path."}
+
+    man_p = b_dir / "Batch_Inventory_Manifest.csv"
+    if not b_dir.is_dir() or not man_p.is_file():
+        return 404, {
+            "ok": False,
+            "success": False,
+            "error": f"Batch manifest not found for '{b_name}'.",
+        }
+
+    raw_roots = [b_dir]
+    for r in allowed_raw_roots or []:
+        if r is not None:
+            raw_roots.append(Path(r))
+
+    meta_lock = (b_dir / "batch_items_metadata.json").with_suffix(".json.lock")
+    with _get_batch_lock(b_dir), interprocess_file_lock(meta_lock):
+        fieldnames, rows = read_manifest_csv_rows(man_p)
+        sku_up = sku_s.upper()
+        matched_rows = [r for r in rows if str(r.get("SKU") or "").strip().upper() == sku_up]
+        if not matched_rows:
+            return 404, {
+                "ok": False,
+                "success": False,
+                "error": f"SKU '{sku_s}' not found in batch '{b_name}'.",
+            }
+        kept_rows = [r for r in rows if str(r.get("SKU") or "").strip().upper() != sku_up]
+
+        items_meta = load_batch_items_metadata(b_dir)
+        m_entry = None
+        for k_m in list(items_meta.keys()):
+            if str(k_m).strip().upper() == sku_up:
+                m_entry = items_meta.pop(k_m)
+                break
+
+        # Collect paths still referenced by remaining items so shared raw files aren't removed
+        remaining_raw_refs: set[Path] = set()
+        for rem_val in items_meta.values():
+            if not isinstance(rem_val, dict):
+                continue
+            for rk in ("raw_front_path", "raw_back_path"):
+                rv = str(rem_val.get(rk) or "").strip()
+                if rv:
+                    try:
+                        remaining_raw_refs.add(Path(rv).resolve())
+                    except OSError:
+                        pass
+
+        candidate_paths: list[Path] = []
+        seen_resolved: set[Path] = set()
+
+        def _add_candidate(cand: Optional[Path], *, check_raw_ref: bool = False) -> None:
+            if cand is None:
+                return
+            try:
+                res_p = cand.resolve()
+            except OSError:
+                return
+            if not cand.is_file():
+                return
+            if not _is_path_within_roots(cand, raw_roots):
+                return
+            if check_raw_ref and res_p in remaining_raw_refs:
+                return
+            if res_p not in seen_resolved:
+                seen_resolved.add(res_p)
+                candidate_paths.append(cand)
+
+        for trow in matched_rows:
+            for col_f in ("Front_File", "Back_File", "Corners_File"):
+                fn = str(trow.get(col_f) or "").strip()
+                if fn:
+                    _add_candidate(b_dir / fn)
+
+        sku_file_re = re.compile(
+            rf"(?:_\[{re.escape(sku_up)}\]_|(?:^|_){re.escape(sku_up)}_)(?:F|B|C)\.[A-Za-z0-9]+$",
+            re.IGNORECASE,
+        )
+        for scan_dir in (b_dir, b_dir / "_previews"):
+            if not scan_dir.is_dir():
+                continue
+            for fp in scan_dir.iterdir():
+                if fp.is_file() and sku_file_re.search(fp.name):
+                    _add_candidate(fp)
+
+        if isinstance(m_entry, dict):
+            for pk in ("preview_f_path", "preview_b_path", "deferred_front_file", "deferred_back_file"):
+                pv = str(m_entry.get(pk) or "").strip()
+                if pv:
+                    p_cand = Path(pv) if Path(pv).is_absolute() else (b_dir / pv.lstrip("/\\"))
+                    _add_candidate(p_cand)
+            for rk in ("raw_front_path", "raw_back_path"):
+                rv = str(m_entry.get(rk) or "").strip()
+                if rv:
+                    p_cand = Path(rv) if Path(rv).is_absolute() else (b_dir / rv.lstrip("/\\"))
+                    _add_candidate(p_cand, check_raw_ref=True)
+
+        quarantine_root = batches_root / "_Quarantine_Multifeeds"
+        q_res: dict[str, Any] = {}
+        try:
+            from Core.multifeed_detector import quarantine_or_delete_multifeed_files
+
+            q_res = quarantine_or_delete_multifeed_files(
+                candidate_paths,
+                b_name,
+                permanent_delete=bool(permanent_delete),
+                quarantine_root=quarantine_root,
+            ) or {}
+        except ImportError:
+            q_res = _fallback_quarantine_or_delete_files(
+                candidate_paths,
+                b_name,
+                permanent_delete=bool(permanent_delete),
+                quarantine_root=quarantine_root,
+            )
+
+        quarantined_files = list(
+            q_res.get("quarantined_files")
+            or q_res.get("moved")
+            or q_res.get("files")
+            or []
+        )
+        deleted_files = list(
+            q_res.get("deleted_files")
+            or q_res.get("deleted")
+            or ([] if not permanent_delete else [])
+        )
+
+        # Update manifest and metadata atomically
+        if not fieldnames:
+            fieldnames = list(matched_rows[0].keys())
+        write_manifest_csv_rows(man_p, fieldnames, kept_rows)
+        save_batch_items_metadata(b_dir, items_meta)
+
+        # Mark .processed_pdfs.json so batch resume won't re-ingest deleted multifeed scans
+        cp_file = b_dir / ".processed_pdfs.json"
+        if cp_file.is_file():
+            try:
+                cp_data = json.loads(cp_file.read_text(encoding="utf-8-sig"))
+                if isinstance(cp_data, dict):
+                    changed_cp = False
+                    for k_pdf, v_sku in list(cp_data.items()):
+                        if str(v_sku).strip().upper() == sku_up:
+                            cp_data[k_pdf] = f"DELETED_MULTIFEED_{sku_s}"
+                            changed_cp = True
+                    if changed_cp:
+                        _fast_atomic_write_bytes(
+                            cp_file,
+                            json.dumps(cp_data, indent=2).encode("utf-8"),
+                        )
+            except Exception:
+                pass
+
+    remaining_cards = [
+        hydrate_card_dict(r, b_name, items_meta.get(str(r.get("SKU") or "").strip()))
+        for r in kept_rows
+    ]
+    return 200, {
+        "ok": True,
+        "success": True,
+        "sku": sku_s,
+        "batch_name": b_name,
+        "permanent_delete": bool(permanent_delete),
+        "quarantined_files": quarantined_files,
+        "deleted_files": deleted_files,
+        "remaining_count": len(kept_rows),
+        "cards": remaining_cards,
+    }

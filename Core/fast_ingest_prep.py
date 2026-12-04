@@ -91,6 +91,7 @@ class FastIngestPrepResult:
     front_aspect_key: str = "portrait"
     back_aspect_key: str = "portrait"
     sub_timings: dict[str, float] = field(default_factory=dict)
+    multifeed_check: dict[str, Any] = field(default_factory=dict)
 
 
 def downscale_pil_max_edge(img: Image.Image, max_edge: int) -> tuple[Image.Image, float]:
@@ -723,6 +724,36 @@ def fast_prepare_card_pair_for_id(
         "back": b_side_geom,
     }
 
+    multifeed_res: dict[str, Any] = {}
+    try:
+        from Core.multifeed_detector import detect_multifeed_pair
+
+        ocr_blob_str: Optional[str] = None
+        if isinstance(ocr_bundle, dict):
+            # Pick ONLY the first non-empty OCR text representation so aliases never double-count!
+            for k_lines in ("full_lines", "lines", "ocr_lines"):
+                v_lines = ocr_bundle.get(k_lines)
+                if isinstance(v_lines, (list, tuple)):
+                    cleaned_lines = [str(x).strip() for x in v_lines if str(x or "").strip()]
+                    if cleaned_lines:
+                        ocr_blob_str = "\n".join(cleaned_lines)
+                        break
+            if not ocr_blob_str:
+                for k_txt in ("raw_text", "full_text", "text"):
+                    v_txt = ocr_bundle.get(k_txt)
+                    if isinstance(v_txt, str) and v_txt.strip():
+                        ocr_blob_str = v_txt.strip()
+                        break
+        multifeed_res = detect_multifeed_pair(
+            f_crop_raw,
+            b_crop_raw,
+            batch_holder_hint=holder_type,
+            back_ocr_text=ocr_blob_str,
+        )
+        batch_geometry["multifeed_check"] = multifeed_res
+    except Exception:
+        multifeed_res = {}
+
     return FastIngestPrepResult(
         front_upright_img=f_up_work,
         back_upright_img=b_up_work,
@@ -745,6 +776,7 @@ def fast_prepare_card_pair_for_id(
             "back_ocr_orient_s": round(t_back_end - t_coarse_end, 4),
             "front_orient_s": round(t_front_end - t_back_end, 4),
         },
+        multifeed_check=multifeed_res,
     )
 
 

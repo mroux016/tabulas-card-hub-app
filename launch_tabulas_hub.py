@@ -10,6 +10,7 @@ import argparse
 import contextlib
 import csv
 import errno
+import hashlib
 import json
 import mimetypes
 import os
@@ -19,6 +20,7 @@ import subprocess
 import sys
 import threading
 import time
+import traceback
 import uuid
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -290,7 +292,7 @@ from Core.config import (
 
 
 def _log_ui_action_to_file(category: str, title: str, message: str = ""):
-    """Auto-appends UI/API actions into `C:\\Tabulas Card Hub\\Logs\\Logs\\YYYYMMDD\\YYYYMMDD_ui_actions.log`."""
+    """Auto-appends UI/API actions into `C:\\Tabulas Card Hub\\Logs\\Logs\\YYYYMMDD\\YYYYMMDD_ui_actions.log` and Master Log."""
     try:
         from datetime import datetime
         day_dir = get_daily_log_dir()
@@ -300,6 +302,320 @@ def _log_ui_action_to_file(category: str, title: str, message: str = ""):
             f.write(f"[{ts}] [{category}] {title} — {message}\n")
     except Exception:
         pass
+    try:
+        from Core.master_logger import log_ui_action
+
+        log_ui_action(f"{category}: {title}", details={"message": message} if message else None)
+    except Exception:
+        pass
+
+
+def _is_benign_socket_disconnect(exc: BaseException | None) -> bool:
+    if exc is None:
+        return False
+    try:
+        from Core.memory_manager import is_benign_socket_disconnect
+
+        return bool(is_benign_socket_disconnect(exc))
+    except Exception:
+        if isinstance(exc, (BrokenPipeError, ConnectionResetError, ConnectionAbortedError)):
+            return True
+        if isinstance(exc, OSError):
+            if getattr(exc, "winerror", None) in (10053, 10054, 10038):
+                return True
+            if getattr(exc, "errno", None) in (errno.EPIPE, errno.ECONNRESET, errno.ECONNABORTED, errno.EBADF):
+                return True
+        return False
+
+
+def _log_master_safe(
+    category: str,
+    message: str,
+    *,
+    level: str = "INFO",
+    extra: dict | None = None,
+    source: str = "hub",
+) -> None:
+    try:
+        from Core.master_logger import log_master_event
+
+        log_master_event(category, message, level=level, extra=extra, source=source)
+    except Exception:
+        pass
+
+
+def _log_http_access_safe(
+    method: str,
+    path: str,
+    status: int,
+    duration_ms: float,
+    *,
+    error_payload=None,
+    client_ip: str = "",
+    query: str = "",
+) -> None:
+    try:
+        from Core.master_logger import log_http_access
+
+        log_http_access(
+            method,
+            path,
+            int(status),
+            float(duration_ms),
+            error_payload=error_payload,
+            client_ip=client_ip,
+            query=query,
+        )
+    except Exception:
+        pass
+
+
+def _log_worker_event_safe(
+    event: str,
+    *,
+    lane: str = "",
+    job_type: str = "",
+    pid: int | None = None,
+    details: dict | None = None,
+) -> None:
+    try:
+        from Core.master_logger import log_worker_event
+
+        log_worker_event(event, lane=lane, job_type=job_type, pid=pid, details=details)
+    except Exception:
+        pass
+
+
+def _log_backend_exception_safe(context: str, exc: BaseException | None = None, *, tb_str: str | None = None) -> None:
+    try:
+        from Core.master_logger import log_backend_exception
+
+        log_backend_exception(context, exc=exc, tb_str=tb_str)
+    except Exception:
+        pass
+
+
+def _log_client_error_safe(payload: dict, *, client_ip: str = "") -> None:
+    try:
+        from Core.master_logger import log_client_error
+
+        log_client_error(payload if isinstance(payload, dict) else {"message": str(payload)}, client_ip=client_ip)
+    except Exception:
+        pass
+
+
+def _emit_dev_tool_monitor_line(line: str, tool_slug: str = "dev_tools") -> None:
+    txt = str(line or "").rstrip("\r\n")
+    if not txt:
+        return
+    try:
+        import cli
+
+        if hasattr(cli, "append_dev_tool_monitor_line"):
+            cli.append_dev_tool_monitor_line(txt, tool_name=str(tool_slug or "dev_tools"))
+        else:
+            cli.append_job_log(f"[DEV:{tool_slug}] {txt}", lane="slot_1")
+    except Exception:
+        pass
+    _bump_revision("lanes")
+
+
+_VENDOR_SCRIPT_MAP: dict[str, dict[str, str]] = {
+    "react.production.min.js": {
+        "cdn_url": "https://unpkg.com/react@18/umd/react.production.min.js",
+        "crossorigin": "crossorigin ",
+    },
+    "react-dom.production.min.js": {
+        "cdn_url": "https://unpkg.com/react-dom@18/umd/react-dom.production.min.js",
+        "crossorigin": "crossorigin ",
+    },
+    "babel.min.js": {
+        "cdn_url": "https://unpkg.com/@babel/standalone/babel.min.js",
+        "crossorigin": "",
+    },
+}
+
+
+def _find_cached_vendor_script(filename: str) -> Path | None:
+    fname = str(filename or "").strip()
+    if fname not in _VENDOR_SCRIPT_MAP:
+        return None
+    import Core.config as _cfg
+
+    candidates = [
+        _SCRIPT_DIR / "assets" / "vendor" / fname,
+        Path(getattr(_cfg, "CACHE_SYSTEM_DIR", CACHE_SYSTEM_DIR)) / "vendor_js" / fname,
+        Path(CACHE_SYSTEM_DIR) / "vendor_js" / fname,
+    ]
+    for cand in candidates:
+        try:
+            if cand.is_file() and cand.stat().st_size > 0:
+                return cand
+        except OSError:
+            continue
+    return None
+
+
+def _build_vendor_script_tags() -> str:
+    tags: list[str] = []
+    for fname, meta in _VENDOR_SCRIPT_MAP.items():
+        xo = meta.get("crossorigin", "")
+        cdn = meta["cdn_url"]
+        if _find_cached_vendor_script(fname) is not None:
+            tags.append(
+                f'  <script {xo}src="/api/vendor/{fname}" '
+                f'onerror="this.onerror=null;this.src=\'{cdn}\'"></script>'
+            )
+        else:
+            tags.append(f'  <script {xo}src="{cdn}"></script>')
+    return "\n".join(tags)
+
+
+_REVISION_LOCK = threading.Lock()
+_REVISION_COUNTERS: dict[str, int] = {
+    "batches": 1,
+    "commit_status": 1,
+    "status": 1,
+    "checkpoints": 1,
+    "lanes": 1,
+    "checklist": 1,
+}
+_STATUS_RESPONSE_CACHE_LOCK = threading.Lock()
+_STATUS_RESPONSE_CACHE: dict[str, object] = {"rev": "", "data": None}
+
+
+def _bump_revision(key: str) -> int:
+    with _REVISION_LOCK:
+        val = int(_REVISION_COUNTERS.get(key, 0)) + 1
+        _REVISION_COUNTERS[key] = val
+        return val
+
+
+def _get_revision_counter(key: str) -> int:
+    with _REVISION_LOCK:
+        return int(_REVISION_COUNTERS.get(key, 0))
+
+
+def _stat_sig_parts(p: Path) -> str:
+    try:
+        st = p.stat()
+        return f"{st.st_mtime_ns}:{st.st_size}"
+    except OSError:
+        return "0"
+
+
+def _compute_batches_revision(include_cards_for: str = "") -> str:
+    h = hashlib.sha1()
+    h.update(f"c={_get_revision_counter('batches')}|inc={include_cards_for}".encode("utf-8"))
+    b_root = BATCHES_DIR
+    if b_root.is_dir():
+        try:
+            entries = sorted((e for e in os.scandir(b_root) if e.is_dir() and e.name.lower() != "archive"), key=lambda x: x.name)
+            for ent in entries:
+                bp = Path(ent.path)
+                has_lock = (bp / "_COMMITTED.lock").exists()
+                man_sig = _stat_sig_parts(bp / "Batch_Inventory_Manifest.csv")
+                meta_sig = _stat_sig_parts(bp / "batch_items_metadata.json")
+                rep_sig = _stat_sig_parts(bp / "batch_ingest_report.json")
+                h.update(f"|{ent.name}:{int(has_lock)}:{man_sig}:{meta_sig}:{rep_sig}".encode("utf-8"))
+        except OSError:
+            h.update(b"|err")
+    return f"b-{_get_revision_counter('batches')}-{h.hexdigest()[:16]}"
+
+
+def _compute_commit_status_revision(sys_dir: Path) -> str:
+    h = hashlib.sha1()
+    h.update(f"c={_get_revision_counter('commit_status')}".encode("utf-8"))
+    if sys_dir.is_dir():
+        try:
+            items = sorted(
+                (e for e in os.scandir(sys_dir) if e.name.startswith("commit_phase2_") and e.name.endswith(".json")),
+                key=lambda x: x.name,
+            )
+            for ent in items:
+                try:
+                    st = ent.stat()
+                    h.update(f"|{ent.name}:{st.st_mtime_ns}:{st.st_size}".encode("utf-8"))
+                except OSError:
+                    pass
+        except OSError:
+            pass
+    return f"cs-{_get_revision_counter('commit_status')}-{h.hexdigest()[:16]}"
+
+
+def _compute_checkpoints_revision() -> str:
+    import Core.config as _cfg
+
+    h = hashlib.sha1()
+    h.update(f"c={_get_revision_counter('checkpoints')}".encode("utf-8"))
+    logs_base = Path(getattr(_cfg, "LOGS_DIR", LOGS_DIR))
+    cp_dir = logs_base / "checkpoints"
+    if cp_dir.is_dir():
+        try:
+            items = sorted(
+                (e for e in os.scandir(cp_dir) if e.name.startswith("checkpoint_") and e.name.endswith(".json")),
+                key=lambda x: x.name,
+            )
+            for ent in items:
+                try:
+                    st = ent.stat()
+                    h.update(f"|{ent.name}:{st.st_mtime_ns}:{st.st_size}".encode("utf-8"))
+                except OSError:
+                    pass
+        except OSError:
+            pass
+    return f"cp-{_get_revision_counter('checkpoints')}-{h.hexdigest()[:16]}"
+
+
+def _compute_status_revision() -> str:
+    import Core.config as _cfg
+
+    h = hashlib.sha1()
+    h.update(f"c={_get_revision_counter('status')}|v={__version__}".encode("utf-8"))
+    for p in (
+        getattr(_cfg, "RESUME_FILE", None),
+        getattr(_cfg, "UPDATER_CONFIG_FILE", None),
+        getattr(_cfg, "CHECKLIST_PATH", CHECKLIST_PATH),
+    ):
+        if p is not None:
+            h.update(f"|{Path(p).name}:{_stat_sig_parts(Path(p))}".encode("utf-8"))
+    return f"st-{_get_revision_counter('status')}-{h.hexdigest()[:16]}"
+
+
+def _compute_lanes_revision() -> str:
+    import Core.config as _cfg
+
+    h = hashlib.sha1()
+    h.update(f"c={_get_revision_counter('lanes')}|cp={_compute_checkpoints_revision()}".encode("utf-8"))
+    inline_snap = _get_active_inline_tasks()
+    if inline_snap:
+        h.update(f"|inl={len(inline_snap)}|t={int(time.time())}".encode("utf-8"))
+        for it in inline_snap:
+            h.update(f"|{it.get('task_id')}:{it.get('status')}:{it.get('updated_at')}".encode("utf-8"))
+    sys_dir = Path(getattr(_cfg, "CACHE_SYSTEM_DIR", CACHE_SYSTEM_DIR))
+    logs_dir = Path(getattr(_cfg, "LOGS_DIR", LOGS_DIR))
+    for scan_d in dict.fromkeys([sys_dir, logs_dir]):
+        if scan_d.is_dir():
+            try:
+                items = sorted(
+                    (
+                        e
+                        for e in os.scandir(scan_d)
+                        if (e.name.startswith("job_state_") and e.name.endswith(".json"))
+                        or (e.name.startswith("slot_") and e.name.endswith(".log"))
+                        or e.name == "maintenance_bg_tasks.json"
+                    ),
+                    key=lambda x: x.name,
+                )
+                for ent in items:
+                    try:
+                        st = ent.stat()
+                        h.update(f"|{ent.name}:{st.st_mtime_ns}:{st.st_size}".encode("utf-8"))
+                    except OSError:
+                        pass
+            except OSError:
+                pass
+    return f"ln-{_get_revision_counter('lanes')}-{h.hexdigest()[:16]}"
 
 
 _TABULAS_HTML_SHELL_V2 = r"""<!DOCTYPE html>
@@ -319,9 +635,7 @@ _TABULAS_HTML_SHELL_V2 = r"""<!DOCTYPE html>
     .no-scrollbar::-webkit-scrollbar { display: none; }
     .no-scrollbar { -ms-overflow-style: none; scrollbar-width: none; }
   </style>
-  <script crossorigin src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
-  <script crossorigin src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
-  <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+__TABULAS_VENDOR_SCRIPTS__
 </head>
 <body class="bg-slate-950 text-slate-100">
   <div id="root">
@@ -598,7 +912,8 @@ def _build_tabulas_react_html_v2(jsx_path: Path) -> str:
 
     # Prevent any literal </script sequence inside App.jsx from prematurely closing the source tag
     safe_jsx = re.sub(r"</script", r"<\/script", cleaned, flags=re.IGNORECASE)
-    return _TABULAS_HTML_SHELL_V2.replace("__TABULAS_JSX_SOURCE__", safe_jsx)
+    html_out = _TABULAS_HTML_SHELL_V2.replace("__TABULAS_VENDOR_SCRIPTS__", _build_vendor_script_tags())
+    return html_out.replace("__TABULAS_JSX_SOURCE__", safe_jsx)
 
 
 # ==============================================================================
@@ -609,6 +924,20 @@ _CHK_MASTER_CACHE = {"mtime": -1.0, "path": "", "df": None, "known_sets": [], "k
 _CHK_SET_CACHE: dict[str, tuple[float, object]] = {}
 _INV_MEM_CACHE = {"mtime": -1.0, "rows": []}
 _DIR_MEM_CACHE = {"mtime": -1.0, "rows": []}
+
+
+def _invalidate_checklist_ram_cache() -> dict[str, object]:
+    """Immediately invalidates Master Checklist & Set Checklist in-memory RAM caches."""
+    with _MEM_CACHE_LOCK:
+        _CHK_MASTER_CACHE["mtime"] = -1.0
+        _CHK_MASTER_CACHE["path"] = ""
+        _CHK_MASTER_CACHE["df"] = None
+        _CHK_MASTER_CACHE["known_sets"] = []
+        _CHK_MASTER_CACHE["known_years"] = []
+        _CHK_SET_CACHE.clear()
+    _bump_revision("checklist")
+    _bump_revision("status")
+    return {"cleared": ["chk_master_cache", "chk_set_cache"]}
 
 
 def _build_undo_memory_server_context() -> dict:
@@ -683,11 +1012,19 @@ def _build_undo_memory_server_context() -> dict:
                 except Exception:
                     pass
 
-            threading.Thread(target=_do_srv_stop, daemon=True, name="tabulas-http-stop").start()
+            t_stop = threading.Thread(target=_do_srv_stop, daemon=True, name="tabulas-http-stop")
+            t_stop.start()
+            if threading.current_thread().name != "tabulas-http-stop":
+                t_stop.join(timeout=2.0)
 
     return {
         "get_hub_cache_stats": _get_hub_cache_stats,
         "clear_hub_caches": _clear_hub_caches,
+        "invalidate_checklist_cache": _invalidate_checklist_ram_cache,
+        "dev_monitor_sink": _emit_dev_tool_monitor_line,
+        "begin_inline_task": _begin_inline_task,
+        "update_inline_task": _update_inline_task,
+        "end_inline_task": _end_inline_task,
         "stop_http_server": _stop_http_server,
         "server_pid": os.getpid(),
     }
@@ -1129,6 +1466,7 @@ def _start_background_cache_prewarm():
         summary = f"Pre-warmed RAM caches in {time.time() - t0:.2f}s: " + ", ".join(parts)
         print(f"  [PRELOAD] {summary}", flush=True)
         _log_ui_action_to_file("System", "Startup Cache Pre-Warm", summary)
+        _log_master_safe("PREWARM", summary)
 
     threading.Thread(target=_prewarm_worker, name="tabulas-cache-prewarm", daemon=True).start()
 
@@ -2975,16 +3313,18 @@ def _forward_scope_and_fast_id_fields(payload: dict, job_payload: dict) -> dict:
     return job_payload
 
 
-_UNDO_MEMORY_ROUTE_PREFIXES = (
+DEV_AND_UNDO_ROUTE_PREFIXES = (
     "/api/inventory/committed-batches",
     "/api/inventory/undo-commit",
     "/api/inventory/edit-sku",
     "/api/dev/orphan-collection-images",
     "/api/dev/inventory-audit",
+    "/api/dev/checklist-cleanup",
     "/api/dev/memory-stats",
     "/api/dev/purge-memory",
     "/api/system/shutdown",
 )
+_UNDO_MEMORY_ROUTE_PREFIXES = DEV_AND_UNDO_ROUTE_PREFIXES
 
 
 def _get_allowed_raw_scan_roots() -> list[Path]:
@@ -3005,20 +3345,101 @@ def _get_allowed_raw_scan_roots() -> list[Path]:
     return roots
 
 
+class _QuietThreadingHTTPServer(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+    request_queue_size = 64
+
+    def handle_error(self, request, client_address):
+        _, exc, _ = sys.exc_info()
+        if exc is not None and _is_benign_socket_disconnect(exc):
+            return
+        tb_str = traceback.format_exc()
+        _log_backend_exception_safe(f"HTTPServer handle_error from {client_address}", exc, tb_str=tb_str)
+        super().handle_error(request, client_address)
+
+
 class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    disable_nagle_algorithm = True
+
     def log_message(self, format_str, *args):
         pass
 
+    def _begin_request_log_context(self) -> tuple[float, str, str, str]:
+        self._last_http_status = 200
+        self._last_error_payload = None
+        parsed = urlparse(str(getattr(self, "path", "/") or "/"))
+        route_p = unquote(parsed.path)
+        query_s = parsed.query
+        ca = getattr(self, "client_address", None)
+        client_ip = str(ca[0]) if (isinstance(ca, (tuple, list)) and ca) else ""
+        return time.perf_counter(), route_p, query_s, client_ip
+
+    def _finish_request_log(self, t0: float, route_p: str, query_s: str, client_ip: str, *, default_method: str = "GET") -> None:
+        dur_ms = (time.perf_counter() - t0) * 1000.0
+        status_code = int(getattr(self, "_last_http_status", 200) or 200)
+        err_pay = getattr(self, "_last_error_payload", None) if status_code >= 400 else None
+        cmd = str(getattr(self, "command", None) or default_method)
+        _log_http_access_safe(
+            cmd,
+            route_p,
+            status_code,
+            dur_ms,
+            error_payload=err_pay,
+            client_ip=client_ip,
+            query=query_s,
+        )
+
+    def _check_etag_304(self, rev_str: str) -> bool:
+        hdrs = getattr(self, "headers", None)
+        raw_inm = str(hdrs.get("If-None-Match") or "").strip() if hdrs is not None else ""
+        if not raw_inm or not rev_str:
+            return False
+        tokens = [t.strip() for t in raw_inm.split(",") if t.strip()]
+        matched = False
+        for tok in tokens:
+            if tok == "*":
+                matched = True
+                break
+            if tok.startswith("W/"):
+                tok = tok[2:].strip()
+            if tok.strip('"') == rev_str:
+                matched = True
+                break
+        if not matched:
+            return False
+        self._last_http_status = 304
+        try:
+            self.send_response(304)
+            self.send_header("ETag", f'"{rev_str}"')
+            self.send_header("X-Tabulas-Revision", str(rev_str))
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Access-Control-Expose-Headers", "ETag, X-Tabulas-Revision")
+            self.send_header("Cache-Control", "no-cache")
+            self.end_headers()
+            self.wfile.flush()
+        except Exception as exc:
+            if not _is_benign_socket_disconnect(exc):
+                raise
+        return True
+
     def _send_bytes(self, data: bytes, mime: str, status: int = 200):
-        self.send_response(status)
-        self.send_header("Content-Type", mime or "application/octet-stream")
-        self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Content-Length", str(len(data)))
-        self.end_headers()
-        self.wfile.write(data)
+        self._last_http_status = int(status)
+        try:
+            self.send_response(status)
+            self.send_header("Content-Type", mime or "application/octet-stream")
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+            self.wfile.flush()
+        except Exception as exc:
+            if not _is_benign_socket_disconnect(exc):
+                raise
 
     def _maybe_dispatch_undo_memory_route(self, method: str, route: str, query: dict, payload: dict) -> bool:
-        if not any(route.startswith(pfx) for pfx in _UNDO_MEMORY_ROUTE_PREFIXES):
+        if not any(route.startswith(pfx) for pfx in DEV_AND_UNDO_ROUTE_PREFIXES):
             return False
         try:
             from Core.undo_memory_routes import handle_undo_memory_http_request
@@ -3045,7 +3466,9 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
             if as_json_errors:
                 self._send_json({"ok": False, "success": False, "error": res.get("error", "Not found")}, status=status)
             else:
+                self._last_http_status = status
                 self.send_response(status)
+                self.send_header("Content-Length", "0")
                 self.end_headers()
             return
         if res.get("is_pdf"):
@@ -3058,23 +3481,44 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                 if as_json_errors:
                     self._send_json({"ok": False, "success": False, "error": f"PDF rasterization failed: {exc}"}, status=500)
                 else:
+                    self._last_http_status = 500
                     self.send_response(500)
+                    self.send_header("Content-Length", "0")
                     self.end_headers()
             return
         self._serve_static_file(res["path"], root_dir=res.get("root_dir"))
 
-    def _send_json(self, data, status: int = 200, no_cache: bool = False):
+    def _send_json_with_etag(self, data, *, status: int = 200, no_cache: bool = False, etag: str | None = None):
+        try:
+            self._send_json(data, status=status, no_cache=no_cache, etag=etag)
+        except TypeError:
+            self._send_json(data, status=status, no_cache=no_cache)
+
+    def _send_json(self, data, status: int = 200, no_cache: bool = False, etag: str | None = None):
+        self._last_http_status = int(status)
+        if int(status) >= 400:
+            self._last_error_payload = data
         body = json.dumps(data, default=str).encode("utf-8")
-        self.send_response(status)
-        self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
-        self.send_header("Access-Control-Allow-Headers", "Content-Type")
-        if no_cache:
-            self.send_header("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0")
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
+        try:
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
+            self.send_header("Access-Control-Allow-Headers", "Content-Type, If-None-Match")
+            self.send_header("Access-Control-Expose-Headers", "ETag, X-Tabulas-Revision")
+            if etag:
+                self.send_header("ETag", f'"{etag}"')
+                self.send_header("X-Tabulas-Revision", str(etag))
+                self.send_header("Cache-Control", "no-cache" if no_cache else "public, max-age=0, must-revalidate")
+            elif no_cache:
+                self.send_header("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            self.wfile.flush()
+        except Exception as exc:
+            if not _is_benign_socket_disconnect(exc):
+                raise
 
     def _serve_static_file(self, file_path: Path, root_dir: Path | None = None):
         try:
@@ -3082,45 +3526,69 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
             if root_dir is not None:
                 resolved_root = root_dir.resolve()
                 if not resolved_file.is_relative_to(resolved_root):
+                    self._last_http_status = 403
                     self.send_response(403)
+                    self.send_header("Content-Length", "0")
                     self.end_headers()
                     return
         except (OSError, ValueError):
+            self._last_http_status = 400
             self.send_response(400)
+            self.send_header("Content-Length", "0")
             self.end_headers()
             return
         if not resolved_file.exists() or not resolved_file.is_file():
+            self._last_http_status = 404
             self.send_response(404)
+            self.send_header("Content-Length", "0")
             self.end_headers()
             return
         mime, _ = mimetypes.guess_type(str(resolved_file))
         if not mime and resolved_file.suffix.lower() == ".webp":
             mime = "image/webp"
         data = resolved_file.read_bytes()
-        self.send_response(200)
-        self.send_header("Content-Type", mime or "application/octet-stream")
-        self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Content-Length", str(len(data)))
-        self.end_headers()
-        self.wfile.write(data)
+        self._last_http_status = 200
+        try:
+            self.send_response(200)
+            self.send_header("Content-Type", mime or "application/octet-stream")
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+            self.wfile.flush()
+        except Exception as exc:
+            if not _is_benign_socket_disconnect(exc):
+                raise
 
     def do_OPTIONS(self):
-        self.send_response(200)
-        self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
-        self.send_header("Access-Control-Allow-Headers", "Content-Type")
-        self.end_headers()
+        try:
+            self.send_response(200)
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
+            self.send_header("Access-Control-Allow-Headers", "Content-Type, If-None-Match")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+        except Exception as exc:
+            if not _is_benign_socket_disconnect(exc):
+                raise
 
     def do_GET(self):
+        t0, route_p, query_s, client_ip = self._begin_request_log_context()
         try:
             self._do_get_inner()
         except Exception as exc:
-            import traceback
+            if _is_benign_socket_disconnect(exc):
+                return
+            self._last_http_status = 500
+            tb_s = traceback.format_exc()
             traceback.print_exc()
+            _log_backend_exception_safe(f"HTTP GET {route_p}", exc, tb_str=tb_s)
             try:
                 self._send_json({"ok": False, "success": False, "error": f"Internal server error: {exc}"}, status=500)
             except Exception:
                 pass
+        finally:
+            self._finish_request_log(t0, route_p, query_s, client_ip, default_method="GET")
 
     def _do_get_inner(self):
         parsed = urlparse(self.path)
@@ -3128,8 +3596,39 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
         query = parse_qs(parsed.query)
 
         if route == "/favicon.ico":
+            self._last_http_status = 204
             self.send_response(204)
             self.end_headers()
+            return
+
+        if route.startswith("/api/vendor/"):
+            fname = route[len("/api/vendor/"):].strip().strip("/\\")
+            if "/" in fname or "\\" in fname or fname not in _VENDOR_SCRIPT_MAP:
+                self._send_json({"ok": False, "success": False, "error": f"Unknown vendor script: {fname}"}, status=404)
+                return
+            cached_p = _find_cached_vendor_script(fname)
+            if cached_p is None:
+                self._send_json({"ok": False, "success": False, "error": f"Vendor script not cached locally: {fname}"}, status=404)
+                return
+            st = cached_p.stat()
+            etag_v = f"v-{st.st_mtime_ns}-{st.st_size}"
+            if self._check_etag_304(etag_v):
+                return
+            data_b = cached_p.read_bytes()
+            self._last_http_status = 200
+            try:
+                self.send_response(200)
+                self.send_header("Content-Type", "application/javascript; charset=utf-8")
+                self.send_header("Access-Control-Allow-Origin", "*")
+                self.send_header("Cache-Control", "public, max-age=31536000, immutable")
+                self.send_header("ETag", f'"{etag_v}"')
+                self.send_header("Content-Length", str(len(data_b)))
+                self.end_headers()
+                self.wfile.write(data_b)
+                self.wfile.flush()
+            except Exception as exc:
+                if not _is_benign_socket_disconnect(exc):
+                    raise
             return
 
         if route in ("/", "/index.html"):
@@ -3197,6 +3696,15 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
             return
 
         if route == "/api/status":
+            rev_s = _compute_status_revision()
+            if self._check_etag_304(rev_s):
+                return
+            with _STATUS_RESPONSE_CACHE_LOCK:
+                if _STATUS_RESPONSE_CACHE.get("rev") == rev_s and isinstance(_STATUS_RESPONSE_CACHE.get("data"), dict):
+                    cached_st = dict(_STATUS_RESPONSE_CACHE["data"])
+                    cached_st["revision"] = rev_s
+                    self._send_json_with_etag(cached_st, no_cache=True, etag=rev_s)
+                    return
             from Core.app_version import APP_RELEASE_DATE, APP_RELEASE_TITLE, APP_VERSION
             from Core.config import inspect_all_module_versions
             from Core.scraper_engine import load_resume_state
@@ -3208,8 +3716,9 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                 current_version=APP_VERSION,
                 include_remote=False,
             )
-            self._send_json({
+            status_payload = {
                 "ok": True,
+                "revision": rev_s,
                 "version": APP_VERSION,
                 "release_date": APP_RELEASE_DATE,
                 "release_title": APP_RELEASE_TITLE,
@@ -3232,7 +3741,11 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                     "snapshots": updater.list_available_rollback_versions(include_archived=False),
                     "archived_snapshots_count": updater.count_archived_rollback_snapshots(),
                 },
-            })
+            }
+            with _STATUS_RESPONSE_CACHE_LOCK:
+                _STATUS_RESPONSE_CACHE["rev"] = rev_s
+                _STATUS_RESPONSE_CACHE["data"] = status_payload
+            self._send_json_with_etag(status_payload, no_cache=True, etag=rev_s)
             return
 
         if route == "/api/updater/timeline":
@@ -3529,22 +4042,30 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
         if route == "/api/logs/download":
             rel_f = (query.get("file") or [""])[0].strip().lstrip("/\\")
             if not rel_f:
+                self._last_http_status = 400
                 self.send_response(400)
+                self.send_header("Content-Length", "0")
                 self.end_headers()
                 return
             try:
                 logs_root = DAILY_LOGS_ROOT.resolve()
                 target_log = (DAILY_LOGS_ROOT / rel_f).resolve()
                 if not target_log.is_relative_to(logs_root):
+                    self._last_http_status = 403
                     self.send_response(403)
+                    self.send_header("Content-Length", "0")
                     self.end_headers()
                     return
             except (OSError, ValueError):
+                self._last_http_status = 400
                 self.send_response(400)
+                self.send_header("Content-Length", "0")
                 self.end_headers()
                 return
             if not target_log.exists() or not target_log.is_file():
+                self._last_http_status = 404
                 self.send_response(404)
+                self.send_header("Content-Length", "0")
                 self.end_headers()
                 return
             raw_bytes = target_log.read_bytes()
@@ -3654,7 +4175,13 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
             return
 
         if route == "/api/lanes":
-            self._send_json(_get_live_lanes_and_logs())
+            rev_l = _compute_lanes_revision()
+            if self._check_etag_304(rev_l):
+                return
+            lanes_data = _get_live_lanes_and_logs()
+            if isinstance(lanes_data, dict):
+                lanes_data["revision"] = rev_l
+            self._send_json_with_etag(lanes_data, no_cache=True, etag=rev_l)
             return
 
         if route == "/api/inventory":
@@ -3671,7 +4198,10 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
 
         if route == "/api/batches":
             batch_name = (query.get("batch") or [""])[0]
-            self._send_json(_discover_uncommitted_batches(include_cards_for=batch_name), no_cache=True)
+            rev_b = _compute_batches_revision(include_cards_for=batch_name)
+            if self._check_etag_304(rev_b):
+                return
+            self._send_json_with_etag(_discover_uncommitted_batches(include_cards_for=batch_name), no_cache=True, etag=rev_b)
             return
 
         if route == "/api/batches/card-image":
@@ -3699,8 +4229,11 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
             sys_dir = Path(getattr(_cfg, "CACHE_SYSTEM_DIR", CACHE_SYSTEM_DIR))
             if CACHE_SYSTEM_DIR != Path(getattr(_cfg, "CACHE_SYSTEM_DIR", CACHE_SYSTEM_DIR)):
                 sys_dir = CACHE_SYSTEM_DIR
+            rev_cs = _compute_commit_status_revision(sys_dir)
+            if self._check_etag_304(rev_cs):
+                return
             jobs = scan_commit_phase2_jobs(sys_dir)
-            self._send_json({"ok": True, "success": True, "jobs": jobs}, no_cache=True)
+            self._send_json_with_etag({"ok": True, "success": True, "revision": rev_cs, "jobs": jobs}, no_cache=True, etag=rev_cs)
             return
 
         if route in ("/api/batches/parallel-options", "/api/checklists/parallel-options"):
@@ -4224,7 +4757,10 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
 
         if route == "/api/jobs/checkpoints":
             from Core.job_checkpoints import list_resumable_checkpoints
-            self._send_json({"success": True, "checkpoints": list_resumable_checkpoints()}, no_cache=True)
+            rev_cp = _compute_checkpoints_revision()
+            if self._check_etag_304(rev_cp):
+                return
+            self._send_json_with_etag({"success": True, "revision": rev_cp, "checkpoints": list_resumable_checkpoints()}, no_cache=True, etag=rev_cp)
             return
 
         if route == "/api/config/tracked-sets":
@@ -4426,15 +4962,22 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
         self._send_json({"ok": False, "error": f"Not found: {route}"}, status=404)
 
     def do_POST(self):
+        t0, route_p, query_s, client_ip = self._begin_request_log_context()
         try:
             self._do_post_inner()
         except Exception as exc:
-            import traceback
+            if _is_benign_socket_disconnect(exc):
+                return
+            self._last_http_status = 500
+            tb_s = traceback.format_exc()
             traceback.print_exc()
+            _log_backend_exception_safe(f"HTTP POST {route_p}", exc, tb_str=tb_s)
             try:
                 self._send_json({"ok": False, "success": False, "error": f"Internal server error: {exc}"}, status=500)
             except Exception:
                 pass
+        finally:
+            self._finish_request_log(t0, route_p, query_s, client_ip, default_method="POST")
 
     def _do_post_inner(self):
         parsed = urlparse(self.path)
@@ -4895,6 +5438,7 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
 
             if confirm_only and updates_list:
                 res_confirm = fast_confirm_batch_cards(b_dir, b_name, updates_list)
+                _bump_revision("batches")
                 _log_ui_action_to_file("Batch", f"Confirmed {res_confirm['confirmedCount']} card(s) correct in {b_name}", "confirmOnly=True")
                 self._send_json(res_confirm)
                 return
@@ -4911,6 +5455,7 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                     get_checklist_df_fn=_get_cached_checklist_df,
                     recalc_roi_fn=_lazy_recalc_roi,
                 )
+                _bump_revision("batches")
                 _log_ui_action_to_file(
                     "Batch",
                     f"Updated {len(updates_list) or len(res_def['cards'])} card(s) in {b_name}",
@@ -5112,6 +5657,7 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                             if hk in m_e and m_e[hk] is not None:
                                 oc[hk] = m_e[hk]
 
+            _bump_revision("batches")
             _log_ui_action_to_file("Batch", f"Updated {len(target_skus_set) or len(res_df)} card(s) in {b_name}", f"overrides={ovr_c}, renamed={ren_c}")
             self._send_json({
                 "success": True,
@@ -5176,6 +5722,7 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                     snapshot_cb=lambda s_v: _maybe_capture_deep_dive_snapshot("batch", s_v, b_name),
                 )
                 if st_code == 200:
+                    _bump_revision("batches")
                     _log_ui_action_to_file(
                         "Batch",
                         f"Rotated {rot_res.get('fileName') or file_name} {rot_res.get('rotatedDegrees', 0)}° CW",
@@ -5229,12 +5776,43 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                 except Exception as exc:
                     swap_res["reidentifyJob"] = {"success": False, "error": str(exc)}
 
+            _bump_revision("batches")
             _log_ui_action_to_file(
                 "Batch",
                 f"Swapped Front/Back for SKU {sku_v} in {b_name}",
                 f"is_fb_swapped={swap_res.get('is_fb_swapped')}, reidentify={reidentify}",
             )
             self._send_json(swap_res, status=200)
+            return
+
+        if route == "/api/review/delete-multifeed" and isinstance(payload, dict):
+            from Core.review_api_helpers import delete_multifeed_from_batch
+
+            b_name = str(payload.get("batch_name") or payload.get("batchName") or "").strip()
+            sku_v = str(payload.get("sku") or "").strip()
+            perm_del = bool(
+                payload.get("permanent_delete")
+                if "permanent_delete" in payload
+                else payload.get("permanentDelete", False)
+            )
+            st_code, del_res = delete_multifeed_from_batch(
+                BATCHES_DIR,
+                b_name,
+                sku_v,
+                permanent_delete=perm_del,
+                allowed_raw_roots=_get_allowed_raw_scan_roots(),
+            )
+            if st_code == 200:
+                _bump_revision("batches")
+                q_files = del_res.get("quarantined_files") or del_res.get("deleted_files") or []
+                msg_line = (
+                    f"[MULTIFEED DELETED] batch={b_name} sku={sku_v} "
+                    f"permanent={perm_del} files={len(q_files)} remaining={del_res.get('remaining_count', 0)}"
+                )
+                _emit_dev_tool_monitor_line(msg_line, tool_slug="multifeed_delete")
+                _log_master_safe("MULTIFEED", msg_line, extra={"batch_name": b_name, "sku": sku_v, "files": q_files})
+                _log_ui_action_to_file("Review", f"[MULTIFEED DELETED] SKU {sku_v} ({b_name})", f"files={len(q_files)}, permanent={perm_del}")
+            self._send_json(del_res, status=st_code)
             return
 
         if route == "/api/batches/reprocess-card" and isinstance(payload, dict):
@@ -6463,6 +7041,8 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                     self._send_json(res_commit, status=400)
                     return
 
+                _bump_revision("batches")
+                _bump_revision("commit_status")
                 _log_ui_action_to_file(
                     "Batch",
                     f"Committed {res_commit.get('committed_batches', len(valid_names))} batch(es)",
@@ -6528,6 +7108,7 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                             last_cards = res_del.get("cards")
                             _log_ui_action_to_file("Batch", f"Removed {res_del.get('removedCount', 0)} card(s) from {bn}", f"SKUs: {', '.join(res_del.get('removedSkus') or [])[:200]}")
 
+                    _bump_revision("batches")
                     view_batch = str(payload.get("activeBatchName") or (next(iter(grouped.keys())) if len(grouped) == 1 else "__ALL__"))
                     self._send_json({
                         "success": True,
@@ -6555,6 +7136,7 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                     clear_all=bool(payload.get("clearAll", False)),
                     restore_raw_scans_from_archive=True,
                 )
+            _bump_revision("batches")
             _log_ui_action_to_file("Batch", f"Cleared {b_name or 'ALL'}", f"restored_pdfs={res_clr.get('restored_pdfs', 0)}")
             self._send_json({"success": True, **res_clr, "batches": _discover_uncommitted_batches()})
             return
@@ -6587,6 +7169,7 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                         f"/api/batches/orphan-image?batch={_url_quote(res['batch_name'], safe='')}"
                         f"&file={_url_quote(fname, safe='')}"
                     )
+                _bump_revision("batches")
                 _log_ui_action_to_file(
                     "OrphanPairing",
                     f"Paired orphans in {res['batch_name']}",
@@ -6801,6 +7384,14 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                     lane=payload.get("lane") or None,
                     execution_mode=str(payload.get("executionMode") or "queue"),
                 )
+            _bump_revision("lanes")
+            _log_worker_event_safe(
+                "job_dispatched",
+                lane=str(res_job.get("lane") or payload.get("lane") or ""),
+                job_type=job_type_str,
+                pid=res_job.get("pid"),
+                details={"fanout": want_fanout, "title": payload.get("title")},
+            )
             self._send_json({
                 "success": True,
                 **res_job,
@@ -8302,134 +8893,174 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
 
         if route == "/api/devtools/action" and isinstance(payload, dict):
             import ast
+            from Core.undo_memory_routes import _create_dev_tool_logger
+
             act = str(payload.get("action") or "")
-            if act == "ast_audit":
-                results = []
-                for rel in (
-                    "Core/config.py",
-                    "Core/database.py",
-                    "Core/batch_processor.py",
-                    "Core/tcdb_directory.py",
-                    "Core/label_engine.py",
-                    "Core/scraper_engine.py",
-                    "Core/proxy_manager.py",
-                    "Core/library_reconciler.py",
-                    "Core/maintenance_scheduler.py",
-                    "Core/rate_learner.py",
-                    "Core/release_date_sync.py",
-                    "Core/job_checkpoints.py",
-                    "Core/compute_backend.py",
-                    "Core/neural_vision.py",
-                    "Core/color_calibration.py",
-                    "Core/parallel_inference.py",
-                    "Core/card_geometry.py",
-                    "Core/image_deskew.py",
-                    "Core/flatbed_splitter.py",
-                    "Core/surface_defect_engine.py",
-                    "Core/obb_dataset_tools.py",
-                    "Core/vision_grader.py",
-                    "Core/market_engine.py",
-                    "Core/sales_engine.py",
-                    "Core/bookkeeping_assets.py",
-                    "cli.py",
-                    "launch_tabulas_hub.py",
-                    "updater.py",
-                ):
-                    fp = (_SCRIPT_DIR / rel) if (_SCRIPT_DIR / rel).exists() else ((APP_DIR / rel) if (APP_DIR / rel).exists() else (HUB_DIR / rel))
-                    if not fp.exists():
-                        results.append({"file": rel, "ok": False, "message": "Missing"})
-                        continue
-                    try:
-                        ast.parse(fp.read_text(encoding="utf-8-sig", errors="replace"), filename=rel)
-                        results.append({"file": rel, "ok": True, "message": f"AST OK ({fp.stat().st_size / 1024:.1f} KB)"})
-                    except SyntaxError as se:
-                        results.append({"file": rel, "ok": False, "message": f"Line {se.lineno}: {se.msg}"})
-                self._send_json({"success": True, "results": results})
-                return
-            elif act == "clear_cache":
-                from Core.config import CHECKLIST_CACHE_FILE, FEATURE_CACHE_FILE
-                removed = []
-                for cf in (CHECKLIST_CACHE_FILE, FEATURE_CACHE_FILE):
-                    if cf.exists():
-                        cf.unlink()
-                        removed.append(cf.name)
-                self._send_json({"success": True, "message": f"Cleared {len(removed)} cache file(s): {', '.join(removed) or 'none present'}."})
-                return
-            elif act == "cleanup_drivers":
-                from Core.scraper_engine import cleanup_orphaned_drivers
-                cleanup_orphaned_drivers()
-                self._send_json({"success": True, "message": "Cleaned up orphaned Chrome/UC drivers."})
-                return
-            elif act == "check_cardsight":
-                from Core.config import CARDSIGHT_API_KEY
-                has_key = bool(str(CARDSIGHT_API_KEY or "").strip())
-                self._send_json({"success": True, "message": "CARDSIGHT_API_KEY is configured." if has_key else "CARDSIGHT_API_KEY is not set in environment."})
-                return
-            elif act == "reset_rate_learner":
-                from Core.rate_learner import get_rate_learner
-                summary = get_rate_learner().reset_all()
-                self._send_json({"success": True, "message": "Reset Adaptive Rate Learner to clean defaults.", "rateLearner": summary})
-                return
-            elif act == "prototype_bank_stats":
-                from Core.color_calibration import LocalScannerPrototypeBank
-                from Core.config import CACHE_DIR as _CACHE_DIR
-                proto_dir = Path(_CACHE_DIR) / "Scanner_Prototypes"
-                bank = LocalScannerPrototypeBank(storage_dir=proto_dir)
-                entries = list(getattr(bank, "_meta", []) or [])
-                sets_seen = sorted({str(e.get("set_name") or "") for e in entries if e.get("set_name")})
-                total_samples = sum(int(e.get("sample_count") or 0) for e in entries)
-                self._send_json({
-                    "success": True,
-                    "storage_dir": str(proto_dir),
-                    "prototype_count": len(entries),
-                    "set_count": len(sets_seen),
-                    "total_samples": total_samples,
-                    "sets": sets_seen[:25],
-                    "message": (
+            dlog, end_inline = _create_dev_tool_logger(
+                f"devtools_{act or 'unknown'}",
+                f"Dev Tool: {act or 'unknown'}",
+                _build_undo_memory_server_context(),
+            )
+            try:
+                dlog.emit(f"Executing /api/devtools/action action={act!r}")
+                if act == "ast_audit":
+                    results = []
+                    for rel in (
+                        "Core/config.py",
+                        "Core/database.py",
+                        "Core/batch_processor.py",
+                        "Core/tcdb_directory.py",
+                        "Core/label_engine.py",
+                        "Core/scraper_engine.py",
+                        "Core/proxy_manager.py",
+                        "Core/library_reconciler.py",
+                        "Core/maintenance_scheduler.py",
+                        "Core/rate_learner.py",
+                        "Core/release_date_sync.py",
+                        "Core/job_checkpoints.py",
+                        "Core/compute_backend.py",
+                        "Core/neural_vision.py",
+                        "Core/color_calibration.py",
+                        "Core/parallel_inference.py",
+                        "Core/card_geometry.py",
+                        "Core/image_deskew.py",
+                        "Core/flatbed_splitter.py",
+                        "Core/surface_defect_engine.py",
+                        "Core/obb_dataset_tools.py",
+                        "Core/vision_grader.py",
+                        "Core/market_engine.py",
+                        "Core/sales_engine.py",
+                        "Core/bookkeeping_assets.py",
+                        "cli.py",
+                        "launch_tabulas_hub.py",
+                        "updater.py",
+                    ):
+                        fp = (_SCRIPT_DIR / rel) if (_SCRIPT_DIR / rel).exists() else ((APP_DIR / rel) if (APP_DIR / rel).exists() else (HUB_DIR / rel))
+                        if not fp.exists():
+                            results.append({"file": rel, "ok": False, "message": "Missing"})
+                            dlog.emit(f"MISSING {rel}")
+                            continue
+                        try:
+                            ast.parse(fp.read_text(encoding="utf-8-sig", errors="replace"), filename=rel)
+                            msg_ok = f"AST OK ({fp.stat().st_size / 1024:.1f} KB)"
+                            results.append({"file": rel, "ok": True, "message": msg_ok})
+                            dlog.emit(f"OK {rel}: {msg_ok}")
+                        except SyntaxError as se:
+                            msg_err = f"Line {se.lineno}: {se.msg}"
+                            results.append({"file": rel, "ok": False, "message": msg_err})
+                            dlog.emit(f"SYNTAX ERROR {rel}: {msg_err}", level="ERROR")
+                    log_p = dlog.finish(ok=all(r.get("ok") for r in results), summary={"checked": len(results)})
+                    self._send_json({"success": True, "results": results, "dev_log_path": str(log_p)})
+                    return
+                elif act == "clear_cache":
+                    from Core.config import CHECKLIST_CACHE_FILE, FEATURE_CACHE_FILE
+                    removed = []
+                    for cf in (CHECKLIST_CACHE_FILE, FEATURE_CACHE_FILE):
+                        if cf.exists():
+                            cf.unlink()
+                            removed.append(cf.name)
+                            dlog.emit(f"Removed cache file: {cf}")
+                    msg_c = f"Cleared {len(removed)} cache file(s): {', '.join(removed) or 'none present'}."
+                    dlog.emit(msg_c)
+                    log_p = dlog.finish(ok=True, summary={"removed": removed})
+                    self._send_json({"success": True, "message": msg_c, "dev_log_path": str(log_p)})
+                    return
+                elif act == "cleanup_drivers":
+                    from Core.scraper_engine import cleanup_orphaned_drivers
+                    cleanup_orphaned_drivers()
+                    msg_d = "Cleaned up orphaned Chrome/UC drivers."
+                    dlog.emit(msg_d)
+                    log_p = dlog.finish(ok=True)
+                    self._send_json({"success": True, "message": msg_d, "dev_log_path": str(log_p)})
+                    return
+                elif act == "check_cardsight":
+                    from Core.config import CARDSIGHT_API_KEY
+                    has_key = bool(str(CARDSIGHT_API_KEY or "").strip())
+                    msg_k = "CARDSIGHT_API_KEY is configured." if has_key else "CARDSIGHT_API_KEY is not set in environment."
+                    dlog.emit(msg_k)
+                    log_p = dlog.finish(ok=True, summary={"has_key": has_key})
+                    self._send_json({"success": True, "message": msg_k, "dev_log_path": str(log_p)})
+                    return
+                elif act == "reset_rate_learner":
+                    from Core.rate_learner import get_rate_learner
+                    summary = get_rate_learner().reset_all()
+                    msg_r = "Reset Adaptive Rate Learner to clean defaults."
+                    dlog.emit(msg_r)
+                    log_p = dlog.finish(ok=True, summary=summary)
+                    self._send_json({"success": True, "message": msg_r, "rateLearner": summary, "dev_log_path": str(log_p)})
+                    return
+                elif act == "prototype_bank_stats":
+                    from Core.color_calibration import LocalScannerPrototypeBank
+                    from Core.config import CACHE_DIR as _CACHE_DIR
+                    proto_dir = Path(_CACHE_DIR) / "Scanner_Prototypes"
+                    bank = LocalScannerPrototypeBank(storage_dir=proto_dir)
+                    entries = list(getattr(bank, "_meta", []) or [])
+                    sets_seen = sorted({str(e.get("set_name") or "") for e in entries if e.get("set_name")})
+                    total_samples = sum(int(e.get("sample_count") or 0) for e in entries)
+                    msg_pb = (
                         f"Scanner Prototype Bank: {len(entries)} prototype(s) across {len(sets_seen)} set(s) "
                         f"({total_samples} confirmed sample(s))."
-                    ),
-                })
-                return
-            elif act == "refresh_template_cache":
-                with _MEM_CACHE_LOCK:
-                    _CHK_MASTER_CACHE["mtime"] = -1.0
-                    _CHK_SET_CACHE.clear()
-                    _DIR_MEM_CACHE["mtime"] = -1.0
-                    _INV_MEM_CACHE["mtime"] = -1.0
-                self._send_json({
-                    "success": True,
-                    "message": "Invalidated in-memory checklist, template, directory & inventory caches — next read will reload fresh from disk.",
-                })
-                return
-            elif act == "neural_index_stats":
-                from Core.config import CACHE_DIR as _CACHE_DIR
-                cdir = Path(_CACHE_DIR)
-                idx_files = []
-                if cdir.exists():
-                    for pat in ("*neural*", "*dinov2*", "*embed*", "*.npz", "*.pkl"):
-                        for p in cdir.glob(pat):
-                            if p.is_file():
-                                idx_files.append({
-                                    "name": p.name,
-                                    "size_mb": round(p.stat().st_size / (1024 * 1024), 2),
-                                })
-                # deduplicate by name
-                uniq = {f["name"]: f for f in idx_files}
-                items = sorted(uniq.values(), key=lambda x: x["name"])
-                self._send_json({
-                    "success": True,
-                    "cache_dir": str(cdir),
-                    "files": items,
-                    "message": (
+                    )
+                    dlog.emit(msg_pb)
+                    log_p = dlog.finish(ok=True, summary={"prototype_count": len(entries), "set_count": len(sets_seen)})
+                    self._send_json({
+                        "success": True,
+                        "storage_dir": str(proto_dir),
+                        "prototype_count": len(entries),
+                        "set_count": len(sets_seen),
+                        "total_samples": total_samples,
+                        "sets": sets_seen[:25],
+                        "message": msg_pb,
+                        "dev_log_path": str(log_p),
+                    })
+                    return
+                elif act == "refresh_template_cache":
+                    with _MEM_CACHE_LOCK:
+                        _CHK_MASTER_CACHE["mtime"] = -1.0
+                        _CHK_SET_CACHE.clear()
+                        _DIR_MEM_CACHE["mtime"] = -1.0
+                        _INV_MEM_CACHE["mtime"] = -1.0
+                    _bump_revision("checklist")
+                    _bump_revision("status")
+                    msg_rt = "Invalidated in-memory checklist, template, directory & inventory caches — next read will reload fresh from disk."
+                    dlog.emit(msg_rt)
+                    log_p = dlog.finish(ok=True)
+                    self._send_json({"success": True, "message": msg_rt, "dev_log_path": str(log_p)})
+                    return
+                elif act == "neural_index_stats":
+                    from Core.config import CACHE_DIR as _CACHE_DIR
+                    cdir = Path(_CACHE_DIR)
+                    idx_files = []
+                    if cdir.exists():
+                        for pat in ("*neural*", "*dinov2*", "*embed*", "*.npz", "*.pkl"):
+                            for p in cdir.glob(pat):
+                                if p.is_file():
+                                    idx_files.append({
+                                        "name": p.name,
+                                        "size_mb": round(p.stat().st_size / (1024 * 1024), 2),
+                                    })
+                    uniq = {f["name"]: f for f in idx_files}
+                    items = sorted(uniq.values(), key=lambda x: x["name"])
+                    msg_ni = (
                         f"Neural & Visual Cache: {len(items)} cache file(s) ("
                         + (", ".join(f"{f['name']} {f['size_mb']}MB" for f in items[:6]) or "none built yet")
                         + ")."
-                    ),
-                })
+                    )
+                    dlog.emit(msg_ni)
+                    log_p = dlog.finish(ok=True, summary={"files": len(items)})
+                    self._send_json({
+                        "success": True,
+                        "cache_dir": str(cdir),
+                        "files": items,
+                        "message": msg_ni,
+                        "dev_log_path": str(log_p),
+                    })
+                    return
+                dlog.finish(ok=False, error=f"Unknown devtools action: {act}")
+                self._send_json({"success": False, "error": f"Unknown devtools action: {act}"}, status=400)
                 return
-            self._send_json({"success": False, "error": f"Unknown devtools action: {act}"}, status=400)
-            return
+            finally:
+                end_inline()
         if route == "/api/jobs/stop" and isinstance(payload, dict):
             lane_arg = str(payload.get("lane") or "").strip()
             task_id_arg = str(payload.get("task_id") or "").strip()
@@ -8456,27 +9087,40 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                 self._send_json({"success": True, "lanes": _get_live_lanes_and_logs()})
                 return
             import cli
-            cli.stop_active_job(lane=str(payload.get("lane") or "slot_1"))
+            target_lane_stop = str(payload.get("lane") or "slot_1")
+            cli.stop_active_job(lane=target_lane_stop)
+            _bump_revision("lanes")
+            _bump_revision("checkpoints")
+            _log_worker_event_safe("job_stop", lane=target_lane_stop)
             self._send_json({"success": True, "lanes": _get_live_lanes_and_logs()})
             return
 
         if route == "/api/jobs/pause" and isinstance(payload, dict):
             import cli
+            target_lane_pause = str(payload.get("lane") or "slot_1")
+            pause_reason = str(payload.get("reason") or "")
             cli.pause_active_job(
-                lane=str(payload.get("lane") or "slot_1"),
-                reason=str(payload.get("reason") or ""),
+                lane=target_lane_pause,
+                reason=pause_reason,
             )
+            _bump_revision("lanes")
+            _bump_revision("checkpoints")
+            _log_worker_event_safe("job_pause", lane=target_lane_pause, details={"reason": pause_reason})
             self._send_json({"success": True, "lanes": _get_live_lanes_and_logs()})
             return
 
         if route == "/api/jobs/resume" and isinstance(payload, dict):
             import cli
-            cli.resume_active_job(lane=str(payload.get("lane") or "slot_1"))
+            target_lane_res = str(payload.get("lane") or "slot_1")
+            cli.resume_active_job(lane=target_lane_res)
+            _bump_revision("lanes")
+            _bump_revision("checkpoints")
+            _log_worker_event_safe("job_resume", lane=target_lane_res)
             self._send_json({"success": True, "lanes": _get_live_lanes_and_logs()})
             return
 
         if route == "/api/jobs/resume-checkpoint" and isinstance(payload, dict):
-            from Core.job_checkpoints import load_job_checkpoint
+            from Core.job_checkpoints import list_resumable_checkpoints, load_job_checkpoint, mark_checkpoint_resumed
             import cli
 
             cp_id = str(payload.get("checkpoint_id") or "").strip()
@@ -8500,11 +9144,23 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                 pid_cur = int(st_cur.get("pid", 0) or 0)
                 if st_cur.get("status") == "PAUSED" and pid_cur > 0 and cli._is_pid_running(pid_cur):
                     cli.resume_active_job(lane=cp_lane)
+                    mark_checkpoint_resumed(cp_id)
+                    _bump_revision("checkpoints")
+                    _bump_revision("lanes")
+                    _log_worker_event_safe(
+                        "checkpoint_resumed",
+                        lane=cp_lane,
+                        job_type=cp_job_type,
+                        pid=pid_cur,
+                        details={"checkpoint_id": cp_id, "in_place": True},
+                    )
                     self._send_json({
                         "success": True,
                         "resumed": True,
                         "in_place": True,
                         "checkpoint_id": cp_id,
+                        "dismissed_checkpoint_id": cp_id,
+                        "checkpoints": list_resumable_checkpoints(),
                         "lane": cp_lane,
                         "lanes": _get_live_lanes_and_logs(),
                     })
@@ -8522,10 +9178,21 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                     include_reviewed=inc_rev,
                     checkpoint_id=cp_id,
                 )
+                mark_checkpoint_resumed(cp_id)
+                _bump_revision("checkpoints")
+                _bump_revision("lanes")
+                _log_worker_event_safe(
+                    "checkpoint_resumed",
+                    lane="reconcile_downloads",
+                    job_type=cp_job_type,
+                    details={"checkpoint_id": cp_id},
+                )
                 self._send_json({
                     "success": True,
                     "resumed": True,
                     "checkpoint_id": cp_id,
+                    "dismissed_checkpoint_id": cp_id,
+                    "checkpoints": list_resumable_checkpoints(),
                     **started_rec,
                     "lanes": _get_live_lanes_and_logs(),
                 })
@@ -8548,10 +9215,22 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                 lane=None,
                 execution_mode="queue",
             )
+            mark_checkpoint_resumed(cp_id)
+            _bump_revision("checkpoints")
+            _bump_revision("lanes")
+            _log_worker_event_safe(
+                "checkpoint_resumed",
+                lane=str(res_job.get("lane") or cp_lane or ""),
+                job_type=cp_job_type,
+                pid=res_job.get("pid"),
+                details={"checkpoint_id": cp_id},
+            )
             self._send_json({
                 "success": True,
                 "resumed": True,
                 "checkpoint_id": cp_id,
+                "dismissed_checkpoint_id": cp_id,
+                "checkpoints": list_resumable_checkpoints(),
                 **res_job,
                 "lanes": _get_live_lanes_and_logs(),
             })
@@ -8565,6 +9244,8 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                 self._send_json({"success": False, "error": "checkpoint_id is required."}, status=400)
                 return
             deleted = delete_job_checkpoint(cp_id)
+            _bump_revision("checkpoints")
+            _bump_revision("lanes")
             self._send_json({
                 "success": True,
                 "deleted": bool(deleted),
@@ -8658,18 +9339,22 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
             self._send_json({"success": True, "benchmark": bench_res, "status": probe_system_hardware(force_refresh=True)})
             return
 
-        if route == "/api/client-error" and isinstance(payload, dict):
-            stage = str(payload.get("stage") or "client")
+        if route in ("/api/logs/client-error", "/api/client-error") and isinstance(payload, dict):
+            stage = str(payload.get("type") or payload.get("stage") or "client")
             msg = str(payload.get("message") or "Unknown error")
             snippet = str(payload.get("snippet") or "")
             stack = str(payload.get("stack") or "")
-            print(f"\n[UI ERROR - {stage}] {msg}", flush=True)
-            if snippet:
-                print(snippet, flush=True)
-            if stack:
-                print(stack[:1200], flush=True)
+            ca = getattr(self, "client_address", None)
+            client_ip = str(ca[0]) if (isinstance(ca, (tuple, list)) and ca) else ""
+            _log_client_error_safe(payload, client_ip=client_ip)
             _log_ui_action_to_file("UI_Error", stage, f"{msg} | {snippet[:300]}")
-            self._send_json({"success": True})
+            if route == "/api/client-error":
+                print(f"\n[UI ERROR - {stage}] {msg}", flush=True)
+                if snippet:
+                    print(snippet, flush=True)
+                if stack:
+                    print(stack[:1200], flush=True)
+            self._send_json({"ok": True, "success": True})
             return
 
         if route == "/api/jobs/queue/remove" and isinstance(payload, dict):
@@ -8690,15 +9375,22 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
         self._send_json({"success": False, "error": f"Not found: {route}"}, status=404)
 
     def do_DELETE(self):
+        t0, route_p, query_s, client_ip = self._begin_request_log_context()
         try:
             self._do_delete_inner()
         except Exception as exc:
-            import traceback
+            if _is_benign_socket_disconnect(exc):
+                return
+            self._last_http_status = 500
+            tb_s = traceback.format_exc()
             traceback.print_exc()
+            _log_backend_exception_safe(f"HTTP DELETE {route_p}", exc, tb_str=tb_s)
             try:
                 self._send_json({"ok": False, "success": False, "error": f"Internal server error: {exc}"}, status=500)
             except Exception:
                 pass
+        finally:
+            self._finish_request_log(t0, route_p, query_s, client_ip, default_method="DELETE")
 
     def _do_delete_inner(self):
         parsed = urlparse(self.path)
@@ -8760,7 +9452,7 @@ def _bind_http_server_with_retry(
     timeout_seconds: float = 8.0,
     initial_backoff: float = 0.15,
     max_backoff: float = 0.75,
-    server_cls=ThreadingHTTPServer,
+    server_cls=_QuietThreadingHTTPServer,
     sleep_fn=time.sleep,
     monotonic_fn=time.monotonic,
 ):
@@ -8808,6 +9500,18 @@ def launch_zero_node_python_react_server(port: int = 5000, force_browser: bool =
     print(f"   Set Library : {SET_LIBRARY_DIR}")
     print(f"   Logs Dir    : {DAILY_LOGS_ROOT}")
     print("=" * 72)
+    _log_master_safe(
+        "STARTUP",
+        f"Tabulas Card Hub server listening on {url}",
+        extra={
+            "port": int(port),
+            "hub_dir": str(HUB_DIR),
+            "set_library_dir": str(SET_LIBRARY_DIR),
+            "daily_logs_root": str(DAILY_LOGS_ROOT),
+            "open_window": bool(open_window),
+            "force_browser": bool(force_browser),
+        },
+    )
 
     # Pre-warm Master Checklist, Set Directory & Inventory caches asynchronously while window opens
     _start_background_cache_prewarm()
