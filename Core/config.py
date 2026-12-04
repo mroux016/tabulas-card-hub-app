@@ -493,6 +493,7 @@ BATCH_MANIFEST_COLUMNS = [
     "Source_PDF",
     "Date_Added",
     "Label_Printed",
+    "Print Label",
     "Manual_Override",
 ]
 
@@ -541,6 +542,7 @@ INVENTORY_COLUMNS = [
     "Template_Similarity",
     "Needs_Review",
     "Label_Printed",
+    "Print Label",
     "Date_Added",
     "Source_Batch",
 ]

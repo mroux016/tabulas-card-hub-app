@@ -959,6 +959,82 @@ def _norm_subset_key(name: str) -> str:
     return _normalize_parallel_text(name, strip_serials=False)
 
 
+_PROTECTED_INSERT_TITLES = {
+    "black gold",
+    "1993 topps black gold",
+    "topps black gold",
+    "heavy lumber",
+    "gold label",
+    "gold medallion",
+    "golden greats",
+    "silver pack",
+    "green light",
+    "red hot rookies",
+    "blue chip",
+}
+
+_FALSE_FOIL_CREATURE_KEYWORDS = (
+    "koi fish",
+    "cherry blossom",
+    "pink foil",
+    "green foil",
+    "aqua foil",
+    "magenta foil",
+)
+
+
+def detect_canonical_insert_root(
+    candidate_parallels: list[str] | tuple[str, ...],
+    taxonomy: Optional[dict[str, Any]] = None,
+) -> Optional[str]:
+    """
+    Identifies the canonical Base-Insert root name (e.g. `"Beam Team"`, `"Stars of MLB"`,
+    `"All Etch"`) when `candidate_parallels` represents a non-Base Insert family.
+    Returns `None` when `"Base"` is present or when all candidates are pure parallels.
+    """
+    if not candidate_parallels:
+        return None
+    tax = taxonomy if taxonomy is not None else load_parallel_taxonomy()
+    cleaned_pairs: list[tuple[str, str, ParallelTaxonomyMatch]] = []
+    for raw_c in candidate_parallels:
+        s_c = str(raw_c or "").strip()
+        if not s_c:
+            continue
+        tm = decompose_parallel_name(s_c, taxonomy=tax)
+        if tm.is_base:
+            return None
+        cleaned_pairs.append((s_c, _norm_subset_key(s_c), tm))
+
+    if not cleaned_pairs:
+        return None
+
+    # 1. Pure non-parallel insert titles (neither color nor finish axis matched, or protected insert title)
+    pure_roots = [
+        raw_c
+        for raw_c, nk, tm in cleaned_pairs
+        if (not tm.color_matched and not tm.finish_matched and not any(k in nk for k in _FALSE_FOIL_CREATURE_KEYWORDS))
+        or (nk in _PROTECTED_INSERT_TITLES)
+    ]
+    if pure_roots:
+        # Prefer shortest canonical root (especially if prefix of sibling insert parallels)
+        pure_roots.sort(key=lambda s: (len(s), s.lower()))
+        return pure_roots[0]
+
+    # 2. Prefix check: e.g. "Chrome Perspectives" vs "Chrome Perspectives Pink Foil"
+    by_len = sorted(cleaned_pairs, key=lambda item: len(item[1]))
+    shortest_raw, shortest_nk, _ = by_len[0]
+    if shortest_nk and len(by_len) >= 2:
+        prefix_hits = sum(
+            1
+            for _, other_nk, _ in by_len[1:]
+            if other_nk.startswith(shortest_nk + " ")
+        )
+        if prefix_hits >= 1 and not any(k in shortest_nk for k in _FALSE_FOIL_CREATURE_KEYWORDS):
+            return shortest_raw
+
+    return None
+
+
 def _fingerprint_rgb(rgb: np.ndarray) -> tuple[tuple[int, ...], bytes]:
     """Computes a fast, collision-resistant content fingerprint `(shape, blake2b_16)` for a contiguous RGB uint8 array."""
     digest = hashlib.blake2b(memoryview(rgb).cast("B"), digest_size=16).digest()
@@ -1164,8 +1240,15 @@ class ZeroShotParallelInferencer:
             return [x for x in val if x is not None]
         return [val]
 
-    def _find_base_border_grid(self, refs_by_key: dict[str, list[_ExtractedRef]]) -> Optional[np.ndarray]:
-        """Finds the Base reference border grid for a player (averaging if multiple Base scans)."""
+    def _find_base_border_grid(
+        self,
+        refs_by_key: dict[str, list[_ExtractedRef]],
+        root_key: Optional[str] = None,
+    ) -> Optional[np.ndarray]:
+        """Finds the Base (or canonical Insert root) reference border grid for a player."""
+        if root_key and root_key in refs_by_key and refs_by_key[root_key]:
+            grids = [r.border_grid for r in refs_by_key[root_key]]
+            return np.mean(grids, axis=0).astype(np.float32)
         # Prefer exact "base" key first
         if "base" in refs_by_key and refs_by_key["base"]:
             grids = [r.border_grid for r in refs_by_key["base"]]
@@ -1226,10 +1309,12 @@ class ZeroShotParallelInferencer:
         set_name: str = "",
         card_number: str = "",
         scanner_source: Optional[str] = None,
+        canonical_insert_root: Optional[str] = None,
+        base_insert_prior_margin: float = 0.06,
     ) -> list[ParallelCandidateScore]:
         """
         Scores and ranks all `candidate_parallels` descending by `total_score`
-        with full transparent score breakdowns.
+        with full transparent score breakdowns and a Strong Base-Insert Prior for non-Base inserts.
         """
         if not candidate_parallels:
             return []
@@ -1252,7 +1337,19 @@ class ZeroShotParallelInferencer:
                 player_by_key.setdefault(nk, []).extend(extracted_list)
                 all_player_refs.extend(extracted_list)
 
-        player_base_grid = self._find_base_border_grid(player_by_key)
+        has_player_base_ref = any(r.taxonomy.is_base for r in all_player_refs)
+        eff_insert_root = (
+            str(canonical_insert_root).strip()
+            if canonical_insert_root
+            else (
+                detect_canonical_insert_root(candidate_parallels, taxonomy=self.taxonomy)
+                if not has_player_base_ref
+                else None
+            )
+        )
+        insert_root_nk = _norm_subset_key(eff_insert_root) if eff_insert_root else None
+
+        player_base_grid = self._find_base_border_grid(player_by_key, root_key=insert_root_nk)
 
         # 2. Extract all Peer player references
         peers_extracted: dict[str, dict[str, list[_ExtractedRef]]] = {}
@@ -1341,13 +1438,14 @@ class ZeroShotParallelInferencer:
             # (c) style_delta_sim: Delta_P = mean_i(v_{i,P} - v_{i,Base}), v_hat = v_{A,Base} + Delta_P
             style_delta_sim: Optional[float] = None
             style_delta_peer_count = 0
-            if not cand_tax.is_base and player_base_grid is not None and peers_extracted:
+            is_insert_root_cand = bool(insert_root_nk and cand_nk == insert_root_nk)
+            if not cand_tax.is_base and not is_insert_root_cand and player_base_grid is not None and peers_extracted:
                 deltas: list[np.ndarray] = []
                 for p_by_key in peers_extracted.values():
                     peer_p_refs = p_by_key.get(cand_nk)
                     if not peer_p_refs:
                         continue
-                    peer_base_grid = self._find_base_border_grid(p_by_key)
+                    peer_base_grid = self._find_base_border_grid(p_by_key, root_key=insert_root_nk)
                     if peer_base_grid is None:
                         continue
                     peer_p_grid = np.mean([r.border_grid for r in peer_p_refs], axis=0).astype(np.float32)
@@ -1449,11 +1547,19 @@ class ZeroShotParallelInferencer:
                     parallel_score = 0.0
                     evidence_confidence = 0.0
             else:
-                parallel_score = 0.0
-                evidence_confidence = 0.0
+                if is_insert_root_cand:
+                    # Canonical non-Base Insert root without direct border signal gets neutral baseline
+                    parallel_score = 0.72
+                    evidence_confidence = 0.85
+                else:
+                    parallel_score = 0.0
+                    evidence_confidence = 0.0
 
             w_int = self.interior_blend_weight
             total_score = float((1.0 - w_int) * parallel_score + w_int * interior_sim)
+            if is_insert_root_cand:
+                # Apply canonical Base-Insert prior bonus (+0.045)
+                total_score = float(min(1.0, total_score + 0.045))
 
             breakdown = {
                 "parallel_score": round(float(parallel_score), 6),
@@ -1499,6 +1605,52 @@ class ZeroShotParallelInferencer:
                     breakdown=breakdown,
                 )
             )
+
+        # Strong Base-Insert Prior Gate: for non-Base Insert families (e.g. "Beam Team",
+        # "Stars of MLB", "All Etch"), non-canonical parallels (Pink Foil, Green Foil, Koi Fish, etc.)
+        # must clear `>= base_insert_prior_margin` (0.06) AND carry explicit color/foil evidence
+        # (direct_sim, style_delta_sim, or prototype_sim) over the canonical insert root.
+        if insert_root_nk and len(results) > 1:
+            root_entry = next(
+                (r for r in results if _norm_subset_key(r.subset_name) == insert_root_nk),
+                None,
+            )
+            if root_entry is not None:
+                req_margin = max(0.0, float(base_insert_prior_margin))
+                root_unboosted = float(root_entry.total_score - 0.045)
+                root_direct = root_entry.direct_sim
+                root_proto = root_entry.prototype_sim
+                root_anchor_ev = (
+                    root_direct
+                    if root_direct is not None
+                    else (root_proto if root_proto is not None else root_unboosted)
+                )
+                root_entry.breakdown["is_canonical_insert_root"] = True
+
+                for cand_entry in results:
+                    if cand_entry is root_entry:
+                        continue
+                    has_explicit_evidence = False
+                    if cand_entry.direct_sim is not None and cand_entry.direct_sim >= root_anchor_ev + req_margin:
+                        has_explicit_evidence = True
+                    elif (
+                        cand_entry.style_delta_sim is not None
+                        and cand_entry.style_delta_sim >= root_anchor_ev + req_margin
+                        and (cand_entry.color_sim is None or cand_entry.color_sim >= 0.52)
+                    ):
+                        has_explicit_evidence = True
+                    elif (
+                        cand_entry.prototype_sim is not None
+                        and cand_entry.prototype_sim >= max(0.80, root_anchor_ev + req_margin)
+                    ):
+                        has_explicit_evidence = True
+
+                    clears_score_margin = (cand_entry.total_score - root_unboosted) >= req_margin
+                    if not (has_explicit_evidence and clears_score_margin):
+                        if cand_entry.total_score >= root_entry.total_score - 0.010:
+                            cand_entry.total_score = round(float(root_entry.total_score - 0.015), 6)
+                            cand_entry.breakdown["blocked_by_base_insert_prior"] = True
+                            root_entry.breakdown["base_insert_prior_applied"] = True
 
         results.sort(key=lambda r: r.total_score, reverse=True)
         return results
@@ -2103,6 +2255,7 @@ __all__ = [
     "ZeroShotParallelInferencer",
     "classify_subset_size_family",
     "decompose_parallel_name",
+    "detect_canonical_insert_root",
     "disambiguate_mini_back_variation",
     "filter_candidates_by_card_size",
     "load_parallel_taxonomy",

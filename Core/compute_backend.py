@@ -33,23 +33,30 @@ from Core.config import (
     interprocess_file_lock,
 )
 
+MAX_CONCURRENT_SCAN_WORKERS = 3
+
 DEFAULT_COMPUTE_SETTINGS = {
     "compute_mode": "auto",  # "auto" | "directml" | "cuda" | "cpu"
     "preferred_gpu_device_id": -1,  # -1 = Auto (always prefer discrete GPU / highest dedicated VRAM)
-    "enable_ocr_gpu": True,
-    "enable_opencl_cv": True,
+    "enable_ocr_gpu": False,
+    "ocr_gpu": False,
+    "enable_opencl_cv": False,
+    "enable_opencl": False,
+    "opencl": False,
     "enable_neural_embeddings": True,
     "enable_multiregion_neural": True,
     "enable_defect_ai": True,
     "holder_aware_inspection": True,
     "neural_batch_size": 32,
     "max_concurrent_gpu_workers": None,  # None = VRAM-aware auto-default (6 on >=12GB, 4 on 8-11GB, 2-3 on <8GB/CPU)
+    "max_concurrent_scan_workers": MAX_CONCURRENT_SCAN_WORKERS,
     "phase_b_shared_inference_server": False,
     "phase_b_endpoint_url": "http://127.0.0.1:5055",
 }
 
 GPU_USING_JOB_TYPES = {
     "scan_ingest",
+    "grading_valuation_sale_prep",
     "reidentify_batch",
     "regrade_batch",
     "regrade_inventory",
@@ -160,14 +167,30 @@ def get_effective_max_gpu_workers(
     return clamp_gpu_worker_count(raw_val, fallback=rec_default)
 
 
+def get_effective_max_scan_workers(settings: Optional[dict] = None) -> int:
+    """
+    Returns the active concurrent `scan_ingest` worker cap in `[1..3]` (default 3)
+    so excess `scan_ingest` jobs queue cleanly without GPU/DirectML thrashing.
+    """
+    cfg = settings if isinstance(settings, dict) else load_compute_settings()
+    raw_val = cfg.get("max_concurrent_scan_workers", MAX_CONCURRENT_SCAN_WORKERS)
+    try:
+        parsed = int(raw_val)
+    except Exception:
+        parsed = MAX_CONCURRENT_SCAN_WORKERS
+    return max(1, min(MAX_CONCURRENT_SCAN_WORKERS, parsed))
+
+
 def load_compute_settings() -> dict:
     ensure_directories()
     out = dict(DEFAULT_COMPUTE_SETTINGS)
     has_explicit_gpu_workers = False
+    raw_dict: dict = {}
     if COMPUTE_SETTINGS_FILE.exists():
         try:
             raw = json.loads(COMPUTE_SETTINGS_FILE.read_text(encoding="utf-8-sig"))
             if isinstance(raw, dict):
+                raw_dict = raw
                 for k in DEFAULT_COMPUTE_SETTINGS:
                     if k in raw:
                         out[k] = raw[k]
@@ -179,8 +202,28 @@ def load_compute_settings() -> dict:
     out["compute_mode"] = str(out.get("compute_mode") or "auto").strip().lower()
     if out["compute_mode"] not in ("auto", "directml", "cuda", "cpu"):
         out["compute_mode"] = "auto"
-    out["enable_ocr_gpu"] = bool(out.get("enable_ocr_gpu", True))
-    out["enable_opencl_cv"] = bool(out.get("enable_opencl_cv", True))
+
+    if "enable_ocr_gpu" in raw_dict:
+        ocr_gpu_val = bool(raw_dict["enable_ocr_gpu"])
+    elif "ocr_gpu" in raw_dict:
+        ocr_gpu_val = bool(raw_dict["ocr_gpu"])
+    else:
+        ocr_gpu_val = bool(DEFAULT_COMPUTE_SETTINGS["enable_ocr_gpu"])
+    out["enable_ocr_gpu"] = ocr_gpu_val
+    out["ocr_gpu"] = ocr_gpu_val
+
+    if "enable_opencl_cv" in raw_dict:
+        ocl_val = bool(raw_dict["enable_opencl_cv"])
+    elif "enable_opencl" in raw_dict:
+        ocl_val = bool(raw_dict["enable_opencl"])
+    elif "opencl" in raw_dict:
+        ocl_val = bool(raw_dict["opencl"])
+    else:
+        ocl_val = bool(DEFAULT_COMPUTE_SETTINGS["enable_opencl_cv"])
+    out["enable_opencl_cv"] = ocl_val
+    out["enable_opencl"] = ocl_val
+    out["opencl"] = ocl_val
+
     out["enable_neural_embeddings"] = bool(out.get("enable_neural_embeddings", True))
     out["enable_defect_ai"] = bool(out.get("enable_defect_ai", True))
     out["holder_aware_inspection"] = bool(out.get("holder_aware_inspection", True))
@@ -193,6 +236,12 @@ def load_compute_settings() -> dict:
         out["preferred_gpu_device_id"] = max(-1, min(15, int(out.get("preferred_gpu_device_id", -1))))
     except Exception:
         out["preferred_gpu_device_id"] = -1
+    try:
+        out["max_concurrent_scan_workers"] = max(
+            1, min(MAX_CONCURRENT_SCAN_WORKERS, int(out.get("max_concurrent_scan_workers", MAX_CONCURRENT_SCAN_WORKERS)))
+        )
+    except Exception:
+        out["max_concurrent_scan_workers"] = MAX_CONCURRENT_SCAN_WORKERS
     rec_default, _ = get_recommended_max_gpu_workers(compute_mode=out["compute_mode"])
     if has_explicit_gpu_workers:
         out["max_concurrent_gpu_workers"] = clamp_gpu_worker_count(
@@ -212,6 +261,12 @@ def save_compute_settings(updates: dict) -> dict:
             for k in DEFAULT_COMPUTE_SETTINGS:
                 if k in updates:
                     curr[k] = updates[k]
+            if "ocr_gpu" in updates and "enable_ocr_gpu" not in updates:
+                curr["enable_ocr_gpu"] = bool(updates["ocr_gpu"])
+            if "enable_opencl" in updates and "enable_opencl_cv" not in updates:
+                curr["enable_opencl_cv"] = bool(updates["enable_opencl"])
+            elif "opencl" in updates and "enable_opencl_cv" not in updates:
+                curr["enable_opencl_cv"] = bool(updates["opencl"])
         curr["compute_mode"] = str(curr.get("compute_mode") or "auto").strip().lower()
         if curr["compute_mode"] not in ("auto", "directml", "cuda", "cpu"):
             curr["compute_mode"] = "auto"
@@ -219,8 +274,11 @@ def save_compute_settings(updates: dict) -> dict:
             curr["preferred_gpu_device_id"] = max(-1, min(15, int(curr.get("preferred_gpu_device_id", -1))))
         except Exception:
             curr["preferred_gpu_device_id"] = -1
-        curr["enable_ocr_gpu"] = bool(curr.get("enable_ocr_gpu", True))
-        curr["enable_opencl_cv"] = bool(curr.get("enable_opencl_cv", True))
+        curr["enable_ocr_gpu"] = bool(curr.get("enable_ocr_gpu", False))
+        curr["ocr_gpu"] = curr["enable_ocr_gpu"]
+        curr["enable_opencl_cv"] = bool(curr.get("enable_opencl_cv", False))
+        curr["enable_opencl"] = curr["enable_opencl_cv"]
+        curr["opencl"] = curr["enable_opencl_cv"]
         curr["enable_neural_embeddings"] = bool(curr.get("enable_neural_embeddings", True))
         curr["enable_defect_ai"] = bool(curr.get("enable_defect_ai", True))
         curr["holder_aware_inspection"] = bool(curr.get("holder_aware_inspection", True))
@@ -229,6 +287,12 @@ def save_compute_settings(updates: dict) -> dict:
             curr["neural_batch_size"] = max(4, min(64, int(curr.get("neural_batch_size", 32))))
         except Exception:
             curr["neural_batch_size"] = 32
+        try:
+            curr["max_concurrent_scan_workers"] = max(
+                1, min(MAX_CONCURRENT_SCAN_WORKERS, int(curr.get("max_concurrent_scan_workers", MAX_CONCURRENT_SCAN_WORKERS)))
+            )
+        except Exception:
+            curr["max_concurrent_scan_workers"] = MAX_CONCURRENT_SCAN_WORKERS
         rec_default, _ = get_recommended_max_gpu_workers(compute_mode=curr["compute_mode"])
         raw_gpu_w = curr.get("max_concurrent_gpu_workers")
         if raw_gpu_w is None or str(raw_gpu_w).strip().lower() in ("", "auto", "none"):
@@ -650,7 +714,9 @@ def _probe_opencv_opencl_info() -> dict:
         info["have_opencl"] = have_ocl
         if have_ocl:
             cfg = load_compute_settings()
-            want_ocl = (cfg["compute_mode"] != "cpu") and bool(cfg["enable_opencl_cv"])
+            want_ocl = (cfg["compute_mode"] != "cpu") and bool(
+                cfg.get("enable_opencl_cv", cfg.get("enable_opencl", cfg.get("opencl", False)))
+            )
             cv2.ocl.setUseOpenCL(want_ocl)
             info["use_opencl"] = bool(cv2.ocl.useOpenCL())
             dev = cv2.ocl.Device.getDefault()
@@ -688,7 +754,8 @@ def resolve_target_onnx_provider(
         if not cfg.get("enable_defect_ai", True):
             return "CPUExecutionProvider"
     else:
-        if not cfg.get("enable_ocr_gpu", True):
+        ocr_gpu_flag = cfg.get("enable_ocr_gpu", cfg.get("ocr_gpu", False))
+        if not bool(ocr_gpu_flag):
             return "CPUExecutionProvider"
 
     oi = ort_info or _probe_onnxruntime_info()
@@ -1044,13 +1111,14 @@ def create_onnx_session(model_path: Path, prefer_gpu: bool = True, purpose: str 
 # WIN #3: OPENCV OPENCL (cv2.UMat) GPU-ACCELERATED HIGH-DPI IMAGE PIPELINES
 # ==============================================================================
 def configure_opencv_opencl(settings: Optional[dict] = None, log_cb: Optional[Callable[[str], None]] = None) -> bool:
-    """Enables or disables OpenCV OpenCL (`cv2.UMat`) according to user settings & hardware support."""
+    """Enables or disables OpenCV OpenCL (`cv2.UMat`) according to user settings & hardware support (defaults to CPU False)."""
     global _OPENCL_ACTIVE_FOR_PROCESS
     cfg = settings or load_compute_settings()
+    ocl_enabled = cfg.get("enable_opencl_cv", cfg.get("enable_opencl", cfg.get("opencl", False)))
     want_ocl = (
         not _PROCESS_FORCED_CPU
         and cfg.get("compute_mode") != "cpu"
-        and bool(cfg.get("enable_opencl_cv", True))
+        and bool(ocl_enabled)
     )
     try:
         if want_ocl and cv2.ocl.haveOpenCL():
@@ -1208,20 +1276,30 @@ def opencl_defect_filter_bank(rgb_u8: np.ndarray, force_cpu: bool = False) -> di
 # ==============================================================================
 def init_worker_compute_backend(job_type: str = "", log_cb: Optional[Callable[[str], None]] = None) -> dict:
     """
-    Initializes GPU worker slot reservation, OpenCV OpenCL, and logs the active compute backend
-    at the start of vision-heavy background jobs (`scan_ingest`, `reprocess_*`, `regrade_*`, `fix_card_rotations`).
+    Initializes GPU worker slot reservation, OpenCV OpenCL (CPU by default), RapidOCR (CPU by default),
+    and DINOv2 neural inference (GPU DirectML/CUDA by default with CPU fallback) at worker startup.
     """
     cfg = load_compute_settings()
     if str(job_type or "") not in GPU_USING_JOB_TYPES:
-        return {"gpu_worker": False, "provider": "CPUExecutionProvider", "opencl": False}
+        return {
+            "gpu_worker": False,
+            "provider": "CPUExecutionProvider",
+            "neural_provider": "CPUExecutionProvider",
+            "ocr_provider": "CPUExecutionProvider",
+            "opencl": False,
+        }
 
     use_ocl = configure_opencv_opencl(settings=cfg, log_cb=log_cb)
-    target_prov = resolve_target_onnx_provider(cfg)
+    ocr_prov = resolve_target_onnx_provider(cfg, purpose="ocr")
+    neural_prov = resolve_target_onnx_provider(cfg, purpose="neural")
+    target_prov = neural_prov if neural_prov != "CPUExecutionProvider" else ocr_prov
     granted = False
     if target_prov != "CPUExecutionProvider":
         granted, act_c, max_c = claim_gpu_worker_slot(job_type=job_type)
         if not granted:
             target_prov = "CPUExecutionProvider"
+            neural_prov = "CPUExecutionProvider"
+            ocr_prov = "CPUExecutionProvider"
             if log_cb:
                 log_cb(f"⚠️ GPU VRAM Guardrail: {act_c}/{max_c} GPU workers active — running '{job_type}' on CPU.")
 
@@ -1230,10 +1308,16 @@ def init_worker_compute_backend(job_type: str = "", log_cb: Optional[Callable[[s
         ocl_txt = "OpenCL GPU (cv2.UMat)" if use_ocl else "CPU NumPy"
         gpu_tag = f" [DXGI #{dev_id_w}: {dev_info_w.get('name', 'GPU')} ({dev_info_w.get('adapter_type', 'GPU')})]" if target_prov != "CPUExecutionProvider" else ""
         log_cb(
-            f"⚡ Compute Backend Active: Provider={target_prov}{gpu_tag} | High-DPI Filters={ocl_txt} "
-            f"(mode={cfg.get('compute_mode')}, VRAM guard={cfg.get('max_concurrent_gpu_workers')} max GPU workers)"
+            f"⚡ Compute Backend Active: DINOv2={neural_prov}{gpu_tag} | OCR={ocr_prov} | Filters={ocl_txt} "
+            f"(mode={cfg.get('compute_mode')}, scan_cap={get_effective_max_scan_workers(cfg)}, VRAM guard={cfg.get('max_concurrent_gpu_workers')} max GPU workers)"
         )
-    return {"gpu_worker": granted, "provider": target_prov, "opencl": use_ocl}
+    return {
+        "gpu_worker": granted,
+        "provider": target_prov,
+        "neural_provider": neural_prov,
+        "ocr_provider": ocr_prov,
+        "opencl": use_ocl,
+    }
 
 
 # ==============================================================================

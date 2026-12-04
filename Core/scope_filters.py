@@ -1,0 +1,1591 @@
+from __future__ import annotations
+
+"""
+Core/scope_filters.py — Multi-Set Scoped Filter Engine, Fast Vectorized Preview Counter & Preset Store.
+
+Implements Shared Contract #2:
+  - `normalize_scope_filters(scope_filters=None, locked_set=None, locked_subset=None) -> list[dict]`
+  - `classify_checklist_row_card_types(subset, attributes="", print_run="", parallel="") -> set[str]`
+  - `compile_scoped_checklist(df, scope_filters=None, locked_set=None, locked_subset=None, parallels_map=None) -> tuple[pd.DataFrame, dict]`
+  - `is_set_allowed_by_scope(set_name, scope_filters=None, locked_set=None) -> bool`
+  - `is_set_subset_allowed_by_scope(set_name, subset_name=None, scope_filters=None, ...) -> bool`
+  - `get_scope_filter_options(set_name="", df=None, checklist_path=None) -> dict`
+  - `preview_scope_filter_counts(scope_filters=None, locked_set=None, locked_subset=None, df=None, checklist_path=None) -> dict`
+  - `list_scope_filter_presets()`, `save_scope_filter_preset(...)`, `delete_scope_filter_preset(...)`
+  - `handle_scope_filter_http_request(method, route, query_params=None, payload=None) -> Optional[tuple[int, dict]]`
+"""
+
+from collections import OrderedDict, defaultdict
+from dataclasses import dataclass
+from datetime import datetime
+import json
+from pathlib import Path
+import re
+import threading
+import time
+from typing import Any, Optional
+from urllib.parse import parse_qs, unquote, urlparse
+
+import numpy as np
+import pandas as pd
+
+import Core.config as _cfg
+from Core.config import (
+    atomic_write_text,
+    canonical_set_key,
+    canonical_subset_key,
+    format_print_run,
+    get_live_base_dir,
+    norm,
+    strip_accents,
+)
+from Core.parallel_inference import decompose_parallel_name, load_parallel_taxonomy
+
+__version__ = "0.25.0-w2"
+
+VALID_CARD_TYPES: tuple[str, ...] = (
+    "Base",
+    "Insert",
+    "Parallel",
+    "Autograph",
+    "Relic",
+    "Numbered",
+)
+_CARD_TYPE_CANON_MAP: dict[str, str] = {
+    "base": "Base",
+    "insert": "Insert",
+    "inserts": "Insert",
+    "parallel": "Parallel",
+    "parallels": "Parallel",
+    "autograph": "Autograph",
+    "autographs": "Autograph",
+    "auto": "Autograph",
+    "autos": "Autograph",
+    "au": "Autograph",
+    "relic": "Relic",
+    "relics": "Relic",
+    "memorabilia": "Relic",
+    "mem": "Relic",
+    "rel": "Relic",
+    "patch": "Relic",
+    "jersey": "Relic",
+    "numbered": "Numbered",
+    "serial": "Numbered",
+    "serial numbered": "Numbered",
+    "sn": "Numbered",
+}
+
+_TYPE_BIT = {
+    "Base": 1 << 0,
+    "Insert": 1 << 1,
+    "Parallel": 1 << 2,
+    "Autograph": 1 << 3,
+    "Relic": 1 << 4,
+    "Numbered": 1 << 5,
+}
+
+_IGNORE_SET_SENTINELS = {
+    "",
+    "all",
+    "all sets",
+    "auto",
+    "auto-detect",
+    "autodetect",
+    "mixed",
+    "mixed sets",
+    "none",
+    "null",
+}
+_IGNORE_SUBSET_SENTINELS = {
+    "",
+    "all",
+    "all subsets",
+    "auto",
+    "auto-detect",
+    "autodetect",
+    "mixed",
+    "none",
+    "null",
+}
+_CANON_BASE_NAMES = {
+    "",
+    "BASE",
+    "BASE SET",
+    "BASE CARD",
+    "BASE PAPER",
+    "PAPER BASE",
+    "BASE ROOKIE",
+    "BASE ROOKIES",
+    "BASE VETERAN",
+    "BASE VETERANS",
+    "BASE VETERAN COMBOS",
+    "BASE ROOKIE DEBUT",
+}
+
+# Insert names that contain color/material words as part of the canonical Insert title itself
+_PROTECTED_INSERT_ROOT_NORMS = {
+    "BLACKGOLD",
+    "1993TOPPSBLACKGOLD",
+    "TOPPSBLACKGOLD",
+    "TOPPSBLACKANDGOLD",
+    "HEAVYLUMBER",
+    "GOLDLABEL",
+    "GOLDMEDALLION",
+    "GOLDENGREATS",
+    "SILVERPACK",
+    "1990TOPPSBASEBALLSILVERPACK",
+    "1991TOPPSBASEBALLSILVERPACK",
+    "GREENLIGHT",
+    "REDHOTROOKIES",
+    "BLUECHIP",
+    "BLUERIBBON",
+    "CHROMEPERSPECTIVES",
+    "CHROMETITANS",
+    "PINKERTON",
+}
+
+_AUTO_ATTR_RE = re.compile(r"(?<![A-Z0-9])(?:AU|AUTO|AUTOS|AUTOGRAPH)(?![A-Z0-9])", re.IGNORECASE)
+_AUTO_SUBSET_RE = re.compile(
+    r"(?<![A-Za-z0-9])(?:autographs?|autos?|signatures?|signed|cut\s+sig(?:nature)?s?|(?:red|blue|green|gold|black|silver|purple|orange|pink)\s+ink)(?![A-Za-z0-9])",
+    re.IGNORECASE,
+)
+_RELIC_ATTR_RE = re.compile(
+    r"(?<![A-Z0-9])(?:MEM|REL|RELIC|PATCH|JERSEY|SWATCH|MEMORABILIA)(?![A-Z0-9])",
+    re.IGNORECASE,
+)
+_RELIC_SUBSET_RE = re.compile(
+    r"(?<![A-Za-z0-9])(?:relics?|memorabilia|patch(?:es)?|jerseys?|swatch(?:es)?|materials?|bats?|artifacts?|framed\s+mini\s+(?:cloth|silk)|silk\s+collection)(?![A-Za-z0-9])",
+    re.IGNORECASE,
+)
+_SN_ATTR_RE = re.compile(r"(?<![A-Z0-9])SN(?![A-Z0-9])|#\s*/\s*\d+|(?<!\d)/\s*\d{1,4}\b", re.IGNORECASE)
+_SERIAL_IN_TEXT_RE = re.compile(r"(?:#\s*/\s*\d{1,4}\b|\b1\s*/\s*1\b|(?<!\d)/\s*\d{1,4}\b)", re.IGNORECASE)
+
+# Parallel qualifier tokens that frequently appear on Topps / Bowman / Allen & Ginter / Stadium Club / Chrome sets
+_EXTRA_PARALLEL_QUALIFIER_RE = re.compile(
+    r"(?<![A-Za-z0-9])(?:"
+    r"sepia|refractors?|x[\s\-]?fractors?|superfractors?|foilfractors?|logofractors?|"
+    r"raywave|shimmer|speckle|sparkle|mojo|lava|prism|wave|sonar|sapphire|"
+    r"holo(?:\s+foil)?|rainbow(?:\s+foil)?|diamante|sandglitter|crackleboard|foilboard|"
+    r"foil\s+filigree|filigree(?:\s+foil)?|silver\s+portrait|glossy|"
+    r"golden\s+mirror|true\s+photo|vintage\s+stock|independence\s+day|"
+    r"mother'?s\s+day(?:\s+(?:hot\s+)?pink)?|father'?s\s+day(?:\s+(?:powder\s+)?blue)?|memorial\s+day(?:\s+camo)?|"
+    r"printing\s+plate(?:\s+(?:black|cyan|magenta|yellow))?|first\s+card|first\s+day\s+issue|"
+    r"members\s+only|photographer'?s\s+proof|gold\s+minted|design\s+variation|image\s+variation|photo\s+variation|"
+    r"short\s+print|super\s+short\s+print|ssp|"
+    r"minis?|a\s*&\s*g\s+back|brooklyn\s+back|no\s+number|black\s+border|gold\s+border|"
+    r"wood|metal|stained\s+glass|clear|acetate|canvas|"
+    r"koi\s+fish|cherry\s+blossom|team\s+color|companion|"
+    r"meijer(?:\s+purple)?|walmart(?:\s+blue)?|target(?:\s+red)?|fanatics|spring\s+training|holiday"
+    r")(?![A-Za-z0-9])",
+    re.IGNORECASE,
+)
+
+_TRAILING_PARALLEL_SPLIT_RE = re.compile(
+    r"^(?P<root>.+?)\s+(?:[-:]\s*|\(\s*)?(?P<qual>"
+    r"(?:light\s+blue|sky\s+blue|powder\s+blue|navy\s+blue|royal\s+blue|ice\s+blue|"
+    r"hot\s+pink|rose\s+gold|neon\s+green|lime\s+green|forest\s+green|burnt\s+orange|"
+    r"red|blue|green|yellow|gold|orange|purple|pink|magenta|aqua|teal|black|silver|bronze|platinum|sepia|white|camo)"
+    r"(?:\s+(?:foil|holo(?:\s+foil)?|refractor|prism|wave|raywave|shimmer|mojo|lava|sparkle|speckle|diamante|sandglitter|border|chrome|mini))?"
+    r"|(?:rainbow\s+foil|holo\s+foil|gold\s+foil|pink\s+foil|green\s+foil|orange\s+foil|red\s+foil|blue\s+foil|black\s+foil|"
+    r"refractor|prism\s+refractor|x[\s\-]?fractor|superfractor|foilfractor|koi\s+fish|cherry\s+blossom|"
+    r"members\s+only|first\s+day\s+issue|photographer'?s\s+proof|gold\s+minted)"
+    r")(?:\s*/\s*\d+|\s*\))?$",
+    re.IGNORECASE,
+)
+
+_TAXONOMY_WORD_RE_CACHE: Optional[re.Pattern[str]] = None
+_ORIG_CFG_CHECKLIST_PATH = _cfg.CHECKLIST_PATH
+_INDEX_CACHE_LOCK = threading.RLock()
+_FILE_INDEX_CACHE: OrderedDict[tuple[str, int, int], "_CompiledChecklistIndex"] = OrderedDict()
+_DF_INDEX_CACHE: OrderedDict[tuple[Any, ...], "_CompiledChecklistIndex"] = OrderedDict()
+_PRESET_LOCK = threading.RLock()
+
+
+def _get_taxonomy_parallel_token_re() -> re.Pattern[str]:
+    global _TAXONOMY_WORD_RE_CACHE
+    if _TAXONOMY_WORD_RE_CACHE is not None:
+        return _TAXONOMY_WORD_RE_CACHE
+    phrases: set[str] = set()
+    try:
+        tax = load_parallel_taxonomy()
+        for axis in ("colors", "finishes"):
+            axis_map = tax.get(axis) or {}
+            for canon_k, spec in axis_map.items():
+                if canon_k in ("base_white", "paper_base"):
+                    continue
+                phrases.add(canon_k.replace("_", " ").strip().lower())
+                syns = spec.get("synonyms", []) if isinstance(spec, dict) else spec
+                for syn in syns or []:
+                    s_clean = str(syn or "").strip().lower()
+                    if s_clean and s_clean not in ("base", "paper", "regular", "standard", "common"):
+                        phrases.add(s_clean)
+    except Exception:
+        phrases = {"pink", "sepia", "light blue", "blue", "red", "green", "gold", "orange", "purple", "black", "foil", "refractor", "chrome"}
+    ordered = sorted((p for p in phrases if p), key=len, reverse=True)
+    pat = r"(?<![A-Za-z0-9])(?:" + "|".join(re.escape(p) for p in ordered) + r")(?![A-Za-z0-9])"
+    _TAXONOMY_WORD_RE_CACHE = re.compile(pat, re.IGNORECASE)
+    return _TAXONOMY_WORD_RE_CACHE
+
+
+def _clean_str_list(val: Any) -> list[str]:
+    if val is None:
+        return []
+    if isinstance(val, str):
+        s = val.strip()
+        return [s] if s else []
+    if isinstance(val, (list, tuple, set)):
+        out: list[str] = []
+        seen: set[str] = set()
+        for item in val:
+            s = str(item or "").strip()
+            if s and s.lower() not in seen:
+                seen.add(s.lower())
+                out.append(s)
+        return out
+    return []
+
+
+def _clean_card_types(val: Any) -> list[str]:
+    raw_list = _clean_str_list(val)
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in raw_list:
+        mapped = _CARD_TYPE_CANON_MAP.get(item.strip().lower())
+        if mapped and mapped not in seen:
+            seen.add(mapped)
+            out.append(mapped)
+    return out
+
+
+def _normalize_set_str(val: Any) -> str:
+    if val is None:
+        return ""
+    return " ".join(str(val).replace("\u00a0", " ").split()).strip()
+
+
+def _is_canon_base_text(text: str) -> bool:
+    s = strip_accents(str(text or "")).upper().strip()
+    s = re.sub(r"[_\-]+", " ", s)
+    s = re.sub(r"\s+", " ", s).strip()
+    return s in _CANON_BASE_NAMES
+
+
+def _extract_attr_tokens(attributes: str) -> frozenset[str]:
+    if not attributes:
+        return frozenset()
+    no_br = re.sub(r"\[[^\]]*\]", " ", str(attributes))
+    toks: set[str] = set()
+    for raw_t in re.split(r"[,;|/]+", no_br):
+        t = raw_t.strip().upper()
+        if not t:
+            continue
+        toks.add(t)
+        if t.startswith("#/") or re.match(r"^/?\d+$", t):
+            toks.add("SN")
+        for sub_w in re.findall(r"[A-Z0-9]+", t):
+            if sub_w in ("AU", "RC", "RD", "SN", "MEM", "REL", "VAR", "SP", "SSP", "LL", "TC", "CPC", "MGR", "CL", "ASR", "FS"):
+                toks.add(sub_w)
+    return frozenset(toks)
+
+
+def decompose_checklist_subset_and_parallel(
+    subset: Any,
+    parallel: Any = "",
+    known_insert_roots: Optional[set[str]] = None,
+) -> tuple[str, str, bool]:
+    """
+    Decomposes `(subset, parallel)` into `(root_subset, parallel_qualifier, is_base_root)`.
+
+    Handles both:
+      1. 1-column `Master_Checklist.csv` rows (`Subset="Light Blue"`, `Subset="Beam Team"`, `Subset="Beam Team - Red"`)
+      2. 2-column rows (`Subset="Base", Parallel="Light Blue"` or `Subset="Beam Team", Parallel="Red"`).
+    """
+    raw_sub = _normalize_set_str(subset) or "Base"
+    raw_par = _normalize_set_str(parallel)
+    if raw_par.lower() in ("none", "nan", "null", "n/a", "base", "base set"):
+        raw_par = ""
+
+    # Explicit 2-column Parallel provided
+    if raw_par:
+        if _is_canon_base_text(raw_sub):
+            return "Base", raw_par, True
+        return raw_sub, raw_par, False
+
+    # Canonical plain Base
+    if _is_canon_base_text(raw_sub):
+        return "Base", "", True
+
+    # Explicit "Base <Parallel>" or "Base - <Parallel>"
+    m_base_pref = re.match(r"^base(?:\s+set)?(?:\s*[-:]\s*|\s+)(?P<qual>.+)$", raw_sub, re.IGNORECASE)
+    if m_base_pref:
+        qual = m_base_pref.group("qual").strip()
+        if qual and not _is_canon_base_text(f"Base {qual}"):
+            return "Base", qual, True
+
+    # Protected canonical Insert titles (e.g. "Black Gold", "Heavy Lumber", "Gold Label")
+    raw_norm = norm(raw_sub)
+    if raw_norm in _PROTECTED_INSERT_ROOT_NORMS:
+        return raw_sub, "", False
+
+    # Explicit separator "<Insert> - <Parallel>" or "<Insert>: <Parallel>"
+    for sep in (" - ", ": ", " – ", " — "):
+        if sep in raw_sub:
+            left_s, right_s = raw_sub.split(sep, 1)
+            left_s, right_s = left_s.strip(), right_s.strip()
+            if _is_canon_base_text(left_s):
+                return "Base", right_s, True
+            if left_s and right_s:
+                if _EXTRA_PARALLEL_QUALIFIER_RE.search(right_s) or _get_taxonomy_parallel_token_re().search(right_s) or _SERIAL_IN_TEXT_RE.search(right_s):
+                    return left_s, right_s, False
+
+    # Known set-level insert roots check (e.g. "Beam Team" known -> "Beam Team Pink Foil" splits cleanly)
+    if known_insert_roots:
+        if raw_sub in known_insert_roots:
+            return raw_sub, "", False
+        for root_cand in sorted(known_insert_roots, key=len, reverse=True):
+            if raw_sub.lower().startswith(root_cand.lower() + " "):
+                tail = raw_sub[len(root_cand) :].strip(" -:")
+                if tail and (
+                    _EXTRA_PARALLEL_QUALIFIER_RE.search(tail)
+                    or _get_taxonomy_parallel_token_re().search(tail)
+                    or _SERIAL_IN_TEXT_RE.search(tail)
+                ):
+                    return root_cand, tail, False
+
+    # Check if the entire string is a pure Base-parallel name (e.g. "Light Blue", "Sepia", "Pink",
+    # "Mini", "Mini A&G Back", "Mini Gold Border", "Green Foil", "Refractor", "Koi Fish", "Silver Portrait")
+    stripped = _SERIAL_IN_TEXT_RE.sub(" ", raw_sub)
+    stripped = _EXTRA_PARALLEL_QUALIFIER_RE.sub(" ", stripped)
+    stripped = _get_taxonomy_parallel_token_re().sub(" ", stripped)
+    # Remove neutral parallel connectors / articles / framing words
+    stripped = re.sub(
+        r"(?<![A-Za-z0-9])(?:base|set|card|cards|parallel|parallels|variation|variations|back|backs|border|borders|edition|issue|version|stock|foil|chrome|mini|minis|and|&|the|of|in|on|with|no|number)(?![A-Za-z0-9])",
+        " ",
+        stripped,
+        flags=re.IGNORECASE,
+    )
+    rem_alnum = re.sub(r"[^A-Za-z0-9]+", "", stripped)
+    if rem_alnum == "":
+        # Safeguard: Autograph/Relic-titled subsets (e.g. "Autographs", "Framed Mini Relics") are Inserts, not Base parallels
+        if _AUTO_SUBSET_RE.search(raw_sub) or _RELIC_SUBSET_RE.search(raw_sub):
+            return raw_sub, "", False
+        return "Base", raw_sub, True
+
+    # Check if `<Insert Title> <Trailing Parallel Qualifier>` (e.g. "Beam Team Pink Foil", "Stars of MLB Chrome")
+    if not _AUTO_SUBSET_RE.search(raw_sub) and not _RELIC_SUBSET_RE.search(raw_sub):
+        m_trail = _TRAILING_PARALLEL_SPLIT_RE.match(raw_sub)
+        if m_trail:
+            root_part = m_trail.group("root").strip(" -:")
+            qual_part = m_trail.group("qual").strip()
+            if root_part and qual_part and norm(raw_sub) not in _PROTECTED_INSERT_ROOT_NORMS:
+                # Avoid splitting year-named inserts like "1990 Topps" where qual_part wasn't a real parallel
+                if not _is_canon_base_text(root_part):
+                    return root_part, qual_part, False
+
+    # Otherwise it is a canonical non-Base Insert subset (e.g. "Beam Team", "Stars of MLB", "All Etch")
+    return raw_sub, "", False
+
+
+def classify_checklist_row_card_types(
+    subset: Any,
+    attributes: Any = "",
+    print_run: Any = "",
+    parallel: Any = "",
+    *,
+    known_insert_roots: Optional[set[str]] = None,
+) -> set[str]:
+    """
+    Classifies a checklist row into a subset of:
+      `{"Base", "Insert", "Parallel", "Autograph", "Relic", "Numbered"}`.
+
+    Rules:
+      - `AU` / `Auto` -> `"Autograph"`
+      - `MEM` / `REL` / `Relic` / `Patch` / `Jersey` -> `"Relic"`
+      - `SN` or positive numeric `Print Run` -> `"Numbered"`
+      - Canonical `Base` root with no parallel qualifier (and not AU/Relic/Numbered) -> `"Base"`
+      - Parallel of Base or Insert -> `"Parallel"`
+      - Non-Base insert subset -> `"Insert"`
+    """
+    sub_s = _normalize_set_str(subset) or "Base"
+    par_s = _normalize_set_str(parallel)
+    attr_s = str(attributes or "").strip()
+    pr_clean = format_print_run(print_run)
+    combined_sub = f"{sub_s} {par_s}".strip()
+
+    types: set[str] = set()
+
+    # 1. Autograph
+    if _AUTO_ATTR_RE.search(attr_s) or _AUTO_SUBSET_RE.search(combined_sub):
+        types.add("Autograph")
+
+    # 2. Relic
+    if _RELIC_ATTR_RE.search(attr_s) or _RELIC_SUBSET_RE.search(combined_sub):
+        types.add("Relic")
+
+    # 3. Numbered
+    has_pos_pr = bool(pr_clean and pr_clean.isdigit() and int(pr_clean) > 0)
+    if has_pos_pr or _SN_ATTR_RE.search(attr_s) or _SERIAL_IN_TEXT_RE.search(combined_sub):
+        types.add("Numbered")
+
+    # 4. Base vs Insert vs Parallel
+    root_sub, par_qual, is_base_root = decompose_checklist_subset_and_parallel(
+        sub_s, par_s, known_insert_roots=known_insert_roots
+    )
+    if is_base_root:
+        if par_qual:
+            types.add("Parallel")
+        elif "Autograph" in types or "Relic" in types:
+            # On-card Base Autograph / Base Relic is not plain common Base
+            pass
+        elif "Numbered" in types:
+            types.add("Parallel")
+        else:
+            types.add("Base")
+    else:
+        types.add("Insert")
+        if par_qual:
+            types.add("Parallel")
+
+    return types
+
+
+def _types_to_bitmask(types: set[str] | list[str] | tuple[str, ...]) -> int:
+    mask = 0
+    for t in types:
+        mask |= _TYPE_BIT.get(t, 0)
+    return mask
+
+
+def normalize_scope_filters(
+    scope_filters: Any = None,
+    locked_set: Optional[str] = None,
+    locked_subset: Optional[str] = None,
+) -> list[dict[str, Any]]:
+    """
+    Normalizes `scope_filters` (with backward-compatible fallback to `locked_set`/`locked_subset`)
+    into a canonical list of per-set rule dicts.
+    """
+    raw_rules: list[Any] = []
+    if isinstance(scope_filters, str):
+        s_trim = scope_filters.strip()
+        if s_trim:
+            try:
+                parsed = json.loads(s_trim)
+                if isinstance(parsed, list):
+                    raw_rules = parsed
+                elif isinstance(parsed, dict):
+                    raw_rules = [parsed]
+            except Exception:
+                raw_rules = []
+    elif isinstance(scope_filters, dict):
+        if "scope_filters" in scope_filters or "scopeFilters" in scope_filters:
+            inner = scope_filters.get("scope_filters") or scope_filters.get("scopeFilters")
+            raw_rules = list(inner) if isinstance(inner, (list, tuple)) else ([inner] if isinstance(inner, dict) else [])
+        else:
+            raw_rules = [scope_filters]
+    elif isinstance(scope_filters, (list, tuple)):
+        raw_rules = list(scope_filters)
+
+    normalized_by_set_key: OrderedDict[str, dict[str, Any]] = OrderedDict()
+
+    for item in raw_rules:
+        if isinstance(item, str):
+            set_str = _normalize_set_str(item)
+            if set_str.lower() in _IGNORE_SET_SENTINELS:
+                continue
+            item = {"set": set_str, "mode": "all"}
+        elif not isinstance(item, dict):
+            continue
+
+        set_str = _normalize_set_str(item.get("set") or item.get("set_name") or item.get("setName") or "")
+        if set_str.lower() in _IGNORE_SET_SENTINELS:
+            continue
+        sk = canonical_set_key(set_str)
+        if not sk:
+            continue
+
+        inc_subs = _clean_str_list(item.get("include_subsets") or item.get("includeSubsets"))
+        exc_subs = _clean_str_list(item.get("exclude_subsets") or item.get("excludeSubsets"))
+        inc_pars = _clean_str_list(item.get("include_parallels") or item.get("includeParallels"))
+        exc_pars = _clean_str_list(item.get("exclude_parallels") or item.get("excludeParallels"))
+        inc_pkw = _clean_str_list(item.get("include_parallel_keywords") or item.get("includeParallelKeywords"))
+        exc_pkw = _clean_str_list(item.get("exclude_parallel_keywords") or item.get("excludeParallelKeywords"))
+        inc_types = _clean_card_types(item.get("include_card_types") or item.get("includeCardTypes"))
+        exc_types = _clean_card_types(item.get("exclude_card_types") or item.get("excludeCardTypes"))
+        inc_attrs = [a.upper() for a in _clean_str_list(item.get("include_attributes") or item.get("includeAttributes"))]
+        exc_attrs = [a.upper() for a in _clean_str_list(item.get("exclude_attributes") or item.get("excludeAttributes"))]
+
+        has_any_subfilter = any(
+            (inc_subs, exc_subs, inc_pars, exc_pars, inc_pkw, exc_pkw, inc_types, exc_types, inc_attrs, exc_attrs)
+        )
+        raw_mode = str(item.get("mode") or "").strip().lower()
+        if raw_mode == "all" or not has_any_subfilter:
+            eff_mode = "all"
+        else:
+            eff_mode = "filtered"
+
+        rule_obj: dict[str, Any] = {
+            "set": set_str,
+            "mode": eff_mode,
+            "include_subsets": inc_subs,
+            "exclude_subsets": exc_subs,
+            "include_parallels": inc_pars,
+            "exclude_parallels": exc_pars,
+            "include_parallel_keywords": inc_pkw,
+            "exclude_parallel_keywords": exc_pkw,
+            "include_card_types": inc_types,
+            "exclude_card_types": exc_types,
+            "include_attributes": inc_attrs,
+            "exclude_attributes": exc_attrs,
+        }
+
+        if sk in normalized_by_set_key:
+            # Merge duplicate rules targeting the same canonical set cleanly
+            prev = normalized_by_set_key[sk]
+            if prev["mode"] == "all" or eff_mode == "all":
+                prev["mode"] = "all"
+                for k_lst in (
+                    "include_subsets", "exclude_subsets", "include_parallels", "exclude_parallels",
+                    "include_parallel_keywords", "exclude_parallel_keywords", "include_card_types",
+                    "exclude_card_types", "include_attributes", "exclude_attributes",
+                ):
+                    prev[k_lst] = []
+            else:
+                for k_lst in (
+                    "include_subsets", "exclude_subsets", "include_parallels", "exclude_parallels",
+                    "include_parallel_keywords", "exclude_parallel_keywords", "include_card_types",
+                    "exclude_card_types", "include_attributes", "exclude_attributes",
+                ):
+                    prev[k_lst] = _clean_str_list(list(prev[k_lst]) + list(rule_obj[k_lst]))
+        else:
+            normalized_by_set_key[sk] = rule_obj
+
+    if normalized_by_set_key:
+        return list(normalized_by_set_key.values())
+
+    # Legacy fallback: locked_set + optional locked_subset
+    l_set = _normalize_set_str(locked_set)
+    if l_set.lower() in _IGNORE_SET_SENTINELS:
+        return []
+    l_sub = _normalize_set_str(locked_subset)
+    if l_sub.lower() in _IGNORE_SUBSET_SENTINELS:
+        return [
+            {
+                "set": l_set,
+                "mode": "all",
+                "include_subsets": [],
+                "exclude_subsets": [],
+                "include_parallels": [],
+                "exclude_parallels": [],
+                "include_parallel_keywords": [],
+                "exclude_parallel_keywords": [],
+                "include_card_types": [],
+                "exclude_card_types": [],
+                "include_attributes": [],
+                "exclude_attributes": [],
+            }
+        ]
+
+    if _is_canon_base_text(l_sub):
+        return [
+            {
+                "set": l_set,
+                "mode": "filtered",
+                "include_subsets": ["Base"],
+                "exclude_subsets": [],
+                "include_parallels": [],
+                "exclude_parallels": [],
+                "include_parallel_keywords": [],
+                "exclude_parallel_keywords": [],
+                "include_card_types": ["Base"],
+                "exclude_card_types": [],
+                "include_attributes": [],
+                "exclude_attributes": [],
+            }
+        ]
+
+    # Non-Base locked_subset could be either an Insert ("Beam Team") or a Parallel ("Light Blue")
+    return [
+        {
+            "set": l_set,
+            "mode": "filtered",
+            "include_subsets": [l_sub],
+            "exclude_subsets": [],
+            "include_parallels": [l_sub],
+            "exclude_parallels": [],
+            "include_parallel_keywords": [],
+            "exclude_parallel_keywords": [],
+            "include_card_types": [],
+            "exclude_card_types": [],
+            "include_attributes": [],
+            "exclude_attributes": [],
+        }
+    ]
+
+
+@dataclass(frozen=True)
+class _CompiledSetRule:
+    set_name: str
+    set_key: str
+    is_all: bool
+    inc_sub_canons: frozenset[str]
+    exc_sub_canons: frozenset[str]
+    inc_par_canons: frozenset[str]
+    exc_par_canons: frozenset[str]
+    inc_par_kws: tuple[str, ...]
+    exc_par_kws: tuple[str, ...]
+    has_union_selector: bool
+    inc_type_mask: int
+    exc_type_mask: int
+    inc_attrs: frozenset[str]
+    exc_attrs: frozenset[str]
+
+
+def _compile_rules_map(norm_rules: list[dict[str, Any]]) -> dict[str, _CompiledSetRule]:
+    compiled: dict[str, _CompiledSetRule] = {}
+    for r in norm_rules:
+        s_name = r["set"]
+        sk = canonical_set_key(s_name)
+        if not sk:
+            continue
+        is_all = r.get("mode") == "all"
+        inc_subs = frozenset(canonical_subset_key(x, s_name) for x in r.get("include_subsets", []) if str(x).strip())
+        exc_subs = frozenset(canonical_subset_key(x, s_name) for x in r.get("exclude_subsets", []) if str(x).strip())
+        inc_pars = frozenset(canonical_subset_key(x, s_name) for x in r.get("include_parallels", []) if str(x).strip())
+        exc_pars = frozenset(canonical_subset_key(x, s_name) for x in r.get("exclude_parallels", []) if str(x).strip())
+        inc_pkw = tuple(str(x).strip().lower() for x in r.get("include_parallel_keywords", []) if str(x).strip())
+        exc_pkw = tuple(str(x).strip().lower() for x in r.get("exclude_parallel_keywords", []) if str(x).strip())
+        inc_tmask = _types_to_bitmask(r.get("include_card_types", []))
+        exc_tmask = _types_to_bitmask(r.get("exclude_card_types", []))
+        inc_a = frozenset(str(x).strip().upper() for x in r.get("include_attributes", []) if str(x).strip())
+        exc_a = frozenset(str(x).strip().upper() for x in r.get("exclude_attributes", []) if str(x).strip())
+
+        compiled[sk] = _CompiledSetRule(
+            set_name=s_name,
+            set_key=sk,
+            is_all=is_all,
+            inc_sub_canons=inc_subs,
+            exc_sub_canons=exc_subs,
+            inc_par_canons=inc_pars,
+            exc_par_canons=exc_pars,
+            inc_par_kws=inc_pkw,
+            exc_par_kws=exc_pkw,
+            has_union_selector=bool(inc_subs or inc_pars or inc_pkw),
+            inc_type_mask=inc_tmask,
+            exc_type_mask=exc_tmask,
+            inc_attrs=inc_a,
+            exc_attrs=exc_a,
+        )
+    return compiled
+
+
+@dataclass(frozen=True)
+class _IndexedGroupEntry:
+    set_name: str
+    set_key: str
+    raw_subset: str
+    raw_parallel: str
+    root_subset: str
+    par_qual: str
+    eff_sub_canon: str
+    root_sub_canon: str
+    par_canon: str
+    sub_par_lower: str
+    par_lower: str
+    type_mask: int
+    card_types: frozenset[str]
+    attr_tokens: frozenset[str]
+    row_count: int
+    row_indices: np.ndarray
+
+
+class _CompiledChecklistIndex:
+    """Pre-parsed, set-bucketed group index enabling <5ms filtering/counting on 1M+ rows."""
+
+    def __init__(self, df: pd.DataFrame):
+        self.total_rows: int = int(len(df))
+        self.groups_by_set_key: dict[str, list[_IndexedGroupEntry]] = defaultdict(list)
+        self.set_display_by_key: dict[str, str] = {}
+        self.all_sets_sorted: list[str] = []
+
+        if self.total_rows == 0:
+            return
+
+        set_col = df["Set"].astype(str) if "Set" in df.columns else pd.Series([""] * self.total_rows)
+        sub_name_col = "Subset" if "Subset" in df.columns else ("Subset_Parallel" if "Subset_Parallel" in df.columns else None)
+        sub_col = df[sub_name_col].astype(str) if sub_name_col else pd.Series(["Base"] * self.total_rows)
+        par_col = df["Parallel"].astype(str) if "Parallel" in df.columns else pd.Series([""] * self.total_rows)
+        attr_col = df["Attributes"].astype(str) if "Attributes" in df.columns else pd.Series([""] * self.total_rows)
+        pr_name_col = "Print Run" if "Print Run" in df.columns else ("Print_Run" if "Print_Run" in df.columns else None)
+        pr_col = df[pr_name_col].astype(str) if pr_name_col else pd.Series([""] * self.total_rows)
+
+        # Normalize Print Run strictly to boolean has_pos_pr so distinct "/99" vs "/50" don't explode group count
+        pr_has_num = pr_col.str.contains(r"[1-9]", regex=True, na=False)
+
+        grouped_df = pd.DataFrame(
+            {
+                "s": set_col,
+                "sub": sub_col,
+                "par": par_col,
+                "attr": attr_col,
+                "pr_pos": pr_has_num,
+            },
+            copy=False,
+        )
+
+        # First pass: collect distinct subsets per set to identify multi-variant insert roots accurately
+        raw_groups = grouped_df.groupby(["s", "sub", "par", "attr", "pr_pos"], sort=False, observed=True).indices
+        subsets_per_set: dict[str, set[str]] = defaultdict(set)
+        for (s_raw, sub_raw, par_raw, _attr_raw, _pr_pos) in raw_groups.keys():
+            s_clean = _normalize_set_str(s_raw)
+            if s_clean:
+                subsets_per_set[s_clean].add(_normalize_set_str(sub_raw) or "Base")
+
+        insert_roots_by_set: dict[str, set[str]] = {}
+        for s_clean, sub_set in subsets_per_set.items():
+            cand_roots: set[str] = set()
+            for sv in sub_set:
+                r_sub, p_qual, is_b = decompose_checklist_subset_and_parallel(sv, "")
+                if not is_b and not p_qual:
+                    cand_roots.add(r_sub)
+            insert_roots_by_set[s_clean] = cand_roots
+
+        for (s_raw, sub_raw, par_raw, attr_raw, pr_pos), idx_arr in raw_groups.items():
+            s_clean = _normalize_set_str(s_raw)
+            if not s_clean:
+                continue
+            sk = canonical_set_key(s_clean)
+            if not sk:
+                continue
+            if sk not in self.set_display_by_key:
+                self.set_display_by_key[sk] = s_clean
+
+            known_roots = insert_roots_by_set.get(s_clean)
+            sub_clean = _normalize_set_str(sub_raw) or "Base"
+            par_clean = _normalize_set_str(par_raw)
+            if par_clean.lower() in ("none", "nan", "null", "n/a", "base", "base set"):
+                par_clean = ""
+
+            root_sub, par_qual, is_base_root = decompose_checklist_subset_and_parallel(
+                sub_clean, par_clean, known_insert_roots=known_roots
+            )
+            pr_sample = "1" if pr_pos else ""
+            c_types = frozenset(
+                classify_checklist_row_card_types(
+                    sub_clean, attr_raw, pr_sample, par_clean, known_insert_roots=known_roots
+                )
+            )
+            t_mask = _types_to_bitmask(c_types)
+            a_toks = _extract_attr_tokens(str(attr_raw or ""))
+
+            if par_clean:
+                eff_sub_str = par_clean if is_base_root else f"{root_sub} - {par_clean}"
+            else:
+                eff_sub_str = sub_clean
+
+            eff_sub_canon = canonical_subset_key(eff_sub_str, s_clean)
+            root_sub_canon = canonical_subset_key(root_sub, s_clean)
+            par_canon = canonical_subset_key(par_qual, s_clean) if par_qual else ""
+
+            sub_par_low = f"{sub_clean} {par_clean}".strip().lower()
+            par_low = (par_qual or (sub_clean if "Parallel" in c_types else "")).strip().lower()
+            idx_np = np.asarray(idx_arr, dtype=np.int64)
+
+            entry = _IndexedGroupEntry(
+                set_name=s_clean,
+                set_key=sk,
+                raw_subset=sub_clean,
+                raw_parallel=par_clean,
+                root_subset=root_sub,
+                par_qual=par_qual,
+                eff_sub_canon=eff_sub_canon,
+                root_sub_canon=root_sub_canon,
+                par_canon=par_canon,
+                sub_par_lower=sub_par_low,
+                par_lower=par_low,
+                type_mask=t_mask,
+                card_types=c_types,
+                attr_tokens=a_toks,
+                row_count=int(idx_np.size),
+                row_indices=idx_np,
+            )
+            self.groups_by_set_key[sk].append(entry)
+
+        self.all_sets_sorted = sorted(self.set_display_by_key.values())
+
+
+def _match_group_against_rule(grp: _IndexedGroupEntry, rule: _CompiledSetRule) -> bool:
+    """Evaluates a single set rule with strict union/intersection/veto semantics."""
+    if rule.is_all:
+        return True
+
+    # 1. Hard exclude_* vetoes
+    if rule.exc_type_mask and (grp.type_mask & rule.exc_type_mask):
+        return False
+    if rule.exc_sub_canons and (grp.eff_sub_canon in rule.exc_sub_canons or grp.root_sub_canon in rule.exc_sub_canons):
+        return False
+    if rule.exc_par_canons and grp.par_canon and (grp.par_canon in rule.exc_par_canons or grp.eff_sub_canon in rule.exc_par_canons):
+        return False
+    if rule.exc_par_kws and any(kw in grp.sub_par_lower for kw in rule.exc_par_kws):
+        return False
+    if rule.exc_attrs and (grp.attr_tokens & rule.exc_attrs):
+        return False
+
+    # 2. Union selector: (include_subsets ∪ include_parallels ∪ include_parallel_keywords)
+    if rule.has_union_selector:
+        matched_union = False
+        if rule.inc_sub_canons and grp.eff_sub_canon in rule.inc_sub_canons:
+            matched_union = True
+        if not matched_union and rule.inc_par_canons:
+            if grp.par_canon and grp.par_canon in rule.inc_par_canons:
+                matched_union = True
+            elif ("Parallel" in grp.card_types) and grp.eff_sub_canon in rule.inc_par_canons:
+                matched_union = True
+        if not matched_union and rule.inc_par_kws:
+            # Keyword matches parallel qualifier or parallel/subset name (excluding plain Base)
+            target_txt = grp.par_lower if grp.par_lower else ("" if "Base" in grp.card_types else grp.sub_par_lower)
+            if target_txt and any(kw in target_txt for kw in rule.inc_par_kws):
+                matched_union = True
+        if not matched_union:
+            return False
+
+    # 3. Intersect with include_card_types (if non-empty)
+    if rule.inc_type_mask and not (grp.type_mask & rule.inc_type_mask):
+        return False
+
+    # 4. Intersect with include_attributes (if non-empty)
+    if rule.inc_attrs and not (grp.attr_tokens & rule.inc_attrs):
+        return False
+
+    return True
+
+
+def _resolve_live_checklist_path(checklist_path: Optional[Path | str] = None) -> Path:
+    if checklist_path is not None:
+        return Path(checklist_path)
+    if _cfg.CHECKLIST_PATH != _ORIG_CFG_CHECKLIST_PATH and Path(_cfg.CHECKLIST_PATH).exists():
+        return Path(_cfg.CHECKLIST_PATH)
+    live_base = get_live_base_dir()
+    candidates = (
+        live_base / "Data" / "Checklists_and_Resources" / "Master_Checklist.csv",
+        live_base / "Checklists" / "Master_Checklist.csv",
+        live_base / "Data" / "Master_Checklist.csv",
+    )
+    for cand in candidates:
+        if cand.exists():
+            return cand
+    return candidates[0]
+
+
+def _get_or_build_file_index(checklist_path: Optional[Path | str] = None) -> _CompiledChecklistIndex:
+    path = _resolve_live_checklist_path(checklist_path)
+    if not path.exists() or not path.is_file():
+        return _CompiledChecklistIndex(pd.DataFrame())
+    st = path.stat()
+    key = (str(path.resolve()), int(st.st_mtime_ns), int(st.st_size))
+    with _INDEX_CACHE_LOCK:
+        cached = _FILE_INDEX_CACHE.get(key)
+        if cached is not None:
+            _FILE_INDEX_CACHE.move_to_end(key)
+            return cached
+
+    # Fast minimal-column CSV load
+    use_cols_set = {"Set", "Subset", "Subset_Parallel", "Parallel", "Attributes", "Print Run", "Print_Run"}
+    df = pd.read_csv(
+        path,
+        dtype=str,
+        keep_default_na=False,
+        usecols=lambda c: c in use_cols_set,
+    )
+    idx_obj = _CompiledChecklistIndex(df)
+    with _INDEX_CACHE_LOCK:
+        _FILE_INDEX_CACHE[key] = idx_obj
+        _FILE_INDEX_CACHE.move_to_end(key)
+        while len(_FILE_INDEX_CACHE) > 8:
+            _FILE_INDEX_CACHE.popitem(last=False)
+    return idx_obj
+
+
+def _get_or_build_df_index(df: pd.DataFrame) -> _CompiledChecklistIndex:
+    if df is None or df.empty:
+        return _CompiledChecklistIndex(pd.DataFrame())
+    n = len(df)
+    if n < 1500:
+        return _CompiledChecklistIndex(df)
+    step = max(1, n // 64)
+    sample_cols = [c for c in ("Set", "Subset", "Subset_Parallel", "Parallel", "Attributes", "Print Run") if c in df.columns]
+    sample_df = df[sample_cols].iloc[::step] if sample_cols else df.iloc[::step]
+    fp_hash = int(pd.util.hash_pandas_object(sample_df, index=True).sum())
+    key = (n, tuple(df.columns), fp_hash)
+    with _INDEX_CACHE_LOCK:
+        cached = _DF_INDEX_CACHE.get(key)
+        if cached is not None:
+            _DF_INDEX_CACHE.move_to_end(key)
+            return cached
+    idx_obj = _CompiledChecklistIndex(df)
+    with _INDEX_CACHE_LOCK:
+        _DF_INDEX_CACHE[key] = idx_obj
+        _DF_INDEX_CACHE.move_to_end(key)
+        while len(_DF_INDEX_CACHE) > 12:
+            _DF_INDEX_CACHE.popitem(last=False)
+    return idx_obj
+
+
+def is_set_allowed_by_scope(
+    set_name: str,
+    scope_filters: Any = None,
+    locked_set: Optional[str] = None,
+    **_extra_kwargs: Any,
+) -> bool:
+    """Returns True if `set_name` is permitted by `scope_filters` (or True when unscoped)."""
+    norm_rules = normalize_scope_filters(scope_filters=scope_filters, locked_set=locked_set)
+    if not norm_rules:
+        return True
+    sk = canonical_set_key(set_name)
+    if not sk:
+        return False
+    allowed_keys = {canonical_set_key(r["set"]) for r in norm_rules}
+    return sk in allowed_keys
+
+
+def is_set_subset_allowed_by_scope(
+    set_name: str,
+    subset_name: Optional[str] = None,
+    scope_filters: Any = None,
+    *,
+    locked_set: Optional[str] = None,
+    locked_subset: Optional[str] = None,
+    parallel: str = "",
+    attributes: str = "",
+    print_run: str = "",
+    known_insert_roots: Optional[set[str]] = None,
+    **_extra_kwargs: Any,
+) -> bool:
+    """
+    Fast check used during Reference_Library / DINOv2 lazy indexing and parallel candidate filtering.
+    When `subset_name is None`, checks set-level membership only.
+    """
+    norm_rules = (
+        scope_filters
+        if (
+            isinstance(scope_filters, list)
+            and scope_filters
+            and isinstance(scope_filters[0], dict)
+            and "include_subsets" in scope_filters[0]
+            and "mode" in scope_filters[0]
+        )
+        else normalize_scope_filters(scope_filters=scope_filters, locked_set=locked_set, locked_subset=locked_subset)
+    )
+    if not norm_rules:
+        return True
+
+    sk = canonical_set_key(set_name)
+    if not sk:
+        return False
+
+    rules_map = _compile_rules_map(norm_rules)
+    rule = rules_map.get(sk)
+    if rule is None:
+        return False
+    if subset_name is None or rule.is_all:
+        return True
+
+    sub_clean = _normalize_set_str(subset_name) or "Base"
+    par_clean = _normalize_set_str(parallel)
+    if par_clean.lower() in ("none", "nan", "null", "n/a", "base", "base set"):
+        par_clean = ""
+
+    root_sub, par_qual, is_base_root = decompose_checklist_subset_and_parallel(
+        sub_clean, par_clean, known_insert_roots=known_insert_roots
+    )
+    c_types = frozenset(
+        classify_checklist_row_card_types(
+            sub_clean, attributes, print_run, par_clean, known_insert_roots=known_insert_roots
+        )
+    )
+    eff_sub_str = (par_clean if is_base_root else f"{root_sub} - {par_clean}") if par_clean else sub_clean
+    grp = _IndexedGroupEntry(
+        set_name=_normalize_set_str(set_name),
+        set_key=sk,
+        raw_subset=sub_clean,
+        raw_parallel=par_clean,
+        root_subset=root_sub,
+        par_qual=par_qual,
+        eff_sub_canon=canonical_subset_key(eff_sub_str, set_name),
+        root_sub_canon=canonical_subset_key(root_sub, set_name),
+        par_canon=canonical_subset_key(par_qual, set_name) if par_qual else "",
+        sub_par_lower=f"{sub_clean} {par_clean}".strip().lower(),
+        par_lower=(par_qual or (sub_clean if "Parallel" in c_types else "")).strip().lower(),
+        type_mask=_types_to_bitmask(c_types),
+        card_types=c_types,
+        attr_tokens=_extract_attr_tokens(attributes),
+        row_count=1,
+        row_indices=np.empty(0, dtype=np.int64),
+    )
+    return _match_group_against_rule(grp, rule)
+
+
+def compile_scoped_checklist(
+    df: pd.DataFrame,
+    scope_filters: Any = None,
+    locked_set: Optional[str] = None,
+    locked_subset: Optional[str] = None,
+    parallels_map: Optional[dict] = None,
+    print_run_map: Optional[dict] = None,
+) -> tuple[pd.DataFrame, dict[str, Any]]:
+    """
+    Compiles a scoped checklist DataFrame across the union of per-set rules with zero cross-set leakage.
+
+    Returns `(filtered_df, meta)` where `meta` contains:
+      - `is_scoped: bool`
+      - `normalized_filters: list[dict]`
+      - `allowed_sets: list[str]`
+      - `total_rows: int`
+      - `scoped_rows: int`
+      - `per_set_counts: dict[str, int]`
+      - `elapsed_ms: float`
+      - `scoped_parallels_map: dict` (populated when `parallels_map` is provided)
+    """
+    t0 = time.perf_counter()
+    norm_rules = normalize_scope_filters(
+        scope_filters=scope_filters, locked_set=locked_set, locked_subset=locked_subset
+    )
+    if df is None:
+        empty_df = pd.DataFrame()
+        return empty_df, {
+            "is_scoped": bool(norm_rules),
+            "normalized_filters": norm_rules,
+            "allowed_sets": [r["set"] for r in norm_rules],
+            "total_rows": 0,
+            "scoped_rows": 0,
+            "per_set_counts": {},
+            "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 3),
+            "scoped_parallels_map": {},
+        }
+
+    total_rows = int(len(df))
+    if not norm_rules:
+        elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+        return df, {
+            "is_scoped": False,
+            "normalized_filters": [],
+            "allowed_sets": [],
+            "total_rows": total_rows,
+            "scoped_rows": total_rows,
+            "per_set_counts": {},
+            "elapsed_ms": elapsed_ms,
+            "scoped_parallels_map": dict(parallels_map) if isinstance(parallels_map, dict) else {},
+        }
+
+    rules_map = _compile_rules_map(norm_rules)
+
+    # Special support when `df` is a deduplicated `root_df` accompanied by `parallels_map`
+    if isinstance(parallels_map, dict) and parallels_map and not df.empty:
+        pr_lookup = print_run_map or {}
+        kept_indices: list[int] = []
+        updated_subsets: dict[int, str] = {}
+        scoped_pmap: dict[Any, list[str]] = {}
+        per_set_counts: dict[str, int] = {r["set"]: 0 for r in norm_rules}
+
+        for row_pos, (_, row) in enumerate(df.iterrows()):
+            s_val = _normalize_set_str(row.get("Set", ""))
+            sk = canonical_set_key(s_val)
+            rule = rules_map.get(sk)
+            if rule is None:
+                continue
+            cn_val = str(row.get("Card Number", "")).strip()
+            n_cn = str(row.get("norm_cnum") or norm(cn_val))
+            plr_val = str(row.get("Player", "")).strip()
+            n_plr = str(row.get("norm_player") or norm(plr_val))
+            attr_val = str(row.get("Attributes", "")).strip()
+            pk_norm = (s_val, n_cn, n_plr)
+            pk_raw = (s_val, cn_val, plr_val)
+            cand_subs = parallels_map.get(pk_norm) or parallels_map.get(pk_raw) or [str(row.get("Subset", "Base"))]
+
+            allowed_subs: list[str] = []
+            for sub_c in cand_subs:
+                pr_c = (
+                    pr_lookup.get((s_val, sub_c, n_cn))
+                    or pr_lookup.get((s_val, sub_c, cn_val))
+                    or (str(row.get("Print Run", "")) if sub_c == row.get("Subset") else "")
+                )
+                if is_set_subset_allowed_by_scope(
+                    s_val, sub_c, norm_rules, attributes=attr_val, print_run=pr_c
+                ):
+                    allowed_subs.append(sub_c)
+
+            if allowed_subs:
+                kept_indices.append(row_pos)
+                scoped_pmap[pk_norm] = allowed_subs
+                if pk_raw != pk_norm:
+                    scoped_pmap[pk_raw] = allowed_subs
+                cur_sub = str(row.get("Subset", "Base"))
+                if cur_sub not in allowed_subs:
+                    updated_subsets[row_pos] = allowed_subs[0]
+                per_set_counts[rule.set_name] = per_set_counts.get(rule.set_name, 0) + 1
+
+        if kept_indices:
+            out_df = df.iloc[kept_indices].copy()
+            if updated_subsets and "Subset" in out_df.columns:
+                new_sub_vals = [
+                    updated_subsets.get(orig_pos, cur_s)
+                    for orig_pos, cur_s in zip(kept_indices, out_df["Subset"])
+                ]
+                out_df["Subset"] = new_sub_vals
+            out_df.reset_index(drop=True, inplace=True)
+        else:
+            out_df = df.iloc[0:0].copy()
+
+        elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+        return out_df, {
+            "is_scoped": True,
+            "normalized_filters": norm_rules,
+            "allowed_sets": [r["set"] for r in norm_rules],
+            "total_rows": total_rows,
+            "scoped_rows": int(len(out_df)),
+            "per_set_counts": per_set_counts,
+            "elapsed_ms": elapsed_ms,
+            "scoped_parallels_map": scoped_pmap,
+        }
+
+    # Standard row-accurate vectorized checklist filtering via pre-indexed groups
+    idx_obj = _get_or_build_df_index(df)
+    matched_arrays: list[np.ndarray] = []
+    per_set_counts = {r["set"]: 0 for r in norm_rules}
+
+    for sk, rule in rules_map.items():
+        grp_list = idx_obj.groups_by_set_key.get(sk, [])
+        set_cnt = 0
+        for grp in grp_list:
+            if _match_group_against_rule(grp, rule):
+                matched_arrays.append(grp.row_indices)
+                set_cnt += grp.row_count
+        per_set_counts[rule.set_name] = set_cnt
+
+    if matched_arrays:
+        all_idx = np.concatenate(matched_arrays) if len(matched_arrays) > 1 else matched_arrays[0]
+        if len(matched_arrays) > 1:
+            all_idx = np.sort(all_idx)
+        filtered_df = df.iloc[all_idx].copy().reset_index(drop=True)
+    else:
+        filtered_df = df.iloc[0:0].copy()
+
+    elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+    return filtered_df, {
+        "is_scoped": True,
+        "normalized_filters": norm_rules,
+        "allowed_sets": [r["set"] for r in norm_rules],
+        "total_rows": total_rows,
+        "scoped_rows": int(len(filtered_df)),
+        "per_set_counts": per_set_counts,
+        "elapsed_ms": elapsed_ms,
+        "scoped_parallels_map": {},
+    }
+
+
+def preview_scope_filter_counts(
+    scope_filters: Any = None,
+    locked_set: Optional[str] = None,
+    locked_subset: Optional[str] = None,
+    df: Optional[pd.DataFrame] = None,
+    checklist_path: Optional[Path | str] = None,
+) -> dict[str, Any]:
+    """
+    Evaluates `scope_filters` against the cached pre-parsed checklist index in <5ms (well under 50ms
+    even on 1,000,000+ rows).
+    """
+    t0 = time.perf_counter()
+    idx_obj = _get_or_build_df_index(df) if df is not None else _get_or_build_file_index(checklist_path)
+    norm_rules = normalize_scope_filters(
+        scope_filters=scope_filters, locked_set=locked_set, locked_subset=locked_subset
+    )
+
+    total_rows = idx_obj.total_rows
+    if not norm_rules:
+        per_set_all = {
+            idx_obj.set_display_by_key[sk]: sum(g.row_count for g in grps)
+            for sk, grps in idx_obj.groups_by_set_key.items()
+            if sk in idx_obj.set_display_by_key
+        }
+        elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+        return {
+            "ok": True,
+            "success": True,
+            "total_rows": total_rows,
+            "scoped_rows": total_rows,
+            "per_set_counts": per_set_all,
+            "elapsed_ms": elapsed_ms,
+            "normalized_filters": [],
+        }
+
+    rules_map = _compile_rules_map(norm_rules)
+    per_set_counts: dict[str, int] = {r["set"]: 0 for r in norm_rules}
+    scoped_rows = 0
+
+    for sk, rule in rules_map.items():
+        set_cnt = 0
+        for grp in idx_obj.groups_by_set_key.get(sk, []):
+            if _match_group_against_rule(grp, rule):
+                set_cnt += grp.row_count
+        per_set_counts[rule.set_name] = set_cnt
+        scoped_rows += set_cnt
+
+    elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+    return {
+        "ok": True,
+        "success": True,
+        "total_rows": total_rows,
+        "scoped_rows": scoped_rows,
+        "per_set_counts": per_set_counts,
+        "elapsed_ms": elapsed_ms,
+        "normalized_filters": norm_rules,
+    }
+
+
+def get_scope_filter_options(
+    set_name: str = "",
+    df: Optional[pd.DataFrame] = None,
+    checklist_path: Optional[Path | str] = None,
+) -> dict[str, Any]:
+    """
+    Returns distinct `subsets` (inserts/roots), `parallels`, `card_types`, and `attributes`
+    for `set_name` from `Master_Checklist.csv` (or all distinct sets if `set_name` is omitted).
+    """
+    idx_obj = _get_or_build_df_index(df) if df is not None else _get_or_build_file_index(checklist_path)
+    clean_set = _normalize_set_str(set_name)
+    if not clean_set or clean_set.lower() in _IGNORE_SET_SENTINELS:
+        return {
+            "ok": True,
+            "success": True,
+            "set": "",
+            "sets": idx_obj.all_sets_sorted,
+            "total_rows": idx_obj.total_rows,
+            "subsets": [],
+            "parallels": [],
+            "card_types": list(VALID_CARD_TYPES),
+            "attributes": [],
+        }
+
+    sk = canonical_set_key(clean_set)
+    grps = idx_obj.groups_by_set_key.get(sk, [])
+    resolved_set = idx_obj.set_display_by_key.get(sk, clean_set)
+
+    subsets_set: set[str] = set()
+    parallels_set: set[str] = set()
+    card_types_present: set[str] = set()
+    attrs_set: set[str] = set()
+    set_rows = 0
+
+    for g in grps:
+        set_rows += g.row_count
+        if g.root_subset:
+            subsets_set.add(g.root_subset)
+        if "Insert" in g.card_types and not g.par_qual:
+            subsets_set.add(g.raw_subset)
+        if g.par_qual:
+            parallels_set.add(g.par_qual)
+        elif "Parallel" in g.card_types:
+            parallels_set.add(g.raw_subset)
+        card_types_present.update(g.card_types)
+        attrs_set.update(g.attr_tokens)
+
+    ordered_subsets = sorted(subsets_set, key=lambda x: (0 if x == "Base" else 1, x.lower()))
+    ordered_parallels = sorted(parallels_set, key=lambda x: x.lower())
+    ordered_types = [t for t in VALID_CARD_TYPES if t in card_types_present]
+    ordered_attrs = sorted(attrs_set)
+
+    return {
+        "ok": True,
+        "success": True,
+        "set": resolved_set,
+        "sets": idx_obj.all_sets_sorted,
+        "total_rows": set_rows,
+        "subsets": ordered_subsets,
+        "parallels": ordered_parallels,
+        "card_types": ordered_types,
+        "attributes": ordered_attrs,
+    }
+
+
+# ==============================================================================
+# PRESET PERSISTENCE (`<LIVE_BASE_DIR>/Data/scope_filter_presets.json`)
+# ==============================================================================
+def get_scope_filter_presets_path() -> Path:
+    return get_live_base_dir() / "Data" / "scope_filter_presets.json"
+
+
+def _slugify_preset_id(name: str) -> str:
+    slug = re.sub(r"[^a-z0-9]+", "-", strip_accents(str(name or "")).lower()).strip("-")
+    return slug or f"preset-{int(time.time() * 1000)}"
+
+
+def list_scope_filter_presets(presets_path: Optional[Path | str] = None) -> list[dict[str, Any]]:
+    path = Path(presets_path) if presets_path is not None else get_scope_filter_presets_path()
+    with _PRESET_LOCK:
+        if not path.exists() or not path.is_file():
+            return []
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8-sig"))
+            if isinstance(raw, dict) and isinstance(raw.get("presets"), list):
+                items = raw["presets"]
+            elif isinstance(raw, list):
+                items = raw
+            else:
+                items = []
+            out: list[dict[str, Any]] = []
+            for it in items:
+                if not isinstance(it, dict):
+                    continue
+                name = str(it.get("name") or it.get("id") or "").strip()
+                if not name:
+                    continue
+                pid = str(it.get("id") or _slugify_preset_id(name)).strip()
+                filters = normalize_scope_filters(
+                    it.get("scope_filters") or it.get("scopeFilters") or it.get("filters") or []
+                )
+                out.append(
+                    {
+                        "id": pid,
+                        "name": name,
+                        "description": str(it.get("description") or "").strip(),
+                        "scope_filters": filters,
+                        "updated_at": str(it.get("updated_at") or ""),
+                    }
+                )
+            return out
+        except Exception:
+            return []
+
+
+def save_scope_filter_preset(
+    name: str,
+    scope_filters: Any,
+    *,
+    preset_id: Optional[str] = None,
+    description: str = "",
+    presets_path: Optional[Path | str] = None,
+) -> dict[str, Any]:
+    clean_name = str(name or preset_id or "").strip()
+    if not clean_name:
+        raise ValueError("Preset 'name' is required.")
+    pid = str(preset_id or _slugify_preset_id(clean_name)).strip()
+    norm_filters = normalize_scope_filters(scope_filters)
+    now_iso = datetime.now().isoformat(timespec="seconds")
+
+    path = Path(presets_path) if presets_path is not None else get_scope_filter_presets_path()
+    with _PRESET_LOCK:
+        existing = list_scope_filter_presets(presets_path=path)
+        new_entry = {
+            "id": pid,
+            "name": clean_name,
+            "description": str(description or "").strip(),
+            "scope_filters": norm_filters,
+            "updated_at": now_iso,
+        }
+        updated_list: list[dict[str, Any]] = []
+        replaced = False
+        for item in existing:
+            if item["id"].lower() == pid.lower() or item["name"].lower() == clean_name.lower():
+                if not replaced:
+                    updated_list.append(new_entry)
+                    replaced = True
+            else:
+                updated_list.append(item)
+        if not replaced:
+            updated_list.append(new_entry)
+
+        path.parent.mkdir(parents=True, exist_ok=True)
+        atomic_write_text(
+            path,
+            json.dumps({"schema_version": 1, "presets": updated_list}, indent=2, ensure_ascii=False),
+            encoding="utf-8",
+        )
+    return new_entry
+
+
+def delete_scope_filter_preset(
+    identifier: str,
+    *,
+    presets_path: Optional[Path | str] = None,
+) -> bool:
+    ident = str(identifier or "").strip()
+    if not ident:
+        return False
+    ident_low = ident.lower()
+    ident_slug = _slugify_preset_id(ident).lower()
+
+    path = Path(presets_path) if presets_path is not None else get_scope_filter_presets_path()
+    with _PRESET_LOCK:
+        existing = list_scope_filter_presets(presets_path=path)
+        kept = [
+            it
+            for it in existing
+            if it["id"].lower() not in (ident_low, ident_slug) and it["name"].lower() != ident_low
+        ]
+        deleted = len(kept) < len(existing)
+        if deleted:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            atomic_write_text(
+                path,
+                json.dumps({"schema_version": 1, "presets": kept}, indent=2, ensure_ascii=False),
+                encoding="utf-8",
+            )
+    return deleted
+
+
+# ==============================================================================
+# HTTP DELEGATION HANDLER (`/api/scope-filters/...`)
+# ==============================================================================
+def _first_query_param(query_params: Optional[dict], *keys: str) -> str:
+    if not isinstance(query_params, dict):
+        return ""
+    for k in keys:
+        val = query_params.get(k)
+        if isinstance(val, (list, tuple)):
+            if val and str(val[0]).strip():
+                return str(val[0]).strip()
+        elif val is not None and str(val).strip():
+            return str(val).strip()
+    return ""
+
+
+def handle_scope_filter_http_request(
+    method: str,
+    route: str,
+    query_params: Optional[dict] = None,
+    payload: Optional[dict] = None,
+) -> Optional[tuple[int, dict[str, Any]]]:
+    """
+    Unified HTTP handler for `/api/scope-filters/*` delegated from `launch_tabulas_hub.py`.
+    Returns `(status_code, response_dict)` when `route` matches `/api/scope-filters*`, else `None`.
+    """
+    raw_route = str(route or "")
+    if "?" in raw_route:
+        parsed_u = urlparse(raw_route)
+        clean_route = unquote(parsed_u.path).rstrip("/") or "/"
+        if not query_params:
+            query_params = parse_qs(parsed_u.query)
+    else:
+        clean_route = unquote(raw_route).rstrip("/") or "/"
+
+    if not clean_route.startswith("/api/scope-filters"):
+        return None
+
+    m_up = str(method or "GET").strip().upper()
+    body = payload if isinstance(payload, dict) else {}
+
+    try:
+        # 1. GET /api/scope-filters/options?set=<name>
+        if clean_route == "/api/scope-filters/options":
+            set_q = _first_query_param(query_params, "set", "set_name", "setName") or str(
+                body.get("set") or body.get("set_name") or body.get("setName") or ""
+            ).strip()
+            return 200, get_scope_filter_options(set_name=set_q)
+
+        # 2. POST (or GET) /api/scope-filters/preview-count
+        if clean_route == "/api/scope-filters/preview-count":
+            sf_arg = (
+                body.get("scope_filters")
+                if "scope_filters" in body
+                else (body.get("scopeFilters") if "scopeFilters" in body else body.get("filters"))
+            )
+            if sf_arg is None and query_params:
+                sf_q = _first_query_param(query_params, "scope_filters", "scopeFilters")
+                if sf_q:
+                    sf_arg = sf_q
+            l_set = body.get("locked_set") or body.get("lockedSet") or _first_query_param(query_params, "locked_set", "lockedSet")
+            l_sub = body.get("locked_subset") or body.get("lockedSubset") or _first_query_param(query_params, "locked_subset", "lockedSubset")
+            return 200, preview_scope_filter_counts(
+                scope_filters=sf_arg,
+                locked_set=l_set,
+                locked_subset=l_sub,
+            )
+
+        # 3. Presets CRUD
+        if clean_route == "/api/scope-filters/presets":
+            if m_up == "GET":
+                presets = list_scope_filter_presets()
+                return 200, {"ok": True, "success": True, "presets": presets}
+
+            if m_up == "POST":
+                action = str(body.get("action") or "").strip().lower()
+                if action == "delete":
+                    ident = str(body.get("id") or body.get("name") or "").strip()
+                    if not ident:
+                        return 400, {"ok": False, "success": False, "error": "Preset 'id' or 'name' required to delete."}
+                    deleted = delete_scope_filter_preset(ident)
+                    return 200, {"ok": True, "success": True, "deleted": deleted, "presets": list_scope_filter_presets()}
+
+                p_name = str(body.get("name") or body.get("preset_name") or body.get("id") or "").strip()
+                if not p_name:
+                    return 400, {"ok": False, "success": False, "error": "Preset 'name' is required."}
+                p_id = str(body.get("id") or "").strip() or None
+                p_desc = str(body.get("description") or "").strip()
+                sf_val = (
+                    body.get("scope_filters")
+                    if "scope_filters" in body
+                    else (body.get("scopeFilters") if "scopeFilters" in body else body.get("filters", []))
+                )
+                saved = save_scope_filter_preset(
+                    name=p_name,
+                    scope_filters=sf_val,
+                    preset_id=p_id,
+                    description=p_desc,
+                )
+                return 200, {"ok": True, "success": True, "preset": saved, "presets": list_scope_filter_presets()}
+
+            if m_up == "DELETE":
+                ident = (
+                    _first_query_param(query_params, "id", "name", "preset")
+                    or str(body.get("id") or body.get("name") or "").strip()
+                )
+                if not ident:
+                    return 400, {"ok": False, "success": False, "error": "Preset 'id' or 'name' required to delete."}
+                deleted = delete_scope_filter_preset(ident)
+                return 200, {"ok": True, "success": True, "deleted": deleted, "presets": list_scope_filter_presets()}
+
+        if clean_route == "/api/scope-filters/presets/delete" and m_up in ("POST", "DELETE"):
+            ident = (
+                str(body.get("id") or body.get("name") or body.get("preset") or "").strip()
+                or _first_query_param(query_params, "id", "name", "preset")
+            )
+            if not ident:
+                return 400, {"ok": False, "success": False, "error": "Preset 'id' or 'name' required to delete."}
+            deleted = delete_scope_filter_preset(ident)
+            return 200, {"ok": True, "success": True, "deleted": deleted, "presets": list_scope_filter_presets()}
+
+        if clean_route.startswith("/api/scope-filters/presets/") and m_up == "DELETE":
+            tail_ident = clean_route[len("/api/scope-filters/presets/") :].strip("/")
+            if tail_ident:
+                deleted = delete_scope_filter_preset(tail_ident)
+                return 200, {"ok": True, "success": True, "deleted": deleted, "presets": list_scope_filter_presets()}
+
+        return 404, {"ok": False, "success": False, "error": f"Unknown scope-filters route: {m_up} {clean_route}"}
+    except Exception as exc:
+        return 500, {"ok": False, "success": False, "error": str(exc)}
+
+
+def clear_scope_filter_caches() -> None:
+    """Clears in-memory compiled checklist index caches (useful in unit tests)."""
+    with _INDEX_CACHE_LOCK:
+        _FILE_INDEX_CACHE.clear()
+        _DF_INDEX_CACHE.clear()
+
+
+__all__ = [
+    "VALID_CARD_TYPES",
+    "classify_checklist_row_card_types",
+    "clear_scope_filter_caches",
+    "compile_scoped_checklist",
+    "decompose_checklist_subset_and_parallel",
+    "delete_scope_filter_preset",
+    "get_scope_filter_options",
+    "get_scope_filter_presets_path",
+    "handle_scope_filter_http_request",
+    "is_set_allowed_by_scope",
+    "is_set_subset_allowed_by_scope",
+    "list_scope_filter_presets",
+    "normalize_scope_filters",
+    "preview_scope_filter_counts",
+    "save_scope_filter_preset",
+]

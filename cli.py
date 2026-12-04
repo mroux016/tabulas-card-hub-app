@@ -63,12 +63,15 @@ from Core.config import (
 from Core.rate_learner import get_rate_learner
 from Core.compute_backend import (
     GPU_USING_JOB_TYPES,
+    MAX_CONCURRENT_SCAN_WORKERS as _DEFAULT_MAX_CONCURRENT_SCAN_WORKERS,
     get_effective_max_gpu_workers,
+    get_effective_max_scan_workers,
     get_recommended_neural_batch_size,
     init_worker_compute_backend,
     probe_system_hardware,
     release_gpu_worker_slot,
 )
+MAX_CONCURRENT_SCAN_WORKERS = _DEFAULT_MAX_CONCURRENT_SCAN_WORKERS
 from Core.neural_vision import build_or_update_neural_embedding_index, download_dinov2_small_model
 from Core.database import (
     find_unarchived_scan_batches,
@@ -162,6 +165,7 @@ JOB_TYPE_ICON_MAP = {
     "download_dinov2_model": "📥",
     "build_neural_index": "🧬",
     "commit_batches": "🎉",
+    "grading_valuation_sale_prep": "💎",
     "tcdb_scrape": "🕷️",
     "tcdb_download_all_images": "📥",
     "tcdb_checklist_and_images": "⚡",
@@ -262,6 +266,29 @@ def _get_running_gpu_slots(exclude_slot: Optional[str] = None) -> list[str]:
     return running_gpu
 
 
+def _get_effective_scan_worker_cap() -> int:
+    """
+    Returns effective max concurrent `scan_ingest` workers (default 3, bounded to 1..3
+    unless explicitly overridden via `MAX_CONCURRENT_SCAN_WORKERS`).
+    """
+    if int(MAX_CONCURRENT_SCAN_WORKERS) != int(_DEFAULT_MAX_CONCURRENT_SCAN_WORKERS):
+        return max(1, min(8, int(MAX_CONCURRENT_SCAN_WORKERS)))
+    return max(1, min(int(MAX_CONCURRENT_SCAN_WORKERS), int(get_effective_max_scan_workers())))
+
+
+def _get_running_scan_slots(exclude_slot: Optional[str] = None) -> list[str]:
+    """Returns all worker slots (`slot_1`..`slot_8`) currently running/paused on `scan_ingest`."""
+    excl = base_lane_from_slot(exclude_slot) if exclude_slot else None
+    running_scan: list[str] = []
+    for sk in PROCESS_LANES.keys():
+        if excl and sk == excl:
+            continue
+        is_busy, st = _is_slot_currently_busy(sk)
+        if is_busy and str(st.get("job_type") or "").strip() == "scan_ingest":
+            running_scan.append(sk)
+    return running_scan
+
+
 def _extract_batch_names_from_job_payload(payload: Optional[dict], fallback_batch: str = "") -> set[str]:
     names: set[str] = set()
     if isinstance(payload, dict):
@@ -353,15 +380,69 @@ RUN_LOGS_DIR = LOGS_DIR
 TASK_LOGS_DIR = LOGS_DIR
 
 
-def get_task_log_file(job_type: str) -> Path:
+def _resolve_live_daily_logs_root() -> Path:
+    import Core.config as _cfg_mod
+    cfg_dlr = Path(getattr(_cfg_mod, "DAILY_LOGS_ROOT", DAILY_LOGS_ROOT))
+    if DAILY_LOGS_ROOT != cfg_dlr:
+        init_dlr = getattr(_cfg_mod, "_INITIAL_BASE_DIR", Path("__none__")) / "Logs" / "Logs"
+        if DAILY_LOGS_ROOT == init_dlr:
+            return cfg_dlr
+    return Path(DAILY_LOGS_ROOT)
+
+
+def get_task_log_file(
+    job_type: str,
+    worker_id: str = "slot_1",
+    pid: Optional[int] = None,
+    ts_str: Optional[str] = None,
+) -> Path:
     """
-    Creates a timestamped verbose log file inside `C:\\Tabulas Card Hub\\Logs\\Logs\\YYYYMMDD\\`.
+    Creates a timestamped verbose worker log path including `_w{worker_id}_{pid}` inside the daily log directory.
     """
     ensure_directories()
-    day_dir = get_daily_log_dir()
-    ts_str = datetime.now().strftime("%Y%m%d_%H%M%S")
+    dlr = _resolve_live_daily_logs_root()
+    day_dir = dlr / datetime.now().strftime("%Y-%m-%d")
+    day_dir.mkdir(parents=True, exist_ok=True)
+    ts = str(ts_str or datetime.now().strftime("%Y%m%d_%H%M%S"))
     safe_jt = re.sub(r"[^A-Za-z0-9_\-]+", "_", str(job_type or "general_task")).strip("_") or "general_task"
-    return day_dir / f"{ts_str}_{safe_jt}.log"
+    safe_wid = re.sub(r"[^A-Za-z0-9_\-]+", "_", str(worker_id or "slot_1")).strip("_") or "slot_1"
+    eff_pid = int(pid) if (pid is not None and int(pid) > 0) else os.getpid()
+    return day_dir / f"{ts}_{safe_jt}_w{safe_wid}_{eff_pid}.log"
+
+
+def get_queue_events_log_file() -> Path:
+    """
+    Returns the single daily `DAILY_LOGS_ROOT / <YYYY-MM-DD> / 'queue_events.log'` path
+    used for `[QUEUED]` notices (avoiding stub per-job log files).
+    """
+    ensure_directories()
+    dlr = _resolve_live_daily_logs_root()
+    day_dir = dlr / datetime.now().strftime("%Y-%m-%d")
+    day_dir.mkdir(parents=True, exist_ok=True)
+    return day_dir / "queue_events.log"
+
+
+def append_queue_event_log(msg: str, lane: str = "slot_1", job_type: str = "") -> Path:
+    """Appends a `[QUEUED]` event line to the daily `queue_events.log` file."""
+    q_path = get_queue_events_log_file()
+    clean = str(msg or "").rstrip("\r\n")
+    if clean:
+        ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        jt_tag = f" ({job_type})" if job_type else ""
+        line = f"[{ts}] [{lane}{jt_tag}] {clean}\n"
+        try:
+            with interprocess_file_lock(q_path.with_suffix(".log.lock"), timeout=5.0):
+                with open(q_path, "a", encoding="utf-8") as qf:
+                    qf.write(line)
+                    qf.flush()
+        except Exception:
+            try:
+                with open(q_path, "a", encoding="utf-8") as qf:
+                    qf.write(line)
+                    qf.flush()
+            except Exception:
+                pass
+    return q_path
 
 
 def clear_lane_monitor_log(lane: str = "slot_1") -> bool:
@@ -816,7 +897,14 @@ def save_lane_job_queue(lane: str, queue_list: list[dict]) -> list[dict]:
     return queue_list
 
 
-def enqueue_job_for_lane(job_type: str, title: str, payload: dict, lane: Optional[str] = None) -> dict:
+def enqueue_job_for_lane(
+    job_type: str,
+    title: str,
+    payload: dict,
+    lane: Optional[str] = None,
+    *,
+    log_queue_notice: bool = True,
+) -> dict:
     base_lane = base_lane_from_slot(resolve_job_lane(job_type, lane))
     with interprocess_file_lock(_get_lane_queue_lock(base_lane)):
         curr_q = load_lane_job_queue(base_lane)
@@ -831,7 +919,10 @@ def enqueue_job_for_lane(job_type: str, title: str, payload: dict, lane: Optiona
         curr_q.append(q_item)
         save_lane_job_queue(base_lane, curr_q)
         q_len = len(curr_q)
-    append_job_log(f"[QUEUED #{q_len}] '{title}' added to {PROCESS_LANES[base_lane]['short_name']} queue.", lane=base_lane)
+    if log_queue_notice:
+        q_msg = f"[QUEUED #{q_len}] '{title}' added to {PROCESS_LANES[base_lane]['short_name']} queue."
+        append_job_log(q_msg, lane=base_lane)
+        append_queue_event_log(q_msg, lane=base_lane, job_type=job_type)
     return q_item
 
 
@@ -848,22 +939,40 @@ def clear_lane_job_queue(lane: str):
         save_lane_job_queue(base_lane, [])
 
 
+def _is_queued_candidate_eligible_now(cand: dict, freeing_lane: str) -> bool:
+    """Checks whether `cand` can start right now without violating TCDB, Scan, or GPU caps."""
+    jt = str(cand.get("job_type") or "").strip()
+    if _is_tcdb_rate_limited_job(jt, payload=cand.get("payload"), title=cand.get("title", "")):
+        heavy_sk, _ = _find_running_heavy_tcdb_slot(exclude_slot=freeing_lane)
+        return heavy_sk is None
+    if jt == "scan_ingest":
+        if len(_get_running_scan_slots(exclude_slot=freeing_lane)) >= _get_effective_scan_worker_cap():
+            return False
+    if jt in GPU_USING_JOB_TYPES:
+        if len(_get_running_gpu_slots(exclude_slot=freeing_lane)) >= get_effective_max_gpu_workers():
+            return False
+    return True
+
+
 def pop_next_queued_job(lane: str) -> Optional[dict]:
     base_lane = base_lane_from_slot(lane)
     with interprocess_file_lock(_get_lane_queue_lock(base_lane)):
         pending_q = load_lane_job_queue(base_lane)
         if not pending_q:
             return None
-        next_item = pending_q.pop(0)
-        save_lane_job_queue(base_lane, pending_q)
-        return next_item
+        for idx, cand in enumerate(pending_q):
+            if isinstance(cand, dict) and _is_queued_candidate_eligible_now(cand, base_lane):
+                next_item = pending_q.pop(idx)
+                save_lane_job_queue(base_lane, pending_q)
+                return next_item
+        return None
 
 
 def pop_next_queued_job_for_slot(lane: str) -> Optional[dict]:
     """
-    Pops the next queued job for `lane`. If `lane`'s own queue is empty, work-steals
-    the next eligible non-TCDB (e.g. `scan_ingest`) queued job from any other slot so
-    parallel GPU workers stay saturated until the entire batch queue drains.
+    Pops the next eligible queued job for `lane`. If `lane`'s own queue has no immediately
+    runnable item, work-steals the next eligible non-TCDB queued job from any other slot
+    (respecting `MAX_CONCURRENT_SCAN_WORKERS` and `GPU_USING_JOB_TYPES` caps).
     """
     base_lane = base_lane_from_slot(lane)
     own_item = pop_next_queued_job(base_lane)
@@ -885,6 +994,8 @@ def pop_next_queued_job_for_slot(lane: str) -> Optional[dict]:
                     payload=cand.get("payload"),
                     title=cand.get("title", ""),
                 ):
+                    continue
+                if not _is_queued_candidate_eligible_now(cand, base_lane):
                     continue
                 stolen = pending_q.pop(idx)
                 save_lane_job_queue(other_slot, pending_q)
@@ -1146,44 +1257,78 @@ def start_or_queue_background_job(
     is_queued_continuation: bool = False,
 ) -> dict:
     """
-    Dynamic 6-Slot Parallel Worker Pool Dispatcher (`slot_1` .. `slot_6`):
-      - Runs up to 6 independent background processes simultaneously!
+    Dynamic 8-Slot Parallel Worker Pool Dispatcher (`slot_1` .. `slot_8`):
+      - Caps concurrent `scan_ingest` workers at `MAX_CONCURRENT_SCAN_WORKERS` (default 3)
+        so extra scan batches queue cleanly while non-GPU/non-TCDB jobs use idle slots up to `slot_8`.
       - Heavy TCDB checklist/image jobs (`HEAVY_TCDB_JOB_TYPES`) automatically queue behind any
         active heavy TCDB job so they never collide on Set_Checklists CSVs or rate limits.
-      - Fast `ViewAll.cfm` Directory/Img% crawls, Scan Ingestion, Market Comps, Batch Listings,
-        and System Maintenance automatically grab any free slot and run in parallel!
-      - Discreet new tasks clear their slot's Live Monitor screen (`job_log_<slot>.log`) while
-        queued continuations append cleanly. All output logs to `Logs\\Logs\\YYYYMMDD\\`.
+      - Routes `[QUEUED]` notices to `DAILY_LOGS_ROOT/<YYYY-MM-DD>/queue_events.log` without stub files,
+        and names active worker logs with `_w{worker_id}_{pid}.log`.
     """
     ensure_directories()
-    task_log_file = get_task_log_file(job_type)
+    payload = dict(payload or {})
+    if str(job_type or "").strip() == "scan_ingest":
+        if "fast_id_only" in payload and payload["fast_id_only"] is not None:
+            payload["fast_id_only"] = bool(payload["fast_id_only"])
+        elif "fastIdOnly" in payload and payload["fastIdOnly"] is not None:
+            payload["fast_id_only"] = bool(payload["fastIdOnly"])
+        else:
+            payload["fast_id_only"] = bool(RUNTIME_CONFIG.get("batch_fast_id_only", True))
+    if "scopeFilters" in payload and "scope_filters" not in payload:
+        payload["scope_filters"] = payload.get("scopeFilters")
+    if "batchScopeFilters" in payload and "batch_scope_filters" not in payload:
+        payload["batch_scope_filters"] = payload.get("batchScopeFilters")
 
     with _SLOT_DISPATCH_LOCK, interprocess_file_lock(LOGS_DIR / "slot_dispatch.lock"):
         # 1. ONLY TCDB web scrapers serialize behind each other (to respect TCDB's ~25 req/min rate limit).
-        #    Every other process (non-TCDB scrapers, reprocessing, scan ingestion, pre-grading, local tools)
-        #    bypasses this gate and immediately claims the first available idle parallel worker!
         if _is_tcdb_rate_limited_job(job_type, payload=payload, title=title):
             exclude_sk = base_lane_from_slot(lane) if (is_queued_continuation and lane) else None
             heavy_slot, heavy_pid = _find_running_heavy_tcdb_slot(exclude_slot=exclude_sk)
             if heavy_slot is not None:
-                enqueue_job_for_lane(job_type, title, payload, lane=heavy_slot)
+                enqueue_job_for_lane(job_type, title, payload, lane=heavy_slot, log_queue_notice=False)
                 q_len = len(load_lane_job_queue(heavy_slot))
-                append_job_log(
-                    f"[QUEUED #{q_len} behind active TCDB scraper on {heavy_slot}] '{title}' waiting for PID {heavy_pid}.",
-                    lane=heavy_slot,
-                    run_log_file=task_log_file,
-                )
+                q_msg = f"[QUEUED #{q_len} behind active TCDB scraper on {heavy_slot}] '{title}' waiting for PID {heavy_pid}."
+                append_job_log(q_msg, lane=heavy_slot)
+                q_ev_file = append_queue_event_log(q_msg, lane=heavy_slot, job_type=job_type)
                 return {
                     "pid": heavy_pid,
                     "queued": True,
                     "queuePosition": q_len,
                     "lane": heavy_slot,
-                    "taskLogFile": str(task_log_file),
+                    "taskLogFile": str(q_ev_file),
+                    "queueEventsLog": str(q_ev_file),
+                }
+
+        # 1.25. Dedicated Scan Worker Concurrency Cap (`MAX_CONCURRENT_SCAN_WORKERS`, default 3):
+        #       Queues excess `scan_ingest` jobs cleanly behind active scan workers while leaving
+        #       remaining slots (`slot_4`..`slot_8`) free for non-GPU / non-TCDB jobs.
+        if str(job_type or "").strip() == "scan_ingest":
+            exclude_scan_sk = base_lane_from_slot(lane) if (is_queued_continuation and lane) else None
+            max_scan_workers = _get_effective_scan_worker_cap()
+            running_scan_slots = _get_running_scan_slots(exclude_slot=exclude_scan_sk)
+            if len(running_scan_slots) >= max_scan_workers:
+                least_scan_slot = min(running_scan_slots, key=lambda sk: len(load_lane_job_queue(sk)))
+                st_scan_busy = get_active_job_state(lane=least_scan_slot)
+                active_scan_pid = int(st_scan_busy.get("pid", 0))
+                enqueue_job_for_lane(job_type, title, payload, lane=least_scan_slot, log_queue_notice=False)
+                q_len = len(load_lane_job_queue(least_scan_slot))
+                q_msg = (
+                    f"[QUEUED #{q_len} — Scan Worker Cap {len(running_scan_slots)}/{max_scan_workers} Active] "
+                    f"'{title}' queued on {least_scan_slot}."
+                )
+                append_job_log(q_msg, lane=least_scan_slot)
+                q_ev_file = append_queue_event_log(q_msg, lane=least_scan_slot, job_type=job_type)
+                return {
+                    "pid": active_scan_pid,
+                    "queued": True,
+                    "queuePosition": q_len,
+                    "lane": least_scan_slot,
+                    "maxScanWorkers": max_scan_workers,
+                    "taskLogFile": str(q_ev_file),
+                    "queueEventsLog": str(q_ev_file),
                 }
 
         # 1.5. Enforce configurable GPU worker cap (`max_concurrent_gpu_workers`, 1-8, VRAM-aware default)
-        #      for GPU-using vision jobs (`scan_ingest`, `regrade_*`, `reprocess_*`, `build_neural_index`, etc.)
-        #      so excess batches queue cleanly and auto-promote as active GPU workers finish.
         is_gpu_job = str(job_type or "").strip() in GPU_USING_JOB_TYPES
         if is_gpu_job:
             exclude_gpu_sk = base_lane_from_slot(lane) if (is_queued_continuation and lane) else None
@@ -1193,27 +1338,28 @@ def start_or_queue_background_job(
                 least_gpu_slot = min(running_gpu_slots, key=lambda sk: len(load_lane_job_queue(sk)))
                 st_gpu_busy = get_active_job_state(lane=least_gpu_slot)
                 active_gpu_pid = int(st_gpu_busy.get("pid", 0))
-                enqueue_job_for_lane(job_type, title, payload, lane=least_gpu_slot)
+                enqueue_job_for_lane(job_type, title, payload, lane=least_gpu_slot, log_queue_notice=False)
                 q_len = len(load_lane_job_queue(least_gpu_slot))
-                append_job_log(
-                    f"[QUEUED #{q_len} — GPU Worker Cap {len(running_gpu_slots)}/{max_gpu_workers} Active] '{title}' queued on {least_gpu_slot}.",
-                    lane=least_gpu_slot,
-                    run_log_file=task_log_file,
+                q_msg = (
+                    f"[QUEUED #{q_len} — GPU Worker Cap {len(running_gpu_slots)}/{max_gpu_workers} Active] "
+                    f"'{title}' queued on {least_gpu_slot}."
                 )
+                append_job_log(q_msg, lane=least_gpu_slot)
+                q_ev_file = append_queue_event_log(q_msg, lane=least_gpu_slot, job_type=job_type)
                 return {
                     "pid": active_gpu_pid,
                     "queued": True,
                     "queuePosition": q_len,
                     "lane": least_gpu_slot,
                     "maxGpuWorkers": max_gpu_workers,
-                    "taskLogFile": str(task_log_file),
+                    "taskLogFile": str(q_ev_file),
+                    "queueEventsLog": str(q_ev_file),
                 }
 
         # 2. Pick the first genuinely idle parallel worker across slot_1 .. slot_8
         explicit_s = str(lane or "").strip()
         preferred_s = explicit_s if explicit_s in PROCESS_LANES else None
         if is_queued_continuation and preferred_s:
-            # Queued continuation already owns its assigned slot whose previous job just finished
             idle_slot = preferred_s
         else:
             idle_slot = _pick_first_idle_slot(preferred=preferred_s)
@@ -1223,45 +1369,22 @@ def start_or_queue_background_job(
             least_slot = min(PROCESS_LANES.keys(), key=lambda sk: len(load_lane_job_queue(sk)))
             st_busy = get_active_job_state(lane=least_slot)
             active_pid = int(st_busy.get("pid", 0))
-            enqueue_job_for_lane(job_type, title, payload, lane=least_slot)
+            enqueue_job_for_lane(job_type, title, payload, lane=least_slot, log_queue_notice=False)
             q_len = len(load_lane_job_queue(least_slot))
-            append_job_log(
-                f"[QUEUED #{q_len} — All 8 Parallel Workers Busy] '{title}' queued on {least_slot}.",
-                lane=least_slot,
-                run_log_file=task_log_file,
-            )
+            q_msg = f"[QUEUED #{q_len} — All 8 Parallel Workers Busy] '{title}' queued on {least_slot}."
+            append_job_log(q_msg, lane=least_slot)
+            q_ev_file = append_queue_event_log(q_msg, lane=least_slot, job_type=job_type)
             return {
                 "pid": active_pid,
                 "queued": True,
                 "queuePosition": q_len,
                 "lane": least_slot,
-                "taskLogFile": str(task_log_file),
+                "taskLogFile": str(q_ev_file),
+                "queueEventsLog": str(q_ev_file),
             }
 
         target_slot = idle_slot
         base_lane = idle_slot
-        try:
-            get_lane_pause_file(target_slot).unlink(missing_ok=True)
-        except Exception:
-            pass
-
-        lane_log_file = get_lane_log_file(target_slot)
-        now_s = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        header_line = (
-            f"========================================================================\n"
-            f"=== [{PROCESS_LANES[base_lane]['short_name']}] {title} | Task: {job_type} | Started: {now_s} ===\n"
-            f"=== Auto-Saved Verbose Log: {task_log_file} ===\n"
-            f"=== Payload: {json.dumps(payload, default=str)[:800]} ===\n"
-            f"========================================================================\n"
-        )
-        lane_write_mode = "a" if is_queued_continuation else "w"
-        with open(lane_log_file, lane_write_mode, encoding="utf-8") as lf:
-            if is_queued_continuation:
-                lf.write("\n")
-            lf.write(header_line)
-        with open(task_log_file, "a", encoding="utf-8") as tf:
-            tf.write("\n" + header_line)
-
         _clear_lane_stop_file(target_slot)
         try:
             get_lane_pause_file(target_slot).unlink(missing_ok=True)
@@ -1305,6 +1428,7 @@ def start_or_queue_background_job(
         except Exception:
             pass
 
+        log_ts = datetime.now().strftime("%Y%m%d_%H%M%S")
         payload_file = LOGS_DIR / f"bg_job_payload_{target_slot}_{int(time.time()*1000)}.json"
         payload_file.write_text(
             json.dumps(
@@ -1314,17 +1438,24 @@ def start_or_queue_background_job(
                     "job_type": job_type,
                     "title": title,
                     "payload": run_payload,
-                    "run_log_file": str(task_log_file),
+                    "log_ts": log_ts,
                 },
                 indent=2,
             ),
             encoding="utf-8",
         )
 
-        worker_python = str(TABULAS_VENV_PYTHON) if TABULAS_VENV_PYTHON.exists() else sys.executable
+        try:
+            _venv_ok = TABULAS_VENV_PYTHON.exists()
+        except OSError:
+            _venv_ok = False
+        worker_python = str(TABULAS_VENV_PYTHON) if _venv_ok else sys.executable
         cli_exe_path = (APP_DIR / "cli.py") if (APP_DIR / "cli.py").exists() else (BASE_DIR / "cli.py")
         cmd = [worker_python, "-u", str(cli_exe_path), "--bg-job", str(payload_file)]
-        creation_flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" and hasattr(subprocess, "CREATE_NO_WINDOW") else 0
+        creation_flags = 0
+        if sys.platform.startswith("win"):
+            creation_flags |= int(getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000))
+            creation_flags |= int(getattr(subprocess, "BELOW_NORMAL_PRIORITY_CLASS", 0x00004000))
 
         env = os.environ.copy()
         env["CARDS_BASE_DIR"] = str(BASE_DIR)
@@ -1332,6 +1463,7 @@ def start_or_queue_background_job(
         env["TABULAS_ARCHIVE_DIR"] = str(ARCHIVE_DIR)
         env["PYTHONIOENCODING"] = "utf-8"
         env["PYTHONUTF8"] = "1"
+        env["TABULAS_BG_SUBPROCESS"] = "1"
 
         resume_s_ep = run_payload.get("_resume_started_epoch")
         launch_ep = float(resume_s_ep) if resume_s_ep is not None and float(resume_s_ep or 0.0) > 0.0 else time.time()
@@ -1343,7 +1475,7 @@ def start_or_queue_background_job(
             title,
             current=0,
             total=est_total,
-            current_item=f"Launching worker -> {task_log_file.name}",
+            current_item=f"Launching worker on {target_slot}...",
             start_epoch=launch_ep,
             pid=0,
             lane=target_slot,
@@ -1353,11 +1485,43 @@ def start_or_queue_background_job(
         if is_gpu_job:
             _apply_gpu_worker_launch_stagger()
 
-        log_fh = open(task_log_file, "a", encoding="utf-8")
+        proc = subprocess.Popen(
+            cmd,
+            cwd=str(BASE_DIR),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            creationflags=creation_flags,
+            env=env,
+        )
+        worker_pid = int(getattr(proc, "pid", 0) or os.getpid())
+        task_log_file = get_task_log_file(
+            job_type,
+            worker_id=target_slot,
+            pid=worker_pid,
+            ts_str=log_ts,
+        )
+
+        lane_log_file = get_lane_log_file(target_slot)
+        now_s = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        header_line = (
+            f"========================================================================\n"
+            f"=== [{PROCESS_LANES[base_lane]['short_name']}] {title} | Task: {job_type} | PID: {worker_pid} | Started: {now_s} ===\n"
+            f"=== Auto-Saved Verbose Log: {task_log_file} ===\n"
+            f"=== Payload: {json.dumps(payload, default=str)[:800]} ===\n"
+            f"========================================================================\n"
+        )
+        lane_write_mode = "a" if is_queued_continuation else "w"
+        with open(lane_log_file, lane_write_mode, encoding="utf-8") as lf:
+            if is_queued_continuation:
+                lf.write("\n")
+            lf.write(header_line)
         try:
-            proc = subprocess.Popen(cmd, cwd=str(BASE_DIR), stdout=log_fh, stderr=log_fh, creationflags=creation_flags, env=env)
-        finally:
-            log_fh.close()
+            with open(task_log_file, "a", encoding="utf-8") as tf:
+                tf.write("\n" + header_line)
+                tf.flush()
+        except Exception:
+            pass
 
         # Attach child PID only if child has not already written newer progress or finished
         cur_st = get_active_job_state(lane=target_slot)
@@ -1372,14 +1536,14 @@ def start_or_queue_background_job(
                 title,
                 current=0,
                 total=est_total,
-                current_item=f"Starting PID {proc.pid} -> {task_log_file.name}",
+                current_item=f"Starting PID {worker_pid} -> {task_log_file.name}",
                 start_epoch=launch_ep,
-                pid=proc.pid,
+                pid=worker_pid,
                 lane=target_slot,
                 total_paused_seconds=launch_tot_paused,
             )
         return {
-            "pid": proc.pid,
+            "pid": worker_pid,
             "queued": False,
             "queuePosition": 0,
             "lane": target_slot,
@@ -1415,17 +1579,42 @@ def start_batch_scan_fanout(
       - Discovers all pending incoming scan batches.
       - Skips empty/completed batches and any batch already RUNNING or QUEUED (dedupe).
       - Sorts pending batches largest-first (tie-broken naturally by name).
+      - Resolves shared `scope_filters` and per-batch `batch_scope_filters[batch_name]` overrides,
+        plus `fast_id_only` (default True).
       - Enqueues one distinct `scan_ingest` job per incoming batch so up to
-        `max_concurrent_gpu_workers` (default 6 on >=12 GB VRAM, configurable 1-8)
-        run simultaneously while the remaining batches stay cleanly QUEUED and auto-promote.
+        `MAX_CONCURRENT_SCAN_WORKERS` (default 3) run simultaneously while remaining batches queue cleanly.
     """
     ensure_directories()
     base_payload = dict(payload or {})
     base_payload.pop("fan_out_all_batches", None)
     base_payload.pop("fanOutAllBatches", None)
 
+    if "fast_id_only" in base_payload and base_payload["fast_id_only"] is not None:
+        eff_fast_id = bool(base_payload["fast_id_only"])
+    elif "fastIdOnly" in base_payload and base_payload["fastIdOnly"] is not None:
+        eff_fast_id = bool(base_payload["fastIdOnly"])
+    else:
+        eff_fast_id = bool(RUNTIME_CONFIG.get("batch_fast_id_only", True))
+    base_payload["fast_id_only"] = eff_fast_id
+
+    shared_scope = (
+        base_payload.get("scope_filters")
+        if "scope_filters" in base_payload
+        else base_payload.get("scopeFilters")
+    )
+    raw_batch_scopes = (
+        base_payload.get("batch_scope_filters")
+        if isinstance(base_payload.get("batch_scope_filters"), dict)
+        else (
+            base_payload.get("batchScopeFilters")
+            if isinstance(base_payload.get("batchScopeFilters"), dict)
+            else {}
+        )
+    )
+
     discovered = discover_incoming_scan_batches()
     active_or_queued = _get_active_or_queued_scan_batches()
+    max_scan = _get_effective_scan_worker_cap()
     max_gpu = get_effective_max_gpu_workers()
 
     pending_candidates: list[tuple[int, str, object]] = []
@@ -1458,6 +1647,11 @@ def start_batch_scan_fanout(
         job_payload = dict(base_payload)
         job_payload["batch_names"] = [b_name]
         job_payload["estimated_total"] = max(1, int(rem_est))
+        job_payload["fast_id_only"] = eff_fast_id
+        if b_name in raw_batch_scopes and raw_batch_scopes[b_name] is not None:
+            job_payload["scope_filters"] = raw_batch_scopes[b_name]
+        elif shared_scope is not None:
+            job_payload["scope_filters"] = shared_scope
         job_title = f"{title_prefix} ({b_name})"
         res = start_or_queue_background_job(
             job_type="scan_ingest",
@@ -1490,6 +1684,7 @@ def start_batch_scan_fanout(
         "skipped_active_batches": skipped_active,
         "skipped_empty_or_complete_count": len(skipped_empty_or_complete),
         "skipped_empty_or_complete_batches": skipped_empty_or_complete,
+        "max_scan_workers": max_scan,
         "max_gpu_workers": max_gpu,
         "jobs": dispatched,
         "lane": first_lane,
@@ -2205,7 +2400,246 @@ def _fmt_vis_pct(rec: dict) -> str:
         return "N/A"
 
 
+def _call_cli_target_with_supported_kwargs(fn, *args, **kwargs):
+    """Calls `fn(*args, **filtered_kwargs)` safely across incremental cross-module signatures."""
+    import inspect as _inspect
+    try:
+        sig = _inspect.signature(fn)
+        if any(p.kind == _inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()):
+            return fn(*args, **kwargs)
+        accepted = set(sig.parameters.keys())
+        return fn(*args, **{k: v for k, v in kwargs.items() if k in accepted})
+    except (TypeError, ValueError):
+        return fn(*args, **kwargs)
+
+
+def _filter_indexed_catalogs_by_scope(
+    template_catalog: dict,
+    reviewed_by_card: dict,
+    reviewed_parallels: dict,
+    scope_rules: list[dict],
+) -> tuple[dict, dict, dict]:
+    """
+    Prunes `template_catalog`, `reviewed_by_card`, and `reviewed_parallels` strictly to
+    sets & subsets allowed by `scope_rules` so out-of-scope folders never load DINOv2 vectors.
+    """
+    if not scope_rules:
+        return template_catalog, reviewed_by_card, reviewed_parallels
+    try:
+        from Core.scope_filters import is_set_allowed_by_scope, is_set_subset_allowed_by_scope
+    except Exception:
+        return template_catalog, reviewed_by_card, reviewed_parallels
+
+    filtered_tc: dict = {}
+    for tc_key, tc_val in (template_catalog or {}).items():
+        if isinstance(tc_key, (tuple, list)) and len(tc_key) >= 1:
+            s_name = str(tc_key[0] or "")
+            sub_name = str(tc_key[1]) if len(tc_key) >= 2 and tc_key[1] is not None else None
+            if is_set_subset_allowed_by_scope(s_name, sub_name, scope_rules):
+                filtered_tc[tc_key] = tc_val
+        elif isinstance(tc_key, str):
+            if is_set_allowed_by_scope(tc_key, scope_rules):
+                if isinstance(tc_val, dict):
+                    sub_filtered = {}
+                    for k2, v2 in tc_val.items():
+                        if isinstance(k2, str) and not k2.isdigit():
+                            if is_set_subset_allowed_by_scope(tc_key, k2, scope_rules):
+                                sub_filtered[k2] = v2
+                        else:
+                            sub_filtered[k2] = v2
+                    filtered_tc[tc_key] = sub_filtered
+                else:
+                    filtered_tc[tc_key] = tc_val
+        else:
+            filtered_tc[tc_key] = tc_val
+
+    filtered_rc: dict = {}
+    for rc_key, rc_val in (reviewed_by_card or {}).items():
+        if isinstance(rc_key, (tuple, list)) and len(rc_key) >= 1:
+            if is_set_allowed_by_scope(str(rc_key[0] or ""), scope_rules):
+                filtered_rc[rc_key] = rc_val
+        elif isinstance(rc_key, str):
+            if is_set_allowed_by_scope(rc_key, scope_rules):
+                filtered_rc[rc_key] = rc_val
+        else:
+            filtered_rc[rc_key] = rc_val
+
+    filtered_rp: dict = {}
+    for rp_key, rp_val in (reviewed_parallels or {}).items():
+        if isinstance(rp_key, (tuple, list)) and len(rp_key) >= 1:
+            s_rp = str(rp_key[0] or "")
+            sub_rp = str(rp_key[1]) if len(rp_key) >= 2 and rp_key[1] is not None else None
+            if is_set_subset_allowed_by_scope(s_rp, sub_rp, scope_rules):
+                filtered_rp[rp_key] = rp_val
+        elif isinstance(rp_key, str):
+            if is_set_allowed_by_scope(rp_key, scope_rules):
+                filtered_rp[rp_key] = rp_val
+        else:
+            filtered_rp[rp_key] = rp_val
+
+    return filtered_tc, filtered_rc, filtered_rp
+
+
+def run_grading_valuation_sale_prep_job(
+    payload: Optional[dict] = None,
+    *,
+    log_cb=None,
+    progress_cb=None,
+    stop_check_cb=None,
+) -> dict:
+    """
+    Post-Inventory Stage-2 Background Job (`job_type == 'grading_valuation_sale_prep'`):
+      1. Runs full pre-grading + `_C.jpg` corner inspection sheet generation on committed Inventory SKUs
+         (populating `Corners_File` first for Stage-1 Fast ID cards whose `Corners_File` was deferred).
+      2. Refreshes Market Valuations strictly from offline/cached comps (`fetch_live_web_comps=False`,
+         `refresh_grading_tiers=False` — ZERO live TCDB / web requests).
+      3. Recalculates Sales Strategy & multi-grader ROI (`recalculate_sales_strategy_from_cache`).
+    """
+    from Core.config import build_card_image_filenames
+    from Core.sales_engine import recalculate_sales_strategy_from_cache
+
+    pl = dict(payload or {})
+    log_fn = log_cb or (lambda _m: None)
+
+    inv_df = load_inventory_df()
+    if inv_df is None or inv_df.empty:
+        log_fn("⚠️ Inventory is empty — nothing to grade or value.")
+        return {"success": True, "graded_count": 0, "valued_count": 0, "updated_strategy_cards": 0}
+
+    req_skus = {str(s).strip() for s in (pl.get("skus") or []) if str(s or "").strip()}
+    source_batch = str(pl.get("source_batch") or pl.get("batch_name") or "").strip()
+    set_filter = str(pl.get("set_filter") or pl.get("set_name") or "").strip()
+    ungraded_only = bool(pl.get("ungraded_only", False))
+    regen_corners = bool(pl.get("regenerate_corner_sheets", True))
+
+    mask = pd.Series(True, index=inv_df.index)
+    if req_skus and "SKU" in inv_df.columns:
+        mask &= inv_df["SKU"].astype(str).str.strip().isin(req_skus)
+    else:
+        if "Status" in inv_df.columns:
+            mask &= inv_df["Status"].astype(str).str.strip().str.lower() != "sold"
+        if source_batch and "Source_Batch" in inv_df.columns:
+            mask &= inv_df["Source_Batch"].astype(str).str.strip() == source_batch
+        if set_filter and "Set" in inv_df.columns:
+            mask &= inv_df["Set"].astype(str).str.strip() == set_filter
+        if ungraded_only:
+            est_psa_blank = (
+                inv_df["Est_PSA"].astype(str).str.strip().eq("")
+                if "Est_PSA" in inv_df.columns
+                else pd.Series(True, index=inv_df.index)
+            )
+            notes_def = (
+                inv_df["Grading_Notes"].astype(str).str.contains("deferred", case=False, na=False)
+                if "Grading_Notes" in inv_df.columns
+                else pd.Series(False, index=inv_df.columns)
+            )
+            mask &= est_psa_blank | notes_def
+
+    target_df = inv_df[mask].copy()
+    if target_df.empty:
+        log_fn("ℹ️ No matching Inventory SKUs required grading/valuation prep.")
+        return {"success": True, "graded_count": 0, "valued_count": 0, "updated_strategy_cards": 0}
+
+    # Ensure `Corners_File` is populated on raw Stage-1 cards before `regrade_inventory_cards`
+    if regen_corners:
+        if "Corners_File" not in target_df.columns:
+            target_df["Corners_File"] = ""
+        corners_seeded = 0
+        for r_idx, row in target_df.iterrows():
+            is_graded_row = str(row.get("Is_Graded", "False")).strip().lower() == "true"
+            if is_graded_row:
+                continue
+            cur_c = str(row.get("Corners_File") or "").strip()
+            if not cur_c:
+                f_fn = str(row.get("Front_File") or "").strip()
+                if re.search(r"_F\.(?:png|jpe?g)$", f_fn, flags=re.IGNORECASE):
+                    derived_c = re.sub(r"_F\.(?:png|jpe?g)$", "_C.jpg", f_fn, flags=re.IGNORECASE)
+                else:
+                    _, _, derived_c = build_card_image_filenames(
+                        str(row.get("Set") or ""),
+                        str(row.get("Subset") or "Base"),
+                        str(row.get("Card Number") or "").lstrip("#"),
+                        str(row.get("Player") or ""),
+                        str(row.get("SKU") or ""),
+                        ext=".jpg",
+                    )
+                target_df.at[r_idx, "Corners_File"] = derived_c
+                corners_seeded += 1
+        if corners_seeded > 0:
+            merge_inventory_updates_by_sku(target_df[["SKU", "Corners_File"]])
+
+    log_fn(
+        f"💎 [Stage-2 Post-Inventory Prep] Running full pre-grading + corner sheets across {len(target_df):,} SKU(s)..."
+    )
+    graded_count = 0
+
+    def _on_prep_grade(c_i: int, t_i: int, rec: dict):
+        nonlocal graded_count
+        graded_count += 1
+        if progress_cb is not None:
+            progress_cb(c_i, t_i, rec)
+        if stop_check_cb is not None and stop_check_cb():
+            raise _CooperativeJobStop("Stopped during grading_valuation_sale_prep")
+
+    regrade_inventory_cards(
+        inv_df=target_df,
+        regenerate_corner_sheets=regen_corners,
+        log_cb=log_fn,
+        progress_callback=_on_prep_grade,
+    )
+
+    # Step 2: Offline/Cached Market Valuation (ZERO live web/TCDB/SCP requests)
+    inv_after_grade = load_inventory_df()
+    log_fn("💰 [Stage-2 Post-Inventory Prep] Applying offline/cached market valuations (zero live web calls)...")
+    val_slice = inv_after_grade
+    if req_skus and "SKU" in inv_after_grade.columns:
+        val_slice = inv_after_grade[inv_after_grade["SKU"].astype(str).str.strip().isin(req_skus)].copy()
+    elif source_batch and "Source_Batch" in inv_after_grade.columns:
+        val_slice = inv_after_grade[inv_after_grade["Source_Batch"].astype(str).str.strip() == source_batch].copy()
+
+    valued_count = 0
+    if not val_slice.empty:
+        baseline_slice = val_slice.copy()
+        updated_val_df, _alerts, _val_sum = refresh_inventory_market_valuations(
+            val_slice,
+            fetch_live_web_comps=False,
+            refresh_grading_tiers=False,
+            unvalued_only=False,
+            force_refresh=False,
+            set_filter=set_filter,
+        )
+        merge_inventory_updates_by_sku(updated_val_df, baseline_df=baseline_slice)
+        valued_count = len(updated_val_df)
+
+    # Step 3: Recalculate Sales Strategy from cache
+    log_fn("📈 [Stage-2 Post-Inventory Prep] Recalculating Sales Strategy & multi-grader ROI...")
+    strat_res = recalculate_sales_strategy_from_cache(
+        save_inventory=True,
+        trigger_source="grading_valuation_sale_prep",
+    )
+    upd_strat = int(strat_res.get("updated_cards", 0) or 0)
+    log_fn(
+        f"✅ Stage-2 Prep Complete: Graded {graded_count:,} SKU(s), valued {valued_count:,} SKU(s) offline, "
+        f"updated Sales Strategy across {upd_strat:,} card(s)."
+    )
+    return {
+        "success": True,
+        "graded_count": graded_count,
+        "valued_count": valued_count,
+        "updated_strategy_cards": upd_strat,
+    }
+
+
 def run_background_job_from_file(payload_path: Path):
+    try:
+        if hasattr(sys.stdout, "reconfigure"):
+            sys.stdout.reconfigure(line_buffering=True)
+        if hasattr(sys.stderr, "reconfigure"):
+            sys.stderr.reconfigure(line_buffering=True)
+        sys.stdout.flush()
+    except Exception:
+        pass
+
     payload_path = Path(payload_path)
     if not payload_path.exists():
         return
@@ -2223,12 +2657,36 @@ def run_background_job_from_file(payload_path: Path):
     job_type = str(job_spec.get("job_type") or "task")
     title = str(job_spec.get("title") or job_type)
     payload = dict(job_spec.get("payload") or {})
+    my_pid = os.getpid()
     run_log_file_str = str(job_spec.get("run_log_file") or "").strip()
-    run_log_path = Path(run_log_file_str) if run_log_file_str else None
+    log_ts_str = str(job_spec.get("log_ts") or "").strip()
+    if run_log_file_str:
+        run_log_path: Optional[Path] = Path(run_log_file_str)
+    else:
+        run_log_path = get_task_log_file(
+            job_type,
+            worker_id=target_lane,
+            pid=my_pid,
+            ts_str=log_ts_str or None,
+        )
+
+    _bg_redirect_fh = None
+    if os.environ.get("TABULAS_BG_SUBPROCESS") == "1" and run_log_path is not None:
+        try:
+            run_log_path.parent.mkdir(parents=True, exist_ok=True)
+            _bg_redirect_fh = open(run_log_path, "a", encoding="utf-8", buffering=1)
+            sys.stdout = _bg_redirect_fh
+            sys.stderr = _bg_redirect_fh
+            print(
+                f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] Worker {target_lane} (PID {my_pid}) stdout active -> {run_log_path.name}",
+                flush=True,
+            )
+        except Exception:
+            _bg_redirect_fh = None
+
     resume_start_ep = payload.get("_resume_started_epoch")
     start_ep = float(resume_start_ep) if resume_start_ep is not None and float(resume_start_ep or 0.0) > 0.0 else time.time()
     init_total_paused = max(0.0, float(payload.get("_resume_total_paused_seconds") or 0.0))
-    my_pid = os.getpid()
     learner = get_rate_learner()
     state_tracker = {
         "current": 0,
@@ -2769,16 +3227,83 @@ def run_background_job_from_file(payload_path: Path):
                         else bool(_raw_uc)
                     )
                     payload["apply_uniform_crop"] = apply_uniform_crop_arg
+                    if "fast_id_only" in payload and payload["fast_id_only"] is not None:
+                        fast_id_only_arg = bool(payload["fast_id_only"])
+                    elif "fastIdOnly" in payload and payload["fastIdOnly"] is not None:
+                        fast_id_only_arg = bool(payload["fastIdOnly"])
+                    else:
+                        fast_id_only_arg = bool(RUNTIME_CONFIG.get("batch_fast_id_only", True))
+                    payload["fast_id_only"] = fast_id_only_arg
+
+                    shared_scope_raw = (
+                        payload.get("scope_filters")
+                        if "scope_filters" in payload
+                        else payload.get("scopeFilters")
+                    )
+                    batch_scopes_raw = (
+                        payload.get("batch_scope_filters")
+                        if isinstance(payload.get("batch_scope_filters"), dict)
+                        else (
+                            payload.get("batchScopeFilters")
+                            if isinstance(payload.get("batchScopeFilters"), dict)
+                            else {}
+                        )
+                    )
+
+                    resolved_scope_by_batch: dict[str, list[dict]] = {}
+                    union_scope_rules: list[dict] = []
+                    union_allowed_sets: list[str] = []
+                    seen_union_sets: set[str] = set()
+                    has_explicit_scope = False
+                    try:
+                        from Core.scope_filters import normalize_scope_filters
+                    except Exception:
+                        normalize_scope_filters = None  # type: ignore
+
+                    for b_obj_sc in active_batches:
+                        bn_sc = b_obj_sc.batch_name
+                        b_raw_sc = (
+                            batch_scopes_raw.get(bn_sc)
+                            if bn_sc in batch_scopes_raw and batch_scopes_raw.get(bn_sc) is not None
+                            else shared_scope_raw
+                        )
+                        if b_raw_sc:
+                            has_explicit_scope = True
+                        if callable(normalize_scope_filters):
+                            b_rules = normalize_scope_filters(
+                                scope_filters=b_raw_sc,
+                                locked_set=locked_set_arg or None,
+                                locked_subset=locked_sub_arg or None,
+                            )
+                        else:
+                            b_rules = list(b_raw_sc) if isinstance(b_raw_sc, list) else []
+                        resolved_scope_by_batch[bn_sc] = b_rules
+                        for r_item in b_rules:
+                            union_scope_rules.append(r_item)
+                            s_nm = str(r_item.get("set") or "").strip()
+                            if s_nm and s_nm not in seen_union_sets:
+                                seen_union_sets.add(s_nm)
+                                union_allowed_sets.append(s_nm)
+
+                    if callable(normalize_scope_filters) and union_scope_rules:
+                        union_scope_rules = normalize_scope_filters(scope_filters=union_scope_rules)
+
                     _worker_log_cb(
                         f"📂 Active batch(es) to ingest/resume: {len(active_batches)} ({total_remaining_units:,} remaining card units) | "
-                        f"Locked Set: {locked_set_arg or 'Auto'} | Locked Subset: {locked_sub_arg or 'Auto'} | "
+                        f"Mode: {'Stage-1 Fast ID' if fast_id_only_arg else 'Full ID + Pre-Grade'} | "
+                        f"Scope Sets: {', '.join(union_allowed_sets) if union_allowed_sets else (locked_set_arg or 'Auto')} | "
                         f"Card Size: {card_size_arg} | Auto-Crop: {'ON' if apply_uniform_crop_arg else 'OFF'}"
                     )
 
-                    # Fast-load individual Set Checklist CSV when a Set is pre-selected (<0.2s vs full Master Checklist!)
+                    # Load Master_Checklist when multi-set / explicit scope_filters are active (so out-of-scope detection works),
+                    # or fast-load individual Set Checklist CSV when a single locked_set is selected and Master_Checklist isn't needed.
                     chk_target_path = CHECKLIST_PATH
-                    if locked_set_arg:
+                    if not has_explicit_scope and locked_set_arg:
                         cand_set_csv = SET_CHECKLISTS_DIR / f"{sanitize_filename_part(locked_set_arg)}.csv"
+                        if cand_set_csv.exists():
+                            chk_target_path = cand_set_csv
+                    elif not chk_target_path.exists() and len(union_allowed_sets) == 1:
+                        cand_set_csv = SET_CHECKLISTS_DIR / f"{sanitize_filename_part(union_allowed_sets[0])}.csv"
                         if cand_set_csv.exists():
                             chk_target_path = cand_set_csv
                     _worker_log_cb(f"📚 Loading checklist from {chk_target_path.name}...")
@@ -2786,14 +3311,29 @@ def run_background_job_from_file(payload_path: Path):
                     root_df, parallels_map, ordinary_roots, print_run_map = load_master_checklist(chk_target_path)
                     _worker_log_cb(f"  ✅ Checklist ready ({len(root_df):,} unique card roots in {time.time() - t_chk:.2f}s).")
 
+                    eff_index_locked_set = (
+                        union_allowed_sets[0]
+                        if len(union_allowed_sets) == 1
+                        else (locked_set_arg if (locked_set_arg and not union_allowed_sets) else None)
+                    )
                     _worker_log_cb("🗂️ Fast-indexing Reference Library & Collection image paths (lazy on-demand vectors)...")
-                    template_catalog, reviewed_by_card, reviewed_parallels = index_set_templates_and_reviewed_cards(
+                    template_catalog, reviewed_by_card, reviewed_parallels = _call_cli_target_with_supported_kwargs(
+                        index_set_templates_and_reviewed_cards,
                         REFERENCE_TEMPLATES_DIR,
                         REVIEWED_CARDS_DIR,
-                        locked_set=locked_set_arg or None,
+                        locked_set=eff_index_locked_set,
+                        scope_filters=union_scope_rules or None,
+                        allowed_sets=union_allowed_sets or None,
                         lazy_vectors=True,
                         log_cb=_worker_log_cb,
                     )
+                    if union_scope_rules:
+                        template_catalog, reviewed_by_card, reviewed_parallels = _filter_indexed_catalogs_by_scope(
+                            template_catalog,
+                            reviewed_by_card,
+                            reviewed_parallels,
+                            union_scope_rules,
+                        )
 
                     total_b = len(active_batches)
                     cards_done_all = 0
@@ -2805,11 +3345,23 @@ def run_background_job_from_file(payload_path: Path):
                             break
                         b_name = batch_obj.batch_name
                         b_dir = batch_obj.folder_path
+                        b_scope_rules = resolved_scope_by_batch.get(b_name) or []
+                        b_template_catalog, b_reviewed_by_card, b_reviewed_parallels = (
+                            _filter_indexed_catalogs_by_scope(
+                                template_catalog,
+                                reviewed_by_card,
+                                reviewed_parallels,
+                                b_scope_rules,
+                            )
+                            if b_scope_rules and len(active_batches) > 1
+                            else (template_catalog, reviewed_by_card, reviewed_parallels)
+                        )
                         batch_t0 = time.time()
                         badges_str = f" [{', '.join(batch_obj.holder_badges)}]" if batch_obj.holder_badges else ""
+                        stage_lbl = "Stage-1 Fast ID" if fast_id_only_arg else "OCR & Pre-Grading"
                         _worker_log_cb(
                             f"🚀 Batch {b_idx}/{total_b}: '{b_name}' ({batch_obj.total_card_units:,} card units: "
-                            f"{batch_obj.png_pair_count} PNG pairs, {batch_obj.jpg_pair_count} JPG pairs, {batch_obj.pdf_unit_count} PDFs{badges_str}) — Starting OCR & Pre-Grading..."
+                            f"{batch_obj.png_pair_count} PNG pairs, {batch_obj.jpg_pair_count} JPG pairs, {batch_obj.pdf_unit_count} PDFs{badges_str}) — Starting {stage_lbl}..."
                         )
 
                         def _on_scan_card(c_i: int, t_i: int, rec: dict, _bn=b_name, _bi=b_idx, _bt0=batch_t0):
@@ -2825,10 +3377,15 @@ def run_background_job_from_file(payload_path: Path):
                             from Core.batch_processor import format_review_badge
                             rev_badge = format_review_badge(rec)
                             vis_pct_str = _fmt_vis_pct(rec)
+                            grade_seg = (
+                                "Stage-1 Fast ID"
+                                if fast_id_only_arg and not str(rec.get("Est_PSA") or "").strip()
+                                else f"PSA {rec.get('Est_PSA','')} / BGS {rec.get('Est_BGS','')}"
+                            )
                             card_line = (
                                 f"[{c_i}/{t_i}] SKU {rec.get('SKU','')} — {rec.get('Set','')} {rec.get('Card_Number','')} "
                                 f"{rec.get('Player','')} [{rec.get('Subset_Parallel','Base')}] | "
-                                f"PSA {rec.get('Est_PSA','')} / BGS {rec.get('Est_BGS','')} | OCR {rec.get('OCR_Confidence','0')} | Vis {vis_pct_str}{rev_badge}"
+                                f"{grade_seg} | OCR {rec.get('OCR_Confidence','0')} | Vis {vis_pct_str}{rev_badge}"
                             )
                             cp_tracker["current_item"] = card_line
                             append_job_log(f"  {card_line}", lane=target_lane, run_log_file=run_log_path)
@@ -2901,13 +3458,15 @@ def run_background_job_from_file(payload_path: Path):
                             parallels_map=parallels_map,
                             ordinary_roots=ordinary_roots,
                             print_run_map=print_run_map,
-                            template_catalog=template_catalog,
-                            reviewed_by_card=reviewed_by_card,
-                            reviewed_parallels=reviewed_parallels,
+                            template_catalog=b_template_catalog,
+                            reviewed_by_card=b_reviewed_by_card,
+                            reviewed_parallels=b_reviewed_parallels,
                             parallel_heavy_mode=bool(payload.get("parallel_heavy_mode", False)),
                             default_raw_price=float(payload.get("default_raw_price", 1.00)),
                             locked_set=locked_set_arg or None,
                             locked_subset=locked_sub_arg or None,
+                            scope_filters=b_scope_rules or None,
+                            fast_id_only=fast_id_only_arg,
                             card_size=card_size_arg,
                             apply_uniform_crop=apply_uniform_crop_arg,
                             is_graded_batch=is_graded_batch_arg,
@@ -2969,12 +3528,14 @@ def run_background_job_from_file(payload_path: Path):
                 _raw_ri_size = str(payload.get("card_size") or "auto").strip().lower()
                 card_size_ri = _raw_ri_size if _raw_ri_size in ("auto", "standard", "mini", "oversized", "graded") else "auto"
                 payload["card_size"] = card_size_ri
-                reidentify_batch_cards(
+                _call_cli_target_with_supported_kwargs(
+                    reidentify_batch_cards,
                     batch_dir=b_dir_ri,
                     target_mode=str(payload.get("target_mode", "flagged_and_suspect")),
                     selected_skus=rem_sel_skus if raw_sel_skus else (payload.get("selected_skus") or []),
                     locked_set=payload.get("locked_set") or None,
                     locked_subset=payload.get("locked_subset") or None,
+                    scope_filters=payload.get("scope_filters", payload.get("scopeFilters")) or None,
                     card_size=card_size_ri,
                     log_cb=_worker_log_cb,
                     progress_callback=_on_reid_card,
@@ -3094,10 +3655,12 @@ def run_background_job_from_file(payload_path: Path):
                     _worker_log_cb(msg_l)
                     _wait_if_paused_or_raise_stop(on_flush_cb=_flush_rp_inv_partial)
 
-                reprocess_inventory_skus(
+                _call_cli_target_with_supported_kwargs(
+                    reprocess_inventory_skus,
                     skus=rem_skus_inv,
                     locked_set=payload.get("locked_set") or None,
                     locked_subset=payload.get("locked_subset") or None,
+                    scope_filters=payload.get("scope_filters", payload.get("scopeFilters")) or None,
                     regrade_too=bool(payload.get("regrade_too", True)),
                     log_cb=_worker_log_cb,
                     progress_callback=_on_rp_inv_card,
@@ -3125,11 +3688,13 @@ def run_background_job_from_file(payload_path: Path):
                     _worker_log_cb(msg_l)
                     _wait_if_paused_or_raise_stop()
 
-                reprocess_batch_cards_list(
+                _call_cli_target_with_supported_kwargs(
+                    reprocess_batch_cards_list,
                     batch_dir=b_dir_rp,
                     skus=rem_skus_b,
                     locked_set=payload.get("locked_set") or None,
                     locked_subset=payload.get("locked_subset") or None,
+                    scope_filters=payload.get("scope_filters", payload.get("scopeFilters")) or None,
                     regrade_too=bool(payload.get("regrade_too", True)),
                     log_cb=_worker_log_cb,
                     progress_callback=_on_rp_batch_card,
@@ -3259,91 +3824,183 @@ def run_background_job_from_file(payload_path: Path):
                 cp_tracker["stopped_cooperatively"] = True
                 _persist_checkpoint(reason="stopped")
         elif job_type == "commit_batches":
+            import Core.database as _db_commit_mod
             from Core.config import BATCHES_DIR
             from Core.database import commit_batch_to_inventory_v2
 
-            batch_names = [str(n).strip() for n in (payload.get("batch_names") or []) if str(n or "").strip()]
-            move_imgs = bool(payload.get("move_images", True))
+            raw_b_names = payload.get("batch_names") or payload.get("batchNames") or (
+                [payload.get("batch_name")] if payload.get("batch_name") else []
+            )
+            batch_names = [str(n).strip() for n in raw_b_names if str(n or "").strip()]
+            move_imgs = bool(payload.get("move_images", payload.get("moveImages", True)))
             if not batch_names:
                 raise RuntimeError("No batch name(s) provided to commit_batches worker.")
 
-            # Pre-count cards across all selected batches for exact Tier-1 overall progress & ETA
-            valid_batches: list[tuple[str, Path, int]] = []
-            total_cards_all = 0
-            for bn in batch_names:
-                b_dir = BATCHES_DIR / bn
-                man_p = b_dir / "Batch_Inventory_Manifest.csv"
-                if not b_dir.exists() or not man_p.exists():
-                    _worker_log_cb(f"⚠️ Skipping missing batch '{bn}' ({b_dir}).")
-                    continue
-                try:
-                    cnt_b = len(pd.read_csv(man_p, dtype=str, keep_default_na=False))
-                except Exception:
-                    cnt_b = 1
-                valid_batches.append((bn, b_dir, max(1, cnt_b)))
-                total_cards_all += max(1, cnt_b)
+            if hasattr(_db_commit_mod, "commit_batches") and callable(_db_commit_mod.commit_batches):
+                cards_done_cb = 0
 
-            if not valid_batches:
-                raise RuntimeError("None of the selected batches have a valid Batch_Inventory_Manifest.csv.")
-
-            total_batches_cnt = len(valid_batches)
-            total_cards_all = max(1, total_cards_all)
-            state_tracker["total"] = total_cards_all
-            state_tracker["total_cards"] = total_cards_all
-            cards_done_all = 0
-            committed_batches_ok = 0
-            commit_archived_all = True
-            commit_archive_paths: list[dict] = []
-            commit_archive_warnings: list[str] = []
-
-            _worker_log_cb(
-                f"🎉 Starting Commit to Inventory across {total_batches_cnt} batch(es) "
-                f"({total_cards_all:,} total card(s) | move_and_archive={move_imgs})..."
-            )
-
-            for b_idx, (bn, b_dir, b_est) in enumerate(valid_batches, 1):
-                b_t0 = time.time()
-                batch_cards_done = 0
-
-                def _on_commit_card(c_i: int, t_i: int, rec: dict, _bn=bn, _bi=b_idx, _bt0=b_t0):
-                    nonlocal cards_done_all, batch_cards_done
-                    cards_done_all += 1
-                    batch_cards_done = c_i
-                    tot_dyn = max(total_cards_all, cards_done_all)
-                    state_tracker["current"] = cards_done_all
-                    state_tracker["completed_cards"] = cards_done_all
+                def _on_fast_commit_prog(c_i: int, t_i: int, rec: dict):
+                    nonlocal cards_done_cb
+                    cards_done_cb = max(cards_done_cb, int(c_i or 0))
+                    tot_dyn = max(1, int(t_i or 1), cards_done_cb)
+                    state_tracker["current"] = cards_done_cb
+                    state_tracker["total"] = tot_dyn
+                    state_tracker["completed_cards"] = cards_done_cb
                     state_tracker["total_cards"] = tot_dyn
+                    sku_v = str((rec or {}).get("SKU") or "").strip()
+                    if sku_v:
+                        _record_completed_key(sku_v)
+                    write_job_state(
+                        "RUNNING",
+                        job_type,
+                        title,
+                        current=cards_done_cb,
+                        total=tot_dyn,
+                        current_item=f"[{c_i}/{tot_dyn}] Committed SKU {sku_v} — {(rec or {}).get('Player', '')}",
+                        start_epoch=start_ep,
+                        pid=my_pid,
+                        lane=target_lane,
+                        completed_cards=cards_done_cb,
+                        total_cards=tot_dyn,
+                    )
 
-                    if c_i <= 3 or c_i % 25 == 0 or c_i == t_i:
-                        line_c = (
-                            f"[{c_i}/{t_i}] Moving SKU {rec.get('SKU','')} — {rec.get('Set','')} "
-                            f"#{rec.get('Card Number','')} {rec.get('Player','')} [{rec.get('Subset','Base')}]"
-                        )
-                        append_job_log(f"  {line_c}", lane=target_lane, run_log_file=run_log_path)
-                    else:
-                        line_c = (
-                            f"[{c_i}/{t_i}] SKU {rec.get('SKU','')} — {rec.get('Player','')} [{rec.get('Subset','Base')}]"
-                        )
+                res_fast_commit = _call_cli_target_with_supported_kwargs(
+                    _db_commit_mod.commit_batches,
+                    batch_names,
+                    move_images=move_imgs,
+                    wait_phase2=bool(payload.get("wait_phase2", payload.get("waitPhase2", False))),
+                    recalculate_sales_strategy=bool(
+                        payload.get("recalculate_sales_strategy", payload.get("recalculateSalesStrategy", True))
+                    ),
+                    log_cb=_worker_log_cb,
+                    progress_cb=_on_fast_commit_prog,
+                )
+                if not res_fast_commit.get("success"):
+                    raise RuntimeError(str(res_fast_commit.get("error") or "commit_batches failed."))
+                committed_cnt = int(res_fast_commit.get("committed_cards") or cards_done_cb or 0)
+                state_tracker["current"] = max(1, committed_cnt)
+                state_tracker["total"] = max(1, committed_cnt)
+                state_tracker["completed_cards"] = committed_cnt
+                state_tracker["total_cards"] = committed_cnt
+                state_tracker["extra_fields"] = {
+                    "archived": bool(res_fast_commit.get("archived", False)),
+                    "archive_paths": res_fast_commit.get("archive_paths") or {},
+                    "archive_warning": str(res_fast_commit.get("archive_warning") or ""),
+                    "phase2_detached": bool(res_fast_commit.get("phase2_detached", False)),
+                    "phase2_pid": int(res_fast_commit.get("phase2_pid") or 0),
+                }
+                _worker_log_cb(
+                    f"🎉 Commit Complete (Two-Phase): Committed {committed_cnt:,} card(s) across "
+                    f"{res_fast_commit.get('committed_batches', len(batch_names))} batch(es)!"
+                )
+            else:
+                # Fallback to legacy per-batch commit loop
+                valid_batches: list[tuple[str, Path, int]] = []
+                total_cards_all = 0
+                for bn in batch_names:
+                    b_dir = BATCHES_DIR / bn
+                    man_p = b_dir / "Batch_Inventory_Manifest.csv"
+                    if not b_dir.exists() or not man_p.exists():
+                        _worker_log_cb(f"⚠️ Skipping missing batch '{bn}' ({b_dir}).")
+                        continue
+                    try:
+                        cnt_b = len(pd.read_csv(man_p, dtype=str, keep_default_na=False))
+                    except Exception:
+                        cnt_b = 1
+                    valid_batches.append((bn, b_dir, max(1, cnt_b)))
+                    total_cards_all += max(1, cnt_b)
 
-                    if c_i == 1 or c_i % 5 == 0 or c_i == t_i:
+                if not valid_batches:
+                    raise RuntimeError("None of the selected batches have a valid Batch_Inventory_Manifest.csv.")
+
+                total_batches_cnt = len(valid_batches)
+                total_cards_all = max(1, total_cards_all)
+                state_tracker["total"] = total_cards_all
+                state_tracker["total_cards"] = total_cards_all
+                cards_done_all = 0
+                committed_batches_ok = 0
+                commit_archived_all = True
+                commit_archive_paths: list[dict] = []
+                commit_archive_warnings: list[str] = []
+
+                _worker_log_cb(
+                    f"🎉 Starting Commit to Inventory across {total_batches_cnt} batch(es) "
+                    f"({total_cards_all:,} total card(s) | move_and_archive={move_imgs})..."
+                )
+
+                for b_idx, (bn, b_dir, b_est) in enumerate(valid_batches, 1):
+                    b_t0 = time.time()
+                    batch_cards_done = 0
+
+                    def _on_commit_card(c_i: int, t_i: int, rec: dict, _bn=bn, _bi=b_idx, _bt0=b_t0):
+                        nonlocal cards_done_all, batch_cards_done
+                        cards_done_all += 1
+                        batch_cards_done = c_i
+                        tot_dyn = max(total_cards_all, cards_done_all)
+                        state_tracker["current"] = cards_done_all
+                        state_tracker["completed_cards"] = cards_done_all
+                        state_tracker["total_cards"] = tot_dyn
+
+                        if c_i <= 3 or c_i % 25 == 0 or c_i == t_i:
+                            line_c = (
+                                f"[{c_i}/{t_i}] Moving SKU {rec.get('SKU','')} — {rec.get('Set','')} "
+                                f"#{rec.get('Card Number','')} {rec.get('Player','')} [{rec.get('Subset','Base')}]"
+                            )
+                            append_job_log(f"  {line_c}", lane=target_lane, run_log_file=run_log_path)
+                        else:
+                            line_c = (
+                                f"[{c_i}/{t_i}] SKU {rec.get('SKU','')} — {rec.get('Player','')} [{rec.get('Subset','Base')}]"
+                            )
+
+                        if c_i == 1 or c_i % 5 == 0 or c_i == t_i:
+                            now_ep = time.time()
+                            run_el = max(0.1, now_ep - start_ep)
+                            b_el = max(0.1, now_ep - _bt0)
+                            cps = round(cards_done_all / run_el, 3)
+                            t1_eta = round((run_el / float(cards_done_all)) * max(0, tot_dyn - cards_done_all), 1)
+                            t2_eta = round((b_el / float(max(1, c_i))) * max(0, t_i - c_i), 1)
+                            write_job_state(
+                                "RUNNING",
+                                job_type,
+                                title,
+                                current=cards_done_all,
+                                total=tot_dyn,
+                                current_item=line_c,
+                                start_epoch=start_ep,
+                                pid=my_pid,
+                                lane=target_lane,
+                                sub_current=c_i,
+                                sub_total=t_i,
+                                sub_label=_bn,
+                                sub_start_epoch=_bt0,
+                                active_set_name=f"Batch {_bi}/{total_batches_cnt}: {_bn}",
+                                set_index=_bi,
+                                total_sets=total_batches_cnt,
+                                completed_cards=cards_done_all,
+                                total_cards=tot_dyn,
+                                cards_per_sec=cps,
+                                eta_override=t1_eta,
+                                sub_eta_override=t2_eta,
+                                percent_override=min(99.0, (float(cards_done_all) / float(tot_dyn)) * 96.0),
+                            )
+
+                    def _on_commit_log(msg_s: str, _bn=bn, _bi=b_idx, _bt0=b_t0, _btot=b_est):
+                        append_job_log(str(msg_s), lane=target_lane, run_log_file=run_log_path)
                         now_ep = time.time()
                         run_el = max(0.1, now_ep - start_ep)
-                        b_el = max(0.1, now_ep - _bt0)
-                        cps = round(cards_done_all / run_el, 3)
-                        t1_eta = round((run_el / float(cards_done_all)) * max(0, tot_dyn - cards_done_all), 1)
-                        t2_eta = round((b_el / float(max(1, c_i))) * max(0, t_i - c_i), 1)
+                        tot_dyn = max(total_cards_all, cards_done_all)
                         write_job_state(
                             "RUNNING",
                             job_type,
                             title,
                             current=cards_done_all,
                             total=tot_dyn,
-                            current_item=line_c,
+                            current_item=str(msg_s).strip()[:175],
                             start_epoch=start_ep,
                             pid=my_pid,
                             lane=target_lane,
-                            sub_current=c_i,
-                            sub_total=t_i,
+                            sub_current=min(_btot, batch_cards_done),
+                            sub_total=_btot,
                             sub_label=_bn,
                             sub_start_epoch=_bt0,
                             active_set_name=f"Batch {_bi}/{total_batches_cnt}: {_bn}",
@@ -3351,87 +4008,81 @@ def run_background_job_from_file(payload_path: Path):
                             total_sets=total_batches_cnt,
                             completed_cards=cards_done_all,
                             total_cards=tot_dyn,
-                            cards_per_sec=cps,
-                            eta_override=t1_eta,
-                            sub_eta_override=t2_eta,
-                            percent_override=min(99.0, (float(cards_done_all) / float(tot_dyn)) * 96.0),
+                            cards_per_sec=round(cards_done_all / run_el, 3) if cards_done_all > 0 else 0.0,
+                            percent_override=min(99.0, (float(cards_done_all) / float(tot_dyn)) * 98.0),
                         )
 
-                def _on_commit_log(msg_s: str, _bn=bn, _bi=b_idx, _bt0=b_t0, _btot=b_est):
-                    append_job_log(str(msg_s), lane=target_lane, run_log_file=run_log_path)
-                    now_ep = time.time()
-                    run_el = max(0.1, now_ep - start_ep)
-                    tot_dyn = max(total_cards_all, cards_done_all)
-                    write_job_state(
-                        "RUNNING",
-                        job_type,
-                        title,
-                        current=cards_done_all,
-                        total=tot_dyn,
-                        current_item=str(msg_s).strip()[:175],
-                        start_epoch=start_ep,
-                        pid=my_pid,
-                        lane=target_lane,
-                        sub_current=min(_btot, batch_cards_done),
-                        sub_total=_btot,
-                        sub_label=_bn,
-                        sub_start_epoch=_bt0,
-                        active_set_name=f"Batch {_bi}/{total_batches_cnt}: {_bn}",
-                        set_index=_bi,
-                        total_sets=total_batches_cnt,
-                        completed_cards=cards_done_all,
-                        total_cards=tot_dyn,
-                        cards_per_sec=round(cards_done_all / run_el, 3) if cards_done_all > 0 else 0.0,
-                        percent_override=min(99.0, (float(cards_done_all) / float(tot_dyn)) * 98.0),
+                    res_one = commit_batch_to_inventory_v2(
+                        b_dir,
+                        move_images_and_archive=move_imgs,
+                        progress_callback=_on_commit_card,
+                        log_cb=_on_commit_log,
+                        recalculate_sales_strategy=False,
                     )
+                    if res_one.get("success"):
+                        committed_batches_ok += 1
+                        if move_imgs and not res_one.get("archived", False):
+                            commit_archived_all = False
+                        if isinstance(res_one.get("archive_paths"), dict):
+                            commit_archive_paths.append({"batch_name": bn, **res_one["archive_paths"]})
+                        warn_one = str(res_one.get("archive_warning") or "").strip()
+                        if warn_one:
+                            commit_archive_warnings.append(f"{bn}: {warn_one}")
+                            _worker_log_cb(f"⚠️ Archive Warning on '{bn}': {warn_one}")
+                    else:
+                        _worker_log_cb(f"⚠️ Failed committing batch '{bn}': {res_one.get('error')}")
 
-                res_one = commit_batch_to_inventory_v2(
-                    b_dir,
-                    move_images_and_archive=move_imgs,
-                    progress_callback=_on_commit_card,
-                    log_cb=_on_commit_log,
-                    recalculate_sales_strategy=False,
-                )
-                if res_one.get("success"):
-                    committed_batches_ok += 1
-                    if move_imgs and not res_one.get("archived", False):
-                        commit_archived_all = False
-                    if isinstance(res_one.get("archive_paths"), dict):
-                        commit_archive_paths.append({"batch_name": bn, **res_one["archive_paths"]})
-                    warn_one = str(res_one.get("archive_warning") or "").strip()
-                    if warn_one:
-                        commit_archive_warnings.append(f"{bn}: {warn_one}")
-                        _worker_log_cb(f"⚠️ Archive Warning on '{bn}': {warn_one}")
-                else:
-                    _worker_log_cb(f"⚠️ Failed committing batch '{bn}': {res_one.get('error')}")
+                if committed_batches_ok == 0:
+                    raise RuntimeError("No batches were successfully committed.")
 
-            if committed_batches_ok == 0:
-                raise RuntimeError("No batches were successfully committed.")
+                state_tracker["extra_fields"] = {
+                    "archived": bool(move_imgs and commit_archived_all and not commit_archive_warnings),
+                    "archive_paths": commit_archive_paths,
+                    "archive_warning": "; ".join(commit_archive_warnings),
+                }
 
-            state_tracker["extra_fields"] = {
-                "archived": bool(move_imgs and commit_archived_all and not commit_archive_warnings),
-                "archive_paths": commit_archive_paths,
-                "archive_warning": "; ".join(commit_archive_warnings),
-            }
+                try:
+                    from Core.sales_engine import recalculate_sales_strategy_from_cache
+                    strat_res = recalculate_sales_strategy_from_cache(
+                        save_inventory=True,
+                        trigger_source="auto_on_commit",
+                    )
+                    _worker_log_cb(
+                        f"📈 Auto-recalculated Sales Strategy: Unit COGS=${strat_res['summary'].get('overall_unit_cogs', 0.0):.2f} | "
+                        f"Verified Market=${strat_res.get('total_verified_market_value', 0.0):,.2f} "
+                        f"({strat_res.get('comped_cards_count', 0)} comped, {strat_res.get('uncomped_cards_count', 0)} uncomped) | "
+                        f"Lots={strat_res.get('lots_count', 0)}"
+                    )
+                except Exception as strat_err:
+                    _worker_log_cb(f"⚠️ Post-commit Sales Strategy recalculation skipped: {strat_err}")
 
-            try:
-                from Core.sales_engine import recalculate_sales_strategy_from_cache
-                strat_res = recalculate_sales_strategy_from_cache(
-                    save_inventory=True,
-                    trigger_source="auto_on_commit",
-                )
                 _worker_log_cb(
-                    f"📈 Auto-recalculated Sales Strategy: Unit COGS=${strat_res['summary'].get('overall_unit_cogs', 0.0):.2f} | "
-                    f"Verified Market=${strat_res.get('total_verified_market_value', 0.0):,.2f} "
-                    f"({strat_res.get('comped_cards_count', 0)} comped, {strat_res.get('uncomped_cards_count', 0)} uncomped) | "
-                    f"Lots={strat_res.get('lots_count', 0)}"
+                    f"🎉 Commit Complete: Committed {cards_done_all:,} card(s) across {committed_batches_ok}/{total_batches_cnt} batch(es) to Inventory.csv!"
                 )
-            except Exception as strat_err:
-                _worker_log_cb(f"⚠️ Post-commit Sales Strategy recalculation skipped: {strat_err}")
+        elif job_type == "grading_valuation_sale_prep":
+            def _on_stage2_prog(c_i: int, t_i: int, rec: dict):
+                sku_v = str((rec or {}).get("SKU") or "").strip()
+                if sku_v:
+                    _record_completed_key(sku_v)
+                tot_eff = max(1, int(t_i or 1), int(c_i or 0))
+                cp_tracker["done"] = int(c_i or 0)
+                cp_tracker["total"] = tot_eff
+                state_tracker["current"] = int(c_i or 0)
+                state_tracker["total"] = tot_eff
+                state_tracker["completed_cards"] = int(c_i or 0)
+                state_tracker["total_cards"] = tot_eff
+                msg_s2 = f"[{c_i}/{tot_eff}] Pre-Graded SKU {sku_v} — PSA {(rec or {}).get('Est_PSA', '')} / BGS {(rec or {}).get('Est_BGS', '')}"
+                cp_tracker["current_item"] = msg_s2
+                _worker_log_cb(msg_s2)
+                _wait_if_paused_or_raise_stop()
 
-            _worker_log_cb(
-                f"🎉 Commit Complete: Committed {cards_done_all:,} card(s) across {committed_batches_ok}/{total_batches_cnt} batch(es) to Inventory.csv!"
+            prep_res = run_grading_valuation_sale_prep_job(
+                payload,
+                log_cb=_worker_log_cb,
+                progress_cb=_on_stage2_prog,
+                stop_check_cb=_stop_check_cb,
             )
+            state_tracker["extra_fields"] = dict(prep_res or {})
         elif job_type == "rebuild_feature_cache":
             _worker_log_cb("🧠 Rebuilding Reference Library & Collection lazy feature index cache (.pkl)...")
             index_set_templates_and_reviewed_cards(
@@ -3770,6 +4421,11 @@ def run_background_job_from_file(payload_path: Path):
         base_lane = base_lane_from_slot(target_lane)
         if not was_stopped:
             promote_next_queued_job(base_lane, run_log_path=run_log_path)
+        if _bg_redirect_fh is not None:
+            try:
+                _bg_redirect_fh.flush()
+            except Exception:
+                pass
 
 
 def main():

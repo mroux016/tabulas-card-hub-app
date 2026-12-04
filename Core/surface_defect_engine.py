@@ -10,10 +10,50 @@ from __future__ import annotations
 #     (specular glare, border-crossing sleeve scratches, hairs, dust, smudges)
 # ==============================================================================
 from typing import Optional
+import warnings
 
 import cv2
 import numpy as np
 from PIL import Image
+
+_NP_RANK_WARNING = getattr(
+    getattr(np, "exceptions", None),
+    "RankWarning",
+    getattr(np, "RankWarning", Warning),
+)
+
+
+def _safe_linear_polyfit(
+    x: np.ndarray,
+    y: np.ndarray,
+    min_ptp: float = 1e-3,
+) -> Optional[tuple[float, float]]:
+    """
+    Fits `y = m * x + c` while guarding against collinear / zero-spread / near-zero-variance
+    coordinate arrays so `RankWarning` and `LinAlgError` can never fire.
+    """
+    if x is None or y is None:
+        return None
+    x_arr = np.asarray(x, dtype=np.float64).ravel()
+    y_arr = np.asarray(y, dtype=np.float64).ravel()
+    if x_arr.size < 2 or y_arr.size != x_arr.size:
+        return None
+    finite_m = np.isfinite(x_arr) & np.isfinite(y_arr)
+    if int(np.count_nonzero(finite_m)) < 2:
+        return None
+    x_arr = x_arr[finite_m]
+    y_arr = y_arr[finite_m]
+    if float(np.ptp(x_arr)) < float(min_ptp) or float(np.std(x_arr)) < 1e-6:
+        return None
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", _NP_RANK_WARNING)
+            m_val, c_val = np.polyfit(x_arr, y_arr, 1)
+        if not (np.isfinite(m_val) and np.isfinite(c_val)):
+            return None
+        return float(m_val), float(c_val)
+    except Exception:
+        return None
 
 from Core.compute_backend import load_compute_settings, opencl_defect_filter_bank
 from Core.neural_vision import (
@@ -672,9 +712,16 @@ def _detect_corner_softness(
         hx, hy = pts[h_mask, 0], pts[h_mask, 1]
         vx_pts, vy_pts = pts[v_mask, 0], pts[v_mask, 1]
 
+        if float(np.ptp(hx)) < 1e-3 or float(np.ptp(vy_pts)) < 1e-3:
+            continue
+
         # Fit y = mh * x + ch_line and x = mv * y + cv_line
-        mh, ch_line = np.polyfit(hx, hy, 1)
-        mv, cv_line = np.polyfit(vy_pts, vx_pts, 1)
+        h_fit = _safe_linear_polyfit(hx, hy, min_ptp=1e-3)
+        v_fit = _safe_linear_polyfit(vy_pts, vx_pts, min_ptp=1e-3)
+        if h_fit is None or v_fit is None:
+            continue
+        mh, ch_line = h_fit
+        mv, cv_line = v_fit
         if float(np.median(np.abs(hy - (mh * hx + ch_line)))) > 1.8:
             continue
         if float(np.median(np.abs(vx_pts - (mv * vy_pts + cv_line)))) > 1.8:
@@ -863,11 +910,17 @@ def _detect_edge_silhouette_dings(
             if valid_u.size >= max(30, int(sw_s * 0.45)):
                 u_pts = valid_u.astype(np.float64)
                 v_pts = edge_pos[valid_u].astype(np.float64)
-                m_fit, c_fit = np.polyfit(u_pts, v_pts, 1)
+                fit_init = _safe_linear_polyfit(u_pts, v_pts, min_ptp=1e-3)
+                if fit_init is None:
+                    continue
+                m_fit, c_fit = fit_init
                 res_fit = np.abs(v_pts - (m_fit * u_pts + c_fit))
                 keep = res_fit <= max(2.5, float(np.percentile(res_fit, 85)))
                 if np.count_nonzero(keep) >= 20:
-                    m_fit, c_fit = np.polyfit(u_pts[keep], v_pts[keep], 1)
+                    fit_kept = _safe_linear_polyfit(u_pts[keep], v_pts[keep], min_ptp=1e-3)
+                    if fit_kept is None:
+                        continue
+                    m_fit, c_fit = fit_kept
                     if float(np.median(np.abs(v_pts[keep] - (m_fit * u_pts[keep] + c_fit)))) <= 1.5:
                         base_line = m_fit * np.arange(sw_s, dtype=np.float64) + c_fit
                         indent = np.zeros(sw_s, dtype=np.float32)

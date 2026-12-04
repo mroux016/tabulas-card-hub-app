@@ -119,6 +119,7 @@ _MEM_EMBED_DIRTY_COUNT: int = 0
 _MEM_EMBED_LAST_FLUSH_TS: float = 0.0
 _SET_MATRIX_CACHE: dict[tuple[str, str], tuple[int, list[dict], np.ndarray]] = {}
 _PAR_GROUP_MATRIX_CACHE: dict[tuple[str, ...], tuple[int, dict[str, np.ndarray]]] = {}
+_SPORT_CENTROID_CACHE: Optional[tuple[int, dict[str, np.ndarray]]] = None
 
 
 def _choose_dml_bucket(n: int, max_bs: int) -> int:
@@ -651,7 +652,7 @@ def get_neural_embedding_engine(load_now: bool = True) -> Optional[NeuralEmbeddi
 
 
 def reset_neural_engine_cache():
-    global _SINGLETON_ENGINE, _MEM_EMBED_CACHE, _MEM_EMBED_MTIME, _MEM_EMBED_DIRTY_COUNT, _MEM_EMBED_LAST_FLUSH_TS
+    global _SINGLETON_ENGINE, _MEM_EMBED_CACHE, _MEM_EMBED_MTIME, _MEM_EMBED_DIRTY_COUNT, _MEM_EMBED_LAST_FLUSH_TS, _SPORT_CENTROID_CACHE
     with _ENGINE_LOCK:
         _SINGLETON_ENGINE = None
     with _INDEX_LOCK:
@@ -661,6 +662,7 @@ def reset_neural_engine_cache():
         _MEM_EMBED_LAST_FLUSH_TS = 0.0
         _SET_MATRIX_CACHE.clear()
         _PAR_GROUP_MATRIX_CACHE.clear()
+        _SPORT_CENTROID_CACHE = None
 
 
 # ==============================================================================
@@ -940,7 +942,7 @@ def invalidate_neural_caches(
     `_PAR_GROUP_MATRIX_CACHE`), updates the cross-process `neural_cache_gen.json` sidecar,
     and either purges or atomically prunes `changed_sets` from `NEURAL_EMBEDDINGS_CACHE_FILE`.
     """
-    global _MEM_EMBED_CACHE, _MEM_EMBED_MTIME, _MEM_CACHE_GEN_TOKEN, _MEM_EMBED_DIRTY_COUNT
+    global _MEM_EMBED_CACHE, _MEM_EMBED_MTIME, _MEM_CACHE_GEN_TOKEN, _MEM_EMBED_DIRTY_COUNT, _SPORT_CENTROID_CACHE
 
     clean_sets: list[str] = []
     seen_s: set[str] = set()
@@ -960,6 +962,7 @@ def invalidate_neural_caches(
         _MEM_EMBED_DIRTY_COUNT = 0
         _SET_MATRIX_CACHE.clear()
         _PAR_GROUP_MATRIX_CACHE.clear()
+        _SPORT_CENTROID_CACHE = None
 
         try:
             with interprocess_file_lock(NEURAL_EMBEDDINGS_CACHE_FILE.with_suffix(".pkl.lock")):
@@ -1331,6 +1334,7 @@ def build_or_update_neural_embedding_index(
     pause_check_cb: Optional[Callable[[], bool]] = None,
     on_pause_cb: Optional[Callable[[dict], None]] = None,
     completed_keys: Optional[list[str]] = None,
+    scope_filters: Optional[list[dict]] = None,
 ) -> dict:
     """
     Batched GPU Neural Index Builder (RX 9070 XT DirectML):
@@ -1357,6 +1361,20 @@ def build_or_update_neural_embedding_index(
     if clean_set_f in ("All Sets", "ALL"):
         clean_set_f = ""
     target_sk = canonical_set_key(clean_set_f) if clean_set_f else ""
+
+    norm_scope: list[dict] = []
+    _is_set_allowed_fn = None
+    _is_sub_allowed_fn = None
+    if scope_filters:
+        try:
+            from Core.scope_filters import (
+                is_set_allowed_by_scope as _is_set_allowed_fn,
+                is_set_subset_allowed_by_scope as _is_sub_allowed_fn,
+                normalize_scope_filters as _norm_sf_fn,
+            )
+            norm_scope = _norm_sf_fn(scope_filters)
+        except Exception:
+            norm_scope = []
 
     cache = (
         {"schema": NEURAL_CACHE_SCHEMA_V25, "model": eng.model_path.name, "embeddings": {}}
@@ -1388,11 +1406,19 @@ def build_or_update_neural_embedding_index(
                 continue
             if sub_dir.name.lower() in ("logs", "reports", ".verified_backups", "_my_collection", "unprocessed_cards", "reference_library"):
                 continue
-            dir_sk = canonical_set_key(sub_dir.name.replace("_", " "))
+            dir_set_label = sub_dir.name.replace("_", " ")
+            dir_sk = canonical_set_key(dir_set_label)
             if target_sk and dir_sk != target_sk:
+                continue
+            if norm_scope and _is_set_allowed_fn is not None and not _is_set_allowed_fn(dir_set_label, norm_scope):
                 continue
             for img_p in _iter_card_images(sub_dir):
                 if _is_corner_sheet_image(img_p):
+                    continue
+                parsed_pre = parse_unified_card_filename(img_p.name) or {}
+                s_name_pre = parsed_pre.get("set") or dir_set_label
+                sub_pre = parsed_pre.get("subset") or "Base"
+                if norm_scope and _is_sub_allowed_fn is not None and not _is_sub_allowed_fn(s_name_pre, sub_pre, norm_scope):
                     continue
                 k = _norm_path_key(img_p)
                 if k in completed_key_set and k in embs:
@@ -1591,18 +1617,172 @@ def build_or_update_neural_embedding_index(
     }
 
 
+def _infer_sport_from_neural_record(rec: dict) -> Optional[str]:
+    """Infers canonical sport (`Baseball`, `Basketball`, `Football`, `Hockey`, `Racing`, `Soccer`) from a cache record."""
+    explicit_sp = str(rec.get("sport") or "").strip()
+    if explicit_sp:
+        sp_low = explicit_sp.lower()
+        for canon in ("Baseball", "Basketball", "Football", "Hockey", "Racing", "Soccer"):
+            if sp_low == canon.lower():
+                return canon
+    sk_up = str(rec.get("set_key") or "").upper()
+    path_up = str(rec.get("path") or "").upper()
+    probe = f"{sk_up} {path_up}"
+    if any(k in probe for k in ("FORMULA1", "FORMULA_1", "FORMULA 1", "FIA", "F1", "NASCAR", "INDYCAR")):
+        return "Racing"
+    if any(k in probe for k in ("UEFA", "FIFA", "MLS", "SOCCER", "PREMIERLEAGUE", "PREMIER_LEAGUE", "BUNDESLIGA", "LALIGA", "CHAMPIONSLEAGUE")):
+        return "Soccer"
+    if any(k in probe for k in ("BASKETBALL", "NBA", "WNBA", "HOOPS")):
+        return "Basketball"
+    if any(k in probe for k in ("FOOTBALL", "NFL")):
+        return "Football"
+    if any(k in probe for k in ("HOCKEY", "NHL", "STANLEYCUP")):
+        return "Hockey"
+    if any(k in probe for k in ("BASEBALL", "MLB", "BOWMAN", "ALLENGINTER", "ALLEN_GINTER", "STADIUMCLUB", "STADIUM_CLUB", "HERITAGE", "GYPSYQUEEN")):
+        return "Baseball"
+    return None
+
+
+def get_cached_sport_prototype_centroids(
+    max_per_sport: int = 256,
+    set_sport_resolver: Optional[Callable[[str], Optional[str]]] = None,
+    min_vectors_per_sport: int = 1,
+) -> dict[str, np.ndarray]:
+    """
+    Builds & caches L2-normalized per-sport DINOv2 prototype centroids from currently
+    loaded/indexed neural embeddings (`_MEM_EMBED_CACHE` / `neural_embeddings_v1.pkl`).
+    """
+    global _SPORT_CENTROID_CACHE
+    cache = load_neural_embeddings_cache()
+    embs = cache.get("embeddings") or {}
+    if not embs:
+        return {}
+    cache_len = len(embs)
+    with _INDEX_LOCK:
+        if _SPORT_CENTROID_CACHE is not None and _SPORT_CENTROID_CACHE[0] == cache_len:
+            return dict(_SPORT_CENTROID_CACHE[1])
+
+        pools: dict[str, list[np.ndarray]] = {}
+        for rec in embs.values():
+            if not isinstance(rec, dict) or rec.get("vec") is None:
+                continue
+            if str(rec.get("side", "F")).upper() != "F":
+                continue
+            sp = _infer_sport_from_neural_record(rec)
+            if not sp and callable(set_sport_resolver):
+                try:
+                    sp = set_sport_resolver(str(rec.get("set_key") or ""))
+                except Exception:
+                    sp = None
+            if not sp:
+                continue
+            bucket = pools.setdefault(sp, [])
+            if len(bucket) < max_per_sport:
+                v = np.asarray(rec["vec"], dtype=np.float32).reshape(-1)
+                if v.size > 0:
+                    bucket.append(v)
+
+        centroids: dict[str, np.ndarray] = {}
+        for sp, vec_list in pools.items():
+            if len(vec_list) >= max(1, int(min_vectors_per_sport)):
+                mean_v = np.mean(np.stack(vec_list, axis=0), axis=0)
+                centroids[sp] = _l2_normalize_rows(mean_v).astype(np.float32)
+
+        _SPORT_CENTROID_CACHE = (cache_len, centroids)
+        return dict(centroids)
+
+
+def predict_sport_from_descriptor(
+    desc_or_vec: Optional[dict | np.ndarray],
+    min_confidence: float = 0.55,
+    sport_centroids: Optional[dict[str, np.ndarray]] = None,
+) -> dict:
+    """
+    Fast (<0.2ms) DINOv2 sport check comparing a scan's front embedding against cached
+    per-sport prototype centroids. Returns `{sport, raw_best_sport, confidence, margin, scores}`.
+    """
+    empty_out = {"sport": "", "raw_best_sport": "", "confidence": 0.0, "margin": 0.0, "scores": {}}
+    if desc_or_vec is None:
+        return empty_out
+    if isinstance(desc_or_vec, dict):
+        q_raw = desc_or_vec.get("vec")
+        if q_raw is None:
+            q_raw = desc_or_vec.get("global_vec")
+    else:
+        q_raw = desc_or_vec
+    if q_raw is None:
+        return empty_out
+    q = _l2_normalize_rows(np.asarray(q_raw, dtype=np.float32).reshape(-1))
+    if q.size == 0 or float(np.linalg.norm(q)) < 1e-6:
+        return empty_out
+
+    centroids = sport_centroids if isinstance(sport_centroids, dict) else get_cached_sport_prototype_centroids()
+    if not centroids:
+        return empty_out
+
+    scored: list[tuple[str, float]] = []
+    for sp, c_vec in centroids.items():
+        cf = _l2_normalize_rows(np.asarray(c_vec, dtype=np.float32).reshape(-1))
+        if cf.shape == q.shape:
+            scored.append((sp, float(np.clip(np.dot(q, cf), -1.0, 1.0))))
+    if not scored:
+        return empty_out
+
+    scored.sort(key=lambda kv: kv[1], reverse=True)
+    best_sp, top_cos = scored[0]
+    second_cos = scored[1][1] if len(scored) > 1 else (top_cos - 0.12)
+    margin = max(0.0, top_cos - second_cos)
+
+    # Calibrate confidence from cosine + inter-sport centroid separation margin
+    if len(scored) == 1:
+        conf = float(np.clip((top_cos - 0.35) / 0.45, 0.0, 0.85))
+    else:
+        cos_term = float(np.clip((top_cos - 0.30) / 0.50, 0.0, 1.0))
+        marg_term = float(np.clip(margin / 0.10, 0.0, 1.0))
+        conf = float(np.clip(0.50 * cos_term + 0.50 * marg_term, 0.0, 1.0))
+        if margin < 0.020:
+            conf = min(conf, 0.45)
+
+    chosen_sp = best_sp if conf >= float(min_confidence) else ""
+    return {
+        "sport": chosen_sp,
+        "raw_best_sport": best_sp,
+        "confidence": round(conf, 4),
+        "margin": round(margin, 4),
+        "scores": {sp: round(sc, 4) for sp, sc in scored},
+    }
+
+
 def search_set_neural_embeddings(
     query_front_emb: np.ndarray,
     set_name: str,
     side: str = "F",
     top_k: int = 12,
+    scope_filters: Optional[list[dict]] = None,
 ) -> list[tuple[float, dict]]:
     """
     Runs an instant (<2ms) vectorized matrix multiply (`M @ q`) across ALL indexed
-    `_My_Collection` and `Reference_Library` card images for `set_name`.
+    `_My_Collection` and `Reference_Library` card images for `set_name` (scoped by
+    `scope_filters` when provided).
     """
     if query_front_emb is None or not set_name:
         return []
+
+    norm_scope: list[dict] = []
+    _is_sub_allowed_fn = None
+    if scope_filters:
+        try:
+            from Core.scope_filters import (
+                is_set_allowed_by_scope as _is_set_allowed_fn,
+                is_set_subset_allowed_by_scope as _is_sub_allowed_fn,
+                normalize_scope_filters as _norm_sf_fn,
+            )
+            norm_scope = _norm_sf_fn(scope_filters)
+            if norm_scope and not _is_set_allowed_fn(set_name, norm_scope):
+                return []
+        except Exception:
+            norm_scope = []
+
     cache = load_neural_embeddings_cache()
     embs = cache.get("embeddings") or {}
     if not embs:
@@ -1630,6 +1810,19 @@ def search_set_neural_embeddings(
                 return []
             mat = np.stack(vecs_list, axis=0)
             _SET_MATRIX_CACHE[mat_key] = (cache_len, metas, mat)
+
+    if norm_scope and _is_sub_allowed_fn is not None:
+        keep_idx = [
+            idx_i
+            for idx_i, m_rec in enumerate(metas)
+            if _is_sub_allowed_fn(set_name, str(m_rec.get("subset") or "Base"), norm_scope)
+        ]
+        if not keep_idx:
+            return []
+        scoped_metas = [metas[idx_i] for idx_i in keep_idx]
+        scoped_mat = mat[keep_idx]
+        hits = batch_cosine_search(query_front_emb, scoped_mat, top_k=top_k)
+        return [(score, scoped_metas[idx]) for idx, score in hits]
 
     hits = batch_cosine_search(query_front_emb, mat, top_k=top_k)
     return [(score, metas[idx]) for idx, score in hits]

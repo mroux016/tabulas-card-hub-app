@@ -1382,9 +1382,42 @@ def _discover_uncommitted_batches(include_cards_for: str = "") -> list[dict]:
     active_target = include_cards_for if include_cards_for in valid_names else valid_entries[0][0].name
 
     out = []
+    _HYDRATE_META_KEYS = (
+        "is_fb_swapped",
+        "preview_f_path",
+        "preview_b_path",
+        "id_vis_sim",
+        "parallel_conf",
+        "created_at",
+        "queue_order",
+        "pending_rename",
+        "front_rotation_cw",
+        "back_rotation_cw",
+        "fast_id_only",
+    )
     for d, rows, needs_rev, below_190 in valid_entries:
         should_load = include_all or (d.name == active_target)
-        tagged_rows = [{**r, "_BatchName": d.name} for r in rows] if should_load else []
+        items_meta: dict = {}
+        if should_load:
+            meta_p = d / "batch_items_metadata.json"
+            if meta_p.is_file():
+                try:
+                    raw_meta = json.loads(meta_p.read_text(encoding="utf-8-sig"))
+                    if isinstance(raw_meta, dict):
+                        items_meta = {str(k).strip(): v for k, v in raw_meta.items() if isinstance(v, dict)}
+                except Exception:
+                    items_meta = {}
+        tagged_rows = []
+        if should_load:
+            for r in rows:
+                row_copy = {**r, "_BatchName": d.name}
+                sku_k = str(r.get("SKU") or "").strip()
+                m_entry = items_meta.get(sku_k)
+                if m_entry:
+                    for mk in _HYDRATE_META_KEYS:
+                        if mk in m_entry and m_entry[mk] is not None:
+                            row_copy[mk] = m_entry[mk]
+                tagged_rows.append(row_copy)
         ingest_report = None
         holder_badges: list[str] = []
         holder_counts: dict[str, int] = {}
@@ -2392,7 +2425,6 @@ def _repair_inventory_names_from_checklist(
             inv_df.at[idx, "Player"] = chk_player
             if chk_team:
                 inv_df.at[idx, "Team"] = chk_team
-            inv_df.at[idx, "Label_Printed"] = "False"
             changed_any = True
             repaired_skus.append(sku_str)
 
@@ -2693,9 +2725,10 @@ def _build_dashboard_summary() -> dict:
     except Exception:
         drafted_skus = set()
 
+    from Core.database import resolve_print_label_value
     sellable_missing_drafts_count = 0
     for r in inv_rows:
-        if str(r.get("Label_Printed") or "").strip().lower() != "true":
+        if resolve_print_label_value(r) == "Yes":
             unprinted_labels_count += 1
 
         status_low = str(r.get("Status") or "").strip().lower()
@@ -2726,6 +2759,97 @@ def _build_dashboard_summary() -> dict:
     }
 
 
+def _resolve_batch_preview_fallback(batches_root: Path, rel_part: str) -> Path | None:
+    """
+    When Stage-1 Fast ID mode leaves full-DPI files in Incoming_Scans, `/static/batches/<batch>/<file>`
+    falls back seamlessly to `<BATCHES_DIR>/<batch>/<preview_f_path or preview_b_path>`.
+    """
+    clean_rel = str(rel_part or "").replace("\\", "/").lstrip("/")
+    if "/" not in clean_rel:
+        return None
+    batch_name, file_rel = clean_rel.split("/", 1)
+    if not batch_name or not file_rel:
+        return None
+    bdir = batches_root / batch_name
+    if not bdir.is_dir():
+        return None
+
+    fname = Path(file_rel).name
+    side = ""
+    sku = ""
+    m_uni = re.search(r"_\[(\d+)\]_([FB])\.[a-z0-9]+$", fname, re.IGNORECASE)
+    if m_uni:
+        sku, side = m_uni.group(1), m_uni.group(2).upper()
+    else:
+        m_leg = re.search(r"(?:^|_)(\d{7})_([FB])\.[a-z0-9]+$", fname, re.IGNORECASE)
+        if m_leg:
+            sku, side = m_leg.group(1), m_leg.group(2).upper()
+
+    meta_p = bdir / "batch_items_metadata.json"
+    if meta_p.is_file():
+        try:
+            raw_meta = json.loads(meta_p.read_text(encoding="utf-8-sig"))
+            if isinstance(raw_meta, dict):
+                matched_entry = raw_meta.get(sku) if sku else None
+                matched_side = side
+                if not isinstance(matched_entry, dict):
+                    for m_k, m_v in raw_meta.items():
+                        if not isinstance(m_v, dict):
+                            continue
+                        if str(m_v.get("deferred_front_file") or "").strip() == fname:
+                            matched_entry = m_v
+                            matched_side = "F"
+                            sku = sku or str(m_v.get("sku") or m_k)
+                            break
+                        if str(m_v.get("deferred_back_file") or "").strip() == fname:
+                            matched_entry = m_v
+                            matched_side = "B"
+                            sku = sku or str(m_v.get("sku") or m_k)
+                            break
+                if isinstance(matched_entry, dict):
+                    prev_rel = str(
+                        matched_entry.get("preview_b_path" if matched_side == "B" else "preview_f_path") or ""
+                    ).strip().lstrip("/\\")
+                    if prev_rel:
+                        cand_p = bdir / prev_rel
+                        if cand_p.is_file():
+                            return cand_p
+        except Exception:
+            pass
+
+    if sku and side in ("F", "B"):
+        for ext_cand in (".webp", ".jpg", ".jpeg", ".png"):
+            cand_p = bdir / "_previews" / f"{sku}_{side}{ext_cand}"
+            if cand_p.is_file():
+                return cand_p
+    return None
+
+
+def _forward_scope_and_fast_id_fields(payload: dict, job_payload: dict) -> dict:
+    """Forwards `scope_filters`, `batch_scope_filters`, and `fast_id_only` (snake/camelCase) into `job_payload`."""
+    if not isinstance(payload, dict) or not isinstance(job_payload, dict):
+        return job_payload
+    sf_val = payload.get("scope_filters") if "scope_filters" in payload else payload.get("scopeFilters")
+    if sf_val is None and "scopeFilters" in job_payload:
+        sf_val = job_payload.get("scopeFilters")
+    if sf_val is not None and "scope_filters" not in job_payload:
+        job_payload["scope_filters"] = sf_val
+
+    bsf_val = payload.get("batch_scope_filters") if "batch_scope_filters" in payload else payload.get("batchScopeFilters")
+    if bsf_val is None and "batchScopeFilters" in job_payload:
+        bsf_val = job_payload.get("batchScopeFilters")
+    if bsf_val is not None and "batch_scope_filters" not in job_payload:
+        job_payload["batch_scope_filters"] = bsf_val
+
+    if "fast_id_only" in payload and "fast_id_only" not in job_payload:
+        job_payload["fast_id_only"] = bool(payload.get("fast_id_only"))
+    elif "fastIdOnly" in payload and "fast_id_only" not in job_payload:
+        job_payload["fast_id_only"] = bool(payload.get("fastIdOnly"))
+    elif "fastIdOnly" in job_payload and "fast_id_only" not in job_payload:
+        job_payload["fast_id_only"] = bool(job_payload.get("fastIdOnly"))
+    return job_payload
+
+
 class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
     def log_message(self, format_str, *args):
         pass
@@ -2735,7 +2859,7 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
         self.send_header("Access-Control-Allow-Headers", "Content-Type")
         if no_cache:
             self.send_header("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0")
@@ -2761,6 +2885,8 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
             self.end_headers()
             return
         mime, _ = mimetypes.guess_type(str(resolved_file))
+        if not mime and resolved_file.suffix.lower() == ".webp":
+            mime = "image/webp"
         data = resolved_file.read_bytes()
         self.send_response(200)
         self.send_header("Content-Type", mime or "application/octet-stream")
@@ -2772,7 +2898,7 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
     def do_OPTIONS(self):
         self.send_response(200)
         self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
         self.send_header("Access-Control-Allow-Headers", "Content-Type")
         self.end_headers()
 
@@ -2819,7 +2945,12 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
             return
         if route.startswith("/static/batches/"):
             rel_part = route[len("/static/batches/"):].lstrip("/\\")
-            self._serve_static_file(BATCHES_DIR / rel_part, root_dir=BATCHES_DIR)
+            target_batch_file = BATCHES_DIR / rel_part
+            if not target_batch_file.exists():
+                preview_fallback = _resolve_batch_preview_fallback(BATCHES_DIR, rel_part)
+                if preview_fallback is not None:
+                    target_batch_file = preview_fallback
+            self._serve_static_file(target_batch_file, root_dir=BATCHES_DIR)
             return
         if route.startswith("/static/labels/"):
             rel_part = route[len("/static/labels/"):].lstrip("/\\")
@@ -2829,6 +2960,19 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
             rel_part = route[len("/static/splitter/"):].lstrip("/\\")
             self._serve_static_file(SPLITTER_STAGING_DIR / rel_part, root_dir=SPLITTER_STAGING_DIR)
             return
+
+        if route.startswith("/api/scope-filters"):
+            try:
+                from Core.scope_filters import handle_scope_filter_http_request
+
+                sf_res = handle_scope_filter_http_request("GET", route, query, {})
+                if sf_res is not None:
+                    st_code, st_body = sf_res
+                    self._send_json(st_body, status=int(st_code), no_cache=True)
+                    return
+            except ImportError:
+                self._send_json({"success": False, "error": "scope_filters module unavailable"}, status=501)
+                return
 
         if route == "/api/status":
             from Core.app_version import APP_RELEASE_DATE, APP_RELEASE_TITLE, APP_VERSION
@@ -4046,6 +4190,7 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
     def _do_post_inner(self):
         parsed = urlparse(self.path)
         route = unquote(parsed.path)
+        query = parse_qs(parsed.query)
         try:
             length = int(self.headers.get("Content-Length", 0) or 0)
         except Exception:
@@ -4097,6 +4242,21 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                     payload = {}
         else:
             payload = {}
+
+        if route.startswith("/api/scope-filters"):
+            try:
+                from Core.scope_filters import handle_scope_filter_http_request
+
+                sf_res = handle_scope_filter_http_request(
+                    "POST", route, query, payload if isinstance(payload, dict) else {}
+                )
+                if sf_res is not None:
+                    st_code, st_body = sf_res
+                    self._send_json(st_body, status=int(st_code))
+                    return
+            except ImportError:
+                self._send_json({"success": False, "error": "scope_filters module unavailable"}, status=501)
+                return
 
         if route == "/api/updater/action" and isinstance(payload, dict):
             import importlib
@@ -4391,9 +4551,28 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                             raw_edited = in_raw != str(prev_r.get("Raw_Price") or "").strip()
                             rec_edited = in_rec != str(prev_r.get("Rec_Sale_Price") or "").strip()
 
-                            if label_fields_changed:
-                                # Auto-flag card as unprinted whenever label-visible identity metadata changes
-                                in_df.at[idx_r, "Label_Printed"] = "False"
+                            # Preserve existing Print Label / Label_Printed on routine updates unless explicitly edited
+                            if "Print Label" in row_r and str(row_r.get("Print Label") or "").strip():
+                                in_pl = str(row_r.get("Print Label") or "").strip()
+                                prev_pl = str(prev_r.get("Print Label") or "").strip()
+                                if in_pl != prev_pl:
+                                    pl_is_no = in_pl.lower() in ("no", "false", "0", "n")
+                                    in_df.at[idx_r, "Print Label"] = "No" if pl_is_no else "Yes"
+                                    in_df.at[idx_r, "Label_Printed"] = "True" if pl_is_no else "False"
+                            else:
+                                prev_lp = str(prev_r.get("Label_Printed") or "").strip()
+                                in_lp = str(row_r.get("Label_Printed") or "").strip() if "Label_Printed" in row_r else prev_lp
+                                if "Label_Printed" in row_r and in_lp != prev_lp:
+                                    lp_true = in_lp.lower() in ("true", "1", "yes", "y")
+                                    in_df.at[idx_r, "Print Label"] = "No" if lp_true else "Yes"
+                                    in_df.at[idx_r, "Label_Printed"] = "True" if lp_true else "False"
+                                else:
+                                    if "Print Label" not in in_df.columns:
+                                        in_df["Print Label"] = ""
+                                    in_df.at[idx_r, "Print Label"] = str(prev_r.get("Print Label") or "").strip()
+                                    if "Label_Printed" not in in_df.columns:
+                                        in_df["Label_Printed"] = ""
+                                    in_df.at[idx_r, "Label_Printed"] = prev_lp
                             if id_changed:
                                 recalc_indices.append(idx_r)
                             if raw_edited or rec_edited:
@@ -4447,8 +4626,45 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
             full_df = pd.read_csv(man_p, dtype=str, keep_default_na=False)
             updates_list = payload.get("cards") or []
             confirm_only = bool(payload.get("confirmOnly", False))
+            explicit_defer = (
+                payload.get("deferRenames")
+                if "deferRenames" in payload
+                else payload.get("defer_renames")
+            )
             target_skus_set: set[str] = set()
             touched_sets: set[str] = set()
+
+            meta_path = b_dir / "batch_items_metadata.json"
+            items_meta: dict[str, dict] = {}
+            if meta_path.is_file():
+                try:
+                    raw_meta = json.loads(meta_path.read_text(encoding="utf-8-sig"))
+                    if isinstance(raw_meta, dict):
+                        items_meta = {str(k).strip(): dict(v) for k, v in raw_meta.items() if isinstance(v, dict)}
+                except Exception:
+                    items_meta = {}
+
+            prev_row_files: dict[str, tuple[str, str]] = {}
+            if not full_df.empty and "SKU" in full_df.columns:
+                for _, pr_row in full_df.iterrows():
+                    psku = str(pr_row.get("SKU") or "").strip()
+                    if psku:
+                        prev_row_files[psku] = (
+                            str(pr_row.get("Front_File") or "").strip(),
+                            str(pr_row.get("Back_File") or "").strip(),
+                        )
+
+            any_deferred = bool(explicit_defer) if explicit_defer is not None else False
+            swapped_skus: set[str] = set()
+            clean_updates: list[dict] = []
+            _META_ONLY_KEYS = {
+                "swapFb", "swap_fb", "isFbSwapped", "is_fb_swapped",
+                "preview_f_path", "preview_b_path", "id_vis_sim", "parallel_conf",
+                "created_at", "queue_order", "pending_rename", "fast_id_only",
+                "front_rotation_cw", "back_rotation_cw", "frontRotationCw", "backRotationCw",
+                "deferred_front_file", "deferred_back_file", "raw_front_path", "raw_back_path",
+                "_BatchName",
+            }
 
             if updates_list and not full_df.empty:
                 full_df["SKU"] = full_df["SKU"].astype(str).str.strip()
@@ -4477,7 +4693,64 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                     })
                     return
 
-                upd_df = pd.DataFrame(updates_list)
+                for u_raw in updates_list:
+                    if not isinstance(u_raw, dict):
+                        continue
+                    u_sku = str(u_raw.get("SKU") or "").strip()
+                    if u_sku:
+                        m_entry = items_meta.setdefault(u_sku, {"sku": u_sku, "batch_name": b_name})
+                        prev_f_fn, prev_b_fn = prev_row_files.get(u_sku, ("", ""))
+                        is_stage1 = bool(m_entry.get("fast_id_only", False)) or (
+                            bool(prev_f_fn) and not (b_dir / prev_f_fn).is_file()
+                        )
+                        if explicit_defer is None and is_stage1:
+                            any_deferred = True
+
+                        prev_swapped = bool(m_entry.get("is_fb_swapped", False))
+                        req_swap_toggle = bool(u_raw.get("swapFb") or u_raw.get("swap_fb"))
+                        has_explicit_swap_bool = ("is_fb_swapped" in u_raw) or ("isFbSwapped" in u_raw)
+                        if req_swap_toggle:
+                            new_swapped = not prev_swapped
+                        elif has_explicit_swap_bool:
+                            raw_sw = u_raw.get("is_fb_swapped") if "is_fb_swapped" in u_raw else u_raw.get("isFbSwapped")
+                            if isinstance(raw_sw, str):
+                                new_swapped = raw_sw.strip().lower() in ("true", "1", "yes")
+                            else:
+                                new_swapped = bool(raw_sw)
+                        else:
+                            new_swapped = prev_swapped
+
+                        if new_swapped != prev_swapped or req_swap_toggle:
+                            swapped_skus.add(u_sku)
+                            if not m_entry.get("raw_front_path") and prev_f_fn and (b_dir / prev_f_fn).is_file():
+                                m_entry["raw_front_path"] = str(b_dir / prev_f_fn)
+                            if not m_entry.get("raw_back_path") and prev_b_fn and (b_dir / prev_b_fn).is_file():
+                                m_entry["raw_back_path"] = str(b_dir / prev_b_fn)
+                            m_entry["raw_front_path"], m_entry["raw_back_path"] = (
+                                m_entry.get("raw_back_path", ""),
+                                m_entry.get("raw_front_path", ""),
+                            )
+                            m_entry["preview_f_path"], m_entry["preview_b_path"] = (
+                                m_entry.get("preview_b_path", ""),
+                                m_entry.get("preview_f_path", ""),
+                            )
+                            m_entry["front_rotation_cw"], m_entry["back_rotation_cw"] = (
+                                int(m_entry.get("back_rotation_cw") or 0),
+                                int(m_entry.get("front_rotation_cw") or 0),
+                            )
+                            m_entry["is_fb_swapped"] = bool(new_swapped)
+                            m_entry["fb_swap_reason"] = str(m_entry.get("fb_swap_reason") or "guided_review_swap")
+
+                        if "front_rotation_cw" in u_raw or "frontRotationCw" in u_raw:
+                            r_f = u_raw.get("front_rotation_cw") if "front_rotation_cw" in u_raw else u_raw.get("frontRotationCw")
+                            m_entry["front_rotation_cw"] = int(r_f or 0) % 360
+                        if "back_rotation_cw" in u_raw or "backRotationCw" in u_raw:
+                            r_b = u_raw.get("back_rotation_cw") if "back_rotation_cw" in u_raw else u_raw.get("backRotationCw")
+                            m_entry["back_rotation_cw"] = int(r_b or 0) % 360
+
+                    clean_updates.append({k: v for k, v in u_raw.items() if k not in _META_ONLY_KEYS})
+
+                upd_df = pd.DataFrame(clean_updates)
                 if "SKU" in upd_df.columns:
                     upd_df["SKU"] = upd_df["SKU"].astype(str).str.strip()
                     target_skus_set = {s for s in upd_df["SKU"].tolist() if s}
@@ -4499,7 +4772,32 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                 df_override=full_df,
                 target_skus=target_skus_set if target_skus_set else None,
                 master_df_override=cached_chk,
+                defer_renames=any_deferred,
             )
+
+            # When non-deferred legacy F/B swap ran on disk files, swap physical files cleanly
+            if swapped_skus and not any_deferred:
+                for sw_sku in swapped_skus:
+                    m_e = items_meta.get(sw_sku) or {}
+                    old_f_p, old_b_p = prev_row_files.get(sw_sku, ("", ""))
+                    if not m_e.get("raw_front_path") and not m_e.get("raw_back_path"):
+                        continue
+                    r_row = res_df[res_df["SKU"].astype(str).str.strip() == sw_sku]
+                    if r_row.empty:
+                        continue
+                    new_f_fn = str(r_row.iloc[0].get("Front_File") or old_f_p).strip()
+                    new_b_fn = str(r_row.iloc[0].get("Back_File") or old_b_p).strip()
+                    src_f_p = Path(m_e["raw_front_path"]) if m_e.get("raw_front_path") else None
+                    src_b_p = Path(m_e["raw_back_path"]) if m_e.get("raw_back_path") else None
+                    if src_f_p and src_f_p.is_file() and src_b_p and src_b_p.is_file() and new_f_fn and new_b_fn:
+                        tmp_f = b_dir / f"__tmp_swap_{sw_sku}_F{src_f_p.suffix}"
+                        tmp_b = b_dir / f"__tmp_swap_{sw_sku}_B{src_b_p.suffix}"
+                        os.replace(str(src_f_p), str(tmp_f))
+                        os.replace(str(src_b_p), str(tmp_b))
+                        os.replace(str(tmp_f), str(b_dir / new_f_fn))
+                        os.replace(str(tmp_b), str(b_dir / new_b_fn))
+                        m_e["raw_front_path"] = str(b_dir / new_f_fn)
+                        m_e["raw_back_path"] = str(b_dir / new_b_fn)
 
             # Recalculate ROI only on modified rows for snappy response
             if target_skus_set and not res_df.empty:
@@ -4516,12 +4814,47 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                             lambda tmp_p: res_df.to_csv(tmp_p, index=False, encoding="utf-8-sig"),
                         )
 
+            # Persist batch_items_metadata.json (recording deferred renames & F/B swaps)
+            if (any_deferred or swapped_skus or meta_path.is_file()) and not res_df.empty:
+                for _, r_m in res_df.iterrows():
+                    r_sku = str(r_m.get("SKU") or "").strip()
+                    if not r_sku or (target_skus_set and r_sku not in target_skus_set):
+                        continue
+                    m_e = items_meta.setdefault(r_sku, {"sku": r_sku, "batch_name": b_name})
+                    m_e["sku"] = r_sku
+                    m_e["batch_name"] = b_name
+                    m_e["deferred_front_file"] = str(r_m.get("Front_File") or "").strip()
+                    m_e["deferred_back_file"] = str(r_m.get("Back_File") or "").strip()
+                    if any_deferred or r_sku in swapped_skus:
+                        m_e["pending_rename"] = True
+                try:
+                    atomic_write_bytes(
+                        meta_path,
+                        lambda tmp_p: tmp_p.write_text(json.dumps(items_meta, indent=2), encoding="utf-8"),
+                    )
+                except Exception:
+                    pass
+
+            out_cards = res_df.to_dict(orient="records")
+            if items_meta:
+                for oc in out_cards:
+                    m_e = items_meta.get(str(oc.get("SKU") or "").strip())
+                    if isinstance(m_e, dict):
+                        for hk in (
+                            "is_fb_swapped", "preview_f_path", "preview_b_path",
+                            "id_vis_sim", "parallel_conf", "created_at", "queue_order",
+                            "pending_rename", "front_rotation_cw", "back_rotation_cw",
+                        ):
+                            if hk in m_e and m_e[hk] is not None:
+                                oc[hk] = m_e[hk]
+
             _log_ui_action_to_file("Batch", f"Updated {len(target_skus_set) or len(res_df)} card(s) in {b_name}", f"overrides={ovr_c}, renamed={ren_c}")
             self._send_json({
                 "success": True,
+                "deferred": bool(any_deferred),
                 "overridesApplied": ovr_c,
                 "renamedCount": ren_c,
-                "cards": res_df.to_dict(orient="records"),
+                "cards": out_cards,
             })
             return
 
@@ -4596,10 +4929,9 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                 if len(skus_list) == 1
                 else f"Reprocess {len(skus_list)} Batch Card(s) ({b_name})"
             )
-            res_job = cli.start_or_queue_background_job(
-                job_type="reprocess_batch_cards",
-                title=job_title,
-                payload={
+            reproc_payload = _forward_scope_and_fast_id_fields(
+                payload,
+                {
                     "batch_dir": str(b_dir),
                     "batch_name": b_name,
                     "skus": skus_list,
@@ -4608,6 +4940,11 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                     "regrade_too": bool(payload.get("regradeToo", True)),
                     "estimated_total": len(skus_list),
                 },
+            )
+            res_job = cli.start_or_queue_background_job(
+                job_type="reprocess_batch_cards",
+                title=job_title,
+                payload=reproc_payload,
                 lane=None,
                 execution_mode="queue",
             )
@@ -4636,16 +4973,20 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                 if len(skus_list) == 1
                 else f"Reprocess {len(skus_list)} Inventory SKU(s)"
             )
-            res_job = cli.start_or_queue_background_job(
-                job_type="reprocess_inventory_skus",
-                title=job_title,
-                payload={
+            inv_reproc_payload = _forward_scope_and_fast_id_fields(
+                payload,
+                {
                     "skus": skus_list,
                     "locked_set": str(payload.get("lockedSet") or "").strip(),
                     "locked_subset": str(payload.get("lockedSubset") or "").strip(),
                     "regrade_too": bool(payload.get("regradeToo", True)),
                     "estimated_total": len(skus_list),
                 },
+            )
+            res_job = cli.start_or_queue_background_job(
+                job_type="reprocess_inventory_skus",
+                title=job_title,
+                payload=inv_reproc_payload,
                 lane=None,
                 execution_mode="queue",
             )
@@ -5748,7 +6089,7 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
             return
 
         if route == "/api/batches/commit" and isinstance(payload, dict):
-            import cli
+            from Core.database import commit_batches
             try:
                 move_imgs = bool(payload.get("moveImages", True))
                 raw_names = payload.get("batchNames") if isinstance(payload.get("batchNames"), list) else []
@@ -5772,93 +6113,53 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                     self._send_json({"success": False, "error": "No valid uncommitted batch(es) found to commit."}, status=400)
                     return
 
-                est_cards = max(1, sum(counts_by_name.get(bn, 0) for bn in valid_names))
-                sync_mode = bool(payload.get("sync", False))
-                if sync_mode:
-                    from Core.database import commit_batch_to_inventory_v2
+                wait_phase2 = bool(
+                    payload.get("waitPhase2")
+                    if "waitPhase2" in payload
+                    else (payload.get("wait_phase2") if "wait_phase2" in payload else payload.get("sync", False))
+                )
+                recalc_strat = bool(
+                    payload.get("recalculateSalesStrategy")
+                    if "recalculateSalesStrategy" in payload
+                    else payload.get("recalculate_sales_strategy", True)
+                )
 
-                    committed_cards_tot = 0
-                    committed_batches_ok = 0
-                    moved_images_tot = 0
-                    archived_all = True
-                    archive_paths_map: dict[str, Any] = {}
-                    archive_warnings: list[str] = []
-                    for bn in valid_names:
-                        res_one = commit_batch_to_inventory_v2(
-                            BATCHES_DIR / bn,
-                            move_images_and_archive=move_imgs,
-                            recalculate_sales_strategy=False,
-                        )
-                        if res_one.get("success"):
-                            committed_batches_ok += 1
-                            committed_cards_tot += int(res_one.get("committed_cards") or 0)
-                            moved_images_tot += int(res_one.get("moved_images") or 0)
-                            if move_imgs and not res_one.get("archived", False):
-                                archived_all = False
-                            archive_paths_map[bn] = res_one.get("archive_paths") or {}
-                            w_one = str(res_one.get("archive_warning") or "").strip()
-                            if w_one:
-                                archive_warnings.append(f"{bn}: {w_one}")
-                        else:
-                            archive_warnings.append(f"{bn}: {res_one.get('error') or 'Commit failed'}")
-                            archived_all = False
+                res_commit = commit_batches(
+                    valid_names,
+                    move_images=move_imgs,
+                    wait_phase2=wait_phase2,
+                    recalculate_sales_strategy=recalc_strat,
+                )
 
-                    if committed_batches_ok > 0:
-                        try:
-                            from Core.vision_grader import invalidate_all_visual_caches
-                            invalidate_all_visual_caches(
-                                reason="hub_sync_batch_commit",
-                                changed_sets=None,
-                                purge_disk_caches=False,
-                            )
-                        except Exception:
-                            pass
-
-                    archive_warning_str = "; ".join(archive_warnings)
-                    self._send_json({
-                        "success": committed_batches_ok > 0,
-                        "asyncJob": False,
-                        "batchNames": valid_names,
-                        "committed_batches": committed_batches_ok,
-                        "committed_cards": committed_cards_tot,
-                        "moved_images": moved_images_tot,
-                        "archived": bool(move_imgs and archived_all and not archive_warning_str),
-                        "archive_paths": archive_paths_map,
-                        "archive_warning": archive_warning_str,
-                        "batches": _discover_uncommitted_batches(),
-                    })
+                if res_commit.get("locked_batches"):
+                    self._send_json(res_commit, status=409)
                     return
 
-                job_title = (
-                    f"Commit to Inventory ({valid_names[0]} • {est_cards:,} cards)"
-                    if len(valid_names) == 1
-                    else f"Commit {len(valid_names)} Batches to Inventory ({est_cards:,} cards)"
-                )
+                if not res_commit.get("success"):
+                    self._send_json(res_commit, status=400)
+                    return
 
-                res_job = cli.start_or_queue_background_job(
-                    job_type="commit_batches",
-                    title=job_title,
-                    payload={
-                        "batch_names": valid_names,
-                        "move_images": move_imgs,
-                        "estimated_total": est_cards,
-                    },
-                    lane=None,
-                    execution_mode="queue",
-                )
                 _log_ui_action_to_file(
                     "Batch",
-                    job_title,
-                    f"Dispatched to {res_job.get('lane')} (PID {res_job.get('pid')}) | Batches: {', '.join(valid_names)}",
+                    f"Committed {res_commit.get('committed_batches', len(valid_names))} batch(es)",
+                    f"cards={res_commit.get('committed_cards', 0)} | phase2_detached={res_commit.get('phase2_detached', False)}",
                 )
                 self._send_json({
                     "success": True,
-                    "asyncJob": True,
-                    "batchNames": valid_names,
-                    "estimatedCards": est_cards,
-                    "archiveEnabled": move_imgs,
-                    **res_job,
-                    "lanes": _get_live_lanes_and_logs(),
+                    "asyncJob": False,
+                    "batchNames": res_commit.get("batch_names") or valid_names,
+                    "committed_batches": int(res_commit.get("committed_batches") or 0),
+                    "committed_cards": int(res_commit.get("committed_cards") or 0),
+                    "skipped_duplicate_skus": int(res_commit.get("skipped_duplicate_skus") or 0),
+                    "moved_images": int(res_commit.get("moved_images") or 0),
+                    "skus": res_commit.get("skus") or [],
+                    "phase2_detached": bool(res_commit.get("phase2_detached", False)),
+                    "phase2_pid": int(res_commit.get("phase2_pid") or 0),
+                    "phase2_manifest": str(res_commit.get("phase2_manifest") or ""),
+                    "archived": bool(res_commit.get("archived", False)),
+                    "archive_paths": res_commit.get("archive_paths") or {},
+                    "archive_warning": str(res_commit.get("archive_warning") or ""),
+                    "batches": _discover_uncommitted_batches(),
                 })
             except Exception as e:
                 import traceback
@@ -6149,6 +6450,7 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
             for _val_flag in ("unvalued_only", "force_refresh", "set_filter", "stale_days"):
                 if _val_flag in payload and _val_flag not in job_payload:
                     job_payload[_val_flag] = payload.get(_val_flag)
+            _forward_scope_and_fast_id_fields(payload, job_payload)
 
             want_fanout = (
                 route == "/api/jobs/start-batch-fanout"
@@ -6410,6 +6712,7 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                 self._send_json({"success": True, "pdfName": pdf_p.name, "pdfUrl": f"/static/labels/{pdf_p.name}", "cardsPrinted": 1, "pagesRendered": 1, "printedSkus": []})
                 return
 
+            from Core.database import load_inventory_df, set_inventory_print_label
             from Core.graded_cards import is_card_graded
             from Core.label_engine import resolve_template_spec
             inv_df = load_inventory_df()
@@ -6418,7 +6721,12 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
             exact_skus = [str(s).strip() for s in (payload.get("exactSkus") or []) if str(s).strip()]
             reprint_skus = _expand_sku_tokens(payload.get("reprintSkus") or payload.get("skus") or [])
             include_graded = bool(payload.get("includeGraded") or payload.get("include_graded") or False)
+            auto_mark_printed = (
+                bool(payload.get("markPrinted", True))
+                and (payload.get("mark_printed") is not False)
+            )
 
+            skipped_graded_count = 0
             if exact_skus and not inv_df.empty:
                 inv_by_sku = inv_df.drop_duplicates(subset=["SKU"], keep="first").set_index("SKU")
                 ordered_hits = [s for s in exact_skus if s in inv_by_sku.index]
@@ -6427,7 +6735,17 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                 scoped_inv = inv_df.copy()
                 if source_batch and source_batch != "All Intake Batches" and "Source_Batch" in scoped_inv.columns:
                     scoped_inv = scoped_inv[scoped_inv["Source_Batch"].astype(str).str.strip() == source_batch].copy()
-                unprinted_df = scoped_inv[scoped_inv["Label_Printed"].astype(str).str.lower() != "true"].copy()
+
+                if "Print Label" in scoped_inv.columns:
+                    pl_yes_mask = scoped_inv["Print Label"].astype(str).str.strip().str.lower() == "yes"
+                else:
+                    pl_yes_mask = scoped_inv["Label_Printed"].astype(str).str.strip().str.lower() != "true"
+
+                if include_graded and not scoped_inv.empty:
+                    graded_mask_scoped = scoped_inv.apply(lambda rs: is_card_graded(rs.to_dict()), axis=1)
+                    unprinted_df = scoped_inv[pl_yes_mask | graded_mask_scoped].copy()
+                else:
+                    unprinted_df = scoped_inv[pl_yes_mask].copy()
 
                 if reprint_mode == "intake_batch_all":
                     target_df = scoped_inv.copy()
@@ -6441,7 +6759,9 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                 else:
                     target_df = unprinted_df
 
-            skipped_graded_count = 0
+                if not include_graded and reprint_mode == "unprinted_only" and not scoped_inv.empty:
+                    skipped_graded_count = int(scoped_inv.apply(lambda rs: is_card_graded(rs.to_dict()), axis=1).sum())
+
             if not include_graded and not target_df.empty:
                 def _should_skip_label_row(r_series) -> bool:
                     rd = r_series.to_dict()
@@ -6449,8 +6769,9 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                         return True
                     return str(rd.get("Skip_Label") or "").strip().lower() in ("true", "1", "yes")
                 skip_mask = target_df.apply(_should_skip_label_row, axis=1)
-                skipped_graded_count = int(skip_mask.sum())
-                if skipped_graded_count > 0:
+                extra_skipped = int(skip_mask.sum())
+                if extra_skipped > 0:
+                    skipped_graded_count = max(skipped_graded_count, extra_skipped)
                     target_df = target_df[~skip_mask].copy()
 
             if target_df.empty and skipped_graded_count > 0:
@@ -6483,13 +6804,23 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                     draw_cell_outlines=bool(payload.get("drawOutlines", False)),
                 )
                 pdf_p = Path(res_lbl["output_pdf_path"])
+                printed_list = list(res_lbl.get("printed_skus") or [])
+                marked_printed_cnt = 0
+                if auto_mark_printed and printed_list:
+                    try:
+                        mark_res = set_inventory_print_label(print_label="No", skus=printed_list)
+                        marked_printed_cnt = int(mark_res.get("updated_count") or 0)
+                    except Exception:
+                        marked_printed_cnt = 0
                 self._send_json({
                     "success": True,
                     "pdfName": pdf_p.name,
                     "pdfUrl": f"/static/labels/{pdf_p.name}",
                     "cardsPrinted": res_lbl["cards_printed"],
                     "pagesRendered": res_lbl["pages_rendered"],
-                    "printedSkus": res_lbl["printed_skus"],
+                    "printedSkus": printed_list,
+                    "markedPrintedCount": marked_printed_cnt,
+                    "marked_printed_count": marked_printed_cnt,
                     "skippedGradedCount": skipped_graded_count,
                     "skipped_graded_count": skipped_graded_count,
                 })
@@ -6551,6 +6882,14 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
             pages_cnt = len(merged_doc)
             merged_doc.close()
 
+            marked_printed_cnt = 0
+            if auto_mark_printed and all_printed_skus:
+                try:
+                    mark_res = set_inventory_print_label(print_label="No", skus=all_printed_skus)
+                    marked_printed_cnt = int(mark_res.get("updated_count") or 0)
+                except Exception:
+                    marked_printed_cnt = 0
+
             self._send_json({
                 "success": True,
                 "pdfName": merged_pdf_path.name,
@@ -6558,33 +6897,77 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                 "cardsPrinted": len(all_printed_skus),
                 "pagesRendered": pages_cnt,
                 "printedSkus": all_printed_skus,
+                "markedPrintedCount": marked_printed_cnt,
+                "marked_printed_count": marked_printed_cnt,
                 "skippedGradedCount": skipped_graded_count,
                 "skipped_graded_count": skipped_graded_count,
             })
             return
 
         if route == "/api/labels/mark-printed" and isinstance(payload, dict):
-            from Core.database import load_inventory_df, update_inventory_df_atomic
-            skus = [str(s).strip() for s in (payload.get("skus") or []) if str(s).strip()]
-            printed_val = "False" if bool(payload.get("unmark", False)) else "True"
+            from Core.database import load_inventory_df, set_inventory_print_label
+            raw_skus = payload.get("skus") or []
+            skus = _expand_sku_tokens(raw_skus if isinstance(raw_skus, list) else [raw_skus])
+            unmark = bool(payload.get("unmark", False))
+            target_pl = "Yes" if unmark else "No"
+            printed_val = "False" if unmark else "True"
             marked_cnt = 0
             if skus:
-                def _mark_labels(inv_df_cur):
-                    nonlocal marked_cnt
-                    if not inv_df_cur.empty:
-                        mask = inv_df_cur["SKU"].astype(str).str.strip().isin(skus)
-                        marked_cnt = int(mask.sum())
-                        if marked_cnt > 0:
-                            inv_df_cur.loc[mask, "Label_Printed"] = printed_val
-                    return inv_df_cur
-
-                inv_df = update_inventory_df_atomic(_mark_labels)
-            else:
-                inv_df = load_inventory_df()
-            _log_ui_action_to_file("Labels", f"Set Label_Printed={printed_val}", f"Updated {marked_cnt} SKU(s)")
+                res_pl = set_inventory_print_label(print_label=target_pl, skus=skus)
+                marked_cnt = int(res_pl.get("updated_count") or 0)
+            inv_df = load_inventory_df()
+            _log_ui_action_to_file("Labels", f"Set Print Label={target_pl} (Label_Printed={printed_val})", f"Updated {marked_cnt} SKU(s)")
             self._send_json({
                 "success": True,
+                "print_label": target_pl,
+                "printLabel": target_pl,
                 "markedCount": marked_cnt,
+                "rows": inv_df.to_dict(orient="records") if not inv_df.empty else [],
+            })
+            return
+
+        if route in ("/api/labels/set-print-label", "/api/inventory/print-label") and isinstance(payload, dict):
+            from Core.database import load_inventory_df, set_inventory_print_label
+            raw_pl = payload.get("print_label") if "print_label" in payload else payload.get("printLabel")
+            if raw_pl is None or str(raw_pl).strip() == "":
+                self._send_json({"success": False, "error": "Missing required field: print_label ('Yes' or 'No')."}, status=400)
+                return
+            raw_skus = payload.get("skus")
+            if isinstance(raw_skus, list):
+                skus_exp = _expand_sku_tokens(raw_skus)
+            elif raw_skus is not None and str(raw_skus).strip():
+                skus_exp = _expand_sku_tokens([str(raw_skus)])
+            else:
+                skus_exp = []
+            min_sku = payload.get("min_sku") if "min_sku" in payload else (payload.get("minSku") if "minSku" in payload else (payload.get("sku_gte") if "sku_gte" in payload else payload.get("skuGte")))
+            max_sku = payload.get("max_sku") if "max_sku" in payload else (payload.get("maxSku") if "maxSku" in payload else (payload.get("sku_lte") if "sku_lte" in payload else payload.get("skuLte")))
+            cutoff_sku = payload.get("cutoff_sku") if "cutoff_sku" in payload else payload.get("cutoffSku")
+            source_batch = payload.get("source_batch") if "source_batch" in payload else payload.get("sourceBatch")
+            try:
+                res_bulk = set_inventory_print_label(
+                    print_label=str(raw_pl),
+                    skus=skus_exp,
+                    min_sku=min_sku,
+                    max_sku=max_sku,
+                    cutoff_sku=cutoff_sku,
+                    source_batch=source_batch,
+                )
+            except ValueError as ve:
+                self._send_json({"success": False, "error": str(ve)}, status=400)
+                return
+            inv_df = load_inventory_df()
+            _log_ui_action_to_file(
+                "Labels",
+                f"Bulk Set Print Label={res_bulk['print_label']}",
+                f"Updated {res_bulk['updated_count']} SKU(s)",
+            )
+            self._send_json({
+                "success": True,
+                "print_label": res_bulk["print_label"],
+                "printLabel": res_bulk["print_label"],
+                "updatedCount": res_bulk["updated_count"],
+                "updated_count": res_bulk["updated_count"],
+                "updatedSkus": res_bulk["updated_skus"],
                 "rows": inv_df.to_dict(orient="records") if not inv_df.empty else [],
             })
             return
@@ -7979,6 +8362,52 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
             cli.clear_lane_job_queue(lane_k)
             self._send_json({"success": True, "lanes": _get_live_lanes_and_logs()})
             return
+
+        self._send_json({"success": False, "error": f"Not found: {route}"}, status=404)
+
+    def do_DELETE(self):
+        try:
+            self._do_delete_inner()
+        except Exception as exc:
+            import traceback
+            traceback.print_exc()
+            try:
+                self._send_json({"ok": False, "success": False, "error": f"Internal server error: {exc}"}, status=500)
+            except Exception:
+                pass
+
+    def _do_delete_inner(self):
+        parsed = urlparse(self.path)
+        route = unquote(parsed.path)
+        query = parse_qs(parsed.query)
+        payload = {}
+        try:
+            length = int(self.headers.get("Content-Length", 0) or 0)
+        except Exception:
+            length = 0
+        if length > 0:
+            try:
+                raw_body = self.rfile.read(length).decode("utf-8")
+                if raw_body.strip():
+                    payload = json.loads(raw_body)
+            except Exception:
+                self._send_json({"success": False, "error": "Invalid JSON body"}, status=400)
+                return
+
+        if route.startswith("/api/scope-filters"):
+            try:
+                from Core.scope_filters import handle_scope_filter_http_request
+
+                sf_res = handle_scope_filter_http_request(
+                    "DELETE", route, query, payload if isinstance(payload, dict) else {}
+                )
+                if sf_res is not None:
+                    st_code, st_body = sf_res
+                    self._send_json(st_body, status=int(st_code))
+                    return
+            except ImportError:
+                self._send_json({"success": False, "error": "scope_filters module unavailable"}, status=501)
+                return
 
         self._send_json({"success": False, "error": f"Not found: {route}"}, status=404)
 
