@@ -2661,6 +2661,7 @@ function InventoryGuidedCardItem({
   onReprocessOne,
   onOpenDeepDive,
   onAutoAssignPrice,
+  onEditSku,
   externalImgBust = 0,
   isReprocessingExternal = false,
   imageHeightClass = 'h-48',
@@ -2831,6 +2832,16 @@ function InventoryGuidedCardItem({
               className="px-2 py-0.5 rounded-lg bg-amber-950/90 hover:bg-amber-800 border border-amber-500/70 text-amber-200 text-[10.5px] font-bold"
             >
               🏆 Input Grading Info
+            </button>
+          )}
+          {onEditSku && (
+            <button
+              type="button"
+              onClick={() => onEditSku(card)}
+              title="Reassign or atomically swap this card's SKU to match printed sticker"
+              className="px-2 py-0.5 rounded-lg bg-sky-950/90 hover:bg-sky-800 border border-sky-600/70 text-sky-200 text-[10.5px] font-bold"
+            >
+              🏷️ Edit / Swap SKU
             </button>
           )}
           <span className={`px-2 py-0.5 rounded-lg border font-mono font-bold ${tier.badgeCls}`}>
@@ -3930,6 +3941,7 @@ function GradingDeepDiveStudio({
   onReprocess,
   onReplaceImages,
   onInputGradingInfo,
+  onEditSku,
   skin,
   pushNotification,
   devMode = false,
@@ -5694,6 +5706,16 @@ function GradingDeepDiveStudio({
               className="px-2.5 py-1 rounded-lg bg-amber-950/90 hover:bg-amber-800 border border-amber-500/70 text-amber-200 font-bold text-xs"
             >
               🏆 Input Grading Info
+            </button>
+          )}
+          {onEditSku && targetType === 'inventory' && (
+            <button
+              type="button"
+              onClick={() => onEditSku(card)}
+              title="Reassign or atomically swap this card's SKU to match printed sticker"
+              className="px-2.5 py-1 rounded-lg bg-sky-950/90 hover:bg-sky-800 border border-sky-600/70 text-sky-200 font-bold text-xs"
+            >
+              🏷️ Edit / Swap SKU
             </button>
           )}
           {!isCardGradedRow(card) && (
@@ -15099,18 +15121,676 @@ function CleanShutdownButton({ pushNotification, compact = true }) {
   );
 }
 
-function DevToolsMemoryAndOrphansPanel({ skin, pushNotification }) {
+function DevToolsInventoryAuditPanel({ skin, pushNotification, setInventory, refreshAllHubData, auditData: externalAuditData, onAuditData }) {
+  const [localAuditData, setLocalAuditData] = useState(null);
+  const auditData = externalAuditData !== undefined ? externalAuditData : localAuditData;
+  const setAuditState = (data) => {
+    setLocalAuditData(data);
+    if (typeof onAuditData === 'function') onAuditData(data);
+  };
+
+  const [auditLoading, setAuditLoading] = useState(false);
+  const [auditError, setAuditError] = useState('');
+  const [activeCategory, setActiveCategory] = useState('filename_mismatches');
+  const [showNonCriticalCorners, setShowNonCriticalCorners] = useState(false);
+  const [repairBusy, setRepairBusy] = useState(false);
+  const [pendingRepair, setPendingRepair] = useState(null);
+  const [lastRepairResult, setLastRepairResult] = useState(null);
+
+  const pickBestCategory = (res) => {
+    const s = res?.summary || {};
+    const order = [
+      ['filename_mismatches', Number(s.filename_mismatches_count || 0)],
+      ['missing_images', Number(s.missing_images_count || 0)],
+      ['orphan_images', Number(s.orphan_images_count || 0)],
+      ['signature_duplicates', Number(s.signature_duplicates_count || 0)],
+      ['orphan_prototypes', Number(s.orphan_prototypes_count || 0)],
+    ];
+    const currentHit = order.find(([k]) => k === activeCategory);
+    if (currentHit && currentHit[1] > 0) return;
+    const firstNonZero = order.find(([, cnt]) => cnt > 0);
+    if (firstNonZero) setActiveCategory(firstNonZero[0]);
+  };
+
+  const runFullAudit = (silent = false) => {
+    if (auditLoading) return;
+    setAuditLoading(true);
+    setAuditError('');
+    if (!silent) {
+      setPendingRepair(null);
+    }
+    fetch(`${NODE_API_BASE}/dev/inventory-audit`)
+      .then((r) => r.json().then((res) => ({ ok: r.ok, status: r.status, res })))
+      .then(({ ok, status, res }) => {
+        if (!ok || !res || res.ok === false || res.success === false) {
+          const msg = res?.error || `HTTP ${status}`;
+          setAuditError(msg);
+          if (!silent && typeof pushNotification === 'function') {
+            pushNotification('Inventory Audit Failed', msg, 'DevTools', 'error');
+          }
+          return;
+        }
+        setAuditState(res);
+        pickBestCategory(res);
+        if (!silent && typeof pushNotification === 'function') {
+          const s = res.summary || {};
+          const totalIssues =
+            Number(s.missing_images_count || 0) +
+            Number(s.filename_mismatches_count || 0) +
+            Number(s.orphan_images_count || 0) +
+            Number(s.signature_duplicates_count || 0) +
+            Number(s.orphan_prototypes_count || 0);
+          pushNotification(
+            totalIssues === 0 ? '✅ Inventory Audit Clean' : '🔍 Inventory Audit Complete',
+            `Scanned ${Number(s.total_inventory_rows || 0).toLocaleString()} Inventory row(s) & ${Number(s.total_collection_files || 0).toLocaleString()} file(s). Found ${totalIssues.toLocaleString()} issue(s).`,
+            'DevTools',
+            totalIssues === 0 ? 'success' : 'warning',
+            { toastOnly: true }
+          );
+        }
+      })
+      .catch((e) => {
+        const msg = e?.message || 'Audit request failed.';
+        setAuditError(msg);
+        if (!silent && typeof pushNotification === 'function') {
+          pushNotification('Inventory Audit Error', msg, 'DevTools', 'error');
+        }
+      })
+      .finally(() => setAuditLoading(false));
+  };
+
+  const requestRepairPreview = (action, label) => {
+    if (repairBusy) return;
+    setRepairBusy(true);
+    setLastRepairResult(null);
+    setAuditError('');
+    fetch(`${NODE_API_BASE}/dev/inventory-audit/repair`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action, dry_run: true }),
+    })
+      .then((r) => r.json().then((res) => ({ ok: r.ok, status: r.status, res })))
+      .then(({ ok, status, res }) => {
+        if (!ok || !res || res.ok === false || res.success === false) {
+          const msg = res?.error || `HTTP ${status}`;
+          setAuditError(msg);
+          if (typeof pushNotification === 'function') pushNotification(`${label} Preview Failed`, msg, 'DevTools', 'error');
+          return;
+        }
+        setPendingRepair({ action, label, preview: res });
+      })
+      .catch((e) => {
+        const msg = e?.message || 'Preview request failed.';
+        setAuditError(msg);
+        if (typeof pushNotification === 'function') pushNotification(`${label} Preview Error`, msg, 'DevTools', 'error');
+      })
+      .finally(() => setRepairBusy(false));
+  };
+
+  const confirmAndApplyRepair = () => {
+    if (!pendingRepair || repairBusy) return;
+    const { action, label } = pendingRepair;
+    setRepairBusy(true);
+    setAuditError('');
+    fetch(`${NODE_API_BASE}/dev/inventory-audit/repair`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action, dry_run: false }),
+    })
+      .then((r) => r.json().then((res) => ({ ok: r.ok, status: r.status, res })))
+      .then(({ ok, status, res }) => {
+        if (!ok || !res || res.ok === false || res.success === false) {
+          const msg = res?.error || `HTTP ${status}`;
+          setAuditError(msg);
+          if (typeof pushNotification === 'function') pushNotification(`${label} Failed`, msg, 'DevTools', 'error');
+          return;
+        }
+        setLastRepairResult(res);
+        setPendingRepair(null);
+        if (Array.isArray(res.rows) && typeof setInventory === 'function') {
+          setInventory(res.rows);
+        }
+        if (typeof refreshAllHubData === 'function') {
+          refreshAllHubData('');
+        }
+        if (res.audit && res.audit.summary && Array.isArray(res.audit.missing_images)) {
+          setAuditState(res.audit);
+          pickBestCategory(res.audit);
+        } else {
+          runFullAudit(true);
+        }
+        if (typeof pushNotification === 'function') {
+          const summaryBits = [
+            res.renamed_files_count ? `Renamed ${res.renamed_files_count} file(s)` : '',
+            res.quarantined_images_count ? `Quarantined ${res.quarantined_images_count} orphan(s)` : '',
+            res.removed_ghost_count ? `Removed ${res.removed_ghost_count} ghost duplicate(s)` : '',
+            res.purged_prototypes_count ? `Purged ${res.purged_prototypes_count} orphan prototype(s)` : '',
+          ].filter(Boolean);
+          pushNotification(
+            `✅ ${label} Applied`,
+            `${summaryBits.join(' • ') || 'Repair completed.'}${res.backup_path ? ` (Backup: ${res.backup_path.split(/[/\\]/).pop()})` : ''}`,
+            'DevTools',
+            'success'
+          );
+        }
+      })
+      .catch((e) => {
+        const msg = e?.message || 'Repair request failed.';
+        setAuditError(msg);
+        if (typeof pushNotification === 'function') pushNotification(`${label} Error`, msg, 'DevTools', 'error');
+      })
+      .finally(() => setRepairBusy(false));
+  };
+
+  const summary = auditData?.summary || {};
+  const missingImages = Array.isArray(auditData?.missing_images) ? auditData.missing_images : [];
+  const missingCornersOnly = Array.isArray(auditData?.missing_corners_non_critical) ? auditData.missing_corners_non_critical : [];
+  const filenameMismatches = Array.isArray(auditData?.filename_mismatches) ? auditData.filename_mismatches : [];
+  const orphanImages = Array.isArray(auditData?.orphan_images) ? auditData.orphan_images : [];
+  const ghostDuplicates = Array.isArray(auditData?.signature_duplicates) ? auditData.signature_duplicates : [];
+  const orphanPrototypes = Array.isArray(auditData?.orphan_prototypes) ? auditData.orphan_prototypes : [];
+
+  const fmtBytes = (b) => {
+    const n = Number(b || 0);
+    if (!Number.isFinite(n) || n <= 0) return '0 B';
+    if (n >= 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(2)} MB`;
+    if (n >= 1024) return `${(n / 1024).toFixed(1)} KB`;
+    return `${n} B`;
+  };
+
+  const kpiCards = [
+    {
+      key: 'missing_images',
+      label: 'Missing Images',
+      count: Number(summary.missing_images_count || 0),
+      subNote: Number(summary.missing_corners_only_count || 0) > 0
+        ? `+${Number(summary.missing_corners_only_count).toLocaleString()} non-critical _C (Fast ID)`
+        : 'Critical _F / _B missing',
+      accent: 'border-rose-500/50 text-rose-300',
+      activeRing: 'ring-2 ring-rose-400/70 bg-rose-950/35',
+    },
+    {
+      key: 'filename_mismatches',
+      label: 'Filename vs. CSV Mismatches',
+      count: Number(summary.filename_mismatches_count || 0),
+      subNote: 'Set / Subset / # / Player / SKU',
+      accent: 'border-amber-500/50 text-amber-300',
+      activeRing: 'ring-2 ring-amber-400/70 bg-amber-950/35',
+    },
+    {
+      key: 'orphan_images',
+      label: 'Orphan Images',
+      count: Number(summary.orphan_images_count || 0),
+      subNote: 'In _My_Collection without CSV SKU',
+      accent: 'border-sky-500/50 text-sky-300',
+      activeRing: 'ring-2 ring-sky-400/70 bg-sky-950/35',
+    },
+    {
+      key: 'signature_duplicates',
+      label: 'Ghost Duplicates',
+      count: Number(summary.signature_duplicates_count || 0),
+      subNote: 'Imageless re-commit rows',
+      accent: 'border-violet-500/50 text-violet-300',
+      activeRing: 'ring-2 ring-violet-400/70 bg-violet-950/35',
+    },
+    {
+      key: 'orphan_prototypes',
+      label: 'Orphan Prototypes',
+      count: Number(summary.orphan_prototypes_count || 0),
+      subNote: 'Scanner_Prototypes w/o Inventory',
+      accent: 'border-fuchsia-500/50 text-fuchsia-300',
+      activeRing: 'ring-2 ring-fuchsia-400/70 bg-fuchsia-950/35',
+    },
+  ];
+
+  const getRepairAffectedCount = (act, prev) => {
+    if (!prev) return 0;
+    if (act === 'rename_mismatched_files') return Number(prev.renamed_files_count ?? prev.audit?.summary?.filename_mismatches_count ?? 0);
+    if (act === 'quarantine_orphan_images') return Number(prev.quarantined_images_count ?? prev.audit?.summary?.orphan_images_count ?? 0);
+    if (act === 'remove_ghost_duplicates') return Number(prev.removed_ghost_count ?? prev.audit?.summary?.signature_duplicates_count ?? 0);
+    if (act === 'purge_orphan_prototypes') return Number(prev.purged_prototypes_count ?? prev.audit?.summary?.orphan_prototypes_count ?? 0);
+    return 0;
+  };
+
+  return (
+    <div className={`${skin?.cardBg || 'bg-slate-900'} border border-emerald-500/40 rounded-2xl p-4 space-y-3.5 shrink-0`}>
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div>
+          <h3 className="text-xs font-extrabold text-emerald-300 uppercase tracking-wide flex items-center gap-2">
+            <span>🔍</span>
+            <span>1. Inventory ↔ _My_Collection Integrity Audit</span>
+          </h3>
+          <p className="text-[11px] text-slate-400">
+            Cross-checks every <code>Inventory.csv</code> row against <code>_My_Collection</code> files and <code>Scanner_Prototypes</code> — detects missing images, filename vs. CSV drift, orphans, imageless ghost duplicates, and orphan prototypes with <code>.bak.csv</code> safe repairs.
+          </p>
+        </div>
+        <div className="flex flex-wrap items-center gap-2">
+          {auditData && (
+            <span className="px-2.5 py-1 rounded-lg bg-slate-950 border border-slate-800 font-mono text-[10.5px] text-slate-300">
+              {Number(summary.total_inventory_rows || 0).toLocaleString()} rows • {Number(summary.total_collection_files || 0).toLocaleString()} files • {auditData.timestamp || ''}
+            </span>
+          )}
+          <button
+            type="button"
+            disabled={auditLoading || repairBusy}
+            onClick={() => runFullAudit(false)}
+            className={`px-3.5 py-1.5 rounded-xl font-extrabold text-xs shadow disabled:opacity-50 ${skin?.accentBtn || 'bg-emerald-600 text-white'}`}
+          >
+            {auditLoading ? '⏳ Running Audit...' : '🔍 Run Full Inventory ↔ _My_Collection Audit'}
+          </button>
+        </div>
+      </div>
+
+      {auditError && (
+        <div className="px-3 py-2 rounded-xl bg-rose-950/85 border border-rose-500/70 text-rose-100 text-xs flex items-center justify-between gap-2">
+          <span className="break-words">⚠️ {auditError}</span>
+          <button type="button" onClick={() => setAuditError('')} className="text-rose-300 hover:text-white font-bold">✖</button>
+        </div>
+      )}
+
+      {auditData && (
+        <>
+          {/* 5 SUMMARY KPI CARDS */}
+          <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2.5">
+            {kpiCards.map((card) => {
+              const isAct = activeCategory === card.key;
+              return (
+                <button
+                  key={card.key}
+                  type="button"
+                  onClick={() => setActiveCategory(card.key)}
+                  className={`p-3 rounded-xl border text-left transition ${
+                    isAct ? card.activeRing : `bg-slate-950/90 ${card.accent} hover:bg-slate-900`
+                  }`}
+                >
+                  <div className="text-[10.5px] text-slate-300 font-bold truncate">{card.label}</div>
+                  <div className={`text-xl font-extrabold font-mono mt-0.5 ${card.count > 0 ? card.accent.split(' ')[1] : 'text-emerald-300'}`}>
+                    {card.count.toLocaleString()}
+                  </div>
+                  <div className="text-[10px] text-slate-400 truncate mt-0.5">{card.subNote}</div>
+                </button>
+              );
+            })}
+          </div>
+
+          {/* 1-CLICK SAFE REPAIR ACTION BAR */}
+          <div className="p-3 rounded-xl bg-slate-950/85 border border-slate-800 flex flex-wrap items-center justify-between gap-2 text-xs">
+            <span className="text-[11px] font-bold text-slate-300">🛠️ Safe Selective Repairs (Preview First + Timestamped <code>.bak.csv</code>):</span>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                disabled={repairBusy || Number(summary.filename_mismatches_count || 0) === 0}
+                onClick={() => requestRepairPreview('rename_mismatched_files', 'Rename Mismatched Files')}
+                className="px-3 py-1.5 rounded-xl bg-amber-950/90 hover:bg-amber-800 border border-amber-600/80 text-amber-100 font-bold disabled:opacity-40"
+              >
+                ✏️ Rename Mismatched Files ({Number(summary.filename_mismatches_count || 0).toLocaleString()})
+              </button>
+              <button
+                type="button"
+                disabled={repairBusy || Number(summary.orphan_images_count || 0) === 0}
+                onClick={() => requestRepairPreview('quarantine_orphan_images', 'Quarantine Orphan Images')}
+                className="px-3 py-1.5 rounded-xl bg-sky-950/90 hover:bg-sky-800 border border-sky-600/80 text-sky-100 font-bold disabled:opacity-40"
+              >
+                📦 Quarantine Orphan Images ({Number(summary.orphan_images_count || 0).toLocaleString()})
+              </button>
+              <button
+                type="button"
+                disabled={repairBusy || Number(summary.signature_duplicates_count || 0) === 0}
+                onClick={() => requestRepairPreview('remove_ghost_duplicates', 'Remove Imageless Ghost Duplicates')}
+                className="px-3 py-1.5 rounded-xl bg-violet-950/90 hover:bg-violet-800 border border-violet-600/80 text-violet-100 font-bold disabled:opacity-40"
+              >
+                👻 Remove Imageless Ghost Duplicates ({Number(summary.signature_duplicates_count || 0).toLocaleString()})
+              </button>
+              <button
+                type="button"
+                disabled={repairBusy || Number(summary.orphan_prototypes_count || 0) === 0}
+                onClick={() => requestRepairPreview('purge_orphan_prototypes', 'Purge Orphan Prototypes')}
+                className="px-3 py-1.5 rounded-xl bg-fuchsia-950/90 hover:bg-fuchsia-800 border border-fuchsia-600/80 text-fuchsia-100 font-bold disabled:opacity-40"
+              >
+                🧬 Purge Orphan Prototypes ({Number(summary.orphan_prototypes_count || 0).toLocaleString()})
+              </button>
+            </div>
+          </div>
+
+          {/* DRY-RUN CONFIRMATION BAR */}
+          {pendingRepair && (
+            <div className="p-3 rounded-xl bg-amber-950/60 border border-amber-500/80 text-xs flex flex-wrap items-center justify-between gap-3">
+              <div className="space-y-0.5 min-w-0">
+                <div className="font-extrabold text-amber-200">
+                  ⚠️ Confirm {pendingRepair.label}: {getRepairAffectedCount(pendingRepair.action, pendingRepair.preview).toLocaleString()} item(s) affected
+                </div>
+                <div className="text-[11px] text-amber-100/90">
+                  Dry-run verified. Applying creates an automatic timestamped <code>Inventory.&lt;YYYYMMDD_HHMMSS&gt;.bak.csv</code> backup and strictly preserves all <code>Print Label</code> flags.
+                </div>
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  disabled={repairBusy}
+                  onClick={confirmAndApplyRepair}
+                  className="px-3.5 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-extrabold disabled:opacity-50"
+                >
+                  {repairBusy ? '⏳ Applying...' : '✅ Confirm & Apply'}
+                </button>
+                <button
+                  type="button"
+                  disabled={repairBusy}
+                  onClick={() => setPendingRepair(null)}
+                  className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 font-semibold"
+                >
+                  Cancel
+                </button>
+              </div>
+            </div>
+          )}
+
+          {lastRepairResult && (
+            <div className="px-3 py-2 rounded-xl bg-emerald-950/60 border border-emerald-600/70 text-emerald-100 text-[11px] font-mono flex flex-wrap items-center justify-between gap-2">
+              <span>
+                ✅ Applied <b>{lastRepairResult.action || (lastRepairResult.actions_run || []).join(', ')}</b>
+                {lastRepairResult.renamed_files_count ? ` • Renamed: ${lastRepairResult.renamed_files_count}` : ''}
+                {lastRepairResult.quarantined_images_count ? ` • Quarantined: ${lastRepairResult.quarantined_images_count}` : ''}
+                {lastRepairResult.removed_ghost_count ? ` • Ghosts Removed: ${lastRepairResult.removed_ghost_count}` : ''}
+                {lastRepairResult.purged_prototypes_count ? ` • Prototypes Purged: ${lastRepairResult.purged_prototypes_count}` : ''}
+                {lastRepairResult.backup_path ? ` • Backup: ${lastRepairResult.backup_path}` : ''}
+              </span>
+              <button type="button" onClick={() => setLastRepairResult(null)} className="text-emerald-300 hover:text-white font-bold">✖</button>
+            </div>
+          )}
+
+          {/* EXPANDABLE CATEGORY TABLES */}
+          <div className="rounded-xl bg-slate-950/90 border border-slate-800 p-3 space-y-2.5 text-xs">
+            {activeCategory === 'filename_mismatches' && (
+              <div className="space-y-2">
+                <div className="font-bold text-amber-300">
+                  ✏️ Filename vs. CSV Mismatches ({filenameMismatches.length.toLocaleString()})
+                </div>
+                {filenameMismatches.length === 0 ? (
+                  <div className="text-[11px] text-emerald-300">✅ All linked <code>_My_Collection</code> filenames match their <code>Inventory.csv</code> metadata.</div>
+                ) : (
+                  <div className="max-h-72 overflow-auto rounded-lg border border-slate-800">
+                    <table className="w-full text-left text-[11px] border-collapse">
+                      <thead className="sticky top-0 bg-slate-900 text-slate-300 border-b border-slate-800">
+                        <tr>
+                          <th className="p-2">SKU / Side</th>
+                          <th className="p-2">Mismatched Fields</th>
+                          <th className="p-2">CSV Metadata</th>
+                          <th className="p-2">Filename Tokens</th>
+                          <th className="p-2">Current → Expected Filename</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-800/70">
+                        {filenameMismatches.slice(0, 200).map((m, idx) => {
+                          const csvMeta = m.csv || {};
+                          const fnMeta = m.filename || {};
+                          const fields = Array.isArray(m.mismatched_fields) ? m.mismatched_fields : [];
+                          return (
+                            <tr key={`${m.sku}-${m.side}-${idx}`} className="hover:bg-slate-900/60 align-top">
+                              <td className="p-2 font-mono whitespace-nowrap">
+                                <div className="text-sky-300 font-bold">{m.sku}</div>
+                                <span className="px-1.5 py-0.5 rounded bg-slate-800 text-[10px] text-slate-200">{m.side || '—'}</span>
+                              </td>
+                              <td className="p-2">
+                                <div className="flex flex-wrap gap-1">
+                                  {fields.map((f) => (
+                                    <span key={f} className="px-1.5 py-0.5 rounded-full bg-amber-950/90 border border-amber-500/60 text-amber-200 text-[10px] font-bold">
+                                      {f}
+                                    </span>
+                                  ))}
+                                </div>
+                              </td>
+                              <td className="p-2 text-[10.5px] space-y-0.5">
+                                <div><span className="text-slate-400">Set:</span> <span className="text-emerald-300">{csvMeta.set || '—'}</span></div>
+                                <div><span className="text-slate-400">Sub:</span> <span className="text-emerald-300">{csvMeta.subset || '—'}</span> • <span className="text-slate-400">#:</span> <span className="font-mono text-emerald-300">{csvMeta.card_number || '—'}</span></div>
+                                <div><span className="text-slate-400">Player:</span> <span className="text-emerald-200 font-bold">{csvMeta.player || '—'}</span> • <span className="font-mono text-slate-300">{csvMeta.sku || m.sku}</span></div>
+                              </td>
+                              <td className="p-2 text-[10.5px] space-y-0.5">
+                                <div><span className="text-slate-400">Set:</span> <span className="text-rose-300">{fnMeta.set || '—'}</span></div>
+                                <div><span className="text-slate-400">Sub:</span> <span className="text-rose-300">{fnMeta.subset || '—'}</span> • <span className="text-slate-400">#:</span> <span className="font-mono text-rose-300">{fnMeta.card_number || '—'}</span></div>
+                                <div><span className="text-slate-400">Player:</span> <span className="text-rose-200 font-bold">{fnMeta.player || '—'}</span> • <span className="font-mono text-slate-300">{fnMeta.sku || '—'}</span></div>
+                              </td>
+                              <td className="p-2 font-mono text-[10px] max-w-[280px]">
+                                <div className="text-rose-300 break-all">{m.current_filename}</div>
+                                <div className="text-emerald-300 break-all mt-0.5">→ {m.expected_filename}</div>
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                    {filenameMismatches.length > 200 && (
+                      <div className="p-2 text-[10.5px] text-slate-400 text-center">Showing first 200 of {filenameMismatches.length.toLocaleString()} mismatches.</div>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {activeCategory === 'missing_images' && (
+              <div className="space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="font-bold text-rose-300">
+                    🖼️ Missing Front / Back Images ({missingImages.length.toLocaleString()})
+                  </div>
+                  {missingCornersOnly.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => setShowNonCriticalCorners((v) => !v)}
+                      className="px-2.5 py-1 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-700 text-[10.5px] text-slate-300 font-semibold"
+                    >
+                      {showNonCriticalCorners ? '▲ Hide' : '▼ Show'} Non-Critical Missing _C Corners ({missingCornersOnly.length.toLocaleString()})
+                    </button>
+                  )}
+                </div>
+                {missingImages.length === 0 ? (
+                  <div className="text-[11px] text-emerald-300">✅ Zero Inventory rows are missing Front or Back images in <code>_My_Collection</code>.</div>
+                ) : (
+                  <div className="max-h-72 overflow-auto rounded-lg border border-slate-800">
+                    <table className="w-full text-left text-[11px] border-collapse">
+                      <thead className="sticky top-0 bg-slate-900 text-slate-300 border-b border-slate-800">
+                        <tr>
+                          <th className="p-2">SKU</th>
+                          <th className="p-2">Set / Subset</th>
+                          <th className="p-2">Card # / Player</th>
+                          <th className="p-2">Source_Batch</th>
+                          <th className="p-2">Missing Sides</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-800/70">
+                        {missingImages.slice(0, 200).map((row, idx) => (
+                          <tr key={`${row.sku}-${idx}`} className="hover:bg-slate-900/60">
+                            <td className="p-2 font-mono text-sky-300 font-bold">{row.sku}</td>
+                            <td className="p-2">
+                              <div className="text-slate-200">{row.set || '—'}</div>
+                              <div className="text-[10px] text-slate-400">{row.subset || 'Base'}</div>
+                            </td>
+                            <td className="p-2">
+                              <span className="font-mono text-slate-300 mr-1.5">#{row.card_number || '—'}</span>
+                              <span className="font-bold text-white">{row.player || '—'}</span>
+                            </td>
+                            <td className="p-2 font-mono text-[10.5px] text-slate-400">{row.source_batch || '—'}</td>
+                            <td className="p-2 whitespace-nowrap">
+                              <div className="flex items-center gap-1">
+                                {row.front_missing && <span className="px-1.5 py-0.5 rounded bg-rose-950 border border-rose-600/70 text-rose-200 text-[10px] font-bold">Missing _F</span>}
+                                {row.back_missing && <span className="px-1.5 py-0.5 rounded bg-rose-950 border border-rose-600/70 text-rose-200 text-[10px] font-bold">Missing _B</span>}
+                                {row.corners_missing && <span className="px-1.5 py-0.5 rounded bg-slate-800 border border-slate-700 text-slate-300 text-[10px]">_C</span>}
+                              </div>
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+                {showNonCriticalCorners && missingCornersOnly.length > 0 && (
+                  <div className="p-2.5 rounded-lg bg-slate-900/80 border border-slate-800 space-y-1.5">
+                    <div className="text-[10.5px] font-bold text-slate-300">
+                      Non-Critical Stage-1 Fast ID Missing Corner Sheets ({missingCornersOnly.length.toLocaleString()} — Front &amp; Back exist)
+                    </div>
+                    <div className="max-h-36 overflow-y-auto font-mono text-[10px] text-slate-400 space-y-0.5">
+                      {missingCornersOnly.slice(0, 100).map((c, idx) => (
+                        <div key={`${c.sku}-${idx}`} className="truncate">
+                          SKU {c.sku} • {c.set} ({c.subset}) #{c.card_number} {c.player} — {c.corners_file || 'no Corners_File'}
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+
+            {activeCategory === 'orphan_images' && (
+              <div className="space-y-2">
+                <div className="font-bold text-sky-300">
+                  📦 Orphan <code>_My_Collection</code> Images ({orphanImages.length.toLocaleString()})
+                </div>
+                {orphanImages.length === 0 ? (
+                  <div className="text-[11px] text-emerald-300">✅ No orphan image files found in <code>_My_Collection</code>.</div>
+                ) : (
+                  <div className="max-h-72 overflow-auto rounded-lg border border-slate-800">
+                    <table className="w-full text-left text-[11px] border-collapse">
+                      <thead className="sticky top-0 bg-slate-900 text-slate-300 border-b border-slate-800">
+                        <tr>
+                          <th className="p-2">SKU</th>
+                          <th className="p-2">Side</th>
+                          <th className="p-2">Set Folder</th>
+                          <th className="p-2">Filename</th>
+                          <th className="p-2 text-right">Size</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-800/70">
+                        {orphanImages.slice(0, 200).map((o, idx) => (
+                          <tr key={`${o.path || o.filename}-${idx}`} className="hover:bg-slate-900/60">
+                            <td className="p-2 font-mono text-sky-300 font-bold">{o.sku || '—'}</td>
+                            <td className="p-2 font-mono text-slate-300">{o.side || '—'}</td>
+                            <td className="p-2 text-slate-300">{o.set_folder || '—'}</td>
+                            <td className="p-2 font-mono text-[10.5px] text-slate-200 break-all">{o.filename}</td>
+                            <td className="p-2 font-mono text-right text-slate-400 whitespace-nowrap">{fmtBytes(o.size_bytes)}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </div>
+            )}
+
+            {activeCategory === 'signature_duplicates' && (
+              <div className="space-y-2">
+                <div className="font-bold text-violet-300">
+                  👻 Imageless Ghost Duplicates ({ghostDuplicates.length.toLocaleString()})
+                </div>
+                {ghostDuplicates.length === 0 ? (
+                  <div className="text-[11px] text-emerald-300">✅ No signature-matched imageless ghost duplicates found in <code>Inventory.csv</code>.</div>
+                ) : (
+                  <div className="max-h-72 overflow-auto rounded-lg border border-slate-800">
+                    <table className="w-full text-left text-[11px] border-collapse">
+                      <thead className="sticky top-0 bg-slate-900 text-slate-300 border-b border-slate-800">
+                        <tr>
+                          <th className="p-2">Ghost SKU → Real Kept SKU</th>
+                          <th className="p-2">Source_Batch</th>
+                          <th className="p-2">Set / Subset</th>
+                          <th className="p-2">#Card / Player</th>
+                          <th className="p-2">Centering / Est_PSA</th>
+                          <th className="p-2">Print Label</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-800/70">
+                        {ghostDuplicates.slice(0, 200).map((g, idx) => {
+                          const pres = String(g.preserved_print_label || g.real_print_label || 'Yes');
+                          return (
+                            <tr key={`${g.ghost_sku}-${idx}`} className="hover:bg-slate-900/60">
+                              <td className="p-2 font-mono whitespace-nowrap">
+                                <span className="text-rose-300 line-through">{g.ghost_sku}</span>
+                                <span className="text-slate-500 mx-1">→</span>
+                                <span className="text-emerald-300 font-bold">{g.real_sku}</span>
+                              </td>
+                              <td className="p-2 font-mono text-[10.5px] text-slate-400">{g.source_batch || '—'}</td>
+                              <td className="p-2">
+                                <div className="text-slate-200">{g.set || '—'}</div>
+                                <div className="text-[10px] text-slate-400">{g.subset || 'Base'}</div>
+                              </td>
+                              <td className="p-2">
+                                <span className="font-mono text-slate-300 mr-1.5">#{g.card_number || '—'}</span>
+                                <span className="font-bold text-white">{g.player || '—'}</span>
+                              </td>
+                              <td className="p-2 font-mono text-[10.5px] text-slate-300">
+                                <div>{g.centering_lr || '—'} / {g.centering_tb || '—'}</div>
+                                <div className="text-amber-300">PSA {g.est_psa || '—'}</div>
+                              </td>
+                              <td className="p-2 whitespace-nowrap">
+                                <span className={`px-2 py-0.5 rounded-full border text-[10px] font-bold ${
+                                  pres === 'No'
+                                    ? 'bg-amber-950/90 border-amber-500/70 text-amber-200'
+                                    : 'bg-emerald-950/90 border-emerald-600/70 text-emerald-200'
+                                }`}>
+                                  Preserves: {pres}
+                                </span>
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </div>
+            )}
+
+            {activeCategory === 'orphan_prototypes' && (
+              <div className="space-y-2">
+                <div className="font-bold text-fuchsia-300">
+                  🧬 Orphan Scanner Prototypes ({orphanPrototypes.length.toLocaleString()})
+                </div>
+                {orphanPrototypes.length === 0 ? (
+                  <div className="text-[11px] text-emerald-300">✅ All <code>Scanner_Prototypes</code> entries correspond to active Inventory cards.</div>
+                ) : (
+                  <div className="max-h-72 overflow-auto rounded-lg border border-slate-800">
+                    <table className="w-full text-left text-[11px] border-collapse">
+                      <thead className="sticky top-0 bg-slate-900 text-slate-300 border-b border-slate-800">
+                        <tr>
+                          <th className="p-2">Set</th>
+                          <th className="p-2">Subset</th>
+                          <th className="p-2">Scanner Source</th>
+                          <th className="p-2">Samples</th>
+                          <th className="p-2">Orphan SKUs / Reason</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-800/70">
+                        {orphanPrototypes.slice(0, 200).map((p, idx) => (
+                          <tr key={`${p.set_name || ''}-${p.subset_name || ''}-${idx}`} className="hover:bg-slate-900/60">
+                            <td className="p-2 text-slate-200 font-semibold">{p.set_name || '—'}</td>
+                            <td className="p-2 text-amber-200">{p.subset_name || 'Base'}</td>
+                            <td className="p-2 font-mono text-slate-300">{p.scanner_source || '—'}</td>
+                            <td className="p-2 font-mono text-cyan-300">{Number(p.sample_count || 0)}</td>
+                            <td className="p-2 text-[10.5px]">
+                              {Array.isArray(p.orphan_skus) && p.orphan_skus.length > 0 && (
+                                <div className="font-mono text-rose-300">SKUs: {p.orphan_skus.join(', ')}</div>
+                              )}
+                              <div className="text-slate-300">{p.reason || 'Orphan prototype entry'}</div>
+                              {p.file_path && <div className="font-mono text-[10px] text-slate-500 break-all">{p.file_path}</div>}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        </>
+      )}
+    </div>
+  );
+}
+
+function DevToolsMemoryAndShutdownPanel({ skin, pushNotification, onRunDevAction }) {
   const [memStats, setMemStats] = useState(null);
   const [memLoading, setMemLoading] = useState(false);
   const [purgingMode, setPurgingMode] = useState('');
   const [clearDiskTemp, setClearDiskTemp] = useState(false);
   const [lastPurgeResult, setLastPurgeResult] = useState(null);
-
-  const [orphanScanLoading, setOrphanScanLoading] = useState(false);
-  const [orphanResult, setOrphanResult] = useState(null);
-  const [orphanCleaning, setOrphanCleaning] = useState(false);
-  const [confirmDeleteOrphans, setConfirmDeleteOrphans] = useState(false);
-  const [lastCleanResult, setLastCleanResult] = useState(null);
 
   const fetchMemoryStats = () => {
     setMemLoading(true);
@@ -15159,60 +15839,9 @@ function DevToolsMemoryAndOrphansPanel({ skin, pushNotification }) {
       .finally(() => setPurgingMode(''));
   };
 
-  const scanOrphans = () => {
-    setOrphanScanLoading(true);
-    setConfirmDeleteOrphans(false);
-    fetch(`${NODE_API_BASE}/dev/orphan-collection-images`)
-      .then((r) => r.json())
-      .then((res) => {
-        if (res && res.ok !== false) {
-          setOrphanResult(res);
-        } else if (typeof pushNotification === 'function') {
-          pushNotification('Orphan Scan Failed', res?.error || 'Could not scan _My_Collection.', 'DevTools', 'error');
-        }
-      })
-      .catch((e) => {
-        if (typeof pushNotification === 'function') pushNotification('Orphan Scan Error', e?.message || 'Request failed.', 'DevTools', 'error');
-      })
-      .finally(() => setOrphanScanLoading(false));
-  };
-
-  const cleanOrphans = (action) => {
-    if (orphanCleaning) return;
-    setOrphanCleaning(true);
-    setConfirmDeleteOrphans(false);
-    fetch(`${NODE_API_BASE}/dev/orphan-collection-images/clean`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ dry_run: false, action }),
-    })
-      .then((r) => r.json().then((res) => ({ ok: r.ok, status: r.status, res })))
-      .then(({ ok, status, res }) => {
-        if (!ok || res?.ok === false) {
-          if (typeof pushNotification === 'function') pushNotification('Orphan Cleanup Failed', res?.error || `HTTP ${status}`, 'DevTools', 'error');
-          return;
-        }
-        setLastCleanResult(res);
-        if (typeof pushNotification === 'function') {
-          pushNotification(
-            action === 'quarantine' ? '📦 Orphans Quarantined' : '🗑️ Orphans Deleted',
-            `Cleaned ${res.cleaned_count || 0} file(s), freed ${res.freed_mb ?? 0} MB. Remaining: ${res.remaining_orphan_count ?? 0}.`,
-            'DevTools',
-            'success'
-          );
-        }
-        scanOrphans();
-      })
-      .catch((e) => {
-        if (typeof pushNotification === 'function') pushNotification('Orphan Cleanup Error', e?.message || 'Request failed.', 'DevTools', 'error');
-      })
-      .finally(() => setOrphanCleaning(false));
-  };
-
   const workersList = Array.isArray(memStats?.workers) ? memStats.workers : [];
   const cachesObj = memStats?.caches && typeof memStats.caches === 'object' ? memStats.caches : {};
   const gpuObj = memStats?.gpu && typeof memStats.gpu === 'object' ? memStats.gpu : null;
-  const orphanItems = Array.isArray(orphanResult?.orphans) ? orphanResult.orphans : [];
 
   return (
     <div className={`${skin?.cardBg || 'bg-slate-900'} border border-cyan-500/40 rounded-2xl p-4 space-y-4 shrink-0`}>
@@ -15220,10 +15849,10 @@ function DevToolsMemoryAndOrphansPanel({ skin, pushNotification }) {
         <div>
           <h3 className="text-xs font-extrabold text-cyan-300 uppercase tracking-wide flex items-center gap-2">
             <span>🧠</span>
-            <span>0. RAM / VRAM Telemetry, Cache Purge, Orphan Cleanup &amp; Clean Shutdown</span>
+            <span>2. Memory &amp; Cache / Clean Shutdown</span>
           </h3>
           <p className="text-[11px] text-slate-400">
-            Inspect Hub &amp; worker process memory, purge image/GPU caches, scan orphan <code>_My_Collection</code> files, or shut down cleanly.
+            Inspect Hub &amp; worker process RAM/VRAM, purge image/GPU/template/.pkl caches, or shut down cleanly.
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
@@ -15333,18 +15962,36 @@ function DevToolsMemoryAndOrphansPanel({ skin, pushNotification }) {
             type="button"
             disabled={Boolean(purgingMode)}
             onClick={() => runPurge('images_and_gpu')}
-            className="px-3.5 py-1.5 rounded-xl bg-amber-950/90 hover:bg-amber-800 border border-amber-600/80 text-amber-100 font-bold disabled:opacity-50"
+            className="px-3 py-1.5 rounded-xl bg-amber-950/90 hover:bg-amber-800 border border-amber-600/80 text-amber-100 font-bold disabled:opacity-50"
           >
-            {purgingMode === 'images_and_gpu' ? '⏳ Purging...' : '🧹 Dump Images & GPU/VRAM Cache'}
+            {purgingMode === 'images_and_gpu' ? '⏳ Purging...' : '🧹 Purge Image & GPU Cache'}
           </button>
           <button
             type="button"
             disabled={Boolean(purgingMode)}
             onClick={() => runPurge('full_cold')}
-            className="px-3.5 py-1.5 rounded-xl bg-indigo-950/90 hover:bg-indigo-800 border border-indigo-600/80 text-indigo-100 font-bold disabled:opacity-50"
+            className="px-3 py-1.5 rounded-xl bg-indigo-950/90 hover:bg-indigo-800 border border-indigo-600/80 text-indigo-100 font-bold disabled:opacity-50"
           >
-            {purgingMode === 'full_cold' ? '⏳ Resetting...' : '❄️ Full Cold RAM Reset'}
+            {purgingMode === 'full_cold' ? '⏳ Resetting...' : '❄️ Purge All Caches / Cold RAM Reset'}
           </button>
+          {typeof onRunDevAction === 'function' && (
+            <>
+              <button
+                type="button"
+                onClick={() => onRunDevAction('refresh_template_cache', 'Template Cache Refresh')}
+                className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-cyan-300 font-bold"
+              >
+                ♻️ Refresh In-Memory Caches
+              </button>
+              <button
+                type="button"
+                onClick={() => onRunDevAction('clear_cache', 'Purge .pkl Caches')}
+                className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-amber-300 font-bold"
+              >
+                🧹 Purge .pkl Caches
+              </button>
+            </>
+          )}
         </div>
       </div>
 
@@ -15357,6 +16004,163 @@ function DevToolsMemoryAndOrphansPanel({ skin, pushNotification }) {
           <button type="button" onClick={() => setLastPurgeResult(null)} className="text-emerald-300 hover:text-white font-bold">✖</button>
         </div>
       )}
+    </div>
+  );
+}
+
+function DevToolsOrphanAndPrototypeCleanupPanel({ skin, pushNotification, auditData, onAuditUpdated, onRunDevAction }) {
+  const [orphanScanLoading, setOrphanScanLoading] = useState(false);
+  const [orphanResult, setOrphanResult] = useState(null);
+  const [orphanCleaning, setOrphanCleaning] = useState(false);
+  const [confirmDeleteOrphans, setConfirmDeleteOrphans] = useState(false);
+  const [lastCleanResult, setLastCleanResult] = useState(null);
+
+  const [protoScanning, setProtoScanning] = useState(false);
+  const [protoPurgeBusy, setProtoPurgeBusy] = useState(false);
+  const [protoConfirmPurge, setProtoConfirmPurge] = useState(false);
+  const [protoPurgePreview, setProtoPurgePreview] = useState(null);
+  const [protoPurgeResult, setProtoPurgeResult] = useState(null);
+
+  const scanOrphans = () => {
+    setOrphanScanLoading(true);
+    setConfirmDeleteOrphans(false);
+    fetch(`${NODE_API_BASE}/dev/orphan-collection-images`)
+      .then((r) => r.json())
+      .then((res) => {
+        if (res && res.ok !== false) {
+          setOrphanResult(res);
+        } else if (typeof pushNotification === 'function') {
+          pushNotification('Orphan Scan Failed', res?.error || 'Could not scan _My_Collection.', 'DevTools', 'error');
+        }
+      })
+      .catch((e) => {
+        if (typeof pushNotification === 'function') pushNotification('Orphan Scan Error', e?.message || 'Request failed.', 'DevTools', 'error');
+      })
+      .finally(() => setOrphanScanLoading(false));
+  };
+
+  const cleanOrphans = (action) => {
+    if (orphanCleaning) return;
+    setOrphanCleaning(true);
+    setConfirmDeleteOrphans(false);
+    fetch(`${NODE_API_BASE}/dev/orphan-collection-images/clean`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ dry_run: false, action }),
+    })
+      .then((r) => r.json().then((res) => ({ ok: r.ok, status: r.status, res })))
+      .then(({ ok, status, res }) => {
+        if (!ok || res?.ok === false) {
+          if (typeof pushNotification === 'function') pushNotification('Orphan Cleanup Failed', res?.error || `HTTP ${status}`, 'DevTools', 'error');
+          return;
+        }
+        setLastCleanResult(res);
+        if (typeof pushNotification === 'function') {
+          pushNotification(
+            action === 'quarantine' ? '📦 Orphans Quarantined' : '🗑️ Orphans Deleted',
+            `Cleaned ${res.cleaned_count || 0} file(s), freed ${res.freed_mb ?? 0} MB. Remaining: ${res.remaining_orphan_count ?? 0}.`,
+            'DevTools',
+            'success'
+          );
+        }
+        scanOrphans();
+      })
+      .catch((e) => {
+        if (typeof pushNotification === 'function') pushNotification('Orphan Cleanup Error', e?.message || 'Request failed.', 'DevTools', 'error');
+      })
+      .finally(() => setOrphanCleaning(false));
+  };
+
+  const scanOrphanPrototypes = () => {
+    setProtoScanning(true);
+    setProtoConfirmPurge(false);
+    setProtoPurgePreview(null);
+    fetch(`${NODE_API_BASE}/dev/inventory-audit`)
+      .then((r) => r.json().then((res) => ({ ok: r.ok, status: r.status, res })))
+      .then(({ ok, status, res }) => {
+        if (!ok || !res || res.ok === false || res.success === false) {
+          if (typeof pushNotification === 'function') pushNotification('Prototype Scan Failed', res?.error || `HTTP ${status}`, 'DevTools', 'error');
+          return;
+        }
+        if (typeof onAuditUpdated === 'function') onAuditUpdated(res);
+      })
+      .catch((e) => {
+        if (typeof pushNotification === 'function') pushNotification('Prototype Scan Error', e?.message || 'Request failed.', 'DevTools', 'error');
+      })
+      .finally(() => setProtoScanning(false));
+  };
+
+  const previewOrphanPrototypePurge = () => {
+    if (protoPurgeBusy) return;
+    setProtoPurgeBusy(true);
+    setProtoPurgeResult(null);
+    fetch(`${NODE_API_BASE}/dev/inventory-audit/repair`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'purge_orphan_prototypes', dry_run: true }),
+    })
+      .then((r) => r.json().then((res) => ({ ok: r.ok, status: r.status, res })))
+      .then(({ ok, status, res }) => {
+        if (!ok || !res || res.ok === false || res.success === false) {
+          if (typeof pushNotification === 'function') pushNotification('Prototype Purge Preview Failed', res?.error || `HTTP ${status}`, 'DevTools', 'error');
+          return;
+        }
+        setProtoPurgePreview(res);
+        setProtoConfirmPurge(true);
+      })
+      .catch((e) => {
+        if (typeof pushNotification === 'function') pushNotification('Prototype Purge Preview Error', e?.message || 'Request failed.', 'DevTools', 'error');
+      })
+      .finally(() => setProtoPurgeBusy(false));
+  };
+
+  const applyOrphanPrototypePurge = () => {
+    if (protoPurgeBusy) return;
+    setProtoPurgeBusy(true);
+    fetch(`${NODE_API_BASE}/dev/inventory-audit/repair`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'purge_orphan_prototypes', dry_run: false }),
+    })
+      .then((r) => r.json().then((res) => ({ ok: r.ok, status: r.status, res })))
+      .then(({ ok, status, res }) => {
+        if (!ok || !res || res.ok === false || res.success === false) {
+          if (typeof pushNotification === 'function') pushNotification('Prototype Purge Failed', res?.error || `HTTP ${status}`, 'DevTools', 'error');
+          return;
+        }
+        setProtoPurgeResult(res);
+        setProtoConfirmPurge(false);
+        setProtoPurgePreview(null);
+        if (res.audit && res.audit.summary && Array.isArray(res.audit.orphan_prototypes) && typeof onAuditUpdated === 'function') {
+          onAuditUpdated(res.audit);
+        } else {
+          scanOrphanPrototypes();
+        }
+        if (typeof pushNotification === 'function') {
+          pushNotification('🧬 Orphan Prototypes Purged', `Removed ${res.purged_prototypes_count || 0} orphan Scanner_Prototypes entry/file(s).`, 'DevTools', 'success');
+        }
+      })
+      .catch((e) => {
+        if (typeof pushNotification === 'function') pushNotification('Prototype Purge Error', e?.message || 'Request failed.', 'DevTools', 'error');
+      })
+      .finally(() => setProtoPurgeBusy(false));
+  };
+
+  const orphanItems = Array.isArray(orphanResult?.orphans) ? orphanResult.orphans : [];
+  const orphanProtos = Array.isArray(auditData?.orphan_prototypes) ? auditData.orphan_prototypes : [];
+  const orphanProtoCount = Number(auditData?.summary?.orphan_prototypes_count ?? orphanProtos.length ?? 0);
+
+  return (
+    <div className={`${skin?.cardBg || 'bg-slate-900'} border border-amber-500/40 rounded-2xl p-4 space-y-3.5 shrink-0`}>
+      <div>
+        <h3 className="text-xs font-extrabold text-amber-300 uppercase tracking-wide flex items-center gap-2">
+          <span>🧹</span>
+          <span>3. Orphan &amp; Prototype Cleanup</span>
+        </h3>
+        <p className="text-[11px] text-slate-400">
+          Scan and safely quarantine/clean unlinked <code>_My_Collection</code> images and orphaned <code>Scanner_Prototypes</code> entries.
+        </p>
+      </div>
 
       {/* ORPHAN _My_Collection IMAGES SCANNER & CLEANER */}
       <div className="p-3.5 rounded-xl bg-slate-950/85 border border-amber-500/35 space-y-2.5 text-xs">
@@ -15434,7 +16238,427 @@ function DevToolsMemoryAndOrphansPanel({ skin, pushNotification }) {
           </div>
         )}
       </div>
+
+      {/* ORPHAN SCANNER_PROTOTYPES STATUS & PURGE */}
+      <div className="p-3.5 rounded-xl bg-slate-950/85 border border-fuchsia-500/35 space-y-2.5 text-xs">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <div className="font-bold text-fuchsia-300">🧬 Orphan <code>Scanner_Prototypes</code> Status &amp; Purge</div>
+            <div className="text-[11px] text-slate-400">
+              Checks <code>Scanner_Prototypes</code> entries and files whose SKUs or Set/Subset references no longer exist in <code>Inventory.csv</code>.
+            </div>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            {typeof onRunDevAction === 'function' && (
+              <button
+                type="button"
+                onClick={() => onRunDevAction('prototype_bank_stats', 'Prototype Bank Stats')}
+                className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-fuchsia-300 font-bold"
+              >
+                🖨️ Prototype Bank Stats
+              </button>
+            )}
+            <button
+              type="button"
+              disabled={protoScanning || protoPurgeBusy}
+              onClick={scanOrphanPrototypes}
+              className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-sky-300 font-bold"
+            >
+              {protoScanning ? '⏳ Scanning...' : '🔍 Scan Orphan Prototypes'}
+            </button>
+            {auditData && orphanProtoCount > 0 && !protoConfirmPurge && (
+              <button
+                type="button"
+                disabled={protoPurgeBusy}
+                onClick={previewOrphanPrototypePurge}
+                className="px-3 py-1.5 rounded-xl bg-fuchsia-950/90 hover:bg-fuchsia-800 border border-fuchsia-600 text-fuchsia-100 font-bold"
+              >
+                {protoPurgeBusy ? '⏳ Checking...' : `🧬 Purge Orphan Prototypes (${orphanProtoCount})`}
+              </button>
+            )}
+          </div>
+        </div>
+
+        {protoConfirmPurge && protoPurgePreview && (
+          <div className="p-2.5 rounded-lg bg-amber-950/60 border border-amber-500/70 flex flex-wrap items-center justify-between gap-2 text-[11px]">
+            <span className="text-amber-100 font-bold">
+              Ready to purge {Number(protoPurgePreview.purged_prototypes_count ?? orphanProtoCount)} orphan prototype entry/file(s) from <code>Scanner_Prototypes</code>.
+            </span>
+            <span className="flex items-center gap-1.5">
+              <button
+                type="button"
+                disabled={protoPurgeBusy}
+                onClick={applyOrphanPrototypePurge}
+                className="px-3 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-extrabold"
+              >
+                {protoPurgeBusy ? '⏳ Purging...' : '✅ Confirm Purge'}
+              </button>
+              <button
+                type="button"
+                onClick={() => { setProtoConfirmPurge(false); setProtoPurgePreview(null); }}
+                className="px-2.5 py-1 rounded-lg bg-slate-800 text-slate-300"
+              >
+                Cancel
+              </button>
+            </span>
+          </div>
+        )}
+
+        {auditData && (
+          <div className="text-[11px] font-mono text-slate-300">
+            Status: <b className={orphanProtoCount > 0 ? 'text-fuchsia-300' : 'text-emerald-300'}>{orphanProtoCount.toLocaleString()}</b> orphan prototype(s) detected
+            {orphanProtos.length > 0 && (
+              <div className="mt-1.5 max-h-24 overflow-y-auto p-2 rounded-lg bg-slate-900/90 border border-slate-800 text-[10.5px] space-y-0.5">
+                {orphanProtos.slice(0, 30).map((p, idx) => (
+                  <div key={idx} className="truncate">
+                    {p.set_name || '—'} • {p.subset_name || 'Base'} ({p.scanner_source || 'scanner'}) — {p.reason || 'orphan'}
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+
+        {protoPurgeResult && (
+          <div className="px-2.5 py-1.5 rounded-lg bg-emerald-950/60 border border-emerald-700 text-emerald-200 text-[11px] font-mono">
+            Purged {protoPurgeResult.purged_prototypes_count || 0} orphan prototype(s).
+          </div>
+        )}
+      </div>
     </div>
+  );
+}
+
+function EditSkuModal({
+  open,
+  onClose,
+  initialOldSku,
+  initialNewSku = '',
+  initialSwapConfirmed = false,
+  inventory,
+  skin,
+  pushNotification,
+  onApplied,
+}) {
+  const [newSku, setNewSku] = useState('');
+  const [swapConfirmed, setSwapConfirmed] = useState(false);
+  const [previewLoading, setPreviewLoading] = useState(false);
+  const [preview, setPreview] = useState(null);
+  const [previewError, setPreviewError] = useState('');
+  const [applying, setApplying] = useState(false);
+
+  const oldSku = String(initialOldSku || '').trim();
+  const sourceCard = useMemo(
+    () => (Array.isArray(inventory) ? inventory.find((c) => String(c.SKU || '').trim() === oldSku) : null),
+    [inventory, oldSku]
+  );
+
+  useEffect(() => {
+    if (!open) return;
+    setNewSku(String(initialNewSku || '').trim());
+    setSwapConfirmed(Boolean(initialSwapConfirmed));
+    setPreview(null);
+    setPreviewError('');
+    setApplying(false);
+  }, [open, initialOldSku, initialNewSku, initialSwapConfirmed]);
+
+  const trimmedNew = String(newSku || '').trim();
+  const formatValid = /^\d{5,12}$/.test(trimmedNew) && trimmedNew !== oldSku;
+
+  useEffect(() => {
+    if (!open || !oldSku) return;
+    if (!trimmedNew) {
+      setPreview(null);
+      setPreviewError('');
+      return;
+    }
+    if (!/^\d{5,12}$/.test(trimmedNew)) {
+      setPreview(null);
+      setPreviewError('Enter a numeric 5–12 digit target SKU (e.g. 1012450).');
+      return;
+    }
+    if (trimmedNew === oldSku) {
+      setPreview(null);
+      setPreviewError('Target SKU must differ from the current SKU.');
+      return;
+    }
+    let cancelled = false;
+    setPreviewLoading(true);
+    setPreviewError('');
+    const timer = setTimeout(() => {
+      fetch(`${NODE_API_BASE}/inventory/edit-sku/preview`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ old_sku: oldSku, new_sku: trimmedNew, mode: 'auto' }),
+      })
+        .then((r) => r.json().then((res) => ({ ok: r.ok, status: r.status, res })))
+        .then(({ ok, status, res }) => {
+          if (cancelled) return;
+          if (!ok || !res || res.ok === false || res.success === false || res.valid === false) {
+            setPreview(null);
+            setPreviewError(res?.error || `HTTP ${status}`);
+            return;
+          }
+          setPreview(res);
+          setPreviewError('');
+        })
+        .catch((e) => {
+          if (cancelled) return;
+          setPreview(null);
+          setPreviewError(e?.message || 'Could not preview SKU edit.');
+        })
+        .finally(() => {
+          if (!cancelled) setPreviewLoading(false);
+        });
+    }, 220);
+
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [open, oldSku, trimmedNew]);
+
+  if (!open) return null;
+
+  const isCollision = Boolean(preview?.collision || preview?.target_exists);
+  const targetCard = preview?.target_card || null;
+  const fileOps = Array.isArray(preview?.file_operations) ? preview.file_operations : [];
+  const warnings = Array.isArray(preview?.warnings) ? preview.warnings : [];
+  const canApply = Boolean(
+    formatValid &&
+    !previewLoading &&
+    preview &&
+    preview.valid !== false &&
+    (!isCollision || swapConfirmed) &&
+    !applying
+  );
+
+  const handleApply = () => {
+    if (!canApply) return;
+    setApplying(true);
+    setPreviewError('');
+    const effectiveMode = isCollision ? 'swap' : 'reassign';
+    fetch(`${NODE_API_BASE}/inventory/edit-sku`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        old_sku: oldSku,
+        new_sku: trimmedNew,
+        mode: effectiveMode,
+        allow_swap: Boolean(swapConfirmed),
+      }),
+    })
+      .then((r) => r.json().then((res) => ({ ok: r.ok, status: r.status, res })))
+      .then(({ ok, status, res }) => {
+        if (!ok || !res || res.ok === false || res.success === false) {
+          const msg = res?.error || `HTTP ${status}`;
+          setPreviewError(msg);
+          if (typeof pushNotification === 'function') pushNotification('Edit / Swap SKU Failed', msg, 'Inventory', 'error');
+          return;
+        }
+        if (typeof onApplied === 'function') {
+          onApplied(res, { oldSku, newSku: trimmedNew, swapped: Boolean(res.swapped || isCollision) });
+        }
+        if (typeof pushNotification === 'function') {
+          pushNotification(
+            res.swapped || isCollision ? `⇄ Swapped SKUs ${oldSku} ↔ ${trimmedNew}` : `🏷️ Reassigned SKU ${oldSku} → ${trimmedNew}`,
+            `Renamed ${(res.renamed_files || []).length} file(s), updated Inventory.csv with .bak.csv backup & preserved Print Label flags.`,
+            'Inventory',
+            'success'
+          );
+        }
+        onClose();
+      })
+      .catch((e) => {
+        const msg = e?.message || 'Request failed.';
+        setPreviewError(msg);
+        if (typeof pushNotification === 'function') pushNotification('Edit / Swap SKU Error', msg, 'Inventory', 'error');
+      })
+      .finally(() => setApplying(false));
+  };
+
+  const srcPrintLabel = sourceCard ? resolveCardPrintLabel(sourceCard) : (preview?.source_card?.print_label || 'Yes');
+  const tgtPlayer = targetCard?.player || targetCard?.Player || 'Existing Card';
+  const tgtCardNum = targetCard?.card_number || targetCard?.['Card Number'] || '—';
+  const tgtSet = targetCard?.set || targetCard?.Set || '—';
+  const tgtSubset = targetCard?.subset || targetCard?.Subset || 'Base';
+  const tgtPrintLabel = targetCard?.print_label || targetCard?.['Print Label'] || '—';
+
+  return ReactDOM.createPortal(
+    <div className="fixed inset-0 z-[9998] bg-black/75 backdrop-blur-sm flex items-center justify-center p-4">
+      <div className={`w-full max-w-2xl ${skin?.cardBg || 'bg-slate-900'} border border-cyan-500/45 rounded-2xl p-5 shadow-2xl space-y-4 text-xs max-h-[90vh] overflow-y-auto`}>
+        <div className="flex items-center justify-between gap-2">
+          <div>
+            <h3 className="text-sm font-extrabold text-white flex items-center gap-2">
+              <span>🏷️</span>
+              <span>Edit / Swap Card SKU</span>
+            </h3>
+            <p className="text-[11px] text-slate-400">
+              Match physical printed sticker SKUs safely — renames <code>_My_Collection</code> images, updates <code>Inventory.csv</code>, <code>commit_history.json</code> &amp; <code>Scanner_Prototypes</code> atomically.
+            </p>
+          </div>
+          <button type="button" onClick={onClose} className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 font-bold">✖</button>
+        </div>
+
+        {/* CURRENT CARD SUMMARY */}
+        <div className="p-3 rounded-xl bg-slate-950/90 border border-slate-800 space-y-1.5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="font-bold text-slate-200">
+              Current SKU: <span className="font-mono text-sky-400 text-sm">{oldSku}</span>
+            </div>
+            <span className={`px-2 py-0.5 rounded-full border text-[10px] font-bold ${
+              srcPrintLabel === 'No'
+                ? 'bg-amber-950/90 border-amber-500/70 text-amber-200'
+                : 'bg-emerald-950/90 border-emerald-600/70 text-emerald-200'
+            }`}>
+              Print Label: {srcPrintLabel} (Preserved)
+            </span>
+          </div>
+          {sourceCard && (
+            <div className="text-[11px] text-slate-300">
+              <span className="font-bold text-white">{sourceCard.Player || 'Unknown'}</span> •{' '}
+              <span className="font-mono text-sky-300">#{sourceCard['Card Number'] || '—'}</span> •{' '}
+              <span>{sourceCard.Set || '—'}</span>{' '}
+              <span className="text-amber-200">({sourceCard.Subset || 'Base'})</span>
+            </div>
+          )}
+        </div>
+
+        {/* TARGET SKU INPUT */}
+        <div className="space-y-1.5">
+          <label className="block text-[11px] font-bold text-slate-300">Target / Printed Sticker SKU (5–12 digits)</label>
+          <input
+            type="text"
+            inputMode="numeric"
+            value={newSku}
+            onChange={(e) => {
+              const cleaned = e.target.value.replace(/[^\d]/g, '');
+              setNewSku(cleaned);
+              if (cleaned !== String(initialNewSku || '').trim() || !initialSwapConfirmed) {
+                setSwapConfirmed(false);
+              }
+            }}
+            placeholder="e.g. 1012450"
+            className="w-full bg-slate-950 border border-cyan-600/60 focus:border-cyan-400 rounded-xl px-3 py-2 font-mono text-sm text-white outline-none"
+          />
+        </div>
+
+        {previewLoading && (
+          <div className="p-2.5 rounded-xl bg-slate-950/80 border border-slate-800 text-sky-300 font-mono text-[11px]">
+            ⏳ Checking Inventory.csv &amp; _My_Collection files...
+          </div>
+        )}
+
+        {previewError && (
+          <div className="p-2.5 rounded-xl bg-rose-950/80 border border-rose-500/70 text-rose-100 text-[11px]">
+            ⚠️ {previewError}
+          </div>
+        )}
+
+        {preview && preview.valid !== false && !previewLoading && (
+          <div className="space-y-3">
+            {!isCollision ? (
+              <div className="p-3 rounded-xl bg-emerald-950/55 border border-emerald-500/70 flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <div className="font-extrabold text-emerald-200">
+                    ✅ Reassign Unused SKU ({oldSku} → {trimmedNew})
+                  </div>
+                  <div className="text-[11px] text-emerald-100/85">
+                    Target SKU {trimmedNew} is available. No collision with existing cards.
+                  </div>
+                </div>
+                <span className="px-2 py-0.5 rounded-full bg-emerald-700/80 text-white text-[10px] font-bold">REASSIGN</span>
+              </div>
+            ) : (
+              <div className="p-3 rounded-xl bg-amber-950/65 border border-amber-500/80 space-y-2.5">
+                <div className="flex flex-wrap items-start justify-between gap-2">
+                  <div>
+                    <div className="font-extrabold text-amber-200">
+                      ⚠️ SKU {trimmedNew} Already Exists — Collision Guard Active
+                    </div>
+                    <div className="text-[11px] text-slate-200 mt-1">
+                      Existing Card: <b className="text-white">{tgtPlayer}</b> • <span className="font-mono text-sky-300">#{tgtCardNum}</span> • {tgtSet} ({tgtSubset}) •{' '}
+                      <span className="font-mono text-amber-200">Print Label: {tgtPrintLabel}</span>
+                    </div>
+                  </div>
+                  <span className="px-2 py-0.5 rounded-full bg-amber-700/80 text-white text-[10px] font-bold">COLLISION</span>
+                </div>
+                <label className="flex items-center gap-2 p-2 rounded-lg bg-slate-950/85 border border-amber-500/50 cursor-pointer text-amber-100 font-bold">
+                  <input
+                    type="checkbox"
+                    checked={swapConfirmed}
+                    onChange={(e) => setSwapConfirmed(e.target.checked)}
+                    className="w-4 h-4 accent-amber-500"
+                  />
+                  <span>⇄ Swap SKUs atomically with {tgtPlayer} (#{tgtCardNum})</span>
+                </label>
+              </div>
+            )}
+
+            {/* FILE RENAME PLAN */}
+            <div className="p-3 rounded-xl bg-slate-950/85 border border-slate-800 space-y-1.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="font-bold text-slate-200">📁 _My_Collection File Renames ({fileOps.length})</span>
+                <span className="text-[10.5px] font-mono text-slate-400">
+                  Journal refs: {Number(preview.journal_refs_count || 0)} • Prototype refs: {Number(preview.prototype_refs_count || 0)}
+                </span>
+              </div>
+              {fileOps.length === 0 ? (
+                <div className="text-[11px] text-slate-400">No on-disk image files require renaming for this edit.</div>
+              ) : (
+                <div className="max-h-36 overflow-y-auto space-y-1 font-mono text-[10.5px]">
+                  {fileOps.map((op, idx) => {
+                    const srcName = op.src_filename || op.src || (op.src_path ? String(op.src_path).split(/[/\\]/).pop() : '—');
+                    const dstName = op.dst_filename || op.dst || (op.dst_path ? String(op.dst_path).split(/[/\\]/).pop() : '—');
+                    return (
+                      <div key={idx} className="p-1.5 rounded bg-slate-900/90 border border-slate-800/80 break-all">
+                        {op.side && <span className="px-1 py-0.2 mr-1.5 rounded bg-slate-800 text-cyan-300 text-[9.5px]">{op.side}</span>}
+                        <span className="text-slate-300">{srcName}</span>
+                        <span className="text-slate-500 mx-1">→</span>
+                        <span className="text-emerald-300">{dstName}</span>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+
+            {warnings.length > 0 && (
+              <div className="p-2.5 rounded-xl bg-amber-950/40 border border-amber-600/50 text-amber-200 text-[11px] space-y-0.5">
+                {warnings.map((w, i) => <div key={i}>• {w}</div>)}
+              </div>
+            )}
+
+            <div className="text-[10.5px] text-slate-400 bg-slate-950/70 border border-slate-800 rounded-lg px-2.5 py-1.5">
+              🛡️ Writes a timestamped <code>Inventory.&lt;YYYYMMDD_HHMMSS&gt;.bak.csv</code> backup first, uses temporary intermediate filenames on swap to prevent clobbering, and preserves each card&apos;s <code>Print Label</code> flag.
+            </div>
+          </div>
+        )}
+
+        <div className="flex items-center justify-end gap-2 pt-1">
+          <button type="button" onClick={onClose} className="px-3.5 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 font-semibold">
+            Cancel
+          </button>
+          <button
+            type="button"
+            disabled={!canApply}
+            onClick={handleApply}
+            className={`px-4 py-1.5 rounded-xl font-extrabold disabled:opacity-40 ${
+              isCollision
+                ? 'bg-amber-600 hover:bg-amber-500 text-white'
+                : (skin?.accentBtn || 'bg-cyan-500 text-slate-950')
+            }`}
+          >
+            {applying
+              ? '⏳ Applying...'
+              : isCollision
+              ? `⇄ Swap SKUs (${oldSku} ↔ ${trimmedNew})`
+              : `✅ Reassign SKU (${oldSku} → ${trimmedNew || '...'})`}
+          </button>
+        </div>
+      </div>
+    </div>,
+    document.body
   );
 }
 
@@ -16179,6 +17403,24 @@ export default function App() {
   const [planPreviewLoading, setPlanPreviewLoading] = useState(false);
   const [planPreviewMode, setPlanPreviewMode] = useState('checklist_only');
   const [showMaintenanceWidget, setShowMaintenanceWidget] = useState(false);
+  const [devAuditData, setDevAuditData] = useState(null);
+  const [editSkuModalState, setEditSkuModalState] = useState({
+    open: false,
+    oldSku: '',
+    newSku: '',
+    swapConfirmed: false,
+  });
+  const openEditSkuModalForCard = (cardOrSku, targetSku = '', swapDefault = false) => {
+    const oldSkuVal = typeof cardOrSku === 'string' ? cardOrSku : String(cardOrSku?.SKU || '');
+    const cleanOld = String(oldSkuVal || '').trim();
+    if (!cleanOld) return;
+    setEditSkuModalState({
+      open: true,
+      oldSku: cleanOld,
+      newSku: String(targetSku || '').trim(),
+      swapConfirmed: Boolean(swapDefault),
+    });
+  };
   const [nameAuditResult, setNameAuditResult] = useState(null);
   const [nameAuditLoading, setNameAuditLoading] = useState(false);
   const [nameAuditRepairing, setNameAuditRepairing] = useState(false);
@@ -19165,14 +20407,6 @@ export default function App() {
               >
                 {cfAudioMuted ? '🔕 Chime Muted' : '🔔 CF Chime ON'}
               </button>
-              <button
-                type="button"
-                onClick={() => playCloudflareAlertChime()}
-                title="Play a test Cloudflare alert chime via Web Audio API (Read-Only)"
-                className="px-2.5 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-amber-300 border border-slate-700 text-xs font-semibold"
-              >
-                🎵 Test Chime
-              </button>
               <button onClick={clearSelectedLaneLog} title="Clear the currently displayed log stream in the monitor" className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-amber-900/70 text-amber-300 border border-slate-700 text-xs font-semibold">
                 🧹 Clear
               </button>
@@ -19204,14 +20438,6 @@ export default function App() {
                   className={`w-7 h-7 rounded-lg border flex items-center justify-center text-xs transition ${cfAudioMuted ? 'bg-slate-900 text-slate-400 border-slate-700' : 'bg-amber-950/80 text-amber-300 border-amber-600/70 hover:bg-amber-900/70'}`}
                 >
                   {cfAudioMuted ? '🔕' : '🔔'}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => playCloudflareAlertChime()}
-                  title="Test Cloudflare Audio Chime (Web Audio API)"
-                  className="w-7 h-7 rounded-lg bg-slate-800 hover:bg-slate-700 text-amber-300 border border-slate-700 flex items-center justify-center text-xs"
-                >
-                  🎵
                 </button>
                 <button
                   onClick={() => setMonitorPinned(!monitorPinned)}
@@ -20174,6 +21400,24 @@ export default function App() {
                 ⏳ {restartStatusMsg || 'Restarting server...'}
               </span>
             )}
+            <button
+              type="button"
+              onClick={() => {
+                if (!devMode) toggleDevMode(true);
+                setActivePage('dev_tools');
+              }}
+              title={devMode ? 'Open Developer Tools & Inventory Integrity Auditor' : 'Enable Dev Mode & Open Developer Tools'}
+              className={`h-10 px-2.5 rounded-2xl border text-xs font-bold flex items-center gap-1 transition ${
+                activePage === 'dev_tools' && devMode
+                  ? 'bg-fuchsia-700/90 border-fuchsia-400 text-white shadow'
+                  : devMode
+                  ? 'bg-fuchsia-950/80 hover:bg-fuchsia-900 border-fuchsia-600/70 text-fuchsia-200'
+                  : 'bg-slate-800/75 hover:bg-slate-700 border-slate-700 text-slate-400 hover:text-fuchsia-200'
+              }`}
+            >
+              <span>🧪</span>
+              {devMode && <span className="hidden xl:inline text-[11px]">Dev</span>}
+            </button>
             <CleanShutdownButton pushNotification={pushNotification} compact={true} />
             <div ref={notifContainerRef} className="relative">
               <button
@@ -22479,6 +23723,27 @@ export default function App() {
                       )}
                     </div>
                     <button
+                      type="button"
+                      onClick={() => {
+                        if (selectedInvSkus.length === 1) {
+                          openEditSkuModalForCard(selectedInvSkus[0], '', false);
+                        } else if (selectedInvSkus.length === 2) {
+                          openEditSkuModalForCard(selectedInvSkus[0], selectedInvSkus[1], true);
+                        }
+                      }}
+                      disabled={selectedInvSkus.length < 1 || selectedInvSkus.length > 2}
+                      title={
+                        selectedInvSkus.length === 2
+                          ? `Swap SKUs ${selectedInvSkus[0]} ↔ ${selectedInvSkus[1]}`
+                          : selectedInvSkus.length === 1
+                          ? `Edit / Swap SKU ${selectedInvSkus[0]}`
+                          : 'Select 1 card to reassign its SKU, or 2 cards to swap SKUs'
+                      }
+                      className="px-2.5 py-1.5 rounded-xl bg-cyan-950/80 hover:bg-cyan-900 border border-cyan-700 text-cyan-200 font-bold text-xs disabled:opacity-40"
+                    >
+                      {selectedInvSkus.length === 2 ? '⇄ Swap 2 SKUs' : '🏷️ Edit / Swap SKU'}
+                    </button>
+                    <button
                       onClick={() => {
                         setReprintMode('reprint_only');
                         setStagedReprintSkus((prev) => Array.from(new Set([...prev, ...selectedInvSkus])));
@@ -22653,7 +23918,19 @@ export default function App() {
                         return (
                           <tr key={card.SKU} className={isSel ? 'bg-cyan-950/35' : 'hover:bg-slate-800/40'}>
                             <td className="p-1.5"><input type="checkbox" checked={isSel} onChange={() => setSelectedInvSkus((p) => (p.includes(card.SKU) ? p.filter((x) => x !== card.SKU) : [...p, card.SKU]))} /></td>
-                            <td className="p-1.5 font-mono text-sky-400 font-bold cursor-pointer hover:underline" onClick={() => openInventoryEditorForSkus([card.SKU])}>{card.SKU}</td>
+                            <td className="p-1.5 font-mono text-sky-400 font-bold">
+                              <div className="inline-flex items-center gap-1.5">
+                                <span className="cursor-pointer hover:underline" onClick={() => openInventoryEditorForSkus([card.SKU])}>{card.SKU}</span>
+                                <button
+                                  type="button"
+                                  onClick={(e) => { e.stopPropagation(); openEditSkuModalForCard(card); }}
+                                  title={`Edit or swap SKU ${card.SKU}`}
+                                  className="px-1.5 py-0.5 rounded bg-slate-800/90 hover:bg-cyan-900 border border-slate-700 hover:border-cyan-500/70 text-[10px] text-cyan-300 font-semibold"
+                                >
+                                  ⇄ SKU
+                                </button>
+                              </div>
+                            </td>
                             <td className="p-1.5">
                               <select value={card.Status || 'In Stock'} onChange={(e) => updateInventoryRowInline(card.SKU, 'Status', e.target.value)} className="bg-slate-950 border border-slate-800 rounded px-1.5 py-0.5 text-[11px]">
                                 <option>In Stock</option><option>Listed</option><option>Grading</option><option>Sold</option><option>PC / Hold</option>
@@ -22943,6 +24220,7 @@ export default function App() {
                             Graded_Grade: cObj.Graded_Grade,
                           })}
                           onInputGradingInfo={(cObj) => setGradingInfoTarget(cObj)}
+                          onEditSku={(cObj) => openEditSkuModalForCard(cObj)}
                           onAutoAssignPrice={(rowObj) => computeRecommendedPriceForRow(rowObj)}
                           onOpenDeepDive={(skuVal) => {
                             const idxHit = searchedEdCards.findIndex((x) => x.SKU === skuVal);
@@ -23005,6 +24283,7 @@ export default function App() {
                           Graded_Grade: cObj.Graded_Grade,
                         })}
                         onInputGradingInfo={(cObj) => setGradingInfoTarget(cObj)}
+                        onEditSku={(cObj) => openEditSkuModalForCard(cObj)}
                         onCardUpdated={(res) => {
                           if (Array.isArray(res?.rows)) {
                             setInventory(res.rows);
@@ -28635,28 +29914,6 @@ export default function App() {
                   run: () => triggerJob('system', 'System Maintenance & Housekeeping', 'system_maintenance', { estimated_total: 3 }),
                 },
                 {
-                  id: 'test_cf_chime',
-                  icon: '🎵',
-                  title: 'Test Cloudflare Alert Chime',
-                  impact: 'readonly',
-                  summary: 'Plays the Web Audio API alert chime used when a scraper pauses for manual Cloudflare verification.',
-                  whenToUse: 'To verify audio alerts are audible and not muted before starting a long scrape.',
-                  actionLabel: '🎵 Test CF Chime',
-                  btnCls: 'bg-amber-950/80 hover:bg-amber-900 border-amber-700 text-amber-200',
-                  run: () => playCloudflareAlertChime(),
-                },
-                {
-                  id: 'emit_test_toast',
-                  icon: '🔔',
-                  title: 'Emit Test Toast Notification',
-                  impact: 'modifies',
-                  summary: 'Triggers a sample toast notification and writes a test row to Notifications_History.csv.',
-                  whenToUse: 'To test toast stacking, auto-dismiss timing, and notification history logging.',
-                  actionLabel: '🔔 Emit Test Toast',
-                  btnCls: 'bg-fuchsia-950/90 hover:bg-fuchsia-900 border-fuchsia-700 text-fuchsia-200',
-                  run: () => pushNotification('Test Dev Notification', 'Verified adaptive fast auto-dismiss toast (max 3 stacked) + Notifications_History.csv archive.', 'DevTools', 'info', { toastOnly: true }),
-                },
-                {
                   id: 'refresh_maint_sched',
                   icon: '🗓️',
                   title: 'Refresh Maintenance Schedule Status',
@@ -28679,7 +29936,7 @@ export default function App() {
                         <span>Dev Tools &amp; System Diagnostics</span>
                       </h2>
                       <p className="text-[11px] text-slate-400">
-                        Categorized maintenance, reconciliation, neural index, audit, and telemetry tools — every card documents what it does, whether it modifies files, and when to use it.
+                        Inventory integrity auditing, memory/cache controls, orphan &amp; prototype cleanup, audio/system diagnostics, and library maintenance.
                       </p>
                     </div>
                     <div className="flex flex-wrap items-center gap-2 text-[10.5px]">
@@ -28703,12 +29960,173 @@ export default function App() {
                     </div>
                   )}
 
-                  <DevToolsMemoryAndOrphansPanel skin={skin} pushNotification={pushNotification} />
+                  {/* SECTION 1: INVENTORY INTEGRITY AUDIT */}
+                  <DevToolsInventoryAuditPanel
+                    skin={skin}
+                    pushNotification={pushNotification}
+                    setInventory={setInventory}
+                    refreshAllHubData={refreshAllHubData}
+                    auditData={devAuditData}
+                    onAuditData={setDevAuditData}
+                  />
 
-                  {/* SECTION 1: LIBRARY & CHECKLISTS MAINTENANCE */}
+                  {/* SECTION 2: MEMORY & CACHE / SHUTDOWN */}
+                  <DevToolsMemoryAndShutdownPanel
+                    skin={skin}
+                    pushNotification={pushNotification}
+                    onRunDevAction={runDevAction}
+                  />
+
+                  {/* SECTION 3: ORPHAN & PROTOTYPE CLEANUP */}
+                  <DevToolsOrphanAndPrototypeCleanupPanel
+                    skin={skin}
+                    pushNotification={pushNotification}
+                    auditData={devAuditData}
+                    onAuditUpdated={setDevAuditData}
+                    onRunDevAction={runDevAction}
+                  />
+
+                  {/* SECTION 4: AUDIO / SYSTEM DIAGNOSTICS */}
+                  {!showMaintenanceWidget && (
+                    <div className={`${skin.cardBg} border border-fuchsia-500/35 rounded-2xl p-4 space-y-3`}>
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div>
+                          <h3 className="text-xs font-extrabold text-fuchsia-300 uppercase tracking-wide">🎵 4. Audio / System Diagnostics</h3>
+                          <p className="text-[11px] text-slate-400">Cloudflare alert chime controls, test notifications, maintenance scheduler refresh, housekeeping, AST checks, and daily logs.</p>
+                        </div>
+                        <div className="flex flex-wrap items-center gap-2 text-xs">
+                          <button
+                            type="button"
+                            onClick={() => setCfAudioMuted((m) => !m)}
+                            title={cfAudioMuted ? 'Unmute Cloudflare audio alert chime' : 'Mute Cloudflare audio alert chime'}
+                            className={`px-3 py-1.5 rounded-xl border font-bold transition ${cfAudioMuted ? 'bg-slate-900 border-slate-700 text-slate-400' : 'bg-amber-950/85 border-amber-500/70 text-amber-200 hover:bg-amber-900/80'}`}
+                          >
+                            {cfAudioMuted ? '🔕 CF Chime Muted (Click to Unmute)' : '🔔 CF Chime ON (Click to Mute)'}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => playCloudflareAlertChime()}
+                            className="px-3 py-1.5 rounded-xl bg-amber-950/90 hover:bg-amber-800 border border-amber-600/80 text-amber-100 font-bold"
+                          >
+                            🎵 Test Cloudflare Alert Chime
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => pushNotification('Test Dev Notification', 'Verified adaptive fast auto-dismiss toast (max 3 stacked) + Notifications_History.csv archive.', 'DevTools', 'info', { toastOnly: true })}
+                            className="px-3 py-1.5 rounded-xl bg-fuchsia-950/90 hover:bg-fuchsia-900 border border-fuchsia-600/80 text-fuchsia-100 font-bold"
+                          >
+                            🔔 Emit Test Toast Notification
+                          </button>
+                        </div>
+                      </div>
+
+                      <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3">
+                        {diagTools.map(renderToolCard)}
+                      </div>
+
+                      {devAuditResults.length > 0 && (
+                        <div className="bg-slate-950 border border-slate-800 rounded-xl p-3 text-xs font-mono space-y-1">
+                          <div className="flex items-center justify-between mb-1">
+                            <span className="text-[11px] font-bold text-sky-300">Python AST Audit Results ({devAuditResults.length} modules)</span>
+                            <button type="button" onClick={() => setDevAuditResults([])} className="text-[11px] text-slate-400 hover:text-white">✖ Clear</button>
+                          </div>
+                          {devAuditResults.map((r, i) => (
+                            <div key={i} className="flex justify-between">
+                              <span className="text-slate-300">{r.file}</span>
+                              <span className={r.ok ? 'text-emerald-400' : 'text-rose-400 font-bold'}>{r.ok ? `✅ ${r.message}` : `❌ ${r.message}`}</span>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+
+                      {/* ADAPTIVE RATE & CARD-BASED ETA TELEMETRY */}
+                      <div className="p-3.5 bg-slate-950/90 border border-cyan-500/35 rounded-xl space-y-3">
+                        <div className="flex flex-wrap items-start justify-between gap-2">
+                          <div className="space-y-1">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span className="text-xs font-bold text-cyan-300">🧠 Adaptive Rate &amp; Card-Based ETA Telemetry</span>
+                              {impactBadge('readonly')}
+                            </div>
+                            <p className="text-[11px] text-slate-400">
+                              Inspects learned per-endpoint RPM ceilings, 429 cliff history, and cached set card counts used for scrape ETA estimation. Saved Wasted 404 Probes: <span className="font-mono text-white font-bold">{(rateLearnerStats.totalSaved404Probes || 0).toLocaleString()}</span> • State: <span className="font-mono">{rateLearnerStats.stateFile || 'adaptive_rate_learner.json'}</span>
+                            </p>
+                          </div>
+                          <div className="flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => fetch(`${NODE_API_BASE}/rate-learner`).then((r) => r.json().then((rl) => ({ ok: r.ok, status: r.status, rl }))).then(({ ok, status, rl }) => { if (!ok || rl?.success === false) { pushNotification('Rate Learner Refresh Failed', rl?.error || `HTTP ${status}`, 'DevTools', 'error'); return; } if (rl) setRateLearnerStats(rl); }).catch((err) => pushNotification('Rate Learner Refresh Failed', err?.message || 'Could not refresh rate learner telemetry.', 'DevTools', 'error'))}
+                              className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-[11px] text-sky-300 font-semibold"
+                            >
+                              🔄 Refresh (Read-Only)
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => runDevAction('reset_rate_learner', 'Rate Learner Reset')}
+                              className="px-2.5 py-1 rounded-lg bg-rose-950/80 hover:bg-rose-800 border border-rose-700 text-rose-200 text-[11px] font-bold"
+                            >
+                              ♻️ Reset Learner (Modifies State)
+                            </button>
+                          </div>
+                        </div>
+                        <div className="overflow-x-auto bg-slate-950 border border-slate-800 rounded-xl p-2">
+                          <table className="w-full text-left text-[11px] font-mono whitespace-nowrap">
+                            <thead className="text-slate-400 border-b border-slate-800">
+                              <tr><th className="p-1.5">Endpoint</th><th className="p-1.5">Learned RPM</th><th className="p-1.5">Delay (s)</th><th className="p-1.5">429 Cliff</th><th className="p-1.5">Clean Streak</th><th className="p-1.5">Requests</th><th className="p-1.5">429s</th><th className="p-1.5">Latency</th></tr>
+                            </thead>
+                            <tbody className="divide-y divide-slate-800/70">
+                              {(rateLearnerStats.endpoints || []).map((ep) => (
+                                <tr key={ep.endpoint}>
+                                  <td className="p-1.5 text-sky-300 font-bold">{ep.endpoint}</td>
+                                  <td className="p-1.5 text-emerald-300 font-bold">{Number(ep.safe_rpm || 0).toFixed(1)}/min</td>
+                                  <td className="p-1.5 text-amber-300">{Number(ep.current_delay_s || 0).toFixed(2)}s</td>
+                                  <td className="p-1.5 text-slate-400">{ep.last_429_rpm ? `~${Number(ep.last_429_rpm).toFixed(0)}/min` : '—'}</td>
+                                  <td className="p-1.5 text-emerald-400">{ep.clean_streak}</td>
+                                  <td className="p-1.5 text-slate-200">{ep.total_requests}</td>
+                                  <td className="p-1.5 text-rose-400">{ep.total_429s}</td>
+                                  <td className="p-1.5 text-slate-400">{ep.ema_latency_ms ? `${ep.ema_latency_ms}ms` : '—'}</td>
+                                </tr>
+                              ))}
+                            </tbody>
+                          </table>
+                        </div>
+                        {Array.isArray(rateLearnerStats.setStats) && rateLearnerStats.setStats.length > 0 && (
+                          <div className="bg-slate-950 border border-slate-800 rounded-xl p-2.5 space-y-1.5">
+                            <div className="text-[11px] font-bold text-emerald-300">📊 Cached Set Card-Counts &amp; Run History ({rateLearnerStats.setStats.length} Sets in ETA Cache)</div>
+                            <div className="max-h-52 overflow-auto">
+                              <table className="w-full text-left text-[10.5px] font-mono whitespace-nowrap">
+                                <thead className="text-slate-400 border-b border-slate-800 sticky top-0 bg-slate-950">
+                                  <tr><th className="p-1">Set</th><th className="p-1">Total Cards</th><th className="p-1">Base</th><th className="p-1">Subsets</th><th className="p-1">Imgs DL (F/B)</th><th className="p-1">Last Run Speed</th></tr>
+                                </thead>
+                                <tbody className="divide-y divide-slate-800/60">
+                                  {rateLearnerStats.setStats.slice(0, 60).map((ss) => {
+                                    const lrEntries = Object.entries(ss.last_runs || {});
+                                    const lastRunStr = lrEntries.length > 0
+                                      ? lrEntries.map(([mk, rv]) => `${mk}: ${rv.cards_per_sec >= 1 ? `${rv.cards_per_sec}/s` : `${(rv.cards_per_sec * 60).toFixed(1)}/m`} (${fmtEta(rv.duration_sec)})`).join(' | ')
+                                      : '—';
+                                    return (
+                                      <tr key={ss.set_key}>
+                                        <td className="p-1 text-white font-sans font-semibold">{ss.set_name}</td>
+                                        <td className="p-1 text-sky-300 font-bold">{Number(ss.total_cards || 0).toLocaleString()}</td>
+                                        <td className="p-1 text-slate-300">{Number(ss.base_cards || 0).toLocaleString()}</td>
+                                        <td className="p-1 text-slate-400">{ss.total_subsets || 0}</td>
+                                        <td className="p-1 text-emerald-300">{Number(ss.fronts_downloaded || 0).toLocaleString()} / {Number(ss.backs_downloaded || 0).toLocaleString()}</td>
+                                        <td className="p-1 text-amber-300">{lastRunStr}</td>
+                                      </tr>
+                                    );
+                                  })}
+                                </tbody>
+                              </table>
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  )}
+
+                  {/* SECTION 5: LIBRARY & CHECKLISTS MAINTENANCE */}
                   <div className={`${skin.cardBg} border border-amber-500/35 rounded-2xl p-4 space-y-3`}>
                     <div>
-                      <h3 className="text-xs font-extrabold text-amber-300 uppercase tracking-wide">📚 1. Library &amp; Checklists Maintenance</h3>
+                      <h3 className="text-xs font-extrabold text-amber-300 uppercase tracking-wide">📚 5. Library &amp; Checklists Maintenance</h3>
                       <p className="text-[11px] text-slate-400">Tools for keeping Reference_Library folders, Set_Checklists CSVs, TCDB_Set_Directory.csv, and download flags accurate.</p>
                     </div>
                     <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3">
@@ -28912,10 +30330,10 @@ export default function App() {
                     </div>
                   </div>
 
-                  {/* SECTION 2: IMAGES, VISUAL CACHE & NEURAL INDEX */}
+                  {/* SECTION 6: IMAGES, VISUAL CACHE & NEURAL INDEX */}
                   <div className={`${skin.cardBg} border border-indigo-500/35 rounded-2xl p-4 space-y-3`}>
                     <div>
-                      <h3 className="text-xs font-extrabold text-indigo-300 uppercase tracking-wide">🧬 2. Images, Visual Cache &amp; Neural Index</h3>
+                      <h3 className="text-xs font-extrabold text-indigo-300 uppercase tracking-wide">🧬 6. Images, Visual Cache &amp; Neural Index</h3>
                       <p className="text-[11px] text-slate-400">Controls for DINOv2 GPU/CPU neural embeddings, visual feature caches, prototype banks, and in-place card orientation repairs.</p>
                     </div>
                     <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3">
@@ -28967,10 +30385,10 @@ export default function App() {
                     </div>
                   </div>
 
-                  {/* SECTION 3: DATABASE, INVENTORY & NAMING AUDITS */}
+                  {/* SECTION 7: DATABASE, INVENTORY & NAMING AUDITS */}
                   <div className={`${skin.cardBg} border border-emerald-500/35 rounded-2xl p-4 space-y-3`}>
                     <div>
-                      <h3 className="text-xs font-extrabold text-emerald-300 uppercase tracking-wide">🗄️ 3. Database, Inventory &amp; Naming Audits</h3>
+                      <h3 className="text-xs font-extrabold text-emerald-300 uppercase tracking-wide">🗄️ 7. Database, Inventory &amp; Naming Audits</h3>
                       <p className="text-[11px] text-slate-400">Read-only previews and atomic repairs for Inventory.csv player names and whitespace-normalized set names.</p>
                     </div>
 
@@ -29154,115 +30572,8 @@ export default function App() {
 
                   {!showMaintenanceWidget && (
                     <>
-                      {/* SECTION 4: SYSTEM DIAGNOSTICS, LOGS & PROCESS HYGIENE */}
-                      <div className={`${skin.cardBg} border border-fuchsia-500/35 rounded-2xl p-4 space-y-3`}>
-                    <div>
-                      <h3 className="text-xs font-extrabold text-fuchsia-300 uppercase tracking-wide">🔍 4. System Diagnostics, Logs &amp; Process Hygiene</h3>
-                      <p className="text-[11px] text-slate-400">Syntax verification, browser driver hygiene, API key checks, housekeeping, alert tests, and daily log access.</p>
-                    </div>
-                    <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3">
-                      {diagTools.map(renderToolCard)}
-                    </div>
-                    {devAuditResults.length > 0 && (
-                      <div className="bg-slate-950 border border-slate-800 rounded-xl p-3 text-xs font-mono space-y-1">
-                        <div className="flex items-center justify-between mb-1">
-                          <span className="text-[11px] font-bold text-sky-300">Python AST Audit Results ({devAuditResults.length} modules)</span>
-                          <button type="button" onClick={() => setDevAuditResults([])} className="text-[11px] text-slate-400 hover:text-white">✖ Clear</button>
-                        </div>
-                        {devAuditResults.map((r, i) => (
-                          <div key={i} className="flex justify-between">
-                            <span className="text-slate-300">{r.file}</span>
-                            <span className={r.ok ? 'text-emerald-400' : 'text-rose-400 font-bold'}>{r.ok ? `✅ ${r.message}` : `❌ ${r.message}`}</span>
-                          </div>
-                        ))}
-                      </div>
-                    )}
-                  </div>
-
-                  {/* SECTION 5: ADAPTIVE RATE & CARD-BASED ETA TELEMETRY */}
-                  <div className={`${skin.cardBg} border border-cyan-500/35 rounded-2xl p-4 space-y-3`}>
-                    <div className="flex flex-wrap items-start justify-between gap-2">
-                      <div className="space-y-1">
-                        <div className="flex flex-wrap items-center gap-2">
-                          <h3 className="text-xs font-extrabold text-cyan-300 uppercase tracking-wide">🧠 5. Adaptive Rate &amp; Card-Based ETA Telemetry</h3>
-                          {impactBadge('readonly')}
-                        </div>
-                        <p className="text-[11px] text-slate-400">
-                          Inspects learned per-endpoint RPM ceilings, 429 cliff history, and cached set card counts used for scrape ETA estimation. Saved Wasted 404 Probes: <span className="font-mono text-white font-bold">{(rateLearnerStats.totalSaved404Probes || 0).toLocaleString()}</span> • State: <span className="font-mono">{rateLearnerStats.stateFile || 'adaptive_rate_learner.json'}</span>
-                        </p>
-                      </div>
-                      <div className="flex items-center gap-1.5">
-                        <button
-                          type="button"
-                          onClick={() => fetch(`${NODE_API_BASE}/rate-learner`).then((r) => r.json().then((rl) => ({ ok: r.ok, status: r.status, rl }))).then(({ ok, status, rl }) => { if (!ok || rl?.success === false) { pushNotification('Rate Learner Refresh Failed', rl?.error || `HTTP ${status}`, 'DevTools', 'error'); return; } if (rl) setRateLearnerStats(rl); }).catch((err) => pushNotification('Rate Learner Refresh Failed', err?.message || 'Could not refresh rate learner telemetry.', 'DevTools', 'error'))}
-                          className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-[11px] text-sky-300 font-semibold"
-                        >
-                          🔄 Refresh (Read-Only)
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => runDevAction('reset_rate_learner', 'Rate Learner Reset')}
-                          className="px-2.5 py-1 rounded-lg bg-rose-950/80 hover:bg-rose-800 border border-rose-700 text-rose-200 text-[11px] font-bold"
-                        >
-                          ♻️ Reset Learner (Modifies State)
-                        </button>
-                      </div>
-                    </div>
-                    <div className="overflow-x-auto bg-slate-950 border border-slate-800 rounded-xl p-2">
-                      <table className="w-full text-left text-[11px] font-mono whitespace-nowrap">
-                        <thead className="text-slate-400 border-b border-slate-800">
-                          <tr><th className="p-1.5">Endpoint</th><th className="p-1.5">Learned RPM</th><th className="p-1.5">Delay (s)</th><th className="p-1.5">429 Cliff</th><th className="p-1.5">Clean Streak</th><th className="p-1.5">Requests</th><th className="p-1.5">429s</th><th className="p-1.5">Latency</th></tr>
-                        </thead>
-                        <tbody className="divide-y divide-slate-800/70">
-                          {(rateLearnerStats.endpoints || []).map((ep) => (
-                            <tr key={ep.endpoint}>
-                              <td className="p-1.5 text-sky-300 font-bold">{ep.endpoint}</td>
-                              <td className="p-1.5 text-emerald-300 font-bold">{Number(ep.safe_rpm || 0).toFixed(1)}/min</td>
-                              <td className="p-1.5 text-amber-300">{Number(ep.current_delay_s || 0).toFixed(2)}s</td>
-                              <td className="p-1.5 text-slate-400">{ep.last_429_rpm ? `~${Number(ep.last_429_rpm).toFixed(0)}/min` : '—'}</td>
-                              <td className="p-1.5 text-emerald-400">{ep.clean_streak}</td>
-                              <td className="p-1.5 text-slate-200">{ep.total_requests}</td>
-                              <td className="p-1.5 text-rose-400">{ep.total_429s}</td>
-                              <td className="p-1.5 text-slate-400">{ep.ema_latency_ms ? `${ep.ema_latency_ms}ms` : '—'}</td>
-                            </tr>
-                          ))}
-                        </tbody>
-                      </table>
-                    </div>
-                    {Array.isArray(rateLearnerStats.setStats) && rateLearnerStats.setStats.length > 0 && (
-                      <div className="bg-slate-950 border border-slate-800 rounded-xl p-2.5 space-y-1.5">
-                        <div className="text-[11px] font-bold text-emerald-300">📊 Cached Set Card-Counts &amp; Run History ({rateLearnerStats.setStats.length} Sets in ETA Cache)</div>
-                        <div className="max-h-52 overflow-auto">
-                          <table className="w-full text-left text-[10.5px] font-mono whitespace-nowrap">
-                            <thead className="text-slate-400 border-b border-slate-800 sticky top-0 bg-slate-950">
-                              <tr><th className="p-1">Set</th><th className="p-1">Total Cards</th><th className="p-1">Base</th><th className="p-1">Subsets</th><th className="p-1">Imgs DL (F/B)</th><th className="p-1">Last Run Speed</th></tr>
-                            </thead>
-                            <tbody className="divide-y divide-slate-800/60">
-                              {rateLearnerStats.setStats.slice(0, 60).map((ss) => {
-                                const lrEntries = Object.entries(ss.last_runs || {});
-                                const lastRunStr = lrEntries.length > 0
-                                  ? lrEntries.map(([mk, rv]) => `${mk}: ${rv.cards_per_sec >= 1 ? `${rv.cards_per_sec}/s` : `${(rv.cards_per_sec * 60).toFixed(1)}/m`} (${fmtEta(rv.duration_sec)})`).join(' | ')
-                                  : '—';
-                                return (
-                                  <tr key={ss.set_key}>
-                                    <td className="p-1 text-white font-sans font-semibold">{ss.set_name}</td>
-                                    <td className="p-1 text-sky-300 font-bold">{Number(ss.total_cards || 0).toLocaleString()}</td>
-                                    <td className="p-1 text-slate-300">{Number(ss.base_cards || 0).toLocaleString()}</td>
-                                    <td className="p-1 text-slate-400">{ss.total_subsets || 0}</td>
-                                    <td className="p-1 text-emerald-300">{Number(ss.fronts_downloaded || 0).toLocaleString()} / {Number(ss.backs_downloaded || 0).toLocaleString()}</td>
-                                    <td className="p-1 text-amber-300">{lastRunStr}</td>
-                                  </tr>
-                                );
-                              })}
-                            </tbody>
-                          </table>
-                        </div>
-                      </div>
-                    )}
-                  </div>
-
-                  {/* SECTION 5B: DEEP-DIVE EDITOR A/B MODE SWITCHER */}
-                  <div className={`${skin.cardBg} border border-cyan-500/35 rounded-2xl p-4 space-y-2.5`}>
+                      {/* SECTION 8: DEEP-DIVE EDITOR A/B MODE SWITCHER */}
+                      <div className={`${skin.cardBg} border border-cyan-500/35 rounded-2xl p-4 space-y-2.5`}>
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <div>
                         <h3 className="text-xs font-extrabold text-cyan-300 uppercase tracking-wide">🧪 Deep-Dive Editor A/B Mode</h3>
@@ -30523,6 +31834,52 @@ export default function App() {
           </div>
         );
       })()}
+
+      <EditSkuModal
+        open={Boolean(editSkuModalState.open)}
+        onClose={() => setEditSkuModalState((prev) => ({ ...prev, open: false }))}
+        initialOldSku={editSkuModalState.oldSku}
+        initialNewSku={editSkuModalState.newSku}
+        initialSwapConfirmed={Boolean(editSkuModalState.swapConfirmed)}
+        inventory={inventory}
+        skin={skin}
+        pushNotification={pushNotification}
+        onApplied={(res, meta) => {
+          if (Array.isArray(res?.rows)) {
+            setInventory(res.rows);
+          }
+          const oSku = String(meta?.oldSku || '').trim();
+          const nSku = String(meta?.newSku || '').trim();
+          if (oSku && nSku) {
+            setSelectedInvSkus((prev) => {
+              if (!Array.isArray(prev)) return prev;
+              if (meta?.swapped) {
+                return prev.map((sk) => (sk === oSku ? nSku : sk === nSku ? oSku : sk));
+              }
+              return prev.map((sk) => (sk === oSku ? nSku : sk));
+            });
+            setInvEditorDrafts((prev) => {
+              if (!prev || (!prev[oSku] && !prev[nSku])) return prev;
+              const cp = { ...prev };
+              if (meta?.swapped) {
+                const oldD = cp[oSku];
+                const newD = cp[nSku];
+                if (oldD) cp[nSku] = { ...oldD, SKU: nSku };
+                else delete cp[nSku];
+                if (newD) cp[oSku] = { ...newD, SKU: oSku };
+                else delete cp[oSku];
+              } else if (cp[oSku]) {
+                cp[nSku] = { ...cp[oSku], SKU: nSku };
+                delete cp[oSku];
+              }
+              return cp;
+            });
+          }
+          if (typeof refreshAllHubData === 'function') {
+            refreshAllHubData('');
+          }
+        }}
+      />
 
       {showSplitterStudio && pendingSplitterReviews.length > 0 && (
         <MultiCardSplitterReviewStudio
