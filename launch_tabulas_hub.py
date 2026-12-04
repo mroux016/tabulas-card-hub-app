@@ -2978,7 +2978,9 @@ def _forward_scope_and_fast_id_fields(payload: dict, job_payload: dict) -> dict:
 _UNDO_MEMORY_ROUTE_PREFIXES = (
     "/api/inventory/committed-batches",
     "/api/inventory/undo-commit",
+    "/api/inventory/edit-sku",
     "/api/dev/orphan-collection-images",
+    "/api/dev/inventory-audit",
     "/api/dev/memory-stats",
     "/api/dev/purge-memory",
     "/api/system/shutdown",

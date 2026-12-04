@@ -19,6 +19,13 @@ if str(_REPO_ROOT) not in sys.path:
 import Core.config as _cfg
 import Core.database as _db
 from Core.graded_cards import graded_group_key
+from Core.inventory_auditor import (
+    _index_collection_directory,
+    _resolve_runtime_paths,
+    build_card_scan_signature,
+    file_belongs_to_sku,
+    resolve_row_owned_image,
+)
 
 
 def _recompute_copy_numbers(df: pd.DataFrame) -> pd.DataFrame:
@@ -52,13 +59,17 @@ def dedupe_batch_inventory_rows(
     source_batch: str = "Penny_Sleeves_-_12022026_-_142231",
     target_set: str = "2025 Topps Stadium Club",
     apply: bool = False,
+    reviewed_dir: Optional[Path | str] = None,
 ) -> dict:
     """
     Safely inspects (dry-run by default) or deduplicates duplicate committed rows in an
     inventory CSV scoped to `(source_batch, target_set)`.
 
-    - Groups duplicate commits of the same physical card within that `(source_batch, target_set)`
-      while preserving genuine multi-copy pulls distinguished by non-empty `Source_PDF`/`Source_File`.
+    - Groups rows using the canonical 10-field card+scan signature (`build_card_scan_signature`),
+      graded slab key, and non-empty `Source_PDF`/`Source_File` provenance.
+    - Enforces strict `[SKU]` disk image ownership (`resolve_row_owned_image` / `file_belongs_to_sku`)
+      so imageless ghost rows (`1012669`–`1012734`) are cleanly separated from real imaged rows
+      (`1012450`–`1012668`) while genuine multi-copy scans that both own real disk images are protected.
     - Preserves `Print Label = "No"` if ANY duplicate row in the group was `"No"` / printed.
     - Never deletes surviving SKU image files on disk.
     - When `apply=True` and duplicates exist, writes a timestamped `.bak.csv` before atomic save
@@ -96,9 +107,9 @@ def dedupe_batch_inventory_rows(
             "print_label_no_preserved": 0,
         }
 
-    s_col = "Subset" if "Subset" in df.columns else ("Subset_Parallel" if "Subset_Parallel" in df.columns else "Subset")
-    c_col = "Card Number" if "Card Number" in df.columns else ("Card_Number" if "Card_Number" in df.columns else "Card Number")
-    reviewed_root = Path(getattr(_db, "REVIEWED_CARDS_DIR", _cfg.REVIEWED_CARDS_DIR))
+    rt = _resolve_runtime_paths(inventory_file=target_csv, reviewed_dir=reviewed_dir)
+    reviewed_root = rt["reviewed_dir"]
+    _, sku_side_map = _index_collection_directory(reviewed_root)
 
     # Determine which row indices belong to the target (source_batch, target_set) scope
     scope_indices: list[int] = []
@@ -131,7 +142,6 @@ def dedupe_batch_inventory_rows(
             "print_label_no_preserved": 0,
         }
 
-    # Check if provenance distinguishes genuine multi-copy pulls in this scope
     def _row_provenance(row_d: dict) -> str:
         for pk in ("Source_PDF", "Source_File", "Original_PDF", "PDF_File"):
             pv = str(row_d.get(pk) or "").strip()
@@ -139,37 +149,40 @@ def dedupe_batch_inventory_rows(
                 return pv.lower()
         return ""
 
-    # Group scoped indices by physical card identity (+ non-empty scan provenance if present)
+    def _owns_disk_image(idx: int) -> bool:
+        row_d = df.loc[idx].to_dict()
+        return (
+            resolve_row_owned_image(row_d, "F", reviewed_root, sku_side_map) is not None
+            or resolve_row_owned_image(row_d, "B", reviewed_root, sku_side_map) is not None
+        )
+
+    def _has_scan_telemetry(row_d: dict) -> bool:
+        return any(
+            bool(str(row_d.get(k) or "").strip())
+            for k in ("Centering_LR", "Centering_TB", "Est_PSA", "OCR_Confidence", "Template_Similarity")
+        )
+
+    # Group scoped indices by 10-field card+scan signature (+ graded key + non-empty provenance)
     groups: dict[tuple, list[int]] = defaultdict(list)
     for idx in scope_indices:
         row_d = df.loc[idx].to_dict()
-        r_set = _db.normalize_set_name(row_d.get("Set") or "")
-        r_sub = str(row_d.get(s_col) or "Base").strip() or "Base"
-        r_cnum = str(row_d.get(c_col) or "0").strip().lstrip("#") or "0"
-        r_plr = str(row_d.get("Player") or "").strip()
         prov = _row_provenance(row_d)
-        card_key = (
-            _cfg.norm(r_set),
-            _cfg.canonical_subset_key(r_sub, r_set),
-            _cfg.norm(r_cnum),
-            _cfg.norm(r_plr),
+        sig_key = (
+            build_card_scan_signature(row_d),
             graded_group_key(row_d),
             prov,
         )
-        groups[card_key].append(idx)
+        groups[sig_key].append(idx)
+
+    owned_cache: dict[int, bool] = {idx: _owns_disk_image(idx) for idx in scope_indices}
 
     def _row_score(idx: int) -> tuple[int, int, int, int]:
         row_d = df.loc[idx].to_dict()
-        r_set = _db.normalize_set_name(row_d.get("Set") or "")
-        set_dir = reviewed_root / _cfg.sanitize_filename_part(r_set)
-        front_fn = str(row_d.get("Front_File") or "").strip()
-        back_fn = str(row_d.get("Back_File") or "").strip()
-        has_disk_file = int(
-            (bool(front_fn) and (set_dir / front_fn).is_file())
-            or (bool(back_fn) and (set_dir / back_fn).is_file())
-        )
+        has_disk_file = int(owned_cache.get(idx, False))
         is_no = int(_db.resolve_print_label_value(row_d) == "No")
-        has_price = int(bool(str(row_d.get("Raw_Price") or "").strip() or str(row_d.get("Rec_Sale_Price") or "").strip()))
+        has_price = int(
+            bool(str(row_d.get("Raw_Price") or "").strip() or str(row_d.get("Rec_Sale_Price") or "").strip())
+        )
         sku_str = str(row_d.get("SKU") or "").strip()
         neg_sku = -int(sku_str) if sku_str.isdigit() else -999999999
         return (has_disk_file, is_no, has_price, neg_sku)
@@ -180,40 +193,91 @@ def dedupe_batch_inventory_rows(
     preserved_no_count = 0
     out_df = df.copy()
 
+    # Snapshot every row's resolved Print Label before mutation
+    surviving_print_label: dict[int, str] = {
+        int(idx): _db.resolve_print_label_value(out_df.loc[idx].to_dict())
+        for idx in out_df.index
+    }
+
     for _, grp_idxs in groups.items():
         if len(grp_idxs) == 1:
             kept_idx = grp_idxs[0]
             kept_skus.append(str(out_df.at[kept_idx, "SKU"]).strip() if "SKU" in out_df.columns else "")
             continue
 
-        # Pick survivor with highest quality score (disk image -> No label -> priced -> earliest SKU)
-        best_idx = max(grp_idxs, key=_row_score)
-        kept_skus.append(str(out_df.at[best_idx, "SKU"]).strip() if "SKU" in out_df.columns else "")
+        real_idxs = [i for i in grp_idxs if owned_cache.get(i, False)]
+        ghost_idxs = [i for i in grp_idxs if not owned_cache.get(i, False)]
 
-        any_no = any(_db.resolve_print_label_value(out_df.loc[i].to_dict()) == "No" for i in grp_idxs)
+        if real_idxs and ghost_idxs:
+            # Primary Stadium Club case: 1+ real imaged row(s) and 1+ imageless ghost row(s).
+            # Keep ALL real imaged rows; remove ONLY imageless ghost rows!
+            best_real_idx = max(real_idxs, key=_row_score)
+            for r_i in real_idxs:
+                kept_skus.append(str(out_df.at[r_i, "SKU"]).strip() if "SKU" in out_df.columns else "")
+
+            any_no = any(surviving_print_label.get(int(i)) == "No" for i in grp_idxs)
+            if any_no:
+                surviving_print_label[int(best_real_idx)] = "No"
+                preserved_no_count += 1
+
+            for fill_col in ("Raw_Price", "Rec_Sale_Price", "Min_Sale_Price"):
+                if fill_col in out_df.columns and not str(out_df.at[best_real_idx, fill_col] or "").strip():
+                    for g_i in ghost_idxs:
+                        cand_v = str(out_df.at[g_i, fill_col] or "").strip()
+                        if cand_v:
+                            out_df.at[best_real_idx, fill_col] = cand_v
+                            break
+
+            for g_i in ghost_idxs:
+                indices_to_drop.add(g_i)
+                if "SKU" in out_df.columns:
+                    removed_skus.append(str(out_df.at[g_i, "SKU"]).strip())
+            continue
+
+        if len(real_idxs) >= 2 and not ghost_idxs:
+            # Both rows own distinct real disk images: if they carry scan telemetry, keep both copies!
+            if any(_has_scan_telemetry(out_df.loc[i].to_dict()) for i in real_idxs):
+                for r_i in real_idxs:
+                    kept_skus.append(str(out_df.at[r_i, "SKU"]).strip() if "SKU" in out_df.columns else "")
+                continue
+
+        # Fallback for synthetic fixtures where either no disk images exist or all scan telemetry is blank
+        best_idx = max(grp_idxs, key=_row_score)
+        best_sku = str(out_df.at[best_idx, "SKU"]).strip() if "SKU" in out_df.columns else ""
+        kept_skus.append(best_sku)
+
+        any_no = any(surviving_print_label.get(int(i)) == "No" for i in grp_idxs)
         if any_no:
-            if "Print Label" not in out_df.columns:
-                out_df["Print Label"] = ""
-            if "Label_Printed" not in out_df.columns:
-                out_df["Label_Printed"] = ""
-            out_df.at[best_idx, "Print Label"] = "No"
-            out_df.at[best_idx, "Label_Printed"] = "True"
+            surviving_print_label[int(best_idx)] = "No"
             preserved_no_count += 1
 
-        # Fill blank image/price columns on survivor from duplicates if missing
         for fill_col in ("Front_File", "Back_File", "Corners_File", "Raw_Price", "Rec_Sale_Price", "Min_Sale_Price"):
             if fill_col in out_df.columns and not str(out_df.at[best_idx, fill_col] or "").strip():
                 for i in grp_idxs:
                     cand_v = str(out_df.at[i, fill_col] or "").strip()
-                    if cand_v:
-                        out_df.at[best_idx, fill_col] = cand_v
-                        break
+                    if not cand_v:
+                        continue
+                    if fill_col in ("Front_File", "Back_File", "Corners_File") and not file_belongs_to_sku(cand_v, best_sku):
+                        continue
+                    out_df.at[best_idx, fill_col] = cand_v
+                    break
 
         for i in grp_idxs:
             if i != best_idx:
                 indices_to_drop.add(i)
                 if "SKU" in out_df.columns:
                     removed_skus.append(str(out_df.at[i, "SKU"]).strip())
+
+    if "Print Label" not in out_df.columns:
+        out_df["Print Label"] = ""
+    if "Label_Printed" not in out_df.columns:
+        out_df["Label_Printed"] = ""
+    for row_i in out_df.index:
+        if row_i in indices_to_drop:
+            continue
+        pl_v = surviving_print_label.get(int(row_i), "Yes")
+        out_df.at[row_i, "Print Label"] = "No" if pl_v == "No" else "Yes"
+        out_df.at[row_i, "Label_Printed"] = "True" if pl_v == "No" else "False"
 
     out_df = out_df.drop(index=list(indices_to_drop)).reset_index(drop=True)
     out_df = _db.normalize_print_label_df(out_df)
@@ -224,14 +288,13 @@ def dedupe_batch_inventory_rows(
     backup_path_str = ""
 
     if apply and removed_count > 0:
-        ts_bak = datetime.now().strftime("%Y%m%d_%H%M%S")
-        bak_path = target_csv.with_name(f"{target_csv.stem}.{ts_bak}.bak.csv")
-        orig_bytes = target_csv.read_bytes()
-        _cfg.atomic_write_bytes(bak_path, lambda tmp_p: tmp_p.write_bytes(orig_bytes))
-        backup_path_str = str(bak_path)
-
         lock_p = target_csv.with_suffix(target_csv.suffix + ".lock")
         with _cfg.interprocess_file_lock(lock_p):
+            ts_bak = datetime.now().strftime("%Y%m%d_%H%M%S")
+            bak_path = target_csv.with_name(f"{target_csv.stem}.{ts_bak}.bak.csv")
+            orig_bytes = target_csv.read_bytes()
+            _cfg.atomic_write_bytes(bak_path, lambda tmp_p: tmp_p.write_bytes(orig_bytes))
+            backup_path_str = str(bak_path)
             _cfg.atomic_write_bytes(
                 target_csv,
                 lambda tmp_p: out_df.to_csv(tmp_p, index=False, encoding="utf-8-sig"),
@@ -262,8 +325,13 @@ def main(argv: Optional[list[str]] = None) -> int:
     )
     parser.add_argument(
         "--csv",
-        default=str(_cfg.INVENTORY_FILE),
+        default=None,
         help="Path to Inventory.csv",
+    )
+    parser.add_argument(
+        "--reviewed-dir",
+        default=None,
+        help="Optional path to _My_Collection directory",
     )
     parser.add_argument(
         "--source-batch",
@@ -290,12 +358,17 @@ def main(argv: Optional[list[str]] = None) -> int:
     )
     args = parser.parse_args(argv)
     do_apply = bool(args.apply and not args.dry_run)
+    rt = _resolve_runtime_paths(
+        inventory_file=args.csv,
+        reviewed_dir=args.reviewed_dir,
+    )
 
     res = dedupe_batch_inventory_rows(
-        csv_path=Path(args.csv),
+        csv_path=rt["inventory_file"],
         source_batch=args.source_batch,
         target_set=args.target_set,
         apply=do_apply,
+        reviewed_dir=rt["reviewed_dir"],
     )
     print(json.dumps(res, indent=2))
     return 0 if res.get("success") else 1

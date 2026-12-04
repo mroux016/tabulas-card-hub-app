@@ -12,11 +12,19 @@ import threading
 from typing import Any
 from urllib.parse import parse_qs, unquote, urlparse
 
+from Core.inventory_auditor import (
+    repair_inventory_audit,
+    run_inventory_audit,
+)
 from Core.memory_manager import (
     VALID_PURGE_MODES,
     get_memory_stats,
     purge_memory,
     shutdown_all_resources,
+)
+from Core.sku_editor import (
+    execute_edit_sku,
+    preview_edit_sku,
 )
 from Core.undo_commit import (
     VALID_ORPHAN_ACTIONS,
@@ -33,7 +41,9 @@ __version__ = "0.25.0"
 _OWNED_ROUTE_PREFIXES = (
     "/api/inventory/committed-batches",
     "/api/inventory/undo-commit",
+    "/api/inventory/edit-sku",
     "/api/dev/orphan-collection-images",
+    "/api/dev/inventory-audit",
     "/api/dev/memory-stats",
     "/api/dev/purge-memory",
     "/api/system/shutdown",
@@ -270,6 +280,99 @@ def handle_undo_memory_http_request(
                 "shutting_down": True,
                 "message": "Shutting down Tabulas Card Hub cleanly...",
             }
+
+        # 9. GET /api/dev/inventory-audit
+        if clean_route == "/api/dev/inventory-audit" and m_up == "GET":
+            res = run_inventory_audit()
+            return (200 if res.get("success") else 400), res
+
+        # 10. POST /api/dev/inventory-audit/repair
+        if clean_route == "/api/dev/inventory-audit/repair" and m_up == "POST":
+            if "dry_run" in body or "dryRun" in body:
+                raw_dry = body.get("dry_run") if "dry_run" in body else body.get("dryRun")
+                dry_run = _parse_bool(raw_dry, default=False)
+            elif query_params and _first_query_param(query_params, "dry_run", "dryRun"):
+                dry_run = _parse_bool(_first_query_param(query_params, "dry_run", "dryRun"), default=False)
+            else:
+                dry_run = False
+
+            act_str = (
+                str(body.get("action") or "").strip()
+                or _first_query_param(query_params, "action")
+                or None
+            )
+            raw_actions = body.get("actions")
+            actions_list = (
+                [str(a).strip() for a in raw_actions if str(a or "").strip()]
+                if isinstance(raw_actions, list)
+                else None
+            )
+            raw_skus = body.get("skus")
+            skus_list = (
+                [str(s).strip() for s in raw_skus if str(s or "").strip()]
+                if isinstance(raw_skus, list)
+                else None
+            )
+            raw_paths = body.get("paths")
+            paths_list = (
+                [str(p).strip() for p in raw_paths if str(p or "").strip()]
+                if isinstance(raw_paths, list)
+                else None
+            )
+            res = repair_inventory_audit(
+                action=act_str,
+                actions=actions_list,
+                dry_run=dry_run,
+                skus=skus_list,
+                paths=paths_list,
+                server_context=ctx,
+            )
+            if res.get("success"):
+                return 200, res
+            if res.get("locked"):
+                return 409, res
+            return 400, res
+
+        # 11. POST (or GET) /api/inventory/edit-sku/preview
+        if clean_route == "/api/inventory/edit-sku/preview" and m_up in ("POST", "GET"):
+            old_sku = (
+                str(body.get("old_sku") or body.get("oldSku") or "").strip()
+                or _first_query_param(query_params, "old_sku", "oldSku")
+            )
+            new_sku = (
+                str(body.get("new_sku") or body.get("newSku") or "").strip()
+                or _first_query_param(query_params, "new_sku", "newSku")
+            )
+            mode = (
+                str(body.get("mode") or "").strip().lower()
+                or _first_query_param(query_params, "mode").lower()
+                or "auto"
+            )
+            res = preview_edit_sku(old_sku=old_sku, new_sku=new_sku, mode=mode)
+            status_code = 200 if res.get("success") else int(res.get("status_code") or 400)
+            return status_code, res
+
+        # 12. POST /api/inventory/edit-sku
+        if clean_route == "/api/inventory/edit-sku" and m_up == "POST":
+            old_sku = str(body.get("old_sku") or body.get("oldSku") or "").strip()
+            new_sku = str(body.get("new_sku") or body.get("newSku") or "").strip()
+            mode = str(body.get("mode") or "reassign").strip().lower() or "reassign"
+            allow_swap = _parse_bool(
+                body.get("allow_swap") if "allow_swap" in body else body.get("allowSwap"),
+                default=False,
+            )
+            res = execute_edit_sku(
+                old_sku=old_sku,
+                new_sku=new_sku,
+                mode=mode,
+                allow_swap=allow_swap,
+                server_context=ctx,
+            )
+            if res.get("success"):
+                return 200, res
+            if res.get("status_code") == 409 or res.get("collision") or res.get("locked"):
+                return 409, res
+            return int(res.get("status_code") or 400), res
 
         return 404, {
             "ok": False,
