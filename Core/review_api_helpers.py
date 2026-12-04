@@ -69,49 +69,113 @@ _IDENTITY_FIELDS: frozenset[str] = frozenset({
 })
 
 
+_MANIFEST_MEM_CACHE_LOCK = threading.Lock()
+_MANIFEST_MEM_CACHE: dict[str, tuple[int, int, list[str], list[dict[str, str]]]] = {}
+_ITEMS_META_MEM_CACHE: dict[str, tuple[int, int, dict[str, dict]]] = {}
+
+
 def load_batch_items_metadata(b_dir: Path) -> dict[str, dict]:
-    """Load `batch_items_metadata.json` as a normalized `{sku: dict}` mapping."""
+    """Load `batch_items_metadata.json` as a normalized `{sku: dict}` mapping with mtime+size RAM cache."""
     meta_path = b_dir / "batch_items_metadata.json"
-    if not meta_path.is_file():
+    try:
+        st = meta_path.stat()
+    except OSError:
         return {}
+    key = str(meta_path)
+    with _MANIFEST_MEM_CACHE_LOCK:
+        cached = _ITEMS_META_MEM_CACHE.get(key)
+        if cached is not None and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
+            return {k: dict(v) for k, v in cached[2].items()}
     try:
         raw_meta = json.loads(meta_path.read_text(encoding="utf-8-sig"))
         if isinstance(raw_meta, dict):
-            return {str(k).strip(): dict(v) for k, v in raw_meta.items() if isinstance(v, dict)}
+            parsed = {str(k).strip(): dict(v) for k, v in raw_meta.items() if isinstance(v, dict)}
+            with _MANIFEST_MEM_CACHE_LOCK:
+                if len(_ITEMS_META_MEM_CACHE) > 64:
+                    _ITEMS_META_MEM_CACHE.clear()
+                _ITEMS_META_MEM_CACHE[key] = (st.st_mtime_ns, st.st_size, {k: dict(v) for k, v in parsed.items()})
+            return parsed
     except Exception:
         pass
     return {}
 
 
+def _fast_locked_write_bytes(target: Path, data: bytes) -> None:
+    """
+    Fastest locked file writer on Windows NTFS (<0.5ms): writes in-place under `_get_batch_lock`
+    when `target` already exists (avoiding Windows Defender `MoveFileExW` / `.tmp` scan latency),
+    falling back to atomic temp-file + `os.replace` when creating or on lock contention.
+    """
+    with _get_batch_lock(target.parent):
+        if target.exists():
+            try:
+                with open(target, "r+b") as fh:
+                    fh.seek(0)
+                    fh.write(data)
+                    fh.truncate()
+                return
+            except (PermissionError, OSError):
+                pass
+        _fast_atomic_write_bytes(target, data)
+
+
 def _fast_atomic_write_bytes(target: Path, data: bytes) -> None:
     """Fast single-write + `os.replace` atomic writer for already-existing batch directories."""
     tmp_p = target.with_name(f"{target.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    replaced = False
     try:
         with open(tmp_p, "wb") as fh:
             fh.write(data)
         os.replace(tmp_p, target)
+        replaced = True
     except (PermissionError, OSError):
         atomic_write_bytes(target, lambda p: p.write_bytes(data))
     finally:
-        try:
-            tmp_p.unlink()
-        except OSError:
-            pass
+        if not replaced:
+            try:
+                tmp_p.unlink()
+            except OSError:
+                pass
 
 
 def save_batch_items_metadata(b_dir: Path, items_meta: dict[str, dict]) -> None:
-    """Atomically write `batch_items_metadata.json`."""
+    """Write `batch_items_metadata.json` under per-batch lock and refresh RAM cache."""
     meta_path = b_dir / "batch_items_metadata.json"
-    payload_bytes = json.dumps(items_meta, indent=2, default=str).encode("utf-8")
-    _fast_atomic_write_bytes(meta_path, payload_bytes)
+    payload_bytes = json.dumps(items_meta, separators=(",", ":"), default=str).encode("utf-8")
+    _fast_locked_write_bytes(meta_path, payload_bytes)
+    try:
+        st = meta_path.stat()
+        with _MANIFEST_MEM_CACHE_LOCK:
+            _ITEMS_META_MEM_CACHE[str(meta_path)] = (
+                st.st_mtime_ns,
+                st.st_size,
+                {str(k): dict(v) for k, v in items_meta.items() if isinstance(v, dict)},
+            )
+    except OSError:
+        pass
 
 
 def read_manifest_csv_rows(man_p: Path) -> tuple[list[str], list[dict[str, str]]]:
-    """Fast stdlib CSV reader for `Batch_Inventory_Manifest.csv` (~0.3ms)."""
+    """Fast stdlib CSV reader for `Batch_Inventory_Manifest.csv` with mtime+size RAM cache."""
+    key = str(man_p)
+    try:
+        st = man_p.stat()
+    except OSError:
+        st = None
+    if st is not None:
+        with _MANIFEST_MEM_CACHE_LOCK:
+            cached = _MANIFEST_MEM_CACHE.get(key)
+            if cached is not None and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
+                return list(cached[2]), [dict(r) for r in cached[3]]
     with open(man_p, "r", encoding="utf-8-sig", newline="") as fh:
         reader = csv.DictReader(fh)
         fieldnames = list(reader.fieldnames or [])
         rows = [{k: ("" if v is None else str(v)) for k, v in r.items() if k is not None} for r in reader]
+    if st is not None:
+        with _MANIFEST_MEM_CACHE_LOCK:
+            if len(_MANIFEST_MEM_CACHE) > 64:
+                _MANIFEST_MEM_CACHE.clear()
+            _MANIFEST_MEM_CACHE[key] = (st.st_mtime_ns, st.st_size, list(fieldnames), [dict(r) for r in rows])
     return fieldnames, rows
 
 
@@ -230,14 +294,24 @@ def _get_batch_lock(b_dir: Path) -> threading.RLock:
 
 
 def write_manifest_csv_rows(man_p: Path, fieldnames: list[str], rows: list[dict[str, Any]]) -> None:
-    """Fast atomic CSV writer for `Batch_Inventory_Manifest.csv`."""
+    """Fast locked CSV writer for `Batch_Inventory_Manifest.csv` with RAM cache refresh."""
     buf = io.StringIO()
     writer = csv.DictWriter(buf, fieldnames=fieldnames, extrasaction="ignore")
     writer.writeheader()
     writer.writerows(rows)
     data = buf.getvalue().encode("utf-8-sig")
-    with _get_batch_lock(man_p.parent):
-        _fast_atomic_write_bytes(man_p, data)
+    _fast_locked_write_bytes(man_p, data)
+    try:
+        st = man_p.stat()
+        with _MANIFEST_MEM_CACHE_LOCK:
+            _MANIFEST_MEM_CACHE[str(man_p)] = (
+                st.st_mtime_ns,
+                st.st_size,
+                list(fieldnames),
+                [{k: ("" if v is None else str(v)) for k, v in r.items() if k in fieldnames} for r in rows],
+            )
+    except OSError:
+        pass
 
 
 def hydrate_card_dict(row: dict[str, Any], b_name: str, m_entry: Optional[dict[str, Any]]) -> dict[str, Any]:

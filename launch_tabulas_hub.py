@@ -195,13 +195,23 @@ def request_clean_server_restart(
             open_window=open_window,
             script_path=script_path,
         )
+        child_env = os.environ.copy()
+        child_env["PYTHONIOENCODING"] = "utf-8"
+        child_env["PYTHONUTF8"] = "1"
         kwargs: dict = {
             "cwd": str(HUB_DIR),
+            "env": child_env,
             "close_fds": True,
+            "stdin": subprocess.DEVNULL,
         }
-        create_new_group = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
-        if create_new_group:
-            kwargs["creationflags"] = create_new_group
+        if not open_window:
+            kwargs["stdout"] = subprocess.DEVNULL
+            kwargs["stderr"] = subprocess.DEVNULL
+        cflags = int(getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0))
+        if not open_window and sys.platform.startswith("win"):
+            cflags |= int(getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000))
+        if cflags:
+            kwargs["creationflags"] = cflags
         subprocess.Popen(cmd, **kwargs)
 
     do_spawn = spawn_fn or _default_spawn
@@ -291,21 +301,34 @@ from Core.config import (
 )
 
 
-def _log_ui_action_to_file(category: str, title: str, message: str = ""):
-    """Auto-appends UI/API actions into `C:\\Tabulas Card Hub\\Logs\\Logs\\YYYYMMDD\\YYYYMMDD_ui_actions.log` and Master Log."""
+def _write_ui_action_sync(ui_log: Path, line_str: str, category: str, title: str, message: str, logs_root: Path | None) -> None:
     try:
-        from datetime import datetime
-        day_dir = get_daily_log_dir()
-        ui_log = day_dir / f"{datetime.now().strftime('%Y%m%d')}_ui_actions.log"
-        ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        ui_log.parent.mkdir(parents=True, exist_ok=True)
         with open(ui_log, "a", encoding="utf-8") as f:
-            f.write(f"[{ts}] [{category}] {title} — {message}\n")
+            f.write(line_str)
     except Exception:
         pass
     try:
         from Core.master_logger import log_ui_action
 
-        log_ui_action(f"{category}: {title}", details={"message": message} if message else None)
+        log_ui_action(f"{category}: {title}", details={"message": message} if message else None, logs_root=logs_root)
+    except Exception:
+        pass
+
+
+def _log_ui_action_to_file(category: str, title: str, message: str = ""):
+    """Auto-appends UI/API actions into `<DAILY_LOGS_ROOT>/YYYYMMDD/YYYYMMDD_ui_actions.log` and Master Log asynchronously."""
+    try:
+        import Core.config as _cfg
+        from datetime import datetime
+        from Core.master_logger import enqueue_async_log_call
+
+        day_dir = get_daily_log_dir()
+        now_dt = datetime.now()
+        ui_log = day_dir / f"{now_dt.strftime('%Y%m%d')}_ui_actions.log"
+        line_str = f"[{now_dt.strftime('%Y-%m-%d %H:%M:%S')}] [{category}] {title} — {message}\n"
+        logs_root = Path(getattr(_cfg, "DAILY_LOGS_ROOT", DAILY_LOGS_ROOT))
+        enqueue_async_log_call(_write_ui_action_sync, ui_log, line_str, category, title, message, logs_root)
     except Exception:
         pass
 
@@ -355,17 +378,35 @@ def _log_http_access_safe(
     query: str = "",
 ) -> None:
     try:
-        from Core.master_logger import log_http_access
+        import Core.config as _cfg
+        from Core.master_logger import enqueue_async_log_call, log_http_access
 
-        log_http_access(
-            method,
-            path,
-            int(status),
-            float(duration_ms),
-            error_payload=error_payload,
-            client_ip=client_ip,
-            query=query,
-        )
+        logs_root = Path(getattr(_cfg, "DAILY_LOGS_ROOT", DAILY_LOGS_ROOT))
+        st_code = int(status)
+        dur_f = float(duration_ms)
+        if st_code >= 400:
+            log_http_access(
+                method,
+                path,
+                st_code,
+                dur_f,
+                error_payload=error_payload,
+                client_ip=client_ip,
+                query=query,
+                logs_root=logs_root,
+            )
+        else:
+            enqueue_async_log_call(
+                log_http_access,
+                method,
+                path,
+                st_code,
+                dur_f,
+                error_payload=error_payload,
+                client_ip=client_ip,
+                query=query,
+                logs_root=logs_root,
+            )
     except Exception:
         pass
 
@@ -469,6 +510,95 @@ def _build_vendor_script_tags() -> str:
         else:
             tags.append(f'  <script {xo}src="{cdn}"></script>')
     return "\n".join(tags)
+
+
+def _warm_vendor_scripts_cache(
+    target_dir: Path | None = None,
+    *,
+    http_get=None,
+    timeout: float = 8.0,
+) -> dict:
+    """
+    Downloads missing React / ReactDOM / Babel vendor bundles into `CACHE_SYSTEM_DIR / "vendor_js"`
+    atomically so subsequent page loads serve `/api/vendor/<filename>` locally with ETag caching.
+    """
+    import Core.config as _cfg
+
+    dest_dir = Path(target_dir) if target_dir is not None else (
+        Path(getattr(_cfg, "CACHE_SYSTEM_DIR", CACHE_SYSTEM_DIR)) / "vendor_js"
+    )
+    if http_get is None:
+        try:
+            import requests
+
+            http_get = requests.get
+        except Exception:
+            return {"ok": False, "downloaded": [], "cached": [], "errors": {"requests": "unavailable"}}
+
+    downloaded: list[str] = []
+    already_cached: list[str] = []
+    errors: dict[str, str] = {}
+
+    for fname, meta in _VENDOR_SCRIPT_MAP.items():
+        if target_dir is None and _find_cached_vendor_script(fname) is not None:
+            already_cached.append(fname)
+            continue
+        dest_file = dest_dir / fname
+        try:
+            if dest_file.is_file() and dest_file.stat().st_size > 0:
+                already_cached.append(fname)
+                continue
+        except OSError:
+            pass
+        try:
+            dest_dir.mkdir(parents=True, exist_ok=True)
+            resp = http_get(
+                meta["cdn_url"],
+                headers={"User-Agent": "TabulasCardHub/1.0"},
+                timeout=timeout,
+            )
+            status_code = int(getattr(resp, "status_code", 0) or 0)
+            body = getattr(resp, "content", None)
+            if body is None:
+                body = str(getattr(resp, "text", "") or "").encode("utf-8")
+            if status_code == 200 and body and len(body) > 256:
+                tmp_file = dest_dir / f".{fname}.{os.getpid()}.{threading.get_ident()}.tmp"
+                tmp_file.write_bytes(body)
+                os.replace(str(tmp_file), str(dest_file))
+                downloaded.append(fname)
+            else:
+                errors[fname] = f"HTTP {status_code} ({len(body or b'')} bytes)"
+        except Exception as exc:
+            errors[fname] = str(exc)
+
+    return {
+        "ok": len(errors) == 0,
+        "downloaded": downloaded,
+        "cached": already_cached,
+        "errors": errors,
+        "target_dir": str(dest_dir),
+    }
+
+
+def _start_background_vendor_js_prewarm():
+    """Spawns a non-blocking daemon thread to warm missing vendor JS bundles in `Cache/System/vendor_js`."""
+    if os.environ.get("TABULAS_DISABLE_VENDOR_PREWARM", "").strip().lower() in ("1", "true", "yes"):
+        return
+    if "PYTEST_CURRENT_TEST" in os.environ:
+        return
+    if all(_find_cached_vendor_script(fname) is not None for fname in _VENDOR_SCRIPT_MAP):
+        return
+
+    def _vendor_worker():
+        try:
+            res = _warm_vendor_scripts_cache()
+            dl = res.get("downloaded") or []
+            if dl:
+                print(f"  [VENDOR]  Cached {len(dl)} local UI bundle(s): {', '.join(dl)}", flush=True)
+        except Exception:
+            pass
+
+    threading.Thread(target=_vendor_worker, name="tabulas-vendor-js-prewarm", daemon=True).start()
 
 
 _REVISION_LOCK = threading.Lock()
@@ -1500,7 +1630,7 @@ def _start_background_proxy_bootstrap():
 
 
 def _expand_sku_tokens(raw_skus: list[str]) -> list[str]:
-    """Expands SKU tokens and ranges (e.g. '1000001-1000005') into a deduplicated SKU list."""
+    """Expands SKU tokens and ranges (e.g. '0000101-0000106', '1000001-1000005') preserving zero-padding."""
     out: list[str] = []
     seen: set[str] = set()
     for raw_tok in raw_skus or []:
@@ -1510,18 +1640,26 @@ def _expand_sku_tokens(raw_skus: list[str]) -> list[str]:
                 continue
             if "-" in t_c:
                 p1, p2 = t_c.split("-", 1)
-                if p1.strip().isdigit() and p2.strip().isdigit():
-                    s_i, e_i = int(p1.strip()), int(p2.strip())
+                p1_s, p2_s = p1.strip(), p2.strip()
+                if p1_s.isdigit() and p2_s.isdigit():
+                    s_i, e_i = int(p1_s), int(p2_s)
                     lo, hi = min(s_i, e_i), min(max(s_i, e_i), min(s_i, e_i) + 5000)
+                    has_pad = p1_s.startswith("0") or p2_s.startswith("0") or hi >= 1000000
+                    pad_w = max(len(p1_s), len(p2_s), 7 if hi >= 1000000 else 0) if has_pad else 0
                     for n_i in range(lo, hi + 1):
-                        sku_s = f"{n_i:07d}" if n_i >= 1000000 else str(n_i)
+                        sku_s = f"{n_i:0{pad_w}d}" if pad_w > 0 else str(n_i)
                         if sku_s not in seen:
                             seen.add(sku_s)
                             out.append(sku_s)
                     continue
             if t_c.isdigit():
                 n_i = int(t_c)
-                t_c = f"{n_i:07d}" if n_i >= 1000000 else str(n_i)
+                if t_c.startswith("0"):
+                    t_c = t_c.zfill(max(len(t_c), 7 if n_i >= 1000000 else len(t_c)))
+                elif n_i >= 1000000:
+                    t_c = f"{n_i:07d}"
+                else:
+                    t_c = str(n_i)
             if t_c not in seen:
                 seen.add(t_c)
                 out.append(t_c)
@@ -1637,6 +1775,13 @@ def run_health_check() -> bool:
     except Exception as e:
         print(f"  [SYSTEM]  Startup maintenance skipped: {e}")
 
+    def _resolve_code_path(rel_p: str) -> Path:
+        for root_c in (APP_DIR, HUB_DIR, _SCRIPT_DIR):
+            cand = root_c / rel_p
+            if cand.exists():
+                return cand
+        return APP_DIR / rel_p
+
     checks = [
         ("Master Inventory CSV", INVENTORY_FILE, False),
         ("Expenses Ledger CSV", EXPENSES_CSV_FILE, False),
@@ -1650,9 +1795,9 @@ def run_health_check() -> bool:
         ("My Collection (_Cards)", REVIEWED_CARDS_DIR, True),
         ("Reference Library", SET_LIBRARY_DIR, True),
         ("Unified Archive Vault", ARCHIVE_DIR, True),
-        ("Core Python Engine", APP_DIR / "Core" / "config.py", False),
-        ("CLI Background Worker", APP_DIR / "cli.py", False),
-        ("Unified React UI", APP_DIR / "App.jsx", False),
+        ("Core Python Engine", _resolve_code_path("Core/config.py"), False),
+        ("CLI Background Worker", _resolve_code_path("cli.py"), False),
+        ("Unified React UI", _resolve_code_path("App.jsx"), False),
     ]
     for label, path, shallow_dir_count in checks:
         if path.exists():
@@ -3417,6 +3562,7 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
             self.send_header("Access-Control-Allow-Origin", "*")
             self.send_header("Access-Control-Expose-Headers", "ETag, X-Tabulas-Revision")
             self.send_header("Cache-Control", "no-cache")
+            self.send_header("Content-Length", "0")
             self.end_headers()
             self.wfile.flush()
         except Exception as exc:
@@ -3597,8 +3743,13 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
 
         if route == "/favicon.ico":
             self._last_http_status = 204
-            self.send_response(204)
-            self.end_headers()
+            try:
+                self.send_response(204)
+                self.end_headers()
+                self.wfile.flush()
+            except Exception as exc:
+                if not _is_benign_socket_disconnect(exc):
+                    raise
             return
 
         if route.startswith("/api/vendor/"):
@@ -3635,12 +3786,18 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
             _script_jsx = Path(__file__).resolve().parent / "App.jsx"
             jsx_path = _script_jsx if _script_jsx.exists() else ((APP_DIR / "App.jsx") if (APP_DIR / "App.jsx").exists() else (HUB_DIR / "App.jsx"))
             body = _build_tabulas_react_html_v2(jsx_path).encode("utf-8")
-            self.send_response(200)
-            self.send_header("Content-Type", "text/html; charset=utf-8")
-            self.send_header("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
+            self._last_http_status = 200
+            try:
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                self.wfile.flush()
+            except Exception as exc:
+                if not _is_benign_socket_disconnect(exc):
+                    raise
             return
 
         if route.startswith("/static/cards/"):
@@ -5029,6 +5186,18 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                         payload = json.loads(raw_body)
                     except Exception:
                         self._send_json({"success": False, "error": "Invalid JSON body"}, status=400)
+                        return
+                    _list_ok_routes = {
+                        "/api/inventory",
+                        "/api/config/tracked-sets",
+                        "/api/config/set-cart",
+                        "/api/schedules",
+                    }
+                    if not isinstance(payload, dict) and not (isinstance(payload, list) and route in _list_ok_routes):
+                        self._send_json(
+                            {"ok": False, "success": False, "error": "Invalid JSON object payload"},
+                            status=400,
+                        )
                         return
                 else:
                     payload = {}
@@ -7662,15 +7831,20 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                 else:
                     unprinted_df = scoped_inv[pl_yes_mask].copy()
 
+                reprint_match_set = set(reprint_skus)
+                for _rs in reprint_skus:
+                    if _rs.isdigit():
+                        reprint_match_set.add(_rs.zfill(7))
+                        reprint_match_set.add(str(int(_rs)))
                 if reprint_mode == "intake_batch_all":
                     target_df = scoped_inv.copy()
                 elif reprint_mode == "reprint_only" and reprint_skus:
-                    target_df = inv_df[inv_df["SKU"].isin(reprint_skus)].copy()
+                    target_df = inv_df[inv_df["SKU"].isin(reprint_match_set)].copy()
                 elif reprint_mode == "append_reprints" and reprint_skus:
-                    reprint_df = inv_df[inv_df["SKU"].isin(reprint_skus)].copy()
+                    reprint_df = inv_df[inv_df["SKU"].isin(reprint_match_set)].copy()
                     target_df = pd.concat([unprinted_df, reprint_df], ignore_index=True).drop_duplicates(subset=["SKU"], keep="first")
                 elif reprint_skus:
-                    target_df = inv_df[inv_df["SKU"].isin(reprint_skus)].copy()
+                    target_df = inv_df[inv_df["SKU"].isin(reprint_match_set)].copy()
                 else:
                     target_df = unprinted_df
 
@@ -9409,6 +9583,9 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
             except Exception:
                 self._send_json({"success": False, "error": "Invalid JSON body"}, status=400)
                 return
+            if not isinstance(payload, dict):
+                self._send_json({"ok": False, "success": False, "error": "Invalid JSON object payload"}, status=400)
+                return
 
         if route.startswith("/api/scope-filters"):
             try:
@@ -9513,8 +9690,9 @@ def launch_zero_node_python_react_server(port: int = 5000, force_browser: bool =
         },
     )
 
-    # Pre-warm Master Checklist, Set Directory & Inventory caches asynchronously while window opens
+    # Pre-warm Master Checklist, Set Directory, Inventory & Vendor JS caches asynchronously while window opens
     _start_background_cache_prewarm()
+    _start_background_vendor_js_prewarm()
     _start_background_proxy_bootstrap()
     try:
         from Core.memory_manager import register_graceful_shutdown_hooks
@@ -9639,7 +9817,11 @@ def main():
     if not run_health_check():
         sys.exit(1)
     if args.check_only:
-        cli_p = (APP_DIR / "cli.py") if (APP_DIR / "cli.py").exists() else (HUB_DIR / "cli.py")
+        cli_p = (
+            (APP_DIR / "cli.py")
+            if (APP_DIR / "cli.py").exists()
+            else ((HUB_DIR / "cli.py") if (HUB_DIR / "cli.py").exists() else (_SCRIPT_DIR / "cli.py"))
+        )
         subprocess.run([sys.executable, str(cli_p), "--version"], cwd=str(HUB_DIR))
         return
     launch_zero_node_python_react_server(

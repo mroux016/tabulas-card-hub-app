@@ -635,3 +635,46 @@ def test_dedupe_stadium_club_batch_209_to_143_dry_run_and_apply(sandbox_env: dic
     # Unrelated batch row preserved and Copy_Number re-synced cleanly
     other_row = after_df[after_df["SKU"] == "1000999"].iloc[0]
     assert other_row["Copy_Number"] == "2"
+
+
+def test_zero_padded_sub_million_skus_print_label_and_expand_tokens(sandbox_env):
+    import Core.database as db
+    import launch_tabulas_hub as hub
+
+    # 1. `_expand_sku_tokens` preserves leading zeros on single tokens and ranges < 1,000,000
+    assert hub._expand_sku_tokens(["0000101"]) == ["0000101"]
+    assert hub._expand_sku_tokens(["0000101-0000106"]) == [
+        "0000101", "0000102", "0000103", "0000104", "0000105", "0000106"
+    ]
+    assert hub._expand_sku_tokens(["1000001-1000003"]) == ["1000001", "1000002", "1000003"]
+
+    # 2. `POST /api/labels/set-print-label` updates zero-padded 7-digit SKUs (`0000101..0000106`) cleanly
+    seed_rows = [
+        {
+            "SKU": f"000010{i}",
+            "Status": "In Stock",
+            "Set": "2025 Topps Series 1",
+            "Subset": "Base",
+            "Card Number": str(i),
+            "Player": f"Player {i}",
+            "Print Label": "Yes",
+            "Label_Printed": "False",
+            "Is_Graded": "False",
+        }
+        for i in range(1, 7)
+    ]
+    db.save_inventory_df(pd.DataFrame(seed_rows))
+
+    st1, res1 = _invoke_handler("POST", "/api/labels/set-print-label", {"print_label": "No", "skus": ["0000101"]})
+    assert st1 == 200 and res1["success"] is True and res1["updatedCount"] == 1
+    assert db.load_inventory_df().set_index("SKU").loc["0000101", "Print Label"] == "No"
+
+    st2, res2 = _invoke_handler("POST", "/api/labels/set-print-label", {"print_label": "No", "skus": ["0000101-0000106"]})
+    assert st2 == 200 and res2["success"] is True and res2["updatedCount"] == 6
+    assert (db.load_inventory_df()["Print Label"] == "No").all()
+
+    # Unpadded numeric token ("102") also matches canonical "0000102" via database.set_inventory_print_label
+    st3, res3 = _invoke_handler("POST", "/api/labels/set-print-label", {"print_label": "Yes", "skus": ["102"]})
+    assert st3 == 200 and res3["success"] is True and res3["updatedCount"] == 1
+    assert db.load_inventory_df().set_index("SKU").loc["0000102", "Print Label"] == "Yes"
+

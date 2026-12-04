@@ -730,8 +730,8 @@ def fast_prepare_card_pair_for_id(
 
         ocr_blob_str: Optional[str] = None
         if isinstance(ocr_bundle, dict):
-            # Pick ONLY the first non-empty OCR text representation so aliases never double-count!
-            for k_lines in ("full_lines", "lines", "ocr_lines"):
+            # Pick ONLY single-pass back OCR lines (never multi-crop `full_lines`) so zoom crops never double-count!
+            for k_lines in ("back_single_pass_lines", "lines", "ocr_lines"):
                 v_lines = ocr_bundle.get(k_lines)
                 if isinstance(v_lines, (list, tuple)):
                     cleaned_lines = [str(x).strip() for x in v_lines if str(x or "").strip()]
@@ -739,14 +739,14 @@ def fast_prepare_card_pair_for_id(
                         ocr_blob_str = "\n".join(cleaned_lines)
                         break
             if not ocr_blob_str:
-                for k_txt in ("raw_text", "full_text", "text"):
+                for k_txt in ("raw_text", "text"):
                     v_txt = ocr_bundle.get(k_txt)
                     if isinstance(v_txt, str) and v_txt.strip():
                         ocr_blob_str = v_txt.strip()
                         break
         multifeed_res = detect_multifeed_pair(
-            f_crop_raw,
-            b_crop_raw,
+            f_up_work,
+            b_up_work,
             batch_holder_hint=holder_type,
             back_ocr_text=ocr_blob_str,
         )

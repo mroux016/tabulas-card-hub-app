@@ -855,3 +855,67 @@ def test_worker_log_filename_w_slot_pid_queue_events_log_and_commit_delegation(m
     cli.run_background_job_from_file(commit_payload_file)
     assert delegated["batch_names"] == ["Batch_A", "Batch_B"]
     assert delegated["kwargs"]["move_images"] is True
+
+
+def test_fast_ingest_prep_single_card_cmp_zero_false_positive_and_dir_aliases(monkeypatch, tmp_path):
+    import io
+    import Core.fast_ingest_prep as fip
+    import Core.scraper_engine as se
+    import Core.vision_grader as vg
+    import launch_tabulas_hub as hub
+
+    paths = _configure_isolated_sandbox_paths(monkeypatch, tmp_path)
+
+    # 1. Single card with CMP code + copyright line repeated across header/full/footer zooms must NOT false-positive as multifeed
+    f_im = Image.new("RGB", (600, 840), (35, 95, 185))
+    b_im = Image.new("RGB", (600, 840), (242, 242, 240))
+    ocr_det = [
+        {"text": "2025 TOPPS SERIES 1", "conf": 0.99, "bw": 220, "bh": 22, "cy": 0.10},
+        {"text": "#25 MOOKIE BETTS", "conf": 0.99, "bw": 180, "bh": 22, "cy": 0.16},
+        {"text": "YR TM G AB HR RBI AVG MAJ. LEA. TOTALS", "conf": 0.98, "bw": 250, "bh": 18, "cy": 0.35},
+        {"text": "© 2025 THE TOPPS COMPANY, INC. OFFICIALLY LICENSED CMP098501", "conf": 0.99, "bw": 260, "bh": 16, "cy": 0.90},
+    ]
+    monkeypatch.setattr(vg, "_run_rapidocr_detailed", lambda _im: ocr_det)
+    monkeypatch.setattr(vg, "_run_rapidocr_lines", lambda _im: [d["text"] for d in ocr_det])
+
+    prep = fip.fast_prepare_card_pair_for_id(
+        f_im,
+        b_im,
+        holder_type="penny_sleeve",
+        scan_feed="fanfold_0deg",
+        source_unit_type="png_pair",
+        source_files=["PS_0001_F.png", "PS_0001_B.png"],
+        batch_name="SingleCardCMPBatch",
+    )
+    assert prep.multifeed_check.get("is_multifeed") is False, f"False positive multifeed on single card CMP: {prep.multifeed_check}"
+    assert prep.ocr_bundle.get("back_single_pass_lines")
+
+    # 2. `TCDB_Set_Directory.csv` with `"Set Name"` / `"URL"` header aliases loads cleanly and never wipes CSV
+    dir_csv = tmp_path / "TCDB_Set_Directory.csv"
+    dir_csv.write_text(
+        "SID,Year,Sport,Set Name,URL\n"
+        "450001,2025,Baseball,2025 Topps Series 1,https://www.tcdb.com/ViewSet.cfm/sid/450001\n",
+        encoding="utf-8-sig",
+    )
+    monkeypatch.setattr(se, "MASTER_DIRECTORY_FILE", dir_csv)
+    monkeypatch.setattr(se, "TRACKING_FILE", tmp_path / "empty_tracked.json")
+    df_dir = se.load_tcdb_master_directory()
+    assert len(df_dir) == 1
+    assert df_dir.iloc[0]["Set_Name"] == "2025 Topps Series 1"
+    assert "450001" in df_dir.iloc[0]["TCDB_URL"]
+
+    # 3. Non-dict JSON body on POST `/api/batches/update` returns `400 Bad Request` (not `404`)
+    raw_arr = b"[1, 2, 3]"
+    h = hub._TabulasPythonApiAndReactHandler.__new__(hub._TabulasPythonApiAndReactHandler)
+    h.path = "/api/batches/update"
+    h.command = "POST"
+    h.client_address = ("127.0.0.1", 55555)
+    h.headers = {"Content-Length": str(len(raw_arr)), "Content-Type": "application/json"}
+    h.rfile = io.BytesIO(raw_arr)
+    h.wfile = io.BytesIO()
+    captured = {}
+    h._send_json = lambda data, status=200, **_kw: captured.update({"status": status, "data": data})
+    h.do_POST()
+    assert captured["status"] == 400
+    assert "Invalid JSON object payload" in str(captured["data"].get("error", ""))
+

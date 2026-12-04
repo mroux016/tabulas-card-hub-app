@@ -978,7 +978,15 @@ def set_inventory_print_label(
     else:
         raise ValueError(f"Invalid print_label value '{print_label}'; expected 'Yes' or 'No'.")
 
-    sku_set = {str(s).strip() for s in (skus or []) if str(s or "").strip()}
+    sku_set: set[str] = set()
+    for s in (skus or []):
+        s_clean = str(s or "").strip()
+        if not s_clean:
+            continue
+        sku_set.add(s_clean)
+        if s_clean.isdigit():
+            sku_set.add(s_clean.zfill(7))
+            sku_set.add(str(int(s_clean)))
 
     def _parse_opt_int(val) -> Optional[int]:
         if val is None or str(val).strip() == "":

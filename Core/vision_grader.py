@@ -3520,6 +3520,7 @@ def extract_back_ocr_and_orient(
     # Return the truly upright back image (landscape when back is landscape, portrait when portrait!)
     return best_text_img, {
         "full_lines": hdr_norm + best_text_lines + ftr_lines,
+        "back_single_pass_lines": list(best_text_lines),
         "header_norm": hdr_norm,
         "header_inv": hdr_inv,
         "corner_zoom": corner_lines,
@@ -4059,6 +4060,7 @@ def orient_scan_back_upright(
 
     ocr_bundle = {
         "full_lines": hdr_norm + best_lines + ftr_lines,
+        "back_single_pass_lines": list(best_lines),
         "header_norm": hdr_norm,
         "header_inv": hdr_inv,
         "corner_zoom": corner_lines,
@@ -7356,6 +7358,7 @@ def _extract_enhanced_back_and_front_ocr(
 
     return {
         "full_lines": list(base_ocr_bundle.get("full_lines", [])) + extra_back_full + extra_back_hdr + extra_back_corners + front_lines,
+        "back_single_pass_lines": list(base_ocr_bundle.get("back_single_pass_lines") or extra_back_full or []),
         "header_norm": list(base_ocr_bundle.get("header_norm", [])) + extra_back_hdr + front_lines,
         "header_inv": list(base_ocr_bundle.get("header_inv", [])),
         "corner_zoom": list(base_ocr_bundle.get("corner_zoom", [])) + extra_back_corners,

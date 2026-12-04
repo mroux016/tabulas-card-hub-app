@@ -114,6 +114,7 @@ def _setup_isolated_env(tmp_path: Path, monkeypatch):
         "ARCHIVE_SCAN_PATH": archive_scans,
         "CACHE_SYSTEM_DIR": cache_sys,
         "LOGS_DIR": cache_sys,
+        "DAILY_LOGS_ROOT": tmp_path / "Hub" / "Logs" / "Logs",
         "SET_CHECKLISTS_DIR": set_chk_dir,
         "CHECKLIST_PATH": chk_path,
         "INVENTORY_FILE": inv_path,

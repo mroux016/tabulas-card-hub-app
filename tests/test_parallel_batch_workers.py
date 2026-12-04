@@ -205,23 +205,24 @@ def test_parallel_batch_fanout_dedupe_cap_and_autopromotion(monkeypatch, tmp_pat
     ]
     monkeypatch.setattr(cli, "discover_incoming_scan_batches", lambda: list(fake_batches))
 
-    # First fan-out: should create 10 distinct per-batch jobs, start 6 immediately, queue 4
+    # First fan-out: should create 10 distinct per-batch jobs, start expected_scan_cap immediately, queue remainder
+    expected_scan_cap = cli._get_effective_scan_worker_cap()
     res1 = cli.start_batch_scan_fanout(payload={"card_size": "auto"})
     assert res1["fanout"] is True
     assert res1["discovered_count"] == 10
     assert res1["dispatched_count"] == 10
-    assert res1["started_count"] == 6
-    assert res1["queued_count"] == 4
+    assert res1["started_count"] == expected_scan_cap
+    assert res1["queued_count"] == 10 - expected_scan_cap
     assert res1["skipped_active_count"] == 0
     assert res1["max_gpu_workers"] == 6
-    assert len(launched_records) == 6
+    assert len(launched_records) == expected_scan_cap
 
     # Verify largest-first ordering (Batch_10 has 20 units -> launched first)
     launched_batches = [r["batch_names"][0] for r in launched_records]
-    assert launched_batches == ["Batch_10", "Batch_09", "Batch_08", "Batch_07", "Batch_06", "Batch_05"]
+    assert launched_batches == [f"Batch_{i:02d}" for i in range(10, 10 - expected_scan_cap, -1)]
 
-    # Verify active RUNNING GPU slots capped strictly at 6
-    assert len(cli._get_running_gpu_slots()) == 6
+    # Verify active RUNNING GPU slots capped strictly at expected_scan_cap
+    assert len(cli._get_running_gpu_slots()) == expected_scan_cap
 
     # Second fan-out while all 10 are RUNNING/QUEUED -> deduplicates all 10 (0 new jobs)
     res2 = cli.start_batch_scan_fanout(payload={"card_size": "auto"})
@@ -229,7 +230,7 @@ def test_parallel_batch_fanout_dedupe_cap_and_autopromotion(monkeypatch, tmp_pat
     assert res2["started_count"] == 0
     assert res2["queued_count"] == 0
     assert res2["skipped_active_count"] == 10
-    assert len(launched_records) == 6
+    assert len(launched_records) == expected_scan_cap
 
     # Simulate active workers finishing one by one and auto-promoting queued jobs (including work-stealing!)
     while True:

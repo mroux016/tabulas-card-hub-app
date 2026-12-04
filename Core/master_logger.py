@@ -708,8 +708,65 @@ class DevToolRunLogger:
         return self.log_path
 
 
+import queue as _queue
+
+_ASYNC_LOG_QUEUE: "_queue.Queue[tuple[Any, tuple[Any, ...], dict[str, Any]] | None]" = _queue.Queue()
+_ASYNC_LOG_WORKER_GUARD = threading.Lock()
+_ASYNC_LOG_WORKER_THREAD: Optional[threading.Thread] = None
+
+
+def _ensure_async_log_worker() -> None:
+    global _ASYNC_LOG_WORKER_THREAD
+    if _ASYNC_LOG_WORKER_THREAD is not None and _ASYNC_LOG_WORKER_THREAD.is_alive():
+        return
+    with _ASYNC_LOG_WORKER_GUARD:
+        if _ASYNC_LOG_WORKER_THREAD is not None and _ASYNC_LOG_WORKER_THREAD.is_alive():
+            return
+
+        def _drain_loop() -> None:
+            while True:
+                item = _ASYNC_LOG_QUEUE.get()
+                try:
+                    if item is None:
+                        continue
+                    fn, args, kwargs = item
+                    fn(*args, **kwargs)
+                except Exception:
+                    pass
+                finally:
+                    _ASYNC_LOG_QUEUE.task_done()
+
+        t = threading.Thread(target=_drain_loop, name="tabulas-async-master-log", daemon=True)
+        t.start()
+        _ASYNC_LOG_WORKER_THREAD = t
+
+
+def enqueue_async_log_call(fn: Any, *args: Any, **kwargs: Any) -> None:
+    """Queues a non-blocking log write off the HTTP hot path while avoiding persistent open handles."""
+    try:
+        _ensure_async_log_worker()
+        _ASYNC_LOG_QUEUE.put_nowait((fn, args, kwargs))
+    except Exception:
+        try:
+            fn(*args, **kwargs)
+        except Exception:
+            pass
+
+
+def flush_async_logs(timeout: float = 2.0) -> bool:
+    """Blocks up to `timeout` seconds until all queued async log entries are written to disk."""
+    deadline = time.monotonic() + max(0.05, float(timeout))
+    while getattr(_ASYNC_LOG_QUEUE, "unfinished_tasks", 0) > 0:
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.005)
+    return True
+
+
 __all__ = [
     "DevToolRunLogger",
+    "enqueue_async_log_call",
+    "flush_async_logs",
     "get_daily_master_log_dir",
     "get_master_log_path",
     "log_backend_exception",

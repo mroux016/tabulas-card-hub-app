@@ -666,14 +666,22 @@ function expandSkuRangeTokens(rawInput) {
         const eI = parseInt(p2, 10);
         const lo = Math.min(sI, eI);
         const hi = Math.min(Math.max(sI, eI), lo + 2500);
+        const hasPad = p1.startsWith('0') || p2.startsWith('0') || hi >= 1000000;
+        const padW = hasPad ? Math.max(p1.length, p2.length, hi >= 1000000 ? 7 : 0) : 0;
         for (let n = lo; n <= hi; n++) {
-          const skuS = n >= 1000000 ? String(n).padStart(7, '0') : String(n);
+          const skuS = padW > 0 ? String(n).padStart(padW, '0') : String(n);
           if (!seen.has(skuS)) { seen.add(skuS); out.push(skuS); }
         }
         return;
       }
     }
-    const clean = /^\d+$/.test(tok) && parseInt(tok, 10) >= 1000000 ? String(parseInt(tok, 10)).padStart(7, '0') : tok;
+    let clean = tok;
+    if (/^\d+$/.test(tok)) {
+      const nVal = parseInt(tok, 10);
+      if (tok.startsWith('0')) clean = tok.padStart(Math.max(tok.length, nVal >= 1000000 ? 7 : tok.length), '0');
+      else if (nVal >= 1000000) clean = String(nVal).padStart(7, '0');
+      else clean = String(nVal);
+    }
     if (!seen.has(clean)) { seen.add(clean); out.push(clean); }
   });
   return out;
@@ -1500,29 +1508,34 @@ function useFloatingPortalPosition({
     const flipUp = spaceBelow < menuHeight && spaceAbove > spaceBelow;
 
     if (flipUp) {
+      const actualBottom = Math.max(margin, Math.min(vh - 48 - margin, Math.round(vh - rect.top + offset)));
+      const availAbove = Math.max(48, Math.floor(vh - actualBottom - margin));
       setPos({
         top: null,
-        bottom: Math.max(margin, Math.round(vh - rect.top + offset)),
+        bottom: actualBottom,
         left: Math.round(clampedLeft),
         minWidth: effMinW,
         maxWidth: effMaxW,
-        maxHeight: Math.max(110, Math.min(preferredMaxHeight, Math.floor(spaceAbove))),
+        maxHeight: Math.min(preferredMaxHeight, availAbove),
         ready: true,
       });
     } else {
+      const actualTop = Math.max(margin, Math.min(vh - 48 - margin, Math.round(rect.bottom + offset)));
+      const availBelow = Math.max(48, Math.floor(vh - actualTop - margin));
       setPos({
-        top: Math.max(margin, Math.min(vh - 60, Math.round(rect.bottom + offset))),
+        top: actualTop,
         bottom: null,
         left: Math.round(clampedLeft),
         minWidth: effMinW,
         maxWidth: effMaxW,
-        maxHeight: Math.max(110, Math.min(preferredMaxHeight, Math.floor(Math.max(110, spaceBelow)))),
+        maxHeight: Math.min(preferredMaxHeight, availBelow),
         ready: true,
       });
     }
   }, [anchorRef, menuRef, align, matchTriggerWidth, minWidth, maxWidth, preferredMaxHeight, offset]);
 
-  useEffect(() => {
+  const useIsoLayoutEffect = React.useLayoutEffect || useEffect;
+  useIsoLayoutEffect(() => {
     if (!open) return undefined;
     updatePosition();
     const rafId = typeof window !== 'undefined' && window.requestAnimationFrame
@@ -26120,7 +26133,9 @@ function App() {
               const handleAddReprintSkus = () => {
                 const expanded = expandSkuRangeTokens(reprintSkuInput);
                 if (expanded.length === 0) return;
-                const matched = expanded.filter((s) => invBySku.has(s));
+                const matched = expanded
+                  .map((s) => (invBySku.has(s) ? s : (/^\d+$/.test(s) && invBySku.has(s.padStart(7, '0')) ? s.padStart(7, '0') : null)))
+                  .filter(Boolean);
                 const missingCnt = expanded.length - matched.length;
                 if (matched.length === 0) {
                   pushNotification('No Matching SKUs Found', `None of the entered SKU(s) matched Inventory.csv.`, 'Labels', 'warning');

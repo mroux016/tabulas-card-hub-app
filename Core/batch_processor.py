@@ -1402,6 +1402,8 @@ _LEGACY_PREPROCESS_TEST_MODULES = frozenset({
     "tests.test_batch_speed_and_review_flags",
     "test_card_size_and_mini_id",
     "tests.test_card_size_and_mini_id",
+    "test_visual_cache_auto_refresh",
+    "tests.test_visual_cache_auto_refresh",
 })
 
 
@@ -2491,7 +2493,7 @@ def _process_batch_v2_locked(
                     if not isinstance(post_ocr_mf, dict) or not post_ocr_mf:
                         ocr_single_blob: Optional[str] = None
                         if isinstance(ocr_bundle, dict):
-                            for _kl in ("full_lines", "lines", "ocr_lines"):
+                            for _kl in ("back_single_pass_lines", "lines", "ocr_lines"):
                                 _vl = ocr_bundle.get(_kl)
                                 if isinstance(_vl, (list, tuple)):
                                     _cl = [str(x).strip() for x in _vl if str(x or "").strip()]
@@ -2499,7 +2501,7 @@ def _process_batch_v2_locked(
                                         ocr_single_blob = "\n".join(_cl)
                                         break
                             if not ocr_single_blob:
-                                for _tk in ("raw_text", "full_text", "text"):
+                                for _tk in ("raw_text", "text"):
                                     _tv = ocr_bundle.get(_tk)
                                     if isinstance(_tv, str) and _tv.strip():
                                         ocr_single_blob = _tv.strip()

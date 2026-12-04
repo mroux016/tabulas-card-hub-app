@@ -70,7 +70,8 @@ _STAT_HEADER_TEXT_RE = re.compile(
     re.IGNORECASE,
 )
 _CARD_BANNER_LINE_RE = re.compile(
-    r"(?:^|\n)\s*#?[A-Z]{0,4}\-?\d{1,4}[A-Z]?\s+[A-Z][A-Z\.\-'\s]{4,28}(?=\n|$)"
+    r"(?:^|\n)\s*(?:#[A-Z]{0,4}\-?\d{1,4}[A-Z]?|(?!19\d{2}\b|20\d{2}\b)[A-Z]{1,4}\-\d{1,4}[A-Z]?)\s+"
+    r"(?!ROUND\b|DRAFT\b|TOTALS\b|LEAGUE\b|BORN\b|HEIGHT\b|WEIGHT\b)[A-Z][A-Z\.\-'\s]{4,28}(?=\n|$)"
 )
 
 _MORPH_5x5 = cv2.getStructuringElement(cv2.MORPH_RECT, (5, 5))
@@ -543,13 +544,38 @@ def _detect_duplicate_back_signals(
 
     txt = str(back_ocr_text or "").strip()
     if txt:
-        if len(_CMP_CODE_RE.findall(txt)) >= 2:
+        # Collapse duplicate identical OCR lines (including non-consecutive repeats from header/full/footer multi-crop zooms)
+        dedup_lines: list[str] = []
+        seen_exact_lines: set[str] = set()
+        for raw_ln in txt.splitlines():
+            s_ln = raw_ln.strip()
+            if not s_ln:
+                continue
+            n_ln = re.sub(r"\s+", " ", s_ln).upper()
+            if n_ln in seen_exact_lines:
+                continue
+            seen_exact_lines.add(n_ln)
+            dedup_lines.append(s_ln)
+        clean_txt = "\n".join(dedup_lines)
+
+        if len(_CMP_CODE_RE.findall(clean_txt)) >= 2:
             txt_markers.append("duplicate_cmp_code")
-        if len(_COPYRIGHT_LEGAL_RE.findall(txt)) >= 2:
+
+        # Count separated copyright blocks (one card's footer often contains both `© Topps` and `Officially Licensed` on the same/adjacent line)
+        copyright_line_idxs = [idx for idx, ln in enumerate(dedup_lines) if _COPYRIGHT_LEGAL_RE.search(ln)]
+        copyright_blocks = 0
+        last_cp_idx = -99
+        for cp_i in copyright_line_idxs:
+            if cp_i - last_cp_idx > 1:
+                copyright_blocks += 1
+            last_cp_idx = cp_i
+        if copyright_blocks >= 2:
             txt_markers.append("duplicate_copyright_block")
-        if len(_STAT_HEADER_TEXT_RE.findall(txt)) >= 2:
+
+        stat_hdr_lines = sum(1 for ln in dedup_lines if _STAT_HEADER_TEXT_RE.search(ln))
+        if stat_hdr_lines >= 2:
             txt_markers.append("duplicate_stat_table_headers")
-        if len(_CARD_BANNER_LINE_RE.findall(txt)) >= 2:
+        if len(_CARD_BANNER_LINE_RE.findall(clean_txt)) >= 2:
             txt_markers.append("duplicate_nameplate_banners")
 
     if back_bgr is None or back_gray is None:

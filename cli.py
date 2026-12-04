@@ -1690,7 +1690,12 @@ def start_or_queue_background_job(
         except OSError:
             _venv_ok = False
         worker_python = str(TABULAS_VENV_PYTHON) if _venv_ok else sys.executable
-        cli_exe_path = (APP_DIR / "cli.py") if (APP_DIR / "cli.py").exists() else (BASE_DIR / "cli.py")
+        _cli_self = Path(__file__).resolve()
+        cli_exe_path = (
+            (APP_DIR / "cli.py")
+            if (APP_DIR / "cli.py").exists()
+            else ((BASE_DIR / "cli.py") if (BASE_DIR / "cli.py").exists() else _cli_self)
+        )
         cmd = [worker_python, "-u", str(cli_exe_path), "--bg-job", str(payload_file)]
         creation_flags = 0
         if sys.platform.startswith("win"):
@@ -2010,7 +2015,12 @@ def save_and_sync_all_scheduled_jobs(jobs_list: list[dict]) -> tuple[list[dict],
     prev_task_names = {str(j.get("Task_Name") or "").strip() for j in prev_jobs if str(j.get("Task_Name") or "").strip()}
 
     worker_py = str(TABULAS_VENV_PYTHON) if TABULAS_VENV_PYTHON.exists() else sys.executable
-    cli_script = str((APP_DIR / "cli.py") if (APP_DIR / "cli.py").exists() else (BASE_DIR / "cli.py"))
+    _cli_self = Path(__file__).resolve()
+    cli_script = str(
+        (APP_DIR / "cli.py")
+        if (APP_DIR / "cli.py").exists()
+        else ((BASE_DIR / "cli.py") if (BASE_DIR / "cli.py").exists() else _cli_self)
+    )
     sync_msgs: list[str] = []
     new_task_names: set[str] = set()
     cleaned_jobs: list[dict] = []
@@ -2164,7 +2174,7 @@ def run_startup_maintenance(keep_logs_days: int = 30, keep_recent_updates: int =
         archived_snaps = int(upd_arc.get("archived_snapshots", 0))
     except Exception as e:
         append_job_log(f"[!] Update archiving skipped: {e}", lane=sys_slot, run_log_file=log_file)
-    _sys_log(f"Update retention (keep {keep_recent_updates}): archived {archived_pkgs} package(s) & {archived_snaps} snapshot(s) -> F:\\Tabulas Archive\\Updates", 2, 3)
+    _sys_log(f"Update retention (keep {keep_recent_updates}): archived {archived_pkgs} package(s) & {archived_snaps} snapshot(s) -> {ARCHIVE_DIR / 'Updates'}", 2, 3)
 
     cleaned_payloads = 0
     cleaned_orphans = 0

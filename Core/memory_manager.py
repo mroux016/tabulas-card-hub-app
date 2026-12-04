@@ -1472,8 +1472,9 @@ def shutdown_all_resources(
         )
 
         try:
-            from Core.master_logger import log_master_event as _log_master_sd
+            from Core.master_logger import flush_async_logs as _flush_async_sd, log_master_event as _log_master_sd
 
+            _flush_async_sd(timeout=2.0)
             _log_master_sd(
                 "SHUTDOWN",
                 f"Initiating graceful shutdown (reason={reason}, server_pid={server_pid}, exit_process={bool(exit_process)})",

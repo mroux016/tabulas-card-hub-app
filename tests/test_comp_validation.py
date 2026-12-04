@@ -1625,4 +1625,71 @@ class TestSprintA5SetSlugAndMatchControls:
         assert res_pin["Ungraded"] == "4.50"
         assert len(res_pin["comps_used"]) == 1
 
+    def test_scp_2026_div_wrapper_tables_and_uncomped_live_fallback(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+        import Core.market_engine as me
+        import Core.sales_engine as se
+
+        # 1. Live 2026 SCP markup: empty tab div + wrapper `<div class="completed-auctions-used"><table>...`
+        html_2026 = """
+        <html><body>
+          <td id="used_price"><span class="price">$1.59</span></td>
+          <td id="manual_only_price"><span class="price">$34.99</span></td>
+          <div class="tab selected completed-auctions-used">Ungraded (3)</div>
+          <div class="completed-auctions-used">
+            <table class="hoverable-rows sortable">
+              <tr>
+                <td>2026-11-28</td>
+                <td class="title"><a href="https://www.ebay.com/itm/101">2024 Topps #1 Ronald Acuna Jr. [eBay]</a></td>
+                <td class="numeric">$1.50</td>
+              </tr>
+              <tr>
+                <td>2026-11-29</td>
+                <td class="title"><a href="https://www.ebay.com/itm/102">2024 Topps #1 Ronald Acuna Jr. [PWCC]</a></td>
+                <td class="numeric">$1.75</td>
+              </tr>
+            </table>
+          </div>
+        </body></html>
+        """
+        parsed = me._parse_sportscardspro_html(
+            html_2026,
+            url="https://www.sportscardspro.com/game/baseball-cards-2024-topps/ronald-acuna-jr-1",
+            set_name="2024 Topps",
+            subset_name="Base",
+            card_number="1",
+            player_name="Ronald Acuna Jr.",
+        )
+        assert parsed is not None
+        assert len(parsed["comps_used"]) == 2
+        assert parsed["Ungraded"] == "1.62"  # median of 1.50 & 1.75
+
+        # 2. When live SCP returns uncomped (`active_value is None`), `refresh_single_card_valuation` falls through to secondary sources
+        sources = load_comp_sources(path=tmp_path / "comp_sources.json")
+        monkeypatch.setattr(se._cfg if hasattr(se, "_cfg") else me, "MARKET_COMPS_CACHE_FILE", tmp_path / "comps.csv", raising=False)
+        monkeypatch.setattr(
+            me,
+            "fetch_card_market_comps",
+            lambda **_kw: {"Ungraded": "", "PSA_10": "", "comps_used": [], "Valuation_Source": "Uncomped"},
+        )
+        monkeypatch.setattr(
+            se,
+            "_fetch_live_fallback_comp_candidates",
+            lambda src, url, c, timeout=6.0: (
+                [{"title": "2024 Bowman #1 Shohei Ohtani", "price": 2.25, "url": "https://www.ebay.com/itm/555"}]
+                if src.get("id") == "ebay_sold"
+                else []
+            ),
+        )
+        res_fb = refresh_single_card_valuation(
+            {"Set": "2024 Bowman", "Subset": "Base", "Card Number": "1", "Player": "Shohei Ohtani", "Is_Graded": "False"},
+            sources=sources,
+            allow_live_scp=True,
+        )
+        assert res_fb["active_value"] == 2.25
+        assert res_fb["source"] == "eBay Sold"
+        checked_ids = [s["id"] for s in res_fb["sources_checked"]]
+        assert "sportscardspro" in checked_ids
+        assert "ebay_sold" in checked_ids
+
+
 

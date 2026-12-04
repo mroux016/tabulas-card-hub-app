@@ -1043,7 +1043,12 @@ def inspect_all_module_versions(pending_updates_map: Optional[dict[str, str]] = 
         mod_key = entry["module_key"]
         rel_path = str(entry["rel_path"]).replace("\\", "/")
         expected_ver = entry["expected_version"]
-        disk_path = (APP_DIR / rel_path) if (APP_DIR / rel_path).exists() else (BASE_DIR / rel_path)
+        _repo_root = Path(__file__).resolve().parent.parent
+        disk_path = (
+            (APP_DIR / rel_path)
+            if (APP_DIR / rel_path).exists()
+            else ((BASE_DIR / rel_path) if (BASE_DIR / rel_path).exists() else (_repo_root / rel_path))
+        )
         backup_path = BACKUP_SUBDIR / disk_path.name
 
         file_ver, file_declared_ts = _extract_version_from_file_text(disk_path)

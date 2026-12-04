@@ -372,6 +372,31 @@ def test_lookup_graded_cert_error_handling_never_raises():
     assert res_429["success"] is False
     assert "429" in res_429["error"]
 
+    # SGC cert URL builder + lookup handling
+    assert gc.build_cert_lookup_url("SGC", "4567891") == "https://www.gosgc.com/cert-code-lookup?code=4567891"
+    sgc_html = """
+    <html><head><title>SGC Cert #4567891 - SGC 10</title></head><body>
+      <table>
+        <tr><th>Year</th><td>2024</td></tr>
+        <tr><th>Set</th><td>Bowman</td></tr>
+        <tr><th>Card #</th><td>33</td></tr>
+        <tr><th>Player</th><td>Shohei Ohtani</td></tr>
+        <tr><th>Grade</th><td>10</td></tr>
+      </table>
+    </body></html>
+    """
+    res_sgc = gc.lookup_graded_cert(
+        "SGC",
+        "4567891",
+        http_get=lambda url, headers=None, timeout=10.0: _FakeResponse(status_code=200, text=sgc_html),
+    )
+    assert res_sgc["success"] is True
+    assert res_sgc["verified"] is True
+    assert res_sgc["company"] == "SGC"
+    assert res_sgc["source"] == "sgc_web"
+    assert res_sgc["cert_url"] == "https://www.gosgc.com/cert-code-lookup?code=4567891"
+    assert res_sgc["grade"] == "10"
+
 
 # ==============================================================================
 # 4. LOCAL SETTINGS PERSISTENCE

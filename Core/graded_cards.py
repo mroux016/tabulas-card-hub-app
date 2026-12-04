@@ -137,6 +137,8 @@ def build_cert_lookup_url(company: str, cert_number: str) -> str:
         return f"https://www.beckett.com/grading/card-lookup?item_type=BGS&item_id={cert}"
     if comp == "CGC":
         return f"https://www.cgccards.com/certlookup/{cert}"
+    if comp == "SGC":
+        return f"https://www.gosgc.com/cert-code-lookup?code={cert}"
     return ""
 
 
@@ -867,6 +869,37 @@ def lookup_graded_cert(
                 cert_url=cert_url,
                 source="bgs_web",
                 error=f"Beckett lookup failed: {exc}",
+            )
+
+    if comp in ("SGC", "CGC"):
+        src_tag = f"{comp.lower()}_web"
+        try:
+            resp = http_get(cert_url, headers=headers, timeout=timeout)
+            status_code = int(getattr(resp, "status_code", 0) or 0)
+            if status_code != 200:
+                return _empty_lookup_result(
+                    comp,
+                    cert,
+                    cert_url=cert_url,
+                    source=src_tag,
+                    error=f"{comp} lookup returned HTTP {status_code}",
+                )
+            html_txt = getattr(resp, "text", "") or ""
+            parsed_generic = _parse_psa_html_metadata(html_txt, cert, cert_url)
+            parsed_generic["company"] = comp
+            parsed_generic["source"] = src_tag
+            if parsed_generic.get("grade"):
+                parsed_generic["grade"] = clean_grade_string(parsed_generic["grade"], company=comp)
+            if not parsed_generic.get("verified"):
+                parsed_generic["error"] = f"Could not parse {comp} cert details from page"
+            return parsed_generic
+        except Exception as exc:
+            return _empty_lookup_result(
+                comp,
+                cert,
+                cert_url=cert_url,
+                source=src_tag,
+                error=f"{comp} lookup failed: {exc}",
             )
 
     return _empty_lookup_result(

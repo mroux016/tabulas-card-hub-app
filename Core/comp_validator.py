@@ -276,6 +276,26 @@ def _first_positive_float(card: Mapping[str, Any], *keys: str) -> float:
     return 0.0
 
 
+_MARKETPLACE_SOURCE_BRACKET_RE = re.compile(
+    r"\[\s*(?:ebay|pwcc|goldin(?:\s+auctions?)?|heritage(?:\s+auctions?)?|"
+    r"fanatics(?:\s+collect)?|comc|myslabs|alt|amazon|pristine(?:\s+auctions?)?|"
+    r"stockx|mercari|tcgplayer|whatnot|collectable|beckett\s+marketplace)\s*\]",
+    re.IGNORECASE,
+)
+_MARKETPLACE_BRACKET_LABELS = frozenset({
+    "ebay", "pwcc", "goldin", "goldin auction", "goldin auctions",
+    "heritage", "heritage auction", "heritage auctions",
+    "fanatics", "fanatics collect", "comc", "myslabs", "alt",
+    "amazon", "pristine", "pristine auction", "pristine auctions",
+    "stockx", "mercari", "tcgplayer", "whatnot", "collectable",
+    "beckett", "beckett marketplace",
+})
+
+
+def _strip_marketplace_source_brackets(text: str) -> str:
+    return re.sub(r"\s{2,}", " ", _MARKETPLACE_SOURCE_BRACKET_RE.sub(" ", str(text or ""))).strip()
+
+
 def _canon_grader(raw: str) -> str:
     up = canonicalize_grading_company(raw).upper()
     if up in ("HGA", "TAG", "BCCG", "GMA", "ISA", "KSA"):
@@ -721,7 +741,7 @@ def validate_comp_candidate(
     matched_tokens: list[str] = []
     score = 0.0
 
-    t_clean = strip_accents(str(candidate_title or "")).strip()
+    t_clean = _strip_marketplace_source_brackets(strip_accents(str(candidate_title or "")).strip())
     if not t_clean:
         return {
             "is_valid": False,
@@ -866,7 +886,10 @@ def validate_comp_candidate(
             variant_ok = False
 
     # If the listing title contains explicit [Variant] brackets, validate via compare_variant_tokens
-    bracket_parts = re.findall(r"\[([^\]]+)\]", t_clean)
+    bracket_parts = [
+        bp_s for bp_s in re.findall(r"\[([^\]]+)\]", t_clean)
+        if re.sub(r"\s+", " ", bp_s.strip().lower()) not in _MARKETPLACE_BRACKET_LABELS
+    ]
     if bracket_parts:
         bracket_cmp = compare_variant_tokens(
             sub_combined,

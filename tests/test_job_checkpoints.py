@@ -357,6 +357,8 @@ def test_scan_ingest_stop_resume_via_api_zero_duplicate_skus_and_clears_checkpoi
     def _fake_identify(**_kw):
         idx_c = len(card_calls) + 1
         card_calls.append(f"card_{idx_c}")
+        if idx_c == 1:
+            cli.get_lane_stop_file("slot_1").write_text('{"stopped_at":"now"}', encoding="utf-8")
         return {
             "Set": "2025 Topps Test",
             "Card_Number": str(idx_c),

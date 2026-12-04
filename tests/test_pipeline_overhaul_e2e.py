@@ -758,7 +758,11 @@ def test_area1_compute_defaults_worker_priority_and_cli_log_hygiene(
     queue_logs = list(sandbox_env.daily_logs_root.rglob("queue_events.log"))
     assert len(queue_logs) == 1, f"Expected single daily queue_events.log, found {queue_logs}"
     assert "QUEUED" in queue_logs[0].read_text(encoding="utf-8", errors="replace").upper()
-    stub_logs = [p for p in sandbox_env.daily_logs_root.rglob("*.log") if p.name != "queue_events.log"]
+    stub_logs = [
+        p
+        for p in sandbox_env.daily_logs_root.rglob("*.log")
+        if p.name != "queue_events.log" and not p.name.endswith("_master.log")
+    ]
     assert stub_logs == [], f"Queued jobs must not create stub per-job log files: {stub_logs}"
 
 
