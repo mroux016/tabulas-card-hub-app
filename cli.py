@@ -310,9 +310,15 @@ def _extract_batch_names_from_job_payload(payload: Optional[dict], fallback_batc
 def _get_active_or_queued_scan_batches() -> set[str]:
     """
     Returns the set of incoming batch names currently RUNNING, PAUSED, or QUEUED
-    in any `scan_ingest` worker slot so Process All fan-out never double-dispatches a batch.
+    in the global scan queue or any `scan_ingest` worker slot so Process All never double-dispatches.
     """
     active_batches: set[str] = set()
+    try:
+        from Core.global_scan_queue import get_locked_scan_batches
+
+        active_batches.update(get_locked_scan_batches().keys())
+    except Exception:
+        pass
     for sk in PROCESS_LANES.keys():
         is_busy, st = _is_slot_currently_busy(sk)
         if is_busy and str(st.get("job_type") or "").strip() == "scan_ingest":
@@ -1832,32 +1838,126 @@ def start_background_job(
     return int(res.get("pid", 0))
 
 
-def start_batch_scan_fanout(
-    payload: Optional[dict] = None,
-    title_prefix: str = "Batch Scan Processing",
+def ensure_global_scan_queue_workers(
+    max_workers: Optional[int] = None,
+    db_path: Optional[Path] = None,
+    fast_id_only: bool = True,
 ) -> dict:
     """
-    True parallel fan-out dispatcher for "Process All" (`scan_ingest`):
-      - Discovers all pending incoming scan batches.
-      - Skips empty/completed batches and any batch already RUNNING or QUEUED (dedupe).
-      - Sorts pending batches largest-first (tie-broken naturally by name).
-      - Resolves shared `scope_filters` and per-batch `batch_scope_filters[batch_name]` overrides,
-        plus `fast_id_only` (default True).
-      - Enqueues one distinct `scan_ingest` job per incoming batch so up to
-        `MAX_CONCURRENT_SCAN_WORKERS` (default 3) run simultaneously while remaining batches queue cleanly.
+    Ensures up to `MAX_CONCURRENT_SCAN_WORKERS` (default 3, `BELOW_NORMAL_PRIORITY_CLASS`)
+    generic `scan_ingest` queue-consumer workers are running across idle `slot_1..slot_8` lanes
+    to consume micro-slices from `Core.global_scan_queue`. Never restarts already-running workers!
     """
-    ensure_directories()
-    base_payload = dict(payload or {})
-    base_payload.pop("fan_out_all_batches", None)
-    base_payload.pop("fanOutAllBatches", None)
+    from Core.global_scan_queue import DEFAULT_MICRO_SLICE_SIZE, get_active_queue_summary
 
+    ensure_directories()
+    summary = get_active_queue_summary(db_path=db_path)
+    pending_cards = int(summary.get("pending_cards") or 0)
+    total_cards = max(1, int(summary.get("total_cards") or pending_cards or 1))
+
+    scan_cap = (
+        max(1, min(8, int(max_workers)))
+        if max_workers is not None
+        else _get_effective_scan_worker_cap()
+    )
+    gpu_cap = get_effective_max_gpu_workers()
+    eff_cap = scan_cap if max_workers is not None else max(1, min(scan_cap, gpu_cap))
+
+    running_slots = _get_running_scan_slots()
+    if pending_cards <= 0:
+        pids_now = [int(get_active_job_state(lane=sk).get("pid") or 0) for sk in running_slots]
+        return {
+            "ok": True,
+            "workers_started": 0,
+            "workers_queued": 0,
+            "active_workers": len(running_slots),
+            "max_scan_workers": eff_cap,
+            "lanes": list(running_slots),
+            "pids": [p for p in pids_now if p > 0],
+            "jobs": [],
+        }
+
+    slices_available = sum(
+        max(1, (int(b.get("pending_cards") or 0) + DEFAULT_MICRO_SLICE_SIZE - 1) // DEFAULT_MICRO_SLICE_SIZE)
+        for b in (summary.get("per_batch_progress") or [])
+        if int(b.get("pending_cards") or 0) > 0
+    )
+    if slices_available <= 0:
+        slices_available = max(1, (pending_cards + DEFAULT_MICRO_SLICE_SIZE - 1) // DEFAULT_MICRO_SLICE_SIZE)
+
+    desired_workers = max(1, min(eff_cap, slices_available))
+    to_spawn = max(0, desired_workers - len(running_slots))
+
+    spawned_jobs: list[dict] = []
+    started_cnt = 0
+    queued_cnt = 0
+
+    for _ in range(to_spawn):
+        already_queued_consumer = any(
+            isinstance(q_it, dict)
+            and str(q_it.get("job_type") or "") == "scan_ingest"
+            and bool((q_it.get("payload") or {}).get("queue_consumer"))
+            for sk_q in PROCESS_LANES.keys()
+            for q_it in load_lane_job_queue(sk_q)
+        )
+        if already_queued_consumer and (len(_get_running_scan_slots()) > 0 or queued_cnt > 0):
+            break
+
+        job_res = start_or_queue_background_job(
+            job_type="scan_ingest",
+            title="Batch Scan Queue Worker",
+            payload={
+                "queue_consumer": True,
+                "fast_id_only": bool(fast_id_only),
+                "db_path": str(db_path) if db_path is not None else "",
+                "estimated_total": total_cards,
+            },
+            lane=None,
+            execution_mode="queue",
+        )
+        spawned_jobs.append(job_res)
+        if job_res.get("queued"):
+            queued_cnt += 1
+            break
+        started_cnt += 1
+
+    active_slots_after = _get_running_scan_slots()
+    all_lanes = list(dict.fromkeys(list(active_slots_after) + [str(j.get("lane") or "") for j in spawned_jobs if j.get("lane")]))
+    all_pids: list[int] = []
+    for sk in active_slots_after:
+        pv = int(get_active_job_state(lane=sk).get("pid") or 0)
+        if pv > 0 and pv not in all_pids:
+            all_pids.append(pv)
+    for j in spawned_jobs:
+        pv = int(j.get("pid") or 0)
+        if pv > 0 and pv not in all_pids:
+            all_pids.append(pv)
+
+    return {
+        "ok": True,
+        "workers_started": started_cnt,
+        "workers_queued": queued_cnt,
+        "active_workers": len(active_slots_after),
+        "max_scan_workers": eff_cap,
+        "lanes": all_lanes,
+        "pids": all_pids,
+        "jobs": spawned_jobs,
+    }
+
+
+def _build_scoped_specs_from_cli_payload(
+    base_payload: dict,
+    batches_list: list,
+    *,
+    sort_largest_first: bool = False,
+) -> tuple[list[dict], list[str], list[str]]:
+    """Builds `enqueue_scoped_batches` specs from CLI/API payload + discovered batch objects."""
     if "fast_id_only" in base_payload and base_payload["fast_id_only"] is not None:
         eff_fast_id = bool(base_payload["fast_id_only"])
     elif "fastIdOnly" in base_payload and base_payload["fastIdOnly"] is not None:
         eff_fast_id = bool(base_payload["fastIdOnly"])
     else:
         eff_fast_id = bool(RUNTIME_CONFIG.get("batch_fast_id_only", True))
-    base_payload["fast_id_only"] = eff_fast_id
 
     shared_scope = (
         base_payload.get("scope_filters")
@@ -1873,17 +1973,12 @@ def start_batch_scan_fanout(
             else {}
         )
     )
-
-    discovered = discover_incoming_scan_batches()
     active_or_queued = _get_active_or_queued_scan_batches()
-    max_scan = _get_effective_scan_worker_cap()
-    max_gpu = get_effective_max_gpu_workers()
 
-    pending_candidates: list[tuple[int, str, object]] = []
+    candidates: list[tuple[int, str, object]] = []
     skipped_active: list[str] = []
-    skipped_empty_or_complete: list[str] = []
-
-    for batch_obj in discovered:
+    skipped_empty: list[str] = []
+    for batch_obj in batches_list:
         b_name = str(getattr(batch_obj, "batch_name", "") or "").strip()
         if not b_name:
             continue
@@ -1892,67 +1987,141 @@ def start_batch_scan_fanout(
             continue
         rem_est = _estimate_batch_remaining_units(batch_obj)
         if rem_est <= 0:
-            skipped_empty_or_complete.append(b_name)
+            skipped_empty.append(b_name)
             continue
-        pending_candidates.append((rem_est, b_name, batch_obj))
+        candidates.append((rem_est, b_name, batch_obj))
 
-    # Largest-first minimizes tail latency; tie-break by natural batch name
-    pending_candidates.sort(key=lambda item: (-item[0], item[1].lower()))
+    if sort_largest_first:
+        candidates.sort(key=lambda item: (-item[0], item[1].lower()))
 
-    dispatched: list[dict] = []
-    started_count = 0
-    queued_count = 0
-    first_lane = "slot_1"
-    first_pid = 0
-
-    for rem_est, b_name, _batch_obj in pending_candidates:
-        job_payload = dict(base_payload)
-        job_payload["batch_names"] = [b_name]
-        job_payload["estimated_total"] = max(1, int(rem_est))
-        job_payload["fast_id_only"] = eff_fast_id
-        if b_name in raw_batch_scopes and raw_batch_scopes[b_name] is not None:
-            job_payload["scope_filters"] = raw_batch_scopes[b_name]
-        elif shared_scope is not None:
-            job_payload["scope_filters"] = shared_scope
-        job_title = f"{title_prefix} ({b_name})"
-        res = start_or_queue_background_job(
-            job_type="scan_ingest",
-            title=job_title,
-            payload=job_payload,
-            lane=None,
-            execution_mode="queue",
+    specs: list[dict] = []
+    for order_idx, (_rem_est, b_name, batch_obj) in enumerate(candidates, 1):
+        b_scope = (
+            raw_batch_scopes[b_name]
+            if b_name in raw_batch_scopes and raw_batch_scopes[b_name] is not None
+            else shared_scope
         )
-        if not dispatched:
-            first_lane = str(res.get("lane") or "slot_1")
-            first_pid = int(res.get("pid") or 0)
-        if res.get("queued"):
-            queued_count += 1
-        else:
-            started_count += 1
-        dispatched.append({
-            "batch_name": b_name,
-            "estimated_units": int(rem_est),
-            "title": job_title,
-            **res,
-        })
+        specs.append(
+            {
+                "batch_name": b_name,
+                "batting_order": order_idx,
+                "scope_mode": "scoped" if b_scope else "unscoped_auto",
+                "scope_filters": list(b_scope) if isinstance(b_scope, list) else [],
+                "locked_set": base_payload.get("locked_set") or "",
+                "locked_subset": base_payload.get("locked_subset") or "",
+                "fast_id_only": eff_fast_id,
+                "card_size": base_payload.get("card_size") or "auto",
+                "default_raw_price": base_payload.get("default_raw_price", 1.0),
+                "apply_uniform_crop": base_payload.get(
+                    "apply_uniform_crop",
+                    base_payload.get("applyUniformCrop", RUNTIME_CONFIG.get("batch_apply_uniform_crop", True)),
+                ),
+                "parallel_heavy_mode": bool(base_payload.get("parallel_heavy_mode", False)),
+                "auto_split_flatbed": bool(base_payload.get("auto_split_flatbed", True)),
+                "flatbed_flip_mode": str(base_payload.get("flatbed_flip_mode") or "auto"),
+                "enable_cardsight_fallback": bool(base_payload.get("enable_cardsight_fallback", True)),
+                "is_graded_batch": bool(base_payload.get("is_graded_batch", False)),
+                "enable_cert_lookup": bool(base_payload.get("enable_cert_lookup", False)),
+                "folder_path": str(getattr(batch_obj, "folder_path", "") or ""),
+            }
+        )
+    return specs, skipped_active, skipped_empty
+
+
+def start_batch_scan_fanout(
+    payload: Optional[dict] = None,
+    title_prefix: str = "Batch Scan Processing",
+) -> dict:
+    """
+    Global SQLite-WAL Micro-Slice Queue dispatcher for "Process All" (`scan_ingest`):
+      - Discovers pending incoming scan batches, deduplicating active/completed batches.
+      - Enqueues all batches into `Core.global_scan_queue.enqueue_scoped_batches` (pre-SKU multifeed
+        quarantine + strictly contiguous stack SKUs + hot-append support).
+      - Launches up to `MAX_CONCURRENT_SCAN_WORKERS` (default 3, `BELOW_NORMAL_PRIORITY_CLASS`)
+        generic queue-consumer workers across `slot_1..slot_8`.
+    """
+    from Core.global_scan_queue import enqueue_scoped_batches
+
+    ensure_directories()
+    base_payload = dict(payload or {})
+    base_payload.pop("fan_out_all_batches", None)
+    base_payload.pop("fanOutAllBatches", None)
+
+    max_scan = _get_effective_scan_worker_cap()
+    max_gpu = get_effective_max_gpu_workers()
+
+    explicit_scoped = base_payload.get("scoped_batches")
+    if isinstance(explicit_scoped, list) and explicit_scoped:
+        discovered_count = len(explicit_scoped)
+        skipped_active: list[str] = []
+        skipped_empty_or_complete: list[str] = []
+        specs = list(explicit_scoped)
+    else:
+        discovered = discover_incoming_scan_batches()
+        discovered_count = len(discovered)
+        target_names = set(base_payload.get("batch_names") or [])
+        filtered_disc = [b for b in discovered if not target_names or b.batch_name in target_names]
+        specs, skipped_active, skipped_empty_or_complete = _build_scoped_specs_from_cli_payload(
+            base_payload,
+            filtered_disc,
+            sort_largest_first=not bool(target_names),
+        )
+
+    enqueue_res = (
+        enqueue_scoped_batches(specs, auto_spawn_workers=True)
+        if specs
+        else {
+            "ok": True,
+            "success": True,
+            "appended_to_running": False,
+            "staged_batches": [],
+            "skipped_batches": [],
+            "total_cards_enqueued": 0,
+            "pre_quarantined_multifeeds": 0,
+            "sku_range": [],
+            "workers_started": 0,
+            "active_workers": len(_get_running_scan_slots()),
+            "worker_lanes": _get_running_scan_slots(),
+            "pids": [],
+        }
+    )
+
+    for sb in enqueue_res.get("skipped_batches") or []:
+        rsn = str(sb.get("reason") or "")
+        bn_s = str(sb.get("batch_name") or "")
+        if not bn_s:
+            continue
+        if "active" in rsn:
+            if bn_s not in skipped_active:
+                skipped_active.append(bn_s)
+        elif bn_s not in skipped_empty_or_complete:
+            skipped_empty_or_complete.append(bn_s)
+
+    staged_list = list(enqueue_res.get("staged_batches") or [])
+    w_lanes = list(enqueue_res.get("worker_lanes") or [])
+    w_pids = list(enqueue_res.get("pids") or [])
+    started_workers = int(enqueue_res.get("workers_started") or 0)
+    first_lane = w_lanes[0] if w_lanes else "slot_1"
+    first_pid = int(w_pids[0]) if w_pids else 0
 
     return {
+        **enqueue_res,
         "fanout": True,
-        "discovered_count": len(discovered),
-        "dispatched_count": len(dispatched),
-        "started_count": started_count,
-        "queued_count": queued_count,
+        "discovered_count": discovered_count,
+        "dispatched_count": len(staged_list),
+        "started_count": started_workers,
+        "queued_count": max(0, len(staged_list) - started_workers),
         "skipped_active_count": len(skipped_active),
         "skipped_active_batches": skipped_active,
         "skipped_empty_or_complete_count": len(skipped_empty_or_complete),
         "skipped_empty_or_complete_batches": skipped_empty_or_complete,
         "max_scan_workers": max_scan,
         "max_gpu_workers": max_gpu,
-        "jobs": dispatched,
+        "jobs": staged_list,
         "lane": first_lane,
         "pid": first_pid,
-        "queued": (started_count == 0 and queued_count > 0),
-        "queuePosition": 1 if (started_count == 0 and queued_count > 0) else 0,
+        "queued": False,
+        "queuePosition": 0,
     }
 
 
@@ -2084,10 +2253,13 @@ def save_and_sync_all_scheduled_jobs(jobs_list: list[dict]) -> tuple[list[dict],
 def run_startup_maintenance(keep_logs_days: int = 30, keep_recent_updates: int = 5, lane: Optional[str] = None) -> dict:
     """
     Runs startup & periodic housekeeping cleanly on an idle worker slot:
-      1. Archives daily log folders (`Logs\\Logs\\YYYYMMDD\\`) & reports older than 30 days to `F:\\Tabulas Archive\\Logs\\`.
-      2. Archives older update packages & snapshots beyond the 5 most recent to `F:\\Tabulas Archive\\Updates\\`.
+      1. Archives daily log folders (`Logs\\Logs\\YYYYMMDD\\`) & reports older than 30 days to `D:\\Tabulas Archive\\Logs\\`.
+      2. Archives older update packages & snapshots beyond the 5 most recent to `D:\\Tabulas Archive\\Updates\\`.
       3. Cleans orphaned RUNNING states (dead PIDs) & stale `bg_job_payload_*.json` files.
     """
+    import Core.config as _cfg
+
+    _fast_move = getattr(_cfg, "fast_atomic_move_dir_or_file", None)
     ensure_directories()
     start_ep = time.time()
     log_file = get_task_log_file("system_startup")
@@ -2146,9 +2318,14 @@ def run_startup_maintenance(keep_logs_days: int = 30, keep_recent_updates: int =
                 dst_d = ARCHIVE_LOGS_DIR / f"{d.name[:4]}-{d.name[4:6]}" / d.name
                 try:
                     dst_d.parent.mkdir(parents=True, exist_ok=True)
-                    if dst_d.exists():
-                        shutil.rmtree(dst_d, ignore_errors=True)
-                    shutil.move(str(d), str(dst_d))
+                    moved_ok = False
+                    if callable(_fast_move):
+                        res_mv = _fast_move(d, dst_d, merge_if_exists=True)
+                        moved_ok = bool(res_mv[0]) if isinstance(res_mv, tuple) else bool(res_mv)
+                    if not moved_ok:
+                        if dst_d.exists():
+                            shutil.rmtree(dst_d, ignore_errors=True)
+                        shutil.move(str(d), str(dst_d))
                     archived_log_dirs += 1
                 except Exception:
                     pass
@@ -2160,7 +2337,12 @@ def run_startup_maintenance(keep_logs_days: int = 30, keep_recent_updates: int =
                 dst_r = ARCHIVE_LOGS_DIR / "Reports" / rf.name
                 try:
                     dst_r.parent.mkdir(parents=True, exist_ok=True)
-                    shutil.move(str(rf), str(dst_r))
+                    moved_ok = False
+                    if callable(_fast_move):
+                        res_mv = _fast_move(rf, dst_r, merge_if_exists=True)
+                        moved_ok = bool(res_mv[0]) if isinstance(res_mv, tuple) else bool(res_mv)
+                    if not moved_ok:
+                        shutil.move(str(rf), str(dst_r))
                     archived_reports += 1
                 except Exception:
                     pass
@@ -2201,7 +2383,7 @@ def run_startup_maintenance(keep_logs_days: int = 30, keep_recent_updates: int =
             except Exception:
                 pass
 
-    # Retire obsolete one-time-use scripts to F:\Tabulas Archive\Legacy_Cleanup\Retired_Scripts\
+    # Retire obsolete one-time-use scripts to D:\Tabulas Archive\Legacy_Cleanup\Retired_Scripts\
     retired_scripts_cnt = 0
     retired_dst_dir = ARCHIVE_DIR / "Legacy_Cleanup" / "Retired_Scripts"
     obsolete_names = (
@@ -2222,9 +2404,14 @@ def run_startup_maintenance(keep_logs_days: int = 30, keep_recent_updates: int =
                 try:
                     retired_dst_dir.mkdir(parents=True, exist_ok=True)
                     dst_f = retired_dst_dir / fname
-                    if dst_f.exists():
-                        dst_f.unlink()
-                    shutil.move(str(cand_f), str(dst_f))
+                    moved_ok = False
+                    if callable(_fast_move):
+                        res_mv = _fast_move(cand_f, dst_f, merge_if_exists=True)
+                        moved_ok = bool(res_mv[0]) if isinstance(res_mv, tuple) else bool(res_mv)
+                    if not moved_ok:
+                        if dst_f.exists():
+                            dst_f.unlink()
+                        shutil.move(str(cand_f), str(dst_f))
                     retired_scripts_cnt += 1
                 except Exception:
                     pass
@@ -3448,357 +3635,269 @@ def run_background_job_from_file(payload_path: Path):
         if job_type in ("system_startup", "system_maintenance"):
             run_startup_maintenance(lane=target_lane)
         elif job_type == "scan_ingest":
-            _worker_log_cb(f"🔍 Batch Scan Processor worker initialized (PID {my_pid}). Discovering incoming scan batches...")
+            from Core.batch_processor import format_review_badge
+            from Core.global_scan_queue import (
+                enqueue_scoped_batches,
+                get_active_queue_summary,
+                resolve_queue_db_path,
+                run_queue_consumer_worker,
+            )
+
+            # IMPORTANT: generic queue-consumer worker title & job_meta NEVER retain completed batch names
+            title = "Batch Scan Queue Worker"
+            eff_db_p = resolve_queue_db_path(payload.get("db_path") or None)
             if "enable_cardsight_fallback" in payload:
                 RUNTIME_CONFIG["enable_cardsight_fallback"] = bool(payload.get("enable_cardsight_fallback", True))
-            target_batch_names = set(payload.get("batch_names") or [])
-            discovered = discover_incoming_scan_batches()
-            batches_to_run = [b for b in discovered if not target_batch_names or b.batch_name in target_batch_names]
 
-            if not batches_to_run:
-                _worker_log_cb("⚠️ No matching scan batches found in Incoming_Scans. Nothing to ingest.")
-            else:
-                from Core.config import BATCHES_DIR
-                # Pre-check existing batch manifests so completed batches are skipped and ETA reflects true remaining card units
-                active_batches_to_run = []
-                total_remaining_units = 0
-                for batch_obj in batches_to_run:
-                    b_n = batch_obj.batch_name
-                    if batch_obj.orphan_files:
-                        orphan_preview = ", ".join(
-                            f"{o.path.name} ({o.reason})" for o in batch_obj.orphan_files[:8]
-                        )
-                        extra = f" (+{len(batch_obj.orphan_files) - 8} more)" if len(batch_obj.orphan_files) > 8 else ""
-                        _worker_log_cb(
-                            f"⚠️ [{b_n}] {len(batch_obj.orphan_files)} orphan scan file(s) skipped (zero-shift protected): {orphan_preview}{extra}"
-                        )
-                    if batch_obj.total_card_units == 0:
-                        _worker_log_cb(f"⏭️ [SKIP EMPTY BATCH] '{b_n}': 0 paired card units found (orphans only) — skipping!")
-                        continue
+            def _sync_worker_slice_meta(active_bn: str) -> None:
+                try:
+                    atomic_write_text(
+                        get_lane_meta_file(target_lane),
+                        json.dumps(
+                            {
+                                "checkpoint_id": active_checkpoint_id,
+                                "lane": target_lane,
+                                "job_type": "scan_ingest",
+                                "title": title,
+                                "batch_name": str(active_bn or ""),
+                                "payload": {
+                                    "queue_consumer": True,
+                                    "fast_id_only": bool(payload.get("fast_id_only", True)),
+                                },
+                                "completed_keys": [],
+                            },
+                            indent=2,
+                        ),
+                        encoding="utf-8",
+                    )
+                except Exception:
+                    pass
 
-                    b_out_dir = BATCHES_DIR / sanitize_filename_part(b_n)
-                    b_man = b_out_dir / "Batch_Inventory_Manifest.csv"
-                    b_cp = b_out_dir / ".processed_pdfs.json"
-                    rem_est = batch_obj.total_card_units
-                    if b_man.exists():
-                        try:
-                            b_df_chk = pd.read_csv(b_man, dtype=str, keep_default_na=False)
-                            done_rows = int((b_df_chk["SKU"].astype(str).str.strip() != "").sum()) if "SKU" in b_df_chk.columns else len(b_df_chk)
-                            if b_cp.exists():
-                                cp_m = json.loads(b_cp.read_text(encoding="utf-8-sig"))
-                                if isinstance(cp_m, dict):
-                                    done_keys = {str(k).lower() for k in cp_m.keys()}
-                                    rem_est = sum(
-                                        1
-                                        for unit in batch_obj.card_units
-                                        if unit.source_key.lower() not in done_keys
-                                        and unit.front_path.name.lower() not in done_keys
-                                    )
-                                else:
-                                    rem_est = max(0, batch_obj.total_card_units - done_rows)
-                            else:
-                                rem_est = max(0, batch_obj.total_card_units - done_rows)
-                        except Exception:
-                            rem_est = batch_obj.total_card_units
-                    if rem_est == 0 and b_man.exists():
-                        _worker_log_cb(
-                            f"⏭️ [SKIP COMPLETE BATCH] '{b_n}': All {batch_obj.total_card_units:,} card unit(s) already in Batch_Inventory_Manifest.csv — skipping!"
-                        )
-                    else:
-                        active_batches_to_run.append((batch_obj, rem_est))
-                        total_remaining_units += rem_est
+            _sync_worker_slice_meta("")
 
-                active_batches = [x[0] for x in active_batches_to_run]
-                if not active_batches:
-                    _worker_log_cb("✅ All matching incoming batches are already completed or have no paired cards to ingest.")
+            # Support direct non-consumer `scan_ingest` calls (e.g., Orphan Pairing Modal / single-batch trigger)
+            # by staging into `enqueue_scoped_batches` first, spawning companion workers if needed, and then consuming!
+            if not bool(payload.get("queue_consumer")):
+                _worker_log_cb(
+                    f"🔍 [{target_lane}] Staging incoming scan batch(es) into Global SQLite-WAL Queue (PID {my_pid})..."
+                )
+                explicit_scoped_pl = payload.get("scoped_batches")
+                if isinstance(explicit_scoped_pl, list) and explicit_scoped_pl:
+                    specs_pl = list(explicit_scoped_pl)
                 else:
-                    total_units_all = max(1, total_remaining_units)
-                    locked_set_arg = str(payload.get("locked_set") or "").strip()
-                    locked_sub_arg = str(payload.get("locked_subset") or "").strip()
-                    _raw_card_size = str(payload.get("card_size") or "auto").strip().lower()
-                    card_size_arg = _raw_card_size if _raw_card_size in ("auto", "standard", "mini", "oversized", "graded") else "auto"
-                    payload["card_size"] = card_size_arg
-                    _raw_uc = payload.get("apply_uniform_crop", payload.get("applyUniformCrop", None))
-                    apply_uniform_crop_arg = (
-                        bool(RUNTIME_CONFIG.get("batch_apply_uniform_crop", True))
-                        if _raw_uc is None
-                        else bool(_raw_uc)
+                    target_batch_names = set(payload.get("batch_names") or [])
+                    if payload.get("batch_name"):
+                        target_batch_names.add(str(payload["batch_name"]).strip())
+                    discovered = discover_incoming_scan_batches()
+                    batches_to_stage = [
+                        b for b in discovered if not target_batch_names or b.batch_name in target_batch_names
+                    ]
+                    specs_pl, _, _ = _build_scoped_specs_from_cli_payload(
+                        payload,
+                        batches_to_stage,
+                        sort_largest_first=not bool(target_batch_names),
                     )
-                    payload["apply_uniform_crop"] = apply_uniform_crop_arg
-                    if "fast_id_only" in payload and payload["fast_id_only"] is not None:
-                        fast_id_only_arg = bool(payload["fast_id_only"])
-                    elif "fastIdOnly" in payload and payload["fastIdOnly"] is not None:
-                        fast_id_only_arg = bool(payload["fastIdOnly"])
-                    else:
-                        fast_id_only_arg = bool(RUNTIME_CONFIG.get("batch_fast_id_only", True))
-                    payload["fast_id_only"] = fast_id_only_arg
-
-                    shared_scope_raw = (
-                        payload.get("scope_filters")
-                        if "scope_filters" in payload
-                        else payload.get("scopeFilters")
-                    )
-                    batch_scopes_raw = (
-                        payload.get("batch_scope_filters")
-                        if isinstance(payload.get("batch_scope_filters"), dict)
-                        else (
-                            payload.get("batchScopeFilters")
-                            if isinstance(payload.get("batchScopeFilters"), dict)
-                            else {}
-                        )
-                    )
-
-                    resolved_scope_by_batch: dict[str, list[dict]] = {}
-                    union_scope_rules: list[dict] = []
-                    union_allowed_sets: list[str] = []
-                    seen_union_sets: set[str] = set()
-                    has_explicit_scope = False
-                    try:
-                        from Core.scope_filters import normalize_scope_filters
-                    except Exception:
-                        normalize_scope_filters = None  # type: ignore
-
-                    for b_obj_sc in active_batches:
-                        bn_sc = b_obj_sc.batch_name
-                        b_raw_sc = (
-                            batch_scopes_raw.get(bn_sc)
-                            if bn_sc in batch_scopes_raw and batch_scopes_raw.get(bn_sc) is not None
-                            else shared_scope_raw
-                        )
-                        if b_raw_sc:
-                            has_explicit_scope = True
-                        if callable(normalize_scope_filters):
-                            b_rules = normalize_scope_filters(
-                                scope_filters=b_raw_sc,
-                                locked_set=locked_set_arg or None,
-                                locked_subset=locked_sub_arg or None,
-                            )
-                        else:
-                            b_rules = list(b_raw_sc) if isinstance(b_raw_sc, list) else []
-                        resolved_scope_by_batch[bn_sc] = b_rules
-                        for r_item in b_rules:
-                            union_scope_rules.append(r_item)
-                            s_nm = str(r_item.get("set") or "").strip()
-                            if s_nm and s_nm not in seen_union_sets:
-                                seen_union_sets.add(s_nm)
-                                union_allowed_sets.append(s_nm)
-
-                    if callable(normalize_scope_filters) and union_scope_rules:
-                        union_scope_rules = normalize_scope_filters(scope_filters=union_scope_rules)
-
-                    _worker_log_cb(
-                        f"📂 Active batch(es) to ingest/resume: {len(active_batches)} ({total_remaining_units:,} remaining card units) | "
-                        f"Mode: {'Stage-1 Fast ID' if fast_id_only_arg else 'Full ID + Pre-Grade'} | "
-                        f"Scope Sets: {', '.join(union_allowed_sets) if union_allowed_sets else (locked_set_arg or 'Auto')} | "
-                        f"Card Size: {card_size_arg} | Auto-Crop: {'ON' if apply_uniform_crop_arg else 'OFF'}"
-                    )
-
-                    # Load Master_Checklist when multi-set / explicit scope_filters are active (so out-of-scope detection works),
-                    # or fast-load individual Set Checklist CSV when a single locked_set is selected and Master_Checklist isn't needed.
-                    chk_target_path = CHECKLIST_PATH
-                    if not has_explicit_scope and locked_set_arg:
-                        cand_set_csv = SET_CHECKLISTS_DIR / f"{sanitize_filename_part(locked_set_arg)}.csv"
-                        if cand_set_csv.exists():
-                            chk_target_path = cand_set_csv
-                    elif not chk_target_path.exists() and len(union_allowed_sets) == 1:
-                        cand_set_csv = SET_CHECKLISTS_DIR / f"{sanitize_filename_part(union_allowed_sets[0])}.csv"
-                        if cand_set_csv.exists():
-                            chk_target_path = cand_set_csv
-                    _worker_log_cb(f"📚 Loading checklist from {chk_target_path.name}...")
-                    t_chk = time.time()
-                    root_df, parallels_map, ordinary_roots, print_run_map = load_master_checklist(chk_target_path)
-                    _worker_log_cb(f"  ✅ Checklist ready ({len(root_df):,} unique card roots in {time.time() - t_chk:.2f}s).")
-
-                    eff_index_locked_set = (
-                        union_allowed_sets[0]
-                        if len(union_allowed_sets) == 1
-                        else (locked_set_arg if (locked_set_arg and not union_allowed_sets) else None)
-                    )
-                    _worker_log_cb("🗂️ Fast-indexing Reference Library & Collection image paths (lazy on-demand vectors)...")
-                    template_catalog, reviewed_by_card, reviewed_parallels = _call_cli_target_with_supported_kwargs(
-                        index_set_templates_and_reviewed_cards,
-                        REFERENCE_TEMPLATES_DIR,
-                        REVIEWED_CARDS_DIR,
-                        locked_set=eff_index_locked_set,
-                        scope_filters=union_scope_rules or None,
-                        allowed_sets=union_allowed_sets or None,
-                        lazy_vectors=True,
+                if specs_pl:
+                    enqueue_scoped_batches(
+                        specs_pl,
+                        db_path=eff_db_p,
+                        auto_spawn_workers=True,
                         log_cb=_worker_log_cb,
                     )
-                    if union_scope_rules:
-                        template_catalog, reviewed_by_card, reviewed_parallels = _filter_indexed_catalogs_by_scope(
-                            template_catalog,
-                            reviewed_by_card,
-                            reviewed_parallels,
-                            union_scope_rules,
+
+            q_init = get_active_queue_summary(db_path=eff_db_p)
+            state_tracker["structured_active"] = True
+            state_tracker["total"] = max(1, int(q_init.get("total_cards") or 1))
+            state_tracker["current"] = int(q_init.get("completed_cards") or 0)
+            state_tracker["extra_fields"] = {"batch_name": ""}
+
+            slice_ctx_state = {
+                "batch_name": "",
+                "slice_start_ep": time.time(),
+                "slice_done": 0,
+                "slice_total": 0,
+                "worker_cards": 0,
+            }
+
+            def _on_queue_progress(ev: dict) -> None:
+                ev_type = str(ev.get("event") or "")
+                now_ep = time.time()
+                if ev_type == "slice_claimed":
+                    bn_cur = str(ev.get("batch_name") or "")
+                    s_sz = int(ev.get("slice_size") or 0)
+                    slice_ctx_state["batch_name"] = bn_cur
+                    slice_ctx_state["slice_start_ep"] = now_ep
+                    slice_ctx_state["slice_done"] = 0
+                    slice_ctx_state["slice_total"] = s_sz
+                    cp_tracker["batch_name"] = bn_cur
+                    _sync_worker_slice_meta(bn_cur)
+                    q_sum = get_active_queue_summary(db_path=eff_db_p)
+                    tot_q = max(1, int(q_sum.get("total_cards") or 1))
+                    comp_q = int(q_sum.get("completed_cards") or 0)
+                    state_tracker["total"] = tot_q
+                    state_tracker["current"] = comp_q
+                    state_tracker["completed_cards"] = comp_q
+                    state_tracker["total_cards"] = tot_q
+                    state_tracker["extra_fields"] = {"batch_name": bn_cur}
+                    msg_claim = (
+                        f"⚡ [{target_lane}] Claimed {s_sz}-card slice "
+                        f"[{int(ev.get('first_scan_index', 0)) + 1}..{int(ev.get('last_scan_index', 0)) + 1}] "
+                        f"from '{bn_cur}'"
+                    )
+                    append_job_log(msg_claim, lane=target_lane, run_log_file=run_log_path)
+                    write_job_state(
+                        "RUNNING",
+                        job_type,
+                        title,
+                        current=comp_q,
+                        total=tot_q,
+                        current_item=msg_claim,
+                        start_epoch=start_ep,
+                        pid=my_pid,
+                        lane=target_lane,
+                        sub_current=0,
+                        sub_total=s_sz,
+                        sub_label=bn_cur,
+                        sub_start_epoch=now_ep,
+                        active_set_name=bn_cur,
+                        completed_cards=comp_q,
+                        total_cards=tot_q,
+                        extra_fields={"batch_name": bn_cur},
+                    )
+                elif ev_type == "card_completed":
+                    bn_cur = str(ev.get("batch_name") or slice_ctx_state["batch_name"] or "")
+                    slice_ctx_state["slice_done"] = int(slice_ctx_state["slice_done"]) + 1
+                    slice_ctx_state["worker_cards"] = int(slice_ctx_state["worker_cards"]) + 1
+                    rec = ev.get("manifest_row") if isinstance(ev.get("manifest_row"), dict) else {}
+                    sku_c = str(ev.get("sku") or rec.get("SKU") or "")
+                    if sku_c:
+                        _record_completed_key(sku_c)
+                    q_sum = get_active_queue_summary(db_path=eff_db_p)
+                    tot_q = max(1, int(q_sum.get("total_cards") or 1))
+                    comp_q = int(q_sum.get("completed_cards") or 0)
+                    b_prog = next(
+                        (
+                            bp_it
+                            for bp_it in (q_sum.get("per_batch_progress") or [])
+                            if bp_it.get("batch_name") == bn_cur
+                        ),
+                        None,
+                    )
+                    b_done = int(b_prog["completed_cards"]) if b_prog else int(slice_ctx_state["slice_done"])
+                    b_tot = max(1, int(b_prog["total_cards"])) if b_prog else max(1, int(slice_ctx_state["slice_total"]))
+
+                    state_tracker["total"] = tot_q
+                    state_tracker["current"] = comp_q
+                    state_tracker["completed_cards"] = comp_q
+                    state_tracker["total_cards"] = tot_q
+                    state_tracker["extra_fields"] = {"batch_name": bn_cur}
+                    cp_tracker["done"] = comp_q
+                    cp_tracker["total"] = tot_q
+
+                    if rec:
+                        rev_badge = format_review_badge(rec)
+                        vis_pct_str = _fmt_vis_pct(rec)
+                        grade_seg = (
+                            "Stage-1 Fast ID"
+                            if not str(rec.get("Est_PSA") or "").strip()
+                            else f"PSA {rec.get('Est_PSA','')} / BGS {rec.get('Est_BGS','')}"
                         )
-
-                    total_b = len(active_batches)
-                    cards_done_all = 0
-                    state_tracker["total"] = max(1, total_units_all)
-
-                    for b_idx, batch_obj in enumerate(active_batches, 1):
-                        if _stop_check_cb():
-                            _worker_log_cb("🛑 Stop requested — halting remaining incoming scan batches.")
-                            break
-                        b_name = batch_obj.batch_name
-                        b_dir = batch_obj.folder_path
-                        b_scope_rules = resolved_scope_by_batch.get(b_name) or []
-                        b_template_catalog, b_reviewed_by_card, b_reviewed_parallels = (
-                            _filter_indexed_catalogs_by_scope(
-                                template_catalog,
-                                reviewed_by_card,
-                                reviewed_parallels,
-                                b_scope_rules,
-                            )
-                            if b_scope_rules and len(active_batches) > 1
-                            else (template_catalog, reviewed_by_card, reviewed_parallels)
+                        card_line = (
+                            f"[{b_done}/{b_tot}] SKU {rec.get('SKU','')} — {rec.get('Set','')} {rec.get('Card_Number','')} "
+                            f"{rec.get('Player','')} [{rec.get('Subset_Parallel','Base')}] | "
+                            f"{grade_seg} | OCR {rec.get('OCR_Confidence','0')} | Vis {vis_pct_str}{rev_badge}"
                         )
-                        batch_t0 = time.time()
-                        badges_str = f" [{', '.join(batch_obj.holder_badges)}]" if batch_obj.holder_badges else ""
-                        stage_lbl = "Stage-1 Fast ID" if fast_id_only_arg else "OCR & Pre-Grading"
-                        _worker_log_cb(
-                            f"🚀 Batch {b_idx}/{total_b}: '{b_name}' ({batch_obj.total_card_units:,} card units: "
-                            f"{batch_obj.png_pair_count} PNG pairs, {batch_obj.jpg_pair_count} JPG pairs, {batch_obj.pdf_unit_count} PDFs{badges_str}) — Starting {stage_lbl}..."
+                    else:
+                        card_line = f"[{b_done}/{b_tot}] [{bn_cur}] SKU {sku_c} -> {ev.get('status', 'done')}"
+
+                    cp_tracker["current_item"] = card_line
+                    append_job_log(f"  {card_line}", lane=target_lane, run_log_file=run_log_path)
+                    run_el = max(0.1, now_ep - start_ep)
+                    w_done = max(1, int(slice_ctx_state["worker_cards"]))
+                    cps = round(w_done / run_el, 3)
+                    write_job_state(
+                        "RUNNING",
+                        job_type,
+                        title,
+                        current=comp_q,
+                        total=tot_q,
+                        current_item=card_line,
+                        start_epoch=start_ep,
+                        pid=my_pid,
+                        lane=target_lane,
+                        sub_current=b_done,
+                        sub_total=b_tot,
+                        sub_label=bn_cur,
+                        sub_start_epoch=slice_ctx_state["slice_start_ep"],
+                        active_set_name=str(rec.get("Set") or "") if rec else "",
+                        completed_cards=comp_q,
+                        total_cards=tot_q,
+                        cards_per_sec=cps,
+                        percent_override=min(99.5, (float(comp_q) / float(tot_q)) * 100.0),
+                        extra_fields={"batch_name": bn_cur},
+                    )
+                elif ev_type == "slice_released":
+                    bn_rel = str(ev.get("batch_name") or "")
+                    # IMMEDIATELY clear batch references from `slot_X.json` & `job_meta_slot_X.json`
+                    # so `check_active_scan_locks` never locks a finished batch while worker moves on!
+                    slice_ctx_state["batch_name"] = ""
+                    cp_tracker["batch_name"] = ""
+                    state_tracker["extra_fields"] = {"batch_name": ""}
+                    _sync_worker_slice_meta("")
+                    q_sum = get_active_queue_summary(db_path=eff_db_p)
+                    tot_q = max(1, int(q_sum.get("total_cards") or 1))
+                    comp_q = int(q_sum.get("completed_cards") or 0)
+                    state_tracker["total"] = tot_q
+                    state_tracker["current"] = comp_q
+                    state_tracker["completed_cards"] = comp_q
+                    state_tracker["total_cards"] = tot_q
+                    if ev.get("batch_completed") and bn_rel:
+                        append_job_log(
+                            f"✅ [{target_lane}] Batch '{bn_rel}' is 100% complete — READY_FOR_REVIEW & unlocked for Commit!",
+                            lane=target_lane,
+                            run_log_file=run_log_path,
                         )
+                    write_job_state(
+                        "RUNNING",
+                        job_type,
+                        title,
+                        current=comp_q,
+                        total=tot_q,
+                        current_item="Claiming next scan micro-slice...",
+                        start_epoch=start_ep,
+                        pid=my_pid,
+                        lane=target_lane,
+                        sub_current=0,
+                        sub_total=0,
+                        sub_label="",
+                        sub_start_epoch=None,
+                        active_set_name="",
+                        completed_cards=comp_q,
+                        total_cards=tot_q,
+                        extra_fields={"batch_name": ""},
+                    )
 
-                        def _on_scan_card(c_i: int, t_i: int, rec: dict, _bn=b_name, _bi=b_idx, _bt0=batch_t0):
-                            nonlocal cards_done_all
-                            cards_done_all += 1
-                            tot_all_dyn = max(total_units_all, cards_done_all)
-                            src_k = str(rec.get("Source_PDF") or rec.get("SKU") or "").strip()
-                            if src_k:
-                                _record_completed_key(src_k)
-                            cp_tracker["batch_name"] = _bn
-                            cp_tracker["done"] = max(c_i, cards_done_all)
-                            cp_tracker["total"] = max(t_i, tot_all_dyn)
-                            from Core.batch_processor import format_review_badge
-                            rev_badge = format_review_badge(rec)
-                            vis_pct_str = _fmt_vis_pct(rec)
-                            grade_seg = (
-                                "Stage-1 Fast ID"
-                                if fast_id_only_arg and not str(rec.get("Est_PSA") or "").strip()
-                                else f"PSA {rec.get('Est_PSA','')} / BGS {rec.get('Est_BGS','')}"
-                            )
-                            card_line = (
-                                f"[{c_i}/{t_i}] SKU {rec.get('SKU','')} — {rec.get('Set','')} {rec.get('Card_Number','')} "
-                                f"{rec.get('Player','')} [{rec.get('Subset_Parallel','Base')}] | "
-                                f"{grade_seg} | OCR {rec.get('OCR_Confidence','0')} | Vis {vis_pct_str}{rev_badge}"
-                            )
-                            cp_tracker["current_item"] = card_line
-                            append_job_log(f"  {card_line}", lane=target_lane, run_log_file=run_log_path)
-                            now_ep = time.time()
-                            run_el = max(0.1, now_ep - start_ep)
-                            b_el = max(0.1, now_ep - _bt0)
-                            cps = round(cards_done_all / run_el, 3)
-                            t1_eta = round((run_el / float(cards_done_all)) * max(0, tot_all_dyn - cards_done_all), 1)
-                            t2_eta = round((b_el / float(max(1, c_i))) * max(0, t_i - c_i), 1)
-                            write_job_state(
-                                "RUNNING",
-                                job_type,
-                                title,
-                                current=cards_done_all,
-                                total=tot_all_dyn,
-                                current_item=card_line,
-                                start_epoch=start_ep,
-                                pid=my_pid,
-                                lane=target_lane,
-                                sub_current=c_i,
-                                sub_total=t_i,
-                                sub_label=_bn,
-                                sub_start_epoch=_bt0,
-                                active_set_name=str(rec.get("Set") or locked_set_arg or _bn),
-                                set_index=_bi,
-                                total_sets=total_b,
-                                completed_cards=cards_done_all,
-                                total_cards=tot_all_dyn,
-                                cards_per_sec=cps,
-                                eta_override=t1_eta,
-                                sub_eta_override=t2_eta,
-                                percent_override=min(99.5, (float(cards_done_all) / float(tot_all_dyn)) * 100.0),
-                            )
-
-                        def _on_scan_pause(pinfo: dict, _bn=b_name):
-                            _persist_checkpoint(
-                                reason="paused",
-                                done_override=int(pinfo.get("done") or cp_tracker["done"]),
-                                total_override=int(pinfo.get("total") or cp_tracker["total"]),
-                                current_item_override=str(pinfo.get("current_item") or f"Paused batch {_bn}"),
-                                batch_name_override=str(pinfo.get("batch_name") or _bn),
-                                extra_completed_keys=list(pinfo.get("completed_keys") or []),
-                            )
-
-                        is_graded_batch_arg = (card_size_arg == "graded") or bool(payload.get("is_graded_batch", False))
-                        cert_extractor_cb = None
-                        cert_lookup_cb = None
-                        if is_graded_batch_arg or bool(payload.get("enable_cert_lookup", False)):
-                            try:
-                                from Core.graded_cards import (
-                                    extract_slab_cert_from_image,
-                                    load_graded_settings,
-                                    lookup_graded_cert,
-                                )
-                                cert_extractor_cb = extract_slab_cert_from_image
-                                _psa_tok = str((load_graded_settings(mask_token=False) or {}).get("psa_api_token") or "").strip()
-                                def _cert_lookup_wrapper(company: str, cert_num: str, _tok=_psa_tok):
-                                    return lookup_graded_cert(company, cert_num, api_token=_tok)
-                                cert_lookup_cb = _cert_lookup_wrapper
-                            except Exception:
-                                cert_extractor_cb = None
-                                cert_lookup_cb = None
-
-                        process_scan_batch(
-                            batch_name=b_name,
-                            source_folder=b_dir,
-                            card_units=batch_obj.card_units,
-                            pdf_files=batch_obj.pdf_files,
-                            root_df=root_df,
-                            parallels_map=parallels_map,
-                            ordinary_roots=ordinary_roots,
-                            print_run_map=print_run_map,
-                            template_catalog=b_template_catalog,
-                            reviewed_by_card=b_reviewed_by_card,
-                            reviewed_parallels=b_reviewed_parallels,
-                            parallel_heavy_mode=bool(payload.get("parallel_heavy_mode", False)),
-                            default_raw_price=float(payload.get("default_raw_price", 1.00)),
-                            locked_set=locked_set_arg or None,
-                            locked_subset=locked_sub_arg or None,
-                            scope_filters=b_scope_rules or None,
-                            fast_id_only=fast_id_only_arg,
-                            card_size=card_size_arg,
-                            apply_uniform_crop=apply_uniform_crop_arg,
-                            is_graded_batch=is_graded_batch_arg,
-                            cert_extractor_fn=cert_extractor_cb,
-                            cert_lookup_fn=cert_lookup_cb,
-                            enable_cert_lookup=bool(is_graded_batch_arg and cert_lookup_cb is not None),
-                            auto_split_flatbed=bool(payload.get("auto_split_flatbed", True)),
-                            flatbed_flip_mode=str(payload.get("flatbed_flip_mode", "auto")),
-                            progress_callback=_on_scan_card,
-                            log_cb=_worker_log_cb,
-                            should_stop_cb=_stop_check_cb,
-                            pause_check_cb=_pause_check_cb,
-                            on_pause_cb=_on_scan_pause,
-                            completed_keys=list(cp_tracker["completed_keys"]),
-                        )
-                        if _stop_check_cb():
-                            cp_tracker["stopped_cooperatively"] = True
-                            b_cp_file = (BATCHES_DIR / sanitize_filename_part(b_name)) / ".processed_pdfs.json"
-                            extra_done_keys: list[str] = []
-                            if b_cp_file.exists():
-                                try:
-                                    raw_pm = json.loads(b_cp_file.read_text(encoding="utf-8-sig"))
-                                    if isinstance(raw_pm, dict):
-                                        extra_done_keys = list(raw_pm.keys())
-                                except Exception:
-                                    pass
-                            _persist_checkpoint(
-                                reason="stopped",
-                                batch_name_override=b_name,
-                                extra_completed_keys=extra_done_keys,
-                            )
-                            _worker_log_cb(f"⏹️ Stopped batch '{b_name}' cleanly — checkpoint saved ({active_checkpoint_id}).")
-                            break
-                        _worker_log_cb(f"✅ Completed batch '{b_name}' in {round(time.time() - batch_t0, 1)}s!")
+            worker_summary = run_queue_consumer_worker(
+                worker_id=target_lane,
+                db_path=eff_db_p,
+                log_cb=_worker_log_cb,
+                progress_cb=_on_queue_progress,
+                stop_check_cb=_stop_check_cb,
+                pause_check_cb=_pause_check_cb,
+            )
+            _sync_worker_slice_meta("")
+            state_tracker["extra_fields"] = {"batch_name": ""}
+            if worker_summary.get("stopped_early"):
+                cp_tracker["stopped_cooperatively"] = True
+                _persist_checkpoint(reason="stopped", batch_name_override="")
+                _worker_log_cb(
+                    f"⏹️ [{target_lane}] Queue consumer stopped cleanly after {worker_summary.get('cards_processed', 0)} card(s)."
+                )
+            else:
+                _worker_log_cb(
+                    f"✅ [{target_lane}] Queue consumer finished ({worker_summary.get('slices_claimed', 0)} slice(s), "
+                    f"{worker_summary.get('cards_done', 0)} card(s) processed)."
+                )
         elif job_type == "reidentify_batch":
             b_dir_ri = Path(payload.get("batch_dir", ""))
             cp_tracker["batch_name"] = b_dir_ri.name

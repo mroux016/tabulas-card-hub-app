@@ -46,7 +46,7 @@ _BRACKET_SKU_RE = re.compile(r"_\[(\d{5,12})\]_[FBC]\.[A-Za-z0-9]+$", re.IGNOREC
 _PLAIN_SKU_RE = re.compile(r"(?:^|_)(\d{7})_[FBC]\.[A-Za-z0-9]+$", re.IGNORECASE)
 
 
-def _resolve_runtime_paths() -> dict[str, Path]:
+def _resolve_runtime_paths() -> dict[str, Any]:
     """
     Resolves canonical 3-drive paths dynamically at call time so both production
     env overrides and pytest monkeypatches on `Core.config` / `Core.database` apply cleanly.
@@ -113,6 +113,7 @@ def _resolve_runtime_paths() -> dict[str, Path]:
         "base_dir": cfg_base,
         "set_lib_dir": cfg_set_lib,
         "archive_dir": cfg_archive,
+        "legacy_archive_dirs": _cfg.get_legacy_archive_fallback_dirs(),
         "batches_dir": batches_dir,
         "reviewed_dir": reviewed_dir,
         "input_path": input_path,
@@ -147,64 +148,33 @@ def _safe_move_file(src: Path, dst: Path) -> bool:
     dst_p = Path(dst)
     if not src_p.is_file():
         return False
-    dst_p.parent.mkdir(parents=True, exist_ok=True)
-    try:
-        if src_p.resolve() == dst_p.resolve():
-            return True
-    except Exception:
-        pass
-    try:
-        return bool(_db._safe_move_file_overwrite(src_p, dst_p))
-    except Exception:
-        try:
-            _clear_readonly(src_p)
-            if dst_p.exists():
-                _clear_readonly(dst_p)
-                dst_p.unlink()
-            shutil.move(str(src_p), str(dst_p))
-            return dst_p.is_file()
-        except Exception:
-            return False
+    ok, _final_dst, _err = _cfg.fast_atomic_move_dir_or_file(
+        src_p,
+        dst_p,
+        merge_if_exists=False,
+        collision_safe_rename=False,
+        retries=3,
+    )
+    return bool(ok)
 
 
 def _safe_move_or_merge_dir(src_dir: Path, dst_dir: Path) -> tuple[bool, Optional[Path], str]:
     """
-    Moves `src_dir` to `dst_dir` across drives safely:
-      - If `dst_dir` does not exist, uses `_db._archive_directory_atomic(src_dir, dst_dir)`
-        so cross-drive copy-verify-delete is guaranteed atomic.
-      - If `dst_dir` already exists, merges files into `dst_dir` without losing existing files
-        and removes `src_dir`.
+    Moves `src_dir` to `dst_dir` using `Core.config.fast_atomic_move_dir_or_file`:
+      - Same-volume non-existent `dst_dir` uses <5ms `os.replace`.
+      - Cross-volume uses verified copy-delete, and existing `dst_dir` merges files safely.
     """
     src_p = Path(src_dir)
     dst_p = Path(dst_dir)
     if not src_p.is_dir():
         return False, None, f"Source folder does not exist: {src_p}"
-
-    if not dst_p.exists():
-        return _db._archive_directory_atomic(src_p, dst_p)
-
-    try:
-        dst_p.mkdir(parents=True, exist_ok=True)
-        for item in list(src_p.rglob("*")):
-            if not item.is_file():
-                continue
-            rel = item.relative_to(src_p)
-            target = dst_p / rel
-            target.parent.mkdir(parents=True, exist_ok=True)
-            _safe_move_file(item, target)
-
-        def _on_rm_err(func, p, _exc):
-            try:
-                os.chmod(p, stat.S_IWRITE)
-                func(p)
-            except Exception:
-                pass
-
-        gc.collect()
-        shutil.rmtree(str(src_p), onexc=_on_rm_err)
-        return True, dst_p, ""
-    except Exception as exc:
-        return False, dst_p, str(exc)
+    return _cfg.fast_atomic_move_dir_or_file(
+        src_p,
+        dst_p,
+        merge_if_exists=True,
+        collision_safe_rename=False,
+        retries=4,
+    )
 
 
 def _prune_empty_dirs_under(target_dir: Path, stop_at: Path) -> None:
@@ -523,6 +493,112 @@ def _locate_archive_folder(
     return None
 
 
+def _remap_explicit_archive_path(
+    raw_path: str,
+    target_parent: Path,
+    sub_category: str,
+) -> list[Path]:
+    """
+    Remaps a recorded archive path (e.g. `F:\\Tabulas Archive\\Raw_Scans\\Foo` recorded
+    before F->D migration) to `<target_parent>\\Foo` (or nested relative subpath).
+    """
+    s_p = str(raw_path or "").strip()
+    if not s_p:
+        return []
+    p = Path(s_p)
+    cands: list[Path] = []
+    parts = list(p.parts)
+    cat_low = sub_category.lower()
+    for idx, part in enumerate(parts):
+        if part.lower() == cat_low and idx + 1 < len(parts):
+            cands.append(target_parent.joinpath(*parts[idx + 1:]))
+            break
+    if p.name:
+        tail = target_parent / p.name
+        if tail not in cands:
+            cands.append(tail)
+    return cands
+
+
+def _locate_archive_folder_with_fallbacks(
+    primary_parent: Path,
+    legacy_roots: list[Path],
+    sub_category: str,
+    source_batch: str,
+    explicit_paths: Optional[list[str]] = None,
+    extra_candidate_names: Optional[list[str]] = None,
+) -> Optional[Path]:
+    """
+    Resolves an archived `Raw_Scans` or `Committed_Batches` folder across:
+      1. Active `primary_parent` (including remapping pre-migration `F:\\...` journal paths onto `D:\\...`),
+      2. Direct explicit journal paths (pre-migration),
+      3. Legacy archive fallback roots (`F:\\Tabulas Archive` / `TABULAS_LEGACY_ARCHIVE_DIR`).
+    """
+    exp_list = [str(x).strip() for x in (explicit_paths or []) if str(x or "").strip()]
+    combined_extra: list[str] = [str(x).strip() for x in (extra_candidate_names or []) if str(x or "").strip()]
+    for s_p in exp_list:
+        p_name = Path(s_p).name
+        if p_name and p_name not in combined_extra:
+            combined_extra.append(p_name)
+        stripped = _strip_archive_ts_suffix(p_name)
+        if stripped and stripped not in combined_extra:
+            combined_extra.append(stripped)
+
+    # 1. Check active primary_parent with remapped explicit paths first (post-migration F: -> D:)
+    for s_p in exp_list:
+        cand_direct = Path(s_p)
+        if _is_path_under_dir(cand_direct, primary_parent) and cand_direct.is_dir():
+            return cand_direct
+        for remapped in _remap_explicit_archive_path(s_p, primary_parent, sub_category):
+            if remapped.is_dir():
+                return remapped
+
+    # 2. Search active primary_parent by batch name / normalized stem / timestamped variant
+    found = _locate_archive_folder(
+        primary_parent,
+        source_batch,
+        explicit_paths=None,
+        extra_candidate_names=combined_extra,
+    )
+    if found is not None:
+        return found
+
+    # 3. Check explicit journal path directly (pre-migration), guarding against unconfigured F:\ probes in %TEMP% tests
+    default_leg_prefix = os.path.abspath(str(_cfg.LEGACY_ARCHIVE_DIR_DEFAULT)).lower()
+    allow_default_legacy = any(
+        os.path.abspath(str(lr)).lower() == default_leg_prefix for lr in legacy_roots
+    )
+    for s_p in exp_list:
+        cand = Path(s_p)
+        cand_abs_low = os.path.abspath(str(cand)).lower()
+        is_under_default_leg = (
+            cand_abs_low == default_leg_prefix
+            or cand_abs_low.startswith(default_leg_prefix + os.sep)
+        )
+        if is_under_default_leg and not allow_default_legacy:
+            continue
+        if cand.is_dir():
+            return cand
+
+    # 4. Read/restore fallback across legacy archive roots (F:\Tabulas Archive or TABULAS_LEGACY_ARCHIVE_DIR)
+    for leg_root in legacy_roots:
+        leg_parent = Path(leg_root) / sub_category
+        for s_p in exp_list:
+            for remapped in _remap_explicit_archive_path(s_p, leg_parent, sub_category):
+                if remapped.is_dir():
+                    return remapped
+        found_leg = _locate_archive_folder(
+            leg_parent,
+            source_batch,
+            explicit_paths=None,
+            extra_candidate_names=combined_extra,
+        )
+        if found_leg is not None:
+            return found_leg
+
+    return None
+
+
 def _extract_extra_raw_folder_hints(batch_archive_dir: Optional[Path]) -> list[str]:
     """Reads `batch_ingest_report.json` inside an archived batch folder (if present) for raw folder names."""
     if batch_archive_dir is None or not batch_archive_dir.is_dir():
@@ -786,13 +862,17 @@ def _resolve_batch_bundle(
                 seen_sets.add(sn.lower())
                 sets.append(sn)
 
+    legacy_roots = list(rt.get("legacy_archive_dirs") or [])
+
     explicit_batch_arc = (
         [str(matched_journal["batch_archive_path"])]
         if matched_journal and str(matched_journal.get("batch_archive_path") or "").strip()
         else None
     )
-    batch_arc_dir = _locate_archive_folder(
+    batch_arc_dir = _locate_archive_folder_with_fallbacks(
         rt["processed_archive_dir"],
+        legacy_roots,
+        "Committed_Batches",
         sb,
         explicit_paths=explicit_batch_arc,
     )
@@ -808,8 +888,10 @@ def _resolve_batch_bundle(
                 explicit_raw_arcs.insert(0, rp)
 
     extra_raw_hints = _extract_extra_raw_folder_hints(batch_arc_dir)
-    raw_arc_dir = _locate_archive_folder(
+    raw_arc_dir = _locate_archive_folder_with_fallbacks(
         rt["archive_scan_path"],
+        legacy_roots,
+        "Raw_Scans",
         sb,
         explicit_paths=explicit_raw_arcs or None,
         extra_candidate_names=extra_raw_hints,
@@ -906,6 +988,21 @@ def list_committed_batches(*, include_undone: bool = False) -> dict[str, Any]:
             continue
 
         if is_undone:
+            legacy_roots_u = list(rt.get("legacy_archive_dirs") or [])
+            raw_u_dir = _locate_archive_folder_with_fallbacks(
+                rt["archive_scan_path"],
+                legacy_roots_u,
+                "Raw_Scans",
+                sb_e,
+                explicit_paths=([str(entry["raw_archive_path"])] if entry.get("raw_archive_path") else None),
+            )
+            batch_u_dir = _locate_archive_folder_with_fallbacks(
+                rt["processed_archive_dir"],
+                legacy_roots_u,
+                "Committed_Batches",
+                sb_e,
+                explicit_paths=([str(entry["batch_archive_path"])] if entry.get("batch_archive_path") else None),
+            )
             batches_out.append({
                 "source_batch": sb_e,
                 "commit_id": cid_e or None,
@@ -914,14 +1011,10 @@ def list_committed_batches(*, include_undone: bool = False) -> dict[str, Any]:
                 "sku_count": len(entry.get("skus") or []),
                 "skus": list(entry.get("skus") or []),
                 "sets": list(entry.get("sets") or []),
-                "raw_archive_available": bool(
-                    entry.get("raw_archive_path") and Path(str(entry["raw_archive_path"])).is_dir()
-                ),
-                "raw_archive_path": str(entry.get("raw_archive_path") or ""),
-                "batch_archive_available": bool(
-                    entry.get("batch_archive_path") and Path(str(entry["batch_archive_path"])).is_dir()
-                ),
-                "batch_archive_path": str(entry.get("batch_archive_path") or ""),
+                "raw_archive_available": raw_u_dir is not None,
+                "raw_archive_path": str(raw_u_dir) if raw_u_dir is not None else str(entry.get("raw_archive_path") or ""),
+                "batch_archive_available": batch_u_dir is not None,
+                "batch_archive_path": str(batch_u_dir) if batch_u_dir is not None else str(entry.get("batch_archive_path") or ""),
                 "collection_images_found": 0,
                 "prototype_count": 0,
                 "is_journaled": True,
@@ -1593,10 +1686,15 @@ def execute_undo_commit(
 # ==============================================================================
 # 4. SCAN & CLEAN ORPHAN `_My_Collection` IMAGES
 # ==============================================================================
-def _build_batch_sku_hints(batches_dir: Path, processed_archive_dir: Path) -> dict[str, str]:
+def _build_batch_sku_hints(
+    batches_dir: Path,
+    processed_archive_dir: Path,
+    extra_archive_dirs: Optional[list[Path]] = None,
+) -> dict[str, str]:
     """Maps SKU -> batch_name across uncommitted/archived batch manifests for diagnostic hints."""
     hints: dict[str, str] = {}
-    for root_d in (batches_dir, processed_archive_dir):
+    search_roots = [batches_dir, processed_archive_dir] + list(extra_archive_dirs or [])
+    for root_d in search_roots:
         if not root_d.is_dir():
             continue
         try:
@@ -1659,7 +1757,11 @@ def scan_orphan_collection_images() -> dict[str, Any]:
                     if s_folder:
                         referenced_rel_low.add(f"{s_folder}/{fn_low}")
 
-    batch_hints = _build_batch_sku_hints(rt["batches_dir"], rt["processed_archive_dir"])
+    batch_hints = _build_batch_sku_hints(
+        rt["batches_dir"],
+        rt["processed_archive_dir"],
+        extra_archive_dirs=[Path(lr) / "Committed_Batches" for lr in (rt.get("legacy_archive_dirs") or [])],
+    )
 
     orphans: list[dict[str, Any]] = []
     total_bytes = 0

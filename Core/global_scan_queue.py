@@ -1,0 +1,2783 @@
+from __future__ import annotations
+
+"""
+Core/global_scan_queue.py — Pre-SKU Global SQLite-WAL Micro-Slice Card Queue Engine.
+
+Implements:
+  - Dynamic `<live_base_dir>/Cache/System/global_scan_queue.sqlite3` resolution (100% isolated in `%TEMP%` tests).
+  - Crash-safe SQLite WAL connections (`journal_mode=WAL`, `synchronous=NORMAL`, `busy_timeout=10000`, `foreign_keys=ON`).
+  - Phase A (`enqueue_scoped_batches`): interprocess-locked staging, active-batch deduplication, optional flatbed PDF
+    auto-splitting, natural physical stack pairing, up-front `<3ms` pre-SKU multifeed quarantine (`[MULTIFEED QUARANTINED]`),
+    strictly contiguous atomic stack SKU reservation across batting order, hot-appending to running queues, immediate
+    `.batch_processing.lock` stamping, and automatic worker pool spawning (`cli.ensure_global_scan_queue_workers`).
+  - Phase B (`claim_next_micro_slice`): `BEGIN IMMEDIATE` dead-PID / heartbeat-timeout stale recovery + atomic claiming
+    of up to `slice_size` (default 8) consecutive `pending` cards from the lowest `(batting_order, batch_id)` batch so
+    all workers collaborate simultaneously on large batches with zero collisions and zero tail idle lockups.
+  - Phase C (`flush_batch_outputs_from_queue` & `run_queue_consumer_worker`): per-card SQLite persistence + heartbeats,
+    cross-slice `shared_learned_state_json` merging, interprocess-locked `(scan_index, SKU)` manifest/metadata resorting
+    preserving user review edits, and immediate per-batch `READY_FOR_REVIEW` unlock as soon as `pending + claimed == 0`.
+"""
+
+from collections import defaultdict
+from datetime import datetime
+import inspect
+import json
+import os
+from pathlib import Path
+import sqlite3
+import threading
+import time
+from typing import Any, Callable, Optional, Sequence
+
+import numpy as np
+import pandas as pd
+
+import Core.config as _cfg
+from Core.config import (
+    BATCH_MANIFEST_COLUMNS,
+    RUNTIME_CONFIG,
+    atomic_write_bytes,
+    atomic_write_text,
+    build_card_image_filenames,
+    build_card_image_stem,
+    canonical_set_key,
+    canonical_subset_key,
+    ensure_directories,
+    format_print_run,
+    interprocess_file_lock,
+    norm,
+    sanitize_filename_part,
+)
+import Core.database as _db
+from Core.multifeed_detector import (
+    detect_multifeed_pair,
+    quarantine_or_delete_multifeed_files,
+)
+
+__version__ = "0.26.0"
+
+DEFAULT_MICRO_SLICE_SIZE = 8
+DEFAULT_STALE_CLAIM_TIMEOUT_SEC = 300.0
+MAX_ITEM_ATTEMPTS = 3
+
+_DB_INIT_LOCK = threading.RLock()
+_INITIALIZED_DB_PATHS: set[str] = set()
+
+_GRADED_MANIFEST_EXTRA_COLS: tuple[str, ...] = (
+    "Print Label",
+    "Card_Size",
+    "Is_Graded",
+    "Grading_Company",
+    "Graded_Grade",
+    "Cert_Number",
+    "Graded_Subgrades",
+    "Cert_Lookup_URL",
+    "Slab_Verified",
+    "Skip_Label",
+)
+
+_USER_EDITABLE_MANIFEST_FIELDS: tuple[str, ...] = (
+    "Set",
+    "Subset_Parallel",
+    "Card_Number",
+    "Player",
+    "Team",
+    "Print_Run",
+    "Attributes",
+    "Needs_Review",
+    "Review_Reason",
+    "Front_File",
+    "Back_File",
+    "Print Label",
+    "Hold_Tag",
+    "Raw_Price",
+    "Min_Sale_Price",
+    "Rec_Sale_Price",
+    "Manual_Override",
+)
+
+
+def _get_manifest_columns() -> list[str]:
+    cols = list(BATCH_MANIFEST_COLUMNS)
+    for extra in _GRADED_MANIFEST_EXTRA_COLS:
+        if extra not in cols:
+            cols.append(extra)
+    return cols
+
+
+# ==============================================================================
+# 1. LIVE DYNAMIC PATH & PID LIVENESS RESOLVERS (100% %TEMP% ISOLATED)
+# ==============================================================================
+def resolve_queue_db_path(db_path: Optional[Path | str] = None) -> Path:
+    """
+    Resolves `<live_base_dir>/Cache/System/global_scan_queue.sqlite3` dynamically at call time,
+    honoring explicit `db_path`, `Core.config` monkeypatches, and `os.environ['CARDS_BASE_DIR']`.
+    """
+    if db_path is not None and str(db_path).strip():
+        return Path(db_path)
+
+    live_base = _cfg.get_live_base_dir()
+    init_base = getattr(_cfg, "_INITIAL_BASE_DIR", live_base)
+    cfg_sys = getattr(_cfg, "CACHE_SYSTEM_DIR", None)
+    if cfg_sys is not None:
+        p_sys = Path(cfg_sys)
+        init_sys = Path(init_base) / "Cache" / "System"
+        if p_sys != init_sys:
+            return p_sys / "global_scan_queue.sqlite3"
+    return Path(live_base) / "Cache" / "System" / "global_scan_queue.sqlite3"
+
+
+def _resolve_live_batches_dir() -> Path:
+    """Resolves active `BATCHES_DIR` dynamically across `Core.batch_processor`, `Core.config`, and env vars."""
+    import Core.batch_processor as _bp
+
+    live_sl = _cfg.get_live_set_library_root()
+    init_sl = getattr(_cfg, "_INITIAL_SET_LIBRARY_ROOT", live_sl)
+    init_batches = Path(init_sl) / "Unprocessed_Cards" / "Batches"
+
+    bp_b = getattr(_bp, "BATCHES_DIR", None)
+    cfg_b = getattr(_cfg, "BATCHES_DIR", None)
+    if bp_b is not None and Path(bp_b) != init_batches:
+        return Path(bp_b)
+    if cfg_b is not None and Path(cfg_b) != init_batches:
+        return Path(cfg_b)
+    if Path(live_sl) != Path(init_sl):
+        return Path(live_sl) / "Unprocessed_Cards" / "Batches"
+    if cfg_b is not None:
+        return Path(cfg_b)
+    return Path(live_sl) / "Unprocessed_Cards" / "Batches"
+
+
+def _resolve_live_scan_roots() -> list[Path]:
+    """Resolves active `[INPUT_PATH, FALLBACK_SCAN_PATH]` dynamically at call time."""
+    import Core.batch_processor as _bp
+
+    live_sl = _cfg.get_live_set_library_root()
+    init_sl = getattr(_cfg, "_INITIAL_SET_LIBRARY_ROOT", live_sl)
+    live_base = _cfg.get_live_base_dir()
+    init_base = getattr(_cfg, "_INITIAL_BASE_DIR", live_base)
+
+    init_in = Path(init_sl) / "Unprocessed_Cards" / "Incoming_Scans"
+    bp_in = Path(getattr(_bp, "INPUT_PATH", getattr(_cfg, "INPUT_PATH", init_in)))
+    cfg_in = Path(getattr(_cfg, "INPUT_PATH", bp_in))
+    if bp_in != init_in:
+        eff_in = bp_in
+    elif cfg_in != init_in:
+        eff_in = cfg_in
+    elif Path(live_sl) != Path(init_sl):
+        eff_in = Path(live_sl) / "Unprocessed_Cards" / "Incoming_Scans"
+    else:
+        eff_in = bp_in
+
+    init_fb = Path(init_base) / "Raw_Scans"
+    bp_fb = Path(getattr(_bp, "FALLBACK_SCAN_PATH", getattr(_cfg, "FALLBACK_SCAN_PATH", init_fb)))
+    cfg_fb = Path(getattr(_cfg, "FALLBACK_SCAN_PATH", bp_fb))
+    if bp_fb != init_fb:
+        eff_fb = bp_fb
+    elif cfg_fb != init_fb:
+        eff_fb = cfg_fb
+    elif Path(live_base) != Path(init_base):
+        eff_fb = Path(live_base) / "Raw_Scans"
+    else:
+        eff_fb = bp_fb
+
+    return [eff_in, eff_fb]
+
+
+def _is_worker_pid_alive(pid: int) -> bool:
+    """Checks whether `pid` is a currently running OS process via `Core.config._is_lock_holder_pid_alive`."""
+    try:
+        pid_i = int(pid or 0)
+        if pid_i <= 0:
+            return False
+        return bool(_cfg._is_lock_holder_pid_alive(pid_i))
+    except Exception:
+        return False
+
+
+# ==============================================================================
+# 2. CRASH-SAFE SQLITE WAL CONNECTION & SCHEMA MANAGEMENT
+# ==============================================================================
+_SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS scan_batches (
+    batch_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    batch_name TEXT UNIQUE NOT NULL,
+    folder_path TEXT NOT NULL DEFAULT '',
+    out_dir TEXT NOT NULL DEFAULT '',
+    batting_order INTEGER NOT NULL DEFAULT 1,
+    status TEXT NOT NULL DEFAULT 'staged',
+    scope_mode TEXT NOT NULL DEFAULT 'unscoped_auto',
+    scope_filters_json TEXT NOT NULL DEFAULT '[]',
+    batch_config_json TEXT NOT NULL DEFAULT '{}',
+    shared_learned_state_json TEXT NOT NULL DEFAULT '{}',
+    total_cards INTEGER NOT NULL DEFAULT 0,
+    pre_quarantined_count INTEGER NOT NULL DEFAULT 0,
+    first_sku TEXT NOT NULL DEFAULT '',
+    last_sku TEXT NOT NULL DEFAULT '',
+    created_at REAL NOT NULL DEFAULT 0.0,
+    updated_at REAL NOT NULL DEFAULT 0.0,
+    completed_at REAL
+);
+
+CREATE TABLE IF NOT EXISTS scan_card_items (
+    item_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    batch_name TEXT NOT NULL,
+    batting_order INTEGER NOT NULL DEFAULT 1,
+    scan_index INTEGER NOT NULL,
+    preassigned_sku TEXT UNIQUE NOT NULL,
+    source_key TEXT NOT NULL DEFAULT '',
+    unit_json TEXT NOT NULL DEFAULT '{}',
+    status TEXT NOT NULL DEFAULT 'pending',
+    worker_id TEXT,
+    worker_pid INTEGER,
+    claimed_at REAL,
+    heartbeat_at REAL,
+    completed_at REAL,
+    attempt_count INTEGER NOT NULL DEFAULT 0,
+    manifest_row_json TEXT,
+    item_metadata_json TEXT,
+    card_geometry_json TEXT,
+    phase_timings_json TEXT,
+    error_msg TEXT,
+    UNIQUE(batch_name, scan_index),
+    FOREIGN KEY(batch_name) REFERENCES scan_batches(batch_name) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_scan_batches_order_status
+    ON scan_batches(status, batting_order, batch_id);
+
+CREATE INDEX IF NOT EXISTS idx_scan_items_claim
+    ON scan_card_items(status, batting_order, batch_name, scan_index);
+
+CREATE INDEX IF NOT EXISTS idx_scan_items_batch_scan
+    ON scan_card_items(batch_name, scan_index);
+"""
+
+
+def _configure_sqlite_pragmas(conn: sqlite3.Connection) -> None:
+    conn.execute("PRAGMA journal_mode=WAL;")
+    conn.execute("PRAGMA synchronous=NORMAL;")
+    conn.execute("PRAGMA busy_timeout=10000;")
+    conn.execute("PRAGMA foreign_keys=ON;")
+
+
+def _open_queue_db(db_path: Optional[Path | str] = None, *, ensure_schema: bool = True) -> sqlite3.Connection:
+    eff_path = resolve_queue_db_path(db_path)
+    eff_path.parent.mkdir(parents=True, exist_ok=True)
+    key = str(eff_path.resolve()).lower() if eff_path.exists() else str(eff_path).lower()
+
+    conn = sqlite3.connect(str(eff_path), timeout=15.0, isolation_level=None)
+    conn.row_factory = sqlite3.Row
+    try:
+        _configure_sqlite_pragmas(conn)
+        if ensure_schema:
+            with _DB_INIT_LOCK:
+                if key not in _INITIALIZED_DB_PATHS or not eff_path.exists():
+                    conn.executescript(_SCHEMA_SQL)
+                    _configure_sqlite_pragmas(conn)
+                    _INITIALIZED_DB_PATHS.add(key)
+                else:
+                    # Verify table exists in case temp dir reused path
+                    chk = conn.execute(
+                        "SELECT name FROM sqlite_master WHERE type='table' AND name='scan_batches'"
+                    ).fetchone()
+                    if chk is None:
+                        conn.executescript(_SCHEMA_SQL)
+                        _configure_sqlite_pragmas(conn)
+    except Exception:
+        conn.close()
+        raise
+    return conn
+
+
+def init_queue_db(db_path: Optional[Path | str] = None) -> Path:
+    """Initializes the SQLite WAL database and tables idempotently, returning the DB path."""
+    eff_path = resolve_queue_db_path(db_path)
+    conn = _open_queue_db(eff_path, ensure_schema=True)
+    conn.close()
+    return eff_path
+
+
+def _begin_immediate_with_retry(conn: sqlite3.Connection, retries: int = 8) -> None:
+    last_err: Optional[Exception] = None
+    for attempt in range(max(1, int(retries))):
+        try:
+            conn.execute("BEGIN IMMEDIATE;")
+            return
+        except sqlite3.OperationalError as exc:
+            last_err = exc
+            if "locked" in str(exc).lower() or "busy" in str(exc).lower():
+                time.sleep(0.015 * (attempt + 1))
+                continue
+            raise
+    if last_err is not None:
+        raise last_err
+
+
+# ==============================================================================
+# 3. SCANCARDUNIT SERIALIZATION & BATCH LOCKFILE HELPERS
+# ==============================================================================
+def serialize_scan_card_unit(unit: Any) -> dict[str, Any]:
+    return {
+        "unit_type": str(getattr(unit, "unit_type", "png_pair") or "png_pair"),
+        "front_path": str(getattr(unit, "front_path", "") or ""),
+        "back_path": str(unit.back_path) if getattr(unit, "back_path", None) is not None else None,
+        "source_key": str(getattr(unit, "source_key", "") or ""),
+        "holder_type": str(getattr(unit, "holder_type", "penny_sleeve") or "penny_sleeve"),
+        "scan_feed": str(getattr(unit, "scan_feed", "fanfold_0deg") or "fanfold_0deg"),
+        "numeric_index": getattr(unit, "numeric_index", None),
+        "single_sided": bool(getattr(unit, "single_sided", False)),
+        "has_explicit_fb_marker": bool(getattr(unit, "has_explicit_fb_marker", False)),
+    }
+
+
+def deserialize_scan_card_unit(data: dict[str, Any]):
+    from Core.batch_processor import ScanCardUnit
+
+    if isinstance(data, ScanCardUnit):
+        return data
+    d = data if isinstance(data, dict) else {}
+    fp_raw = str(d.get("front_path") or "").strip()
+    bp_raw = d.get("back_path")
+    bp = Path(str(bp_raw)) if (bp_raw is not None and str(bp_raw).strip()) else None
+    num_idx = d.get("numeric_index")
+    if num_idx is not None:
+        try:
+            num_idx = int(num_idx)
+        except Exception:
+            num_idx = None
+    return ScanCardUnit(
+        unit_type=str(d.get("unit_type") or "png_pair"),
+        front_path=Path(fp_raw),
+        back_path=bp,
+        source_key=str(d.get("source_key") or (Path(fp_raw).name if fp_raw else "")),
+        holder_type=str(d.get("holder_type") or "penny_sleeve"),
+        scan_feed=str(d.get("scan_feed") or "fanfold_0deg"),
+        numeric_index=num_idx,
+        single_sided=bool(d.get("single_sided", False)),
+        has_explicit_fb_marker=bool(d.get("has_explicit_fb_marker", False)),
+    )
+
+
+def _stamp_queue_batch_lockfile(batch_name: str, out_dir: Path) -> None:
+    """Stamps `<out_dir>/.batch_processing.lock` immediately so `isLockedByScanIngest == True`."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    now_t = time.time()
+    payload = {
+        "pid": os.getpid(),
+        "batch_name": str(batch_name or ""),
+        "job_type": "scan_ingest",
+        "queue_managed": True,
+        "acquired_at": now_t,
+        "started_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+    }
+    atomic_write_text(out_dir / ".batch_processing.lock", json.dumps(payload, indent=2), encoding="utf-8")
+
+
+def _clear_queue_batch_lockfiles(out_dir: Path) -> None:
+    """Unconditionally removes `.batch_processing.lock` and `.batch_worker.lock.json` when batch finishes."""
+    for fname in (".batch_processing.lock", ".batch_worker.lock.json"):
+        lp = out_dir / fname
+        for _ in range(4):
+            try:
+                if lp.exists():
+                    lp.unlink(missing_ok=True)
+                break
+            except Exception:
+                time.sleep(0.02)
+
+
+def _atomic_write_json(path: Path, data: Any) -> Path:
+    atomic_write_text(Path(path), json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
+    return Path(path)
+
+
+def _atomic_write_csv_df(path: Path, df: pd.DataFrame, encoding: str = "utf-8-sig") -> Path:
+    target = Path(path)
+    atomic_write_bytes(
+        target,
+        lambda tmp_p: df.to_csv(tmp_p, index=False, encoding=encoding),
+    )
+    return target
+
+
+# ==============================================================================
+# 4. PHASE A — QUEUE STAGING, PRE-SKU MULTIFEED QUARANTINE & CONTIGUOUS SKUS
+# ==============================================================================
+def _load_already_processed_source_keys(out_dir: Path) -> set[str]:
+    """Reads `<out_dir>/Batch_Inventory_Manifest.csv` and `.processed_pdfs.json` for already-done keys."""
+    done: set[str] = set()
+    cp_file = out_dir / ".processed_pdfs.json"
+    if cp_file.is_file():
+        try:
+            raw_cp = json.loads(cp_file.read_text(encoding="utf-8-sig"))
+            if isinstance(raw_cp, dict):
+                for k in raw_cp.keys():
+                    ks = str(k or "").strip().lower()
+                    if ks:
+                        done.add(ks)
+        except Exception:
+            pass
+
+    man_file = out_dir / "Batch_Inventory_Manifest.csv"
+    if man_file.is_file():
+        try:
+            df = pd.read_csv(man_file, dtype=str, keep_default_na=False)
+            src_col = next(
+                (c for c in ("Source_PDF", "Source_File", "PDF_File", "Original_PDF") if c in df.columns),
+                None,
+            )
+            if src_col:
+                for val in df[src_col].tolist():
+                    sv = str(val or "").strip()
+                    if sv:
+                        done.add(sv.lower())
+                        if "+" not in sv:
+                            done.add(Path(sv).name.lower())
+        except Exception:
+            pass
+    return done
+
+
+def _normalize_incoming_batch_spec(raw_spec: dict[str, Any], default_order: int) -> dict[str, Any]:
+    b_name = str(raw_spec.get("batch_name") or raw_spec.get("batchName") or "").strip()
+    try:
+        b_order = int(raw_spec.get("batting_order", raw_spec.get("battingOrder", default_order)) or default_order)
+    except Exception:
+        b_order = default_order
+
+    raw_mode = str(raw_spec.get("scope_mode") or raw_spec.get("scopeMode") or "").strip().lower()
+    unscoped_flag = bool(raw_spec.get("unscoped_auto") or raw_spec.get("unscopedAuto"))
+    raw_filters = raw_spec.get("scope_filters") if "scope_filters" in raw_spec else raw_spec.get("scopeFilters")
+    locked_set = str(raw_spec.get("locked_set") or raw_spec.get("lockedSet") or "").strip()
+    locked_subset = str(raw_spec.get("locked_subset") or raw_spec.get("lockedSubset") or "").strip()
+
+    norm_filters: list[dict] = []
+    if raw_mode == "unscoped_auto" or unscoped_flag:
+        scope_mode = "unscoped_auto"
+        norm_filters = []
+    else:
+        try:
+            from Core.scope_filters import normalize_scope_filters
+
+            norm_filters = normalize_scope_filters(
+                scope_filters=raw_filters,
+                locked_set=locked_set or None,
+                locked_subset=locked_subset or None,
+            )
+        except Exception:
+            norm_filters = list(raw_filters) if isinstance(raw_filters, list) else []
+        scope_mode = "scoped" if norm_filters else "unscoped_auto"
+
+    if "fast_id_only" in raw_spec and raw_spec["fast_id_only"] is not None:
+        fast_id_only = bool(raw_spec["fast_id_only"])
+    elif "fastIdOnly" in raw_spec and raw_spec["fastIdOnly"] is not None:
+        fast_id_only = bool(raw_spec["fastIdOnly"])
+    else:
+        fast_id_only = bool(RUNTIME_CONFIG.get("batch_fast_id_only", True))
+
+    raw_cs = str(raw_spec.get("card_size") or raw_spec.get("cardSize") or "auto").strip().lower()
+    card_size = raw_cs if raw_cs in ("auto", "standard", "mini", "oversized", "graded") else "auto"
+
+    try:
+        default_raw_price = float(
+            raw_spec.get("default_raw_price", raw_spec.get("defaultRawPrice", 1.0)) or 1.0
+        )
+    except Exception:
+        default_raw_price = 1.0
+
+    raw_uc = raw_spec.get("apply_uniform_crop", raw_spec.get("applyUniformCrop", None))
+    apply_uniform_crop = (
+        bool(RUNTIME_CONFIG.get("batch_apply_uniform_crop", True)) if raw_uc is None else bool(raw_uc)
+    )
+
+    parallel_heavy_mode = bool(raw_spec.get("parallel_heavy_mode", raw_spec.get("parallelHeavyMode", False)))
+    auto_split_flatbed = bool(raw_spec.get("auto_split_flatbed", raw_spec.get("autoSplitFlatbed", True)))
+    flatbed_flip_mode = str(raw_spec.get("flatbed_flip_mode") or "auto").strip() or "auto"
+    enable_cardsight_fallback = bool(
+        raw_spec.get("enable_cardsight_fallback", raw_spec.get("enableCardsightFallback", True))
+    )
+    is_graded_batch = (card_size == "graded") or bool(raw_spec.get("is_graded_batch", False))
+    enable_cert_lookup = bool(raw_spec.get("enable_cert_lookup", False))
+    auto_delete_multifeeds = bool(raw_spec.get("auto_delete_multifeeds", True))
+    permanent_delete_multifeeds = bool(raw_spec.get("permanent_delete_multifeeds", False))
+    preset_name = str(raw_spec.get("preset_name") or raw_spec.get("presetName") or "").strip()
+    folder_path_str = str(
+        raw_spec.get("folder_path") or raw_spec.get("folderPath") or raw_spec.get("source_folder") or ""
+    ).strip()
+
+    return {
+        "batch_name": b_name,
+        "batting_order": b_order,
+        "scope_mode": scope_mode,
+        "scope_filters": norm_filters,
+        "preset_name": preset_name,
+        "locked_set": locked_set,
+        "locked_subset": locked_subset,
+        "fast_id_only": fast_id_only,
+        "card_size": card_size,
+        "default_raw_price": default_raw_price,
+        "apply_uniform_crop": apply_uniform_crop,
+        "parallel_heavy_mode": parallel_heavy_mode,
+        "auto_split_flatbed": auto_split_flatbed,
+        "flatbed_flip_mode": flatbed_flip_mode,
+        "enable_cardsight_fallback": enable_cardsight_fallback,
+        "is_graded_batch": is_graded_batch,
+        "enable_cert_lookup": enable_cert_lookup,
+        "auto_delete_multifeeds": auto_delete_multifeeds,
+        "permanent_delete_multifeeds": permanent_delete_multifeeds,
+        "folder_path": folder_path_str,
+    }
+
+
+def enqueue_scoped_batches(
+    scoped_batches: list[dict],
+    *,
+    db_path: Optional[Path] = None,
+    auto_spawn_workers: bool = True,
+    max_workers: Optional[int] = None,
+    log_cb: Optional[Callable[[str], None]] = None,
+) -> dict:
+    """
+    Phase A — Stages ordered `scoped_batches` into SQLite WAL under an interprocess lock:
+      1. Deduplicates batches already `'staged'` or `'running'` with active `'pending'`/`'claimed'` items.
+      2. Resolves incoming folders, optionally splits multi-card flatbed PDFs, and pairs in stack order.
+      3. Runs `<3ms` pre-SKU `detect_multifeed_pair` UP FRONT and quarantines multifeeds to
+         `<BATCHES_DIR>/_Quarantine_Multifeeds/<batch_name>/` BEFORE reserving SKUs.
+      4. Atomically reserves strictly contiguous SKUs across all staged batches in `(batting_order, scan_index)` order.
+      5. Supports hot-appending seamlessly while workers are already running without restarting active workers.
+      6. Stamps `<out_dir>/.batch_processing.lock` immediately and spawns up to `MAX_CONCURRENT_SCAN_WORKERS` workers.
+    """
+    from Core.batch_processor import (
+        _build_holder_counts_and_badges,
+        detect_folder_prefix_holder_mismatch,
+        discover_incoming_scan_batches,
+        pair_scan_folder_inputs,
+    )
+
+    ensure_directories()
+    eff_db_path = init_queue_db(db_path)
+    eff_batches_dir = _resolve_live_batches_dir()
+    eff_batches_dir.mkdir(parents=True, exist_ok=True)
+    staging_lock_path = eff_db_path.with_suffix(".staging.lock")
+    log_fn = log_cb or (lambda _m: None)
+
+    normalized_specs: list[dict[str, Any]] = []
+    for idx, raw_s in enumerate(scoped_batches or [], 1):
+        if not isinstance(raw_s, dict):
+            continue
+        spec = _normalize_incoming_batch_spec(raw_s, default_order=idx)
+        if spec["batch_name"]:
+            normalized_specs.append(spec)
+
+    normalized_specs.sort(key=lambda s: (int(s["batting_order"]), s["batch_name"].lower()))
+
+    with interprocess_file_lock(staging_lock_path, timeout=30.0):
+        conn = _open_queue_db(eff_db_path, ensure_schema=True)
+        try:
+            existing_batch_rows = {
+                str(r["batch_name"]): dict(r)
+                for r in conn.execute("SELECT * FROM scan_batches").fetchall()
+            }
+            active_counts_by_batch: dict[str, int] = {}
+            max_scan_idx_by_batch: dict[str, int] = {}
+            existing_keys_by_batch: dict[str, set[str]] = defaultdict(set)
+            for ir in conn.execute(
+                "SELECT batch_name, scan_index, source_key, status FROM scan_card_items"
+            ).fetchall():
+                bn_i = str(ir["batch_name"])
+                st_i = str(ir["status"] or "")
+                sidx_i = int(ir["scan_index"] or 0)
+                if bn_i not in max_scan_idx_by_batch or sidx_i > max_scan_idx_by_batch[bn_i]:
+                    max_scan_idx_by_batch[bn_i] = sidx_i
+                if st_i in ("pending", "claimed"):
+                    active_counts_by_batch[bn_i] = active_counts_by_batch.get(bn_i, 0) + 1
+                sk_i = str(ir["source_key"] or "").strip().lower()
+                if sk_i:
+                    existing_keys_by_batch[bn_i].add(sk_i)
+
+            was_running_before = any(cnt > 0 for cnt in active_counts_by_batch.values())
+            max_active_batting_order = max(
+                (
+                    int(b_row.get("batting_order") or 0)
+                    for bn_k, b_row in existing_batch_rows.items()
+                    if active_counts_by_batch.get(bn_k, 0) > 0
+                    or str(b_row.get("status") or "") in ("staged", "running")
+                ),
+                default=0,
+            )
+        finally:
+            conn.close()
+
+        # Discover incoming scan folders once if any batch lacks an explicit existing `folder_path`
+        discovered_by_name: Optional[dict[str, Path]] = None
+
+        def _resolve_folder_for_batch(b_name: str, explicit_fp: str) -> Optional[Path]:
+            nonlocal discovered_by_name
+            if explicit_fp:
+                p = Path(explicit_fp)
+                if p.exists() and p.is_dir():
+                    return p
+            if discovered_by_name is None:
+                disc = discover_incoming_scan_batches(scan_roots=_resolve_live_scan_roots())
+                discovered_by_name = {d.batch_name: d.folder_path for d in disc}
+            if b_name in discovered_by_name:
+                return discovered_by_name[b_name]
+            for root_cand in _resolve_live_scan_roots():
+                cand_sub = root_cand / b_name
+                if cand_sub.exists() and cand_sub.is_dir():
+                    return cand_sub
+            return None
+
+        seen_in_call: set[str] = set()
+        skipped_batches: list[dict[str, Any]] = []
+        prepared_batches: list[dict[str, Any]] = []
+        total_pre_quarantined = 0
+
+        # Ensure hot-appended batches retain strict monotonic order after active running batches if needed
+        order_shift = 0
+        if was_running_before and normalized_specs:
+            min_incoming_order = min(int(s["batting_order"]) for s in normalized_specs)
+            if min_incoming_order <= max_active_batting_order:
+                order_shift = max_active_batting_order - min_incoming_order + 1
+
+        for pos_idx, spec in enumerate(normalized_specs):
+            b_name = spec["batch_name"]
+            if b_name in seen_in_call:
+                skipped_batches.append({"batch_name": b_name, "reason": "duplicate_in_request"})
+                continue
+            seen_in_call.add(b_name)
+
+            existing_b = existing_batch_rows.get(b_name)
+            if (
+                existing_b is not None
+                and str(existing_b.get("status") or "") in ("staged", "running")
+                and active_counts_by_batch.get(b_name, 0) > 0
+            ):
+                skipped_batches.append({"batch_name": b_name, "reason": "already_active_in_queue"})
+                log_fn(f"⏭️ [Queue Dedupe] Skipping '{b_name}' — already active in global scan queue.")
+                continue
+
+            src_folder = _resolve_folder_for_batch(b_name, spec["folder_path"])
+            if src_folder is None or not src_folder.exists() or not src_folder.is_dir():
+                skipped_batches.append({"batch_name": b_name, "reason": "incoming_folder_not_found"})
+                log_fn(f"⚠️ [Queue Stage] Incoming folder not found for '{b_name}' — skipping.")
+                continue
+
+            out_dir = eff_batches_dir / sanitize_filename_part(b_name)
+            out_dir.mkdir(parents=True, exist_ok=True)
+
+            # Optional multi-card flatbed PDF auto-split prior to pairing
+            units, orphans = pair_scan_folder_inputs(src_folder, log_cb=log_fn)
+            pdfs_present = [u.front_path for u in units if u.unit_type == "pdf"]
+            if spec["auto_split_flatbed"] and pdfs_present:
+                try:
+                    import Core.vision_grader as _vg
+
+                    _, split_created = _vg.expand_flatbed_pdfs_in_batch_folder(
+                        src_folder,
+                        pdf_files=pdfs_present,
+                        flip_mode=spec["flatbed_flip_mode"],
+                        log_cb=log_fn,
+                    )
+                    if split_created > 0:
+                        log_fn(
+                            f"  ✂️ [{b_name}] Auto-split flatbed PDFs into {split_created} individual 2-page card PDF(s)."
+                        )
+                        units, orphans = pair_scan_folder_inputs(src_folder, log_cb=log_fn)
+                except Exception as split_exc:
+                    log_fn(f"  ⚠️ [{b_name}] Flatbed auto-split fallback note: {split_exc}")
+
+            all_units_snapshot = list(units)
+            holder_counts, holder_badges = _build_holder_counts_and_badges(all_units_snapshot)
+            holder_mismatch_warning = (
+                detect_folder_prefix_holder_mismatch(src_folder.name, all_units_snapshot)
+                or detect_folder_prefix_holder_mismatch(b_name, all_units_snapshot)
+                or ""
+            )
+
+            # Filter out any pairs already processed in manifest / .processed_pdfs.json / prior queue run
+            already_done_keys = _load_already_processed_source_keys(out_dir) | existing_keys_by_batch.get(b_name, set())
+            unprocessed_units = [
+                u
+                for u in units
+                if u.source_key.lower() not in already_done_keys
+                and u.front_path.name.lower() not in already_done_keys
+            ]
+
+            if not unprocessed_units:
+                skipped_batches.append({"batch_name": b_name, "reason": "no_unprocessed_card_units"})
+                continue
+
+            # Up-front fast (<3ms CPU) pre-SKU multifeed check & quarantine BEFORE SKU reservation
+            valid_units: list[Any] = []
+            batch_quarantined_events: list[dict[str, Any]] = []
+            check_multifeeds = (
+                bool(spec["auto_delete_multifeeds"])
+                and not bool(spec["is_graded_batch"])
+                and spec["card_size"] != "graded"
+            )
+            for u in unprocessed_units:
+                if check_multifeeds and u.unit_type != "pdf":
+                    try:
+                        mf_res = detect_multifeed_pair(
+                            u.front_path,
+                            None if u.single_sided else u.back_path,
+                            batch_holder_hint=u.holder_type,
+                        )
+                    except Exception:
+                        mf_res = {"is_multifeed": False}
+
+                    if isinstance(mf_res, dict) and bool(mf_res.get("is_multifeed")):
+                        raw_paths = [u.front_path] + (
+                            [u.back_path] if u.back_path is not None and u.back_path != u.front_path else []
+                        )
+                        q_res = quarantine_or_delete_multifeed_files(
+                            raw_paths,
+                            b_name,
+                            permanent_delete=bool(spec["permanent_delete_multifeeds"]),
+                            quarantine_root=eff_batches_dir / "_Quarantine_Multifeeds",
+                        )
+                        total_pre_quarantined += 1
+                        f_names = [p.name for p in raw_paths if p is not None]
+                        sig_str = ", ".join(mf_res.get("signals") or [])
+                        rsn_str = str(mf_res.get("reason") or sig_str or "multifeed_detected")
+                        q_msg = (
+                            f"🗑️ [MULTIFEED QUARANTINED] [{b_name}] {', '.join(f_names)} — "
+                            f"{rsn_str} (signals=[{sig_str}], conf={float(mf_res.get('confidence', 0.0) or 0.0):.2f}; "
+                            f"ZERO SKU consumed)"
+                        )
+                        log_fn(q_msg)
+                        try:
+                            from Core.master_logger import log_master_event
+
+                            log_master_event(
+                                "MULTIFEED",
+                                q_msg,
+                                level="WARN",
+                                extra={
+                                    "batch_name": b_name,
+                                    "phase": "pre_sku_staging",
+                                    "files": f_names,
+                                    "signals": mf_res.get("signals", []),
+                                    "reason": rsn_str,
+                                    "quarantined_files": q_res.get("quarantined_files", []),
+                                },
+                            )
+                        except Exception:
+                            pass
+                        batch_quarantined_events.append(
+                            {
+                                "source_key": u.source_key,
+                                "files": f_names,
+                                "signals": mf_res.get("signals", []),
+                                "confidence": mf_res.get("confidence", 0.0),
+                                "reason": rsn_str,
+                                "quarantined_files": q_res.get("quarantined_files", []),
+                                "permanent_delete": bool(spec["permanent_delete_multifeeds"]),
+                                "phase": "pre_sku",
+                            }
+                        )
+                        continue
+                valid_units.append(u)
+
+            eff_order = int(spec["batting_order"]) + order_shift
+            start_scan_idx = (max_scan_idx_by_batch[b_name] + 1) if b_name in max_scan_idx_by_batch else 0
+            if not valid_units and batch_quarantined_events:
+                # Every candidate pair in this batch was a multifeed -> finalize empty READY_FOR_REVIEW report cleanly
+                rep_now = {
+                    "schema_version": 1,
+                    "status": "READY_FOR_REVIEW",
+                    "is_locked_by_scan_ingest": False,
+                    "batch_name": b_name,
+                    "queue_order": eff_order,
+                    "source_folder": str(src_folder),
+                    "output_folder": str(out_dir),
+                    "generated_at": datetime.now().isoformat(timespec="seconds"),
+                    "total_units": len(all_units_snapshot),
+                    "processed_count": 0,
+                    "pre_quarantined_count": len(batch_quarantined_events),
+                    "multifeeds_deleted": len(batch_quarantined_events),
+                    "multifeeds": batch_quarantined_events,
+                    "holder_counts": holder_counts,
+                    "holder_badges": holder_badges,
+                    "holder_mismatch_warning": holder_mismatch_warning,
+                    "orphan_count": len(orphans),
+                    "orphans": [{"file": o.path.name, "path": str(o.path), "reason": o.reason} for o in orphans],
+                    "errors": [],
+                }
+                _atomic_write_json(out_dir / "ingest_report.json", rep_now)
+                _atomic_write_json(out_dir / "batch_ingest_report.json", rep_now)
+                skipped_batches.append({"batch_name": b_name, "reason": "all_units_quarantined_as_multifeeds"})
+                continue
+
+            prepared_batches.append(
+                {
+                    "spec": spec,
+                    "batch_name": b_name,
+                    "folder_path": src_folder,
+                    "out_dir": out_dir,
+                    "batting_order": eff_order,
+                    "start_scan_index": start_scan_idx,
+                    "valid_units": valid_units,
+                    "pre_quarantined_events": batch_quarantined_events,
+                    "holder_counts": holder_counts,
+                    "holder_badges": holder_badges,
+                    "holder_mismatch_warning": holder_mismatch_warning,
+                    "unit_counts": {
+                        "png_pair": sum(1 for u in valid_units if u.unit_type == "png_pair"),
+                        "jpg_pair": sum(1 for u in valid_units if u.unit_type == "jpg_pair"),
+                        "pdf": sum(1 for u in valid_units if u.unit_type == "pdf"),
+                    },
+                    "orphans": [{"file": o.path.name, "path": str(o.path), "reason": o.reason} for o in orphans],
+                    "existing_batch_row": existing_b,
+                }
+            )
+
+        # Sort prepared batches strictly by (batting_order, batch_name) and reserve 100% contiguous SKUs
+        prepared_batches.sort(key=lambda b: (int(b["batting_order"]), b["batch_name"].lower()))
+        total_new_cards = sum(len(b["valid_units"]) for b in prepared_batches)
+
+        first_reserved_sku_int = 0
+        if total_new_cards > 0:
+            first_reserved_sku_int = _db.reserve_next_sku_int(total_new_cards)
+
+        global_first_sku = f"{first_reserved_sku_int:07d}" if total_new_cards > 0 else ""
+        global_last_sku = (
+            f"{first_reserved_sku_int + total_new_cards - 1:07d}" if total_new_cards > 0 else ""
+        )
+
+        staged_summaries: list[dict[str, Any]] = []
+        if total_new_cards > 0:
+            now_ts = time.time()
+            sku_cursor = first_reserved_sku_int
+            conn = _open_queue_db(eff_db_path, ensure_schema=True)
+            try:
+                _begin_immediate_with_retry(conn)
+                try:
+                    for pb in prepared_batches:
+                        b_name = pb["batch_name"]
+                        spec = pb["spec"]
+                        v_units = pb["valid_units"]
+                        n_cards = len(v_units)
+                        b_first_sku = f"{sku_cursor:07d}"
+                        b_last_sku = f"{sku_cursor + n_cards - 1:07d}"
+                        prev_row = pb["existing_batch_row"]
+
+                        batch_cfg_obj = {
+                            "preset_name": spec["preset_name"],
+                            "locked_set": spec["locked_set"],
+                            "locked_subset": spec["locked_subset"],
+                            "fast_id_only": spec["fast_id_only"],
+                            "card_size": spec["card_size"],
+                            "default_raw_price": spec["default_raw_price"],
+                            "apply_uniform_crop": spec["apply_uniform_crop"],
+                            "parallel_heavy_mode": spec["parallel_heavy_mode"],
+                            "auto_split_flatbed": spec["auto_split_flatbed"],
+                            "flatbed_flip_mode": spec["flatbed_flip_mode"],
+                            "enable_cardsight_fallback": spec["enable_cardsight_fallback"],
+                            "is_graded_batch": spec["is_graded_batch"],
+                            "enable_cert_lookup": spec["enable_cert_lookup"],
+                            "auto_delete_multifeeds": spec["auto_delete_multifeeds"],
+                            "permanent_delete_multifeeds": spec["permanent_delete_multifeeds"],
+                            "holder_counts": pb["holder_counts"],
+                            "holder_badges": pb["holder_badges"],
+                            "holder_mismatch_warning": pb["holder_mismatch_warning"],
+                            "unit_counts": pb["unit_counts"],
+                            "orphans": pb["orphans"],
+                            "pre_quarantined_events": (
+                                list(
+                                    (
+                                        json.loads(prev_row["batch_config_json"] or "{}").get(
+                                            "pre_quarantined_events"
+                                        )
+                                        or []
+                                    )
+                                    if prev_row
+                                    else []
+                                )
+                                + pb["pre_quarantined_events"]
+                            ),
+                        }
+
+                        if prev_row is not None:
+                            prev_total = int(prev_row.get("total_cards") or 0)
+                            prev_q = int(prev_row.get("pre_quarantined_count") or 0)
+                            keep_first = str(prev_row.get("first_sku") or b_first_sku)
+                            conn.execute(
+                                """
+                                UPDATE scan_batches
+                                SET folder_path = ?,
+                                    out_dir = ?,
+                                    batting_order = ?,
+                                    status = 'staged',
+                                    scope_mode = ?,
+                                    scope_filters_json = ?,
+                                    batch_config_json = ?,
+                                    total_cards = ?,
+                                    pre_quarantined_count = ?,
+                                    first_sku = ?,
+                                    last_sku = ?,
+                                    updated_at = ?,
+                                    completed_at = NULL
+                                WHERE batch_name = ?
+                                """,
+                                (
+                                    str(pb["folder_path"]),
+                                    str(pb["out_dir"]),
+                                    int(pb["batting_order"]),
+                                    spec["scope_mode"],
+                                    json.dumps(spec["scope_filters"], ensure_ascii=False),
+                                    json.dumps(batch_cfg_obj, ensure_ascii=False),
+                                    prev_total + n_cards,
+                                    prev_q + len(pb["pre_quarantined_events"]),
+                                    keep_first,
+                                    b_last_sku,
+                                    now_ts,
+                                    b_name,
+                                ),
+                            )
+                        else:
+                            conn.execute(
+                                """
+                                INSERT INTO scan_batches (
+                                    batch_name, folder_path, out_dir, batting_order, status,
+                                    scope_mode, scope_filters_json, batch_config_json,
+                                    shared_learned_state_json, total_cards, pre_quarantined_count,
+                                    first_sku, last_sku, created_at, updated_at, completed_at
+                                ) VALUES (?, ?, ?, ?, 'staged', ?, ?, ?, '{}', ?, ?, ?, ?, ?, ?, NULL)
+                                """,
+                                (
+                                    b_name,
+                                    str(pb["folder_path"]),
+                                    str(pb["out_dir"]),
+                                    int(pb["batting_order"]),
+                                    spec["scope_mode"],
+                                    json.dumps(spec["scope_filters"], ensure_ascii=False),
+                                    json.dumps(batch_cfg_obj, ensure_ascii=False),
+                                    n_cards,
+                                    len(pb["pre_quarantined_events"]),
+                                    b_first_sku,
+                                    b_last_sku,
+                                    now_ts,
+                                    now_ts,
+                                ),
+                            )
+
+                        item_rows_to_insert = []
+                        start_sidx = int(pb["start_scan_index"])
+                        for local_idx, unit in enumerate(v_units):
+                            s_idx = start_sidx + local_idx
+                            sku_s = f"{sku_cursor:07d}"
+                            sku_cursor += 1
+                            item_rows_to_insert.append(
+                                (
+                                    b_name,
+                                    int(pb["batting_order"]),
+                                    s_idx,
+                                    sku_s,
+                                    str(unit.source_key),
+                                    json.dumps(serialize_scan_card_unit(unit), ensure_ascii=False),
+                                )
+                            )
+
+                        conn.executemany(
+                            """
+                            INSERT INTO scan_card_items (
+                                batch_name, batting_order, scan_index, preassigned_sku,
+                                source_key, unit_json, status, attempt_count
+                            ) VALUES (?, ?, ?, ?, ?, ?, 'pending', 0)
+                            """,
+                            item_rows_to_insert,
+                        )
+
+                        _stamp_queue_batch_lockfile(b_name, pb["out_dir"])
+                        staged_summaries.append(
+                            {
+                                "batch_name": b_name,
+                                "batting_order": int(pb["batting_order"]),
+                                "scope_mode": spec["scope_mode"],
+                                "cards_enqueued": n_cards,
+                                "pre_quarantined_count": len(pb["pre_quarantined_events"]),
+                                "first_sku": b_first_sku,
+                                "last_sku": b_last_sku,
+                                "out_dir": str(pb["out_dir"]),
+                                "folder_path": str(pb["folder_path"]),
+                            }
+                        )
+                    conn.execute("COMMIT;")
+                except Exception:
+                    try:
+                        conn.execute("ROLLBACK;")
+                    except Exception:
+                        pass
+                    raise
+            finally:
+                conn.close()
+
+    workers_started = 0
+    active_workers_cnt = 0
+    worker_lanes: list[str] = []
+    worker_pids: list[int] = []
+
+    if auto_spawn_workers:
+        summary_check = get_active_queue_summary(db_path=eff_db_path)
+        if int(summary_check.get("pending_cards") or 0) > 0:
+            try:
+                import cli as _cli_mod
+
+                ensure_fn = getattr(_cli_mod, "ensure_global_scan_queue_workers", None)
+                if callable(ensure_fn):
+                    spawn_res = ensure_fn(
+                        max_workers=max_workers,
+                        db_path=eff_db_path,
+                    )
+                    workers_started = int(spawn_res.get("workers_started") or 0)
+                    active_workers_cnt = int(spawn_res.get("active_workers") or 0)
+                    worker_lanes = list(spawn_res.get("lanes") or [])
+                    worker_pids = list(spawn_res.get("pids") or [])
+            except Exception as spawn_exc:
+                log_fn(f"⚠️ [Queue Worker Spawn] Could not auto-spawn background workers: {spawn_exc}")
+
+    final_summary = get_active_queue_summary(db_path=eff_db_path)
+    if active_workers_cnt <= 0:
+        active_workers_cnt = int(final_summary.get("active_workers") or 0)
+
+    return {
+        "ok": True,
+        "success": True,
+        "appended_to_running": bool(was_running_before and total_new_cards > 0),
+        "staged_batches": staged_summaries,
+        "skipped_batches": skipped_batches,
+        "total_cards_enqueued": int(total_new_cards),
+        "pre_quarantined_multifeeds": int(total_pre_quarantined),
+        "sku_range": [global_first_sku, global_last_sku] if total_new_cards > 0 else [],
+        "workers_started": int(workers_started),
+        "active_workers": int(active_workers_cnt),
+        "worker_lanes": worker_lanes,
+        "pids": worker_pids,
+        "active_queue_summary": final_summary,
+    }
+
+
+# ==============================================================================
+# 5. PHASE B — ATOMIC MICRO-SLICE CLAIMING & STALE DEAD-PID RECOVERY
+# ==============================================================================
+def claim_next_micro_slice(
+    worker_id: str,
+    worker_pid: int,
+    slice_size: int = DEFAULT_MICRO_SLICE_SIZE,
+    stale_timeout_sec: float = DEFAULT_STALE_CLAIM_TIMEOUT_SEC,
+    db_path: Optional[Path] = None,
+) -> Optional[dict[str, Any]]:
+    """
+    Phase B — Atomically recovers stale/dead-PID claims and claims up to `slice_size` (default 8)
+    consecutive `pending` cards from the lowest `(batting_order, batch_id)` batch inside `BEGIN IMMEDIATE`.
+    """
+    eff_db_path = resolve_queue_db_path(db_path)
+    if not eff_db_path.exists():
+        return None
+
+    eff_slice_size = max(1, int(slice_size or DEFAULT_MICRO_SLICE_SIZE))
+    eff_timeout = max(1.0, float(stale_timeout_sec or DEFAULT_STALE_CLAIM_TIMEOUT_SEC))
+    w_id = str(worker_id or "worker")
+    w_pid = int(worker_pid or os.getpid())
+
+    batches_needing_finalize_check: set[str] = set()
+    claimed_payload: Optional[dict[str, Any]] = None
+
+    conn = _open_queue_db(eff_db_path, ensure_schema=True)
+    try:
+        _begin_immediate_with_retry(conn)
+        try:
+            now_ts = time.time()
+            # 1. Stale-claim recovery (dead worker PID or heartbeat timeout exceeded)
+            claimed_rows = conn.execute(
+                """
+                SELECT item_id, batch_name, worker_pid, claimed_at, heartbeat_at, attempt_count
+                FROM scan_card_items
+                WHERE status = 'claimed'
+                """
+            ).fetchall()
+
+            pid_alive_cache: dict[int, bool] = {}
+            for cr in claimed_rows:
+                c_pid = int(cr["worker_pid"] or 0)
+                if c_pid > 0:
+                    if c_pid not in pid_alive_cache:
+                        pid_alive_cache[c_pid] = _is_worker_pid_alive(c_pid)
+                    pid_dead = not pid_alive_cache[c_pid]
+                else:
+                    pid_dead = True
+
+                last_hb = float(cr["heartbeat_at"] or cr["claimed_at"] or 0.0)
+                hb_stale = (last_hb <= 0.0) or ((now_ts - last_hb) > eff_timeout)
+
+                if pid_dead or hb_stale:
+                    next_att = int(cr["attempt_count"] or 0) + 1
+                    item_id_c = int(cr["item_id"])
+                    b_name_c = str(cr["batch_name"])
+                    if next_att >= MAX_ITEM_ATTEMPTS:
+                        rsn = (
+                            f"Worker PID {c_pid} exited unexpectedly (attempt {next_att}/{MAX_ITEM_ATTEMPTS})"
+                            if pid_dead
+                            else f"Claim heartbeat timed out >{eff_timeout:.0f}s (attempt {next_att}/{MAX_ITEM_ATTEMPTS})"
+                        )
+                        conn.execute(
+                            """
+                            UPDATE scan_card_items
+                            SET status = 'error',
+                                attempt_count = ?,
+                                worker_id = NULL,
+                                worker_pid = NULL,
+                                completed_at = ?,
+                                error_msg = ?
+                            WHERE item_id = ?
+                            """,
+                            (next_att, now_ts, rsn, item_id_c),
+                        )
+                        batches_needing_finalize_check.add(b_name_c)
+                    else:
+                        conn.execute(
+                            """
+                            UPDATE scan_card_items
+                            SET status = 'pending',
+                                attempt_count = ?,
+                                worker_id = NULL,
+                                worker_pid = NULL,
+                                claimed_at = NULL,
+                                heartbeat_at = NULL
+                            WHERE item_id = ?
+                            """,
+                            (next_att, item_id_c),
+                        )
+
+            # 2. Pick lowest `(batting_order, batch_id)` batch that has `status = 'pending'` items
+            batch_row = conn.execute(
+                """
+                SELECT b.*
+                FROM scan_batches b
+                WHERE EXISTS (
+                    SELECT 1 FROM scan_card_items i
+                    WHERE i.batch_name = b.batch_name AND i.status = 'pending'
+                )
+                ORDER BY b.batting_order ASC, b.batch_id ASC
+                LIMIT 1
+                """
+            ).fetchone()
+
+            if batch_row is not None:
+                target_bn = str(batch_row["batch_name"])
+                pending_slice = conn.execute(
+                    """
+                    SELECT *
+                    FROM scan_card_items
+                    WHERE batch_name = ? AND status = 'pending'
+                    ORDER BY scan_index ASC
+                    LIMIT ?
+                    """,
+                    (target_bn, eff_slice_size),
+                ).fetchall()
+
+                if pending_slice:
+                    claimed_ids = [int(r["item_id"]) for r in pending_slice]
+                    placeholders = ",".join("?" for _ in claimed_ids)
+                    conn.execute(
+                        f"""
+                        UPDATE scan_card_items
+                        SET status = 'claimed',
+                            worker_id = ?,
+                            worker_pid = ?,
+                            claimed_at = ?,
+                            heartbeat_at = ?
+                        WHERE item_id IN ({placeholders})
+                        """,
+                        [w_id, w_pid, now_ts, now_ts, *claimed_ids],
+                    )
+                    conn.execute(
+                        """
+                        UPDATE scan_batches
+                        SET status = 'running',
+                            updated_at = ?
+                        WHERE batch_name = ?
+                        """,
+                        (now_ts, target_bn),
+                    )
+
+                    items_out: list[dict[str, Any]] = []
+                    for r in pending_slice:
+                        u_dict = json.loads(r["unit_json"] or "{}")
+                        items_out.append(
+                            {
+                                "item_id": int(r["item_id"]),
+                                "batch_name": target_bn,
+                                "batting_order": int(r["batting_order"]),
+                                "scan_index": int(r["scan_index"]),
+                                "preassigned_sku": str(r["preassigned_sku"]),
+                                "source_key": str(r["source_key"]),
+                                "unit_dict": u_dict,
+                                "unit": deserialize_scan_card_unit(u_dict),
+                                "attempt_count": int(r["attempt_count"] or 0),
+                            }
+                        )
+
+                    claimed_payload = {
+                        "batch_id": int(batch_row["batch_id"]),
+                        "batch_name": target_bn,
+                        "folder_path": str(batch_row["folder_path"]),
+                        "out_dir": str(batch_row["out_dir"]),
+                        "batting_order": int(batch_row["batting_order"]),
+                        "scope_mode": str(batch_row["scope_mode"]),
+                        "scope_filters": json.loads(batch_row["scope_filters_json"] or "[]"),
+                        "batch_config": json.loads(batch_row["batch_config_json"] or "{}"),
+                        "shared_learned_state": json.loads(batch_row["shared_learned_state_json"] or "{}"),
+                        "total_cards": int(batch_row["total_cards"] or 0),
+                        "first_sku": str(batch_row["first_sku"] or ""),
+                        "last_sku": str(batch_row["last_sku"] or ""),
+                        "worker_id": w_id,
+                        "worker_pid": w_pid,
+                        "claimed_at": now_ts,
+                        "items": items_out,
+                    }
+
+            conn.execute("COMMIT;")
+        except Exception:
+            try:
+                conn.execute("ROLLBACK;")
+            except Exception:
+                pass
+            raise
+    finally:
+        conn.close()
+
+    # If stale-claim recovery transitioned a batch's last remaining card to 'error', finalize/unlock it cleanly
+    for bn_fin in batches_needing_finalize_check:
+        try:
+            flush_batch_outputs_from_queue(bn_fin, db_path=eff_db_path, finalize_if_complete=True)
+        except Exception:
+            pass
+
+    return claimed_payload
+
+
+def heartbeat_claimed_items(
+    item_ids: Sequence[int],
+    *,
+    worker_pid: Optional[int] = None,
+    db_path: Optional[Path] = None,
+) -> None:
+    ids = [int(x) for x in (item_ids or ()) if x is not None]
+    if not ids:
+        return
+    eff_db_path = resolve_queue_db_path(db_path)
+    if not eff_db_path.exists():
+        return
+    now_ts = time.time()
+    placeholders = ",".join("?" for _ in ids)
+    conn = _open_queue_db(eff_db_path, ensure_schema=False)
+    try:
+        _begin_immediate_with_retry(conn)
+        try:
+            if worker_pid is not None:
+                conn.execute(
+                    f"UPDATE scan_card_items SET heartbeat_at = ? WHERE status = 'claimed' AND worker_pid = ? AND item_id IN ({placeholders})",
+                    [now_ts, int(worker_pid), *ids],
+                )
+            else:
+                conn.execute(
+                    f"UPDATE scan_card_items SET heartbeat_at = ? WHERE status = 'claimed' AND item_id IN ({placeholders})",
+                    [now_ts, *ids],
+                )
+            conn.execute("COMMIT;")
+        except Exception:
+            try:
+                conn.execute("ROLLBACK;")
+            except Exception:
+                pass
+    finally:
+        conn.close()
+
+
+def record_card_item_result(
+    item_id: int,
+    *,
+    status: str,
+    manifest_row: Optional[dict[str, Any]] = None,
+    item_metadata: Optional[dict[str, Any]] = None,
+    card_geometry: Optional[dict[str, Any]] = None,
+    phase_timings: Optional[dict[str, Any]] = None,
+    error_msg: str = "",
+    heartbeat_sibling_ids: Optional[Sequence[int]] = None,
+    db_path: Optional[Path] = None,
+) -> None:
+    """Persists a completed/quarantined/errored card item into SQLite WAL and refreshes sibling heartbeats."""
+    if status not in ("done", "quarantined_multifeed", "error"):
+        raise ValueError(f"Unsupported terminal item status: {status}")
+
+    eff_db_path = resolve_queue_db_path(db_path)
+    now_ts = time.time()
+    man_json = json.dumps(manifest_row, ensure_ascii=False) if isinstance(manifest_row, dict) else None
+    meta_json = json.dumps(item_metadata, ensure_ascii=False) if isinstance(item_metadata, dict) else None
+    geom_json = json.dumps(card_geometry, ensure_ascii=False) if isinstance(card_geometry, dict) else None
+    pt_dict = phase_timings
+    if pt_dict is None and isinstance(item_metadata, dict) and isinstance(item_metadata.get("phase_timings"), dict):
+        pt_dict = item_metadata["phase_timings"]
+    pt_json = json.dumps(pt_dict, ensure_ascii=False) if isinstance(pt_dict, dict) else None
+
+    sib_ids = [int(x) for x in (heartbeat_sibling_ids or ()) if x is not None and int(x) != int(item_id)]
+
+    conn = _open_queue_db(eff_db_path, ensure_schema=True)
+    try:
+        _begin_immediate_with_retry(conn)
+        try:
+            conn.execute(
+                """
+                UPDATE scan_card_items
+                SET status = ?,
+                    heartbeat_at = ?,
+                    completed_at = ?,
+                    manifest_row_json = ?,
+                    item_metadata_json = ?,
+                    card_geometry_json = ?,
+                    phase_timings_json = ?,
+                    error_msg = ?
+                WHERE item_id = ?
+                """,
+                (
+                    status,
+                    now_ts,
+                    now_ts,
+                    man_json,
+                    meta_json,
+                    geom_json,
+                    pt_json,
+                    str(error_msg or ""),
+                    int(item_id),
+                ),
+            )
+            if sib_ids:
+                ph = ",".join("?" for _ in sib_ids)
+                conn.execute(
+                    f"UPDATE scan_card_items SET heartbeat_at = ? WHERE status = 'claimed' AND item_id IN ({ph})",
+                    [now_ts, *sib_ids],
+                )
+            conn.execute("COMMIT;")
+        except Exception:
+            try:
+                conn.execute("ROLLBACK;")
+            except Exception:
+                pass
+            raise
+    finally:
+        conn.close()
+
+
+def release_unprocessed_claimed_items(
+    item_ids: Sequence[int],
+    *,
+    db_path: Optional[Path] = None,
+) -> None:
+    """Releases untouched items in a cooperatively stopped slice back to `status='pending'` immediately."""
+    ids = [int(x) for x in (item_ids or ()) if x is not None]
+    if not ids:
+        return
+    eff_db_path = resolve_queue_db_path(db_path)
+    if not eff_db_path.exists():
+        return
+    ph = ",".join("?" for _ in ids)
+    conn = _open_queue_db(eff_db_path, ensure_schema=False)
+    try:
+        _begin_immediate_with_retry(conn)
+        try:
+            conn.execute(
+                f"""
+                UPDATE scan_card_items
+                SET status = 'pending',
+                    worker_id = NULL,
+                    worker_pid = NULL,
+                    claimed_at = NULL,
+                    heartbeat_at = NULL
+                WHERE status = 'claimed' AND item_id IN ({ph})
+                """,
+                ids,
+            )
+            conn.execute("COMMIT;")
+        except Exception:
+            try:
+                conn.execute("ROLLBACK;")
+            except Exception:
+                pass
+    finally:
+        conn.close()
+
+
+# ==============================================================================
+# 6. SHARED BATCH LEARNED STATE MERGING (ORIENTATION + CMP + BATCH_CONFIRMED)
+# ==============================================================================
+def merge_batch_shared_learned_state(
+    batch_name: str,
+    delta: dict[str, Any],
+    *,
+    out_dir: Optional[Path] = None,
+    db_path: Optional[Path] = None,
+) -> dict[str, Any]:
+    """
+    Atomically merges a worker slice's learned orientation counts, `Batch_Confirmed`
+    duplicate templates, and harvested CMP codes into `scan_batches.shared_learned_state_json`
+    AND `<out_dir>/.batch_shared_state.json`.
+    """
+    if not isinstance(delta, dict) or not delta:
+        return {}
+
+    eff_db_path = resolve_queue_db_path(db_path)
+    merged: dict[str, Any] = {}
+    resolved_out_dir = Path(out_dir) if out_dir is not None else None
+
+    conn = _open_queue_db(eff_db_path, ensure_schema=True)
+    try:
+        _begin_immediate_with_retry(conn)
+        try:
+            row = conn.execute(
+                "SELECT shared_learned_state_json, out_dir FROM scan_batches WHERE batch_name = ?",
+                (batch_name,),
+            ).fetchone()
+            if row is None:
+                conn.execute("COMMIT;")
+                return {}
+            if resolved_out_dir is None and row["out_dir"]:
+                resolved_out_dir = Path(str(row["out_dir"]))
+            cur = json.loads(row["shared_learned_state_json"] or "{}")
+            if not isinstance(cur, dict):
+                cur = {}
+
+            # 1. Orientation CW counts by aspect ('portrait' / 'landscape')
+            for map_key, delta_key in (
+                ("back_cw_counts_by_orient", "back_cw_counts_by_orient_delta"),
+                ("front_cw_counts_by_orient", "front_cw_counts_by_orient_delta"),
+            ):
+                cur_map = cur.get(map_key) if isinstance(cur.get(map_key), dict) else {}
+                d_map = delta.get(delta_key) if isinstance(delta.get(delta_key), dict) else {}
+                for orient_k in ("portrait", "landscape"):
+                    o_cur = cur_map.get(orient_k) if isinstance(cur_map.get(orient_k), dict) else {}
+                    o_del = d_map.get(orient_k) if isinstance(d_map.get(orient_k), dict) else {}
+                    for deg_k, cnt_v in o_del.items():
+                        ds = str(int(deg_k) % 360)
+                        o_cur[ds] = int(o_cur.get(ds, 0) or 0) + int(cnt_v or 0)
+                    if o_cur:
+                        cur_map[orient_k] = o_cur
+                cur[map_key] = cur_map
+
+            if delta.get("last_back_angle") is not None:
+                cur["last_back_angle"] = int(delta["last_back_angle"]) % 360
+
+            # 2. Confirmed cards (`Batch_Confirmed` duplicate cache + 5-card soft set/subset priors)
+            cur_conf = cur.get("confirmed_cards") if isinstance(cur.get("confirmed_cards"), dict) else {}
+            d_conf = delta.get("confirmed_cards_delta") if isinstance(delta.get("confirmed_cards_delta"), dict) else {}
+            for ck, cv in d_conf.items():
+                if not isinstance(cv, dict):
+                    continue
+                if ck in cur_conf and isinstance(cur_conf[ck], dict):
+                    cur_conf[ck]["confirmed_count"] = int(cur_conf[ck].get("confirmed_count", 1) or 1) + int(
+                        cv.get("confirmed_count", 1) or 1
+                    )
+                    for opt_k in ("front_vec", "back_vec", "preview_f_path", "preview_b_path", "front_rel", "back_rel"):
+                        if not cur_conf[ck].get(opt_k) and cv.get(opt_k):
+                            cur_conf[ck][opt_k] = cv[opt_k]
+                elif len(cur_conf) < 600:
+                    cur_conf[ck] = dict(cv)
+            cur["confirmed_cards"] = cur_conf
+
+            # 3. Harvested CMP codes
+            cur_cmp = cur.get("harvested_cmp_codes") if isinstance(cur.get("harvested_cmp_codes"), dict) else {}
+            d_cmp = delta.get("harvested_cmp_codes_delta") if isinstance(delta.get("harvested_cmp_codes_delta"), dict) else {}
+            for cmp_k, cmp_v in d_cmp.items():
+                if not isinstance(cmp_v, dict):
+                    continue
+                if cmp_k in cur_cmp and isinstance(cur_cmp[cmp_k], dict):
+                    cur_cmp[cmp_k]["count"] = int(cur_cmp[cmp_k].get("count", 1) or 1) + int(cmp_v.get("count", 1) or 1)
+                else:
+                    cur_cmp[cmp_k] = dict(cmp_v)
+            cur["harvested_cmp_codes"] = cur_cmp
+
+            merged = cur
+            conn.execute(
+                "UPDATE scan_batches SET shared_learned_state_json = ?, updated_at = ? WHERE batch_name = ?",
+                (json.dumps(merged, ensure_ascii=False), time.time(), batch_name),
+            )
+            conn.execute("COMMIT;")
+        except Exception:
+            try:
+                conn.execute("ROLLBACK;")
+            except Exception:
+                pass
+            raise
+    finally:
+        conn.close()
+
+    if resolved_out_dir is not None and merged:
+        try:
+            resolved_out_dir.mkdir(parents=True, exist_ok=True)
+            _atomic_write_json(resolved_out_dir / ".batch_shared_state.json", merged)
+        except Exception:
+            pass
+    return merged
+
+
+# ==============================================================================
+# 7. PHASE C — SORTED MANIFEST FLUSH & IMMEDIATE `READY_FOR_REVIEW` UNLOCK
+# ==============================================================================
+def _sku_sort_tuple(sku_str: str) -> tuple[int, int, str]:
+    s = str(sku_str or "").strip()
+    if s.isdigit():
+        return (0, int(s), s)
+    return (1, 0, s)
+
+
+def flush_batch_outputs_from_queue(
+    batch_name: str,
+    *,
+    db_path: Optional[Path] = None,
+    finalize_if_complete: bool = True,
+) -> dict[str, Any]:
+    """
+    Phase C — Thread/Process-Safe Batch Resorting, Manifest Flush & Immediate `READY_FOR_REVIEW` Unlock.
+    Under `interprocess_file_lock(out_dir / '.manifest_flush.lock')`:
+      1. Reads all `scan_card_items` for `batch_name` from SQLite and merges `status='done'` rows
+         with any pre-existing disk rows & concurrent user review edits.
+      2. Resorts strictly by `(scan_index, SKU)` and assigns exact stack `Scan_Order` & `queue_order`
+         plus deterministic stack-ordered `Copy_Number`.
+      3. Atomically writes `Batch_Inventory_Manifest.csv`, `batch_items_metadata.json`,
+         `batch_geometry_manifest.json`, and `.processed_pdfs.json`.
+      4. When `pending + claimed == 0`, immediately writes `ingest_report.json` & `batch_ingest_report.json`
+         (`status='READY_FOR_REVIEW'`, `is_locked_by_scan_ingest=False`), marks `scan_batches.status='READY_FOR_REVIEW'`,
+         and deletes `.batch_processing.lock` + `.batch_worker.lock.json`.
+    """
+    eff_db_path = resolve_queue_db_path(db_path)
+    if not eff_db_path.exists():
+        return {"ok": False, "batch_name": batch_name, "status": "missing_db"}
+
+    conn = _open_queue_db(eff_db_path, ensure_schema=False)
+    try:
+        b_row = conn.execute("SELECT * FROM scan_batches WHERE batch_name = ?", (batch_name,)).fetchone()
+        if b_row is None:
+            return {"ok": False, "batch_name": batch_name, "status": "unknown_batch"}
+        b_dict = dict(b_row)
+    finally:
+        conn.close()
+
+    out_dir = Path(str(b_dict["out_dir"])) if b_dict.get("out_dir") else (
+        _resolve_live_batches_dir() / sanitize_filename_part(batch_name)
+    )
+    out_dir.mkdir(parents=True, exist_ok=True)
+    flush_lock = out_dir / ".manifest_flush.lock"
+    manifest_cols = _get_manifest_columns()
+
+    with interprocess_file_lock(flush_lock, timeout=30.0):
+        conn = _open_queue_db(eff_db_path, ensure_schema=False)
+        try:
+            b_row_fresh = conn.execute("SELECT * FROM scan_batches WHERE batch_name = ?", (batch_name,)).fetchone()
+            if b_row_fresh is None:
+                return {"ok": False, "batch_name": batch_name, "status": "unknown_batch"}
+            b_dict = dict(b_row_fresh)
+            item_rows = [
+                dict(r)
+                for r in conn.execute(
+                    "SELECT * FROM scan_card_items WHERE batch_name = ? ORDER BY scan_index ASC, item_id ASC",
+                    (batch_name,),
+                ).fetchall()
+            ]
+        finally:
+            conn.close()
+
+        pending_cnt = sum(1 for r in item_rows if r["status"] == "pending")
+        claimed_cnt = sum(1 for r in item_rows if r["status"] == "claimed")
+        done_rows = [r for r in item_rows if r["status"] == "done"]
+        mid_quarantined_rows = [r for r in item_rows if r["status"] == "quarantined_multifeed"]
+        error_rows = [r for r in item_rows if r["status"] == "error"]
+
+        man_path = out_dir / "Batch_Inventory_Manifest.csv"
+        items_meta_path = out_dir / "batch_items_metadata.json"
+        geom_manifest_path = out_dir / "batch_geometry_manifest.json"
+        checkpoint_path = out_dir / ".processed_pdfs.json"
+
+        # Load current disk manifest & metadata so pre-existing rows + concurrent user edits are preserved
+        disk_rows_by_sku: dict[str, dict[str, str]] = {}
+        disk_order_by_sku: dict[str, int] = {}
+        if man_path.is_file():
+            try:
+                disk_df = pd.read_csv(man_path, dtype=str, keep_default_na=False)
+                for d_idx, (_, dr) in enumerate(disk_df.iterrows()):
+                    d_sku = str(dr.get("SKU") or "").strip()
+                    if not d_sku:
+                        continue
+                    d_rec = {
+                        col: (_db.normalize_set_name(dr.get(col, "")) if col == "Set" else str(dr.get(col, "")))
+                        for col in manifest_cols
+                    }
+                    disk_rows_by_sku[d_sku] = d_rec
+                    try:
+                        so_v = int(str(dr.get("Scan_Order") or "").strip()) - 1
+                    except Exception:
+                        so_v = d_idx
+                    disk_order_by_sku[d_sku] = max(0, so_v)
+            except Exception:
+                pass
+
+        disk_items_meta: dict[str, dict[str, Any]] = {}
+        if items_meta_path.is_file():
+            try:
+                raw_im = json.loads(items_meta_path.read_text(encoding="utf-8-sig"))
+                if isinstance(raw_im, dict):
+                    disk_items_meta = {str(k): v for k, v in raw_im.items() if isinstance(v, dict)}
+            except Exception:
+                pass
+
+        disk_geom_meta: dict[str, dict[str, Any]] = {}
+        if geom_manifest_path.is_file():
+            try:
+                raw_gm = json.loads(geom_manifest_path.read_text(encoding="utf-8-sig"))
+                if isinstance(raw_gm, dict):
+                    disk_geom_meta = {str(k): v for k, v in raw_gm.items() if isinstance(v, dict)}
+            except Exception:
+                pass
+
+        processed_unit_map: dict[str, str] = {}
+        if checkpoint_path.is_file():
+            try:
+                raw_cp = json.loads(checkpoint_path.read_text(encoding="utf-8-sig"))
+                if isinstance(raw_cp, dict):
+                    processed_unit_map = {str(k).lower(): str(v) for k, v in raw_cp.items()}
+            except Exception:
+                pass
+
+        queue_skus: set[str] = {str(r["preassigned_sku"]).strip() for r in item_rows if str(r.get("preassigned_sku") or "").strip()}
+        sortable_entries: list[tuple[tuple[int, tuple[int, int, str]], dict[str, str], Optional[dict[str, Any]], Optional[dict[str, Any]]]] = []
+
+        # 1. Include any pre-existing disk rows from prior runs not managed by current `scan_card_items`
+        for d_sku, d_rec in disk_rows_by_sku.items():
+            if d_sku in queue_skus:
+                continue
+            s_idx_prior = disk_order_by_sku.get(d_sku, 0)
+            sortable_entries.append(
+                (
+                    (s_idx_prior, _sku_sort_tuple(d_sku)),
+                    dict(d_rec),
+                    disk_items_meta.get(d_sku),
+                    disk_geom_meta.get(d_sku),
+                )
+            )
+
+        # 2. Include all `status='done'` SQLite rows, preserving concurrent user review edits on disk
+        for ir in done_rows:
+            sku_s = str(ir["preassigned_sku"]).strip()
+            s_idx = int(ir["scan_index"])
+            src_key = str(ir["source_key"] or "").strip()
+            if src_key:
+                processed_unit_map[src_key.lower()] = sku_s
+
+            db_rec_raw = json.loads(ir["manifest_row_json"] or "{}") if ir.get("manifest_row_json") else {}
+            rec = {
+                col: (_db.normalize_set_name(db_rec_raw.get(col, "")) if col == "Set" else str(db_rec_raw.get(col, "")))
+                for col in manifest_cols
+            }
+            rec["SKU"] = sku_s
+            if not rec.get("Source_Batch"):
+                rec["Source_Batch"] = batch_name
+            if not rec.get("Source_PDF") and src_key:
+                rec["Source_PDF"] = src_key
+
+            disk_r = disk_rows_by_sku.get(sku_s)
+            if disk_r is not None:
+                for u_fld in _USER_EDITABLE_MANIFEST_FIELDS:
+                    d_val = _db.normalize_set_name(disk_r.get(u_fld, "")) if u_fld == "Set" else str(disk_r.get(u_fld, ""))
+                    db_val = _db.normalize_set_name(rec.get(u_fld, "")) if u_fld == "Set" else str(rec.get(u_fld, ""))
+                    if d_val != db_val and d_val != "":
+                        rec[u_fld] = d_val
+
+            db_im = json.loads(ir["item_metadata_json"] or "{}") if ir.get("item_metadata_json") else {}
+            db_gm = json.loads(ir["card_geometry_json"] or "{}") if ir.get("card_geometry_json") else {}
+            if ir.get("phase_timings_json") and isinstance(db_im, dict) and "phase_timings" not in db_im:
+                try:
+                    db_im["phase_timings"] = json.loads(ir["phase_timings_json"])
+                except Exception:
+                    pass
+
+            disk_im_entry = disk_items_meta.get(sku_s)
+            if isinstance(disk_im_entry, dict):
+                if disk_im_entry.get("fb_swap_reason") == "guided_review_swap" or (
+                    disk_im_entry.get("deferred_front_file")
+                    and disk_im_entry.get("deferred_front_file") != db_im.get("deferred_front_file")
+                ):
+                    merged_im = dict(db_im)
+                    merged_im.update(disk_im_entry)
+                    if "phase_timings" in db_im and "phase_timings" not in disk_im_entry:
+                        merged_im["phase_timings"] = db_im["phase_timings"]
+                    db_im = merged_im
+                    if isinstance(db_gm, dict):
+                        db_gm.update(merged_im)
+
+            sortable_entries.append(((s_idx, _sku_sort_tuple(sku_s)), rec, db_im, db_gm))
+
+        for qr in mid_quarantined_rows:
+            sk_q = str(qr.get("source_key") or "").strip().lower()
+            if sk_q:
+                processed_unit_map[sk_q] = "MULTIFEED_DELETED"
+
+        # Strictly sort by `(scan_index, SKU)`!
+        sortable_entries.sort(key=lambda entry: entry[0])
+
+        # Recompute deterministic stack-ordered `Scan_Order`, `queue_order`, and `Copy_Number`
+        copy_tracker: dict[str, int] = {}
+        sorted_manifest_rows: list[dict[str, str]] = []
+        merged_items_meta: dict[str, dict[str, Any]] = dict(disk_items_meta)
+        merged_geom_meta: dict[str, dict[str, Any]] = dict(disk_geom_meta)
+
+        for seq_pos, ((s_idx, _), rec, im_dict, gm_dict) in enumerate(sortable_entries, 1):
+            sku_s = str(rec.get("SKU") or "").strip()
+            rec["Scan_Order"] = str(seq_pos)
+            rec["Set"] = _db.normalize_set_name(rec.get("Set", ""))
+
+            set_nm = rec.get("Set", "")
+            sub_nm = rec.get("Subset_Parallel", "Base") or "Base"
+            cnum_clean = str(rec.get("Card_Number", "")).strip().lstrip("#")
+            plr_nm = rec.get("Player", "")
+            if set_nm and plr_nm:
+                stem = build_card_image_stem(set_nm, sub_nm, cnum_clean, plr_nm)
+                if stem not in copy_tracker:
+                    try:
+                        copy_tracker[stem] = int(_db.get_existing_copy_count(set_nm, sub_nm, cnum_clean, plr_nm) or 0)
+                    except Exception:
+                        copy_tracker[stem] = 0
+                copy_tracker[stem] += 1
+                rec["Copy_Number"] = str(copy_tracker[stem])
+            elif not str(rec.get("Copy_Number") or "").strip():
+                rec["Copy_Number"] = "1"
+
+            sorted_manifest_rows.append(rec)
+
+            if isinstance(im_dict, dict) and sku_s:
+                im_clean = dict(im_dict)
+                im_clean["sku"] = sku_s
+                im_clean["batch_name"] = batch_name
+                im_clean["scan_index"] = int(s_idx)
+                im_clean["queue_order"] = int(seq_pos)
+                merged_items_meta[sku_s] = im_clean
+                if isinstance(gm_dict, dict):
+                    gm_clean = dict(gm_dict)
+                    gm_clean["sku"] = sku_s
+                    gm_clean["batch_name"] = batch_name
+                    gm_clean["scan_index"] = int(s_idx)
+                    gm_clean["queue_order"] = int(seq_pos)
+                    merged_geom_meta[sku_s] = gm_clean
+
+        if sorted_manifest_rows or (finalize_if_complete and (pending_cnt + claimed_cnt == 0)):
+            out_df = pd.DataFrame(sorted_manifest_rows, columns=manifest_cols)
+            if "Set" in out_df.columns and not out_df.empty:
+                out_df["Set"] = out_df["Set"].map(_db.normalize_set_name)
+            _atomic_write_csv_df(man_path, out_df, encoding="utf-8-sig")
+
+        if processed_unit_map:
+            _atomic_write_json(checkpoint_path, processed_unit_map)
+        if merged_items_meta:
+            _atomic_write_json(items_meta_path, merged_items_meta)
+        if merged_geom_meta:
+            _atomic_write_json(geom_manifest_path, merged_geom_meta)
+
+        batch_status_out = str(b_dict.get("status") or "running")
+        unlocked_now = False
+
+        if finalize_if_complete and (pending_cnt + claimed_cnt == 0):
+            # Re-check active count before writing final READY_FOR_REVIEW report & unlocking SQLite status LAST
+            conn_chk = _open_queue_db(eff_db_path, ensure_schema=False)
+            try:
+                rem_pre = int(
+                    conn_chk.execute(
+                        "SELECT COUNT(*) FROM scan_card_items WHERE batch_name = ? AND status IN ('pending', 'claimed')",
+                        (batch_name,),
+                    ).fetchone()[0]
+                    or 0
+                )
+            finally:
+                conn_chk.close()
+
+            if rem_pre == 0:
+                b_cfg = json.loads(b_dict.get("batch_config_json") or "{}")
+                pre_q_events = list(b_cfg.get("pre_quarantined_events") or [])
+                mid_q_events = [
+                    {
+                        "source_key": r.get("source_key", ""),
+                        "preassigned_sku": r.get("preassigned_sku", ""),
+                        "reason": r.get("error_msg", "post_ocr_multifeed"),
+                        "phase": "post_ocr",
+                    }
+                    for r in mid_quarantined_rows
+                ]
+                err_events = [
+                    {
+                        "source_key": r.get("source_key", ""),
+                        "preassigned_sku": r.get("preassigned_sku", ""),
+                        "error": r.get("error_msg", "card_processing_error"),
+                    }
+                    for r in error_rows
+                ]
+                total_q_cnt = int(b_dict.get("pre_quarantined_count") or 0) + len(mid_quarantined_rows)
+                report_payload = {
+                    "schema_version": 1,
+                    "status": "READY_FOR_REVIEW",
+                    "is_locked_by_scan_ingest": False,
+                    "batch_name": batch_name,
+                    "queue_order": int(b_dict.get("batting_order") or 1),
+                    "batting_order": int(b_dict.get("batting_order") or 1),
+                    "source_folder": str(b_dict.get("folder_path") or ""),
+                    "output_folder": str(out_dir),
+                    "generated_at": datetime.now().isoformat(timespec="seconds"),
+                    "total_units": int(b_dict.get("total_cards") or len(item_rows)),
+                    "processed_count": len(sorted_manifest_rows),
+                    "done_cards": len(done_rows),
+                    "pre_quarantined_count": int(b_dict.get("pre_quarantined_count") or 0),
+                    "multifeeds_deleted": total_q_cnt,
+                    "multifeeds": pre_q_events + mid_q_events,
+                    "first_sku": str(b_dict.get("first_sku") or ""),
+                    "last_sku": str(b_dict.get("last_sku") or ""),
+                    "unit_counts": b_cfg.get("unit_counts") or {"png_pair": 0, "jpg_pair": 0, "pdf": 0},
+                    "holder_counts": b_cfg.get("holder_counts") or {},
+                    "holder_badges": b_cfg.get("holder_badges") or [],
+                    "holder_mismatch_warning": str(b_cfg.get("holder_mismatch_warning") or ""),
+                    "orphan_count": len(b_cfg.get("orphans") or []),
+                    "orphans": b_cfg.get("orphans") or [],
+                    "errors": err_events,
+                }
+                # 1. Write `ingest_report.json` & `batch_ingest_report.json` FIRST
+                _atomic_write_json(out_dir / "ingest_report.json", report_payload)
+                _atomic_write_json(out_dir / "batch_ingest_report.json", report_payload)
+
+                # 2. Clear `.batch_processing.lock` & `.batch_worker.lock.json` SECOND
+                _clear_queue_batch_lockfiles(out_dir)
+
+                # 3. Transition `scan_batches.status = 'READY_FOR_REVIEW'` LAST inside BEGIN IMMEDIATE
+                conn_fin = _open_queue_db(eff_db_path, ensure_schema=False)
+                try:
+                    _begin_immediate_with_retry(conn_fin)
+                    try:
+                        rem_active = int(
+                            conn_fin.execute(
+                                "SELECT COUNT(*) FROM scan_card_items WHERE batch_name = ? AND status IN ('pending', 'claimed')",
+                                (batch_name,),
+                            ).fetchone()[0]
+                            or 0
+                        )
+                        if rem_active == 0:
+                            fin_ts = time.time()
+                            conn_fin.execute(
+                                """
+                                UPDATE scan_batches
+                                SET status = 'READY_FOR_REVIEW',
+                                    updated_at = ?,
+                                    completed_at = COALESCE(completed_at, ?)
+                                WHERE batch_name = ?
+                                """,
+                                (fin_ts, fin_ts, batch_name),
+                            )
+                            batch_status_out = "READY_FOR_REVIEW"
+                            unlocked_now = True
+                        else:
+                            # Hot-append added items during flush -> re-stamp lockfile
+                            _stamp_queue_batch_lockfile(batch_name, out_dir)
+                        conn_fin.execute("COMMIT;")
+                    except Exception:
+                        try:
+                            conn_fin.execute("ROLLBACK;")
+                        except Exception:
+                            pass
+                        raise
+                finally:
+                    conn_fin.close()
+
+        return {
+            "ok": True,
+            "batch_name": batch_name,
+            "out_dir": str(out_dir),
+            "status": batch_status_out,
+            "is_locked_by_scan_ingest": not unlocked_now and (pending_cnt + claimed_cnt > 0),
+            "rows_written": len(sorted_manifest_rows),
+            "pending_cards": pending_cnt,
+            "claimed_cards": claimed_cnt,
+            "done_cards": len(done_rows),
+            "quarantined_cards": int(b_dict.get("pre_quarantined_count") or 0) + len(mid_quarantined_rows),
+            "error_cards": len(error_rows),
+        }
+
+
+# ==============================================================================
+# 8. FAST (<2ms) QUEUE SUMMARY & COMMIT LOCK QUERIES
+# ==============================================================================
+def get_active_queue_summary(db_path: Optional[Path] = None) -> dict[str, Any]:
+    """
+    Fast (`<2ms`) read-only summary of global scan queue progress across all staged/running/completed batches.
+    Never creates directories or DB files if the queue DB has not been initialized yet.
+    """
+    empty = {
+        "is_running": False,
+        "total_cards": 0,
+        "completed_cards": 0,
+        "done_cards": 0,
+        "quarantined_cards": 0,
+        "error_cards": 0,
+        "pending_cards": 0,
+        "claimed_cards": 0,
+        "active_workers": 0,
+        "worker_ids": [],
+        "per_batch_progress": [],
+    }
+    eff_db_path = resolve_queue_db_path(db_path)
+    if not eff_db_path.is_file():
+        return empty
+
+    try:
+        conn = _open_queue_db(eff_db_path, ensure_schema=False)
+    except Exception:
+        return empty
+
+    try:
+        rows = conn.execute(
+            """
+            SELECT
+                b.batch_id,
+                b.batch_name,
+                b.batting_order,
+                b.status,
+                b.total_cards,
+                b.pre_quarantined_count,
+                b.first_sku,
+                b.last_sku,
+                b.created_at,
+                b.updated_at,
+                b.completed_at,
+                COALESCE(SUM(CASE WHEN i.status = 'pending' THEN 1 ELSE 0 END), 0) AS pending_cards,
+                COALESCE(SUM(CASE WHEN i.status = 'claimed' THEN 1 ELSE 0 END), 0) AS claimed_cards,
+                COALESCE(SUM(CASE WHEN i.status = 'done' THEN 1 ELSE 0 END), 0) AS done_cards,
+                COALESCE(SUM(CASE WHEN i.status = 'quarantined_multifeed' THEN 1 ELSE 0 END), 0) AS mid_quarantined_cards,
+                COALESCE(SUM(CASE WHEN i.status = 'error' THEN 1 ELSE 0 END), 0) AS error_cards,
+                GROUP_CONCAT(DISTINCT CASE WHEN i.status = 'claimed' THEN i.worker_id ELSE NULL END) AS claimed_workers
+            FROM scan_batches b
+            LEFT JOIN scan_card_items i ON i.batch_name = b.batch_name
+            GROUP BY b.batch_id
+            ORDER BY b.batting_order ASC, b.batch_id ASC
+            """
+        ).fetchall()
+    except Exception:
+        return empty
+    finally:
+        conn.close()
+
+    if not rows:
+        return empty
+
+    per_batch: list[dict[str, Any]] = []
+    all_worker_ids_set: set[str] = set()
+    tot_cards = 0
+    tot_completed = 0
+    tot_done = 0
+    tot_quarantined = 0
+    tot_error = 0
+    tot_pending = 0
+    tot_claimed = 0
+
+    for r in rows:
+        p_cnt = int(r["pending_cards"] or 0)
+        c_cnt = int(r["claimed_cards"] or 0)
+        d_cnt = int(r["done_cards"] or 0)
+        mq_cnt = int(r["mid_quarantined_cards"] or 0)
+        e_cnt = int(r["error_cards"] or 0)
+        pre_q = int(r["pre_quarantined_count"] or 0)
+
+        item_sum = p_cnt + c_cnt + d_cnt + mq_cnt + e_cnt
+        b_total = item_sum if item_sum > 0 else int(r["total_cards"] or 0)
+        b_comp = d_cnt + mq_cnt + e_cnt
+        b_quar = pre_q + mq_cnt
+
+        w_raw = str(r["claimed_workers"] or "")
+        b_workers = sorted({w.strip() for w in w_raw.split(",") if w.strip()})
+        all_worker_ids_set.update(b_workers)
+
+        raw_st = str(r["status"] or "staged")
+        is_locked = bool(raw_st != "READY_FOR_REVIEW")
+        eff_st = raw_st
+
+        per_batch.append(
+            {
+                "batch_name": str(r["batch_name"]),
+                "batting_order": int(r["batting_order"] or 1),
+                "status": eff_st,
+                "total_cards": b_total,
+                "completed_cards": b_comp,
+                "done_cards": d_cnt,
+                "quarantined_cards": b_quar,
+                "error_cards": e_cnt,
+                "pending_cards": p_cnt,
+                "claimed_cards": c_cnt,
+                "active_workers": len(b_workers),
+                "worker_ids": b_workers,
+                "is_locked_by_scan_ingest": is_locked,
+                "first_sku": str(r["first_sku"] or ""),
+                "last_sku": str(r["last_sku"] or ""),
+            }
+        )
+
+        tot_cards += b_total
+        tot_completed += b_comp
+        tot_done += d_cnt
+        tot_quarantined += b_quar
+        tot_error += e_cnt
+        tot_pending += p_cnt
+        tot_claimed += c_cnt
+
+    worker_ids_sorted = sorted(all_worker_ids_set)
+    any_batch_not_ready = any(b["status"] != "READY_FOR_REVIEW" for b in per_batch)
+    is_running = (tot_pending + tot_claimed) > 0 or any_batch_not_ready
+
+    return {
+        "is_running": bool(is_running),
+        "total_cards": int(tot_cards),
+        "completed_cards": int(tot_completed),
+        "done_cards": int(tot_done),
+        "quarantined_cards": int(tot_quarantined),
+        "error_cards": int(tot_error),
+        "pending_cards": int(tot_pending),
+        "claimed_cards": int(tot_claimed),
+        "active_workers": len(worker_ids_sorted),
+        "worker_ids": worker_ids_sorted,
+        "per_batch_progress": per_batch,
+    }
+
+
+def get_locked_scan_batches(
+    batch_names: Optional[list[str]] = None,
+    db_path: Optional[Path] = None,
+) -> dict[str, str]:
+    """
+    Returns `{batch_name: lock_reason}` for every batch that still has `pending` or `claimed`
+    cards in the global scan queue (used by `Core/commit_pipeline.py::check_active_scan_locks`).
+    Immediately excludes any batch whose `pending + claimed == 0` (`READY_FOR_REVIEW`).
+    """
+    eff_db_path = resolve_queue_db_path(db_path)
+    if not eff_db_path.is_file():
+        return {}
+
+    try:
+        conn = _open_queue_db(eff_db_path, ensure_schema=False)
+    except Exception:
+        return {}
+
+    try:
+        rows = conn.execute(
+            """
+            SELECT
+                b.batch_name,
+                b.out_dir,
+                b.status,
+                COALESCE(SUM(CASE WHEN i.status = 'pending' THEN 1 ELSE 0 END), 0) AS pending_cards,
+                COALESCE(SUM(CASE WHEN i.status = 'claimed' THEN 1 ELSE 0 END), 0) AS claimed_cards
+            FROM scan_batches b
+            LEFT JOIN scan_card_items i ON i.batch_name = b.batch_name
+            WHERE b.status IN ('staged', 'running')
+            GROUP BY b.batch_id
+            """
+        ).fetchall()
+    except Exception:
+        return {}
+    finally:
+        conn.close()
+
+    active_by_key: dict[str, tuple[str, str]] = {}
+    for r in rows:
+        p_cnt = int(r["pending_cards"] or 0)
+        c_cnt = int(r["claimed_cards"] or 0)
+        b_name = str(r["batch_name"])
+        out_name = Path(str(r["out_dir"])).name if r["out_dir"] else sanitize_filename_part(b_name)
+        reason = (
+            f"Active in global scan queue (status={r['status']}, {c_cnt} claimed, {p_cnt} pending)"
+        )
+        active_by_key[b_name.lower()] = (b_name, reason)
+        active_by_key[out_name.lower()] = (out_name, reason)
+
+    if batch_names is None:
+        out_all: dict[str, str] = {}
+        for r in rows:
+            p_cnt = int(r["pending_cards"] or 0)
+            c_cnt = int(r["claimed_cards"] or 0)
+            b_name = str(r["batch_name"])
+            out_name = Path(str(r["out_dir"])).name if r["out_dir"] else sanitize_filename_part(b_name)
+            reason = f"Active in global scan queue (status={r['status']}, {c_cnt} claimed, {p_cnt} pending)"
+            out_all[b_name] = reason
+            if out_name and out_name != b_name:
+                out_all[out_name] = reason
+        return out_all
+
+    locked: dict[str, str] = {}
+    for req_bn in batch_names:
+        s_req = str(req_bn or "").strip()
+        if not s_req:
+            continue
+        hit = active_by_key.get(s_req.lower()) or active_by_key.get(sanitize_filename_part(s_req).lower())
+        if hit is not None:
+            locked[s_req] = hit[1]
+    return locked
+
+
+# ==============================================================================
+# 9. QUEUE CONSUMER WORKER LOOP (INJECTABLE `card_processor_fn` + REAL PIPELINE)
+# ==============================================================================
+def _invoke_injectable_card_processor(
+    card_processor_fn: Callable,
+    item_ctx: dict[str, Any],
+    slice_info: dict[str, Any],
+) -> Any:
+    """Flexibly invokes test/custom `card_processor_fn` regardless of positional vs keyword signature."""
+    avail_kwargs = {
+        **item_ctx,
+        "item": item_ctx,
+        "slice_info": slice_info,
+        "batch_ctx": slice_info,
+    }
+    try:
+        sig = inspect.signature(card_processor_fn)
+        params = list(sig.parameters.values())
+        has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params)
+        has_var_pos = any(p.kind == inspect.Parameter.VAR_POSITIONAL for p in params)
+        pos_params = [
+            p
+            for p in params
+            if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+        ]
+
+        if not params:
+            return card_processor_fn()
+        if has_var_pos and not pos_params:
+            return card_processor_fn(item_ctx, slice_info)
+
+        # If all required positional params match named keys in `avail_kwargs` (e.g. `preassigned_sku`, `scan_index`, `unit`)
+        if pos_params and all(
+            p.name in avail_kwargs and p.kind == inspect.Parameter.POSITIONAL_OR_KEYWORD
+            for p in pos_params
+        ) and pos_params[0].name not in ("item", "card_item", "row", "ctx", "x"):
+            call_kw = {p.name: avail_kwargs[p.name] for p in pos_params}
+            for p in params:
+                if p.kind == inspect.Parameter.KEYWORD_ONLY and p.name in avail_kwargs:
+                    call_kw[p.name] = avail_kwargs[p.name]
+            if has_var_kw:
+                for k, v in avail_kwargs.items():
+                    call_kw.setdefault(k, v)
+            return card_processor_fn(**call_kw)
+
+        # Standard 1-arg `(item)` or 2-arg `(item, slice_info)` test callback shapes
+        pos_args: list[Any] = []
+        if len(pos_params) >= 1:
+            pos_args.append(item_ctx)
+        if len(pos_params) >= 2:
+            second_nm = pos_params[1].name
+            if second_nm in avail_kwargs and second_nm not in ("slice_info", "batch_ctx", "ctx", "batch"):
+                pos_args.append(avail_kwargs[second_nm])
+            else:
+                pos_args.append(slice_info)
+        for extra_p in pos_params[2:]:
+            if extra_p.name in avail_kwargs:
+                pos_args.append(avail_kwargs[extra_p.name])
+
+        kw_only_args = {
+            p.name: avail_kwargs[p.name]
+            for p in params
+            if p.kind == inspect.Parameter.KEYWORD_ONLY and p.name in avail_kwargs
+        }
+        return card_processor_fn(*pos_args, **kw_only_args)
+    except TypeError:
+        return card_processor_fn(item_ctx)
+
+
+def _normalize_injected_processor_result(
+    raw_res: Any,
+    item_ctx: dict[str, Any],
+    slice_info: dict[str, Any],
+) -> dict[str, Any]:
+    """Normalizes the return value of `card_processor_fn` into canonical SQLite item result dicts."""
+    sku_s = str(item_ctx["preassigned_sku"])
+    b_name = str(item_ctx["batch_name"])
+    s_idx = int(item_ctx["scan_index"])
+    src_key = str(item_ctx["source_key"])
+    unit = item_ctx["unit"]
+
+    if isinstance(raw_res, dict):
+        st = str(raw_res.get("status") or "").strip().lower()
+        if st == "quarantined_multifeed" or bool(raw_res.get("is_multifeed")):
+            return {
+                "status": "quarantined_multifeed",
+                "reason": str(raw_res.get("reason") or "post_ocr_multifeed"),
+                "learned_state_delta": raw_res.get("learned_state_delta") or {},
+            }
+        if st == "error":
+            return {
+                "status": "error",
+                "error_msg": str(raw_res.get("error") or raw_res.get("error_msg") or "card_processor_error"),
+                "learned_state_delta": {},
+            }
+
+    manifest_cols = _get_manifest_columns()
+    raw_man = (
+        raw_res.get("manifest_row")
+        if isinstance(raw_res, dict) and isinstance(raw_res.get("manifest_row"), dict)
+        else (raw_res if isinstance(raw_res, dict) else {})
+    )
+    set_nm = _db.normalize_set_name(raw_man.get("Set") or "2025 Topps Baseball")
+    sub_nm = str(raw_man.get("Subset_Parallel") or raw_man.get("Subset") or "Base").strip() or "Base"
+    cnum_clean = str(raw_man.get("Card_Number") or raw_man.get("Card Number") or str(s_idx + 1)).strip().lstrip("#")
+    plr_nm = str(raw_man.get("Player") or f"Card {s_idx + 1}").strip() or f"Card {s_idx + 1}"
+    tm_nm = str(raw_man.get("Team") or "").strip()
+
+    out_ext = ".png" if getattr(unit, "unit_type", "png_pair") == "png_pair" else ".jpg"
+    def_f, def_b, _ = build_card_image_filenames(set_nm, sub_nm, cnum_clean, plr_nm, sku_s, ext=out_ext)
+
+    base_row: dict[str, str] = {col: "" for col in manifest_cols}
+    base_row.update(
+        {
+            "Scan_Order": str(s_idx + 1),
+            "SKU": sku_s,
+            "Status": "In Stock",
+            "Hold_Tag": "For Sale",
+            "Needs_Review": "False",
+            "Review_Reason": "",
+            "Set": set_nm,
+            "Subset_Parallel": sub_nm,
+            "Card_Number": f"#{cnum_clean}",
+            "Player": plr_nm,
+            "Team": tm_nm,
+            "Copy_Number": "1",
+            "Grading_Notes": "Stage-1 Fast ID (grading deferred)",
+            "Valuation_Source": "Uncomped",
+            "Best_Grader": "RAW",
+            "Recommended_Action": "LIST RAW",
+            "Template_Similarity": "0.950",
+            "OCR_Confidence": "210",
+            "OCR_Signals": "Exact",
+            "Front_File": def_f,
+            "Back_File": def_b,
+            "Corners_File": "",
+            "Source_Batch": b_name,
+            "Source_PDF": src_key,
+            "Date_Added": datetime.now().strftime("%Y-%m-%d %H:%M"),
+            "Label_Printed": "False",
+            "Print Label": "Yes",
+            "Card_Size": "standard",
+            "Is_Graded": "False",
+            "Slab_Verified": "False",
+            "Skip_Label": "False",
+        }
+    )
+    for k, v in raw_man.items():
+        if k in base_row and v is not None and str(v) != "":
+            base_row[k] = _db.normalize_set_name(v) if k == "Set" else str(v)
+    base_row["SKU"] = sku_s
+    base_row["Source_Batch"] = b_name
+    if not str(base_row.get("Card_Number") or "").startswith("#"):
+        base_row["Card_Number"] = f"#{str(base_row.get('Card_Number') or cnum_clean).lstrip('#')}"
+
+    raw_pt = (
+        raw_res.get("phase_timings")
+        if isinstance(raw_res, dict) and isinstance(raw_res.get("phase_timings"), dict)
+        else {"load_s": 0.001, "id_total_s": 0.001, "total_s": 0.002}
+    )
+    raw_im = (
+        dict(raw_res["item_metadata"])
+        if isinstance(raw_res, dict) and isinstance(raw_res.get("item_metadata"), dict)
+        else {}
+    )
+    raw_im.setdefault("sku", sku_s)
+    raw_im.setdefault("batch_name", b_name)
+    raw_im.setdefault("scan_index", s_idx)
+    raw_im.setdefault("queue_order", s_idx + 1)
+    raw_im.setdefault("created_at", datetime.now().isoformat(timespec="seconds"))
+    raw_im.setdefault("fast_id_only", True)
+    raw_im.setdefault("raw_front_path", unit.front_path.as_posix() if getattr(unit, "front_path", None) else "")
+    raw_im.setdefault("raw_back_path", unit.back_path.as_posix() if getattr(unit, "back_path", None) else "")
+    raw_im.setdefault("deferred_front_file", base_row["Front_File"])
+    raw_im.setdefault("deferred_back_file", base_row["Back_File"])
+    raw_im.setdefault("pending_rename", True)
+    raw_im.setdefault("phase_timings", raw_pt)
+
+    raw_gm = (
+        dict(raw_res["card_geometry"])
+        if isinstance(raw_res, dict) and isinstance(raw_res.get("card_geometry"), dict)
+        else {"schema_version": 1, "sku": sku_s, "batch_name": b_name, "holder_type": getattr(unit, "holder_type", "penny_sleeve")}
+    )
+    raw_gm.update(raw_im)
+
+    return {
+        "status": "done",
+        "manifest_row": base_row,
+        "item_metadata": raw_im,
+        "card_geometry": raw_gm,
+        "phase_timings": raw_pt,
+        "learned_state_delta": (raw_res.get("learned_state_delta") if isinstance(raw_res, dict) else None) or {},
+    }
+
+
+def _wait_if_paused(
+    worker_id: str,
+    pause_check_cb: Optional[Callable],
+    stop_check_cb: Optional[Callable[[], bool]],
+    log_fn: Callable[[str], None],
+) -> bool:
+    """Honors both blocking `pause_check_cb() -> None` and boolean `pause_check_cb() -> bool` callbacks."""
+    if pause_check_cb is None:
+        return bool(stop_check_cb is not None and stop_check_cb())
+    res = pause_check_cb()
+    if res is True:
+        log_fn(f"⏸️ [{worker_id}] Queue consumer paused — waiting for Resume or Stop...")
+        while pause_check_cb() is True:
+            if stop_check_cb is not None and stop_check_cb():
+                return True
+            time.sleep(0.15)
+        if stop_check_cb is not None and stop_check_cb():
+            return True
+        log_fn(f"▶️ [{worker_id}] Queue consumer resumed.")
+    return bool(stop_check_cb is not None and stop_check_cb())
+
+
+def run_queue_consumer_worker(
+    worker_id: str,
+    *,
+    db_path: Optional[Path] = None,
+    slice_size: int = DEFAULT_MICRO_SLICE_SIZE,
+    card_processor_fn: Optional[Callable] = None,
+    log_cb: Optional[Callable[[str], None]] = None,
+    progress_cb: Optional[Callable] = None,
+    stop_check_cb: Optional[Callable[[], bool]] = None,
+    pause_check_cb: Optional[Callable[[], Any]] = None,
+) -> dict[str, Any]:
+    """
+    Continuously claims 8-card micro-slices from SQLite WAL (`claim_next_micro_slice`),
+    processes them using either injectable `card_processor_fn` (for deterministic `<2s` tests)
+    or `Core.batch_processor.process_scan_micro_slice` (production OCR + Vision ID),
+    flushes sorted manifests, and immediately unlocks batches as `READY_FOR_REVIEW` upon completion.
+    """
+    eff_db_path = resolve_queue_db_path(db_path)
+    my_pid = os.getpid()
+    log_fn = log_cb or (lambda _m: None)
+
+    slices_claimed = 0
+    cards_processed = 0
+    cards_done = 0
+    cards_quarantined = 0
+    cards_errored = 0
+    claimed_item_ids: list[int] = []
+    claimed_skus: list[str] = []
+    batches_touched: set[str] = set()
+    batches_completed: set[str] = set()
+    stopped_early = False
+
+    # Per-worker lazy checklist & template index cache (loaded at most once per worker process!)
+    real_pipeline_resources: dict[str, Any] = {"loaded": False}
+    worker_batch_memories: dict[str, dict] = defaultdict(dict)
+
+    def _ensure_real_pipeline_resources() -> None:
+        if real_pipeline_resources["loaded"]:
+            return
+        from Core.vision_grader import index_set_templates_and_reviewed_cards
+
+        chk_path = Path(getattr(_cfg, "CHECKLIST_PATH", _cfg.get_live_base_dir() / "Data" / "Checklists_and_Resources" / "Master_Checklist.csv"))
+        ref_dir = Path(getattr(_cfg, "REFERENCE_TEMPLATES_DIR", _cfg.get_live_set_library_root() / "Reference_Library"))
+        rev_dir = Path(getattr(_cfg, "REVIEWED_CARDS_DIR", _cfg.get_live_set_library_root() / "_My_Collection"))
+
+        log_fn(f"📚 [{worker_id}] Loading Master Checklist & lazy Reference Library index...")
+        root_df, parallels_map, ordinary_roots, print_run_map = _db.load_master_checklist(chk_path)
+        try:
+            sig_idx = inspect.signature(index_set_templates_and_reviewed_cards)
+            if "lazy_vectors" in sig_idx.parameters or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig_idx.parameters.values()
+            ):
+                tc, rc, rp = index_set_templates_and_reviewed_cards(
+                    ref_dir, rev_dir, lazy_vectors=True, log_cb=log_fn
+                )
+            else:
+                tc, rc, rp = index_set_templates_and_reviewed_cards(ref_dir, rev_dir)
+        except Exception:
+            tc, rc, rp = {}, {}, {}
+
+        real_pipeline_resources.update(
+            {
+                "loaded": True,
+                "root_df": root_df,
+                "parallels_map": parallels_map,
+                "ordinary_roots": ordinary_roots,
+                "print_run_map": print_run_map,
+                "template_catalog": tc,
+                "reviewed_by_card": rc,
+                "reviewed_parallels": rp,
+            }
+        )
+
+    while True:
+        if _wait_if_paused(worker_id, pause_check_cb, stop_check_cb, log_fn):
+            stopped_early = True
+            break
+
+        slice_info = claim_next_micro_slice(
+            worker_id=worker_id,
+            worker_pid=my_pid,
+            slice_size=slice_size,
+            db_path=eff_db_path,
+        )
+        if slice_info is None:
+            break
+
+        slices_claimed += 1
+        b_name = str(slice_info["batch_name"])
+        out_dir = Path(str(slice_info["out_dir"]))
+        folder_path = Path(str(slice_info["folder_path"]))
+        slice_items = list(slice_info["items"])
+        batches_touched.add(b_name)
+
+        if progress_cb is not None:
+            try:
+                progress_cb(
+                    {
+                        "event": "slice_claimed",
+                        "worker_id": worker_id,
+                        "batch_name": b_name,
+                        "slice_size": len(slice_items),
+                        "first_scan_index": slice_items[0]["scan_index"] if slice_items else 0,
+                        "last_scan_index": slice_items[-1]["scan_index"] if slice_items else 0,
+                    }
+                )
+            except Exception:
+                pass
+
+        if card_processor_fn is not None:
+            remaining_ids = [int(it["item_id"]) for it in slice_items]
+            slice_deltas: list[dict[str, Any]] = []
+            for pos, it in enumerate(slice_items):
+                if _wait_if_paused(worker_id, pause_check_cb, stop_check_cb, log_fn):
+                    release_unprocessed_claimed_items(remaining_ids[pos:], db_path=eff_db_path)
+                    stopped_early = True
+                    break
+
+                it_id = int(it["item_id"])
+                claimed_item_ids.append(it_id)
+                claimed_skus.append(str(it["preassigned_sku"]))
+                sib_ids = remaining_ids[pos + 1 :]
+
+                item_ctx = {
+                    **it,
+                    "sku": str(it["preassigned_sku"]),
+                    "worker_id": worker_id,
+                    "worker_pid": my_pid,
+                    "out_dir": out_dir,
+                    "folder_path": folder_path,
+                    "scope_mode": slice_info["scope_mode"],
+                    "scope_filters": slice_info["scope_filters"],
+                    "batch_config": slice_info["batch_config"],
+                }
+                try:
+                    raw_res = _invoke_injectable_card_processor(card_processor_fn, item_ctx, slice_info)
+                    norm_res = _normalize_injected_processor_result(raw_res, item_ctx, slice_info)
+                except Exception as card_exc:
+                    norm_res = {"status": "error", "error_msg": str(card_exc), "learned_state_delta": {}}
+
+                st_res = norm_res["status"]
+                if st_res == "quarantined_multifeed":
+                    u_obj = it["unit"]
+                    raw_paths = [u_obj.front_path] + (
+                        [u_obj.back_path]
+                        if getattr(u_obj, "back_path", None) is not None and u_obj.back_path != u_obj.front_path
+                        else []
+                    )
+                    quarantine_or_delete_multifeed_files(
+                        raw_paths,
+                        b_name,
+                        permanent_delete=bool((slice_info["batch_config"] or {}).get("permanent_delete_multifeeds", False)),
+                        quarantine_root=out_dir.parent / "_Quarantine_Multifeeds",
+                    )
+                    log_fn(
+                        f"🗑️ [MULTIFEED QUARANTINED] [{b_name}] {it['source_key']} — {norm_res.get('reason', 'multifeed')}"
+                    )
+                    record_card_item_result(
+                        it_id,
+                        status="quarantined_multifeed",
+                        error_msg=str(norm_res.get("reason") or "post_ocr_multifeed"),
+                        heartbeat_sibling_ids=sib_ids,
+                        db_path=eff_db_path,
+                    )
+                    cards_quarantined += 1
+                elif st_res == "error":
+                    record_card_item_result(
+                        it_id,
+                        status="error",
+                        error_msg=str(norm_res.get("error_msg") or "card_error"),
+                        heartbeat_sibling_ids=sib_ids,
+                        db_path=eff_db_path,
+                    )
+                    cards_errored += 1
+                else:
+                    record_card_item_result(
+                        it_id,
+                        status="done",
+                        manifest_row=norm_res["manifest_row"],
+                        item_metadata=norm_res["item_metadata"],
+                        card_geometry=norm_res["card_geometry"],
+                        phase_timings=norm_res["phase_timings"],
+                        heartbeat_sibling_ids=sib_ids,
+                        db_path=eff_db_path,
+                    )
+                    cards_done += 1
+
+                cards_processed += 1
+                if norm_res.get("learned_state_delta"):
+                    slice_deltas.append(norm_res["learned_state_delta"])
+
+                if progress_cb is not None:
+                    try:
+                        progress_cb(
+                            {
+                                "event": "card_completed",
+                                "worker_id": worker_id,
+                                "batch_name": b_name,
+                                "scan_index": it["scan_index"],
+                                "sku": it["preassigned_sku"],
+                                "status": st_res,
+                                "manifest_row": norm_res.get("manifest_row"),
+                            }
+                        )
+                    except Exception:
+                        pass
+
+            for d_item in slice_deltas:
+                merge_batch_shared_learned_state(b_name, d_item, out_dir=out_dir, db_path=eff_db_path)
+
+            flush_res = flush_batch_outputs_from_queue(
+                b_name,
+                db_path=eff_db_path,
+                finalize_if_complete=not stopped_early,
+            )
+            if flush_res.get("status") == "READY_FOR_REVIEW":
+                batches_completed.add(b_name)
+        else:
+            # Full production `Core.batch_processor.process_scan_micro_slice` execution
+            from Core.batch_processor import process_scan_micro_slice
+
+            _ensure_real_pipeline_resources()
+            b_cfg = slice_info["batch_config"] or {}
+            b_scope_rules = slice_info["scope_filters"] or []
+            if "enable_cardsight_fallback" in b_cfg:
+                RUNTIME_CONFIG["enable_cardsight_fallback"] = bool(b_cfg.get("enable_cardsight_fallback", True))
+
+            tc = real_pipeline_resources["template_catalog"]
+            rc = real_pipeline_resources["reviewed_by_card"]
+            rp = real_pipeline_resources["reviewed_parallels"]
+            if b_scope_rules:
+                try:
+                    import cli as _cli_mod
+
+                    tc, rc, rp = _cli_mod._filter_indexed_catalogs_by_scope(tc, rc, rp, b_scope_rules)
+                except Exception:
+                    pass
+
+            is_graded_b = bool(b_cfg.get("is_graded_batch", False)) or str(b_cfg.get("card_size") or "") == "graded"
+            cert_extractor_cb = None
+            cert_lookup_cb = None
+            if is_graded_b or bool(b_cfg.get("enable_cert_lookup", False)):
+                try:
+                    from Core.graded_cards import (
+                        extract_slab_cert_from_image,
+                        load_graded_settings,
+                        lookup_graded_cert,
+                    )
+
+                    cert_extractor_cb = extract_slab_cert_from_image
+                    psa_tok = str((load_graded_settings(mask_token=False) or {}).get("psa_api_token") or "").strip()
+
+                    def _cert_lk(company: str, cert_num: str, _tok=psa_tok):
+                        return lookup_graded_cert(company, cert_num, api_token=_tok)
+
+                    cert_lookup_cb = _cert_lk
+                except Exception:
+                    pass
+
+            all_slice_ids = [int(it["item_id"]) for it in slice_items]
+            completed_in_slice_ids: set[int] = set()
+            cards_in_slice_counter = 0
+
+            def _on_real_item_result(ev: dict[str, Any]) -> None:
+                nonlocal cards_processed, cards_done, cards_quarantined, cards_errored, cards_in_slice_counter
+                it_id = int(ev["item_id"])
+                completed_in_slice_ids.add(it_id)
+                claimed_item_ids.append(it_id)
+                claimed_skus.append(str(ev["preassigned_sku"]))
+                sib_ids = [sid for sid in all_slice_ids if sid not in completed_in_slice_ids]
+                st_ev = str(ev["status"])
+                if st_ev == "quarantined_multifeed":
+                    record_card_item_result(
+                        it_id,
+                        status="quarantined_multifeed",
+                        error_msg=str(ev.get("reason") or "post_ocr_multifeed"),
+                        heartbeat_sibling_ids=sib_ids,
+                        db_path=eff_db_path,
+                    )
+                    cards_quarantined += 1
+                elif st_ev == "error":
+                    record_card_item_result(
+                        it_id,
+                        status="error",
+                        error_msg=str(ev.get("error_msg") or "card_error"),
+                        heartbeat_sibling_ids=sib_ids,
+                        db_path=eff_db_path,
+                    )
+                    cards_errored += 1
+                else:
+                    record_card_item_result(
+                        it_id,
+                        status="done",
+                        manifest_row=ev.get("manifest_row"),
+                        item_metadata=ev.get("item_metadata"),
+                        card_geometry=ev.get("card_geometry"),
+                        phase_timings=ev.get("phase_timings"),
+                        heartbeat_sibling_ids=sib_ids,
+                        db_path=eff_db_path,
+                    )
+                    cards_done += 1
+
+                cards_processed += 1
+                cards_in_slice_counter += 1
+                if cards_in_slice_counter % 4 == 0:
+                    flush_batch_outputs_from_queue(b_name, db_path=eff_db_path, finalize_if_complete=False)
+
+                if progress_cb is not None:
+                    try:
+                        progress_cb(
+                            {
+                                "event": "card_completed",
+                                "worker_id": worker_id,
+                                "batch_name": b_name,
+                                "scan_index": ev.get("scan_index", 0),
+                                "sku": ev.get("preassigned_sku", ""),
+                                "status": st_ev,
+                                "manifest_row": ev.get("manifest_row"),
+                            }
+                        )
+                    except Exception:
+                        pass
+
+            def _slice_pause_bool() -> bool:
+                if pause_check_cb is None:
+                    return False
+                r = pause_check_cb()
+                return bool(r is True)
+
+            slice_res = process_scan_micro_slice(
+                batch_name=b_name,
+                source_folder=folder_path,
+                out_dir=out_dir,
+                slice_items=slice_items,
+                root_df=real_pipeline_resources["root_df"],
+                parallels_map=real_pipeline_resources["parallels_map"],
+                ordinary_roots=real_pipeline_resources["ordinary_roots"],
+                print_run_map=real_pipeline_resources["print_run_map"],
+                template_catalog=tc,
+                reviewed_by_card=rc,
+                reviewed_parallels=rp,
+                shared_learned_state=slice_info["shared_learned_state"],
+                worker_batch_memory=worker_batch_memories[b_name],
+                locked_set=str(b_cfg.get("locked_set") or "") or None,
+                locked_subset=str(b_cfg.get("locked_subset") or "") or None,
+                scope_filters=b_scope_rules or None,
+                fast_id_only=bool(b_cfg.get("fast_id_only", True)),
+                card_size=str(b_cfg.get("card_size") or "auto"),
+                apply_uniform_crop=b_cfg.get("apply_uniform_crop", True),
+                is_graded_batch=is_graded_b,
+                cert_extractor_fn=cert_extractor_cb,
+                cert_lookup_fn=cert_lookup_cb,
+                enable_cert_lookup=bool(is_graded_b and cert_lookup_cb is not None),
+                auto_delete_multifeeds=bool(b_cfg.get("auto_delete_multifeeds", True)),
+                permanent_delete_multifeeds=bool(b_cfg.get("permanent_delete_multifeeds", False)),
+                parallel_heavy_mode=bool(b_cfg.get("parallel_heavy_mode", False)),
+                default_raw_price=float(b_cfg.get("default_raw_price", 1.0) or 1.0),
+                skip_pre_ocr_multifeed_check=True,
+                on_item_result_cb=_on_real_item_result,
+                log_cb=log_fn,
+                should_stop_cb=stop_check_cb,
+                pause_check_cb=_slice_pause_bool if pause_check_cb is not None else None,
+            )
+
+            unproc_ids = [sid for sid in all_slice_ids if sid not in completed_in_slice_ids]
+            if unproc_ids:
+                release_unprocessed_claimed_items(unproc_ids, db_path=eff_db_path)
+
+            if slice_res.get("learned_state_delta"):
+                merge_batch_shared_learned_state(
+                    b_name,
+                    slice_res["learned_state_delta"],
+                    out_dir=out_dir,
+                    db_path=eff_db_path,
+                )
+
+            if slice_res.get("stopped_early") or (stop_check_cb is not None and stop_check_cb()):
+                stopped_early = True
+
+            flush_res = flush_batch_outputs_from_queue(
+                b_name,
+                db_path=eff_db_path,
+                finalize_if_complete=not stopped_early,
+            )
+            if flush_res.get("status") == "READY_FOR_REVIEW":
+                batches_completed.add(b_name)
+
+        if progress_cb is not None:
+            try:
+                progress_cb(
+                    {
+                        "event": "slice_released",
+                        "worker_id": worker_id,
+                        "batch_name": b_name,
+                        "batch_completed": b_name in batches_completed,
+                    }
+                )
+            except Exception:
+                pass
+
+        if stopped_early:
+            break
+
+    return {
+        "ok": True,
+        "worker_id": worker_id,
+        "worker_pid": my_pid,
+        "slices_claimed": slices_claimed,
+        "cards_processed": cards_processed,
+        "cards_done": cards_done,
+        "cards_quarantined": cards_quarantined,
+        "cards_errored": cards_errored,
+        "batches_touched": sorted(batches_touched),
+        "batches_completed": sorted(batches_completed),
+        "claimed_item_ids": claimed_item_ids,
+        "claimed_skus": claimed_skus,
+        "stopped_early": stopped_early,
+    }
+
+
+__all__ = [
+    "DEFAULT_MICRO_SLICE_SIZE",
+    "DEFAULT_STALE_CLAIM_TIMEOUT_SEC",
+    "MAX_ITEM_ATTEMPTS",
+    "claim_next_micro_slice",
+    "deserialize_scan_card_unit",
+    "enqueue_scoped_batches",
+    "flush_batch_outputs_from_queue",
+    "get_active_queue_summary",
+    "get_locked_scan_batches",
+    "heartbeat_claimed_items",
+    "init_queue_db",
+    "merge_batch_shared_learned_state",
+    "record_card_item_result",
+    "release_unprocessed_claimed_items",
+    "resolve_queue_db_path",
+    "run_queue_consumer_worker",
+    "serialize_scan_card_unit",
+]
