@@ -7,7 +7,7 @@ import os
 import re
 from datetime import datetime
 from pathlib import Path
-from typing import Optional, Union
+from typing import Callable, Optional, Union
 
 import pandas as pd
 import qrcode
@@ -1280,6 +1280,17 @@ def _cell_bottom_left_xy(
     return x_pt, y_pt, cell_w_pt, cell_h_pt
 
 
+def mark_skus_print_label(skus: list[str], print_label: str = "No") -> int:
+    """Flips `Print Label` ('No' or 'Yes') on `Inventory.csv` for the supplied SKUs."""
+    clean_skus = [str(s).strip() for s in (skus or []) if str(s or "").strip()]
+    if not clean_skus:
+        return 0
+    from Core.database import set_inventory_print_label
+
+    res = set_inventory_print_label(print_label=print_label, skus=clean_skus)
+    return int(res.get("updated_count") or 0)
+
+
 def generate_labels_pdf(
     cards_source: Union[pd.DataFrame, Path, str],
     output_pdf_path: Optional[Union[Path, str]] = None,
@@ -1291,6 +1302,8 @@ def generate_labels_pdf(
     x_offset_mm: float = 0.0,
     y_offset_mm: float = 0.0,
     draw_cell_outlines: bool = False,
+    mark_printed: bool = False,
+    inventory_mark_printed_cb: Optional[Callable[[list[str]], object]] = None,
 ) -> dict:
     """
     Generates a multi-page printable QR/SKU label PDF for a DataFrame or CSV manifest.
@@ -1375,11 +1388,28 @@ def generate_labels_pdf(
     c.save()
     total_pages = (coords[-1][0] + 1) if coords else 1
 
+    marked_printed_count = 0
+    if printed_skus and (mark_printed or inventory_mark_printed_cb is not None):
+        try:
+            if callable(inventory_mark_printed_cb):
+                cb_res = inventory_mark_printed_cb(list(printed_skus))
+                if isinstance(cb_res, int):
+                    marked_printed_count = cb_res
+                elif isinstance(cb_res, dict):
+                    marked_printed_count = int(cb_res.get("updated_count") or cb_res.get("marked_count") or len(printed_skus))
+                else:
+                    marked_printed_count = len(printed_skus)
+            else:
+                marked_printed_count = mark_skus_print_label(printed_skus, print_label="No")
+        except Exception:
+            pass
+
     return {
         "output_pdf_path": output_pdf_path,
         "cards_printed": len(records),
         "pages_rendered": total_pages,
         "printed_skus": printed_skus,
+        "marked_printed_count": marked_printed_count,
         "template_key": geom["key"],
         "font_used": font_label,
     }

@@ -3806,12 +3806,87 @@ def orient_front_card_image(
     return front_img, 0, "Default(0deg)"
 
 
+def _resolve_aspect_learned_cw(
+    learned_batch_cw_deg: Optional[int | dict],
+    crop_w: int,
+    crop_h: int,
+    *,
+    is_fanfold: bool = False,
+    expected_is_landscape: Optional[bool] = None,
+) -> tuple[Optional[int], Optional[str]]:
+    """
+    Resolves batch-learned CW rotation keyed separately by `"portrait"` vs `"landscape"`
+    so horizontal cards never inherit vertical learned rotations (and vice versa).
+    Returns `(resolved_cw_or_none, aspect_key_used)`.
+    """
+    if learned_batch_cw_deg is None:
+        return None, None
+
+    if expected_is_landscape is True:
+        aspect_key: Optional[str] = "landscape"
+    elif expected_is_landscape is False:
+        aspect_key = "portrait"
+    elif not is_fanfold:
+        aspect_key = "landscape" if crop_w > crop_h * 1.05 else "portrait"
+    else:
+        aspect_key = None
+
+    def _rot_produces_landscape(cw_val: int) -> bool:
+        if cw_val % 180 == 90:
+            return crop_h > crop_w
+        return crop_w > crop_h
+
+    if isinstance(learned_batch_cw_deg, dict):
+        if aspect_key is not None:
+            raw_v = learned_batch_cw_deg.get(aspect_key)
+            if isinstance(raw_v, dict):
+                # Support nested count map `{"portrait": {90: 4}, "landscape": {180: 2}}`
+                tot = sum(int(v) for v in raw_v.values() if isinstance(v, (int, float)))
+                if tot >= 2:
+                    top_a, top_c = max(raw_v.items(), key=lambda kv: kv[1])
+                    if top_c >= 2 and (float(top_c) / float(tot)) >= 0.75:
+                        raw_v = int(top_a)
+                    else:
+                        raw_v = None
+                else:
+                    raw_v = None
+            if raw_v in (0, 90, 180, 270):
+                cw_i = int(raw_v) % 360
+                if (_rot_produces_landscape(cw_i)) == (aspect_key == "landscape"):
+                    return cw_i, aspect_key
+            return None, aspect_key
+        # Raw fanfold back (aspect unknown before OCR): do not pre-commit if both exist; try portrait only if upright aspect is checked later
+        p_val = learned_batch_cw_deg.get("portrait")
+        l_val = learned_batch_cw_deg.get("landscape")
+        if isinstance(p_val, dict):
+            tot_p = sum(int(v) for v in p_val.values() if isinstance(v, (int, float)))
+            p_val = max(p_val.items(), key=lambda kv: kv[1])[0] if tot_p >= 2 else None
+        if isinstance(l_val, dict):
+            tot_l = sum(int(v) for v in l_val.values() if isinstance(v, (int, float)))
+            l_val = max(l_val.items(), key=lambda kv: kv[1])[0] if tot_l >= 2 else None
+        if p_val in (0, 90, 180, 270) and l_val is None:
+            return int(p_val) % 360, "portrait"
+        if l_val in (0, 90, 180, 270) and p_val is None:
+            return int(l_val) % 360, "landscape"
+        return None, None
+
+    if learned_batch_cw_deg in (0, 90, 180, 270):
+        cw_i = int(learned_batch_cw_deg) % 360
+        if aspect_key is not None:
+            if _rot_produces_landscape(cw_i) != (aspect_key == "landscape"):
+                # Reject cross-aspect inheritance (e.g. vertical 90° CW applied to a horizontal card)
+                return None, aspect_key
+        return cw_i, aspect_key
+    return None, aspect_key
+
+
 def orient_scan_back_upright(
     back_img: Image.Image,
     back_box_px: Optional[tuple[int, int, int, int]] = None,
     preferred_cw_deg: Optional[int] = None,
     force_all_angles: bool = False,
-    learned_batch_cw_deg: Optional[int] = None,
+    learned_batch_cw_deg: Optional[int | dict] = None,
+    learned_orientation_memory: Optional[dict] = None,
 ) -> tuple[Image.Image, int, str, dict]:
     """
     Deterministic clockwise upright orientation & OCR extractor for raw/deskewed card backs.
@@ -3841,11 +3916,20 @@ def orient_scan_back_upright(
         crop_base = back_img
         norm_box = (0, 0, bw_im, bh_im)
 
-    learned_cw: Optional[int] = (
-        int(learned_batch_cw_deg) % 360
-        if (learned_batch_cw_deg in (0, 90, 180, 270) and not force_all_angles)
-        else None
+    learned_cw: Optional[int] = None
+    learned_aspect_key: Optional[str] = None
+    eff_learned_back_arg = (
+        learned_batch_cw_deg
+        if learned_batch_cw_deg is not None
+        else (learned_orientation_memory.get("back", learned_orientation_memory) if isinstance(learned_orientation_memory, dict) else None)
     )
+    if not force_all_angles and eff_learned_back_arg is not None:
+        learned_cw, learned_aspect_key = _resolve_aspect_learned_cw(
+            eff_learned_back_arg,
+            crop_base.width,
+            crop_base.height,
+            is_fanfold=(bw_im > bh_im * 1.05),
+        )
     if learned_cw is not None:
         opp_learned = (learned_cw + 180) % 360
         rem_angles = [a for a in (0, 180, 90, 270) if a not in (learned_cw, opp_learned)]
@@ -3901,11 +3985,19 @@ def orient_scan_back_upright(
             best_crop = rot_crop
             best_lines = lines
 
-        # Fast-exit on batch-learned orientation when upright readability is decisively strong
+        # Fast-exit on batch-learned orientation when upright readability AND aspect match are decisively strong
+        rot_is_landscape = cw_r > ch_r
+        aspect_matches_learned = (
+            learned_aspect_key is None
+            or (learned_aspect_key == "landscape" and rot_is_landscape)
+            or (learned_aspect_key == "portrait" and not rot_is_landscape)
+        )
         if (
             learned_cw is not None
             and cw_deg == learned_cw
+            and aspect_matches_learned
             and not sideways_dom
+            and horiz_cnt >= 2
             and read_sc >= early_exit_thresh
             and len(lines) >= 4
             and _has_expected_card_tokens(lines)
@@ -3976,6 +4068,7 @@ def orient_scan_back_upright(
         "back_score_0": score_0,
         "back_best_score": best_score,
         "back_is_landscape": bool(tw > th),
+        "back_aspect": "landscape" if tw > th else "portrait",
         "orientation_reason": reason,
     }
     return upright_img, best_cw, reason, ocr_bundle
@@ -3993,7 +4086,9 @@ def orient_scan_front_upright(
     template_catalog: Optional[dict] = None,
     reviewed_by_card: Optional[dict] = None,
     exclude_paths: Optional[set[str]] = None,
-    learned_batch_cw_deg: Optional[int] = None,
+    learned_batch_cw_deg: Optional[int | dict] = None,
+    back_is_landscape: Optional[bool] = None,
+    learned_orientation_memory: Optional[dict] = None,
 ) -> tuple[Image.Image, int, str]:
     """
     Deterministic clockwise upright orientation for raw/deskewed card fronts.
@@ -4057,7 +4152,13 @@ def orient_scan_front_upright(
             crop_is_landscape = crop_base.width > crop_base.height * 1.10
             same_aspect = (ref_is_landscape == crop_is_landscape)
             cand_angles = (0, 180) if same_aspect else (90, 270)
-            learned_f_cw = int(learned_batch_cw_deg) % 360 if learned_batch_cw_deg in (0, 90, 180, 270) else None
+            learned_f_cw, _ = _resolve_aspect_learned_cw(
+                learned_batch_cw_deg,
+                crop_base.width,
+                crop_base.height,
+                is_fanfold=is_fanfold,
+                expected_is_landscape=ref_is_landscape,
+            )
             if learned_f_cw in cand_angles:
                 ordered_cands = (learned_f_cw,) + tuple(a for a in cand_angles if a != learned_f_cw)
             else:
@@ -4110,16 +4211,37 @@ def orient_scan_front_upright(
         return res_t
 
     try:
-        # Batch-learned orientation fast-path: try the learned angle first (1 OCR pass instead of 2-4)
-        learned_f_cw = int(learned_batch_cw_deg) % 360 if learned_batch_cw_deg in (0, 90, 180, 270) else None
+        # Batch-learned orientation fast-path keyed strictly by portrait vs. landscape aspect
+        # so horizontal cards NEVER inherit vertical learned rotations.
+        eff_learned_front_arg = (
+            learned_batch_cw_deg
+            if learned_batch_cw_deg is not None
+            else (learned_orientation_memory.get("front", learned_orientation_memory) if isinstance(learned_orientation_memory, dict) else None)
+        )
+        learned_f_cw, learned_f_aspect = _resolve_aspect_learned_cw(
+            eff_learned_front_arg,
+            crop_base.width,
+            crop_base.height,
+            is_fanfold=is_fanfold,
+            expected_is_landscape=back_is_landscape,
+        )
         if learned_f_cw is not None:
-            l_sc, l_lines, l_h, l_v = _eval_front_cw(learned_f_cw)
-            l_sideways = (l_v >= 2 and l_v > l_h)
-            if not l_sideways and (
-                (l_sc >= 35.0 and (len(l_lines) >= 2 or _has_expected_card_tokens(l_lines)))
-                or (is_fanfold and learned_f_cw in (90, 180) and l_sc >= 15.0 and len(l_lines) >= 1)
-            ):
-                return rotate_image_cw(front_img, learned_f_cw), learned_f_cw, f"BatchLearnedFrontOCR({learned_f_cw}deg_CW)"
+            rot_f_is_landscape = (crop_base.height > crop_base.width) if (learned_f_cw % 180 == 90) else (crop_base.width > crop_base.height)
+            aspect_ok = (
+                learned_f_aspect is None
+                or (learned_f_aspect == "landscape" and rot_f_is_landscape)
+                or (learned_f_aspect == "portrait" and not rot_f_is_landscape)
+            )
+            if aspect_ok:
+                l_sc, l_lines, l_h, l_v = _eval_front_cw(learned_f_cw)
+                l_sideways = (l_v >= 2 and l_v > l_h) or (l_v >= 1 and l_h == 0)
+                if (
+                    not l_sideways
+                    and l_sc >= 24.0
+                    and l_h >= 1
+                    and (len(l_lines) >= 2 or _has_expected_card_tokens(l_lines))
+                ):
+                    return rotate_image_cw(front_img, learned_f_cw), learned_f_cw, f"BatchLearnedFrontOCR({learned_f_cw}deg_CW)"
 
         if is_fanfold:
             # Primary fanfold angles: 90 deg CW (vertical card) & 180 deg CW (horizontal card)
@@ -4206,6 +4328,8 @@ class PreprocessedCardPair:
     pre_cnum: str = ""
     front_rotation_cw: int = 0
     back_rotation_cw: int = 0
+    front_aspect: str = "portrait"
+    back_aspect: str = "portrait"
 
 
 def preprocess_raw_scan_pair_for_batch(
@@ -4223,8 +4347,9 @@ def preprocess_raw_scan_pair_for_batch(
     template_catalog: Optional[dict] = None,
     reviewed_by_card: Optional[dict] = None,
     last_back_angle: Optional[int] = None,
-    learned_back_cw: Optional[int] = None,
-    learned_front_cw: Optional[int] = None,
+    learned_back_cw: Optional[int | dict] = None,
+    learned_front_cw: Optional[int | dict] = None,
+    learned_orientation_memory: Optional[dict] = None,
     log_cb: Optional[Callable[[str], None]] = None,
     card_size: str = "auto",
     expected_format: Optional[str] = None,
@@ -4324,15 +4449,22 @@ def preprocess_raw_scan_pair_for_batch(
 
     # 3. Back upright orientation & OCR on holder-free card crop
     pref_back_cw = int(last_back_angle) % 360 if last_back_angle in (0, 90, 180, 270) else None
+    eff_learned_back = (
+        learned_back_cw
+        if learned_back_cw is not None
+        else (learned_orientation_memory.get("back") if isinstance(learned_orientation_memory, dict) else None)
+    )
     b_upright_img, b_rot_cw, b_orient_reason, ocr_bundle = orient_scan_back_upright(
         b_deskewed_img,
         back_box_px=b_deskewed_box,
         preferred_cw_deg=pref_back_cw,
-        learned_batch_cw_deg=learned_back_cw,
+        learned_batch_cw_deg=eff_learned_back,
     )
     b_side_geom = rotate_side_geometry_cw(b_side_geom, b_rot_cw, b_deskewed_img.width, b_deskewed_img.height)
     b_side_geom["orientation_reason"] = b_orient_reason
     b_upright_box = tuple(int(v) for v in b_side_geom["outer_card_box_px"])
+    b_is_landscape = bool(ocr_bundle.get("back_is_landscape", False))
+    b_aspect_str = "landscape" if b_is_landscape else "portrait"
 
     # 4. Quick Pre-ID from Back OCR to enable reference-guided Front orientation
     pre_row = None
@@ -4350,6 +4482,21 @@ def preprocess_raw_scan_pair_for_batch(
             pre_row = None
 
     # 5. Front upright orientation on holder-free card crop
+    eff_learned_front = (
+        learned_front_cw
+        if learned_front_cw is not None
+        else (learned_orientation_memory.get("front") if isinstance(learned_orientation_memory, dict) else None)
+    )
+    # Only pass back_is_landscape hint when raw front/back share aspect (prevents horizontal backs on vertical fronts from mis-hinting if asymmetric, while protecting horizontal cards on fanfold/flatbed!)
+    front_expected_landscape: Optional[bool] = None
+    if eff_learned_front is not None and not isinstance(eff_learned_front, dict):
+        # Single int passed: check if raw front matches portrait/landscape expectation
+        raw_fc_w = max(1, int(f_deskewed_box[2]) - int(f_deskewed_box[0]))
+        raw_fc_h = max(1, int(f_deskewed_box[3]) - int(f_deskewed_box[1]))
+        if eff_scan_feed not in ("fanfold_0deg", "legacy_landscape_pdf"):
+            front_expected_landscape = raw_fc_w > raw_fc_h * 1.05
+        else:
+            front_expected_landscape = b_is_landscape
     f_upright_img, f_rot_cw, f_orient_reason = orient_scan_front_upright(
         f_deskewed_img,
         front_box_px=f_deskewed_box,
@@ -4361,11 +4508,23 @@ def preprocess_raw_scan_pair_for_batch(
         card_number=pre_cnum,
         template_catalog=template_catalog,
         reviewed_by_card=reviewed_by_card,
-        learned_batch_cw_deg=learned_front_cw,
+        learned_batch_cw_deg=eff_learned_front,
+        back_is_landscape=front_expected_landscape,
     )
     f_side_geom = rotate_side_geometry_cw(f_side_geom, f_rot_cw, f_deskewed_img.width, f_deskewed_img.height)
     f_side_geom["orientation_reason"] = f_orient_reason
     f_upright_box = tuple(int(v) for v in f_side_geom["outer_card_box_px"])
+    f_up_w = max(1, f_upright_box[2] - f_upright_box[0])
+    f_up_h = max(1, f_upright_box[3] - f_upright_box[1])
+    f_aspect_str = "landscape" if f_up_w > f_up_h else "portrait"
+
+    if isinstance(learned_orientation_memory, dict):
+        b_mem = learned_orientation_memory.setdefault("back", {"portrait": {}, "landscape": {}})
+        f_mem = learned_orientation_memory.setdefault("front", {"portrait": {}, "landscape": {}})
+        if isinstance(b_mem.get(b_aspect_str), dict):
+            b_mem[b_aspect_str][b_rot_cw] = int(b_mem[b_aspect_str].get(b_rot_cw, 0)) + 1
+        if isinstance(f_mem.get(f_aspect_str), dict):
+            f_mem[f_aspect_str][f_rot_cw] = int(f_mem[f_aspect_str].get(f_rot_cw, 0)) + 1
 
     # 6. Holder-free tight 0%-margin ID crops strictly inside upright `outer_card_rect`
     try:
@@ -4430,6 +4589,8 @@ def preprocess_raw_scan_pair_for_batch(
         pre_cnum=pre_cnum,
         front_rotation_cw=f_rot_cw,
         back_rotation_cw=b_rot_cw,
+        front_aspect=f_aspect_str,
+        back_aspect=b_aspect_str,
     )
 
 
@@ -4531,48 +4692,52 @@ def extract_stamped_serial_print_run(
 
 
 # ==============================================================================
-# AUTO-LEARNING CMP FOOTER CODE REGISTRY (Cache/Library/cmp_code_map.json)
+# AUTO-LEARNING CMP FOOTER CODE REGISTRY (`<LIVE_BASE_DIR>/Cache/Checklists/cmp_code_index.json`)
 # ==============================================================================
-_CMP_MAP_FILE = FEATURE_CACHE_FILE.parent / "cmp_code_map.json"
-_CMP_MAP_CACHE: Optional[dict[str, dict[str, str]]] = None
+from Core.cmp_indexer import (
+    auto_harvest_cmp_from_back_path,
+    extract_cmp_code_from_text as _cmp_extract_code_from_text,
+    get_cmp_index_path as _get_cmp_index_path,
+    load_cmp_code_index as _cmp_load_index,
+    lookup_cmp_code as _cmp_lookup_code,
+    record_cmp_code_observation as _cmp_record_observation,
+)
 
 
-def _extract_cmp_code_from_blob(full_blob: str) -> str:
-    m = re.search(r"\b(CMP\d{5,8})\b", str(full_blob or "").upper())
-    return m.group(1) if m else ""
+def _extract_cmp_code_from_blob(full_blob: Any) -> str:
+    return _cmp_extract_code_from_text(full_blob)
 
 
-def _load_learned_cmp_map() -> dict[str, dict[str, str]]:
-    global _CMP_MAP_CACHE
-    if _CMP_MAP_CACHE is not None:
-        return _CMP_MAP_CACHE
-    loaded: dict[str, dict[str, str]] = {}
-    for code_k, (s_n, sub_n) in CMP_SUBSET_HINTS.items():
-        loaded[code_k.upper()] = {"set": s_n, "subset": sub_n}
-    if _CMP_MAP_FILE.exists():
-        try:
-            raw = json.loads(_CMP_MAP_FILE.read_text(encoding="utf-8-sig"))
-            if isinstance(raw, dict):
-                loaded.update(raw)
-        except Exception:
-            pass
-    _CMP_MAP_CACHE = loaded
-    return _CMP_MAP_CACHE
+def _extract_cmp_code_from_ocr_bundle(ocr_bundle: Optional[dict], fallback_blob: str = "") -> str:
+    if isinstance(ocr_bundle, dict):
+        raw_lines = list(ocr_bundle.get("full_lines") or []) + list(ocr_bundle.get("ricoh_0deg") or [])
+        # Scan bottom/footer lines in reverse order first since Topps legal/CMP strip sits at bottom
+        hit_rev = _cmp_extract_code_from_text(list(reversed(raw_lines)))
+        if hit_rev:
+            return hit_rev
+    return _cmp_extract_code_from_text(fallback_blob)
 
 
-def _record_learned_cmp_code(cmp_code: str, set_name: str, subset_name: str):
-    code = str(cmp_code or "").strip().upper()
-    if not code or not set_name or not subset_name:
-        return
-    m = _load_learned_cmp_map()
-    if code in m:
-        return
-    m[code] = {"set": set_name, "subset": subset_name}
-    try:
-        _CMP_MAP_FILE.parent.mkdir(parents=True, exist_ok=True)
-        _CMP_MAP_FILE.write_text(json.dumps(m, indent=2), encoding="utf-8")
-    except Exception:
-        pass
+def _load_learned_cmp_map() -> dict[str, dict[str, Any]]:
+    return _cmp_load_index()
+
+
+def _record_learned_cmp_code(
+    cmp_code: str,
+    set_name: str,
+    subset_name: str,
+    confidence: float = 0.92,
+    source: str = "confirmed_scan",
+    back_tokens: Optional[list[str]] = None,
+) -> None:
+    _cmp_record_observation(
+        cmp_code=cmp_code,
+        set_name=set_name,
+        subset_name=subset_name,
+        confidence=confidence,
+        source=source,
+        back_tokens=back_tokens,
+    )
 
 
 def is_base_family_root(subset_name: str, set_name: str = "") -> bool:
@@ -4580,15 +4745,39 @@ def is_base_family_root(subset_name: str, set_name: str = "") -> bool:
     return s in ("", "BASE", "BASE SET") or s.startswith("BASE ")
 
 
+# ==============================================================================
+# SPORT-FIRST FILTERING, RECENCY CASCADE, BATCH PRIORS & POISON-PILL SANITIZATION
+# ==============================================================================
+_CANON_SPORT_MAP: dict[str, str] = {
+    "baseball": "Baseball",
+    "basketball": "Basketball",
+    "football": "Football",
+    "hockey": "Hockey",
+    "racing": "Racing",
+    "f1": "Racing",
+    "formula 1": "Racing",
+    "formula1": "Racing",
+    "soccer": "Soccer",
+    "futbol": "Soccer",
+}
+
+
+def _canon_sport(sp: Optional[str]) -> Optional[str]:
+    if not sp:
+        return None
+    s_low = str(sp).strip().lower()
+    return _CANON_SPORT_MAP.get(s_low)
+
+
 _SPORT_OCR_SIGNALS: dict[str, tuple[tuple[str, int], ...]] = {
-    "BASEBALL": (
+    "Baseball": (
         ("MAJORLEAGUEBASEBALL", 5),
         ("TOPPSBASEBALL", 5),
-        ("MLBPLAYERS", 4),
-        ("MLBPA", 4),
+        ("MLBPLAYERS", 5),
+        ("MLBPA", 5),
         ("MLBP", 3),
         ("BASEBALL", 3),
-        ("MLB", 3),
+        ("MLB", 4),
         ("BATTINGRECORD", 3),
         ("PITCHINGRECORD", 3),
         ("ALLSTARROOKIE", 2),
@@ -4599,12 +4788,15 @@ _SPORT_OCR_SIGNALS: dict[str, tuple[tuple[str, int], ...]] = {
         ("PIRATES", 2), ("ROCKIES", 2), ("RAYS", 2), ("ROYALS", 2), ("TIGERS", 2),
         ("WHITESOX", 2), ("BLUEJAYS", 2), ("DIAMONDBACKS", 2),
     ),
-    "BASKETBALL": (
+    "Basketball": (
         ("NBAPROPERTIES", 5),
+        ("NATIONALBASKETBALL", 5),
         ("BASKETBALL", 4),
-        ("NBAPA", 4),
-        ("NBA", 3),
-        ("WNBA", 3),
+        ("NBPA", 5),
+        ("NBAPA", 5),
+        ("NBA", 4),
+        ("WNBA", 4),
+        ("WNBPA", 4),
         ("LAKERS", 2), ("CELTICS", 2), ("WARRIORS", 2), ("KNICKS", 2), ("BULLS", 2),
         ("SPURS", 2), ("MAVERICKS", 2), ("BUCKS", 2), ("NUGGETS", 2), ("SUNS", 2),
         ("SIXERS", 2), ("76ERS", 2), ("TIMBERWOLVES", 2), ("CAVALIERS", 2), ("THUNDER", 2),
@@ -4612,44 +4804,76 @@ _SPORT_OCR_SIGNALS: dict[str, tuple[tuple[str, int], ...]] = {
         ("MAGIC", 2), ("HAWKS", 2), ("WIZARDS", 2), ("GRIZZLIES", 2), ("PELICANS", 2),
         ("RAPTORS", 2), ("HEAT", 2), ("JAZZ", 2), ("NETS", 2), ("ROCKETS", 2),
     ),
-    "FOOTBALL": (
-        ("NFLPA", 4),
+    "Football": (
+        ("NFLPLAYERS", 5),
+        ("NFLPROPERTIES", 5),
+        ("NFLPA", 5),
         ("FOOTBALL", 4),
-        ("NFL", 3),
+        ("NFL", 4),
         ("TOUCHDOWNS", 2),
         ("QUARTERBACK", 2),
         ("CHIEFS", 2), ("EAGLES", 2), ("COWBOYS", 2), ("PACKERS", 2), ("49ERS", 2),
         ("RAVENS", 2), ("BILLS", 2), ("BENGALS", 2), ("LIONS", 2), ("STEELERS", 2),
         ("SEAHAWKS", 2), ("PATRIOTS", 2), ("DOLPHINS", 2), ("VIKINGS", 2), ("BRONCOS", 2),
     ),
-    "HOCKEY": (
-        ("NHLPA", 4),
+    "Hockey": (
+        ("NHLPA", 5),
+        ("NATIONALHOCKEYLEAGUE", 5),
         ("HOCKEY", 4),
-        ("NHL", 3),
+        ("NHL", 4),
         ("POWERPLAY", 2),
         ("STANLEYCUP", 3),
         ("BRUINS", 2), ("MAPLELEAFS", 2), ("CANADIENS", 2), ("OILERS", 2), ("BLACKHAWKS", 2),
         ("REDWINGS", 2), ("PENGUINS", 2), ("FLYERS", 2), ("AVALANCHE", 2), ("LIGHTNING", 2),
     ),
+    "Racing": (
+        ("FORMULAONEWORLDCHAMPIONSHIP", 6),
+        ("FORMULA1", 5),
+        ("FORMULAONE", 5),
+        ("FIA", 5),
+        ("F1", 4),
+        ("GRANDPRIX", 3),
+        ("SCUDERIAFERRARI", 3),
+        ("REDBULLRACING", 3),
+        ("MCLAREN", 2),
+        ("MERCEDESAMG", 3),
+        ("ASTONMARTIN", 2),
+        ("NASCAR", 4),
+        ("INDYCAR", 4),
+    ),
+    "Soccer": (
+        ("UEFA", 5),
+        ("MLSPA", 5),
+        ("MAJORLEAGUESOCCER", 5),
+        ("MLS", 4),
+        ("FIFA", 5),
+        ("CHAMPIONSLEAGUE", 4),
+        ("PREMIERLEAGUE", 4),
+        ("BUNDESLIGA", 4),
+        ("LALIGA", 4),
+        ("SOCCER", 3),
+    ),
 }
 
 
-def _detect_sport_from_ocr(text_or_lines) -> Optional[str]:
-    """Detects explicit sport/league signal from OCR text/lines when unambiguous."""
-    if isinstance(text_or_lines, (list, tuple)):
+def _score_sport_from_ocr_detailed(text_or_lines: Any) -> tuple[Optional[str], float, dict[str, int]]:
+    if isinstance(text_or_lines, dict):
+        lines_seq = list(text_or_lines.get("full_lines") or []) + list(text_or_lines.get("ricoh_0deg") or [])
+        raw = " ".join(str(x or "") for x in lines_seq)
+    elif isinstance(text_or_lines, (list, tuple)):
         raw = " ".join(str(x or "") for x in text_or_lines)
     else:
         raw = str(text_or_lines or "")
     blob = norm(raw)
     if not blob:
-        return None
+        return None, 0.0, {}
     raw_up = f" {raw.upper()} "
     scores: dict[str, int] = {}
     for sport, tokens in _SPORT_OCR_SIGNALS.items():
         sc = 0
         for tok, wt in tokens:
             if len(tok) <= 3:
-                if re.search(rf"\b{re.escape(tok)}\b", raw_up):
+                if re.search(rf"(?<![A-Z0-9]){re.escape(tok)}(?![A-Z0-9])", raw_up):
                     sc += wt
             else:
                 if tok in blob:
@@ -4657,22 +4881,351 @@ def _detect_sport_from_ocr(text_or_lines) -> Optional[str]:
         scores[sport] = sc
     ranked = sorted(scores.items(), key=lambda x: x[1], reverse=True)
     if ranked and ranked[0][1] >= 3 and (len(ranked) == 1 or ranked[0][1] > ranked[1][1]):
-        return ranked[0][0]
-    return None
+        margin = ranked[0][1] - (ranked[1][1] if len(ranked) > 1 else 0)
+        conf = float(np.clip(0.55 + 0.08 * min(5, margin), 0.55, 0.96))
+        return ranked[0][0], round(conf, 4), scores
+    return None, 0.0, scores
+
+
+def _detect_sport_from_ocr(text_or_lines: Any) -> Optional[str]:
+    """Detects explicit sport/league signal from OCR text/lines when unambiguous."""
+    sp, _, _ = _score_sport_from_ocr_detailed(text_or_lines)
+    return sp
 
 
 def _infer_set_sport(set_name: str) -> Optional[str]:
     s_up = str(set_name or "").upper()
-    if any(k in s_up for k in ("BASEBALL", "MLB", "BOWMAN", "HERITAGE", "ALLEN & GINTER", "ALLEN AND GINTER", "STADIUM CLUB", "GYPSY QUEEN", "TOPPS CHROME UPDATE", "FINEST BASEBALL")):
-        if not any(other in s_up for other in ("BASKETBALL", "NBA", "FOOTBALL", "NFL", "HOCKEY", "NHL")):
-            return "BASEBALL"
-    if any(k in s_up for k in ("BASKETBALL", "NBA", "WNBA", "HOOPS", "PRIZM BASKETBALL")):
-        return "BASKETBALL"
+    if any(k in s_up for k in ("FORMULA 1", "FORMULA1", "FIA", "NASCAR", "INDYCAR")) or re.search(r"\bF1\b", s_up):
+        return "Racing"
+    if any(k in s_up for k in ("UEFA", "FIFA", "MLS", "SOCCER", "PREMIER LEAGUE", "BUNDESLIGA", "LA LIGA", "CHAMPIONS LEAGUE", "MERLIN")):
+        return "Soccer"
+    if any(k in s_up for k in ("BASKETBALL", "NBA", "WNBA", "HOOPS")):
+        return "Basketball"
     if any(k in s_up for k in ("FOOTBALL", "NFL")):
-        return "FOOTBALL"
-    if any(k in s_up for k in ("HOCKEY", "NHL", "UPPER DECK SERIES")):
-        return "HOCKEY"
+        return "Football"
+    if any(k in s_up for k in ("HOCKEY", "NHL", "UPPER DECK SERIES", "STANLEY CUP")):
+        return "Hockey"
+    if any(
+        k in s_up
+        for k in (
+            "BASEBALL",
+            "MLB",
+            "BOWMAN",
+            "HERITAGE",
+            "ALLEN & GINTER",
+            "ALLEN AND GINTER",
+            "STADIUM CLUB",
+            "GYPSY QUEEN",
+            "TOPPS CHROME UPDATE",
+            "FINEST BASEBALL",
+            "TOPPS NOW",
+            "DYNAMIC DUALS",
+            "ARCHIVES",
+        )
+    ):
+        return "Baseball"
     return None
+
+
+def detect_card_sport(
+    ocr_lines_or_bundle: Any,
+    scan_front_desc: Optional[dict | np.ndarray] = None,
+    sport_centroids: Optional[dict[str, np.ndarray]] = None,
+) -> tuple[str, float, str]:
+    """
+    Combines Back-OCR legal-line sport detection (`MLBPA`, `NBA`, `NFLPA`, `NHLPA`, `FIA`, `UEFA`/`MLS`/`FIFA`)
+    with DINOv2 front-descriptor sport prototype prediction (`predict_sport_from_descriptor`).
+    Returns `(detected_sport, confidence, source)`.
+    """
+    ocr_sp, ocr_conf, _ = _score_sport_from_ocr_detailed(ocr_lines_or_bundle)
+    neural_sp = ""
+    neural_conf = 0.0
+    if scan_front_desc is not None:
+        try:
+            from Core.neural_vision import predict_sport_from_descriptor
+
+            pred = predict_sport_from_descriptor(
+                scan_front_desc, min_confidence=0.55, sport_centroids=sport_centroids
+            )
+            neural_sp = str(pred.get("sport") or "").strip()
+            neural_conf = float(pred.get("confidence", 0.0) or 0.0)
+        except Exception:
+            neural_sp = ""
+            neural_conf = 0.0
+
+    if ocr_sp and neural_sp:
+        if _canon_sport(ocr_sp) == _canon_sport(neural_sp):
+            return _canon_sport(ocr_sp) or ocr_sp, round(min(0.99, max(ocr_conf, neural_conf) + 0.08), 4), "OCR+DINOv2"
+        # Legal-line OCR keywords (`MLBPA`, `NBPA`, `NFLPA`, `FIA`, `UEFA`) outrank visual centroid ties
+        if ocr_conf >= 0.70:
+            return _canon_sport(ocr_sp) or ocr_sp, ocr_conf, "BackOCR"
+        if neural_conf > ocr_conf + 0.15:
+            return _canon_sport(neural_sp) or neural_sp, neural_conf, "DINOv2"
+        return _canon_sport(ocr_sp) or ocr_sp, ocr_conf, "BackOCR"
+
+    if ocr_sp:
+        return _canon_sport(ocr_sp) or ocr_sp, ocr_conf, "BackOCR"
+    if neural_sp and neural_conf >= 0.58:
+        return _canon_sport(neural_sp) or neural_sp, neural_conf, "DINOv2"
+    return "", 0.0, ""
+
+
+def filter_checklist_by_sport(df: pd.DataFrame, detected_sport: Optional[str]) -> pd.DataFrame:
+    """Filters `df` to rows whose Set sport matches `detected_sport` (or has ambiguous/multi-sport Set title)."""
+    canon_det = _canon_sport(detected_sport)
+    if df is None or df.empty or not canon_det or "Set" not in df.columns:
+        return df
+    unique_sets = df["Set"].unique()
+    allowed_sets = {
+        s for s in unique_sets if (_infer_set_sport(str(s)) in (None, canon_det))
+    }
+    if not allowed_sets or len(allowed_sets) == len(unique_sets):
+        return df
+    sub_df = df[df["Set"].isin(allowed_sets)]
+    return sub_df if not sub_df.empty else df
+
+
+_LEADING_SET_YEAR_RE = re.compile(r"^\s*((?:19|20)\d{2})\b")
+
+
+def extract_set_year(set_name: str) -> Optional[int]:
+    """Extracts leading 4-digit release year from a Set title (e.g. `'2026 Topps Baseball'` -> `2026`)."""
+    m = _LEADING_SET_YEAR_RE.match(str(set_name or ""))
+    return int(m.group(1)) if m else None
+
+
+def partition_checklist_by_recency_tiers(df: pd.DataFrame) -> list[tuple[str, pd.DataFrame]]:
+    """
+    Partitions checklist candidates into Newest-First Recency Cascade tiers:
+      1. `"2026"` (year >= 2026)
+      2. `"2025"` (year == 2025)
+      3. `"2024_2020"` (2020 <= year <= 2024)
+      4. `"all"` (full catalog fallback, emitted when earlier tiers did not already cover 100% of rows
+         or when undated/pre-2020 sets exist).
+    """
+    if df is None or df.empty or "Set" not in df.columns:
+        return [("all", df)]
+
+    unique_sets = df["Set"].unique()
+    set_years = {s: extract_set_year(str(s)) for s in unique_sets}
+
+    sets_2026 = {s for s, y in set_years.items() if y is not None and y >= 2026}
+    sets_2025 = {s for s, y in set_years.items() if y == 2025}
+    sets_24_20 = {s for s, y in set_years.items() if y is not None and 2020 <= y <= 2024}
+
+    tiers: list[tuple[str, pd.DataFrame]] = []
+    covered_sets: set[Any] = set()
+
+    if sets_2026:
+        tiers.append(("2026", df[df["Set"].isin(sets_2026)]))
+        covered_sets.update(sets_2026)
+    if sets_2025:
+        tiers.append(("2025", df[df["Set"].isin(sets_2025)]))
+        covered_sets.update(sets_2025)
+    if sets_24_20:
+        tiers.append(("2024_2020", df[df["Set"].isin(sets_24_20)]))
+        covered_sets.update(sets_24_20)
+
+    # Always include full-catalog fallback when multiple tiers exist or uncovered/vintage sets remain
+    if not tiers or len(covered_sets) < len(unique_sets) or len(tiers) > 1:
+        tiers.append(("all", df))
+
+    return tiers
+
+
+def compute_batch_set_subset_priors(
+    batch_visual_memory: Optional[dict],
+    min_confirmed: int = 5,
+) -> dict[str, Any]:
+    """
+    Computes soft Batch Set & Subset priors once `min_confirmed` (default 5+) confirmed cards
+    in `batch_visual_memory` share the same `Set` (and/or `(Set, Subset)`).
+    """
+    out: dict[str, Any] = {
+        "dominant_set_key": "",
+        "dominant_set_name": "",
+        "dominant_set_count": 0,
+        "dominant_subset_canon": "",
+        "dominant_subset_name": "",
+        "dominant_subset_count": 0,
+        "set_counts": {},
+        "subset_counts": {},
+    }
+    if not isinstance(batch_visual_memory, dict) or not batch_visual_memory:
+        return out
+
+    set_counts: dict[str, int] = defaultdict(int)
+    set_names: dict[str, str] = {}
+    sub_counts: dict[tuple[str, str], int] = defaultdict(int)
+    sub_names: dict[tuple[str, str], str] = {}
+
+    for mem_k, mem_v in batch_visual_memory.items():
+        if not isinstance(mem_k, tuple) or len(mem_k) != 3 or not isinstance(mem_v, dict):
+            continue
+        sk, sub_c, _ = mem_k
+        if not sk:
+            continue
+        cnt = max(1, int(mem_v.get("confirmed_count", 1) or 1))
+        set_counts[sk] += cnt
+        if mem_v.get("set_name") and sk not in set_names:
+            set_names[sk] = str(mem_v["set_name"])
+        if sub_c:
+            sub_counts[(sk, sub_c)] += cnt
+            if mem_v.get("subset") and (sk, sub_c) not in sub_names:
+                sub_names[(sk, sub_c)] = str(mem_v["subset"])
+
+    out["set_counts"] = dict(set_counts)
+    out["subset_counts"] = {f"{k[0]}::{k[1]}": v for k, v in sub_counts.items()}
+
+    if set_counts:
+        top_sk, top_s_cnt = max(set_counts.items(), key=lambda kv: kv[1])
+        if top_s_cnt >= int(min_confirmed):
+            out["dominant_set_key"] = top_sk
+            out["dominant_set_name"] = set_names.get(top_sk, "")
+            out["dominant_set_count"] = top_s_cnt
+
+    if sub_counts:
+        (top_sub_sk, top_sub_c), top_sub_cnt = max(sub_counts.items(), key=lambda kv: kv[1])
+        if top_sub_cnt >= int(min_confirmed):
+            out["dominant_subset_canon"] = top_sub_c
+            out["dominant_subset_name"] = sub_names.get((top_sub_sk, top_sub_c), "")
+            out["dominant_subset_count"] = top_sub_cnt
+            if not out["dominant_set_key"]:
+                out["dominant_set_key"] = top_sub_sk
+
+    return out
+
+
+_PLACEHOLDER_PLAYER_NORMS = {
+    "",
+    "TBD",
+    "TBA",
+    "UNKNOWN",
+    "UNKNOWNPLAYER",
+    "NA",
+    "NONE",
+    "NULL",
+    "NAN",
+    "SUBJECTTBD",
+    "PLAYERTBD",
+    "TOBEDETERMINED",
+    "TOBEANNOUNCED",
+    "VOID",
+    "NOCARD",
+}
+_MULTI_PLAYER_SPLIT_RE = re.compile(r"\s*(?:/|&|\band\b)\s*", re.IGNORECASE)
+
+
+def _split_player_entities(raw_player: str, raw_attrs: str = "") -> list[str]:
+    """Splits single or multi-player strings (`'/'`, `'&'`, `'and'`, plus `[...]` attributes) into clean entities."""
+    s = str(raw_player or "").strip()
+    parts = [p.strip() for p in _MULTI_PLAYER_SPLIT_RE.split(s) if p.strip()] if s else []
+    if raw_attrs and "[" in raw_attrs:
+        m_br = re.search(r"\[([^\]]+)\]", str(raw_attrs))
+        if m_br:
+            for sp in _MULTI_PLAYER_SPLIT_RE.split(m_br.group(1)):
+                sp_c = sp.strip()
+                if sp_c and sp_c not in parts:
+                    parts.append(sp_c)
+    return parts
+
+
+def is_quarantined_placeholder_player(player_val: Any) -> bool:
+    """
+    Returns True for blank or placeholder `Player` / `Player_Name` poison-pill rows
+    (`""`, `"TBD"`, `"TBA"`, `"Unknown"`, `"N/A"`, `"TBD / TBD"`, etc., such as unannounced
+    `2026 Topps Dynamic Duals` or blank `2025 Topps Now` rows).
+    """
+    raw = str(player_val or "").strip()
+    if not raw or raw in ("-", "--", "?", "N/A", "n/a"):
+        return True
+    n_whole = norm(raw)
+    if n_whole in _PLACEHOLDER_PLAYER_NORMS:
+        return True
+    parts = [norm(p) for p in _MULTI_PLAYER_SPLIT_RE.split(raw) if p.strip()]
+    if not parts:
+        return True
+    return all(p in _PLACEHOLDER_PLAYER_NORMS for p in parts)
+
+
+def sanitize_checklist_df(df: pd.DataFrame) -> pd.DataFrame:
+    """Quarantines/removes rows with blank or placeholder `Player` / `Player_Name` values."""
+    if df is None or df.empty:
+        return df
+    p_col = "Player" if "Player" in df.columns else ("Player_Name" if "Player_Name" in df.columns else None)
+    if p_col is None:
+        return df
+    valid_mask = ~df[p_col].map(is_quarantined_placeholder_player)
+    if bool(valid_mask.all()):
+        return df
+    return df[valid_mask].copy()
+
+
+def _parse_row_attr_tags(row: Any) -> set[str]:
+    raw_tags = row.get("attr_tags")
+    tags: set[str] = set()
+    if isinstance(raw_tags, (list, tuple, set, frozenset)) and raw_tags:
+        tags.update(str(t).strip().upper() for t in raw_tags if str(t).strip())
+    attr_str = str(row.get("Attributes", "") or "").strip()
+    if attr_str:
+        clean_a = re.sub(r"\[[^\]]*\]", "", attr_str)
+        for tok in re.split(r"[,;|]+", clean_a):
+            tc = tok.strip().upper()
+            if tc:
+                tags.add(tc)
+    return tags
+
+
+def _compute_buyback_tc_mgr_cl_penalty(
+    row: Any,
+    full_blob: str,
+    header_blob: str,
+) -> tuple[int, str]:
+    """
+    Down-weights `Buyback` and `TC, MGR, CL` rows unless `"buyback"` / `"rediscovered"`
+    or the specific vintage year explicitly appears in OCR.
+    """
+    sub_str = str(row.get("Subset", "") or "")
+    set_str = str(row.get("Set", "") or "")
+    attr_str = str(row.get("Attributes", "") or "")
+    sub_up = sub_str.upper()
+    attr_up = attr_str.upper()
+    tags = _parse_row_attr_tags(row)
+
+    is_buyback = (
+        "BUYBACK" in sub_up
+        or "BUYBACK" in attr_up
+        or "REDISCOVERED" in sub_up
+        or "ORIGINAL TOPPS" in sub_up
+        or ({"TC", "MGR", "CL"}.issubset(tags))
+    )
+    has_tc_mgr_cl_combo = len(tags & {"TC", "MGR", "CL"}) >= 2 or ("MGR" in tags) or ("CL" in tags)
+
+    if not is_buyback and not has_tc_mgr_cl_combo:
+        return 0, ""
+
+    # Check if OCR explicitly mentions buyback / rediscovered or a specific vintage year from the row
+    if "BUYBACK" in full_blob or "REDISCOVERED" in full_blob:
+        return 0, ""
+
+    set_yr = extract_set_year(set_str)
+    vintage_years = [
+        m.group(1)
+        for m in re.finditer(r"\b(19[5-9]\d|20[01]\d)\b", f"{sub_str} {attr_str}")
+        if (set_yr is None or int(m.group(1)) != set_yr)
+    ]
+    if vintage_years and any(vy in full_blob for vy in vintage_years):
+        return 0, ""
+
+    if is_buyback:
+        return -60, "BuybackDownweight"
+
+    # TC / MGR / CL row without explicit Manager / Checklist header text
+    if "MGR" in tags and "MANAGER" in header_blob:
+        return 0, ""
+    if "CL" in tags and "CHECKLIST" in header_blob:
+        return 0, ""
+    return -45, "TC_MGR_CL_Downweight"
 
 
 def _ocr_has_autograph_signal(full_blob: str) -> bool:
@@ -4702,29 +5255,38 @@ def _dynamic_filter_candidate_sets(
     full_blob: str,
     root_df: pd.DataFrame,
     detected_sport: Optional[str] = None,
+    detected_cmp_code: Optional[str] = None,
 ) -> tuple[pd.DataFrame, Optional[str], Optional[str]]:
     if root_df is None or root_df.empty:
         return root_df, None, None
 
+    cand = sanitize_checklist_df(root_df)
+    if cand.empty:
+        return cand, None, None
+
+    cmp_code = str(detected_cmp_code or "").strip().upper() or _extract_cmp_code_from_blob(full_blob)
     cmp_set = None
     cmp_subset = None
-    for cmp_code, (s_name, sub_name) in CMP_SUBSET_HINTS.items():
-        if cmp_code in full_blob:
-            cmp_set = s_name
-            cmp_subset = sub_name
-            break
+    if cmp_code:
+        cmp_hit = _cmp_lookup_code(cmp_code)
+        if isinstance(cmp_hit, dict) and cmp_hit.get("set"):
+            cmp_set = str(cmp_hit["set"]).strip()
+            cmp_subset = str(cmp_hit.get("subset") or "").strip() or None
+    if not cmp_set:
+        for hint_code, (s_name, sub_name) in CMP_SUBSET_HINTS.items():
+            if hint_code in full_blob:
+                cmp_set = s_name
+                cmp_subset = sub_name
+                break
 
     if cmp_set:
-        sub_df = root_df[root_df["Set"] == cmp_set]
+        cmp_sk = canonical_set_key(cmp_set)
+        sub_df = cand[cand["Set"].map(canonical_set_key) == cmp_sk]
         if not sub_df.empty:
-            return sub_df, cmp_set, cmp_subset
+            return sub_df, str(sub_df["Set"].iloc[0]), cmp_subset
 
-    cand = root_df
     if detected_sport:
-        sport_mask = cand["Set"].apply(lambda s: (_infer_set_sport(str(s)) in (None, detected_sport)))
-        sport_df = cand[sport_mask]
-        if not sport_df.empty:
-            cand = sport_df
+        cand = filter_checklist_by_sport(cand, detected_sport)
 
     if "ALLENGINTER" in full_blob or "ALLENANDGINTER" in full_blob:
         ag_df = cand[cand["Set"].str.contains("Allen", case=False, na=False)]
@@ -4738,12 +5300,55 @@ def _dynamic_filter_candidate_sets(
         bw_df = cand[cand["Set"].str.contains("Bowman", case=False, na=False)]
         if not bw_df.empty:
             cand = bw_df
+    elif "FORMULA1" in full_blob or "FORMULAONE" in full_blob:
+        f1_df = cand[cand["Set"].str.contains("Formula 1|F1", case=False, na=False)]
+        if not f1_df.empty:
+            cand = f1_df
     else:
         non_ag = cand[~cand["Set"].str.contains("Allen", case=False, na=False)]
         if not non_ag.empty and ("SERIESONE" in full_blob or "SERIESTWO" in full_blob):
             cand = non_ag
 
     return cand, cmp_set, cmp_subset
+
+
+def _score_normalized_single_player_fuzzy(
+    raw_player: str,
+    pname_norm: str,
+    header_blob: str,
+    full_blob: str,
+    has_strong_cnum_signal: bool,
+    cnum_matched: bool,
+    is_leaders_card: bool,
+) -> tuple[int, str]:
+    """
+    Scores a single-player candidate with token-length normalization so short surname/token
+    fragments cannot outscore full exact player matches.
+    """
+    if len(pname_norm) >= 4 and pname_norm in header_blob:
+        return 72, f"HeaderPlayer({raw_player})"
+    if len(pname_norm) >= 5 and pname_norm in full_blob:
+        if (has_strong_cnum_signal and not cnum_matched) or is_leaders_card:
+            return 15, f"BioMention({raw_player})"
+        return 42, f"BodyPlayer({raw_player})"
+
+    # Token-level normalized overlap fallback (e.g. OCR slightly garbled first name, intact surname >= 5 chars)
+    toks = [norm(t) for t in re.split(r"\s+", strip_accents(raw_player).strip()) if len(norm(t)) >= 3]
+    if len(toks) >= 2:
+        total_chars = max(1, sum(len(t) for t in toks))
+        hdr_chars = sum(len(t) for t in toks if len(t) >= 4 and t in header_blob)
+        body_chars = sum(len(t) for t in toks if len(t) >= 5 and t in full_blob)
+        if hdr_chars >= 5:
+            cov = float(hdr_chars) / float(total_chars)
+            pts = int(round(56.0 * cov))
+            if pts >= 22:
+                return pts, f"FuzzyHdrPlayer({raw_player}:{cov:.2f})"
+        elif body_chars >= 6 and cnum_matched:
+            cov = float(body_chars) / float(total_chars)
+            pts = int(round(34.0 * cov))
+            if pts >= 14:
+                return pts, f"FuzzyBodyPlayer({raw_player}:{cov:.2f})"
+    return 0, ""
 
 
 def _score_candidates(
@@ -4758,6 +5363,7 @@ def _score_candidates(
     is_series_two: bool,
     is_leaders_card: bool = False,
     detected_sport: Optional[str] = None,
+    batch_dominant_set_key: str = "",
 ):
     best_row = None
     best_score = -1
@@ -4767,24 +5373,34 @@ def _score_candidates(
     has_asr_ocr = "ALLSTARROOKIE" in full_blob or "ALLSTARROOKIES" in full_blob
     has_fs_ocr = "FUTURESTARS" in full_blob or "FUTURESTAR" in full_blob
     has_auto_ocr = _ocr_has_autograph_signal(full_blob)
-    if detected_sport is None:
-        detected_sport = _detect_sport_from_ocr(full_blob)
+    canon_det_sport = _canon_sport(detected_sport) if detected_sport else _canon_sport(_detect_sport_from_ocr(full_blob))
 
     for _, row in cand_df.iterrows():
+        raw_player_str = str(row.get("Player", row.get("Player_Name", "")) or "").strip()
+        if is_quarantined_placeholder_player(raw_player_str):
+            continue
+
         set_sport = _infer_set_sport(str(row.get("Set", "")))
-        if detected_sport and set_sport and set_sport != detected_sport:
+        if canon_det_sport and set_sport and set_sport != canon_det_sport:
             continue
 
         score = 0
         reasons = []
-        cnum = row["norm_cnum"]
-        pname = row["norm_player"]
-        tname = row["norm_team"]
-        row_tags = row.get("attr_tags") or ()
+        cnum = str(row.get("norm_cnum") or norm(row.get("Card Number", "")))
+        pname = str(row.get("norm_player") or norm(raw_player_str))
+        tname = str(row.get("norm_team") or norm(row.get("Team", "")))
+        row_tags = _parse_row_attr_tags(row)
         is_ll_tag = "LL" in row_tags or "LEADERS" in pname
         is_cpc_tag = "CPC" in row_tags
-        is_tc_tag = "TC" in row_tags or (pname == tname) or pname.startswith("CHECKLISTTEAMCARD")
-        is_multi = bool(row.get("is_multi_player", "/" in str(row.get("Player", ""))))
+        is_tc_tag = "TC" in row_tags or (bool(tname) and pname == tname) or pname.startswith("CHECKLISTTEAMCARD")
+
+        raw_entities = _split_player_entities(raw_player_str, str(row.get("Attributes", "") or ""))
+        is_multi = bool(
+            len(raw_entities) >= 2
+            or row.get("is_multi_player", False)
+            or ("/" in raw_player_str)
+            or ("&" in raw_player_str)
+        )
 
         if not cnum or cnum == "0":
             continue
@@ -4805,59 +5421,85 @@ def _score_candidates(
                 score += 24
                 reasons.append(f"HeaderCorner#({row['Card Number']})")
 
-        if is_multi or is_ll_tag or is_cpc_tag:
-            p_parts = row.get("norm_player_parts") or ()
-            p_lasts = row.get("norm_player_lasts") or ()
-            if 2 <= len(p_parts) <= 4:
+        if is_multi and not is_ll_tag and not is_cpc_tag:
+            # Multi-player normalization: normalize score strictly by candidate player count AND
+            # matched character coverage so "Player A / Player B" or "Player A & Player B"
+            # NEVER beats an exact single-player "Player A" card on partial token overlap!
+            entity_norms = [norm(e) for e in raw_entities if norm(e) and norm(e) not in _PLACEHOLDER_PLAYER_NORMS]
+            if not entity_norms:
+                entity_norms = [pt for pt in (row.get("norm_player_parts") or ()) if pt]
+            k_players = max(2, len(entity_norms))
+            total_cand_chars = max(1, sum(len(pt) for pt in entity_norms))
+
+            hdr_hit_parts = [pt for pt in entity_norms if len(pt) >= 4 and pt in header_blob]
+            full_hit_parts = [pt for pt in entity_norms if len(pt) >= 5 and (pt in header_blob or pt in full_blob)]
+            matched_n = len(full_hit_parts)
+            matched_chars = sum(len(pt) for pt in full_hit_parts)
+
+            if matched_n == k_players:
+                score += 95
+                reasons.append(f"AllFeaturedPlayers({k_players})")
+            elif matched_n > 0:
+                count_ratio = float(matched_n) / float(k_players)
+                char_ratio = float(matched_chars) / float(total_cand_chars)
+                norm_ratio = 0.60 * count_ratio + 0.40 * char_ratio
+                base_pts = 72.0 if len(hdr_hit_parts) == matched_n else 48.0
+                unmatched_pen = 16 * (k_players - matched_n)
+                multi_pts = max(6, int(round(base_pts * norm_ratio)) - unmatched_pen)
+                score += multi_pts
+                reasons.append(f"NormPartialMulti({matched_n}/{k_players})")
+            elif cnum_matched:
+                score -= 24
+                reasons.append("NoMultiPlayerPenalty")
+
+        elif is_ll_tag or is_cpc_tag:
+            p_parts = [norm(e) for e in raw_entities if norm(e)] or list(row.get("norm_player_parts") or ())
+            p_lasts = list(row.get("norm_player_lasts") or ())
+            if 2 <= len(p_parts) <= 6:
                 full_matches = sum(1 for pt in p_parts if len(pt) >= 5 and pt in full_blob)
                 hdr_matches = sum(1 for lt in p_lasts if len(lt) >= 4 and lt in header_blob)
-
                 if full_matches == len(p_parts):
                     score += 95
                     reasons.append(f"AllFeaturedPlayers({len(p_parts)})")
                 elif full_matches >= 2:
-                    score += 78
+                    score += int(round(78.0 * (float(full_matches) / float(len(p_parts)))))
                     reasons.append(f"MultiPlayers({full_matches}/{len(p_parts)})")
                 elif hdr_matches >= 2:
-                    score += 72
+                    score += 70
                     reasons.append(f"MultiHeader({hdr_matches})")
-                elif full_matches == 1 and (hdr_matches >= 1 or cnum_matched):
-                    score += 48
-                    reasons.append("PartialMulti")
-
                 if is_leaders_card and is_ll_tag and (full_matches >= 2 or hdr_matches >= 2):
                     score += 45
                     reasons.append("LL_TagPlayersLock")
 
-        if is_ll_tag:
-            stat_core = re.sub(r"^(19|20)\d{2}(AL|NL|MLB)?|^(AMERICAN|NATIONAL)LEAGUE", "", pname)
-            if pname in header_blob or pname in full_blob:
-                score += 90
-                reasons.append(f"LeadersTitle({row['Player']})")
-            elif len(stat_core) >= 6 and (stat_core in header_blob or stat_core in full_blob):
-                score += 70
-                reasons.append(f"LeadersStat({row['Player']})")
-            if is_leaders_card and cnum_matched:
-                score += 38
-                reasons.append("LL_Card#Match")
-        elif is_cpc_tag:
-            if len(pname) >= 4 and (pname in header_blob or pname in full_blob):
-                score += 85
-                reasons.append(f"ComboTitle({row['Player']})")
+            if is_ll_tag:
+                stat_core = re.sub(r"^(19|20)\d{2}(AL|NL|MLB)?|^(AMERICAN|NATIONAL)LEAGUE", "", pname)
+                if pname in header_blob or pname in full_blob:
+                    score += 90
+                    reasons.append(f"LeadersTitle({raw_player_str})")
+                elif len(stat_core) >= 6 and (stat_core in header_blob or stat_core in full_blob):
+                    score += 70
+                    reasons.append(f"LeadersStat({raw_player_str})")
+                if is_leaders_card and cnum_matched:
+                    score += 38
+                    reasons.append("LL_Card#Match")
+            elif is_cpc_tag:
+                if len(pname) >= 4 and (pname in header_blob or pname in full_blob):
+                    score += 85
+                    reasons.append(f"ComboTitle({raw_player_str})")
+
         elif not is_tc_tag and not is_multi:
-            matched_single_player = False
-            if len(pname) >= 4 and pname in header_blob:
-                score += 72
-                matched_single_player = True
-                reasons.append(f"HeaderPlayer({row['Player']})")
-            elif len(pname) >= 5 and pname in full_blob:
-                matched_single_player = True
-                if (has_strong_cnum_signal and not cnum_matched) or is_leaders_card:
-                    score += 15
-                    reasons.append(f"BioMention({row['Player']})")
-                else:
-                    score += 42
-                    reasons.append(f"BodyPlayer({row['Player']})")
+            p_pts, p_rsn = _score_normalized_single_player_fuzzy(
+                raw_player_str,
+                pname,
+                header_blob,
+                full_blob,
+                has_strong_cnum_signal=has_strong_cnum_signal,
+                cnum_matched=cnum_matched,
+                is_leaders_card=is_leaders_card,
+            )
+            if p_pts > 0:
+                score += p_pts
+                reasons.append(p_rsn)
             elif cnum_matched:
                 # Penalize stray card-number / stat-line hits that have zero player name evidence
                 score -= 20
@@ -4867,12 +5509,22 @@ def _score_candidates(
                 score -= 60
                 reasons.append("LeadersSinglePenalty")
         elif is_tc_tag:
-            if pname in header_blob or (len(tname) >= 5 and tname in header_blob):
-                score += 65
-                reasons.append(f"TeamHeader({row['Team']})")
+            if "CHECKLIST" in header_blob or "TEAMCARD" in header_blob:
+                if pname in header_blob or (len(tname) >= 5 and tname in header_blob):
+                    score += 65
+                    reasons.append(f"TeamHeader({row['Team']})")
+            elif pname in header_blob or (len(tname) >= 5 and tname in header_blob):
+                score += 42
+                reasons.append(f"TeamHeaderSoft({row['Team']})")
             elif cnum_matched and len(tname) >= 5 and tname in full_blob:
-                score += 38
+                score += 22
                 reasons.append(f"TeamCard({row['Team']})")
+
+        # Poison-pill down-weighting for TC/MGR/CL & Buyback rows without explicit OCR signal
+        bb_pen, bb_rsn = _compute_buyback_tc_mgr_cl_penalty(row, full_blob, header_blob)
+        if bb_pen != 0:
+            score += bb_pen
+            reasons.append(bb_rsn)
 
         if has_asr_ocr and "ASR" in row_tags:
             score += 22
@@ -4885,9 +5537,19 @@ def _score_candidates(
             score += 15
             reasons.append("Team")
 
-        if cmp_hint_subset and row["Subset"] == cmp_hint_subset:
-            score += 15
+        if cmp_hint_subset and canonical_subset_key(str(row["Subset"]), str(row["Set"])) == canonical_subset_key(cmp_hint_subset, str(row["Set"])):
+            score += 18
             reasons.append(f"CMP({cmp_hint_subset})")
+
+        # Soft Batch Set Prior (5+ confirmed cards in batch sharing the same Set)
+        if batch_dominant_set_key and canonical_set_key(str(row.get("Set", ""))) == batch_dominant_set_key:
+            score += 12
+            reasons.append("BatchSetPrior")
+
+        # Copyright year alignment check when explicit © 20XX appears in OCR
+        set_yr_row = extract_set_year(str(row.get("Set", "")))
+        if set_yr_row is not None and str(set_yr_row) in full_blob:
+            score += 6
 
         sub_up_sc = str(row["Subset"] or "Base").strip().upper()
         cnum_raw_sc = str(row["Card Number"] or "").strip()
@@ -4964,11 +5626,23 @@ def _extract_cnum_tokens_from_line(raw_line: str) -> tuple[set[str], set[str]]:
     return cnums, badge_cnums
 
 
-def match_card_identity(ocr_bundle: dict, root_df: pd.DataFrame):
-    full_lines = ocr_bundle["full_lines"]
-    top_norm = ocr_bundle["header_norm"]
-    top_inv = ocr_bundle["header_inv"]
-    corner_zoom = ocr_bundle["corner_zoom"]
+def match_card_identity(
+    ocr_bundle: dict,
+    root_df: pd.DataFrame,
+    detected_sport_override: Optional[str] = None,
+    detected_cmp_override: Optional[str] = None,
+    batch_dominant_set_key: str = "",
+):
+    if root_df is None or root_df.empty:
+        return None, -1, ""
+    sanitized_root = sanitize_checklist_df(root_df)
+    if sanitized_root.empty:
+        return None, -1, ""
+
+    full_lines = ocr_bundle.get("full_lines", [])
+    top_norm = ocr_bundle.get("header_norm", [])
+    top_inv = ocr_bundle.get("header_inv", [])
+    corner_zoom = ocr_bundle.get("corner_zoom", [])
     ricoh_lines = ocr_bundle.get("ricoh_0deg", [])
 
     header_lines = top_norm[:10] + top_inv[:10] + corner_zoom + full_lines[:10] + ricoh_lines[:8]
@@ -5017,7 +5691,8 @@ def match_card_identity(ocr_bundle: dict, root_df: pd.DataFrame):
 
     header_blob = norm(" ".join(header_lines))
     full_blob = norm(" ".join(full_lines + ricoh_lines))
-    detected_sport = _detect_sport_from_ocr(full_lines + ricoh_lines)
+    detected_sport = _canon_sport(detected_sport_override) or _detect_sport_from_ocr(full_lines + ricoh_lines)
+    detected_cmp = detected_cmp_override or _extract_cmp_code_from_ocr_bundle(ocr_bundle, full_blob)
 
     is_series_one = "SERIESONE" in full_blob
     is_series_two = "SERIESTWO" in full_blob or "ERIESTWO" in full_blob
@@ -5040,7 +5715,12 @@ def match_card_identity(ocr_bundle: dict, root_df: pd.DataFrame):
         )
     )
 
-    cand_df, _, cmp_hint_subset = _dynamic_filter_candidate_sets(full_blob, root_df, detected_sport=detected_sport)
+    cand_df, _, cmp_hint_subset = _dynamic_filter_candidate_sets(
+        full_blob,
+        sanitized_root,
+        detected_sport=detected_sport,
+        detected_cmp_code=detected_cmp,
+    )
 
     best_row, best_score, best_reasons = _score_candidates(
         cand_df,
@@ -5054,11 +5734,14 @@ def match_card_identity(ocr_bundle: dict, root_df: pd.DataFrame):
         is_series_two,
         is_leaders_card=is_leaders_card,
         detected_sport=detected_sport,
+        batch_dominant_set_key=batch_dominant_set_key,
     )
 
-    if best_score < 60 and len(cand_df) < len(root_df):
+    if best_score < 60 and len(cand_df) < len(sanitized_root):
+        # Low-confidence fallback: first retry across all sets of the same sport, then all sports if still < 60
+        fb_pool = filter_checklist_by_sport(sanitized_root, detected_sport) if detected_sport else sanitized_root
         fb_row, fb_score, fb_reasons = _score_candidates(
-            root_df,
+            fb_pool,
             cnum_candidates,
             series_badge_cnums,
             header_corner_cnums,
@@ -5069,9 +5752,28 @@ def match_card_identity(ocr_bundle: dict, root_df: pd.DataFrame):
             is_series_two,
             is_leaders_card=is_leaders_card,
             detected_sport=detected_sport,
+            batch_dominant_set_key=batch_dominant_set_key,
         )
         if fb_score > best_score:
             best_row, best_score, best_reasons = fb_row, fb_score, fb_reasons
+
+        if best_score < 60 and detected_sport and len(fb_pool) < len(sanitized_root):
+            fb_all_row, fb_all_score, fb_all_reasons = _score_candidates(
+                sanitized_root,
+                cnum_candidates,
+                series_badge_cnums,
+                header_corner_cnums,
+                header_blob,
+                full_blob,
+                cmp_hint_subset,
+                is_series_one,
+                is_series_two,
+                is_leaders_card=is_leaders_card,
+                detected_sport=None,
+                batch_dominant_set_key=batch_dominant_set_key,
+            )
+            if fb_all_score > best_score:
+                best_row, best_score, best_reasons = fb_all_row, fb_all_score, fb_all_reasons
 
     return best_row, best_score, "+".join(best_reasons)
 
@@ -5082,8 +5784,9 @@ def get_top_card_identity_candidates(
     top_k: int = 3,
 ) -> list[tuple[pd.Series, int, str]]:
     """Step 1 OCR Narrowing: Returns up to `top_k` candidate `(checklist_row, ocr_score, ocr_reasons)` matches."""
-    primary_row, primary_score, primary_reasons = match_card_identity(ocr_bundle, root_df)
-    if primary_row is None or root_df is None or root_df.empty:
+    sanitized_root = sanitize_checklist_df(root_df)
+    primary_row, primary_score, primary_reasons = match_card_identity(ocr_bundle, sanitized_root)
+    if primary_row is None or sanitized_root is None or sanitized_root.empty:
         return []
 
     results: list[tuple[pd.Series, int, str]] = [(primary_row, primary_score, primary_reasons)]
@@ -5106,12 +5809,17 @@ def get_top_card_identity_candidates(
     full_blob = norm(" ".join(full_lines + ricoh_lines))
     header_blob = norm(" ".join(header_lines))
     detected_sport_top = _detect_sport_from_ocr(full_lines + ricoh_lines)
-    cand_df, _, _ = _dynamic_filter_candidate_sets(full_blob, root_df, detected_sport=detected_sport_top)
+    detected_cmp_top = _extract_cmp_code_from_ocr_bundle(ocr_bundle, full_blob)
+    cand_df, _, _ = _dynamic_filter_candidate_sets(
+        full_blob, sanitized_root, detected_sport=detected_sport_top, detected_cmp_code=detected_cmp_top
+    )
 
     seen_keys = {(primary_row["Set"], primary_row["norm_cnum"], primary_row["norm_player"])}
     extra_scored: list[tuple[int, pd.Series, str]] = []
 
     for _, row in cand_df.iterrows():
+        if is_quarantined_placeholder_player(row.get("Player", "")):
+            continue
         set_sp_top = _infer_set_sport(str(row.get("Set", "")))
         if detected_sport_top and set_sp_top and set_sp_top != detected_sport_top:
             continue
@@ -6064,12 +6772,15 @@ def score_border_ring_parallel(
     card_box: Optional[tuple[int, int, int, int]] = None,
     scan_already_cropped: bool = False,
     refs_already_cropped: bool = False,
+    is_insert_family: bool = False,
+    is_canonical_insert_root: bool = False,
 ) -> dict:
     """
     Compares the outer 5%-14% perimeter ring of the inner-cropped front card against
-    Base (or neutral paper baseline) and an optional candidate reference in HSV/Lab space.
+    Base (or canonical Insert root, or neutral paper baseline) and an optional candidate reference.
     """
     scan_st = _extract_border_ring_color_stats(scan_front, card_box=card_box, already_cropped=scan_already_cropped)
+    has_explicit_base_ref = base_ref is not None
     if base_ref is not None:
         base_st = _extract_border_ring_color_stats(base_ref, already_cropped=refs_already_cropped)
     else:
@@ -6082,7 +6793,12 @@ def score_border_ring_parallel(
 
     delta_e_vs_base = float(np.linalg.norm(scan_st["lab_vec"] - base_st["lab_vec"]))
     chroma_delta = float(scan_st["mean_chroma"] - base_st["mean_chroma"])
-    is_colored_border = bool(scan_st["mean_s"] >= 42.0 and scan_st["mean_chroma"] >= 18.0 and delta_e_vs_base >= 16.0)
+    # On non-Base Insert families without an explicit insert-root reference, full-bleed insert graphics
+    # naturally carry color at the perimeter — do NOT mistake normal insert art for a colored border!
+    if is_insert_family and not has_explicit_base_ref:
+        is_colored_border = False
+    else:
+        is_colored_border = bool(scan_st["mean_s"] >= 42.0 and scan_st["mean_chroma"] >= 18.0 and delta_e_vs_base >= 16.0)
 
     ring_sim: Optional[float] = None
     if candidate_ref is not None:
@@ -6101,13 +6817,13 @@ def score_border_ring_parallel(
         if any(kw in sub_up for kw in kws):
             if dom_col == col_key:
                 matched_color_kw = True
-            elif is_colored_border and dom_col not in ("neutral", col_key):
+            elif (is_colored_border or (is_insert_family and scan_st["mean_s"] >= 35.0)) and dom_col not in ("neutral", col_key):
                 contradict_color_kw = True
 
     score_delta = 0.0
     reason = ""
-    if is_base:
-        if is_colored_border and base_st["dominant_color"] == "neutral":
+    if is_base or is_canonical_insert_root:
+        if is_colored_border and (is_canonical_insert_root or base_st["dominant_color"] == "neutral"):
             score_delta = -min(0.14, 0.06 + (delta_e_vs_base - 16.0) * 0.002)
             reason = f"BdrRingOpposeBase({dom_col},dE={delta_e_vs_base:.1f})"
     else:
@@ -6117,9 +6833,13 @@ def score_border_ring_parallel(
         elif contradict_color_kw:
             score_delta -= 0.11
             reason = f"BdrRingMismatch(got={dom_col})"
+        elif is_insert_family and not is_colored_border and any(kw in sub_up for kws in _BORDER_COLOR_KEYWORDS.values() for kw in kws):
+            # Colored insert-parallel candidate lacking border delta over canonical insert
+            score_delta -= 0.05
+            reason = "InsertNoBorderDelta"
 
         if ring_sim is not None:
-            if ring_sim >= 0.80 and is_colored_border:
+            if ring_sim >= 0.80 and (is_colored_border or (is_insert_family and delta_e_vs_base >= 12.0 and ring_sim >= 0.88)):
                 score_delta += 0.04
                 reason = f"{reason}+RefRing({ring_sim:.2f})".strip("+")
             elif ring_sim < 0.50:
@@ -6679,13 +7399,25 @@ def _verify_candidate_whole_image(
     # 1. Check in-batch already high-confidence identified cards first (instant memory hit!)
     if batch_visual_memory:
         mem_rec = batch_visual_memory.get((s_key, sub_canon, n_cnum))
-        if mem_rec is not None:
-            f_sim = _compute_single_side_whole_image_similarity(scan_front_crop, mem_rec["front_rgb"])
-            b_sim = (
-                _compute_single_side_whole_image_similarity(scan_back_crop, mem_rec["back_rgb"])
-                if (scan_back_crop is not None and mem_rec.get("back_rgb") is not None)
-                else None
-            )
+        if isinstance(mem_rec, dict) and mem_rec.get("front_rgb") is not None:
+            f_sim_cls = _compute_single_side_whole_image_similarity(scan_front_crop, mem_rec["front_rgb"])
+            mem_f_desc = mem_rec.get("front_desc")
+            if isinstance(scan_front_desc, dict) and isinstance(mem_f_desc, dict) and scan_front_desc.get("vec") is not None and mem_f_desc.get("vec") is not None:
+                mr_f = score_multiregion_parallel_pair(scan_front_desc, mem_f_desc, mode="identity")
+                f_sim = round(float(np.clip(0.55 * float(mr_f["score"]) + 0.45 * f_sim_cls, 0.0, 1.0)), 4)
+            else:
+                f_sim = f_sim_cls
+
+            b_sim = None
+            if scan_back_crop is not None and mem_rec.get("back_rgb") is not None:
+                b_sim_cls = _compute_single_side_whole_image_similarity(scan_back_crop, mem_rec["back_rgb"])
+                mem_b_desc = mem_rec.get("back_desc")
+                if isinstance(scan_back_desc, dict) and isinstance(mem_b_desc, dict) and scan_back_desc.get("vec") is not None and mem_b_desc.get("vec") is not None:
+                    mr_b = score_multiregion_parallel_pair(scan_back_desc, mem_b_desc, mode="identity")
+                    b_sim = round(float(np.clip(0.50 * float(mr_b["score"]) + 0.50 * b_sim_cls, 0.0, 1.0)), 4)
+                else:
+                    b_sim = b_sim_cls
+
             comb = ((0.45 * f_sim + 0.55 * b_sim) if is_back_diff else (0.65 * f_sim + 0.35 * b_sim)) if b_sim is not None else f_sim
             best = {
                 "has_ref": True,
@@ -6694,16 +7426,20 @@ def _verify_candidate_whole_image(
                 "back_sim": b_sim,
                 "front_rel": mem_rec.get("front_rel", ""),
                 "back_rel": mem_rec.get("back_rel", ""),
+                "front_abs": mem_rec.get("front_abs", ""),
+                "back_abs": mem_rec.get("back_abs", ""),
                 "source": "Batch_Confirmed",
+                "origin_source": mem_rec.get("origin_source", "Batch_Confirmed"),
             }
-            if best["sim"] >= 0.86:
+            vis_fast_thresh = float(RUNTIME_CONFIG.get("visual_confirm_threshold", 0.75))
+            if best["sim"] >= vis_fast_thresh:
                 return best
 
     # 2. Gather exact card reference images — PRIORITIZE _My_Collection (same scanner/lighting!) before Reference_Library
     candidate_pairs: list[tuple[str, str, str]] = []
     for r_item in reviewed_by_card.get((s_key, n_cnum), []):
         if canonical_subset_key(r_item[0], set_name) == sub_canon and len(r_item) >= 4 and r_item[3]:
-            candidate_pairs.append((r_item[3], r_item[4] if len(r_item) >= 5 else "", "My_Collection"))
+            candidate_pairs.append((r_item[3], r_item[4] if len(r_item) >= 5 else "", "Reviewed_Collection"))
 
     set_tmpls = template_catalog.get(s_key, {})
     for t_sub, t_bkt in set_tmpls.items():
@@ -6720,7 +7456,18 @@ def _verify_candidate_whole_image(
             from Core.database import resolve_template_reference_paths
             disk_ref = resolve_template_reference_paths(set_name, subset_name or "Base", card_number)
             if disk_ref.get("front_abs") and Path(disk_ref["front_abs"]).exists():
-                candidate_pairs.append((disk_ref["front_abs"], disk_ref.get("back_abs", ""), "Disk_RefFallback"))
+                fp_disk = str(disk_ref["front_abs"])
+                bp_disk = str(disk_ref.get("back_abs") or "")
+                candidate_pairs.append((fp_disk, bp_disk, "Disk_RefFallback"))
+                # Promote Disk_RefFallback into in-memory template_catalog so subsequent lookups hit RAM immediately
+                if isinstance(template_catalog, dict):
+                    sub_bkt_mem = template_catalog.setdefault(s_key, {}).setdefault(
+                        subset_name or "Base",
+                        {"front_vecs": [], "back_vecs": [], "cards": {}},
+                    )
+                    cards_mem = sub_bkt_mem.setdefault("cards", {})
+                    if not cards_mem.get(n_cnum):
+                        cards_mem[n_cnum] = [{"front_path": fp_disk, "back_path": bp_disk, "front_vec": None, "back_vec": None}]
         except Exception:
             pass
 
@@ -6758,7 +7505,10 @@ def _verify_candidate_whole_image(
                     "back_sim": b_sim,
                     "front_rel": _format_rel_template_ref(Path(fp_s), REFERENCE_TEMPLATES_DIR, REVIEWED_CARDS_DIR),
                     "back_rel": _format_rel_template_ref(Path(bp_s), REFERENCE_TEMPLATES_DIR, REVIEWED_CARDS_DIR) if bp_s else "",
+                    "front_abs": fp_s,
+                    "back_abs": bp_s,
                     "source": f"{src_lbl}+DINOv2" if q_front_neural_emb is not None else src_lbl,
+                    "origin_source": src_lbl,
                 }
         except Exception:
             continue
@@ -6782,17 +7532,77 @@ def _search_set_visually(
     scan_front_desc: Optional[dict] = None,
     front_id_crop_img: Optional[Image.Image | np.ndarray] = None,
     back_id_crop_img: Optional[Image.Image | np.ndarray] = None,
+    detected_sport: Optional[str] = None,
+    allowed_recency_years: Optional[set[int]] = None,
+    scope_filters: Any = None,
 ) -> Optional[dict]:
     """
-    Tier 4 Full-Set Visual Search:
+    Tier 4 Full-Set Visual Search (constrained strictly to `detected_sport`,
+    `allowed_recency_years` recency tier, and `scope_filters` when provided):
     Searches the scanned card visually across:
       1. High-confidence cards already identified in the current batch (instant memory lookup).
-      2. `_My_Collection` reviewed cards for the set.
-      3. `Reference_Library` images for the set (prioritizing `preferred_subset` / `Base` first).
+      2. `_My_Collection` reviewed cards for the candidate set(s).
+      3. `Reference_Library` images for the candidate set(s) (prioritizing `preferred_subset` / `Base` first).
+      4. `DINOv2` neural embeddings index.
     Shortlists Top 6 by Stage-1 vector dot-product, then verifies via Stage-2 Whole-Image Comparison.
     """
     if active_root_df is None or active_root_df.empty:
         return None
+
+    clean_df = sanitize_checklist_df(active_root_df)
+    if clean_df.empty:
+        return None
+
+    canon_det_sport = _canon_sport(detected_sport)
+    norm_scope: list[dict] = []
+    _is_set_allowed_fn = None
+    _is_sub_allowed_fn = None
+    if scope_filters:
+        try:
+            from Core.scope_filters import (
+                is_set_allowed_by_scope as _is_set_allowed_fn,
+                is_set_subset_allowed_by_scope as _is_sub_allowed_fn,
+                normalize_scope_filters as _norm_sf_fn,
+            )
+            norm_scope = _norm_sf_fn(scope_filters)
+        except Exception:
+            norm_scope = []
+
+    def _set_passes_constraints(s_cand: str) -> bool:
+        if not s_cand:
+            return False
+        if canon_det_sport:
+            sp_c = _infer_set_sport(s_cand)
+            if sp_c and sp_c != canon_det_sport:
+                return False
+        if allowed_recency_years is not None:
+            yr_c = extract_set_year(s_cand)
+            if yr_c not in allowed_recency_years:
+                return False
+        if norm_scope and _is_set_allowed_fn is not None and not _is_set_allowed_fn(s_cand, norm_scope):
+            return False
+        return True
+
+    def _sub_passes_scope(s_cand: str, sub_cand: str) -> bool:
+        if norm_scope and _is_sub_allowed_fn is not None:
+            return _is_sub_allowed_fn(s_cand, sub_cand or "Base", norm_scope)
+        return True
+
+    # Determine allowed search sets (preferring `set_name` if valid, plus constrained sets in `clean_df`)
+    df_unique_sets = [str(s).strip() for s in clean_df["Set"].unique() if _set_passes_constraints(str(s).strip())]
+    if not df_unique_sets:
+        return None
+    candidate_sets: list[str] = []
+    if set_name and _set_passes_constraints(set_name) and any(canonical_set_key(s) == canonical_set_key(set_name) for s in df_unique_sets):
+        candidate_sets.append(set_name)
+    for ds in df_unique_sets:
+        if all(canonical_set_key(ds) != canonical_set_key(existing) for existing in candidate_sets):
+            candidate_sets.append(ds)
+        if len(candidate_sets) >= 8:
+            break
+
+    set_key_to_name = {canonical_set_key(s): s for s in candidate_sets}
+    allowed_set_keys = set(set_key_to_name.keys())
 
     if front_id_crop_img is not None:
         scan_front_crop = _coerce_id_crop_rgb(front_id_crop_img)
@@ -6814,14 +7624,19 @@ def _search_set_visually(
             scan_back_crop = _crop_inner_card_for_id(back_img)
         q_back_vec = _compute_visual_feature_vector(back_img, back_box, pre_cropped_rgb=scan_back_crop)
 
-    s_key = canonical_set_key(set_name)
-    pref_sub_canon = canonical_subset_key(preferred_subset or "Base", set_name)
     stage1_hits: list[tuple[float, dict]] = []
 
     # 1. Instant scan against already-ID'd high-confidence cards from this same batch
     if batch_visual_memory:
-        for (m_sk, m_sub_c, m_cn), m_rec in batch_visual_memory.items():
-            if s_key and m_sk != s_key:
+        for mem_k, m_rec in batch_visual_memory.items():
+            if not isinstance(mem_k, tuple) or len(mem_k) != 3 or not isinstance(m_rec, dict):
+                continue
+            m_sk, _m_sub_c, m_cn = mem_k
+            if m_sk not in allowed_set_keys:
+                continue
+            m_set_name = set_key_to_name[m_sk]
+            m_sub_str = str(m_rec.get("subset", preferred_subset or "Base"))
+            if not _sub_passes_scope(m_set_name, m_sub_str):
                 continue
             fv = m_rec.get("front_vec")
             bv = m_rec.get("back_vec")
@@ -6830,8 +7645,10 @@ def _search_set_visually(
             f_s1 = float(np.dot(q_front_vec, fv))
             s1 = (0.65 * f_s1 + 0.35 * float(np.dot(q_back_vec, bv))) if (q_back_vec is not None and bv is not None) else f_s1
             stage1_hits.append((s1, {
+                "set_key": m_sk,
+                "set_name": m_set_name,
                 "n_cnum": m_cn,
-                "subset": m_rec.get("subset", preferred_subset or "Base"),
+                "subset": m_sub_str,
                 "front_rgb": m_rec.get("front_rgb"),
                 "back_rgb": m_rec.get("back_rgb"),
                 "front_path": "",
@@ -6841,14 +7658,19 @@ def _search_set_visually(
                 "source": "Batch_Visual",
             }))
 
-    # 2. Scan _My_Collection cards for this set
-    for (r_sk, r_cn), r_list in reviewed_by_card.items():
-        if s_key and r_sk != s_key:
+    # 2. Scan _My_Collection cards for allowed sets
+    for rev_k, r_list in reviewed_by_card.items():
+        if not isinstance(rev_k, tuple) or len(rev_k) != 2:
             continue
-        if not r_list:
+        r_sk, r_cn = rev_k
+        if r_sk not in allowed_set_keys or not r_list:
             continue
-        # Prefer matching subset or first copy
-        picked = next((x for x in r_list if canonical_subset_key(x[0], set_name) == pref_sub_canon), r_list[0])
+        r_set_name = set_key_to_name[r_sk]
+        pref_sub_canon = canonical_subset_key(preferred_subset or "Base", r_set_name)
+        allowed_r_list = [x for x in r_list if _sub_passes_scope(r_set_name, str(x[0]))]
+        if not allowed_r_list:
+            continue
+        picked = next((x for x in allowed_r_list if canonical_subset_key(x[0], r_set_name) == pref_sub_canon), allowed_r_list[0])
         r_sub, r_fv, r_bv, r_fp, r_bp = picked[0], picked[1], (picked[2] if len(picked) >= 3 else None), (picked[3] if len(picked) >= 4 else ""), (picked[4] if len(picked) >= 5 else "")
         if r_fv is None and r_fp:
             r_fv = _get_lazy_visual_feature_vector(r_fp)
@@ -6859,6 +7681,8 @@ def _search_set_visually(
             r_bv = _get_lazy_visual_feature_vector(r_bp)
         s1 = (0.65 * f_s1 + 0.35 * float(np.dot(q_back_vec, r_bv))) if (q_back_vec is not None and r_bv is not None) else f_s1
         stage1_hits.append((s1, {
+            "set_key": r_sk,
+            "set_name": r_set_name,
             "n_cnum": r_cn,
             "subset": r_sub,
             "front_path": r_fp,
@@ -6866,56 +7690,63 @@ def _search_set_visually(
             "source": "Collection_Visual",
         }))
 
-    # 3. Scan Reference_Library cards for this set (prioritize preferred_subset / Base to stay blazing fast)
-    set_tmpls = template_catalog.get(s_key, {})
-    target_sub_buckets = []
-    for t_sub, t_bkt in set_tmpls.items():
-        if not isinstance(t_bkt, dict):
-            continue
-        t_canon = canonical_subset_key(t_sub, set_name)
-        if t_canon == pref_sub_canon or t_canon == "BASE":
-            target_sub_buckets.insert(0, (t_sub, t_bkt))
-        elif not preferred_subset:
-            target_sub_buckets.append((t_sub, t_bkt))
-
-    seen_ref_cnums: set[str] = set()
+    # 3. Scan Reference_Library cards across allowed sets
     ref_evaluated = 0
-    for t_sub, t_bkt in target_sub_buckets:
-        for n_cn, c_list in (t_bkt.get("cards") or {}).items():
-            if not n_cn or n_cn == "_GENERIC" or n_cn in seen_ref_cnums or not c_list:
+    for cand_s_name in candidate_sets:
+        cand_sk = canonical_set_key(cand_s_name)
+        pref_sub_canon = canonical_subset_key(preferred_subset or "Base", cand_s_name)
+        set_tmpls = template_catalog.get(cand_sk, {})
+        target_sub_buckets = []
+        for t_sub, t_bkt in set_tmpls.items():
+            if not isinstance(t_bkt, dict) or not _sub_passes_scope(cand_s_name, t_sub):
                 continue
-            c_rec = c_list[0]
-            fp_s = str(c_rec.get("front_path") or "")
-            bp_s = str(c_rec.get("back_path") or "")
-            if not fp_s:
-                continue
-            fv = c_rec.get("front_vec")
-            if fv is None:
-                fv = _get_lazy_visual_feature_vector(fp_s)
-                c_rec["front_vec"] = fv
-            if fv is None:
-                continue
-            seen_ref_cnums.add(n_cn)
-            ref_evaluated += 1
-            f_s1 = float(np.dot(q_front_vec, fv))
-            bv = c_rec.get("back_vec")
-            if q_back_vec is not None and bv is None and bp_s and f_s1 >= 0.68:
-                bv = _get_lazy_visual_feature_vector(bp_s)
-                c_rec["back_vec"] = bv
-            s1 = (0.65 * f_s1 + 0.35 * float(np.dot(q_back_vec, bv))) if (q_back_vec is not None and bv is not None) else f_s1
-            stage1_hits.append((s1, {
-                "n_cnum": n_cn,
-                "subset": t_sub,
-                "front_path": fp_s,
-                "back_path": bp_s,
-                "source": "RefLibrary_Visual",
-            }))
+            t_canon = canonical_subset_key(t_sub, cand_s_name)
+            if t_canon == pref_sub_canon or t_canon == "BASE":
+                target_sub_buckets.insert(0, (t_sub, t_bkt))
+            elif not preferred_subset or norm_scope:
+                target_sub_buckets.append((t_sub, t_bkt))
+
+        seen_ref_cnums: set[str] = set()
+        for t_sub, t_bkt in target_sub_buckets:
+            for n_cn, c_list in (t_bkt.get("cards") or {}).items():
+                if not n_cn or n_cn == "_GENERIC" or n_cn in seen_ref_cnums or not c_list:
+                    continue
+                c_rec = c_list[0]
+                fp_s = str(c_rec.get("front_path") or "")
+                bp_s = str(c_rec.get("back_path") or "")
+                if not fp_s:
+                    continue
+                fv = c_rec.get("front_vec")
+                if fv is None:
+                    fv = _get_lazy_visual_feature_vector(fp_s)
+                    c_rec["front_vec"] = fv
+                if fv is None:
+                    continue
+                seen_ref_cnums.add(n_cn)
+                ref_evaluated += 1
+                f_s1 = float(np.dot(q_front_vec, fv))
+                bv = c_rec.get("back_vec")
+                if q_back_vec is not None and bv is None and bp_s and f_s1 >= 0.68:
+                    bv = _get_lazy_visual_feature_vector(bp_s)
+                    c_rec["back_vec"] = bv
+                s1 = (0.65 * f_s1 + 0.35 * float(np.dot(q_back_vec, bv))) if (q_back_vec is not None and bv is not None) else f_s1
+                stage1_hits.append((s1, {
+                    "set_key": cand_sk,
+                    "set_name": cand_s_name,
+                    "n_cnum": n_cn,
+                    "subset": t_sub,
+                    "front_path": fp_s,
+                    "back_path": bp_s,
+                    "source": "RefLibrary_Visual",
+                }))
+                if ref_evaluated >= 1200:
+                    break
             if ref_evaluated >= 1200:
                 break
         if ref_evaluated >= 1200:
             break
 
-    # 4. Instant (<2ms) Full-Set DINOv2 Semantic Vector Search across ALL indexed cards in the set (no 1,200 cap!)
+    # 4. Instant (<2ms) Full-Set DINOv2 Semantic Vector Search across allowed sets
     q_t4_neural_desc = scan_front_desc
     q_t4_neural_emb = q_t4_neural_desc.get("vec") if isinstance(q_t4_neural_desc, dict) else None
     if is_neural_embeddings_enabled():
@@ -6926,17 +7757,29 @@ def _search_set_visually(
                     q_t4_neural_desc = eng_n.extract_descriptor(scan_front_crop, include_color_foil=False)
                     q_t4_neural_emb = q_t4_neural_desc.get("vec") if isinstance(q_t4_neural_desc, dict) else None
                 if q_t4_neural_emb is not None:
-                    n_hits = search_set_neural_embeddings(q_t4_neural_emb, set_name=set_name, side="F", top_k=10)
-                    for n_cos, n_meta in n_hits:
-                        fp_n = str(n_meta.get("path") or "")
-                        bp_n = fp_n[:-6] + "_B.jpg" if fp_n.upper().endswith("_F.JPG") and Path(fp_n[:-6] + "_B.jpg").exists() else ""
-                        stage1_hits.append((float(n_cos) + 0.08, {
-                            "n_cnum": str(n_meta.get("n_cnum") or ""),
-                            "subset": str(n_meta.get("subset") or preferred_subset or "Base"),
-                            "front_path": fp_n,
-                            "back_path": bp_n,
-                            "source": f"DINOv2_{n_meta.get('source', 'Index')}",
-                        }))
+                    for cand_s_name in candidate_sets:
+                        cand_sk = canonical_set_key(cand_s_name)
+                        try:
+                            n_hits = search_set_neural_embeddings(
+                                q_t4_neural_emb, set_name=cand_s_name, side="F", top_k=10, scope_filters=norm_scope or None
+                            )
+                        except TypeError:
+                            n_hits = search_set_neural_embeddings(q_t4_neural_emb, set_name=cand_s_name, side="F", top_k=10)
+                        for n_cos, n_meta in n_hits:
+                            sub_n_meta = str(n_meta.get("subset") or preferred_subset or "Base")
+                            if not _sub_passes_scope(cand_s_name, sub_n_meta):
+                                continue
+                            fp_n = str(n_meta.get("path") or "")
+                            bp_n = fp_n[:-6] + "_B.jpg" if fp_n.upper().endswith("_F.JPG") and Path(fp_n[:-6] + "_B.jpg").exists() else ""
+                            stage1_hits.append((float(n_cos) + 0.08, {
+                                "set_key": cand_sk,
+                                "set_name": cand_s_name,
+                                "n_cnum": str(n_meta.get("n_cnum") or ""),
+                                "subset": sub_n_meta,
+                                "front_path": fp_n,
+                                "back_path": bp_n,
+                                "source": f"DINOv2_{n_meta.get('source', 'Index')}",
+                            }))
         except Exception:
             pass
 
@@ -6944,14 +7787,14 @@ def _search_set_visually(
         return None
 
     stage1_hits.sort(key=lambda x: x[0], reverse=True)
-    # Deduplicate by card number and run Stage-2 Direct Whole-Image Comparison on Top 6
+    # Deduplicate by (set_key, card_number) and run Stage-2 Direct Whole-Image Comparison on Top 6
     top_unique: list[dict] = []
-    seen_s2: set[str] = set()
+    seen_s2: set[tuple[str, str]] = set()
     for _, item in stage1_hits:
-        cn_k = item["n_cnum"]
-        if cn_k in seen_s2:
+        dedup_k = (str(item.get("set_key") or ""), str(item["n_cnum"]))
+        if dedup_k in seen_s2:
             continue
-        seen_s2.add(cn_k)
+        seen_s2.add(dedup_k)
         top_unique.append(item)
         if len(top_unique) >= 6:
             break
@@ -7003,8 +7846,14 @@ def _search_set_visually(
     if win_sim < min_vis or (margin < min_marg and win_sim < 0.88):
         return None
 
-    # Resolve winning card number back to checklist row
-    hits_df = active_root_df[active_root_df["norm_cnum"] == win_item["n_cnum"]]
+    # Resolve winning card number back to checklist row within the winning set
+    win_sk = str(win_item.get("set_key") or "")
+    hits_df = clean_df[
+        (clean_df["norm_cnum"] == win_item["n_cnum"])
+        & (clean_df["Set"].map(canonical_set_key) == win_sk)
+    ]
+    if hits_df.empty:
+        hits_df = clean_df[clean_df["norm_cnum"] == win_item["n_cnum"]]
     if hits_df.empty:
         return None
     matched = hits_df.iloc[0]
@@ -7015,6 +7864,10 @@ def _search_set_visually(
     attr_final = str(matched.get("Attributes", "")).strip()
     par_key = (s_final, matched["norm_cnum"], matched["norm_player"])
     valid_subs = list(parallels_map.get(par_key) or [str(matched["Subset"])])
+    if norm_scope and _is_sub_allowed_fn is not None:
+        scoped_vs = [vs for vs in valid_subs if _is_sub_allowed_fn(s_final, vs, norm_scope, attributes=attr_final)]
+        if scoped_vs:
+            valid_subs = scoped_vs
 
     fp_rel = win_item.get("front_rel") or (
         _format_rel_template_ref(Path(win_item["front_path"]), REFERENCE_TEMPLATES_DIR, REVIEWED_CARDS_DIR)
@@ -7206,6 +8059,7 @@ def _run_zeroshot_parallel_tournament(
     max_peers: int = 6,
     prototype_bank: Optional[Any] = None,
     scanner_source: Optional[str] = None,
+    canonical_insert_root: Optional[str] = None,
 ) -> dict[str, Any]:
     """
     Runs Card ID v2 `ZeroShotParallelInferencer` across `candidates_to_check` when at least
@@ -7221,6 +8075,7 @@ def _run_zeroshot_parallel_tournament(
     n_cnum = norm(card_number)
     canon_size = (560, 784)
     query_canon = cv2.resize(scan_front_cal, canon_size, interpolation=cv2.INTER_AREA)
+    canon_ins_key = canonical_subset_key(canonical_insert_root, set_name) if canonical_insert_root else ""
 
     player_refs_map: dict[str, list[Any]] = {}
     exact_canons: set[str] = set()
@@ -7254,7 +8109,7 @@ def _run_zeroshot_parallel_tournament(
     # Cache set-level ranked peer paths so parallel-heavy Chrome sets don't re-scan 80x300 cards per scan
     eff_max_peers = max(1, min(int(max_peers), 6))
     cand_canon_set = {canonical_subset_key(c, set_name): c for c in (candidates_to_check or [])}
-    set_cache_key = (canonical_set_key(set_name), id(set_tmpls))
+    set_cache_key = (canonical_set_key(set_name), id(set_tmpls), canon_ins_key)
     with _SHARED_ZS_LOCK:
         cached_set_peers = _SET_PEER_PATHS_CACHE.get(set_cache_key)
         if cached_set_peers is not None:
@@ -7272,9 +8127,10 @@ def _run_zeroshot_parallel_tournament(
                 fp = str(c_list[0].get("front_path") or "").strip()
                 if fp:
                     all_peer_paths.setdefault(str(k_cn), {})[sub_canon] = fp
+        anchor_k = canon_ins_key or "BASE"
         ranked_all = sorted(
             all_peer_paths.items(),
-            key=lambda kv: (int("BASE" in kv[1] and len(kv[1]) >= 2), len(kv[1])),
+            key=lambda kv: (int(anchor_k in kv[1] and len(kv[1]) >= 2), len(kv[1])),
             reverse=True,
         )[:24]
         with _SHARED_ZS_LOCK:
@@ -7292,11 +8148,13 @@ def _run_zeroshot_parallel_tournament(
         for sc_k, fp in sub_canon_fp_map.items():
             if sc_k == "BASE":
                 sub_lbl = "Base"
+            elif canon_ins_key and sc_k == canon_ins_key and canonical_insert_root:
+                sub_lbl = canonical_insert_root
             elif sc_k in cand_canon_set:
                 sub_lbl = cand_canon_set[sc_k]
             else:
                 continue
-            if len(loaded_sub_map) >= 12 and sub_lbl != "Base":
+            if len(loaded_sub_map) >= 12 and sub_lbl not in ("Base", canonical_insert_root):
                 continue
             if Path(fp).exists():
                 loaded_sub_map[sub_lbl] = fp
@@ -7331,6 +8189,7 @@ def _run_zeroshot_parallel_tournament(
         set_name=set_name,
         card_number=card_number,
         scanner_source=scanner_source,
+        canonical_insert_root=canonical_insert_root,
     )
     return {canonical_subset_key(r.subset_name, set_name): r for r in ranked}
 
@@ -7360,10 +8219,11 @@ def verify_and_correct_parallel_match(
     prototype_bank: Optional[Any] = None,
     scanner_source: Optional[str] = None,
     card_size_override: str = "auto",
+    batch_dominant_subset_canon: str = "",
 ) -> dict:
     """
     Mandatory Visual Validation & Self-Correction Tournament for Parallels, Golden Mirrors,
-    Image/Error Variations, and Relics:
+    Image/Error Variations, Relics, and Insert Families:
       1. 1-to-1 Exact Card Validation whenever exact `(Set, Subset, Card #)` reference image exists.
       2. Group Similarity across available cards in the parallel (up to 40 evenly distributed cards)
          when the exact card image isn't available (and as finish consistency support).
@@ -7371,7 +8231,8 @@ def verify_and_correct_parallel_match(
          whole-image match against Golden Mirror backs vs. Base backs. Non-gold backs disqualify GM!
       4. Mandatory Image/Error Variation Gate: requires exact 1-to-1 visual match clearly beating Base.
       5. Mandatory Relic/Auto Gate: prevents plain numeric Base cards from falsely flipping to Relics.
-      6. Restored Base Prior Advantage (`base_prior_bonus = 0.065`, `0.020` in Parallel-Heavy mode).
+      6. Restored Base Prior Advantage & Strong Canonical Base-Insert Prior (`>= 0.06` margin +
+         explicit color/foil evidence required to override canonical insert roots).
     """
     if front_id_crop_img is not None:
         scan_front_crop = _coerce_id_crop_rgb(front_id_crop_img)
@@ -7400,6 +8261,8 @@ def verify_and_correct_parallel_match(
 
     cfg_base_prior = float(RUNTIME_CONFIG.get("base_prior_bonus", 0.065))
     cfg_ord_prior = float(RUNTIME_CONFIG.get("insert_ordinary_prior_bonus", 0.045))
+    cfg_ins_canon_prior = float(RUNTIME_CONFIG.get("canonical_insert_prior_bonus", 0.075))
+    ins_override_margin = float(RUNTIME_CONFIG.get("canonical_insert_override_margin", 0.06))
     base_prior = min(0.020, cfg_base_prior * 0.35) if parallel_heavy_mode else cfg_base_prior
     ord_prior = min(0.015, cfg_ord_prior * 0.35) if parallel_heavy_mode else cfg_ord_prior
     sample_limit = max(12, int(RUNTIME_CONFIG.get("parallel_group_sample_limit", 40)))
@@ -7413,6 +8276,7 @@ def verify_and_correct_parallel_match(
     fmt_mismatch_pen = float(RUNTIME_CONFIG.get("mini_format_mismatch_penalty", -0.35))
     mini_base_prior = float(RUNTIME_CONFIG.get("mini_base_prior_bonus", 0.055))
     ag_back_wt = float(RUNTIME_CONFIG.get("ag_back_visual_weight", 0.78))
+    batch_sub_bonus = float(RUNTIME_CONFIG.get("batch_subset_prior_bonus", 0.025))
 
     card_geom = _detect_card_format_geometry(
         front_img, back_img, front_box, back_box, card_size_override=card_size_override
@@ -7421,6 +8285,26 @@ def verify_and_correct_parallel_match(
 
     has_base_valid = any(canonical_subset_key(s, set_name) == "BASE" for s in (valid_subsets or []))
     candidates_to_check = list(dict.fromkeys((["Base"] if has_base_valid else []) + [current_subset] + list(valid_subsets or [])))
+
+    is_insert_family = not has_base_valid
+    canonical_insert_root: Optional[str] = None
+    canonical_insert_canon = ""
+    if is_insert_family:
+        for vs_cand in (valid_subsets or []):
+            if vs_cand in (ordinary_roots or set()):
+                canonical_insert_root = vs_cand
+                break
+        if canonical_insert_root is None:
+            try:
+                from Core.parallel_inference import detect_canonical_insert_root
+
+                canonical_insert_root = detect_canonical_insert_root(candidates_to_check)
+            except Exception:
+                canonical_insert_root = None
+        if canonical_insert_root:
+            canonical_insert_canon = canonical_subset_key(canonical_insert_root, set_name)
+            if canonical_insert_root not in candidates_to_check:
+                candidates_to_check = [canonical_insert_root] + candidates_to_check
 
     has_canvas_in_cands = any(_is_canvas_subset(sc) for sc in candidates_to_check)
     canvas_weave_score = _measure_canvas_weave_score(scan_front_crop) if has_canvas_in_cands else 0.0
@@ -7439,14 +8323,17 @@ def verify_and_correct_parallel_match(
     pr_map = print_run_map or {}
     walk_this_way_checked: Optional[tuple[bool, str]] = None
 
-    # Locate Player A's exact Base reference (for interior-anchored CIELAB calibration)
-    # and a generic Base fallback (solely for neutral paper border-ring reference if Player A Base is absent)
+    # Locate Player A's exact Base (or Canonical Insert Root) reference for interior-anchored CIELAB
+    # calibration and border-ring delta reference
     player_base_rgb: Optional[np.ndarray] = None
     base_ref_rgb: Optional[np.ndarray] = None
-    if has_base_valid:
+    anchor_ref_canon = "BASE" if has_base_valid else canonical_insert_canon
+    raw_cnum_k = str(card_number or "").strip().lstrip("#")
+    if anchor_ref_canon:
         for t_sub_b, t_bkt_b in set_tmpls.items():
-            if isinstance(t_bkt_b, dict) and canonical_subset_key(t_sub_b, set_name) == "BASE":
-                c_b_exact = (t_bkt_b.get("cards") or {}).get(n_cnum, [])
+            if isinstance(t_bkt_b, dict) and canonical_subset_key(t_sub_b, set_name) == anchor_ref_canon:
+                b_cards_map = t_bkt_b.get("cards") or {}
+                c_b_exact = b_cards_map.get(n_cnum) or b_cards_map.get(raw_cnum_k) or []
                 for c_b in c_b_exact[:2]:
                     fp_b = c_b.get("front_path") or ""
                     if fp_b and Path(fp_b).exists():
@@ -7460,7 +8347,7 @@ def verify_and_correct_parallel_match(
                     break
         if player_base_rgb is None:
             for r_item_b in exact_card_revs:
-                if canonical_subset_key(r_item_b[0], set_name) == "BASE" and len(r_item_b) >= 4 and r_item_b[3]:
+                if canonical_subset_key(r_item_b[0], set_name) == anchor_ref_canon and len(r_item_b) >= 4 and r_item_b[3]:
                     if Path(r_item_b[3]).exists():
                         try:
                             with Image.open(r_item_b[3]) as im_b_ref:
@@ -7471,8 +8358,14 @@ def verify_and_correct_parallel_match(
         base_ref_rgb = player_base_rgb
         if base_ref_rgb is None:
             for t_sub_b, t_bkt_b in set_tmpls.items():
-                if isinstance(t_bkt_b, dict) and canonical_subset_key(t_sub_b, set_name) == "BASE":
-                    c_b_gen = (t_bkt_b.get("cards") or {}).get("_GENERIC", [])
+                if isinstance(t_bkt_b, dict) and canonical_subset_key(t_sub_b, set_name) == anchor_ref_canon:
+                    b_cards_map = t_bkt_b.get("cards") or {}
+                    c_b_gen = list(b_cards_map.get("_GENERIC") or [])
+                    if not c_b_gen:
+                        for _other_list in b_cards_map.values():
+                            if _other_list:
+                                c_b_gen.append(_other_list[0])
+                                break
                     for c_b in c_b_gen[:2]:
                         fp_b = c_b.get("front_path") or ""
                         if fp_b and Path(fp_b).exists():
@@ -7531,12 +8424,13 @@ def verify_and_correct_parallel_match(
                 set_rev_pars=set_rev_pars,
                 prototype_bank=active_proto_bank,
                 scanner_source=scanner_source,
+                canonical_insert_root=canonical_insert_root,
             )
         except Exception:
             zs_by_canon = {}
 
     # For parallel-heavy sets (>18 candidates), shortlist to top 15 by ZeroShot score while
-    # ALWAYS preserving Base, current_subset, and any serial-number-matched subsets.
+    # ALWAYS preserving Base, canonical_insert_root, current_subset, and any serial-number-matched subsets.
     eff_sample_limit = min(sample_limit, 12) if len(candidates_to_check) > 20 else sample_limit
     if len(candidates_to_check) > 18:
         cur_canon_keep = canonical_subset_key(current_subset, set_name)
@@ -7552,7 +8446,12 @@ def verify_and_correct_parallel_match(
             )
             c_pr_d = _extract_subset_print_run_denom(sc_c, exp_pr_c)
             is_sn_hit = bool(det_sn_keep and c_pr_d and det_sn_keep == c_pr_d)
-            if sc_canon == "BASE" or sc_canon == cur_canon_keep or is_sn_hit:
+            if (
+                sc_canon == "BASE"
+                or (canonical_insert_canon and sc_canon == canonical_insert_canon)
+                or sc_canon == cur_canon_keep
+                or is_sn_hit
+            ):
                 pinned_cands.append(sc_c)
             else:
                 zs_sc_obj = zs_by_canon.get(sc_canon)
@@ -7567,6 +8466,7 @@ def verify_and_correct_parallel_match(
         is_mini_sub = (sub_fmt == "MINI")
         is_ord_mini = _is_ordinary_mini_subset(sub_cand, set_name)
         is_base = (sub_canon == "BASE")
+        is_canon_ins_root = bool(is_insert_family and canonical_insert_canon and sub_canon == canonical_insert_canon)
         is_gm = _is_golden_mirror_subset(sub_cand)
         is_canvas = _is_canvas_subset(sub_cand)
         is_var = _is_variation_or_error_subset(sub_cand)
@@ -7607,20 +8507,18 @@ def verify_and_correct_parallel_match(
         exemplar_front_paths: list[str] = []
         exemplar_back_paths: list[str] = []
 
-        # Prioritize _My_Collection confirmed scans first!
-        # (Exact _My_Collection scans already added first above)
-
         for t_sub, t_bkt in set_tmpls.items():
             if not isinstance(t_bkt, dict):
                 continue
             if canonical_subset_key(t_sub, set_name) == sub_canon:
                 cards_map = t_bkt.get("cards") or {}
-                for c_rec in cards_map.get(n_cnum, [])[:2]:
+                exact_c_list = cards_map.get(n_cnum) or cards_map.get(raw_cnum_k) or []
+                for c_rec in exact_c_list[:2]:
                     if c_rec.get("front_path"):
                         exact_pairs.append((c_rec.get("front_path", ""), c_rec.get("back_path", "")))
                 other_recs = [
                     c_list[0] for k_cn, c_list in cards_map.items()
-                    if k_cn != n_cnum and c_list and c_list[0].get("front_path")
+                    if k_cn not in (n_cnum, raw_cnum_k, "_GENERIC") and c_list and c_list[0].get("front_path")
                 ]
                 if len(other_recs) > eff_sample_limit:
                     step = max(1, len(other_recs) // eff_sample_limit)
@@ -7663,6 +8561,7 @@ def verify_and_correct_parallel_match(
                 or (zs_cand.color_sim is not None and zs_cand.finish_sim is not None)
             )
         )
+        best_exact_border = None
 
         if not exact_pairs and not exemplar_front_paths:
             if has_zs_evidence and not (sn_matches_cand and zs_cand.style_delta_sim is None and zs_cand.breakdown.get("color_ref_count", 0) == 0):
@@ -7686,7 +8585,7 @@ def verify_and_correct_parallel_match(
                     expected_print_run=cand_pr_denom,
                     detected_serial_denom=detected_serial_denom,
                     is_base=is_base,
-                    is_ordinary_root=(sub_cand in ordinary_roots),
+                    is_ordinary_root=(sub_cand in ordinary_roots or is_canon_ins_root),
                     parallel_heavy_mode=parallel_heavy_mode,
                 )
                 bdr_sn = score_border_ring_parallel(
@@ -7695,6 +8594,8 @@ def verify_and_correct_parallel_match(
                     base_ref=base_ref_rgb,
                     scan_already_cropped=True,
                     refs_already_cropped=True,
+                    is_insert_family=is_insert_family,
+                    is_canonical_insert_root=is_canon_ins_root,
                 )
                 raw_sn = 0.78
                 adj_sn = raw_sn + prior_bonus_sn + float(bdr_sn["score_delta"])
@@ -7705,6 +8606,7 @@ def verify_and_correct_parallel_match(
                     "subset": sub_cand,
                     "sub_canon": sub_canon,
                     "is_base": is_base,
+                    "is_canon_ins_root": is_canon_ins_root,
                     "is_ord_mini": is_ord_mini,
                     "is_mini_sub": is_mini_sub,
                     "is_gm": is_gm,
@@ -7718,7 +8620,10 @@ def verify_and_correct_parallel_match(
                     "has_exact": False,
                     "exact_whole": None,
                     "exact_front": None,
+                    "exact_border": None,
                     "back_sim": None,
+                    "bdr_score_delta": float(bdr_sn["score_delta"]),
+                    "zs_explicit_ev": True,
                     "raw_score": round(raw_sn, 4),
                     "adj_score": round(adj_sn, 4),
                     "detail": detail_sn,
@@ -7727,6 +8632,17 @@ def verify_and_correct_parallel_match(
                     "back_rel": "",
                 })
                 continue
+            elif is_canon_ins_root:
+                # Preserve unindexed Canonical Base-Insert Root in tournament so strong insert prior
+                # anchors against unindexed/exemplar-only Pink Foil / Green Foil / Koi Fish parallels!
+                front_combined = 0.76
+                detail = "CanonInsertAnchor"
+                src_kind = "CanonInsertPrior"
+                group_back_sim = None
+                best_exact_whole = None
+                best_exact_front = None
+                best_exact_back = None
+                best_fp, best_bp = "", ""
             else:
                 continue
 
@@ -7815,12 +8731,12 @@ def verify_and_correct_parallel_match(
                 else:
                     front_combined = 0.64 * best_exact_whole + 0.36 * float(best_exact_border or best_exact_whole)
                     detail = f"1v1:{best_exact_whole:.2f}|Foil:{best_exact_border:.2f}"
-                if zs_cand is not None and not is_base and not is_var and not is_relic and not is_gm and not is_back_diff:
+                if zs_cand is not None and not is_base and not is_canon_ins_root and not is_var and not is_relic and not is_gm and not is_back_diff:
                     front_combined = 0.62 * front_combined + 0.38 * float(zs_cand.total_score)
                     detail = f"{detail}|ZS:{zs_cand.total_score:.2f}"
                 src_kind = "Exact1v1"
             elif parallel_consistency is not None:
-                if has_zs_evidence:
+                if has_zs_evidence and not is_canon_ins_root:
                     front_combined = 0.72 * float(zs_cand.total_score) + 0.28 * parallel_consistency
                     detail = f"ParGrp:{parallel_consistency:.2f}(n={ex_count_n})|ZS:{zs_cand.total_score:.2f}"
                     src_kind = "ZeroShot+Group"
@@ -7850,7 +8766,7 @@ def verify_and_correct_parallel_match(
         else:
             raw_score = front_combined
 
-        # Base / Ordinary Mini / Rarity / Serial Number priors
+        # Base / Canonical Insert / Ordinary Mini / Rarity / Serial Number priors
         if card_geom["is_mini"] and is_ord_mini:
             prior_bonus = mini_base_prior
             sn_note = f"MiniBasePrior({card_geom['format_label']})"
@@ -7861,9 +8777,19 @@ def verify_and_correct_parallel_match(
                 expected_print_run=expected_pr,
                 detected_serial_denom=detected_serial_denom,
                 is_base=is_base,
-                is_ordinary_root=(sub_cand in ordinary_roots),
+                is_ordinary_root=(sub_cand in ordinary_roots or is_canon_ins_root),
                 parallel_heavy_mode=parallel_heavy_mode,
             )
+            if is_canon_ins_root:
+                target_ins_prior = min(0.035, cfg_ins_canon_prior * 0.5) if parallel_heavy_mode else cfg_ins_canon_prior
+                if prior_bonus < target_ins_prior:
+                    prior_bonus = target_ins_prior
+                sn_note = f"{sn_note}+CanonInsertPrior" if sn_note else "CanonInsertPrior"
+
+        # Soft Batch Subset Prior once 5+ confirmed cards share a dominant subset
+        if batch_dominant_subset_canon and sub_canon == batch_dominant_subset_canon:
+            prior_bonus += batch_sub_bonus
+            detail = f"{detail}|BatchSubPrior"
 
         # Back OCR & Front Border physical corroboration for Allen & Ginter Minis
         if is_bklyn_bk:
@@ -7912,7 +8838,7 @@ def verify_and_correct_parallel_match(
             prior_bonus += float(RUNTIME_CONFIG.get("cmp_match_bonus", 0.035))
 
         cand_ref_rgb: Optional[np.ndarray] = None
-        if best_fp and not is_base:
+        if best_fp and not is_base and not is_canon_ins_root:
             cand_ref_rgb = _get_cached_cand_ref_rgb(best_fp)
         bdr_ring_res = score_border_ring_parallel(
             scan_front_cal,
@@ -7921,6 +8847,8 @@ def verify_and_correct_parallel_match(
             candidate_ref=cand_ref_rgb,
             scan_already_cropped=True,
             refs_already_cropped=True,
+            is_insert_family=is_insert_family,
+            is_canonical_insert_root=is_canon_ins_root,
         )
         if bdr_ring_res["score_delta"] != 0.0:
             prior_bonus += float(bdr_ring_res["score_delta"])
@@ -7934,10 +8862,14 @@ def verify_and_correct_parallel_match(
         if sn_note:
             detail = f"{detail}|{sn_note}"
 
+        zs_explicit_ev = bool(
+            zs_cand is not None and zs_cand.breakdown.get("insert_explicit_color_foil_evidence", 0.0) >= 0.5
+        )
         scored.append({
             "subset": sub_cand,
             "sub_canon": sub_canon,
             "is_base": is_base,
+            "is_canon_ins_root": is_canon_ins_root,
             "is_ord_mini": is_ord_mini,
             "is_mini_sub": is_mini_sub,
             "is_gm": is_gm,
@@ -7951,7 +8883,10 @@ def verify_and_correct_parallel_match(
             "has_exact": best_exact_whole is not None,
             "exact_whole": best_exact_whole,
             "exact_front": best_exact_front,
+            "exact_border": best_exact_border,
             "back_sim": group_back_sim,
+            "bdr_score_delta": float(bdr_ring_res["score_delta"]),
+            "zs_explicit_ev": zs_explicit_ev,
             "raw_score": round(float(raw_score), 4),
             "adj_score": round(float(raw_score + prior_bonus), 4),
             "detail": detail,
@@ -7962,7 +8897,7 @@ def verify_and_correct_parallel_match(
 
     if not scored:
         return {
-            "subset": "Base" if has_base_valid else current_subset,
+            "subset": "Base" if has_base_valid else (canonical_insert_root or current_subset),
             "score": 0.0,
             "self_corrected": False,
             "is_ambiguous": True,
@@ -7973,11 +8908,17 @@ def verify_and_correct_parallel_match(
         }
 
     base_entry = next((x for x in scored if x["is_base"]), None)
-    base_raw = base_entry["raw_score"] if base_entry else 0.0
-    base_back_sim = base_entry["back_sim"] if (base_entry and base_entry["back_sim"] is not None) else 0.0
+    canon_ins_entry = next((x for x in scored if x.get("is_canon_ins_root")), None)
+    anchor_entry = base_entry if base_entry is not None else canon_ins_entry
+    base_raw = anchor_entry["raw_score"] if anchor_entry else 0.0
+    base_back_sim = anchor_entry["back_sim"] if (anchor_entry and anchor_entry["back_sim"] is not None) else 0.0
 
     det_sn_val = format_print_run(detected_serial_denom or "")
-    has_numbered_in_scored = any(bool(x.get("cand_pr_denom")) for x in scored if not x["is_base"])
+    has_numbered_in_scored = any(
+        bool(x.get("cand_pr_denom"))
+        for x in scored
+        if not x["is_base"] and not x.get("is_canon_ins_root")
+    )
 
     validated: list[dict] = []
     for item in scored:
@@ -7987,6 +8928,36 @@ def verify_and_correct_parallel_match(
                 continue
             validated.append(item)
             continue
+
+        if item.get("is_canon_ins_root"):
+            if det_sn_val and has_numbered_in_scored and not item.get("cand_pr_denom"):
+                rejected_notes.append(f"SN_InsertRootDisqualified(#/{det_sn_val})")
+                continue
+            validated.append(item)
+            continue
+
+        # Strong Base-Insert Prior Gate: non-canonical insert parallels (Pink Foil, Green Foil, Koi Fish, etc.)
+        # must clear BOTH `>= ins_override_margin` (0.06) score margin AND explicit color/foil evidence!
+        if is_insert_family and canon_ins_entry is not None and not item.get("sn_matches_cand"):
+            raw_margin_vs_ins = float(item["raw_score"] - canon_ins_entry["raw_score"])
+            exact_bdr_delta = (
+                float(item["exact_border"] - canon_ins_entry["exact_border"])
+                if (item.get("exact_border") is not None and canon_ins_entry.get("exact_border") is not None)
+                else 0.0
+            )
+            has_explicit_ins_ev = bool(
+                item.get("bdr_score_delta", 0.0) >= 0.025
+                or item.get("zs_explicit_ev", False)
+                or exact_bdr_delta >= ins_override_margin
+                or (item.get("is_black_bdr") and black_border_score >= 0.45)
+                or (item.get("is_gold_bdr") and gold_border_front_score >= 0.40)
+                or (item.get("is_canvas") and canvas_weave_score >= canvas_strong_weave)
+            )
+            if raw_margin_vs_ins < ins_override_margin or not has_explicit_ins_ev:
+                rejected_notes.append(
+                    f"InsertPriorGate({item['subset']}:dRaw={raw_margin_vs_ins:+.3f},ev={int(has_explicit_ins_ev)})"
+                )
+                continue
 
         if item["is_gm"]:
             gm_back_ok = False
@@ -8018,7 +8989,7 @@ def verify_and_correct_parallel_match(
                 continue
 
         elif item["is_var"]:
-            if not item["has_exact"] or item["raw_score"] < 0.78 or (base_entry is not None and item["raw_score"] < base_raw + var_margin):
+            if not item["has_exact"] or item["raw_score"] < 0.78 or (anchor_entry is not None and item["raw_score"] < base_raw + var_margin):
                 rejected_notes.append(f"VarRejected({item['subset']}:{item['raw_score']:.2f})")
                 continue
 
@@ -8026,7 +8997,7 @@ def verify_and_correct_parallel_match(
             is_plain_num = str(card_number or "").strip().lstrip("#").isdigit()
             has_ocr_cert = _back_ocr_has_relic_or_auto_text(back_ocr_blob) or _ocr_has_autograph_signal(back_ocr_blob)
             if is_plain_num and not has_ocr_cert:
-                if not item["has_exact"] or item["raw_score"] < 0.85 or (base_entry is not None and item["raw_score"] < base_raw + 0.07):
+                if not item["has_exact"] or item["raw_score"] < 0.85 or (anchor_entry is not None and item["raw_score"] < base_raw + 0.07):
                     rejected_notes.append(f"RelicRejected({item['subset']}:NoBackCert)")
                     continue
 
@@ -8041,16 +9012,19 @@ def verify_and_correct_parallel_match(
     if not validated:
         if base_entry is not None:
             validated = [base_entry]
+        elif canon_ins_entry is not None:
+            validated = [canon_ins_entry]
         else:
+            fallback_sub = "Base" if has_base_valid else (canonical_insert_root or current_subset)
             return {
-                "subset": "Base" if has_base_valid else current_subset,
+                "subset": fallback_sub,
                 "score": 0.0,
-                "self_corrected": (has_base_valid and canonical_subset_key(current_subset, set_name) != "BASE"),
+                "self_corrected": (canonical_subset_key(current_subset, set_name) != canonical_subset_key(fallback_sub, set_name)),
                 "is_ambiguous": True,
                 "top3_str": " | ".join(rejected_notes[:3]) or f"{current_subset}(Rejected)",
                 "front_rel": "",
                 "back_rel": "",
-                "note": "+".join(rejected_notes[:2]) or "ParallelRejected->Base",
+                "note": "+".join(rejected_notes[:2]) or "ParallelRejected->Root",
             }
 
     validated.sort(key=lambda x: x["adj_score"], reverse=True)
@@ -8071,9 +9045,12 @@ def verify_and_correct_parallel_match(
     else:
         chosen = cur_in_val
 
-    is_ambiguous = (chosen["raw_score"] < min_par_conf) or (
-        not chosen["is_base"] and runner is not None and margin < 0.020
+    is_anchor_winner = bool(chosen["is_base"] or chosen.get("is_canon_ins_root"))
+    is_ambiguous = (
+        (chosen["raw_score"] < min_par_conf and chosen.get("src_kind") != "CanonInsertPrior")
+        or (not is_anchor_winner and runner is not None and margin < 0.020)
     )
+    out_score = 0.0 if chosen.get("src_kind") == "CanonInsertPrior" else float(chosen["raw_score"])
     top3_str = " | ".join(f"{x['subset']}({x['raw_score']:.3f} [{x['detail']}])" for x in validated[:3])
     if rejected_notes:
         top3_str = f"{top3_str} | Rej:{','.join(rejected_notes[:2])}"
@@ -8087,7 +9064,7 @@ def verify_and_correct_parallel_match(
 
     return {
         "subset": chosen["subset"],
-        "score": chosen["raw_score"],
+        "score": out_score,
         "self_corrected": self_corrected,
         "is_ambiguous": is_ambiguous,
         "top3_str": top3_str,
@@ -8121,19 +9098,20 @@ def identify_and_verify_card_pipeline(
     front_id_crop_img: Optional[Image.Image | np.ndarray] = None,
     back_id_crop_img: Optional[Image.Image | np.ndarray] = None,
     card_size_override: str = "auto",
+    scope_filters: Any = None,
+    full_root_df: Optional[pd.DataFrame] = None,
+    allow_scope_escape_hatch: bool = True,
+    sport_centroids: Optional[dict[str, np.ndarray]] = None,
+    full_parallels_map: Optional[dict] = None,
 ) -> dict:
     """
     Unified 5-Tier Card Identification & 3-Step Parallel Verification Pipeline:
-      - Tier 1 (`OCR >= 190`): Top-tier auto-lock (good to go).
-      - Tier 2 (`OCR < 190`): Whole-Image Front+Back confirmation against the candidate's
-        reference image(s). If confirmed (`sim >= 0.79`), good to go (`Needs_Review = False`).
-      - Tier 3 (Tier 2 failed -> ALWAYS flagged for review): Enhanced Back Re-Read + Front OCR
-        re-identification + visual check of the new candidate.
-      - Tier 4 (Still unconfirmed -> Flagged): Full-Set Visual Search across already-ID'd batch
-        cards, `_My_Collection`, and `Reference_Library`.
-      - Tier 5 (Still unconfirmed -> Flagged): CardSightAI API fallback.
-      - Parallel Verification: Any card identified as a non-Base parallel (or when subset isn't
-        locked to Base) runs the 3-step Parallel Visual Verification & Self-Correction Tournament.
+      - Multi-Set `scope_filters` compilation + `outside_scope_filter` Escape Hatch.
+      - Newest-First Recency Cascade (`2026` -> `2025` -> `2024..2020` -> `all`) when unscoped or escaping.
+      - Sport-First Filtering (Back-OCR legal lines + DINOv2 sport centroids).
+      - Topps CMP (`CMP\\d{6,9}`) lookup & auto-harvesting on confirmed matches.
+      - Strict `id_vis_sim` vs `parallel_conf` separation (never overwriting DINOv2 identity with `0.72`).
+      - Soft Batch Set/Subset Prior (`5+` confirmed cards) & `Batch_Confirmed` descriptor caching.
     """
     t_id_start = time.perf_counter()
     phase_timings: dict[str, float] = {
@@ -8143,9 +9121,17 @@ def identify_and_verify_card_pipeline(
         "t5_cs": 0.0,
         "parallel": 0.0,
         "total": 0.0,
+        "t1_t2_s": 0.0,
+        "t3_ocr_s": 0.0,
+        "t4_vis_s": 0.0,
+        "t5_cs_s": 0.0,
+        "parallel_s": 0.0,
+        "id_total_s": 0.0,
+        "total_s": 0.0,
     }
     top_tier_thresh = int(RUNTIME_CONFIG.get("ocr_top_tier_threshold", 185))
     vis_confirm_thresh = float(RUNTIME_CONFIG.get("visual_confirm_threshold", 0.75))
+    t1_low_vis_flag = float(RUNTIME_CONFIG.get("t1_base_low_vis_flag_threshold", 0.75))
 
     if front_id_crop_img is not None:
         scan_front_crop = _coerce_id_crop_rgb(front_id_crop_img)
@@ -8191,272 +9177,658 @@ def identify_and_verify_card_pipeline(
     )
     ag_back_ocr = _analyze_ag_back_ocr_signals(ocr_bundle.get("full_lines", []))
 
-    matched_row, ocr_score, ocr_reasons = match_card_identity(ocr_bundle, active_root_df)
+    # Sanitize poison-pill placeholder rows up front
+    clean_active_df = sanitize_checklist_df(active_root_df)
+    clean_full_df = (
+        sanitize_checklist_df(full_root_df)
+        if (full_root_df is not None and not full_root_df.empty)
+        else clean_active_df
+    )
+    base_parallels_map = full_parallels_map if full_parallels_map is not None else parallels_map
 
-    # Automatic Front Nameplate OCR Assist for Minis & A&G Back cards (whose vintage ad backs often omit bio/team text!)
+    # Detect Sport & Topps CMP code up front
+    if sport_centroids is None and scan_front_desc is not None and is_neural_embeddings_enabled():
+        try:
+            from Core.neural_vision import get_cached_sport_prototype_centroids
+
+            sport_centroids = get_cached_sport_prototype_centroids(
+                set_sport_resolver=_infer_set_sport, min_vectors_per_sport=1
+            )
+        except Exception:
+            sport_centroids = None
+
+    detected_sport, detected_sport_conf, detected_sport_src = detect_card_sport(
+        ocr_bundle, scan_front_desc=scan_front_desc, sport_centroids=sport_centroids
+    )
+    back_ocr_blob = norm(" ".join(ocr_bundle.get("full_lines", []) + ocr_bundle.get("ricoh_0deg", [])))
+    detected_cmp_code = _extract_cmp_code_from_ocr_bundle(ocr_bundle, back_ocr_blob)
+    learned_cmp_map = _load_learned_cmp_map() if detected_cmp_code else {}
+    learned_cmp_entry = learned_cmp_map.get(detected_cmp_code, {}) if detected_cmp_code else {}
+
+    # Soft Batch Set/Subset Prior once 5+ confirmed cards share a set/subset
+    batch_priors = compute_batch_set_subset_priors(batch_visual_memory, min_confirmed=5)
+    batch_dom_set_key = str(batch_priors.get("dominant_set_key") or "")
+    batch_dom_sub_canon = str(batch_priors.get("dominant_subset_canon") or "")
+
+    # Compile Multi-Set Scoped Filter if provided
+    from Core.scope_filters import compile_scoped_checklist, normalize_scope_filters
+
+    explicit_scope_rules = normalize_scope_filters(scope_filters) if scope_filters else []
+    has_explicit_scope = bool(explicit_scope_rules)
+    if has_explicit_scope:
+        scope_src_df = clean_full_df if (full_root_df is not None and not clean_full_df.empty) else clean_active_df
+        work_root_df, scope_meta = compile_scoped_checklist(
+            scope_src_df,
+            scope_filters=explicit_scope_rules,
+            locked_set=clean_locked_set,
+            locked_subset=clean_locked_subset,
+            parallels_map=base_parallels_map,
+            print_run_map=print_run_map,
+        )
+        work_parallels_map = scope_meta.get("scoped_parallels_map") or parallels_map
+    else:
+        work_root_df = clean_active_df
+        work_parallels_map = parallels_map
+
+    # Cache `_verify_candidate_whole_image` per (set_key, sub_canon, norm_cnum) so Recency Cascade & Tiers 1..5
+    # never duplicate image loads or mock verification calls.
+    _verify_cache: dict[tuple[str, str, str], dict] = {}
+
+    def _cached_verify(s_n: str, sub_chk: str, cn_s: str) -> dict:
+        if not s_n or not cn_s or cn_s == "0":
+            return {"has_ref": False, "sim": 0.0}
+        vk = (canonical_set_key(s_n), canonical_subset_key(sub_chk, s_n), norm(cn_s))
+        if vk not in _verify_cache:
+            _verify_cache[vk] = _verify_candidate_whole_image(
+                scan_front_crop,
+                scan_back_crop,
+                s_n,
+                sub_chk,
+                cn_s,
+                template_catalog,
+                reviewed_by_card,
+                batch_visual_memory=batch_visual_memory,
+                scan_front_desc=scan_front_desc,
+                scan_back_desc=scan_back_desc,
+            )
+        return _verify_cache[vk]
+
+    def _unpack_row_from(row_obj, par_map_use: dict, locked_set_use: str):
+        if row_obj is None:
+            default_s = (
+                locked_set_use
+                or (explicit_scope_rules[0]["set"] if explicit_scope_rules else "")
+                or "2026 Topps Baseball"
+            )
+            return default_s, "0", "Unknown Player", "", "", ["Base"]
+        s_n = locked_set_use or str(row_obj["Set"]).strip()
+        cn_s = str(row_obj["Card Number"]).strip().lstrip("#")
+        p_n = str(row_obj["Player"]).strip()
+        t_n = str(row_obj["Team"]).strip()
+        a_s = str(row_obj.get("Attributes", "")).strip()
+        pk = (s_n, row_obj["norm_cnum"], row_obj["norm_player"])
+        v_subs = list(par_map_use.get(pk) or par_map_use.get((s_n, cn_s, p_n)) or [str(row_obj["Subset"])])
+        return s_n, cn_s, p_n, t_n, a_s, v_subs
+
+    def _pick_identity_verify_subset(s_n: str, v_subs: list[str], locked_sub_use: str) -> str:
+        if card_geom["is_mini"] and not locked_sub_use:
+            mini_def = next((s for s in v_subs if _is_ordinary_mini_subset(s, s_n)), None) or next(
+                (s for s in v_subs if _is_unframed_mini_subset(s, s_n, template_catalog)), None
+            )
+            return mini_def or (v_subs[0] if v_subs else "Base")
+        if locked_sub_use:
+            return locked_sub_use
+        base_opt = next((s for s in (v_subs or []) if canonical_subset_key(s, s_n) == "BASE"), None)
+        if base_opt:
+            return base_opt
+        ord_opt = next((s for s in (v_subs or []) if s in (ordinary_roots or set())), None)
+        return ord_opt or (v_subs[0] if v_subs else "Base")
+
+    def _match_pool_with_cascade(
+        bundle_in: dict,
+        pool_df: pd.DataFrame,
+        par_map_use: dict,
+        use_recency_cascade: bool,
+        locked_set_use: str,
+        locked_sub_use: str,
+    ) -> tuple[Any, int, str, Optional[set[int]]]:
+        if pool_df is None or pool_df.empty:
+            return None, 0, "", None
+
+        # 1. CMP Code Set Fast-Lock when CMP is already indexed
+        if detected_cmp_code and learned_cmp_entry:
+            cmp_set_k = canonical_set_key(str(learned_cmp_entry.get("set") or ""))
+            cmp_conf_v = float(learned_cmp_entry.get("confidence", 0.0) or 0.0)
+            if cmp_set_k and cmp_conf_v >= 0.65:
+                cmp_df = pool_df[pool_df["Set"].astype(str).map(canonical_set_key) == cmp_set_k]
+                if not cmp_df.empty:
+                    c_row, c_sc, c_rsn = match_card_identity(bundle_in, cmp_df)
+                    if c_row is not None and c_sc >= 120:
+                        boosted_sc = int(c_sc + 20)
+                        c_yr = extract_set_year(str(c_row["Set"]))
+                        return c_row, boosted_sc, f"{c_rsn}+CMP_SetLock({detected_cmp_code})".strip("+"), ({c_yr} if c_yr else None)
+
+        # 2. Sport-First Candidate Pool (with automatic fallback to full pool on low confidence)
+        candidate_pools: list[tuple[str, pd.DataFrame]] = []
+        if detected_sport and detected_sport_conf >= 0.55:
+            sp_df = filter_checklist_by_sport(pool_df, detected_sport)
+            if not sp_df.empty and len(sp_df) < len(pool_df):
+                candidate_pools.append((f"Sport({detected_sport})", sp_df))
+        candidate_pools.append(("", pool_df))
+
+        best_overall: tuple[Any, int, str, Optional[set[int]]] = (None, 0, "", None)
+
+        for sp_tag, cur_pool_df in candidate_pools:
+            if use_recency_cascade:
+                rec_tiers = partition_checklist_by_recency_tiers(cur_pool_df)
+            else:
+                rec_tiers = [("scoped", cur_pool_df)]
+
+            if len(rec_tiers) <= 1:
+                only_lbl, only_df = rec_tiers[0] if rec_tiers else ("all", cur_pool_df)
+                m_row, m_sc, m_rsn = match_card_identity(bundle_in, only_df)
+                if m_row is not None and batch_dom_set_key and m_sc < top_tier_thresh:
+                    if canonical_set_key(str(m_row["Set"])) != batch_dom_set_key:
+                        dom_df = only_df[only_df["Set"].astype(str).map(canonical_set_key) == batch_dom_set_key]
+                        if not dom_df.empty:
+                            d_row, d_sc, d_rsn = match_card_identity(bundle_in, dom_df)
+                            if d_row is not None and d_sc >= 95 and (d_sc + 12) > m_sc:
+                                m_row, m_sc, m_rsn = d_row, min(top_tier_thresh - 1, int(d_sc + 10)), f"{d_rsn}+BatchSetPrior".strip("+")
+                    elif m_sc >= 95:
+                        m_sc = min(top_tier_thresh - 1, int(m_sc + 8))
+                        m_rsn = f"{m_rsn}+BatchSetPrior".strip("+")
+                if sp_tag and m_row is not None:
+                    m_rsn = f"{m_rsn}+{sp_tag}".strip("+")
+                tier_years = (
+                    {2026} if only_lbl == "2026"
+                    else ({2025} if only_lbl == "2025" else (set(range(2020, 2025)) if only_lbl == "2024_2020" else None))
+                )
+                if m_row is not None and m_sc > best_overall[1]:
+                    best_overall = (m_row, m_sc, m_rsn, tier_years)
+                if m_row is not None and m_sc >= 165:
+                    return best_overall
+                continue
+
+            # Multi-tier Newest-First Recency Cascade (`2026` -> `2025` -> `2024_2020` -> `all`)
+            for t_lbl, t_df in rec_tiers:
+                t_row, t_sc, t_rsn = match_card_identity(bundle_in, t_df)
+                if t_row is None:
+                    continue
+                if batch_dom_set_key and t_sc < top_tier_thresh:
+                    if canonical_set_key(str(t_row["Set"])) != batch_dom_set_key:
+                        dom_df = t_df[t_df["Set"].astype(str).map(canonical_set_key) == batch_dom_set_key]
+                        if not dom_df.empty:
+                            d_row, d_sc, d_rsn = match_card_identity(bundle_in, dom_df)
+                            if d_row is not None and d_sc >= 95 and (d_sc + 12) > t_sc:
+                                t_row, t_sc, t_rsn = d_row, min(top_tier_thresh - 1, int(d_sc + 10)), f"{d_rsn}+BatchSetPrior".strip("+")
+                    elif t_sc >= 95:
+                        t_sc = min(top_tier_thresh - 1, int(t_sc + 8))
+                        t_rsn = f"{t_rsn}+BatchSetPrior".strip("+")
+
+                tag_parts = [t_rsn]
+                if sp_tag:
+                    tag_parts.append(sp_tag)
+                if t_lbl != "all":
+                    tag_parts.append(f"Recency({t_lbl})")
+                full_rsn = "+".join(p for p in tag_parts if p)
+                t_years = (
+                    {2026} if t_lbl == "2026"
+                    else ({2025} if t_lbl == "2025" else (set(range(2020, 2025)) if t_lbl == "2024_2020" else None))
+                )
+                if t_sc > best_overall[1]:
+                    best_overall = (t_row, t_sc, full_rsn, t_years)
+
+                # Stop cascade immediately as soon as a recency tier achieves confident OCR/visual confirmation!
+                s_cand, cn_cand, _, _, _, v_subs_cand = _unpack_row_from(t_row, par_map_use, locked_set_use)
+                sub_chk_cand = _pick_identity_verify_subset(s_cand, v_subs_cand, locked_sub_use)
+                ver_cand = _cached_verify(s_cand, sub_chk_cand, cn_cand)
+                if t_sc >= top_tier_thresh and (not ver_cand.get("has_ref") or float(ver_cand.get("sim", 0.0)) >= vis_confirm_thresh):
+                    return t_row, t_sc, full_rsn, t_years
+                if t_sc >= 95 and ver_cand.get("has_ref") and float(ver_cand.get("sim", 0.0)) >= vis_confirm_thresh:
+                    return t_row, t_sc, full_rsn, t_years
+
+            if best_overall[0] is not None and best_overall[1] >= 165:
+                return best_overall
+
+        return best_overall
+
+    # Augment Mini / A&G Back nameplate OCR once if needed
+    working_ocr_bundle = ocr_bundle
+    use_initial_recency = (not has_explicit_scope) and (not bool(clean_locked_set))
+    matched_row, ocr_score, ocr_reasons, active_recency_years = _match_pool_with_cascade(
+        working_ocr_bundle,
+        work_root_df,
+        work_parallels_map,
+        use_recency_cascade=use_initial_recency,
+        locked_set_use=clean_locked_set,
+        locked_sub_use=clean_locked_subset,
+    )
+
     if (card_geom["is_mini"] or ag_back_ocr["has_ag_ad_text"] or ag_back_ocr["has_brooklyn_text"]) and (
         matched_row is None or ocr_score < top_tier_thresh
     ):
         front_np_lines = _extract_front_nameplate_ocr_lines(front_img, front_box)
         if front_np_lines:
             aug_bundle = {
-                "full_lines": list(ocr_bundle.get("full_lines", [])) + front_np_lines,
-                "header_norm": list(ocr_bundle.get("header_norm", [])) + front_np_lines,
-                "header_inv": list(ocr_bundle.get("header_inv", [])),
-                "corner_zoom": list(ocr_bundle.get("corner_zoom", [])),
-                "ricoh_0deg": list(ocr_bundle.get("ricoh_0deg", [])),
+                "full_lines": list(working_ocr_bundle.get("full_lines", [])) + front_np_lines,
+                "header_norm": list(working_ocr_bundle.get("header_norm", [])) + front_np_lines,
+                "header_inv": list(working_ocr_bundle.get("header_inv", [])),
+                "corner_zoom": list(working_ocr_bundle.get("corner_zoom", [])),
+                "ricoh_0deg": list(working_ocr_bundle.get("ricoh_0deg", [])),
             }
-            f_row, f_score, f_reasons = match_card_identity(aug_bundle, active_root_df)
+            f_row, f_score, f_reasons, f_years = _match_pool_with_cascade(
+                aug_bundle,
+                work_root_df,
+                work_parallels_map,
+                use_recency_cascade=use_initial_recency,
+                locked_set_use=clean_locked_set,
+                locked_sub_use=clean_locked_subset,
+            )
             if f_row is not None and f_score > ocr_score:
-                matched_row, ocr_score, ocr_reasons = f_row, f_score, f"{f_reasons}+MiniFrontOCR".strip("+")
-                ocr_bundle = aug_bundle
+                matched_row, ocr_score, ocr_reasons, active_recency_years = (
+                    f_row,
+                    f_score,
+                    f"{f_reasons}+MiniFrontOCR".strip("+"),
+                    f_years,
+                )
+                working_ocr_bundle = aug_bundle
 
-    def _unpack_row(row_obj):
-        if row_obj is None:
-            return clean_locked_set or "2026 Topps Baseball", "0", "Unknown Player", "", "", ["Base"]
-        s_n = clean_locked_set or str(row_obj["Set"]).strip()
-        cn_s = str(row_obj["Card Number"]).strip().lstrip("#")
-        p_n = str(row_obj["Player"]).strip()
-        t_n = str(row_obj["Team"]).strip()
-        a_s = str(row_obj.get("Attributes", "")).strip()
-        pk = (s_n, row_obj["norm_cnum"], row_obj["norm_player"])
-        v_subs = list(parallels_map.get(pk) or parallels_map.get((s_n, cn_s, p_n)) or [str(row_obj["Subset"])])
-        return s_n, cn_s, p_n, t_n, a_s, v_subs
+    enh_bundle_cached: Optional[dict] = None
 
-    set_name, cnum_str, player_name, team_name, attr_str, valid_subsets = _unpack_row(matched_row)
-    tier_tag = "T1_OCR_Lock"
-    force_needs_review = False
-    review_reasons: list[str] = []
-    confirmed_vis_sim = 0.0
-    matched_tmpl_front = ""
-    matched_tmpl_back = ""
+    def _run_tier1_to_tier4(
+        init_row: Any,
+        init_score: int,
+        init_reasons: str,
+        init_years: Optional[set[int]],
+        cand_df: pd.DataFrame,
+        par_map_use: dict,
+        use_recency: bool,
+        scope_rules_use: Optional[list[dict]],
+        locked_set_use: str,
+        locked_sub_use: str,
+    ) -> dict:
+        nonlocal enh_bundle_cached
+        s_n, cn_s, p_n, t_n, a_s, v_subs = _unpack_row_from(init_row, par_map_use, locked_set_use)
+        cur_row = init_row
+        cur_score = int(init_score)
+        cur_reasons = str(init_reasons or "")
+        t_tag = "T1_OCR_Lock"
+        f_rev = False
+        r_reasons: list[str] = []
+        id_sim = 0.0
+        m_front = ""
+        m_back = ""
+        orig_src = ""
+        orig_back_abs = ""
+        t3_conf = False
+        t4_conf = False
+        t3_locked_same = False
+
+        t_12_0 = time.perf_counter()
+        if cur_row is not None and cur_score >= top_tier_thresh:
+            t_tag = "T1_OCR_Lock"
+            cur_reasons = f"{cur_reasons}+T1_OCR_Lock".strip("+")
+            t1_sub_chk = _pick_identity_verify_subset(s_n, v_subs, locked_sub_use)
+            if cn_s != "0":
+                t1_ver = _cached_verify(s_n, t1_sub_chk, cn_s)
+                if t1_ver.get("has_ref"):
+                    id_sim = float(t1_ver["sim"])
+                    m_front = t1_ver.get("front_rel", "")
+                    m_back = t1_ver.get("back_rel", "")
+                    orig_src = str(t1_ver.get("origin_source") or t1_ver.get("source") or "")
+                    orig_back_abs = str(t1_ver.get("back_abs") or "")
+            dt_12 = time.perf_counter() - t_12_0
+            phase_timings["t1_t2"] = round(phase_timings["t1_t2"] + dt_12, 3)
+            phase_timings["t1_t2_s"] = round(phase_timings["t1_t2_s"] + dt_12, 6)
+        else:
+            t2_sub_chk = _pick_identity_verify_subset(s_n, v_subs, locked_sub_use)
+            t2_ver = _cached_verify(s_n, t2_sub_chk, cn_s) if (cur_row is not None and cn_s != "0") else {"has_ref": False, "sim": 0.0}
+            dt_12 = time.perf_counter() - t_12_0
+            phase_timings["t1_t2"] = round(phase_timings["t1_t2"] + dt_12, 3)
+            phase_timings["t1_t2_s"] = round(phase_timings["t1_t2_s"] + dt_12, 6)
+
+            if t2_ver.get("has_ref"):
+                id_sim = float(t2_ver.get("sim", 0.0))
+                m_front = t2_ver.get("front_rel", "") or m_front
+                m_back = t2_ver.get("back_rel", "") or m_back
+                orig_src = str(t2_ver.get("origin_source") or t2_ver.get("source") or "")
+                orig_back_abs = str(t2_ver.get("back_abs") or "")
+
+            if t2_ver.get("has_ref") and float(t2_ver.get("sim", 0.0)) >= vis_confirm_thresh:
+                t_tag = f"T2_VisualConfirmed({t2_ver['sim']:.2f})"
+                cur_reasons = f"{cur_reasons}+{t_tag}".strip("+")
+                if log_cb:
+                    log_cb(f"    🔵 [Tier 2 Visual Confirm] #{cn_s} {p_n} (OCR {cur_score} -> Vis {id_sim:.3f} via {t2_ver.get('source','')})")
+            else:
+                if log_cb:
+                    log_cb(
+                        f"    🟠 [Tier 3 Re-Read + Front OCR] OCR {cur_score} failed Tier 2 visual check "
+                        f"(sim={t2_ver.get('sim', 0.0):.3f}) on #{cn_s} {p_n} — running enhanced back + front OCR..."
+                    )
+                f_rev = True
+                r_reasons.append("low_vis_sim" if t2_ver.get("has_ref") else "tier3_reread")
+                t_3_0 = time.perf_counter()
+                if enh_bundle_cached is None:
+                    enh_bundle_cached = _extract_enhanced_back_and_front_ocr(
+                        front_img, back_oriented, front_box, back_box, working_ocr_bundle
+                    )
+                t3_row, t3_score, t3_reasons, t3_years = _match_pool_with_cascade(
+                    enh_bundle_cached,
+                    cand_df,
+                    par_map_use,
+                    use_recency_cascade=use_recency,
+                    locked_set_use=locked_set_use,
+                    locked_sub_use=locked_sub_use,
+                )
+                if t3_years:
+                    init_years = t3_years
+
+                if t3_row is not None:
+                    t3_set, t3_cn, t3_plr, t3_tm, t3_attr, t3_subs = _unpack_row_from(t3_row, par_map_use, locked_set_use)
+                    t3_sub_chk = _pick_identity_verify_subset(t3_set, t3_subs, locked_sub_use)
+                    t3_ver = _cached_verify(t3_set, t3_sub_chk, t3_cn)
+                    if (t3_ver.get("has_ref") and float(t3_ver.get("sim", 0.0)) >= vis_confirm_thresh) or (
+                        t3_score >= top_tier_thresh and (not t3_ver.get("has_ref") or float(t3_ver.get("sim", 0.0)) >= vis_confirm_thresh)
+                    ):
+                        s_n, cn_s, p_n, t_n, a_s, v_subs = t3_set, t3_cn, t3_plr, t3_tm, t3_attr, t3_subs
+                        cur_row = t3_row
+                        cur_score = max(cur_score, t3_score)
+                        if t3_ver.get("has_ref"):
+                            id_sim = float(t3_ver.get("sim", 0.0))
+                            m_front = t3_ver.get("front_rel", "") or m_front
+                            m_back = t3_ver.get("back_rel", "") or m_back
+                            orig_src = str(t3_ver.get("origin_source") or t3_ver.get("source") or "")
+                            orig_back_abs = str(t3_ver.get("back_abs") or "")
+                        t_tag = f"T3_ReRead+FrontOCR({id_sim:.2f})" if id_sim > 0 else "T3_ReRead+FrontOCR"
+                        cur_reasons = f"{t3_reasons}+{t_tag}".strip("+")
+                        t3_conf = True
+                        if log_cb:
+                            log_cb(f"    ✅ [Tier 3 Recovered] #{cn_s} {p_n} (OCR {cur_score}, Vis {id_sim:.3f}) [Flagged for Review]")
+                    elif t3_score > cur_score + 15:
+                        s_n, cn_s, p_n, t_n, a_s, v_subs = t3_set, t3_cn, t3_plr, t3_tm, t3_attr, t3_subs
+                        cur_row = t3_row
+                        cur_score = t3_score
+                        if t3_ver.get("has_ref"):
+                            id_sim = float(t3_ver.get("sim", 0.0))
+                            m_front = t3_ver.get("front_rel", "") or m_front
+                            m_back = t3_ver.get("back_rel", "") or m_back
+                            orig_src = str(t3_ver.get("origin_source") or t3_ver.get("source") or "")
+                            orig_back_abs = str(t3_ver.get("back_abs") or "")
+                        t_tag = f"T3_Attempt({id_sim:.2f})" if id_sim > 0 else "T3_Attempt"
+                        cur_reasons = f"{t3_reasons}+T3_Attempt".strip("+")
+                    else:
+                        if t3_ver.get("has_ref") and id_sim <= 0.0 and t3_cn == cn_s:
+                            id_sim = float(t3_ver.get("sim", 0.0))
+                            m_front = t3_ver.get("front_rel", "") or m_front
+                            m_back = t3_ver.get("back_rel", "") or m_back
+                            orig_src = str(t3_ver.get("origin_source") or t3_ver.get("source") or "")
+                            orig_back_abs = str(t3_ver.get("back_abs") or "")
+                        t_tag = f"T3_Unconfirmed({id_sim:.2f})" if id_sim > 0 else "T3_Unconfirmed"
+
+                    # Cap 1,200-image Tier-4 visual sweep when initial OCR & Tier-3 lock the exact same card
+                    # with reasonable visual similarity (>=0.62), while STILL allowing Tier 5 CardSight fallback!
+                    if (
+                        not t3_conf
+                        and cur_row is not None
+                        and cn_s != "0"
+                        and canonical_set_key(t3_set) == canonical_set_key(s_n)
+                        and norm(t3_cn) == norm(cn_s)
+                        and max(cur_score, t3_score) >= 165
+                        and id_sim >= 0.62
+                    ):
+                        t3_locked_same = True
+                        cur_reasons = f"{cur_reasons}+T3_OCRLockedSkipT4".strip("+")
+                else:
+                    t_tag = "T3_Unconfirmed"
+
+                dt_3 = time.perf_counter() - t_3_0
+                phase_timings["t3_ocr"] = round(phase_timings["t3_ocr"] + dt_3, 3)
+                phase_timings["t3_ocr_s"] = round(phase_timings["t3_ocr_s"] + dt_3, 6)
+
+                # TIER 4: Constrained Full-Set / Catalog Visual Search (sport + recency tier + scope_filters)
+                if not t3_conf and not t3_locked_same and cand_df is not None and not cand_df.empty:
+                    t_4_0 = time.perf_counter()
+                    t4_res = None
+                    if use_recency:
+                        t4_year_tiers: list[Optional[set[int]]] = [
+                            {2026},
+                            {2025},
+                            set(range(2020, 2025)),
+                            None,
+                        ]
+                        if init_years:
+                            t4_year_tiers = [init_years] + [yt for yt in t4_year_tiers if yt != init_years]
+                    else:
+                        t4_year_tiers = [None]
+
+                    for yt_filter in t4_year_tiers:
+                        t4_res = _search_set_visually(
+                            front_img=front_img,
+                            front_box=front_box,
+                            back_img=back_oriented,
+                            back_box=back_box,
+                            set_name=s_n,
+                            preferred_subset=locked_sub_use or "Base",
+                            active_root_df=cand_df,
+                            parallels_map=par_map_use,
+                            template_catalog=template_catalog,
+                            reviewed_by_card=reviewed_by_card,
+                            batch_visual_memory=batch_visual_memory,
+                            log_cb=log_cb,
+                            scan_front_desc=scan_front_desc,
+                            front_id_crop_img=scan_front_crop,
+                            back_id_crop_img=scan_back_crop,
+                            detected_sport=detected_sport if detected_sport_conf >= 0.55 else "",
+                            allowed_recency_years=yt_filter,
+                            scope_filters=scope_rules_use,
+                        )
+                        if t4_res is not None or not use_recency:
+                            break
+
+                    dt_4 = time.perf_counter() - t_4_0
+                    phase_timings["t4_vis"] = round(phase_timings["t4_vis"] + dt_4, 3)
+                    phase_timings["t4_vis_s"] = round(phase_timings["t4_vis_s"] + dt_4, 6)
+                    if t4_res is not None:
+                        s_n = t4_res["Set"]
+                        cn_s = t4_res["Card_Number"]
+                        p_n = t4_res["Player"]
+                        t_n = t4_res["Team"]
+                        a_s = t4_res["Attributes"]
+                        v_subs = t4_res["valid_subsets"]
+                        id_sim = float(t4_res["sim"])
+                        m_front = t4_res.get("front_rel", "")
+                        m_back = t4_res.get("back_rel", "")
+                        orig_src = str(t4_res.get("source") or "Tier4_Visual")
+                        t_tag = f"T4_SetVisual({id_sim:.2f})"
+                        cur_reasons = f"{cur_reasons}+{t_tag}".strip("+")
+                        t4_conf = True
+                        # Remove earlier candidate's low_vis_sim if Tier 4 visually confirmed a new card >= 0.75
+                        if id_sim >= vis_confirm_thresh and "low_vis_sim" in r_reasons:
+                            r_reasons = [r for r in r_reasons if r != "low_vis_sim"]
+                            if "tier4_visual" not in r_reasons:
+                                r_reasons.append("tier4_visual")
+
+        is_confident = bool(
+            cur_row is not None
+            and cn_s != "0"
+            and p_n != "Unknown Player"
+            and (
+                (t_tag == "T1_OCR_Lock" and not (0.0 < id_sim < t1_low_vis_flag))
+                or str(t_tag).startswith("T2_VisualConfirmed")
+                or t3_conf
+                or t4_conf
+            )
+        )
+        return {
+            "matched_row": cur_row,
+            "set_name": s_n,
+            "cnum_str": cn_s,
+            "player_name": p_n,
+            "team_name": t_n,
+            "attr_str": a_s,
+            "valid_subsets": v_subs,
+            "ocr_score": cur_score,
+            "ocr_reasons": cur_reasons,
+            "tier_tag": t_tag,
+            "force_needs_review": f_rev,
+            "review_reasons": r_reasons,
+            "id_vis_sim": id_sim,
+            "matched_tmpl_front": m_front,
+            "matched_tmpl_back": m_back,
+            "origin_source": orig_src,
+            "origin_back_abs": orig_back_abs,
+            "t3_confirmed": t3_conf,
+            "t4_confirmed": t4_conf,
+            "is_confident": is_confident,
+        }
+
+    pass1 = _run_tier1_to_tier4(
+        init_row=matched_row,
+        init_score=ocr_score,
+        init_reasons=ocr_reasons,
+        init_years=active_recency_years,
+        cand_df=work_root_df,
+        par_map_use=work_parallels_map,
+        use_recency=use_initial_recency,
+        scope_rules_use=explicit_scope_rules if has_explicit_scope else None,
+        locked_set_use=clean_locked_set,
+        locked_sub_use=clean_locked_subset,
+    )
+
+    outside_scope_filter = False
+    active_pass = pass1
+
+    # Escape Hatch: if scoped filter failed visual + OCR confidence (stray out-of-scope card in stack),
+    # flag `outside_scope_filter = True` and fall back to Newest-First Recency Cascade on `full_root_df`!
+    if has_explicit_scope and not pass1["is_confident"]:
+        outside_scope_filter = True
+        if allow_scope_escape_hatch and clean_full_df is not None and not clean_full_df.empty:
+            esc_row, esc_score, esc_reasons, esc_years = _match_pool_with_cascade(
+                working_ocr_bundle,
+                clean_full_df,
+                base_parallels_map,
+                use_recency_cascade=True,
+                locked_set_use="",
+                locked_sub_use="",
+            )
+            esc_pass = _run_tier1_to_tier4(
+                init_row=esc_row,
+                init_score=esc_score,
+                init_reasons=f"{esc_reasons}+ScopeEscapeHatch".strip("+"),
+                init_years=esc_years,
+                cand_df=clean_full_df,
+                par_map_use=base_parallels_map,
+                use_recency=True,
+                scope_rules_use=None,
+                locked_set_use="",
+                locked_sub_use="",
+            )
+            if esc_pass["is_confident"] or esc_pass["ocr_score"] > pass1["ocr_score"] or pass1["cnum_str"] == "0":
+                active_pass = esc_pass
+                work_parallels_map = base_parallels_map
+
+    set_name = active_pass["set_name"]
+    cnum_str = active_pass["cnum_str"]
+    player_name = active_pass["player_name"]
+    team_name = active_pass["team_name"]
+    attr_str = active_pass["attr_str"]
+    valid_subsets = list(active_pass["valid_subsets"] or ["Base"])
+    ocr_score = int(active_pass["ocr_score"])
+    ocr_reasons = active_pass["ocr_reasons"]
+    tier_tag = active_pass["tier_tag"]
+    force_needs_review = bool(active_pass["force_needs_review"])
+    review_reasons = list(active_pass["review_reasons"])
+    confirmed_vis_sim = float(active_pass["id_vis_sim"])
+    matched_tmpl_front = active_pass["matched_tmpl_front"]
+    matched_tmpl_back = active_pass["matched_tmpl_back"]
+    origin_source = active_pass["origin_source"]
+    origin_back_abs = active_pass["origin_back_abs"]
+    t3_confirmed = bool(active_pass["t3_confirmed"])
+    t4_confirmed = bool(active_pass["t4_confirmed"])
     top3_str = ""
     is_ambig = False
+    t5_skip_reason = "confirmed_prior_tier"
 
-    back_ocr_blob = norm(" ".join(ocr_bundle.get("full_lines", []) + ocr_bundle.get("ricoh_0deg", [])))
-    detected_cmp_code = _extract_cmp_code_from_blob(back_ocr_blob)
-    learned_cmp_entry = _load_learned_cmp_map().get(detected_cmp_code, {}) if detected_cmp_code else {}
-    cmp_hint_sub = str(learned_cmp_entry.get("subset") or "") if (learned_cmp_entry and canonical_set_key(learned_cmp_entry.get("set", "")) == canonical_set_key(set_name)) else ""
-    t1_low_vis_flag = float(RUNTIME_CONFIG.get("t1_base_low_vis_flag_threshold", 0.75))
+    if outside_scope_filter:
+        force_needs_review = True
+        if "outside_scope_filter" not in review_reasons:
+            review_reasons.insert(0, "outside_scope_filter")
 
-    # ------------------------------------------------------------------
-    # TIER 1 vs TIER 2..5 WATERFALL
-    # ------------------------------------------------------------------
-    t_t12_start = time.perf_counter()
-    if matched_row is not None and ocr_score >= top_tier_thresh:
-        tier_tag = "T1_OCR_Lock"
-        ocr_reasons = f"{ocr_reasons}+T1_OCR_Lock".strip("+")
-        if card_geom["is_mini"] and not clean_locked_subset:
-            mini_def_sub = next((s for s in valid_subsets if _is_ordinary_mini_subset(s, set_name)), None) or next(
-                (s for s in valid_subsets if _is_unframed_mini_subset(s, set_name, template_catalog)), None
-            )
-            t1_sub_check = mini_def_sub or (valid_subsets[0] if valid_subsets else "Base")
-        elif clean_locked_subset:
-            t1_sub_check = clean_locked_subset
-        else:
-            # Always prefer "Base" for Tier-1 visual confirmation when Base is a valid subset
-            # (prevents comparing a Base card against an alphabetical parallel like "Aqua Holo Foil"!)
-            base_opt_t1 = next((s for s in (valid_subsets or []) if canonical_subset_key(s, set_name) == "BASE"), None)
-            t1_sub_check = base_opt_t1 or (valid_subsets[0] if valid_subsets else "Base")
-        if cnum_str != "0":
-            t1_ver = _verify_candidate_whole_image(
-                scan_front_crop, scan_back_crop, set_name, t1_sub_check, cnum_str,
-                template_catalog, reviewed_by_card, batch_visual_memory=batch_visual_memory,
-                scan_front_desc=scan_front_desc, scan_back_desc=scan_back_desc,
-            )
-            if t1_ver.get("has_ref"):
-                confirmed_vis_sim = t1_ver["sim"]
-                matched_tmpl_front = t1_ver.get("front_rel", "")
-                matched_tmpl_back = t1_ver.get("back_rel", "")
-        phase_timings["t1_t2"] = round(time.perf_counter() - t_t12_start, 3)
-    else:
-        # TIER 2: Direct Whole-Image Confirmation against reference images of the OCR candidate
-        if card_geom["is_mini"] and not clean_locked_subset:
-            mini_t2_sub = next((s for s in valid_subsets if _is_ordinary_mini_subset(s, set_name)), None) or next(
-                (s for s in valid_subsets if _is_unframed_mini_subset(s, set_name, template_catalog)), None
-            )
-            target_sub_check = mini_t2_sub or (valid_subsets[0] if valid_subsets else "Base")
-        elif clean_locked_subset:
-            target_sub_check = clean_locked_subset
-        else:
-            # Always prefer "Base" for Tier-2 visual confirmation when Base is a valid subset
-            base_opt_t2 = next((s for s in (valid_subsets or []) if canonical_subset_key(s, set_name) == "BASE"), None)
-            target_sub_check = base_opt_t2 or (valid_subsets[0] if valid_subsets else "Base")
-        t2_ver = (
-            _verify_candidate_whole_image(
-                scan_front_crop, scan_back_crop, set_name, target_sub_check, cnum_str,
-                template_catalog, reviewed_by_card, batch_visual_memory=batch_visual_memory,
-                scan_front_desc=scan_front_desc, scan_back_desc=scan_back_desc,
-            )
-            if (matched_row is not None and cnum_str != "0")
-            else {"has_ref": False, "sim": 0.0}
+    # TIER 5: Still Unconfirmed -> CardSightAI Fallback (never blocked by `t3_same_card_locked`!)
+    is_prior_confirmed = (
+        tier_tag == "T1_OCR_Lock"
+        or str(tier_tag).startswith("T2_VisualConfirmed")
+        or t3_confirmed
+        or t4_confirmed
+    )
+    if not is_prior_confirmed:
+        t5_skip_box: dict[str, str] = {}
+        t_t5_start = time.perf_counter()
+        t5_df_pool = clean_full_df if (outside_scope_filter and allow_scope_escape_hatch) else work_root_df
+        t5_par_pool = base_parallels_map if (outside_scope_filter and allow_scope_escape_hatch) else work_parallels_map
+        cs_res = identify_card_with_cardsight_fallback(
+            front_img=front_img,
+            front_box=front_box,
+            root_df=t5_df_pool,
+            parallels_map=t5_par_pool,
+            locked_set="" if outside_scope_filter else clean_locked_set,
+            skip_reason_out=t5_skip_box,
         )
-        phase_timings["t1_t2"] = round(time.perf_counter() - t_t12_start, 3)
-
-        # ALWAYS preserve the measured visual score & reference paths when a reference image exists (even if < 75%!)
-        if t2_ver.get("has_ref"):
-            confirmed_vis_sim = float(t2_ver.get("sim", 0.0))
-            matched_tmpl_front = t2_ver.get("front_rel", "") or matched_tmpl_front
-            matched_tmpl_back = t2_ver.get("back_rel", "") or matched_tmpl_back
-
-        if t2_ver.get("has_ref") and t2_ver.get("sim", 0.0) >= vis_confirm_thresh:
-            tier_tag = f"T2_VisualConfirmed({t2_ver['sim']:.2f})"
-            ocr_reasons = f"{ocr_reasons}+{tier_tag}".strip("+")
-            if log_cb:
-                log_cb(f"    🔵 [Tier 2 Visual Confirm] #{cnum_str} {player_name} (OCR {ocr_score} -> Vis {confirmed_vis_sim:.3f} via {t2_ver.get('source','')})")
+        dt_t5 = time.perf_counter() - t_t5_start
+        phase_timings["t5_cs"] = round(dt_t5, 6)
+        phase_timings["t5_cs_s"] = round(dt_t5, 6)
+        t5_skip_reason = str(t5_skip_box.get("reason") or "")
+        if cs_res is not None:
+            set_name = cs_res["Set"]
+            cnum_str = cs_res["Card_Number"]
+            player_name = cs_res["Player"]
+            team_name = cs_res["Team"]
+            attr_str = cs_res["Attributes"]
+            valid_subsets = cs_res["valid_subsets"]
+            tier_tag = "T5_CardSightAI"
+            ocr_reasons = f"{ocr_reasons}+T5_CardSightAI".strip("+")
+            if cnum_str != "0":
+                t5_ver = _cached_verify(
+                    set_name,
+                    clean_locked_subset or (valid_subsets[0] if valid_subsets else "Base"),
+                    cnum_str,
+                )
+                if t5_ver.get("has_ref"):
+                    confirmed_vis_sim = float(t5_ver.get("sim", 0.0))
+                    matched_tmpl_front = t5_ver.get("front_rel", "") or matched_tmpl_front
+                    matched_tmpl_back = t5_ver.get("back_rel", "") or matched_tmpl_back
+                    origin_source = str(t5_ver.get("origin_source") or t5_ver.get("source") or origin_source)
+                    origin_back_abs = str(t5_ver.get("back_abs") or origin_back_abs)
         else:
-            # TIER 3: Failed Tier 2 -> Enhanced Back Re-Read + Front OCR (ALWAYS flagged for review!)
-            if log_cb:
-                log_cb(
-                    f"    🟠 [Tier 3 Re-Read + Front OCR] OCR {ocr_score} failed Tier 2 visual check "
-                    f"(sim={t2_ver.get('sim', 0.0):.3f}) on #{cnum_str} {player_name} — running enhanced back + front OCR..."
-                )
-            force_needs_review = True
-            review_reasons.append("low_vis_sim" if t2_ver.get("has_ref") else "tier3_reread")
-            t_t3_start = time.perf_counter()
-            enh_bundle = _extract_enhanced_back_and_front_ocr(front_img, back_oriented, front_box, back_box, ocr_bundle)
-            t3_row, t3_score, t3_reasons = match_card_identity(enh_bundle, active_root_df)
-            t3_confirmed = False
-            t3_same_card_locked = False
+            tier_tag = "T5_Unconfirmed"
+            is_ambig = True
+            if "unconfirmed" not in review_reasons:
+                review_reasons.append("unconfirmed")
+            if t5_skip_reason:
+                ocr_reasons = f"{ocr_reasons}+T5Skip({t5_skip_reason})".strip("+")
 
-            if t3_row is not None:
-                t3_set, t3_cn, t3_plr, t3_tm, t3_attr, t3_subs = _unpack_row(t3_row)
-                if clean_locked_subset:
-                    t3_sub_check = clean_locked_subset
-                else:
-                    base_opt_t3 = next((s for s in (t3_subs or []) if canonical_subset_key(s, t3_set) == "BASE"), None)
-                    t3_sub_check = base_opt_t3 or (t3_subs[0] if t3_subs else "Base")
-                t3_ver = _verify_candidate_whole_image(
-                    scan_front_crop, scan_back_crop, t3_set, t3_sub_check, t3_cn,
-                    template_catalog, reviewed_by_card, batch_visual_memory=batch_visual_memory,
-                    scan_front_desc=scan_front_desc, scan_back_desc=scan_back_desc,
-                )
-                if (t3_ver.get("has_ref") and t3_ver.get("sim", 0.0) >= vis_confirm_thresh) or (
-                    t3_score >= top_tier_thresh and (not t3_ver.get("has_ref") or t3_ver.get("sim", 0.0) >= vis_confirm_thresh)
-                ):
-                    set_name, cnum_str, player_name, team_name, attr_str, valid_subsets = t3_set, t3_cn, t3_plr, t3_tm, t3_attr, t3_subs
-                    matched_row = t3_row
-                    ocr_score = max(ocr_score, t3_score)
-                    if t3_ver.get("has_ref"):
-                        confirmed_vis_sim = float(t3_ver.get("sim", 0.0))
-                        matched_tmpl_front = t3_ver.get("front_rel", "") or matched_tmpl_front
-                        matched_tmpl_back = t3_ver.get("back_rel", "") or matched_tmpl_back
-                    tier_tag = f"T3_ReRead+FrontOCR({confirmed_vis_sim:.2f})" if confirmed_vis_sim > 0 else "T3_ReRead+FrontOCR"
-                    ocr_reasons = f"{t3_reasons}+{tier_tag}".strip("+")
-                    t3_confirmed = True
-                    if log_cb:
-                        log_cb(f"    ✅ [Tier 3 Recovered] #{cnum_str} {player_name} (OCR {ocr_score}, Vis {confirmed_vis_sim:.3f}) [Flagged for Review]")
-                elif t3_score > ocr_score + 15:
-                    # Keep improved Tier 3 guess AND its visual score before trying Tier 4
-                    set_name, cnum_str, player_name, team_name, attr_str, valid_subsets = t3_set, t3_cn, t3_plr, t3_tm, t3_attr, t3_subs
-                    matched_row = t3_row
-                    ocr_score = t3_score
-                    if t3_ver.get("has_ref"):
-                        confirmed_vis_sim = float(t3_ver.get("sim", 0.0))
-                        matched_tmpl_front = t3_ver.get("front_rel", "") or matched_tmpl_front
-                        matched_tmpl_back = t3_ver.get("back_rel", "") or matched_tmpl_back
-                    ocr_reasons = f"{t3_reasons}+T3_Attempt".strip("+")
-                elif t3_ver.get("has_ref") and confirmed_vis_sim <= 0.0 and t3_cn == cnum_str:
-                    confirmed_vis_sim = float(t3_ver.get("sim", 0.0))
-                    matched_tmpl_front = t3_ver.get("front_rel", "") or matched_tmpl_front
-                    matched_tmpl_back = t3_ver.get("back_rel", "") or matched_tmpl_back
-
-                # If both initial OCR and Tier 3 Re-Read independently lock the exact same card
-                # with strong OCR (>=165) and reasonable visual similarity (>=0.55), cap worst-case
-                # Tier 4 1,200-image sweep & Tier 5 CardSight network call.
-                if (
-                    not t3_confirmed
-                    and matched_row is not None
-                    and cnum_str != "0"
-                    and canonical_set_key(t3_set) == canonical_set_key(set_name)
-                    and norm(t3_cn) == norm(cnum_str)
-                    and max(ocr_score, t3_score) >= 165
-                    and confirmed_vis_sim >= 0.55
-                ):
-                    t3_same_card_locked = True
-                    ocr_reasons = f"{ocr_reasons}+T3_OCRLockedSkipT4".strip("+")
-            phase_timings["t3_ocr"] = round(time.perf_counter() - t_t3_start, 3)
-
-            # TIER 4: Still Unconfirmed -> Full-Set Visual Search (Batch + _My_Collection + Reference_Library)
-            t4_confirmed = False
-            if not t3_confirmed and not t3_same_card_locked:
-                t_t4_start = time.perf_counter()
-                t4_res = _search_set_visually(
-                    front_img=front_img,
-                    front_box=front_box,
-                    back_img=back_oriented,
-                    back_box=back_box,
-                    set_name=set_name,
-                    preferred_subset=clean_locked_subset or "Base",
-                    active_root_df=active_root_df,
-                    parallels_map=parallels_map,
-                    template_catalog=template_catalog,
-                    reviewed_by_card=reviewed_by_card,
-                    batch_visual_memory=batch_visual_memory,
-                    log_cb=log_cb,
-                    scan_front_desc=scan_front_desc,
-                    front_id_crop_img=scan_front_crop,
-                    back_id_crop_img=scan_back_crop,
-                )
-                phase_timings["t4_vis"] = round(time.perf_counter() - t_t4_start, 3)
-                if t4_res is not None:
-                    set_name = t4_res["Set"]
-                    cnum_str = t4_res["Card_Number"]
-                    player_name = t4_res["Player"]
-                    team_name = t4_res["Team"]
-                    attr_str = t4_res["Attributes"]
-                    valid_subsets = t4_res["valid_subsets"]
-                    confirmed_vis_sim = t4_res["sim"]
-                    matched_tmpl_front = t4_res.get("front_rel", "")
-                    matched_tmpl_back = t4_res.get("back_rel", "")
-                    tier_tag = f"T4_SetVisual({confirmed_vis_sim:.2f})"
-                    ocr_reasons = f"{ocr_reasons}+{tier_tag}".strip("+")
-                    t4_confirmed = True
-
-            # TIER 5: Still Unconfirmed -> CardSightAI Fallback
-            if not t3_confirmed and not t4_confirmed and not t3_same_card_locked:
-                t_t5_start = time.perf_counter()
-                cs_res = identify_card_with_cardsight_fallback(
-                    front_img=front_img,
-                    front_box=front_box,
-                    root_df=active_root_df,
-                    parallels_map=parallels_map,
-                    locked_set=clean_locked_set,
-                )
-                phase_timings["t5_cs"] = round(time.perf_counter() - t_t5_start, 3)
-                if cs_res is not None:
-                    set_name = cs_res["Set"]
-                    cnum_str = cs_res["Card_Number"]
-                    player_name = cs_res["Player"]
-                    team_name = cs_res["Team"]
-                    attr_str = cs_res["Attributes"]
-                    valid_subsets = cs_res["valid_subsets"]
-                    tier_tag = "T5_CardSightAI"
-                    ocr_reasons = f"{ocr_reasons}+T5_CardSightAI".strip("+")
-                    if cnum_str != "0":
-                        t5_ver = _verify_candidate_whole_image(
-                            scan_front_crop, scan_back_crop, set_name, clean_locked_subset or (valid_subsets[0] if valid_subsets else "Base"),
-                            cnum_str, template_catalog, reviewed_by_card, batch_visual_memory=batch_visual_memory,
-                            scan_front_desc=scan_front_desc, scan_back_desc=scan_back_desc,
-                        )
-                        if t5_ver.get("has_ref"):
-                            confirmed_vis_sim = float(t5_ver.get("sim", 0.0))
-                            matched_tmpl_front = t5_ver.get("front_rel", "") or matched_tmpl_front
-                            matched_tmpl_back = t5_ver.get("back_rel", "") or matched_tmpl_back
-                else:
-                    tier_tag = "T5_Unconfirmed"
-                    is_ambig = True
-                    review_reasons.append("unconfirmed")
+    cmp_hint_sub = (
+        str(learned_cmp_entry.get("subset") or "")
+        if (learned_cmp_entry and canonical_set_key(str(learned_cmp_entry.get("set") or "")) == canonical_set_key(set_name))
+        else ""
+    )
 
     # ------------------------------------------------------------------
     # SUBSET / PARALLEL MATCHING & MANDATORY VISUAL VALIDATION TOURNAMENT
+    # (Strictly separating `id_vis_sim` from `parallel_conf`!)
     # ------------------------------------------------------------------
     t_par_start = time.perf_counter()
-    is_locked_base = bool(clean_locked_subset and canonical_subset_key(clean_locked_subset, set_name) == "BASE")
+    parallel_conf: Optional[float] = None
+    eff_locked_sub = "" if outside_scope_filter else clean_locked_subset
+    is_locked_base = bool(eff_locked_sub and canonical_subset_key(eff_locked_sub, set_name) == "BASE")
+
     if is_locked_base:
-        chosen_sub = clean_locked_subset
-        tmpl_sim = confirmed_vis_sim if confirmed_vis_sim > 0 else 0.0
-        top3_str = f"{clean_locked_subset}({tmpl_sim:.3f} [{tier_tag}])" if confirmed_vis_sim > 0 else f"{clean_locked_subset}(Locked - NoRef)"
+        chosen_sub = eff_locked_sub
+        top3_str = (
+            f"{eff_locked_sub}({confirmed_vis_sim:.3f} [{tier_tag}])"
+            if confirmed_vis_sim > 0
+            else f"{eff_locked_sub}(Locked - NoRef)"
+        )
         if not matched_tmpl_front:
             s_tmpls_lk = template_catalog.get(canonical_set_key(set_name), {})
             n_cn_lk = norm(cnum_str)
@@ -8470,21 +9842,23 @@ def identify_and_verify_card_pipeline(
                             matched_tmpl_front = _format_rel_template_ref(Path(fp_lk), REFERENCE_TEMPLATES_DIR, REVIEWED_CARDS_DIR)
                         if bp_lk:
                             matched_tmpl_back = _format_rel_template_ref(Path(bp_lk), REFERENCE_TEMPLATES_DIR, REVIEWED_CARDS_DIR)
+                            if not origin_back_abs:
+                                origin_back_abs = str(bp_lk)
                         break
     else:
-        if clean_locked_subset:
-            chosen_sub = clean_locked_subset
-            tmpl_sim = confirmed_vis_sim if confirmed_vis_sim > 0 else 0.0
-            top3_str = f"{clean_locked_subset}(PreSelected)"
+        mf_src_lbl = "Prior"
+        if eff_locked_sub:
+            chosen_sub = eff_locked_sub
+            top3_str = f"{eff_locked_sub}(PreSelected)"
         else:
             (
                 chosen_sub,
-                tmpl_sim,
+                mf_raw_sim,
                 top3_str,
                 is_ambig_m,
                 _,
                 _,
-                _,
+                mf_src_lbl,
                 mf_rel,
                 mb_rel,
             ) = match_front_to_templates(
@@ -8498,13 +9872,18 @@ def identify_and_verify_card_pipeline(
                 reviewed_by_card=reviewed_by_card,
                 reviewed_parallels=reviewed_parallels,
                 parallel_heavy_mode=parallel_heavy_mode,
+                cmp_hint_subset=cmp_hint_sub or None,
                 stamped_print_run=stamped_pr,
                 back_img=back_oriented,
                 back_box=back_box,
                 front_id_crop_img=scan_front_crop,
                 back_id_crop_img=scan_back_crop,
                 card_size_override=card_size_override,
+                batch_dominant_subset_canon=batch_dom_sub_canon,
             )
+            # Never record the 0.72 `Prior` fallback as measured similarity!
+            if mf_src_lbl not in ("Prior", "DefaultBase") and mf_raw_sim > 0:
+                parallel_conf = round(float(mf_raw_sim), 4)
             if is_ambig_m:
                 is_ambig = True
             if mf_rel:
@@ -8512,13 +9891,38 @@ def identify_and_verify_card_pipeline(
             if mb_rel:
                 matched_tmpl_back = mb_rel
 
-        is_non_base_card = canonical_subset_key(chosen_sub, set_name) != "BASE"
+        has_base_in_valid = any(canonical_subset_key(s, set_name) == "BASE" for s in (valid_subsets or []))
+        is_insert_family_card = not has_base_in_valid
+        canon_ins_root_card: Optional[str] = None
+        if is_insert_family_card:
+            canon_ins_root_card = next((s for s in valid_subsets if s in (ordinary_roots or set())), None)
+            if canon_ins_root_card is None:
+                try:
+                    from Core.parallel_inference import detect_canonical_insert_root
+
+                    canon_ins_root_card = detect_canonical_insert_root(valid_subsets)
+                except Exception:
+                    canon_ins_root_card = None
+
+        is_non_root_card = (
+            canonical_subset_key(chosen_sub, set_name) != "BASE"
+            and not (
+                canon_ins_root_card
+                and canonical_subset_key(chosen_sub, set_name) == canonical_subset_key(canon_ins_root_card, set_name)
+            )
+        )
         has_mini_or_ag_subs = any(
             _is_unframed_mini_subset(s, set_name, template_catalog) or _is_ag_back_subset(s) or _is_brooklyn_back_subset(s)
             for s in (valid_subsets or [])
         )
         bdr_probe = (
-            score_border_ring_parallel(scan_front_crop, subset_name="Base", scan_already_cropped=True)
+            score_border_ring_parallel(
+                scan_front_crop,
+                subset_name=canon_ins_root_card or "Base",
+                scan_already_cropped=True,
+                is_insert_family=is_insert_family_card,
+                is_canonical_insert_root=is_insert_family_card,
+            )
             if len(valid_subsets) > 1
             else {"is_colored_border": False}
         )
@@ -8526,8 +9930,8 @@ def identify_and_verify_card_pipeline(
         # Check Back & existing Front OCR for stamped serial numbers BEFORE deciding parallel tournament
         pre_sn_denom = stamped_pr or extract_stamped_serial_print_run(
             front_img,
-            ocr_bundle.get("full_lines", []),
-            front_ocr_lines=ocr_bundle.get("header_norm", []),
+            working_ocr_bundle.get("full_lines", []),
+            front_ocr_lines=working_ocr_bundle.get("header_norm", []),
             scan_front_for_stamp=False,
         )
         has_numbered_valid_sub = any(
@@ -8542,11 +9946,10 @@ def identify_and_verify_card_pipeline(
             for s_chk in (valid_subsets or [])
         )
 
-        # ALWAYS run the Parallel / Mini / Back Verification Tournament on physical Minis, A&G Back, colored borders, or stamped serials!
         should_run_par_verify = (
             len(valid_subsets) >= 1
             and (
-                is_non_base_card
+                is_non_root_card
                 or bool(bdr_probe.get("is_colored_border") and len(valid_subsets) > 1)
                 or bool(pre_sn_denom and has_numbered_valid_sub)
                 or (card_geom["is_mini"] and has_mini_or_ag_subs)
@@ -8554,13 +9957,13 @@ def identify_and_verify_card_pipeline(
             )
         )
 
-        # Scan Front stamp zones too when a parallel with a checklist print run is in play
         effective_stamped_pr = pre_sn_denom
         if should_run_par_verify and not effective_stamped_pr and has_numbered_valid_sub:
             effective_stamped_pr = extract_stamped_serial_print_run(
-                front_img, ocr_bundle.get("full_lines", []), scan_front_for_stamp=True
+                front_img, working_ocr_bundle.get("full_lines", []), scan_front_for_stamp=True
             )
 
+        par_res = None
         if should_run_par_verify:
             par_res = verify_and_correct_parallel_match(
                 front_img=front_img,
@@ -8585,81 +9988,204 @@ def identify_and_verify_card_pipeline(
                 front_id_crop_img=scan_front_crop,
                 back_id_crop_img=scan_back_crop,
                 card_size_override=card_size_override,
+                batch_dominant_subset_canon=batch_dom_sub_canon,
             )
+
+            # Escape Hatch for stray excluded-Base cards inside a parallel-only set scope
+            # (e.g. Stadium Club `exclude_card_types: ["Base"]` stack containing a stray plain Base card!)
+            full_card_subs = list(
+                base_parallels_map.get((set_name, norm(cnum_str), norm(player_name)))
+                or base_parallels_map.get((set_name, cnum_str, player_name))
+                or []
+            )
+            if (
+                has_explicit_scope
+                and not outside_scope_filter
+                and len(full_card_subs) > len(valid_subsets)
+                and any(canonical_subset_key(fs, set_name) == "BASE" for fs in full_card_subs)
+                and not has_base_in_valid
+                and not bdr_probe.get("is_colored_border")
+                and not effective_stamped_pr
+                and (par_res["score"] <= 0.0 or par_res["is_ambiguous"])
+            ):
+                outside_scope_filter = True
+                force_needs_review = True
+                if "outside_scope_filter" not in review_reasons:
+                    review_reasons.insert(0, "outside_scope_filter")
+                if allow_scope_escape_hatch:
+                    valid_subsets = full_card_subs
+                    par_res = verify_and_correct_parallel_match(
+                        front_img=front_img,
+                        front_box=front_box,
+                        back_img=back_oriented,
+                        back_box=back_box,
+                        set_name=set_name,
+                        card_number=cnum_str,
+                        current_subset="Base",
+                        valid_subsets=valid_subsets,
+                        ordinary_roots=ordinary_roots,
+                        template_catalog=template_catalog,
+                        reviewed_by_card=reviewed_by_card,
+                        reviewed_parallels=reviewed_parallels,
+                        parallel_heavy_mode=parallel_heavy_mode,
+                        back_ocr_blob=back_ocr_blob,
+                        print_run_map=print_run_map,
+                        detected_serial_denom=effective_stamped_pr,
+                        card_attributes=attr_str,
+                        cmp_hint_subset=cmp_hint_sub,
+                        scan_front_desc=scan_front_desc,
+                        front_id_crop_img=scan_front_crop,
+                        back_id_crop_img=scan_back_crop,
+                        card_size_override=card_size_override,
+                        batch_dominant_subset_canon=batch_dom_sub_canon,
+                    )
+
             chosen_sub = par_res["subset"]
             if par_res["score"] > 0:
-                tmpl_sim = par_res["score"]
-            elif confirmed_vis_sim > 0 and canonical_subset_key(chosen_sub, set_name) == "BASE":
-                tmpl_sim = confirmed_vis_sim
+                parallel_conf = round(float(par_res["score"]), 4)
             top3_str = par_res["top3_str"]
             if par_res["front_rel"]:
                 matched_tmpl_front = par_res["front_rel"]
             if par_res["back_rel"]:
                 matched_tmpl_back = par_res["back_rel"]
             ocr_reasons = f"{ocr_reasons}+{par_res['note']}".strip("+")
-            if par_res["is_ambiguous"] and canonical_subset_key(chosen_sub, set_name) != "BASE":
+            is_chosen_root = (
+                canonical_subset_key(chosen_sub, set_name) == "BASE"
+                or (
+                    canon_ins_root_card is not None
+                    and canonical_subset_key(chosen_sub, set_name) == canonical_subset_key(canon_ins_root_card, set_name)
+                )
+            )
+            if par_res["is_ambiguous"] and not is_chosen_root:
                 is_ambig = True
                 force_needs_review = True
                 review_reasons.append("parallel_ambiguous")
-            elif canonical_subset_key(chosen_sub, set_name) == "BASE" and not force_needs_review:
+            elif is_chosen_root and not force_needs_review:
                 is_ambig = False
         else:
-            if confirmed_vis_sim > tmpl_sim:
-                tmpl_sim = confirmed_vis_sim
-            # T1_OCR_Lock & T2_VisualConfirmed Base Guard: do NOT flag high-confidence
-            # OCR-locked or Tier-2 visually-confirmed Base cards over minor parallel template margins
             is_confirmed_tier = (tier_tag == "T1_OCR_Lock") or str(tier_tag).startswith("T2_VisualConfirmed")
-            if is_confirmed_tier and canonical_subset_key(chosen_sub, set_name) == "BASE" and not force_needs_review:
+            is_chosen_root = (
+                canonical_subset_key(chosen_sub, set_name) == "BASE"
+                or (
+                    canon_ins_root_card is not None
+                    and canonical_subset_key(chosen_sub, set_name) == canonical_subset_key(canon_ins_root_card, set_name)
+                )
+            )
+            if is_confirmed_tier and is_chosen_root and not force_needs_review:
                 is_ambig = False
 
-    phase_timings["parallel"] = round(time.perf_counter() - t_par_start, 3)
+    dt_par = time.perf_counter() - t_par_start
+    phase_timings["parallel"] = round(dt_par, 3)
+    phase_timings["parallel_s"] = round(dt_par, 6)
 
-    # Evaluate final Visual Confidence threshold (< 75%) ONCE against the final chosen subset's actual visual score
-    if canonical_subset_key(chosen_sub, set_name) == "BASE" and confirmed_vis_sim > tmpl_sim:
-        tmpl_sim = confirmed_vis_sim
+    # STRICT SEPARATION OF `id_vis_sim` vs `parallel_conf`:
+    # `Template_Similarity` ALWAYS equals `id_vis_sim` whenever `id_vis_sim > 0`, and NEVER gets overwritten by 0.72!
+    id_vis_sim = round(float(confirmed_vis_sim), 4) if confirmed_vis_sim > 0.0 else 0.0
+    if id_vis_sim > 0.0:
+        tmpl_sim = id_vis_sim
+    elif parallel_conf is not None and parallel_conf > 0.0:
+        tmpl_sim = parallel_conf
+    else:
+        tmpl_sim = 0.0
+
     is_confirmed_tier_final = (tier_tag == "T1_OCR_Lock") or str(tier_tag).startswith("T2_VisualConfirmed")
+    is_final_base_or_ord = (
+        canonical_subset_key(chosen_sub, set_name) == "BASE"
+        or chosen_sub in (ordinary_roots or set())
+    )
     if tier_tag == "T1_OCR_Lock":
-        if 0.0 < tmpl_sim < t1_low_vis_flag:
+        if 0.0 < id_vis_sim < t1_low_vis_flag:
             force_needs_review = True
-            review_reasons.append("low_vis_sim")
+            if "low_vis_sim" not in review_reasons:
+                review_reasons.append("low_vis_sim")
             if "T1_LowVisWarn" not in ocr_reasons:
-                ocr_reasons = f"{ocr_reasons}+T1_LowVisWarn({tmpl_sim:.2f})"
-        elif canonical_subset_key(chosen_sub, set_name) == "BASE" and not is_ambig:
+                ocr_reasons = f"{ocr_reasons}+T1_LowVisWarn({id_vis_sim:.2f})"
+        elif is_final_base_or_ord and not is_ambig and not outside_scope_filter:
             force_needs_review = False
-    elif is_confirmed_tier_final and canonical_subset_key(chosen_sub, set_name) == "BASE" and not is_ambig:
-        if tmpl_sim >= vis_confirm_thresh or confirmed_vis_sim >= vis_confirm_thresh:
+    elif is_confirmed_tier_final and is_final_base_or_ord and not is_ambig and not outside_scope_filter:
+        if id_vis_sim >= vis_confirm_thresh:
             force_needs_review = False
+
+    # Never leave a stale `low_vis_sim` flag if final `id_vis_sim` >= 0.75
+    if id_vis_sim >= t1_low_vis_flag and "low_vis_sim" in review_reasons:
+        review_reasons = [r for r in review_reasons if r != "low_vis_sim"]
 
     if is_ambig and "parallel_ambiguous" not in review_reasons and "unconfirmed" not in review_reasons:
         review_reasons.append("parallel_ambiguous")
     if cnum_str == "0" or player_name == "Unknown Player":
         review_reasons.append("missing_identity")
 
-    needs_review = bool(force_needs_review or is_ambig or cnum_str == "0" or player_name == "Unknown Player")
+    needs_review = bool(
+        force_needs_review
+        or outside_scope_filter
+        or is_ambig
+        or cnum_str == "0"
+        or player_name == "Unknown Player"
+    )
     if needs_review and not review_reasons:
         review_reasons.append("needs_verification")
     review_reason_str = ",".join(dict.fromkeys(review_reasons)) if needs_review else ""
-    phase_timings["total"] = round(time.perf_counter() - t_id_start, 3)
 
-    # Annotate physical card format (Mini vs Std) in OCR_Signals for clear inspection in Batch Review & Deep-Dive
+    dt_total = time.perf_counter() - t_id_start
+    phase_timings["total"] = round(dt_total, 3)
+    phase_timings["id_total_s"] = round(dt_total, 6)
+    phase_timings["total_s"] = round(dt_total, 6)
+
+    # Annotate physical card format (Mini vs Std) in OCR_Signals
     fmt_tag = f"Fmt({card_geom['format_label']})"
     if fmt_tag not in ocr_reasons:
         ocr_reasons = f"{ocr_reasons}+{fmt_tag}".strip("+")
 
-    # Auto-learn CMP code mapping on confident locks
-    if detected_cmp_code and not needs_review and set_name and chosen_sub:
-        _record_learned_cmp_code(detected_cmp_code, set_name, chosen_sub)
+    # Auto-harvest CMP code mapping from confirmed scans AND local Reference_Library / Scanner_Prototypes backs!
+    if not needs_review and set_name and chosen_sub:
+        if detected_cmp_code:
+            _record_learned_cmp_code(
+                detected_cmp_code,
+                set_name,
+                chosen_sub,
+                confidence=0.92,
+                source="confirmed_scan",
+            )
+        elif origin_back_abs:
+            try:
+                from Core.cmp_indexer import auto_harvest_cmp_from_back_path
 
-    # Store high-confidence ID'd cards in batch_visual_memory so duplicate copies & Tier 4 resolve in <2ms!
+                harvested_cmp = auto_harvest_cmp_from_back_path(
+                    origin_back_abs,
+                    set_name=set_name,
+                    subset_name=chosen_sub,
+                    ocr_fn=_run_rapidocr_lines,
+                    source="reference_back_auto",
+                )
+                if harvested_cmp:
+                    detected_cmp_code = harvested_cmp
+            except Exception:
+                pass
+
+    # Store high-confidence ID'd cards in `batch_visual_memory` (`Batch_Confirmed`), including DINOv2
+    # descriptors and set/subset counts regardless of whether first match came from Disk_RefFallback,
+    # Reference_Library, or Reviewed_Collection!
     if batch_visual_memory is not None and not needs_review and cnum_str != "0" and player_name != "Unknown Player":
         mem_key = (canonical_set_key(set_name), canonical_subset_key(chosen_sub, set_name), norm(cnum_str))
-        if mem_key not in batch_visual_memory:
+        existing_mem = batch_visual_memory.get(mem_key)
+        if isinstance(existing_mem, dict):
+            existing_mem["confirmed_count"] = int(existing_mem.get("confirmed_count", 1) or 1) + 1
+            if existing_mem.get("front_desc") is None and isinstance(scan_front_desc, dict):
+                existing_mem["front_desc"] = scan_front_desc
+            if existing_mem.get("back_desc") is None and isinstance(scan_back_desc, dict):
+                existing_mem["back_desc"] = scan_back_desc
+        else:
             batch_visual_memory[mem_key] = {
+                "set_name": set_name,
                 "subset": chosen_sub,
+                "confirmed_count": 1,
+                "origin_source": origin_source or tier_tag,
                 "front_vec": _compute_visual_feature_vector(front_img, front_box, pre_cropped_rgb=scan_front_crop),
                 "back_vec": _compute_visual_feature_vector(back_oriented, back_box, pre_cropped_rgb=scan_back_crop),
                 "front_rgb": cv2.resize(scan_front_crop, (256, 356), interpolation=cv2.INTER_AREA),
                 "back_rgb": cv2.resize(scan_back_crop, (256, 356), interpolation=cv2.INTER_AREA),
+                "front_desc": scan_front_desc if isinstance(scan_front_desc, dict) else None,
+                "back_desc": scan_back_desc if isinstance(scan_back_desc, dict) else None,
                 "front_rel": matched_tmpl_front,
                 "back_rel": matched_tmpl_back,
             }
@@ -8675,6 +10201,12 @@ def identify_and_verify_card_pipeline(
         "OCR_Confidence": ocr_score,
         "OCR_Signals": ocr_reasons,
         "Template_Similarity": tmpl_sim,
+        "id_vis_sim": id_vis_sim,
+        "parallel_conf": parallel_conf,
+        "outside_scope_filter": outside_scope_filter,
+        "detected_sport": detected_sport,
+        "detected_cmp_code": detected_cmp_code,
+        "t5_skip_reason": t5_skip_reason,
         "Top_3_Template_Candidates": top3_str,
         "Matched_Template_Front": matched_tmpl_front,
         "Matched_Template_Back": matched_tmpl_back,
@@ -8739,22 +10271,38 @@ def index_set_templates_and_reviewed_cards(
     locked_set: Optional[str] = None,
     lazy_vectors: bool = True,
     log_cb: Optional[Callable[[str], None]] = None,
+    scope_filters: Any = None,
 ) -> tuple[dict, dict, dict]:
     """
     Ultra-fast Reference Library & Collection Template Indexer:
       - With `lazy_vectors=True` (default), indexes ONLY filenames/paths (0 Image.open() calls at startup),
         completing across 50,000+ images in < 0.5 seconds! Visual vectors are computed lazily on demand
         inside `match_front_to_templates()` ONLY for the narrowed candidate card's valid subsets.
-      - When `locked_set` is specified, scopes directory scanning to that single set (~10ms).
+      - When `locked_set` or `scope_filters` is specified, scopes directory scanning and subset indexing
+        strictly to the allowed sets/subsets/parallels (`is_set_subset_allowed_by_scope`).
     """
     global _MEM_TEMPLATE_CACHE
     ensure_directories()
     locked_key = canonical_set_key(locked_set) if locked_set else ""
+    norm_scope_rules: list[dict] = []
+    if scope_filters:
+        try:
+            from Core.scope_filters import (
+                is_set_allowed_by_scope,
+                is_set_subset_allowed_by_scope,
+                normalize_scope_filters,
+            )
 
-    if not locked_key and not force_rebuild and _MEM_TEMPLATE_CACHE is not None:
+            norm_scope_rules = normalize_scope_filters(scope_filters, locked_set=locked_set)
+        except Exception:
+            norm_scope_rules = []
+
+    is_scoped_query = bool(locked_key or norm_scope_rules)
+
+    if not is_scoped_query and not force_rebuild and _MEM_TEMPLATE_CACHE is not None:
         return _MEM_TEMPLATE_CACHE
 
-    if not locked_key and not force_rebuild and FEATURE_CACHE_FILE.exists():
+    if not is_scoped_query and not force_rebuild and FEATURE_CACHE_FILE.exists():
         try:
             with open(FEATURE_CACHE_FILE, "rb") as f:
                 cached = pickle.load(f)
@@ -8779,14 +10327,21 @@ def index_set_templates_and_reviewed_cards(
             d for d in Path(templates_dir).iterdir()
             if d.is_dir() and d.name.lower() not in ("logs", "reports", ".verified_backups", "_my_collection", "unprocessed_cards", "reference_library")
         ]
-        if locked_key:
+        if norm_scope_rules:
+            set_dirs = [
+                d
+                for d in set_dirs
+                if is_set_allowed_by_scope(
+                    d.name.replace("_", " "), norm_scope_rules, canonical_set_fn=canonical_set_key
+                )
+            ]
+        elif locked_key:
             set_dirs = [d for d in set_dirs if canonical_set_key(d.name.replace("_", " ")) == locked_key]
 
         tot_sdirs = len(set_dirs)
         for sd_idx, set_sub in enumerate(set_dirs, 1):
             pair_buckets: dict[tuple[str, str, str], dict] = defaultdict(dict)
             for img_p in set_sub.glob("*.jpg"):
-                indexed_tmpl_files += 1
                 parsed = parse_unified_card_filename(img_p.name)
                 if parsed is not None:
                     s_name = parsed["set"]
@@ -8804,7 +10359,18 @@ def index_set_templates_and_reviewed_cards(
                     id_tag = m_leg.group("cid")
                     side_c = "B" if m_leg.group("side").upper().startswith("B") else "F"
 
-                s_key = canonical_set_key(s_name or set_sub.name.replace("_", " "))
+                eff_set_name = s_name or set_sub.name.replace("_", " ")
+                if norm_scope_rules and not is_set_subset_allowed_by_scope(
+                    eff_set_name,
+                    sub_raw,
+                    norm_scope_rules,
+                    canonical_set_fn=canonical_set_key,
+                    canonical_subset_fn=canonical_subset_key,
+                ):
+                    continue
+                indexed_tmpl_files += 1
+
+                s_key = canonical_set_key(eff_set_name)
                 n_cnum = norm(cnum_raw)
                 b_key = (s_key, sub_raw, f"{n_cnum}_{id_tag}")
                 pair_buckets[b_key]["s_key"] = s_key
@@ -8861,7 +10427,15 @@ def index_set_templates_and_reviewed_cards(
 
     if Path(reviewed_dir).exists():
         rev_dirs = [d for d in Path(reviewed_dir).iterdir() if d.is_dir()]
-        if locked_key:
+        if norm_scope_rules:
+            rev_dirs = [
+                d
+                for d in rev_dirs
+                if is_set_allowed_by_scope(
+                    d.name.replace("_", " "), norm_scope_rules, canonical_set_fn=canonical_set_key
+                )
+            ]
+        elif locked_key:
             rev_dirs = [d for d in rev_dirs if canonical_set_key(d.name.replace("_", " ")) == locked_key]
 
         rev_buckets: dict[tuple[str, str, str, str], dict] = defaultdict(dict)
@@ -8869,10 +10443,18 @@ def index_set_templates_and_reviewed_cards(
             for img_p in r_dir.iterdir():
                 if not img_p.is_file() or img_p.suffix.lower() not in (".jpg", ".jpeg", ".png"):
                     continue
-                indexed_rev_files += 1
                 parsed = parse_unified_card_filename(img_p.name)
                 if not parsed or parsed["side"] not in ("F", "B"):
                     continue
+                if norm_scope_rules and not is_set_subset_allowed_by_scope(
+                    parsed["set"],
+                    parsed["subset"],
+                    norm_scope_rules,
+                    canonical_set_fn=canonical_set_key,
+                    canonical_subset_fn=canonical_subset_key,
+                ):
+                    continue
+                indexed_rev_files += 1
                 s_key = canonical_set_key(parsed["set"])
                 sub_clean = parsed["subset"]
                 n_cnum = norm(parsed["card_number"])
@@ -8943,7 +10525,7 @@ def index_set_templates_and_reviewed_cards(
             f"in {time.time() - t0:.2f}s (lazy on-demand vectors)."
         )
 
-    if not locked_key:
+    if not is_scoped_query:
         _MEM_TEMPLATE_CACHE = out_tuple
         try:
             def _dump_feat_cache(tmp_p: Path):
@@ -8974,6 +10556,7 @@ def match_front_to_templates(
     front_id_crop_img: Optional[Image.Image | np.ndarray] = None,
     back_id_crop_img: Optional[Image.Image | np.ndarray] = None,
     card_size_override: str = "auto",
+    batch_dominant_subset_canon: str = "",
 ) -> tuple[str, float, str, bool, float, float, str, str, str]:
     if not valid_subsets:
         return "Base", 0.90, "Base(0.900)", False, 0.90, 0.20, "DefaultBase", "", ""
@@ -9010,8 +10593,46 @@ def match_front_to_templates(
 
     cfg_base_prior = float(RUNTIME_CONFIG.get("base_prior_bonus", 0.065))
     cfg_ord_prior = float(RUNTIME_CONFIG.get("insert_ordinary_prior_bonus", 0.045))
+    cfg_ins_canon_prior = float(RUNTIME_CONFIG.get("canonical_insert_prior_bonus", 0.075))
+    ins_override_margin = float(RUNTIME_CONFIG.get("canonical_insert_override_margin", 0.06))
+    batch_sub_bonus = float(RUNTIME_CONFIG.get("batch_subset_prior_bonus", 0.025))
     base_prior = min(0.020, cfg_base_prior * 0.35) if parallel_heavy_mode else cfg_base_prior
     ord_prior = min(0.015, cfg_ord_prior * 0.35) if parallel_heavy_mode else cfg_ord_prior
+    ins_canon_prior = min(0.035, cfg_ins_canon_prior * 0.5) if parallel_heavy_mode else cfg_ins_canon_prior
+
+    has_base_valid = any(canonical_subset_key(s, set_name) == "BASE" for s in valid_subsets)
+    is_insert_family = not has_base_valid
+    canonical_insert_root: Optional[str] = None
+    canonical_insert_canon = ""
+    if is_insert_family:
+        for vs_c in valid_subsets:
+            if vs_c in (ordinary_roots or set()):
+                canonical_insert_root = vs_c
+                break
+        if canonical_insert_root is None:
+            try:
+                from Core.parallel_inference import detect_canonical_insert_root
+
+                canonical_insert_root = detect_canonical_insert_root(valid_subsets)
+            except Exception:
+                canonical_insert_root = None
+        if canonical_insert_root:
+            canonical_insert_canon = canonical_subset_key(canonical_insert_root, set_name)
+
+    base_ref_s1: Optional[np.ndarray] = None
+    anchor_s1_canon = "BASE" if has_base_valid else canonical_insert_canon
+    if anchor_s1_canon:
+        for t_sub_b, t_bkt_b in set_tmpls.items():
+            if isinstance(t_bkt_b, dict) and canonical_subset_key(t_sub_b, set_name) == anchor_s1_canon:
+                c_b_hits = (t_bkt_b.get("cards") or {}).get(n_cnum) or (t_bkt_b.get("cards") or {}).get("_GENERIC") or []
+                for c_b in c_b_hits[:1]:
+                    fp_b = str(c_b.get("front_path") or "").strip()
+                    if fp_b:
+                        base_ref_s1 = _get_cached_cand_ref_rgb(fp_b)
+                        if base_ref_s1 is not None:
+                            break
+                if base_ref_s1 is not None:
+                    break
 
     stage1_candidates: list[dict] = []
     for sub_cand in valid_subsets:
@@ -9031,8 +10652,12 @@ def match_front_to_templates(
                     src_lbl = "Set_Library_Exact"
                 for g_rec in t_bucket.get("cards", {}).get("_GENERIC", []):
                     subset_exemplars.append(g_rec)
+                    if src_lbl == "Prior":
+                        src_lbl = "Subset_Exemplar"
                 for fv in t_bucket.get("front_vecs", []):
                     subset_exemplars.append({"front_vec": fv, "back_vec": None, "front_path": "", "back_path": ""})
+                    if src_lbl == "Prior":
+                        src_lbl = "Subset_Exemplar"
 
         for r_item in exact_card_revs:
             r_sub = r_item[0]
@@ -9122,6 +10747,8 @@ def match_front_to_templates(
         sub_fmt_s1 = _classify_subset_physical_format(item["sub_cand"], set_name=set_name, template_catalog=template_catalog)
         is_mini_sub_s1 = (sub_fmt_s1 == "MINI")
         sub_cand = item["sub_cand"]
+        sub_canon = item["sub_canon"]
+        is_canon_ins_s1 = bool(is_insert_family and canonical_insert_canon and sub_canon == canonical_insert_canon)
         pair_rec = item["pair_rec"]
         fp_str = str(pair_rec.get("front_path") or "")
         bp_str = str(pair_rec.get("back_path") or "")
@@ -9131,13 +10758,14 @@ def match_front_to_templates(
         used_stage2 = False
         t_f_arr = None
 
-        is_base_cand = (item["sub_canon"] == "BASE")
+        is_base_cand = (sub_canon == "BASE")
         must_eval_s2 = (
             is_base_cand
+            or is_canon_ins_s1
             or item["has_exact_image"]
             or rank_i < 8
             or (card_geom_s1["is_mini"] and is_mini_sub_s1)
-            or (has_ag_or_mini_back_cand and (item.get("is_back_diff") or _is_ordinary_mini_subset(item["sub_cand"], set_name)))
+            or (has_ag_or_mini_back_cand and (item.get("is_back_diff") or _is_ordinary_mini_subset(sub_cand, set_name)))
         )
         if must_eval_s2 and fp_str and Path(fp_str).exists():
             try:
@@ -9171,7 +10799,7 @@ def match_front_to_templates(
             _s1_set_tmpls = template_catalog.get(canonical_set_key(set_name), {})
             _s1_ex_bps = []
             for _ts_k, _tb_k in _s1_set_tmpls.items():
-                if isinstance(_tb_k, dict) and canonical_subset_key(_ts_k, set_name) == item["sub_canon"]:
+                if isinstance(_tb_k, dict) and canonical_subset_key(_ts_k, set_name) == sub_canon:
                     for _cl in (_tb_k.get("cards") or {}).values():
                         if _cl and _cl[0].get("back_path"):
                             _s1_ex_bps.append(_cl[0]["back_path"])
@@ -9192,13 +10820,20 @@ def match_front_to_templates(
                 bonus += fmt_mismatch_pen
             elif sub_cand.upper() in ("BASE", "BASE SET"):
                 bonus += base_prior
+            elif is_canon_ins_s1:
+                bonus += ins_canon_prior
             elif sub_cand in ordinary_roots:
                 bonus += ord_prior
         else:
             if sub_cand.upper() in ("BASE", "BASE SET"):
                 bonus = base_prior
+            elif is_canon_ins_s1:
+                bonus = ins_canon_prior
             elif sub_cand in ordinary_roots:
                 bonus = ord_prior
+
+        if batch_dominant_subset_canon and sub_canon == batch_dominant_subset_canon:
+            bonus += batch_sub_bonus
 
         if _is_canvas_subset(sub_cand) and canvas_weave_s1 < canvas_min_weave_s1:
             bonus -= 0.28
@@ -9206,9 +10841,12 @@ def match_front_to_templates(
         bdr_s1 = score_border_ring_parallel(
             scan_front_crop,
             subset_name=sub_cand,
-            candidate_ref=t_f_arr if (used_stage2 and 't_f_arr' in locals()) else None,
+            base_ref=base_ref_s1,
+            candidate_ref=t_f_arr if (used_stage2 and t_f_arr is not None and not is_base_cand and not is_canon_ins_s1) else None,
             scan_already_cropped=True,
             refs_already_cropped=True,
+            is_insert_family=is_insert_family,
+            is_canonical_insert_root=is_canon_ins_s1,
         )
         if bdr_s1["score_delta"] != 0.0:
             bonus += float(bdr_s1["score_delta"])
@@ -9218,11 +10856,27 @@ def match_front_to_templates(
             "adj_score": adj_score,
             "raw_sim": raw_sim,
             "sub_cand": sub_cand,
+            "sub_canon": sub_canon,
+            "is_canon_ins_root": is_canon_ins_s1,
+            "bdr_score_delta": float(bdr_s1["score_delta"]),
             "src_lbl": f"{item['src_lbl']}_2Stage" if used_stage2 else item["src_lbl"],
             "score_detail": score_detail,
             "front_rel": _format_rel_template_ref(Path(fp_str), REFERENCE_TEMPLATES_DIR, REVIEWED_CARDS_DIR) if fp_str else "",
             "back_rel": _format_rel_template_ref(Path(bp_str), REFERENCE_TEMPLATES_DIR, REVIEWED_CARDS_DIR) if bp_str else "",
         })
+
+    # Strong Base-Insert Prior Gate in Stage-1 template matcher: non-canonical insert parallels
+    # cannot overtake the canonical insert root unless they clear >= 0.06 raw margin + explicit border/foil evidence
+    if is_insert_family and not stamped_print_run:
+        canon_s1_item = next((x for x in final_scored if x.get("is_canon_ins_root")), None)
+        if canon_s1_item is not None:
+            for item_s1 in final_scored:
+                if item_s1.get("is_canon_ins_root"):
+                    continue
+                d_raw_s1 = float(item_s1["raw_sim"] - canon_s1_item["raw_sim"])
+                has_ev_s1 = bool(item_s1.get("bdr_score_delta", 0.0) >= 0.025)
+                if d_raw_s1 < ins_override_margin or not has_ev_s1:
+                    item_s1["adj_score"] = min(item_s1["adj_score"], canon_s1_item["adj_score"] - 0.065)
 
     final_scored.sort(key=lambda x: x["adj_score"], reverse=True)
     winner = final_scored[0]
@@ -9256,10 +10910,25 @@ def identify_card_with_cardsight_fallback(
     root_df: pd.DataFrame,
     parallels_map: dict,
     locked_set: str = "",
+    skip_reason_out: Optional[dict] = None,
 ) -> Optional[dict]:
-    if not RUNTIME_CONFIG.get("enable_cardsight_fallback", True) or not CARDSIGHT_API_KEY:
+    eff_api_key = str(
+        RUNTIME_CONFIG.get("cardsight_api_key")
+        or os.environ.get("CARDSIGHT_API_KEY")
+        or CARDSIGHT_API_KEY
+        or ""
+    ).strip()
+    if not bool(RUNTIME_CONFIG.get("enable_cardsight_fallback", True)):
+        if isinstance(skip_reason_out, dict):
+            skip_reason_out["reason"] = "disabled_in_config"
+        return None
+    if not eff_api_key:
+        if isinstance(skip_reason_out, dict):
+            skip_reason_out["reason"] = "missing_api_key"
         return None
     if root_df is None or root_df.empty:
+        if isinstance(skip_reason_out, dict):
+            skip_reason_out["reason"] = "empty_checklist"
         return None
 
     try:
@@ -9279,16 +10948,20 @@ def identify_card_with_cardsight_fallback(
 
         resp = requests.post(
             endpoint,
-            headers={"Authorization": f"Bearer {CARDSIGHT_API_KEY}"},
+            headers={"Authorization": f"Bearer {eff_api_key}"},
             files={"image": ("card_front.jpg", buf, "image/jpeg")},
             timeout=15,
         )
         if resp.status_code != 200:
+            if isinstance(skip_reason_out, dict):
+                skip_reason_out["reason"] = f"http_{resp.status_code}"
             return None
 
         payload = resp.json() if resp.content else {}
         detections = payload.get("detections") or payload.get("cards") or ([payload] if isinstance(payload, dict) else [])
         if not detections:
+            if isinstance(skip_reason_out, dict):
+                skip_reason_out["reason"] = "no_detections"
             return None
 
         top_det = detections[0] if isinstance(detections[0], dict) else {}
@@ -9299,21 +10972,39 @@ def identify_card_with_cardsight_fallback(
         det_sub = strip_accents(str(card_obj.get("parallelName") or card_obj.get("insertName") or "Base")).strip() or "Base"
 
         if not det_cnum and not det_plr:
+            if isinstance(skip_reason_out, dict):
+                skip_reason_out["reason"] = "empty_card_fields"
             return None
 
-        cand_df = root_df[root_df["Set"] == locked_set] if locked_set else root_df
+        cand_df = sanitize_checklist_df(root_df)
+        if locked_set:
+            cand_df = cand_df[cand_df["Set"] == locked_set]
         if det_cnum:
             cnum_hits = cand_df[cand_df["norm_cnum"] == norm(det_cnum)]
             if not cnum_hits.empty:
                 cand_df = cnum_hits
         if det_plr:
             n_p = norm(det_plr)
-            plr_hits = cand_df[cand_df["norm_player"].apply(lambda x: n_p in x or x in n_p)]
+            plr_hits = cand_df[cand_df["norm_player"].apply(lambda x: bool(x) and (n_p in x or x in n_p))]
             if not plr_hits.empty:
                 cand_df = plr_hits
 
         if cand_df.empty:
+            if isinstance(skip_reason_out, dict):
+                skip_reason_out["reason"] = "no_checklist_match"
             return None
+
+        # Prefer exact normalized single-player match over slash/ampersand multi-player strings
+        if det_plr and len(cand_df) > 1:
+            n_p_tok = norm(det_plr)
+            cand_df = cand_df.assign(
+                _cs_plr_rank=cand_df["Player"].apply(
+                    lambda p_raw: (
+                        2.0 if norm(str(p_raw)) == n_p_tok
+                        else 1.0 / max(1, len(_split_player_entities(str(p_raw))))
+                    )
+                )
+            ).sort_values("_cs_plr_rank", ascending=False)
 
         matched = cand_df.iloc[0]
         s_final = locked_set or str(matched["Set"]).strip()
@@ -9326,6 +11017,8 @@ def identify_card_with_cardsight_fallback(
         valid_subs = list(parallels_map.get(par_key) or [str(matched["Subset"])])
         chosen_sub = next((vs for vs in valid_subs if canonical_subset_key(vs, s_final) == canonical_subset_key(det_sub, s_final)), valid_subs[0])
 
+        if isinstance(skip_reason_out, dict):
+            skip_reason_out["reason"] = ""
         return {
             "Set": s_final,
             "Card_Number": cn_final,
@@ -9336,6 +11029,8 @@ def identify_card_with_cardsight_fallback(
             "valid_subsets": valid_subs,
         }
     except Exception:
+        if isinstance(skip_reason_out, dict):
+            skip_reason_out["reason"] = "request_error"
         return None
 
 

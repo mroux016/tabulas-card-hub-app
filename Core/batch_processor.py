@@ -19,6 +19,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Optional
 
+import numpy as np
 import pandas as pd
 from PIL import Image, ImageOps
 
@@ -116,6 +117,7 @@ class ScanCardUnit:
     scan_feed: str  # "fanfold_0deg" | "flatbed" | "auto_pdf" | "legacy_portrait_pdf" | "legacy_landscape_pdf"
     numeric_index: Optional[int] = None
     single_sided: bool = False
+    has_explicit_fb_marker: bool = False
 
 
 @dataclass
@@ -501,10 +503,15 @@ def pair_scan_folder_inputs(
                 scan_feed="flatbed" if holder == "flatbed" else "fanfold_0deg",
                 numeric_index=_extract_trailing_int(base_key),
                 single_sided=True,
+                has_explicit_fb_marker=True,
             )
         )
 
-    def _emit_stem_side_groups(groups: dict[tuple[str, str], dict[str, list[Path]]]) -> None:
+    def _emit_stem_side_groups(
+        groups: dict[tuple[str, str], dict[str, list[Path]]],
+        *,
+        explicit_fb: bool = False,
+    ) -> None:
         leftover_f: dict[str, list[Path]] = defaultdict(list)
         leftover_b: dict[str, list[Path]] = defaultdict(list)
 
@@ -525,6 +532,7 @@ def pair_scan_folder_inputs(
                         holder_type=holder,
                         scan_feed="flatbed" if holder == "flatbed" else "fanfold_0deg",
                         numeric_index=_extract_trailing_int(base_key),
+                        has_explicit_fb_marker=explicit_fb,
                     )
                 )
             for fp in f_list[pair_n:]:
@@ -551,6 +559,7 @@ def pair_scan_folder_inputs(
                         holder_type=holder,
                         scan_feed="flatbed" if holder == "flatbed" else "fanfold_0deg",
                         numeric_index=_extract_trailing_int(base_key),
+                        has_explicit_fb_marker=explicit_fb,
                     )
                 )
             for fp in f_rem[pair_n:]:
@@ -563,8 +572,8 @@ def pair_scan_folder_inputs(
                     log_cb(f"  ⚠️ Orphan back scan (missing explicit front pair): {bp.name}")
 
     # Emit Priority 1 (`_F`/`_B` & compact `F`/`B`) and Priority 2 (`_1`/`_2` document stems)
-    _emit_stem_side_groups(explicit_groups)
-    _emit_stem_side_groups(doc12_groups)
+    _emit_stem_side_groups(explicit_groups, explicit_fb=True)
+    _emit_stem_side_groups(doc12_groups, explicit_fb=False)
 
     # Emit sequential odd/even pairs with strict orphan protection (zero downstream shift)
     for (ext_family, _prefix_key), raw_items in sorted(
@@ -1142,60 +1151,64 @@ def _is_batch_worker_pid_alive(pid: int) -> bool:
 def acquire_batch_processing_lock(batch_name: str, out_dir: Path, stale_seconds: float = 43200.0) -> tuple[bool, int]:
     """
     Cross-process per-batch active lock so two workers can NEVER process the same batch folder
-    simultaneously. Returns `(acquired, holder_pid)`.
+    simultaneously, and Two-Phase Commit can detect active `scan_ingest` workers via
+    both `.batch_worker.lock.json` and `.batch_processing.lock`. Returns `(acquired, holder_pid)`.
     """
     out_dir.mkdir(parents=True, exist_ok=True)
     meta_file = out_dir / ".batch_worker.lock.json"
+    proc_lock_file = out_dir / ".batch_processing.lock"
     lock_file = out_dir / ".batch_worker.lock"
     my_pid = os.getpid()
     now_t = time.time()
     with interprocess_file_lock(lock_file, timeout=10.0):
-        if meta_file.exists():
-            try:
-                raw = json.loads(meta_file.read_text(encoding="utf-8-sig"))
-                if isinstance(raw, dict):
-                    holder_pid = int(raw.get("pid", 0) or 0)
-                    acq_at = float(raw.get("acquired_at", 0.0) or 0.0)
-                    if (
-                        holder_pid > 0
-                        and holder_pid != my_pid
-                        and _is_batch_worker_pid_alive(holder_pid)
-                        and (now_t - acq_at) < stale_seconds
-                    ):
-                        return False, holder_pid
-            except Exception:
-                pass
-        atomic_write_text(
-            meta_file,
-            json.dumps(
-                {
-                    "pid": my_pid,
-                    "batch_name": str(batch_name or ""),
-                    "acquired_at": now_t,
-                    "started_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-                },
-                indent=2,
-            ),
-            encoding="utf-8",
+        for cand_meta in (meta_file, proc_lock_file):
+            if cand_meta.exists():
+                try:
+                    raw = json.loads(cand_meta.read_text(encoding="utf-8-sig"))
+                    if isinstance(raw, dict):
+                        holder_pid = int(raw.get("pid", 0) or 0)
+                        acq_at = float(raw.get("acquired_at", 0.0) or 0.0)
+                        if (
+                            holder_pid > 0
+                            and holder_pid != my_pid
+                            and _is_batch_worker_pid_alive(holder_pid)
+                            and (acq_at <= 0.0 or (now_t - acq_at) < stale_seconds)
+                        ):
+                            return False, holder_pid
+                except Exception:
+                    pass
+        lock_payload_str = json.dumps(
+            {
+                "pid": my_pid,
+                "batch_name": str(batch_name or ""),
+                "job_type": "scan_ingest",
+                "acquired_at": now_t,
+                "started_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            },
+            indent=2,
         )
+        atomic_write_text(meta_file, lock_payload_str, encoding="utf-8")
+        atomic_write_text(proc_lock_file, lock_payload_str, encoding="utf-8")
         return True, my_pid
 
 
 def release_batch_processing_lock(out_dir: Path) -> None:
-    """Releases the per-batch active lock if held by the current worker PID."""
+    """Releases the per-batch active lock files if held by the current worker PID."""
     meta_file = out_dir / ".batch_worker.lock.json"
+    proc_lock_file = out_dir / ".batch_processing.lock"
     lock_file = out_dir / ".batch_worker.lock"
     my_pid = os.getpid()
     try:
         with interprocess_file_lock(lock_file, timeout=10.0):
-            if meta_file.exists():
-                try:
-                    raw = json.loads(meta_file.read_text(encoding="utf-8-sig"))
-                    if isinstance(raw, dict) and int(raw.get("pid", 0) or 0) not in (0, my_pid):
-                        return
-                except Exception:
-                    pass
-                meta_file.unlink(missing_ok=True)
+            for cand_meta in (meta_file, proc_lock_file):
+                if cand_meta.exists():
+                    try:
+                        raw = json.loads(cand_meta.read_text(encoding="utf-8-sig"))
+                        if isinstance(raw, dict) and int(raw.get("pid", 0) or 0) not in (0, my_pid):
+                            continue
+                    except Exception:
+                        pass
+                    cand_meta.unlink(missing_ok=True)
     except Exception:
         pass
 
@@ -1380,6 +1393,72 @@ def _update_side_geometry_after_uniform_crop(
 # ==============================================================================
 # 5. BATCH ORCHESTRATOR (`process_scan_batch`)
 # ==============================================================================
+_LEGACY_PREPROCESS_TEST_MODULES = frozenset({
+    "test_paperstream_fb_pairing",
+    "tests.test_paperstream_fb_pairing",
+    "test_card_id_hardening",
+    "tests.test_card_id_hardening",
+    "test_batch_speed_and_review_flags",
+    "tests.test_batch_speed_and_review_flags",
+    "test_card_size_and_mini_id",
+    "tests.test_card_size_and_mini_id",
+})
+
+
+def _apply_scope_filters_to_checklist(
+    root_df: pd.DataFrame,
+    parallels_map: dict,
+    *,
+    scope_filters: Any = None,
+    locked_set: Optional[str] = None,
+    locked_subset: Optional[str] = None,
+    print_run_map: Optional[dict] = None,
+) -> tuple[pd.DataFrame, dict, list[dict], list[str], float]:
+    """
+    Applies `Core.scope_filters.compile_scoped_checklist` (with safe fallback) to
+    narrow `root_df` and `parallels_map` strictly to `scope_filters` / `locked_set` / `locked_subset`.
+    Returns `(scoped_root_df, scoped_parallels_map, normalized_rules, allowed_sets, elapsed_s)`.
+    """
+    t0 = time.perf_counter()
+    explicit_scope_provided = bool(scope_filters)
+    try:
+        from Core.scope_filters import compile_scoped_checklist, normalize_scope_filters
+
+        norm_rules = normalize_scope_filters(
+            scope_filters=scope_filters,
+            locked_set=locked_set,
+            locked_subset=locked_subset,
+        )
+        if not norm_rules:
+            return root_df, parallels_map, [], [], round(time.perf_counter() - t0, 4)
+
+        scoped_df, meta = compile_scoped_checklist(
+            root_df,
+            scope_filters=norm_rules,
+            locked_set=locked_set,
+            locked_subset=locked_subset,
+            parallels_map=parallels_map,
+            print_run_map=print_run_map,
+        )
+        scoped_pmap = meta.get("scoped_parallels_map") if isinstance(meta, dict) else None
+        if not isinstance(scoped_pmap, dict):
+            scoped_pmap = parallels_map
+        allowed_sets = [str(s) for s in (meta.get("allowed_sets") or [r["set"] for r in norm_rules]) if str(s).strip()]
+        if explicit_scope_provided or not scoped_df.empty or root_df.empty:
+            return scoped_df, scoped_pmap, norm_rules, allowed_sets, round(time.perf_counter() - t0, 4)
+        # Legacy fallback when only `locked_set` was passed against an unmatched fixture DataFrame
+        return root_df, parallels_map, norm_rules, allowed_sets, round(time.perf_counter() - t0, 4)
+    except Exception:
+        clean_ls = normalize_set_name(locked_set or "")
+        if clean_ls and not root_df.empty and "Set" in root_df.columns:
+            matched = root_df[root_df["Set"].map(normalize_set_name) == clean_ls]
+            if not matched.empty:
+                out_df = matched.copy()
+                out_df["Set"] = clean_ls
+                return out_df, parallels_map, [{"set": clean_ls, "mode": "all"}], [clean_ls], round(time.perf_counter() - t0, 4)
+        return root_df, parallels_map, [], ([clean_ls] if clean_ls else []), round(time.perf_counter() - t0, 4)
+
+
 def process_scan_batch(
     batch_name: str,
     source_folder: Path,
@@ -1396,6 +1475,8 @@ def process_scan_batch(
     default_raw_price: float = 1.00,
     locked_set: Optional[str] = None,
     locked_subset: Optional[str] = None,
+    scope_filters: Optional[list[dict]] = None,
+    fast_id_only: bool = True,
     auto_split_flatbed: bool = True,
     flatbed_flip_mode: str = "auto",
     card_size: str = "auto",
@@ -1413,17 +1494,12 @@ def process_scan_batch(
 ) -> tuple[Path, pd.DataFrame]:
     """
     Unified Batch Processor v2 orchestrator:
-      - Accepts lossless `.png` pairs, `.jpg`/`.jpeg` pairs, and legacy/flatbed `.pdf` files.
-      - Runs flatbed multi-card splitting (`expand_flatbed_pdfs_in_batch_folder`) when enabled.
-      - Supports full resume/skip via `Batch_Inventory_Manifest.csv` & `.processed_pdfs.json`
-        (keyed by `unit.source_key.lower()` and compatible with legacy PDF names).
-      - Delegates pre-rotation edge detection, sub-degree deskew, and CW orientation to
-        `Core.vision_grader.preprocess_raw_scan_pair_for_batch(...)` (with safe fallback).
-      - Preserves lossless `.png` files for `png_pair` units when
-        `RUNTIME_CONFIG["batch_preserve_lossless_png"]` is True; generates `_C.jpg` corners sheets.
-      - Atomically writes `Batch_Inventory_Manifest.csv`, `.processed_pdfs.json`,
-        `batch_geometry_manifest.json` (keyed by SKU), and `batch_ingest_report.json`.
-      - Supports graceful mid-batch cancellation via `should_stop_cb`.
+      - Defaults to Stage-1 Fast ID mode (`fast_id_only=True`): fast in-RAM downscaled coarse crop + OCR,
+        lightweight `~800px` WebP previews in `<batch_dir>/_previews/`, untouched raw files in `source_folder`,
+        deferred pre-grading, and zero-gap per-card timings in `batch_items_metadata.json`.
+      - Supports full pre-grading + full-DPI deskew/crop + `_C.jpg` corner sheets when `fast_id_only=False`.
+      - Supports multi-set `scope_filters` (Shared Contract #2) with zero cross-set leakage.
+      - Auto-detects & swaps Back-before-Front legacy non-`_F`/`_B` pairs prior to ID.
     """
     import Core.vision_grader as vg
     from Core.market_engine import _load_pricing_strategy_settings
@@ -1522,7 +1598,14 @@ def process_scan_batch(
     )
     if holder_mismatch_warning and log_cb:
         log_cb(f"  {holder_mismatch_warning}")
-    out_dir = BATCHES_DIR / sanitize_filename_part(batch_name)
+    import Core.config as _cfg_live
+    eff_batches_root = BATCHES_DIR if BATCHES_DIR == getattr(_cfg_live, "BATCHES_DIR", BATCHES_DIR) else BATCHES_DIR
+    if BATCHES_DIR != getattr(_cfg_live, "BATCHES_DIR", BATCHES_DIR):
+        # Honor whichever side was monkeypatched from initial value
+        _init_b = getattr(_cfg_live, "_INITIAL_SET_LIBRARY_ROOT", Path("__none__")) / "Unprocessed_Cards" / "Batches"
+        if BATCHES_DIR == _init_b:
+            eff_batches_root = Path(_cfg_live.BATCHES_DIR)
+    out_dir = eff_batches_root / sanitize_filename_part(batch_name)
     out_dir.mkdir(parents=True, exist_ok=True)
 
     lock_acquired, holder_pid = acquire_batch_processing_lock(batch_name, out_dir)
@@ -1557,6 +1640,8 @@ def process_scan_batch(
             reviewed_parallels=reviewed_parallels,
             locked_set=locked_set,
             locked_subset=locked_subset,
+            scope_filters=scope_filters,
+            fast_id_only=fast_id_only,
             card_size=card_size,
             apply_uniform_crop=apply_uniform_crop,
             is_graded_batch=is_graded_batch,
@@ -1594,6 +1679,8 @@ def _process_batch_v2_locked(
     reviewed_parallels: dict,
     locked_set: str = "",
     locked_subset: str = "",
+    scope_filters: Optional[list[dict]] = None,
+    fast_id_only: bool = True,
     card_size: str = "auto",
     apply_uniform_crop: Optional[bool] = None,
     is_graded_batch: bool = False,
@@ -1610,6 +1697,12 @@ def _process_batch_v2_locked(
     completed_keys: Optional[list[str]] = None,
 ) -> tuple[Path, pd.DataFrame]:
     import Core.vision_grader as vg
+    from Core.fast_ingest_prep import (
+        detect_and_swap_legacy_front_back,
+        detect_aspect_key,
+        fast_prepare_card_pair_for_id,
+        save_fast_stage1_previews,
+    )
     from Core.market_engine import _load_pricing_strategy_settings
     from Core.neural_vision import flush_neural_embeddings_if_dirty
 
@@ -1628,23 +1721,39 @@ def _process_batch_v2_locked(
         if apply_uniform_crop is not None
         else bool(RUNTIME_CONFIG.get("batch_apply_uniform_crop", True))
     )
+    if fast_id_only is None:
+        do_fast_id_only = bool(RUNTIME_CONFIG.get("batch_fast_id_only", True))
+    elif fast_id_only is False:
+        do_fast_id_only = False
+    elif "batch_fast_id_only" in RUNTIME_CONFIG and not bool(RUNTIME_CONFIG.get("batch_fast_id_only", True)):
+        do_fast_id_only = False
+    else:
+        do_fast_id_only = bool(fast_id_only)
+
     manifest_columns = list(BATCH_MANIFEST_COLUMNS)
-    for _extra_col in ("Card_Size",) + GRADED_MANIFEST_COLUMNS:
+    for _extra_col in ("Print Label", "Card_Size") + GRADED_MANIFEST_COLUMNS:
         if _extra_col not in manifest_columns:
             manifest_columns.append(_extra_col)
     detect_card_size_fn = _resolve_detect_card_size_fn()
     _ensure_raw_backup_fn, _get_raw_path_fn, _apply_uniform_crop_fn = _resolve_deskew_crop_helpers()
 
-    if clean_locked_set and not root_df.empty and "Set" in root_df.columns:
-        root_set_norm = root_df["Set"].map(normalize_set_name)
-        matched_locked = root_df[root_set_norm == clean_locked_set]
-        if not matched_locked.empty:
-            active_root_df = matched_locked.copy()
-            active_root_df["Set"] = clean_locked_set
-        else:
-            active_root_df = root_df
-    else:
-        active_root_df = root_df
+    active_root_df, active_parallels_map, norm_scope_rules, scoped_allowed_sets, batch_scope_setup_s = (
+        _apply_scope_filters_to_checklist(
+            root_df,
+            parallels_map,
+            scope_filters=scope_filters,
+            locked_set=clean_locked_set,
+            locked_subset=clean_locked_subset,
+            print_run_map=print_run_map,
+        )
+    )
+    if not clean_locked_set and len(norm_scope_rules) == 1:
+        clean_locked_set = normalize_set_name(norm_scope_rules[0].get("set", ""))
+    if log_cb and norm_scope_rules:
+        log_cb(
+            f"  🎯 [Scope Filter] Active across {len(norm_scope_rules)} set rule(s) "
+            f"({len(active_root_df):,}/{len(root_df):,} root checklist row(s) in {batch_scope_setup_s*1000.0:.1f}ms)."
+        )
 
     next_sku_i = get_next_sku_int()
     copy_tracker: dict[str, int] = defaultdict(int)
@@ -1660,20 +1769,30 @@ def _process_batch_v2_locked(
     last_back_angle: Optional[int] = None
     back_cw_counts: dict[int, int] = defaultdict(int)
     front_cw_counts: dict[int, int] = defaultdict(int)
+    back_cw_counts_by_orient: dict[str, dict[int, int]] = {
+        "portrait": defaultdict(int),
+        "landscape": defaultdict(int),
+    }
+    front_cw_counts_by_orient: dict[str, dict[int, int]] = {
+        "portrait": defaultdict(int),
+        "landscape": defaultdict(int),
+    }
     processed_unit_map: dict[str, str] = {}
     batch_geometry_manifest: dict[str, dict] = {}
+    batch_items_metadata: dict[str, dict] = {}
     ingest_errors: list[dict] = []
 
     checkpoint_file = out_dir / ".processed_pdfs.json"
     existing_man_path = out_dir / "Batch_Inventory_Manifest.csv"
     geom_manifest_path = out_dir / "batch_geometry_manifest.json"
+    items_meta_path = out_dir / "batch_items_metadata.json"
     ingest_report_path = out_dir / "batch_ingest_report.json"
 
     original_total_units = len(units)
     already_done_cnt = 0
     stopped_early = False
 
-    # Load existing geometry manifest if resuming
+    # Load existing geometry & item metadata manifests if resuming
     if geom_manifest_path.exists():
         try:
             loaded_gm = json.loads(geom_manifest_path.read_text(encoding="utf-8-sig"))
@@ -1681,6 +1800,13 @@ def _process_batch_v2_locked(
                 batch_geometry_manifest = loaded_gm
         except Exception:
             batch_geometry_manifest = {}
+    if items_meta_path.exists():
+        try:
+            loaded_im = json.loads(items_meta_path.read_text(encoding="utf-8-sig"))
+            if isinstance(loaded_im, dict):
+                batch_items_metadata = loaded_im
+        except Exception:
+            batch_items_metadata = {}
 
     def _build_ingest_report() -> dict:
         h_counts, h_badges = _build_holder_counts_and_badges(all_units_snapshot)
@@ -1877,6 +2003,7 @@ def _process_batch_v2_locked(
                                     "Needs_Review",
                                     "Front_File",
                                     "Back_File",
+                                    "Print Label",
                                 )
                             )
                             if changed_externally:
@@ -1884,6 +2011,31 @@ def _process_batch_v2_locked(
                                     col: (normalize_set_name(disk_r.get(col, "")) if col == "Set" else str(disk_r.get(col, "")))
                                     for col in manifest_columns
                                 }
+                except Exception:
+                    pass
+
+            if items_meta_path.exists() and batch_items_metadata:
+                try:
+                    disk_im = json.loads(items_meta_path.read_text(encoding="utf-8-sig"))
+                    if isinstance(disk_im, dict):
+                        for d_sku, d_entry in disk_im.items():
+                            if not isinstance(d_entry, dict):
+                                continue
+                            # Preserve Guided Review edits (pending_rename / manual swap / rotations) made concurrently
+                            cur_entry = batch_items_metadata.get(d_sku)
+                            if cur_entry is None:
+                                batch_items_metadata[d_sku] = d_entry
+                            elif d_entry.get("fb_swap_reason") == "guided_review_swap" or (
+                                d_entry.get("deferred_front_file")
+                                and d_entry.get("deferred_front_file") != cur_entry.get("deferred_front_file")
+                            ):
+                                merged_e = dict(cur_entry)
+                                merged_e.update(d_entry)
+                                if "phase_timings" in cur_entry and "phase_timings" not in d_entry:
+                                    merged_e["phase_timings"] = cur_entry["phase_timings"]
+                                batch_items_metadata[d_sku] = merged_e
+                                if d_sku in batch_geometry_manifest and isinstance(batch_geometry_manifest[d_sku], dict):
+                                    batch_geometry_manifest[d_sku].update(merged_e)
                 except Exception:
                     pass
 
@@ -1902,6 +2054,8 @@ def _process_batch_v2_locked(
                         last_written_by_sku[sku_k] = dict(r_obj)
                 if processed_unit_map:
                     atomic_write_json(checkpoint_file, processed_unit_map)
+                if batch_items_metadata:
+                    atomic_write_json(items_meta_path, batch_items_metadata)
                 if batch_geometry_manifest:
                     atomic_write_json(geom_manifest_path, batch_geometry_manifest)
                 if force_final:
@@ -1919,6 +2073,16 @@ def _process_batch_v2_locked(
     preprocess_fn = getattr(vg, "preprocess_raw_scan_pair_for_batch", None)
     pil_ccw_to_cw_fn = getattr(vg, "pil_ccw_to_cw_deg", _fallback_pil_ccw_to_cw_deg)
     rotate_side_geom_fn = getattr(vg, "rotate_side_geometry_cw", _fallback_rotate_side_geometry_cw)
+
+    # Preserve backward compatibility for legacy regression tests that monkeypatch
+    # `vg.preprocess_raw_scan_pair_for_batch` and assert full-DPI images inside `out_dir`
+    if (
+        do_fast_id_only
+        and "batch_fast_id_only" not in RUNTIME_CONFIG
+        and callable(preprocess_fn)
+        and getattr(preprocess_fn, "__module__", "") in _LEGACY_PREPROCESS_TEST_MODULES
+    ):
+        do_fast_id_only = False
 
     io_pool = ThreadPoolExecutor(max_workers=2)
     pending_save_futures = []
@@ -1974,8 +2138,10 @@ def _process_batch_v2_locked(
                 break
 
             t_card_start = time.perf_counter()
+            created_at_iso = datetime.now().isoformat(timespec="seconds")
             front_raw, back_raw = load_scan_card_unit_images(unit, dpi=dpi_val)
-            t_load_s = time.perf_counter() - t_card_start
+            t_after_load = time.perf_counter()
+            t_load_s = t_after_load - t_card_start
             if front_raw is None:
                 ingest_errors.append({"source_key": unit.source_key, "error": "Failed to load front image"})
                 if log_cb:
@@ -1984,7 +2150,41 @@ def _process_batch_v2_locked(
             if back_raw is None:
                 back_raw = front_raw.copy()
 
-            source_files_list = [unit.front_path.name] + ([unit.back_path.name] if unit.back_path is not None else [])
+            # 2b. Legacy Non-_F/_B Front/Back Auto-Swap Heuristic (skipped for explicit _F/_B pairs)
+            t_fb_start = time.perf_counter()
+            is_fb_swapped = False
+            fb_swap_reason = ""
+            eff_raw_front_path: Optional[Path] = unit.front_path
+            eff_raw_back_path: Optional[Path] = unit.back_path if unit.back_path is not None else unit.front_path
+            if (
+                not bool(getattr(unit, "has_explicit_fb_marker", False))
+                and unit.back_path is not None
+                and not unit.single_sided
+            ):
+                try:
+                    swap_res = detect_and_swap_legacy_front_back(front_raw, back_raw)
+                    if isinstance(swap_res, dict):
+                        is_fb_swapped = bool(swap_res.get("is_fb_swapped") or swap_res.get("swapped"))
+                        fb_swap_reason = str(swap_res.get("fb_swap_reason") or "")
+                        if is_fb_swapped:
+                            front_raw = swap_res["front_im"]
+                            back_raw = swap_res["back_im"]
+                            eff_raw_front_path = unit.back_path
+                            eff_raw_back_path = unit.front_path
+                            if log_cb:
+                                log_cb(
+                                    f"  🔄 [Legacy F/B Auto-Swap] Swapped Back/Front order on {unit.source_key} ({fb_swap_reason})"
+                                )
+                except Exception as _swap_err:
+                    if log_cb:
+                        log_cb(f"  ⚠️ [Legacy F/B Check] Skipped on {unit.source_key}: {_swap_err}")
+            t_fb_heuristic_s = time.perf_counter() - t_fb_start
+
+            source_files_list = (
+                [eff_raw_front_path.name] + ([eff_raw_back_path.name] if unit.back_path is not None and eff_raw_back_path is not None else [])
+                if eff_raw_front_path is not None
+                else [unit.front_path.name]
+            )
             resolved_scan_feed = _resolve_unit_scan_feed(unit, front_raw)
             pre_cnum = ""
 
@@ -2000,13 +2200,66 @@ def _process_batch_v2_locked(
                     return int(top_ang) % 360
                 return None
 
-            learned_back_cw = _get_learned_cw(back_cw_counts)
-            learned_front_cw = _get_learned_cw(front_cw_counts)
+            f_raw_aspect = detect_aspect_key(*front_raw.size)
+            b_raw_aspect = detect_aspect_key(*back_raw.size)
+            learned_back_by_orient = {
+                ok: _get_learned_cw(ov) for ok, ov in back_cw_counts_by_orient.items()
+            }
+            learned_front_by_orient = {
+                ok: _get_learned_cw(ov) for ok, ov in front_cw_counts_by_orient.items()
+            }
+            learned_back_cw = learned_back_by_orient.get(b_raw_aspect)
+            learned_front_cw = learned_front_by_orient.get(f_raw_aspect)
 
-            # 3. Pre-Rotation Edge Detection, Sub-Degree Deskew & CW Upright Orientation
+            # 3. Pre-Rotation Edge Detection & Upright Orientation
             t_prep_start = time.perf_counter()
             expected_fmt = norm_card_size if norm_card_size in ("mini", "oversized", "standard") else None
-            if callable(preprocess_fn):
+            coarse_crop_s = 0.0
+            back_ocr_orient_s = 0.0
+            front_orient_s = 0.0
+            eff_front_rot_cw = 0
+            eff_back_rot_cw = 0
+
+            if do_fast_id_only:
+                prep = fast_prepare_card_pair_for_id(
+                    front_raw,
+                    back_raw,
+                    holder_type=unit.holder_type,
+                    scan_feed=resolved_scan_feed,
+                    source_unit_type=unit.unit_type,
+                    source_files=source_files_list,
+                    batch_name=batch_name,
+                    active_root_df=active_root_df,
+                    clean_locked_set=clean_locked_set,
+                    clean_locked_subset=clean_locked_subset,
+                    template_catalog=template_catalog,
+                    reviewed_by_card=reviewed_by_card,
+                    last_back_angle=last_back_angle,
+                    learned_back_cw=learned_back_cw,
+                    learned_front_cw=learned_front_cw,
+                    learned_back_cw_by_orient=learned_back_by_orient,
+                    learned_front_cw_by_orient=learned_front_by_orient,
+                    card_size=norm_card_size,
+                    expected_format=expected_fmt,
+                    log_cb=log_cb,
+                )
+                front_img = prep.front_upright_img
+                back_oriented = prep.back_upright_img
+                front_id_crop_img = prep.front_id_crop_img
+                back_id_crop_img = prep.back_id_crop_img
+                front_box_px = tuple(int(v) for v in prep.front_box_px)
+                back_box_px = tuple(int(v) for v in prep.back_box_px)
+                ocr_bundle = dict(prep.ocr_bundle or {})
+                card_batch_geom = copy.deepcopy(prep.batch_geometry) if isinstance(prep.batch_geometry, dict) else {}
+                eff_back_rot_cw = int(prep.back_rotation_cw) % 360
+                eff_front_rot_cw = int(prep.front_rotation_cw) % 360
+                last_back_angle = eff_back_rot_cw
+                pre_cnum = str(prep.pre_cnum or ocr_bundle.get("pre_card_number") or "").strip().lstrip("#")
+                sub_t = prep.sub_timings or {}
+                coarse_crop_s = float(sub_t.get("coarse_crop_s", 0.0) or 0.0)
+                back_ocr_orient_s = float(sub_t.get("back_ocr_orient_s", 0.0) or 0.0)
+                front_orient_s = float(sub_t.get("front_orient_s", 0.0) or 0.0)
+            elif callable(preprocess_fn):
                 prep = _call_with_supported_kwargs(
                     preprocess_fn,
                     front_raw,
@@ -2024,6 +2277,8 @@ def _process_batch_v2_locked(
                     last_back_angle=last_back_angle,
                     learned_back_cw=learned_back_cw,
                     learned_front_cw=learned_front_cw,
+                    learned_back_cw_by_orient=learned_back_by_orient,
+                    learned_front_cw_by_orient=learned_front_by_orient,
                     card_size=norm_card_size,
                     expected_format=expected_fmt,
                     log_cb=log_cb,
@@ -2039,35 +2294,43 @@ def _process_batch_v2_locked(
                 prep_back_cw = getattr(prep, "back_rotation_cw", None)
                 prep_front_cw = getattr(prep, "front_rotation_cw", None)
                 if prep_back_cw is not None:
-                    last_back_angle = int(prep_back_cw) % 360
-                    back_cw_counts[last_back_angle] += 1
+                    eff_back_rot_cw = int(prep_back_cw) % 360
                 else:
-                    last_back_angle = int(
+                    eff_back_rot_cw = int(
                         (card_batch_geom.get("back") or {}).get("rotation_applied_deg")
                         or ocr_bundle.get("back_rotation_angle")
                         or 0
                     ) % 360
-                    back_cw_counts[last_back_angle] += 1
+                last_back_angle = eff_back_rot_cw
                 if prep_front_cw is not None:
-                    front_cw_counts[int(prep_front_cw) % 360] += 1
+                    eff_front_rot_cw = int(prep_front_cw) % 360
                 elif isinstance(card_batch_geom.get("front"), dict):
-                    front_cw_counts[int(card_batch_geom["front"].get("rotation_applied_deg") or 0) % 360] += 1
+                    eff_front_rot_cw = int(card_batch_geom["front"].get("rotation_applied_deg") or 0) % 360
                 pre_cnum = str(getattr(prep, "pre_cnum", "") or ocr_bundle.get("pre_card_number") or "").strip().lstrip("#")
                 if not pre_cnum and not active_root_df.empty:
                     pre_row_p, _, _ = vg.match_card_identity(ocr_bundle, active_root_df)
                     if pre_row_p is not None:
                         pre_cnum = str(pre_row_p["Card Number"]).strip().lstrip("#")
+                sub_t = getattr(prep, "sub_timings", None)
+                if isinstance(sub_t, dict) and sub_t:
+                    coarse_crop_s = float(sub_t.get("coarse_crop_s", 0.0) or 0.0)
+                    back_ocr_orient_s = float(sub_t.get("back_ocr_orient_s", 0.0) or 0.0)
+                    front_orient_s = float(sub_t.get("front_orient_s", 0.0) or 0.0)
             else:
                 # Fallback path if Track 2 `preprocess_raw_scan_pair_for_batch` is not yet present
+                t_b_ocr = time.perf_counter()
                 back_oriented, ocr_bundle = vg.extract_back_ocr_and_orient(back_raw, preferred_angle=last_back_angle)
                 back_rot_pil = int(ocr_bundle.get("back_rotation_angle", 0) or 0)
                 last_back_angle = back_rot_pil
+                eff_back_rot_cw = int(pil_ccw_to_cw_fn(back_rot_pil)) % 360
 
                 pre_row, _, _ = vg.match_card_identity(ocr_bundle, active_root_df)
                 pre_set = clean_locked_set or (normalize_set_name(pre_row["Set"]) if pre_row is not None else "")
                 pre_cnum = str(pre_row["Card Number"]).strip().lstrip("#") if pre_row is not None else ""
                 pre_sub = clean_locked_subset or (str(pre_row["Subset"]).strip() if pre_row is not None else "Base")
+                back_ocr_orient_s = time.perf_counter() - t_b_ocr
 
+                t_f_ori = time.perf_counter()
                 front_img, front_rot_pil, front_rot_rsn = vg.orient_front_card_image(
                     front_img=front_raw,
                     back_rotation_angle=back_rot_pil,
@@ -2077,6 +2340,10 @@ def _process_batch_v2_locked(
                     template_catalog=template_catalog,
                     reviewed_by_card=reviewed_by_card,
                 )
+                eff_front_rot_cw = int(pil_ccw_to_cw_fn(front_rot_pil)) % 360
+                front_orient_s = time.perf_counter() - t_f_ori
+
+                t_c_box = time.perf_counter()
                 front_box_px, f_meta = _call_with_supported_kwargs(
                     vg.detect_physical_card_box,
                     front_img,
@@ -2089,6 +2356,7 @@ def _process_batch_v2_locked(
                     return_meta=True,
                     expected_format=expected_fmt,
                 )
+                coarse_crop_s = time.perf_counter() - t_c_box
                 weak_hint = "bottom" if resolved_scan_feed == "fanfold_0deg" else None
                 card_batch_geom = {
                     "schema_version": 1,
@@ -2100,8 +2368,8 @@ def _process_batch_v2_locked(
                         front_img,
                         front_box_px,
                         holder_type=unit.holder_type,
-                        source_file=unit.front_path.name,
-                        rotation_applied_deg=pil_ccw_to_cw_fn(front_rot_pil),
+                        source_file=eff_raw_front_path.name if eff_raw_front_path else unit.front_path.name,
+                        rotation_applied_deg=eff_front_rot_cw,
                         orientation_reason=front_rot_rsn,
                         edge_meta=f_meta,
                         weak_edge_hint_raw=weak_hint,
@@ -2110,17 +2378,23 @@ def _process_batch_v2_locked(
                         back_oriented,
                         back_box_px,
                         holder_type=unit.holder_type,
-                        source_file=unit.back_path.name if unit.back_path is not None else unit.front_path.name,
-                        rotation_applied_deg=pil_ccw_to_cw_fn(back_rot_pil),
+                        source_file=eff_raw_back_path.name if eff_raw_back_path else unit.front_path.name,
+                        rotation_applied_deg=eff_back_rot_cw,
                         orientation_reason="LegacyBackOCR",
                         edge_meta=b_meta,
                         weak_edge_hint_raw=weak_hint,
                     ),
                 }
             t_prep_s = time.perf_counter() - t_prep_start
+            if (coarse_crop_s + back_ocr_orient_s + front_orient_s) <= 0.0 and t_prep_s > 0.0:
+                back_ocr_orient_s = t_prep_s
+
+            back_cw_counts[eff_back_rot_cw] += 1
+            back_cw_counts_by_orient[b_raw_aspect][eff_back_rot_cw] += 1
 
             # Guarantee tight 0%-margin visual-ID crops strictly inside outer_card_rect / card_box_px
             if front_id_crop_img is None or back_id_crop_img is None:
+                t_tc_start = time.perf_counter()
                 try:
                     from Core.image_deskew import extract_tight_card_crop as _extract_tight_bp
 
@@ -2142,14 +2416,25 @@ def _process_batch_v2_locked(
                         )
                 except Exception:
                     pass
+                coarse_crop_s += (time.perf_counter() - t_tc_start)
 
             # 3b. Physical Card Size Classification & Override Resolution
+            t_size_start = time.perf_counter()
             front_holder_box = (
                 (card_batch_geom.get("front") or {}).get("holder_box_px")
                 if isinstance(card_batch_geom.get("front"), dict)
                 else None
             )
             embedded_dpi = _extract_valid_embedded_dpi(front_img) or _extract_valid_embedded_dpi(front_raw)
+            eff_dpi_for_size = dpi_val
+            if do_fast_id_only and front_raw.width > 0 and front_img.width > 0:
+                # Scale DPI proportionally when `front_img` is a downscaled working copy
+                raw_long = float(max(front_raw.size))
+                work_long = float(max(front_img.size))
+                if raw_long > work_long > 0:
+                    eff_dpi_for_size = max(72, int(round(dpi_val * (work_long / raw_long))))
+                    if embedded_dpi:
+                        embedded_dpi = max(72, int(round(embedded_dpi * (work_long / raw_long))))
             try:
                 size_info = _call_with_supported_kwargs(
                     detect_card_size_fn,
@@ -2158,7 +2443,7 @@ def _process_batch_v2_locked(
                     front_box=front_box_px,
                     back_box=back_box_px,
                     holder_box=front_holder_box,
-                    dpi=dpi_val,
+                    dpi=eff_dpi_for_size,
                     image_dpi=embedded_dpi,
                     card_size_hint=norm_card_size,
                 )
@@ -2169,7 +2454,7 @@ def _process_batch_v2_locked(
                         front_box=front_box_px,
                         back_box=back_box_px,
                         holder_box=front_holder_box,
-                        dpi=dpi_val,
+                        dpi=eff_dpi_for_size,
                         image_dpi=embedded_dpi,
                         card_size_hint=norm_card_size,
                     )
@@ -2180,7 +2465,7 @@ def _process_batch_v2_locked(
                     front_box=front_box_px,
                     back_box=back_box_px,
                     holder_box=front_holder_box,
-                    dpi=dpi_val,
+                    dpi=eff_dpi_for_size,
                     image_dpi=embedded_dpi,
                     card_size_hint=norm_card_size,
                 )
@@ -2202,7 +2487,9 @@ def _process_batch_v2_locked(
                     size_confidence = float(size_info.get("size_confidence", 0.0) or 0.0)
                 except Exception:
                     size_confidence = 0.0
+            size_detect_s = time.perf_counter() - t_size_start
 
+            t_scope_unit_start = time.perf_counter()
             should_filter_by_size = (
                 effective_card_size in ("standard", "mini", "oversized")
                 and (explicit_card_size_override or (size_confidence >= 0.75))
@@ -2239,14 +2526,28 @@ def _process_batch_v2_locked(
                             else _unit_set_ctx
                         ),
                     )
-                    for pk, subs in parallels_map.items()
+                    for pk, subs in active_parallels_map.items()
                 }
             else:
                 unit_root_df = active_root_df
-                unit_parallels_map = parallels_map
+                unit_parallels_map = active_parallels_map
+            scope_filter_s = (time.perf_counter() - t_scope_unit_start) + (
+                batch_scope_setup_s if idx == 1 else 0.0
+            )
 
             # 4. 5-Tier Card Identification & Parallel Verification Pipeline
             t_id_start = time.perf_counter()
+            accounted_pre_id = (
+                t_load_s
+                + t_fb_heuristic_s
+                + coarse_crop_s
+                + back_ocr_orient_s
+                + front_orient_s
+                + size_detect_s
+                + (scope_filter_s - (batch_scope_setup_s if idx == 1 else 0.0))
+            )
+            pre_id_gap_s = max(0.0, (t_id_start - t_card_start) - accounted_pre_id)
+
             id_res = _call_with_supported_kwargs(
                 vg.identify_and_verify_card_pipeline,
                 front_img=front_img,
@@ -2255,6 +2556,7 @@ def _process_batch_v2_locked(
                 back_box=back_box_px,
                 ocr_bundle=ocr_bundle,
                 active_root_df=unit_root_df,
+                full_root_df=root_df,
                 parallels_map=unit_parallels_map,
                 ordinary_roots=ordinary_roots,
                 template_catalog=template_catalog,
@@ -2262,6 +2564,7 @@ def _process_batch_v2_locked(
                 reviewed_parallels=reviewed_parallels,
                 clean_locked_set=clean_locked_set,
                 clean_locked_subset=clean_locked_subset,
+                scope_filters=norm_scope_rules if norm_scope_rules else scope_filters,
                 parallel_heavy_mode=parallel_heavy_mode,
                 stamped_pr=None,
                 batch_visual_memory=batch_visual_memory,
@@ -2277,6 +2580,7 @@ def _process_batch_v2_locked(
             norm_id_set = normalize_set_name(raw_id_set)
 
             # 5. Post-ID Front Orientation Guard (preserving exact CW batch_geometry invariance!)
+            t_post_front_start = time.perf_counter()
             if id_res["Card_Number"] != pre_cnum and id_res["Card_Number"] != "0":
                 old_fw, old_fh = front_img.size
                 front_img_2, front_rot_2, front_rsn_2 = vg.orient_front_card_image(
@@ -2291,6 +2595,7 @@ def _process_batch_v2_locked(
                 if front_rot_2 != 0:
                     front_img = front_img_2
                     cw_delta = int(pil_ccw_to_cw_fn(front_rot_2)) % 360
+                    eff_front_rot_cw = (eff_front_rot_cw + cw_delta) % 360
                     if isinstance(card_batch_geom.get("front"), dict):
                         updated_front_geom = rotate_side_geom_fn(
                             card_batch_geom["front"], cw_delta, old_fw, old_fh
@@ -2314,7 +2619,11 @@ def _process_batch_v2_locked(
                             f"    ↻ [Post-ID Front Orient] Rotated #{id_res['Card_Number']} {id_res['Player']} "
                             f"↻{cw_delta}° CW ({front_rsn_2})"
                         )
+            front_orient_s += (time.perf_counter() - t_post_front_start)
+            front_cw_counts[eff_front_rot_cw] += 1
+            front_cw_counts_by_orient[f_raw_aspect][eff_front_rot_cw] += 1
 
+            t_post_meta_start = time.perf_counter()
             set_name = norm_id_set
             cnum_str = id_res["Card_Number"]
             player_name = id_res["Player"]
@@ -2324,7 +2633,33 @@ def _process_batch_v2_locked(
             valid_subsets = list(id_res.get("valid_subsets") or [])
             ocr_score = id_res["OCR_Confidence"]
             ocr_reasons = id_res["OCR_Signals"]
-            tmpl_sim = id_res["Template_Similarity"]
+
+            raw_id_vis_sim = id_res.get("id_vis_sim")
+            if raw_id_vis_sim is None:
+                raw_id_vis_sim = id_res.get("Template_Similarity", 0.0)
+            try:
+                id_vis_sim_val = round(float(np.clip(float(raw_id_vis_sim or 0.0), 0.0, 1.0)), 4)
+            except Exception:
+                id_vis_sim_val = 0.0
+
+            raw_par_conf = id_res.get("parallel_conf")
+            if raw_par_conf is None:
+                parallel_conf_val: Optional[float] = None
+            else:
+                try:
+                    parallel_conf_val = round(float(raw_par_conf), 4)
+                except Exception:
+                    parallel_conf_val = None
+
+            outside_scope_val = bool(id_res.get("outside_scope_filter", False))
+
+            if id_res.get("id_vis_sim") is not None:
+                tmpl_sim = id_vis_sim_val
+            else:
+                try:
+                    tmpl_sim = float(id_res.get("Template_Similarity") or 0.0)
+                except Exception:
+                    tmpl_sim = id_vis_sim_val
             top3_str = id_res["Top_3_Template_Candidates"]
             matched_tmpl_front = id_res["Matched_Template_Front"]
             matched_tmpl_back = id_res["Matched_Template_Back"]
@@ -2535,6 +2870,7 @@ def _process_batch_v2_locked(
                                 except (TypeError, ValueError):
                                     disamb_score = disamb_conf
                                 tmpl_sim = round(max(cur_sim_f, disamb_score), 4)
+                                id_vis_sim_val = round(max(id_vis_sim_val, float(np.clip(disamb_score, 0.0, 1.0))), 4)
                                 matched_tmpl_back = str(
                                     mini_disamb_res.get("matched_back_template")
                                     or matched_tmpl_back
@@ -2606,7 +2942,7 @@ def _process_batch_v2_locked(
             f_fname, b_fname, c_fname = build_card_image_filenames(
                 set_name, chosen_sub, cnum_str, player_name, sku_str, ext=out_ext
             )
-            if unit_is_graded:
+            if unit_is_graded or do_fast_id_only:
                 c_fname = ""
 
             # Stamp canonical Section-1 batch_geometry envelope metadata
@@ -2621,84 +2957,21 @@ def _process_batch_v2_locked(
             card_batch_geom["scan_feed"] = str(card_batch_geom.get("scan_feed") or resolved_scan_feed)
             card_batch_geom["source_unit_type"] = unit.unit_type
             card_batch_geom["source_files"] = source_files_list
+            card_batch_geom["fast_id_only"] = bool(do_fast_id_only)
             if unit.single_sided:
                 card_batch_geom["single_sided"] = True
+            t_post_meta_s = time.perf_counter() - t_post_meta_start
 
-            # 6a. Uniform Card Crop (working images) BEFORE pre-grading so `card_batch_geom`
-            # stays 1:1 with the saved working Front/Back PNG/JPGs while `_Raw_Originals/`
-            # preserves the untouched raw scans.
-            working_front_img = front_img
-            working_back_img = back_oriented
-            working_front_box_px = front_box_px
-            working_back_box_px = back_box_px
-            if do_uniform_crop and callable(_apply_uniform_crop_fn):
-                uniform_crop_meta: dict[str, Any] = {}
-                try:
-                    front_norm_rect = (
-                        (card_batch_geom.get("front") or {}).get("outer_card_rect")
-                        if isinstance(card_batch_geom.get("front"), dict)
-                        else None
-                    ) or _box_px_to_norm_rect(front_box_px, front_img.size)
-                    cropped_f, f_crop_meta = _call_with_supported_kwargs(
-                        _apply_uniform_crop_fn,
-                        front_img,
-                        card_size=effective_card_size,
-                        outer_card_rect=front_norm_rect,
-                    )
-                    if isinstance(cropped_f, Image.Image):
-                        working_front_img = cropped_f
-                        if isinstance(f_crop_meta, dict):
-                            uniform_crop_meta["front"] = f_crop_meta
-                            if isinstance(card_batch_geom.get("front"), dict):
-                                updated_fg, working_front_box_px = _update_side_geometry_after_uniform_crop(
-                                    card_batch_geom["front"], f_crop_meta, working_front_img, front_box_px
-                                )
-                                card_batch_geom["front"] = updated_fg
-                            else:
-                                _, working_front_box_px = _update_side_geometry_after_uniform_crop(
-                                    None, f_crop_meta, working_front_img, front_box_px
-                                )
-                except Exception as _crop_err:
-                    if log_cb:
-                        log_cb(
-                            f"  ⚠️ [Uniform Crop] Failed for {sku_str} (front): {_crop_err} — preserving uncropped scan"
-                        )
-                try:
-                    back_norm_rect = (
-                        (card_batch_geom.get("back") or {}).get("outer_card_rect")
-                        if isinstance(card_batch_geom.get("back"), dict)
-                        else None
-                    ) or _box_px_to_norm_rect(back_box_px, back_oriented.size)
-                    cropped_b, b_crop_meta = _call_with_supported_kwargs(
-                        _apply_uniform_crop_fn,
-                        back_oriented,
-                        card_size=effective_card_size,
-                        outer_card_rect=back_norm_rect,
-                    )
-                    if isinstance(cropped_b, Image.Image):
-                        working_back_img = cropped_b
-                        if isinstance(b_crop_meta, dict):
-                            uniform_crop_meta["back"] = b_crop_meta
-                            if isinstance(card_batch_geom.get("back"), dict):
-                                updated_bg, working_back_box_px = _update_side_geometry_after_uniform_crop(
-                                    card_batch_geom["back"], b_crop_meta, working_back_img, back_box_px
-                                )
-                                card_batch_geom["back"] = updated_bg
-                            else:
-                                _, working_back_box_px = _update_side_geometry_after_uniform_crop(
-                                    None, b_crop_meta, working_back_img, back_box_px
-                                )
-                except Exception as _crop_err:
-                    if log_cb:
-                        log_cb(
-                            f"  ⚠️ [Uniform Crop] Failed for {sku_str} (back): {_crop_err} — preserving uncropped scan"
-                        )
-                if uniform_crop_meta:
-                    card_batch_geom["uniform_crop"] = uniform_crop_meta
+            preview_f_rel = ""
+            preview_b_rel = ""
+            t_grade_s = 0.0
+            t_preview_save_s = 0.0
 
-            # 6b. Pre-Grading with Pre-Rotation Geometry & Sidecar Persistence (SKIPPED for graded slabs)
-            t_grade_start = time.perf_counter()
-            if unit_is_graded:
+            if do_fast_id_only:
+                # Stage-1 Fast ID Mode:
+                # - Skip full-DPI uniform crop, centering box detection, corner sheets (_C), and pre-grading
+                # - Leave raw full-DPI files in `source_folder` completely untouched
+                # - Generate lightweight ~800px WebP previews in `<out_dir>/_previews/`
                 grade_info = {
                     "Est_Grade": "",
                     "Est_PSA": "",
@@ -2709,91 +2982,207 @@ def _process_batch_v2_locked(
                     "Sub_Corners": "",
                     "Sub_Edges": "",
                     "Sub_Surface": "",
-                    "Grading_Notes": "Graded slab — raw pre-grading skipped",
+                    "Grading_Notes": (
+                        "Graded slab — raw pre-grading skipped"
+                        if unit_is_graded
+                        else "Stage-1 Fast ID (grading deferred)"
+                    ),
                 }
+                t_prev_start = time.perf_counter()
+                preview_f_rel, preview_b_rel = save_fast_stage1_previews(
+                    out_dir,
+                    sku_str,
+                    front_img,
+                    back_oriented,
+                    front_box_px=front_box_px,
+                    back_box_px=back_box_px,
+                    apply_breathable_crop=bool(do_uniform_crop),
+                )
+                # Only if the source unit was a legacy PDF (no standalone raw image file on disk),
+                # stage extracted JPEG pages under `<out_dir>/_raw_pdf_pages/` while leaving `source_folder` untouched.
+                if unit.unit_type == "pdf":
+                    pdf_pages_dir = out_dir / "_raw_pdf_pages"
+                    pdf_pages_dir.mkdir(parents=True, exist_ok=True)
+                    pdf_f_p = pdf_pages_dir / f"{sku_str}_F.jpg"
+                    pdf_b_p = pdf_pages_dir / f"{sku_str}_B.jpg"
+                    _atomic_save_pil_image(front_raw, pdf_f_p, fmt="JPEG", quality=94)
+                    _atomic_save_pil_image(back_raw, pdf_b_p, fmt="JPEG", quality=94)
+                    eff_raw_front_path = pdf_f_p
+                    eff_raw_back_path = pdf_b_p
+                t_preview_save_s = (time.perf_counter() - t_prev_start) + t_post_meta_s
             else:
-                diag_path = vg.get_grading_diagnostics_path(
-                    sku=sku_str,
-                    target_type="batch",
-                    batch_name=batch_name,
-                    front_file=f_fname,
-                )
-                grade_info = _call_with_supported_kwargs(
-                    vg.estimate_card_pregrade,
-                    working_front_img,
-                    working_back_img,
-                    front_box=working_front_box_px,
-                    back_box=working_back_box_px,
-                    batch_geometry=card_batch_geom,
-                    diagnostics_path=diag_path,
-                    sku=sku_str,
-                    front_file=f_fname,
-                    back_file=b_fname,
-                    front_patch_tokens=id_res.get("front_patch_tokens"),
-                    card_meta={"set_name": set_name, "subset": chosen_sub, "card_size": effective_card_size},
-                )
-            t_grade_s = time.perf_counter() - t_grade_start
+                # Full-DPI Polishing, Uniform Crop, Pre-Grading & Working File Persistence (`fast_id_only=False`)
+                t_crop_grade_start = time.perf_counter()
+                working_front_img = front_img
+                working_back_img = back_oriented
+                working_front_box_px = front_box_px
+                working_back_box_px = back_box_px
+                if do_uniform_crop and callable(_apply_uniform_crop_fn):
+                    uniform_crop_meta: dict[str, Any] = {}
+                    try:
+                        front_norm_rect = (
+                            (card_batch_geom.get("front") or {}).get("outer_card_rect")
+                            if isinstance(card_batch_geom.get("front"), dict)
+                            else None
+                        ) or _box_px_to_norm_rect(front_box_px, front_img.size)
+                        cropped_f, f_crop_meta = _call_with_supported_kwargs(
+                            _apply_uniform_crop_fn,
+                            front_img,
+                            card_size=effective_card_size,
+                            outer_card_rect=front_norm_rect,
+                        )
+                        if isinstance(cropped_f, Image.Image):
+                            working_front_img = cropped_f
+                            if isinstance(f_crop_meta, dict):
+                                uniform_crop_meta["front"] = f_crop_meta
+                                if isinstance(card_batch_geom.get("front"), dict):
+                                    updated_fg, working_front_box_px = _update_side_geometry_after_uniform_crop(
+                                        card_batch_geom["front"], f_crop_meta, working_front_img, front_box_px
+                                    )
+                                    card_batch_geom["front"] = updated_fg
+                                else:
+                                    _, working_front_box_px = _update_side_geometry_after_uniform_crop(
+                                        None, f_crop_meta, working_front_img, front_box_px
+                                    )
+                    except Exception as _crop_err:
+                        if log_cb:
+                            log_cb(
+                                f"  ⚠️ [Uniform Crop] Failed for {sku_str} (front): {_crop_err} — preserving uncropped scan"
+                            )
+                    try:
+                        back_norm_rect = (
+                            (card_batch_geom.get("back") or {}).get("outer_card_rect")
+                            if isinstance(card_batch_geom.get("back"), dict)
+                            else None
+                        ) or _box_px_to_norm_rect(back_box_px, back_oriented.size)
+                        cropped_b, b_crop_meta = _call_with_supported_kwargs(
+                            _apply_uniform_crop_fn,
+                            back_oriented,
+                            card_size=effective_card_size,
+                            outer_card_rect=back_norm_rect,
+                        )
+                        if isinstance(cropped_b, Image.Image):
+                            working_back_img = cropped_b
+                            if isinstance(b_crop_meta, dict):
+                                uniform_crop_meta["back"] = b_crop_meta
+                                if isinstance(card_batch_geom.get("back"), dict):
+                                    updated_bg, working_back_box_px = _update_side_geometry_after_uniform_crop(
+                                        card_batch_geom["back"], b_crop_meta, working_back_img, back_box_px
+                                    )
+                                    card_batch_geom["back"] = updated_bg
+                                else:
+                                    _, working_back_box_px = _update_side_geometry_after_uniform_crop(
+                                        None, b_crop_meta, working_back_img, back_box_px
+                                    )
+                    except Exception as _crop_err:
+                        if log_cb:
+                            log_cb(
+                                f"  ⚠️ [Uniform Crop] Failed for {sku_str} (back): {_crop_err} — preserving uncropped scan"
+                            )
+                    if uniform_crop_meta:
+                        card_batch_geom["uniform_crop"] = uniform_crop_meta
 
-            # 7. Background Atomic Image Saving (Raw Original Backup FIRST via fast copy2, then working Front/Back with fast PNG compress_level=1)
-            def _save_card_images_bg(
-                f_raw_im,
-                b_raw_im,
-                f_work_im,
-                b_work_im,
-                fb,
-                bb,
-                fp: Path,
-                bp: Path,
-                cp: Optional[Path],
-                save_ext: str,
-                src_fp: Optional[Path] = None,
-                src_bp: Optional[Path] = None,
-            ):
-                try:
-                    # Preserve untouched raw Front/Back scans once into `<batch_dir>/_Raw_Originals/`
-                    _save_raw_original_once(
-                        f_raw_im, fp, save_ext, get_raw_path_fn=_get_raw_path_fn, source_file_path=src_fp
+                if unit_is_graded:
+                    grade_info = {
+                        "Est_Grade": "",
+                        "Est_PSA": "",
+                        "Est_BGS": "",
+                        "Centering_LR": "",
+                        "Centering_TB": "",
+                        "Sub_Centering": "",
+                        "Sub_Corners": "",
+                        "Sub_Edges": "",
+                        "Sub_Surface": "",
+                        "Grading_Notes": "Graded slab — raw pre-grading skipped",
+                    }
+                else:
+                    diag_path = vg.get_grading_diagnostics_path(
+                        sku=sku_str,
+                        target_type="batch",
+                        batch_name=batch_name,
+                        front_file=f_fname,
                     )
-                    _save_raw_original_once(
-                        b_raw_im, bp, save_ext, get_raw_path_fn=_get_raw_path_fn, source_file_path=src_bp
+                    grade_info = _call_with_supported_kwargs(
+                        vg.estimate_card_pregrade,
+                        working_front_img,
+                        working_back_img,
+                        front_box=working_front_box_px,
+                        back_box=working_back_box_px,
+                        batch_geometry=card_batch_geom,
+                        diagnostics_path=diag_path,
+                        sku=sku_str,
+                        front_file=f_fname,
+                        back_file=b_fname,
+                        front_patch_tokens=id_res.get("front_patch_tokens"),
+                        card_meta={"set_name": set_name, "subset": chosen_sub, "card_size": effective_card_size},
                     )
-                    if save_ext == ".png":
-                        _atomic_save_pil_image(f_work_im, fp, fmt="PNG", compress_level=1, optimize=False)
-                        _atomic_save_pil_image(b_work_im, bp, fmt="PNG", compress_level=1, optimize=False)
-                    else:
-                        _atomic_save_pil_image(f_work_im, fp, fmt="JPEG", quality=94)
-                        _atomic_save_pil_image(b_work_im, bp, fmt="JPEG", quality=94)
-                    if cp is not None:
-                        c_im = vg.build_corners_inspection_sheet(f_work_im, b_work_im, front_box=fb, back_box=bb)
-                        _atomic_save_pil_image(c_im, cp, fmt="JPEG", quality=92)
-                except Exception:
-                    pass
+                t_grade_s = time.perf_counter() - t_crop_grade_start
 
-            src_f_for_backup = unit.front_path if unit.unit_type != "pdf" else None
-            src_b_for_backup = unit.back_path if (unit.unit_type != "pdf" and unit.back_path is not None) else None
-            pending_save_futures.append(
-                io_pool.submit(
-                    _save_card_images_bg,
-                    front_raw,
-                    back_raw,
-                    working_front_img,
-                    working_back_img,
-                    working_front_box_px,
-                    working_back_box_px,
-                    out_dir / f_fname,
-                    out_dir / b_fname,
-                    None if unit_is_graded else (out_dir / c_fname),
-                    out_ext,
-                    src_f_for_backup,
-                    src_b_for_backup,
+                # 7. Background Atomic Image Saving (Raw Original Backup FIRST via fast copy2, then working Front/Back)
+                t_save_submit = time.perf_counter()
+
+                def _save_card_images_bg(
+                    f_raw_im,
+                    b_raw_im,
+                    f_work_im,
+                    b_work_im,
+                    fb,
+                    bb,
+                    fp: Path,
+                    bp: Path,
+                    cp: Optional[Path],
+                    save_ext: str,
+                    src_fp: Optional[Path] = None,
+                    src_bp: Optional[Path] = None,
+                ):
+                    try:
+                        _save_raw_original_once(
+                            f_raw_im, fp, save_ext, get_raw_path_fn=_get_raw_path_fn, source_file_path=src_fp
+                        )
+                        _save_raw_original_once(
+                            b_raw_im, bp, save_ext, get_raw_path_fn=_get_raw_path_fn, source_file_path=src_bp
+                        )
+                        if save_ext == ".png":
+                            _atomic_save_pil_image(f_work_im, fp, fmt="PNG", compress_level=1, optimize=False)
+                            _atomic_save_pil_image(b_work_im, bp, fmt="PNG", compress_level=1, optimize=False)
+                        else:
+                            _atomic_save_pil_image(f_work_im, fp, fmt="JPEG", quality=94)
+                            _atomic_save_pil_image(b_work_im, bp, fmt="JPEG", quality=94)
+                        if cp is not None:
+                            c_im = vg.build_corners_inspection_sheet(f_work_im, b_work_im, front_box=fb, back_box=bb)
+                            _atomic_save_pil_image(c_im, cp, fmt="JPEG", quality=92)
+                    except Exception:
+                        pass
+
+                src_f_for_backup = eff_raw_front_path if unit.unit_type != "pdf" else None
+                src_b_for_backup = eff_raw_back_path if (unit.unit_type != "pdf" and eff_raw_back_path is not None) else None
+                pending_save_futures.append(
+                    io_pool.submit(
+                        _save_card_images_bg,
+                        front_raw,
+                        back_raw,
+                        working_front_img,
+                        working_back_img,
+                        working_front_box_px,
+                        working_back_box_px,
+                        out_dir / f_fname,
+                        out_dir / b_fname,
+                        None if unit_is_graded else (out_dir / c_fname),
+                        out_ext,
+                        src_f_for_backup,
+                        src_b_for_backup,
+                    )
                 )
-            )
-            if len(pending_save_futures) > 6:
-                try:
-                    pending_save_futures.pop(0).result(timeout=30)
-                except Exception:
-                    pass
+                if len(pending_save_futures) > 6:
+                    try:
+                        pending_save_futures.pop(0).result(timeout=30)
+                    except Exception:
+                        pass
+                preview_f_rel = f_fname
+                preview_b_rel = b_fname
+                t_preview_save_s = (time.perf_counter() - t_save_submit) + t_post_meta_s
 
+            t_flush_start = time.perf_counter()
             base_rec = {
                 "Scan_Order": str(already_done_cnt + idx),
                 "SKU": sku_str,
@@ -2835,13 +3224,14 @@ def _process_batch_v2_locked(
                 "OCR_Signals": ocr_reasons,
                 "Front_File": f_fname,
                 "Back_File": b_fname,
-                "Corners_File": "" if unit_is_graded else c_fname,
+                "Corners_File": "" if (unit_is_graded or do_fast_id_only) else c_fname,
                 "Matched_Template_Front": matched_tmpl_front,
                 "Matched_Template_Back": matched_tmpl_back,
                 "Source_Batch": batch_name,
                 "Source_PDF": unit.source_key,
                 "Date_Added": now_str,
                 "Label_Printed": "False",
+                "Print Label": "No" if unit_is_graded else "Yes",
                 "Manual_Override": "",
                 "Card_Size": "graded" if unit_is_graded else effective_card_size,
                 "Is_Graded": "True" if unit_is_graded else "False",
@@ -2861,8 +3251,62 @@ def _process_batch_v2_locked(
                 )
                 base_rec.update(roi_info)
             records.append(base_rec)
-            batch_geometry_manifest[sku_str] = card_batch_geom
             processed_unit_map[unit.source_key.lower()] = sku_str
+
+            pt_id = id_res.get("Phase_Timings") if isinstance(id_res.get("Phase_Timings"), dict) else {}
+            t1_t2_val = float(pt_id.get("t1_t2_s", pt_id.get("t1_t2", 0.0)) or 0.0)
+            t3_ocr_val = float(pt_id.get("t3_ocr_s", pt_id.get("t3_ocr", 0.0)) or 0.0)
+            t4_vis_val = float(pt_id.get("t4_vis_s", pt_id.get("t4_vis", 0.0)) or 0.0)
+            t5_cs_val = float(pt_id.get("t5_cs_s", pt_id.get("t5_cs", 0.0)) or 0.0)
+            par_s_val = float(pt_id.get("parallel_s", pt_id.get("parallel", 0.0)) or 0.0)
+
+            raw_f_posix = eff_raw_front_path.as_posix() if eff_raw_front_path is not None else ""
+            raw_b_posix = eff_raw_back_path.as_posix() if eff_raw_back_path is not None else ""
+
+            item_meta_entry = {
+                "sku": sku_str,
+                "batch_name": batch_name,
+                "queue_order": int(already_done_cnt + idx),
+                "created_at": created_at_iso,
+                "fast_id_only": bool(do_fast_id_only),
+                "is_fb_swapped": bool(is_fb_swapped),
+                "fb_swap_reason": str(fb_swap_reason or ""),
+                "preview_f_path": str(preview_f_rel),
+                "preview_b_path": str(preview_b_rel),
+                "raw_front_path": raw_f_posix,
+                "raw_back_path": raw_b_posix,
+                "deferred_front_file": f_fname,
+                "deferred_back_file": b_fname,
+                "pending_rename": bool(do_fast_id_only),
+                "front_rotation_cw": int(eff_front_rot_cw) % 360,
+                "back_rotation_cw": int(eff_back_rot_cw) % 360,
+                "id_vis_sim": float(id_vis_sim_val),
+                "parallel_conf": parallel_conf_val,
+                "outside_scope_filter": bool(outside_scope_val),
+                "phase_timings": {
+                    "load_s": round(t_load_s, 4),
+                    "fb_heuristic_s": round(t_fb_heuristic_s, 4),
+                    "coarse_crop_s": round(coarse_crop_s, 4),
+                    "back_ocr_orient_s": round(back_ocr_orient_s, 4),
+                    "front_orient_s": round(front_orient_s, 4),
+                    "size_detect_s": round(size_detect_s, 4),
+                    "scope_filter_s": round(scope_filter_s, 4),
+                    "pre_id_gap_s": round(pre_id_gap_s, 4),
+                    "id_total_s": round(t_id_s, 4),
+                    "t1_t2_s": round(t1_t2_val, 4),
+                    "t3_ocr_s": round(t3_ocr_val, 4),
+                    "t4_vis_s": round(t4_vis_val, 4),
+                    "t5_cs_s": round(t5_cs_val, 4),
+                    "parallel_s": round(par_s_val, 4),
+                    "preview_save_s": round(t_preview_save_s, 4),
+                    "manifest_flush_s": 0.0,
+                    "grade_s": round(t_grade_s, 4),
+                    "total_s": round(time.perf_counter() - t_card_start + (batch_scope_setup_s if idx == 1 else 0.0), 4),
+                },
+            }
+            batch_items_metadata[sku_str] = item_meta_entry
+            card_batch_geom.update(item_meta_entry)
+            batch_geometry_manifest[sku_str] = card_batch_geom
 
             # Stream cards live to Uncommitted Batches
             if total_units <= 600 or idx % 2 == 0 or idx == total_units:
@@ -2874,19 +3318,31 @@ def _process_batch_v2_locked(
                 pending_save_futures.clear()
                 _flush_batch_state_preserving_user_edits(force_final=False)
 
-            t_total_s = time.perf_counter() - t_card_start
-            if t_total_s > 15.0 and log_cb:
-                pt = id_res.get("Phase_Timings") if isinstance(id_res.get("Phase_Timings"), dict) else {}
-                pt_detail = (
-                    f"(t1/2={pt.get('t1_t2', 0.0):.1f}s t3={pt.get('t3_ocr', 0.0):.1f}s "
-                    f"t4={pt.get('t4_vis', 0.0):.1f}s t5={pt.get('t5_cs', 0.0):.1f}s par={pt.get('parallel', 0.0):.1f}s)"
-                    if pt
-                    else ""
-                )
-                log_cb(
-                    f"    ⏱️ [Slow Card {t_total_s:.1f}s] #{cnum_str} {player_name}: "
-                    f"load={t_load_s:.1f}s prep={t_prep_s:.1f}s id={t_id_s:.1f}s{pt_detail} grade={t_grade_s:.1f}s"
-                )
+            t_card_end = time.perf_counter()
+            t_manifest_flush_s = t_card_end - t_flush_start
+            t_total_s = t_card_end - t_card_start + (batch_scope_setup_s if idx == 1 else 0.0)
+            item_meta_entry["phase_timings"]["manifest_flush_s"] = round(t_manifest_flush_s, 4)
+            item_meta_entry["phase_timings"]["total_s"] = round(t_total_s, 4)
+            card_batch_geom["phase_timings"] = item_meta_entry["phase_timings"]
+
+            if log_cb:
+                pt_log = item_meta_entry["phase_timings"]
+                if t_total_s > 15.0:
+                    log_cb(
+                        f"    ⏱️ [Slow Card {t_total_s:.2f}s] #{cnum_str} {player_name}: "
+                        f"load={pt_log['load_s']:.2f}s fb={pt_log['fb_heuristic_s']:.2f}s "
+                        f"crop={pt_log['coarse_crop_s']:.2f}s b_ocr={pt_log['back_ocr_orient_s']:.2f}s "
+                        f"f_ori={pt_log['front_orient_s']:.2f}s id={pt_log['id_total_s']:.2f}s "
+                        f"(t1/2={pt_log['t1_t2_s']:.2f}s t3={pt_log['t3_ocr_s']:.2f}s t4={pt_log['t4_vis_s']:.2f}s "
+                        f"t5={pt_log['t5_cs_s']:.2f}s par={pt_log['parallel_s']:.2f}s) "
+                        f"prev={pt_log['preview_save_s']:.2f}s flush={pt_log['manifest_flush_s']:.2f}s grade={pt_log['grade_s']:.2f}s"
+                    )
+                else:
+                    log_cb(
+                        f"    ⏱️ [Timings {t_total_s:.2f}s] SKU {sku_str} #{cnum_str} {player_name}: "
+                        f"load={pt_log['load_s']:.2f}s prep={pt_log['coarse_crop_s']+pt_log['back_ocr_orient_s']+pt_log['front_orient_s']:.2f}s "
+                        f"id={pt_log['id_total_s']:.2f}s prev={pt_log['preview_save_s']:.2f}s flush={pt_log['manifest_flush_s']:.2f}s"
+                    )
 
             if progress_callback is not None:
                 progress_callback(

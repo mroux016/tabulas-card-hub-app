@@ -315,6 +315,92 @@ class LocalScannerPrototypeBank:
             return self.save()
         return None
 
+    def _entry_matches_spec(self, meta: dict[str, Any], spec: Any) -> bool:
+        """Return True when stored `meta` matches a `(set, subset[, scanner_source])` spec."""
+        if isinstance(spec, dict):
+            s_name = str(spec.get("set_name") or spec.get("Set") or spec.get("set") or "").strip()
+            sub_name = str(spec.get("subset_name") or spec.get("Subset") or spec.get("subset") or "").strip()
+            src_raw = spec.get("scanner_source")
+        elif isinstance(spec, (tuple, list)) and len(spec) >= 2:
+            s_name = str(spec[0] or "").strip()
+            sub_name = str(spec[1] or "").strip()
+            src_raw = spec[2] if len(spec) >= 3 else None
+        else:
+            return False
+
+        if not s_name:
+            return False
+
+        meta_set = str(meta.get("set_name") or "").strip()
+        meta_sub = str(meta.get("subset_name") or "").strip()
+        meta_src = str(meta.get("scanner_source") or "").strip()
+
+        if meta_set.lower() != s_name.lower():
+            return False
+        if sub_name and sub_name != "*" and meta_sub.lower() != sub_name.lower():
+            return False
+        if src_raw is not None:
+            src_str = str(src_raw).strip()
+            if src_str and src_str != "*" and meta_src.lower() != src_str.lower():
+                return False
+        return True
+
+    def count_matching_prototypes(self, specs: list[Any]) -> int:
+        """Count stored prototype entries matching any item in `specs` without mutating state."""
+        if not self._meta or not specs:
+            return 0
+        matched = 0
+        for meta in self._meta:
+            if any(self._entry_matches_spec(meta, sp) for sp in specs):
+                matched += 1
+        return matched
+
+    def remove_prototypes(
+        self,
+        specs: list[Any],
+        *,
+        auto_save: bool = True,
+    ) -> int:
+        """Atomically purge prototype entries matching any `(set_name, subset_name[, scanner_source])` in `specs`.
+
+        Removes matching entries completely from `_meta`, `_embeddings`, and `_lab_stats`
+        so mis-identified commits cannot leave blended embeddings behind, rebuilds
+        `_key_to_idx`, and optionally persists atomically to disk.
+        Returns the number of prototype entries purged.
+        """
+        if not self._meta or not specs:
+            return 0
+
+        kept_meta: list[dict[str, Any]] = []
+        kept_embs: list[np.ndarray] = []
+        kept_labs: list[np.ndarray] = []
+        kept_keys: dict[tuple[str, str, str], int] = {}
+        removed = 0
+
+        for idx, meta in enumerate(self._meta):
+            if any(self._entry_matches_spec(meta, sp) for sp in specs):
+                removed += 1
+                continue
+            new_idx = len(kept_meta)
+            key = (
+                str(meta["set_name"]),
+                str(meta["subset_name"]),
+                str(meta["scanner_source"]),
+            )
+            kept_keys[key] = new_idx
+            kept_meta.append(meta)
+            kept_embs.append(self._embeddings[idx])
+            kept_labs.append(self._lab_stats[idx])
+
+        if removed > 0:
+            self._meta = kept_meta
+            self._embeddings = kept_embs
+            self._lab_stats = kept_labs
+            self._key_to_idx = kept_keys
+            if auto_save:
+                self.save()
+        return removed
+
     def save(self) -> tuple[Path, Path]:
         """Persist prototype vectors (`prototypes_vectors.npz`) and metadata (`prototypes_meta.json`)."""
         self.storage_dir.mkdir(parents=True, exist_ok=True)

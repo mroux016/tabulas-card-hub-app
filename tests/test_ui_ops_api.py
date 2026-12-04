@@ -1677,7 +1677,7 @@ def test_sprint2_card_level_separation_and_label_exclusion(tmp_path, monkeypatch
 
     monkeypatch.setattr(le, "generate_labels_pdf", _fake_gen_pdf)
 
-    st_lb1, res_lb1 = _invoke_post(hub, "/api/labels/generate", {"mode": "production", "reprintMode": "unprinted_only"})
+    st_lb1, res_lb1 = _invoke_post(hub, "/api/labels/generate", {"mode": "production", "reprintMode": "unprinted_only", "markPrinted": False})
     assert st_lb1 == 200 and res_lb1["success"] is True
     assert res_lb1["skippedGradedCount"] == 3
     assert res_lb1["printedSkus"] == ["1000001"]

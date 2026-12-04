@@ -657,6 +657,72 @@ def lookup_card_details(
 # ==============================================================================
 # 3. 1-ROW-PER-CARD INVENTORY.CSV & 7-DIGIT SKU ALLOCATOR
 # ==============================================================================
+_PRINT_LABEL_TRUTHY = {"true", "1", "yes", "y", "on"}
+_PRINT_LABEL_FALSY = {"false", "0", "no", "n", "off"}
+
+
+def resolve_print_label_value(row) -> str:
+    """
+    Resolves canonical `Print Label` ('Yes' or 'No') from a row/dict/Series.
+    Preserves 'No' across legacy `Label_Printed`, `Skip_Label`, `Print Label`, and graded slabs.
+    """
+    if is_card_graded(row):
+        return "No"
+
+    def _get(k: str) -> str:
+        if isinstance(row, dict):
+            val = row.get(k, "")
+        else:
+            try:
+                val = row[k] if k in row else getattr(row, k, "")
+            except Exception:
+                val = ""
+        return str(val or "").strip().lower()
+
+    if _get("Print Label") in _PRINT_LABEL_FALSY:
+        return "No"
+    if _get("Label_Printed") in _PRINT_LABEL_TRUTHY:
+        return "No"
+    if _get("Skip_Label") in _PRINT_LABEL_TRUTHY:
+        return "No"
+    return "Yes"
+
+
+def normalize_print_label_df(df: pd.DataFrame) -> pd.DataFrame:
+    """
+    Normalizes `Print Label` ('Yes'/'No') and keeps `Label_Printed` ('False'/'True')
+    strictly in sync without ever losing 'No' on already-printed or graded SKUs.
+    """
+    if df is None:
+        return pd.DataFrame(columns=EFFECTIVE_INVENTORY_COLUMNS)
+    out = df.fillna("").copy()
+    if out.empty:
+        if "Print Label" not in out.columns:
+            out["Print Label"] = ""
+        if "Label_Printed" not in out.columns:
+            out["Label_Printed"] = ""
+        return out
+
+    idx = out.index
+    col_or_empty = lambda c: (
+        out[c].fillna("").astype(str).str.strip().str.lower().replace({"nan": "", "none": "", "<na>": ""})
+        if c in out.columns
+        else pd.Series("", index=idx, dtype=str)
+    )
+
+    is_g = col_or_empty("Is_Graded").isin(_PRINT_LABEL_TRUTHY) | (
+        (col_or_empty("Grading_Company") != "") & (col_or_empty("Graded_Grade") != "")
+    )
+    pl_no = col_or_empty("Print Label").isin(_PRINT_LABEL_FALSY)
+    lp_yes = col_or_empty("Label_Printed").isin(_PRINT_LABEL_TRUTHY)
+    sl_yes = col_or_empty("Skip_Label").isin(_PRINT_LABEL_TRUTHY)
+
+    no_mask = is_g | pl_no | lp_yes | sl_yes
+    out["Print Label"] = no_mask.map({True: "No", False: "Yes"})
+    out["Label_Printed"] = no_mask.map({True: "True", False: "False"})
+    return out
+
+
 def load_inventory_df() -> pd.DataFrame:
     """Loads Inventory/Inventory.csv ensuring all EFFECTIVE_INVENTORY_COLUMNS exist and SKUs are assigned."""
     ensure_directories()
@@ -691,6 +757,8 @@ def load_inventory_df() -> pd.DataFrame:
                 df[col] = "For Sale"
             elif col == "Copy_Number":
                 df[col] = "1"
+            elif col == "Print Label":
+                df[col] = "Yes"
             elif col in ("Needs_Review", "Label_Printed", "Is_Graded", "Slab_Verified", "Skip_Label"):
                 df[col] = "False"
             elif col == "Valuation_Source":
@@ -705,6 +773,7 @@ def load_inventory_df() -> pd.DataFrame:
     df["Is_Graded"] = df["Is_Graded"].replace("", "False")
     df["Slab_Verified"] = df["Slab_Verified"].replace("", "False")
     df["Skip_Label"] = df["Skip_Label"].replace("", "False")
+    df = normalize_print_label_df(df)
     df["Min_Sale_Price"] = [
         msp if str(msp).strip() else str(raw or "").strip()
         for msp, raw in zip(df["Min_Sale_Price"], df["Raw_Price"])
@@ -726,13 +795,15 @@ def load_inventory_df() -> pd.DataFrame:
 def save_inventory_df(df: pd.DataFrame) -> pd.DataFrame:
     """Saves Inventory/Inventory.csv safely with all standard and graded columns."""
     ensure_directories()
-    out = df.copy()
+    out = df.fillna("").copy()
     for col in EFFECTIVE_INVENTORY_COLUMNS:
         if col not in out.columns:
             if col == "Hold_Tag":
                 out[col] = "For Sale"
             elif col == "Rec_Sale_Price":
                 out[col] = out.get("Raw_Price", "")
+            elif col == "Print Label":
+                out[col] = "Yes"
             elif col in ("Is_Graded", "Slab_Verified", "Skip_Label"):
                 out[col] = "False"
             else:
@@ -742,6 +813,7 @@ def save_inventory_df(df: pd.DataFrame) -> pd.DataFrame:
     out["Is_Graded"] = out["Is_Graded"].replace("", "False")
     out["Slab_Verified"] = out["Slab_Verified"].replace("", "False")
     out["Skip_Label"] = out["Skip_Label"].replace("", "False")
+    out = normalize_print_label_df(out)
     out["Card Number"] = out["Card Number"].astype(str).str.strip().str.lstrip("#")
     out["Print Run"] = out["Print Run"].map(format_print_run)
     out = out[EFFECTIVE_INVENTORY_COLUMNS]
@@ -819,6 +891,8 @@ def merge_inventory_updates_by_sku(
             if target_idx is None:
                 continue
             b_rec = base_lookup.get(u_sku)
+            pl_updated = False
+            lp_updated = False
             for col in allowed_cols:
                 new_val = normalize_set_name(u_row.get(col)) if col == "Set" else u_row.get(col)
                 if b_rec is not None:
@@ -828,9 +902,124 @@ def merge_inventory_updates_by_sku(
                 if col not in fresh_df.columns:
                     fresh_df[col] = ""
                 fresh_df.at[target_idx, col] = new_val
+                if col == "Print Label":
+                    pl_updated = True
+                elif col == "Label_Printed":
+                    lp_updated = True
+            if pl_updated and not lp_updated:
+                pl_norm = str(fresh_df.at[target_idx, "Print Label"] or "").strip().lower()
+                if pl_norm in _PRINT_LABEL_FALSY:
+                    fresh_df.at[target_idx, "Print Label"] = "No"
+                    fresh_df.at[target_idx, "Label_Printed"] = "True"
+                elif pl_norm in _PRINT_LABEL_TRUTHY:
+                    fresh_df.at[target_idx, "Print Label"] = "Yes"
+                    fresh_df.at[target_idx, "Label_Printed"] = "False"
+                    if "Skip_Label" in fresh_df.columns and not is_card_graded(fresh_df.loc[target_idx]):
+                        fresh_df.at[target_idx, "Skip_Label"] = "False"
+            elif lp_updated and not pl_updated:
+                lp_norm = str(fresh_df.at[target_idx, "Label_Printed"] or "").strip().lower()
+                if lp_norm in _PRINT_LABEL_TRUTHY:
+                    fresh_df.at[target_idx, "Print Label"] = "No"
+                    fresh_df.at[target_idx, "Label_Printed"] = "True"
+                elif lp_norm in _PRINT_LABEL_FALSY:
+                    fresh_df.at[target_idx, "Print Label"] = "Yes"
+                    fresh_df.at[target_idx, "Label_Printed"] = "False"
+                    if "Skip_Label" in fresh_df.columns and not is_card_graded(fresh_df.loc[target_idx]):
+                        fresh_df.at[target_idx, "Skip_Label"] = "False"
         return fresh_df
 
     return update_inventory_df_atomic(_apply_merge, timeout=timeout)
+
+
+def set_inventory_print_label(
+    print_label: str,
+    skus: Optional[list[str]] = None,
+    min_sku: Optional[int | str] = None,
+    max_sku: Optional[int | str] = None,
+    cutoff_sku: Optional[int | str] = None,
+    source_batch: Optional[str] = None,
+) -> dict:
+    """
+    Bulk-updates `Print Label` ('Yes' or 'No') on Inventory.csv by explicit SKU list
+    and/or SKU numeric range/cutoff (`min_sku`, `max_sku` / `cutoff_sku`) and/or `source_batch`.
+    Keeps `Label_Printed` and `Skip_Label` synchronized so `Print Label` never drifts.
+    """
+    raw_pl = str(print_label or "").strip().lower()
+    if raw_pl in _PRINT_LABEL_TRUTHY:
+        target_val = "Yes"
+    elif raw_pl in _PRINT_LABEL_FALSY:
+        target_val = "No"
+    else:
+        raise ValueError(f"Invalid print_label value '{print_label}'; expected 'Yes' or 'No'.")
+
+    sku_set = {str(s).strip() for s in (skus or []) if str(s or "").strip()}
+
+    def _parse_opt_int(val) -> Optional[int]:
+        if val is None or str(val).strip() == "":
+            return None
+        digits = re.sub(r"[^0-9]", "", str(val).strip())
+        return int(digits) if digits else None
+
+    lo_sku = _parse_opt_int(min_sku)
+    hi_sku = _parse_opt_int(max_sku if max_sku is not None and str(max_sku).strip() != "" else cutoff_sku)
+    batch_filter = str(source_batch or "").strip()
+
+    if not sku_set and lo_sku is None and hi_sku is None and not batch_filter:
+        cur_df = load_inventory_df()
+        return {
+            "success": True,
+            "print_label": target_val,
+            "updated_count": 0,
+            "updated_skus": [],
+            "total_rows": len(cur_df),
+        }
+
+    updated_skus: list[str] = []
+
+    def _apply_bulk(df: pd.DataFrame) -> pd.DataFrame:
+        if df.empty or "SKU" not in df.columns:
+            return df
+        df = df.copy()
+        sku_series = df["SKU"].astype(str).str.strip()
+        mask = pd.Series(True, index=df.index)
+        if sku_set:
+            mask = mask & sku_series.isin(sku_set)
+        if lo_sku is not None or hi_sku is not None:
+            sku_nums = pd.to_numeric(sku_series, errors="coerce")
+            if lo_sku is not None:
+                mask = mask & (sku_nums >= lo_sku)
+            if hi_sku is not None:
+                mask = mask & (sku_nums <= hi_sku)
+        if batch_filter:
+            if "Source_Batch" in df.columns:
+                mask = mask & (df["Source_Batch"].astype(str).str.strip() == batch_filter)
+            else:
+                mask = pd.Series(False, index=df.index)
+
+        for idx_r in df.index[mask]:
+            row_d = df.loc[idx_r].to_dict()
+            if target_val == "Yes" and is_card_graded(row_d):
+                # Graded slabs always stay 'No'
+                df.at[idx_r, "Print Label"] = "No"
+                df.at[idx_r, "Label_Printed"] = "True"
+                continue
+            df.at[idx_r, "Print Label"] = target_val
+            df.at[idx_r, "Label_Printed"] = "False" if target_val == "Yes" else "True"
+            if target_val == "Yes" and "Skip_Label" in df.columns:
+                df.at[idx_r, "Skip_Label"] = "False"
+            s_val = str(df.at[idx_r, "SKU"] or "").strip()
+            if s_val:
+                updated_skus.append(s_val)
+        return df
+
+    saved_df = update_inventory_df_atomic(_apply_bulk)
+    return {
+        "success": True,
+        "print_label": target_val,
+        "updated_count": len(updated_skus),
+        "updated_skus": updated_skus,
+        "total_rows": len(saved_df),
+    }
 
 
 def normalize_inventory_set_names(
@@ -1417,6 +1606,7 @@ def sync_inventory_copy_numbers_and_files(
         elif old_c or (sku_str, "C") in sku_file_index:
             out.at[idx, "Corners_File"] = new_c
 
+    out = normalize_print_label_df(out)
     log_action_detail(
         f"Inventory sync complete: {len(out)} SKU(s) verified, {copy_changed_count} copy #s adjusted, {renamed_sets_count} image set(s) renamed.",
         monitor_title=f"Inventory Sync Complete ({renamed_sets_count} Renamed)",
@@ -1698,6 +1888,7 @@ def apply_manifest_overrides_and_rename(
     df_override: pd.DataFrame = None,
     target_skus: Optional[set[str]] = None,
     master_df_override: Optional[pd.DataFrame] = None,
+    defer_renames: bool = False,
 ) -> tuple[pd.DataFrame, int, int]:
     """
     Validates and applies overrides on a batch manifest, auto-updates Team, Print_Run,
@@ -1832,25 +2023,26 @@ def apply_manifest_overrides_and_rename(
 
         if (old_f, old_b, old_c) != (new_f, new_b, new_c):
             renamed_count += 1
-            for old_name, new_name, tag in [(old_f, new_f, "F"), (old_b, new_b, "B"), (old_c, new_c, "C")]:
-                if not old_name:
-                    continue
-                src_p = batch_dir / old_name
-                tmp_ext = Path(new_name).suffix or ".jpg"
-                tmp_p = batch_dir / f"__tmp_rename_{row_idx}_{tag}{tmp_ext}"
-                dst_p = batch_dir / new_name
-                if src_p.exists():
-                    _safe_move_file(src_p, tmp_p)
-                    temp_moves.append((tmp_p, dst_p))
-                if tag in ("F", "B"):
-                    from Core.image_deskew import get_raw_original_path, resolve_existing_raw_original_path
-                    raw_src_p = resolve_existing_raw_original_path(batch_dir / old_name)
-                    if raw_src_p is not None and raw_src_p.exists():
-                        raw_dst_p = get_raw_original_path(batch_dir / new_name)
-                        raw_dst_p.parent.mkdir(parents=True, exist_ok=True)
-                        raw_tmp_p = raw_dst_p.with_name(f"__tmp_rename_{row_idx}_{tag}{tmp_ext}")
-                        _safe_move_file(raw_src_p, raw_tmp_p)
-                        temp_moves.append((raw_tmp_p, raw_dst_p))
+            if not defer_renames:
+                for old_name, new_name, tag in [(old_f, new_f, "F"), (old_b, new_b, "B"), (old_c, new_c, "C")]:
+                    if not old_name:
+                        continue
+                    src_p = batch_dir / old_name
+                    tmp_ext = Path(new_name).suffix or ".jpg"
+                    tmp_p = batch_dir / f"__tmp_rename_{row_idx}_{tag}{tmp_ext}"
+                    dst_p = batch_dir / new_name
+                    if src_p.exists():
+                        _safe_move_file(src_p, tmp_p)
+                        temp_moves.append((tmp_p, dst_p))
+                    if tag in ("F", "B"):
+                        from Core.image_deskew import get_raw_original_path, resolve_existing_raw_original_path
+                        raw_src_p = resolve_existing_raw_original_path(batch_dir / old_name)
+                        if raw_src_p is not None and raw_src_p.exists():
+                            raw_dst_p = get_raw_original_path(batch_dir / new_name)
+                            raw_dst_p.parent.mkdir(parents=True, exist_ok=True)
+                            raw_tmp_p = raw_dst_p.with_name(f"__tmp_rename_{row_idx}_{tag}{tmp_ext}")
+                            _safe_move_file(raw_src_p, raw_tmp_p)
+                            temp_moves.append((raw_tmp_p, raw_dst_p))
 
     for tmp_p, dst_p in temp_moves:
         if tmp_p.exists():
@@ -2005,7 +2197,8 @@ def commit_batch_to_inventory(
             "OCR_Confidence": str(row.get("OCR_Confidence", "")).strip(),
             "Template_Similarity": str(row.get("Template_Similarity", "")).strip(),
             "Needs_Review": "False",
-            "Label_Printed": str(row.get("Label_Printed", "False")).strip() or "False",
+            "Print Label": resolve_print_label_value(row),
+            "Label_Printed": "True" if resolve_print_label_value(row) == "No" else "False",
             "Date_Added": str(row.get("Date_Added", now_str)).strip() or now_str,
             "Source_Batch": str(row.get("Source_Batch", batch_dir.name)).strip(),
         }
@@ -2719,7 +2912,8 @@ def commit_batch_to_inventory_v2(
             "Copy_Number": str(r.get("Copy_Number") or "1").strip(),
             "Status": str(r.get("Status") or "In Stock").strip() or "In Stock",
             "Hold_Tag": str(r.get("Hold_Tag") or "For Sale").strip() or "For Sale",
-            "Label_Printed": str(r.get("Label_Printed") or "False").strip() or "False",
+            "Print Label": resolve_print_label_value(r),
+            "Label_Printed": "True" if resolve_print_label_value(r) == "No" else "False",
             "Needs_Review": str(r.get("Needs_Review") or "False").strip() or "False",
             "Source_Batch": batch_name,
             "Date_Added": today_str,
@@ -2952,6 +3146,35 @@ def commit_batch_to_inventory_v2(
         "sales_strategy_recalculated": bool(sales_strategy_res and sales_strategy_res.get("success")),
         "sales_strategy_summary": (sales_strategy_res or {}).get("summary", {}),
     }
+
+
+def commit_batches(
+    batch_names,
+    move_images: bool = True,
+    wait_phase2: bool = False,
+    recalculate_sales_strategy: bool = True,
+    log_cb: Optional[Callable[[str], None]] = None,
+    progress_cb: Optional[Callable[[int, int, dict], None]] = None,
+) -> dict:
+    """
+    Two-Phase Batch Commit Engine (`Core/commit_pipeline.py`):
+      - Phase 1 (Fast Foreground): active scan_ingest lock guard, idempotent SKU deduplication,
+        deferred Guided Review renames / F-B swaps / rotations / Stage-1 raw materialization,
+        fast os.replace moves to _My_Collection, single end-of-commit Copy_Number sync &
+        Sales Strategy recalculation, and immediate _COMMITTED.lock stamp.
+      - Phase 2 (Detached Background Worker unless wait_phase2=True): raw & batch archival to
+        ARCHIVE_DIR, Scanner_Prototypes updates, and visual cache refresh.
+    """
+    from Core.commit_pipeline import commit_batches as _commit_batches_impl
+
+    return _commit_batches_impl(
+        batch_names=batch_names,
+        move_images=move_images,
+        wait_phase2=wait_phase2,
+        recalculate_sales_strategy=recalculate_sales_strategy,
+        log_cb=log_cb,
+        progress_cb=progress_cb,
+    )
 
 
 # ==============================================================================
@@ -3431,6 +3654,10 @@ def apply_grading_info_to_sku(
         for k, v in norm_graded.items():
             if k in df.columns:
                 df.at[idx, k] = v
+        if "Print Label" in df.columns:
+            df.at[idx, "Print Label"] = "No"
+        if "Label_Printed" in df.columns:
+            df.at[idx, "Label_Printed"] = "True"
         for c_col in raw_clear_cols:
             if c_col in df.columns:
                 df.at[idx, c_col] = ""
