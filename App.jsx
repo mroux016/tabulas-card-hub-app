@@ -1560,6 +1560,7 @@ function FloatingPortalPopover({
   open,
   onClose,
   anchorRef,
+  contentRef = null,
   extraRefs = [],
   align = 'left',
   matchTriggerWidth = false,
@@ -1573,6 +1574,12 @@ function FloatingPortalPopover({
   children,
 }) {
   const internalMenuRef = useRef(null);
+  const attachMenuRef = useCallback((node) => {
+    internalMenuRef.current = node;
+    if (contentRef && typeof contentRef === 'object') {
+      contentRef.current = node;
+    }
+  }, [contentRef]);
   const { pos } = useFloatingPortalPosition({
     open,
     anchorRef,
@@ -1622,7 +1629,9 @@ function FloatingPortalPopover({
 
   const portalNode = (
     <div
-      ref={internalMenuRef}
+      ref={attachMenuRef}
+      onMouseDown={(e) => e.stopPropagation()}
+      onClick={(e) => e.stopPropagation()}
       style={{
         position: 'fixed',
         zIndex: 100000,
@@ -1665,6 +1674,8 @@ function PortalAutocompleteInput({
   const [open, setOpen] = useState(false);
   const [typedFilter, setTypedFilter] = useState(false);
   const triggerRef = useRef(null);
+  const portalMenuRef = useRef(null);
+  const committingOptionRef = useRef(false);
 
   const normalizedOpts = useMemo(() => {
     const seen = new Set();
@@ -1702,6 +1713,15 @@ function PortalAutocompleteInput({
           if (onChange) onChange(e.target.value);
         }}
         onBlur={(e) => {
+          if (committingOptionRef.current) return;
+          const nextFocus = e.relatedTarget;
+          if (
+            nextFocus &&
+            ((triggerRef.current && triggerRef.current.contains(nextFocus)) ||
+              (portalMenuRef.current && portalMenuRef.current.contains(nextFocus)))
+          ) {
+            return;
+          }
           if (onBlur) onBlur(e);
         }}
         onKeyDown={(e) => {
@@ -1714,6 +1734,7 @@ function PortalAutocompleteInput({
         <button
           type="button"
           tabIndex={-1}
+          onMouseDown={(e) => { e.preventDefault(); e.stopPropagation(); }}
           onClick={() => { setTypedFilter(false); setOpen((v) => !v); }}
           className="px-1.5 py-0.5 -ml-6 rounded text-[10px] text-slate-400 hover:text-sky-300 shrink-0"
           title={`Browse ${normalizedOpts.length} option(s)`}
@@ -1725,6 +1746,7 @@ function PortalAutocompleteInput({
         open={open && filteredOpts.length > 0}
         onClose={() => setOpen(false)}
         anchorRef={triggerRef}
+        contentRef={portalMenuRef}
         matchTriggerWidth={true}
         minWidth={minWidth}
         maxWidth={maxWidth}
@@ -1737,12 +1759,21 @@ function PortalAutocompleteInput({
             <button
               key={opt.value}
               type="button"
-              onMouseDown={(e) => e.preventDefault()}
-              onClick={() => {
+              onMouseDown={(e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                committingOptionRef.current = true;
+              }}
+              onClick={(e) => {
+                e.stopPropagation();
+                committingOptionRef.current = true;
                 setOpen(false);
                 setTypedFilter(false);
                 if (onSelectOption) onSelectOption(opt.value, opt);
                 else if (onChange) onChange(opt.value);
+                setTimeout(() => {
+                  committingOptionRef.current = false;
+                }, 150);
               }}
               className={`w-full px-3 py-1.5 text-left text-xs flex items-center justify-between gap-2 transition ${
                 isCur ? 'bg-sky-900/70 text-white font-bold' : 'text-slate-200 hover:bg-slate-800/90'
@@ -1821,7 +1852,9 @@ function PortalChecklistMatchDropdown({
               <button
                 key={`${m.cardNumber}-${m.player}-${m.subsetRoot || ''}-${i}`}
                 type="button"
-                onClick={() => {
+                onMouseDown={(e) => { e.preventDefault(); e.stopPropagation(); }}
+                onClick={(e) => {
+                  e.stopPropagation();
                   setOpen(false);
                   setQ('');
                   if (onPickMatch) onPickMatch(m);
@@ -1890,7 +1923,11 @@ function RotateDropdownButton({ label, onRotate, disabled = false, title = '', c
           <button
             key={opt.angle}
             type="button"
-            onClick={() => handleSelect(opt.angle)}
+            onMouseDown={(e) => { e.preventDefault(); e.stopPropagation(); }}
+            onClick={(e) => {
+              e.stopPropagation();
+              handleSelect(opt.angle);
+            }}
             className="w-full px-2.5 py-1 text-left hover:bg-slate-800 text-slate-200 flex items-center justify-between gap-2 font-semibold"
           >
             <span>{opt.text}</span>
@@ -1910,12 +1947,26 @@ function PortalParallelDropdown({
   onSelect,
   onChangeText,
   onBlurText,
+  onOpen,
   placeholder = 'Select or type parallel...',
+  inputClassName = 'w-full bg-slate-950 border border-sky-700 rounded-lg pl-2 pr-7 py-1.5 text-xs font-semibold text-sky-200 focus:outline-none focus:border-sky-400',
+  wrapperClassName = 'flex items-center w-full',
+  minWidth = 380,
 }) {
   const [open, setOpen] = useState(false);
   const [filterQ, setFilterQ] = useState('');
   const triggerRef = useRef(null);
+  const portalMenuRef = useRef(null);
   const filterInputRef = useRef(null);
+  const committingOptionRef = useRef(false);
+  const typedInTriggerRef = useRef(false);
+
+  const openMenu = () => {
+    setOpen((prev) => {
+      if (!prev && typeof onOpen === 'function') onOpen();
+      return true;
+    });
+  };
 
   useEffect(() => {
     if (!open) return undefined;
@@ -1930,11 +1981,15 @@ function PortalParallelDropdown({
     const seen = new Set();
     const out = [];
     (Array.isArray(options) ? options : []).forEach((item) => {
-      const name = String(typeof item === 'string' ? item : (item?.name || '')).trim();
+      const name = String(typeof item === 'string' ? item : (item?.name || item?.subset || item?.value || '')).trim();
       if (!name || seen.has(name)) return;
       seen.add(name);
-      const pr = (typeof item === 'object' && item?.printRun) ? String(item.printRun) : String((printRuns && printRuns[name]) || '');
-      out.push({ name, printRun: pr });
+      const subset = String((typeof item === 'object' && (item?.subset || item?.Subset || item?.Subset_Parallel)) || name).trim() || name;
+      const parallel = String((typeof item === 'object' && (item?.parallel !== undefined ? item.parallel : item?.Parallel)) ?? name).trim();
+      const pr = (typeof item === 'object' && item?.printRun !== undefined)
+        ? String(item.printRun || '')
+        : String((printRuns && (printRuns[subset] || printRuns[name])) || '');
+      out.push({ name, subset, parallel: parallel || name, printRun: pr });
     });
     return out;
   }, [options, printRuns]);
@@ -1943,32 +1998,68 @@ function PortalParallelDropdown({
     const q = filterQ.trim().toLowerCase();
     if (!q) return normalizedOptions;
     return normalizedOptions.filter((opt) => {
-      const hay = `${opt.name} ${opt.printRun}`.toLowerCase();
+      const hay = `${opt.name} ${opt.subset} ${opt.printRun}`.toLowerCase();
       return hay.includes(q);
     });
   }, [normalizedOptions, filterQ]);
 
   const exactInList = filterQ.trim() && normalizedOptions.some((o) => o.name.toLowerCase() === filterQ.trim().toLowerCase());
 
+  const commitOptionSelection = (optObj) => {
+    if (!optObj) return;
+    committingOptionRef.current = true;
+    typedInTriggerRef.current = false;
+    setOpen(false);
+    const chosenSubset = String(optObj.subset || optObj.name || 'Base').trim() || 'Base';
+    if (onSelect) onSelect(chosenSubset, optObj.printRun || '', optObj);
+    setTimeout(() => {
+      committingOptionRef.current = false;
+    }, 160);
+  };
+
   return (
-    <div ref={triggerRef} className="flex items-center w-full">
+    <div ref={triggerRef} className={wrapperClassName}>
       <input
         type="text"
         value={value}
         placeholder={placeholder}
-        onFocus={() => setOpen(true)}
-        onClick={() => setOpen(true)}
+        onFocus={() => {
+          typedInTriggerRef.current = false;
+          openMenu();
+        }}
+        onClick={() => openMenu()}
         onChange={(e) => {
+          typedInTriggerRef.current = true;
           if (onChangeText) onChangeText(e.target.value);
         }}
         onBlur={(e) => {
+          if (committingOptionRef.current) return;
+          const nextFocus = e.relatedTarget;
+          if (
+            nextFocus &&
+            ((triggerRef.current && triggerRef.current.contains(nextFocus)) ||
+              (portalMenuRef.current && portalMenuRef.current.contains(nextFocus)))
+          ) {
+            return;
+          }
+          if (!typedInTriggerRef.current) return;
+          typedInTriggerRef.current = false;
           if (onBlurText) onBlurText(e.target.value);
         }}
-        className="w-full bg-slate-950 border border-sky-700 rounded-lg pl-2 pr-7 py-1.5 text-xs font-semibold text-sky-200 focus:outline-none focus:border-sky-400"
+        className={inputClassName}
       />
       <button
         type="button"
-        onClick={() => setOpen((v) => !v)}
+        tabIndex={-1}
+        onMouseDown={(e) => { e.preventDefault(); e.stopPropagation(); }}
+        onClick={(e) => {
+          e.stopPropagation();
+          setOpen((v) => {
+            const next = !v;
+            if (next && typeof onOpen === 'function') onOpen();
+            return next;
+          });
+        }}
         title={`Browse all ${normalizedOptions.length} parallel(s)`}
         className="px-1.5 py-0.5 -ml-7 mr-0.5 rounded text-[11px] text-sky-300 hover:bg-slate-800 shrink-0"
       >
@@ -1978,8 +2069,9 @@ function PortalParallelDropdown({
         open={open}
         onClose={() => setOpen(false)}
         anchorRef={triggerRef}
+        contentRef={portalMenuRef}
         matchTriggerWidth={true}
-        minWidth={380}
+        minWidth={minWidth}
         maxWidth={640}
         preferredMaxHeight={320}
         className="rounded-xl bg-slate-900 border border-sky-600/80 shadow-2xl flex flex-col"
@@ -1991,11 +2083,14 @@ function PortalParallelDropdown({
             value={filterQ}
             onChange={(e) => setFilterQ(e.target.value)}
             onKeyDown={(e) => {
-              if (e.key === 'Enter' && filteredOptions.length > 0) {
+              if (e.key === 'Enter') {
                 e.preventDefault();
-                const pick = filteredOptions[0];
-                setOpen(false);
-                if (onSelect) onSelect(pick.name, pick.printRun);
+                if (filteredOptions.length > 0) {
+                  commitOptionSelection(filteredOptions[0]);
+                } else if (filterQ.trim()) {
+                  const customVal = filterQ.trim();
+                  commitOptionSelection({ name: customVal, subset: customVal, parallel: customVal, printRun: '' });
+                }
               }
             }}
             placeholder="Filter parallels (e.g. Gold, Refractor, /50)..."
@@ -2007,14 +2102,19 @@ function PortalParallelDropdown({
         </div>
         <div className="py-1 divide-y divide-slate-800/50">
           {filteredOptions.map((opt) => {
-            const isCur = String(opt.name).trim() === String(value || '').trim();
+            const isCur = String(opt.subset || opt.name).trim() === String(value || '').trim();
             return (
               <button
                 key={opt.name}
                 type="button"
-                onClick={() => {
-                  setOpen(false);
-                  if (onSelect) onSelect(opt.name, opt.printRun);
+                onMouseDown={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  committingOptionRef.current = true;
+                }}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  commitOptionSelection(opt);
                 }}
                 className={`w-full px-3 py-1.5 text-left text-xs flex items-start justify-between gap-3 transition ${
                   isCur
@@ -2034,10 +2134,15 @@ function PortalParallelDropdown({
           {filterQ.trim() && !exactInList && (
             <button
               type="button"
-              onClick={() => {
+              onMouseDown={(e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                committingOptionRef.current = true;
+              }}
+              onClick={(e) => {
+                e.stopPropagation();
                 const customVal = filterQ.trim();
-                setOpen(false);
-                if (onSelect) onSelect(customVal, '');
+                commitOptionSelection({ name: customVal, subset: customVal, parallel: customVal, printRun: '' });
               }}
               className="w-full px-3 py-1.5 text-left text-xs bg-indigo-950/60 hover:bg-indigo-900 text-indigo-200 font-semibold whitespace-normal break-words"
             >
@@ -2050,6 +2155,77 @@ function PortalParallelDropdown({
         </div>
       </FloatingPortalPopover>
     </div>
+  );
+}
+
+function BatchRowParallelCell({ card, onSelectParallel, onChangeParallelText }) {
+  const [optsState, setOptsState] = useState({ options: [], parallels: [], printRuns: {}, loading: false, fetchedKey: '' });
+  const curSet = card?.Set || '';
+  const curSub = card?.Subset_Parallel !== undefined ? card.Subset_Parallel : (card?.Subset || 'Base');
+  const curCnum = String(card?.Card_Number || card?.['Card Number'] || '').replace(/^#/, '');
+
+  const loadRowParallelOptions = () => {
+    if (!curSet) return;
+    const reqKey = `${curSet}|${curCnum}|${curSub}`;
+    if (optsState.loading || optsState.fetchedKey === reqKey) return;
+    setOptsState((prev) => ({ ...prev, loading: true }));
+    const p = new URLSearchParams({
+      set: curSet,
+      cardNumber: curCnum,
+      subset: curSub || 'Base',
+    });
+    fetch(`${NODE_API_BASE}/batches/parallel-options?${p.toString()}`)
+      .then((r) => r.json())
+      .then((d) => {
+        if (d && (Array.isArray(d.options) || Array.isArray(d.parallels))) {
+          setOptsState({
+            options: Array.isArray(d.options) ? d.options : [],
+            parallels: Array.isArray(d.parallels) ? d.parallels : [],
+            printRuns: d.printRuns && typeof d.printRuns === 'object' ? d.printRuns : {},
+            loading: false,
+            fetchedKey: reqKey,
+          });
+        } else {
+          setOptsState((prev) => ({ ...prev, loading: false, fetchedKey: reqKey }));
+        }
+      })
+      .catch(() => {
+        setOptsState((prev) => ({ ...prev, loading: false }));
+      });
+  };
+
+  const mergedOptions = useMemo(() => {
+    if (Array.isArray(optsState.options) && optsState.options.length > 0) {
+      const hasCur = optsState.options.some((o) => String(o.subset || o.name || '').trim() === String(curSub || '').trim());
+      return hasCur || !String(curSub || '').trim()
+        ? optsState.options
+        : [{ name: curSub, subset: curSub, parallel: curSub, printRun: (optsState.printRuns && optsState.printRuns[curSub]) || '' }, ...optsState.options];
+    }
+    const fromCard = String(card?.Valid_Checklist_Subsets || '').split('|').map((s) => s.trim()).filter(Boolean);
+    return Array.from(new Set([...(optsState.parallels || []), curSub || 'Base', ...fromCard, 'Base'].filter(Boolean)));
+  }, [optsState.options, optsState.parallels, optsState.printRuns, curSub, card?.Valid_Checklist_Subsets]);
+
+  return (
+    <PortalParallelDropdown
+      value={curSub}
+      options={mergedOptions}
+      printRuns={optsState.printRuns}
+      loading={optsState.loading}
+      onOpen={loadRowParallelOptions}
+      onSelect={(nextPar, knownPrintRun, optObj) => {
+        const canonSub = String(optObj?.subset || nextPar || 'Base').trim() || 'Base';
+        const prVal = canonSub.toLowerCase() === 'base'
+          ? ''
+          : String(knownPrintRun || (optsState.printRuns && optsState.printRuns[canonSub]) || '');
+        if (onSelectParallel) onSelectParallel(canonSub, prVal);
+      }}
+      onChangeText={(txt) => {
+        if (onChangeParallelText) onChangeParallelText(txt);
+      }}
+      inputClassName="w-40 bg-transparent hover:bg-slate-950 border border-transparent focus:border-sky-700 rounded pl-1.5 pr-6 py-0.5 text-xs font-semibold text-white focus:outline-none"
+      wrapperClassName="flex items-center w-40"
+      minWidth={340}
+    />
   );
 }
 
@@ -2078,6 +2254,7 @@ function GuidedBulkConfirmButton({ dirtyCount, sliceCount, onClickAction }) {
 
 function BatchDeepDiveSwapBar({
   card,
+  rawCard,
   batchName,
   setBatches,
   setBatchDraftEdits,
@@ -2088,10 +2265,83 @@ function BatchDeepDiveSwapBar({
   setLiveLanes,
   setLiveLogs,
   onDeleteMultifeed,
+  onSaveCard,
 }) {
   const [swapping, setSwapping] = useState(false);
   const [deletingMultifeed, setDeletingMultifeed] = useState(false);
+  const [savingDdCard, setSavingDdCard] = useState(false);
+  const [ddParOpts, setDdParOpts] = useState({ options: [], parallels: [], printRuns: {}, loading: false });
+
+  const ddSet = card?.Set || '';
+  const ddSub = card?.Subset_Parallel !== undefined ? card.Subset_Parallel : (card?.Subset || 'Base');
+  const ddCnum = String(card?.Card_Number || card?.['Card Number'] || '').replace(/^#/, '');
+  const baselineCard = rawCard || card || {};
+  const hasDdIdentityChanges = Boolean(
+    card && (
+      String(ddSub || 'Base').trim() !== String(baselineCard.Subset_Parallel || baselineCard.Subset || 'Base').trim() ||
+      String(card.Print_Run ?? '').trim() !== String(baselineCard.Print_Run ?? '').trim()
+    )
+  );
+
+  useEffect(() => {
+    if (!ddSet) {
+      setDdParOpts({ options: [], parallels: [], printRuns: {}, loading: false });
+      return undefined;
+    }
+    let active = true;
+    const timer = setTimeout(() => {
+      setDdParOpts((prev) => ({ ...prev, loading: true }));
+      const p = new URLSearchParams({
+        set: ddSet,
+        cardNumber: ddCnum,
+        subset: ddSub || 'Base',
+      });
+      fetch(`${NODE_API_BASE}/batches/parallel-options?${p.toString()}`)
+        .then((r) => r.json())
+        .then((d) => {
+          if (!active) return;
+          if (d && (Array.isArray(d.options) || Array.isArray(d.parallels))) {
+            setDdParOpts({
+              options: Array.isArray(d.options) ? d.options : [],
+              parallels: Array.isArray(d.parallels) ? d.parallels : [],
+              printRuns: d.printRuns && typeof d.printRuns === 'object' ? d.printRuns : {},
+              loading: false,
+            });
+          } else {
+            setDdParOpts((prev) => ({ ...prev, loading: false }));
+          }
+        })
+        .catch(() => {
+          if (active) setDdParOpts((prev) => ({ ...prev, loading: false }));
+        });
+    }, 100);
+    return () => {
+      active = false;
+      clearTimeout(timer);
+    };
+  }, [ddSet, ddCnum, ddSub]);
+
+  const ddMergedOptions = useMemo(() => {
+    if (Array.isArray(ddParOpts.options) && ddParOpts.options.length > 0) {
+      const hasCur = ddParOpts.options.some((o) => String(o.subset || o.name || '').trim() === String(ddSub || '').trim());
+      return hasCur || !String(ddSub || '').trim()
+        ? ddParOpts.options
+        : [{ name: ddSub, subset: ddSub, parallel: ddSub, printRun: (ddParOpts.printRuns && ddParOpts.printRuns[ddSub]) || '' }, ...ddParOpts.options];
+    }
+    const fromCard = String(card?.Valid_Checklist_Subsets || '').split('|').map((s) => s.trim()).filter(Boolean);
+    return Array.from(new Set([...(ddParOpts.parallels || []), ddSub || 'Base', ...fromCard, 'Base'].filter(Boolean)));
+  }, [ddParOpts.options, ddParOpts.parallels, ddParOpts.printRuns, ddSub, card?.Valid_Checklist_Subsets]);
+
   if (!card) return null;
+
+  const updateDdDraft = (patchFn) => {
+    if (!setBatchDraftEdits) return;
+    setBatchDraftEdits((prev) => {
+      const cur = prev[card.SKU] || { ...baselineCard, ...card };
+      const next = typeof patchFn === 'function' ? patchFn(cur) : { ...cur, ...patchFn };
+      return { ...prev, [card.SKU]: next };
+    });
+  };
 
   const handleSwap = (reidentify) => {
     if (swapping) return;
@@ -2187,7 +2437,7 @@ function BatchDeepDiveSwapBar({
 
   return (
     <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-1.5 mb-2 rounded-xl bg-slate-900/90 border border-slate-800 text-xs shrink-0">
-      <div className="flex items-center gap-2 text-slate-300 font-semibold">
+      <div className="flex flex-wrap items-center gap-2 text-slate-300 font-semibold">
         <span>Batch: <span className="font-mono text-sky-300">{batchName}</span></span>
         <span className="text-slate-600">•</span>
         <span>SKU <span className="font-mono text-white">{card.SKU}</span></span>
@@ -2196,6 +2446,80 @@ function BatchDeepDiveSwapBar({
             ⇄ F/B Swapped
           </span>
         )}
+        <span className="text-slate-600">•</span>
+        <div className="flex items-center gap-1.5">
+          <span className="text-[10.5px] text-slate-400">Parallel:</span>
+          <PortalParallelDropdown
+            value={ddSub}
+            options={ddMergedOptions}
+            printRuns={ddParOpts.printRuns}
+            loading={ddParOpts.loading}
+            onSelect={(nextPar, knownPrintRun, optObj) => {
+              const canonSub = String(optObj?.subset || nextPar || 'Base').trim() || 'Base';
+              const prVal = canonSub.toLowerCase() === 'base'
+                ? ''
+                : String(knownPrintRun || (ddParOpts.printRuns && ddParOpts.printRuns[canonSub]) || '');
+              updateDdDraft((prev) => ({
+                ...prev,
+                Subset_Parallel: canonSub,
+                Subset: canonSub,
+                Parallel: canonSub,
+                Manual_Override: canonSub,
+                Print_Run: prVal,
+                Needs_Review: 'False',
+              }));
+            }}
+            onChangeText={(nextTxt) =>
+              updateDdDraft((prev) => ({
+                ...prev,
+                Subset_Parallel: nextTxt,
+                Subset: nextTxt,
+                Parallel: nextTxt,
+                Manual_Override: nextTxt,
+              }))
+            }
+            inputClassName="w-48 sm:w-56 bg-slate-950 border border-sky-700 rounded-lg pl-2 pr-7 py-1 text-xs font-semibold text-sky-200 focus:outline-none focus:border-sky-400"
+            wrapperClassName="flex items-center w-48 sm:w-56"
+            minWidth={360}
+          />
+          {card.Print_Run ? (
+            <span className="px-1.5 py-0.5 rounded bg-amber-950/90 border border-amber-600/70 text-amber-300 font-mono text-[10px] font-bold">
+              {card.Print_Run}
+            </span>
+          ) : null}
+          {onSaveCard && (
+            <button
+              type="button"
+              disabled={savingDdCard}
+              onClick={() => {
+                if (savingDdCard) return;
+                setSavingDdCard(true);
+                const { Subset: _ignSub, Parallel: _ignPar, _reviewTouched: _ignRev, ...cleanCard } = card || {};
+                const finalSub = String(cleanCard.Subset_Parallel || ddSub || 'Base').trim() || 'Base';
+                Promise.resolve(
+                  onSaveCard(
+                    {
+                      ...baselineCard,
+                      ...cleanCard,
+                      SKU: card.SKU,
+                      Subset_Parallel: finalSub,
+                      Manual_Override: hasDdIdentityChanges ? finalSub : '',
+                      Needs_Review: 'False',
+                    },
+                    { confirmOnly: !hasDdIdentityChanges, stayOnCard: true }
+                  )
+                ).finally(() => setSavingDdCard(false));
+              }}
+              className={`px-2.5 py-1 rounded-lg text-[11px] font-bold disabled:opacity-50 ${
+                hasDdIdentityChanges
+                  ? 'bg-amber-600 hover:bg-amber-500 text-white shadow'
+                  : 'bg-emerald-700 hover:bg-emerald-600 text-white'
+              }`}
+            >
+              {savingDdCard ? '⏳ Saving...' : hasDdIdentityChanges ? '💾 Save Parallel' : '✅ Confirm'}
+            </button>
+          )}
+        </div>
       </div>
       <div className="flex items-center gap-1.5">
         <button
@@ -2526,7 +2850,7 @@ function GuidedReviewCardItem({
 }) {
   const [searchQ, setSearchQ] = useState('');
   const [lookupData, setLookupData] = useState({ subsets: ['Base'], matches: [] });
-  const [parallelOptsData, setParallelOptsData] = useState({ parallels: [], printRuns: {}, loading: false });
+  const [parallelOptsData, setParallelOptsData] = useState({ options: [], parallels: [], printRuns: {}, loading: false });
   const [savingOne, setSavingOne] = useState(false);
   const [optimisticConfirmed, setOptimisticConfirmed] = useState(false);
   const [swappingFB, setSwappingFB] = useState(false);
@@ -2538,9 +2862,24 @@ function GuidedReviewCardItem({
   const [reviewTouched, setReviewTouched] = useState(false);
   const [imgBust, setImgBust] = useState(0);
 
+  const draftRef = useRef(draft);
+  draftRef.current = draft;
+  const autofillSeqRef = useRef(0);
+  const cnumFocusedValRef = useRef('');
+
+  const applyDraftPatch = useCallback((patchOrFn) => {
+    if (!onDraftChange) return;
+    onDraftChange((prevFromState) => {
+      const base = prevFromState && typeof prevFromState === 'object' ? prevFromState : (draftRef.current || card);
+      const next = typeof patchOrFn === 'function' ? patchOrFn(base) : { ...base, ...patchOrFn };
+      draftRef.current = next;
+      return next;
+    });
+  }, [onDraftChange, card]);
+
   const effectiveBatchName = card._BatchName || batchName;
   const curSet = draft.Set || '';
-  const curSub = draft.Subset_Parallel || 'Base';
+  const curSub = draft.Subset_Parallel !== undefined ? draft.Subset_Parallel : (draft.Subset || 'Base');
   const curCnum = String(draft.Card_Number || '').replace(/^#/, '');
   const tier = parseCardIdTier(card);
   const bEnc = encodeURIComponent(effectiveBatchName);
@@ -2550,7 +2889,7 @@ function GuidedReviewCardItem({
 
   const hasFieldChanges = (
     normalizeSetName(draft.Set) !== normalizeSetName(card.Set) ||
-    String(draft.Subset_Parallel || 'Base').trim() !== String(card.Subset_Parallel || 'Base').trim() ||
+    String(curSub || 'Base').trim() !== String(card.Subset_Parallel || 'Base').trim() ||
     String(draft.Card_Number || '').replace(/^#/, '').trim() !== String(card.Card_Number || '').replace(/^#/, '').trim() ||
     String(draft.Player || '').trim() !== String(card.Player || '').trim() ||
     String(draft.Team || '').trim() !== String(card.Team || '').trim() ||
@@ -2588,7 +2927,7 @@ function GuidedReviewCardItem({
 
   const fetchParallelOptions = (setVal, cnVal, subVal) => {
     if (!setVal) {
-      setParallelOptsData({ parallels: [], printRuns: {}, loading: false });
+      setParallelOptsData({ options: [], parallels: [], printRuns: {}, loading: false });
       return () => {};
     }
     let active = true;
@@ -2602,9 +2941,10 @@ function GuidedReviewCardItem({
       .then((r) => r.json())
       .then((d) => {
         if (!active) return;
-        if (d && Array.isArray(d.parallels)) {
+        if (d && (Array.isArray(d.options) || Array.isArray(d.parallels))) {
           setParallelOptsData({
-            parallels: d.parallels,
+            options: Array.isArray(d.options) ? d.options : [],
+            parallels: Array.isArray(d.parallels) ? d.parallels : [],
             printRuns: (d.printRuns && typeof d.printRuns === 'object') ? d.printRuns : {},
             loading: false,
           });
@@ -2622,7 +2962,7 @@ function GuidedReviewCardItem({
     if (!curSet) return undefined;
     let cleanup = () => {};
     const timer = setTimeout(() => {
-      cleanup = fetchParallelOptions(curSet, curCnum, curSub);
+      cleanup = fetchParallelOptions(curSet, curCnum, curSub || 'Base');
     }, 120);
     return () => {
       clearTimeout(timer);
@@ -2630,22 +2970,32 @@ function GuidedReviewCardItem({
     };
   }, [curSet, curCnum, curSub]);
 
-  const handleExactCardNumAutofill = (cnumVal, subVal = curSub) => {
+  const handleExactCardNumAutofill = (cnumVal, subVal = curSub, opts = {}) => {
     const cleanCn = String(cnumVal || '').trim().replace(/^#/, '');
     if (!curSet || !cleanCn) return;
-    const p = new URLSearchParams({ set: curSet, cardNumber: cleanCn, subset: subVal || 'Base' });
+    const reqId = ++autofillSeqRef.current;
+    const requestedSub = String(subVal || '').trim() || 'Base';
+    const p = new URLSearchParams({ set: curSet, cardNumber: cleanCn, subset: requestedSub });
     fetch(`${NODE_API_BASE}/checklists/lookup?${p.toString()}`)
       .then((r) => r.json())
       .then((d) => {
+        if (reqId !== autofillSeqRef.current) return;
         if (d && d.exact && d.exact.player && d.exact.player !== 'Unknown Player') {
-          onDraftChange({
-            ...draft,
-            Card_Number: `#${d.exact.card_number || cleanCn}`,
-            Player: d.exact.player,
-            Team: d.exact.team || draft.Team || '',
-            Print_Run: d.exact.print_run || '',
-            Attributes: d.exact.attributes || draft.Attributes || '',
-            Needs_Review: 'False',
+          applyDraftPatch((prev) => {
+            const activeSub = String(prev.Subset_Parallel ?? prev.Subset ?? requestedSub).trim() || 'Base';
+            const isBaseSub = activeSub.toLowerCase() === 'base';
+            const resolvedPr = isBaseSub
+              ? ''
+              : (d.exact.print_run || (opts.preservePrintRun !== undefined ? opts.preservePrintRun : (prev.Print_Run || '')));
+            return {
+              ...prev,
+              Card_Number: `#${d.exact.card_number || cleanCn}`,
+              Player: d.exact.player,
+              Team: d.exact.team || prev.Team || '',
+              Print_Run: resolvedPr,
+              Attributes: d.exact.attributes || prev.Attributes || '',
+              Needs_Review: 'False',
+            };
           });
         }
       })
@@ -2665,15 +3015,18 @@ function GuidedReviewCardItem({
 
   const validSubsetsList = useMemo(() => {
     const fromCard = String(card.Valid_Checklist_Subsets || '').split('|').map((s) => s.trim()).filter(Boolean);
+    const parNames = Array.isArray(parallelOptsData.options) && parallelOptsData.options.length > 0
+      ? parallelOptsData.options.map((o) => String(o.subset || o.name || '').trim()).filter(Boolean)
+      : (parallelOptsData.parallels || []);
     const merged = Array.from(new Set([
-      ...(parallelOptsData.parallels || []),
+      ...parNames,
       curSub,
       ...fromCard,
       ...(lookupData.subsets || []),
       'Base',
     ].filter(Boolean)));
     return merged;
-  }, [parallelOptsData.parallels, curSub, card.Valid_Checklist_Subsets, lookupData.subsets]);
+  }, [parallelOptsData.options, parallelOptsData.parallels, curSub, card.Valid_Checklist_Subsets, lookupData.subsets]);
 
   const rawFrontUrl = card.Front_File ? `${API_ORIGIN}/static/batches/${bEnc}/${encodeURIComponent(card.Front_File)}${bustQ}` : '';
   const rawBackUrl = card.Back_File ? `${API_ORIGIN}/static/batches/${bEnc}/${encodeURIComponent(card.Back_File)}${bustQ}` : '';
@@ -2899,8 +3252,20 @@ function GuidedReviewCardItem({
                         key={idx}
                         type="button"
                         onClick={() => {
-                          onDraftChange({ ...draft, Subset_Parallel: cp.name, Manual_Override: cp.name, Needs_Review: 'False' });
-                          handleExactCardNumAutofill(curCnum, cp.name);
+                          const pillSub = String(cp.name || 'Base').trim() || 'Base';
+                          const pillPr = pillSub.toLowerCase() === 'base'
+                            ? ''
+                            : String((parallelOptsData.printRuns && parallelOptsData.printRuns[pillSub]) || '');
+                          applyDraftPatch((prev) => ({
+                            ...prev,
+                            Subset_Parallel: pillSub,
+                            Subset: pillSub,
+                            Parallel: pillSub,
+                            Manual_Override: pillSub,
+                            Print_Run: pillPr,
+                            Needs_Review: 'False',
+                          }));
+                          handleExactCardNumAutofill(curCnum, pillSub, { preservePrintRun: pillPr });
                         }}
                         className="px-2 py-0.5 rounded-md bg-sky-950/80 hover:bg-sky-800 border border-sky-700/70 text-sky-200 font-mono text-[10px]"
                       >
@@ -2959,21 +3324,24 @@ function GuidedReviewCardItem({
             setName={curSet}
             onPickMatch={(m) => {
               if (!m) return;
+              autofillSeqRef.current += 1;
               const nextSet = m.set || curSet;
               const nextSub = m.defaultSubset || (m.subsets?.includes('Base') ? 'Base' : m.subsets?.[0]) || 'Base';
               const nextPrintRun = (m.printRuns && m.printRuns[nextSub]) || '';
-              onDraftChange({
-                ...draft,
+              applyDraftPatch((prev) => ({
+                ...prev,
                 Set: nextSet,
                 Card_Number: `#${m.cardNumber}`,
                 Player: m.player || '',
                 Team: m.team || '',
                 Subset_Parallel: nextSub,
+                Subset: nextSub,
+                Parallel: nextSub,
                 Manual_Override: nextSub,
                 Print_Run: nextPrintRun,
                 Attributes: m.attributes || '',
                 Needs_Review: 'False',
-              });
+              }));
               fetchParallelOptions(nextSet, m.cardNumber, nextSub);
             }}
           />
@@ -2987,8 +3355,8 @@ function GuidedReviewCardItem({
           <PortalAutocompleteInput
             value={curSet}
             options={dynamicSets}
-            onChange={(nextVal) => onDraftChange({ ...draft, Set: nextVal })}
-            onSelectOption={(pickedSet) => onDraftChange({ ...draft, Set: pickedSet })}
+            onChange={(nextVal) => applyDraftPatch((prev) => ({ ...prev, Set: nextVal }))}
+            onSelectOption={(pickedSet) => applyDraftPatch((prev) => ({ ...prev, Set: pickedSet }))}
             placeholder="Select or type Set..."
             inputClassName="w-full bg-slate-950 border border-slate-700 rounded-lg px-2 py-1.5 text-xs"
             minWidth={300}
@@ -2999,9 +3367,22 @@ function GuidedReviewCardItem({
           <label className="block text-[10px] text-slate-400 mb-0.5">Card # (Auto-Fill)</label>
           <input
             value={curCnum}
-            onChange={(e) => onDraftChange({ ...draft, Card_Number: e.target.value })}
-            onBlur={(e) => handleExactCardNumAutofill(e.target.value, curSub)}
-            onKeyDown={(e) => { if (e.key === 'Enter') handleExactCardNumAutofill(e.currentTarget.value, curSub); }}
+            onFocus={(e) => { cnumFocusedValRef.current = String(e.target.value || '').trim().replace(/^#/, ''); }}
+            onChange={(e) => applyDraftPatch((prev) => ({ ...prev, Card_Number: e.target.value }))}
+            onBlur={(e) => {
+              const blurredCn = String(e.target.value || '').trim().replace(/^#/, '');
+              if (blurredCn && blurredCn !== cnumFocusedValRef.current) {
+                cnumFocusedValRef.current = blurredCn;
+                handleExactCardNumAutofill(blurredCn, curSub);
+              }
+            }}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') {
+                const enterCn = String(e.currentTarget.value || '').trim().replace(/^#/, '');
+                cnumFocusedValRef.current = enterCn;
+                handleExactCardNumAutofill(enterCn, curSub);
+              }
+            }}
             className="w-full bg-slate-950 border border-sky-700/70 rounded-lg px-2 py-1.5 text-xs font-mono"
             placeholder="121"
           />
@@ -3010,7 +3391,7 @@ function GuidedReviewCardItem({
           <label className="block text-[10px] text-slate-400 mb-0.5">Player</label>
           <input
             value={draft.Player || ''}
-            onChange={(e) => onDraftChange({ ...draft, Player: e.target.value })}
+            onChange={(e) => applyDraftPatch((prev) => ({ ...prev, Player: e.target.value }))}
             className="w-full bg-slate-950 border border-slate-700 rounded-lg px-2 py-1.5 text-xs font-bold text-white"
           />
         </div>
@@ -3021,18 +3402,20 @@ function GuidedReviewCardItem({
               type="button"
               disabled={savingOne}
               onClick={() => {
+                autofillSeqRef.current += 1;
                 setSavingOne(true);
                 setOptimisticConfirmed(true);
+                const { Subset: _ignSub, Parallel: _ignPar, _reviewTouched: _ignRev, ...cleanCurDraft } = draftRef.current || draft || {};
                 const basePayload = {
                   ...card,
-                  ...draft,
+                  ...cleanCurDraft,
                   SKU: card.SKU,
                   Subset_Parallel: 'Base',
                   Manual_Override: 'Base',
                   Print_Run: '',
                   Needs_Review: 'False',
                 };
-                onDraftChange(basePayload);
+                applyDraftPatch({ ...basePayload, Subset: 'Base', Parallel: 'Base' });
                 Promise.resolve(onSaveOne(basePayload, { confirmOnly: false }))
                   .then((ok) => {
                     if (ok === false) setOptimisticConfirmed(false);
@@ -3058,20 +3441,31 @@ function GuidedReviewCardItem({
             options={validSubsetsList}
             printRuns={parallelOptsData.printRuns}
             loading={parallelOptsData.loading}
-            onSelect={(nextPar, knownPrintRun) => {
-              const prVal = nextPar.trim().toLowerCase() === 'base'
+            onSelect={(nextPar, knownPrintRun, optObj) => {
+              const canonSub = String(optObj?.subset || nextPar || 'Base').trim() || 'Base';
+              const prVal = canonSub.toLowerCase() === 'base'
                 ? ''
-                : (knownPrintRun || (parallelOptsData.printRuns && parallelOptsData.printRuns[nextPar]) || '');
-              onDraftChange({
-                ...draft,
-                Subset_Parallel: nextPar,
-                Manual_Override: nextPar,
+                : String(knownPrintRun || (parallelOptsData.printRuns && parallelOptsData.printRuns[canonSub]) || '');
+              applyDraftPatch((prev) => ({
+                ...prev,
+                Subset_Parallel: canonSub,
+                Subset: canonSub,
+                Parallel: canonSub,
+                Manual_Override: canonSub,
                 Print_Run: prVal,
                 Needs_Review: 'False',
-              });
-              handleExactCardNumAutofill(curCnum, nextPar);
+              }));
+              handleExactCardNumAutofill(curCnum, canonSub, { preservePrintRun: prVal });
             }}
-            onChangeText={(nextTxt) => onDraftChange({ ...draft, Subset_Parallel: nextTxt, Manual_Override: nextTxt })}
+            onChangeText={(nextTxt) =>
+              applyDraftPatch((prev) => ({
+                ...prev,
+                Subset_Parallel: nextTxt,
+                Subset: nextTxt,
+                Parallel: nextTxt,
+                Manual_Override: nextTxt,
+              }))
+            }
             onBlurText={(val) => handleExactCardNumAutofill(curCnum, val)}
           />
         </div>
@@ -3079,7 +3473,7 @@ function GuidedReviewCardItem({
           <label className="block text-[10px] text-slate-400 mb-0.5">Team</label>
           <input
             value={draft.Team || ''}
-            onChange={(e) => onDraftChange({ ...draft, Team: e.target.value })}
+            onChange={(e) => applyDraftPatch((prev) => ({ ...prev, Team: e.target.value }))}
             className="w-full bg-slate-950 border border-slate-700 rounded-lg px-2 py-1.5 text-xs"
           />
         </div>
@@ -3087,7 +3481,7 @@ function GuidedReviewCardItem({
           <label className="block text-[10px] text-slate-400 mb-0.5">Print Run</label>
           <input
             value={draft.Print_Run || ''}
-            onChange={(e) => onDraftChange({ ...draft, Print_Run: e.target.value })}
+            onChange={(e) => applyDraftPatch((prev) => ({ ...prev, Print_Run: e.target.value }))}
             placeholder="#/"
             className="w-full bg-slate-950 border border-slate-700 rounded-lg px-2 py-1.5 text-xs font-mono text-amber-300"
           />
@@ -3096,7 +3490,11 @@ function GuidedReviewCardItem({
           <label className="block text-[10px] text-slate-400 mb-0.5">Needs Review</label>
           <select
             value={String(draft.Needs_Review).toLowerCase() === 'true' ? 'True' : 'False'}
-            onChange={(e) => { setReviewTouched(true); onDraftChange({ ...draft, Needs_Review: e.target.value, _reviewTouched: true }); }}
+            onChange={(e) => {
+              const nextRev = e.target.value;
+              setReviewTouched(true);
+              applyDraftPatch((prev) => ({ ...prev, Needs_Review: nextRev, _reviewTouched: true }));
+            }}
             className="w-full bg-slate-950 border border-slate-700 rounded-lg px-2 py-1.5 text-xs"
           >
             <option value="False">✅ False</option>
@@ -3109,19 +3507,23 @@ function GuidedReviewCardItem({
             disabled={savingOne}
             onClick={() => {
               if (savingOne) return;
+              autofillSeqRef.current += 1;
               setSavingOne(true);
-              const isConfirmOnly = !hasFieldChanges && (!reviewTouched || String(draft.Needs_Review).toLowerCase() !== 'true');
-              const finalNeedsRev = reviewTouched ? String(draft.Needs_Review || 'False') : 'False';
+              const latestDraft = draftRef.current || draft || {};
+              const isConfirmOnly = !hasFieldChanges && (!reviewTouched || String(latestDraft.Needs_Review).toLowerCase() !== 'true');
+              const finalNeedsRev = reviewTouched ? String(latestDraft.Needs_Review || 'False') : 'False';
               if (finalNeedsRev === 'False') setOptimisticConfirmed(true);
-              const { _reviewTouched: _ignoredReviewTouched, ...cleanDraft } = draft || {};
+              const { _reviewTouched: _ignoredReviewTouched, Subset: _ignoredSub, Parallel: _ignoredPar, ...cleanDraft } = latestDraft;
+              const finalSub = String(cleanDraft.Subset_Parallel ?? latestDraft.Subset ?? curSub ?? 'Base').trim() || 'Base';
               Promise.resolve(
                 onSaveOne(
                   {
                     ...card,
                     ...cleanDraft,
                     SKU: card.SKU,
+                    Subset_Parallel: finalSub,
                     Needs_Review: isConfirmOnly ? 'False' : finalNeedsRev,
-                    Manual_Override: isConfirmOnly ? '' : (cleanDraft.Subset_Parallel || curSub),
+                    Manual_Override: isConfirmOnly ? '' : finalSub,
                   },
                   { confirmOnly: isConfirmOnly }
                 )
@@ -3174,13 +3576,29 @@ function InventoryGuidedCardItem({
 }) {
   const [searchQ, setSearchQ] = useState('');
   const [lookupData, setLookupData] = useState({ subsets: ['Base'], matches: [] });
+  const [parallelOptsData, setParallelOptsData] = useState({ options: [], parallels: [], printRuns: {}, loading: false });
   const [savingOne, setSavingOne] = useState(false);
   const [reprocessingOne, setReprocessingOne] = useState(false);
   const [imgBust, setImgBust] = useState(0);
   const [showGradeFields, setShowGradeFields] = useState(isDeepDive);
 
+  const draftRef = useRef(draft);
+  draftRef.current = draft;
+  const autofillSeqRef = useRef(0);
+  const cnumFocusedValRef = useRef('');
+
+  const applyDraftPatch = useCallback((patchOrFn) => {
+    if (!onDraftChange) return;
+    onDraftChange((prevFromState) => {
+      const base = prevFromState && typeof prevFromState === 'object' ? prevFromState : (draftRef.current || card);
+      const next = typeof patchOrFn === 'function' ? patchOrFn(base) : { ...base, ...patchOrFn };
+      draftRef.current = next;
+      return next;
+    });
+  }, [onDraftChange, card]);
+
   const curSet = draft.Set || '';
-  const curSub = draft.Subset || 'Base';
+  const curSub = draft.Subset !== undefined ? draft.Subset : 'Base';
   const curCnum = String(draft['Card Number'] || '').replace(/^#/, '');
   const tier = parseCardIdTier(card);
   const sFold = encodeURIComponent(sanitizeFolderName(card.Set || curSet));
@@ -3216,22 +3634,77 @@ function InventoryGuidedCardItem({
     return () => { active = false; clearTimeout(timer); };
   }, [curSet, searchQ]);
 
-  const handleExactCardNumAutofill = (cnumVal, subVal = curSub) => {
+  const fetchInvParallelOptions = (setVal, cnVal, subVal) => {
+    if (!setVal) {
+      setParallelOptsData({ options: [], parallels: [], printRuns: {}, loading: false });
+      return () => {};
+    }
+    let active = true;
+    setParallelOptsData((prev) => ({ ...prev, loading: true }));
+    const p = new URLSearchParams({
+      set: setVal,
+      cardNumber: String(cnVal || '').replace(/^#/, ''),
+      subset: subVal || 'Base',
+    });
+    fetch(`${NODE_API_BASE}/batches/parallel-options?${p.toString()}`)
+      .then((r) => r.json())
+      .then((d) => {
+        if (!active) return;
+        if (d && (Array.isArray(d.options) || Array.isArray(d.parallels))) {
+          setParallelOptsData({
+            options: Array.isArray(d.options) ? d.options : [],
+            parallels: Array.isArray(d.parallels) ? d.parallels : [],
+            printRuns: (d.printRuns && typeof d.printRuns === 'object') ? d.printRuns : {},
+            loading: false,
+          });
+        } else {
+          setParallelOptsData((prev) => ({ ...prev, loading: false }));
+        }
+      })
+      .catch(() => {
+        if (active) setParallelOptsData((prev) => ({ ...prev, loading: false }));
+      });
+    return () => { active = false; };
+  };
+
+  useEffect(() => {
+    if (!curSet) return undefined;
+    let cleanup = () => {};
+    const timer = setTimeout(() => {
+      cleanup = fetchInvParallelOptions(curSet, curCnum, curSub || 'Base');
+    }, 120);
+    return () => {
+      clearTimeout(timer);
+      cleanup();
+    };
+  }, [curSet, curCnum, curSub]);
+
+  const handleExactCardNumAutofill = (cnumVal, subVal = curSub, opts = {}) => {
     const cleanCn = String(cnumVal || '').trim().replace(/^#/, '');
     if (!curSet || !cleanCn) return;
-    const p = new URLSearchParams({ set: curSet, cardNumber: cleanCn, subset: subVal || 'Base' });
+    const reqId = ++autofillSeqRef.current;
+    const requestedSub = String(subVal || '').trim() || 'Base';
+    const p = new URLSearchParams({ set: curSet, cardNumber: cleanCn, subset: requestedSub });
     fetch(`${NODE_API_BASE}/checklists/lookup?${p.toString()}`)
       .then((r) => r.json())
       .then((d) => {
+        if (reqId !== autofillSeqRef.current) return;
         if (d && d.exact && d.exact.player && d.exact.player !== 'Unknown Player') {
-          onDraftChange({
-            ...draft,
-            'Card Number': d.exact.card_number || cleanCn,
-            Player: d.exact.player,
-            Team: d.exact.team || draft.Team || '',
-            'Print Run': d.exact.print_run || '',
-            Attributes: d.exact.attributes || draft.Attributes || '',
-            Needs_Review: 'False',
+          applyDraftPatch((prev) => {
+            const activeSub = String(prev.Subset ?? requestedSub).trim() || 'Base';
+            const isBaseSub = activeSub.toLowerCase() === 'base';
+            const resolvedPr = isBaseSub
+              ? ''
+              : (d.exact.print_run || (opts.preservePrintRun !== undefined ? opts.preservePrintRun : (prev['Print Run'] || '')));
+            return {
+              ...prev,
+              'Card Number': d.exact.card_number || cleanCn,
+              Player: d.exact.player,
+              Team: d.exact.team || prev.Team || '',
+              'Print Run': resolvedPr,
+              Attributes: d.exact.attributes || prev.Attributes || '',
+              Needs_Review: 'False',
+            };
           });
         }
       })
@@ -3248,10 +3721,12 @@ function InventoryGuidedCardItem({
     }).filter(Boolean).slice(0, 4);
   }, [card.Top_3_Template_Candidates]);
 
-  const validSubsetsList = useMemo(
-    () => Array.from(new Set([curSub, ...(lookupData.subsets || []), 'Base'].filter(Boolean))),
-    [curSub, lookupData.subsets]
-  );
+  const validSubsetsList = useMemo(() => {
+    const parNames = Array.isArray(parallelOptsData.options) && parallelOptsData.options.length > 0
+      ? parallelOptsData.options.map((o) => String(o.subset || o.name || '').trim()).filter(Boolean)
+      : (parallelOptsData.parallels || []);
+    return Array.from(new Set([...parNames, curSub, ...(lookupData.subsets || []), 'Base'].filter(Boolean)));
+  }, [parallelOptsData.options, parallelOptsData.parallels, curSub, lookupData.subsets]);
 
   return (
     <div className={`${skin.cardBg} border ${hasFieldChanges ? 'border-amber-500/70' : skin.border} rounded-2xl p-4 space-y-3`}>
@@ -3379,8 +3854,19 @@ function InventoryGuidedCardItem({
                   key={idx}
                   type="button"
                   onClick={() => {
-                    onDraftChange({ ...draft, Subset: cp.name, Needs_Review: 'False' });
-                    handleExactCardNumAutofill(curCnum, cp.name);
+                    const pillSub = String(cp.name || 'Base').trim() || 'Base';
+                    const pillPr = pillSub.toLowerCase() === 'base'
+                      ? ''
+                      : String((parallelOptsData.printRuns && parallelOptsData.printRuns[pillSub]) || '');
+                    applyDraftPatch((prev) => ({
+                      ...prev,
+                      Subset: pillSub,
+                      Subset_Parallel: pillSub,
+                      Parallel: pillSub,
+                      'Print Run': pillPr,
+                      Needs_Review: 'False',
+                    }));
+                    handleExactCardNumAutofill(curCnum, pillSub, { preservePrintRun: pillPr });
                   }}
                   className="px-2 py-0.5 rounded-md bg-sky-950/80 hover:bg-sky-800 border border-sky-700/70 text-sky-200 font-mono text-[10px]"
                 >
@@ -3423,17 +3909,24 @@ function InventoryGuidedCardItem({
             setName={curSet}
             onPickMatch={(m) => {
               if (!m) return;
-              const nextSub = m.subsets?.includes(curSub) ? curSub : (m.subsets?.includes('Base') ? 'Base' : (m.subsets?.[0] || 'Base'));
-              onDraftChange({
-                ...draft,
+              autofillSeqRef.current += 1;
+              const nextSet = m.set || curSet;
+              const nextSub = m.defaultSubset || (m.subsets?.includes('Base') ? 'Base' : (m.subsets?.[0] || 'Base'));
+              const nextPr = (m.printRuns && m.printRuns[nextSub]) || '';
+              applyDraftPatch((prev) => ({
+                ...prev,
+                Set: nextSet,
                 'Card Number': m.cardNumber,
                 Player: m.player,
-                Team: m.team || draft.Team || '',
+                Team: m.team || prev.Team || '',
                 Subset: nextSub,
-                'Print Run': (m.printRuns && m.printRuns[nextSub]) || '',
-                Attributes: m.attributes || draft.Attributes || '',
+                Subset_Parallel: nextSub,
+                Parallel: nextSub,
+                'Print Run': nextPr,
+                Attributes: m.attributes || prev.Attributes || '',
                 Needs_Review: 'False',
-              });
+              }));
+              fetchInvParallelOptions(nextSet, m.cardNumber, nextSub);
             }}
           />
         </div>
@@ -3446,8 +3939,8 @@ function InventoryGuidedCardItem({
           <PortalAutocompleteInput
             value={curSet}
             options={dynamicSets}
-            onChange={(nextVal) => onDraftChange({ ...draft, Set: nextVal })}
-            onSelectOption={(pickedSet) => onDraftChange({ ...draft, Set: pickedSet })}
+            onChange={(nextVal) => applyDraftPatch((prev) => ({ ...prev, Set: nextVal }))}
+            onSelectOption={(pickedSet) => applyDraftPatch((prev) => ({ ...prev, Set: pickedSet }))}
             placeholder="Select or type Set..."
             inputClassName="w-full bg-slate-950 border border-slate-700 rounded-lg px-2 py-1.5 text-xs"
             minWidth={300}
@@ -3458,15 +3951,28 @@ function InventoryGuidedCardItem({
           <label className="block text-[10px] text-slate-400 mb-0.5">Card #</label>
           <input
             value={curCnum}
-            onChange={(e) => onDraftChange({ ...draft, 'Card Number': e.target.value })}
-            onBlur={(e) => handleExactCardNumAutofill(e.target.value, curSub)}
-            onKeyDown={(e) => { if (e.key === 'Enter') handleExactCardNumAutofill(e.currentTarget.value, curSub); }}
+            onFocus={(e) => { cnumFocusedValRef.current = String(e.target.value || '').trim().replace(/^#/, ''); }}
+            onChange={(e) => applyDraftPatch((prev) => ({ ...prev, 'Card Number': e.target.value }))}
+            onBlur={(e) => {
+              const blurredCn = String(e.target.value || '').trim().replace(/^#/, '');
+              if (blurredCn && blurredCn !== cnumFocusedValRef.current) {
+                cnumFocusedValRef.current = blurredCn;
+                handleExactCardNumAutofill(blurredCn, curSub);
+              }
+            }}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') {
+                const enterCn = String(e.currentTarget.value || '').trim().replace(/^#/, '');
+                cnumFocusedValRef.current = enterCn;
+                handleExactCardNumAutofill(enterCn, curSub);
+              }
+            }}
             className="w-full bg-slate-950 border border-sky-700/70 rounded-lg px-2 py-1.5 text-xs font-mono"
           />
         </div>
         <div className="md:col-span-2">
           <label className="block text-[10px] text-slate-400 mb-0.5">Player</label>
-          <input value={draft.Player || ''} onChange={(e) => onDraftChange({ ...draft, Player: e.target.value })} className="w-full bg-slate-950 border border-slate-700 rounded-lg px-2 py-1.5 text-xs font-bold text-white" />
+          <input value={draft.Player || ''} onChange={(e) => applyDraftPatch((prev) => ({ ...prev, Player: e.target.value }))} className="w-full bg-slate-950 border border-slate-700 rounded-lg px-2 py-1.5 text-xs font-bold text-white" />
         </div>
         <div className="md:col-span-3">
           <div className="flex items-center justify-between gap-1 mb-0.5">
@@ -3475,9 +3981,11 @@ function InventoryGuidedCardItem({
               type="button"
               disabled={savingOne}
               onClick={() => {
+                autofillSeqRef.current += 1;
                 setSavingOne(true);
-                const basePayload = { ...card, ...draft, Subset: 'Base', 'Print Run': '', Needs_Review: 'False' };
-                onDraftChange(basePayload);
+                const { Subset_Parallel: _ignSP, Parallel: _ignPar, ...cleanCurDraft } = draftRef.current || draft || {};
+                const basePayload = { ...card, ...cleanCurDraft, Subset: 'Base', 'Print Run': '', Needs_Review: 'False' };
+                applyDraftPatch({ ...basePayload, Subset_Parallel: 'Base', Parallel: 'Base' });
                 Promise.resolve(onSaveOne(basePayload)).finally(() => setSavingOne(false));
               }}
               title="Set Subset to Base, clear Print Run, and save & rename immediately"
@@ -3493,21 +4001,41 @@ function InventoryGuidedCardItem({
           <PortalParallelDropdown
             value={curSub}
             options={validSubsetsList}
-            onSelect={(nextPar) => {
-              onDraftChange({ ...draft, Subset: nextPar, Needs_Review: 'False' });
-              handleExactCardNumAutofill(curCnum, nextPar);
+            printRuns={parallelOptsData.printRuns}
+            loading={parallelOptsData.loading}
+            onSelect={(nextPar, knownPrintRun, optObj) => {
+              const canonSub = String(optObj?.subset || nextPar || 'Base').trim() || 'Base';
+              const prVal = canonSub.toLowerCase() === 'base'
+                ? ''
+                : String(knownPrintRun || (parallelOptsData.printRuns && parallelOptsData.printRuns[canonSub]) || '');
+              applyDraftPatch((prev) => ({
+                ...prev,
+                Subset: canonSub,
+                Subset_Parallel: canonSub,
+                Parallel: canonSub,
+                'Print Run': prVal,
+                Needs_Review: 'False',
+              }));
+              handleExactCardNumAutofill(curCnum, canonSub, { preservePrintRun: prVal });
             }}
-            onChangeText={(nextTxt) => onDraftChange({ ...draft, Subset: nextTxt })}
+            onChangeText={(nextTxt) =>
+              applyDraftPatch((prev) => ({
+                ...prev,
+                Subset: nextTxt,
+                Subset_Parallel: nextTxt,
+                Parallel: nextTxt,
+              }))
+            }
             onBlurText={(val) => handleExactCardNumAutofill(curCnum, val)}
           />
         </div>
         <div className="md:col-span-2">
           <label className="block text-[10px] text-slate-400 mb-0.5">Team</label>
-          <input value={draft.Team || ''} onChange={(e) => onDraftChange({ ...draft, Team: e.target.value })} className="w-full bg-slate-950 border border-slate-700 rounded-lg px-2 py-1.5 text-xs" />
+          <input value={draft.Team || ''} onChange={(e) => applyDraftPatch((prev) => ({ ...prev, Team: e.target.value }))} className="w-full bg-slate-950 border border-slate-700 rounded-lg px-2 py-1.5 text-xs" />
         </div>
         <div className="md:col-span-1">
           <label className="block text-[10px] text-slate-400 mb-0.5">Print Run</label>
-          <input value={draft['Print Run'] || ''} onChange={(e) => onDraftChange({ ...draft, 'Print Run': e.target.value })} placeholder="#/" className="w-full bg-slate-950 border border-slate-700 rounded-lg px-2 py-1.5 text-xs font-mono text-amber-300" />
+          <input value={draft['Print Run'] || ''} onChange={(e) => applyDraftPatch((prev) => ({ ...prev, 'Print Run': e.target.value }))} placeholder="#/" className="w-full bg-slate-950 border border-slate-700 rounded-lg px-2 py-1.5 text-xs font-mono text-amber-300" />
         </div>
       </div>
 
@@ -3553,9 +4081,12 @@ function InventoryGuidedCardItem({
             type="button"
             disabled={savingOne}
             onClick={() => {
+              autofillSeqRef.current += 1;
               setSavingOne(true);
-              const preservedNeedsRev = String(draft.Needs_Review ?? card.Needs_Review ?? 'False').toLowerCase() === 'true' ? 'True' : 'False';
-              Promise.resolve(onSaveOne({ ...card, ...draft, 'Card Number': String(draft['Card Number'] || '').replace(/^#/, ''), Needs_Review: preservedNeedsRev }))
+              const latestDraft = draftRef.current || draft || {};
+              const { Subset_Parallel: _ignSP, Parallel: _ignPar, ...cleanInvDraft } = latestDraft;
+              const preservedNeedsRev = String(cleanInvDraft.Needs_Review ?? card.Needs_Review ?? 'False').toLowerCase() === 'true' ? 'True' : 'False';
+              Promise.resolve(onSaveOne({ ...card, ...cleanInvDraft, 'Card Number': String(cleanInvDraft['Card Number'] || '').replace(/^#/, ''), Needs_Review: preservedNeedsRev }))
                 .finally(() => setSavingOne(false));
             }}
             className={`w-full py-1.5 px-3 rounded-xl font-bold text-xs ${hasFieldChanges ? skin.accentBtn : 'bg-emerald-600 hover:bg-emerald-500 text-white shadow'}`}
@@ -6058,7 +6589,7 @@ function GradingDeepDiveStudio({
   };
 
   const cnumDisp = String(card?.['Card Number'] || card?.Card_Number || '').replace(/^#/, '');
-  const subDisp = card?.Subset || card?.Subset_Parallel || 'Base';
+  const subDisp = (targetType === 'batch' ? (card?.Subset_Parallel || card?.Subset) : (card?.Subset || card?.Subset_Parallel)) || 'Base';
   const anyFilteredOrIsolated = Boolean(isolatedDefectId) || !activeLayers.centering || !activeLayers.corners || !activeLayers.edges || !activeLayers.surface;
 
   // Authentic PSA Slab Label (Red Frame + White Interior + Security Watermark + Logo)
@@ -10608,7 +11139,11 @@ function MultiCardSplitterReviewStudio({
                       <button
                         key={pid}
                         type="button"
-                        onClick={() => assignOrSwapPairId(side, pickerTarget.index, pid)}
+                        onMouseDown={(e) => { e.preventDefault(); e.stopPropagation(); }}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          assignOrSwapPairId(side, pickerTarget.index, pid);
+                        }}
                         className={`flex items-center justify-center gap-1 px-2 py-1.5 rounded-lg text-[11px] font-bold border transition ${
                           isCurrent
                             ? 'bg-slate-800 border-white text-white ring-1 ring-white/40'
@@ -18685,6 +19220,8 @@ function App() {
   const notifiedPauseRef = useRef({});
   const [batchSelectedSkus, setBatchSelectedSkus] = useState([]);
   const [batchDraftEdits, setBatchDraftEdits] = useState({});
+  const batchDraftEditsRef = useRef({});
+  batchDraftEditsRef.current = batchDraftEdits;
   const [batchReviewFilter, setBatchReviewFilter] = useState('all');
   const [batchConfFilter, setBatchConfFilter] = useState('all');
   const [batchSubsetFilter, setBatchSubsetFilter] = useState('All Subsets');
@@ -20307,7 +20844,28 @@ function App() {
     reqPromise.then((rawList) => {
       if (!Array.isArray(rawList)) return;
       const bList = sortBatchesStatically(rawList);
-      setBatches(bList);
+      setBatches((prevBatches) => {
+        const dirtyMap = batchDraftEditsRef.current || {};
+        if (!isBackgroundPoll || Object.keys(dirtyMap).length === 0 || !Array.isArray(prevBatches) || prevBatches.length === 0) {
+          return bList;
+        }
+        const prevCardMap = {};
+        prevBatches.forEach((pb) => {
+          (pb?.cards || []).forEach((pc) => {
+            if (pc?.SKU && dirtyMap[pc.SKU]) {
+              prevCardMap[`${pb.batchName}|${pc.SKU}`] = pc;
+            }
+          });
+        });
+        if (Object.keys(prevCardMap).length === 0) return bList;
+        return bList.map((nb) => {
+          if (!Array.isArray(nb.cards) || nb.cards.length === 0) return nb;
+          return {
+            ...nb,
+            cards: nb.cards.map((nc) => prevCardMap[`${nb.batchName}|${nc.SKU}`] || nc),
+          };
+        });
+      });
       const validSet = new Set(bList.map((x) => x.batchName));
       setSelectedCommitBatches((prev) => prev.filter((bn) => validSet.has(bn)));
       if (bList.length === 0) {
@@ -20315,6 +20873,10 @@ function App() {
       } else if (targetB === '__ALL__') {
         setActiveBatchName('__ALL__');
       } else {
+        const curAct = activeBatchNameRef.current;
+        if (isBackgroundPoll && curAct && (curAct === '__ALL__' || validSet.has(curAct))) {
+          return;
+        }
         const hasTarget = targetB && validSet.has(targetB);
         setActiveBatchName(hasTarget ? targetB : bList[0].batchName);
       }
@@ -20812,16 +21374,14 @@ function App() {
       .catch(() => {});
   }, [activePage, writerSku, inventory, setBlurbSet]);
   useEffect(() => {
-    if (!isIngestLaneRunning) return undefined;
     if (!['scan_ingestion', 'guided_batch_review', 'batch_deep_dive'].includes(activePage)) return undefined;
+    const pollIntervalMs = isIngestLaneRunning ? 1500 : 2000;
     const id = setInterval(() => {
       if (typeof document !== 'undefined' && document.hidden) return;
-      if (Object.keys(batchDraftEdits).length === 0) {
-        loadBatchesFromDisk(activeBatchNameRef.current || '', { backgroundPoll: true });
-      }
-    }, 1500);
+      loadBatchesFromDisk(activeBatchNameRef.current || '', { backgroundPoll: true });
+    }, pollIntervalMs);
     const onVis = () => {
-      if (typeof document !== 'undefined' && !document.hidden && Object.keys(batchDraftEdits).length === 0) {
+      if (typeof document !== 'undefined' && !document.hidden) {
         loadBatchesFromDisk(activeBatchNameRef.current || '', { backgroundPoll: true });
       }
     };
@@ -20830,7 +21390,7 @@ function App() {
       clearInterval(id);
       document.removeEventListener('visibilitychange', onVis);
     };
-  }, [isIngestLaneRunning, activePage, batchDraftEdits]);
+  }, [isIngestLaneRunning, activePage]);
 
   useEffect(() => {
     if (activePage !== 'set_completion' || !completionSet) return;
@@ -23904,9 +24464,35 @@ function App() {
 
               const updateBatchRowInline = (sku, field, value) => {
                 const orig = activeViewCards.find((x) => x.SKU === sku) || {};
+                setBatchDraftEdits((prev) => {
+                  const nextRow = { ...orig, ...(prev[sku] || {}), [field]: value };
+                  if (field === 'Subset_Parallel' || field === 'Subset') {
+                    nextRow.Subset_Parallel = value;
+                    nextRow.Subset = value;
+                    nextRow.Parallel = value;
+                    nextRow.Manual_Override = value;
+                    if (String(value || '').trim().toLowerCase() === 'base') {
+                      nextRow.Print_Run = '';
+                    }
+                  }
+                  return { ...prev, [sku]: nextRow };
+                });
+              };
+
+              const updateBatchRowParallelSelect = (sku, canonSub, prVal) => {
+                const orig = activeViewCards.find((x) => x.SKU === sku) || {};
                 setBatchDraftEdits((prev) => ({
                   ...prev,
-                  [sku]: { ...orig, ...(prev[sku] || {}), [field]: value },
+                  [sku]: {
+                    ...orig,
+                    ...(prev[sku] || {}),
+                    Subset_Parallel: canonSub,
+                    Subset: canonSub,
+                    Parallel: canonSub,
+                    Manual_Override: canonSub,
+                    Print_Run: prVal,
+                    Needs_Review: 'False',
+                  },
                 }));
               };
 
@@ -23918,7 +24504,16 @@ function App() {
                   const bn = orig._BatchName || currentBatchObj?.batchName || '';
                   if (!bn) return;
                   if (!groupedByBatch[bn]) groupedByBatch[bn] = [];
-                  groupedByBatch[bn].push(batchDraftEdits[sku]);
+                  const { Subset: _ignSub, Parallel: _ignPar, _reviewTouched: _ignRev, ...cleanRow } = batchDraftEdits[sku] || {};
+                  const nextSub = String(cleanRow.Subset_Parallel ?? orig.Subset_Parallel ?? 'Base').trim() || 'Base';
+                  const subChanged = nextSub !== String(orig.Subset_Parallel || 'Base').trim();
+                  groupedByBatch[bn].push({
+                    ...orig,
+                    ...cleanRow,
+                    SKU: sku,
+                    Subset_Parallel: nextSub,
+                    Manual_Override: cleanRow.Manual_Override || (subChanged ? nextSub : ''),
+                  });
                 });
                 const entries = Object.entries(groupedByBatch);
                 if (entries.length === 0) return Promise.resolve({ ok: true, count: 0, renamed: 0 });
@@ -23927,12 +24522,29 @@ function App() {
                     fetch(`${NODE_API_BASE}/batches/update`, {
                       method: 'POST', headers: { 'Content-Type': 'application/json' },
                       body: JSON.stringify({ batchName: bn, cards: cardsArr }),
-                    }).then((r) => r.json())
+                    }).then((r) => r.json().then((res) => ({ bn, res })))
                   )
                 ).then((results) => {
-                  const failed = results.find((res) => !res?.success);
-                  if (failed) return { ok: false, error: failed.error || 'Could not save edits.' };
-                  const renTot = results.reduce((a, r) => a + Number(r.renamedCount || 0), 0);
+                  const failedEntry = results.find(({ res }) => !res?.success);
+                  if (failedEntry) return { ok: false, error: failedEntry.res?.error || 'Could not save edits.' };
+                  const cardsByBatch = {};
+                  results.forEach(({ bn, res }) => {
+                    if (Array.isArray(res?.cards)) cardsByBatch[bn] = res.cards;
+                  });
+                  if (Object.keys(cardsByBatch).length > 0) {
+                    setBatches((prev) =>
+                      prev.map((b) => {
+                        const updCards = cardsByBatch[b.batchName];
+                        if (!updCards) return b;
+                        return {
+                          ...b,
+                          cards: updCards.map((x) => ({ ...x, _BatchName: b.batchName })),
+                          needsReviewCount: updCards.filter((x) => String(x.Needs_Review).toLowerCase() === 'true').length,
+                        };
+                      })
+                    );
+                  }
+                  const renTot = results.reduce((a, { res }) => a + Number(res.renamedCount || 0), 0);
                   const updTot = entries.reduce((a, [, arr]) => a + arr.length, 0);
                   return { ok: true, count: updTot, renamed: renTot };
                 });
@@ -24455,7 +25067,13 @@ function App() {
                                       </select>
                                     </td>
                                     <td className="p-1.5"><input value={c.Set || ''} onChange={(e) => updateBatchRowInline(c.SKU, 'Set', e.target.value)} className="w-36 bg-transparent hover:bg-slate-950 border border-transparent focus:border-slate-700 rounded px-1 py-0.5" /></td>
-                                    <td className="p-1.5"><input value={c.Subset_Parallel || ''} onChange={(e) => updateBatchRowInline(c.SKU, 'Subset_Parallel', e.target.value)} className="w-32 bg-transparent hover:bg-slate-950 border border-transparent focus:border-sky-700 rounded px-1 py-0.5 font-semibold text-white" /></td>
+                                    <td className="p-1.5">
+                                      <BatchRowParallelCell
+                                        card={c}
+                                        onSelectParallel={(canonSub, prVal) => updateBatchRowParallelSelect(c.SKU, canonSub, prVal)}
+                                        onChangeParallelText={(txt) => updateBatchRowInline(c.SKU, 'Subset_Parallel', txt)}
+                                      />
+                                    </td>
                                     <td className="p-1.5"><input value={c.Card_Number || ''} onChange={(e) => updateBatchRowInline(c.SKU, 'Card_Number', e.target.value)} className="w-16 bg-transparent hover:bg-slate-950 border border-transparent focus:border-slate-700 rounded px-1 py-0.5 font-mono" /></td>
                                     <td className="p-1.5"><input value={c.Player || ''} onChange={(e) => updateBatchRowInline(c.SKU, 'Player', e.target.value)} className="w-36 bg-transparent hover:bg-slate-950 border border-transparent focus:border-slate-700 rounded px-1 py-0.5 font-bold text-white" /></td>
                                     <td className="p-1.5"><input value={c.Team || ''} onChange={(e) => updateBatchRowInline(c.SKU, 'Team', e.target.value)} className="w-28 bg-transparent hover:bg-slate-950 border border-transparent focus:border-slate-700 rounded px-1 py-0.5 text-slate-300" /></td>
@@ -24570,7 +25188,10 @@ function App() {
                 return `${c.SKU} ${c._BatchName || ''} ${d.Set} ${d.Subset_Parallel} ${d.Card_Number} ${d.Player} ${d.Team} ${c.OCR_Signals}`.toLowerCase().includes(guidedSearchQ.toLowerCase());
               });
               const safeDdIdx = Math.max(0, Math.min(deepDiveIdx, Math.max(0, ddSearched.length - 1)));
-              const ddCard = ddSearched[safeDdIdx];
+              const ddRawCard = ddSearched[safeDdIdx];
+              const ddCard = ddRawCard && batchDraftEdits[ddRawCard.SKU]
+                ? { ...ddRawCard, ...batchDraftEdits[ddRawCard.SKU] }
+                : ddRawCard;
               const ddCardBatch = ddCard?._BatchName || currentBatchObj.batchName;
 
               const handleDdRotate = (fileName, degrees = 90) =>
@@ -24697,13 +25318,18 @@ function App() {
                     } else {
                       pushNotification(`Saved SKU ${singleUpdate.SKU}`, `${singleUpdate.Set} ${singleUpdate.Card_Number} ${singleUpdate.Player} [${singleUpdate.Subset_Parallel}] (${res.renamedCount || 0} renamed).`, 'Batch', 'success', { toastOnly: true });
                     }
-                    if (!dropsFromFlaggedScope) {
+                    if (!dropsFromFlaggedScope && !opts?.stayOnCard) {
                       setDeepDiveIdx((idx) => Math.min(Math.max(0, ddSearched.length - 1), idx + 1));
                     }
+                    return true;
                   } else {
                     pushNotification(`Save Failed (SKU ${singleUpdate.SKU})`, res?.error || 'Could not update batch manifest.', 'Batch', 'error');
+                    return false;
                   }
-                }).catch((err) => pushNotification(`Save Error (SKU ${singleUpdate.SKU})`, err.message, 'Batch', 'error'));
+                }).catch((err) => {
+                  pushNotification(`Save Error (SKU ${singleUpdate.SKU})`, err.message, 'Batch', 'error');
+                  return false;
+                });
               };
 
               return (
@@ -24726,6 +25352,7 @@ function App() {
                     <>
                       <BatchDeepDiveSwapBar
                         card={ddCard}
+                        rawCard={ddRawCard}
                         batchName={ddCardBatch}
                         setBatches={setBatches}
                         setBatchDraftEdits={setBatchDraftEdits}
@@ -24736,6 +25363,7 @@ function App() {
                         setLiveLanes={setLiveLanes}
                         setLiveLogs={setLiveLogs}
                         onDeleteMultifeed={handleDdDeleteMultifeed}
+                        onSaveCard={handleDdSaveAdvance}
                       />
                       <GradingDeepDiveStudio
                         key={`batch-gdd-${ddCardBatch}-${ddCard.SKU}-${batchImgBust}`}
@@ -24934,9 +25562,10 @@ function App() {
                           const targetCards = dirtyGuidedSkus.length > 0
                             ? dirtyGuidedSkus.map((sku) => {
                                 const baseC = gPool.find((x) => x.SKU === sku) || {};
-                                const { _reviewTouched, ...cleanDraft } = batchDraftEdits[sku] || {};
+                                const { _reviewTouched, Subset: _ignSub, Parallel: _ignPar, ...cleanDraft } = batchDraftEdits[sku] || {};
                                 const explicitFlagTrue = Boolean(_reviewTouched) && String(cleanDraft.Needs_Review || '').toLowerCase() === 'true';
-                                return { ...baseC, ...cleanDraft, SKU: sku, Needs_Review: explicitFlagTrue ? 'True' : 'False', Manual_Override: cleanDraft.Subset_Parallel || baseC.Subset_Parallel || 'Base' };
+                                const finalSub = String(cleanDraft.Subset_Parallel || baseC.Subset_Parallel || 'Base').trim() || 'Base';
+                                return { ...baseC, ...cleanDraft, SKU: sku, Subset_Parallel: finalSub, Needs_Review: explicitFlagTrue ? 'True' : 'False', Manual_Override: finalSub };
                               })
                             : gSlice.map((c) => ({ ...c, SKU: c.SKU, Needs_Review: 'False' }));
                           targetCards.forEach((tc) => {
@@ -24949,21 +25578,38 @@ function App() {
                               fetch(`${NODE_API_BASE}/batches/update`, {
                                 method: 'POST', headers: { 'Content-Type': 'application/json' },
                                 body: JSON.stringify({ batchName: bn, cards: cardsArr, confirmOnly: isBulkConfirmOnly }),
-                              }).then((r) => r.json())
+                              }).then((r) => r.json().then((res) => ({ bn, res })))
                             )
                           ).then((results) => {
-                            const fail = results.find((r) => !r?.success);
-                            if (!fail) {
+                            const failEntry = results.find(({ res }) => !res?.success);
+                            if (!failEntry) {
+                              const cardsByBatch = {};
+                              results.forEach(({ bn, res }) => {
+                                if (Array.isArray(res?.cards)) cardsByBatch[bn] = res.cards;
+                              });
+                              if (Object.keys(cardsByBatch).length > 0) {
+                                setBatches((prev) =>
+                                  prev.map((b) => {
+                                    const updCards = cardsByBatch[b.batchName];
+                                    if (!updCards) return b;
+                                    return {
+                                      ...b,
+                                      cards: updCards.map((x) => ({ ...x, _BatchName: b.batchName })),
+                                      needsReviewCount: updCards.filter((x) => String(x.Needs_Review).toLowerCase() === 'true').length,
+                                    };
+                                  })
+                                );
+                              }
                               setBatchDraftEdits({});
                               loadBatchesFromDisk(activeBatchName || currentBatchObj.batchName);
-                              const renTot = results.reduce((a, r) => a + Number(r.renamedCount || 0), 0);
+                              const renTot = results.reduce((a, { res }) => a + Number(res.renamedCount || 0), 0);
                               if (isBulkConfirmOnly) {
                                 pushNotification('✅ Page Confirmed Correct', `Confirmed ${targetCards.length} card(s) on this page as correct.`, 'Batch', 'success', { toastOnly: true });
                               } else {
                                 pushNotification('Guided Overrides Saved', `Updated ${targetCards.length} card(s) and renamed ${renTot} card set(s).`, 'Batch', 'success', { toastOnly: true });
                               }
                             } else {
-                              pushNotification('Guided Save Failed', fail.error || 'Could not update batch manifest.', 'Batch', 'error');
+                              pushNotification('Guided Save Failed', failEntry.res?.error || 'Could not update batch manifest.', 'Batch', 'error');
                             }
                           }).catch((err) => pushNotification('Guided Save Error', err.message, 'Batch', 'error'));
                         }}
@@ -25007,7 +25653,13 @@ function App() {
                         dynamicSets={dynamicSetsNewestFirst}
                         externalImgBust={batchImgBust}
                         isReprocessingExternal={Boolean(reprocessingBatchSkus[card.SKU])}
-                        onDraftChange={(nextCard) => setBatchDraftEdits((p) => ({ ...p, [card.SKU]: nextCard }))}
+                        onDraftChange={(updater) =>
+                          setBatchDraftEdits((p) => {
+                            const prevDraft = p[card.SKU] || card;
+                            const nextCard = typeof updater === 'function' ? updater(prevDraft) : updater;
+                            return { ...p, [card.SKU]: nextCard };
+                          })
+                        }
                         onReprocessOne={(skuVal, lockedSetVal) => triggerBatchCardsReprocess(cBatch, [skuVal], lockedSetVal || '')}
                         onDeleteOne={handleDeleteGuidedCard}
                         onDeleteMultifeed={handleDeleteGuidedMultifeed}
@@ -25202,6 +25854,7 @@ function App() {
                       >
                           <button
                             type="button"
+                            onMouseDown={(e) => { e.preventDefault(); e.stopPropagation(); }}
                             onClick={() => openInventoryEditorForSkus(selectedInvSkus, 'individual')}
                             className="w-full text-left px-3 py-2 rounded-xl hover:bg-slate-800 transition space-y-0.5"
                           >
@@ -25210,6 +25863,7 @@ function App() {
                           </button>
                           <button
                             type="button"
+                            onMouseDown={(e) => { e.preventDefault(); e.stopPropagation(); }}
                             onClick={() => openInventoryEditorForSkus(selectedInvSkus, 'deep_dive')}
                             className="w-full text-left px-3 py-2 rounded-xl hover:bg-slate-800 transition space-y-0.5"
                           >
@@ -25219,6 +25873,7 @@ function App() {
                           <div className="border-t border-slate-800 my-1" />
                           <button
                             type="button"
+                            onMouseDown={(e) => { e.preventDefault(); e.stopPropagation(); }}
                             onClick={() => openInventoryEditorForSkus(selectedInvSkus, 'bulk')}
                             className="w-full text-left px-3 py-2 rounded-xl hover:bg-slate-800 transition space-y-0.5"
                           >
@@ -25576,7 +26231,10 @@ function App() {
               const edSafePage = Math.min(invEditorPage, edTotalPages);
               const edSlice = searchedEdCards.slice((edSafePage - 1) * invEditorPageSize, edSafePage * invEditorPageSize);
               const safeDdEdIdx = Math.max(0, Math.min(invEditorIdx, Math.max(0, searchedEdCards.length - 1)));
-              const ddEdCard = searchedEdCards[safeDdEdIdx] || null;
+              const ddEdRawCard = searchedEdCards[safeDdEdIdx] || null;
+              const ddEdCard = ddEdRawCard && invEditorDrafts[ddEdRawCard.SKU]
+                ? { ...ddEdRawCard, ...invEditorDrafts[ddEdRawCard.SKU] }
+                : ddEdRawCard;
               if (ddEdCard) activeInvEditorSkuRef.current = String(ddEdCard.SKU || '').trim();
               const anyEditorSkuBusy = selectedInvSkus.some((sk) => Boolean(reprocessingInvSkus[sk]));
 
@@ -25600,7 +26258,11 @@ function App() {
 
               const saveAllDirtyInvCards = () => {
                 if (dirtyEdSkus.length === 0) return;
-                const nextInv = inventory.map((row) => (invEditorDrafts[row.SKU] ? { ...row, ...invEditorDrafts[row.SKU] } : row));
+                const nextInv = inventory.map((row) => {
+                  if (!invEditorDrafts[row.SKU]) return row;
+                  const { Subset_Parallel: _ignSP, Parallel: _ignPar, ...cleanInvDraft } = invEditorDrafts[row.SKU];
+                  return { ...row, ...cleanInvDraft };
+                });
                 setInvEditorDrafts({});
                 persistInventoryToDisk(nextInv, `Saved ${dirtyEdSkus.length} Inventory Card(s)`);
               };
@@ -25712,7 +26374,13 @@ function App() {
                           dynamicSets={dynamicSetsNewestFirst}
                           externalImgBust={invEditorImgBust}
                           isReprocessingExternal={Boolean(reprocessingInvSkus[card.SKU])}
-                          onDraftChange={(nextCard) => setInvEditorDrafts((p) => ({ ...p, [card.SKU]: nextCard }))}
+                          onDraftChange={(updater) =>
+                            setInvEditorDrafts((p) => {
+                              const prevDraft = p[card.SKU] || card;
+                              const nextCard = typeof updater === 'function' ? updater(prevDraft) : updater;
+                              return { ...p, [card.SKU]: nextCard };
+                            })
+                          }
                           onSaveOne={(upd) => saveSingleInvCard(upd, false)}
                           onRotateSide={(sName, fName, deg) => rotateInventoryCardImage(sName, fName, deg)}
                           onReprocessOne={(skuVal, sName) => triggerInventoryReprocess([skuVal], sName)}

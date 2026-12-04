@@ -64,9 +64,16 @@ PRICE_OR_GRADE_FIELDS: frozenset[str] = frozenset({
 })
 
 _IDENTITY_FIELDS: frozenset[str] = frozenset({
-    "Set", "Card_Number", "Card Number", "Player", "Subset_Parallel", "Subset",
-    "Manual_Override", "Team", "Print_Run", "Attributes",
+    "Set", "Card_Number", "Card Number", "Player", "Subset_Parallel", "Subset", "Parallel",
+    "Manual_Override", "Team", "Print_Run", "Print Run", "Attributes",
 })
+
+_MANIFEST_COLUMN_ALIASES: dict[str, str] = {
+    "Subset": "Subset_Parallel",
+    "Parallel": "Subset_Parallel",
+    "Card Number": "Card_Number",
+    "Print Run": "Print_Run",
+}
 
 
 _MANIFEST_MEM_CACHE_LOCK = threading.Lock()
@@ -217,20 +224,33 @@ def _fast_lookup_card_details(
         idx_map = _CHK_FAST_INDEX_CACHE.get(cache_key)
     if idx_map is None:
         built: dict[str, list[dict[str, str]]] = {}
+        has_par_col = "Parallel" in set_chk_df.columns
+        known_roots = _collect_known_insert_roots(set_chk_df) if has_par_col else set()
         sets_c = set_chk_df["Set"].tolist() if "Set" in set_chk_df.columns else []
         cns_c = set_chk_df["Card Number"].tolist() if "Card Number" in set_chk_df.columns else []
         subs_c = set_chk_df["Subset"].tolist() if "Subset" in set_chk_df.columns else []
+        pars_c = set_chk_df["Parallel"].tolist() if has_par_col else [""] * len(sets_c)
         plrs_c = set_chk_df["Player"].tolist() if "Player" in set_chk_df.columns else []
         tms_c = set_chk_df["Team"].tolist() if "Team" in set_chk_df.columns else []
         prs_c = set_chk_df["Print Run"].tolist() if "Print Run" in set_chk_df.columns else []
         attrs_c = set_chk_df["Attributes"].tolist() if "Attributes" in set_chk_df.columns else []
-        for s_v, cn_v, sub_v, p_v, t_v, pr_v, a_v in zip(sets_c, cns_c, subs_c, plrs_c, tms_c, prs_c, attrs_c):
+        for s_v, cn_v, sub_v, par_v, p_v, t_v, pr_v, a_v in zip(
+            sets_c, cns_c, subs_c, pars_c, plrs_c, tms_c, prs_c, attrs_c
+        ):
             if str(s_v or "").strip() != clean_set and normalize_set_name(s_v) != clean_set:
                 continue
             cn_s = str(cn_v or "").strip().lstrip("#")
+            sub_s = str(sub_v or "Base").strip() or "Base"
+            par_s = str(par_v or "").strip() if has_par_col else ""
+            if par_s:
+                r_sub, _, is_b = decompose_checklist_subset_and_parallel(sub_s, par_s, known_insert_roots=known_roots)
+                eff_sub = _effective_subset_name(sub_s, par_s, r_sub, is_b)
+            else:
+                eff_sub = sub_s
             row_d = {
                 "card_number": cn_s,
-                "subset": str(sub_v or "Base").strip() or "Base",
+                "subset": eff_sub,
+                "raw_subset": sub_s,
                 "player": str(p_v or "").strip(),
                 "team": str(t_v or "").strip(),
                 "print_run": format_print_run(pr_v or ""),
@@ -270,6 +290,12 @@ def _fast_lookup_card_details(
     if subset_name:
         sub_low = str(subset_name).strip().lower()
         sub_match = next((h for h in hits if h["subset"].lower() == sub_low), None)
+        if sub_match is None:
+            target_canon = canonical_subset_key(subset_name, clean_set)
+            sub_match = next(
+                (h for h in hits if canonical_subset_key(h["subset"], clean_set) == target_canon),
+                None,
+            )
         if sub_match is not None:
             chosen = sub_match
 
@@ -524,11 +550,24 @@ def fast_deferred_batch_update(
                     price_or_grade_changed = True
                     break
 
-        # Apply incoming non-meta column values
-        has_identity_update = False
+        # Normalize incoming alias column keys (`Subset`/`Parallel` -> `Subset_Parallel`, etc.)
+        normalized_u: dict[str, Any] = {}
         for k, v in u_raw.items():
             if k in META_ONLY_UPDATE_KEYS:
                 continue
+            canon_k = _MANIFEST_COLUMN_ALIASES.get(k)
+            if canon_k and k not in fieldnames:
+                # Explicit canonical key wins if both canonical & alias were sent
+                if canon_k in u_raw and str(u_raw.get(canon_k) or "").strip():
+                    continue
+                normalized_u[canon_k] = v
+            else:
+                normalized_u[k] = v
+
+        # Apply incoming non-meta column values
+        has_identity_update = False
+        explicit_pr_in_payload = ("Print_Run" in normalized_u) or ("Print Run" in normalized_u)
+        for k, v in normalized_u.items():
             if k not in fieldnames:
                 fieldnames.append(k)
             val_s = "" if v is None else str(v)
@@ -578,15 +617,27 @@ def fast_deferred_batch_update(
             team_final = final_details["team"] or str(row.get("Team") or "").strip()
             if canonical_subset_key(final_sub, set_name) == "BASE":
                 pr_final = ""
+            elif final_details["print_run"]:
+                pr_final = final_details["print_run"]
+            elif explicit_pr_in_payload:
+                pr_final = format_print_run(row.get("Print_Run") or row.get("Print Run") or "")
+            elif any(vs.lower() == final_sub.lower() for vs in valid_subsets):
+                pr_final = ""
             else:
-                pr_final = final_details["print_run"] or format_print_run(row.get("Print_Run") or "")
+                pr_final = format_print_run(row.get("Print_Run") or "")
             attr_final = final_details.get("attributes") or str(row.get("Attributes") or "").strip()
 
             row["Subset_Parallel"] = final_sub
+            if "Subset" in fieldnames:
+                row["Subset"] = final_sub
+            if "Parallel" in fieldnames:
+                row["Parallel"] = final_sub
             row["Card_Number"] = f"#{cnum_final}" if cnum_final else ""
             row["Player"] = player_final
             row["Team"] = team_final
             row["Print_Run"] = pr_final
+            if "Print Run" in fieldnames:
+                row["Print Run"] = pr_final
             row["Attributes"] = attr_final
 
             for oc in override_cols:
@@ -1241,16 +1292,29 @@ def build_parallel_options_payload(
     plr_clean = str(player_hint or "").strip()
 
     if set_df is None or set_df.empty:
+        fb_sub = sub_clean or "Base"
+        fb_is_insert = bool(sub_clean and sub_clean.lower() != "base")
+        fb_def_par = "Base" if not fb_is_insert else ""
         return {
             "ok": True,
             "success": True,
             "set": set_name,
             "cardNumber": cn_clean,
-            "subsetRoot": sub_clean or "Base",
-            "defaultSubset": sub_clean or "Base",
-            "defaultParallel": "Base" if (not sub_clean or sub_clean.lower() == "base") else "",
-            "isInsertOnly": bool(sub_clean and sub_clean.lower() != "base"),
-            "parallels": [sub_clean or "Base"],
+            "subsetRoot": fb_sub,
+            "defaultSubset": fb_sub,
+            "defaultParallel": fb_def_par,
+            "isInsertOnly": fb_is_insert,
+            "parallels": [fb_sub],
+            "options": [
+                {
+                    "name": fb_sub,
+                    "subset": fb_sub,
+                    "parallel": fb_def_par or fb_sub,
+                    "subsetRoot": fb_sub,
+                    "isInsertOnly": fb_is_insert,
+                    "printRun": "",
+                }
+            ],
             "printRuns": {},
             "totalCount": 1,
         }
@@ -1317,6 +1381,17 @@ def build_parallel_options_payload(
     default_sub = "Base" if eff_is_base else chosen_root
     default_par = "Base" if eff_is_base else ""
     parallels_sorted = _sort_parallels_with_root_first(parallels_raw, default_sub)
+    options_list = [
+        {
+            "name": p_name,
+            "subset": p_name,
+            "parallel": default_par if p_name.lower() == default_sub.lower() else p_name,
+            "subsetRoot": chosen_root,
+            "isInsertOnly": not eff_is_base,
+            "printRun": print_runs.get(p_name, ""),
+        }
+        for p_name in parallels_sorted
+    ]
 
     return {
         "ok": True,
@@ -1328,6 +1403,7 @@ def build_parallel_options_payload(
         "defaultParallel": default_par,
         "isInsertOnly": not eff_is_base,
         "parallels": parallels_sorted,
+        "options": options_list,
         "printRuns": print_runs,
         "totalCount": len(parallels_sorted),
     }
