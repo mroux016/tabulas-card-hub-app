@@ -3,6 +3,43 @@
   "product": "Tabulas Card Hub",
   "releases": [
     {
+      "version": "0.27.0-beta.20",
+      "date": "2026-12-04",
+      "title": "Auto 0°/180° Tier-2 Flip & Visual Rescue, Single-Pass Tier-3 Guard, Tombstone Deleted-Card Protection, Rotation Learning & 1-Click Bulk Rotate",
+      "summary": "Adds instant 0° vs 180° front/back orientation checks and same-number/player-scoped visual rescue inside Tier-2 before Tier-3; eliminates duplicate Tier-3 OCR execution per card; prevents deleted cards from resurrecting mid-run via SQLite/disk tombstones; learns upright orientation on manual rotate with Stage-2 corner sheet sync; and adds 1-click Bulk Rotate controls.",
+      "sections": {
+        "Features & Improvements": [
+          "Instant 0° vs 180° Tier-2 Auto-Flip & Visual Rescue (Core/vision_grader.py, Core/batch_processor.py): Tests 180°-rotated front scans (and back scans when back OCR read at 180°) during Tier-2 verification; if sim_180 >= max(0.76, sim_0 + 0.08), immediately flips the working image upright, updates BatchLearned stack hints, and locks Tier-2 without running Tier-3. When [Base] scores < 0.72 at both 0° and 180°, scores DINOv2 (0°/180°) against same-(Set, Card_Number) variations and player-scoped inserts in active scope (>= 0.80 locks and skips Tier-3).",
+          "Rotation Learning & Stage-2 Corner Sync (Core/vision_grader.py, Core/review_api_helpers.py, Core/global_scan_queue.py): Manual rotations in Guided Review or Deep-Dive persist upright orientation hints for (Set, Subset, Card_Number) + batch hints and automatically re-enqueue Stage-2 _C.jpg corner rebuilds when Stage2_Status == 'done'.",
+          "1-Click Bulk Rotate Endpoint & UI (Core/review_api_helpers.py, launch_tabulas_hub.py, App.jsx): Added POST /api/batches/bulk-rotate with ThreadPoolExecutor rotation of _F, _B, and .webp previews, cache-busting, and Stage-2 _C.jpg re-queueing, plus compact Flip 180° / Rotate (Both | Front | Back) controls in the Uncommitted Batch toolbar and Guided Review header."
+        ],
+        "Bug Fixes": [
+          "Single-Pass Tier-3 Execution (Core/vision_grader.py): Added tier3_ran guard in identify_and_verify_card_pipeline so Tier-3 enhanced Back + Front OCR executes at most once per card and reuses its memoized OCR bundle across secondary scope-escape scoring.",
+          "Tombstone Protection Against Zombie Deleted Cards (Core/global_scan_queue.py, Core/batch_processor.py, Core/review_api_helpers.py, launch_tabulas_hub.py): Added tombstone_deleted_skus(batch_name, skus) marking scan_card_items status='deleted_by_user', cancelling stage2_polish_queue rows, and persisting .deleted_skus.json under .manifest_flush.lock; wired into /api/batches/delete-cards and /api/review/delete-multifeed so flush_batch_outputs_from_queue and run_stage2_polish_for_sku never resurrect deleted cards."
+        ]
+      }
+    },
+    {
+      "version": "0.27.0-beta.19",
+      "date": "2026-12-04",
+      "title": "Scope Builder Bulk Controls & Full-Name Popover, Resizable Batch/Inventory Columns, Stage-2 Worker Visibility & Monitor Batting Order Tab",
+      "summary": "Widens the Scope Builder Refine popover with full wrapped Subset/Parallel names, O(1) Set lookups, bulk Select/Deselect/Clear & Subset keyword matching, and >5 chip grouping; adds localStorage-persisted draggable resizable columns to both Uncommitted Batch and Inventory tables; surfaces Stage-2 CPU Pre-Grade workers in the Monitor bar and cards; and launches the full-screen Monitor Batting Order & Pipeline tab.",
+      "sections": {
+        "Features & Improvements": [
+          "Scope Builder Bulk Selection & Full-Name Popover (App.jsx): Widened scope-subfilter-popover (min-w-[580px] w-[min(94vw,880px)]), removed truncation so long Subset and Parallel names wrap cleanly, added memoized Set O(1) lookups, added Select All Filtered / Deselect All Filtered / Clear buttons for both Subsets and Parallels plus + Add Keyword matching on Subsets, and grouped >5 selected Subsets/Parallels into first 3 chips + summary pill across Section 1, Section 2, and the Monitor Batting Order tab.",
+          "Draggable Resizable Table Columns (App.jsx): Added reusable useResizableColumns(storageKey, defaultCols) hook persisted to localStorage (tabulas.colWidths.batches.v1 and tabulas.colWidths.inventory.v1) with table-layout: fixed, horizontal scroll, onMouseDown column-border drag handles (56px minimum), double-click column reset, and Reset Widths toolbar buttons on both Uncommitted Batch and Inventory tables.",
+          "Stage-2 CPU Pre-Grade Worker Visibility (App.jsx): Registered slot_polish_1 and slot_polish_2 in PROCESS_LANES and added compact ID Worker and Grade Workers status pills in the top Monitor bar alongside live worker cards.",
+          "Full-Screen Monitor Batting Order & Pipeline Tab (App.jsx): Added the Batting Order & Pipeline tab inside the Full-Screen Task Monitor with a 5-card Pipeline KPI Strip, side-by-side live Stage-1 GPU ID and Stage-2 CPU Pre-Grade #1/#2 worker cards with quick log links, and a full-page per-batch Batting Order view with reorder controls, grouped scope chips, dual Stage-1/Stage-2 progress bars, quality breakdown, elapsed/ETA, and 1-click jumps to Batch Table, Guided Review, and Edit Scope."
+        ],
+        "UI & Workflow": [
+          "POST /api/scope-filters/preview-count & Defensive Queue Telemetry (App.jsx): Uses POST JSON for scope preview counts and defensive optional chaining for enriched active_queue_summary and per-batch Stage-1/Stage-2 metrics."
+        ],
+        "Bug Fixes": [
+          "Eliminated horizontal truncation of long Subset and Parallel names in the Scope Builder Refine popover and fixed table column squish via table-layout: fixed with horizontal scrolling."
+        ]
+      }
+    },
+    {
       "version": "0.27.0-beta.18",
       "date": "2026-12-04",
       "title": "Batch ActiveQueueSummary Fix, 1 GPU Stage-1 + 2 CPU Stage-2 Workers, Truncated Subset & Hyphenated Card Number Indexing, and Version/Changelog Enforcement",

@@ -9334,13 +9334,94 @@ def identify_and_verify_card_pipeline(
     # Cache `_verify_candidate_whole_image` per (set_key, sub_canon, norm_cnum) so Recency Cascade & Tiers 1..5
     # never duplicate image loads or mock verification calls.
     _verify_cache: dict[tuple[str, str, str], dict] = {}
+    _back_ocr_angle = int(ocr_bundle.get("back_rotation_angle", 0) or 0)
+    _auto_flip_front_180 = False
+    _auto_flip_back_180 = False
+    _front_180_probe: Optional[tuple[np.ndarray, Optional[dict]]] = None
+    _back_180_probe: Optional[tuple[Optional[np.ndarray], Optional[dict]]] = None
 
-    def _cached_verify(s_n: str, sub_chk: str, cn_s: str) -> dict:
+    def _get_180_front_probe() -> tuple[np.ndarray, Optional[dict]]:
+        nonlocal _front_180_probe
+        if _front_180_probe is not None:
+            return _front_180_probe
+        f180_crop = cv2.rotate(scan_front_crop, cv2.ROTATE_180)
+        f180_desc: Optional[dict] = None
+        if scan_front_desc is not None and is_neural_embeddings_enabled():
+            try:
+                eng_id = get_neural_embedding_engine(load_now=True)
+                if eng_id is not None and eng_id.is_ready:
+                    f180_desc = eng_id.extract_descriptor(
+                        f180_crop, include_color_foil=True, include_patch_tokens=False
+                    )
+            except Exception:
+                f180_desc = None
+        _front_180_probe = (f180_crop, f180_desc)
+        return _front_180_probe
+
+    def _get_180_back_probe() -> tuple[Optional[np.ndarray], Optional[dict]]:
+        nonlocal _back_180_probe
+        if _back_180_probe is not None:
+            return _back_180_probe
+        if scan_back_crop is None:
+            _back_180_probe = (None, None)
+            return _back_180_probe
+        b180_crop = cv2.rotate(scan_back_crop, cv2.ROTATE_180)
+        b180_desc: Optional[dict] = None
+        if scan_back_desc is not None and is_neural_embeddings_enabled():
+            try:
+                eng_id = get_neural_embedding_engine(load_now=True)
+                if eng_id is not None and eng_id.is_ready:
+                    b180_desc = eng_id.extract_descriptor(
+                        b180_crop, include_color_foil=True, include_patch_tokens=False
+                    )
+            except Exception:
+                b180_desc = None
+        _back_180_probe = (b180_crop, b180_desc)
+        return _back_180_probe
+
+    def _apply_front_180_flip() -> None:
+        nonlocal front_img, scan_front_crop, scan_front_desc, _auto_flip_front_180, _front_180_probe
+        if _auto_flip_front_180:
+            return
+        front_img = front_img.transpose(Image.Transpose.ROTATE_180)
+        f180_crop, f180_desc = _get_180_front_probe()
+        scan_front_crop = f180_crop
+        if f180_desc is not None:
+            scan_front_desc = f180_desc
+        elif is_neural_embeddings_enabled():
+            try:
+                eng_id = get_neural_embedding_engine(load_now=True)
+                if eng_id is not None and eng_id.is_ready:
+                    want_pt = bool(load_compute_settings().get("enable_defect_ai", True))
+                    scan_front_desc = eng_id.extract_descriptor(
+                        scan_front_crop, include_color_foil=True, include_patch_tokens=want_pt
+                    )
+            except Exception:
+                pass
+        _auto_flip_front_180 = True
+        _front_180_probe = None
+        _verify_cache.clear()
+
+    def _apply_back_180_flip() -> None:
+        nonlocal back_oriented, scan_back_crop, scan_back_desc, _auto_flip_back_180, _back_180_probe
+        if _auto_flip_back_180 or scan_back_crop is None:
+            return
+        back_oriented = back_oriented.transpose(Image.Transpose.ROTATE_180)
+        b180_crop, b180_desc = _get_180_back_probe()
+        if b180_crop is not None:
+            scan_back_crop = b180_crop
+        if b180_desc is not None:
+            scan_back_desc = b180_desc
+        _auto_flip_back_180 = True
+        _back_180_probe = None
+        _verify_cache.clear()
+
+    def _cached_verify(s_n: str, sub_chk: str, cn_s: str, *, allow_180_flip: bool = False) -> dict:
         if not s_n or not cn_s or cn_s == "0":
             return {"has_ref": False, "sim": 0.0}
         vk = (canonical_set_key(s_n), canonical_subset_key(sub_chk, s_n), norm(cn_s))
         if vk not in _verify_cache:
-            _verify_cache[vk] = _verify_candidate_whole_image(
+            ver0 = _verify_candidate_whole_image(
                 scan_front_crop,
                 scan_back_crop,
                 s_n,
@@ -9352,7 +9433,77 @@ def identify_and_verify_card_pipeline(
                 scan_front_desc=scan_front_desc,
                 scan_back_desc=scan_back_desc,
             )
-        return _verify_cache[vk]
+            _verify_cache[vk] = ver0
+        ver = _verify_cache[vk]
+
+        # Instant 0° vs 180° Front (and Back when back_ocr_angle == 180) Check During Tier-2 Verification
+        if allow_180_flip and ver.get("has_ref") and not _auto_flip_front_180:
+            sim_0 = float(ver.get("sim", 0.0))
+            if sim_0 < vis_confirm_thresh or _back_ocr_angle == 180:
+                f180_crop, f180_desc = _get_180_front_probe()
+                b_probe_crop, b_probe_desc = (
+                    _get_180_back_probe() if _back_ocr_angle == 180 else (scan_back_crop, scan_back_desc)
+                )
+                ver180 = _verify_candidate_whole_image(
+                    f180_crop,
+                    b_probe_crop,
+                    s_n,
+                    sub_chk,
+                    cn_s,
+                    template_catalog,
+                    reviewed_by_card,
+                    batch_visual_memory=batch_visual_memory,
+                    scan_front_desc=f180_desc,
+                    scan_back_desc=b_probe_desc,
+                )
+                sim_180 = float(ver180.get("sim", 0.0)) if ver180.get("has_ref") else 0.0
+                if ver180.get("has_ref") and sim_180 >= max(0.76, sim_0 + 0.08):
+                    _apply_front_180_flip()
+                    if (
+                        _back_ocr_angle == 180
+                        and ver180.get("back_sim") is not None
+                        and ver.get("back_sim") is not None
+                        and float(ver180["back_sim"]) >= max(0.76, float(ver["back_sim"]) + 0.08)
+                    ):
+                        _apply_back_180_flip()
+                    ver180 = dict(ver180)
+                    ver180["flipped_180"] = True
+                    _verify_cache[vk] = ver180
+                    if log_cb:
+                        log_cb(
+                            f"    ↻ [Tier-2 Auto-Flip 180°] #{cn_s} ({sub_chk}) "
+                            f"sim 0°={sim_0:.3f} -> 180°={sim_180:.3f}"
+                        )
+                    return ver180
+                # Even if front was already upright, check if back alone needs 180° flip when back_ocr_angle == 180
+                if (
+                    _back_ocr_angle == 180
+                    and not _auto_flip_back_180
+                    and ver.get("back_sim") is not None
+                    and float(ver["back_sim"]) < vis_confirm_thresh
+                    and b180_crop is not None
+                ):
+                    ver_b180 = _verify_candidate_whole_image(
+                        scan_front_crop,
+                        b180_crop,
+                        s_n,
+                        sub_chk,
+                        cn_s,
+                        template_catalog,
+                        reviewed_by_card,
+                        batch_visual_memory=batch_visual_memory,
+                        scan_front_desc=scan_front_desc,
+                        scan_back_desc=b180_desc,
+                    )
+                    if (
+                        ver_b180.get("has_ref")
+                        and ver_b180.get("back_sim") is not None
+                        and float(ver_b180["back_sim"]) >= max(0.76, float(ver["back_sim"]) + 0.08)
+                    ):
+                        _apply_back_180_flip()
+                        _verify_cache[vk] = ver_b180
+                        return ver_b180
+        return ver
 
     def _unpack_row_from(row_obj, par_map_use: dict, locked_set_use: str):
         if row_obj is None:
@@ -9535,6 +9686,133 @@ def identify_and_verify_card_pipeline(
                 working_ocr_bundle = aug_bundle
 
     enh_bundle_cached: Optional[dict] = None
+    tier3_ran: bool = False
+
+    def _try_same_number_and_player_visual_rescue(
+        s_n: str,
+        tested_sub: str,
+        cn_s: str,
+        p_n: str,
+        v_subs: list[str],
+        cand_df: pd.DataFrame,
+        par_map_use: dict,
+        locked_set_use: str,
+    ) -> Optional[dict]:
+        """
+        Scores DINOv2 (0° and 180°) against:
+          (a) all non-Base subsets/variations sharing exact (Set, Card_Number)
+          (b) all inserts/subsets for the detected Player within active scope (<=20 rows)
+        If any candidate hits sim >= 0.80, returns its rescue payload to lock & skip Tier-3.
+        """
+        if cand_df is None or cand_df.empty:
+            return None
+        tested_key = (canonical_set_key(s_n), canonical_subset_key(tested_sub or "Base", s_n), norm(cn_s))
+        seen_keys: set[tuple[str, str, str]] = {tested_key}
+        rescue_cands: list[tuple[str, str, str, Any]] = []
+
+        s_key = canonical_set_key(s_n)
+        n_cn = norm(cn_s)
+
+        # (a) Non-Base subsets/variations sharing (Set, Card_Number)
+        if s_n and n_cn and n_cn != "0":
+            for sub_v in v_subs or []:
+                ck = (s_key, canonical_subset_key(sub_v, s_n), n_cn)
+                if ck not in seen_keys:
+                    seen_keys.add(ck)
+                    rescue_cands.append((s_n, str(sub_v), cn_s, None))
+            set_tmpls = template_catalog.get(s_key, {}) if isinstance(template_catalog, dict) else {}
+            for t_sub, t_bkt in set_tmpls.items():
+                if not isinstance(t_bkt, dict):
+                    continue
+                if n_cn in (t_bkt.get("cards") or {}):
+                    ck = (s_key, canonical_subset_key(t_sub, s_n), n_cn)
+                    if ck not in seen_keys:
+                        seen_keys.add(ck)
+                        rescue_cands.append((s_n, str(t_sub), cn_s, None))
+            try:
+                same_num_df = cand_df[
+                    (cand_df["norm_cnum"] == n_cn)
+                    & (cand_df["Set"].astype(str).map(canonical_set_key) == s_key)
+                ]
+                for _, r_obj in same_num_df.iterrows():
+                    r_set, r_cn, _, _, _, r_subs = _unpack_row_from(r_obj, par_map_use, locked_set_use)
+                    for r_sub in (r_subs or ["Base"]):
+                        ck = (canonical_set_key(r_set), canonical_subset_key(r_sub, r_set), norm(r_cn))
+                        if ck not in seen_keys:
+                            seen_keys.add(ck)
+                            rescue_cands.append((r_set, str(r_sub), r_cn, r_obj))
+            except Exception:
+                pass
+
+        # (b) All inserts/subsets for the detected Player within active scope (capped at 20)
+        n_plr = norm(p_n)
+        if n_plr and p_n != "Unknown Player" and len(n_plr) >= 3:
+            try:
+                plr_col = "norm_player" if "norm_player" in cand_df.columns else "Player"
+                plr_df = cand_df[cand_df[plr_col].astype(str).map(norm) == n_plr] if plr_col == "Player" else cand_df[cand_df[plr_col] == n_plr]
+                for _, r_obj in plr_df.head(20).iterrows():
+                    r_set, r_cn, _, _, _, r_subs = _unpack_row_from(r_obj, par_map_use, locked_set_use)
+                    for r_sub in (r_subs or ["Base"])[:3]:
+                        ck = (canonical_set_key(r_set), canonical_subset_key(r_sub, r_set), norm(r_cn))
+                        if ck not in seen_keys:
+                            seen_keys.add(ck)
+                            rescue_cands.append((r_set, str(r_sub), r_cn, r_obj))
+            except Exception:
+                pass
+
+        if not rescue_cands:
+            return None
+
+        best_hit: Optional[dict] = None
+        for c_set, c_sub, c_cn, c_row in rescue_cands[:24]:
+            ver0 = _verify_candidate_whole_image(
+                scan_front_crop,
+                scan_back_crop,
+                c_set,
+                c_sub,
+                c_cn,
+                template_catalog,
+                reviewed_by_card,
+                batch_visual_memory=batch_visual_memory,
+                scan_front_desc=scan_front_desc,
+                scan_back_desc=scan_back_desc,
+            )
+            sim0 = float(ver0.get("sim", 0.0)) if ver0.get("has_ref") else 0.0
+            cand_best_sim = sim0
+            cand_best_ver = ver0
+            cand_won_180 = False
+
+            if sim0 < 0.80 and not _auto_flip_front_180:
+                f180_crop, f180_desc = _get_180_front_probe()
+                ver180 = _verify_candidate_whole_image(
+                    f180_crop,
+                    scan_back_crop,
+                    c_set,
+                    c_sub,
+                    c_cn,
+                    template_catalog,
+                    reviewed_by_card,
+                    batch_visual_memory=batch_visual_memory,
+                    scan_front_desc=f180_desc,
+                    scan_back_desc=scan_back_desc,
+                )
+                sim180 = float(ver180.get("sim", 0.0)) if ver180.get("has_ref") else 0.0
+                if ver180.get("has_ref") and sim180 > cand_best_sim:
+                    cand_best_sim = sim180
+                    cand_best_ver = ver180
+                    cand_won_180 = True
+
+            if cand_best_sim >= 0.80 and (best_hit is None or cand_best_sim > best_hit["sim"]):
+                best_hit = {
+                    "sim": cand_best_sim,
+                    "ver": cand_best_ver,
+                    "won_180": cand_won_180,
+                    "set": c_set,
+                    "subset": c_sub,
+                    "cnum": c_cn,
+                    "row": c_row,
+                }
+        return best_hit
 
     def _run_tier1_to_tier4(
         init_row: Any,
@@ -9548,7 +9826,7 @@ def identify_and_verify_card_pipeline(
         locked_set_use: str,
         locked_sub_use: str,
     ) -> dict:
-        nonlocal enh_bundle_cached
+        nonlocal enh_bundle_cached, tier3_ran
         s_n, cn_s, p_n, t_n, a_s, v_subs = _unpack_row_from(init_row, par_map_use, locked_set_use)
         cur_row = init_row
         cur_score = int(init_score)
@@ -9571,7 +9849,7 @@ def identify_and_verify_card_pipeline(
             cur_reasons = f"{cur_reasons}+T1_OCR_Lock".strip("+")
             t1_sub_chk = _pick_identity_verify_subset(s_n, v_subs, locked_sub_use)
             if cn_s != "0":
-                t1_ver = _cached_verify(s_n, t1_sub_chk, cn_s)
+                t1_ver = _cached_verify(s_n, t1_sub_chk, cn_s, allow_180_flip=True)
                 if t1_ver.get("has_ref"):
                     id_sim = float(t1_ver["sim"])
                     m_front = t1_ver.get("front_rel", "")
@@ -9583,7 +9861,7 @@ def identify_and_verify_card_pipeline(
             phase_timings["t1_t2_s"] = round(phase_timings["t1_t2_s"] + dt_12, 6)
         else:
             t2_sub_chk = _pick_identity_verify_subset(s_n, v_subs, locked_sub_use)
-            t2_ver = _cached_verify(s_n, t2_sub_chk, cn_s) if (cur_row is not None and cn_s != "0") else {"has_ref": False, "sim": 0.0}
+            t2_ver = _cached_verify(s_n, t2_sub_chk, cn_s, allow_180_flip=True) if (cur_row is not None and cn_s != "0") else {"has_ref": False, "sim": 0.0}
             dt_12 = time.perf_counter() - t_12_0
             phase_timings["t1_t2"] = round(phase_timings["t1_t2"] + dt_12, 3)
             phase_timings["t1_t2_s"] = round(phase_timings["t1_t2_s"] + dt_12, 6)
@@ -9601,153 +9879,192 @@ def identify_and_verify_card_pipeline(
                 if log_cb:
                     log_cb(f"    🔵 [Tier 2 Visual Confirm] #{cn_s} {p_n} (OCR {cur_score} -> Vis {id_sim:.3f} via {t2_ver.get('source','')})")
             else:
-                if log_cb:
-                    log_cb(
-                        f"    🟠 [Tier 3 Re-Read + Front OCR] OCR {cur_score} failed Tier 2 visual check "
-                        f"(sim={t2_ver.get('sim', 0.0):.3f}) on #{cn_s} {p_n} — running enhanced back + front OCR..."
+                rescue_hit = None
+                if float(t2_ver.get("sim", 0.0)) < 0.72:
+                    rescue_hit = _try_same_number_and_player_visual_rescue(
+                        s_n=s_n,
+                        tested_sub=t2_sub_chk,
+                        cn_s=cn_s,
+                        p_n=p_n,
+                        v_subs=v_subs,
+                        cand_df=cand_df,
+                        par_map_use=par_map_use,
+                        locked_set_use=locked_set_use,
                     )
-                f_rev = True
-                r_reasons.append("low_vis_sim" if t2_ver.get("has_ref") else "tier3_reread")
-                t_3_0 = time.perf_counter()
-                if enh_bundle_cached is None:
-                    enh_bundle_cached = _extract_enhanced_back_and_front_ocr(
-                        front_img, back_oriented, front_box, back_box, working_ocr_bundle
-                    )
-                t3_row, t3_score, t3_reasons, t3_years = _match_pool_with_cascade(
-                    enh_bundle_cached,
-                    cand_df,
-                    par_map_use,
-                    use_recency_cascade=use_recency,
-                    locked_set_use=locked_set_use,
-                    locked_sub_use=locked_sub_use,
-                )
-                if t3_years:
-                    init_years = t3_years
-
-                if t3_row is not None:
-                    t3_set, t3_cn, t3_plr, t3_tm, t3_attr, t3_subs = _unpack_row_from(t3_row, par_map_use, locked_set_use)
-                    t3_sub_chk = _pick_identity_verify_subset(t3_set, t3_subs, locked_sub_use)
-                    t3_ver = _cached_verify(t3_set, t3_sub_chk, t3_cn)
-                    if (t3_ver.get("has_ref") and float(t3_ver.get("sim", 0.0)) >= vis_confirm_thresh) or (
-                        t3_score >= top_tier_thresh and (not t3_ver.get("has_ref") or float(t3_ver.get("sim", 0.0)) >= vis_confirm_thresh)
-                    ):
-                        s_n, cn_s, p_n, t_n, a_s, v_subs = t3_set, t3_cn, t3_plr, t3_tm, t3_attr, t3_subs
-                        cur_row = t3_row
-                        cur_score = max(cur_score, t3_score)
-                        if t3_ver.get("has_ref"):
-                            id_sim = float(t3_ver.get("sim", 0.0))
-                            m_front = t3_ver.get("front_rel", "") or m_front
-                            m_back = t3_ver.get("back_rel", "") or m_back
-                            orig_src = str(t3_ver.get("origin_source") or t3_ver.get("source") or "")
-                            orig_back_abs = str(t3_ver.get("back_abs") or "")
-                        t_tag = f"T3_ReRead+FrontOCR({id_sim:.2f})" if id_sim > 0 else "T3_ReRead+FrontOCR"
-                        cur_reasons = f"{t3_reasons}+{t_tag}".strip("+")
-                        t3_conf = True
-                        if log_cb:
-                            log_cb(f"    ✅ [Tier 3 Recovered] #{cn_s} {p_n} (OCR {cur_score}, Vis {id_sim:.3f}) [Flagged for Review]")
-                    elif t3_score > cur_score + 15:
-                        s_n, cn_s, p_n, t_n, a_s, v_subs = t3_set, t3_cn, t3_plr, t3_tm, t3_attr, t3_subs
-                        cur_row = t3_row
-                        cur_score = t3_score
-                        if t3_ver.get("has_ref"):
-                            id_sim = float(t3_ver.get("sim", 0.0))
-                            m_front = t3_ver.get("front_rel", "") or m_front
-                            m_back = t3_ver.get("back_rel", "") or m_back
-                            orig_src = str(t3_ver.get("origin_source") or t3_ver.get("source") or "")
-                            orig_back_abs = str(t3_ver.get("back_abs") or "")
-                        t_tag = f"T3_Attempt({id_sim:.2f})" if id_sim > 0 else "T3_Attempt"
-                        cur_reasons = f"{t3_reasons}+T3_Attempt".strip("+")
+                if rescue_hit is not None:
+                    if rescue_hit.get("won_180"):
+                        _apply_front_180_flip()
+                    if rescue_hit.get("row") is not None:
+                        cur_row = rescue_hit["row"]
+                        s_n, cn_s, p_n, t_n, a_s, v_subs = _unpack_row_from(cur_row, par_map_use, locked_set_use)
                     else:
-                        if t3_ver.get("has_ref") and id_sim <= 0.0 and t3_cn == cn_s:
-                            id_sim = float(t3_ver.get("sim", 0.0))
-                            m_front = t3_ver.get("front_rel", "") or m_front
-                            m_back = t3_ver.get("back_rel", "") or m_back
-                            orig_src = str(t3_ver.get("origin_source") or t3_ver.get("source") or "")
-                            orig_back_abs = str(t3_ver.get("back_abs") or "")
-                        t_tag = f"T3_Unconfirmed({id_sim:.2f})" if id_sim > 0 else "T3_Unconfirmed"
-
-                    # Cap 1,200-image Tier-4 visual sweep when initial OCR & Tier-3 lock the exact same card
-                    # with reasonable visual similarity (>=0.62), while STILL allowing Tier 5 CardSight fallback!
-                    if (
-                        not t3_conf
-                        and cur_row is not None
-                        and cn_s != "0"
-                        and canonical_set_key(t3_set) == canonical_set_key(s_n)
-                        and norm(t3_cn) == norm(cn_s)
-                        and max(cur_score, t3_score) >= 165
-                        and id_sim >= 0.62
-                    ):
-                        t3_locked_same = True
-                        cur_reasons = f"{cur_reasons}+T3_OCRLockedSkipT4".strip("+")
+                        s_n = rescue_hit["set"]
+                        cn_s = rescue_hit["cnum"]
+                    r_sub = rescue_hit["subset"]
+                    if r_sub and r_sub not in v_subs:
+                        v_subs = [r_sub] + list(v_subs)
+                    r_ver = rescue_hit["ver"]
+                    id_sim = float(rescue_hit["sim"])
+                    m_front = r_ver.get("front_rel", "") or m_front
+                    m_back = r_ver.get("back_rel", "") or m_back
+                    orig_src = str(r_ver.get("origin_source") or r_ver.get("source") or "Tier2_VisualRescue")
+                    orig_back_abs = str(r_ver.get("back_abs") or "")
+                    t_tag = f"T2_VisualRescue({id_sim:.2f})"
+                    cur_reasons = f"{cur_reasons}+{t_tag}".strip("+")
+                    if log_cb:
+                        log_cb(f"    🔵 [Tier 2 Visual Rescue] #{cn_s} {p_n} [{r_sub}] (Vis {id_sim:.3f})")
                 else:
-                    t_tag = "T3_Unconfirmed"
-
-                dt_3 = time.perf_counter() - t_3_0
-                phase_timings["t3_ocr"] = round(phase_timings["t3_ocr"] + dt_3, 3)
-                phase_timings["t3_ocr_s"] = round(phase_timings["t3_ocr_s"] + dt_3, 6)
-
-                # TIER 4: Constrained Full-Set / Catalog Visual Search (sport + recency tier + scope_filters)
-                if not t3_conf and not t3_locked_same and cand_df is not None and not cand_df.empty:
-                    t_4_0 = time.perf_counter()
-                    t4_res = None
-                    if use_recency:
-                        t4_year_tiers: list[Optional[set[int]]] = [
-                            {2026},
-                            {2025},
-                            set(range(2020, 2025)),
-                            None,
-                        ]
-                        if init_years:
-                            t4_year_tiers = [init_years] + [yt for yt in t4_year_tiers if yt != init_years]
+                    if not tier3_ran:
+                        tier3_ran = True
+                        if log_cb:
+                            log_cb(
+                                f"    🟠 [Tier 3 Re-Read + Front OCR] OCR {cur_score} failed Tier 2 visual check "
+                                f"(sim={t2_ver.get('sim', 0.0):.3f}) on #{cn_s} {p_n} — running enhanced back + front OCR..."
+                            )
+                        t_3_0 = time.perf_counter()
+                        if enh_bundle_cached is None:
+                            enh_bundle_cached = _extract_enhanced_back_and_front_ocr(
+                                front_img, back_oriented, front_box, back_box, working_ocr_bundle
+                            )
                     else:
-                        t4_year_tiers = [None]
+                        t_3_0 = time.perf_counter()
+                    f_rev = True
+                    r_reasons.append("low_vis_sim" if t2_ver.get("has_ref") else "tier3_reread")
+                    t3_row, t3_score, t3_reasons, t3_years = _match_pool_with_cascade(
+                        enh_bundle_cached,
+                        cand_df,
+                        par_map_use,
+                        use_recency_cascade=use_recency,
+                        locked_set_use=locked_set_use,
+                        locked_sub_use=locked_sub_use,
+                    )
+                    if t3_years:
+                        init_years = t3_years
 
-                    for yt_filter in t4_year_tiers:
-                        t4_res = _search_set_visually(
-                            front_img=front_img,
-                            front_box=front_box,
-                            back_img=back_oriented,
-                            back_box=back_box,
-                            set_name=s_n,
-                            preferred_subset=locked_sub_use or "Base",
-                            active_root_df=cand_df,
-                            parallels_map=par_map_use,
-                            template_catalog=template_catalog,
-                            reviewed_by_card=reviewed_by_card,
-                            batch_visual_memory=batch_visual_memory,
-                            log_cb=log_cb,
-                            scan_front_desc=scan_front_desc,
-                            front_id_crop_img=scan_front_crop,
-                            back_id_crop_img=scan_back_crop,
-                            detected_sport=detected_sport if detected_sport_conf >= 0.55 else "",
-                            allowed_recency_years=yt_filter,
-                            scope_filters=scope_rules_use,
-                        )
-                        if t4_res is not None or not use_recency:
-                            break
+                    if t3_row is not None:
+                        t3_set, t3_cn, t3_plr, t3_tm, t3_attr, t3_subs = _unpack_row_from(t3_row, par_map_use, locked_set_use)
+                        t3_sub_chk = _pick_identity_verify_subset(t3_set, t3_subs, locked_sub_use)
+                        t3_ver = _cached_verify(t3_set, t3_sub_chk, t3_cn, allow_180_flip=True)
+                        if (t3_ver.get("has_ref") and float(t3_ver.get("sim", 0.0)) >= vis_confirm_thresh) or (
+                            t3_score >= top_tier_thresh and (not t3_ver.get("has_ref") or float(t3_ver.get("sim", 0.0)) >= vis_confirm_thresh)
+                        ):
+                            s_n, cn_s, p_n, t_n, a_s, v_subs = t3_set, t3_cn, t3_plr, t3_tm, t3_attr, t3_subs
+                            cur_row = t3_row
+                            cur_score = max(cur_score, t3_score)
+                            if t3_ver.get("has_ref"):
+                                id_sim = float(t3_ver.get("sim", 0.0))
+                                m_front = t3_ver.get("front_rel", "") or m_front
+                                m_back = t3_ver.get("back_rel", "") or m_back
+                                orig_src = str(t3_ver.get("origin_source") or t3_ver.get("source") or "")
+                                orig_back_abs = str(t3_ver.get("back_abs") or "")
+                            t_tag = f"T3_ReRead+FrontOCR({id_sim:.2f})" if id_sim > 0 else "T3_ReRead+FrontOCR"
+                            cur_reasons = f"{t3_reasons}+{t_tag}".strip("+")
+                            t3_conf = True
+                            if log_cb:
+                                log_cb(f"    ✅ [Tier 3 Recovered] #{cn_s} {p_n} (OCR {cur_score}, Vis {id_sim:.3f}) [Flagged for Review]")
+                        elif t3_score > cur_score + 15:
+                            s_n, cn_s, p_n, t_n, a_s, v_subs = t3_set, t3_cn, t3_plr, t3_tm, t3_attr, t3_subs
+                            cur_row = t3_row
+                            cur_score = t3_score
+                            if t3_ver.get("has_ref"):
+                                id_sim = float(t3_ver.get("sim", 0.0))
+                                m_front = t3_ver.get("front_rel", "") or m_front
+                                m_back = t3_ver.get("back_rel", "") or m_back
+                                orig_src = str(t3_ver.get("origin_source") or t3_ver.get("source") or "")
+                                orig_back_abs = str(t3_ver.get("back_abs") or "")
+                            t_tag = f"T3_Attempt({id_sim:.2f})" if id_sim > 0 else "T3_Attempt"
+                            cur_reasons = f"{t3_reasons}+T3_Attempt".strip("+")
+                        else:
+                            if t3_ver.get("has_ref") and id_sim <= 0.0 and t3_cn == cn_s:
+                                id_sim = float(t3_ver.get("sim", 0.0))
+                                m_front = t3_ver.get("front_rel", "") or m_front
+                                m_back = t3_ver.get("back_rel", "") or m_back
+                                orig_src = str(t3_ver.get("origin_source") or t3_ver.get("source") or "")
+                                orig_back_abs = str(t3_ver.get("back_abs") or "")
+                            t_tag = f"T3_Unconfirmed({id_sim:.2f})" if id_sim > 0 else "T3_Unconfirmed"
 
-                    dt_4 = time.perf_counter() - t_4_0
-                    phase_timings["t4_vis"] = round(phase_timings["t4_vis"] + dt_4, 3)
-                    phase_timings["t4_vis_s"] = round(phase_timings["t4_vis_s"] + dt_4, 6)
-                    if t4_res is not None:
-                        s_n = t4_res["Set"]
-                        cn_s = t4_res["Card_Number"]
-                        p_n = t4_res["Player"]
-                        t_n = t4_res["Team"]
-                        a_s = t4_res["Attributes"]
-                        v_subs = t4_res["valid_subsets"]
-                        id_sim = float(t4_res["sim"])
-                        m_front = t4_res.get("front_rel", "")
-                        m_back = t4_res.get("back_rel", "")
-                        orig_src = str(t4_res.get("source") or "Tier4_Visual")
-                        t_tag = f"T4_SetVisual({id_sim:.2f})"
-                        cur_reasons = f"{cur_reasons}+{t_tag}".strip("+")
-                        t4_conf = True
-                        # Remove earlier candidate's low_vis_sim if Tier 4 visually confirmed a new card >= 0.75
-                        if id_sim >= vis_confirm_thresh and "low_vis_sim" in r_reasons:
-                            r_reasons = [r for r in r_reasons if r != "low_vis_sim"]
-                            if "tier4_visual" not in r_reasons:
-                                r_reasons.append("tier4_visual")
+                        # Cap 1,200-image Tier-4 visual sweep when initial OCR & Tier-3 lock the exact same card
+                        # with reasonable visual similarity (>=0.62), while STILL allowing Tier 5 CardSight fallback!
+                        if (
+                            not t3_conf
+                            and cur_row is not None
+                            and cn_s != "0"
+                            and canonical_set_key(t3_set) == canonical_set_key(s_n)
+                            and norm(t3_cn) == norm(cn_s)
+                            and max(cur_score, t3_score) >= 165
+                            and id_sim >= 0.62
+                        ):
+                            t3_locked_same = True
+                            cur_reasons = f"{cur_reasons}+T3_OCRLockedSkipT4".strip("+")
+                    else:
+                        t_tag = "T3_Unconfirmed"
+
+                    dt_3 = time.perf_counter() - t_3_0
+                    phase_timings["t3_ocr"] = round(phase_timings["t3_ocr"] + dt_3, 3)
+                    phase_timings["t3_ocr_s"] = round(phase_timings["t3_ocr_s"] + dt_3, 6)
+
+                    # TIER 4: Constrained Full-Set / Catalog Visual Search (sport + recency tier + scope_filters)
+                    if not t3_conf and not t3_locked_same and cand_df is not None and not cand_df.empty:
+                        t_4_0 = time.perf_counter()
+                        t4_res = None
+                        if use_recency:
+                            t4_year_tiers: list[Optional[set[int]]] = [
+                                {2026},
+                                {2025},
+                                set(range(2020, 2025)),
+                                None,
+                            ]
+                            if init_years:
+                                t4_year_tiers = [init_years] + [yt for yt in t4_year_tiers if yt != init_years]
+                        else:
+                            t4_year_tiers = [None]
+
+                        for yt_filter in t4_year_tiers:
+                            t4_res = _search_set_visually(
+                                front_img=front_img,
+                                front_box=front_box,
+                                back_img=back_oriented,
+                                back_box=back_box,
+                                set_name=s_n,
+                                preferred_subset=locked_sub_use or "Base",
+                                active_root_df=cand_df,
+                                parallels_map=par_map_use,
+                                template_catalog=template_catalog,
+                                reviewed_by_card=reviewed_by_card,
+                                batch_visual_memory=batch_visual_memory,
+                                log_cb=log_cb,
+                                scan_front_desc=scan_front_desc,
+                                front_id_crop_img=scan_front_crop,
+                                back_id_crop_img=scan_back_crop,
+                                detected_sport=detected_sport if detected_sport_conf >= 0.55 else "",
+                                allowed_recency_years=yt_filter,
+                                scope_filters=scope_rules_use,
+                            )
+                            if t4_res is not None or not use_recency:
+                                break
+
+                        dt_4 = time.perf_counter() - t_4_0
+                        phase_timings["t4_vis"] = round(phase_timings["t4_vis"] + dt_4, 3)
+                        phase_timings["t4_vis_s"] = round(phase_timings["t4_vis_s"] + dt_4, 6)
+                        if t4_res is not None:
+                            s_n = t4_res["Set"]
+                            cn_s = t4_res["Card_Number"]
+                            p_n = t4_res["Player"]
+                            t_n = t4_res["Team"]
+                            a_s = t4_res["Attributes"]
+                            v_subs = t4_res["valid_subsets"]
+                            id_sim = float(t4_res["sim"])
+                            m_front = t4_res.get("front_rel", "")
+                            m_back = t4_res.get("back_rel", "")
+                            orig_src = str(t4_res.get("source") or "Tier4_Visual")
+                            t_tag = f"T4_SetVisual({id_sim:.2f})"
+                            cur_reasons = f"{cur_reasons}+{t_tag}".strip("+")
+                            t4_conf = True
+                            # Remove earlier candidate's low_vis_sim if Tier 4 visually confirmed a new card >= 0.75
+                            if id_sim >= vis_confirm_thresh and "low_vis_sim" in r_reasons:
+                                r_reasons = [r for r in r_reasons if r != "low_vis_sim"]
+                                if "tier4_visual" not in r_reasons:
+                                    r_reasons.append("tier4_visual")
 
         is_confident = bool(
             cur_row is not None
@@ -9755,7 +10072,7 @@ def identify_and_verify_card_pipeline(
             and p_n != "Unknown Player"
             and (
                 (t_tag == "T1_OCR_Lock" and not (0.0 < id_sim < t1_low_vis_flag))
-                or str(t_tag).startswith("T2_VisualConfirmed")
+                or str(t_tag).startswith("T2_Visual")
                 or t3_conf
                 or t4_conf
             )
@@ -10350,6 +10667,8 @@ def identify_and_verify_card_pipeline(
         "Tier_Tag": tier_tag,
         "Phase_Timings": phase_timings,
         "front_patch_tokens": scan_front_desc.get("patch_tokens") if isinstance(scan_front_desc, dict) else None,
+        "auto_flip_front_180": _auto_flip_front_180,
+        "auto_flip_back_180": _auto_flip_back_180,
     }
 
 
@@ -16385,6 +16704,82 @@ def rotate_card_image_file(img_path: Path | str, degrees: int | float | str = 90
         "width": out_w,
         "height": out_h,
     }
+
+
+def learn_orientation_from_manual_rotate(
+    set_name: str,
+    subset_name: str,
+    card_number: str,
+    *,
+    batch_dir: Optional[Path | str] = None,
+    side: str = "F",
+    degrees: int = 0,
+    total_cw: Optional[int] = None,
+) -> dict:
+    """
+    Persists/updates the upright orientation prototype for `(Set, Subset, Card_Number)`
+    and batch orientation hint whenever a user manually rotates a card in Guided Review or Deep-Dive.
+    """
+    norm_deg = int(degrees or 0) % 360
+    eff_cw = int(total_cw) % 360 if total_cw is not None else norm_deg
+    side_u = "B" if str(side or "").strip().upper().startswith("B") else "F"
+    s_key = canonical_set_key(set_name or "")
+    sub_key = canonical_subset_key(subset_name or "Base", set_name or "")
+    c_key = norm(str(card_number or "").lstrip("#"))
+    card_key = f"{s_key}|{sub_key}|{c_key}" if (s_key and c_key) else ""
+
+    if batch_dir is not None:
+        try:
+            b_p = Path(batch_dir)
+            if b_p.is_dir():
+                hint_p = b_p / "batch_learned_orientation.json"
+                data = {}
+                if hint_p.is_file():
+                    try:
+                        raw = json.loads(hint_p.read_text(encoding="utf-8-sig"))
+                        if isinstance(raw, dict):
+                            data = raw
+                    except Exception:
+                        data = {}
+                hints = data.setdefault("batch_hint", {})
+                hints["front_cw" if side_u == "F" else "back_cw"] = eff_cw
+                hints["updated_at"] = datetime.now().isoformat(timespec="seconds")
+                if card_key:
+                    cards_map = data.setdefault("cards", {})
+                    c_entry = cards_map.setdefault(card_key, {})
+                    c_entry["front_cw" if side_u == "F" else "back_cw"] = eff_cw
+                    c_entry["set"] = str(set_name or "")
+                    c_entry["subset"] = str(subset_name or "Base")
+                    c_entry["card_number"] = str(card_number or "")
+                tmp_p = hint_p.with_suffix(".json.tmp")
+                tmp_p.write_text(json.dumps(data, indent=2), encoding="utf-8")
+                os.replace(str(tmp_p), str(hint_p))
+        except Exception:
+            pass
+
+    if card_key:
+        try:
+            cache_dir = Path(os.environ.get("CARDS_CACHE_DIR") or CACHE_DIR)
+            cache_dir.mkdir(parents=True, exist_ok=True)
+            global_hint_p = cache_dir / "learned_orientations.json"
+            g_data = {}
+            if global_hint_p.is_file():
+                try:
+                    raw_g = json.loads(global_hint_p.read_text(encoding="utf-8-sig"))
+                    if isinstance(raw_g, dict):
+                        g_data = raw_g
+                except Exception:
+                    g_data = {}
+            g_entry = g_data.setdefault(card_key, {})
+            g_entry["front_cw" if side_u == "F" else "back_cw"] = eff_cw
+            g_entry["updated_at"] = datetime.now().isoformat(timespec="seconds")
+            tmp_g = global_hint_p.with_suffix(".json.tmp")
+            tmp_g.write_text(json.dumps(g_data, indent=2), encoding="utf-8")
+            os.replace(str(tmp_g), str(global_hint_p))
+        except Exception:
+            pass
+
+    return {"ok": True, "card_key": card_key, "side": side_u, "cw": eff_cw}
 
 
 def reprocess_single_batch_card(

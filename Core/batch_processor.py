@@ -4,7 +4,9 @@ from __future__ import annotations
 # HOLDER ROUTING & PRE-ROTATION GEOMETRY BATCH ORCHESTRATOR (v2)
 # ==============================================================================
 import copy
+import csv
 import inspect
+import io
 import json
 import math
 import os
@@ -12,7 +14,7 @@ import re
 import shutil
 import threading
 import time
-from collections import defaultdict
+from collections import OrderedDict, defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -1442,6 +1444,117 @@ _LEGACY_PREPROCESS_TEST_MODULES = frozenset({
 })
 
 
+_WORKER_SCOPE_CACHE_LOCK = threading.RLock()
+_WORKER_BATCH_SCOPE_CACHE: OrderedDict[tuple[Any, ...], dict[str, Any]] = OrderedDict()
+
+
+def clear_worker_batch_scope_cache() -> None:
+    """Clears in-process worker `(batch_name, scope_hash)` compiled scope caches."""
+    with _WORKER_SCOPE_CACHE_LOCK:
+        _WORKER_BATCH_SCOPE_CACHE.clear()
+
+
+def get_worker_batch_scope_cache_stats(
+    batch_name: Optional[str] = None,
+    worker_batch_memory: Optional[dict[str, Any]] = None,
+) -> dict[str, Any]:
+    """Returns diagnostic counters (`compile_count`, `slice_hits`, `keys`) for worker scope caching."""
+    entries: list[dict[str, Any]] = []
+    if isinstance(worker_batch_memory, dict):
+        for k, v in worker_batch_memory.items():
+            if isinstance(k, tuple) and len(k) == 3 and k[0] == "__scope_bundle__" and isinstance(v, dict):
+                if batch_name is None or k[1] == batch_name:
+                    entries.append(
+                        {
+                            "batch_name": k[1],
+                            "scope_hash": k[2],
+                            "compile_count": int(v.get("compile_count", 1)),
+                            "slice_hits": int(v.get("slice_hits", 1)),
+                        }
+                    )
+    if not entries:
+        with _WORKER_SCOPE_CACHE_LOCK:
+            for k, v in _WORKER_BATCH_SCOPE_CACHE.items():
+                if isinstance(k, tuple) and len(k) >= 2 and isinstance(v, dict):
+                    if batch_name is None or k[0] == batch_name:
+                        entries.append(
+                            {
+                                "batch_name": k[0],
+                                "scope_hash": k[1],
+                                "compile_count": int(v.get("compile_count", 1)),
+                                "slice_hits": int(v.get("slice_hits", 1)),
+                            }
+                        )
+    return {
+        "total_compiles": sum(e["compile_count"] for e in entries),
+        "total_slice_hits": sum(e["slice_hits"] for e in entries),
+        "entries": entries,
+    }
+
+
+def _filter_reference_catalogs_for_scope(
+    template_catalog: dict,
+    reviewed_by_card: dict,
+    reviewed_parallels: dict,
+    norm_scope_rules: list[dict],
+) -> tuple[dict, dict, dict]:
+    if not norm_scope_rules or (not template_catalog and not reviewed_by_card and not reviewed_parallels):
+        return template_catalog, reviewed_by_card, reviewed_parallels
+    try:
+        from Core.scope_filters import is_set_allowed_by_scope, is_set_subset_allowed_by_scope
+    except Exception:
+        return template_catalog, reviewed_by_card, reviewed_parallels
+
+    filtered_tc: dict = {}
+    for tc_key, tc_val in (template_catalog or {}).items():
+        if isinstance(tc_key, (tuple, list)) and len(tc_key) >= 1:
+            s_name = str(tc_key[0] or "")
+            sub_name = str(tc_key[1]) if len(tc_key) >= 2 and tc_key[1] is not None else None
+            if is_set_subset_allowed_by_scope(s_name, sub_name, norm_scope_rules):
+                filtered_tc[tc_key] = tc_val
+        elif isinstance(tc_key, str):
+            if is_set_allowed_by_scope(tc_key, norm_scope_rules):
+                if isinstance(tc_val, dict):
+                    sub_filtered = {}
+                    for k2, v2 in tc_val.items():
+                        if isinstance(k2, str) and not k2.isdigit():
+                            if is_set_subset_allowed_by_scope(tc_key, k2, norm_scope_rules):
+                                sub_filtered[k2] = v2
+                        else:
+                            sub_filtered[k2] = v2
+                    filtered_tc[tc_key] = sub_filtered
+                else:
+                    filtered_tc[tc_key] = tc_val
+        else:
+            filtered_tc[tc_key] = tc_val
+
+    filtered_rc: dict = {}
+    for rc_key, rc_val in (reviewed_by_card or {}).items():
+        if isinstance(rc_key, (tuple, list)) and len(rc_key) >= 1:
+            if is_set_allowed_by_scope(str(rc_key[0] or ""), norm_scope_rules):
+                filtered_rc[rc_key] = rc_val
+        elif isinstance(rc_key, str):
+            if is_set_allowed_by_scope(rc_key, norm_scope_rules):
+                filtered_rc[rc_key] = rc_val
+        else:
+            filtered_rc[rc_key] = rc_val
+
+    filtered_rp: dict = {}
+    for rp_key, rp_val in (reviewed_parallels or {}).items():
+        if isinstance(rp_key, (tuple, list)) and len(rp_key) >= 1:
+            s_rp = str(rp_key[0] or "")
+            sub_rp = str(rp_key[1]) if len(rp_key) >= 2 and rp_key[1] is not None else None
+            if is_set_subset_allowed_by_scope(s_rp, sub_rp, norm_scope_rules):
+                filtered_rp[rp_key] = rp_val
+        elif isinstance(rp_key, str):
+            if is_set_allowed_by_scope(rp_key, norm_scope_rules):
+                filtered_rp[rp_key] = rp_val
+        else:
+            filtered_rp[rp_key] = rp_val
+
+    return filtered_tc, filtered_rc, filtered_rp
+
+
 def _apply_scope_filters_to_checklist(
     root_df: pd.DataFrame,
     parallels_map: dict,
@@ -1795,23 +1908,108 @@ def _process_batch_v2_locked(
     detect_card_size_fn = _resolve_detect_card_size_fn()
     _ensure_raw_backup_fn, _get_raw_path_fn, _apply_uniform_crop_fn = _resolve_deskew_crop_helpers()
 
-    active_root_df, active_parallels_map, norm_scope_rules, scoped_allowed_sets, batch_scope_setup_s = (
-        _apply_scope_filters_to_checklist(
-            root_df,
-            parallels_map,
+    scope_hash_str = "unscoped"
+    try:
+        from Core.scope_filters import compute_scope_hash
+
+        scope_hash_str = compute_scope_hash(
             scope_filters=scope_filters,
             locked_set=clean_locked_set,
             locked_subset=clean_locked_subset,
-            print_run_map=print_run_map,
         )
+    except Exception:
+        scope_hash_str = f"fallback:{clean_locked_set}:{clean_locked_subset}:{bool(scope_filters)}"
+
+    mem_scope_key = ("__scope_bundle__", str(batch_name), scope_hash_str)
+    proc_scope_key = (
+        str(batch_name),
+        scope_hash_str,
+        id(root_df),
+        int(len(root_df)),
+        id(template_catalog),
     )
-    if not clean_locked_set and len(norm_scope_rules) == 1:
-        clean_locked_set = normalize_set_name(norm_scope_rules[0].get("set", ""))
-    if log_cb and norm_scope_rules:
-        log_cb(
-            f"  🎯 [Scope Filter] Active across {len(norm_scope_rules)} set rule(s) "
-            f"({len(active_root_df):,}/{len(root_df):,} root checklist row(s) in {batch_scope_setup_s*1000.0:.1f}ms)."
+    cached_scope_bundle: Optional[dict[str, Any]] = None
+    if isinstance(_worker_batch_memory, dict):
+        cand_b = _worker_batch_memory.get(mem_scope_key)
+        if isinstance(cand_b, dict) and cand_b.get("root_df_len") == int(len(root_df)):
+            cached_scope_bundle = cand_b
+    if cached_scope_bundle is None and _slice_mode:
+        with _WORKER_SCOPE_CACHE_LOCK:
+            cand_p = _WORKER_BATCH_SCOPE_CACHE.get(proc_scope_key)
+            if isinstance(cand_p, dict):
+                _WORKER_BATCH_SCOPE_CACHE.move_to_end(proc_scope_key)
+                cached_scope_bundle = cand_p
+
+    if cached_scope_bundle is not None:
+        cached_scope_bundle["slice_hits"] = int(cached_scope_bundle.get("slice_hits", 1)) + 1
+        active_root_df = cached_scope_bundle["active_root_df"]
+        active_parallels_map = cached_scope_bundle["active_parallels_map"]
+        norm_scope_rules = cached_scope_bundle["norm_scope_rules"]
+        scoped_allowed_sets = cached_scope_bundle["scoped_allowed_sets"]
+        clean_locked_set = str(cached_scope_bundle.get("clean_locked_set") or clean_locked_set)
+        if cached_scope_bundle.get("catalogs_source_ids") == (
+            id(template_catalog),
+            id(reviewed_by_card),
+            id(reviewed_parallels),
+        ):
+            template_catalog = cached_scope_bundle["filtered_tc"]
+            reviewed_by_card = cached_scope_bundle["filtered_rc"]
+            reviewed_parallels = cached_scope_bundle["filtered_rp"]
+        batch_scope_setup_s = 0.0
+        if isinstance(_worker_batch_memory, dict) and mem_scope_key not in _worker_batch_memory:
+            _worker_batch_memory[mem_scope_key] = cached_scope_bundle
+    else:
+        t_scope_compile_0 = time.perf_counter()
+        orig_cat_ids = (id(template_catalog), id(reviewed_by_card), id(reviewed_parallels))
+        active_root_df, active_parallels_map, norm_scope_rules, scoped_allowed_sets, _chk_s = (
+            _apply_scope_filters_to_checklist(
+                root_df,
+                parallels_map,
+                scope_filters=scope_filters,
+                locked_set=clean_locked_set,
+                locked_subset=clean_locked_subset,
+                print_run_map=print_run_map,
+            )
         )
+        if not clean_locked_set and len(norm_scope_rules) == 1:
+            clean_locked_set = normalize_set_name(norm_scope_rules[0].get("set", ""))
+        if norm_scope_rules:
+            template_catalog, reviewed_by_card, reviewed_parallels = _filter_reference_catalogs_for_scope(
+                template_catalog,
+                reviewed_by_card,
+                reviewed_parallels,
+                norm_scope_rules,
+            )
+        batch_scope_setup_s = round(time.perf_counter() - t_scope_compile_0, 4)
+        bundle_new = {
+            "batch_name": str(batch_name),
+            "scope_hash": scope_hash_str,
+            "root_df_len": int(len(root_df)),
+            "active_root_df": active_root_df,
+            "active_parallels_map": active_parallels_map,
+            "norm_scope_rules": norm_scope_rules,
+            "scoped_allowed_sets": scoped_allowed_sets,
+            "clean_locked_set": clean_locked_set,
+            "catalogs_source_ids": orig_cat_ids,
+            "filtered_tc": template_catalog,
+            "filtered_rc": reviewed_by_card,
+            "filtered_rp": reviewed_parallels,
+            "compile_count": 1,
+            "slice_hits": 1,
+        }
+        if isinstance(_worker_batch_memory, dict):
+            _worker_batch_memory[mem_scope_key] = bundle_new
+        if _slice_mode:
+            with _WORKER_SCOPE_CACHE_LOCK:
+                _WORKER_BATCH_SCOPE_CACHE[proc_scope_key] = bundle_new
+                _WORKER_BATCH_SCOPE_CACHE.move_to_end(proc_scope_key)
+                while len(_WORKER_BATCH_SCOPE_CACHE) > 32:
+                    _WORKER_BATCH_SCOPE_CACHE.popitem(last=False)
+        if log_cb and norm_scope_rules:
+            log_cb(
+                f"  🎯 [Scope Filter] Active across {len(norm_scope_rules)} set rule(s) "
+                f"({len(active_root_df):,}/{len(root_df):,} root checklist row(s) compiled once in {batch_scope_setup_s*1000.0:.1f}ms)."
+            )
 
     next_sku_i = get_next_sku_int()
     copy_tracker: dict[str, int] = defaultdict(int)
@@ -1822,7 +2020,16 @@ def _process_batch_v2_locked(
     pricing_cfg_batch = _load_pricing_strategy_settings()
 
     records: list[dict] = []
-    batch_visual_memory: dict = dict(_worker_batch_memory) if isinstance(_worker_batch_memory, dict) else {}
+    batch_visual_memory: dict = (
+        {
+            mk: mv
+            for mk, mv in _worker_batch_memory.items()
+            if not (isinstance(mk, tuple) and mk and str(mk[0]).startswith("__"))
+            and not str(mk).startswith("__")
+        }
+        if isinstance(_worker_batch_memory, dict)
+        else {}
+    )
     last_written_by_sku: dict[str, dict] = {}
     last_back_angle: Optional[int] = None
     back_cw_counts: dict[int, int] = defaultdict(int)
@@ -1844,6 +2051,30 @@ def _process_batch_v2_locked(
     }
     slice_confirmed_delta: dict[str, dict[str, Any]] = {}
     slice_harvested_cmp_delta: dict[str, dict[str, Any]] = {}
+
+    mem_learned_key = ("__learned_state__", str(batch_name), scope_hash_str)
+    merged_seed_learned: dict[str, Any] = {}
+    if isinstance(_worker_batch_memory, dict) and isinstance(_worker_batch_memory.get(mem_learned_key), dict):
+        merged_seed_learned.update(_worker_batch_memory[mem_learned_key])
+    if isinstance(_shared_learned_state, dict) and _shared_learned_state:
+        for k_sl, v_sl in _shared_learned_state.items():
+            if k_sl in ("back_cw_counts_by_orient", "front_cw_counts_by_orient") and isinstance(v_sl, dict):
+                prev_o = dict(merged_seed_learned.get(k_sl) or {})
+                for ok_sl in ("portrait", "landscape"):
+                    o_sub = dict(prev_o.get(ok_sl) or {})
+                    for dk_sl, dv_sl in (v_sl.get(ok_sl) or {}).items():
+                        ds_sl = str(int(dk_sl) % 360)
+                        o_sub[ds_sl] = max(int(o_sub.get(ds_sl, 0) or 0), int(dv_sl or 0))
+                    if o_sub:
+                        prev_o[ok_sl] = o_sub
+                merged_seed_learned[k_sl] = prev_o
+            elif k_sl == "confirmed_cards" and isinstance(v_sl, dict):
+                prev_cc = dict(merged_seed_learned.get("confirmed_cards") or {})
+                prev_cc.update(v_sl)
+                merged_seed_learned["confirmed_cards"] = prev_cc
+            else:
+                merged_seed_learned[k_sl] = v_sl
+    _shared_learned_state = merged_seed_learned if merged_seed_learned else _shared_learned_state
 
     if isinstance(_shared_learned_state, dict) and _shared_learned_state:
         if _shared_learned_state.get("last_back_angle") is not None:
@@ -2865,6 +3096,40 @@ def _process_batch_v2_locked(
             raw_id_set = str(id_res.get("Set") or "")
             norm_id_set = normalize_set_name(raw_id_set)
 
+            # 4b. Apply Tier-2 Auto-Flip 180° (front/back) if DINOv2 confirmed 180° upright orientation
+            if id_res.get("auto_flip_front_180"):
+                old_fw, old_fh = front_img.size
+                front_img = front_img.transpose(Image.Transpose.ROTATE_180)
+                eff_front_rot_cw = (eff_front_rot_cw + 180) % 360
+                if isinstance(card_batch_geom.get("front"), dict):
+                    updated_front_geom = rotate_side_geom_fn(card_batch_geom["front"], 180, old_fw, old_fh)
+                    prev_rsn = str(updated_front_geom.get("orientation_reason") or "").strip()
+                    updated_front_geom["orientation_reason"] = (
+                        f"{prev_rsn}+Tier2AutoFlip180" if prev_rsn else "Tier2AutoFlip180"
+                    )
+                    card_batch_geom["front"] = updated_front_geom
+                    box_rot = updated_front_geom.get("outer_card_box_px")
+                    if isinstance(box_rot, (list, tuple)) and len(box_rot) == 4:
+                        front_box_px = tuple(int(v) for v in box_rot)
+                else:
+                    front_box_px = vg.detect_physical_card_box(front_img)
+            if id_res.get("auto_flip_back_180"):
+                old_bw, old_bh = back_oriented.size
+                back_oriented = back_oriented.transpose(Image.Transpose.ROTATE_180)
+                eff_back_rot_cw = (eff_back_rot_cw + 180) % 360
+                if isinstance(card_batch_geom.get("back"), dict):
+                    updated_back_geom = rotate_side_geom_fn(card_batch_geom["back"], 180, old_bw, old_bh)
+                    prev_rsn = str(updated_back_geom.get("orientation_reason") or "").strip()
+                    updated_back_geom["orientation_reason"] = (
+                        f"{prev_rsn}+Tier2AutoFlip180" if prev_rsn else "Tier2AutoFlip180"
+                    )
+                    card_batch_geom["back"] = updated_back_geom
+                    box_rot = updated_back_geom.get("outer_card_box_px")
+                    if isinstance(box_rot, (list, tuple)) and len(box_rot) == 4:
+                        back_box_px = tuple(int(v) for v in box_rot)
+                else:
+                    back_box_px = vg.detect_physical_card_box(back_oriented)
+
             # 5. Post-ID Front Orientation Guard (preserving exact CW batch_geometry invariance!)
             t_post_front_start = time.perf_counter()
             if id_res["Card_Number"] != pre_cnum and id_res["Card_Number"] != "0":
@@ -3728,6 +3993,23 @@ def _process_batch_v2_locked(
             pass
 
     if _slice_mode:
+        if isinstance(_worker_batch_memory, dict):
+            cur_cmp_mem = dict(
+                ((_worker_batch_memory.get(mem_learned_key) or {}).get("harvested_cmp_codes") or {})
+            )
+            cur_cmp_mem.update(slice_harvested_cmp_delta)
+            _worker_batch_memory[mem_learned_key] = {
+                "last_back_angle": last_back_angle,
+                "back_cw_counts_by_orient": {
+                    ok: {str(int(dk) % 360): int(cv) for dk, cv in back_cw_counts_by_orient[ok].items() if int(cv) > 0}
+                    for ok in ("portrait", "landscape")
+                },
+                "front_cw_counts_by_orient": {
+                    ok: {str(int(dk) % 360): int(cv) for dk, cv in front_cw_counts_by_orient[ok].items() if int(cv) > 0}
+                    for ok in ("portrait", "landscape")
+                },
+                "harvested_cmp_codes": cur_cmp_mem,
+            }
         if isinstance(_slice_result_out, dict):
             back_delta: dict[str, dict[str, int]] = {"portrait": {}, "landscape": {}}
             front_delta: dict[str, dict[str, int]] = {"portrait": {}, "landscape": {}}
@@ -3925,6 +4207,164 @@ STAGE2_GRADE_FIELDS: tuple[str, ...] = (
     "Grading_Notes",
 )
 
+STAGE2_ALLOWED_PATCH_FIELDS: frozenset[str] = frozenset(STAGE2_GRADE_FIELDS + ("Corners_File", "Stage2_Status"))
+
+_STAGE2_PROTECTED_USER_FIELDS: frozenset[str] = frozenset(
+    (
+        "Set",
+        "Subset_Parallel",
+        "Card_Number",
+        "Player",
+        "Team",
+        "Print_Run",
+        "Attributes",
+        "Needs_Review",
+        "Review_Reason",
+        "Front_File",
+        "Back_File",
+        "Print Label",
+        "Hold_Tag",
+        "Raw_Price",
+        "Min_Sale_Price",
+        "Rec_Sale_Price",
+        "Manual_Override",
+    )
+)
+
+
+def patch_stage2_manifest_for_sku(
+    out_dir: Path | str,
+    sku: str,
+    *,
+    status: str = "done",
+    grade_fields: Optional[dict[str, Any]] = None,
+    corners_file: str = "",
+    stage2_progress: Optional[dict[str, Any]] = None,
+) -> dict[str, Any]:
+    """
+    Acquires `<out_dir>/.manifest_flush.lock` ONLY for the final `<5ms` in-place CSV/JSON field
+    patch (`Centering_LR/TB`, `Est_PSA/BGS`, subgrades, `Corners_File`, `Grading_Notes`,
+    `Stage2_Status`), NEVER overwriting user metadata/review/pricing edits.
+    """
+    out_p = Path(out_dir)
+    sku_s = str(sku or "").strip()
+    safe_fields: dict[str, str] = {}
+    for k, v in (grade_fields or {}).items():
+        if k in STAGE2_ALLOWED_PATCH_FIELDS and k not in _STAGE2_PROTECTED_USER_FIELDS:
+            safe_fields[k] = str(v if v is not None else "")
+    if corners_file:
+        safe_fields["Corners_File"] = str(corners_file)
+    safe_fields["Stage2_Status"] = str(status or "done")
+
+    out_p.mkdir(parents=True, exist_ok=True)
+    patched_csv = False
+    patched_meta = False
+    t_lock_0 = time.perf_counter()
+
+    with interprocess_file_lock(out_p / ".manifest_flush.lock", timeout=30.0):
+        t_hold_0 = time.perf_counter()
+        man_path = out_p / "Batch_Inventory_Manifest.csv"
+        if man_path.is_file():
+            try:
+                raw_csv = man_path.read_text(encoding="utf-8-sig")
+                rows_list = list(csv.reader(io.StringIO(raw_csv)))
+                if rows_list:
+                    header = list(rows_list[0])
+                    col_idx = {c: i for i, c in enumerate(header)}
+                    sku_col_i = col_idx.get("SKU")
+                    if sku_col_i is not None:
+                        added_cols = False
+                        for fk in safe_fields.keys():
+                            if fk not in col_idx:
+                                col_idx[fk] = len(header)
+                                header.append(fk)
+                                added_cols = True
+                        n_cols = len(header)
+                        hit_any = False
+                        for r_i in range(1, len(rows_list)):
+                            row_vals = rows_list[r_i]
+                            if added_cols and len(row_vals) < n_cols:
+                                row_vals.extend([""] * (n_cols - len(row_vals)))
+                            if sku_col_i < len(row_vals) and row_vals[sku_col_i].strip() == sku_s:
+                                if len(row_vals) < n_cols:
+                                    row_vals.extend([""] * (n_cols - len(row_vals)))
+                                for fk, fv in safe_fields.items():
+                                    row_vals[col_idx[fk]] = fv
+                                hit_any = True
+                        if hit_any:
+                            rows_list[0] = header
+                            out_buf = io.StringIO()
+                            writer = csv.writer(out_buf, lineterminator="\n")
+                            writer.writerows(rows_list)
+                            atomic_write_text(man_path, out_buf.getvalue(), encoding="utf-8-sig")
+                            patched_csv = True
+            except Exception:
+                pass
+
+        im_path = out_p / "batch_items_metadata.json"
+        if im_path.is_file():
+            try:
+                im_all = json.loads(im_path.read_text(encoding="utf-8-sig"))
+                if isinstance(im_all, dict) and isinstance(im_all.get(sku_s), dict):
+                    ent = im_all[sku_s]
+                    ent["stage2_status"] = safe_fields["Stage2_Status"]
+                    if "Est_PSA" in safe_fields:
+                        ent["est_psa"] = safe_fields["Est_PSA"]
+                    if "Est_BGS" in safe_fields:
+                        ent["est_bgs"] = safe_fields["Est_BGS"]
+                    if "Centering_LR" in safe_fields:
+                        ent["centering_lr"] = safe_fields["Centering_LR"]
+                    if "Centering_TB" in safe_fields:
+                        ent["centering_tb"] = safe_fields["Centering_TB"]
+                    if corners_file:
+                        ent["corners_file"] = str(corners_file)
+                    atomic_write_text(
+                        im_path,
+                        json.dumps(im_all, indent=2, ensure_ascii=False),
+                        encoding="utf-8",
+                    )
+                    patched_meta = True
+            except Exception:
+                pass
+
+        if isinstance(stage2_progress, dict):
+            try:
+                atomic_write_text(
+                    out_p / "batch_stage2_progress.json",
+                    json.dumps(stage2_progress, indent=2, ensure_ascii=False),
+                    encoding="utf-8",
+                )
+            except Exception:
+                pass
+            for rep_name in ("batch_ingest_report.json", "ingest_report.json"):
+                rep_p = out_p / rep_name
+                if rep_p.is_file():
+                    try:
+                        rep = json.loads(rep_p.read_text(encoding="utf-8-sig"))
+                        if isinstance(rep, dict):
+                            rep["stage2_completed"] = int(stage2_progress.get("stage2_completed") or 0)
+                            rep["stage2_total"] = int(stage2_progress.get("stage2_total") or 0)
+                            atomic_write_text(
+                                rep_p,
+                                json.dumps(rep, indent=2, ensure_ascii=False),
+                                encoding="utf-8",
+                            )
+                    except Exception:
+                        pass
+
+        lock_hold_ms = round((time.perf_counter() - t_hold_0) * 1000.0, 3)
+
+    total_patch_ms = round((time.perf_counter() - t_lock_0) * 1000.0, 3)
+    return {
+        "ok": True,
+        "sku": sku_s,
+        "patched_csv": patched_csv,
+        "patched_meta": patched_meta,
+        "lock_hold_ms": lock_hold_ms,
+        "total_patch_ms": total_patch_ms,
+        "patched_fields": safe_fields,
+    }
+
 
 def _stage2_rotate_cw(img: Image.Image, cw_deg: Any) -> Image.Image:
     try:
@@ -3967,19 +4407,29 @@ def run_stage2_polish_for_sku(
     item_metadata: Optional[dict] = None,
     manifest_row: Optional[dict] = None,
     write_corners: bool = True,
+    persist_manifest: bool = False,
     log_cb: Optional[Callable[[str], None]] = None,
 ) -> dict:
     """
     CPU-only Stage-2 polish for one Stage-1 Fast-ID card: full-DPI geometry polish + deskew,
     `Centering_LR/TB`, subgrades (`Est_PSA/BGS`) and `_C.jpg` corner sheet generation.
-    Runs under `vg.stage2_cpu_only_context()` (no DirectML/ONNX GPU session). Returns
-    `{ok, sku, grade_fields, corners_file}`; manifest write-back is done by the queue under the
-    per-batch manifest lock (only grade fields + `Corners_File`, never user-editable identity fields).
+    100% of image reads, perspective/crop polish, border/centering math, corner/edge/surface grading,
+    and `_C.jpg` writing execute OUTSIDE `.manifest_flush.lock`. When `persist_manifest=True` (or via
+    queue consumer), `.manifest_flush.lock` is acquired ONLY for the final <5ms in-place field patch.
     """
     import Core.vision_grader as vg
 
+    t_polish_0 = time.perf_counter()
     out_p = Path(out_dir)
     sku_s = str(sku or "").strip()
+    ts_p = out_p / ".deleted_skus.json"
+    if ts_p.is_file():
+        try:
+            raw_ts = json.loads(ts_p.read_text(encoding="utf-8-sig"))
+            if isinstance(raw_ts, list) and sku_s.upper() in {str(x).strip().upper() for x in raw_ts}:
+                return {"ok": False, "skipped": True, "reason": "deleted_by_user", "sku": sku_s}
+        except Exception:
+            pass
     meta = dict(item_metadata or {})
     row = dict(manifest_row or {})
     if not meta:
@@ -3990,20 +4440,30 @@ def run_stage2_polish_for_sku(
         except Exception:
             meta = {}
     if not row:
-        try:
-            man_df = pd.read_csv(out_p / "Batch_Inventory_Manifest.csv", dtype=str, keep_default_na=False)
-            hit = man_df[man_df["SKU"].astype(str).str.strip() == sku_s]
-            if not hit.empty:
-                row = hit.iloc[0].to_dict()
-        except Exception:
-            row = {}
+        man_p = out_p / "Batch_Inventory_Manifest.csv"
+        if man_p.is_file():
+            try:
+                raw_csv = man_p.read_text(encoding="utf-8-sig")
+                rdr = csv.DictReader(io.StringIO(raw_csv))
+                for dr in rdr:
+                    if str(dr.get("SKU") or "").strip() == sku_s:
+                        row = dict(dr)
+                        break
+            except Exception:
+                row = {}
+            if not row and manifest_row is None:
+                return {"ok": False, "skipped": True, "reason": "deleted_by_user", "sku": sku_s}
 
     if str(row.get("Is_Graded", "False")).strip().lower() == "true":
+        if persist_manifest:
+            patch_stage2_manifest_for_sku(out_p, sku_s, status="done", grade_fields={}, corners_file="")
         return {"ok": True, "sku": sku_s, "skipped": "graded_slab", "grade_fields": {}, "corners_file": ""}
 
     with vg.stage2_cpu_only_context():
         f_im = _stage2_load_side(out_p, meta, "F", row)
         if f_im is None:
+            if persist_manifest:
+                patch_stage2_manifest_for_sku(out_p, sku_s, status="failed", grade_fields={}, corners_file="")
             return {"ok": False, "sku": sku_s, "error": "front image not found", "grade_fields": {}, "corners_file": ""}
         b_im = _stage2_load_side(out_p, meta, "B", row) or f_im
         geom = vg._load_batch_geometry_for_sku(out_p, sku_s) or {}
@@ -4043,6 +4503,27 @@ def run_stage2_polish_for_sku(
                 corners_file = ""
                 if log_cb:
                     log_cb(f"  ⚠️ [Stage-2] Corner sheet failed for {sku_s}: {c_err}")
+
+    compute_ms = round((time.perf_counter() - t_polish_0) * 1000.0, 2)
+    patch_info: Optional[dict[str, Any]] = None
+    if persist_manifest:
+        patch_info = patch_stage2_manifest_for_sku(
+            out_p,
+            sku_s,
+            status="done",
+            grade_fields=grade_fields,
+            corners_file=corners_file,
+        )
+
     if log_cb:
         log_cb(f"  📐 [Stage-2] {sku_s} — PSA {grade_fields.get('Est_PSA', '')} / BGS {grade_fields.get('Est_BGS', '')}")
-    return {"ok": True, "sku": sku_s, "grade_fields": grade_fields, "corners_file": corners_file}
+    out_res: dict[str, Any] = {
+        "ok": True,
+        "sku": sku_s,
+        "grade_fields": grade_fields,
+        "corners_file": corners_file,
+        "compute_ms": compute_ms,
+    }
+    if patch_info is not None:
+        out_res["lock_hold_ms"] = patch_info.get("lock_hold_ms", 0.0)
+    return out_res

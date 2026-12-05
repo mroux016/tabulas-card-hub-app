@@ -737,6 +737,8 @@ def _compute_lanes_revision() -> str:
                         for e in os.scandir(scan_d)
                         if (e.name.startswith("job_state_") and e.name.endswith(".json"))
                         or (e.name.startswith("slot_") and e.name.endswith(".log"))
+                        or (e.name.startswith("job_log_") and e.name.endswith(".log"))
+                        or e.name.startswith("global_scan_queue.sqlite3")
                         or e.name == "maintenance_bg_tasks.json"
                     ),
                     key=lambda x: x.name,
@@ -2831,6 +2833,13 @@ def _get_live_lanes_and_logs() -> dict:
         except Exception:
             resumable_cps = []
 
+        active_q_summary: dict = {}
+        try:
+            from Core.global_scan_queue import get_active_queue_summary
+            active_q_summary = get_active_queue_summary()
+        except Exception:
+            active_q_summary = {}
+
         return {
             "lanes": safe_states,
             "logs": logs_by_lane,
@@ -2839,6 +2848,7 @@ def _get_live_lanes_and_logs() -> dict:
             "active_processes": active_processes,
             "resumable_checkpoints": resumable_cps,
             "cloudflare_alert": cloudflare_alert,
+            "active_queue_summary": active_q_summary,
             "runLogFiles": [],
         }
     except Exception as e:
@@ -5271,6 +5281,7 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                         "/api/config/tracked-sets",
                         "/api/config/set-cart",
                         "/api/schedules",
+                        "/api/scope-filters/preview-count",
                     }
                     if not isinstance(payload, dict) and not (isinstance(payload, list) and route in _list_ok_routes):
                         self._send_json(
@@ -5288,11 +5299,14 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                 from Core.scope_filters import handle_scope_filter_http_request
 
                 sf_res = handle_scope_filter_http_request(
-                    "POST", route, query, payload if isinstance(payload, dict) else {}
+                    "POST",
+                    route,
+                    query,
+                    payload if isinstance(payload, (dict, list)) else {},
                 )
                 if sf_res is not None:
                     st_code, st_body = sf_res
-                    self._send_json(st_body, status=int(st_code))
+                    self._send_json(st_body, status=int(st_code), no_cache=True)
                     return
             except ImportError:
                 self._send_json({"success": False, "error": "scope_filters module unavailable"}, status=501)
@@ -6064,6 +6078,36 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                 self._send_json({"success": False, "error": str(fnf)}, status=404)
             except Exception as e:
                 self._send_json({"success": False, "error": str(e)}, status=500)
+            return
+
+        if route == "/api/batches/bulk-rotate" and isinstance(payload, dict):
+            from Core.review_api_helpers import bulk_rotate_batch_cards
+            from Core.vision_grader import rotate_card_image_file
+
+            b_name = str(payload.get("batch_name") or payload.get("batchName") or "").strip()
+            raw_skus = payload.get("skus")
+            skus_list = [str(s).strip() for s in raw_skus if str(s or "").strip()] if isinstance(raw_skus, list) else None
+            target = str(payload.get("target") or "both").strip().lower()
+            raw_deg = payload.get("degrees") if payload.get("degrees") is not None else payload.get("angle", 180)
+            try:
+                st_code, rot_res = bulk_rotate_batch_cards(
+                    BATCHES_DIR,
+                    b_name,
+                    skus_list,
+                    target=target,
+                    degrees=raw_deg,
+                    rotate_fn=rotate_card_image_file,
+                )
+                if st_code == 200:
+                    _bump_revision("batches")
+                    _log_ui_action_to_file(
+                        "Batch",
+                        f"Bulk rotated {rot_res.get('rotatedCount', 0)} card(s) ({target}, {rot_res.get('degrees', 180)}° CW) in {b_name}",
+                        f"requeuedStage2={rot_res.get('requeuedStage2Count', 0)}",
+                    )
+                self._send_json(rot_res, status=st_code)
+            except Exception as e:
+                self._send_json({"ok": False, "success": False, "error": str(e)}, status=500)
             return
 
         if route == "/api/batches/swap-fb" and isinstance(payload, dict):
@@ -7432,6 +7476,12 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                     for bn, sk_list in grouped.items():
                         res_del = remove_cards_from_batch(BATCHES_DIR / bn, sk_list, delete_files=delete_files)
                         if res_del.get("success"):
+                            removed_skus_bn = res_del.get("removedSkus") or sk_list
+                            try:
+                                from Core.global_scan_queue import tombstone_deleted_skus
+                                tombstone_deleted_skus(bn, removed_skus_bn, out_dir=BATCHES_DIR / bn)
+                            except Exception:
+                                pass
                             total_removed += int(res_del.get("removedCount", 0))
                             removed_skus_all.extend(res_del.get("removedSkus") or [])
                             last_cards = res_del.get("cards")

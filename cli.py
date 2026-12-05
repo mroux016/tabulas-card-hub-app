@@ -141,7 +141,7 @@ from Core.vision_grader import (
     reprocess_inventory_skus,
 )
 
-# 8-Slot Dynamic Parallel Process Pool (Up to 8 concurrent processes; unused workers hidden in UI!)
+# 8-Slot Dynamic Parallel Process Pool (`slot_1`..`slot_8`) + 2 Dedicated CPU Stage-2 Pre-Grade Lanes (`slot_polish_1`..`slot_polish_2`)
 PROCESS_LANES = {
     "slot_1": {"name": "Worker Slot 1", "short_name": "Worker 1", "icon": "⚡", "port": 8501},
     "slot_2": {"name": "Worker Slot 2", "short_name": "Worker 2", "icon": "⚡", "port": 8502},
@@ -151,10 +151,34 @@ PROCESS_LANES = {
     "slot_6": {"name": "Worker Slot 6", "short_name": "Worker 6", "icon": "⚡", "port": 8506},
     "slot_7": {"name": "Worker Slot 7", "short_name": "Worker 7", "icon": "⚡", "port": 8507},
     "slot_8": {"name": "Worker Slot 8", "short_name": "Worker 8", "icon": "⚡", "port": 8508},
+    "slot_polish_1": {
+        "name": "Stage-2 CPU Pre-Grade Worker #1",
+        "short_name": "Grade Worker #1",
+        "icon": "📐",
+        "port": 8509,
+        "dedicated_job_type": "stage2_polish",
+    },
+    "slot_polish_2": {
+        "name": "Stage-2 CPU Pre-Grade Worker #2",
+        "short_name": "Grade Worker #2",
+        "icon": "📐",
+        "port": 8510,
+        "dedicated_job_type": "stage2_polish",
+    },
 }
+
+STAGE2_POLISH_LANE_KEYS: tuple[str, ...] = ("slot_polish_1", "slot_polish_2")
+
+
+def _general_process_lane_keys() -> list[str]:
+    """Returns the 8 general-purpose worker slots (`slot_1`..`slot_8`), respecting test monkeypatches."""
+    gen = [sk for sk in PROCESS_LANES.keys() if not str(sk).startswith("slot_polish_")]
+    return gen if gen else list(PROCESS_LANES.keys())
+
 
 JOB_TYPE_ICON_MAP = {
     "scan_ingest": "📥",
+    "stage2_polish": "📐",
     "reidentify_batch": "🧠",
     "regrade_batch": "🔄",
     "regrade_inventory": "🔄",
@@ -742,9 +766,9 @@ def _find_running_heavy_tcdb_slot(exclude_slot: Optional[str] = None) -> tuple[O
 
 
 def _pick_first_idle_slot(preferred: Optional[str] = None) -> Optional[str]:
-    """Returns the first genuinely idle worker slot across `slot_1` .. `slot_8`."""
-    order = list(PROCESS_LANES.keys())
-    if preferred and preferred in PROCESS_LANES:
+    """Returns the first genuinely idle general worker slot across `slot_1` .. `slot_8`."""
+    order = _general_process_lane_keys()
+    if preferred and preferred in order:
         order = [preferred] + [s for s in order if s != preferred]
     for sk in order:
         is_busy, _ = _is_slot_currently_busy(sk)
@@ -1160,8 +1184,10 @@ def pop_next_queued_job_for_slot(lane: str) -> Optional[dict]:
     own_item = pop_next_queued_job(base_lane)
     if own_item is not None:
         return own_item
+    if str(base_lane).startswith("slot_polish_"):
+        return None
 
-    for other_slot in PROCESS_LANES.keys():
+    for other_slot in _general_process_lane_keys():
         if other_slot == base_lane:
             continue
         with interprocess_file_lock(_get_lane_queue_lock(other_slot)):
@@ -1602,32 +1628,57 @@ def start_or_queue_background_job(
                     "queueEventsLog": str(q_ev_file),
                 }
 
-        # 2. Pick the first genuinely idle parallel worker across slot_1 .. slot_8
+        # 2. Pick target slot: dedicated `slot_polish_1..2` for `stage2_polish`, else `slot_1..slot_8`
         explicit_s = str(lane or "").strip()
-        preferred_s = explicit_s if explicit_s in PROCESS_LANES else None
-        if is_queued_continuation and preferred_s:
-            idle_slot = preferred_s
+        if str(job_type or "").strip() == "stage2_polish":
+            polish_candidates = [sk for sk in STAGE2_POLISH_LANE_KEYS if sk in PROCESS_LANES] or _general_process_lane_keys()
+            if explicit_s in polish_candidates:
+                polish_order = [explicit_s] + [s for s in polish_candidates if s != explicit_s]
+            else:
+                polish_order = polish_candidates
+            idle_slot = None
+            for p_sk in polish_order:
+                is_b_p, _ = _is_slot_currently_busy(p_sk)
+                if not is_b_p:
+                    idle_slot = p_sk
+                    break
+            if idle_slot is None:
+                busy_p_slot = polish_order[0]
+                st_p_busy = get_active_job_state(lane=busy_p_slot)
+                return {
+                    "pid": int(st_p_busy.get("pid", 0)),
+                    "queued": False,
+                    "alreadyRunning": True,
+                    "queuePosition": 0,
+                    "lane": busy_p_slot,
+                    "taskLogFile": str(st_p_busy.get("run_log_file") or ""),
+                }
         else:
-            idle_slot = _pick_first_idle_slot(preferred=preferred_s)
+            gen_slots = _general_process_lane_keys()
+            preferred_s = explicit_s if explicit_s in gen_slots else None
+            if is_queued_continuation and preferred_s:
+                idle_slot = preferred_s
+            else:
+                idle_slot = _pick_first_idle_slot(preferred=preferred_s)
 
-        if idle_slot is None:
-            # All 8 parallel worker slots are genuinely busy -> queue onto the shortest-queue slot
-            least_slot = min(PROCESS_LANES.keys(), key=lambda sk: len(load_lane_job_queue(sk)))
-            st_busy = get_active_job_state(lane=least_slot)
-            active_pid = int(st_busy.get("pid", 0))
-            enqueue_job_for_lane(job_type, title, payload, lane=least_slot, log_queue_notice=False)
-            q_len = len(load_lane_job_queue(least_slot))
-            q_msg = f"[QUEUED #{q_len} — All 8 Parallel Workers Busy] '{title}' queued on {least_slot}."
-            append_job_log(q_msg, lane=least_slot)
-            q_ev_file = append_queue_event_log(q_msg, lane=least_slot, job_type=job_type)
-            return {
-                "pid": active_pid,
-                "queued": True,
-                "queuePosition": q_len,
-                "lane": least_slot,
-                "taskLogFile": str(q_ev_file),
-                "queueEventsLog": str(q_ev_file),
-            }
+            if idle_slot is None:
+                # All 8 parallel worker slots are genuinely busy -> queue onto the shortest-queue general slot
+                least_slot = min(gen_slots, key=lambda sk: len(load_lane_job_queue(sk)))
+                st_busy = get_active_job_state(lane=least_slot)
+                active_pid = int(st_busy.get("pid", 0))
+                enqueue_job_for_lane(job_type, title, payload, lane=least_slot, log_queue_notice=False)
+                q_len = len(load_lane_job_queue(least_slot))
+                q_msg = f"[QUEUED #{q_len} — All 8 Parallel Workers Busy] '{title}' queued on {least_slot}."
+                append_job_log(q_msg, lane=least_slot)
+                q_ev_file = append_queue_event_log(q_msg, lane=least_slot, job_type=job_type)
+                return {
+                    "pid": active_pid,
+                    "queued": True,
+                    "queuePosition": q_len,
+                    "lane": least_slot,
+                    "taskLogFile": str(q_ev_file),
+                    "queueEventsLog": str(q_ev_file),
+                }
 
         target_slot = idle_slot
         base_lane = idle_slot
@@ -1715,6 +1766,9 @@ def start_or_queue_background_job(
         env["PYTHONIOENCODING"] = "utf-8"
         env["PYTHONUTF8"] = "1"
         env["TABULAS_BG_SUBPROCESS"] = "1"
+        if str(job_type or "").strip() == "stage2_polish":
+            env["TABULAS_STAGE2_CPU_ONLY"] = "1"
+            env["CUDA_VISIBLE_DEVICES"] = "-1"
 
         resume_s_ep = run_payload.get("_resume_started_epoch")
         launch_ep = float(resume_s_ep) if resume_s_ep is not None and float(resume_s_ep or 0.0) > 0.0 else time.time()
@@ -1948,6 +2002,105 @@ def ensure_global_scan_queue_workers(
         "max_scan_workers": eff_cap,
         "lanes": all_lanes,
         "pids": all_pids,
+        "jobs": spawned_jobs,
+    }
+
+
+def _get_running_stage2_polish_slots() -> list[str]:
+    running: list[str] = []
+    for sk in STAGE2_POLISH_LANE_KEYS:
+        if sk not in PROCESS_LANES:
+            continue
+        is_b, st = _is_slot_currently_busy(sk)
+        if is_b and str(st.get("job_type") or "").strip() == "stage2_polish":
+            running.append(sk)
+    return running
+
+
+def ensure_stage2_polish_subprocess_workers(
+    db_path: Optional[Path] = None,
+    max_workers: int = 2,
+    pending_hint: Optional[int] = None,
+) -> dict:
+    """
+    Ensures up to `MAX_STAGE2_POLISH_WORKERS` (2, `BELOW_NORMAL_PRIORITY_CLASS`, CPU-only)
+    dedicated `stage2_polish` worker subprocesses are running on `slot_polish_1` and `slot_polish_2`
+    as first-class Task Monitor jobs (`📐 Stage-2 CPU Pre-Grade Worker #1/#2`) with auto-saved
+    verbose logs (`<YYYYMMDD>_<HHMMSS>_stage2_polish_wslot_polish_*_<pid>.log`).
+    """
+    from Core.global_scan_queue import MAX_STAGE2_POLISH_WORKERS, get_stage2_progress
+
+    ensure_directories()
+    cap = max(1, min(int(MAX_STAGE2_POLISH_WORKERS), int(max_workers or MAX_STAGE2_POLISH_WORKERS)))
+    s2_map = get_stage2_progress(db_path=db_path)
+    pending = (
+        int(pending_hint)
+        if pending_hint is not None
+        else sum(int(v.get("stage2_pending") or 0) for v in s2_map.values())
+    )
+    total_s2 = max(1, sum(int(v.get("stage2_total") or 0) for v in s2_map.values()) or pending or 1)
+
+    running_slots = _get_running_stage2_polish_slots()
+    if pending <= 0:
+        pids_now = [int(get_active_job_state(lane=sk).get("pid") or 0) for sk in running_slots]
+        return {
+            "ok": True,
+            "workers_started": 0,
+            "active_workers": len(running_slots),
+            "slots": list(running_slots),
+            "pids": [p for p in pids_now if p > 0],
+            "pending": 0,
+            "jobs": [],
+        }
+
+    want = min(cap, max(len(running_slots), pending))
+    to_spawn = max(0, want - len(running_slots))
+    spawned_jobs: list[dict] = []
+    started_cnt = 0
+
+    for idx_slot, slot_name in enumerate(STAGE2_POLISH_LANE_KEYS[:cap], start=1):
+        if started_cnt >= to_spawn:
+            break
+        if slot_name not in PROCESS_LANES:
+            continue
+        is_b, _ = _is_slot_currently_busy(slot_name)
+        if is_b:
+            continue
+        worker_title = f"📐 Stage-2 CPU Pre-Grade Worker #{idx_slot}"
+        job_res = start_or_queue_background_job(
+            job_type="stage2_polish",
+            title=worker_title,
+            payload={
+                "queue_consumer": True,
+                "stage2_worker_index": idx_slot,
+                "db_path": str(db_path) if db_path is not None else "",
+                "estimated_total": total_s2,
+            },
+            lane=slot_name,
+            execution_mode="queue",
+        )
+        spawned_jobs.append(job_res)
+        if not job_res.get("alreadyRunning") and not job_res.get("queued"):
+            started_cnt += 1
+
+    active_after = _get_running_stage2_polish_slots()
+    pids_after: list[int] = []
+    for sk in active_after:
+        pv = int(get_active_job_state(lane=sk).get("pid") or 0)
+        if pv > 0 and pv not in pids_after:
+            pids_after.append(pv)
+    for j in spawned_jobs:
+        pv = int(j.get("pid") or 0)
+        if pv > 0 and pv not in pids_after:
+            pids_after.append(pv)
+
+    return {
+        "ok": True,
+        "workers_started": started_cnt,
+        "active_workers": len(active_after),
+        "slots": active_after,
+        "pids": pids_after,
+        "pending": pending,
         "jobs": spawned_jobs,
     }
 
@@ -3904,6 +4057,164 @@ def run_background_job_from_file(payload_path: Path):
                 _worker_log_cb(
                     f"✅ [{target_lane}] Queue consumer finished ({worker_summary.get('slices_claimed', 0)} slice(s), "
                     f"{worker_summary.get('cards_done', 0)} card(s) processed)."
+                )
+        elif job_type == "stage2_polish":
+            from Core.global_scan_queue import (
+                get_stage2_progress,
+                resolve_queue_db_path,
+                run_stage2_polish_worker,
+            )
+
+            os.environ["TABULAS_STAGE2_CPU_ONLY"] = "1"
+            os.environ["CUDA_VISIBLE_DEVICES"] = "-1"
+            w_idx = int(payload.get("stage2_worker_index") or (2 if str(target_lane).endswith("2") else 1))
+            title = f"📐 Stage-2 CPU Pre-Grade Worker #{w_idx}"
+            eff_db_s2 = resolve_queue_db_path(payload.get("db_path") or None)
+
+            s2_init_map = get_stage2_progress(db_path=eff_db_s2)
+            s2_tot_init = max(1, sum(int(v.get("stage2_total") or 0) for v in s2_init_map.values()))
+            s2_done_init = sum(int(v.get("stage2_completed") or 0) for v in s2_init_map.values())
+
+            state_tracker["structured_active"] = True
+            state_tracker["total"] = s2_tot_init
+            state_tracker["current"] = s2_done_init
+            state_tracker["extra_fields"] = {"batch_name": "", "current_sku": "", "worker_role": "stage2_polish"}
+
+            s2_worker_stats = {"cards_done": 0, "sum_elapsed_s": 0.0}
+            _worker_log_cb(
+                f"📐 [{target_lane}] Starting {title} (CPU-only BELOW_NORMAL_PRIORITY_CLASS, PID {my_pid})..."
+            )
+
+            def _on_stage2_worker_progress(ev: dict) -> None:
+                ev_t = str(ev.get("event") or "")
+                now_ep = time.time()
+                s2_m = get_stage2_progress(db_path=eff_db_s2)
+                s2_tot = max(1, sum(int(v.get("stage2_total") or 0) for v in s2_m.values()))
+                s2_done = sum(int(v.get("stage2_completed") or 0) for v in s2_m.values())
+                s2_rem = sum(int(v.get("stage2_pending") or 0) + int(v.get("stage2_active") or 0) for v in s2_m.values())
+
+                bn_ev = str(ev.get("batch_name") or "")
+                sku_ev = str(ev.get("sku") or "")
+                b_s2 = s2_m.get(bn_ev) or {}
+                b_done_s2 = int(b_s2.get("stage2_completed") or 0)
+                b_tot_s2 = max(1, int(b_s2.get("stage2_total") or 1))
+
+                if ev_t == "item_claimed":
+                    item_msg = f"📐 [{bn_ev}] Grading SKU {sku_ev} (CPU full-DPI polish & centering)..."
+                    write_job_state(
+                        "RUNNING",
+                        job_type,
+                        title,
+                        current=s2_done,
+                        total=s2_tot,
+                        current_item=item_msg,
+                        start_epoch=start_ep,
+                        pid=my_pid,
+                        lane=target_lane,
+                        sub_current=b_done_s2,
+                        sub_total=b_tot_s2,
+                        sub_label=bn_ev,
+                        active_set_name=bn_ev,
+                        completed_cards=s2_done,
+                        total_cards=s2_tot,
+                        extra_fields={
+                            "batch_name": bn_ev,
+                            "current_sku": sku_ev,
+                            "worker_role": "stage2_polish",
+                        },
+                    )
+                elif ev_t == "item_completed":
+                    s2_worker_stats["cards_done"] = int(s2_worker_stats["cards_done"]) + 1
+                    s2_worker_stats["sum_elapsed_s"] = float(s2_worker_stats["sum_elapsed_s"]) + float(ev.get("elapsed_s") or 0.0)
+                    if sku_ev:
+                        _record_completed_key(sku_ev)
+                    w_done_n = max(1, int(s2_worker_stats["cards_done"]))
+                    wall_el = max(0.05, now_ep - start_ep)
+                    cps = round(w_done_n / wall_el, 3)
+                    cpm = round(cps * 60.0, 2)
+                    eta_s = round(s2_rem / max(0.001, cps), 1) if s2_rem > 0 else 0.0
+                    gf = ev.get("grade_fields") if isinstance(ev.get("grade_fields"), dict) else {}
+                    psa_v = gf.get("Est_PSA", "-")
+                    bgs_v = gf.get("Est_BGS", "-")
+                    lr_v = gf.get("Centering_LR", "")
+                    tb_v = gf.get("Centering_TB", "")
+                    cent_seg = f" | L/R {lr_v} T/B {tb_v}" if lr_v else ""
+                    lock_ms = float(ev.get("lock_hold_ms") or 0.0)
+                    done_msg = (
+                        f"[{s2_done}/{s2_tot}] [{bn_ev}] SKU {sku_ev} — PSA {psa_v} / BGS {bgs_v}"
+                        f"{cent_seg} | {cpm:.1f} cards/min (lock {lock_ms:.1f}ms)"
+                    )
+                    state_tracker["total"] = s2_tot
+                    state_tracker["current"] = s2_done
+                    state_tracker["completed_cards"] = s2_done
+                    state_tracker["total_cards"] = s2_tot
+                    state_tracker["extra_fields"] = {
+                        "batch_name": bn_ev,
+                        "current_sku": sku_ev,
+                        "cards_per_min": cpm,
+                        "eta_sec": eta_s,
+                        "worker_role": "stage2_polish",
+                    }
+                    cp_tracker["done"] = s2_done
+                    cp_tracker["total"] = s2_tot
+                    cp_tracker["current_item"] = done_msg
+                    append_job_log(f"  {done_msg}", lane=target_lane, run_log_file=run_log_path)
+                    write_job_state(
+                        "RUNNING",
+                        job_type,
+                        title,
+                        current=s2_done,
+                        total=s2_tot,
+                        current_item=done_msg,
+                        start_epoch=start_ep,
+                        pid=my_pid,
+                        lane=target_lane,
+                        sub_current=b_done_s2,
+                        sub_total=b_tot_s2,
+                        sub_label=bn_ev,
+                        active_set_name=bn_ev,
+                        completed_cards=s2_done,
+                        total_cards=s2_tot,
+                        cards_per_sec=cps,
+                        percent_override=min(99.5, (float(s2_done) / float(s2_tot)) * 100.0),
+                        extra_fields=state_tracker["extra_fields"],
+                    )
+                elif ev_t == "waiting_for_stage1":
+                    write_job_state(
+                        "RUNNING",
+                        job_type,
+                        title,
+                        current=s2_done,
+                        total=s2_tot,
+                        current_item="Waiting for next Stage-1 identified card...",
+                        start_epoch=start_ep,
+                        pid=my_pid,
+                        lane=target_lane,
+                        completed_cards=s2_done,
+                        total_cards=s2_tot,
+                        extra_fields={"batch_name": "", "current_sku": "", "worker_role": "stage2_polish"},
+                    )
+
+            s2_summary = run_stage2_polish_worker(
+                worker_id=target_lane,
+                db_path=eff_db_s2,
+                idle_exit_sec=2.5,
+                keep_warm_while_stage1_active=True,
+                stop_check_cb=_stop_check_cb,
+                pause_check_cb=_pause_check_cb,
+                progress_cb=_on_stage2_worker_progress,
+                log_cb=_worker_log_cb,
+            )
+            state_tracker["extra_fields"] = {"batch_name": "", "current_sku": "", "worker_role": "stage2_polish"}
+            if s2_summary.get("stopped_early"):
+                cp_tracker["stopped_cooperatively"] = True
+                _worker_log_cb(
+                    f"⏹️ [{target_lane}] {title} stopped cleanly after {s2_summary.get('processed', 0)} card(s)."
+                )
+            else:
+                _worker_log_cb(
+                    f"✅ [{target_lane}] {title} finished ({s2_summary.get('processed', 0)} card(s) graded, "
+                    f"{s2_summary.get('failed', 0)} failed)."
                 )
         elif job_type == "reidentify_batch":
             b_dir_ri = Path(payload.get("batch_dir", ""))
