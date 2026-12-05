@@ -1580,7 +1580,16 @@ def _apply_scope_filters_to_checklist(
             locked_subset=locked_subset,
         )
         if not norm_rules:
-            return root_df, parallels_map, [], [], round(time.perf_counter() - t0, 4)
+            from Core.scope_filters import get_or_build_unscoped_checklist_index
+
+            u_idx = get_or_build_unscoped_checklist_index(
+                root_df,
+                parallels_map=parallels_map,
+                print_run_map=print_run_map,
+            )
+            u_root = u_idx["unscoped_root_checklist_df"]
+            u_pmap = parallels_map if (isinstance(parallels_map, dict) and parallels_map) else u_idx["parallels_map"]
+            return u_root, u_pmap, [], [], round(time.perf_counter() - t0, 4)
 
         scoped_df, meta = compile_scoped_checklist(
             root_df,
@@ -1940,6 +1949,9 @@ def _process_batch_v2_locked(
                 _WORKER_BATCH_SCOPE_CACHE.move_to_end(proc_scope_key)
                 cached_scope_bundle = cand_p
 
+    _size_filter_cache: dict[tuple[str, str], tuple[pd.DataFrame, dict, str]] = {}
+    _unscoped_idx_bundle: Optional[dict[str, Any]] = None
+
     if cached_scope_bundle is not None:
         cached_scope_bundle["slice_hits"] = int(cached_scope_bundle.get("slice_hits", 1)) + 1
         active_root_df = cached_scope_bundle["active_root_df"]
@@ -1947,6 +1959,13 @@ def _process_batch_v2_locked(
         norm_scope_rules = cached_scope_bundle["norm_scope_rules"]
         scoped_allowed_sets = cached_scope_bundle["scoped_allowed_sets"]
         clean_locked_set = str(cached_scope_bundle.get("clean_locked_set") or clean_locked_set)
+        _size_filter_cache = cached_scope_bundle.setdefault("size_filter_cache", {})
+        _unscoped_idx_bundle = cached_scope_bundle.get("unscoped_index")
+        if isinstance(_unscoped_idx_bundle, dict):
+            if not print_run_map and _unscoped_idx_bundle.get("print_run_map"):
+                print_run_map = _unscoped_idx_bundle["print_run_map"]
+            if not ordinary_roots and _unscoped_idx_bundle.get("ordinary_roots"):
+                ordinary_roots = _unscoped_idx_bundle["ordinary_roots"]
         if cached_scope_bundle.get("catalogs_source_ids") == (
             id(template_catalog),
             id(reviewed_by_card),
@@ -1971,6 +1990,22 @@ def _process_batch_v2_locked(
                 print_run_map=print_run_map,
             )
         )
+        if not norm_scope_rules and active_root_df is not None and not active_root_df.empty:
+            try:
+                from Core.scope_filters import get_or_build_unscoped_checklist_index
+
+                _unscoped_idx_bundle = get_or_build_unscoped_checklist_index(
+                    active_root_df,
+                    parallels_map=active_parallels_map,
+                    print_run_map=print_run_map,
+                    ordinary_roots=ordinary_roots,
+                )
+                if not print_run_map and _unscoped_idx_bundle.get("print_run_map"):
+                    print_run_map = _unscoped_idx_bundle["print_run_map"]
+                if not ordinary_roots and _unscoped_idx_bundle.get("ordinary_roots"):
+                    ordinary_roots = _unscoped_idx_bundle["ordinary_roots"]
+            except Exception:
+                _unscoped_idx_bundle = None
         if not clean_locked_set and len(norm_scope_rules) == 1:
             clean_locked_set = normalize_set_name(norm_scope_rules[0].get("set", ""))
         if norm_scope_rules:
@@ -1994,6 +2029,8 @@ def _process_batch_v2_locked(
             "filtered_tc": template_catalog,
             "filtered_rc": reviewed_by_card,
             "filtered_rp": reviewed_parallels,
+            "size_filter_cache": _size_filter_cache,
+            "unscoped_index": _unscoped_idx_bundle,
             "compile_count": 1,
             "slice_hits": 1,
         }
@@ -3012,45 +3049,73 @@ def _process_batch_v2_locked(
                 and (explicit_card_size_override or (size_confidence >= 0.75))
             )
             if should_filter_by_size and not clean_locked_subset:
-                _unit_set_ctx = clean_locked_set or (
-                    str(active_root_df["Set"].iloc[0] or "")
-                    if (
+                sf_key = (effective_card_size, clean_locked_set)
+                cached_sf = _size_filter_cache.get(sf_key)
+                if cached_sf is not None:
+                    unit_root_df, unit_parallels_map, _unit_set_ctx = cached_sf
+                else:
+                    if clean_locked_set:
+                        _unit_set_ctx = clean_locked_set
+                    elif isinstance(_unscoped_idx_bundle, dict) and len(_unscoped_idx_bundle.get("by_set_key", {})) == 1:
+                        _unit_set_ctx = str(active_root_df["Set"].iloc[0] or "") if not active_root_df.empty else ""
+                    elif (
                         active_root_df is not None
                         and not active_root_df.empty
+                        and len(active_root_df) <= 5000
                         and "Set" in active_root_df.columns
                         and active_root_df["Set"].nunique() == 1
-                    )
-                    else ""
-                )
-                unit_root_df = _call_with_supported_kwargs(
-                    filter_candidates_by_card_size,
-                    active_root_df,
-                    effective_card_size,
-                    size_confidence=size_confidence,
-                    explicit_override=explicit_card_size_override,
-                    set_name=_unit_set_ctx,
-                )
-                unit_parallels_map = {
-                    pk: _call_with_supported_kwargs(
-                        filter_candidates_by_card_size,
-                        subs,
+                    ):
+                        _unit_set_ctx = str(active_root_df["Set"].iloc[0] or "")
+                    else:
+                        _unit_set_ctx = ""
+
+                    unit_root_df = filter_candidates_by_card_size(
+                        active_root_df,
                         effective_card_size,
-                        size_confidence=size_confidence,
+                        size_confidence=max(0.80, size_confidence),
                         explicit_override=explicit_card_size_override,
-                        set_name=(
+                        set_name=_unit_set_ctx,
+                    )
+                    if not norm_scope_rules and unit_root_df is not active_root_df and not unit_root_df.empty:
+                        try:
+                            from Core.scope_filters import get_or_build_unscoped_checklist_index
+
+                            get_or_build_unscoped_checklist_index(
+                                unit_root_df,
+                                parallels_map=active_parallels_map,
+                                print_run_map=print_run_map,
+                                ordinary_roots=ordinary_roots,
+                            )
+                        except Exception:
+                            pass
+                    subs_memo: dict[tuple[str, tuple[str, ...]], list[str]] = {}
+                    unit_parallels_map = {}
+                    for pk, subs in active_parallels_map.items():
+                        s_ctx = (
                             str(pk[0] or "")
                             if isinstance(pk, (tuple, list)) and len(pk) >= 1 and str(pk[0] or "").strip()
                             else _unit_set_ctx
-                        ),
-                    )
-                    for pk, subs in active_parallels_map.items()
-                }
+                        )
+                        m_key = (s_ctx, tuple(subs))
+                        f_subs = subs_memo.get(m_key)
+                        if f_subs is None:
+                            f_subs = list(
+                                filter_candidates_by_card_size(
+                                    subs,
+                                    effective_card_size,
+                                    size_confidence=max(0.80, size_confidence),
+                                    explicit_override=explicit_card_size_override,
+                                    set_name=s_ctx,
+                                )
+                            )
+                            subs_memo[m_key] = f_subs
+                        unit_parallels_map[pk] = f_subs
+                    _size_filter_cache[sf_key] = (unit_root_df, unit_parallels_map, _unit_set_ctx)
             else:
                 unit_root_df = active_root_df
                 unit_parallels_map = active_parallels_map
-            scope_filter_s = (time.perf_counter() - t_scope_unit_start) + (
-                batch_scope_setup_s if idx == 1 else 0.0
-            )
+            unit_scope_s = time.perf_counter() - t_scope_unit_start
+            scope_filter_s = unit_scope_s + (batch_scope_setup_s if idx == 1 else 0.0)
 
             # 4. 5-Tier Card Identification & Parallel Verification Pipeline
             t_id_start = time.perf_counter()
@@ -3061,9 +3126,10 @@ def _process_batch_v2_locked(
                 + back_ocr_orient_s
                 + front_orient_s
                 + size_detect_s
-                + (scope_filter_s - (batch_scope_setup_s if idx == 1 else 0.0))
+                + unit_scope_s
             )
             pre_id_gap_s = max(0.0, (t_id_start - t_card_start) - accounted_pre_id)
+            prep_idx_s = size_detect_s + scope_filter_s + pre_id_gap_s
 
             id_res = _call_with_supported_kwargs(
                 vg.identify_and_verify_card_pipeline,
@@ -3073,7 +3139,7 @@ def _process_batch_v2_locked(
                 back_box=back_box_px,
                 ocr_bundle=ocr_bundle,
                 active_root_df=unit_root_df,
-                full_root_df=root_df,
+                full_root_df=active_root_df if not norm_scope_rules else root_df,
                 parallels_map=unit_parallels_map,
                 ordinary_roots=ordinary_roots,
                 template_catalog=template_catalog,
@@ -3472,6 +3538,23 @@ def _process_batch_v2_locked(
                 or print_run_map.get((raw_id_set, chosen_sub, cnum_str))
                 or ""
             )
+            if isinstance(_unscoped_idx_bundle, dict) and set_name and cnum_str and cnum_str != "0":
+                sib_rows = _unscoped_idx_bundle["by_set_and_card_num"].get(
+                    (vg.canonical_set_key(set_name), norm(cnum_str))
+                ) or _unscoped_idx_bundle["by_set_and_card_num"].get((set_name, norm(cnum_str)))
+                if sib_rows:
+                    if not valid_subsets:
+                        valid_subsets = list(dict.fromkeys(r_s["Subset"] for r_s in sib_rows if r_s.get("Subset")))
+                    chosen_canon = canonical_subset_key(chosen_sub, set_name)
+                    for r_s in sib_rows:
+                        if canonical_subset_key(r_s.get("Subset", "Base"), set_name) == chosen_canon:
+                            if not checklist_pr_val and r_s.get("Print Run"):
+                                checklist_pr_val = str(r_s["Print Run"])
+                            if not team_name and r_s.get("Team"):
+                                team_name = str(r_s["Team"])
+                            if not attr_str and r_s.get("Attributes"):
+                                attr_str = str(r_s["Attributes"])
+                            break
             pr_val = "" if (canonical_subset_key(chosen_sub, set_name) == "BASE" or not checklist_pr_val) else checklist_pr_val
 
             if _slice_mode and cur_slice_meta is not None and str(cur_slice_meta.get("preassigned_sku") or "").strip():
@@ -3562,7 +3645,7 @@ def _process_batch_v2_locked(
                     _atomic_save_pil_image(back_raw, pdf_b_p, fmt="JPEG", quality=94)
                     eff_raw_front_path = pdf_f_p
                     eff_raw_back_path = pdf_b_p
-                t_preview_save_s = (time.perf_counter() - t_prev_start) + t_post_meta_s
+                t_preview_save_s = time.perf_counter() - t_prev_start
             else:
                 # Full-DPI Polishing, Uniform Crop, Pre-Grading & Working File Persistence (`fast_id_only=False`)
                 t_crop_grade_start = time.perf_counter()
@@ -3733,7 +3816,7 @@ def _process_batch_v2_locked(
                         pass
                 preview_f_rel = f_fname
                 preview_b_rel = b_fname
-                t_preview_save_s = (time.perf_counter() - t_save_submit) + t_post_meta_s
+                t_preview_save_s = time.perf_counter() - t_save_submit
 
             t_flush_start = time.perf_counter()
             eff_seq_order = (
@@ -3850,12 +3933,14 @@ def _process_batch_v2_locked(
                     "size_detect_s": round(size_detect_s, 4),
                     "scope_filter_s": round(scope_filter_s, 4),
                     "pre_id_gap_s": round(pre_id_gap_s, 4),
+                    "prep_idx_s": round(prep_idx_s, 4),
                     "id_total_s": round(t_id_s, 4),
                     "t1_t2_s": round(t1_t2_val, 4),
                     "t3_ocr_s": round(t3_ocr_val, 4),
                     "t4_vis_s": round(t4_vis_val, 4),
                     "t5_cs_s": round(t5_cs_val, 4),
                     "parallel_s": round(par_s_val, 4),
+                    "post_meta_s": round(t_post_meta_s, 4),
                     "preview_save_s": round(t_preview_save_s, 4),
                     "manifest_flush_s": 0.0,
                     "grade_s": round(t_grade_s, 4),
@@ -3958,16 +4043,19 @@ def _process_batch_v2_locked(
                         f"    ⏱️ [Slow Card {t_total_s:.2f}s] #{cnum_str} {player_name}: "
                         f"load={pt_log['load_s']:.2f}s fb={pt_log['fb_heuristic_s']:.2f}s "
                         f"crop={pt_log['coarse_crop_s']:.2f}s b_ocr={pt_log['back_ocr_orient_s']:.2f}s "
-                        f"f_ori={pt_log['front_orient_s']:.2f}s id={pt_log['id_total_s']:.2f}s "
+                        f"f_ori={pt_log['front_orient_s']:.2f}s prep_idx={pt_log['prep_idx_s']:.2f}s "
+                        f"id={pt_log['id_total_s']:.2f}s "
                         f"(t1/2={pt_log['t1_t2_s']:.2f}s t3={pt_log['t3_ocr_s']:.2f}s t4={pt_log['t4_vis_s']:.2f}s "
                         f"t5={pt_log['t5_cs_s']:.2f}s par={pt_log['parallel_s']:.2f}s) "
-                        f"prev={pt_log['preview_save_s']:.2f}s flush={pt_log['manifest_flush_s']:.2f}s grade={pt_log['grade_s']:.2f}s"
+                        f"post_meta={pt_log['post_meta_s']:.2f}s prev={pt_log['preview_save_s']:.2f}s "
+                        f"flush={pt_log['manifest_flush_s']:.2f}s grade={pt_log['grade_s']:.2f}s"
                     )
                 else:
                     log_cb(
                         f"    ⏱️ [Timings {t_total_s:.2f}s] SKU {sku_str} #{cnum_str} {player_name}: "
                         f"load={pt_log['load_s']:.2f}s prep={pt_log['coarse_crop_s']+pt_log['back_ocr_orient_s']+pt_log['front_orient_s']:.2f}s "
-                        f"id={pt_log['id_total_s']:.2f}s prev={pt_log['preview_save_s']:.2f}s flush={pt_log['manifest_flush_s']:.2f}s"
+                        f"prep_idx={pt_log['prep_idx_s']:.2f}s id={pt_log['id_total_s']:.2f}s "
+                        f"post_meta={pt_log['post_meta_s']:.2f}s prev={pt_log['preview_save_s']:.2f}s flush={pt_log['manifest_flush_s']:.2f}s"
                     )
 
             if progress_callback is not None:

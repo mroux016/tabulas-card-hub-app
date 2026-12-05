@@ -1749,17 +1749,37 @@ def filter_candidates_by_card_size(
             return candidates
         has_set_col = set_col in cols
 
-        mask: list[bool] = []
-        for _, row in candidates.iterrows():
-            sub_val = str(row.get(active_sub_col, "") or "")
-            set_val = str(row.get(set_col, "") or "").strip() if has_set_col else ""
-            if not set_val:
-                set_val = fallback_set
-            fam = classify_subset_size_family(sub_val, set_val)
-            mask.append(fam == eff)
+        sub_series = candidates[active_sub_col].astype(str)
+        if has_set_col:
+            set_series = candidates[set_col].astype(str)
+            sub_list = sub_series.tolist()
+            set_list = set_series.tolist()
+            fam_memo: dict[tuple[str, str], bool] = {}
+            mask = []
+            for sv, stv in zip(sub_list, set_list):
+                eff_st = stv.strip() or fallback_set
+                mk = (sv, eff_st)
+                hit = fam_memo.get(mk)
+                if hit is None:
+                    hit = classify_subset_size_family(sv, eff_st) == eff
+                    fam_memo[mk] = hit
+                mask.append(hit)
+        else:
+            fam_memo_s: dict[str, bool] = {}
+            mask = []
+            for sv in sub_series.tolist():
+                hit = fam_memo_s.get(sv)
+                if hit is None:
+                    hit = classify_subset_size_family(sv, fallback_set) == eff
+                    fam_memo_s[sv] = hit
+                mask.append(hit)
 
+        if all(mask):
+            return candidates
         if any(mask):
-            return candidates.loc[mask].copy()
+            filtered_df = candidates.loc[mask]
+            # Build/attach unscoped index eagerly only if caller needs it; avoid needless full-DF copy
+            return filtered_df
         return candidates
 
     # 2. Sequence of dicts or subset name strings

@@ -4610,8 +4610,93 @@ def preprocess_raw_scan_pair_for_batch(
 _COMMON_PRINT_RUN_DENOMS = {
     1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 15, 20, 25, 30, 35, 40, 45, 49, 50, 55, 60, 65, 70, 75, 76, 80, 85, 90, 99,
     100, 125, 149, 150, 175, 199, 200, 225, 249, 250, 275, 299, 300, 350, 399, 400, 499, 500, 599, 600, 750, 799,
-    999, 1000, 1999, 2020, 2021, 2022, 2023, 2024, 2025, 2026, 2027,
+    800, 999, 1000, 1999, 2020, 2021, 2022, 2023, 2024, 2025, 2026, 2027,
 }
+
+_SERIAL_DENOM_PARALLEL_HINTS: dict[str, tuple[str, ...]] = {
+    "2026": ("GOLD",),
+    "2025": ("GOLD",),
+    "2024": ("GOLD",),
+    "999": ("PURPLE", "BLUE", "GREEN", "AQUA", "REFRACTOR"),
+    "800": ("BLUE", "GREEN", "PURPLE", "FOIL"),
+    "799": ("PURPLE", "GREEN", "BLUE"),
+    "599": ("GREEN", "BLUE", "PURPLE"),
+    "499": ("GREEN", "REFRACTOR", "FOIL"),
+    "399": ("GREEN", "AQUA", "TEAL"),
+    "299": ("ORANGE", "PURPLE", "AQUA", "SPECKLE"),
+    "250": ("PURPLE", "AQUA", "PINK"),
+    "199": ("AQUA", "BLUE", "FUCHSIA", "MAGENTA"),
+    "175": ("TEAL", "AQUA", "PINK"),
+    "150": ("BLUE", "BLUE FOIL", "TRUE BLUE"),
+    "125": ("NEON GREEN", "AQUA", "WAVE"),
+    "99": ("GREEN", "VINTAGE STOCK", "GREEN FOIL"),
+    "76": ("INDEPENDENCE DAY",),
+    "75": ("75 YEARS OF TOPPS", "ROSE GOLD", "BLACK", "YELLOW"),
+    "50": ("GOLD", "GOLD FOIL", "MOTHER'S DAY", "MOTHERS DAY", "FATHER'S DAY", "FATHERS DAY", "PINK", "POWDER BLUE"),
+    "25": ("ORANGE", "ORANGE FOIL", "MEMORIAL DAY", "CAMO", "BROOKLYN"),
+    "15": ("PINK", "PURPLE", "BLACK"),
+    "10": ("BLACK", "RED", "CLEAR", "ACETATE"),
+    "5": ("RED", "RED FOIL"),
+    "1": ("PLATINUM", "SUPERFRACTOR", "FOILFRACTOR", "FIRST CARD", "PRINTING PLATE"),
+}
+
+
+def _narrow_parallels_by_serial_print_run(
+    set_name: str,
+    card_number: str,
+    valid_subsets: list[str],
+    detected_serial_denom: Optional[str],
+    print_run_map: Optional[dict] = None,
+) -> list[str]:
+    """
+    When a stamped serial denominator (e.g. `2025`, `2026`, `76`, `50`, `25`, `1`) is detected,
+    filters `valid_subsets` to parallels matching `Print_Run` (with Topps canonical print-run
+    name fallback such as `2025`/`2026` -> `Gold` when `Print_Run` is blank in the checklist).
+    """
+    det_sn = format_print_run(detected_serial_denom or "")
+    if not det_sn or not valid_subsets:
+        return list(valid_subsets or [])
+
+    pr_map = print_run_map or {}
+    n_cnum = norm(str(card_number or "").lstrip("#"))
+    raw_cnum = str(card_number or "").strip().lstrip("#")
+
+    exact_pr_matches: list[str] = []
+    for sub_c in valid_subsets:
+        if canonical_subset_key(sub_c, set_name) == "BASE":
+            continue
+        exp_pr = (
+            pr_map.get((set_name, sub_c, n_cnum))
+            or pr_map.get((set_name, sub_c, raw_cnum))
+            or ""
+        )
+        c_denom = _extract_subset_print_run_denom(sub_c, exp_pr)
+        if c_denom and c_denom == det_sn:
+            exact_pr_matches.append(sub_c)
+    if exact_pr_matches:
+        return exact_pr_matches
+
+    hint_kws = _SERIAL_DENOM_PARALLEL_HINTS.get(det_sn, ())
+    if hint_kws:
+        kw_matches: list[str] = []
+        for sub_c in valid_subsets:
+            if canonical_subset_key(sub_c, set_name) == "BASE":
+                continue
+            sub_up = str(sub_c or "").strip().upper()
+            # Avoid matching `Golden Mirror` when `/2025` or `/2026` `Gold` is stamped
+            if det_sn in ("2024", "2025", "2026") and "GOLDEN MIRROR" in sub_up:
+                continue
+            if any(kw in sub_up for kw in hint_kws):
+                kw_matches.append(sub_c)
+        if kw_matches:
+            # Prefer exact `"Gold"` for `/2025` & `/2026` if present alongside `"Gold Foil"`
+            if det_sn in ("2024", "2025", "2026"):
+                exact_gold = [s for s in kw_matches if s.strip().upper() in ("GOLD", "GOLD BORDER")]
+                if exact_gold:
+                    return exact_gold
+            return kw_matches
+
+    return [s for s in valid_subsets if canonical_subset_key(s, set_name) != "BASE"] or list(valid_subsets)
 
 
 def _extract_subset_print_run_denom(subset_name: str, expected_pr: str = "") -> str:
@@ -4657,9 +4742,9 @@ def _parse_serial_denominator_from_lines(lines: list[str]) -> Optional[str]:
         # Reject month/day pairs (e.g. 3/11, 03/11, 5/14) regardless of zero-padding unless denominator is a known hobby print run
         if 1 <= num <= 12 and 1 <= den <= 31 and den not in (1, 5, 10, 15, 25):
             continue
-        # Allow Gold year-numbered stamps (e.g. 0412/2026, 1845/2026) while rejecting 4/2026 date fragments
+        # Allow Gold year-numbered stamps (e.g. 0412/2026, 42/2025, 1845/2026) while rejecting 4/2026 month/year fragments
         if den in (2020, 2021, 2022, 2023, 2024, 2025, 2026, 2027):
-            if len(raw_num) >= 3 or (len(raw_num) == 4 and raw_num.startswith("0")):
+            if len(raw_num) >= 3 or raw_num.startswith("0") or num >= 13:
                 return str(den)
             continue
         if den in _COMMON_PRINT_RUN_DENOMS or (den >= 32 and len(raw_num) == len(raw_den) and raw_num.startswith("0")):
@@ -4988,6 +5073,27 @@ def filter_checklist_by_sport(df: pd.DataFrame, detected_sport: Optional[str]) -
     canon_det = _canon_sport(detected_sport)
     if df is None or df.empty or not canon_det or "Set" not in df.columns:
         return df
+    try:
+        from Core.scope_filters import lookup_cached_unscoped_index
+
+        u_idx = lookup_cached_unscoped_index(df)
+        if u_idx is not None and u_idx.get("unscoped_root_checklist_df") is df:
+            sp_cache = u_idx.setdefault("_sport_df_cache", {})
+            if canon_det in sp_cache:
+                return sp_cache[canon_det]
+            sp_idxs = u_idx.get("by_sport_indices", {}).get(canon_det)
+            if sp_idxs is not None and 0 < len(sp_idxs) < len(df):
+                sub_sp = df.iloc[sp_idxs]
+                try:
+                    sub_sp.attrs["_sanitized_clean"] = True
+                except Exception:
+                    pass
+                sp_cache[canon_det] = sub_sp
+                return sub_sp
+            sp_cache[canon_det] = df
+            return df
+    except Exception:
+        pass
     unique_sets = df["Set"].unique()
     allowed_sets = {
         s for s in unique_sets if (_infer_set_sport(str(s)) in (None, canon_det))
@@ -5018,6 +5124,15 @@ def partition_checklist_by_recency_tiers(df: pd.DataFrame) -> list[tuple[str, pd
     """
     if df is None or df.empty or "Set" not in df.columns:
         return [("all", df)]
+
+    try:
+        from Core.scope_filters import lookup_cached_unscoped_index
+
+        u_idx = lookup_cached_unscoped_index(df)
+        if u_idx is not None and u_idx.get("unscoped_root_checklist_df") is df:
+            return list(u_idx["recency_tiers"])
+    except Exception:
+        pass
 
     unique_sets = df["Set"].unique()
     set_years = {s: extract_set_year(str(s)) for s in unique_sets}
@@ -5162,16 +5277,35 @@ def is_quarantined_placeholder_player(player_val: Any) -> bool:
 
 
 def sanitize_checklist_df(df: pd.DataFrame) -> pd.DataFrame:
-    """Quarantines/removes rows with blank or placeholder `Player` / `Player_Name` values."""
+    """Quarantines/removes rows with blank or placeholder `Player` / `Player_Name` values (O(1) on cached root DFs)."""
     if df is None or df.empty:
         return df
+    if getattr(df, "attrs", {}).get("_sanitized_clean"):
+        return df
+    if len(df) >= 500:
+        try:
+            from Core.scope_filters import get_or_build_unscoped_checklist_index
+
+            u_idx = get_or_build_unscoped_checklist_index(df)
+            return u_idx["unscoped_root_checklist_df"]
+        except Exception:
+            pass
     p_col = "Player" if "Player" in df.columns else ("Player_Name" if "Player_Name" in df.columns else None)
     if p_col is None:
         return df
     valid_mask = ~df[p_col].map(is_quarantined_placeholder_player)
     if bool(valid_mask.all()):
+        try:
+            df.attrs["_sanitized_clean"] = True
+        except Exception:
+            pass
         return df
-    return df[valid_mask].copy()
+    cleaned = df[valid_mask].copy()
+    try:
+        cleaned.attrs["_sanitized_clean"] = True
+    except Exception:
+        pass
+    return cleaned
 
 
 def _parse_row_attr_tags(row: Any) -> set[str]:
@@ -5258,7 +5392,7 @@ def _ocr_has_autograph_signal(full_blob: str) -> bool:
 
 def _is_autograph_subset(subset_name: str, card_attributes: str = "") -> bool:
     u = f" {str(subset_name or '').upper()} "
-    if any(k in u for k in ("AUTOGRAPH", "AUTO ", "AUTOS", "SIGNATURE", "SIGNED", "INK")):
+    if any(k in u for k in ("AUTOGRAPH", "AUTO ", "AUTOS", "SIGNATURE", "SIGNED", " INK")):
         return True
     attrs_up = f" {str(card_attributes or '').upper()} "
     return bool(re.search(r"\bAU\b", attrs_up))
@@ -5365,7 +5499,7 @@ def _score_normalized_single_player_fuzzy(
 
 
 def _score_candidates(
-    cand_df: pd.DataFrame,
+    cand_df: Any,
     cnum_candidates: set[str],
     series_badge_cnums: set[str],
     header_corner_cnums: set[str],
@@ -5388,12 +5522,17 @@ def _score_candidates(
     has_auto_ocr = _ocr_has_autograph_signal(full_blob)
     canon_det_sport = _canon_sport(detected_sport) if detected_sport else _canon_sport(_detect_sport_from_ocr(full_blob))
 
-    for _, row in cand_df.iterrows():
+    if isinstance(cand_df, list):
+        row_iter = cand_df
+    else:
+        row_iter = (r for _, r in cand_df.iterrows())
+
+    for row in row_iter:
         raw_player_str = str(row.get("Player", row.get("Player_Name", "")) or "").strip()
-        if is_quarantined_placeholder_player(raw_player_str):
+        if "_pos" not in row and is_quarantined_placeholder_player(raw_player_str):
             continue
 
-        set_sport = _infer_set_sport(str(row.get("Set", "")))
+        set_sport = row.get("_set_sport") if "_set_sport" in row else _infer_set_sport(str(row.get("Set", "")))
         if canon_det_sport and set_sport and set_sport != canon_det_sport:
             continue
 
@@ -5799,6 +5938,173 @@ def match_card_identity(
         )
     )
 
+    # Fast O(1) Dict-Index Narrowing for large/unscoped checklists (>= 400 rows; <2ms instead of ~8s iterrows)
+    if len(sanitized_root) >= 400:
+        try:
+            from Core.scope_filters import get_or_build_unscoped_checklist_index
+
+            u_idx = get_or_build_unscoped_checklist_index(sanitized_root, cmp_code_map=CMP_SUBSET_HINTS)
+            u_root_df = u_idx["unscoped_root_checklist_df"]
+            rows_recs = u_idx["rows_records"]
+            by_cnum = u_idx["by_exact_card_num"]
+            by_ptok = u_idx["by_player_token"]
+            by_cmp = u_idx["by_cmp_code"]
+            by_set_k = u_idx["by_set_key"]
+
+            # 1. Resolve CMP code via O(1) index
+            cmp_code_eff = str(detected_cmp or "").strip().upper() or _extract_cmp_code_from_blob(full_blob)
+            cmp_entry = by_cmp.get(cmp_code_eff) if cmp_code_eff else None
+            if cmp_entry is None and cmp_code_eff:
+                cmp_hit_l = _cmp_lookup_code(cmp_code_eff)
+                if isinstance(cmp_hit_l, dict) and cmp_hit_l.get("set"):
+                    c_sk_l = canonical_set_key(str(cmp_hit_l["set"]).strip())
+                    if c_sk_l in by_set_k:
+                        cmp_entry = {
+                            "set": str(cmp_hit_l["set"]).strip(),
+                            "set_key": c_sk_l,
+                            "subset": str(cmp_hit_l.get("subset") or "").strip(),
+                            "row_indices": by_set_k[c_sk_l],
+                        }
+                        by_cmp[cmp_code_eff] = cmp_entry
+            if cmp_entry is None:
+                for h_code, (h_set, h_sub) in CMP_SUBSET_HINTS.items():
+                    if h_code in full_blob:
+                        h_sk = canonical_set_key(h_set)
+                        if h_sk in by_set_k:
+                            cmp_entry = {
+                                "set": h_set,
+                                "set_key": h_sk,
+                                "subset": h_sub,
+                                "row_indices": by_set_k[h_sk],
+                            }
+                        break
+
+            cmp_hint_sub_fast = (cmp_entry.get("subset") or None) if cmp_entry else None
+
+            # 2. Gather candidate row indices via O(1) card-number & player-token indexes
+            hit_positions: set[int] = set()
+            for cn_tok in cnum_candidates:
+                if cn_tok:
+                    for pos_i in by_cnum.get(cn_tok, ()):
+                        hit_positions.add(pos_i)
+
+            raw_ocr_up = strip_accents(" ".join(header_lines + full_lines + ricoh_lines)).upper()
+            ocr_words = set(re.findall(r"[A-Z0-9]{3,}", raw_ocr_up))
+            for w_tok in list(ocr_words):
+                for pos_i in by_ptok.get(w_tok, ()):
+                    hit_positions.add(pos_i)
+                if 7 <= len(w_tok) <= 32 and w_tok.isalpha():
+                    for sw_i in range(0, len(w_tok) - 4):
+                        for pos_i in by_ptok.get(w_tok[sw_i : sw_i + 5], ()):
+                            hit_positions.add(pos_i)
+
+            if cmp_entry is not None:
+                cmp_pos_set = set(cmp_entry["row_indices"])
+                narrow_cmp = [rows_recs[i] for i in sorted(hit_positions & cmp_pos_set)]
+                if not narrow_cmp:
+                    narrow_cmp = [rows_recs[i] for i in cmp_entry["row_indices"]]
+                b_rec, b_sc, b_rsn = _score_candidates(
+                    narrow_cmp,
+                    cnum_candidates,
+                    series_badge_cnums,
+                    header_corner_cnums,
+                    header_blob,
+                    full_blob,
+                    cmp_hint_sub_fast,
+                    is_series_one,
+                    is_series_two,
+                    is_leaders_card=is_leaders_card,
+                    detected_sport=detected_sport,
+                    batch_dominant_set_key=batch_dominant_set_key,
+                )
+                if b_rec is not None and b_sc >= 60:
+                    return u_root_df.iloc[int(b_rec["_pos"])], b_sc, "+".join(b_rsn)
+
+            cand_recs_all = [rows_recs[i] for i in sorted(hit_positions)]
+            if not cand_recs_all:
+                return None, -1, ""
+
+            # Apply brand-keyword narrow filter (`Allen & Ginter`, `Stadium Club`, `Bowman`, `Formula 1`)
+            brand_kw = ""
+            exclude_ag = False
+            if "ALLENGINTER" in full_blob or "ALLENANDGINTER" in full_blob:
+                brand_kw = "ALLEN"
+            elif "STADIUMCLUB" in full_blob:
+                brand_kw = "STADIUM CLUB"
+            elif "BOWMAN" in full_blob:
+                brand_kw = "BOWMAN"
+            elif "FORMULA1" in full_blob or "FORMULAONE" in full_blob:
+                brand_kw = "F1"
+            elif "SERIESONE" in full_blob or "SERIESTWO" in full_blob:
+                exclude_ag = True
+
+            def _filter_brand(recs_in: list[dict]) -> list[dict]:
+                if brand_kw == "F1":
+                    out_b = [r for r in recs_in if ("FORMULA 1" in r["Set"].upper() or "F1" in r["Set"].upper())]
+                    return out_b if out_b else recs_in
+                if brand_kw:
+                    out_b = [r for r in recs_in if brand_kw in r["Set"].upper()]
+                    return out_b if out_b else recs_in
+                if exclude_ag:
+                    out_b = [r for r in recs_in if "ALLEN" not in r["Set"].upper()]
+                    return out_b if out_b else recs_in
+                return recs_in
+
+            primary_recs = _filter_brand(cand_recs_all)
+            b_rec, b_sc, b_rsn = _score_candidates(
+                primary_recs,
+                cnum_candidates,
+                series_badge_cnums,
+                header_corner_cnums,
+                header_blob,
+                full_blob,
+                cmp_hint_sub_fast,
+                is_series_one,
+                is_series_two,
+                is_leaders_card=is_leaders_card,
+                detected_sport=detected_sport,
+                batch_dominant_set_key=batch_dominant_set_key,
+            )
+            if b_sc < 60 and len(primary_recs) < len(cand_recs_all):
+                fb_rec, fb_sc, fb_rsn = _score_candidates(
+                    cand_recs_all,
+                    cnum_candidates,
+                    series_badge_cnums,
+                    header_corner_cnums,
+                    header_blob,
+                    full_blob,
+                    cmp_hint_sub_fast,
+                    is_series_one,
+                    is_series_two,
+                    is_leaders_card=is_leaders_card,
+                    detected_sport=detected_sport,
+                    batch_dominant_set_key=batch_dominant_set_key,
+                )
+                if fb_sc > b_sc:
+                    b_rec, b_sc, b_rsn = fb_rec, fb_sc, fb_rsn
+            if b_sc < 60 and detected_sport:
+                fb_all_rec, fb_all_sc, fb_all_rsn = _score_candidates(
+                    cand_recs_all,
+                    cnum_candidates,
+                    series_badge_cnums,
+                    header_corner_cnums,
+                    header_blob,
+                    full_blob,
+                    cmp_hint_sub_fast,
+                    is_series_one,
+                    is_series_two,
+                    is_leaders_card=is_leaders_card,
+                    detected_sport=None,
+                    batch_dominant_set_key=batch_dominant_set_key,
+                )
+                if fb_all_sc > b_sc:
+                    b_rec, b_sc, b_rsn = fb_all_rec, fb_all_sc, fb_all_rsn
+            if b_rec is None:
+                return None, -1, ""
+            return u_root_df.iloc[int(b_rec["_pos"])], b_sc, "+".join(b_rsn)
+        except Exception:
+            pass
+
     cand_df, _, cmp_hint_subset = _dynamic_filter_candidate_sets(
         full_blob,
         sanitized_root,
@@ -5955,7 +6261,7 @@ _VARIATION_OR_ERROR_KEYWORDS = (
 )
 _RELIC_OR_AUTO_KEYWORDS = (
     "RELIC", "MATERIAL", "JERSEY", "PATCH", "SWATCH", "BAT ", "MEMORABILIA",
-    "AUTOGRAPH", "AUTO ", "AUTOS", "SIGNATURE", "SIGNED", "INK", "CUT SIG", "BOOKLET",
+    "AUTOGRAPH", "AUTO ", "AUTOS", "SIGNATURE", "SIGNED", " INK", "CUT SIG", "BOOKLET",
 )
 _RELIC_AUTO_BACK_OCR_TOKENS = (
     "GAMEUSED", "MEMORABILIA", "PLAYERWORN", "AUTHENTICRELIC", "RELIC",
@@ -6753,36 +7059,53 @@ def _extract_border_ring_color_stats(
     img: Image.Image | np.ndarray,
     card_box: Optional[tuple[int, int, int, int]] = None,
     already_cropped: bool = False,
+    holder_type: str = "auto",
 ) -> dict:
     """
-    Samples the outer 5%-14% perimeter ring of the inner-cropped card in HSV & Lab color space
-    to characterize border color/chroma independently of the center player photo.
+    Isolates the inner physical card first (stripping clear plastic toploader / penny-sleeve margins)
+    and samples the outer 3%-9% physical card border ring in HSV & CIELAB space, plus LAB/HSV
+    histograms, metallic foil specular variance, refractor rainbow dispersion, and crackle/diamante texture.
     """
-    crop_rgb = _coerce_id_crop_rgb(img) if already_cropped else _crop_inner_card_for_id(img, card_box=card_box)
-    if crop_rgb is None or crop_rgb.size == 0:
+    raw_crop_rgb = _coerce_id_crop_rgb(img) if already_cropped else _crop_inner_card_for_id(img, card_box=card_box)
+    if raw_crop_rgb is None or raw_crop_rgb.size == 0:
         return {
             "mean_h": 0.0, "mean_s": 0.0, "p75_s": 0.0, "mean_v": 0.0,
             "mean_l": 225.0, "mean_a": 128.0, "mean_b": 128.0,
             "mean_chroma": 0.0, "lab_vec": np.array([225.0, 128.0, 128.0], dtype=np.float32),
+            "lab_hist_vec": np.zeros(76, dtype=np.float32),
+            "foil_specular": 0.0, "holo_dispersion": 0.0, "crackle_texture": 0.0,
+            "holder_stripped": False,
             "dominant_color": "neutral",
         }
+
+    try:
+        from Core.neural_vision import strip_holder_glare_to_inner_card
+
+        crop_rgb, holder_stripped = strip_holder_glare_to_inner_card(raw_crop_rgb, holder_hint=holder_type)
+    except Exception:
+        crop_rgb, holder_stripped = raw_crop_rgb, False
 
     h_c, w_c = crop_rgb.shape[:2]
     target_wh = (280, 200) if w_c > h_c else (200, 280)
     sm = cv2.resize(crop_rgb, target_wh, interpolation=cv2.INTER_AREA)
     sh, sw = sm.shape[:2]
 
-    o_y = max(2, int(round(sh * 0.05)))
-    o_x = max(2, int(round(sw * 0.05)))
-    i_y = max(o_y + 2, int(round(sh * 0.14)))
-    i_x = max(o_x + 2, int(round(sw * 0.14)))
+    # True physical card border ring: outer 3%-9% inside the isolated physical card quad
+    o_y = max(2, int(round(sh * 0.03)))
+    o_x = max(2, int(round(sw * 0.03)))
+    i_y = max(o_y + 2, int(round(sh * 0.09)))
+    i_x = max(o_x + 2, int(round(sw * 0.09)))
 
     ring_mask = np.zeros((sh, sw), dtype=bool)
     ring_mask[o_y : sh - o_y, o_x : sw - o_x] = True
     ring_mask[i_y : sh - i_y, i_x : sw - i_x] = False
+    ring_u8 = ring_mask.astype(np.uint8)
 
-    hsv = cv2.cvtColor(sm, cv2.COLOR_RGB2HSV).astype(np.float32)
-    lab = cv2.cvtColor(sm, cv2.COLOR_RGB2LAB).astype(np.float32)
+    hsv_u8 = cv2.cvtColor(sm, cv2.COLOR_RGB2HSV)
+    lab_u8 = cv2.cvtColor(sm, cv2.COLOR_RGB2LAB)
+    gray_f = cv2.cvtColor(sm, cv2.COLOR_RGB2GRAY).astype(np.float32)
+    hsv = hsv_u8.astype(np.float32)
+    lab = lab_u8.astype(np.float32)
 
     h_vals = hsv[:, :, 0][ring_mask]
     s_vals = hsv[:, :, 1][ring_mask]
@@ -6799,6 +7122,28 @@ def _extract_border_ring_color_stats(
     mean_b = float(np.mean(b_vals))
     chroma_vals = np.sqrt((a_vals - 128.0) ** 2 + (b_vals - 128.0) ** 2)
     mean_chroma = float(np.mean(chroma_vals))
+
+    # Normalized LAB + HSV border-ring histogram for direct Set Library parallel ref comparison
+    l_h = cv2.calcHist([lab_u8], [0], ring_u8, [12], [0, 256]).flatten()
+    a_h = cv2.calcHist([lab_u8], [1], ring_u8, [20], [0, 256]).flatten()
+    b_h = cv2.calcHist([lab_u8], [2], ring_u8, [20], [0, 256]).flatten()
+    hue_h = cv2.calcHist([hsv_u8], [0], ring_u8, [24], [0, 180]).flatten()
+    hist_cat = np.concatenate([l_h * 0.55, a_h * 1.35, b_h * 1.35, hue_h * 1.25]).astype(np.float32)
+    hn = float(np.linalg.norm(hist_cat))
+    lab_hist_vec = (hist_cat / hn) if hn > 1e-6 else hist_cat
+
+    # Metallic foil specular variance, refractor rainbow hue dispersion, & crackle/diamante texture
+    foil_specular = float(np.clip((float(np.percentile(v_vals, 95)) - float(np.percentile(v_vals, 50))) / 95.0, 0.0, 1.0))
+    hue_bins, _ = np.histogram(h_vals[s_vals >= 28.0], bins=18, range=(0.0, 180.0))
+    hue_tot = float(np.sum(hue_bins))
+    if hue_tot >= 12.0:
+        hp = hue_bins.astype(np.float32) / hue_tot
+        hp = hp[hp > 0.0]
+        holo_dispersion = float(-np.sum(hp * np.log2(hp)) / np.log2(18.0))
+    else:
+        holo_dispersion = 0.0
+    lap_ring = np.abs(cv2.Laplacian(gray_f, cv2.CV_32F, ksize=3))[ring_mask]
+    crackle_texture = float(np.clip(float(np.percentile(lap_ring, 90)) / 85.0, 0.0, 1.0)) if lap_ring.size else 0.0
 
     # Circular-safe hue mean weighted by saturation so low-sat pixels don't skew hue
     sat_w = np.maximum(s_vals, 1.0)
@@ -6835,6 +7180,11 @@ def _extract_border_ring_color_stats(
         "mean_b": round(mean_b, 2),
         "mean_chroma": round(mean_chroma, 2),
         "lab_vec": np.array([mean_l, mean_a, mean_b], dtype=np.float32),
+        "lab_hist_vec": lab_hist_vec,
+        "foil_specular": round(foil_specular, 4),
+        "holo_dispersion": round(holo_dispersion, 4),
+        "crackle_texture": round(crackle_texture, 4),
+        "holder_stripped": bool(holder_stripped),
         "dominant_color": dom_color,
     }
 
@@ -6887,11 +7237,19 @@ def score_border_ring_parallel(
         is_colored_border = bool(scan_st["mean_s"] >= 42.0 and scan_st["mean_chroma"] >= 18.0 and delta_e_vs_base >= 16.0)
 
     ring_sim: Optional[float] = None
+    hist_sim: Optional[float] = None
     if candidate_ref is not None:
         cand_st = _extract_border_ring_color_stats(candidate_ref, already_cropped=refs_already_cropped)
         de_cand = float(np.linalg.norm(scan_st["lab_vec"] - cand_st["lab_vec"]))
         sat_diff = abs(scan_st["mean_s"] - cand_st["mean_s"]) / 255.0
-        ring_sim = float(np.clip(1.0 - (de_cand / 95.0) - 0.25 * sat_diff, 0.0, 1.0))
+        de_sim = float(np.clip(1.0 - (de_cand / 95.0) - 0.25 * sat_diff, 0.0, 1.0))
+        q_hv = scan_st.get("lab_hist_vec")
+        r_hv = cand_st.get("lab_hist_vec")
+        if isinstance(q_hv, np.ndarray) and isinstance(r_hv, np.ndarray) and q_hv.shape == r_hv.shape and q_hv.size > 0:
+            hist_sim = float(np.clip(float(np.dot(q_hv, r_hv)), 0.0, 1.0))
+            ring_sim = float(np.clip(0.55 * de_sim + 0.45 * hist_sim, 0.0, 1.0))
+        else:
+            ring_sim = de_sim
 
     sub_up = str(subset_name or "Base").strip().upper()
     is_base = sub_up in ("", "BASE", "BASE SET") or sub_up.startswith("BASE ")
@@ -7686,7 +8044,24 @@ def _search_set_visually(
         return True
 
     # Determine allowed search sets (preferring `set_name` if valid, plus constrained sets in `clean_df`)
-    df_unique_sets = [str(s).strip() for s in clean_df["Set"].unique() if _set_passes_constraints(str(s).strip())]
+    _t4_u_idx = None
+    try:
+        from Core.scope_filters import lookup_cached_unscoped_index
+
+        _t4_u_idx = lookup_cached_unscoped_index(clean_df)
+    except Exception:
+        _t4_u_idx = None
+
+    if _t4_u_idx is not None and _t4_u_idx.get("unscoped_root_checklist_df") is clean_df:
+        seen_raw_sets: list[str] = []
+        for sk_u, idxs_u in _t4_u_idx.get("by_set_key", {}).items():
+            if idxs_u:
+                s_cand_u = str(_t4_u_idx["rows_records"][idxs_u[0]].get("Set") or "").strip()
+                if _set_passes_constraints(s_cand_u):
+                    seen_raw_sets.append(s_cand_u)
+        df_unique_sets = seen_raw_sets
+    else:
+        df_unique_sets = [str(s).strip() for s in clean_df["Set"].unique() if _set_passes_constraints(str(s).strip())]
     if not df_unique_sets:
         return None
     candidate_sets: list[str] = []
@@ -7947,17 +8322,28 @@ def _search_set_visually(
     if win_sim < min_vis or (margin < min_marg and win_sim < 0.88):
         return None
 
-    # Resolve winning card number back to checklist row within the winning set
+    # Resolve winning card number back to checklist row within the winning set (O(1) on indexed checklist)
     win_sk = str(win_item.get("set_key") or "")
-    hits_df = clean_df[
-        (clean_df["norm_cnum"] == win_item["n_cnum"])
-        & (clean_df["Set"].map(canonical_set_key) == win_sk)
-    ]
-    if hits_df.empty:
-        hits_df = clean_df[clean_df["norm_cnum"] == win_item["n_cnum"]]
-    if hits_df.empty:
-        return None
-    matched = hits_df.iloc[0]
+    matched = None
+    if _t4_u_idx is not None and _t4_u_idx.get("unscoped_root_checklist_df") is clean_df:
+        cnum_idxs = _t4_u_idx.get("by_exact_card_num", {}).get(win_item["n_cnum"], [])
+        recs_u = _t4_u_idx["rows_records"]
+        for ci_u in cnum_idxs:
+            if recs_u[ci_u].get("_set_key") == win_sk:
+                matched = clean_df.iloc[ci_u]
+                break
+        if matched is None and cnum_idxs:
+            matched = clean_df.iloc[cnum_idxs[0]]
+    if matched is None:
+        hits_df = clean_df[
+            (clean_df["norm_cnum"] == win_item["n_cnum"])
+            & (clean_df["Set"].map(canonical_set_key) == win_sk)
+        ]
+        if hits_df.empty:
+            hits_df = clean_df[clean_df["norm_cnum"] == win_item["n_cnum"]]
+        if hits_df.empty:
+            return None
+        matched = hits_df.iloc[0]
     s_final = str(matched["Set"]).strip()
     cn_final = str(matched["Card Number"]).strip().lstrip("#")
     plr_final = str(matched["Player"]).strip()
@@ -9278,13 +9664,35 @@ def identify_and_verify_card_pipeline(
     )
     ag_back_ocr = _analyze_ag_back_ocr_signals(ocr_bundle.get("full_lines", []))
 
-    # Sanitize poison-pill placeholder rows up front
-    clean_active_df = sanitize_checklist_df(active_root_df)
-    clean_full_df = (
-        sanitize_checklist_df(full_root_df)
-        if (full_root_df is not None and not full_root_df.empty)
-        else clean_active_df
-    )
+    # Sanitize poison-pill placeholder rows & attach O(1) unscoped index up front
+    _active_u_idx = None
+    if active_root_df is not None and len(active_root_df) >= 500:
+        try:
+            from Core.scope_filters import get_or_build_unscoped_checklist_index
+
+            _active_u_idx = get_or_build_unscoped_checklist_index(
+                active_root_df,
+                parallels_map=parallels_map,
+                print_run_map=print_run_map,
+                ordinary_roots=ordinary_roots,
+                cmp_code_map=CMP_SUBSET_HINTS,
+            )
+            clean_active_df = _active_u_idx["unscoped_root_checklist_df"]
+            if not parallels_map and _active_u_idx.get("parallels_map"):
+                parallels_map = _active_u_idx["parallels_map"]
+            if not print_run_map and _active_u_idx.get("print_run_map"):
+                print_run_map = _active_u_idx["print_run_map"]
+            if not ordinary_roots and _active_u_idx.get("ordinary_roots"):
+                ordinary_roots = _active_u_idx["ordinary_roots"]
+        except Exception:
+            clean_active_df = sanitize_checklist_df(active_root_df)
+    else:
+        clean_active_df = sanitize_checklist_df(active_root_df)
+
+    if full_root_df is not None and not full_root_df.empty and full_root_df is not active_root_df:
+        clean_full_df = sanitize_checklist_df(full_root_df)
+    else:
+        clean_full_df = clean_active_df
     base_parallels_map = full_parallels_map if full_parallels_map is not None else parallels_map
 
     # Detect Sport & Topps CMP code up front
@@ -9547,12 +9955,26 @@ def identify_and_verify_card_pipeline(
         if pool_df is None or pool_df.empty:
             return None, 0, "", None
 
+        def _slice_pool_by_set_key(df_in: pd.DataFrame, target_sk: str) -> pd.DataFrame:
+            if df_in is None or df_in.empty or not target_sk:
+                return pd.DataFrame()
+            try:
+                from Core.scope_filters import lookup_cached_unscoped_index
+
+                p_idx = lookup_cached_unscoped_index(df_in)
+                if p_idx is not None and p_idx.get("unscoped_root_checklist_df") is df_in:
+                    sk_idxs = p_idx.get("by_set_key", {}).get(target_sk)
+                    return df_in.iloc[sk_idxs] if sk_idxs else df_in.iloc[0:0]
+            except Exception:
+                pass
+            return df_in[df_in["Set"].astype(str).map(canonical_set_key) == target_sk]
+
         # 1. CMP Code Set Fast-Lock when CMP is already indexed
         if detected_cmp_code and learned_cmp_entry:
             cmp_set_k = canonical_set_key(str(learned_cmp_entry.get("set") or ""))
             cmp_conf_v = float(learned_cmp_entry.get("confidence", 0.0) or 0.0)
             if cmp_set_k and cmp_conf_v >= 0.65:
-                cmp_df = pool_df[pool_df["Set"].astype(str).map(canonical_set_key) == cmp_set_k]
+                cmp_df = _slice_pool_by_set_key(pool_df, cmp_set_k)
                 if not cmp_df.empty:
                     c_row, c_sc, c_rsn = match_card_identity(bundle_in, cmp_df)
                     if c_row is not None and c_sc >= 120:
@@ -9581,7 +10003,7 @@ def identify_and_verify_card_pipeline(
                 m_row, m_sc, m_rsn = match_card_identity(bundle_in, only_df)
                 if m_row is not None and batch_dom_set_key and m_sc < top_tier_thresh:
                     if canonical_set_key(str(m_row["Set"])) != batch_dom_set_key:
-                        dom_df = only_df[only_df["Set"].astype(str).map(canonical_set_key) == batch_dom_set_key]
+                        dom_df = _slice_pool_by_set_key(only_df, batch_dom_set_key)
                         if not dom_df.empty:
                             d_row, d_sc, d_rsn = match_card_identity(bundle_in, dom_df)
                             if d_row is not None and d_sc >= 95 and (d_sc + 12) > m_sc:
@@ -9608,7 +10030,7 @@ def identify_and_verify_card_pipeline(
                     continue
                 if batch_dom_set_key and t_sc < top_tier_thresh:
                     if canonical_set_key(str(t_row["Set"])) != batch_dom_set_key:
-                        dom_df = t_df[t_df["Set"].astype(str).map(canonical_set_key) == batch_dom_set_key]
+                        dom_df = _slice_pool_by_set_key(t_df, batch_dom_set_key)
                         if not dom_df.empty:
                             d_row, d_sc, d_rsn = match_card_identity(bundle_in, dom_df)
                             if d_row is not None and d_sc >= 95 and (d_sc + 12) > t_sc:
@@ -9729,34 +10151,85 @@ def identify_and_verify_card_pipeline(
                     if ck not in seen_keys:
                         seen_keys.add(ck)
                         rescue_cands.append((s_n, str(t_sub), cn_s, None))
+            # Also query disk-tolerant Set Library index for all parallel/subset refs on disk
             try:
-                same_num_df = cand_df[
-                    (cand_df["norm_cnum"] == n_cn)
-                    & (cand_df["Set"].astype(str).map(canonical_set_key) == s_key)
-                ]
-                for _, r_obj in same_num_df.iterrows():
-                    r_set, r_cn, _, _, _, r_subs = _unpack_row_from(r_obj, par_map_use, locked_set_use)
-                    for r_sub in (r_subs or ["Base"]):
-                        ck = (canonical_set_key(r_set), canonical_subset_key(r_sub, r_set), norm(r_cn))
-                        if ck not in seen_keys:
-                            seen_keys.add(ck)
-                            rescue_cands.append((r_set, str(r_sub), r_cn, r_obj))
+                for disk_v in collect_reference_variants_for_card(
+                    s_n, cn_s, template_catalog=template_catalog, reviewed_by_card=reviewed_by_card
+                ):
+                    dv_sub = str(disk_v.get("subset") or "Base").strip()
+                    for vs_opt in (v_subs or []):
+                        if _subset_tolerant_eq(dv_sub, vs_opt, s_n):
+                            dv_sub = vs_opt
+                            break
+                    ck_d = (s_key, canonical_subset_key(dv_sub, s_n), n_cn)
+                    if ck_d not in seen_keys:
+                        seen_keys.add(ck_d)
+                        rescue_cands.append((s_n, dv_sub, cn_s, None))
+            except Exception:
+                pass
+            try:
+                from Core.scope_filters import lookup_cached_unscoped_index
+
+                r_u_idx = lookup_cached_unscoped_index(cand_df)
+                if r_u_idx is not None and r_u_idx.get("unscoped_root_checklist_df") is cand_df:
+                    for c_pos in r_u_idx.get("by_exact_card_num", {}).get(n_cn, ()):
+                        r_rec = r_u_idx["rows_records"][c_pos]
+                        if r_rec.get("_set_key") == s_key:
+                            r_obj = cand_df.iloc[c_pos]
+                            r_set, r_cn, _, _, _, r_subs = _unpack_row_from(r_obj, par_map_use, locked_set_use)
+                            for r_sub in (r_subs or ["Base"]):
+                                ck = (canonical_set_key(r_set), canonical_subset_key(r_sub, r_set), norm(r_cn))
+                                if ck not in seen_keys:
+                                    seen_keys.add(ck)
+                                    rescue_cands.append((r_set, str(r_sub), r_cn, r_obj))
+                else:
+                    same_num_df = cand_df[
+                        (cand_df["norm_cnum"] == n_cn)
+                        & (cand_df["Set"].astype(str).map(canonical_set_key) == s_key)
+                    ]
+                    for _, r_obj in same_num_df.iterrows():
+                        r_set, r_cn, _, _, _, r_subs = _unpack_row_from(r_obj, par_map_use, locked_set_use)
+                        for r_sub in (r_subs or ["Base"]):
+                            ck = (canonical_set_key(r_set), canonical_subset_key(r_sub, r_set), norm(r_cn))
+                            if ck not in seen_keys:
+                                seen_keys.add(ck)
+                                rescue_cands.append((r_set, str(r_sub), r_cn, r_obj))
             except Exception:
                 pass
 
-        # (b) All inserts/subsets for the detected Player within active scope (capped at 20)
+        # (b) All inserts/subsets for the detected Player within active scope (capped at 20; O(1) on indexed DF)
         n_plr = norm(p_n)
         if n_plr and p_n != "Unknown Player" and len(n_plr) >= 3:
             try:
-                plr_col = "norm_player" if "norm_player" in cand_df.columns else "Player"
-                plr_df = cand_df[cand_df[plr_col].astype(str).map(norm) == n_plr] if plr_col == "Player" else cand_df[cand_df[plr_col] == n_plr]
-                for _, r_obj in plr_df.head(20).iterrows():
-                    r_set, r_cn, _, _, _, r_subs = _unpack_row_from(r_obj, par_map_use, locked_set_use)
-                    for r_sub in (r_subs or ["Base"])[:3]:
-                        ck = (canonical_set_key(r_set), canonical_subset_key(r_sub, r_set), norm(r_cn))
-                        if ck not in seen_keys:
-                            seen_keys.add(ck)
-                            rescue_cands.append((r_set, str(r_sub), r_cn, r_obj))
+                from Core.scope_filters import lookup_cached_unscoped_index
+
+                p_u_idx = lookup_cached_unscoped_index(cand_df)
+                if p_u_idx is not None and p_u_idx.get("unscoped_root_checklist_df") is cand_df:
+                    p_positions = p_u_idx.get("by_player_token", {}).get(n_plr, ())
+                    matched_p = 0
+                    for p_pos in p_positions:
+                        if p_u_idx["rows_records"][p_pos].get("norm_player") != n_plr:
+                            continue
+                        r_obj = cand_df.iloc[p_pos]
+                        r_set, r_cn, _, _, _, r_subs = _unpack_row_from(r_obj, par_map_use, locked_set_use)
+                        for r_sub in (r_subs or ["Base"])[:3]:
+                            ck = (canonical_set_key(r_set), canonical_subset_key(r_sub, r_set), norm(r_cn))
+                            if ck not in seen_keys:
+                                seen_keys.add(ck)
+                                rescue_cands.append((r_set, str(r_sub), r_cn, r_obj))
+                        matched_p += 1
+                        if matched_p >= 20:
+                            break
+                else:
+                    plr_col = "norm_player" if "norm_player" in cand_df.columns else "Player"
+                    plr_df = cand_df[cand_df[plr_col].astype(str).map(norm) == n_plr] if plr_col == "Player" else cand_df[cand_df[plr_col] == n_plr]
+                    for _, r_obj in plr_df.head(20).iterrows():
+                        r_set, r_cn, _, _, _, r_subs = _unpack_row_from(r_obj, par_map_use, locked_set_use)
+                        for r_sub in (r_subs or ["Base"])[:3]:
+                            ck = (canonical_set_key(r_set), canonical_subset_key(r_sub, r_set), norm(r_cn))
+                            if ck not in seen_keys:
+                                seen_keys.add(ck)
+                                rescue_cands.append((r_set, str(r_sub), r_cn, r_obj))
             except Exception:
                 pass
 
@@ -9802,7 +10275,30 @@ def identify_and_verify_card_pipeline(
                     cand_best_ver = ver180
                     cand_won_180 = True
 
-            if cand_best_sim >= 0.80 and (best_hit is None or cand_best_sim > best_hit["sim"]):
+            is_same_cnum_rescue = (canonical_set_key(c_set) == s_key and norm(c_cn) == n_cn)
+            if is_same_cnum_rescue and cand_best_sim > 0.0 and canonical_subset_key(c_sub, c_set) != "BASE":
+                try:
+                    fp_resc = str(cand_best_ver.get("front_abs") or "")
+                    if not fp_resc:
+                        r_tol_c = resolve_reference_card_tolerant(c_set, c_sub, c_cn, template_catalog=template_catalog)
+                        fp_resc = str((r_tol_c or {}).get("front_path") or "")
+                    if fp_resc and Path(fp_resc).exists():
+                        ref_arr_c = _get_cached_cand_ref_rgb(fp_resc)
+                        if ref_arr_c is not None:
+                            bdr_r = score_border_ring_parallel(
+                                scan_front_crop,
+                                subset_name=c_sub,
+                                candidate_ref=ref_arr_c,
+                                scan_already_cropped=True,
+                                refs_already_cropped=True,
+                            )
+                            if bdr_r.get("ring_sim") is not None:
+                                cand_best_sim = round(0.58 * cand_best_sim + 0.42 * float(bdr_r["ring_sim"]), 4)
+                            cand_best_sim = round(cand_best_sim + 0.35 * float(bdr_r.get("score_delta", 0.0)), 4)
+                except Exception:
+                    pass
+            req_rescue_sim = max(0.75, float(vis_confirm_thresh)) if is_same_cnum_rescue else 0.80
+            if cand_best_sim >= req_rescue_sim and (best_hit is None or cand_best_sim > best_hit["sim"]):
                 best_hit = {
                     "sim": cand_best_sim,
                     "ver": cand_best_ver,
@@ -9839,6 +10335,8 @@ def identify_and_verify_card_pipeline(
         m_back = ""
         orig_src = ""
         orig_back_abs = ""
+        rescued_subset = ""
+        base_tested_sim = 0.0
         t3_conf = False
         t4_conf = False
         t3_locked_same = False
@@ -9852,10 +10350,41 @@ def identify_and_verify_card_pipeline(
                 t1_ver = _cached_verify(s_n, t1_sub_chk, cn_s, allow_180_flip=True)
                 if t1_ver.get("has_ref"):
                     id_sim = float(t1_ver["sim"])
+                    base_tested_sim = id_sim
                     m_front = t1_ver.get("front_rel", "")
                     m_back = t1_ver.get("back_rel", "")
                     orig_src = str(t1_ver.get("origin_source") or t1_ver.get("source") or "")
                     orig_back_abs = str(t1_ver.get("back_abs") or "")
+                # If [Base] visual similarity is depressed on a strong T1 OCR hit, probe same-card parallel refs
+                if not locked_sub_use and (not t1_ver.get("has_ref") or id_sim < t1_low_vis_flag):
+                    t1_rescue = _try_same_number_and_player_visual_rescue(
+                        s_n=s_n,
+                        tested_sub=t1_sub_chk,
+                        cn_s=cn_s,
+                        p_n=p_n,
+                        v_subs=v_subs,
+                        cand_df=cand_df,
+                        par_map_use=par_map_use,
+                        locked_set_use=locked_set_use,
+                    )
+                    if t1_rescue is not None and float(t1_rescue["sim"]) >= max(vis_confirm_thresh, id_sim + 0.03):
+                        if t1_rescue.get("won_180"):
+                            _apply_front_180_flip()
+                        if t1_rescue.get("row") is not None:
+                            cur_row = t1_rescue["row"]
+                            s_n, cn_s, p_n, t_n, a_s, v_subs = _unpack_row_from(cur_row, par_map_use, locked_set_use)
+                        r_sub_t1 = str(t1_rescue.get("subset") or "").strip()
+                        if r_sub_t1 and r_sub_t1 not in v_subs:
+                            v_subs = [r_sub_t1] + list(v_subs)
+                        if r_sub_t1 and canonical_subset_key(r_sub_t1, s_n) != "BASE":
+                            rescued_subset = r_sub_t1
+                        r_ver_t1 = t1_rescue["ver"]
+                        id_sim = float(t1_rescue["sim"])
+                        m_front = r_ver_t1.get("front_rel", "") or m_front
+                        m_back = r_ver_t1.get("back_rel", "") or m_back
+                        orig_src = str(r_ver_t1.get("origin_source") or r_ver_t1.get("source") or "Tier1_ParallelRescue")
+                        orig_back_abs = str(r_ver_t1.get("back_abs") or "")
+                        cur_reasons = f"{cur_reasons}+T1_ParallelRescue({r_sub_t1}:{id_sim:.2f})".strip("+")
             dt_12 = time.perf_counter() - t_12_0
             phase_timings["t1_t2"] = round(phase_timings["t1_t2"] + dt_12, 3)
             phase_timings["t1_t2_s"] = round(phase_timings["t1_t2_s"] + dt_12, 6)
@@ -9868,6 +10397,7 @@ def identify_and_verify_card_pipeline(
 
             if t2_ver.get("has_ref"):
                 id_sim = float(t2_ver.get("sim", 0.0))
+                base_tested_sim = id_sim
                 m_front = t2_ver.get("front_rel", "") or m_front
                 m_back = t2_ver.get("back_rel", "") or m_back
                 orig_src = str(t2_ver.get("origin_source") or t2_ver.get("source") or "")
@@ -9880,7 +10410,7 @@ def identify_and_verify_card_pipeline(
                     log_cb(f"    🔵 [Tier 2 Visual Confirm] #{cn_s} {p_n} (OCR {cur_score} -> Vis {id_sim:.3f} via {t2_ver.get('source','')})")
             else:
                 rescue_hit = None
-                if float(t2_ver.get("sim", 0.0)) < 0.72:
+                if float(t2_ver.get("sim", 0.0)) < vis_confirm_thresh:
                     rescue_hit = _try_same_number_and_player_visual_rescue(
                         s_n=s_n,
                         tested_sub=t2_sub_chk,
@@ -9900,9 +10430,11 @@ def identify_and_verify_card_pipeline(
                     else:
                         s_n = rescue_hit["set"]
                         cn_s = rescue_hit["cnum"]
-                    r_sub = rescue_hit["subset"]
+                    r_sub = str(rescue_hit.get("subset") or "").strip()
                     if r_sub and r_sub not in v_subs:
                         v_subs = [r_sub] + list(v_subs)
+                    if r_sub and canonical_subset_key(r_sub, s_n) != "BASE":
+                        rescued_subset = r_sub
                     r_ver = rescue_hit["ver"]
                     id_sim = float(rescue_hit["sim"])
                     m_front = r_ver.get("front_rel", "") or m_front
@@ -10053,6 +10585,11 @@ def identify_and_verify_card_pipeline(
                             t_n = t4_res["Team"]
                             a_s = t4_res["Attributes"]
                             v_subs = t4_res["valid_subsets"]
+                            t4_sub_hit = str(t4_res.get("Subset") or "").strip()
+                            if t4_sub_hit and canonical_subset_key(t4_sub_hit, s_n) != "BASE":
+                                rescued_subset = t4_sub_hit
+                                if t4_sub_hit not in v_subs:
+                                    v_subs = [t4_sub_hit] + list(v_subs)
                             id_sim = float(t4_res["sim"])
                             m_front = t4_res.get("front_rel", "")
                             m_back = t4_res.get("back_rel", "")
@@ -10085,6 +10622,8 @@ def identify_and_verify_card_pipeline(
             "team_name": t_n,
             "attr_str": a_s,
             "valid_subsets": v_subs,
+            "rescued_subset": rescued_subset,
+            "base_tested_sim": base_tested_sim,
             "ocr_score": cur_score,
             "ocr_reasons": cur_reasons,
             "tier_tag": t_tag,
@@ -10191,6 +10730,8 @@ def identify_and_verify_card_pipeline(
     origin_back_abs = active_pass["origin_back_abs"]
     t3_confirmed = bool(active_pass["t3_confirmed"])
     t4_confirmed = bool(active_pass["t4_confirmed"])
+    rescued_subset = str(active_pass.get("rescued_subset") or "").strip()
+    base_tested_sim_val = float(active_pass.get("base_tested_sim", 0.0) or 0.0)
     top3_str = ""
     is_ambig = False
     t5_skip_reason = "confirmed_prior_tier"
@@ -10203,7 +10744,7 @@ def identify_and_verify_card_pipeline(
     # TIER 5: Still Unconfirmed -> CardSightAI Fallback (never blocked by `t3_same_card_locked`!)
     is_prior_confirmed = (
         tier_tag == "T1_OCR_Lock"
-        or str(tier_tag).startswith("T2_VisualConfirmed")
+        or str(tier_tag).startswith("T2_Visual")
         or t3_confirmed
         or t4_confirmed
     )
@@ -10296,6 +10837,14 @@ def identify_and_verify_card_pipeline(
         if eff_locked_sub:
             chosen_sub = eff_locked_sub
             top3_str = f"{eff_locked_sub}(PreSelected)"
+        elif rescued_subset and canonical_subset_key(rescued_subset, set_name) != "BASE":
+            # Preserve visual-rescue subset/parallel hit (`[Chrome Refractor]`, `[Pink]`, `[Crackle]`, etc.)
+            chosen_sub = rescued_subset
+            if rescued_subset not in valid_subsets:
+                valid_subsets = [rescued_subset] + list(valid_subsets)
+            parallel_conf = round(float(confirmed_vis_sim), 4) if confirmed_vis_sim > 0 else None
+            top3_str = f"{rescued_subset}({confirmed_vis_sim:.3f} [VisualRescue])"
+            mf_src_lbl = "VisualRescue"
         else:
             (
                 chosen_sub,
@@ -10337,6 +10886,19 @@ def identify_and_verify_card_pipeline(
             if mb_rel:
                 matched_tmpl_back = mb_rel
 
+        # Hydrate any Set Library parallel reference images on disk for `(Set, Card_Number)` into `valid_subsets`
+        disk_parallel_refs = collect_reference_variants_for_card(
+            set_name, cnum_str, template_catalog=template_catalog, reviewed_by_card=reviewed_by_card
+        ) if (set_name and cnum_str and cnum_str != "0") else []
+        if disk_parallel_refs and not has_explicit_scope:
+            existing_canons = {canonical_subset_key(vs_e, set_name) for vs_e in valid_subsets}
+            for dv_r in disk_parallel_refs:
+                dv_sub_r = str(dv_r.get("subset") or "").strip()
+                if dv_sub_r and canonical_subset_key(dv_sub_r, set_name) not in existing_canons:
+                    if not any(_subset_tolerant_eq(dv_sub_r, vs_e, set_name) for vs_e in valid_subsets):
+                        valid_subsets.append(dv_sub_r)
+                        existing_canons.add(canonical_subset_key(dv_sub_r, set_name))
+
         has_base_in_valid = any(canonical_subset_key(s, set_name) == "BASE" for s in (valid_subsets or []))
         is_insert_family_card = not has_base_in_valid
         canon_ins_root_card: Optional[str] = None
@@ -10373,11 +10935,20 @@ def identify_and_verify_card_pipeline(
             else {"is_colored_border": False}
         )
 
-        # Check Back & existing Front OCR for stamped serial numbers BEFORE deciding parallel tournament
+        # Check ALL Back & Front OCR tokens for stamped serial numbers BEFORE deciding parallel tournament
+        all_front_ocr_lines = (
+            list(working_ocr_bundle.get("header_norm") or [])
+            + list(working_ocr_bundle.get("header_inv") or [])
+            + list(working_ocr_bundle.get("corner_zoom") or [])
+        )
+        all_back_ocr_lines = (
+            list(working_ocr_bundle.get("full_lines") or [])
+            + list(working_ocr_bundle.get("ricoh_0deg") or [])
+        )
         pre_sn_denom = stamped_pr or extract_stamped_serial_print_run(
             front_img,
-            working_ocr_bundle.get("full_lines", []),
-            front_ocr_lines=working_ocr_bundle.get("header_norm", []),
+            all_back_ocr_lines,
+            front_ocr_lines=all_front_ocr_lines,
             scan_front_for_stamp=False,
         )
         has_numbered_valid_sub = any(
@@ -10390,28 +10961,45 @@ def identify_and_verify_card_pipeline(
                 )
             )
             for s_chk in (valid_subsets or [])
-        )
+        ) or any(s_chk.strip().upper() == "GOLD" for s_chk in (valid_subsets or []))
 
+        has_parallel_variants = (len(valid_subsets) > 1) or (len(disk_parallel_refs) > 1)
+        is_tier2_matched = str(tier_tag).startswith("T2_") or t3_confirmed or t4_confirmed
+
+        # NEVER skip parallel detection whenever `(Set, Card_Number)` has parallel variants AND
+        # (`OCR >= 150` OR Tier-2 matched)—even in Stage-1 Fast ID and even when `vis_sim < 0.75`!
         should_run_par_verify = (
             len(valid_subsets) >= 1
+            and not bool(eff_locked_sub)
             and (
-                is_non_root_card
-                or bool(bdr_probe.get("is_colored_border") and len(valid_subsets) > 1)
-                or bool(pre_sn_denom and has_numbered_valid_sub)
+                (has_parallel_variants and (ocr_score >= 150 or is_tier2_matched))
+                or is_non_root_card
+                or bool(rescued_subset)
+                or bool(bdr_probe.get("is_colored_border") and has_parallel_variants)
+                or bool(pre_sn_denom)
                 or (card_geom["is_mini"] and has_mini_or_ag_subs)
                 or (has_mini_or_ag_subs and (ag_back_ocr["has_ag_ad_text"] or ag_back_ocr["has_brooklyn_text"]))
             )
         )
 
         effective_stamped_pr = pre_sn_denom
-        if should_run_par_verify and not effective_stamped_pr and has_numbered_valid_sub:
+        if (
+            should_run_par_verify
+            and not effective_stamped_pr
+            and has_numbered_valid_sub
+            and (
+                bdr_probe.get("is_colored_border")
+                or (0.0 < confirmed_vis_sim < t1_low_vis_flag)
+                or parallel_heavy_mode
+            )
+        ):
             effective_stamped_pr = extract_stamped_serial_print_run(
-                front_img, working_ocr_bundle.get("full_lines", []), scan_front_for_stamp=True
+                front_img, all_back_ocr_lines, front_ocr_lines=all_front_ocr_lines, scan_front_for_stamp=True
             )
 
         par_res = None
         if should_run_par_verify:
-            par_res = verify_and_correct_parallel_match(
+            par_res = detect_parallel_variant(
                 front_img=front_img,
                 front_box=front_box,
                 back_img=back_oriented,
@@ -10426,6 +11014,8 @@ def identify_and_verify_card_pipeline(
                 reviewed_parallels=reviewed_parallels,
                 parallel_heavy_mode=parallel_heavy_mode,
                 back_ocr_blob=back_ocr_blob,
+                front_ocr_lines=all_front_ocr_lines,
+                back_ocr_lines=all_back_ocr_lines,
                 print_run_map=print_run_map,
                 detected_serial_denom=effective_stamped_pr,
                 card_attributes=attr_str,
@@ -10435,10 +11025,14 @@ def identify_and_verify_card_pipeline(
                 back_id_crop_img=scan_back_crop,
                 card_size_override=card_size_override,
                 batch_dominant_subset_canon=batch_dom_sub_canon,
+                rescued_subset=rescued_subset,
+                rescued_sim=confirmed_vis_sim if rescued_subset else 0.0,
+                base_vis_sim=base_tested_sim_val if base_tested_sim_val > 0 else confirmed_vis_sim,
+                vis_confirm_thresh=vis_confirm_thresh,
+                disk_parallel_refs=disk_parallel_refs,
             )
 
             # Escape Hatch for stray excluded-Base cards inside a parallel-only set scope
-            # (e.g. Stadium Club `exclude_card_types: ["Base"]` stack containing a stray plain Base card!)
             full_card_subs = list(
                 base_parallels_map.get((set_name, norm(cnum_str), norm(player_name)))
                 or base_parallels_map.get((set_name, cnum_str, player_name))
@@ -10466,7 +11060,7 @@ def identify_and_verify_card_pipeline(
                     review_reasons.insert(0, "outside_scope_filter")
                 if allow_scope_escape_hatch:
                     valid_subsets = full_card_subs
-                    par_res = verify_and_correct_parallel_match(
+                    par_res = detect_parallel_variant(
                         front_img=front_img,
                         front_box=front_box,
                         back_img=back_oriented,
@@ -10481,6 +11075,8 @@ def identify_and_verify_card_pipeline(
                         reviewed_parallels=reviewed_parallels,
                         parallel_heavy_mode=parallel_heavy_mode,
                         back_ocr_blob=back_ocr_blob,
+                        front_ocr_lines=all_front_ocr_lines,
+                        back_ocr_lines=all_back_ocr_lines,
                         print_run_map=print_run_map,
                         detected_serial_denom=effective_stamped_pr,
                         card_attributes=attr_str,
@@ -10490,11 +11086,18 @@ def identify_and_verify_card_pipeline(
                         back_id_crop_img=scan_back_crop,
                         card_size_override=card_size_override,
                         batch_dominant_subset_canon=batch_dom_sub_canon,
+                        vis_confirm_thresh=vis_confirm_thresh,
                     )
 
             chosen_sub = par_res["subset"]
             if par_res["score"] > 0:
                 parallel_conf = round(float(par_res["score"]), 4)
+            if float(par_res.get("lifted_vis_sim") or 0.0) > confirmed_vis_sim:
+                confirmed_vis_sim = float(par_res["lifted_vis_sim"])
+            if par_res.get("clear_low_vis_sim"):
+                review_reasons = [r for r in review_reasons if r not in ("low_vis_sim", "tier3_reread")]
+                if not review_reasons and not outside_scope_filter:
+                    force_needs_review = False
             top3_str = par_res["top3_str"]
             if par_res["front_rel"]:
                 matched_tmpl_front = par_res["front_rel"]
@@ -10512,10 +11115,14 @@ def identify_and_verify_card_pipeline(
                 is_ambig = True
                 force_needs_review = True
                 review_reasons.append("parallel_ambiguous")
-            elif is_chosen_root and not force_needs_review:
+            elif not par_res["is_ambiguous"] and not outside_scope_filter and (
+                is_chosen_root or par_res.get("clear_low_vis_sim") or bool(rescued_subset)
+            ):
+                if not review_reasons:
+                    force_needs_review = False
                 is_ambig = False
         else:
-            is_confirmed_tier = (tier_tag == "T1_OCR_Lock") or str(tier_tag).startswith("T2_VisualConfirmed")
+            is_confirmed_tier = (tier_tag == "T1_OCR_Lock") or str(tier_tag).startswith("T2_Visual")
             is_chosen_root = (
                 canonical_subset_key(chosen_sub, set_name) == "BASE"
                 or (
@@ -10540,10 +11147,16 @@ def identify_and_verify_card_pipeline(
     else:
         tmpl_sim = 0.0
 
-    is_confirmed_tier_final = (tier_tag == "T1_OCR_Lock") or str(tier_tag).startswith("T2_VisualConfirmed")
+    is_confirmed_tier_final = (tier_tag == "T1_OCR_Lock") or str(tier_tag).startswith("T2_Visual")
     is_final_base_or_ord = (
         canonical_subset_key(chosen_sub, set_name) == "BASE"
         or chosen_sub in (ordinary_roots or set())
+    )
+    is_confirmed_parallel_hit = bool(
+        not is_final_base_or_ord
+        and not is_ambig
+        and not outside_scope_filter
+        and id_vis_sim >= vis_confirm_thresh
     )
     if tier_tag == "T1_OCR_Lock":
         if 0.0 < id_vis_sim < t1_low_vis_flag:
@@ -10552,14 +11165,14 @@ def identify_and_verify_card_pipeline(
                 review_reasons.append("low_vis_sim")
             if "T1_LowVisWarn" not in ocr_reasons:
                 ocr_reasons = f"{ocr_reasons}+T1_LowVisWarn({id_vis_sim:.2f})"
-        elif is_final_base_or_ord and not is_ambig and not outside_scope_filter:
+        elif (is_final_base_or_ord or is_confirmed_parallel_hit) and not is_ambig and not outside_scope_filter:
             force_needs_review = False
-    elif is_confirmed_tier_final and is_final_base_or_ord and not is_ambig and not outside_scope_filter:
+    elif is_confirmed_tier_final and (is_final_base_or_ord or is_confirmed_parallel_hit) and not is_ambig and not outside_scope_filter:
         if id_vis_sim >= vis_confirm_thresh:
             force_needs_review = False
 
-    # Never leave a stale `low_vis_sim` flag if final `id_vis_sim` >= 0.75
-    if id_vis_sim >= t1_low_vis_flag and "low_vis_sim" in review_reasons:
+    # Never leave a stale `low_vis_sim` flag if final `id_vis_sim` >= confirm threshold
+    if id_vis_sim >= min(t1_low_vis_flag, vis_confirm_thresh) and "low_vis_sim" in review_reasons:
         review_reasons = [r for r in review_reasons if r != "low_vis_sim"]
 
     if is_ambig and "parallel_ambiguous" not in review_reasons and "unconfirmed" not in review_reasons:
@@ -10761,9 +11374,18 @@ def clear_reference_tolerant_index() -> None:
 
 
 def _scan_reference_dir_into_tolerant_index(set_dir: Path) -> None:
-    """mtime_ns-cached filename-only scan of one Reference_Library set folder (0 image decodes)."""
+    """mtime_ns-cached filename-only scan of one Reference_Library set folder + 1-level [Subset] subfolders (0 image decodes)."""
     try:
         mt = int(set_dir.stat().st_mtime_ns)
+        sub_dirs_to_scan: list[tuple[Optional[str], Path]] = [(None, set_dir)]
+        for child_p in set_dir.iterdir():
+            if child_p.is_dir() and not child_p.name.startswith("."):
+                sub_lbl = child_p.name.strip().strip("[]").replace("_", " ").strip()
+                sub_dirs_to_scan.append((sub_lbl or None, child_p))
+                try:
+                    mt ^= int(child_p.stat().st_mtime_ns)
+                except Exception:
+                    pass
     except Exception:
         return
     key = str(set_dir).lower()
@@ -10771,17 +11393,62 @@ def _scan_reference_dir_into_tolerant_index(set_dir: Path) -> None:
         if _REF_SCANNED_DIRS.get(key) == mt:
             return
     pairs: dict[tuple[str, str, str, str], dict] = {}
+    default_s_key = canonical_set_key(set_dir.name.replace("_", " "))
     try:
-        for img_p in set_dir.iterdir():
-            if img_p.suffix.lower() not in (".jpg", ".jpeg", ".png"):
-                continue
-            parsed = parse_unified_card_filename(img_p.name)
-            if not parsed or parsed.get("side") not in ("F", "B"):
-                continue
-            s_key_p = canonical_set_key(parsed["set"] or set_dir.name.replace("_", " "))
-            pk = (s_key_p, parsed["subset"], norm(parsed["card_number"]), str(parsed.get("id_tag") or ""))
-            ent = pairs.setdefault(pk, {"cid": parsed.get("cid") or ""})
-            ent["front_path" if parsed["side"] == "F" else "back_path"] = str(img_p)
+        for folder_subset, scan_d in sub_dirs_to_scan:
+            for img_p in scan_d.iterdir():
+                if not img_p.is_file() or img_p.suffix.lower() not in (".jpg", ".jpeg", ".png", ".webp"):
+                    continue
+                parsed = parse_unified_card_filename(img_p.name)
+                if parsed and parsed.get("side") in ("F", "B"):
+                    s_key_p = canonical_set_key(parsed["set"] or set_dir.name.replace("_", " "))
+                    sub_p = str(parsed.get("subset") or "").strip()
+                    if (not sub_p or sub_p.upper() == "BASE") and folder_subset:
+                        sub_p = folder_subset
+                    sub_p = sub_p or "Base"
+                    pk = (s_key_p, sub_p, norm(parsed["card_number"]), str(parsed.get("id_tag") or folder_subset or ""))
+                    ent = pairs.setdefault(pk, {"cid": parsed.get("cid") or ""})
+                    ent["front_path" if parsed["side"] == "F" else "back_path"] = str(img_p)
+                elif folder_subset:
+                    # Also support simple `#<num>_F.jpg` / `<num>_F.jpg` or semi-bracketed filenames inside `<Set>/<Subset>/`
+                    m_cnum_dir = re.search(r"#([A-Za-z0-9\-]+)", img_p.stem)
+                    m_side_dir = re.search(r"[_\-\s]([FBfb])$", img_p.stem)
+                    if m_cnum_dir and m_side_dir:
+                        n_c_fb = norm(m_cnum_dir.group(1))
+                        side_fb = m_side_dir.group(1).upper()
+                        if n_c_fb:
+                            pk = (default_s_key, folder_subset, n_c_fb, folder_subset)
+                            ent = pairs.setdefault(pk, {"cid": ""})
+                            ent["front_path" if side_fb == "F" else "back_path"] = str(img_p)
+                    else:
+                        m_fb = re.search(r"(?:^|[_\-\s#])#?([A-Za-z0-9\-]+)[_\-\s]+([FBfb])$", img_p.stem)
+                        if m_fb:
+                            n_c_fb = norm(m_fb.group(1))
+                            side_fb = m_fb.group(2).upper()
+                            if n_c_fb:
+                                pk = (default_s_key, folder_subset, n_c_fb, folder_subset)
+                                ent = pairs.setdefault(pk, {"cid": ""})
+                                ent["front_path" if side_fb == "F" else "back_path"] = str(img_p)
+                else:
+                    # Support legacy/semi-bracketed filenames in `<Set>/` such as
+                    # `2025_Topps_Chrome_[Chrome_Refractor]_#720_Player_F.jpg` or `2026_Topps_Base_#42_Player_F.jpg`
+                    m_side_l = re.search(r"[_\-\s]([FBfb])$", img_p.stem)
+                    m_cnum_l = re.search(r"_#([A-Za-z0-9\-]+)(?:_|$)", img_p.stem)
+                    if m_side_l and m_cnum_l:
+                        side_l = m_side_l.group(1).upper()
+                        n_c_l = norm(m_cnum_l.group(1))
+                        prefix_before_cnum = img_p.stem[: m_cnum_l.start()]
+                        m_br_sub = re.search(r"\[([^\]]+)\]\s*$", prefix_before_cnum)
+                        if m_br_sub:
+                            sub_l = m_br_sub.group(1).replace("_", " ").strip() or "Base"
+                        elif prefix_before_cnum.upper().endswith("_BASE") or prefix_before_cnum.upper() == "BASE":
+                            sub_l = "Base"
+                        else:
+                            sub_l = "Base"
+                        if n_c_l:
+                            pk = (default_s_key, sub_l, n_c_l, sub_l)
+                            ent = pairs.setdefault(pk, {"cid": ""})
+                            ent["front_path" if side_l == "F" else "back_path"] = str(img_p)
     except Exception:
         return
     for (s_k, sub_r, n_c, _idt), ent in pairs.items():
@@ -10790,6 +11457,428 @@ def _scan_reference_dir_into_tolerant_index(set_dir: Path) -> None:
         )
     with _REF_TOL_LOCK:
         _REF_SCANNED_DIRS[key] = mt
+
+
+def collect_reference_variants_for_card(
+    set_name: str,
+    card_number: str,
+    template_catalog: Optional[dict] = None,
+    reviewed_by_card: Optional[dict] = None,
+    templates_dir: Optional[Path] = None,
+    allow_disk_scan: bool = True,
+) -> list[dict]:
+    """
+    Collects ALL reference images matching `(Set, Card_Number)` across all `[Subset]` parallel
+    folders/filenames on disk, `template_catalog`, and `reviewed_by_card`.
+    """
+    s_key = canonical_set_key(set_name)
+    n_cnum = norm(str(card_number or "").lstrip("#"))
+    raw_cnum = str(card_number or "").strip().lstrip("#")
+    if not s_key or not n_cnum or n_cnum == "0":
+        return []
+
+    if allow_disk_scan:
+        for sd in _iter_reference_set_dirs(set_name, templates_dir):
+            _scan_reference_dir_into_tolerant_index(sd)
+
+    out: list[dict] = []
+    seen_fp: set[str] = set()
+
+    def _add_ref(sub_s: str, fp_s: str, bp_s: str = "", cid_s: str = "") -> None:
+        fp_clean = str(fp_s or "").strip()
+        if not fp_clean or fp_clean in seen_fp:
+            return
+        seen_fp.add(fp_clean)
+        out.append({
+            "subset": str(sub_s or "Base").strip() or "Base",
+            "front_path": fp_clean,
+            "back_path": str(bp_s or "").strip(),
+            "cid": str(cid_s or ""),
+        })
+
+    with _REF_TOL_LOCK:
+        disk_items = [dict(x) for x in _REF_SETCARD_INDEX.get((s_key, n_cnum), [])]
+    for it in disk_items:
+        _add_ref(it.get("subset") or "Base", it.get("front_path") or "", it.get("back_path") or "", it.get("cid") or "")
+
+    if isinstance(template_catalog, dict):
+        for t_sub, t_bkt in (template_catalog.get(s_key) or {}).items():
+            if not isinstance(t_bkt, dict):
+                continue
+            cards_m = t_bkt.get("cards") or {}
+            for c_rec in (cards_m.get(n_cnum) or cards_m.get(raw_cnum) or []):
+                if isinstance(c_rec, dict) and c_rec.get("front_path"):
+                    _add_ref(t_sub, c_rec.get("front_path") or "", c_rec.get("back_path") or "", c_rec.get("cid") or "")
+
+    if isinstance(reviewed_by_card, dict):
+        for r_item in (reviewed_by_card.get((s_key, n_cnum)) or []):
+            if isinstance(r_item, (list, tuple)) and len(r_item) >= 4 and r_item[3]:
+                _add_ref(str(r_item[0] or "Base"), str(r_item[3]), str(r_item[4]) if len(r_item) >= 5 else "")
+
+    return out
+
+
+def detect_parallel_variant(
+    front_img: Image.Image,
+    front_box: Optional[tuple[int, int, int, int]] = None,
+    back_img: Optional[Image.Image] = None,
+    back_box: Optional[tuple[int, int, int, int]] = None,
+    *,
+    set_name: str,
+    card_number: str,
+    current_subset: str = "Base",
+    valid_subsets: Optional[list[str]] = None,
+    ordinary_roots: Optional[set[str]] = None,
+    template_catalog: Optional[dict] = None,
+    reviewed_by_card: Optional[dict] = None,
+    reviewed_parallels: Optional[dict] = None,
+    parallel_heavy_mode: bool = False,
+    back_ocr_blob: str = "",
+    front_ocr_lines: Optional[list[str]] = None,
+    back_ocr_lines: Optional[list[str]] = None,
+    print_run_map: Optional[dict] = None,
+    detected_serial_denom: Optional[str] = None,
+    card_attributes: str = "",
+    cmp_hint_subset: str = "",
+    scan_front_desc: Optional[dict] = None,
+    front_id_crop_img: Optional[Image.Image | np.ndarray] = None,
+    back_id_crop_img: Optional[Image.Image | np.ndarray] = None,
+    holder_type: str = "auto",
+    card_size_override: str = "auto",
+    batch_dominant_subset_canon: str = "",
+    rescued_subset: str = "",
+    rescued_sim: float = 0.0,
+    base_vis_sim: float = 0.0,
+    vis_confirm_thresh: float = 0.75,
+    templates_dir: Optional[Path] = None,
+    disk_parallel_refs: Optional[list[dict]] = None,
+    scan_front_for_stamp: bool = False,
+) -> dict:
+    """
+    Upgraded Stage-1 & Toploader-aware parallel variant detector:
+      1. Inner Card-Edge Isolation First: strips clear plastic toploader (`TL`) / penny-sleeve (`PS`)
+         glare margins to isolate the physical card quad and its outer 3%-9% border ring.
+      2. Serial-Number Print-Run Narrowing: checks front/back OCR tokens for stamped serials
+         (`2026|2025|999|800|799|...|1`) and narrows candidates to matching `Print_Run` parallels.
+      3. Direct Set Library Parallel Image Comparison: scores inner-border LAB/HSV histogram + DINOv2/whole
+         similarity directly against ALL available `[Subset]` parallel reference images on disk; if a
+         parallel ref beats `[Base]` by `>= 0.03` (and lifts `vis_sim >= vis_confirm_thresh`), selects
+         that parallel and marks `clear_low_vis_sim=True`.
+      4. Preserves non-Base visual-rescue hits (`[Chrome Refractor]`, `[Pink]`, `[Crackle]`, etc.) so
+         they are NEVER overwritten back to `[Base]` when inconclusive.
+    """
+    template_catalog = template_catalog if isinstance(template_catalog, dict) else {}
+    reviewed_by_card = reviewed_by_card if isinstance(reviewed_by_card, dict) else {}
+    reviewed_parallels = reviewed_parallels if isinstance(reviewed_parallels, dict) else {}
+    ordinary_roots = set(ordinary_roots) if ordinary_roots else {"Base"}
+    valid_subs_list = list(valid_subsets or [current_subset or "Base"])
+
+    if front_box is None:
+        front_box = (0, 0, front_img.width, front_img.height)
+    if back_box is None and back_img is not None:
+        back_box = (0, 0, back_img.width, back_img.height)
+
+    raw_front_crop = (
+        _coerce_id_crop_rgb(front_id_crop_img)
+        if front_id_crop_img is not None
+        else _crop_inner_card_for_id(front_img, card_box=front_box)
+    )
+    raw_back_crop = None
+    if back_id_crop_img is not None:
+        raw_back_crop = _coerce_id_crop_rgb(back_id_crop_img)
+    elif back_img is not None:
+        raw_back_crop = _crop_inner_card_for_id(back_img, card_box=back_box)
+
+    # 1. Inner Card-Edge Isolation First (strip outer clear toploader / penny-sleeve margin)
+    from Core.neural_vision import strip_holder_glare_to_inner_card
+
+    inner_front_crop, f_holder_stripped = strip_holder_glare_to_inner_card(raw_front_crop, holder_hint=holder_type)
+    inner_back_crop = raw_back_crop
+    if raw_back_crop is not None:
+        inner_back_crop, _ = strip_holder_glare_to_inner_card(raw_back_crop, holder_hint=holder_type)
+
+    # Recompute neural descriptor on holder-stripped inner crop if a clear plastic margin was stripped!
+    eff_front_desc = scan_front_desc
+    if f_holder_stripped and is_neural_embeddings_enabled():
+        try:
+            eng_p = get_neural_embedding_engine(load_now=True)
+            if eng_p is not None and eng_p.is_ready:
+                eff_front_desc = eng_p.extract_descriptor(inner_front_crop, include_color_foil=True, include_patch_tokens=False)
+        except Exception:
+            pass
+
+    # 2. Serial-Number Print-Run Narrowing
+    eff_sn = format_print_run(detected_serial_denom or "")
+    if not eff_sn and (back_ocr_lines or front_ocr_lines or scan_front_for_stamp):
+        eff_sn = format_print_run(
+            extract_stamped_serial_print_run(
+                front_img,
+                list(back_ocr_lines or []),
+                front_ocr_lines=list(front_ocr_lines or []),
+                scan_front_for_stamp=scan_front_for_stamp,
+            )
+            or ""
+        )
+
+    narrowed_subs = valid_subs_list
+    if eff_sn:
+        narrowed_subs = _narrow_parallels_by_serial_print_run(
+            set_name, card_number, valid_subs_list, eff_sn, print_run_map=print_run_map
+        )
+        if len(narrowed_subs) == 1:
+            only_sn_sub = narrowed_subs[0]
+            sn_rel_f, sn_rel_b = "", ""
+            sn_hit_ref = resolve_reference_card_tolerant(
+                set_name, only_sn_sub, card_number, template_catalog=template_catalog, templates_dir=templates_dir
+            )
+            if isinstance(sn_hit_ref, dict) and sn_hit_ref.get("match") in ("Exact", "SubsetPrefix"):
+                if sn_hit_ref.get("front_path"):
+                    sn_rel_f = _format_rel_template_ref(Path(sn_hit_ref["front_path"]), templates_dir or REFERENCE_TEMPLATES_DIR, REVIEWED_CARDS_DIR)
+                if sn_hit_ref.get("back_path"):
+                    sn_rel_b = _format_rel_template_ref(Path(sn_hit_ref["back_path"]), templates_dir or REFERENCE_TEMPLATES_DIR, REVIEWED_CARDS_DIR)
+            return {
+                "subset": only_sn_sub,
+                "score": 0.92,
+                "lifted_vis_sim": max(float(base_vis_sim or 0.0), 0.86),
+                "clear_low_vis_sim": True,
+                "detected_serial_denom": eff_sn,
+                "self_corrected": (canonical_subset_key(only_sn_sub, set_name) != canonical_subset_key(current_subset, set_name)),
+                "is_ambiguous": False,
+                "top3_str": f"{only_sn_sub}(0.920 [SN:#/{eff_sn}])",
+                "front_rel": sn_rel_f,
+                "back_rel": sn_rel_b,
+                "note": f"SerialPrintRunLock({only_sn_sub}:#/{eff_sn})",
+            }
+
+    # 3. Direct Set Library Parallel Image Comparison across ALL reference variants on disk
+    all_disk_refs = (
+        list(disk_parallel_refs)
+        if disk_parallel_refs is not None
+        else collect_reference_variants_for_card(
+            set_name,
+            card_number,
+            template_catalog=template_catalog,
+            reviewed_by_card=reviewed_by_card,
+            templates_dir=templates_dir,
+            allow_disk_scan=True,
+        )
+    )
+
+    # Ensure disk parallel refs are hydrated into a local `template_catalog` view so `verify_and_correct_parallel_match` sees them too
+    s_key = canonical_set_key(set_name)
+    n_cnum = norm(str(card_number or "").lstrip("#"))
+    merged_cat = template_catalog
+    if all_disk_refs:
+        merged_cat = dict(template_catalog)
+        set_bkt_copy = dict(merged_cat.get(s_key) or {})
+        for d_ref in all_disk_refs:
+            raw_d_sub = str(d_ref.get("subset") or "Base").strip()
+            mapped_sub = raw_d_sub
+            for vs_cand in narrowed_subs:
+                if _subset_tolerant_eq(raw_d_sub, vs_cand, set_name):
+                    mapped_sub = vs_cand
+                    break
+            d_ref["mapped_subset"] = mapped_sub
+            if not eff_sn and all(canonical_subset_key(mapped_sub, set_name) != canonical_subset_key(x, set_name) for x in narrowed_subs):
+                narrowed_subs.append(mapped_sub)
+            sub_bkt = dict(set_bkt_copy.get(mapped_sub) or {"front_vecs": [], "back_vecs": [], "cards": {}})
+            cards_copy = dict(sub_bkt.get("cards") or {})
+            cur_c_list = list(cards_copy.get(n_cnum) or [])
+            fp_d = str(d_ref.get("front_path") or "")
+            if fp_d and not any(x.get("front_path") == fp_d for x in cur_c_list if isinstance(x, dict)):
+                cur_c_list.append({"front_path": fp_d, "back_path": str(d_ref.get("back_path") or ""), "cid": str(d_ref.get("cid") or "")})
+                cards_copy[n_cnum] = cur_c_list
+                sub_bkt["cards"] = cards_copy
+                set_bkt_copy[mapped_sub] = sub_bkt
+        merged_cat[s_key] = set_bkt_copy
+
+    # Calibrate holder-stripped inner crop against Base interior (removes toploader plastic haze without washing out border!)
+    cal_inner_front = inner_front_crop
+    if all_disk_refs and bool(RUNTIME_CONFIG.get("enable_lab_interior_calibration", True)):
+        base_disk_hit = next(
+            (r for r in all_disk_refs if canonical_subset_key(r.get("mapped_subset") or r.get("subset") or "Base", set_name) == "BASE" and r.get("front_path") and Path(str(r["front_path"])).exists()),
+            None,
+        )
+        if base_disk_hit is not None:
+            try:
+                from Core.color_calibration import calibrate_scan_to_reference
+
+                b_rgb_cal = _get_cached_cand_ref_rgb(str(base_disk_hit["front_path"]))
+                if b_rgb_cal is not None:
+                    b_inner_cal, _ = strip_holder_glare_to_inner_card(b_rgb_cal)
+                    cal_inner_front = calibrate_scan_to_reference(inner_front_crop, b_inner_cal, interior_margin=0.15)
+            except Exception:
+                cal_inner_front = inner_front_crop
+
+    scan_bdr_st = _extract_border_ring_color_stats(cal_inner_front, already_cropped=True, holder_type=holder_type)
+    gold_back_sc = _measure_gold_back_score(inner_back_crop) if inner_back_crop is not None else 0.0
+
+    direct_ref_scores: list[dict] = []
+    allowed_canons = {canonical_subset_key(s_n_c, set_name) for s_n_c in narrowed_subs}
+    if all_disk_refs:
+        ref_paths_for_dino = [str(r["front_path"]) for r in all_disk_refs if r.get("front_path") and Path(str(r["front_path"])).exists()]
+        if eff_front_desc is not None and ref_paths_for_dino and is_neural_embeddings_enabled():
+            try:
+                precompute_batch_image_descriptors(ref_paths_for_dino, require_multiregion=True, auto_persist=False)
+            except Exception:
+                pass
+
+        for d_ref in all_disk_refs:
+            fp_d = str(d_ref.get("front_path") or "")
+            if not fp_d or not Path(fp_d).exists():
+                continue
+            m_sub = str(d_ref.get("mapped_subset") or d_ref.get("subset") or "Base")
+            m_canon = canonical_subset_key(m_sub, set_name)
+            if eff_sn and m_canon not in allowed_canons:
+                continue
+            if _is_golden_mirror_subset(m_sub) and inner_back_crop is not None and gold_back_sc < 0.18:
+                continue
+            try:
+                ref_rgb_raw = _get_cached_cand_ref_rgb(fp_d)
+                if ref_rgb_raw is None:
+                    with Image.open(fp_d) as im_r:
+                        ref_rgb_raw = np.array(im_r.convert("RGB"))
+                ref_inner, _ = strip_holder_glare_to_inner_card(ref_rgb_raw)
+                ref_bdr_st = _extract_border_ring_color_stats(ref_inner, already_cropped=True)
+
+                whole_raw = _compute_single_side_whole_image_similarity(inner_front_crop, ref_inner)
+                whole_sim, _ = _compute_hybrid_neural_sim(
+                    inner_front_crop,
+                    whole_raw,
+                    ref_path=fp_d,
+                    ref_crop_rgb=ref_inner,
+                    neural_weight=0.45,
+                    scan_desc=eff_front_desc,
+                    match_mode="parallel",
+                )
+
+                de_r = float(np.linalg.norm(scan_bdr_st["lab_vec"] - ref_bdr_st["lab_vec"]))
+                sat_d = abs(scan_bdr_st["mean_s"] - ref_bdr_st["mean_s"]) / 255.0
+                de_sim = float(np.clip(1.0 - (de_r / 95.0) - 0.25 * sat_d, 0.0, 1.0))
+                hist_cos = float(np.clip(float(np.dot(scan_bdr_st["lab_hist_vec"], ref_bdr_st["lab_hist_vec"])), 0.0, 1.0))
+                bdr_lab_sim = 0.50 * de_sim + 0.50 * hist_cos
+
+                combined_direct = round(0.52 * float(whole_sim) + 0.48 * float(bdr_lab_sim), 4)
+                direct_ref_scores.append({
+                    "subset": m_sub,
+                    "sub_canon": m_canon,
+                    "is_base": (m_canon == "BASE"),
+                    "combined": combined_direct,
+                    "whole_sim": round(float(whole_sim), 4),
+                    "bdr_sim": round(float(bdr_lab_sim), 4),
+                    "front_path": fp_d,
+                    "back_path": str(d_ref.get("back_path") or ""),
+                })
+            except Exception:
+                continue
+
+    if direct_ref_scores:
+        direct_ref_scores.sort(key=lambda x: x["combined"], reverse=True)
+        top_dir = direct_ref_scores[0]
+        base_dir = next((x for x in direct_ref_scores if x["is_base"]), None)
+        base_comp_score = float(base_dir["combined"]) if base_dir is not None else float(base_vis_sim or 0.0)
+        lifted_v = max(float(top_dir["combined"]), float(top_dir["whole_sim"]))
+        runner_dir = direct_ref_scores[1] if len(direct_ref_scores) > 1 else None
+        dir_margin = (top_dir["combined"] - runner_dir["combined"]) if runner_dir is not None else 0.10
+
+        if (
+            not top_dir["is_base"]
+            and (top_dir["combined"] - base_comp_score) >= 0.03
+            and lifted_v >= min(0.75, float(vis_confirm_thresh))
+            and dir_margin >= 0.015
+        ):
+            t_dir = templates_dir or REFERENCE_TEMPLATES_DIR
+            f_rel_d = _format_rel_template_ref(Path(top_dir["front_path"]), t_dir, REVIEWED_CARDS_DIR)
+            b_rel_d = (
+                _format_rel_template_ref(Path(top_dir["back_path"]), t_dir, REVIEWED_CARDS_DIR)
+                if top_dir["back_path"]
+                else ""
+            )
+            top3_d = " | ".join(
+                f"{x['subset']}({x['combined']:.3f} [Bdr:{x['bdr_sim']:.2f},Vis:{x['whole_sim']:.2f}])"
+                for x in direct_ref_scores[:3]
+            )
+            return {
+                "subset": top_dir["subset"],
+                "score": round(float(top_dir["combined"]), 4),
+                "lifted_vis_sim": round(lifted_v, 4),
+                "clear_low_vis_sim": True,
+                "detected_serial_denom": eff_sn or None,
+                "self_corrected": (top_dir["sub_canon"] != canonical_subset_key(current_subset, set_name)),
+                "is_ambiguous": False,
+                "top3_str": top3_d,
+                "front_rel": f_rel_d,
+                "back_rel": b_rel_d,
+                "note": f"DirectParallelRef({top_dir['subset']}:{top_dir['combined']:.2f}>Base:{base_comp_score:.2f})",
+            }
+
+    # 4. Run full Parallel Visual Validation Tournament on the holder-stripped inner crops
+    par_out = verify_and_correct_parallel_match(
+        front_img=front_img,
+        front_box=front_box,
+        back_img=back_img,
+        back_box=back_box,
+        set_name=set_name,
+        card_number=card_number,
+        current_subset=rescued_subset if (rescued_subset and canonical_subset_key(rescued_subset, set_name) != "BASE") else current_subset,
+        valid_subsets=narrowed_subs,
+        ordinary_roots=ordinary_roots,
+        template_catalog=merged_cat,
+        reviewed_by_card=reviewed_by_card,
+        reviewed_parallels=reviewed_parallels,
+        parallel_heavy_mode=parallel_heavy_mode,
+        back_ocr_blob=back_ocr_blob,
+        print_run_map=print_run_map,
+        detected_serial_denom=eff_sn or None,
+        card_attributes=card_attributes,
+        cmp_hint_subset=cmp_hint_subset,
+        scan_front_desc=eff_front_desc,
+        front_id_crop_img=inner_front_crop,
+        back_id_crop_img=inner_back_crop,
+        card_size_override=card_size_override,
+        batch_dominant_subset_canon=batch_dominant_subset_canon,
+    )
+
+    out_res = dict(par_out)
+    out_res.setdefault("detected_serial_denom", eff_sn or None)
+    out_res.setdefault("lifted_vis_sim", 0.0)
+    out_res.setdefault("clear_low_vis_sim", False)
+
+    # 5. Preserve non-Base Visual-Rescue hit (`[Chrome Refractor]`, `[Pink]`, `[Crackle]`, etc.):
+    # NEVER overwrite it back to `[Base]` when `verify_and_correct_parallel_match` is inconclusive or falls back to Base!
+    if rescued_subset and canonical_subset_key(rescued_subset, set_name) != "BASE" and not eff_sn:
+        chosen_canon_out = canonical_subset_key(out_res.get("subset") or "Base", set_name)
+        if chosen_canon_out == "BASE" or bool(out_res.get("is_ambiguous")):
+            res_ref = resolve_reference_card_tolerant(
+                set_name, rescued_subset, card_number, template_catalog=merged_cat, templates_dir=templates_dir
+            )
+            rf_rel = out_res.get("front_rel") or ""
+            rb_rel = out_res.get("back_rel") or ""
+            if isinstance(res_ref, dict) and res_ref.get("match") in ("Exact", "SubsetPrefix"):
+                t_dir = templates_dir or REFERENCE_TEMPLATES_DIR
+                if res_ref.get("front_path"):
+                    rf_rel = _format_rel_template_ref(Path(res_ref["front_path"]), t_dir, REVIEWED_CARDS_DIR)
+                if res_ref.get("back_path"):
+                    rb_rel = _format_rel_template_ref(Path(res_ref["back_path"]), t_dir, REVIEWED_CARDS_DIR)
+            out_res["subset"] = rescued_subset
+            out_res["score"] = round(max(float(rescued_sim or 0.0), float(out_res.get("score") or 0.0)), 4)
+            out_res["lifted_vis_sim"] = round(max(float(rescued_sim or 0.0), float(base_vis_sim or 0.0)), 4)
+            out_res["clear_low_vis_sim"] = bool(float(rescued_sim or 0.0) >= min(0.75, float(vis_confirm_thresh)))
+            out_res["is_ambiguous"] = False
+            out_res["front_rel"] = rf_rel
+            out_res["back_rel"] = rb_rel
+            out_res["note"] = f"PreservedVisualRescue({rescued_subset}:{out_res['score']:.2f})"
+            return out_res
+
+    if (
+        canonical_subset_key(out_res.get("subset") or "Base", set_name) != "BASE"
+        and not out_res.get("is_ambiguous")
+        and float(out_res.get("score") or 0.0) >= max(min(0.75, float(vis_confirm_thresh)), float(base_vis_sim or 0.0) + 0.03)
+    ):
+        out_res["lifted_vis_sim"] = round(float(out_res["score"]), 4)
+        out_res["clear_low_vis_sim"] = True
+
+    return out_res
 
 
 def _iter_reference_set_dirs(set_name: str, templates_dir: Optional[Path] = None) -> list[Path]:
