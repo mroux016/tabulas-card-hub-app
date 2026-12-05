@@ -2699,7 +2699,6 @@ def redetect_batch_parallels(
         norm,
     )
     from Core.database import load_master_checklist, normalize_set_name
-    from Core.scope_filters import get_or_build_unscoped_checklist_index
     import Core.vision_grader as vg
 
     t0 = time.perf_counter()
@@ -2792,26 +2791,56 @@ def redetect_batch_parallels(
             "upgrades": [],
         }
 
+    if log_cb:
+        log_cb(
+            f"[0/{len(target_rows)}] Initializing Re-Detect Parallels for '{b_name}' "
+            f"({len(target_rows):,} eligible, skipped {skipped_manual} Manual_Override, "
+            f"{skipped_confirmed_parallel} confirmed non-Base)..."
+        )
+
     eff_chk_p = Path(checklist_path) if checklist_path is not None else Path(CHECKLIST_PATH)
     eff_tmpl_d = Path(templates_dir) if templates_dir is not None else Path(REFERENCE_TEMPLATES_DIR)
     eff_rev_d = Path(reviewed_dir) if reviewed_dir is not None else Path(REVIEWED_CARDS_DIR)
 
+    target_sets = sorted({
+        normalize_set_name(str(r.get("Set") or "").strip())
+        for r in target_rows
+        if str(r.get("Set") or "").strip()
+    })
+    target_set_keys = {canonical_set_key(s) for s in target_sets if canonical_set_key(s)}
+
     root_df, parallels_map, ordinary_roots, print_run_map = load_master_checklist(eff_chk_p, force_reload=False)
-    u_idx = get_or_build_unscoped_checklist_index(
-        root_df,
-        parallels_map=parallels_map,
-        print_run_map=print_run_map,
-        ordinary_roots=ordinary_roots,
-        checklist_path=eff_chk_p,
-    )
+    by_set_and_card_num: dict[tuple[str, str], list[dict[str, str]]] = {}
+    if root_df is not None and not root_df.empty and target_set_keys:
+        if "Set" in root_df.columns:
+            set_series = root_df["Set"].astype(str).map(lambda s: canonical_set_key(normalize_set_name(s)))
+            scoped_df = root_df[set_series.isin(target_set_keys)]
+        else:
+            scoped_df = root_df.iloc[0:0]
+        for _, chk_r in scoped_df.iterrows():
+            sk_c = canonical_set_key(normalize_set_name(str(chk_r.get("Set") or "")))
+            cn_c = norm(str(chk_r.get("Card Number") or "").strip().lstrip("#"))
+            if sk_c and cn_c:
+                by_set_and_card_num.setdefault((sk_c, cn_c), []).append({
+                    "Subset": str(chk_r.get("Subset") or "").strip(),
+                    "Print Run": str(chk_r.get("Print Run") or "").strip(),
+                })
+
+    scope_rules = [{"set": s, "mode": "all"} for s in target_sets] if target_sets else None
     template_catalog, reviewed_by_card, reviewed_parallels = vg.index_set_templates_and_reviewed_cards(
-        eff_tmpl_d, eff_rev_d, lazy_vectors=True
+        eff_tmpl_d,
+        eff_rev_d,
+        lazy_vectors=True,
+        scope_filters=scope_rules,
     )
+    for ts in target_sets:
+        for sd in vg._iter_reference_set_dirs(ts, eff_tmpl_d):
+            vg._scan_reference_dir_into_tolerant_index(sd)
 
     if log_cb:
         log_cb(
             f"🎨 Re-Detecting Parallels on {len(target_rows):,} card(s) in '{b_name}' "
-            f"(skipped {skipped_manual} Manual_Override, {skipped_confirmed_parallel} already-confirmed parallels)..."
+            f"across {len(target_sets)} set(s) (CPU + border LAB/histogram + cached refs)..."
         )
 
     batch_is_tl = "toploader" in b_name.lower() or b_name.upper().startswith("TL")
@@ -2852,7 +2881,7 @@ def redetect_batch_parallels(
             or parallels_map.get((s_name, cnum_s, plr_s))
             or []
         )
-        for sib_r in u_idx["by_set_and_card_num"].get((s_key, n_cn), ()):
+        for sib_r in by_set_and_card_num.get((s_key, n_cn), ()):
             sb_s = str(sib_r.get("Subset") or "").strip()
             if sb_s and sb_s not in v_subs:
                 v_subs.append(sb_s)
@@ -2869,7 +2898,7 @@ def redetect_batch_parallels(
             template_catalog=template_catalog,
             reviewed_by_card=reviewed_by_card,
             templates_dir=eff_tmpl_d,
-            allow_disk_scan=True,
+            allow_disk_scan=False,
         )
         for d_rf in disk_refs:
             d_sub = str(d_rf.get("subset") or "").strip()
@@ -2931,6 +2960,7 @@ def redetect_batch_parallels(
             templates_dir=eff_tmpl_d,
             disk_parallel_refs=disk_refs,
             scan_front_for_stamp=scan_stamp_band,
+            allow_neural=False,
         )
 
         new_sub = str(par_res.get("subset") or old_sub).strip() or old_sub
@@ -2942,7 +2972,7 @@ def redetect_batch_parallels(
             or ""
         )
         if not chk_pr and canonical_subset_key(new_sub, s_name) != "BASE":
-            for sib_r in u_idx["by_set_and_card_num"].get((s_key, n_cn), ()):
+            for sib_r in by_set_and_card_num.get((s_key, n_cn), ()):
                 if canonical_subset_key(sib_r.get("Subset") or "Base", s_name) == canonical_subset_key(new_sub, s_name):
                     if sib_r.get("Print Run"):
                         chk_pr = str(sib_r["Print Run"])

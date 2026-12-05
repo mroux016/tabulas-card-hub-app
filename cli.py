@@ -4267,6 +4267,8 @@ def run_background_job_from_file(payload_path: Path):
             cp_tracker["batch_name"] = b_name_rp
 
             raw_rp_skus = [str(s).strip() for s in (payload.get("skus") or payload.get("selected_skus") or []) if str(s).strip()]
+            est_rp_total = max(1, int(payload.get("estimated_total") or len(raw_rp_skus) or 1))
+            _worker_log_cb(f"[0/{est_rp_total}] Initializing Re-Detect Parallels for {b_name_rp}...")
             rem_rp_skus = [s for s in raw_rp_skus if s not in cp_tracker["completed_set"]] if raw_rp_skus else []
             if raw_rp_skus and not rem_rp_skus:
                 _worker_log_cb(f"⏭️ All {len(raw_rp_skus)} selected SKU(s) already completed in checkpoint — skipping.")
@@ -4282,6 +4284,7 @@ def run_background_job_from_file(payload_path: Path):
                     cp_tracker["done"] = c_i
                     cp_tracker["total"] = max(t_i, c_i)
                     cp_tracker["current_item"] = msg_l
+                    _worker_log_cb(msg_l)
                     _wait_if_paused_or_raise_stop()
 
                 _st_code, rp_res = redetect_batch_parallels(

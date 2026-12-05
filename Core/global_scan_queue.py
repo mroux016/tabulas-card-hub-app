@@ -5876,6 +5876,56 @@ def reset_scan_queue(*, db_path: Optional[Path] = None) -> dict[str, Any]:
     }
 
 
+def clear_stale_completed_batch_for_redrop(
+    batch_name: str,
+    *,
+    db_path: Optional[Path] = None,
+) -> bool:
+    """
+    Clears a historical completed/aborted SQLite batch record when a folder with
+    the same name is physically present in `Incoming_Scans` and NOT actively
+    staging, running, or mid-claim. Returns True if a stale row was cleared.
+    """
+    bn = str(batch_name or "").strip()
+    if not bn:
+        return False
+    eff_db_path = resolve_queue_db_path(db_path)
+    if not eff_db_path.exists():
+        return False
+    conn = _open_queue_db(eff_db_path, ensure_schema=False)
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        b_row = conn.execute(
+            "SELECT status FROM scan_batches WHERE batch_name = ?", (bn,)
+        ).fetchone()
+        if b_row is None:
+            conn.rollback()
+            return False
+        st = str(b_row["status"] or "").strip()
+        if st in ("staging", "staged", "running"):
+            conn.rollback()
+            return False
+        active_cnt_row = conn.execute(
+            "SELECT COUNT(*) AS cnt FROM scan_card_items WHERE batch_name = ? AND status IN ('pending', 'claimed')",
+            (bn,),
+        ).fetchone()
+        if active_cnt_row is not None and int(active_cnt_row["cnt"] or 0) > 0:
+            conn.rollback()
+            return False
+        conn.execute("DELETE FROM scan_card_items WHERE batch_name = ?", (bn,))
+        conn.execute("DELETE FROM scan_batches WHERE batch_name = ?", (bn,))
+        conn.commit()
+        return True
+    except Exception:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        return False
+    finally:
+        conn.close()
+
+
 __all__ = [
     "DEFAULT_MICRO_SLICE_SIZE",
     "DEFAULT_STALE_CLAIM_TIMEOUT_SEC",
@@ -5894,6 +5944,7 @@ __all__ = [
     "set_stage2_polish_fn",
     "wait_for_stage2_polish_idle",
     "claim_next_micro_slice",
+    "clear_stale_completed_batch_for_redrop",
     "deserialize_scan_card_unit",
     "enqueue_scoped_batches",
     "flush_batch_outputs_from_queue",
