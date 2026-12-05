@@ -200,6 +200,7 @@ _GRADED_MANIFEST_EXTRA_COLS: tuple[str, ...] = (
     "Cert_Lookup_URL",
     "Slab_Verified",
     "Skip_Label",
+    "Stage2_Status",
 )
 
 _USER_EDITABLE_MANIFEST_FIELDS: tuple[str, ...] = (
@@ -377,6 +378,24 @@ CREATE INDEX IF NOT EXISTS idx_scan_items_claim
 
 CREATE INDEX IF NOT EXISTS idx_scan_items_batch_scan
     ON scan_card_items(batch_name, scan_index);
+
+CREATE TABLE IF NOT EXISTS stage2_polish_queue (
+    s2_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    batch_name TEXT NOT NULL,
+    sku TEXT NOT NULL,
+    out_dir TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'pending',
+    source TEXT NOT NULL DEFAULT 'stage1_definitive',
+    worker_id TEXT,
+    worker_pid INTEGER,
+    enqueued_at REAL NOT NULL DEFAULT 0.0,
+    claimed_at REAL,
+    completed_at REAL,
+    attempt_count INTEGER NOT NULL DEFAULT 0,
+    result_json TEXT,
+    error_msg TEXT,
+    UNIQUE(batch_name, sku)
+);
 """
 
 
@@ -2080,6 +2099,8 @@ def record_card_item_result(
     error_msg: str = "",
     heartbeat_sibling_ids: Optional[Sequence[int]] = None,
     db_path: Optional[Path] = None,
+    auto_enqueue_stage2: bool = True,
+    start_stage2_workers: bool = True,
 ) -> None:
     """Persists a completed/quarantined/errored card item into SQLite WAL and refreshes sibling heartbeats."""
     if status not in ("done", "quarantined_multifeed", "error"):
@@ -2097,10 +2118,37 @@ def record_card_item_result(
 
     sib_ids = [int(x) for x in (heartbeat_sibling_ids or ()) if x is not None and int(x) != int(item_id)]
 
+    # Stage-1 -> Stage-2 auto-enqueue: definitive (`Needs_Review == False`) ungraded cards go straight
+    # into the CPU `stage2_polish_queue` (`slot_polish_1..2`).
+    auto_s2 = bool(status == "done" and auto_enqueue_stage2 and _is_definitive_manifest_row(manifest_row))
+    if auto_s2 and isinstance(manifest_row, dict):
+        manifest_row = dict(manifest_row)
+        manifest_row["Stage2_Status"] = "queued"
+        man_json = json.dumps(manifest_row, ensure_ascii=False)
+        if isinstance(item_metadata, dict):
+            item_metadata = dict(item_metadata)
+            item_metadata["stage2_status"] = "queued"
+            meta_json = json.dumps(item_metadata, ensure_ascii=False)
+    s2_enqueued = 0
+
     conn = _open_queue_db(eff_db_path, ensure_schema=True)
     try:
+        if auto_s2:
+            _ensure_stage2_schema(conn)
         _begin_immediate_with_retry(conn)
         try:
+            if auto_s2:
+                it_row = conn.execute(
+                    "SELECT batch_name, preassigned_sku FROM scan_card_items WHERE item_id = ?", (int(item_id),)
+                ).fetchone()
+                if it_row is not None:
+                    s2_enqueued = _stage2_insert_rows(
+                        conn,
+                        str(it_row["batch_name"]),
+                        [str(it_row["preassigned_sku"])],
+                        out_dir=_resolve_batch_out_dir(conn, str(it_row["batch_name"])),
+                        source="stage1_definitive",
+                    )
             conn.execute(
                 """
                 UPDATE scan_card_items
@@ -2141,6 +2189,11 @@ def record_card_item_result(
             raise
     finally:
         conn.close()
+    if s2_enqueued and start_stage2_workers:
+        try:
+            ensure_stage2_polish_workers(db_path=eff_db_path)
+        except Exception:
+            pass
 
 
 def release_unprocessed_claimed_items(
@@ -2732,6 +2785,11 @@ def get_active_queue_summary(db_path: Optional[Path] = None) -> dict[str, Any]:
             "claimed_cards": 0,
             "active_workers": 0,
             "worker_ids": [],
+            "stage2_completed": 0,
+            "stage2_total": 0,
+            "stage2_active_workers": 0,
+            "max_id_workers": MAX_CONCURRENT_ID_WORKERS,
+            "max_stage2_workers": MAX_STAGE2_POLISH_WORKERS,
             "per_batch_progress": synth_batches,
         }
 
@@ -2770,6 +2828,7 @@ def get_active_queue_summary(db_path: Optional[Path] = None) -> dict[str, Any]:
             ORDER BY b.batting_order ASC, b.batch_id ASC
             """
         ).fetchall()
+        s2_map = _query_stage2_progress(conn)
     except Exception:
         return _build_empty_or_staging_only()
     finally:
@@ -2871,11 +2930,30 @@ def get_active_queue_summary(db_path: Optional[Path] = None) -> dict[str, Any]:
         if added_synth:
             per_batch.sort(key=lambda b: (int(b["batting_order"]), b["batch_name"].lower()))
 
+    tot_s2_done = 0
+    tot_s2_total = 0
+    tot_s2_active = 0
+    for b in per_batch:
+        s2 = s2_map.get(str(b.get("batch_name") or "")) or {}
+        b["stage2_completed"] = int(s2.get("stage2_completed") or 0)
+        b["stage2_total"] = int(s2.get("stage2_total") or 0)
+        b["stage2_failed"] = int(s2.get("stage2_failed") or 0)
+        b["stage2_pending"] = int(s2.get("stage2_pending") or 0)
+        b["stage2_active"] = int(s2.get("stage2_active") or 0)
+        tot_s2_done += b["stage2_completed"]
+        tot_s2_total += b["stage2_total"]
+        tot_s2_active += b["stage2_active"]
+
     worker_ids_sorted = sorted(all_worker_ids_set)
     any_batch_not_ready = any(b["status"] != "READY_FOR_REVIEW" for b in per_batch)
     is_running = is_staging_now or (tot_pending + tot_claimed) > 0 or any_batch_not_ready
 
     return {
+        "stage2_completed": int(tot_s2_done),
+        "stage2_total": int(tot_s2_total),
+        "stage2_active_workers": int(tot_s2_active),
+        "max_id_workers": MAX_CONCURRENT_ID_WORKERS,
+        "max_stage2_workers": MAX_STAGE2_POLISH_WORKERS,
         "is_running": bool(is_running),
         "is_staging": bool(is_staging_now),
         "staging_progress": staging_prog,
@@ -3375,6 +3453,8 @@ def run_queue_consumer_worker(
                         phase_timings=norm_res["phase_timings"],
                         heartbeat_sibling_ids=sib_ids,
                         db_path=eff_db_path,
+                        # Injected test processors only auto-enqueue Stage-2 when a polish fn is injected too
+                        auto_enqueue_stage2=_STAGE2_POLISH_FN is not None,
                     )
                     cards_done += 1
 
@@ -3594,6 +3674,18 @@ def run_queue_consumer_worker(
         if stopped_early:
             break
 
+    # Let this process's CPU Stage-2 polish threads (`slot_polish_1..2`) drain before the Stage-1
+    # consumer exits (daemon threads would otherwise die with the process; stale claims are recovered).
+    if not stopped_early:
+        try:
+            ensure_stage2_polish_workers(db_path=eff_db_path)
+            wait_for_stage2_polish_idle(
+                db_path=eff_db_path,
+                timeout=float(RUNTIME_CONFIG.get("stage2_drain_timeout_sec", 1800) or 1800),
+            )
+        except Exception:
+            pass
+
     return {
         "ok": True,
         "worker_id": worker_id,
@@ -3611,10 +3703,534 @@ def run_queue_consumer_worker(
     }
 
 
+# ==============================================================================
+# STAGE-1 ID CAP + STAGE-2 CPU POLISH / PRE-GRADE QUEUE (`stage2_polish_queue`)
+# ==============================================================================
+MAX_CONCURRENT_ID_WORKERS = 1
+STAGE1_ID_SLOT = "slot_id"
+MAX_STAGE2_POLISH_WORKERS = 2
+STAGE2_POLISH_SLOTS: tuple[str, ...] = tuple(f"slot_polish_{i}" for i in range(1, MAX_STAGE2_POLISH_WORKERS + 1))
+STAGE2_STALE_CLAIM_TIMEOUT_SEC = 600.0
+STAGE2_IDLE_EXIT_SEC = 1.5
+
+_STAGE2_SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS stage2_polish_queue (
+    s2_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    batch_name TEXT NOT NULL,
+    sku TEXT NOT NULL,
+    out_dir TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'pending',
+    source TEXT NOT NULL DEFAULT 'stage1_definitive',
+    worker_id TEXT,
+    worker_pid INTEGER,
+    enqueued_at REAL NOT NULL DEFAULT 0.0,
+    claimed_at REAL,
+    completed_at REAL,
+    attempt_count INTEGER NOT NULL DEFAULT 0,
+    result_json TEXT,
+    error_msg TEXT,
+    UNIQUE(batch_name, sku)
+);
+CREATE INDEX IF NOT EXISTS idx_stage2_status ON stage2_polish_queue(status, s2_id);
+CREATE INDEX IF NOT EXISTS idx_stage2_batch ON stage2_polish_queue(batch_name, status);
+"""
+
+_STAGE2_LOCK = threading.RLock()
+_STAGE2_THREADS: dict[tuple[str, str], threading.Thread] = {}
+_STAGE2_POLISH_FN: Optional[Callable[..., dict]] = None
+
+
+def set_stage2_polish_fn(fn: Optional[Callable[..., dict]]) -> None:
+    """Injects a Stage-2 polish callable `(out_dir, sku, item_metadata=, manifest_row=) -> dict` (tests)."""
+    global _STAGE2_POLISH_FN
+    _STAGE2_POLISH_FN = fn
+
+
+def _ensure_stage2_schema(conn: sqlite3.Connection) -> None:
+    conn.executescript(_STAGE2_SCHEMA_SQL)
+
+
+def _is_definitive_manifest_row(manifest_row: Optional[dict]) -> bool:
+    if not isinstance(manifest_row, dict):
+        return False
+    if str(manifest_row.get("Needs_Review", "")).strip().lower() in ("true", "1", "yes"):
+        return False
+    if str(manifest_row.get("Is_Graded", "False")).strip().lower() == "true":
+        return False
+    return not str(manifest_row.get("Est_PSA") or "").strip()
+
+
+def _stage2_insert_rows(
+    conn: sqlite3.Connection,
+    batch_name: str,
+    skus: Sequence[str],
+    *,
+    out_dir: str = "",
+    source: str = "",
+) -> int:
+    now_ts = time.time()
+    n = 0
+    for sku in skus:
+        sku_s = str(sku or "").strip()
+        if not sku_s:
+            continue
+        cur = conn.execute(
+            """
+            INSERT INTO stage2_polish_queue (batch_name, sku, out_dir, status, source, enqueued_at)
+            VALUES (?, ?, ?, 'pending', ?, ?)
+            ON CONFLICT(batch_name, sku) DO UPDATE SET
+                status = 'pending', source = excluded.source, enqueued_at = excluded.enqueued_at,
+                worker_id = NULL, worker_pid = NULL, claimed_at = NULL, error_msg = NULL
+            WHERE stage2_polish_queue.status = 'failed'
+            """,
+            (str(batch_name), sku_s, str(out_dir or ""), str(source or "stage1_definitive"), now_ts),
+        )
+        n += int(cur.rowcount or 0)
+    return n
+
+
+def _resolve_batch_out_dir(conn: sqlite3.Connection, batch_name: str) -> str:
+    try:
+        r = conn.execute("SELECT out_dir FROM scan_batches WHERE batch_name = ?", (batch_name,)).fetchone()
+        if r is not None and str(r["out_dir"] or "").strip():
+            return str(r["out_dir"])
+    except Exception:
+        pass
+    return str(_resolve_live_batches_dir() / sanitize_filename_part(batch_name))
+
+
+def enqueue_stage2_polish(
+    batch_name: str,
+    skus: Sequence[str],
+    *,
+    source: str = "stage1_definitive",
+    db_path: Optional[Path] = None,
+    start_workers: bool = True,
+) -> dict[str, Any]:
+    """Enqueues SKUs into `stage2_polish_queue` (idempotent; `done`/active rows are never re-run)."""
+    eff_db_path = resolve_queue_db_path(db_path)
+    clean = [str(s).strip() for s in (skus or []) if str(s or "").strip()]
+    if not batch_name or not clean:
+        return {"ok": True, "batch_name": batch_name, "enqueued": 0, "workers_started": 0}
+    conn = _open_queue_db(eff_db_path, ensure_schema=True)
+    try:
+        _ensure_stage2_schema(conn)
+        out_dir = _resolve_batch_out_dir(conn, batch_name)
+        _begin_immediate_with_retry(conn)
+        try:
+            n = _stage2_insert_rows(conn, batch_name, clean, out_dir=out_dir, source=source)
+            conn.execute("COMMIT;")
+        except Exception:
+            try:
+                conn.execute("ROLLBACK;")
+            except Exception:
+                pass
+            raise
+    finally:
+        conn.close()
+    try:
+        od_p = Path(out_dir)
+        if od_p.is_dir():
+            with interprocess_file_lock(od_p / ".manifest_flush.lock", timeout=30.0):
+                _write_batch_stage2_metadata(batch_name, od_p, eff_db_path)
+    except Exception:
+        pass
+    started = 0
+    if start_workers:
+        started = int(ensure_stage2_polish_workers(db_path=eff_db_path).get("workers_started") or 0)
+    return {"ok": True, "batch_name": batch_name, "enqueued": n, "workers_started": started}
+
+
+def enqueue_confirmed_skus_for_stage2(
+    batch_name: str,
+    skus: Sequence[str],
+    *,
+    db_path: Optional[Path] = None,
+) -> dict[str, Any]:
+    """
+    Called from `POST /api/batches/update` when cards are confirmed (`confirmOnly` / `Needs_Review -> False`):
+    enqueues them for CPU Stage-2 polish/pre-grade and starts idle `slot_polish_1..2` workers.
+    """
+    res = enqueue_stage2_polish(batch_name, skus, source="user_confirmed", db_path=db_path, start_workers=True)
+    try:
+        _bump_hub_revisions("batches", "lanes")
+    except Exception:
+        pass
+    return res
+
+
+def claim_next_stage2_items(
+    worker_id: str,
+    *,
+    limit: int = 1,
+    db_path: Optional[Path] = None,
+    stale_timeout_sec: float = STAGE2_STALE_CLAIM_TIMEOUT_SEC,
+) -> list[dict[str, Any]]:
+    eff_db_path = resolve_queue_db_path(db_path)
+    if not eff_db_path.is_file():
+        return []
+    now_ts = time.time()
+    conn = _open_queue_db(eff_db_path, ensure_schema=False)
+    try:
+        _ensure_stage2_schema(conn)
+        _begin_immediate_with_retry(conn)
+        try:
+            for st in conn.execute(
+                "SELECT s2_id, worker_pid, claimed_at FROM stage2_polish_queue WHERE status = 'claimed'"
+            ).fetchall():
+                dead = not _is_worker_pid_alive(int(st["worker_pid"] or 0))
+                stale = (now_ts - float(st["claimed_at"] or 0.0)) > float(stale_timeout_sec)
+                if dead or stale:
+                    conn.execute(
+                        "UPDATE stage2_polish_queue SET status='pending', worker_id=NULL, worker_pid=NULL WHERE s2_id=?",
+                        (int(st["s2_id"]),),
+                    )
+            rows = conn.execute(
+                "SELECT * FROM stage2_polish_queue WHERE status = 'pending' ORDER BY s2_id ASC LIMIT ?",
+                (max(1, int(limit)),),
+            ).fetchall()
+            claimed = [dict(r) for r in rows]
+            for r in claimed:
+                conn.execute(
+                    """UPDATE stage2_polish_queue SET status='claimed', worker_id=?, worker_pid=?, claimed_at=?,
+                       attempt_count = attempt_count + 1 WHERE s2_id=?""",
+                    (str(worker_id), os.getpid(), now_ts, int(r["s2_id"])),
+                )
+            conn.execute("COMMIT;")
+        except Exception:
+            try:
+                conn.execute("ROLLBACK;")
+            except Exception:
+                pass
+            raise
+    finally:
+        conn.close()
+    return claimed
+
+
+def _merge_stage2_into_batch_outputs(
+    batch_name: str,
+    sku: str,
+    out_dir: Path,
+    *,
+    status: str,
+    grade_fields: dict[str, str],
+    corners_file: str,
+    db_path: Path,
+) -> None:
+    """
+    Writes Stage-2 results under `<out_dir>/.manifest_flush.lock` (the per-batch manifest lock):
+    only grade fields + `Corners_File` + `Stage2_Status` are touched — user-editable identity/review
+    fields (`_USER_EDITABLE_MANIFEST_FIELDS`) are NEVER overwritten. SQLite `manifest_row_json` is
+    updated too so later Stage-1 flushes keep the grades.
+    """
+    safe_fields = {k: v for k, v in (grade_fields or {}).items() if k not in _USER_EDITABLE_MANIFEST_FIELDS}
+    if corners_file:
+        safe_fields["Corners_File"] = corners_file
+    safe_fields["Stage2_Status"] = status
+    out_dir.mkdir(parents=True, exist_ok=True)
+    with interprocess_file_lock(out_dir / ".manifest_flush.lock", timeout=30.0):
+        conn = _open_queue_db(db_path, ensure_schema=False)
+        try:
+            r = conn.execute(
+                "SELECT item_id, manifest_row_json, item_metadata_json FROM scan_card_items WHERE batch_name=? AND preassigned_sku=?",
+                (batch_name, sku),
+            ).fetchone()
+            if r is not None:
+                man = json.loads(r["manifest_row_json"] or "{}") if r["manifest_row_json"] else {}
+                im = json.loads(r["item_metadata_json"] or "{}") if r["item_metadata_json"] else {}
+                if isinstance(man, dict):
+                    man.update(safe_fields)
+                if isinstance(im, dict):
+                    im["stage2_status"] = status
+                    im["est_psa"] = safe_fields.get("Est_PSA", im.get("est_psa", ""))
+                conn.execute(
+                    "UPDATE scan_card_items SET manifest_row_json=?, item_metadata_json=? WHERE item_id=?",
+                    (json.dumps(man, ensure_ascii=False), json.dumps(im, ensure_ascii=False), int(r["item_id"])),
+                )
+        finally:
+            conn.close()
+
+        man_path = out_dir / "Batch_Inventory_Manifest.csv"
+        if man_path.is_file():
+            try:
+                df = pd.read_csv(man_path, dtype=str, keep_default_na=False)
+                mask = df["SKU"].astype(str).str.strip() == str(sku)
+                if mask.any():
+                    for k, v in safe_fields.items():
+                        if k not in df.columns:
+                            df[k] = ""
+                        df.loc[mask, k] = str(v)
+                    _atomic_write_csv_df(man_path, df, encoding="utf-8-sig")
+            except Exception:
+                pass
+        im_path = out_dir / "batch_items_metadata.json"
+        if im_path.is_file():
+            try:
+                im_all = json.loads(im_path.read_text(encoding="utf-8-sig"))
+                if isinstance(im_all, dict) and isinstance(im_all.get(sku), dict):
+                    im_all[sku]["stage2_status"] = status
+                    im_all[sku]["est_psa"] = safe_fields.get("Est_PSA", "")
+                    _atomic_write_json(im_path, im_all)
+            except Exception:
+                pass
+
+
+def get_stage2_progress(batch_name: Optional[str] = None, *, db_path: Optional[Path] = None) -> dict[str, dict[str, int]]:
+    """Returns `{batch_name: {stage2_total, stage2_completed, stage2_failed, stage2_pending, stage2_active}}`."""
+    eff_db_path = resolve_queue_db_path(db_path)
+    out: dict[str, dict[str, int]] = {}
+    if not eff_db_path.is_file():
+        return out
+    try:
+        conn = _open_queue_db(eff_db_path, ensure_schema=False)
+    except Exception:
+        return out
+    try:
+        return _query_stage2_progress(conn, batch_name)
+    finally:
+        conn.close()
+
+
+def _query_stage2_progress(conn: sqlite3.Connection, batch_name: Optional[str] = None) -> dict[str, dict[str, int]]:
+    """Stage-2 per-batch counts on an already-open connection (no extra connect -> keeps summary <5ms)."""
+    out: dict[str, dict[str, int]] = {}
+    try:
+        chk = conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name='stage2_polish_queue'"
+        ).fetchone()
+        if chk is None:
+            return out
+        q = """
+            SELECT batch_name,
+                   COUNT(*) AS total,
+                   COALESCE(SUM(CASE WHEN status='done' THEN 1 ELSE 0 END), 0) AS done,
+                   COALESCE(SUM(CASE WHEN status='failed' THEN 1 ELSE 0 END), 0) AS failed,
+                   COALESCE(SUM(CASE WHEN status='pending' THEN 1 ELSE 0 END), 0) AS pending,
+                   COALESCE(SUM(CASE WHEN status='claimed' THEN 1 ELSE 0 END), 0) AS active
+            FROM stage2_polish_queue {where} GROUP BY batch_name
+        """
+        if batch_name:
+            rows = conn.execute(q.format(where="WHERE batch_name = ?"), (batch_name,)).fetchall()
+        else:
+            rows = conn.execute(q.format(where="")).fetchall()
+        for r in rows:
+            out[str(r["batch_name"])] = {
+                "stage2_total": int(r["total"] or 0),
+                "stage2_completed": int(r["done"] or 0),
+                "stage2_failed": int(r["failed"] or 0),
+                "stage2_pending": int(r["pending"] or 0),
+                "stage2_active": int(r["active"] or 0),
+            }
+    except Exception:
+        return out
+    return out
+
+
+def _write_batch_stage2_metadata(batch_name: str, out_dir: Path, db_path: Path) -> None:
+    """Per-batch metadata: `<out_dir>/batch_stage2_progress.json` + merge into `batch_ingest_report.json`."""
+    prog = get_stage2_progress(batch_name, db_path=db_path).get(batch_name) or {
+        "stage2_total": 0, "stage2_completed": 0, "stage2_failed": 0, "stage2_pending": 0, "stage2_active": 0,
+    }
+    payload = {"batch_name": batch_name, **prog, "updated_at": datetime.now().isoformat(timespec="seconds")}
+    try:
+        _atomic_write_json(out_dir / "batch_stage2_progress.json", payload)
+    except Exception:
+        pass
+    for rep_name in ("batch_ingest_report.json", "ingest_report.json"):
+        rep_p = out_dir / rep_name
+        if not rep_p.is_file():
+            continue
+        try:
+            rep = json.loads(rep_p.read_text(encoding="utf-8-sig"))
+            if isinstance(rep, dict):
+                rep["stage2_completed"] = prog["stage2_completed"]
+                rep["stage2_total"] = prog["stage2_total"]
+                _atomic_write_json(rep_p, rep)
+        except Exception:
+            pass
+
+
+def _complete_stage2_item(s2_id: int, *, ok: bool, result: dict, error_msg: str, db_path: Path) -> None:
+    conn = _open_queue_db(db_path, ensure_schema=False)
+    try:
+        _begin_immediate_with_retry(conn)
+        try:
+            conn.execute(
+                "UPDATE stage2_polish_queue SET status=?, completed_at=?, result_json=?, error_msg=? WHERE s2_id=?",
+                (
+                    "done" if ok else "failed",
+                    time.time(),
+                    json.dumps(result or {}, ensure_ascii=False, default=str),
+                    str(error_msg or ""),
+                    int(s2_id),
+                ),
+            )
+            conn.execute("COMMIT;")
+        except Exception:
+            try:
+                conn.execute("ROLLBACK;")
+            except Exception:
+                pass
+            raise
+    finally:
+        conn.close()
+
+
+def process_stage2_item(item: dict[str, Any], *, db_path: Optional[Path] = None, log_cb: Optional[Callable[[str], None]] = None) -> dict:
+    """Runs CPU-only polish for one claimed `stage2_polish_queue` row and writes results back safely."""
+    eff_db_path = resolve_queue_db_path(db_path)
+    b_name = str(item.get("batch_name") or "")
+    sku_s = str(item.get("sku") or "")
+    out_dir = Path(str(item.get("out_dir") or "")) if item.get("out_dir") else (
+        _resolve_live_batches_dir() / sanitize_filename_part(b_name)
+    )
+    polish_fn = _STAGE2_POLISH_FN
+    if polish_fn is None:
+        from Core.batch_processor import run_stage2_polish_for_sku as polish_fn  # type: ignore[no-redef]
+    res: dict = {}
+    err = ""
+    try:
+        try:
+            _merge_stage2_into_batch_outputs(
+                b_name, sku_s, out_dir, status="grading", grade_fields={}, corners_file="", db_path=eff_db_path
+            )
+        except Exception:
+            pass
+        res = dict(polish_fn(out_dir, sku_s, log_cb=log_cb) or {})
+        ok = bool(res.get("ok", True))
+        err = str(res.get("error") or "")
+    except Exception as exc:
+        ok = False
+        err = f"{type(exc).__name__}: {exc}"
+    try:
+        _merge_stage2_into_batch_outputs(
+            b_name,
+            sku_s,
+            out_dir,
+            status="done" if ok else "failed",
+            grade_fields=dict(res.get("grade_fields") or {}) if ok else {},
+            corners_file=str(res.get("corners_file") or "") if ok else "",
+            db_path=eff_db_path,
+        )
+    except Exception as w_exc:
+        if log_cb:
+            log_cb(f"  ⚠️ [Stage-2] Write-back failed for {sku_s}: {w_exc}")
+    _complete_stage2_item(int(item["s2_id"]), ok=ok, result=res, error_msg=err, db_path=eff_db_path)
+    try:
+        out_dir.mkdir(parents=True, exist_ok=True)
+        with interprocess_file_lock(out_dir / ".manifest_flush.lock", timeout=30.0):
+            _write_batch_stage2_metadata(b_name, out_dir, eff_db_path)
+    except Exception:
+        pass
+    return {"ok": ok, "sku": sku_s, "batch_name": b_name, "error": err}
+
+
+def run_stage2_polish_worker(
+    worker_id: str,
+    *,
+    db_path: Optional[Path] = None,
+    idle_exit_sec: float = STAGE2_IDLE_EXIT_SEC,
+    stop_event: Optional[threading.Event] = None,
+    log_cb: Optional[Callable[[str], None]] = None,
+) -> dict[str, Any]:
+    """CPU-only polish loop (`slot_polish_N`): claims one card at a time until idle for `idle_exit_sec`."""
+    eff_db_path = resolve_queue_db_path(db_path)
+    processed = 0
+    failed = 0
+    idle_since: Optional[float] = None
+    while not (stop_event is not None and stop_event.is_set()):
+        try:
+            items = claim_next_stage2_items(worker_id, limit=1, db_path=eff_db_path)
+        except Exception:
+            items = []
+        if not items:
+            if idle_since is None:
+                idle_since = time.time()
+            if (time.time() - idle_since) >= float(idle_exit_sec):
+                break
+            time.sleep(0.2)
+            continue
+        idle_since = None
+        for it in items:
+            r = process_stage2_item(it, db_path=eff_db_path, log_cb=log_cb)
+            processed += 1
+            failed += 0 if r.get("ok") else 1
+    try:
+        _bump_hub_revisions("batches")
+    except Exception:
+        pass
+    return {"ok": True, "worker_id": worker_id, "processed": processed, "failed": failed}
+
+
+def ensure_stage2_polish_workers(
+    *,
+    db_path: Optional[Path] = None,
+    max_workers: Optional[int] = None,
+    log_cb: Optional[Callable[[str], None]] = None,
+) -> dict[str, Any]:
+    """
+    Starts up to `MAX_STAGE2_POLISH_WORKERS` (2) CPU-only daemon polish threads (`slot_polish_1..2`) in the
+    current process when `stage2_polish_queue` has pending work. Never restarts live workers.
+    """
+    eff_db_path = resolve_queue_db_path(db_path)
+    cap = max(1, min(MAX_STAGE2_POLISH_WORKERS, int(max_workers or MAX_STAGE2_POLISH_WORKERS)))
+    pending = sum(int(v.get("stage2_pending") or 0) for v in get_stage2_progress(db_path=eff_db_path).values())
+    db_key = _db_state_key(eff_db_path)
+    started = 0
+    with _STAGE2_LOCK:
+        alive = [s for s in STAGE2_POLISH_SLOTS[:cap] if (_STAGE2_THREADS.get((db_key, s)) or None) is not None and _STAGE2_THREADS[(db_key, s)].is_alive()]
+        want = min(cap, max(len(alive), pending))
+        for slot in STAGE2_POLISH_SLOTS[:cap]:
+            if len(alive) + started >= want:
+                break
+            th = _STAGE2_THREADS.get((db_key, slot))
+            if th is not None and th.is_alive():
+                continue
+            th = threading.Thread(
+                target=run_stage2_polish_worker,
+                name=f"tabulas-{slot}",
+                kwargs={"worker_id": f"{slot}:{os.getpid()}", "db_path": eff_db_path, "log_cb": log_cb},
+                daemon=True,
+            )
+            _STAGE2_THREADS[(db_key, slot)] = th
+            th.start()
+            started += 1
+        active = [s for s in STAGE2_POLISH_SLOTS if (_STAGE2_THREADS.get((db_key, s)) is not None and _STAGE2_THREADS[(db_key, s)].is_alive())]
+    return {"ok": True, "workers_started": started, "active_workers": len(active), "slots": active, "pending": pending}
+
+
+def wait_for_stage2_polish_idle(*, db_path: Optional[Path] = None, timeout: float = 60.0) -> bool:
+    """Joins this process's polish threads (used by Stage-1 consumers before exiting, and by tests)."""
+    eff_db_path = resolve_queue_db_path(db_path)
+    db_key = _db_state_key(eff_db_path)
+    deadline = time.time() + max(0.1, float(timeout))
+    while time.time() < deadline:
+        with _STAGE2_LOCK:
+            ths = [t for (k, _s), t in _STAGE2_THREADS.items() if k == db_key and t.is_alive()]
+        if not ths:
+            return True
+        ths[0].join(timeout=min(0.5, max(0.01, deadline - time.time())))
+    return False
+
+
 __all__ = [
     "DEFAULT_MICRO_SLICE_SIZE",
     "DEFAULT_STALE_CLAIM_TIMEOUT_SEC",
+    "MAX_CONCURRENT_ID_WORKERS",
     "MAX_ITEM_ATTEMPTS",
+    "MAX_STAGE2_POLISH_WORKERS",
+    "STAGE1_ID_SLOT",
+    "STAGE2_POLISH_SLOTS",
+    "claim_next_stage2_items",
+    "enqueue_confirmed_skus_for_stage2",
+    "enqueue_stage2_polish",
+    "ensure_stage2_polish_workers",
+    "get_stage2_progress",
+    "process_stage2_item",
+    "run_stage2_polish_worker",
+    "set_stage2_polish_fn",
+    "wait_for_stage2_polish_idle",
     "claim_next_micro_slice",
     "deserialize_scan_card_unit",
     "enqueue_scoped_batches",

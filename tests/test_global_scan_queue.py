@@ -787,7 +787,7 @@ def test_cli_global_queue_workers_and_startup_maintenance_archive_d(monkeypatch,
     assert maint_res["archived_log_dirs"] == 1
     assert len(fast_move_calls) >= 1
 
-    # 2. Verify ensure_global_scan_queue_workers launches up to MAX_CONCURRENT_SCAN_WORKERS (3) with generic payload
+    # 2. Verify ensure_global_scan_queue_workers launches up to MAX_CONCURRENT_ID_WORKERS (1) with generic payload
     for idx in range(1, 25):
         _write_fast_single_card_pair(paths["incoming"] / "CLI_Batch_24", idx)
 
@@ -818,8 +818,8 @@ def test_cli_global_queue_workers_and_startup_maintenance_archive_d(monkeypatch,
 
     fan_res = cli.start_batch_scan_fanout()
     assert fan_res["total_cards_enqueued"] == 24
-    assert fan_res["workers_started"] == 3
-    assert len(spawned_payloads) == 3
+    assert fan_res["workers_started"] == gsq.MAX_CONCURRENT_ID_WORKERS == 1
+    assert len(spawned_payloads) == 1
 
     for sp in spawned_payloads:
         assert sp["spec"]["title"] == "Batch Scan Queue Worker"

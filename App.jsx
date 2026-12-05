@@ -1372,8 +1372,25 @@ function ZoomableCardImagePane({ src, alt, heightClass = 'h-48', enableFullResUp
   );
 }
 
+const setChecklistCacheRef = { current: new Map() };
+
+function _filterCachedChecklistMatches(matches, qStr) {
+  const safe = Array.isArray(matches) ? matches : [];
+  const qLow = String(qStr || '').trim().toLowerCase();
+  if (!qLow) return safe.slice(0, 45);
+  const qNoHash = qLow.replace(/^#/, '');
+  return safe
+    .filter((m) => {
+      const cn = String(m.cardNumber || '').toLowerCase();
+      const plr = String(m.player || '').toLowerCase();
+      const tm = String(m.team || '').toLowerCase();
+      return (qNoHash && cn.includes(qNoHash)) || plr.includes(qLow) || tm.includes(qLow);
+    })
+    .slice(0, 45);
+}
+
 function SideBySideCardComparison({
-  scanFrontUrl, scanBackUrl, cornersUrl, setName, subsetName, cardNumber,
+  scanFrontUrl, scanBackUrl, cornersUrl, setName, subsetName, cardNumber, tcdbCid = '',
   initialTmplFrontRel, initialTmplBackRel, heightClass = 'h-48',
 }) {
   const [tmplRef, setTmplRef] = useState({
@@ -1388,8 +1405,22 @@ function SideBySideCardComparison({
   useEffect(() => {
     if (!setName) return;
     let active = true;
-    const params = new URLSearchParams({ set: setName, subset: subsetName || 'Base', cardNumber: String(cardNumber || '').replace(/^#/, '') });
-    fetch(`${NODE_API_BASE}/templates/lookup?${params.toString()}`)
+    const controller = new AbortController();
+    setTmplRef((prev) => ({
+      ...prev,
+      front_rel: initialTmplFrontRel || '',
+      back_rel: initialTmplBackRel || '',
+      front_data_url: '',
+      is_synthetic_preview: false,
+      synthetic_peer_count: 0,
+    }));
+    const params = new URLSearchParams({
+      set: setName,
+      subset: subsetName || 'Base',
+      cardNumber: String(cardNumber || '').replace(/^#/, ''),
+    });
+    if (tcdbCid) params.set('tcdbCid', String(tcdbCid));
+    fetch(`${NODE_API_BASE}/templates/lookup?${params.toString()}`, { signal: controller.signal })
       .then((r) => r.json())
       .then((res) => active && res && setTmplRef({
         front_rel: res.front_rel || initialTmplFrontRel || '',
@@ -1400,8 +1431,11 @@ function SideBySideCardComparison({
         synthetic_peer_count: Number(res.synthetic_peer_count || 0),
       }))
       .catch(() => {});
-    return () => { active = false; };
-  }, [setName, subsetName, cardNumber, initialTmplFrontRel, initialTmplBackRel]);
+    return () => {
+      active = false;
+      controller.abort();
+    };
+  }, [setName, subsetName, cardNumber, tcdbCid, initialTmplFrontRel, initialTmplBackRel]);
 
   const isSynthFront = Boolean(tmplRef.is_synthetic_preview && tmplRef.front_data_url);
   const tmplFrontUrl = isSynthFront
@@ -2865,6 +2899,7 @@ function GuidedReviewCardItem({
   const draftRef = useRef(draft);
   draftRef.current = draft;
   const autofillSeqRef = useRef(0);
+  const lookupSeqRef = useRef(0);
   const cnumFocusedValRef = useRef('');
 
   const applyDraftPatch = useCallback((patchOrFn) => {
@@ -2904,25 +2939,44 @@ function GuidedReviewCardItem({
     }
   }, [hasFieldChanges, optimisticConfirmed]);
 
-  // Live debounced checklist lookup for type-ahead search & validated subset dropdown
+  // Live debounced checklist lookup with per-set client cache + seq/AbortController guard
   useEffect(() => {
     if (!curSet) return;
     let active = true;
+    const controller = new AbortController();
+    const reqId = ++lookupSeqRef.current;
+    const cacheKey = normalizeSetName(curSet).toLowerCase();
+    const cachedSet = setChecklistCacheRef.current.get(cacheKey);
+    if (cachedSet) {
+      setLookupData({
+        subsets: cachedSet.subsets,
+        matches: _filterCachedChecklistMatches(cachedSet.matches, searchQ),
+      });
+    }
     const timer = setTimeout(() => {
-      const p = new URLSearchParams({ set: curSet, q: searchQ, limit: '45' });
-      fetch(`${NODE_API_BASE}/checklists/lookup?${p.toString()}`)
+      const fetchLimit = searchQ ? '45' : '200';
+      const p = new URLSearchParams({ set: curSet, q: searchQ, limit: fetchLimit });
+      fetch(`${NODE_API_BASE}/checklists/lookup?${p.toString()}`, { signal: controller.signal })
         .then((r) => r.json())
         .then((d) => {
-          if (active && d) {
-            setLookupData({
-              subsets: Array.isArray(d.subsets) && d.subsets.length > 0 ? d.subsets : ['Base'],
-              matches: Array.isArray(d.matches) ? d.matches : [],
-            });
+          if (!active || reqId !== lookupSeqRef.current || !d) return;
+          const nextSubsets = Array.isArray(d.subsets) && d.subsets.length > 0 ? d.subsets : ['Base'];
+          const nextMatches = Array.isArray(d.matches) ? d.matches : [];
+          if (!searchQ) {
+            setChecklistCacheRef.current.set(cacheKey, { subsets: nextSubsets, matches: nextMatches });
           }
+          setLookupData({
+            subsets: nextSubsets,
+            matches: nextMatches.slice(0, 45),
+          });
         })
         .catch(() => {});
-    }, searchQ ? 180 : 0);
-    return () => { active = false; clearTimeout(timer); };
+    }, searchQ ? 140 : (cachedSet ? 300 : 0));
+    return () => {
+      active = false;
+      clearTimeout(timer);
+      controller.abort();
+    };
   }, [curSet, searchQ]);
 
   const fetchParallelOptions = (setVal, cnVal, subVal) => {
@@ -3226,9 +3280,19 @@ function GuidedReviewCardItem({
           </span>
           {isCardGradedRow(card) ? (
             <span className="font-mono text-amber-300 font-bold">🏆 {formatGradedBadgeLabel(card)}</span>
-          ) : (
-            <span className="font-mono text-slate-400">PSA {card.Est_PSA || '—'} / BGS {card.Est_BGS || '—'}</span>
-          )}
+          ) : (() => {
+            const hasPsa = Boolean(card.Est_PSA && String(card.Est_PSA).trim() && String(card.Est_PSA).trim() !== '—');
+            const isStage2Pending = !hasPsa && (
+              Boolean(card.fast_id_only)
+              || String(card.stage2_status || '').toLowerCase() === 'queued'
+              || String(card.stage2_status || '').toLowerCase() === 'grading'
+              || (String(card.Needs_Review || '').toLowerCase() !== 'true' && String(card.OCR_Signals || '').includes('UserConfirmed'))
+            );
+            if (isStage2Pending) {
+              return <span className="font-mono text-amber-300 font-semibold animate-pulse">⏳ Grading...</span>;
+            }
+            return <span className="font-mono text-slate-400">PSA {card.Est_PSA || '—'} / BGS {card.Est_BGS || '—'}</span>;
+          })()}
         </div>
       </div>
 
@@ -3301,8 +3365,9 @@ function GuidedReviewCardItem({
         setName={curSet}
         subsetName={curSub}
         cardNumber={curCnum}
-        initialTmplFrontRel={card.Matched_Template_Front}
-        initialTmplBackRel={card.Matched_Template_Back}
+        tcdbCid={draft.TCDB_CID || card.TCDB_CID || ''}
+        initialTmplFrontRel={draft.Matched_Template_Front !== undefined ? draft.Matched_Template_Front : card.Matched_Template_Front}
+        initialTmplBackRel={draft.Matched_Template_Back !== undefined ? draft.Matched_Template_Back : card.Matched_Template_Back}
         heightClass={imageHeightClass}
       />
 
@@ -3340,6 +3405,9 @@ function GuidedReviewCardItem({
                 Manual_Override: nextSub,
                 Print_Run: nextPrintRun,
                 Attributes: m.attributes || '',
+                TCDB_CID: m.tcdbCid || prev.TCDB_CID || '',
+                Matched_Template_Front: '',
+                Matched_Template_Back: '',
                 Needs_Review: 'False',
               }));
               fetchParallelOptions(nextSet, m.cardNumber, nextSub);
@@ -3585,6 +3653,7 @@ function InventoryGuidedCardItem({
   const draftRef = useRef(draft);
   draftRef.current = draft;
   const autofillSeqRef = useRef(0);
+  const lookupSeqRef = useRef(0);
   const cnumFocusedValRef = useRef('');
 
   const applyDraftPatch = useCallback((patchOrFn) => {
@@ -3614,24 +3683,44 @@ function InventoryGuidedCardItem({
     'Sub_Centering', 'Sub_Corners', 'Sub_Edges', 'Sub_Surface', 'Grading_Notes',
   ].some((k) => String(draft[k] ?? '').trim() !== String(card[k] ?? '').trim());
 
+  const invLookupSeqRef = useRef(0);
   useEffect(() => {
     if (!curSet) return;
     let active = true;
+    const controller = new AbortController();
+    const reqId = ++invLookupSeqRef.current;
+    const cacheKey = normalizeSetName(curSet).toLowerCase();
+    const cachedSet = setChecklistCacheRef.current.get(cacheKey);
+    if (cachedSet) {
+      setLookupData({
+        subsets: cachedSet.subsets,
+        matches: _filterCachedChecklistMatches(cachedSet.matches, searchQ),
+      });
+    }
     const timer = setTimeout(() => {
-      const p = new URLSearchParams({ set: curSet, q: searchQ, limit: '45' });
-      fetch(`${NODE_API_BASE}/checklists/lookup?${p.toString()}`)
+      const fetchLimit = searchQ ? '45' : '200';
+      const p = new URLSearchParams({ set: curSet, q: searchQ, limit: fetchLimit });
+      fetch(`${NODE_API_BASE}/checklists/lookup?${p.toString()}`, { signal: controller.signal })
         .then((r) => r.json())
         .then((d) => {
-          if (active && d) {
-            setLookupData({
-              subsets: Array.isArray(d.subsets) && d.subsets.length > 0 ? d.subsets : ['Base'],
-              matches: Array.isArray(d.matches) ? d.matches : [],
-            });
+          if (!active || reqId !== invLookupSeqRef.current || !d) return;
+          const nextSubsets = Array.isArray(d.subsets) && d.subsets.length > 0 ? d.subsets : ['Base'];
+          const nextMatches = Array.isArray(d.matches) ? d.matches : [];
+          if (!searchQ) {
+            setChecklistCacheRef.current.set(cacheKey, { subsets: nextSubsets, matches: nextMatches });
           }
+          setLookupData({
+            subsets: nextSubsets,
+            matches: nextMatches.slice(0, 45),
+          });
         })
         .catch(() => {});
-    }, searchQ ? 180 : 0);
-    return () => { active = false; clearTimeout(timer); };
+    }, searchQ ? 140 : (cachedSet ? 300 : 0));
+    return () => {
+      active = false;
+      clearTimeout(timer);
+      controller.abort();
+    };
   }, [curSet, searchQ]);
 
   const fetchInvParallelOptions = (setVal, cnVal, subVal) => {
@@ -3886,8 +3975,9 @@ function InventoryGuidedCardItem({
         setName={curSet}
         subsetName={curSub}
         cardNumber={curCnum}
-        initialTmplFrontRel={card.Matched_Template_Front}
-        initialTmplBackRel={card.Matched_Template_Back}
+        tcdbCid={draft.TCDB_CID || card.TCDB_CID || ''}
+        initialTmplFrontRel={draft.Matched_Template_Front !== undefined ? draft.Matched_Template_Front : card.Matched_Template_Front}
+        initialTmplBackRel={draft.Matched_Template_Back !== undefined ? draft.Matched_Template_Back : card.Matched_Template_Back}
         heightClass={imageHeightClass}
       />
 
@@ -3924,6 +4014,9 @@ function InventoryGuidedCardItem({
                 Parallel: nextSub,
                 'Print Run': nextPr,
                 Attributes: m.attributes || prev.Attributes || '',
+                TCDB_CID: m.tcdbCid || prev.TCDB_CID || '',
+                Matched_Template_Front: '',
+                Matched_Template_Back: '',
                 Needs_Review: 'False',
               }));
               fetchInvParallelOptions(nextSet, m.cardNumber, nextSub);
@@ -8771,6 +8864,8 @@ function MultiSetScopeFilterBar({
       is_staging: false,
       total_cards: 0,
       completed_cards: 0,
+      stage2_completed: 0,
+      stage2_total: 0,
       active_workers: 0,
       per_batch_progress: [],
       staging_progress: null,
@@ -8868,6 +8963,8 @@ function MultiSetScopeFilterBar({
       is_staging: Boolean(rawQ.is_staging || rawStagingProg?.is_staging),
       total_cards: Number(rawQ.total_cards || 0),
       completed_cards: Number(rawQ.completed_cards || 0),
+      stage2_completed: Number(rawQ.stage2_completed || 0),
+      stage2_total: Number(rawQ.stage2_total || 0),
       active_workers: Number(rawQ.active_workers || 0),
       per_batch_progress: Array.isArray(rawQ.per_batch_progress) ? rawQ.per_batch_progress : [],
       staging_progress: rawStagingProg,
@@ -9042,6 +9139,8 @@ function MultiSetScopeFilterBar({
     is_staging: false,
     total_cards: 0,
     completed_cards: 0,
+    stage2_completed: 0,
+    stage2_total: 0,
     active_workers: 0,
     per_batch_progress: [],
     staging_progress: null,
@@ -10539,6 +10638,16 @@ function MultiSetScopeFilterBar({
                           {qpStatus === 'READY_FOR_REVIEW' && (
                             <span className="px-2 py-0.5 rounded-full bg-emerald-950/90 border border-emerald-500/70 text-emerald-200 text-[10.5px] font-bold">
                               ✅ Ready for Review
+                            </span>
+                          )}
+                          {(isMidRun || Number(qp?.stage2_total || 0) > 0) && (
+                            <span className="px-2 py-0.5 rounded-full bg-cyan-950/90 border border-cyan-500/60 text-cyan-200 font-mono text-[10px] font-bold">
+                              ⚡ ID: {qpDone}/{qpTotal}
+                            </span>
+                          )}
+                          {Number(qp?.stage2_total || b?.stage2_total || 0) > 0 && (
+                            <span className="px-2 py-0.5 rounded-full bg-violet-950/90 border border-violet-500/60 text-violet-200 font-mono text-[10px] font-bold">
+                              📐 Grade: {Number(qp?.stage2_completed ?? b?.stage2_completed ?? 0)}/{Number(qp?.stage2_total ?? b?.stage2_total ?? 0)}
                             </span>
                           )}
                           <button
@@ -26644,6 +26753,29 @@ function App() {
                                     🚩 {b.needsReviewCount}
                                   </span>
                                 )}
+                                {(() => {
+                                  const pb = Array.isArray(activeQueueSummary.per_batch_progress)
+                                    ? activeQueueSummary.per_batch_progress.find((p) => getStagingBatchName(p) === b.batchName)
+                                    : null;
+                                  const idTotal = Number(pb?.total_cards ?? b.stage1_total ?? 0);
+                                  const idDone = Number(pb?.completed_cards ?? pb?.done_cards ?? b.stage1_completed ?? 0);
+                                  const s2Total = Number(pb?.stage2_total ?? b.stage2_total ?? 0);
+                                  const s2Done = Number(pb?.stage2_completed ?? b.stage2_completed ?? 0);
+                                  return (
+                                    <>
+                                      {idTotal > 0 && (pb?.status === 'running' || pb?.status === 'staged' || idDone < idTotal) && (
+                                        <span className="font-mono text-[10px] px-1.5 py-0.5 rounded bg-cyan-950/90 border border-cyan-600/60 text-cyan-200">
+                                          ⚡ ID: {idDone}/{idTotal}
+                                        </span>
+                                      )}
+                                      {s2Total > 0 && (
+                                        <span className="font-mono text-[10px] px-1.5 py-0.5 rounded bg-violet-950/90 border border-violet-600/60 text-violet-200">
+                                          📐 Grade: {s2Done}/{s2Total}
+                                        </span>
+                                      )}
+                                    </>
+                                  );
+                                })()}
                                 {typeof BatchLockBadge === 'function' ? (
                                   <BatchLockBadge batch={b} />
                                 ) : isTabLocked ? (

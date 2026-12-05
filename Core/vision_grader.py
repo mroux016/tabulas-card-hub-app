@@ -138,6 +138,7 @@ from Core.config import (
     format_print_run,
     interprocess_file_lock,
     norm,
+    normalize_numeric_tcdb_cid,
     parse_unified_card_filename,
     sanitize_filename_part,
     strip_accents,
@@ -3646,9 +3647,9 @@ def _find_exact_front_reference_path(
     n_cn = norm(str(card_number).lstrip("#"))
 
     set_tmpls = template_catalog.get(s_key, {}) if isinstance(template_catalog, dict) else {}
-    # 1. Exact subset in Reference_Library
+    # 1. Exact subset in Reference_Library (prefix-tolerant for truncated `[Subset]` filenames)
     for t_sub, t_bkt in set_tmpls.items():
-        if isinstance(t_bkt, dict) and canonical_subset_key(t_sub, set_name) == sub_canon:
+        if isinstance(t_bkt, dict) and _subset_tolerant_eq(t_sub, subset_name or "Base", set_name, sub_canon):
             c_list = (t_bkt.get("cards") or {}).get(n_cn, [])
             if c_list and c_list[0].get("front_path"):
                 cand = Path(c_list[0]["front_path"])
@@ -3666,6 +3667,16 @@ def _find_exact_front_reference_path(
                         return cand
 
     # 3. Direct disk lookup in Reference_Library (handles templates downloaded after cache build)
+    try:
+        tol_ref = resolve_reference_card_tolerant(
+            set_name, subset_name or "Base", card_number, template_catalog=template_catalog
+        )
+        if tol_ref and tol_ref.get("front_path"):
+            cand = Path(tol_ref["front_path"])
+            if _is_allowed(cand):
+                return cand
+    except Exception:
+        pass
     try:
         from Core.database import resolve_template_reference_paths
         disk_ref = resolve_template_reference_paths(set_name, subset_name or "Base", card_number)
@@ -5628,6 +5639,73 @@ def _extract_cnum_tokens_from_line(raw_line: str) -> tuple[set[str], set[str]]:
     return cnums, badge_cnums
 
 
+_SPLIT_INSERT_PREFIX_RE = re.compile(r"^#?([A-Z0-9]{1,6})\s*[-\u2010-\u2015]$")
+_SPLIT_INSERT_SUFFIX_RE = re.compile(r"^#?(\d{1,3}[A-Z]?)$")
+
+
+def stitch_split_insert_card_numbers(lines: list, max_gap: int = 3) -> list[str]:
+    """
+    Stitches 2-line hyphenated insert card numbers split by back OCR, e.g. `"T91-"` + `"17"` ->
+    `"T91-17"`, `"91B2-"` + `"15"` -> `"91B2-15"`. The prefix must be the last token of a line,
+    contain at least one letter (so `1991-` years / stat ranges never stitch), and the suffix must
+    be the first token of one of the next `max_gap` lines. Returns raw hyphenated strings in order.
+    """
+    out: list[str] = []
+    seen: set[str] = set()
+    clean_lines = [strip_accents(str(l or "")).strip().upper() for l in (lines or [])]
+    for i, cur in enumerate(clean_lines):
+        if not cur:
+            continue
+        toks = cur.split()
+        last_tok = toks[-1] if toks else ""
+        # Allow `T91 -` (hyphen detached as its own token)
+        if last_tok in ("-", "\u2010", "\u2011", "\u2012", "\u2013", "\u2014", "\u2015") and len(toks) >= 2:
+            last_tok = toks[-2] + "-"
+        m_pre = _SPLIT_INSERT_PREFIX_RE.match(last_tok)
+        if not m_pre:
+            continue
+        pre = m_pre.group(1)
+        if not any(ch.isalpha() for ch in pre) or re.match(r"^(19|20)\d{2}$", pre):
+            continue
+        for j in range(i + 1, min(len(clean_lines), i + 1 + max(1, int(max_gap)))):
+            nxt = clean_lines[j]
+            if not nxt:
+                continue
+            first_tok = nxt.split()[0].strip(".,:;()[]")
+            m_suf = _SPLIT_INSERT_SUFFIX_RE.match(first_tok)
+            if m_suf:
+                stitched = f"{pre}-{m_suf.group(1)}"
+                if stitched not in seen:
+                    seen.add(stitched)
+                    out.append(stitched)
+                break
+    return out
+
+
+def _apply_stitched_insert_cnums(
+    all_lines: list,
+    cnum_candidates: set,
+    series_badge_cnums: Optional[set] = None,
+    header_corner_cnums: Optional[set] = None,
+) -> list[str]:
+    """Adds stitched insert numbers with badge/header priority and demotes their bare stat-table suffix ints."""
+    stitched = stitch_split_insert_card_numbers(all_lines)
+    for raw_s in stitched:
+        tok = norm(raw_s)
+        if not tok:
+            continue
+        cnum_candidates.add(tok)
+        if series_badge_cnums is not None:
+            series_badge_cnums.add(tok)
+        if header_corner_cnums is not None:
+            header_corner_cnums.add(tok)
+        bare_suffix = norm(raw_s.split("-", 1)[1])
+        for bucket in (cnum_candidates, series_badge_cnums, header_corner_cnums):
+            if bucket is not None and bare_suffix and bare_suffix != tok:
+                bucket.discard(bare_suffix)
+    return stitched
+
+
 def match_card_identity(
     ocr_bundle: dict,
     root_df: pd.DataFrame,
@@ -5690,6 +5768,10 @@ def match_card_identity(
             if m_inline_ser:
                 cnum_candidates.add(m_inline_ser.group(1))
                 series_badge_cnums.add(m_inline_ser.group(1))
+
+    # Split 2-line insert numbers (`T91-` / `17`) take priority over stat-table integers
+    for _st_src in (corner_zoom, top_norm, top_inv, full_lines, ricoh_lines):
+        _apply_stitched_insert_cnums(list(_st_src or []), cnum_candidates, series_badge_cnums, header_corner_cnums)
 
     header_blob = norm(" ".join(header_lines))
     full_blob = norm(" ".join(full_lines + ricoh_lines))
@@ -5807,6 +5889,8 @@ def get_top_card_identity_candidates(
         for line in src:
             line_cnums, _ = _extract_cnum_tokens_from_line(line)
             cnum_candidates.update(line_cnums)
+    for _st_src in (corner_zoom, top_norm, top_inv, full_lines, ricoh_lines):
+        _apply_stitched_insert_cnums(list(_st_src or []), cnum_candidates)
 
     full_blob = norm(" ".join(full_lines + ricoh_lines))
     header_blob = norm(" ".join(header_lines))
@@ -7441,17 +7525,27 @@ def _verify_candidate_whole_image(
     # 2. Gather exact card reference images — PRIORITIZE _My_Collection (same scanner/lighting!) before Reference_Library
     candidate_pairs: list[tuple[str, str, str]] = []
     for r_item in reviewed_by_card.get((s_key, n_cnum), []):
-        if canonical_subset_key(r_item[0], set_name) == sub_canon and len(r_item) >= 4 and r_item[3]:
+        if _subset_tolerant_eq(r_item[0], subset_name or "Base", set_name, sub_canon) and len(r_item) >= 4 and r_item[3]:
             candidate_pairs.append((r_item[3], r_item[4] if len(r_item) >= 5 else "", "Reviewed_Collection"))
 
     set_tmpls = template_catalog.get(s_key, {})
     for t_sub, t_bkt in set_tmpls.items():
         if not isinstance(t_bkt, dict):
             continue
-        if canonical_subset_key(t_sub, set_name) == sub_canon:
+        if _subset_tolerant_eq(t_sub, subset_name or "Base", set_name, sub_canon):
             for c_rec in t_bkt.get("cards", {}).get(n_cnum, [])[:3]:
                 if c_rec.get("front_path"):
                     candidate_pairs.append((c_rec.get("front_path", ""), c_rec.get("back_path", ""), "Reference_Library"))
+
+    # Truncated `[Subset]` / `TCDB<cid>` / root-ref fallback in the `(Set, Card_Number)` bucket
+    if not candidate_pairs and set_name and n_cnum:
+        tol_ref = resolve_reference_card_tolerant(
+            set_name, subset_name or "Base", card_number, template_catalog=template_catalog
+        )
+        if tol_ref and tol_ref.get("front_path"):
+            candidate_pairs.append(
+                (tol_ref["front_path"], tol_ref.get("back_path", ""), f"Reference_Library_{tol_ref.get('match', 'Tolerant')}")
+            )
 
     # Guarantee 100% parity with Guided Batch Review: if lazy index missed a newly downloaded image, resolve directly on disk
     if not candidate_pairs and set_name and n_cnum:
@@ -7704,7 +7798,11 @@ def _search_set_visually(
             if not isinstance(t_bkt, dict) or not _sub_passes_scope(cand_s_name, t_sub):
                 continue
             t_canon = canonical_subset_key(t_sub, cand_s_name)
-            if t_canon == pref_sub_canon or t_canon == "BASE":
+            if (
+                t_canon == pref_sub_canon
+                or t_canon == "BASE"
+                or (preferred_subset and _subset_tolerant_eq(t_sub, preferred_subset, cand_s_name, pref_sub_canon))
+            ):
                 target_sub_buckets.insert(0, (t_sub, t_bkt))
             elif not preferred_subset or norm_scope:
                 target_sub_buckets.append((t_sub, t_bkt))
@@ -9701,10 +9799,22 @@ def identify_and_verify_card_pipeline(
     outside_scope_filter = False
     active_pass = pass1
 
-    # Escape Hatch: if scoped filter failed visual + OCR confidence (stray out-of-scope card in stack),
-    # flag `outside_scope_filter = True` and fall back to Newest-First Recency Cascade on `full_root_df`!
+    # HARD-LOCKED Explicit Set Scope: Tier 1-4 + DINOv2 + player-name fallback stay inside the scoped
+    # set(s). Escape to `outside_scope_filter` ONLY on an exact foreign CMP code OR
+    # (OCR >= 225 AND id_vis_sim >= 0.90) — see `Core.scope_filters.should_allow_outside_scope_escape`.
+    from Core.scope_filters import is_set_allowed_by_scope as _scope_set_ok_fn
+    from Core.scope_filters import should_allow_outside_scope_escape as _scope_escape_gate_fn
+
+    cmp_foreign_exact = False
+    try:
+        _cmp_set = str((learned_cmp_entry or {}).get("set") or "").strip()
+        if has_explicit_scope and detected_cmp_code and _cmp_set:
+            cmp_foreign_exact = not _scope_set_ok_fn(_cmp_set, explicit_scope_rules)
+    except Exception:
+        cmp_foreign_exact = False
+
     if has_explicit_scope and not pass1["is_confident"]:
-        outside_scope_filter = True
+        esc_pass = None
         if allow_scope_escape_hatch and clean_full_df is not None and not clean_full_df.empty:
             esc_row, esc_score, esc_reasons, esc_years = _match_pool_with_cascade(
                 working_ocr_bundle,
@@ -9726,9 +9836,25 @@ def identify_and_verify_card_pipeline(
                 locked_set_use="",
                 locked_sub_use="",
             )
-            if esc_pass["is_confident"] or esc_pass["ocr_score"] > pass1["ocr_score"] or pass1["cnum_str"] == "0":
+        gate_src = esc_pass if esc_pass is not None else pass1
+        if _scope_escape_gate_fn(
+            True,
+            foreign_cmp_exact=cmp_foreign_exact,
+            ocr_score=gate_src.get("ocr_score", 0),
+            id_vis_sim=gate_src.get("id_vis_sim", 0.0),
+        ):
+            outside_scope_filter = True
+            if esc_pass is not None and (
+                esc_pass["is_confident"] or esc_pass["ocr_score"] > pass1["ocr_score"] or pass1["cnum_str"] == "0"
+            ):
                 active_pass = esc_pass
                 work_parallels_map = base_parallels_map
+        else:
+            # Stay hard-locked inside scope; flag for review instead of escaping on weak evidence.
+            pass1 = dict(pass1)
+            pass1["force_needs_review"] = True
+            pass1["review_reasons"] = list(pass1.get("review_reasons") or []) + ["scope_locked_low_confidence"]
+            active_pass = pass1
 
     set_name = active_pass["set_name"]
     cnum_str = active_pass["cnum_str"]
@@ -10004,6 +10130,12 @@ def identify_and_verify_card_pipeline(
             if (
                 has_explicit_scope
                 and not outside_scope_filter
+                and _scope_escape_gate_fn(
+                    True,
+                    foreign_cmp_exact=cmp_foreign_exact,
+                    ocr_score=ocr_score,
+                    id_vis_sim=confirmed_vis_sim,
+                )
                 and len(full_card_subs) > len(valid_subsets)
                 and any(canonical_subset_key(fs, set_name) == "BASE" for fs in full_card_subs)
                 and not has_base_in_valid
@@ -10237,6 +10369,216 @@ def _format_rel_template_ref(img_path: Optional[Path], templates_dir: Path, revi
         return str(p)
 
 
+# ==============================================================================
+# TRUNCATED `[Subset]` + `TCDB<cid>` TOLERANT SET LIBRARY REFERENCE INDEX
+# Disk filenames cap the sanitized `[Subset]` at 42 chars (e.g.
+# `[1991_Topps_Baseball_35th_Anniversary_(Seri]`), while Master_Checklist.csv carries the full
+# `1991 Topps Baseball 35th Anniversary (Series One)`. Every `_F`/`_B` reference is indexed by BOTH
+# exact `TCDB<cid>` and `(canonical_set_key, norm(card_number))` so Tier-2 verification and the
+# DINOv2 scoped gallery never return `sim=0.000` / `Vis N/A` for `#T91-17`, `#91B2-9`, ...
+# ==============================================================================
+_REF_TOL_LOCK = threading.RLock()
+_REF_TCDB_INDEX: dict[str, dict] = {}
+_REF_SETCARD_INDEX: dict[tuple[str, str], list[dict]] = defaultdict(list)
+_REF_SCANNED_DIRS: dict[str, int] = {}
+
+
+def _subset_tolerant_eq(cand_sub: Any, target_sub: Any, set_name: str = "", target_canon: Optional[str] = None) -> bool:
+    """Exact canonical subset equality OR truncated-filename prefix match (`Core.scope_filters`)."""
+    t_canon = target_canon or canonical_subset_key(target_sub or "Base", set_name)
+    if canonical_subset_key(cand_sub or "Base", set_name) == t_canon:
+        return True
+    try:
+        from Core.scope_filters import subset_matches_truncated_prefix
+
+        return bool(subset_matches_truncated_prefix(cand_sub, target_sub, set_name))
+    except Exception:
+        return False
+
+
+def register_reference_card_record(
+    s_key: str,
+    sub_raw: str,
+    n_cnum: str,
+    cid: str = "",
+    front_path: str = "",
+    back_path: str = "",
+) -> None:
+    """Registers one Set Library reference card in the TCDB-cid + (set, card #) tolerant indexes."""
+    if not front_path and not back_path:
+        return
+    cid_s = str(cid or "").strip()
+    if cid_s.upper().startswith("TCDB"):
+        cid_s = cid_s[4:]
+    rec = {
+        "s_key": str(s_key or ""),
+        "subset": str(sub_raw or "Base"),
+        "n_cnum": str(n_cnum or ""),
+        "cid": cid_s,
+        "front_path": str(front_path or ""),
+        "back_path": str(back_path or ""),
+    }
+    with _REF_TOL_LOCK:
+        if cid_s:
+            merged = dict(_REF_TCDB_INDEX.get(cid_s) or {})
+            merged.update({k: v for k, v in rec.items() if v})
+            _REF_TCDB_INDEX[cid_s] = merged
+        if rec["s_key"] and rec["n_cnum"]:
+            bucket = _REF_SETCARD_INDEX[(rec["s_key"], rec["n_cnum"])]
+            for ex in bucket:
+                same_cid = bool(cid_s) and ex.get("cid") == cid_s
+                same_path = bool(rec["front_path"]) and ex.get("front_path") == rec["front_path"]
+                if same_cid or same_path:
+                    ex.update({k: v for k, v in rec.items() if v})
+                    return
+            bucket.append(rec)
+
+
+def clear_reference_tolerant_index() -> None:
+    with _REF_TOL_LOCK:
+        _REF_TCDB_INDEX.clear()
+        _REF_SETCARD_INDEX.clear()
+        _REF_SCANNED_DIRS.clear()
+
+
+def _scan_reference_dir_into_tolerant_index(set_dir: Path) -> None:
+    """mtime_ns-cached filename-only scan of one Reference_Library set folder (0 image decodes)."""
+    try:
+        mt = int(set_dir.stat().st_mtime_ns)
+    except Exception:
+        return
+    key = str(set_dir).lower()
+    with _REF_TOL_LOCK:
+        if _REF_SCANNED_DIRS.get(key) == mt:
+            return
+    pairs: dict[tuple[str, str, str, str], dict] = {}
+    try:
+        for img_p in set_dir.iterdir():
+            if img_p.suffix.lower() not in (".jpg", ".jpeg", ".png"):
+                continue
+            parsed = parse_unified_card_filename(img_p.name)
+            if not parsed or parsed.get("side") not in ("F", "B"):
+                continue
+            s_key_p = canonical_set_key(parsed["set"] or set_dir.name.replace("_", " "))
+            pk = (s_key_p, parsed["subset"], norm(parsed["card_number"]), str(parsed.get("id_tag") or ""))
+            ent = pairs.setdefault(pk, {"cid": parsed.get("cid") or ""})
+            ent["front_path" if parsed["side"] == "F" else "back_path"] = str(img_p)
+    except Exception:
+        return
+    for (s_k, sub_r, n_c, _idt), ent in pairs.items():
+        register_reference_card_record(
+            s_k, sub_r, n_c, ent.get("cid", ""), ent.get("front_path", ""), ent.get("back_path", "")
+        )
+    with _REF_TOL_LOCK:
+        _REF_SCANNED_DIRS[key] = mt
+
+
+def _iter_reference_set_dirs(set_name: str, templates_dir: Optional[Path] = None) -> list[Path]:
+    root = Path(templates_dir) if templates_dir else Path(REFERENCE_TEMPLATES_DIR)
+    s_key = canonical_set_key(set_name)
+    out: list[Path] = []
+    try:
+        if not root.exists():
+            return out
+        for d in root.iterdir():
+            if d.is_dir() and canonical_set_key(d.name.replace("_", " ")) == s_key:
+                out.append(d)
+    except Exception:
+        pass
+    return out
+
+
+def resolve_reference_card_tolerant(
+    set_name: str,
+    subset_name: str = "Base",
+    card_number: str = "",
+    tcdb_id: str = "",
+    template_catalog: Optional[dict] = None,
+    templates_dir: Optional[Path] = None,
+    allow_disk_scan: bool = True,
+) -> Optional[dict]:
+    """
+    Resolves a Set Library `_F`/`_B` reference pair with:
+      1. exact `TCDB<cid>`;
+      2. exact canonical `[Subset]` in the `(Set, Card_Number)` bucket;
+      3. prefix-tolerant truncated `[Subset]` (longest disk prefix wins);
+      4. base/root ref in the bucket (Base, or a disk subset that is a root prefix of the target);
+      5. any ref in that bucket (same set + same card number).
+    Returns `{front_path, back_path, subset, cid, match}` or None.
+    """
+    cid_s = normalize_numeric_tcdb_cid(tcdb_id) if str(tcdb_id or "").strip() else ""
+    if cid_s == "0":
+        cid_s = ""
+
+    def _tcdb_hit() -> Optional[dict]:
+        if not cid_s:
+            return None
+        with _REF_TOL_LOCK:
+            hit = dict(_REF_TCDB_INDEX.get(cid_s) or {})
+        if hit.get("front_path") or hit.get("back_path"):
+            hit["match"] = "TCDB"
+            return hit
+        return None
+
+    hit0 = _tcdb_hit()
+    if hit0:
+        return hit0
+
+    s_key = canonical_set_key(set_name)
+    n_cnum = norm(str(card_number or "").lstrip("#"))
+
+    def _collect() -> list[dict]:
+        if not s_key or not n_cnum or n_cnum == "0":
+            return []
+        with _REF_TOL_LOCK:
+            items = [dict(x) for x in _REF_SETCARD_INDEX.get((s_key, n_cnum), [])]
+        if isinstance(template_catalog, dict):
+            for t_sub, t_bkt in (template_catalog.get(s_key) or {}).items():
+                if not isinstance(t_bkt, dict):
+                    continue
+                for c_rec in ((t_bkt.get("cards") or {}).get(n_cnum) or []):
+                    if not isinstance(c_rec, dict):
+                        continue
+                    fp = str(c_rec.get("front_path") or "")
+                    if fp and not any(i.get("front_path") == fp for i in items):
+                        items.append({
+                            "subset": t_sub,
+                            "cid": str(c_rec.get("cid") or ""),
+                            "front_path": fp,
+                            "back_path": str(c_rec.get("back_path") or ""),
+                        })
+        return items
+
+    items = _collect()
+    if allow_disk_scan and (not items or cid_s):
+        for sd in _iter_reference_set_dirs(set_name, templates_dir):
+            _scan_reference_dir_into_tolerant_index(sd)
+        hit1 = _tcdb_hit()
+        if hit1:
+            return hit1
+        items = _collect()
+    if not items:
+        return None
+
+    tgt_sub = subset_name or "Base"
+    t_canon = canonical_subset_key(tgt_sub, set_name)
+    exact = [i for i in items if canonical_subset_key(i.get("subset") or "Base", set_name) == t_canon]
+    if exact:
+        return {**exact[0], "match": "Exact"}
+    pref = [i for i in items if _subset_tolerant_eq(i.get("subset"), tgt_sub, set_name, t_canon)]
+    if pref:
+        pref.sort(key=lambda i: len(canonical_subset_key(i.get("subset") or "", set_name)), reverse=True)
+        return {**pref[0], "match": "SubsetPrefix"}
+    roots = []
+    for i in items:
+        ck = canonical_subset_key(i.get("subset") or "Base", set_name)
+        if ck == "BASE" or (len(ck) >= 6 and t_canon.startswith(ck)):
+            roots.append(i)
+    if roots:
+        return {**roots[0], "match": "BaseRoot"}
+    return {**items[0], "match": "SetCardBucket"}
+
+
 _MEM_TEMPLATE_CACHE = None
 _LAZY_VEC_CACHE: OrderedDict[str, Optional[np.ndarray]] = OrderedDict()
 _LAZY_VEC_CACHE_MAX_SIZE = 12000
@@ -10379,6 +10721,7 @@ def index_set_templates_and_reviewed_cards(
                 pair_buckets[b_key]["s_key"] = s_key
                 pair_buckets[b_key]["sub_raw"] = sub_raw
                 pair_buckets[b_key]["n_cnum"] = n_cnum
+                pair_buckets[b_key]["cid"] = normalize_numeric_tcdb_cid(id_tag) if str(id_tag or "").upper().startswith("TCDB") else ""
                 if side_c == "F":
                     pair_buckets[b_key]["front_path"] = img_p
                 elif side_c == "B":
@@ -10420,7 +10763,11 @@ def index_set_templates_and_reviewed_cards(
                     "back_path": str(b_path) if b_path else "",
                     "front_vec": f_vec,
                     "back_vec": b_vec,
+                    "cid": str(b_info.get("cid") or ""),
                 }
+                register_reference_card_record(
+                    s_key, sub_raw, n_cnum, card_rec["cid"], card_rec["front_path"], card_rec["back_path"]
+                )
                 if n_cnum:
                     sub_bucket["cards"][n_cnum].append(card_rec)
                 if len(sub_bucket["cards"]["_GENERIC"]) < 6 and f_path is not None:
@@ -12010,6 +12357,28 @@ def _save_card_image_preserving_format(
         raise
 
 
+# Stage-2 CPU-only polish/pre-grade threads (`slot_polish_1..2`) mark themselves via this TLS flag so
+# `estimate_card_pregrade` never opens a DirectML/ONNX GPU session (keeps the RX 9070 XT free for DINOv2).
+_STAGE2_CPU_TLS = threading.local()
+
+
+def is_stage2_cpu_only_thread() -> bool:
+    return bool(getattr(_STAGE2_CPU_TLS, "cpu_only", False))
+
+
+class stage2_cpu_only_context:
+    """Context manager forcing CPU-only grading (no ONNX anomaly / GPU slot claims) on the current thread."""
+
+    def __enter__(self):
+        self._prev = is_stage2_cpu_only_thread()
+        _STAGE2_CPU_TLS.cpu_only = True
+        return self
+
+    def __exit__(self, *_exc):
+        _STAGE2_CPU_TLS.cpu_only = self._prev
+        return False
+
+
 def _derive_corners_filename(front_name: str) -> str:
     """Derives the companion `_C.jpg` filename from a `_F.jpg`, `_F.jpeg`, or `_F.png` filename."""
     s = str(front_name or "").strip()
@@ -12245,8 +12614,8 @@ def estimate_card_pregrade(
                 back_box=back_work_box,
                 front_patch_tokens=front_patch_tokens,
                 back_patch_tokens=back_patch_tokens,
-                enable_onnx_anomaly=True,
-                claim_slot=True,
+                enable_onnx_anomaly=not is_stage2_cpu_only_thread(),
+                claim_slot=not is_stage2_cpu_only_thread(),
                 overrides=ov,
                 front_inferred_edge=(front_edge_meta or {}).get("edge_inferred_side"),
                 back_inferred_edge=(back_edge_meta or {}).get("edge_inferred_side"),

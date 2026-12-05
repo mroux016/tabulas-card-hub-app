@@ -1862,6 +1862,13 @@ def ensure_global_scan_queue_workers(
     )
     gpu_cap = get_effective_max_gpu_workers()
     eff_cap = scan_cap if max_workers is not None else max(1, min(scan_cap, gpu_cap))
+    # Stage-1 ID is capped to exactly 1 GPU consumer (`slot_id` role) so DINOv2 on DirectML is never
+    # contended; CPU Stage-2 polish/pre-grade runs on `slot_polish_1..2` (Core.global_scan_queue).
+    try:
+        from Core.global_scan_queue import MAX_CONCURRENT_ID_WORKERS as _MAX_ID_W
+    except Exception:
+        _MAX_ID_W = 1
+    eff_cap = max(1, min(int(eff_cap), int(_MAX_ID_W)))
 
     running_slots = _get_running_scan_slots()
     if pending_cards <= 0:

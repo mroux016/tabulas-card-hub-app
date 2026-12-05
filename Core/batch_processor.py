@@ -3907,3 +3907,142 @@ def process_scan_micro_slice(
         "multifeeds_deleted": int(slice_out_box.get("multifeeds_deleted", 0) or 0),
         "learned_state_delta": slice_out_box.get("learned_state_delta") or {},
     }
+
+
+# ==============================================================================
+# STAGE-2 CPU-ONLY POLISH / PRE-GRADE (`slot_polish_1..2`, serviced by `Core.global_scan_queue`)
+# ==============================================================================
+STAGE2_GRADE_FIELDS: tuple[str, ...] = (
+    "Est_Grade",
+    "Est_PSA",
+    "Est_BGS",
+    "Centering_LR",
+    "Centering_TB",
+    "Sub_Centering",
+    "Sub_Corners",
+    "Sub_Edges",
+    "Sub_Surface",
+    "Grading_Notes",
+)
+
+
+def _stage2_rotate_cw(img: Image.Image, cw_deg: Any) -> Image.Image:
+    try:
+        cw = int(cw_deg or 0) % 360
+    except Exception:
+        cw = 0
+    return img.rotate(-cw, expand=True) if cw else img
+
+
+def _stage2_load_side(out_dir: Path, meta: dict, side: str, manifest_row: dict) -> Optional[Image.Image]:
+    """Full-DPI raw scan first (rotated per Stage-1 `*_rotation_cw`), then working file, then preview."""
+    key = "front" if side == "F" else "back"
+    cands: list[tuple[Path, Any]] = []
+    raw_p = str(meta.get(f"raw_{key}_path") or "").strip()
+    if raw_p:
+        cands.append((Path(raw_p), meta.get(f"{key}_rotation_cw", 0)))
+    work_fn = str(manifest_row.get("Front_File" if side == "F" else "Back_File") or "").strip()
+    if work_fn:
+        cands.append((out_dir / work_fn, 0))
+    prev_p = str(meta.get(f"preview_{side.lower()}_path") or "").strip()
+    if prev_p:
+        cands.append(((out_dir / prev_p) if not Path(prev_p).is_absolute() else Path(prev_p), 0))
+    for p_c, rot in cands:
+        try:
+            if p_c.is_file():
+                im = _load_lossless_rgb_image_file(p_c)
+                if im is None:
+                    with Image.open(p_c) as im_o:
+                        im = im_o.convert("RGB")
+                return _stage2_rotate_cw(im, rot)
+        except Exception:
+            continue
+    return None
+
+
+def run_stage2_polish_for_sku(
+    out_dir: Path | str,
+    sku: str,
+    *,
+    item_metadata: Optional[dict] = None,
+    manifest_row: Optional[dict] = None,
+    write_corners: bool = True,
+    log_cb: Optional[Callable[[str], None]] = None,
+) -> dict:
+    """
+    CPU-only Stage-2 polish for one Stage-1 Fast-ID card: full-DPI geometry polish + deskew,
+    `Centering_LR/TB`, subgrades (`Est_PSA/BGS`) and `_C.jpg` corner sheet generation.
+    Runs under `vg.stage2_cpu_only_context()` (no DirectML/ONNX GPU session). Returns
+    `{ok, sku, grade_fields, corners_file}`; manifest write-back is done by the queue under the
+    per-batch manifest lock (only grade fields + `Corners_File`, never user-editable identity fields).
+    """
+    import Core.vision_grader as vg
+
+    out_p = Path(out_dir)
+    sku_s = str(sku or "").strip()
+    meta = dict(item_metadata or {})
+    row = dict(manifest_row or {})
+    if not meta:
+        try:
+            im_all = json.loads((out_p / "batch_items_metadata.json").read_text(encoding="utf-8-sig"))
+            if isinstance(im_all, dict) and isinstance(im_all.get(sku_s), dict):
+                meta = dict(im_all[sku_s])
+        except Exception:
+            meta = {}
+    if not row:
+        try:
+            man_df = pd.read_csv(out_p / "Batch_Inventory_Manifest.csv", dtype=str, keep_default_na=False)
+            hit = man_df[man_df["SKU"].astype(str).str.strip() == sku_s]
+            if not hit.empty:
+                row = hit.iloc[0].to_dict()
+        except Exception:
+            row = {}
+
+    if str(row.get("Is_Graded", "False")).strip().lower() == "true":
+        return {"ok": True, "sku": sku_s, "skipped": "graded_slab", "grade_fields": {}, "corners_file": ""}
+
+    with vg.stage2_cpu_only_context():
+        f_im = _stage2_load_side(out_p, meta, "F", row)
+        if f_im is None:
+            return {"ok": False, "sku": sku_s, "error": "front image not found", "grade_fields": {}, "corners_file": ""}
+        b_im = _stage2_load_side(out_p, meta, "B", row) or f_im
+        geom = vg._load_batch_geometry_for_sku(out_p, sku_s) or {}
+        card_meta = {
+            "set_name": str(row.get("Set") or ""),
+            "subset": str(row.get("Subset_Parallel") or "Base"),
+            "card_size": str(row.get("Card_Size") or "auto"),
+        }
+        ov_b, diag_b = (None, None)
+        try:
+            ov_b, diag_b = vg._load_card_sidecar_overrides("batch", sku_s, batch_name=out_p.name)
+        except Exception:
+            ov_b, diag_b = (None, None)
+        g_res = _call_with_supported_kwargs(
+            vg.estimate_card_pregrade,
+            f_im,
+            b_im,
+            overrides=ov_b,
+            diagnostics_path=diag_b,
+            batch_geometry=geom if isinstance(geom, dict) else None,
+            sku=sku_s,
+            card_meta=card_meta,
+        )
+        if isinstance(g_res, tuple):
+            g_res = g_res[0]
+        grade_fields = {k: str(v) for k, v in (g_res or {}).items() if k in STAGE2_GRADE_FIELDS}
+        grade_fields["Grading_Notes"] = "Stage-2 CPU Pre-Grade"
+
+        corners_file = ""
+        if write_corners:
+            f_name = str(meta.get("deferred_front_file") or row.get("Front_File") or f"{sku_s}_F.jpg")
+            corners_file = vg._derive_corners_filename(Path(f_name).name)
+            try:
+                c_im = vg.build_corners_inspection_sheet(f_im, b_im)
+                _atomic_save_pil_image(c_im, out_p / corners_file, fmt="JPEG", quality=92)
+            except Exception as c_err:
+                corners_file = ""
+                if log_cb:
+                    log_cb(f"  ⚠️ [Stage-2] Corner sheet failed for {sku_s}: {c_err}")
+    if log_cb:
+        log_cb(f"  📐 [Stage-2] {sku_s} — PSA {grade_fields.get('Est_PSA', '')} / BGS {grade_fields.get('Est_BGS', '')}")
+    return {"ok": True, "sku": sku_s, "grade_fields": grade_fields, "corners_file": corners_file}
