@@ -6339,6 +6339,79 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
             })
             return
 
+        if route == "/api/batches/redetect-parallels" and isinstance(payload, dict):
+            import cli
+            from Core.review_api_helpers import read_manifest_csv_rows, redetect_batch_parallels
+
+            b_name = str(payload.get("batch_name") or payload.get("batchName") or "").strip()
+            raw_skus = payload.get("skus") if isinstance(payload.get("skus"), list) else []
+            skus_list = [str(s).strip() for s in raw_skus if str(s or "").strip()]
+            force_flag = bool(payload.get("force", False))
+            run_sync = bool(payload.get("sync", False))
+
+            b_dir = (BATCHES_DIR / b_name).resolve() if b_name else None
+            if (
+                not b_name
+                or b_dir is None
+                or not b_dir.is_relative_to(BATCHES_DIR.resolve())
+                or not (b_dir / "Batch_Inventory_Manifest.csv").is_file()
+            ):
+                self._send_json({"ok": False, "success": False, "error": f"Batch not found: {b_name}"}, status=404)
+                return
+
+            if run_sync:
+                st_rp, rp_res = redetect_batch_parallels(
+                    BATCHES_DIR,
+                    b_name,
+                    skus=skus_list or None,
+                    force=force_flag,
+                    log_cb=lambda m: _emit_dev_tool_monitor_line(m, tool_slug="redetect_parallels"),
+                )
+                if st_rp == 200:
+                    with _MEM_CACHE_LOCK:
+                        _BATCHES_MEM_CACHE["sig"] = None
+                self._send_json(rp_res, status=st_rp)
+                return
+
+            est_total = len(skus_list)
+            if not est_total:
+                try:
+                    _, m_rows = read_manifest_csv_rows(b_dir / "Batch_Inventory_Manifest.csv")
+                    est_total = max(1, len(m_rows))
+                except Exception:
+                    est_total = 1
+
+            job_title = (
+                f"Re-Detect Parallels ({len(skus_list)} SKU(s) in {b_name})"
+                if skus_list
+                else f"Re-Detect Parallels ({b_name})"
+            )
+            rp_payload = {
+                "batch_name": b_name,
+                "batch_dir": str(b_dir),
+                "skus": skus_list,
+                "force": force_flag,
+                "estimated_total": max(1, est_total),
+            }
+            res_job = cli.start_or_queue_background_job(
+                job_type="redetect_parallels",
+                title=job_title,
+                payload=rp_payload,
+                lane=None,
+                execution_mode="queue",
+            )
+            _log_ui_action_to_file("Batch", job_title, f"Dispatched to {res_job.get('lane')} (PID {res_job.get('pid')})")
+            self._send_json({
+                "ok": True,
+                "success": True,
+                "asyncJob": True,
+                "batch_name": b_name,
+                "skus": skus_list,
+                **res_job,
+                "lanes": _get_live_lanes_and_logs(),
+            })
+            return
+
         if route == "/api/inventory/reprocess" and isinstance(payload, dict):
             import cli
             raw_skus = payload.get("skus") if isinstance(payload.get("skus"), list) else [payload.get("sku")]

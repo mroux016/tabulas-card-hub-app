@@ -2605,3 +2605,515 @@ def resolve_template_reference_paths_tolerant(
         }
 
     return base_res
+
+
+def _load_existing_batch_side_pil(
+    b_dir: Path,
+    row: dict[str, Any],
+    m_entry: Optional[dict[str, Any]],
+    side: str,
+) -> Optional[Any]:
+    """Loads an already-oriented Front (`F`) or Back (`B`) PIL RGB image for fast parallel re-detection."""
+    from PIL import Image
+
+    sku_s = str(row.get("SKU") or "").strip()
+    col_name = "Front_File" if side == "F" else "Back_File"
+    fname = str(row.get(col_name) or "").strip()
+
+    # 1. Working `_F`/`_B` file inside batch dir if present
+    if fname:
+        cand_w = (b_dir / fname).resolve()
+        if cand_w.is_relative_to(b_dir) and cand_w.is_file():
+            try:
+                with Image.open(cand_w) as im:
+                    return im.convert("RGB")
+            except Exception:
+                pass
+
+    # 2. Fast Stage-1 upright `.webp` preview (`_previews/<sku>_F.webp`)
+    prev_p = _find_preview_file(b_dir, sku_s, side, m_entry)
+    if prev_p is not None and prev_p.is_file():
+        try:
+            with Image.open(prev_p) as im:
+                return im.convert("RGB")
+        except Exception:
+            pass
+
+    # 3. Raw source file (`raw_front_path` / `raw_back_path`) rotated by recorded CW angle
+    raw_key = "raw_front_path" if side == "F" else "raw_back_path"
+    rot_key = "front_rotation_cw" if side == "F" else "back_rotation_cw"
+    raw_s = str((m_entry or {}).get(raw_key) or "").strip()
+    if raw_s:
+        raw_p = Path(raw_s)
+        if raw_p.is_file():
+            try:
+                with Image.open(raw_p) as im:
+                    rgb = im.convert("RGB")
+                rot_cw = int((m_entry or {}).get(rot_key) or 0) % 360
+                if rot_cw == 90:
+                    rgb = rgb.transpose(Image.Transpose.ROTATE_270)
+                elif rot_cw == 180:
+                    rgb = rgb.transpose(Image.Transpose.ROTATE_180)
+                elif rot_cw == 270:
+                    rgb = rgb.transpose(Image.Transpose.ROTATE_90)
+                return rgb
+            except Exception:
+                pass
+    return None
+
+
+def redetect_batch_parallels(
+    batches_dir: Path,
+    b_name: str,
+    skus: Optional[Sequence[str]] = None,
+    *,
+    force: bool = False,
+    checklist_path: Optional[Path] = None,
+    templates_dir: Optional[Path] = None,
+    reviewed_dir: Optional[Path] = None,
+    enqueue_stage2: bool = True,
+    progress_callback: Optional[Callable[[int, int, dict[str, Any]], None]] = None,
+    log_cb: Optional[Callable[[str], None]] = None,
+) -> tuple[int, dict[str, Any]]:
+    """
+    Fast 1-click parallel re-detector for already-scanned uncommitted batches:
+      - Whole-batch mode (`skus` omitted/empty): strictly skips `Manual_Override == True` AND
+        rows where `Needs_Review == False` and `Subset_Parallel != 'Base'`.
+      - Explicit SKU mode (`skus` provided): runs on selected SKUs while still skipping
+        `Manual_Override == True` unless `force=True`.
+      - Runs inner-card holder-margin stripping + Set Library parallel ref comparison + serial
+        print-run narrowing on existing `_F`/`_B` scans without slow full OCR from scratch.
+      - Patches `Subset_Parallel`, `Print_Run`, `Template_Similarity` / `Visual_Confidence`, and
+        `Needs_Review` atomically under `<b_dir>/.manifest_flush.lock`, enqueues newly confirmed
+        cards to `stage2_polish_queue`, and logs every upgraded parallel.
+    """
+    from Core.config import (
+        CHECKLIST_PATH,
+        REFERENCE_TEMPLATES_DIR,
+        REVIEWED_CARDS_DIR,
+        build_card_image_filenames,
+        canonical_set_key,
+        canonical_subset_key,
+        format_print_run,
+        interprocess_file_lock,
+        norm,
+    )
+    from Core.database import load_master_checklist, normalize_set_name
+    from Core.scope_filters import get_or_build_unscoped_checklist_index
+    import Core.vision_grader as vg
+
+    t0 = time.perf_counter()
+    batches_root = Path(batches_dir).resolve()
+    b_dir = (batches_root / str(b_name or "").strip()).resolve()
+    if not b_name or not b_dir.is_relative_to(batches_root) or not b_dir.is_dir():
+        return 404, {"ok": False, "success": False, "error": f"Batch not found: {b_name}"}
+
+    man_p = b_dir / "Batch_Inventory_Manifest.csv"
+    if not man_p.is_file():
+        return 404, {"ok": False, "success": False, "error": f"Batch manifest not found: {b_name}"}
+
+    fieldnames, rows = read_manifest_csv_rows(man_p)
+    if not rows:
+        return 200, {
+            "ok": True,
+            "success": True,
+            "batch_name": b_name,
+            "checked": 0,
+            "upgraded": 0,
+            "skipped_manual": 0,
+            "skipped_confirmed_parallel": 0,
+            "enqueued_stage2": 0,
+            "upgrades": [],
+        }
+
+    items_meta = load_batch_items_metadata(b_dir)
+    geom_map: dict[str, Any] = {}
+    gm_p = b_dir / "batch_geometry_manifest.json"
+    if gm_p.is_file():
+        try:
+            raw_gm = json.loads(gm_p.read_text(encoding="utf-8-sig"))
+            if isinstance(raw_gm, dict):
+                geom_map = raw_gm
+        except Exception:
+            geom_map = {}
+
+    req_skus = [str(s).strip().upper() for s in (skus or []) if str(s or "").strip()]
+    req_set = set(req_skus)
+    explicit_mode = bool(req_set)
+
+    target_rows: list[dict[str, str]] = []
+    skipped_manual = 0
+    skipped_confirmed_parallel = 0
+
+    for r in rows:
+        sku_s = str(r.get("SKU") or "").strip()
+        if not sku_s:
+            continue
+        if explicit_mode and sku_s.upper() not in req_set:
+            continue
+
+        is_manual = _parse_bool_flag(r.get("Manual_Override"))
+        if is_manual and not (explicit_mode and force):
+            skipped_manual += 1
+            continue
+
+        s_raw = normalize_set_name(str(r.get("Set") or "").strip())
+        cn_raw = str(r.get("Card_Number") or "").strip().lstrip("#")
+        plr_raw = str(r.get("Player") or "").strip()
+        if not s_raw or not cn_raw or cn_raw == "0" or not plr_raw or plr_raw == "Unknown Player":
+            continue
+
+        cur_sub = str(r.get("Subset_Parallel") or r.get("Subset") or "Base").strip() or "Base"
+        needs_rev_cur = _parse_bool_flag(r.get("Needs_Review"))
+        if not explicit_mode:
+            # Whole-batch guard: never overwrite user-confirmed non-Base cards!
+            if not needs_rev_cur and canonical_subset_key(cur_sub, s_raw) != "BASE":
+                skipped_confirmed_parallel += 1
+                continue
+
+        target_rows.append(r)
+
+    if not target_rows:
+        msg_none = (
+            f"🎨 Re-Detect Parallels ({b_name}): 0 eligible cards "
+            f"(skipped {skipped_manual} Manual_Override, {skipped_confirmed_parallel} confirmed non-Base)."
+        )
+        if log_cb:
+            log_cb(msg_none)
+        return 200, {
+            "ok": True,
+            "success": True,
+            "batch_name": b_name,
+            "checked": 0,
+            "upgraded": 0,
+            "skipped_manual": skipped_manual,
+            "skipped_confirmed_parallel": skipped_confirmed_parallel,
+            "enqueued_stage2": 0,
+            "upgrades": [],
+        }
+
+    eff_chk_p = Path(checklist_path) if checklist_path is not None else Path(CHECKLIST_PATH)
+    eff_tmpl_d = Path(templates_dir) if templates_dir is not None else Path(REFERENCE_TEMPLATES_DIR)
+    eff_rev_d = Path(reviewed_dir) if reviewed_dir is not None else Path(REVIEWED_CARDS_DIR)
+
+    root_df, parallels_map, ordinary_roots, print_run_map = load_master_checklist(eff_chk_p, force_reload=False)
+    u_idx = get_or_build_unscoped_checklist_index(
+        root_df,
+        parallels_map=parallels_map,
+        print_run_map=print_run_map,
+        ordinary_roots=ordinary_roots,
+        checklist_path=eff_chk_p,
+    )
+    template_catalog, reviewed_by_card, reviewed_parallels = vg.index_set_templates_and_reviewed_cards(
+        eff_tmpl_d, eff_rev_d, lazy_vectors=True
+    )
+
+    if log_cb:
+        log_cb(
+            f"🎨 Re-Detecting Parallels on {len(target_rows):,} card(s) in '{b_name}' "
+            f"(skipped {skipped_manual} Manual_Override, {skipped_confirmed_parallel} already-confirmed parallels)..."
+        )
+
+    batch_is_tl = "toploader" in b_name.lower() or b_name.upper().startswith("TL")
+    computed_patches: dict[str, dict[str, Any]] = {}
+    upgrades_list: list[dict[str, Any]] = []
+    total_t = len(target_rows)
+
+    for idx_i, r in enumerate(target_rows, 1):
+        sku_s = str(r.get("SKU") or "").strip()
+        m_e = items_meta.get(sku_s) if isinstance(items_meta.get(sku_s), dict) else {}
+        g_e = geom_map.get(sku_s) if isinstance(geom_map.get(sku_s), dict) else {}
+
+        f_im = _load_existing_batch_side_pil(b_dir, r, m_e, "F")
+        if f_im is None:
+            if progress_callback:
+                progress_callback(idx_i, total_t, dict(r))
+            continue
+        b_im = _load_existing_batch_side_pil(b_dir, r, m_e, "B")
+
+        s_name = normalize_set_name(str(r.get("Set") or "").strip())
+        cnum_s = str(r.get("Card_Number") or "").strip().lstrip("#")
+        plr_s = str(r.get("Player") or "").strip()
+        old_sub = str(r.get("Subset_Parallel") or r.get("Subset") or "Base").strip() or "Base"
+        old_pr = format_print_run(str(r.get("Print_Run") or ""))
+        old_needs_rev = _parse_bool_flag(r.get("Needs_Review"))
+        old_rev_rsn = str(r.get("Review_Reason") or "")
+        try:
+            old_sim = float(r.get("Visual_Confidence") or r.get("Template_Similarity") or m_e.get("id_vis_sim") or 0.0)
+        except Exception:
+            old_sim = 0.0
+
+        # Gather valid subsets from checklist + row + disk Set Library parallel refs
+        s_key = canonical_set_key(s_name)
+        n_cn = norm(cnum_s)
+        n_plr = norm(plr_s)
+        v_subs = list(
+            parallels_map.get((s_name, n_cn, n_plr))
+            or parallels_map.get((s_name, cnum_s, plr_s))
+            or []
+        )
+        for sib_r in u_idx["by_set_and_card_num"].get((s_key, n_cn), ()):
+            sb_s = str(sib_r.get("Subset") or "").strip()
+            if sb_s and sb_s not in v_subs:
+                v_subs.append(sb_s)
+        for row_vs in str(r.get("Valid_Checklist_Subsets") or "").split("|"):
+            rv_s = row_vs.strip()
+            if rv_s and rv_s not in v_subs:
+                v_subs.append(rv_s)
+        if old_sub not in v_subs:
+            v_subs.insert(0, old_sub)
+
+        disk_refs = vg.collect_reference_variants_for_card(
+            s_name,
+            cnum_s,
+            template_catalog=template_catalog,
+            reviewed_by_card=reviewed_by_card,
+            templates_dir=eff_tmpl_d,
+            allow_disk_scan=True,
+        )
+        for d_rf in disk_refs:
+            d_sub = str(d_rf.get("subset") or "").strip()
+            if d_sub and not any(vg._subset_tolerant_eq(d_sub, vs_x, s_name) for vs_x in v_subs):
+                v_subs.append(d_sub)
+
+        holder_hint = str(
+            g_e.get("holder_type")
+            or m_e.get("holder_type")
+            or ("toploader" if (batch_is_tl or str(r.get("Source_PDF") or "").upper().startswith("TL_")) else "auto")
+        )
+        ocr_sig_str = str(r.get("OCR_Signals") or "")
+        known_sn = old_pr or (vg._parse_serial_denominator_from_lines([ocr_sig_str]) or "")
+        has_num_subs = any(
+            bool(
+                vg._extract_subset_print_run_denom(
+                    s_c,
+                    print_run_map.get((s_name, s_c, n_cn))
+                    or print_run_map.get((s_name, s_c, cnum_s))
+                    or "",
+                )
+            )
+            or s_c.strip().upper() == "GOLD"
+            for s_c in v_subs
+        )
+        scan_stamp_band = bool(not known_sn and has_num_subs)
+        back_stamp_lines: list[str] = [ocr_sig_str] if ocr_sig_str else []
+        if scan_stamp_band and b_im is not None:
+            try:
+                bw, bh = b_im.size
+                b_np = np.array(b_im.resize((max(80, min(900, bw)), max(80, min(900, bh)))))
+                b_sh = b_np.shape[0]
+                for b_band in (b_np[: int(b_sh * 0.25), :], b_np[int(b_sh * 0.72) :, :]):
+                    if b_band.size > 0:
+                        back_stamp_lines.extend(vg._run_rapidocr_lines(b_band))
+            except Exception:
+                pass
+
+        par_res = vg.detect_parallel_variant(
+            front_img=f_im,
+            back_img=b_im,
+            set_name=s_name,
+            card_number=cnum_s,
+            current_subset=old_sub,
+            valid_subsets=v_subs,
+            ordinary_roots=ordinary_roots,
+            template_catalog=template_catalog,
+            reviewed_by_card=reviewed_by_card,
+            reviewed_parallels=reviewed_parallels,
+            back_ocr_blob=norm(ocr_sig_str),
+            back_ocr_lines=back_stamp_lines,
+            print_run_map=print_run_map,
+            detected_serial_denom=known_sn or None,
+            card_attributes=str(r.get("Attributes") or ""),
+            holder_type=holder_hint,
+            card_size_override=str(r.get("Card_Size") or "auto"),
+            base_vis_sim=old_sim,
+            vis_confirm_thresh=0.75,
+            templates_dir=eff_tmpl_d,
+            disk_parallel_refs=disk_refs,
+            scan_front_for_stamp=scan_stamp_band,
+        )
+
+        new_sub = str(par_res.get("subset") or old_sub).strip() or old_sub
+        det_sn = format_print_run(str(par_res.get("detected_serial_denom") or known_sn or ""))
+        chk_pr = (
+            print_run_map.get((s_name, new_sub, n_cn))
+            or print_run_map.get((s_name, new_sub, cnum_s))
+            or det_sn
+            or ""
+        )
+        if not chk_pr and canonical_subset_key(new_sub, s_name) != "BASE":
+            for sib_r in u_idx["by_set_and_card_num"].get((s_key, n_cn), ()):
+                if canonical_subset_key(sib_r.get("Subset") or "Base", s_name) == canonical_subset_key(new_sub, s_name):
+                    if sib_r.get("Print Run"):
+                        chk_pr = str(sib_r["Print Run"])
+                        break
+        new_pr = "" if canonical_subset_key(new_sub, s_name) == "BASE" else format_print_run(chk_pr)
+
+        par_score = float(par_res.get("score") or 0.0)
+        lifted_vis = float(par_res.get("lifted_vis_sim") or 0.0)
+        new_vis_sim = round(max(old_sim, lifted_vis, par_score if par_res.get("clear_low_vis_sim") else 0.0), 4)
+
+        rev_tokens = [t.strip() for t in old_rev_rsn.split(",") if t.strip()]
+        if par_res.get("clear_low_vis_sim") or new_vis_sim >= 0.75:
+            rev_tokens = [t for t in rev_tokens if t not in ("low_vis_sim", "parallel_ambiguous", "tier3_reread", "needs_verification")]
+        if par_res.get("is_ambiguous") and canonical_subset_key(new_sub, s_name) != "BASE":
+            if "parallel_ambiguous" not in rev_tokens:
+                rev_tokens.append("parallel_ambiguous")
+
+        if par_res.get("clear_low_vis_sim") and not rev_tokens and not par_res.get("is_ambiguous"):
+            new_needs_rev = False
+        elif par_res.get("is_ambiguous") and canonical_subset_key(new_sub, s_name) != "BASE":
+            new_needs_rev = True
+        else:
+            new_needs_rev = bool(rev_tokens) if old_needs_rev else False
+
+        sub_changed = canonical_subset_key(new_sub, s_name) != canonical_subset_key(old_sub, s_name)
+        pr_changed = new_pr != old_pr
+        vis_changed = abs(new_vis_sim - old_sim) >= 0.005
+        rev_changed = new_needs_rev != old_needs_rev
+
+        if sub_changed or pr_changed or vis_changed or rev_changed:
+            computed_patches[sku_s] = {
+                "old_sub": old_sub,
+                "new_sub": new_sub,
+                "old_pr": old_pr,
+                "new_pr": new_pr,
+                "new_vis_sim": new_vis_sim,
+                "par_score": round(par_score, 4) if par_score > 0 else None,
+                "new_needs_rev": new_needs_rev,
+                "new_rev_reason": ",".join(dict.fromkeys(rev_tokens)) if new_needs_rev else "",
+                "top3_str": str(par_res.get("top3_str") or ""),
+                "front_rel": str(par_res.get("front_rel") or ""),
+                "back_rel": str(par_res.get("back_rel") or ""),
+                "sub_changed": sub_changed,
+                "cnum": cnum_s,
+                "player": plr_s,
+                "set_name": s_name,
+            }
+
+        if progress_callback:
+            preview_row = dict(r)
+            if sku_s in computed_patches:
+                preview_row["Subset_Parallel"] = new_sub
+                preview_row["Print_Run"] = new_pr
+                preview_row["Template_Similarity"] = f"{new_vis_sim:.3f}"
+                preview_row["Needs_Review"] = "True" if new_needs_rev else "False"
+            progress_callback(idx_i, total_t, preview_row)
+
+    newly_confirmed_skus: list[str] = []
+    if computed_patches:
+        with _get_batch_lock(b_dir), interprocess_file_lock(b_dir / ".manifest_flush.lock", timeout=30.0):
+            lat_fields, lat_rows = read_manifest_csv_rows(man_p)
+            lat_meta = load_batch_items_metadata(b_dir)
+            meta_dirty = False
+
+            for r_lat in lat_rows:
+                sk_l = str(r_lat.get("SKU") or "").strip()
+                patch = computed_patches.get(sk_l)
+                if patch is None:
+                    continue
+                if _parse_bool_flag(r_lat.get("Manual_Override")) and not (explicit_mode and force):
+                    skipped_manual += 1
+                    continue
+
+                was_rev = _parse_bool_flag(r_lat.get("Needs_Review"))
+                r_lat["Subset_Parallel"] = patch["new_sub"]
+                if "Subset" in lat_fields:
+                    r_lat["Subset"] = patch["new_sub"]
+                r_lat["Print_Run"] = patch["new_pr"]
+                r_lat["Template_Similarity"] = f"{patch['new_vis_sim']:.3f}"
+                if "Visual_Confidence" in lat_fields:
+                    r_lat["Visual_Confidence"] = f"{patch['new_vis_sim']:.3f}"
+                if patch["top3_str"] and "Top_3_Template_Candidates" in lat_fields:
+                    r_lat["Top_3_Template_Candidates"] = patch["top3_str"]
+                if patch["front_rel"] and "Matched_Template_Front" in lat_fields:
+                    r_lat["Matched_Template_Front"] = patch["front_rel"]
+                if patch["back_rel"] and "Matched_Template_Back" in lat_fields:
+                    r_lat["Matched_Template_Back"] = patch["back_rel"]
+                r_lat["Needs_Review"] = "True" if patch["new_needs_rev"] else "False"
+                if "Review_Reason" in lat_fields:
+                    r_lat["Review_Reason"] = patch["new_rev_reason"]
+
+                m_lat = lat_meta.setdefault(sk_l, {"sku": sk_l, "batch_name": b_name})
+                m_lat["id_vis_sim"] = patch["new_vis_sim"]
+                if patch["par_score"] is not None:
+                    m_lat["parallel_conf"] = patch["par_score"]
+                if patch["sub_changed"]:
+                    f_ext = _extract_img_ext(
+                        str(r_lat.get("Front_File") or m_lat.get("raw_front_path") or ""), ".jpg"
+                    )
+                    new_ff, new_bf, _ = build_card_image_filenames(
+                        patch["set_name"], patch["new_sub"], patch["cnum"], patch["player"], sk_l, ext=f_ext
+                    )
+                    if m_lat.get("fast_id_only") or m_lat.get("pending_rename"):
+                        r_lat["Front_File"] = new_ff
+                        r_lat["Back_File"] = new_bf
+                        m_lat["deferred_front_file"] = new_ff
+                        m_lat["deferred_back_file"] = new_bf
+                        m_lat["pending_rename"] = True
+                meta_dirty = True
+
+                if patch["sub_changed"] or patch["old_pr"] != patch["new_pr"]:
+                    pr_sfx = f" (/{patch['new_pr']})" if patch["new_pr"] else ""
+                    log_line = (
+                        f"  🎨 #{patch['cnum']} {patch['player']}: "
+                        f"[{patch['old_sub']}] -> [{patch['new_sub']}]{pr_sfx} | Vis {patch['new_vis_sim']:.3f}"
+                    )
+                    upgrades_list.append({
+                        "sku": sk_l,
+                        "card_number": f"#{patch['cnum']}",
+                        "player": patch["player"],
+                        "old_subset": patch["old_sub"],
+                        "new_subset": patch["new_sub"],
+                        "print_run": patch["new_pr"],
+                        "visual_confidence": patch["new_vis_sim"],
+                        "needs_review": patch["new_needs_rev"],
+                    })
+                    if log_cb:
+                        log_cb(log_line)
+
+                if (was_rev or not str(r_lat.get("Est_PSA") or "").strip()) and not patch["new_needs_rev"]:
+                    if str(r_lat.get("Is_Graded") or "False").strip().lower() != "true":
+                        newly_confirmed_skus.append(sk_l)
+
+            write_manifest_csv_rows(man_p, lat_fields, lat_rows)
+            if meta_dirty:
+                save_batch_items_metadata(b_dir, lat_meta)
+
+    enqueued_s2 = 0
+    if enqueue_stage2 and newly_confirmed_skus:
+        try:
+            from Core.global_scan_queue import enqueue_stage2_polish
+
+            s2_res = enqueue_stage2_polish(
+                b_name,
+                newly_confirmed_skus,
+                source="redetect_parallels",
+                out_dir=b_dir,
+                start_workers=False,
+            )
+            enqueued_s2 = int(s2_res.get("enqueued", 0) or 0)
+        except Exception:
+            enqueued_s2 = 0
+
+    elapsed_s = round(time.perf_counter() - t0, 3)
+    if log_cb:
+        log_cb(
+            f"✅ Re-Detect Parallels finished on '{b_name}' in {elapsed_s:.2f}s: "
+            f"{len(upgrades_list)} parallel(s) upgraded across {len(target_rows)} checked card(s) "
+            f"({enqueued_s2} enqueued to Stage-2 grading)."
+        )
+
+    return 200, {
+        "ok": True,
+        "success": True,
+        "batch_name": b_name,
+        "checked": len(target_rows),
+        "upgraded": len(upgrades_list),
+        "patched": len(computed_patches),
+        "skipped_manual": skipped_manual,
+        "skipped_confirmed_parallel": skipped_confirmed_parallel,
+        "enqueued_stage2": enqueued_s2,
+        "elapsed_s": elapsed_s,
+        "upgrades": upgrades_list,
+    }

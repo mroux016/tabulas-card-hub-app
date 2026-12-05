@@ -3,6 +3,24 @@
   "product": "Tabulas Card Hub",
   "releases": [
     {
+      "version": "0.27.0-beta.23",
+      "date": "2026-12-05",
+      "title": "O(1) Unscoped 1M-Row Checklist Indexes (<5ms/Card), Stage-1 & Toploader Parallel Detection & 1-Click Re-Detect Parallels",
+      "summary": "Eliminates the ~12.3s per-card unscoped DataFrame/parallels_map bottleneck and ~8s unscoped insert scan via worker-cached deduplicated root checklists and O(1) dict indexes; never skips parallel detection on high-OCR or Tier-2 cards with parallel variants; strips outer toploader/penny-sleeve glare margins to compare true 3%-9% inner card borders directly against Set Library parallel reference images and serial stamps; preserves non-Base visual-rescue hits; and adds 1-click 🎨 Re-Detect Parallels for uncommitted batches.",
+      "sections": {
+        "Performance": [
+          "O(1) Unscoped 1M-Row Checklist Indexes & Zero Per-Card DataFrame Copies (Core/scope_filters.py, Core/batch_processor.py, Core/vision_grader.py, Core/parallel_inference.py): Added worker-cached get_or_build_unscoped_checklist_index() (keyed by id(checklist_df) / len / mtime_ns) pre-building unscoped_root_checklist_df (~89k deduplicated canonical roots pre-sorted by Recency/Sport priority) plus O(1) by_cmp_code, by_exact_card_num, by_set_and_card_num -> all_parallel_rows, and by_player_token indexes. Cached size-filtered (unit_root_df, unit_parallels_map) per worker/batch and added explicit prep_idx / post_meta timing fields to Slow Card and per-card timing logs, cutting unscoped per-card checklist overhead from ~12.3s + ~8s down to <5ms."
+        ],
+        "Features & Improvements": [
+          "Toploader Inner-Border Isolation, Direct Set Library Parallel Ref Comparison & Serial Narrowing (Core/vision_grader.py, Core/neural_vision.py): Added strip_holder_glare_to_inner_card() to strip clear plastic toploader (TL) and penny-sleeve (PS) glare margins before measuring the outer 3%-9% physical card border ring (HSV/CIELAB histograms, foil specular variance, holo dispersion, crackle/diamante texture, plus Golden Mirror back gold-tint check). Added subfolder-aware collect_reference_variants_for_card() and detect_parallel_variant() to score inner-border LAB histograms + DINOv2 directly against all parallel [Subset] reference images on disk (selecting parallels beating [Base] by >= 0.03 and clearing false low_vis_sim flags) alongside stamped serial print-run narrowing (2026/2025 -> Gold, 76 -> Independence Day, 75 -> 75 Years of Topps / Black, etc.).",
+          "1-Click 🎨 Re-Detect Parallels for Uncommitted Batches (Core/review_api_helpers.py, launch_tabulas_hub.py, cli.py, App.jsx): Added POST /api/batches/redetect-parallels (dispatched on the 8-slot worker pool as redetect_parallels) and the 🎨 Re-Detect Parallels button in Step1BToolbar beside Re-Identify Suspect. Re-evaluates parallels using existing _F/_B scans without slow full OCR from scratch, strictly skips Manual_Override == True rows (and confirmed non-Base rows in whole-batch mode), patches Subset_Parallel, Print_Run, Template_Similarity / Visual_Confidence, and Needs_Review under .manifest_flush.lock, enqueues newly confirmed cards to stage2_polish_queue, and logs every upgraded parallel."
+        ],
+        "Bug Fixes": [
+          "Always Run Parallel Detection & Preserve Visual-Rescue Subsets (Core/vision_grader.py): Stage-1 Fast ID now always runs detect_parallel_variant() whenever (Set, Card_Number) has parallel variants and (OCR >= 150 or Tier-2 matched), even when [Base] vis_sim < 0.75. Fixed T2_VisualRescue tier-gate check and propagated rescued_subset so non-Base visual-rescue hits (e.g. #720 Tommy Edman [Chrome Refractor]) are never overwritten back to [Base]."
+        ]
+      }
+    },
+    {
       "version": "0.27.0-beta.22",
       "date": "2026-12-04",
       "title": "Post-Flush Stage-2 Enqueue, <25ms Manifest Flush, Lock-Timeout Requeue & Seamless Post-Commit Inventory Grading",

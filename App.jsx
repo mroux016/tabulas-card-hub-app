@@ -1,7 +1,7 @@
 // @ts-nocheck
 const { useState, useEffect, useMemo, useRef, useCallback, memo } = React;
 
-const APP_VERSION = '0.27.0-beta.22';
+const APP_VERSION = '0.27.0-beta.23';
 
 function matchesMultiTokenSearch(haystack, query) {
   const trimmed = String(query || '').trim();
@@ -2724,6 +2724,7 @@ function Step1BToolbar({
   activeViewCards,
   executeDeleteBatchCards,
   executeBulkRotateBatchCards,
+  executeRedetectParallels,
   below190Skus,
   triggerJob,
   preselectCardSize,
@@ -2844,6 +2845,19 @@ function Step1BToolbar({
         className="px-2.5 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-sky-300 font-semibold text-xs"
       >
         🧠 Re-Identify {batchSelectedSkus.length > 0 ? `(${batchSelectedSkus.length})` : `Suspect (${below190Skus.length})`}
+      </button>
+      <button
+        type="button"
+        disabled={isCurrentLocked || activeViewCards.length === 0}
+        onClick={() => {
+          if (executeRedetectParallels) {
+            executeRedetectParallels(batchSelectedSkus.length > 0 ? batchSelectedSkus : []);
+          }
+        }}
+        title="Fast parallel re-detection (inner card-border isolation + Set Library parallel refs + serial stamps) without re-running slow full OCR; skips Manual_Override and already-confirmed non-Base cards"
+        className="px-2.5 py-1.5 rounded-xl bg-fuchsia-950/80 hover:bg-fuchsia-800/90 disabled:opacity-50 border border-fuchsia-700/80 text-fuchsia-200 font-semibold text-xs"
+      >
+        🎨 Re-Detect Parallels{batchSelectedSkus.length > 0 ? ` (${batchSelectedSkus.length})` : ''}
       </button>
       {executeBulkRotateBatchCards && (
         <span className="inline-flex items-center gap-1 bg-slate-900/90 border border-slate-700 rounded-xl px-1.5 py-1">
@@ -23972,7 +23986,7 @@ function App() {
   }, [activePage, devMode]);
 
   const isIngestLaneRunning = Object.values(liveLanes).some(
-    (l) => l?.status === 'RUNNING' && ['scan_ingest', 'reidentify_batch', 'regrade_batch', 'reprocess_batch_cards', 'commit_batches'].includes(l?.job_type)
+    (l) => l?.status === 'RUNNING' && ['scan_ingest', 'reidentify_batch', 'redetect_parallels', 'regrade_batch', 'reprocess_batch_cards', 'commit_batches'].includes(l?.job_type)
   );
   const isCommitRunning = Object.values(liveLanes).some(
     (l) => l?.status === 'RUNNING' && l?.job_type === 'commit_batches'
@@ -27795,6 +27809,70 @@ function App() {
                   });
               };
 
+              const executeRedetectParallels = (skusArr = []) => {
+                const reqPayloads = [];
+                if (Array.isArray(skusArr) && skusArr.length > 0) {
+                  const byBatch = {};
+                  skusArr.forEach((sk) => {
+                    const cObj = activeViewCards.find((x) => x.SKU === sk) || batches.flatMap((b) => b.cards || []).find((x) => x.SKU === sk);
+                    const bn = cObj?._BatchName || currentBatchObj?.batchName || activeBatchName || '';
+                    if (bn && sk) {
+                      if (!byBatch[bn]) byBatch[bn] = [];
+                      byBatch[bn].push(sk);
+                    }
+                  });
+                  Object.entries(byBatch).forEach(([bn, skList]) => {
+                    reqPayloads.push({ batch_name: bn, skus: skList });
+                  });
+                } else if (isAllBatchesView) {
+                  sortedBatches.forEach((bObj) => {
+                    if (bObj?.batchName && !bObj.isLockedByScanIngest) {
+                      reqPayloads.push({ batch_name: bObj.batchName });
+                    }
+                  });
+                } else if (currentBatchObj?.batchName) {
+                  reqPayloads.push({ batch_name: currentBatchObj.batchName });
+                }
+                if (reqPayloads.length === 0) return Promise.resolve(false);
+                return Promise.all(
+                  reqPayloads.map((bodyObj) =>
+                    fetch(`${API_ORIGIN}/api/batches/redetect-parallels`, {
+                      method: 'POST',
+                      headers: { 'Content-Type': 'application/json' },
+                      body: JSON.stringify(bodyObj),
+                    }).then((r) => r.json())
+                  )
+                )
+                  .then((results) => {
+                    const okList = results.filter((r) => r?.success);
+                    okList.forEach((r) => {
+                      if (r?.lanes) syncLanesPayload(r.lanes);
+                      if (r?.lane) setSelectedMonitorLane(r.lane);
+                    });
+                    if (okList.length > 0) {
+                      const firstR = okList[0];
+                      const scopeTxt = Array.isArray(skusArr) && skusArr.length > 0
+                        ? `${skusArr.length} selected SKU(s)`
+                        : (okList.length > 1 ? `${okList.length} batches` : firstR.batch_name);
+                      pushNotification(
+                        `🎨 Re-Detect Parallels Started (${scopeTxt})`,
+                        'Running fast inner-border + Set Library parallel ref + serial-stamp check in Task Monitor.',
+                        'Batch',
+                        'info',
+                        { toastOnly: true }
+                      );
+                      return true;
+                    }
+                    const errR = results.find((r) => !r?.success);
+                    pushNotification('Re-Detect Parallels Failed', errR?.error || 'Could not start parallel re-detection.', 'Batch', 'error');
+                    return false;
+                  })
+                  .catch((err) => {
+                    pushNotification('Re-Detect Parallels Error', err.message, 'Batch', 'error');
+                    return false;
+                  });
+              };
+
               return (
                 <div className={`flex-1 flex flex-col ${isAllStagingCollapsed ? 'gap-1.5' : 'gap-3'} min-h-0`}>
                   {/* STEP 1A: INCOMING BATCH SCAN PROCESSOR */}
@@ -27912,6 +27990,7 @@ function App() {
                           activeViewCards={activeViewCards}
                           executeDeleteBatchCards={executeDeleteBatchCards}
                           executeBulkRotateBatchCards={executeBulkRotateBatchCards}
+                          executeRedetectParallels={executeRedetectParallels}
                           below190Skus={below190Skus}
                           triggerJob={triggerJob}
                           preselectCardSize={preselectCardSize}

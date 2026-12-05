@@ -252,20 +252,152 @@ def compute_dinov2_patch_anomaly_map(patch_tokens: np.ndarray) -> Optional[np.nd
     return anom
 
 
+def strip_holder_glare_to_inner_card(crop_rgb: np.ndarray, holder_hint: str = "auto") -> tuple[np.ndarray, bool]:
+    """
+    Strips outer clear/white plastic toploader (`TL`) or penny-sleeve (`PS`) glare margins to isolate
+    the true physical card quad before measuring the outer 3%-9% physical card border ring.
+    Returns `(isolated_card_rgb, was_stripped)`.
+    """
+    if crop_rgb is None or crop_rgb.ndim != 3 or crop_rgb.shape[0] < 48 or crop_rgb.shape[1] < 48:
+        return crop_rgb, False
+
+    h, w = crop_rgb.shape[:2]
+    sm_w, sm_h = (200, 280) if h >= w else (280, 200)
+    sm = cv2.resize(crop_rgb, (sm_w, sm_h), interpolation=cv2.INTER_AREA)
+    hsv = cv2.cvtColor(sm, cv2.COLOR_RGB2HSV).astype(np.float32)
+    lab = cv2.cvtColor(sm, cv2.COLOR_RGB2LAB).astype(np.float32)
+    gray = cv2.cvtColor(sm, cv2.COLOR_RGB2GRAY).astype(np.float32)
+    chroma = np.sqrt((lab[:, :, 1] - 128.0) ** 2 + (lab[:, :, 2] - 128.0) ** 2)
+
+    hint_low = str(holder_hint or "").strip().lower()
+    is_explicit_holder = any(k in hint_low for k in ("toploader", "tl", "semi_rigid", "penny_sleeve", "ps"))
+    max_scan_frac = 0.18 if is_explicit_holder else 0.15
+
+    def _find_side_inset(axis_len: int, prof_s: np.ndarray, prof_v: np.ndarray, prof_c: np.ndarray, prof_l: np.ndarray, prof_grad: np.ndarray) -> int:
+        max_k = max(4, int(round(axis_len * max_scan_frac)))
+        outer_end = max(2, int(round(axis_len * 0.035)))
+        out_s = float(np.mean(prof_s[:outer_end]))
+        out_v = float(np.mean(prof_v[:outer_end]))
+        out_c = float(np.mean(prof_c[:outer_end]))
+        out_l = float(np.mean(prof_l[:outer_end]))
+
+        # If the outermost 0-3.5% is ALREADY saturated colored card stock, do not strip it!
+        if out_s >= 46.0 and out_c >= 19.0:
+            return 0
+        is_clear_plastic_rim = (out_s < 42.0 and out_c < 18.0 and out_v >= 158.0)
+        is_dark_bed_rim = (out_v <= 52.0 and out_s < 55.0)
+        if not (is_clear_plastic_rim or is_dark_bed_rim or is_explicit_holder):
+            return 0
+
+        best_idx = 0
+        best_strength = 0.0
+        for k in range(outer_end, max_k):
+            # Require pixel `k` itself (not just the lookahead window) to have crossed out of the outer plastic!
+            cur_dc = float(prof_c[k]) - out_c
+            cur_ds = float(prof_s[k]) - out_s
+            cur_dl = abs(float(prof_l[k]) - out_l)
+            g_prev = float(prof_grad[max(0, k - 1)])
+            g_val = max(float(prof_grad[k]), g_prev)
+            if cur_dc < 7.0 and cur_ds < 14.0 and cur_dl < 10.0:
+                continue
+
+            in_end = min(axis_len, k + max(3, int(round(axis_len * 0.04))))
+            if in_end <= k:
+                break
+            in_c = float(np.mean(prof_c[k:in_end]))
+            in_s = float(np.mean(prof_s[k:in_end]))
+            in_l = float(np.mean(prof_l[k:in_end]))
+            dc = in_c - out_c
+            ds = in_s - out_s
+            dl = abs(in_l - out_l)
+            strength = 0.0
+            if dc >= 10.0 or ds >= 22.0:
+                strength = dc * 1.6 + ds * 0.6 + g_val * 0.35
+            elif dl >= 14.0 and g_val >= 8.0:
+                strength = dl * 1.1 + g_val * 0.5
+            elif is_explicit_holder and g_val >= 12.0 and (dc >= 5.0 or dl >= 8.0):
+                strength = g_val * 0.8 + dc + dl * 0.5
+            if strength > best_strength:
+                best_strength = strength
+                best_idx = k
+                if dc >= 14.0 or ds >= 28.0 or (dl >= 18.0 and g_val >= 12.0):
+                    break
+        return best_idx
+
+    # Compute 1D profiles over central 70% span so corner arcs don't smear edge steps
+    x_mid0, x_mid1 = int(sm_w * 0.15), int(sm_w * 0.85)
+    y_mid0, y_mid1 = int(sm_h * 0.15), int(sm_h * 0.85)
+
+    gy = np.abs(cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3))
+    gx = np.abs(cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3))
+
+    top_in = _find_side_inset(
+        sm_h,
+        hsv[:, x_mid0:x_mid1, 1].mean(axis=1),
+        hsv[:, x_mid0:x_mid1, 2].mean(axis=1),
+        chroma[:, x_mid0:x_mid1].mean(axis=1),
+        lab[:, x_mid0:x_mid1, 0].mean(axis=1),
+        gy[:, x_mid0:x_mid1].mean(axis=1),
+    )
+    bot_in = _find_side_inset(
+        sm_h,
+        hsv[::-1, x_mid0:x_mid1, 1].mean(axis=1),
+        hsv[::-1, x_mid0:x_mid1, 2].mean(axis=1),
+        chroma[::-1, x_mid0:x_mid1].mean(axis=1),
+        lab[::-1, x_mid0:x_mid1, 0].mean(axis=1),
+        gy[::-1, x_mid0:x_mid1].mean(axis=1),
+    )
+    left_in = _find_side_inset(
+        sm_w,
+        hsv[y_mid0:y_mid1, :, 1].mean(axis=0),
+        hsv[y_mid0:y_mid1, :, 2].mean(axis=0),
+        chroma[y_mid0:y_mid1, :].mean(axis=0),
+        lab[y_mid0:y_mid1, :, 0].mean(axis=0),
+        gx[y_mid0:y_mid1, :].mean(axis=0),
+    )
+    right_in = _find_side_inset(
+        sm_w,
+        hsv[y_mid0:y_mid1, ::-1, 1].mean(axis=0),
+        hsv[y_mid0:y_mid1, ::-1, 2].mean(axis=0),
+        chroma[y_mid0:y_mid1, ::-1].mean(axis=0),
+        lab[y_mid0:y_mid1, ::-1, 0].mean(axis=0),
+        gx[y_mid0:y_mid1, ::-1].mean(axis=0),
+    )
+
+    sides_found = sum(1 for v in (top_in, bot_in, left_in, right_in) if v >= 2)
+    if sides_found < 2 and not (is_explicit_holder and sides_found >= 1):
+        return crop_rgb, False
+
+    x1 = int(round((left_in / float(sm_w)) * w))
+    x2 = int(round(((sm_w - right_in) / float(sm_w)) * w))
+    y1 = int(round((top_in / float(sm_h)) * h))
+    y2 = int(round(((sm_h - bot_in) / float(sm_h)) * h))
+
+    if (x2 - x1) < int(w * 0.62) or (y2 - y1) < int(h * 0.62):
+        return crop_rgb, False
+    if x1 <= 1 and y1 <= 1 and (w - x2) <= 1 and (h - y2) <= 1:
+        return crop_rgb, False
+    return crop_rgb[y1:y2, x1:x2], True
+
+
 def extract_color_foil_descriptor(crop_rgb: np.ndarray) -> np.ndarray:
     """
     Extracts an L2-normalized 168-d color, border, corner-chroma, and refractor/foil-specular
     descriptor with per-block L2 normalization before weighted concatenation so high-magnitude
     Laplacian sparkle values never drown out border color.
+    Isolates the inner physical card first (stripping clear toploader/penny-sleeve glare margins)
+    and samples the outer 3%-9% physical card border ring.
     """
-    small_rgb = cv2.resize(crop_rgb, (160, 224), interpolation=cv2.INTER_AREA)
+    isolated_rgb, _ = strip_holder_glare_to_inner_card(crop_rgb)
+    small_rgb = cv2.resize(isolated_rgb, (160, 224), interpolation=cv2.INTER_AREA)
     hsv = cv2.cvtColor(small_rgb, cv2.COLOR_RGB2HSV)
     lab = cv2.cvtColor(small_rgb, cv2.COLOR_RGB2LAB)
     gray = cv2.cvtColor(small_rgb, cv2.COLOR_RGB2GRAY)
 
-    # Outer 12% perimeter border band
-    mask_border = np.ones((224, 160), dtype=np.uint8)
-    mask_border[26:198, 20:140] = 0
+    # Outer 3%-9% physical card border ring (inside detected card quad, avoiding 0-3% edge glare & >9% photo)
+    mask_border = np.zeros((224, 160), dtype=np.uint8)
+    mask_border[7:217, 5:155] = 1
+    mask_border[20:204, 15:145] = 0
     border_bool = mask_border.astype(bool)
 
     # Sub-block 1: Border Color Histograms (36 + 20 + 16 + 20 + 20 = 112-d)

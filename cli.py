@@ -180,6 +180,7 @@ JOB_TYPE_ICON_MAP = {
     "scan_ingest": "📥",
     "stage2_polish": "📐",
     "reidentify_batch": "🧠",
+    "redetect_parallels": "🎨",
     "regrade_batch": "🔄",
     "regrade_inventory": "🔄",
     "reprocess_inventory_skus": "🔄",
@@ -4255,6 +4256,49 @@ def run_background_job_from_file(payload_path: Path):
                     log_cb=_worker_log_cb,
                     progress_callback=_on_reid_card,
                 )
+        elif job_type == "redetect_parallels":
+            from Core.review_api_helpers import redetect_batch_parallels
+
+            b_name_rp = str(payload.get("batch_name") or payload.get("batchName") or "").strip()
+            raw_b_dir = str(payload.get("batch_dir") or "").strip()
+            b_dir_rp = Path(raw_b_dir) if raw_b_dir else (BATCHES_DIR / b_name_rp)
+            if not b_name_rp:
+                b_name_rp = b_dir_rp.name
+            cp_tracker["batch_name"] = b_name_rp
+
+            raw_rp_skus = [str(s).strip() for s in (payload.get("skus") or payload.get("selected_skus") or []) if str(s).strip()]
+            rem_rp_skus = [s for s in raw_rp_skus if s not in cp_tracker["completed_set"]] if raw_rp_skus else []
+            if raw_rp_skus and not rem_rp_skus:
+                _worker_log_cb(f"⏭️ All {len(raw_rp_skus)} selected SKU(s) already completed in checkpoint — skipping.")
+            else:
+                def _on_redetect_card(c_i: int, t_i: int, rec: dict):
+                    sku_v = str(rec.get("SKU") or "").strip()
+                    if sku_v:
+                        _record_completed_key(sku_v)
+                    msg_l = (
+                        f"[{c_i}/{t_i}] Checked SKU {sku_v} — {rec.get('Card_Number','')} "
+                        f"{rec.get('Player','')} [{rec.get('Subset_Parallel','Base')}]"
+                    )
+                    cp_tracker["done"] = c_i
+                    cp_tracker["total"] = max(t_i, c_i)
+                    cp_tracker["current_item"] = msg_l
+                    _wait_if_paused_or_raise_stop()
+
+                _st_code, rp_res = redetect_batch_parallels(
+                    batches_dir=b_dir_rp.parent,
+                    b_name=b_name_rp,
+                    skus=rem_rp_skus if raw_rp_skus else None,
+                    force=bool(payload.get("force", False)),
+                    progress_callback=_on_redetect_card,
+                    log_cb=_worker_log_cb,
+                )
+                if isinstance(rp_res, dict) and int(rp_res.get("enqueued_stage2") or 0) > 0:
+                    try:
+                        from Core.global_scan_queue import ensure_stage2_workers_started
+
+                        ensure_stage2_workers_started()
+                    except Exception:
+                        pass
         elif job_type == "regrade_batch":
             b_dir_rg = Path(payload.get("batch_dir", ""))
             cp_tracker["batch_name"] = b_dir_rg.name

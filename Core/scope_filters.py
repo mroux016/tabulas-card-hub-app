@@ -1840,6 +1840,495 @@ def handle_scope_filter_http_request(
         return 500, {"ok": False, "success": False, "error": str(exc)}
 
 
+_UNSCOPED_ROOT_INDEX_CACHE: OrderedDict[tuple[Any, ...], dict[str, Any]] = OrderedDict()
+_UNSCOPED_PLACEHOLDER_NORMS: frozenset[str] = frozenset(
+    {
+        "",
+        "UNKNOWN",
+        "UNKNOWNPLAYER",
+        "TBD",
+        "TBA",
+        "NA",
+        "N/A",
+        "NONE",
+        "NULL",
+        "BLANK",
+        "EMPTY",
+        "NOPLAYER",
+    }
+)
+_UNSCOPED_SPORT_PRIORITY: dict[str, int] = {
+    "Baseball": 0,
+    "Basketball": 1,
+    "Football": 2,
+    "Hockey": 3,
+    "Soccer": 4,
+    "Racing": 5,
+}
+_UNSCOPED_LEADING_YEAR_RE = re.compile(r"^\s*((?:19|20)\d{2})\b")
+_UNSCOPED_ALPHA_TOKEN_RE = re.compile(r"[A-Z0-9]{3,}")
+
+
+def _infer_unscoped_set_sport(set_name: str) -> Optional[str]:
+    u = str(set_name or "").upper()
+    if any(k in u for k in ("BASEBALL", "BOWMAN", "SERIES 1", "SERIES 2", "UPDATE SERIES", "ALLEN & GINTER", "ALLEN AND GINTER", "STADIUM CLUB", "HERITAGE")):
+        if not any(k in u for k in ("BASKETBALL", "FOOTBALL", "HOCKEY", "SOCCER", "FORMULA 1", "F1", "UFC", "WRESTLING")):
+            return "Baseball"
+    if any(k in u for k in ("BASKETBALL", "HOOPS", "NBA")):
+        return "Basketball"
+    if any(k in u for k in ("FOOTBALL", "NFL", "GRIDIRON")):
+        return "Football"
+    if any(k in u for k in ("HOCKEY", "NHL", "UPPER DECK SERIES", "O-PEE-CHEE")):
+        return "Hockey"
+    if any(k in u for k in ("SOCCER", "UEFA", "PREMIER LEAGUE", "MLS", "FIFA", "BUNDESLIGA", "LALIGA")):
+        return "Soccer"
+    if any(k in u for k in ("FORMULA 1", "F1", "NASCAR", "RACING")):
+        return "Racing"
+    return None
+
+
+def _is_placeholder_player_fast(raw_player: str, n_plr: str) -> bool:
+    if not n_plr or n_plr in _UNSCOPED_PLACEHOLDER_NORMS:
+        return True
+    if "/" in raw_player:
+        parts = [norm(p) for p in raw_player.split("/") if p.strip()]
+        if not parts or all(p in _UNSCOPED_PLACEHOLDER_NORMS for p in parts):
+            return True
+    return False
+
+
+def lookup_cached_unscoped_index(df: Optional[pd.DataFrame]) -> Optional[dict[str, Any]]:
+    """Fast O(1) lookup for a pre-built unscoped checklist index associated with `df`."""
+    if df is None or getattr(df, "empty", True):
+        return None
+    attrs_key = getattr(df, "attrs", {}).get("_unscoped_index_key")
+    with _INDEX_CACHE_LOCK:
+        if attrs_key is not None and attrs_key in _UNSCOPED_ROOT_INDEX_CACHE:
+            _UNSCOPED_ROOT_INDEX_CACHE.move_to_end(attrs_key)
+            return _UNSCOPED_ROOT_INDEX_CACHE[attrs_key]
+        direct_prefix = (id(df), int(len(df)))
+        for k, val in _UNSCOPED_ROOT_INDEX_CACHE.items():
+            if len(k) >= 2 and k[0] == direct_prefix[0] and k[1] == direct_prefix[1]:
+                _UNSCOPED_ROOT_INDEX_CACHE.move_to_end(k)
+                return val
+    return None
+
+
+def get_or_build_unscoped_checklist_index(
+    checklist_df: pd.DataFrame,
+    *,
+    parallels_map: Optional[dict] = None,
+    print_run_map: Optional[dict] = None,
+    ordinary_roots: Optional[set[str]] = None,
+    checklist_path: Optional[Path | str] = None,
+    cmp_code_map: Optional[dict[str, Any]] = None,
+) -> dict[str, Any]:
+    """
+    Pre-builds and caches once per worker process (keyed by `(id(checklist_df), len(checklist_df), mtime_ns)`):
+      1. `unscoped_root_checklist_df`: pre-deduplicated canonical root rows (~89k instead of 1.005M parallel rows),
+         quarantined-placeholder-free, pre-sorted by Recency/Sport priority.
+      2. O(1) dict indexes:
+         - `by_cmp_code`: CMP code -> `{set, set_key, subset, row_indices}`
+         - `by_exact_card_num`: normalized/exact card number -> `list[int]` root row positions
+         - `by_set_and_card_num`: `(set_key, norm_cnum)` & `(Set, norm_cnum)` -> `list[dict]` all parallel rows
+         - `by_player_token`: normalized player name / surname / token / 5-gram -> `list[int]` root row positions
+    """
+    if checklist_df is None or checklist_df.empty:
+        empty_df = checklist_df if checklist_df is not None else pd.DataFrame()
+        return {
+            "unscoped_root_checklist_df": empty_df,
+            "parallels_map": dict(parallels_map or {}),
+            "print_run_map": dict(print_run_map or {}),
+            "ordinary_roots": set(ordinary_roots or {"Base"}),
+            "rows_records": [],
+            "by_cmp_code": {},
+            "by_set_key": {},
+            "by_exact_card_num": {},
+            "by_set_and_card_num": {},
+            "by_player_token": {},
+            "by_sport_indices": {},
+            "recency_tiers": [("all", empty_df)],
+            "recency_tier_indices": {"all": []},
+            "build_ms": 0.0,
+        }
+
+    existing = lookup_cached_unscoped_index(checklist_df)
+    if existing is not None:
+        # Refresh dynamic learned CMP codes in <0.1ms if any new CMP codes were learned
+        if isinstance(cmp_code_map, dict) and cmp_code_map:
+            by_set_k = existing["by_set_key"]
+            by_cmp = existing["by_cmp_code"]
+            for c_code, c_ent in cmp_code_map.items():
+                cc = str(c_code or "").strip().upper()
+                if not cc or cc in by_cmp:
+                    continue
+                s_raw = str(c_ent.get("set") if isinstance(c_ent, dict) else c_ent or "").strip()
+                sk = _fast_canonical_set_key(_normalize_set_str(s_raw))
+                if sk in by_set_k:
+                    by_cmp[cc] = {
+                        "set": s_raw,
+                        "set_key": sk,
+                        "subset": str(c_ent.get("subset") or "") if isinstance(c_ent, dict) else "",
+                        "row_indices": by_set_k[sk],
+                    }
+        return existing
+
+    mtime_ns = 0
+    if checklist_path is not None:
+        try:
+            p_chk = Path(checklist_path)
+            if p_chk.exists():
+                mtime_ns = int(p_chk.stat().st_mtime_ns)
+        except Exception:
+            mtime_ns = 0
+
+    cache_key = (id(checklist_df), int(len(checklist_df)), mtime_ns)
+    with _INDEX_CACHE_LOCK:
+        cached = _UNSCOPED_ROOT_INDEX_CACHE.get(cache_key)
+        if cached is not None:
+            _UNSCOPED_ROOT_INDEX_CACHE.move_to_end(cache_key)
+            return cached
+
+    t0 = time.perf_counter()
+    n_total = len(checklist_df)
+    cols = checklist_df.columns
+
+    s_list = checklist_df["Set"].astype(str).tolist() if "Set" in cols else [""] * n_total
+    sub_list = checklist_df["Subset"].astype(str).tolist() if "Subset" in cols else ["Base"] * n_total
+    cn_list = checklist_df["Card Number"].astype(str).tolist() if "Card Number" in cols else (
+        checklist_df["Card_Number"].astype(str).tolist() if "Card_Number" in cols else [""] * n_total
+    )
+    plr_list = checklist_df["Player"].astype(str).tolist() if "Player" in cols else (
+        checklist_df["Player_Name"].astype(str).tolist() if "Player_Name" in cols else [""] * n_total
+    )
+    tm_list = checklist_df["Team"].astype(str).tolist() if "Team" in cols else [""] * n_total
+    pr_list = checklist_df["Print Run"].astype(str).tolist() if "Print Run" in cols else (
+        checklist_df["Print_Run"].astype(str).tolist() if "Print_Run" in cols else [""] * n_total
+    )
+    attr_list = checklist_df["Attributes"].astype(str).tolist() if "Attributes" in cols else [""] * n_total
+
+    ncn_list = checklist_df["norm_cnum"].astype(str).tolist() if "norm_cnum" in cols else [norm(v) for v in cn_list]
+    nplr_list = checklist_df["norm_player"].astype(str).tolist() if "norm_player" in cols else [norm(v) for v in plr_list]
+    ntm_list = checklist_df["norm_team"].astype(str).tolist() if "norm_team" in cols else [norm(v) for v in tm_list]
+    has_preparsed_parts = "norm_player_parts" in cols and "norm_player_lasts" in cols and "attr_tags" in cols
+    parts_list = checklist_df["norm_player_parts"].tolist() if has_preparsed_parts else None
+    lasts_list = checklist_df["norm_player_lasts"].tolist() if has_preparsed_parts else None
+    tags_list = checklist_df["attr_tags"].tolist() if has_preparsed_parts else None
+
+    # Pre-compute per-Set metadata once across unique sets (~65-500 sets instead of 1M rows)
+    set_meta_map: dict[str, tuple[str, str, int, int, Optional[str], str]] = {}
+    for raw_s in set(s_list):
+        norm_s = _normalize_set_str(raw_s)
+        sk = _fast_canonical_set_key(norm_s)
+        m_yr = _UNSCOPED_LEADING_YEAR_RE.match(norm_s)
+        yr = int(m_yr.group(1)) if m_yr else 0
+        sp = _infer_unscoped_set_sport(norm_s)
+        sp_prio = _UNSCOPED_SPORT_PRIORITY.get(sp or "", 9)
+        rec_lbl = "2026" if yr >= 2026 else ("2025" if yr == 2025 else ("2024_2020" if 2020 <= yr <= 2024 else "older"))
+        set_meta_map[raw_s] = (norm_s, sk, yr, sp_prio, sp, rec_lbl)
+
+    built_pmap: dict[tuple[str, str, str], list[str]] = defaultdict(list)
+    if isinstance(parallels_map, dict) and parallels_map:
+        for pk, subs_v in parallels_map.items():
+            built_pmap[pk] = list(subs_v)
+
+    built_pr_map: dict[tuple[str, str, str], str] = dict(print_run_map) if isinstance(print_run_map, dict) else {}
+    by_set_and_card_num: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
+    seen_parallel_row_keys: set[tuple[str, str, str, str]] = set()
+    card_num_subsets: dict[tuple[str, str], list[str]] = defaultdict(list)
+
+    # Deduplicate (norm_s, n_cn, n_plr) -> best canonical root row index & rank
+    best_root_for_key: dict[tuple[str, str, str], tuple[int, int, int]] = {}
+
+    for idx_i in range(n_total):
+        raw_plr = plr_list[idx_i].strip()
+        n_plr = nplr_list[idx_i]
+        if _is_placeholder_player_fast(raw_plr, n_plr):
+            continue
+        raw_s = s_list[idx_i]
+        norm_s, sk, _yr, _sp_p, _sp, _rec_l = set_meta_map[raw_s]
+        sub_v = sub_list[idx_i].strip() or "Base"
+        cn_v = cn_list[idx_i].strip()
+        n_cn = ncn_list[idx_i] or norm(cn_v)
+        tm_v = tm_list[idx_i].strip()
+        pr_v = format_print_run(pr_list[idx_i]) if pr_list[idx_i] else ""
+        attr_v = attr_list[idx_i].strip()
+
+        if not isinstance(parallels_map, dict) or not parallels_map:
+            k_norm = (norm_s, n_cn, n_plr)
+            b_subs = built_pmap[k_norm]
+            if sub_v not in b_subs:
+                b_subs.append(sub_v)
+            k_raw = (norm_s, cn_v, raw_plr)
+            if k_raw != k_norm:
+                r_subs = built_pmap[k_raw]
+                if sub_v not in r_subs:
+                    r_subs.append(sub_v)
+
+        cns_bkt = card_num_subsets[(norm_s, n_cn)]
+        if sub_v not in cns_bkt:
+            cns_bkt.append(sub_v)
+
+        if pr_v:
+            built_pr_map.setdefault((norm_s, sub_v, n_cn), pr_v)
+            built_pr_map.setdefault((norm_s, sub_v, cn_v), pr_v)
+
+        prow_sig = (sk, n_cn, n_plr, _fast_canonical_subset_key(sub_v, norm_s))
+        if prow_sig not in seen_parallel_row_keys:
+            seen_parallel_row_keys.add(prow_sig)
+            prow_dict = {
+                "Set": norm_s,
+                "Subset": sub_v,
+                "Card Number": cn_v,
+                "Player": raw_plr,
+                "Team": tm_v,
+                "Print Run": pr_v,
+                "Attributes": attr_v,
+                "norm_cnum": n_cn,
+                "norm_player": n_plr,
+            }
+            by_set_and_card_num[(sk, n_cn)].append(prow_dict)
+            if norm_s != sk:
+                by_set_and_card_num[(norm_s, n_cn)].append(prow_dict)
+
+        sub_up = sub_v.upper()
+        is_base_rank = 0 if (sub_up == "BASE" or sub_up.startswith("BASE ")) else 1
+        sub_len = len(sub_v)
+        rk_key = (norm_s, n_cn, n_plr)
+        prev_best = best_root_for_key.get(rk_key)
+        if prev_best is None or (is_base_rank, sub_len) < (prev_best[0], prev_best[1]):
+            best_root_for_key[rk_key] = (is_base_rank, sub_len, idx_i)
+
+    built_ord_roots: set[str] = set(ordinary_roots) if ordinary_roots else {"Base"}
+    if not ordinary_roots:
+        for subs_l in card_num_subsets.values():
+            if subs_l:
+                built_ord_roots.add(min(subs_l, key=len))
+
+    # Hydrate sibling parallel rows from `built_pmap` when input `checklist_df` was already deduplicated `root_df`
+    for (_norm_s, _n_cn, _n_plr), (_br, _sl, root_orig_i) in best_root_for_key.items():
+        raw_s = s_list[root_orig_i]
+        norm_s, sk, _, _, _, _ = set_meta_map[raw_s]
+        cn_v = cn_list[root_orig_i].strip()
+        n_cn = ncn_list[root_orig_i] or norm(cn_v)
+        raw_plr = plr_list[root_orig_i].strip()
+        n_plr = nplr_list[root_orig_i]
+        tm_v = tm_list[root_orig_i].strip()
+        attr_v = attr_list[root_orig_i].strip()
+        all_subs = built_pmap.get((norm_s, n_cn, n_plr)) or built_pmap.get((norm_s, cn_v, raw_plr)) or []
+        for sib_sub in all_subs:
+            prow_sig = (sk, n_cn, n_plr, _fast_canonical_subset_key(sib_sub, norm_s))
+            if prow_sig not in seen_parallel_row_keys:
+                seen_parallel_row_keys.add(prow_sig)
+                sib_pr = (
+                    built_pr_map.get((norm_s, sib_sub, n_cn))
+                    or built_pr_map.get((norm_s, sib_sub, cn_v))
+                    or ""
+                )
+                prow_dict = {
+                    "Set": norm_s,
+                    "Subset": sib_sub,
+                    "Card Number": cn_v,
+                    "Player": raw_plr,
+                    "Team": tm_v,
+                    "Print Run": sib_pr,
+                    "Attributes": attr_v,
+                    "norm_cnum": n_cn,
+                    "norm_player": n_plr,
+                }
+                by_set_and_card_num[(sk, n_cn)].append(prow_dict)
+                if norm_s != sk:
+                    by_set_and_card_num[(norm_s, n_cn)].append(prow_dict)
+
+    # Sort deduplicated root indices by Recency (newest year first) then Sport priority
+    kept_orig_indices = [v[2] for v in best_root_for_key.values()]
+    kept_orig_indices.sort(
+        key=lambda oi: (
+            -set_meta_map[s_list[oi]][2],
+            set_meta_map[s_list[oi]][3],
+            set_meta_map[s_list[oi]][0],
+            oi,
+        )
+    )
+
+    root_df_out = checklist_df.iloc[kept_orig_indices].reset_index(drop=True)
+    if "norm_cnum" not in root_df_out.columns:
+        root_df_out = root_df_out.copy()
+        root_df_out["norm_cnum"] = [ncn_list[oi] for oi in kept_orig_indices]
+    if "norm_player" not in root_df_out.columns:
+        if "norm_cnum" in cols:
+            root_df_out = root_df_out.copy()
+        root_df_out["norm_player"] = [nplr_list[oi] for oi in kept_orig_indices]
+    if "norm_team" not in root_df_out.columns:
+        root_df_out["norm_team"] = [ntm_list[oi] for oi in kept_orig_indices]
+
+    # Build O(1) dict indexes over `root_df_out` positions `0 .. len(root_df_out) - 1`
+    rows_records: list[dict[str, Any]] = []
+    by_set_key: dict[str, list[int]] = defaultdict(list)
+    by_exact_card_num: dict[str, list[int]] = defaultdict(list)
+    by_player_token: dict[str, list[int]] = defaultdict(list)
+    by_sport_indices: dict[str, list[int]] = defaultdict(list)
+    recency_tier_indices: dict[str, list[int]] = {"2026": [], "2025": [], "2024_2020": [], "older": []}
+
+    for new_pos, oi in enumerate(kept_orig_indices):
+        raw_s = s_list[oi]
+        norm_s, sk, yr, _sp_p, sp_val, rec_lbl = set_meta_map[raw_s]
+        sub_v = sub_list[oi].strip() or "Base"
+        cn_v = cn_list[oi].strip()
+        n_cn = ncn_list[oi] or norm(cn_v)
+        raw_plr = plr_list[oi].strip()
+        n_plr = nplr_list[oi]
+        tm_v = tm_list[oi].strip()
+        n_tm = ntm_list[oi]
+        pr_v = pr_list[oi].strip()
+        attr_v = attr_list[oi].strip()
+
+        r_tags = tags_list[oi] if tags_list is not None else ()
+        r_parts = parts_list[oi] if parts_list is not None else ()
+        r_lasts = lasts_list[oi] if lasts_list is not None else ()
+        is_multi = ("/" in raw_plr) or ("[" in attr_v) or ("&" in raw_plr)
+
+        rec_dict = {
+            "_pos": new_pos,
+            "Set": norm_s,
+            "Subset": sub_v,
+            "Card Number": cn_v,
+            "Player": raw_plr,
+            "Team": tm_v,
+            "Print Run": pr_v,
+            "Attributes": attr_v,
+            "norm_cnum": n_cn,
+            "norm_player": n_plr,
+            "norm_team": n_tm,
+            "attr_tags": r_tags,
+            "norm_player_parts": r_parts,
+            "norm_player_lasts": r_lasts,
+            "is_multi_player": is_multi,
+            "_set_key": sk,
+            "_set_year": yr if yr > 0 else None,
+            "_set_sport": sp_val,
+            "_recency_tier": rec_lbl,
+        }
+        rows_records.append(rec_dict)
+
+        by_set_key[sk].append(new_pos)
+        recency_tier_indices[rec_lbl].append(new_pos)
+        if sp_val:
+            by_sport_indices[sp_val].append(new_pos)
+        else:
+            # Ambiguous/multi-sport set participates in all sport buckets
+            for sp_k in _UNSCOPED_SPORT_PRIORITY:
+                by_sport_indices[sp_k].append(new_pos)
+
+        if n_cn and n_cn != "0":
+            by_exact_card_num[n_cn].append(new_pos)
+            cn_up_clean = cn_v.lstrip("#").strip().upper()
+            if cn_up_clean and cn_up_clean != n_cn:
+                by_exact_card_num[cn_up_clean].append(new_pos)
+
+        seen_ptoks: set[str] = set()
+        if len(n_plr) >= 3:
+            seen_ptoks.add(n_plr)
+        clean_plr_up = strip_accents(raw_plr).upper()
+        for tok in _UNSCOPED_ALPHA_TOKEN_RE.findall(clean_plr_up):
+            if len(tok) >= 3 and tok not in _UNSCOPED_PLACEHOLDER_NORMS:
+                seen_ptoks.add(tok)
+                if len(tok) >= 5:
+                    seen_ptoks.add(tok[:5])
+        if len(n_tm) >= 5 and ("TC" in attr_v.upper() or n_plr == n_tm or n_plr.startswith("CHECKLISTTEAMCARD")):
+            seen_ptoks.add(n_tm)
+            for t_tok in _UNSCOPED_ALPHA_TOKEN_RE.findall(strip_accents(tm_v).upper()):
+                if len(t_tok) >= 5:
+                    seen_ptoks.add(t_tok)
+                    seen_ptoks.add(t_tok[:5])
+        for ptok in seen_ptoks:
+            by_player_token[ptok].append(new_pos)
+
+    # Build CMP O(1) index from static CMP hints + learned CMP registry
+    by_cmp_code: dict[str, dict[str, Any]] = {}
+    merged_cmp_sources: dict[str, tuple[str, str]] = {}
+    try:
+        from Core.cmp_indexer import load_cmp_code_index
+
+        for c_k, c_v in (load_cmp_code_index() or {}).items():
+            if isinstance(c_v, dict) and c_v.get("set"):
+                merged_cmp_sources[str(c_k).strip().upper()] = (
+                    str(c_v.get("set") or "").strip(),
+                    str(c_v.get("subset") or "").strip(),
+                )
+    except Exception:
+        pass
+    if isinstance(cmp_code_map, dict):
+        for c_k, c_v in cmp_code_map.items():
+            if isinstance(c_v, dict) and c_v.get("set"):
+                merged_cmp_sources[str(c_k).strip().upper()] = (
+                    str(c_v.get("set") or "").strip(),
+                    str(c_v.get("subset") or "").strip(),
+                )
+            elif isinstance(c_v, (tuple, list)) and len(c_v) >= 1:
+                merged_cmp_sources[str(c_k).strip().upper()] = (
+                    str(c_v[0] or "").strip(),
+                    str(c_v[1] or "").strip() if len(c_v) > 1 else "",
+                )
+    for cc_up, (cmp_set_name, cmp_sub_name) in merged_cmp_sources.items():
+        if not cc_up or not cmp_set_name:
+            continue
+        c_sk = _fast_canonical_set_key(_normalize_set_str(cmp_set_name))
+        if c_sk in by_set_key:
+            by_cmp_code[cc_up] = {
+                "set": cmp_set_name,
+                "set_key": c_sk,
+                "subset": cmp_sub_name,
+                "row_indices": by_set_key[c_sk],
+            }
+
+    # Pre-slice Recency Cascade DataFrames once so `partition_checklist_by_recency_tiers` is O(1)
+    recency_tiers: list[tuple[str, pd.DataFrame]] = []
+    covered_cnt = 0
+    for t_lbl in ("2026", "2025", "2024_2020"):
+        idxs = recency_tier_indices[t_lbl]
+        if idxs:
+            t_slice = root_df_out.iloc[idxs]
+            recency_tiers.append((t_lbl, t_slice))
+            covered_cnt += len(idxs)
+    if not recency_tiers or covered_cnt < len(root_df_out) or len(recency_tiers) > 1:
+        recency_tiers.append(("all", root_df_out))
+
+    root_key = (id(root_df_out), int(len(root_df_out)), mtime_ns)
+    try:
+        root_df_out.attrs["_sanitized_clean"] = True
+        root_df_out.attrs["_unscoped_index_key"] = root_key
+        checklist_df.attrs["_unscoped_index_key"] = cache_key
+    except Exception:
+        pass
+
+    build_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+    bundle = {
+        "cache_key": cache_key,
+        "root_key": root_key,
+        "unscoped_root_checklist_df": root_df_out,
+        "parallels_map": dict(built_pmap),
+        "print_run_map": built_pr_map,
+        "ordinary_roots": built_ord_roots,
+        "rows_records": rows_records,
+        "by_cmp_code": by_cmp_code,
+        "by_set_key": dict(by_set_key),
+        "by_exact_card_num": dict(by_exact_card_num),
+        "by_set_and_card_num": dict(by_set_and_card_num),
+        "by_player_token": dict(by_player_token),
+        "by_sport_indices": dict(by_sport_indices),
+        "recency_tiers": recency_tiers,
+        "recency_tier_indices": recency_tier_indices,
+        "build_ms": build_ms,
+    }
+    with _INDEX_CACHE_LOCK:
+        _UNSCOPED_ROOT_INDEX_CACHE[cache_key] = bundle
+        _UNSCOPED_ROOT_INDEX_CACHE[root_key] = bundle
+        while len(_UNSCOPED_ROOT_INDEX_CACHE) > 12:
+            _UNSCOPED_ROOT_INDEX_CACHE.popitem(last=False)
+    return bundle
+
+
 def clear_scope_filter_caches() -> None:
     """Clears in-memory compiled checklist index caches (useful in unit tests)."""
     with _INDEX_CACHE_LOCK:
@@ -1848,6 +2337,7 @@ def clear_scope_filter_caches() -> None:
         _SUBSET_CANON_CACHE.clear()
         _SET_CANON_CACHE.clear()
         _COMPILED_RULES_CACHE.clear()
+        _UNSCOPED_ROOT_INDEX_CACHE.clear()
 
 
 __all__ = [
@@ -1858,12 +2348,14 @@ __all__ = [
     "compute_scope_hash",
     "decompose_checklist_subset_and_parallel",
     "delete_scope_filter_preset",
+    "get_or_build_unscoped_checklist_index",
     "get_scope_filter_options",
     "get_scope_filter_presets_path",
     "handle_scope_filter_http_request",
     "is_set_allowed_by_scope",
     "is_set_subset_allowed_by_scope",
     "list_scope_filter_presets",
+    "lookup_cached_unscoped_index",
     "normalize_scope_filters",
     "preview_scope_filter_counts",
     "save_scope_filter_preset",
