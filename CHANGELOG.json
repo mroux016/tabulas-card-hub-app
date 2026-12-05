@@ -3,6 +3,22 @@
   "product": "Tabulas Card Hub",
   "releases": [
     {
+      "version": "0.27.0-beta.22",
+      "date": "2026-12-04",
+      "title": "Post-Flush Stage-2 Enqueue, <25ms Manifest Flush, Lock-Timeout Requeue & Seamless Post-Commit Inventory Grading",
+      "summary": "Eliminates premature Stage-2 skipping and the 30-70s O(N^2) manifest flush stall by buffering Stage-2 enqueues until after flush_batch_outputs_from_queue releases .manifest_flush.lock, pre-computing Inventory copy counts outside the lock, requeuing unflushed/lock-timeout Stage-2 items with backoff, prioritizing Stage-1-complete batches, and seamlessly writing Stage-2 grades directly into _My_Collection + Inventory.csv if a batch is committed mid-grading.",
+      "sections": {
+        "Features & Improvements": [
+          "Post-Flush Stage-2 Enqueue & Lock-Timeout Backoff Requeue (Core/global_scan_queue.py, Core/batch_processor.py): Buffers newly Stage-1-confirmed SKUs in run_queue_consumer_worker and enqueues them into stage2_polish_queue only after flush_batch_outputs_from_queue writes Batch_Inventory_Manifest.csv and releases .manifest_flush.lock. Distinguishes tombstoned SKUs (deleted_by_user / .deleted_skus.json) from unflushed manifest rows or .manifest_flush.lock timeouts, requeuing retryable/write-back-failed items (status='pending', retry_count + 1, available_after = now + 3s, up to 5 retries) instead of dropping grades.",
+          "Stage-1-Complete Batch Prioritization & Skipped-Card Repair (Core/global_scan_queue.py): claim_next_stage2_items prioritizes batches whose Stage-1 ID is 100% complete ahead of active scanning batches, and reconcile_missing_stage2_items resets 'done'/'failed' stage2_polish_queue rows back to 'pending' when confirmed cards in Uncommitted_Batches still have empty/ungraded Est_PSA on disk.",
+          "Seamless Post-Commit Inventory Write-Through & 1-Click Backfill (Core/batch_processor.py, Core/database.py, launch_tabulas_hub.py, App.jsx): When an uncommitted batch folder is committed/moved mid-grading, run_stage2_polish_for_sku locates the committed _F/_B images in _My_Collection/<Set>/, saves <stem>_C.jpg directly in _My_Collection/<Set>/, and atomically patches Centering_LR/TB, Est_PSA/BGS, subgrades, Corners_File, and Grading_Notes into Inventory.csv under lock. Added POST /api/inventory/backfill-stage2 and the 📐 Grade Unfinished Cards button in Monitor -> Batting Order & Pipeline."
+        ],
+        "Performance": [
+          "Eliminated O(N^2) Manifest Flush Stall (Core/global_scan_queue.py, Core/database.py): Added mtime-cached single-pass get_existing_copy_counts_batch() outside .manifest_flush.lock and removed per-row disk/Inventory I/O from flush_batch_outputs_from_queue so 650-row manifest flushes hold .manifest_flush.lock for <25ms."
+        ]
+      }
+    },
+    {
       "version": "0.27.0-beta.21",
       "date": "2026-12-04",
       "title": "Live PID Cross-Check for Post-Restart Queues, Stage-2 Reconciliation & 1-Click Resume / Pause / Reset Queue Controls",

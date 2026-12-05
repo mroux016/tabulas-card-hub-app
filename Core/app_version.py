@@ -6,10 +6,10 @@ from pathlib import Path
 from typing import Any, Optional
 
 CHANGELOG_JSON_PATH = Path(__file__).resolve().parent.parent / "CHANGELOG.json"
-DEFAULT_FALLBACK_VERSION = "0.27.0-beta.21"
+DEFAULT_FALLBACK_VERSION = "0.27.0-beta.22"
 DEFAULT_FALLBACK_DATE = "2026-12-04"
 DEFAULT_FALLBACK_TITLE = (
-    "Live PID Cross-Check for Post-Restart Queues, Stage-2 Reconciliation & 1-Click Resume / Pause / Reset Queue Controls"
+    "Post-Flush Stage-2 Enqueue, <25ms Manifest Flush, Lock-Timeout Requeue & Seamless Post-Commit Inventory Grading"
 )
 
 _PRE_STAGE_RANKS = {
