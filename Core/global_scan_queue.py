@@ -312,6 +312,41 @@ def _resolve_live_scan_roots() -> list[Path]:
     return [eff_in, eff_fb]
 
 
+def _get_queue_pause_flag_path(db_path: Optional[Path | str] = None) -> Path:
+    eff_db = resolve_queue_db_path(db_path)
+    return eff_db.parent / "global_scan_queue.pause.json"
+
+
+def _is_queue_pause_flag_set(db_path: Optional[Path | str] = None) -> bool:
+    try:
+        if _get_queue_pause_flag_path(db_path).is_file():
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def _write_queue_pause_flag(db_path: Optional[Path | str] = None, reason: str = "") -> Path:
+    p = _get_queue_pause_flag_path(db_path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    _atomic_write_json(
+        p,
+        {
+            "paused_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+            "paused_at_epoch": time.time(),
+            "reason": str(reason or "Paused by user"),
+        },
+    )
+    return p
+
+
+def _clear_queue_pause_flag(db_path: Optional[Path | str] = None) -> None:
+    try:
+        _get_queue_pause_flag_path(db_path).unlink(missing_ok=True)
+    except Exception:
+        pass
+
+
 def _is_worker_pid_alive(pid: int) -> bool:
     """Checks whether `pid` is a currently running OS process via `Core.config._is_lock_holder_pid_alive`."""
     try:
@@ -3083,8 +3118,172 @@ def _query_live_worker_telemetry(
 
 
 # ==============================================================================
-# 8. FAST (<2ms) QUEUE SUMMARY & COMMIT LOCK QUERIES
+# 8. FAST (<2ms) QUEUE SUMMARY, LIVE PID CROSS-CHECK & RESUME/PAUSE/RESET
 # ==============================================================================
+def _inspect_and_release_dead_claims(eff_db_path: Path) -> dict[str, Any]:
+    """
+    Cross-checks claimed rows in `scan_card_items` and `stage2_polish_queue` against
+    actual live OS PIDs and Hub Task Monitor job states. Releases any dead-PID `'claimed'`
+    rows back to `'pending'` immediately so post-restart queues never appear stuck.
+    """
+    live_s1_wids: set[str] = set()
+    live_s2_wids: set[str] = set()
+    dead_s1_ids: list[int] = []
+    dead_s2_ids: list[int] = []
+    pid_alive_cache: dict[int, bool] = {}
+
+    def _pid_alive(pid_val: Any) -> bool:
+        try:
+            p_i = int(pid_val or 0)
+        except Exception:
+            return False
+        if p_i <= 0:
+            return False
+        if p_i not in pid_alive_cache:
+            pid_alive_cache[p_i] = _is_worker_pid_alive(p_i)
+        return pid_alive_cache[p_i]
+
+    conn_ro = _open_readonly_queue_db(eff_db_path)
+    try:
+        try:
+            s1_claimed = conn_ro.execute(
+                "SELECT item_id, worker_id, worker_pid FROM scan_card_items WHERE status = 'claimed'"
+            ).fetchall()
+            for r in s1_claimed:
+                if _pid_alive(r["worker_pid"]):
+                    wid = str(r["worker_id"] or "").strip() or "slot_1"
+                    live_s1_wids.add(wid)
+                else:
+                    dead_s1_ids.append(int(r["item_id"]))
+        except Exception:
+            pass
+
+        try:
+            chk_s2 = conn_ro.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name='stage2_polish_queue'"
+            ).fetchone()
+            if chk_s2 is not None:
+                s2_claimed = conn_ro.execute(
+                    "SELECT s2_id, worker_id, worker_pid FROM stage2_polish_queue WHERE status = 'claimed'"
+                ).fetchall()
+                for r in s2_claimed:
+                    if _pid_alive(r["worker_pid"]):
+                        wid = str(r["worker_id"] or "").strip() or "slot_polish_1"
+                        live_s2_wids.add(wid)
+                    else:
+                        dead_s2_ids.append(int(r["s2_id"]))
+        except Exception:
+            pass
+    finally:
+        conn_ro.close()
+
+    released_s1 = 0
+    released_s2 = 0
+    if dead_s1_ids or dead_s2_ids:
+        try:
+            conn_rw = _open_queue_db(eff_db_path, ensure_schema=False)
+            try:
+                _begin_immediate_with_retry(conn_rw)
+                if dead_s1_ids:
+                    ph1 = ",".join("?" for _ in dead_s1_ids)
+                    cur1 = conn_rw.execute(
+                        f"""
+                        UPDATE scan_card_items
+                        SET status = 'pending',
+                            worker_id = NULL,
+                            worker_pid = NULL,
+                            claimed_at = NULL,
+                            heartbeat_at = NULL
+                        WHERE status = 'claimed' AND item_id IN ({ph1})
+                        """,
+                        dead_s1_ids,
+                    )
+                    released_s1 = int(cur1.rowcount or 0)
+                if dead_s2_ids:
+                    ph2 = ",".join("?" for _ in dead_s2_ids)
+                    cur2 = conn_rw.execute(
+                        f"""
+                        UPDATE stage2_polish_queue
+                        SET status = 'pending',
+                            worker_id = NULL,
+                            worker_pid = NULL,
+                            claimed_at = NULL
+                        WHERE status = 'claimed' AND s2_id IN ({ph2})
+                        """,
+                        dead_s2_ids,
+                    )
+                    released_s2 = int(cur2.rowcount or 0)
+                conn_rw.execute("COMMIT;")
+            except Exception:
+                try:
+                    conn_rw.execute("ROLLBACK;")
+                except Exception:
+                    pass
+            finally:
+                conn_rw.close()
+        except Exception:
+            pass
+
+    # Cross-check Hub Task Monitor lanes (`slot_1..8` / `slot_id` and `slot_polish_*`) when viewing live DB
+    tm_s1_running: set[str] = set()
+    tm_s2_running: set[str] = set()
+    tm_paused = False
+    try:
+        cli_mod = sys.modules.get("cli")
+        default_live_db = resolve_queue_db_path(None)
+        if cli_mod is not None and str(eff_db_path).lower() == str(default_live_db).lower():
+            logs_dir_p = Path(getattr(cli_mod, "LOGS_DIR", eff_db_path.parent))
+            proc_lanes = getattr(cli_mod, "PROCESS_LANES", {}) or {}
+            get_pause_fn = getattr(cli_mod, "get_lane_pause_file", None)
+            for lk in proc_lanes.keys():
+                lk_s = str(lk)
+                st_l = _peek_lane_state_fast(logs_dir_p, lk_s)
+                if not st_l:
+                    continue
+                st_status = str(st_l.get("status") or "").strip().upper()
+                jt = str(st_l.get("job_type") or "").strip()
+                pid_l = int(st_l.get("pid") or 0)
+                is_paused_l = st_status == "PAUSED" or (callable(get_pause_fn) and Path(get_pause_fn(lk_s)).exists())
+                if jt == "scan_ingest":
+                    if is_paused_l and _pid_alive(pid_l):
+                        tm_paused = True
+                    elif st_status == "RUNNING" and _pid_alive(pid_l):
+                        tm_s1_running.add(lk_s)
+                elif jt == "stage2_polish":
+                    if is_paused_l and _pid_alive(pid_l):
+                        tm_paused = True
+                    elif st_status == "RUNNING" and _pid_alive(pid_l):
+                        tm_s2_running.add(lk_s)
+    except Exception:
+        pass
+
+    # Also check in-process Stage-2 threads
+    db_key = _db_state_key(eff_db_path)
+    with _STAGE2_LOCK:
+        inproc_s2 = {
+            s
+            for s in STAGE2_POLISH_SLOTS
+            if (_STAGE2_THREADS.get((db_key, s)) is not None and _STAGE2_THREADS[(db_key, s)].is_alive())
+        }
+
+    pause_flag_set = _is_queue_pause_flag_set(eff_db_path) or tm_paused
+    if pause_flag_set:
+        live_s1_count = 0
+        live_s2_count = 0
+    else:
+        live_s1_count = len(live_s1_wids | tm_s1_running)
+        live_s2_count = len(live_s2_wids | tm_s2_running | inproc_s2)
+
+    return {
+        "live_s1_workers": live_s1_count,
+        "live_s2_workers": live_s2_count,
+        "live_s1_worker_ids": sorted(live_s1_wids | tm_s1_running) if not pause_flag_set else [],
+        "pause_flag_set": pause_flag_set,
+        "released_s1": released_s1,
+        "released_s2": released_s2,
+    }
+
+
 def get_active_queue_summary(db_path: Optional[Path] = None) -> dict[str, Any]:
     """
     Fast (`<2ms`) read-only summary of global scan queue progress across all staged/running/completed batches,
@@ -3139,6 +3338,12 @@ def get_active_queue_summary(db_path: Optional[Path] = None) -> dict[str, Any]:
         return {
             "is_running": bool(is_staging_now),
             "is_staging": bool(is_staging_now),
+            "queue_state": "staging" if is_staging_now else "idle",
+            "can_resume": False,
+            "is_paused": bool(_is_queue_pause_flag_set(eff_db_path)),
+            "remaining_cards": 0,
+            "stage2_remaining": 0,
+            "stage2_unqueued_confirmed": 0,
             "staging_progress": staging_prog,
             "total_cards": 0,
             "completed_cards": 0,
@@ -3170,6 +3375,18 @@ def get_active_queue_summary(db_path: Optional[Path] = None) -> dict[str, Any]:
 
     if not eff_db_path.is_file():
         return _build_empty_or_staging_only()
+
+    try:
+        liveness_info = _inspect_and_release_dead_claims(eff_db_path)
+    except Exception:
+        liveness_info = {
+            "live_s1_workers": 0,
+            "live_s2_workers": 0,
+            "live_s1_worker_ids": [],
+            "pause_flag_set": _is_queue_pause_flag_set(eff_db_path),
+            "released_s1": 0,
+            "released_s2": 0,
+        }
 
     try:
         conn = _open_readonly_queue_db(eff_db_path)
@@ -3245,6 +3462,48 @@ def get_active_queue_summary(db_path: Optional[Path] = None) -> dict[str, Any]:
             """
         ).fetchall()
         s2_map = _query_stage2_progress(conn)
+
+        s2_unqueued_confirmed = 0
+        try:
+            has_s2_tbl = conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name='stage2_polish_queue'"
+            ).fetchone()
+            if has_s2_tbl is not None:
+                r_unq = conn.execute(
+                    """
+                    SELECT COUNT(*) AS cnt
+                    FROM scan_card_items i
+                    WHERE i.status = 'done'
+                      AND LOWER(TRIM(COALESCE(json_extract(i.manifest_row_json, '$.Needs_Review'), ''))) NOT IN ('true', '1', 'yes')
+                      AND LOWER(TRIM(COALESCE(json_extract(i.manifest_row_json, '$.Is_Graded'), 'false'))) != 'true'
+                      AND TRIM(COALESCE(json_extract(i.manifest_row_json, '$.Est_PSA'), '')) = ''
+                      AND LOWER(TRIM(COALESCE(json_extract(i.manifest_row_json, '$.Stage2_Status'), ''))) != 'done'
+                      AND NOT EXISTS (
+                          SELECT 1 FROM stage2_polish_queue s2
+                          WHERE s2.batch_name = i.batch_name
+                            AND s2.sku = COALESCE(
+                                NULLIF(TRIM(i.preassigned_sku), ''),
+                                TRIM(COALESCE(json_extract(i.manifest_row_json, '$.SKU'), ''))
+                            )
+                      )
+                    """
+                ).fetchone()
+                s2_unqueued_confirmed = int((r_unq["cnt"] if r_unq is not None else 0) or 0)
+            else:
+                r_unq = conn.execute(
+                    """
+                    SELECT COUNT(*) AS cnt
+                    FROM scan_card_items i
+                    WHERE i.status = 'done'
+                      AND LOWER(TRIM(COALESCE(json_extract(i.manifest_row_json, '$.Needs_Review'), ''))) NOT IN ('true', '1', 'yes')
+                      AND LOWER(TRIM(COALESCE(json_extract(i.manifest_row_json, '$.Is_Graded'), 'false'))) != 'true'
+                      AND TRIM(COALESCE(json_extract(i.manifest_row_json, '$.Est_PSA'), '')) = ''
+                      AND LOWER(TRIM(COALESCE(json_extract(i.manifest_row_json, '$.Stage2_Status'), ''))) != 'done'
+                    """
+                ).fetchone()
+                s2_unqueued_confirmed = int((r_unq["cnt"] if r_unq is not None else 0) or 0)
+        except Exception:
+            s2_unqueued_confirmed = 0
 
         tot_done_pre = sum(int(r["done_cards"] or 0) for r in rows)
         tot_rem_pre = sum(int(r["pending_cards"] or 0) + int(r["claimed_cards"] or 0) for r in rows)
@@ -3443,10 +3702,43 @@ def get_active_queue_summary(db_path: Optional[Path] = None) -> dict[str, Any]:
         tot_s2_pending += b["stage2_pending"]
         tot_s2_active += b["stage2_active"]
 
-    worker_ids_sorted = sorted(all_worker_ids_set)
+    live_s1_workers = int(liveness_info.get("live_s1_workers") or 0)
+    live_s2_workers = int(liveness_info.get("live_s2_workers") or 0)
+    pause_flag_set = bool(liveness_info.get("pause_flag_set"))
+    total_live_workers = live_s1_workers + live_s2_workers
+
+    remaining_cards = max(0, tot_cards - tot_completed)
+    stage2_remaining = int(tot_s2_pending + tot_s2_active + s2_unqueued_confirmed)
     any_batch_not_ready = any(b["status"] != "READY_FOR_REVIEW" for b in per_batch)
-    is_running = is_staging_now or (tot_pending + tot_claimed) > 0 or any_batch_not_ready
-    s2_running_workers = sum(1 for w in s2_workers_tel if w.get("status") == "running")
+
+    if is_staging_now:
+        queue_state = "staging"
+        can_resume = False
+    elif (remaining_cards > 0 or stage2_remaining > 0) and (total_live_workers == 0 or pause_flag_set):
+        queue_state = "paused_or_interrupted"
+        can_resume = True
+    elif remaining_cards > 0 or stage2_remaining > 0 or any_batch_not_ready:
+        queue_state = "running"
+        can_resume = False
+    else:
+        queue_state = "completed" if tot_cards > 0 else "idle"
+        can_resume = False
+
+    if queue_state == "paused_or_interrupted" or pause_flag_set:
+        eff_active_workers = 0
+        eff_s2_active_workers = 0
+        worker_ids_sorted = []
+        is_running = False
+        if s1_worker_tel.get("status") == "running":
+            s1_worker_tel["status"] = "paused" if pause_flag_set else "idle"
+        for w in s2_workers_tel:
+            if w.get("status") == "running":
+                w["status"] = "paused" if pause_flag_set else "idle"
+    else:
+        eff_active_workers = live_s1_workers
+        eff_s2_active_workers = live_s2_workers
+        worker_ids_sorted = sorted(set(liveness_info.get("live_s1_worker_ids") or []) | all_worker_ids_set)
+        is_running = bool(is_staging_now or total_live_workers > 0 or (remaining_cards > 0 and not can_resume))
 
     return {
         "stage1_worker": s1_worker_tel,
@@ -3456,13 +3748,19 @@ def get_active_queue_summary(db_path: Optional[Path] = None) -> dict[str, Any]:
         "stage2_completed": int(tot_s2_done),
         "stage2_total": int(tot_s2_total),
         "stage2_failed": int(tot_s2_failed),
-        "stage2_active_workers": max(int(tot_s2_active), int(s2_running_workers)),
+        "stage2_active_workers": int(eff_s2_active_workers),
+        "stage2_unqueued_confirmed": int(s2_unqueued_confirmed),
+        "stage2_remaining": int(stage2_remaining),
         "stage2_cards_per_min": float(s2_cpm),
         "stage2_eta_sec": s2_eta,
         "max_id_workers": MAX_CONCURRENT_ID_WORKERS,
         "max_stage2_workers": MAX_STAGE2_POLISH_WORKERS,
         "is_running": bool(is_running),
         "is_staging": bool(is_staging_now),
+        "is_paused": bool(pause_flag_set),
+        "queue_state": queue_state,
+        "can_resume": bool(can_resume),
+        "remaining_cards": int(remaining_cards),
         "staging_progress": staging_prog,
         "total_cards": int(tot_cards),
         "completed_cards": int(tot_completed),
@@ -3475,10 +3773,13 @@ def get_active_queue_summary(db_path: Optional[Path] = None) -> dict[str, Any]:
         "t1_locked": int(tot_t1),
         "t2_visual": int(tot_t2),
         "flagged_review": int(tot_flagged),
-        "active_workers": len(worker_ids_sorted),
+        "active_workers": int(eff_active_workers),
         "worker_ids": worker_ids_sorted,
         "per_batch_progress": per_batch,
     }
+
+
+get_queue_summary = get_active_queue_summary
 
 
 def get_locked_scan_batches(
@@ -4994,6 +5295,330 @@ def wait_for_stage2_polish_idle(*, db_path: Optional[Path] = None, timeout: floa
     return False
 
 
+def reconcile_missing_stage2_items(
+    *,
+    db_path: Optional[Path] = None,
+    release_orphaned_claimed: bool = True,
+) -> dict[str, Any]:
+    """
+    Recovers any orphaned `'claimed'` rows in `scan_card_items` and `stage2_polish_queue`
+    (dead PID or when `release_orphaned_claimed=True` and no live workers are active) back
+    to `'pending'` WITHOUT re-staging or changing pre-assigned SKUs, and backfills any
+    confirmed (`Needs_Review == False`, `Stage2_Status != 'done'`) done Stage-1 cards that
+    are missing from `stage2_polish_queue`.
+    """
+    eff_db_path = resolve_queue_db_path(db_path)
+    if not eff_db_path.is_file():
+        return {"ok": True, "released_stage1": 0, "released_stage2": 0, "reconciled_stage2": 0}
+
+    released_s1 = 0
+    released_s2 = 0
+    reconciled_s2 = 0
+
+    conn = _open_queue_db(eff_db_path, ensure_schema=True)
+    try:
+        _ensure_stage2_schema(conn)
+        _begin_immediate_with_retry(conn)
+        try:
+            # 1. Recover orphaned claimed Stage-1 items
+            s1_claimed = conn.execute(
+                "SELECT item_id, worker_pid FROM scan_card_items WHERE status = 'claimed'"
+            ).fetchall()
+            s1_to_release: list[int] = []
+            for r in s1_claimed:
+                pid_v = int(r["worker_pid"] or 0)
+                if release_orphaned_claimed or not _is_worker_pid_alive(pid_v):
+                    s1_to_release.append(int(r["item_id"]))
+            if s1_to_release:
+                ph1 = ",".join("?" for _ in s1_to_release)
+                cur1 = conn.execute(
+                    f"""
+                    UPDATE scan_card_items
+                    SET status = 'pending',
+                        worker_id = NULL,
+                        worker_pid = NULL,
+                        claimed_at = NULL,
+                        heartbeat_at = NULL
+                    WHERE status = 'claimed' AND item_id IN ({ph1})
+                    """,
+                    s1_to_release,
+                )
+                released_s1 = int(cur1.rowcount or 0)
+
+            # 2. Recover orphaned claimed Stage-2 items
+            s2_claimed = conn.execute(
+                "SELECT s2_id, worker_pid FROM stage2_polish_queue WHERE status = 'claimed'"
+            ).fetchall()
+            s2_to_release: list[int] = []
+            for r in s2_claimed:
+                pid_v = int(r["worker_pid"] or 0)
+                if release_orphaned_claimed or not _is_worker_pid_alive(pid_v):
+                    s2_to_release.append(int(r["s2_id"]))
+            if s2_to_release:
+                ph2 = ",".join("?" for _ in s2_to_release)
+                cur2 = conn.execute(
+                    f"""
+                    UPDATE stage2_polish_queue
+                    SET status = 'pending',
+                        worker_id = NULL,
+                        worker_pid = NULL,
+                        claimed_at = NULL
+                    WHERE status = 'claimed' AND s2_id IN ({ph2})
+                    """,
+                    s2_to_release,
+                )
+                released_s2 = int(cur2.rowcount or 0)
+
+            # 3. Reconcile missing Stage-2 rows for confirmed done Stage-1 cards
+            existing_s2_keys: set[tuple[str, str]] = {
+                (str(r["batch_name"]), str(r["sku"]))
+                for r in conn.execute("SELECT batch_name, sku FROM stage2_polish_queue").fetchall()
+            }
+            done_rows = conn.execute(
+                """
+                SELECT batch_name, preassigned_sku, manifest_row_json
+                FROM scan_card_items
+                WHERE status = 'done'
+                ORDER BY batting_order ASC, scan_index ASC
+                """
+            ).fetchall()
+
+            missing_by_batch: dict[str, list[str]] = {}
+            for dr in done_rows:
+                bn = str(dr["batch_name"] or "").strip()
+                if not bn:
+                    continue
+                raw_json = str(dr["manifest_row_json"] or "").strip()
+                if not raw_json:
+                    continue
+                try:
+                    mrow = json.loads(raw_json)
+                except Exception:
+                    continue
+                if not isinstance(mrow, dict):
+                    continue
+                if not _is_definitive_manifest_row(mrow):
+                    continue
+                if str(mrow.get("Stage2_Status") or "").strip().lower() == "done":
+                    continue
+                sku_s = str(dr["preassigned_sku"] or mrow.get("SKU") or "").strip()
+                if not sku_s:
+                    continue
+                if (bn, sku_s) in existing_s2_keys:
+                    continue
+                existing_s2_keys.add((bn, sku_s))
+                missing_by_batch.setdefault(bn, []).append(sku_s)
+
+            for bn, skus_list in missing_by_batch.items():
+                b_out = _resolve_batch_out_dir(conn, bn)
+                reconciled_s2 += _stage2_insert_rows(
+                    conn,
+                    bn,
+                    skus_list,
+                    out_dir=b_out,
+                    source="stage2_reconcile",
+                    force_requeue=False,
+                )
+
+            conn.execute("COMMIT;")
+        except Exception:
+            try:
+                conn.execute("ROLLBACK;")
+            except Exception:
+                pass
+            raise
+    finally:
+        conn.close()
+
+    _bump_hub_revisions("lanes", "scan_staging")
+    return {
+        "ok": True,
+        "released_stage1": released_s1,
+        "released_stage2": released_s2,
+        "reconciled_stage2": reconciled_s2,
+    }
+
+
+def resume_scan_queue(
+    *,
+    db_path: Optional[Path] = None,
+    auto_spawn_workers: bool = True,
+) -> dict[str, Any]:
+    """
+    Clears any queue/lane pause flags, recovers orphaned `'claimed'` rows back to `'pending'`
+    without re-staging or changing pre-assigned SKUs, reconciles missing Stage-2 rows for
+    confirmed cards, and spawns `slot_id` (if Stage-1 `pending > 0`) + `slot_polish_1..2`
+    (if Stage-2 `queued > 0`) registered in Task Monitor.
+    """
+    eff_db_path = resolve_queue_db_path(db_path)
+    _clear_queue_pause_flag(eff_db_path)
+
+    # Clear any paused scan_ingest / stage2_polish lane flags in cli if loaded
+    try:
+        cli_mod = sys.modules.get("cli")
+        default_live_db = resolve_queue_db_path(None)
+        if cli_mod is not None and str(eff_db_path).lower() == str(default_live_db).lower():
+            proc_lanes = getattr(cli_mod, "PROCESS_LANES", {}) or {}
+            resume_fn = getattr(cli_mod, "resume_active_job", None)
+            get_state_fn = getattr(cli_mod, "get_active_job_state", None)
+            get_pause_fn = getattr(cli_mod, "get_lane_pause_file", None)
+            for lk in proc_lanes.keys():
+                lk_s = str(lk)
+                st_l = get_state_fn(lane=lk_s) if callable(get_state_fn) else {}
+                jt = str((st_l or {}).get("job_type") or "").strip()
+                has_pf = callable(get_pause_fn) and Path(get_pause_fn(lk_s)).exists()
+                if jt in ("scan_ingest", "stage2_polish") or (lk_s.startswith("slot_polish_") and has_pf):
+                    if callable(resume_fn):
+                        resume_fn(lane=lk_s)
+                    elif has_pf:
+                        Path(get_pause_fn(lk_s)).unlink(missing_ok=True)
+    except Exception:
+        pass
+
+    reconcile_res = reconcile_missing_stage2_items(db_path=eff_db_path, release_orphaned_claimed=True)
+    summary_before = get_active_queue_summary(db_path=eff_db_path)
+
+    s1_spawn: dict[str, Any] = {"ok": True, "workers_started": 0}
+    s2_spawn: dict[str, Any] = {"ok": True, "workers_started": 0}
+
+    if auto_spawn_workers:
+        if int(summary_before.get("pending_cards") or 0) > 0:
+            try:
+                import cli as _cli_mod
+
+                ensure_s1_fn = getattr(_cli_mod, "ensure_global_scan_queue_workers", None)
+                if callable(ensure_s1_fn):
+                    s1_spawn = ensure_s1_fn(db_path=eff_db_path)
+            except Exception as exc:
+                s1_spawn = {"ok": False, "error": str(exc), "workers_started": 0}
+
+        if int(summary_before.get("stage2_queued") or 0) > 0:
+            try:
+                s2_spawn = ensure_stage2_polish_workers(db_path=eff_db_path)
+            except Exception as exc:
+                s2_spawn = {"ok": False, "error": str(exc), "workers_started": 0}
+
+    summary_after = get_active_queue_summary(db_path=eff_db_path)
+    _bump_hub_revisions("lanes", "scan_staging")
+    return {
+        "ok": True,
+        "success": True,
+        "reconcile_result": reconcile_res,
+        "stage1_spawn": s1_spawn,
+        "stage2_spawn": s2_spawn,
+        "active_queue_summary": summary_after,
+    }
+
+
+def pause_scan_queue(
+    *,
+    db_path: Optional[Path] = None,
+    reason: str = "Paused by user — click Resume Queue to continue",
+) -> dict[str, Any]:
+    """Sets the clean queue pause signal for active `slot_id` / `slot_polish_*` workers."""
+    eff_db_path = resolve_queue_db_path(db_path)
+    _write_queue_pause_flag(eff_db_path, reason=reason)
+    paused_lanes: list[str] = []
+
+    try:
+        cli_mod = sys.modules.get("cli")
+        default_live_db = resolve_queue_db_path(None)
+        if cli_mod is not None and str(eff_db_path).lower() == str(default_live_db).lower():
+            pause_fn = getattr(cli_mod, "pause_active_job", None)
+            get_s1_fn = getattr(cli_mod, "_get_running_scan_slots", None)
+            get_s2_fn = getattr(cli_mod, "_get_running_stage2_polish_slots", None)
+            slots_to_pause: list[str] = []
+            if callable(get_s1_fn):
+                slots_to_pause.extend(list(get_s1_fn() or []))
+            if callable(get_s2_fn):
+                slots_to_pause.extend(list(get_s2_fn() or []))
+            for sk in dict.fromkeys(slots_to_pause):
+                if callable(pause_fn) and pause_fn(lane=sk, reason=reason):
+                    paused_lanes.append(sk)
+    except Exception:
+        pass
+
+    _bump_hub_revisions("lanes", "scan_staging")
+    return {
+        "ok": True,
+        "success": True,
+        "paused_lanes": paused_lanes,
+        "active_queue_summary": get_active_queue_summary(db_path=eff_db_path),
+    }
+
+
+def reset_scan_queue(*, db_path: Optional[Path] = None) -> dict[str, Any]:
+    """
+    Stops active queue workers and clears ONLY `global_scan_queue.sqlite3` +
+    `.batch_processing.lock` on 0-completed batches while 100% preserving
+    `Data/batch_scope_assignments.json`.
+    """
+    eff_db_path = resolve_queue_db_path(db_path)
+    stopped_lanes: list[str] = []
+
+    try:
+        cli_mod = sys.modules.get("cli")
+        default_live_db = resolve_queue_db_path(None)
+        if cli_mod is not None and str(eff_db_path).lower() == str(default_live_db).lower():
+            stop_fn = getattr(cli_mod, "stop_active_job", None)
+            get_s1_fn = getattr(cli_mod, "_get_running_scan_slots", None)
+            get_s2_fn = getattr(cli_mod, "_get_running_stage2_polish_slots", None)
+            slots_to_stop: list[str] = []
+            if callable(get_s1_fn):
+                slots_to_stop.extend(list(get_s1_fn() or []))
+            if callable(get_s2_fn):
+                slots_to_stop.extend(list(get_s2_fn() or []))
+            for sk in dict.fromkeys(slots_to_stop):
+                if callable(stop_fn):
+                    stop_fn(lane=sk, wait_timeout=3.0)
+                    stopped_lanes.append(sk)
+    except Exception:
+        pass
+
+    _clear_queue_pause_flag(eff_db_path)
+
+    cleared_locks: list[str] = []
+    if eff_db_path.is_file():
+        try:
+            conn = _open_readonly_queue_db(eff_db_path)
+            try:
+                rows = conn.execute(
+                    """
+                    SELECT b.batch_name, b.out_dir,
+                           COALESCE(SUM(CASE WHEN i.status = 'done' THEN 1 ELSE 0 END), 0) AS done_cnt
+                    FROM scan_batches b
+                    LEFT JOIN scan_card_items i ON i.batch_name = b.batch_name
+                    GROUP BY b.batch_id
+                    """
+                ).fetchall()
+                for r in rows:
+                    out_dir_s = str(r["out_dir"] or "").strip()
+                    if int(r["done_cnt"] or 0) == 0 and out_dir_s:
+                        _clear_queue_batch_lockfiles(Path(out_dir_s))
+                        cleared_locks.append(str(r["batch_name"]))
+            finally:
+                conn.close()
+        except Exception:
+            pass
+
+    for suffix in ("", "-wal", "-shm"):
+        p_del = Path(str(eff_db_path) + suffix)
+        try:
+            p_del.unlink(missing_ok=True)
+        except Exception:
+            pass
+
+    _bump_hub_revisions("lanes", "scan_staging")
+    return {
+        "ok": True,
+        "success": True,
+        "stopped_lanes": stopped_lanes,
+        "cleared_locks": cleared_locks,
+        "preserved_assignments": True,
+        "active_queue_summary": get_active_queue_summary(db_path=eff_db_path),
+    }
+
+
 __all__ = [
     "DEFAULT_MICRO_SLICE_SIZE",
     "DEFAULT_STALE_CLAIM_TIMEOUT_SEC",
@@ -5016,14 +5641,19 @@ __all__ = [
     "enqueue_scoped_batches",
     "flush_batch_outputs_from_queue",
     "get_active_queue_summary",
+    "get_queue_summary",
     "get_locked_scan_batches",
     "get_staging_progress",
     "heartbeat_claimed_items",
     "init_queue_db",
     "merge_batch_shared_learned_state",
+    "pause_scan_queue",
+    "reconcile_missing_stage2_items",
     "record_card_item_result",
     "release_unprocessed_claimed_items",
+    "reset_scan_queue",
     "resolve_queue_db_path",
+    "resume_scan_queue",
     "tombstone_deleted_skus",
     "run_queue_consumer_worker",
     "serialize_scan_card_unit",

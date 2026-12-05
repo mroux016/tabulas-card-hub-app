@@ -1,7 +1,7 @@
 // @ts-nocheck
 const { useState, useEffect, useMemo, useRef, useCallback, memo } = React;
 
-const APP_VERSION = '0.27.0-beta.20';
+const APP_VERSION = '0.27.0-beta.21';
 
 function matchesMultiTokenSearch(haystack, query) {
   const trimmed = String(query || '').trim();
@@ -9147,6 +9147,7 @@ function MultiSetScopeFilterBar({
   });
   const [stagingBusy, setStagingBusy] = useState(false);
   const [startingQueue, setStartingQueue] = useState(false);
+  const [queueActionBusy, setQueueActionBusy] = useState('');
   const [optimisticStaging, setOptimisticStaging] = useState(null);
   const [checkedUnassignedBatches, setCheckedUnassignedBatches] = useState([]);
   const [editingBatchNames, setEditingBatchNames] = useState([]);
@@ -10236,6 +10237,125 @@ function MultiSetScopeFilterBar({
       });
   };
 
+  const handleResumeQueue = () => {
+    if (queueActionBusy) return;
+    setQueueActionBusy('resume');
+    fetch(`${NODE_API_BASE}/scan-staging/resume`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ auto_spawn_workers: true }),
+    })
+      .then((r) => r.json().then((res) => ({ ok: r.ok, status: r.status, res })))
+      .then(({ ok, status, res }) => {
+        if (!ok || res?.success === false) {
+          if (pushNotification) {
+            pushNotification('Resume Queue Failed', res?.error || `HTTP ${status} resuming queue.`, 'Queue', 'error');
+          }
+          return;
+        }
+        if (!applyStagingPayload(res)) {
+          fetchStagingState({ refresh: true });
+        } else {
+          setTimeout(() => fetchStagingState({ refresh: false, silent: true }), 150);
+        }
+        if (res?.lanes && typeof syncLanesPayload === 'function') {
+          syncLanesPayload(res.lanes);
+        }
+        if (pushNotification) {
+          const recS1 = Number(res?.resume_result?.reconcile_result?.released_stage1 || 0);
+          const recS2 = Number(res?.resume_result?.reconcile_result?.reconciled_stage2 || 0);
+          pushNotification(
+            '▶ Queue Resumed',
+            `Recovered ${recS1} claimed card(s) and reconciled ${recS2} Stage-2 item(s) without changing SKUs or scopes.`,
+            'Queue',
+            'success'
+          );
+        }
+      })
+      .catch((err) => {
+        if (pushNotification) {
+          pushNotification('Resume Queue Error', err?.message || 'Network error resuming queue.', 'Queue', 'error');
+        }
+      })
+      .finally(() => setQueueActionBusy(''));
+  };
+
+  const handlePauseQueue = () => {
+    if (queueActionBusy) return;
+    setQueueActionBusy('pause');
+    fetch(`${NODE_API_BASE}/scan-staging/pause`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ reason: 'Paused by user from Queue Header' }),
+    })
+      .then((r) => r.json().then((res) => ({ ok: r.ok, status: r.status, res })))
+      .then(({ ok, status, res }) => {
+        if (!ok || res?.success === false) {
+          if (pushNotification) {
+            pushNotification('Pause Queue Failed', res?.error || `HTTP ${status} pausing queue.`, 'Queue', 'warning');
+          }
+          return;
+        }
+        if (!applyStagingPayload(res)) {
+          fetchStagingState({ refresh: true });
+        }
+        if (res?.lanes && typeof syncLanesPayload === 'function') {
+          syncLanesPayload(res.lanes);
+        }
+        if (pushNotification) {
+          pushNotification('⏸️ Queue Paused', 'Pause signal sent to active Stage-1 / Stage-2 workers.', 'Queue', 'info');
+        }
+      })
+      .catch((err) => {
+        if (pushNotification) {
+          pushNotification('Pause Queue Error', err?.message || 'Network error pausing queue.', 'Queue', 'error');
+        }
+      })
+      .finally(() => setQueueActionBusy(''));
+  };
+
+  const handleResetQueueKeepScopes = () => {
+    if (queueActionBusy) return;
+    if (
+      typeof window !== 'undefined' &&
+      !window.confirm(
+        'Reset the active scan queue (clears global_scan_queue.sqlite3 & 0-completed locks) while 100% preserving all Scope Assignments?'
+      )
+    ) {
+      return;
+    }
+    setQueueActionBusy('reset');
+    fetch(`${NODE_API_BASE}/scan-staging/reset-queue`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({}),
+    })
+      .then((r) => r.json().then((res) => ({ ok: r.ok, status: r.status, res })))
+      .then(({ ok, status, res }) => {
+        if (!ok || res?.success === false) {
+          if (pushNotification) {
+            pushNotification('Reset Queue Failed', res?.error || `HTTP ${status} resetting queue.`, 'Queue', 'error');
+          }
+          return;
+        }
+        if (!applyStagingPayload(res)) {
+          fetchStagingState({ refresh: true });
+        }
+        if (res?.lanes && typeof syncLanesPayload === 'function') {
+          syncLanesPayload(res.lanes);
+        }
+        if (pushNotification) {
+          pushNotification('↺ Queue Reset (Scopes Preserved)', 'Queue DB cleared; all batch scope assignments remain intact.', 'Queue', 'success');
+        }
+      })
+      .catch((err) => {
+        if (pushNotification) {
+          pushNotification('Reset Queue Error', err?.message || 'Network error resetting queue.', 'Queue', 'error');
+        }
+      })
+      .finally(() => setQueueActionBusy(''));
+  };
+
   const toggleUnassignedBatch = (bName, visibleIdx, isShiftKey = false) => {
     if (!bName) return;
     const lastIdx = lastCheckedIndexRef.current;
@@ -10583,6 +10703,30 @@ function MultiSetScopeFilterBar({
   const overallQueueTotal = Math.max(1, Number(activeQueueSummary.total_cards || 1));
   const overallQueueDone = Math.max(0, Number(activeQueueSummary.completed_cards || 0));
   const overallQueuePct = Math.max(0, Math.min(100, Math.round((overallQueueDone / overallQueueTotal) * 100)));
+  const queueRemainingCards = Math.max(
+    0,
+    Number(
+      activeQueueSummary?.remaining_cards ??
+      Math.max(0, Number(activeQueueSummary?.total_cards || 0) - Number(activeQueueSummary?.completed_cards || 0))
+    )
+  );
+  const stage2RemainingCards = Math.max(
+    0,
+    Number(
+      activeQueueSummary?.stage2_remaining ??
+      (Number(activeQueueSummary?.stage2_queued || 0) +
+        Number(activeQueueSummary?.stage2_in_progress || 0) +
+        Number(activeQueueSummary?.stage2_unqueued_confirmed || 0))
+    )
+  );
+  const activeWorkersCount = Number(activeQueueSummary?.active_workers || 0);
+  const s2ActiveWorkersCount = Number(activeQueueSummary?.stage2_active_workers || 0);
+  const totalLiveWorkersCount = activeWorkersCount + s2ActiveWorkersCount;
+  const canResumeQueue = !isStagingActive && Boolean(
+    activeQueueSummary?.can_resume ||
+    ((queueRemainingCards > 0 || stage2RemainingCards > 0) && totalLiveWorkersCount === 0)
+  );
+  const canResumeStage2Only = canResumeQueue && queueRemainingCards === 0 && stage2RemainingCards > 0;
 
   const activeRunningBatchLabel = useMemo(() => {
     if (!activeQueueSummary.is_running) return '';
@@ -10699,11 +10843,13 @@ function MultiSetScopeFilterBar({
                 <span className="text-[11px] font-mono text-slate-300 truncate">
                   {isStagingActive
                     ? `Staging Batch ${stgCurrentBatchIdx}/${stgTotalBatches}${stgCurrentBatchName ? ` • ${stgCurrentBatchName}` : ''}... (${stgStagedCards.toLocaleString()} / ${stgTotalEstCards.toLocaleString()} cards)`
-                    : activeQueueSummary.is_running
-                      ? `Processing ${overallQueueDone.toLocaleString()} / ${Number(activeQueueSummary.total_cards || 0).toLocaleString()} cards${activeRunningBatchLabel ? ` • ${activeRunningBatchLabel}` : ''} • ${Number(activeQueueSummary.active_workers || 0)} worker${Number(activeQueueSummary.active_workers || 0) === 1 ? '' : 's'}`
-                      : scopedBatches.length > 0
-                        ? `${readyCount} ready • ${readyCards.toLocaleString()} card${readyCards === 1 ? '' : 's'}`
-                        : 'No batches scoped yet'}
+                    : canResumeQueue
+                      ? `Paused / Interrupted • ${canResumeStage2Only ? `${stage2RemainingCards.toLocaleString()} Stage-2 card${stage2RemainingCards === 1 ? '' : 's'} left` : `${queueRemainingCards.toLocaleString()} card${queueRemainingCards === 1 ? '' : 's'} left`}`
+                      : activeQueueSummary.is_running
+                        ? `Processing ${overallQueueDone.toLocaleString()} / ${Number(activeQueueSummary.total_cards || 0).toLocaleString()} cards${activeRunningBatchLabel ? ` • ${activeRunningBatchLabel}` : ''} • ${Number(activeQueueSummary.active_workers || 0)} worker${Number(activeQueueSummary.active_workers || 0) === 1 ? '' : 's'}`
+                        : scopedBatches.length > 0
+                          ? `${readyCount} ready • ${readyCards.toLocaleString()} card${readyCards === 1 ? '' : 's'}`
+                          : 'No batches scoped yet'}
                 </span>
                 {(isStagingActive || activeQueueSummary.is_running) && (
                   <div className="w-24 sm:w-32 h-1.5 rounded-full bg-slate-900 border border-slate-800 overflow-hidden shrink-0">
@@ -10727,22 +10873,73 @@ function MultiSetScopeFilterBar({
             )}
           </div>
 
-          <button
-            type="button"
-            data-testid="process-scoped-batches-btn"
-            disabled={processBtnDisabled}
-            onClick={(e) => {
-              e.stopPropagation();
-              handleStartScopedQueue();
-            }}
-            className={`${scopedCollapsed ? 'px-2.5 py-1 text-[11px]' : 'px-3.5 py-1.5 text-xs'} rounded-xl font-extrabold transition shadow-sm shrink-0 ${
-              isStagingOrRunning && unstartedCount === 0
-                ? 'bg-slate-900 border border-emerald-500/50 text-emerald-200 cursor-default opacity-90'
-                : `${skin.accentBtn} disabled:opacity-45`
-            }`}
-          >
-            {processBtnLabel}
-          </button>
+          <div className="flex flex-wrap items-center gap-1.5 shrink-0" onClick={(e) => e.stopPropagation()}>
+            {canResumeQueue ? (
+              <>
+                <button
+                  type="button"
+                  data-testid="resume-queue-btn"
+                  disabled={Boolean(queueActionBusy)}
+                  onClick={handleResumeQueue}
+                  className={`${scopedCollapsed ? 'px-2.5 py-1 text-[11px]' : 'px-3.5 py-1.5 text-xs'} rounded-xl font-extrabold transition shadow-sm bg-emerald-500 hover:bg-emerald-400 text-slate-950 border border-emerald-300 disabled:opacity-50`}
+                >
+                  {queueActionBusy === 'resume'
+                    ? '⏳ Resuming...'
+                    : canResumeStage2Only
+                      ? `▶ Resume Stage-2 Grading (${stage2RemainingCards.toLocaleString()} left)`
+                      : `▶ Resume Queue (${queueRemainingCards.toLocaleString()} cards left)`}
+                </button>
+                <button
+                  type="button"
+                  data-testid="reset-queue-btn"
+                  disabled={Boolean(queueActionBusy)}
+                  onClick={handleResetQueueKeepScopes}
+                  className={`${scopedCollapsed ? 'px-2 py-1 text-[10.5px]' : 'px-2.5 py-1.5 text-[11px]'} rounded-xl font-bold transition bg-slate-900 hover:bg-rose-950/70 text-slate-200 hover:text-rose-200 border border-slate-700 hover:border-rose-500/60 disabled:opacity-50`}
+                  title="Stop workers and clear queue DB & 0-completed locks while preserving all Scope Assignments"
+                >
+                  {queueActionBusy === 'reset' ? '⏳ Resetting...' : '↺ Reset Queue (Keep Scopes)'}
+                </button>
+                {unstartedCount > 0 && (
+                  <button
+                    type="button"
+                    data-testid="process-scoped-batches-btn"
+                    disabled={processBtnDisabled}
+                    onClick={handleStartScopedQueue}
+                    className={`${scopedCollapsed ? 'px-2.5 py-1 text-[11px]' : 'px-3 py-1.5 text-xs'} rounded-xl font-extrabold transition shadow-sm ${skin.accentBtn} disabled:opacity-45`}
+                  >
+                    {processBtnLabel}
+                  </button>
+                )}
+              </>
+            ) : (
+              <>
+                <button
+                  type="button"
+                  data-testid="process-scoped-batches-btn"
+                  disabled={processBtnDisabled}
+                  onClick={handleStartScopedQueue}
+                  className={`${scopedCollapsed ? 'px-2.5 py-1 text-[11px]' : 'px-3.5 py-1.5 text-xs'} rounded-xl font-extrabold transition shadow-sm shrink-0 ${
+                    isStagingOrRunning && unstartedCount === 0
+                      ? 'bg-slate-900 border border-emerald-500/50 text-emerald-200 cursor-default opacity-90'
+                      : `${skin.accentBtn} disabled:opacity-45`
+                  }`}
+                >
+                  {processBtnLabel}
+                </button>
+                {isStagingOrRunning && totalLiveWorkersCount > 0 && (
+                  <button
+                    type="button"
+                    data-testid="pause-queue-btn"
+                    disabled={Boolean(queueActionBusy)}
+                    onClick={handlePauseQueue}
+                    className={`${scopedCollapsed ? 'px-2 py-1 text-[11px]' : 'px-3 py-1.5 text-xs'} rounded-xl font-extrabold transition shadow-sm bg-amber-950/90 hover:bg-amber-900 text-amber-200 border border-amber-500/60 disabled:opacity-50`}
+                  >
+                    {queueActionBusy === 'pause' ? '⏳ Pausing...' : '⏸️ Pause Queue'}
+                  </button>
+                )}
+              </>
+            )}
+          </div>
         </div>
 
         {!scopedCollapsed && (
@@ -21006,6 +21203,62 @@ function App() {
       .catch(() => {});
   }, []);
 
+  const [monitorQueueActionBusy, setMonitorQueueActionBusy] = useState('');
+
+  const handleMonitorQueueAction = useCallback((action) => {
+    if (monitorQueueActionBusy) return;
+    if (
+      action === 'reset-queue' &&
+      typeof window !== 'undefined' &&
+      !window.confirm(
+        'Reset the active scan queue (clears global_scan_queue.sqlite3 & 0-completed locks) while 100% preserving all Scope Assignments?'
+      )
+    ) {
+      return;
+    }
+    setMonitorQueueActionBusy(action);
+    const bodyObj =
+      action === 'resume'
+        ? { auto_spawn_workers: true }
+        : action === 'pause'
+          ? { reason: 'Paused by user from Batting Order Monitor' }
+          : {};
+    fetch(`${NODE_API_BASE}/scan-staging/${action}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(bodyObj),
+    })
+      .then((r) => r.json().then((res) => ({ ok: r.ok, status: r.status, res })))
+      .then(({ ok, status, res }) => {
+        if (!ok || res?.success === false) {
+          pushNotification('Queue Action Failed', res?.error || `HTTP ${status} on /scan-staging/${action}.`, 'Queue', 'error');
+          return;
+        }
+        if (res?.active_queue_summary) {
+          setMonitorStagingState({
+            scoped_batches: Array.isArray(res.scoped_batches) ? res.scoped_batches : [],
+            unassigned_batches: Array.isArray(res.unassigned_batches) ? res.unassigned_batches : [],
+            active_queue_summary: res.active_queue_summary,
+          });
+          setActiveQueueSummary(res.active_queue_summary);
+        } else {
+          fetchMonitorStagingState();
+        }
+        if (res?.lanes) syncLanesPayload(res.lanes);
+        if (action === 'resume') {
+          pushNotification('▶ Queue Resumed', 'Recovered orphaned claims & reconciled Stage-2 grading.', 'Queue', 'success');
+        } else if (action === 'pause') {
+          pushNotification('⏸️ Queue Paused', 'Pause signal sent to active Stage-1 / Stage-2 workers.', 'Queue', 'info');
+        } else {
+          pushNotification('↺ Queue Reset (Scopes Preserved)', 'Queue DB cleared; scope assignments preserved.', 'Queue', 'success');
+        }
+      })
+      .catch((err) => {
+        pushNotification('Queue Action Error', err?.message || 'Network error.', 'Queue', 'error');
+      })
+      .finally(() => setMonitorQueueActionBusy(''));
+  }, [monitorQueueActionBusy, fetchMonitorStagingState]);
+
   useEffect(() => {
     if (activePage !== 'live_monitor') return undefined;
     fetchMonitorStagingState();
@@ -25031,13 +25284,75 @@ function App() {
                   <span className="text-xs font-extrabold uppercase tracking-wide text-emerald-300">
                     🏏 Batting Order &amp; Per-Batch Pipeline ({scopedList.length})
                   </span>
-                  <button
-                    type="button"
-                    onClick={fetchMonitorStagingState}
-                    className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-[11px] font-semibold text-slate-200"
-                  >
-                    🔄 Refresh Queue
-                  </button>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {(() => {
+                      const mRemCards = Math.max(0, Number(qSum.remaining_cards ?? (totalCardsQ - doneCardsQ)));
+                      const mS2Rem = Math.max(
+                        0,
+                        Number(qSum.stage2_remaining ?? (s2Queued + s2Active + Number(qSum.stage2_unqueued_confirmed || 0)))
+                      );
+                      const mLiveWorkers = Number(qSum.active_workers || 0) + Number(qSum.stage2_active_workers || 0);
+                      const mIsStaging = Boolean(qSum.is_staging || qSum.staging_progress?.is_staging);
+                      const mCanResume = !mIsStaging && Boolean(
+                        qSum.can_resume || ((mRemCards > 0 || mS2Rem > 0) && mLiveWorkers === 0)
+                      );
+                      const mCanResumeS2Only = mCanResume && mRemCards === 0 && mS2Rem > 0;
+                      if (mCanResume) {
+                        return (
+                          <>
+                            <button
+                              type="button"
+                              data-testid="monitor-resume-queue-btn"
+                              disabled={Boolean(monitorQueueActionBusy)}
+                              onClick={() => handleMonitorQueueAction('resume')}
+                              className="px-3 py-1 rounded-lg bg-emerald-500 hover:bg-emerald-400 border border-emerald-300 text-[11px] font-extrabold text-slate-950 disabled:opacity-50"
+                            >
+                              {monitorQueueActionBusy === 'resume'
+                                ? '⏳ Resuming...'
+                                : mCanResumeS2Only
+                                  ? `▶ Resume Stage-2 Grading (${mS2Rem.toLocaleString()} left)`
+                                  : `▶ Resume Queue (${mRemCards.toLocaleString()} cards left)`}
+                            </button>
+                            <button
+                              type="button"
+                              data-testid="monitor-reset-queue-btn"
+                              disabled={Boolean(monitorQueueActionBusy)}
+                              onClick={() => handleMonitorQueueAction('reset-queue')}
+                              className="px-2.5 py-1 rounded-lg bg-slate-900 hover:bg-rose-950/70 border border-slate-700 hover:border-rose-500/60 text-[11px] font-bold text-slate-200 hover:text-rose-200 disabled:opacity-50"
+                            >
+                              {monitorQueueActionBusy === 'reset-queue' ? '⏳ Resetting...' : '↺ Reset Queue (Keep Scopes)'}
+                            </button>
+                          </>
+                        );
+                      }
+                      if (mLiveWorkers > 0 || qSum.is_running) {
+                        return (
+                          <>
+                            <span className="px-2.5 py-1 rounded-lg bg-slate-900 border border-emerald-500/50 text-[11px] font-mono font-bold text-emerald-200">
+                              ⚙️ Processing Queue ({doneCardsQ.toLocaleString()}/{totalCardsQ.toLocaleString()} cards • {Number(qSum.active_workers || 0)} workers)
+                            </span>
+                            <button
+                              type="button"
+                              data-testid="monitor-pause-queue-btn"
+                              disabled={Boolean(monitorQueueActionBusy)}
+                              onClick={() => handleMonitorQueueAction('pause')}
+                              className="px-2.5 py-1 rounded-lg bg-amber-950/90 hover:bg-amber-900 border border-amber-500/60 text-[11px] font-extrabold text-amber-200 disabled:opacity-50"
+                            >
+                              {monitorQueueActionBusy === 'pause' ? '⏳ Pausing...' : '⏸️ Pause Queue'}
+                            </button>
+                          </>
+                        );
+                      }
+                      return null;
+                    })()}
+                    <button
+                      type="button"
+                      onClick={fetchMonitorStagingState}
+                      className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-[11px] font-semibold text-slate-200"
+                    >
+                      🔄 Refresh Queue
+                    </button>
+                  </div>
                 </div>
 
                 {scopedList.length === 0 ? (

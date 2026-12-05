@@ -624,6 +624,12 @@ def _default_queue_summary() -> dict[str, Any]:
     return {
         "is_running": False,
         "is_staging": False,
+        "is_paused": False,
+        "queue_state": "idle",
+        "can_resume": False,
+        "remaining_cards": 0,
+        "stage2_remaining": 0,
+        "stage2_unqueued_confirmed": 0,
         "staging_progress": _default_staging_progress(),
         "total_cards": 0,
         "completed_cards": 0,
@@ -884,6 +890,8 @@ def get_scan_staging_state(*, force_refresh: bool = False) -> dict[str, Any]:
                 p_status in ("staging", "staged", "running")
                 or int(p_ent.get("pending_cards") or 0) > 0
                 or int(p_ent.get("claimed_cards") or 0) > 0
+                or int(p_ent.get("stage2_pending") or 0) > 0
+                or int(p_ent.get("stage2_active") or 0) > 0
             )
         )
         if is_active_in_queue:
@@ -1538,6 +1546,69 @@ def start_scoped_batches(payload: Optional[dict[str, Any]] = None) -> tuple[int,
     return 200, resp_out
 
 
+def resume_scoped_queue(payload: Optional[dict[str, Any]] = None) -> tuple[int, dict[str, Any]]:
+    body = payload if isinstance(payload, dict) else {}
+    auto_spawn = _coerce_bool(body.get("auto_spawn_workers"), True)
+    try:
+        _gsq_mod = _resolve_global_scan_queue_module()
+        resume_fn = getattr(_gsq_mod, "resume_scan_queue", None)
+        if not callable(resume_fn):
+            return 501, {"ok": False, "success": False, "error": "resume_scan_queue unavailable"}
+        res = resume_fn(auto_spawn_workers=auto_spawn)
+    except Exception as exc:
+        return 500, {"ok": False, "success": False, "error": f"Failed to resume scan queue: {exc}"}
+
+    updated_state = get_scan_staging_state(force_refresh=False)
+    return 200, {
+        "ok": True,
+        "success": True,
+        "resume_result": res,
+        **updated_state,
+    }
+
+
+def pause_scoped_queue(payload: Optional[dict[str, Any]] = None) -> tuple[int, dict[str, Any]]:
+    body = payload if isinstance(payload, dict) else {}
+    reason = str(body.get("reason") or "Paused by user — click Resume Queue to continue").strip()
+    try:
+        _gsq_mod = _resolve_global_scan_queue_module()
+        pause_fn = getattr(_gsq_mod, "pause_scan_queue", None)
+        if not callable(pause_fn):
+            return 501, {"ok": False, "success": False, "error": "pause_scan_queue unavailable"}
+        res = pause_fn(reason=reason)
+    except Exception as exc:
+        return 500, {"ok": False, "success": False, "error": f"Failed to pause scan queue: {exc}"}
+
+    updated_state = get_scan_staging_state(force_refresh=False)
+    return 200, {
+        "ok": True,
+        "success": True,
+        "pause_result": res,
+        **updated_state,
+    }
+
+
+def reset_scoped_queue(payload: Optional[dict[str, Any]] = None) -> tuple[int, dict[str, Any]]:
+    _ = payload
+    try:
+        _gsq_mod = _resolve_global_scan_queue_module()
+        reset_fn = getattr(_gsq_mod, "reset_scan_queue", None)
+        if not callable(reset_fn):
+            return 501, {"ok": False, "success": False, "error": "reset_scan_queue unavailable"}
+        res = reset_fn()
+    except Exception as exc:
+        return 500, {"ok": False, "success": False, "error": f"Failed to reset scan queue: {exc}"}
+
+    clear_scope_staging_caches()
+    updated_state = get_scan_staging_state(force_refresh=True)
+    return 200, {
+        "ok": True,
+        "success": True,
+        "reset_result": res,
+        **updated_state,
+    }
+
+
 __all__ = [
     "assign_batch_scopes",
     "clear_scope_staging_caches",
@@ -1546,7 +1617,10 @@ __all__ = [
     "get_sample_image_response",
     "get_scan_staging_state",
     "load_scope_assignments",
+    "pause_scoped_queue",
     "reorder_scoped_batches",
+    "reset_scoped_queue",
+    "resume_scoped_queue",
     "save_scope_assignments",
     "start_scoped_batches",
     "unassign_batch_scopes",
