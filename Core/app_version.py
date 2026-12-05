@@ -6,10 +6,10 @@ from pathlib import Path
 from typing import Any, Optional
 
 CHANGELOG_JSON_PATH = Path(__file__).resolve().parent.parent / "CHANGELOG.json"
-DEFAULT_FALLBACK_VERSION = "0.27.0-beta.18"
-DEFAULT_FALLBACK_DATE = "2026-12-04"
+DEFAULT_FALLBACK_VERSION = "0.27.0-beta.19"
+DEFAULT_FALLBACK_DATE = "2026-12-05"
 DEFAULT_FALLBACK_TITLE = (
-    "Batch ActiveQueueSummary Fix, 1 GPU Stage-1 + 2 CPU Stage-2 Workers, Truncated Subset & Hyphenated Card Number Indexing, and Version/Changelog Enforcement"
+    "Single-Compile Batch Scope Cache, Lock-Free Stage-2 CPU Pre-Grade Monitor Workers, Rich Pipeline Telemetry & Fast Large-Scope POST Preview"
 )
 
 _PRE_STAGE_RANKS = {

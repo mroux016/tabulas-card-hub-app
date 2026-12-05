@@ -3,6 +3,26 @@
   "product": "Tabulas Card Hub",
   "releases": [
     {
+      "version": "0.27.0-beta.19",
+      "date": "2026-12-04",
+      "title": "Scope Builder Bulk Controls & Full-Name Popover, Resizable Batch/Inventory Columns, Stage-2 Worker Visibility & Monitor Batting Order Tab",
+      "summary": "Widens the Scope Builder Refine popover with full wrapped Subset/Parallel names, O(1) Set lookups, bulk Select/Deselect/Clear & Subset keyword matching, and >5 chip grouping; adds localStorage-persisted draggable resizable columns to both Uncommitted Batch and Inventory tables; surfaces Stage-2 CPU Pre-Grade workers in the Monitor bar and cards; and launches the full-screen Monitor Batting Order & Pipeline tab.",
+      "sections": {
+        "Features & Improvements": [
+          "Scope Builder Bulk Selection & Full-Name Popover (App.jsx): Widened scope-subfilter-popover (min-w-[580px] w-[min(94vw,880px)]), removed truncation so long Subset and Parallel names wrap cleanly, added memoized Set O(1) lookups, added Select All Filtered / Deselect All Filtered / Clear buttons for both Subsets and Parallels plus + Add Keyword matching on Subsets, and grouped >5 selected Subsets/Parallels into first 3 chips + summary pill across Section 1, Section 2, and the Monitor Batting Order tab.",
+          "Draggable Resizable Table Columns (App.jsx): Added reusable useResizableColumns(storageKey, defaultCols) hook persisted to localStorage (tabulas.colWidths.batches.v1 and tabulas.colWidths.inventory.v1) with table-layout: fixed, horizontal scroll, onMouseDown column-border drag handles (56px minimum), double-click column reset, and Reset Widths toolbar buttons on both Uncommitted Batch and Inventory tables.",
+          "Stage-2 CPU Pre-Grade Worker Visibility (App.jsx): Registered slot_polish_1 and slot_polish_2 in PROCESS_LANES and added compact ID Worker and Grade Workers status pills in the top Monitor bar alongside live worker cards.",
+          "Full-Screen Monitor Batting Order & Pipeline Tab (App.jsx): Added the Batting Order & Pipeline tab inside the Full-Screen Task Monitor with a 5-card Pipeline KPI Strip, side-by-side live Stage-1 GPU ID and Stage-2 CPU Pre-Grade #1/#2 worker cards with quick log links, and a full-page per-batch Batting Order view with reorder controls, grouped scope chips, dual Stage-1/Stage-2 progress bars, quality breakdown, elapsed/ETA, and 1-click jumps to Batch Table, Guided Review, and Edit Scope."
+        ],
+        "UI & Workflow": [
+          "POST /api/scope-filters/preview-count & Defensive Queue Telemetry (App.jsx): Uses POST JSON for scope preview counts and defensive optional chaining for enriched active_queue_summary and per-batch Stage-1/Stage-2 metrics."
+        ],
+        "Bug Fixes": [
+          "Eliminated horizontal truncation of long Subset and Parallel names in the Scope Builder Refine popover and fixed table column squish via table-layout: fixed with horizontal scrolling."
+        ]
+      }
+    },
+    {
       "version": "0.27.0-beta.18",
       "date": "2026-12-04",
       "title": "Batch ActiveQueueSummary Fix, 1 GPU Stage-1 + 2 CPU Stage-2 Workers, Truncated Subset & Hyphenated Card Number Indexing, and Version/Changelog Enforcement",

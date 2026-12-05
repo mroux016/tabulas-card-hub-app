@@ -1,7 +1,7 @@
 // @ts-nocheck
 const { useState, useEffect, useMemo, useRef, useCallback, memo } = React;
 
-const APP_VERSION = '0.27.0-beta.18';
+const APP_VERSION = '0.27.0-beta.19';
 
 function matchesMultiTokenSearch(haystack, query) {
   const trimmed = String(query || '').trim();
@@ -51,6 +51,116 @@ const STORAGE_ROOT = 'C:\\Tabulas Card Hub';
 const SET_LIBRARY_ROOT = 'D:\\Tabulas Set Library';
 const API_ORIGIN = (typeof window !== 'undefined' && window.location && window.location.origin && !window.location.origin.startsWith('file://') && window.location.origin !== 'null') ? window.location.origin : 'http://localhost:5000';
 const NODE_API_BASE = `${API_ORIGIN}/api`;
+
+const MIN_RESIZABLE_COL_PX = 56;
+
+function sanitizeColWidths(raw, defaultCols) {
+  const out = {};
+  const defaults = defaultCols && typeof defaultCols === 'object' ? defaultCols : {};
+  Object.keys(defaults).forEach((k) => {
+    const defVal = Math.max(MIN_RESIZABLE_COL_PX, Number(defaults[k]) || 100);
+    const parsed = raw && typeof raw === 'object' ? Number(raw[k]) : NaN;
+    out[k] = Number.isFinite(parsed) && parsed >= MIN_RESIZABLE_COL_PX ? Math.round(parsed) : defVal;
+  });
+  return out;
+}
+
+function useResizableColumns(storageKey, defaultCols) {
+  const defaultColsRef = useRef(defaultCols);
+  defaultColsRef.current = defaultCols;
+
+  const [widths, setWidths] = useState(() => {
+    try {
+      const saved = typeof window !== 'undefined' && window.localStorage ? window.localStorage.getItem(storageKey) : null;
+      if (saved) return sanitizeColWidths(JSON.parse(saved), defaultCols);
+    } catch (_) {}
+    return sanitizeColWidths(null, defaultCols);
+  });
+  const widthsRef = useRef(widths);
+  widthsRef.current = widths;
+
+  const persistWidths = useCallback((nextWidths) => {
+    try {
+      if (typeof window !== 'undefined' && window.localStorage) {
+        window.localStorage.setItem(storageKey, JSON.stringify(nextWidths));
+      }
+    } catch (_) {}
+  }, [storageKey]);
+
+  const startResize = useCallback((colKey, e) => {
+    if (!e) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const startX = e.clientX;
+    const defW = Math.max(MIN_RESIZABLE_COL_PX, Number(defaultColsRef.current?.[colKey]) || 100);
+    const startW = Math.max(MIN_RESIZABLE_COL_PX, Number((widthsRef.current && widthsRef.current[colKey]) || defW));
+    let latestWidths = widthsRef.current;
+    const prevCursor = typeof document !== 'undefined' ? document.body.style.cursor : '';
+    if (typeof document !== 'undefined') document.body.style.cursor = 'col-resize';
+
+    const onMove = (ev) => {
+      const nextW = Math.max(MIN_RESIZABLE_COL_PX, Math.round(startW + (ev.clientX - startX)));
+      setWidths((prev) => {
+        if (prev[colKey] === nextW) return prev;
+        const next = { ...prev, [colKey]: nextW };
+        latestWidths = next;
+        widthsRef.current = next;
+        return next;
+      });
+    };
+
+    const onUp = () => {
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', onUp);
+      if (typeof document !== 'undefined') document.body.style.cursor = prevCursor || '';
+      if (latestWidths) persistWidths(latestWidths);
+    };
+
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', onUp);
+  }, [persistWidths]);
+
+  const resetColumn = useCallback((colKey) => {
+    const defW = Math.max(MIN_RESIZABLE_COL_PX, Number(defaultColsRef.current?.[colKey]) || 100);
+    setWidths((prev) => {
+      const next = { ...prev, [colKey]: defW };
+      persistWidths(next);
+      return next;
+    });
+  }, [persistWidths]);
+
+  const resetAllColumns = useCallback(() => {
+    const fresh = sanitizeColWidths(null, defaultColsRef.current);
+    setWidths(fresh);
+    persistWidths(fresh);
+  }, [persistWidths]);
+
+  return { widths, startResize, resetColumn, resetAllColumns };
+}
+
+function ResizableTh({ colKey, widths, onStartResize, onResetCol, className = '', title, children }) {
+  const w = widths && widths[colKey];
+  return (
+    <th
+      className={`relative select-none overflow-hidden text-ellipsis ${className}`}
+      style={w ? { width: `${w}px`, minWidth: `${w}px`, maxWidth: `${w}px` } : undefined}
+      title={title}
+    >
+      <div className="pr-1.5 truncate">{children}</div>
+      <div
+        role="separator"
+        aria-orientation="vertical"
+        onMouseDown={(e) => onStartResize && onStartResize(colKey, e)}
+        onDoubleClick={(e) => {
+          e.stopPropagation();
+          if (onResetCol) onResetCol(colKey);
+        }}
+        title="Drag to resize • Double-click to reset"
+        className="absolute right-0 top-0 bottom-0 w-1.5 cursor-col-resize hover:bg-cyan-400/70 active:bg-cyan-300 z-20"
+      />
+    </th>
+  );
+}
 
 // ============================================================================
 // 9 CHROME-PULSE SKINS (GRADIENTS, 3D DEPTH & SNAPPY MOTION)
@@ -232,6 +342,8 @@ const PROCESS_LANES = {
   slot_6: { shortName: 'Worker 6', icon: '⚡' },
   slot_7: { shortName: 'Worker 7', icon: '⚡' },
   slot_8: { shortName: 'Worker 8', icon: '⚡' },
+  slot_polish_1: { shortName: 'Grade Worker 1', icon: '📐' },
+  slot_polish_2: { shortName: 'Grade Worker 2', icon: '📐' },
 };
 
 const DEFAULT_LISTING_CONTENT_OPTS = {
@@ -8795,6 +8907,125 @@ function writeScanStagingLayoutStorage(layoutObj) {
   }
 }
 
+function renderGroupedFacetChipList(items, { threshold = 5, maxVisible = 3, renderChip, summaryLabel, summaryCls, keyPrefix = 'grp' }) {
+  const arr = Array.isArray(items) ? items : [];
+  if (arr.length <= threshold) {
+    return arr.map((item, idx) => renderChip(item, idx));
+  }
+  const visible = arr.slice(0, maxVisible);
+  const hidden = arr.slice(maxVisible);
+  return (
+    <>
+      {visible.map((item, idx) => renderChip(item, idx))}
+      <span
+        key={`${keyPrefix}-more`}
+        title={hidden.join(', ')}
+        className={`inline-flex items-center px-2 py-0.5 rounded-full border text-[10px] font-bold cursor-help ${summaryCls || 'bg-slate-800 border-slate-600 text-slate-200'}`}
+      >
+        +{hidden.length} more {summaryLabel}
+      </span>
+    </>
+  );
+}
+
+function renderGroupedAssignedScopeChips(b) {
+  const rules = normalizeClientScopeFilters(b?.scope_filters || []);
+  const isUnscopedAuto = b?.scope_mode === 'unscoped_auto' || rules.length === 0;
+  if (isUnscopedAuto) {
+    return (
+      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-slate-900/90 border border-cyan-500/50 text-cyan-200 text-[10.5px] font-semibold">
+        🌐 All Sets (Auto Recency)
+      </span>
+    );
+  }
+  return rules.map((rule) => (
+    <div
+      key={`assigned-${rule.set}`}
+      className="inline-flex flex-wrap items-center gap-1 px-2 py-0.5 rounded-lg bg-slate-900/90 border border-cyan-500/40 text-[10.5px]"
+    >
+      <span className="font-bold text-white">📚 {rule.set}</span>
+      {rule.mode === 'all' ? (
+        <span className="px-1.5 py-0.2 rounded-full bg-emerald-950/80 border border-emerald-500/50 text-emerald-300 text-[10px] font-semibold">
+          All Cards
+        </span>
+      ) : (
+        <>
+          {rule.include_card_types.map((t) => (
+            <span key={`it-${t}`} className="px-1.5 py-0.2 rounded-full bg-emerald-950/85 border border-emerald-500/50 text-emerald-200 text-[10px] font-semibold">
+              +Type: {t}
+            </span>
+          ))}
+          {rule.exclude_card_types.map((t) => (
+            <span key={`et-${t}`} className="px-1.5 py-0.2 rounded-full bg-rose-950/85 border border-rose-500/50 text-rose-200 text-[10px] font-semibold">
+              -Type: {t}
+            </span>
+          ))}
+          {renderGroupedFacetChipList(rule.include_subsets, {
+            keyPrefix: `isub-${rule.set}`,
+            summaryLabel: 'Subsets',
+            summaryCls: 'bg-emerald-950/90 border-emerald-500/60 text-emerald-200',
+            renderChip: (s) => (
+              <span key={`is-${s}`} className="px-1.5 py-0.2 rounded-full bg-emerald-950/85 border border-emerald-500/50 text-emerald-200 text-[10px]">
+                +Insert: {s}
+              </span>
+            ),
+          })}
+          {renderGroupedFacetChipList(rule.exclude_subsets, {
+            keyPrefix: `esub-${rule.set}`,
+            summaryLabel: 'Excluded Subsets',
+            summaryCls: 'bg-rose-950/90 border-rose-500/60 text-rose-200',
+            renderChip: (s) => (
+              <span key={`es-${s}`} className="px-1.5 py-0.2 rounded-full bg-rose-950/85 border border-rose-500/50 text-rose-200 text-[10px]">
+                -Insert: {s}
+              </span>
+            ),
+          })}
+          {renderGroupedFacetChipList(rule.include_parallels, {
+            keyPrefix: `ipar-${rule.set}`,
+            summaryLabel: 'Parallels',
+            summaryCls: 'bg-teal-950/90 border-teal-500/60 text-teal-200',
+            renderChip: (p) => (
+              <span key={`ip-${p}`} className="px-1.5 py-0.2 rounded-full bg-emerald-950/85 border border-teal-500/50 text-teal-200 text-[10px]">
+                +Parallel: {p}
+              </span>
+            ),
+          })}
+          {renderGroupedFacetChipList(rule.exclude_parallels, {
+            keyPrefix: `epar-${rule.set}`,
+            summaryLabel: 'Excluded Parallels',
+            summaryCls: 'bg-amber-950/90 border-amber-500/60 text-amber-200',
+            renderChip: (p) => (
+              <span key={`ep-${p}`} className="px-1.5 py-0.2 rounded-full bg-rose-950/85 border border-amber-500/50 text-amber-200 text-[10px]">
+                -Parallel: {p}
+              </span>
+            ),
+          })}
+          {rule.include_parallel_keywords.map((kw) => (
+            <span key={`ikw-${kw}`} className="px-1.5 py-0.2 rounded-full bg-violet-950/90 border border-violet-400/60 text-violet-200 text-[10px] font-semibold">
+              +kw:&quot;{kw}&quot;
+            </span>
+          ))}
+          {rule.exclude_parallel_keywords.map((kw) => (
+            <span key={`ekw-${kw}`} className="px-1.5 py-0.2 rounded-full bg-amber-950/90 border border-amber-400/60 text-amber-200 text-[10px] font-semibold">
+              -kw:&quot;{kw}&quot;
+            </span>
+          ))}
+          {rule.include_attributes.map((a) => (
+            <span key={`ia-${a}`} className="px-1.5 py-0.2 rounded-full bg-emerald-950/85 border border-cyan-500/50 text-cyan-200 text-[10px] font-mono font-semibold">
+              +Attr: {a}
+            </span>
+          ))}
+          {rule.exclude_attributes.map((a) => (
+            <span key={`ea-${a}`} className="px-1.5 py-0.2 rounded-full bg-rose-950/85 border border-amber-500/50 text-amber-200 text-[10px] font-mono font-semibold">
+              -Attr: {a}
+            </span>
+          ))}
+        </>
+      )}
+    </div>
+  ));
+}
+
 function MultiSetScopeFilterBar({
   skin,
   incomingScans,
@@ -8837,6 +9068,8 @@ function MultiSetScopeFilterBar({
   onToggleReviewFocus = null,
   onUnassignedCountChange = null,
   onQueueSummaryChange = null,
+  pendingEditScopeBatch = '',
+  onClearPendingEditScopeBatch = null,
 }) {
   const [fastIdOnly, setFastIdOnly] = useState(true);
   const [builderScopeFilters, setBuilderScopeFilters] = useState([]);
@@ -9460,6 +9693,58 @@ function MultiSetScopeFilterBar({
     setParallelQuery('');
   };
 
+  const bulkSelectFilteredValues = (setName, includeKey, excludeKey, mode, values) => {
+    const cleanVals = (Array.isArray(values) ? values : []).map((v) => String(v || '').trim()).filter(Boolean);
+    if (cleanVals.length === 0) return;
+    const targetKey = mode === 'exclude' ? excludeKey : includeKey;
+    const oppositeKey = mode === 'exclude' ? includeKey : excludeKey;
+    const addLowSet = new Set(cleanVals.map((v) => v.toLowerCase()));
+    mutateSetRule(setName, (draft) => {
+      const existingLow = new Set(draft[targetKey].map((x) => String(x).toLowerCase()));
+      const additions = [];
+      cleanVals.forEach((v) => {
+        const low = v.toLowerCase();
+        if (!existingLow.has(low)) {
+          existingLow.add(low);
+          additions.push(v);
+        }
+      });
+      draft[targetKey] = [...draft[targetKey], ...additions];
+      draft[oppositeKey] = draft[oppositeKey].filter((x) => !addLowSet.has(String(x).toLowerCase()));
+    });
+  };
+
+  const bulkDeselectFilteredValues = (setName, includeKey, excludeKey, mode, values) => {
+    const cleanVals = (Array.isArray(values) ? values : []).map((v) => String(v || '').trim()).filter(Boolean);
+    if (cleanVals.length === 0) return;
+    const targetKey = mode === 'exclude' ? excludeKey : includeKey;
+    const removeLowSet = new Set(cleanVals.map((v) => v.toLowerCase()));
+    mutateSetRule(setName, (draft) => {
+      draft[targetKey] = draft[targetKey].filter((x) => !removeLowSet.has(String(x).toLowerCase()));
+    });
+  };
+
+  const clearFacetValues = (setName, arrayFields) => {
+    mutateSetRule(setName, (draft) => {
+      (Array.isArray(arrayFields) ? arrayFields : []).forEach((f) => {
+        if (Array.isArray(draft[f])) draft[f] = [];
+      });
+    });
+  };
+
+  const addSubsetKeywordMatches = (setName, mode, rawKeyword) => {
+    const kw = String(rawKeyword || '').trim().toLowerCase();
+    if (!kw) return;
+    const subList = Array.isArray(activeSetOptions.subsets) && activeSetOptions.subsets.length > 0
+      ? activeSetOptions.subsets
+      : ['Base'];
+    const matched = subList.filter((s) => String(s).toLowerCase().includes(kw));
+    if (matched.length > 0) {
+      bulkSelectFilteredValues(setName, 'include_subsets', 'exclude_subsets', mode, matched);
+    }
+    setSubsetQuery('');
+  };
+
   const removeSubfilterItem = (setName, arrayField, val) => {
     const valLow = String(val || '').toLowerCase();
     mutateSetRule(setName, (draft) => {
@@ -9696,6 +9981,15 @@ function MultiSetScopeFilterBar({
       scrollBuilder();
     }
   };
+
+  useEffect(() => {
+    if (!pendingEditScopeBatch) return;
+    const target = scopedBatches.find((b) => getStagingBatchName(b) === pendingEditScopeBatch);
+    if (target) {
+      handleEditScopedBatch(target);
+      if (typeof onClearPendingEditScopeBatch === 'function') onClearPendingEditScopeBatch();
+    }
+  }, [pendingEditScopeBatch, scopedBatches]);
 
   const handleUnassignScopedBatch = (bName) => {
     if (!bName || stagingBusy) return;
@@ -10040,6 +10334,25 @@ function MultiSetScopeFilterBar({
     return parList.filter((p) => String(p).toLowerCase().includes(kw)).length;
   }, [activeSetOptions.parallels, parallelQuery]);
 
+  const subsetKeywordMatchCount = useMemo(() => {
+    const kw = subsetQuery.trim().toLowerCase();
+    if (!kw) return 0;
+    const subList = Array.isArray(activeSetOptions.subsets) && activeSetOptions.subsets.length > 0
+      ? activeSetOptions.subsets
+      : ['Base'];
+    return subList.filter((s) => String(s).toLowerCase().includes(kw)).length;
+  }, [activeSetOptions.subsets, subsetQuery]);
+
+  const expandedSubsetsSet = useMemo(() => ({
+    inc: new Set((expandedRule?.include_subsets || []).map((x) => String(x).toLowerCase())),
+    exc: new Set((expandedRule?.exclude_subsets || []).map((x) => String(x).toLowerCase())),
+  }), [expandedRule?.include_subsets, expandedRule?.exclude_subsets]);
+
+  const expandedParallelsSet = useMemo(() => ({
+    inc: new Set((expandedRule?.include_parallels || []).map((x) => String(x).toLowerCase())),
+    exc: new Set((expandedRule?.exclude_parallels || []).map((x) => String(x).toLowerCase())),
+  }), [expandedRule?.include_parallels, expandedRule?.exclude_parallels]);
+
   const availableAttrOptions = useMemo(() => {
     const merged = new Set(COMMON_SCOPE_ATTRIBUTES);
     (Array.isArray(activeSetOptions.attributes) ? activeSetOptions.attributes : []).forEach((a) => {
@@ -10101,83 +10414,7 @@ function MultiSetScopeFilterBar({
     ));
   };
 
-  const renderInlineAssignedScopeChips = (b) => {
-    const rules = normalizeClientScopeFilters(b?.scope_filters || []);
-    const isUnscopedAuto = b?.scope_mode === 'unscoped_auto' || rules.length === 0;
-    if (isUnscopedAuto) {
-      return (
-        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-slate-900/90 border border-cyan-500/50 text-cyan-200 text-[10.5px] font-semibold">
-          🌐 All Sets (Auto Recency)
-        </span>
-      );
-    }
-    return rules.map((rule) => (
-      <div
-        key={`assigned-${rule.set}`}
-        className="inline-flex flex-wrap items-center gap-1 px-2 py-0.5 rounded-lg bg-slate-900/90 border border-cyan-500/40 text-[10.5px]"
-      >
-        <span className="font-bold text-white">📚 {rule.set}</span>
-        {rule.mode === 'all' ? (
-          <span className="px-1.5 py-0.2 rounded-full bg-emerald-950/80 border border-emerald-500/50 text-emerald-300 text-[10px] font-semibold">
-            All Cards
-          </span>
-        ) : (
-          <>
-            {rule.include_card_types.map((t) => (
-              <span key={`it-${t}`} className="px-1.5 py-0.2 rounded-full bg-emerald-950/85 border border-emerald-500/50 text-emerald-200 text-[10px] font-semibold">
-                +Type: {t}
-              </span>
-            ))}
-            {rule.exclude_card_types.map((t) => (
-              <span key={`et-${t}`} className="px-1.5 py-0.2 rounded-full bg-rose-950/85 border border-rose-500/50 text-rose-200 text-[10px] font-semibold">
-                -Type: {t}
-              </span>
-            ))}
-            {rule.include_subsets.map((s) => (
-              <span key={`is-${s}`} className="px-1.5 py-0.2 rounded-full bg-emerald-950/85 border border-emerald-500/50 text-emerald-200 text-[10px]">
-                +Insert: {s}
-              </span>
-            ))}
-            {rule.exclude_subsets.map((s) => (
-              <span key={`es-${s}`} className="px-1.5 py-0.2 rounded-full bg-rose-950/85 border border-rose-500/50 text-rose-200 text-[10px]">
-                -Insert: {s}
-              </span>
-            ))}
-            {rule.include_parallels.map((p) => (
-              <span key={`ip-${p}`} className="px-1.5 py-0.2 rounded-full bg-emerald-950/85 border border-teal-500/50 text-teal-200 text-[10px]">
-                +Parallel: {p}
-              </span>
-            ))}
-            {rule.exclude_parallels.map((p) => (
-              <span key={`ep-${p}`} className="px-1.5 py-0.2 rounded-full bg-rose-950/85 border border-amber-500/50 text-amber-200 text-[10px]">
-                -Parallel: {p}
-              </span>
-            ))}
-            {rule.include_parallel_keywords.map((kw) => (
-              <span key={`ikw-${kw}`} className="px-1.5 py-0.2 rounded-full bg-violet-950/90 border border-violet-400/60 text-violet-200 text-[10px] font-semibold">
-                +kw:&quot;{kw}&quot;
-              </span>
-            ))}
-            {rule.exclude_parallel_keywords.map((kw) => (
-              <span key={`ekw-${kw}`} className="px-1.5 py-0.2 rounded-full bg-amber-950/90 border border-amber-400/60 text-amber-200 text-[10px] font-semibold">
-                -kw:&quot;{kw}&quot;
-              </span>
-            ))}
-            {rule.include_attributes.map((a) => (
-              <span key={`ia-${a}`} className="px-1.5 py-0.2 rounded-full bg-emerald-950/85 border border-cyan-500/50 text-cyan-200 text-[10px] font-mono font-semibold">
-                +Attr: {a}
-              </span>
-            ))}
-            {rule.exclude_attributes.map((a) => (
-              <span key={`ea-${a}`} className="px-1.5 py-0.2 rounded-full bg-rose-950/85 border border-amber-500/50 text-amber-200 text-[10px] font-mono font-semibold">
-                -Attr: {a}
-              </span>
-            ))}
-          </>
-        )}
-      </div>
-    ));
-  };
+  const renderInlineAssignedScopeChips = (b) => renderGroupedAssignedScopeChips(b);
 
   const scopedCollapsed = Boolean(scanStagingLayout.scopedCollapsed);
   const builderCollapsed = Boolean(scanStagingLayout.builderCollapsed);
@@ -11128,30 +11365,50 @@ function MultiSetScopeFilterBar({
                           <button type="button" onClick={() => removeSubfilterItem(rule.set, 'exclude_card_types', t)} className="hover:text-white font-bold leading-none">×</button>
                         </span>
                       ))}
-                      {rule.include_subsets.map((s) => (
-                        <span key={`isub-${s}`} className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-emerald-950/85 border border-emerald-500/60 text-emerald-200 text-[10.5px] font-medium">
-                          <span>+ Subset: {s}</span>
-                          <button type="button" onClick={() => removeSubfilterItem(rule.set, 'include_subsets', s)} className="hover:text-white font-bold leading-none">×</button>
-                        </span>
-                      ))}
-                      {rule.exclude_subsets.map((s) => (
-                        <span key={`esub-${s}`} className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-rose-950/85 border border-rose-500/60 text-rose-200 text-[10.5px] font-medium">
-                          <span>− Subset: {s}</span>
-                          <button type="button" onClick={() => removeSubfilterItem(rule.set, 'exclude_subsets', s)} className="hover:text-white font-bold leading-none">×</button>
-                        </span>
-                      ))}
-                      {rule.include_parallels.map((p) => (
-                        <span key={`ipar-${p}`} className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-emerald-950/85 border border-teal-500/60 text-teal-200 text-[10.5px] font-medium">
-                          <span>+ Parallel: {p}</span>
-                          <button type="button" onClick={() => removeSubfilterItem(rule.set, 'include_parallels', p)} className="hover:text-white font-bold leading-none">×</button>
-                        </span>
-                      ))}
-                      {rule.exclude_parallels.map((p) => (
-                        <span key={`epar-${p}`} className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-rose-950/85 border border-amber-500/60 text-amber-200 text-[10.5px] font-medium">
-                          <span>− Parallel: {p}</span>
-                          <button type="button" onClick={() => removeSubfilterItem(rule.set, 'exclude_parallels', p)} className="hover:text-white font-bold leading-none">×</button>
-                        </span>
-                      ))}
+                      {renderGroupedFacetChipList(rule.include_subsets, {
+                        keyPrefix: `b-isub-${rule.set}`,
+                        summaryLabel: 'Subsets',
+                        summaryCls: 'bg-emerald-950/90 border-emerald-500/70 text-emerald-200',
+                        renderChip: (s) => (
+                          <span key={`isub-${s}`} className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-emerald-950/85 border border-emerald-500/60 text-emerald-200 text-[10.5px] font-medium">
+                            <span>+ Subset: {s}</span>
+                            <button type="button" onClick={() => removeSubfilterItem(rule.set, 'include_subsets', s)} className="hover:text-white font-bold leading-none">×</button>
+                          </span>
+                        ),
+                      })}
+                      {renderGroupedFacetChipList(rule.exclude_subsets, {
+                        keyPrefix: `b-esub-${rule.set}`,
+                        summaryLabel: 'Excluded Subsets',
+                        summaryCls: 'bg-rose-950/90 border-rose-500/70 text-rose-200',
+                        renderChip: (s) => (
+                          <span key={`esub-${s}`} className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-rose-950/85 border border-rose-500/60 text-rose-200 text-[10.5px] font-medium">
+                            <span>− Subset: {s}</span>
+                            <button type="button" onClick={() => removeSubfilterItem(rule.set, 'exclude_subsets', s)} className="hover:text-white font-bold leading-none">×</button>
+                          </span>
+                        ),
+                      })}
+                      {renderGroupedFacetChipList(rule.include_parallels, {
+                        keyPrefix: `b-ipar-${rule.set}`,
+                        summaryLabel: 'Parallels',
+                        summaryCls: 'bg-teal-950/90 border-teal-500/70 text-teal-200',
+                        renderChip: (p) => (
+                          <span key={`ipar-${p}`} className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-emerald-950/85 border border-teal-500/60 text-teal-200 text-[10.5px] font-medium">
+                            <span>+ Parallel: {p}</span>
+                            <button type="button" onClick={() => removeSubfilterItem(rule.set, 'include_parallels', p)} className="hover:text-white font-bold leading-none">×</button>
+                          </span>
+                        ),
+                      })}
+                      {renderGroupedFacetChipList(rule.exclude_parallels, {
+                        keyPrefix: `b-epar-${rule.set}`,
+                        summaryLabel: 'Excluded Parallels',
+                        summaryCls: 'bg-amber-950/90 border-amber-500/70 text-amber-200',
+                        renderChip: (p) => (
+                          <span key={`epar-${p}`} className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-rose-950/85 border border-amber-500/60 text-amber-200 text-[10.5px] font-medium">
+                            <span>− Parallel: {p}</span>
+                            <button type="button" onClick={() => removeSubfilterItem(rule.set, 'exclude_parallels', p)} className="hover:text-white font-bold leading-none">×</button>
+                          </span>
+                        ),
+                      })}
                       {rule.include_parallel_keywords.map((kw) => (
                         <span key={`ikw-${kw}`} className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-violet-950/90 border border-violet-400/70 text-violet-200 text-[10.5px] font-semibold">
                           <span>Parallels ~ &quot;{kw}&quot;</span>
@@ -11191,13 +11448,13 @@ function MultiSetScopeFilterBar({
           anchorRef={activeSubfilterAnchorRef}
           extraRefs={[scopeChipsBarRef]}
           align="left"
-          minWidth={660}
-          maxWidth={1060}
-          preferredMaxHeight={500}
-          className="w-[92vw] max-w-[1040px] bg-slate-950 border border-cyan-500/50 rounded-2xl shadow-2xl p-3.5 space-y-2.5"
+          minWidth={580}
+          maxWidth={880}
+          preferredMaxHeight={640}
+          className="min-w-[580px] w-[min(94vw,880px)] bg-slate-950 border border-cyan-500/50 rounded-2xl shadow-2xl p-3.5 space-y-2.5"
         >
           {expandedRule && (
-            <div data-testid="scope-subfilter-popover" className="space-y-2.5">
+            <div data-testid="scope-subfilter-popover" className="min-w-[580px] w-[min(94vw,880px)] max-w-full space-y-2.5">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex flex-wrap items-center gap-2">
                   <span className="text-xs font-bold text-cyan-200">
@@ -11250,7 +11507,7 @@ function MultiSetScopeFilterBar({
                 </div>
               </div>
 
-              <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-3">
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
                 {/* 1. CARD TYPES */}
                 <div className="bg-slate-950/85 border border-slate-800 rounded-xl p-2.5 space-y-2">
                   <div className="flex items-center justify-between gap-1">
@@ -11295,22 +11552,81 @@ function MultiSetScopeFilterBar({
                     type="text"
                     value={subsetQuery}
                     onChange={(e) => setSubsetQuery(e.target.value)}
-                    placeholder="Filter inserts / subsets..."
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' && subsetQuery.trim()) {
+                        e.preventDefault();
+                        addSubsetKeywordMatches(expandedRule.set, subsetMode, subsetQuery);
+                      }
+                    }}
+                    placeholder='Filter or type keyword (e.g. "Chrome", "All-Star")...'
                     className="w-full bg-slate-900 border border-slate-700 focus:border-cyan-400 rounded-lg px-2 py-1 text-[11px] text-white outline-none"
                   />
-                  <div className="max-h-36 overflow-y-auto space-y-0.5 pr-0.5">
+                  {subsetQuery.trim() && (
+                    <button
+                      type="button"
+                      onClick={() => addSubsetKeywordMatches(expandedRule.set, subsetMode, subsetQuery)}
+                      className={`w-full flex items-center justify-between gap-1.5 px-2.5 py-1 rounded-lg border text-[11px] font-bold transition ${
+                        subsetMode === 'exclude'
+                          ? 'bg-rose-950/90 hover:bg-rose-900 border-rose-400/70 text-rose-200'
+                          : 'bg-cyan-950/90 hover:bg-cyan-900 border-cyan-400/70 text-cyan-200'
+                      }`}
+                    >
+                      <span className="whitespace-normal break-words text-left">
+                        {subsetMode === 'exclude'
+                          ? `− Exclude Keyword "${subsetQuery.trim()}"`
+                          : `+ Add Keyword "${subsetQuery.trim()}"`}
+                      </span>
+                      <span className="text-[10px] font-mono opacity-90 shrink-0">
+                        ({subsetKeywordMatchCount} in set)
+                      </span>
+                    </button>
+                  )}
+                  {(() => {
+                    const activeSubSet = subsetMode === 'exclude' ? expandedSubsetsSet.exc : expandedSubsetsSet.inc;
+                    const filteredCheckedCount = filteredSubsetsList.filter((s) => activeSubSet.has(String(s).toLowerCase())).length;
+                    const totalSelectedSubCount = expandedRule.include_subsets.length + expandedRule.exclude_subsets.length;
+                    return (
+                      <div className="flex flex-wrap items-center gap-1 pt-0.5">
+                        <button
+                          type="button"
+                          disabled={filteredSubsetsList.length === 0}
+                          onClick={() => bulkSelectFilteredValues(expandedRule.set, 'include_subsets', 'exclude_subsets', subsetMode, filteredSubsetsList)}
+                          className="px-2 py-0.5 rounded bg-slate-900 hover:bg-emerald-950/80 border border-slate-700 hover:border-emerald-500/60 disabled:opacity-40 text-[10px] font-semibold text-emerald-200 transition"
+                        >
+                          ☑ Select All Filtered ({filteredSubsetsList.length})
+                        </button>
+                        <button
+                          type="button"
+                          disabled={filteredCheckedCount === 0}
+                          onClick={() => bulkDeselectFilteredValues(expandedRule.set, 'include_subsets', 'exclude_subsets', subsetMode, filteredSubsetsList)}
+                          className="px-2 py-0.5 rounded bg-slate-900 hover:bg-slate-800 border border-slate-700 disabled:opacity-40 text-[10px] font-semibold text-slate-300 transition"
+                        >
+                          ☐ Deselect All Filtered ({filteredCheckedCount})
+                        </button>
+                        <button
+                          type="button"
+                          disabled={totalSelectedSubCount === 0}
+                          onClick={() => clearFacetValues(expandedRule.set, ['include_subsets', 'exclude_subsets'])}
+                          className="px-2 py-0.5 rounded bg-slate-900 hover:bg-rose-950/80 border border-slate-700 hover:border-rose-500/60 disabled:opacity-40 text-[10px] font-semibold text-rose-300 transition"
+                        >
+                          ✕ Clear ({totalSelectedSubCount})
+                        </button>
+                      </div>
+                    );
+                  })()}
+                  <div className="max-h-52 overflow-y-auto space-y-0.5 pr-0.5">
                     {filteredSubsetsList.length === 0 ? (
                       <div className="text-[11px] text-slate-500 px-2 py-2">No matching subsets</div>
                     ) : (
                       filteredSubsetsList.slice(0, 200).map((sub) => {
                         const subLow = sub.toLowerCase();
-                        const isInc = expandedRule.include_subsets.some((x) => x.toLowerCase() === subLow);
-                        const isExc = expandedRule.exclude_subsets.some((x) => x.toLowerCase() === subLow);
+                        const isInc = expandedSubsetsSet.inc.has(subLow);
+                        const isExc = expandedSubsetsSet.exc.has(subLow);
                         const checked = subsetMode === 'exclude' ? isExc : isInc;
                         return (
                           <label
                             key={sub}
-                            className={`flex items-center justify-between gap-1.5 px-2 py-1 rounded-lg text-[11.5px] cursor-pointer ${
+                            className={`flex items-start justify-between gap-1.5 px-2 py-1 rounded-lg text-[11.5px] cursor-pointer ${
                               isInc
                                 ? 'bg-emerald-950/60 text-emerald-100'
                                 : isExc
@@ -11318,17 +11634,17 @@ function MultiSetScopeFilterBar({
                                   : 'text-slate-300 hover:bg-slate-900'
                             }`}
                           >
-                            <div className="flex items-center gap-1.5 min-w-0">
+                            <div className="flex items-start gap-1.5 min-w-0 flex-1">
                               <input
                                 type="checkbox"
                                 checked={checked}
                                 onChange={() => toggleRuleFacetValue(expandedRule.set, 'include_subsets', 'exclude_subsets', subsetMode, sub)}
-                                className="shrink-0"
+                                className="shrink-0 mt-0.5"
                               />
-                              <span className="truncate">{sub}</span>
+                              <span className="whitespace-normal break-words leading-snug">{sub}</span>
                             </div>
                             {(isInc || isExc) && (
-                              <span className={`text-[9.5px] font-bold shrink-0 ${isInc ? 'text-emerald-300' : 'text-rose-300'}`}>
+                              <span className={`text-[9.5px] font-bold shrink-0 mt-0.5 ${isInc ? 'text-emerald-300' : 'text-rose-300'}`}>
                                 {isInc ? 'INC' : 'EXC'}
                               </span>
                             )}
@@ -11370,7 +11686,7 @@ function MultiSetScopeFilterBar({
                           : 'bg-violet-950/90 hover:bg-violet-900 border-violet-400/70 text-violet-200'
                       }`}
                     >
-                      <span className="truncate">
+                      <span className="whitespace-normal break-words text-left">
                         {parallelMode === 'exclude'
                           ? `− Exclude all containing "${parallelQuery.trim()}"`
                           : `+ Add all containing "${parallelQuery.trim()}"`}
@@ -11380,7 +11696,44 @@ function MultiSetScopeFilterBar({
                       </span>
                     </button>
                   )}
-                  <div className="max-h-32 overflow-y-auto space-y-0.5 pr-0.5">
+                  {(() => {
+                    const activeParSet = parallelMode === 'exclude' ? expandedParallelsSet.exc : expandedParallelsSet.inc;
+                    const filteredCheckedCount = filteredParallelsList.filter((p) => activeParSet.has(String(p).toLowerCase())).length;
+                    const totalSelectedParCount =
+                      expandedRule.include_parallels.length +
+                      expandedRule.exclude_parallels.length +
+                      expandedRule.include_parallel_keywords.length +
+                      expandedRule.exclude_parallel_keywords.length;
+                    return (
+                      <div className="flex flex-wrap items-center gap-1 pt-0.5">
+                        <button
+                          type="button"
+                          disabled={filteredParallelsList.length === 0}
+                          onClick={() => bulkSelectFilteredValues(expandedRule.set, 'include_parallels', 'exclude_parallels', parallelMode, filteredParallelsList)}
+                          className="px-2 py-0.5 rounded bg-slate-900 hover:bg-emerald-950/80 border border-slate-700 hover:border-emerald-500/60 disabled:opacity-40 text-[10px] font-semibold text-emerald-200 transition"
+                        >
+                          ☑ Select All Filtered ({filteredParallelsList.length})
+                        </button>
+                        <button
+                          type="button"
+                          disabled={filteredCheckedCount === 0}
+                          onClick={() => bulkDeselectFilteredValues(expandedRule.set, 'include_parallels', 'exclude_parallels', parallelMode, filteredParallelsList)}
+                          className="px-2 py-0.5 rounded bg-slate-900 hover:bg-slate-800 border border-slate-700 disabled:opacity-40 text-[10px] font-semibold text-slate-300 transition"
+                        >
+                          ☐ Deselect All Filtered ({filteredCheckedCount})
+                        </button>
+                        <button
+                          type="button"
+                          disabled={totalSelectedParCount === 0}
+                          onClick={() => clearFacetValues(expandedRule.set, ['include_parallels', 'exclude_parallels', 'include_parallel_keywords', 'exclude_parallel_keywords'])}
+                          className="px-2 py-0.5 rounded bg-slate-900 hover:bg-rose-950/80 border border-slate-700 hover:border-rose-500/60 disabled:opacity-40 text-[10px] font-semibold text-rose-300 transition"
+                        >
+                          ✕ Clear ({totalSelectedParCount})
+                        </button>
+                      </div>
+                    );
+                  })()}
+                  <div className="max-h-52 overflow-y-auto space-y-0.5 pr-0.5">
                     {filteredParallelsList.length === 0 ? (
                       <div className="text-[11px] text-slate-500 px-2 py-2">
                         {(activeSetOptions.parallels || []).length === 0
@@ -11390,13 +11743,13 @@ function MultiSetScopeFilterBar({
                     ) : (
                       filteredParallelsList.slice(0, 200).map((par) => {
                         const parLow = par.toLowerCase();
-                        const isInc = expandedRule.include_parallels.some((x) => x.toLowerCase() === parLow);
-                        const isExc = expandedRule.exclude_parallels.some((x) => x.toLowerCase() === parLow);
+                        const isInc = expandedParallelsSet.inc.has(parLow);
+                        const isExc = expandedParallelsSet.exc.has(parLow);
                         const checked = parallelMode === 'exclude' ? isExc : isInc;
                         return (
                           <label
                             key={par}
-                            className={`flex items-center justify-between gap-1.5 px-2 py-1 rounded-lg text-[11.5px] cursor-pointer ${
+                            className={`flex items-start justify-between gap-1.5 px-2 py-1 rounded-lg text-[11.5px] cursor-pointer ${
                               isInc
                                 ? 'bg-emerald-950/60 text-emerald-100'
                                 : isExc
@@ -11404,17 +11757,17 @@ function MultiSetScopeFilterBar({
                                   : 'text-slate-300 hover:bg-slate-900'
                             }`}
                           >
-                            <div className="flex items-center gap-1.5 min-w-0">
+                            <div className="flex items-start gap-1.5 min-w-0 flex-1">
                               <input
                                 type="checkbox"
                                 checked={checked}
                                 onChange={() => toggleRuleFacetValue(expandedRule.set, 'include_parallels', 'exclude_parallels', parallelMode, par)}
-                                className="shrink-0"
+                                className="shrink-0 mt-0.5"
                               />
-                              <span className="truncate">{par}</span>
+                              <span className="whitespace-normal break-words leading-snug">{par}</span>
                             </div>
                             {(isInc || isExc) && (
-                              <span className={`text-[9.5px] font-bold shrink-0 ${isInc ? 'text-emerald-300' : 'text-rose-300'}`}>
+                              <span className={`text-[9.5px] font-bold shrink-0 mt-0.5 ${isInc ? 'text-emerald-300' : 'text-rose-300'}`}>
                                 {isInc ? 'INC' : 'EXC'}
                               </span>
                             )}
@@ -20587,12 +20940,38 @@ function App() {
   const [showArchivedRollbacks, setShowArchivedRollbacks] = useState(false);
   const [archivedRollbackSnaps, setArchivedRollbackSnaps] = useState([]);
 
-  const openMonitorPage = (laneKey = null) => {
+  const openMonitorPage = (laneKey = null, tab = null) => {
     if (laneKey) setSelectedMonitorLane(laneKey);
+    if (tab === 'workers' || tab === 'batting_order') setMonitorPageTab(tab);
     if (activePage !== 'live_monitor') setPreviousPageBeforeMonitor(activePage);
     setShowMonitor(false);
     setActivePage('live_monitor');
   };
+
+  const fetchMonitorStagingState = useCallback(() => {
+    return fetch(`${NODE_API_BASE}/scan-staging/state`)
+      .then((r) => r.json())
+      .then((d) => {
+        if (!d || typeof d !== 'object') return;
+        const scoped = Array.isArray(d.scoped_batches) ? d.scoped_batches : [];
+        const unassigned = Array.isArray(d.unassigned_batches) ? d.unassigned_batches : [];
+        const summary = d.active_queue_summary && typeof d.active_queue_summary === 'object' ? d.active_queue_summary : null;
+        setMonitorStagingState({
+          scoped_batches: scoped,
+          unassigned_batches: unassigned,
+          active_queue_summary: summary,
+        });
+        if (summary) setActiveQueueSummary(summary);
+      })
+      .catch(() => {});
+  }, []);
+
+  useEffect(() => {
+    if (activePage !== 'live_monitor') return undefined;
+    fetchMonitorStagingState();
+    const timer = setInterval(fetchMonitorStagingState, 2000);
+    return () => clearInterval(timer);
+  }, [activePage, fetchMonitorStagingState]);
 
   const openLogsFolder = () => {
     fetch(`${NODE_API_BASE}/logs/open-folder`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' })
@@ -21058,6 +21437,49 @@ function App() {
   const [scanStagingLayout, setScanStagingLayout] = useState(() => readScanStagingLayoutStorage());
   const [stagingUnassignedCount, setStagingUnassignedCount] = useState(null);
   const [activeQueueSummary, setActiveQueueSummary] = useState(null);
+  const [monitorStagingState, setMonitorStagingState] = useState({ scoped_batches: [], unassigned_batches: [], active_queue_summary: null });
+  const [monitorPageTab, setMonitorPageTab] = useState('workers');
+  const [pendingEditScopeBatch, setPendingEditScopeBatch] = useState('');
+
+  const batchCols = useResizableColumns('tabulas.colWidths.batches.v1', {
+    sel: 56,
+    sku: 145,
+    batch: 150,
+    ocr: 155,
+    visual: 105,
+    review: 105,
+    set: 175,
+    subset: 185,
+    card_num: 80,
+    player: 165,
+    team: 130,
+    print_run: 80,
+    grade: 140,
+    notes: 220,
+    del: 64,
+  });
+
+  const invCols = useResizableColumns('tabulas.colWidths.inventory.v1', {
+    sel: 56,
+    sku: 185,
+    status: 110,
+    hold: 155,
+    set: 180,
+    subset: 150,
+    card_num: 80,
+    player: 165,
+    team: 130,
+    print_run: 80,
+    attrs: 130,
+    copy: 68,
+    centering: 95,
+    grade: 120,
+    raw: 85,
+    min: 85,
+    sale: 95,
+    action: 120,
+    print_label: 100,
+  });
 
   const updateScanStagingLayout = useCallback((updater) => {
     setScanStagingLayout((prev) => {
@@ -24218,6 +24640,35 @@ function App() {
                   LIVE
                 </span>
               )}
+              <div className="flex items-center gap-1 ml-2 bg-slate-950/90 border border-slate-800 rounded-xl p-0.5">
+                <button
+                  type="button"
+                  onClick={() => setMonitorPageTab('workers')}
+                  className={`px-2.5 py-1 rounded-lg text-xs font-bold transition ${
+                    monitorPageTab === 'workers'
+                      ? `${skin.accentActive} shadow`
+                      : 'text-slate-400 hover:text-white'
+                  }`}
+                >
+                  🖥️ Workers &amp; Live Logs
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setMonitorPageTab('batting_order')}
+                  className={`px-2.5 py-1 rounded-lg text-xs font-bold transition flex items-center gap-1.5 ${
+                    monitorPageTab === 'batting_order'
+                      ? `${skin.accentActive} shadow`
+                      : 'text-slate-400 hover:text-white'
+                  }`}
+                >
+                  <span>🏏 Batting Order &amp; Pipeline</span>
+                  {(monitorStagingState.scoped_batches?.length || 0) > 0 && (
+                    <span className="px-1.5 py-0.2 rounded-full bg-slate-900 border border-cyan-500/50 text-[10px] font-mono text-cyan-200">
+                      {monitorStagingState.scoped_batches.length}
+                    </span>
+                  )}
+                </button>
+              </div>
             </div>
             <div className="flex flex-wrap items-center gap-2">
               <button
@@ -24345,6 +24796,345 @@ function App() {
           );
         })()}
 
+        {/* Dynamic Process Bubbles OR Full-Screen Batting Order & Pipeline Tab */}
+        {isMonitorPage && monitorPageTab === 'batting_order' ? (() => {
+          const qSum = monitorStagingState.active_queue_summary || activeQueueSummary || {};
+          const scopedList = Array.isArray(monitorStagingState.scoped_batches) ? monitorStagingState.scoped_batches : [];
+          const perBatchArr = Array.isArray(qSum.per_batch_progress) ? qSum.per_batch_progress : [];
+          const perBatchMap = new Map();
+          perBatchArr.forEach((pb) => {
+            const bn = getStagingBatchName(pb);
+            if (bn) perBatchMap.set(bn, pb);
+          });
+
+          const totalCardsQ = Math.max(0, Number(qSum.total_cards || scopedList.reduce((a, b) => a + getStagingCardCount(b), 0) || 0));
+          const doneCardsQ = Math.max(0, Number(qSum.completed_cards || 0));
+          const qPct = totalCardsQ > 0 ? Math.min(100, Math.round((doneCardsQ / totalCardsQ) * 100)) : 0;
+
+          const s1Worker = qSum.stage1_worker || {};
+          const s1LaneKey = s1Worker.lane || 'slot_1';
+          const s1Lane = liveLanes[s1LaneKey] || {};
+          const s1Cps = safeNum(s1Worker.cards_per_sec ?? s1Lane.cards_per_sec, 0);
+          const s1SecPerCard = s1Cps > 0 ? (1 / s1Cps) : safeNum(s1Worker.sec_per_card, 0);
+          const s1Cpm = s1Cps > 0 ? (s1Cps * 60) : safeNum(s1Worker.cards_per_min, 0);
+          const s1Eta = s1Worker.eta_sec ?? s1Lane.eta_seconds ?? qSum.stage1_eta_sec;
+
+          const s2WorkersRaw = Array.isArray(qSum.stage2_workers) ? qSum.stage2_workers : [];
+          const s2Slots = ['slot_polish_1', 'slot_polish_2'].map((lk, idx) => {
+            const fromQ = s2WorkersRaw.find((w) => w && (w.lane === lk || w.slot === lk || w.worker_index === idx + 1)) || s2WorkersRaw[idx] || {};
+            const laneObj = liveLanes[lk] || {};
+            return { laneKey: lk, idx: idx + 1, q: fromQ, lane: laneObj };
+          });
+          const s2Queued = Number(qSum.stage2_queued ?? 0);
+          const s2Active = Number(qSum.stage2_in_progress ?? s2Slots.filter((x) => x.lane.status === 'RUNNING' || x.q.status === 'RUNNING').length);
+          const s2Completed = Number(qSum.stage2_completed ?? 0);
+          const s2Total = Number(qSum.stage2_total ?? (s2Completed + s2Queued + s2Active));
+          const s2Cps = s2Slots.reduce((acc, x) => acc + safeNum(x.q.cards_per_sec ?? x.lane.cards_per_sec, 0), 0);
+          const s2Cpm = s2Cps > 0 ? s2Cps * 60 : safeNum(qSum.stage2_cards_per_min, 0);
+          const s2Eta = qSum.stage2_eta_sec ?? (s2Cps > 0 && (s2Queued + s2Active) > 0 ? Math.round((s2Queued + s2Active) / s2Cps) : null);
+
+          const totalT1 = perBatchArr.reduce((a, p) => a + Number(p?.t1_locked || 0), 0);
+          const totalT2 = perBatchArr.reduce((a, p) => a + Number(p?.t2_visual || 0), 0);
+          const totalFlagged = perBatchArr.reduce((a, p) => a + Number(p?.flagged_review || 0), 0);
+          const totalMultifeed = perBatchArr.reduce((a, p) => a + Number(p?.multifeeds_quarantined || 0), 0);
+          const autoLockedTotal = totalT1 + totalT2;
+          const qualityDenom = Math.max(1, autoLockedTotal + totalFlagged);
+          const autoLockRate = (autoLockedTotal + totalFlagged) > 0 ? Math.round((autoLockedTotal / qualityDenom) * 100) : 0;
+
+          const handleMonitorReorder = (bName, dir) => {
+            fetch(`${NODE_API_BASE}/scan-staging/reorder`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ batch_name: bName, direction: dir }),
+            })
+              .then((r) => r.json())
+              .then((res) => {
+                if (!res || res.success === false) {
+                  pushNotification('Reorder Failed', res?.error || 'Could not reorder batting order.', 'Scope', 'warning');
+                }
+                fetchMonitorStagingState();
+              })
+              .catch(() => {});
+          };
+
+          return (
+            <div className="flex-1 min-h-0 overflow-y-auto space-y-3 pr-1">
+              {/* 1. TOP PIPELINE KPI STRIP */}
+              <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-5 gap-2.5">
+                <div className="p-3 rounded-xl bg-slate-950/90 border border-slate-800 space-y-1.5">
+                  <div className="flex items-center justify-between text-[11px] font-bold text-slate-300">
+                    <span>📊 Total Queue Progress</span>
+                    <span className="font-mono text-emerald-300">{qPct}%</span>
+                  </div>
+                  <div className="text-sm font-extrabold font-mono text-white">
+                    {doneCardsQ.toLocaleString()} <span className="text-slate-400 text-xs">/ {totalCardsQ.toLocaleString()} cards</span>
+                  </div>
+                  <div className="w-full h-1.5 bg-slate-900 rounded-full overflow-hidden">
+                    <div className="h-full bg-gradient-to-r from-emerald-400 to-cyan-400 transition-all" style={{ width: `${qPct}%` }} />
+                  </div>
+                </div>
+
+                <div className="p-3 rounded-xl bg-slate-950/90 border border-cyan-500/35 space-y-1">
+                  <div className="text-[11px] font-bold text-cyan-200">⚡ Stage-1 GPU ID Throughput</div>
+                  <div className="text-sm font-extrabold font-mono text-white">
+                    {s1Cpm > 0 ? `${s1Cpm.toFixed(1)} cards/min` : 'Idle'}
+                    {s1SecPerCard > 0 && <span className="text-xs text-cyan-300 ml-1.5">({s1SecPerCard.toFixed(2)}s/card)</span>}
+                  </div>
+                  <div className="text-[10.5px] font-mono text-slate-400">
+                    ETA: <span className="text-cyan-300 font-bold">{fmtEta(s1Eta)}</span>
+                  </div>
+                </div>
+
+                <div className="p-3 rounded-xl bg-slate-950/90 border border-violet-500/35 space-y-1">
+                  <div className="text-[11px] font-bold text-violet-200">📐 Stage-2 CPU Pre-Grade Queue</div>
+                  <div className="text-sm font-extrabold font-mono text-white">
+                    {s2Completed.toLocaleString()} / {s2Queued.toLocaleString()} / {s2Active.toLocaleString()}
+                    <span className="text-[10px] text-slate-400 ml-1.5">(Done / Queued / Active)</span>
+                  </div>
+                  <div className="text-[10.5px] font-mono text-slate-400">
+                    {s2Cpm > 0 ? `${s2Cpm.toFixed(1)} cards/min • ` : ''}ETA: <span className="text-violet-300 font-bold">{fmtEta(s2Eta)}</span>
+                  </div>
+                </div>
+
+                <div className="p-3 rounded-xl bg-slate-950/90 border border-emerald-500/35 space-y-1">
+                  <div className="text-[11px] font-bold text-emerald-200">🎯 Auto-Locked vs. Flagged</div>
+                  <div className="text-sm font-extrabold font-mono text-white">
+                    {autoLockRate}% Auto-Lock
+                    <span className="text-xs text-emerald-300 ml-1.5">({autoLockedTotal.toLocaleString()})</span>
+                  </div>
+                  <div className="text-[10.5px] font-mono text-slate-400">
+                    T1: <span className="text-emerald-300">{totalT1}</span> • T2: <span className="text-sky-300">{totalT2}</span> • 🚩 Flagged: <span className="text-rose-300 font-bold">{totalFlagged}</span>
+                  </div>
+                </div>
+
+                <div className="p-3 rounded-xl bg-slate-950/90 border border-amber-500/35 space-y-1">
+                  <div className="text-[11px] font-bold text-amber-200">🗑️ Multifeeds Quarantined</div>
+                  <div className="text-sm font-extrabold font-mono text-amber-300">
+                    {totalMultifeed.toLocaleString()} <span className="text-xs text-slate-400 font-normal">scans</span>
+                  </div>
+                  <div className="text-[10.5px] text-slate-400">
+                    Isolated pre-SKU from active batches
+                  </div>
+                </div>
+              </div>
+
+              {/* 2. LIVE ACTIVE WORKERS PANEL */}
+              <div className="grid grid-cols-1 lg:grid-cols-3 gap-2.5">
+                {/* Stage-1 GPU ID Worker */}
+                {(() => {
+                  const isRun = s1Lane.status === 'RUNNING' || s1Worker.status === 'RUNNING';
+                  const activeBatch = s1Worker.batch_name || s1Lane.active_set_name || s1Lane.sub_name || '—';
+                  const curSku = s1Worker.current_sku || s1Lane.current_item || s1Lane.detail || 'Idle';
+                  const pct = safeNum(s1Worker.percent ?? s1Lane.percent, 0);
+                  return (
+                    <div className={`p-3 rounded-xl border space-y-2 ${isRun ? 'bg-cyan-950/35 border-cyan-500/60' : 'bg-slate-950/80 border-slate-800'}`}>
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-xs font-extrabold text-cyan-200">⚡ Stage-1 GPU ID</span>
+                        <span className={`px-2 py-0.5 rounded-full text-[10px] font-mono font-bold ${isRun ? 'bg-emerald-950 text-emerald-300 border border-emerald-500/60' : 'bg-slate-900 text-slate-400 border border-slate-700'}`}>
+                          {isRun ? `🟢 ${pct}%` : (s1Lane.status || 'IDLE')}
+                        </span>
+                      </div>
+                      <div className="text-[11px] space-y-0.5 font-mono">
+                        <div className="text-slate-300 truncate">Batch: <span className="text-white font-bold">{activeBatch}</span></div>
+                        <div className="text-slate-400 truncate">Card/SKU: <span className="text-cyan-200">{curSku}</span></div>
+                        <div className="flex items-center justify-between text-slate-400">
+                          <span>Elapsed: <LiveElapsedTimer st={s1Lane} className="text-slate-200 font-semibold" /></span>
+                          <button
+                            type="button"
+                            onClick={() => { setSelectedMonitorLane(s1LaneKey); setMonitorPageTab('workers'); }}
+                            className="px-2 py-0.5 rounded bg-slate-800 hover:bg-cyan-900 border border-slate-700 text-[10px] font-sans font-bold text-cyan-200"
+                          >
+                            📜 View Live Log
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })()}
+
+                {/* Stage-2 CPU Pre-Grade #1 & #2 */}
+                {s2Slots.map(({ laneKey, idx, q, lane }) => {
+                  const isRun = lane.status === 'RUNNING' || q.status === 'RUNNING';
+                  const activeBatch = q.batch_name || lane.active_set_name || lane.sub_name || '—';
+                  const curSku = q.current_sku || lane.current_item || lane.detail || 'Idle';
+                  const pct = safeNum(q.percent ?? lane.percent, 0);
+                  return (
+                    <div key={laneKey} className={`p-3 rounded-xl border space-y-2 ${isRun ? 'bg-violet-950/35 border-violet-500/60' : 'bg-slate-950/80 border-slate-800'}`}>
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-xs font-extrabold text-violet-200">📐 Stage-2 CPU Pre-Grade #{idx}</span>
+                        <span className={`px-2 py-0.5 rounded-full text-[10px] font-mono font-bold ${isRun ? 'bg-emerald-950 text-emerald-300 border border-emerald-500/60' : 'bg-slate-900 text-slate-400 border border-slate-700'}`}>
+                          {isRun ? `🟢 ${pct}%` : (lane.status || 'IDLE')}
+                        </span>
+                      </div>
+                      <div className="text-[11px] space-y-0.5 font-mono">
+                        <div className="text-slate-300 truncate">Batch: <span className="text-white font-bold">{activeBatch}</span></div>
+                        <div className="text-slate-400 truncate">Card/SKU: <span className="text-violet-200">{curSku}</span></div>
+                        <div className="flex items-center justify-between text-slate-400">
+                          <span>Elapsed: <LiveElapsedTimer st={lane} className="text-slate-200 font-semibold" /></span>
+                          <button
+                            type="button"
+                            onClick={() => { setSelectedMonitorLane(laneKey); setMonitorPageTab('workers'); }}
+                            className="px-2 py-0.5 rounded bg-slate-800 hover:bg-violet-900 border border-slate-700 text-[10px] font-sans font-bold text-violet-200"
+                          >
+                            📜 View Live Log
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+
+              {/* 3. FULL-PAGE DETAILED BATTING ORDER */}
+              <div className="rounded-xl bg-slate-950/85 border border-slate-800 p-3 space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-xs font-extrabold uppercase tracking-wide text-emerald-300">
+                    🏏 Batting Order &amp; Per-Batch Pipeline ({scopedList.length})
+                  </span>
+                  <button
+                    type="button"
+                    onClick={fetchMonitorStagingState}
+                    className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-[11px] font-semibold text-slate-200"
+                  >
+                    🔄 Refresh Queue
+                  </button>
+                </div>
+
+                {scopedList.length === 0 ? (
+                  <div className="text-xs text-slate-400 py-6 text-center border border-dashed border-slate-800 rounded-xl">
+                    No scoped batches in the Batting Order yet. Assign scopes on the Batch Scan Processor page to queue batches here.
+                  </div>
+                ) : (
+                  <div className="space-y-2">
+                    {scopedList.map((b, idx) => {
+                      const bName = getStagingBatchName(b);
+                      const pb = perBatchMap.get(bName) || {};
+                      const totalC = Math.max(1, Number(pb.total_cards ?? getStagingCardCount(b) ?? 0));
+                      const s1Done = Math.max(0, Number(pb.stage1_done ?? pb.completed_cards ?? 0));
+                      const s2Done = Math.max(0, Number(pb.stage2_done ?? pb.stage2_completed ?? 0));
+                      const s1Pct = Math.min(100, Math.round((s1Done / totalC) * 100));
+                      const s2Pct = Math.min(100, Math.round((s2Done / totalC) * 100));
+                      const t1 = Number(pb.t1_locked ?? 0);
+                      const t2 = Number(pb.t2_visual ?? 0);
+                      const flg = Number(pb.flagged_review ?? 0);
+                      const mf = Number(pb.multifeeds_quarantined ?? 0);
+                      const stStr = String(pb.status || b.queue_status || '').toUpperCase();
+                      const isWaiting = stStr === '' || stStr === 'WAITING' || stStr === 'QUEUED' || stStr === 'SCOPED';
+                      const holders = Array.isArray(b.batch_holders) ? b.batch_holders : [];
+                      const cardSz = b.card_size && b.card_size !== 'auto' ? b.card_size : '';
+
+                      return (
+                        <div key={bName || idx} className="p-3 rounded-xl bg-slate-900/80 border border-slate-800 space-y-2">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div className="flex flex-wrap items-center gap-1.5 min-w-0 flex-1">
+                              <span className="px-2 py-0.5 rounded-md bg-emerald-950/90 border border-emerald-500/60 text-emerald-200 font-mono text-xs font-extrabold">
+                                #{b.batting_order || idx + 1}
+                              </span>
+                              <div className="inline-flex items-center rounded-md bg-slate-950 border border-slate-800">
+                                <button
+                                  type="button"
+                                  disabled={idx === 0 || !isWaiting}
+                                  onClick={() => handleMonitorReorder(bName, 'up')}
+                                  title="Move earlier in Batting Order"
+                                  className="px-1.5 py-0.5 text-[11px] font-bold text-slate-300 hover:text-white disabled:opacity-30"
+                                >
+                                  ↑
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={idx === scopedList.length - 1 || !isWaiting}
+                                  onClick={() => handleMonitorReorder(bName, 'down')}
+                                  title="Move later in Batting Order"
+                                  className="px-1.5 py-0.5 text-[11px] font-bold text-slate-300 hover:text-white disabled:opacity-30 border-l border-slate-800"
+                                >
+                                  ↓
+                                </button>
+                              </div>
+                              <span className="text-xs font-extrabold text-white font-mono">{bName}</span>
+                              <span className="px-2 py-0.5 rounded-full bg-slate-950 border border-slate-700 text-[10.5px] font-mono text-slate-200">
+                                {totalC.toLocaleString()} cards
+                              </span>
+                              {holders.map((h, hIdx) => (
+                                <span key={hIdx} className="px-1.5 py-0.5 rounded-full bg-sky-950/80 border border-sky-500/50 text-sky-200 text-[10px] font-semibold">
+                                  {h}
+                                </span>
+                              ))}
+                              {cardSz && (
+                                <span className="px-1.5 py-0.5 rounded-full bg-amber-950/80 border border-amber-500/50 text-amber-200 text-[10px] font-semibold uppercase">
+                                  {cardSz}
+                                </span>
+                              )}
+                            </div>
+
+                            <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                              <span className="font-mono text-[10.5px] text-slate-400">
+                                ⏱️ {fmtEta(pb.elapsed_sec)} • ETA {fmtEta(pb.eta_sec)}
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() => { setActiveBatchName(bName); setActivePage('scan_ingestion'); }}
+                                className="px-2 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-[10.5px] font-bold text-slate-200"
+                              >
+                                📋 Open Batch Table
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => { setActiveBatchName(bName); openHiddenPage('guided_batch_review'); }}
+                                className="px-2 py-1 rounded-lg bg-cyan-950/80 hover:bg-cyan-900 border border-cyan-600/60 text-[10.5px] font-bold text-cyan-200"
+                              >
+                                🪟 Guided Review
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => { setPendingEditScopeBatch(bName); setActivePage('scan_ingestion'); }}
+                                className="px-2 py-1 rounded-lg bg-amber-950/80 hover:bg-amber-900 border border-amber-600/60 text-[10.5px] font-bold text-amber-200"
+                              >
+                                ✏️ Edit Scope
+                              </button>
+                            </div>
+                          </div>
+
+                          <div className="flex flex-wrap items-center gap-1">
+                            {renderGroupedAssignedScopeChips(b)}
+                          </div>
+
+                          <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5 pt-0.5">
+                            <div className="space-y-1">
+                              <div className="flex items-center justify-between text-[10.5px] font-mono">
+                                <span className="text-cyan-300 font-bold">⚡ Stage-1 ID</span>
+                                <span className="text-slate-200">{s1Done}/{totalC} ({s1Pct}%)</span>
+                              </div>
+                              <div className="w-full h-2 bg-slate-950 rounded-full overflow-hidden border border-slate-800">
+                                <div className="h-full bg-gradient-to-r from-cyan-400 to-sky-500 transition-all" style={{ width: `${s1Pct}%` }} />
+                              </div>
+                            </div>
+                            <div className="space-y-1">
+                              <div className="flex items-center justify-between text-[10.5px] font-mono">
+                                <span className="text-violet-300 font-bold">📐 Stage-2 Pre-Grade</span>
+                                <span className="text-slate-200">{s2Done}/{totalC} ({s2Pct}%)</span>
+                              </div>
+                              <div className="w-full h-2 bg-slate-950 rounded-full overflow-hidden border border-slate-800">
+                                <div className="h-full bg-gradient-to-r from-violet-400 to-fuchsia-500 transition-all" style={{ width: `${s2Pct}%` }} />
+                              </div>
+                            </div>
+                          </div>
+
+                          <div className="flex flex-wrap items-center gap-2 text-[10.5px] font-mono pt-0.5">
+                            <span className="px-2 py-0.5 rounded bg-emerald-950/70 border border-emerald-600/40 text-emerald-200">T1 Lock: {t1}</span>
+                            <span className="px-2 py-0.5 rounded bg-sky-950/70 border border-sky-600/40 text-sky-200">T2 Vis: {t2}</span>
+                            <span className="px-2 py-0.5 rounded bg-rose-950/70 border border-rose-600/40 text-rose-200">🚩 Flagged: {flg}</span>
+                            <span className="px-2 py-0.5 rounded bg-amber-950/70 border border-amber-600/40 text-amber-200">🗑️ Multifeed: {mf}</span>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            </div>
+          );
+        })() : (
+          <React.Fragment>
         {/* Dynamic Process Bubbles — ONLY Active/Queued Workers Shown (Unused Workers Hidden!) */}
         {(() => {
           const isSlotInUse = (lk) => {
@@ -24889,6 +25679,8 @@ function App() {
             });
           })()}
         </div>
+          </React.Fragment>
+        )}
       </div>
     );
   };
@@ -25208,6 +26000,26 @@ function App() {
                         <span>📥</span>
                         <span>Queued ({totalQueuedCount})</span>
                       </button>
+                    )}
+                    {(activeQueueSummary?.is_running || activeQueueSummary?.stage1_worker || (Array.isArray(activeQueueSummary?.stage2_workers) && activeQueueSummary.stage2_workers.length > 0) || Number(activeQueueSummary?.stage2_in_progress || 0) > 0 || Number(activeQueueSummary?.stage2_queued || 0) > 0) && (
+                      <React.Fragment>
+                        <button
+                          type="button"
+                          onClick={() => openMonitorPage(activeQueueSummary?.stage1_worker?.lane || 'slot_1', 'batting_order')}
+                          title="Stage-1 GPU ID Worker — Click to open Batting Order & Pipeline"
+                          className="rounded-xl border border-cyan-500/60 bg-cyan-950/75 hover:bg-cyan-900/80 text-cyan-200 px-2 py-1 text-[10.5px] font-mono font-bold shrink-0 transition"
+                        >
+                          ⚡ ID Worker
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => openMonitorPage('slot_polish_1', 'batting_order')}
+                          title="Stage-2 CPU Pre-Grade Workers — Click to open Batting Order & Pipeline"
+                          className="rounded-xl border border-violet-500/60 bg-violet-950/75 hover:bg-violet-900/80 text-violet-200 px-2 py-1 text-[10.5px] font-mono font-bold shrink-0 transition"
+                        >
+                          📐 Grade Workers ({Math.max(2, Array.isArray(activeQueueSummary?.stage2_workers) ? activeQueueSummary.stage2_workers.length : 2)})
+                        </button>
+                      </React.Fragment>
                     )}
                   </React.Fragment>
                 );
@@ -26586,6 +27398,8 @@ function App() {
                       onToggleReviewFocus={handleToggleStagingReviewFocus}
                       onUnassignedCountChange={setStagingUnassignedCount}
                       onQueueSummaryChange={setActiveQueueSummary}
+                      pendingEditScopeBatch={pendingEditScopeBatch}
+                      onClearPendingEditScopeBatch={() => setPendingEditScopeBatch('')}
                       onTriggerIngest={(extraScopePayload) => triggerJob('ingest_inventory', `Batch Scan Processing (${selectedIncomingBatch})`, 'scan_ingest', {
                         batch_names: selectedIncomingBatch === 'ALL' ? [] : [selectedIncomingBatch],
                         fan_out_all_batches: selectedIncomingBatch === 'ALL',
@@ -26903,6 +27717,14 @@ function App() {
                             <button onClick={() => setBatchSelectedSkus(nonBaseBatchSkus)} className="px-2 py-0.5 rounded-lg bg-violet-950/80 hover:bg-violet-900 border border-violet-700 text-violet-200 text-[10.5px] font-semibold">✨ Non-Base ({nonBaseBatchSkus.length})</button>
                             <button onClick={() => setBatchSelectedSkus(below190Skus)} className="px-2 py-0.5 rounded-lg bg-amber-950/80 hover:bg-amber-900 border border-amber-800 text-amber-200 text-[10.5px] font-semibold">⚠️ &lt;185 ({below190Skus.length})</button>
                             <button onClick={() => setBatchSelectedSkus([])} className="px-2 py-0.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-[10.5px] text-slate-300">⬜ Clear ({batchSelectedSkus.length})</button>
+                            <button
+                              type="button"
+                              onClick={batchCols.resetAllColumns}
+                              title="Reset batch table column widths to defaults"
+                              className="px-2 py-0.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-[10.5px] font-semibold text-slate-300"
+                            >
+                              ↔ Reset Widths
+                            </button>
                             <label className="flex items-center gap-1 text-[10.5px] text-slate-400 ml-1 cursor-pointer" title="Move _F/_B/_C images to _My_Collection and archive raw PDFs on Commit">
                               <input type="checkbox" checked={batchMoveAndArchive} onChange={(e) => setBatchMoveAndArchive(e.target.checked)} />
                               Archive PDFs on Commit
@@ -26943,24 +27765,31 @@ function App() {
 
                         {/* BATCH CARDS TABLE WITH CONFIDENCE SCORE / TIER, INLINE EDITING & PER-ROW DELETE */}
                         <div className="flex-1 min-h-0 overflow-auto border border-slate-800 rounded-xl">
-                          <table className="w-full text-left text-xs whitespace-nowrap">
+                          <table
+                            className="text-left text-xs whitespace-nowrap"
+                            style={{
+                              tableLayout: 'fixed',
+                              width: `${Object.entries(batchCols.widths).reduce((acc, [k, w]) => (k === 'batch' && !isAllBatchesView ? acc : acc + w), 0)}px`,
+                              minWidth: '100%',
+                            }}
+                          >
                             <thead className="bg-slate-950 text-slate-400 sticky top-0 z-10">
                               <tr>
-                                <th className="p-2">Sel</th>
-                                <th className="p-2">SKU</th>
-                                {isAllBatchesView && <th className="p-2">Batch</th>}
-                                <th className="p-2">OCR Score / Tier</th>
-                                <th className="p-2">Visual Conf.</th>
-                                <th className="p-2">Review</th>
-                                <th className="p-2">Set</th>
-                                <th className="p-2">Subset / Parallel</th>
-                                <th className="p-2">Card #</th>
-                                <th className="p-2">Player</th>
-                                <th className="p-2">Team</th>
-                                <th className="p-2">Print Run</th>
-                                <th className="p-2">Est PSA / BGS</th>
-                                <th className="p-2">Grading Notes</th>
-                                <th className="p-2 text-right">Del</th>
+                                <ResizableTh colKey="sel" widths={batchCols.widths} onStartResize={batchCols.startResize} onResetCol={batchCols.resetColumn} className="p-2">Sel</ResizableTh>
+                                <ResizableTh colKey="sku" widths={batchCols.widths} onStartResize={batchCols.startResize} onResetCol={batchCols.resetColumn} className="p-2">SKU</ResizableTh>
+                                {isAllBatchesView && <ResizableTh colKey="batch" widths={batchCols.widths} onStartResize={batchCols.startResize} onResetCol={batchCols.resetColumn} className="p-2">Batch</ResizableTh>}
+                                <ResizableTh colKey="ocr" widths={batchCols.widths} onStartResize={batchCols.startResize} onResetCol={batchCols.resetColumn} className="p-2">OCR Score / Tier</ResizableTh>
+                                <ResizableTh colKey="visual" widths={batchCols.widths} onStartResize={batchCols.startResize} onResetCol={batchCols.resetColumn} className="p-2">Visual Conf.</ResizableTh>
+                                <ResizableTh colKey="review" widths={batchCols.widths} onStartResize={batchCols.startResize} onResetCol={batchCols.resetColumn} className="p-2">Review</ResizableTh>
+                                <ResizableTh colKey="set" widths={batchCols.widths} onStartResize={batchCols.startResize} onResetCol={batchCols.resetColumn} className="p-2">Set</ResizableTh>
+                                <ResizableTh colKey="subset" widths={batchCols.widths} onStartResize={batchCols.startResize} onResetCol={batchCols.resetColumn} className="p-2">Subset / Parallel</ResizableTh>
+                                <ResizableTh colKey="card_num" widths={batchCols.widths} onStartResize={batchCols.startResize} onResetCol={batchCols.resetColumn} className="p-2">Card #</ResizableTh>
+                                <ResizableTh colKey="player" widths={batchCols.widths} onStartResize={batchCols.startResize} onResetCol={batchCols.resetColumn} className="p-2">Player</ResizableTh>
+                                <ResizableTh colKey="team" widths={batchCols.widths} onStartResize={batchCols.startResize} onResetCol={batchCols.resetColumn} className="p-2">Team</ResizableTh>
+                                <ResizableTh colKey="print_run" widths={batchCols.widths} onStartResize={batchCols.startResize} onResetCol={batchCols.resetColumn} className="p-2">Print Run</ResizableTh>
+                                <ResizableTh colKey="grade" widths={batchCols.widths} onStartResize={batchCols.startResize} onResetCol={batchCols.resetColumn} className="p-2">Est PSA / BGS</ResizableTh>
+                                <ResizableTh colKey="notes" widths={batchCols.widths} onStartResize={batchCols.startResize} onResetCol={batchCols.resetColumn} className="p-2">Grading Notes</ResizableTh>
+                                <ResizableTh colKey="del" widths={batchCols.widths} onStartResize={batchCols.startResize} onResetCol={batchCols.resetColumn} className="p-2 text-right">Del</ResizableTh>
                               </tr>
                             </thead>
                             <tbody className="divide-y divide-slate-800/80">
@@ -27005,26 +27834,26 @@ function App() {
                                         <option value="True">🚩 True</option>
                                       </select>
                                     </td>
-                                    <td className="p-1.5"><input value={c.Set || ''} onChange={(e) => updateBatchRowInline(c.SKU, 'Set', e.target.value)} className="w-36 bg-transparent hover:bg-slate-950 border border-transparent focus:border-slate-700 rounded px-1 py-0.5" /></td>
-                                    <td className="p-1.5">
+                                    <td className="p-1.5 overflow-hidden"><input value={c.Set || ''} onChange={(e) => updateBatchRowInline(c.SKU, 'Set', e.target.value)} className="w-full bg-transparent hover:bg-slate-950 border border-transparent focus:border-slate-700 rounded px-1 py-0.5" /></td>
+                                    <td className="p-1.5 overflow-hidden">
                                       <BatchRowParallelCell
                                         card={c}
                                         onSelectParallel={(canonSub, prVal) => updateBatchRowParallelSelect(c.SKU, canonSub, prVal)}
                                         onChangeParallelText={(txt) => updateBatchRowInline(c.SKU, 'Subset_Parallel', txt)}
                                       />
                                     </td>
-                                    <td className="p-1.5"><input value={c.Card_Number || ''} onChange={(e) => updateBatchRowInline(c.SKU, 'Card_Number', e.target.value)} className="w-16 bg-transparent hover:bg-slate-950 border border-transparent focus:border-slate-700 rounded px-1 py-0.5 font-mono" /></td>
-                                    <td className="p-1.5"><input value={c.Player || ''} onChange={(e) => updateBatchRowInline(c.SKU, 'Player', e.target.value)} className="w-36 bg-transparent hover:bg-slate-950 border border-transparent focus:border-slate-700 rounded px-1 py-0.5 font-bold text-white" /></td>
-                                    <td className="p-1.5"><input value={c.Team || ''} onChange={(e) => updateBatchRowInline(c.SKU, 'Team', e.target.value)} className="w-28 bg-transparent hover:bg-slate-950 border border-transparent focus:border-slate-700 rounded px-1 py-0.5 text-slate-300" /></td>
-                                    <td className="p-1.5"><input value={c.Print_Run || ''} onChange={(e) => updateBatchRowInline(c.SKU, 'Print_Run', e.target.value)} className="w-14 bg-transparent hover:bg-slate-950 border border-transparent focus:border-slate-700 rounded px-1 py-0.5 font-mono text-amber-300" /></td>
-                                    <td className="p-1.5 font-mono text-slate-200">
+                                    <td className="p-1.5 overflow-hidden"><input value={c.Card_Number || ''} onChange={(e) => updateBatchRowInline(c.SKU, 'Card_Number', e.target.value)} className="w-full bg-transparent hover:bg-slate-950 border border-transparent focus:border-slate-700 rounded px-1 py-0.5 font-mono" /></td>
+                                    <td className="p-1.5 overflow-hidden"><input value={c.Player || ''} onChange={(e) => updateBatchRowInline(c.SKU, 'Player', e.target.value)} className="w-full bg-transparent hover:bg-slate-950 border border-transparent focus:border-slate-700 rounded px-1 py-0.5 font-bold text-white" /></td>
+                                    <td className="p-1.5 overflow-hidden"><input value={c.Team || ''} onChange={(e) => updateBatchRowInline(c.SKU, 'Team', e.target.value)} className="w-full bg-transparent hover:bg-slate-950 border border-transparent focus:border-slate-700 rounded px-1 py-0.5 text-slate-300" /></td>
+                                    <td className="p-1.5 overflow-hidden"><input value={c.Print_Run || ''} onChange={(e) => updateBatchRowInline(c.SKU, 'Print_Run', e.target.value)} className="w-full bg-transparent hover:bg-slate-950 border border-transparent focus:border-slate-700 rounded px-1 py-0.5 font-mono text-amber-300" /></td>
+                                    <td className="p-1.5 font-mono text-slate-200 overflow-hidden text-ellipsis">
                           {isCardGradedRow(c) ? (
                             <span className="px-1.5 py-0.5 rounded bg-amber-950/90 border border-amber-500/70 text-amber-200 text-[10.5px] font-bold">🏆 {formatGradedBadgeLabel(c)}</span>
                           ) : (
                             `PSA ${c.Est_PSA || '—'} / BGS ${c.Est_BGS || '—'}`
                           )}
                         </td>
-                                    <td className="p-1.5 text-[11px] text-slate-400 max-w-[240px] truncate" title={c.Grading_Notes || ''}>{c.Grading_Notes || '—'}</td>
+                                    <td className="p-1.5 text-[11px] text-slate-400 truncate" title={c.Grading_Notes || ''}>{c.Grading_Notes || '—'}</td>
                                     <td className="p-1.5 text-right">
                                       {confirmDeleteRowSku === c.SKU ? (
                                         <span className="inline-flex items-center gap-1">
@@ -28004,14 +28833,47 @@ function App() {
                         {chip.label}
                       </button>
                     ))}
+                    <button
+                      type="button"
+                      onClick={invCols.resetAllColumns}
+                      title="Reset inventory table column widths to defaults"
+                      className="ml-auto px-2.5 py-0.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-[10.5px] font-semibold text-slate-300"
+                    >
+                      ↔ Reset Widths
+                    </button>
                   </div>
                 </div>
 
                 <div className="flex-1 min-h-0 overflow-auto border border-slate-800 rounded-2xl bg-slate-900/60">
-                  <table className="w-full text-left text-xs whitespace-nowrap">
+                  <table
+                    className="text-left text-xs whitespace-nowrap"
+                    style={{
+                      tableLayout: 'fixed',
+                      width: `${Object.values(invCols.widths).reduce((acc, w) => acc + w, 0)}px`,
+                      minWidth: '100%',
+                    }}
+                  >
                     <thead className="bg-slate-950 text-slate-400 border-b border-slate-800 sticky top-0 z-10">
                       <tr>
-                        <th className="p-2">Sel</th><th className="p-2">SKU</th><th className="p-2">Status</th><th className="p-2">Hold Tag</th><th className="p-2">Set</th><th className="p-2">Subset</th><th className="p-2">Card #</th><th className="p-2">Player</th><th className="p-2">Team</th><th className="p-2">Print Run</th><th className="p-2">Attributes</th><th className="p-2">Copy</th><th className="p-2">Centering</th><th className="p-2">PSA / BGS</th><th className="p-2">Raw ($)</th><th className="p-2">Min ($)</th><th className="p-2">Sale Price ($)</th><th className="p-2">Action</th><th className="p-2">Print Label</th>
+                        <ResizableTh colKey="sel" widths={invCols.widths} onStartResize={invCols.startResize} onResetCol={invCols.resetColumn} className="p-2">Sel</ResizableTh>
+                        <ResizableTh colKey="sku" widths={invCols.widths} onStartResize={invCols.startResize} onResetCol={invCols.resetColumn} className="p-2">SKU</ResizableTh>
+                        <ResizableTh colKey="status" widths={invCols.widths} onStartResize={invCols.startResize} onResetCol={invCols.resetColumn} className="p-2">Status</ResizableTh>
+                        <ResizableTh colKey="hold" widths={invCols.widths} onStartResize={invCols.startResize} onResetCol={invCols.resetColumn} className="p-2">Hold Tag</ResizableTh>
+                        <ResizableTh colKey="set" widths={invCols.widths} onStartResize={invCols.startResize} onResetCol={invCols.resetColumn} className="p-2">Set</ResizableTh>
+                        <ResizableTh colKey="subset" widths={invCols.widths} onStartResize={invCols.startResize} onResetCol={invCols.resetColumn} className="p-2">Subset</ResizableTh>
+                        <ResizableTh colKey="card_num" widths={invCols.widths} onStartResize={invCols.startResize} onResetCol={invCols.resetColumn} className="p-2">Card #</ResizableTh>
+                        <ResizableTh colKey="player" widths={invCols.widths} onStartResize={invCols.startResize} onResetCol={invCols.resetColumn} className="p-2">Player</ResizableTh>
+                        <ResizableTh colKey="team" widths={invCols.widths} onStartResize={invCols.startResize} onResetCol={invCols.resetColumn} className="p-2">Team</ResizableTh>
+                        <ResizableTh colKey="print_run" widths={invCols.widths} onStartResize={invCols.startResize} onResetCol={invCols.resetColumn} className="p-2">Print Run</ResizableTh>
+                        <ResizableTh colKey="attrs" widths={invCols.widths} onStartResize={invCols.startResize} onResetCol={invCols.resetColumn} className="p-2">Attributes</ResizableTh>
+                        <ResizableTh colKey="copy" widths={invCols.widths} onStartResize={invCols.startResize} onResetCol={invCols.resetColumn} className="p-2">Copy</ResizableTh>
+                        <ResizableTh colKey="centering" widths={invCols.widths} onStartResize={invCols.startResize} onResetCol={invCols.resetColumn} className="p-2">Centering</ResizableTh>
+                        <ResizableTh colKey="grade" widths={invCols.widths} onStartResize={invCols.startResize} onResetCol={invCols.resetColumn} className="p-2">PSA / BGS</ResizableTh>
+                        <ResizableTh colKey="raw" widths={invCols.widths} onStartResize={invCols.startResize} onResetCol={invCols.resetColumn} className="p-2">Raw ($)</ResizableTh>
+                        <ResizableTh colKey="min" widths={invCols.widths} onStartResize={invCols.startResize} onResetCol={invCols.resetColumn} className="p-2">Min ($)</ResizableTh>
+                        <ResizableTh colKey="sale" widths={invCols.widths} onStartResize={invCols.startResize} onResetCol={invCols.resetColumn} className="p-2">Sale Price ($)</ResizableTh>
+                        <ResizableTh colKey="action" widths={invCols.widths} onStartResize={invCols.startResize} onResetCol={invCols.resetColumn} className="p-2">Action</ResizableTh>
+                        <ResizableTh colKey="print_label" widths={invCols.widths} onStartResize={invCols.startResize} onResetCol={invCols.resetColumn} className="p-2">Print Label</ResizableTh>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-800/70">
@@ -28043,12 +28905,12 @@ function App() {
                                 <option>For Sale</option><option>Make Me an Offer</option><option>Personal Collection (PC)</option>
                               </select>
                             </td>
-                            <td className="p-1.5"><input value={card.Set || ''} onChange={(e) => updateInventoryRowInline(card.SKU, 'Set', e.target.value)} className="w-40 bg-transparent hover:bg-slate-950 border border-transparent focus:border-slate-700 rounded px-1 py-0.5" /></td>
-                            <td className="p-1.5"><input value={card.Subset || ''} onChange={(e) => updateInventoryRowInline(card.SKU, 'Subset', e.target.value)} className="w-32 bg-transparent hover:bg-slate-950 border border-transparent focus:border-slate-700 rounded px-1 py-0.5 font-semibold text-white" /></td>
-                            <td className="p-1.5"><input value={card['Card Number'] || ''} onChange={(e) => updateInventoryRowInline(card.SKU, 'Card Number', e.target.value)} className="w-16 bg-transparent hover:bg-slate-950 border border-transparent focus:border-slate-700 rounded px-1 py-0.5 font-mono" /></td>
-                            <td className="p-1.5"><input value={card.Player || ''} onChange={(e) => updateInventoryRowInline(card.SKU, 'Player', e.target.value)} className="w-36 bg-transparent hover:bg-slate-950 border border-transparent focus:border-slate-700 rounded px-1 py-0.5 font-bold text-white" /></td>
-                            <td className="p-1.5"><input value={card.Team || ''} onChange={(e) => updateInventoryRowInline(card.SKU, 'Team', e.target.value)} className="w-28 bg-transparent hover:bg-slate-950 border border-transparent focus:border-slate-700 rounded px-1 py-0.5 text-slate-300" /></td>
-                            <td className="p-1.5"><input value={card['Print Run'] || ''} onChange={(e) => updateInventoryRowInline(card.SKU, 'Print Run', e.target.value)} className="w-14 bg-transparent hover:bg-slate-950 border border-transparent focus:border-slate-700 rounded px-1 py-0.5 font-mono text-amber-300" /></td>
+                            <td className="p-1.5 overflow-hidden"><input value={card.Set || ''} onChange={(e) => updateInventoryRowInline(card.SKU, 'Set', e.target.value)} className="w-full bg-transparent hover:bg-slate-950 border border-transparent focus:border-slate-700 rounded px-1 py-0.5" /></td>
+                            <td className="p-1.5 overflow-hidden"><input value={card.Subset || ''} onChange={(e) => updateInventoryRowInline(card.SKU, 'Subset', e.target.value)} className="w-full bg-transparent hover:bg-slate-950 border border-transparent focus:border-slate-700 rounded px-1 py-0.5 font-semibold text-white" /></td>
+                            <td className="p-1.5 overflow-hidden"><input value={card['Card Number'] || ''} onChange={(e) => updateInventoryRowInline(card.SKU, 'Card Number', e.target.value)} className="w-full bg-transparent hover:bg-slate-950 border border-transparent focus:border-slate-700 rounded px-1 py-0.5 font-mono" /></td>
+                            <td className="p-1.5 overflow-hidden"><input value={card.Player || ''} onChange={(e) => updateInventoryRowInline(card.SKU, 'Player', e.target.value)} className="w-full bg-transparent hover:bg-slate-950 border border-transparent focus:border-slate-700 rounded px-1 py-0.5 font-bold text-white" /></td>
+                            <td className="p-1.5 overflow-hidden"><input value={card.Team || ''} onChange={(e) => updateInventoryRowInline(card.SKU, 'Team', e.target.value)} className="w-full bg-transparent hover:bg-slate-950 border border-transparent focus:border-slate-700 rounded px-1 py-0.5 text-slate-300" /></td>
+                            <td className="p-1.5 overflow-hidden"><input value={card['Print Run'] || ''} onChange={(e) => updateInventoryRowInline(card.SKU, 'Print Run', e.target.value)} className="w-full bg-transparent hover:bg-slate-950 border border-transparent focus:border-slate-700 rounded px-1 py-0.5 font-mono text-amber-300" /></td>
                             <td className="p-1.5"><AttributeBadges attributesStr={card.Attributes} glossary={chkData.glossary} /></td>
                             <td className="p-1.5 font-mono text-slate-400">#{card.Copy_Number || '1'}</td>
                             <td className="p-1.5 font-mono text-[11px] text-slate-400">{card.Centering_LR || '—'}</td>

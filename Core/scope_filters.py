@@ -18,6 +18,7 @@ Implements Shared Contract #2:
 from collections import OrderedDict, defaultdict
 from dataclasses import dataclass
 from datetime import datetime
+import hashlib
 import json
 from pathlib import Path
 import re
@@ -198,7 +199,40 @@ _ORIG_CFG_CHECKLIST_PATH = _cfg.CHECKLIST_PATH
 _INDEX_CACHE_LOCK = threading.RLock()
 _FILE_INDEX_CACHE: OrderedDict[tuple[str, int, int], "_CompiledChecklistIndex"] = OrderedDict()
 _DF_INDEX_CACHE: OrderedDict[tuple[Any, ...], "_CompiledChecklistIndex"] = OrderedDict()
+_SUBSET_CANON_CACHE: OrderedDict[tuple[str, str], str] = OrderedDict()
+_SET_CANON_CACHE: OrderedDict[str, str] = OrderedDict()
+_COMPILED_RULES_CACHE: OrderedDict[tuple[Any, ...], dict[str, "_CompiledSetRule"]] = OrderedDict()
 _PRESET_LOCK = threading.RLock()
+
+
+def _fast_canonical_set_key(set_name: Any) -> str:
+    raw = str(set_name or "").strip()
+    if not raw:
+        return ""
+    cached = _SET_CANON_CACHE.get(raw)
+    if cached is not None:
+        return cached
+    val = canonical_set_key(raw)
+    with _INDEX_CACHE_LOCK:
+        _SET_CANON_CACHE[raw] = val
+        if len(_SET_CANON_CACHE) > 8192:
+            _SET_CANON_CACHE.popitem(last=False)
+    return val
+
+
+def _fast_canonical_subset_key(sub_str: Any, set_name: str = "", set_key: str = "") -> str:
+    raw = str(sub_str or "").strip()
+    sk = set_key or _fast_canonical_set_key(set_name)
+    ck = (raw, sk)
+    cached = _SUBSET_CANON_CACHE.get(ck)
+    if cached is not None:
+        return cached
+    val = canonical_subset_key(raw, set_name)
+    with _INDEX_CACHE_LOCK:
+        _SUBSET_CANON_CACHE[ck] = val
+        if len(_SUBSET_CANON_CACHE) > 65536:
+            _SUBSET_CANON_CACHE.popitem(last=False)
+    return val
 
 
 def _get_taxonomy_parallel_token_re() -> re.Pattern[str]:
@@ -506,6 +540,8 @@ def normalize_scope_filters(
 
         inc_subs = _clean_str_list(item.get("include_subsets") or item.get("includeSubsets"))
         exc_subs = _clean_str_list(item.get("exclude_subsets") or item.get("excludeSubsets"))
+        inc_skw = _clean_str_list(item.get("include_subset_keywords") or item.get("includeSubsetKeywords"))
+        exc_skw = _clean_str_list(item.get("exclude_subset_keywords") or item.get("excludeSubsetKeywords"))
         inc_pars = _clean_str_list(item.get("include_parallels") or item.get("includeParallels"))
         exc_pars = _clean_str_list(item.get("exclude_parallels") or item.get("excludeParallels"))
         inc_pkw = _clean_str_list(item.get("include_parallel_keywords") or item.get("includeParallelKeywords"))
@@ -516,7 +552,7 @@ def normalize_scope_filters(
         exc_attrs = [a.upper() for a in _clean_str_list(item.get("exclude_attributes") or item.get("excludeAttributes"))]
 
         has_any_subfilter = any(
-            (inc_subs, exc_subs, inc_pars, exc_pars, inc_pkw, exc_pkw, inc_types, exc_types, inc_attrs, exc_attrs)
+            (inc_subs, exc_subs, inc_skw, exc_skw, inc_pars, exc_pars, inc_pkw, exc_pkw, inc_types, exc_types, inc_attrs, exc_attrs)
         )
         raw_mode = str(item.get("mode") or "").strip().lower()
         if raw_mode == "all" or not has_any_subfilter:
@@ -538,6 +574,10 @@ def normalize_scope_filters(
             "include_attributes": inc_attrs,
             "exclude_attributes": exc_attrs,
         }
+        if inc_skw:
+            rule_obj["include_subset_keywords"] = inc_skw
+        if exc_skw:
+            rule_obj["exclude_subset_keywords"] = exc_skw
 
         if sk in normalized_by_set_key:
             # Merge duplicate rules targeting the same canonical set cleanly
@@ -550,6 +590,8 @@ def normalize_scope_filters(
                     "exclude_card_types", "include_attributes", "exclude_attributes",
                 ):
                     prev[k_lst] = []
+                prev.pop("include_subset_keywords", None)
+                prev.pop("exclude_subset_keywords", None)
             else:
                 for k_lst in (
                     "include_subsets", "exclude_subsets", "include_parallels", "exclude_parallels",
@@ -557,6 +599,10 @@ def normalize_scope_filters(
                     "exclude_card_types", "include_attributes", "exclude_attributes",
                 ):
                     prev[k_lst] = _clean_str_list(list(prev[k_lst]) + list(rule_obj[k_lst]))
+                for k_opt in ("include_subset_keywords", "exclude_subset_keywords"):
+                    merged_opt = _clean_str_list(list(prev.get(k_opt, [])) + list(rule_obj.get(k_opt, [])))
+                    if merged_opt:
+                        prev[k_opt] = merged_opt
         else:
             normalized_by_set_key[sk] = rule_obj
 
@@ -632,6 +678,8 @@ class _CompiledSetRule:
     exc_sub_canons: frozenset[str]
     inc_par_canons: frozenset[str]
     exc_par_canons: frozenset[str]
+    inc_sub_kws: tuple[str, ...]
+    exc_sub_kws: tuple[str, ...]
     inc_par_kws: tuple[str, ...]
     exc_par_kws: tuple[str, ...]
     has_union_selector: bool
@@ -641,18 +689,72 @@ class _CompiledSetRule:
     exc_attrs: frozenset[str]
 
 
+def _rules_cache_signature(norm_rules: list[dict[str, Any]]) -> tuple[Any, ...]:
+    sig_items: list[tuple[Any, ...]] = []
+    for r in norm_rules:
+        if not isinstance(r, dict):
+            continue
+        sig_items.append(
+            (
+                str(r.get("set") or ""),
+                str(r.get("mode") or ""),
+                tuple(r.get("include_subsets") or ()),
+                tuple(r.get("exclude_subsets") or ()),
+                tuple(r.get("include_subset_keywords") or ()),
+                tuple(r.get("exclude_subset_keywords") or ()),
+                tuple(r.get("include_parallels") or ()),
+                tuple(r.get("exclude_parallels") or ()),
+                tuple(r.get("include_parallel_keywords") or ()),
+                tuple(r.get("exclude_parallel_keywords") or ()),
+                tuple(r.get("include_card_types") or ()),
+                tuple(r.get("exclude_card_types") or ()),
+                tuple(r.get("include_attributes") or ()),
+                tuple(r.get("exclude_attributes") or ()),
+            )
+        )
+    return tuple(sig_items)
+
+
+def compute_scope_hash(
+    scope_filters: Any = None,
+    locked_set: Optional[str] = None,
+    locked_subset: Optional[str] = None,
+) -> str:
+    """Returns a deterministic SHA-1 hex digest for `(scope_filters, locked_set, locked_subset)`."""
+    norm_rules = normalize_scope_filters(
+        scope_filters=scope_filters,
+        locked_set=locked_set,
+        locked_subset=locked_subset,
+    )
+    if not norm_rules:
+        return "unscoped"
+    raw = json.dumps(norm_rules, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    return hashlib.sha1(raw).hexdigest()[:16]
+
+
 def _compile_rules_map(norm_rules: list[dict[str, Any]]) -> dict[str, _CompiledSetRule]:
+    if not norm_rules:
+        return {}
+    sig = _rules_cache_signature(norm_rules)
+    with _INDEX_CACHE_LOCK:
+        cached = _COMPILED_RULES_CACHE.get(sig)
+        if cached is not None:
+            _COMPILED_RULES_CACHE.move_to_end(sig)
+            return cached
+
     compiled: dict[str, _CompiledSetRule] = {}
     for r in norm_rules:
         s_name = r["set"]
-        sk = canonical_set_key(s_name)
+        sk = _fast_canonical_set_key(s_name)
         if not sk:
             continue
         is_all = r.get("mode") == "all"
-        inc_subs = frozenset(canonical_subset_key(x, s_name) for x in r.get("include_subsets", []) if str(x).strip())
-        exc_subs = frozenset(canonical_subset_key(x, s_name) for x in r.get("exclude_subsets", []) if str(x).strip())
-        inc_pars = frozenset(canonical_subset_key(x, s_name) for x in r.get("include_parallels", []) if str(x).strip())
-        exc_pars = frozenset(canonical_subset_key(x, s_name) for x in r.get("exclude_parallels", []) if str(x).strip())
+        inc_subs = frozenset(_fast_canonical_subset_key(x, s_name, sk) for x in r.get("include_subsets", []) if str(x).strip())
+        exc_subs = frozenset(_fast_canonical_subset_key(x, s_name, sk) for x in r.get("exclude_subsets", []) if str(x).strip())
+        inc_pars = frozenset(_fast_canonical_subset_key(x, s_name, sk) for x in r.get("include_parallels", []) if str(x).strip())
+        exc_pars = frozenset(_fast_canonical_subset_key(x, s_name, sk) for x in r.get("exclude_parallels", []) if str(x).strip())
+        inc_skw = tuple(str(x).strip().lower() for x in r.get("include_subset_keywords", []) if str(x).strip())
+        exc_skw = tuple(str(x).strip().lower() for x in r.get("exclude_subset_keywords", []) if str(x).strip())
         inc_pkw = tuple(str(x).strip().lower() for x in r.get("include_parallel_keywords", []) if str(x).strip())
         exc_pkw = tuple(str(x).strip().lower() for x in r.get("exclude_parallel_keywords", []) if str(x).strip())
         inc_tmask = _types_to_bitmask(r.get("include_card_types", []))
@@ -668,14 +770,21 @@ def _compile_rules_map(norm_rules: list[dict[str, Any]]) -> dict[str, _CompiledS
             exc_sub_canons=exc_subs,
             inc_par_canons=inc_pars,
             exc_par_canons=exc_pars,
+            inc_sub_kws=inc_skw,
+            exc_sub_kws=exc_skw,
             inc_par_kws=inc_pkw,
             exc_par_kws=exc_pkw,
-            has_union_selector=bool(inc_subs or inc_pars or inc_pkw),
+            has_union_selector=bool(inc_subs or inc_pars or inc_skw or inc_pkw),
             inc_type_mask=inc_tmask,
             exc_type_mask=exc_tmask,
             inc_attrs=inc_a,
             exc_attrs=exc_a,
         )
+    with _INDEX_CACHE_LOCK:
+        _COMPILED_RULES_CACHE[sig] = compiled
+        _COMPILED_RULES_CACHE.move_to_end(sig)
+        while len(_COMPILED_RULES_CACHE) > 256:
+            _COMPILED_RULES_CACHE.popitem(last=False)
     return compiled
 
 
@@ -826,16 +935,22 @@ def _match_group_against_rule(grp: _IndexedGroupEntry, rule: _CompiledSetRule) -
         return False
     if rule.exc_par_canons and grp.par_canon and (grp.par_canon in rule.exc_par_canons or grp.eff_sub_canon in rule.exc_par_canons):
         return False
+    if rule.exc_sub_kws and any(kw in grp.sub_par_lower for kw in rule.exc_sub_kws):
+        return False
     if rule.exc_par_kws and any(kw in grp.sub_par_lower for kw in rule.exc_par_kws):
         return False
     if rule.exc_attrs and (grp.attr_tokens & rule.exc_attrs):
         return False
 
-    # 2. Union selector: (include_subsets ∪ include_parallels ∪ include_parallel_keywords)
+    # 2. Union selector: (include_subsets ∪ include_subset_keywords ∪ include_parallels ∪ include_parallel_keywords)
     if rule.has_union_selector:
         matched_union = False
         if rule.inc_sub_canons and grp.eff_sub_canon in rule.inc_sub_canons:
             matched_union = True
+        if not matched_union and rule.inc_sub_kws:
+            raw_sub_low = grp.raw_subset.lower()
+            if any(kw in raw_sub_low for kw in rule.inc_sub_kws):
+                matched_union = True
         if not matched_union and rule.inc_par_canons:
             if grp.par_canon and grp.par_canon in rule.inc_par_canons:
                 matched_union = True
@@ -948,6 +1063,81 @@ def is_set_allowed_by_scope(
     return sk in allowed_keys
 
 
+def _is_subset_allowed_by_compiled_rule(
+    rule: _CompiledSetRule,
+    set_name: str,
+    subset_name: Optional[str],
+    *,
+    parallel: str = "",
+    attributes: str = "",
+    print_run: str = "",
+    known_insert_roots: Optional[set[str]] = None,
+) -> bool:
+    if subset_name is None or rule.is_all:
+        return True
+
+    sub_clean = _normalize_set_str(subset_name) or "Base"
+    par_clean = _normalize_set_str(parallel)
+    if par_clean.lower() in ("none", "nan", "null", "n/a", "base", "base set"):
+        par_clean = ""
+
+    # Ultra-fast O(1) frozenset short-circuit when no card_type/attribute/exclude filters are active
+    if (
+        not par_clean
+        and not rule.exc_type_mask
+        and not rule.inc_type_mask
+        and not rule.exc_attrs
+        and not rule.inc_attrs
+        and not rule.exc_sub_canons
+        and not rule.exc_par_canons
+        and not rule.exc_sub_kws
+        and not rule.exc_par_kws
+        and not rule.inc_sub_kws
+        and not rule.inc_par_kws
+    ):
+        eff_canon_fast = _fast_canonical_subset_key(sub_clean, set_name, rule.set_key)
+        if eff_canon_fast in rule.inc_sub_canons:
+            return True
+
+    root_sub, par_qual, is_base_root = decompose_checklist_subset_and_parallel(
+        sub_clean, par_clean, known_insert_roots=known_insert_roots
+    )
+    c_types = frozenset(
+        classify_checklist_row_card_types(
+            sub_clean, attributes, print_run, par_clean, known_insert_roots=known_insert_roots
+        )
+    )
+    eff_sub_str = (par_clean if is_base_root else f"{root_sub} - {par_clean}") if par_clean else sub_clean
+    grp = _IndexedGroupEntry(
+        set_name=_normalize_set_str(set_name),
+        set_key=rule.set_key,
+        raw_subset=sub_clean,
+        raw_parallel=par_clean,
+        root_subset=root_sub,
+        par_qual=par_qual,
+        eff_sub_canon=_fast_canonical_subset_key(eff_sub_str, set_name, rule.set_key),
+        root_sub_canon=_fast_canonical_subset_key(root_sub, set_name, rule.set_key),
+        par_canon=_fast_canonical_subset_key(par_qual, set_name, rule.set_key) if par_qual else "",
+        sub_par_lower=f"{sub_clean} {par_clean}".strip().lower(),
+        par_lower=(par_qual or (sub_clean if "Parallel" in c_types else "")).strip().lower(),
+        type_mask=_types_to_bitmask(c_types),
+        card_types=c_types,
+        attr_tokens=_extract_attr_tokens(attributes),
+        row_count=1,
+        row_indices=np.empty(0, dtype=np.int64),
+    )
+    if _match_group_against_rule(grp, rule):
+        return True
+    if looks_like_truncated_filename_subset(sub_clean):
+        dk = _fast_canonical_subset_key(sub_clean, set_name, rule.set_key)
+        if len(dk) >= 12:
+            if any(c.startswith(dk) for c in rule.exc_sub_canons):
+                return False
+            if any(c.startswith(dk) for c in (rule.inc_sub_canons | rule.inc_par_canons)):
+                return True
+    return False
+
+
 def is_set_subset_allowed_by_scope(
     set_name: str,
     subset_name: Optional[str] = None,
@@ -979,7 +1169,7 @@ def is_set_subset_allowed_by_scope(
     if not norm_rules:
         return True
 
-    sk = canonical_set_key(set_name)
+    sk = _fast_canonical_set_key(set_name)
     if not sk:
         return False
 
@@ -987,54 +1177,15 @@ def is_set_subset_allowed_by_scope(
     rule = rules_map.get(sk)
     if rule is None:
         return False
-    if subset_name is None or rule.is_all:
-        return True
-
-    sub_clean = _normalize_set_str(subset_name) or "Base"
-    par_clean = _normalize_set_str(parallel)
-    if par_clean.lower() in ("none", "nan", "null", "n/a", "base", "base set"):
-        par_clean = ""
-
-    root_sub, par_qual, is_base_root = decompose_checklist_subset_and_parallel(
-        sub_clean, par_clean, known_insert_roots=known_insert_roots
+    return _is_subset_allowed_by_compiled_rule(
+        rule,
+        set_name,
+        subset_name,
+        parallel=parallel,
+        attributes=attributes,
+        print_run=print_run,
+        known_insert_roots=known_insert_roots,
     )
-    c_types = frozenset(
-        classify_checklist_row_card_types(
-            sub_clean, attributes, print_run, par_clean, known_insert_roots=known_insert_roots
-        )
-    )
-    eff_sub_str = (par_clean if is_base_root else f"{root_sub} - {par_clean}") if par_clean else sub_clean
-    grp = _IndexedGroupEntry(
-        set_name=_normalize_set_str(set_name),
-        set_key=sk,
-        raw_subset=sub_clean,
-        raw_parallel=par_clean,
-        root_subset=root_sub,
-        par_qual=par_qual,
-        eff_sub_canon=canonical_subset_key(eff_sub_str, set_name),
-        root_sub_canon=canonical_subset_key(root_sub, set_name),
-        par_canon=canonical_subset_key(par_qual, set_name) if par_qual else "",
-        sub_par_lower=f"{sub_clean} {par_clean}".strip().lower(),
-        par_lower=(par_qual or (sub_clean if "Parallel" in c_types else "")).strip().lower(),
-        type_mask=_types_to_bitmask(c_types),
-        card_types=c_types,
-        attr_tokens=_extract_attr_tokens(attributes),
-        row_count=1,
-        row_indices=np.empty(0, dtype=np.int64),
-    )
-    if _match_group_against_rule(grp, rule):
-        return True
-    # Truncated `[Subset]` disk filenames (sanitized subset cut at 42 chars, e.g.
-    # `1991_Topps_Baseball_35th_Anniversary_(Seri`): allow if the truncated canon is a strict
-    # prefix of an explicitly included subset/parallel and not a prefix of an excluded one.
-    if looks_like_truncated_filename_subset(sub_clean):
-        dk = canonical_subset_key(sub_clean, set_name)
-        if len(dk) >= 12:
-            if any(c.startswith(dk) for c in rule.exc_sub_canons):
-                return False
-            if any(c.startswith(dk) for c in (rule.inc_sub_canons | rule.inc_par_canons)):
-                return True
-    return False
 
 
 # ==============================================================================
@@ -1168,42 +1319,80 @@ def compile_scoped_checklist(
         scoped_pmap: dict[Any, list[str]] = {}
         per_set_counts: dict[str, int] = {r["set"]: 0 for r in norm_rules}
 
-        for row_pos, (_, row) in enumerate(df.iterrows()):
-            s_val = _normalize_set_str(row.get("Set", ""))
-            sk = canonical_set_key(s_val)
-            rule = rules_map.get(sk)
-            if rule is None:
-                continue
-            cn_val = str(row.get("Card Number", "")).strip()
-            n_cn = str(row.get("norm_cnum") or norm(cn_val))
-            plr_val = str(row.get("Player", "")).strip()
-            n_plr = str(row.get("norm_player") or norm(plr_val))
-            attr_val = str(row.get("Attributes", "")).strip()
-            pk_norm = (s_val, n_cn, n_plr)
-            pk_raw = (s_val, cn_val, plr_val)
-            cand_subs = parallels_map.get(pk_norm) or parallels_map.get(pk_raw) or [str(row.get("Subset", "Base"))]
+        # Vectorized `.isin(frozenset)` pre-filter on `Set` eliminates out-of-scope sets in C speed
+        allowed_set_keys = frozenset(rules_map.keys())
+        if "Set" in df.columns:
+            set_series = df["Set"].astype(str)
+            unique_sets = set_series.unique()
+            matching_raw_sets = frozenset(
+                s_u for s_u in unique_sets if _fast_canonical_set_key(_normalize_set_str(s_u)) in allowed_set_keys
+            )
+            set_mask = set_series.isin(matching_raw_sets).to_numpy()
+            cand_positions = np.flatnonzero(set_mask)
+        else:
+            cand_positions = np.arange(len(df), dtype=np.int64)
 
-            allowed_subs: list[str] = []
-            for sub_c in cand_subs:
-                pr_c = (
-                    pr_lookup.get((s_val, sub_c, n_cn))
-                    or pr_lookup.get((s_val, sub_c, cn_val))
-                    or (str(row.get("Print Run", "")) if sub_c == row.get("Subset") else "")
-                )
-                if is_set_subset_allowed_by_scope(
-                    s_val, sub_c, norm_rules, attributes=attr_val, print_run=pr_c
-                ):
-                    allowed_subs.append(sub_c)
+        if cand_positions.size > 0:
+            sub_df = df.iloc[cand_positions]
+            s_vals = sub_df["Set"].astype(str).tolist() if "Set" in sub_df.columns else [""] * len(sub_df)
+            cn_vals = sub_df["Card Number"].astype(str).tolist() if "Card Number" in sub_df.columns else [""] * len(sub_df)
+            ncn_vals = sub_df["norm_cnum"].astype(str).tolist() if "norm_cnum" in sub_df.columns else [None] * len(sub_df)
+            plr_vals = sub_df["Player"].astype(str).tolist() if "Player" in sub_df.columns else [""] * len(sub_df)
+            nplr_vals = sub_df["norm_player"].astype(str).tolist() if "norm_player" in sub_df.columns else [None] * len(sub_df)
+            attr_vals = sub_df["Attributes"].astype(str).tolist() if "Attributes" in sub_df.columns else [""] * len(sub_df)
+            sub_vals = sub_df["Subset"].astype(str).tolist() if "Subset" in sub_df.columns else ["Base"] * len(sub_df)
+            pr_vals = sub_df["Print Run"].astype(str).tolist() if "Print Run" in sub_df.columns else [""] * len(sub_df)
 
-            if allowed_subs:
-                kept_indices.append(row_pos)
-                scoped_pmap[pk_norm] = allowed_subs
-                if pk_raw != pk_norm:
-                    scoped_pmap[pk_raw] = allowed_subs
-                cur_sub = str(row.get("Subset", "Base"))
-                if cur_sub not in allowed_subs:
-                    updated_subsets[row_pos] = allowed_subs[0]
-                per_set_counts[rule.set_name] = per_set_counts.get(rule.set_name, 0) + 1
+            decision_memo: dict[tuple[str, str, str, str], bool] = {}
+
+            for orig_pos_np, s_raw, cn_raw, ncn_raw, plr_raw, nplr_raw, attr_raw, cur_sub_raw, pr_raw in zip(
+                cand_positions, s_vals, cn_vals, ncn_vals, plr_vals, nplr_vals, attr_vals, sub_vals, pr_vals
+            ):
+                row_pos = int(orig_pos_np)
+                s_val = _normalize_set_str(s_raw)
+                sk = _fast_canonical_set_key(s_val)
+                rule = rules_map.get(sk)
+                if rule is None:
+                    continue
+                cn_val = cn_raw.strip()
+                n_cn = str(ncn_raw) if ncn_raw else norm(cn_val)
+                plr_val = plr_raw.strip()
+                n_plr = str(nplr_raw) if nplr_raw else norm(plr_val)
+                attr_val = attr_raw.strip()
+                cur_sub = cur_sub_raw or "Base"
+                pk_norm = (s_val, n_cn, n_plr)
+                pk_raw = (s_val, cn_val, plr_val)
+                cand_subs = parallels_map.get(pk_norm) or parallels_map.get(pk_raw) or [cur_sub]
+
+                if rule.is_all:
+                    allowed_subs = list(cand_subs)
+                else:
+                    allowed_subs = []
+                    for sub_c in cand_subs:
+                        pr_c = (
+                            pr_lookup.get((s_val, sub_c, n_cn))
+                            or pr_lookup.get((s_val, sub_c, cn_val))
+                            or (pr_raw if sub_c == cur_sub else "")
+                        )
+                        pr_flag = "1" if (pr_c and any(ch.isdigit() and ch != "0" for ch in str(pr_c))) else ""
+                        m_key = (sk, sub_c, attr_val, pr_flag)
+                        ok_sub = decision_memo.get(m_key)
+                        if ok_sub is None:
+                            ok_sub = _is_subset_allowed_by_compiled_rule(
+                                rule, s_val, sub_c, attributes=attr_val, print_run=pr_c
+                            )
+                            decision_memo[m_key] = ok_sub
+                        if ok_sub:
+                            allowed_subs.append(sub_c)
+
+                if allowed_subs:
+                    kept_indices.append(row_pos)
+                    scoped_pmap[pk_norm] = allowed_subs
+                    if pk_raw != pk_norm:
+                        scoped_pmap[pk_raw] = allowed_subs
+                    if cur_sub not in allowed_subs:
+                        updated_subsets[row_pos] = allowed_subs[0]
+                    per_set_counts[rule.set_name] = per_set_counts.get(rule.set_name, 0) + 1
 
         if kept_indices:
             out_df = df.iloc[kept_indices].copy()
@@ -1553,7 +1742,12 @@ def handle_scope_filter_http_request(
         return None
 
     m_up = str(method or "GET").strip().upper()
-    body = payload if isinstance(payload, dict) else {}
+    if isinstance(payload, list):
+        body: dict[str, Any] = {"scope_filters": payload}
+    elif isinstance(payload, dict):
+        body = payload
+    else:
+        body = {}
 
     try:
         # 1. GET /api/scope-filters/options?set=<name>
@@ -1651,6 +1845,9 @@ def clear_scope_filter_caches() -> None:
     with _INDEX_CACHE_LOCK:
         _FILE_INDEX_CACHE.clear()
         _DF_INDEX_CACHE.clear()
+        _SUBSET_CANON_CACHE.clear()
+        _SET_CANON_CACHE.clear()
+        _COMPILED_RULES_CACHE.clear()
 
 
 __all__ = [
@@ -1658,6 +1855,7 @@ __all__ = [
     "classify_checklist_row_card_types",
     "clear_scope_filter_caches",
     "compile_scoped_checklist",
+    "compute_scope_hash",
     "decompose_checklist_subset_and_parallel",
     "delete_scope_filter_preset",
     "get_scope_filter_options",

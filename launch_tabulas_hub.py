@@ -737,6 +737,8 @@ def _compute_lanes_revision() -> str:
                         for e in os.scandir(scan_d)
                         if (e.name.startswith("job_state_") and e.name.endswith(".json"))
                         or (e.name.startswith("slot_") and e.name.endswith(".log"))
+                        or (e.name.startswith("job_log_") and e.name.endswith(".log"))
+                        or e.name.startswith("global_scan_queue.sqlite3")
                         or e.name == "maintenance_bg_tasks.json"
                     ),
                     key=lambda x: x.name,
@@ -2831,6 +2833,13 @@ def _get_live_lanes_and_logs() -> dict:
         except Exception:
             resumable_cps = []
 
+        active_q_summary: dict = {}
+        try:
+            from Core.global_scan_queue import get_active_queue_summary
+            active_q_summary = get_active_queue_summary()
+        except Exception:
+            active_q_summary = {}
+
         return {
             "lanes": safe_states,
             "logs": logs_by_lane,
@@ -2839,6 +2848,7 @@ def _get_live_lanes_and_logs() -> dict:
             "active_processes": active_processes,
             "resumable_checkpoints": resumable_cps,
             "cloudflare_alert": cloudflare_alert,
+            "active_queue_summary": active_q_summary,
             "runLogFiles": [],
         }
     except Exception as e:
@@ -5271,6 +5281,7 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                         "/api/config/tracked-sets",
                         "/api/config/set-cart",
                         "/api/schedules",
+                        "/api/scope-filters/preview-count",
                     }
                     if not isinstance(payload, dict) and not (isinstance(payload, list) and route in _list_ok_routes):
                         self._send_json(
@@ -5288,11 +5299,14 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                 from Core.scope_filters import handle_scope_filter_http_request
 
                 sf_res = handle_scope_filter_http_request(
-                    "POST", route, query, payload if isinstance(payload, dict) else {}
+                    "POST",
+                    route,
+                    query,
+                    payload if isinstance(payload, (dict, list)) else {},
                 )
                 if sf_res is not None:
                     st_code, st_body = sf_res
-                    self._send_json(st_body, status=int(st_code))
+                    self._send_json(st_body, status=int(st_code), no_cache=True)
                     return
             except ImportError:
                 self._send_json({"success": False, "error": "scope_filters module unavailable"}, status=501)
