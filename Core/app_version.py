@@ -6,10 +6,10 @@ from pathlib import Path
 from typing import Any, Optional
 
 CHANGELOG_JSON_PATH = Path(__file__).resolve().parent.parent / "CHANGELOG.json"
-DEFAULT_FALLBACK_VERSION = "0.27.0-beta.20"
+DEFAULT_FALLBACK_VERSION = "0.27.0-beta.21"
 DEFAULT_FALLBACK_DATE = "2026-12-04"
 DEFAULT_FALLBACK_TITLE = (
-    "Auto 0°/180° Tier-2 Flip & Visual Rescue, Single-Pass Tier-3 Guard, Tombstone Deleted-Card Protection, Rotation Learning & 1-Click Bulk Rotate"
+    "Live PID Cross-Check for Post-Restart Queues, Stage-2 Reconciliation & 1-Click Resume / Pause / Reset Queue Controls"
 )
 
 _PRE_STAGE_RANKS = {

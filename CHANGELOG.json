@@ -3,6 +3,19 @@
   "product": "Tabulas Card Hub",
   "releases": [
     {
+      "version": "0.27.0-beta.21",
+      "date": "2026-12-04",
+      "title": "Live PID Cross-Check for Post-Restart Queues, Stage-2 Reconciliation & 1-Click Resume / Pause / Reset Queue Controls",
+      "summary": "Prevents post-restart or killed-worker queues from appearing stuck in 'Processing Queue (... • 1 workers)' by cross-checking claimed worker_pid values against live OS processes and Task Monitor lanes; releases dead-PID claimed rows automatically; reconciles missing Stage-2 grading items for confirmed cards; and adds 1-click Resume Queue, Pause Queue, and Reset Queue (Keep Scopes) controls.",
+      "sections": {
+        "Features & Improvements": [
+          "Live PID Cross-Check & Dead-Claim Recovery (Core/global_scan_queue.py, Core/scope_staging.py): get_active_queue_summary / /api/scan-staging/state now cross-checks claimed worker_pid values against live OS processes and Hub Task Monitor slots, releases dead-PID 'claimed' rows in both scan_card_items and stage2_polish_queue back to 'pending', and exposes queue_state ('paused_or_interrupted' / 'running' / 'staging' / 'completed' / 'idle'), can_resume, remaining_cards, stage2_remaining, and stage2_unqueued_confirmed.",
+          "Queue Resume, Pause & Reset APIs + Stage-2 Reconciliation (Core/global_scan_queue.py, Core/scope_staging.py, launch_tabulas_hub.py): Added POST /api/scan-staging/resume (clears pause flags, recovers orphaned claimed rows without re-staging or changing pre-assigned SKUs, backfills ungraded Needs_Review=False Stage-2 items into stage2_polish_queue, and spawns slot_id + slot_polish_1..2), POST /api/scan-staging/pause, and POST /api/scan-staging/reset-queue (clears global_scan_queue.sqlite3 and 0-completed locks while 100% preserving Data/batch_scope_assignments.json).",
+          "1-Click Resume, Pause & Reset Queue UI Controls (App.jsx): Replaced stuck disabled Processing Queue pills in both Section 1 (expanded & collapsed) and Monitor -> Batting Order & Pipeline with clickable ▶ Resume Queue (X cards left) / ▶ Resume Stage-2 Grading and ↺ Reset Queue (Keep Scopes) buttons when paused/interrupted, plus clickable ⏸️ Pause Queue buttons when workers are actively running."
+        ]
+      }
+    },
+    {
       "version": "0.27.0-beta.20",
       "date": "2026-12-04",
       "title": "Auto 0°/180° Tier-2 Flip & Visual Rescue, Single-Pass Tier-3 Guard, Tombstone Deleted-Card Protection, Rotation Learning & 1-Click Bulk Rotate",

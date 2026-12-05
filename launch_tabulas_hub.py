@@ -5315,7 +5315,10 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
         if route.startswith("/api/scan-staging/"):
             from Core.scope_staging import (
                 assign_batch_scopes,
+                pause_scoped_queue,
                 reorder_scoped_batches,
+                reset_scoped_queue,
+                resume_scoped_queue,
                 start_scoped_batches,
                 unassign_batch_scopes,
             )
@@ -5344,6 +5347,36 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                 return
             if route == "/api/scan-staging/start":
                 st_code, st_body = start_scoped_batches(body_obj)
+                if st_code == 200:
+                    _bump_revision("lanes")
+                    st_body = dict(st_body)
+                    st_body["lanes"] = _get_live_lanes_and_logs()
+                    self._send_json_with_etag(st_body, no_cache=True, etag=st_body.get("revision"))
+                else:
+                    self._send_json(st_body, status=int(st_code))
+                return
+            if route == "/api/scan-staging/resume":
+                st_code, st_body = resume_scoped_queue(body_obj)
+                if st_code == 200:
+                    _bump_revision("lanes")
+                    st_body = dict(st_body)
+                    st_body["lanes"] = _get_live_lanes_and_logs()
+                    self._send_json_with_etag(st_body, no_cache=True, etag=st_body.get("revision"))
+                else:
+                    self._send_json(st_body, status=int(st_code))
+                return
+            if route == "/api/scan-staging/pause":
+                st_code, st_body = pause_scoped_queue(body_obj)
+                if st_code == 200:
+                    _bump_revision("lanes")
+                    st_body = dict(st_body)
+                    st_body["lanes"] = _get_live_lanes_and_logs()
+                    self._send_json_with_etag(st_body, no_cache=True, etag=st_body.get("revision"))
+                else:
+                    self._send_json(st_body, status=int(st_code))
+                return
+            if route == "/api/scan-staging/reset-queue":
+                st_code, st_body = reset_scoped_queue(body_obj)
                 if st_code == 200:
                     _bump_revision("lanes")
                     st_body = dict(st_body)
