@@ -4400,6 +4400,157 @@ def _stage2_load_side(out_dir: Path, meta: dict, side: str, manifest_row: dict) 
     return None
 
 
+def _find_committed_card_image(
+    set_folder: Path,
+    reviewed_root: Path,
+    sku_s: str,
+    side: str,
+    filename_hint: str = "",
+) -> Optional[Path]:
+    """Locates committed `_F` or `_B` image for `sku_s` inside `_My_Collection/<Set>/`."""
+    side_u = side.upper()
+    exts = (".png", ".jpg", ".jpeg", ".webp")
+    search_dirs = [d for d in (set_folder, reviewed_root) if d.is_dir()]
+    if filename_hint:
+        fn = Path(str(filename_hint).strip()).name
+        for d in search_dirs:
+            cand = d / fn
+            if cand.is_file():
+                return cand
+    sku_clean = str(sku_s).strip()
+    patterns = (
+        f"{sku_clean}_*_{side_u}.*",
+        f"{sku_clean}_{side_u}.*",
+        f"*_[{sku_clean}]_{side_u}.*",
+        f"*{sku_clean}*_{side_u}.*",
+    )
+    for d in search_dirs:
+        for pat in patterns:
+            for cand in sorted(d.glob(pat)):
+                if cand.is_file() and cand.suffix.lower() in exts:
+                    return cand
+    return None
+
+
+def _run_committed_inventory_stage2_polish(
+    sku_s: str,
+    *,
+    write_corners: bool = True,
+    log_cb: Optional[Callable[[str], None]] = None,
+) -> Optional[dict]:
+    """
+    Post-commit Stage-2 write-through: looks up `sku_s` in `Inventory.csv`, locates its committed
+    `_F` / `_B` images in `_My_Collection/<Set>/`, runs CPU Stage-2 grading outside any lock,
+    saves `<stem>_C.jpg` into `_My_Collection/<Set>/`, and atomically patches `Inventory.csv`.
+    Returns None if `sku_s` is not in `Inventory.csv`.
+    """
+    from PIL import Image
+    import Core.database as _db
+    import Core.vision_grader as vg
+
+    t_polish_0 = time.perf_counter()
+    inv_path = _db.get_live_inventory_csv_path()
+    if not inv_path.is_file():
+        return None
+
+    inv_row: Optional[dict[str, str]] = None
+    try:
+        with inv_path.open("r", encoding="utf-8-sig", newline="") as fh:
+            for dr in csv.DictReader(fh):
+                if str(dr.get("SKU") or "").strip() == sku_s:
+                    inv_row = {str(k): str(v or "") for k, v in dr.items()}
+                    break
+    except Exception:
+        inv_row = None
+
+    if not inv_row:
+        return None
+
+    if str(inv_row.get("Is_Graded", "False")).strip().lower() == "true":
+        return {"ok": True, "sku": sku_s, "committed_inventory": True, "skipped": "graded_slab", "grade_fields": {}, "corners_file": ""}
+
+    reviewed_root = Path(getattr(_db, "REVIEWED_CARDS_DIR", inv_path.parent))
+    set_name = _db.normalize_set_name(inv_row.get("Set", ""))
+    set_folder = reviewed_root / sanitize_filename_part(set_name) if set_name else reviewed_root
+    if not set_folder.is_dir():
+        set_folder = reviewed_root
+
+    f_path = _find_committed_card_image(set_folder, reviewed_root, sku_s, "F", inv_row.get("Front_File", ""))
+    if f_path is None:
+        return {"ok": False, "sku": sku_s, "committed_inventory": True, "error": f"committed front image not found for {sku_s}", "grade_fields": {}, "corners_file": ""}
+    b_path = _find_committed_card_image(set_folder, reviewed_root, sku_s, "B", inv_row.get("Back_File", ""))
+
+    with vg.stage2_cpu_only_context():
+        with Image.open(f_path) as im_f:
+            f_im = im_f.convert("RGB")
+        if b_path is not None:
+            with Image.open(b_path) as im_b:
+                b_im = im_b.convert("RGB")
+        else:
+            b_im = f_im
+
+        card_meta = {
+            "set_name": set_name,
+            "subset": str(inv_row.get("Subset") or inv_row.get("Subset_Parallel") or "Base"),
+            "card_size": str(inv_row.get("Card_Size") or "auto"),
+        }
+        g_res = _call_with_supported_kwargs(
+            vg.estimate_card_pregrade,
+            f_im,
+            b_im,
+            sku=sku_s,
+            card_meta=card_meta,
+        )
+        if isinstance(g_res, tuple):
+            g_res = g_res[0]
+        grade_fields = {k: str(v) for k, v in (g_res or {}).items() if k in STAGE2_GRADE_FIELDS}
+        grade_fields["Grading_Notes"] = "Stage-2 CPU Pre-Grade"
+
+        corners_file = ""
+        if write_corners:
+            corners_file = vg._derive_corners_filename(f_path.name)
+            try:
+                c_im = vg.build_corners_inspection_sheet(f_im, b_im)
+                _atomic_save_pil_image(c_im, f_path.parent / corners_file, fmt="JPEG", quality=92)
+            except Exception as c_err:
+                corners_file = ""
+                if log_cb:
+                    log_cb(f"  ⚠️ [Stage-2] Committed corner sheet failed for {sku_s}: {c_err}")
+
+    patch_vals = {
+        k: str(v)
+        for k, v in grade_fields.items()
+        if k in STAGE2_ALLOWED_PATCH_FIELDS and k not in _STAGE2_PROTECTED_USER_FIELDS
+    }
+    if corners_file:
+        patch_vals["Corners_File"] = str(corners_file)
+
+    def _patch_inv_df(df):
+        if df is None or df.empty or "SKU" not in df.columns:
+            return df
+        mask = df["SKU"].astype(str).str.strip() == sku_s
+        if not mask.any():
+            return df
+        for col, val in patch_vals.items():
+            if col not in df.columns:
+                df[col] = ""
+            df.loc[mask, col] = val
+        return df
+
+    _db.update_inventory_df_atomic(_patch_inv_df, timeout=30.0)
+    compute_ms = round((time.perf_counter() - t_polish_0) * 1000.0, 2)
+    if log_cb:
+        log_cb(f"  📐 [Stage-2 Committed] {sku_s} — PSA {grade_fields.get('Est_PSA', '')} / BGS {grade_fields.get('Est_BGS', '')}")
+    return {
+        "ok": True,
+        "sku": sku_s,
+        "committed_inventory": True,
+        "grade_fields": grade_fields,
+        "corners_file": corners_file,
+        "compute_ms": compute_ms,
+    }
+
+
 def run_stage2_polish_for_sku(
     out_dir: Path | str,
     sku: str,
@@ -4420,16 +4571,28 @@ def run_stage2_polish_for_sku(
     import Core.vision_grader as vg
 
     t_polish_0 = time.perf_counter()
-    out_p = Path(out_dir)
+    out_p = Path(out_dir) if str(out_dir or "").strip() else Path("__missing_batch__")
     sku_s = str(sku or "").strip()
-    ts_p = out_p / ".deleted_skus.json"
-    if ts_p.is_file():
-        try:
-            raw_ts = json.loads(ts_p.read_text(encoding="utf-8-sig"))
-            if isinstance(raw_ts, list) and sku_s.upper() in {str(x).strip().upper() for x in raw_ts}:
-                return {"ok": False, "skipped": True, "reason": "deleted_by_user", "sku": sku_s}
-        except Exception:
-            pass
+    if out_p.is_dir():
+        ts_p = out_p / ".deleted_skus.json"
+        if ts_p.is_file():
+            try:
+                raw_ts = json.loads(ts_p.read_text(encoding="utf-8-sig"))
+                if isinstance(raw_ts, list) and sku_s.upper() in {str(x).strip().upper() for x in raw_ts}:
+                    return {"ok": False, "skipped": True, "reason": "deleted_by_user", "sku": sku_s}
+            except Exception:
+                pass
+
+    # If the batch directory no longer exists or was committed, fall through directly to Inventory.csv
+    if not out_p.is_dir() or (out_p / "_COMMITTED.lock").is_file():
+        committed_res = _run_committed_inventory_stage2_polish(
+            sku_s, write_corners=write_corners, log_cb=log_cb
+        )
+        if committed_res is not None:
+            return committed_res
+        if not out_p.is_dir():
+            return {"ok": False, "error": f"batch dir missing and SKU {sku_s} not in Inventory.csv", "sku": sku_s}
+
     meta = dict(item_metadata or {})
     row = dict(manifest_row or {})
     if not meta:
@@ -4451,8 +4614,19 @@ def run_stage2_polish_for_sku(
                         break
             except Exception:
                 row = {}
-            if not row and manifest_row is None:
-                return {"ok": False, "skipped": True, "reason": "deleted_by_user", "sku": sku_s}
+        if not row and manifest_row is None:
+            committed_res = _run_committed_inventory_stage2_polish(
+                sku_s, write_corners=write_corners, log_cb=log_cb
+            )
+            if committed_res is not None:
+                return committed_res
+            return {
+                "ok": False,
+                "retryable": True,
+                "reason": "manifest_not_flushed_yet",
+                "error": f"SKU {sku_s} not yet in Batch_Inventory_Manifest.csv",
+                "sku": sku_s,
+            }
 
     if str(row.get("Is_Graded", "False")).strip().lower() == "true":
         if persist_manifest:

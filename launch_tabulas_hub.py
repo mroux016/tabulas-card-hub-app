@@ -5744,6 +5744,78 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
             self._send_json({"success": True, **res_del, "rows": load_inventory_df().to_dict(orient="records")})
             return
 
+        if route == "/api/inventory/backfill-stage2":
+            from Core.database import load_inventory_df
+            from Core.global_scan_queue import enqueue_stage2_polish, ensure_stage2_polish_workers
+
+            pl = payload if isinstance(payload, dict) else {}
+            req_skus = {str(s).strip() for s in (pl.get("skus") or []) if str(s or "").strip()}
+            min_sku_raw = pl.get("min_sku")
+            min_sku_val: Optional[int] = None
+            if min_sku_raw is not None and str(min_sku_raw).strip():
+                try:
+                    min_sku_val = int(str(min_sku_raw).strip())
+                except Exception:
+                    min_sku_val = None
+
+            inv_df = load_inventory_df()
+            by_batch: dict[str, list[str]] = {}
+            matched_skus: list[str] = []
+            if inv_df is not None and not inv_df.empty and "SKU" in inv_df.columns:
+                for _, row in inv_df.iterrows():
+                    sku_s = str(row.get("SKU") or "").strip()
+                    if not sku_s:
+                        continue
+                    if str(row.get("Is_Graded") or "False").strip().lower() == "true":
+                        continue
+                    est_psa = str(row.get("Est_PSA") or "").strip().upper()
+                    if est_psa not in ("", "-", "N/A", "NONE"):
+                        continue
+                    if req_skus:
+                        if sku_s not in req_skus:
+                            continue
+                    elif min_sku_val is not None:
+                        try:
+                            if int(sku_s) < min_sku_val:
+                                continue
+                        except Exception:
+                            continue
+                    else:
+                        g_notes = str(row.get("Grading_Notes") or "").strip()
+                        if g_notes and "stage-1 fast id" not in g_notes.lower():
+                            continue
+                    bn = str(row.get("Source_Batch") or "").strip() or "Committed_Inventory"
+                    by_batch.setdefault(bn, []).append(sku_s)
+                    matched_skus.append(sku_s)
+
+            total_enqueued = 0
+            workers_started = 0
+            for bn, skus_b in by_batch.items():
+                eq_res = enqueue_stage2_polish(
+                    bn,
+                    skus_b,
+                    source="inventory_backfill",
+                    out_dir="",
+                    start_workers=False,
+                    force_requeue=True,
+                )
+                total_enqueued += int(eq_res.get("enqueued") or 0)
+            if matched_skus:
+                w_res = ensure_stage2_polish_workers()
+                workers_started = int(w_res.get("workers_started") or 0)
+                _bump_hub_revisions("inventory", "batches", "lanes")
+            self._send_json(
+                {
+                    "success": True,
+                    "ok": True,
+                    "enqueued": total_enqueued,
+                    "matched": len(matched_skus),
+                    "skus": matched_skus,
+                    "workers_started": workers_started,
+                }
+            )
+            return
+
         if route == "/api/batches/update" and isinstance(payload, dict):
             from Core.review_api_helpers import (
                 PRICE_OR_GRADE_FIELDS,

@@ -1,7 +1,7 @@
 // @ts-nocheck
 const { useState, useEffect, useMemo, useRef, useCallback, memo } = React;
 
-const APP_VERSION = '0.27.0-beta.21';
+const APP_VERSION = '0.27.0-beta.22';
 
 function matchesMultiTokenSearch(haystack, query) {
   const trimmed = String(query || '').trim();
@@ -21259,6 +21259,44 @@ function App() {
       .finally(() => setMonitorQueueActionBusy(''));
   }, [monitorQueueActionBusy, fetchMonitorStagingState]);
 
+  const handleBackfillInventoryStage2 = useCallback(() => {
+    if (monitorQueueActionBusy) return;
+    setMonitorQueueActionBusy('backfill-stage2');
+    fetch(`${NODE_API_BASE}/inventory/backfill-stage2`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({}),
+    })
+      .then((r) => r.json().then((res) => ({ ok: r.ok, status: r.status, res })))
+      .then(({ ok, status, res }) => {
+        if (!ok || res?.success === false) {
+          pushNotification('Backfill Failed', res?.error || `HTTP ${status} on /inventory/backfill-stage2.`, 'Inventory', 'error');
+          return;
+        }
+        const matched = Number(res?.matched || 0);
+        if (matched > 0) {
+          pushNotification(
+            '📐 Stage-2 Grading Queued',
+            `Enqueued ${matched} unfinished committed card(s) for CPU Stage-2 pre-grading.`,
+            'Inventory',
+            'success'
+          );
+        } else {
+          pushNotification(
+            '📐 All Committed Cards Graded',
+            'No unfinished Stage-1 Fast ID cards found in Inventory.csv.',
+            'Inventory',
+            'info'
+          );
+        }
+        fetchMonitorStagingState();
+      })
+      .catch((err) => {
+        pushNotification('Backfill Error', err?.message || 'Network error.', 'Inventory', 'error');
+      })
+      .finally(() => setMonitorQueueActionBusy(''));
+  }, [monitorQueueActionBusy, fetchMonitorStagingState]);
+
   useEffect(() => {
     if (activePage !== 'live_monitor') return undefined;
     fetchMonitorStagingState();
@@ -25345,6 +25383,16 @@ function App() {
                       }
                       return null;
                     })()}
+                    <button
+                      type="button"
+                      data-testid="grade-unfinished-cards-btn"
+                      disabled={Boolean(monitorQueueActionBusy)}
+                      onClick={handleBackfillInventoryStage2}
+                      title="Enqueue any committed Inventory cards still missing Stage-2 PSA/BGS pre-grades"
+                      className="px-2.5 py-1 rounded-lg bg-indigo-950/90 hover:bg-indigo-900 border border-indigo-500/60 text-[11px] font-bold text-indigo-200 disabled:opacity-50"
+                    >
+                      {monitorQueueActionBusy === 'backfill-stage2' ? '⏳ Queuing...' : '📐 Grade Unfinished Cards'}
+                    </button>
                     <button
                       type="button"
                       onClick={fetchMonitorStagingState}

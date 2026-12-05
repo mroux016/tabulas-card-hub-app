@@ -1683,6 +1683,55 @@ def delete_inventory_skus(
 # ==============================================================================
 # 4. EXISTING COPY COUNTER & BATCH DISCOVERY
 # ==============================================================================
+_INV_COPY_COUNT_CACHE: dict[str, Any] = {"sig": None, "counts": {}}
+
+
+def get_live_inventory_csv_path() -> Path:
+    """Returns the canonical live `Inventory.csv` path (`Core.config.INVENTORY_FILE`)."""
+    return Path(INVENTORY_FILE)
+
+
+def get_existing_copy_counts_batch() -> dict[tuple[str, str, str, str], int]:
+    """
+    Returns an mtime-cached mapping of `(norm(Set), canonical_subset_key(Subset, Set),
+    norm(Card_Number), norm(Player)) -> existing raw copy count` from `Inventory.csv`
+    in a single O(M) pass so `flush_batch_outputs_from_queue` never does per-row CSV/disk I/O.
+    """
+    inv_p = get_live_inventory_csv_path()
+    if not inv_p.is_file():
+        return {}
+    try:
+        st = inv_p.stat()
+        sig = (str(inv_p), int(st.st_mtime_ns), int(st.st_size))
+    except OSError:
+        return {}
+
+    if _INV_COPY_COUNT_CACHE.get("sig") == sig and isinstance(_INV_COPY_COUNT_CACHE.get("counts"), dict):
+        return _INV_COPY_COUNT_CACHE["counts"]
+
+    counts: dict[tuple[str, str, str, str], int] = {}
+    try:
+        inv_df = pd.read_csv(inv_p, dtype=str, keep_default_na=False)
+        if not inv_df.empty and "Set" in inv_df.columns:
+            c_col = "Card Number" if "Card Number" in inv_df.columns else "Card_Number"
+            s_col = "Subset" if "Subset" in inv_df.columns else "Subset_Parallel"
+            for _, row in inv_df.iterrows():
+                if graded_group_key(row)[0] == "GRADED":
+                    continue
+                s_v = normalize_set_name(row.get("Set", ""))
+                sub_v = row.get(s_col, "")
+                cn_v = str(row.get(c_col, "") or "").strip().lstrip("#")
+                p_v = row.get("Player", "")
+                key = (norm(s_v), canonical_subset_key(sub_v, s_v), norm(cn_v), norm(p_v))
+                counts[key] = counts.get(key, 0) + 1
+    except Exception:
+        return {}
+
+    _INV_COPY_COUNT_CACHE["sig"] = sig
+    _INV_COPY_COUNT_CACHE["counts"] = counts
+    return counts
+
+
 def get_existing_copy_count(
     set_name: str,
     subset_name: str,
