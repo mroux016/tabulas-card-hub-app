@@ -218,7 +218,23 @@ CHECKLIST_COLUMNS = [
 # ==============================================================================
 _DEFAULT_ARCHIVE = r"D:\Tabulas Archive" if (os.path.exists(r"D:\Tabulas Archive") or os.path.exists("D:\\")) else str(BASE_DIR / "Archive")
 LEGACY_ARCHIVE_DIR_DEFAULT = Path(r"F:\Tabulas Archive")
-ARCHIVE_DIR = Path((os.environ.get("TABULAS_ARCHIVE_DIR") or "").strip() or _DEFAULT_ARCHIVE)
+
+
+def _resolve_archive_dir_from_env() -> Path:
+    env_arc = str(os.environ.get("TABULAS_ARCHIVE_DIR") or "").strip()
+    if env_arc:
+        try:
+            is_legacy_f = os.path.normcase(os.path.normpath(env_arc)) == os.path.normcase(r"F:\Tabulas Archive")
+        except Exception:
+            is_legacy_f = env_arc.rstrip("\\/").lower() == r"f:\tabulas archive"
+        force_legacy = str(os.environ.get("TABULAS_FORCE_LEGACY_ARCHIVE") or "").strip().lower() in ("1", "true", "yes", "on")
+        if is_legacy_f and not force_legacy and os.path.exists(r"D:\Tabulas Archive"):
+            return Path(r"D:\Tabulas Archive")
+        return Path(env_arc)
+    return Path(_DEFAULT_ARCHIVE)
+
+
+ARCHIVE_DIR = _resolve_archive_dir_from_env()
 ARCHIVE_SCAN_PATH = ARCHIVE_DIR / "Raw_Scans"
 PROCESSED_ARCHIVE_DIR = ARCHIVE_DIR / "Committed_Batches"
 ARCHIVE_LOGS_DIR = ARCHIVE_DIR / "Logs"
@@ -271,7 +287,7 @@ def get_live_archive_dir() -> Path:
     if ARCHIVE_DIR != _INITIAL_ARCHIVE_DIR:
         return Path(ARCHIVE_DIR)
     env_arc = str(os.environ.get("TABULAS_ARCHIVE_DIR") or "").strip()
-    return Path(env_arc) if env_arc else Path(ARCHIVE_DIR)
+    return _resolve_archive_dir_from_env() if env_arc else Path(ARCHIVE_DIR)
 
 
 def get_legacy_archive_fallback_dirs() -> list[Path]:

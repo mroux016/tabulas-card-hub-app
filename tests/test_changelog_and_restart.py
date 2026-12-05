@@ -283,3 +283,76 @@ def test_app_jsx_no_es_modules_and_contains_qol_features():
     assert "handleCopyNotification" in jsx
     assert "resolveNotificationTargetPage" in jsx
     assert "handleNavigateFromNotification" in jsx
+
+
+def _extract_js_function_body(src: str, func_name: str) -> str:
+    """Extracts the brace-delimited body of a top-level `function <name>(...) { ... }`."""
+    m = re.search(rf"^function\s+{re.escape(func_name)}\s*\(", src, re.MULTILINE)
+    assert m is not None, f"Could not find function {func_name} in App.jsx"
+    i = src.find("{", m.end())
+    assert i != -1, f"Could not find opening brace for {func_name}"
+    depth = 0
+    in_str = None
+    escaped = False
+    n = len(src)
+    start = i
+    while i < n:
+        ch = src[i]
+        if in_str:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif in_str == "//" and ch == "\n":
+                in_str = None
+            elif in_str == "/*" and ch == "*" and i + 1 < n and src[i + 1] == "/":
+                in_str = None
+                i += 1
+            elif ch == in_str and in_str in ("'", '"', "`"):
+                in_str = None
+        else:
+            if ch == "/" and i + 1 < n and src[i + 1] == "/":
+                in_str = "//"
+                i += 1
+            elif ch == "/" and i + 1 < n and src[i + 1] == "*":
+                in_str = "/*"
+                i += 1
+            elif ch in ("'", '"', "`"):
+                in_str = ch
+            elif ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    return src[start : i + 1]
+        i += 1
+    raise AssertionError(f"Unclosed brace for function {func_name}")
+
+
+def test_version_sync_and_app_jsx_scope_guard():
+    import Core.app_version as av
+
+    manifest = json.loads((REPO_ROOT / "CHANGELOG.json").read_text(encoding="utf-8-sig"))
+    releases = manifest.get("releases") or []
+    assert releases, "CHANGELOG.json must contain releases"
+    top_ver = releases[0]["version"]
+    assert av.APP_VERSION == top_ver
+    assert av.DEFAULT_FALLBACK_VERSION == top_ver
+
+    jsx = (REPO_ROOT / "App.jsx").read_text(encoding="utf-8")
+    m_ver = re.search(r'^const\s+APP_VERSION\s*=\s*["\']([^"\']+)["\']', jsx, re.MULTILINE)
+    assert m_ver is not None and m_ver.group(1) == top_ver
+
+    # Scope guard: activeQueueSummary must be declared inside App() and not leaked from MultiSetScopeFilterBar
+    app_body = _extract_js_function_body(jsx, "App")
+    assert re.search(r"\bconst\s*\[\s*activeQueueSummary\s*,\s*setActiveQueueSummary\s*\]", app_body), (
+        "App() must declare activeQueueSummary state"
+    )
+    # Also ensure MultiSetScopeFilterBar-only state/helpers aren't referenced out-of-scope in App()
+    ms_body = _extract_js_function_body(jsx, "MultiSetScopeFilterBar")
+    ms_locals = set(re.findall(r"^\s{2}const\s+(?:\[\s*)?([A-Za-z_]\w*)", ms_body, re.MULTILINE))
+    app_locals = set(re.findall(r"^\s{2}const\s+(?:\[\s*)?([A-Za-z_]\w*)", app_body, re.MULTILINE))
+    module_globals = set(re.findall(r"^(?:function|const|let|var)\s+([A-Za-z_]\w*)", jsx, re.MULTILINE))
+    exclusive_ms = ms_locals - app_locals - module_globals
+    leaked = [ident for ident in sorted(exclusive_ms) if re.search(rf"\b{re.escape(ident)}\b", app_body)]
+    assert leaked == [], f"Out-of-scope MultiSetScopeFilterBar identifier(s) referenced in App(): {leaked}"
