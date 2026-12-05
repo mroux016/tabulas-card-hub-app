@@ -1986,23 +1986,29 @@ def _discover_uncommitted_batches(include_cards_for: str = "") -> list[dict]:
     valid_entries = []
     for item in raw_entries:
         _, d, q_order, created_at, ingest_report, holder_badges, holder_counts, orphans_list, orphan_count, items_meta = item
-        man_p = d / "Batch_Inventory_Manifest.csv"
-        rows = _read_csv_records(man_p, max_rows=20000)
-        for r in rows:
-            if "Set" in r:
-                r["Set"] = normalize_set_name(r.get("Set"))
-        needs_rev = sum(1 for r in rows if str(r.get("Needs_Review", "")).lower() == "true")
-        below_185 = 0
-        for r in rows:
-            try:
-                if int(float(str(r.get("OCR_Confidence") or "0"))) < 185:
+        try:
+            man_p = d / "Batch_Inventory_Manifest.csv"
+            rows = _read_csv_records(man_p, max_rows=20000)
+            for r in rows:
+                if "Set" in r:
+                    r["Set"] = normalize_set_name(r.get("Set"))
+            needs_rev = sum(1 for r in rows if str(r.get("Needs_Review", "")).lower() == "true")
+            below_185 = 0
+            for r in rows:
+                try:
+                    if int(float(str(r.get("OCR_Confidence") or "0"))) < 185:
+                        below_185 += 1
+                except Exception:
                     below_185 += 1
-            except Exception:
-                below_185 += 1
-        valid_entries.append((
-            d, rows, needs_rev, below_185, q_order, created_at,
-            ingest_report, holder_badges, holder_counts, orphans_list, orphan_count, items_meta,
-        ))
+            valid_entries.append((
+                d, rows, needs_rev, below_185, q_order, created_at,
+                ingest_report, holder_badges, holder_counts, orphans_list, orphan_count, items_meta,
+            ))
+        except Exception:
+            continue
+
+    if not valid_entries:
+        return []
 
     lock_map: dict[str, str] = {}
     try:

@@ -811,8 +811,10 @@ def _compute_staging_revision(
     unassigned_batches: list[dict[str, Any]],
     scoped_batches: list[dict[str, Any]],
     queue_summary: dict[str, Any],
+    scan_roots_sig: Optional[tuple[Any, ...]] = None,
 ) -> str:
     sig_payload = {
+        "r": scan_roots_sig if scan_roots_sig is not None else _compute_scan_roots_dir_sig(_get_live_scan_roots()),
         "u": [
             (
                 b["batch_name"],
@@ -879,6 +881,43 @@ def get_scan_staging_state(*, force_refresh: bool = False) -> dict[str, Any]:
         if bn:
             incoming_by_name[bn] = inc
 
+    # If a folder with raw scan files is physically sitting in Incoming_Scans and its
+    # historical SQLite batch row is NOT actively staging/running/mid-claim, clear the
+    # stale SQLite row so the live folder is never hidden and can be staged & run cleanly.
+    cleared_stale_any = False
+    gsq_mod = _resolve_global_scan_queue_module()
+    clear_stale_fn = getattr(gsq_mod, "clear_stale_completed_batch_for_redrop", None) if gsq_mod is not None else None
+    for bn, inc_entry in incoming_by_name.items():
+        inc_cards = int(inc_entry.get("cardCount") or 0)
+        if inc_cards <= 0:
+            continue
+        p_ent = progress_by_batch.get(bn)
+        p_status = str((p_ent or {}).get("status") or "").strip()
+        is_active_p = (
+            p_ent is not None
+            and (
+                p_status in ("staging", "staged", "running")
+                or int(p_ent.get("pending_cards") or 0) > 0
+                or int(p_ent.get("claimed_cards") or 0) > 0
+            )
+        )
+        if not is_active_p and callable(clear_stale_fn):
+            try:
+                if clear_stale_fn(bn):
+                    progress_by_batch.pop(bn, None)
+                    cleared_stale_any = True
+            except Exception:
+                pass
+    if cleared_stale_any:
+        queue_summary = _safe_get_active_queue_summary()
+        queue_is_running = bool(queue_summary.get("is_running", False))
+        progress_by_batch = {}
+        for p_entry in queue_summary.get("per_batch_progress") or []:
+            if isinstance(p_entry, dict):
+                bn_p = str(p_entry.get("batch_name") or "").strip()
+                if bn_p:
+                    progress_by_batch[bn_p] = p_entry
+
     # Auto-prune stale completed assignments so ghosts don't linger across reloads
     pruned_keys: list[str] = []
     for bn in list(assignments.keys()):
@@ -905,9 +944,10 @@ def get_scan_staging_state(*, force_refresh: bool = False) -> dict[str, Any]:
                 pruned_keys.append(bn)
         else:
             inc_cards = int(inc_entry.get("cardCount") or 0)
-            is_done_disk = _is_batch_already_completed_on_disk(bn, inc_cards, batches_dir, p_ent)
-            if is_done_disk and not queue_is_running:
-                pruned_keys.append(bn)
+            if inc_cards <= 0:
+                is_done_disk = _is_batch_already_completed_on_disk(bn, inc_cards, batches_dir, p_ent)
+                if is_done_disk and not queue_is_running:
+                    pruned_keys.append(bn)
 
     if pruned_keys:
         for pk in pruned_keys:
@@ -921,10 +961,11 @@ def get_scan_staging_state(*, force_refresh: bool = False) -> dict[str, Any]:
         if not bn or bn in assignments:
             continue
         p_ent = progress_by_batch.get(bn)
-        inc_cards = int(inc.get("cardCount") or 0)
-        if _is_batch_already_completed_on_disk(bn, inc_cards, batches_dir, p_ent):
-            continue
-        if p_ent is not None and str(p_ent.get("status") or "") in ("staging", "staged", "running"):
+        if p_ent is not None and (
+            str(p_ent.get("status") or "") in ("staging", "staged", "running")
+            or int(p_ent.get("pending_cards") or 0) > 0
+            or int(p_ent.get("claimed_cards") or 0) > 0
+        ):
             continue
         unassigned_batches.append(_build_dual_case_batch_item(inc))
 

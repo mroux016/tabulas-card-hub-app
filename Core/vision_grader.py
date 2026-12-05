@@ -56,13 +56,14 @@ def _compute_hybrid_neural_sim(
     neural_weight: float = 0.55,
     scan_desc: Optional[dict] = None,
     match_mode: str = "identity",
+    allow_neural: bool = True,
 ) -> tuple[float, Optional[np.ndarray]]:
     """
     Blends DINOv2-small semantic/multi-region similarity (`neural_weight`) with Classical ZNCC/SSIM/LAB
     (`1 - neural_weight`) whenever DINOv2 is installed & enabled. Falls back cleanly to
     `classical_sim` with zero overhead when DINOv2 is not installed.
     """
-    if not is_neural_embeddings_enabled():
+    if not allow_neural or not is_neural_embeddings_enabled():
         return classical_sim, scan_emb
     try:
         eng = get_neural_embedding_engine(load_now=True)
@@ -8707,6 +8708,7 @@ def verify_and_correct_parallel_match(
     scanner_source: Optional[str] = None,
     card_size_override: str = "auto",
     batch_dominant_subset_canon: str = "",
+    allow_neural: bool = True,
 ) -> dict:
     """
     Mandatory Visual Validation & Self-Correction Tournament for Parallels, Golden Mirrors,
@@ -8879,15 +8881,15 @@ def verify_and_correct_parallel_match(
 
     # Compute border foil signature and optional neural descriptor on the calibrated tight crop
     q_border_sig = _compute_border_foil_signature(scan_front_cal)
-    q_par_desc = scan_front_desc
-    if q_par_desc is None and is_neural_embeddings_enabled():
+    q_par_desc = scan_front_desc if allow_neural else None
+    if allow_neural and q_par_desc is None and is_neural_embeddings_enabled():
         try:
             eng_par = get_neural_embedding_engine(load_now=True)
             if eng_par is not None and eng_par.is_ready:
                 q_par_desc = eng_par.extract_descriptor(scan_front_cal, include_color_foil=True)
         except Exception:
             q_par_desc = None
-    elif isinstance(q_par_desc, dict) and q_par_desc.get("color_foil_vec") is None and is_neural_embeddings_enabled():
+    elif allow_neural and isinstance(q_par_desc, dict) and q_par_desc.get("color_foil_vec") is None and is_neural_embeddings_enabled():
         try:
             from Core.neural_vision import extract_color_foil_descriptor
             q_par_desc = dict(q_par_desc)
@@ -9136,7 +9138,7 @@ def verify_and_correct_parallel_match(
         if not exact_pairs and not exemplar_front_paths:
             pass
         else:
-            if q_par_desc is not None and is_neural_embeddings_enabled():
+            if allow_neural and q_par_desc is not None and is_neural_embeddings_enabled():
                 par_batch_paths = [fp_s for fp_s, _ in exact_pairs[:2] if fp_s] + [
                     ex_fp for ex_fp in exemplar_front_paths[:eff_sample_limit] if ex_fp
                 ]
@@ -9166,6 +9168,7 @@ def verify_and_correct_parallel_match(
                         neural_weight=n_wt_par,
                         scan_desc=q_par_desc,
                         match_mode=par_match_mode,
+                        allow_neural=allow_neural,
                     )
                     b_sim = None
                     if scan_back_crop is not None and bp_s and Path(bp_s).exists():
@@ -9186,7 +9189,7 @@ def verify_and_correct_parallel_match(
 
             ex_scores = []
             parallel_consistency = None
-            if q_par_desc is not None and exemplar_front_paths and is_neural_embeddings_enabled():
+            if allow_neural and q_par_desc is not None and exemplar_front_paths and is_neural_embeddings_enabled():
                 parallel_consistency = score_parallel_group_vectorized(
                     q_par_desc, exemplar_front_paths[:eff_sample_limit], top_k=5
                 )
@@ -11313,6 +11316,7 @@ _REF_TOL_LOCK = threading.RLock()
 _REF_TCDB_INDEX: dict[str, dict] = {}
 _REF_SETCARD_INDEX: dict[tuple[str, str], list[dict]] = defaultdict(list)
 _REF_SCANNED_DIRS: dict[str, int] = {}
+_REF_SET_DIRS_CACHE: dict[str, tuple[int, dict[str, list[Path]]]] = {}
 
 
 def _subset_tolerant_eq(cand_sub: Any, target_sub: Any, set_name: str = "", target_canon: Optional[str] = None) -> bool:
@@ -11553,6 +11557,7 @@ def detect_parallel_variant(
     templates_dir: Optional[Path] = None,
     disk_parallel_refs: Optional[list[dict]] = None,
     scan_front_for_stamp: bool = False,
+    allow_neural: bool = True,
 ) -> dict:
     """
     Upgraded Stage-1 & Toploader-aware parallel variant detector:
@@ -11598,8 +11603,8 @@ def detect_parallel_variant(
         inner_back_crop, _ = strip_holder_glare_to_inner_card(raw_back_crop, holder_hint=holder_type)
 
     # Recompute neural descriptor on holder-stripped inner crop if a clear plastic margin was stripped!
-    eff_front_desc = scan_front_desc
-    if f_holder_stripped and is_neural_embeddings_enabled():
+    eff_front_desc = scan_front_desc if allow_neural else None
+    if allow_neural and f_holder_stripped and is_neural_embeddings_enabled():
         try:
             eng_p = get_neural_embedding_engine(load_now=True)
             if eng_p is not None and eng_p.is_ready:
@@ -11717,7 +11722,7 @@ def detect_parallel_variant(
     allowed_canons = {canonical_subset_key(s_n_c, set_name) for s_n_c in narrowed_subs}
     if all_disk_refs:
         ref_paths_for_dino = [str(r["front_path"]) for r in all_disk_refs if r.get("front_path") and Path(str(r["front_path"])).exists()]
-        if eff_front_desc is not None and ref_paths_for_dino and is_neural_embeddings_enabled():
+        if allow_neural and eff_front_desc is not None and ref_paths_for_dino and is_neural_embeddings_enabled():
             try:
                 precompute_batch_image_descriptors(ref_paths_for_dino, require_multiregion=True, auto_persist=False)
             except Exception:
@@ -11750,6 +11755,7 @@ def detect_parallel_variant(
                     neural_weight=0.45,
                     scan_desc=eff_front_desc,
                     match_mode="parallel",
+                    allow_neural=allow_neural,
                 )
 
                 de_r = float(np.linalg.norm(scan_bdr_st["lab_vec"] - ref_bdr_st["lab_vec"]))
@@ -11837,6 +11843,7 @@ def detect_parallel_variant(
         back_id_crop_img=inner_back_crop,
         card_size_override=card_size_override,
         batch_dominant_subset_canon=batch_dominant_subset_canon,
+        allow_neural=allow_neural,
     )
 
     out_res = dict(par_out)
@@ -11884,16 +11891,28 @@ def detect_parallel_variant(
 def _iter_reference_set_dirs(set_name: str, templates_dir: Optional[Path] = None) -> list[Path]:
     root = Path(templates_dir) if templates_dir else Path(REFERENCE_TEMPLATES_DIR)
     s_key = canonical_set_key(set_name)
-    out: list[Path] = []
+    if not s_key:
+        return []
     try:
         if not root.exists():
-            return out
+            return []
+        root_key = str(root.resolve()).lower()
+        root_mt = int(root.stat().st_mtime_ns)
+        with _REF_TOL_LOCK:
+            cached_entry = _REF_SET_DIRS_CACHE.get(root_key)
+        if cached_entry is not None and cached_entry[0] == root_mt:
+            return list(cached_entry[1].get(s_key) or [])
+        by_skey: dict[str, list[Path]] = defaultdict(list)
         for d in root.iterdir():
-            if d.is_dir() and canonical_set_key(d.name.replace("_", " ")) == s_key:
-                out.append(d)
+            if d.is_dir():
+                dk = canonical_set_key(d.name.replace("_", " "))
+                if dk:
+                    by_skey[dk].append(d)
+        with _REF_TOL_LOCK:
+            _REF_SET_DIRS_CACHE[root_key] = (root_mt, dict(by_skey))
+        return list(by_skey.get(s_key) or [])
     except Exception:
-        pass
-    return out
+        return []
 
 
 def resolve_reference_card_tolerant(

@@ -3,6 +3,19 @@
   "product": "Tabulas Card Hub",
   "releases": [
     {
+      "version": "0.27.0-beta.24",
+      "date": "2026-12-05",
+      "title": "Fix Re-Detect Parallels Stall, Incoming Scan Redrop Visibility & Live Staging Polling",
+      "summary": "Eliminates the DirectML/DINOv2 cold-init stall and unscoped 1M-row/disk-scan startup delay in 🎨 Re-Detect Parallels; fixes Scope Assignment Staging hiding live Incoming_Scans folders that have historical READY_FOR_REVIEW rows in global_scan_queue.sqlite3; stops the 60fps GET /api/scan-staging/state polling loop in App.jsx; and ensures Refresh & live queue progress always update Uncommitted Batches.",
+      "sections": {
+        "Bug Fixes": [
+          "Eliminated 🎨 Re-Detect Parallels Initiation Stall & DirectML Contention (Core/review_api_helpers.py, Core/vision_grader.py, cli.py): Added allow_neural=False support to detect_parallel_variant(), verify_and_correct_parallel_match(), and _compute_hybrid_neural_sim() so redetect_batch_parallels runs on CPU + inner-border LAB/histogram + cached Set Library refs + serial stamp checks without hanging on DirectML/DINOv2 model loading. Scoped checklist & template indexing strictly to target Set(s) in the batch manifest, added mtime-cached _REF_SET_DIRS_CACHE in _iter_reference_set_dirs(), pre-scanned target set folders once before the card loop, and emitted immediate [0/N] initialization plus per-card [k/N] progress logs.",
+          "Fixed Missing Incoming Scan Folders & Stale SQLite Row Masking (Core/scope_staging.py, Core/global_scan_queue.py): Live folders physically present in Incoming_Scans with raw scan files are no longer hidden by historical READY_FOR_REVIEW/completed rows in global_scan_queue.sqlite3; added clear_stale_completed_batch_for_redrop() to clear non-active stale SQLite rows when a folder is back in Incoming_Scans, and included scan_roots_sig in _compute_staging_revision() so ETag 304 never serves stale staging state.",
+          "Stopped 60fps Staging Poll Storm, Hardened /api/batches & Unified Refresh (App.jsx, launch_tabulas_hub.py): Stabilized applyStagingPayload() dependencies via refs so GET /api/scan-staging/state no longer re-triggers on every render; auto-refreshes Uncommitted Batches whenever active_queue_summary.per_batch_progress reports new completed_cards > 0 or completion; wired handleManualRefreshAll() to refresh Incoming Scans, Staging State, and Uncommitted Batches together; and added per-batch try/except isolation in _discover_uncommitted_batches()."
+        ]
+      }
+    },
+    {
       "version": "0.27.0-beta.23",
       "date": "2026-12-05",
       "title": "O(1) Unscoped 1M-Row Checklist Indexes (<5ms/Card), Stage-1 & Toploader Parallel Detection & 1-Click Re-Detect Parallels",

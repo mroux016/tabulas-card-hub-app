@@ -1,7 +1,7 @@
 // @ts-nocheck
 const { useState, useEffect, useMemo, useRef, useCallback, memo } = React;
 
-const APP_VERSION = '0.27.0-beta.23';
+const APP_VERSION = '0.27.0-beta.24';
 
 function matchesMultiTokenSearch(haystack, query) {
   const trimmed = String(query || '').trim();
@@ -9228,8 +9228,17 @@ function MultiSetScopeFilterBar({
   const lastCheckedIndexRef = useRef(null);
   const stagingEtagRef = useRef('');
   const readyBatchesSeenRef = useRef(new Set());
+  const prevCompletedByBatchRef = useRef({});
   const prevQueueRunningRef = useRef(false);
   const prevUnassignedCountRef = useRef(null);
+  const activeBatchNameRefLocal = useRef(activeBatchName);
+  activeBatchNameRefLocal.current = activeBatchName;
+  const loadBatchesFromDiskRef = useRef(loadBatchesFromDisk);
+  loadBatchesFromDiskRef.current = loadBatchesFromDisk;
+  const refreshAllHubDataRef = useRef(refreshAllHubData);
+  refreshAllHubDataRef.current = refreshAllHubData;
+  const onQueueSummaryChangeRef = useRef(onQueueSummaryChange);
+  onQueueSummaryChangeRef.current = onQueueSummaryChange;
 
   const activeRules = useMemo(
     () => normalizeClientScopeFilters(builderScopeFilters),
@@ -9269,41 +9278,50 @@ function MultiSetScopeFilterBar({
       scoped_batches: nextScoped,
       active_queue_summary: nextQueueSummary,
     });
-    if (typeof onQueueSummaryChange === 'function') {
-      onQueueSummaryChange(nextQueueSummary);
+    if (typeof onQueueSummaryChangeRef.current === 'function') {
+      onQueueSummaryChangeRef.current(nextQueueSummary);
     }
 
-    // Detect newly READY_FOR_REVIEW batches or queue completion so Uncommitted Batches updates live
+    // Detect newly READY_FOR_REVIEW batches, completed cards progress, or queue completion so Uncommitted Batches updates live
     let newlyReady = false;
-    const checkReadyStatus = (bName, statusVal) => {
-      if (!bName || statusVal !== 'READY_FOR_REVIEW') return;
+    let hasNewCompletedCards = false;
+    const checkReadyStatus = (bName, statusVal, completedCnt) => {
+      if (!bName) return;
+      const compNum = Number(completedCnt || 0);
+      const prevComp = Number(prevCompletedByBatchRef.current[bName] || 0);
+      if (compNum > 0 && compNum > prevComp) {
+        hasNewCompletedCards = true;
+      }
+      prevCompletedByBatchRef.current[bName] = compNum;
+      if (statusVal !== 'READY_FOR_REVIEW' && statusVal !== 'completed') return;
       if (!readyBatchesSeenRef.current.has(bName)) {
         readyBatchesSeenRef.current.add(bName);
         newlyReady = true;
       }
     };
     nextScoped.forEach((sb) => {
-      checkReadyStatus(getStagingBatchName(sb), sb?.queue_progress?.status);
+      checkReadyStatus(getStagingBatchName(sb), sb?.queue_progress?.status, sb?.queue_progress?.completed_cards);
     });
     nextQueueSummary.per_batch_progress.forEach((pb) => {
-      checkReadyStatus(getStagingBatchName(pb), pb?.status);
+      checkReadyStatus(getStagingBatchName(pb), pb?.status, pb?.completed_cards);
     });
 
     const wasRunning = prevQueueRunningRef.current;
     prevQueueRunningRef.current = nextQueueSummary.is_running;
 
-    if (newlyReady || (wasRunning && !nextQueueSummary.is_running)) {
-      if (typeof loadBatchesFromDisk === 'function') {
-        loadBatchesFromDisk(activeBatchName || '');
-      } else if (typeof refreshAllHubData === 'function') {
-        refreshAllHubData(activeBatchName || '', { backgroundPoll: true });
+    const curBatchTarget = activeBatchNameRefLocal.current || '';
+    if (newlyReady || hasNewCompletedCards || (wasRunning && !nextQueueSummary.is_running)) {
+      if (typeof loadBatchesFromDiskRef.current === 'function') {
+        loadBatchesFromDiskRef.current(curBatchTarget);
+      } else if (typeof refreshAllHubDataRef.current === 'function') {
+        refreshAllHubDataRef.current(curBatchTarget, { backgroundPoll: true });
       }
     }
-    if (wasRunning && !nextQueueSummary.is_running && typeof refreshAllHubData === 'function') {
-      refreshAllHubData(activeBatchName || '', { backgroundPoll: true });
+    if (wasRunning && !nextQueueSummary.is_running && typeof refreshAllHubDataRef.current === 'function') {
+      refreshAllHubDataRef.current(curBatchTarget, { backgroundPoll: true });
     }
     return true;
-  }, [activeBatchName, loadBatchesFromDisk, refreshAllHubData, onQueueSummaryChange]);
+  }, []);
 
   const fetchStagingState = useCallback((opts = {}) => {
     const isRefresh = Boolean(opts && opts.refresh);
@@ -10427,6 +10445,9 @@ function MultiSetScopeFilterBar({
     fetchStagingState({ refresh: true });
     if (typeof refreshIncomingScans === 'function') {
       refreshIncomingScans({ notify: true });
+    }
+    if (typeof loadBatchesFromDisk === 'function') {
+      loadBatchesFromDisk(activeBatchName || '');
     }
   };
 
