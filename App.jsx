@@ -8653,6 +8653,55 @@ function batchHasToploader(b) {
   });
 }
 
+const SCAN_STAGING_LAYOUT_STORAGE_KEY = 'tabulas.scanStagingLayout.v1';
+
+const DEFAULT_SCAN_STAGING_LAYOUT = {
+  scopedCollapsed: false,
+  builderCollapsed: false,
+  unassignedCollapsed: false,
+  unassignedManualOverride: null,
+  reviewFocusActive: false,
+};
+
+function normalizeScanStagingLayout(raw) {
+  const src = raw && typeof raw === 'object' ? raw : {};
+  return {
+    scopedCollapsed: Boolean(src.scopedCollapsed),
+    builderCollapsed: Boolean(src.builderCollapsed),
+    unassignedCollapsed: Boolean(src.unassignedCollapsed),
+    unassignedManualOverride:
+      typeof src.unassignedManualOverride === 'boolean' ? src.unassignedManualOverride : null,
+    reviewFocusActive: Boolean(src.reviewFocusActive),
+  };
+}
+
+function readScanStagingLayoutStorage() {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) {
+      return { ...DEFAULT_SCAN_STAGING_LAYOUT };
+    }
+    const raw = window.localStorage.getItem(SCAN_STAGING_LAYOUT_STORAGE_KEY);
+    if (!raw) return { ...DEFAULT_SCAN_STAGING_LAYOUT };
+    const parsed = JSON.parse(raw);
+    return normalizeScanStagingLayout(parsed);
+  } catch (_err) {
+    return { ...DEFAULT_SCAN_STAGING_LAYOUT };
+  }
+}
+
+function writeScanStagingLayoutStorage(layoutObj) {
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      window.localStorage.setItem(
+        SCAN_STAGING_LAYOUT_STORAGE_KEY,
+        JSON.stringify(normalizeScanStagingLayout(layoutObj))
+      );
+    }
+  } catch (_err) {
+    // Ignore storage quota or private-mode errors
+  }
+}
+
 function MultiSetScopeFilterBar({
   skin,
   incomingScans,
@@ -8690,9 +8739,27 @@ function MultiSetScopeFilterBar({
   activeBatchName = '',
   syncLanesPayload = null,
   setSelectedMonitorLane = null,
+  scanStagingLayout: externalStagingLayout = null,
+  onUpdateScanStagingLayout = null,
+  onToggleReviewFocus = null,
+  onUnassignedCountChange = null,
 }) {
   const [fastIdOnly, setFastIdOnly] = useState(true);
   const [builderScopeFilters, setBuilderScopeFilters] = useState([]);
+  const [internalStagingLayout, setInternalStagingLayout] = useState(() => readScanStagingLayoutStorage());
+
+  const scanStagingLayout = externalStagingLayout || internalStagingLayout;
+  const updateStagingLayout = useCallback((updater) => {
+    if (typeof onUpdateScanStagingLayout === 'function') {
+      onUpdateScanStagingLayout(updater);
+      return;
+    }
+    setInternalStagingLayout((prev) => {
+      const next = normalizeScanStagingLayout(typeof updater === 'function' ? updater(prev) : updater);
+      writeScanStagingLayoutStorage(next);
+      return next;
+    });
+  }, [onUpdateScanStagingLayout]);
 
   // 3-Section Staging State (/api/scan-staging/*)
   const [stagingState, setStagingState] = useState({
@@ -8701,14 +8768,17 @@ function MultiSetScopeFilterBar({
     scoped_batches: [],
     active_queue_summary: {
       is_running: false,
+      is_staging: false,
       total_cards: 0,
       completed_cards: 0,
       active_workers: 0,
       per_batch_progress: [],
+      staging_progress: null,
     },
   });
   const [stagingBusy, setStagingBusy] = useState(false);
   const [startingQueue, setStartingQueue] = useState(false);
+  const [optimisticStaging, setOptimisticStaging] = useState(null);
   const [checkedUnassignedBatches, setCheckedUnassignedBatches] = useState([]);
   const [editingBatchNames, setEditingBatchNames] = useState([]);
   const [unassignedFilterQuery, setUnassignedFilterQuery] = useState('');
@@ -8775,6 +8845,7 @@ function MultiSetScopeFilterBar({
   const stagingEtagRef = useRef('');
   const readyBatchesSeenRef = useRef(new Set());
   const prevQueueRunningRef = useRef(false);
+  const prevUnassignedCountRef = useRef(null);
 
   const activeRules = useMemo(
     () => normalizeClientScopeFilters(builderScopeFilters),
@@ -8788,12 +8859,18 @@ function MultiSetScopeFilterBar({
     const nextUnassigned = Array.isArray(d.unassigned_batches) ? d.unassigned_batches : [];
     const nextScoped = Array.isArray(d.scoped_batches) ? d.scoped_batches : [];
     const rawQ = d.active_queue_summary && typeof d.active_queue_summary === 'object' ? d.active_queue_summary : {};
+    const rawStagingProg =
+      rawQ.staging_progress && typeof rawQ.staging_progress === 'object'
+        ? rawQ.staging_progress
+        : null;
     const nextQueueSummary = {
       is_running: Boolean(rawQ.is_running),
+      is_staging: Boolean(rawQ.is_staging || rawStagingProg?.is_staging),
       total_cards: Number(rawQ.total_cards || 0),
       completed_cards: Number(rawQ.completed_cards || 0),
       active_workers: Number(rawQ.active_workers || 0),
       per_batch_progress: Array.isArray(rawQ.per_batch_progress) ? rawQ.per_batch_progress : [],
+      staging_progress: rawStagingProg,
     };
 
     if (d.revision) {
@@ -8850,7 +8927,7 @@ function MultiSetScopeFilterBar({
     return fetch(`${NODE_API_BASE}/scan-staging/state${qs}`, {
       method: 'GET',
       headers,
-      cache: isRefresh ? 'no-store' : 'default',
+      cache: 'no-store',
     })
       .then((r) => {
         if (r.status === 304) return null;
@@ -8878,22 +8955,82 @@ function MultiSetScopeFilterBar({
     fetchStagingState({ refresh: false });
   }, [incomingScansSignature, fetchStagingState]);
 
-  const isQueueActive = Boolean(stagingState.active_queue_summary?.is_running) || Boolean(isIngestLaneRunning);
+  const isStagingServerActive = Boolean(
+    stagingState.active_queue_summary?.is_staging ||
+    stagingState.active_queue_summary?.staging_progress?.is_staging ||
+    startingQueue
+  );
+  const isQueueActive =
+    isStagingServerActive ||
+    Boolean(stagingState.active_queue_summary?.is_running) ||
+    Boolean(isIngestLaneRunning);
 
-  // Live ~1.5s queue polling while active_queue_summary.is_running or isIngestLaneRunning is true
+  // Live polling: brisk 500ms while staging_progress.is_staging is true, ~1.5s while worker queue is running
   useEffect(() => {
     if (!isQueueActive) return undefined;
+    const pollIntervalMs = isStagingServerActive ? 500 : 1500;
     const timer = setInterval(() => {
       if (typeof document !== 'undefined' && document.hidden) return;
       fetchStagingState({ refresh: false, silent: true });
-    }, 1500);
+    }, pollIntervalMs);
     return () => clearInterval(timer);
-  }, [isQueueActive, fetchStagingState]);
+  }, [isQueueActive, isStagingServerActive, fetchStagingState]);
 
   const unassignedBatches = useMemo(() => {
     if (stagingState.loaded) return stagingState.unassigned_batches || [];
     return Array.isArray(incomingScans) ? incomingScans : [];
   }, [stagingState.loaded, stagingState.unassigned_batches, incomingScans]);
+
+  useEffect(() => {
+    if (typeof onUnassignedCountChange === 'function') {
+      onUnassignedCountChange(unassignedBatches.length);
+    }
+  }, [unassignedBatches.length, onUnassignedCountChange]);
+
+  // Smart Section 3 auto-collapse when unassignedBatches.length === 0 & auto-expand when > 0
+  useEffect(() => {
+    if (!stagingState.loaded && !Array.isArray(incomingScans)) return;
+    if (!stagingState.loaded && (!Array.isArray(incomingScans) || incomingScans.length === 0)) return;
+    const count = unassignedBatches.length;
+    const prevCount = prevUnassignedCountRef.current;
+    prevUnassignedCountRef.current = count;
+
+    if (count === 0) {
+      if (prevCount === null) {
+        if (scanStagingLayout.unassignedManualOverride !== false && !scanStagingLayout.unassignedCollapsed) {
+          updateStagingLayout((prev) => ({
+            ...prev,
+            unassignedCollapsed: true,
+          }));
+        }
+      } else if (prevCount > 0) {
+        updateStagingLayout((prev) => ({
+          ...prev,
+          unassignedCollapsed: true,
+          unassignedManualOverride: prev.unassignedManualOverride === true ? true : null,
+        }));
+      }
+    } else if (count > 0) {
+      if (
+        !scanStagingLayout.reviewFocusActive &&
+        scanStagingLayout.unassignedManualOverride !== true &&
+        scanStagingLayout.unassignedCollapsed
+      ) {
+        updateStagingLayout((prev) => ({
+          ...prev,
+          unassignedCollapsed: false,
+        }));
+      }
+    }
+  }, [
+    stagingState.loaded,
+    incomingScans,
+    unassignedBatches.length,
+    scanStagingLayout.unassignedCollapsed,
+    scanStagingLayout.unassignedManualOverride,
+    scanStagingLayout.reviewFocusActive,
+    updateStagingLayout,
+  ]);
 
   const scopedBatches = useMemo(
     () => (Array.isArray(stagingState.scoped_batches) ? stagingState.scoped_batches : []),
@@ -8902,10 +9039,12 @@ function MultiSetScopeFilterBar({
 
   const activeQueueSummary = stagingState.active_queue_summary || {
     is_running: false,
+    is_staging: false,
     total_cards: 0,
     completed_cards: 0,
     active_workers: 0,
     per_batch_progress: [],
+    staging_progress: null,
   };
 
   // Prune stale checked boxes if batches moved out of unassignedBatches
@@ -9438,8 +9577,20 @@ function MultiSetScopeFilterBar({
       setIngestCardSightFb(batchObj.enable_cardsight_fallback);
     }
     setEditingBatchNames([bName]);
-    if (scopeBuilderRef.current && typeof scopeBuilderRef.current.scrollIntoView === 'function') {
-      scopeBuilderRef.current.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    updateStagingLayout((prev) => ({
+      ...prev,
+      builderCollapsed: false,
+      reviewFocusActive: false,
+    }));
+    const scrollBuilder = () => {
+      if (scopeBuilderRef.current && typeof scopeBuilderRef.current.scrollIntoView === 'function') {
+        scopeBuilderRef.current.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+      }
+    };
+    if (typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function') {
+      window.requestAnimationFrame(scrollBuilder);
+    } else {
+      scrollBuilder();
     }
   };
 
@@ -9513,17 +9664,23 @@ function MultiSetScopeFilterBar({
     return scopedBatches.filter((b) => {
       const qp = getBatchQueueProgress(b);
       const st = String(qp?.status || '').trim();
-      return !['staged', 'running', 'READY_FOR_REVIEW'].includes(st);
+      return !['staging', 'staged', 'running', 'READY_FOR_REVIEW'].includes(st);
     });
   }, [scopedBatches, getBatchQueueProgress]);
 
+  const isStagingOrRunning = Boolean(
+    activeQueueSummary.is_running ||
+    activeQueueSummary.is_staging ||
+    activeQueueSummary.staging_progress?.is_staging
+  );
+
   const readyToStartBatches = useMemo(() => {
-    if (activeQueueSummary.is_running) return unstartedScopedBatches;
+    if (isStagingOrRunning) return unstartedScopedBatches;
     return scopedBatches.filter((b) => {
       const qp = getBatchQueueProgress(b);
       return String(qp?.status || '').trim() !== 'READY_FOR_REVIEW';
     });
-  }, [scopedBatches, activeQueueSummary.is_running, unstartedScopedBatches, getBatchQueueProgress]);
+  }, [scopedBatches, isStagingOrRunning, unstartedScopedBatches, getBatchQueueProgress]);
 
   const readyCount = readyToStartBatches.length;
   const readyCards = useMemo(
@@ -9534,15 +9691,37 @@ function MultiSetScopeFilterBar({
 
   const handleStartScopedQueue = () => {
     if (startingQueue) return;
-    if (activeQueueSummary.is_running && unstartedCount === 0) return;
-    if (!activeQueueSummary.is_running && readyCount === 0) return;
+    if (isStagingOrRunning && unstartedCount === 0) return;
+    if (!isStagingOrRunning && readyCount === 0) return;
 
-    const targetNames = activeQueueSummary.is_running
-      ? unstartedScopedBatches.map(getStagingBatchName).filter(Boolean)
-      : readyToStartBatches.map(getStagingBatchName).filter(Boolean);
+    const targetBatches = isStagingOrRunning ? unstartedScopedBatches : readyToStartBatches;
+    const targetNames = targetBatches.map(getStagingBatchName).filter(Boolean);
+    const targetCardsEst = targetBatches.reduce((sum, b) => sum + getStagingCardCount(b), 0);
 
-    const isAppending = Boolean(activeQueueSummary.is_running);
+    const isAppending = Boolean(isStagingOrRunning);
     setStartingQueue(true);
+    setOptimisticStaging({
+      total_batches: Math.max(1, targetNames.length),
+      current_batch_idx: 1,
+      current_batch_name: targetNames[0] || '',
+      staged_batches: 0,
+      staged_cards: 0,
+      total_estimated_cards: targetCardsEst,
+      multifeeds_quarantined: 0,
+    });
+
+    // Auto-collapse Scope Builder (Section 2) & empty Section 3 while keeping Section 1 visible
+    setSetPickerOpen(false);
+    setPresetMenuOpen(false);
+    setCardSizePickerOpen(false);
+    setExpandedSet('');
+    updateStagingLayout((prev) => ({
+      ...prev,
+      builderCollapsed: true,
+      unassignedCollapsed: unassignedBatches.length === 0 ? true : prev.unassignedCollapsed,
+      reviewFocusActive: false,
+    }));
+
     fetch(`${NODE_API_BASE}/scan-staging/start`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -9567,6 +9746,10 @@ function MultiSetScopeFilterBar({
         }
         if (!applyStagingPayload(res)) {
           fetchStagingState({ refresh: true });
+        } else {
+          setTimeout(() => {
+            fetchStagingState({ refresh: false, silent: true });
+          }, 150);
         }
         if (res?.lanes && typeof syncLanesPayload === 'function') {
           syncLanesPayload(res.lanes);
@@ -9577,14 +9760,29 @@ function MultiSetScopeFilterBar({
         if (firstSlot && typeof setSelectedMonitorLane === 'function') {
           setSelectedMonitorLane(firstSlot);
         }
-        const enqCards = Number(res?.enqueue_result?.enqueued_cards ?? readyCards);
-        const enqBatches = Number(res?.enqueue_result?.enqueued_batches ?? targetNames.length);
+        const enqCards = Number(
+          res?.estimated_cards ??
+          res?.enqueue_result?.enqueued_cards ??
+          res?.enqueue_result?.estimated_cards ??
+          targetCardsEst
+        );
+        const enqBatches = Number(
+          res?.total_batches ??
+          res?.enqueue_result?.enqueued_batches ??
+          res?.enqueue_result?.total_batches ??
+          targetNames.length
+        );
+        const startedAsyncStaging = res?.status === 'staging' || res?.enqueue_result?.status === 'staging';
         if (pushNotification) {
           pushNotification(
             isAppending
               ? `➕ Appended ${enqBatches} Scoped Batch${enqBatches === 1 ? '' : 'es'} to Queue`
-              : `🚀 Processing ${enqBatches} Scoped Batch${enqBatches === 1 ? '' : 'es'}`,
-            `${enqCards.toLocaleString()} card(s) staged in contiguous stack order across parallel workers.`,
+              : startedAsyncStaging
+                ? `⚡ Staging ${enqBatches} Scoped Batch${enqBatches === 1 ? '' : 'es'}`
+                : `🚀 Processing ${enqBatches} Scoped Batch${enqBatches === 1 ? '' : 'es'}`,
+            startedAsyncStaging
+              ? `Pre-SKU multifeed & stack-order preflight started for ~${enqCards.toLocaleString()} card(s); parallel workers launch right after Batch #1.`
+              : `${enqCards.toLocaleString()} card(s) staged in contiguous stack order across parallel workers.`,
             'Queue',
             'success'
           );
@@ -9595,7 +9793,10 @@ function MultiSetScopeFilterBar({
           pushNotification('Queue Start Error', err?.message || 'Network error starting scoped queue.', 'Queue', 'error');
         }
       })
-      .finally(() => setStartingQueue(false));
+      .finally(() => {
+        setStartingQueue(false);
+        setOptimisticStaging(null);
+      });
   };
 
   const toggleUnassignedBatch = (bName, visibleIdx, isShiftKey = false) => {
@@ -9875,8 +10076,175 @@ function MultiSetScopeFilterBar({
     ));
   };
 
+  const scopedCollapsed = Boolean(scanStagingLayout.scopedCollapsed);
+  const builderCollapsed = Boolean(scanStagingLayout.builderCollapsed);
+  const unassignedCollapsed = Boolean(scanStagingLayout.unassignedCollapsed);
+  const allSectionsCollapsed = Boolean(scopedCollapsed && builderCollapsed && unassignedCollapsed);
+
+  const shouldIgnoreHeaderToggleClick = (e) => {
+    if (!e || !e.target || typeof e.target.closest !== 'function') return false;
+    return Boolean(e.target.closest('button, input, label, a'));
+  };
+
+  const handleToggleScopedSection = (e) => {
+    if (shouldIgnoreHeaderToggleClick(e)) return;
+    updateStagingLayout((prev) => {
+      const nextScoped = !prev.scopedCollapsed;
+      const nextAll = Boolean(nextScoped && prev.builderCollapsed && prev.unassignedCollapsed);
+      return {
+        ...prev,
+        scopedCollapsed: nextScoped,
+        reviewFocusActive: nextAll ? prev.reviewFocusActive : false,
+      };
+    });
+  };
+
+  const handleToggleBuilderSection = (e) => {
+    if (shouldIgnoreHeaderToggleClick(e)) return;
+    if (!builderCollapsed) {
+      setSetPickerOpen(false);
+      setPresetMenuOpen(false);
+      setCardSizePickerOpen(false);
+      setExpandedSet('');
+    }
+    updateStagingLayout((prev) => {
+      const nextBuilder = !prev.builderCollapsed;
+      const nextAll = Boolean(prev.scopedCollapsed && nextBuilder && prev.unassignedCollapsed);
+      return {
+        ...prev,
+        builderCollapsed: nextBuilder,
+        reviewFocusActive: nextAll ? prev.reviewFocusActive : false,
+      };
+    });
+  };
+
+  const handleToggleUnassignedSection = (e) => {
+    if (shouldIgnoreHeaderToggleClick(e)) return;
+    const hasUnassigned = unassignedBatches.length > 0;
+    updateStagingLayout((prev) => {
+      const nextUnassigned = !prev.unassignedCollapsed;
+      const nextOverride = hasUnassigned
+        ? (nextUnassigned ? true : null)
+        : (nextUnassigned ? null : false);
+      const nextAll = Boolean(prev.scopedCollapsed && prev.builderCollapsed && nextUnassigned);
+      return {
+        ...prev,
+        unassignedCollapsed: nextUnassigned,
+        unassignedManualOverride: nextOverride,
+        reviewFocusActive: nextAll ? prev.reviewFocusActive : false,
+      };
+    });
+  };
+
+  const handleReviewFocusBtnClick = () => {
+    if (!allSectionsCollapsed) {
+      setSetPickerOpen(false);
+      setPresetMenuOpen(false);
+      setCardSizePickerOpen(false);
+      setExpandedSet('');
+    }
+    if (typeof onToggleReviewFocus === 'function') {
+      onToggleReviewFocus(unassignedBatches.length === 0);
+      return;
+    }
+    updateStagingLayout((prev) => {
+      const currentlyAll = Boolean(prev.scopedCollapsed && prev.builderCollapsed && prev.unassignedCollapsed);
+      if (!currentlyAll) {
+        return {
+          ...prev,
+          scopedCollapsed: true,
+          builderCollapsed: true,
+          unassignedCollapsed: true,
+          reviewFocusActive: true,
+        };
+      }
+      return {
+        ...prev,
+        scopedCollapsed: false,
+        builderCollapsed: false,
+        unassignedCollapsed: unassignedBatches.length === 0,
+        unassignedManualOverride: null,
+        reviewFocusActive: false,
+      };
+    });
+  };
+
+  const rawStagingProg =
+    activeQueueSummary && activeQueueSummary.staging_progress && typeof activeQueueSummary.staging_progress === 'object'
+      ? activeQueueSummary.staging_progress
+      : null;
+  const isStagingActive = Boolean(rawStagingProg?.is_staging || activeQueueSummary?.is_staging || startingQueue);
+  const stgTotalBatches = Math.max(
+    1,
+    Number(rawStagingProg?.total_batches || optimisticStaging?.total_batches || readyCount || scopedBatches.length || 1)
+  );
+  const stgStagedBatches = Math.max(0, Number(rawStagingProg?.staged_batches ?? optimisticStaging?.staged_batches ?? 0));
+  const stgCurrentBatchIdx = Math.min(
+    stgTotalBatches,
+    Math.max(1, Number(rawStagingProg?.current_batch_idx || (stgStagedBatches + 1) || optimisticStaging?.current_batch_idx || 1))
+  );
+  const stgCurrentBatchName = String(
+    rawStagingProg?.current_batch_name || optimisticStaging?.current_batch_name || ''
+  ).trim();
+  const stgStagedCards = Math.max(0, Number(rawStagingProg?.staged_cards ?? optimisticStaging?.staged_cards ?? 0));
+  const stgTotalEstCards = Math.max(
+    stgStagedCards,
+    Number(rawStagingProg?.total_estimated_cards || optimisticStaging?.total_estimated_cards || readyCards || 0)
+  );
+  const stgPairIdx = Math.max(0, Number(rawStagingProg?.current_pair_idx || 0));
+  const stgBatchPairs = Math.max(0, Number(rawStagingProg?.current_batch_pairs || 0));
+  const stgMultifeeds = Math.max(0, Number(rawStagingProg?.multifeeds_quarantined || 0));
+  const stgLastMsg = String(rawStagingProg?.last_message || '').trim();
+  const stgEffectiveCards = Math.min(stgTotalEstCards, stgStagedCards + (stgPairIdx > 0 ? stgPairIdx : 0));
+  const stgPct = stgTotalEstCards > 0
+    ? Math.max(4, Math.min(100, Math.round((stgEffectiveCards / stgTotalEstCards) * 100)))
+    : Math.max(5, Math.min(100, Math.round((stgStagedBatches / stgTotalBatches) * 100)));
+
+  const overallQueueTotal = Math.max(1, Number(activeQueueSummary.total_cards || 1));
+  const overallQueueDone = Math.max(0, Number(activeQueueSummary.completed_cards || 0));
+  const overallQueuePct = Math.max(0, Math.min(100, Math.round((overallQueueDone / overallQueueTotal) * 100)));
+
+  const activeRunningBatchLabel = useMemo(() => {
+    if (!activeQueueSummary.is_running) return '';
+    for (let i = 0; i < scopedBatches.length; i += 1) {
+      const sb = scopedBatches[i];
+      const qp = getBatchQueueProgress(sb);
+      const st = String(qp?.status || '').trim();
+      if (st === 'running' || st === 'staged') {
+        const bName = getStagingBatchName(sb);
+        const tot = Math.max(1, Number(qp?.total_cards || getStagingCardCount(sb) || 1));
+        const dn = Math.max(0, Number(qp?.completed_cards ?? qp?.done_cards ?? 0));
+        const pct = Math.max(0, Math.min(100, Math.round((dn / tot) * 100)));
+        return `#${sb.batting_order || i + 1} ${bName} (${pct}%)`;
+      }
+    }
+    return '';
+  }, [activeQueueSummary.is_running, scopedBatches, getBatchQueueProgress]);
+
+  const totalUnassignedCards = useMemo(
+    () => unassignedBatches.reduce((sum, b) => sum + getStagingCardCount(b), 0),
+    [unassignedBatches]
+  );
+
+  const processBtnDisabled =
+    startingQueue ||
+    (isStagingOrRunning ? unstartedCount === 0 : readyCount === 0);
+
+  const processBtnLabel = (() => {
+    if (startingQueue || (isStagingActive && unstartedCount === 0)) {
+      return `⏳ Staging Batch ${stgCurrentBatchIdx}/${stgTotalBatches}...`;
+    }
+    if (isStagingOrRunning) {
+      if (unstartedCount > 0) {
+        return `➕ Append ${unstartedCount} Scoped Batch${unstartedCount === 1 ? '' : 'es'}${scopedCollapsed ? '' : ' to Running Queue'}`;
+      }
+      return `⚙️ Processing Queue (${overallQueueDone.toLocaleString()}/${Number(activeQueueSummary.total_cards || 0).toLocaleString()} cards • ${Number(activeQueueSummary.active_workers || 0)} workers)`;
+    }
+    return `🚀 Process Scoped Batches (${readyCount} batch${readyCount === 1 ? '' : 'es'} • ${readyCards.toLocaleString()} cards)`;
+  })();
+
   return (
-    <div className="space-y-2.5">
+    <div className={allSectionsCollapsed ? 'space-y-1' : 'space-y-2'}>
       {/* TOP WORKSPACE TITLE BAR */}
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex flex-wrap items-center gap-2">
@@ -9887,11 +10255,32 @@ function MultiSetScopeFilterBar({
             {scopedBatches.length} Scoped • {unassignedBatches.length} Unassigned
           </span>
         </div>
-        {activeQueueSummary.is_running && (
-          <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-emerald-950/90 border border-emerald-500/70 text-[11px] font-mono font-bold text-emerald-200 animate-pulse">
-            ⚙️ Queue Active: {Number(activeQueueSummary.completed_cards || 0).toLocaleString()} / {Number(activeQueueSummary.total_cards || 0).toLocaleString()} cards • {Number(activeQueueSummary.active_workers || 0)} worker{Number(activeQueueSummary.active_workers || 0) === 1 ? '' : 's'}
-          </span>
-        )}
+        <div className="flex flex-wrap items-center gap-2">
+          {isStagingActive && (
+            <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-amber-950/90 border border-amber-400/70 text-[11px] font-mono font-bold text-amber-200 animate-pulse">
+              ⚡ Staging Batch {stgCurrentBatchIdx}/{stgTotalBatches}
+              {stgCurrentBatchName ? ` (${stgCurrentBatchName})` : ''} • {stgStagedCards.toLocaleString()}/{stgTotalEstCards.toLocaleString()} cards
+            </span>
+          )}
+          {activeQueueSummary.is_running && (!isStagingActive || Number(activeQueueSummary.active_workers || 0) > 0) && (
+            <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-emerald-950/90 border border-emerald-500/70 text-[11px] font-mono font-bold text-emerald-200 animate-pulse">
+              ⚙️ Queue Active: {overallQueueDone.toLocaleString()} / {Number(activeQueueSummary.total_cards || 0).toLocaleString()} cards • {Number(activeQueueSummary.active_workers || 0)} worker{Number(activeQueueSummary.active_workers || 0) === 1 ? '' : 's'}
+            </span>
+          )}
+          <button
+            type="button"
+            data-testid="review-focus-toggle-top"
+            onClick={handleReviewFocusBtnClick}
+            title={allSectionsCollapsed ? 'Expand Batch Scan Processor staging sections' : 'Collapse all 3 staging sections to maximize Uncommitted Batches review area'}
+            className={`px-2.5 py-1 rounded-lg border text-[11px] font-semibold transition ${
+              allSectionsCollapsed
+                ? 'bg-cyan-950/85 hover:bg-cyan-900 border-cyan-500/60 text-cyan-200'
+                : 'bg-slate-900 hover:bg-slate-800 border-slate-700 text-slate-200'
+            }`}
+          >
+            {allSectionsCollapsed ? '⬇️ Expand Staging' : '⬆️ Collapse Staging (Review Focus)'}
+          </button>
+        </div>
       </div>
 
       {/* =====================================================================
@@ -9899,213 +10288,307 @@ function MultiSetScopeFilterBar({
          ===================================================================== */}
       <div
         data-testid="scoped-ready-queue-section"
-        className="rounded-xl bg-slate-950/80 border border-emerald-500/35 p-2.5 space-y-2"
+        className={`rounded-xl bg-slate-950/80 border border-emerald-500/35 transition ${
+          scopedCollapsed ? 'px-2.5 py-1 min-h-[38px] flex items-center' : 'p-2.5 space-y-2'
+        }`}
       >
-        {scopedBatches.length === 0 ? (
-          <div className="flex items-center justify-between gap-2 px-1 py-0.5 text-xs text-slate-400">
-            <span>
-              🎯 <strong className="text-slate-200">Scoped &amp; Ready Queue:</strong> No batches scoped yet — check incoming batches below, configure sets in the Scope Builder, and click <strong className="text-emerald-300">Assign Scope</strong> to build your Batting Order.
-            </span>
+        <div
+          role="button"
+          tabIndex={0}
+          aria-expanded={!scopedCollapsed}
+          data-testid="toggle-scoped-queue-section"
+          onClick={handleToggleScopedSection}
+          onKeyDown={(e) => {
+            if (e.target === e.currentTarget && (e.key === 'Enter' || e.key === ' ')) {
+              e.preventDefault();
+              handleToggleScopedSection(e);
+            }
+          }}
+          className="w-full flex flex-wrap items-center justify-between gap-2 cursor-pointer select-none"
+        >
+          <div className="flex flex-wrap items-center gap-2 min-w-0 flex-1">
+            <span className="text-xs font-mono text-emerald-300 shrink-0">{scopedCollapsed ? '▸' : '▾'}</span>
+            <h3 className="text-xs font-extrabold text-emerald-200 tracking-wide shrink-0">
+              {scopedCollapsed
+                ? `🎯 Scoped & Ready (${scopedBatches.length})`
+                : `🎯 Scoped & Ready Queue — Batting Order (${scopedBatches.length})`}
+            </h3>
+
+            {scopedCollapsed ? (
+              <>
+                <span className="text-[11px] font-mono text-slate-300 truncate">
+                  {isStagingActive
+                    ? `Staging Batch ${stgCurrentBatchIdx}/${stgTotalBatches}${stgCurrentBatchName ? ` • ${stgCurrentBatchName}` : ''}... (${stgStagedCards.toLocaleString()} / ${stgTotalEstCards.toLocaleString()} cards)`
+                    : activeQueueSummary.is_running
+                      ? `Processing ${overallQueueDone.toLocaleString()} / ${Number(activeQueueSummary.total_cards || 0).toLocaleString()} cards${activeRunningBatchLabel ? ` • ${activeRunningBatchLabel}` : ''} • ${Number(activeQueueSummary.active_workers || 0)} worker${Number(activeQueueSummary.active_workers || 0) === 1 ? '' : 's'}`
+                      : scopedBatches.length > 0
+                        ? `${readyCount} ready • ${readyCards.toLocaleString()} card${readyCards === 1 ? '' : 's'}`
+                        : 'No batches scoped yet'}
+                </span>
+                {(isStagingActive || activeQueueSummary.is_running) && (
+                  <div className="w-24 sm:w-32 h-1.5 rounded-full bg-slate-900 border border-slate-800 overflow-hidden shrink-0">
+                    <div
+                      className={`h-full transition-all duration-300 ${
+                        isStagingActive
+                          ? 'bg-gradient-to-r from-amber-400 via-cyan-400 to-emerald-400'
+                          : 'bg-gradient-to-r from-cyan-400 to-emerald-400'
+                      }`}
+                      style={{ width: `${isStagingActive ? stgPct : overallQueuePct}%` }}
+                    />
+                  </div>
+                )}
+              </>
+            ) : (
+              activeQueueSummary.is_running && unstartedCount > 0 && (
+                <span className="px-2 py-0.5 rounded-full bg-cyan-950/85 border border-cyan-500/50 text-[10.5px] font-mono text-cyan-200">
+                  ⚙️ Processing Queue ({overallQueueDone.toLocaleString()}/{Number(activeQueueSummary.total_cards || 0).toLocaleString()} cards • {Number(activeQueueSummary.active_workers || 0)} workers)
+                </span>
+              )
+            )}
           </div>
-        ) : (
+
+          <button
+            type="button"
+            data-testid="process-scoped-batches-btn"
+            disabled={processBtnDisabled}
+            onClick={(e) => {
+              e.stopPropagation();
+              handleStartScopedQueue();
+            }}
+            className={`${scopedCollapsed ? 'px-2.5 py-1 text-[11px]' : 'px-3.5 py-1.5 text-xs'} rounded-xl font-extrabold transition shadow-sm shrink-0 ${
+              isStagingOrRunning && unstartedCount === 0
+                ? 'bg-slate-900 border border-emerald-500/50 text-emerald-200 cursor-default opacity-90'
+                : `${skin.accentBtn} disabled:opacity-45`
+            }`}
+          >
+            {processBtnLabel}
+          </button>
+        </div>
+
+        {!scopedCollapsed && (
           <>
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex flex-wrap items-center gap-2">
-                <h3 className="text-xs font-extrabold text-emerald-200 tracking-wide">
-                  🎯 Scoped &amp; Ready Queue — Batting Order ({scopedBatches.length})
-                </h3>
-                {activeQueueSummary.is_running && unstartedCount > 0 && (
-                  <span className="px-2 py-0.5 rounded-full bg-cyan-950/85 border border-cyan-500/50 text-[10.5px] font-mono text-cyan-200">
-                    ⚙️ Processing Queue ({Number(activeQueueSummary.completed_cards || 0).toLocaleString()}/{Number(activeQueueSummary.total_cards || 0).toLocaleString()} cards • {Number(activeQueueSummary.active_workers || 0)} workers)
-                  </span>
-                )}
-              </div>
-
-              <button
-                type="button"
-                data-testid="process-scoped-batches-btn"
-                disabled={startingQueue || (activeQueueSummary.is_running ? unstartedCount === 0 : readyCount === 0)}
-                onClick={handleStartScopedQueue}
-                className={`px-3.5 py-1.5 rounded-xl text-xs font-extrabold transition shadow-sm ${
-                  activeQueueSummary.is_running && unstartedCount === 0
-                    ? 'bg-slate-900 border border-emerald-500/50 text-emerald-200 cursor-default opacity-90'
-                    : `${skin.accentBtn} disabled:opacity-45`
-                }`}
+            {isStagingActive && (
+              <div
+                data-testid="live-staging-progress-banner"
+                className="rounded-xl bg-amber-950/35 border border-amber-400/60 px-3 py-2 space-y-1.5"
               >
-                {activeQueueSummary.is_running ? (
-                  unstartedCount > 0 ? (
-                    `➕ Append ${unstartedCount} Scoped Batch${unstartedCount === 1 ? '' : 'es'} to Running Queue`
-                  ) : (
-                    `⚙️ Processing Queue (${Number(activeQueueSummary.completed_cards || 0).toLocaleString()}/${Number(activeQueueSummary.total_cards || 0).toLocaleString()} cards • ${Number(activeQueueSummary.active_workers || 0)} workers)`
-                  )
-                ) : (
-                  `🚀 Process Scoped Batches (${readyCount} batch${readyCount === 1 ? '' : 'es'} • ${readyCards.toLocaleString()} cards)`
-                )}
-              </button>
-            </div>
-
-            <div className="max-h-56 overflow-y-auto space-y-1.5 pr-0.5">
-              {scopedBatches.map((b, idx) => {
-                const bName = getStagingBatchName(b);
-                const cardCnt = getStagingCardCount(b);
-                const orphanCnt = getStagingOrphanCount(b);
-                const isBeingEdited = editingBatchNames.includes(bName);
-                const qp = getBatchQueueProgress(b);
-                const qpStatus = String(qp?.status || '').trim();
-                const qpTotal = Math.max(1, Number(qp?.total_cards || cardCnt || 1));
-                const qpDone = Number(qp?.completed_cards ?? qp?.done_cards ?? 0);
-                const qpPct = Math.max(0, Math.min(100, Math.round((qpDone / qpTotal) * 100)));
-                const qpWorkers = Number(qp?.active_workers ?? activeQueueSummary.active_workers ?? 0);
-                const isMidRun = qpStatus === 'running' || qpStatus === 'staged';
-
-                return (
-                  <div
-                    key={bName}
-                    data-testid={`scoped-batch-row-${bName}`}
-                    className={`rounded-xl border px-2.5 py-1.5 flex flex-col gap-1.5 transition ${
-                      isBeingEdited
-                        ? 'bg-amber-950/35 border-amber-400/80 ring-1 ring-amber-400/50'
-                        : 'bg-slate-900/80 border-slate-800 hover:border-slate-700'
-                    }`}
-                  >
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      {/* LEFT: BATTING ORDER + REORDER + BATCH NAME + COUNTS + INLINE CHIPS */}
-                      <div className="flex flex-wrap items-center gap-1.5 min-w-0 flex-1">
-                        <span className="px-1.5 py-0.5 rounded-md bg-emerald-950/90 border border-emerald-500/60 text-emerald-200 font-mono text-[11px] font-extrabold shrink-0">
-                          #{b.batting_order || idx + 1}
-                        </span>
-                        <div className="inline-flex items-center rounded-md bg-slate-950 border border-slate-800 shrink-0">
-                          <button
-                            type="button"
-                            aria-label="Move up"
-                            data-testid="move-up-btn"
-                            disabled={idx === 0 || stagingBusy}
-                            onClick={() => handleReorderScopedBatch(bName, 'up')}
-                            title="Move earlier in Batting Order"
-                            className="px-1.5 py-0.5 text-[11px] font-bold text-slate-300 hover:text-white disabled:opacity-30 transition"
-                          >
-                            ↑
-                          </button>
-                          <button
-                            type="button"
-                            aria-label="Move down"
-                            data-testid="move-down-btn"
-                            disabled={idx === scopedBatches.length - 1 || stagingBusy}
-                            onClick={() => handleReorderScopedBatch(bName, 'down')}
-                            title="Move later in Batting Order"
-                            className="px-1.5 py-0.5 text-[11px] font-bold text-slate-300 hover:text-white disabled:opacity-30 border-l border-slate-800 transition"
-                          >
-                            ↓
-                          </button>
-                        </div>
-
-                        <span className="text-xs font-bold text-white font-mono truncate max-w-[240px]" title={bName}>
-                          {bName}
-                        </span>
-
-                        <span className="px-2 py-0.5 rounded-full bg-slate-950 border border-slate-700 text-[10.5px] font-mono text-slate-200 shrink-0">
-                          {cardCnt.toLocaleString()} card{cardCnt === 1 ? '' : 's'}
-                        </span>
-
-                        {renderHolderBadges(b)}
-
-                        {orphanCnt > 0 && (
-                          <button
-                            type="button"
-                            onClick={() => openOrphanPairingModal && openOrphanPairingModal(bName)}
-                            className="px-2 py-0.5 rounded-full bg-amber-950/90 hover:bg-amber-900 border border-amber-500/70 text-[10px] font-bold text-amber-200 shrink-0"
-                          >
-                            ⚠️ {orphanCnt} orphan
-                          </button>
-                        )}
-
-                        <button
-                          type="button"
-                          ref={(el) => {
-                            if (el) peekBtnRefsMap.current[bName] = el;
-                          }}
-                          data-testid={`peek-sample-btn-${bName}`}
-                          onClick={(e) => handleOpenPeek(bName, e.currentTarget)}
-                          title={`Peek sample scan image for ${bName}`}
-                          className={`px-2 py-0.5 rounded-lg border text-[10.5px] font-semibold transition shrink-0 ${
-                            peekBatch === bName
-                              ? 'bg-cyan-950 border-cyan-400 text-cyan-100'
-                              : 'bg-slate-950 hover:bg-slate-800 border-slate-700 text-slate-300'
-                          }`}
-                        >
-                          👁️ Peek
-                        </button>
-
-                        {isBeingEdited && (
-                          <span className="px-2 py-0.5 rounded-full bg-amber-500/20 border border-amber-400 text-amber-200 text-[10px] font-bold">
-                            ✏️ Editing Scope
-                          </span>
-                        )}
-
-                        {b.preset_name && (
-                          <span className="px-1.5 py-0.5 rounded bg-violet-950/80 border border-violet-500/50 text-violet-200 text-[10px] font-semibold">
-                            📑 {b.preset_name}
-                          </span>
-                        )}
-
-                        <span className="text-slate-700 text-xs select-none">•</span>
-
-                        {/* ALL ASSIGNED SCOPE CHIPS VISIBLY INLINE */}
-                        <div className="inline-flex flex-wrap items-center gap-1">
-                          {renderInlineAssignedScopeChips(b)}
-                        </div>
-                      </div>
-
-                      {/* RIGHT: STATUS PILL + EDIT SCOPE + UNASSIGN */}
-                      <div className="flex items-center gap-1.5 shrink-0">
-                        {qpStatus === 'READY_FOR_REVIEW' && (
-                          <span className="px-2 py-0.5 rounded-full bg-emerald-950/90 border border-emerald-500/70 text-emerald-200 text-[10.5px] font-bold">
-                            ✅ Ready for Review
-                          </span>
-                        )}
-                        <button
-                          type="button"
-                          data-testid="edit-scope-btn"
-                          onClick={() => handleEditScopedBatch(b)}
-                          className={`px-2.5 py-1 rounded-lg border text-[11px] font-semibold transition ${
-                            isBeingEdited
-                              ? 'bg-amber-500/25 border-amber-400 text-amber-100'
-                              : 'bg-slate-950 hover:bg-slate-800 border-slate-700 text-sky-300'
-                          }`}
-                        >
-                          ✏️ Edit Scope
-                        </button>
-                        <button
-                          type="button"
-                          data-testid="unassign-scope-btn"
-                          disabled={stagingBusy || qpStatus === 'running'}
-                          onClick={() => handleUnassignScopedBatch(bName)}
-                          title={qpStatus === 'running' ? 'Batch is actively processing in worker queue' : `Unassign scope and return ${bName} to Unassigned`}
-                          className="px-2.5 py-1 rounded-lg bg-slate-950 hover:bg-rose-950/80 disabled:opacity-40 border border-slate-700 hover:border-rose-500/60 text-[11px] font-semibold text-rose-300 transition"
-                        >
-                          ✕ Unassign
-                        </button>
-                      </div>
-                    </div>
-
-                    {/* LIVE PER-BATCH QUEUE PROGRESS BAR */}
-                    {isMidRun && (
-                      <div className="flex items-center gap-2.5 pt-0.5">
-                        <div className="flex-1 h-1.5 rounded-full bg-slate-950 border border-slate-800 overflow-hidden">
-                          <div
-                            className="h-full bg-gradient-to-r from-cyan-400 to-emerald-400 transition-all duration-300"
-                            style={{ width: `${qpPct}%` }}
-                          />
-                        </div>
-                        <span className="text-[10.5px] font-mono text-cyan-200 shrink-0">
-                          {qpDone.toLocaleString()} / {qpTotal.toLocaleString()} cards • {qpWorkers} worker(s) active
-                        </span>
-                      </div>
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <div className="flex flex-wrap items-center gap-2 min-w-0">
+                    <span className="font-extrabold text-amber-200">
+                      ⚡ Staging Batch {stgCurrentBatchIdx}/{stgTotalBatches}
+                      {stgCurrentBatchName ? ` (${stgCurrentBatchName})` : ''} • Pre-SKU Multifeed &amp; Stack Order Check...
+                    </span>
+                    {stgBatchPairs > 0 && stgPairIdx > 0 && (
+                      <span className="px-2 py-0.5 rounded-full bg-slate-950/90 border border-cyan-500/50 text-[10.5px] font-mono text-cyan-200">
+                        {stgPairIdx.toLocaleString()}/{stgBatchPairs.toLocaleString()} pairs preflighted
+                      </span>
+                    )}
+                    {stgMultifeeds > 0 && (
+                      <span className="px-2 py-0.5 rounded-full bg-rose-950/90 border border-rose-500/70 text-[10.5px] font-mono font-bold text-rose-200">
+                        ⚠️ {stgMultifeeds} multifeed{stgMultifeeds === 1 ? '' : 's'} quarantined
+                      </span>
                     )}
                   </div>
-                );
-              })}
-            </div>
+                  <span className="font-mono text-[11px] font-bold text-emerald-200 shrink-0">
+                    {stgStagedCards.toLocaleString()} / {stgTotalEstCards.toLocaleString()} cards staged ({stgPct}%)
+                  </span>
+                </div>
+                <div className="w-full h-2 rounded-full bg-slate-950 border border-slate-800 overflow-hidden">
+                  <div
+                    className="h-full bg-gradient-to-r from-amber-400 via-cyan-400 to-emerald-400 transition-all duration-300"
+                    style={{ width: `${stgPct}%` }}
+                  />
+                </div>
+                {stgLastMsg && (
+                  <div className="text-[10.5px] font-mono text-slate-300 truncate" title={stgLastMsg}>
+                    {stgLastMsg}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {scopedBatches.length === 0 ? (
+              <div className="flex items-center justify-between gap-2 px-1 py-0.5 text-xs text-slate-400">
+                <span>
+                  No batches scoped yet — check incoming batches below, configure sets in the Scope Builder, and click <strong className="text-emerald-300">Assign Scope</strong> to build your Batting Order.
+                </span>
+              </div>
+            ) : (
+              <div className="max-h-56 overflow-y-auto space-y-1.5 pr-0.5">
+                {scopedBatches.map((b, idx) => {
+                  const bName = getStagingBatchName(b);
+                  const cardCnt = getStagingCardCount(b);
+                  const orphanCnt = getStagingOrphanCount(b);
+                  const isBeingEdited = editingBatchNames.includes(bName);
+                  const qp = getBatchQueueProgress(b);
+                  const qpStatus = String(qp?.status || '').trim();
+                  const qpTotal = Math.max(1, Number(qp?.total_cards || cardCnt || 1));
+                  const qpDone = Number(qp?.completed_cards ?? qp?.done_cards ?? 0);
+                  const qpPct = Math.max(0, Math.min(100, Math.round((qpDone / qpTotal) * 100)));
+                  const qpWorkers = Number(qp?.active_workers ?? activeQueueSummary.active_workers ?? 0);
+                  const isMidRun = qpStatus === 'running' || qpStatus === 'staged';
+                  const isStagingRow = qpStatus === 'staging';
+
+                  return (
+                    <div
+                      key={bName}
+                      data-testid={`scoped-batch-row-${bName}`}
+                      className={`rounded-xl border px-2.5 py-1.5 flex flex-col gap-1.5 transition ${
+                        isBeingEdited
+                          ? 'bg-amber-950/35 border-amber-400/80 ring-1 ring-amber-400/50'
+                          : isStagingRow && stgCurrentBatchName === bName
+                            ? 'bg-amber-950/20 border-amber-500/60'
+                            : 'bg-slate-900/80 border-slate-800 hover:border-slate-700'
+                      }`}
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        {/* LEFT: BATTING ORDER + REORDER + BATCH NAME + COUNTS + INLINE CHIPS */}
+                        <div className="flex flex-wrap items-center gap-1.5 min-w-0 flex-1">
+                          <span className="px-1.5 py-0.5 rounded-md bg-emerald-950/90 border border-emerald-500/60 text-emerald-200 font-mono text-[11px] font-extrabold shrink-0">
+                            #{b.batting_order || idx + 1}
+                          </span>
+                          <div className="inline-flex items-center rounded-md bg-slate-950 border border-slate-800 shrink-0">
+                            <button
+                              type="button"
+                              aria-label="Move up"
+                              data-testid="move-up-btn"
+                              disabled={idx === 0 || stagingBusy || isStagingRow}
+                              onClick={() => handleReorderScopedBatch(bName, 'up')}
+                              title="Move earlier in Batting Order"
+                              className="px-1.5 py-0.5 text-[11px] font-bold text-slate-300 hover:text-white disabled:opacity-30 transition"
+                            >
+                              ↑
+                            </button>
+                            <button
+                              type="button"
+                              aria-label="Move down"
+                              data-testid="move-down-btn"
+                              disabled={idx === scopedBatches.length - 1 || stagingBusy || isStagingRow}
+                              onClick={() => handleReorderScopedBatch(bName, 'down')}
+                              title="Move later in Batting Order"
+                              className="px-1.5 py-0.5 text-[11px] font-bold text-slate-300 hover:text-white disabled:opacity-30 border-l border-slate-800 transition"
+                            >
+                              ↓
+                            </button>
+                          </div>
+
+                          <span className="text-xs font-bold text-white font-mono truncate max-w-[240px]" title={bName}>
+                            {bName}
+                          </span>
+
+                          <span className="px-2 py-0.5 rounded-full bg-slate-950 border border-slate-700 text-[10.5px] font-mono text-slate-200 shrink-0">
+                            {cardCnt.toLocaleString()} card{cardCnt === 1 ? '' : 's'}
+                          </span>
+
+                          {renderHolderBadges(b)}
+
+                          {orphanCnt > 0 && (
+                            <button
+                              type="button"
+                              onClick={() => openOrphanPairingModal && openOrphanPairingModal(bName)}
+                              className="px-2 py-0.5 rounded-full bg-amber-950/90 hover:bg-amber-900 border border-amber-500/70 text-[10px] font-bold text-amber-200 shrink-0"
+                            >
+                              ⚠️ {orphanCnt} orphan
+                            </button>
+                          )}
+
+                          <button
+                            type="button"
+                            ref={(el) => {
+                              if (el) peekBtnRefsMap.current[bName] = el;
+                            }}
+                            data-testid={`peek-sample-btn-${bName}`}
+                            onClick={(e) => handleOpenPeek(bName, e.currentTarget)}
+                            title={`Peek sample scan image for ${bName}`}
+                            className={`px-2 py-0.5 rounded-lg border text-[10.5px] font-semibold transition shrink-0 ${
+                              peekBatch === bName
+                                ? 'bg-cyan-950 border-cyan-400 text-cyan-100'
+                                : 'bg-slate-950 hover:bg-slate-800 border-slate-700 text-slate-300'
+                            }`}
+                          >
+                            👁️ Peek
+                          </button>
+
+                          {isBeingEdited && (
+                            <span className="px-2 py-0.5 rounded-full bg-amber-500/20 border border-amber-400 text-amber-200 text-[10px] font-bold">
+                              ✏️ Editing Scope
+                            </span>
+                          )}
+
+                          {b.preset_name && (
+                            <span className="px-1.5 py-0.5 rounded bg-violet-950/80 border border-violet-500/50 text-violet-200 text-[10px] font-semibold">
+                              📑 {b.preset_name}
+                            </span>
+                          )}
+
+                          <span className="text-slate-700 text-xs select-none">•</span>
+
+                          {/* ALL ASSIGNED SCOPE CHIPS VISIBLY INLINE */}
+                          <div className="inline-flex flex-wrap items-center gap-1">
+                            {renderInlineAssignedScopeChips(b)}
+                          </div>
+                        </div>
+
+                        {/* RIGHT: STATUS PILL + EDIT SCOPE + UNASSIGN */}
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          {isStagingRow && (
+                            <span className="px-2 py-0.5 rounded-full bg-amber-950/90 border border-amber-400/70 text-amber-200 text-[10.5px] font-bold animate-pulse">
+                              {stgCurrentBatchName === bName ? '⚡ Preflighting...' : '⏳ Queued to Stage'}
+                            </span>
+                          )}
+                          {qpStatus === 'READY_FOR_REVIEW' && (
+                            <span className="px-2 py-0.5 rounded-full bg-emerald-950/90 border border-emerald-500/70 text-emerald-200 text-[10.5px] font-bold">
+                              ✅ Ready for Review
+                            </span>
+                          )}
+                          <button
+                            type="button"
+                            data-testid="edit-scope-btn"
+                            onClick={() => handleEditScopedBatch(b)}
+                            className={`px-2.5 py-1 rounded-lg border text-[11px] font-semibold transition ${
+                              isBeingEdited
+                                ? 'bg-amber-500/25 border-amber-400 text-amber-100'
+                                : 'bg-slate-950 hover:bg-slate-800 border-slate-700 text-sky-300'
+                            }`}
+                          >
+                            ✏️ Edit Scope
+                          </button>
+                          <button
+                            type="button"
+                            data-testid="unassign-scope-btn"
+                            disabled={stagingBusy || qpStatus === 'running' || isStagingRow}
+                            onClick={() => handleUnassignScopedBatch(bName)}
+                            title={
+                              qpStatus === 'running' || isStagingRow
+                                ? 'Batch is actively staging or processing in worker queue'
+                                : `Unassign scope and return ${bName} to Unassigned`
+                            }
+                            className="px-2.5 py-1 rounded-lg bg-slate-950 hover:bg-rose-950/80 disabled:opacity-40 border border-slate-700 hover:border-rose-500/60 text-[11px] font-semibold text-rose-300 transition"
+                          >
+                            ✕ Unassign
+                          </button>
+                        </div>
+                      </div>
+
+                      {/* LIVE PER-BATCH QUEUE PROGRESS BAR */}
+                      {isMidRun && (
+                        <div className="flex items-center gap-2.5 pt-0.5">
+                          <div className="flex-1 h-1.5 rounded-full bg-slate-950 border border-slate-800 overflow-hidden">
+                            <div
+                              className="h-full bg-gradient-to-r from-cyan-400 to-emerald-400 transition-all duration-300"
+                              style={{ width: `${qpPct}%` }}
+                            />
+                          </div>
+                          <span className="text-[10.5px] font-mono text-cyan-200 shrink-0">
+                            {qpDone.toLocaleString()} / {qpTotal.toLocaleString()} cards • {qpWorkers} worker(s) active
+                          </span>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
           </>
         )}
       </div>
@@ -10115,37 +10598,92 @@ function MultiSetScopeFilterBar({
          ===================================================================== */}
       <div
         ref={scopeBuilderRef}
-        data-testid="scope-filter-builder-section"
-        className={`rounded-xl border p-2.5 space-y-2 transition ${
+        data-testid="scope-builder-section"
+        className={`rounded-xl border transition ${
+          builderCollapsed ? 'px-2.5 py-1 min-h-[38px] flex items-center' : 'p-2.5 space-y-2'
+        } ${
           isEditingMode
             ? 'bg-slate-950/90 border-amber-400/70 shadow-md shadow-amber-950/30'
             : 'bg-slate-950/75 border-cyan-500/25'
         }`}
       >
-        {/* EDITING MODE BANNER */}
-        {isEditingMode && (
-          <div className="flex flex-wrap items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-amber-950/50 border border-amber-400/60 text-xs">
-            <span className="font-bold text-amber-200">
-              ✏️ Editing Scope for: <span className="font-mono text-white">{editingBatchNames.join(', ')}</span>
-            </span>
-            <button
-              type="button"
-              data-testid="cancel-edit-scope-btn"
-              onClick={() => setEditingBatchNames([])}
-              className="px-2.5 py-0.5 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-700 text-[11px] font-semibold text-slate-200 transition"
+        <div
+          role="button"
+          tabIndex={0}
+          aria-expanded={!builderCollapsed}
+          data-testid="toggle-scope-builder-section"
+          onClick={handleToggleBuilderSection}
+          onKeyDown={(e) => {
+            if (e.target === e.currentTarget && (e.key === 'Enter' || e.key === ' ')) {
+              e.preventDefault();
+              handleToggleBuilderSection(e);
+            }
+          }}
+          className="w-full flex flex-wrap items-center justify-between gap-2 cursor-pointer select-none"
+        >
+          <div className="flex flex-wrap items-center gap-2 min-w-0 flex-1">
+            <span className="text-xs font-mono text-cyan-300 shrink-0">{builderCollapsed ? '▸' : '▾'}</span>
+            <span className="text-xs font-extrabold text-cyan-200 shrink-0">🎛️ Scope Builder</span>
+            <span
+              className={`px-2 py-0.5 rounded-full border text-[10.5px] font-mono ${
+                activeRules.length > 0
+                  ? 'bg-emerald-950/75 border-emerald-500/50 text-emerald-200 font-semibold'
+                  : 'bg-slate-900/90 border-slate-700 text-slate-300'
+              }`}
             >
-              Cancel Edit
-            </button>
+              {activeRules.length > 0
+                ? `${activeRules.length} set${activeRules.length === 1 ? '' : 's'} selected • ${Number(displayScopedRows || 0).toLocaleString()} cards`
+                : `All Sets (Unscoped)${displayTotalRows > 0 ? ` • ${Number(displayTotalRows).toLocaleString()} cards` : ''}`}
+            </span>
+            <span
+              className={`px-2 py-0.5 rounded-full border text-[10.5px] font-semibold ${
+                fastIdOnly
+                  ? 'bg-emerald-950/85 border-emerald-500/60 text-emerald-200'
+                  : 'bg-cyan-950/80 border-cyan-500/50 text-cyan-200'
+              }`}
+            >
+              {fastIdOnly ? '⚡ Fast ID Only' : '🔬 Full Grade + ID'}
+            </span>
+            {activePresetName && (
+              <span className="px-2 py-0.5 rounded-full bg-violet-950/80 border border-violet-500/50 text-violet-200 text-[10.5px] font-semibold">
+                📑 {activePresetName}
+              </span>
+            )}
+            {isEditingMode && (
+              <span className="px-2 py-0.5 rounded-full bg-amber-500/20 border border-amber-400 text-amber-200 text-[10.5px] font-bold truncate max-w-[260px]">
+                ✏️ Editing: {editingBatchNames.join(', ')}
+              </span>
+            )}
           </div>
-        )}
+          <span className="text-[10.5px] font-semibold text-slate-400 shrink-0">
+            {builderCollapsed ? 'Click to configure scope ▾' : 'Collapse ▴'}
+          </span>
+        </div>
 
-        {/* TOP FILTER CONTROLS & LIVE COUNT ROW */}
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex flex-wrap items-center gap-2">
-            <span className="text-xs font-extrabold text-cyan-200">🎛️ Scope Builder:</span>
+        {!builderCollapsed && (
+          <div data-testid="scope-filter-builder-section" className="space-y-2 pt-1.5 border-t border-slate-800/75">
+            {/* EDITING MODE BANNER */}
+            {isEditingMode && (
+              <div className="flex flex-wrap items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-amber-950/50 border border-amber-400/60 text-xs">
+                <span className="font-bold text-amber-200">
+                  ✏️ Editing Scope for: <span className="font-mono text-white">{editingBatchNames.join(', ')}</span>
+                </span>
+                <button
+                  type="button"
+                  data-testid="cancel-edit-scope-btn"
+                  onClick={() => setEditingBatchNames([])}
+                  className="px-2.5 py-0.5 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-700 text-[11px] font-semibold text-slate-200 transition"
+                >
+                  Cancel Edit
+                </button>
+              </div>
+            )}
 
-            {/* MULTI-SET SEARCHABLE DROPDOWN (FLOATING PORTAL) */}
-            <div ref={setPickerRef}>
+            {/* TOP FILTER CONTROLS & LIVE COUNT ROW */}
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                {/* MULTI-SET SEARCHABLE DROPDOWN (FLOATING PORTAL) */}
+                <div ref={setPickerRef}>
               <button
                 type="button"
                 data-testid="scope-set-picker-btn"
@@ -10997,6 +11535,8 @@ function MultiSetScopeFilterBar({
             )}
           </div>
         </div>
+          </div>
+        )}
       </div>
 
       {/* =====================================================================
@@ -11004,196 +11544,237 @@ function MultiSetScopeFilterBar({
          ===================================================================== */}
       <div
         data-testid="unassigned-batches-section"
-        className="rounded-xl bg-slate-950/80 border border-slate-800 p-2.5 space-y-2"
+        className={`rounded-xl bg-slate-950/80 border border-slate-800 transition ${
+          unassignedCollapsed ? 'px-2.5 py-1 min-h-[38px] flex items-center' : 'p-2.5 space-y-2'
+        }`}
       >
-        {/* TOOLBAR */}
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex flex-wrap items-center gap-1.5">
-            <h3 className="text-xs font-extrabold text-slate-200 mr-1">
+        {/* COLLAPSIBLE HEADER */}
+        <div
+          role="button"
+          tabIndex={0}
+          aria-expanded={!unassignedCollapsed}
+          data-testid="toggle-unassigned-batches-section"
+          onClick={handleToggleUnassignedSection}
+          onKeyDown={(e) => {
+            if (e.target === e.currentTarget && (e.key === 'Enter' || e.key === ' ')) {
+              e.preventDefault();
+              handleToggleUnassignedSection(e);
+            }
+          }}
+          className="w-full flex flex-wrap items-center justify-between gap-2 cursor-pointer select-none"
+        >
+          <div className="flex flex-wrap items-center gap-2 min-w-0 flex-1">
+            <span className="text-xs font-mono text-slate-300 shrink-0">{unassignedCollapsed ? '▸' : '▾'}</span>
+            <h3 className="text-xs font-extrabold text-slate-200 shrink-0">
               📂 Unassigned Incoming Batches ({unassignedBatches.length})
             </h3>
-            {checkedCount > 0 && (
-              <span className="px-2 py-0.5 rounded-full bg-emerald-950/80 border border-emerald-500/60 text-emerald-200 text-[10.5px] font-mono font-bold">
-                {checkedCount} checked • {checkedCardsTotal.toLocaleString()} card{checkedCardsTotal === 1 ? '' : 's'}
+            {unassignedBatches.length === 0 ? (
+              <span className="text-[11px] text-slate-400 truncate">
+                — All incoming folders scoped
               </span>
+            ) : unassignedCollapsed ? (
+              <span className="px-2 py-0.5 rounded-full bg-slate-900 border border-slate-700 text-[10.5px] font-mono text-slate-300">
+                {totalUnassignedCards.toLocaleString()} card{totalUnassignedCards === 1 ? '' : 's'}
+                {checkedCount > 0 ? ` • ${checkedCount} checked` : ''}
+              </span>
+            ) : (
+              checkedCount > 0 && (
+                <span className="px-2 py-0.5 rounded-full bg-emerald-950/80 border border-emerald-500/60 text-emerald-200 text-[10.5px] font-mono font-bold">
+                  {checkedCount} checked • {checkedCardsTotal.toLocaleString()} card{checkedCardsTotal === 1 ? '' : 's'}
+                </span>
+              )
             )}
-            <button
-              type="button"
-              data-testid="unassigned-select-all-btn"
-              disabled={filteredUnassignedBatches.length === 0}
-              onClick={handleSelectAllVisibleUnassigned}
-              className="px-2 py-1 rounded-lg bg-slate-900 hover:bg-slate-800 disabled:opacity-40 border border-slate-700 text-[11px] font-semibold text-slate-200 transition"
-            >
-              Select All
-            </button>
-            <button
-              type="button"
-              data-testid="unassigned-clear-btn"
-              disabled={checkedCount === 0}
-              onClick={handleClearCheckedUnassigned}
-              className="px-2 py-1 rounded-lg bg-slate-900 hover:bg-slate-800 disabled:opacity-40 border border-slate-700 text-[11px] font-semibold text-slate-300 transition"
-            >
-              Clear
-            </button>
-            <button
-              type="button"
-              data-testid="unassigned-select-ps-btn"
-              disabled={filteredUnassignedBatches.length === 0}
-              onClick={() => handleSelectByHolder(batchHasPennySleeve)}
-              className="px-2 py-1 rounded-lg bg-cyan-950/60 hover:bg-cyan-900/70 disabled:opacity-40 border border-cyan-700/60 text-[11px] font-semibold text-cyan-200 transition"
-            >
-              Select Penny Sleeves
-            </button>
-            <button
-              type="button"
-              data-testid="unassigned-select-tl-btn"
-              disabled={filteredUnassignedBatches.length === 0}
-              onClick={() => handleSelectByHolder(batchHasToploader)}
-              className="px-2 py-1 rounded-lg bg-indigo-950/60 hover:bg-indigo-900/70 disabled:opacity-40 border border-indigo-700/60 text-[11px] font-semibold text-indigo-200 transition"
-            >
-              Select Toploaders
-            </button>
           </div>
 
-          <div className="flex items-center gap-1.5">
-            <input
-              type="text"
-              data-testid="unassigned-filter-input"
-              value={unassignedFilterQuery}
-              onChange={(e) => setUnassignedFilterQuery(e.target.value)}
-              placeholder="Filter incoming folders..."
-              className="w-48 bg-slate-900 border border-slate-700 focus:border-cyan-400 rounded-lg px-2.5 py-1 text-xs text-white outline-none"
-            />
-            {unassignedFilterQuery && (
-              <button
-                type="button"
-                onClick={() => setUnassignedFilterQuery('')}
-                className="px-1.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-[11px] text-slate-300"
-              >
-                ✕
-              </button>
-            )}
-            <button
-              type="button"
-              data-testid="unassigned-refresh-btn"
-              disabled={refreshingIncomingScans}
-              onClick={handleManualRefreshAll}
-              title="Re-scan Incoming_Scans folder and refresh staging state"
-              className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 disabled:opacity-50 border border-slate-700 text-xs font-semibold text-slate-200 flex items-center gap-1 transition"
-            >
-              <span className={refreshingIncomingScans ? 'inline-block animate-spin' : ''}>🔄</span>
-              <span>{refreshingIncomingScans ? 'Scanning...' : 'Refresh'}</span>
-            </button>
-          </div>
+          <button
+            type="button"
+            data-testid="unassigned-refresh-btn"
+            disabled={refreshingIncomingScans}
+            onClick={(e) => {
+              e.stopPropagation();
+              handleManualRefreshAll();
+            }}
+            title="Re-scan Incoming_Scans folder and refresh staging state"
+            className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 disabled:opacity-50 border border-slate-700 text-xs font-semibold text-slate-200 flex items-center gap-1 transition shrink-0"
+          >
+            <span className={refreshingIncomingScans ? 'inline-block animate-spin' : ''}>🔄</span>
+            <span>{refreshingIncomingScans ? 'Scanning...' : 'Refresh'}</span>
+          </button>
         </div>
 
-        {/* CHECKLIST TABLE OF UNASSIGNED INCOMING BATCHES */}
-        {unassignedBatches.length === 0 ? (
-          <div className="text-xs text-slate-400 py-2.5 px-2 text-center bg-slate-900/40 rounded-lg border border-slate-800/70">
-            {scopedBatches.length > 0
-              ? '🎉 All discovered incoming batches have been scoped into the Batting Order above!'
-              : 'No incoming scan folders found in Incoming_Scans. Drop scan folders and click 🔄 Refresh.'}
-          </div>
-        ) : filteredUnassignedBatches.length === 0 ? (
-          <div className="text-xs text-slate-500 py-2.5 px-2 text-center">
-            No unassigned incoming folders match &ldquo;{unassignedFilterQuery}&rdquo;.
-          </div>
-        ) : (
-          <div className="max-h-60 overflow-y-auto divide-y divide-slate-800/80 border border-slate-800 rounded-xl bg-slate-900/50">
-            {filteredUnassignedBatches.map((b, idx) => {
-              const bName = getStagingBatchName(b);
-              const cardCnt = getStagingCardCount(b);
-              const orphanCnt = getStagingOrphanCount(b);
-              const orphanFiles = getStagingOrphanFiles(b);
-              const pngCnt = Number(b?.png_pair_count ?? b?.pngPairCount ?? 0);
-              const jpgCnt = Number(b?.jpg_pair_count ?? b?.jpgPairCount ?? 0);
-              const pdfCnt = Number(b?.pdf_unit_count ?? b?.pdfOnlyCount ?? 0);
-              const isChecked = checkedSet.has(bName);
-
-              return (
-                <div
-                  key={bName}
-                  data-testid={`unassigned-batch-row-${bName}`}
-                  onClick={(e) => {
-                    if (e.target && typeof e.target.closest === 'function' && e.target.closest('button')) return;
-                    toggleUnassignedBatch(bName, idx, Boolean(e.shiftKey));
-                  }}
-                  className={`flex flex-wrap items-center justify-between gap-2 px-3 py-1.5 text-xs cursor-pointer select-none transition ${
-                    isChecked ? 'bg-emerald-950/30 hover:bg-emerald-950/45' : 'hover:bg-slate-900/90'
-                  }`}
+        {!unassignedCollapsed && (
+          <>
+            {/* SELECTION & FILTER SUB-TOOLBAR */}
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-slate-800/75">
+              <div className="flex flex-wrap items-center gap-1.5">
+                <button
+                  type="button"
+                  data-testid="unassigned-select-all-btn"
+                  disabled={filteredUnassignedBatches.length === 0}
+                  onClick={handleSelectAllVisibleUnassigned}
+                  className="px-2 py-1 rounded-lg bg-slate-900 hover:bg-slate-800 disabled:opacity-40 border border-slate-700 text-[11px] font-semibold text-slate-200 transition"
                 >
-                  <div className="flex flex-wrap items-center gap-2 min-w-0 flex-1">
-                    <input
-                      type="checkbox"
-                      data-testid={`unassigned-checkbox-${bName}`}
-                      checked={isChecked}
-                      onClick={(e) => e.stopPropagation()}
-                      onChange={(e) => toggleUnassignedBatch(bName, idx, Boolean(e.nativeEvent && e.nativeEvent.shiftKey))}
-                      className="accent-emerald-400 w-3.5 h-3.5 cursor-pointer shrink-0"
-                    />
-                    <span className={`font-mono font-bold truncate ${isChecked ? 'text-emerald-200' : 'text-white'}`} title={bName}>
-                      {bName}
-                    </span>
-                    <span className="px-2 py-0.5 rounded-full bg-slate-950 border border-slate-700 text-[10.5px] font-mono text-slate-200 shrink-0">
-                      {cardCnt.toLocaleString()} card{cardCnt === 1 ? '' : 's'}
-                    </span>
-                    {pngCnt > 0 && (
-                      <span className="px-1.5 py-0.5 rounded bg-emerald-950/60 border border-emerald-800/60 text-[10px] font-mono text-emerald-300 shrink-0">
-                        {pngCnt} PNG
-                      </span>
-                    )}
-                    {jpgCnt > 0 && (
-                      <span className="px-1.5 py-0.5 rounded bg-sky-950/60 border border-sky-800/60 text-[10px] font-mono text-sky-300 shrink-0">
-                        {jpgCnt} JPG
-                      </span>
-                    )}
-                    {pdfCnt > 0 && (
-                      <span className="px-1.5 py-0.5 rounded bg-indigo-950/60 border border-indigo-800/60 text-[10px] font-mono text-indigo-300 shrink-0">
-                        {pdfCnt} PDF
-                      </span>
-                    )}
-                    {renderHolderBadges(b)}
-                  </div>
+                  Select All
+                </button>
+                <button
+                  type="button"
+                  data-testid="unassigned-clear-btn"
+                  disabled={checkedCount === 0}
+                  onClick={handleClearCheckedUnassigned}
+                  className="px-2 py-1 rounded-lg bg-slate-900 hover:bg-slate-800 disabled:opacity-40 border border-slate-700 text-[11px] font-semibold text-slate-300 transition"
+                >
+                  Clear
+                </button>
+                <button
+                  type="button"
+                  data-testid="unassigned-select-ps-btn"
+                  disabled={filteredUnassignedBatches.length === 0}
+                  onClick={() => handleSelectByHolder(batchHasPennySleeve)}
+                  className="px-2 py-1 rounded-lg bg-cyan-950/60 hover:bg-cyan-900/70 disabled:opacity-40 border border-cyan-700/60 text-[11px] font-semibold text-cyan-200 transition"
+                >
+                  Select Penny Sleeves
+                </button>
+                <button
+                  type="button"
+                  data-testid="unassigned-select-tl-btn"
+                  disabled={filteredUnassignedBatches.length === 0}
+                  onClick={() => handleSelectByHolder(batchHasToploader)}
+                  className="px-2 py-1 rounded-lg bg-indigo-950/60 hover:bg-indigo-900/70 disabled:opacity-40 border border-indigo-700/60 text-[11px] font-semibold text-indigo-200 transition"
+                >
+                  Select Toploaders
+                </button>
+              </div>
 
-                  <div className="flex items-center gap-1.5 shrink-0">
-                    {orphanCnt > 0 && (
-                      <button
-                        type="button"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          if (openOrphanPairingModal) openOrphanPairingModal(bName);
-                        }}
-                        title={`${orphanFiles.slice(0, 10).map((o) => `${o.fileName || o.file_name || ''} (${o.reason || 'orphan'})`).join('\n')}\n\nClick to pair orphan scans`}
-                        className="px-2 py-0.5 rounded-full bg-amber-950/90 hover:bg-amber-900 border border-amber-500/80 text-[10.5px] font-bold text-amber-200 transition"
-                      >
-                        ⚠️ {orphanCnt} orphan{orphanCnt === 1 ? '' : 's'} — Pair
-                      </button>
-                    )}
+              <div className="flex items-center gap-1.5">
+                <input
+                  type="text"
+                  data-testid="unassigned-filter-input"
+                  value={unassignedFilterQuery}
+                  onChange={(e) => setUnassignedFilterQuery(e.target.value)}
+                  placeholder="Filter incoming folders..."
+                  className="w-48 bg-slate-900 border border-slate-700 focus:border-cyan-400 rounded-lg px-2.5 py-1 text-xs text-white outline-none"
+                />
+                {unassignedFilterQuery && (
+                  <button
+                    type="button"
+                    onClick={() => setUnassignedFilterQuery('')}
+                    className="px-1.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-[11px] text-slate-300"
+                  >
+                    ✕
+                  </button>
+                )}
+              </div>
+            </div>
 
-                    <button
-                      type="button"
-                      ref={(el) => {
-                        if (el) peekBtnRefsMap.current[bName] = el;
-                      }}
-                      data-testid={`peek-sample-btn-${bName}`}
+            {/* CHECKLIST TABLE OF UNASSIGNED INCOMING BATCHES */}
+            {unassignedBatches.length === 0 ? (
+              <div className="text-xs text-slate-400 py-2.5 px-2 text-center bg-slate-900/40 rounded-lg border border-slate-800/70">
+                {scopedBatches.length > 0
+                  ? '🎉 All discovered incoming batches have been scoped into the Batting Order above!'
+                  : 'No incoming scan folders found in Incoming_Scans. Drop scan folders and click 🔄 Refresh.'}
+              </div>
+            ) : filteredUnassignedBatches.length === 0 ? (
+              <div className="text-xs text-slate-500 py-2.5 px-2 text-center">
+                No unassigned incoming folders match &ldquo;{unassignedFilterQuery}&rdquo;.
+              </div>
+            ) : (
+              <div className="max-h-60 overflow-y-auto divide-y divide-slate-800/80 border border-slate-800 rounded-xl bg-slate-900/50">
+                {filteredUnassignedBatches.map((b, idx) => {
+                  const bName = getStagingBatchName(b);
+                  const cardCnt = getStagingCardCount(b);
+                  const orphanCnt = getStagingOrphanCount(b);
+                  const orphanFiles = getStagingOrphanFiles(b);
+                  const pngCnt = Number(b?.png_pair_count ?? b?.pngPairCount ?? 0);
+                  const jpgCnt = Number(b?.jpg_pair_count ?? b?.jpgPairCount ?? 0);
+                  const pdfCnt = Number(b?.pdf_unit_count ?? b?.pdfOnlyCount ?? 0);
+                  const isChecked = checkedSet.has(bName);
+
+                  return (
+                    <div
+                      key={bName}
+                      data-testid={`unassigned-batch-row-${bName}`}
                       onClick={(e) => {
-                        e.stopPropagation();
-                        handleOpenPeek(bName, e.currentTarget);
+                        if (e.target && typeof e.target.closest === 'function' && e.target.closest('button')) return;
+                        toggleUnassignedBatch(bName, idx, Boolean(e.shiftKey));
                       }}
-                      title={`Preview first card scan inside ${bName} (Front / Back)`}
-                      className={`px-2.5 py-0.5 rounded-lg border text-[11px] font-semibold transition ${
-                        peekBatch === bName
-                          ? 'bg-cyan-950 border-cyan-400 text-cyan-100'
-                          : 'bg-slate-950 hover:bg-slate-800 border-slate-700 text-sky-300'
+                      className={`flex flex-wrap items-center justify-between gap-2 px-3 py-1.5 text-xs cursor-pointer select-none transition ${
+                        isChecked ? 'bg-emerald-950/30 hover:bg-emerald-950/45' : 'hover:bg-slate-900/90'
                       }`}
                     >
-                      👁️ Peek
-                    </button>
-                  </div>
-                </div>
-              );
-            })}
-          </div>
+                      <div className="flex flex-wrap items-center gap-2 min-w-0 flex-1">
+                        <input
+                          type="checkbox"
+                          data-testid={`unassigned-checkbox-${bName}`}
+                          checked={isChecked}
+                          onClick={(e) => e.stopPropagation()}
+                          onChange={(e) => toggleUnassignedBatch(bName, idx, Boolean(e.nativeEvent && e.nativeEvent.shiftKey))}
+                          className="accent-emerald-400 w-3.5 h-3.5 cursor-pointer shrink-0"
+                        />
+                        <span className={`font-mono font-bold truncate ${isChecked ? 'text-emerald-200' : 'text-white'}`} title={bName}>
+                          {bName}
+                        </span>
+                        <span className="px-2 py-0.5 rounded-full bg-slate-950 border border-slate-700 text-[10.5px] font-mono text-slate-200 shrink-0">
+                          {cardCnt.toLocaleString()} card{cardCnt === 1 ? '' : 's'}
+                        </span>
+                        {pngCnt > 0 && (
+                          <span className="px-1.5 py-0.5 rounded bg-emerald-950/60 border border-emerald-800/60 text-[10px] font-mono text-emerald-300 shrink-0">
+                            {pngCnt} PNG
+                          </span>
+                        )}
+                        {jpgCnt > 0 && (
+                          <span className="px-1.5 py-0.5 rounded bg-sky-950/60 border border-sky-800/60 text-[10px] font-mono text-sky-300 shrink-0">
+                            {jpgCnt} JPG
+                          </span>
+                        )}
+                        {pdfCnt > 0 && (
+                          <span className="px-1.5 py-0.5 rounded bg-indigo-950/60 border border-indigo-800/60 text-[10px] font-mono text-indigo-300 shrink-0">
+                            {pdfCnt} PDF
+                          </span>
+                        )}
+                        {renderHolderBadges(b)}
+                      </div>
+
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        {orphanCnt > 0 && (
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              if (openOrphanPairingModal) openOrphanPairingModal(bName);
+                            }}
+                            title={`${orphanFiles.slice(0, 10).map((o) => `${o.fileName || o.file_name || ''} (${o.reason || 'orphan'})`).join('\n')}\n\nClick to pair orphan scans`}
+                            className="px-2 py-0.5 rounded-full bg-amber-950/90 hover:bg-amber-900 border border-amber-500/80 text-[10.5px] font-bold text-amber-200 transition"
+                          >
+                            ⚠️ {orphanCnt} orphan{orphanCnt === 1 ? '' : 's'} — Pair
+                          </button>
+                        )}
+
+                        <button
+                          type="button"
+                          ref={(el) => {
+                            if (el) peekBtnRefsMap.current[bName] = el;
+                          }}
+                          data-testid={`peek-sample-btn-${bName}`}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            handleOpenPeek(bName, e.currentTarget);
+                          }}
+                          title={`Preview first card scan inside ${bName} (Front / Back)`}
+                          className={`px-2.5 py-0.5 rounded-lg border text-[11px] font-semibold transition ${
+                            peekBatch === bName
+                              ? 'bg-cyan-950 border-cyan-400 text-cyan-100'
+                              : 'bg-slate-950 hover:bg-slate-800 border-slate-700 text-sky-300'
+                          }`}
+                        >
+                          👁️ Peek
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </>
         )}
       </div>
 
@@ -20361,6 +20942,53 @@ function App() {
   const [pendingSplitterReviews, setPendingSplitterReviews] = useState([]);
   const [splitterLearningProfile, setSplitterLearningProfile] = useState(null);
   const [showSplitterStudio, setShowSplitterStudio] = useState(false);
+  const [scanStagingLayout, setScanStagingLayout] = useState(() => readScanStagingLayoutStorage());
+  const [stagingUnassignedCount, setStagingUnassignedCount] = useState(null);
+
+  const updateScanStagingLayout = useCallback((updater) => {
+    setScanStagingLayout((prev) => {
+      const next = normalizeScanStagingLayout(typeof updater === 'function' ? updater(prev) : updater);
+      writeScanStagingLayoutStorage(next);
+      return next;
+    });
+  }, []);
+
+  const isAllStagingCollapsed = Boolean(
+    scanStagingLayout.scopedCollapsed &&
+    scanStagingLayout.builderCollapsed &&
+    scanStagingLayout.unassignedCollapsed
+  );
+
+  const handleToggleStagingReviewFocus = useCallback((explicitEmptyUnassigned = null) => {
+    updateScanStagingLayout((prev) => {
+      const currentlyAllCollapsed = Boolean(
+        prev.scopedCollapsed && prev.builderCollapsed && prev.unassignedCollapsed
+      );
+      if (!currentlyAllCollapsed) {
+        return {
+          ...prev,
+          scopedCollapsed: true,
+          builderCollapsed: true,
+          unassignedCollapsed: true,
+          reviewFocusActive: true,
+        };
+      }
+      const knownEmpty =
+        typeof explicitEmptyUnassigned === 'boolean'
+          ? explicitEmptyUnassigned
+          : stagingUnassignedCount !== null
+            ? stagingUnassignedCount === 0
+            : Array.isArray(incomingScans) && incomingScans.length === 0;
+      return {
+        ...prev,
+        scopedCollapsed: false,
+        builderCollapsed: false,
+        unassignedCollapsed: Boolean(knownEmpty),
+        unassignedManualOverride: null,
+        reviewFocusActive: false,
+      };
+    });
+  }, [updateScanStagingLayout, stagingUnassignedCount, incomingScans]);
   const [activeBatchName, setActiveBatchName] = useState('');
   const activeBatchNameRef = useRef('');
   const prevLaneStatesRef = useRef({});
@@ -25800,9 +26428,9 @@ function App() {
               };
 
               return (
-                <div className="flex-1 flex flex-col gap-3 min-h-0">
+                <div className={`flex-1 flex flex-col ${isAllStagingCollapsed ? 'gap-1.5' : 'gap-3'} min-h-0`}>
                   {/* STEP 1A: INCOMING BATCH SCAN PROCESSOR */}
-                  <div className={`${skin.cardBg} border ${skin.border} rounded-2xl p-4 space-y-2.5 shrink-0`}>
+                  <div className={`${skin.cardBg} border ${skin.border} rounded-2xl ${isAllStagingCollapsed ? 'px-3 py-1.5 space-y-1' : 'p-4 space-y-2.5'} shrink-0 transition-all`}>
                     <MultiSetScopeFilterBar
                       skin={skin}
                       incomingScans={incomingScans}
@@ -25839,6 +26467,10 @@ function App() {
                       activeBatchName={activeBatchName}
                       syncLanesPayload={syncLanesPayload}
                       setSelectedMonitorLane={setSelectedMonitorLane}
+                      scanStagingLayout={scanStagingLayout}
+                      onUpdateScanStagingLayout={updateScanStagingLayout}
+                      onToggleReviewFocus={handleToggleStagingReviewFocus}
+                      onUnassignedCountChange={setStagingUnassignedCount}
                       onTriggerIngest={(extraScopePayload) => triggerJob('ingest_inventory', `Batch Scan Processing (${selectedIncomingBatch})`, 'scan_ingest', {
                         batch_names: selectedIncomingBatch === 'ALL' ? [] : [selectedIncomingBatch],
                         fan_out_all_batches: selectedIncomingBatch === 'ALL',
@@ -25854,9 +26486,12 @@ function App() {
                   </div>
 
                   {/* STEP 1B: UNCOMMITTED BATCHES WITH "ALL" TAB + MULTI-BATCH COMMIT SELECTION */}
-                  <div className={`flex-1 min-h-[340px] flex flex-col ${skin.cardBg} border ${skin.border} rounded-2xl p-4 gap-2.5`}>
+                  <div
+                    data-testid="uncommitted-batches-section"
+                    className={`flex-1 min-h-[340px] flex flex-col ${skin.cardBg} border ${skin.border} rounded-2xl p-4 gap-2.5`}
+                  >
                     <div className="flex flex-wrap items-center justify-between gap-2 shrink-0">
-                      <div className="flex items-center gap-2">
+                      <div className="flex flex-wrap items-center gap-2">
                         <h3 className="text-sm font-bold text-white">🔎 Uncommitted Batches ({batches.length})</h3>
                         {isIngestLaneRunning && (
                           <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-950 border border-emerald-600 text-emerald-300 animate-pulse">
@@ -25864,11 +26499,25 @@ function App() {
                           </span>
                         )}
                         <button
+                          type="button"
                           onClick={() => loadBatchesFromDisk(activeBatchName)}
                           title="Reload uncommitted batches from disk"
                           className="px-2 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-[11px] text-sky-300 font-semibold"
                         >
                           🔄 Refresh
+                        </button>
+                        <button
+                          type="button"
+                          data-testid="review-focus-toggle-uncommitted"
+                          onClick={() => handleToggleStagingReviewFocus()}
+                          title={isAllStagingCollapsed ? 'Expand Batch Scan Processor staging sections above' : 'Collapse all 3 staging sections above to maximize Uncommitted Batches review area'}
+                          className={`px-2.5 py-1 rounded-lg border text-[11px] font-semibold transition ${
+                            isAllStagingCollapsed
+                              ? 'bg-cyan-950/85 hover:bg-cyan-900 border-cyan-500/60 text-cyan-200'
+                              : 'bg-slate-900 hover:bg-slate-800 border-slate-700 text-slate-200'
+                          }`}
+                        >
+                          {isAllStagingCollapsed ? '⬇️ Expand Staging' : '⬆️ Collapse Staging (Review Focus)'}
                         </button>
                       </div>
 

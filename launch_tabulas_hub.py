@@ -721,7 +721,11 @@ def _compute_lanes_revision() -> str:
     if inline_snap:
         h.update(f"|inl={len(inline_snap)}|t={int(time.time())}".encode("utf-8"))
         for it in inline_snap:
-            h.update(f"|{it.get('task_id')}:{it.get('status')}:{it.get('updated_at')}".encode("utf-8"))
+            h.update(
+                f"|{it.get('task_id')}:{it.get('status')}:{it.get('current')}:{it.get('percent')}:{it.get('updated_at')}".encode(
+                    "utf-8"
+                )
+            )
     sys_dir = Path(getattr(_cfg, "CACHE_SYSTEM_DIR", CACHE_SYSTEM_DIR))
     logs_dir = Path(getattr(_cfg, "LOGS_DIR", LOGS_DIR))
     for scan_d in dict.fromkeys([sys_dir, logs_dir]):
@@ -2604,8 +2608,17 @@ def _get_live_lanes_and_logs() -> dict:
         bg_tasks = []
 
     seen_ids = {str(t.get("task_id") or "") for t in inline_tasks}
+    seen_staging_jobs = {
+        str(t.get("staging_job_id") or "") for t in inline_tasks if t.get("staging_job_id")
+    }
     merged_inline = list(inline_tasks)
     for bt in bg_tasks:
+        if str(bt.get("job_type") or "") == "scan_staging":
+            if str(bt.get("status") or "").upper() != "RUNNING":
+                continue
+            stg_jid = str(bt.get("staging_job_id") or bt.get("task_id") or "")
+            if stg_jid and stg_jid in seen_staging_jobs:
+                continue
         bid = str(bt.get("run_id") or bt.get("task_id") or "")
         if bid and bid in seen_ids:
             continue
