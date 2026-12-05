@@ -2,6 +2,10 @@
 
 Follow these rules strictly on every task in this workspace (`C:\Tabulas Card Hub\App`):
 
+## 0. Mandatory Version & Changelog Sync (EVERY Code Change)
+- **EVERY** code change modifying `.py` or `.jsx` files **MUST** bump `Core/app_version.py` (`DEFAULT_FALLBACK_VERSION` / `DEFAULT_FALLBACK_DATE` / `DEFAULT_FALLBACK_TITLE`), sync `const APP_VERSION` in `App.jsx`, and prepend a detailed, categorized entry to `CHANGELOG.json` (`releases[0]`).
+- Run `python tools/check_or_bump_version.py` (or `python tools/check_or_bump_version.py --verify-staged` before committing) to verify zero version drift.
+
 ## 1. Live User Data Protection (ZERO Mutations During Tests/Audits)
 - **NEVER** modify, overwrite, move, or delete live user data files or media outside `C:\Tabulas Card Hub\App`:
   - `C:\Tabulas Card Hub\Data\` (`Inventory.csv`, `Master_Checklist.csv`, `TCDB_Set_Directory.csv`, `Expenses.csv`, `Sold_Cards.csv`, `Listing_Drafts.csv`, `Market_Comps.csv`, `Collection_Value_History.csv`)

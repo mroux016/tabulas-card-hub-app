@@ -1,7 +1,7 @@
 // @ts-nocheck
 const { useState, useEffect, useMemo, useRef, useCallback, memo } = React;
 
-const APP_VERSION = '0.27.0-beta.12';
+const APP_VERSION = '0.27.0-beta.18';
 
 function matchesMultiTokenSearch(haystack, query) {
   const trimmed = String(query || '').trim();
@@ -8836,6 +8836,7 @@ function MultiSetScopeFilterBar({
   onUpdateScanStagingLayout = null,
   onToggleReviewFocus = null,
   onUnassignedCountChange = null,
+  onQueueSummaryChange = null,
 }) {
   const [fastIdOnly, setFastIdOnly] = useState(true);
   const [builderScopeFilters, setBuilderScopeFilters] = useState([]);
@@ -8980,6 +8981,9 @@ function MultiSetScopeFilterBar({
       scoped_batches: nextScoped,
       active_queue_summary: nextQueueSummary,
     });
+    if (typeof onQueueSummaryChange === 'function') {
+      onQueueSummaryChange(nextQueueSummary);
+    }
 
     // Detect newly READY_FOR_REVIEW batches or queue completion so Uncommitted Batches updates live
     let newlyReady = false;
@@ -9011,7 +9015,7 @@ function MultiSetScopeFilterBar({
       refreshAllHubData(activeBatchName || '', { backgroundPoll: true });
     }
     return true;
-  }, [activeBatchName, loadBatchesFromDisk, refreshAllHubData]);
+  }, [activeBatchName, loadBatchesFromDisk, refreshAllHubData, onQueueSummaryChange]);
 
   const fetchStagingState = useCallback((opts = {}) => {
     const isRefresh = Boolean(opts && opts.refresh);
@@ -21053,6 +21057,7 @@ function App() {
   const [showSplitterStudio, setShowSplitterStudio] = useState(false);
   const [scanStagingLayout, setScanStagingLayout] = useState(() => readScanStagingLayoutStorage());
   const [stagingUnassignedCount, setStagingUnassignedCount] = useState(null);
+  const [activeQueueSummary, setActiveQueueSummary] = useState(null);
 
   const updateScanStagingLayout = useCallback((updater) => {
     setScanStagingLayout((prev) => {
@@ -26580,6 +26585,7 @@ function App() {
                       onUpdateScanStagingLayout={updateScanStagingLayout}
                       onToggleReviewFocus={handleToggleStagingReviewFocus}
                       onUnassignedCountChange={setStagingUnassignedCount}
+                      onQueueSummaryChange={setActiveQueueSummary}
                       onTriggerIngest={(extraScopePayload) => triggerJob('ingest_inventory', `Batch Scan Processing (${selectedIncomingBatch})`, 'scan_ingest', {
                         batch_names: selectedIncomingBatch === 'ALL' ? [] : [selectedIncomingBatch],
                         fan_out_all_batches: selectedIncomingBatch === 'ALL',
@@ -26754,7 +26760,7 @@ function App() {
                                   </span>
                                 )}
                                 {(() => {
-                                  const pb = Array.isArray(activeQueueSummary.per_batch_progress)
+                                  const pb = Array.isArray(activeQueueSummary?.per_batch_progress)
                                     ? activeQueueSummary.per_batch_progress.find((p) => getStagingBatchName(p) === b.batchName)
                                     : null;
                                   const idTotal = Number(pb?.total_cards ?? b.stage1_total ?? 0);

@@ -3,6 +3,118 @@
   "product": "Tabulas Card Hub",
   "releases": [
     {
+      "version": "0.27.0-beta.18",
+      "date": "2026-12-04",
+      "title": "Batch ActiveQueueSummary Fix, 1 GPU Stage-1 + 2 CPU Stage-2 Workers, Truncated Subset & Hyphenated Card Number Indexing, and Version/Changelog Enforcement",
+      "summary": "Fixes the Batch page activeQueueSummary ReferenceError by lifting queue summary state into App, switches batch processing to 1 Dedicated GPU Stage-1 ID worker + 2 CPU Stage-2 Polish/Pre-Grade workers, fixes 42-char truncated [Subset] + TCDB<cid> Set Library indexing and 2-line hyphenated insert card numbers (T91-17), hard-locks explicit Set Scopes, adds a <3ms RAM checklist lookup index, and enforces version/changelog sync.",
+      "sections": {
+        "Features & Improvements": [
+          "1 Dedicated GPU Stage-1 + 2 CPU Stage-2 Worker Split (cli.py, Core/batch_processor.py): Switched batch ingestion to 1 dedicated GPU Stage-1 ID worker paired with 2 CPU Stage-2 Polish & Pre-Grade workers for smoother VRAM utilization and parallel throughput.",
+          "Truncated Subset + TCDB CID Indexing & Hyphenated Insert Card Numbers (Core/set_library.py, Core/ocr_engine.py, Core/card_identifier.py): Fixed 42-char truncated [Subset] + TCDB<cid> Set Library folder indexing and 2-line hyphenated insert card number parsing (e.g., T91-17), hard-locked explicit Set Scopes, and added a <3ms in-RAM checklist lookup index.",
+          "Archive Drive Guard & Version/Changelog Enforcement (Core/config.py, GEMINI.md, AGENTS.md, tools/check_or_bump_version.py, tools/install_git_hooks.py): Added D:\\Tabulas Archive preference over legacy F:\\Tabulas Archive when present, and added pre-commit + test enforcement keeping APP_VERSION and CHANGELOG.json synchronized."
+        ],
+        "UI & Workflow": [
+          "Batch Page Queue Progress Sync (App.jsx): Lifted activeQueueSummary into App via onQueueSummaryChange from MultiSetScopeFilterBar with optional chaining on per-batch progress reads."
+        ],
+        "Bug Fixes": [
+          "Fixed Batch Page ReferenceError: activeQueueSummary is not defined (App.jsx): Resolved out-of-scope reference to MultiSetScopeFilterBar's local activeQueueSummary inside App's batches.map(...) render block."
+        ]
+      }
+    },
+    {
+      "version": "0.27.0-beta.17",
+      "date": "2026-12-04",
+      "title": "D:\\Tabulas Archive Default, 3-Section Checkbox Batch Scope Staging UI & SQLite-WAL Global Scan Queue",
+      "summary": "Migrates the default archive root to D:\\Tabulas Archive for <5ms same-volume os.replace moves (retaining F:\\ fallback), introduces the 3-section Checkbox Batch Scope Staging UI with collapsible Review Focus mode and <150ms async staging, and backs the global scan queue with SQLite-WAL.",
+      "sections": {
+        "Features & Improvements": [
+          "D:\\Tabulas Archive Default & Same-Volume Atomic Moves (Core/config.py, Core/batch_processor.py): Switched default TABULAS_ARCHIVE_DIR to D:\\Tabulas Archive for <5ms same-volume os.replace transfers while preserving legacy F:\\Tabulas Archive read/restore fallback.",
+          "SQLite-WAL Global Scan Queue & <150ms Async Staging (Core/scan_staging.py, launch_tabulas_hub.py): Added SQLite-WAL backed global scan queue and /api/scan-staging/state endpoints for fast asynchronous batch staging."
+        ],
+        "UI & Workflow": [
+          "3-Section Checkbox Batch Scope Staging UI & Review Focus Mode (App.jsx): Launched MultiSetScopeFilterBar with Unassigned, Scope Builder, and Scoped Queue sections plus a collapsible Review Focus layout."
+        ],
+        "Bug Fixes": [
+          "Prevented staging polling stalls during active batch ingestion by isolating SQLite-WAL queue state reads from heavy filesystem scans."
+        ]
+      }
+    },
+    {
+      "version": "0.27.0-beta.16",
+      "date": "2026-12-04",
+      "title": "Pre-SKU Multifeed Detector, Split-Asset Duplicate Reunion, Checklist Cleanup Tool, Portal Popovers & Live 2026 Comps",
+      "summary": "Adds Pre-SKU Multifeed Detection with Auto-Delete, Split-Asset Duplicate Reunion, Dev Mode Master Checklist Cleanup with auto_clean_on_rebuild, app-wide FloatingPortalPopover dropdowns, persistent Deep-Dive preferences (Sync Front/Back default OFF), daily master/shutdown logs, and live 2026 SportsCardsPro & SGC/CGC cert lookup fixes.",
+      "sections": {
+        "Features & Improvements": [
+          "Pre-SKU Multifeed Detector & Split-Asset Duplicate Reunion (Core/batch_processor.py, Core/database.py): Added automated Pre-SKU multifeed detection/auto-delete and split-asset duplicate reunion before inventory commit.",
+          "Master Checklist Cleanup & auto_clean_on_rebuild (Core/checklist_cleaner.py, launch_tabulas_hub.py): Added Dev Mode Master Checklist Cleanup tool with automatic cleaning on rebuild.",
+          "Daily Master & Shutdown Logging (Core/logger.py): Added daily <YYYYMMDD>_master.log and _system_shutdown.log rotation.",
+          "Live 2026 SportsCardsPro Comp & SGC/CGC Cert Lookup Fixes (Core/market_comps.py, Core/cert_lookup.py): Updated SportsCardsPro comp scraping and SGC/CGC certification parsers for 2026 page layouts."
+        ],
+        "UI & Workflow": [
+          "App-Wide FloatingPortalPopover & Persistent Deep-Dive Prefs (App.jsx): Replaced clipped overflow dropdowns with FloatingPortalPopover and persisted Deep-Dive preferences with Sync Front/Back defaulting to OFF."
+        ],
+        "Bug Fixes": [
+          "Fixed dropdown clipping inside scrollable Batch/Inventory containers and prevented unintended Front/Back sync overrides on Deep-Dive open."
+        ]
+      }
+    },
+    {
+      "version": "0.27.0-beta.15",
+      "date": "2026-12-03",
+      "title": "Dev Mode Deep Inventory vs. _My_Collection Integrity Auditor, Safe SKU Editor & Atomic 2-SKU Swap",
+      "summary": "Adds a Dev Mode Deep Inventory vs. _My_Collection Integrity Auditor, introduces the Safe SKU Editor & Atomic 2-SKU Swap modal (EditSkuModal), and consolidates Dev Mode chime and diagnostic controls.",
+      "sections": {
+        "Features & Improvements": [
+          "Deep Inventory vs. _My_Collection Integrity Auditor (Core/database.py, launch_tabulas_hub.py): Added deep cross-verification between Inventory.csv rows, _My_Collection media folders, and archive records.",
+          "Safe SKU Editor & Atomic 2-SKU Swap (Core/database.py, launch_tabulas_hub.py): Added atomic single-SKU rename and 2-SKU swap operations updating CSVs, image folders, and sidecars together."
+        ],
+        "UI & Workflow": [
+          "EditSkuModal & Dev Mode Chime/Diagnostic Consolidation (App.jsx): Added EditSkuModal for safe SKU edits/swaps and consolidated Dev Mode chime and diagnostic panels."
+        ],
+        "Bug Fixes": [
+          "Eliminated orphaned media references during manual SKU renumbering or swaps."
+        ]
+      }
+    },
+    {
+      "version": "0.27.0-beta.14",
+      "date": "2026-12-03",
+      "title": "Guided Review <10ms Deferred Saves, Cursor Zoom/Pan, Swap & Re-ID, Undo Commit Rollback & Orphan Cleaner",
+      "summary": "Delivers <10ms deferred saves in Guided Review, cursor-anchored Zoom/Pan & Corner Presets, Swap F/B & Swap & Re-ID actions, wide Portal Parallel Dropdown, full Undo Commit rollback engine (commit_history.json + historical Source_Batch), Orphan _My_Collection cleaner, and Dev Tools RAM/VRAM purge + Clean Shutdown.",
+      "sections": {
+        "Features & Improvements": [
+          "Undo Commit Rollback Engine (Core/database.py, launch_tabulas_hub.py): Added commit_history.json tracking and atomic rollback with historical Source_Batch restoration.",
+          "Orphan _My_Collection Cleaner & RAM/VRAM Purge (Core/database.py, Core/compute_backend.py, launch_tabulas_hub.py): Added orphan folder detection/cleanup plus Dev Tools RAM/VRAM purge and Clean Shutdown."
+        ],
+        "UI & Workflow": [
+          "Guided Review <10ms Deferred Saves, Cursor Zoom/Pan & Corner Presets (App.jsx): Added instant deferred row saves, cursor-centered zoom/pan, corner presets, Swap F/B & Swap & Re-ID controls, wide PortalParallelDropdown, and UndoCommitModal."
+        ],
+        "Bug Fixes": [
+          "Eliminated UI lag during rapid Guided Review keyboard/mouse edits and restored clean rollback of committed batches."
+        ]
+      }
+    },
+    {
+      "version": "0.27.0-beta.13",
+      "date": "2026-12-03",
+      "title": "Stage-1 Fast ID Mode, CPU OCR / GPU DINOv2 Split, ~800px WebP Previews, Multi-Set Scope Filter & Two-Phase Commit",
+      "summary": "Introduces Stage-1 Fast ID mode with CPU OCR / GPU DINOv2 split and ~800px WebP previews, legacy non-_F/_B auto-swap, Multi-Set Scope Filter engine with Recency/Sport cascade and CMP code indexer, Two-Phase Commit pipeline, and Print Label (Yes/No) standardization.",
+      "sections": {
+        "Features & Improvements": [
+          "Stage-1 Fast ID Mode & CPU OCR / GPU DINOv2 Split (Core/batch_processor.py, Core/card_identifier.py, Core/neural_vision.py): Decoupled fast Stage-1 identification from heavy Stage-2 grading, generating ~800px WebP review previews and auto-swapping legacy non-_F/_B scans.",
+          "Multi-Set Scope Filter Engine & CMP Code Indexer (Core/set_library.py, Core/database.py): Added Recency/Sport cascade filtering and CMP code indexing for targeted batch identification.",
+          "Two-Phase Commit Pipeline & Print Label Standardization (Core/database.py, launch_tabulas_hub.py): Implemented two-phase batch commit and standardized Print Label values to Yes/No."
+        ],
+        "UI & Workflow": [
+          "TwoPhaseCommitActionGroup & PrintLabelBulkModal (App.jsx): Added two-phase commit controls and bulk Print Label Yes/No editing."
+        ],
+        "Bug Fixes": [
+          "Fixed legacy scan orientation handling when _F/_B suffixes are absent and prevented partial commits from leaving inconsistent Inventory.csv state."
+        ]
+      }
+    },
+    {
       "version": "0.27.0-beta.12",
       "date": "2026-12-03",
       "title": "Configurable 1-8 Parallel GPU Batch Workers, True Process-All Fan-Out Queue & Cross-Process Atomic SKU Safety",
