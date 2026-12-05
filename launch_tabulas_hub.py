@@ -721,7 +721,11 @@ def _compute_lanes_revision() -> str:
     if inline_snap:
         h.update(f"|inl={len(inline_snap)}|t={int(time.time())}".encode("utf-8"))
         for it in inline_snap:
-            h.update(f"|{it.get('task_id')}:{it.get('status')}:{it.get('updated_at')}".encode("utf-8"))
+            h.update(
+                f"|{it.get('task_id')}:{it.get('status')}:{it.get('current')}:{it.get('percent')}:{it.get('updated_at')}".encode(
+                    "utf-8"
+                )
+            )
     sys_dir = Path(getattr(_cfg, "CACHE_SYSTEM_DIR", CACHE_SYSTEM_DIR))
     logs_dir = Path(getattr(_cfg, "LOGS_DIR", LOGS_DIR))
     for scan_d in dict.fromkeys([sys_dir, logs_dir]):
@@ -1666,13 +1670,8 @@ def _expand_sku_tokens(raw_skus: list[str]) -> list[str]:
     return out
 
 
-def _get_cached_checklist_df(set_name: str = ""):
-    """
-    Fast mtime-keyed checklist loader:
-      - If `set_name` is provided and `Checklists/Set_Checklists/<Set>.csv` exists, reads & caches
-        that single set CSV directly (50x+ faster than scanning the full 76MB Master_Checklist.csv).
-      - Otherwise returns the cached Master_Checklist.csv DataFrame, reloading only when file mtime changes.
-    """
+def _get_cached_checklist_df_and_mtime(set_name: str = "") -> tuple[Any, Optional[int]]:
+    """Returns `(df, mtime_ns)` from the mtime-validated checklist cache."""
     import pandas as pd
     from Core.config import CHECKLIST_COLUMNS, CHECKLIST_PATH, SET_CHECKLISTS_DIR, sanitize_filename_part
     from Core.database import normalize_set_name
@@ -1694,22 +1693,23 @@ def _get_cached_checklist_df(set_name: str = ""):
                 target_low = sanitize_filename_part(set_name).lower()
                 cand_csv = next((p for p in SET_CHECKLISTS_DIR.glob("*.csv") if p.stem.lower() == target_low), cand_csv)
             if cand_csv.exists():
-                mt = cand_csv.stat().st_mtime
+                st = cand_csv.stat()
+                mt_ns = int(st.st_mtime_ns)
                 key = str(cand_csv)
                 cached = _CHK_SET_CACHE.get(key)
-                if cached is not None and cached[0] == mt:
-                    return cached[1]
+                if cached is not None and cached[0] == mt_ns:
+                    return cached[1], mt_ns
                 df_s = _ensure_cols(pd.read_csv(cand_csv, dtype=str, keep_default_na=False))
-                _CHK_SET_CACHE[key] = (mt, df_s)
-                return df_s
+                _CHK_SET_CACHE[key] = (mt_ns, df_s)
+                return df_s, mt_ns
 
         if not CHECKLIST_PATH.exists():
-            return pd.DataFrame(columns=CHECKLIST_COLUMNS)
+            return pd.DataFrame(columns=CHECKLIST_COLUMNS), None
 
-        mt_master = CHECKLIST_PATH.stat().st_mtime
+        mt_master_ns = int(CHECKLIST_PATH.stat().st_mtime_ns)
         if (
             _CHK_MASTER_CACHE["df"] is None
-            or _CHK_MASTER_CACHE["mtime"] != mt_master
+            or _CHK_MASTER_CACHE["mtime"] != mt_master_ns
             or _CHK_MASTER_CACHE.get("path") != str(CHECKLIST_PATH)
         ):
             df_m = _ensure_cols(pd.read_csv(CHECKLIST_PATH, dtype=str, keep_default_na=False))
@@ -1722,19 +1722,30 @@ def _get_cached_checklist_df(set_name: str = ""):
             _CHK_MASTER_CACHE["df"] = df_m
             _CHK_MASTER_CACHE["known_sets"] = k_sets
             _CHK_MASTER_CACHE["known_years"] = sorted(list(k_yrs), reverse=True)
-            _CHK_MASTER_CACHE["mtime"] = mt_master
+            _CHK_MASTER_CACHE["mtime"] = mt_master_ns
             _CHK_MASTER_CACHE["path"] = str(CHECKLIST_PATH)
 
         master_df = _CHK_MASTER_CACHE["df"]
         if set_name:
             slice_key = f"__master_slice__::{set_name}"
             cached_slice = _CHK_SET_CACHE.get(slice_key)
-            if cached_slice is not None and cached_slice[0] == mt_master:
-                return cached_slice[1]
+            if cached_slice is not None and cached_slice[0] == mt_master_ns:
+                return cached_slice[1], mt_master_ns
             df_slice = master_df[master_df["Set"] == set_name]
-            _CHK_SET_CACHE[slice_key] = (mt_master, df_slice)
-            return df_slice
-        return master_df
+            _CHK_SET_CACHE[slice_key] = (mt_master_ns, df_slice)
+            return df_slice, mt_master_ns
+        return master_df, mt_master_ns
+
+
+def _get_cached_checklist_df(set_name: str = ""):
+    """
+    Fast mtime-keyed checklist loader:
+      - If `set_name` is provided and `Checklists/Set_Checklists/<Set>.csv` exists, reads & caches
+        that single set CSV directly (50x+ faster than scanning the full 76MB Master_Checklist.csv).
+      - Otherwise returns the cached Master_Checklist.csv DataFrame, reloading only when file mtime changes.
+    """
+    df_res, _ = _get_cached_checklist_df_and_mtime(set_name)
+    return df_res
 
 
 def consolidate_single_react_app_file():
@@ -2418,15 +2429,48 @@ def _lookup_template_with_synthetic_fallback(
     set_name: str,
     subset_name: str,
     card_number: str,
+    tcdb_cid: str = "",
 ) -> dict:
     """
-    Wraps `Core.database.resolve_template_reference_paths()` with an in-memory
-    synthetic parallel preview fallback (`Core.color_calibration.build_synthetic_parallel_preview`)
+    Wraps `resolve_template_reference_paths_tolerant()` (TCDB<cid> + prefix-tolerant [Subset])
+    with an in-memory synthetic parallel preview fallback (`Core.color_calibration.build_synthetic_parallel_preview`)
     when an exact `(Player, Parallel)` Front reference image is missing.
     """
-    from Core.database import resolve_template_reference_paths
+    from Core.config import canonical_subset_key, norm
+    from Core.database import normalize_set_name, resolve_template_reference_paths
+    from Core.review_api_helpers import (
+        get_or_build_checklist_ram_index,
+        resolve_template_reference_paths_tolerant,
+    )
 
-    res = dict(resolve_template_reference_paths(set_name, subset_name, card_number) or {})
+    eff_cid = str(tcdb_cid or "").strip()
+    if not eff_cid and set_name and card_number:
+        try:
+            norm_s = normalize_set_name(set_name)
+            s_df, mt_ns = _get_cached_checklist_df_and_mtime(norm_s)
+            if s_df is not None and not s_df.empty:
+                idx = get_or_build_checklist_ram_index(s_df, set_name=norm_s, mtime_ns=mt_ns)
+                cn_n = norm(str(card_number or "").lstrip("#"))
+                sub_ck = canonical_subset_key(subset_name or "Base", norm_s)
+                eff_cid = idx["cid_by_key"].get((cn_n, sub_ck), "")
+                if not eff_cid:
+                    rows = idx["exact_rows_by_cn"].get(cn_n, [])
+                    for r in rows:
+                        if r.get("tcdb_cid"):
+                            eff_cid = r["tcdb_cid"]
+                            break
+        except Exception:
+            eff_cid = ""
+
+    res = dict(
+        resolve_template_reference_paths_tolerant(
+            set_name,
+            subset_name,
+            card_number,
+            tcdb_cid=eff_cid,
+        )
+        or {}
+    )
     res.setdefault("front_rel", "")
     res.setdefault("back_rel", "")
     res.setdefault("front_abs", "")
@@ -2604,8 +2648,17 @@ def _get_live_lanes_and_logs() -> dict:
         bg_tasks = []
 
     seen_ids = {str(t.get("task_id") or "") for t in inline_tasks}
+    seen_staging_jobs = {
+        str(t.get("staging_job_id") or "") for t in inline_tasks if t.get("staging_job_id")
+    }
     merged_inline = list(inline_tasks)
     for bt in bg_tasks:
+        if str(bt.get("job_type") or "") == "scan_staging":
+            if str(bt.get("status") or "").upper() != "RUNNING":
+                continue
+            stg_jid = str(bt.get("staging_job_id") or bt.get("task_id") or "")
+            if stg_jid and stg_jid in seen_staging_jobs:
+                continue
         bid = str(bt.get("run_id") or bt.get("task_id") or "")
         if bid and bid in seen_ids:
             continue
@@ -4015,7 +4068,8 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
             set_n = (query.get("set") or [""])[0].strip()
             sub_n = (query.get("subset") or ["Base"])[0].strip()
             cnum_n = (query.get("cardNumber") or [""])[0].strip()
-            self._send_json(_lookup_template_with_synthetic_fallback(set_n, sub_n, cnum_n))
+            cid_n = (query.get("tcdbCid") or query.get("cid") or [""])[0].strip()
+            self._send_json(_lookup_template_with_synthetic_fallback(set_n, sub_n, cnum_n, tcdb_cid=cid_n))
             return
 
         if route == "/api/expenses":
@@ -4430,20 +4484,24 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
 
         if route in ("/api/batches/parallel-options", "/api/checklists/parallel-options"):
             from Core.database import normalize_set_name
-            from Core.review_api_helpers import build_parallel_options_payload
+            from Core.review_api_helpers import fast_parallel_options
 
             set_name = normalize_set_name((query.get("set") or [""])[0])
             card_num = (query.get("cardNumber") or [""])[0].strip().lstrip("#")
             sub_hint = (query.get("subset") or [""])[0].strip()
             plr_hint = (query.get("player") or [""])[0].strip()
-            set_df = _get_cached_checklist_df(set_name) if set_name else None
+            if set_name:
+                set_df, mt_ns = _get_cached_checklist_df_and_mtime(set_name)
+            else:
+                set_df, mt_ns = None, None
             self._send_json(
-                build_parallel_options_payload(
+                fast_parallel_options(
                     set_df,
                     set_name,
                     card_number=card_num,
                     subset_hint=sub_hint,
                     player_hint=plr_hint,
+                    mtime_ns=mt_ns,
                 )
             )
             return
@@ -4525,8 +4583,8 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
             return
 
         if route == "/api/checklists/lookup":
-            from Core.database import lookup_card_details, normalize_set_name
-            from Core.review_api_helpers import build_checklist_lookup_matches
+            from Core.database import normalize_set_name
+            from Core.review_api_helpers import fast_checklist_lookup
 
             set_name = normalize_set_name((query.get("set") or [""])[0])
             q_txt = (query.get("q") or [""])[0].strip().lower()
@@ -4534,32 +4592,18 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
             sub_hint = (query.get("subset") or [""])[0].strip()
             lim = max(10, min(200, int((query.get("limit") or ["40"])[0] or 40)))
 
-            set_df = _get_cached_checklist_df(set_name) if set_name else _get_cached_checklist_df("")
-            if set_df is None or set_df.empty:
-                self._send_json({"subsets": ["Base"], "matches": [], "exact": None})
-                return
-
-            raw_subs = [s for s in set_df["Subset"].dropna().unique().tolist() if str(s).strip()]
-            subsets_sorted = list(dict.fromkeys((["Base"] if "Base" in raw_subs else []) + sorted(raw_subs)))
-
-            exact_info = lookup_card_details(set_df, set_name, card_num, sub_hint or None) if (set_name and card_num) else None
-
-            view = set_df
-            if q_txt:
-                q_no_hash = q_txt.lstrip("#")
-                mask = (
-                    view["Card Number"].astype(str).str.lower().str.contains(q_no_hash, regex=False, na=False)
-                    | view["Player"].astype(str).str.lower().str.contains(q_txt, regex=False, na=False)
-                    | view["Team"].astype(str).str.lower().str.contains(q_txt, regex=False, na=False)
+            set_df, mt_ns = _get_cached_checklist_df_and_mtime(set_name if set_name else "")
+            self._send_json(
+                fast_checklist_lookup(
+                    set_df,
+                    set_name=set_name,
+                    q_txt=q_txt,
+                    card_num=card_num,
+                    sub_hint=sub_hint,
+                    lim=lim,
+                    mtime_ns=mt_ns,
                 )
-                view = view[mask]
-
-            matches = build_checklist_lookup_matches(view, set_df, lim=lim)
-            self._send_json({
-                "subsets": subsets_sorted,
-                "matches": matches,
-                "exact": exact_info,
-            })
+            )
             return
 
         if route == "/api/checklists":
@@ -5681,8 +5725,32 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
             else:
                 any_deferred = bool(explicit_defer)
 
+            def _maybe_enqueue_stage2_for_confirmed_skus(confirmed_skus_list: list[str]) -> None:
+                if not b_name or not confirmed_skus_list:
+                    return
+                skus_snapshot = list(confirmed_skus_list)
+                batch_snapshot = str(b_name)
+
+                def _bg_enqueue() -> None:
+                    try:
+                        from Core.global_scan_queue import enqueue_confirmed_skus_for_stage2
+                        enqueue_confirmed_skus_for_stage2(batch_snapshot, skus_snapshot)
+                    except Exception:
+                        pass
+
+                try:
+                    threading.Thread(target=_bg_enqueue, daemon=True, name="stage2-confirm-enqueue").start()
+                except Exception:
+                    pass
+
             if confirm_only and updates_list:
                 res_confirm = fast_confirm_batch_cards(b_dir, b_name, updates_list)
+                confirmed_skus = [
+                    str(u.get("SKU") or "").strip()
+                    for u in updates_list
+                    if isinstance(u, dict) and str(u.get("SKU") or "").strip()
+                ]
+                _maybe_enqueue_stage2_for_confirmed_skus(confirmed_skus)
                 _bump_revision("batches")
                 _log_ui_action_to_file("Batch", f"Confirmed {res_confirm['confirmedCount']} card(s) correct in {b_name}", "confirmOnly=True")
                 self._send_json(res_confirm)
@@ -5700,6 +5768,14 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                     get_checklist_df_fn=_get_cached_checklist_df,
                     recalc_roi_fn=_lazy_recalc_roi,
                 )
+                confirmed_skus = [
+                    str(u.get("SKU") or "").strip()
+                    for u in updates_list
+                    if isinstance(u, dict)
+                    and str(u.get("SKU") or "").strip()
+                    and str(u.get("Needs_Review") or "").strip().lower() == "false"
+                ]
+                _maybe_enqueue_stage2_for_confirmed_skus(confirmed_skus)
                 _bump_revision("batches")
                 _log_ui_action_to_file(
                     "Batch",
@@ -5902,6 +5978,14 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                             if hk in m_e and m_e[hk] is not None:
                                 oc[hk] = m_e[hk]
 
+            confirmed_skus_sync = [
+                str(u.get("SKU") or "").strip()
+                for u in updates_list
+                if isinstance(u, dict)
+                and str(u.get("SKU") or "").strip()
+                and str(u.get("Needs_Review") or "").strip().lower() == "false"
+            ]
+            _maybe_enqueue_stage2_for_confirmed_skus(confirmed_skus_sync)
             _bump_revision("batches")
             _log_ui_action_to_file("Batch", f"Updated {len(target_skus_set) or len(res_df)} card(s) in {b_name}", f"overrides={ovr_c}, renamed={ren_c}")
             self._send_json({

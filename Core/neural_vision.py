@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import os
 import pickle
+import re
 import threading
 import time
 from datetime import datetime
@@ -38,6 +39,7 @@ from Core.config import (
     REVIEWED_CARDS_DIR,
     atomic_write_bytes,
     canonical_set_key,
+    canonical_subset_key,
     ensure_directories,
     interprocess_file_lock,
     norm,
@@ -1446,6 +1448,7 @@ def build_or_update_neural_embedding_index(
                     "set_key": canonical_set_key(s_name),
                     "subset": parsed.get("subset") or "Base",
                     "n_cnum": norm(parsed.get("card_number") or ""),
+                    "cid": str(parsed.get("cid") or ""),
                     "side": side_c,
                     "source": src_lbl,
                 }
@@ -1556,6 +1559,7 @@ def build_or_update_neural_embedding_index(
                             "set_key": meta["set_key"],
                             "subset": meta["subset"],
                             "n_cnum": meta["n_cnum"],
+                            "cid": meta.get("cid", ""),
                             "side": meta["side"],
                             "source": meta["source"],
                             "schema_v": 2,
@@ -1826,6 +1830,57 @@ def search_set_neural_embeddings(
 
     hits = batch_cosine_search(query_front_emb, mat, top_k=top_k)
     return [(score, metas[idx]) for idx, score in hits]
+
+
+def lookup_neural_records_for_card(
+    set_name: str,
+    card_number: str,
+    subset_name: str = "",
+    tcdb_id: str = "",
+    side: str = "F",
+) -> list[dict]:
+    """
+    Tolerant DINOv2 gallery lookup for one checklist card: exact `TCDB<cid>` (record `cid` or
+    `[TCDB<cid>]` in path) first, then `(set_key, n_cnum)` with prefix-tolerant truncated
+    `[Subset]` matching, then any record in that `(Set, Card_Number)` bucket (base/root fallback).
+    """
+    cache = load_neural_embeddings_cache()
+    embs = cache.get("embeddings") or {}
+    if not embs:
+        return []
+    side_u = str(side or "F").upper()
+    cid_s = re.sub(r"[^0-9]", "", str(tcdb_id or ""))
+    s_key = canonical_set_key(set_name)
+    n_cnum = norm(str(card_number or "").lstrip("#"))
+    by_cid: list[dict] = []
+    bucket: list[dict] = []
+    with _INDEX_LOCK:
+        for rec in embs.values():
+            if not isinstance(rec, dict) or rec.get("vec") is None:
+                continue
+            if str(rec.get("side", "F")).upper() != side_u:
+                continue
+            if cid_s and (str(rec.get("cid") or "") == cid_s or f"[TCDB{cid_s}]" in str(rec.get("path") or "")):
+                by_cid.append(rec)
+            elif s_key and n_cnum and rec.get("set_key") == s_key and rec.get("n_cnum") == n_cnum:
+                bucket.append(rec)
+    if by_cid:
+        return by_cid
+    if not bucket or not subset_name:
+        return bucket
+    try:
+        from Core.scope_filters import subset_matches_truncated_prefix as _sub_tol_fn
+    except Exception:
+        _sub_tol_fn = None
+    tgt_canon = canonical_subset_key(subset_name, set_name)
+    exact = [r for r in bucket if canonical_subset_key(str(r.get("subset") or "Base"), set_name) == tgt_canon]
+    if exact:
+        return exact
+    if _sub_tol_fn is not None:
+        pref = [r for r in bucket if _sub_tol_fn(str(r.get("subset") or ""), subset_name, set_name)]
+        if pref:
+            return pref
+    return bucket
 
 
 def score_parallel_group_vectorized(

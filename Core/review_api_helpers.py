@@ -13,17 +13,25 @@ from typing import Any, Callable, Optional
 from urllib.parse import quote as _url_quote
 
 from Core.config import (
+    REFERENCE_TEMPLATES_DIR,
     atomic_write_bytes,
     build_card_image_filenames,
+    canonical_set_key,
     canonical_subset_key,
     format_print_run,
     interprocess_file_lock,
     norm,
+    normalize_numeric_tcdb_cid,
+    parse_unified_card_filename,
+    sanitize_filename_part,
 )
 from Core.database import (
+    _is_card_image_file,
     assign_missing_skus,
+    lookup_card_details,
     normalize_set_name,
     resolve_manual_override_subset,
+    resolve_template_reference_paths,
 )
 from Core.scope_filters import decompose_checklist_subset_and_parallel
 
@@ -1756,3 +1764,612 @@ def delete_multifeed_from_batch(
         "remaining_count": len(kept_rows),
         "cards": remaining_cards,
     }
+
+
+# ==============================================================================
+# SUB-3ms RAM CHECKLIST INDEX & PREFIX-TOLERANT REFERENCE IMAGE RESOLVER
+# ==============================================================================
+
+_CHECKLIST_RAM_INDEX_LOCK = threading.RLock()
+_CHECKLIST_RAM_INDEX_CACHE: dict[str, tuple[Any, dict[str, Any]]] = {}
+
+_SET_LIB_DIR_CACHE_LOCK = threading.RLock()
+_SET_LIB_DIR_CACHE: dict[str, tuple[int, list[tuple[Path, dict[str, Any]]]]] = {}
+
+
+def _build_set_checklist_ram_index(set_df, set_name: str = "") -> dict[str, Any]:
+    """Builds an O(1)-lookup RAM index for a single set (or bounded checklist slice)."""
+    if set_df is None or set_df.empty:
+        return {
+            "empty": True,
+            "subsets_sorted": ["Base"],
+            "known_roots": set(),
+            "entries": [],
+            "by_cn_exact": {},
+            "by_cn_prefix": {},
+            "by_player_token": {},
+            "exact_rows_by_cn": {},
+            "all_roots_options": {},
+            "cid_by_key": {},
+        }
+
+    known_roots = _collect_known_insert_roots(set_df)
+    raw_subs = [
+        str(s).strip()
+        for s in (set_df["Subset"].dropna().unique().tolist() if "Subset" in set_df.columns else [])
+        if str(s or "").strip()
+    ]
+    subsets_sorted = list(dict.fromkeys((["Base"] if "Base" in raw_subs else []) + sorted(raw_subs))) or ["Base"]
+
+    n_rows = len(set_df)
+    sets_col = set_df["Set"].tolist() if "Set" in set_df.columns else [set_name] * n_rows
+    cns_col = set_df["Card Number"].tolist() if "Card Number" in set_df.columns else [""] * n_rows
+    plrs_col = set_df["Player"].tolist() if "Player" in set_df.columns else [""] * n_rows
+    subs_col = set_df["Subset"].tolist() if "Subset" in set_df.columns else ["Base"] * n_rows
+    pars_col = set_df["Parallel"].tolist() if "Parallel" in set_df.columns else [""] * n_rows
+    prs_col = set_df["Print Run"].tolist() if "Print Run" in set_df.columns else [""] * n_rows
+    teams_col = set_df["Team"].tolist() if "Team" in set_df.columns else [""] * n_rows
+    attrs_col = set_df["Attributes"].tolist() if "Attributes" in set_df.columns else [""] * n_rows
+    cids_col = set_df["TCDB_CID"].tolist() if "TCDB_CID" in set_df.columns else [""] * n_rows
+
+    grouped: dict[tuple[str, str, str, str], dict[str, Any]] = {}
+    decomp_cache: dict[tuple[str, str], tuple[str, str, bool, str]] = {}
+    exact_rows_by_cn: dict[str, list[dict[str, str]]] = {}
+    all_roots_options: dict[str, tuple[bool, list[tuple[str, str]]]] = {}
+    cid_by_key: dict[tuple[str, str], str] = {}
+
+    for row_set_v, cn_v, plr_v, sub_v, par_v, pr_v, tm_v, attr_v, cid_v in zip(
+        sets_col, cns_col, plrs_col, subs_col, pars_col, prs_col, teams_col, attrs_col, cids_col
+    ):
+        row_set_s = normalize_set_name(str(row_set_v or set_name or ""))
+        cn = str(cn_v or "").strip().lstrip("#")
+        plr = str(plr_v or "").strip()
+        sub_s = str(sub_v or "Base").strip() or "Base"
+        par_s = str(par_v or "").strip()
+        tm_s = str(tm_v or "").strip()
+        attr_s = str(attr_v or "").strip()
+        pr_str = format_print_run(pr_v or "")
+        cid_norm = normalize_numeric_tcdb_cid(str(cid_v or "").strip())
+
+        dk = (sub_s, par_s)
+        cached_d = decomp_cache.get(dk)
+        if cached_d is None:
+            r_sub, _p_qual, is_base = decompose_checklist_subset_and_parallel(
+                sub_s, par_s, known_insert_roots=known_roots
+            )
+            eff_sub = _effective_subset_name(sub_s, par_s, r_sub, is_base)
+            root_key = "Base" if is_base else r_sub
+            cached_d = (r_sub, eff_sub, is_base, root_key)
+            decomp_cache[dk] = cached_d
+        r_sub, eff_sub, is_base, root_key = cached_d
+
+        cn_norm = norm(cn)
+        if cn_norm:
+            exact_rows_by_cn.setdefault(cn_norm, []).append({
+                "set": row_set_s,
+                "card_number": cn,
+                "player": plr,
+                "team": tm_s,
+                "subset": sub_s,
+                "parallel": par_s,
+                "eff_sub": eff_sub,
+                "root_key": root_key,
+                "is_base": is_base,
+                "print_run": pr_str,
+                "attributes": attr_s,
+                "tcdb_cid": cid_norm,
+            })
+            if cid_norm:
+                sub_ck = canonical_subset_key(eff_sub, row_set_s or set_name)
+                cid_by_key.setdefault((cn_norm, sub_ck), cid_norm)
+                raw_sub_ck = canonical_subset_key(sub_s, row_set_s or set_name)
+                cid_by_key.setdefault((cn_norm, raw_sub_ck), cid_norm)
+
+        if root_key not in all_roots_options:
+            all_roots_options[root_key] = (is_base, [])
+        all_roots_options[root_key][1].append((eff_sub, pr_str))
+
+        gk = (row_set_s, cn, plr, root_key)
+        entry = grouped.get(gk)
+        if entry is None:
+            is_insert_only = not is_base
+            default_sub = "Base" if is_base else r_sub
+            default_par = "Base" if is_base else ""
+            entry = {
+                "set": row_set_s,
+                "cardNumber": cn,
+                "player": plr,
+                "team": tm_s,
+                "attributes": attr_s,
+                "subsetRoot": root_key,
+                "defaultSubset": default_sub,
+                "defaultParallel": default_par,
+                "isInsertOnly": is_insert_only,
+                "subsets": [],
+                "_seen_subs": set(),
+                "printRuns": {},
+                "tcdbCid": cid_norm,
+            }
+            grouped[gk] = entry
+        elif cid_norm and not entry.get("tcdbCid"):
+            entry["tcdbCid"] = cid_norm
+
+        if eff_sub.lower() not in entry["_seen_subs"]:
+            entry["_seen_subs"].add(eff_sub.lower())
+            entry["subsets"].append(eff_sub)
+        if pr_str:
+            entry["printRuns"][eff_sub] = pr_str
+
+    entries: list[dict[str, Any]] = []
+    by_cn_exact: dict[str, list[int]] = {}
+    by_cn_prefix: dict[str, list[int]] = {}
+    by_player_token: dict[str, list[int]] = {}
+    search_blobs: list[tuple[str, str, str]] = []
+
+    for idx, entry in enumerate(grouped.values()):
+        entry.pop("_seen_subs", None)
+        entry["subsets"] = _sort_parallels_with_root_first(entry["subsets"], entry["defaultSubset"])
+        entries.append(entry)
+
+        cn_low = entry["cardNumber"].lower()
+        cn_n = norm(entry["cardNumber"])
+        plr_low = entry["player"].lower()
+        tm_low = entry["team"].lower()
+        search_blobs.append((cn_low, plr_low, tm_low))
+
+        if cn_n:
+            by_cn_exact.setdefault(cn_n, []).append(idx)
+        seen_cn_p: set[str] = set()
+        for base_cn in (cn_low, cn_n):
+            if not base_cn:
+                continue
+            for k in range(1, min(len(base_cn), 8) + 1):
+                pref = base_cn[:k]
+                if pref not in seen_cn_p:
+                    seen_cn_p.add(pref)
+                    by_cn_prefix.setdefault(pref, []).append(idx)
+
+        seen_tok_p: set[str] = set()
+        for tok in re.findall(r"[a-z0-9]+", f"{plr_low} {tm_low}"):
+            for k in range(1, min(len(tok), 6) + 1):
+                pref = tok[:k]
+                if pref not in seen_tok_p:
+                    seen_tok_p.add(pref)
+                    by_player_token.setdefault(pref, []).append(idx)
+
+    return {
+        "empty": False,
+        "subsets_sorted": subsets_sorted,
+        "known_roots": known_roots,
+        "entries": entries,
+        "search_blobs": search_blobs,
+        "by_cn_exact": by_cn_exact,
+        "by_cn_prefix": by_cn_prefix,
+        "by_player_token": by_player_token,
+        "exact_rows_by_cn": exact_rows_by_cn,
+        "all_roots_options": all_roots_options,
+        "cid_by_key": cid_by_key,
+    }
+
+
+def get_or_build_checklist_ram_index(
+    set_df,
+    set_name: str = "",
+    mtime_ns: Optional[int] = None,
+) -> dict[str, Any]:
+    """Returns an mtime_ns-cached RAM checklist index for sub-3ms lookups."""
+    norm_s = normalize_set_name(set_name) if set_name else ""
+    cache_key = f"set::{norm_s.lower()}" if norm_s else "__master__"
+    version_tok: Any = (
+        int(mtime_ns)
+        if mtime_ns is not None
+        else (id(set_df), len(set_df) if set_df is not None else 0)
+    )
+    with _CHECKLIST_RAM_INDEX_LOCK:
+        cached = _CHECKLIST_RAM_INDEX_CACHE.get(cache_key)
+        if cached is not None and cached[0] == version_tok:
+            return cached[1]
+
+    built = _build_set_checklist_ram_index(set_df, set_name=norm_s)
+    with _CHECKLIST_RAM_INDEX_LOCK:
+        _CHECKLIST_RAM_INDEX_CACHE[cache_key] = (version_tok, built)
+    return built
+
+
+def _resolve_exact_card_from_ram_index(
+    idx: dict[str, Any],
+    set_name: str,
+    card_num: str,
+    sub_hint: str = "",
+) -> dict[str, Any]:
+    clean_cnum = str(card_num or "").strip().lstrip("#")
+    default_out = {
+        "card_number": clean_cnum,
+        "player": "Unknown Player",
+        "team": "",
+        "print_run": "",
+        "attributes": "",
+        "available_subsets": ["Base"],
+    }
+    if not clean_cnum or idx.get("empty"):
+        return default_out
+
+    cn_n = norm(clean_cnum)
+    rows = idx["exact_rows_by_cn"].get(cn_n, [])
+    if not rows:
+        return default_out
+
+    avail_subsets = list(dict.fromkeys(r["subset"] for r in rows if r.get("subset"))) or ["Base"]
+    chosen = rows[0]
+    if sub_hint:
+        sub_low = sub_hint.strip().lower()
+        exact_sub = next((r for r in rows if r["subset"].lower() == sub_low or r["eff_sub"].lower() == sub_low), None)
+        if exact_sub is None:
+            target_canon = canonical_subset_key(sub_hint, set_name)
+            exact_sub = next(
+                (r for r in rows if canonical_subset_key(r["subset"], set_name) == target_canon),
+                None,
+            )
+        if exact_sub is not None:
+            chosen = exact_sub
+
+    raw_plr = chosen.get("player") or "Unknown Player"
+    raw_tm = chosen.get("team") or ""
+    if (
+        raw_plr.upper() in ("CHECKLIST", "CHECKLIST TEAM CARD", "TEAM CHECKLIST", "TEAM CARD")
+        or raw_plr.upper().startswith("CHECKLIST TEAM CARD")
+    ) and raw_tm and raw_tm.upper() not in ("NO TEAM", "UNKNOWN"):
+        raw_plr = raw_tm.split("/")[0].strip()
+
+    out = {
+        "card_number": chosen.get("card_number") or clean_cnum,
+        "player": raw_plr,
+        "team": raw_tm,
+        "print_run": chosen.get("print_run") or "",
+        "attributes": chosen.get("attributes") or "",
+        "available_subsets": avail_subsets,
+    }
+    if chosen.get("tcdb_cid"):
+        out["tcdb_cid"] = chosen["tcdb_cid"]
+    return out
+
+
+def fast_checklist_lookup(
+    set_df,
+    set_name: str = "",
+    q_txt: str = "",
+    card_num: str = "",
+    sub_hint: str = "",
+    lim: int = 40,
+    mtime_ns: Optional[int] = None,
+) -> dict[str, Any]:
+    """Sub-3ms checklist lookup using the mtime_ns-cached RAM index."""
+    if set_df is None or set_df.empty:
+        return {"subsets": ["Base"], "matches": [], "exact": None}
+
+    norm_s = normalize_set_name(set_name) if set_name else ""
+    # For global Master_Checklist (>50k rows) without a set filter, keep bounded pandas path
+    if not norm_s and len(set_df) > 50000:
+        raw_subs = [s for s in set_df["Subset"].dropna().unique().tolist() if str(s).strip()]
+        subsets_sorted = list(dict.fromkeys((["Base"] if "Base" in raw_subs else []) + sorted(raw_subs)))
+        view = set_df
+        if q_txt:
+            q_low = q_txt.strip().lower()
+            q_no_hash = q_low.lstrip("#")
+            mask = (
+                view["Card Number"].astype(str).str.lower().str.contains(q_no_hash, regex=False, na=False)
+                | view["Player"].astype(str).str.lower().str.contains(q_low, regex=False, na=False)
+                | view["Team"].astype(str).str.lower().str.contains(q_low, regex=False, na=False)
+            )
+            view = view[mask]
+        return {
+            "subsets": subsets_sorted or ["Base"],
+            "matches": build_checklist_lookup_matches(view, set_df, lim=lim),
+            "exact": lookup_card_details(set_df, norm_s, card_num, sub_hint or None) if (norm_s and card_num) else None,
+        }
+
+    idx = get_or_build_checklist_ram_index(set_df, set_name=norm_s, mtime_ns=mtime_ns)
+    exact_info = (
+        _resolve_exact_card_from_ram_index(idx, norm_s, card_num, sub_hint)
+        if (norm_s and card_num)
+        else None
+    )
+
+    entries = idx["entries"]
+    q_clean = str(q_txt or "").strip().lower()
+    if not q_clean:
+        return {
+            "subsets": idx["subsets_sorted"],
+            "matches": entries[:lim],
+            "exact": exact_info,
+        }
+
+    q_no_hash = q_clean.lstrip("#")
+    q_norm = norm(q_no_hash)
+    cand_set: list[int] = []
+    seen_idx: set[int] = set()
+
+    for pref in (q_no_hash[:8], q_norm[:8]):
+        if pref:
+            for ei in idx["by_cn_prefix"].get(pref, ()):
+                if ei not in seen_idx:
+                    seen_idx.add(ei)
+                    cand_set.append(ei)
+
+    tokens = re.findall(r"[a-z0-9]+", q_clean)
+    if tokens:
+        tok_lists = [idx["by_player_token"].get(t[:6], ()) for t in tokens if t]
+        if tok_lists and tok_lists[0]:
+            if len(tok_lists) == 1:
+                tok_cands = tok_lists[0]
+            else:
+                other_sets = [set(tl) for tl in tok_lists[1:]]
+                tok_cands = [ei for ei in tok_lists[0] if all(ei in os_set for os_set in other_sets)]
+            for ei in tok_cands:
+                if ei not in seen_idx:
+                    seen_idx.add(ei)
+                    cand_set.append(ei)
+
+    search_blobs = idx["search_blobs"]
+    matches: list[dict[str, Any]] = []
+    for ei in cand_set:
+        cn_low, plr_low, tm_low = search_blobs[ei]
+        if (q_no_hash and q_no_hash in cn_low) or (q_clean in plr_low) or (q_clean in tm_low):
+            matches.append(entries[ei])
+            if len(matches) >= lim:
+                break
+
+    if not matches and not cand_set and len(entries) <= 5000:
+        for ei, (cn_low, plr_low, tm_low) in enumerate(search_blobs):
+            if (q_no_hash and q_no_hash in cn_low) or (q_clean in plr_low) or (q_clean in tm_low):
+                matches.append(entries[ei])
+                if len(matches) >= lim:
+                    break
+
+    return {
+        "subsets": idx["subsets_sorted"],
+        "matches": matches,
+        "exact": exact_info,
+    }
+
+
+def fast_parallel_options(
+    set_df,
+    set_name: str,
+    card_number: str = "",
+    subset_hint: str = "",
+    player_hint: str = "",
+    mtime_ns: Optional[int] = None,
+) -> dict[str, Any]:
+    """Sub-3ms parallel-options resolver backed by the RAM checklist index."""
+    cn_clean = str(card_number or "").strip().lstrip("#")
+    sub_clean = str(subset_hint or "").strip()
+    plr_clean = str(player_hint or "").strip()
+
+    if set_df is None or set_df.empty:
+        return build_parallel_options_payload(
+            set_df,
+            set_name,
+            card_number=cn_clean,
+            subset_hint=sub_clean,
+            player_hint=plr_clean,
+        )
+
+    idx = get_or_build_checklist_ram_index(set_df, set_name=set_name, mtime_ns=mtime_ns)
+    known_roots = idx["known_roots"]
+    req_root, _, req_is_base = (
+        decompose_checklist_subset_and_parallel(sub_clean, "", known_insert_roots=known_roots)
+        if sub_clean
+        else ("", "", True)
+    )
+
+    cn_norm = norm(cn_clean)
+    matched_rows = idx["exact_rows_by_cn"].get(cn_norm, []) if cn_norm else []
+    if matched_rows:
+        if plr_clean:
+            plr_low = plr_clean.lower()
+            plr_rows = [r for r in matched_rows if r["player"].lower() == plr_low]
+            if plr_rows:
+                matched_rows = plr_rows
+        rows_by_root: dict[str, tuple[bool, list[tuple[str, str]]]] = {}
+        for r in matched_rows:
+            rk = r["root_key"]
+            if rk not in rows_by_root:
+                rows_by_root[rk] = (r["is_base"], [])
+            rows_by_root[rk][1].append((r["eff_sub"], r["print_run"]))
+    else:
+        rows_by_root = idx["all_roots_options"]
+
+    chosen_root = ""
+    if sub_clean:
+        target_rk = "Base" if req_is_base else req_root
+        for rk in rows_by_root:
+            if rk.lower() == target_rk.lower():
+                chosen_root = rk
+                break
+    if not chosen_root:
+        if "Base" in rows_by_root:
+            chosen_root = "Base"
+        elif rows_by_root:
+            chosen_root = next(iter(rows_by_root))
+
+    if chosen_root and chosen_root in rows_by_root:
+        eff_is_base, pairs = rows_by_root[chosen_root]
+        parallels_raw = [p[0] for p in pairs]
+        print_runs = {p[0]: p[1] for p in pairs if p[1]}
+    else:
+        eff_is_base = req_is_base if sub_clean else True
+        chosen_root = "Base" if eff_is_base else req_root
+        parallels_raw = [chosen_root]
+        print_runs = {}
+
+    default_sub = "Base" if eff_is_base else chosen_root
+    default_par = "Base" if eff_is_base else ""
+    parallels_sorted = _sort_parallels_with_root_first(parallels_raw, default_sub)
+    options_list = [
+        {
+            "name": p_name,
+            "subset": p_name,
+            "parallel": default_par if p_name.lower() == default_sub.lower() else p_name,
+            "subsetRoot": chosen_root,
+            "isInsertOnly": not eff_is_base,
+            "printRun": print_runs.get(p_name, ""),
+        }
+        for p_name in parallels_sorted
+    ]
+
+    return {
+        "ok": True,
+        "success": True,
+        "set": set_name,
+        "cardNumber": cn_clean,
+        "subsetRoot": chosen_root,
+        "defaultSubset": default_sub,
+        "defaultParallel": default_par,
+        "isInsertOnly": not eff_is_base,
+        "parallels": parallels_sorted,
+        "options": options_list,
+        "printRuns": print_runs,
+        "totalCount": len(parallels_sorted),
+    }
+
+
+def _scan_set_library_dir_cached(s_dir: Path) -> list[tuple[Path, dict[str, Any]]]:
+    try:
+        mt_ns = int(s_dir.stat().st_mtime_ns)
+    except OSError:
+        return []
+    key = str(s_dir)
+    with _SET_LIB_DIR_CACHE_LOCK:
+        cached = _SET_LIB_DIR_CACHE.get(key)
+        if cached is not None and cached[0] == mt_ns:
+            return cached[1]
+
+    items: list[tuple[Path, dict[str, Any]]] = []
+    try:
+        for img_p in sorted(p for p in s_dir.iterdir() if _is_card_image_file(p, skip_corner_sheets=True)):
+            parsed = parse_unified_card_filename(img_p.name)
+            if parsed:
+                items.append((img_p, parsed))
+    except OSError:
+        return []
+
+    with _SET_LIB_DIR_CACHE_LOCK:
+        _SET_LIB_DIR_CACHE[key] = (mt_ns, items)
+    return items
+
+
+def _is_prefix_tolerant_subset_match(disk_subset: str, target_subset: str, set_name: str) -> bool:
+    if canonical_subset_key(disk_subset, set_name) == canonical_subset_key(target_subset, set_name):
+        return True
+    d_norm = norm(disk_subset or "")
+    t_norm = norm(target_subset or "")
+    if len(d_norm) >= 8 and len(t_norm) >= 8:
+        if t_norm.startswith(d_norm) or d_norm.startswith(t_norm):
+            return True
+    return False
+
+
+def resolve_template_reference_paths_tolerant(
+    set_name: str,
+    subset_name: str,
+    card_number: str,
+    *,
+    tcdb_cid: str = "",
+    reference_templates_dir: Optional[Path] = None,
+) -> dict[str, Any]:
+    """
+    Resolves Front (`_F`) and Back (`_B`) Set Library reference images with:
+      1. Exact `Core.database.resolve_template_reference_paths()` fast-path when both sides resolve.
+      2. `TCDB<cid>` exact match (e.g. `[TCDB33550909]`) regardless of truncated `[Subset]` on disk.
+      3. `(card_number + prefix-tolerant [Subset])` match so truncated disk names like
+         `[1991_Topps_Baseball_35th_Anniversary_(Seri]` resolve cleanly.
+    """
+    empty_res: dict[str, Any] = {
+        "front_rel": "",
+        "back_rel": "",
+        "front_abs": "",
+        "back_abs": "",
+        "match_kind": "none",
+        "cid_tag": "",
+    }
+    set_clean = normalize_set_name(set_name)
+    base_dir = reference_templates_dir or REFERENCE_TEMPLATES_DIR
+    if not set_clean or not base_dir.exists():
+        return empty_res
+
+    base_res = empty_res
+    if reference_templates_dir is None:
+        base_res = dict(resolve_template_reference_paths(set_clean, subset_name, card_number) or empty_res)
+        if base_res.get("match_kind") == "exact_card" and base_res.get("front_abs") and base_res.get("back_abs"):
+            return base_res
+
+    s_dir = base_dir / sanitize_filename_part(set_clean)
+    if not s_dir.exists() or not s_dir.is_dir():
+        target_s_key = canonical_set_key(set_clean)
+        s_dir = next(
+            (
+                d for d in base_dir.iterdir()
+                if d.is_dir()
+                and d.name.lower() not in ("logs", "reports", ".verified_backups")
+                and canonical_set_key(d.name.replace("_", " ")) == target_s_key
+            ),
+            None,
+        )
+    if s_dir is None or not s_dir.exists():
+        return base_res
+
+    target_cid = normalize_numeric_tcdb_cid(tcdb_cid)
+    target_cnum_norm = norm(str(card_number or "").lstrip("#"))
+    target_sub = str(subset_name or "Base").strip() or "Base"
+
+    cid_f: Optional[Path] = None
+    cid_b: Optional[Path] = None
+    cid_tag_found = ""
+
+    pref_f: Optional[Path] = None
+    pref_b: Optional[Path] = None
+    pref_cid = ""
+
+    for img_p, parsed in _scan_set_library_dir_cached(s_dir):
+        side_c = parsed["side"]
+        id_tag = parsed["id_tag"]
+        p_cid = parsed.get("cid") or ""
+
+        if target_cid and p_cid == target_cid:
+            if side_c == "F" and cid_f is None:
+                cid_f = img_p
+                cid_tag_found = id_tag
+            elif side_c == "B" and cid_b is None:
+                cid_b = img_p
+                if not cid_tag_found:
+                    cid_tag_found = id_tag
+            if cid_f is not None and cid_b is not None:
+                break
+            continue
+
+        if target_cnum_norm and norm(parsed["card_number"]) == target_cnum_norm:
+            if _is_prefix_tolerant_subset_match(parsed["subset"], target_sub, set_clean):
+                if side_c == "F" and pref_f is None:
+                    pref_f = img_p
+                    pref_cid = id_tag
+                elif side_c == "B" and pref_b is None:
+                    pref_b = img_p
+                    if not pref_cid:
+                        pref_cid = id_tag
+
+    chosen_f = cid_f or pref_f
+    chosen_b = cid_b or pref_b
+    chosen_cid = cid_tag_found or pref_cid
+
+    if chosen_f is not None or chosen_b is not None:
+        return {
+            "front_rel": chosen_f.relative_to(base_dir).as_posix() if chosen_f else base_res.get("front_rel", ""),
+            "back_rel": chosen_b.relative_to(base_dir).as_posix() if chosen_b else base_res.get("back_rel", ""),
+            "front_abs": str(chosen_f) if chosen_f else base_res.get("front_abs", ""),
+            "back_abs": str(chosen_b) if chosen_b else base_res.get("back_abs", ""),
+            "match_kind": "exact_card",
+            "cid_tag": chosen_cid or base_res.get("cid_tag", ""),
+        }
+
+    return base_res

@@ -573,9 +573,58 @@ def discover_incoming_scans_cached(
     return items
 
 
+def _default_staging_progress() -> dict[str, Any]:
+    return {
+        "is_staging": False,
+        "staging_job_id": "",
+        "status": "idle",
+        "current_batch_idx": 0,
+        "total_batches": 0,
+        "current_batch_name": "",
+        "current_pair_idx": 0,
+        "current_batch_pairs": 0,
+        "staged_batches": 0,
+        "staged_cards": 0,
+        "total_estimated_cards": 0,
+        "multifeeds_quarantined": 0,
+        "elapsed_ms": 0,
+        "log_file": "",
+        "last_message": "",
+    }
+
+
+def _normalize_staging_progress(raw: Any) -> dict[str, Any]:
+    base = _default_staging_progress()
+    if not isinstance(raw, dict):
+        return base
+    is_stg = bool(raw.get("is_staging", False))
+    base.update(
+        {
+            "is_staging": is_stg,
+            "staging_job_id": str(raw.get("staging_job_id") or ""),
+            "status": str(raw.get("status") or ("staging" if is_stg else "idle")),
+            "current_batch_idx": int(raw.get("current_batch_idx") or 0),
+            "total_batches": int(raw.get("total_batches") or 0),
+            "current_batch_name": str(raw.get("current_batch_name") or ""),
+            "current_pair_idx": int(raw.get("current_pair_idx") or 0),
+            "current_batch_pairs": int(raw.get("current_batch_pairs") or 0),
+            "staged_batches": int(raw.get("staged_batches") or 0),
+            "staged_cards": int(raw.get("staged_cards") or 0),
+            "total_estimated_cards": int(raw.get("total_estimated_cards") or 0),
+            "multifeeds_quarantined": int(raw.get("multifeeds_quarantined") or 0),
+            "elapsed_ms": int(raw.get("elapsed_ms") or 0),
+            "log_file": str(raw.get("log_file") or ""),
+            "last_message": str(raw.get("last_message") or ""),
+        }
+    )
+    return base
+
+
 def _default_queue_summary() -> dict[str, Any]:
     return {
         "is_running": False,
+        "is_staging": False,
+        "staging_progress": _default_staging_progress(),
         "total_cards": 0,
         "completed_cards": 0,
         "done_cards": 0,
@@ -588,14 +637,29 @@ def _default_queue_summary() -> dict[str, Any]:
     }
 
 
+def _resolve_global_scan_queue_module() -> Any:
+    mod = sys.modules.get("Core.global_scan_queue")
+    if mod is not None:
+        return mod
+    import importlib
+
+    return importlib.import_module("Core.global_scan_queue")
+
+
 def _safe_get_active_queue_summary() -> dict[str, Any]:
     try:
-        from Core.global_scan_queue import get_active_queue_summary
-
-        raw = get_active_queue_summary()
+        _gsq_mod = _resolve_global_scan_queue_module()
+        get_sum_fn = getattr(_gsq_mod, "get_active_queue_summary", None)
+        raw = get_sum_fn() if callable(get_sum_fn) else None
         if isinstance(raw, dict):
             out = _default_queue_summary()
             out.update(raw)
+            out["staging_progress"] = _normalize_staging_progress(raw.get("staging_progress"))
+            if out["staging_progress"]["is_staging"]:
+                out["is_staging"] = True
+                out["is_running"] = True
+            else:
+                out["is_staging"] = bool(raw.get("is_staging", False))
             if not isinstance(out.get("per_batch_progress"), list):
                 out["per_batch_progress"] = []
             if not isinstance(out.get("worker_ids"), list):
@@ -773,6 +837,8 @@ def _compute_staging_revision(
         ],
         "q": {
             "is_running": bool(queue_summary.get("is_running", False)),
+            "is_staging": bool(queue_summary.get("is_staging", False)),
+            "staging_progress": queue_summary.get("staging_progress", {}),
             "total_cards": int(queue_summary.get("total_cards", 0) or 0),
             "completed_cards": int(queue_summary.get("completed_cards", 0) or 0),
             "active_workers": int(queue_summary.get("active_workers", 0) or 0),
@@ -815,7 +881,7 @@ def get_scan_staging_state(*, force_refresh: bool = False) -> dict[str, Any]:
         is_active_in_queue = (
             p_ent is not None
             and (
-                p_status in ("staged", "running")
+                p_status in ("staging", "staged", "running")
                 or int(p_ent.get("pending_cards") or 0) > 0
                 or int(p_ent.get("claimed_cards") or 0) > 0
             )
@@ -850,7 +916,7 @@ def get_scan_staging_state(*, force_refresh: bool = False) -> dict[str, Any]:
         inc_cards = int(inc.get("cardCount") or 0)
         if _is_batch_already_completed_on_disk(bn, inc_cards, batches_dir, p_ent):
             continue
-        if p_ent is not None and str(p_ent.get("status") or "") in ("staged", "running"):
+        if p_ent is not None and str(p_ent.get("status") or "") in ("staging", "staged", "running"):
             continue
         unassigned_batches.append(_build_dual_case_batch_item(inc))
 
@@ -1204,7 +1270,7 @@ def unassign_batch_scopes(payload: dict[str, Any]) -> tuple[int, dict[str, Any]]
                 st_q = str(p_ent.get("status") or "").strip()
                 pend = int(p_ent.get("pending_cards") or 0)
                 clm = int(p_ent.get("claimed_cards") or 0)
-                if st_q in ("staged", "running") or pend > 0 or clm > 0:
+                if st_q in ("staging", "staged", "running") or pend > 0 or clm > 0:
                     locked_running.append(bn)
             if locked_running:
                 return 409, {
@@ -1328,12 +1394,19 @@ def start_scoped_batches(payload: Optional[dict[str, Any]] = None) -> tuple[int,
             b
             for b in scoped
             if str((b.get("queue_progress") or {}).get("status") or "unstarted")
-            not in ("staged", "running", "READY_FOR_REVIEW")
+            not in ("staging", "staged", "running", "READY_FOR_REVIEW")
         ]
         if not selected:
+            cur_q = state.get("active_queue_summary") or {}
+            cur_sp = cur_q.get("staging_progress") or {}
             return 200, {
                 "ok": True,
                 "success": True,
+                "status": "staging" if bool(cur_q.get("is_staging")) else "already_running",
+                "staging_job_id": str(cur_sp.get("staging_job_id") or ""),
+                "total_batches": 0,
+                "estimated_cards": 0,
+                "log_file": str(cur_sp.get("log_file") or ""),
                 "enqueue_result": {
                     "ok": True,
                     "already_running": True,
@@ -1346,7 +1419,10 @@ def start_scoped_batches(payload: Optional[dict[str, Any]] = None) -> tuple[int,
     # Build ordered specs preserving exact batting_order
     selected.sort(key=lambda b: (int(b.get("batting_order") or 999999), b["batch_name"].lower()))
     ordered_specs: list[dict[str, Any]] = []
+    total_estimated_cards = 0
     for b in selected:
+        b_cards = max(0, int(b.get("card_count") or 0))
+        total_estimated_cards += b_cards
         fast_id = _coerce_bool(
             body.get("fast_id_only") if "fast_id_only" in body else body.get("fastIdOnly"),
             bool(b.get("fast_id_only", True)),
@@ -1380,6 +1456,7 @@ def start_scoped_batches(payload: Optional[dict[str, Any]] = None) -> tuple[int,
                 "batch_name": b["batch_name"],
                 "folder_path": b["folder_path"],
                 "batting_order": int(b["batting_order"]),
+                "estimated_cards": b_cards,
                 "scope_mode": b["scope_mode"],
                 "scope_filters": [dict(r) for r in (b.get("scope_filters") or [])],
                 "preset_name": str(b.get("preset_name") or ""),
@@ -1394,11 +1471,23 @@ def start_scoped_batches(payload: Optional[dict[str, Any]] = None) -> tuple[int,
         )
 
     try:
-        from Core.global_scan_queue import enqueue_scoped_batches
-
-        enqueue_res = enqueue_scoped_batches(ordered_specs, auto_spawn_workers=True)
+        _gsq_mod = _resolve_global_scan_queue_module()
     except ImportError as exc:
         return 501, {"ok": False, "success": False, "error": f"global_scan_queue module unavailable: {exc}"}
+
+    sync_mode = bool(body.get("sync") is True)
+    async_fn = getattr(_gsq_mod, "start_async_staging_session", None)
+    sync_fn = getattr(_gsq_mod, "enqueue_scoped_batches", None)
+    used_async = False
+
+    try:
+        if not sync_mode and callable(async_fn):
+            used_async = True
+            enqueue_res = async_fn(ordered_specs, auto_spawn_workers=True)
+        elif callable(sync_fn):
+            enqueue_res = sync_fn(ordered_specs, auto_spawn_workers=True)
+        else:
+            return 501, {"ok": False, "success": False, "error": "global_scan_queue staging entrypoints unavailable"}
     except Exception as exc:
         return 500, {"ok": False, "success": False, "error": f"Failed to enqueue scoped batches: {exc}"}
 
@@ -1411,6 +1500,7 @@ def start_scoped_batches(payload: Optional[dict[str, Any]] = None) -> tuple[int,
             details={
                 "batches": [s["batch_name"] for s in ordered_specs],
                 "batting_orders": [s["batting_order"] for s in ordered_specs],
+                "async": used_async,
                 "hot_appended": bool((state.get("active_queue_summary") or {}).get("is_running")),
                 "enqueue_result": enqueue_res if isinstance(enqueue_res, dict) else {},
             },
@@ -1419,12 +1509,33 @@ def start_scoped_batches(payload: Optional[dict[str, Any]] = None) -> tuple[int,
         pass
 
     updated_state = get_scan_staging_state(force_refresh=False)
-    return 200, {
+    resp_out: dict[str, Any] = {
         "ok": True,
         "success": True,
         "enqueue_result": enqueue_res,
         **updated_state,
     }
+    if used_async and isinstance(enqueue_res, dict):
+        resp_out.update(
+            {
+                "status": str(enqueue_res.get("status") or "staging"),
+                "staging_job_id": str(enqueue_res.get("staging_job_id") or ""),
+                "total_batches": int(enqueue_res.get("total_batches") or len(ordered_specs)),
+                "estimated_cards": int(enqueue_res.get("estimated_cards") or total_estimated_cards),
+                "log_file": str(enqueue_res.get("log_file") or ""),
+            }
+        )
+    elif isinstance(enqueue_res, dict):
+        resp_out.update(
+            {
+                "status": str(enqueue_res.get("status") or "staged"),
+                "staging_job_id": str(enqueue_res.get("staging_job_id") or ""),
+                "total_batches": len(ordered_specs),
+                "estimated_cards": total_estimated_cards,
+                "log_file": str(enqueue_res.get("log_file") or ""),
+            }
+        )
+    return 200, resp_out
 
 
 __all__ = [

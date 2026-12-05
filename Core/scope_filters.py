@@ -1022,7 +1022,88 @@ def is_set_subset_allowed_by_scope(
         row_count=1,
         row_indices=np.empty(0, dtype=np.int64),
     )
-    return _match_group_against_rule(grp, rule)
+    if _match_group_against_rule(grp, rule):
+        return True
+    # Truncated `[Subset]` disk filenames (sanitized subset cut at 42 chars, e.g.
+    # `1991_Topps_Baseball_35th_Anniversary_(Seri`): allow if the truncated canon is a strict
+    # prefix of an explicitly included subset/parallel and not a prefix of an excluded one.
+    if looks_like_truncated_filename_subset(sub_clean):
+        dk = canonical_subset_key(sub_clean, set_name)
+        if len(dk) >= 12:
+            if any(c.startswith(dk) for c in rule.exc_sub_canons):
+                return False
+            if any(c.startswith(dk) for c in (rule.inc_sub_canons | rule.inc_par_canons)):
+                return True
+    return False
+
+
+# ==============================================================================
+# TRUNCATED `[Subset]` FILENAME MATCHING (Set Library refs) + HARD-LOCKED SCOPE ESCAPE GATE
+# ==============================================================================
+FILENAME_SUBSET_TRUNC_LEN = 42  # mirrors `Core.config.build_card_image_stem` sub_part[:42]
+SCOPE_ESCAPE_MIN_OCR = 225
+SCOPE_ESCAPE_MIN_VIS_SIM = 0.90
+
+
+def _sanitize_subset_for_filename(val: Any) -> str:
+    s = strip_accents(str(val or "")).strip()
+    s = re.sub(r"[\\/:*?\"<>|\[\]]+", "_", s)
+    s = re.sub(r"\s+", "_", s)
+    return re.sub(r"_+", "_", s).strip("_")
+
+
+def looks_like_truncated_filename_subset(subset_name: Any) -> bool:
+    """True when a disk-parsed `[Subset]` is long enough to have been cut by the 42-char filename cap."""
+    return len(_sanitize_subset_for_filename(subset_name)) >= FILENAME_SUBSET_TRUNC_LEN - 4
+
+
+def truncate_subset_like_filename(subset_name: Any) -> str:
+    return _sanitize_subset_for_filename(subset_name or "Base")[:FILENAME_SUBSET_TRUNC_LEN].rstrip("_") or "Base"
+
+
+def subset_matches_truncated_prefix(disk_subset: Any, full_subset: Any, set_name: str = "") -> bool:
+    """
+    Prefix-tolerant `[Subset]` equality between a (possibly truncated) disk filename subset and a
+    full `Master_Checklist.csv` subset (e.g. `1991 Topps Baseball 35th Anniversary (Seri` vs
+    `1991 Topps Baseball 35th Anniversary (Series One)`).
+    """
+    d_raw = str(disk_subset or "").strip()
+    f_raw = str(full_subset or "").strip()
+    if not d_raw or not f_raw:
+        return False
+    dk = canonical_subset_key(d_raw, set_name)
+    fk = canonical_subset_key(f_raw, set_name)
+    if dk == fk:
+        return True
+    if not looks_like_truncated_filename_subset(d_raw):
+        return False
+    if truncate_subset_like_filename(f_raw).lower() == _sanitize_subset_for_filename(d_raw).lower():
+        return True
+    return len(dk) >= 12 and fk.startswith(dk)
+
+
+def should_allow_outside_scope_escape(
+    has_explicit_scope: bool,
+    *,
+    foreign_cmp_exact: bool = False,
+    ocr_score: Any = 0,
+    id_vis_sim: Any = 0.0,
+) -> bool:
+    """
+    Hard-locked explicit Set Scope gate: with explicit scope rules (not `unscoped_auto`), a card may
+    ONLY escape to `outside_scope_filter` on an exact foreign CMP code OR (OCR >= 225 AND vis >= 0.90).
+    Unscoped batches never need the escape (always True).
+    """
+    if not has_explicit_scope:
+        return True
+    if foreign_cmp_exact:
+        return True
+    try:
+        o = float(ocr_score or 0)
+        v = float(id_vis_sim or 0.0)
+    except Exception:
+        return False
+    return o >= SCOPE_ESCAPE_MIN_OCR and v >= SCOPE_ESCAPE_MIN_VIS_SIM
 
 
 def compile_scoped_checklist(

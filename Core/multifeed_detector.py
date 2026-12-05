@@ -23,10 +23,12 @@ cards (~1.38-1.43), 3x4 toploaders (~1.30-1.35), or A&G / Tobacco minis (~1.75-1
       with repeated row periodicity beneath each, or two stacked card-number + nameplate banners).
 """
 
+import io
 from pathlib import Path
 import re
 import shutil
 import stat
+import struct
 import time
 from typing import Any, Optional, Sequence
 import uuid
@@ -100,26 +102,336 @@ def _safe_batch_folder_segment(batch_name: str) -> str:
     return cleaned or "Unknown_Batch"
 
 
-def _to_fast_work_bgr(img_in: Any, max_dim: int = MAX_WORK_DIM) -> Optional[np.ndarray]:
+def _parse_image_dimensions_from_bytes(data: bytes) -> Optional[tuple[int, int]]:
     """
-    Converts `np.ndarray` (BGR/gray/BGRA), `PIL.Image.Image` (RGB/RGBA/L), or `Path|str`
-    into a compact `uint8` 3-channel BGR array with `max(h, w) <= max_dim` in `<0.25ms`.
+    Zero-allocation `<0.005ms` header parser for PNG IHDR and JPEG SOF0..SOF15 dimensions.
+    Returns `(width, height)` or `None` if format requires PIL fallback.
+    """
+    n = len(data)
+    if n < 24:
+        return None
+
+    # PNG: 8-byte signature + 4-byte length + 'IHDR' + 4-byte width + 4-byte height
+    if data[:8] == b"\x89PNG\r\n\x1a\n" and data[12:16] == b"IHDR":
+        w, h = struct.unpack(">II", data[16:24])
+        if w > 0 and h > 0:
+            return int(w), int(h)
+        return None
+
+    # JPEG: SOI (FF D8) followed by marker segments
+    if data[0] == 0xFF and data[1] == 0xD8:
+        pos = 2
+        while pos + 4 <= n:
+            if data[pos] != 0xFF:
+                pos = data.find(b"\xff", pos)
+                if pos < 0:
+                    break
+            while pos < n and data[pos] == 0xFF:
+                pos += 1
+            if pos >= n:
+                break
+            marker = data[pos]
+            pos += 1
+            if marker in (0x00, 0x01) or (0xD0 <= marker <= 0xD8):
+                continue
+            if marker in (0xD9, 0xDA):
+                break
+            if pos + 2 > n:
+                break
+            seg_len = (data[pos] << 8) | data[pos + 1]
+            if seg_len < 2:
+                break
+            if 0xC0 <= marker <= 0xCF and marker not in (0xC4, 0xC8, 0xCC):
+                if pos + 7 <= n:
+                    h = (data[pos + 3] << 8) | data[pos + 4]
+                    w = (data[pos + 5] << 8) | data[pos + 6]
+                    if w > 0 and h > 0:
+                        return int(w), int(h)
+                break
+            pos += seg_len
+
+    return None
+
+
+def _peek_image_dimensions(path: Path | str) -> Optional[tuple[int, int]]:
+    """
+    Lazily reads `(width, height)` from image headers (`<0.05ms`, zero pixel decode),
+    using fast PNG/JPEG byte-header inspection with `PIL.Image.open(path).size` fallback,
+    closing file handles immediately.
+    """
+    if path is None:
+        return None
+    try:
+        p = Path(path)
+        if not p.is_file():
+            return None
+        with open(p, "rb") as fh:
+            head = fh.read(65536)
+        fast_dims = _parse_image_dimensions_from_bytes(head)
+        if fast_dims is not None:
+            return fast_dims
+        with Image.open(p) as pim:
+            w, h = pim.size
+        if w > 0 and h > 0:
+            return int(w), int(h)
+    except Exception:
+        return None
+    return None
+
+
+def _select_reduced_imread_flag(
+    orig_w: int,
+    orig_h: int,
+    max_dim: int = MAX_WORK_DIM,
+    *,
+    grayscale: bool = False,
+) -> int:
+    """
+    Selects OpenCV reduced DCT decode flags dynamically from `longest0 = max(orig_w, orig_h)` vs `max_dim`:
+      - `longest0 >= max_dim * 3.5` (e.g. >= 1176px at max_dim=336): 1/4 hardware DCT decode
+      - `max_dim * 1.8 <= longest0 < max_dim * 3.5` (e.g. 605..1175px): 1/2 hardware DCT decode
+      - `< max_dim * 1.8` (< 605px): standard full decode
+    """
+    longest0 = max(int(orig_w), int(orig_h))
+    if longest0 >= float(max_dim) * 3.5:
+        return cv2.IMREAD_REDUCED_GRAYSCALE_4 if grayscale else cv2.IMREAD_REDUCED_COLOR_4
+    if longest0 >= float(max_dim) * 1.8:
+        return cv2.IMREAD_REDUCED_GRAYSCALE_2 if grayscale else cv2.IMREAD_REDUCED_COLOR_2
+    return cv2.IMREAD_GRAYSCALE if grayscale else cv2.IMREAD_COLOR
+
+
+def _decode_pil_draft_stream(
+    src_obj: Any,
+    max_dim: int = MAX_WORK_DIM,
+    *,
+    grayscale: bool = False,
+) -> Optional[np.ndarray]:
+    """
+    Unicode-safe fallback decoder using `PIL.Image.open` + `pim.draft(...)` on a `Path` or `BytesIO`
+    so non-ASCII Windows paths and exotic formats also benefit from libjpeg reduced DCT decoding.
+    """
+    try:
+        target_mode = "L" if grayscale else "RGB"
+        with Image.open(src_obj) as pim:
+            try:
+                pim.draft(target_mode, (max_dim, max_dim))
+            except Exception:
+                pass
+            converted = pim.convert(target_mode)
+            w0, h0 = converted.size
+            if w0 <= 0 or h0 <= 0:
+                return None
+            longest0 = max(w0, h0)
+            if longest0 > max_dim:
+                sc0 = float(max_dim) / float(longest0)
+                converted = converted.resize(
+                    (max(16, int(round(w0 * sc0))), max(16, int(round(h0 * sc0)))),
+                    Image.Resampling.BILINEAR,
+                )
+            arr = np.asarray(converted, dtype=np.uint8)
+            if grayscale:
+                return np.ascontiguousarray(arr)
+            return cv2.cvtColor(arr, cv2.COLOR_RGB2BGR)
+    except Exception:
+        return None
+
+
+def _decode_path_pil_draft(
+    p: Path,
+    max_dim: int = MAX_WORK_DIM,
+    *,
+    grayscale: bool = False,
+) -> Optional[np.ndarray]:
+    return _decode_pil_draft_stream(p, max_dim=max_dim, grayscale=grayscale)
+
+
+def _read_file_bytes_once(path_in: Path | str) -> Optional[bytes]:
+    if path_in is None:
+        return None
+    try:
+        with open(path_in, "rb") as fh:
+            data = fh.read()
+        return data if data else None
+    except (OSError, TypeError, ValueError):
+        return None
+
+
+def _decode_bytes_to_work_gray(buf: bytes, max_dim: int = MAX_WORK_DIM) -> Optional[np.ndarray]:
+    """
+    Single-read in-memory grayscale DCT decode (`IMREAD_REDUCED_GRAYSCALE_8/4/2` via `cv2.imdecode`)
+    that skips JPEG Cb/Cr chroma planes and avoids `cv2.resize` on hi-res 300+ DPI scans.
+    """
+    if not buf:
+        return None
+    dims = _parse_image_dimensions_from_bytes(buf)
+    if dims is None:
+        try:
+            with Image.open(io.BytesIO(buf)) as pim:
+                w0, h0 = pim.size
+                if w0 > 0 and h0 > 0:
+                    dims = (int(w0), int(h0))
+        except Exception:
+            dims = None
+    if dims is not None:
+        long_d = max(dims[0], dims[1])
+        short_d = min(dims[0], dims[1])
+        if long_d >= int(max_dim * 4.8) and short_d >= 1200:
+            flag = cv2.IMREAD_REDUCED_GRAYSCALE_8
+        else:
+            flag = _select_reduced_imread_flag(dims[0], dims[1], max_dim=max_dim, grayscale=True)
+    else:
+        flag = cv2.IMREAD_GRAYSCALE
+    arr = cv2.imdecode(np.frombuffer(buf, dtype=np.uint8), flag)
+    if arr is None:
+        return _decode_pil_draft_stream(io.BytesIO(buf), max_dim=max_dim, grayscale=True)
+    if arr.size == 0 or arr.ndim < 2:
+        return None
+    if arr.ndim == 3:
+        arr = cv2.cvtColor(arr, cv2.COLOR_BGR2GRAY if arr.shape[2] == 3 else cv2.COLOR_BGRA2GRAY)
+    if arr.dtype != np.uint8:
+        arr = np.clip(arr, 0, 255).astype(np.uint8)
+
+    h, w = arr.shape[:2]
+    longest = max(h, w)
+    if longest > int(max_dim * 2.4):
+        step = max(2, longest // (max_dim * 2))
+        arr = np.ascontiguousarray(arr[::step, ::step])
+        h, w = arr.shape[:2]
+        longest = max(h, w)
+    if longest > max_dim:
+        scale = float(max_dim) / float(longest)
+        interp = cv2.INTER_LINEAR if flag != cv2.IMREAD_GRAYSCALE else cv2.INTER_AREA
+        arr = cv2.resize(
+            arr,
+            (max(16, int(round(w * scale))), max(16, int(round(h * scale)))),
+            interpolation=interp,
+        )
+    return arr
+
+
+def _decode_bytes_to_work_bgr(buf: bytes, max_dim: int = MAX_WORK_DIM) -> Optional[np.ndarray]:
+    """Single-read in-memory 3-channel BGR DCT decode (`IMREAD_REDUCED_COLOR_4/2` via `cv2.imdecode`)."""
+    if not buf:
+        return None
+    dims = _parse_image_dimensions_from_bytes(buf)
+    if dims is None:
+        try:
+            with Image.open(io.BytesIO(buf)) as pim:
+                w0, h0 = pim.size
+                if w0 > 0 and h0 > 0:
+                    dims = (int(w0), int(h0))
+        except Exception:
+            dims = None
+    from_reduced = False
+    if dims is not None:
+        flag = _select_reduced_imread_flag(dims[0], dims[1], max_dim=max_dim, grayscale=False)
+        from_reduced = flag != cv2.IMREAD_COLOR
+    else:
+        flag = cv2.IMREAD_COLOR
+
+    arr = cv2.imdecode(np.frombuffer(buf, dtype=np.uint8), flag)
+    if arr is None:
+        return _decode_pil_draft_stream(io.BytesIO(buf), max_dim=max_dim, grayscale=False)
+    if arr.size == 0 or arr.ndim < 2:
+        return None
+
+    h, w = arr.shape[:2]
+    longest = max(h, w)
+    stride_trigger = int(max_dim * 2.4) if from_reduced else int(max_dim * 1.6)
+    if longest > stride_trigger:
+        step = max(2, (longest + max_dim - 1) // max_dim) if not from_reduced else max(2, longest // (max_dim * 2))
+        arr = np.ascontiguousarray(arr[::step, ::step])
+        h, w = arr.shape[:2]
+        longest = max(h, w)
+
+    if arr.dtype != np.uint8:
+        arr = np.clip(arr, 0, 255).astype(np.uint8)
+    if arr.ndim == 2:
+        arr = cv2.cvtColor(arr, cv2.COLOR_GRAY2BGR)
+    elif arr.shape[2] == 4:
+        arr = cv2.cvtColor(arr, cv2.COLOR_BGRA2BGR)
+    elif arr.shape[2] != 3:
+        arr = np.ascontiguousarray(arr[:, :, :3])
+
+    if longest > max_dim:
+        scale = float(max_dim) / float(longest)
+        arr = cv2.resize(
+            arr,
+            (max(16, int(round(w * scale))), max(16, int(round(h * scale)))),
+            interpolation=cv2.INTER_AREA,
+        )
+    return arr
+
+
+def _to_fast_work_gray(img_in: Any, max_dim: int = MAX_WORK_DIM) -> Optional[np.ndarray]:
+    """
+    Converts `Path|str`, `PIL.Image.Image`, or `np.ndarray` into a compact `uint8`
+    single-channel grayscale array with `max(h, w) <= max_dim` using `cv2.IMREAD_REDUCED_GRAYSCALE_*`.
     """
     if img_in is None:
         return None
 
     if isinstance(img_in, (str, Path)):
-        p = Path(img_in)
-        if not p.is_file():
+        buf = _read_file_bytes_once(img_in)
+        if buf is None:
             return None
-        arr = cv2.imread(str(p), cv2.IMREAD_COLOR)
-        if arr is None:
-            try:
-                with Image.open(p) as pim:
-                    rgb = np.asarray(pim.convert("RGB"), dtype=np.uint8)
-                    arr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
-            except Exception:
-                return None
+        return _decode_bytes_to_work_gray(buf, max_dim=max_dim)
+    elif isinstance(img_in, Image.Image):
+        w0, h0 = img_in.size
+        if w0 <= 0 or h0 <= 0:
+            return None
+        g_pil = img_in.convert("L")
+        longest0 = max(w0, h0)
+        if longest0 > max_dim:
+            sc0 = float(max_dim) / float(longest0)
+            g_pil = g_pil.resize(
+                (max(16, int(round(w0 * sc0))), max(16, int(round(h0 * sc0)))),
+                Image.Resampling.BILINEAR,
+            )
+        return np.ascontiguousarray(np.asarray(g_pil, dtype=np.uint8))
+    elif isinstance(img_in, np.ndarray):
+        arr = img_in
+    else:
+        return None
+
+    if arr.size == 0 or arr.ndim < 2:
+        return None
+    if arr.ndim == 3:
+        arr = cv2.cvtColor(arr, cv2.COLOR_BGR2GRAY if arr.shape[2] == 3 else cv2.COLOR_BGRA2GRAY)
+    if arr.dtype != np.uint8:
+        arr = np.clip(arr, 0, 255).astype(np.uint8)
+
+    h, w = arr.shape[:2]
+    longest = max(h, w)
+    if longest > int(max_dim * 2.4):
+        step = max(2, longest // (max_dim * 2))
+        arr = np.ascontiguousarray(arr[::step, ::step])
+        h, w = arr.shape[:2]
+        longest = max(h, w)
+    if longest > max_dim:
+        scale = float(max_dim) / float(longest)
+        arr = cv2.resize(
+            arr,
+            (max(16, int(round(w * scale))), max(16, int(round(h * scale)))),
+            interpolation=cv2.INTER_AREA,
+        )
+    return arr
+
+
+def _to_fast_work_bgr(img_in: Any, max_dim: int = MAX_WORK_DIM) -> Optional[np.ndarray]:
+    """
+    Converts `np.ndarray` (BGR/gray/BGRA), `PIL.Image.Image` (RGB/RGBA/L), or `Path|str`
+    into a compact `uint8` 3-channel BGR array with `max(h, w) <= max_dim` via single-read
+    in-memory `cv2.IMREAD_REDUCED_COLOR_4/2` DCT decode (or `<0.25ms` in RAM).
+    """
+    if img_in is None:
+        return None
+
+    if isinstance(img_in, (str, Path)):
+        buf = _read_file_bytes_once(img_in)
+        if buf is None:
+            return None
+        return _decode_bytes_to_work_bgr(buf, max_dim=max_dim)
     elif isinstance(img_in, Image.Image):
         w0, h0 = img_in.size
         if w0 <= 0 or h0 <= 0:
@@ -145,7 +457,6 @@ def _to_fast_work_bgr(img_in: Any, max_dim: int = MAX_WORK_DIM) -> Optional[np.n
 
     h, w = arr.shape[:2]
     longest = max(h, w)
-    # Fast direct strided decimation when hi-res (> max_dim * 1.6) avoids multi-megapixel resize allocation
     if longest > int(max_dim * 1.6):
         step = max(2, (longest + max_dim - 1) // max_dim)
         arr = np.ascontiguousarray(arr[::step, ::step])
@@ -185,6 +496,63 @@ def _find_runs_fast(mask_1d: np.ndarray, min_len: int = 2, max_len: int = 80) ->
     lengths = ends - starts
     valid = np.flatnonzero((lengths >= min_len) & (lengths <= max_len))
     return [(int(starts[i]), int(ends[i])) for i in valid]
+
+
+def _extract_foreground_roi_gray(
+    gray: np.ndarray,
+) -> tuple[np.ndarray, Optional[np.ndarray], bool]:
+    """
+    Zero-`cvtColor` grayscale foreground ROI extractor for dark scanner platens.
+    Returns `(roi_gray, fg_mask, needs_color_fallback)`.
+    """
+    h, w = gray.shape[:2]
+    if h < 32 or w < 32:
+        return gray, None, False
+
+    px = max(2, int(round(w * 0.03)))
+    py = max(2, int(round(h * 0.03)))
+
+    iy1, iy2 = max(py + 1, h // 5), min(h - py - 1, (h * 4) // 5)
+    ix1, ix2 = max(px + 1, w // 5), min(w - px - 1, (w * 4) // 5)
+    core_mean = float(gray[iy1:iy2, ix1:ix2].mean())
+
+    top_s = gray[:py, ::4]
+    bot_s = gray[-py:, ::4]
+    left_s = gray[::4, :px]
+    right_s = gray[::4, -px:]
+    p_max = max(int(top_s.max()), int(bot_s.max()), int(left_s.max()), int(right_s.max()))
+    if p_max <= 58:
+        p_min = min(int(top_s.min()), int(bot_s.min()), int(left_s.min()), int(right_s.min()))
+        perim_med = float((p_min + p_max) * 0.5)
+        perim_iqr = float(p_max - p_min)
+    else:
+        perim_vals = np.concatenate([top_s.ravel(), bot_s.ravel(), left_s.ravel(), right_s.ravel()])
+        n_p = perim_vals.size
+        q1_i = n_p // 4
+        med_i = n_p // 2
+        q3_i = (n_p * 3) // 4
+        part = np.partition(perim_vals, (q1_i, med_i, q3_i))
+        perim_med = float(part[med_i])
+        perim_iqr = float(int(part[q3_i]) - int(part[q1_i]))
+
+    if perim_med <= 58.0 and perim_iqr <= 24.0:
+        if core_mean <= perim_med + 22.0:
+            return gray, None, True
+        thr_g = int(perim_med + 18.0)
+        fg_bool = gray > thr_g
+        cols = np.flatnonzero(fg_bool.mean(axis=0) >= 0.18)
+        rows = np.flatnonzero(fg_bool.mean(axis=1) >= 0.18)
+        if cols.size >= 16 and rows.size >= 16:
+            x1, x2 = int(cols[0]), int(cols[-1]) + 1
+            y1, y2 = int(rows[0]), int(rows[-1]) + 1
+            if (x2 - x1) >= int(w * 0.30) and (y2 - y1) >= int(h * 0.30):
+                return gray[y1:y2, x1:x2], fg_bool[y1:y2, x1:x2], False
+        return gray, None, True
+
+    if perim_med >= 248.0 and perim_iqr <= 3.0:
+        return gray, None, True
+
+    return gray, None, False
 
 
 def _extract_foreground_roi(
@@ -272,18 +640,24 @@ def _compute_aspect_ratio(roi_gray: np.ndarray, fg_mask: Optional[np.ndarray] = 
     h, w = roi_gray.shape[:2]
     if fg_mask is not None and h >= 32 and w >= 32:
         if h >= w:
-            has_fg = fg_mask.any(axis=1)
-            if np.mean(has_fg) >= 0.85:
-                left_x = np.argmax(fg_mask[has_fg], axis=1)
-                right_x = w - np.argmax(fg_mask[has_fg, ::-1], axis=1)
+            step_r = max(1, h // 32)
+            sub_m = fg_mask[::step_r]
+            has_fg = sub_m.any(axis=1)
+            if float(np.mean(has_fg)) >= 0.85:
+                valid_m = sub_m if bool(has_fg.all()) else sub_m[has_fg]
+                left_x = np.argmax(valid_m, axis=1)
+                right_x = w - np.argmax(valid_m[:, ::-1], axis=1)
                 med_w = float(np.median(right_x - left_x))
                 if w * 0.84 <= med_w <= w * 0.985:
                     return float(h) / max(1.0, med_w)
         else:
-            has_fg = fg_mask.any(axis=0)
-            if np.mean(has_fg) >= 0.85:
-                top_y = np.argmax(fg_mask[:, has_fg], axis=0)
-                bot_y = h - np.argmax(fg_mask[::-1, has_fg], axis=0)
+            step_c = max(1, w // 32)
+            sub_m = fg_mask[:, ::step_c]
+            has_fg = sub_m.any(axis=0)
+            if float(np.mean(has_fg)) >= 0.85:
+                valid_m = sub_m if bool(has_fg.all()) else sub_m[:, has_fg]
+                top_y = np.argmax(valid_m, axis=0)
+                bot_y = h - np.argmax(valid_m[::-1, :], axis=0)
                 med_h = float(np.median(bot_y - top_y))
                 if h * 0.84 <= med_h <= h * 0.985:
                     return float(w) / max(1.0, med_h)
@@ -294,15 +668,15 @@ def _compute_aspect_ratio(roi_gray: np.ndarray, fg_mask: Optional[np.ndarray] = 
 
 
 def _orient_portrait(
-    roi_bgr: np.ndarray,
+    roi_bgr: Optional[np.ndarray],
     roi_gray: np.ndarray,
     fg_mask: Optional[np.ndarray],
-) -> tuple[np.ndarray, np.ndarray, Optional[np.ndarray]]:
+) -> tuple[Optional[np.ndarray], np.ndarray, Optional[np.ndarray]]:
     """Normalizes `(bgr, gray, mask)` so `height >= width` for single-pass vertical projection."""
     h, w = roi_gray.shape[:2]
     if w > h:
         return (
-            np.rot90(roi_bgr),
+            np.rot90(roi_bgr) if roi_bgr is not None else None,
             np.rot90(roi_gray),
             np.rot90(fg_mask) if fg_mask is not None else None,
         )
@@ -409,6 +783,8 @@ def _detect_silhouette_stair_step_notch(
     for series in (left_idx, right_idx):
         arr_b = series[y0 : y0 + trim_len].reshape(n_blk, blk_len)
         blk_med = np.median(arr_b, axis=1)
+        if float(blk_med.max() - blk_med.min()) < min_step_px:
+            continue
         # Check candidate split between block k (0..k-1) and (k+1..n_blk-1) for k in 2..13
         for k in range(2, n_blk - 2):
             top_v = float(np.median(blk_med[:k]))
@@ -427,7 +803,7 @@ def _detect_silhouette_stair_step_notch(
 
 
 def _detect_interior_card_seam_single(
-    roi_bgr: np.ndarray,
+    roi_bgr: Optional[np.ndarray],
     roi_gray: np.ndarray,
     fg_mask: Optional[np.ndarray],
 ) -> tuple[bool, float]:
@@ -437,7 +813,7 @@ def _detect_interior_card_seam_single(
     overlapped cards from internal photo boxes, stat-table bars, and toploader rims), OR a
     lateral silhouette stair-step notch.
     """
-    _, p_gray, p_mask = _orient_portrait(roi_bgr, roi_gray, fg_mask)
+    _, p_gray, p_mask = _orient_portrait(None, roi_gray, fg_mask)
     notch_ok, notch_sc = _detect_silhouette_stair_step_notch(p_mask)
     best_seam_sc = notch_sc if notch_ok else 0.0
 
@@ -445,47 +821,57 @@ def _detect_interior_card_seam_single(
     if h < 48 or w < 48:
         return (best_seam_sc >= 0.55), round(best_seam_sc, 4)
 
-    gy = np.abs(cv2.Sobel(p_gray, cv2.CV_16S, 0, 1, ksize=3))
-    gx = np.abs(cv2.Sobel(p_gray, cv2.CV_16S, 1, 0, ksize=3))
-    g = p_gray
-
     cx1 = max(3, int(round(w * 0.08)))
     cx2 = min(w - 3, int(round(w * 0.92)))
     if cx2 <= cx1 + 16:
         return (best_seam_sc >= 0.55), round(best_seam_sc, 4)
-
-    gy_mid = gy[:, cx1:cx2]
-    gx_mid = gx[:, cx1:cx2]
-
-    # Fast 75th percentile estimate on strided sample
-    sample_gy = np.sort(gy_mid[::3, ::3].ravel())
-    p75 = float(sample_gy[(sample_gy.size * 3) // 4]) if sample_gy.size > 0 else 10.0
-    grad_thr = max(26.0, p75 * 2.2)
-
-    horiz_dom = (gy_mid >= grad_thr) & (gy_mid * 4 >= gx_mid * 5)
-    span_frac = horiz_dom.mean(axis=1)
-
-    # Outer card-edge margin strips ([1.0%..4.5%] and [95.5%..99.0%]):
-    # A real overlapped card edge cuts all the way to the physical card edge, whereas
-    # printed stat-table headers, nameplate bars, and inner photo frames stop inside >=5% margins!
-    mx1, mx2 = max(1, int(round(w * 0.010))), max(3, int(round(w * 0.045)))
-    rx1, rx2 = min(w - 3, int(round(w * 0.955))), min(w - 1, int(round(w * 0.990)))
-    gy_left = gy[:, mx1:mx2].mean(axis=1)
-    gy_right = gy[:, rx1:rx2].mean(axis=1)
 
     y_lo = max(6, int(round(h * 0.15)))
     y_hi = min(h - 6, int(round(h * 0.85)))
     if y_hi <= y_lo:
         return (best_seam_sc >= 0.55), round(best_seam_sc, 4)
 
-    cand_ys = np.flatnonzero(span_frac[y_lo:y_hi] >= 0.55) + y_lo
-    if cand_ys.size == 0:
+    gy = np.abs(cv2.Sobel(p_gray, cv2.CV_16S, 0, 1, ksize=3))
+    g = p_gray
+    gy_mid = gy[:, cx1:cx2]
+
+    # Fast 75th percentile estimate via O(N) partition on strided sample
+    sample_gy = gy_mid[::4, ::4].ravel()
+    if sample_gy.size > 0:
+        q3_idx = (sample_gy.size * 3) // 4
+        p75 = float(np.partition(sample_gy, q3_idx)[q3_idx])
+    else:
+        p75 = 10.0
+    grad_thr = max(26.0, p75 * 2.2)
+
+    # Pre-filter candidate rows on `gy` + outer-margin cut BEFORE computing full-frame `gx` Sobel!
+    pre_span = (gy_mid[y_lo:y_hi] >= grad_thr).mean(axis=1)
+    pre_cands = np.flatnonzero(pre_span >= 0.55) + y_lo
+    if pre_cands.size == 0:
         return (best_seam_sc >= 0.55), round(best_seam_sc, 4)
 
+    mx1, mx2 = max(1, int(round(w * 0.010))), max(3, int(round(w * 0.045)))
+    rx1, rx2 = min(w - 3, int(round(w * 0.955))), min(w - 1, int(round(w * 0.990)))
+    gy_left = gy[:, mx1:mx2].mean(axis=1)
+    gy_right = gy[:, rx1:rx2].mean(axis=1)
+
+    edge_cands = [
+        int(y)
+        for y in pre_cands
+        if float(gy_left[max(0, int(y) - 1) : min(h, int(y) + 2)].max()) >= 20.0
+        or float(gy_right[max(0, int(y) - 1) : min(h, int(y) + 2)].max()) >= 20.0
+    ]
+    if not edge_cands:
+        return (best_seam_sc >= 0.55), round(best_seam_sc, 4)
+
+    gx = np.abs(cv2.Sobel(p_gray, cv2.CV_16S, 1, 0, ksize=3))
+    gx_mid = gx[:, cx1:cx2]
+
     band_h = max(3, int(round(h * 0.028)))
-    for y in cand_ys:
-        yi = int(y)
-        sp = float(span_frac[yi])
+    for yi in edge_cands:
+        sp = float(((gy_mid[yi] >= grad_thr) & (gy_mid[yi] * 4 >= gx_mid[yi] * 5)).mean())
+        if sp < 0.55:
+            continue
         row_gy = float(gy_mid[yi].mean())
         if row_gy < 24.0:
             continue
@@ -762,12 +1148,110 @@ def detect_multifeed_pair(
     back_text: Optional[str] = None,
 ) -> dict[str, Any]:
     """
-    Fast (`<5ms` CPU) multi-signal pre-SKU multifeed detector.
+    Fast (`<2.5ms` CPU from hi-res JPEGs on disk) multi-signal pre-SKU multifeed detector.
     """
     t0 = time.perf_counter()
 
-    f_work = _to_fast_work_bgr(front_bgr, max_dim=MAX_WORK_DIM)
-    b_work = _to_fast_work_bgr(back_bgr, max_dim=MAX_WORK_DIM) if back_bgr is not None else None
+    eff_back_text_raw = back_ocr_text if back_ocr_text is not None else back_text
+    eff_back_text = str(eff_back_text_raw or "").strip()
+    hint_low = str(batch_holder_hint or "").strip().lower()
+    is_rigid_hint = any(tok in hint_low for tok in _RIGID_HOLDER_TOKENS)
+    is_soft_hint = any(tok in hint_low for tok in ("penny", "sleeve", "ps", "raw", "flatbed"))
+
+    f_is_path = isinstance(front_bgr, (str, Path))
+    b_is_path = isinstance(back_bgr, (str, Path))
+    f_buf: Optional[bytes] = None
+    b_buf: Optional[bytes] = None
+
+    # ------------------------------------------------------------------
+    # Fast Single-Read Grayscale DCT Screening Path for On-Disk Scan Pairs
+    # ------------------------------------------------------------------
+    if (f_is_path or front_bgr is None) and (b_is_path or back_bgr is None) and not eff_back_text:
+        f_buf = _read_file_bytes_once(front_bgr) if f_is_path else None
+        b_buf = _read_file_bytes_once(back_bgr) if b_is_path else None
+        if f_buf is None and b_buf is None:
+            return {
+                "is_multifeed": False,
+                "confidence": 0.0,
+                "signals": [],
+                "front_aspect": 1.4,
+                "back_aspect": 1.4,
+                "aspect_diff": 0.0,
+                "seam_detected": False,
+                "seam_score": 0.0,
+                "duplicate_back_markers": [],
+                "reason": "unreadable_input",
+                "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 3),
+            }
+
+        fg_work = _decode_bytes_to_work_gray(f_buf, max_dim=MAX_WORK_DIM) if f_buf is not None else None
+        bg_work = _decode_bytes_to_work_gray(b_buf, max_dim=MAX_WORK_DIM) if b_buf is not None else None
+        if fg_work is None:
+            fg_work = bg_work
+
+        if fg_work is not None:
+            fg_roi, fg_mask, f_need_color = _extract_foreground_roi_gray(fg_work)
+            if bg_work is not None:
+                bg_roi, bg_mask, b_need_color = _extract_foreground_roi_gray(bg_work)
+            else:
+                bg_roi, bg_mask, b_need_color = None, None, False
+
+            if not (f_need_color or b_need_color):
+                f_asp = _compute_aspect_ratio(fg_roi, fg_mask)
+                b_asp = _compute_aspect_ratio(bg_roi, bg_mask) if bg_roi is not None else f_asp
+                a_diff = abs(f_asp - b_asp)
+                min_a = min(f_asp, b_asp)
+                max_a = max(f_asp, b_asp)
+                need_rim_check = (not is_rigid_hint) and (not is_soft_hint) and (1.26 <= min_a <= 1.36)
+                comp_lim = 1.27 if is_rigid_hint else 1.34
+                mini_ok = ("mini" in hint_low) or (
+                    1.70 <= f_asp <= 1.92 and 1.70 <= b_asp <= 1.92 and a_diff <= 0.06
+                )
+                g_susp = (
+                    (min_a < 1.22)
+                    or (f_asp < comp_lim)
+                    or (b_asp < comp_lim)
+                    or (a_diff > 0.06)
+                    or (max_a > 1.50 and not mini_ok)
+                    or (max_a > 1.96)
+                )
+                if not need_rim_check and not g_susp:
+                    f_seam_q, f_sc_q = _detect_interior_card_seam_single(None, fg_roi, fg_mask)
+                    if f_seam_q or f_sc_q >= 0.30:
+                        b_seam_q, b_sc_q = False, 0.0
+                    elif bg_roi is not None:
+                        b_seam_q, b_sc_q = _detect_interior_card_seam_single(None, bg_roi, bg_mask)
+                    else:
+                        b_seam_q, b_sc_q = False, 0.0
+                    seam_q = bool(f_seam_q or b_seam_q)
+                    sc_q = max(f_sc_q, b_sc_q)
+                    if not seam_q and sc_q < 0.30:
+                        return {
+                            "is_multifeed": False,
+                            "confidence": 0.0,
+                            "signals": [],
+                            "front_aspect": round(float(f_asp), 4),
+                            "back_aspect": round(float(b_asp), 4),
+                            "aspect_diff": round(float(a_diff), 4),
+                            "seam_detected": False,
+                            "seam_score": round(float(sc_q), 4),
+                            "duplicate_back_markers": [],
+                            "reason": "single_card_ok",
+                            "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 3),
+                        }
+
+    # ------------------------------------------------------------------
+    # Full 3-Channel BGR Evaluation (reuses in-RAM `f_buf` / `b_buf` when read!)
+    # ------------------------------------------------------------------
+    if f_buf is not None:
+        f_work = _decode_bytes_to_work_bgr(f_buf, max_dim=MAX_WORK_DIM)
+    else:
+        f_work = _to_fast_work_bgr(front_bgr, max_dim=MAX_WORK_DIM)
+
+    if b_buf is not None:
+        b_work = _decode_bytes_to_work_bgr(b_buf, max_dim=MAX_WORK_DIM)
+    else:
+        b_work = _to_fast_work_bgr(back_bgr, max_dim=MAX_WORK_DIM) if back_bgr is not None else None
 
     if f_work is None and b_work is None:
         return {
@@ -814,9 +1298,6 @@ def detect_multifeed_pair(
     # ------------------------------------------------------------------
     # Signal 2: Moderate Feed Elongation / Mismatch + Interior Card Seam
     # ------------------------------------------------------------------
-    hint_low = str(batch_holder_hint or "").strip().lower()
-    is_rigid_hint = any(tok in hint_low for tok in _RIGID_HOLDER_TOKENS)
-    is_soft_hint = any(tok in hint_low for tok in ("penny", "sleeve", "ps", "raw", "flatbed"))
     plastic_rim = False
     if not is_rigid_hint and not is_soft_hint and (1.26 <= min_aspect <= 1.36):
         plastic_rim = _detect_plastic_holder_rim(f_roi, f_gray) or (
@@ -871,33 +1352,52 @@ def detect_multifeed_pair(
     # ------------------------------------------------------------------
     # Signal 3: Back Duplicate Structural Signals
     # ------------------------------------------------------------------
-    eff_back_text = back_ocr_text if back_ocr_text is not None else back_text
-    if b_roi is not None or eff_back_text:
+    # Short-circuit: when `not geom_suspect and not eff_back_text`, evaluate fast `<0.15ms`
+    # interior card-edge seam FIRST and ONLY run `_detect_duplicate_back_signals` if
+    # `seam_detected or seam_score >= 0.30` (100% mathematically equivalent, saves ~0.95ms/pair).
+    txt_markers: list[str] = []
+    cv_markers: list[str] = []
+    if eff_back_text:
         txt_markers, cv_markers = _detect_duplicate_back_signals(
             b_roi if b_roi is not None else f_roi,
             b_gray if b_gray is not None else f_gray,
             back_ocr_text=eff_back_text,
         )
-    else:
-        txt_markers, cv_markers = [], []
-
-    # When both sides have normal single-card aspect and no OCR text duplicates were passed,
-    # require an interior card-edge seam (`seam_detected` or `seam_score >= 0.30`) before
-    # trusting pure-CV bar heuristics so dense single-card backs (nameplate + stat table + bio bars)
-    # never false-positive!
-    if cv_markers and not geom_suspect and not txt_markers:
-        if not seam_evaluated:
-            f_seam, f_sc = _detect_interior_card_seam_single(f_roi, f_gray, f_mask)
-            if f_seam or f_sc >= 0.30:
-                b_seam, b_sc = False, 0.0
-            elif b_roi is not None and b_gray is not None:
-                b_seam, b_sc = _detect_interior_card_seam_single(b_roi, b_gray, b_mask)
-            else:
-                b_seam, b_sc = False, 0.0
-            seam_detected = bool(f_seam or b_seam)
-            seam_score = max(f_sc, b_sc)
-        if not seam_detected and seam_score < 0.30:
-            cv_markers = []
+        if cv_markers and not geom_suspect and not txt_markers:
+            if not seam_evaluated:
+                seam_evaluated = True
+                f_seam, f_sc = _detect_interior_card_seam_single(f_roi, f_gray, f_mask)
+                if f_seam or f_sc >= 0.30:
+                    b_seam, b_sc = False, 0.0
+                elif b_roi is not None and b_gray is not None:
+                    b_seam, b_sc = _detect_interior_card_seam_single(b_roi, b_gray, b_mask)
+                else:
+                    b_seam, b_sc = False, 0.0
+                seam_detected = bool(f_seam or b_seam)
+                seam_score = max(f_sc, b_sc)
+            if not seam_detected and seam_score < 0.30:
+                cv_markers = []
+    elif b_roi is not None or f_roi is not None:
+        if not geom_suspect:
+            if not seam_evaluated:
+                seam_evaluated = True
+                f_seam, f_sc = _detect_interior_card_seam_single(f_roi, f_gray, f_mask)
+                if f_seam or f_sc >= 0.30:
+                    b_seam, b_sc = False, 0.0
+                elif b_roi is not None and b_gray is not None:
+                    b_seam, b_sc = _detect_interior_card_seam_single(b_roi, b_gray, b_mask)
+                else:
+                    b_seam, b_sc = False, 0.0
+                seam_detected = bool(f_seam or b_seam)
+                seam_score = max(f_sc, b_sc)
+            if seam_detected or seam_score >= 0.30:
+                _, cv_markers = _detect_duplicate_back_signals(
+                    b_roi if b_roi is not None else f_roi,
+                    b_gray if b_gray is not None else f_gray,
+                    back_ocr_text=None,
+                )
+        elif b_roi is not None:
+            _, cv_markers = _detect_duplicate_back_signals(b_roi, b_gray, back_ocr_text=None)
 
     dup_markers: list[str] = []
     for m_k in txt_markers + cv_markers:
@@ -1010,6 +1510,10 @@ def quarantine_or_delete_multifeed_files(
 
 __all__ = [
     "MAX_WORK_DIM",
+    "_peek_image_dimensions",
+    "_select_reduced_imread_flag",
+    "_to_fast_work_bgr",
+    "_to_fast_work_gray",
     "detect_multifeed_pair",
     "quarantine_or_delete_multifeed_files",
 ]

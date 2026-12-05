@@ -52,7 +52,36 @@ DEFAULT_COMPUTE_SETTINGS = {
     "max_concurrent_scan_workers": MAX_CONCURRENT_SCAN_WORKERS,
     "phase_b_shared_inference_server": False,
     "phase_b_endpoint_url": "http://127.0.0.1:5055",
+    # v2 schema: OCR (RapidOCR) + OpenCV filters are CPU-only unless the user explicitly picks
+    # `ocr_compute_mode = "manual_gpu"`. Keeps DirectML 100% uncontended for DINOv2.
+    "settings_schema_version": "v2",
+    "ocr_compute_mode": "cpu",  # "cpu" (default) | "manual_gpu"
 }
+
+COMPUTE_SETTINGS_SCHEMA_VERSION = "v2"
+_MANUAL_GPU_OCR_MODES = ("manual_gpu", "gpu", "manual")
+
+
+def _apply_v2_cpu_ocr_policy(out: dict, raw_dict: Optional[dict] = None) -> dict:
+    """
+    v2 migration: ignore legacy saved `ocr_gpu: true` / `opencl: true` (pre-v2 files, or v2 files
+    without an explicit manual GPU-OCR mode). GPU OCR/OpenCL only when `ocr_compute_mode` is an
+    explicit manual GPU mode AND compute_mode is not "cpu".
+    """
+    src = raw_dict if isinstance(raw_dict, dict) else out
+    schema = str(src.get("settings_schema_version") or "").strip().lower()
+    ocr_mode = str(src.get("ocr_compute_mode") or "cpu").strip().lower()
+    manual_gpu = (schema == COMPUTE_SETTINGS_SCHEMA_VERSION) and (ocr_mode in _MANUAL_GPU_OCR_MODES)
+    if str(out.get("compute_mode") or "auto").strip().lower() == "cpu":
+        manual_gpu = False
+    if not manual_gpu:
+        for k in ("enable_ocr_gpu", "ocr_gpu", "enable_opencl_cv", "enable_opencl", "opencl"):
+            out[k] = False
+        out["ocr_compute_mode"] = "cpu"
+    else:
+        out["ocr_compute_mode"] = "manual_gpu"
+    out["settings_schema_version"] = COMPUTE_SETTINGS_SCHEMA_VERSION
+    return out
 
 GPU_USING_JOB_TYPES = {
     "scan_ingest",
@@ -223,6 +252,7 @@ def load_compute_settings() -> dict:
     out["enable_opencl_cv"] = ocl_val
     out["enable_opencl"] = ocl_val
     out["opencl"] = ocl_val
+    _apply_v2_cpu_ocr_policy(out, raw_dict)
 
     out["enable_neural_embeddings"] = bool(out.get("enable_neural_embeddings", True))
     out["enable_defect_ai"] = bool(out.get("enable_defect_ai", True))
@@ -279,6 +309,8 @@ def save_compute_settings(updates: dict) -> dict:
         curr["enable_opencl_cv"] = bool(curr.get("enable_opencl_cv", False))
         curr["enable_opencl"] = curr["enable_opencl_cv"]
         curr["opencl"] = curr["enable_opencl_cv"]
+        curr["settings_schema_version"] = COMPUTE_SETTINGS_SCHEMA_VERSION
+        _apply_v2_cpu_ocr_policy(curr, curr)
         curr["enable_neural_embeddings"] = bool(curr.get("enable_neural_embeddings", True))
         curr["enable_defect_ai"] = bool(curr.get("enable_defect_ai", True))
         curr["holder_aware_inspection"] = bool(curr.get("holder_aware_inspection", True))
