@@ -1,7 +1,7 @@
 // @ts-nocheck
 const { useState, useEffect, useMemo, useRef, useCallback, memo } = React;
 
-const APP_VERSION = '0.27.0-beta.19';
+const APP_VERSION = '0.27.0-beta.20';
 
 function matchesMultiTokenSearch(haystack, query) {
   const trimmed = String(query || '').trim();
@@ -2723,6 +2723,7 @@ function Step1BToolbar({
   setConfirmDeleteBatchSkus,
   activeViewCards,
   executeDeleteBatchCards,
+  executeBulkRotateBatchCards,
   below190Skus,
   triggerJob,
   preselectCardSize,
@@ -2744,6 +2745,8 @@ function Step1BToolbar({
   skin,
 }) {
   const [batchActionLock, setBatchActionLock] = useState('');
+  const [bulkRotTarget, setBulkRotTarget] = useState('both');
+  const [bulkRotBusy, setBulkRotBusy] = useState(false);
   const anyTargetLocked = sortedBatches
     .filter((b) => commitTargetBatchNames.includes(b.batchName))
     .some((b) => Boolean(b.isLockedByScanIngest));
@@ -2842,6 +2845,43 @@ function Step1BToolbar({
       >
         🧠 Re-Identify {batchSelectedSkus.length > 0 ? `(${batchSelectedSkus.length})` : `Suspect (${below190Skus.length})`}
       </button>
+      {executeBulkRotateBatchCards && (
+        <span className="inline-flex items-center gap-1 bg-slate-900/90 border border-slate-700 rounded-xl px-1.5 py-1">
+          <select
+            value={bulkRotTarget}
+            onChange={(e) => setBulkRotTarget(e.target.value)}
+            title="Which side(s) to rotate"
+            className="bg-slate-950 border border-slate-700 rounded-lg px-1.5 py-0.5 text-[11px] text-slate-200"
+          >
+            <option value="both">Both</option>
+            <option value="front">Front</option>
+            <option value="back">Back</option>
+          </select>
+          <button
+            type="button"
+            disabled={bulkRotBusy || isCurrentLocked || activeViewCards.length === 0}
+            onClick={() => {
+              const tgtSkus = batchSelectedSkus.length > 0 ? batchSelectedSkus : activeViewCards.map((c) => c.SKU);
+              setBulkRotBusy(true);
+              Promise.resolve(executeBulkRotateBatchCards(tgtSkus, bulkRotTarget, 180)).finally(() => setBulkRotBusy(false));
+            }}
+            title={`Flip ${batchSelectedSkus.length > 0 ? `${batchSelectedSkus.length} selected` : 'all'} card(s) 180°`}
+            className="px-2 py-0.5 rounded-lg bg-amber-950/90 hover:bg-amber-800 border border-amber-600/70 text-amber-200 font-bold text-[11px] disabled:opacity-40"
+          >
+            {bulkRotBusy ? '↻...' : `↻ Flip 180° (${batchSelectedSkus.length > 0 ? batchSelectedSkus.length : 'All'})`}
+          </button>
+          <RotateDropdownButton
+            label="Rotate"
+            disabled={bulkRotBusy || isCurrentLocked || activeViewCards.length === 0}
+            title={`Rotate ${batchSelectedSkus.length > 0 ? `${batchSelectedSkus.length} selected` : 'all'} card(s) (+90°, 180°, -90°)`}
+            onRotate={(deg) => {
+              const tgtSkus = batchSelectedSkus.length > 0 ? batchSelectedSkus : activeViewCards.map((c) => c.SKU);
+              setBulkRotBusy(true);
+              return Promise.resolve(executeBulkRotateBatchCards(tgtSkus, bulkRotTarget, deg)).finally(() => setBulkRotBusy(false));
+            }}
+          />
+        </span>
+      )}
       <button
         onClick={() => {
           const targets = isAllBatchesView ? sortedBatches : [currentBatchObj];
@@ -27353,6 +27393,45 @@ function App() {
                   .catch((err) => pushNotification('Remove Error', err.message, 'Batch', 'error'));
               };
 
+              const executeBulkRotateBatchCards = (skusArr, targetSide = 'both', degrees = 180) => {
+                const grouped = {};
+                (skusArr || []).forEach((sk) => {
+                  const cObj = activeViewCards.find((x) => x.SKU === sk) || batches.flatMap((b) => b.cards || []).find((x) => x.SKU === sk);
+                  const bn = cObj?._BatchName || currentBatchObj?.batchName || activeBatchName || '';
+                  if (bn && sk) {
+                    if (!grouped[bn]) grouped[bn] = [];
+                    grouped[bn].push(sk);
+                  }
+                });
+                const entries = Object.entries(grouped);
+                if (entries.length === 0) return Promise.resolve(false);
+                return Promise.all(
+                  entries.map(([bn, skList]) =>
+                    fetch(`${API_ORIGIN}/api/batches/bulk-rotate`, {
+                      method: 'POST',
+                      headers: { 'Content-Type': 'application/json' },
+                      body: JSON.stringify({ batch_name: bn, skus: skList, target: targetSide, degrees }),
+                    }).then((r) => r.json())
+                  )
+                )
+                  .then((results) => {
+                    const okRes = results.filter((r) => r?.success);
+                    const totalRot = okRes.reduce((acc, r) => acc + Number(r.rotatedCount || 0), 0);
+                    if (totalRot > 0) {
+                      loadBatchesFromDisk(activeBatchName || currentBatchObj?.batchName || '');
+                      pushNotification('Bulk Rotate Complete', `Rotated ${totalRot} card(s) (${targetSide}, ${degrees}°).`, 'Batch', 'info', { toastOnly: true });
+                      return true;
+                    }
+                    const errRes = results.find((r) => !r?.success);
+                    pushNotification('Bulk Rotate Failed', errRes?.error || 'Could not rotate cards.', 'Batch', 'error');
+                    return false;
+                  })
+                  .catch((err) => {
+                    pushNotification('Bulk Rotate Error', err.message, 'Batch', 'error');
+                    return false;
+                  });
+              };
+
               return (
                 <div className={`flex-1 flex flex-col ${isAllStagingCollapsed ? 'gap-1.5' : 'gap-3'} min-h-0`}>
                   {/* STEP 1A: INCOMING BATCH SCAN PROCESSOR */}
@@ -27469,6 +27548,7 @@ function App() {
                           setConfirmDeleteBatchSkus={setConfirmDeleteBatchSkus}
                           activeViewCards={activeViewCards}
                           executeDeleteBatchCards={executeDeleteBatchCards}
+                          executeBulkRotateBatchCards={executeBulkRotateBatchCards}
                           below190Skus={below190Skus}
                           triggerJob={triggerJob}
                           preselectCardSize={preselectCardSize}
@@ -28320,6 +28400,20 @@ function App() {
                         >
                           🔄 Reprocess Page ({gSlice.length})
                         </button>
+                        <button
+                          disabled={gSlice.length === 0}
+                          onClick={() => executeBulkRotateBatchCards(gSlice.map((x) => x.SKU), 'both', 180)}
+                          title="Flip all cards on this Guided Review page 180° (Front & Back)"
+                          className="px-2.5 py-1 rounded-xl bg-amber-950/90 hover:bg-amber-800 border border-amber-600/70 text-amber-200 font-bold text-xs disabled:opacity-40"
+                        >
+                          ↻ Flip 180° ({gSlice.length})
+                        </button>
+                        <RotateDropdownButton
+                          label="Rotate Page"
+                          disabled={gSlice.length === 0}
+                          title="Rotate all cards on this Guided Review page (Front & Back)"
+                          onRotate={(deg) => executeBulkRotateBatchCards(gSlice.map((x) => x.SKU), 'both', deg)}
+                        />
                       </div>
                       <GuidedBulkConfirmButton
                         dirtyCount={dirtyGuidedSkus.length}

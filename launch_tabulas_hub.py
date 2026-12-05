@@ -6080,6 +6080,36 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                 self._send_json({"success": False, "error": str(e)}, status=500)
             return
 
+        if route == "/api/batches/bulk-rotate" and isinstance(payload, dict):
+            from Core.review_api_helpers import bulk_rotate_batch_cards
+            from Core.vision_grader import rotate_card_image_file
+
+            b_name = str(payload.get("batch_name") or payload.get("batchName") or "").strip()
+            raw_skus = payload.get("skus")
+            skus_list = [str(s).strip() for s in raw_skus if str(s or "").strip()] if isinstance(raw_skus, list) else None
+            target = str(payload.get("target") or "both").strip().lower()
+            raw_deg = payload.get("degrees") if payload.get("degrees") is not None else payload.get("angle", 180)
+            try:
+                st_code, rot_res = bulk_rotate_batch_cards(
+                    BATCHES_DIR,
+                    b_name,
+                    skus_list,
+                    target=target,
+                    degrees=raw_deg,
+                    rotate_fn=rotate_card_image_file,
+                )
+                if st_code == 200:
+                    _bump_revision("batches")
+                    _log_ui_action_to_file(
+                        "Batch",
+                        f"Bulk rotated {rot_res.get('rotatedCount', 0)} card(s) ({target}, {rot_res.get('degrees', 180)}° CW) in {b_name}",
+                        f"requeuedStage2={rot_res.get('requeuedStage2Count', 0)}",
+                    )
+                self._send_json(rot_res, status=st_code)
+            except Exception as e:
+                self._send_json({"ok": False, "success": False, "error": str(e)}, status=500)
+            return
+
         if route == "/api/batches/swap-fb" and isinstance(payload, dict):
             from Core.review_api_helpers import swap_batch_card_front_back
 
@@ -7446,6 +7476,12 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                     for bn, sk_list in grouped.items():
                         res_del = remove_cards_from_batch(BATCHES_DIR / bn, sk_list, delete_files=delete_files)
                         if res_del.get("success"):
+                            removed_skus_bn = res_del.get("removedSkus") or sk_list
+                            try:
+                                from Core.global_scan_queue import tombstone_deleted_skus
+                                tombstone_deleted_skus(bn, removed_skus_bn, out_dir=BATCHES_DIR / bn)
+                            except Exception:
+                                pass
                             total_removed += int(res_del.get("removedCount", 0))
                             removed_skus_all.extend(res_del.get("removedSkus") or [])
                             last_cards = res_del.get("cards")

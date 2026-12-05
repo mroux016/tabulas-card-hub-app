@@ -3096,6 +3096,40 @@ def _process_batch_v2_locked(
             raw_id_set = str(id_res.get("Set") or "")
             norm_id_set = normalize_set_name(raw_id_set)
 
+            # 4b. Apply Tier-2 Auto-Flip 180° (front/back) if DINOv2 confirmed 180° upright orientation
+            if id_res.get("auto_flip_front_180"):
+                old_fw, old_fh = front_img.size
+                front_img = front_img.transpose(Image.Transpose.ROTATE_180)
+                eff_front_rot_cw = (eff_front_rot_cw + 180) % 360
+                if isinstance(card_batch_geom.get("front"), dict):
+                    updated_front_geom = rotate_side_geom_fn(card_batch_geom["front"], 180, old_fw, old_fh)
+                    prev_rsn = str(updated_front_geom.get("orientation_reason") or "").strip()
+                    updated_front_geom["orientation_reason"] = (
+                        f"{prev_rsn}+Tier2AutoFlip180" if prev_rsn else "Tier2AutoFlip180"
+                    )
+                    card_batch_geom["front"] = updated_front_geom
+                    box_rot = updated_front_geom.get("outer_card_box_px")
+                    if isinstance(box_rot, (list, tuple)) and len(box_rot) == 4:
+                        front_box_px = tuple(int(v) for v in box_rot)
+                else:
+                    front_box_px = vg.detect_physical_card_box(front_img)
+            if id_res.get("auto_flip_back_180"):
+                old_bw, old_bh = back_oriented.size
+                back_oriented = back_oriented.transpose(Image.Transpose.ROTATE_180)
+                eff_back_rot_cw = (eff_back_rot_cw + 180) % 360
+                if isinstance(card_batch_geom.get("back"), dict):
+                    updated_back_geom = rotate_side_geom_fn(card_batch_geom["back"], 180, old_bw, old_bh)
+                    prev_rsn = str(updated_back_geom.get("orientation_reason") or "").strip()
+                    updated_back_geom["orientation_reason"] = (
+                        f"{prev_rsn}+Tier2AutoFlip180" if prev_rsn else "Tier2AutoFlip180"
+                    )
+                    card_batch_geom["back"] = updated_back_geom
+                    box_rot = updated_back_geom.get("outer_card_box_px")
+                    if isinstance(box_rot, (list, tuple)) and len(box_rot) == 4:
+                        back_box_px = tuple(int(v) for v in box_rot)
+                else:
+                    back_box_px = vg.detect_physical_card_box(back_oriented)
+
             # 5. Post-ID Front Orientation Guard (preserving exact CW batch_geometry invariance!)
             t_post_front_start = time.perf_counter()
             if id_res["Card_Number"] != pre_cnum and id_res["Card_Number"] != "0":
@@ -4388,6 +4422,14 @@ def run_stage2_polish_for_sku(
     t_polish_0 = time.perf_counter()
     out_p = Path(out_dir)
     sku_s = str(sku or "").strip()
+    ts_p = out_p / ".deleted_skus.json"
+    if ts_p.is_file():
+        try:
+            raw_ts = json.loads(ts_p.read_text(encoding="utf-8-sig"))
+            if isinstance(raw_ts, list) and sku_s.upper() in {str(x).strip().upper() for x in raw_ts}:
+                return {"ok": False, "skipped": True, "reason": "deleted_by_user", "sku": sku_s}
+        except Exception:
+            pass
     meta = dict(item_metadata or {})
     row = dict(manifest_row or {})
     if not meta:
@@ -4409,6 +4451,8 @@ def run_stage2_polish_for_sku(
                         break
             except Exception:
                 row = {}
+            if not row and manifest_row is None:
+                return {"ok": False, "skipped": True, "reason": "deleted_by_user", "sku": sku_s}
 
     if str(row.get("Is_Graded", "False")).strip().lower() == "true":
         if persist_manifest:

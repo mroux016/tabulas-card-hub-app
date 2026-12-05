@@ -2420,6 +2420,19 @@ def flush_batch_outputs_from_queue(
         pending_cnt = sum(1 for r in item_rows if r["status"] == "pending")
         claimed_cnt = sum(1 for r in item_rows if r["status"] == "claimed")
         done_rows = [r for r in item_rows if r["status"] == "done"]
+        deleted_skus_upper: set[str] = {
+            str(r.get("preassigned_sku") or "").strip().upper()
+            for r in item_rows
+            if r["status"] == "deleted_by_user" and str(r.get("preassigned_sku") or "").strip()
+        }
+        tombstone_path = out_dir / ".deleted_skus.json"
+        if tombstone_path.is_file():
+            try:
+                raw_ts = json.loads(tombstone_path.read_text(encoding="utf-8-sig"))
+                if isinstance(raw_ts, list):
+                    deleted_skus_upper.update(str(s).strip().upper() for s in raw_ts if str(s or "").strip())
+            except Exception:
+                pass
         mid_quarantined_rows = [r for r in item_rows if r["status"] == "quarantined_multifeed"]
         error_rows = [r for r in item_rows if r["status"] == "error"]
 
@@ -2483,7 +2496,7 @@ def flush_batch_outputs_from_queue(
 
         # 1. Include any pre-existing disk rows from prior runs not managed by current `scan_card_items`
         for d_sku, d_rec in disk_rows_by_sku.items():
-            if d_sku in queue_skus:
+            if d_sku in queue_skus or d_sku.upper() in deleted_skus_upper:
                 continue
             s_idx_prior = disk_order_by_sku.get(d_sku, 0)
             sortable_entries.append(
@@ -2496,10 +2509,22 @@ def flush_batch_outputs_from_queue(
             )
 
         # 2. Include all `status='done'` SQLite rows, preserving concurrent user review edits on disk
+        #    and strictly skipping tombstoned / user-deleted SKUs.
+        man_exists_on_disk = man_path.is_file()
         for ir in done_rows:
             sku_s = str(ir["preassigned_sku"]).strip()
+            if sku_s.upper() in deleted_skus_upper:
+                continue
             s_idx = int(ir["scan_index"])
             src_key = str(ir["source_key"] or "").strip()
+            if (
+                man_exists_on_disk
+                and src_key
+                and processed_unit_map.get(src_key.lower()) == sku_s
+                and sku_s not in disk_rows_by_sku
+            ):
+                # Already flushed previously and subsequently deleted from disk manifest by user
+                continue
             if src_key:
                 processed_unit_map[src_key.lower()] = sku_s
 
@@ -4277,21 +4302,23 @@ def _stage2_insert_rows(
     *,
     out_dir: str = "",
     source: str = "",
+    force_requeue: bool = False,
 ) -> int:
     now_ts = time.time()
     n = 0
+    conflict_where = "" if force_requeue else "WHERE stage2_polish_queue.status = 'failed'"
     for sku in skus:
         sku_s = str(sku or "").strip()
         if not sku_s:
             continue
         cur = conn.execute(
-            """
+            f"""
             INSERT INTO stage2_polish_queue (batch_name, sku, out_dir, status, source, enqueued_at)
             VALUES (?, ?, ?, 'pending', ?, ?)
             ON CONFLICT(batch_name, sku) DO UPDATE SET
                 status = 'pending', source = excluded.source, enqueued_at = excluded.enqueued_at,
                 worker_id = NULL, worker_pid = NULL, claimed_at = NULL, error_msg = NULL
-            WHERE stage2_polish_queue.status = 'failed'
+            {conflict_where}
             """,
             (str(batch_name), sku_s, str(out_dir or ""), str(source or "stage1_definitive"), now_ts),
         )
@@ -4315,9 +4342,11 @@ def enqueue_stage2_polish(
     *,
     source: str = "stage1_definitive",
     db_path: Optional[Path] = None,
+    out_dir: Optional[Path | str] = None,
     start_workers: bool = True,
+    force_requeue: bool = False,
 ) -> dict[str, Any]:
-    """Enqueues SKUs into `stage2_polish_queue` (idempotent; `done`/active rows are never re-run)."""
+    """Enqueues SKUs into `stage2_polish_queue` (idempotent unless `force_requeue=True`)."""
     eff_db_path = resolve_queue_db_path(db_path)
     clean = [str(s).strip() for s in (skus or []) if str(s or "").strip()]
     if not batch_name or not clean:
@@ -4325,10 +4354,12 @@ def enqueue_stage2_polish(
     conn = _open_queue_db(eff_db_path, ensure_schema=True)
     try:
         _ensure_stage2_schema(conn)
-        out_dir = _resolve_batch_out_dir(conn, batch_name)
+        resolved_out_dir = str(out_dir) if out_dir is not None else _resolve_batch_out_dir(conn, batch_name)
         _begin_immediate_with_retry(conn)
         try:
-            n = _stage2_insert_rows(conn, batch_name, clean, out_dir=out_dir, source=source)
+            n = _stage2_insert_rows(
+                conn, batch_name, clean, out_dir=resolved_out_dir, source=source, force_requeue=force_requeue
+            )
             conn.execute("COMMIT;")
         except Exception:
             try:
@@ -4339,7 +4370,7 @@ def enqueue_stage2_polish(
     finally:
         conn.close()
     try:
-        od_p = Path(out_dir)
+        od_p = Path(resolved_out_dir)
         if od_p.is_dir():
             with interprocess_file_lock(od_p / ".manifest_flush.lock", timeout=30.0):
                 _write_batch_stage2_metadata(batch_name, od_p, eff_db_path)
@@ -4589,6 +4620,82 @@ def _complete_stage2_item(s2_id: int, *, ok: bool, result: dict, error_msg: str,
         conn.close()
 
 
+def tombstone_deleted_skus(
+    batch_name: str,
+    skus: Iterable[str],
+    *,
+    db_path: Optional[Path] = None,
+    out_dir: Optional[Path] = None,
+) -> dict[str, Any]:
+    """
+    Marks deleted SKUs as `status='deleted_by_user'` in `scan_card_items`, removes/cancels
+    them from `stage2_polish_queue`, and records them in `.deleted_skus.json` under
+    `.manifest_flush.lock` so subsequent `flush_batch_outputs_from_queue` or Stage-2 polish
+    workers never resurrect deleted cards.
+    """
+    b_name = str(batch_name or "").strip()
+    clean_skus = [str(s).strip() for s in (skus or []) if str(s or "").strip()]
+    if not b_name or not clean_skus:
+        return {"ok": True, "tombstoned": 0, "stage2_cancelled": 0}
+
+    eff_db_path = resolve_queue_db_path(db_path)
+    target_out_dir = Path(out_dir) if out_dir is not None else (_resolve_live_batches_dir() / sanitize_filename_part(b_name))
+    target_out_dir.mkdir(parents=True, exist_ok=True)
+    flush_lock = target_out_dir / ".manifest_flush.lock"
+    sku_uppers = sorted({s.upper() for s in clean_skus})
+
+    tombstoned_cnt = 0
+    s2_cancelled = 0
+    with interprocess_file_lock(flush_lock, timeout=30.0):
+        # 1. Persist durable per-batch tombstone set
+        ts_path = target_out_dir / ".deleted_skus.json"
+        existing_ts: list[str] = []
+        if ts_path.is_file():
+            try:
+                raw_ts = json.loads(ts_path.read_text(encoding="utf-8-sig"))
+                if isinstance(raw_ts, list):
+                    existing_ts = [str(x).strip().upper() for x in raw_ts if str(x or "").strip()]
+            except Exception:
+                existing_ts = []
+        merged_ts = sorted(set(existing_ts) | set(sku_uppers))
+        tmp_ts = ts_path.with_suffix(".json.tmp")
+        tmp_ts.write_text(json.dumps(merged_ts, indent=2), encoding="utf-8")
+        os.replace(str(tmp_ts), str(ts_path))
+
+        # 2. Mark SQLite scan_card_items + remove from stage2_polish_queue
+        if eff_db_path.exists():
+            conn = _open_queue_db(eff_db_path, ensure_schema=False)
+            try:
+                ph = ",".join("?" for _ in sku_uppers)
+                with conn:
+                    cur1 = conn.execute(
+                        f"UPDATE scan_card_items SET status = 'deleted_by_user' "
+                        f"WHERE batch_name = ? AND UPPER(TRIM(preassigned_sku)) IN ({ph})",
+                        [b_name, *sku_uppers],
+                    )
+                    tombstoned_cnt = int(cur1.rowcount or 0)
+                    has_s2 = conn.execute(
+                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='stage2_polish_queue'"
+                    ).fetchone()
+                    if has_s2 is not None:
+                        cur2 = conn.execute(
+                            f"DELETE FROM stage2_polish_queue "
+                            f"WHERE batch_name = ? AND UPPER(TRIM(sku)) IN ({ph})",
+                            [b_name, *sku_uppers],
+                        )
+                        s2_cancelled = int(cur2.rowcount or 0)
+            finally:
+                conn.close()
+
+    return {
+        "ok": True,
+        "batch_name": b_name,
+        "tombstoned": tombstoned_cnt,
+        "stage2_cancelled": s2_cancelled,
+        "skus": sku_uppers,
+    }
+
+
 def process_stage2_item(item: dict[str, Any], *, db_path: Optional[Path] = None, log_cb: Optional[Callable[[str], None]] = None) -> dict:
     """
     Runs CPU-only polish for one claimed `stage2_polish_queue` row 100% OUTSIDE `.manifest_flush.lock`,
@@ -4600,6 +4707,30 @@ def process_stage2_item(item: dict[str, Any], *, db_path: Optional[Path] = None,
     out_dir = Path(str(item.get("out_dir") or "")) if item.get("out_dir") else (
         _resolve_live_batches_dir() / sanitize_filename_part(b_name)
     )
+    # Skip tombstoned / user-deleted SKUs immediately
+    is_deleted = False
+    ts_path = out_dir / ".deleted_skus.json"
+    if ts_path.is_file():
+        try:
+            raw_ts = json.loads(ts_path.read_text(encoding="utf-8-sig"))
+            if isinstance(raw_ts, list) and sku_s.strip().upper() in {str(x).strip().upper() for x in raw_ts}:
+                is_deleted = True
+        except Exception:
+            pass
+    if not is_deleted and eff_db_path.exists():
+        conn_chk = _open_queue_db(eff_db_path, ensure_schema=False)
+        try:
+            del_row = conn_chk.execute(
+                "SELECT 1 FROM scan_card_items WHERE batch_name = ? AND UPPER(TRIM(preassigned_sku)) = ? AND status = 'deleted_by_user' LIMIT 1",
+                (b_name, sku_s.strip().upper()),
+            ).fetchone()
+            if del_row is not None:
+                is_deleted = True
+        finally:
+            conn_chk.close()
+    if is_deleted:
+        _complete_stage2_item(int(item["s2_id"]), ok=True, result={"skipped": True, "reason": "deleted_by_user"}, error_msg="", db_path=eff_db_path)
+        return {"ok": True, "skipped": True, "reason": "deleted_by_user", "batch_name": b_name, "sku": sku_s}
     polish_fn = _STAGE2_POLISH_FN
     if polish_fn is None:
         from Core.batch_processor import run_stage2_polish_for_sku as polish_fn  # type: ignore[no-redef]
@@ -4893,6 +5024,7 @@ __all__ = [
     "record_card_item_result",
     "release_unprocessed_claimed_items",
     "resolve_queue_db_path",
+    "tombstone_deleted_skus",
     "run_queue_consumer_worker",
     "serialize_scan_card_unit",
     "start_async_staging_session",

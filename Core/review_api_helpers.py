@@ -7,9 +7,10 @@ import os
 import re
 import shutil
 import threading
+import time
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Optional, Sequence
 from urllib.parse import quote as _url_quote
 
 from Core.config import (
@@ -1014,6 +1015,56 @@ def rotate_batch_card_or_preview(
 
     has_snap = bool(snapshot_cb(sku)) if (snapshot_cb is not None and sku) else False
 
+    def _post_rotate_learn_and_sync_corners(rot_deg: int, total_cw: Optional[int] = None) -> dict[str, Any]:
+        info: dict[str, Any] = {"learned_orientation": False, "requeued_stage2": False}
+        if not sku or rot_deg == 0:
+            return info
+        man_p = b_dir / "Batch_Inventory_Manifest.csv"
+        card_row: Optional[dict[str, str]] = None
+        if man_p.is_file():
+            try:
+                _, m_rows = read_manifest_csv_rows(man_p)
+                for r in m_rows:
+                    if str(r.get("SKU") or "").strip().upper() == sku.upper():
+                        card_row = r
+                        break
+            except Exception:
+                card_row = None
+        if card_row is not None:
+            try:
+                from Core.vision_grader import learn_orientation_from_manual_rotate
+
+                learn_orientation_from_manual_rotate(
+                    str(card_row.get("Set") or ""),
+                    str(card_row.get("Subset_Parallel") or card_row.get("Subset") or "Base"),
+                    str(card_row.get("Card_Number") or ""),
+                    batch_dir=b_dir,
+                    side=side or "F",
+                    degrees=rot_deg,
+                    total_cw=total_cw,
+                )
+                info["learned_orientation"] = True
+            except Exception:
+                pass
+            s2_stat = str(card_row.get("Stage2_Status") or "").strip().lower()
+            c_file = str(card_row.get("Corners_File") or "").strip()
+            has_c_file = bool(c_file) and (b_dir / c_file).is_file()
+            if s2_stat == "done" or has_c_file:
+                try:
+                    from Core.global_scan_queue import enqueue_stage2_polish
+
+                    enqueue_stage2_polish(
+                        b_name,
+                        [sku],
+                        source="manual_rotate",
+                        out_dir=b_dir,
+                        force_requeue=True,
+                    )
+                    info["requeued_stage2"] = True
+                except Exception:
+                    pass
+        return info
+
     if is_deferred:
         target_prev = img_p if is_preview_file else preview_p
         if target_prev is None or not target_prev.is_file():
@@ -1024,19 +1075,24 @@ def rotate_batch_card_or_preview(
         rot_res = rotate_fn(target_prev, degrees)
         norm_deg = int(rot_res.get("rotatedDegrees", 0)) % 360
 
+        total_cw_val = None
         if sku and side in ("F", "B"):
             m_e = items_meta.setdefault(sku, {"sku": sku, "batch_name": b_name})
             rot_key = "back_rotation_cw" if side == "B" else "front_rotation_cw"
             m_e[rot_key] = (int(m_e.get(rot_key) or 0) + norm_deg) % 360
+            total_cw_val = int(m_e[rot_key])
             m_e["pending_rename"] = True
             save_batch_items_metadata(b_dir, items_meta)
             rot_res["front_rotation_cw"] = int(m_e.get("front_rotation_cw") or 0)
             rot_res["back_rotation_cw"] = int(m_e.get("back_rotation_cw") or 0)
 
+        sync_info = _post_rotate_learn_and_sync_corners(norm_deg, total_cw=total_cw_val)
+        rot_res.update(sync_info)
         rot_res["ok"] = True
         rot_res["deferred"] = True
         rot_res["sku"] = sku
         rot_res["side"] = side
+        rot_res["cacheBust"] = int(time.time() * 1000)
         if has_snap:
             rot_res["has_session_snapshot"] = True
         return 200, rot_res
@@ -1046,18 +1102,187 @@ def rotate_batch_card_or_preview(
         return 404, {"success": False, "error": f"Image not found: {file_name}"}
 
     rot_res = rotate_fn(img_p, degrees)
+    norm_deg = int(rot_res.get("rotatedDegrees", 0)) % 360
     if preview_p is not None and preview_p.is_file() and preview_p.resolve() != img_p.resolve():
         try:
             rotate_fn(preview_p, degrees)
         except Exception:
             pass
+    sync_info = _post_rotate_learn_and_sync_corners(norm_deg)
+    rot_res.update(sync_info)
     rot_res["ok"] = True
     rot_res["deferred"] = False
     rot_res["sku"] = sku
     rot_res["side"] = side
+    rot_res["cacheBust"] = int(time.time() * 1000)
     if has_snap:
         rot_res["has_session_snapshot"] = True
     return 200, rot_res
+
+
+def bulk_rotate_batch_cards(
+    batches_dir: Path,
+    b_name: str,
+    skus: Optional[Sequence[str]] = None,
+    *,
+    target: str = "both",
+    degrees: Any = 180,
+    rotate_fn: Optional[Callable[[Path, Any], dict]] = None,
+) -> tuple[int, dict[str, Any]]:
+    """
+    Bulk-rotates Front (`_F`), Back (`_B`), and `.webp` previews for selected or all SKUs
+    in an uncommitted batch using a `ThreadPoolExecutor`, updates `batch_items_metadata.json`,
+    persists orientation learning, and re-enqueues Stage-2 `_C.jpg` corner rebuilds when needed.
+    """
+    from concurrent.futures import ThreadPoolExecutor
+
+    b_dir = (batches_dir / b_name).resolve()
+    if not b_name or not b_dir.is_relative_to(batches_dir.resolve()) or not b_dir.is_dir():
+        return 404, {"ok": False, "success": False, "error": f"Batch not found: {b_name}"}
+
+    tgt = str(target or "both").strip().lower()
+    if tgt not in ("both", "front", "back"):
+        return 400, {"ok": False, "success": False, "error": f"Invalid target '{target}'; expected both, front, or back."}
+
+    try:
+        norm_deg = int(round(float(degrees))) % 360
+    except Exception:
+        return 400, {"ok": False, "success": False, "error": f"Invalid rotation degrees: {degrees}"}
+    if norm_deg not in (90, 180, 270):
+        return 400, {"ok": False, "success": False, "error": f"Unsupported rotation angle: {degrees}"}
+
+    if rotate_fn is None:
+        from Core.vision_grader import rotate_card_image_file as rotate_fn
+
+    man_p = b_dir / "Batch_Inventory_Manifest.csv"
+    if not man_p.is_file():
+        return 404, {"ok": False, "success": False, "error": f"Batch manifest not found: {b_name}"}
+
+    _, rows = read_manifest_csv_rows(man_p)
+    req_skus = [str(s).strip().upper() for s in (skus or []) if str(s or "").strip()]
+    req_set = set(req_skus)
+    target_rows = [
+        r for r in rows
+        if str(r.get("SKU") or "").strip() and (not req_set or str(r.get("SKU") or "").strip().upper() in req_set)
+    ]
+    if not target_rows:
+        return 404, {"ok": False, "success": False, "error": "No matching SKUs found in batch."}
+
+    items_meta = load_batch_items_metadata(b_dir)
+    sides = ("F", "B") if tgt == "both" else (("F",) if tgt == "front" else ("B",))
+
+    def _rotate_one_sku(row: dict[str, str]) -> dict[str, Any]:
+        sku_s = str(row.get("SKU") or "").strip()
+        m_entry = items_meta.get(sku_s) if isinstance(items_meta.get(sku_s), dict) else None
+        did_any = False
+        rot_updates: dict[str, int] = {}
+
+        for side in sides:
+            col_name = "Front_File" if side == "F" else "Back_File"
+            fname = str(row.get(col_name) or "").strip()
+            img_p: Optional[Path] = None
+            if fname:
+                cand = (b_dir / fname).resolve()
+                if cand.is_relative_to(b_dir) and cand.is_file():
+                    img_p = cand
+            prev_p = _find_preview_file(b_dir, sku_s, side, m_entry)
+
+            rotated_paths: set[Path] = set()
+            for p_cand in (img_p, prev_p):
+                if p_cand is not None and p_cand.is_file():
+                    rp = p_cand.resolve()
+                    if rp not in rotated_paths:
+                        rotate_fn(p_cand, norm_deg)
+                        rotated_paths.add(rp)
+                        did_any = True
+
+            if did_any:
+                rot_key = "back_rotation_cw" if side == "B" else "front_rotation_cw"
+                prev_cw = int((m_entry or {}).get(rot_key) or 0)
+                rot_updates[rot_key] = (prev_cw + norm_deg) % 360
+
+        s2_done = str(row.get("Stage2_Status") or "").strip().lower() == "done"
+        c_file = str(row.get("Corners_File") or "").strip()
+        needs_s2 = did_any and (s2_done or (bool(c_file) and (b_dir / c_file).is_file()))
+        return {
+            "sku": sku_s,
+            "ok": did_any,
+            "rot_updates": rot_updates,
+            "needs_s2": needs_s2,
+            "set": str(row.get("Set") or ""),
+            "subset": str(row.get("Subset_Parallel") or row.get("Subset") or "Base"),
+            "cnum": str(row.get("Card_Number") or ""),
+        }
+
+    results: list[dict[str, Any]] = []
+    max_w = min(8, max(1, len(target_rows)))
+    with ThreadPoolExecutor(max_workers=max_w) as pool:
+        results = list(pool.map(_rotate_one_sku, target_rows))
+
+    rotated_skus: list[str] = []
+    requeue_skus: list[str] = []
+    meta_dirty = False
+    for res_item in results:
+        if not res_item["ok"]:
+            continue
+        sku_s = res_item["sku"]
+        rotated_skus.append(sku_s)
+        if res_item["needs_s2"]:
+            requeue_skus.append(sku_s)
+        if res_item["rot_updates"]:
+            m_e = items_meta.setdefault(sku_s, {"sku": sku_s, "batch_name": b_name})
+            m_e.update(res_item["rot_updates"])
+            m_e["pending_rename"] = True
+            meta_dirty = True
+
+    if meta_dirty:
+        save_batch_items_metadata(b_dir, items_meta)
+
+    if rotated_skus:
+        try:
+            from Core.vision_grader import learn_orientation_from_manual_rotate
+
+            last_r = next((r for r in results if r["ok"]), None)
+            if last_r is not None:
+                for side in sides:
+                    rot_key = "back_rotation_cw" if side == "B" else "front_rotation_cw"
+                    learn_orientation_from_manual_rotate(
+                        last_r["set"],
+                        last_r["subset"],
+                        last_r["cnum"],
+                        batch_dir=b_dir,
+                        side=side,
+                        degrees=norm_deg,
+                        total_cw=last_r["rot_updates"].get(rot_key, norm_deg),
+                    )
+        except Exception:
+            pass
+
+    if requeue_skus:
+        try:
+            from Core.global_scan_queue import enqueue_stage2_polish
+
+            enqueue_stage2_polish(
+                b_name,
+                requeue_skus,
+                source="bulk_rotate",
+                out_dir=b_dir,
+                force_requeue=True,
+            )
+        except Exception:
+            pass
+
+    return 200, {
+        "ok": True,
+        "success": True,
+        "batch_name": b_name,
+        "rotatedCount": len(rotated_skus),
+        "skus": rotated_skus,
+        "target": tgt,
+        "degrees": norm_deg,
+        "requeuedStage2Count": len(requeue_skus),
+        "cacheBust": int(time.time() * 1000),
+    }
 
 
 def swap_batch_card_front_back(
@@ -1748,6 +1973,13 @@ def delete_multifeed_from_batch(
                         )
             except Exception:
                 pass
+
+    try:
+        from Core.global_scan_queue import tombstone_deleted_skus
+
+        tombstone_deleted_skus(b_name, [sku_s], out_dir=b_dir)
+    except Exception:
+        pass
 
     remaining_cards = [
         hydrate_card_dict(r, b_name, items_meta.get(str(r.get("SKU") or "").strip()))
