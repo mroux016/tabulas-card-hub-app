@@ -3,6 +3,26 @@
   "product": "Tabulas Card Hub",
   "releases": [
     {
+      "version": "0.29.0-beta.1",
+      "date": "2026-12-06",
+      "title": "Clean-Slate Valuation Engine, DPAPI Secret Vault, Stateless Mobile Bearer Auth, AI Grounded Deep-Comp & Storefront Pricing Policy",
+      "summary": "Introduces the v0.29 Clean-Slate Valuation & Security upgrade: retires SportsCardsPro automated scraping in favor of a 4-tier stack-deduplicated Valuation Engine with strict bidirectional comp vetoes, Rip Card Unripped/Ripped isolation, 3d/7d/30d WAL SQLite caching, and CardSightAI / Gemini Grounded Search quota governors; adds a native Windows DPAPI Credential Vault, process-wide log secret redactor, and SHA-256 stateless Mobile Bearer Auth for Tailscale/LAN access; adds persistent Storefront Dual-Pricing (55th/80th pct), PWE vs. USPS Ground Advantage shipping, bundle discount & Net Pocket Profit policy, and gem-rate Grading EV/ROI; and delivers the React Private API Vault, Storefront Policy Studio, and Comp Audit & Grading ROI Drawer.",
+      "sections": {
+        "Security Vault & Stateless Mobile Bearer Auth": [
+          "Native Windows DPAPI Credential Vault, Log Redactor & Legacy Key Migration (Core/secret_vault.py, launch_tabulas_hub.py, cli.py, App.jsx, .geminiignore, GEMINI.md): Stores CARDSIGHT_API_KEY, GEMINI_API_KEY, EBAY_CLIENT_ID, EBAY_CLIENT_SECRET, and CARDHEDGE_API_KEY strictly in Windows Credential Manager / CryptProtectData DPAPI via opaque SecretValue wrappers ('[REDACTED_SECRET]'). Installs SecretRedactingFilter at server and worker startup, adds GET /api/security/secrets/status, write-only POST /api/security/secrets (including 1-click migrate_legacy scrubbing plaintext JSON configs), DELETE /api/security/secrets/<provider>, and the 🔐 Private API Vault & Mobile Access settings panel.",
+          "Stateless Mobile Device Bearer Middleware for Tailscale & LAN (Core/secret_vault.py, launch_tabulas_hub.py, App.jsx): Passes local loopback ('127.0.0.1', '::1', '::ffff:127.0.0.1') requests directly with zero friction while requiring constant-time SHA-256 verified 'Authorization: Bearer <token>' headers on non-loopback requests across GET, POST, and DELETE (returning 401 + WWW-Authenticate on missing/revoked tokens), backed by POST /api/security/mobile-devices and DELETE /api/security/mobile-devices/<id>."
+        ],
+        "Clean-Slate Valuation Engine & AI Deep-Comp": [
+          "4-Tier Stack-Deduplicated Valuation Engine & Strict Bidirectional Comp Gate (Core/valuation_engine.py, launch_tabulas_hub.py, cli.py): Retires SportsCardsPro automated scraping (SPORTSCARDSPRO_RETIRED = True) and introduces WAL SQLite stack-deduplicated pricing (POST /api/valuation/price-cards + parallel 'price_cards' worker job on slot_1..slot_8) across 130point/eBay Sold comps, eBay Browse OAuth2 active floors, CardSightAI (750/mo + 100 reserve governor + 0-quota population.card), and log-print-run scarcity interpolation. Enforces strict lot/pick-your-card/reprint/digital/shipping-gouge vetoes, bidirectional parallel & serial denominator locks, Rip Card Unripped vs. Ripped isolation, MAD outlier trimming, <30d 2x recency weights, and 3d_hot / 7d_active / 30d_stable cache TTLs while preserving 100% backward compatibility with Inventory.csv and Batch_Inventory_Manifest.csv.",
+          "On-Demand Gemini Grounded Search AI Deep-Comp Analyst (Core/ai_comp_analyst.py, launch_tabulas_hub.py, App.jsx): Adds POST /api/valuation/ai-deep-comp supporting gemini-4-hydrogen (default), gemini-3.8-flash, and gemini-3.5-flash-lite with Google Search grounding across direct, same-set lateral, and prior-year comps for scarce /5, /10, 1/1, and SSP cards, metered against the 5,000/mo free tier."
+        ],
+        "Storefront Pricing Policy & Comp Audit UX": [
+          "Dual Pricing, PWE vs. Ground Advantage Shipping, Bundle Net Profit & Gem-Rate Grading ROI (Core/pricing_policy.py, launch_tabulas_hub.py, App.jsx): Persists Data/Settings/pricing_policy.json via GET/POST /api/valuation/policy and adds the 🏪 Storefront Pricing, Shipping, Cache TTL & Bundle Policy studio card with CollX ($0.99) & eBay ($1.25) floors, intrinsic card-type floors ($0.20/$0.50/$0.75/$1.50), PWE (<$50 / <3oz, $0.78–$3.83) vs. USPS Ground Advantage ($5.90–$12.00), bundle tiers (3+:10%, 5+:15%, 10+:25%), interactive Live Net Pocket Profit Preview, and gem-rate Grading EV/ROI ('💎 Grade', '💵 Sell Raw', '📦 Bundle Base', '⚠️ Pop Trap').",
+          "📊 Comp Audit & Grading ROI Drawer Across Inventory & Guided Review (launch_tabulas_hub.py, App.jsx): Surfaces Market Value (55th pct), Suggested Ask (80th pct), Shipping Tier pills, Rip Status toggles, Comp Source badges, and Grade ROI actions across Unified Inventory, Batch Table, and Guided Review, opening CompAuditDrawer (GET /api/valuation/audit/<sku>) with accepted sold comps, exact 'Vetoed: ...' non-comp badges, Cache TTL freshness + Force Refresh, 1-click Hydrogen AI Deep-Comp, and full PSA 9 / PSA 10 ROI breakdown."
+        ]
+      }
+    },
+    {
       "version": "0.28.0-beta.2",
       "date": "2026-12-06",
       "title": "Expandable Copy Stacks & Unknowns UX, Unified Inventory Card Threads, Parallel Hover Previews, <15ms Deep-Dive Save & 1-Click Reprocess Batch",

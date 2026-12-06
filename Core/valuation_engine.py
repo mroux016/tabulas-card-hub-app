@@ -1,0 +1,2141 @@
+from __future__ import annotations
+
+# ==============================================================================
+# Core/valuation_engine.py - CLEAN-SLATE VALUATION ENGINE, COMP GATE & QUOTA GOVERNOR
+# ==============================================================================
+import base64
+from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
+import html
+import json
+import math
+import os
+import re
+import sqlite3
+import statistics
+import threading
+import time
+from pathlib import Path
+from typing import Any, Callable, Iterator, Mapping, Optional, Sequence
+from urllib.parse import quote_plus
+
+import requests
+
+import Core.config as _cfg
+from Core.graded_cards import canonicalize_grading_company, clean_grade_string, is_card_graded
+from Core.pricing_policy import (
+    calculate_bundle_and_net_profit,
+    calculate_grading_ev_and_roi,
+    calculate_shipping_tier,
+    classify_card_intrinsic_floor,
+    compute_dual_pricing,
+    extract_print_run_int,
+    load_pricing_policy,
+)
+import Core.secret_vault as _vault
+
+__version__ = "0.29.0-beta.1"
+
+# SportsCardsPro is permanently retired from automated batch/inventory pricing in v0.29+
+SPORTSCARDSPRO_RETIRED: bool = True
+
+TTL_TIER_HOT = "3d_hot"
+TTL_TIER_ACTIVE = "7d_active"
+TTL_TIER_STABLE = "30d_stable"
+
+DEFAULT_QUOTA_CONFIGS: dict[str, dict[str, int]] = {
+    "cardsight": {"monthly_limit": 750, "reserve_buffer": 100},
+    "gemini_grounded_search": {"monthly_limit": 5000, "reserve_buffer": 0},
+}
+
+_DB_INIT_LOCK = threading.RLock()
+_CARDSIGHT_RATE_LOCK = threading.Lock()
+_LAST_CARDSIGHT_CALL_TS: float = 0.0
+_EBAY_OAUTH_CACHE: dict[str, Any] = {"token": "", "expires_at": 0.0}
+
+# Multi-word parallel/variation/modifier phrases checked longest-first in Bidirectional Comp Gate
+_MULTIWORD_MODIFIERS: tuple[str, ...] = (
+    "pink holo foil",
+    "pink diamante",
+    "silver diamante",
+    "gold diamante",
+    "rainbow foil",
+    "gold foil",
+    "silver foil",
+    "holo foil",
+    "blue foil",
+    "green foil",
+    "orange foil",
+    "red foil",
+    "purple foil",
+    "black foil",
+    "aqua foil",
+    "golden mirror",
+    "dugout peeks",
+    "true photo",
+    "vintage stock",
+    "independence day",
+    "mother's day",
+    "mothers day",
+    "father's day",
+    "fathers day",
+    "memorial day",
+    "black border",
+    "gold border",
+    "silver portrait",
+    "brooklyn back",
+    "a&g back",
+    "ag back",
+    "no number",
+    "mini framed",
+    "double rip",
+    "triple rip",
+    "boxloader rip",
+    "rip cards",
+    "rip card",
+    "printing plate",
+    "prism refractor",
+    "mojo refractor",
+    "wave refractor",
+    "raywave refractor",
+    "x-fractor",
+    "xfractor",
+    "cracked ice",
+    "red ink",
+    "blue ink",
+    "green ink",
+    "gold ink",
+    "first card",
+)
+
+_SINGLEWORD_MODIFIERS: tuple[str, ...] = (
+    "superfractor",
+    "refractor",
+    "diamante",
+    "prizm",
+    "prism",
+    "foil",
+    "holo",
+    "mojo",
+    "wave",
+    "raywave",
+    "shimmer",
+    "speckle",
+    "sparkle",
+    "sepia",
+    "negative",
+    "camo",
+    "canvas",
+    "acetate",
+    "wood",
+    "metal",
+    "silk",
+    "glossy",
+    "companion",
+    "oversized",
+    "boxloader",
+    "holiday",
+    "mini",
+    "chrome",
+    "autograph",
+    "auto",
+    "signed",
+    "relic",
+    "patch",
+    "memorabilia",
+    "pink",
+    "gold",
+    "blue",
+    "green",
+    "orange",
+    "purple",
+    "red",
+    "black",
+    "aqua",
+    "teal",
+    "magenta",
+    "yellow",
+)
+
+_TEAM_COLOR_FALSE_POSITIVES: tuple[str, ...] = (
+    "red sox",
+    "white sox",
+    "blue jays",
+    "cincinnati reds",
+    "st. louis cardinals",
+    "oakland athletics",
+    "black knights",
+    "green bay",
+    "orangesox",
+)
+
+_GENERIC_SUBSET_STOPWORDS = {
+    "base",
+    "set",
+    "card",
+    "cards",
+    "parallel",
+    "insert",
+    "variation",
+    "var",
+    "sp",
+    "ssp",
+    "topps",
+    "bowman",
+    "baseball",
+    "football",
+    "basketball",
+    "hockey",
+    "allen",
+    "ginter",
+    "series",
+    "update",
+    "the",
+    "and",
+    "of",
+    "in",
+}
+
+_RIP_SUBSET_RE = re.compile(
+    r"\b(?:rip\s+card|rip\s+cards|double\s+rip|triple\s+rip|boxloader\s+rip|mini\s+rip)\b",
+    re.IGNORECASE,
+)
+
+
+def _now_utc() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _now_iso() -> str:
+    return _now_utc().isoformat(timespec="seconds")
+
+
+def _current_month_key(now: Optional[datetime] = None) -> str:
+    return (now or _now_utc()).strftime("%Y-%m")
+
+
+def _clean_str(val: Any) -> str:
+    if val is None:
+        return ""
+    s = str(val).strip()
+    return "" if s.lower() in ("nan", "none", "null", "<na>") else s
+
+
+def _to_float(val: Any, default: float = 0.0) -> float:
+    if val is None or isinstance(val, bool):
+        return default
+    s = _clean_str(val).replace("$", "").replace(",", "")
+    if not s:
+        return default
+    try:
+        num = float(s)
+        return default if (math.isnan(num) or math.isinf(num)) else num
+    except (TypeError, ValueError):
+        return default
+
+
+def _get_field(card: Optional[Mapping[str, Any]], *keys: str, default: str = "") -> str:
+    if not isinstance(card, Mapping):
+        return default
+    for k in keys:
+        if k in card:
+            v = _clean_str(card.get(k))
+            if v:
+                return v
+    return default
+
+
+def normalize_card_input(card: Mapping[str, Any]) -> dict[str, Any]:
+    """Normalizes Inventory.csv and Batch_Inventory_Manifest.csv column aliases into a unified dict."""
+    sku = _get_field(card, "SKU", "sku")
+    set_name = _get_field(card, "Set", "set")
+    subset = _get_field(card, "Subset", "Subset_Parallel", "subset") or "Base"
+    card_number = _get_field(card, "Card Number", "Card_Number", "card_number")
+    player = _get_field(card, "Player", "player")
+    team = _get_field(card, "Team", "team")
+    print_run = _get_field(card, "Print Run", "Print_Run", "print_run")
+    attributes = _get_field(card, "Attributes", "attributes")
+    status = _get_field(card, "Status", "status") or "In Stock"
+    est_grade = _get_field(card, "Est_Grade", "est_grade")
+    est_psa = _get_field(card, "Est_PSA", "est_psa") or est_grade
+    est_bgs = _get_field(card, "Est_BGS", "est_bgs") or est_grade
+    raw_price_in = _get_field(card, "Raw_Price", "Market_Value", "Est_Value")
+    rec_price_in = _get_field(card, "Rec_Sale_Price", "Suggested_List_Price")
+    val_source_in = _get_field(card, "Valuation_Source", "Comp_Source")
+    is_rip, rip_status = detect_rip_card_info(card)
+
+    out = dict(card)
+    out.update(
+        {
+            "SKU": sku,
+            "Set": set_name,
+            "Subset": subset,
+            "Subset_Parallel": subset,
+            "Card Number": card_number,
+            "Card_Number": card_number,
+            "Player": player,
+            "Team": team,
+            "Print Run": print_run,
+            "Print_Run": print_run,
+            "Attributes": attributes,
+            "Status": status,
+            "Est_Grade": est_grade,
+            "Est_PSA": est_psa,
+            "Est_BGS": est_bgs,
+            "Is_Rip_Card": is_rip,
+            "Rip_Status": rip_status,
+        }
+    )
+    if raw_price_in:
+        out.setdefault("Raw_Price", raw_price_in)
+        out.setdefault("Market_Value", raw_price_in)
+        out.setdefault("Est_Value", raw_price_in)
+    if rec_price_in:
+        out.setdefault("Rec_Sale_Price", rec_price_in)
+        out.setdefault("Suggested_List_Price", rec_price_in)
+    if val_source_in:
+        out.setdefault("Valuation_Source", val_source_in)
+        out.setdefault("Comp_Source", val_source_in)
+    return out
+
+
+# ==============================================================================
+# SQLite Cache & Quota Ledger (`PRAGMA journal_mode=WAL; busy_timeout=5000;`)
+# ==============================================================================
+def get_valuation_db_path(db_path: Optional[Path | str] = None) -> Path:
+    if db_path is not None:
+        return Path(db_path)
+    live_base = _cfg.get_live_base_dir()
+    test_vault_env = str(os.environ.get("TABULAS_TEST_VAULT_DIR") or "").strip()
+    if test_vault_env and not _cfg._is_temp_override_path(live_base):
+        return Path(test_vault_env) / "valuation_cache.sqlite3"
+    return live_base / "Cache" / "System" / "valuation_cache.sqlite3"
+
+
+@contextmanager
+def _connect_sqlite(db_path: Optional[Path | str] = None) -> Iterator[sqlite3.Connection]:
+    target = get_valuation_db_path(db_path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(target), timeout=10.0)
+    conn.row_factory = sqlite3.Row
+    try:
+        conn.execute("PRAGMA journal_mode=WAL;")
+        conn.execute("PRAGMA synchronous=NORMAL;")
+        conn.execute("PRAGMA busy_timeout=5000;")
+        _ensure_schema(conn)
+        yield conn
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _ensure_schema(conn: sqlite3.Connection) -> None:
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS valuation_stack_cache (
+            stack_key TEXT PRIMARY KEY,
+            set_name TEXT NOT NULL,
+            subset_name TEXT NOT NULL,
+            card_number TEXT NOT NULL,
+            condition_bucket TEXT NOT NULL,
+            rip_status TEXT NOT NULL,
+            ttl_tier TEXT NOT NULL,
+            ttl_days INTEGER NOT NULL,
+            cached_at TEXT NOT NULL,
+            expires_at TEXT NOT NULL,
+            payload_json TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS card_valuation_audit (
+            sku TEXT PRIMARY KEY,
+            stack_key TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            audit_json TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS api_quota_ledger (
+            provider TEXT NOT NULL,
+            month_key TEXT NOT NULL,
+            used_count INTEGER NOT NULL DEFAULT 0,
+            monthly_limit INTEGER NOT NULL,
+            reserve_buffer INTEGER NOT NULL DEFAULT 0,
+            updated_at TEXT NOT NULL,
+            PRIMARY KEY (provider, month_key)
+        );
+
+        CREATE TABLE IF NOT EXISTS scarcity_sales_anchors (
+            anchor_id TEXT PRIMARY KEY,
+            player_norm TEXT NOT NULL,
+            set_norm TEXT NOT NULL,
+            subset_norm TEXT NOT NULL,
+            print_run INTEGER NOT NULL,
+            market_value REAL NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_scarcity_player ON scarcity_sales_anchors(player_norm);
+        CREATE INDEX IF NOT EXISTS idx_scarcity_set ON scarcity_sales_anchors(set_norm);
+        """
+    )
+
+
+# ==============================================================================
+# Rip Card Gate & Dynamic 3-Tier Cache TTL
+# ==============================================================================
+def detect_rip_card_info(card: Mapping[str, Any]) -> tuple[bool, str]:
+    """
+    Detects whether `card` belongs to a Rip Card subset (`Rip Card`, `Double Rip`, `Boxloader Rip`)
+    and resolves `Rip_Status` (`"Unripped"` default vs `"Ripped"`).
+    Returns `(is_rip_card, rip_status)`.
+    """
+    if not isinstance(card, Mapping):
+        return (False, "")
+    explicit_status = _get_field(card, "Rip_Status", "rip_status")
+    subset = _get_field(card, "Subset", "Subset_Parallel", "subset")
+    attrs = _get_field(card, "Attributes", "attributes")
+    notes = _get_field(card, "Grading_Notes", "Notes", "notes")
+
+    is_rip = bool(_RIP_SUBSET_RE.search(f"{subset} {attrs}"))
+    if explicit_status.lower() in ("unripped", "ripped"):
+        is_rip = True
+
+    if not is_rip:
+        return (False, "")
+
+    if explicit_status.lower() == "ripped":
+        return (True, "Ripped")
+    if explicit_status.lower() == "unripped":
+        return (True, "Unripped")
+
+    combined_notes = f"{subset} {attrs} {notes}"
+    cleaned = re.sub(r"\b(?:un-?ripped|not\s+ripped)\b", " ", combined_notes, flags=re.IGNORECASE)
+    if re.search(r"\b(?:ripped|already\s+ripped|opened|torn)\b", cleaned, re.IGNORECASE):
+        return (True, "Ripped")
+    return (True, "Unripped")
+
+
+def _extract_set_year(set_name: str) -> Optional[int]:
+    m = re.search(r"\b(19\d{2}|20\d{2})\b", str(set_name or ""))
+    return int(m.group(1)) if m else None
+
+
+def classify_cache_ttl_tier(
+    card: Mapping[str, Any],
+    market_value: float = 0.0,
+    policy: Optional[Mapping[str, Any]] = None,
+) -> tuple[str, int]:
+    """
+    Assigns one of the 3 dynamic cache TTL tiers `(tier_id, ttl_days)`:
+    - `("3d_hot", 3)`: Current-year (`2026`) Rookies / 1st Bowman, Serial Numbered, Autographs,
+      Relics/Memorabilia, Rip Cards, OR cards currently marked `Status == "Listed"`.
+    - `("7d_active", 7)`: Cards with `Market_Value >= $5.00`, Parallels, and Graded Slabs.
+    - `("30d_stable", 30)`: Unlisted `[Base]` commons and standard inserts `< $5.00`.
+    """
+    pol = policy if isinstance(policy, Mapping) else load_pricing_policy()
+    ttl_cfg = pol.get("cache_ttl", {})
+    hot_days = max(int(ttl_cfg.get("hot_days", 3) or 3), 1)
+    active_days = max(int(ttl_cfg.get("active_days", 7) or 7), 1)
+    stable_days = max(int(ttl_cfg.get("stable_days", 30) or 30), 1)
+    active_val_thresh = _to_float(ttl_cfg.get("active_value_threshold"), 5.00)
+    current_year = int(ttl_cfg.get("current_release_year", 2026) or 2026)
+
+    set_name = _get_field(card, "Set", "set")
+    subset = _get_field(card, "Subset", "Subset_Parallel", "subset")
+    attrs = _get_field(card, "Attributes", "attributes")
+    status = _get_field(card, "Status", "status").lower()
+    sub_attr = f"{subset} {attrs}"
+
+    is_rip, _ = detect_rip_card_info(card)
+    pr_int = extract_print_run_int(card)
+    set_year = _extract_set_year(set_name)
+
+    is_listed = status in ("listed", "active", "listed on collx", "listed on ebay")
+    is_numbered = (pr_int is not None and pr_int > 0) or bool(re.search(r"\bSN\b", attrs))
+    is_auto = bool(re.search(r"\b(?:auto|autograph|autographed|au|signed)\b", sub_attr, re.IGNORECASE))
+    is_relic = bool(re.search(r"\b(?:relic|patch|memorabilia|mem|rel|swatch|jersey)\b", sub_attr, re.IGNORECASE))
+    is_rc_or_1st = bool(re.search(r"\b(?:rc|rookie|1st\s+bowman|bowman\s+1st)\b", sub_attr, re.IGNORECASE))
+
+    if (
+        is_listed
+        or is_rip
+        or is_numbered
+        or is_auto
+        or is_relic
+        or (set_year == current_year and is_rc_or_1st)
+    ):
+        return (TTL_TIER_HOT, hot_days)
+
+    val = max(_to_float(market_value, 0.0), _to_float(_get_field(card, "Market_Value", "Raw_Price", "Est_Value"), 0.0))
+    intrinsic_tier, _ = classify_card_intrinsic_floor(card, policy=pol)
+    if is_card_graded(card) or val >= active_val_thresh or intrinsic_tier == "parallel":
+        return (TTL_TIER_ACTIVE, active_days)
+
+    return (TTL_TIER_STABLE, stable_days)
+
+
+def build_condition_bucket(card: Mapping[str, Any]) -> str:
+    if is_card_graded(card):
+        comp = canonicalize_grading_company(_get_field(card, "Grading_Company")) or "OTHER"
+        grade = clean_grade_string(_get_field(card, "Graded_Grade"), company=comp) or "AUTH"
+        return f"GRADED:{comp}:{grade}"
+    est_raw = _get_field(card, "Est_Grade", "Est_PSA")
+    if est_raw:
+        g = _to_float(est_raw, 8.5)
+        if g < 6.0:
+            return "RAW_VG_EX"
+    return "RAW_NM_MT"
+
+
+def build_stack_cache_key(card: Mapping[str, Any]) -> str:
+    """
+    Normalized stack key `(Set, Subset_Parallel, Card_Number, Condition_Bucket, Rip_Status)`
+    so 10 copies of the same card in a batch share 1 valuation lookup.
+    """
+    set_norm = _cfg.norm(_get_field(card, "Set", "set"))
+    sub_raw = _get_field(card, "Subset", "Subset_Parallel", "subset").strip("[] ") or "Base"
+    sub_norm = _cfg.norm(sub_raw) or "BASE"
+    num_norm = re.sub(r"[^A-Z0-9-]", "", _get_field(card, "Card Number", "Card_Number", "card_number").upper())
+    cond_bucket = build_condition_bucket(card)
+    is_rip, rip_status = detect_rip_card_info(card)
+    rip_norm = rip_status.upper() if is_rip else "NA"
+    return f"{set_norm}|{sub_norm}|{num_norm}|{cond_bucket}|{rip_norm}"
+
+
+# ==============================================================================
+# Strict Bidirectional Comp Gate (Item-Price Only + MAD Trimming + 2x Recency)
+# ==============================================================================
+def _title_case_modifier(phrase: str) -> str:
+    special = {
+        "x-fractor": "X-Fractor",
+        "xfractor": "X-Fractor",
+        "a&g back": "A&G Back",
+        "ag back": "A&G Back",
+        "1/1": "1/1",
+    }
+    low = phrase.lower()
+    if low in special:
+        return special[low]
+    return " ".join(w.capitalize() for w in low.split())
+
+
+def _extract_serial_denom_from_title(title: str) -> Optional[int]:
+    # Check explicit 1/1 first (avoiding calendar dates like 1/1/2026)
+    if re.search(r"(?:^|\s|#|\[|\()1\s*/\s*1(?:\b|\]|\))(?!/\d)", title):
+        return 1
+    # Match `#05/10`, `5/10`, `/399` not followed by `/YYYY`
+    for m in re.finditer(r"(?:^|\s|#|\[|\()(?:(\d{1,4})\s*/\s*(\d{1,4})|/(\d{1,4}))(?:\b|\]|\))(?!/\d)", title):
+        num_s, den_s, slash_only = m.group(1), m.group(2), m.group(3)
+        if slash_only:
+            d = int(slash_only)
+            if 1 <= d <= 9999 and d not in (2024, 2025, 2026, 2027):
+                return d
+        elif num_s and den_s:
+            n, d = int(num_s), int(den_s)
+            # Filter out year ranges like 2025/26 or fractional sizes like 1/2
+            if n >= 1900 or (n == 1 and d in (2, 4) and "1/1" not in m.group(0)):
+                continue
+            if 1 <= n <= d <= 9999:
+                return d
+    return None
+
+
+def _extract_modifiers_in_text(text: str, *, ignore_names: Sequence[str] = ()) -> list[str]:
+    work = f" {text.lower()} "
+    for fp in _TEAM_COLOR_FALSE_POSITIVES:
+        work = work.replace(fp, " ")
+    for name in ignore_names:
+        clean_n = _clean_str(name).lower()
+        if len(clean_n) >= 3:
+            work = re.sub(rf"\b{re.escape(clean_n)}\b", " ", work)
+
+    found: list[str] = []
+    consumed = work
+    for phrase in _MULTIWORD_MODIFIERS:
+        pat = rf"\b{re.escape(phrase)}\b"
+        if re.search(pat, consumed):
+            found.append(phrase)
+            consumed = re.sub(pat, " ", consumed)
+
+    for word in _SINGLEWORD_MODIFIERS:
+        if word == "mini" and re.search(r"\bno\s+mini\b", work):
+            continue
+        pat = rf"\b{re.escape(word)}\b"
+        if re.search(pat, consumed):
+            found.append(word)
+            consumed = re.sub(pat, " ", consumed)
+    return found
+
+
+def _modifier_covered_by_target(mod: str, target_text_low: str) -> bool:
+    mod_low = mod.lower()
+    if mod_low in target_text_low:
+        return True
+    synonyms = (
+        {"auto", "autograph", "signed"},
+        {"prizm", "prism"},
+        {"x-fractor", "xfractor"},
+        {"a&g back", "ag back"},
+        {"mother's day", "mothers day"},
+        {"father's day", "fathers day"},
+        {"relic", "patch", "memorabilia"},
+        {"rip card", "rip cards", "double rip", "triple rip", "boxloader rip"},
+    )
+    for group in synonyms:
+        if mod_low in group and any(g in target_text_low for g in group):
+            return True
+    # Note: composite modifiers like "pink diamante" are NOT covered by "pink holo foil"!
+    if " " in mod_low:
+        return all(tok in target_text_low for tok in mod_low.split())
+    return False
+
+
+def _parse_sale_days_ago(sale_date_str: str, reference_now: Optional[datetime] = None) -> Optional[int]:
+    raw = _clean_str(sale_date_str)
+    if not raw:
+        return None
+    now = reference_now or _now_utc()
+    cleaned = raw.replace("Sold ", "").replace("sold ", "").strip()
+    if cleaned.endswith("Z"):
+        cleaned = cleaned[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(cleaned)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return max(int((now - dt).total_seconds() // 86400), 0)
+    except Exception:
+        pass
+    for fmt in ("%Y-%m-%d", "%b %d, %Y", "%B %d, %Y", "%d %b %Y", "%m/%d/%Y"):
+        try:
+            dt = datetime.strptime(cleaned[:20].strip(), fmt).replace(tzinfo=timezone.utc)
+            return max(int((now - dt).total_seconds() // 86400), 0)
+        except Exception:
+            continue
+    return None
+
+
+def evaluate_comp_candidate(
+    card: Mapping[str, Any],
+    listing: Mapping[str, Any],
+    *,
+    reference_now: Optional[datetime] = None,
+) -> dict[str, Any]:
+    """
+    Strict Bidirectional Comp Gate (Item-Price Only):
+    Validates a candidate sold/active listing against `card` and returns exact veto reason when rejected.
+    """
+    norm_card = normalize_card_input(card)
+    title = _clean_str(listing.get("title") or listing.get("name"))
+    item_price = _to_float(listing.get("item_price", listing.get("price")), -1.0)
+    shipping_price = max(_to_float(listing.get("shipping_price", listing.get("shipping")), 0.0), 0.0)
+    sale_date = _clean_str(listing.get("sale_date") or listing.get("sold_date") or listing.get("date"))
+    url = _clean_str(listing.get("url") or listing.get("link"))
+
+    days_ago = _parse_sale_days_ago(sale_date, reference_now=reference_now)
+    recency_weight = 2.0 if (days_ago is not None and days_ago <= 30) else 1.0
+
+    def _reject(reason: str) -> dict[str, Any]:
+        return {
+            "accepted": False,
+            "veto_reason": reason,
+            "title": title,
+            "item_price": round(max(item_price, 0.0), 2),
+            "shipping_price": round(shipping_price, 2),
+            "sale_date": sale_date,
+            "days_ago": days_ago,
+            "recency_weight": recency_weight,
+            "url": url,
+        }
+
+    if not title:
+        return _reject("Vetoed: Empty Title")
+    if item_price <= 0.0:
+        return _reject("Vetoed: Invalid Price")
+
+    # 1. Junk / Multi-card / Lot / Break / Digital / Reprint Veto
+    if re.search(r"\b(?:you\s+pick|u\s+pick|pick\s+your|choose\s+your)\b", title, re.I):
+        return _reject("Vetoed: Pick Your Card")
+    if re.search(r"\b(?:complete\s+your\s+set|finish\s+your\s+set|build\s+your\s+set)\b", title, re.I):
+        return _reject("Vetoed: Complete Your Set")
+    if re.search(r"\b(?:lot|lots|bundle|team\s+set|starter\s+set|player\s+break|box\s+break|case\s+break|set\s+break|break)\b", title, re.I):
+        return _reject("Vetoed: Lot / Break")
+    if re.search(r"\b(?:digital|bunt|nft)\b", title, re.I):
+        return _reject("Vetoed: Digital / Bunt")
+    if re.search(r"\b(?:reprint|rp|custom|novelty)\b", title, re.I):
+        return _reject("Vetoed: Reprint / Custom")
+    if re.search(r"\b(?:hobby\s+box|blaster\s+box|jumbo\s+box|mega\s+box|hanger\s+box|sealed\s+box|sealed\s+case|factory\s+set|\bcase\b|\bbox\b)\b", title, re.I):
+        if not re.search(r"\bboxloader\b", title, re.I):
+            return _reject("Vetoed: Box / Case")
+
+    # 2. Raw vs Graded Slab Gate
+    card_graded = is_card_graded(norm_card)
+    slab_match = re.search(
+        r"\b(PSA|BGS|BECKETT|SGC|CGC|CSG)\s*(?:GEM\s*(?:MT|MINT)\s*|MINT\s*|PRISTINE\s*)?(10|9\.5|9|8\.5|8|7\.5|7|6|5|4|3|2|1|AUTH(?:ENTIC)?)\b",
+        title,
+        re.I,
+    )
+    if not card_graded:
+        if slab_match or re.search(r"\b(?:psa\s+graded|bgs\s+graded|sgc\s+graded|slabbed)\b", title, re.I):
+            return _reject("Vetoed: Graded Slab on Raw")
+        # Shipping-gouge veto on <$15 raw singles
+        if item_price < 15.00 and shipping_price > 6.50 and shipping_price > (2.0 * item_price):
+            return _reject("Vetoed: Shipping Gouge")
+    else:
+        target_comp = canonicalize_grading_company(_get_field(norm_card, "Grading_Company")).upper()
+        target_grade = clean_grade_string(_get_field(norm_card, "Graded_Grade"), company=target_comp)
+        if not slab_match:
+            return _reject("Vetoed: Raw on Graded Slab")
+        found_comp = canonicalize_grading_company(slab_match.group(1)).upper()
+        found_grade = clean_grade_string(slab_match.group(2), company=found_comp)
+        if (target_comp and found_comp != target_comp) or (target_grade and found_grade != target_grade):
+            return _reject(f"Vetoed: Slab Mismatch ({found_comp} {found_grade})")
+
+    # 3. Rip Card Gate (Unripped vs Ripped)
+    is_rip, rip_status = detect_rip_card_info(norm_card)
+    if is_rip:
+        has_unripped = bool(re.search(r"\b(?:un-?ripped|not\s+ripped|unopened|factory\s+sealed)\b", title, re.I))
+        scrubbed_rip = re.sub(r"\b(?:un-?ripped|not\s+ripped)\b", " ", title, flags=re.I)
+        has_ripped = bool(re.search(r"\b(?:ripped|already\s+ripped|opened|torn|empty|no\s+mini)\b", scrubbed_rip, re.I))
+        if rip_status == "Unripped" and has_ripped:
+            return _reject("Vetoed: Ripped")
+        if rip_status == "Ripped":
+            if has_unripped or not has_ripped:
+                return _reject("Vetoed: Unripped")
+
+    # 4. Year & Player Verification
+    target_year = _extract_set_year(norm_card["Set"])
+    title_years = [int(y) for y in re.findall(r"\b(19\d{2}|20\d{2})\b", title)]
+    if target_year and title_years and target_year not in title_years:
+        return _reject(f"Vetoed: Wrong Year ({title_years[0]})")
+
+    player = norm_card["Player"]
+    player_tokens = [
+        t for t in re.findall(r"[A-Za-z]{3,}", _cfg.strip_accents(player).lower())
+        if t not in ("jr", "sr", "iii", "ii", "iv", "the")
+    ]
+    if player_tokens:
+        title_norm_ascii = _cfg.strip_accents(title).lower()
+        if not any(tok in title_norm_ascii for tok in player_tokens):
+            return _reject("Vetoed: Wrong Player")
+
+    # 5. Card Number Lock (e.g., #CDVA-CCA vetoes base #59)
+    target_num = norm_card["Card_Number"].lstrip("#").strip()
+    if target_num:
+        target_num_clean = re.sub(r"[^A-Z0-9]", "", target_num.upper())
+        # Strip standalone serial fractions (`#5/10`, `05/10`) without eating hyphenated card numbers (`#RIP-15 /99`)
+        title_no_serial = re.sub(r"(?<![A-Za-z0-9-])#?\d{1,4}/\d{1,4}\b", " ", title)
+        hash_tokens = re.findall(r"#\s*([A-Za-z0-9]+(?:-[A-Za-z0-9]+)*)", title_no_serial)
+        if hash_tokens:
+            matched_hash = any(
+                re.sub(r"[^A-Z0-9]", "", ht.upper()).lstrip("0") == target_num_clean.lstrip("0")
+                or re.sub(r"[^A-Z0-9]", "", ht.upper()) == target_num_clean
+                for ht in hash_tokens
+            )
+            if not matched_hash:
+                return _reject(f"Vetoed: Wrong Card #{hash_tokens[0]}")
+        elif "-" in target_num or re.search(r"[A-Za-z]", target_num):
+            # Alphanumeric insert/autograph card number (like CDVA-CCA): require either card code or subset words
+            title_alnum = re.sub(r"[^A-Z0-9]", "", title.upper())
+            sub_words = [
+                w for w in re.findall(r"[a-z]{4,}", norm_card["Subset"].lower())
+                if w not in _GENERIC_SUBSET_STOPWORDS and w not in ("autograph", "autographs")
+            ]
+            has_code = target_num_clean in title_alnum
+            has_sub = bool(sub_words) and all(w in title.lower() for w in sub_words[:2])
+            if not has_code and not has_sub:
+                return _reject(f"Vetoed: Missing Card #{target_num}")
+
+    # 6. Bidirectional Serial & Parallel / Subset Lock
+    subset = norm_card["Subset"].strip("[] ")
+    attrs = norm_card["Attributes"]
+    set_low = norm_card["Set"].lower()
+    target_descriptor = f"{subset} {attrs}".lower()
+    is_base = subset.lower() in ("", "base", "base set") and not re.search(
+        r"\b(?:auto|autograph|relic|patch|memorabilia|sn)\b", attrs, re.I
+    ) and extract_print_run_int(norm_card) is None
+
+    ignore_names = player_tokens + ([norm_card["Team"]] if norm_card["Team"] else [])
+    raw_listing_mods = _extract_modifiers_in_text(title, ignore_names=ignore_names)
+    # Exclude product-line words that belong to the Set name itself (e.g. "Chrome" in "2026 Topps Chrome")
+    listing_mods = [
+        m for m in raw_listing_mods
+        if not (m in ("chrome", "holiday", "finest", "prizm") and re.search(rf"\b{re.escape(m)}\b", set_low))
+    ]
+    listing_pr = _extract_serial_denom_from_title(title)
+    target_pr = extract_print_run_int(norm_card)
+
+    # Specific Red Ink + 1/1 combined check for crisp audit reasons
+    if "red ink" in listing_mods and "red ink" not in target_descriptor:
+        if listing_pr == 1:
+            return _reject("Vetoed: Red Ink 1/1")
+        return _reject("Vetoed: Red Ink")
+
+    if is_base:
+        if listing_mods:
+            return _reject(f"Vetoed: Parallel on Base ({_title_case_modifier(listing_mods[0])})")
+        if listing_pr is not None:
+            return _reject(f"Vetoed: Serial /{listing_pr} on Base")
+    else:
+        # Reject conflicting parallel/color/finish modifiers not present on target card
+        for mod in listing_mods:
+            if not _modifier_covered_by_target(mod, target_descriptor):
+                return _reject(f"Vetoed: {_title_case_modifier(mod)}")
+
+        # Reject conflicting serial print runs (e.g., 1/1 on /10, or /399 on unnumbered Pink Holo Foil)
+        if target_pr is not None:
+            if listing_pr is not None and listing_pr != target_pr:
+                if listing_pr == 1:
+                    return _reject("Vetoed: 1/1 Mismatch")
+                return _reject(f"Vetoed: Serial /{listing_pr}")
+        else:
+            if listing_pr is not None:
+                return _reject(f"Vetoed: Serial /{listing_pr}")
+
+        # Ensure listing actually mentions the target parallel/subset (veto plain Base listings!)
+        target_mods = _extract_modifiers_in_text(f"{subset} {attrs}")
+        if target_mods:
+            # Require primary distinguishing modifiers (e.g. "pink" and ("holo" or "foil"))
+            matched_any = [tm for tm in target_mods if _modifier_covered_by_target(tm, title.lower())]
+            required_colors = [
+                c for c in ("pink", "gold", "blue", "green", "orange", "purple", "red", "black", "aqua", "teal", "sepia", "negative", "camo", "diamante", "golden mirror", "dugout peeks", "mini")
+                if c in " ".join(target_mods)
+            ]
+            for rc in required_colors:
+                if rc not in title.lower():
+                    return _reject(f"Vetoed: Missing Parallel ({subset})")
+            if not matched_any:
+                return _reject(f"Vetoed: Missing Parallel ({subset})")
+        else:
+            # Named insert without standard parallel keyword (e.g. "Rookie Design Variation")
+            sub_tokens = [
+                w for w in re.findall(r"[a-z0-9]{3,}", subset.lower())
+                if w not in _GENERIC_SUBSET_STOPWORDS
+            ]
+            if sub_tokens and not any(w in title.lower() for w in sub_tokens):
+                if not (target_num and target_num.lower() in title.lower() and "-" in target_num):
+                    return _reject(f"Vetoed: Missing Subset ({subset})")
+
+    return {
+        "accepted": True,
+        "veto_reason": None,
+        "title": title,
+        "item_price": round(item_price, 2),
+        "shipping_price": round(shipping_price, 2),
+        "sale_date": sale_date,
+        "days_ago": days_ago,
+        "recency_weight": recency_weight,
+        "url": url,
+    }
+
+
+def filter_and_trim_comps(
+    card: Mapping[str, Any],
+    candidates: Sequence[Mapping[str, Any]],
+    *,
+    reference_now: Optional[datetime] = None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """
+    Runs `evaluate_comp_candidate` across `candidates` and applies MAD/IQR price-outlier trimming
+    when `n >= 4` accepted comps exist. Returns `(accepted_comps, vetoed_comps)`.
+    """
+    prelim_accepted: list[dict[str, Any]] = []
+    vetoed: list[dict[str, Any]] = []
+
+    for cand in candidates:
+        if not isinstance(cand, Mapping):
+            continue
+        evaluated = evaluate_comp_candidate(card, cand, reference_now=reference_now)
+        if evaluated["accepted"]:
+            prelim_accepted.append(evaluated)
+        else:
+            vetoed.append(evaluated)
+
+    if len(prelim_accepted) < 4:
+        return (prelim_accepted, vetoed)
+
+    prices = sorted(c["item_price"] for c in prelim_accepted)
+    med = statistics.median(prices)
+    abs_devs = [abs(p - med) for p in prices]
+    mad = statistics.median(abs_devs)
+
+    n = len(prices)
+    q1 = prices[max(int(0.25 * (n - 1)), 0)]
+    q3 = prices[min(int(math.ceil(0.75 * (n - 1))), n - 1)]
+    iqr = max(q3 - q1, 0.0)
+
+    if mad > 0.0:
+        low_fence = max(0.05, min(med - (3.5 * mad / 0.6745), q1 - 2.5 * iqr if iqr > 0 else med * 0.25))
+        high_fence = max(med + (3.5 * mad / 0.6745), q3 + 2.5 * iqr if iqr > 0 else med * 3.0)
+    elif iqr > 0.0:
+        low_fence = max(0.05, q1 - 2.5 * iqr)
+        high_fence = q3 + 2.5 * iqr
+    else:
+        low_fence = max(0.05, med * 0.25)
+        high_fence = max(med * 3.0, med + 2.00)
+
+    trimmed_accepted: list[dict[str, Any]] = []
+    for comp in prelim_accepted:
+        p = comp["item_price"]
+        if p < low_fence or p > high_fence:
+            outlier = dict(comp)
+            outlier["accepted"] = False
+            outlier["veto_reason"] = "Vetoed: MAD Price Outlier"
+            vetoed.append(outlier)
+        else:
+            trimmed_accepted.append(comp)
+
+    # Safety: never trim away everything if distribution was bimodal
+    if not trimmed_accepted:
+        return (prelim_accepted, [v for v in vetoed if v.get("veto_reason") != "Vetoed: MAD Price Outlier"])
+    return (trimmed_accepted, vetoed)
+
+
+# ==============================================================================
+# Quota Governor (CardSightAI 750/mo + 100 Buffer & Gemini 5,000/mo)
+# ==============================================================================
+def get_quota_status(
+    db_path: Optional[Path | str] = None,
+    *,
+    month_key: Optional[str] = None,
+) -> dict[str, Any]:
+    """Returns monthly API quota usage and reserve buffer status from `valuation_cache.sqlite3`."""
+    m_key = month_key or _current_month_key()
+    out: dict[str, Any] = {"month_key": m_key}
+
+    with _connect_sqlite(db_path) as conn:
+        for provider, defaults in DEFAULT_QUOTA_CONFIGS.items():
+            row = conn.execute(
+                "SELECT used_count, monthly_limit, reserve_buffer, updated_at FROM api_quota_ledger WHERE provider = ? AND month_key = ?",
+                (provider, m_key),
+            ).fetchone()
+            used = int(row["used_count"]) if row else 0
+            limit = int(row["monthly_limit"]) if row else int(defaults["monthly_limit"])
+            reserve = int(row["reserve_buffer"]) if row else int(defaults["reserve_buffer"])
+            remaining = max(limit - used, 0)
+            out[provider] = {
+                "provider": provider,
+                "month_key": m_key,
+                "used": used,
+                "limit": limit,
+                "remaining": remaining,
+                "reserve_buffer": reserve,
+                "in_reserve": remaining <= reserve,
+                "exhausted": remaining <= 0,
+                "pct_used": round((used / max(limit, 1)) * 100.0, 2),
+                "updated_at": row["updated_at"] if row else None,
+            }
+    return out
+
+
+def increment_quota_usage(
+    provider: str,
+    count: int = 1,
+    *,
+    monthly_limit: Optional[int] = None,
+    reserve_buffer: Optional[int] = None,
+    db_path: Optional[Path | str] = None,
+    month_key: Optional[str] = None,
+) -> dict[str, Any]:
+    """Atomically increments monthly API call usage for `provider`."""
+    m_key = month_key or _current_month_key()
+    defaults = DEFAULT_QUOTA_CONFIGS.get(provider, {"monthly_limit": 1000, "reserve_buffer": 0})
+    lim = int(monthly_limit if monthly_limit is not None else defaults["monthly_limit"])
+    buf = int(reserve_buffer if reserve_buffer is not None else defaults["reserve_buffer"])
+    inc = max(int(count), 0)
+    now_s = _now_iso()
+
+    with _connect_sqlite(db_path) as conn:
+        conn.execute(
+            """
+            INSERT INTO api_quota_ledger (provider, month_key, used_count, monthly_limit, reserve_buffer, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT(provider, month_key) DO UPDATE SET
+                used_count = api_quota_ledger.used_count + excluded.used_count,
+                monthly_limit = COALESCE(?, api_quota_ledger.monthly_limit),
+                reserve_buffer = COALESCE(?, api_quota_ledger.reserve_buffer),
+                updated_at = excluded.updated_at
+            """,
+            (provider, m_key, inc, lim, buf, now_s, monthly_limit, reserve_buffer),
+        )
+    return get_quota_status(db_path=db_path, month_key=m_key)[provider]
+
+
+def can_spend_cardsight_quota(
+    card: Optional[Mapping[str, Any]] = None,
+    *,
+    is_bulk: bool = False,
+    explicit_high_value: bool = False,
+    db_path: Optional[Path | str] = None,
+    month_key: Optional[str] = None,
+) -> tuple[bool, str]:
+    """
+    Strategic CardSightAI `750/mo` Quota Governor:
+    - Never burns single calls on common `[Base]` cards.
+    - When `remaining <= reserve_buffer` (`100`), reserves strictly for explicit high-value or `pricing.bulk` calls.
+    """
+    q = get_quota_status(db_path=db_path, month_key=month_key)["cardsight"]
+    if q["remaining"] <= 0:
+        return (False, "CardSightAI monthly quota exhausted (0 remaining).")
+
+    if not is_bulk and not explicit_high_value and isinstance(card, Mapping):
+        tier, _ = classify_card_intrinsic_floor(card)
+        if tier == "base_common":
+            return (False, "Common base card blocked from burning single-card CardSightAI quota.")
+
+    if q["in_reserve"] and not (is_bulk or explicit_high_value):
+        return (
+            False,
+            f"CardSightAI quota in reserve buffer ({q['remaining']} <= {q['reserve_buffer']}); reserved for bulk/high-value calls.",
+        )
+
+    return (True, "allowed")
+
+
+# ==============================================================================
+# Source Waterfall Adapters (130point/eBay Sold, eBay Browse OAuth2, CardSightAI, Tier 4 Model)
+# ==============================================================================
+def build_comp_search_query(card: Mapping[str, Any]) -> str:
+    norm_card = normalize_card_input(card)
+    parts: list[str] = []
+    if norm_card["Set"]:
+        parts.append(norm_card["Set"])
+    if norm_card["Player"]:
+        parts.append(norm_card["Player"])
+    if norm_card["Card_Number"]:
+        parts.append(f"#{norm_card['Card_Number'].lstrip('#')}")
+    subset = norm_card["Subset"].strip("[] ")
+    if subset and subset.lower() not in ("base", "base set"):
+        parts.append(subset)
+    pr = extract_print_run_int(norm_card)
+    if pr:
+        parts.append("1/1" if pr == 1 else f"/{pr}")
+    if norm_card["Is_Rip_Card"] and norm_card["Rip_Status"]:
+        parts.append(norm_card["Rip_Status"])
+    if is_card_graded(norm_card):
+        comp = canonicalize_grading_company(_get_field(norm_card, "Grading_Company"))
+        grade = clean_grade_string(_get_field(norm_card, "Graded_Grade"), company=comp)
+        if comp and grade:
+            parts.append(f"{comp} {grade}")
+    return " ".join(parts).strip()
+
+
+def _parse_sold_html_snippets(raw_html: str) -> list[dict[str, Any]]:
+    """Extracts listing title, pure item price, shipping price, sale date, and URL from 130point / eBay sold HTML."""
+    if not raw_html:
+        return []
+    listings: list[dict[str, Any]] = []
+    # 1. Try 130point table rows (`<tr ...>...</tr>`) or eBay `s-item` blocks
+    blocks = re.findall(
+        r"(<li[^>]*class=[\"'][^\"']*s-item[^\"']*[\"'][\s\S]*?</li>|<tr[^>]*>[\s\S]*?</tr>)",
+        raw_html,
+        flags=re.IGNORECASE,
+    )
+    for blk in blocks:
+        t_m = re.search(
+            r"(?:class=[\"'][^\"']*s-item__title[^\"']*[\"'][^>]*>|<a[^>]*href=[\"']https?://(?:www\.)?ebay\.com/itm/[^\"']+[\"'][^>]*>)([\s\S]*?)</(?:div|span|h3|a)>",
+            blk,
+            re.I,
+        )
+        if not t_m:
+            continue
+        title = re.sub(r"<[^>]+>", " ", html.unescape(t_m.group(1)))
+        title = re.sub(r"\s+", " ", title).replace("Shop on eBay", "").strip()
+        if not title or title.lower() == "shop on ebay":
+            continue
+
+        # Prefer accepted best offer price if 130point annotates it, else sold item price
+        bo_m = re.search(r"(?:Best\s+Offer\s+Accepted|Accepted\s+Offer|Sale\s+Price)[^$0-9]{0,30}\$\s*([0-9,]+(?:\.[0-9]{2})?)", blk, re.I)
+        pr_m = bo_m or re.search(r"\$\s*([0-9,]+(?:\.[0-9]{2})?)", blk)
+        if not pr_m:
+            continue
+        item_price = _to_float(pr_m.group(1), 0.0)
+        if item_price <= 0.0:
+            continue
+
+        ship_m = re.search(r"\+\s*\$\s*([0-9,]+(?:\.[0-9]{2})?)\s*(?:shipping|delivery|postage)", blk, re.I)
+        ship_price = _to_float(ship_m.group(1), 0.0) if ship_m else 0.0
+
+        url_m = re.search(r"href=[\"'](https?://(?:www\.)?ebay\.com/itm/[^\"'?]+)", blk, re.I)
+        date_m = re.search(r"(?:Sold|Date)[:\s]*([A-Za-z]{3,9}\s+\d{1,2},\s+\d{4}|\d{4}-\d{2}-\d{2})", blk, re.I)
+
+        listings.append(
+            {
+                "title": title,
+                "item_price": item_price,
+                "shipping_price": ship_price,
+                "sale_date": date_m.group(1) if date_m else "",
+                "url": url_m.group(1) if url_m else "",
+            }
+        )
+    return listings
+
+
+def _select_proxy_dict() -> Optional[dict[str, str]]:
+    try:
+        settings = _cfg.load_scraper_settings()
+        pool = settings.get("scraper_proxy_pool") or []
+        if pool:
+            first = str(pool[0]).strip()
+            if first:
+                return {"http": first, "https": first}
+    except Exception:
+        pass
+    return None
+
+
+def _is_isolated_no_network_mode(transport: Optional[Callable[..., Any]]) -> bool:
+    """Blocks live external HTTP requests when running inside an isolated test vault without a mock transport."""
+    return transport is None and bool(str(os.environ.get("TABULAS_TEST_VAULT_DIR") or "").strip())
+
+
+def fetch_tier1_sold_listings(
+    card: Mapping[str, Any],
+    *,
+    transport: Optional[Callable[..., Any]] = None,
+) -> list[dict[str, Any]]:
+    """Tier 1: 130point / eBay Sold completed listings fetcher with injectable `transport`."""
+    if _is_isolated_no_network_mode(transport):
+        return []
+
+    query = build_comp_search_query(card)
+    req = {
+        "source": "130point",
+        "method": "POST",
+        "url": "https://back.130point.com/sales/",
+        "query": query,
+        "card": normalize_card_input(card),
+        "data": {"query": query, "type": "2", "subcat": "-1"},
+    }
+    if transport is not None:
+        resp = transport(req)
+        if isinstance(resp, list):
+            return [dict(x) for x in resp if isinstance(x, Mapping)]
+        if isinstance(resp, Mapping):
+            for k in ("listings", "sales", "items", "results"):
+                if isinstance(resp.get(k), list):
+                    return [dict(x) for x in resp[k] if isinstance(x, Mapping)]
+            if isinstance(resp.get("html"), str):
+                return _parse_sold_html_snippets(resp["html"])
+        return []
+
+    proxies = _select_proxy_dict()
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+        "Accept": "text/html,application/json,*/*;q=0.8",
+    }
+    try:
+        r = requests.post(req["url"], data=req["data"], headers=headers, proxies=proxies, timeout=10.0)
+        if r.status_code == 200 and r.text:
+            parsed = _parse_sold_html_snippets(r.text)
+            if parsed:
+                return parsed
+    except Exception:
+        pass
+
+    try:
+        ebay_url = f"https://www.ebay.com/sch/i.html?_nkw={quote_plus(query)}&LH_Sold=1&LH_Complete=1&_ipg=60"
+        r2 = requests.get(ebay_url, headers=headers, proxies=proxies, timeout=10.0)
+        if r2.status_code == 200 and r2.text:
+            return _parse_sold_html_snippets(r2.text)
+    except Exception:
+        pass
+    return []
+
+
+def fetch_tier2_ebay_browse_floor(
+    card: Mapping[str, Any],
+    *,
+    transport: Optional[Callable[..., Any]] = None,
+) -> dict[str, Any]:
+    """
+    Tier 2: Official eBay Browse API (`OAuth2 client_credentials`) active BIN floor & supply count.
+    Activates automatically when `EBAY_CLIENT_ID` and `EBAY_CLIENT_SECRET` exist in `secret_vault`.
+    """
+    cid = _vault.get_secret("EBAY_CLIENT_ID")
+    csec = _vault.get_secret("EBAY_CLIENT_SECRET")
+    if not cid or not csec:
+        return {"configured": False, "active_bin_floor": None, "active_bin_count": 0}
+    if _is_isolated_no_network_mode(transport):
+        return {"configured": True, "active_bin_floor": None, "active_bin_count": 0}
+
+    query = build_comp_search_query(card)
+    if transport is not None:
+        resp = transport(
+            {
+                "source": "ebay_browse",
+                "method": "GET",
+                "url": "https://api.ebay.com/buy/browse/v1/item_summary/search",
+                "query": query,
+                "card": normalize_card_input(card),
+            }
+        )
+        items = []
+        if isinstance(resp, Mapping):
+            items = resp.get("itemSummaries") or resp.get("items") or resp.get("listings") or []
+        elif isinstance(resp, list):
+            items = resp
+    else:
+        now_ts = time.time()
+        access_token = _EBAY_OAUTH_CACHE.get("token", "")
+        if not access_token or now_ts >= float(_EBAY_OAUTH_CACHE.get("expires_at", 0.0)):
+            basic_raw = f"{cid.reveal()}:{csec.reveal()}".encode("utf-8")
+            basic_b64 = base64.b64encode(basic_raw).decode("ascii")
+            try:
+                tok_resp = requests.post(
+                    "https://api.ebay.com/identity/v1/oauth2/token",
+                    headers={
+                        "Authorization": f"Basic {basic_b64}",
+                        "Content-Type": "application/x-www-form-urlencoded",
+                    },
+                    data={"grant_type": "client_credentials", "scope": "https://api.ebay.com/oauth/api_scope"},
+                    timeout=10.0,
+                )
+                if tok_resp.status_code != 200:
+                    return {"configured": True, "active_bin_floor": None, "active_bin_count": 0}
+                tok_json = tok_resp.json()
+                access_token = str(tok_json.get("access_token") or "")
+                if access_token:
+                    _vault.register_secret_for_redaction(access_token)
+                    _EBAY_OAUTH_CACHE["token"] = access_token
+                    _EBAY_OAUTH_CACHE["expires_at"] = now_ts + max(int(tok_json.get("expires_in", 3600)) - 60, 60)
+            except Exception:
+                return {"configured": True, "active_bin_floor": None, "active_bin_count": 0}
+
+        try:
+            br_resp = requests.get(
+                "https://api.ebay.com/buy/browse/v1/item_summary/search",
+                headers={"Authorization": f"Bearer {access_token}"},
+                params={"q": query, "filter": "buyingOptions:{FIXED_PRICE}", "limit": "25"},
+                timeout=10.0,
+            )
+            items = br_resp.json().get("itemSummaries", []) if br_resp.status_code == 200 else []
+        except Exception:
+            items = []
+
+    candidates: list[dict[str, Any]] = []
+    for it in items:
+        if not isinstance(it, Mapping):
+            continue
+        p_val = it.get("item_price")
+        if p_val is None and isinstance(it.get("price"), Mapping):
+            p_val = it["price"].get("value")
+        elif p_val is None:
+            p_val = it.get("price")
+        candidates.append(
+            {
+                "title": it.get("title", ""),
+                "item_price": p_val,
+                "shipping_price": 0.0,
+                "url": it.get("itemWebUrl") or it.get("url") or "",
+            }
+        )
+
+    accepted, _ = filter_and_trim_comps(card, candidates)
+    if not accepted:
+        return {"configured": True, "active_bin_floor": None, "active_bin_count": 0}
+    floor_val = round(min(c["item_price"] for c in accepted), 2)
+    return {"configured": True, "active_bin_floor": floor_val, "active_bin_count": len(accepted)}
+
+
+def _throttle_cardsight_live() -> None:
+    """Enforces CardSightAI 4 req/sec rate limit on live HTTP calls."""
+    global _LAST_CARDSIGHT_CALL_TS
+    with _CARDSIGHT_RATE_LOCK:
+        now = time.monotonic()
+        elapsed = now - _LAST_CARDSIGHT_CALL_TS
+        if elapsed < 0.25:
+            time.sleep(0.25 - elapsed)
+        _LAST_CARDSIGHT_CALL_TS = time.monotonic()
+
+
+def fetch_cardsight_population(
+    card: Mapping[str, Any],
+    *,
+    transport: Optional[Callable[..., Any]] = None,
+) -> dict[str, Any]:
+    """
+    Fetches PSA/BGS population counts via CardSightAI `population.card` (0 monthly quota cost!).
+    """
+    cs_key = _vault.get_secret("CARDSIGHT_API_KEY")
+    if not cs_key or _is_isolated_no_network_mode(transport):
+        return {"psa10_pop": None, "total_pop": None, "gem_rate": None}
+
+    norm_card = normalize_card_input(card)
+    req = {
+        "source": "cardsight_pop",
+        "endpoint": "population.card",
+        "method": "GET",
+        "url": "https://api.cardsight.ai/v1/population/card",
+        "headers": {"Authorization": f"Bearer {cs_key.reveal()}"},
+        "card": norm_card,
+    }
+    if transport is not None:
+        resp = transport(req)
+    else:
+        _throttle_cardsight_live()
+        try:
+            r = requests.get(
+                req["url"],
+                headers=req["headers"],
+                params={
+                    "set": norm_card["Set"],
+                    "subset": norm_card["Subset"],
+                    "card_number": norm_card["Card_Number"],
+                    "player": norm_card["Player"],
+                },
+                timeout=10.0,
+            )
+            resp = r.json() if r.status_code == 200 else {}
+        except Exception:
+            resp = {}
+
+    if not isinstance(resp, Mapping):
+        return {"psa10_pop": None, "total_pop": None, "gem_rate": None}
+    psa10 = resp.get("psa10_pop", resp.get("psa_10", resp.get("gem_pop")))
+    total = resp.get("total_pop", resp.get("total_graded", resp.get("total")))
+    p10_i = int(psa10) if psa10 is not None and str(psa10).isdigit() else None
+    tot_i = int(total) if total is not None and str(total).isdigit() else None
+    gem_r = round(p10_i / tot_i, 4) if (p10_i is not None and tot_i and tot_i > 0) else None
+    return {"psa10_pop": p10_i, "total_pop": tot_i, "gem_rate": gem_r}
+
+
+def fetch_cardsight_bulk_pricing(
+    cards: Sequence[Mapping[str, Any]],
+    *,
+    explicit_high_value: bool = False,
+    transport: Optional[Callable[..., Any]] = None,
+    db_path: Optional[Path | str] = None,
+) -> dict[str, dict[str, Any]]:
+    """
+    Executes CardSightAI `pricing.bulk` in chunks of up to `100` pre-mapped cards per API call,
+    consuming just 1 quota unit per 100-card batch when permitted by the Quota Governor.
+    Returns `{stack_key: {"raw_price": float, "psa9_price": float, "psa10_price": float}}`.
+    """
+    cs_key = _vault.get_secret("CARDSIGHT_API_KEY")
+    if not cs_key or not cards or _is_isolated_no_network_mode(transport):
+        return {}
+
+    deduped_by_stack: dict[str, dict[str, Any]] = {}
+    for c in cards:
+        sk = build_stack_cache_key(c)
+        if sk not in deduped_by_stack:
+            deduped_by_stack[sk] = normalize_card_input(c)
+
+    items = list(deduped_by_stack.items())
+    results: dict[str, dict[str, Any]] = {}
+
+    for offset in range(0, len(items), 100):
+        allowed, _ = can_spend_cardsight_quota(
+            is_bulk=True,
+            explicit_high_value=explicit_high_value,
+            db_path=db_path,
+        )
+        if not allowed:
+            break
+        chunk = items[offset : offset + 100]
+        payload_cards = [
+            {
+                "stack_key": sk,
+                "set": nc["Set"],
+                "subset": nc["Subset"],
+                "card_number": nc["Card_Number"],
+                "player": nc["Player"],
+                "print_run": nc["Print_Run"],
+            }
+            for sk, nc in chunk
+        ]
+        req = {
+            "source": "cardsight_bulk",
+            "endpoint": "pricing.bulk",
+            "method": "POST",
+            "url": "https://api.cardsight.ai/v1/pricing/bulk",
+            "headers": {"Authorization": f"Bearer {cs_key.reveal()}", "Content-Type": "application/json"},
+            "cards": payload_cards,
+        }
+        if transport is not None:
+            resp = transport(req)
+        else:
+            _throttle_cardsight_live()
+            try:
+                r = requests.post(req["url"], headers=req["headers"], json={"cards": payload_cards}, timeout=15.0)
+                resp = r.json() if r.status_code == 200 else {}
+            except Exception:
+                resp = {}
+
+        increment_quota_usage("cardsight", 1, db_path=db_path)
+
+        prices_map = resp.get("prices") if isinstance(resp, Mapping) else None
+        if isinstance(prices_map, Mapping):
+            for sk, entry in prices_map.items():
+                if isinstance(entry, Mapping):
+                    results[str(sk)] = dict(entry)
+                elif isinstance(entry, (int, float)):
+                    results[str(sk)] = {"raw_price": float(entry)}
+        elif isinstance(resp, Mapping) and isinstance(resp.get("results"), list):
+            for entry in resp["results"]:
+                if isinstance(entry, Mapping) and entry.get("stack_key"):
+                    results[str(entry["stack_key"])] = dict(entry)
+    return results
+
+
+# ==============================================================================
+# Tier 4: Empirical Scarcity Estimator (`≈ Est. (Model)`)
+# ==============================================================================
+def record_scarcity_anchor(
+    card: Mapping[str, Any],
+    market_value: float,
+    *,
+    db_path: Optional[Path | str] = None,
+) -> None:
+    """Stores verified numbered/parallel sales as empirical anchors for Tier 4 scarcity interpolation."""
+    pr = extract_print_run_int(card)
+    if pr is None or pr <= 0 or market_value <= 0:
+        return
+    player_norm = _cfg.norm(_get_field(card, "Player", "player"))
+    set_norm = _cfg.norm(_get_field(card, "Set", "set"))
+    subset_norm = _cfg.norm(_get_field(card, "Subset", "Subset_Parallel", "subset"))
+    if not player_norm:
+        return
+    anchor_id = f"{player_norm}|{set_norm}|{subset_norm}|{pr}"
+    with _connect_sqlite(db_path) as conn:
+        conn.execute(
+            """
+            INSERT INTO scarcity_sales_anchors (anchor_id, player_norm, set_norm, subset_norm, print_run, market_value, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(anchor_id) DO UPDATE SET
+                market_value = excluded.market_value,
+                updated_at = excluded.updated_at
+            """,
+            (anchor_id, player_norm, set_norm, subset_norm, int(pr), round(float(market_value), 2), _now_iso()),
+        )
+
+
+def estimate_scarcity_model_value(
+    card: Mapping[str, Any],
+    *,
+    player_anchors: Optional[Sequence[tuple[int, float]]] = None,
+    db_path: Optional[Path | str] = None,
+    policy: Optional[Mapping[str, Any]] = None,
+) -> dict[str, Any]:
+    """
+    Tier 4 Empirical Scarcity Estimator when exact comps == 0:
+    (a) Log-print-run regression (`ln P = a - b * ln(PrintRun)`) when >= 2 numbered anchors exist for the player.
+    (b) Conservative hobby print-run scarcity curve + Auto/Relic/RC multipliers + intrinsic floors.
+    """
+    pol = policy if isinstance(policy, Mapping) else load_pricing_policy()
+    norm_card = normalize_card_input(card)
+    intrinsic_tier, intrinsic_floor = classify_card_intrinsic_floor(norm_card, policy=pol)
+    target_pr = extract_print_run_int(norm_card)
+
+    anchors: list[tuple[int, float]] = []
+    if player_anchors:
+        anchors.extend((int(pr), float(val)) for pr, val in player_anchors if int(pr) > 0 and float(val) > 0)
+    elif target_pr is not None and norm_card["Player"]:
+        p_norm = _cfg.norm(norm_card["Player"])
+        if p_norm:
+            with _connect_sqlite(db_path) as conn:
+                rows = conn.execute(
+                    "SELECT print_run, market_value FROM scarcity_sales_anchors WHERE player_norm = ? AND print_run > 0",
+                    (p_norm,),
+                ).fetchall()
+                anchors.extend((int(r["print_run"]), float(r["market_value"])) for r in rows)
+
+    # (a) Log-linear print-run interpolation when >= 2 distinct print-run anchors exist
+    distinct_prs = {pr for pr, _ in anchors}
+    if target_pr is not None and target_pr > 0 and len(distinct_prs) >= 2:
+        xs = [math.log(float(pr)) for pr, _ in anchors]
+        ys = [math.log(max(float(val), 0.10)) for _, val in anchors]
+        x_mean = sum(xs) / len(xs)
+        y_mean = sum(ys) / len(ys)
+        denom = sum((x - x_mean) ** 2 for x in xs)
+        if denom > 1e-9:
+            raw_slope = sum((x - x_mean) * (y - y_mean) for x, y in zip(xs, ys)) / denom
+            # Scarcity elasticity: lower print run => higher price (`raw_slope < 0`, `b = -raw_slope`)
+            b = min(max(-raw_slope, 0.25), 1.35)
+            a = y_mean + b * x_mean
+            est_val = math.exp(a - b * math.log(float(target_pr)))
+            est_val = round(max(est_val, intrinsic_floor), 2)
+            return {
+                "estimated_market_value": est_val,
+                "method": "log_print_run_interpolation",
+                "confidence": "interpolated_scarcity",
+                "anchor_count": len(anchors),
+            }
+
+    # (b) Empirical print-run scarcity curve + attribute multipliers
+    sub_attr = f"{norm_card['Subset']} {norm_card['Attributes']}"
+    is_auto = bool(re.search(r"\b(?:auto|autograph|signed|au)\b", sub_attr, re.I))
+    is_relic = bool(re.search(r"\b(?:relic|patch|memorabilia|mem)\b", sub_attr, re.I))
+    is_rc = bool(re.search(r"\b(?:rc|rookie|1st\s+bowman)\b", sub_attr, re.I))
+    is_rip = bool(norm_card["Is_Rip_Card"])
+
+    if target_pr is not None and target_pr > 0:
+        # Realistic hobby curve: /999 -> ~$1.60, /99 -> ~$5.50, /25 -> ~$13.50, /10 -> ~$24.50, /5 -> ~$40, 1/1 -> ~$115+
+        base_curve = 1.50 + 115.0 * (float(target_pr) ** -0.68)
+        mult = 1.0
+        if is_auto:
+            mult *= 2.35
+        if is_relic:
+            mult *= 1.45
+        if is_rc:
+            mult *= 1.40
+        if is_rip:
+            mult *= 2.20 if norm_card["Rip_Status"] == "Unripped" else 0.75
+        est_val = round(max(base_curve * mult, intrinsic_floor), 2)
+        return {
+            "estimated_market_value": est_val,
+            "method": "print_run_scarcity_curve",
+            "confidence": "model_estimate",
+            "anchor_count": len(anchors),
+        }
+
+    # Unnumbered fallback using intrinsic hobby tier + attribute multipliers
+    est_unnum = intrinsic_floor
+    if is_rip:
+        est_unnum = max(est_unnum, 28.00 if norm_card["Rip_Status"] == "Unripped" else 6.00)
+    elif is_auto:
+        est_unnum = max(est_unnum, 8.00)
+    elif is_relic:
+        est_unnum = max(est_unnum, 3.50)
+    elif intrinsic_tier == "parallel" and is_rc:
+        est_unnum = max(est_unnum, 1.50)
+
+    return {
+        "estimated_market_value": round(est_unnum, 2),
+        "method": "intrinsic_scarcity_floor",
+        "confidence": "model_estimate",
+        "anchor_count": 0,
+    }
+
+
+# ==============================================================================
+# Core Single-Card & Stack-Deduplicated Batch Pricing Engine
+# ==============================================================================
+def build_full_valuation_payload(
+    card: Mapping[str, Any],
+    *,
+    accepted_comps: Sequence[Mapping[str, Any]] = (),
+    vetoed_comps: Sequence[Mapping[str, Any]] = (),
+    fallback_market_value: Optional[float] = None,
+    comp_source_label: str = "≈ Est. (Model)",
+    comp_confidence: str = "model_estimate",
+    active_bin_floor: Optional[float] = None,
+    active_bin_count: int = 0,
+    psa9_comps: Sequence[float] = (),
+    psa10_comps: Sequence[float] = (),
+    psa10_pop: Optional[int] = None,
+    total_pop: Optional[int] = None,
+    gem_rate: Optional[float] = None,
+    cache_hit: bool = False,
+    cached_at: Optional[str] = None,
+    expires_at: Optional[str] = None,
+    policy: Optional[Mapping[str, Any]] = None,
+    extra_fields: Optional[Mapping[str, Any]] = None,
+) -> dict[str, Any]:
+    """Assembles BOTH canonical CSV columns AND v0.29 semantic keys for a priced card."""
+    pol = policy if isinstance(policy, Mapping) else load_pricing_policy()
+    norm_card = normalize_card_input(card)
+
+    comp_prices = [float(c["item_price"]) for c in accepted_comps if _to_float(c.get("item_price"), 0.0) > 0]
+    comp_weights = [float(c.get("recency_weight", 1.0)) for c in accepted_comps if _to_float(c.get("item_price"), 0.0) > 0]
+
+    dual = compute_dual_pricing(
+        comp_prices,
+        comp_weights=comp_weights if comp_weights else None,
+        card=norm_card,
+        fallback_market_value=fallback_market_value,
+        psa9_comps=psa9_comps,
+        psa10_comps=psa10_comps,
+        policy=pol,
+    )
+    market_val = dual["market_value"]
+    list_val = dual["suggested_list_price"]
+
+    # Anchor suggested ask sensibly against active BIN floor if active market is markedly cheaper/higher
+    if active_bin_floor is not None and active_bin_floor > 0 and not comp_prices:
+        market_val = round(max(active_bin_floor * 0.85, dual["intrinsic_floor"]), 2)
+        dual = compute_dual_pricing(
+            (),
+            card=norm_card,
+            fallback_market_value=market_val,
+            psa9_comps=psa9_comps,
+            psa10_comps=psa10_comps,
+            policy=pol,
+        )
+        list_val = dual["suggested_list_price"]
+
+    ship = calculate_shipping_tier(list_val, card=norm_card, card_count=1, policy=pol)
+    profit = calculate_bundle_and_net_profit(list_val, card_count=1, card=norm_card, policy=pol)
+    grading = calculate_grading_ev_and_roi(
+        market_val,
+        projected_psa9=dual["projected_psa9"],
+        projected_psa10=dual["projected_psa10"],
+        projected_bgs95=dual["projected_bgs95"],
+        card=norm_card,
+        psa10_pop=psa10_pop,
+        total_pop=total_pop,
+        gem_rate=gem_rate,
+        policy=pol,
+    )
+    ttl_tier, ttl_days = classify_cache_ttl_tier(norm_card, market_value=market_val, policy=pol)
+    now_s = cached_at or _now_iso()
+    exp_s = expires_at or (_now_utc() + timedelta(days=ttl_days)).isoformat(timespec="seconds")
+
+    out: dict[str, Any] = {
+        "SKU": norm_card["SKU"],
+        "stack_key": build_stack_cache_key(norm_card),
+        # Canonical Inventory.csv & Batch_Inventory_Manifest.csv columns
+        "Raw_Price": market_val,
+        "Rec_Sale_Price": list_val,
+        "Min_Sale_Price": dual["min_sale_price"],
+        "Valuation_Source": comp_source_label,
+        "PSA_9_Price": grading["PSA_9_Price"],
+        "BGS_9_5_Price": grading["BGS_9_5_Price"],
+        "PSA_10_Price": grading["PSA_10_Price"],
+        "Est_Graded_PSA": grading["Est_Graded_PSA"],
+        "Est_Graded_BGS": grading["Est_Graded_BGS"],
+        "EV_PSA": grading["EV_PSA"],
+        "EV_BGS": grading["EV_BGS"],
+        "Best_Grader": grading["Best_Grader"],
+        "Max_Net_Gain": grading["Max_Net_Gain"],
+        "Recommended_Action": grading["Recommended_Action"],
+        # v0.29 Semantic Keys
+        "Market_Value": market_val,
+        "Est_Value": market_val,
+        "Suggested_List_Price": list_val,
+        "Comp_Source": comp_source_label,
+        "Projected_PSA9": grading["Projected_PSA9"],
+        "Projected_PSA10": grading["Projected_PSA10"],
+        "Shipping_Tier": ship["shipping_tier"],
+        "Shipping_Cost_Est": ship["shipping_cost_est"],
+        "Rip_Status": norm_card["Rip_Status"],
+        "Is_Rip_Card": norm_card["Is_Rip_Card"],
+        "Net_Pocket_Profit": profit["net_pocket_profit"],
+        "Grading_Net_EV": grading["Grading_Net_EV"],
+        "Grading_Net_Gain": grading["Grading_Net_Gain"],
+        "Grading_ROI_Pct": grading["Grading_ROI_Pct"],
+        "Cache_TTL_Tier": ttl_tier,
+        "Comp_Count": len(accepted_comps),
+        "Comp_Confidence": comp_confidence,
+        # Extended Audit & Drawer Details
+        "collx_list_price": dual["collx_list_price"],
+        "ebay_list_price": dual["ebay_list_price"],
+        "intrinsic_tier": dual["intrinsic_tier"],
+        "intrinsic_floor": dual["intrinsic_floor"],
+        "p55_raw": dual["p55_raw"],
+        "p80_raw": dual["p80_raw"],
+        "shipping_badge": ship["short_badge"],
+        "bundle_profit_breakdown": profit,
+        "grading_breakdown": grading,
+        "psa10_pop": grading["psa10_pop"],
+        "total_pop": grading["total_pop"],
+        "gem_rate": grading["gem_rate"],
+        "active_bin_floor": active_bin_floor,
+        "active_bin_count": active_bin_count,
+        "accepted_comps": [dict(c) for c in accepted_comps],
+        "vetoed_comps": [dict(c) for c in vetoed_comps],
+        "cache_ttl_days": ttl_days,
+        "cache_ttl_seconds": ttl_days * 86400,
+        "cache_hit": cache_hit,
+        "cached_at": now_s,
+        "expires_at": exp_s,
+        "card_summary": {
+            "SKU": norm_card["SKU"],
+            "Set": norm_card["Set"],
+            "Subset": norm_card["Subset"],
+            "Card_Number": norm_card["Card_Number"],
+            "Player": norm_card["Player"],
+            "Print_Run": norm_card["Print_Run"],
+            "Attributes": norm_card["Attributes"],
+            "Status": norm_card["Status"],
+            "Rip_Status": norm_card["Rip_Status"],
+            "Is_Rip_Card": norm_card["Is_Rip_Card"],
+        },
+    }
+    if extra_fields:
+        out.update(dict(extra_fields))
+    return out
+
+
+def record_card_valuation_audit(
+    sku: str,
+    audit_dict: Mapping[str, Any],
+    *,
+    db_path: Optional[Path | str] = None,
+) -> None:
+    clean_sku = _clean_str(sku)
+    if not clean_sku:
+        return
+    stack_key = _clean_str(audit_dict.get("stack_key")) or "MANUAL"
+    with _connect_sqlite(db_path) as conn:
+        conn.execute(
+            """
+            INSERT INTO card_valuation_audit (sku, stack_key, updated_at, audit_json)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(sku) DO UPDATE SET
+                stack_key = excluded.stack_key,
+                updated_at = excluded.updated_at,
+                audit_json = excluded.audit_json
+            """,
+            (clean_sku, stack_key, _now_iso(), json.dumps(dict(audit_dict))),
+        )
+
+
+def _adapt_cached_payload_for_card(
+    cached_payload: Mapping[str, Any],
+    card: Mapping[str, Any],
+    *,
+    policy: Optional[Mapping[str, Any]] = None,
+) -> dict[str, Any]:
+    """Re-applies card-specific `SKU` and `Est_PSA` EV onto a stack-cached market valuation."""
+    norm_card = normalize_card_input(card)
+    out = build_full_valuation_payload(
+        norm_card,
+        accepted_comps=cached_payload.get("accepted_comps") or [],
+        vetoed_comps=cached_payload.get("vetoed_comps") or [],
+        fallback_market_value=_to_float(cached_payload.get("Market_Value"), 0.20),
+        comp_source_label=_clean_str(cached_payload.get("Comp_Source")) or "≈ Est. (Model)",
+        comp_confidence=_clean_str(cached_payload.get("Comp_Confidence")) or "cached",
+        active_bin_floor=cached_payload.get("active_bin_floor"),
+        active_bin_count=int(cached_payload.get("active_bin_count") or 0),
+        psa9_comps=[_to_float(cached_payload.get("Projected_PSA9"), 0.0)] if cached_payload.get("Projected_PSA9") else (),
+        psa10_comps=[_to_float(cached_payload.get("Projected_PSA10"), 0.0)] if cached_payload.get("Projected_PSA10") else (),
+        psa10_pop=cached_payload.get("psa10_pop"),
+        total_pop=cached_payload.get("total_pop"),
+        gem_rate=cached_payload.get("gem_rate"),
+        cache_hit=True,
+        cached_at=_clean_str(cached_payload.get("cached_at")),
+        expires_at=_clean_str(cached_payload.get("expires_at")),
+        policy=policy,
+    )
+    return out
+
+
+def _read_fresh_stack_cache(
+    stack_key: str,
+    *,
+    db_path: Optional[Path | str] = None,
+    now: Optional[datetime] = None,
+) -> Optional[dict[str, Any]]:
+    ref_now = now or _now_utc()
+    with _connect_sqlite(db_path) as conn:
+        row = conn.execute(
+            "SELECT expires_at, payload_json FROM valuation_stack_cache WHERE stack_key = ?",
+            (stack_key,),
+        ).fetchone()
+        if not row:
+            return None
+        try:
+            exp_dt = datetime.fromisoformat(str(row["expires_at"]))
+            if exp_dt.tzinfo is None:
+                exp_dt = exp_dt.replace(tzinfo=timezone.utc)
+            if ref_now >= exp_dt:
+                return None
+            return json.loads(row["payload_json"])
+        except Exception:
+            return None
+
+
+def _write_stack_cache(
+    card: Mapping[str, Any],
+    payload: Mapping[str, Any],
+    *,
+    db_path: Optional[Path | str] = None,
+) -> None:
+    norm_card = normalize_card_input(card)
+    stack_key = _clean_str(payload.get("stack_key")) or build_stack_cache_key(norm_card)
+    ttl_tier = _clean_str(payload.get("Cache_TTL_Tier")) or TTL_TIER_STABLE
+    ttl_days = int(payload.get("cache_ttl_days") or 30)
+    cached_at = _clean_str(payload.get("cached_at")) or _now_iso()
+    expires_at = _clean_str(payload.get("expires_at")) or (_now_utc() + timedelta(days=ttl_days)).isoformat(timespec="seconds")
+
+    with _connect_sqlite(db_path) as conn:
+        conn.execute(
+            """
+            INSERT INTO valuation_stack_cache (
+                stack_key, set_name, subset_name, card_number, condition_bucket, rip_status,
+                ttl_tier, ttl_days, cached_at, expires_at, payload_json
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(stack_key) DO UPDATE SET
+                ttl_tier = excluded.ttl_tier,
+                ttl_days = excluded.ttl_days,
+                cached_at = excluded.cached_at,
+                expires_at = excluded.expires_at,
+                payload_json = excluded.payload_json
+            """,
+            (
+                stack_key,
+                norm_card["Set"],
+                norm_card["Subset"],
+                norm_card["Card_Number"],
+                build_condition_bucket(norm_card),
+                norm_card["Rip_Status"] or "NA",
+                ttl_tier,
+                ttl_days,
+                cached_at,
+                expires_at,
+                json.dumps(dict(payload)),
+            ),
+        )
+
+
+def price_single_card(
+    card: Mapping[str, Any],
+    *,
+    force_refresh: bool = False,
+    offline_only: bool = False,
+    explicit_high_value: bool = False,
+    bulk_cardsight_entry: Optional[Mapping[str, Any]] = None,
+    transport: Optional[Callable[..., Any]] = None,
+    db_path: Optional[Path | str] = None,
+    policy: Optional[Mapping[str, Any]] = None,
+    reference_now: Optional[datetime] = None,
+) -> dict[str, Any]:
+    """
+    Prices a single card through the Clean-Slate Valuation Engine:
+    Cache check -> Tier 1 (130point/eBay Sold) -> Tier 2 (eBay Browse Active Floor) ->
+    Tier 3 (CardSightAI Quota-Governed Validation + 0-Quota Pop) -> Tier 4 (Empirical Scarcity Model).
+    """
+    pol = policy if isinstance(policy, Mapping) else load_pricing_policy()
+    norm_card = normalize_card_input(card)
+    stack_key = build_stack_cache_key(norm_card)
+
+    if not force_refresh:
+        cached = _read_fresh_stack_cache(stack_key, db_path=db_path, now=reference_now)
+        if cached is not None:
+            adapted = _adapt_cached_payload_for_card(cached, norm_card, policy=pol)
+            if norm_card["SKU"]:
+                record_card_valuation_audit(norm_card["SKU"], adapted, db_path=db_path)
+            return adapted
+
+    accepted_comps: list[dict[str, Any]] = []
+    vetoed_comps: list[dict[str, Any]] = []
+    active_bin_floor: Optional[float] = None
+    active_bin_count: int = 0
+    psa10_pop: Optional[int] = None
+    total_pop: Optional[int] = None
+    gem_rate: Optional[float] = None
+    psa9_comps: list[float] = []
+    psa10_comps: list[float] = []
+    fallback_val: Optional[float] = None
+    source_label = "≈ Est. (Model)"
+    confidence = "model_estimate"
+
+    if not offline_only:
+        # Tier 1: 130point / eBay Sold + Strict Bidirectional Comp Gate
+        raw_candidates = fetch_tier1_sold_listings(norm_card, transport=transport)
+        accepted_comps, vetoed_comps = filter_and_trim_comps(norm_card, raw_candidates, reference_now=reference_now)
+
+        # Tier 2: eBay Browse Active Floor (when OAuth2 credentials exist in Vault)
+        browse_info = fetch_tier2_ebay_browse_floor(norm_card, transport=transport)
+        active_bin_floor = browse_info.get("active_bin_floor")
+        active_bin_count = int(browse_info.get("active_bin_count") or 0)
+
+        # Tier 3a: 0-quota population lookup when CardSightAI is configured on non-common or graded-candidate cards
+        intrinsic_tier, _ = classify_card_intrinsic_floor(norm_card, policy=pol)
+        if intrinsic_tier != "base_common" or accepted_comps or explicit_high_value:
+            pop_info = fetch_cardsight_population(norm_card, transport=transport)
+            psa10_pop = pop_info.get("psa10_pop")
+            total_pop = pop_info.get("total_pop")
+            gem_rate = pop_info.get("gem_rate")
+
+        # Tier 3b: Bulk or High-Value CardSightAI pricing fallback when sold comps == 0
+        if accepted_comps:
+            n_c = len(accepted_comps)
+            source_label = f"✓ Verified Sold ({n_c})"
+            confidence = "high" if n_c >= 4 else ("medium" if n_c >= 2 else "low_sample")
+        elif bulk_cardsight_entry and _to_float(bulk_cardsight_entry.get("raw_price"), 0.0) > 0:
+            fallback_val = _to_float(bulk_cardsight_entry.get("raw_price"), 0.0)
+            if _to_float(bulk_cardsight_entry.get("psa9_price"), 0.0) > 0:
+                psa9_comps = [_to_float(bulk_cardsight_entry.get("psa9_price"), 0.0)]
+            if _to_float(bulk_cardsight_entry.get("psa10_price"), 0.0) > 0:
+                psa10_comps = [_to_float(bulk_cardsight_entry.get("psa10_price"), 0.0)]
+            source_label = "CardSightAI Bulk"
+            confidence = "catalog_index"
+        elif _vault.get_secret("CARDSIGHT_API_KEY") and not _is_isolated_no_network_mode(transport):
+            allowed, _ = can_spend_cardsight_quota(
+                norm_card,
+                is_bulk=False,
+                explicit_high_value=explicit_high_value,
+                db_path=db_path,
+            )
+            if allowed and transport is not None:
+                resp = transport(
+                    {
+                        "source": "cardsight_single",
+                        "endpoint": "pricing.card",
+                        "method": "GET",
+                        "url": "https://api.cardsight.ai/v1/pricing/card",
+                        "headers": {"Authorization": f"Bearer {_vault.get_secret('CARDSIGHT_API_KEY').reveal()}"},
+                        "card": norm_card,
+                    }
+                )
+                if isinstance(resp, Mapping) and _to_float(resp.get("raw_price"), 0.0) > 0:
+                    increment_quota_usage("cardsight", 1, db_path=db_path)
+                    fallback_val = _to_float(resp.get("raw_price"), 0.0)
+                    source_label = "CardSightAI Verified"
+                    confidence = "catalog_index"
+
+    # Tier 4: Empirical Scarcity Estimator when exact comps == 0 and no catalog fallback
+    if not accepted_comps and fallback_val is None:
+        scarcity = estimate_scarcity_model_value(norm_card, db_path=db_path, policy=pol)
+        fallback_val = scarcity["estimated_market_value"]
+        source_label = "≈ Est. (Model)"
+        confidence = scarcity["confidence"]
+
+    payload = build_full_valuation_payload(
+        norm_card,
+        accepted_comps=accepted_comps,
+        vetoed_comps=vetoed_comps,
+        fallback_market_value=fallback_val,
+        comp_source_label=source_label,
+        comp_confidence=confidence,
+        active_bin_floor=active_bin_floor,
+        active_bin_count=active_bin_count,
+        psa9_comps=psa9_comps,
+        psa10_comps=psa10_comps,
+        psa10_pop=psa10_pop,
+        total_pop=total_pop,
+        gem_rate=gem_rate,
+        cache_hit=False,
+        policy=pol,
+    )
+
+    # Record empirical scarcity anchor whenever verified sold comps priced a numbered card
+    if accepted_comps and extract_print_run_int(norm_card):
+        record_scarcity_anchor(norm_card, payload["Market_Value"], db_path=db_path)
+
+    _write_stack_cache(norm_card, payload, db_path=db_path)
+    if norm_card["SKU"]:
+        record_card_valuation_audit(norm_card["SKU"], payload, db_path=db_path)
+
+    return payload
+
+
+def price_card_batch(
+    cards: Sequence[Mapping[str, Any]],
+    *,
+    force_refresh: bool = False,
+    offline_only: bool = False,
+    use_cardsight_bulk: bool = False,
+    progress_cb: Optional[Callable[[int, int, str], None]] = None,
+    transport: Optional[Callable[..., Any]] = None,
+    db_path: Optional[Path | str] = None,
+    policy: Optional[Mapping[str, Any]] = None,
+) -> dict[str, Any]:
+    """
+    Stack-deduplicated batch valuation:
+    Groups identical `(Set, Subset_Parallel, Card_Number, Condition_Bucket, Rip_Status)` stacks so
+    10 copies of a card trigger 1 lookup, then adapts & records per-SKU audit rows.
+    """
+    pol = policy if isinstance(policy, Mapping) else load_pricing_policy()
+    if not cards:
+        return {
+            "ok": True,
+            "total_cards": 0,
+            "unique_stacks": 0,
+            "cache_hits": 0,
+            "network_lookups": 0,
+            "results": [],
+            "results_by_sku": {},
+            "quota_status": get_quota_status(db_path=db_path),
+        }
+
+    groups: dict[str, list[tuple[int, dict[str, Any]]]] = {}
+    for idx, raw_card in enumerate(cards):
+        nc = normalize_card_input(raw_card)
+        sk = build_stack_cache_key(nc)
+        groups.setdefault(sk, []).append((idx, nc))
+
+    bulk_map: dict[str, dict[str, Any]] = {}
+    if use_cardsight_bulk and not offline_only:
+        reps = [members[0][1] for members in groups.values()]
+        bulk_map = fetch_cardsight_bulk_pricing(reps, transport=transport, db_path=db_path)
+
+    ordered_results: list[Optional[dict[str, Any]]] = [None] * len(cards)
+    results_by_sku: dict[str, dict[str, Any]] = {}
+    cache_hits = 0
+    network_lookups = 0
+
+    total_stacks = len(groups)
+    for stack_idx, (sk, members) in enumerate(groups.items(), start=1):
+        rep_idx, rep_card = members[0]
+        if progress_cb is not None:
+            try:
+                progress_cb(stack_idx, total_stacks, f"{rep_card['Set']} #{rep_card['Card_Number']} {rep_card['Player']}".strip())
+            except Exception:
+                pass
+
+        rep_result = price_single_card(
+            rep_card,
+            force_refresh=force_refresh,
+            offline_only=offline_only,
+            bulk_cardsight_entry=bulk_map.get(sk),
+            transport=transport,
+            db_path=db_path,
+            policy=pol,
+        )
+        if rep_result.get("cache_hit"):
+            cache_hits += len(members)
+        else:
+            network_lookups += 1
+            if len(members) > 1:
+                cache_hits += len(members) - 1
+
+        ordered_results[rep_idx] = rep_result
+        if rep_card["SKU"]:
+            results_by_sku[rep_card["SKU"]] = rep_result
+
+        for copy_idx, copy_card in members[1:]:
+            adapted = _adapt_cached_payload_for_card(rep_result, copy_card, policy=pol)
+            ordered_results[copy_idx] = adapted
+            if copy_card["SKU"]:
+                record_card_valuation_audit(copy_card["SKU"], adapted, db_path=db_path)
+                results_by_sku[copy_card["SKU"]] = adapted
+
+    final_list = [r for r in ordered_results if r is not None]
+    return {
+        "ok": True,
+        "total_cards": len(cards),
+        "unique_stacks": total_stacks,
+        "cache_hits": cache_hits,
+        "network_lookups": network_lookups,
+        "results": final_list,
+        "results_by_sku": results_by_sku,
+        "quota_status": get_quota_status(db_path=db_path),
+    }
+
+
+def get_card_valuation_audit(
+    sku: str,
+    card_fallback: Optional[Mapping[str, Any]] = None,
+    db_path: Optional[Path | str] = None,
+) -> dict[str, Any]:
+    """
+    Returns full Comp Audit & Grading ROI payload for `sku` (`accepted_comps`, `vetoed_comps` with
+    exact `veto_reason`, `Cache_TTL_Tier`, `Shipping_Tier`, `Net_Pocket_Profit`, and `PSA 9 / PSA 10` EV).
+    """
+    clean_sku = _clean_str(sku)
+    if clean_sku:
+        with _connect_sqlite(db_path) as conn:
+            row = conn.execute(
+                "SELECT audit_json, updated_at FROM card_valuation_audit WHERE sku = ?",
+                (clean_sku,),
+            ).fetchone()
+            if row:
+                try:
+                    parsed = json.loads(row["audit_json"])
+                    parsed["audit_updated_at"] = row["updated_at"]
+                    return parsed
+                except Exception:
+                    pass
+
+    if isinstance(card_fallback, Mapping):
+        fb_card = dict(card_fallback)
+        if clean_sku and not fb_card.get("SKU"):
+            fb_card["SKU"] = clean_sku
+        return price_single_card(fb_card, offline_only=True, db_path=db_path)
+
+    return {
+        "SKU": clean_sku,
+        "found": False,
+        "accepted_comps": [],
+        "vetoed_comps": [],
+        "error": f"No valuation audit found for SKU {clean_sku!r}",
+    }
+
+
+def apply_valuation_to_inventory_and_batches(
+    results_by_sku: Mapping[str, Mapping[str, Any]],
+    *,
+    inventory_path: Optional[Path] = None,
+    batch_manifest_path: Optional[Path] = None,
+) -> dict[str, int]:
+    """
+    Persists canonical valuation columns (`Raw_Price`, `Rec_Sale_Price`, `Min_Sale_Price`,
+    `Valuation_Source`, `PSA_9_Price`, `BGS_9_5_Price`, `PSA_10_Price`, `Est_Graded_PSA`,
+    `Est_Graded_BGS`, `EV_PSA`, `EV_BGS`, `Best_Grader`, `Max_Net_Gain`, `Recommended_Action`,
+    plus optional `Rip_Status` / `Shipping_Tier` when present) onto CSV files safely.
+    """
+    import pandas as pd
+
+    canonical_cols = (
+        "Raw_Price",
+        "Valuation_Source",
+        "Min_Sale_Price",
+        "Rec_Sale_Price",
+        "PSA_9_Price",
+        "BGS_9_5_Price",
+        "PSA_10_Price",
+        "Est_Graded_PSA",
+        "Est_Graded_BGS",
+        "EV_PSA",
+        "EV_BGS",
+        "Best_Grader",
+        "Max_Net_Gain",
+        "Recommended_Action",
+    )
+    optional_cols = ("Rip_Status", "Shipping_Tier", "Net_Pocket_Profit", "Cache_TTL_Tier")
+    updated_inv = 0
+    updated_batch = 0
+
+    def _apply_to_csv(csv_path: Path) -> int:
+        if not csv_path.exists():
+            return 0
+        df = pd.read_csv(csv_path, dtype=str, keep_default_na=False)
+        if "SKU" not in df.columns or df.empty:
+            return 0
+        count = 0
+        for col in canonical_cols:
+            if col not in df.columns:
+                df[col] = ""
+        for idx, row_sku in df["SKU"].items():
+            s_key = str(row_sku).strip()
+            res = results_by_sku.get(s_key)
+            if not res:
+                continue
+            for col in canonical_cols:
+                if col in res and res[col] is not None:
+                    df.at[idx, col] = str(res[col])
+            for ocol in optional_cols:
+                if ocol in df.columns and ocol in res and res[ocol] is not None:
+                    df.at[idx, ocol] = str(res[ocol])
+            count += 1
+        if count > 0:
+            _cfg.atomic_write_text(csv_path, df.to_csv(index=False))
+        return count
+
+    if inventory_path is not None:
+        updated_inv = _apply_to_csv(Path(inventory_path))
+    if batch_manifest_path is not None:
+        bm_path = Path(batch_manifest_path)
+        updated_batch = _apply_to_csv(bm_path)
+        meta_path = bm_path.parent / "batch_items_metadata.json"
+        if meta_path.exists():
+            try:
+                meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                if isinstance(meta, dict):
+                    mut = False
+                    items_dict = meta.get("items") if isinstance(meta.get("items"), dict) else meta
+                    for s_key, res in results_by_sku.items():
+                        if s_key in items_dict and isinstance(items_dict[s_key], dict):
+                            for k_sem in (
+                                "Rip_Status",
+                                "Is_Rip_Card",
+                                "Shipping_Tier",
+                                "Shipping_Cost_Est",
+                                "Net_Pocket_Profit",
+                                "Grading_Net_EV",
+                                "Grading_ROI_Pct",
+                                "Cache_TTL_Tier",
+                                "Comp_Count",
+                                "Comp_Confidence",
+                            ):
+                                if k_sem in res:
+                                    items_dict[s_key][k_sem] = res[k_sem]
+                            mut = True
+                    if mut:
+                        _cfg.atomic_write_text(meta_path, json.dumps(meta, indent=2))
+            except Exception:
+                pass
+
+    return {"inventory_rows_updated": updated_inv, "batch_rows_updated": updated_batch}

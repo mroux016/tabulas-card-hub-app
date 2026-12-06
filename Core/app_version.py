@@ -6,10 +6,10 @@ from pathlib import Path
 from typing import Any, Optional
 
 CHANGELOG_JSON_PATH = Path(__file__).resolve().parent.parent / "CHANGELOG.json"
-DEFAULT_FALLBACK_VERSION = "0.28.0-beta.2"
+DEFAULT_FALLBACK_VERSION = "0.29.0-beta.1"
 DEFAULT_FALLBACK_DATE = "2026-12-06"
 DEFAULT_FALLBACK_TITLE = (
-    "Wave 2 Review & Inventory UX: Expandable Copy Stacks, Unified Card-Thread Inventory, Parallel Hover Previews, <15ms Deep-Dive Save & 1-Click Reprocess Batch"
+    "Clean-Slate Valuation Engine, DPAPI Secret Vault, Stateless Mobile Bearer Auth, AI Grounded Deep-Comp & Storefront Pricing Policy"
 )
 
 _PRE_STAGE_RANKS = {

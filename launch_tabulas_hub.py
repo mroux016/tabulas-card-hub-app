@@ -300,6 +300,13 @@ from Core.config import (
     interprocess_file_lock,
 )
 
+try:
+    from Core.secret_vault import install_secret_redacting_filter as _install_hub_secret_redactor
+
+    _install_hub_secret_redactor()
+except Exception:
+    pass
+
 
 def _write_ui_action_sync(ui_log: Path, line_str: str, category: str, title: str, message: str, logs_root: Path | None) -> None:
     try:
@@ -1166,27 +1173,240 @@ def _build_undo_memory_server_context() -> dict:
     }
 
 
+_INV_META_MTIME_CACHE = {"mtime": -1.0, "map": {}}
+_DEFAULT_VALUATION_TRANSPORT = None
+_DEFAULT_AI_COMP_TRANSPORT = None
+_DEFAULT_VALUATION_DB_PATH: Path | None = None
+
+
+def _get_effective_hub_base_dir() -> Path:
+    env_b = str(os.environ.get("CARDS_BASE_DIR") or "").strip()
+    if env_b:
+        return Path(env_b)
+    return HUB_DIR
+
+
+def _safe_public_mobile_devices() -> list[dict]:
+    from Core.secret_vault import list_mobile_devices
+
+    out = []
+    for d in list_mobile_devices() or []:
+        if not isinstance(d, dict):
+            continue
+        out.append({
+            "device_id": str(d.get("device_id") or ""),
+            "label": str(d.get("label") or "Mobile Device"),
+            "token_prefix": str(d.get("token_prefix") or ""),
+            "created_at": str(d.get("created_at") or ""),
+            "last_used_at": d.get("last_used_at"),
+            "revoked": bool(d.get("revoked", False)),
+        })
+    return out
+
+
+def _safe_quota_status() -> dict:
+    try:
+        from Core.valuation_engine import get_quota_status
+
+        q = get_quota_status(db_path=_DEFAULT_VALUATION_DB_PATH)
+        if isinstance(q, dict):
+            return q
+    except Exception:
+        pass
+    return {
+        "cardsight": {"used": 0, "limit": 750, "reserve_buffer": 50, "remaining": 750},
+        "gemini_grounded_search": {"used": 0, "limit": 5000, "remaining": 5000},
+    }
+
+
+def _build_security_secrets_status_payload() -> dict:
+    from Core.secret_vault import SUPPORTED_SECRET_KEYS, get_secrets_status
+
+    st = get_secrets_status() or {}
+    raw_prov = st.get("providers") if isinstance(st.get("providers"), dict) else {}
+    safe_providers: dict[str, dict] = {}
+    for k in SUPPORTED_SECRET_KEYS:
+        info = raw_prov.get(k) if isinstance(raw_prov.get(k), dict) else {}
+        safe_providers[k] = {
+            "key_name": k,
+            "label": str(info.get("label") or k),
+            "configured": bool(info.get("configured", False)),
+            "masked_hint": str(info.get("masked_hint") or "") if info.get("configured") else "",
+            "backend": str(info.get("backend") or st.get("backend") or ""),
+        }
+    return {
+        "ok": True,
+        "success": True,
+        "backend": str(st.get("backend") or ""),
+        "supported_keys": list(SUPPORTED_SECRET_KEYS),
+        "providers": safe_providers,
+        "secrets": safe_providers,
+        "mobile_devices": _safe_public_mobile_devices(),
+        "quotas": _safe_quota_status(),
+    }
+
+
+def _build_policy_live_preview(policy: dict, params: dict | None = None) -> dict:
+    from Core.pricing_policy import (
+        calculate_bundle_and_net_profit,
+        calculate_grading_ev_and_roi,
+        calculate_shipping_tier,
+    )
+
+    p_in = params if isinstance(params, dict) else {}
+    try:
+        unit_price = max(0.0, float(p_in.get("unit_price") or p_in.get("list_price") or p_in.get("sample_price") or 3.50))
+    except Exception:
+        unit_price = 3.50
+    try:
+        card_count = max(1, int(float(p_in.get("card_count") or 1)))
+    except Exception:
+        card_count = 1
+    platform = str(p_in.get("platform") or "collx").strip().lower() or "collx"
+    buyer_pays = bool(p_in.get("buyer_pays_shipping", True))
+    try:
+        mkt_val = max(0.0, float(p_in.get("market_value") or round(unit_price * 0.82, 2)))
+    except Exception:
+        mkt_val = 2.85
+    try:
+        psa9_v = max(0.0, float(p_in.get("projected_psa9") or 18.00))
+    except Exception:
+        psa9_v = 18.00
+    try:
+        psa10_v = max(0.0, float(p_in.get("projected_psa10") or 52.00))
+    except Exception:
+        psa10_v = 52.00
+    try:
+        est_psa_v = float(p_in.get("est_psa") or 9.5)
+    except Exception:
+        est_psa_v = 9.5
+
+    active_calc = calculate_bundle_and_net_profit(
+        unit_price,
+        card_count=card_count,
+        is_total_price=False,
+        platform=platform,
+        buyer_pays_shipping=buyer_pays,
+        policy=policy,
+    )
+    ship_calc = calculate_shipping_tier(
+        active_calc.get("discounted_sale_price", unit_price * card_count),
+        card_count=card_count,
+        policy=policy,
+    )
+    grade_calc = calculate_grading_ev_and_roi(
+        mkt_val,
+        projected_psa9=psa9_v,
+        projected_psa10=psa10_v,
+        est_psa=est_psa_v,
+        policy=policy,
+    )
+    scenarios = {
+        "single_pwe_collx": calculate_bundle_and_net_profit(2.50, card_count=1, platform="collx", buyer_pays_shipping=True, policy=policy),
+        "bundle_3_collx": calculate_bundle_and_net_profit(1.50, card_count=3, platform="collx", buyer_pays_shipping=True, policy=policy),
+        "bundle_5_collx": calculate_bundle_and_net_profit(1.25, card_count=5, platform="collx", buyer_pays_shipping=True, policy=policy),
+        "bundle_10_collx": calculate_bundle_and_net_profit(0.99, card_count=10, platform="collx", buyer_pays_shipping=True, policy=policy),
+        "ground_60_ebay": calculate_bundle_and_net_profit(60.00, card_count=1, platform="ebay", buyer_pays_shipping=True, policy=policy),
+    }
+    return {
+        "active": active_calc,
+        "shipping": ship_calc,
+        "grading_ev": grade_calc,
+        "scenarios": scenarios,
+    }
+
+
+def _resolve_card_by_sku_across_hub(sku: str, batch_name: str = "") -> tuple[dict | None, str, str]:
+    """
+    Looks up `sku` in an uncommitted batch (`Batch_Inventory_Manifest.csv` + `batch_items_metadata.json`)
+    or committed `Inventory.csv` (+ `inventory_valuation_meta.json`).
+    Returns `(card_dict_or_none, source_kind, resolved_batch_name)`.
+    """
+    import cli as _cli_mod
+
+    sk = str(sku or "").strip()
+    if not sk:
+        return None, "", ""
+
+    b_hint = str(batch_name or "").strip()
+    cand_batches: list[Path] = []
+    if b_hint and BATCHES_DIR.exists():
+        cand_batches.append(BATCHES_DIR / b_hint)
+    elif BATCHES_DIR.exists():
+        cand_batches.extend(
+            d for d in BATCHES_DIR.iterdir() if d.is_dir() and d.name.lower() != "archive" and not (d / "_COMMITTED.lock").exists()
+        )
+
+    for b_dir in cand_batches:
+        man_p = b_dir / "Batch_Inventory_Manifest.csv"
+        if not man_p.is_file():
+            continue
+        for rec in _read_csv_records(man_p, max_rows=20000):
+            if str(rec.get("SKU") or "").strip() == sk:
+                out = dict(rec)
+                out["_BatchName"] = b_dir.name
+                meta_p = b_dir / "batch_items_metadata.json"
+                if meta_p.is_file():
+                    try:
+                        rm = json.loads(meta_p.read_text(encoding="utf-8-sig"))
+                        if isinstance(rm, dict) and isinstance(rm.get(sk), dict):
+                            for mk, mv in rm[sk].items():
+                                if mv is not None:
+                                    out[mk] = mv
+                    except Exception:
+                        pass
+                return out, "batch", b_dir.name
+
+    for inv_r in _get_cached_inventory_records():
+        if str(inv_r.get("SKU") or "").strip() == sk:
+            out = dict(inv_r)
+            meta_map = _cli_mod.load_inventory_valuation_meta(_cli_mod.get_inventory_valuation_meta_path(CACHE_SYSTEM_DIR))
+            if sk in meta_map:
+                out.update(meta_map[sk])
+            return out, "inventory", ""
+
+    return None, "", ""
+
+
 def _get_cached_inventory_records() -> list[dict]:
-    """mtime-validated in-memory cache for Inventory.csv (auto-reloads whenever disk file changes)."""
+    """mtime-validated in-memory cache for Inventory.csv enriched with v0.29 valuation sidecar metadata."""
     if not INVENTORY_FILE.exists():
         return []
+    import cli as _cli_mod
     from Core.database import normalize_set_name
 
-    def _norm_rows(rows: list[dict]) -> list[dict]:
+    meta_p = _cli_mod.get_inventory_valuation_meta_path(CACHE_SYSTEM_DIR)
+
+    def _norm_rows(rows: list[dict], meta_map: dict[str, dict]) -> list[dict]:
         for r in rows:
             if "Set" in r:
                 r["Set"] = normalize_set_name(r.get("Set"))
+            sk_k = str(r.get("SKU") or "").strip()
+            if sk_k and sk_k in meta_map:
+                for mk, mv in meta_map[sk_k].items():
+                    if mv is not None:
+                        r[mk] = mv
         return rows
 
     try:
         with _MEM_CACHE_LOCK:
             mt = INVENTORY_FILE.stat().st_mtime
-            if _INV_MEM_CACHE["mtime"] != mt:
-                _INV_MEM_CACHE["rows"] = _norm_rows(_read_csv_records(INVENTORY_FILE, max_rows=50000))
-                _INV_MEM_CACHE["mtime"] = mt
+            meta_mt = meta_p.stat().st_mtime if meta_p.is_file() else -1.0
+            if _INV_META_MTIME_CACHE["mtime"] != meta_mt:
+                _INV_META_MTIME_CACHE["map"] = _cli_mod.load_inventory_valuation_meta(meta_p)
+                _INV_META_MTIME_CACHE["mtime"] = meta_mt
+            if _INV_MEM_CACHE["mtime"] != (mt, meta_mt):
+                _INV_MEM_CACHE["rows"] = _norm_rows(
+                    _read_csv_records(INVENTORY_FILE, max_rows=50000),
+                    dict(_INV_META_MTIME_CACHE["map"]),
+                )
+                _INV_MEM_CACHE["mtime"] = (mt, meta_mt)
             return list(_INV_MEM_CACHE["rows"])
     except Exception:
-        return _norm_rows(_read_csv_records(INVENTORY_FILE, max_rows=50000))
+        return _norm_rows(
+            _read_csv_records(INVENTORY_FILE, max_rows=50000),
+            _cli_mod.load_inventory_valuation_meta(meta_p),
+        )
 
 
 def _load_market_comps_index_safe() -> dict[str, dict]:
@@ -2037,6 +2257,24 @@ def _discover_uncommitted_batches(include_cards_for: str = "") -> list[dict]:
                     for mk in HYDRATE_META_KEYS:
                         if mk in m_entry and m_entry[mk] is not None:
                             row_copy[mk] = m_entry[mk]
+                    for vmk in (
+                        "Rip_Status",
+                        "Is_Rip_Card",
+                        "Shipping_Tier",
+                        "Net_Pocket_Profit",
+                        "Grading_Net_EV",
+                        "Grading_ROI_Pct",
+                        "Cache_TTL_Tier",
+                        "Comp_Count",
+                        "Comp_Confidence",
+                        "Market_Value",
+                        "Suggested_List_Price",
+                        "Projected_PSA9",
+                        "Projected_PSA10",
+                        "Last_Priced_At",
+                    ):
+                        if vmk in m_entry and m_entry[vmk] is not None:
+                            row_copy[vmk] = m_entry[vmk]
                 tagged_rows.append(row_copy)
         lock_reason = str(lock_map.get(d.name) or "")
         out.append({
@@ -3704,7 +3942,14 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
         except TypeError:
             self._send_json(data, status=status, no_cache=no_cache)
 
-    def _send_json(self, data, status: int = 200, no_cache: bool = False, etag: str | None = None):
+    def _send_json(
+        self,
+        data,
+        status: int = 200,
+        no_cache: bool = False,
+        etag: str | None = None,
+        extra_headers: dict[str, str] | None = None,
+    ):
         self._last_http_status = int(status)
         if int(status) >= 400:
             self._last_error_payload = data
@@ -3714,8 +3959,11 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Access-Control-Allow-Origin", "*")
             self.send_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
-            self.send_header("Access-Control-Allow-Headers", "Content-Type, If-None-Match")
+            self.send_header("Access-Control-Allow-Headers", "Content-Type, If-None-Match, Authorization")
             self.send_header("Access-Control-Expose-Headers", "ETag, X-Tabulas-Revision")
+            if extra_headers:
+                for hk, hv in extra_headers.items():
+                    self.send_header(str(hk), str(hv))
             if etag:
                 self.send_header("ETag", f'"{etag}"')
                 self.send_header("X-Tabulas-Revision", str(etag))
@@ -3733,6 +3981,40 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
         except Exception as exc:
             if not _is_benign_socket_disconnect(exc):
                 raise
+
+    def _enforce_remote_bearer_auth(self) -> bool:
+        """
+        Loopback requests (`127.0.0.1`, `::1`, `::ffff:127.0.0.1`) pass directly without token.
+        Non-loopback LAN / Tailscale requests MUST supply a valid `Authorization: Bearer <token>`.
+        """
+        from Core.secret_vault import is_loopback_client_ip, verify_mobile_bearer_token
+
+        ca = getattr(self, "client_address", None)
+        client_ip = str(ca[0]) if (isinstance(ca, (tuple, list)) and ca) else ""
+        if is_loopback_client_ip(client_ip):
+            return True
+
+        hdrs = getattr(self, "headers", None)
+        auth_hdr = str(hdrs.get("Authorization") or "").strip() if hdrs is not None else ""
+        token = ""
+        if auth_hdr.lower().startswith("bearer "):
+            token = auth_hdr[7:].strip()
+        device_meta = verify_mobile_bearer_token(token) if token else None
+        if device_meta:
+            self._authenticated_mobile_device = device_meta
+            return True
+
+        self._send_json(
+            {
+                "ok": False,
+                "success": False,
+                "error": "Unauthorized: valid mobile Bearer token required for remote access",
+            },
+            status=401,
+            no_cache=True,
+            extra_headers={"WWW-Authenticate": 'Bearer realm="TabulasCardHub"'},
+        )
+        return False
 
     def _serve_static_file(self, file_path: Path, root_dir: Path | None = None):
         try:
@@ -3779,7 +4061,7 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
             self.send_response(200)
             self.send_header("Access-Control-Allow-Origin", "*")
             self.send_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
-            self.send_header("Access-Control-Allow-Headers", "Content-Type, If-None-Match")
+            self.send_header("Access-Control-Allow-Headers", "Content-Type, If-None-Match, Authorization")
             self.send_header("Content-Length", "0")
             self.end_headers()
         except Exception as exc:
@@ -3805,6 +4087,8 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
             self._finish_request_log(t0, route_p, query_s, client_ip, default_method="GET")
 
     def _do_get_inner(self):
+        if not self._enforce_remote_bearer_auth():
+            return
         parsed = urlparse(self.path)
         route = unquote(parsed.path)
         query = parse_qs(parsed.query)
@@ -5292,6 +5576,140 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
             )
             return
 
+        if route == "/api/security/secrets/status":
+            self._send_json(_build_security_secrets_status_payload(), no_cache=True)
+            return
+
+        if route == "/api/valuation/policy":
+            from Core.pricing_policy import load_pricing_policy
+
+            pol = load_pricing_policy()
+            flat_q = {k: v[0] for k, v in query.items() if v}
+            preview = _build_policy_live_preview(pol, flat_q)
+            self._send_json({"ok": True, "success": True, "policy": pol, "preview": preview}, no_cache=True)
+            return
+
+        if route == "/api/valuation/audit" or route.startswith("/api/valuation/audit/"):
+            from Core.pricing_policy import (
+                calculate_bundle_and_net_profit,
+                calculate_grading_ev_and_roi,
+                calculate_shipping_tier,
+                load_pricing_policy,
+            )
+            from Core.valuation_engine import detect_rip_card_info, get_card_valuation_audit
+
+            sku_param = ""
+            if route.startswith("/api/valuation/audit/"):
+                sku_param = route[len("/api/valuation/audit/"):].strip().strip("/")
+            if not sku_param:
+                sku_param = str((query.get("sku") or [""])[0]).strip()
+            batch_q = str((query.get("batch_name") or query.get("batch") or [""])[0]).strip()
+            if not sku_param:
+                self._send_json({"ok": False, "success": False, "error": "Missing SKU for valuation audit"}, status=400)
+                return
+
+            card_row, source_kind, resolved_batch = _resolve_card_by_sku_across_hub(sku_param, batch_name=batch_q)
+            audit_raw = get_card_valuation_audit(
+                sku_param,
+                card_fallback=card_row,
+                db_path=_DEFAULT_VALUATION_DB_PATH,
+            )
+            audit_d = dict(audit_raw or {})
+
+            pol = load_pricing_policy()
+            eff_card = dict(card_row or audit_d.get("card") or {"SKU": sku_param})
+            is_rip_c, det_rip_st = detect_rip_card_info(eff_card)
+            rip_status = str(
+                audit_d.get("Rip_Status")
+                or audit_d.get("rip_status")
+                or eff_card.get("Rip_Status")
+                or (det_rip_st if is_rip_c else "")
+            ).strip()
+
+            try:
+                mkt_val = float(
+                    audit_d.get("Market_Value")
+                    or audit_d.get("market_value")
+                    or eff_card.get("Market_Value")
+                    or eff_card.get("Raw_Price")
+                    or 0.0
+                )
+            except Exception:
+                mkt_val = 0.0
+            try:
+                ask_val = float(
+                    audit_d.get("Suggested_List_Price")
+                    or audit_d.get("suggested_list_price")
+                    or eff_card.get("Suggested_List_Price")
+                    or eff_card.get("Rec_Sale_Price")
+                    or mkt_val
+                )
+            except Exception:
+                ask_val = mkt_val
+
+            ship_info = audit_d.get("shipping") if isinstance(audit_d.get("shipping"), dict) else calculate_shipping_tier(ask_val or mkt_val, card=eff_card, policy=pol)
+            profit_info = (
+                audit_d.get("bundle_profit_breakdown")
+                if isinstance(audit_d.get("bundle_profit_breakdown"), dict)
+                else (
+                    audit_d.get("profit")
+                    if isinstance(audit_d.get("profit"), dict)
+                    else calculate_bundle_and_net_profit(ask_val or mkt_val, card=eff_card, policy=pol)
+                )
+            )
+            grading_info = audit_d.get("grading_breakdown") or audit_d.get("grading") or audit_d.get("grading_ev")
+            if not isinstance(grading_info, dict):
+                try:
+                    p9 = float(audit_d.get("Projected_PSA9") or audit_d.get("projected_psa9") or eff_card.get("PSA_9_Price") or 0.0) or None
+                except Exception:
+                    p9 = None
+                try:
+                    p10 = float(audit_d.get("Projected_PSA10") or audit_d.get("projected_psa10") or eff_card.get("PSA_10_Price") or 0.0) or None
+                except Exception:
+                    p10 = None
+                grading_info = calculate_grading_ev_and_roi(
+                    max(mkt_val, 0.20),
+                    projected_psa9=p9,
+                    projected_psa10=p10,
+                    card=eff_card,
+                    policy=pol,
+                )
+
+            accepted = audit_d.get("accepted_comps")
+            if not isinstance(accepted, list):
+                accepted = audit_d.get("comps_used") if isinstance(audit_d.get("comps_used"), list) else []
+            vetoed = audit_d.get("vetoed_comps")
+            if not isinstance(vetoed, list):
+                vetoed = audit_d.get("rejected_comps") if isinstance(audit_d.get("rejected_comps"), list) else (
+                    audit_d.get("vetoed_listings") if isinstance(audit_d.get("vetoed_listings"), list) else []
+                )
+
+            self._send_json(
+                {
+                    "ok": True,
+                    "success": True,
+                    "sku": sku_param,
+                    "source_kind": source_kind,
+                    "batch_name": resolved_batch or batch_q,
+                    "card": eff_card,
+                    **audit_d,
+                    "accepted_comps": accepted,
+                    "vetoed_comps": vetoed,
+                    "is_rip_card": bool(audit_d.get("is_rip_card") or audit_d.get("Is_Rip_Card") or is_rip_c),
+                    "rip_status": rip_status,
+                    "market_value": round(mkt_val, 2),
+                    "suggested_list_price": round(ask_val, 2),
+                    "shipping": ship_info,
+                    "shipping_tier": ship_info.get("shipping_tier") or ship_info.get("Shipping_Tier"),
+                    "profit": profit_info,
+                    "net_pocket_profit": profit_info.get("net_pocket_profit"),
+                    "grading_ev": grading_info,
+                    "quotas": _safe_quota_status(),
+                },
+                no_cache=True,
+            )
+            return
+
         self._send_json({"ok": False, "error": f"Not found: {route}"}, status=404)
 
     def do_POST(self):
@@ -5313,6 +5731,8 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
             self._finish_request_log(t0, route_p, query_s, client_ip, default_method="POST")
 
     def _do_post_inner(self):
+        if not self._enforce_remote_bearer_auth():
+            return
         parsed = urlparse(self.path)
         route = unquote(parsed.path)
         query = parse_qs(parsed.query)
@@ -7022,9 +7442,8 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                 return
 
         if route == "/api/values-comps/refresh" and isinstance(payload, dict):
-            from datetime import datetime as _dt
-            from Core.database import load_inventory_df, save_inventory_df
-            from Core.sales_engine import refresh_single_card_valuation
+            import cli as _cli_mod
+            from Core.database import load_inventory_df
             from Core.valuation_store import record_valuation_snapshot
 
             sku_v = str(payload.get("sku") or payload.get("SKU") or "").strip()
@@ -7038,58 +7457,59 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                 self._send_json({"success": False, "error": "Target SKU/card not found in inventory"}, status=404)
                 return
 
-            val_res = refresh_single_card_valuation(card_dict, allow_live_scp=True, force_refresh=True)
-            changed, updated_skus_count = _apply_valuation_to_active_siblings(
-                inv_df, target_idx, card_dict, val_res, force_clear_if_uncomped=False
+            target_sku_s = str(card_dict.get("SKU") or sku_v).strip()
+            wf_res = _cli_mod.execute_valuation_pricing_workflow(
+                target="inventory",
+                skus=[target_sku_s] if target_sku_s else None,
+                force_refresh=True,
+                offline_only=False,
+                apply_to_stack=True,
+                meta_sidecar_path=_cli_mod.get_inventory_valuation_meta_path(CACHE_SYSTEM_DIR),
             )
-            if changed:
-                save_inventory_df(inv_df)
-
-            if val_res.get("raw_value") is not None and val_res.get("direct_url"):
-                _upsert_market_comp_cache_entry({
-                    "Comp_Key": target_comp_key,
-                    "Set": str(card_dict.get("Set") or ""),
-                    "Subset": str(card_dict.get("Subset") or "Base"),
-                    "Card Number": str(card_dict.get("Card Number") or "").lstrip("#"),
-                    "Player": str(card_dict.get("Player") or ""),
-                    "Print Run": str(card_dict.get("Print Run") or ""),
-                    "Ungraded": f"{float(val_res['raw_value']):.2f}",
-                    "Grade_9": f"{float(val_res['psa_9_value']):.2f}" if val_res.get("psa_9_value") is not None else "",
-                    "BGS_9_5": f"{float(val_res['bgs_9_5_value']):.2f}" if val_res.get("bgs_9_5_value") is not None else "",
-                    "PSA_10": f"{float(val_res['psa_10_value']):.2f}" if val_res.get("psa_10_value") is not None else "",
-                    "Valuation_Source": str(val_res.get("source") or "Verified SCP Exact"),
-                    "Comp_Count": str(len(val_res.get("comps_used") or [])),
-                    "Comp_Confidence": "High" if len(val_res.get("comps_used") or []) >= 3 else "Medium",
-                    "Card_URL": str(val_res.get("direct_url") or ""),
-                    "Source_URL": str(val_res.get("direct_url") or ""),
-                    "Last_Updated": _dt.now().strftime("%Y-%m-%d %H:%M"),
-                })
-
+            with _MEM_CACHE_LOCK:
+                _INV_MEM_CACHE["mtime"] = -1.0
+            _bump_revision("inventory")
+            first_pr = (wf_res.get("results") or [{}])[0]
+            updated_skus_count = len(wf_res.get("updated_skus") or [])
+            raw_f = _cli_mod._safe_pos_float(first_pr.get("Raw_Price"))
+            psa9_f = _cli_mod._safe_pos_float(first_pr.get("PSA_9_Price"))
+            psa10_f = _cli_mod._safe_pos_float(first_pr.get("PSA_10_Price"))
+            val_res = {
+                "raw_value": raw_f,
+                "psa_value": psa10_f or psa9_f,
+                "psa_9_value": psa9_f,
+                "psa_10_value": psa10_f,
+                "active_value": raw_f,
+                "value_kind": "comp",
+                "source": str(first_pr.get("Valuation_Source") or "Valuation Engine"),
+                "comps_used": list(first_pr.get("accepted_comps") or first_pr.get("comps_used") or []),
+                "refreshed_at": first_pr.get("Last_Priced_At"),
+            }
             record_valuation_snapshot(
-                str(card_dict.get("SKU") or sku_v),
+                target_sku_s,
                 {
                     "timestamp": val_res.get("refreshed_at"),
-                    "raw_value": val_res.get("raw_value"),
+                    "raw_value": raw_f,
                     "psa_value": val_res.get("psa_value"),
-                    "bgs_value": val_res.get("bgs_value"),
-                    "active_value": val_res.get("active_value"),
-                    "value_kind": val_res.get("value_kind") or "comp",
-                    "source": val_res.get("source") or "Comp Refresh",
+                    "bgs_value": None,
+                    "active_value": raw_f,
+                    "value_kind": "comp",
+                    "source": val_res["source"],
                     "grade_label": str(card_dict.get("Graded_Grade") or card_dict.get("Est_Grade") or ""),
                     "card_key": target_card_key,
-                    "note": f"Refreshed ({len(val_res.get('matched_comps') or [])} matched, {len(val_res.get('rejected_comps') or [])} rejected, {updated_skus_count} SKU(s) updated)",
+                    "note": f"Refreshed via v0.29 Valuation Engine ({updated_skus_count} SKU(s) updated)",
                 },
                 force=True,
             )
-
-            records_after = inv_df.to_dict(orient="records")
-            detail = _build_hydrated_values_comps_detail(card_key_v or str(card_dict.get("SKU") or sku_v), records_after)
+            inv_after = load_inventory_df()
+            records_after = inv_after.to_dict(orient="records") if inv_after is not None and not inv_after.empty else []
+            detail = _build_hydrated_values_comps_detail(card_key_v or target_sku_s, records_after)
             self._send_json({
                 "success": True,
                 "valuation": val_res,
                 "detail": detail,
                 "updated_skus_count": updated_skus_count,
-                "comps_used": detail.get("comps_used") or val_res.get("comps_used") or [],
+                "comps_used": val_res["comps_used"],
                 "source_links": detail.get("source_links") or [],
             })
             return
@@ -7218,142 +7638,42 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
             return
 
         if route == "/api/values-comps/bind-url" and isinstance(payload, dict):
-            from datetime import datetime as _dt
-            from Core.comp_provenance import (
-                clear_pinned_comp_url,
-                set_pinned_comp_url,
-                upsert_card_provenance,
-            )
-            from Core.database import load_inventory_df, save_inventory_df
-            from Core.graded_cards import is_card_graded
-            from Core.market_engine import (
-                fetch_valuation_from_pinned_url,
-                validate_sportscardspro_card_url,
-            )
-            from Core.valuation_store import record_valuation_snapshot
+            from Core.comp_provenance import clear_pinned_comp_url
+            from Core.database import load_inventory_df
 
             sku_v = str(payload.get("sku") or payload.get("SKU") or "").strip()
             card_key_v = str(payload.get("card_key") or "").strip()
             action_b = str(payload.get("action") or "bind").strip().lower()
+
+            if action_b != "unpin":
+                self._send_json(
+                    {
+                        "ok": False,
+                        "success": False,
+                        "retired": True,
+                        "error": "SportsCardsPro automated scraping is retired in v0.29. Use /api/valuation/price-cards or /api/valuation/ai-deep-comp instead.",
+                    },
+                    status=410,
+                )
+                return
+
             inv_df = load_inventory_df()
             if inv_df is None or inv_df.empty:
                 self._send_json({"success": False, "error": "Inventory is empty"}, status=404)
                 return
-            target_idx, card_dict, target_comp_key, target_card_key = _resolve_values_comps_target_row(inv_df, sku_v, card_key_v)
+            target_idx, card_dict, target_comp_key, _ = _resolve_values_comps_target_row(inv_df, sku_v, card_key_v)
             if target_idx is None:
                 self._send_json({"success": False, "error": "Target SKU/card not found in inventory"}, status=404)
                 return
 
-            if action_b == "unpin":
-                unpinned = clear_pinned_comp_url(target_comp_key)
-                records_after = inv_df.to_dict(orient="records")
-                detail = _build_hydrated_values_comps_detail(card_key_v or str(card_dict.get("SKU") or sku_v), records_after)
-                self._send_json({
-                    "success": True,
-                    "unpinned": unpinned,
-                    "detail": detail,
-                    "updated_skus_count": 0,
-                })
-                return
-
-            raw_url = str(payload.get("url") or "").strip()
-            try:
-                clean_url = validate_sportscardspro_card_url(raw_url)
-            except ValueError as ve:
-                self._send_json({"success": False, "error": str(ve)}, status=400)
-                return
-
-            try:
-                pinned_res = fetch_valuation_from_pinned_url(card_dict, clean_url)
-            except ValueError as ve:
-                self._send_json({"success": False, "error": str(ve)}, status=400)
-                return
-            except Exception as exc:
-                self._send_json({"success": False, "error": f"Failed to fetch pinned URL: {exc}"}, status=502)
-                return
-
-            set_pinned_comp_url(target_comp_key, clean_url, card_key=target_card_key)
-            upsert_card_provenance(
-                target_comp_key,
-                pinned_res.get("source_quotes") or {},
-                pinned_res.get("comps_used") or [],
-                card_key=target_card_key,
-                matched_title=str(pinned_res.get("matched_title") or ""),
-                direct_url=clean_url,
-                match_kind="PINNED_EXACT",
-                pinned_url=clean_url,
-            )
-            _upsert_market_comp_cache_entry(pinned_res)
-
-            def _opt_pos(v):
-                try:
-                    f = float(str(v or "").strip().replace("$", "").replace(",", ""))
-                    return round(f, 2) if f > 0 else None
-                except Exception:
-                    return None
-
-            raw_val = _opt_pos(pinned_res.get("Ungraded"))
-            psa_9_val = _opt_pos(pinned_res.get("Grade_9"))
-            psa_10_val = _opt_pos(pinned_res.get("PSA_10"))
-            bgs_9_5_val = _opt_pos(pinned_res.get("BGS_9_5"))
-            psa_val = psa_10_val if psa_10_val is not None else psa_9_val
-            bgs_val = bgs_9_5_val
-            graded = is_card_graded(card_dict)
-            active_val = (psa_val or bgs_val or raw_val) if graded else raw_val
-            ref_iso = _dt.now().isoformat(timespec="seconds")
-
-            val_res = {
-                "raw_value": raw_val,
-                "psa_value": psa_val,
-                "bgs_value": bgs_val,
-                "psa_9_value": psa_9_val,
-                "psa_10_value": psa_10_val,
-                "bgs_9_5_value": bgs_9_5_val,
-                "active_value": active_val,
-                "value_kind": "graded" if graded else "raw",
-                "source": "Pinned SCP Match",
-                "direct_url": clean_url,
-                "pinned_url": clean_url,
-                "matched_title": str(pinned_res.get("matched_title") or ""),
-                "match_kind": "PINNED_EXACT",
-                "comps_used": list(pinned_res.get("comps_used") or []),
-                "source_quotes": dict(pinned_res.get("source_quotes") or {}),
-                "refreshed_at": ref_iso,
-            }
-
-            changed, updated_skus_count = _apply_valuation_to_active_siblings(
-                inv_df, target_idx, card_dict, val_res, force_clear_if_uncomped=False
-            )
-            if changed:
-                save_inventory_df(inv_df)
-
-            record_valuation_snapshot(
-                str(card_dict.get("SKU") or sku_v),
-                {
-                    "timestamp": ref_iso,
-                    "raw_value": raw_val,
-                    "psa_value": psa_val,
-                    "bgs_value": bgs_val,
-                    "active_value": active_val,
-                    "value_kind": val_res["value_kind"],
-                    "source": "Pinned SCP Match",
-                    "grade_label": str(card_dict.get("Graded_Grade") or card_dict.get("Est_Grade") or ""),
-                    "card_key": target_card_key,
-                    "note": f"Pinned exact SportsCardsPro URL ({clean_url}) across {updated_skus_count} SKU(s)",
-                },
-                force=True,
-            )
-
+            unpinned = clear_pinned_comp_url(target_comp_key)
             records_after = inv_df.to_dict(orient="records")
             detail = _build_hydrated_values_comps_detail(card_key_v or str(card_dict.get("SKU") or sku_v), records_after)
             self._send_json({
                 "success": True,
-                "pinned_url": clean_url,
-                "valuation": val_res,
+                "unpinned": unpinned,
                 "detail": detail,
-                "updated_skus_count": updated_skus_count,
-                "comps_used": detail.get("comps_used") or val_res["comps_used"],
-                "source_links": detail.get("source_links") or [],
+                "updated_skus_count": 0,
             })
             return
 
@@ -10407,6 +10727,353 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
             self._send_json({"success": True, "lanes": _get_live_lanes_and_logs()})
             return
 
+        if route == "/api/security/secrets" and isinstance(payload, dict):
+            from Core.secret_vault import (
+                canonicalize_secret_key,
+                migrate_legacy_plaintext_keys,
+                set_secret,
+            )
+
+            act_sec = str(payload.get("action") or "").strip().lower()
+            if act_sec == "migrate_legacy":
+                try:
+                    mig_res = migrate_legacy_plaintext_keys(base_dir=_get_effective_hub_base_dir())
+                except Exception as exc:
+                    self._send_json({"ok": False, "success": False, "error": str(exc)}, status=400)
+                    return
+                safe_mig = {
+                    "migrated_keys": list(mig_res.get("migrated_keys") or []),
+                    "scrubbed_files": list(mig_res.get("scrubbed_files") or []),
+                    "migrated_count": int(mig_res.get("migrated_count") or 0),
+                }
+                _log_ui_action_to_file("Security", "Migrated Legacy API Keys to DPAPI Vault", f"migrated_count={safe_mig['migrated_count']}")
+                self._send_json({**_build_security_secrets_status_payload(), "migration": safe_mig}, no_cache=True)
+                return
+
+            updated_keys: list[str] = []
+            try:
+                if isinstance(payload.get("secrets"), dict):
+                    for raw_k, raw_v in payload["secrets"].items():
+                        val_s = str(raw_v if raw_v is not None else "").strip()
+                        if not val_s:
+                            continue
+                        canon_k = canonicalize_secret_key(str(raw_k))
+                        set_secret(canon_k, val_s)
+                        updated_keys.append(canon_k)
+                else:
+                    prov_k = str(payload.get("provider") or payload.get("key_name") or payload.get("key") or "").strip()
+                    val_s = str(payload.get("value") if payload.get("value") is not None else (payload.get("secret") or "")).strip()
+                    if not prov_k or not val_s:
+                        self._send_json(
+                            {"ok": False, "success": False, "error": "Both 'provider' and non-empty 'value' are required"},
+                            status=400,
+                        )
+                        return
+                    canon_k = canonicalize_secret_key(prov_k)
+                    set_secret(canon_k, val_s)
+                    updated_keys.append(canon_k)
+            except ValueError as ve:
+                self._send_json({"ok": False, "success": False, "error": str(ve)}, status=400)
+                return
+
+            _log_ui_action_to_file("Security", "Saved API Secret(s) to Vault", f"keys={','.join(updated_keys)}")
+            self._send_json({**_build_security_secrets_status_payload(), "updated_keys": updated_keys}, no_cache=True)
+            return
+
+        if route == "/api/security/mobile-devices" and isinstance(payload, dict):
+            from Core.secret_vault import create_mobile_device_token
+
+            label_s = str(payload.get("label") or "").strip() or "Mobile Device"
+            created = create_mobile_device_token(label_s)
+            _log_ui_action_to_file("Security", f"Paired Mobile Device ({created.get('label')})", f"device_id={created.get('device_id')}")
+            self._send_json(
+                {
+                    "ok": True,
+                    "success": True,
+                    "device": {k: v for k, v in created.items() if k != "token"},
+                    "token": created.get("token"),
+                    **created,
+                    "mobile_devices": _safe_public_mobile_devices(),
+                },
+                no_cache=True,
+            )
+            return
+
+        if route == "/api/valuation/policy" and isinstance(payload, dict):
+            from Core.pricing_policy import (
+                _apply_flat_policy_aliases,
+                _deep_merge_dict,
+                load_pricing_policy,
+                save_pricing_policy,
+            )
+
+            updates_obj = payload.get("policy") if isinstance(payload.get("policy"), dict) else {
+                k: v for k, v in payload.items() if k not in ("preview_only", "preview_params")
+            }
+            preview_params = payload.get("preview_params") if isinstance(payload.get("preview_params"), dict) else payload
+            if bool(payload.get("preview_only", False)):
+                cand_pol = _deep_merge_dict(load_pricing_policy(), updates_obj)
+                _apply_flat_policy_aliases(cand_pol, updates_obj)
+                self._send_json(
+                    {
+                        "ok": True,
+                        "success": True,
+                        "preview_only": True,
+                        "policy": cand_pol,
+                        "preview": _build_policy_live_preview(cand_pol, preview_params),
+                    },
+                    no_cache=True,
+                )
+                return
+
+            saved_pol = save_pricing_policy(updates_obj)
+            _log_ui_action_to_file("Valuation", "Updated Storefront Pricing & Shipping Policy")
+            self._send_json(
+                {
+                    "ok": True,
+                    "success": True,
+                    "policy": saved_pol,
+                    "preview": _build_policy_live_preview(saved_pol, preview_params),
+                },
+                no_cache=True,
+            )
+            return
+
+        if route == "/api/valuation/price-cards" and isinstance(payload, dict):
+            import cli as _cli_mod
+
+            b_name = str(payload.get("batch_name") or payload.get("batchName") or "").strip()
+            raw_skus = payload.get("skus") if isinstance(payload.get("skus"), list) else (
+                [payload["sku"]] if payload.get("sku") else (
+                    [payload["SKU"]] if payload.get("SKU") else None
+                )
+            )
+            skus_list = [str(s).strip() for s in (raw_skus or []) if str(s or "").strip()] or None
+            ad_hoc_cards: list[dict] | None = None
+            if isinstance(payload.get("cards"), list):
+                ad_hoc_cards = [dict(c) for c in payload["cards"] if isinstance(c, dict)]
+            elif isinstance(payload.get("card"), dict):
+                ad_hoc_cards = [dict(payload["card"])]
+
+            force_ref = bool(payload.get("force_refresh", False))
+            offline_only = bool(payload.get("offline_only", False))
+            unvalued_only = bool(payload.get("unvalued_only", False)) or str(payload.get("scope") or "").strip().lower() == "unvalued_only"
+            set_filter = str(payload.get("set_filter") or payload.get("set_name") or "").strip()
+            rip_status_ovr = str(payload.get("rip_status") or payload.get("Rip_Status") or "").strip() or None
+            apply_to_stack = bool(payload.get("apply_to_stack", True))
+            persist_flag = bool(payload.get("persist", True))
+            force_bg = bool(payload.get("background", False))
+            instant_opt = payload.get("instant")
+
+            if instant_opt is True or ad_hoc_cards is not None:
+                run_instant = True
+            elif force_bg or instant_opt is False:
+                run_instant = False
+            elif skus_list is not None and len(skus_list) <= 5:
+                run_instant = True
+            else:
+                run_instant = False
+
+            if run_instant:
+                wf_res = _cli_mod.execute_valuation_pricing_workflow(
+                    target="batch" if b_name else str(payload.get("target") or "inventory"),
+                    batch_name=b_name,
+                    batches_dir=BATCHES_DIR,
+                    inventory_file=INVENTORY_FILE if INVENTORY_FILE.exists() else None,
+                    meta_sidecar_path=_cli_mod.get_inventory_valuation_meta_path(CACHE_SYSTEM_DIR),
+                    skus=skus_list,
+                    cards=ad_hoc_cards,
+                    unvalued_only=unvalued_only,
+                    set_filter=set_filter,
+                    force_refresh=force_ref,
+                    offline_only=offline_only,
+                    rip_status=rip_status_ovr,
+                    apply_to_stack=apply_to_stack,
+                    persist=persist_flag,
+                    transport=_DEFAULT_VALUATION_TRANSPORT,
+                    db_path=_DEFAULT_VALUATION_DB_PATH,
+                )
+                if not wf_res.get("ok", True):
+                    self._send_json(wf_res, status=404, no_cache=True)
+                    return
+                if persist_flag and wf_res.get("updated_skus"):
+                    with _MEM_CACHE_LOCK:
+                        _INV_MEM_CACHE["mtime"] = -1.0
+                    _bump_revision("inventory")
+                    _bump_revision("batches")
+                results_arr = wf_res.get("results") or []
+                self._send_json(
+                    {
+                        **wf_res,
+                        "mode": "instant",
+                        "result": results_arr[0] if len(results_arr) == 1 else None,
+                        "quotas": _safe_quota_status(),
+                    },
+                    no_cache=True,
+                )
+                return
+
+            job_title = (
+                f"Price Cards ({len(skus_list)} SKU(s) in {b_name or 'Inventory'})"
+                if skus_list
+                else f"Price Cards ({b_name or 'Inventory'})"
+            )
+            bg_payload = {
+                "target": "batch" if b_name else str(payload.get("target") or "inventory"),
+                "batch_name": b_name,
+                "skus": skus_list or [],
+                "scope": str(payload.get("scope") or "all"),
+                "unvalued_only": unvalued_only,
+                "set_filter": set_filter,
+                "force_refresh": force_ref,
+                "offline_only": offline_only,
+                "rip_status": rip_status_ovr,
+                "apply_to_stack": apply_to_stack,
+            }
+            res_job = _cli_mod.start_or_queue_background_job(
+                job_type="price_cards",
+                title=job_title,
+                payload=bg_payload,
+                lane=None,
+                execution_mode="queue",
+            )
+            _log_ui_action_to_file("Valuation", job_title, f"Dispatched to {res_job.get('lane')} (PID {res_job.get('pid')})")
+            self._send_json(
+                {
+                    "ok": True,
+                    "success": True,
+                    "mode": "background",
+                    "asyncJob": True,
+                    **res_job,
+                    "lanes": _get_live_lanes_and_logs(),
+                    "quotas": _safe_quota_status(),
+                },
+                no_cache=True,
+            )
+            return
+
+        if route == "/api/valuation/ai-deep-comp" and isinstance(payload, dict):
+            import cli as _cli_mod
+            from Core.ai_comp_analyst import SUPPORTED_AI_COMP_MODELS, run_ai_deep_comp
+
+            sku_s = str(payload.get("sku") or payload.get("SKU") or "").strip()
+            b_name = str(payload.get("batch_name") or payload.get("batchName") or "").strip()
+            model_id = str(payload.get("model_id") or "gemini-4-hydrogen").strip() or "gemini-4-hydrogen"
+            persist_flag = bool(payload.get("persist", True))
+
+            if model_id not in SUPPORTED_AI_COMP_MODELS:
+                self._send_json(
+                    {
+                        "ok": False,
+                        "success": False,
+                        "error": f"Unsupported AI comp model {model_id!r}. Supported: {', '.join(SUPPORTED_AI_COMP_MODELS)}",
+                    },
+                    status=400,
+                )
+                return
+
+            resolved_card, source_kind, resolved_batch = _resolve_card_by_sku_across_hub(sku_s, batch_name=b_name) if sku_s else (None, "", "")
+            card_in = dict(resolved_card or {})
+            if isinstance(payload.get("card"), dict):
+                card_in.update(payload["card"])
+            if sku_s and not card_in.get("SKU"):
+                card_in["SKU"] = sku_s
+            if not card_in:
+                self._send_json({"ok": False, "success": False, "error": "Card or valid SKU required for AI Deep-Comp"}, status=404)
+                return
+
+            try:
+                ai_res = run_ai_deep_comp(
+                    card_in,
+                    model_id=model_id,
+                    transport=_DEFAULT_AI_COMP_TRANSPORT,
+                    db_path=_DEFAULT_VALUATION_DB_PATH,
+                )
+            except Exception as exc:
+                self._send_json({"ok": False, "success": False, "error": str(exc), "quotas": _safe_quota_status()}, status=400, no_cache=True)
+                return
+
+            ai_d = dict(ai_res or {})
+            if not ai_d.get("Comp_Source") and not ai_d.get("Valuation_Source"):
+                ai_d["Comp_Source"] = "AI Grounded Comp"
+
+            csv_u, ext_u = _cli_mod.normalize_priced_card_fields(card_in, ai_d)
+            updated_skus: list[str] = []
+
+            if persist_flag and sku_s and ai_d.get("ok", True) is not False and csv_u.get("Raw_Price"):
+                if source_kind == "batch" and resolved_batch:
+                    b_dir = BATCHES_DIR / resolved_batch
+                    man_p = b_dir / "Batch_Inventory_Manifest.csv"
+                    meta_p = b_dir / "batch_items_metadata.json"
+                    if man_p.is_file():
+                        import pandas as pd
+
+                        with interprocess_file_lock(b_dir / ".manifest_flush.lock"):
+                            df_m = pd.read_csv(man_p, dtype=str, keep_default_na=False)
+                            for i_r, r_m in df_m.iterrows():
+                                if str(r_m.get("SKU") or "").strip() == sku_s:
+                                    for ck, cv in csv_u.items():
+                                        if ck not in df_m.columns:
+                                            df_m[ck] = ""
+                                        df_m.at[i_r, ck] = str(cv)
+                                    updated_skus.append(sku_s)
+                            if updated_skus:
+                                atomic_write_text(man_p, df_m.to_csv(index=False), encoding="utf-8-sig")
+                            fm = {}
+                            if meta_p.is_file():
+                                try:
+                                    rm2 = json.loads(meta_p.read_text(encoding="utf-8-sig"))
+                                    if isinstance(rm2, dict):
+                                        fm = {str(k).strip(): dict(v) for k, v in rm2.items() if isinstance(v, dict)}
+                                except Exception:
+                                    fm = {}
+                            cur_m = dict(fm.get(sku_s) or {})
+                            cur_m.update(ext_u)
+                            cur_m["ai_deep_comp"] = ai_d
+                            fm[sku_s] = cur_m
+                            atomic_write_text(meta_p, json.dumps(fm, indent=2, ensure_ascii=False), encoding="utf-8")
+                        _bump_revision("batches")
+                elif source_kind == "inventory" and INVENTORY_FILE.exists():
+                    import pandas as pd
+
+                    inv_lock = INVENTORY_FILE.with_suffix(".csv.lock")
+                    with interprocess_file_lock(inv_lock):
+                        df_i = pd.read_csv(INVENTORY_FILE, dtype=str, keep_default_na=False)
+                        for i_r, r_i in df_i.iterrows():
+                            if str(r_i.get("SKU") or "").strip() == sku_s:
+                                for ck, cv in csv_u.items():
+                                    if ck in df_i.columns:
+                                        df_i.at[i_r, ck] = str(cv)
+                                updated_skus.append(sku_s)
+                        if updated_skus:
+                            atomic_write_text(INVENTORY_FILE, df_i.to_csv(index=False), encoding="utf-8-sig")
+                    meta_u = {**ext_u, "ai_deep_comp": ai_d}
+                    _cli_mod.upsert_inventory_valuation_meta(
+                        {sku_s: meta_u},
+                        _cli_mod.get_inventory_valuation_meta_path(CACHE_SYSTEM_DIR),
+                    )
+                    with _MEM_CACHE_LOCK:
+                        _INV_MEM_CACHE["mtime"] = -1.0
+                    _bump_revision("inventory")
+
+            self._send_json(
+                {
+                    "ok": bool(ai_d.get("ok", True)),
+                    "success": bool(ai_d.get("success", ai_d.get("ok", True))),
+                    "sku": sku_s,
+                    "batch_name": resolved_batch or b_name,
+                    "model_id": model_id,
+                    "analysis": ai_d,
+                    **ai_d,
+                    **csv_u,
+                    **ext_u,
+                    "updated_skus": updated_skus,
+                    "quotas": _safe_quota_status(),
+                },
+                no_cache=True,
+            )
+            return
+
         self._send_json({"success": False, "error": f"Not found: {route}"}, status=404)
 
     def do_DELETE(self):
@@ -10428,6 +11095,8 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
             self._finish_request_log(t0, route_p, query_s, client_ip, default_method="DELETE")
 
     def _do_delete_inner(self):
+        if not self._enforce_remote_bearer_auth():
+            return
         parsed = urlparse(self.path)
         route = unquote(parsed.path)
         query = parse_qs(parsed.query)
@@ -10447,6 +11116,60 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
             if not isinstance(payload, dict):
                 self._send_json({"ok": False, "success": False, "error": "Invalid JSON object payload"}, status=400)
                 return
+
+        if route.startswith("/api/security/secrets/"):
+            from Core.secret_vault import canonicalize_secret_key, delete_secret
+
+            raw_prov = route[len("/api/security/secrets/"):].strip().strip("/")
+            try:
+                canon_k = canonicalize_secret_key(raw_prov)
+            except ValueError as ve:
+                self._send_json({"ok": False, "success": False, "error": str(ve)}, status=400)
+                return
+            deleted = delete_secret(canon_k)
+            _log_ui_action_to_file("Security", f"Deleted API Secret ({canon_k})", f"deleted={deleted}")
+            self._send_json(
+                {
+                    **_build_security_secrets_status_payload(),
+                    "provider": canon_k,
+                    "deleted": bool(deleted),
+                },
+                no_cache=True,
+            )
+            return
+
+        if route.startswith("/api/security/mobile-devices/"):
+            from Core.secret_vault import revoke_mobile_device
+
+            dev_id = route[len("/api/security/mobile-devices/"):].strip().strip("/")
+            if not dev_id:
+                self._send_json({"ok": False, "success": False, "error": "Missing device_id"}, status=400)
+                return
+            revoked = revoke_mobile_device(dev_id)
+            if not revoked:
+                self._send_json(
+                    {
+                        "ok": False,
+                        "success": False,
+                        "error": f"Mobile device not found: {dev_id}",
+                        "mobile_devices": _safe_public_mobile_devices(),
+                    },
+                    status=404,
+                    no_cache=True,
+                )
+                return
+            _log_ui_action_to_file("Security", f"Revoked Mobile Device ({dev_id})")
+            self._send_json(
+                {
+                    "ok": True,
+                    "success": True,
+                    "device_id": dev_id,
+                    "revoked": True,
+                    "mobile_devices": _safe_public_mobile_devices(),
+                },
+                no_cache=True,
+            )
+            return
 
         if route.startswith("/api/scope-filters"):
             try:
