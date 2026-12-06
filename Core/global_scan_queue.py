@@ -204,6 +204,13 @@ _GRADED_MANIFEST_EXTRA_COLS: tuple[str, ...] = (
     "Slab_Verified",
     "Skip_Label",
     "Stage2_Status",
+    "Stack_ID",
+    "Stack_Role",
+    "Stack_Count",
+    "Stack_Seq",
+    "Excluded_Identities",
+    "Unknown_Card",
+    "Priority_Lane",
 )
 
 _USER_EDITABLE_MANIFEST_FIELDS: tuple[str, ...] = (
@@ -224,11 +231,20 @@ _USER_EDITABLE_MANIFEST_FIELDS: tuple[str, ...] = (
     "Min_Sale_Price",
     "Rec_Sale_Price",
     "Manual_Override",
+    "Centering_Manual_Override",
+    "Stack_ID",
+    "Stack_Role",
+    "Stack_Count",
+    "Stack_Seq",
+    "Excluded_Identities",
+    "Unknown_Card",
 )
 
 
 def _get_manifest_columns() -> list[str]:
     cols = list(BATCH_MANIFEST_COLUMNS)
+    if "Centering_Manual_Override" not in cols:
+        cols.append("Centering_Manual_Override")
     for extra in _GRADED_MANIFEST_EXTRA_COLS:
         if extra not in cols:
             cols.append(extra)
@@ -379,6 +395,9 @@ CREATE TABLE IF NOT EXISTS scan_batches (
     pre_quarantined_count INTEGER NOT NULL DEFAULT 0,
     first_sku TEXT NOT NULL DEFAULT '',
     last_sku TEXT NOT NULL DEFAULT '',
+    allow_cardsight INTEGER NOT NULL DEFAULT 0,
+    cardsight_calls_used INTEGER NOT NULL DEFAULT 0,
+    cardsight_stacks_json TEXT NOT NULL DEFAULT '[]',
     created_at REAL NOT NULL DEFAULT 0.0,
     updated_at REAL NOT NULL DEFAULT 0.0,
     completed_at REAL
@@ -393,6 +412,16 @@ CREATE TABLE IF NOT EXISTS scan_card_items (
     source_key TEXT NOT NULL DEFAULT '',
     unit_json TEXT NOT NULL DEFAULT '{}',
     status TEXT NOT NULL DEFAULT 'pending',
+    priority_lane INTEGER NOT NULL DEFAULT 2,
+    triage_score REAL NOT NULL DEFAULT 0.0,
+    triage_json TEXT NOT NULL DEFAULT '{}',
+    stack_id TEXT NOT NULL DEFAULT '',
+    stack_role TEXT NOT NULL DEFAULT 'leader',
+    stack_seq INTEGER NOT NULL DEFAULT 1,
+    stack_count INTEGER NOT NULL DEFAULT 1,
+    excluded_identities_json TEXT NOT NULL DEFAULT '[]',
+    unknown_card INTEGER NOT NULL DEFAULT 0,
+    allow_cardsight INTEGER NOT NULL DEFAULT 0,
     worker_id TEXT,
     worker_pid INTEGER,
     claimed_at REAL,
@@ -413,6 +442,12 @@ CREATE INDEX IF NOT EXISTS idx_scan_batches_order_status
 
 CREATE INDEX IF NOT EXISTS idx_scan_items_claim
     ON scan_card_items(status, batting_order, batch_name, scan_index);
+
+CREATE INDEX IF NOT EXISTS idx_scan_items_priority_claim
+    ON scan_card_items(status, priority_lane, batting_order, item_id);
+
+CREATE INDEX IF NOT EXISTS idx_scan_items_stack
+    ON scan_card_items(batch_name, stack_id, stack_seq);
 
 CREATE INDEX IF NOT EXISTS idx_scan_items_batch_scan
     ON scan_card_items(batch_name, scan_index);
@@ -442,8 +477,50 @@ CREATE TABLE IF NOT EXISTS stage2_polish_queue (
 def _configure_sqlite_pragmas(conn: sqlite3.Connection) -> None:
     conn.execute("PRAGMA journal_mode=WAL;")
     conn.execute("PRAGMA synchronous=NORMAL;")
-    conn.execute("PRAGMA busy_timeout=10000;")
+    conn.execute("PRAGMA busy_timeout=5000;")
     conn.execute("PRAGMA foreign_keys=ON;")
+
+
+def _ensure_v28_scan_queue_schema(conn: sqlite3.Connection) -> None:
+    """Idempotent `ALTER TABLE` migration for v0.28 priority lanes, Copy Stacks, and CardSightAI caps."""
+    for tbl, col_defs in (
+        (
+            "scan_batches",
+            (
+                "allow_cardsight INTEGER NOT NULL DEFAULT 0",
+                "cardsight_calls_used INTEGER NOT NULL DEFAULT 0",
+                "cardsight_stacks_json TEXT NOT NULL DEFAULT '[]'",
+            ),
+        ),
+        (
+            "scan_card_items",
+            (
+                "priority_lane INTEGER NOT NULL DEFAULT 2",
+                "triage_score REAL NOT NULL DEFAULT 0.0",
+                "triage_json TEXT NOT NULL DEFAULT '{}'",
+                "stack_id TEXT NOT NULL DEFAULT ''",
+                "stack_role TEXT NOT NULL DEFAULT 'leader'",
+                "stack_seq INTEGER NOT NULL DEFAULT 1",
+                "stack_count INTEGER NOT NULL DEFAULT 1",
+                "excluded_identities_json TEXT NOT NULL DEFAULT '[]'",
+                "unknown_card INTEGER NOT NULL DEFAULT 0",
+                "allow_cardsight INTEGER NOT NULL DEFAULT 0",
+            ),
+        ),
+    ):
+        for c_def in col_defs:
+            try:
+                conn.execute(f"ALTER TABLE {tbl} ADD COLUMN {c_def}")
+            except sqlite3.OperationalError:
+                pass
+    for idx_sql in (
+        "CREATE INDEX IF NOT EXISTS idx_scan_items_priority_claim ON scan_card_items(status, priority_lane, batting_order, item_id)",
+        "CREATE INDEX IF NOT EXISTS idx_scan_items_stack ON scan_card_items(batch_name, stack_id, stack_seq)",
+    ):
+        try:
+            conn.execute(idx_sql)
+        except sqlite3.OperationalError:
+            pass
 
 
 def _open_queue_db(db_path: Optional[Path | str] = None, *, ensure_schema: bool = True) -> sqlite3.Connection:
@@ -459,6 +536,7 @@ def _open_queue_db(db_path: Optional[Path | str] = None, *, ensure_schema: bool 
             with _DB_INIT_LOCK:
                 if key not in _INITIALIZED_DB_PATHS or not eff_path.exists():
                     conn.executescript(_SCHEMA_SQL)
+                    _ensure_v28_scan_queue_schema(conn)
                     _configure_sqlite_pragmas(conn)
                     _INITIALIZED_DB_PATHS.add(key)
                 else:
@@ -468,7 +546,8 @@ def _open_queue_db(db_path: Optional[Path | str] = None, *, ensure_schema: bool 
                     ).fetchone()
                     if chk is None:
                         conn.executescript(_SCHEMA_SQL)
-                        _configure_sqlite_pragmas(conn)
+                    _ensure_v28_scan_queue_schema(conn)
+                    _configure_sqlite_pragmas(conn)
     except Exception:
         conn.close()
         raise
@@ -679,8 +758,32 @@ def _normalize_incoming_batch_spec(raw_spec: dict[str, Any], default_order: int)
     parallel_heavy_mode = bool(raw_spec.get("parallel_heavy_mode", raw_spec.get("parallelHeavyMode", False)))
     auto_split_flatbed = bool(raw_spec.get("auto_split_flatbed", raw_spec.get("autoSplitFlatbed", True)))
     flatbed_flip_mode = str(raw_spec.get("flatbed_flip_mode") or "auto").strip() or "auto"
+    scope_allows_cs = any(
+        isinstance(sf, dict) and bool(sf.get("allow_cardsight", sf.get("allowCardsight", False)))
+        for sf in norm_filters
+    )
+    if "allow_cardsight" in raw_spec or "allowCardsight" in raw_spec:
+        allow_cardsight = bool(raw_spec.get("allow_cardsight", raw_spec.get("allowCardsight", False)))
+    else:
+        allow_cardsight = bool(scope_allows_cs)
     enable_cardsight_fallback = bool(
-        raw_spec.get("enable_cardsight_fallback", raw_spec.get("enableCardsightFallback", True))
+        raw_spec.get("enable_cardsight_fallback", raw_spec.get("enableCardsightFallback", allow_cardsight))
+    )
+    enable_copy_stacking = bool(raw_spec.get("enable_copy_stacking", raw_spec.get("enableCopyStacking", True)))
+    ocr_signals_by_source = (
+        dict(raw_spec["ocr_signals_by_source"])
+        if isinstance(raw_spec.get("ocr_signals_by_source"), dict)
+        else {}
+    )
+    priority_lanes_by_source = (
+        dict(raw_spec["priority_lanes_by_source"])
+        if isinstance(raw_spec.get("priority_lanes_by_source"), dict)
+        else {}
+    )
+    quality_flags_by_source = (
+        dict(raw_spec["quality_flags_by_source"])
+        if isinstance(raw_spec.get("quality_flags_by_source"), dict)
+        else {}
     )
     is_graded_batch = (card_size == "graded") or bool(raw_spec.get("is_graded_batch", False))
     enable_cert_lookup = bool(raw_spec.get("enable_cert_lookup", False))
@@ -719,13 +822,24 @@ def _normalize_incoming_batch_spec(raw_spec: dict[str, Any], default_order: int)
         "parallel_heavy_mode": parallel_heavy_mode,
         "auto_split_flatbed": auto_split_flatbed,
         "flatbed_flip_mode": flatbed_flip_mode,
+        "allow_cardsight": allow_cardsight,
         "enable_cardsight_fallback": enable_cardsight_fallback,
+        "enable_copy_stacking": enable_copy_stacking,
+        "ocr_signals_by_source": ocr_signals_by_source,
+        "priority_lanes_by_source": priority_lanes_by_source,
+        "quality_flags_by_source": quality_flags_by_source,
         "is_graded_batch": is_graded_batch,
         "enable_cert_lookup": enable_cert_lookup,
         "auto_delete_multifeeds": auto_delete_multifeeds,
         "permanent_delete_multifeeds": permanent_delete_multifeeds,
         "folder_path": folder_path_str,
         "estimated_cards": est_cards,
+        "preserved_manual_overrides": (
+            list(raw_spec["preserved_manual_overrides"])
+            if isinstance(raw_spec.get("preserved_manual_overrides"), list)
+            else []
+        ),
+        "reuse_first_sku": str(raw_spec.get("reuse_first_sku") or "").strip(),
     }
 
 
@@ -1632,9 +1746,14 @@ def enqueue_scoped_batches(
                     )
                     continue
 
-                # Reserve ONLY this batch's contiguous SKUs and immediately commit to SQLite WAL
+                # Reserve ONLY this batch's contiguous SKUs (or reuse cancelled uncommitted block when exact count matches)
+                prev_row = existing_b
                 n_cards = len(valid_units)
-                b_first_int = _db.reserve_next_sku_int(n_cards)
+                reuse_first_s = str(spec.get("reuse_first_sku") or "").strip()
+                if reuse_first_s.isdigit() and int(reuse_first_s) > 0 and prev_row is None:
+                    b_first_int = int(reuse_first_s)
+                else:
+                    b_first_int = _db.reserve_next_sku_int(n_cards)
                 b_first_sku = f"{b_first_int:07d}"
                 b_last_sku = f"{b_first_int + n_cards - 1:07d}"
                 if not global_first_sku:
@@ -1650,6 +1769,8 @@ def enqueue_scoped_batches(
                     {"file": o.path.name, "path": str(o.path), "reason": o.reason} for o in orphans
                 ]
                 prev_row = existing_b
+                allow_cs_bool = bool(spec.get("allow_cardsight", False))
+                preserved_ov_list = list(spec.get("preserved_manual_overrides") or [])
                 batch_cfg_obj = {
                     "preset_name": spec["preset_name"],
                     "locked_set": spec["locked_set"],
@@ -1661,7 +1782,9 @@ def enqueue_scoped_batches(
                     "parallel_heavy_mode": spec["parallel_heavy_mode"],
                     "auto_split_flatbed": spec["auto_split_flatbed"],
                     "flatbed_flip_mode": spec["flatbed_flip_mode"],
+                    "allow_cardsight": allow_cs_bool,
                     "enable_cardsight_fallback": spec["enable_cardsight_fallback"],
+                    "enable_copy_stacking": bool(spec.get("enable_copy_stacking", True)),
                     "is_graded_batch": spec["is_graded_batch"],
                     "enable_cert_lookup": spec["enable_cert_lookup"],
                     "auto_delete_multifeeds": spec["auto_delete_multifeeds"],
@@ -1671,6 +1794,7 @@ def enqueue_scoped_batches(
                     "holder_mismatch_warning": holder_mismatch_warning,
                     "unit_counts": unit_counts,
                     "orphans": orphans_json_list,
+                    "preserved_manual_overrides": preserved_ov_list,
                     "pre_quarantined_events": (
                         list(
                             (
@@ -1683,6 +1807,106 @@ def enqueue_scoped_batches(
                         + batch_quarantined_events
                     ),
                 }
+
+                # Stage-0 Copy-Stacking & Stage-1 Priority Triage (exact physical scan_index / SKU order preserved!)
+                from Core.copy_stacker import cluster_batch_copy_stacks, make_stack_id
+
+                ocr_by_src = spec.get("ocr_signals_by_source") or {}
+                lanes_by_src = spec.get("priority_lanes_by_source") or {}
+                qflags_by_src = dict(spec.get("quality_flags_by_source") or {})
+                if preserved_ov_list:
+                    ov_orders = {
+                        int(ov.get("scan_order") or 0)
+                        for ov in preserved_ov_list
+                        if isinstance(ov, dict) and int(ov.get("scan_order") or 0) > 0
+                    }
+                    ov_sources = {
+                        str(ov.get("source_key") or "").strip().lower()
+                        for ov in preserved_ov_list
+                        if isinstance(ov, dict) and str(ov.get("source_key") or "").strip()
+                    }
+                    for u_idx, u_v in enumerate(valid_units):
+                        u_sk = str(getattr(u_v, "source_key", "") or "").strip().lower()
+                        if (u_idx + 1) in ov_orders or (u_sk and u_sk in ov_sources):
+                            qflags_by_src[str(getattr(u_v, "source_key", "") or f"idx_{u_idx}")] = {
+                                "keep_standalone": True,
+                                "severe_glare": True,
+                            }
+
+                def _lookup_src_dict(d_map: dict, unit_obj: Any, sku_val: str) -> Any:
+                    if not isinstance(d_map, dict) or not d_map:
+                        return None
+                    sk_s = str(getattr(unit_obj, "source_key", "") or "")
+                    fn_s = Path(getattr(unit_obj, "front_path", "")).name if getattr(unit_obj, "front_path", None) else ""
+                    for cand_k in (sk_s, fn_s, sku_val):
+                        if cand_k and cand_k in d_map:
+                            return d_map[cand_k]
+                    return None
+
+                if bool(spec.get("enable_copy_stacking", True)) and n_cards > 0:
+                    stack_inputs = []
+                    for local_idx, unit in enumerate(valid_units):
+                        s_idx = start_scan_idx + local_idx
+                        sku_s = f"{b_first_int + local_idx:07d}"
+                        stack_inputs.append(
+                            {
+                                "scan_index": s_idx,
+                                "sku": sku_s,
+                                "front_path": unit.front_path,
+                                "back_path": None if unit.single_sided else unit.back_path,
+                                "ocr_signals": _lookup_src_dict(ocr_by_src, unit, sku_s),
+                                "quality_flags": _lookup_src_dict(qflags_by_src, unit, sku_s),
+                            }
+                        )
+                    stack_assignments = cluster_batch_copy_stacks(stack_inputs, batch_name=b_name)
+                else:
+                    stack_assignments = [
+                        {
+                            "scan_index": start_scan_idx + local_idx,
+                            "sku": f"{b_first_int + local_idx:07d}",
+                            "stack_id": make_stack_id(b_name, f"{b_first_int + local_idx:07d}"),
+                            "stack_role": "leader",
+                            "stack_seq": 1,
+                            "stack_count": 1,
+                            "excluded_identities_json": "[]",
+                            "ocr_tokens": {},
+                        }
+                        for local_idx in range(n_cards)
+                    ]
+
+                # Compute Stage-1 Priority Lane (1 | 2 | 3) for Stack Leaders and propagate to Stack Members
+                leader_triage_by_stack: dict[str, tuple[int, float, str]] = {}
+                scope_sets_list = [
+                    str(sf.get("set") or "").strip()
+                    for sf in (spec.get("scope_filters") or [])
+                    if isinstance(sf, dict) and str(sf.get("set") or "").strip()
+                ]
+                if spec.get("locked_set") and str(spec["locked_set"]).strip() not in scope_sets_list:
+                    scope_sets_list.append(str(spec["locked_set"]).strip())
+
+                for local_idx, (unit, st_asgn) in enumerate(zip(valid_units, stack_assignments)):
+                    if st_asgn["stack_role"] != "leader":
+                        continue
+                    sku_s = st_asgn["sku"]
+                    explicit_lane = _lookup_src_dict(lanes_by_src, unit, sku_s)
+                    raw_ocr_sig = _lookup_src_dict(ocr_by_src, unit, sku_s)
+                    if explicit_lane in (1, 2, 3, "1", "2", "3"):
+                        p_lane = int(explicit_lane)
+                        t_score = 200.0 if p_lane == 1 else (150.0 if p_lane == 2 else 50.0)
+                        t_json = json.dumps({"priority_lane": p_lane, "triage_score": t_score, "reason": "explicit_spec"})
+                    elif isinstance(raw_ocr_sig, dict) and raw_ocr_sig:
+                        t_info = score_stage1_triage_signals(
+                            raw_ocr_sig,
+                            set_scope=scope_sets_list or None,
+                        )
+                        p_lane = int(t_info.get("priority_lane") or 2)
+                        t_score = float(t_info.get("triage_score") or 0.0)
+                        t_json = json.dumps(t_info, ensure_ascii=False, default=str)
+                    else:
+                        p_lane = 2
+                        t_score = 0.0
+                        t_json = "{}"
+                    leader_triage_by_stack[st_asgn["stack_id"]] = (p_lane, t_score, t_json)
 
                 now_ts = time.time()
                 conn_b = _open_queue_db(eff_db_path, ensure_schema=True)
@@ -1707,6 +1931,7 @@ def enqueue_scoped_batches(
                                     pre_quarantined_count = ?,
                                     first_sku = ?,
                                     last_sku = ?,
+                                    allow_cardsight = ?,
                                     updated_at = ?,
                                     completed_at = NULL
                                 WHERE batch_name = ?
@@ -1722,6 +1947,7 @@ def enqueue_scoped_batches(
                                     prev_q + len(batch_quarantined_events),
                                     keep_first,
                                     b_last_sku,
+                                    1 if allow_cs_bool else 0,
                                     now_ts,
                                     b_name,
                                 ),
@@ -1733,8 +1959,9 @@ def enqueue_scoped_batches(
                                     batch_name, folder_path, out_dir, batting_order, status,
                                     scope_mode, scope_filters_json, batch_config_json,
                                     shared_learned_state_json, total_cards, pre_quarantined_count,
-                                    first_sku, last_sku, created_at, updated_at, completed_at
-                                ) VALUES (?, ?, ?, ?, 'staged', ?, ?, ?, '{}', ?, ?, ?, ?, ?, ?, NULL)
+                                    first_sku, last_sku, allow_cardsight, cardsight_calls_used,
+                                    cardsight_stacks_json, created_at, updated_at, completed_at
+                                ) VALUES (?, ?, ?, ?, 'staged', ?, ?, ?, '{}', ?, ?, ?, ?, ?, 0, '[]', ?, ?, NULL)
                                 """,
                                 (
                                     b_name,
@@ -1748,15 +1975,22 @@ def enqueue_scoped_batches(
                                     len(batch_quarantined_events),
                                     b_first_sku,
                                     b_last_sku,
+                                    1 if allow_cs_bool else 0,
                                     now_ts,
                                     now_ts,
                                 ),
                             )
 
                         item_rows_to_insert = []
-                        for local_idx, unit in enumerate(valid_units):
+                        for local_idx, (unit, st_asgn) in enumerate(zip(valid_units, stack_assignments)):
                             s_idx = start_scan_idx + local_idx
                             sku_s = f"{b_first_int + local_idx:07d}"
+                            sid = str(st_asgn["stack_id"])
+                            srole = str(st_asgn["stack_role"])
+                            sseq = int(st_asgn["stack_seq"])
+                            scnt = int(st_asgn["stack_count"])
+                            p_lane, t_score, t_json = leader_triage_by_stack.get(sid, (2, 0.0, "{}"))
+                            init_status = "pending" if srole == "leader" else "stacked_member"
                             item_rows_to_insert.append(
                                 (
                                     b_name,
@@ -1765,6 +1999,16 @@ def enqueue_scoped_batches(
                                     sku_s,
                                     str(unit.source_key),
                                     json.dumps(serialize_scan_card_unit(unit), ensure_ascii=False),
+                                    init_status,
+                                    p_lane,
+                                    t_score,
+                                    t_json,
+                                    sid,
+                                    srole,
+                                    sseq,
+                                    scnt,
+                                    str(st_asgn.get("excluded_identities_json") or "[]"),
+                                    1 if allow_cs_bool else 0,
                                 )
                             )
 
@@ -1772,8 +2016,10 @@ def enqueue_scoped_batches(
                             """
                             INSERT INTO scan_card_items (
                                 batch_name, batting_order, scan_index, preassigned_sku,
-                                source_key, unit_json, status, attempt_count
-                            ) VALUES (?, ?, ?, ?, ?, ?, 'pending', 0)
+                                source_key, unit_json, status, priority_lane, triage_score,
+                                triage_json, stack_id, stack_role, stack_seq, stack_count,
+                                excluded_identities_json, allow_cardsight, attempt_count
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
                             """,
                             item_rows_to_insert,
                         )
@@ -1895,8 +2141,216 @@ def enqueue_scoped_batches(
 
 
 # ==============================================================================
-# 5. PHASE B — ATOMIC MICRO-SLICE CLAIMING & STALE DEAD-PID RECOVERY
+# 5. PHASE B — 3-LANE PRIORITY TRIAGE, CARDSIGHT CAPS & ATOMIC SLICE CLAIMING
 # ==============================================================================
+MAX_CARDSIGHT_CALLS_PER_BATCH = 25
+
+
+def score_stage1_triage_signals(
+    ocr_signals: Optional[dict[str, Any]],
+    *,
+    set_scope: Optional[Sequence[str]] = None,
+    excluded_identities: Optional[Sequence[dict[str, Any]]] = None,
+    base_dir: Optional[Path | str] = None,
+) -> dict[str, Any]:
+    """
+    Scores Stage-1 back OCR + Top-Center ROI + CMP + serial against `Core.catalog_mmap`
+    (with a deterministic local fallback if `catalog_mmap` is not yet built/available),
+    assigning `priority_lane` (`1` = High-Conf fast lock/exclusion, `2` = Mid-Conf `<185` /
+    shared Card # / Mandatory Variation check, `3` = Low-Conf `<120` / 0 checklist hits).
+    """
+    sigs = dict(ocr_signals or {})
+    try:
+        from Core.catalog_mmap import ensure_shared_catalog
+
+        reader = ensure_shared_catalog(base_dir=base_dir)
+        res = reader.score_stage1_triage(
+            sigs,
+            set_scope=list(set_scope) if set_scope else None,
+            excluded_identities=list(excluded_identities) if excluded_identities else None,
+        )
+        if isinstance(res, dict) and res.get("priority_lane") in (1, 2, 3):
+            return res
+    except Exception:
+        pass
+
+    # Deterministic fallback triage scorer
+    from Core.copy_stacker import extract_ocr_stack_tokens
+
+    toks = extract_ocr_stack_tokens(sigs)
+    raw_conf = sigs.get("ocr_confidence", sigs.get("OCR_Confidence", sigs.get("triage_score", None)))
+    has_cmp = bool(toks.get("cmp_code"))
+    has_cnum = bool(toks.get("card_number"))
+    shared_fams = int(sigs.get("shared_card_number_families") or 1)
+    mandatory_var = bool(sigs.get("mandatory_variation_check", False))
+    cand_cnt = sigs.get("candidate_count")
+
+    if raw_conf is not None:
+        score = float(raw_conf)
+    elif has_cmp and has_cnum:
+        score = 205.0
+    elif has_cnum and (sigs.get("player") or sigs.get("player_tokens")):
+        score = 190.0 if shared_fams <= 1 else 160.0
+    elif has_cnum:
+        score = 145.0
+    else:
+        score = 40.0
+
+    if cand_cnt is not None and int(cand_cnt) <= 0:
+        lane = 3
+        reason = "zero_checklist_hits"
+    elif score < 120.0:
+        lane = 3
+        reason = "low_conf_below_120"
+    elif score < 185.0 or shared_fams > 1 or mandatory_var:
+        lane = 2
+        reason = (
+            "mandatory_variation_check"
+            if mandatory_var
+            else ("shared_card_number_families" if shared_fams > 1 else "mid_conf_below_185")
+        )
+    else:
+        lane = 1
+        reason = "high_conf_fast_lock"
+
+    return {
+        "priority_lane": lane,
+        "triage_score": round(score, 2),
+        "candidate_count": int(cand_cnt) if cand_cnt is not None else (1 if has_cnum or has_cmp else 0),
+        "shared_card_number_families": shared_fams,
+        "has_cmp_anchor": has_cmp,
+        "top_candidates": [],
+        "reason": reason,
+    }
+
+
+def update_scan_item_triage(
+    item_id: int,
+    priority_lane: int,
+    *,
+    triage_score: float = 0.0,
+    triage_info: Optional[dict[str, Any]] = None,
+    db_path: Optional[Path] = None,
+) -> None:
+    """Updates `priority_lane` (`1 | 2 | 3`) on a staged item (and any `stacked_member`s sharing its `stack_id`)."""
+    eff_db_path = resolve_queue_db_path(db_path)
+    if not eff_db_path.is_file():
+        return
+    lane_clamped = max(1, min(3, int(priority_lane)))
+    t_json = json.dumps(triage_info or {"priority_lane": lane_clamped, "triage_score": triage_score}, ensure_ascii=False, default=str)
+    conn = _open_queue_db(eff_db_path, ensure_schema=True)
+    try:
+        _begin_immediate_with_retry(conn)
+        try:
+            row = conn.execute(
+                "SELECT batch_name, stack_id FROM scan_card_items WHERE item_id = ?",
+                (int(item_id),),
+            ).fetchone()
+            conn.execute(
+                "UPDATE scan_card_items SET priority_lane = ?, triage_score = ?, triage_json = ? WHERE item_id = ?",
+                (lane_clamped, float(triage_score), t_json, int(item_id)),
+            )
+            if row is not None and str(row["stack_id"] or "").strip():
+                conn.execute(
+                    "UPDATE scan_card_items SET priority_lane = ? WHERE batch_name = ? AND stack_id = ? AND status = 'stacked_member'",
+                    (lane_clamped, str(row["batch_name"]), str(row["stack_id"])),
+                )
+            conn.execute("COMMIT;")
+        except Exception:
+            try:
+                conn.execute("ROLLBACK;")
+            except Exception:
+                pass
+            raise
+    finally:
+        conn.close()
+
+
+def has_pending_higher_priority_lane(
+    than_lane: int,
+    *,
+    db_path: Optional[Path] = None,
+) -> bool:
+    """Fast `<0.5ms` check returning True if any `pending` item exists with `priority_lane < than_lane` (e.g. `P1` arriving during `P2`/`P3`)."""
+    if int(than_lane) <= 1:
+        return False
+    eff_db_path = resolve_queue_db_path(db_path)
+    if not eff_db_path.is_file():
+        return False
+    conn = _open_readonly_queue_db(eff_db_path)
+    try:
+        row = conn.execute(
+            "SELECT 1 FROM scan_card_items WHERE status = 'pending' AND priority_lane < ? LIMIT 1",
+            (int(than_lane),),
+        ).fetchone()
+        return row is not None
+    except Exception:
+        return False
+    finally:
+        conn.close()
+
+
+def try_reserve_batch_cardsight_call(
+    batch_name: str,
+    stack_id: str = "",
+    *,
+    max_per_batch: int = MAX_CARDSIGHT_CALLS_PER_BATCH,
+    db_path: Optional[Path] = None,
+) -> dict[str, Any]:
+    """
+    Atomically enforces `allow_cardsight` batch enablement + max `25` calls/batch + max `1` call/Copy Stack.
+    """
+    eff_db_path = resolve_queue_db_path(db_path)
+    if not eff_db_path.is_file():
+        return {"allowed": False, "reason": "missing_queue_db", "calls_used": 0}
+    sid_clean = str(stack_id or "").strip()
+    conn = _open_queue_db(eff_db_path, ensure_schema=True)
+    try:
+        _begin_immediate_with_retry(conn)
+        try:
+            b_row = conn.execute(
+                "SELECT allow_cardsight, cardsight_calls_used, cardsight_stacks_json, batch_config_json FROM scan_batches WHERE batch_name = ?",
+                (str(batch_name),),
+            ).fetchone()
+            if b_row is None:
+                conn.execute("COMMIT;")
+                return {"allowed": False, "reason": "unknown_batch", "calls_used": 0}
+            b_cfg = json.loads(b_row["batch_config_json"] or "{}")
+            allow_flag = bool(int(b_row["allow_cardsight"] or 0)) or bool(b_cfg.get("allow_cardsight", False))
+            used = int(b_row["cardsight_calls_used"] or 0)
+            stacks_called = json.loads(b_row["cardsight_stacks_json"] or "[]")
+            if not isinstance(stacks_called, list):
+                stacks_called = []
+
+            if not allow_flag:
+                conn.execute("COMMIT;")
+                return {"allowed": False, "reason": "allow_cardsight_disabled", "calls_used": used}
+            if sid_clean and sid_clean in stacks_called:
+                conn.execute("COMMIT;")
+                return {"allowed": False, "reason": "stack_cap_exceeded", "calls_used": used}
+            if used >= int(max_per_batch):
+                conn.execute("COMMIT;")
+                return {"allowed": False, "reason": "batch_cap_exceeded", "calls_used": used}
+
+            new_used = used + 1
+            if sid_clean:
+                stacks_called.append(sid_clean)
+            conn.execute(
+                "UPDATE scan_batches SET cardsight_calls_used = ?, cardsight_stacks_json = ? WHERE batch_name = ?",
+                (new_used, json.dumps(stacks_called, ensure_ascii=False), str(batch_name)),
+            )
+            conn.execute("COMMIT;")
+            return {"allowed": True, "reason": "reserved", "calls_used": new_used, "max_per_batch": int(max_per_batch)}
+        except Exception:
+            try:
+                conn.execute("ROLLBACK;")
+            except Exception:
+                pass
+            raise
+    finally:
+        conn.close()
+
+
 def claim_next_micro_slice(
     worker_id: str,
     worker_pid: int,
@@ -1989,19 +2443,25 @@ def claim_next_micro_slice(
                             (next_att, item_id_c),
                         )
 
-            # 2. Pick lowest `(batting_order, batch_id)` batch that has `status = 'pending'` items
-            batch_row = conn.execute(
+            # 2. Pick highest-priority pending item strictly ordered by `priority_lane ASC, batting_order ASC, item_id ASC`
+            top_item = conn.execute(
                 """
-                SELECT b.*
-                FROM scan_batches b
-                WHERE EXISTS (
-                    SELECT 1 FROM scan_card_items i
-                    WHERE i.batch_name = b.batch_name AND i.status = 'pending'
-                )
-                ORDER BY b.batting_order ASC, b.batch_id ASC
+                SELECT batch_name, priority_lane, batting_order, item_id
+                FROM scan_card_items
+                WHERE status = 'pending'
+                ORDER BY priority_lane ASC, batting_order ASC, item_id ASC
                 LIMIT 1
                 """
             ).fetchone()
+
+            batch_row = None
+            top_lane = 2
+            if top_item is not None:
+                top_lane = int(top_item["priority_lane"] or 2)
+                batch_row = conn.execute(
+                    "SELECT * FROM scan_batches WHERE batch_name = ?",
+                    (str(top_item["batch_name"]),),
+                ).fetchone()
 
             if batch_row is not None:
                 target_bn = str(batch_row["batch_name"])
@@ -2009,11 +2469,11 @@ def claim_next_micro_slice(
                     """
                     SELECT *
                     FROM scan_card_items
-                    WHERE batch_name = ? AND status = 'pending'
-                    ORDER BY scan_index ASC
+                    WHERE batch_name = ? AND status = 'pending' AND priority_lane = ?
+                    ORDER BY priority_lane ASC, batting_order ASC, item_id ASC
                     LIMIT ?
                     """,
-                    (target_bn, eff_slice_size),
+                    (target_bn, top_lane, eff_slice_size),
                 ).fetchall()
 
                 if pending_slice:
@@ -2041,9 +2501,13 @@ def claim_next_micro_slice(
                         (now_ts, target_bn),
                     )
 
+                    b_cfg_loaded = json.loads(batch_row["batch_config_json"] or "{}")
+                    b_allow_cs = bool(int(batch_row["allow_cardsight"] or 0)) or bool(b_cfg_loaded.get("allow_cardsight", False))
+
                     items_out: list[dict[str, Any]] = []
                     for r in pending_slice:
                         u_dict = json.loads(r["unit_json"] or "{}")
+                        excl_list = json.loads(r["excluded_identities_json"] or "[]") if r["excluded_identities_json"] else []
                         items_out.append(
                             {
                                 "item_id": int(r["item_id"]),
@@ -2055,6 +2519,14 @@ def claim_next_micro_slice(
                                 "unit_dict": u_dict,
                                 "unit": deserialize_scan_card_unit(u_dict),
                                 "attempt_count": int(r["attempt_count"] or 0),
+                                "priority_lane": int(r["priority_lane"] or 2),
+                                "triage_score": float(r["triage_score"] or 0.0),
+                                "stack_id": str(r["stack_id"] or ""),
+                                "stack_role": str(r["stack_role"] or "leader"),
+                                "stack_seq": int(r["stack_seq"] or 1),
+                                "stack_count": int(r["stack_count"] or 1),
+                                "excluded_identities": excl_list if isinstance(excl_list, list) else [],
+                                "allow_cardsight": bool(int(r["allow_cardsight"] or 0)) or b_allow_cs,
                             }
                         )
 
@@ -2064,9 +2536,11 @@ def claim_next_micro_slice(
                         "folder_path": str(batch_row["folder_path"]),
                         "out_dir": str(batch_row["out_dir"]),
                         "batting_order": int(batch_row["batting_order"]),
+                        "priority_lane": top_lane,
+                        "allow_cardsight": b_allow_cs,
                         "scope_mode": str(batch_row["scope_mode"]),
                         "scope_filters": json.loads(batch_row["scope_filters_json"] or "[]"),
-                        "batch_config": json.loads(batch_row["batch_config_json"] or "{}"),
+                        "batch_config": b_cfg_loaded,
                         "shared_learned_state": json.loads(batch_row["shared_learned_state_json"] or "{}"),
                         "total_cards": int(batch_row["total_cards"] or 0),
                         "first_sku": str(batch_row["first_sku"] or ""),
@@ -2135,6 +2609,136 @@ def heartbeat_claimed_items(
         conn.close()
 
 
+def _materialize_stacked_member_assets(
+    out_dir: Path,
+    member_sku: str,
+    member_unit: Any,
+    *,
+    set_name: str,
+    subset_name: str,
+    card_number: str,
+    player_name: str,
+    fast_id_only: bool = True,
+    front_rot_cw: int = 0,
+    back_rot_cw: int = 0,
+) -> dict[str, Any]:
+    """
+    Materializes a Stack Member's OWN `_previews/<member_sku>_F.webp` / `_B.webp` (when `fast_id_only=True`)
+    or working `<stem>_<member_sku>_F/.jpg` / `_B` + independent Stage-3 grade (when `fast_id_only=False`),
+    guaranteeing every Stack Member owns its unique files and independent centering/grade.
+    """
+    from PIL import Image
+
+    out_ext = ".png" if getattr(member_unit, "unit_type", "png_pair") == "png_pair" else ".jpg"
+    clean_cnum = str(card_number or "0").strip().lstrip("#") or "0"
+    f_fname, b_fname, c_fname = build_card_image_filenames(
+        set_name or "Unknown Set",
+        subset_name or "Base",
+        clean_cnum,
+        player_name or "Unknown Player",
+        member_sku,
+        ext=out_ext,
+    )
+    raw_f = member_unit.front_path.as_posix() if getattr(member_unit, "front_path", None) else ""
+    raw_b = member_unit.back_path.as_posix() if getattr(member_unit, "back_path", None) else ""
+
+    preview_f_rel = ""
+    preview_b_rel = ""
+    grade_info: dict[str, str] = {}
+    eff_c_fname = ""
+
+    f_path_obj = getattr(member_unit, "front_path", None)
+    b_path_obj = getattr(member_unit, "back_path", None)
+    if f_path_obj is not None and Path(f_path_obj).is_file() and Path(f_path_obj).suffix.lower() != ".pdf":
+        try:
+            with Image.open(f_path_obj) as im_f:
+                f_pil = im_f.convert("RGB")
+            if b_path_obj is not None and Path(b_path_obj).is_file():
+                with Image.open(b_path_obj) as im_b:
+                    b_pil = im_b.convert("RGB")
+            else:
+                b_pil = f_pil
+
+            for deg, side_flag in ((int(front_rot_cw) % 360, "F"), (int(back_rot_cw) % 360, "B")):
+                if deg in (90, 180, 270):
+                    im_t = f_pil if side_flag == "F" else b_pil
+                    if deg == 90:
+                        im_t = im_t.transpose(Image.Transpose.ROTATE_270)
+                    elif deg == 180:
+                        im_t = im_t.transpose(Image.Transpose.ROTATE_180)
+                    elif deg == 270:
+                        im_t = im_t.transpose(Image.Transpose.ROTATE_90)
+                    if side_flag == "F":
+                        f_pil = im_t
+                    else:
+                        b_pil = im_t
+
+            if fast_id_only:
+                out_dir.mkdir(parents=True, exist_ok=True)
+                try:
+                    from Core.fast_ingest_prep import save_fast_stage1_previews
+
+                    preview_f_rel, preview_b_rel = save_fast_stage1_previews(
+                        out_dir,
+                        member_sku,
+                        f_pil,
+                        b_pil,
+                    )
+                except Exception:
+                    prev_dir = out_dir / "_previews"
+                    prev_dir.mkdir(parents=True, exist_ok=True)
+                    pf_p = prev_dir / f"{member_sku}_F.webp"
+                    pb_p = prev_dir / f"{member_sku}_B.webp"
+                    f_pil.save(pf_p, format="WEBP", quality=82)
+                    b_pil.save(pb_p, format="WEBP", quality=82)
+                    preview_f_rel = f"_previews/{pf_p.name}"
+                    preview_b_rel = f"_previews/{pb_p.name}"
+            else:
+                import Core.vision_grader as vg
+                from Core.batch_processor import STAGE2_GRADE_FIELDS, _atomic_save_pil_image, _call_with_supported_kwargs
+
+                out_dir.mkdir(parents=True, exist_ok=True)
+                fmt_s = "PNG" if out_ext == ".png" else "JPEG"
+                _atomic_save_pil_image(f_pil, out_dir / f_fname, fmt=fmt_s)
+                _atomic_save_pil_image(b_pil, out_dir / b_fname, fmt=fmt_s)
+                preview_f_rel = f_fname
+                preview_b_rel = b_fname
+                try:
+                    c_im = vg.build_corners_inspection_sheet(f_pil, b_pil)
+                    _atomic_save_pil_image(c_im, out_dir / c_fname, fmt="JPEG", quality=92)
+                    eff_c_fname = c_fname
+                except Exception:
+                    eff_c_fname = ""
+                try:
+                    g_res = _call_with_supported_kwargs(
+                        vg.estimate_card_pregrade,
+                        f_pil,
+                        b_pil,
+                        sku=member_sku,
+                        card_meta={"set_name": set_name, "subset": subset_name, "card_size": "auto"},
+                    )
+                    if isinstance(g_res, tuple):
+                        g_res = g_res[0]
+                    if isinstance(g_res, dict):
+                        grade_info = {k: str(v) for k, v in g_res.items() if k in STAGE2_GRADE_FIELDS}
+                        grade_info["Grading_Notes"] = str(g_res.get("Grading_Notes") or "Full-DPI Pre-Grade")
+                except Exception:
+                    grade_info = {}
+        except Exception:
+            pass
+
+    return {
+        "front_file": f_fname,
+        "back_file": b_fname,
+        "corners_file": eff_c_fname,
+        "preview_f_rel": preview_f_rel,
+        "preview_b_rel": preview_b_rel,
+        "raw_front_path": raw_f,
+        "raw_back_path": raw_b,
+        "grade_info": grade_info,
+    }
+
+
 def record_card_item_result(
     item_id: int,
     *,
@@ -2149,24 +2753,161 @@ def record_card_item_result(
     auto_enqueue_stage2: bool = True,
     start_stage2_workers: bool = True,
 ) -> None:
-    """Persists a completed/quarantined/errored card item into SQLite WAL and refreshes sibling heartbeats."""
+    """Persists a completed/quarantined/errored card item into SQLite WAL, propagates Stack Leader identity to `stacked_member`s, and refreshes sibling heartbeats."""
     if status not in ("done", "quarantined_multifeed", "error"):
         raise ValueError(f"Unsupported terminal item status: {status}")
 
     eff_db_path = resolve_queue_db_path(db_path)
     now_ts = time.time()
+    sib_ids = [int(x) for x in (heartbeat_sibling_ids or ()) if x is not None and int(x) != int(item_id)]
+
+    # Pre-fetch stack & batch metadata for this item outside lock so member preview I/O never holds SQLite write lock
+    leader_stack_members: list[dict[str, Any]] = []
+    batch_out_dir_str = ""
+    item_stack_id = ""
+    item_stack_role = "leader"
+    item_stack_seq = 1
+    item_stack_cnt = 1
+    item_lane = 2
+    item_excl_json = "[]"
+
+    conn_pre = _open_queue_db(eff_db_path, ensure_schema=True)
+    item_missing_cancelled = False
+    try:
+        it_pre = conn_pre.execute("SELECT * FROM scan_card_items WHERE item_id = ?", (int(item_id),)).fetchone()
+        if it_pre is None:
+            item_missing_cancelled = True
+        else:
+            b_nm_pre = str(it_pre["batch_name"])
+            batch_out_dir_str = _resolve_batch_out_dir(conn_pre, b_nm_pre)
+            item_stack_id = str(it_pre["stack_id"] or "")
+            item_stack_role = str(it_pre["stack_role"] or "leader")
+            item_stack_seq = int(it_pre["stack_seq"] or 1)
+            item_stack_cnt = int(it_pre["stack_count"] or 1)
+            item_lane = int(it_pre["priority_lane"] or 2)
+            item_excl_json = str(it_pre["excluded_identities_json"] or "[]")
+            if item_stack_role == "leader" and item_stack_id and status == "done":
+                leader_stack_members = [
+                    dict(mr)
+                    for mr in conn_pre.execute(
+                        """
+                        SELECT * FROM scan_card_items
+                        WHERE batch_name = ? AND stack_id = ? AND status = 'stacked_member'
+                        ORDER BY stack_seq ASC, scan_index ASC, item_id ASC
+                        """,
+                        (b_nm_pre, item_stack_id),
+                    ).fetchall()
+                ]
+    finally:
+        conn_pre.close()
+
+    if item_missing_cancelled:
+        return
+
+    # Stamp stack & triage metadata onto leader manifest_row / item_metadata if missing
+    if isinstance(manifest_row, dict):
+        manifest_row = dict(manifest_row)
+        if item_stack_id and not str(manifest_row.get("Stack_ID") or "").strip():
+            manifest_row["Stack_ID"] = item_stack_id
+        if not str(manifest_row.get("Stack_Role") or "").strip():
+            manifest_row["Stack_Role"] = item_stack_role
+        if not str(manifest_row.get("Stack_Seq") or "").strip():
+            manifest_row["Stack_Seq"] = str(item_stack_seq)
+        if not str(manifest_row.get("Stack_Count") or "").strip():
+            manifest_row["Stack_Count"] = str(item_stack_cnt)
+        if not str(manifest_row.get("Excluded_Identities") or "").strip():
+            manifest_row["Excluded_Identities"] = item_excl_json
+        if not str(manifest_row.get("Priority_Lane") or "").strip():
+            manifest_row["Priority_Lane"] = str(item_lane)
+        if not str(manifest_row.get("Unknown_Card") or "").strip():
+            is_unk = (
+                str(manifest_row.get("Set") or "").strip() == "Unknown Set"
+                and str(manifest_row.get("Player") or "").strip() in ("Unknown Card", "Unknown Player", "")
+            )
+            manifest_row["Unknown_Card"] = "True" if is_unk else "False"
+
+    if isinstance(item_metadata, dict):
+        item_metadata = dict(item_metadata)
+        item_metadata.setdefault("stack_id", item_stack_id)
+        item_metadata.setdefault("stack_role", item_stack_role)
+        item_metadata.setdefault("stack_seq", item_stack_seq)
+        item_metadata.setdefault("stack_count", item_stack_cnt)
+        item_metadata.setdefault("priority_lane", item_lane)
+
+    # Prepare stack member payloads outside SQLite transaction
+    prepared_member_updates: list[tuple[int, str, str, str, int]] = []
+    member_skus_for_s2: list[str] = []
+    if status == "done" and isinstance(manifest_row, dict) and leader_stack_members:
+        from Core.copy_stacker import build_member_manifest_and_meta_from_leader, parse_excluded_identities
+
+        out_dir_p = Path(batch_out_dir_str) if batch_out_dir_str else (_resolve_live_batches_dir() / sanitize_filename_part(str(manifest_row.get("Source_Batch") or "Batch")))
+        fast_id_flag = bool((item_metadata or {}).get("fast_id_only", True))
+        f_rot = int((item_metadata or {}).get("front_rotation_cw", 0) or 0)
+        b_rot = int((item_metadata or {}).get("back_rotation_cw", 0) or 0)
+
+        for mr in leader_stack_members:
+            m_id = int(mr["item_id"])
+            m_sku = str(mr["preassigned_sku"])
+            m_sidx = int(mr["scan_index"])
+            m_seq = int(mr["stack_seq"] or 2)
+            m_unit = deserialize_scan_card_unit(json.loads(mr["unit_json"] or "{}"))
+            m_excl = parse_excluded_identities(mr.get("excluded_identities_json"))
+
+            assets = _materialize_stacked_member_assets(
+                out_dir_p,
+                m_sku,
+                m_unit,
+                set_name=str(manifest_row.get("Set") or ""),
+                subset_name=str(manifest_row.get("Subset_Parallel") or "Base"),
+                card_number=str(manifest_row.get("Card_Number") or "0"),
+                player_name=str(manifest_row.get("Player") or "Unknown Player"),
+                fast_id_only=fast_id_flag,
+                front_rot_cw=f_rot,
+                back_rot_cw=b_rot,
+            )
+            m_man, m_meta = build_member_manifest_and_meta_from_leader(
+                manifest_row,
+                item_metadata,
+                member_sku=m_sku,
+                member_scan_index=m_sidx,
+                stack_id=item_stack_id,
+                stack_seq=m_seq,
+                stack_count=item_stack_cnt,
+                member_front_file=assets["front_file"],
+                member_back_file=assets["back_file"],
+                member_corners_file=assets["corners_file"],
+                member_preview_f_rel=assets["preview_f_rel"],
+                member_preview_b_rel=assets["preview_b_rel"],
+                member_raw_front_path=assets["raw_front_path"],
+                member_raw_back_path=assets["raw_back_path"],
+                member_source_key=str(mr.get("source_key") or ""),
+                member_grade_info=assets["grade_info"],
+                member_excluded_identities=m_excl,
+            )
+            m_geom = {"schema_version": 1, "sku": m_sku, "batch_name": str(mr["batch_name"]), **m_meta}
+            m_unk = 1 if str(m_man.get("Unknown_Card") or "False").strip().lower() == "true" else 0
+            if auto_enqueue_stage2 and _is_definitive_manifest_row(m_man):
+                m_man["Stage2_Status"] = "queued"
+                m_meta["stage2_status"] = "queued"
+                member_skus_for_s2.append(m_sku)
+            prepared_member_updates.append(
+                (
+                    m_id,
+                    json.dumps(m_man, ensure_ascii=False),
+                    json.dumps(m_meta, ensure_ascii=False, default=str),
+                    json.dumps(m_geom, ensure_ascii=False, default=str),
+                    m_unk,
+                )
+            )
+
     man_json = json.dumps(manifest_row, ensure_ascii=False) if isinstance(manifest_row, dict) else None
-    meta_json = json.dumps(item_metadata, ensure_ascii=False) if isinstance(item_metadata, dict) else None
-    geom_json = json.dumps(card_geometry, ensure_ascii=False) if isinstance(card_geometry, dict) else None
+    meta_json = json.dumps(item_metadata, ensure_ascii=False, default=str) if isinstance(item_metadata, dict) else None
+    geom_json = json.dumps(card_geometry, ensure_ascii=False, default=str) if isinstance(card_geometry, dict) else None
     pt_dict = phase_timings
     if pt_dict is None and isinstance(item_metadata, dict) and isinstance(item_metadata.get("phase_timings"), dict):
         pt_dict = item_metadata["phase_timings"]
     pt_json = json.dumps(pt_dict, ensure_ascii=False) if isinstance(pt_dict, dict) else None
 
-    sib_ids = [int(x) for x in (heartbeat_sibling_ids or ()) if x is not None and int(x) != int(item_id)]
-
-    # Stage-1 -> Stage-2 auto-enqueue: definitive (`Needs_Review == False`) ungraded cards go straight
-    # into the CPU `stage2_polish_queue` (`slot_polish_1..2`).
     auto_s2 = bool(status == "done" and auto_enqueue_stage2 and _is_definitive_manifest_row(manifest_row))
     if auto_s2 and isinstance(manifest_row, dict):
         manifest_row = dict(manifest_row)
@@ -2175,24 +2916,31 @@ def record_card_item_result(
         if isinstance(item_metadata, dict):
             item_metadata = dict(item_metadata)
             item_metadata["stage2_status"] = "queued"
-            meta_json = json.dumps(item_metadata, ensure_ascii=False)
+            meta_json = json.dumps(item_metadata, ensure_ascii=False, default=str)
     s2_enqueued = 0
+    unk_leader_int = (
+        1
+        if isinstance(manifest_row, dict) and str(manifest_row.get("Unknown_Card") or "False").strip().lower() == "true"
+        else 0
+    )
 
     conn = _open_queue_db(eff_db_path, ensure_schema=True)
     try:
-        if auto_s2:
+        if auto_s2 or member_skus_for_s2:
             _ensure_stage2_schema(conn)
         _begin_immediate_with_retry(conn)
         try:
-            if auto_s2:
-                it_row = conn.execute(
-                    "SELECT batch_name, preassigned_sku FROM scan_card_items WHERE item_id = ?", (int(item_id),)
-                ).fetchone()
-                if it_row is not None:
+            it_row = conn.execute(
+                "SELECT batch_name, preassigned_sku, stack_id, stack_role FROM scan_card_items WHERE item_id = ?",
+                (int(item_id),),
+            ).fetchone()
+            if (auto_s2 or member_skus_for_s2) and it_row is not None:
+                skus_to_s2 = ([str(it_row["preassigned_sku"])] if auto_s2 else []) + member_skus_for_s2
+                if skus_to_s2:
                     s2_enqueued = _stage2_insert_rows(
                         conn,
                         str(it_row["batch_name"]),
-                        [str(it_row["preassigned_sku"])],
+                        skus_to_s2,
                         out_dir=_resolve_batch_out_dir(conn, str(it_row["batch_name"])),
                         source="stage1_definitive",
                     )
@@ -2202,6 +2950,7 @@ def record_card_item_result(
                 SET status = ?,
                     heartbeat_at = ?,
                     completed_at = ?,
+                    unknown_card = ?,
                     manifest_row_json = ?,
                     item_metadata_json = ?,
                     card_geometry_json = ?,
@@ -2213,6 +2962,7 @@ def record_card_item_result(
                     status,
                     now_ts,
                     now_ts,
+                    unk_leader_int,
                     man_json,
                     meta_json,
                     geom_json,
@@ -2221,6 +2971,58 @@ def record_card_item_result(
                     int(item_id),
                 ),
             )
+
+            # Persist propagated stack members
+            for m_id, m_man_j, m_meta_j, m_geom_j, m_unk_i in prepared_member_updates:
+                conn.execute(
+                    """
+                    UPDATE scan_card_items
+                    SET status = 'done',
+                        heartbeat_at = ?,
+                        completed_at = ?,
+                        unknown_card = ?,
+                        manifest_row_json = ?,
+                        item_metadata_json = ?,
+                        card_geometry_json = ?,
+                        phase_timings_json = ?
+                    WHERE item_id = ? AND status = 'stacked_member'
+                    """,
+                    (now_ts, now_ts, m_unk_i, m_man_j, m_meta_j, m_geom_j, pt_json, int(m_id)),
+                )
+
+            # If a stack leader quarantined or errored, promote the next `stacked_member` to `leader` (`status='pending'`)!
+            if status in ("quarantined_multifeed", "error") and it_row is not None:
+                st_id_err = str(it_row["stack_id"] or "")
+                if str(it_row["stack_role"] or "") == "leader" and st_id_err:
+                    rem_members = conn.execute(
+                        """
+                        SELECT item_id FROM scan_card_items
+                        WHERE batch_name = ? AND stack_id = ? AND status = 'stacked_member'
+                        ORDER BY stack_seq ASC, scan_index ASC, item_id ASC
+                        """,
+                        (str(it_row["batch_name"]), st_id_err),
+                    ).fetchall()
+                    if rem_members:
+                        new_cnt = len(rem_members)
+                        for r_pos, rm_row in enumerate(rem_members, start=1):
+                            conn.execute(
+                                """
+                                UPDATE scan_card_items
+                                SET status = ?,
+                                    stack_role = ?,
+                                    stack_seq = ?,
+                                    stack_count = ?
+                                WHERE item_id = ?
+                                """,
+                                (
+                                    "pending" if r_pos == 1 else "stacked_member",
+                                    "leader" if r_pos == 1 else "member",
+                                    r_pos,
+                                    new_cnt,
+                                    int(rm_row["item_id"]),
+                                ),
+                            )
+
             if sib_ids:
                 ph = ",".join("?" for _ in sib_ids)
                 conn.execute(
@@ -2465,7 +3267,7 @@ def flush_batch_outputs_from_queue(
         finally:
             conn.close()
 
-        pending_cnt = sum(1 for r in item_rows if r["status"] == "pending")
+        pending_cnt = sum(1 for r in item_rows if r["status"] in ("pending", "stacked_member"))
         claimed_cnt = sum(1 for r in item_rows if r["status"] == "claimed")
         done_rows = [r for r in item_rows if r["status"] == "done"]
         deleted_skus_upper: set[str] = {
@@ -2664,6 +3466,25 @@ def flush_batch_outputs_from_queue(
         # Strictly sort by `(scan_index, SKU)`!
         sortable_entries.sort(key=lambda entry: entry[0])
 
+        # Prepare preserved manual overrides map (`keep_manual_overrides == True` on reprocess-from-scratch)
+        b_cfg_flush = json.loads(b_dict.get("batch_config_json") or "{}")
+        preserved_ov_raw = list(b_cfg_flush.get("preserved_manual_overrides") or [])
+        ov_by_order: dict[int, dict[str, Any]] = {}
+        ov_by_source: dict[str, dict[str, Any]] = {}
+        ov_by_sku: dict[str, dict[str, Any]] = {}
+        for ov_ent in preserved_ov_raw:
+            if not isinstance(ov_ent, dict):
+                continue
+            so_k = int(ov_ent.get("scan_order") or 0)
+            if so_k > 0:
+                ov_by_order[so_k] = ov_ent
+            sk_k = str(ov_ent.get("source_key") or "").strip().lower()
+            if sk_k:
+                ov_by_source[sk_k] = ov_ent
+            sku_k = str(ov_ent.get("sku") or "").strip()
+            if sku_k:
+                ov_by_sku[sku_k] = ov_ent
+
         # Recompute deterministic stack-ordered `Scan_Order`, `queue_order`, and `Copy_Number`
         copy_tracker: dict[str, int] = {}
         sorted_manifest_rows: list[dict[str, str]] = []
@@ -2673,6 +3494,92 @@ def flush_batch_outputs_from_queue(
         for seq_pos, ((s_idx, _), rec, im_dict, gm_dict) in enumerate(sortable_entries, 1):
             sku_s = str(rec.get("SKU") or "").strip()
             rec["Scan_Order"] = str(seq_pos)
+
+            # Re-apply preserved manual overrides if this row wasn't already newly edited on disk
+            already_disk_edited = sku_s in disk_rows_by_sku and str(disk_rows_by_sku[sku_s].get("Manual_Override") or "").strip().lower() in ("true", "1", "yes")
+            src_pdf_key = str(rec.get("Source_PDF") or "").strip().lower()
+            matched_ov = None
+            if not already_disk_edited and preserved_ov_raw:
+                matched_ov = (
+                    ov_by_order.get(seq_pos)
+                    or ov_by_order.get(int(s_idx) + 1)
+                    or (ov_by_source.get(src_pdf_key) if src_pdf_key else None)
+                    or ov_by_sku.get(sku_s)
+                )
+            if isinstance(matched_ov, dict):
+                ov_row = matched_ov.get("row") if isinstance(matched_ov.get("row"), dict) else {}
+                ov_meta = matched_ov.get("meta") if isinstance(matched_ov.get("meta"), dict) else {}
+                for k_ov in (
+                    "Set",
+                    "Subset_Parallel",
+                    "Card_Number",
+                    "Player",
+                    "Team",
+                    "Print_Run",
+                    "Attributes",
+                    "Needs_Review",
+                    "Review_Reason",
+                    "Unknown_Card",
+                    "Manual_Override",
+                    "Centering_Manual_Override",
+                ):
+                    if k_ov in ov_row:
+                        rec[k_ov] = str(ov_row[k_ov] or "")
+                rec["Manual_Override"] = "True"
+                if str(ov_row.get("Centering_Manual_Override") or "").strip().lower() in ("true", "1", "yes"):
+                    rec["Centering_Manual_Override"] = "True"
+                    for c_ov_col in (
+                        "Centering_LR",
+                        "Centering_TB",
+                        "Sub_Centering",
+                        "Est_PSA",
+                        "Est_BGS",
+                        "Est_Grade",
+                    ):
+                        if ov_row.get(c_ov_col):
+                            rec[c_ov_col] = str(ov_row[c_ov_col])
+                if isinstance(im_dict, dict):
+                    im_dict = dict(im_dict)
+                else:
+                    im_dict = {}
+                im_dict["manual_override"] = True
+                if "explicit_print_run_cleared" in ov_meta:
+                    im_dict["explicit_print_run_cleared"] = bool(ov_meta["explicit_print_run_cleared"])
+                if str(rec.get("Centering_Manual_Override") or "").lower() == "true":
+                    im_dict["centering_manual_override"] = True
+                # Rebuild filenames with this row's `sku_s` so working files stay cleanly tied to `sku_s`
+                try:
+                    from Core.review_api_helpers import _sync_member_filenames_preserving_own_assets
+
+                    _sync_member_filenames_preserving_own_assets(
+                        out_dir,
+                        rec,
+                        im_dict,
+                        set_name=str(rec.get("Set") or ""),
+                        subset_name=str(rec.get("Subset_Parallel") or "Base"),
+                        card_number=str(rec.get("Card_Number") or "0"),
+                        player_name=str(rec.get("Player") or "Unknown Player"),
+                    )
+                except Exception:
+                    pass
+                # Restore saved diagnostics JSON onto the new diagnostics path if captured
+                ov_diag = matched_ov.get("diagnostics")
+                if isinstance(ov_diag, dict) and sku_s:
+                    try:
+                        from Core.review_api_helpers import _compute_live_diagnostics_path, _save_diag_fast
+
+                        dp_new = _compute_live_diagnostics_path(
+                            sku=sku_s,
+                            target_type="batch",
+                            batch_name=batch_name,
+                            front_file=str(rec.get("Front_File") or ""),
+                        )
+                        ov_diag_cp = dict(ov_diag)
+                        ov_diag_cp["sku"] = sku_s
+                        _save_diag_fast(dp_new, ov_diag_cp)
+                    except Exception:
+                        pass
+
             rec["Set"] = _db.normalize_set_name(rec.get("Set", ""))
 
             set_nm = rec.get("Set", "")
@@ -2733,7 +3640,7 @@ def flush_batch_outputs_from_queue(
             try:
                 rem_pre = int(
                     conn_chk.execute(
-                        "SELECT COUNT(*) FROM scan_card_items WHERE batch_name = ? AND status IN ('pending', 'claimed')",
+                        "SELECT COUNT(*) FROM scan_card_items WHERE batch_name = ? AND status IN ('pending', 'claimed', 'stacked_member')",
                         (batch_name,),
                     ).fetchone()[0]
                     or 0
@@ -2802,7 +3709,7 @@ def flush_batch_outputs_from_queue(
                     try:
                         rem_active = int(
                             conn_fin.execute(
-                                "SELECT COUNT(*) FROM scan_card_items WHERE batch_name = ? AND status IN ('pending', 'claimed')",
+                                "SELECT COUNT(*) FROM scan_card_items WHERE batch_name = ? AND status IN ('pending', 'claimed', 'stacked_member')",
                                 (batch_name,),
                             ).fetchone()[0]
                             or 0
@@ -3465,7 +4372,7 @@ def get_active_queue_summary(db_path: Optional[Path] = None) -> dict[str, Any]:
                 b.created_at,
                 b.updated_at,
                 b.completed_at,
-                COALESCE(SUM(CASE WHEN i.status = 'pending' THEN 1 ELSE 0 END), 0) AS pending_cards,
+                COALESCE(SUM(CASE WHEN i.status IN ('pending', 'stacked_member') THEN 1 ELSE 0 END), 0) AS pending_cards,
                 COALESCE(SUM(CASE WHEN i.status = 'claimed' THEN 1 ELSE 0 END), 0) AS claimed_cards,
                 COALESCE(SUM(CASE WHEN i.status = 'done' THEN 1 ELSE 0 END), 0) AS done_cards,
                 COALESCE(SUM(CASE WHEN i.status = 'quarantined_multifeed' THEN 1 ELSE 0 END), 0) AS mid_quarantined_cards,
@@ -3841,7 +4748,7 @@ def get_locked_scan_batches(
                         b.batch_name,
                         b.out_dir,
                         b.status,
-                        COALESCE(SUM(CASE WHEN i.status = 'pending' THEN 1 ELSE 0 END), 0) AS pending_cards,
+                        COALESCE(SUM(CASE WHEN i.status IN ('pending', 'stacked_member') THEN 1 ELSE 0 END), 0) AS pending_cards,
                         COALESCE(SUM(CASE WHEN i.status = 'claimed' THEN 1 ELSE 0 END), 0) AS claimed_cards
                     FROM scan_batches b
                     LEFT JOIN scan_card_items i ON i.batch_name = b.batch_name
@@ -4048,6 +4955,20 @@ def _normalize_injected_processor_result(
             base_row[k] = _db.normalize_set_name(v) if k == "Set" else str(v)
     base_row["SKU"] = sku_s
     base_row["Source_Batch"] = b_name
+    base_row["Stack_ID"] = str(base_row.get("Stack_ID") or item_ctx.get("stack_id") or "")
+    base_row["Stack_Role"] = str(base_row.get("Stack_Role") or item_ctx.get("stack_role") or "leader")
+    base_row["Stack_Seq"] = str(base_row.get("Stack_Seq") or item_ctx.get("stack_seq") or 1)
+    base_row["Stack_Count"] = str(base_row.get("Stack_Count") or item_ctx.get("stack_count") or 1)
+    base_row["Excluded_Identities"] = str(
+        base_row.get("Excluded_Identities")
+        or json.dumps(item_ctx.get("excluded_identities") or [], ensure_ascii=False)
+    )
+    base_row["Priority_Lane"] = str(base_row.get("Priority_Lane") or item_ctx.get("priority_lane") or 2)
+    is_unk_inj = (
+        str(raw_man.get("Unknown_Card") or "").strip().lower() in ("true", "1", "yes")
+        or (base_row["Set"] == "Unknown Set" and base_row["Player"] in ("Unknown Card", "Unknown Player", ""))
+    )
+    base_row["Unknown_Card"] = "True" if is_unk_inj else "False"
     if not str(base_row.get("Card_Number") or "").startswith("#"):
         base_row["Card_Number"] = f"#{str(base_row.get('Card_Number') or cnum_clean).lstrip('#')}"
 
@@ -4223,14 +5144,20 @@ def run_queue_consumer_worker(
             except Exception:
                 pass
 
+        cur_slice_lane = int(slice_info.get("priority_lane") or 2)
         if card_processor_fn is not None:
             remaining_ids = [int(it["item_id"]) for it in slice_items]
             slice_deltas: list[dict[str, Any]] = []
             pending_s2_inj: list[str] = []
+            preempted_by_higher_lane = False
             for pos, it in enumerate(slice_items):
                 if _wait_if_paused(worker_id, pause_check_cb, stop_check_cb, log_fn):
                     release_unprocessed_claimed_items(remaining_ids[pos:], db_path=eff_db_path)
                     stopped_early = True
+                    break
+                if pos > 0 and cur_slice_lane > 1 and has_pending_higher_priority_lane(cur_slice_lane, db_path=eff_db_path):
+                    release_unprocessed_claimed_items(remaining_ids[pos:], db_path=eff_db_path)
+                    preempted_by_higher_lane = True
                     break
 
                 it_id = int(it["item_id"])
@@ -4501,6 +5428,14 @@ def run_queue_consumer_worker(
                 r = pause_check_cb()
                 return bool(r is True)
 
+            def _slice_should_stop_or_preempt() -> bool:
+                if stop_check_cb is not None and stop_check_cb():
+                    return True
+                if cards_in_slice_counter > 0 and cur_slice_lane > 1:
+                    if has_pending_higher_priority_lane(cur_slice_lane, db_path=eff_db_path):
+                        return True
+                return False
+
             slice_res = process_scan_micro_slice(
                 batch_name=b_name,
                 source_folder=folder_path,
@@ -4529,10 +5464,12 @@ def run_queue_consumer_worker(
                 permanent_delete_multifeeds=bool(b_cfg.get("permanent_delete_multifeeds", False)),
                 parallel_heavy_mode=bool(b_cfg.get("parallel_heavy_mode", False)),
                 default_raw_price=float(b_cfg.get("default_raw_price", 1.0) or 1.0),
+                allow_cardsight=bool(slice_info.get("allow_cardsight", b_cfg.get("allow_cardsight", False))),
+                queue_db_path=eff_db_path,
                 skip_pre_ocr_multifeed_check=True,
                 on_item_result_cb=_on_real_item_result,
                 log_cb=log_fn,
-                should_stop_cb=stop_check_cb,
+                should_stop_cb=_slice_should_stop_or_preempt,
                 pause_check_cb=_slice_pause_bool if pause_check_cb is not None else None,
             )
 
@@ -4548,7 +5485,7 @@ def run_queue_consumer_worker(
                     db_path=eff_db_path,
                 )
 
-            if slice_res.get("stopped_early") or (stop_check_cb is not None and stop_check_cb()):
+            if stop_check_cb is not None and stop_check_cb():
                 stopped_early = True
 
             flush_res = flush_batch_outputs_from_queue(
@@ -5308,23 +6245,36 @@ def process_stage2_item(item: dict[str, Any], *, db_path: Optional[Path] = None,
     }
 
 
-def _has_active_stage1_items(db_path: Path) -> bool:
-    if not db_path.is_file():
+def has_active_scan_queue_work(db_path: Optional[Path | str] = None) -> bool:
+    """
+    Returns True if ANY Stage-0/1/2 scan item is `pending`, `claimed`, or `stacked_member`
+    (or an async Stage-0 staging session is currently active) across `global_scan_queue`.
+    Stage-3 CPU Pre-Grade workers (`slot_polish_1..2`) remain strictly dormant while True
+    unless explicitly overridden with `force=True`.
+    """
+    eff_db_path = resolve_queue_db_path(db_path)
+    try:
+        if bool(get_staging_progress(eff_db_path).get("is_staging", False)):
+            return True
+    except Exception:
+        pass
+    if not eff_db_path.is_file():
         return False
     try:
-        conn = _open_queue_db(db_path, ensure_schema=False)
+        conn = _open_readonly_queue_db(eff_db_path)
         try:
-            cnt = int(
-                conn.execute(
-                    "SELECT COUNT(*) FROM scan_card_items WHERE status IN ('pending', 'claimed')"
-                ).fetchone()[0]
-                or 0
-            )
-            return cnt > 0
+            row = conn.execute(
+                "SELECT 1 FROM scan_card_items WHERE status IN ('pending', 'claimed', 'stacked_member') LIMIT 1"
+            ).fetchone()
+            return row is not None
         finally:
             conn.close()
     except Exception:
         return False
+
+
+def _has_active_stage1_items(db_path: Path) -> bool:
+    return has_active_scan_queue_work(db_path)
 
 
 def run_stage2_polish_worker(
@@ -5333,18 +6283,23 @@ def run_stage2_polish_worker(
     db_path: Optional[Path] = None,
     idle_exit_sec: float = STAGE2_IDLE_EXIT_SEC,
     keep_warm_while_stage1_active: bool = False,
+    force: bool = False,
     stop_event: Optional[threading.Event] = None,
     stop_check_cb: Optional[Callable[[], bool]] = None,
     pause_check_cb: Optional[Callable[[], Any]] = None,
     progress_cb: Optional[Callable[[dict[str, Any]], None]] = None,
     log_cb: Optional[Callable[[str], None]] = None,
 ) -> dict[str, Any]:
-    """CPU-only polish loop (`slot_polish_1..2`): claims one card at a time with live Monitor progress callbacks."""
+    """
+    Stage-3 CPU Pre-Grade loop (`slot_polish_1..2`): remains strictly dormant while ANY
+    Stage-0/1/2 scan item is `pending`/`claimed` across `global_scan_queue` unless `force=True`.
+    """
     eff_db_path = resolve_queue_db_path(db_path)
     log_fn = log_cb or (lambda _m: None)
     processed = 0
     failed = 0
     stopped_early = False
+    dormant_yield = False
     idle_since: Optional[float] = None
 
     while True:
@@ -5354,6 +6309,9 @@ def run_stage2_polish_worker(
         if _wait_if_paused(worker_id, pause_check_cb, stop_check_cb, log_fn):
             stopped_early = True
             break
+        if not force and has_active_scan_queue_work(eff_db_path):
+            dormant_yield = True
+            break
 
         try:
             items = claim_next_stage2_items(worker_id, limit=1, db_path=eff_db_path)
@@ -5361,15 +6319,6 @@ def run_stage2_polish_worker(
             items = []
 
         if not items:
-            if keep_warm_while_stage1_active and _has_active_stage1_items(eff_db_path):
-                idle_since = None
-                if progress_cb is not None:
-                    try:
-                        progress_cb({"event": "waiting_for_stage1", "worker_id": worker_id})
-                    except Exception:
-                        pass
-                time.sleep(0.35)
-                continue
             if idle_since is None:
                 idle_since = time.time()
             if (time.time() - idle_since) >= float(idle_exit_sec):
@@ -5420,6 +6369,7 @@ def run_stage2_polish_worker(
         "processed": processed,
         "failed": failed,
         "stopped_early": stopped_early,
+        "dormant": dormant_yield,
     }
 
 
@@ -5428,19 +6378,29 @@ def ensure_stage2_polish_workers(
     db_path: Optional[Path] = None,
     max_workers: Optional[int] = None,
     force_in_process: bool = False,
+    force: bool = False,
     log_cb: Optional[Callable[[str], None]] = None,
 ) -> dict[str, Any]:
     """
     Ensures up to `MAX_STAGE2_POLISH_WORKERS` (2) dedicated CPU-only `BELOW_NORMAL_PRIORITY_CLASS`
-    `cli.py` worker subprocesses (`slot_polish_1`, `slot_polish_2`) are running as first-class Task Monitor
-    jobs (`📐 Stage-2 CPU Pre-Grade Worker #1/#2`) when `stage2_polish_queue` has pending work.
-    Falls back to fast in-process threads ONLY when an in-memory mock `_STAGE2_POLISH_FN` is injected by tests
-    or `force_in_process=True` / `TABULAS_STAGE2_IN_PROCESS=1`.
+    `cli.py` worker subprocesses (`slot_polish_1`, `slot_polish_2`) are running ONLY when
+    `has_active_scan_queue_work(db_path)` is False (or `force=True` manual override).
     """
     eff_db_path = resolve_queue_db_path(db_path)
     cap = max(1, min(MAX_STAGE2_POLISH_WORKERS, int(max_workers or MAX_STAGE2_POLISH_WORKERS)))
     s2_prog_map = get_stage2_progress(db_path=eff_db_path)
     pending = sum(int(v.get("stage2_pending") or 0) for v in s2_prog_map.values())
+
+    if not force and has_active_scan_queue_work(eff_db_path):
+        return {
+            "ok": True,
+            "workers_started": 0,
+            "active_workers": 0,
+            "slots": [],
+            "pending": pending,
+            "dormant": True,
+            "dormant_reason": "active_scan_queue_work",
+        }
 
     use_in_proc = (
         bool(force_in_process)
@@ -5454,7 +6414,7 @@ def ensure_stage2_polish_workers(
 
             spawn_fn = getattr(_cli_mod, "ensure_stage2_polish_subprocess_workers", None)
             if callable(spawn_fn):
-                return spawn_fn(db_path=eff_db_path, max_workers=cap, pending_hint=pending)
+                return spawn_fn(db_path=eff_db_path, max_workers=cap, pending_hint=pending, force=force)
         except Exception:
             pass
 
@@ -5476,7 +6436,12 @@ def ensure_stage2_polish_workers(
             th = threading.Thread(
                 target=run_stage2_polish_worker,
                 name=f"tabulas-{slot}",
-                kwargs={"worker_id": f"{slot}:{os.getpid()}", "db_path": eff_db_path, "log_cb": log_cb},
+                kwargs={
+                    "worker_id": f"{slot}:{os.getpid()}",
+                    "db_path": eff_db_path,
+                    "force": bool(force),
+                    "log_cb": log_cb,
+                },
                 daemon=True,
             )
             _STAGE2_THREADS[(db_key, slot)] = th
@@ -5487,7 +6452,76 @@ def ensure_stage2_polish_workers(
             for s in STAGE2_POLISH_SLOTS
             if (_STAGE2_THREADS.get((db_key, s)) is not None and _STAGE2_THREADS[(db_key, s)].is_alive())
         ]
-    return {"ok": True, "workers_started": started, "active_workers": len(active), "slots": active, "pending": pending}
+    return {
+        "ok": True,
+        "workers_started": started,
+        "active_workers": len(active),
+        "slots": active,
+        "pending": pending,
+        "dormant": False,
+    }
+
+
+def enqueue_committed_skus_for_stage3(
+    skus: Optional[Sequence[str]] = None,
+    *,
+    batch_name: str = "Committed_Inventory",
+    db_path: Optional[Path] = None,
+    force: bool = False,
+) -> dict[str, Any]:
+    """
+    Post-Commit Stage-3 Pre-Grade Trigger:
+      - Enqueues committed `_My_Collection` non-graded SKUs lacking `Est_PSA` into `stage2_polish_queue`.
+      - Starts `slot_polish_1..2` immediately ONLY if `has_active_scan_queue_work(db_path)` is False
+        (or `force=True`); otherwise leaves them queued to wake automatically as soon as the scan queue drains!
+    """
+    eff_db_path = resolve_queue_db_path(db_path)
+    target_skus: list[str] = []
+    req_set = {str(s).strip() for s in (skus or []) if str(s or "").strip()}
+
+    try:
+        inv_df = _db.load_inventory_df()
+    except Exception:
+        inv_df = None
+
+    if inv_df is not None and not inv_df.empty and "SKU" in inv_df.columns:
+        for _, row in inv_df.iterrows():
+            sku_s = str(row.get("SKU") or "").strip()
+            if not sku_s:
+                continue
+            if req_set and sku_s not in req_set:
+                continue
+            if str(row.get("Is_Graded") or "False").strip().lower() == "true":
+                continue
+            est_psa = str(row.get("Est_PSA") or "").strip().upper()
+            if est_psa not in ("", "-", "N/A", "NONE"):
+                continue
+            target_skus.append(sku_s)
+    elif req_set:
+        target_skus = sorted(req_set)
+
+    enq_cnt = 0
+    if target_skus:
+        eq = enqueue_stage2_polish(
+            batch_name or "Committed_Inventory",
+            target_skus,
+            source="post_commit_auto",
+            db_path=eff_db_path,
+            out_dir="",
+            start_workers=False,
+            force_requeue=True,
+        )
+        enq_cnt = int(eq.get("enqueued") or 0)
+
+    w_res = ensure_stage2_polish_workers(db_path=eff_db_path, force=force)
+    return {
+        "ok": True,
+        "enqueued": enq_cnt,
+        "matched_skus": target_skus,
+        "workers_started": int(w_res.get("workers_started") or 0),
+        "dormant": bool(w_res.get("dormant", False)),
+        "slots": list(w_res.get("slots") or []),
+    }
 
 
 def wait_for_stage2_polish_idle(*, db_path: Optional[Path] = None, timeout: float = 60.0) -> bool:
@@ -5949,6 +6983,92 @@ def clear_stale_completed_batch_for_redrop(
         return False
     finally:
         conn.close()
+
+
+def cancel_and_remove_batch_from_queue(
+    batch_name: str,
+    *,
+    db_path: Optional[Path] = None,
+) -> dict[str, Any]:
+    """
+    Safely cancels and deletes ALL pending, claimed, stacked_member, and completed SQLite
+    rows for `batch_name` across `stage2_polish_queue`, `scan_card_items`, and `scan_batches`.
+    Returns prior batch config & SKU block metadata so `reprocess-from-scratch` can preserve
+    scope rules and SKU blocks cleanly without SQLITE_BUSY or WinError 32.
+    """
+    bn = str(batch_name or "").strip()
+    out_info: dict[str, Any] = {
+        "ok": True,
+        "batch_name": bn,
+        "removed_items": 0,
+        "removed_stage2": 0,
+        "removed_batch": False,
+        "prior_batch": None,
+    }
+    if not bn:
+        return out_info
+
+    with _STAGING_LOCK:
+        for active_map in _ACTIVE_SESSIONS_BY_DB.values():
+            if not isinstance(active_map, dict):
+                continue
+            for sess in active_map.values():
+                if not isinstance(sess, dict):
+                    continue
+                pend = sess.get("pending_specs")
+                if isinstance(pend, list):
+                    sess["pending_specs"] = [
+                        sp for sp in pend if str(sp.get("batch_name") or "").strip() != bn
+                    ]
+
+    eff_db_path = resolve_queue_db_path(db_path)
+    if not eff_db_path.is_file():
+        return out_info
+
+    conn = _open_queue_db(eff_db_path, ensure_schema=True)
+    try:
+        _begin_immediate_with_retry(conn)
+        try:
+            b_row = conn.execute(
+                "SELECT * FROM scan_batches WHERE batch_name = ?",
+                (bn,),
+            ).fetchone()
+            if b_row is not None:
+                b_dict = dict(b_row)
+                try:
+                    b_dict["scope_filters"] = json.loads(b_dict.get("scope_filters_json") or "[]")
+                except Exception:
+                    b_dict["scope_filters"] = []
+                try:
+                    b_dict["batch_config"] = json.loads(b_dict.get("batch_config_json") or "{}")
+                except Exception:
+                    b_dict["batch_config"] = {}
+                out_info["prior_batch"] = b_dict
+
+            try:
+                cur_s2 = conn.execute("DELETE FROM stage2_polish_queue WHERE batch_name = ?", (bn,))
+                out_info["removed_stage2"] = int(cur_s2.rowcount or 0)
+            except sqlite3.OperationalError:
+                pass
+
+            cur_it = conn.execute("DELETE FROM scan_card_items WHERE batch_name = ?", (bn,))
+            out_info["removed_items"] = int(cur_it.rowcount or 0)
+
+            cur_b = conn.execute("DELETE FROM scan_batches WHERE batch_name = ?", (bn,))
+            out_info["removed_batch"] = bool((cur_b.rowcount or 0) > 0)
+
+            conn.execute("COMMIT;")
+        except Exception:
+            try:
+                conn.execute("ROLLBACK;")
+            except Exception:
+                pass
+            raise
+    finally:
+        conn.close()
+
+    _bump_hub_revisions("batches", "lanes")
+    return out_info
 
 
 # ==============================================================================

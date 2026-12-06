@@ -185,6 +185,7 @@ JOB_TYPE_ICON_MAP = {
     "regrade_inventory": "🔄",
     "reprocess_inventory_skus": "🔄",
     "reprocess_batch_cards": "🔄",
+    "reprocess_batch_from_scratch": "🔄",
     "fix_card_rotations": "↻",
     "install_directml": "⚡",
     "download_dinov2_model": "📥",
@@ -203,6 +204,7 @@ JOB_TYPE_ICON_MAP = {
     "deduplicate_tracked_sets": "🧹",
     "sync_set_library_status": "🔄",
     "rebuild_feature_cache": "🧠",
+    "rebuild_prototypes": "🧬",
     "repair_tcdb_directory": "📊",
     "reconcile_downloads": "🔁",
     "crawl_tcdb_directory": "🌐",
@@ -402,6 +404,49 @@ def _is_tcdb_rate_limited_job(job_type: str, payload: Optional[dict] = None, tit
         t_low = str(title or "").lower()
         return ("backfill" in t_low) or ("live" in t_low) or ("viewall" in t_low)
     return False
+
+
+def _run_incremental_prototype_hook_after_tcdb_scrape(
+    job_type: str,
+    payload: Optional[dict],
+    log_cb: Optional[Callable[[str], None]] = None,
+) -> Optional[dict]:
+    """
+    Incremental Prototype Composite hook invoked automatically after TCDB image download /
+    template scraper jobs finish so newly downloaded Set Library references immediately update
+    `Proto_Card` and `Proto_Finish` caches.
+    """
+    pl = payload if isinstance(payload, dict) else {}
+    raw_tq = pl.get("target_queue") if pl.get("target_queue") is not None else pl.get("selected_tcdb_sets")
+    set_names: Optional[list[str]] = None
+    if isinstance(raw_tq, dict) and raw_tq:
+        set_names = [str(k).strip() for k in raw_tq.keys() if str(k or "").strip()]
+    elif isinstance(raw_tq, (list, tuple)) and raw_tq:
+        extracted: list[str] = []
+        for item in raw_tq:
+            if isinstance(item, dict):
+                nm = str(item.get("set_name") or item.get("Set") or item.get("name") or "").strip()
+                if nm:
+                    extracted.append(nm)
+            elif str(item or "").strip():
+                extracted.append(str(item).strip())
+        if extracted:
+            set_names = extracted
+
+    try:
+        from Core.prototype_composites import rebuild_prototype_composites
+
+        if log_cb:
+            scope_lbl = f"{len(set_names)} set(s)" if set_names else "updated sets"
+            log_cb(f"🧬 [Prototype Hook] Updating incremental prototype composites after {job_type} ({scope_lbl})...")
+        res = rebuild_prototype_composites(set_names=set_names, incremental=True)
+        if log_cb:
+            log_cb(f"✅ [Prototype Hook] Incremental prototype update complete: {res}")
+        return res
+    except Exception as exc:
+        if log_cb:
+            log_cb(f"⚠️ [Prototype Hook] Skipped incremental prototype update after {job_type}: {exc}")
+        return None
 
 JOB_TYPE_TO_LANE = {k: "slot_1" for k in JOB_TYPE_ICON_MAP}
 
@@ -2022,14 +2067,18 @@ def ensure_stage2_polish_subprocess_workers(
     db_path: Optional[Path] = None,
     max_workers: int = 2,
     pending_hint: Optional[int] = None,
+    force: bool = False,
 ) -> dict:
     """
     Ensures up to `MAX_STAGE2_POLISH_WORKERS` (2, `BELOW_NORMAL_PRIORITY_CLASS`, CPU-only)
     dedicated `stage2_polish` worker subprocesses are running on `slot_polish_1` and `slot_polish_2`
-    as first-class Task Monitor jobs (`📐 Stage-2 CPU Pre-Grade Worker #1/#2`) with auto-saved
-    verbose logs (`<YYYYMMDD>_<HHMMSS>_stage2_polish_wslot_polish_*_<pid>.log`).
+    ONLY when `has_active_scan_queue_work(db_path)` is False (or `force=True` explicit override).
     """
-    from Core.global_scan_queue import MAX_STAGE2_POLISH_WORKERS, get_stage2_progress
+    from Core.global_scan_queue import (
+        MAX_STAGE2_POLISH_WORKERS,
+        get_stage2_progress,
+        has_active_scan_queue_work,
+    )
 
     ensure_directories()
     cap = max(1, min(int(MAX_STAGE2_POLISH_WORKERS), int(max_workers or MAX_STAGE2_POLISH_WORKERS)))
@@ -2042,6 +2091,18 @@ def ensure_stage2_polish_subprocess_workers(
     total_s2 = max(1, sum(int(v.get("stage2_total") or 0) for v in s2_map.values()) or pending or 1)
 
     running_slots = _get_running_stage2_polish_slots()
+    if not force and has_active_scan_queue_work(db_path=db_path):
+        return {
+            "ok": True,
+            "workers_started": 0,
+            "active_workers": len(running_slots),
+            "slots": list(running_slots),
+            "pids": [],
+            "pending": pending,
+            "jobs": [],
+            "dormant": True,
+            "dormant_reason": "active_scan_queue_work",
+        }
     if pending <= 0:
         pids_now = [int(get_active_job_state(lane=sk).get("pid") or 0) for sk in running_slots]
         return {
@@ -2052,6 +2113,7 @@ def ensure_stage2_polish_subprocess_workers(
             "pids": [p for p in pids_now if p > 0],
             "pending": 0,
             "jobs": [],
+            "dormant": False,
         }
 
     want = min(cap, max(len(running_slots), pending))
@@ -2076,6 +2138,7 @@ def ensure_stage2_polish_subprocess_workers(
                 "stage2_worker_index": idx_slot,
                 "db_path": str(db_path) if db_path is not None else "",
                 "estimated_total": total_s2,
+                "force": bool(force),
             },
             lane=slot_name,
             execution_mode="queue",
@@ -4200,7 +4263,8 @@ def run_background_job_from_file(payload_path: Path):
                 worker_id=target_lane,
                 db_path=eff_db_s2,
                 idle_exit_sec=2.5,
-                keep_warm_while_stage1_active=True,
+                keep_warm_while_stage1_active=False,
+                force=bool(payload.get("force", False)),
                 stop_check_cb=_stop_check_cb,
                 pause_check_cb=_pause_check_cb,
                 progress_cb=_on_stage2_worker_progress,
@@ -4461,6 +4525,29 @@ def run_background_job_from_file(payload_path: Path):
                     log_cb=_worker_log_cb,
                     progress_callback=_on_rp_batch_card,
                 )
+        elif job_type == "reprocess_batch_from_scratch":
+            from Core.scope_staging import reprocess_batch_from_scratch
+
+            b_nm_rp = str(payload.get("batch_name") or payload.get("batchName") or "").strip()
+            keep_man_rp = bool(
+                payload.get("keep_manual_overrides")
+                if "keep_manual_overrides" in payload
+                else payload.get("keepManualOverrides", False)
+            )
+            _worker_log_cb(f"🔄 Reprocessing batch '{b_nm_rp}' from scratch (keep_manual_overrides={keep_man_rp})...")
+            st_rp, res_rp = reprocess_batch_from_scratch(
+                {
+                    "batch_name": b_nm_rp,
+                    "keep_manual_overrides": keep_man_rp,
+                    "sync": bool(payload.get("sync", False)),
+                }
+            )
+            if st_rp != 200 or not res_rp.get("ok"):
+                raise RuntimeError(str(res_rp.get("error") or f"Reprocess batch failed ({st_rp})"))
+            _worker_log_cb(
+                f"✅ Staged {res_rp.get('restored_pairs', 0)} pair(s) for '{b_nm_rp}' "
+                f"(preserved_manual_overrides={res_rp.get('preserved_manual_overrides', 0)}, job={res_rp.get('staging_job_id', '')})"
+            )
         elif job_type == "fix_card_rotations":
             def _on_rot_card(c_i: int, t_i: int, info: dict):
                 sku_v = str(info.get("SKU") or "").strip()
@@ -4655,6 +4742,19 @@ def run_background_job_from_file(payload_path: Path):
                     f"🎉 Commit Complete (Two-Phase): Committed {committed_cnt:,} card(s) across "
                     f"{res_fast_commit.get('committed_batches', len(batch_names))} batch(es)!"
                 )
+                try:
+                    from Core.global_scan_queue import enqueue_committed_skus_for_stage3
+
+                    s3_post = enqueue_committed_skus_for_stage3(
+                        skus=res_fast_commit.get("skus") or [],
+                        batch_name="Committed_Inventory",
+                    )
+                    state_tracker["extra_fields"]["stage3_grading"] = s3_post
+                    if s3_post.get("enqueued"):
+                        mode_s3 = "dormant (scan queue active)" if s3_post.get("dormant") else f"started ({s3_post.get('workers_started', 0)} worker(s))"
+                        _worker_log_cb(f"📐 Stage-3 Post-Commit Pre-Grade queued {s3_post['enqueued']} SKU(s) -> {mode_s3}.")
+                except Exception as _s3_exc:
+                    _worker_log_cb(f"⚠️ Stage-3 Post-Commit trigger warning: {_s3_exc}")
             else:
                 # Fallback to legacy per-batch commit loop
                 valid_batches: list[tuple[str, Path, int]] = []
@@ -4855,6 +4955,43 @@ def run_background_job_from_file(payload_path: Path):
                 log_cb=_worker_log_cb,
             )
             _worker_log_cb("✅ Feature cache rebuild complete!")
+        elif job_type == "rebuild_prototypes":
+            from Core.prototype_composites import rebuild_prototype_composites
+
+            raw_sets = payload.get("set_names")
+            set_names_list = [str(s).strip() for s in raw_sets if str(s or "").strip()] if isinstance(raw_sets, list) else None
+            inc_flag = bool(payload.get("incremental", True))
+            _worker_log_cb(
+                f"🧬 Rebuilding Zone-Decomposed Card & Parallel Composite Prototypes "
+                f"(incremental={inc_flag}, sets={len(set_names_list) if set_names_list else 'ALL'})..."
+            )
+
+            def _on_proto_prog(cur_i: int, tot_i: int, msg: str = "") -> None:
+                t_eff = max(1, int(tot_i or 1))
+                c_eff = min(t_eff, max(0, int(cur_i or 0)))
+                state_tracker["current"] = c_eff
+                state_tracker["total"] = t_eff
+                write_job_state(
+                    "RUNNING",
+                    job_type,
+                    title,
+                    current=c_eff,
+                    total=t_eff,
+                    current_item=msg or f"Building prototypes ({c_eff}/{t_eff})",
+                    start_epoch=start_ep,
+                    pid=my_pid,
+                    lane=target_lane,
+                )
+                if msg:
+                    _worker_log_cb(f"  {msg}")
+
+            proto_res = rebuild_prototype_composites(
+                set_names=set_names_list,
+                incremental=inc_flag,
+                progress_cb=_on_proto_prog,
+            )
+            state_tracker["extra_fields"] = dict(proto_res or {})
+            _worker_log_cb(f"✅ Prototype composite rebuild complete: {proto_res}")
         elif job_type == "deduplicate_tracked_sets":
             _worker_log_cb("🧹 Starting Tracked Sets & TCDB Directory Deduplication and Uniform Naming Cleanup...")
             deduplicate_tracked_sets_and_directory()
@@ -4866,6 +5003,7 @@ def run_background_job_from_file(payload_path: Path):
                 incremental=bool(payload.get("incremental", True)),
                 force_refresh=bool(payload.get("force_refresh", False)),
             )
+            _run_incremental_prototype_hook_after_tcdb_scrape(job_type, payload, _worker_log_cb)
         elif job_type == "tcdb_download_all_images":
             raw_max = payload.get("max_cards_per_run", DEFAULT_MAX_CARDS_PER_RUN)
             max_cards = None if raw_max in (None, "", 0, "0") else int(raw_max)
@@ -4873,6 +5011,7 @@ def run_background_job_from_file(payload_path: Path):
                 target_queue=payload.get("target_queue"),
                 max_cards_per_run=max_cards,
             )
+            _run_incremental_prototype_hook_after_tcdb_scrape(job_type, payload, _worker_log_cb)
         elif job_type == "tcdb_checklist_and_images":
             from Core.scraper_engine import filter_sets_by_era_guardrail
             from Core.tcdb_directory import normalize_era_mode
@@ -4900,12 +5039,16 @@ def run_background_job_from_file(payload_path: Path):
                 incremental=bool(payload.get("incremental", True)),
                 force_refresh=bool(payload.get("force_refresh", False)),
             )
+            _run_incremental_prototype_hook_after_tcdb_scrape(job_type, {**payload, "target_queue": raw_tq}, _worker_log_cb)
         elif job_type == "tcdb_upgrade":
             mode_image_update_pipeline(target_queue=payload.get("target_queue"))
+            _run_incremental_prototype_hook_after_tcdb_scrape(job_type, payload, _worker_log_cb)
         elif job_type == "tcdb_missing_back":
             mode_missing_back_audit(target_queue=payload.get("target_queue"))
+            _run_incremental_prototype_hook_after_tcdb_scrape(job_type, payload, _worker_log_cb)
         elif job_type == "tcdb_resume":
             resume_saved_run()
+            _run_incremental_prototype_hook_after_tcdb_scrape(job_type, payload, _worker_log_cb)
         elif job_type == "tcdb_checklist_scrape":
             run_tcdb_checklist_pipeline(
                 selected_tcdb_sets=payload.get("selected_tcdb_sets"),

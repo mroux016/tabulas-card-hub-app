@@ -10116,6 +10116,669 @@ def verify_and_correct_parallel_match(
     }
 
 
+# ==============================================================================
+# v0.28.0 PHASE 3A (4-GATE BASE EXCLUSION), PHASE 3B (COMPOSITE PARALLEL MATCHER),
+#         NEGATIVE EXCLUSION MASKING & UNKNOWN CARD ABSTINENCE
+# ==============================================================================
+_DUAL_VEC_REF_CACHE_LOCK = threading.RLock()
+_DUAL_VEC_REF_CACHE: OrderedDict[tuple[str, int], dict[str, Any]] = OrderedDict()
+
+_ADVANCED_STATS_BACK_RE = re.compile(
+    r"(?:ADVANCED\s*STATS|\bWOBA\b|\bWRC\+?\b|\bBABIP\b|\bXFIP\b|\bHARDHIT\b|\bBARREL\s*%)",
+    re.IGNORECASE,
+)
+
+
+def _get_cached_ref_dual_vectors(
+    front_path: str | Path,
+    back_path: Optional[str | Path] = None,
+    base_ref_front_bgr: Optional[np.ndarray] = None,
+) -> Optional[dict[str, Any]]:
+    """Loads & caches `extract_card_dual_vectors` for a Set Library reference card (`<0.2ms` hit)."""
+    from Core.prototype_composites import extract_card_dual_vectors
+
+    fp = Path(front_path)
+    if not fp.exists():
+        return None
+    bp = Path(back_path) if (back_path and str(back_path).strip()) else None
+    if bp is not None and not bp.exists():
+        bp = None
+    mtime_sig = int(fp.stat().st_mtime_ns) ^ (int(bp.stat().st_mtime_ns) if bp is not None else 0)
+    ck = (os.path.normcase(str(fp.resolve())), mtime_sig)
+    with _DUAL_VEC_REF_CACHE_LOCK:
+        cached = _DUAL_VEC_REF_CACHE.get(ck)
+        if cached is not None:
+            _DUAL_VEC_REF_CACHE.move_to_end(ck)
+            return cached
+
+    try:
+        f_rgb = _get_cached_cand_ref_rgb(str(fp))
+        if f_rgb is None:
+            with Image.open(fp) as fim:
+                f_rgb = np.asarray(fim.convert("RGB"), dtype=np.uint8)
+        f_bgr = cv2.cvtColor(f_rgb, cv2.COLOR_RGB2BGR)
+        b_bgr = None
+        if bp is not None:
+            b_rgb = _get_cached_cand_ref_rgb(str(bp))
+            if b_rgb is None:
+                with Image.open(bp) as bim:
+                    b_rgb = np.asarray(bim.convert("RGB"), dtype=np.uint8)
+            b_bgr = cv2.cvtColor(b_rgb, cv2.COLOR_RGB2BGR)
+        dual = extract_card_dual_vectors(
+            f_bgr,
+            b_bgr,
+            clean_reference=True,
+            base_ref_bgr=base_ref_front_bgr,
+        )
+        with _DUAL_VEC_REF_CACHE_LOCK:
+            _DUAL_VEC_REF_CACHE[ck] = dual
+            while len(_DUAL_VEC_REF_CACHE) > 512:
+                _DUAL_VEC_REF_CACHE.popitem(last=False)
+        return dual
+    except Exception:
+        return None
+
+
+def evaluate_phase3a_base_exclusion(
+    scan_front_crop_rgb: np.ndarray,
+    base_ref_front_rgb: Optional[np.ndarray] = None,
+    *,
+    scan_back_crop_rgb: Optional[np.ndarray] = None,
+    base_ref_back_rgb: Optional[np.ndarray] = None,
+    scan_dual: Optional[dict[str, Any]] = None,
+    base_dual: Optional[dict[str, Any]] = None,
+    set_name: str = "",
+    design_family_root: str = "Base",
+    card_number: str = "",
+    stamped_serial: Optional[str] = None,
+    back_ocr_blob: str = "",
+    back_ocr_lines: Optional[list[str]] = None,
+    proto_library: Any = None,
+) -> dict[str, Any]:
+    """
+    Phase 3A — 4-Gate Base Exclusion Engine:
+    Instant-locks `[Base]` (or canonical insert root) ONLY when ALL 4 gates pass:
+      1. `photo_gate`: `Subject_Vec` match (`>= 0.82`) beating all variation `Proto_Card` families.
+      2. `border_delta_gate`: Outer `0.8%–3.3%` Border-Delta (`delta_med_chroma < 8.5`,
+         `delta_p85_chroma < 13.0`, `delta_v_std < 14.0`).
+      3. `patch_8x12_gate`: `8x12` Local Patch Max-Delta Gate (catches small `Spring Training` /
+         `1st Edition` foil stamps, blue on-card autograph ink, and relic windows!).
+      4. `back_gate`: Zero `/NNNN` serial stamp, normal back cardboard tint vs `Golden Mirror` /
+         `Vintage Stock`, and normal stat headers vs `Advanced Stats`.
+    """
+    from Core.catalog_mmap import canonical_design_family_key
+    from Core.prototype_composites import extract_card_dual_vectors, get_prototype_library
+
+    if scan_dual is None:
+        s_f_bgr = cv2.cvtColor(np.asarray(scan_front_crop_rgb, dtype=np.uint8), cv2.COLOR_RGB2BGR)
+        s_b_bgr = (
+            cv2.cvtColor(np.asarray(scan_back_crop_rgb, dtype=np.uint8), cv2.COLOR_RGB2BGR)
+            if scan_back_crop_rgb is not None
+            else None
+        )
+        scan_dual = extract_card_dual_vectors(s_f_bgr, s_b_bgr, clean_reference=False)
+
+    lib = proto_library if proto_library is not None else get_prototype_library()
+
+    if base_dual is None and base_ref_front_rgb is not None:
+        b_f_bgr = cv2.cvtColor(np.asarray(base_ref_front_rgb, dtype=np.uint8), cv2.COLOR_RGB2BGR)
+        b_b_bgr = (
+            cv2.cvtColor(np.asarray(base_ref_back_rgb, dtype=np.uint8), cv2.COLOR_RGB2BGR)
+            if base_ref_back_rgb is not None
+            else None
+        )
+        base_dual = extract_card_dual_vectors(b_f_bgr, b_b_bgr, clean_reference=True)
+    elif base_dual is None and lib is not None and set_name and card_number:
+        pc_hit = lib.get_proto_card(set_name, design_family_root, card_number)
+        if pc_hit is not None and pc_hit.get("has_base_ref"):
+            base_dual = {
+                "subject_vec": pc_hit["subject_vec"],
+                "patch_grid_8x12": pc_hit["patch_grid_8x12"],
+                "finish_vec": pc_hit["finish_vec"],
+                "_raw_finish_vec": pc_hit["_raw_finish_vec"],
+                "border_stats": pc_hit.get("base_border_stats") or {},
+                "back_stats": pc_hit.get("base_back_stats"),
+            }
+
+    if base_dual is None:
+        return {
+            "lock_base": False,
+            "photo_gate_passed": False,
+            "gates_passed": {
+                "photo_gate": False,
+                "border_delta_gate": False,
+                "patch_8x12_gate": False,
+                "back_gate": False,
+            },
+            "tripped_gates": ["missing_base_ref"],
+            "subject_sim": 0.0,
+            "scan_dual": scan_dual,
+            "base_dual": None,
+            "reason": "Phase3A_NoBaseRef",
+        }
+
+    # Gate 1: Subject_Vec photo match (>= 0.82) beating all rival variation Proto_Card families
+    subject_sim = float(np.dot(scan_dual["subject_vec"], base_dual["subject_vec"]))
+    beats_rival_families = True
+    best_rival_family = ""
+    best_rival_sim = 0.0
+    if lib is not None and set_name and card_number:
+        target_fk = canonical_design_family_key(design_family_root)
+        for pc_cand in lib.get_proto_cards_for_card_number(set_name, card_number):
+            if str(pc_cand.get("design_family_key") or "") == target_fk:
+                continue
+            r_sim = float(np.dot(scan_dual["subject_vec"], pc_cand["subject_vec"]))
+            if r_sim > best_rival_sim:
+                best_rival_sim = r_sim
+                best_rival_family = str(pc_cand.get("design_family_root") or "")
+        if best_rival_sim >= subject_sim - 0.01:
+            beats_rival_families = False
+
+    gate1_photo = bool(subject_sim >= 0.82 and beats_rival_families)
+
+    # Gate 2: Outer Border-Delta match (`delta_med_chroma < 8.5`, `delta_p85_chroma < 13`, `delta_v_std < 14`)
+    sb_st = scan_dual.get("border_stats") or {}
+    bb_st = base_dual.get("border_stats") or {}
+    delta_med_chroma = abs(float(sb_st.get("med_chroma", 0.0)) - float(bb_st.get("med_chroma", 0.0)))
+    delta_p85_chroma = abs(float(sb_st.get("p85_chroma", 0.0)) - float(bb_st.get("p85_chroma", 0.0)))
+    delta_v_std = abs(float(sb_st.get("v_std", 0.0)) - float(bb_st.get("v_std", 0.0)))
+    delta_ab_dist = float(
+        np.hypot(
+            float(sb_st.get("mean_a", 128.0)) - float(bb_st.get("mean_a", 128.0)),
+            float(sb_st.get("mean_b", 128.0)) - float(bb_st.get("mean_b", 128.0)),
+        )
+    )
+    delta_crackle = abs(float(sb_st.get("crackle", 0.0)) - float(bb_st.get("crackle", 0.0)))
+    delta_glitter = abs(float(sb_st.get("glitter", 0.0)) - float(bb_st.get("glitter", 0.0)))
+
+    gate2_border = bool(
+        delta_med_chroma < 8.5
+        and delta_p85_chroma < 13.0
+        and delta_v_std < 14.0
+        and delta_ab_dist < 10.5
+        and delta_crackle < 0.22
+        and delta_glitter < 0.22
+    )
+
+    # Gate 3: 8x12 Local Patch Max-Delta Gate (stamps, blue Sharpie autograph ink, relic cutouts)
+    s_pg = np.asarray(scan_dual["patch_grid_8x12"], dtype=np.float32)
+    b_pg = np.asarray(base_dual["patch_grid_8x12"], dtype=np.float32)
+    d_pg = s_pg - b_pg
+    # Remove uniform whole-card scanner white-balance / exposure offset via median across the 96 patches
+    c_dl = d_pg[:, :, 0] - float(np.median(d_pg[:, :, 0]))
+    c_da = d_pg[:, :, 1] - float(np.median(d_pg[:, :, 1]))
+    c_db = d_pg[:, :, 2] - float(np.median(d_pg[:, :, 2]))
+    c_dch = np.maximum(0.0, d_pg[:, :, 3] - float(np.median(d_pg[:, :, 3])))
+    c_dblue = np.maximum(0.0, d_pg[:, :, 4] - float(np.median(d_pg[:, :, 4])))
+    c_dgrad = np.maximum(0.0, d_pg[:, :, 5] - float(np.median(d_pg[:, :, 5])))
+
+    max_color_jump = float(np.max(np.hypot(c_da, c_db)))
+    max_chroma_spike = float(np.max(c_dch))
+    max_blue_ink_spike = float(np.max(c_dblue))
+    max_luma_window = float(np.max(np.abs(c_dl)))
+    max_grad_spike = float(np.max(c_dgrad))
+
+    patch_ratios = {
+        "blue_auto_ink": max_blue_ink_spike / 0.10,
+        "foil_or_color_stamp": max(max_color_jump / 0.13, max_chroma_spike / 0.13),
+        "relic_or_luma_window": max_luma_window / 0.18,
+        "emboss_or_stroke_stamp": max_grad_spike / 0.18,
+    }
+    patch_anomaly_reason = max(patch_ratios, key=patch_ratios.get)
+    max_patch_delta = float(patch_ratios[patch_anomaly_reason])
+    gate3_patch = bool(max_patch_delta < 1.0)
+    if gate3_patch:
+        patch_anomaly_reason = ""
+
+    # Gate 4: Back Gate (serial `/NNNN`, Golden Mirror / Vintage Stock back tint, Advanced Stats headers)
+    back_reasons: list[str] = []
+    eff_sn = format_print_run(stamped_serial or "")
+    joined_back = " ".join(list(back_ocr_lines or [])) + " " + str(back_ocr_blob or "")
+    if not eff_sn and joined_back.strip():
+        m_sn_b = re.search(r"(?:\b\d{1,4}\s*/\s*(\d{1,4})\b|#\s*/\s*(\d{1,4})\b)", joined_back)
+        if m_sn_b:
+            eff_sn = format_print_run(m_sn_b.group(1) or m_sn_b.group(2))
+    if eff_sn:
+        back_reasons.append(f"serial_stamp(/{eff_sn})")
+
+    if _ADVANCED_STATS_BACK_RE.search(joined_back):
+        back_reasons.append("advanced_stats_headers")
+
+    if _back_ocr_has_relic_or_auto_text(norm(joined_back)) or _ocr_has_autograph_signal(norm(joined_back)):
+        back_reasons.append("auto_or_relic_back_text")
+
+    s_back_st = scan_dual.get("back_stats")
+    b_back_st = base_dual.get("back_stats")
+    if isinstance(s_back_st, dict):
+        if float(s_back_st.get("gold_back_score", 0.0)) >= 0.16:
+            back_reasons.append("golden_mirror_back_tint")
+        vk_scan = float(s_back_st.get("vintage_kraft_score", 0.0))
+        if isinstance(b_back_st, dict):
+            vk_base = float(b_back_st.get("vintage_kraft_score", 0.0))
+            db_bdr = abs(float(s_back_st.get("border_b", 128.0)) - float(b_back_st.get("border_b", 128.0)))
+            d_rough = abs(float(s_back_st.get("stock_roughness", 0.0)) - float(b_back_st.get("stock_roughness", 0.0)))
+            if (vk_scan - vk_base) >= 0.20 or db_bdr >= 14.0 or d_rough >= 9.5:
+                back_reasons.append("vintage_or_flip_stock_tint")
+        elif vk_scan >= 0.35:
+            back_reasons.append("vintage_stock_tint")
+
+    gate4_back = len(back_reasons) == 0
+
+    gates_passed = {
+        "photo_gate": gate1_photo,
+        "border_delta_gate": gate2_border,
+        "patch_8x12_gate": gate3_patch,
+        "back_gate": gate4_back,
+    }
+    tripped_gates = [k for k, ok in gates_passed.items() if not ok]
+    lock_base = len(tripped_gates) == 0
+
+    if lock_base:
+        reason = f"Phase3A_4GateLock(Subj={subject_sim:.2f},dCh={delta_med_chroma:.1f},Patch={max_patch_delta:.2f})"
+    else:
+        reason = f"Phase3A_Tripped({','.join(tripped_gates)})"
+
+    return {
+        "lock_base": lock_base,
+        "photo_gate_passed": gate1_photo,
+        "gates_passed": gates_passed,
+        "tripped_gates": tripped_gates,
+        "subject_sim": round(subject_sim, 4),
+        "best_rival_family": best_rival_family,
+        "best_rival_sim": round(best_rival_sim, 4),
+        "delta_med_chroma": round(delta_med_chroma, 3),
+        "delta_p85_chroma": round(delta_p85_chroma, 3),
+        "delta_v_std": round(delta_v_std, 3),
+        "max_patch_delta": round(max_patch_delta, 4),
+        "patch_anomaly_reason": patch_anomaly_reason,
+        "back_anomaly_reason": ",".join(back_reasons),
+        "detected_serial": eff_sn,
+        "scan_dual": scan_dual,
+        "base_dual": base_dual,
+        "reason": reason,
+    }
+
+
+def run_phase3b_composite_parallel_matcher(
+    scan_dual: dict[str, Any],
+    *,
+    set_name: str,
+    design_family_root: str = "Base",
+    card_number: str = "",
+    team_name: str = "",
+    valid_subsets: Optional[list[str]] = None,
+    stamped_print_run: Optional[str] = None,
+    print_run_map: Optional[dict] = None,
+    disk_parallel_refs: Optional[list[dict[str, Any]]] = None,
+    base_dual: Optional[dict[str, Any]] = None,
+    phase3a_result: Optional[dict[str, Any]] = None,
+    proto_library: Any = None,
+) -> dict[str, Any]:
+    """
+    Phase 3B — Sub-1ms Composite Parallel Matcher:
+    When Photo Gate passes and any 3A exclusion gate trips, scores `scan_dual`'s `Finish_Vec`
+    and `Card-Relative Residual` against:
+      1. Pre-extracted Set Library parallel refs for `(Set, Design_Family_Root, Card_Number)`, AND
+      2. Set-wide `Proto_Finish[(Set, Design_Family_Root, Parallel_Subset)]` composites
+         (honoring `Team` on `is_team_conditioned` `Team Color Border` / `Color Match` parallels),
+    narrowed by `stamped_print_run` when present.
+    """
+    from Core.catalog_mmap import canonical_design_family_key, resolve_design_family_root
+    from Core.prototype_composites import compute_card_relative_residual, get_prototype_library
+
+    # Warm disk reference dual vectors BEFORE starting the pure vector-scoring timer
+    ref_duals: list[tuple[dict[str, Any], dict[str, Any]]] = []
+    target_fk = canonical_design_family_key(design_family_root)
+    for d_ref in (disk_parallel_refs or []):
+        fp = str(d_ref.get("front_path") or "")
+        if not fp:
+            continue
+        sub_r = str(d_ref.get("mapped_subset") or d_ref.get("subset") or "Base")
+        fam_r, _, _ = resolve_design_family_root(sub_r)
+        if canonical_design_family_key(fam_r) != target_fk and canonical_subset_key(sub_r, set_name) != "GOLDENMIRROR":
+            continue
+        r_dual = _get_cached_ref_dual_vectors(fp, d_ref.get("back_path"))
+        if r_dual is not None:
+            ref_duals.append((d_ref, r_dual))
+
+    lib = proto_library if proto_library is not None else get_prototype_library()
+
+    t0 = time.perf_counter()
+    subs_pool = list(valid_subsets or [])
+    eff_sn = format_print_run(stamped_print_run or ((phase3a_result or {}).get("detected_serial") or ""))
+    if eff_sn and subs_pool:
+        subs_pool = _narrow_parallels_by_serial_print_run(
+            set_name, card_number, subs_pool, eff_sn, print_run_map=print_run_map
+        )
+
+    # Exclude Base / canonical insert root if a hard Phase 3A gate tripped
+    fam_canon = canonical_subset_key(design_family_root, set_name)
+    non_root_pool = [
+        s for s in subs_pool if canonical_subset_key(s, set_name) not in ("BASE", fam_canon)
+    ]
+    scoring_pool = non_root_pool if non_root_pool else subs_pool
+    allowed_canons = {canonical_subset_key(s, set_name) for s in scoring_pool} if scoring_pool else None
+
+    is_borderless = bool(
+        scan_dual.get("is_borderless_front")
+        or (lib is not None and lib.is_family_borderless(set_name, design_family_root))
+    )
+    w_res = 0.72 if is_borderless else 0.52
+
+    scan_f = np.asarray(scan_dual["finish_vec"], dtype=np.float32)
+    scan_res = compute_card_relative_residual(scan_dual, base_dual) if base_dual is not None else None
+
+    merged_scores: dict[str, dict[str, Any]] = {}
+
+    # 1. Vectorized score against downloaded card-level parallel refs
+    if ref_duals:
+        valid_pairs = []
+        for d_ref, r_dual in ref_duals:
+            m_sub = str(d_ref.get("mapped_subset") or d_ref.get("subset") or "Base")
+            mc = canonical_subset_key(m_sub, set_name)
+            if mc in ("BASE", fam_canon) and non_root_pool:
+                continue
+            if allowed_canons is not None and mc not in allowed_canons:
+                continue
+            valid_pairs.append((m_sub, mc, d_ref, r_dual))
+        if valid_pairs:
+            f_mat = np.stack([p[3]["finish_vec"] for p in valid_pairs], axis=0)
+            f_sims = f_mat @ scan_f
+            if scan_res is not None and base_dual is not None:
+                r_mat = np.stack([compute_card_relative_residual(p[3], base_dual) for p in valid_pairs], axis=0)
+                r_sims = r_mat @ scan_res
+                comb_sims = (1.0 - w_res) * f_sims + w_res * r_sims
+            else:
+                comb_sims = f_sims
+            for idx_p, (m_sub, mc, d_ref, _) in enumerate(valid_pairs):
+                sc_v = float(comb_sims[idx_p])
+                prev = merged_scores.get(mc)
+                if prev is None or sc_v > prev["score"]:
+                    merged_scores[mc] = {
+                        "subset": m_sub,
+                        "sub_canon": mc,
+                        "score": sc_v,
+                        "source": "direct_ref",
+                        "front_path": str(d_ref.get("front_path") or ""),
+                        "back_path": str(d_ref.get("back_path") or ""),
+                    }
+
+    # 2. Vectorized score against set-wide `Proto_Finish` composites
+    used_proto = False
+    if lib is not None:
+        proto_hits = lib.score_phase3b_parallel_composites(
+            scan_dual,
+            set_name=set_name,
+            design_family_root=design_family_root,
+            card_number=card_number,
+            team_name=team_name,
+            allowed_subsets=scoring_pool if scoring_pool else None,
+            base_dual=base_dual,
+        )
+        for ph in proto_hits:
+            mc = canonical_subset_key(ph["subset"], set_name)
+            if mc in ("BASE", fam_canon) and non_root_pool:
+                continue
+            used_proto = True
+            prev = merged_scores.get(mc)
+            if prev is None:
+                merged_scores[mc] = {
+                    "subset": ph["subset"],
+                    "sub_canon": mc,
+                    "score": float(ph["score"]),
+                    "source": "proto_finish",
+                    "front_path": "",
+                    "back_path": "",
+                }
+            else:
+                merged_scores[mc]["score"] = 0.58 * prev["score"] + 0.42 * float(ph["score"])
+                merged_scores[mc]["source"] = "direct+proto_finish"
+
+    # 3. Semantic Phase 3A anomaly boosts (Advanced Stats, Vintage Stock, Golden Mirror, Stamp, Auto)
+    if isinstance(phase3a_result, dict) and scoring_pool:
+        back_rsn = str(phase3a_result.get("back_anomaly_reason") or "")
+        patch_rsn = str(phase3a_result.get("patch_anomaly_reason") or "")
+        for s_cand in scoring_pool:
+            su = s_cand.upper()
+            mc = canonical_subset_key(s_cand, set_name)
+            bonus = 0.0
+            if "advanced_stats_headers" in back_rsn and "ADVANCED STATS" in su:
+                bonus += 0.35
+            if "vintage_or_flip_stock_tint" in back_rsn or "vintage_stock_tint" in back_rsn:
+                if "VINTAGE STOCK" in su or "FLIP STOCK" in su:
+                    bonus += 0.30
+            if "golden_mirror_back_tint" in back_rsn and "GOLDEN MIRROR" in su:
+                bonus += 0.35
+            if patch_rsn == "blue_auto_ink" and ("AUTO" in su or "SIGNATURE" in su):
+                bonus += 0.30
+            if patch_rsn in ("foil_or_color_stamp", "emboss_or_stroke_stamp") and (
+                "SPRING TRAINING" in su or "1ST EDITION" in su or "FIRST CARD" in su or "HOLIDAY" in su
+            ):
+                bonus += 0.22
+            if bonus > 0.0:
+                entry = merged_scores.setdefault(
+                    mc,
+                    {"subset": s_cand, "sub_canon": mc, "score": 0.62, "source": "gate_signal", "front_path": "", "back_path": ""},
+                )
+                entry["score"] = min(0.99, float(entry["score"]) + bonus)
+
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    ranked = sorted(merged_scores.values(), key=lambda x: -float(x["score"]))
+    if not ranked:
+        return {
+            "winner_subset": "",
+            "score": 0.0,
+            "margin": 0.0,
+            "elapsed_ms": round(elapsed_ms, 4),
+            "candidates": [],
+            "used_proto_finish": used_proto,
+            "used_direct_ref": bool(ref_duals),
+            "front_path": "",
+            "back_path": "",
+            "reason": "Phase3B_NoCandidates",
+        }
+
+    top = ranked[0]
+    runner = ranked[1] if len(ranked) > 1 else None
+    margin = (float(top["score"]) - float(runner["score"])) if runner is not None else 0.15
+    return {
+        "winner_subset": str(top["subset"]),
+        "score": round(float(top["score"]), 4),
+        "margin": round(float(margin), 4),
+        "elapsed_ms": round(elapsed_ms, 4),
+        "candidates": ranked[:5],
+        "used_proto_finish": used_proto,
+        "used_direct_ref": bool(ref_duals),
+        "front_path": str(top.get("front_path") or ""),
+        "back_path": str(top.get("back_path") or ""),
+        "reason": f"Phase3B_Composite({top['subset']}:{top['score']:.2f}[{top['source']}])",
+    }
+
+
+def evaluate_unknown_abstinence(
+    id_result: Optional[dict[str, Any]] = None,
+    *,
+    ocr_score: Optional[float] = None,
+    best_subject_sim: Optional[float] = None,
+    has_exact_cmp_anchor: Optional[bool] = None,
+    tier_tag: str = "",
+    raw_ocr_tokens: Optional[list[str] | str] = None,
+    ocr_threshold: float = 165.0,
+    subject_sim_threshold: float = 0.74,
+) -> dict[str, Any]:
+    """
+    Unknown Set / Card Abstinence Gate:
+    When a card finishes all tiers (`P3`) with `OCR < 165` (and no exact `CMP` anchor)
+    AND best visual `Subject_Vec` match `< 0.74` (and not rescued by `T5_CardSightAI`),
+    abstains cleanly instead of forcing a low-confidence guess:
+      - `Set = "Unknown Set"`
+      - `Subset = "Unknown"`, `Subset_Parallel = "Unknown"`
+      - `Player = "Unknown Card"`
+      - `Unknown_Card = True`, `Needs_Review = True`
+      - Preserves raw OCR tokens in `OCR_Signals`.
+    """
+    out = dict(id_result) if isinstance(id_result, dict) else {}
+    eff_ocr = float(ocr_score if ocr_score is not None else (out.get("OCR_Confidence") or 0.0))
+    eff_subj = float(
+        best_subject_sim
+        if best_subject_sim is not None
+        else max(
+            float(out.get("best_subject_sim") or 0.0),
+            float(out.get("id_vis_sim") or 0.0),
+            float(out.get("Template_Similarity") or 0.0),
+        )
+    )
+    eff_cmp = bool(
+        has_exact_cmp_anchor
+        if has_exact_cmp_anchor is not None
+        else (out.get("has_exact_cmp_anchor") or False)
+    )
+    eff_tier = str(tier_tag or out.get("Tier_Tag") or "")
+
+    raw_tok_str = ""
+    if isinstance(raw_ocr_tokens, (list, tuple)):
+        clean_toks = [str(t).strip() for t in raw_ocr_tokens if str(t).strip()]
+        if clean_toks:
+            raw_tok_str = " / ".join(clean_toks[:8])[:160]
+    elif isinstance(raw_ocr_tokens, str) and raw_ocr_tokens.strip():
+        raw_tok_str = raw_ocr_tokens.strip()[:160]
+
+    should_abstain = bool(
+        eff_tier != "T5_CardSightAI"
+        and eff_ocr < float(ocr_threshold)
+        and (not eff_cmp)
+        and eff_subj < float(subject_sim_threshold)
+    )
+
+    if not should_abstain:
+        out["Unknown_Card"] = False
+        out["abstained"] = False
+        if "Subset" in out and "Subset_Parallel" not in out:
+            out["Subset_Parallel"] = out["Subset"]
+        return out
+
+    prev_sig = str(out.get("OCR_Signals") or out.get("Identification_Signals") or "").strip()
+    abstain_tag = f"UnknownAbstain(OCR={eff_ocr:.0f}<{ocr_threshold:.0f},Subj={eff_subj:.2f}<{subject_sim_threshold:.2f})"
+    sig_parts = [p for p in (prev_sig, f"RawOCR[{raw_tok_str}]" if raw_tok_str and "RawOCR[" not in prev_sig else "", abstain_tag) if p]
+    merged_sig = "+".join(sig_parts)
+
+    prev_rev = [r for r in str(out.get("Review_Reason") or "").split(",") if r.strip()]
+    if "unknown_card_abstained" not in prev_rev:
+        prev_rev.insert(0, "unknown_card_abstained")
+
+    out.update(
+        {
+            "Set": "Unknown Set",
+            "Subset": "Unknown",
+            "Subset_Parallel": "Unknown",
+            "Card_Number": "",
+            "Player": "Unknown Card",
+            "Team": "",
+            "Attributes": "",
+            "valid_subsets": ["Unknown"],
+            "Unknown_Card": True,
+            "abstained": True,
+            "Needs_Review": True,
+            "Review_Reason": ",".join(dict.fromkeys(prev_rev)),
+            "OCR_Confidence": int(round(eff_ocr)),
+            "OCR_Signals": merged_sig,
+            "Identification_Signals": merged_sig,
+            "Tier_Tag": "P3_Unknown_Abstinence",
+            "Top_3_Template_Candidates": "",
+            "Parallel_Candidates": "",
+            "parallel_candidates": [],
+        }
+    )
+    return out
+
+
+def _apply_excluded_identities_to_pools(
+    root_df: Optional[pd.DataFrame],
+    parallels_map: Optional[dict],
+    excluded_identities: Any,
+    ocr_blob: str = "",
+) -> tuple[pd.DataFrame, dict]:
+    """
+    Masks `excluded_identities` out of `root_df` and `parallels_map` so kicked-out cards
+    never re-match their former Copy Stack identity across Tiers 1–5.
+    """
+    from Core.catalog_mmap import is_identity_excluded, normalize_excluded_identities
+
+    norm_excls = normalize_excluded_identities(excluded_identities)
+    if not norm_excls or root_df is None or root_df.empty:
+        return (root_df if root_df is not None else pd.DataFrame()), dict(parallels_map or {})
+
+    new_par_map: dict = {}
+    for pk, subs in (parallels_map or {}).items():
+        if isinstance(pk, tuple) and len(pk) == 3:
+            s_p, cn_p, plr_p = str(pk[0]), str(pk[1]), str(pk[2])
+            kept_s = [
+                s_item
+                for s_item in (subs or [])
+                if not is_identity_excluded(
+                    {"Set": s_p, "Subset_Parallel": s_item, "Card_Number": cn_p, "Player": plr_p},
+                    norm_excls,
+                    match_subset=True,
+                )
+            ]
+            if kept_s:
+                new_par_map[pk] = kept_s
+        else:
+            new_par_map[pk] = list(subs or [])
+
+    keep_indices: list[Any] = []
+    subset_replacements: dict[Any, str] = {}
+    up_blob = norm(ocr_blob or "")
+
+    for idx_r, row_r in root_df.iterrows():
+        s_r = str(row_r.get("Set", "")).strip()
+        sub_r = str(row_r.get("Subset", "Base")).strip()
+        cn_r = str(row_r.get("Card Number", "")).strip().lstrip("#")
+        plr_r = str(row_r.get("Player", "")).strip()
+        cand_d = {"Set": s_r, "Subset_Parallel": sub_r, "Card_Number": cn_r, "Player": plr_r}
+
+        if is_identity_excluded(cand_d, norm_excls, match_subset=True):
+            pk_norm = (s_r, row_r.get("norm_cnum") or norm(cn_r), row_r.get("norm_player") or norm(plr_r))
+            rem = new_par_map.get(pk_norm) or new_par_map.get((s_r, cn_r, plr_r)) or []
+            if not rem:
+                continue
+            # Only keep remaining parallel of same player if OCR positively contains a player token (>=3 chars)
+            plr_toks = [t for t in re.findall(r"[A-Z]{3,}", strip_accents(plr_r).upper()) if t not in ("THE", "JR", "SR")]
+            if not up_blob or not any(t in up_blob for t in plr_toks):
+                continue
+            subset_replacements[idx_r] = str(rem[0])
+        elif is_identity_excluded(cand_d, norm_excls, match_subset=False):
+            plr_toks = [t for t in re.findall(r"[A-Z]{3,}", strip_accents(plr_r).upper()) if t not in ("THE", "JR", "SR")]
+            if not up_blob or not any(t in up_blob for t in plr_toks):
+                continue
+
+        keep_indices.append(idx_r)
+
+    filtered_df = root_df.loc[keep_indices].copy()
+    for r_i, new_sub in subset_replacements.items():
+        filtered_df.at[r_i, "Subset"] = new_sub
+    return filtered_df, new_par_map
+
+
+def _resolve_effective_allow_cardsight(
+    allow_cardsight: Optional[bool],
+    scope_filters: Any,
+    source_hint: str,
+    batch_visual_memory: Optional[dict],
+) -> bool:
+    if allow_cardsight is not None:
+        return bool(allow_cardsight)
+    if isinstance(scope_filters, dict) and "allow_cardsight" in scope_filters:
+        return bool(scope_filters.get("allow_cardsight"))
+    if isinstance(scope_filters, (list, tuple)):
+        for r_item in scope_filters:
+            if isinstance(r_item, dict) and "allow_cardsight" in r_item:
+                return bool(r_item.get("allow_cardsight"))
+    if scope_filters is not None or bool(source_hint) or batch_visual_memory is not None:
+        return bool(RUNTIME_CONFIG.get("allow_cardsight", False))
+    return bool(RUNTIME_CONFIG.get("enable_cardsight_fallback", True))
+
+
 def identify_and_verify_card_pipeline(
     front_img: Image.Image,
     back_oriented: Image.Image,
@@ -10148,6 +10811,8 @@ def identify_and_verify_card_pipeline(
     parallel_heavy_stack: Optional[bool] = None,
     holder_type: str = "auto",
     source_hint: str = "",
+    excluded_identities: Any = None,
+    allow_cardsight: Optional[bool] = None,
 ) -> dict:
     """
     Unified 5-Tier Card Identification & 3-Step Parallel Verification Pipeline:
@@ -10299,6 +10964,20 @@ def identify_and_verify_card_pipeline(
     else:
         work_root_df = clean_active_df
         work_parallels_map = parallels_map
+
+    # Mask `excluded_identities` across ALL candidate pools (Tiers 1..5)
+    if excluded_identities:
+        _all_ocr_tok_blob = " ".join(
+            list(ocr_bundle.get("full_lines") or [])
+            + list(ocr_bundle.get("ricoh_0deg") or [])
+            + list(ocr_bundle.get("header_norm") or [])
+        )
+        work_root_df, work_parallels_map = _apply_excluded_identities_to_pools(
+            work_root_df, work_parallels_map, excluded_identities, ocr_blob=_all_ocr_tok_blob
+        )
+        clean_full_df, base_parallels_map = _apply_excluded_identities_to_pools(
+            clean_full_df, base_parallels_map, excluded_identities, ocr_blob=_all_ocr_tok_blob
+        )
 
     # Cache `_verify_candidate_whole_image` per (set_key, sub_canon, norm_cnum) so Recency Cascade & Tiers 1..5
     # never duplicate image loads or mock verification calls.
@@ -11384,30 +12063,41 @@ def identify_and_verify_card_pipeline(
         if "outside_scope_filter" not in review_reasons:
             review_reasons.insert(0, "outside_scope_filter")
 
-    # TIER 5: Still Unconfirmed -> CardSightAI Fallback (never blocked by `t3_same_card_locked`!)
+    # TIER 5: Still Unconfirmed -> CardSightAI Fallback (gated by `allow_cardsight` during batch identification)
     is_prior_confirmed = (
         tier_tag == "T1_OCR_Lock"
         or str(tier_tag).startswith("T2_Visual")
         or t3_confirmed
         or t4_confirmed
     )
+    eff_allow_cardsight = _resolve_effective_allow_cardsight(
+        allow_cardsight=allow_cardsight,
+        scope_filters=scope_filters,
+        source_hint=source_hint,
+        batch_visual_memory=batch_visual_memory,
+    )
     if not is_prior_confirmed:
         t5_skip_box: dict[str, str] = {}
         t_t5_start = time.perf_counter()
         t5_df_pool = clean_full_df if (outside_scope_filter and allow_scope_escape_hatch) else work_root_df
         t5_par_pool = base_parallels_map if (outside_scope_filter and allow_scope_escape_hatch) else work_parallels_map
-        cs_res = identify_card_with_cardsight_fallback(
-            front_img=front_img,
-            front_box=front_box,
-            root_df=t5_df_pool,
-            parallels_map=t5_par_pool,
-            locked_set="" if outside_scope_filter else clean_locked_set,
-            skip_reason_out=t5_skip_box,
-        )
+        if eff_allow_cardsight:
+            cs_res = identify_card_with_cardsight_fallback(
+                front_img=front_img,
+                front_box=front_box,
+                root_df=t5_df_pool,
+                parallels_map=t5_par_pool,
+                locked_set="" if outside_scope_filter else clean_locked_set,
+                skip_reason_out=t5_skip_box,
+                excluded_identities=excluded_identities,
+            )
+            t5_skip_reason = str(t5_skip_box.get("reason") or "")
+        else:
+            cs_res = None
+            t5_skip_reason = "allow_cardsight_disabled"
         dt_t5 = time.perf_counter() - t_t5_start
         phase_timings["t5_cs"] = round(dt_t5, 6)
         phase_timings["t5_cs_s"] = round(dt_t5, 6)
-        t5_skip_reason = str(t5_skip_box.get("reason") or "")
         if cs_res is not None:
             set_name = cs_res["Set"]
             cnum_str = cs_res["Card_Number"]
@@ -11676,6 +12366,8 @@ def identify_and_verify_card_pipeline(
                 base_vis_sim=base_tested_sim_val if base_tested_sim_val > 0 else confirmed_vis_sim,
                 vis_confirm_thresh=vis_confirm_thresh,
                 disk_parallel_refs=disk_parallel_refs,
+                team_name=team_name,
+                excluded_identities=excluded_identities,
             )
 
             # Escape Hatch for stray excluded-Base cards inside a parallel-only set scope
@@ -11967,13 +12659,34 @@ def identify_and_verify_card_pipeline(
                 "back_rel": matched_tmpl_back,
             }
 
-    return {
+    # Compute best Subject_Vec similarity when prototype library is available & apply P3 Unknown Abstinence Gate
+    best_subj_sim = float(id_vis_sim)
+    try:
+        from Core.prototype_composites import extract_card_dual_vectors as _ext_dual_id, get_prototype_library as _get_plib_id
+
+        _plib_id = _get_plib_id()
+        if _plib_id is not None and set_name and cnum_str and cnum_str != "0":
+            _pc_cands = _plib_id.get_proto_cards_for_card_number(set_name, cnum_str)
+            if _pc_cands:
+                _s_dual = _ext_dual_id(cv2.cvtColor(scan_front_crop, cv2.COLOR_RGB2BGR), clean_reference=False)
+                for _pc_c in _pc_cands:
+                    _cs = float(np.dot(_s_dual["subject_vec"], _pc_c["subject_vec"]))
+                    if _cs > best_subj_sim:
+                        best_subj_sim = _cs
+    except Exception:
+        pass
+
+    final_payload = {
         "Set": set_name,
         "Card_Number": cnum_str,
         "Player": player_name,
         "Team": team_name,
         "Attributes": attr_str,
         "Subset": chosen_sub,
+        "Subset_Parallel": chosen_sub,
+        "Unknown_Card": False,
+        "best_subject_sim": round(best_subj_sim, 4),
+        "has_exact_cmp_anchor": bool(detected_cmp_code and learned_cmp_entry),
         "valid_subsets": valid_subsets,
         "OCR_Confidence": ocr_score,
         "OCR_Signals": ocr_reasons,
@@ -12000,6 +12713,18 @@ def identify_and_verify_card_pipeline(
         "auto_rotate_front_cw": _auto_rotate_front_cw,
         "auto_rotate_back_cw": _auto_rotate_back_cw,
     }
+
+    if not is_prior_confirmed and tier_tag != "T5_CardSightAI":
+        raw_toks_all = (
+            list(ocr_bundle.get("full_lines") or [])
+            + list(ocr_bundle.get("header_norm") or [])
+            + list(ocr_bundle.get("ricoh_0deg") or [])
+        )
+        final_payload = evaluate_unknown_abstinence(
+            final_payload,
+            raw_ocr_tokens=raw_toks_all,
+        )
+    return final_payload
 
 
 def _format_rel_template_ref(img_path: Optional[Path], templates_dir: Path, reviewed_dir: Path) -> str:
@@ -12274,6 +12999,8 @@ def detect_parallel_variant(
     allow_neural: bool = True,
     parallel_heavy_stack: Optional[bool] = None,
     source_hint: str = "",
+    team_name: str = "",
+    excluded_identities: Any = None,
 ) -> dict:
     """
     Upgraded Stage-1 & Toploader-aware parallel variant detector:
@@ -12293,6 +13020,20 @@ def detect_parallel_variant(
     reviewed_parallels = reviewed_parallels if isinstance(reviewed_parallels, dict) else {}
     ordinary_roots = set(ordinary_roots) if ordinary_roots else {"Base"}
     valid_subs_list = list(valid_subsets or [current_subset or "Base"])
+    if excluded_identities:
+        from Core.catalog_mmap import is_identity_excluded
+
+        filtered_valid = [
+            s_v
+            for s_v in valid_subs_list
+            if not is_identity_excluded(
+                {"Set": set_name, "Subset_Parallel": s_v, "Card_Number": card_number},
+                excluded_identities,
+                match_subset=True,
+            )
+        ]
+        if filtered_valid:
+            valid_subs_list = filtered_valid
 
     if front_box is None:
         front_box = (0, 0, front_img.width, front_img.height)
@@ -12436,68 +13177,165 @@ def detect_parallel_variant(
                 set_bkt_copy[mapped_sub] = sub_bkt
         merged_cat[s_key] = set_bkt_copy
 
-    # Calibrate holder-stripped inner crop against Base interior (removes toploader plastic haze without washing out border!)
+    # Calibrate holder-stripped inner crop against Base / family-root interior & run Phase 3A (4-Gate Base Exclusion) + Phase 3B (Composite Parallel Matcher)
+    from Core.catalog_mmap import resolve_design_family_root
+    from Core.prototype_composites import get_prototype_library
+
+    fam_root_det, _, _ = resolve_design_family_root(current_subset or (narrowed_subs[0] if narrowed_subs else "Base"))
+    fam_canon_det = canonical_subset_key(fam_root_det, set_name)
+    proto_lib_det = get_prototype_library()
+
     cal_inner_front = inner_front_crop
-    if all_disk_refs and bool(RUNTIME_CONFIG.get("enable_lab_interior_calibration", True)):
-        base_disk_hit = next(
-            (r for r in all_disk_refs if canonical_subset_key(r.get("mapped_subset") or r.get("subset") or "Base", set_name) == "BASE" and r.get("front_path") and Path(str(r["front_path"])).exists()),
-            None,
+    phase3a_res: Optional[dict[str, Any]] = None
+    has_ag_back_cands = any(
+        _is_ag_back_subset(s_c) or _is_brooklyn_back_subset(s_c) or _is_no_number_subset(s_c)
+        for s_c in narrowed_subs
+    )
+    has_root_in_narrowed = any(
+        canonical_subset_key(s_c, set_name) in ("BASE", fam_canon_det) for s_c in narrowed_subs
+    )
+    base_disk_hit = next(
+        (
+            r
+            for r in (all_disk_refs or [])
+            if canonical_subset_key(r.get("mapped_subset") or r.get("subset") or "Base", set_name) in ("BASE", fam_canon_det)
+            and r.get("front_path")
+            and Path(str(r["front_path"])).exists()
+        ),
+        None,
+    )
+
+    b_inner_cal = None
+    b_back_rgb_cal = None
+    if base_disk_hit is not None:
+        try:
+            b_rgb_cal = _get_cached_cand_ref_rgb(str(base_disk_hit["front_path"]))
+            if b_rgb_cal is not None:
+                b_inner_cal, _ = strip_holder_glare_to_inner_card(b_rgb_raw := b_rgb_cal)
+            if base_disk_hit.get("back_path") and Path(str(base_disk_hit["back_path"])).exists():
+                b_back_raw = _get_cached_cand_ref_rgb(str(base_disk_hit["back_path"]))
+                if b_back_raw is not None:
+                    b_back_rgb_cal, _ = strip_holder_glare_to_inner_card(b_back_raw)
+        except Exception:
+            b_inner_cal = None
+
+    if b_inner_cal is not None or (proto_lib_det is not None and proto_lib_det.get_proto_card(set_name, fam_root_det, card_number) is not None):
+        phase3a_res = evaluate_phase3a_base_exclusion(
+            inner_front_crop,
+            b_inner_cal,
+            scan_back_crop_rgb=inner_back_crop,
+            base_ref_back_rgb=b_back_rgb_cal,
+            set_name=set_name,
+            design_family_root=fam_root_det,
+            card_number=card_number,
+            stamped_serial=eff_sn,
+            back_ocr_blob=back_ocr_blob,
+            back_ocr_lines=list(back_ocr_lines or []),
+            proto_library=proto_lib_det,
         )
-        if base_disk_hit is not None:
+        if (
+            phase3a_res.get("lock_base")
+            and has_root_in_narrowed
+            and not eff_sn
+            and not has_ag_back_cands
+            and not rescued_subset
+        ):
+            base_sub_out = next(
+                (s_c for s_c in narrowed_subs if canonical_subset_key(s_c, set_name) in ("BASE", fam_canon_det)),
+                fam_root_det or "Base",
+            )
+            b_whole_s = (
+                _compute_single_side_whole_image_similarity(inner_front_crop, b_inner_cal)
+                if b_inner_cal is not None
+                else float(phase3a_res.get("subject_sim") or 0.86)
+            )
+            t_dir_b = templates_dir or REFERENCE_TEMPLATES_DIR
+            f_rel_b = (
+                _format_rel_template_ref(Path(str(base_disk_hit["front_path"])), t_dir_b, REVIEWED_CARDS_DIR)
+                if base_disk_hit and base_disk_hit.get("front_path")
+                else ""
+            )
+            b_rel_b = (
+                _format_rel_template_ref(Path(str(base_disk_hit["back_path"])), t_dir_b, REVIEWED_CARDS_DIR)
+                if base_disk_hit and base_disk_hit.get("back_path")
+                else ""
+            )
+            return {
+                "subset": base_sub_out,
+                "score": round(float(b_whole_s), 4),
+                "exact_parallel_ref_sim": round(float(b_whole_s), 4),
+                "verified_parallel_lock": True,
+                "lifted_vis_sim": round(max(float(base_vis_sim or 0.0), float(b_whole_s)), 4),
+                "clear_low_vis_sim": b_whole_s >= min(0.75, float(vis_confirm_thresh)),
+                "detected_serial_denom": None,
+                "self_corrected": (canonical_subset_key(current_subset, set_name) != canonical_subset_key(base_sub_out, set_name)),
+                "is_ambiguous": False,
+                "top3_str": format_clean_top3_candidates([(base_sub_out, b_whole_s)], valid_subsets=valid_subs_list, set_name=set_name),
+                "Parallel_Candidates": base_sub_out,
+                "parallel_candidates": [base_sub_out],
+                "Identification_Signals": phase3a_res["reason"],
+                "front_rel": f_rel_b,
+                "back_rel": b_rel_b,
+                "note": phase3a_res["reason"],
+            }
+
+        # Phase 3B: Photo Gate passed & >=1 exclusion gate tripped -> sub-1ms Composite Parallel Matcher!
+        if phase3a_res.get("photo_gate_passed") and not phase3a_res.get("lock_base") and len(narrowed_subs) > 1:
+            p3b = run_phase3b_composite_parallel_matcher(
+                phase3a_res["scan_dual"],
+                set_name=set_name,
+                design_family_root=fam_root_det,
+                card_number=card_number,
+                team_name=team_name,
+                valid_subsets=narrowed_subs,
+                stamped_print_run=eff_sn,
+                print_run_map=print_run_map,
+                disk_parallel_refs=all_disk_refs,
+                base_dual=phase3a_res.get("base_dual"),
+                phase3a_result=phase3a_res,
+                proto_library=proto_lib_det,
+            )
+            if p3b["winner_subset"] and p3b["score"] >= 0.72 and p3b["margin"] >= 0.025 and p3b["used_proto_finish"]:
+                win_3b = p3b["winner_subset"]
+                t_dir_3b = templates_dir or REFERENCE_TEMPLATES_DIR
+                f_rel_3b = _format_rel_template_ref(Path(p3b["front_path"]), t_dir_3b, REVIEWED_CARDS_DIR) if p3b["front_path"] else ""
+                b_rel_3b = _format_rel_template_ref(Path(p3b["back_path"]), t_dir_3b, REVIEWED_CARDS_DIR) if p3b["back_path"] else ""
+                top3_3b = format_clean_top3_candidates(
+                    [(str(c["subset"]), float(c["score"])) for c in p3b["candidates"][:3]],
+                    valid_subsets=narrowed_subs,
+                    set_name=set_name,
+                )
+                clean_3b_cands, _ = sanitize_parallel_candidates(
+                    [str(c["subset"]) for c in p3b["candidates"][:3]],
+                    valid_subsets=narrowed_subs,
+                    set_name=set_name,
+                )
+                note_3b = f"{phase3a_res['reason']}+{p3b['reason']}"
+                exact_3b = bool(p3b["used_direct_ref"] and p3b["score"] >= 0.84)
+                return {
+                    "subset": win_3b,
+                    "score": round(float(p3b["score"]), 4),
+                    "exact_parallel_ref_sim": round(float(p3b["score"]), 4) if p3b["used_direct_ref"] else None,
+                    "verified_parallel_lock": exact_3b,
+                    "lifted_vis_sim": round(max(float(base_vis_sim or 0.0), float(phase3a_res.get("subject_sim") or 0.0)), 4),
+                    "clear_low_vis_sim": exact_3b,
+                    "detected_serial_denom": eff_sn or None,
+                    "self_corrected": (canonical_subset_key(win_3b, set_name) != canonical_subset_key(current_subset, set_name)),
+                    "is_ambiguous": False,
+                    "top3_str": top3_3b,
+                    "Parallel_Candidates": " | ".join(clean_3b_cands),
+                    "parallel_candidates": clean_3b_cands,
+                    "Identification_Signals": note_3b,
+                    "front_rel": f_rel_3b,
+                    "back_rel": b_rel_3b,
+                    "note": note_3b,
+                }
+
+        if b_inner_cal is not None and bool(RUNTIME_CONFIG.get("enable_lab_interior_calibration", True)):
             try:
                 from Core.color_calibration import calibrate_scan_to_reference
 
-                b_rgb_cal = _get_cached_cand_ref_rgb(str(base_disk_hit["front_path"]))
-                if b_rgb_cal is not None:
-                    b_inner_cal, _ = strip_holder_glare_to_inner_card(b_rgb_cal)
-                    has_ag_back_cands = any(
-                        _is_ag_back_subset(s_c) or _is_brooklyn_back_subset(s_c) or _is_no_number_subset(s_c)
-                        for s_c in narrowed_subs
-                    )
-                    has_back_ar = _back_ocr_has_relic_or_auto_text(back_ocr_blob) or _ocr_has_autograph_signal(back_ocr_blob)
-                    if (
-                        any(canonical_subset_key(s_c, set_name) == "BASE" for s_c in narrowed_subs)
-                        and not eff_sn
-                        and not has_ag_back_cands
-                        and not rescued_subset
-                    ):
-                        bd_gate = evaluate_base_delta_gate(
-                            inner_front_crop,
-                            b_inner_cal,
-                            holder_type="raw",
-                            source_hint=source_hint,
-                            stamped_serial=eff_sn,
-                            has_back_auto_or_relic_ocr=has_back_ar,
-                        )
-                        if bd_gate.get("lock_base"):
-                            base_sub_out = next((s_c for s_c in narrowed_subs if canonical_subset_key(s_c, set_name) == "BASE"), "Base")
-                            b_whole_s = _compute_single_side_whole_image_similarity(inner_front_crop, b_inner_cal)
-                            t_dir_b = templates_dir or REFERENCE_TEMPLATES_DIR
-                            f_rel_b = _format_rel_template_ref(Path(str(base_disk_hit["front_path"])), t_dir_b, REVIEWED_CARDS_DIR)
-                            b_rel_b = (
-                                _format_rel_template_ref(Path(str(base_disk_hit["back_path"])), t_dir_b, REVIEWED_CARDS_DIR)
-                                if base_disk_hit.get("back_path")
-                                else ""
-                            )
-                            return {
-                                "subset": base_sub_out,
-                                "score": round(float(b_whole_s), 4),
-                                "exact_parallel_ref_sim": round(float(b_whole_s), 4),
-                                "verified_parallel_lock": True,
-                                "lifted_vis_sim": round(max(float(base_vis_sim or 0.0), float(b_whole_s)), 4),
-                                "clear_low_vis_sim": b_whole_s >= min(0.75, float(vis_confirm_thresh)),
-                                "detected_serial_denom": None,
-                                "self_corrected": (canonical_subset_key(current_subset, set_name) != "BASE"),
-                                "is_ambiguous": False,
-                                "top3_str": format_clean_top3_candidates([(base_sub_out, b_whole_s)], valid_subsets=valid_subs_list, set_name=set_name),
-                                "Parallel_Candidates": base_sub_out,
-                                "parallel_candidates": [base_sub_out],
-                                "Identification_Signals": bd_gate["reason"],
-                                "front_rel": f_rel_b,
-                                "back_rel": b_rel_b,
-                                "note": bd_gate["reason"],
-                            }
-                    cal_inner_front = calibrate_scan_to_reference(inner_front_crop, b_inner_cal, interior_margin=0.15)
+                cal_inner_front = calibrate_scan_to_reference(inner_front_crop, b_inner_cal, interior_margin=0.15)
             except Exception:
                 cal_inner_front = inner_front_crop
 
@@ -13513,6 +14351,7 @@ def identify_card_with_cardsight_fallback(
     parallels_map: dict,
     locked_set: str = "",
     skip_reason_out: Optional[dict] = None,
+    excluded_identities: Any = None,
 ) -> Optional[dict]:
     eff_api_key = str(
         RUNTIME_CONFIG.get("cardsight_api_key")
@@ -13579,6 +14418,11 @@ def identify_card_with_cardsight_fallback(
             return None
 
         cand_df = sanitize_checklist_df(root_df)
+        eff_par_map = parallels_map
+        if excluded_identities:
+            cand_df, eff_par_map = _apply_excluded_identities_to_pools(
+                cand_df, eff_par_map, excluded_identities, ocr_blob=det_plr
+            )
         if locked_set:
             cand_df = cand_df[cand_df["Set"] == locked_set]
         if det_cnum:
@@ -13616,7 +14460,19 @@ def identify_card_with_cardsight_fallback(
         attr_final = str(matched.get("Attributes", "")).strip()
 
         par_key = (s_final, matched["norm_cnum"], matched["norm_player"])
-        valid_subs = list(parallels_map.get(par_key) or [str(matched["Subset"])])
+        valid_subs = list(eff_par_map.get(par_key) or [str(matched["Subset"])])
+        if excluded_identities:
+            from Core.catalog_mmap import is_identity_excluded
+
+            valid_subs = [
+                vs
+                for vs in valid_subs
+                if not is_identity_excluded(
+                    {"Set": s_final, "Subset_Parallel": vs, "Card_Number": cn_final, "Player": plr_final},
+                    excluded_identities,
+                    match_subset=True,
+                )
+            ] or [str(matched["Subset"])]
         chosen_sub = next((vs for vs in valid_subs if canonical_subset_key(vs, s_final) == canonical_subset_key(det_sub, s_final)), valid_subs[0])
 
         if isinstance(skip_reason_out, dict):
@@ -13898,8 +14754,41 @@ def _measure_side_centering(
         l_idx, r_idx = _pair_consistent(l_raw, r_raw, seg_l, seg_r, min_in_x, cw, lr_borderless)
         t_idx, b_idx = _pair_consistent(t_raw, b_raw, seg_t, seg_b, min_in_y, ch, tb_borderless)
 
+        cal_cent_prior: Optional[dict] = None
+        manual_cent_override_flag = bool(
+            isinstance(card_meta, dict)
+            and str(card_meta.get("Centering_Manual_Override") or "").strip().lower() == "true"
+        )
+        if side == "front" and not has_any_manual and not manual_cent_override_flag and isinstance(card_meta, dict):
+            try:
+                from Core.centering_calibration import (
+                    get_calibrated_centering_prior,
+                    snap_inner_insets_with_prior_on_crop,
+                )
+
+                _cm_set = str(card_meta.get("set_name") or card_meta.get("Set") or "").strip()
+                _cm_sub = str(
+                    card_meta.get("design_family")
+                    or card_meta.get("subset")
+                    or card_meta.get("Subset")
+                    or card_meta.get("Subset_Parallel")
+                    or "Base"
+                ).strip()
+                _cm_ori = "landscape" if cw > ch else "portrait"
+                cal_cent_prior = get_calibrated_centering_prior(_cm_set, _cm_sub, _cm_ori)
+                if isinstance(cal_cent_prior, dict):
+                    l_idx, r_idx, t_idx, b_idx = snap_inner_insets_with_prior_on_crop(
+                        arr, cal_cent_prior, tolerance_pct=0.025
+                    )
+                    borderless_det = False
+                    inner_prior_applied = True
+                    active_prior = cal_cent_prior
+            except Exception:
+                cal_cent_prior = None
+
         if (
-            isinstance(active_prior, dict)
+            cal_cent_prior is None
+            and isinstance(active_prior, dict)
             and isinstance(active_prior.get("inner_insets_norm"), list)
             and len(active_prior["inner_insets_norm"]) == 4
         ):
@@ -13957,6 +14846,13 @@ def _measure_side_centering(
         round((in_x2 - in_x1) / float(iw), 4),
         round((in_y2 - in_y1) / float(ih), 4),
     ]
+    if not has_any_manual and "cal_cent_prior" in locals() and isinstance(cal_cent_prior, dict):
+        try:
+            from Core.centering_calibration import constrain_inner_box_with_prior
+
+            inner_rect = list(constrain_inner_box_with_prior(outer_rect, inner_rect, cal_cent_prior, tolerance_pct=0.025))
+        except Exception:
+            pass
     # Single canonical centering calculation from the saved normalized outer & inner rects
     # so toolbar liveCentStats, diagnostics["centering"][side], notes_by_category, and CSV never diverge.
     canon_ratios = _compute_centering_from_norm_rects(outer_rect, inner_rect, iw=iw, ih=ih)
@@ -14524,6 +15420,11 @@ def recompute_grades_from_diagnostics(
     cent_note = f"Front {f_lr_str} L/R, {f_tb_str} T/B | Back {b_lr_str} L/R, {b_tb_str} T/B"
     if f_cent.get("sleeve_detected"):
         cent_note += " (sleeve/holder margin detected)"
+    borderless_mode_note = str(f_cent.get("centering_mode_note") or "").strip()
+    if f_cent.get("borderless_dual_anchor") and not borderless_mode_note:
+        borderless_mode_note = "Centering: Anchor+Back (Borderless)"
+    if borderless_mode_note:
+        cent_note += f" | {borderless_mode_note}"
 
     def _cat_note(cat: str, empty_msg: str) -> str:
         items = [d for d in active_defects if str(d.get("category") or d.get("target") or "") == cat]
@@ -14551,6 +15452,8 @@ def recompute_grades_from_diagnostics(
     }
 
     notes_list = [f"{tier_lbl} tier"]
+    if borderless_mode_note:
+        notes_list.append(borderless_mode_note)
     if abs(lr_l - 50) >= 6:
         shift_dir = "left (wider right border)" if lr_l < 50 else "right (wider left border)"
         notes_list.append(f"Centering: Front L/R shifted {shift_dir} ({lr_l}/{lr_r})")
@@ -14912,6 +15815,98 @@ def estimate_card_pregrade(
     )
     f_cent["geometry_source"] = front_geom_source
     b_cent["geometry_source"] = back_geom_source
+
+    # v0.28.0 Borderless Dual-Anchor Registration (`Stadium Club`, `Topps Finest`, `Chrome Cosmic`, etc.)
+    _cm_man_ov = bool(
+        ov.get("centering_manual_override")
+        or (
+            isinstance(card_meta, dict)
+            and str(card_meta.get("Centering_Manual_Override") or "").strip().lower() == "true"
+        )
+    )
+    if not front_has_manual and not _cm_man_ov:
+        try:
+            from Core.centering_calibration import (
+                BORDERLESS_CENTERING_NOTE,
+                compute_borderless_dual_anchor_centering,
+                get_calibrated_centering_prior,
+            )
+            from Core.prototype_composites import get_prototype_library
+
+            _cm_s = str((card_meta or {}).get("set_name") or (card_meta or {}).get("Set") or "").strip()
+            _cm_sub = str(
+                (card_meta or {}).get("subset")
+                or (card_meta or {}).get("Subset")
+                or (card_meta or {}).get("Subset_Parallel")
+                or "Base"
+            ).strip()
+            _cm_cn = str((card_meta or {}).get("card_number") or (card_meta or {}).get("Card_Number") or "").strip().lstrip("#")
+            _ori_f = str(f_cent.get("orientation") or "portrait")
+            _cal_p_chk = get_calibrated_centering_prior(_cm_s, _cm_sub, _ori_f) if _cm_s else None
+
+            _plib_g = get_prototype_library() if _cm_s else None
+            _fam_bl = _plib_g.is_family_borderless(_cm_s, _cm_sub) if _plib_g is not None else None
+
+            _explicit_bl = (card_meta or {}).get("is_borderless_front") if isinstance(card_meta, dict) else None
+            if _explicit_bl is not None:
+                _is_bl_front = bool(_explicit_bl)
+            elif _fam_bl is not None:
+                _is_bl_front = bool(_fam_bl) and (_cal_p_chk is None)
+            else:
+                _is_bl_front = bool(f_cent.get("borderless_detected")) and (_cal_p_chk is None)
+
+            if _is_bl_front:
+                _fx1, _fy1, _fx2, _fy2 = [int(v) for v in front_work_box]
+                _bx1, _by1, _bx2, _by2 = [int(v) for v in back_work_box]
+                _f_crop_rgb = np.asarray(front_work_img.crop((_fx1, _fy1, max(_fx1 + 40, _fx2), max(_fy1 + 40, _fy2))), dtype=np.uint8)
+                _b_crop_rgb = np.asarray(back_work_img.crop((_bx1, _by1, max(_bx1 + 40, _bx2), max(_by1 + 40, _by2))), dtype=np.uint8)
+                _f_crop_bgr = cv2.cvtColor(_f_crop_rgb, cv2.COLOR_RGB2BGR)
+                _b_crop_bgr = cv2.cvtColor(_b_crop_rgb, cv2.COLOR_RGB2BGR)
+
+                _base_ref_bgr = None
+                _ref_f_p_str = str((card_meta or {}).get("base_ref_front_path") or "").strip() if isinstance(card_meta, dict) else ""
+                if not _ref_f_p_str and _plib_g is not None and _cm_s and _cm_cn:
+                    _pc_bl = _plib_g.get_proto_card(_cm_s, _cm_sub, _cm_cn) or _plib_g.get_proto_card(_cm_s, "Base", _cm_cn)
+                    if isinstance(_pc_bl, dict) and _pc_bl.get("base_front_path"):
+                        _ref_f_p_str = str(_pc_bl["base_front_path"])
+                if not _ref_f_p_str and _cm_s and _cm_cn:
+                    _tol_hit = resolve_reference_card_tolerant(_cm_s, "Base", _cm_cn)
+                    if isinstance(_tol_hit, dict) and _tol_hit.get("front_path"):
+                        _ref_f_p_str = str(_tol_hit["front_path"])
+                if _ref_f_p_str and Path(_ref_f_p_str).exists():
+                    with Image.open(_ref_f_p_str) as _rim_bl:
+                        _base_ref_bgr = cv2.cvtColor(np.asarray(_rim_bl.convert("RGB"), dtype=np.uint8), cv2.COLOR_RGB2BGR)
+
+                _da_res = compute_borderless_dual_anchor_centering(
+                    _f_crop_bgr,
+                    _b_crop_bgr,
+                    base_ref_front_bgr=_base_ref_bgr,
+                    back_centering_result=b_cent,
+                )
+                _ox, _oy, _ow, _oh = f_cent["outer_card_rect"]
+                _ins_d = _da_res["inner_insets_pct"]
+                _vl, _vr, _vt, _vb = float(_ins_d["left"]), float(_ins_d["right"]), float(_ins_d["top"]), float(_ins_d["bottom"])
+                _virt_inner = [
+                    round(_ox + _vl * _ow, 4),
+                    round(_oy + _vt * _oh, 4),
+                    round(max(0.05, _ow * (1.0 - _vl - _vr)), 4),
+                    round(max(0.05, _oh * (1.0 - _vt - _vb)), 4),
+                ]
+                f_cent["inner_frame_rect"] = _virt_inner
+                f_cent["inner_design_rect"] = list(_virt_inner)
+                f_cent.update(
+                    _compute_centering_from_norm_rects(
+                        f_cent["outer_card_rect"],
+                        _virt_inner,
+                        iw=int(front_work_img.width),
+                        ih=int(front_work_img.height),
+                    )
+                )
+                f_cent["borderless_detected"] = True
+                f_cent["borderless_dual_anchor"] = True
+                f_cent["centering_mode_note"] = BORDERLESS_CENTERING_NOTE
+        except Exception:
+            pass
 
     used_fallback = False
     fallback_subs: dict = {}
@@ -16517,10 +17512,12 @@ def update_card_grading_geometry(
 
     man_geom[side_key] = side_geom
     ov["manual_geometry"] = man_geom
+    ov["centering_manual_override"] = True
 
     card_meta = {
         "set_name": str(row_d.get("Set") or ""),
         "subset": str(row_d.get("Subset") or row_d.get("Subset_Parallel") or ""),
+        "Centering_Manual_Override": "True",
     }
 
     if reprocess:
@@ -16608,6 +17605,9 @@ def update_card_grading_geometry(
         did_reprocess = False
 
     df = _apply_csv_grade_and_cache_roi(df, r_idx, csv_grade, is_inventory=is_inv)
+    if "Centering_Manual_Override" not in df.columns:
+        df["Centering_Manual_Override"] = ""
+    df.at[r_idx, "Centering_Manual_Override"] = "True"
     if is_inv:
         saved_df = save_inventory_df(df)
         updated_card = saved_df[saved_df["SKU"].astype(str).str.strip() == resolved["sku"]].iloc[0].to_dict()
@@ -16672,6 +17672,34 @@ def update_card_grading_geometry(
         rebuild_learned_set_priors()
     except Exception:
         pass
+
+    # Persist v0.28.0 Centering Calibration Prior (`Cache/System/centering_priors.json`)
+    if side_key == "front" and isinstance(resolved_outer, list) and len(resolved_outer) == 4:
+        resolved_inner = side_cent.get("inner_frame_rect")
+        if isinstance(resolved_inner, list) and len(resolved_inner) == 4 and str(row_d.get("Set") or "").strip():
+            try:
+                from Core.centering_calibration import (
+                    infer_frame_edge_polarity,
+                    record_manual_centering_calibration,
+                )
+
+                _pol_cal = "any"
+                if f_p is not None and Path(f_p).exists():
+                    with Image.open(f_p) as _cal_im:
+                        _pol_cal = infer_frame_edge_polarity(_cal_im.convert("RGB"), resolved_outer, resolved_inner)
+                _ori_cal = str(side_cent.get("orientation") or ("landscape" if side_w > side_h else "portrait"))
+                _holder_cal = str(p.get("holder_type") or ("sleeve" if side_cent.get("sleeve_detected") else "raw"))
+                record_manual_centering_calibration(
+                    set_name=str(row_d.get("Set") or ""),
+                    design_family=str(row_d.get("Subset") or row_d.get("Subset_Parallel") or "Base"),
+                    orientation=_ori_cal,
+                    holder_type=_holder_cal,
+                    outer_box=resolved_outer,
+                    inner_box=resolved_inner,
+                    edge_polarity=_pol_cal,
+                )
+            except Exception:
+                pass
 
     return {
         "success": True,
@@ -18340,6 +19368,7 @@ def reidentify_batch_cards(
                 front_id_crop_img=f_id_crop,
                 back_id_crop_img=b_id_crop,
                 card_size_override=reid_eff_size if (reid_explicit_size or reid_size_conf >= 0.75) else "auto",
+                excluded_identities=row.get("Excluded_Identities") or row.get("excluded_identities_json") or None,
             )
 
             new_set = id_res["Set"]
@@ -18821,6 +19850,7 @@ def reprocess_single_batch_card(
         clean_locked_subset=explicit_locked_subset,
         stamped_pr=None,
         print_run_map=print_run_map,
+        excluded_identities=row.get("Excluded_Identities") or row.get("excluded_identities_json") or None,
     )
 
     new_set = id_res["Set"]

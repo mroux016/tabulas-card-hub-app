@@ -1,7 +1,7 @@
 // @ts-nocheck
 const { useState, useEffect, useMemo, useRef, useCallback, memo } = React;
 
-const APP_VERSION = '0.27.0-beta.25';
+const APP_VERSION = "0.28.0-beta.2";
 
 function matchesMultiTokenSearch(haystack, query) {
   const trimmed = String(query || '').trim();
@@ -369,7 +369,6 @@ const NAV_CATEGORIES = [
       { id: 'guided_batch_review', label: 'Guided Batch Review', icon: '🪟', hiddenUntilLaunched: true },
       { id: 'batch_deep_dive', label: 'Deep-Dive Card Review', icon: '🔬', hiddenUntilLaunched: true },
       { id: 'inventory', label: 'Inventory', icon: '🗂️' },
-      { id: 'card_level_inventory', label: 'Card-Level Inventory', icon: '🃏' },
       { id: 'inventory_editor', label: 'Inventory Editor', icon: '✏️', hiddenUntilLaunched: true },
       { id: 'label_hub', label: 'Label Hub', icon: '🏷️' },
     ],
@@ -2207,6 +2206,169 @@ function getInitialParallelFilterFromValue(rawVal) {
   return trimmed;
 }
 
+const _sharedParallelPreviewMemo = new Map();
+
+function QuickPickParallelPillButton({
+  cp,
+  setName = '',
+  cardNumber = '',
+  onClick,
+  previewCacheRef = null,
+  className = 'px-2 py-0.5 rounded-md bg-sky-950/80 hover:bg-sky-800 border border-sky-700/70 text-sky-200 font-mono text-[10px]',
+}) {
+  const btnRef = useRef(null);
+  const localCacheRef = useRef(_sharedParallelPreviewMemo);
+  const cacheMapRef = previewCacheRef || localCacheRef;
+  const hoverTimerRef = useRef(null);
+  const abortCtrlRef = useRef(null);
+  const mountedRef = useRef(true);
+  const [hoverOpen, setHoverOpen] = useState(false);
+  const [previewState, setPreviewState] = useState({ loading: false, data: null });
+
+  const parallelName = String(cp?.name || 'Base').trim() || 'Base';
+  const cleanSet = String(setName || '').trim();
+  const cleanCardNum = String(cardNumber || '').trim().replace(/^#/, '');
+  const cacheKey = `${cleanSet}::${cleanCardNum}::${parallelName}`;
+
+  const clearHoverIntent = useCallback(() => {
+    if (hoverTimerRef.current) {
+      clearTimeout(hoverTimerRef.current);
+      hoverTimerRef.current = null;
+    }
+    if (abortCtrlRef.current) {
+      try { abortCtrlRef.current.abort(); } catch (_) {}
+      abortCtrlRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      clearHoverIntent();
+    };
+  }, [clearHoverIntent]);
+
+  const handleMouseEnter = () => {
+    clearHoverIntent();
+    hoverTimerRef.current = setTimeout(() => {
+      if (!mountedRef.current) return;
+      setHoverOpen(true);
+      if (!cleanSet) {
+        setPreviewState({ loading: false, data: { found: false } });
+        return;
+      }
+      const memoStore = cacheMapRef.current;
+      if (memoStore && memoStore.has(cacheKey)) {
+        setPreviewState({ loading: false, data: memoStore.get(cacheKey) });
+        return;
+      }
+      setPreviewState({ loading: true, data: null });
+      const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+      abortCtrlRef.current = ctrl;
+      const qs = new URLSearchParams({
+        set_name: cleanSet,
+        card_number: cleanCardNum,
+        subset_parallel: parallelName,
+      });
+      fetch(`${NODE_API_BASE}/templates/parallel-preview?${qs.toString()}`, {
+        signal: ctrl ? ctrl.signal : undefined,
+      })
+        .then((r) => r.json())
+        .then((d) => {
+          if (!mountedRef.current) return;
+          const normalized = d && typeof d === 'object' ? d : { found: false };
+          if (memoStore) memoStore.set(cacheKey, normalized);
+          setPreviewState({ loading: false, data: normalized });
+        })
+        .catch((err) => {
+          if (err && err.name === 'AbortError') return;
+          if (!mountedRef.current) return;
+          setPreviewState({ loading: false, data: { found: false } });
+        });
+    }, 120);
+  };
+
+  const handleMouseLeave = () => {
+    clearHoverIntent();
+    setHoverOpen(false);
+  };
+
+  const pData = previewState.data;
+  const rawFrontUrl = String(pData?.front_url || '').trim();
+  const resolvedFrontUrl = rawFrontUrl
+    ? (rawFrontUrl.startsWith('http') ? rawFrontUrl : `${API_ORIGIN}${rawFrontUrl.startsWith('/') ? '' : '/'}${rawFrontUrl}`)
+    : '';
+
+  return (
+    <>
+      <button
+        ref={btnRef}
+        type="button"
+        onClick={(e) => {
+          handleMouseLeave();
+          if (onClick) onClick(e);
+        }}
+        onMouseEnter={handleMouseEnter}
+        onMouseLeave={handleMouseLeave}
+        className={className}
+      >
+        {cp?.detail ? `${cp.name} (${cp.detail})` : cp?.name}
+      </button>
+      <FloatingPortalPopover
+        open={hoverOpen}
+        onClose={handleMouseLeave}
+        anchorRef={btnRef}
+        align="left"
+        minWidth={224}
+        maxWidth={268}
+        preferredMaxHeight={380}
+        offset={8}
+        closeOnEscape={false}
+        style={{ pointerEvents: 'none' }}
+        className="w-60 bg-slate-900/95 backdrop-blur-xl border border-slate-700/90 rounded-2xl shadow-2xl p-2.5 space-y-2 text-left"
+      >
+        <div className="flex items-start justify-between gap-1.5">
+          <div className="min-w-0">
+            <div className="text-[11px] font-bold text-white truncate">{parallelName}</div>
+            <div className="text-[9.5px] font-mono text-slate-400 truncate">
+              {cleanSet || 'No Set'}{cleanCardNum ? ` • #${cleanCardNum}` : ''}
+            </div>
+          </div>
+          {pData?.found && (
+            pData.exact_card_match === true ? (
+              <span className="shrink-0 px-1.5 py-0.5 rounded-md bg-emerald-950/90 border border-emerald-500/80 text-emerald-200 text-[9.5px] font-bold">
+                Exact Card Ref
+              </span>
+            ) : (
+              <span className="shrink-0 px-1.5 py-0.5 rounded-md bg-amber-950/90 border border-cyan-500/70 text-amber-200 text-[9.5px] font-bold">
+                {pData.sample_label || 'Set Parallel Sample'}
+              </span>
+            )
+          )}
+        </div>
+        {previewState.loading ? (
+          <div className="h-44 rounded-xl bg-slate-950/90 border border-slate-800 flex items-center justify-center text-[10.5px] text-slate-400 font-mono animate-pulse">
+            Loading Set Library preview...
+          </div>
+        ) : pData?.found && resolvedFrontUrl ? (
+          <div className="rounded-xl bg-slate-950 border border-slate-800 p-1.5 flex items-center justify-center">
+            <img
+              src={resolvedFrontUrl}
+              alt={`${parallelName} reference`}
+              className="max-h-56 w-auto object-contain rounded-lg shadow"
+            />
+          </div>
+        ) : (
+          <div className="py-5 px-2 rounded-xl bg-slate-950/85 border border-slate-800/90 text-center text-[10.5px] text-slate-400 italic">
+            No Set Library image downloaded yet
+          </div>
+        )}
+      </FloatingPortalPopover>
+    </>
+  );
+}
+
 function parseQuickPickCandidatePills(card) {
   if (!card || typeof card !== 'object') return [];
   const seen = new Set();
@@ -2971,7 +3133,6 @@ function Step1BToolbar({
   setConfirmDeleteBatchSkus,
   activeViewCards,
   executeDeleteBatchCards,
-  executeBulkRotateBatchCards,
   executeRedetectParallels,
   below190Skus,
   triggerJob,
@@ -2988,18 +3149,91 @@ function Step1BToolbar({
   setInventory,
   setBatches,
   refreshAllHubData,
+  refreshIncomingScans,
+  onQueueSummaryChange,
   executeCommitBatches,
   confirmClearBatchName,
   setConfirmClearBatchName,
   skin,
 }) {
   const [batchActionLock, setBatchActionLock] = useState('');
-  const [bulkRotTarget, setBulkRotTarget] = useState('both');
-  const [bulkRotBusy, setBulkRotBusy] = useState(false);
+  const [showReprocessModal, setShowReprocessModal] = useState(false);
+  const [reprocessFromScratchBusy, setReprocessFromScratchBusy] = useState(false);
   const anyTargetLocked = sortedBatches
     .filter((b) => commitTargetBatchNames.includes(b.batchName))
     .some((b) => Boolean(b.isLockedByScanIngest));
   const isCurrentLocked = Boolean(currentBatchObj?.isLockedByScanIngest);
+
+  const reprocessTargetBatches = isAllBatchesView
+    ? sortedBatches.filter((b) => b?.batchName && !b.isLockedByScanIngest).map((b) => b.batchName)
+    : (currentBatchObj?.batchName ? [currentBatchObj.batchName] : []);
+
+  const executeReprocessBatchFromScratch = (keepManualOverrides) => {
+    if (reprocessFromScratchBusy || reprocessTargetBatches.length === 0) return;
+    setReprocessFromScratchBusy(true);
+    Promise.all(
+      reprocessTargetBatches.map((bn) =>
+        fetch(`${NODE_API_BASE}/batches/reprocess-from-scratch`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            batch_name: bn,
+            keep_manual_overrides: Boolean(keepManualOverrides),
+          }),
+        }).then((r) => r.json().then((res) => ({ bn, res })))
+      )
+    )
+      .then((results) => {
+        const okItems = results.filter(({ res }) => res?.ok || res?.success);
+        if (okItems.length > 0) {
+          setShowReprocessModal(false);
+          setBatchDraftEdits({});
+          setBatchSelectedSkus([]);
+          invalidatePollETagCache('/scan-staging/state');
+          fetch(`${NODE_API_BASE}/scan-staging/state`)
+            .then((r) => r.json())
+            .then((st) => {
+              if (st?.active_queue_summary && typeof onQueueSummaryChange === 'function') {
+                onQueueSummaryChange(st.active_queue_summary);
+              }
+            })
+            .catch(() => {});
+          if (typeof refreshIncomingScans === 'function') refreshIncomingScans();
+          if (typeof refreshAllHubData === 'function') refreshAllHubData('');
+          if (typeof loadBatchesFromDisk === 'function') {
+            loadBatchesFromDisk(activeBatchName || '', { manualRefresh: true });
+          }
+          const totPairs = okItems.reduce((acc, { res }) => acc + Number(res?.restored_pairs || 0), 0);
+          const totKept = okItems.reduce((acc, { res }) => acc + Number(res?.preserved_manual_overrides || 0), 0);
+          const jobIds = okItems.map(({ res }) => res?.staging_job_id).filter(Boolean);
+          const targetLabel = okItems.length === 1 ? `'${okItems[0].bn}'` : `${okItems.length} batches`;
+          pushNotification(
+            keepManualOverrides
+              ? `🔄 Reprocess Unconfirmed Started (${targetLabel})`
+              : `🔄 Full Clean Reprocess Started (${targetLabel})`,
+            `Restored ${totPairs} raw scan pair(s)${
+              keepManualOverrides ? ` • Preserved ${totKept} manual override(s)` : ' (clean slate)'
+            }${jobIds.length > 0 ? ` • Staging ${jobIds.join(', ')}` : ''}.`,
+            'Batch',
+            'info'
+          );
+        } else {
+          const errItem = results.find(({ res }) => !(res?.ok || res?.success));
+          pushNotification(
+            'Reprocess Batch Failed',
+            errItem?.res?.error || 'Could not start batch reprocess from scratch.',
+            'Batch',
+            'error'
+          );
+        }
+      })
+      .catch((err) => {
+        pushNotification('Reprocess Batch Error', err?.message || 'Network error starting reprocess.', 'Batch', 'error');
+      })
+      .finally(() => {
+        setReprocessFromScratchBusy(false);
+      });
+  };
 
   return (
     <div className="flex flex-wrap items-center gap-1.5">
@@ -3107,43 +3341,15 @@ function Step1BToolbar({
       >
         🎨 Re-Detect Parallels{batchSelectedSkus.length > 0 ? ` (${batchSelectedSkus.length})` : ''}
       </button>
-      {executeBulkRotateBatchCards && (
-        <span className="inline-flex items-center gap-1 bg-slate-900/90 border border-slate-700 rounded-xl px-1.5 py-1">
-          <select
-            value={bulkRotTarget}
-            onChange={(e) => setBulkRotTarget(e.target.value)}
-            title="Which side(s) to rotate"
-            className="bg-slate-950 border border-slate-700 rounded-lg px-1.5 py-0.5 text-[11px] text-slate-200"
-          >
-            <option value="both">Both</option>
-            <option value="front">Front</option>
-            <option value="back">Back</option>
-          </select>
-          <button
-            type="button"
-            disabled={bulkRotBusy || isCurrentLocked || activeViewCards.length === 0}
-            onClick={() => {
-              const tgtSkus = batchSelectedSkus.length > 0 ? batchSelectedSkus : activeViewCards.map((c) => c.SKU);
-              setBulkRotBusy(true);
-              Promise.resolve(executeBulkRotateBatchCards(tgtSkus, bulkRotTarget, 180)).finally(() => setBulkRotBusy(false));
-            }}
-            title={`Flip ${batchSelectedSkus.length > 0 ? `${batchSelectedSkus.length} selected` : 'all'} card(s) 180°`}
-            className="px-2 py-0.5 rounded-lg bg-amber-950/90 hover:bg-amber-800 border border-amber-600/70 text-amber-200 font-bold text-[11px] disabled:opacity-40"
-          >
-            {bulkRotBusy ? '↻...' : `↻ Flip 180° (${batchSelectedSkus.length > 0 ? batchSelectedSkus.length : 'All'})`}
-          </button>
-          <RotateDropdownButton
-            label="Rotate"
-            disabled={bulkRotBusy || isCurrentLocked || activeViewCards.length === 0}
-            title={`Rotate ${batchSelectedSkus.length > 0 ? `${batchSelectedSkus.length} selected` : 'all'} card(s) (+90°, 180°, -90°)`}
-            onRotate={(deg) => {
-              const tgtSkus = batchSelectedSkus.length > 0 ? batchSelectedSkus : activeViewCards.map((c) => c.SKU);
-              setBulkRotBusy(true);
-              return Promise.resolve(executeBulkRotateBatchCards(tgtSkus, bulkRotTarget, deg)).finally(() => setBulkRotBusy(false));
-            }}
-          />
-        </span>
-      )}
+      <button
+        type="button"
+        disabled={isCurrentLocked || reprocessTargetBatches.length === 0 || reprocessFromScratchBusy}
+        onClick={() => setShowReprocessModal(true)}
+        title="Reprocess batch from raw scans (Full Clean Reprocess or Keep Manual Edits)"
+        className="px-2.5 py-1.5 rounded-xl bg-cyan-950/90 hover:bg-cyan-800 disabled:opacity-50 border border-cyan-600/80 text-cyan-200 font-bold text-xs"
+      >
+        {reprocessFromScratchBusy ? '⏳ Reprocessing...' : '🔄 Reprocess Batch'}
+      </button>
       <button
         onClick={() => {
           const targets = isAllBatchesView ? sortedBatches : [currentBatchObj];
@@ -3159,6 +3365,74 @@ function Step1BToolbar({
       >
         🔄 Re-Grade {isAllBatchesView ? 'All' : 'Batch'}
       </button>
+      {showReprocessModal && (() => {
+        const modalBody = (
+          <div
+            onClick={() => !reprocessFromScratchBusy && setShowReprocessModal(false)}
+            style={{ position: 'fixed', inset: 0, zIndex: 100020 }}
+            className="bg-slate-950/75 backdrop-blur-sm flex items-center justify-center p-4"
+          >
+            <div
+              onClick={(e) => e.stopPropagation()}
+              className="w-full max-w-md rounded-2xl bg-slate-900 border border-slate-700 shadow-2xl p-5 space-y-4 text-left"
+            >
+              <div className="space-y-1">
+                <div className="text-sm font-extrabold text-white flex items-center gap-2">
+                  <span>🔄 Reprocess Batch from Raw Scans</span>
+                </div>
+                <p className="text-xs text-slate-400">
+                  Target:{' '}
+                  <span className="font-mono text-sky-300 font-semibold">
+                    {isAllBatchesView ? `All ${reprocessTargetBatches.length} Unlocked Batches` : currentBatchObj?.batchName}
+                  </span>
+                </p>
+              </div>
+              <div className="space-y-2.5">
+                <button
+                  type="button"
+                  disabled={reprocessFromScratchBusy}
+                  onClick={() => executeReprocessBatchFromScratch(true)}
+                  className="w-full text-left p-3 rounded-xl bg-emerald-950/70 hover:bg-emerald-900/80 border border-emerald-600/70 transition space-y-1 disabled:opacity-50"
+                >
+                  <div className="text-xs font-bold text-emerald-200">
+                    🛡️ Reprocess Unconfirmed Only (Keep Manual Edits)
+                  </div>
+                  <div className="text-[11px] text-slate-300">
+                    Preserves cards you manually edited or confirmed while re-running full Stage-0/1/2 pipeline on unconfirmed cards.
+                  </div>
+                </button>
+                <button
+                  type="button"
+                  disabled={reprocessFromScratchBusy}
+                  onClick={() => executeReprocessBatchFromScratch(false)}
+                  className="w-full text-left p-3 rounded-xl bg-amber-950/70 hover:bg-amber-900/80 border border-amber-600/70 transition space-y-1 disabled:opacity-50"
+                >
+                  <div className="text-xs font-bold text-amber-200">
+                    🧹 Full Clean Reprocess from Raw Scans
+                  </div>
+                  <div className="text-[11px] text-slate-300">
+                    Restores untouched raw scan pairs and re-runs Copy-Stacking, OCR &amp; parallel detection from a clean slate.
+                  </div>
+                </button>
+              </div>
+              <div className="flex justify-end gap-2 pt-1">
+                <button
+                  type="button"
+                  disabled={reprocessFromScratchBusy}
+                  onClick={() => setShowReprocessModal(false)}
+                  className="px-3.5 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs font-semibold text-slate-200 disabled:opacity-50"
+                >
+                  Cancel
+                </button>
+              </div>
+            </div>
+          </div>
+        );
+        if (typeof ReactDOM !== 'undefined' && typeof ReactDOM.createPortal === 'function' && typeof document !== 'undefined' && document.body) {
+          return ReactDOM.createPortal(modalBody, document.body);
+        }
+        return modalBody;
+      })()}
       {typeof TwoPhaseCommitActionGroup === 'function' ? (
         <TwoPhaseCommitActionGroup
           batches={sortedBatches}
@@ -3274,6 +3548,358 @@ function Step1BToolbar({
   );
 }
 
+function isUnknownBatchCard(row) {
+  if (!row || typeof row !== 'object') return false;
+  return (
+    String(row.Unknown_Card ?? row.unknown_card ?? '').trim().toLowerCase() === 'true' ||
+    String(row.Set || '').trim() === 'Unknown Set'
+  );
+}
+
+function buildBatchStacksIndex(cardsList, fallbackBatchName = '') {
+  const byStackKey = new Map();
+  const byBatchSku = new Map();
+  const bySkuOnly = new Map();
+  const rawGroups = new Map();
+
+  (Array.isArray(cardsList) ? cardsList : []).forEach((row) => {
+    if (!row || !row.SKU) return;
+    const bn = String(row._BatchName || fallbackBatchName || '').trim();
+    const sid = String(row.Stack_ID ?? row.stack_id ?? '').trim();
+    if (!sid) return;
+    const sKey = `${bn}::${sid}`;
+    if (!rawGroups.has(sKey)) {
+      rawGroups.set(sKey, { stackKey: sKey, batchName: bn, stackId: sid, members: [] });
+    }
+    rawGroups.get(sKey).members.push(row);
+  });
+
+  rawGroups.forEach((grp) => {
+    const sortedMembers = grp.members.slice().sort((a, b) => {
+      const seqA = Number(a.Stack_Seq ?? a.stack_seq ?? 999999);
+      const seqB = Number(b.Stack_Seq ?? b.stack_seq ?? 999999);
+      if (seqA !== seqB) return seqA - seqB;
+      return String(a.SKU || '').localeCompare(String(b.SKU || ''), undefined, { numeric: true });
+    });
+    const leader =
+      sortedMembers.find((m) => String(m.Stack_Role ?? m.stack_role ?? '').trim().toLowerCase() === 'leader') ||
+      sortedMembers[0];
+    const declaredCount = sortedMembers.reduce(
+      (mx, m) => Math.max(mx, Number(m.Stack_Count ?? m.stack_count ?? 1) || 1),
+      1
+    );
+    const stackCount = Math.max(sortedMembers.length, declaredCount);
+    const isMultiStack = sortedMembers.length > 1 || declaredCount > 1;
+    const firstSku = sortedMembers[0]?.SKU || leader?.SKU || '';
+    const lastSku = sortedMembers[sortedMembers.length - 1]?.SKU || firstSku;
+    const info = {
+      stackKey: grp.stackKey,
+      batchName: grp.batchName,
+      stackId: grp.stackId,
+      members: sortedMembers,
+      leader,
+      leaderSku: leader?.SKU || firstSku,
+      stackCount,
+      isMultiStack,
+      firstSku,
+      lastSku,
+    };
+    byStackKey.set(grp.stackKey, info);
+    sortedMembers.forEach((m) => {
+      byBatchSku.set(`${grp.batchName}::${m.SKU}`, info);
+      if (!bySkuOnly.has(m.SKU)) bySkuOnly.set(m.SKU, info);
+    });
+  });
+
+  const candidateStacksByBatch = new Map();
+  const ensureCandArr = (bn) => {
+    if (!candidateStacksByBatch.has(bn)) candidateStacksByBatch.set(bn, []);
+    return candidateStacksByBatch.get(bn);
+  };
+
+  byStackKey.forEach((info) => {
+    if (!info.isMultiStack) return;
+    const ldr = info.leader || {};
+    const cn = String(ldr.Card_Number || '').replace(/^#/, '');
+    const sub = String(ldr.Subset_Parallel || ldr.Subset || 'Base').trim() || 'Base';
+    ensureCandArr(info.batchName).push({
+      key: info.stackKey,
+      batchName: info.batchName,
+      leaderSku: info.leaderSku,
+      stackCount: info.stackCount,
+      isExistingStack: true,
+      label: `📚 ×${info.stackCount} • #${cn || '—'} ${ldr.Player || 'Unknown'} [${sub}]`,
+      subLabel: `${ldr.Set || 'Unknown Set'} • SKUs ${info.firstSku}–${info.lastSku} (Leader ${info.leaderSku})`,
+    });
+  });
+
+  (Array.isArray(cardsList) ? cardsList : []).forEach((row) => {
+    if (!row || !row.SKU) return;
+    const bn = String(row._BatchName || fallbackBatchName || '').trim();
+    const existing = byBatchSku.get(`${bn}::${row.SKU}`);
+    if (existing?.isMultiStack) return;
+    if (isUnknownBatchCard(row)) return;
+    const arr = ensureCandArr(bn);
+    if (arr.length >= 120) return;
+    const cn = String(row.Card_Number || '').replace(/^#/, '');
+    const sub = String(row.Subset_Parallel || row.Subset || 'Base').trim() || 'Base';
+    arr.push({
+      key: `single::${bn}::${row.SKU}`,
+      batchName: bn,
+      leaderSku: row.SKU,
+      stackCount: 1,
+      isExistingStack: false,
+      label: `📄 SKU ${row.SKU} • #${cn || '—'} ${row.Player || 'Card'} [${sub}]`,
+      subLabel: `${row.Set || ''} • Start new ×2 stack with Leader ${row.SKU}`,
+    });
+  });
+
+  return {
+    byStackKey,
+    byBatchSku,
+    bySkuOnly,
+    candidateStacksByBatch,
+    getForCard: (row, fbBatch = fallbackBatchName) => {
+      if (!row || !row.SKU) return null;
+      const bn = String(row._BatchName || fbBatch || '').trim();
+      return byBatchSku.get(`${bn}::${row.SKU}`) || bySkuOnly.get(row.SKU) || null;
+    },
+  };
+}
+
+function collapseBatchCardsIntoStacks(cardsList, stacksIndex, fallbackBatchName = '') {
+  if (!Array.isArray(cardsList) || !stacksIndex) return cardsList || [];
+  const seenStacks = new Set();
+  const out = [];
+  cardsList.forEach((row) => {
+    const info = stacksIndex.getForCard(row, fallbackBatchName);
+    if (info && info.isMultiStack) {
+      if (seenStacks.has(info.stackKey)) return;
+      seenStacks.add(info.stackKey);
+      const rep = info.leader || row;
+      out.push({ ...rep, _BatchName: rep._BatchName || info.batchName || fallbackBatchName, _stackInfo: info });
+    } else {
+      out.push(row);
+    }
+  });
+  return out;
+}
+
+function AddToStackPopoverButton({
+  row,
+  batchName,
+  candidateStacks = [],
+  onMergeIntoStack,
+  disabled = false,
+  compact = false,
+}) {
+  const btnRef = useRef(null);
+  const [open, setOpen] = useState(false);
+  const [filterQ, setFilterQ] = useState('');
+
+  const available = useMemo(() => {
+    const selfSku = String(row?.SKU || '');
+    const list = (Array.isArray(candidateStacks) ? candidateStacks : []).filter(
+      (c) => String(c.leaderSku || '') !== selfSku
+    );
+    if (!filterQ.trim()) return list.slice(0, 50);
+    const q = filterQ.trim().toLowerCase();
+    return list
+      .filter((c) => `${c.label} ${c.subLabel} ${c.leaderSku}`.toLowerCase().includes(q))
+      .slice(0, 50);
+  }, [candidateStacks, row?.SKU, filterQ]);
+
+  if (!row?.SKU || candidateStacks.length === 0) return null;
+
+  return (
+    <>
+      <button
+        ref={btnRef}
+        type="button"
+        disabled={disabled}
+        onClick={(e) => {
+          e.stopPropagation();
+          setOpen((v) => !v);
+        }}
+        title="Fold this card into a copy stack in this batch"
+        className={
+          compact
+            ? 'px-1.5 py-0.5 rounded bg-indigo-950/85 hover:bg-indigo-800 border border-indigo-600/70 text-indigo-200 text-[10px] font-bold disabled:opacity-45'
+            : 'px-2 py-0.5 rounded-lg bg-indigo-950/90 hover:bg-indigo-800 border border-indigo-600/70 text-indigo-200 text-[10.5px] font-bold disabled:opacity-45'
+        }
+      >
+        📥 Add to Stack ▾
+      </button>
+      <FloatingPortalPopover
+        open={open}
+        onClose={() => setOpen(false)}
+        anchorRef={btnRef}
+        align="left"
+        minWidth={300}
+        maxWidth={380}
+        preferredMaxHeight={340}
+        className="w-80 bg-slate-900/95 backdrop-blur-xl border border-slate-700 rounded-2xl shadow-2xl p-2 space-y-1.5 text-left"
+      >
+        <div className="px-1 pt-0.5 text-[10.5px] font-bold text-indigo-200">
+          📥 Fold SKU {row.SKU} Into Copy Stack
+        </div>
+        <input
+          value={filterQ}
+          onChange={(e) => setFilterQ(e.target.value)}
+          placeholder="Filter stack by #, player, subset, SKU..."
+          className="w-full bg-slate-950 border border-slate-700 rounded-lg px-2 py-1 text-[11px] text-white"
+        />
+        <div className="max-h-56 overflow-y-auto space-y-1">
+          {available.length === 0 ? (
+            <div className="text-[11px] text-slate-400 py-3 text-center">No matching candidate stacks in batch.</div>
+          ) : (
+            available.map((cand) => (
+              <button
+                key={cand.key}
+                type="button"
+                onClick={() => {
+                  setOpen(false);
+                  if (onMergeIntoStack) {
+                    onMergeIntoStack(batchName, cand.leaderSku, [row.SKU]);
+                  }
+                }}
+                className="w-full text-left px-2.5 py-1.5 rounded-xl bg-slate-950/75 hover:bg-indigo-950/80 border border-slate-800 hover:border-indigo-500/70 transition space-y-0.5"
+              >
+                <div className="text-[11px] font-bold text-white truncate">{cand.label}</div>
+                <div className="text-[9.5px] font-mono text-slate-400 truncate">{cand.subLabel}</div>
+              </button>
+            ))
+          )}
+        </div>
+      </FloatingPortalPopover>
+    </>
+  );
+}
+
+function MergeSelectedIntoStackPopoverButton({
+  selectedSkus = [],
+  activeViewCards = [],
+  defaultBatchName = '',
+  candidateStacksByBatch = null,
+  onMergeIntoStack,
+  disabled = false,
+}) {
+  const btnRef = useRef(null);
+  const [open, setOpen] = useState(false);
+
+  const selectedCards = useMemo(
+    () =>
+      selectedSkus
+        .map((sk) => activeViewCards.find((c) => c.SKU === sk))
+        .filter(Boolean),
+    [selectedSkus, activeViewCards]
+  );
+
+  const primaryBatch = String(selectedCards[0]?._BatchName || defaultBatchName || '').trim();
+  const sameBatchSkus = useMemo(
+    () =>
+      selectedCards
+        .filter((c) => String(c._BatchName || defaultBatchName || '').trim() === primaryBatch)
+        .map((c) => c.SKU),
+    [selectedCards, defaultBatchName, primaryBatch]
+  );
+
+  const existingBatchStacks = useMemo(() => {
+    if (!candidateStacksByBatch || !primaryBatch) return [];
+    return (candidateStacksByBatch.get(primaryBatch) || []).filter((c) => c.isExistingStack);
+  }, [candidateStacksByBatch, primaryBatch]);
+
+  if (selectedSkus.length < 2) return null;
+
+  return (
+    <>
+      <button
+        ref={btnRef}
+        type="button"
+        disabled={disabled || sameBatchSkus.length < 2}
+        onClick={() => setOpen((v) => !v)}
+        title="Merge selected SKUs into a single copy stack (inheriting the chosen leader's identity)"
+        className="px-2.5 py-0.5 rounded-lg bg-indigo-950/90 hover:bg-indigo-800 border border-indigo-500/80 text-indigo-200 text-[10.5px] font-bold disabled:opacity-45"
+      >
+        📚 Merge Into Stack ({sameBatchSkus.length}) ▾
+      </button>
+      <FloatingPortalPopover
+        open={open}
+        onClose={() => setOpen(false)}
+        anchorRef={btnRef}
+        align="left"
+        minWidth={320}
+        maxWidth={400}
+        preferredMaxHeight={360}
+        className="w-88 bg-slate-900/95 backdrop-blur-xl border border-slate-700 rounded-2xl shadow-2xl p-2.5 space-y-2 text-left"
+      >
+        <div className="text-[11px] font-bold text-indigo-200">
+          📚 Merge {sameBatchSkus.length} Selected SKUs Into Stack ({primaryBatch})
+        </div>
+        <div className="text-[10px] text-slate-400">
+          Choose which card's identity should lead the stack (each member keeps its own SKU, scan files &amp; grade):
+        </div>
+        <div className="max-h-60 overflow-y-auto space-y-1">
+          {selectedCards
+            .filter((c) => String(c._BatchName || defaultBatchName || '').trim() === primaryBatch)
+            .map((c) => {
+              const cn = String(c.Card_Number || '').replace(/^#/, '');
+              const sub = String(c.Subset_Parallel || c.Subset || 'Base').trim() || 'Base';
+              const memberList = sameBatchSkus.filter((sk) => sk !== c.SKU);
+              return (
+                <button
+                  key={`sel-ldr-${c.SKU}`}
+                  type="button"
+                  onClick={() => {
+                    setOpen(false);
+                    if (onMergeIntoStack && memberList.length > 0) {
+                      onMergeIntoStack(primaryBatch, c.SKU, memberList);
+                    }
+                  }}
+                  className="w-full text-left px-2.5 py-1.5 rounded-xl bg-slate-950/85 hover:bg-indigo-950/85 border border-slate-800 hover:border-indigo-500/70 transition"
+                >
+                  <div className="text-[11px] font-bold text-white truncate">
+                    👑 Leader SKU {c.SKU} — #{cn || '—'} {c.Player || 'Unknown'} [{sub}]
+                  </div>
+                  <div className="text-[9.5px] font-mono text-slate-400 truncate">
+                    {c.Set || 'Unknown Set'} • Fold {memberList.length} copy/copies into {c.SKU}
+                  </div>
+                </button>
+              );
+            })}
+          {existingBatchStacks.length > 0 && (
+            <>
+              <div className="pt-1 text-[9.5px] font-bold uppercase tracking-wider text-slate-400">
+                Or Fold All Into Existing Stack
+              </div>
+              {existingBatchStacks.slice(0, 20).map((st) => {
+                const memberList = sameBatchSkus.filter((sk) => sk !== st.leaderSku);
+                if (memberList.length === 0) return null;
+                return (
+                  <button
+                    key={`ext-st-${st.key}`}
+                    type="button"
+                    onClick={() => {
+                      setOpen(false);
+                      if (onMergeIntoStack) {
+                        onMergeIntoStack(primaryBatch, st.leaderSku, memberList);
+                      }
+                    }}
+                    className="w-full text-left px-2.5 py-1.5 rounded-xl bg-slate-950/65 hover:bg-indigo-950/80 border border-slate-800 hover:border-indigo-500/70 transition"
+                  >
+                    <div className="text-[11px] font-bold text-indigo-200 truncate">{st.label}</div>
+                    <div className="text-[9.5px] font-mono text-slate-400 truncate">{st.subLabel}</div>
+                  </button>
+                );
+              })}
+            </>
+          )}
+        </div>
+      </FloatingPortalPopover>
+    </>
+  );
+}
+
 function GuidedReviewCardItem({
   card,
   draft,
@@ -3290,6 +3916,13 @@ function GuidedReviewCardItem({
   onDeleteMultifeed,
   onReprocessOne,
   onOpenDeepDive,
+  stackInfo = null,
+  candidateStacks = [],
+  onKickOutMember = null,
+  onMergeIntoStack = null,
+  onCardSightIdentify = null,
+  stackBusyBySku = {},
+  cardSightBusyKey = '',
   isDirty,
   imageHeightClass = 'h-48',
   isDeepDive = false,
@@ -3309,12 +3942,24 @@ function GuidedReviewCardItem({
   const [deletingMultifeed, setDeletingMultifeed] = useState(false);
   const [reviewTouched, setReviewTouched] = useState(false);
   const [imgBust, setImgBust] = useState(0);
+  const [stackDrawerOpen, setStackDrawerOpen] = useState(false);
+  const [syncStackActive, setSyncStackActive] = useState(true);
+
+  const isMultiStackCard = Boolean(stackInfo?.isMultiStack || Number(card?.Stack_Count || card?.stack_count || 1) > 1);
+  const effectiveStackCount = stackInfo?.stackCount || Math.max(1, Number(card?.Stack_Count || card?.stack_count || 1) || 1);
+  const shouldApplyToStack = Boolean(isMultiStackCard && syncStackActive);
+  const isUnknownCardRow = isUnknownBatchCard(card) || isUnknownBatchCard(draft);
+  const isCardSightRowBusy = Boolean(
+    cardSightBusyKey &&
+    (cardSightBusyKey === `${card._BatchName || batchName}::${card.SKU}` || cardSightBusyKey === `ALL::${card._BatchName || batchName}`)
+  );
 
   const draftRef = useRef(draft);
   draftRef.current = draft;
   const autofillSeqRef = useRef(0);
   const lookupSeqRef = useRef(0);
   const cnumFocusedValRef = useRef('');
+  const parallelPreviewCacheRef = useRef(_sharedParallelPreviewMemo);
 
   const applyDraftPatch = useCallback((patchOrFn) => {
     if (!onDraftChange) return;
@@ -3511,7 +4156,7 @@ function GuidedReviewCardItem({
     if (!onSwapFB || swappingFB) return;
     setSwappingFB(true);
     setOptimisticSwapped((v) => !v);
-    Promise.resolve(onSwapFB(reidentify))
+    Promise.resolve(onSwapFB(reidentify, { applyToStack: shouldApplyToStack }))
       .then((res) => {
         if (res && res.success) {
           setOptimisticSwapped(false);
@@ -3527,10 +4172,63 @@ function GuidedReviewCardItem({
   };
 
   return (
-    <div className={`${skin.cardBg} border ${isDirty ? 'border-amber-500/70' : skin.border} rounded-2xl p-4 space-y-3`}>
+    <div className={`${skin.cardBg} border ${isDirty ? 'border-amber-500/70' : (isUnknownCardRow ? 'border-amber-500/55' : skin.border)} rounded-2xl p-4 space-y-3`}>
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="text-xs font-bold text-white">
-          SKU <span className="font-mono text-sky-400">{card.SKU}</span> — {curSet} #{curCnum} {draft.Player} (<span className="text-amber-200">{curSub}</span>)
+        <div className="text-xs font-bold text-white flex flex-wrap items-center gap-1.5">
+          <span>
+            SKU <span className="font-mono text-sky-400">{card.SKU}</span> — {curSet} #{curCnum} {draft.Player} (<span className="text-amber-200">{curSub}</span>)
+          </span>
+          {isMultiStackCard && (
+            <span className="inline-flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => setStackDrawerOpen((v) => !v)}
+                title="Expand/collapse individual physical copies in this stack"
+                className="px-2 py-0.5 rounded-lg bg-indigo-950/90 hover:bg-indigo-800 border border-indigo-500/80 text-indigo-200 text-[10.5px] font-bold font-mono"
+              >
+                {stackDrawerOpen ? '▾' : '▸'} 📚 Stack ×{effectiveStackCount}
+                {stackInfo?.firstSku && stackInfo?.lastSku && stackInfo.firstSku !== stackInfo.lastSku
+                  ? ` (${stackInfo.firstSku}–${stackInfo.lastSku})`
+                  : ''}
+              </button>
+              <label
+                title="When checked, edits, confirmations, and rotations apply across all copies in this stack while keeping individual SKUs, scans & grades distinct"
+                className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-slate-950/90 border border-indigo-700/60 text-[10px] text-indigo-200 cursor-pointer select-none"
+              >
+                <input
+                  type="checkbox"
+                  checked={syncStackActive}
+                  onChange={(e) => setSyncStackActive(e.target.checked)}
+                  className="accent-indigo-400"
+                />
+                <span>Sync Stack</span>
+              </label>
+            </span>
+          )}
+          {!isMultiStackCard && onMergeIntoStack && candidateStacks.length > 0 && (
+            <AddToStackPopoverButton
+              row={card}
+              batchName={effectiveBatchName}
+              candidateStacks={candidateStacks}
+              onMergeIntoStack={onMergeIntoStack}
+            />
+          )}
+          {isUnknownCardRow && (
+            <span className="px-2 py-0.5 rounded-lg bg-amber-950/95 border border-amber-500/85 text-amber-200 text-[10.5px] font-bold">
+              ❓ Unknown Set / Card
+            </span>
+          )}
+          {isUnknownCardRow && onCardSightIdentify && (
+            <button
+              type="button"
+              disabled={isCardSightRowBusy}
+              onClick={() => onCardSightIdentify(effectiveBatchName, [card.SKU])}
+              title="Identify this Unknown card on-demand with CardSightAI (propagates to stack members if stacked)"
+              className="px-2 py-0.5 rounded-lg bg-amber-600/90 hover:bg-amber-500 disabled:opacity-50 border border-amber-400/80 text-white text-[10.5px] font-bold shadow-sm"
+            >
+              {isCardSightRowBusy ? '⏳ Identifying...' : '🔍 Identify with CardSightAI'}
+            </button>
+          )}
           {String(card?.Card_Size || '').toLowerCase() === 'mini' && (
             <span className="ml-2 px-1.5 py-0.5 rounded bg-fuchsia-950/90 border border-fuchsia-500/70 text-fuchsia-200 text-[10px] font-bold">📏 Mini</span>
           )}
@@ -3716,9 +4414,12 @@ function GuidedReviewCardItem({
                   <div className="flex flex-wrap items-center gap-1">
                     <span className="text-slate-400 mr-0.5">Quick-Pick Parallel:</span>
                     {candidatePills.map((cp, idx) => (
-                      <button
-                        key={idx}
-                        type="button"
+                      <QuickPickParallelPillButton
+                        key={`${cp.name}-${idx}`}
+                        cp={cp}
+                        setName={curSet}
+                        cardNumber={curCnum}
+                        previewCacheRef={parallelPreviewCacheRef}
                         onClick={() => {
                           const pillSub = String(cp.name || 'Base').trim() || 'Base';
                           const pillPr = resolveChecklistOptionPrintRun(pillSub, '', parallelOptsData, null);
@@ -3733,10 +4434,7 @@ function GuidedReviewCardItem({
                           }));
                           handleExactCardNumAutofill(curCnum, pillSub, { preservePrintRun: pillPr });
                         }}
-                        className="px-2 py-0.5 rounded-md bg-sky-950/80 hover:bg-sky-800 border border-sky-700/70 text-sky-200 font-mono text-[10px]"
-                      >
-                        {cp.detail ? `${cp.name} (${cp.detail})` : cp.name}
-                      </button>
+                      />
                     ))}
                   </div>
                 )}
@@ -3760,6 +4458,79 @@ function GuidedReviewCardItem({
         );
       })()}
 
+      {isMultiStackCard && stackDrawerOpen && Array.isArray(stackInfo?.members) && stackInfo.members.length > 0 && (
+        <div className="rounded-xl bg-slate-950/90 border border-indigo-600/50 p-2.5 space-y-1.5">
+          <div className="flex flex-wrap items-center justify-between gap-2 text-[10.5px]">
+            <span className="font-bold text-indigo-200">
+              📚 Stack Thread — {stackInfo.members.length} Physical Copies (Leader SKU {stackInfo.leaderSku})
+            </span>
+            <span className="text-slate-400">
+              Inspect any copy or click <span className="text-amber-200 font-semibold">⏏️ Kick Out &amp; Re-ID</span> if a parallel/variation slipped in
+            </span>
+          </div>
+          <div className="divide-y divide-slate-800/80">
+            {stackInfo.members.map((m, mIdx) => {
+              const mTier = parseCardIdTier(m);
+              const mIsLeader = String(m.SKU) === String(stackInfo.leaderSku) || String(m.Stack_Role || '').toLowerCase() === 'leader';
+              const mKickBusy = Boolean(stackBusyBySku && stackBusyBySku[m.SKU]);
+              const mThumbUrl = m.Front_File ? `${API_ORIGIN}/static/batches/${bEnc}/${encodeURIComponent(m.Front_File)}${bustQ}` : '';
+              return (
+                <div key={`gr-st-m-${m.SKU}`} className="py-1.5 flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                  <div className="flex items-center gap-2 min-w-0">
+                    {mThumbUrl && (
+                      <img
+                        src={mThumbUrl}
+                        alt={`SKU ${m.SKU}`}
+                        onClick={() => onOpenDeepDive && onOpenDeepDive(m.SKU)}
+                        className="w-8 h-11 object-cover rounded border border-slate-700 bg-slate-900 cursor-pointer hover:border-sky-400 shrink-0"
+                      />
+                    )}
+                    <span className="font-mono font-bold text-sky-300">SKU {m.SKU}</span>
+                    <span className={`px-1.5 py-0.5 rounded text-[9.5px] font-bold border ${mIsLeader ? 'bg-indigo-950 border-indigo-500/70 text-indigo-200' : 'bg-slate-900 border-slate-700 text-slate-300'}`}>
+                      {mIsLeader ? '👑 Leader' : `Copy #${m.Stack_Seq || mIdx + 1}`}
+                    </span>
+                    <span className={`px-1.5 py-0.5 rounded border font-mono text-[10px] font-bold ${mTier.badgeCls}`}>
+                      {mTier.label} • {mTier.ocr}
+                    </span>
+                    <span className={`px-1.5 py-0.5 rounded border text-[10px] font-bold ${String(m.Needs_Review).toLowerCase() === 'true' ? 'bg-rose-950/80 border-rose-700 text-rose-200' : 'bg-emerald-950/80 border-emerald-700 text-emerald-200'}`}>
+                      {String(m.Needs_Review).toLowerCase() === 'true' ? '🚩 Review' : '✅ Ready'}
+                    </span>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2 font-mono text-[10.5px]">
+                    <span className="text-slate-400">
+                      Cent: {m.Centering_LR || '—'}{m.Centering_TB ? ` • ${m.Centering_TB}` : ''}
+                    </span>
+                    <span className="text-slate-200">
+                      PSA {m.Est_PSA || '—'} / BGS {m.Est_BGS || '—'}
+                    </span>
+                    {onOpenDeepDive && (
+                      <button
+                        type="button"
+                        onClick={() => onOpenDeepDive(m.SKU)}
+                        className="px-2 py-0.5 rounded bg-indigo-950/80 hover:bg-indigo-800 border border-indigo-600/70 text-indigo-200 font-sans font-bold text-[10px]"
+                      >
+                        🔬 Inspect
+                      </button>
+                    )}
+                    {onKickOutMember && (
+                      <button
+                        type="button"
+                        disabled={mKickBusy}
+                        onClick={() => onKickOutMember(effectiveBatchName, m.SKU)}
+                        title="Detach this SKU from the stack, exclude the stack's identity, and re-identify independently"
+                        className="px-2 py-0.5 rounded bg-amber-950/90 hover:bg-amber-800 disabled:opacity-50 border border-amber-500/80 text-amber-200 font-sans font-bold text-[10px]"
+                      >
+                        {mKickBusy ? '⏳ Kicking Out...' : '⏏️ Kick Out & Re-ID'}
+                      </button>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
       <SideBySideCardComparison
         scanFrontUrl={displayFrontUrl}
         scanBackUrl={displayBackUrl}
@@ -3774,12 +4545,12 @@ function GuidedReviewCardItem({
         rotateDisabled={swappingFB}
         onRotateFront={
           onRotateSide && activeFrontFile
-            ? (deg) => Promise.resolve(onRotateSide(activeFrontFile, deg)).then((ok) => { if (ok !== false) setImgBust(Date.now()); })
+            ? (deg) => Promise.resolve(onRotateSide(activeFrontFile, deg, { applyToStack: shouldApplyToStack })).then((ok) => { if (ok !== false) setImgBust(Date.now()); })
             : null
         }
         onRotateBack={
           onRotateSide && activeBackFile
-            ? (deg) => Promise.resolve(onRotateSide(activeBackFile, deg)).then((ok) => { if (ok !== false) setImgBust(Date.now()); })
+            ? (deg) => Promise.resolve(onRotateSide(activeBackFile, deg, { applyToStack: shouldApplyToStack })).then((ok) => { if (ok !== false) setImgBust(Date.now()); })
             : null
         }
       />
@@ -3897,7 +4668,7 @@ function GuidedReviewCardItem({
                   Needs_Review: 'False',
                 };
                 applyDraftPatch({ ...basePayload, Subset: 'Base', Parallel: 'Base' });
-                Promise.resolve(onSaveOne(basePayload, { confirmOnly: false }))
+                Promise.resolve(onSaveOne(basePayload, { confirmOnly: false, applyToStack: shouldApplyToStack }))
                   .then((ok) => {
                     if (ok === false) setOptimisticConfirmed(false);
                   })
@@ -4012,8 +4783,10 @@ function GuidedReviewCardItem({
                     Print_Run: finalPr,
                     Needs_Review: isConfirmOnly ? 'False' : finalNeedsRev,
                     Manual_Override: isConfirmOnly ? '' : (cleanDraft.Manual_Override || finalSub),
+                    apply_to_stack: shouldApplyToStack,
+                    applyToStack: shouldApplyToStack,
                   },
-                  { confirmOnly: isConfirmOnly }
+                  { confirmOnly: isConfirmOnly, applyToStack: shouldApplyToStack }
                 )
               )
                 .then((ok) => {
@@ -4034,8 +4807,12 @@ function GuidedReviewCardItem({
             {savingOne
               ? (hasFieldChanges ? '⏳ Saving...' : '⏳ Confirming...')
               : hasFieldChanges
-              ? (isDeepDive ? `💾 Save SKU ${card.SKU} & Next ▶` : `💾 Save SKU ${card.SKU} & Rename`)
-              : (isDeepDive ? '✅ Confirm Correct & Next ▶' : `✅ Confirm SKU ${card.SKU} Correct`)}
+              ? (isDeepDive
+                  ? `💾 Save SKU ${card.SKU}${shouldApplyToStack ? ` (×${effectiveStackCount} Stack)` : ''} & Next ▶`
+                  : `💾 Save SKU ${card.SKU}${shouldApplyToStack ? ` (×${effectiveStackCount} Stack)` : ''} & Rename`)
+              : (isDeepDive
+                  ? `✅ Confirm${shouldApplyToStack ? ` ×${effectiveStackCount} Stack` : ' Correct'} & Next ▶`
+                  : `✅ Confirm SKU ${card.SKU}${shouldApplyToStack ? ` (×${effectiveStackCount} Stack)` : ''} Correct`)}
           </button>
         </div>
       </div>
@@ -4075,6 +4852,7 @@ function InventoryGuidedCardItem({
   const autofillSeqRef = useRef(0);
   const lookupSeqRef = useRef(0);
   const cnumFocusedValRef = useRef('');
+  const parallelPreviewCacheRef = useRef(_sharedParallelPreviewMemo);
 
   const applyDraftPatch = useCallback((patchOrFn) => {
     if (!onDraftChange) return;
@@ -4351,9 +5129,11 @@ function InventoryGuidedCardItem({
             <div className="flex flex-wrap items-center gap-1">
               <span className="text-slate-400 mr-0.5">Quick-Pick Parallel:</span>
               {candidatePills.map((cp, idx) => (
-                <button
-                  key={idx}
-                  type="button"
+                <QuickPickParallelPillButton
+                  key={`${cp.name}-${idx}`}
+                  cp={cp}
+                  setName={curSet}
+                  cardNumber={curCnum}
                   onClick={() => {
                     const pillSub = String(cp.name || 'Base').trim() || 'Base';
                     const pillPr = resolveChecklistOptionPrintRun(pillSub, '', parallelOptsData, null);
@@ -4367,10 +5147,7 @@ function InventoryGuidedCardItem({
                     }));
                     handleExactCardNumAutofill(curCnum, pillSub, { preservePrintRun: pillPr });
                   }}
-                  className="px-2 py-0.5 rounded-md bg-sky-950/80 hover:bg-sky-800 border border-sky-700/70 text-sky-200 font-mono text-[10px]"
-                >
-                  {cp.detail ? `${cp.name} (${cp.detail})` : cp.name}
-                </button>
+                />
               ))}
             </div>
           )}
@@ -5623,11 +6400,19 @@ function GradingDeepDiveStudio({
   const [expandManualBorder, setExpandManualBorder] = useState(() => initPrefs.expandManualBorder);
   const [manualCropLockAspect, setManualCropLockAspect] = useState(() => initPrefs.manualCropLockAspect);
   const [savingGeom, setSavingGeom] = useState(false);
+  const [optimisticSaved, setOptimisticSaved] = useState(false);
+  const optimisticSavedTimerRef = useRef(null);
+  const bgRefreshTimersRef = useRef([]);
+  const isDraftDirtyRef = useRef(false);
   const geomDragRef = useRef(null);
   const dragStartSnapRef = useRef(null);
 
   // Session Undo Snapshot + Draft Undo/Redo Stack
   const sku = String(card?.SKU || '').trim();
+  const skuRef = useRef(sku);
+  skuRef.current = sku;
+  const activeSideRef = useRef(activeSide);
+  activeSideRef.current = activeSide;
   const effectiveBatch = batchName || card?._BatchName || '';
   const sessionIdRef = useRef(`dd_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`);
   const [hasSessionSnapshot, setHasSessionSnapshot] = useState(false);
@@ -5784,6 +6569,65 @@ function GradingDeepDiveStudio({
     if (usedAssistedSnap) return true;
     return false;
   }, [savedBaseline, microRotateDeg, draftOuter, draftInner, draftCorners, editMode, draftManualCropBox, gaugeFormatOverride, usedAssistedSnap]);
+  isDraftDirtyRef.current = isDraftDirty;
+
+  const clearAsyncRegradeRefreshTimers = useCallback(() => {
+    if (Array.isArray(bgRefreshTimersRef.current)) {
+      bgRefreshTimersRef.current.forEach((tid) => clearTimeout(tid));
+    }
+    bgRefreshTimersRef.current = [];
+  }, []);
+
+  const triggerOptimisticSavedBadge = useCallback(() => {
+    setOptimisticSaved(true);
+    if (optimisticSavedTimerRef.current) clearTimeout(optimisticSavedTimerRef.current);
+    optimisticSavedTimerRef.current = setTimeout(() => {
+      if (mountedRef.current) setOptimisticSaved(false);
+    }, 2200);
+  }, []);
+
+  const scheduleGentleAsyncRegradeRefresh = useCallback((targetSku, appliedSides = []) => {
+    clearAsyncRegradeRefreshTimers();
+    const normSides = Array.isArray(appliedSides) ? appliedSides.map((s) => String(s || '').toLowerCase()) : [];
+    const delays = [900, 2500];
+    bgRefreshTimersRef.current = delays.map((ms) =>
+      setTimeout(() => {
+        if (!mountedRef.current || String(skuRef.current || '') !== String(targetSku || '') || geomDragRef.current) return;
+        fetch(`${NODE_API_BASE}/grading/inspect-card`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            targetType,
+            sku: targetSku,
+            batchName: effectiveBatch,
+            forceRecompute: false,
+            session_id: sessionIdRef.current,
+          }),
+        })
+          .then((r) => r.json())
+          .then((bgRes) => {
+            if (!mountedRef.current || String(skuRef.current || '') !== String(targetSku || '') || geomDragRef.current) return;
+            if ((bgRes?.ok || bgRes?.success) && bgRes.diagnostics) {
+              const bust = Date.now();
+              if (normSides.length === 0 || normSides.includes('front')) setFrontRotateBust(bust);
+              if (normSides.length === 0 || normSides.includes('back')) setBackRotateBust(bust);
+              setDiagnostics(bgRes.diagnostics);
+              if (!isDraftDirtyRef.current && !geomDragRef.current) {
+                const curSide = activeSideRef.current || 'Front';
+                const sKey = curSide === 'Back' ? 'back' : 'front';
+                const sz = bgRes.diagnostics?.source_images?.[sKey === 'back' ? 'back_size' : 'front_size'];
+                if (Array.isArray(sz) && sz[0] > 0 && sz[1] > 0) {
+                  setNaturalSize({ w: Number(sz[0]), h: Number(sz[1]) });
+                }
+                hydrateDraftFromDiagnostics(bgRes.diagnostics, curSide);
+              }
+              if (bgRes.card && onCardUpdated) onCardUpdated(bgRes);
+            }
+          })
+          .catch(() => {});
+      }, ms)
+    );
+  }, [clearAsyncRegradeRefreshTimers, targetType, effectiveBatch, onCardUpdated]);
 
   const captureDraftSnapshot = () => ({
     draftOuter: Array.isArray(draftOuter) ? [...draftOuter] : null,
@@ -5992,8 +6836,15 @@ function GradingDeepDiveStudio({
     setSnapEdgeConfidence(null);
     setDiagError('');
     setDiagnostics(null);
+    setOptimisticSaved(false);
+    clearAsyncRegradeRefreshTimers();
     fetchDiagnostics(false);
     return () => {
+      clearAsyncRegradeRefreshTimers();
+      if (optimisticSavedTimerRef.current) {
+        clearTimeout(optimisticSavedTimerRef.current);
+        optimisticSavedTimerRef.current = null;
+      }
       if (abortCtrlRef.current) {
         try { abortCtrlRef.current.abort(); } catch (_) {}
       }
@@ -6181,7 +7032,8 @@ function GradingDeepDiveStudio({
       })
         .then((r) => r.json())
         .then((res) => {
-          if (res?.success) {
+          if (res?.ok || res?.success) {
+            triggerOptimisticSavedBadge();
             const bust = res.imageCacheBust || Date.now();
             if (sideLbl === 'Front') setFrontRotateBust(res.frontCacheBust || bust);
             else setBackRotateBust(res.backCacheBust || bust);
@@ -6196,10 +7048,17 @@ function GradingDeepDiveStudio({
               }
             }
             if (onCardUpdated) onCardUpdated(res);
+            if (res.async_regrade_queued) {
+              scheduleGentleAsyncRegradeRefresh(sku, res.applied_sides || [sKey]);
+            }
             if (pushNotification) {
               pushNotification(
-                `Rotated ${sideLbl} ${degrees}° — SKU ${sku}`,
-                `Opposite side left unchanged.`,
+                res.async_regrade_queued
+                  ? '✓ Saved — refreshing full-DPI crop & grade in background...'
+                  : `Rotated ${sideLbl} ${degrees}° — SKU ${sku}`,
+                res.async_regrade_queued
+                  ? `Rotated ${sideLbl} ${degrees}° on SKU ${sku}.`
+                  : `Opposite side left unchanged.`,
                 'Grading',
                 'success',
                 { toastOnly: true }
@@ -6446,7 +7305,8 @@ function GradingDeepDiveStudio({
     })
       .then((r) => r.json())
       .then((res) => {
-        if (res?.success) {
+        if (res?.ok || res?.success) {
+          triggerOptimisticSavedBadge();
           const bust = res.imageCacheBust || Date.now();
           if (res.frontCacheBust || (res.applied_sides || []).includes('front')) {
             setFrontRotateBust(res.frontCacheBust || bust);
@@ -6467,7 +7327,20 @@ function GradingDeepDiveStudio({
           }
           if (onCardUpdated) onCardUpdated(res);
           if (closeEditMode) setEditMode('none');
-          if (pushNotification) {
+          if (res.async_regrade_queued) {
+            const fallbackSides = [activeSide === 'Back' ? 'back' : 'front'];
+            if (mirrorOppositeSide || mirrorOuterCorners) fallbackSides.push(activeSide === 'Back' ? 'front' : 'back');
+            scheduleGentleAsyncRegradeRefresh(sku, res.applied_sides || fallbackSides);
+            if (pushNotification) {
+              pushNotification(
+                '✓ Saved — refreshing full-DPI crop & grade in background...',
+                `SKU ${sku} (${activeSide}) saved immediately; full-DPI crop & grade refreshing asynchronously.`,
+                'Grading',
+                'success',
+                { toastOnly: true }
+              );
+            }
+          } else if (pushNotification) {
             const pGrade = res.diagnostics?.grades?.psa?.overall ?? res.card?.Est_PSA ?? '?';
             const bGrade = res.diagnostics?.grades?.bgs?.overall ?? res.card?.Est_BGS ?? '?';
             pushNotification(
@@ -7523,12 +8396,14 @@ function GradingDeepDiveStudio({
                 onClick={() => saveDeepDiveUnified({ reprocess: false, closeEditMode: true })}
                 title="Atomically save & apply straighten, outer/corner geometry, inner centering, manual crop & mirroring"
                 className={`px-2.5 py-1 rounded-lg font-bold text-white transition flex items-center gap-1 ${
-                  isDraftDirty
+                  optimisticSaved && !isDraftDirty
+                    ? 'bg-emerald-500 hover:bg-emerald-500 ring-2 ring-emerald-300/70 shadow'
+                    : isDraftDirty
                     ? 'bg-emerald-600 hover:bg-emerald-500 ring-2 ring-amber-400/70 shadow'
                     : 'bg-emerald-700 hover:bg-emerald-600'
                 } disabled:opacity-45`}
               >
-                <span>{savingGeom ? '⏳ Saving...' : '💾 Save & Apply'}</span>
+                <span>{savingGeom ? '⏳ Saving...' : (optimisticSaved && !isDraftDirty ? '✓ Saved' : '💾 Save & Apply')}</span>
                 {isDraftDirty && !savingGeom && <span className="w-2 h-2 rounded-full bg-amber-300 inline-block" title="Unsaved draft changes" />}
               </button>
               <button
@@ -20734,7 +21609,57 @@ function DevToolsMemoryAndShutdownPanel({ skin, pushNotification, onRunDevAction
   const [purgingMode, setPurgingMode] = useState('');
   const [clearDiskTemp, setClearDiskTemp] = useState(false);
   const [lastPurgeResult, setLastPurgeResult] = useState(null);
+  const [protoStatus, setProtoStatus] = useState(null);
+  const [protoLoading, setProtoLoading] = useState(false);
+  const [protoRebuilding, setProtoRebuilding] = useState(false);
+  const [protoIncremental, setProtoIncremental] = useState(true);
   const memEtagRef = useRef('');
+
+  const fetchPrototypeStatus = () => {
+    if (activePage !== 'dev_tools' || !devMode) return;
+    setProtoLoading(true);
+    fetch(`${API_ORIGIN}/api/dev/prototypes/status`)
+      .then((r) => r.json())
+      .then((res) => {
+        if (res && res.ok !== false) setProtoStatus(res);
+      })
+      .catch(() => {})
+      .finally(() => setProtoLoading(false));
+  };
+
+  const triggerRebuildPrototypes = () => {
+    if (protoRebuilding) return;
+    setProtoRebuilding(true);
+    fetch(`${API_ORIGIN}/api/dev/prototypes/rebuild`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ incremental: protoIncremental }),
+    })
+      .then((r) => r.json().then((res) => ({ ok: r.ok, status: r.status, res })))
+      .then(({ ok, status, res }) => {
+        if (!ok || res?.ok === false) {
+          if (typeof pushNotification === 'function') {
+            pushNotification('Prototype Rebuild Failed', res?.error || `HTTP ${status}`, 'DevTools', 'error');
+          }
+          return;
+        }
+        if (typeof pushNotification === 'function') {
+          pushNotification(
+            '🧬 Prototype Cache Rebuild Started',
+            res?.lane ? `Dispatched on ${res.lane} (incremental=${protoIncremental}).` : 'Prototype composite build queued.',
+            'DevTools',
+            'success'
+          );
+        }
+        setTimeout(() => fetchPrototypeStatus(), 1200);
+      })
+      .catch((e) => {
+        if (typeof pushNotification === 'function') {
+          pushNotification('Prototype Rebuild Error', e?.message || 'Request failed.', 'DevTools', 'error');
+        }
+      })
+      .finally(() => setProtoRebuilding(false));
+  };
 
   const fetchMemoryStats = (force = false) => {
     if (activePage !== 'dev_tools' || !devMode) return;
@@ -20759,9 +21684,11 @@ function DevToolsMemoryAndShutdownPanel({ skin, pushNotification, onRunDevAction
   useEffect(() => {
     if (activePage !== 'dev_tools' || !devMode) return undefined;
     fetchMemoryStats(false);
+    fetchPrototypeStatus();
     const onVis = () => {
       if (!document.hidden && activePage === 'dev_tools' && devMode) {
         fetchMemoryStats(false);
+        fetchPrototypeStatus();
       }
     };
     document.addEventListener('visibilitychange', onVis);
@@ -20965,6 +21892,72 @@ function DevToolsMemoryAndShutdownPanel({ skin, pushNotification, onRunDevAction
           <button type="button" onClick={() => setLastPurgeResult(null)} className="text-emerald-300 hover:text-white font-bold">✖</button>
         </div>
       )}
+
+      {/* PROTOTYPE CACHE CARD */}
+      <div className="p-3 rounded-xl bg-slate-950/90 border border-emerald-500/35 space-y-2.5 text-xs">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <div className="font-bold text-emerald-300 flex items-center gap-1.5">
+              <span>🧬</span>
+              <span>Prototype Cache</span>
+              <span className={`px-1.5 py-0.5 rounded text-[10px] font-mono ${protoStatus?.ready ? 'bg-emerald-950 text-emerald-300 border border-emerald-700/60' : 'bg-slate-900 text-slate-400 border border-slate-700'}`}>
+                {protoStatus?.ready ? `Gen #${protoStatus.generation || 1}` : 'Not Built'}
+              </span>
+            </div>
+            <div className="text-[11px] text-slate-400">
+              Zone-decomposed <span className="font-mono text-slate-300">Proto_Card</span> &amp; <span className="font-mono text-slate-300">Proto_Finish</span> float16 composites{protoStatus?.last_built_at ? ` • Built: ${protoStatus.last_built_at}` : ''}.
+            </div>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <label className="flex items-center gap-1.5 text-[11px] text-slate-300 cursor-pointer">
+              <input type="checkbox" checked={protoIncremental} onChange={(e) => setProtoIncremental(e.target.checked)} />
+              <span>Incremental</span>
+            </label>
+            <button
+              type="button"
+              disabled={protoLoading}
+              onClick={() => fetchPrototypeStatus()}
+              className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-sky-300 font-semibold text-[11px]"
+            >
+              {protoLoading ? '⏳...' : '🔄 Refresh'}
+            </button>
+            <button
+              type="button"
+              disabled={protoRebuilding}
+              onClick={() => triggerRebuildPrototypes()}
+              className="px-3 py-1 rounded-lg bg-emerald-950/90 hover:bg-emerald-800 border border-emerald-600/80 text-emerald-100 font-bold text-[11px] disabled:opacity-50"
+            >
+              {protoRebuilding ? '⏳ Queuing...' : '🧬 Rebuild Prototypes'}
+            </button>
+          </div>
+        </div>
+        <div className="grid grid-cols-2 md:grid-cols-5 gap-2 text-[11px] font-mono">
+          <div className="px-2.5 py-1.5 rounded-lg bg-slate-900 border border-slate-800">
+            <div className="text-[10px] text-slate-400">Indexed Sets</div>
+            <div className="text-emerald-300 font-bold">{(protoStatus?.sets_indexed ?? protoStatus?.indexed_sets ?? 0).toLocaleString()}</div>
+          </div>
+          <div className="px-2.5 py-1.5 rounded-lg bg-slate-900 border border-slate-800">
+            <div className="text-[10px] text-slate-400">Proto_Card</div>
+            <div className="text-cyan-300 font-bold">{(protoStatus?.proto_cards_count ?? protoStatus?.proto_cards ?? 0).toLocaleString()}</div>
+          </div>
+          <div className="px-2.5 py-1.5 rounded-lg bg-slate-900 border border-slate-800">
+            <div className="text-[10px] text-slate-400">Proto_Finish</div>
+            <div className="text-fuchsia-300 font-bold">{(protoStatus?.proto_finishes_count ?? protoStatus?.proto_finishes ?? 0).toLocaleString()}</div>
+          </div>
+          <div className="px-2.5 py-1.5 rounded-lg bg-slate-900 border border-slate-800">
+            <div className="text-[10px] text-slate-400">Borderless / Team</div>
+            <div className="text-amber-300 font-bold">
+              {(protoStatus?.borderless_families_count ?? 0).toLocaleString()} / {(protoStatus?.team_conditioned_finishes_count ?? 0).toLocaleString()}
+            </div>
+          </div>
+          <div className="px-2.5 py-1.5 rounded-lg bg-slate-900 border border-slate-800">
+            <div className="text-[10px] text-slate-400">Cache Size</div>
+            <div className="text-sky-300 font-bold">
+              {`${(((protoStatus?.cache_size_bytes ?? protoStatus?.cache_bytes ?? 0) / (1024 * 1024))).toFixed(2)} MB`}
+            </div>
+          </div>
+        </div>
+      </div>
     </div>
   );
 }
@@ -22466,11 +23459,11 @@ function App() {
   const [monitorPageTab, setMonitorPageTab] = useState('workers');
   const [pendingEditScopeBatch, setPendingEditScopeBatch] = useState('');
 
-  const batchCols = useResizableColumns('tabulas.colWidths.batches.v1', {
+  const batchCols = useResizableColumns('tabulas.colWidths.batches.v2', {
     sel: 56,
-    sku: 145,
+    sku: 255,
     batch: 150,
-    ocr: 155,
+    ocr: 175,
     visual: 105,
     review: 105,
     set: 175,
@@ -22479,7 +23472,7 @@ function App() {
     player: 165,
     team: 130,
     print_run: 80,
-    grade: 140,
+    grade: 145,
     notes: 220,
     del: 64,
   });
@@ -22616,7 +23609,242 @@ function App() {
   const [guidedPage, setGuidedPage] = useState(1);
   const [guidedPageSize, setGuidedPageSize] = useState(15);
   const [deepDiveIdx, setDeepDiveIdx] = useState(0);
+  const [batchTableViewMode, setBatchTableViewMode] = useState('stacks');
+  const [guidedStacksViewMode, setGuidedStacksViewMode] = useState('stacks');
+  const [expandedBatchStacks, setExpandedBatchStacks] = useState({});
+  const [stackBusyBySku, setStackBusyBySku] = useState({});
+  const [cardSightBusyKey, setCardSightBusyKey] = useState('');
   const mainScrollRef = useRef(null);
+
+  const toggleExpandedBatchStack = useCallback((stackKey) => {
+    if (!stackKey) return;
+    setExpandedBatchStacks((prev) => ({ ...prev, [stackKey]: !prev[stackKey] }));
+  }, []);
+
+  const executeKickOutStackMember = useCallback((batchName, sku) => {
+    const cleanBn = String(batchName || '').trim();
+    const cleanSku = String(sku || '').trim();
+    if (!cleanBn || !cleanSku) return Promise.resolve(false);
+    setStackBusyBySku((prev) => ({ ...prev, [cleanSku]: true }));
+    return fetch(`${NODE_API_BASE}/batches/stacks/kick-out`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ batch_name: cleanBn, sku: cleanSku, reidentify: true }),
+    })
+      .then((r) => r.json())
+      .then((res) => {
+        if (res?.ok || res?.success) {
+          setBatchDraftEdits((prev) => {
+            const cp = { ...prev };
+            delete cp[cleanSku];
+            return cp;
+          });
+          if (Array.isArray(res.cards)) {
+            setBatches((prev) =>
+              prev.map((b) =>
+                b.batchName === cleanBn
+                  ? {
+                      ...b,
+                      cards: res.cards.map((x) => ({ ...x, _BatchName: cleanBn })),
+                      needsReviewCount: res.cards.filter((x) => String(x.Needs_Review).toLowerCase() === 'true').length,
+                    }
+                  : b
+              )
+            );
+          } else if (res.card) {
+            setBatches((prev) =>
+              prev.map((b) =>
+                b.batchName === cleanBn
+                  ? {
+                      ...b,
+                      cards: (b.cards || []).map((x) =>
+                        x.SKU === cleanSku ? { ...x, ...res.card, _BatchName: cleanBn } : x
+                      ),
+                    }
+                  : b
+              )
+            );
+          }
+          loadBatchesFromDisk(activeBatchNameRef.current || cleanBn, { manualRefresh: true });
+          const c = res.card || {};
+          const reIdSummary = c.Set
+            ? `${c.Set} #${String(c.Card_Number || '').replace(/^#/, '') || '—'} ${c.Player || ''} [${c.Subset_Parallel || 'Base'}]`
+            : 'Detached from stack and re-identified';
+          pushNotification(
+            `⏏️ Kicked Out & Re-ID (SKU ${cleanSku})`,
+            `${reIdSummary}${res.promoted_leader_sku ? ` • Promoted Leader: SKU ${res.promoted_leader_sku}` : ''}.`,
+            'Batch',
+            'info',
+            { toastOnly: true }
+          );
+          return res;
+        }
+        pushNotification('Kick Out Failed', res?.error || `Could not detach SKU ${cleanSku} from stack.`, 'Batch', 'error');
+        return false;
+      })
+      .catch((err) => {
+        pushNotification('Kick Out Error', err?.message || 'Network error kicking out stack member.', 'Batch', 'error');
+        return false;
+      })
+      .finally(() => {
+        setStackBusyBySku((prev) => {
+          const cp = { ...prev };
+          delete cp[cleanSku];
+          return cp;
+        });
+      });
+  }, []);
+
+  const executeMergeBatchStack = useCallback((batchName, targetLeaderSku, memberSkus = []) => {
+    const cleanBn = String(batchName || '').trim();
+    const cleanLeader = String(targetLeaderSku || '').trim();
+    const cleanMembers = (Array.isArray(memberSkus) ? memberSkus : [])
+      .map((s) => String(s || '').trim())
+      .filter((s) => Boolean(s) && s !== cleanLeader);
+    if (!cleanBn || !cleanLeader || cleanMembers.length === 0) return Promise.resolve(false);
+    setStackBusyBySku((prev) => {
+      const next = { ...prev, [cleanLeader]: true };
+      cleanMembers.forEach((m) => { next[m] = true; });
+      return next;
+    });
+    return fetch(`${NODE_API_BASE}/batches/stacks/merge`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        batch_name: cleanBn,
+        target_leader_sku: cleanLeader,
+        member_skus: cleanMembers,
+      }),
+    })
+      .then((r) => r.json())
+      .then((res) => {
+        if (res?.ok || res?.success) {
+          setBatchSelectedSkus((prev) => prev.filter((s) => !cleanMembers.includes(s) && s !== cleanLeader));
+          setBatchDraftEdits((prev) => {
+            const cp = { ...prev };
+            cleanMembers.forEach((m) => delete cp[m]);
+            return cp;
+          });
+          if (Array.isArray(res.cards)) {
+            setBatches((prev) =>
+              prev.map((b) =>
+                b.batchName === cleanBn
+                  ? {
+                      ...b,
+                      cards: res.cards.map((x) => ({ ...x, _BatchName: cleanBn })),
+                      needsReviewCount: res.cards.filter((x) => String(x.Needs_Review).toLowerCase() === 'true').length,
+                    }
+                  : b
+              )
+            );
+          }
+          loadBatchesFromDisk(activeBatchNameRef.current || cleanBn, { manualRefresh: true });
+          pushNotification(
+            `📚 Merged Into Stack (×${res.stack_count || cleanMembers.length + 1})`,
+            `Leader SKU ${res.leader_sku || cleanLeader} • Folded ${(res.merged_skus || cleanMembers).join(', ')}.`,
+            'Batch',
+            'success',
+            { toastOnly: true }
+          );
+          return res;
+        }
+        pushNotification('Stack Merge Failed', res?.error || 'Could not merge SKUs into stack.', 'Batch', 'error');
+        return false;
+      })
+      .catch((err) => {
+        pushNotification('Stack Merge Error', err?.message || 'Network error merging stack.', 'Batch', 'error');
+        return false;
+      })
+      .finally(() => {
+        setStackBusyBySku((prev) => {
+          const cp = { ...prev };
+          delete cp[cleanLeader];
+          cleanMembers.forEach((m) => delete cp[m]);
+          return cp;
+        });
+      });
+  }, []);
+
+  const executeCardSightIdentify = useCallback((batchNameOrAll, skusOrItems = []) => {
+    const grouped = {};
+    if (batchNameOrAll === '__ALL__') {
+      (Array.isArray(skusOrItems) ? skusOrItems : []).forEach((item) => {
+        if (item && typeof item === 'object') {
+          const bn = String(item._BatchName || item.batchName || '').trim();
+          const sk = String(item.SKU || item.sku || '').trim();
+          if (bn && sk) {
+            if (!grouped[bn]) grouped[bn] = [];
+            grouped[bn].push(sk);
+          }
+        }
+      });
+    } else {
+      const cleanBn = String(batchNameOrAll || '').trim();
+      const skList = (Array.isArray(skusOrItems) ? skusOrItems : [])
+        .map((x) => (typeof x === 'object' ? String(x?.SKU || x?.sku || '').trim() : String(x || '').trim()))
+        .filter(Boolean);
+      if (cleanBn && skList.length > 0) grouped[cleanBn] = skList;
+    }
+    const entries = Object.entries(grouped);
+    if (entries.length === 0) return Promise.resolve(false);
+    const busyTag =
+      entries.length === 1 && entries[0][1].length === 1
+        ? `${entries[0][0]}::${entries[0][1][0]}`
+        : `ALL::${batchNameOrAll}`;
+    setCardSightBusyKey(busyTag);
+    return Promise.all(
+      entries.map(([bn, skus]) =>
+        fetch(`${NODE_API_BASE}/batches/cardsight-identify`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ batch_name: bn, skus }),
+        }).then((r) => r.json().then((res) => ({ bn, res })))
+      )
+    )
+      .then((results) => {
+        const okList = results.filter(({ res }) => res?.ok || res?.success);
+        if (okList.length > 0) {
+          const allUpdatedSkus = okList.flatMap(({ res }) => (Array.isArray(res?.updated_skus) ? res.updated_skus : []));
+          if (allUpdatedSkus.length > 0) {
+            setBatchDraftEdits((prev) => {
+              const cp = { ...prev };
+              allUpdatedSkus.forEach((sk) => delete cp[sk]);
+              return cp;
+            });
+          }
+          loadBatchesFromDisk(activeBatchNameRef.current || entries[0][0], { manualRefresh: true });
+          const totId = okList.reduce((acc, { res }) => acc + Number(res?.identified_count || 0), 0);
+          const totUpd = allUpdatedSkus.length;
+          pushNotification(
+            totId > 0
+              ? `🔍 CardSightAI Identified ${totId} Card${totId === 1 ? '' : 's'}`
+              : '🔍 CardSightAI Lookup Finished',
+            totId > 0
+              ? `Updated ${totUpd || totId} SKU(s) across ${okList.length} batch${okList.length === 1 ? '' : 'es'} (including stack members).`
+              : 'No high-confidence CardSightAI match returned for the requested Unknown card(s).',
+            'Batch',
+            totId > 0 ? 'success' : 'warning',
+            { toastOnly: true }
+          );
+          return okList;
+        }
+        const failItem = results.find(({ res }) => !(res?.ok || res?.success));
+        pushNotification(
+          'CardSightAI Identify Failed',
+          failItem?.res?.error || 'Could not run CardSightAI lookup.',
+          'Batch',
+          'error'
+        );
+        return false;
+      })
+      .catch((err) => {
+        pushNotification('CardSightAI Error', err?.message || 'Network error calling CardSightAI.', 'Batch', 'error');
+        return false;
+      })
+      .finally(() => {
+        setCardSightBusyKey('');
+      });
+  }, []);
 
   useEffect(() => {
     activeBatchNameRef.current = activeBatchName;
@@ -24976,6 +26204,21 @@ function App() {
   const batchCards = currentBatchObj?.cards || [];
 
   const [invPrintLabelFilter, setInvPrintLabelFilter] = useState('All');
+  const [invViewMode, setInvViewMode] = useState('stacks');
+  const [expandedInvStacks, setExpandedInvStacks] = useState({});
+  const [invDuplicatesOnly, setInvDuplicatesOnly] = useState(false);
+
+  useEffect(() => {
+    if (activePage === 'card_level_inventory') {
+      setInvViewMode('stacks');
+      setActivePage('inventory');
+    }
+  }, [activePage]);
+
+  const toggleExpandedInvStack = useCallback((stackKey) => {
+    if (!stackKey) return;
+    setExpandedInvStacks((prev) => ({ ...prev, [stackKey]: !prev[stackKey] }));
+  }, []);
 
   const filteredInventory = useMemo(() => inventory.filter((c) => {
     if (invSetFilter !== 'All Sets' && normalizeSetName(c.Set) !== normalizeSetName(invSetFilter)) return false;
@@ -24983,11 +26226,137 @@ function App() {
     if (invStatusFilter !== 'All Statuses' && c.Status !== invStatusFilter) return false;
     if (invPrintLabelFilter !== 'All' && resolveCardPrintLabel(c) !== invPrintLabelFilter) return false;
     if (invSearch.trim()) {
-      const hay = `${c.SKU || ''} ${c.Set || ''} ${c.Subset || ''} ${c['Card Number'] || ''} ${c.Player || ''} ${c.Team || ''} ${c.Attributes || ''} ${c.Cert_Number || ''} ${c.Grading_Company || ''}`;
+      const hay = `${c.SKU || ''} ${c.Set || ''} ${c.Subset || c.Subset_Parallel || ''} ${c['Card Number'] || c.Card_Number || ''} ${c.Player || ''} ${c.Team || ''} ${c.Attributes || ''} ${c.Cert_Number || ''} ${c.Grading_Company || ''}`;
       if (!matchesMultiTokenSearch(hay, invSearch)) return false;
     }
     return true;
   }), [inventory, invSetFilter, invHoldFilter, invStatusFilter, invPrintLabelFilter, invSearch]);
+
+  const groupedInventoryStacksAll = useMemo(() => {
+    const clByTuple = new Map();
+    (Array.isArray(cardLevelRows) ? cardLevelRows : []).forEach((r) => {
+      if (!r) return;
+      const mergedR = cardLevelEdits[r.Card_Key] ? { ...r, ...cardLevelEdits[r.Card_Key] } : r;
+      const tSet = normalizeSetName(mergedR.Set || '').trim().toLowerCase();
+      const tSub = String(mergedR.Subset_Parallel || mergedR.Subset || 'Base').trim().toLowerCase() || 'base';
+      const tCn = String(mergedR.Card_Number || mergedR['Card Number'] || '').trim().replace(/^#/, '').toLowerCase();
+      const tPl = String(mergedR.Player || '').trim().toLowerCase();
+      clByTuple.set(`${tSet}||${tSub}||${tCn}||${tPl}`, mergedR);
+    });
+
+    const groupsMap = new Map();
+    filteredInventory.forEach((row) => {
+      const dispSet = normalizeSetName(row.Set || '').trim() || 'Unknown Set';
+      const dispSub = String(row.Subset_Parallel || row.Subset || 'Base').trim() || 'Base';
+      const dispCnum = String(row.Card_Number || row['Card Number'] || '').trim().replace(/^#/, '');
+      const dispPlayer = String(row.Player || '').trim() || 'Unknown Player';
+      const gKey = `${dispSet.toLowerCase()}||${dispSub.toLowerCase()}||${dispCnum.toLowerCase()}||${dispPlayer.toLowerCase()}`;
+      if (!groupsMap.has(gKey)) {
+        groupsMap.set(gKey, {
+          stackKey: gKey,
+          set: dispSet,
+          subset: dispSub,
+          cardNumber: dispCnum,
+          player: dispPlayer,
+          team: row.Team || '',
+          printRun: row['Print Run'] || row.Print_Run || '',
+          attributes: row.Attributes || '',
+          members: [],
+          clRow: clByTuple.get(gKey) || null,
+        });
+      }
+      const g = groupsMap.get(gKey);
+      if (!g.team && row.Team) g.team = row.Team;
+      if (!g.printRun && (row['Print Run'] || row.Print_Run)) g.printRun = row['Print Run'] || row.Print_Run;
+      if (!g.attributes && row.Attributes) g.attributes = row.Attributes;
+      g.members.push(row);
+    });
+
+    return Array.from(groupsMap.values()).map((g) => {
+      const sortedMembers = g.members.slice().sort((a, b) =>
+        String(a.SKU || '').localeCompare(String(b.SKU || ''), undefined, { numeric: true })
+      );
+      let topPsa = null;
+      let topBgs = null;
+      let bestSku = sortedMembers[0]?.SKU || '';
+      let bestScore = -1;
+      let gradedCount = 0;
+      let pcCount = 0;
+      let forSaleCount = 0;
+      let inStockCount = 0;
+      let listedCount = 0;
+      let gradingStatusCount = 0;
+      let soldCount = 0;
+      let totalRawVal = 0;
+      let totalSaleVal = 0;
+
+      sortedMembers.forEach((m) => {
+        const psaNum = parseFloat(String(m.Est_PSA ?? '').trim());
+        const bgsNum = parseFloat(String(m.Est_BGS ?? '').trim());
+        if (!Number.isNaN(psaNum)) topPsa = topPsa === null ? psaNum : Math.max(topPsa, psaNum);
+        if (!Number.isNaN(bgsNum)) topBgs = topBgs === null ? bgsNum : Math.max(topBgs, bgsNum);
+        const candScore = (!Number.isNaN(psaNum) ? psaNum * 10 : 0) + (!Number.isNaN(bgsNum) ? bgsNum : 0);
+        if (candScore > bestScore) {
+          bestScore = candScore;
+          bestSku = m.SKU;
+        }
+        if (isCardGradedRow(m)) gradedCount += 1;
+        const stLow = String(m.Status || 'In Stock').trim().toLowerCase();
+        const holdLow = String(m.Hold_Tag || 'For Sale').trim().toLowerCase();
+        if (stLow === 'sold') soldCount += 1;
+        else if (stLow === 'listed') listedCount += 1;
+        else if (stLow === 'grading') gradingStatusCount += 1;
+        else inStockCount += 1;
+
+        if (stLow !== 'sold') {
+          if (holdLow.includes('personal collection') || holdLow === 'pc' || stLow.includes('pc')) pcCount += 1;
+          else forSaleCount += 1;
+        }
+        const rVal = safeNum(m.Raw_Price, 0);
+        const sVal = safeNum(m.Rec_Sale_Price, rVal);
+        totalRawVal += rVal;
+        if (stLow !== 'sold') totalSaleVal += sVal;
+      });
+
+      const firstSku = sortedMembers[0]?.SKU || '';
+      const lastSku = sortedMembers[sortedMembers.length - 1]?.SKU || firstSku;
+
+      return {
+        ...g,
+        members: sortedMembers,
+        qty: sortedMembers.length,
+        firstSku,
+        lastSku,
+        skuSummary: sortedMembers.length <= 1 ? firstSku : `${firstSku}–${lastSku}`,
+        bestSku,
+        topPsa,
+        topBgs,
+        gradedCount,
+        pcCount,
+        forSaleCount,
+        inStockCount,
+        listedCount,
+        gradingStatusCount,
+        soldCount,
+        totalRawVal,
+        totalSaleVal,
+        unitRawPrice: g.clRow?.Unit_Raw_Price ?? sortedMembers[0]?.Raw_Price ?? '',
+        unitSalePrice: g.clRow?.Unit_Rec_Sale_Price ?? sortedMembers[0]?.Rec_Sale_Price ?? '',
+      };
+    });
+  }, [filteredInventory, cardLevelRows, cardLevelEdits]);
+
+  const groupedInventoryStacks = useMemo(
+    () => (invDuplicatesOnly ? groupedInventoryStacksAll.filter((g) => g.qty >= 2) : groupedInventoryStacksAll),
+    [groupedInventoryStacksAll, invDuplicatesOnly]
+  );
+
+  const pagedInventoryStacks = useMemo(() => {
+    const effSize = effectivePageSize(invPageSize, groupedInventoryStacks.length);
+    const totP = Math.max(1, Math.ceil(groupedInventoryStacks.length / effSize));
+    const safeP = Math.min(invPage, totP);
+    return groupedInventoryStacks.slice((safeP - 1) * effSize, safeP * effSize);
+  }, [groupedInventoryStacks, invPage, invPageSize]);
 
   const allGradingCandidates = useMemo(() => inventory.filter((c) => {
     const st = String(c.Status || '').trim().toLowerCase();
@@ -28350,10 +29719,14 @@ function App() {
               const t2Count = mergedBatchCards.filter((c) => parseCardIdTier(c).code === 'T2_VISUAL').length;
               const flaggedBatchSkus = mergedBatchCards.filter((c) => String(c.Needs_Review).toLowerCase() === 'true').map((c) => c.SKU);
               const below190Skus = mergedBatchCards.filter((c) => safeNum(c.OCR_Confidence, 0) < 185).map((c) => c.SKU);
+              const unknownBatchCards = mergedBatchCards.filter(isUnknownBatchCard);
+              const unknownBatchSkus = unknownBatchCards.map((c) => c.SKU);
               const nonBaseBatchSkus = mergedBatchCards.filter((c) => {
                 const su = String(c.Subset_Parallel || 'Base').trim().toUpperCase();
                 return su !== '' && su !== 'BASE' && su !== 'BASE SET';
               }).map((c) => c.SKU);
+              const batchStacksIndex = buildBatchStacksIndex(mergedBatchCards, currentBatchObj?.batchName || '');
+              const multiStackCount = Array.from(batchStacksIndex.byStackKey.values()).filter((s) => s.isMultiStack).length;
               const guidedScopeCount = batchSelectedSkus.length > 0 ? batchSelectedSkus.length : (flaggedBatchSkus.length > 0 ? flaggedBatchSkus.length : mergedBatchCards.length);
 
               const validSelectedCommitBatches = selectedCommitBatches.filter((bn) => sortedBatches.some((b) => b.batchName === bn));
@@ -28373,6 +29746,7 @@ function App() {
                 const isBaseRow = subUp === '' || subUp === 'BASE' || subUp === 'BASE SET';
                 if (batchReviewFilter === 'flagged' && !isFlagged) return false;
                 if (batchReviewFilter === 'verified' && isFlagged) return false;
+                if (batchConfFilter === 'unknowns' && !isUnknownBatchCard(c)) return false;
                 if (batchConfFilter === 't1_lock' && tier.ocr < 185) return false;
                 if (batchConfFilter === 'below_190' && tier.ocr >= 185) return false;
                 if (batchConfFilter === 'low_vis_75' && (tier.visPct === null || tier.visPct >= 75)) return false;
@@ -28389,15 +29763,21 @@ function App() {
                 return true;
               });
 
-              const effBatchPageSize = effectivePageSize(batchPageSize, filteredBatchCards.length);
-              const totalBatchPages = Math.max(1, Math.ceil(filteredBatchCards.length / effBatchPageSize));
+              const displayBatchRows = batchTableViewMode === 'stacks'
+                ? collapseBatchCardsIntoStacks(filteredBatchCards, batchStacksIndex, currentBatchObj?.batchName || '')
+                : filteredBatchCards;
+              const effBatchPageSize = effectivePageSize(batchPageSize, displayBatchRows.length);
+              const totalBatchPages = Math.max(1, Math.ceil(displayBatchRows.length / effBatchPageSize));
               const safeBatchPage = Math.min(batchPage, totalBatchPages);
-              const pageSliceBatch = filteredBatchCards.slice((safeBatchPage - 1) * effBatchPageSize, safeBatchPage * effBatchPageSize);
+              const pageSliceBatch = displayBatchRows.slice((safeBatchPage - 1) * effBatchPageSize, safeBatchPage * effBatchPageSize);
 
-              const updateBatchRowInline = (sku, field, value) => {
+              const updateBatchRowInline = (sku, field, value, opts = {}) => {
                 const orig = activeViewCards.find((x) => x.SKU === sku) || {};
                 setBatchDraftEdits((prev) => {
                   const nextRow = { ...orig, ...(prev[sku] || {}), [field]: value };
+                  if (opts?.applyToStack !== undefined) {
+                    nextRow._applyToStack = Boolean(opts.applyToStack);
+                  }
                   if (field === 'Subset_Parallel' || field === 'Subset') {
                     nextRow.Subset_Parallel = value;
                     nextRow.Subset = value;
@@ -28414,13 +29794,14 @@ function App() {
                 });
               };
 
-              const updateBatchRowParallelSelect = (sku, canonSub, prVal) => {
+              const updateBatchRowParallelSelect = (sku, canonSub, prVal, opts = {}) => {
                 const orig = activeViewCards.find((x) => x.SKU === sku) || {};
                 setBatchDraftEdits((prev) => ({
                   ...prev,
                   [sku]: {
                     ...orig,
                     ...(prev[sku] || {}),
+                    ...(opts?.applyToStack !== undefined ? { _applyToStack: Boolean(opts.applyToStack) } : {}),
                     Subset_Parallel: canonSub,
                     Subset: canonSub,
                     Parallel: canonSub,
@@ -28432,14 +29813,23 @@ function App() {
               };
 
               const flushDirtyEditsAcrossBatches = () => {
-                const groupedByBatch = {};
+                const groupedByBatchAndStack = {};
                 Object.keys(batchDraftEdits).forEach((sku) => {
                   const orig = activeViewCards.find((c) => c.SKU === sku);
                   if (!orig) return;
                   const bn = orig._BatchName || currentBatchObj?.batchName || '';
                   if (!bn) return;
-                  if (!groupedByBatch[bn]) groupedByBatch[bn] = [];
-                  const { Subset: _ignSub, Parallel: _ignPar, _reviewTouched: _ignRev, ...cleanRow } = batchDraftEdits[sku] || {};
+                  const rawDraft = batchDraftEdits[sku] || {};
+                  const stInfo = batchStacksIndex.getForCard(orig, bn);
+                  const shouldStackSync =
+                    rawDraft._applyToStack !== undefined
+                      ? Boolean(rawDraft._applyToStack)
+                      : Boolean(batchTableViewMode === 'stacks' && stInfo?.isMultiStack && !expandedBatchStacks[stInfo.stackKey]);
+                  const grpKey = `${bn}::${shouldStackSync ? '1' : '0'}`;
+                  if (!groupedByBatchAndStack[grpKey]) {
+                    groupedByBatchAndStack[grpKey] = { bn, applyToStack: shouldStackSync, cardsArr: [] };
+                  }
+                  const { Subset: _ignSub, Parallel: _ignPar, _reviewTouched: _ignRev, _applyToStack: _ignApply, _stackInfo: _ignStInfo, ...cleanRow } = rawDraft;
                   const nextSub = String(cleanRow.Subset_Parallel ?? orig.Subset_Parallel ?? 'Base').trim() || 'Base';
                   const nextPr = cleanRow.Print_Run !== undefined ? String(cleanRow.Print_Run) : String(orig.Print_Run ?? '');
                   const subChanged = nextSub !== String(orig.Subset_Parallel || 'Base').trim();
@@ -28451,22 +29841,29 @@ function App() {
                     String(cleanRow.Card_Number ?? orig.Card_Number ?? '').replace(/^#/, '').trim() !== String(orig.Card_Number ?? '').replace(/^#/, '').trim() ||
                     String(cleanRow.Player ?? orig.Player ?? '').trim() !== String(orig.Player ?? '').trim() ||
                     String(cleanRow.Team ?? orig.Team ?? '').trim() !== String(orig.Team ?? '').trim();
-                  groupedByBatch[bn].push({
+                  groupedByBatchAndStack[grpKey].cardsArr.push({
                     ...orig,
                     ...cleanRow,
                     SKU: sku,
                     Subset_Parallel: nextSub,
                     Print_Run: nextPr,
                     Manual_Override: cleanRow.Manual_Override || (idChanged ? nextSub : ''),
+                    apply_to_stack: shouldStackSync,
+                    applyToStack: shouldStackSync,
                   });
                 });
-                const entries = Object.entries(groupedByBatch);
+                const entries = Object.values(groupedByBatchAndStack);
                 if (entries.length === 0) return Promise.resolve({ ok: true, count: 0, renamed: 0 });
                 return Promise.all(
-                  entries.map(([bn, cardsArr]) =>
+                  entries.map(({ bn, applyToStack, cardsArr }) =>
                     fetch(`${NODE_API_BASE}/batches/update`, {
                       method: 'POST', headers: { 'Content-Type': 'application/json' },
-                      body: JSON.stringify({ batchName: bn, cards: cardsArr }),
+                      body: JSON.stringify({
+                        batchName: bn,
+                        cards: cardsArr,
+                        apply_to_stack: applyToStack,
+                        applyToStack,
+                      }),
                     }).then((r) => r.json().then((res) => ({ bn, res, cardsArr })))
                   )
                 ).then((results) => {
@@ -28491,7 +29888,7 @@ function App() {
                     );
                   }
                   const renTot = results.reduce((a, { res }) => a + Number(res.renamedCount || 0), 0);
-                  const updTot = entries.reduce((a, [, arr]) => a + arr.length, 0);
+                  const updTot = entries.reduce((a, { cardsArr }) => a + cardsArr.length, 0);
                   return { ok: true, count: updTot, renamed: renTot };
                 });
               };
@@ -28838,7 +30235,6 @@ function App() {
                           setConfirmDeleteBatchSkus={setConfirmDeleteBatchSkus}
                           activeViewCards={activeViewCards}
                           executeDeleteBatchCards={executeDeleteBatchCards}
-                          executeBulkRotateBatchCards={executeBulkRotateBatchCards}
                           executeRedetectParallels={executeRedetectParallels}
                           below190Skus={below190Skus}
                           triggerJob={triggerJob}
@@ -28855,6 +30251,8 @@ function App() {
                           setInventory={setInventory}
                           setBatches={setBatches}
                           refreshAllHubData={refreshAllHubData}
+                          refreshIncomingScans={refreshIncomingScans}
+                          onQueueSummaryChange={setActiveQueueSummary}
                           executeCommitBatches={executeCommitBatches}
                           confirmClearBatchName={confirmClearBatchName}
                           setConfirmClearBatchName={setConfirmClearBatchName}
@@ -29082,6 +30480,74 @@ function App() {
                             )}
                           </div>
                           <div className="flex flex-wrap items-center gap-1.5">
+                            <div className="inline-flex items-center rounded-xl bg-slate-900 border border-slate-700 p-0.5 mr-1">
+                              <button
+                                type="button"
+                                onClick={() => { setBatchTableViewMode('stacks'); setBatchPage(1); }}
+                                title="Collapse duplicate Copy-Stacks into email-style expandable threads"
+                                className={`px-2 py-0.5 rounded-lg text-[10.5px] font-bold transition ${
+                                  batchTableViewMode === 'stacks'
+                                    ? 'bg-indigo-600 text-white shadow'
+                                    : 'text-slate-300 hover:text-white'
+                                }`}
+                              >
+                                📚 Stacks{multiStackCount > 0 ? ` (${multiStackCount})` : ''}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => { setBatchTableViewMode('flat'); setBatchPage(1); }}
+                                title="Show every physical SKU on its own flat row"
+                                className={`px-2 py-0.5 rounded-lg text-[10.5px] font-bold transition ${
+                                  batchTableViewMode === 'flat'
+                                    ? 'bg-sky-600 text-white shadow'
+                                    : 'text-slate-300 hover:text-white'
+                                }`}
+                              >
+                                📄 Flat SKUs ({filteredBatchCards.length})
+                              </button>
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setBatchConfFilter((prev) => (prev === 'unknowns' ? 'all' : 'unknowns'));
+                                setBatchPage(1);
+                              }}
+                              title="Filter Unknown Set / Card rows"
+                              className={`px-2 py-0.5 rounded-lg border text-[10.5px] font-bold transition ${
+                                batchConfFilter === 'unknowns'
+                                  ? 'bg-amber-600 border-amber-400 text-white shadow'
+                                  : unknownBatchSkus.length > 0
+                                  ? 'bg-amber-950/90 hover:bg-amber-800 border-amber-500/80 text-amber-200'
+                                  : 'bg-slate-900 hover:bg-slate-800 border-slate-700 text-slate-400'
+                              }`}
+                            >
+                              ❓ Unknowns ({unknownBatchSkus.length})
+                            </button>
+                            {unknownBatchSkus.length > 0 && (
+                              <button
+                                type="button"
+                                disabled={Boolean(cardSightBusyKey)}
+                                onClick={() =>
+                                  executeCardSightIdentify(
+                                    isAllBatchesView ? '__ALL__' : currentBatchObj.batchName,
+                                    isAllBatchesView ? unknownBatchCards : unknownBatchSkus
+                                  )
+                                }
+                                title="Identify all Unknown cards in view with CardSightAI"
+                                className="px-2.5 py-0.5 rounded-lg bg-amber-600/95 hover:bg-amber-500 disabled:opacity-50 border border-amber-400/80 text-white text-[10.5px] font-bold shadow"
+                              >
+                                {cardSightBusyKey ? '⏳ CardSight Running...' : `🔍 CardSight All Unknowns (${unknownBatchSkus.length})`}
+                              </button>
+                            )}
+                            {batchSelectedSkus.length >= 2 && (
+                              <MergeSelectedIntoStackPopoverButton
+                                selectedSkus={batchSelectedSkus}
+                                activeViewCards={mergedBatchCards}
+                                defaultBatchName={currentBatchObj.batchName}
+                                candidateStacksByBatch={batchStacksIndex.candidateStacksByBatch}
+                                onMergeIntoStack={executeMergeBatchStack}
+                              />
+                            )}
                             <button onClick={() => setBatchSelectedSkus(mergedBatchCards.map((c) => c.SKU))} className="px-2 py-0.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-[10.5px] font-semibold">☑️ All ({mergedBatchCards.length})</button>
                             <button onClick={() => setBatchSelectedSkus(filteredBatchCards.map((c) => c.SKU))} className="px-2 py-0.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-[10.5px] font-semibold">☑️ Filtered ({filteredBatchCards.length})</button>
                             <button onClick={() => setBatchSelectedSkus(flaggedBatchSkus)} className="px-2 py-0.5 rounded-lg bg-rose-950/80 hover:bg-rose-900 border border-rose-800 text-rose-200 text-[10.5px] font-semibold">🚩 Flagged ({flaggedBatchSkus.length})</button>
@@ -29112,6 +30578,7 @@ function App() {
                           </select>
                           <select value={batchConfFilter} onChange={(e) => setBatchConfFilter(e.target.value)} className="bg-slate-950 border border-slate-700 rounded-xl px-2.5 py-1.5 text-xs">
                             <option value="all">All Confidence / Tiers</option>
+                            <option value="unknowns">❓ Unknown Set / Card ({unknownBatchSkus.length})</option>
                             <option value="t1_lock">🟢 Top-Tier Lock (OCR ≥ 185)</option>
                             <option value="below_190">⚠️ Below 185 (OCR &lt; 185)</option>
                             <option value="low_vis_75">👁️ Low Visual (&lt; 75%)</option>
@@ -29165,96 +30632,263 @@ function App() {
                             </thead>
                             <tbody className="divide-y divide-slate-800/80">
                               {pageSliceBatch.map((c) => {
+                                const rowBatch = c._BatchName || currentBatchObj.batchName;
+                                const stInfo = c._stackInfo || batchStacksIndex.getForCard(c, rowBatch);
+                                const isCollapsedParentStack = Boolean(batchTableViewMode === 'stacks' && stInfo?.isMultiStack);
+                                const isExpandedStack = Boolean(isCollapsedParentStack && expandedBatchStacks[stInfo.stackKey]);
+                                const stackSyncOnRowEdit = Boolean(isCollapsedParentStack && !isExpandedStack);
+                                const isUnknownRow = isUnknownBatchCard(c);
                                 const isSel = batchSelectedSkuSet.has(c.SKU);
                                 const isDirty = !!batchDraftEdits[c.SKU];
                                 const tier = parseCardIdTier(c);
-                                const rowBatch = c._BatchName || currentBatchObj.batchName;
                                 const visTipStr = tier.visPct !== null ? `${tier.visPct}% (${tier.vis.toFixed(3)})` : 'No Reference Image';
                                 const signalTip = `Batch: ${rowBatch}\nOCR Score: ${tier.ocr}\nVisual Confidence: ${visTipStr}\nSignals: ${c.OCR_Signals || 'None'}\nCandidates: ${c.Top_3_Template_Candidates || 'N/A'}`;
+                                const rowCandidateStacks = batchStacksIndex.candidateStacksByBatch.get(rowBatch) || [];
+                                const isCardSightRowBusy = Boolean(
+                                  cardSightBusyKey &&
+                                  (cardSightBusyKey === `${rowBatch}::${c.SKU}` || cardSightBusyKey.startsWith('ALL::'))
+                                );
+
                                 return (
-                                  <tr key={`${rowBatch}-${c.SKU}`} className={isDirty ? 'bg-amber-950/30' : (isSel ? 'bg-cyan-950/35' : 'hover:bg-slate-800/40')}>
-                                    <td className="p-1.5">
-                                      <input
-                                        type="checkbox"
-                                        checked={isSel}
-                                        onChange={() => setBatchSelectedSkus((p) => (p.includes(c.SKU) ? p.filter((x) => x !== c.SKU) : [...p, c.SKU]))}
-                                      />
-                                    </td>
-                                    <td className="p-1.5 font-mono text-sky-400 font-bold">{c.SKU}</td>
-                                    {isAllBatchesView && <td className="p-1.5 font-mono text-[10.5px] text-slate-400">{rowBatch}</td>}
-                                    <td className="p-1.5" title={signalTip}>
-                                      <div className="flex items-center gap-1">
-                                        <span className={`px-1.5 py-0.5 rounded-md border font-mono text-[10.5px] font-bold cursor-help ${tier.badgeCls}`}>
-                                          {tier.label} • {tier.ocr}
+                                  <React.Fragment key={`${rowBatch}-${isCollapsedParentStack ? `stack-${stInfo.stackId}` : c.SKU}`}>
+                                    <tr
+                                      className={
+                                        isDirty
+                                          ? 'bg-amber-950/30'
+                                          : isSel
+                                          ? 'bg-cyan-950/35'
+                                          : isCollapsedParentStack
+                                          ? 'bg-indigo-950/20 hover:bg-indigo-950/35'
+                                          : isUnknownRow
+                                          ? 'bg-amber-950/15 hover:bg-amber-950/30'
+                                          : 'hover:bg-slate-800/40'
+                                      }
+                                    >
+                                      <td className="p-1.5">
+                                        <input
+                                          type="checkbox"
+                                          checked={isSel}
+                                          onChange={() =>
+                                            setBatchSelectedSkus((p) =>
+                                              p.includes(c.SKU) ? p.filter((x) => x !== c.SKU) : [...p, c.SKU]
+                                            )
+                                          }
+                                        />
+                                      </td>
+                                      <td className="p-1.5 font-mono text-sky-400 font-bold overflow-hidden">
+                                        <div className="flex flex-wrap items-center gap-1">
+                                          {isCollapsedParentStack ? (
+                                            <button
+                                              type="button"
+                                              onClick={() => toggleExpandedBatchStack(stInfo.stackKey)}
+                                              title="Click to expand/collapse individual physical SKUs in this copy stack"
+                                              className="px-1.5 py-0.5 rounded-md bg-indigo-950/90 hover:bg-indigo-800 border border-indigo-500/80 text-indigo-200 text-[10.5px] font-bold inline-flex items-center gap-1"
+                                            >
+                                              <span>{isExpandedStack ? '▾' : '▸'}</span>
+                                              <span>
+                                                📚 ×{stInfo.stackCount} Copies (SKUs {stInfo.firstSku}–{stInfo.lastSku})
+                                              </span>
+                                            </button>
+                                          ) : (
+                                            <>
+                                              <span>{c.SKU}</span>
+                                              {stInfo?.isMultiStack && (
+                                                <span className="px-1 py-0.5 rounded bg-indigo-950/85 border border-indigo-600/70 text-indigo-200 text-[9.5px] font-bold">
+                                                  📚 ×{stInfo.stackCount}
+                                                </span>
+                                              )}
+                                              {!stInfo?.isMultiStack && rowCandidateStacks.length > 0 && (
+                                                <AddToStackPopoverButton
+                                                  row={c}
+                                                  batchName={rowBatch}
+                                                  candidateStacks={rowCandidateStacks}
+                                                  onMergeIntoStack={executeMergeBatchStack}
+                                                  disabled={Boolean(stackBusyBySku[c.SKU])}
+                                                  compact
+                                                />
+                                              )}
+                                            </>
+                                          )}
+                                        </div>
+                                      </td>
+                                      {isAllBatchesView && <td className="p-1.5 font-mono text-[10.5px] text-slate-400">{rowBatch}</td>}
+                                      <td className="p-1.5 overflow-hidden" title={signalTip}>
+                                        <div className="flex flex-wrap items-center gap-1">
+                                          {isUnknownRow ? (
+                                            <span className="px-1.5 py-0.5 rounded-md bg-amber-950/95 border border-amber-500/85 text-amber-200 text-[10px] font-bold">
+                                              ❓ Unknown Set / Card
+                                            </span>
+                                          ) : (
+                                            <span className={`px-1.5 py-0.5 rounded-md border font-mono text-[10.5px] font-bold cursor-help ${tier.badgeCls}`}>
+                                              {tier.label} • {tier.ocr}
+                                            </span>
+                                          )}
+                                          {tier.parCorrected && <span className="px-1 py-0.5 rounded bg-violet-950 border border-violet-600 text-violet-200 text-[9.5px] font-bold">✨ParFix</span>}
+                                          {isUnknownRow && (
+                                            <button
+                                              type="button"
+                                              disabled={isCardSightRowBusy}
+                                              onClick={() => executeCardSightIdentify(rowBatch, [c.SKU])}
+                                              title="Identify this Unknown card with CardSightAI"
+                                              className="px-1.5 py-0.5 rounded bg-amber-600/90 hover:bg-amber-500 disabled:opacity-50 text-white text-[9.5px] font-sans font-bold"
+                                            >
+                                              {isCardSightRowBusy ? '⏳...' : '🔍 Identify with CardSightAI'}
+                                            </button>
+                                          )}
+                                        </div>
+                                      </td>
+                                      <td className="p-1.5" title={signalTip}>
+                                        <span className={`px-1.5 py-0.5 rounded-md border font-mono text-[10.5px] font-bold cursor-help ${tier.visBadgeCls}`}>
+                                          {tier.visPct !== null ? `👁️ ${tier.visPct}%` : '— No Ref'}
                                         </span>
-                                        {tier.parCorrected && <span className="px-1 py-0.5 rounded bg-violet-950 border border-violet-600 text-violet-200 text-[9.5px] font-bold">✨ParFix</span>}
-                                      </div>
-                                    </td>
-                                    <td className="p-1.5" title={signalTip}>
-                                      <span className={`px-1.5 py-0.5 rounded-md border font-mono text-[10.5px] font-bold cursor-help ${tier.visBadgeCls}`}>
-                                        {tier.visPct !== null ? `👁️ ${tier.visPct}%` : '— No Ref'}
-                                      </span>
-                                    </td>
-                                    <td className="p-1.5">
-                                      <select
-                                        value={String(c.Needs_Review).toLowerCase() === 'true' ? 'True' : 'False'}
-                                        onChange={(e) => updateBatchRowInline(c.SKU, 'Needs_Review', e.target.value)}
-                                        className={`bg-slate-950 border rounded px-1.5 py-0.5 text-[11px] font-semibold ${String(c.Needs_Review).toLowerCase() === 'true' ? 'border-rose-700 text-rose-300' : 'border-slate-800 text-emerald-300'}`}
-                                      >
-                                        <option value="False">✅ False</option>
-                                        <option value="True">🚩 True</option>
-                                      </select>
-                                    </td>
-                                    <td className="p-1.5 overflow-hidden"><input value={c.Set || ''} onChange={(e) => updateBatchRowInline(c.SKU, 'Set', e.target.value)} className="w-full bg-transparent hover:bg-slate-950 border border-transparent focus:border-slate-700 rounded px-1 py-0.5" /></td>
-                                    <td className="p-1.5 overflow-hidden">
-                                      <BatchRowParallelCell
-                                        card={c}
-                                        onSelectParallel={(canonSub, prVal) => updateBatchRowParallelSelect(c.SKU, canonSub, prVal)}
-                                        onChangeParallelText={(txt) => updateBatchRowInline(c.SKU, 'Subset_Parallel', txt)}
-                                      />
-                                    </td>
-                                    <td className="p-1.5 overflow-hidden"><input value={c.Card_Number || ''} onChange={(e) => updateBatchRowInline(c.SKU, 'Card_Number', e.target.value)} className="w-full bg-transparent hover:bg-slate-950 border border-transparent focus:border-slate-700 rounded px-1 py-0.5 font-mono" /></td>
-                                    <td className="p-1.5 overflow-hidden"><input value={c.Player || ''} onChange={(e) => updateBatchRowInline(c.SKU, 'Player', e.target.value)} className="w-full bg-transparent hover:bg-slate-950 border border-transparent focus:border-slate-700 rounded px-1 py-0.5 font-bold text-white" /></td>
-                                    <td className="p-1.5 overflow-hidden"><input value={c.Team || ''} onChange={(e) => updateBatchRowInline(c.SKU, 'Team', e.target.value)} className="w-full bg-transparent hover:bg-slate-950 border border-transparent focus:border-slate-700 rounded px-1 py-0.5 text-slate-300" /></td>
-                                    <td className="p-1.5 overflow-hidden"><input value={c.Print_Run || ''} onChange={(e) => updateBatchRowInline(c.SKU, 'Print_Run', e.target.value)} className="w-full bg-transparent hover:bg-slate-950 border border-transparent focus:border-slate-700 rounded px-1 py-0.5 font-mono text-amber-300" /></td>
-                                    <td className="p-1.5 font-mono text-slate-200 overflow-hidden text-ellipsis">
-                          {isCardGradedRow(c) ? (
-                            <span className="px-1.5 py-0.5 rounded bg-amber-950/90 border border-amber-500/70 text-amber-200 text-[10.5px] font-bold">🏆 {formatGradedBadgeLabel(c)}</span>
-                          ) : (
-                            `PSA ${c.Est_PSA || '—'} / BGS ${c.Est_BGS || '—'}`
-                          )}
-                        </td>
-                                    <td className="p-1.5 text-[11px] text-slate-400 truncate" title={c.Grading_Notes || ''}>{c.Grading_Notes || '—'}</td>
-                                    <td className="p-1.5 text-right">
-                                      {confirmDeleteRowSku === c.SKU ? (
-                                        <span className="inline-flex items-center gap-1">
-                                          <button
-                                            type="button"
-                                            onClick={() => executeDeleteBatchCards([{ batchName: rowBatch, sku: c.SKU }])}
-                                            className="px-1.5 py-0.5 rounded bg-rose-600 hover:bg-rose-500 text-white text-[10px] font-bold"
-                                          >
-                                            Del?
-                                          </button>
-                                          <button
-                                            type="button"
-                                            onClick={() => setConfirmDeleteRowSku('')}
-                                            className="px-1 py-0.5 rounded bg-slate-800 text-slate-400 text-[10px]"
-                                          >
-                                            ✖
-                                          </button>
-                                        </span>
-                                      ) : (
-                                        <button
-                                          type="button"
-                                          onClick={() => setConfirmDeleteRowSku(c.SKU)}
-                                          title={`Remove SKU ${c.SKU} from batch '${rowBatch}'`}
-                                          className="px-1.5 py-0.5 rounded bg-rose-950/60 hover:bg-rose-800 text-rose-300 text-[11px]"
+                                      </td>
+                                      <td className="p-1.5">
+                                        <select
+                                          value={String(c.Needs_Review).toLowerCase() === 'true' ? 'True' : 'False'}
+                                          onChange={(e) => updateBatchRowInline(c.SKU, 'Needs_Review', e.target.value, { applyToStack: stackSyncOnRowEdit })}
+                                          className={`bg-slate-950 border rounded px-1.5 py-0.5 text-[11px] font-semibold ${String(c.Needs_Review).toLowerCase() === 'true' ? 'border-rose-700 text-rose-300' : 'border-slate-800 text-emerald-300'}`}
                                         >
-                                          🗑️
-                                        </button>
-                                      )}
-                                    </td>
-                                  </tr>
+                                          <option value="False">✅ False</option>
+                                          <option value="True">🚩 True</option>
+                                        </select>
+                                      </td>
+                                      <td className="p-1.5 overflow-hidden"><input value={c.Set || ''} onChange={(e) => updateBatchRowInline(c.SKU, 'Set', e.target.value, { applyToStack: stackSyncOnRowEdit })} className="w-full bg-transparent hover:bg-slate-950 border border-transparent focus:border-slate-700 rounded px-1 py-0.5" /></td>
+                                      <td className="p-1.5 overflow-hidden">
+                                        <BatchRowParallelCell
+                                          card={c}
+                                          onSelectParallel={(canonSub, prVal) => updateBatchRowParallelSelect(c.SKU, canonSub, prVal, { applyToStack: stackSyncOnRowEdit })}
+                                          onChangeParallelText={(txt) => updateBatchRowInline(c.SKU, 'Subset_Parallel', txt, { applyToStack: stackSyncOnRowEdit })}
+                                        />
+                                      </td>
+                                      <td className="p-1.5 overflow-hidden"><input value={c.Card_Number || ''} onChange={(e) => updateBatchRowInline(c.SKU, 'Card_Number', e.target.value, { applyToStack: stackSyncOnRowEdit })} className="w-full bg-transparent hover:bg-slate-950 border border-transparent focus:border-slate-700 rounded px-1 py-0.5 font-mono" /></td>
+                                      <td className="p-1.5 overflow-hidden"><input value={c.Player || ''} onChange={(e) => updateBatchRowInline(c.SKU, 'Player', e.target.value, { applyToStack: stackSyncOnRowEdit })} className="w-full bg-transparent hover:bg-slate-950 border border-transparent focus:border-slate-700 rounded px-1 py-0.5 font-bold text-white" /></td>
+                                      <td className="p-1.5 overflow-hidden"><input value={c.Team || ''} onChange={(e) => updateBatchRowInline(c.SKU, 'Team', e.target.value, { applyToStack: stackSyncOnRowEdit })} className="w-full bg-transparent hover:bg-slate-950 border border-transparent focus:border-slate-700 rounded px-1 py-0.5 text-slate-300" /></td>
+                                      <td className="p-1.5 overflow-hidden"><input value={c.Print_Run || ''} onChange={(e) => updateBatchRowInline(c.SKU, 'Print_Run', e.target.value, { applyToStack: stackSyncOnRowEdit })} className="w-full bg-transparent hover:bg-slate-950 border border-transparent focus:border-slate-700 rounded px-1 py-0.5 font-mono text-amber-300" /></td>
+                                      <td className="p-1.5 font-mono text-slate-200 overflow-hidden text-ellipsis">
+                                        {isCardGradedRow(c) ? (
+                                          <span className="px-1.5 py-0.5 rounded bg-amber-950/90 border border-amber-500/70 text-amber-200 text-[10.5px] font-bold">🏆 {formatGradedBadgeLabel(c)}</span>
+                                        ) : (
+                                          `PSA ${c.Est_PSA || '—'} / BGS ${c.Est_BGS || '—'}`
+                                        )}
+                                      </td>
+                                      <td className="p-1.5 text-[11px] text-slate-400 truncate" title={c.Grading_Notes || ''}>{c.Grading_Notes || '—'}</td>
+                                      <td className="p-1.5 text-right">
+                                        {confirmDeleteRowSku === c.SKU ? (
+                                          <span className="inline-flex items-center gap-1">
+                                            <button
+                                              type="button"
+                                              onClick={() => executeDeleteBatchCards([{ batchName: rowBatch, sku: c.SKU }])}
+                                              className="px-1.5 py-0.5 rounded bg-rose-600 hover:bg-rose-500 text-white text-[10px] font-bold"
+                                            >
+                                              Del?
+                                            </button>
+                                            <button
+                                              type="button"
+                                              onClick={() => setConfirmDeleteRowSku('')}
+                                              className="px-1 py-0.5 rounded bg-slate-800 text-slate-400 text-[10px]"
+                                            >
+                                              ✖
+                                            </button>
+                                          </span>
+                                        ) : (
+                                          <button
+                                            type="button"
+                                            onClick={() => setConfirmDeleteRowSku(c.SKU)}
+                                            title={`Remove SKU ${c.SKU} from batch '${rowBatch}'`}
+                                            className="px-1.5 py-0.5 rounded bg-rose-950/60 hover:bg-rose-800 text-rose-300 text-[11px]"
+                                          >
+                                            🗑️
+                                          </button>
+                                        )}
+                                      </td>
+                                    </tr>
+                                    {isExpandedStack &&
+                                      stInfo.members.map((mRaw, mIdx) => {
+                                        const m = batchDraftEdits[mRaw.SKU] ? { ...mRaw, ...batchDraftEdits[mRaw.SKU] } : mRaw;
+                                        const mSel = batchSelectedSkuSet.has(m.SKU);
+                                        const mTier = parseCardIdTier(m);
+                                        const mIsLeader = String(m.SKU) === String(stInfo.leaderSku) || String(m.Stack_Role || '').toLowerCase() === 'leader';
+                                        const mKickBusy = Boolean(stackBusyBySku[m.SKU]);
+                                        return (
+                                          <tr
+                                            key={`${rowBatch}-member-${m.SKU}`}
+                                            className={mSel ? 'bg-cyan-950/40' : 'bg-slate-950/85 hover:bg-slate-900/90'}
+                                          >
+                                            <td className="p-1.5 pl-3 border-l-2 border-indigo-500/75">
+                                              <input
+                                                type="checkbox"
+                                                checked={mSel}
+                                                onChange={() =>
+                                                  setBatchSelectedSkus((p) =>
+                                                    p.includes(m.SKU) ? p.filter((x) => x !== m.SKU) : [...p, m.SKU]
+                                                  )
+                                                }
+                                              />
+                                            </td>
+                                            <td className="p-1.5 pl-3 font-mono text-[11px] overflow-hidden">
+                                              <div className="inline-flex items-center gap-1.5">
+                                                <span className="text-indigo-400">↳</span>
+                                                <span className="text-sky-300 font-bold">{m.SKU}</span>
+                                                <span className={`px-1 py-0.5 rounded text-[9.5px] font-bold border ${mIsLeader ? 'bg-indigo-950 border-indigo-500/70 text-indigo-200' : 'bg-slate-900 border-slate-700 text-slate-300'}`}>
+                                                  {mIsLeader ? '👑 Leader' : `#${m.Stack_Seq || mIdx + 1}`}
+                                                </span>
+                                              </div>
+                                            </td>
+                                            {isAllBatchesView && <td className="p-1.5 font-mono text-[10px] text-slate-500">{rowBatch}</td>}
+                                            <td className="p-1.5">
+                                              <span className={`px-1.5 py-0.5 rounded border font-mono text-[10px] font-bold ${mTier.badgeCls}`}>
+                                                {mTier.label} • {mTier.ocr}
+                                              </span>
+                                            </td>
+                                            <td className="p-1.5">
+                                              <span className={`px-1.5 py-0.5 rounded border font-mono text-[10px] font-bold ${mTier.visBadgeCls}`}>
+                                                {mTier.visPct !== null ? `👁️ ${mTier.visPct}%` : '—'}
+                                              </span>
+                                            </td>
+                                            <td className="p-1.5">
+                                              <span className={`px-1.5 py-0.5 rounded border text-[10px] font-bold ${String(m.Needs_Review).toLowerCase() === 'true' ? 'bg-rose-950/80 border-rose-700 text-rose-200' : 'bg-emerald-950/80 border-emerald-700 text-emerald-200'}`}>
+                                                {String(m.Needs_Review).toLowerCase() === 'true' ? '🚩 Review' : '✅ Ready'}
+                                              </span>
+                                            </td>
+                                            <td colSpan={4} className="p-1.5 text-[11px] text-slate-300 overflow-hidden">
+                                              <div className="flex flex-wrap items-center gap-2">
+                                                <span className="font-mono text-slate-400">
+                                                  Centering: <span className="text-slate-200">{m.Centering_LR || '—'}{m.Centering_TB ? ` • ${m.Centering_TB}` : ''}</span>
+                                                </span>
+                                                <button
+                                                  type="button"
+                                                  disabled={mKickBusy}
+                                                  onClick={() => executeKickOutStackMember(rowBatch, m.SKU)}
+                                                  title="Detach this SKU from the stack, exclude the stack's identity, and re-identify independently"
+                                                  className="px-2 py-0.5 rounded-md bg-amber-950/90 hover:bg-amber-800 disabled:opacity-50 border border-amber-500/80 text-amber-200 text-[10px] font-bold"
+                                                >
+                                                  {mKickBusy ? '⏳ Kicking Out...' : '⏏️ Kick Out & Re-ID'}
+                                                </button>
+                                              </div>
+                                            </td>
+                                            <td colSpan={2} className="p-1.5 font-mono text-[10.5px] text-slate-400">
+                                              {m.Front_File || ''}
+                                            </td>
+                                            <td className="p-1.5 font-mono text-slate-200 text-[11px]">
+                                              PSA {m.Est_PSA || '—'} / BGS {m.Est_BGS || '—'}
+                                            </td>
+                                            <td className="p-1.5 text-[10.5px] text-slate-400 truncate" title={m.Grading_Notes || ''}>
+                                              {m.Grading_Notes || '—'}
+                                            </td>
+                                            <td className="p-1.5 text-right">
+                                              <button
+                                                type="button"
+                                                onClick={() => executeDeleteBatchCards([{ batchName: rowBatch, sku: m.SKU }])}
+                                                title={`Remove member SKU ${m.SKU}`}
+                                                className="px-1.5 py-0.5 rounded bg-rose-950/60 hover:bg-rose-800 text-rose-300 text-[10.5px]"
+                                              >
+                                                🗑️
+                                              </button>
+                                            </td>
+                                          </tr>
+                                        );
+                                      })}
+                                  </React.Fragment>
                                 );
                               })}
                             </tbody>
@@ -29264,7 +30898,7 @@ function App() {
                         {/* PAGINATION FOOTER */}
                         <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-400 shrink-0">
                           <span>
-                            Showing {filteredBatchCards.length === 0 ? 0 : ((safeBatchPage - 1) * effBatchPageSize + 1).toLocaleString()}–{Math.min(filteredBatchCards.length, safeBatchPage * effBatchPageSize).toLocaleString()} of {filteredBatchCards.length.toLocaleString()} matching card(s) in{' '}
+                            Showing {displayBatchRows.length === 0 ? 0 : ((safeBatchPage - 1) * effBatchPageSize + 1).toLocaleString()}–{Math.min(displayBatchRows.length, safeBatchPage * effBatchPageSize).toLocaleString()} of {displayBatchRows.length.toLocaleString()} {batchTableViewMode === 'stacks' ? `stack/card row(s) (${filteredBatchCards.length.toLocaleString()} SKUs)` : 'matching card(s)'} in{' '}
                             <span className="font-mono text-sky-300">{isAllBatchesView ? `All ${batches.length} Uncommitted Batches` : currentBatchObj.batchName}</span>
                           </span>
                           <div className="flex items-center gap-2">
@@ -29311,7 +30945,9 @@ function App() {
               }).length;
 
               let ddScoped = ddFlaggedDefault;
-              if (guidedScopeMode === 'non_base_only') {
+              if (guidedScopeMode === 'unknowns_only') {
+                ddScoped = ddPool.filter(isUnknownBatchCard);
+              } else if (guidedScopeMode === 'non_base_only') {
                 ddScoped = ddPool.filter((c) => {
                   const su = String(c.Subset_Parallel || 'Base').trim().toUpperCase();
                   return su !== '' && su !== 'BASE' && su !== 'BASE SET';
@@ -29560,9 +31196,18 @@ function App() {
                 const su = String(c.Subset_Parallel || 'Base').trim().toUpperCase();
                 return su !== '' && su !== 'BASE' && su !== 'BASE SET';
               }).length;
+              const unknownGuidedCards = gPool.filter(isUnknownBatchCard);
+              const unknownGuidedCount = unknownGuidedCards.length;
+              const gStacksIndex = buildBatchStacksIndex(
+                gPool.map((c) => (batchDraftEdits[c.SKU] ? { ...c, ...batchDraftEdits[c.SKU] } : c)),
+                currentBatchObj.batchName
+              );
+              const gMultiStackCount = Array.from(gStacksIndex.byStackKey.values()).filter((s) => s.isMultiStack).length;
 
               let scopedCards = gDefaultScope;
-              if (guidedScopeMode === 'non_base_only') {
+              if (guidedScopeMode === 'unknowns_only') {
+                scopedCards = gPool.filter(isUnknownBatchCard);
+              } else if (guidedScopeMode === 'non_base_only') {
                 scopedCards = gPool.filter((c) => {
                   const su = String(c.Subset_Parallel || 'Base').trim().toUpperCase();
                   return su !== '' && su !== 'BASE' && su !== 'BASE SET';
@@ -29572,11 +31217,14 @@ function App() {
               } else if (guidedScopeMode === 'all_batch') {
                 scopedCards = gPool;
               }
-              const searchedGuided = scopedCards.filter((c) => {
+              const searchedGuidedRaw = scopedCards.filter((c) => {
                 if (!guidedSearchQ.trim()) return true;
                 const d = batchDraftEdits[c.SKU] || c;
                 return `${c.SKU} ${c._BatchName || ''} ${d.Set} ${d.Subset_Parallel} ${d.Card_Number} ${d.Player} ${d.Team} ${c.OCR_Signals}`.toLowerCase().includes(guidedSearchQ.toLowerCase());
               });
+              const searchedGuided = guidedStacksViewMode === 'stacks'
+                ? collapseBatchCardsIntoStacks(searchedGuidedRaw, gStacksIndex, currentBatchObj.batchName)
+                : searchedGuidedRaw;
               const gTotalPages = Math.max(1, Math.ceil(searchedGuided.length / guidedPageSize));
               const gSafePage = Math.min(guidedPage, gTotalPages);
               const gSlice = searchedGuided.slice((gSafePage - 1) * guidedPageSize, gSafePage * guidedPageSize);
@@ -29723,23 +31371,98 @@ function App() {
                         >
                           🛡️ Multifeeds ({quarantinedMultifeeds.length})
                         </button>
+                        <div className="inline-flex items-center rounded-xl bg-slate-900 border border-slate-700 p-0.5">
+                          <button
+                            type="button"
+                            onClick={() => { setGuidedStacksViewMode('stacks'); setGuidedPage(1); }}
+                            className={`px-2 py-0.5 rounded-lg text-[11px] font-bold transition ${
+                              guidedStacksViewMode === 'stacks' ? 'bg-indigo-600 text-white shadow' : 'text-slate-300 hover:text-white'
+                            }`}
+                          >
+                            📚 Stacks{gMultiStackCount > 0 ? ` (${gMultiStackCount})` : ''}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => { setGuidedStacksViewMode('flat'); setGuidedPage(1); }}
+                            className={`px-2 py-0.5 rounded-lg text-[11px] font-bold transition ${
+                              guidedStacksViewMode === 'flat' ? 'bg-sky-600 text-white shadow' : 'text-slate-300 hover:text-white'
+                            }`}
+                          >
+                            📄 Flat SKUs
+                          </button>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setGuidedScopeMode((prev) => (prev === 'unknowns_only' ? 'selected_or_flagged' : 'unknowns_only'));
+                            setGuidedPage(1);
+                          }}
+                          className={`px-2.5 py-1 rounded-xl border font-bold text-xs transition ${
+                            guidedScopeMode === 'unknowns_only'
+                              ? 'bg-amber-600 border-amber-400 text-white shadow'
+                              : unknownGuidedCount > 0
+                              ? 'bg-amber-950/90 hover:bg-amber-800 border-amber-500/80 text-amber-200'
+                              : 'bg-slate-900 hover:bg-slate-800 border-slate-700 text-slate-400'
+                          }`}
+                        >
+                          ❓ Unknowns ({unknownGuidedCount})
+                        </button>
+                        {unknownGuidedCount > 0 && (
+                          <button
+                            type="button"
+                            disabled={Boolean(cardSightBusyKey)}
+                            onClick={() =>
+                              executeCardSightIdentify(
+                                gIsAll ? '__ALL__' : currentBatchObj.batchName,
+                                gIsAll ? unknownGuidedCards : unknownGuidedCards.map((x) => x.SKU)
+                              )
+                            }
+                            className="px-2.5 py-1 rounded-xl bg-amber-600/95 hover:bg-amber-500 disabled:opacity-50 border border-amber-400/80 text-white font-bold text-xs shadow"
+                          >
+                            {cardSightBusyKey ? '⏳ CardSight Running...' : `🔍 CardSight All Unknowns (${unknownGuidedCount})`}
+                          </button>
+                        )}
                       </div>
                       <GuidedBulkConfirmButton
                         dirtyCount={dirtyGuidedSkus.length}
                         sliceCount={gSlice.length}
                         onClickAction={() => {
                           const isBulkConfirmOnly = dirtyGuidedSkus.length === 0;
+                          const shouldBulkSyncStacks = guidedStacksViewMode === 'stacks';
                           const groupedUpd = {};
                           const targetCards = dirtyGuidedSkus.length > 0
                             ? dirtyGuidedSkus.map((sku) => {
                                 const baseC = gPool.find((x) => x.SKU === sku) || {};
-                                const { _reviewTouched, Subset: _ignSub, Parallel: _ignPar, ...cleanDraft } = batchDraftEdits[sku] || {};
+                                const { _reviewTouched, Subset: _ignSub, Parallel: _ignPar, _applyToStack: _ignAp, _stackInfo: _ignSt, ...cleanDraft } = batchDraftEdits[sku] || {};
                                 const explicitFlagTrue = Boolean(_reviewTouched) && String(cleanDraft.Needs_Review || '').toLowerCase() === 'true';
                                 const finalSub = String(cleanDraft.Subset_Parallel || baseC.Subset_Parallel || 'Base').trim() || 'Base';
                                 const finalPr = cleanDraft.Print_Run !== undefined ? String(cleanDraft.Print_Run) : String(baseC.Print_Run ?? '');
-                                return { ...baseC, ...cleanDraft, SKU: sku, Subset_Parallel: finalSub, Print_Run: finalPr, Needs_Review: explicitFlagTrue ? 'True' : 'False', Manual_Override: finalSub };
+                                const stInfo = gStacksIndex.getForCard(baseC, baseC._BatchName || currentBatchObj.batchName);
+                                const rowStackSync = Boolean(shouldBulkSyncStacks && stInfo?.isMultiStack);
+                                return {
+                                  ...baseC,
+                                  ...cleanDraft,
+                                  SKU: sku,
+                                  Subset_Parallel: finalSub,
+                                  Print_Run: finalPr,
+                                  Needs_Review: explicitFlagTrue ? 'True' : 'False',
+                                  Manual_Override: finalSub,
+                                  apply_to_stack: rowStackSync,
+                                  applyToStack: rowStackSync,
+                                };
                               })
-                            : gSlice.map((c) => ({ ...c, SKU: c.SKU, Needs_Review: 'False' }));
+                            : gSlice.map((c) => {
+                                const { _stackInfo: _ignSt, ...cleanC } = c;
+                                const stInfo = c._stackInfo || gStacksIndex.getForCard(c, c._BatchName || currentBatchObj.batchName);
+                                const rowStackSync = Boolean(shouldBulkSyncStacks && stInfo?.isMultiStack);
+                                return {
+                                  ...cleanC,
+                                  SKU: c.SKU,
+                                  Needs_Review: 'False',
+                                  apply_to_stack: rowStackSync,
+                                  applyToStack: rowStackSync,
+                                };
+                              });
                           targetCards.forEach((tc) => {
                             const bn = tc._BatchName || currentBatchObj.batchName;
                             if (!groupedUpd[bn]) groupedUpd[bn] = [];
@@ -29749,7 +31472,13 @@ function App() {
                             Object.entries(groupedUpd).map(([bn, cardsArr]) =>
                               fetch(`${NODE_API_BASE}/batches/update`, {
                                 method: 'POST', headers: { 'Content-Type': 'application/json' },
-                                body: JSON.stringify({ batchName: bn, cards: cardsArr, confirmOnly: isBulkConfirmOnly }),
+                                body: JSON.stringify({
+                                  batchName: bn,
+                                  cards: cardsArr,
+                                  confirmOnly: isBulkConfirmOnly,
+                                  apply_to_stack: shouldBulkSyncStacks,
+                                  applyToStack: shouldBulkSyncStacks,
+                                }),
                               }).then((r) => r.json().then((res) => ({ bn, res, cardsArr })))
                             )
                           ).then((results) => {
@@ -29792,6 +31521,7 @@ function App() {
                     <div className="grid grid-cols-1 md:grid-cols-6 gap-2">
                       <select value={guidedScopeMode} onChange={(e) => { setGuidedScopeMode(e.target.value); setGuidedPage(1); }} className="md:col-span-2 bg-slate-950 border border-slate-700 rounded-xl px-2.5 py-1.5 text-xs">
                         <option value="selected_or_flagged">Selected / Flagged Cards ({gDefaultScope.length})</option>
+                        <option value="unknowns_only">❓ Unknown Set / Card Only ({unknownGuidedCount})</option>
                         <option value="non_base_only">✨ Non-Base / Parallels Only ({nonBaseCountAll})</option>
                         <option value="below_190">All Cards Below OCR 185 ({gPool.filter((c) => safeNum(c.OCR_Confidence, 0) < 185).length})</option>
                         <option value="all_batch">All Cards in View ({gPool.length})</option>
@@ -29815,6 +31545,8 @@ function App() {
 
                   {gSlice.map((card) => {
                     const cBatch = card._BatchName || currentBatchObj.batchName;
+                    const cardStackInfo = card._stackInfo || gStacksIndex.getForCard(card, cBatch);
+                    const cardCandStacks = gStacksIndex.candidateStacksByBatch.get(cBatch) || [];
                     return (
                       <GuidedReviewCardItem
                         key={`${cBatch}-${card.SKU}`}
@@ -29826,6 +31558,13 @@ function App() {
                         dynamicSets={dynamicSetsNewestFirst}
                         externalImgBust={batchImgBust}
                         isReprocessingExternal={Boolean(reprocessingBatchSkus[card.SKU])}
+                        stackInfo={cardStackInfo}
+                        candidateStacks={cardCandStacks}
+                        onKickOutMember={executeKickOutStackMember}
+                        onMergeIntoStack={executeMergeBatchStack}
+                        onCardSightIdentify={executeCardSightIdentify}
+                        stackBusyBySku={stackBusyBySku}
+                        cardSightBusyKey={cardSightBusyKey}
                         onDraftChange={(updater) =>
                           setBatchDraftEdits((p) => {
                             const prevDraft = p[card.SKU] || card;
@@ -29847,16 +31586,30 @@ function App() {
                         })}
                         onOpenDeepDive={(skuVal) => {
                           const foundI = searchedGuided.findIndex((x) => x.SKU === skuVal);
-                          setDeepDiveIdx(foundI >= 0 ? foundI : 0);
+                          if (foundI >= 0) {
+                            setDeepDiveIdx(foundI);
+                          } else {
+                            setGuidedScopeMode('all_batch');
+                            const poolI = gPool.findIndex((x) => x.SKU === skuVal);
+                            setDeepDiveIdx(poolI >= 0 ? poolI : 0);
+                          }
                           openHiddenPage('batch_deep_dive');
                         }}
-                        onRotateSide={(fileName, degrees = 90) =>
+                        onRotateSide={(fileName, degrees = 90, rotOpts = {}) =>
                           fetch(`${NODE_API_BASE}/batches/rotate-image`, {
                             method: 'POST', headers: { 'Content-Type': 'application/json' },
-                            body: JSON.stringify({ batchName: cBatch, fileName, degrees }),
+                            body: JSON.stringify({
+                              batchName: cBatch,
+                              sku: card.SKU,
+                              fileName,
+                              degrees,
+                              apply_to_stack: Boolean(rotOpts?.applyToStack),
+                              applyToStack: Boolean(rotOpts?.applyToStack),
+                            }),
                           }).then((r) => r.json()).then((res) => {
                             if (res?.success) {
-                              pushNotification('Image Rotated', `Rotated ${fileName} ${formatRotateDegreesLabel(degrees)}.`, 'Batch', 'info', { toastOnly: true });
+                              if (rotOpts?.applyToStack) loadBatchesFromDisk(activeBatchName || cBatch);
+                              pushNotification('Image Rotated', `Rotated ${fileName} ${formatRotateDegreesLabel(degrees)}${rotOpts?.applyToStack ? ' (synced stack)' : ''}.`, 'Batch', 'info', { toastOnly: true });
                               return true;
                             }
                             pushNotification('Rotate Failed', res?.error || 'Unable to rotate image.', 'Batch', 'error');
@@ -29866,10 +31619,16 @@ function App() {
                             return false;
                           })
                         }
-                        onSwapFB={(reidentify = false) =>
+                        onSwapFB={(reidentify = false, swapOpts = {}) =>
                           fetch(`${NODE_API_BASE}/batches/swap-fb`, {
                             method: 'POST', headers: { 'Content-Type': 'application/json' },
-                            body: JSON.stringify({ batchName: cBatch, sku: card.SKU, reidentify: Boolean(reidentify) }),
+                            body: JSON.stringify({
+                              batchName: cBatch,
+                              sku: card.SKU,
+                              reidentify: Boolean(reidentify),
+                              apply_to_stack: Boolean(swapOpts?.applyToStack),
+                              applyToStack: Boolean(swapOpts?.applyToStack),
+                            }),
                           }).then((r) => r.json()).then((res) => {
                             if (res?.success) {
                               if (res.card) {
@@ -29909,12 +31668,20 @@ function App() {
                         }
                         onSaveOne={(singleUpdate, opts = {}) => {
                           const isConfirmOnly = Boolean(opts?.confirmOnly);
+                          const applyToStack = Boolean(opts?.applyToStack ?? singleUpdate?.applyToStack ?? singleUpdate?.apply_to_stack);
+                          const { _stackInfo: _ignSt, ...cleanSingle } = singleUpdate || {};
                           return fetch(`${NODE_API_BASE}/batches/update`, {
                             method: 'POST', headers: { 'Content-Type': 'application/json' },
-                            body: JSON.stringify({ batchName: cBatch, cards: [singleUpdate], confirmOnly: isConfirmOnly }),
+                            body: JSON.stringify({
+                              batchName: cBatch,
+                              cards: [{ ...cleanSingle, apply_to_stack: applyToStack, applyToStack }],
+                              confirmOnly: isConfirmOnly,
+                              apply_to_stack: applyToStack,
+                              applyToStack,
+                            }),
                           }).then((r) => r.json()).then((res) => {
                             if (res?.success) {
-                              markBatchCardsRecentlySaved(cBatch, [singleUpdate]);
+                              markBatchCardsRecentlySaved(cBatch, [cleanSingle]);
                               setBatchDraftEdits((prev) => {
                                 const copy = { ...prev };
                                 delete copy[card.SKU];
@@ -29925,9 +31692,9 @@ function App() {
                               }
                               loadBatchesFromDisk(activeBatchName || cBatch);
                               if (isConfirmOnly) {
-                                pushNotification(`✅ Confirmed Correct (SKU ${card.SKU})`, `Verified ${singleUpdate.Set} ${singleUpdate.Card_Number} ${singleUpdate.Player} [${singleUpdate.Subset_Parallel}].`, 'Batch', 'success', { toastOnly: true });
+                                pushNotification(`✅ Confirmed Correct (SKU ${card.SKU})`, `Verified ${cleanSingle.Set} ${cleanSingle.Card_Number} ${cleanSingle.Player} [${cleanSingle.Subset_Parallel}]${applyToStack ? ' across stack' : ''}.`, 'Batch', 'success', { toastOnly: true });
                               } else {
-                                pushNotification(`Saved SKU ${card.SKU}`, `${singleUpdate.Set} ${singleUpdate.Card_Number} ${singleUpdate.Player} [${singleUpdate.Subset_Parallel}] (${res.renamedCount || 0} renamed).`, 'Batch', 'success', { toastOnly: true });
+                                pushNotification(`Saved SKU ${card.SKU}`, `${cleanSingle.Set} ${cleanSingle.Card_Number} ${cleanSingle.Player} [${cleanSingle.Subset_Parallel}] (${res.renamedCount || 0} renamed${applyToStack ? ', stack synced' : ''}).`, 'Batch', 'success', { toastOnly: true });
                               }
                               return true;
                             } else {
@@ -29961,8 +31728,100 @@ function App() {
               );
             })()}
 
-            {/* 3. INVENTORY */}
-            {activePage === 'inventory' && (
+            {/* 3. UNIFIED INVENTORY (CARD STACKS THREADS + FLAT SKUS) */}
+            {activePage === 'inventory' && (() => {
+              const dirtyClKeys = Object.keys(cardLevelEdits);
+              const updateUnifiedCardLevelInline = (cardKey, field, val) => {
+                if (!cardKey) return;
+                const baseR = cardLevelRows.find((x) => x.Card_Key === cardKey) || {};
+                setCardLevelEdits((prev) => ({
+                  ...prev,
+                  [cardKey]: { ...baseR, ...(prev[cardKey] || {}), [field]: val },
+                }));
+              };
+              const commitUnifiedCardLevelUpdates = (reallocate = false) => {
+                const updates = dirtyClKeys.map((ck) => cardLevelEdits[ck]);
+                fetch(`${NODE_API_BASE}/inventory/card-level/update`, {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({ updates, reallocateHoldTags: reallocate }),
+                })
+                  .then((r) => r.json())
+                  .then((res) => {
+                    if (res?.success) {
+                      if (Array.isArray(res.cardLevelRows)) setCardLevelRows(res.cardLevelRows);
+                      if (Array.isArray(res.inventoryRows)) setInventory(res.inventoryRows);
+                      setCardLevelEdits({});
+                      pushNotification(
+                        reallocate ? 'Card Stacks Saved & PC Allocated' : 'Card Stack Edits Saved',
+                        `Updated ${res.updatedCards || updates.length} unique card(s) across ${res.updatedSkus || 0} physical SKU(s).`,
+                        'Inventory',
+                        'success',
+                        { toastOnly: true }
+                      );
+                    }
+                  })
+                  .catch((e) => pushNotification('Card-Level Save Error', e.message, 'Inventory', 'error'));
+              };
+
+              const renderInventoryPrintLabelControl = (card) => {
+                const plVal = resolveCardPrintLabel(card);
+                const isGraded = isCardGradedRow(card);
+                const setCardPl = (nextVal) => {
+                  fetch(`${NODE_API_BASE}/labels/set-print-label`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ print_label: nextVal, skus: [card.SKU] }),
+                  })
+                    .then((r) => r.json())
+                    .then((res) => {
+                      if (res?.success && Array.isArray(res.rows)) {
+                        setInventory(res.rows);
+                        pushNotification(
+                          `SKU ${card.SKU}: Print Label = ${res.print_label || nextVal}`,
+                          isGraded && nextVal === 'Yes' ? 'Graded slabs stay Print Label = No.' : `Updated Print Label to ${res.print_label || nextVal}.`,
+                          'Labels',
+                          'info',
+                          { toastOnly: true }
+                        );
+                      } else {
+                        pushNotification('Print Label Error', res?.error || 'Could not update Print Label.', 'Labels', 'error');
+                      }
+                    })
+                    .catch((e) => pushNotification('Print Label Error', e?.message || 'Request failed.', 'Labels', 'error'));
+                };
+                return (
+                  <div className="inline-flex items-center gap-1">
+                    <button
+                      type="button"
+                      disabled={isGraded}
+                      onClick={() => setCardPl('Yes')}
+                      title={isGraded ? 'Graded slab — Print Label stays No' : `Set SKU ${card.SKU} Print Label = Yes`}
+                      className={`px-1.5 py-0.5 rounded font-bold border transition ${
+                        plVal === 'Yes'
+                          ? 'bg-emerald-600 border-emerald-400 text-white shadow-sm'
+                          : 'bg-slate-950 border-slate-700 text-slate-400 hover:text-emerald-300 disabled:opacity-35'
+                      }`}
+                    >
+                      [Yes]
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setCardPl('No')}
+                      title={`Set SKU ${card.SKU} Print Label = No`}
+                      className={`px-1.5 py-0.5 rounded font-bold border transition ${
+                        plVal === 'No'
+                          ? 'bg-amber-800/90 border-amber-500 text-amber-100 shadow-sm'
+                          : 'bg-slate-950 border-slate-700 text-slate-400 hover:text-amber-300'
+                      }`}
+                    >
+                      [No]
+                    </button>
+                  </div>
+                );
+              };
+
+              return (
               <div className="flex-1 flex flex-col gap-3 min-h-0">
                 {invDrilldownBanner && (
                   <div className="px-3.5 py-2 rounded-xl bg-cyan-950/75 border border-cyan-500/60 flex flex-wrap items-center justify-between gap-2 text-xs shrink-0 shadow">
@@ -29981,6 +31840,7 @@ function App() {
                         setInvHoldFilter('All Hold Tags');
                         setInvStatusFilter('All Statuses');
                         setInvPrintLabelFilter('All');
+                        setInvDuplicatesOnly(false);
                         setInvPage(1);
                       }}
                       className="px-2.5 py-1 rounded-lg bg-slate-900/90 hover:bg-slate-800 border border-cyan-400/50 text-cyan-200 font-bold text-[11px]"
@@ -29990,9 +31850,40 @@ function App() {
                   </div>
                 )}
                 <div className="flex flex-wrap items-center justify-between gap-2 shrink-0">
-                  <h2 className="text-sm font-bold text-white">
-                    🗂️ Master Inventory ({filteredInventory.length.toLocaleString()} / {inventory.length.toLocaleString()} SKUs)
-                  </h2>
+                  <div className="flex flex-wrap items-center gap-2.5">
+                    <h2 className="text-sm font-bold text-white">
+                      🗂️ Unified Inventory ({groupedInventoryStacks.length.toLocaleString()} Designs • {filteredInventory.length.toLocaleString()} / {inventory.length.toLocaleString()} SKUs)
+                    </h2>
+                    <div
+                      data-testid="inventory-view-toggle"
+                      className="inline-flex items-center rounded-xl bg-slate-950 border border-slate-700 p-0.5 shadow-inner"
+                    >
+                      <button
+                        type="button"
+                        onClick={() => { setInvViewMode('stacks'); setInvPage(1); }}
+                        className={`px-3 py-1 rounded-lg text-xs font-bold transition flex items-center gap-1.5 ${
+                          invViewMode === 'stacks'
+                            ? 'bg-indigo-600 text-white shadow'
+                            : 'text-slate-300 hover:text-white'
+                        }`}
+                      >
+                        <span>📚 Card Stacks</span>
+                        <span className="font-mono text-[10.5px] opacity-90">({groupedInventoryStacks.length.toLocaleString()})</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => { setInvViewMode('flat'); setInvPage(1); }}
+                        className={`px-3 py-1 rounded-lg text-xs font-bold transition flex items-center gap-1.5 ${
+                          invViewMode === 'flat'
+                            ? 'bg-sky-600 text-white shadow'
+                            : 'text-slate-300 hover:text-white'
+                        }`}
+                      >
+                        <span>📄 Flat SKUs</span>
+                        <span className="font-mono text-[10.5px] opacity-90">({filteredInventory.length.toLocaleString()})</span>
+                      </button>
+                    </div>
+                  </div>
                   <div className="flex flex-wrap items-center gap-2">
                     <button onClick={() => setSelectedInvSkus(inventory.map((c) => c.SKU))} className="px-2.5 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs font-semibold">☑️ Select All ({inventory.length})</button>
                     <button onClick={() => setSelectedInvSkus(filteredInventory.map((c) => c.SKU))} className="px-2.5 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs font-semibold">☑️ Select Filtered ({filteredInventory.length})</button>
@@ -30122,17 +32013,32 @@ function App() {
                         💾 Save Inline Edits
                       </button>
                     )}
-                      <button onClick={() => triggerJob('ingest_inventory', `Re-Grade All Inventory (${inventory.length})`, 'regrade_inventory')} className="px-2.5 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs">🔄 Re-Grade All</button>
-                      <InventoryToolbarExtraControls
-                        selectedInvSkus={selectedInvSkus}
-                        inventory={inventory}
-                        setInventory={setInventory}
-                        refreshAllHubData={refreshAllHubData}
-                        loadBatchesFromDisk={loadBatchesFromDisk}
-                        triggerJob={triggerJob}
-                        pushNotification={pushNotification}
-                        skin={skin}
-                      />
+                    {dirtyClKeys.length > 0 && (
+                      <button onClick={() => commitUnifiedCardLevelUpdates(false)} className="px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xs animate-pulse">
+                        💾 Save Stack Edits ({dirtyClKeys.length})
+                      </button>
+                    )}
+                    {invViewMode === 'stacks' && (
+                      <button
+                        type="button"
+                        onClick={() => commitUnifiedCardLevelUpdates(true)}
+                        title="Allocate best-grade physical copies to PC Retain Qty and mark surplus copies For Sale"
+                        className="px-2.5 py-1.5 rounded-xl bg-indigo-950/85 hover:bg-indigo-800 border border-indigo-600/80 text-indigo-200 font-bold text-xs"
+                      >
+                        ⚡ {dirtyClKeys.length > 0 ? 'Save & ' : ''}Auto-Allocate PC vs. Sale
+                      </button>
+                    )}
+                    <button onClick={() => triggerJob('ingest_inventory', `Re-Grade All Inventory (${inventory.length})`, 'regrade_inventory')} className="px-2.5 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs">🔄 Re-Grade All</button>
+                    <InventoryToolbarExtraControls
+                      selectedInvSkus={selectedInvSkus}
+                      inventory={inventory}
+                      setInventory={setInventory}
+                      refreshAllHubData={refreshAllHubData}
+                      loadBatchesFromDisk={loadBatchesFromDisk}
+                      triggerJob={triggerJob}
+                      pushNotification={pushNotification}
+                      skin={skin}
+                    />
                   </div>
                 </div>
 
@@ -30200,18 +32106,18 @@ function App() {
 
                 <div className={`space-y-2 ${skin.cardBg} border ${skin.border} p-3 rounded-2xl shrink-0`}>
                   <div className="grid grid-cols-1 md:grid-cols-5 gap-2.5">
-                    <select value={invSetFilter} onChange={(e) => setInvSetFilter(e.target.value)} className="bg-slate-950 border border-slate-700 rounded-xl px-2.5 py-1.5 text-xs">
+                    <select value={invSetFilter} onChange={(e) => { setInvSetFilter(e.target.value); setInvPage(1); }} className="bg-slate-950 border border-slate-700 rounded-xl px-2.5 py-1.5 text-xs">
                       <option>All Sets</option>
                       {ownedSetsNewestFirst.map((s) => <option key={s}>{s}</option>)}
                     </select>
-                    <select value={invHoldFilter} onChange={(e) => setInvHoldFilter(e.target.value)} className="bg-slate-950 border border-slate-700 rounded-xl px-2.5 py-1.5 text-xs">
+                    <select value={invHoldFilter} onChange={(e) => { setInvHoldFilter(e.target.value); setInvPage(1); }} className="bg-slate-950 border border-slate-700 rounded-xl px-2.5 py-1.5 text-xs">
                       <option>All Hold Tags</option><option>For Sale</option><option>Make Me an Offer</option><option>Personal Collection (PC)</option>
                     </select>
-                    <select value={invStatusFilter} onChange={(e) => setInvStatusFilter(e.target.value)} className="bg-slate-950 border border-slate-700 rounded-xl px-2.5 py-1.5 text-xs">
+                    <select value={invStatusFilter} onChange={(e) => { setInvStatusFilter(e.target.value); setInvPage(1); }} className="bg-slate-950 border border-slate-700 rounded-xl px-2.5 py-1.5 text-xs">
                       <option>All Statuses</option><option>In Stock</option><option>Listed</option><option>Grading</option><option>Sold</option><option>PC / Hold</option>
                     </select>
-                    <input value={invSearch} onChange={(e) => setInvSearch(e.target.value)} placeholder="Search SKU, Player, Card #, Subset, Team..." className="bg-slate-950 border border-slate-700 rounded-xl px-3 py-1.5 text-xs" />
-                    <button onClick={() => { setInvSetFilter('All Sets'); setInvHoldFilter('All Hold Tags'); setInvStatusFilter('All Statuses'); setInvPrintLabelFilter('All'); setInvSearch(''); }} className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs text-slate-300 font-semibold">
+                    <input value={invSearch} onChange={(e) => { setInvSearch(e.target.value); setInvPage(1); }} placeholder="Search SKU, Player, Card #, Subset, Team..." className="bg-slate-950 border border-slate-700 rounded-xl px-3 py-1.5 text-xs" />
+                    <button onClick={() => { setInvSetFilter('All Sets'); setInvHoldFilter('All Hold Tags'); setInvStatusFilter('All Statuses'); setInvPrintLabelFilter('All'); setInvDuplicatesOnly(false); setInvSearch(''); setInvPage(1); }} className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs text-slate-300 font-semibold">
                       🧹 Clear Filters
                     </button>
                   </div>
@@ -30239,189 +32145,560 @@ function App() {
                         {chip.label}
                       </button>
                     ))}
-                    <button
-                      type="button"
-                      onClick={invCols.resetAllColumns}
-                      title="Reset inventory table column widths to defaults"
-                      className="ml-auto px-2.5 py-0.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-[10.5px] font-semibold text-slate-300"
-                    >
-                      ↔ Reset Widths
-                    </button>
+                    {invViewMode === 'stacks' && (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => { setInvDuplicatesOnly((v) => !v); setInvPage(1); }}
+                          className={`ml-2 px-2.5 py-0.5 rounded-full border font-bold transition ${
+                            invDuplicatesOnly
+                              ? 'bg-indigo-600 border-indigo-400 text-white shadow'
+                              : 'bg-slate-950 border-slate-700 text-indigo-200 hover:border-indigo-500'
+                          }`}
+                        >
+                          📚 ×2+ Copies Only ({groupedInventoryStacksAll.filter((g) => g.qty >= 2).length.toLocaleString()})
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const nextMap = {};
+                            pagedInventoryStacks.forEach((g) => { nextMap[g.stackKey] = true; });
+                            setExpandedInvStacks(nextMap);
+                          }}
+                          className="px-2 py-0.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-[10.5px] font-semibold text-slate-300"
+                        >
+                          ⊞ Expand Page
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setExpandedInvStacks({})}
+                          className="px-2 py-0.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-[10.5px] font-semibold text-slate-300"
+                        >
+                          ⊟ Collapse All
+                        </button>
+                      </>
+                    )}
+                    {invViewMode === 'flat' && (
+                      <button
+                        type="button"
+                        onClick={invCols.resetAllColumns}
+                        title="Reset inventory table column widths to defaults"
+                        className="ml-auto px-2.5 py-0.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-[10.5px] font-semibold text-slate-300"
+                      >
+                        ↔ Reset Widths
+                      </button>
+                    )}
                   </div>
                 </div>
 
-                <div className="flex-1 min-h-0 overflow-auto border border-slate-800 rounded-2xl bg-slate-900/60">
-                  <table
-                    className="text-left text-xs whitespace-nowrap"
-                    style={{
-                      tableLayout: 'fixed',
-                      width: `${Object.values(invCols.widths).reduce((acc, w) => acc + w, 0)}px`,
-                      minWidth: '100%',
-                    }}
-                  >
-                    <thead className="bg-slate-950 text-slate-400 border-b border-slate-800 sticky top-0 z-10">
-                      <tr>
-                        <ResizableTh colKey="sel" widths={invCols.widths} onStartResize={invCols.startResize} onResetCol={invCols.resetColumn} className="p-2">Sel</ResizableTh>
-                        <ResizableTh colKey="sku" widths={invCols.widths} onStartResize={invCols.startResize} onResetCol={invCols.resetColumn} className="p-2">SKU</ResizableTh>
-                        <ResizableTh colKey="status" widths={invCols.widths} onStartResize={invCols.startResize} onResetCol={invCols.resetColumn} className="p-2">Status</ResizableTh>
-                        <ResizableTh colKey="hold" widths={invCols.widths} onStartResize={invCols.startResize} onResetCol={invCols.resetColumn} className="p-2">Hold Tag</ResizableTh>
-                        <ResizableTh colKey="set" widths={invCols.widths} onStartResize={invCols.startResize} onResetCol={invCols.resetColumn} className="p-2">Set</ResizableTh>
-                        <ResizableTh colKey="subset" widths={invCols.widths} onStartResize={invCols.startResize} onResetCol={invCols.resetColumn} className="p-2">Subset</ResizableTh>
-                        <ResizableTh colKey="card_num" widths={invCols.widths} onStartResize={invCols.startResize} onResetCol={invCols.resetColumn} className="p-2">Card #</ResizableTh>
-                        <ResizableTh colKey="player" widths={invCols.widths} onStartResize={invCols.startResize} onResetCol={invCols.resetColumn} className="p-2">Player</ResizableTh>
-                        <ResizableTh colKey="team" widths={invCols.widths} onStartResize={invCols.startResize} onResetCol={invCols.resetColumn} className="p-2">Team</ResizableTh>
-                        <ResizableTh colKey="print_run" widths={invCols.widths} onStartResize={invCols.startResize} onResetCol={invCols.resetColumn} className="p-2">Print Run</ResizableTh>
-                        <ResizableTh colKey="attrs" widths={invCols.widths} onStartResize={invCols.startResize} onResetCol={invCols.resetColumn} className="p-2">Attributes</ResizableTh>
-                        <ResizableTh colKey="copy" widths={invCols.widths} onStartResize={invCols.startResize} onResetCol={invCols.resetColumn} className="p-2">Copy</ResizableTh>
-                        <ResizableTh colKey="centering" widths={invCols.widths} onStartResize={invCols.startResize} onResetCol={invCols.resetColumn} className="p-2">Centering</ResizableTh>
-                        <ResizableTh colKey="grade" widths={invCols.widths} onStartResize={invCols.startResize} onResetCol={invCols.resetColumn} className="p-2">PSA / BGS</ResizableTh>
-                        <ResizableTh colKey="raw" widths={invCols.widths} onStartResize={invCols.startResize} onResetCol={invCols.resetColumn} className="p-2">Raw ($)</ResizableTh>
-                        <ResizableTh colKey="min" widths={invCols.widths} onStartResize={invCols.startResize} onResetCol={invCols.resetColumn} className="p-2">Min ($)</ResizableTh>
-                        <ResizableTh colKey="sale" widths={invCols.widths} onStartResize={invCols.startResize} onResetCol={invCols.resetColumn} className="p-2">Sale Price ($)</ResizableTh>
-                        <ResizableTh colKey="action" widths={invCols.widths} onStartResize={invCols.startResize} onResetCol={invCols.resetColumn} className="p-2">Action</ResizableTh>
-                        <ResizableTh colKey="print_label" widths={invCols.widths} onStartResize={invCols.startResize} onResetCol={invCols.resetColumn} className="p-2">Print Label</ResizableTh>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-slate-800/70">
-                      {pagedInventoryRows.map((card) => {
-                        const isSel = selectedInvSkuSet.has(card.SKU);
-                        return (
-                          <tr key={card.SKU} className={isSel ? 'bg-cyan-950/35' : 'hover:bg-slate-800/40'}>
-                            <td className="p-1.5"><input type="checkbox" checked={isSel} onChange={() => setSelectedInvSkus((p) => (p.includes(card.SKU) ? p.filter((x) => x !== card.SKU) : [...p, card.SKU]))} /></td>
-                            <td className="p-1.5 font-mono text-sky-400 font-bold">
-                              <div className="inline-flex items-center gap-1.5">
-                                <span className="cursor-pointer hover:underline" onClick={() => openInventoryEditorForSkus([card.SKU])}>{card.SKU}</span>
-                                <button
-                                  type="button"
-                                  onClick={(e) => { e.stopPropagation(); openEditSkuModalForCard(card); }}
-                                  title={`Edit or swap SKU ${card.SKU}`}
-                                  className="px-1.5 py-0.5 rounded bg-slate-800/90 hover:bg-cyan-900 border border-slate-700 hover:border-cyan-500/70 text-[10px] text-cyan-300 font-semibold"
+                {invViewMode === 'stacks' ? (
+                  <>
+                    <div className="flex-1 min-h-0 overflow-auto border border-slate-800 rounded-2xl bg-slate-900/60">
+                      <table className="w-full text-left text-xs whitespace-nowrap">
+                        <thead className="bg-slate-950 text-slate-400 border-b border-slate-800 sticky top-0 z-10">
+                          <tr>
+                            <th className="p-2 w-10">Sel</th>
+                            <th className="p-2 w-24">Qty</th>
+                            <th className="p-2">Set</th>
+                            <th className="p-2">Subset / Parallel</th>
+                            <th className="p-2">Card #</th>
+                            <th className="p-2">Player</th>
+                            <th className="p-2">Team</th>
+                            <th className="p-2">SKU Range / Summary</th>
+                            <th className="p-2">Top PSA / BGS</th>
+                            <th className="p-2">Status &amp; Hold Summary</th>
+                            <th className="p-2">Pricing &amp; Valuation</th>
+                            <th className="p-2 text-right">Actions</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-800/70">
+                          {pagedInventoryStacks.map((grp) => {
+                            const isExp = Boolean(expandedInvStacks[grp.stackKey]);
+                            const memberSkus = grp.members.map((m) => m.SKU);
+                            const allSelected = memberSkus.length > 0 && memberSkus.every((sk) => selectedInvSkuSet.has(sk));
+                            const someSelected = !allSelected && memberSkus.some((sk) => selectedInvSkuSet.has(sk));
+                            const clCardKey = grp.clRow?.Card_Key || '';
+                            const isClDirty = Boolean(clCardKey && cardLevelEdits[clCardKey]);
+
+                            return (
+                              <React.Fragment key={grp.stackKey}>
+                                <tr
+                                  onClick={() => toggleExpandedInvStack(grp.stackKey)}
+                                  className={`cursor-pointer transition ${
+                                    isClDirty
+                                      ? 'bg-amber-950/30 hover:bg-amber-950/40'
+                                      : allSelected || someSelected
+                                      ? 'bg-cyan-950/30 hover:bg-cyan-950/45'
+                                      : isExp
+                                      ? 'bg-indigo-950/25 hover:bg-indigo-950/35'
+                                      : 'hover:bg-slate-800/45'
+                                  }`}
                                 >
-                                  ⇄ SKU
-                                </button>
-                              </div>
-                            </td>
-                            <td className="p-1.5">
-                              <select value={card.Status || 'In Stock'} onChange={(e) => updateInventoryRowInline(card.SKU, 'Status', e.target.value)} className="bg-slate-950 border border-slate-800 rounded px-1.5 py-0.5 text-[11px]">
-                                <option>In Stock</option><option>Listed</option><option>Grading</option><option>Sold</option><option>PC / Hold</option>
-                              </select>
-                            </td>
-                            <td className="p-1.5">
-                              <select value={card.Hold_Tag || 'For Sale'} onChange={(e) => updateInventoryRowInline(card.SKU, 'Hold_Tag', e.target.value)} className="bg-slate-950 border border-slate-800 rounded px-1.5 py-0.5 text-[11px]">
-                                <option>For Sale</option><option>Make Me an Offer</option><option>Personal Collection (PC)</option>
-                              </select>
-                            </td>
-                            <td className="p-1.5 overflow-hidden"><input value={card.Set || ''} onChange={(e) => updateInventoryRowInline(card.SKU, 'Set', e.target.value)} className="w-full bg-transparent hover:bg-slate-950 border border-transparent focus:border-slate-700 rounded px-1 py-0.5" /></td>
-                            <td className="p-1.5 overflow-hidden"><input value={card.Subset || ''} onChange={(e) => updateInventoryRowInline(card.SKU, 'Subset', e.target.value)} className="w-full bg-transparent hover:bg-slate-950 border border-transparent focus:border-slate-700 rounded px-1 py-0.5 font-semibold text-white" /></td>
-                            <td className="p-1.5 overflow-hidden"><input value={card['Card Number'] || ''} onChange={(e) => updateInventoryRowInline(card.SKU, 'Card Number', e.target.value)} className="w-full bg-transparent hover:bg-slate-950 border border-transparent focus:border-slate-700 rounded px-1 py-0.5 font-mono" /></td>
-                            <td className="p-1.5 overflow-hidden"><input value={card.Player || ''} onChange={(e) => updateInventoryRowInline(card.SKU, 'Player', e.target.value)} className="w-full bg-transparent hover:bg-slate-950 border border-transparent focus:border-slate-700 rounded px-1 py-0.5 font-bold text-white" /></td>
-                            <td className="p-1.5 overflow-hidden"><input value={card.Team || ''} onChange={(e) => updateInventoryRowInline(card.SKU, 'Team', e.target.value)} className="w-full bg-transparent hover:bg-slate-950 border border-transparent focus:border-slate-700 rounded px-1 py-0.5 text-slate-300" /></td>
-                            <td className="p-1.5 overflow-hidden"><input value={card['Print Run'] || ''} onChange={(e) => updateInventoryRowInline(card.SKU, 'Print Run', e.target.value)} className="w-full bg-transparent hover:bg-slate-950 border border-transparent focus:border-slate-700 rounded px-1 py-0.5 font-mono text-amber-300" /></td>
-                            <td className="p-1.5"><AttributeBadges attributesStr={card.Attributes} glossary={chkData.glossary} /></td>
-                            <td className="p-1.5 font-mono text-slate-400">#{card.Copy_Number || '1'}</td>
-                            <td className="p-1.5 font-mono text-[11px] text-slate-400">{card.Centering_LR || '—'}</td>
-                            <td className="p-1.5 font-mono text-slate-200">
-                              {isCardGradedRow(card) ? (
-                                <span className="px-1.5 py-0.5 rounded bg-amber-950/90 border border-amber-500/70 text-amber-200 text-[10.5px] font-bold">🏆 {formatGradedBadgeLabel(card)}</span>
-                              ) : (
-                                `${card.Est_PSA || '—'} / ${card.Est_BGS || '—'}`
-                              )}
-                            </td>
-                            <td className="p-1.5"><input type="number" step="0.25" value={card.Raw_Price || ''} onChange={(e) => updateInventoryRowInline(card.SKU, 'Raw_Price', e.target.value)} className="w-16 bg-slate-950 border border-slate-800 rounded px-1 py-0.5 font-mono" /></td>
-                            <td className="p-1.5 font-mono text-slate-400">{fmtCurrency(card.Min_Sale_Price)}</td>
-                            <td className="p-1.5">
-                              <div className="flex items-center gap-1">
-                                <input type="number" step="0.25" value={card.Rec_Sale_Price || ''} onChange={(e) => updateInventoryRowInline(card.SKU, 'Rec_Sale_Price', e.target.value)} className="w-16 bg-slate-950 border border-emerald-700/60 rounded px-1 py-0.5 font-mono text-emerald-300 font-bold" />
-                                <button onClick={() => updateInventoryRowInline(card.SKU, 'Rec_Sale_Price', computeRecommendedPriceForRow(card))} title="Auto-Assign Recommended Sale Price" className="px-1.5 py-0.5 rounded bg-amber-950 hover:bg-amber-800 text-amber-300 text-[10px]">✨</button>
-                              </div>
-                            </td>
-                            <td className="p-1.5 text-[11px] text-sky-300">{card.Recommended_Action}</td>
-                            <td className="p-1.5 font-mono text-[10.5px]">
-                              {(() => {
-                                const plVal = resolveCardPrintLabel(card);
-                                const isGraded = isCardGradedRow(card);
-                                const setCardPl = (nextVal) => {
-                                  fetch(`${NODE_API_BASE}/labels/set-print-label`, {
-                                    method: 'POST',
-                                    headers: { 'Content-Type': 'application/json' },
-                                    body: JSON.stringify({ print_label: nextVal, skus: [card.SKU] }),
-                                  })
-                                    .then((r) => r.json())
-                                    .then((res) => {
-                                      if (res?.success && Array.isArray(res.rows)) {
-                                        setInventory(res.rows);
-                                        pushNotification(
-                                          `SKU ${card.SKU}: Print Label = ${res.print_label || nextVal}`,
-                                          isGraded && nextVal === 'Yes' ? 'Graded slabs stay Print Label = No.' : `Updated Print Label to ${res.print_label || nextVal}.`,
-                                          'Labels',
-                                          'info',
-                                          { toastOnly: true }
-                                        );
-                                      } else {
-                                        pushNotification('Print Label Error', res?.error || 'Could not update Print Label.', 'Labels', 'error');
-                                      }
-                                    })
-                                    .catch((e) => pushNotification('Print Label Error', e?.message || 'Request failed.', 'Labels', 'error'));
-                                };
-                                return (
-                                  <div className="inline-flex items-center gap-1">
-                                    <button
-                                      type="button"
-                                      disabled={isGraded}
-                                      onClick={() => setCardPl('Yes')}
-                                      title={isGraded ? 'Graded slab — Print Label stays No' : `Set SKU ${card.SKU} Print Label = Yes`}
-                                      className={`px-1.5 py-0.5 rounded font-bold border transition ${
-                                        plVal === 'Yes'
-                                          ? 'bg-emerald-600 border-emerald-400 text-white shadow-sm'
-                                          : 'bg-slate-950 border-slate-700 text-slate-400 hover:text-emerald-300 disabled:opacity-35'
+                                  <td className="p-2" onClick={(e) => e.stopPropagation()}>
+                                    <input
+                                      type="checkbox"
+                                      checked={allSelected}
+                                      onChange={() => {
+                                        setSelectedInvSkus((prev) => {
+                                          if (allSelected) {
+                                            const rm = new Set(memberSkus);
+                                            return prev.filter((sk) => !rm.has(sk));
+                                          }
+                                          return Array.from(new Set([...prev, ...memberSkus]));
+                                        });
+                                      }}
+                                    />
+                                  </td>
+                                  <td className="p-2 font-mono">
+                                    <span
+                                      className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-lg border font-bold text-[11px] ${
+                                        grp.qty > 1
+                                          ? 'bg-indigo-950/90 border-indigo-500/80 text-indigo-200'
+                                          : 'bg-slate-950/90 border-slate-700 text-slate-300'
                                       }`}
                                     >
-                                      [Yes]
-                                    </button>
+                                      <span>{isExp ? '▾' : '▸'}</span>
+                                      <span>×{grp.qty}</span>
+                                    </span>
+                                  </td>
+                                  <td className="p-2 text-slate-200">{grp.set}</td>
+                                  <td className="p-2">
+                                    <span className="font-semibold text-white">{grp.subset}</span>
+                                    {grp.printRun && (
+                                      <span className="ml-1.5 font-mono text-[10.5px] text-amber-300">/{String(grp.printRun).replace(/^[/]/, '')}</span>
+                                    )}
+                                  </td>
+                                  <td className="p-2 font-mono text-sky-300">#{grp.cardNumber || '—'}</td>
+                                  <td className="p-2 font-bold text-white">
+                                    <div className="inline-flex items-center gap-1.5">
+                                      <span>{grp.player}</span>
+                                      {grp.attributes && <AttributeBadges attributesStr={grp.attributes} glossary={chkData.glossary} />}
+                                    </div>
+                                  </td>
+                                  <td className="p-2 text-slate-300">{grp.team || '—'}</td>
+                                  <td className="p-2 font-mono text-[11px] text-sky-400">{grp.skuSummary}</td>
+                                  <td className="p-2 font-mono text-slate-200">
+                                    <div className="inline-flex items-center gap-1.5">
+                                      <span>
+                                        PSA {grp.topPsa !== null ? grp.topPsa : '—'} / BGS {grp.topBgs !== null ? grp.topBgs : '—'}
+                                      </span>
+                                      {grp.gradedCount > 0 && (
+                                        <span className="px-1.5 py-0.5 rounded bg-amber-950/90 border border-amber-500/70 text-amber-200 text-[10px] font-bold">
+                                          🏆 {grp.gradedCount} Slab{grp.gradedCount === 1 ? '' : 's'}
+                                        </span>
+                                      )}
+                                    </div>
+                                  </td>
+                                  <td className="p-2" onClick={(e) => e.stopPropagation()}>
+                                    <div className="inline-flex flex-wrap items-center gap-1.5 text-[10.5px] font-mono">
+                                      <span className="px-1.5 py-0.5 rounded bg-amber-950/70 border border-amber-700/60 text-amber-200">
+                                        {grp.pcCount} PC
+                                      </span>
+                                      <span className="px-1.5 py-0.5 rounded bg-emerald-950/70 border border-emerald-700/60 text-emerald-200">
+                                        {grp.forSaleCount} Sale
+                                      </span>
+                                      {grp.listedCount > 0 && (
+                                        <span className="px-1.5 py-0.5 rounded bg-sky-950/80 border border-sky-700/70 text-sky-200">
+                                          {grp.listedCount} Listed
+                                        </span>
+                                      )}
+                                      {grp.gradingStatusCount > 0 && (
+                                        <span className="px-1.5 py-0.5 rounded bg-violet-950/80 border border-violet-700/70 text-violet-200">
+                                          {grp.gradingStatusCount} Grading
+                                        </span>
+                                      )}
+                                      {clCardKey && (
+                                        <label
+                                          title="Target PC Retain Qty for Auto-Allocate"
+                                          className="inline-flex items-center gap-1 text-[10px] text-slate-400 ml-0.5"
+                                        >
+                                          <span>Keep:</span>
+                                          <input
+                                            type="number"
+                                            min="0"
+                                            max="99"
+                                            value={grp.clRow?.Target_Retain_Qty ?? 1}
+                                            onChange={(e) =>
+                                              updateUnifiedCardLevelInline(
+                                                clCardKey,
+                                                'Target_Retain_Qty',
+                                                Math.max(0, parseInt(e.target.value, 10) || 0)
+                                              )
+                                            }
+                                            className="w-11 bg-slate-950 border border-slate-700 rounded px-1 py-0.5 font-mono text-amber-300"
+                                          />
+                                        </label>
+                                      )}
+                                    </div>
+                                  </td>
+                                  <td className="p-2 font-mono text-[11px]" onClick={(e) => e.stopPropagation()}>
+                                    <div className="inline-flex items-center gap-2">
+                                      {clCardKey ? (
+                                        <>
+                                          <input
+                                            type="number"
+                                            step="0.25"
+                                            title="Unit Raw Price ($) across stack"
+                                            value={grp.unitRawPrice}
+                                            onChange={(e) => updateUnifiedCardLevelInline(clCardKey, 'Unit_Raw_Price', e.target.value)}
+                                            className="w-16 bg-slate-950 border border-slate-700 rounded px-1 py-0.5 text-slate-200"
+                                          />
+                                          <input
+                                            type="number"
+                                            step="0.25"
+                                            title="Unit Sale Price ($) across stack"
+                                            value={grp.unitSalePrice}
+                                            onChange={(e) => updateUnifiedCardLevelInline(clCardKey, 'Unit_Rec_Sale_Price', e.target.value)}
+                                            className="w-16 bg-slate-950 border border-emerald-700/70 rounded px-1 py-0.5 text-emerald-300 font-bold"
+                                          />
+                                        </>
+                                      ) : (
+                                        <span className="text-slate-300">
+                                          Raw {fmtCurrency(grp.unitRawPrice)} • Sale <span className="text-emerald-300 font-bold">{fmtCurrency(grp.unitSalePrice)}</span>
+                                        </span>
+                                      )}
+                                      <span className="text-emerald-400 font-bold" title="Total sellable/in-stock stack valuation">
+                                        Σ {fmtCurrency(grp.totalSaleVal)}
+                                      </span>
+                                    </div>
+                                  </td>
+                                  <td className="p-2 text-right" onClick={(e) => e.stopPropagation()}>
+                                    <div className="inline-flex items-center gap-1">
+                                      <button
+                                        type="button"
+                                        onClick={() => openInventoryEditorForSkus(memberSkus, 'individual')}
+                                        title={`Open all ${grp.qty} copy/copies in Guided Inventory Editor`}
+                                        className="px-2 py-0.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-sky-200 text-[10.5px] font-bold"
+                                      >
+                                        🪟 Edit ({grp.qty})
+                                      </button>
+                                      {grp.bestSku && (
+                                        <button
+                                          type="button"
+                                          onClick={() => openInventoryEditorForSkus([grp.bestSku], 'deep_dive')}
+                                          title={`Inspect top-graded copy (SKU ${grp.bestSku}) in Deep-Dive`}
+                                          className="px-2 py-0.5 rounded-lg bg-indigo-950/90 hover:bg-indigo-800 border border-indigo-600/70 text-indigo-200 text-[10.5px] font-bold"
+                                        >
+                                          🔬 Deep-Dive
+                                        </button>
+                                      )}
+                                    </div>
+                                  </td>
+                                </tr>
+                                {isExp &&
+                                  grp.members.map((m, mIdx) => {
+                                    const mSel = selectedInvSkuSet.has(m.SKU);
+                                    const sFold = encodeURIComponent(sanitizeFolderName(m.Set || grp.set || 'Unassigned'));
+                                    const mFrontThumb = m.Front_File
+                                      ? `${API_ORIGIN}/static/cards/${sFold}/${encodeURIComponent(m.Front_File)}`
+                                      : '';
+                                    return (
+                                      <tr
+                                        key={`${grp.stackKey}-sku-${m.SKU}`}
+                                        className={mSel ? 'bg-cyan-950/40' : 'bg-slate-950/90 hover:bg-slate-900/90'}
+                                      >
+                                        <td className="p-1.5 pl-3 border-l-2 border-indigo-500/75">
+                                          <input
+                                            type="checkbox"
+                                            checked={mSel}
+                                            onChange={() =>
+                                              setSelectedInvSkus((p) =>
+                                                p.includes(m.SKU) ? p.filter((x) => x !== m.SKU) : [...p, m.SKU]
+                                              )
+                                            }
+                                          />
+                                        </td>
+                                        <td colSpan={2} className="p-1.5 pl-3">
+                                          <div className="flex items-center gap-2">
+                                            <span className="text-indigo-400 font-mono">↳</span>
+                                            {mFrontThumb ? (
+                                              <img
+                                                src={mFrontThumb}
+                                                alt={`SKU ${m.SKU}`}
+                                                onClick={() => openInventoryEditorForSkus([m.SKU], 'deep_dive')}
+                                                onError={(e) => { e.currentTarget.style.display = 'none'; }}
+                                                className="w-8 h-11 object-cover rounded border border-slate-700 bg-slate-900 cursor-pointer hover:border-sky-400 shrink-0"
+                                              />
+                                            ) : (
+                                              <div className="w-8 h-11 rounded border border-slate-800 bg-slate-900 flex items-center justify-center text-[9px] text-slate-500 font-mono shrink-0">
+                                                No Img
+                                              </div>
+                                            )}
+                                            <div className="flex flex-col">
+                                              <div className="inline-flex items-center gap-1.5">
+                                                <span
+                                                  onClick={() => openInventoryEditorForSkus([m.SKU], 'individual')}
+                                                  className="font-mono font-bold text-sky-400 hover:underline cursor-pointer"
+                                                >
+                                                  SKU {m.SKU}
+                                                </span>
+                                                <span className="font-mono text-[10px] text-slate-400">
+                                                  Copy #{m.Copy_Number || mIdx + 1}
+                                                </span>
+                                                <button
+                                                  type="button"
+                                                  onClick={() => openEditSkuModalForCard(m)}
+                                                  title={`Reassign or swap SKU ${m.SKU}`}
+                                                  className="px-1.5 py-0.5 rounded bg-slate-800 hover:bg-cyan-900 border border-slate-700 text-[9.5px] text-cyan-300 font-semibold"
+                                                >
+                                                  ⇄ SKU
+                                                </button>
+                                              </div>
+                                              {m.Source_Batch && (
+                                                <span className="text-[9.5px] font-mono text-slate-500 truncate max-w-[180px]">
+                                                  Batch: {m.Source_Batch}
+                                                </span>
+                                              )}
+                                            </div>
+                                          </div>
+                                        </td>
+                                        <td colSpan={3} className="p-1.5 font-mono text-[11px] text-slate-300">
+                                          <div className="inline-flex flex-wrap items-center gap-2">
+                                            <span>
+                                              Centering:{' '}
+                                              <span className="text-white font-semibold">
+                                                LR {m.Centering_LR || '—'} • TB {m.Centering_TB || '—'}
+                                              </span>
+                                            </span>
+                                            {m.Recommended_Action && (
+                                              <span className="px-1.5 py-0.5 rounded bg-slate-900 border border-slate-700 text-[10px] text-sky-300 font-sans">
+                                                {m.Recommended_Action}
+                                              </span>
+                                            )}
+                                          </div>
+                                        </td>
+                                        <td colSpan={2} className="p-1.5 font-mono text-slate-200">
+                                          {isCardGradedRow(m) ? (
+                                            <span className="px-1.5 py-0.5 rounded bg-amber-950/90 border border-amber-500/70 text-amber-200 text-[10.5px] font-bold">
+                                              🏆 {formatGradedBadgeLabel(m)}
+                                            </span>
+                                          ) : (
+                                            <span>PSA {m.Est_PSA || '—'} / BGS {m.Est_BGS || '—'}</span>
+                                          )}
+                                        </td>
+                                        <td colSpan={2} className="p-1.5">
+                                          <div className="inline-flex items-center gap-1.5">
+                                            <select
+                                              value={m.Status || 'In Stock'}
+                                              onChange={(e) => updateInventoryRowInline(m.SKU, 'Status', e.target.value)}
+                                              className="bg-slate-950 border border-slate-800 rounded px-1.5 py-0.5 text-[11px]"
+                                            >
+                                              <option>In Stock</option>
+                                              <option>Listed</option>
+                                              <option>Grading</option>
+                                              <option>Sold</option>
+                                              <option>PC / Hold</option>
+                                            </select>
+                                            <select
+                                              value={m.Hold_Tag || 'For Sale'}
+                                              onChange={(e) => updateInventoryRowInline(m.SKU, 'Hold_Tag', e.target.value)}
+                                              className="bg-slate-950 border border-slate-800 rounded px-1.5 py-0.5 text-[11px]"
+                                            >
+                                              <option>For Sale</option>
+                                              <option>Make Me an Offer</option>
+                                              <option>Personal Collection (PC)</option>
+                                            </select>
+                                          </div>
+                                        </td>
+                                        <td className="p-1.5 font-mono">
+                                          <div className="inline-flex items-center gap-1">
+                                            <input
+                                              type="number"
+                                              step="0.25"
+                                              value={m.Raw_Price || ''}
+                                              onChange={(e) => updateInventoryRowInline(m.SKU, 'Raw_Price', e.target.value)}
+                                              title="Raw Price ($)"
+                                              className="w-16 bg-slate-950 border border-slate-800 rounded px-1 py-0.5 text-[11px]"
+                                            />
+                                            <input
+                                              type="number"
+                                              step="0.25"
+                                              value={m.Rec_Sale_Price || ''}
+                                              onChange={(e) => updateInventoryRowInline(m.SKU, 'Rec_Sale_Price', e.target.value)}
+                                              title="Sale Price ($)"
+                                              className="w-16 bg-slate-950 border border-emerald-700/60 rounded px-1 py-0.5 text-[11px] text-emerald-300 font-bold"
+                                            />
+                                            <button
+                                              type="button"
+                                              onClick={() => updateInventoryRowInline(m.SKU, 'Rec_Sale_Price', computeRecommendedPriceForRow(m))}
+                                              title="Auto-Assign Recommended Sale Price"
+                                              className="px-1.5 py-0.5 rounded bg-amber-950 hover:bg-amber-800 text-amber-300 text-[10px]"
+                                            >
+                                              ✨
+                                            </button>
+                                            {renderInventoryPrintLabelControl(m)}
+                                          </div>
+                                        </td>
+                                        <td className="p-1.5 text-right">
+                                          <div className="inline-flex items-center gap-1">
+                                            <button
+                                              type="button"
+                                              onClick={() => openInventoryEditorForSkus([m.SKU], 'deep_dive')}
+                                              className="px-2 py-0.5 rounded bg-indigo-950/90 hover:bg-indigo-800 border border-indigo-600/70 text-indigo-200 text-[10px] font-bold"
+                                            >
+                                              🔬 Deep-Dive
+                                            </button>
+                                            <button
+                                              type="button"
+                                              onClick={() => openInventoryEditorForSkus([m.SKU], 'individual')}
+                                              className="px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 text-sky-200 text-[10px] font-bold"
+                                            >
+                                              ✏️ Edit SKU
+                                            </button>
+                                          </div>
+                                        </td>
+                                      </tr>
+                                    );
+                                  })}
+                              </React.Fragment>
+                            );
+                          })}
+                        </tbody>
+                      </table>
+                    </div>
+                    {(() => {
+                      const effStackSize = effectivePageSize(invPageSize, groupedInventoryStacks.length);
+                      const stackTotP = Math.max(1, Math.ceil(groupedInventoryStacks.length / effStackSize));
+                      const safeStackP = Math.min(invPage, stackTotP);
+                      return (
+                        <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-400 shrink-0 px-1">
+                          <span>
+                            Showing {groupedInventoryStacks.length === 0 ? 0 : ((safeStackP - 1) * effStackSize + 1).toLocaleString()}–{Math.min(groupedInventoryStacks.length, safeStackP * effStackSize).toLocaleString()} of {groupedInventoryStacks.length.toLocaleString()} unique card stack(s) ({filteredInventory.length.toLocaleString()} physical SKUs)
+                          </span>
+                          <div className="flex items-center gap-2">
+                            <select value={invPageSize} onChange={(e) => { setInvPageSize(parsePageSizeValue(e.target.value, 250)); setInvPage(1); }} className="bg-slate-950 border border-slate-700 rounded-lg px-2 py-1 text-xs">
+                              <option value={100}>100 / page</option><option value={250}>250 / page</option><option value={500}>500 / page</option><option value={1000}>1,000 / page</option><option value={2500}>2,500 / page</option><option value={-1}>Show All</option>
+                            </select>
+                            <button onClick={() => setInvPage((p) => Math.max(1, Math.min(stackTotP, p) - 1))} disabled={safeStackP <= 1} className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 disabled:opacity-40 font-semibold">◀ Prev</button>
+                            <span className="font-mono text-white">Page {safeStackP} / {stackTotP}</span>
+                            <button onClick={() => setInvPage((p) => Math.min(stackTotP, Math.min(stackTotP, p) + 1))} disabled={safeStackP >= stackTotP} className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 disabled:opacity-40 font-semibold">Next ▶</button>
+                          </div>
+                        </div>
+                      );
+                    })()}
+                  </>
+                ) : (
+                  <>
+                    <div className="flex-1 min-h-0 overflow-auto border border-slate-800 rounded-2xl bg-slate-900/60">
+                      <table
+                        className="text-left text-xs whitespace-nowrap"
+                        style={{
+                          tableLayout: 'fixed',
+                          width: `${Object.values(invCols.widths).reduce((acc, w) => acc + w, 0)}px`,
+                          minWidth: '100%',
+                        }}
+                      >
+                        <thead className="bg-slate-950 text-slate-400 border-b border-slate-800 sticky top-0 z-10">
+                          <tr>
+                            <ResizableTh colKey="sel" widths={invCols.widths} onStartResize={invCols.startResize} onResetCol={invCols.resetColumn} className="p-2">Sel</ResizableTh>
+                            <ResizableTh colKey="sku" widths={invCols.widths} onStartResize={invCols.startResize} onResetCol={invCols.resetColumn} className="p-2">SKU</ResizableTh>
+                            <ResizableTh colKey="status" widths={invCols.widths} onStartResize={invCols.startResize} onResetCol={invCols.resetColumn} className="p-2">Status</ResizableTh>
+                            <ResizableTh colKey="hold" widths={invCols.widths} onStartResize={invCols.startResize} onResetCol={invCols.resetColumn} className="p-2">Hold Tag</ResizableTh>
+                            <ResizableTh colKey="set" widths={invCols.widths} onStartResize={invCols.startResize} onResetCol={invCols.resetColumn} className="p-2">Set</ResizableTh>
+                            <ResizableTh colKey="subset" widths={invCols.widths} onStartResize={invCols.startResize} onResetCol={invCols.resetColumn} className="p-2">Subset</ResizableTh>
+                            <ResizableTh colKey="card_num" widths={invCols.widths} onStartResize={invCols.startResize} onResetCol={invCols.resetColumn} className="p-2">Card #</ResizableTh>
+                            <ResizableTh colKey="player" widths={invCols.widths} onStartResize={invCols.startResize} onResetCol={invCols.resetColumn} className="p-2">Player</ResizableTh>
+                            <ResizableTh colKey="team" widths={invCols.widths} onStartResize={invCols.startResize} onResetCol={invCols.resetColumn} className="p-2">Team</ResizableTh>
+                            <ResizableTh colKey="print_run" widths={invCols.widths} onStartResize={invCols.startResize} onResetCol={invCols.resetColumn} className="p-2">Print Run</ResizableTh>
+                            <ResizableTh colKey="attrs" widths={invCols.widths} onStartResize={invCols.startResize} onResetCol={invCols.resetColumn} className="p-2">Attributes</ResizableTh>
+                            <ResizableTh colKey="copy" widths={invCols.widths} onStartResize={invCols.startResize} onResetCol={invCols.resetColumn} className="p-2">Copy</ResizableTh>
+                            <ResizableTh colKey="centering" widths={invCols.widths} onStartResize={invCols.startResize} onResetCol={invCols.resetColumn} className="p-2">Centering</ResizableTh>
+                            <ResizableTh colKey="grade" widths={invCols.widths} onStartResize={invCols.startResize} onResetCol={invCols.resetColumn} className="p-2">PSA / BGS</ResizableTh>
+                            <ResizableTh colKey="raw" widths={invCols.widths} onStartResize={invCols.startResize} onResetCol={invCols.resetColumn} className="p-2">Raw ($)</ResizableTh>
+                            <ResizableTh colKey="min" widths={invCols.widths} onStartResize={invCols.startResize} onResetCol={invCols.resetColumn} className="p-2">Min ($)</ResizableTh>
+                            <ResizableTh colKey="sale" widths={invCols.widths} onStartResize={invCols.startResize} onResetCol={invCols.resetColumn} className="p-2">Sale Price ($)</ResizableTh>
+                            <ResizableTh colKey="action" widths={invCols.widths} onStartResize={invCols.startResize} onResetCol={invCols.resetColumn} className="p-2">Action</ResizableTh>
+                            <ResizableTh colKey="print_label" widths={invCols.widths} onStartResize={invCols.startResize} onResetCol={invCols.resetColumn} className="p-2">Print Label</ResizableTh>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-800/70">
+                          {pagedInventoryRows.map((card) => {
+                            const isSel = selectedInvSkuSet.has(card.SKU);
+                            return (
+                              <tr key={card.SKU} className={isSel ? 'bg-cyan-950/35' : 'hover:bg-slate-800/40'}>
+                                <td className="p-1.5"><input type="checkbox" checked={isSel} onChange={() => setSelectedInvSkus((p) => (p.includes(card.SKU) ? p.filter((x) => x !== card.SKU) : [...p, card.SKU]))} /></td>
+                                <td className="p-1.5 font-mono text-sky-400 font-bold">
+                                  <div className="inline-flex items-center gap-1.5">
+                                    <span className="cursor-pointer hover:underline" onClick={() => openInventoryEditorForSkus([card.SKU])}>{card.SKU}</span>
                                     <button
                                       type="button"
-                                      onClick={() => setCardPl('No')}
-                                      title={`Set SKU ${card.SKU} Print Label = No`}
-                                      className={`px-1.5 py-0.5 rounded font-bold border transition ${
-                                        plVal === 'No'
-                                          ? 'bg-amber-800/90 border-amber-500 text-amber-100 shadow-sm'
-                                          : 'bg-slate-950 border-slate-700 text-slate-400 hover:text-amber-300'
-                                      }`}
+                                      onClick={(e) => { e.stopPropagation(); openEditSkuModalForCard(card); }}
+                                      title={`Edit or swap SKU ${card.SKU}`}
+                                      className="px-1.5 py-0.5 rounded bg-slate-800/90 hover:bg-cyan-900 border border-slate-700 hover:border-cyan-500/70 text-[10px] text-cyan-300 font-semibold"
                                     >
-                                      [No]
+                                      ⇄ SKU
                                     </button>
                                   </div>
-                                );
-                              })()}
-                            </td>
-                          </tr>
-                        );
-                      })}
-                    </tbody>
-                  </table>
-                </div>
-                {(() => {
-                  const effInvSize = effectivePageSize(invPageSize, filteredInventory.length);
-                  const invTotP = Math.max(1, Math.ceil(filteredInventory.length / effInvSize));
-                  const safeInvP = Math.min(invPage, invTotP);
-                  return (
-                    <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-400 shrink-0 px-1">
-                      <span>
-                        Showing {filteredInventory.length === 0 ? 0 : ((safeInvP - 1) * effInvSize + 1).toLocaleString()}–{Math.min(filteredInventory.length, safeInvP * effInvSize).toLocaleString()} of {filteredInventory.length.toLocaleString()} matching SKU(s)
-                      </span>
-                      <div className="flex items-center gap-2">
-                        <select value={invPageSize} onChange={(e) => { setInvPageSize(parsePageSizeValue(e.target.value, 250)); setInvPage(1); }} className="bg-slate-950 border border-slate-700 rounded-lg px-2 py-1 text-xs">
-                          <option value={100}>100 / page</option><option value={250}>250 / page</option><option value={500}>500 / page</option><option value={1000}>1,000 / page</option><option value={2500}>2,500 / page</option><option value={-1}>Show All</option>
-                        </select>
-                        <button onClick={() => setInvPage((p) => Math.max(1, Math.min(invTotP, p) - 1))} disabled={safeInvP <= 1} className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 disabled:opacity-40 font-semibold">◀ Prev</button>
-                        <span className="font-mono text-white">Page {safeInvP} / {invTotP}</span>
-                        <button onClick={() => setInvPage((p) => Math.min(invTotP, Math.min(invTotP, p) + 1))} disabled={safeInvP >= invTotP} className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 disabled:opacity-40 font-semibold">Next ▶</button>
-                      </div>
+                                </td>
+                                <td className="p-1.5">
+                                  <select value={card.Status || 'In Stock'} onChange={(e) => updateInventoryRowInline(card.SKU, 'Status', e.target.value)} className="bg-slate-950 border border-slate-800 rounded px-1.5 py-0.5 text-[11px]">
+                                    <option>In Stock</option><option>Listed</option><option>Grading</option><option>Sold</option><option>PC / Hold</option>
+                                  </select>
+                                </td>
+                                <td className="p-1.5">
+                                  <select value={card.Hold_Tag || 'For Sale'} onChange={(e) => updateInventoryRowInline(card.SKU, 'Hold_Tag', e.target.value)} className="bg-slate-950 border border-slate-800 rounded px-1.5 py-0.5 text-[11px]">
+                                    <option>For Sale</option><option>Make Me an Offer</option><option>Personal Collection (PC)</option>
+                                  </select>
+                                </td>
+                                <td className="p-1.5 overflow-hidden"><input value={card.Set || ''} onChange={(e) => updateInventoryRowInline(card.SKU, 'Set', e.target.value)} className="w-full bg-transparent hover:bg-slate-950 border border-transparent focus:border-slate-700 rounded px-1 py-0.5" /></td>
+                                <td className="p-1.5 overflow-hidden"><input value={card.Subset || ''} onChange={(e) => updateInventoryRowInline(card.SKU, 'Subset', e.target.value)} className="w-full bg-transparent hover:bg-slate-950 border border-transparent focus:border-slate-700 rounded px-1 py-0.5 font-semibold text-white" /></td>
+                                <td className="p-1.5 overflow-hidden"><input value={card['Card Number'] || ''} onChange={(e) => updateInventoryRowInline(card.SKU, 'Card Number', e.target.value)} className="w-full bg-transparent hover:bg-slate-950 border border-transparent focus:border-slate-700 rounded px-1 py-0.5 font-mono" /></td>
+                                <td className="p-1.5 overflow-hidden"><input value={card.Player || ''} onChange={(e) => updateInventoryRowInline(card.SKU, 'Player', e.target.value)} className="w-full bg-transparent hover:bg-slate-950 border border-transparent focus:border-slate-700 rounded px-1 py-0.5 font-bold text-white" /></td>
+                                <td className="p-1.5 overflow-hidden"><input value={card.Team || ''} onChange={(e) => updateInventoryRowInline(card.SKU, 'Team', e.target.value)} className="w-full bg-transparent hover:bg-slate-950 border border-transparent focus:border-slate-700 rounded px-1 py-0.5 text-slate-300" /></td>
+                                <td className="p-1.5 overflow-hidden"><input value={card['Print Run'] || ''} onChange={(e) => updateInventoryRowInline(card.SKU, 'Print Run', e.target.value)} className="w-full bg-transparent hover:bg-slate-950 border border-transparent focus:border-slate-700 rounded px-1 py-0.5 font-mono text-amber-300" /></td>
+                                <td className="p-1.5"><AttributeBadges attributesStr={card.Attributes} glossary={chkData.glossary} /></td>
+                                <td className="p-1.5 font-mono text-slate-400">#{card.Copy_Number || '1'}</td>
+                                <td className="p-1.5 font-mono text-[11px] text-slate-400">{card.Centering_LR || '—'}{card.Centering_TB ? ` • ${card.Centering_TB}` : ''}</td>
+                                <td className="p-1.5 font-mono text-slate-200">
+                                  {isCardGradedRow(card) ? (
+                                    <span className="px-1.5 py-0.5 rounded bg-amber-950/90 border border-amber-500/70 text-amber-200 text-[10.5px] font-bold">🏆 {formatGradedBadgeLabel(card)}</span>
+                                  ) : (
+                                    `${card.Est_PSA || '—'} / ${card.Est_BGS || '—'}`
+                                  )}
+                                </td>
+                                <td className="p-1.5"><input type="number" step="0.25" value={card.Raw_Price || ''} onChange={(e) => updateInventoryRowInline(card.SKU, 'Raw_Price', e.target.value)} className="w-16 bg-slate-950 border border-slate-800 rounded px-1 py-0.5 font-mono" /></td>
+                                <td className="p-1.5 font-mono text-slate-400">{fmtCurrency(card.Min_Sale_Price)}</td>
+                                <td className="p-1.5">
+                                  <div className="flex items-center gap-1">
+                                    <input type="number" step="0.25" value={card.Rec_Sale_Price || ''} onChange={(e) => updateInventoryRowInline(card.SKU, 'Rec_Sale_Price', e.target.value)} className="w-16 bg-slate-950 border border-emerald-700/60 rounded px-1 py-0.5 font-mono text-emerald-300 font-bold" />
+                                    <button onClick={() => updateInventoryRowInline(card.SKU, 'Rec_Sale_Price', computeRecommendedPriceForRow(card))} title="Auto-Assign Recommended Sale Price" className="px-1.5 py-0.5 rounded bg-amber-950 hover:bg-amber-800 text-amber-300 text-[10px]">✨</button>
+                                  </div>
+                                </td>
+                                <td className="p-1.5 text-[11px] text-sky-300">{card.Recommended_Action}</td>
+                                <td className="p-1.5 font-mono text-[10.5px]">
+                                  {renderInventoryPrintLabelControl(card)}
+                                </td>
+                              </tr>
+                            );
+                          })}
+                        </tbody>
+                      </table>
                     </div>
-                  );
-                })()}
+                    {(() => {
+                      const effInvSize = effectivePageSize(invPageSize, filteredInventory.length);
+                      const invTotP = Math.max(1, Math.ceil(filteredInventory.length / effInvSize));
+                      const safeInvP = Math.min(invPage, invTotP);
+                      return (
+                        <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-400 shrink-0 px-1">
+                          <span>
+                            Showing {filteredInventory.length === 0 ? 0 : ((safeInvP - 1) * effInvSize + 1).toLocaleString()}–{Math.min(filteredInventory.length, safeInvP * effInvSize).toLocaleString()} of {filteredInventory.length.toLocaleString()} matching SKU(s)
+                          </span>
+                          <div className="flex items-center gap-2">
+                            <select value={invPageSize} onChange={(e) => { setInvPageSize(parsePageSizeValue(e.target.value, 250)); setInvPage(1); }} className="bg-slate-950 border border-slate-700 rounded-lg px-2 py-1 text-xs">
+                              <option value={100}>100 / page</option><option value={250}>250 / page</option><option value={500}>500 / page</option><option value={1000}>1,000 / page</option><option value={2500}>2,500 / page</option><option value={-1}>Show All</option>
+                            </select>
+                            <button onClick={() => setInvPage((p) => Math.max(1, Math.min(invTotP, p) - 1))} disabled={safeInvP <= 1} className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 disabled:opacity-40 font-semibold">◀ Prev</button>
+                            <span className="font-mono text-white">Page {safeInvP} / {invTotP}</span>
+                            <button onClick={() => setInvPage((p) => Math.min(invTotP, Math.min(invTotP, p) + 1))} disabled={safeInvP >= invTotP} className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 disabled:opacity-40 font-semibold">Next ▶</button>
+                          </div>
+                        </div>
+                      );
+                    })()}
+                  </>
+                )}
               </div>
-            )}
+              );
+            })()}
 
             {/* 4. INVENTORY EDITOR — INDIVIDUAL (GUIDED REVIEW STYLE), DEEP-DIVE (1-BY-1) & SELECTIVE BULK EDIT */}
             {activePage === 'inventory_editor' && (() => {
@@ -30780,176 +33057,6 @@ function App() {
                       </div>
                     </div>
                   )}
-                </div>
-              );
-            })()}
-
-            {/* 4B. CARD-LEVEL INVENTORY (RESTORED — SET PRICES & PC RETAIN QTY AT CARD LEVEL) */}
-            {activePage === 'card_level_inventory' && (() => {
-              const mergedCl = cardLevelRows.map((r) => (cardLevelEdits[r.Card_Key] ? { ...r, ...cardLevelEdits[r.Card_Key] } : r));
-              const dirtyClKeys = Object.keys(cardLevelEdits);
-              const clSets = Array.from(new Set(mergedCl.map((r) => r.Set).filter(Boolean))).sort();
-
-              const filteredCl = mergedCl.filter((r) => {
-                if (clSetF !== 'All Sets' && r.Set !== clSetF) return false;
-                if (clSurplusOnly && safeNum(r.Surplus_Sellable_Qty, 0) <= 0 && safeNum(r.Total_Copies, 0) < 2) return false;
-                if (clSearch.trim()) {
-                  const hay = `${r.Set || ''} ${r.Subset || ''} ${r['Card Number'] || ''} ${r.Player || ''} ${r.Team || ''} ${r.Attributes || ''}`;
-                  if (!matchesMultiTokenSearch(hay, clSearch)) return false;
-                }
-                return true;
-              });
-
-              const effClPageSize = effectivePageSize(clPageSize, filteredCl.length);
-              const totClPages = Math.max(1, Math.ceil(filteredCl.length / effClPageSize));
-              const safeClPage = Math.min(clPage, totClPages);
-              const sliceCl = filteredCl.slice((safeClPage - 1) * effClPageSize, safeClPage * effClPageSize);
-
-              const totPhysicalCopies = mergedCl.reduce((a, r) => a + safeNum(r.Total_Copies, 0), 0);
-              const totPcRetained = mergedCl.reduce((a, r) => a + safeNum(r.PC_Retained_Qty, 0), 0);
-              const totSurplus = mergedCl.reduce((a, r) => a + safeNum(r.Surplus_Sellable_Qty, 0), 0);
-              const totSellVal = mergedCl.reduce((a, r) => a + safeNum(r.Total_Sellable_Value, 0), 0);
-
-              const updateClInline = (cardKey, field, val) => {
-                const baseR = cardLevelRows.find((x) => x.Card_Key === cardKey) || {};
-                setCardLevelEdits((prev) => ({
-                  ...prev,
-                  [cardKey]: { ...baseR, ...(prev[cardKey] || {}), [field]: val },
-                }));
-              };
-
-              const commitCardLevelUpdates = (reallocate = false) => {
-                const updates = dirtyClKeys.map((ck) => cardLevelEdits[ck]);
-                fetch(`${NODE_API_BASE}/inventory/card-level/update`, {
-                  method: 'POST',
-                  headers: { 'Content-Type': 'application/json' },
-                  body: JSON.stringify({ updates, reallocateHoldTags: reallocate }),
-                })
-                  .then((r) => r.json())
-                  .then((res) => {
-                    if (res?.success) {
-                      if (Array.isArray(res.cardLevelRows)) setCardLevelRows(res.cardLevelRows);
-                      if (Array.isArray(res.inventoryRows)) setInventory(res.inventoryRows);
-                      setCardLevelEdits({});
-                      pushNotification(
-                        reallocate ? 'Card-Level Saved & Allocated' : 'Card-Level Prices Saved',
-                        `Updated ${res.updatedCards || updates.length} unique card(s) across ${res.updatedSkus || 0} physical SKU(s).`,
-                        'Inventory',
-                        'success',
-                        { toastOnly: true }
-                      );
-                    }
-                  })
-                  .catch((e) => pushNotification('Card-Level Save Error', e.message, 'Inventory', 'error'));
-              };
-
-              return (
-                <div className="flex-1 flex flex-col gap-3 min-h-0">
-                  <div className="grid grid-cols-2 md:grid-cols-5 gap-2.5 shrink-0">
-                    <div className={`${skin.cardBg} border ${skin.border} rounded-2xl p-3`}><div className="text-[10px] text-slate-400">Unique Card Designs</div><div className="text-lg font-bold text-white">{mergedCl.length.toLocaleString()}</div></div>
-                    <div className={`${skin.cardBg} border ${skin.border} rounded-2xl p-3`}><div className="text-[10px] text-slate-400">In-Stock Copies</div><div className="text-lg font-bold text-sky-300">{totPhysicalCopies.toLocaleString()}</div></div>
-                    <div className={`${skin.cardBg} border ${skin.border} rounded-2xl p-3`}><div className="text-[10px] text-slate-400">PC Retained Copies</div><div className="text-lg font-bold text-amber-300">{totPcRetained.toLocaleString()}</div></div>
-                    <div className={`${skin.cardBg} border ${skin.border} rounded-2xl p-3`}><div className="text-[10px] text-slate-400">Surplus For-Sale Qty</div><div className="text-lg font-bold text-emerald-300">{totSurplus.toLocaleString()}</div></div>
-                    <div className={`${skin.cardBg} border ${skin.border} rounded-2xl p-3`}><div className="text-[10px] text-slate-400">Total Sellable Value</div><div className="text-lg font-bold text-emerald-400">{fmtCurrency(totSellVal)}</div></div>
-                  </div>
-
-                  <div className={`${skin.cardBg} border ${skin.border} rounded-2xl p-3.5 space-y-2.5 shrink-0`}>
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <div>
-                        <h2 className="text-sm font-bold text-white">🃏 Card-Level Inventory ({filteredCl.length.toLocaleString()} Unique Designs)</h2>
-                        <p className="text-[11px] text-slate-400">Set Raw Price, Sale Price, and PC Retain Qty once per unique card — updates propagate cleanly across all physical copies in Inventory.csv.</p>
-                      </div>
-                      <div className="flex flex-wrap items-center gap-2">
-                        {dirtyClKeys.length > 0 && (
-                          <button onClick={() => commitCardLevelUpdates(false)} className="px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xs animate-pulse">
-                            💾 Save Edits ({dirtyClKeys.length} Card{dirtyClKeys.length === 1 ? '' : 's'})
-                          </button>
-                        )}
-                        <button onClick={() => commitCardLevelUpdates(true)} className={`px-3 py-1.5 rounded-xl font-bold text-xs ${skin.accentBtn}`}>
-                          ⚡ {dirtyClKeys.length > 0 ? 'Save & ' : ''}Auto-Allocate PC (Best Grade) vs. For Sale
-                        </button>
-                      </div>
-                    </div>
-                    <div className="grid grid-cols-2 md:grid-cols-5 gap-2">
-                      <select value={clSetF} onChange={(e) => setClSetF(e.target.value)} className="bg-slate-950 border border-slate-700 rounded-xl px-2.5 py-1.5 text-xs">
-                        <option>All Sets</option>
-                        {sortSetsNewestFirst(clSets).map((s) => <option key={s}>{s}</option>)}
-                      </select>
-                      <input value={clSearch} onChange={(e) => setClSearch(e.target.value)} placeholder="Search Player, Card #, Subset, Team..." className="md:col-span-2 bg-slate-950 border border-slate-700 rounded-xl px-2.5 py-1.5 text-xs" />
-                      <label className="flex items-center gap-1.5 text-xs text-slate-300 px-2 cursor-pointer">
-                        <input type="checkbox" checked={clSurplusOnly} onChange={(e) => setClSurplusOnly(e.target.checked)} />
-                        Duplicates / Surplus Only
-                      </label>
-                      <button onClick={() => { setClSetF('All Sets'); setClSurplusOnly(false); setClSearch(''); }} className="px-2.5 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs font-semibold text-slate-300">
-                        🧹 Clear Filters
-                      </button>
-                    </div>
-                  </div>
-
-                  <div className="flex-1 min-h-0 overflow-auto border border-slate-800 rounded-2xl bg-slate-900/60">
-                    <table className="w-full text-left text-xs whitespace-nowrap">
-                      <thead className="bg-slate-950 text-slate-400 sticky top-0 z-10">
-                        <tr>
-                          <th className="p-2">Set</th><th className="p-2">Subset</th><th className="p-2">Card #</th><th className="p-2">Player</th><th className="p-2">Team</th><th className="p-2">Copies</th><th className="p-2">PC Retain Qty</th><th className="p-2">PC / Sale</th><th className="p-2">Surplus</th><th className="p-2">Best PSA / BGS</th><th className="p-2">Raw ($)</th><th className="p-2">Sale Price ($)</th><th className="p-2">Sellable Value</th>
-                        </tr>
-                      </thead>
-                      <tbody className="divide-y divide-slate-800/70">
-                        {sliceCl.map((r) => {
-                          const isDirty = Boolean(cardLevelEdits[r.Card_Key]);
-                          return (
-                            <tr key={r.Card_Key} className={isDirty ? 'bg-amber-950/30' : 'hover:bg-slate-800/40'}>
-                              <td className="p-1.5">{r.Set}</td>
-                              <td className="p-1.5 font-semibold text-white">{r.Subset}</td>
-                              <td className="p-1.5 font-mono">#{r['Card Number']}</td>
-                              <td className="p-1.5 font-bold text-white">{r.Player}</td>
-                              <td className="p-1.5 text-slate-300">{r.Team}</td>
-                              <td className="p-1.5 font-mono font-bold text-sky-300">{r.Total_Copies}</td>
-                              <td className="p-1.5">
-                                <input
-                                  type="number" min="0" max="99"
-                                  value={r.Target_Retain_Qty ?? 1}
-                                  onChange={(e) => updateClInline(r.Card_Key, 'Target_Retain_Qty', Math.max(0, parseInt(e.target.value, 10) || 0))}
-                                  className="w-16 bg-slate-950 border border-slate-700 rounded px-1.5 py-0.5 font-mono text-amber-300"
-                                />
-                              </td>
-                              <td className="p-1.5 font-mono text-[11px] text-slate-300">{r.PC_Retained_Qty} PC / {r.For_Sale_Qty} Sale</td>
-                              <td className="p-1.5 font-mono font-bold text-emerald-400">{r.Surplus_Sellable_Qty}</td>
-                              <td className="p-1.5 font-mono text-slate-200">{r.Best_PSA || '—'} / {r.Best_BGS || '—'}</td>
-                              <td className="p-1.5">
-                                <input
-                                  type="number" step="0.25"
-                                  value={r.Unit_Raw_Price ?? ''}
-                                  onChange={(e) => updateClInline(r.Card_Key, 'Unit_Raw_Price', e.target.value)}
-                                  className="w-20 bg-slate-950 border border-slate-700 rounded px-1.5 py-0.5 font-mono"
-                                />
-                              </td>
-                              <td className="p-1.5">
-                                <input
-                                  type="number" step="0.25"
-                                  value={r.Unit_Rec_Sale_Price ?? ''}
-                                  onChange={(e) => updateClInline(r.Card_Key, 'Unit_Rec_Sale_Price', e.target.value)}
-                                  className="w-20 bg-slate-950 border border-emerald-700/70 rounded px-1.5 py-0.5 font-mono text-emerald-300 font-bold"
-                                />
-                              </td>
-                              <td className="p-1.5 font-mono text-emerald-400 font-bold">{fmtCurrency(r.Total_Sellable_Value)}</td>
-                            </tr>
-                          );
-                        })}
-                      </tbody>
-                    </table>
-                  </div>
-
-                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-400 shrink-0 px-1">
-                    <span>Showing {filteredCl.length === 0 ? 0 : ((safeClPage - 1) * effClPageSize + 1).toLocaleString()}–{Math.min(filteredCl.length, safeClPage * effClPageSize).toLocaleString()} of {filteredCl.length.toLocaleString()} unique cards</span>
-                    <div className="flex items-center gap-2">
-                      <select value={clPageSize} onChange={(e) => { setClPageSize(parsePageSizeValue(e.target.value, 250)); setClPage(1); }} className="bg-slate-950 border border-slate-700 rounded-lg px-2 py-1 text-xs">
-                        <option value={100}>100 / page</option><option value={250}>250 / page</option><option value={500}>500 / page</option><option value={1000}>1,000 / page</option><option value={2500}>2,500 / page</option><option value={-1}>Show All</option>
-                      </select>
-                      <button onClick={() => setClPage((p) => Math.max(1, p - 1))} disabled={safeClPage <= 1} className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 disabled:opacity-40 font-semibold">◀ Prev</button>
-                      <span className="font-mono text-white">Page {safeClPage} / {totClPages}</span>
-                      <button onClick={() => setClPage((p) => Math.min(totClPages, p + 1))} disabled={safeClPage >= totClPages} className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 disabled:opacity-40 font-semibold">Next ▶</button>
-                    </div>
-                  </div>
                 </div>
               );
             })()}
