@@ -3,6 +3,29 @@
   "product": "Tabulas Card Hub",
   "releases": [
     {
+      "version": "0.28.0-beta.1",
+      "date": "2026-12-06",
+      "title": "Core Phased Engine Upgrade: Shared Mmap Catalog, Zone-Decomposed Prototypes, Stage-0 Copy-Stacker, 3-Lane Priority Triage & Dormant Stage-3 Grading",
+      "summary": "Introduces the v0.28 Core Phased Engine Upgrade across identification, parallel matching, centering calibration, copy-stacking, and multi-lane queue scheduling: adds a Windows-safe immutable-generation memory-mapped SQLite catalog (<10ms worker attach), zone-decomposed Proto_Card & Proto_Finish float16 composites with 4-gate Phase 3A base exclusion and <1ms Phase 3B parallel matching, learned ±2.5% centering frame priors plus borderless Dual-Anchor registration, Stage-0 4-signal Copy-Stacking with Negative-Constraint Kick-Out / Merge APIs, 3-lane P1 -> P2 -> P3 priority triage with Unknown Set abstinence and on-demand CardSightAI, and strictly dormant post-commit/post-drain Stage-3 CPU pre-grading.",
+      "sections": {
+        "Shared Mmap Catalog": [
+          "Windows-Safe Immutable-Generation Shared Catalog (Core/catalog_mmap.py): Indexes Master_Checklist.csv (roots, parallels_by_set_card, cmp_codes, design_family_roots, player_tokens) and Inventory.csv copy counts into immutable catalog_gen_<NNNN>.sqlite3 generation snapshots under Cache/System/Catalog/ with atomic catalog_active.json pointer swaps, <10ms read-only mmap attach (PRAGMA mmap_size=536870912; query_only=ON), automatic (size, mtime_ns) rebuilds, excluded_identities masking, and close_all_catalog_readers() teardown."
+        ],
+        "Zone-Decomposed Prototypes & 3A/3B Parallel Engine": [
+          "Zone-Decomposed Card & Parallel Composite Prototype Engine (Core/prototype_composites.py, Core/vision_grader.py, cli.py, launch_tabulas_hub.py, App.jsx): Cleans Set Library references (1%-4% scanner margin trim, phase-correlation alignment, <500px down-weighting) and builds float16 Proto_Card (strictly separated across shared card numbers like Base #1 vs Flagship Collection vs Golden Mirror vs Dugout Peeks) and Proto_Finish composites (with Card-Relative Residuals for borderless inserts and team-conditioned Team Color Border / Color Match profiles). Wires 4-gate Phase 3A base exclusion (Subject_Vec, outer Border-Delta, 8x12 local patch max-delta catching stamps/autos/relics, and Back serial/tint/header gate) into <1ms Phase 3B composite parallel matching, plus GET /api/dev/prototypes/status, POST /api/dev/prototypes/rebuild, automatic TCDB post-scrape incremental updates, and the Dev Tools Prototype Cache card."
+        ],
+        "Centering Calibration & Borderless Dual-Anchor": [
+          "Learned Centering Frame Priors & Borderless Dual-Anchor Registration (Core/centering_calibration.py, Core/vision_grader.py): Persists manual outer/inner box calibration edits per (Set, Design_Family_Root, Orientation) to constrain automatic inner-frame detection within ±2.5% of nominal border insets (preventing jersey-stripe false latches), and routes borderless fronts (Stadium Club, Topps Finest, Chrome Cosmic) through Back cut registration + Front logo/nameplate shift against Set Library [Base] _F references ('Centering: Anchor+Back (Borderless)')."
+        ],
+        "Stage-0 Copy-Stacker & Kick-Out Negative Exclusion": [
+          "Physical SKU Order Preservation, 4-Signal Copy-Stacking & Stack Kick-Out / Merge APIs (Core/copy_stacker.py, Core/global_scan_queue.py, Core/batch_processor.py, Core/review_api_helpers.py, launch_tabulas_hub.py): Reserves contiguous SKUs and Stack_Seq (1..N) in exact physical scan order while clustering duplicate copies only when inner-card Subject similarity (>=0.96 + 8x12 patch gate), Inner-Border Finish_Vec color/texture, Back layout/tint hash, and Stage-1 Card # + CMP strips all agree (isolating Pink parallels, Chrome #CSMLB-1 vs Paper #SMLB-1, and glared/skewed/blurry scans). Only Stack Leaders run Stage-2 identification while members inherit confirmed identity metadata and retain their own unique SKU, _F/_B/_C files, and independent Stage-3 grade/centering. Added POST /api/batches/stacks/kick-out (detaching SKU, promoting new leader if needed, appending Excluded_Identities, and masking excluded identities across re-identification) and POST /api/batches/stacks/merge."
+        ],
+        "3-Lane Priority Triage & Dormant Stage-3 Grading": [
+          "P1 -> P2 -> P3 Priority Queue, Unknown Set Abstinence, On-Demand CardSightAI & Dormant Post-Commit Stage-3 Grading (Core/global_scan_queue.py, Core/batch_processor.py, Core/vision_grader.py, Core/review_api_helpers.py, cli.py, launch_tabulas_hub.py): Scores Stage-1 OCR signals into P1/P2/P3 lanes and claims slices strictly by priority_lane ASC, batting_order ASC, item_id ASC with automatic mid-slice P1 preemption ahead of P2/P3. Routes low-confidence P3 strike-outs to Unknown Set (Unknown_Card=True, Needs_Review=True), caps optional batch CardSightAI auto-fallback at 25 calls/batch & 1 call/stack, adds 1-click POST /api/batches/cardsight-identify with stack propagation, keeps Stage-3 workers (slot_polish_1..2) strictly dormant while any Stage-0/1/2 scan item is pending/claimed (unless forced via POST /api/inventory/backfill-stage2 with force=True), and auto-triggers Stage-3 grading on committed _My_Collection SKUs once Commit finishes and the scan queue is drained."
+        ]
+      }
+    },
+    {
       "version": "0.27.0-beta.25",
       "date": "2026-12-05",
       "title": "Guided Review UX Upgrades, Parallel & Orientation Safety, Top-Center Card # OCR & Multifeed Quarantine Review",

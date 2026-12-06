@@ -1646,6 +1646,7 @@ def process_scan_batch(
     enable_cert_lookup: bool = False,
     auto_delete_multifeeds: bool = True,
     permanent_delete_multifeeds: bool = False,
+    allow_cardsight: bool = False,
     progress_callback: Optional[Callable[[int, int, dict], None]] = None,
     log_cb: Optional[Callable[[str], None]] = None,
     should_stop_cb: Optional[Callable[[], bool]] = None,
@@ -1817,6 +1818,7 @@ def process_scan_batch(
             permanent_delete_multifeeds=permanent_delete_multifeeds,
             parallel_heavy_mode=parallel_heavy_mode,
             default_raw_price=default_raw_price,
+            allow_cardsight=allow_cardsight,
             progress_callback=progress_callback,
             log_cb=log_cb,
             should_stop_cb=should_stop_cb,
@@ -1858,6 +1860,7 @@ def _process_batch_v2_locked(
     permanent_delete_multifeeds: bool = False,
     parallel_heavy_mode: bool = False,
     default_raw_price: float = 1.0,
+    allow_cardsight: bool = False,
     progress_callback: Optional[Callable[[int, int, dict], None]] = None,
     log_cb: Optional[Callable[[str], None]] = None,
     should_stop_cb: Optional[Callable[[], bool]] = None,
@@ -1871,6 +1874,7 @@ def _process_batch_v2_locked(
     _skip_pre_ocr_multifeed_check: bool = False,
     _on_slice_item_result_cb: Optional[Callable[[dict[str, Any]], None]] = None,
     _slice_result_out: Optional[dict[str, Any]] = None,
+    _queue_db_path: Optional[Path] = None,
 ) -> tuple[Path, pd.DataFrame]:
     import Core.vision_grader as vg
     from Core.fast_ingest_prep import (
@@ -1910,10 +1914,21 @@ def _process_batch_v2_locked(
     else:
         do_fast_id_only = bool(fast_id_only)
 
+    from Core.copy_stacker import (
+        STACK_MANIFEST_COLUMNS,
+        filter_candidates_by_excluded_identities,
+        identity_matches_exclusion,
+        make_stack_id,
+        parse_excluded_identities,
+        serialize_excluded_identities,
+    )
+
     manifest_columns = list(BATCH_MANIFEST_COLUMNS)
-    for _extra_col in ("Print Label", "Card_Size") + GRADED_MANIFEST_COLUMNS:
+    for _extra_col in ("Print Label", "Card_Size", "Stage2_Status") + GRADED_MANIFEST_COLUMNS + STACK_MANIFEST_COLUMNS:
         if _extra_col not in manifest_columns:
             manifest_columns.append(_extra_col)
+    _inproc_cs_calls_used = 0
+    _inproc_cs_stacks_called: set[str] = set()
     detect_card_size_fn = _resolve_detect_card_size_fn()
     _ensure_raw_backup_fn, _get_raw_path_fn, _apply_uniform_crop_fn = _resolve_deskew_crop_helpers()
 
@@ -3151,34 +3166,196 @@ def _process_batch_v2_locked(
             pre_id_gap_s = max(0.0, (t_id_start - t_card_start) - accounted_pre_id)
             prep_idx_s = size_detect_s + scope_filter_s + pre_id_gap_s
 
-            id_res = _call_with_supported_kwargs(
-                vg.identify_and_verify_card_pipeline,
-                front_img=front_img,
-                back_oriented=back_oriented,
-                front_box=front_box_px,
-                back_box=back_box_px,
-                ocr_bundle=ocr_bundle,
-                active_root_df=unit_root_df,
-                full_root_df=active_root_df if not norm_scope_rules else root_df,
-                parallels_map=unit_parallels_map,
-                ordinary_roots=ordinary_roots,
-                template_catalog=template_catalog,
-                reviewed_by_card=reviewed_by_card,
-                reviewed_parallels=reviewed_parallels,
-                clean_locked_set=clean_locked_set,
-                clean_locked_subset=clean_locked_subset,
-                scope_filters=norm_scope_rules if norm_scope_rules else scope_filters,
-                parallel_heavy_mode=parallel_heavy_mode,
-                stamped_pr=None,
-                batch_visual_memory=batch_visual_memory,
-                log_cb=log_cb,
-                print_run_map=print_run_map,
-                front_id_crop_img=front_id_crop_img,
-                back_id_crop_img=back_id_crop_img,
-                card_size_override=effective_card_size,
-                holder_type=unit.holder_type,
-                source_hint=f"{batch_name}/{unit.source_key}",
+            cur_excluded_identities = parse_excluded_identities(
+                (cur_slice_meta or {}).get("excluded_identities")
             )
+            cur_priority_lane = int((cur_slice_meta or {}).get("priority_lane") or 2)
+            cur_stack_id_hint = str((cur_slice_meta or {}).get("stack_id") or "")
+            unit_allow_cs = bool(
+                (cur_slice_meta or {}).get("allow_cardsight", allow_cardsight)
+                if cur_slice_meta is not None
+                else allow_cardsight
+            )
+
+            eff_unit_root_df = unit_root_df
+            eff_full_root_df = active_root_df if not norm_scope_rules else root_df
+            eff_unit_pmap = unit_parallels_map
+            if cur_excluded_identities:
+                eff_unit_root_df, eff_unit_pmap = filter_candidates_by_excluded_identities(
+                    eff_unit_root_df,
+                    eff_unit_pmap,
+                    cur_excluded_identities,
+                )
+                eff_full_root_df, _ = filter_candidates_by_excluded_identities(
+                    eff_full_root_df,
+                    None,
+                    cur_excluded_identities,
+                )
+
+            _prev_rt_cs = RUNTIME_CONFIG.get("enable_cardsight_fallback", True)
+            RUNTIME_CONFIG["enable_cardsight_fallback"] = False
+            try:
+                id_res = _call_with_supported_kwargs(
+                    vg.identify_and_verify_card_pipeline,
+                    front_img=front_img,
+                    back_oriented=back_oriented,
+                    front_box=front_box_px,
+                    back_box=back_box_px,
+                    ocr_bundle=ocr_bundle,
+                    active_root_df=eff_unit_root_df,
+                    full_root_df=eff_full_root_df,
+                    parallels_map=eff_unit_pmap,
+                    ordinary_roots=ordinary_roots,
+                    template_catalog=template_catalog,
+                    reviewed_by_card=reviewed_by_card,
+                    reviewed_parallels=reviewed_parallels,
+                    clean_locked_set=clean_locked_set,
+                    clean_locked_subset=clean_locked_subset,
+                    scope_filters=norm_scope_rules if norm_scope_rules else scope_filters,
+                    parallel_heavy_mode=parallel_heavy_mode,
+                    stamped_pr=None,
+                    batch_visual_memory=batch_visual_memory,
+                    log_cb=log_cb,
+                    print_run_map=print_run_map,
+                    front_id_crop_img=front_id_crop_img,
+                    back_id_crop_img=back_id_crop_img,
+                    card_size_override=effective_card_size,
+                    holder_type=unit.holder_type,
+                    excluded_identities=cur_excluded_identities,
+                    allow_cardsight=False,
+                    source_hint=f"{batch_name}/{unit.source_key}",
+                )
+            finally:
+                RUNTIME_CONFIG["enable_cardsight_fallback"] = _prev_rt_cs
+
+            # Evaluate Unknown Set Abstinence & Optional Capped Tier-5 CardSightAI Fallback (max 25/batch & 1/stack)
+            def _is_strikeout_for_abstinence(res_d: dict[str, Any]) -> bool:
+                if bool(res_d.get("Unknown_Card")):
+                    return True
+                s_chk = str(res_d.get("Set") or "").strip()
+                cn_chk = str(res_d.get("Card_Number") or "0").strip().lstrip("#")
+                pl_chk = str(res_d.get("Player") or "").strip()
+                if s_chk in ("", "Unknown", "Unknown Set") or (
+                    cn_chk in ("", "0") and pl_chk in ("", "Unknown Player", "Unknown Card")
+                ):
+                    return True
+                try:
+                    ocr_f = float(res_d.get("OCR_Confidence") or 0.0)
+                except Exception:
+                    ocr_f = 0.0
+                has_cmp_exact = bool(str(res_d.get("detected_cmp_code") or "").strip())
+                try:
+                    vis_f = float(
+                        res_d.get("id_vis_sim")
+                        if res_d.get("id_vis_sim") is not None
+                        else (res_d.get("Template_Similarity") or 0.0)
+                    )
+                except Exception:
+                    vis_f = 0.0
+                if hasattr(vg, "evaluate_unknown_abstinence") and callable(vg.evaluate_unknown_abstinence):
+                    try:
+                        abs_eval = _call_with_supported_kwargs(
+                            vg.evaluate_unknown_abstinence,
+                            ocr_confidence=ocr_f,
+                            has_cmp_anchor=has_cmp_exact,
+                            best_subject_sim=vis_f,
+                            priority_lane=cur_priority_lane,
+                            id_result=res_d,
+                        )
+                        if isinstance(abs_eval, dict) and abs_eval.get("abstain") is not None:
+                            return bool(abs_eval["abstain"])
+                        if isinstance(abs_eval, bool):
+                            return abs_eval
+                    except Exception:
+                        pass
+                return (not has_cmp_exact) and (ocr_f < 165.0) and (vis_f < 0.74)
+
+            if _is_strikeout_for_abstinence(id_res) and unit_allow_cs:
+                cs_allowed_now = False
+                if _queue_db_path is not None:
+                    from Core.global_scan_queue import try_reserve_batch_cardsight_call
+
+                    cap_res = try_reserve_batch_cardsight_call(
+                        batch_name,
+                        cur_stack_id_hint,
+                        db_path=_queue_db_path,
+                    )
+                    cs_allowed_now = bool(cap_res.get("allowed", False))
+                else:
+                    if _inproc_cs_calls_used < 25 and (
+                        not cur_stack_id_hint or cur_stack_id_hint not in _inproc_cs_stacks_called
+                    ):
+                        _inproc_cs_calls_used += 1
+                        if cur_stack_id_hint:
+                            _inproc_cs_stacks_called.add(cur_stack_id_hint)
+                        cs_allowed_now = True
+
+                if cs_allowed_now:
+                    cs_hit: Optional[dict[str, Any]] = None
+                    try:
+                        if hasattr(vg, "identify_card_with_cardsight_fallback") and callable(
+                            vg.identify_card_with_cardsight_fallback
+                        ):
+                            cs_hit = _call_with_supported_kwargs(
+                                vg.identify_card_with_cardsight_fallback,
+                                front_img,
+                                back_img=back_oriented,
+                                checklist_df=eff_unit_root_df,
+                                active_root_df=eff_unit_root_df,
+                                excluded_identities=cur_excluded_identities,
+                                allow_cardsight=True,
+                            )
+                        elif hasattr(vg, "identify_card_via_cardsight") and callable(vg.identify_card_via_cardsight):
+                            cs_hit = _call_with_supported_kwargs(
+                                vg.identify_card_via_cardsight,
+                                front_img,
+                                checklist_df=eff_unit_root_df,
+                            )
+                    except Exception:
+                        cs_hit = None
+                    if isinstance(cs_hit, dict) and cs_hit.get("Set"):
+                        cand_cs = {
+                            "Set": cs_hit.get("Set", ""),
+                            "Subset_Parallel": cs_hit.get("Subset") or cs_hit.get("Subset_Parallel") or "Base",
+                            "Card_Number": cs_hit.get("Card_Number", ""),
+                            "Player": cs_hit.get("Player", ""),
+                        }
+                        if not identity_matches_exclusion(cand_cs, cur_excluded_identities):
+                            id_res = {
+                                **id_res,
+                                "Set": cs_hit.get("Set"),
+                                "Subset": cand_cs["Subset_Parallel"],
+                                "Card_Number": str(cs_hit.get("Card_Number") or "0").strip().lstrip("#"),
+                                "Player": str(cs_hit.get("Player") or "Unknown Player"),
+                                "Team": str(cs_hit.get("Team") or id_res.get("Team") or ""),
+                                "OCR_Signals": str(cs_hit.get("OCR_Signals") or "Tier5_CardSightAI"),
+                                "Needs_Review": bool(cs_hit.get("Needs_Review", True)),
+                                "Review_Reason": str(cs_hit.get("Review_Reason") or "tier5_cardsight"),
+                                "Unknown_Card": False,
+                            }
+
+            unknown_card_abstained = _is_strikeout_for_abstinence(id_res) and not str(
+                id_res.get("OCR_Signals") or ""
+            ).startswith("Tier5_CardSight")
+            if unknown_card_abstained:
+                raw_ocr_preserve = str(id_res.get("OCR_Signals") or "").strip()
+                if not raw_ocr_preserve and isinstance(ocr_bundle, dict):
+                    raw_lines_p = ocr_bundle.get("full_lines") or ocr_bundle.get("back_single_pass_lines") or []
+                    if isinstance(raw_lines_p, (list, tuple)) and raw_lines_p:
+                        raw_ocr_preserve = " | ".join(str(x).strip() for x in raw_lines_p[:6] if str(x or "").strip())
+                id_res = {
+                    **id_res,
+                    "Set": "Unknown Set",
+                    "Subset": "Unknown",
+                    "Card_Number": str(id_res.get("Card_Number") or "0").strip().lstrip("#") or "0",
+                    "Player": "Unknown Card",
+                    "Team": "",
+                    "Attributes": "",
+                    "OCR_Signals": raw_ocr_preserve or "Unknown_Abstinence",
+                    "Needs_Review": True,
+                    "Review_Reason": str(id_res.get("Review_Reason") or "unknown_card_abstinence"),
+                    "Unknown_Card": True,
+                }
             t_id_s = time.perf_counter() - t_id_start
 
             raw_id_set = str(id_res.get("Set") or "")
@@ -3862,6 +4039,15 @@ def _process_batch_v2_locked(
                 if (_slice_mode and cur_slice_meta is not None and cur_slice_meta.get("scan_index") is not None)
                 else int(already_done_cnt + idx)
             )
+            eff_stack_id = str((cur_slice_meta or {}).get("stack_id") or make_stack_id(batch_name, sku_str))
+            eff_stack_role = str((cur_slice_meta or {}).get("stack_role") or "leader")
+            eff_stack_seq = int((cur_slice_meta or {}).get("stack_seq") or 1)
+            eff_stack_cnt = int((cur_slice_meta or {}).get("stack_count") or 1)
+            eff_excl_json = serialize_excluded_identities(cur_excluded_identities)
+            eff_unk_bool = bool(id_res.get("Unknown_Card", False)) or (
+                set_name == "Unknown Set" and player_name in ("Unknown Card", "Unknown Player", "")
+            )
+
             base_rec = {
                 "Scan_Order": str(eff_seq_order),
                 "SKU": sku_str,
@@ -3869,10 +4055,10 @@ def _process_batch_v2_locked(
                 "Hold_Tag": "For Sale",
                 "Needs_Review": "True" if needs_rev else "False",
                 "Review_Reason": rev_reason if needs_rev else "",
-                "Set": set_name,
-                "Subset_Parallel": chosen_sub,
+                "Set": "Unknown Set" if eff_unk_bool else set_name,
+                "Subset_Parallel": "Unknown" if eff_unk_bool else chosen_sub,
                 "Card_Number": f"#{cnum_str}",
-                "Player": player_name,
+                "Player": "Unknown Card" if eff_unk_bool else player_name,
                 "Team": team_name,
                 "Print_Run": format_print_run(pr_val),
                 "Attributes": attr_str,
@@ -3921,6 +4107,13 @@ def _process_batch_v2_locked(
                 "Cert_Lookup_URL": cert_lookup_url if unit_is_graded else "",
                 "Slab_Verified": ("True" if slab_verified else "False") if unit_is_graded else "False",
                 "Skip_Label": "True" if unit_is_graded else "False",
+                "Stack_ID": eff_stack_id,
+                "Stack_Role": eff_stack_role,
+                "Stack_Count": str(eff_stack_cnt),
+                "Stack_Seq": str(eff_stack_seq),
+                "Excluded_Identities": eff_excl_json,
+                "Unknown_Card": "True" if eff_unk_bool else "False",
+                "Priority_Lane": str(cur_priority_lane),
             }
             if not unit_is_graded:
                 roi_info = compute_tier_aware_roi_and_recommendation(
@@ -3962,6 +4155,13 @@ def _process_batch_v2_locked(
                 "id_vis_sim": float(id_vis_sim_val),
                 "parallel_conf": parallel_conf_val,
                 "outside_scope_filter": bool(outside_scope_val),
+                "stack_id": eff_stack_id,
+                "stack_role": eff_stack_role,
+                "stack_seq": eff_stack_seq,
+                "stack_count": eff_stack_cnt,
+                "excluded_identities": cur_excluded_identities,
+                "unknown_card": eff_unk_bool,
+                "priority_lane": cur_priority_lane,
                 "phase_timings": {
                     "load_s": round(t_load_s, 4),
                     "fb_heuristic_s": round(t_fb_heuristic_s, 4),
@@ -4195,6 +4395,8 @@ def process_scan_micro_slice(
     permanent_delete_multifeeds: bool = False,
     parallel_heavy_mode: bool = False,
     default_raw_price: float = 1.0,
+    allow_cardsight: bool = False,
+    queue_db_path: Optional[Path] = None,
     skip_pre_ocr_multifeed_check: bool = True,
     on_item_result_cb: Optional[Callable[[dict[str, Any]], None]] = None,
     progress_callback: Optional[Callable[[int, int, dict], None]] = None,
@@ -4247,6 +4449,13 @@ def process_scan_micro_slice(
                 "item_id": raw_it.get("item_id"),
                 "scan_index": int(raw_it.get("scan_index", 0) or 0),
                 "preassigned_sku": str(raw_it.get("preassigned_sku") or "").strip(),
+                "priority_lane": int(raw_it.get("priority_lane", 2) or 2),
+                "stack_id": str(raw_it.get("stack_id") or ""),
+                "stack_role": str(raw_it.get("stack_role") or "leader"),
+                "stack_seq": int(raw_it.get("stack_seq", 1) or 1),
+                "stack_count": int(raw_it.get("stack_count", 1) or 1),
+                "excluded_identities": raw_it.get("excluded_identities") or [],
+                "allow_cardsight": bool(raw_it.get("allow_cardsight", allow_cardsight)),
             }
         )
 
@@ -4287,6 +4496,7 @@ def process_scan_micro_slice(
         permanent_delete_multifeeds=permanent_delete_multifeeds,
         parallel_heavy_mode=parallel_heavy_mode,
         default_raw_price=default_raw_price,
+        allow_cardsight=allow_cardsight,
         progress_callback=progress_callback,
         log_cb=log_cb,
         should_stop_cb=should_stop_cb,
@@ -4298,6 +4508,7 @@ def process_scan_micro_slice(
         _skip_pre_ocr_multifeed_check=skip_pre_ocr_multifeed_check,
         _on_slice_item_result_cb=_capture_item_result,
         _slice_result_out=slice_out_box,
+        _queue_db_path=queue_db_path,
     )
 
     done_ids = {ev.get("item_id") for ev in collected_results if ev.get("item_id") is not None}

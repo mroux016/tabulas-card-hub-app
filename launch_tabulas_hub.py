@@ -4586,6 +4586,23 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
             self._serve_static_file(img_path, root_dir=img_path.parent)
             return
 
+        if route == "/api/dev/prototypes/status":
+            try:
+                from Core.prototype_composites import get_prototype_cache_status
+
+                st_proto = get_prototype_cache_status()
+            except Exception as exc:
+                st_proto = {
+                    "available": False,
+                    "indexed_sets": 0,
+                    "proto_cards": 0,
+                    "proto_finishes": 0,
+                    "cache_bytes": 0,
+                    "error": str(exc),
+                }
+            self._send_json({"ok": True, "success": True, **(st_proto if isinstance(st_proto, dict) else {})}, no_cache=True)
+            return
+
         if route == "/api/multifeeds/quarantined":
             from Core.global_scan_queue import list_quarantined_multifeeds
 
@@ -5792,11 +5809,114 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
             self._send_json({"success": True, **res_del, "rows": load_inventory_df().to_dict(orient="records")})
             return
 
+        if route == "/api/dev/prototypes/rebuild":
+            import cli
+
+            pl = payload if isinstance(payload, dict) else {}
+            raw_sets = pl.get("set_names") if "set_names" in pl else pl.get("setNames")
+            set_names_list = (
+                [str(s).strip() for s in raw_sets if str(s or "").strip()]
+                if isinstance(raw_sets, list)
+                else None
+            )
+            inc_flag = bool(pl.get("incremental", True))
+            run_sync = bool(pl.get("sync", False))
+            if run_sync:
+                try:
+                    from Core.prototype_composites import rebuild_prototype_composites
+
+                    res_rb = rebuild_prototype_composites(
+                        set_names=set_names_list,
+                        incremental=inc_flag,
+                    )
+                    self._send_json({"ok": True, "success": True, "sync": True, **(res_rb if isinstance(res_rb, dict) else {})})
+                except Exception as exc:
+                    self._send_json({"ok": False, "success": False, "error": str(exc)}, status=500)
+                return
+
+            title_rb = (
+                f"🧬 Rebuild Prototypes ({len(set_names_list)} set(s))"
+                if set_names_list
+                else ("🧬 Rebuild Prototypes (Incremental)" if inc_flag else "🧬 Rebuild Prototypes (Full)")
+            )
+            res_job = cli.start_or_queue_background_job(
+                job_type="rebuild_prototypes",
+                title=title_rb,
+                payload={"set_names": set_names_list, "incremental": inc_flag},
+                lane=None,
+                execution_mode="queue",
+            )
+            _log_ui_action_to_file("DevTools", title_rb, f"Dispatched to {res_job.get('lane')} (PID {res_job.get('pid')})")
+            self._send_json({
+                "ok": True,
+                "success": True,
+                "asyncJob": True,
+                "incremental": inc_flag,
+                "set_names": set_names_list,
+                **res_job,
+                "lanes": _get_live_lanes_and_logs(),
+            })
+            return
+
+        if route == "/api/batches/stacks/kick-out" and isinstance(payload, dict):
+            from Core.review_api_helpers import kick_out_batch_stack_sku
+
+            b_name = str(payload.get("batch_name") or payload.get("batchName") or "").strip()
+            sku_s = str(payload.get("sku") or payload.get("SKU") or "").strip()
+            reid_flag = bool(payload.get("reidentify", True))
+            st_ko, ko_res = kick_out_batch_stack_sku(
+                BATCHES_DIR,
+                b_name,
+                sku_s,
+                reidentify=reid_flag,
+            )
+            if st_ko == 200:
+                _bump_revision("batches")
+            self._send_json(ko_res, status=st_ko)
+            return
+
+        if route == "/api/batches/stacks/merge" and isinstance(payload, dict):
+            from Core.review_api_helpers import merge_batch_stack_skus
+
+            b_name = str(payload.get("batch_name") or payload.get("batchName") or "").strip()
+            leader_sku = str(
+                payload.get("target_leader_sku") or payload.get("targetLeaderSku") or payload.get("leader_sku") or ""
+            ).strip()
+            raw_members = payload.get("member_skus") if "member_skus" in payload else payload.get("memberSkus")
+            member_list = [str(s).strip() for s in (raw_members or []) if str(s or "").strip()]
+            st_mg, mg_res = merge_batch_stack_skus(
+                BATCHES_DIR,
+                b_name,
+                leader_sku,
+                member_list,
+            )
+            if st_mg == 200:
+                _bump_revision("batches")
+            self._send_json(mg_res, status=st_mg)
+            return
+
+        if route == "/api/batches/cardsight-identify" and isinstance(payload, dict):
+            from Core.review_api_helpers import cardsight_identify_batch_skus
+
+            b_name = str(payload.get("batch_name") or payload.get("batchName") or "").strip()
+            raw_skus = payload.get("skus") if isinstance(payload.get("skus"), list) else None
+            skus_list = [str(s).strip() for s in raw_skus if str(s or "").strip()] if raw_skus is not None else None
+            st_cs, cs_res = cardsight_identify_batch_skus(
+                BATCHES_DIR,
+                b_name,
+                skus=skus_list,
+            )
+            if st_cs == 200:
+                _bump_revision("batches")
+            self._send_json(cs_res, status=st_cs)
+            return
+
         if route == "/api/inventory/backfill-stage2":
             from Core.database import load_inventory_df
             from Core.global_scan_queue import enqueue_stage2_polish, ensure_stage2_polish_workers
 
             pl = payload if isinstance(payload, dict) else {}
+            force_flag = bool(pl.get("force", False))
             req_skus = {str(s).strip() for s in (pl.get("skus") or []) if str(s or "").strip()}
             min_sku_raw = pl.get("min_sku")
             min_sku_val: Optional[int] = None
@@ -5848,10 +5968,14 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                     force_requeue=True,
                 )
                 total_enqueued += int(eq_res.get("enqueued") or 0)
+            dormant_s2 = False
             if matched_skus:
-                w_res = ensure_stage2_polish_workers()
+                w_res = ensure_stage2_polish_workers(force=force_flag)
                 workers_started = int(w_res.get("workers_started") or 0)
-                _bump_hub_revisions("inventory", "batches", "lanes")
+                dormant_s2 = bool(w_res.get("dormant", False))
+                _bump_revision("inventory")
+                _bump_revision("batches")
+                _bump_revision("lanes")
             self._send_json(
                 {
                     "success": True,
@@ -5860,6 +5984,8 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                     "matched": len(matched_skus),
                     "skus": matched_skus,
                     "workers_started": workers_started,
+                    "dormant": dormant_s2,
+                    "force": force_flag,
                 }
             )
             return
@@ -7734,6 +7860,16 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
 
                 _bump_revision("batches")
                 _bump_revision("commit_status")
+                s3_post_res: dict = {}
+                try:
+                    from Core.global_scan_queue import enqueue_committed_skus_for_stage3
+
+                    s3_post_res = enqueue_committed_skus_for_stage3(
+                        skus=res_commit.get("skus") or [],
+                        batch_name="Committed_Inventory",
+                    )
+                except Exception:
+                    s3_post_res = {}
                 _log_ui_action_to_file(
                     "Batch",
                     f"Committed {res_commit.get('committed_batches', len(valid_names))} batch(es)",
@@ -7748,6 +7884,7 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                     "skipped_duplicate_skus": int(res_commit.get("skipped_duplicate_skus") or 0),
                     "moved_images": int(res_commit.get("moved_images") or 0),
                     "skus": res_commit.get("skus") or [],
+                    "stage3_grading": s3_post_res,
                     "phase2_detached": bool(res_commit.get("phase2_detached", False)),
                     "phase2_pid": int(res_commit.get("phase2_pid") or 0),
                     "phase2_manifest": str(res_commit.get("phase2_manifest") or ""),

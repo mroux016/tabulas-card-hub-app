@@ -1,7 +1,7 @@
 // @ts-nocheck
 const { useState, useEffect, useMemo, useRef, useCallback, memo } = React;
 
-const APP_VERSION = '0.27.0-beta.25';
+const APP_VERSION = "0.28.0-beta.1";
 
 function matchesMultiTokenSearch(haystack, query) {
   const trimmed = String(query || '').trim();
@@ -20734,7 +20734,57 @@ function DevToolsMemoryAndShutdownPanel({ skin, pushNotification, onRunDevAction
   const [purgingMode, setPurgingMode] = useState('');
   const [clearDiskTemp, setClearDiskTemp] = useState(false);
   const [lastPurgeResult, setLastPurgeResult] = useState(null);
+  const [protoStatus, setProtoStatus] = useState(null);
+  const [protoLoading, setProtoLoading] = useState(false);
+  const [protoRebuilding, setProtoRebuilding] = useState(false);
+  const [protoIncremental, setProtoIncremental] = useState(true);
   const memEtagRef = useRef('');
+
+  const fetchPrototypeStatus = () => {
+    if (activePage !== 'dev_tools' || !devMode) return;
+    setProtoLoading(true);
+    fetch(`${API_ORIGIN}/api/dev/prototypes/status`)
+      .then((r) => r.json())
+      .then((res) => {
+        if (res && res.ok !== false) setProtoStatus(res);
+      })
+      .catch(() => {})
+      .finally(() => setProtoLoading(false));
+  };
+
+  const triggerRebuildPrototypes = () => {
+    if (protoRebuilding) return;
+    setProtoRebuilding(true);
+    fetch(`${API_ORIGIN}/api/dev/prototypes/rebuild`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ incremental: protoIncremental }),
+    })
+      .then((r) => r.json().then((res) => ({ ok: r.ok, status: r.status, res })))
+      .then(({ ok, status, res }) => {
+        if (!ok || res?.ok === false) {
+          if (typeof pushNotification === 'function') {
+            pushNotification('Prototype Rebuild Failed', res?.error || `HTTP ${status}`, 'DevTools', 'error');
+          }
+          return;
+        }
+        if (typeof pushNotification === 'function') {
+          pushNotification(
+            '🧬 Prototype Cache Rebuild Started',
+            res?.lane ? `Dispatched on ${res.lane} (incremental=${protoIncremental}).` : 'Prototype composite build queued.',
+            'DevTools',
+            'success'
+          );
+        }
+        setTimeout(() => fetchPrototypeStatus(), 1200);
+      })
+      .catch((e) => {
+        if (typeof pushNotification === 'function') {
+          pushNotification('Prototype Rebuild Error', e?.message || 'Request failed.', 'DevTools', 'error');
+        }
+      })
+      .finally(() => setProtoRebuilding(false));
+  };
 
   const fetchMemoryStats = (force = false) => {
     if (activePage !== 'dev_tools' || !devMode) return;
@@ -20759,9 +20809,11 @@ function DevToolsMemoryAndShutdownPanel({ skin, pushNotification, onRunDevAction
   useEffect(() => {
     if (activePage !== 'dev_tools' || !devMode) return undefined;
     fetchMemoryStats(false);
+    fetchPrototypeStatus();
     const onVis = () => {
       if (!document.hidden && activePage === 'dev_tools' && devMode) {
         fetchMemoryStats(false);
+        fetchPrototypeStatus();
       }
     };
     document.addEventListener('visibilitychange', onVis);
@@ -20965,6 +21017,72 @@ function DevToolsMemoryAndShutdownPanel({ skin, pushNotification, onRunDevAction
           <button type="button" onClick={() => setLastPurgeResult(null)} className="text-emerald-300 hover:text-white font-bold">✖</button>
         </div>
       )}
+
+      {/* PROTOTYPE CACHE CARD */}
+      <div className="p-3 rounded-xl bg-slate-950/90 border border-emerald-500/35 space-y-2.5 text-xs">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <div className="font-bold text-emerald-300 flex items-center gap-1.5">
+              <span>🧬</span>
+              <span>Prototype Cache</span>
+              <span className={`px-1.5 py-0.5 rounded text-[10px] font-mono ${protoStatus?.ready ? 'bg-emerald-950 text-emerald-300 border border-emerald-700/60' : 'bg-slate-900 text-slate-400 border border-slate-700'}`}>
+                {protoStatus?.ready ? `Gen #${protoStatus.generation || 1}` : 'Not Built'}
+              </span>
+            </div>
+            <div className="text-[11px] text-slate-400">
+              Zone-decomposed <span className="font-mono text-slate-300">Proto_Card</span> &amp; <span className="font-mono text-slate-300">Proto_Finish</span> float16 composites{protoStatus?.last_built_at ? ` • Built: ${protoStatus.last_built_at}` : ''}.
+            </div>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <label className="flex items-center gap-1.5 text-[11px] text-slate-300 cursor-pointer">
+              <input type="checkbox" checked={protoIncremental} onChange={(e) => setProtoIncremental(e.target.checked)} />
+              <span>Incremental</span>
+            </label>
+            <button
+              type="button"
+              disabled={protoLoading}
+              onClick={() => fetchPrototypeStatus()}
+              className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-sky-300 font-semibold text-[11px]"
+            >
+              {protoLoading ? '⏳...' : '🔄 Refresh'}
+            </button>
+            <button
+              type="button"
+              disabled={protoRebuilding}
+              onClick={() => triggerRebuildPrototypes()}
+              className="px-3 py-1 rounded-lg bg-emerald-950/90 hover:bg-emerald-800 border border-emerald-600/80 text-emerald-100 font-bold text-[11px] disabled:opacity-50"
+            >
+              {protoRebuilding ? '⏳ Queuing...' : '🧬 Rebuild Prototypes'}
+            </button>
+          </div>
+        </div>
+        <div className="grid grid-cols-2 md:grid-cols-5 gap-2 text-[11px] font-mono">
+          <div className="px-2.5 py-1.5 rounded-lg bg-slate-900 border border-slate-800">
+            <div className="text-[10px] text-slate-400">Indexed Sets</div>
+            <div className="text-emerald-300 font-bold">{(protoStatus?.sets_indexed ?? protoStatus?.indexed_sets ?? 0).toLocaleString()}</div>
+          </div>
+          <div className="px-2.5 py-1.5 rounded-lg bg-slate-900 border border-slate-800">
+            <div className="text-[10px] text-slate-400">Proto_Card</div>
+            <div className="text-cyan-300 font-bold">{(protoStatus?.proto_cards_count ?? protoStatus?.proto_cards ?? 0).toLocaleString()}</div>
+          </div>
+          <div className="px-2.5 py-1.5 rounded-lg bg-slate-900 border border-slate-800">
+            <div className="text-[10px] text-slate-400">Proto_Finish</div>
+            <div className="text-fuchsia-300 font-bold">{(protoStatus?.proto_finishes_count ?? protoStatus?.proto_finishes ?? 0).toLocaleString()}</div>
+          </div>
+          <div className="px-2.5 py-1.5 rounded-lg bg-slate-900 border border-slate-800">
+            <div className="text-[10px] text-slate-400">Borderless / Team</div>
+            <div className="text-amber-300 font-bold">
+              {(protoStatus?.borderless_families_count ?? 0).toLocaleString()} / {(protoStatus?.team_conditioned_finishes_count ?? 0).toLocaleString()}
+            </div>
+          </div>
+          <div className="px-2.5 py-1.5 rounded-lg bg-slate-900 border border-slate-800">
+            <div className="text-[10px] text-slate-400">Cache Size</div>
+            <div className="text-sky-300 font-bold">
+              {`${(((protoStatus?.cache_size_bytes ?? protoStatus?.cache_bytes ?? 0) / (1024 * 1024))).toFixed(2)} MB`}
+            </div>
+          </div>
+        </div>
+      </div>
     </div>
   );
 }

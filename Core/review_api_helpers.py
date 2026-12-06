@@ -52,6 +52,13 @@ HYDRATE_META_KEYS: tuple[str, ...] = (
     "deferred_back_file",
     "manual_override",
     "explicit_print_run_cleared",
+    "stack_id",
+    "stack_role",
+    "stack_seq",
+    "stack_count",
+    "excluded_identities",
+    "unknown_card",
+    "priority_lane",
 )
 
 META_ONLY_UPDATE_KEYS: frozenset[str] = frozenset({
@@ -3276,4 +3283,954 @@ def redetect_batch_parallels(
         "enqueued_stage2": enqueued_s2,
         "elapsed_s": elapsed_s,
         "upgrades": upgrades_list,
+    }
+
+
+# ==============================================================================
+# v0.28 COPY-STACK KICK-OUT, MERGE & ON-DEMAND CARDSIGHTAI HELPERS
+# ==============================================================================
+def _ensure_stack_columns_in_fieldnames(fieldnames: list[str]) -> list[str]:
+    from Core.copy_stacker import STACK_MANIFEST_COLUMNS
+
+    out = list(fieldnames)
+    for col in STACK_MANIFEST_COLUMNS:
+        if col not in out:
+            out.append(col)
+    return out
+
+
+def _row_scan_order_tuple(row: dict[str, Any], fallback_idx: int = 0) -> tuple[int, str]:
+    try:
+        so = int(str(row.get("Scan_Order") or "").strip())
+    except Exception:
+        so = fallback_idx + 1
+    return (so, str(row.get("SKU") or "").strip())
+
+
+def _sync_member_filenames_preserving_own_assets(
+    b_dir: Path,
+    row: dict[str, str],
+    m_entry: dict[str, Any],
+    *,
+    set_name: str,
+    subset_name: str,
+    card_number: str,
+    player_name: str,
+) -> None:
+    """
+    Updates `Front_File` / `Back_File` / `Corners_File` (and renames existing materialized
+    working files inside `b_dir` if present) using `row['SKU']` so every stack member retains
+    its own unique SKU and its own `_F`/`_B`/`_C` files.
+    """
+    sku_s = str(row.get("SKU") or "").strip()
+    if not sku_s:
+        return
+    clean_cnum = str(card_number or "").strip().lstrip("#") or "0"
+    clean_sub = str(subset_name or "Base").strip() or "Base"
+    clean_plr = str(player_name or "Unknown Player").strip() or "Unknown Player"
+    old_f = str(row.get("Front_File") or "").strip()
+    old_b = str(row.get("Back_File") or "").strip()
+    old_c = str(row.get("Corners_File") or "").strip()
+
+    f_ext = _extract_img_ext(old_f or str(m_entry.get("raw_front_path") or ""), ".jpg")
+    new_ff, new_bf, new_cf = build_card_image_filenames(
+        set_name or "Unknown Set",
+        clean_sub,
+        clean_cnum,
+        clean_plr,
+        sku_s,
+        ext=f_ext,
+    )
+
+    # Rename materialized working files in b_dir if they exist on disk
+    for old_fn, new_fn in ((old_f, new_ff), (old_b, new_bf)):
+        if old_fn and new_fn and old_fn != new_fn:
+            src_p = b_dir / old_fn
+            dst_p = b_dir / new_fn
+            if src_p.is_file() and not dst_p.exists():
+                try:
+                    os.replace(str(src_p), str(dst_p))
+                except OSError:
+                    pass
+    if old_c and new_cf and old_c != new_cf:
+        src_c = b_dir / old_c
+        dst_c = b_dir / new_cf
+        if src_c.is_file() and not dst_c.exists():
+            try:
+                os.replace(str(src_c), str(dst_c))
+                row["Corners_File"] = new_cf
+            except OSError:
+                pass
+        elif old_c and not (b_dir / old_c).is_file():
+            # Keep empty if ungraded
+            if not str(row.get("Est_PSA") or "").strip():
+                row["Corners_File"] = ""
+
+    row["Front_File"] = new_ff
+    row["Back_File"] = new_bf
+    m_entry["deferred_front_file"] = new_ff
+    m_entry["deferred_back_file"] = new_bf
+    if m_entry.get("fast_id_only") or not (b_dir / new_ff).is_file():
+        m_entry["pending_rename"] = True
+
+
+def _sync_sqlite_stack_rows(
+    batch_name: str,
+    rows_by_sku: dict[str, dict[str, str]],
+    items_meta: dict[str, dict[str, Any]],
+    touched_skus: Sequence[str],
+    *,
+    db_path: Optional[Path] = None,
+) -> None:
+    """Keeps `scan_card_items` stack & manifest JSON columns in sync with disk manifest updates."""
+    if not touched_skus:
+        return
+    try:
+        from Core.global_scan_queue import _open_queue_db, resolve_queue_db_path
+
+        eff_db = resolve_queue_db_path(db_path)
+        if not eff_db.is_file():
+            return
+        conn = _open_queue_db(eff_db, ensure_schema=True)
+        try:
+            with conn:
+                for sk in touched_skus:
+                    r = rows_by_sku.get(sk)
+                    if r is None:
+                        continue
+                    im = items_meta.get(sk) or {}
+                    st_id = str(r.get("Stack_ID") or im.get("stack_id") or "")
+                    st_role = str(r.get("Stack_Role") or im.get("stack_role") or "leader")
+                    try:
+                        st_seq = int(r.get("Stack_Seq") or im.get("stack_seq") or 1)
+                    except Exception:
+                        st_seq = 1
+                    try:
+                        st_cnt = int(r.get("Stack_Count") or im.get("stack_count") or 1)
+                    except Exception:
+                        st_cnt = 1
+                    excl_json = str(r.get("Excluded_Identities") or "[]") or "[]"
+                    unk_int = 1 if _parse_bool_flag(r.get("Unknown_Card")) else 0
+                    conn.execute(
+                        """
+                        UPDATE scan_card_items
+                        SET stack_id = ?,
+                            stack_role = ?,
+                            stack_seq = ?,
+                            stack_count = ?,
+                            excluded_identities_json = ?,
+                            unknown_card = ?,
+                            manifest_row_json = ?,
+                            item_metadata_json = ?
+                        WHERE batch_name = ? AND UPPER(TRIM(preassigned_sku)) = ?
+                        """,
+                        (
+                            st_id,
+                            st_role,
+                            st_seq,
+                            st_cnt,
+                            excl_json,
+                            unk_int,
+                            json.dumps(r, ensure_ascii=False),
+                            json.dumps(im, ensure_ascii=False, default=str),
+                            batch_name,
+                            sk.strip().upper(),
+                        ),
+                    )
+        finally:
+            conn.close()
+    except Exception:
+        pass
+
+
+def _reidentify_single_batch_card_with_exclusions(
+    b_dir: Path,
+    b_name: str,
+    row: dict[str, str],
+    m_entry: dict[str, Any],
+    excluded_identities: list[dict[str, str]],
+    *,
+    checklist_path: Optional[Path] = None,
+    templates_dir: Optional[Path] = None,
+    reviewed_dir: Optional[Path] = None,
+    reidentify_fn: Optional[Callable[..., dict[str, Any]]] = None,
+) -> dict[str, Any]:
+    """
+    Runs immediate re-identification on a single SKU with `excluded_identities` masked out
+    of ALL candidate pools (`root_df`, `parallels_map`, `catalog_mmap`, and `vision_grader`).
+    """
+    from Core.config import CHECKLIST_PATH, REFERENCE_TEMPLATES_DIR, REVIEWED_CARDS_DIR
+    from Core.copy_stacker import (
+        filter_candidates_by_excluded_identities,
+        identity_matches_exclusion,
+    )
+    from Core.database import load_master_checklist
+    import Core.vision_grader as vg
+
+    sku_s = str(row.get("SKU") or "").strip()
+    front_pil = _load_existing_batch_side_pil(b_dir, row, m_entry, "F")
+    back_pil = _load_existing_batch_side_pil(b_dir, row, m_entry, "B") or front_pil
+
+    if callable(reidentify_fn):
+        custom_res = reidentify_fn(
+            sku=sku_s,
+            batch_name=b_name,
+            front_img=front_pil,
+            back_img=back_pil,
+            row=dict(row),
+            excluded_identities=list(excluded_identities),
+        )
+        if isinstance(custom_res, dict):
+            return custom_res
+
+    eff_chk_p = Path(checklist_path) if checklist_path is not None else Path(CHECKLIST_PATH)
+    eff_tmpl_d = Path(templates_dir) if templates_dir is not None else Path(REFERENCE_TEMPLATES_DIR)
+    eff_rev_d = Path(reviewed_dir) if reviewed_dir is not None else Path(REVIEWED_CARDS_DIR)
+
+    root_df, parallels_map, ordinary_roots, print_run_map = load_master_checklist(eff_chk_p, force_reload=False)
+    masked_root_df, masked_pmap = filter_candidates_by_excluded_identities(
+        root_df,
+        parallels_map,
+        excluded_identities,
+    )
+
+    if front_pil is None:
+        # Fallback checklist resolution if image is absent in a pure metadata test
+        if masked_root_df is not None and not masked_root_df.empty:
+            cur_cnum = str(row.get("Card_Number") or "").strip().lstrip("#")
+            c_col = "Card Number" if "Card Number" in masked_root_df.columns else "Card_Number"
+            cand_df = masked_root_df
+            if cur_cnum and c_col in masked_root_df.columns:
+                sub_m = masked_root_df[
+                    masked_root_df[c_col].astype(str).str.strip().str.lstrip("#").str.upper() == cur_cnum.upper()
+                ]
+                if not sub_m.empty:
+                    cand_df = sub_m
+            r0 = cand_df.iloc[0]
+            return {
+                "Set": normalize_set_name(str(r0.get("Set") or "")),
+                "Subset": str(r0.get("Subset") or "Base"),
+                "Card_Number": str(r0.get(c_col) or "0").strip().lstrip("#"),
+                "Player": str(r0.get("Player") or "Unknown Player"),
+                "Team": str(r0.get("Team") or ""),
+                "Print_Run": str(r0.get("Print Run") or ""),
+                "Needs_Review": True,
+                "Review_Reason": "kick_out_reidentified",
+                "Unknown_Card": False,
+            }
+        return {
+            "Set": "Unknown Set",
+            "Subset": "Unknown",
+            "Card_Number": "0",
+            "Player": "Unknown Card",
+            "Team": "",
+            "Print_Run": "",
+            "Needs_Review": True,
+            "Review_Reason": "unknown_after_kick_out",
+            "Unknown_Card": True,
+        }
+
+    template_catalog, reviewed_by_card, reviewed_parallels = vg.index_set_templates_and_reviewed_cards(
+        eff_tmpl_d,
+        eff_rev_d,
+        lazy_vectors=True,
+    )
+    # Also mask excluded identities from template_catalog and reviewed_by_card
+    if isinstance(template_catalog, dict) and excluded_identities:
+        template_catalog = {
+            k: v
+            for k, v in template_catalog.items()
+            if not (
+                isinstance(k, tuple)
+                and len(k) >= 3
+                and identity_matches_exclusion(
+                    {"Set": k[0], "Subset_Parallel": k[1], "Card_Number": k[2], "Player": ""},
+                    excluded_identities,
+                )
+            )
+        }
+    if isinstance(reviewed_by_card, dict) and excluded_identities:
+        reviewed_by_card = {
+            k: v
+            for k, v in reviewed_by_card.items()
+            if not (
+                isinstance(k, tuple)
+                and len(k) >= 3
+                and identity_matches_exclusion(
+                    {"Set": k[0], "Subset_Parallel": k[1], "Card_Number": k[2], "Player": ""},
+                    excluded_identities,
+                )
+            )
+        }
+
+    _, ocr_bundle = vg.extract_back_ocr_and_orient(back_pil, preferred_angle=0)
+    f_box = vg.detect_physical_card_box(front_pil)
+    b_box = vg.detect_physical_card_box(back_pil)
+
+    from Core.batch_processor import _call_with_supported_kwargs
+
+    id_res = _call_with_supported_kwargs(
+        vg.identify_and_verify_card_pipeline,
+        front_img=front_pil,
+        back_oriented=back_pil,
+        front_box=f_box,
+        back_box=b_box,
+        ocr_bundle=ocr_bundle,
+        active_root_df=masked_root_df,
+        full_root_df=masked_root_df,
+        parallels_map=masked_pmap or {},
+        ordinary_roots=ordinary_roots,
+        template_catalog=template_catalog,
+        reviewed_by_card=reviewed_by_card,
+        reviewed_parallels=reviewed_parallels,
+        clean_locked_set="",
+        clean_locked_subset="",
+        scope_filters=None,
+        parallel_heavy_mode=False,
+        stamped_pr=None,
+        batch_visual_memory={},
+        print_run_map=print_run_map,
+        excluded_identities=excluded_identities,
+        allow_cardsight=False,
+        source_hint=f"{b_name}/{sku_s}",
+    )
+
+    # Final safety guard: never allow an excluded identity to survive re-identification
+    cand_check = {
+        "Set": id_res.get("Set", ""),
+        "Subset_Parallel": id_res.get("Subset") or id_res.get("Subset_Parallel") or "Base",
+        "Card_Number": id_res.get("Card_Number", ""),
+        "Player": id_res.get("Player", ""),
+    }
+    if identity_matches_exclusion(cand_check, excluded_identities):
+        if masked_root_df is not None and not masked_root_df.empty:
+            c_col = "Card Number" if "Card Number" in masked_root_df.columns else "Card_Number"
+            cur_cn = str(cand_check["Card_Number"] or "").strip().lstrip("#")
+            alt_df = masked_root_df[
+                masked_root_df[c_col].astype(str).str.strip().str.lstrip("#").str.upper() == cur_cn.upper()
+            ]
+            if not alt_df.empty:
+                r0 = alt_df.iloc[0]
+                return {
+                    "Set": normalize_set_name(str(r0.get("Set") or "")),
+                    "Subset": str(r0.get("Subset") or "Base"),
+                    "Card_Number": str(r0.get(c_col) or cur_cn).strip().lstrip("#"),
+                    "Player": str(r0.get("Player") or "Unknown Player"),
+                    "Team": str(r0.get("Team") or ""),
+                    "Print_Run": str(r0.get("Print Run") or ""),
+                    "Needs_Review": True,
+                    "Review_Reason": "kick_out_masked_fallback",
+                    "Unknown_Card": False,
+                }
+        return {
+            "Set": "Unknown Set",
+            "Subset": "Unknown",
+            "Card_Number": "0",
+            "Player": "Unknown Card",
+            "Team": "",
+            "Print_Run": "",
+            "Needs_Review": True,
+            "Review_Reason": "excluded_all_candidates",
+            "Unknown_Card": True,
+        }
+    return id_res
+
+
+def _apply_reidentified_result_to_row(
+    b_dir: Path,
+    row: dict[str, str],
+    m_entry: dict[str, Any],
+    id_res: dict[str, Any],
+) -> None:
+    unk_flag = bool(id_res.get("Unknown_Card")) or (
+        str(id_res.get("Set") or "").strip() == "Unknown Set"
+        and str(id_res.get("Player") or "").strip() in ("Unknown Card", "Unknown Player", "")
+    )
+    if unk_flag:
+        set_nm = "Unknown Set"
+        sub_nm = "Unknown"
+        cnum_clean = str(id_res.get("Card_Number") or "0").strip().lstrip("#") or "0"
+        plr_nm = "Unknown Card"
+        team_nm = ""
+        pr_nm = ""
+        needs_rev = True
+        rev_rsn = str(id_res.get("Review_Reason") or "unknown_card_abstinence")
+    else:
+        set_nm = normalize_set_name(str(id_res.get("Set") or row.get("Set") or ""))
+        sub_nm = str(id_res.get("Subset_Parallel") or id_res.get("Subset") or "Base").strip() or "Base"
+        cnum_clean = str(id_res.get("Card_Number") or row.get("Card_Number") or "0").strip().lstrip("#") or "0"
+        plr_nm = str(id_res.get("Player") or "Unknown Player").strip() or "Unknown Player"
+        team_nm = str(id_res.get("Team") or "").strip()
+        pr_nm = format_print_run(id_res.get("Print_Run") or id_res.get("print_run") or "")
+        needs_rev = bool(id_res.get("Needs_Review", False))
+        rev_rsn = str(id_res.get("Review_Reason") or "") if needs_rev else ""
+
+    row["Set"] = set_nm
+    row["Subset_Parallel"] = sub_nm
+    row["Card_Number"] = f"#{cnum_clean}"
+    row["Player"] = plr_nm
+    row["Team"] = team_nm
+    row["Print_Run"] = pr_nm
+    row["Unknown_Card"] = "True" if unk_flag else "False"
+    row["Needs_Review"] = "True" if needs_rev else "False"
+    row["Review_Reason"] = rev_rsn
+    if id_res.get("OCR_Signals"):
+        row["OCR_Signals"] = str(id_res["OCR_Signals"])
+    if id_res.get("OCR_Confidence") is not None:
+        row["OCR_Confidence"] = str(id_res["OCR_Confidence"])
+    if id_res.get("Template_Similarity") is not None:
+        try:
+            sim_f = float(id_res["Template_Similarity"])
+            row["Template_Similarity"] = f"{sim_f:.3f}"
+            m_entry["id_vis_sim"] = round(sim_f, 4)
+        except Exception:
+            pass
+    m_entry["unknown_card"] = unk_flag
+
+    _sync_member_filenames_preserving_own_assets(
+        b_dir,
+        row,
+        m_entry,
+        set_name=set_nm,
+        subset_name=sub_nm,
+        card_number=cnum_clean,
+        player_name=plr_nm,
+    )
+
+
+def kick_out_batch_stack_sku(
+    batches_dir: Path,
+    b_name: str,
+    sku: str,
+    *,
+    reidentify: bool = True,
+    db_path: Optional[Path] = None,
+    checklist_path: Optional[Path] = None,
+    templates_dir: Optional[Path] = None,
+    reviewed_dir: Optional[Path] = None,
+    reidentify_fn: Optional[Callable[..., dict[str, Any]]] = None,
+) -> tuple[int, dict[str, Any]]:
+    """
+    `POST /api/batches/stacks/kick-out`:
+      - Detaches `sku` into its own standalone stack (`Stack_Role="leader"`, `Stack_Count=1`, `Stack_Seq=1`, fresh `Stack_ID`).
+      - Updates the remaining former stack's `Stack_Count` & `Stack_Seq` (promoting the next member to `"leader"`
+        if the former leader was kicked out).
+      - Appends the former stack's `{"Set", "Subset_Parallel", "Card_Number", "Player"}` to `sku`'s `Excluded_Identities`.
+      - When `reidentify=True`, immediately re-identifies `sku` with `Excluded_Identities` masked out of ALL candidate pools.
+    """
+    from Core.copy_stacker import (
+        append_excluded_identity,
+        make_stack_id,
+        serialize_excluded_identities,
+    )
+
+    batches_root = Path(batches_dir).resolve()
+    b_dir = (batches_root / str(b_name or "").strip()).resolve()
+    target_sku = str(sku or "").strip()
+    if not b_name or not target_sku or not b_dir.is_relative_to(batches_root) or not b_dir.is_dir():
+        return 404, {"ok": False, "success": False, "error": f"Batch not found: {b_name}"}
+
+    man_p = b_dir / "Batch_Inventory_Manifest.csv"
+    if not man_p.is_file():
+        return 404, {"ok": False, "success": False, "error": f"Manifest not found for batch: {b_name}"}
+
+    flush_lock = b_dir / ".manifest_flush.lock"
+    touched_skus: list[str] = []
+    promoted_leader_sku = ""
+
+    with interprocess_file_lock(flush_lock, timeout=30.0):
+        fieldnames, rows = read_manifest_csv_rows(man_p)
+        fieldnames = _ensure_stack_columns_in_fieldnames(fieldnames)
+        items_meta = load_batch_items_metadata(b_dir)
+
+        rows_by_sku = {str(r.get("SKU") or "").strip(): r for r in rows if str(r.get("SKU") or "").strip()}
+        target_row = rows_by_sku.get(target_sku)
+        if target_row is None:
+            return 404, {"ok": False, "success": False, "error": f"SKU '{target_sku}' not found in '{b_name}'"}
+
+        m_target = items_meta.setdefault(target_sku, {"sku": target_sku, "batch_name": b_name})
+        old_stack_id = str(target_row.get("Stack_ID") or m_target.get("stack_id") or "").strip()
+
+        # Find former stack leader/row identity to exclude
+        former_stack_rows = [
+            (idx_r, r)
+            for idx_r, r in enumerate(rows)
+            if old_stack_id
+            and str(r.get("Stack_ID") or (items_meta.get(str(r.get("SKU") or "").strip()) or {}).get("stack_id") or "").strip()
+            == old_stack_id
+            and str(r.get("SKU") or "").strip() != target_sku
+        ]
+        ref_row_for_exclusion = target_row
+        for _, fs_r in former_stack_rows:
+            if str(fs_r.get("Stack_Role") or "").strip() == "leader":
+                ref_row_for_exclusion = fs_r
+                break
+
+        former_identity = {
+            "Set": str(ref_row_for_exclusion.get("Set") or target_row.get("Set") or ""),
+            "Subset_Parallel": str(
+                ref_row_for_exclusion.get("Subset_Parallel")
+                or target_row.get("Subset_Parallel")
+                or "Base"
+            ),
+            "Card_Number": str(ref_row_for_exclusion.get("Card_Number") or target_row.get("Card_Number") or ""),
+            "Player": str(ref_row_for_exclusion.get("Player") or target_row.get("Player") or ""),
+        }
+        updated_excl = append_excluded_identity(
+            target_row.get("Excluded_Identities") or m_target.get("excluded_identities"),
+            former_identity,
+        )
+
+        fresh_stack_id = make_stack_id(b_name, target_sku, suffix=f"ko{int(time.time() * 1000) % 100000}")
+        target_row["Stack_ID"] = fresh_stack_id
+        target_row["Stack_Role"] = "leader"
+        target_row["Stack_Count"] = "1"
+        target_row["Stack_Seq"] = "1"
+        target_row["Excluded_Identities"] = serialize_excluded_identities(updated_excl)
+
+        m_target["stack_id"] = fresh_stack_id
+        m_target["stack_role"] = "leader"
+        m_target["stack_count"] = 1
+        m_target["stack_seq"] = 1
+        m_target["excluded_identities"] = updated_excl
+        touched_skus.append(target_sku)
+
+        # Update remaining members of the former stack in exact physical Scan_Order
+        if former_stack_rows:
+            former_stack_rows.sort(key=lambda pair: _row_scan_order_tuple(pair[1], pair[0]))
+            rem_cnt = len(former_stack_rows)
+            for seq_i, (_, rem_r) in enumerate(former_stack_rows, start=1):
+                rem_sku = str(rem_r.get("SKU") or "").strip()
+                new_role = "leader" if seq_i == 1 else "member"
+                if seq_i == 1 and str(rem_r.get("Stack_Role") or "") != "leader":
+                    promoted_leader_sku = rem_sku
+                rem_r["Stack_ID"] = old_stack_id
+                rem_r["Stack_Role"] = new_role
+                rem_r["Stack_Count"] = str(rem_cnt)
+                rem_r["Stack_Seq"] = str(seq_i)
+                m_rem = items_meta.setdefault(rem_sku, {"sku": rem_sku, "batch_name": b_name})
+                m_rem["stack_id"] = old_stack_id
+                m_rem["stack_role"] = new_role
+                m_rem["stack_count"] = rem_cnt
+                m_rem["stack_seq"] = seq_i
+                touched_skus.append(rem_sku)
+
+        write_manifest_csv_rows(man_p, fieldnames, rows)
+        save_batch_items_metadata(b_dir, items_meta)
+
+    reid_res: Optional[dict[str, Any]] = None
+    if reidentify:
+        reid_res = _reidentify_single_batch_card_with_exclusions(
+            b_dir,
+            b_name,
+            dict(target_row),
+            dict(m_target),
+            updated_excl,
+            checklist_path=checklist_path,
+            templates_dir=templates_dir,
+            reviewed_dir=reviewed_dir,
+            reidentify_fn=reidentify_fn,
+        )
+        with interprocess_file_lock(flush_lock, timeout=30.0):
+            fieldnames, rows = read_manifest_csv_rows(man_p)
+            fieldnames = _ensure_stack_columns_in_fieldnames(fieldnames)
+            items_meta = load_batch_items_metadata(b_dir)
+            rows_by_sku = {str(r.get("SKU") or "").strip(): r for r in rows if str(r.get("SKU") or "").strip()}
+            if target_sku in rows_by_sku:
+                m_t2 = items_meta.setdefault(target_sku, {"sku": target_sku, "batch_name": b_name})
+                _apply_reidentified_result_to_row(b_dir, rows_by_sku[target_sku], m_t2, reid_res)
+                write_manifest_csv_rows(man_p, fieldnames, rows)
+                save_batch_items_metadata(b_dir, items_meta)
+
+    with interprocess_file_lock(flush_lock, timeout=30.0):
+        _, final_rows = read_manifest_csv_rows(man_p)
+        final_meta = load_batch_items_metadata(b_dir)
+        final_by_sku = {str(r.get("SKU") or "").strip(): r for r in final_rows if str(r.get("SKU") or "").strip()}
+        _sync_sqlite_stack_rows(b_name, final_by_sku, final_meta, touched_skus, db_path=db_path)
+
+    kicked_card = hydrate_card_dict(final_by_sku[target_sku], b_name, final_meta.get(target_sku))
+    return 200, {
+        "ok": True,
+        "success": True,
+        "batch_name": b_name,
+        "sku": target_sku,
+        "new_stack_id": fresh_stack_id,
+        "old_stack_id": old_stack_id,
+        "promoted_leader_sku": promoted_leader_sku,
+        "excluded_identities": updated_excl,
+        "reidentified": bool(reidentify),
+        "card": kicked_card,
+    }
+
+
+def merge_batch_stack_skus(
+    batches_dir: Path,
+    b_name: str,
+    target_leader_sku: str,
+    member_skus: Sequence[str],
+    *,
+    db_path: Optional[Path] = None,
+) -> tuple[int, dict[str, Any]]:
+    """
+    `POST /api/batches/stacks/merge`:
+      - Merges `member_skus` into `target_leader_sku`'s Copy Stack (`Stack_ID`, `Stack_Role="member"`,
+        updated `Stack_Count` & `Stack_Seq`).
+      - Syncs confirmed identity metadata from `target_leader_sku` onto merged members while preserving
+        each member's unique SKU, `Scan_Order`, `_F`/`_B`/`_C` files, and individual grade/centering.
+    """
+    from Core.copy_stacker import STACK_PROPAGATED_IDENTITY_FIELDS, make_stack_id
+
+    batches_root = Path(batches_dir).resolve()
+    b_dir = (batches_root / str(b_name or "").strip()).resolve()
+    leader_sku = str(target_leader_sku or "").strip()
+    clean_members = [
+        str(s).strip()
+        for s in (member_skus or [])
+        if str(s or "").strip() and str(s).strip() != leader_sku
+    ]
+    if not b_name or not leader_sku or not clean_members or not b_dir.is_relative_to(batches_root) or not b_dir.is_dir():
+        return 400, {"ok": False, "success": False, "error": "Valid batch_name, target_leader_sku, and member_skus required."}
+
+    man_p = b_dir / "Batch_Inventory_Manifest.csv"
+    if not man_p.is_file():
+        return 404, {"ok": False, "success": False, "error": f"Manifest not found for batch: {b_name}"}
+
+    flush_lock = b_dir / ".manifest_flush.lock"
+    touched_skus: set[str] = set()
+
+    with interprocess_file_lock(flush_lock, timeout=30.0):
+        fieldnames, rows = read_manifest_csv_rows(man_p)
+        fieldnames = _ensure_stack_columns_in_fieldnames(fieldnames)
+        items_meta = load_batch_items_metadata(b_dir)
+
+        rows_by_sku = {str(r.get("SKU") or "").strip(): r for r in rows if str(r.get("SKU") or "").strip()}
+        if leader_sku not in rows_by_sku:
+            return 404, {"ok": False, "success": False, "error": f"Leader SKU '{leader_sku}' not found in '{b_name}'"}
+        missing_m = [s for s in clean_members if s not in rows_by_sku]
+        if missing_m:
+            return 404, {"ok": False, "success": False, "error": f"Member SKU(s) not found: {', '.join(missing_m)}"}
+
+        leader_row = rows_by_sku[leader_sku]
+        m_leader = items_meta.setdefault(leader_sku, {"sku": leader_sku, "batch_name": b_name})
+        target_stack_id = str(leader_row.get("Stack_ID") or m_leader.get("stack_id") or "").strip()
+        if not target_stack_id:
+            target_stack_id = make_stack_id(b_name, leader_sku)
+        leader_row["Stack_ID"] = target_stack_id
+        leader_row["Stack_Role"] = "leader"
+        m_leader["stack_id"] = target_stack_id
+        m_leader["stack_role"] = "leader"
+
+        vacated_stack_ids: set[str] = set()
+        for ms in clean_members:
+            mr = rows_by_sku[ms]
+            mm = items_meta.setdefault(ms, {"sku": ms, "batch_name": b_name})
+            prev_sid = str(mr.get("Stack_ID") or mm.get("stack_id") or "").strip()
+            if prev_sid and prev_sid != target_stack_id:
+                vacated_stack_ids.add(prev_sid)
+
+            mr["Stack_ID"] = target_stack_id
+            mr["Stack_Role"] = "member"
+            mm["stack_id"] = target_stack_id
+            mm["stack_role"] = "member"
+
+            # Sync identity metadata ONLY (preserving SKU, Scan_Order, _F/_B/_C, and Est_PSA/Centering!)
+            for id_col in STACK_PROPAGATED_IDENTITY_FIELDS:
+                if id_col in leader_row or id_col in fieldnames:
+                    mr[id_col] = str(leader_row.get(id_col, "") or "")
+            mm["unknown_card"] = _parse_bool_flag(leader_row.get("Unknown_Card"))
+            _sync_member_filenames_preserving_own_assets(
+                b_dir,
+                mr,
+                mm,
+                set_name=str(leader_row.get("Set") or ""),
+                subset_name=str(leader_row.get("Subset_Parallel") or "Base"),
+                card_number=str(leader_row.get("Card_Number") or "0"),
+                player_name=str(leader_row.get("Player") or "Unknown Player"),
+            )
+            touched_skus.add(ms)
+
+        # Rebalance target stack (`target_leader_sku` stays `Stack_Seq=1`, `Stack_Role="leader"`, members `2..N` in Scan_Order)
+        target_members_sorted = sorted(
+            [
+                (idx_r, r)
+                for idx_r, r in enumerate(rows)
+                if str(r.get("Stack_ID") or "").strip() == target_stack_id
+                and str(r.get("SKU") or "").strip() != leader_sku
+            ],
+            key=lambda pair: _row_scan_order_tuple(pair[1], pair[0]),
+        )
+        new_stack_cnt = 1 + len(target_members_sorted)
+        leader_row["Stack_Count"] = str(new_stack_cnt)
+        leader_row["Stack_Seq"] = "1"
+        m_leader["stack_count"] = new_stack_cnt
+        m_leader["stack_seq"] = 1
+        touched_skus.add(leader_sku)
+
+        for seq_idx, (_, tmr) in enumerate(target_members_sorted, start=2):
+            tms = str(tmr.get("SKU") or "").strip()
+            tmr["Stack_Role"] = "member"
+            tmr["Stack_Count"] = str(new_stack_cnt)
+            tmr["Stack_Seq"] = str(seq_idx)
+            tmm = items_meta.setdefault(tms, {"sku": tms, "batch_name": b_name})
+            tmm["stack_id"] = target_stack_id
+            tmm["stack_role"] = "member"
+            tmm["stack_count"] = new_stack_cnt
+            tmm["stack_seq"] = seq_idx
+            touched_skus.add(tms)
+
+        # Rebalance any vacated former stacks
+        for old_sid in vacated_stack_ids:
+            rem_old = sorted(
+                [
+                    (idx_r, r)
+                    for idx_r, r in enumerate(rows)
+                    if str(r.get("Stack_ID") or "").strip() == old_sid
+                ],
+                key=lambda pair: _row_scan_order_tuple(pair[1], pair[0]),
+            )
+            for seq_o, (_, orow) in enumerate(rem_old, start=1):
+                osku = str(orow.get("SKU") or "").strip()
+                orole = "leader" if seq_o == 1 else "member"
+                orow["Stack_Role"] = orole
+                orow["Stack_Count"] = str(len(rem_old))
+                orow["Stack_Seq"] = str(seq_o)
+                om = items_meta.setdefault(osku, {"sku": osku, "batch_name": b_name})
+                om["stack_role"] = orole
+                om["stack_count"] = len(rem_old)
+                om["stack_seq"] = seq_o
+                touched_skus.add(osku)
+
+        write_manifest_csv_rows(man_p, fieldnames, rows)
+        save_batch_items_metadata(b_dir, items_meta)
+        _sync_sqlite_stack_rows(b_name, rows_by_sku, items_meta, sorted(touched_skus), db_path=db_path)
+
+    return 200, {
+        "ok": True,
+        "success": True,
+        "batch_name": b_name,
+        "stack_id": target_stack_id,
+        "leader_sku": leader_sku,
+        "stack_count": new_stack_cnt,
+        "merged_member_skus": clean_members,
+    }
+
+
+def cardsight_identify_batch_skus(
+    batches_dir: Path,
+    b_name: str,
+    skus: Optional[Sequence[str]] = None,
+    *,
+    db_path: Optional[Path] = None,
+    checklist_path: Optional[Path] = None,
+    cardsight_fn: Optional[Callable[..., dict[str, Any]]] = None,
+) -> tuple[int, dict[str, Any]]:
+    """
+    `POST /api/batches/cardsight-identify`:
+      - Triggers CardSightAI on demand for Unknown cards (`Unknown_Card == True` / `Set == 'Unknown Set'`)
+        or explicitly selected `skus` (deduplicated to max 1 call per Copy Stack).
+      - Masks `Excluded_Identities` and propagates identified metadata across the entire Copy Stack
+        whenever a target `sku` is a Stack Leader (or belongs to a multi-card stack)!
+    """
+    from Core.config import CHECKLIST_PATH
+    from Core.copy_stacker import (
+        STACK_PROPAGATED_IDENTITY_FIELDS,
+        filter_candidates_by_excluded_identities,
+        identity_matches_exclusion,
+        parse_excluded_identities,
+    )
+    from Core.database import load_master_checklist
+    import Core.vision_grader as vg
+
+    batches_root = Path(batches_dir).resolve()
+    b_dir = (batches_root / str(b_name or "").strip()).resolve()
+    if not b_name or not b_dir.is_relative_to(batches_root) or not b_dir.is_dir():
+        return 404, {"ok": False, "success": False, "error": f"Batch not found: {b_name}"}
+
+    man_p = b_dir / "Batch_Inventory_Manifest.csv"
+    if not man_p.is_file():
+        return 404, {"ok": False, "success": False, "error": f"Manifest not found for batch: {b_name}"}
+
+    fieldnames, rows = read_manifest_csv_rows(man_p)
+    items_meta = load_batch_items_metadata(b_dir)
+    rows_by_sku = {str(r.get("SKU") or "").strip(): r for r in rows if str(r.get("SKU") or "").strip()}
+
+    req_skus = [str(s).strip() for s in (skus or []) if str(s or "").strip()]
+    if req_skus:
+        candidate_skus = [s for s in req_skus if s in rows_by_sku]
+    else:
+        candidate_skus = [
+            str(r.get("SKU") or "").strip()
+            for r in rows
+            if str(r.get("SKU") or "").strip()
+            and (
+                _parse_bool_flag(r.get("Unknown_Card"))
+                or str(r.get("Set") or "").strip() == "Unknown Set"
+                or str(r.get("Player") or "").strip() == "Unknown Card"
+            )
+        ]
+
+    if not candidate_skus:
+        return 200, {
+            "ok": True,
+            "success": True,
+            "batch_name": b_name,
+            "calls_made": 0,
+            "updated_skus": [],
+            "propagated_member_skus": [],
+        }
+
+    # Deduplicate targets to 1 call per Copy Stack (preferring stack leader if stack has multiple cards)
+    targets_to_call: list[str] = []
+    seen_stacks: set[str] = set()
+    for sk in candidate_skus:
+        r = rows_by_sku[sk]
+        m = items_meta.get(sk) or {}
+        sid = str(r.get("Stack_ID") or m.get("stack_id") or "").strip()
+        if sid:
+            if sid in seen_stacks:
+                continue
+            seen_stacks.add(sid)
+            # If `sk` is a member and its stack leader exists in `rows_by_sku`, call on leader unless `sk` was explicitly sole target
+            if str(r.get("Stack_Role") or m.get("stack_role") or "leader") == "member" and not req_skus:
+                leader_in_stack = next(
+                    (
+                        str(rr.get("SKU") or "").strip()
+                        for rr in rows
+                        if str(rr.get("Stack_ID") or "").strip() == sid
+                        and str(rr.get("Stack_Role") or "").strip() == "leader"
+                    ),
+                    sk,
+                )
+                targets_to_call.append(leader_in_stack)
+            else:
+                targets_to_call.append(sk)
+        else:
+            targets_to_call.append(sk)
+
+    eff_chk_p = Path(checklist_path) if checklist_path is not None else Path(CHECKLIST_PATH)
+    root_df, parallels_map, _, _ = load_master_checklist(eff_chk_p, force_reload=False)
+
+    call_results: dict[str, dict[str, Any]] = {}
+    calls_made = 0
+
+    for t_sku in targets_to_call:
+        t_row = rows_by_sku[t_sku]
+        t_meta = items_meta.get(t_sku) or {}
+        excl_list = parse_excluded_identities(
+            t_row.get("Excluded_Identities") or t_meta.get("excluded_identities")
+        )
+        front_pil = _load_existing_batch_side_pil(b_dir, t_row, t_meta, "F")
+        back_pil = _load_existing_batch_side_pil(b_dir, t_row, t_meta, "B")
+        masked_df, _ = filter_candidates_by_excluded_identities(root_df, parallels_map, excl_list)
+
+        cs_res: Optional[dict[str, Any]] = None
+        calls_made += 1
+        if callable(cardsight_fn):
+            cs_res = cardsight_fn(
+                sku=t_sku,
+                batch_name=b_name,
+                front_img=front_pil,
+                back_img=back_pil,
+                excluded_identities=excl_list,
+                checklist_df=masked_df,
+            )
+        elif hasattr(vg, "identify_card_with_cardsight_fallback") and callable(vg.identify_card_with_cardsight_fallback):
+            from Core.batch_processor import _call_with_supported_kwargs
+
+            cs_res = _call_with_supported_kwargs(
+                vg.identify_card_with_cardsight_fallback,
+                front_pil,
+                back_img=back_pil,
+                checklist_df=masked_df,
+                active_root_df=masked_df,
+                excluded_identities=excl_list,
+                allow_cardsight=True,
+            )
+        elif hasattr(vg, "identify_card_via_cardsight") and callable(vg.identify_card_via_cardsight):
+            from Core.batch_processor import _call_with_supported_kwargs
+
+            cs_res = _call_with_supported_kwargs(
+                vg.identify_card_via_cardsight,
+                front_pil,
+                checklist_df=masked_df,
+            )
+
+        if isinstance(cs_res, dict) and cs_res:
+            cand = {
+                "Set": cs_res.get("Set") or cs_res.get("set_name") or "",
+                "Subset_Parallel": cs_res.get("Subset_Parallel") or cs_res.get("Subset") or cs_res.get("subset") or "Base",
+                "Card_Number": cs_res.get("Card_Number") or cs_res.get("card_number") or "",
+                "Player": cs_res.get("Player") or cs_res.get("player") or "",
+            }
+            if cand["Set"] and not identity_matches_exclusion(cand, excl_list):
+                call_results[t_sku] = {
+                    "Set": normalize_set_name(str(cand["Set"])),
+                    "Subset_Parallel": str(cand["Subset_Parallel"] or "Base"),
+                    "Card_Number": str(cand["Card_Number"] or "0").strip().lstrip("#"),
+                    "Player": str(cand["Player"] or "Unknown Player"),
+                    "Team": str(cs_res.get("Team") or cs_res.get("team") or ""),
+                    "Print_Run": format_print_run(cs_res.get("Print_Run") or cs_res.get("print_run") or ""),
+                    "Needs_Review": bool(cs_res.get("Needs_Review", False)),
+                    "Review_Reason": str(cs_res.get("Review_Reason") or ""),
+                    "OCR_Signals": str(cs_res.get("OCR_Signals") or "Tier5_CardSightAI_OnDemand"),
+                    "Unknown_Card": False,
+                }
+
+    updated_skus: list[str] = []
+    propagated_members: list[str] = []
+    flush_lock = b_dir / ".manifest_flush.lock"
+
+    if call_results:
+        with interprocess_file_lock(flush_lock, timeout=30.0):
+            fieldnames, rows = read_manifest_csv_rows(man_p)
+            fieldnames = _ensure_stack_columns_in_fieldnames(fieldnames)
+            items_meta = load_batch_items_metadata(b_dir)
+            rows_by_sku = {str(r.get("SKU") or "").strip(): r for r in rows if str(r.get("SKU") or "").strip()}
+
+            for t_sku, resolved in call_results.items():
+                if t_sku not in rows_by_sku:
+                    continue
+                t_row = rows_by_sku[t_sku]
+                t_meta = items_meta.setdefault(t_sku, {"sku": t_sku, "batch_name": b_name})
+                _apply_reidentified_result_to_row(b_dir, t_row, t_meta, resolved)
+                updated_skus.append(t_sku)
+
+                # Propagate across entire Copy Stack if `t_sku` is a Stack Leader!
+                t_role = str(t_row.get("Stack_Role") or t_meta.get("stack_role") or "leader").strip()
+                t_sid = str(t_row.get("Stack_ID") or t_meta.get("stack_id") or "").strip()
+                if t_role == "leader" and t_sid:
+                    for mr in rows:
+                        m_sku = str(mr.get("SKU") or "").strip()
+                        if not m_sku or m_sku == t_sku:
+                            continue
+                        m_meta = items_meta.setdefault(m_sku, {"sku": m_sku, "batch_name": b_name})
+                        m_sid = str(mr.get("Stack_ID") or m_meta.get("stack_id") or "").strip()
+                        if m_sid == t_sid:
+                            for id_col in STACK_PROPAGATED_IDENTITY_FIELDS:
+                                if id_col in t_row:
+                                    mr[id_col] = str(t_row.get(id_col, "") or "")
+                            m_meta["unknown_card"] = False
+                            _sync_member_filenames_preserving_own_assets(
+                                b_dir,
+                                mr,
+                                m_meta,
+                                set_name=str(t_row.get("Set") or ""),
+                                subset_name=str(t_row.get("Subset_Parallel") or "Base"),
+                                card_number=str(t_row.get("Card_Number") or "0"),
+                                player_name=str(t_row.get("Player") or "Unknown Player"),
+                            )
+                            updated_skus.append(m_sku)
+                            propagated_members.append(m_sku)
+
+            write_manifest_csv_rows(man_p, fieldnames, rows)
+            save_batch_items_metadata(b_dir, items_meta)
+            _sync_sqlite_stack_rows(b_name, rows_by_sku, items_meta, updated_skus, db_path=db_path)
+
+    return 200, {
+        "ok": True,
+        "success": True,
+        "batch_name": b_name,
+        "calls_made": calls_made,
+        "updated_skus": updated_skus,
+        "propagated_member_skus": propagated_members,
     }
