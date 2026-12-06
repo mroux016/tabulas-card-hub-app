@@ -3,6 +3,24 @@
   "product": "Tabulas Card Hub",
   "releases": [
     {
+      "version": "0.27.0-beta.25",
+      "date": "2026-12-05",
+      "title": "Guided Review UX Upgrades, Parallel & Orientation Safety, Top-Center Card # OCR & Multifeed Quarantine Review",
+      "summary": "Upgrades Guided Batch Review and Deep-Dive with top-right overlay ⟲ ⇅ ⟳ scan rotation buttons, full interactive mouse-wheel zoom/pan + CMP 3.2x fine-print preset on TCDB Front & Back reference panels, cursor-at-end Subset/Parallel pre-population on focus, and a side-by-side 🛡️ Multifeed Quarantine Review modal with 1-click Restore & ID. Eliminates Grp:/telemetry pill leakage and batch parallel contagion, adds TL_* inner-card Base-Delta parallel gating + mandatory review on heuristic parallels, adds 2x Top-Center Card # OCR and inner-artwork 0°/90°/180°/270° auto-orientation, and hardens explicit Print_Run clears + 8s post-save polling protection.",
+      "sections": {
+        "Features & Improvements": [
+          "Overlay ⟲ ⇅ ⟳ Scan Rotation & Interactive TCDB Zoom / Pan / CMP Preset (App.jsx): Replaced header rotate dropdowns in Guided Review and Deep-Dive with compact, high-contrast ⟲ (90° CCW), ⇅ (180° flip), and ⟳ (90° CW) overlay buttons inside the top-right corner of Scan Front (_F) and Scan Back (_B) viewports. Upgraded TCDB Front and TCDB Back panels to full interactive mouse-wheel zoom, click-drag pan, 1.0x magnification badge, and [TL] [TR] [BL] [BR] [CMP] [Reset] quick-jump presets (with CMP zooming 3.2x into bottom copyright/CMP fine print on Back and bottom stamp/foil edge on Front).",
+          "Cursor-at-End Subset/Parallel Combobox Pre-Population (App.jsx): Focusing Validated Subset / Parallel when the current value is non-empty and non-Base now pre-populates the search input with the current subset string and places the cursor at the end (never select-all) alongside an inline × clear button so insert parallels (e.g. '1991 Topps Baseball 35th Anniversary' -> ' All-Star' or ' Pink') can be appended immediately.",
+          "🛡️ Multifeed Quarantine (N) Side-by-Side Review Modal & Restore/Delete APIs (App.jsx, Core/multifeed_detector.py, Core/global_scan_queue.py, launch_tabulas_hub.py): Added GET /api/multifeeds/quarantined, POST /api/multifeeds/restore, and POST /api/multifeeds/delete plus live 🛡️ Multifeeds (N) badges in Batch Scan Processor Staging, Uncommitted Batches, Guided Review, and Task Monitor. Opens a side-by-side Front & Back zoomable inspection modal supporting per-item and bulk ↩️ Not a Multifeed — Restore & ID and 🗑️ Confirm Delete.",
+          "Top-Center Card # Header OCR & Inner-Artwork 0°/90°/180°/270° Auto-Orientation (Core/vision_grader.py, Core/batch_processor.py): Added a 2x-upscaled Top-Center Header ROI (x=36%-64%, y=2%-18%) with CLAHE and inverted dark-banner polarity to promote standalone 1-3 digit insert card numbers (e.g. Flagship Collection), and added inner 22%-78% artwork orientation alignment across 0°/90°/180°/270° against upright Set Library references plus automatic _B upright rotation from winning Back OCR orientation passes."
+        ],
+        "Bug Fixes": [
+          "Eliminated Grp: Telemetry Pills, Batch Parallel Contagion & Toploader False Positives (Core/parallel_inference.py, Core/vision_grader.py, Core/batch_processor.py, App.jsx): Moved Grp:..., Rej:..., BelowConf(...), and [FS=...] strings strictly to Identification_Signals (and filtered legacy tokens in App.jsx Quick-Pick pills), disabled batch-group parallel contagion unless parallel_heavy_stack is enabled, added aspect-constrained TL_* inner-card border sampling (0.8%-3.3% inside card edge) with Base-Delta gating, and enforced Needs_Review = True (parallel_verify_required) on unverified border/foil parallels and expanded variation subsets (Dugout Peeks, Super Box Companion, Companion Cards, Funko, Oversized, Autograph, Relic).",
+          "Fixed Parallel Print_Run Sync, Explicit Print_Run Clears & 8s Post-Save Polling Race (App.jsx, Core/review_api_helpers.py, Core/global_scan_queue.py, launch_tabulas_hub.py): Selecting an unnumbered parallel or Base now explicitly clears Print_Run to '' instead of retaining prior numbered print runs; explicit Print_Run == '' clears persist to disk with Manual_Override = True without checklist re-hydration; and dirty or recently-saved (8s grace window) SKUs in Guided Review and Batch Table are protected against stale background loadBatchesFromDisk overwrites while Stage-2 grading workers are active."
+        ]
+      }
+    },
+    {
       "version": "0.27.0-beta.24",
       "date": "2026-12-05",
       "title": "Fix Re-Detect Parallels Stall, Incoming Scan Redrop Visibility & Live Staging Polling",

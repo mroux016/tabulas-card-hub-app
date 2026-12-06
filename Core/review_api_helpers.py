@@ -50,6 +50,8 @@ HYDRATE_META_KEYS: tuple[str, ...] = (
     "fast_id_only",
     "deferred_front_file",
     "deferred_back_file",
+    "manual_override",
+    "explicit_print_run_cleared",
 )
 
 META_ONLY_UPDATE_KEYS: frozenset[str] = frozenset({
@@ -82,7 +84,28 @@ _MANIFEST_COLUMN_ALIASES: dict[str, str] = {
     "Parallel": "Subset_Parallel",
     "Card Number": "Card_Number",
     "Print Run": "Print_Run",
+    "print_run": "Print_Run",
+    "printRun": "Print_Run",
 }
+
+
+def _is_explicit_print_run_clear(raw_val: Any) -> bool:
+    """Returns True when the user explicitly cleared `Print_Run` (`""`, `"# /"`, `"/"`, `None`, etc.)."""
+    if raw_val is None:
+        return True
+    s = str(raw_val).strip()
+    if not s:
+        return True
+    if re.match(r"^[#\s/\\\-]+$", s) or s.lower() in ("none", "null", "n/a", "unnumbered"):
+        return True
+    return format_print_run(s) == ""
+
+
+def _is_boolean_override_flag(raw_val: Any) -> bool:
+    if isinstance(raw_val, bool):
+        return True
+    s = str(raw_val or "").strip().lower()
+    return s in ("true", "false", "1", "0", "yes", "no", "on", "off")
 
 
 _MANIFEST_MEM_CACHE_LOCK = threading.Lock()
@@ -560,37 +583,64 @@ def fast_deferred_batch_update(
                     break
 
         # Normalize incoming alias column keys (`Subset`/`Parallel` -> `Subset_Parallel`, etc.)
+        explicit_pr_in_payload = any(
+            pk in u_raw for pk in ("Print_Run", "Print Run", "print_run", "printRun")
+        )
+        raw_pr_payload: Any = None
+        if explicit_pr_in_payload:
+            for pk in ("Print_Run", "Print Run", "print_run", "printRun"):
+                if pk in u_raw:
+                    raw_pr_payload = u_raw[pk]
+                    break
+        explicit_pr_cleared = explicit_pr_in_payload and _is_explicit_print_run_clear(raw_pr_payload)
+
+        prev_sub_before = str(row.get("Subset_Parallel", row.get("Subset", "Base")) or "Base").strip() or "Base"
+        prev_manual_bool = _parse_bool_flag(row.get("Manual_Override")) or bool(m_entry.get("manual_override"))
+        explicit_manual_in_payload = "Manual_Override" in u_raw
+        explicit_manual_bool = _parse_bool_flag(u_raw.get("Manual_Override")) if explicit_manual_in_payload else False
+
         normalized_u: dict[str, Any] = {}
         for k, v in u_raw.items():
             if k in META_ONLY_UPDATE_KEYS:
                 continue
             canon_k = _MANIFEST_COLUMN_ALIASES.get(k)
             if canon_k and k not in fieldnames:
-                # Explicit canonical key wins if both canonical & alias were sent
+                # Explicit canonical key wins if both canonical & alias were sent (unless canonical was blank while alias was not, except explicit PR clear!)
+                if canon_k == "Print_Run" and explicit_pr_in_payload:
+                    normalized_u["Print_Run"] = "" if explicit_pr_cleared else format_print_run(raw_pr_payload)
+                    continue
                 if canon_k in u_raw and str(u_raw.get(canon_k) or "").strip():
                     continue
                 normalized_u[canon_k] = v
             else:
                 normalized_u[k] = v
 
+        if explicit_pr_in_payload:
+            normalized_u["Print_Run"] = "" if explicit_pr_cleared else format_print_run(raw_pr_payload)
+
         # Apply incoming non-meta column values
-        has_identity_update = False
-        explicit_pr_in_payload = ("Print_Run" in normalized_u) or ("Print Run" in normalized_u)
+        has_identity_update = bool(explicit_pr_in_payload)
+        user_edited_card = bool(explicit_pr_in_payload or explicit_manual_bool)
         for k, v in normalized_u.items():
             if k not in fieldnames:
                 fieldnames.append(k)
             val_s = "" if v is None else str(v)
-            if k in _IDENTITY_FIELDS and val_s != str(row.get(k) or ""):
-                has_identity_update = True
+            if k == "Print_Run" and explicit_pr_cleared:
+                val_s = ""
+            if k in _IDENTITY_FIELDS and k != "Manual_Override":
+                user_edited_card = True
+                if val_s != str(row.get(k) or ""):
+                    has_identity_update = True
             row[k] = val_s
 
-        # Determine manual override text if any
+        # Determine legacy text manual override (ignoring boolean True/False flags!)
         manual_val = ""
         for oc in override_cols:
             ov = str(row.get(oc) or "").strip()
-            if ov:
+            if ov and not _is_boolean_override_flag(ov):
                 manual_val = ov
                 has_identity_update = True
+                user_edited_card = True
                 break
 
         set_name = normalize_set_name(row.get("Set", ""))
@@ -598,6 +648,7 @@ def fast_deferred_batch_update(
         cnum_raw = str(row.get("Card_Number", row.get("Card Number", "")) or "").strip().lstrip("#")
         player_name = str(row.get("Player") or "").strip()
         current_sub = str(row.get("Subset_Parallel", row.get("Subset", "Base")) or "Base").strip() or "Base"
+        subset_changed_in_save = canonical_subset_key(current_sub, set_name) != canonical_subset_key(prev_sub_before, set_name)
 
         if has_identity_update or manual_val:
             if set_name not in set_chk_cache:
@@ -616,6 +667,7 @@ def fast_deferred_batch_update(
                 final_details = details
             else:
                 final_details = _fast_lookup_card_details(set_chk_slice, set_name, cnum_raw, final_sub, player_hint=player_name)
+                subset_changed_in_save = True
 
             cnum_final = final_details["card_number"] or cnum_raw
             if final_details["player"] and final_details["player"] != "Unknown Player":
@@ -624,16 +676,27 @@ def fast_deferred_batch_update(
                 player_final = player_name or "Unknown Player"
 
             team_final = final_details["team"] or str(row.get("Team") or "").strip()
-            if canonical_subset_key(final_sub, set_name) == "BASE":
+
+            # Explicit `Print_Run` clear (`""` or `"# /"`) ALWAYS wins — NEVER re-hydrate from Master_Checklist.csv!
+            if explicit_pr_cleared:
+                pr_final = ""
+                m_entry["explicit_print_run_cleared"] = True
+            elif explicit_pr_in_payload:
+                pr_final = "" if canonical_subset_key(final_sub, set_name) == "BASE" else format_print_run(raw_pr_payload)
+                m_entry["explicit_print_run_cleared"] = (pr_final == "")
+            elif canonical_subset_key(final_sub, set_name) == "BASE":
+                pr_final = ""
+                m_entry["explicit_print_run_cleared"] = False
+            elif bool(m_entry.get("explicit_print_run_cleared")) and not subset_changed_in_save:
                 pr_final = ""
             elif final_details["print_run"]:
-                pr_final = final_details["print_run"]
-            elif explicit_pr_in_payload:
-                pr_final = format_print_run(row.get("Print_Run") or row.get("Print Run") or "")
-            elif any(vs.lower() == final_sub.lower() for vs in valid_subsets):
+                pr_final = format_print_run(final_details["print_run"])
+                m_entry["explicit_print_run_cleared"] = False
+            elif subset_changed_in_save or any(vs.lower() == final_sub.lower() for vs in valid_subsets):
                 pr_final = ""
             else:
                 pr_final = format_print_run(row.get("Print_Run") or "")
+
             attr_final = final_details.get("attributes") or str(row.get("Attributes") or "").strip()
 
             row["Subset_Parallel"] = final_sub
@@ -650,7 +713,8 @@ def fast_deferred_batch_update(
             row["Attributes"] = attr_final
 
             for oc in override_cols:
-                row[oc] = ""
+                if oc != "Manual_Override":
+                    row[oc] = ""
 
             f_ext = _extract_img_ext(old_f or str(m_entry.get("raw_front_path") or ""), ".jpg")
             b_ext = _extract_img_ext(old_b or str(m_entry.get("raw_back_path") or "") or old_f, f_ext)
@@ -667,6 +731,14 @@ def fast_deferred_batch_update(
             row["Corners_File"] = new_c
             if (old_f, old_b, old_c) != (new_f, new_b, new_c):
                 renamed_count += 1
+
+        if user_edited_card or prev_manual_bool:
+            if explicit_manual_in_payload and _is_boolean_override_flag(u_raw.get("Manual_Override")) and not explicit_manual_bool and not has_identity_update:
+                row["Manual_Override"] = ""
+                m_entry["manual_override"] = False
+            else:
+                row["Manual_Override"] = "True"
+                m_entry["manual_override"] = True
 
         if str(row.get("Needs_Review") or "").strip().lower() == "false":
             sig_now = str(row.get("OCR_Signals") or "").strip()
@@ -697,6 +769,16 @@ def fast_deferred_batch_update(
     except Exception:
         pass
 
+    if target_skus_set:
+        try:
+            from Core.global_scan_queue import sync_user_card_edits_to_queue
+
+            updated_map = {str(r.get("SKU") or "").strip(): r for r in rows if str(r.get("SKU") or "").strip() in target_skus_set}
+            meta_map = {sku_k: items_meta.get(sku_k, {}) for sku_k in target_skus_set}
+            sync_user_card_edits_to_queue(b_name, updated_map, meta_map)
+        except Exception:
+            pass
+
     out_cards = [hydrate_card_dict(r, b_name, items_meta.get(str(r.get("SKU") or "").strip())) for r in rows]
     return {
         "success": True,
@@ -707,6 +789,43 @@ def fast_deferred_batch_update(
         "renamedCount": renamed_count,
         "cards": out_cards,
     }
+
+
+def update_batch_card(
+    b_dir: Path,
+    b_name: str,
+    card_or_updates: dict[str, Any] | list[dict[str, Any]],
+    get_checklist_df_fn: Optional[Callable[[str], Any]] = None,
+    recalc_roi_fn: Optional[Callable[[Any], Any]] = None,
+) -> dict[str, Any]:
+    """
+    Canonical helper for updating one or more cards in `Batch_Inventory_Manifest.csv`,
+    honoring explicit `Print_Run == ""` / `"# /"` clears and persisting `Manual_Override = True`.
+    """
+    updates_list = [card_or_updates] if isinstance(card_or_updates, dict) else list(card_or_updates or [])
+    if get_checklist_df_fn is None:
+        import Core.config as _cfg_upd
+        import pandas as pd
+
+        def _default_get_chk(s_nm: str) -> Any:
+            chk_p = Path(_cfg_upd.get_live_base_dir()) / "Data" / "Master_Checklist.csv"
+            if not chk_p.is_file() and getattr(_cfg_upd, "CHECKLIST_PATH", None):
+                chk_p = Path(_cfg_upd.CHECKLIST_PATH)
+            if not chk_p.is_file():
+                return pd.DataFrame()
+            df_c = pd.read_csv(chk_p, dtype=str, keep_default_na=False)
+            if s_nm and "Set" in df_c.columns:
+                return df_c[df_c["Set"].map(normalize_set_name) == normalize_set_name(s_nm)]
+            return df_c
+
+        get_checklist_df_fn = _default_get_chk
+    return fast_deferred_batch_update(
+        Path(b_dir),
+        str(b_name),
+        updates_list,
+        get_checklist_df_fn=get_checklist_df_fn,
+        recalc_roi_fn=recalc_roi_fn,
+    )
 
 
 def extract_sku_and_side_from_filename(filename: str) -> tuple[str, str]:
@@ -2990,7 +3109,18 @@ def redetect_batch_parallels(
             if "parallel_ambiguous" not in rev_tokens:
                 rev_tokens.append("parallel_ambiguous")
 
-        if par_res.get("clear_low_vis_sim") and not rev_tokens and not par_res.get("is_ambiguous"):
+        is_non_root_new = (
+            canonical_subset_key(new_sub, s_name) != "BASE"
+            and new_sub not in (ordinary_roots or set())
+        )
+        verified_par_lock = bool(par_res.get("verified_parallel_lock"))
+        if is_non_root_new and not verified_par_lock:
+            if "parallel_verify_required" not in rev_tokens:
+                rev_tokens.append("parallel_verify_required")
+
+        if is_non_root_new and not verified_par_lock:
+            new_needs_rev = True
+        elif par_res.get("clear_low_vis_sim") and not rev_tokens and not par_res.get("is_ambiguous"):
             new_needs_rev = False
         elif par_res.get("is_ambiguous") and canonical_subset_key(new_sub, s_name) != "BASE":
             new_needs_rev = True

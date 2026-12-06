@@ -1,7 +1,7 @@
 // @ts-nocheck
 const { useState, useEffect, useMemo, useRef, useCallback, memo } = React;
 
-const APP_VERSION = '0.27.0-beta.24';
+const APP_VERSION = '0.27.0-beta.25';
 
 function matchesMultiTokenSearch(haystack, query) {
   const trimmed = String(query || '').trim();
@@ -1234,7 +1234,74 @@ function buildBatchFullResUrl(u) {
   return `${u}${u.includes('?') ? '&' : '?'}full=1`;
 }
 
-function ZoomableCardImagePane({ src, alt, heightClass = 'h-48', enableFullResUpgrade = false }) {
+function ScanViewportRotateOverlay({ onRotate, disabled = false, sideLabel = 'Scan', className = 'absolute top-1 right-1 z-20' }) {
+  const [busyDeg, setBusyDeg] = useState(null);
+  if (typeof onRotate !== 'function') return null;
+
+  const triggerRotate = (deg, e) => {
+    if (e) {
+      e.preventDefault();
+      e.stopPropagation();
+    }
+    if (disabled || busyDeg !== null) return;
+    setBusyDeg(deg);
+    Promise.resolve(onRotate(deg)).finally(() => setBusyDeg(null));
+  };
+
+  const stopEvt = (e) => {
+    e.stopPropagation();
+  };
+
+  return (
+    <div
+      className={`${className} flex items-center gap-0.5 pointer-events-auto`}
+      onMouseDown={(e) => {
+        e.preventDefault();
+        e.stopPropagation();
+      }}
+      onPointerDown={stopEvt}
+      onDoubleClick={stopEvt}
+      onClick={stopEvt}
+    >
+      {[
+        { deg: 270, icon: '⟲', tip: `Rotate ${sideLabel} 90° CCW (270°)` },
+        { deg: 180, icon: '⇅', tip: `Flip ${sideLabel} 180°` },
+        { deg: 90, icon: '⟳', tip: `Rotate ${sideLabel} 90° CW` },
+      ].map((btn) => {
+        const isSpinning = busyDeg === btn.deg;
+        return (
+          <button
+            key={btn.deg}
+            type="button"
+            disabled={disabled || busyDeg !== null}
+            title={btn.tip}
+            aria-label={btn.tip}
+            onMouseDown={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+            }}
+            onPointerDown={stopEvt}
+            onClick={(e) => triggerRotate(btn.deg, e)}
+            className="px-1.5 py-0.5 rounded bg-slate-950/90 hover:bg-sky-700 border border-slate-500/85 hover:border-sky-300 text-white text-[11px] leading-none font-extrabold shadow-md transition disabled:opacity-40"
+          >
+            {isSpinning ? '…' : btn.icon}
+          </button>
+        );
+      })}
+    </div>
+  );
+}
+
+function ZoomableCardImagePane({
+  src,
+  alt,
+  heightClass = 'h-48',
+  enableFullResUpgrade = false,
+  panelSide = 'front',
+  onRotate = null,
+  rotateDisabled = false,
+  rotateSideLabel = '',
+}) {
   const [zoom, setZoom] = useState(1);
   const [pan, setPan] = useState({ x: 0, y: 0 });
   const [isDragging, setIsDragging] = useState(false);
@@ -1440,13 +1507,20 @@ function ZoomableCardImagePane({ src, alt, heightClass = 'h-48', enableFullResUp
             </span>
           )}
         </div>
+        {onRotate && (
+          <ScanViewportRotateOverlay
+            onRotate={onRotate}
+            disabled={rotateDisabled}
+            sideLabel={rotateSideLabel || alt || 'Scan'}
+          />
+        )}
       </div>
-      <div className="w-full flex flex-wrap items-center justify-center gap-1 text-[9.5px]">
+      <div className="w-full flex flex-wrap items-center justify-center gap-0.5 text-[9px]">
         <button
           type="button"
           onClick={() => jumpToPreset(0.14, 0.10, 2.6)}
           title="Jump ~2.6x to Top-Left corner"
-          className="px-1.5 py-0.5 rounded bg-slate-800/90 hover:bg-sky-800 border border-slate-700 text-slate-200 font-mono font-bold"
+          className="px-1 py-0.5 rounded bg-slate-800/90 hover:bg-sky-800 border border-slate-700 text-slate-200 font-mono font-bold"
         >
           TL
         </button>
@@ -1454,24 +1528,44 @@ function ZoomableCardImagePane({ src, alt, heightClass = 'h-48', enableFullResUp
           type="button"
           onClick={() => jumpToPreset(0.86, 0.10, 2.6)}
           title="Jump ~2.6x to Top-Right corner"
-          className="px-1.5 py-0.5 rounded bg-slate-800/90 hover:bg-sky-800 border border-slate-700 text-slate-200 font-mono font-bold"
+          className="px-1 py-0.5 rounded bg-slate-800/90 hover:bg-sky-800 border border-slate-700 text-slate-200 font-mono font-bold"
         >
           TR
         </button>
         <button
           type="button"
-          onClick={() => jumpToPreset(0.50, 0.88, 2.6)}
-          title="Jump ~2.6x to Bottom-Center (card # / Topps CMP code)"
-          className="px-1.5 py-0.5 rounded bg-slate-800/90 hover:bg-sky-800 border border-slate-700 text-slate-200 font-mono font-bold"
+          onClick={() => jumpToPreset(0.14, 0.90, 2.6)}
+          title="Jump ~2.6x to Bottom-Left corner"
+          className="px-1 py-0.5 rounded bg-slate-800/90 hover:bg-sky-800 border border-slate-700 text-slate-200 font-mono font-bold"
         >
-          BC
+          BL
+        </button>
+        <button
+          type="button"
+          onClick={() => jumpToPreset(0.86, 0.90, 2.6)}
+          title="Jump ~2.6x to Bottom-Right corner"
+          className="px-1 py-0.5 rounded bg-slate-800/90 hover:bg-sky-800 border border-slate-700 text-slate-200 font-mono font-bold"
+        >
+          BR
+        </button>
+        <button
+          type="button"
+          onClick={() => jumpToPreset(0.50, panelSide === 'back' ? 0.93 : 0.91, 3.2)}
+          title={
+            panelSide === 'back'
+              ? 'Jump 3.2x to bottom copyright / Topps CMP fine-print region'
+              : 'Jump 3.2x to bottom stamp / foil / serial edge'
+          }
+          className="px-1 py-0.5 rounded bg-amber-950/85 hover:bg-amber-800 border border-amber-600/70 text-amber-200 font-mono font-bold"
+        >
+          CMP
         </button>
         <button
           type="button"
           disabled={zoom <= 1.01}
           onClick={handleReset}
           title="Reset zoom to 1.0x"
-          className={`px-1.5 py-0.5 rounded border font-semibold disabled:opacity-40 ${
+          className={`px-1 py-0.5 rounded border font-semibold disabled:opacity-40 ${
             zoom > 1.01
               ? 'bg-sky-900/90 hover:bg-sky-700 border-sky-500/80 text-white'
               : 'bg-slate-900 border-slate-800 text-slate-400'
@@ -1504,6 +1598,7 @@ function _filterCachedChecklistMatches(matches, qStr) {
 function SideBySideCardComparison({
   scanFrontUrl, scanBackUrl, cornersUrl, setName, subsetName, cardNumber, tcdbCid = '',
   initialTmplFrontRel, initialTmplBackRel, heightClass = 'h-48',
+  onRotateFront = null, onRotateBack = null, rotateDisabled = false,
 }) {
   const [tmplRef, setTmplRef] = useState({
     front_rel: initialTmplFrontRel || '',
@@ -1558,12 +1653,12 @@ function SideBySideCardComparison({
   return (
     <div className={`grid ${cols} gap-2`}>
       {[
-        ['Scan Front (_F)', scanFrontUrl, 'border-slate-700 text-slate-300', false, true],
-        [`TCDB Front ${tmplRef.cid_tag ? `(${tmplRef.cid_tag})` : ''}`, tmplFrontUrl, isSynthFront ? 'border-fuchsia-500/75 text-fuchsia-200' : 'border-sky-700/70 text-sky-300', isSynthFront, false],
-        ['Scan Back (_B)', scanBackUrl, 'border-slate-700 text-slate-300', false, true],
-        [`TCDB Back ${tmplRef.cid_tag ? `(${tmplRef.cid_tag})` : ''}`, tmplBackUrl, 'border-sky-700/70 text-sky-300', false, false],
-        ...(cornersUrl ? [['8-Corner Sheet (_C)', cornersUrl, 'border-amber-700/60 text-amber-300', false, false]] : []),
-      ].map(([lbl, u, cls, showSynthBadge, isZoomable], idx) => (
+        ['Scan Front (_F)', scanFrontUrl, 'border-slate-700 text-slate-300', false, true, 'front', onRotateFront],
+        [`TCDB Front ${tmplRef.cid_tag ? `(${tmplRef.cid_tag})` : ''}`, tmplFrontUrl, isSynthFront ? 'border-fuchsia-500/75 text-fuchsia-200' : 'border-sky-700/70 text-sky-300', isSynthFront, true, 'front', null],
+        ['Scan Back (_B)', scanBackUrl, 'border-slate-700 text-slate-300', false, true, 'back', onRotateBack],
+        [`TCDB Back ${tmplRef.cid_tag ? `(${tmplRef.cid_tag})` : ''}`, tmplBackUrl, 'border-sky-700/70 text-sky-300', false, true, 'back', null],
+        ...(cornersUrl ? [['8-Corner Sheet (_C)', cornersUrl, 'border-amber-700/60 text-amber-300', false, false, 'front', null]] : []),
+      ].map(([lbl, u, cls, showSynthBadge, isZoomable, pSide, rotHandler], idx) => (
         <div key={idx} className={`bg-slate-950/90 border ${cls} rounded-xl p-2 flex flex-col items-center shadow-inner`}>
           <div className="flex flex-wrap items-center justify-center gap-1 mb-1 max-w-full">
             <span className="text-[10px] font-bold truncate max-w-full">{lbl}</span>
@@ -1582,13 +1677,26 @@ function SideBySideCardComparison({
                 src={u}
                 alt={lbl}
                 heightClass={heightClass}
+                panelSide={pSide}
+                onRotate={rotHandler}
+                rotateDisabled={rotateDisabled}
+                rotateSideLabel={lbl}
                 enableFullResUpgrade={typeof u === 'string' && u.includes('/static/batches/')}
               />
             ) : (
               <img src={u} alt={lbl} className={`${heightClass} w-auto object-contain rounded`} />
             )
           ) : (
-            <div className={`${heightClass} flex items-center justify-center text-[10px] text-slate-500`}>No Image</div>
+            <div className={`${heightClass} w-full relative flex items-center justify-center text-[10px] text-slate-500`}>
+              <span>No Image</span>
+              {rotHandler && (
+                <ScanViewportRotateOverlay
+                  onRotate={rotHandler}
+                  disabled={rotateDisabled}
+                  sideLabel={lbl}
+                />
+              )}
+            </div>
           )}
         </div>
       ))}
@@ -2085,6 +2193,79 @@ function RotateDropdownButton({ label, onRotate, disabled = false, title = '', c
   );
 }
 
+function isDiagnosticParallelToken(rawVal) {
+  const s = String(rawVal || '').trim();
+  if (!s) return true;
+  return /^(Grp:|Rej:|BelowConf|\[FS=)/i.test(s);
+}
+
+function getInitialParallelFilterFromValue(rawVal) {
+  const trimmed = String(rawVal || '').trim();
+  if (!trimmed || trimmed.toLowerCase() === 'base' || isDiagnosticParallelToken(trimmed)) {
+    return '';
+  }
+  return trimmed;
+}
+
+function parseQuickPickCandidatePills(card) {
+  if (!card || typeof card !== 'object') return [];
+  const seen = new Set();
+  const out = [];
+  const pushSeg = (rawSeg) => {
+    const s = String(rawSeg || '').trim();
+    if (!s || s.includes('(Locked)') || isDiagnosticParallelToken(s)) return;
+    const m = s.match(/^([^(]+)\((.+)\)$/);
+    const name = (m ? m[1] : s).trim();
+    const detail = m ? m[2].trim() : '';
+    if (!name || isDiagnosticParallelToken(name) || isDiagnosticParallelToken(detail)) return;
+    const key = name.toLowerCase();
+    if (seen.has(key)) return;
+    seen.add(key);
+    out.push({ name, detail });
+  };
+
+  const rawParCands = String(card.Parallel_Candidates || '').trim();
+  if (rawParCands) {
+    rawParCands.split(/\||;/).forEach(pushSeg);
+  }
+  const rawTop3 = String(card.Top_3_Template_Candidates || '').trim();
+  if (rawTop3 && !rawTop3.includes('(Locked)')) {
+    rawTop3.split('|').forEach(pushSeg);
+  }
+  return out.slice(0, 5);
+}
+
+function resolveChecklistOptionPrintRun(canonSub, knownPrintRun, optsData = null, optObj = null) {
+  const cleanSub = String(canonSub || '').trim();
+  if (!cleanSub) return '';
+  const subLow = cleanSub.toLowerCase();
+  if (subLow === 'base' || subLow === 'base set') return '';
+  if (optObj && typeof optObj === 'object' && optObj.printRun !== undefined) {
+    return String(optObj.printRun || '').trim();
+  }
+  if (knownPrintRun !== undefined && String(knownPrintRun).trim() !== '') {
+    return String(knownPrintRun).trim();
+  }
+  const optList = Array.isArray(optsData?.options) ? optsData.options : [];
+  if (optList.length > 0) {
+    const matchedOpt = optList.find(
+      (o) =>
+        String(o?.subset || o?.name || '').trim().toLowerCase() === subLow ||
+        String(o?.name || '').trim().toLowerCase() === subLow
+    );
+    if (matchedOpt && matchedOpt.printRun !== undefined) {
+      return String(matchedOpt.printRun || '').trim();
+    }
+  }
+  const prMap = optsData?.printRuns && typeof optsData.printRuns === 'object' ? optsData.printRuns : null;
+  if (prMap) {
+    if (prMap[cleanSub] !== undefined) return String(prMap[cleanSub] || '').trim();
+    const ciKey = Object.keys(prMap).find((k) => k.trim().toLowerCase() === subLow);
+    if (ciKey !== undefined) return String(prMap[ciKey] || '').trim();
+  }
+  return '';
+}
+
 function PortalParallelDropdown({
   value = 'Base',
   options = ['Base'],
@@ -2102,12 +2283,17 @@ function PortalParallelDropdown({
   const [open, setOpen] = useState(false);
   const [filterQ, setFilterQ] = useState('');
   const triggerRef = useRef(null);
+  const triggerInputRef = useRef(null);
   const portalMenuRef = useRef(null);
   const filterInputRef = useRef(null);
   const committingOptionRef = useRef(false);
   const typedInTriggerRef = useRef(false);
+  const openModeRef = useRef('focus');
+  const latestValueRef = useRef(value);
+  latestValueRef.current = value;
 
-  const openMenu = () => {
+  const openMenu = (mode = 'focus') => {
+    openModeRef.current = mode;
     setOpen((prev) => {
       if (!prev && typeof onOpen === 'function') onOpen();
       return true;
@@ -2116,9 +2302,17 @@ function PortalParallelDropdown({
 
   useEffect(() => {
     if (!open) return undefined;
-    setFilterQ('');
+    const initQ = openModeRef.current === 'browse_all' ? '' : getInitialParallelFilterFromValue(latestValueRef.current);
+    setFilterQ(initQ);
     const focusT = setTimeout(() => {
-      if (filterInputRef.current) filterInputRef.current.focus();
+      const el = filterInputRef.current;
+      if (el) {
+        el.focus();
+        const endPos = el.value.length;
+        try {
+          el.setSelectionRange(endPos, endPos);
+        } catch (_) {}
+      }
     }, 10);
     return () => clearTimeout(focusT);
   }, [open]);
@@ -2128,9 +2322,10 @@ function PortalParallelDropdown({
     const out = [];
     (Array.isArray(options) ? options : []).forEach((item) => {
       const name = String(typeof item === 'string' ? item : (item?.name || item?.subset || item?.value || '')).trim();
-      if (!name || seen.has(name)) return;
+      if (!name || isDiagnosticParallelToken(name) || seen.has(name)) return;
       seen.add(name);
       const subset = String((typeof item === 'object' && (item?.subset || item?.Subset || item?.Subset_Parallel)) || name).trim() || name;
+      if (isDiagnosticParallelToken(subset)) return;
       const parallel = String((typeof item === 'object' && (item?.parallel !== undefined ? item.parallel : item?.Parallel)) ?? name).trim();
       const pr = (typeof item === 'object' && item?.printRun !== undefined)
         ? String(item.printRun || '')
@@ -2163,17 +2358,24 @@ function PortalParallelDropdown({
     }, 160);
   };
 
+  const hasClearableTriggerVal = Boolean(getInitialParallelFilterFromValue(value));
+
   return (
     <div ref={triggerRef} className={wrapperClassName}>
       <input
+        ref={triggerInputRef}
         type="text"
-        value={value}
+        value={isDiagnosticParallelToken(value) ? 'Base' : value}
         placeholder={placeholder}
-        onFocus={() => {
+        onFocus={(e) => {
           typedInTriggerRef.current = false;
-          openMenu();
+          const endPos = String(e.currentTarget.value || '').length;
+          try {
+            e.currentTarget.setSelectionRange(endPos, endPos);
+          } catch (_) {}
+          openMenu('focus');
         }}
-        onClick={() => openMenu()}
+        onClick={() => openMenu('focus')}
         onChange={(e) => {
           typedInTriggerRef.current = true;
           if (onChangeText) onChangeText(e.target.value);
@@ -2194,12 +2396,38 @@ function PortalParallelDropdown({
         }}
         className={inputClassName}
       />
+      {hasClearableTriggerVal && (
+        <button
+          type="button"
+          tabIndex={-1}
+          onMouseDown={(e) => {
+            e.preventDefault();
+            e.stopPropagation();
+          }}
+          onClick={(e) => {
+            e.stopPropagation();
+            openModeRef.current = 'browse_all';
+            setFilterQ('');
+            if (!open) {
+              if (typeof onOpen === 'function') onOpen();
+              setOpen(true);
+            } else if (filterInputRef.current) {
+              filterInputRef.current.focus();
+            }
+          }}
+          title="Clear search filter to browse all parallels"
+          className="px-1 py-0.5 -ml-12 mr-5 rounded text-[11px] text-slate-400 hover:text-white hover:bg-slate-800 shrink-0 leading-none"
+        >
+          ×
+        </button>
+      )}
       <button
         type="button"
         tabIndex={-1}
         onMouseDown={(e) => { e.preventDefault(); e.stopPropagation(); }}
         onClick={(e) => {
           e.stopPropagation();
+          openModeRef.current = 'browse_all';
           setOpen((v) => {
             const next = !v;
             if (next && typeof onOpen === 'function') onOpen();
@@ -2223,25 +2451,47 @@ function PortalParallelDropdown({
         className="rounded-xl bg-slate-900 border border-sky-600/80 shadow-2xl flex flex-col"
       >
         <div className="sticky top-0 z-10 bg-slate-950/95 border-b border-slate-800 p-2 flex items-center gap-2">
-          <input
-            ref={filterInputRef}
-            type="text"
-            value={filterQ}
-            onChange={(e) => setFilterQ(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter') {
-                e.preventDefault();
-                if (filteredOptions.length > 0) {
-                  commitOptionSelection(filteredOptions[0]);
-                } else if (filterQ.trim()) {
-                  const customVal = filterQ.trim();
-                  commitOptionSelection({ name: customVal, subset: customVal, parallel: customVal, printRun: '' });
+          <div className="relative flex-1 flex items-center">
+            <input
+              ref={filterInputRef}
+              type="text"
+              value={filterQ}
+              onChange={(e) => setFilterQ(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  e.preventDefault();
+                  if (filteredOptions.length > 0) {
+                    commitOptionSelection(filteredOptions[0]);
+                  } else if (filterQ.trim()) {
+                    const customVal = filterQ.trim();
+                    commitOptionSelection({ name: customVal, subset: customVal, parallel: customVal, printRun: '' });
+                  }
                 }
-              }
-            }}
-            placeholder="Filter parallels (e.g. Gold, Refractor, /50)..."
-            className="flex-1 bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1 text-xs text-white focus:outline-none focus:border-sky-500"
-          />
+              }}
+              placeholder="Filter parallels (e.g. Gold, Refractor, /50)..."
+              className="w-full bg-slate-900 border border-slate-700 rounded-lg pl-2.5 pr-7 py-1 text-xs text-white focus:outline-none focus:border-sky-500"
+            />
+            {filterQ && (
+              <button
+                type="button"
+                tabIndex={-1}
+                aria-label="Clear subset search"
+                title="Clear filter to view all parallels"
+                onMouseDown={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                }}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setFilterQ('');
+                  if (filterInputRef.current) filterInputRef.current.focus();
+                }}
+                className="absolute right-1.5 px-1.5 py-0.5 rounded text-xs font-bold text-slate-400 hover:text-white hover:bg-slate-800 leading-none"
+              >
+                ×
+              </button>
+            )}
+          </div>
           <span className="text-[10px] font-mono text-slate-400 shrink-0">
             {loading ? '...' : `${filteredOptions.length}/${normalizedOptions.length}`}
           </span>
@@ -2360,9 +2610,7 @@ function BatchRowParallelCell({ card, onSelectParallel, onChangeParallelText }) 
       onOpen={loadRowParallelOptions}
       onSelect={(nextPar, knownPrintRun, optObj) => {
         const canonSub = String(optObj?.subset || nextPar || 'Base').trim() || 'Base';
-        const prVal = canonSub.toLowerCase() === 'base'
-          ? ''
-          : String(knownPrintRun || (optsState.printRuns && optsState.printRuns[canonSub]) || '');
+        const prVal = resolveChecklistOptionPrintRun(canonSub, knownPrintRun, optsState, optObj);
         if (onSelectParallel) onSelectParallel(canonSub, prVal);
       }}
       onChangeText={(txt) => {
@@ -2602,9 +2850,7 @@ function BatchDeepDiveSwapBar({
             loading={ddParOpts.loading}
             onSelect={(nextPar, knownPrintRun, optObj) => {
               const canonSub = String(optObj?.subset || nextPar || 'Base').trim() || 'Base';
-              const prVal = canonSub.toLowerCase() === 'base'
-                ? ''
-                : String(knownPrintRun || (ddParOpts.printRuns && ddParOpts.printRuns[canonSub]) || '');
+              const prVal = resolveChecklistOptionPrintRun(canonSub, knownPrintRun, ddParOpts, optObj);
               updateDdDraft((prev) => ({
                 ...prev,
                 Subset_Parallel: canonSub,
@@ -2642,6 +2888,7 @@ function BatchDeepDiveSwapBar({
                 setSavingDdCard(true);
                 const { Subset: _ignSub, Parallel: _ignPar, _reviewTouched: _ignRev, ...cleanCard } = card || {};
                 const finalSub = String(cleanCard.Subset_Parallel || ddSub || 'Base').trim() || 'Base';
+                const finalPr = cleanCard.Print_Run !== undefined ? String(cleanCard.Print_Run) : String(baselineCard.Print_Run ?? '');
                 Promise.resolve(
                   onSaveCard(
                     {
@@ -2649,7 +2896,8 @@ function BatchDeepDiveSwapBar({
                       ...cleanCard,
                       SKU: card.SKU,
                       Subset_Parallel: finalSub,
-                      Manual_Override: hasDdIdentityChanges ? finalSub : '',
+                      Print_Run: finalPr,
+                      Manual_Override: hasDdIdentityChanges ? (cleanCard.Manual_Override || finalSub) : '',
                       Needs_Review: 'False',
                     },
                     { confirmOnly: !hasDdIdentityChanges, stayOnCard: true }
@@ -3203,10 +3451,16 @@ function GuidedReviewCardItem({
         if (d && d.exact && d.exact.player && d.exact.player !== 'Unknown Player') {
           applyDraftPatch((prev) => {
             const activeSub = String(prev.Subset_Parallel ?? prev.Subset ?? requestedSub).trim() || 'Base';
-            const isBaseSub = activeSub.toLowerCase() === 'base';
-            const resolvedPr = isBaseSub
-              ? ''
-              : (d.exact.print_run || (opts.preservePrintRun !== undefined ? opts.preservePrintRun : (prev.Print_Run || '')));
+            const subLow = activeSub.toLowerCase();
+            const isBaseSub = subLow === 'base' || subLow === 'base set';
+            let resolvedPr = '';
+            if (!isBaseSub) {
+              if (opts.preservePrintRun !== undefined) {
+                resolvedPr = String(opts.preservePrintRun ?? '');
+              } else {
+                resolvedPr = String(d.exact.print_run || '');
+              }
+            }
             return {
               ...prev,
               Card_Number: `#${d.exact.card_number || cleanCn}`,
@@ -3222,27 +3476,25 @@ function GuidedReviewCardItem({
       .catch(() => {});
   };
 
-  // Parse Top_3_Template_Candidates pills for 1-click subset switching
-  const candidatePills = useMemo(() => {
-    const raw = String(card.Top_3_Template_Candidates || '').trim();
-    if (!raw || raw.includes('(Locked)')) return [];
-    return raw.split('|').map((seg) => {
-      const s = seg.trim();
-      const m = s.match(/^([^(]+)\((.+)\)$/);
-      return m ? { name: m[1].trim(), detail: m[2].trim() } : null;
-    }).filter(Boolean).slice(0, 4);
-  }, [card.Top_3_Template_Candidates]);
+  // Parse Top_3_Template_Candidates & Parallel_Candidates pills for 1-click subset switching (filtering legacy Grp:/Rej:/BelowConf/[FS= tokens)
+  const candidatePills = useMemo(
+    () => parseQuickPickCandidatePills(card),
+    [card.Top_3_Template_Candidates, card.Parallel_Candidates]
+  );
 
   const validSubsetsList = useMemo(() => {
-    const fromCard = String(card.Valid_Checklist_Subsets || '').split('|').map((s) => s.trim()).filter(Boolean);
+    const fromCard = String(card.Valid_Checklist_Subsets || '')
+      .split('|')
+      .map((s) => s.trim())
+      .filter((s) => Boolean(s) && !isDiagnosticParallelToken(s));
     const parNames = Array.isArray(parallelOptsData.options) && parallelOptsData.options.length > 0
-      ? parallelOptsData.options.map((o) => String(o.subset || o.name || '').trim()).filter(Boolean)
-      : (parallelOptsData.parallels || []);
+      ? parallelOptsData.options.map((o) => String(o.subset || o.name || '').trim()).filter((s) => Boolean(s) && !isDiagnosticParallelToken(s))
+      : (parallelOptsData.parallels || []).filter((s) => Boolean(s) && !isDiagnosticParallelToken(s));
     const merged = Array.from(new Set([
       ...parNames,
-      curSub,
+      !isDiagnosticParallelToken(curSub) ? curSub : '',
       ...fromCard,
-      ...(lookupData.subsets || []),
+      ...(lookupData.subsets || []).filter((s) => Boolean(s) && !isDiagnosticParallelToken(s)),
       'Base',
     ].filter(Boolean)));
     return merged;
@@ -3252,6 +3504,8 @@ function GuidedReviewCardItem({
   const rawBackUrl = card.Back_File ? `${API_ORIGIN}/static/batches/${bEnc}/${encodeURIComponent(card.Back_File)}${bustQ}` : '';
   const displayFrontUrl = optimisticSwapped ? rawBackUrl : rawFrontUrl;
   const displayBackUrl = optimisticSwapped ? rawFrontUrl : rawBackUrl;
+  const activeFrontFile = optimisticSwapped ? card.Back_File : card.Front_File;
+  const activeBackFile = optimisticSwapped ? card.Front_File : card.Back_File;
 
   const triggerSwapFB = (reidentify = false) => {
     if (!onSwapFB || swappingFB) return;
@@ -3354,22 +3608,6 @@ function GuidedReviewCardItem({
                 {swappingFB ? '⏳ Working...' : '⇄ Swap & Re-ID'}
               </button>
             </>
-          )}
-          {card.Front_File && (
-            <RotateDropdownButton
-              label="Front"
-              disabled={swappingFB}
-              onRotate={(deg) => Promise.resolve(onRotateSide(card.Front_File, deg)).then((ok) => { if (ok !== false) setImgBust(Date.now()); })}
-              title="Rotate Scan Front on disk (+90°, 180°, -90°)"
-            />
-          )}
-          {card.Back_File && (
-            <RotateDropdownButton
-              label="Back"
-              disabled={swappingFB}
-              onRotate={(deg) => Promise.resolve(onRotateSide(card.Back_File, deg)).then((ok) => { if (ok !== false) setImgBust(Date.now()); })}
-              title="Rotate Scan Back on disk (+90°, 180°, -90°)"
-            />
           )}
           {onReplaceImages && (
             <button
@@ -3483,9 +3721,7 @@ function GuidedReviewCardItem({
                         type="button"
                         onClick={() => {
                           const pillSub = String(cp.name || 'Base').trim() || 'Base';
-                          const pillPr = pillSub.toLowerCase() === 'base'
-                            ? ''
-                            : String((parallelOptsData.printRuns && parallelOptsData.printRuns[pillSub]) || '');
+                          const pillPr = resolveChecklistOptionPrintRun(pillSub, '', parallelOptsData, null);
                           applyDraftPatch((prev) => ({
                             ...prev,
                             Subset_Parallel: pillSub,
@@ -3499,7 +3735,7 @@ function GuidedReviewCardItem({
                         }}
                         className="px-2 py-0.5 rounded-md bg-sky-950/80 hover:bg-sky-800 border border-sky-700/70 text-sky-200 font-mono text-[10px]"
                       >
-                        {cp.name} ({cp.detail})
+                        {cp.detail ? `${cp.name} (${cp.detail})` : cp.name}
                       </button>
                     ))}
                   </div>
@@ -3535,6 +3771,17 @@ function GuidedReviewCardItem({
         initialTmplFrontRel={draft.Matched_Template_Front !== undefined ? draft.Matched_Template_Front : card.Matched_Template_Front}
         initialTmplBackRel={draft.Matched_Template_Back !== undefined ? draft.Matched_Template_Back : card.Matched_Template_Back}
         heightClass={imageHeightClass}
+        rotateDisabled={swappingFB}
+        onRotateFront={
+          onRotateSide && activeFrontFile
+            ? (deg) => Promise.resolve(onRotateSide(activeFrontFile, deg)).then((ok) => { if (ok !== false) setImgBust(Date.now()); })
+            : null
+        }
+        onRotateBack={
+          onRotateSide && activeBackFile
+            ? (deg) => Promise.resolve(onRotateSide(activeBackFile, deg)).then((ok) => { if (ok !== false) setImgBust(Date.now()); })
+            : null
+        }
       />
 
       {/* CHECKLIST TYPE-AHEAD SEARCH & AUTOFILL BAR */}
@@ -3677,9 +3924,7 @@ function GuidedReviewCardItem({
             loading={parallelOptsData.loading}
             onSelect={(nextPar, knownPrintRun, optObj) => {
               const canonSub = String(optObj?.subset || nextPar || 'Base').trim() || 'Base';
-              const prVal = canonSub.toLowerCase() === 'base'
-                ? ''
-                : String(knownPrintRun || (parallelOptsData.printRuns && parallelOptsData.printRuns[canonSub]) || '');
+              const prVal = resolveChecklistOptionPrintRun(canonSub, knownPrintRun, parallelOptsData, optObj);
               applyDraftPatch((prev) => ({
                 ...prev,
                 Subset_Parallel: canonSub,
@@ -3714,8 +3959,15 @@ function GuidedReviewCardItem({
         <div>
           <label className="block text-[10px] text-slate-400 mb-0.5">Print Run</label>
           <input
-            value={draft.Print_Run || ''}
-            onChange={(e) => applyDraftPatch((prev) => ({ ...prev, Print_Run: e.target.value }))}
+            value={draft.Print_Run ?? ''}
+            onChange={(e) => {
+              const nextPrVal = e.target.value;
+              applyDraftPatch((prev) => ({
+                ...prev,
+                Print_Run: nextPrVal,
+                Manual_Override: prev.Manual_Override || String(prev.Subset_Parallel ?? prev.Subset ?? curSub ?? 'Base').trim() || 'Base',
+              }));
+            }}
             placeholder="#/"
             className="w-full bg-slate-950 border border-slate-700 rounded-lg px-2 py-1.5 text-xs font-mono text-amber-300"
           />
@@ -3749,6 +4001,7 @@ function GuidedReviewCardItem({
               if (finalNeedsRev === 'False') setOptimisticConfirmed(true);
               const { _reviewTouched: _ignoredReviewTouched, Subset: _ignoredSub, Parallel: _ignoredPar, ...cleanDraft } = latestDraft;
               const finalSub = String(cleanDraft.Subset_Parallel ?? latestDraft.Subset ?? curSub ?? 'Base').trim() || 'Base';
+              const finalPr = cleanDraft.Print_Run !== undefined ? String(cleanDraft.Print_Run) : String(card.Print_Run ?? '');
               Promise.resolve(
                 onSaveOne(
                   {
@@ -3756,8 +4009,9 @@ function GuidedReviewCardItem({
                     ...cleanDraft,
                     SKU: card.SKU,
                     Subset_Parallel: finalSub,
+                    Print_Run: finalPr,
                     Needs_Review: isConfirmOnly ? 'False' : finalNeedsRev,
-                    Manual_Override: isConfirmOnly ? '' : finalSub,
+                    Manual_Override: isConfirmOnly ? '' : (cleanDraft.Manual_Override || finalSub),
                   },
                   { confirmOnly: isConfirmOnly }
                 )
@@ -3947,10 +4201,16 @@ function InventoryGuidedCardItem({
         if (d && d.exact && d.exact.player && d.exact.player !== 'Unknown Player') {
           applyDraftPatch((prev) => {
             const activeSub = String(prev.Subset ?? requestedSub).trim() || 'Base';
-            const isBaseSub = activeSub.toLowerCase() === 'base';
-            const resolvedPr = isBaseSub
-              ? ''
-              : (d.exact.print_run || (opts.preservePrintRun !== undefined ? opts.preservePrintRun : (prev['Print Run'] || '')));
+            const subLow = activeSub.toLowerCase();
+            const isBaseSub = subLow === 'base' || subLow === 'base set';
+            let resolvedPr = '';
+            if (!isBaseSub) {
+              if (opts.preservePrintRun !== undefined) {
+                resolvedPr = String(opts.preservePrintRun ?? '');
+              } else {
+                resolvedPr = String(d.exact.print_run || '');
+              }
+            }
             return {
               ...prev,
               'Card Number': d.exact.card_number || cleanCn,
@@ -3966,21 +4226,21 @@ function InventoryGuidedCardItem({
       .catch(() => {});
   };
 
-  const candidatePills = useMemo(() => {
-    const raw = String(card.Top_3_Template_Candidates || '').trim();
-    if (!raw || raw.includes('(Locked)')) return [];
-    return raw.split('|').map((seg) => {
-      const s = seg.trim();
-      const m = s.match(/^([^(]+)\((.+)\)$/);
-      return m ? { name: m[1].trim(), detail: m[2].trim() } : null;
-    }).filter(Boolean).slice(0, 4);
-  }, [card.Top_3_Template_Candidates]);
+  const candidatePills = useMemo(
+    () => parseQuickPickCandidatePills(card),
+    [card.Top_3_Template_Candidates, card.Parallel_Candidates]
+  );
 
   const validSubsetsList = useMemo(() => {
     const parNames = Array.isArray(parallelOptsData.options) && parallelOptsData.options.length > 0
-      ? parallelOptsData.options.map((o) => String(o.subset || o.name || '').trim()).filter(Boolean)
-      : (parallelOptsData.parallels || []);
-    return Array.from(new Set([...parNames, curSub, ...(lookupData.subsets || []), 'Base'].filter(Boolean)));
+      ? parallelOptsData.options.map((o) => String(o.subset || o.name || '').trim()).filter((s) => Boolean(s) && !isDiagnosticParallelToken(s))
+      : (parallelOptsData.parallels || []).filter((s) => Boolean(s) && !isDiagnosticParallelToken(s));
+    return Array.from(new Set([
+      ...parNames,
+      !isDiagnosticParallelToken(curSub) ? curSub : '',
+      ...(lookupData.subsets || []).filter((s) => Boolean(s) && !isDiagnosticParallelToken(s)),
+      'Base',
+    ].filter(Boolean)));
   }, [parallelOptsData.options, parallelOptsData.parallels, curSub, lookupData.subsets]);
 
   return (
@@ -4034,20 +4294,6 @@ function InventoryGuidedCardItem({
             >
               {isReprocBusy ? '⏳ Worker Running...' : '🔄 Reprocess'}
             </button>
-          )}
-          {card.Front_File && onRotateSide && (
-            <RotateDropdownButton
-              label="Front"
-              onRotate={(deg) => Promise.resolve(onRotateSide(card.Set, card.Front_File, deg)).then((ok) => { if (ok !== false) setImgBust(Date.now()); })}
-              title="Rotate Scan Front on disk (+90°, 180°, -90°)"
-            />
-          )}
-          {card.Back_File && onRotateSide && (
-            <RotateDropdownButton
-              label="Back"
-              onRotate={(deg) => Promise.resolve(onRotateSide(card.Set, card.Back_File, deg)).then((ok) => { if (ok !== false) setImgBust(Date.now()); })}
-              title="Rotate Scan Back on disk (+90°, 180°, -90°)"
-            />
           )}
           {onReplaceImages && (
             <button
@@ -4110,9 +4356,7 @@ function InventoryGuidedCardItem({
                   type="button"
                   onClick={() => {
                     const pillSub = String(cp.name || 'Base').trim() || 'Base';
-                    const pillPr = pillSub.toLowerCase() === 'base'
-                      ? ''
-                      : String((parallelOptsData.printRuns && parallelOptsData.printRuns[pillSub]) || '');
+                    const pillPr = resolveChecklistOptionPrintRun(pillSub, '', parallelOptsData, null);
                     applyDraftPatch((prev) => ({
                       ...prev,
                       Subset: pillSub,
@@ -4125,7 +4369,7 @@ function InventoryGuidedCardItem({
                   }}
                   className="px-2 py-0.5 rounded-md bg-sky-950/80 hover:bg-sky-800 border border-sky-700/70 text-sky-200 font-mono text-[10px]"
                 >
-                  {cp.name} ({cp.detail})
+                  {cp.detail ? `${cp.name} (${cp.detail})` : cp.name}
                 </button>
               ))}
             </div>
@@ -4145,6 +4389,16 @@ function InventoryGuidedCardItem({
         initialTmplFrontRel={draft.Matched_Template_Front !== undefined ? draft.Matched_Template_Front : card.Matched_Template_Front}
         initialTmplBackRel={draft.Matched_Template_Back !== undefined ? draft.Matched_Template_Back : card.Matched_Template_Back}
         heightClass={imageHeightClass}
+        onRotateFront={
+          onRotateSide && card.Front_File
+            ? (deg) => Promise.resolve(onRotateSide(card.Set, card.Front_File, deg)).then((ok) => { if (ok !== false) setImgBust(Date.now()); })
+            : null
+        }
+        onRotateBack={
+          onRotateSide && card.Back_File
+            ? (deg) => Promise.resolve(onRotateSide(card.Set, card.Back_File, deg)).then((ok) => { if (ok !== false) setImgBust(Date.now()); })
+            : null
+        }
       />
 
       {/* CHECKLIST TYPE-AHEAD SEARCH & AUTOFILL BAR */}
@@ -4264,9 +4518,7 @@ function InventoryGuidedCardItem({
             loading={parallelOptsData.loading}
             onSelect={(nextPar, knownPrintRun, optObj) => {
               const canonSub = String(optObj?.subset || nextPar || 'Base').trim() || 'Base';
-              const prVal = canonSub.toLowerCase() === 'base'
-                ? ''
-                : String(knownPrintRun || (parallelOptsData.printRuns && parallelOptsData.printRuns[canonSub]) || '');
+              const prVal = resolveChecklistOptionPrintRun(canonSub, knownPrintRun, parallelOptsData, optObj);
               applyDraftPatch((prev) => ({
                 ...prev,
                 Subset: canonSub,
@@ -7220,20 +7472,6 @@ function GradingDeepDiveStudio({
                   Back
                 </button>
               </div>
-              {onRotateSide && card?.Front_File && (
-                <RotateDropdownButton
-                  label="Front"
-                  onRotate={(deg) => handleStudioRotate('Front', card.Front_File, deg)}
-                  title="Rotate Front scan image on disk independently (+90°, 180°, -90°)"
-                />
-              )}
-              {onRotateSide && card?.Back_File && (
-                <RotateDropdownButton
-                  label="Back"
-                  onRotate={(deg) => handleStudioRotate('Back', card.Back_File, deg)}
-                  title="Rotate Back scan image on disk independently (+90°, 180°, -90°)"
-                />
-              )}
               {devMode && onChangeEditorMode && (
                 <div className="flex items-center bg-slate-950 border border-cyan-500/40 rounded-lg p-0.5 text-[10px]" title="Switch Deep-Dive Editor A/B Mode">
                   <button
@@ -8373,6 +8611,15 @@ function GradingDeepDiveStudio({
               );
             })()}
 
+            {onRotateSide && (activeSide === 'Front' ? card?.Front_File : card?.Back_File) && (
+              <ScanViewportRotateOverlay
+                onRotate={(deg) =>
+                  handleStudioRotate(activeSide, activeSide === 'Front' ? card.Front_File : card.Back_File, deg)
+                }
+                sideLabel={`Scan ${activeSide} (${activeSide === 'Front' ? '_F' : '_B'})`}
+                className="absolute top-1.5 right-1.5 z-20"
+              />
+            )}
             {loadingDiag && (
               <div className="absolute top-9 left-2 z-20 px-2.5 py-1 rounded-xl bg-slate-950/90 border border-sky-700 text-sky-300 text-xs font-bold">
                 ⏳ Analyzing surface &amp; centering geometry...
@@ -9080,6 +9327,405 @@ function renderGroupedAssignedScopeChips(b) {
   ));
 }
 
+function MultifeedQuarantineModal({
+  open,
+  onClose,
+  items = [],
+  loading = false,
+  onRefresh,
+  onRestoredOrDeleted,
+  skin,
+  pushNotification,
+}) {
+  const [selectedIds, setSelectedIds] = useState([]);
+  const [batchFilter, setBatchFilter] = useState('ALL');
+  const [searchQ, setSearchQ] = useState('');
+  const [busyState, setBusyState] = useState('');
+
+  const safeItems = Array.isArray(items) ? items : [];
+
+  useEffect(() => {
+    if (!open) return undefined;
+    const valid = new Set(safeItems.map((it) => String(it?.id || '')).filter(Boolean));
+    setSelectedIds((prev) => prev.filter((id) => valid.has(id)));
+  }, [open, safeItems]);
+
+  useEffect(() => {
+    if (!open) return undefined;
+    const onKey = (e) => {
+      if (e.key === 'Escape' && !busyState && typeof onClose === 'function') {
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [open, busyState, onClose]);
+
+  const batchNames = useMemo(() => {
+    return Array.from(new Set(safeItems.map((it) => String(it?.batch_name || '').trim()).filter(Boolean))).sort();
+  }, [safeItems]);
+
+  const filteredItems = useMemo(() => {
+    const q = searchQ.trim().toLowerCase();
+    return safeItems.filter((it) => {
+      const bName = String(it?.batch_name || '').trim();
+      if (batchFilter !== 'ALL' && bName !== batchFilter) return false;
+      if (!q) return true;
+      const sigStr = Array.isArray(it?.signals) ? it.signals.join(' ') : String(it?.signals || '');
+      const hay = `${it?.id || ''} ${bName} ${it?.front_file || ''} ${it?.back_file || ''} ${it?.reason || ''} ${sigStr}`.toLowerCase();
+      return hay.includes(q);
+    });
+  }, [safeItems, batchFilter, searchQ]);
+
+  if (!open) return null;
+
+  const selectedSet = new Set(selectedIds);
+  const visibleIds = filteredItems.map((it) => String(it?.id || '')).filter(Boolean);
+  const allVisibleSelected = visibleIds.length > 0 && visibleIds.every((id) => selectedSet.has(id));
+  const bulkTargetIds = selectedIds.filter((id) => visibleIds.includes(id));
+  const effectiveBulkIds = bulkTargetIds.length > 0 ? bulkTargetIds : visibleIds;
+
+  const resolveImgUrl = (rawUrl) => {
+    const s = String(rawUrl || '').trim();
+    if (!s) return '';
+    if (s.startsWith('http://') || s.startsWith('https://') || s.startsWith('data:')) return s;
+    return `${API_ORIGIN}${s.startsWith('/') ? '' : '/'}${s}`;
+  };
+
+  const formatConfidence = (confVal) => {
+    const n = Number(confVal);
+    if (!Number.isFinite(n) || n <= 0) return null;
+    const pct = n <= 1.0 ? n * 100 : n;
+    return `${pct.toFixed(0)}%`;
+  };
+
+  const runRestore = (idsList) => {
+    const cleanIds = (Array.isArray(idsList) ? idsList : []).map((x) => String(x || '').trim()).filter(Boolean);
+    if (cleanIds.length === 0 || busyState) return;
+    setBusyState(cleanIds.length === 1 ? `restore:${cleanIds[0]}` : 'restore:bulk');
+    fetch(`${API_ORIGIN}/api/multifeeds/restore`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ids: cleanIds }),
+    })
+      .then((r) => r.json())
+      .then((res) => {
+        if (res?.ok || res?.success) {
+          const cnt = Number(res.restored_count ?? cleanIds.length);
+          const tgtBatches = Array.isArray(res.target_batches) ? res.target_batches : [];
+          setSelectedIds((prev) => prev.filter((id) => !cleanIds.includes(id)));
+          if (typeof pushNotification === 'function') {
+            pushNotification(
+              `↩️ Restored ${cnt} Quarantined Scan Pair${cnt === 1 ? '' : 's'}`,
+              tgtBatches.length > 0
+                ? `Restored & queued for ID in: ${tgtBatches.join(', ')}`
+                : 'Restored from Multifeed Quarantine and queued for identification.',
+              'Batch',
+              'success'
+            );
+          }
+          if (typeof onRestoredOrDeleted === 'function') {
+            onRestoredOrDeleted({ action: 'restore', ids: cleanIds, targetBatches: tgtBatches });
+          }
+        } else if (typeof pushNotification === 'function') {
+          pushNotification('Restore Multifeed Failed', res?.error || 'Could not restore quarantined scan(s).', 'Batch', 'error');
+        }
+      })
+      .catch((err) => {
+        if (typeof pushNotification === 'function') {
+          pushNotification('Restore Multifeed Error', err?.message || 'Network error restoring multifeed.', 'Batch', 'error');
+        }
+      })
+      .finally(() => setBusyState(''));
+  };
+
+  const runDelete = (idsList) => {
+    const cleanIds = (Array.isArray(idsList) ? idsList : []).map((x) => String(x || '').trim()).filter(Boolean);
+    if (cleanIds.length === 0 || busyState) return;
+    setBusyState(cleanIds.length === 1 ? `delete:${cleanIds[0]}` : 'delete:bulk');
+    fetch(`${API_ORIGIN}/api/multifeeds/delete`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ids: cleanIds }),
+    })
+      .then((r) => r.json())
+      .then((res) => {
+        if (res?.ok || res?.success) {
+          const cnt = Number(res.deleted_count ?? cleanIds.length);
+          setSelectedIds((prev) => prev.filter((id) => !cleanIds.includes(id)));
+          if (typeof pushNotification === 'function') {
+            pushNotification(
+              `🗑️ Deleted ${cnt} Quarantined Multifeed${cnt === 1 ? '' : 's'}`,
+              'Confirmed double-feed scan file(s) permanently removed from quarantine.',
+              'Batch',
+              'warning',
+              { toastOnly: true }
+            );
+          }
+          if (typeof onRestoredOrDeleted === 'function') {
+            onRestoredOrDeleted({ action: 'delete', ids: cleanIds });
+          }
+        } else if (typeof pushNotification === 'function') {
+          pushNotification('Delete Multifeed Failed', res?.error || 'Could not delete quarantined scan(s).', 'Batch', 'error');
+        }
+      })
+      .catch((err) => {
+        if (typeof pushNotification === 'function') {
+          pushNotification('Delete Multifeed Error', err?.message || 'Network error deleting multifeed.', 'Batch', 'error');
+        }
+      })
+      .finally(() => setBusyState(''));
+  };
+
+  return (
+    <div
+      data-testid="multifeed-quarantine-modal"
+      className="fixed inset-0 z-50 bg-slate-950/85 backdrop-blur-sm flex items-center justify-center p-3 sm:p-5"
+      onClick={(e) => {
+        if (e.target === e.currentTarget && !busyState && typeof onClose === 'function') onClose();
+      }}
+    >
+      <div className={`w-full max-w-6xl max-h-[92vh] flex flex-col rounded-2xl border border-amber-500/60 ${skin?.cardBg || 'bg-slate-950'} shadow-2xl overflow-hidden`}>
+        {/* MODAL HEADER */}
+        <div className="px-4 py-3 border-b border-slate-800 bg-slate-950/95 flex flex-wrap items-center justify-between gap-2 shrink-0">
+          <div>
+            <h2 className="text-sm sm:text-base font-extrabold text-amber-200 flex items-center gap-2">
+              <span>🛡️ Multifeed Quarantine ({safeItems.length})</span>
+              {loading && <span className="text-[11px] font-mono text-sky-300 animate-pulse">Refreshing...</span>}
+            </h2>
+            <p className="text-[11px] text-slate-400">
+              Inspect quarantined scan pairs side-by-side. Restore false-positive single cards directly for Stage-1 ID, or confirm deletion of real double-feeds.
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            {batchNames.length > 1 && (
+              <select
+                value={batchFilter}
+                onChange={(e) => setBatchFilter(e.target.value)}
+                className="bg-slate-900 border border-slate-700 rounded-xl px-2.5 py-1.5 text-xs text-slate-200"
+              >
+                <option value="ALL">All Batches ({safeItems.length})</option>
+                {batchNames.map((bn) => (
+                  <option key={bn} value={bn}>{bn}</option>
+                ))}
+              </select>
+            )}
+            {safeItems.length > 0 && (
+              <input
+                type="text"
+                value={searchQ}
+                onChange={(e) => setSearchQ(e.target.value)}
+                placeholder="Filter batch, file, reason, signal..."
+                className="w-48 sm:w-56 bg-slate-900 border border-slate-700 rounded-xl px-2.5 py-1.5 text-xs text-white"
+              />
+            )}
+            <button
+              type="button"
+              disabled={Boolean(busyState) || loading}
+              onClick={() => typeof onRefresh === 'function' && onRefresh()}
+              className="px-2.5 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs font-semibold text-sky-300 disabled:opacity-50"
+            >
+              🔄 Refresh
+            </button>
+            <button
+              type="button"
+              disabled={Boolean(busyState)}
+              onClick={onClose}
+              className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs font-bold text-slate-200 disabled:opacity-50"
+            >
+              ✕ Close
+            </button>
+          </div>
+        </div>
+
+        {/* BULK ACTIONS TOOLBAR */}
+        {filteredItems.length > 0 && (
+          <div className="px-4 py-2 bg-slate-900/90 border-b border-slate-800 flex flex-wrap items-center justify-between gap-2 text-xs shrink-0">
+            <label className="inline-flex items-center gap-2 cursor-pointer select-none text-slate-200 font-semibold">
+              <input
+                type="checkbox"
+                checked={allVisibleSelected}
+                onChange={() => {
+                  if (allVisibleSelected) {
+                    setSelectedIds((prev) => prev.filter((id) => !visibleIds.includes(id)));
+                  } else {
+                    setSelectedIds((prev) => Array.from(new Set([...prev, ...visibleIds])));
+                  }
+                }}
+              />
+              <span>
+                {bulkTargetIds.length > 0
+                  ? `${bulkTargetIds.length} selected of ${filteredItems.length}`
+                  : `Select items (Bulk applies to ${effectiveBulkIds.length} shown)`}
+              </span>
+            </label>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                disabled={Boolean(busyState) || effectiveBulkIds.length === 0}
+                onClick={() => runRestore(effectiveBulkIds)}
+                className="px-3 py-1.5 rounded-xl bg-emerald-700 hover:bg-emerald-600 border border-emerald-400/70 text-white font-bold text-xs shadow disabled:opacity-50"
+              >
+                {busyState === 'restore:bulk'
+                  ? '⏳ Restoring...'
+                  : `↩️ Not a Multifeed — Restore & ID (${effectiveBulkIds.length})`}
+              </button>
+              <button
+                type="button"
+                disabled={Boolean(busyState) || effectiveBulkIds.length === 0}
+                onClick={() => runDelete(effectiveBulkIds)}
+                className="px-3 py-1.5 rounded-xl bg-rose-700 hover:bg-rose-600 border border-rose-400/70 text-white font-bold text-xs shadow disabled:opacity-50"
+              >
+                {busyState === 'delete:bulk'
+                  ? '⏳ Deleting...'
+                  : `🗑️ Confirm Delete (${effectiveBulkIds.length})`}
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* SCROLLABLE BODY */}
+        <div className="flex-1 min-h-0 overflow-y-auto p-4 space-y-3">
+          {safeItems.length === 0 ? (
+            <div className="py-12 text-center space-y-2">
+              <div className="text-2xl">🛡️</div>
+              <div className="text-sm font-bold text-emerald-300">No Quarantined Multifeeds Waiting for Review</div>
+              <div className="text-xs text-slate-400">
+                Any suspected double-feed scans isolated during staging or manual review will appear here for side-by-side inspection.
+              </div>
+            </div>
+          ) : filteredItems.length === 0 ? (
+            <div className="py-10 text-center text-xs text-slate-400">
+              No quarantined multifeed items match your current filter.
+            </div>
+          ) : (
+            filteredItems.map((item) => {
+              const itemId = String(item?.id || '');
+              const isChecked = selectedSet.has(itemId);
+              const confLbl = formatConfidence(item?.confidence);
+              const sigArr = Array.isArray(item?.signals)
+                ? item.signals.filter(Boolean)
+                : String(item?.signals || '').split(/\||,/).map((s) => s.trim()).filter(Boolean);
+              const frontSrc = resolveImgUrl(item?.front_url);
+              const backSrc = resolveImgUrl(item?.back_url);
+              const isRestoringThis = busyState === `restore:${itemId}`;
+              const isDeletingThis = busyState === `delete:${itemId}`;
+
+              return (
+                <div
+                  key={itemId || `${item?.batch_name}-${item?.front_file}`}
+                  className={`rounded-2xl border p-3.5 space-y-2.5 transition ${
+                    isChecked
+                      ? 'bg-amber-950/20 border-amber-500/70'
+                      : 'bg-slate-950/90 border-slate-800'
+                  }`}
+                >
+                  <div className="flex flex-wrap items-start justify-between gap-2">
+                    <div className="space-y-1 min-w-0 flex-1">
+                      <div className="flex flex-wrap items-center gap-2 text-xs">
+                        <input
+                          type="checkbox"
+                          checked={isChecked}
+                          onChange={() =>
+                            setSelectedIds((prev) =>
+                              prev.includes(itemId) ? prev.filter((x) => x !== itemId) : [...prev, itemId]
+                            )
+                          }
+                        />
+                        <span className="px-2 py-0.5 rounded-lg bg-sky-950/90 border border-sky-600/70 text-sky-200 font-mono font-bold text-[11px]">
+                          📦 {item?.batch_name || 'Unknown Batch'}
+                        </span>
+                        {confLbl && (
+                          <span className="px-2 py-0.5 rounded-lg bg-amber-950/90 border border-amber-500/70 text-amber-200 font-mono font-bold text-[11px]">
+                            🎯 Conf {confLbl}
+                          </span>
+                        )}
+                        {item?.quarantined_at && (
+                          <span className="text-[11px] font-mono text-slate-400">
+                            🕒 {String(item.quarantined_at).replace('T', ' ').slice(0, 19)}
+                          </span>
+                        )}
+                        <span className="text-[11px] font-mono text-slate-400 truncate">
+                          {item?.front_file || '—'} / {item?.back_file || '—'}
+                        </span>
+                      </div>
+                      {item?.reason && (
+                        <div className="text-xs text-amber-100 font-semibold">
+                          Reason: <span className="font-normal text-slate-200">{item.reason}</span>
+                        </div>
+                      )}
+                      {sigArr.length > 0 && (
+                        <div className="flex flex-wrap items-center gap-1 pt-0.5">
+                          <span className="text-[10px] font-mono text-slate-400">Signals:</span>
+                          {sigArr.map((sig, sIdx) => (
+                            <span
+                              key={sIdx}
+                              className="px-1.5 py-0.5 rounded bg-slate-900 border border-slate-700 text-[10px] font-mono text-slate-300"
+                            >
+                              {sig}
+                            </span>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                      <button
+                        type="button"
+                        disabled={Boolean(busyState)}
+                        onClick={() => runRestore([itemId])}
+                        className="px-3 py-1.5 rounded-xl bg-emerald-700 hover:bg-emerald-600 border border-emerald-400/70 text-white font-bold text-xs shadow disabled:opacity-50"
+                      >
+                        {isRestoringThis ? '⏳ Restoring...' : '↩️ Not a Multifeed — Restore & ID'}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={Boolean(busyState)}
+                        onClick={() => runDelete([itemId])}
+                        className="px-3 py-1.5 rounded-xl bg-rose-800 hover:bg-rose-600 border border-rose-500/80 text-white font-bold text-xs shadow disabled:opacity-50"
+                      >
+                        {isDeletingThis ? '⏳ Deleting...' : '🗑️ Confirm Delete'}
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* SIDE-BY-SIDE FRONT & BACK ZOOMABLE PREVIEWS */}
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    {[
+                      [`Front (${item?.front_file || '_F'})`, frontSrc, 'front'],
+                      [`Back (${item?.back_file || '_B'})`, backSrc, 'back'],
+                    ].map(([lbl, u, sideKey], pIdx) => (
+                      <div
+                        key={pIdx}
+                        className="bg-slate-900/85 border border-slate-800 rounded-xl p-2 flex flex-col items-center"
+                      >
+                        <div className="text-[10.5px] font-bold text-slate-200 mb-1 truncate max-w-full">{lbl}</div>
+                        {u ? (
+                          <ZoomableCardImagePane
+                            src={u}
+                            alt={lbl}
+                            heightClass="h-56"
+                            panelSide={sideKey}
+                            enableFullResUpgrade={false}
+                          />
+                        ) : (
+                          <div className="h-56 w-full flex items-center justify-center text-xs text-slate-500">
+                            No Preview Available
+                          </div>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              );
+            })
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
 function MultiSetScopeFilterBar({
   skin,
   incomingScans,
@@ -9124,6 +9770,8 @@ function MultiSetScopeFilterBar({
   onQueueSummaryChange = null,
   pendingEditScopeBatch = '',
   onClearPendingEditScopeBatch = null,
+  quarantinedMultifeedsCount = 0,
+  onOpenMultifeeds = null,
 }) {
   const [fastIdOnly, setFastIdOnly] = useState(true);
   const [builderScopeFilters, setBuilderScopeFilters] = useState([]);
@@ -9312,7 +9960,7 @@ function MultiSetScopeFilterBar({
     const curBatchTarget = activeBatchNameRefLocal.current || '';
     if (newlyReady || hasNewCompletedCards || (wasRunning && !nextQueueSummary.is_running)) {
       if (typeof loadBatchesFromDiskRef.current === 'function') {
-        loadBatchesFromDiskRef.current(curBatchTarget);
+        loadBatchesFromDiskRef.current(curBatchTarget, { backgroundPoll: true });
       } else if (typeof refreshAllHubDataRef.current === 'function') {
         refreshAllHubDataRef.current(curBatchTarget, { backgroundPoll: true });
       }
@@ -10825,6 +11473,17 @@ function MultiSetScopeFilterBar({
             <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-emerald-950/90 border border-emerald-500/70 text-[11px] font-mono font-bold text-emerald-200 animate-pulse">
               ⚙️ Queue Active: {overallQueueDone.toLocaleString()} / {Number(activeQueueSummary.total_cards || 0).toLocaleString()} cards • {Number(activeQueueSummary.active_workers || 0)} worker{Number(activeQueueSummary.active_workers || 0) === 1 ? '' : 's'}
             </span>
+          )}
+          {typeof onOpenMultifeeds === 'function' && quarantinedMultifeedsCount > 0 && (
+            <button
+              type="button"
+              data-testid="staging-multifeeds-btn"
+              onClick={onOpenMultifeeds}
+              title="Inspect quarantined multifeed scan pairs — restore false positives or confirm deletion"
+              className="px-2.5 py-1 rounded-lg bg-amber-950/90 hover:bg-amber-800 border border-amber-500/80 text-[11px] font-bold text-amber-200 shadow transition"
+            >
+              🛡️ Multifeeds ({quarantinedMultifeedsCount})
+            </button>
           )}
           <button
             type="button"
@@ -21899,6 +22558,47 @@ function App() {
   const [batchDraftEdits, setBatchDraftEdits] = useState({});
   const batchDraftEditsRef = useRef({});
   batchDraftEditsRef.current = batchDraftEdits;
+  const recentlySavedBatchCardsRef = useRef({});
+  const [quarantinedMultifeeds, setQuarantinedMultifeeds] = useState([]);
+  const [loadingMultifeeds, setLoadingMultifeeds] = useState(false);
+  const [showMultifeedModal, setShowMultifeedModal] = useState(false);
+  const lastMultifeedPollAtRef = useRef(0);
+
+  const markBatchCardsRecentlySaved = useCallback((batchName, cardsArr) => {
+    const GRACE_MS = 8000;
+    const now = Date.now();
+    const map = recentlySavedBatchCardsRef.current || {};
+    Object.keys(map).forEach((k) => {
+      if (!map[k] || now - map[k].savedAt > GRACE_MS) {
+        delete map[k];
+      }
+    });
+    (Array.isArray(cardsArr) ? cardsArr : []).forEach((c) => {
+      const sku = String(c?.SKU || '').trim();
+      if (!sku) return;
+      const bn = String(c?._BatchName || batchName || '').trim();
+      const entry = {
+        savedAt: now,
+        batchName: bn,
+        sku,
+        fields: {
+          Set: c.Set,
+          Subset_Parallel: c.Subset_Parallel,
+          Card_Number: c.Card_Number,
+          Player: c.Player,
+          Team: c.Team,
+          Print_Run: c.Print_Run !== undefined ? String(c.Print_Run) : undefined,
+          Attributes: c.Attributes,
+          Needs_Review: c.Needs_Review,
+          Manual_Override: c.Manual_Override,
+          OCR_Signals: c.OCR_Signals,
+        },
+      };
+      if (bn) map[`${bn}|${sku}`] = entry;
+      map[sku] = entry;
+    });
+    recentlySavedBatchCardsRef.current = map;
+  }, []);
   const [batchReviewFilter, setBatchReviewFilter] = useState('all');
   const [batchConfFilter, setBatchConfFilter] = useState('all');
   const [batchSubsetFilter, setBatchSubsetFilter] = useState('All Subsets');
@@ -23509,11 +24209,35 @@ function App() {
     fetch(`${NODE_API_BASE}/checklists?${params.toString()}`).then((r) => r.json()).then((d) => d && setChkData(d)).catch(() => {});
   };
 
+  const fetchQuarantinedMultifeeds = useCallback((opts = {}) => {
+    const isBg = Boolean(opts && opts.backgroundPoll);
+    const now = Date.now();
+    if (isBg && now - lastMultifeedPollAtRef.current < 3500) {
+      return Promise.resolve(null);
+    }
+    lastMultifeedPollAtRef.current = now;
+    if (!isBg) setLoadingMultifeeds(true);
+    return fetch(`${API_ORIGIN}/api/multifeeds/quarantined`, { cache: 'no-store' })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d) => {
+        if (d && Array.isArray(d.items)) {
+          setQuarantinedMultifeeds(d.items);
+        }
+        return d;
+      })
+      .catch(() => null)
+      .finally(() => {
+        if (!isBg) setLoadingMultifeeds(false);
+      });
+  }, []);
+
   const loadBatchesFromDisk = (preferredBatch = null, opts = {}) => {
     const targetB = preferredBatch !== null ? preferredBatch : activeBatchNameRef.current;
     const url = targetB ? `${NODE_API_BASE}/batches?batch=${encodeURIComponent(targetB)}` : `${NODE_API_BASE}/batches`;
     const isBackgroundPoll = Boolean(opts && opts.backgroundPoll);
+    const isManualRefresh = Boolean(opts && opts.manualRefresh);
     if (isBackgroundPoll && typeof document !== 'undefined' && document.hidden) return;
+    fetchQuarantinedMultifeeds({ backgroundPoll: isBackgroundPoll });
     if (!isBackgroundPoll) invalidatePollETagCache('/api/batches');
     const reqPromise = isBackgroundPoll
       ? fetchPolledJsonWithETag(url, `/api/batches|${targetB || ''}`).then(({ changed, data }) => (changed ? data : null))
@@ -23522,24 +24246,76 @@ function App() {
       if (!Array.isArray(rawList)) return;
       const bList = sortBatchesStatically(rawList);
       setBatches((prevBatches) => {
+        if (isManualRefresh) {
+          recentlySavedBatchCardsRef.current = {};
+          return bList;
+        }
+        const GRACE_MS = 8000;
+        const now = Date.now();
         const dirtyMap = batchDraftEditsRef.current || {};
-        if (!isBackgroundPoll || Object.keys(dirtyMap).length === 0 || !Array.isArray(prevBatches) || prevBatches.length === 0) {
+        const graceMap = recentlySavedBatchCardsRef.current || {};
+        Object.keys(graceMap).forEach((gk) => {
+          if (!graceMap[gk] || now - graceMap[gk].savedAt > GRACE_MS) {
+            delete graceMap[gk];
+          }
+        });
+        const hasDirty = Object.keys(dirtyMap).length > 0;
+        const hasGrace = Object.keys(graceMap).length > 0;
+        if (!hasDirty && !hasGrace) {
           return bList;
         }
         const prevCardMap = {};
-        prevBatches.forEach((pb) => {
-          (pb?.cards || []).forEach((pc) => {
-            if (pc?.SKU && dirtyMap[pc.SKU]) {
-              prevCardMap[`${pb.batchName}|${pc.SKU}`] = pc;
-            }
+        if (hasDirty && Array.isArray(prevBatches)) {
+          prevBatches.forEach((pb) => {
+            (pb?.cards || []).forEach((pc) => {
+              if (pc?.SKU && dirtyMap[pc.SKU]) {
+                prevCardMap[`${pb.batchName}|${pc.SKU}`] = pc;
+                prevCardMap[pc.SKU] = pc;
+              }
+            });
           });
-        });
-        if (Object.keys(prevCardMap).length === 0) return bList;
+        }
         return bList.map((nb) => {
           if (!Array.isArray(nb.cards) || nb.cards.length === 0) return nb;
+          const patchedCards = nb.cards.map((nc) => {
+            const sku = nc?.SKU;
+            if (!sku) return nc;
+            const compoundKey = `${nb.batchName}|${sku}`;
+            if (dirtyMap[sku]) {
+              const prevC = prevCardMap[compoundKey] || prevCardMap[sku];
+              if (prevC) {
+                return {
+                  ...nc,
+                  Set: prevC.Set,
+                  Subset_Parallel: prevC.Subset_Parallel,
+                  Card_Number: prevC.Card_Number,
+                  Player: prevC.Player,
+                  Team: prevC.Team,
+                  Print_Run: prevC.Print_Run,
+                  Attributes: prevC.Attributes,
+                  Needs_Review: prevC.Needs_Review,
+                  Manual_Override: prevC.Manual_Override,
+                  _BatchName: nb.batchName,
+                };
+              }
+            }
+            const graceEntry = graceMap[compoundKey] || graceMap[sku];
+            if (graceEntry && now - graceEntry.savedAt <= GRACE_MS) {
+              const gf = graceEntry.fields || {};
+              const merged = { ...nc, _BatchName: nb.batchName };
+              Object.keys(gf).forEach((fk) => {
+                if (gf[fk] !== undefined) {
+                  merged[fk] = gf[fk];
+                }
+              });
+              return merged;
+            }
+            return nc;
+          });
           return {
             ...nb,
-            cards: nb.cards.map((nc) => prevCardMap[`${nb.batchName}|${nc.SKU}`] || nc),
+            cards: patchedCards,
+            needsReviewCount: patchedCards.filter((x) => String(x.Needs_Review).toLowerCase() === 'true').length,
           };
         });
       });
@@ -23629,6 +24405,7 @@ function App() {
     }).catch(() => {});
     refreshIncomingScans();
     refreshPendingSplitterReviews();
+    fetchQuarantinedMultifeeds();
     loadBatchesFromDisk(preferredBatch);
     if (!opts.preserveChecklist) fetchFilteredChecklists();
     fetch(`${NODE_API_BASE}/config/tracked-sets`).then((r) => r.json()).then((d) => {
@@ -25273,13 +26050,29 @@ function App() {
                   </div>
                 </div>
 
-                <div className="p-3 rounded-xl bg-slate-950/90 border border-amber-500/35 space-y-1">
-                  <div className="text-[11px] font-bold text-amber-200">🗑️ Multifeeds Quarantined</div>
+                <div className="p-3 rounded-xl bg-slate-950/90 border border-amber-500/35 space-y-1.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="text-[11px] font-bold text-amber-200">🛡️ Multifeeds Quarantined</div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        fetchQuarantinedMultifeeds();
+                        setShowMultifeedModal(true);
+                      }}
+                      className={`px-2 py-0.5 rounded-lg text-[10px] font-bold border transition ${
+                        quarantinedMultifeeds.length > 0
+                          ? 'bg-amber-600 hover:bg-amber-500 border-amber-400 text-white shadow'
+                          : 'bg-slate-900 hover:bg-slate-800 border-slate-700 text-amber-200'
+                      }`}
+                    >
+                      🛡️ Multifeeds ({quarantinedMultifeeds.length})
+                    </button>
+                  </div>
                   <div className="text-sm font-extrabold font-mono text-amber-300">
-                    {totalMultifeed.toLocaleString()} <span className="text-xs text-slate-400 font-normal">scans</span>
+                    {Math.max(totalMultifeed, quarantinedMultifeeds.length).toLocaleString()} <span className="text-xs text-slate-400 font-normal">scans</span>
                   </div>
                   <div className="text-[10.5px] text-slate-400">
-                    Isolated pre-SKU from active batches
+                    Isolated pre-SKU or flagged • Click to review &amp; restore
                   </div>
                 </div>
               </div>
@@ -27613,6 +28406,9 @@ function App() {
                     if (String(value || '').trim().toLowerCase() === 'base') {
                       nextRow.Print_Run = '';
                     }
+                  } else if (field === 'Print_Run') {
+                    nextRow.Print_Run = String(value ?? '');
+                    nextRow.Manual_Override = nextRow.Manual_Override || nextRow.Subset_Parallel || orig.Subset_Parallel || 'Base';
                   }
                   return { ...prev, [sku]: nextRow };
                 });
@@ -27645,13 +28441,23 @@ function App() {
                   if (!groupedByBatch[bn]) groupedByBatch[bn] = [];
                   const { Subset: _ignSub, Parallel: _ignPar, _reviewTouched: _ignRev, ...cleanRow } = batchDraftEdits[sku] || {};
                   const nextSub = String(cleanRow.Subset_Parallel ?? orig.Subset_Parallel ?? 'Base').trim() || 'Base';
+                  const nextPr = cleanRow.Print_Run !== undefined ? String(cleanRow.Print_Run) : String(orig.Print_Run ?? '');
                   const subChanged = nextSub !== String(orig.Subset_Parallel || 'Base').trim();
+                  const prChanged = nextPr.trim() !== String(orig.Print_Run ?? '').trim();
+                  const idChanged =
+                    subChanged ||
+                    prChanged ||
+                    normalizeSetName(cleanRow.Set ?? orig.Set) !== normalizeSetName(orig.Set) ||
+                    String(cleanRow.Card_Number ?? orig.Card_Number ?? '').replace(/^#/, '').trim() !== String(orig.Card_Number ?? '').replace(/^#/, '').trim() ||
+                    String(cleanRow.Player ?? orig.Player ?? '').trim() !== String(orig.Player ?? '').trim() ||
+                    String(cleanRow.Team ?? orig.Team ?? '').trim() !== String(orig.Team ?? '').trim();
                   groupedByBatch[bn].push({
                     ...orig,
                     ...cleanRow,
                     SKU: sku,
                     Subset_Parallel: nextSub,
-                    Manual_Override: cleanRow.Manual_Override || (subChanged ? nextSub : ''),
+                    Print_Run: nextPr,
+                    Manual_Override: cleanRow.Manual_Override || (idChanged ? nextSub : ''),
                   });
                 });
                 const entries = Object.entries(groupedByBatch);
@@ -27661,13 +28467,14 @@ function App() {
                     fetch(`${NODE_API_BASE}/batches/update`, {
                       method: 'POST', headers: { 'Content-Type': 'application/json' },
                       body: JSON.stringify({ batchName: bn, cards: cardsArr }),
-                    }).then((r) => r.json().then((res) => ({ bn, res })))
+                    }).then((r) => r.json().then((res) => ({ bn, res, cardsArr })))
                   )
                 ).then((results) => {
                   const failedEntry = results.find(({ res }) => !res?.success);
                   if (failedEntry) return { ok: false, error: failedEntry.res?.error || 'Could not save edits.' };
                   const cardsByBatch = {};
-                  results.forEach(({ bn, res }) => {
+                  results.forEach(({ bn, res, cardsArr }) => {
+                    markBatchCardsRecentlySaved(bn, cardsArr);
                     if (Array.isArray(res?.cards)) cardsByBatch[bn] = res.cards;
                   });
                   if (Object.keys(cardsByBatch).length > 0) {
@@ -27941,6 +28748,11 @@ function App() {
                       onQueueSummaryChange={setActiveQueueSummary}
                       pendingEditScopeBatch={pendingEditScopeBatch}
                       onClearPendingEditScopeBatch={() => setPendingEditScopeBatch('')}
+                      quarantinedMultifeedsCount={quarantinedMultifeeds.length}
+                      onOpenMultifeeds={() => {
+                        fetchQuarantinedMultifeeds();
+                        setShowMultifeedModal(true);
+                      }}
                       onTriggerIngest={(extraScopePayload) => triggerJob('ingest_inventory', `Batch Scan Processing (${selectedIncomingBatch})`, 'scan_ingest', {
                         batch_names: selectedIncomingBatch === 'ALL' ? [] : [selectedIncomingBatch],
                         fan_out_all_batches: selectedIncomingBatch === 'ALL',
@@ -27970,11 +28782,27 @@ function App() {
                         )}
                         <button
                           type="button"
-                          onClick={() => loadBatchesFromDisk(activeBatchName)}
+                          onClick={() => loadBatchesFromDisk(activeBatchName, { manualRefresh: true })}
                           title="Reload uncommitted batches from disk"
                           className="px-2 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-[11px] text-sky-300 font-semibold"
                         >
                           🔄 Refresh
+                        </button>
+                        <button
+                          type="button"
+                          data-testid="uncommitted-multifeeds-btn"
+                          onClick={() => {
+                            fetchQuarantinedMultifeeds();
+                            setShowMultifeedModal(true);
+                          }}
+                          title="Inspect quarantined multifeed scan pairs — restore false-positive single cards or confirm delete"
+                          className={`px-2.5 py-1 rounded-lg border text-[11px] font-bold transition ${
+                            quarantinedMultifeeds.length > 0
+                              ? 'bg-amber-950/90 hover:bg-amber-800 border-amber-500/80 text-amber-200 shadow'
+                              : 'bg-slate-900 hover:bg-slate-800 border-slate-700 text-slate-300'
+                          }`}
+                        >
+                          🛡️ Multifeeds ({quarantinedMultifeeds.length})
                         </button>
                         <button
                           type="button"
@@ -28566,6 +29394,7 @@ function App() {
                         loadBatchesFromDisk(activeBatchName || bn);
                       }
                       const qCnt = Array.isArray(res.quarantined_files) ? res.quarantined_files.length : 0;
+                      fetchQuarantinedMultifeeds();
                       pushNotification(
                         `🗑️ Multifeed Deleted (SKU ${targetSku})`,
                         `Quarantined ${qCnt || 'scan'} file(s) from '${bn}' (${res.remaining_count ?? 'updated'} remaining).`,
@@ -28619,6 +29448,7 @@ function App() {
                   body: JSON.stringify({ batchName: bn, cards: [singleUpdate], confirmOnly: isConfirmOnly }),
                 }).then((r) => r.json()).then((res) => {
                   if (res?.success) {
+                    markBatchCardsRecentlySaved(bn, [singleUpdate]);
                     setBatchDraftEdits((prev) => { const cp = { ...prev }; delete cp[singleUpdate.SKU]; return cp; });
                     if (Array.isArray(res.cards)) {
                       setBatches((prev) => prev.map((b) => (b.batchName === bn ? { ...b, cards: res.cards.map((x) => ({ ...x, _BatchName: bn })), needsReviewCount: res.cards.filter((x) => String(x.Needs_Review).toLowerCase() === 'true').length } : b)));
@@ -28796,6 +29626,7 @@ function App() {
                         loadBatchesFromDisk(activeBatchName || bn);
                       }
                       const qCnt = Array.isArray(res.quarantined_files) ? res.quarantined_files.length : 0;
+                      fetchQuarantinedMultifeeds();
                       pushNotification(
                         `🗑️ Multifeed Deleted (SKU ${targetSku})`,
                         `Quarantined ${qCnt || 'scan'} file(s) from '${bn}' (${res.remaining_count ?? 'updated'} remaining).`,
@@ -28877,6 +29708,21 @@ function App() {
                           title="Rotate all cards on this Guided Review page (Front & Back)"
                           onRotate={(deg) => executeBulkRotateBatchCards(gSlice.map((x) => x.SKU), 'both', deg)}
                         />
+                        <button
+                          type="button"
+                          onClick={() => {
+                            fetchQuarantinedMultifeeds();
+                            setShowMultifeedModal(true);
+                          }}
+                          title="Inspect quarantined multifeed scan pairs — restore false positives or confirm delete"
+                          className={`px-2.5 py-1 rounded-xl border font-bold text-xs transition ${
+                            quarantinedMultifeeds.length > 0
+                              ? 'bg-amber-950/90 hover:bg-amber-800 border-amber-500/80 text-amber-200 shadow'
+                              : 'bg-slate-900 hover:bg-slate-800 border-slate-700 text-slate-300'
+                          }`}
+                        >
+                          🛡️ Multifeeds ({quarantinedMultifeeds.length})
+                        </button>
                       </div>
                       <GuidedBulkConfirmButton
                         dirtyCount={dirtyGuidedSkus.length}
@@ -28890,7 +29736,8 @@ function App() {
                                 const { _reviewTouched, Subset: _ignSub, Parallel: _ignPar, ...cleanDraft } = batchDraftEdits[sku] || {};
                                 const explicitFlagTrue = Boolean(_reviewTouched) && String(cleanDraft.Needs_Review || '').toLowerCase() === 'true';
                                 const finalSub = String(cleanDraft.Subset_Parallel || baseC.Subset_Parallel || 'Base').trim() || 'Base';
-                                return { ...baseC, ...cleanDraft, SKU: sku, Subset_Parallel: finalSub, Needs_Review: explicitFlagTrue ? 'True' : 'False', Manual_Override: finalSub };
+                                const finalPr = cleanDraft.Print_Run !== undefined ? String(cleanDraft.Print_Run) : String(baseC.Print_Run ?? '');
+                                return { ...baseC, ...cleanDraft, SKU: sku, Subset_Parallel: finalSub, Print_Run: finalPr, Needs_Review: explicitFlagTrue ? 'True' : 'False', Manual_Override: finalSub };
                               })
                             : gSlice.map((c) => ({ ...c, SKU: c.SKU, Needs_Review: 'False' }));
                           targetCards.forEach((tc) => {
@@ -28903,13 +29750,14 @@ function App() {
                               fetch(`${NODE_API_BASE}/batches/update`, {
                                 method: 'POST', headers: { 'Content-Type': 'application/json' },
                                 body: JSON.stringify({ batchName: bn, cards: cardsArr, confirmOnly: isBulkConfirmOnly }),
-                              }).then((r) => r.json().then((res) => ({ bn, res })))
+                              }).then((r) => r.json().then((res) => ({ bn, res, cardsArr })))
                             )
                           ).then((results) => {
                             const failEntry = results.find(({ res }) => !res?.success);
                             if (!failEntry) {
                               const cardsByBatch = {};
-                              results.forEach(({ bn, res }) => {
+                              results.forEach(({ bn, res, cardsArr }) => {
+                                markBatchCardsRecentlySaved(bn, cardsArr);
                                 if (Array.isArray(res?.cards)) cardsByBatch[bn] = res.cards;
                               });
                               if (Object.keys(cardsByBatch).length > 0) {
@@ -29066,6 +29914,7 @@ function App() {
                             body: JSON.stringify({ batchName: cBatch, cards: [singleUpdate], confirmOnly: isConfirmOnly }),
                           }).then((r) => r.json()).then((res) => {
                             if (res?.success) {
+                              markBatchCardsRecentlySaved(cBatch, [singleUpdate]);
                               setBatchDraftEdits((prev) => {
                                 const copy = { ...prev };
                                 delete copy[card.SKU];
@@ -37440,6 +38289,22 @@ function App() {
             refreshAllHubData('');
           }
         }}
+      />
+
+      <MultifeedQuarantineModal
+        open={showMultifeedModal}
+        onClose={() => setShowMultifeedModal(false)}
+        items={quarantinedMultifeeds}
+        loading={loadingMultifeeds}
+        onRefresh={() => fetchQuarantinedMultifeeds()}
+        onRestoredOrDeleted={(evt) => {
+          fetchQuarantinedMultifeeds();
+          const prefB = (evt?.targetBatches && evt.targetBatches[0]) || activeBatchName || '';
+          loadBatchesFromDisk(prefB, { manualRefresh: true });
+          refreshIncomingScans();
+        }}
+        skin={skin}
+        pushNotification={pushNotification}
       />
 
       {showSplitterStudio && pendingSplitterReviews.length > 0 && (

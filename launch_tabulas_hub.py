@@ -4586,6 +4586,48 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
             self._serve_static_file(img_path, root_dir=img_path.parent)
             return
 
+        if route == "/api/multifeeds/quarantined":
+            from Core.global_scan_queue import list_quarantined_multifeeds
+
+            res_mf = list_quarantined_multifeeds(batches_dir=BATCHES_DIR)
+            self._send_json(res_mf, no_cache=True)
+            return
+
+        if route in ("/api/multifeeds/image", "/api/multifeeds/quarantined-image"):
+            from Core.global_scan_queue import resolve_quarantined_multifeed_image
+            from Core.review_api_helpers import rasterize_pdf_page_bytes
+
+            item_id_q = (query.get("id") or [""])[0].strip()
+            side_q = (query.get("side") or ["F"])[0].strip().upper()
+            batch_q = (query.get("batch") or query.get("batchName") or [""])[0].strip()
+            file_q = (query.get("file") or query.get("filename") or [""])[0].strip()
+            resolved_q = resolve_quarantined_multifeed_image(
+                item_id_q,
+                side=side_q,
+                batch_name=batch_q,
+                filename=file_q,
+                batches_dir=BATCHES_DIR,
+            )
+            st_q = int(resolved_q.get("status") or 404)
+            if st_q != 200:
+                self._send_json({"ok": False, "error": str(resolved_q.get("error") or "Not found")}, status=st_q)
+                return
+            img_p_q = Path(resolved_q["path"])
+            if resolved_q.get("is_pdf"):
+                try:
+                    jpeg_bytes, mime_t = rasterize_pdf_page_bytes(img_p_q, page_index=int(resolved_q.get("pdf_page") or 0))
+                    self.send_response(200)
+                    self.send_header("Content-Type", mime_t)
+                    self.send_header("Content-Length", str(len(jpeg_bytes)))
+                    self.send_header("Cache-Control", "no-store")
+                    self.end_headers()
+                    self.wfile.write(jpeg_bytes)
+                except Exception as exc_p:
+                    self._send_json({"ok": False, "error": f"PDF preview failed: {exc_p}"}, status=500)
+                return
+            self._serve_static_file(img_p_q, root_dir=Path(resolved_q["root_dir"]))
+            return
+
         if route == "/api/splitter/pending":
             from Core.flatbed_splitter import list_pending_splitter_reviews, load_splitter_profile
             batch_name = (query.get("batch") or [""])[0].strip()
@@ -5952,8 +5994,26 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                 "_BatchName",
             }
 
+            from Core.config import canonical_subset_key, format_print_run
+            from Core.review_api_helpers import _is_boolean_override_flag, _is_explicit_print_run_clear, _parse_bool_flag
+
+            explicit_pr_clear_skus: set[str] = set()
+            explicit_pr_value_by_sku: dict[str, str] = {}
+            manual_override_skus: set[str] = set()
+            prior_manual_skus: set[str] = {
+                psku
+                for psku, pr_d in prev_row_map.items()
+                if _parse_bool_flag(pr_d.get("Manual_Override")) or bool((items_meta.get(psku) or {}).get("manual_override"))
+            }
+
             if updates_list and not full_df.empty:
                 full_df["SKU"] = full_df["SKU"].astype(str).str.strip()
+                # Clear boolean "True"/"False" strings in `Manual_Override` before `apply_manifest_overrides_and_rename`
+                # so legacy CSV text-override logic never treats `"True"` as a subset name!
+                if "Manual_Override" in full_df.columns:
+                    full_df["Manual_Override"] = full_df["Manual_Override"].map(
+                        lambda v: "" if _is_boolean_override_flag(v) else str(v or "")
+                    )
                 for u_raw in updates_list:
                     if not isinstance(u_raw, dict):
                         continue
@@ -5966,6 +6026,28 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                                 break
                         m_entry = items_meta.setdefault(u_sku, {"sku": u_sku, "batch_name": b_name})
                         prev_f_fn, prev_b_fn = prev_row_files.get(u_sku, ("", ""))
+
+                        has_pr_k = any(pk in u_raw for pk in ("Print_Run", "Print Run", "print_run", "printRun"))
+                        if has_pr_k:
+                            raw_pv = next(
+                                (u_raw[pk] for pk in ("Print_Run", "Print Run", "print_run", "printRun") if pk in u_raw),
+                                "",
+                            )
+                            if _is_explicit_print_run_clear(raw_pv):
+                                explicit_pr_clear_skus.add(u_sku)
+                                m_entry["explicit_print_run_cleared"] = True
+                            else:
+                                explicit_pr_value_by_sku[u_sku] = format_print_run(raw_pv)
+                                m_entry["explicit_print_run_cleared"] = False
+                            manual_override_skus.add(u_sku)
+                            m_entry["manual_override"] = True
+
+                        if any(
+                            ik in u_raw
+                            for ik in ("Set", "Card_Number", "Card Number", "Player", "Subset_Parallel", "Subset", "Parallel", "Team", "Attributes")
+                        ) or _parse_bool_flag(u_raw.get("Manual_Override")):
+                            manual_override_skus.add(u_sku)
+                            m_entry["manual_override"] = True
 
                         prev_swapped = bool(m_entry.get("is_fb_swapped", False))
                         req_swap_toggle = bool(u_raw.get("swapFb") or u_raw.get("swap_fb"))
@@ -6009,7 +6091,16 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                             r_b = u_raw.get("back_rotation_cw") if "back_rotation_cw" in u_raw else u_raw.get("backRotationCw")
                             m_entry["back_rotation_cw"] = int(r_b or 0) % 360
 
-                    clean_updates.append({k: v for k, v in u_raw.items() if k not in _META_ONLY_KEYS})
+                        clean_row = {k: v for k, v in u_raw.items() if k not in _META_ONLY_KEYS}
+                        if "Manual_Override" in clean_row and _is_boolean_override_flag(clean_row["Manual_Override"]):
+                            clean_row.pop("Manual_Override", None)
+                        if u_sku in explicit_pr_clear_skus:
+                            clean_row["Print_Run"] = ""
+                        elif u_sku in explicit_pr_value_by_sku:
+                            clean_row["Print_Run"] = explicit_pr_value_by_sku[u_sku]
+                    else:
+                        clean_row = {k: v for k, v in u_raw.items() if k not in _META_ONLY_KEYS}
+                    clean_updates.append(clean_row)
 
                 upd_df = pd.DataFrame(clean_updates)
                 if "SKU" in upd_df.columns:
@@ -6034,6 +6125,38 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                 master_df_override=cached_chk,
                 defer_renames=False,
             )
+
+            # Enforce explicit `Print_Run == ""` clears (never re-hydrated from Master_Checklist!) & `Manual_Override = "True"`
+            all_manual_skus = prior_manual_skus | manual_override_skus
+            if not res_df.empty and (explicit_pr_clear_skus or explicit_pr_value_by_sku or all_manual_skus):
+                if "Manual_Override" not in res_df.columns:
+                    res_df["Manual_Override"] = ""
+                if "Print_Run" not in res_df.columns:
+                    res_df["Print_Run"] = ""
+                dirty_post_ovr = False
+                for r_i, r_row in res_df.iterrows():
+                    s_id = str(r_row.get("SKU") or "").strip()
+                    if not s_id:
+                        continue
+                    if s_id in explicit_pr_clear_skus and str(r_row.get("Print_Run") or "") != "":
+                        res_df.at[r_i, "Print_Run"] = ""
+                        dirty_post_ovr = True
+                    elif s_id in explicit_pr_value_by_sku:
+                        s_sub = str(r_row.get("Subset_Parallel") or "Base")
+                        s_set = str(r_row.get("Set") or "")
+                        exp_v = "" if canonical_subset_key(s_sub, s_set) == "BASE" else explicit_pr_value_by_sku[s_id]
+                        if str(r_row.get("Print_Run") or "") != exp_v:
+                            res_df.at[r_i, "Print_Run"] = exp_v
+                            dirty_post_ovr = True
+                    if s_id in all_manual_skus and str(r_row.get("Manual_Override") or "") != "True":
+                        res_df.at[r_i, "Manual_Override"] = "True"
+                        dirty_post_ovr = True
+                if dirty_post_ovr:
+                    with interprocess_file_lock(man_p.with_suffix(".csv.lock")):
+                        atomic_write_bytes(
+                            man_p,
+                            lambda tmp_p: res_df.to_csv(tmp_p, index=False, encoding="utf-8-sig"),
+                        )
 
             if swapped_skus:
                 for sw_sku in swapped_skus:
@@ -6072,7 +6195,7 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                             lambda tmp_p: res_df.to_csv(tmp_p, index=False, encoding="utf-8-sig"),
                         )
 
-            if (swapped_skus or meta_path.is_file()) and not res_df.empty:
+            if (swapped_skus or manual_override_skus or explicit_pr_clear_skus or meta_path.is_file()) and not res_df.empty:
                 for _, r_m in res_df.iterrows():
                     r_sku = str(r_m.get("SKU") or "").strip()
                     if not r_sku or (target_skus_set and r_sku not in target_skus_set):
@@ -6087,6 +6210,17 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                         meta_path,
                         lambda tmp_p: tmp_p.write_text(json.dumps(items_meta, indent=2), encoding="utf-8"),
                     )
+                except Exception:
+                    pass
+                try:
+                    from Core.global_scan_queue import sync_user_card_edits_to_queue
+
+                    upd_rows_sync = {
+                        str(r_s.get("SKU") or "").strip(): r_s.to_dict()
+                        for _, r_s in res_df.iterrows()
+                        if str(r_s.get("SKU") or "").strip() in target_skus_set
+                    }
+                    sync_user_card_edits_to_queue(b_name, upd_rows_sync, items_meta)
                 except Exception:
                     pass
 
@@ -7752,6 +7886,67 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                 self._send_json({"ok": False, "success": False, "error": str(exc)}, status=409)
             except Exception as exc:
                 self._send_json({"ok": False, "success": False, "error": str(exc)}, status=500)
+            return
+
+        if route == "/api/multifeeds/restore" and isinstance(payload, dict):
+            from Core.global_scan_queue import restore_quarantined_multifeeds
+
+            ids_in = payload.get("ids")
+            if not isinstance(ids_in, list):
+                self._send_json({"ok": False, "error": "ids must be a list of quarantined item IDs."}, status=400)
+                return
+            try:
+                res_rest = restore_quarantined_multifeeds(
+                    ids_in,
+                    batches_dir=BATCHES_DIR,
+                    input_dir=INPUT_PATH,
+                    inventory_path=INVENTORY_FILE,
+                    start_workers=True,
+                )
+                _bump_revision("batches")
+                _log_ui_action_to_file(
+                    "MultifeedQuarantine",
+                    f"Restored {res_rest.get('restored_count', 0)} quarantined scan pair(s)",
+                    f"targets={res_rest.get('target_batches', [])}",
+                )
+                self._send_json(
+                    {
+                        "ok": True,
+                        "restored_count": int(res_rest.get("restored_count") or 0),
+                        "target_batches": list(res_rest.get("target_batches") or []),
+                    }
+                )
+            except Exception as exc_r:
+                self._send_json({"ok": False, "error": str(exc_r)}, status=500)
+            return
+
+        if route == "/api/multifeeds/delete" and isinstance(payload, dict):
+            from Core.global_scan_queue import delete_quarantined_multifeeds
+
+            ids_in = payload.get("ids")
+            if not isinstance(ids_in, list):
+                self._send_json({"ok": False, "error": "ids must be a list of quarantined item IDs."}, status=400)
+                return
+            try:
+                res_del = delete_quarantined_multifeeds(
+                    ids_in,
+                    batches_dir=BATCHES_DIR,
+                    archive_dir=ARCHIVE_DIR,
+                )
+                _bump_revision("batches")
+                _log_ui_action_to_file(
+                    "MultifeedQuarantine",
+                    f"Deleted/archived {res_del.get('deleted_count', 0)} confirmed multifeed(s)",
+                    f"ids={len(ids_in)}",
+                )
+                self._send_json(
+                    {
+                        "ok": True,
+                        "deleted_count": int(res_del.get("deleted_count") or 0),
+                    }
+                )
+            except Exception as exc_d:
+                self._send_json({"ok": False, "error": str(exc_d)}, status=500)
             return
 
         if route == "/api/batches/flip-orphan-side" and isinstance(payload, dict):
