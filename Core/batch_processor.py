@@ -2420,12 +2420,19 @@ def _process_batch_v2_locked(
                                     "Player",
                                     "Team",
                                     "Print_Run",
+                                    "Attributes",
                                     "Needs_Review",
+                                    "Review_Reason",
                                     "Front_File",
                                     "Back_File",
                                     "Print Label",
+                                    "Hold_Tag",
+                                    "Raw_Price",
+                                    "Min_Sale_Price",
+                                    "Rec_Sale_Price",
+                                    "Manual_Override",
                                 )
-                            )
+                            ) or (str(disk_r.get("Manual_Override") or "").strip().lower() in ("true", "1", "yes"))
                             if changed_externally:
                                 records[r_i] = {
                                     col: (normalize_set_name(disk_r.get(col, "")) if col == "Set" else str(disk_r.get(col, "")))
@@ -2445,9 +2452,14 @@ def _process_batch_v2_locked(
                             cur_entry = batch_items_metadata.get(d_sku)
                             if cur_entry is None:
                                 batch_items_metadata[d_sku] = d_entry
-                            elif d_entry.get("fb_swap_reason") == "guided_review_swap" or (
-                                d_entry.get("deferred_front_file")
-                                and d_entry.get("deferred_front_file") != cur_entry.get("deferred_front_file")
+                            elif (
+                                d_entry.get("fb_swap_reason") == "guided_review_swap"
+                                or bool(d_entry.get("manual_override"))
+                                or bool(d_entry.get("explicit_print_run_cleared"))
+                                or (
+                                    d_entry.get("deferred_front_file")
+                                    and d_entry.get("deferred_front_file") != cur_entry.get("deferred_front_file")
+                                )
                             ):
                                 merged_e = dict(cur_entry)
                                 merged_e.update(d_entry)
@@ -2638,17 +2650,21 @@ def _process_batch_v2_locked(
                 if unit.back_path is not None and unit.back_path != unit.front_path:
                     raw_unit_paths.append(unit.back_path)
 
+                sig_str = ", ".join(mf_info.get("signals") or [])
+                rsn_str = str(mf_info.get("reason") or sig_str or "multifeed_detected")
                 q_res = quarantine_or_delete_multifeed_files(
                     raw_unit_paths,
                     batch_name,
                     permanent_delete=bool(permanent_delete_multifeeds),
                     quarantine_root=out_dir.parent / "_Quarantine_Multifeeds",
+                    reason=rsn_str,
+                    signals=mf_info.get("signals") or [],
+                    confidence=float(mf_info.get("confidence", 0.0) or 0.0),
+                    source_key=str(unit.source_key),
                 )
                 multifeeds_deleted += 1
                 processed_unit_map[unit.source_key.lower()] = "MULTIFEED_DELETED"
                 f_names_str = ", ".join(source_files_list) if source_files_list else unit.source_key
-                sig_str = ", ".join(mf_info.get("signals") or [])
-                rsn_str = str(mf_info.get("reason") or sig_str or "multifeed_detected")
                 mf_tag = "[MULTIFEED QUARANTINED]" if _slice_mode else "[MULTIFEED DELETED — NO SKU USED]"
                 log_line = (
                     f"  🗑️ {mf_tag} {f_names_str} | "
@@ -2697,7 +2713,11 @@ def _process_batch_v2_locked(
                 return True
 
             # 2c. Fast (<5ms) Pre-OCR / Pre-SKU Multifeed Check before spending OCR/DINOv2 time or allocating SKUs
-            if not _skip_pre_ocr_multifeed_check and not is_graded_batch and norm_card_size != "graded":
+            _unit_mf_whitelisted = bool(
+                (cur_slice_meta or {}).get("multifeed_whitelisted")
+                or getattr(unit, "multifeed_whitelisted", False)
+            )
+            if not _skip_pre_ocr_multifeed_check and not _unit_mf_whitelisted and not is_graded_batch and norm_card_size != "graded":
                 try:
                     pre_mf_res = detect_multifeed_pair(
                         front_raw,
@@ -2915,7 +2935,7 @@ def _process_batch_v2_locked(
             back_cw_counts_by_orient[b_raw_aspect][eff_back_rot_cw] += 1
 
             # 3a. Post-OCR / Pre-SKU Multifeed Re-Check (catches duplicate CMP / copyright / stat headers in OCR text BEFORE SKU allocation)
-            if not is_graded_batch and norm_card_size != "graded":
+            if not _unit_mf_whitelisted and not is_graded_batch and norm_card_size != "graded":
                 try:
                     post_ocr_mf = getattr(prep, "multifeed_check", None) if "prep" in locals() else None
                     if not isinstance(post_ocr_mf, dict) or not post_ocr_mf:
@@ -3156,22 +3176,30 @@ def _process_batch_v2_locked(
                 front_id_crop_img=front_id_crop_img,
                 back_id_crop_img=back_id_crop_img,
                 card_size_override=effective_card_size,
+                holder_type=unit.holder_type,
+                source_hint=f"{batch_name}/{unit.source_key}",
             )
             t_id_s = time.perf_counter() - t_id_start
 
             raw_id_set = str(id_res.get("Set") or "")
             norm_id_set = normalize_set_name(raw_id_set)
 
-            # 4b. Apply Tier-2 Auto-Flip 180° (front/back) if DINOv2 confirmed 180° upright orientation
-            if id_res.get("auto_flip_front_180"):
+            # 4b. Apply Inner-Artwork / Tier-2 Auto-Rotate CW (90°/180°/270°) on Front & Winning-Pass CW on Back
+            auto_f_cw = int(
+                id_res.get("auto_rotate_front_cw")
+                if id_res.get("auto_rotate_front_cw") is not None
+                else (180 if id_res.get("auto_flip_front_180") else 0)
+            ) % 360
+            if auto_f_cw in (90, 180, 270):
                 old_fw, old_fh = front_img.size
-                front_img = front_img.transpose(Image.Transpose.ROTATE_180)
-                eff_front_rot_cw = (eff_front_rot_cw + 180) % 360
+                front_img = vg.rotate_image_cw(front_img, auto_f_cw)
+                eff_front_rot_cw = (eff_front_rot_cw + auto_f_cw) % 360
                 if isinstance(card_batch_geom.get("front"), dict):
-                    updated_front_geom = rotate_side_geom_fn(card_batch_geom["front"], 180, old_fw, old_fh)
+                    updated_front_geom = rotate_side_geom_fn(card_batch_geom["front"], auto_f_cw, old_fw, old_fh)
                     prev_rsn = str(updated_front_geom.get("orientation_reason") or "").strip()
+                    tag_rsn = f"InnerArtAutoRotate({auto_f_cw}deg_CW)"
                     updated_front_geom["orientation_reason"] = (
-                        f"{prev_rsn}+Tier2AutoFlip180" if prev_rsn else "Tier2AutoFlip180"
+                        f"{prev_rsn}+{tag_rsn}" if prev_rsn else tag_rsn
                     )
                     card_batch_geom["front"] = updated_front_geom
                     box_rot = updated_front_geom.get("outer_card_box_px")
@@ -3179,15 +3207,22 @@ def _process_batch_v2_locked(
                         front_box_px = tuple(int(v) for v in box_rot)
                 else:
                     front_box_px = vg.detect_physical_card_box(front_img)
-            if id_res.get("auto_flip_back_180"):
+
+            auto_b_cw = int(
+                id_res.get("auto_rotate_back_cw")
+                if id_res.get("auto_rotate_back_cw") is not None
+                else (180 if id_res.get("auto_flip_back_180") else 0)
+            ) % 360
+            if auto_b_cw in (90, 180, 270):
                 old_bw, old_bh = back_oriented.size
-                back_oriented = back_oriented.transpose(Image.Transpose.ROTATE_180)
-                eff_back_rot_cw = (eff_back_rot_cw + 180) % 360
+                back_oriented = vg.rotate_image_cw(back_oriented, auto_b_cw)
+                eff_back_rot_cw = (eff_back_rot_cw + auto_b_cw) % 360
                 if isinstance(card_batch_geom.get("back"), dict):
-                    updated_back_geom = rotate_side_geom_fn(card_batch_geom["back"], 180, old_bw, old_bh)
+                    updated_back_geom = rotate_side_geom_fn(card_batch_geom["back"], auto_b_cw, old_bw, old_bh)
                     prev_rsn = str(updated_back_geom.get("orientation_reason") or "").strip()
+                    tag_b_rsn = f"BackWinningPass({auto_b_cw}deg_CW)"
                     updated_back_geom["orientation_reason"] = (
-                        f"{prev_rsn}+Tier2AutoFlip180" if prev_rsn else "Tier2AutoFlip180"
+                        f"{prev_rsn}+{tag_b_rsn}" if prev_rsn else tag_b_rsn
                     )
                     card_batch_geom["back"] = updated_back_geom
                     box_rot = updated_back_geom.get("outer_card_box_px")
@@ -3198,7 +3233,7 @@ def _process_batch_v2_locked(
 
             # 5. Post-ID Front Orientation Guard (preserving exact CW batch_geometry invariance!)
             t_post_front_start = time.perf_counter()
-            if id_res["Card_Number"] != pre_cnum and id_res["Card_Number"] != "0":
+            if auto_f_cw == 0 and id_res["Card_Number"] != "0":
                 old_fw, old_fh = front_img.size
                 front_img_2, front_rot_2, front_rsn_2 = vg.orient_front_card_image(
                     front_img=front_img,
@@ -3208,6 +3243,7 @@ def _process_batch_v2_locked(
                     card_number=id_res["Card_Number"],
                     template_catalog=template_catalog,
                     reviewed_by_card=reviewed_by_card,
+                    holder_type=unit.holder_type,
                 )
                 if front_rot_2 != 0:
                     front_img = front_img_2
@@ -3496,21 +3532,23 @@ def _process_batch_v2_locked(
                                 if mini_disamb_res.get("matched_front_template"):
                                     matched_tmpl_front = str(mini_disamb_res.get("matched_front_template"))
                                 raw_top_cands = mini_disamb_res.get("top_candidates") or mini_disamb_res.get("scores")
+                                from Core.parallel_inference import format_clean_top3_candidates as _fmt_mini_top3
+
                                 if isinstance(raw_top_cands, dict) and raw_top_cands:
                                     top_pairs = sorted(
-                                        raw_top_cands.items(),
-                                        key=lambda kv: float(kv[1] or 0.0),
+                                        [(str(k), float(v or 0.0)) for k, v in raw_top_cands.items()],
+                                        key=lambda kv: kv[1],
                                         reverse=True,
                                     )[:3]
-                                    disamb_top3 = " | ".join(
-                                        f"{k} ({float(v or 0.0):.2f})" for k, v in top_pairs
-                                    )
-                                    if not str(top3_str or "").strip():
+                                    disamb_top3 = _fmt_mini_top3(top_pairs, valid_subsets=valid_subsets, set_name=set_name)
+                                    if disamb_top3:
                                         top3_str = disamb_top3
-                                    else:
-                                        top3_str = f"{disamb_top3} || {top3_str}"
                                 elif isinstance(raw_top_cands, list) and raw_top_cands and not str(top3_str or "").strip():
-                                    top3_str = " | ".join(str(x) for x in raw_top_cands[:3])
+                                    top3_str = _fmt_mini_top3(
+                                        [(str(x), float(tmpl_sim or 0.0)) for x in raw_top_cands[:3]],
+                                        valid_subsets=valid_subsets,
+                                        set_name=set_name,
+                                    )
 
                                 rev_low = rev_reason.lower()
                                 is_ambig_mini_rev = any(

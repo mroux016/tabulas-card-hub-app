@@ -23,7 +23,10 @@ cards (~1.38-1.43), 3x4 toploaders (~1.30-1.35), or A&G / Tobacco minis (~1.75-1
       with repeated row periodicity beneath each, or two stacked card-number + nameplate banners).
 """
 
+from datetime import datetime
 import io
+import json
+import os
 from pathlib import Path
 import re
 import shutil
@@ -1139,6 +1142,46 @@ def _detect_duplicate_back_signals(
     return txt_markers, cv_markers
 
 
+def _is_whitelisted_restored_pair(front_obj: Any, back_obj: Any = None) -> bool:
+    """Returns True if either file resides in a folder whose `.multifeed_whitelist.json` includes it."""
+    for p_obj in (front_obj, back_obj):
+        if not isinstance(p_obj, (str, Path)):
+            continue
+        p = Path(p_obj)
+        wl_p = p.parent / ".multifeed_whitelist.json"
+        if not wl_p.is_file():
+            continue
+        try:
+            raw_wl = json.loads(wl_p.read_text(encoding="utf-8-sig"))
+            if isinstance(raw_wl, list) and p.name.lower() in {str(x).strip().lower() for x in raw_wl if str(x or "").strip()}:
+                return True
+        except Exception:
+            continue
+    return False
+
+
+def add_files_to_multifeed_whitelist(folder_dir: Path | str, filenames: Sequence[str]) -> None:
+    """Persists restored false-positive scan filenames in `<folder_dir>/.multifeed_whitelist.json`."""
+    d = Path(folder_dir)
+    d.mkdir(parents=True, exist_ok=True)
+    wl_p = d / ".multifeed_whitelist.json"
+    existing: set[str] = set()
+    if wl_p.is_file():
+        try:
+            raw = json.loads(wl_p.read_text(encoding="utf-8-sig"))
+            if isinstance(raw, list):
+                existing.update(str(x).strip() for x in raw if str(x or "").strip())
+        except Exception:
+            pass
+    for fn in filenames or ():
+        s = Path(str(fn or "")).name.strip()
+        if s:
+            existing.add(s)
+    tmp_p = wl_p.with_suffix(".json.tmp")
+    tmp_p.write_text(json.dumps(sorted(existing), indent=2), encoding="utf-8")
+    os.replace(str(tmp_p), str(wl_p))
+
+
 def detect_multifeed_pair(
     front_bgr: Any,
     back_bgr: Any = None,
@@ -1151,6 +1194,21 @@ def detect_multifeed_pair(
     Fast (`<2.5ms` CPU from hi-res JPEGs on disk) multi-signal pre-SKU multifeed detector.
     """
     t0 = time.perf_counter()
+
+    if _is_whitelisted_restored_pair(front_bgr, back_bgr):
+        return {
+            "is_multifeed": False,
+            "confidence": 0.0,
+            "signals": [],
+            "front_aspect": 1.4,
+            "back_aspect": 1.4,
+            "aspect_diff": 0.0,
+            "seam_detected": False,
+            "seam_score": 0.0,
+            "duplicate_back_markers": [],
+            "reason": "user_restored_whitelist",
+            "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 3),
+        }
 
     eff_back_text_raw = back_ocr_text if back_ocr_text is not None else back_text
     eff_back_text = str(eff_back_text_raw or "").strip()
@@ -1441,13 +1499,20 @@ def quarantine_or_delete_multifeed_files(
     *,
     permanent_delete: bool = False,
     quarantine_root: Optional[Path | str] = None,
+    reason: str = "",
+    signals: Optional[Sequence[str]] = None,
+    confidence: float = 0.0,
+    source_key: str = "",
+    quarantined_at: str = "",
 ) -> dict[str, Any]:
     """
     Moves raw multifeed scan files into `<quarantine_root or (BATCHES_DIR / "_Quarantine_Multifeeds")>/<batch_name>/`
     using collision-safe filenames, or permanently deletes them when `permanent_delete=True`.
+    Also records structured metadata in `<q_dir>/_quarantine_manifest.json` for review/restore/delete.
     """
     q_base = Path(quarantine_root) if quarantine_root is not None else (_resolve_batches_dir() / "_Quarantine_Multifeeds")
-    q_dir = q_base / _safe_batch_folder_segment(batch_name)
+    safe_b = _safe_batch_folder_segment(batch_name)
+    q_dir = q_base / safe_b
 
     seen: set[str] = set()
     quarantined_files: list[str] = []
@@ -1496,9 +1561,46 @@ def quarantine_or_delete_multifeed_files(
             except Exception as exc:
                 errors.append(f"{src.name}: {exc}")
 
+    quarantine_id = ""
+    if not permanent_delete and quarantined_files:
+        try:
+            f_name = Path(quarantined_files[0]).name
+            b_name_f = Path(quarantined_files[1]).name if len(quarantined_files) >= 2 else ""
+            quarantine_id = f"{safe_b}::{f_name}"
+            q_ts = str(quarantined_at or "").strip() or datetime.now().isoformat(timespec="seconds")
+            sig_list = [str(s) for s in (signals or []) if str(s or "").strip()]
+            man_p = q_dir / "_quarantine_manifest.json"
+            existing_items: list[dict[str, Any]] = []
+            if man_p.is_file():
+                try:
+                    raw_m = json.loads(man_p.read_text(encoding="utf-8-sig"))
+                    if isinstance(raw_m, list):
+                        existing_items = [x for x in raw_m if isinstance(x, dict) and x.get("id") != quarantine_id]
+                except Exception:
+                    existing_items = []
+            existing_items.append(
+                {
+                    "id": quarantine_id,
+                    "batch_name": str(batch_name or safe_b),
+                    "front_file": f_name,
+                    "back_file": b_name_f,
+                    "source_key": str(source_key or f_name),
+                    "reason": str(reason or (", ".join(sig_list) if sig_list else "multifeed_detected")),
+                    "signals": sig_list,
+                    "confidence": round(float(confidence or 0.0), 4),
+                    "quarantined_at": q_ts,
+                }
+            )
+            tmp_m = man_p.with_suffix(".json.tmp")
+            tmp_m.write_text(json.dumps(existing_items, indent=2, ensure_ascii=False), encoding="utf-8")
+            os.replace(str(tmp_m), str(man_p))
+        except Exception:
+            pass
+
     return {
         "ok": len(errors) == 0,
         "success": len(errors) == 0,
+        "id": quarantine_id,
         "batch_name": str(batch_name or ""),
         "permanent_delete": bool(permanent_delete),
         "quarantine_dir": "" if permanent_delete else str(q_dir),
@@ -1514,6 +1616,7 @@ __all__ = [
     "_select_reduced_imread_flag",
     "_to_fast_work_bgr",
     "_to_fast_work_gray",
+    "add_files_to_multifeed_whitelist",
     "detect_multifeed_pair",
     "quarantine_or_delete_multifeed_files",
 ]

@@ -26,6 +26,7 @@ import csv
 import json
 import os
 from pathlib import Path
+import shutil
 import sqlite3
 import sys
 import threading
@@ -1501,16 +1502,20 @@ def enqueue_scoped_batches(
                             raw_paths = [u.front_path] + (
                                 [u.back_path] if u.back_path is not None and u.back_path != u.front_path else []
                             )
+                            sig_str = ", ".join(mf_res.get("signals") or [])
+                            rsn_str = str(mf_res.get("reason") or sig_str or "multifeed_detected")
                             q_res = quarantine_or_delete_multifeed_files(
                                 raw_paths,
                                 b_name,
                                 permanent_delete=bool(spec["permanent_delete_multifeeds"]),
                                 quarantine_root=eff_batches_dir / "_Quarantine_Multifeeds",
+                                reason=rsn_str,
+                                signals=mf_res.get("signals") or [],
+                                confidence=float(mf_res.get("confidence", 0.0) or 0.0),
+                                source_key=str(u.source_key),
                             )
                             total_pre_quarantined += 1
                             f_names = [p.name for p in raw_paths if p is not None]
-                            sig_str = ", ".join(mf_res.get("signals") or [])
-                            rsn_str = str(mf_res.get("reason") or sig_str or "multifeed_detected")
                             q_msg = (
                                 f"🗑️ [MULTIFEED QUARANTINED] [{b_name}] {', '.join(f_names)} — "
                                 f"{rsn_str} (signals=[{sig_str}], conf={float(mf_res.get('confidence', 0.0) or 0.0):.2f}; "
@@ -2583,12 +2588,24 @@ def flush_batch_outputs_from_queue(
                 rec["Source_PDF"] = src_key
 
             disk_r = disk_rows_by_sku.get(sku_s)
+            disk_im_entry = disk_items_meta.get(sku_s)
+            is_disk_manual = bool(
+                (disk_r is not None and str(disk_r.get("Manual_Override") or "").strip().lower() in ("true", "1", "yes"))
+                or (isinstance(disk_im_entry, dict) and bool(disk_im_entry.get("manual_override")))
+            )
+            is_explicit_pr_clear = bool(isinstance(disk_im_entry, dict) and disk_im_entry.get("explicit_print_run_cleared"))
+            has_user_confirmed_sig = bool(
+                disk_r is not None and "UserConfirmed" in str(disk_r.get("OCR_Signals") or "")
+            )
             if disk_r is not None:
                 for u_fld in _USER_EDITABLE_MANIFEST_FIELDS:
                     d_val = _db.normalize_set_name(disk_r.get(u_fld, "")) if u_fld == "Set" else str(disk_r.get(u_fld, ""))
                     db_val = _db.normalize_set_name(rec.get(u_fld, "")) if u_fld == "Set" else str(rec.get(u_fld, ""))
-                    if d_val != db_val and d_val != "":
-                        rec[u_fld] = d_val
+                    if d_val != db_val:
+                        if is_disk_manual or has_user_confirmed_sig or (u_fld == "Print_Run" and is_explicit_pr_clear) or d_val != "":
+                            rec[u_fld] = d_val
+                if has_user_confirmed_sig and "UserConfirmed" not in str(rec.get("OCR_Signals") or ""):
+                    rec["OCR_Signals"] = str(disk_r.get("OCR_Signals") or "")
                 # Preserve completed Stage-2 pre-grading columns on disk if Stage-1 flushed concurrently
                 if str(disk_r.get("Stage2_Status") or "").strip() == "done" or (
                     str(disk_r.get("Est_PSA") or "").strip() and not str(rec.get("Est_PSA") or "").strip()
@@ -2619,11 +2636,15 @@ def flush_batch_outputs_from_queue(
                 except Exception:
                     pass
 
-            disk_im_entry = disk_items_meta.get(sku_s)
             if isinstance(disk_im_entry, dict):
-                if disk_im_entry.get("fb_swap_reason") == "guided_review_swap" or (
-                    disk_im_entry.get("deferred_front_file")
-                    and disk_im_entry.get("deferred_front_file") != db_im.get("deferred_front_file")
+                if (
+                    is_disk_manual
+                    or is_explicit_pr_clear
+                    or disk_im_entry.get("fb_swap_reason") == "guided_review_swap"
+                    or (
+                        disk_im_entry.get("deferred_front_file")
+                        and disk_im_entry.get("deferred_front_file") != db_im.get("deferred_front_file")
+                    )
                 ):
                     merged_im = dict(db_im)
                     merged_im.update(disk_im_entry)
@@ -4247,6 +4268,10 @@ def run_queue_consumer_worker(
                         b_name,
                         permanent_delete=bool((slice_info["batch_config"] or {}).get("permanent_delete_multifeeds", False)),
                         quarantine_root=out_dir.parent / "_Quarantine_Multifeeds",
+                        reason=str(norm_res.get("reason") or "post_ocr_multifeed"),
+                        signals=list(norm_res.get("signals") or ["post_ocr_multifeed"]),
+                        confidence=float(norm_res.get("confidence", 0.85) or 0.85),
+                        source_key=str(it["source_key"]),
                     )
                     log_fn(
                         f"🗑️ [MULTIFEED QUARANTINED] [{b_name}] {it['source_key']} — {norm_res.get('reason', 'multifeed')}"
@@ -5926,6 +5951,992 @@ def clear_stale_completed_batch_for_redrop(
         conn.close()
 
 
+# ==============================================================================
+# v0.27.0-beta.25 — USER EDIT QUEUE SYNC & MULTIFEED QUARANTINE REVIEW / RESTORE
+# ==============================================================================
+def sync_user_card_edits_to_queue(
+    batch_name: str,
+    updated_rows_by_sku: dict[str, dict[str, Any]],
+    items_meta_by_sku: Optional[dict[str, dict[str, Any]]] = None,
+    *,
+    db_path: Optional[Path] = None,
+) -> int:
+    """
+    Syncs user Guided Review / Batch Table edits (`Print_Run == ""`, `Subset_Parallel`,
+    `Manual_Override = "True"`, `Needs_Review`, etc.) directly into SQLite `scan_card_items`
+    so subsequent `flush_batch_outputs_from_queue` calls never overwrite user-edited fields.
+    """
+    b_name = str(batch_name or "").strip()
+    if not b_name or not updated_rows_by_sku:
+        return 0
+    eff_db_path = resolve_queue_db_path(db_path)
+    if not eff_db_path.is_file():
+        return 0
+
+    meta_by_sku = items_meta_by_sku or {}
+    updated_cnt = 0
+    conn = _open_queue_db(eff_db_path, ensure_schema=False)
+    try:
+        _begin_immediate_with_retry(conn)
+        try:
+            for sku_s, row_dict in updated_rows_by_sku.items():
+                sku_clean = str(sku_s or "").strip()
+                if not sku_clean or not isinstance(row_dict, dict):
+                    continue
+                q_row = conn.execute(
+                    "SELECT item_id, manifest_row_json, item_metadata_json FROM scan_card_items WHERE batch_name = ? AND UPPER(TRIM(preassigned_sku)) = ? LIMIT 1",
+                    (b_name, sku_clean.upper()),
+                ).fetchone()
+                if q_row is None:
+                    continue
+                man = json.loads(q_row["manifest_row_json"] or "{}") if q_row["manifest_row_json"] else {}
+                im = json.loads(q_row["item_metadata_json"] or "{}") if q_row["item_metadata_json"] else {}
+                if isinstance(man, dict):
+                    for k_u in _USER_EDITABLE_MANIFEST_FIELDS:
+                        if k_u in row_dict:
+                            man[k_u] = str(row_dict[k_u] if row_dict[k_u] is not None else "")
+                    if "OCR_Signals" in row_dict:
+                        man["OCR_Signals"] = str(row_dict["OCR_Signals"] or "")
+                m_up = meta_by_sku.get(sku_clean)
+                if isinstance(im, dict) and isinstance(m_up, dict):
+                    for mk in (
+                        "manual_override",
+                        "explicit_print_run_cleared",
+                        "deferred_front_file",
+                        "deferred_back_file",
+                        "pending_rename",
+                        "is_fb_swapped",
+                        "fb_swap_reason",
+                        "front_rotation_cw",
+                        "back_rotation_cw",
+                        "preview_f_path",
+                        "preview_b_path",
+                    ):
+                        if mk in m_up:
+                            im[mk] = m_up[mk]
+                conn.execute(
+                    "UPDATE scan_card_items SET manifest_row_json = ?, item_metadata_json = ? WHERE item_id = ?",
+                    (json.dumps(man, ensure_ascii=False), json.dumps(im, ensure_ascii=False), int(q_row["item_id"])),
+                )
+                updated_cnt += 1
+            conn.execute("COMMIT;")
+        except Exception:
+            try:
+                conn.execute("ROLLBACK;")
+            except Exception:
+                pass
+    finally:
+        conn.close()
+    return updated_cnt
+
+
+def _resolve_live_input_dir(input_dir: Optional[Path] = None) -> Path:
+    if input_dir is not None:
+        return Path(input_dir)
+    live_sl = _cfg.get_live_set_library_root()
+    cfg_in = getattr(_cfg, "INPUT_PATH", None)
+    init_sl = getattr(_cfg, "_INITIAL_SET_LIBRARY_ROOT", None)
+    if cfg_in is not None:
+        p_in = Path(cfg_in)
+        if init_sl is not None and p_in == Path(init_sl) / "Unprocessed_Cards" / "Incoming_Scans" and live_sl != Path(init_sl):
+            return live_sl / "Unprocessed_Cards" / "Incoming_Scans"
+        return p_in
+    return live_sl / "Unprocessed_Cards" / "Incoming_Scans"
+
+
+def _resolve_live_archive_dir(archive_dir: Optional[Path] = None) -> Path:
+    if archive_dir is not None:
+        return Path(archive_dir)
+    fn_arc = getattr(_cfg, "get_live_archive_root", None)
+    if callable(fn_arc):
+        return Path(fn_arc())
+    env_arc = os.environ.get("TABULAS_ARCHIVE_DIR")
+    if env_arc:
+        return Path(env_arc)
+    return Path(getattr(_cfg, "ARCHIVE_DIR", _cfg.get_live_base_dir() / "Archive"))
+
+
+def _get_quarantine_roots(batches_dir: Path) -> list[Path]:
+    roots: list[Path] = []
+    for sub in ("_Quarantine_Multifeeds", "Quarantined_Multifeeds"):
+        cand = batches_dir / sub
+        roots.append(cand)
+    return roots
+
+
+def _build_quarantine_item_urls(item_id: str, has_back: bool) -> tuple[str, str]:
+    from urllib.parse import quote as _q_url
+
+    q_id = _q_url(item_id, safe="")
+    f_url = f"/api/multifeeds/image?id={q_id}&side=F"
+    b_url = f"/api/multifeeds/image?id={q_id}&side=B" if has_back else ""
+    return f_url, b_url
+
+
+def _collect_quarantine_records_internal(
+    *,
+    batches_dir: Optional[Path] = None,
+    db_path: Optional[Path] = None,
+) -> list[dict[str, Any]]:
+    """
+    Collects all currently quarantined multifeed pairs on disk (`_Quarantine_Multifeeds/<batch>/`),
+    enriched with metadata from `_quarantine_manifest.json`, `scan_batches` (`pre_quarantined_events`),
+    `scan_card_items` (`status='quarantined_multifeed'`), and `<batch>/ingest_report.json`.
+    """
+    from Core.batch_processor import pair_scan_folder_inputs
+
+    eff_batches = Path(batches_dir) if batches_dir is not None else _resolve_live_batches_dir()
+    eff_db = resolve_queue_db_path(db_path)
+
+    # 1. Gather DB metadata hints indexed by `(safe_batch_lower, filename_lower)`
+    db_meta_by_file: dict[tuple[str, str], dict[str, Any]] = {}
+    batch_display_names: dict[str, str] = {}
+    if eff_db.is_file():
+        try:
+            conn = _open_queue_db(eff_db, ensure_schema=False)
+            try:
+                has_b = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='scan_batches'").fetchone()
+                if has_b is not None:
+                    for br in conn.execute("SELECT batch_name, batch_config_json, updated_at FROM scan_batches").fetchall():
+                        bn_s = str(br["batch_name"] or "").strip()
+                        safe_seg = sanitize_filename_part(bn_s).lower()
+                        batch_display_names.setdefault(safe_seg, bn_s)
+                        try:
+                            bcfg = json.loads(br["batch_config_json"] or "{}")
+                        except Exception:
+                            bcfg = {}
+                        ts_iso = datetime.fromtimestamp(float(br["updated_at"] or time.time())).isoformat(timespec="seconds")
+                        for ev in (bcfg.get("pre_quarantined_events") or []):
+                            if not isinstance(ev, dict):
+                                continue
+                            q_files = [Path(str(p)).name for p in (ev.get("quarantined_files") or ev.get("files") or []) if str(p or "").strip()]
+                            meta_ev = {
+                                "batch_name": bn_s,
+                                "reason": str(ev.get("reason") or "multifeed_detected"),
+                                "signals": [str(s) for s in (ev.get("signals") or []) if str(s or "").strip()],
+                                "confidence": float(ev.get("confidence", 0.0) or 0.0),
+                                "quarantined_at": str(ev.get("quarantined_at") or ts_iso),
+                                "paired_files": q_files,
+                            }
+                            for qf in q_files:
+                                db_meta_by_file[(safe_seg, qf.lower())] = meta_ev
+
+                has_i = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='scan_card_items'").fetchone()
+                if has_i is not None:
+                    for ir in conn.execute(
+                        "SELECT item_id, batch_name, preassigned_sku, source_key, unit_json, error_msg, completed_at FROM scan_card_items WHERE status = 'quarantined_multifeed'"
+                    ).fetchall():
+                        bn_i = str(ir["batch_name"] or "").strip()
+                        safe_i = sanitize_filename_part(bn_i).lower()
+                        batch_display_names.setdefault(safe_i, bn_i)
+                        ts_i = datetime.fromtimestamp(float(ir["completed_at"] or time.time())).isoformat(timespec="seconds")
+                        u_files: list[str] = []
+                        try:
+                            uj = json.loads(ir["unit_json"] or "{}")
+                            if uj.get("front_path"):
+                                u_files.append(Path(str(uj["front_path"])).name)
+                            if uj.get("back_path"):
+                                u_files.append(Path(str(uj["back_path"])).name)
+                        except Exception:
+                            pass
+                        if not u_files and ir["source_key"]:
+                            u_files.append(Path(str(ir["source_key"])).name)
+                        meta_ir = {
+                            "batch_name": bn_i,
+                            "reason": str(ir["error_msg"] or "post_ocr_multifeed"),
+                            "signals": ["post_ocr_multifeed"],
+                            "confidence": 0.88,
+                            "quarantined_at": ts_i,
+                            "paired_files": u_files,
+                            "item_id": int(ir["item_id"]),
+                            "preassigned_sku": str(ir["preassigned_sku"] or ""),
+                        }
+                        for uf in u_files:
+                            db_meta_by_file.setdefault((safe_i, uf.lower()), meta_ir)
+            finally:
+                conn.close()
+        except Exception:
+            pass
+
+    # 2. Also inspect `<batches_dir>/<batch>/ingest_report.json` if present
+    if eff_batches.is_dir():
+        for child_d in eff_batches.iterdir():
+            if not child_d.is_dir() or child_d.name.startswith("_") or child_d.name == "Quarantined_Multifeeds":
+                continue
+            rep_p = child_d / "ingest_report.json"
+            if not rep_p.is_file():
+                continue
+            try:
+                rep_d = json.loads(rep_p.read_text(encoding="utf-8-sig"))
+                bn_r = str(rep_d.get("batch_name") or child_d.name)
+                safe_r = child_d.name.lower()
+                batch_display_names.setdefault(safe_r, bn_r)
+                ts_r = str(rep_d.get("generated_at") or "")
+                for ev in (rep_d.get("multifeeds") or []):
+                    if not isinstance(ev, dict):
+                        continue
+                    q_files = [Path(str(p)).name for p in (ev.get("quarantined_files") or ev.get("files") or []) if str(p or "").strip()]
+                    meta_r = {
+                        "batch_name": bn_r,
+                        "reason": str(ev.get("reason") or "multifeed_detected"),
+                        "signals": [str(s) for s in (ev.get("signals") or []) if str(s or "").strip()],
+                        "confidence": float(ev.get("confidence", 0.0) or 0.0),
+                        "quarantined_at": str(ev.get("quarantined_at") or ts_r),
+                        "paired_files": q_files,
+                    }
+                    for qf in q_files:
+                        db_meta_by_file.setdefault((safe_r, qf.lower()), meta_r)
+            except Exception:
+                continue
+
+    records_out: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+
+    for q_root in _get_quarantine_roots(eff_batches):
+        if not q_root.is_dir():
+            continue
+        for b_dir in sorted(q_root.iterdir(), key=lambda p: p.name.lower()):
+            if not b_dir.is_dir():
+                continue
+            safe_seg = b_dir.name
+            safe_low = safe_seg.lower()
+            claimed_files_low: set[str] = set()
+
+            # 2a. Explicit `_quarantine_manifest.json` entries whose file(s) still exist on disk
+            q_man_p = b_dir / "_quarantine_manifest.json"
+            if q_man_p.is_file():
+                try:
+                    raw_qm = json.loads(q_man_p.read_text(encoding="utf-8-sig"))
+                except Exception:
+                    raw_qm = []
+                if isinstance(raw_qm, list):
+                    for entry in raw_qm:
+                        if not isinstance(entry, dict):
+                            continue
+                        f_fn = Path(str(entry.get("front_file") or "")).name
+                        b_fn = Path(str(entry.get("back_file") or "")).name
+                        f_path = (b_dir / f_fn) if f_fn else None
+                        b_path = (b_dir / b_fn) if b_fn else None
+                        if f_path is None or not f_path.is_file():
+                            continue
+                        has_b_file = b_path is not None and b_path.is_file()
+                        if not has_b_file:
+                            b_fn = ""
+                            b_path = None
+                        item_id = str(entry.get("id") or f"{safe_seg}::{f_fn}")
+                        if item_id in seen_ids:
+                            continue
+                        seen_ids.add(item_id)
+                        claimed_files_low.add(f_fn.lower())
+                        if b_fn:
+                            claimed_files_low.add(b_fn.lower())
+
+                        db_hint = db_meta_by_file.get((safe_low, f_fn.lower()), {})
+                        b_disp = str(entry.get("batch_name") or db_hint.get("batch_name") or batch_display_names.get(safe_low) or safe_seg)
+                        sigs = [str(s) for s in (entry.get("signals") or db_hint.get("signals") or []) if str(s or "").strip()]
+                        rsn = str(entry.get("reason") or db_hint.get("reason") or (", ".join(sigs) if sigs else "multifeed_detected"))
+                        conf = round(float(entry.get("confidence") if entry.get("confidence") is not None else (db_hint.get("confidence") or 0.0)), 4)
+                        q_at = str(entry.get("quarantined_at") or db_hint.get("quarantined_at") or datetime.fromtimestamp(f_path.stat().st_mtime).isoformat(timespec="seconds"))
+                        f_url, b_url = _build_quarantine_item_urls(item_id, bool(b_fn))
+                        records_out.append(
+                            {
+                                "id": item_id,
+                                "batch_name": b_disp,
+                                "safe_batch_dir": safe_seg,
+                                "quarantine_dir": b_dir,
+                                "front_file": f_fn,
+                                "back_file": b_fn,
+                                "front_path": f_path,
+                                "back_path": b_path,
+                                "front_url": f_url,
+                                "back_url": b_url,
+                                "reason": rsn,
+                                "signals": sigs,
+                                "confidence": conf,
+                                "quarantined_at": q_at,
+                                "db_item_id": db_hint.get("item_id"),
+                            }
+                        )
+
+            # 2b. Discover any remaining image/PDF scan pairs on disk inside `b_dir` (legacy / test-seeded)
+            img_exts = {".jpg", ".jpeg", ".png", ".webp", ".tif", ".tiff", ".bmp", ".pdf"}
+            leftover_files = [
+                p for p in sorted(b_dir.iterdir(), key=lambda x: x.name.lower())
+                if p.is_file() and p.suffix.lower() in img_exts and p.name.lower() not in claimed_files_low
+            ]
+            if leftover_files:
+                try:
+                    paired_units, orphan_units = pair_scan_folder_inputs(b_dir)
+                except Exception:
+                    paired_units, orphan_units = [], []
+
+                for u in paired_units:
+                    f_fn = u.front_path.name
+                    b_fn = u.back_path.name if (u.back_path is not None and u.back_path != u.front_path and u.back_path.is_file()) else ""
+                    if f_fn.lower() in claimed_files_low:
+                        continue
+                    claimed_files_low.add(f_fn.lower())
+                    if b_fn:
+                        claimed_files_low.add(b_fn.lower())
+                    item_id = f"{safe_seg}::{f_fn}"
+                    if item_id in seen_ids:
+                        continue
+                    seen_ids.add(item_id)
+                    db_hint = db_meta_by_file.get((safe_low, f_fn.lower())) or (db_meta_by_file.get((safe_low, b_fn.lower())) if b_fn else None) or {}
+                    b_disp = str(db_hint.get("batch_name") or batch_display_names.get(safe_low) or safe_seg)
+                    sigs = [str(s) for s in (db_hint.get("signals") or []) if str(s or "").strip()]
+                    rsn = str(db_hint.get("reason") or (", ".join(sigs) if sigs else "multifeed_detected"))
+                    conf = round(float(db_hint.get("confidence") or 0.85), 4)
+                    q_at = str(db_hint.get("quarantined_at") or datetime.fromtimestamp(u.front_path.stat().st_mtime).isoformat(timespec="seconds"))
+                    f_url, b_url = _build_quarantine_item_urls(item_id, bool(b_fn or u.unit_type == "pdf"))
+                    records_out.append(
+                        {
+                            "id": item_id,
+                            "batch_name": b_disp,
+                            "safe_batch_dir": safe_seg,
+                            "quarantine_dir": b_dir,
+                            "front_file": f_fn,
+                            "back_file": b_fn,
+                            "front_path": u.front_path,
+                            "back_path": u.back_path if b_fn else (u.front_path if u.unit_type == "pdf" else None),
+                            "front_url": f_url,
+                            "back_url": b_url,
+                            "reason": rsn,
+                            "signals": sigs,
+                            "confidence": conf,
+                            "quarantined_at": q_at,
+                            "db_item_id": db_hint.get("item_id"),
+                        }
+                    )
+
+                for orph in orphan_units:
+                    f_fn = orph.path.name
+                    if f_fn.lower() in claimed_files_low:
+                        continue
+                    claimed_files_low.add(f_fn.lower())
+                    item_id = f"{safe_seg}::{f_fn}"
+                    if item_id in seen_ids:
+                        continue
+                    seen_ids.add(item_id)
+                    db_hint = db_meta_by_file.get((safe_low, f_fn.lower()), {})
+                    b_disp = str(db_hint.get("batch_name") or batch_display_names.get(safe_low) or safe_seg)
+                    sigs = [str(s) for s in (db_hint.get("signals") or []) if str(s or "").strip()]
+                    rsn = str(db_hint.get("reason") or "multifeed_detected")
+                    conf = round(float(db_hint.get("confidence") or 0.85), 4)
+                    q_at = str(db_hint.get("quarantined_at") or datetime.fromtimestamp(orph.path.stat().st_mtime).isoformat(timespec="seconds"))
+                    f_url, _ = _build_quarantine_item_urls(item_id, False)
+                    records_out.append(
+                        {
+                            "id": item_id,
+                            "batch_name": b_disp,
+                            "safe_batch_dir": safe_seg,
+                            "quarantine_dir": b_dir,
+                            "front_file": f_fn,
+                            "back_file": "",
+                            "front_path": orph.path,
+                            "back_path": None,
+                            "front_url": f_url,
+                            "back_url": "",
+                            "reason": rsn,
+                            "signals": sigs,
+                            "confidence": conf,
+                            "quarantined_at": q_at,
+                            "db_item_id": db_hint.get("item_id"),
+                        }
+                    )
+
+    return records_out
+
+
+def list_quarantined_multifeeds(
+    *,
+    batches_dir: Optional[Path] = None,
+    db_path: Optional[Path] = None,
+) -> dict[str, Any]:
+    """Returns `{ "ok": True, "items": [...] }` matching Shared API Contract #1."""
+    internal_recs = _collect_quarantine_records_internal(batches_dir=batches_dir, db_path=db_path)
+    items = [
+        {
+            "id": r["id"],
+            "batch_name": r["batch_name"],
+            "front_file": r["front_file"],
+            "back_file": r["back_file"],
+            "front_url": r["front_url"],
+            "back_url": r["back_url"],
+            "reason": r["reason"],
+            "signals": list(r["signals"]),
+            "confidence": float(r["confidence"]),
+            "quarantined_at": r["quarantined_at"],
+        }
+        for r in internal_recs
+    ]
+    return {"ok": True, "items": items}
+
+
+def resolve_quarantined_multifeed_image(
+    item_id: str = "",
+    *,
+    side: str = "F",
+    batch_name: str = "",
+    filename: str = "",
+    batches_dir: Optional[Path] = None,
+    db_path: Optional[Path] = None,
+) -> dict[str, Any]:
+    """
+    Safely resolves a quarantined multifeed front/back image path with strict path-traversal
+    containment under `_Quarantine_Multifeeds` / `Quarantined_Multifeeds`.
+    """
+    eff_batches = (Path(batches_dir) if batches_dir is not None else _resolve_live_batches_dir()).resolve()
+    allowed_q_roots = [r.resolve() for r in _get_quarantine_roots(eff_batches)]
+
+    def _check_safe(cand_p: Path) -> Optional[Path]:
+        try:
+            rp = cand_p.resolve()
+        except (OSError, ValueError):
+            return None
+        for qr in allowed_q_roots:
+            try:
+                if rp.is_relative_to(qr) and rp.is_file():
+                    return rp
+            except (OSError, ValueError):
+                continue
+        return None
+
+    # Reject any explicit traversal tokens immediately
+    for raw_arg in (item_id, batch_name, filename):
+        s_arg = str(raw_arg or "")
+        if ".." in s_arg or "\x00" in s_arg:
+            return {"status": 403, "error": "Forbidden quarantine path."}
+
+    side_u = str(side or "F").strip().upper()
+    if side_u not in ("F", "B"):
+        side_u = "F"
+
+    if item_id:
+        recs = _collect_quarantine_records_internal(batches_dir=eff_batches, db_path=db_path)
+        hit = next((r for r in recs if r["id"] == item_id), None)
+        if hit is None:
+            return {"status": 404, "error": f"Quarantined item not found: {item_id}"}
+        target_p = hit["back_path"] if side_u == "B" else hit["front_path"]
+        if target_p is None:
+            return {"status": 404, "error": f"Side {side_u} not available for {item_id}"}
+        safe_p = _check_safe(Path(target_p))
+        if safe_p is None:
+            return {"status": 403, "error": "Quarantine file outside allowed directory."}
+        is_pdf = safe_p.suffix.lower() == ".pdf"
+        return {
+            "status": 200,
+            "path": safe_p,
+            "root_dir": safe_p.parent,
+            "is_pdf": is_pdf,
+            "pdf_page": 1 if (is_pdf and side_u == "B") else 0,
+        }
+
+    if batch_name and filename:
+        if "/" in filename or "\\" in filename or "/" in batch_name or "\\" in batch_name:
+            return {"status": 403, "error": "Forbidden path separator."}
+        safe_seg = sanitize_filename_part(batch_name)
+        for qr in allowed_q_roots:
+            for seg in (batch_name, safe_seg):
+                cand = qr / seg / filename
+                safe_p = _check_safe(cand)
+                if safe_p is not None:
+                    return {
+                        "status": 200,
+                        "path": safe_p,
+                        "root_dir": safe_p.parent,
+                        "is_pdf": safe_p.suffix.lower() == ".pdf",
+                        "pdf_page": 0,
+                    }
+        return {"status": 404, "error": "Quarantined image not found."}
+
+    return {"status": 400, "error": "Missing id or (batch, file) parameters."}
+
+
+def _prune_quarantine_metadata_and_db(
+    removed_recs: list[dict[str, Any]],
+    *,
+    new_db_item_status: str,
+    eff_batches: Path,
+    eff_db: Path,
+) -> None:
+    """Removes restored/deleted entries from `_quarantine_manifest.json`, `ingest_report.json`, and SQLite."""
+    by_qdir: dict[Path, set[str]] = defaultdict(set)
+    by_batch_files: dict[str, set[str]] = defaultdict(set)
+    db_item_ids: list[int] = []
+
+    for r in removed_recs:
+        by_qdir[r["quarantine_dir"]].add(r["id"])
+        bn = r["batch_name"]
+        if r["front_file"]:
+            by_batch_files[bn].add(r["front_file"].lower())
+        if r["back_file"]:
+            by_batch_files[bn].add(r["back_file"].lower())
+        if r.get("db_item_id") is not None:
+            db_item_ids.append(int(r["db_item_id"]))
+
+    for q_dir, id_set in by_qdir.items():
+        man_p = q_dir / "_quarantine_manifest.json"
+        if man_p.is_file():
+            try:
+                raw_m = json.loads(man_p.read_text(encoding="utf-8-sig"))
+                if isinstance(raw_m, list):
+                    kept = [x for x in raw_m if isinstance(x, dict) and str(x.get("id") or "") not in id_set]
+                    if kept:
+                        tmp_m = man_p.with_suffix(".json.tmp")
+                        tmp_m.write_text(json.dumps(kept, indent=2, ensure_ascii=False), encoding="utf-8")
+                        os.replace(str(tmp_m), str(man_p))
+                    else:
+                        man_p.unlink(missing_ok=True)
+            except Exception:
+                pass
+        try:
+            if q_dir.is_dir() and not any(q_dir.iterdir()):
+                q_dir.rmdir()
+        except Exception:
+            pass
+
+    # Clean `ingest_report.json` / `batch_ingest_report.json`
+    for bn, fset in by_batch_files.items():
+        b_out = eff_batches / sanitize_filename_part(bn)
+        for rep_nm in ("ingest_report.json", "batch_ingest_report.json"):
+            rp = b_out / rep_nm
+            if not rp.is_file():
+                continue
+            try:
+                rep_obj = json.loads(rp.read_text(encoding="utf-8-sig"))
+                if isinstance(rep_obj, dict) and isinstance(rep_obj.get("multifeeds"), list):
+                    kept_mf = []
+                    for ev in rep_obj["multifeeds"]:
+                        ev_files = {
+                            Path(str(p)).name.lower()
+                            for p in ((ev.get("quarantined_files") or []) + (ev.get("files") or []))
+                            if str(p or "").strip()
+                        }
+                        if not (ev_files & fset):
+                            kept_mf.append(ev)
+                    rep_obj["multifeeds"] = kept_mf
+                    rep_obj["pre_quarantined_count"] = len(kept_mf)
+                    _atomic_write_json(rp, rep_obj)
+            except Exception:
+                pass
+
+    if eff_db.is_file():
+        conn = _open_queue_db(eff_db, ensure_schema=False)
+        try:
+            _begin_immediate_with_retry(conn)
+            try:
+                for bn, fset in by_batch_files.items():
+                    br = conn.execute(
+                        "SELECT batch_config_json, pre_quarantined_count FROM scan_batches WHERE batch_name = ?",
+                        (bn,),
+                    ).fetchone()
+                    if br is not None:
+                        try:
+                            bcfg = json.loads(br["batch_config_json"] or "{}")
+                        except Exception:
+                            bcfg = {}
+                        old_evs = list(bcfg.get("pre_quarantined_events") or [])
+                        new_evs = []
+                        removed_n = 0
+                        for ev in old_evs:
+                            ev_files = {
+                                Path(str(p)).name.lower()
+                                for p in ((ev.get("quarantined_files") or []) + (ev.get("files") or []))
+                                if str(p or "").strip()
+                            }
+                            if ev_files & fset:
+                                removed_n += 1
+                            else:
+                                new_evs.append(ev)
+                        bcfg["pre_quarantined_events"] = new_evs
+                        new_pq = max(0, int(br["pre_quarantined_count"] or 0) - max(removed_n, 1))
+                        conn.execute(
+                            "UPDATE scan_batches SET batch_config_json = ?, pre_quarantined_count = ? WHERE batch_name = ?",
+                            (json.dumps(bcfg, ensure_ascii=False), new_pq if new_evs else 0, bn),
+                        )
+                if db_item_ids and new_db_item_status:
+                    ph = ",".join("?" for _ in db_item_ids)
+                    conn.execute(
+                        f"UPDATE scan_card_items SET status = ? WHERE item_id IN ({ph})",
+                        [new_db_item_status, *db_item_ids],
+                    )
+                conn.execute("COMMIT;")
+            except Exception:
+                try:
+                    conn.execute("ROLLBACK;")
+                except Exception:
+                    pass
+        finally:
+            conn.close()
+
+
+def _is_batch_already_committed(
+    batch_name: str,
+    eff_batches: Path,
+    eff_db: Path,
+    inventory_path: Optional[Path] = None,
+) -> bool:
+    """Determines whether `batch_name` was already committed (requiring `<batch_name>_Restored`)."""
+    safe_b = sanitize_filename_part(batch_name)
+    out_dir = eff_batches / safe_b
+    if (out_dir / "_COMMITTED.lock").is_file():
+        return True
+    if out_dir.is_dir():
+        return False
+
+    # `out_dir` does not exist under `Batches/` — check `Inventory.csv` or `Archive` for committed history
+    inv_p = Path(inventory_path) if inventory_path is not None else (_cfg.get_live_base_dir() / "Data" / "Inventory.csv")
+    if inv_p.is_file():
+        try:
+            with open(inv_p, "r", encoding="utf-8-sig", newline="") as fh:
+                rdr = csv.DictReader(fh)
+                for r in rdr:
+                    sb = str(r.get("Source_Batch") or r.get("Batch") or "").strip()
+                    if sb.lower() == batch_name.lower() or sanitize_filename_part(sb).lower() == safe_b.lower():
+                        return True
+        except Exception:
+            pass
+
+    # If SQLite has a `completed` scan_batches row whose `out_dir` was removed after commit, treat as committed
+    if eff_db.is_file():
+        try:
+            conn = _open_queue_db(eff_db, ensure_schema=False)
+            try:
+                row = conn.execute("SELECT status FROM scan_batches WHERE batch_name = ?", (batch_name,)).fetchone()
+                if row is not None and str(row["status"] or "") == "completed":
+                    return True
+            finally:
+                conn.close()
+        except Exception:
+            pass
+    return False
+
+
+def restore_quarantined_multifeeds(
+    ids: Sequence[str],
+    *,
+    batches_dir: Optional[Path] = None,
+    input_dir: Optional[Path] = None,
+    inventory_path: Optional[Path] = None,
+    db_path: Optional[Path] = None,
+    start_workers: bool = False,
+) -> dict[str, Any]:
+    """
+    Restores false-positive quarantined scan pair(s):
+      - If original batch is uncommitted: moves files back into `Incoming_Scans/<batch_name>`,
+        whitelists them against re-quarantine, reserves next SKUs, and queues `pending` items
+        in `scan_card_items` for Stage-1 ID.
+      - If original batch was already committed: restores files into
+        `Incoming_Scans/<batch_name>_Restored` with `.multifeed_whitelist.json`.
+    Returns `{ "ok": True, "restored_count": int, "target_batches": list[str] }`.
+    """
+    from Core.batch_processor import ScanCardUnit, detect_holder_type, _extract_trailing_int
+    from Core.multifeed_detector import add_files_to_multifeed_whitelist
+
+    req_ids = [str(x).strip() for x in (ids or []) if str(x or "").strip()]
+    if not req_ids:
+        return {"ok": True, "restored_count": 0, "target_batches": []}
+
+    eff_batches = Path(batches_dir) if batches_dir is not None else _resolve_live_batches_dir()
+    eff_input = _resolve_live_input_dir(input_dir)
+    eff_db = resolve_queue_db_path(db_path)
+
+    all_recs = _collect_quarantine_records_internal(batches_dir=eff_batches, db_path=eff_db)
+    rec_by_id = {r["id"]: r for r in all_recs}
+
+    restored_recs: list[dict[str, Any]] = []
+    target_batches: list[str] = []
+    reserved_skus: list[str] = []
+
+    def _move_collision_safe(src_p: Path, dst_dir: Path) -> Path:
+        dst_dir.mkdir(parents=True, exist_ok=True)
+        # Strip trailing `_1` quarantine collision suffix if original name is free
+        dst_p = dst_dir / src_p.name
+        if dst_p.exists():
+            idx = 1
+            while True:
+                cand = dst_dir / f"{src_p.stem}_restored{idx}{src_p.suffix}"
+                if not cand.exists():
+                    dst_p = cand
+                    break
+                idx += 1
+        shutil.move(str(src_p), str(dst_p))
+        return dst_p
+
+    for req_id in req_ids:
+        rec = rec_by_id.get(req_id)
+        if rec is None:
+            continue
+        f_src: Optional[Path] = rec.get("front_path")
+        b_src: Optional[Path] = rec.get("back_path")
+        if f_src is None or not f_src.is_file():
+            continue
+
+        orig_batch = str(rec["batch_name"] or rec["safe_batch_dir"]).strip()
+        is_committed = _is_batch_already_committed(orig_batch, eff_batches, eff_db, inventory_path=inventory_path)
+
+        if is_committed:
+            restored_batch_name = f"{orig_batch}_Restored"
+            dst_folder = eff_input / sanitize_filename_part(restored_batch_name)
+            moved_f = _move_collision_safe(f_src, dst_folder)
+            moved_names = [moved_f.name]
+            if b_src is not None and b_src != f_src and b_src.is_file():
+                moved_b = _move_collision_safe(b_src, dst_folder)
+                moved_names.append(moved_b.name)
+            add_files_to_multifeed_whitelist(dst_folder, moved_names)
+            restored_recs.append(rec)
+            if restored_batch_name not in target_batches:
+                target_batches.append(restored_batch_name)
+            continue
+
+        # Uncommitted target batch: restore into batch's source folder & enqueue Stage-1 ID item with reserved SKU
+        safe_b = sanitize_filename_part(orig_batch)
+        out_dir = eff_batches / safe_b
+        out_dir.mkdir(parents=True, exist_ok=True)
+
+        src_folder = eff_input / safe_b
+        if eff_db.is_file():
+            try:
+                conn_chk = _open_queue_db(eff_db, ensure_schema=False)
+                try:
+                    b_row = conn_chk.execute("SELECT folder_path FROM scan_batches WHERE batch_name = ?", (orig_batch,)).fetchone()
+                    if b_row is not None and str(b_row["folder_path"] or "").strip():
+                        src_folder = Path(str(b_row["folder_path"]))
+                finally:
+                    conn_chk.close()
+            except Exception:
+                pass
+
+        moved_f = _move_collision_safe(f_src, src_folder)
+        moved_b: Optional[Path] = None
+        moved_names = [moved_f.name]
+        if b_src is not None and b_src != f_src and b_src.is_file():
+            moved_b = _move_collision_safe(b_src, src_folder)
+            moved_names.append(moved_b.name)
+        add_files_to_multifeed_whitelist(src_folder, moved_names)
+
+        # Clear any `MULTIFEED_DELETED` checkpoint entry in `<out_dir>/.processed_pdfs.json`
+        cp_file = out_dir / ".processed_pdfs.json"
+        if cp_file.is_file():
+            try:
+                cp_map = json.loads(cp_file.read_text(encoding="utf-8-sig"))
+                if isinstance(cp_map, dict):
+                    dirty_cp = False
+                    for k_cp in list(cp_map.keys()):
+                        if k_cp.lower() in {n.lower() for n in moved_names} or cp_map.get(k_cp) == "MULTIFEED_DELETED":
+                            if k_cp.lower() in {n.lower() for n in moved_names}:
+                                del cp_map[k_cp]
+                                dirty_cp = True
+                    if dirty_cp:
+                        _atomic_write_json(cp_file, cp_map)
+            except Exception:
+                pass
+
+        # Build `ScanCardUnit`, reserve next SKU, and insert/re-activate `pending` row in SQLite `scan_card_items`
+        u_type = "pdf" if moved_f.suffix.lower() == ".pdf" else ("png_pair" if moved_f.suffix.lower() == ".png" else "jpg_pair")
+        h_type = detect_holder_type(moved_f, parent_folder=src_folder)
+        unit_obj = ScanCardUnit(
+            unit_type=u_type,
+            front_path=moved_f,
+            back_path=moved_b,
+            source_key=moved_f.name,
+            holder_type=h_type,
+            scan_feed="flatbed" if h_type == "flatbed" else ("auto_pdf" if u_type == "pdf" else "fanfold_0deg"),
+            numeric_index=_extract_trailing_int(moved_f.stem),
+            single_sided=(moved_b is None and u_type != "pdf"),
+        )
+        unit_payload = serialize_scan_card_unit(unit_obj)
+        unit_payload["multifeed_whitelisted"] = True
+
+        sku_int = _db.reserve_next_sku_int(1)
+        new_sku = f"{sku_int:07d}"
+        reserved_skus.append(new_sku)
+
+        init_queue_db(eff_db)
+        conn_q = _open_queue_db(eff_db, ensure_schema=True)
+        try:
+            _begin_immediate_with_retry(conn_q)
+            try:
+                now_ts = time.time()
+                b_existing = conn_q.execute(
+                    "SELECT batting_order, total_cards, first_sku, last_sku FROM scan_batches WHERE batch_name = ?",
+                    (orig_batch,),
+                ).fetchone()
+                max_idx_row = conn_q.execute(
+                    "SELECT COALESCE(MAX(scan_index), -1) AS mx FROM scan_card_items WHERE batch_name = ?",
+                    (orig_batch,),
+                ).fetchone()
+                next_scan_idx = int((max_idx_row["mx"] if max_idx_row is not None else -1) + 1)
+
+                if b_existing is not None:
+                    b_order = int(b_existing["batting_order"] or 1)
+                    prev_tot = int(b_existing["total_cards"] or 0)
+                    first_s = str(b_existing["first_sku"] or new_sku)
+                    conn_q.execute(
+                        """
+                        UPDATE scan_batches
+                        SET folder_path = ?, out_dir = ?, status = 'staged',
+                            total_cards = ?, first_sku = ?, last_sku = ?,
+                            updated_at = ?, completed_at = NULL
+                        WHERE batch_name = ?
+                        """,
+                        (str(src_folder), str(out_dir), prev_tot + 1, first_s, new_sku, now_ts, orig_batch),
+                    )
+                else:
+                    max_ord_row = conn_q.execute("SELECT COALESCE(MAX(batting_order), 0) AS mo FROM scan_batches").fetchone()
+                    b_order = int((max_ord_row["mo"] if max_ord_row is not None else 0) + 1)
+                    conn_q.execute(
+                        """
+                        INSERT INTO scan_batches (
+                            batch_name, folder_path, out_dir, batting_order, status,
+                            scope_mode, scope_filters_json, batch_config_json,
+                            shared_learned_state_json, total_cards, pre_quarantined_count,
+                            first_sku, last_sku, created_at, updated_at, completed_at
+                        ) VALUES (?, ?, ?, ?, 'staged', 'all', '[]', '{}', '{}', 1, 0, ?, ?, ?, ?, NULL)
+                        """,
+                        (orig_batch, str(src_folder), str(out_dir), b_order, new_sku, new_sku, now_ts, now_ts),
+                    )
+
+                if rec.get("db_item_id") is not None:
+                    conn_q.execute(
+                        """
+                        UPDATE scan_card_items
+                        SET preassigned_sku = ?, source_key = ?, unit_json = ?,
+                            status = 'pending', worker_id = NULL, worker_pid = NULL,
+                            error_msg = NULL, attempt_count = 0
+                        WHERE item_id = ?
+                        """,
+                        (new_sku, moved_f.name, json.dumps(unit_payload, ensure_ascii=False), int(rec["db_item_id"])),
+                    )
+                else:
+                    conn_q.execute(
+                        """
+                        INSERT INTO scan_card_items (
+                            batch_name, batting_order, scan_index, preassigned_sku,
+                            source_key, unit_json, status, attempt_count
+                        ) VALUES (?, ?, ?, ?, ?, ?, 'pending', 0)
+                        """,
+                        (orig_batch, b_order, next_scan_idx, new_sku, moved_f.name, json.dumps(unit_payload, ensure_ascii=False)),
+                    )
+                _stamp_queue_batch_lockfile(orig_batch, out_dir)
+                conn_q.execute("COMMIT;")
+            except Exception:
+                try:
+                    conn_q.execute("ROLLBACK;")
+                except Exception:
+                    pass
+                raise
+        finally:
+            conn_q.close()
+
+        restored_recs.append(rec)
+        if orig_batch not in target_batches:
+            target_batches.append(orig_batch)
+
+    if restored_recs:
+        _prune_quarantine_metadata_and_db(
+            restored_recs,
+            new_db_item_status="",  # already updated to 'pending' above when uncommitted
+            eff_batches=eff_batches,
+            eff_db=eff_db,
+        )
+        if start_workers and reserved_skus:
+            try:
+                import sys as _sys_mod
+
+                cli_m = _sys_mod.modules.get("cli")
+                spawn_w = getattr(cli_m, "ensure_scan_queue_workers", None) if cli_m else None
+                if callable(spawn_w):
+                    spawn_w()
+            except Exception:
+                pass
+
+    return {
+        "ok": True,
+        "restored_count": len(restored_recs),
+        "target_batches": target_batches,
+        "reserved_skus": reserved_skus,
+    }
+
+
+def delete_quarantined_multifeeds(
+    ids: Sequence[str],
+    *,
+    batches_dir: Optional[Path] = None,
+    archive_dir: Optional[Path] = None,
+    permanent: bool = False,
+    db_path: Optional[Path] = None,
+) -> dict[str, Any]:
+    """
+    Archives/deletes confirmed double-feeds from `_Quarantine_Multifeeds` and cleans metadata.
+    Returns `{ "ok": True, "deleted_count": int }`.
+    """
+    req_ids = [str(x).strip() for x in (ids or []) if str(x or "").strip()]
+    if not req_ids:
+        return {"ok": True, "deleted_count": 0}
+
+    eff_batches = Path(batches_dir) if batches_dir is not None else _resolve_live_batches_dir()
+    eff_archive = _resolve_live_archive_dir(archive_dir)
+    eff_db = resolve_queue_db_path(db_path)
+
+    all_recs = _collect_quarantine_records_internal(batches_dir=eff_batches, db_path=eff_db)
+    rec_by_id = {r["id"]: r for r in all_recs}
+
+    deleted_recs: list[dict[str, Any]] = []
+    for req_id in req_ids:
+        rec = rec_by_id.get(req_id)
+        if rec is None:
+            continue
+        paths_to_remove = [p for p in (rec.get("front_path"), rec.get("back_path")) if p is not None and Path(p).is_file()]
+        seen_p: set[str] = set()
+        dedup_paths: list[Path] = []
+        for p_obj in paths_to_remove:
+            rk = str(Path(p_obj).resolve()).lower()
+            if rk not in seen_p:
+                seen_p.add(rk)
+                dedup_paths.append(Path(p_obj))
+
+        if not dedup_paths:
+            continue
+
+        arc_dest_dir = eff_archive / "Confirmed_Multifeeds" / rec["safe_batch_dir"]
+        for p_del in dedup_paths:
+            try:
+                p_del.chmod(0o666)
+            except Exception:
+                pass
+            if not permanent:
+                try:
+                    arc_dest_dir.mkdir(parents=True, exist_ok=True)
+                    dst_a = arc_dest_dir / p_del.name
+                    if dst_a.exists():
+                        dst_a = arc_dest_dir / f"{p_del.stem}_{int(time.time())}{p_del.suffix}"
+                    shutil.move(str(p_del), str(dst_a))
+                    continue
+                except Exception:
+                    pass
+            try:
+                p_del.unlink(missing_ok=True)
+            except Exception:
+                pass
+
+        deleted_recs.append(rec)
+
+    if deleted_recs:
+        _prune_quarantine_metadata_and_db(
+            deleted_recs,
+            new_db_item_status="deleted_multifeed",
+            eff_batches=eff_batches,
+            eff_db=eff_db,
+        )
+
+    return {
+        "ok": True,
+        "deleted_count": len(deleted_recs),
+    }
+
+
 __all__ = [
     "DEFAULT_MICRO_SLICE_SIZE",
     "DEFAULT_STALE_CLAIM_TIMEOUT_SEC",
@@ -5935,13 +6946,18 @@ __all__ = [
     "STAGE1_ID_SLOT",
     "STAGE2_POLISH_SLOTS",
     "claim_next_stage2_items",
+    "delete_quarantined_multifeeds",
     "enqueue_confirmed_skus_for_stage2",
     "enqueue_stage2_polish",
     "ensure_stage2_polish_workers",
     "get_stage2_progress",
+    "list_quarantined_multifeeds",
     "process_stage2_item",
+    "resolve_quarantined_multifeed_image",
+    "restore_quarantined_multifeeds",
     "run_stage2_polish_worker",
     "set_stage2_polish_fn",
+    "sync_user_card_edits_to_queue",
     "wait_for_stage2_polish_idle",
     "claim_next_micro_slice",
     "clear_stale_completed_batch_for_redrop",
