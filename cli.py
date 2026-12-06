@@ -185,6 +185,7 @@ JOB_TYPE_ICON_MAP = {
     "regrade_inventory": "🔄",
     "reprocess_inventory_skus": "🔄",
     "reprocess_batch_cards": "🔄",
+    "reprocess_batch_from_scratch": "🔄",
     "fix_card_rotations": "↻",
     "install_directml": "⚡",
     "download_dinov2_model": "📥",
@@ -4524,6 +4525,29 @@ def run_background_job_from_file(payload_path: Path):
                     log_cb=_worker_log_cb,
                     progress_callback=_on_rp_batch_card,
                 )
+        elif job_type == "reprocess_batch_from_scratch":
+            from Core.scope_staging import reprocess_batch_from_scratch
+
+            b_nm_rp = str(payload.get("batch_name") or payload.get("batchName") or "").strip()
+            keep_man_rp = bool(
+                payload.get("keep_manual_overrides")
+                if "keep_manual_overrides" in payload
+                else payload.get("keepManualOverrides", False)
+            )
+            _worker_log_cb(f"🔄 Reprocessing batch '{b_nm_rp}' from scratch (keep_manual_overrides={keep_man_rp})...")
+            st_rp, res_rp = reprocess_batch_from_scratch(
+                {
+                    "batch_name": b_nm_rp,
+                    "keep_manual_overrides": keep_man_rp,
+                    "sync": bool(payload.get("sync", False)),
+                }
+            )
+            if st_rp != 200 or not res_rp.get("ok"):
+                raise RuntimeError(str(res_rp.get("error") or f"Reprocess batch failed ({st_rp})"))
+            _worker_log_cb(
+                f"✅ Staged {res_rp.get('restored_pairs', 0)} pair(s) for '{b_nm_rp}' "
+                f"(preserved_manual_overrides={res_rp.get('preserved_manual_overrides', 0)}, job={res_rp.get('staging_job_id', '')})"
+            )
         elif job_type == "fix_card_rotations":
             def _on_rot_card(c_i: int, t_i: int, info: dict):
                 sku_v = str(info.get("SKU") or "").strip()

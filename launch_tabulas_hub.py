@@ -3723,8 +3723,12 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
             elif no_cache:
                 self.send_header("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0")
             self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
+            if hasattr(self, "_headers_buffer") and isinstance(self._headers_buffer, list):
+                self._headers_buffer.append(b"\r\n" + body)
+                self.flush_headers()
+            else:
+                self.end_headers()
+                self.wfile.write(body)
             self.wfile.flush()
         except Exception as exc:
             if not _is_benign_socket_disconnect(exc):
@@ -3869,8 +3873,11 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
             self._serve_static_file(REVIEWED_CARDS_DIR / rel_part, root_dir=REVIEWED_CARDS_DIR)
             return
         if route.startswith("/static/templates/"):
+            from Core.review_api_helpers import _resolve_live_reference_templates_dir
+
             rel_part = route[len("/static/templates/"):].lstrip("/\\")
-            self._serve_static_file(SET_LIBRARY_DIR / rel_part, root_dir=SET_LIBRARY_DIR)
+            live_tmpl_root = _resolve_live_reference_templates_dir()
+            self._serve_static_file(live_tmpl_root / rel_part, root_dir=live_tmpl_root)
             return
         if route.startswith("/static/batches/"):
             from Core.review_api_helpers import resolve_batch_card_image
@@ -4078,6 +4085,21 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                 "success": True,
                 "config": updater.mask_updater_config(cfg),
             })
+            return
+
+        if route == "/api/templates/parallel-preview":
+            from Core.review_api_helpers import resolve_parallel_preview
+
+            set_n = (query.get("set_name") or query.get("set") or [""])[0].strip()
+            cnum_n = (query.get("card_number") or query.get("cardNumber") or query.get("card_num") or [""])[0].strip()
+            sub_n = (
+                query.get("subset_parallel")
+                or query.get("subsetParallel")
+                or query.get("subset")
+                or query.get("parallel")
+                or ["Base"]
+            )[0].strip()
+            self._send_json(resolve_parallel_preview(set_n, cnum_n, sub_n))
             return
 
         if route == "/api/templates/lookup":
@@ -5911,6 +5933,42 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
             self._send_json(cs_res, status=st_cs)
             return
 
+        if route == "/api/batches/reprocess-from-scratch" and isinstance(payload, dict):
+            from Core.scope_staging import reprocess_batch_from_scratch
+
+            st_rp, rp_res = reprocess_batch_from_scratch(payload)
+            if st_rp == 200:
+                _bump_revision("batches")
+                _bump_revision("lanes")
+                _log_ui_action_to_file(
+                    "Batch",
+                    f"Reprocess Batch From Scratch — {rp_res.get('batch_name', '')}",
+                    f"restored_pairs={rp_res.get('restored_pairs', 0)}, keep_manual_overrides={rp_res.get('keep_manual_overrides', False)}",
+                )
+            self._send_json(rp_res, status=st_rp, no_cache=True)
+            return
+
+        if route == "/api/batches/deep-dive-save" and isinstance(payload, dict):
+            from Core.review_api_helpers import fast_deep_dive_save
+
+            sku_v = str(payload.get("sku") or payload.get("SKU") or "").strip()
+            sess_id = str(payload.get("session_id") or payload.get("sessionId") or "").strip() or None
+            try:
+                res_dd = fast_deep_dive_save(sku_v, payload, session_id=sess_id, default_target_type="batch")
+                if res_dd.get("success"):
+                    _bump_revision("batches")
+                    _log_ui_action_to_file(
+                        "Batch",
+                        f"Fast Deep-Dive Save ({res_dd.get('side', 'Front')}) — SKU {res_dd.get('saved_sku', sku_v)}",
+                        f"async_regrade_queued={res_dd.get('async_regrade_queued', False)}",
+                    )
+                    self._send_json(res_dd, status=200, no_cache=True)
+                else:
+                    self._send_json(res_dd, status=400, no_cache=True)
+            except Exception as e:
+                self._send_json({"ok": False, "success": False, "error": str(e)}, status=500, no_cache=True)
+            return
+
         if route == "/api/inventory/backfill-stage2":
             from Core.database import load_inventory_df
             from Core.global_scan_queue import enqueue_stage2_polish, ensure_stage2_polish_workers
@@ -6006,6 +6064,17 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
 
             updates_list = payload.get("cards") or []
             confirm_only = bool(payload.get("confirmOnly", False))
+            raw_apply_stack = (
+                payload.get("apply_to_stack")
+                if "apply_to_stack" in payload
+                else payload.get("applyToStack")
+            )
+            if raw_apply_stack is None:
+                apply_to_stack_opt: Optional[bool] = None
+            elif isinstance(raw_apply_stack, str):
+                apply_to_stack_opt = raw_apply_stack.strip().lower() in ("1", "true", "yes", "on")
+            else:
+                apply_to_stack_opt = bool(raw_apply_stack)
             explicit_defer = (
                 payload.get("deferRenames")
                 if "deferRenames" in payload
@@ -6037,12 +6106,17 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                     pass
 
             if confirm_only and updates_list:
-                res_confirm = fast_confirm_batch_cards(b_dir, b_name, updates_list)
-                confirmed_skus = [
+                res_confirm = fast_confirm_batch_cards(
+                    b_dir,
+                    b_name,
+                    updates_list,
+                    apply_to_stack=apply_to_stack_opt,
+                )
+                confirmed_skus = list(res_confirm.get("confirmedSkus") or [
                     str(u.get("SKU") or "").strip()
                     for u in updates_list
                     if isinstance(u, dict) and str(u.get("SKU") or "").strip()
-                ]
+                ])
                 _maybe_enqueue_stage2_for_confirmed_skus(confirmed_skus)
                 _bump_revision("batches")
                 _log_ui_action_to_file("Batch", f"Confirmed {res_confirm['confirmedCount']} card(s) correct in {b_name}", "confirmOnly=True")
@@ -6060,13 +6134,14 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                     updates_list,
                     get_checklist_df_fn=_get_cached_checklist_df,
                     recalc_roi_fn=_lazy_recalc_roi,
+                    apply_to_stack=apply_to_stack_opt,
                 )
                 confirmed_skus = [
-                    str(u.get("SKU") or "").strip()
-                    for u in updates_list
-                    if isinstance(u, dict)
-                    and str(u.get("SKU") or "").strip()
-                    and str(u.get("Needs_Review") or "").strip().lower() == "false"
+                    str(c.get("SKU") or "").strip()
+                    for c in (res_def.get("cards") or [])
+                    if isinstance(c, dict)
+                    and str(c.get("SKU") or "").strip() in set(res_def.get("updatedSkus") or ())
+                    and str(c.get("Needs_Review") or "").strip().lower() == "false"
                 ]
                 _maybe_enqueue_stage2_for_confirmed_skus(confirmed_skus)
                 _bump_revision("batches")
@@ -6117,11 +6192,53 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                 "created_at", "queue_order", "pending_rename", "fast_id_only",
                 "front_rotation_cw", "back_rotation_cw", "frontRotationCw", "backRotationCw",
                 "deferred_front_file", "deferred_back_file", "raw_front_path", "raw_back_path",
+                "apply_to_stack", "applyToStack",
                 "_BatchName",
             }
 
             from Core.config import canonical_subset_key, format_print_run
             from Core.review_api_helpers import _is_boolean_override_flag, _is_explicit_print_run_clear, _parse_bool_flag
+
+            # Expand stack identity updates for non-deferred (`deferRenames=False`) saves as well
+            if updates_list and prev_row_map:
+                expanded_updates: list[dict] = []
+                explicit_skus = {str(u.get("SKU") or "").strip() for u in updates_list if isinstance(u, dict) and str(u.get("SKU") or "").strip()}
+                for u_item in updates_list:
+                    if not isinstance(u_item, dict):
+                        continue
+                    expanded_updates.append(u_item)
+                    u_sku_i = str(u_item.get("SKU") or "").strip()
+                    pr_i = prev_row_map.get(u_sku_i) or {}
+                    u_app = u_item.get("apply_to_stack") if "apply_to_stack" in u_item else u_item.get("applyToStack")
+                    eff_app = apply_to_stack_opt if u_app is None else _parse_bool_flag(u_app)
+                    sid_i = str(pr_i.get("Stack_ID") or (items_meta.get(u_sku_i) or {}).get("stack_id") or "").strip()
+                    srole_i = str(pr_i.get("Stack_Role") or (items_meta.get(u_sku_i) or {}).get("stack_role") or "").strip()
+                    if sid_i and (eff_app is True or (eff_app is None and srole_i == "leader")):
+                        id_clone = {
+                            k_c: v_c
+                            for k_c, v_c in u_item.items()
+                            if k_c in (
+                                "Set", "Subset_Parallel", "Subset", "Parallel",
+                                "Card_Number", "Card Number", "Player", "Team",
+                                "Print_Run", "Print Run", "Attributes",
+                                "Needs_Review", "Unknown_Card", "Manual_Override",
+                            )
+                        }
+                        if id_clone:
+                            for m_sku_c, m_pr in prev_row_map.items():
+                                if m_sku_c == u_sku_i or m_sku_c in explicit_skus:
+                                    continue
+                                m_sid_c = str(m_pr.get("Stack_ID") or (items_meta.get(m_sku_c) or {}).get("stack_id") or "").strip()
+                                if m_sid_c != sid_i:
+                                    continue
+                                if eff_app is not True and (
+                                    _parse_bool_flag(m_pr.get("Manual_Override"))
+                                    or bool((items_meta.get(m_sku_c) or {}).get("manual_override"))
+                                ):
+                                    continue
+                                expanded_updates.append({"SKU": m_sku_c, **id_clone})
+                                explicit_skus.add(m_sku_c)
+                updates_list = expanded_updates
 
             explicit_pr_clear_skus: set[str] = set()
             explicit_pr_value_by_sku: dict[str, str] = {}
@@ -6423,6 +6540,9 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
             file_name = str(payload.get("fileName") or payload.get("file_name") or "").strip()
             sku_hint = str(payload.get("sku") or "").strip()
             side_hint = str(payload.get("side") or "").strip()
+            apply_stack_rot = bool(
+                payload.get("apply_to_stack") if "apply_to_stack" in payload else payload.get("applyToStack", False)
+            )
             raw_deg = payload.get("degrees") if payload.get("degrees") is not None else payload.get("angle", 90)
             try:
                 st_code, rot_res = rotate_batch_card_or_preview(
@@ -6434,6 +6554,7 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                     side_hint=side_hint,
                     rotate_fn=rotate_card_image_file,
                     snapshot_cb=lambda s_v: _maybe_capture_deep_dive_snapshot("batch", s_v, b_name),
+                    apply_to_stack=apply_stack_rot,
                 )
                 if st_code == 200:
                     _bump_revision("batches")
@@ -6489,10 +6610,18 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
             reidentify = bool(
                 payload.get("reidentify") if "reidentify" in payload else payload.get("re_identify", False)
             )
+            apply_stack_swap = bool(
+                payload.get("apply_to_stack") if "apply_to_stack" in payload else payload.get("applyToStack", False)
+            )
             if not b_name or not sku_v:
                 self._send_json({"ok": False, "success": False, "error": "batchName and sku are required."}, status=400)
                 return
-            st_code, swap_res = swap_batch_card_front_back(BATCHES_DIR, b_name, sku_v)
+            st_code, swap_res = swap_batch_card_front_back(
+                BATCHES_DIR,
+                b_name,
+                sku_v,
+                apply_to_stack=apply_stack_swap,
+            )
             if st_code != 200:
                 self._send_json(swap_res, status=st_code)
                 return
@@ -7509,24 +7638,30 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
             return
 
         if route == "/api/grading/deep-dive-save" and isinstance(payload, dict):
-            from Core.vision_grader import apply_deep_dive_unified_save
-            sku_v = str(payload.get("sku") or "").strip()
+            from Core.review_api_helpers import fast_deep_dive_save
+
+            sku_v = str(payload.get("sku") or payload.get("SKU") or "").strip()
             sess_id = str(payload.get("session_id") or payload.get("sessionId") or "").strip() or None
             try:
-                res_dd = apply_deep_dive_unified_save(sku_v, payload, session_id=sess_id)
+                res_dd = fast_deep_dive_save(sku_v, payload, session_id=sess_id, default_target_type="inventory")
                 if res_dd.get("success"):
+                    t_type_dd = str(payload.get("targetType") or payload.get("target_type") or "").strip().lower()
+                    if t_type_dd == "batch" or payload.get("batchName") or payload.get("batch_name"):
+                        _bump_revision("batches")
+                    else:
+                        _bump_revision("inventory")
                     side_lbl = str(res_dd.get("side") or payload.get("side") or "Front")
                     applied_s = ",".join(res_dd.get("applied_sides") or [])
                     _log_ui_action_to_file(
                         "Grading",
-                        f"Deep-Dive Save ({side_lbl}) — SKU {sku_v}",
-                        f"applied={applied_s or 'geometry'} | has_session_snapshot={res_dd.get('has_session_snapshot')}",
+                        f"Deep-Dive Save ({side_lbl}) — SKU {res_dd.get('saved_sku', sku_v)}",
+                        f"applied={applied_s or 'geometry'} | async_regrade={res_dd.get('async_regrade_queued', False)}",
                     )
-                    self._send_json(res_dd, status=200)
+                    self._send_json(res_dd, status=200, no_cache=True)
                 else:
-                    self._send_json(res_dd, status=400)
+                    self._send_json(res_dd, status=400, no_cache=True)
             except Exception as e:
-                self._send_json({"success": False, "error": str(e)}, status=500)
+                self._send_json({"ok": False, "success": False, "error": str(e)}, status=500, no_cache=True)
             return
 
         if route == "/api/grading/assisted-edge-snap" and isinstance(payload, dict):

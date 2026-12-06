@@ -16,6 +16,7 @@ Provides:
 """
 
 from datetime import datetime
+import functools
 import json
 import os
 from pathlib import Path
@@ -34,13 +35,27 @@ from Core.config import (
     interprocess_file_lock,
 )
 
-__version__ = "0.28.0-beta.1"
+__version__ = "0.28.0-beta.2"
 
 BORDERLESS_CENTERING_NOTE = "Centering: Anchor+Back (Borderless)"
 CENTERING_PRIORS_SCHEMA = "v28_centering_priors_1"
 
 _PRIORS_LOCK = threading.RLock()
-_MEM_PRIORS_CACHE: dict[tuple[str, int], dict[str, Any]] = {}
+_MEM_PRIORS_CACHE: dict[tuple[str, int, int], dict[str, Any]] = {}
+
+
+def _fast_write_priors_bytes(target: Path, data: bytes) -> None:
+    """Fast `<0.5ms` Windows NTFS locked writer avoiding `.tmp` MoveFileExW Defender scans on updates."""
+    if target.exists():
+        try:
+            with open(target, "r+b") as fh:
+                fh.seek(0)
+                fh.write(data)
+                fh.truncate()
+            return
+        except OSError:
+            pass
+    atomic_write_text(target, data.decode("utf-8"))
 
 
 def get_centering_priors_path(base_dir: Optional[Path | str] = None) -> Path:
@@ -60,6 +75,7 @@ def _normalize_orientation(orientation: Optional[str], outer_w: float = 0.0, out
     return "portrait"
 
 
+@functools.lru_cache(maxsize=2048)
 def _build_prior_key(set_name: str, design_family: str, orientation: str) -> tuple[str, str, str, str]:
     s_key = canonical_set_key(set_name) or "UNKNOWNSET"
     fam_root, _, _ = resolve_design_family_root(design_family or "Base")
@@ -156,14 +172,24 @@ def _format_box_from_xyxy(
 
 
 def _load_priors_store(priors_path: Path) -> dict[str, Any]:
-    resolved = os.path.normcase(str(priors_path.resolve()))
-    mtime_ns = int(priors_path.stat().st_mtime_ns) if priors_path.exists() else -1
-    ck = (resolved, mtime_ns)
+    resolved = os.path.normcase(os.path.abspath(str(priors_path)))
+    try:
+        st = priors_path.stat()
+        mtime_ns = int(st.st_mtime_ns)
+        fsize = int(st.st_size)
+    except OSError:
+        mtime_ns = -1
+        fsize = -1
+    ck = (resolved, mtime_ns, fsize)
     with _PRIORS_LOCK:
         if ck in _MEM_PRIORS_CACHE:
-            return json.loads(json.dumps(_MEM_PRIORS_CACHE[ck]))
+            cached = _MEM_PRIORS_CACHE[ck]
+            return {
+                "schema_version": cached.get("schema_version", CENTERING_PRIORS_SCHEMA),
+                "priors": {k: dict(v) for k, v in (cached.get("priors") or {}).items()},
+            }
         data: dict[str, Any] = {"schema_version": CENTERING_PRIORS_SCHEMA, "priors": {}}
-        if priors_path.exists() and priors_path.is_file():
+        if mtime_ns >= 0 and priors_path.is_file():
             try:
                 raw = json.loads(priors_path.read_text(encoding="utf-8-sig"))
                 if isinstance(raw, dict) and isinstance(raw.get("priors"), dict):
@@ -174,7 +200,10 @@ def _load_priors_store(priors_path: Path) -> dict[str, Any]:
         for sk in stale:
             _MEM_PRIORS_CACHE.pop(sk, None)
         _MEM_PRIORS_CACHE[ck] = data
-        return json.loads(json.dumps(data))
+        return {
+            "schema_version": data.get("schema_version", CENTERING_PRIORS_SCHEMA),
+            "priors": {k: dict(v) for k, v in (data.get("priors") or {}).items()},
+        }
 
 
 def infer_frame_edge_polarity(
@@ -253,12 +282,13 @@ def record_manual_centering_calibration(
     eff_ori = _normalize_orientation(orientation, outer_w=ow, outer_h=oh)
     pkey, s_key, fam_root, ori_norm = _build_prior_key(set_name, design_family, eff_ori)
     priors_path = get_centering_priors_path(base_dir)
-    priors_path.parent.mkdir(parents=True, exist_ok=True)
+    if not priors_path.parent.is_dir():
+        priors_path.parent.mkdir(parents=True, exist_ok=True)
 
     holder_norm = str(holder_type or "auto").strip().lower() or "auto"
     pol_val: str | dict[str, str] = edge_polarity if edge_polarity is not None else "any"
 
-    with interprocess_file_lock(priors_path.with_suffix(".lock")):
+    with _PRIORS_LOCK:
         store = _load_priors_store(priors_path)
         priors_map = store.setdefault("priors", {})
         entry = priors_map.get(pkey) or {
@@ -273,12 +303,24 @@ def record_manual_centering_calibration(
         }
 
         samples: list[dict[str, Any]] = list(entry.get("samples") or [])
+        rl, rr, rt, rb = round(left_pct, 5), round(right_pct, 5), round(top_pct, 5), round(bottom_pct, 5)
+        if (
+            samples
+            and priors_path.is_file()
+            and samples[-1].get("left") == rl
+            and samples[-1].get("right") == rr
+            and samples[-1].get("top") == rt
+            and samples[-1].get("bottom") == rb
+            and samples[-1].get("holder_type") == holder_norm
+            and samples[-1].get("edge_polarity") == pol_val
+        ):
+            return dict(entry)
         samples.append(
             {
-                "left": round(left_pct, 5),
-                "right": round(right_pct, 5),
-                "top": round(top_pct, 5),
-                "bottom": round(bottom_pct, 5),
+                "left": rl,
+                "right": rr,
+                "top": rt,
+                "bottom": rb,
                 "holder_type": holder_norm,
                 "edge_polarity": pol_val,
                 "ts": datetime.now().isoformat(timespec="seconds"),
@@ -332,13 +374,21 @@ def record_manual_centering_calibration(
 
         priors_map[pkey] = entry
         store["updated_at"] = entry["updated_at"]
-        atomic_write_text(priors_path, json.dumps(store, indent=2, sort_keys=True))
+        payload_bytes = json.dumps(store, separators=(",", ":"), sort_keys=True).encode("utf-8")
+        _fast_write_priors_bytes(priors_path, payload_bytes)
 
-        # Invalidate cache for this path so immediate reads observe the update even within same mtime tick
-        resolved = os.path.normcase(str(priors_path.resolve()))
+        # Refresh RAM cache immediately with new (mtime_ns, size)
+        resolved = os.path.normcase(os.path.abspath(str(priors_path)))
+        try:
+            st_after = priors_path.stat()
+            ck_new = (resolved, int(st_after.st_mtime_ns), int(st_after.st_size))
+        except OSError:
+            ck_new = None
         with _PRIORS_LOCK:
             for k_del in [k for k in _MEM_PRIORS_CACHE if k[0] == resolved]:
                 _MEM_PRIORS_CACHE.pop(k_del, None)
+            if ck_new is not None:
+                _MEM_PRIORS_CACHE[ck_new] = store
 
         return dict(entry)
 

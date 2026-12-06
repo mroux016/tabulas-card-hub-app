@@ -231,6 +231,7 @@ _USER_EDITABLE_MANIFEST_FIELDS: tuple[str, ...] = (
     "Min_Sale_Price",
     "Rec_Sale_Price",
     "Manual_Override",
+    "Centering_Manual_Override",
     "Stack_ID",
     "Stack_Role",
     "Stack_Count",
@@ -242,6 +243,8 @@ _USER_EDITABLE_MANIFEST_FIELDS: tuple[str, ...] = (
 
 def _get_manifest_columns() -> list[str]:
     cols = list(BATCH_MANIFEST_COLUMNS)
+    if "Centering_Manual_Override" not in cols:
+        cols.append("Centering_Manual_Override")
     for extra in _GRADED_MANIFEST_EXTRA_COLS:
         if extra not in cols:
             cols.append(extra)
@@ -831,6 +834,12 @@ def _normalize_incoming_batch_spec(raw_spec: dict[str, Any], default_order: int)
         "permanent_delete_multifeeds": permanent_delete_multifeeds,
         "folder_path": folder_path_str,
         "estimated_cards": est_cards,
+        "preserved_manual_overrides": (
+            list(raw_spec["preserved_manual_overrides"])
+            if isinstance(raw_spec.get("preserved_manual_overrides"), list)
+            else []
+        ),
+        "reuse_first_sku": str(raw_spec.get("reuse_first_sku") or "").strip(),
     }
 
 
@@ -1737,9 +1746,14 @@ def enqueue_scoped_batches(
                     )
                     continue
 
-                # Reserve ONLY this batch's contiguous SKUs and immediately commit to SQLite WAL
+                # Reserve ONLY this batch's contiguous SKUs (or reuse cancelled uncommitted block when exact count matches)
+                prev_row = existing_b
                 n_cards = len(valid_units)
-                b_first_int = _db.reserve_next_sku_int(n_cards)
+                reuse_first_s = str(spec.get("reuse_first_sku") or "").strip()
+                if reuse_first_s.isdigit() and int(reuse_first_s) > 0 and prev_row is None:
+                    b_first_int = int(reuse_first_s)
+                else:
+                    b_first_int = _db.reserve_next_sku_int(n_cards)
                 b_first_sku = f"{b_first_int:07d}"
                 b_last_sku = f"{b_first_int + n_cards - 1:07d}"
                 if not global_first_sku:
@@ -1756,6 +1770,7 @@ def enqueue_scoped_batches(
                 ]
                 prev_row = existing_b
                 allow_cs_bool = bool(spec.get("allow_cardsight", False))
+                preserved_ov_list = list(spec.get("preserved_manual_overrides") or [])
                 batch_cfg_obj = {
                     "preset_name": spec["preset_name"],
                     "locked_set": spec["locked_set"],
@@ -1779,6 +1794,7 @@ def enqueue_scoped_batches(
                     "holder_mismatch_warning": holder_mismatch_warning,
                     "unit_counts": unit_counts,
                     "orphans": orphans_json_list,
+                    "preserved_manual_overrides": preserved_ov_list,
                     "pre_quarantined_events": (
                         list(
                             (
@@ -1797,7 +1813,25 @@ def enqueue_scoped_batches(
 
                 ocr_by_src = spec.get("ocr_signals_by_source") or {}
                 lanes_by_src = spec.get("priority_lanes_by_source") or {}
-                qflags_by_src = spec.get("quality_flags_by_source") or {}
+                qflags_by_src = dict(spec.get("quality_flags_by_source") or {})
+                if preserved_ov_list:
+                    ov_orders = {
+                        int(ov.get("scan_order") or 0)
+                        for ov in preserved_ov_list
+                        if isinstance(ov, dict) and int(ov.get("scan_order") or 0) > 0
+                    }
+                    ov_sources = {
+                        str(ov.get("source_key") or "").strip().lower()
+                        for ov in preserved_ov_list
+                        if isinstance(ov, dict) and str(ov.get("source_key") or "").strip()
+                    }
+                    for u_idx, u_v in enumerate(valid_units):
+                        u_sk = str(getattr(u_v, "source_key", "") or "").strip().lower()
+                        if (u_idx + 1) in ov_orders or (u_sk and u_sk in ov_sources):
+                            qflags_by_src[str(getattr(u_v, "source_key", "") or f"idx_{u_idx}")] = {
+                                "keep_standalone": True,
+                                "severe_glare": True,
+                            }
 
                 def _lookup_src_dict(d_map: dict, unit_obj: Any, sku_val: str) -> Any:
                     if not isinstance(d_map, dict) or not d_map:
@@ -2738,9 +2772,12 @@ def record_card_item_result(
     item_excl_json = "[]"
 
     conn_pre = _open_queue_db(eff_db_path, ensure_schema=True)
+    item_missing_cancelled = False
     try:
         it_pre = conn_pre.execute("SELECT * FROM scan_card_items WHERE item_id = ?", (int(item_id),)).fetchone()
-        if it_pre is not None:
+        if it_pre is None:
+            item_missing_cancelled = True
+        else:
             b_nm_pre = str(it_pre["batch_name"])
             batch_out_dir_str = _resolve_batch_out_dir(conn_pre, b_nm_pre)
             item_stack_id = str(it_pre["stack_id"] or "")
@@ -2763,6 +2800,9 @@ def record_card_item_result(
                 ]
     finally:
         conn_pre.close()
+
+    if item_missing_cancelled:
+        return
 
     # Stamp stack & triage metadata onto leader manifest_row / item_metadata if missing
     if isinstance(manifest_row, dict):
@@ -3426,6 +3466,25 @@ def flush_batch_outputs_from_queue(
         # Strictly sort by `(scan_index, SKU)`!
         sortable_entries.sort(key=lambda entry: entry[0])
 
+        # Prepare preserved manual overrides map (`keep_manual_overrides == True` on reprocess-from-scratch)
+        b_cfg_flush = json.loads(b_dict.get("batch_config_json") or "{}")
+        preserved_ov_raw = list(b_cfg_flush.get("preserved_manual_overrides") or [])
+        ov_by_order: dict[int, dict[str, Any]] = {}
+        ov_by_source: dict[str, dict[str, Any]] = {}
+        ov_by_sku: dict[str, dict[str, Any]] = {}
+        for ov_ent in preserved_ov_raw:
+            if not isinstance(ov_ent, dict):
+                continue
+            so_k = int(ov_ent.get("scan_order") or 0)
+            if so_k > 0:
+                ov_by_order[so_k] = ov_ent
+            sk_k = str(ov_ent.get("source_key") or "").strip().lower()
+            if sk_k:
+                ov_by_source[sk_k] = ov_ent
+            sku_k = str(ov_ent.get("sku") or "").strip()
+            if sku_k:
+                ov_by_sku[sku_k] = ov_ent
+
         # Recompute deterministic stack-ordered `Scan_Order`, `queue_order`, and `Copy_Number`
         copy_tracker: dict[str, int] = {}
         sorted_manifest_rows: list[dict[str, str]] = []
@@ -3435,6 +3494,92 @@ def flush_batch_outputs_from_queue(
         for seq_pos, ((s_idx, _), rec, im_dict, gm_dict) in enumerate(sortable_entries, 1):
             sku_s = str(rec.get("SKU") or "").strip()
             rec["Scan_Order"] = str(seq_pos)
+
+            # Re-apply preserved manual overrides if this row wasn't already newly edited on disk
+            already_disk_edited = sku_s in disk_rows_by_sku and str(disk_rows_by_sku[sku_s].get("Manual_Override") or "").strip().lower() in ("true", "1", "yes")
+            src_pdf_key = str(rec.get("Source_PDF") or "").strip().lower()
+            matched_ov = None
+            if not already_disk_edited and preserved_ov_raw:
+                matched_ov = (
+                    ov_by_order.get(seq_pos)
+                    or ov_by_order.get(int(s_idx) + 1)
+                    or (ov_by_source.get(src_pdf_key) if src_pdf_key else None)
+                    or ov_by_sku.get(sku_s)
+                )
+            if isinstance(matched_ov, dict):
+                ov_row = matched_ov.get("row") if isinstance(matched_ov.get("row"), dict) else {}
+                ov_meta = matched_ov.get("meta") if isinstance(matched_ov.get("meta"), dict) else {}
+                for k_ov in (
+                    "Set",
+                    "Subset_Parallel",
+                    "Card_Number",
+                    "Player",
+                    "Team",
+                    "Print_Run",
+                    "Attributes",
+                    "Needs_Review",
+                    "Review_Reason",
+                    "Unknown_Card",
+                    "Manual_Override",
+                    "Centering_Manual_Override",
+                ):
+                    if k_ov in ov_row:
+                        rec[k_ov] = str(ov_row[k_ov] or "")
+                rec["Manual_Override"] = "True"
+                if str(ov_row.get("Centering_Manual_Override") or "").strip().lower() in ("true", "1", "yes"):
+                    rec["Centering_Manual_Override"] = "True"
+                    for c_ov_col in (
+                        "Centering_LR",
+                        "Centering_TB",
+                        "Sub_Centering",
+                        "Est_PSA",
+                        "Est_BGS",
+                        "Est_Grade",
+                    ):
+                        if ov_row.get(c_ov_col):
+                            rec[c_ov_col] = str(ov_row[c_ov_col])
+                if isinstance(im_dict, dict):
+                    im_dict = dict(im_dict)
+                else:
+                    im_dict = {}
+                im_dict["manual_override"] = True
+                if "explicit_print_run_cleared" in ov_meta:
+                    im_dict["explicit_print_run_cleared"] = bool(ov_meta["explicit_print_run_cleared"])
+                if str(rec.get("Centering_Manual_Override") or "").lower() == "true":
+                    im_dict["centering_manual_override"] = True
+                # Rebuild filenames with this row's `sku_s` so working files stay cleanly tied to `sku_s`
+                try:
+                    from Core.review_api_helpers import _sync_member_filenames_preserving_own_assets
+
+                    _sync_member_filenames_preserving_own_assets(
+                        out_dir,
+                        rec,
+                        im_dict,
+                        set_name=str(rec.get("Set") or ""),
+                        subset_name=str(rec.get("Subset_Parallel") or "Base"),
+                        card_number=str(rec.get("Card_Number") or "0"),
+                        player_name=str(rec.get("Player") or "Unknown Player"),
+                    )
+                except Exception:
+                    pass
+                # Restore saved diagnostics JSON onto the new diagnostics path if captured
+                ov_diag = matched_ov.get("diagnostics")
+                if isinstance(ov_diag, dict) and sku_s:
+                    try:
+                        from Core.review_api_helpers import _compute_live_diagnostics_path, _save_diag_fast
+
+                        dp_new = _compute_live_diagnostics_path(
+                            sku=sku_s,
+                            target_type="batch",
+                            batch_name=batch_name,
+                            front_file=str(rec.get("Front_File") or ""),
+                        )
+                        ov_diag_cp = dict(ov_diag)
+                        ov_diag_cp["sku"] = sku_s
+                        _save_diag_fast(dp_new, ov_diag_cp)
+                    except Exception:
+                        pass
+
             rec["Set"] = _db.normalize_set_name(rec.get("Set", ""))
 
             set_nm = rec.get("Set", "")
@@ -6838,6 +6983,92 @@ def clear_stale_completed_batch_for_redrop(
         return False
     finally:
         conn.close()
+
+
+def cancel_and_remove_batch_from_queue(
+    batch_name: str,
+    *,
+    db_path: Optional[Path] = None,
+) -> dict[str, Any]:
+    """
+    Safely cancels and deletes ALL pending, claimed, stacked_member, and completed SQLite
+    rows for `batch_name` across `stage2_polish_queue`, `scan_card_items`, and `scan_batches`.
+    Returns prior batch config & SKU block metadata so `reprocess-from-scratch` can preserve
+    scope rules and SKU blocks cleanly without SQLITE_BUSY or WinError 32.
+    """
+    bn = str(batch_name or "").strip()
+    out_info: dict[str, Any] = {
+        "ok": True,
+        "batch_name": bn,
+        "removed_items": 0,
+        "removed_stage2": 0,
+        "removed_batch": False,
+        "prior_batch": None,
+    }
+    if not bn:
+        return out_info
+
+    with _STAGING_LOCK:
+        for active_map in _ACTIVE_SESSIONS_BY_DB.values():
+            if not isinstance(active_map, dict):
+                continue
+            for sess in active_map.values():
+                if not isinstance(sess, dict):
+                    continue
+                pend = sess.get("pending_specs")
+                if isinstance(pend, list):
+                    sess["pending_specs"] = [
+                        sp for sp in pend if str(sp.get("batch_name") or "").strip() != bn
+                    ]
+
+    eff_db_path = resolve_queue_db_path(db_path)
+    if not eff_db_path.is_file():
+        return out_info
+
+    conn = _open_queue_db(eff_db_path, ensure_schema=True)
+    try:
+        _begin_immediate_with_retry(conn)
+        try:
+            b_row = conn.execute(
+                "SELECT * FROM scan_batches WHERE batch_name = ?",
+                (bn,),
+            ).fetchone()
+            if b_row is not None:
+                b_dict = dict(b_row)
+                try:
+                    b_dict["scope_filters"] = json.loads(b_dict.get("scope_filters_json") or "[]")
+                except Exception:
+                    b_dict["scope_filters"] = []
+                try:
+                    b_dict["batch_config"] = json.loads(b_dict.get("batch_config_json") or "{}")
+                except Exception:
+                    b_dict["batch_config"] = {}
+                out_info["prior_batch"] = b_dict
+
+            try:
+                cur_s2 = conn.execute("DELETE FROM stage2_polish_queue WHERE batch_name = ?", (bn,))
+                out_info["removed_stage2"] = int(cur_s2.rowcount or 0)
+            except sqlite3.OperationalError:
+                pass
+
+            cur_it = conn.execute("DELETE FROM scan_card_items WHERE batch_name = ?", (bn,))
+            out_info["removed_items"] = int(cur_it.rowcount or 0)
+
+            cur_b = conn.execute("DELETE FROM scan_batches WHERE batch_name = ?", (bn,))
+            out_info["removed_batch"] = bool((cur_b.rowcount or 0) > 0)
+
+            conn.execute("COMMIT;")
+        except Exception:
+            try:
+                conn.execute("ROLLBACK;")
+            except Exception:
+                pass
+            raise
+    finally:
+        conn.close()
+
+    _bump_hub_revisions("batches", "lanes")
+    return out_info
 
 
 # ==============================================================================

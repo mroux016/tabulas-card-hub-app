@@ -1650,6 +1650,394 @@ def reset_scoped_queue(payload: Optional[dict[str, Any]] = None) -> tuple[int, d
     }
 
 
+def _resolve_live_archive_raw_scans_dir() -> Path:
+    init_arc = Path(getattr(_cfg, "_INITIAL_ARCHIVE_DIR", _cfg.ARCHIVE_DIR))
+    orig_arc_scans = init_arc / "Raw_Scans"
+    for mod_obj in (
+        _cfg,
+        sys.modules.get("Core.database"),
+        sys.modules.get("launch_tabulas_hub"),
+    ):
+        if mod_obj is None:
+            continue
+        asp = getattr(mod_obj, "ARCHIVE_SCAN_PATH", None)
+        if asp is not None and Path(asp) != orig_arc_scans:
+            return Path(asp)
+    return _cfg.get_live_archive_dir() / "Raw_Scans"
+
+
+def _rmtree_force(target_dir: Path) -> None:
+    import shutil
+    import stat
+
+    if not target_dir.exists():
+        return
+
+    def _on_err(func, p, _exc):
+        try:
+            os.chmod(p, stat.S_IWRITE)
+            func(p)
+        except Exception:
+            pass
+
+    try:
+        shutil.rmtree(str(target_dir), onexc=_on_err)
+    except TypeError:
+        shutil.rmtree(str(target_dir), onerror=lambda f, p, e: _on_err(f, p, e))
+    except Exception:
+        pass
+
+
+def _replace_or_sync_dir(src_dir: Path, dst_dir: Path) -> None:
+    import shutil
+
+    _rmtree_force(dst_dir)
+    try:
+        os.replace(str(src_dir), str(dst_dir))
+        return
+    except OSError:
+        dst_dir.mkdir(parents=True, exist_ok=True)
+        for item in src_dir.iterdir():
+            if item.is_file():
+                shutil.copy2(str(item), str(dst_dir / item.name))
+        _rmtree_force(src_dir)
+
+
+def reprocess_batch_from_scratch(payload: Optional[dict[str, Any]] = None) -> tuple[int, dict[str, Any]]:
+    """
+    `POST /api/batches/reprocess-from-scratch`:
+      - Safely cancels/removes pending/claimed/completed SQLite rows for `batch_name`.
+      - Locates original raw scans in `Archive/Raw_Scans/<batch_name>` (or existing `Incoming_Scans/<batch_name>`,
+        falling back to `_F`/`_B` scans in `Batches/<batch_name>`), staging them cleanly into
+        `INPUT_PATH / <batch_name>` BEFORE resetting `Batches/<batch_name>` so zero cards are ever lost!
+      - Preserves `batch_scope_assignments.json` scope rule for `batch_name`.
+      - When `keep_manual_overrides == True`, snapshots rows from prior `Batch_Inventory_Manifest.csv`
+        where `Manual_Override == "True"` (or `Centering_Manual_Override == "True"`) and re-applies
+        them onto the reprocessed manifest rows.
+      - Immediately launches async staging + phased triage (or sync when `sync=True`).
+    """
+    import shutil
+    from Core.batch_processor import pair_scan_folder_inputs
+    from Core.review_api_helpers import (
+        _MANIFEST_MEM_CACHE,
+        _MANIFEST_MEM_CACHE_LOCK,
+        _ITEMS_META_MEM_CACHE,
+        _compute_live_diagnostics_path,
+        _find_preview_file,
+        _load_diag_fast,
+        _parse_bool_flag,
+        load_batch_items_metadata,
+        read_manifest_csv_rows,
+    )
+
+    body = payload if isinstance(payload, dict) else {}
+    batch_name = str(
+        body.get("batch_name")
+        or body.get("batchName")
+        or body.get("batch")
+        or ""
+    ).strip()
+    if not batch_name or "/" in batch_name or "\\" in batch_name or ".." in batch_name:
+        return 400, {"ok": False, "success": False, "error": "Valid `batch_name` is required."}
+
+    keep_manual = _coerce_bool(
+        body.get("keep_manual_overrides")
+        if "keep_manual_overrides" in body
+        else body.get("keepManualOverrides"),
+        False,
+    )
+    sync_mode = bool(body.get("sync") is True)
+    auto_spawn = _coerce_bool(body.get("auto_spawn_workers"), True)
+    db_path = Path(body["db_path"]) if body.get("db_path") else None
+
+    batches_dir = _get_live_batches_dir()
+    b_dir = batches_dir / batch_name
+    if (b_dir / "_COMMITTED.lock").is_file():
+        return 409, {
+            "ok": False,
+            "success": False,
+            "error": f"Cannot reprocess already-committed batch '{batch_name}'.",
+        }
+
+    scan_roots = _get_live_scan_roots()
+    incoming_root = scan_roots[0]
+    incoming_root.mkdir(parents=True, exist_ok=True)
+    dst_incoming = incoming_root / batch_name
+    arc_raw_dir = _resolve_live_archive_raw_scans_dir() / batch_name
+
+    # 1. Snapshot scope assignment BEFORE touching SQLite or disk folders
+    existing_assignments = load_scope_assignments()
+    saved_assignment = dict(existing_assignments[batch_name]) if batch_name in existing_assignments else None
+
+    # 2. Snapshot prior manifest manual overrides & SKU block BEFORE resetting `Batches/<batch_name>`
+    preserved_overrides: list[dict[str, Any]] = []
+    prior_first_sku = ""
+    prior_card_count = 0
+    man_p = b_dir / "Batch_Inventory_Manifest.csv"
+    prior_rows: list[dict[str, str]] = []
+    prior_meta: dict[str, dict[str, Any]] = {}
+    if man_p.is_file():
+        try:
+            _, prior_rows = read_manifest_csv_rows(man_p)
+            prior_meta = load_batch_items_metadata(b_dir)
+            prior_card_count = len(prior_rows)
+            if prior_rows:
+                s0 = str(prior_rows[0].get("SKU") or "").strip()
+                if s0.isdigit():
+                    prior_first_sku = s0
+            if keep_manual:
+                for idx_r, r in enumerate(prior_rows):
+                    sku_s = str(r.get("SKU") or "").strip()
+                    m_r = prior_meta.get(sku_s) or {}
+                    is_man = _parse_bool_flag(r.get("Manual_Override")) or bool(m_r.get("manual_override"))
+                    is_cent_man = _parse_bool_flag(r.get("Centering_Manual_Override")) or bool(m_r.get("centering_manual_override"))
+                    if not (is_man or is_cent_man):
+                        continue
+                    try:
+                        so_int = int(str(r.get("Scan_Order") or "").strip())
+                    except Exception:
+                        so_int = idx_r + 1
+                    diag_snap = None
+                    if sku_s:
+                        dp_old = _compute_live_diagnostics_path(
+                            sku=sku_s,
+                            target_type="batch",
+                            batch_name=batch_name,
+                            front_file=str(r.get("Front_File") or ""),
+                        )
+                        diag_snap = _load_diag_fast(dp_old)
+                    preserved_overrides.append(
+                        {
+                            "scan_order": so_int,
+                            "source_key": str(r.get("Source_PDF") or ""),
+                            "sku": sku_s,
+                            "row": dict(r),
+                            "meta": dict(m_r),
+                            "diagnostics": diag_snap,
+                        }
+                    )
+        except Exception:
+            pass
+
+    # 3. Cancel & remove pending/claimed/completed SQLite rows for `batch_name`
+    _gsq_mod = _resolve_global_scan_queue_module()
+    cancel_fn = getattr(_gsq_mod, "cancel_and_remove_batch_from_queue", None)
+    prior_batch_db: Optional[dict[str, Any]] = None
+    if callable(cancel_fn):
+        cancel_info = cancel_fn(batch_name, db_path=db_path)
+        if isinstance(cancel_info, dict):
+            prior_batch_db = cancel_info.get("prior_batch")
+            if not prior_first_sku and isinstance(prior_batch_db, dict):
+                pf_db = str(prior_batch_db.get("first_sku") or "").strip()
+                if pf_db.isdigit():
+                    prior_first_sku = pf_db
+                    prior_card_count = prior_card_count or int(prior_batch_db.get("total_cards") or 0)
+
+    if saved_assignment is None:
+        if isinstance(prior_batch_db, dict):
+            b_cfg_prev = prior_batch_db.get("batch_config") or {}
+            saved_assignment = _normalize_assignment_record(
+                batch_name,
+                {
+                    "batting_order": int(prior_batch_db.get("batting_order") or (len(existing_assignments) + 1)),
+                    "scope_mode": str(prior_batch_db.get("scope_mode") or "unscoped_auto"),
+                    "scope_filters": list(prior_batch_db.get("scope_filters") or []),
+                    "preset_name": str(b_cfg_prev.get("preset_name") or ""),
+                    "fast_id_only": bool(b_cfg_prev.get("fast_id_only", True)),
+                    "card_size": str(b_cfg_prev.get("card_size") or "auto"),
+                    "default_raw_price": float(b_cfg_prev.get("default_raw_price", 1.0)),
+                    "apply_uniform_crop": bool(b_cfg_prev.get("apply_uniform_crop", True)),
+                    "parallel_heavy_mode": bool(b_cfg_prev.get("parallel_heavy_mode", False)),
+                    "auto_split_flatbed": bool(b_cfg_prev.get("auto_split_flatbed", True)),
+                    "enable_cardsight_fallback": bool(b_cfg_prev.get("enable_cardsight_fallback", False)),
+                },
+                default_order=len(existing_assignments) + 1,
+            )
+        else:
+            saved_assignment = _normalize_assignment_record(
+                batch_name,
+                {"scope_mode": "unscoped_auto", "scope_filters": []},
+                default_order=len(existing_assignments) + 1,
+            )
+
+    # 4. Stage raw scans cleanly into `dst_incoming` BEFORE resetting `Batches/<batch_name>`!
+    restored_pairs = 0
+    restore_source = ""
+    restorable_exts = {".png", ".jpg", ".jpeg", ".pdf", ".tif", ".tiff", ".bmp", ".webp"}
+    stage_tmp_dir = incoming_root / f".reprocess_stage_{os.getpid()}_{int(time.time() * 1000)}"
+
+    try:
+        # Priority A: `Archive/Raw_Scans/<batch_name>`
+        if arc_raw_dir.is_dir():
+            arc_files = [
+                f for f in sorted(arc_raw_dir.iterdir(), key=lambda p: _natural_sort_key(p.name))
+                if f.is_file() and f.suffix.lower() in restorable_exts
+            ]
+            if arc_files:
+                stage_tmp_dir.mkdir(parents=True, exist_ok=True)
+                for af in arc_files:
+                    shutil.copy2(str(af), str(stage_tmp_dir / af.name))
+                arc_units, _ = pair_scan_folder_inputs(stage_tmp_dir)
+                if arc_units:
+                    _replace_or_sync_dir(stage_tmp_dir, dst_incoming)
+                    restored_pairs = len(arc_units)
+                    restore_source = "archive_raw_scans"
+                else:
+                    _rmtree_force(stage_tmp_dir)
+
+        # Priority B: Existing raw scans already present in `Incoming_Scans/<batch_name>`
+        if restored_pairs <= 0 and dst_incoming.is_dir():
+            inc_units, _ = pair_scan_folder_inputs(dst_incoming)
+            if inc_units:
+                restored_pairs = len(inc_units)
+                restore_source = "incoming_scans"
+
+        # Priority C: Fallback to current `_F`/`_B` scans in `Batches/<batch_name>`
+        if restored_pairs <= 0 and b_dir.is_dir():
+            stage_tmp_dir.mkdir(parents=True, exist_ok=True)
+            staged_any = 0
+            if prior_rows:
+                ordered_rows = sorted(
+                    enumerate(prior_rows),
+                    key=lambda pair: (
+                        int(str(pair[1].get("Scan_Order") or (pair[0] + 1)).strip() or (pair[0] + 1)),
+                        pair[0],
+                    ),
+                )
+                for out_idx, (_, pr) in enumerate(ordered_rows, start=1):
+                    sku_p = str(pr.get("SKU") or "").strip()
+                    m_p = prior_meta.get(sku_p) or {}
+                    f_fn = str(pr.get("Front_File") or "").strip()
+                    b_fn = str(pr.get("Back_File") or "").strip()
+
+                    f_src: Optional[Path] = None
+                    b_src: Optional[Path] = None
+                    if f_fn and (b_dir / f_fn).is_file():
+                        f_src = b_dir / f_fn
+                    elif m_p.get("raw_front_path") and Path(str(m_p["raw_front_path"])).is_file():
+                        f_src = Path(str(m_p["raw_front_path"]))
+                    elif sku_p:
+                        f_src = _find_preview_file(b_dir, sku_p, "F", m_p)
+
+                    if b_fn and (b_dir / b_fn).is_file():
+                        b_src = b_dir / b_fn
+                    elif m_p.get("raw_back_path") and Path(str(m_p["raw_back_path"])).is_file():
+                        b_src = Path(str(m_p["raw_back_path"]))
+                    elif sku_p:
+                        b_src = _find_preview_file(b_dir, sku_p, "B", m_p)
+
+                    if f_src is None or not f_src.is_file():
+                        continue
+                    f_ext = f_src.suffix.lower() if f_src.suffix.lower() in (".png", ".jpg", ".jpeg") else ".png"
+                    if f_src.suffix.lower() == ".webp":
+                        with Image.open(f_src) as im_f:
+                            im_f.convert("RGB").save(stage_tmp_dir / f"Scan_{out_idx:04d}_F.png", format="PNG")
+                    else:
+                        shutil.copy2(str(f_src), str(stage_tmp_dir / f"Scan_{out_idx:04d}_F{f_ext}"))
+
+                    if b_src is not None and b_src.is_file():
+                        b_ext = b_src.suffix.lower() if b_src.suffix.lower() in (".png", ".jpg", ".jpeg") else ".png"
+                        if b_src.suffix.lower() == ".webp":
+                            with Image.open(b_src) as im_b:
+                                im_b.convert("RGB").save(stage_tmp_dir / f"Scan_{out_idx:04d}_B.png", format="PNG")
+                        else:
+                            shutil.copy2(str(b_src), str(stage_tmp_dir / f"Scan_{out_idx:04d}_B{b_ext}"))
+                    staged_any += 1
+
+            if staged_any == 0:
+                # Direct file fallback if manifest was absent/corrupt in `b_dir`
+                for bf in sorted(b_dir.iterdir(), key=lambda p: _natural_sort_key(p.name)):
+                    if not bf.is_file() or bf.suffix.lower() not in restorable_exts:
+                        continue
+                    if bf.stem.upper().endswith("_C"):
+                        continue
+                    shutil.copy2(str(bf), str(stage_tmp_dir / bf.name))
+
+            fb_units, _ = pair_scan_folder_inputs(stage_tmp_dir)
+            if fb_units:
+                _replace_or_sync_dir(stage_tmp_dir, dst_incoming)
+                restored_pairs = len(fb_units)
+                restore_source = "batch_working_scans"
+            else:
+                _rmtree_force(stage_tmp_dir)
+    finally:
+        if stage_tmp_dir.exists():
+            _rmtree_force(stage_tmp_dir)
+
+    if restored_pairs <= 0:
+        return 404, {
+            "ok": False,
+            "success": False,
+            "error": f"No raw or working scans found to reprocess batch '{batch_name}'. Existing batch left untouched.",
+        }
+
+    # 5. Now that `dst_incoming` is verified non-empty on disk, safely reset `Batches/<batch_name>`!
+    if b_dir.exists():
+        _rmtree_force(b_dir)
+    with _MANIFEST_MEM_CACHE_LOCK:
+        _MANIFEST_MEM_CACHE.pop(str(man_p), None)
+        _ITEMS_META_MEM_CACHE.pop(str(b_dir / "batch_items_metadata.json"), None)
+
+    # 6. Persist preserved `batch_scope_assignments.json` rule for `batch_name`
+    lock_path = get_assignments_path().with_suffix(".json.lock")
+    with interprocess_file_lock(lock_path, timeout=15.0):
+        cur_asg = load_scope_assignments()
+        if batch_name not in cur_asg:
+            cur_asg[batch_name] = dict(saved_assignment)
+        else:
+            # Keep exact existing scope rule in `batch_scope_assignments.json` untouched
+            saved_assignment = dict(cur_asg[batch_name])
+        cur_asg = save_scope_assignments(cur_asg)
+        saved_assignment = dict(cur_asg[batch_name])
+
+    clear_scope_staging_caches()
+
+    # 7. Launch async staging + phased triage immediately
+    spec_item: dict[str, Any] = {
+        "batch_name": batch_name,
+        "folder_path": str(dst_incoming),
+        "batting_order": int(saved_assignment.get("batting_order") or 1),
+        "estimated_cards": int(restored_pairs),
+        "scope_mode": str(saved_assignment.get("scope_mode") or "unscoped_auto"),
+        "scope_filters": [dict(r) for r in (saved_assignment.get("scope_filters") or [])],
+        "preset_name": str(saved_assignment.get("preset_name") or ""),
+        "fast_id_only": bool(saved_assignment.get("fast_id_only", True)),
+        "card_size": str(saved_assignment.get("card_size") or "auto"),
+        "default_raw_price": float(saved_assignment.get("default_raw_price", 1.0)),
+        "apply_uniform_crop": bool(saved_assignment.get("apply_uniform_crop", True)),
+        "parallel_heavy_mode": bool(saved_assignment.get("parallel_heavy_mode", False)),
+        "auto_split_flatbed": bool(saved_assignment.get("auto_split_flatbed", True)),
+        "enable_cardsight_fallback": bool(saved_assignment.get("enable_cardsight_fallback", True)),
+        "preserved_manual_overrides": preserved_overrides if keep_manual else [],
+        "reuse_first_sku": prior_first_sku if (prior_first_sku and prior_card_count == restored_pairs) else "",
+    }
+
+    async_fn = getattr(_gsq_mod, "start_async_staging_session", None)
+    sync_fn = getattr(_gsq_mod, "enqueue_scoped_batches", None)
+    try:
+        if not sync_mode and callable(async_fn):
+            enqueue_res = async_fn([spec_item], db_path=db_path, auto_spawn_workers=auto_spawn)
+        elif callable(sync_fn):
+            enqueue_res = sync_fn([spec_item], db_path=db_path, auto_spawn_workers=auto_spawn)
+        else:
+            return 501, {"ok": False, "success": False, "error": "global_scan_queue staging entrypoints unavailable"}
+    except Exception as exc:
+        return 500, {"ok": False, "success": False, "error": f"Failed to start reprocess staging: {exc}"}
+
+    staging_job_id = str((enqueue_res or {}).get("staging_job_id") or "")
+    return 200, {
+        "ok": True,
+        "success": True,
+        "batch_name": batch_name,
+        "restored_pairs": int(restored_pairs),
+        "preserved_manual_overrides": len(preserved_overrides) if keep_manual else 0,
+        "staging_job_id": staging_job_id,
+        "keep_manual_overrides": bool(keep_manual),
+        "restore_source": restore_source,
+        "enqueue_result": enqueue_res,
+    }
+
+
 __all__ = [
     "assign_batch_scopes",
     "clear_scope_staging_caches",
@@ -1660,6 +2048,7 @@ __all__ = [
     "load_scope_assignments",
     "pause_scoped_queue",
     "reorder_scoped_batches",
+    "reprocess_batch_from_scratch",
     "reset_scoped_queue",
     "resume_scoped_queue",
     "save_scope_assignments",

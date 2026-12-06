@@ -59,6 +59,7 @@ HYDRATE_META_KEYS: tuple[str, ...] = (
     "excluded_identities",
     "unknown_card",
     "priority_lane",
+    "centering_manual_override",
 )
 
 META_ONLY_UPDATE_KEYS: frozenset[str] = frozenset({
@@ -67,6 +68,7 @@ META_ONLY_UPDATE_KEYS: frozenset[str] = frozenset({
     "created_at", "queue_order", "pending_rename", "fast_id_only",
     "front_rotation_cw", "back_rotation_cw", "frontRotationCw", "backRotationCw",
     "deferred_front_file", "deferred_back_file", "raw_front_path", "raw_back_path",
+    "apply_to_stack", "applyToStack",
     "_BatchName",
 })
 
@@ -187,12 +189,17 @@ def _fast_atomic_write_bytes(target: Path, data: bytes) -> None:
 def save_batch_items_metadata(b_dir: Path, items_meta: dict[str, dict]) -> None:
     """Write `batch_items_metadata.json` under per-batch lock and refresh RAM cache."""
     meta_path = b_dir / "batch_items_metadata.json"
+    key = str(meta_path)
+    with _MANIFEST_MEM_CACHE_LOCK:
+        cached = _ITEMS_META_MEM_CACHE.get(key)
+        if cached is not None and cached[2] == items_meta and meta_path.is_file():
+            return
     payload_bytes = json.dumps(items_meta, separators=(",", ":"), default=str).encode("utf-8")
     _fast_locked_write_bytes(meta_path, payload_bytes)
     try:
         st = meta_path.stat()
         with _MANIFEST_MEM_CACHE_LOCK:
-            _ITEMS_META_MEM_CACHE[str(meta_path)] = (
+            _ITEMS_META_MEM_CACHE[key] = (
                 st.st_mtime_ns,
                 st.st_size,
                 {str(k): dict(v) for k, v in items_meta.items() if isinstance(v, dict)},
@@ -349,7 +356,7 @@ def _fast_lookup_card_details(
 
 
 def _get_batch_lock(b_dir: Path) -> threading.RLock:
-    key = str(b_dir.resolve())
+    key = os.path.normcase(os.path.abspath(str(b_dir)))
     with _BATCH_WRITE_LOCKS_GUARD:
         lk = _BATCH_WRITE_LOCKS.get(key)
         if lk is None:
@@ -453,22 +460,70 @@ def _apply_swap_and_rot_to_meta(
     return did_swap
 
 
+def _parse_optional_bool_flag(val: Any) -> Optional[bool]:
+    if val is None:
+        return None
+    if isinstance(val, str) and not val.strip():
+        return None
+    return _parse_bool_flag(val)
+
+
 def fast_confirm_batch_cards(
     b_dir: Path,
     b_name: str,
     updates_list: list[dict[str, Any]],
+    *,
+    apply_to_stack: Optional[bool] = None,
 ) -> dict[str, Any]:
     """
     Fast (<10ms) metadata-only Confirm Correct path:
     marks `Needs_Review = False`, appends `+UserConfirmed` to `OCR_Signals`,
     updates `batch_items_metadata.json` (`pending_rename=True`, deferred filenames),
     and skips physical renames & ROI recomputation.
+    Propagates confirmation across `Stack_ID` members when `apply_to_stack=True` (or `None` on leader).
     """
     man_p = b_dir / "Batch_Inventory_Manifest.csv"
     fieldnames, rows = read_manifest_csv_rows(man_p)
     items_meta = load_batch_items_metadata(b_dir)
 
-    target_skus_set = {str(u.get("SKU") or "").strip() for u in updates_list if isinstance(u, dict) and str(u.get("SKU") or "").strip()}
+    row_by_sku = {str(r.get("SKU") or "").strip(): r for r in rows if str(r.get("SKU") or "").strip()}
+    target_skus_set: set[str] = set()
+    stack_propagated_skus: list[str] = []
+
+    for u in updates_list:
+        if not isinstance(u, dict):
+            continue
+        u_sku = str(u.get("SKU") or "").strip()
+        if not u_sku:
+            continue
+        target_skus_set.add(u_sku)
+        u_apply = _parse_optional_bool_flag(
+            u.get("apply_to_stack") if "apply_to_stack" in u else u.get("applyToStack")
+        )
+        eff_apply = u_apply if u_apply is not None else apply_to_stack
+        r_obj = row_by_sku.get(u_sku)
+        if r_obj is None:
+            continue
+        m_obj = items_meta.get(u_sku) or {}
+        sid = str(r_obj.get("Stack_ID") or m_obj.get("stack_id") or "").strip()
+        srole = str(r_obj.get("Stack_Role") or m_obj.get("stack_role") or "").strip()
+        if sid and (eff_apply is True or (eff_apply is None and srole == "leader")):
+            for mr in rows:
+                m_sku = str(mr.get("SKU") or "").strip()
+                if not m_sku or m_sku == u_sku:
+                    continue
+                mm = items_meta.get(m_sku) or {}
+                m_sid = str(mr.get("Stack_ID") or mm.get("stack_id") or "").strip()
+                if m_sid != sid:
+                    continue
+                if eff_apply is not True and (
+                    _parse_bool_flag(mr.get("Manual_Override")) or bool(mm.get("manual_override"))
+                ):
+                    continue
+                if m_sku not in target_skus_set:
+                    target_skus_set.add(m_sku)
+                    stack_propagated_skus.append(m_sku)
+
     for col_req in ("Needs_Review", "OCR_Signals"):
         if col_req not in fieldnames:
             fieldnames.append(col_req)
@@ -499,6 +554,16 @@ def fast_confirm_batch_cards(
     except Exception:
         pass
 
+    if target_skus_set:
+        try:
+            from Core.global_scan_queue import sync_user_card_edits_to_queue
+
+            updated_map = {str(r.get("SKU") or "").strip(): r for r in rows if str(r.get("SKU") or "").strip() in target_skus_set}
+            meta_map = {sku_k: items_meta.get(sku_k, {}) for sku_k in target_skus_set}
+            sync_user_card_edits_to_queue(b_name, updated_map, meta_map)
+        except Exception:
+            pass
+
     out_cards = [hydrate_card_dict(r, b_name, items_meta.get(str(r.get("SKU") or "").strip())) for r in rows]
     return {
         "success": True,
@@ -506,6 +571,8 @@ def fast_confirm_batch_cards(
         "confirmedOnly": True,
         "deferred": True,
         "confirmedCount": confirmed_count or len(target_skus_set),
+        "confirmedSkus": sorted(target_skus_set),
+        "stackPropagatedSkus": stack_propagated_skus,
         "overridesApplied": 0,
         "renamedCount": 0,
         "cards": out_cards,
@@ -518,6 +585,8 @@ def fast_deferred_batch_update(
     updates_list: list[dict[str, Any]],
     get_checklist_df_fn: Callable[[str], Any],
     recalc_roi_fn: Optional[Callable[[Any], Any]] = None,
+    *,
+    apply_to_stack: Optional[bool] = None,
 ) -> dict[str, Any]:
     """
     Fast (<10ms) metadata-only Guided Review update when `defer_renames=True`.
@@ -733,6 +802,10 @@ def fast_deferred_batch_update(
                     set_name, final_sub, cnum_final, player_final, u_sku, ext=b_ext
                 )
 
+            if not m_entry.get("raw_front_path") and old_f and old_f != new_f and (b_dir / old_f).is_file():
+                m_entry["raw_front_path"] = str(b_dir / old_f)
+            if not m_entry.get("raw_back_path") and old_b and old_b != new_b and (b_dir / old_b).is_file():
+                m_entry["raw_back_path"] = str(b_dir / old_b)
             row["Front_File"] = new_f
             row["Back_File"] = new_b
             row["Corners_File"] = new_c
@@ -755,6 +828,119 @@ def fast_deferred_batch_update(
         m_entry["deferred_front_file"] = str(row.get("Front_File") or "").strip()
         m_entry["deferred_back_file"] = str(row.get("Back_File") or "").strip()
         m_entry["pending_rename"] = True
+        if has_identity_update and "Unknown_Card" not in normalized_u:
+            if str(row.get("Set") or "").strip() not in ("", "Unknown Set"):
+                if "Unknown_Card" in fieldnames or _parse_bool_flag(row.get("Unknown_Card")):
+                    if "Unknown_Card" not in fieldnames:
+                        fieldnames.append("Unknown_Card")
+                    row["Unknown_Card"] = "False"
+                m_entry["unknown_card"] = False
+
+        # Stack-aware identity propagation across `Stack_ID` while preserving member SKU, _F/_B/_C, and grades/centering!
+        u_apply = _parse_optional_bool_flag(
+            u_raw.get("apply_to_stack") if "apply_to_stack" in u_raw else u_raw.get("applyToStack")
+        )
+        eff_apply = u_apply if u_apply is not None else apply_to_stack
+        sid = str(row.get("Stack_ID") or m_entry.get("stack_id") or "").strip()
+        srole = str(row.get("Stack_Role") or m_entry.get("stack_role") or "").strip()
+        should_propagate_stack = bool(sid) and (
+            eff_apply is True
+            or (
+                eff_apply is None
+                and srole == "leader"
+                and (has_identity_update or "Needs_Review" in normalized_u or "Unknown_Card" in normalized_u)
+            )
+        )
+        if should_propagate_stack:
+            for prop_col in (
+                "Set",
+                "Subset_Parallel",
+                "Card_Number",
+                "Player",
+                "Team",
+                "Print_Run",
+                "Attributes",
+                "Needs_Review",
+                "Unknown_Card",
+            ):
+                if prop_col in row and prop_col not in fieldnames:
+                    fieldnames.append(prop_col)
+
+            for mr in rows:
+                m_sku = str(mr.get("SKU") or "").strip()
+                if not m_sku or m_sku == u_sku:
+                    continue
+                mm = items_meta.setdefault(m_sku, {"sku": m_sku, "batch_name": b_name})
+                m_sid = str(mr.get("Stack_ID") or mm.get("stack_id") or "").strip()
+                if m_sid != sid:
+                    continue
+                if eff_apply is not True and (
+                    _parse_bool_flag(mr.get("Manual_Override")) or bool(mm.get("manual_override"))
+                ):
+                    continue
+
+                for prop_col in (
+                    "Set",
+                    "Subset_Parallel",
+                    "Subset",
+                    "Parallel",
+                    "Card_Number",
+                    "Card Number",
+                    "Player",
+                    "Team",
+                    "Print_Run",
+                    "Print Run",
+                    "Attributes",
+                    "Needs_Review",
+                    "Unknown_Card",
+                ):
+                    if prop_col in fieldnames and prop_col in row:
+                        mr[prop_col] = str(row.get(prop_col, "") or "")
+
+                if eff_apply is True and (user_edited_card or _parse_bool_flag(row.get("Manual_Override"))):
+                    mr["Manual_Override"] = str(row.get("Manual_Override") or "True")
+                    mm["manual_override"] = bool(m_entry.get("manual_override", True))
+                mm["explicit_print_run_cleared"] = bool(m_entry.get("explicit_print_run_cleared", False))
+                mm["unknown_card"] = _parse_bool_flag(mr.get("Unknown_Card"))
+
+                if str(mr.get("Needs_Review") or "").strip().lower() == "false":
+                    m_sig = str(mr.get("OCR_Signals") or "").strip()
+                    if "UserConfirmed" not in m_sig:
+                        if "OCR_Signals" not in fieldnames:
+                            fieldnames.append("OCR_Signals")
+                        mr["OCR_Signals"] = f"{m_sig}+UserConfirmed".strip("+")
+
+                if eff_apply is True:
+                    _apply_swap_and_rot_to_meta(
+                        mm,
+                        u_raw,
+                        b_dir,
+                        str(mr.get("Front_File") or "").strip(),
+                        str(mr.get("Back_File") or "").strip(),
+                    )
+
+                old_mf = (
+                    str(mr.get("Front_File") or ""),
+                    str(mr.get("Back_File") or ""),
+                    str(mr.get("Corners_File") or ""),
+                )
+                _sync_member_filenames_preserving_own_assets(
+                    b_dir,
+                    mr,
+                    mm,
+                    set_name=str(row.get("Set") or ""),
+                    subset_name=str(row.get("Subset_Parallel") or "Base"),
+                    card_number=str(row.get("Card_Number") or "0"),
+                    player_name=str(row.get("Player") or "Unknown Player"),
+                )
+                new_mf = (
+                    str(mr.get("Front_File") or ""),
+                    str(mr.get("Back_File") or ""),
+                    str(mr.get("Corners_File") or ""),
+                )
+                if old_mf != new_mf:
+                    renamed_count += 1
+                target_skus_set.add(m_sku)
 
     if price_or_grade_changed and target_skus_set and recalc_roi_fn is not None:
         import pandas as pd
@@ -783,6 +969,7 @@ def fast_deferred_batch_update(
             updated_map = {str(r.get("SKU") or "").strip(): r for r in rows if str(r.get("SKU") or "").strip() in target_skus_set}
             meta_map = {sku_k: items_meta.get(sku_k, {}) for sku_k in target_skus_set}
             sync_user_card_edits_to_queue(b_name, updated_map, meta_map)
+            _sync_sqlite_stack_rows(b_name, updated_map, items_meta, sorted(target_skus_set))
         except Exception:
             pass
 
@@ -794,6 +981,7 @@ def fast_deferred_batch_update(
         "roiRecalculated": bool(price_or_grade_changed),
         "overridesApplied": override_applied_count,
         "renamedCount": renamed_count,
+        "updatedSkus": sorted(target_skus_set),
         "cards": out_cards,
     }
 
@@ -804,6 +992,8 @@ def update_batch_card(
     card_or_updates: dict[str, Any] | list[dict[str, Any]],
     get_checklist_df_fn: Optional[Callable[[str], Any]] = None,
     recalc_roi_fn: Optional[Callable[[Any], Any]] = None,
+    *,
+    apply_to_stack: Optional[bool] = None,
 ) -> dict[str, Any]:
     """
     Canonical helper for updating one or more cards in `Batch_Inventory_Manifest.csv`,
@@ -832,6 +1022,7 @@ def update_batch_card(
         updates_list,
         get_checklist_df_fn=get_checklist_df_fn,
         recalc_roi_fn=recalc_roi_fn,
+        apply_to_stack=apply_to_stack,
     )
 
 
@@ -1105,6 +1296,7 @@ def rotate_batch_card_or_preview(
     side_hint: str = "",
     rotate_fn: Callable[[Path, Any], dict],
     snapshot_cb: Optional[Callable[[str], bool]] = None,
+    apply_to_stack: bool = False,
 ) -> tuple[int, dict[str, Any]]:
     """
     Rotates a batch card image. For Stage-1 deferred cards (`fast_id_only` or raw outside
@@ -1129,6 +1321,20 @@ def rotate_batch_card_or_preview(
             return 403, {"success": False, "error": "Invalid file path."}
         if cand_p.is_file():
             img_p = cand_p
+
+    if img_p is None and sku and side in ("F", "B"):
+        raw_k_fb = "raw_back_path" if side == "B" else "raw_front_path"
+        raw_cand_s = str((m_entry or {}).get(raw_k_fb) or "").strip()
+        if raw_cand_s:
+            rc_p = Path(raw_cand_s)
+            if _is_under_any_root(rc_p, [b_dir]) and rc_p.is_file():
+                img_p = rc_p
+        if img_p is None:
+            sku_tag = f"_[{sku}]_{side}."
+            for f_c in b_dir.iterdir():
+                if f_c.is_file() and sku_tag.lower() in f_c.name.lower():
+                    img_p = f_c
+                    break
 
     preview_p = _find_preview_file(b_dir, sku, side, m_entry) if (sku and side in ("F", "B")) else None
 
@@ -1221,6 +1427,10 @@ def rotate_batch_card_or_preview(
         rot_res["cacheBust"] = int(time.time() * 1000)
         if has_snap:
             rot_res["has_session_snapshot"] = True
+        if apply_to_stack and sku and side in ("F", "B") and norm_deg:
+            rot_res["stackRotatedSkus"] = _propagate_rotate_across_stack(
+                b_dir, b_name, sku, side, norm_deg, rotate_fn
+            )
         return 200, rot_res
 
     # Physical batch file exists on disk (non-deferred)
@@ -1243,7 +1453,54 @@ def rotate_batch_card_or_preview(
     rot_res["cacheBust"] = int(time.time() * 1000)
     if has_snap:
         rot_res["has_session_snapshot"] = True
+    if apply_to_stack and sku and side in ("F", "B") and norm_deg:
+        rot_res["stackRotatedSkus"] = _propagate_rotate_across_stack(
+            b_dir, b_name, sku, side, norm_deg, rotate_fn
+        )
     return 200, rot_res
+
+
+def _propagate_rotate_across_stack(
+    b_dir: Path,
+    b_name: str,
+    anchor_sku: str,
+    side: str,
+    norm_deg: int,
+    rotate_fn: Callable[[Path, Any], dict],
+) -> list[str]:
+    """Rotates all other member `_F`/`_B`/`.webp` files sharing `anchor_sku`'s `Stack_ID`."""
+    man_p = b_dir / "Batch_Inventory_Manifest.csv"
+    if not man_p.is_file():
+        return []
+    _, rows = read_manifest_csv_rows(man_p)
+    items_meta = load_batch_items_metadata(b_dir)
+    anchor_row = next((r for r in rows if str(r.get("SKU") or "").strip() == anchor_sku), None)
+    if anchor_row is None:
+        return []
+    sid = str(anchor_row.get("Stack_ID") or (items_meta.get(anchor_sku) or {}).get("stack_id") or "").strip()
+    if not sid:
+        return []
+
+    sib_skus = [
+        str(r.get("SKU") or "").strip()
+        for r in rows
+        if str(r.get("SKU") or "").strip()
+        and str(r.get("SKU") or "").strip() != anchor_sku
+        and str(r.get("Stack_ID") or (items_meta.get(str(r.get("SKU") or "").strip()) or {}).get("stack_id") or "").strip() == sid
+    ]
+    if not sib_skus:
+        return []
+
+    tgt = "back" if side == "B" else "front"
+    _, bulk_res = bulk_rotate_batch_cards(
+        b_dir.parent,
+        b_name,
+        sib_skus,
+        target=tgt,
+        degrees=norm_deg,
+        rotate_fn=rotate_fn,
+    )
+    return list(bulk_res.get("skus") or [])
 
 
 def bulk_rotate_batch_cards(
@@ -1311,6 +1568,17 @@ def bulk_rotate_batch_cards(
                 cand = (b_dir / fname).resolve()
                 if cand.is_relative_to(b_dir) and cand.is_file():
                     img_p = cand
+            if img_p is None and sku_s:
+                raw_k_b = "raw_back_path" if side == "B" else "raw_front_path"
+                raw_s_b = str((m_entry or {}).get(raw_k_b) or "").strip()
+                if raw_s_b and _is_under_any_root(Path(raw_s_b), [b_dir]) and Path(raw_s_b).is_file():
+                    img_p = Path(raw_s_b)
+                else:
+                    sku_tag_b = f"_[{sku_s}]_{side}."
+                    for f_cb in b_dir.iterdir():
+                        if f_cb.is_file() and sku_tag_b.lower() in f_cb.name.lower():
+                            img_p = f_cb
+                            break
             prev_p = _find_preview_file(b_dir, sku_s, side, m_entry)
 
             rotated_paths: set[Path] = set()
@@ -1415,12 +1683,15 @@ def swap_batch_card_front_back(
     batches_dir: Path,
     b_name: str,
     sku: str,
+    *,
+    apply_to_stack: bool = False,
 ) -> tuple[int, dict[str, Any]]:
     """
     Atomically toggles `is_fb_swapped` in `batch_items_metadata.json`, swapping
     `preview_f_path <-> preview_b_path`, `raw_front_path <-> raw_back_path`,
     `front_rotation_cw <-> back_rotation_cw`, and `deferred_front_file <-> deferred_back_file`,
     populating `raw_*_path` from physical `b_dir` files first if needed.
+    When `apply_to_stack=True`, toggles F/B across all stack members sharing `Stack_ID`.
     """
     b_dir = (batches_dir / b_name).resolve()
     if not b_name or not b_dir.is_relative_to(batches_dir.resolve()) or not b_dir.is_dir():
@@ -1435,61 +1706,80 @@ def swap_batch_card_front_back(
     if target_row is None:
         return 404, {"ok": False, "success": False, "error": f"SKU '{sku}' not found in batch '{b_name}'"}
 
+    stack_swapped_skus: list[str] = []
     meta_lock = (b_dir / "batch_items_metadata.json").with_suffix(".json.lock")
     with interprocess_file_lock(meta_lock):
         items_meta = load_batch_items_metadata(b_dir)
-        m_e = items_meta.setdefault(sku, {"sku": sku, "batch_name": b_name})
-        m_e["sku"] = sku
-        m_e["batch_name"] = b_name
 
-        f_fn = str(target_row.get("Front_File") or "").strip()
-        b_fn = str(target_row.get("Back_File") or "").strip()
+        def _toggle_one_swap(row_item: dict[str, str], sku_item: str) -> dict[str, Any]:
+            m_item = items_meta.setdefault(sku_item, {"sku": sku_item, "batch_name": b_name})
+            m_item["sku"] = sku_item
+            m_item["batch_name"] = b_name
 
-        if not m_e.get("raw_front_path") and f_fn and (b_dir / f_fn).is_file():
-            m_e["raw_front_path"] = str(b_dir / f_fn)
-        if not m_e.get("raw_back_path") and b_fn and (b_dir / b_fn).is_file():
-            m_e["raw_back_path"] = str(b_dir / b_fn)
+            f_fn_i = str(row_item.get("Front_File") or "").strip()
+            b_fn_i = str(row_item.get("Back_File") or "").strip()
 
-        if not m_e.get("preview_f_path"):
-            pf = _find_preview_file(b_dir, sku, "F", m_e)
-            if pf is not None:
-                m_e["preview_f_path"] = pf.relative_to(b_dir).as_posix()
-            elif f_fn and (b_dir / f_fn).is_file():
-                m_e["preview_f_path"] = f_fn
-        if not m_e.get("preview_b_path"):
-            pb = _find_preview_file(b_dir, sku, "B", m_e)
-            if pb is not None:
-                m_e["preview_b_path"] = pb.relative_to(b_dir).as_posix()
-            elif b_fn and (b_dir / b_fn).is_file():
-                m_e["preview_b_path"] = b_fn
+            if not m_item.get("raw_front_path") and f_fn_i and (b_dir / f_fn_i).is_file():
+                m_item["raw_front_path"] = str(b_dir / f_fn_i)
+            if not m_item.get("raw_back_path") and b_fn_i and (b_dir / b_fn_i).is_file():
+                m_item["raw_back_path"] = str(b_dir / b_fn_i)
 
-        if not m_e.get("deferred_front_file") and f_fn:
-            m_e["deferred_front_file"] = f_fn
-        if not m_e.get("deferred_back_file") and b_fn:
-            m_e["deferred_back_file"] = b_fn
+            if not m_item.get("preview_f_path"):
+                pf = _find_preview_file(b_dir, sku_item, "F", m_item)
+                if pf is not None:
+                    m_item["preview_f_path"] = pf.relative_to(b_dir).as_posix()
+                elif f_fn_i and (b_dir / f_fn_i).is_file():
+                    m_item["preview_f_path"] = f_fn_i
+            if not m_item.get("preview_b_path"):
+                pb = _find_preview_file(b_dir, sku_item, "B", m_item)
+                if pb is not None:
+                    m_item["preview_b_path"] = pb.relative_to(b_dir).as_posix()
+                elif b_fn_i and (b_dir / b_fn_i).is_file():
+                    m_item["preview_b_path"] = b_fn_i
 
-        m_e["is_fb_swapped"] = not bool(m_entry_swapped := bool(m_e.get("is_fb_swapped", False)))
-        m_e["fb_swap_reason"] = "guided_review_swap"
-        m_e["preview_f_path"], m_e["preview_b_path"] = (
-            str(m_e.get("preview_b_path") or ""),
-            str(m_e.get("preview_f_path") or ""),
-        )
-        m_e["raw_front_path"], m_e["raw_back_path"] = (
-            str(m_e.get("raw_back_path") or ""),
-            str(m_e.get("raw_front_path") or ""),
-        )
-        m_e["deferred_front_file"], m_e["deferred_back_file"] = (
-            str(m_e.get("deferred_back_file") or ""),
-            str(m_e.get("deferred_front_file") or ""),
-        )
-        m_e["front_rotation_cw"], m_e["back_rotation_cw"] = (
-            int(m_e.get("back_rotation_cw") or 0) % 360,
-            int(m_e.get("front_rotation_cw") or 0) % 360,
-        )
-        m_e["pending_rename"] = True
+            if not m_item.get("deferred_front_file") and f_fn_i:
+                m_item["deferred_front_file"] = f_fn_i
+            if not m_item.get("deferred_back_file") and b_fn_i:
+                m_item["deferred_back_file"] = b_fn_i
+
+            m_item["is_fb_swapped"] = not bool(m_item.get("is_fb_swapped", False))
+            m_item["fb_swap_reason"] = "guided_review_swap"
+            m_item["preview_f_path"], m_item["preview_b_path"] = (
+                str(m_item.get("preview_b_path") or ""),
+                str(m_item.get("preview_f_path") or ""),
+            )
+            m_item["raw_front_path"], m_item["raw_back_path"] = (
+                str(m_item.get("raw_back_path") or ""),
+                str(m_item.get("raw_front_path") or ""),
+            )
+            m_item["deferred_front_file"], m_item["deferred_back_file"] = (
+                str(m_item.get("deferred_back_file") or ""),
+                str(m_item.get("deferred_front_file") or ""),
+            )
+            m_item["front_rotation_cw"], m_item["back_rotation_cw"] = (
+                int(m_item.get("back_rotation_cw") or 0) % 360,
+                int(m_item.get("front_rotation_cw") or 0) % 360,
+            )
+            m_item["pending_rename"] = True
+            return m_item
+
+        m_e = _toggle_one_swap(target_row, sku)
+        stack_swapped_skus.append(sku)
+
+        if apply_to_stack:
+            sid = str(target_row.get("Stack_ID") or m_e.get("stack_id") or "").strip()
+            if sid:
+                for mr in rows:
+                    m_sku = str(mr.get("SKU") or "").strip()
+                    if not m_sku or m_sku == sku:
+                        continue
+                    m_sid = str(mr.get("Stack_ID") or (items_meta.get(m_sku) or {}).get("stack_id") or "").strip()
+                    if m_sid == sid:
+                        _toggle_one_swap(mr, m_sku)
+                        stack_swapped_skus.append(m_sku)
+
         save_batch_items_metadata(b_dir, items_meta)
 
-    del m_entry_swapped
     b_enc = _url_quote(b_name, safe="")
     s_enc = _url_quote(sku, safe="")
     front_url = f"/api/batches/card-image?batch={b_enc}&sku={s_enc}&side=F"
@@ -1505,6 +1795,7 @@ def swap_batch_card_front_back(
         "preview_b_path": m_e.get("preview_b_path", ""),
         "frontPreviewUrl": front_url,
         "backPreviewUrl": back_url,
+        "stackSwappedSkus": stack_swapped_skus,
         "card": hydrate_card_dict(target_row, b_name, m_e),
     }
 
@@ -4234,3 +4525,1630 @@ def cardsight_identify_batch_skus(
         "updated_skus": updated_skus,
         "propagated_member_skus": propagated_members,
     }
+
+
+# ==============================================================================
+# v0.28.0-beta.2 — <5ms SET LIBRARY PARALLEL PREVIEW & <15ms FAST DEEP-DIVE SAVE
+# ==============================================================================
+_SET_LIB_ROOT_MAP_LOCK = threading.Lock()
+_SET_LIB_ROOT_MAP_CACHE: dict[tuple[str, int], dict[str, Path]] = {}
+
+_SET_LIB_PARALLEL_IDX_LOCK = threading.Lock()
+_SET_LIB_PARALLEL_IDX_CACHE: dict[tuple[str, int], list[dict[str, Any]]] = {}
+
+_IMG_PIXEL_AREA_LOCK = threading.Lock()
+_IMG_PIXEL_AREA_CACHE: dict[tuple[str, int, int], int] = {}
+
+_LEGACY_TEMPLATE_FILENAME_RE = re.compile(
+    r"^(.+?)_\[([^\]]+)\]_#?([^_\[\]]+)_(.+?)(?:_\[([^\]]+)\])?_([FBC])\.(?:jpe?g|png|webp)$",
+    re.IGNORECASE,
+)
+
+
+def _resolve_live_reference_templates_dir(explicit_dir: Optional[Path | str] = None) -> Path:
+    """Dynamically resolves `Reference_Library` respecting `%TEMP%` monkeypatches and env vars."""
+    if explicit_dir is not None:
+        return Path(explicit_dir)
+    import sys as _sys
+    import Core.config as _cfg_rt
+
+    init_sl = Path(getattr(_cfg_rt, "_INITIAL_SET_LIBRARY_ROOT", _cfg_rt.SET_LIBRARY_ROOT))
+    orig_ref = init_sl / "Reference_Library"
+
+    cfg_ref = Path(getattr(_cfg_rt, "REFERENCE_TEMPLATES_DIR", orig_ref))
+    if cfg_ref != orig_ref:
+        return cfg_ref
+
+    hub_mod = _sys.modules.get("launch_tabulas_hub")
+    if hub_mod is not None:
+        for attr_nm in ("REFERENCE_TEMPLATES_DIR", "SET_LIBRARY_DIR"):
+            cand = getattr(hub_mod, attr_nm, None)
+            if cand is not None and Path(cand) != orig_ref:
+                return Path(cand)
+
+    live_sl = _cfg_rt.get_live_set_library_root()
+    if live_sl != init_sl:
+        return live_sl / "Reference_Library"
+    return cfg_ref
+
+
+def _parse_set_library_filename_any(fname: str) -> Optional[dict[str, Any]]:
+    parsed = parse_unified_card_filename(fname)
+    if parsed:
+        return parsed
+    m = _LEGACY_TEMPLATE_FILENAME_RE.match(fname)
+    if not m:
+        return None
+    s_raw, sub_raw, cn_raw, p_raw, id_raw, side_raw = m.groups()
+    id_s = str(id_raw or "")
+    is_tmpl = id_s.upper().startswith("TCDB")
+    return {
+        "set": s_raw.replace("_", " ").strip(),
+        "subset": sub_raw.replace("_", " ").strip() or "Base",
+        "card_number": cn_raw.lstrip("#").strip(),
+        "player": p_raw.replace("_", " ").strip(),
+        "id_tag": id_s,
+        "is_template": is_tmpl,
+        "cid": normalize_numeric_tcdb_cid(id_s) if is_tmpl else "",
+        "sku": "" if is_tmpl else id_s,
+        "side": side_raw.upper(),
+    }
+
+
+def _resolve_set_library_subdir_cached(base_dir: Path, set_clean: str) -> Optional[Path]:
+    """Resolves `<Reference_Library>/<Set>` in `<0.2ms` via direct stat + mtime-cached flat scandir (zero `rglob`)."""
+    for direct_name in (sanitize_filename_part(set_clean), set_clean):
+        if direct_name:
+            cand = base_dir / direct_name
+            if cand.is_dir():
+                return cand
+
+    try:
+        root_mtime = int(base_dir.stat().st_mtime_ns)
+    except OSError:
+        return None
+
+    root_key = (os.path.normcase(str(base_dir.resolve())), root_mtime)
+    with _SET_LIB_ROOT_MAP_LOCK:
+        dir_map = _SET_LIB_ROOT_MAP_CACHE.get(root_key)
+
+    if dir_map is None:
+        built: dict[str, Path] = {}
+        try:
+            with os.scandir(base_dir) as it:
+                for ent in it:
+                    if not ent.is_dir():
+                        continue
+                    nm_low = ent.name.lower()
+                    if nm_low in ("logs", "reports", ".verified_backups") or nm_low.startswith("."):
+                        continue
+                    sk = canonical_set_key(ent.name.replace("_", " "))
+                    if sk and sk not in built:
+                        built[sk] = Path(ent.path)
+        except OSError:
+            return None
+        with _SET_LIB_ROOT_MAP_LOCK:
+            stale_keys = [k for k in _SET_LIB_ROOT_MAP_CACHE if k[0] == root_key[0] and k != root_key]
+            for sk_del in stale_keys:
+                _SET_LIB_ROOT_MAP_CACHE.pop(sk_del, None)
+            _SET_LIB_ROOT_MAP_CACHE[root_key] = built
+        dir_map = built
+
+    return dir_map.get(canonical_set_key(set_clean))
+
+
+def _index_set_library_folder_for_preview(base_dir: Path, s_dir: Path) -> list[dict[str, Any]]:
+    """Builds/returns an mtime-cached in-memory file index for `s_dir` (zero `rglob`)."""
+    try:
+        st_dir = s_dir.stat()
+        mt_ns = int(st_dir.st_mtime_ns)
+    except OSError:
+        return []
+
+    ck = (os.path.normcase(str(s_dir.resolve())), mt_ns)
+    with _SET_LIB_PARALLEL_IDX_LOCK:
+        cached = _SET_LIB_PARALLEL_IDX_CACHE.get(ck)
+        if cached is not None:
+            return cached
+
+    rel_prefix = s_dir.relative_to(base_dir).as_posix()
+    entries: list[dict[str, Any]] = []
+    valid_exts = {".jpg", ".jpeg", ".png", ".webp"}
+    try:
+        with os.scandir(s_dir) as it:
+            for ent in it:
+                if not ent.is_file():
+                    continue
+                fname = ent.name
+                suf = os.path.splitext(fname)[1].lower()
+                if suf not in valid_exts:
+                    continue
+                parsed = _parse_set_library_filename_any(fname)
+                if not parsed:
+                    continue
+                side_c = str(parsed.get("side") or "").upper()
+                if side_c not in ("F", "B"):
+                    continue
+                try:
+                    st_f = ent.stat()
+                    b_size = int(st_f.st_size)
+                    f_mtime = int(st_f.st_mtime_ns)
+                except OSError:
+                    b_size = 0
+                    f_mtime = 0
+                cnum_s = str(parsed.get("card_number") or "").lstrip("#").strip()
+                entries.append(
+                    {
+                        "abs_path": ent.path,
+                        "rel_posix": f"{rel_prefix}/{fname}" if rel_prefix and rel_prefix != "." else fname,
+                        "name": fname,
+                        "subset": str(parsed.get("subset") or "Base"),
+                        "card_number": cnum_s,
+                        "cnum_norm": norm(cnum_s),
+                        "side": side_c,
+                        "byte_size": b_size,
+                        "mtime_ns": f_mtime,
+                    }
+                )
+    except OSError:
+        return []
+
+    entries.sort(key=lambda e: e["name"])
+    with _SET_LIB_PARALLEL_IDX_LOCK:
+        stale = [k for k in _SET_LIB_PARALLEL_IDX_CACHE if k[0] == ck[0] and k != ck]
+        for sk_del in stale:
+            _SET_LIB_PARALLEL_IDX_CACHE.pop(sk_del, None)
+        if len(_SET_LIB_PARALLEL_IDX_CACHE) > 256:
+            _SET_LIB_PARALLEL_IDX_CACHE.clear()
+        _SET_LIB_PARALLEL_IDX_CACHE[ck] = entries
+    return entries
+
+
+def _get_cached_image_pixel_area(abs_path: str, mtime_ns: int, byte_size: int) -> int:
+    key = (abs_path, mtime_ns, byte_size)
+    with _IMG_PIXEL_AREA_LOCK:
+        hit = _IMG_PIXEL_AREA_CACHE.get(key)
+    if hit is not None:
+        return hit
+    area = 0
+    try:
+        from PIL import Image
+
+        with Image.open(abs_path) as im:
+            area = int(im.width) * int(im.height)
+    except Exception:
+        area = 0
+    with _IMG_PIXEL_AREA_LOCK:
+        if len(_IMG_PIXEL_AREA_CACHE) > 4096:
+            _IMG_PIXEL_AREA_CACHE.clear()
+        _IMG_PIXEL_AREA_CACHE[key] = area
+    return area
+
+
+def resolve_parallel_preview(
+    set_name: str,
+    card_number: str = "",
+    subset_parallel: str = "Base",
+    *,
+    reference_templates_dir: Optional[Path | str] = None,
+) -> dict[str, Any]:
+    """
+    `GET /api/templates/parallel-preview`:
+      - `<5ms` mtime-cached Set Library directory/file index (ZERO `rglob`!).
+      - Matches exact `(Set, Subset_Parallel, Card_Number)` `_F`/`_B` first (prefix-tolerant on
+        42-char truncated `[Subset]` filenames via `subset_matches_truncated_prefix`).
+      - Falls back to the highest-resolution (largest pixel area / byte size) downloaded sibling `_F`
+        image in the same `(Set, Subset_Parallel)` marked `exact_card_match=False`,
+        `sample_label="Set Parallel Sample (#<SiblingCardNum>)"`.
+    """
+    from Core.scope_filters import subset_matches_truncated_prefix
+
+    empty_out = {
+        "ok": True,
+        "found": False,
+        "exact_card_match": False,
+        "front_url": "",
+        "back_url": "",
+        "sample_label": "",
+    }
+    set_clean = normalize_set_name(str(set_name or "").strip())
+    if not set_clean:
+        return empty_out
+
+    base_dir = _resolve_live_reference_templates_dir(reference_templates_dir)
+    if not base_dir.is_dir():
+        return empty_out
+
+    s_dir = _resolve_set_library_subdir_cached(base_dir, set_clean)
+    if s_dir is None or not s_dir.is_dir():
+        return empty_out
+
+    entries = _index_set_library_folder_for_preview(base_dir, s_dir)
+    if not entries:
+        return empty_out
+
+    target_sub = str(subset_parallel or "Base").strip() or "Base"
+    target_cnum_norm = norm(str(card_number or "").strip().lstrip("#"))
+
+    exact_fronts: list[dict[str, Any]] = []
+    exact_backs: list[dict[str, Any]] = []
+    sibling_fronts: list[dict[str, Any]] = []
+    sibling_backs_by_cn: dict[str, list[dict[str, Any]]] = {}
+
+    for item in entries:
+        if not subset_matches_truncated_prefix(item["subset"], target_sub, set_clean):
+            continue
+        cn_n = item["cnum_norm"]
+        side_c = item["side"]
+        if target_cnum_norm and cn_n == target_cnum_norm:
+            if side_c == "F":
+                exact_fronts.append(item)
+            elif side_c == "B":
+                exact_backs.append(item)
+        else:
+            if side_c == "F":
+                sibling_fronts.append(item)
+            elif side_c == "B" and cn_n:
+                sibling_backs_by_cn.setdefault(cn_n, []).append(item)
+
+    def _rank_key(it: dict[str, Any], *, check_pixels: bool) -> tuple[int, int]:
+        px = (
+            _get_cached_image_pixel_area(it["abs_path"], it["mtime_ns"], it["byte_size"])
+            if check_pixels
+            else 0
+        )
+        return (px, int(it["byte_size"]))
+
+    def _to_template_url(rel_posix: str) -> str:
+        if not rel_posix:
+            return ""
+        return "/static/templates/" + _url_quote(rel_posix, safe="/")
+
+    if exact_fronts:
+        use_px = len(exact_fronts) > 1
+        best_f = max(exact_fronts, key=lambda it: _rank_key(it, check_pixels=use_px))
+        best_b = (
+            max(exact_backs, key=lambda it: _rank_key(it, check_pixels=(len(exact_backs) > 1)))
+            if exact_backs
+            else None
+        )
+        return {
+            "ok": True,
+            "found": True,
+            "exact_card_match": True,
+            "front_url": _to_template_url(best_f["rel_posix"]),
+            "back_url": _to_template_url(best_b["rel_posix"]) if best_b is not None else "",
+            "sample_label": "Exact Card Ref",
+        }
+
+    if sibling_fronts:
+        use_px_sib = len(sibling_fronts) > 1
+        best_sib_f = max(sibling_fronts, key=lambda it: _rank_key(it, check_pixels=use_px_sib))
+        sib_cn_norm = best_sib_f["cnum_norm"]
+        sib_backs = sibling_backs_by_cn.get(sib_cn_norm) or []
+        best_sib_b = (
+            max(sib_backs, key=lambda it: _rank_key(it, check_pixels=(len(sib_backs) > 1)))
+            if sib_backs
+            else None
+        )
+        sib_label_num = str(best_sib_f.get("card_number") or "").lstrip("#").strip() or "?"
+        return {
+            "ok": True,
+            "found": True,
+            "exact_card_match": False,
+            "front_url": _to_template_url(best_sib_f["rel_posix"]),
+            "back_url": _to_template_url(best_sib_b["rel_posix"]) if best_sib_b is not None else "",
+            "sample_label": f"Set Parallel Sample (#{sib_label_num})",
+        }
+
+    return empty_out
+
+
+# ------------------------------------------------------------------------------
+# Instant `<15ms` Deep-Dive Save + Per-SKU Background Geometry Regrade Engine
+# ------------------------------------------------------------------------------
+_INV_FAST_MEM_LOCK = threading.Lock()
+_INV_FAST_MEM_CACHE: dict[str, tuple[int, int, list[str], list[dict[str, str]], dict[str, int]]] = {}
+
+_DIAG_FAST_MEM_LOCK = threading.Lock()
+_DIAG_FAST_MEM_CACHE: dict[str, tuple[int, int, dict[str, Any]]] = {}
+
+_DEEP_DIVE_TASKS_GUARD = threading.Lock()
+_DEEP_DIVE_SKU_LOCKS: dict[str, threading.RLock] = {}
+_ACTIVE_DEEP_DIVE_THREADS: set[threading.Thread] = set()
+_DEEP_DIVE_IDLE_COND = threading.Condition(_DEEP_DIVE_TASKS_GUARD)
+
+
+def _get_deep_dive_sku_lock(lock_key: str) -> threading.RLock:
+    with _DEEP_DIVE_TASKS_GUARD:
+        lk = _DEEP_DIVE_SKU_LOCKS.get(lock_key)
+        if lk is None:
+            lk = threading.RLock()
+            _DEEP_DIVE_SKU_LOCKS[lock_key] = lk
+        return lk
+
+
+def wait_for_async_deep_dive_tasks(timeout: float = 5.0) -> bool:
+    """Blocks up to `timeout` seconds until all background Deep-Dive geometry/regrade threads finish."""
+    deadline = time.monotonic() + max(0.05, float(timeout))
+    with _DEEP_DIVE_IDLE_COND:
+        while True:
+            alive = {t for t in _ACTIVE_DEEP_DIVE_THREADS if t.is_alive()}
+            _ACTIVE_DEEP_DIVE_THREADS.intersection_update(alive)
+            if not _ACTIVE_DEEP_DIVE_THREADS:
+                return True
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                return False
+            _DEEP_DIVE_IDLE_COND.wait(timeout=min(0.1, rem))
+
+
+def _resolve_live_inventory_csv_path() -> Path:
+    import sys as _sys
+    import Core.config as _cfg_iv
+
+    init_base = Path(getattr(_cfg_iv, "_INITIAL_BASE_DIR", _cfg_iv.BASE_DIR))
+    orig_inv = init_base / "Data" / "Inventory_Management" / "Inventory.csv"
+    cfg_inv = Path(getattr(_cfg_iv, "INVENTORY_FILE", orig_inv))
+    if cfg_inv != orig_inv:
+        return cfg_inv
+    for mod_nm in ("Core.database", "launch_tabulas_hub"):
+        m = _sys.modules.get(mod_nm)
+        cand = getattr(m, "INVENTORY_FILE", None) if m is not None else None
+        if cand is not None and Path(cand) != orig_inv:
+            return Path(cand)
+    live_base = _cfg_iv.get_live_base_dir()
+    if live_base != init_base:
+        return live_base / "Data" / "Inventory_Management" / "Inventory.csv"
+    return cfg_inv
+
+
+def _resolve_live_reviewed_cards_dir() -> Path:
+    import sys as _sys
+    import Core.config as _cfg_rc
+
+    init_sl = Path(getattr(_cfg_rc, "_INITIAL_SET_LIBRARY_ROOT", _cfg_rc.SET_LIBRARY_ROOT))
+    orig_rev = init_sl / "_My_Collection"
+    cfg_rev = Path(getattr(_cfg_rc, "REVIEWED_CARDS_DIR", orig_rev))
+    if cfg_rev != orig_rev:
+        return cfg_rev
+    for mod_nm in ("Core.database", "launch_tabulas_hub"):
+        m = _sys.modules.get(mod_nm)
+        cand = getattr(m, "REVIEWED_CARDS_DIR", None) if m is not None else None
+        if cand is not None and Path(cand) != orig_rev:
+            return Path(cand)
+    live_sl = _cfg_rc.get_live_set_library_root()
+    if live_sl != init_sl:
+        return live_sl / "_My_Collection"
+    return cfg_rev
+
+
+def _resolve_live_batches_root_dir() -> Path:
+    import sys as _sys
+    import Core.config as _cfg_bd
+
+    init_sl = Path(getattr(_cfg_bd, "_INITIAL_SET_LIBRARY_ROOT", _cfg_bd.SET_LIBRARY_ROOT))
+    orig_b = init_sl / "Unprocessed_Cards" / "Batches"
+    cfg_b = Path(getattr(_cfg_bd, "BATCHES_DIR", orig_b))
+    if cfg_b != orig_b:
+        return cfg_b
+    for mod_nm in ("launch_tabulas_hub", "Core.vision_grader"):
+        m = _sys.modules.get(mod_nm)
+        cand = getattr(m, "BATCHES_DIR", None) if m is not None else None
+        if cand is not None and Path(cand) != orig_b:
+            return Path(cand)
+    live_sl = _cfg_bd.get_live_set_library_root()
+    if live_sl != init_sl:
+        return live_sl / "Unprocessed_Cards" / "Batches"
+    return cfg_b
+
+
+def _resolve_live_diagnostics_dir() -> Path:
+    import sys as _sys
+    import Core.config as _cfg_dd
+
+    init_base = Path(getattr(_cfg_dd, "_INITIAL_BASE_DIR", _cfg_dd.BASE_DIR))
+    orig_diag = init_base / "Cache" / "Grading_Diagnostics"
+    vg_mod = _sys.modules.get("Core.vision_grader")
+    if vg_mod is not None:
+        vg_d = getattr(vg_mod, "CACHE_GRADING_DIAGNOSTICS_DIR", None)
+        if vg_d is not None and Path(vg_d) != orig_diag:
+            return Path(vg_d)
+    live_base = _cfg_dd.get_live_base_dir()
+    return live_base / "Cache" / "Grading_Diagnostics"
+
+
+def _compute_live_diagnostics_path(
+    sku: str,
+    target_type: str = "inventory",
+    batch_name: str = "",
+    front_file: str = "",
+) -> Path:
+    diag_dir = _resolve_live_diagnostics_dir()
+    if not diag_dir.is_dir():
+        diag_dir.mkdir(parents=True, exist_ok=True)
+    sku_clean = sanitize_filename_part(str(sku or "").strip())
+    if str(target_type).lower() == "batch":
+        b_clean = sanitize_filename_part(str(batch_name or "batch").strip())
+        stem_clean = sanitize_filename_part(Path(str(front_file or "")).stem) if front_file else ""
+        key_part = sku_clean or stem_clean or "card"
+        if not sku_clean or stem_clean:
+            fname = f"batch_{b_clean}_{stem_clean or key_part}.json"
+        else:
+            fname = f"batch_{b_clean}_{key_part}.json"
+        return diag_dir / fname
+    return diag_dir / f"{sku_clean or 'unknown_sku'}.json"
+
+
+def _read_inventory_csv_fast(inv_path: Path) -> tuple[list[str], list[dict[str, str]], dict[str, int]]:
+    key = os.path.normcase(os.path.abspath(str(inv_path)))
+    try:
+        st = inv_path.stat()
+    except OSError:
+        return [], [], {}
+    with _INV_FAST_MEM_LOCK:
+        cached = _INV_FAST_MEM_CACHE.get(key)
+        if cached is not None and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
+            return list(cached[2]), [dict(r) for r in cached[3]], dict(cached[4])
+
+    with open(inv_path, "r", encoding="utf-8-sig", newline="") as fh:
+        reader = csv.DictReader(fh)
+        fieldnames = list(reader.fieldnames or [])
+        rows = [{k: ("" if v is None else str(v)) for k, v in r.items() if k is not None} for r in reader]
+    idx_map = {str(r.get("SKU") or "").strip(): i for i, r in enumerate(rows) if str(r.get("SKU") or "").strip()}
+    with _INV_FAST_MEM_LOCK:
+        if len(_INV_FAST_MEM_CACHE) > 16:
+            _INV_FAST_MEM_CACHE.clear()
+        _INV_FAST_MEM_CACHE[key] = (
+            int(st.st_mtime_ns),
+            int(st.st_size),
+            list(fieldnames),
+            [dict(r) for r in rows],
+            dict(idx_map),
+        )
+    return fieldnames, rows, idx_map
+
+
+def _write_inventory_csv_fast(
+    inv_path: Path,
+    fieldnames: list[str],
+    rows: list[dict[str, Any]],
+    idx_map: dict[str, int],
+) -> None:
+    buf = io.StringIO()
+    writer = csv.DictWriter(buf, fieldnames=fieldnames, extrasaction="ignore")
+    writer.writeheader()
+    writer.writerows(rows)
+    data = buf.getvalue().encode("utf-8-sig")
+    _fast_locked_write_bytes(inv_path, data)
+    try:
+        st = inv_path.stat()
+        key = os.path.normcase(os.path.abspath(str(inv_path)))
+        with _INV_FAST_MEM_LOCK:
+            _INV_FAST_MEM_CACHE[key] = (
+                int(st.st_mtime_ns),
+                int(st.st_size),
+                list(fieldnames),
+                [{k: ("" if v is None else str(v)) for k, v in r.items() if k in fieldnames} for r in rows],
+                dict(idx_map),
+            )
+    except OSError:
+        pass
+
+
+def _load_diag_fast(diag_path: Path) -> Optional[dict[str, Any]]:
+    key = os.path.normcase(os.path.abspath(str(diag_path)))
+    try:
+        st = diag_path.stat()
+    except OSError:
+        return None
+    with _DIAG_FAST_MEM_LOCK:
+        cached = _DIAG_FAST_MEM_CACHE.get(key)
+        if cached is not None and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
+            return json.loads(json.dumps(cached[2]))
+    try:
+        raw = json.loads(diag_path.read_text(encoding="utf-8-sig"))
+        if isinstance(raw, dict):
+            with _DIAG_FAST_MEM_LOCK:
+                if len(_DIAG_FAST_MEM_CACHE) > 256:
+                    _DIAG_FAST_MEM_CACHE.clear()
+                _DIAG_FAST_MEM_CACHE[key] = (int(st.st_mtime_ns), int(st.st_size), raw)
+            return json.loads(json.dumps(raw))
+    except Exception:
+        pass
+    return None
+
+
+def _save_diag_fast(diag_path: Path, data: dict[str, Any]) -> None:
+    if not diag_path.parent.is_dir():
+        diag_path.parent.mkdir(parents=True, exist_ok=True)
+    raw_bytes = json.dumps(data, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    _fast_locked_write_bytes(diag_path, raw_bytes)
+    try:
+        st = diag_path.stat()
+        key = os.path.normcase(os.path.abspath(str(diag_path)))
+        with _DIAG_FAST_MEM_LOCK:
+            _DIAG_FAST_MEM_CACHE[key] = (int(st.st_mtime_ns), int(st.st_size), json.loads(raw_bytes.decode("utf-8")))
+    except OSError:
+        pass
+
+
+_INV_IMG_LOC_LOCK = threading.Lock()
+_INV_IMG_LOC_CACHE: dict[tuple[str, str, str, str, str], tuple[Optional[Path], Optional[Path], Optional[Path]]] = {}
+
+
+def _locate_inventory_images_fast(row: dict[str, str], sku: str) -> tuple[Optional[Path], Optional[Path], Optional[Path]]:
+    rev_root = _resolve_live_reviewed_cards_dir()
+    set_nm = str(row.get("Set") or "").strip()
+    f_fn = str(row.get("Front_File") or "").strip()
+    b_fn = str(row.get("Back_File") or "").strip()
+    c_fn = str(row.get("Corners_File") or "").strip()
+    ck = (os.path.normcase(str(rev_root)), sku, f_fn, b_fn, c_fn)
+    with _INV_IMG_LOC_LOCK:
+        hit = _INV_IMG_LOC_CACHE.get(ck)
+    if hit is not None:
+        h_f, h_b, h_c = hit
+        if h_f is not None and h_f.is_file():
+            return h_f, h_b, h_c
+
+    cand_dirs: list[Path] = []
+    if set_nm:
+        for d_nm in (sanitize_filename_part(set_nm), set_nm):
+            if d_nm:
+                d_p = rev_root / d_nm
+                if d_p.is_dir() and d_p not in cand_dirs:
+                    cand_dirs.append(d_p)
+    if rev_root.is_dir():
+        cand_dirs.append(rev_root)
+
+    f_p: Optional[Path] = None
+    b_p: Optional[Path] = None
+    c_p: Optional[Path] = None
+    for d_c in cand_dirs:
+        if f_p is None and f_fn and (d_c / f_fn).is_file():
+            f_p = d_c / f_fn
+        if b_p is None and b_fn and (d_c / b_fn).is_file():
+            b_p = d_c / b_fn
+        if c_p is None and c_fn and (d_c / c_fn).is_file():
+            c_p = d_c / c_fn
+    if f_p is None and sku and cand_dirs:
+        sku_tag = f"[{sku}]"
+        for d_c in cand_dirs:
+            try:
+                with os.scandir(d_c) as it:
+                    for ent in it:
+                        if not ent.is_file() or sku_tag not in ent.name:
+                            continue
+                        up_n = ent.name.upper()
+                        if "_F." in up_n and f_p is None:
+                            f_p = Path(ent.path)
+                        elif "_B." in up_n and b_p is None:
+                            b_p = Path(ent.path)
+                        elif "_C." in up_n and c_p is None:
+                            c_p = Path(ent.path)
+            except OSError:
+                continue
+            if f_p is not None:
+                break
+    with _INV_IMG_LOC_LOCK:
+        if len(_INV_IMG_LOC_CACHE) > 2048:
+            _INV_IMG_LOC_CACHE.clear()
+        _INV_IMG_LOC_CACHE[ck] = (f_p, b_p, c_p)
+    return f_p, b_p, c_p
+
+
+def _fast_image_wh(img_p: Optional[Path], fallback: tuple[int, int] = (1000, 1400)) -> tuple[int, int]:
+    if img_p is None or not img_p.is_file():
+        return fallback
+    try:
+        from PIL import Image
+
+        with Image.open(img_p) as im:
+            return max(1, int(im.width)), max(1, int(im.height))
+    except Exception:
+        return fallback
+
+
+def _coerce_norm_xywh_box(
+    raw_box: Any,
+    *,
+    is_xyxy_hint: bool = False,
+    iw: int = 1000,
+    ih: int = 1400,
+) -> Optional[list[float]]:
+    if raw_box is None:
+        return None
+    if isinstance(raw_box, dict):
+        if "w" in raw_box or "width" in raw_box:
+            vals = [
+                float(raw_box.get("x", 0.0)),
+                float(raw_box.get("y", 0.0)),
+                float(raw_box.get("w", raw_box.get("width", 1.0))),
+                float(raw_box.get("h", raw_box.get("height", 1.0))),
+            ]
+            is_xyxy_hint = False
+        elif all(k in raw_box for k in ("x1", "y1", "x2", "y2")):
+            vals = [float(raw_box["x1"]), float(raw_box["y1"]), float(raw_box["x2"]), float(raw_box["y2"])]
+            is_xyxy_hint = True
+        else:
+            return None
+    elif isinstance(raw_box, (list, tuple)) and len(raw_box) == 4:
+        try:
+            vals = [float(v) for v in raw_box]
+        except Exception:
+            return None
+    else:
+        return None
+
+    # Convert pixel coordinates (> 1.5) to normalized [0..1]
+    if max(abs(v) for v in vals) > 1.5:
+        a, b, c, d = vals
+        if is_xyxy_hint or (c > a and d > b and ((a + c) > iw + 1.0 or (b + d) > ih + 1.0)):
+            x, y, w, h = a / iw, b / ih, (c - a) / iw, (d - b) / ih
+        else:
+            x, y, w, h = a / iw, b / ih, c / iw, d / ih
+    elif is_xyxy_hint:
+        x1, y1, x2, y2 = vals
+        x, y, w, h = x1, y1, x2 - x1, y2 - y1
+    else:
+        x, y, w, h = vals
+
+    x = float(max(0.0, min(0.96, x)))
+    y = float(max(0.0, min(0.96, y)))
+    w = float(max(0.02, min(1.0 - x, w)))
+    h = float(max(0.02, min(1.0 - y, h)))
+    return [round(x, 4), round(y, 4), round(w, 4), round(h, 4)]
+
+
+def _compute_fast_centering_metrics(
+    outer_xywh: Sequence[float],
+    inner_xywh: Sequence[float],
+) -> dict[str, Any]:
+    from Core.centering_calibration import _centering_subgrade
+
+    ox, oy, ow, oh = [float(v) for v in outer_xywh]
+    ix, iy, iw, ih = [float(v) for v in inner_xywh]
+    dl = max(0.001, ix - ox)
+    dr = max(0.001, (ox + ow) - (ix + iw))
+    dt = max(0.001, iy - oy)
+    db = max(0.001, (oy + oh) - (iy + ih))
+
+    lr_l = int(max(15, min(85, round(100.0 * dl / max(1e-6, dl + dr)))))
+    lr_r = 100 - lr_l
+    tb_t = int(max(15, min(85, round(100.0 * dt / max(1e-6, dt + db)))))
+    tb_b = 100 - tb_t
+    sub_c = float(_centering_subgrade(lr_l, lr_r, tb_t, tb_b))
+
+    return {
+        "outer_card_rect": [round(ox, 4), round(oy, 4), round(ow, 4), round(oh, 4)],
+        "inner_frame_rect": [round(ix, 4), round(iy, 4), round(iw, 4), round(ih, 4)],
+        "inner_design_rect": [round(ix, 4), round(iy, 4), round(iw, 4), round(ih, 4)],
+        "lr_left": lr_l,
+        "lr_right": lr_r,
+        "tb_top": tb_t,
+        "tb_bottom": tb_b,
+        "left_pct": lr_l,
+        "right_pct": lr_r,
+        "top_pct": tb_t,
+        "bottom_pct": tb_b,
+        "lr_ratio": [lr_l, lr_r],
+        "tb_ratio": [tb_t, tb_b],
+        "lr": f"{lr_l}/{lr_r}",
+        "tb": f"{tb_t}/{tb_b}",
+        "lr_text": f"{lr_l}/{lr_r}",
+        "tb_text": f"{tb_t}/{tb_b}",
+        "sub_centering": sub_c,
+        "centering_subgrade": sub_c,
+    }
+
+
+def _clean_corners_fast(raw_c: Any) -> Optional[dict[str, list[float]]]:
+    if not isinstance(raw_c, dict):
+        return None
+    out: dict[str, list[float]] = {}
+    for k in ("tl", "tr", "bl", "br"):
+        pt = raw_c.get(k)
+        if isinstance(pt, dict) and "x" in pt and "y" in pt:
+            out[k] = [round(float(pt["x"]), 4), round(float(pt["y"]), 4)]
+        elif isinstance(pt, (list, tuple)) and len(pt) >= 2:
+            out[k] = [round(float(pt[0]), 4), round(float(pt[1]), 4)]
+        else:
+            return None
+    return out
+
+
+def _corners_differ(c_a: Optional[dict[str, list[float]]], c_b: Optional[dict[str, list[float]]], tol: float = 1.5e-3) -> bool:
+    if c_a is None or c_b is None:
+        return (c_a is not None) != (c_b is not None)
+    for k in ("tl", "tr", "bl", "br"):
+        pa = c_a.get(k)
+        pb = c_b.get(k)
+        if not pa or not pb or len(pa) < 2 or len(pb) < 2:
+            return True
+        if abs(float(pa[0]) - float(pb[0])) > tol or abs(float(pa[1]) - float(pb[1])) > tol:
+            return True
+    return False
+
+
+def _corners_are_non_rectangular(c: dict[str, list[float]], tol: float = 2.0e-3) -> bool:
+    return (
+        abs(c["tl"][0] - c["bl"][0]) > tol
+        or abs(c["tr"][0] - c["br"][0]) > tol
+        or abs(c["tl"][1] - c["tr"][1]) > tol
+        or abs(c["bl"][1] - c["br"][1]) > tol
+    )
+
+
+def _format_grade_str(val: float) -> str:
+    if abs(val - round(val)) < 1e-6:
+        return str(int(round(val)))
+    return f"{val:.1f}"
+
+
+def _recompute_fast_grades_from_diag(diag: dict[str, Any], row: dict[str, str]) -> dict[str, str]:
+    cent = diag.get("centering") or {}
+    f_c = cent.get("front") or {}
+    b_c = cent.get("back") or {}
+    sub_cent = float(f_c.get("sub_centering", 10.0))
+    b_worst = max(
+        int(b_c.get("lr_left", 50)),
+        int(b_c.get("lr_right", 50)),
+        int(b_c.get("tb_top", 50)),
+        int(b_c.get("tb_bottom", 50)),
+    )
+    if b_worst > 80 and sub_cent > 8.5:
+        sub_cent = 8.5
+    elif b_worst > 75 and sub_cent > 9.0:
+        sub_cent = 9.0
+
+    def _sub_or(col: str, key: str, default: float = 9.5) -> float:
+        subgrades_d = diag.get("subgrades") if isinstance(diag.get("subgrades"), dict) else {}
+        if key in subgrades_d and subgrades_d[key] is not None:
+            try:
+                return float(subgrades_d[key])
+            except Exception:
+                pass
+        raw_s = str(row.get(col) or "").strip()
+        if raw_s:
+            try:
+                return float(raw_s)
+            except Exception:
+                pass
+        return default
+
+    sub_corn = _sub_or("Sub_Corners", "corners", 9.5)
+    sub_edge = _sub_or("Sub_Edges", "edges", 9.5)
+    sub_surf = _sub_or("Sub_Surface", "surface", 9.5)
+
+    ov = diag.get("overrides") if isinstance(diag.get("overrides"), dict) else {}
+    sub_ov = ov.get("subgrade_overrides") if isinstance(ov.get("subgrade_overrides"), dict) else {}
+    if sub_ov.get("centering") is not None:
+        sub_cent = float(sub_ov["centering"])
+    if sub_ov.get("corners") is not None:
+        sub_corn = float(sub_ov["corners"])
+    if sub_ov.get("edges") is not None:
+        sub_edge = float(sub_ov["edges"])
+    if sub_ov.get("surface") is not None:
+        sub_surf = float(sub_ov["surface"])
+
+    subs_sorted = sorted([sub_cent, sub_corn, sub_edge, sub_surf])
+    min_sub = subs_sorted[0]
+    avg_sub = sum(subs_sorted) / 4.0
+    raw_bgs = min(avg_sub, min_sub + 1.0)
+    est_bgs = max(1.0, min(10.0, round(raw_bgs * 2.0) / 2.0))
+    if est_bgs >= 9.5 and sub_cent >= 9.5 and min_sub >= 9.0:
+        est_psa = 10.0
+    elif est_bgs >= 9.0:
+        est_psa = 9.0
+    else:
+        est_psa = est_bgs
+
+    active_defs = diag.get("confirmed_defects") or []
+    if len(active_defs) >= 1:
+        est_psa = min(est_psa, 9.0)
+        est_bgs = min(est_bgs, 9.5)
+    if len(active_defs) >= 3:
+        est_psa = min(est_psa, 8.0)
+        est_bgs = min(est_bgs, 8.5)
+
+    diag["subgrades"] = {
+        "centering": sub_cent,
+        "corners": sub_corn,
+        "edges": sub_edge,
+        "surface": sub_surf,
+    }
+    diag["est_psa"] = est_psa
+    diag["est_bgs"] = est_bgs
+    lr_str = str(f_c.get("lr") or f"{int(f_c.get('lr_left', 50))}/{int(f_c.get('lr_right', 50))}")
+    tb_str = str(f_c.get("tb") or f"{int(f_c.get('tb_top', 50))}/{int(f_c.get('tb_bottom', 50))}")
+    psa_str = _format_grade_str(est_psa)
+    bgs_str = f"{est_bgs:.1f}" if est_bgs < 10.0 else "10"
+    tier = "Gem Mint" if est_psa >= 10.0 else ("Mint" if est_psa >= 9.0 else ("NM-MT" if est_psa >= 8.0 else "NM"))
+    return {
+        "Centering_LR": lr_str,
+        "Centering_TB": tb_str,
+        "Sub_Centering": f"{sub_cent:.1f}",
+        "Sub_Corners": f"{sub_corn:.1f}",
+        "Sub_Edges": f"{sub_edge:.1f}",
+        "Sub_Surface": f"{sub_surf:.1f}",
+        "Est_PSA": psa_str,
+        "Est_BGS": bgs_str,
+        "Est_Grade": f"PSA {psa_str} ({tier})",
+    }
+
+
+def _baseline_diag_dict(
+    sku: str,
+    f_p: Optional[Path],
+    b_p: Optional[Path],
+    row: dict[str, str],
+) -> dict[str, Any]:
+    fw, fh = _fast_image_wh(f_p)
+    bw, bh = _fast_image_wh(b_p, fallback=(fw, fh))
+    base_f = _compute_fast_centering_metrics([0.05, 0.05, 0.90, 0.90], [0.10, 0.10, 0.80, 0.80])
+    base_b = _compute_fast_centering_metrics([0.05, 0.05, 0.90, 0.90], [0.10, 0.10, 0.80, 0.80])
+    base_f["corners"] = {"tl": [0.05, 0.05], "tr": [0.95, 0.05], "bl": [0.05, 0.95], "br": [0.95, 0.95]}
+    base_b["corners"] = {"tl": [0.05, 0.05], "tr": [0.95, 0.05], "bl": [0.05, 0.95], "br": [0.95, 0.95]}
+    return {
+        "sku": sku,
+        "centering": {"front": base_f, "back": base_b},
+        "transform_state": {
+            "front": {
+                "coarse_rot_deg": 0,
+                "straighten_deg": 0.0,
+                "crop_mode": "none",
+                "manual_crop_box_norm": None,
+                "expand_manual_border": True,
+            },
+            "back": {
+                "coarse_rot_deg": 0,
+                "straighten_deg": 0.0,
+                "crop_mode": "none",
+                "manual_crop_box_norm": None,
+                "expand_manual_border": True,
+            },
+        },
+        "overrides": {
+            "dismissed_defect_ids": [],
+            "manual_defects": [],
+            "sleeve_inset_pct": 0.0,
+            "light_border_mode": False,
+            "subgrade_overrides": {},
+            "manual_geometry": {},
+        },
+        "confirmed_defects": [],
+        "raw_confirmed_defects": [],
+        "_used_fallback_heuristics": True,
+        "_fallback_subgrades": {"corners": 9.5, "edges": 9.5, "surface": 9.5},
+        "source_images": {
+            "front_file": f_p.name if f_p is not None else str(row.get("Front_File") or ""),
+            "front_size": [fw, fh],
+            "back_file": b_p.name if b_p is not None else str(row.get("Back_File") or ""),
+            "back_size": [bw, bh],
+        },
+    }
+
+
+def _spawn_async_deep_dive_regrade_task(
+    *,
+    lock_key: str,
+    sku: str,
+    target_type: str,
+    batch_name: str,
+    session_id: Optional[str],
+    f_path: Optional[Path],
+    b_path: Optional[Path],
+    c_path: Optional[Path],
+    preview_dir: Optional[Path],
+    diag_path: Path,
+    sides_to_render: list[str],
+    transform_state: dict[str, dict[str, Any]],
+    cent_state: dict[str, dict[str, Any]],
+    card_size_hint: str,
+) -> None:
+    sku_lock = _get_deep_dive_sku_lock(lock_key)
+
+    def _worker() -> None:
+        try:
+            with sku_lock:
+                from PIL import Image
+                from Core.image_deskew import (
+                    ensure_deep_dive_session_snapshot,
+                    rect_xywh_to_xyxy,
+                    render_non_destructive_card_transform,
+                )
+                import Core.vision_grader as vg
+
+                if session_id:
+                    try:
+                        ensure_deep_dive_session_snapshot(
+                            session_id,
+                            sku,
+                            f_path,
+                            b_path,
+                            corner_path=c_path,
+                            diag_path=diag_path,
+                        )
+                    except Exception:
+                        pass
+
+                for s_k in sides_to_render:
+                    s_p = b_path if s_k == "back" else f_path
+                    if s_p is None or not s_p.is_file():
+                        continue
+                    ts_s = transform_state.get(s_k) or {}
+                    sc_s = cent_state.get(s_k) or {}
+                    o_rect = sc_s.get("outer_card_rect")
+                    o_norm = rect_xywh_to_xyxy(o_rect) if (isinstance(o_rect, list) and len(o_rect) == 4) else None
+                    try:
+                        render_non_destructive_card_transform(
+                            s_p,
+                            coarse_rot_deg=int(ts_s.get("coarse_rot_deg") or 0),
+                            straighten_deg=float(ts_s.get("straighten_deg") or 0.0),
+                            crop_mode=str(ts_s.get("crop_mode") or "none"),
+                            manual_crop_box_norm=ts_s.get("manual_crop_box_norm"),
+                            outer_card_rect_norm=o_norm,
+                            card_size=card_size_hint,
+                            expand_manual_border=bool(ts_s.get("expand_manual_border", True)),
+                            save_to_path=s_p,
+                        )
+                        vg.invalidate_image_caches(s_p)
+                    except Exception:
+                        pass
+
+                    # Refresh `.webp` preview inside `Batches/<batch>/_previews/` if batch target
+                    if preview_dir is not None and preview_dir.is_dir():
+                        side_code = "B" if s_k == "back" else "F"
+                        prev_webp = preview_dir / f"{sku}_{side_code}.webp"
+                        try:
+                            with Image.open(s_p) as pim:
+                                rgb_p = pim.convert("RGB")
+                                rgb_p.thumbnail((800, 800), Image.Resampling.LANCZOS)
+                                rgb_p.save(prev_webp, format="WEBP", quality=82)
+                        except Exception:
+                            pass
+
+                # Rebuild `_C.jpg` corner inspection sheet when both sides exist
+                eff_c_path = c_path
+                if eff_c_path is None and f_path is not None and f_path.is_file():
+                    stem_f = f_path.stem
+                    if stem_f.upper().endswith("_F"):
+                        eff_c_path = f_path.with_name(f"{stem_f[:-2]}_C.jpg")
+                if eff_c_path is not None and f_path is not None and f_path.is_file():
+                    eff_b = b_path if (b_path is not None and b_path.is_file()) else f_path
+                    try:
+                        def _norm_rect_to_px_box(rect_v: Any, im_obj: Any) -> Optional[tuple[int, int, int, int]]:
+                            if not (isinstance(rect_v, (list, tuple)) and len(rect_v) == 4):
+                                return None
+                            w_i, h_i = max(20, int(im_obj.width)), max(20, int(im_obj.height))
+                            rx, ry, rw, rh = [float(v) for v in rect_v]
+                            x1_p = max(0, min(w_i - 10, int(round(rx * w_i))))
+                            y1_p = max(0, min(h_i - 10, int(round(ry * h_i))))
+                            x2_p = max(x1_p + 10, min(w_i, int(round((rx + rw) * w_i))))
+                            y2_p = max(y1_p + 10, min(h_i, int(round((ry + rh) * h_i))))
+                            return (x1_p, y1_p, x2_p, y2_p)
+
+                        with Image.open(f_path) as fim_c:
+                            f_im_c = fim_c.convert("RGB")
+                        with Image.open(eff_b) as bim_c:
+                            b_im_c = bim_c.convert("RGB")
+                        f_bx = _norm_rect_to_px_box((cent_state.get("front") or {}).get("outer_card_rect"), f_im_c) or vg.detect_physical_card_box(f_im_c)
+                        b_bx = _norm_rect_to_px_box((cent_state.get("back") or {}).get("outer_card_rect"), b_im_c) or vg.detect_physical_card_box(b_im_c)
+                        c_im = vg.build_corners_inspection_sheet(f_im_c, b_im_c, front_box=f_bx, back_box=b_bx)
+                        tmp_c = eff_c_path.with_name(f".{eff_c_path.name}.{os.getpid()}.{threading.get_ident()}.tmp.jpg")
+                        c_im.save(tmp_c, format="JPEG", quality=92)
+                        os.replace(str(tmp_c), str(eff_c_path))
+                        vg.invalidate_image_caches(eff_c_path)
+                    except Exception:
+                        pass
+
+                # Refresh diagnostics & CSV grades while strictly preserving manual centering & overrides
+                cur_diag = _load_diag_fast(diag_path)
+                if isinstance(cur_diag, dict):
+                    fw_n, fh_n = _fast_image_wh(f_path)
+                    bw_n, bh_n = _fast_image_wh(b_path, fallback=(fw_n, fh_n))
+                    src_im = dict(cur_diag.get("source_images") or {})
+                    src_im["front_size"] = [fw_n, fh_n]
+                    src_im["back_size"] = [bw_n, bh_n]
+                    cur_diag["source_images"] = src_im
+                    try:
+                        csv_g, upd_d = vg.recompute_grades_from_diagnostics(cur_diag, overrides=cur_diag.get("overrides"))
+                        upd_d["centering_manual_override"] = bool(cur_diag.get("centering_manual_override", True))
+                    except Exception:
+                        upd_d = cur_diag
+                        csv_g = _recompute_fast_grades_from_diag(upd_d, {})
+                    _save_diag_fast(diag_path, upd_d)
+
+                    if target_type == "batch" and batch_name:
+                        b_dir = _resolve_live_batches_root_dir() / batch_name
+                        man_p = b_dir / "Batch_Inventory_Manifest.csv"
+                        if man_p.is_file():
+                            fns, rws = read_manifest_csv_rows(man_p)
+                            for gk in csv_g:
+                                if gk not in fns:
+                                    fns.append(gk)
+                            if eff_c_path is not None and eff_c_path.is_file() and "Corners_File" not in fns:
+                                fns.append("Corners_File")
+                            for rr in rws:
+                                if str(rr.get("SKU") or "").strip() == sku:
+                                    for gk, gv in csv_g.items():
+                                        rr[gk] = str(gv)
+                                    if eff_c_path is not None and eff_c_path.is_file():
+                                        rr["Corners_File"] = eff_c_path.name
+                                    break
+                            write_manifest_csv_rows(man_p, fns, rws)
+                    else:
+                        inv_p = _resolve_live_inventory_csv_path()
+                        if inv_p.is_file():
+                            fns, rws, idx_m = _read_inventory_csv_fast(inv_p)
+                            r_i = idx_m.get(sku)
+                            if r_i is not None:
+                                for gk in csv_g:
+                                    if gk not in fns:
+                                        fns.append(gk)
+                                if eff_c_path is not None and eff_c_path.is_file() and "Corners_File" not in fns:
+                                    fns.append("Corners_File")
+                                for gk, gv in csv_g.items():
+                                    rws[r_i][gk] = str(gv)
+                                if eff_c_path is not None and eff_c_path.is_file():
+                                    rws[r_i]["Corners_File"] = eff_c_path.name
+                                _write_inventory_csv_fast(inv_p, fns, rws, idx_m)
+        finally:
+            with _DEEP_DIVE_IDLE_COND:
+                _ACTIVE_DEEP_DIVE_THREADS.discard(threading.current_thread())
+                _DEEP_DIVE_IDLE_COND.notify_all()
+
+    th = threading.Thread(target=_worker, daemon=True, name=f"deep-dive-regrade-{sku}")
+    with _DEEP_DIVE_IDLE_COND:
+        _ACTIVE_DEEP_DIVE_THREADS.add(th)
+    th.start()
+
+
+def fast_deep_dive_save(
+    sku: str,
+    payload: Optional[dict[str, Any]] = None,
+    *,
+    session_id: Optional[str] = None,
+    default_target_type: str = "inventory",
+) -> dict[str, Any]:
+    """
+    Instant `<15ms` synchronous Deep-Dive save handler for BOTH:
+      - `POST /api/batches/deep-dive-save`
+      - `POST /api/grading/deep-dive-save`
+    Synchronously patches metadata + manual centering/crop boxes (`Centering_Manual_Override="True"`),
+    records learned centering calibration prior in `Cache/System/centering_priors.json`, and
+    dispatches a non-blocking per-SKU background worker ONLY when crop/rotation/corner geometry
+    actually changed!
+    """
+    import Core.config as _cfg_dd
+    from Core.centering_calibration import record_manual_centering_calibration
+
+    p = payload if isinstance(payload, dict) else {}
+    sku_s = str(sku or p.get("sku") or p.get("SKU") or "").strip()
+    if not sku_s:
+        return {"ok": False, "success": False, "error": "SKU is required."}
+
+    batch_name = str(p.get("batch_name") or p.get("batchName") or p.get("batch") or "").strip()
+    raw_tt = str(p.get("target_type") or p.get("targetType") or "").strip().lower()
+    if raw_tt in ("batch", "inventory"):
+        target_type = raw_tt
+    else:
+        target_type = "batch" if batch_name else str(default_target_type or "inventory").lower()
+
+    side_raw = str(p.get("side") or "Front").strip().lower()
+    side_key = "back" if side_raw in ("back", "b") else "front"
+    opp_key = "front" if side_key == "back" else "back"
+    side_label = "Back" if side_key == "back" else "Front"
+    eff_session_id = str(session_id or p.get("session_id") or p.get("sessionId") or "").strip() or None
+
+    lock_key = f"{target_type}::{batch_name}::{sku_s}"
+    sku_lock = _get_deep_dive_sku_lock(lock_key)
+
+    with sku_lock:
+        b_dir: Optional[Path] = None
+        man_p: Optional[Path] = None
+        inv_p: Optional[Path] = None
+        items_meta: dict[str, dict[str, Any]] = {}
+        m_entry: dict[str, Any] = {}
+
+        if target_type == "batch":
+            if not batch_name:
+                return {"ok": False, "success": False, "error": "batch_name is required for batch Deep-Dive save."}
+            b_dir = _resolve_live_batches_root_dir() / batch_name
+            man_p = b_dir / "Batch_Inventory_Manifest.csv"
+            if not man_p.is_file():
+                return {"ok": False, "success": False, "error": f"Batch manifest not found: {batch_name}"}
+            fieldnames, rows = read_manifest_csv_rows(man_p)
+            r_idx = next((i for i, r in enumerate(rows) if str(r.get("SKU") or "").strip() == sku_s), None)
+            if r_idx is None:
+                return {"ok": False, "success": False, "error": f"SKU {sku_s} not found in batch '{batch_name}'."}
+            row_d = rows[r_idx]
+            items_meta = load_batch_items_metadata(b_dir)
+            m_entry = items_meta.setdefault(sku_s, {"sku": sku_s, "batch_name": batch_name})
+            f_fn_orig = str(row_d.get("Front_File") or "").strip()
+            b_fn_orig = str(row_d.get("Back_File") or "").strip()
+            c_fn_orig = str(row_d.get("Corners_File") or "").strip()
+            f_p = (b_dir / f_fn_orig) if (f_fn_orig and (b_dir / f_fn_orig).is_file()) else _find_preview_file(b_dir, sku_s, "F", m_entry)
+            b_p = (b_dir / b_fn_orig) if (b_fn_orig and (b_fn_orig != "") and (b_dir / b_fn_orig).is_file()) else _find_preview_file(b_dir, sku_s, "B", m_entry)
+            c_p = (b_dir / c_fn_orig) if (c_fn_orig and (b_dir / c_fn_orig).is_file()) else None
+            if f_p is None and m_entry.get("raw_front_path") and Path(str(m_entry["raw_front_path"])).is_file():
+                f_p = Path(str(m_entry["raw_front_path"]))
+            if b_p is None and m_entry.get("raw_back_path") and Path(str(m_entry["raw_back_path"])).is_file():
+                b_p = Path(str(m_entry["raw_back_path"]))
+        else:
+            inv_p = _resolve_live_inventory_csv_path()
+            if not inv_p.is_file():
+                return {"ok": False, "success": False, "error": "Inventory is empty."}
+            fieldnames, rows, idx_map = _read_inventory_csv_fast(inv_p)
+            r_idx = idx_map.get(sku_s)
+            if r_idx is None:
+                return {"ok": False, "success": False, "error": f"SKU {sku_s} not found in Inventory."}
+            row_d = rows[r_idx]
+            f_fn_orig = str(row_d.get("Front_File") or "").strip()
+            f_p, b_p, c_p = _locate_inventory_images_fast(row_d, sku_s)
+
+        eff_f_p = f_p or b_p
+        eff_b_p = b_p or f_p
+        opp_exists = bool(
+            f_p is not None
+            and b_p is not None
+            and f_p.is_file()
+            and b_p.is_file()
+            and os.path.normcase(os.path.abspath(str(f_p))) != os.path.normcase(os.path.abspath(str(b_p)))
+        )
+
+        old_diag_path = _compute_live_diagnostics_path(
+            sku=sku_s,
+            target_type=target_type,
+            batch_name=batch_name,
+            front_file=f_fn_orig or (eff_f_p.name if eff_f_p is not None else ""),
+        )
+        diag = _load_diag_fast(old_diag_path)
+        if diag is None:
+            diag = _baseline_diag_dict(sku_s, eff_f_p, eff_b_p, row_d)
+
+        # Apply any card metadata edits included in payload
+        meta_src: dict[str, Any] = {}
+        if isinstance(p.get("card_edits"), dict):
+            meta_src.update(p["card_edits"])
+        if isinstance(p.get("metadata"), dict):
+            meta_src.update(p["metadata"])
+        for mk in (
+            "Set",
+            "Subset_Parallel",
+            "Subset",
+            "Parallel",
+            "Card_Number",
+            "Card Number",
+            "Player",
+            "Team",
+            "Print_Run",
+            "Print Run",
+            "Attributes",
+            "Needs_Review",
+            "Unknown_Card",
+            "Holder_Type",
+        ):
+            if mk in p and p[mk] is not None:
+                meta_src[mk] = p[mk]
+
+        identity_edited = False
+        for mk, mv in meta_src.items():
+            canon_col = _MANIFEST_COLUMN_ALIASES.get(mk, mk)
+            if target_type == "inventory" and canon_col == "Subset_Parallel" and "Subset" in fieldnames and "Subset_Parallel" not in fieldnames:
+                canon_col = "Subset"
+            if target_type == "inventory" and canon_col == "Card_Number" and "Card Number" in fieldnames and "Card_Number" not in fieldnames:
+                canon_col = "Card Number"
+            if canon_col not in fieldnames:
+                fieldnames.append(canon_col)
+            if canon_col in ("Print_Run", "Print Run"):
+                val_s = "" if _is_explicit_print_run_clear(mv) else format_print_run(mv)
+                if target_type == "batch":
+                    m_entry["explicit_print_run_cleared"] = (val_s == "")
+            elif canon_col == "Set":
+                val_s = normalize_set_name(str(mv))
+            elif isinstance(mv, bool):
+                val_s = "True" if mv else "False"
+            else:
+                val_s = str(mv)
+            if row_d.get(canon_col, "") != val_s:
+                row_d[canon_col] = val_s
+                if canon_col in ("Set", "Subset_Parallel", "Subset", "Card_Number", "Card Number", "Player", "Print_Run", "Print Run"):
+                    identity_edited = True
+
+        for req_flag_col in ("Manual_Override", "Centering_Manual_Override"):
+            if req_flag_col not in fieldnames:
+                fieldnames.append(req_flag_col)
+        row_d["Manual_Override"] = "True"
+        if target_type == "batch":
+            m_entry["manual_override"] = True
+            if identity_edited and b_dir is not None:
+                _sync_member_filenames_preserving_own_assets(
+                    b_dir,
+                    row_d,
+                    m_entry,
+                    set_name=str(row_d.get("Set") or ""),
+                    subset_name=str(row_d.get("Subset_Parallel") or row_d.get("Subset") or "Base"),
+                    card_number=str(row_d.get("Card_Number") or row_d.get("Card Number") or "0"),
+                    player_name=str(row_d.get("Player") or "Unknown Player"),
+                )
+                # Re-resolve f_p / b_p if renamed in-place
+                nf_s = str(row_d.get("Front_File") or "").strip()
+                nb_s = str(row_d.get("Back_File") or "").strip()
+                if nf_s and (b_dir / nf_s).is_file():
+                    f_p = b_dir / nf_s
+                    eff_f_p = f_p
+                if nb_s and (b_dir / nb_s).is_file():
+                    b_p = b_dir / nb_s
+                    eff_b_p = b_p
+
+        # Merge transform_state & detect whether physical crop/rotation/corner geometry changed
+        ts_all = diag.get("transform_state") if isinstance(diag.get("transform_state"), dict) else {}
+        for sk_init in ("front", "back"):
+            ts_s = dict(ts_all.get(sk_init) or {})
+            ts_s.setdefault("coarse_rot_deg", 0)
+            ts_s.setdefault("straighten_deg", 0.0)
+            ts_s.setdefault("crop_mode", "none")
+            ts_s.setdefault("manual_crop_box_norm", None)
+            ts_s.setdefault("expand_manual_border", True)
+            ts_all[sk_init] = ts_s
+        prev_ts = json.loads(json.dumps(ts_all))
+
+        ts_in = p.get("transform_state") if isinstance(p.get("transform_state"), dict) else {}
+        ts_side_in = ts_in.get(side_key) if isinstance(ts_in.get(side_key), dict) else {}
+        ts_opp_in = ts_in.get(opp_key) if isinstance(ts_in.get(opp_key), dict) else {}
+
+        raw_rot_90 = p.get("rotate_90") if p.get("rotate_90") is not None else p.get("rotate90")
+        if raw_rot_90 is not None:
+            try:
+                delta_90 = int(round(float(raw_rot_90))) % 360
+                ts_all[side_key]["coarse_rot_deg"] = (int(ts_all[side_key]["coarse_rot_deg"]) + delta_90) % 360
+            except Exception:
+                pass
+        elif p.get("coarse_rot_deg") is not None:
+            ts_all[side_key]["coarse_rot_deg"] = int(round(float(p["coarse_rot_deg"]))) % 360
+        elif ts_side_in.get("coarse_rot_deg") is not None:
+            ts_all[side_key]["coarse_rot_deg"] = int(round(float(ts_side_in["coarse_rot_deg"]))) % 360
+
+        coarse_by_side = p.get("coarse_rot_by_side") if isinstance(p.get("coarse_rot_by_side"), dict) else {}
+        for sk_c in ("front", "back"):
+            if coarse_by_side.get(sk_c) is not None:
+                ts_all[sk_c]["coarse_rot_deg"] = int(round(float(coarse_by_side[sk_c]))) % 360
+        if ts_opp_in.get("coarse_rot_deg") is not None and opp_key not in coarse_by_side:
+            ts_all[opp_key]["coarse_rot_deg"] = int(round(float(ts_opp_in["coarse_rot_deg"]))) % 360
+
+        mirror_straighten = bool(p.get("mirror_straighten", True))
+        mirror_outer_corners = bool(p.get("mirror_outer_corners", False))
+        mirror_crop = bool(p.get("mirror_crop", False))
+
+        straighten_in = p.get("straighten_deg") if p.get("straighten_deg") is not None else ts_side_in.get("straighten_deg")
+        if straighten_in is not None:
+            s_deg = round(max(-15.0, min(15.0, float(straighten_in))), 2)
+            ts_all[side_key]["straighten_deg"] = s_deg
+            if opp_exists and mirror_straighten:
+                ts_all[opp_key]["straighten_deg"] = round(-s_deg, 2)
+        elif opp_exists and ts_opp_in.get("straighten_deg") is not None:
+            ts_all[opp_key]["straighten_deg"] = round(max(-15.0, min(15.0, float(ts_opp_in["straighten_deg"]))), 2)
+
+        raw_cm = p.get("crop_mode") if "crop_mode" in p else ts_side_in.get("crop_mode")
+        if raw_cm is not None:
+            cm_s = str(raw_cm).strip().lower()
+            if cm_s in ("none", "auto", "manual"):
+                ts_all[side_key]["crop_mode"] = cm_s
+                if cm_s == "none":
+                    ts_all[side_key]["manual_crop_box_norm"] = None
+        raw_mcb = p.get("manual_crop_box_norm") if "manual_crop_box_norm" in p else ts_side_in.get("manual_crop_box_norm")
+        if isinstance(raw_mcb, (list, tuple)) and len(raw_mcb) == 4:
+            mcb_v = [round(float(v), 4) for v in raw_mcb]
+            if mcb_v[2] > mcb_v[0] + 0.01 and mcb_v[3] > mcb_v[1] + 0.01:
+                ts_all[side_key]["manual_crop_box_norm"] = mcb_v
+                if raw_cm is None:
+                    ts_all[side_key]["crop_mode"] = "manual"
+        if "expand_manual_border" in p:
+            ts_all[side_key]["expand_manual_border"] = bool(p.get("expand_manual_border", True))
+        if opp_exists and mirror_crop and (raw_cm is not None or raw_mcb is not None):
+            ts_all[opp_key]["crop_mode"] = ts_all[side_key]["crop_mode"]
+            ts_all[opp_key]["expand_manual_border"] = ts_all[side_key]["expand_manual_border"]
+            if ts_all[side_key]["crop_mode"] == "manual" and ts_all[side_key]["manual_crop_box_norm"]:
+                x1m, y1m, x2m, y2m = ts_all[side_key]["manual_crop_box_norm"]
+                ts_all[opp_key]["manual_crop_box_norm"] = [round(1.0 - x2m, 4), y1m, round(1.0 - x1m, 4), y2m]
+
+        # Parse outer_box / inner_box / corners
+        src_imgs = diag.get("source_images") if isinstance(diag.get("source_images"), dict) else {}
+        side_sz_key = "back_size" if side_key == "back" else "front_size"
+        side_sz = src_imgs.get(side_sz_key)
+        if isinstance(side_sz, (list, tuple)) and len(side_sz) == 2 and int(side_sz[0]) > 0 and int(side_sz[1]) > 0:
+            side_w, side_h = int(side_sz[0]), int(side_sz[1])
+        else:
+            side_w, side_h = _fast_image_wh(eff_b_p if side_key == "back" else eff_f_p)
+
+        cent_all = dict(diag.get("centering") or {})
+        sc = dict(cent_all.get(side_key) or {})
+        ov = dict(diag.get("overrides") or {})
+        man_geom = dict(ov.get("manual_geometry") or {})
+        side_geom = dict(man_geom.get(side_key) or {})
+
+        raw_outer_any = (
+            p.get("outer_box")
+            if p.get("outer_box") is not None
+            else (
+                p.get("outerBox")
+                if p.get("outerBox") is not None
+                else (
+                    p.get("outer_card_rect_norm")
+                    if p.get("outer_card_rect_norm") is not None
+                    else p.get("outer_card_rect")
+                )
+            )
+        )
+        raw_inner_any = (
+            p.get("inner_box")
+            if p.get("inner_box") is not None
+            else (
+                p.get("innerBox")
+                if p.get("innerBox") is not None
+                else (
+                    p.get("inner_frame_rect_norm")
+                    if p.get("inner_frame_rect_norm") is not None
+                    else (
+                        p.get("inner_frame_rect")
+                        if p.get("inner_frame_rect") is not None
+                        else p.get("inner_design_rect")
+                    )
+                )
+            )
+        )
+
+        outer_xywh: Optional[list[float]] = None
+        inner_xywh: Optional[list[float]] = None
+        if raw_outer_any is not None and raw_inner_any is not None:
+            from Core.centering_calibration import _parse_box_representation
+
+            try:
+                o_xyxy, i_xyxy, fmt_b = _parse_box_representation(raw_outer_any, raw_inner_any)
+                if fmt_b.startswith("pixel") or max(abs(v) for v in o_xyxy + i_xyxy) > 1.5:
+                    outer_xywh = [
+                        round(o_xyxy[0] / side_w, 4),
+                        round(o_xyxy[1] / side_h, 4),
+                        round((o_xyxy[2] - o_xyxy[0]) / side_w, 4),
+                        round((o_xyxy[3] - o_xyxy[1]) / side_h, 4),
+                    ]
+                    inner_xywh = [
+                        round(i_xyxy[0] / side_w, 4),
+                        round(i_xyxy[1] / side_h, 4),
+                        round((i_xyxy[2] - i_xyxy[0]) / side_w, 4),
+                        round((i_xyxy[3] - i_xyxy[1]) / side_h, 4),
+                    ]
+                else:
+                    outer_xywh = [
+                        round(o_xyxy[0], 4),
+                        round(o_xyxy[1], 4),
+                        round(o_xyxy[2] - o_xyxy[0], 4),
+                        round(o_xyxy[3] - o_xyxy[1], 4),
+                    ]
+                    inner_xywh = [
+                        round(i_xyxy[0], 4),
+                        round(i_xyxy[1], 4),
+                        round(i_xyxy[2] - i_xyxy[0], 4),
+                        round(i_xyxy[3] - i_xyxy[1], 4),
+                    ]
+            except Exception:
+                outer_xywh = _coerce_norm_xywh_box(
+                    raw_outer_any,
+                    is_xyxy_hint=(p.get("outer_card_rect_norm") is not None),
+                    iw=side_w,
+                    ih=side_h,
+                )
+                inner_xywh = _coerce_norm_xywh_box(
+                    raw_inner_any,
+                    is_xyxy_hint=(p.get("inner_frame_rect_norm") is not None),
+                    iw=side_w,
+                    ih=side_h,
+                )
+        else:
+            if raw_outer_any is not None:
+                outer_xywh = _coerce_norm_xywh_box(
+                    raw_outer_any,
+                    is_xyxy_hint=(p.get("outer_card_rect_norm") is not None),
+                    iw=side_w,
+                    ih=side_h,
+                )
+            if raw_inner_any is not None:
+                inner_xywh = _coerce_norm_xywh_box(
+                    raw_inner_any,
+                    is_xyxy_hint=(p.get("inner_frame_rect_norm") is not None),
+                    iw=side_w,
+                    ih=side_h,
+                )
+
+        raw_corners_in = p.get("corners_norm") if p.get("corners_norm") is not None else p.get("corners")
+        prev_corners = _clean_corners_fast(sc.get("corners"))
+        clean_corners = _clean_corners_fast(raw_corners_in)
+        if outer_xywh is None and clean_corners is not None:
+            xs_c = [clean_corners[k][0] for k in ("tl", "tr", "bl", "br")]
+            ys_c = [clean_corners[k][1] for k in ("tl", "tr", "bl", "br")]
+            outer_xywh = [
+                round(min(xs_c), 4),
+                round(min(ys_c), 4),
+                round(max(0.02, max(xs_c) - min(xs_c)), 4),
+                round(max(0.02, max(ys_c) - min(ys_c)), 4),
+            ]
+
+        eff_outer = outer_xywh or sc.get("outer_card_rect") or [0.05, 0.05, 0.90, 0.90]
+        eff_inner = inner_xywh or sc.get("inner_frame_rect") or [
+            round(eff_outer[0] + eff_outer[2] * 0.05, 4),
+            round(eff_outer[1] + eff_outer[3] * 0.05, 4),
+            round(eff_outer[2] * 0.90, 4),
+            round(eff_outer[3] * 0.90, 4),
+        ]
+
+        if outer_xywh is not None:
+            side_geom["outer_card_rect"] = list(eff_outer)
+        if inner_xywh is not None:
+            side_geom["inner_frame_rect"] = list(eff_inner)
+        if clean_corners is not None:
+            side_geom["corners"] = dict(clean_corners)
+            sc["corners"] = dict(clean_corners)
+        elif outer_xywh is not None or not isinstance(sc.get("corners"), dict):
+            ox_c, oy_c, ow_c, oh_c = eff_outer
+            sc["corners"] = {
+                "tl": [ox_c, oy_c],
+                "tr": [round(ox_c + ow_c, 4), oy_c],
+                "bl": [ox_c, round(oy_c + oh_c, 4)],
+                "br": [round(ox_c + ow_c, 4), round(oy_c + oh_c, 4)],
+            }
+            side_geom["corners"] = dict(sc["corners"])
+
+        cent_metrics = _compute_fast_centering_metrics(eff_outer, eff_inner)
+        sc.update(cent_metrics)
+        sc["skew_deg"] = float(ts_all[side_key]["straighten_deg"])
+        sc["geometry_source"] = "manual_override"
+        sc["centering_manual_override"] = True
+        cent_all[side_key] = sc
+        man_geom[side_key] = side_geom
+
+        applied_sides: list[str] = [side_key]
+        if opp_exists and mirror_outer_corners and outer_xywh is not None:
+            ox_m, oy_m, ow_m, oh_m = eff_outer
+            opp_outer = [round(max(0.0, 1.0 - (ox_m + ow_m)), 4), oy_m, ow_m, oh_m]
+            opp_sc = dict(cent_all.get(opp_key) or {})
+            opp_in = opp_sc.get("inner_frame_rect") or [
+                round(opp_outer[0] + opp_outer[2] * 0.05, 4),
+                round(opp_outer[1] + opp_outer[3] * 0.05, 4),
+                round(opp_outer[2] * 0.90, 4),
+                round(opp_outer[3] * 0.90, 4),
+            ]
+            opp_sc.update(_compute_fast_centering_metrics(opp_outer, opp_in))
+            opp_sc["geometry_source"] = "mirrored_override"
+            cent_all[opp_key] = opp_sc
+            opp_geom = dict(man_geom.get(opp_key) or {})
+            opp_geom["outer_card_rect"] = opp_outer
+            man_geom[opp_key] = opp_geom
+            if opp_key not in applied_sides:
+                applied_sides.append(opp_key)
+
+        ov["manual_geometry"] = man_geom
+        diag["overrides"] = ov
+        diag["centering"] = cent_all
+        diag["transform_state"] = ts_all
+        diag["centering_manual_override"] = True
+
+        row_d["Centering_Manual_Override"] = "True"
+        if target_type == "batch":
+            m_entry["centering_manual_override"] = True
+
+        grade_updates = _recompute_fast_grades_from_diag(diag, row_d)
+        for gk, gv in grade_updates.items():
+            if gk not in fieldnames:
+                fieldnames.append(gk)
+            row_d[gk] = gv
+
+        # Record learned centering calibration prior in `<2ms` when outer/inner boxes are provided
+        eff_set_name = str(row_d.get("Set") or "").strip()
+        eff_subset_name = str(row_d.get("Subset_Parallel") or row_d.get("Subset") or "Base").strip() or "Base"
+        eff_holder = str(p.get("holder_type") or p.get("holderType") or row_d.get("Holder_Type") or "auto").strip()
+        eff_ori = str(p.get("orientation") or ("landscape" if side_w > side_h * 1.05 else "portrait"))
+        if (raw_outer_any is not None or raw_inner_any is not None) and eff_set_name and eff_set_name != "Unknown Set":
+            try:
+                record_manual_centering_calibration(
+                    set_name=eff_set_name,
+                    design_family=eff_subset_name,
+                    orientation=eff_ori,
+                    holder_type=eff_holder,
+                    outer_box=eff_outer,
+                    inner_box=eff_inner,
+                    base_dir=_cfg_dd.get_live_base_dir(),
+                )
+            except Exception:
+                pass
+
+        # Persist diagnostics sidecar & CSV row atomically/in-place in `<1.5ms`
+        new_front_fn = str(row_d.get("Front_File") or "").strip() or (eff_f_p.name if eff_f_p is not None else "")
+        diag_path = _compute_live_diagnostics_path(
+            sku=sku_s,
+            target_type=target_type,
+            batch_name=batch_name,
+            front_file=new_front_fn,
+        )
+        _save_diag_fast(diag_path, diag)
+
+        if target_type == "batch" and man_p is not None and b_dir is not None:
+            write_manifest_csv_rows(man_p, fieldnames, rows)
+            save_batch_items_metadata(b_dir, items_meta)
+            try:
+                from Core.global_scan_queue import sync_user_card_edits_to_queue
+
+                sync_user_card_edits_to_queue(batch_name, {sku_s: row_d}, {sku_s: m_entry})
+            except Exception:
+                pass
+            updated_card_out = hydrate_card_dict(row_d, batch_name, m_entry)
+        elif inv_p is not None:
+            _write_inventory_csv_fast(inv_p, fieldnames, rows, idx_map)
+            updated_card_out = dict(row_d)
+        else:
+            updated_card_out = dict(row_d)
+
+        # Determine whether crop / rotation / corner warp geometry actually changed -> queue async regrade
+        sides_needing_render: list[str] = []
+        for sk_chk in ([side_key, opp_key] if opp_exists else [side_key]):
+            if ts_all[sk_chk] != prev_ts[sk_chk]:
+                sides_needing_render.append(sk_chk)
+
+        corners_warped_or_changed = False
+        if clean_corners is not None:
+            if prev_corners is not None and _corners_differ(clean_corners, prev_corners):
+                corners_warped_or_changed = True
+            elif prev_corners is None and _corners_are_non_rectangular(clean_corners):
+                corners_warped_or_changed = True
+
+        force_render = bool(p.get("force_render", False))
+        if (force_render or corners_warped_or_changed) and side_key not in sides_needing_render:
+            sides_needing_render.append(side_key)
+
+        fmt_raw = p.get("card_format") if p.get("card_format") is not None else p.get("card_size")
+        fmt_s = str(fmt_raw or "").strip().lower()
+        card_size_hint = fmt_s if fmt_s in ("standard", "mini", "oversized", "non_standard") else "auto"
+
+        has_physical_img = eff_f_p is not None and eff_f_p.is_file()
+        async_regrade_queued = bool(has_physical_img and (sides_needing_render or corners_warped_or_changed or force_render))
+        if async_regrade_queued:
+            prev_dir = (b_dir / "_previews") if (target_type == "batch" and b_dir is not None) else None
+            _spawn_async_deep_dive_regrade_task(
+                lock_key=lock_key,
+                sku=sku_s,
+                target_type=target_type,
+                batch_name=batch_name,
+                session_id=eff_session_id,
+                f_path=eff_f_p,
+                b_path=eff_b_p,
+                c_path=c_p,
+                preview_dir=prev_dir,
+                diag_path=diag_path,
+                sides_to_render=list(sides_needing_render),
+                transform_state=json.loads(json.dumps(ts_all)),
+                cent_state=json.loads(json.dumps(cent_all)),
+                card_size_hint=card_size_hint,
+            )
+            for s_ren in sides_needing_render:
+                if s_ren not in applied_sides:
+                    applied_sides.append(s_ren)
+
+        bust = int(time.time() * 1000)
+        return {
+            "ok": True,
+            "success": True,
+            "sku": sku_s,
+            "saved_sku": sku_s,
+            "side": side_label,
+            "async_regrade_queued": async_regrade_queued,
+            "card": updated_card_out,
+            "diagnostics": diag,
+            "transform_state": ts_all,
+            "applied_sides": applied_sides,
+            "imageCacheBust": bust,
+            "frontCacheBust": bust,
+            "backCacheBust": bust,
+            "has_session_snapshot": False,
+            "has_raw_original": False,
+        }
+

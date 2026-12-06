@@ -3,6 +3,30 @@
   "product": "Tabulas Card Hub",
   "releases": [
     {
+      "version": "0.28.0-beta.2",
+      "date": "2026-12-06",
+      "title": "Expandable Copy Stacks & Unknowns UX, Unified Inventory Card Threads, Parallel Hover Previews, <15ms Deep-Dive Save & 1-Click Reprocess Batch",
+      "summary": "Completes the v0.28 Wave 2 review, inventory, and studio UX upgrade: adds email-thread expandable Copy Stacks with 1-click Kick Out & Re-ID, Add/Merge Into Stack, apply_to_stack propagation, and Unknown Set / CardSightAI controls across Batch Table and Guided Review; consolidates Normal and Card-Level Inventory into a single Unified Inventory workspace with Card Stacks (default) and Flat SKUs modes; adds 120ms-debounced Set Library hover previews on Quick-Pick Parallel pills; delivers <15ms optimistic Deep-Dive saves with background full-DPI crop & grade refresh; and adds 1-click Reprocess Batch from Raw Scans while cleaning up Step1BToolbar.",
+      "sections": {
+        "Expandable Copy Stacks & Unknowns UX": [
+          "Email-Thread Expandable Copy Stacks in Batch Table & Guided Review (App.jsx, Core/review_api_helpers.py, launch_tabulas_hub.py): Collapses duplicate Copy-Stacks sharing Stack_ID into expandable parent rows ('▸ 📚 ×N Copies (SKUs first–last)') by default via the 📚 Stacks vs 📄 Flat SKUs toggle. Expanding any stack reveals member SKUs with confidence/review badges, centering, PSA/BGS grades, and 1-click ⏏️ Kick Out & Re-ID (POST /api/batches/stacks/kick-out), alongside 📥 Add to Stack ▾ on standalone rows, multi-select 📚 Merge Into Stack (POST /api/batches/stacks/merge), Guided Review stack drawers, and apply_to_stack propagation across batch edits, confirmations, rotations, and F/B swaps.",
+          "Unknown Set / Card Badges, Filter Pills & On-Demand CardSightAI (App.jsx, Core/review_api_helpers.py, launch_tabulas_hub.py): Renders Unknown_Card / 'Unknown Set' rows with distinct amber ❓ Unknown Set / Card badges, adds ❓ Unknowns (N) quick-filter pills and scope modes in Uncommitted Batches, Guided Review, and Deep-Dive, and wires per-card 🔍 Identify with CardSightAI plus header 🔍 CardSight All Unknowns (N) buttons to POST /api/batches/cardsight-identify."
+        ],
+        "Unified Inventory Card Threads": [
+          "Single Unified Inventory Workspace with 📚 Card Stacks & 📄 Flat SKUs Modes (App.jsx): Consolidates Normal Inventory ('inventory') and Card-Level Inventory ('card_level_inventory') into one Unified Inventory workspace (with automatic legacy redirect to 'inventory' in stacks mode). Defaults to 📚 Card Stacks grouping physical SKUs by normalized (Set, Subset/Parallel, #Card, Player) with Qty (×N), SKU range, top Est_PSA/Est_BGS, PC vs. For Sale status rollup, card-level PC Retain / pricing allocation, and email-thread inline expansion showing each physical SKU's scan thumbnail, centering, grade, Deep-Dive / Edit SKU buttons, and inline Status / Hold / Price / Print Label controls alongside full 📄 Flat SKUs view."
+        ],
+        "Quick-Pick Parallel Hover Previews": [
+          "Set Library Hover Preview on Quick-Pick Parallel Pills (App.jsx, launch_tabulas_hub.py): Adds 120ms-intent hover previews via FloatingPortalPopover and client-side useRef memo caching (${set}::${cardNum}::${parallel}) on Quick-Pick Parallel buttons in Guided Review and Inventory Editor, querying GET /api/templates/parallel-preview to display crisp Set Library _F references with emerald 'Exact Card Ref' vs 'Set Parallel Sample' badges."
+        ],
+        "<15ms Instant Deep-Dive Save": [
+          "Optimistic <15ms Deep-Dive Save & Non-Blocking Background Regrade Refresh (App.jsx, Core/vision_grader.py, launch_tabulas_hub.py): Updates Deep-Dive geometry/crop/rotate saves to accept <15ms responses with immediate ✓ Saved feedback; when async_regrade_queued is returned, displays a non-blocking background refresh toast and schedules gentle background diagnostics and image cache-bust updates without blocking editing or card-to-card paging."
+        ],
+        "1-Click Reprocess Batch & Toolbar Cleanup": [
+          "1-Click 🔄 Reprocess Batch Confirmation Modal & Step1BToolbar Cleanup (App.jsx, Core/scope_staging.py, launch_tabulas_hub.py): Adds 🔄 Reprocess Batch in Step1BToolbar offering 'Reprocess Unconfirmed Only (Keep Manual Edits)' (keep_manual_overrides: true) and 'Full Clean Reprocess from Raw Scans' (keep_manual_overrides: false) via POST /api/batches/reprocess-from-scratch with automatic staging/queue refresh, and removes ↻ Flip 180° / ↻ Rotate buttons from the thumbnail-free Uncommitted Batches toolbar (keeping scan rotation overlays strictly inside Guided Review and Deep-Dive)."
+        ]
+      }
+    },
+    {
       "version": "0.28.0-beta.1",
       "date": "2026-12-06",
       "title": "Core Phased Engine Upgrade: Shared Mmap Catalog, Zone-Decomposed Prototypes, Stage-0 Copy-Stacker, 3-Lane Priority Triage & Dormant Stage-3 Grading",
