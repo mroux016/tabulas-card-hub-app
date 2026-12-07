@@ -4,6 +4,7 @@ from __future__ import annotations
 # Core/bookkeeping_assets.py - CURRENT-STATE INVENTORY ASSETS & BALANCE SHEET
 # ==============================================================================
 from collections import defaultdict
+import math
 from typing import Any, Iterable, Mapping, Optional
 
 from Core.graded_cards import (
@@ -71,7 +72,7 @@ def _to_float_or_none(val: Any) -> Optional[float]:
         num = float(s)
     except (TypeError, ValueError):
         return None
-    if num != num:  # NaN check
+    if not math.isfinite(num):
         return None
     return round(num, 2)
 

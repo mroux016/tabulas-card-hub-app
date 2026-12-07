@@ -1,16 +1,53 @@
 // @ts-nocheck
 const { useState, useEffect, useMemo, useRef, useCallback, memo } = React;
 
-const APP_VERSION = "0.29.0-beta.7";
+const APP_VERSION = "0.29.0-beta.8";
 
-// Optional Mobile Companion Bearer Token auto-attach for non-loopback Tailscale/LAN sessions
+function safeLocalStorageGet(key, fallback = '') {
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      const v = window.localStorage.getItem(key);
+      return v !== null && v !== undefined ? v : fallback;
+    }
+  } catch (_) {}
+  return fallback;
+}
+
+function safeLocalStorageSet(key, val) {
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      window.localStorage.setItem(key, String(val));
+      return true;
+    }
+  } catch (_) {}
+  return false;
+}
+
+function safeLocalStorageRemove(key) {
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      window.localStorage.removeItem(key);
+      return true;
+    }
+  } catch (_) {}
+  return false;
+}
+
+function isLoopbackHostname(host) {
+  const h = String(host || '').trim().toLowerCase();
+  return !h || h === 'localhost' || h === '127.0.0.1' || h === '::1' || h === '[::1]';
+}
+
+// Optional Mobile Companion Bearer Token auto-attach & HttpOnly cookie handshake for non-loopback Tailscale/LAN sessions
 if (typeof window !== 'undefined' && typeof window.fetch === 'function' && !window.__tabulasBearerFetchInstalled) {
   window.__tabulasBearerFetchInstalled = true;
+  const origFetch = window.fetch.bind(window);
   try {
     const urlParams = new URLSearchParams(window.location.search || '');
     const urlMobTok = (urlParams.get('mobile_token') || '').trim();
-    if (urlMobTok && window.localStorage) {
-      window.localStorage.setItem('tabulas.mobileBearerToken', urlMobTok);
+    if (urlMobTok) {
+      window.__tabulasMemMobileToken = urlMobTok;
+      safeLocalStorageSet('tabulas.mobileBearerToken', urlMobTok);
       urlParams.delete('mobile_token');
       const cleanQ = urlParams.toString();
       const nextUrl = `${window.location.pathname}${cleanQ ? `?${cleanQ}` : ''}${window.location.hash || ''}`;
@@ -19,25 +56,118 @@ if (typeof window !== 'undefined' && typeof window.fetch === 'function' && !wind
       }
     }
   } catch (_) {}
-  const origFetch = window.fetch.bind(window);
+
+  window.__tabulasGetSavedMobileToken = function getSavedMobileToken() {
+    return String(safeLocalStorageGet('tabulas.mobileBearerToken', '') || window.__tabulasMemMobileToken || '').trim();
+  };
+
+  window.__tabulasSyncMobileSession = function syncMobileSession(explicitToken) {
+    const tok = String(
+      explicitToken !== undefined ? explicitToken : window.__tabulasGetSavedMobileToken()
+    ).trim();
+    if (!tok) return Promise.resolve({ ok: false, skipped: true });
+    return origFetch('/api/security/mobile-session', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${tok}`,
+      },
+    })
+      .then((r) =>
+        r
+          .json()
+          .catch(() => ({}))
+          .then((data) => ({ ok: r.ok, status: r.status, data }))
+      )
+      .then((res) => {
+        if (res.ok && res.data?.success !== false) {
+          window.__tabulasMemMobileToken = tok;
+          safeLocalStorageSet('tabulas.mobileBearerToken', tok);
+          window.__tabulasMobileSessionReady = true;
+          window.__tabulasMobileAuthNeeded = false;
+          try {
+            window.dispatchEvent(
+              new CustomEvent('tabulas:mobile-session-ready', {
+                detail: {
+                  ok: true,
+                  device_id: String(res.data?.device_id || ''),
+                  label: String(res.data?.label || ''),
+                },
+              })
+            );
+          } catch (_) {}
+        } else if (res.status === 401 && !isLoopbackHostname(window.location && window.location.hostname)) {
+          window.__tabulasMobileSessionReady = false;
+          window.__tabulasMobileAuthNeeded = true;
+          try {
+            window.dispatchEvent(
+              new CustomEvent('tabulas:mobile-auth-required', {
+                detail: { status: 401, reason: 'invalid_or_revoked' },
+              })
+            );
+          } catch (_) {}
+        }
+        return res;
+      })
+      .catch(() => ({ ok: false, status: 0, data: null }));
+  };
+
+  window.__tabulasClearMobileSession = function clearMobileSession() {
+    window.__tabulasMemMobileToken = '';
+    window.__tabulasMobileSessionReady = false;
+    safeLocalStorageRemove('tabulas.mobileBearerToken');
+    return origFetch('/api/security/mobile-session', {
+      method: 'DELETE',
+      credentials: 'same-origin',
+    }).catch(() => null);
+  };
+
+  const bootSavedTok = window.__tabulasGetSavedMobileToken();
+  if (bootSavedTok) {
+    window.__tabulasMobileSessionPromise = window.__tabulasSyncMobileSession(bootSavedTok);
+  }
+
   window.fetch = function tabulasBearerFetch(input, init) {
+    let reqUrl = '';
+    let isLocalOrigin = false;
+    let finalInit = init;
     try {
-      const savedTok = window.localStorage ? (window.localStorage.getItem('tabulas.mobileBearerToken') || '').trim() : '';
-      if (savedTok) {
-        const reqUrl = typeof input === 'string' ? input : (input && input.url ? String(input.url) : '');
-        const isLocalOrigin = !reqUrl || reqUrl.startsWith('/') || (window.location && reqUrl.startsWith(window.location.origin));
-        if (isLocalOrigin) {
-          const nextInit = Object.assign({}, init || {});
+      reqUrl = typeof input === 'string' ? input : (input && input.url ? String(input.url) : '');
+      isLocalOrigin = !reqUrl || reqUrl.startsWith('/') || (window.location && reqUrl.startsWith(window.location.origin));
+      if (isLocalOrigin) {
+        const nextInit = Object.assign({}, init || {});
+        if (!nextInit.credentials) {
+          nextInit.credentials = 'same-origin';
+        }
+        const savedTok = window.__tabulasGetSavedMobileToken();
+        if (savedTok) {
           const hdrs = new Headers(nextInit.headers || (typeof input === 'object' && input && input.headers ? input.headers : undefined));
           if (!hdrs.has('Authorization')) {
             hdrs.set('Authorization', `Bearer ${savedTok}`);
           }
           nextInit.headers = hdrs;
-          return origFetch(input, nextInit);
         }
+        finalInit = nextInit;
       }
     } catch (_) {}
-    return origFetch(input, init);
+    return origFetch(input, finalInit).then((resp) => {
+      try {
+        if (
+          isLocalOrigin &&
+          resp &&
+          resp.status === 401 &&
+          !String(reqUrl || '').includes('/api/security/mobile-session') &&
+          !isLoopbackHostname(window.location && window.location.hostname)
+        ) {
+          window.__tabulasMobileAuthNeeded = true;
+          window.dispatchEvent(
+            new CustomEvent('tabulas:mobile-auth-required', { detail: { status: 401 } })
+          );
+        }
+      } catch (_) {}
+      return resp;
+    });
   };
 }
 
@@ -87,7 +217,7 @@ function formatGradedBadgeLabel(card) {
 const LAST_UPDATED = '2026-12-01 16:30:00';
 const STORAGE_ROOT = 'C:\\Tabulas Card Hub';
 const SET_LIBRARY_ROOT = 'D:\\Tabulas Set Library';
-const API_ORIGIN = (typeof window !== 'undefined' && window.location && window.location.origin && !window.location.origin.startsWith('file://') && window.location.origin !== 'null') ? window.location.origin : 'http://localhost:5000';
+const API_ORIGIN = (typeof window !== 'undefined' && window.location && window.location.origin && !window.location.origin.startsWith('file://') && window.location.origin !== 'null') ? window.location.origin : '';
 const NODE_API_BASE = `${API_ORIGIN}/api`;
 
 const MIN_RESIZABLE_COL_PX = 56;
@@ -2355,7 +2485,7 @@ function FloatingPortalPopover({
       onClick={(e) => e.stopPropagation()}
       style={{
         position: 'fixed',
-        zIndex: 100000,
+        zIndex: 100080,
         top: pos.top !== null ? `${pos.top}px` : 'auto',
         bottom: pos.bottom !== null ? `${pos.bottom}px` : 'auto',
         left: `${pos.left}px`,
@@ -4116,8 +4246,12 @@ function Step1BToolbar({
               disabled={batchActionLock !== '' || committingBatches || isCommitRunning || sortedBatches.some((b) => Boolean(b.isLockedByScanIngest))}
               onClick={() => {
                 if (batchActionLock !== '' || committingBatches || isCommitRunning) return;
+                const nonParkedNames = sortedBatches
+                  .filter((b) => b.batchName && b.batchName !== '_Parked_Unknowns' && !b.isParkedBatch)
+                  .map((b) => b.batchName);
+                if (nonParkedNames.length === 0) return;
                 setBatchActionLock('committing');
-                Promise.resolve(executeCommitBatches(sortedBatches.map((b) => b.batchName))).finally(() => setBatchActionLock(''));
+                Promise.resolve(executeCommitBatches(nonParkedNames)).finally(() => setBatchActionLock(''));
               }}
               title="Commit all uncommitted batches to Inventory.csv while keeping each batch separate via Source_Batch"
               className="px-2.5 py-1.5 rounded-xl bg-emerald-950/90 hover:bg-emerald-700 border border-emerald-600/80 text-emerald-200 hover:text-white font-bold text-xs disabled:opacity-50"
@@ -6270,7 +6404,8 @@ function renderGradingNotesWithBadges(notes) {
 const CHART_DONUT_COLORS = ['#06b6d4', '#10b981', '#f59e0b', '#a855f7', '#f43f5e', '#3b82f6', '#ec4899', '#84cc16', '#94a3b8'];
 
 function SvgDonutChart({ data = [], centerLabel = '', centerSub = '' }) {
-  const total = data.reduce((acc, d) => acc + Math.max(0, Number(d.value) || 0), 0);
+  const safeData = Array.isArray(data) ? data : [];
+  const total = safeData.reduce((acc, d) => acc + Math.max(0, safeNum(d?.value, 0)), 0);
   if (total <= 0) {
     return <div className="py-8 text-center text-xs text-slate-500">No in-stock card data yet.</div>;
   }
@@ -6283,14 +6418,15 @@ function SvgDonutChart({ data = [], centerLabel = '', centerSub = '' }) {
       <div className="relative w-36 h-36 shrink-0">
         <svg viewBox="0 0 120 120" className="w-full h-full -rotate-90">
           <circle cx="60" cy="60" r={r} fill="none" stroke="#1e293b" strokeWidth="16" />
-          {data.map((d, i) => {
-            const frac = Math.max(0, Number(d.value) || 0) / total;
+          {safeData.map((d, i) => {
+            const valN = Math.max(0, safeNum(d?.value, 0));
+            const frac = valN / total;
             const dash = frac * circ;
             const segOffset = offsetAcc;
             offsetAcc += dash;
             return (
               <circle
-                key={`${d.label}-${i}`}
+                key={`${d?.label || 'seg'}-${i}`}
                 cx="60"
                 cy="60"
                 r={r}
@@ -6300,7 +6436,7 @@ function SvgDonutChart({ data = [], centerLabel = '', centerSub = '' }) {
                 strokeDasharray={`${dash} ${circ - dash}`}
                 strokeDashoffset={-segOffset}
               >
-                <title>{`${d.label}: ${Number(d.value).toLocaleString()} (${(frac * 100).toFixed(1)}%)`}</title>
+                <title>{`${d?.label || '—'}: ${valN.toLocaleString()} (${(frac * 100).toFixed(1)}%)`}</title>
               </circle>
             );
           })}
@@ -6311,15 +6447,16 @@ function SvgDonutChart({ data = [], centerLabel = '', centerSub = '' }) {
         </div>
       </div>
       <div className="flex-1 min-w-0 w-full space-y-1.5 text-[11px] max-h-40 overflow-y-auto pr-1">
-        {data.map((d, i) => {
-          const pct = ((Math.max(0, Number(d.value) || 0) / total) * 100).toFixed(1);
+        {safeData.map((d, i) => {
+          const valN = Math.max(0, safeNum(d?.value, 0));
+          const pct = ((valN / total) * 100).toFixed(1);
           return (
-            <div key={`${d.label}-${i}`} className="flex items-center justify-between gap-2">
+            <div key={`${d?.label || 'seg'}-${i}`} className="flex items-center justify-between gap-2">
               <span className="flex items-center gap-1.5 min-w-0">
                 <span className="w-2.5 h-2.5 rounded-full shrink-0" style={{ backgroundColor: CHART_DONUT_COLORS[i % CHART_DONUT_COLORS.length] }} />
-                <span className="text-slate-200 truncate" title={d.label}>{d.label}</span>
+                <span className="text-slate-200 truncate" title={d?.label || ''}>{d?.label || '—'}</span>
               </span>
-              <span className="font-mono text-slate-300 shrink-0">{Number(d.value).toLocaleString()} <span className="text-slate-500">({pct}%)</span></span>
+              <span className="font-mono text-slate-300 shrink-0">{valN.toLocaleString()} <span className="text-slate-500">({pct}%)</span></span>
             </div>
           );
         })}
@@ -11564,6 +11701,20 @@ function MultiSetScopeFilterBar({
   loadBatchesFromDiskRef.current = loadBatchesFromDisk;
   const refreshAllHubDataRef = useRef(refreshAllHubData);
   refreshAllHubDataRef.current = refreshAllHubData;
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return undefined;
+    const onMobSessionReady = () => {
+      invalidatePollETagCache();
+      setBatchImgBust((v) => v + 1);
+      setInvEditorImgBust(Date.now());
+      if (typeof refreshAllHubDataRef.current === 'function') {
+        refreshAllHubDataRef.current();
+      }
+    };
+    window.addEventListener('tabulas:mobile-session-ready', onMobSessionReady);
+    return () => window.removeEventListener('tabulas:mobile-session-ready', onMobSessionReady);
+  }, []);
   const onQueueSummaryChangeRef = useRef(onQueueSummaryChange);
   onQueueSummaryChangeRef.current = onQueueSummaryChange;
   const pushNotificationRef = useRef(pushNotification);
@@ -11889,7 +12040,10 @@ function MultiSetScopeFilterBar({
 
   const activeSetMap = useMemo(() => {
     const m = new Map();
-    activeRules.forEach((r) => m.set(r.set.toLowerCase(), r));
+    activeRules.forEach((r) => {
+      const k = String(r?.set || '').toLowerCase();
+      if (k) m.set(k, r);
+    });
     return m;
   }, [activeRules]);
 
@@ -12072,9 +12226,9 @@ function MultiSetScopeFilterBar({
     if (!clean) return;
     const key = clean.toLowerCase();
     updateActiveRules((prev) => {
-      const exists = prev.some((r) => r.set.toLowerCase() === key);
+      const exists = prev.some((r) => String(r?.set || '').toLowerCase() === key);
       if (exists) {
-        return prev.filter((r) => r.set.toLowerCase() !== key);
+        return prev.filter((r) => String(r?.set || '').toLowerCase() !== key);
       }
       return [...prev, createEmptyScopeFilterRule(clean)];
     });
@@ -12082,14 +12236,14 @@ function MultiSetScopeFilterBar({
 
   const removeSetFromScope = (setName) => {
     const key = String(setName || '').toLowerCase();
-    updateActiveRules((prev) => prev.filter((r) => r.set.toLowerCase() !== key));
+    updateActiveRules((prev) => prev.filter((r) => String(r?.set || '').toLowerCase() !== key));
   };
 
   const mutateSetRule = (setName, mutatorFn) => {
     const key = String(setName || '').toLowerCase();
     updateActiveRules((prev) =>
       prev.map((r) => {
-        if (r.set.toLowerCase() !== key) return r;
+        if (String(r?.set || '').toLowerCase() !== key) return r;
         const draft = {
           ...r,
           include_subsets: [...r.include_subsets],
@@ -12265,7 +12419,7 @@ function MultiSetScopeFilterBar({
     updateActiveRules(loaded, true);
     setActivePresetName(preset.name || '');
     setPresetMenuOpen(false);
-    if (loaded.length > 0 && expandedSet && !loaded.some((r) => r.set.toLowerCase() === expandedSet.toLowerCase())) {
+    if (loaded.length > 0 && expandedSet && !loaded.some((r) => String(r?.set || '').toLowerCase() === String(expandedSet).toLowerCase())) {
       setExpandedSet('');
     }
     if (pushNotification) {
@@ -14033,13 +14187,14 @@ function MultiSetScopeFilterBar({
         ) : (
           <div ref={scopeChipsBarRef} className="flex flex-wrap items-center gap-1.5 pt-0.5">
             {activeRules.map((rule) => {
-              const isExpanded = expandedSet.toLowerCase() === rule.set.toLowerCase();
+              const ruleSetLow = String(rule?.set || '').toLowerCase();
+              const isExpanded = String(expandedSet || '').toLowerCase() === ruleSetLow;
               const setCnt = getPerSetCount(rule.set);
               return (
                 <div
                   key={rule.set}
                   ref={(el) => {
-                    if (el) setChipRefsMap.current[rule.set.toLowerCase()] = el;
+                    if (el && ruleSetLow) setChipRefsMap.current[ruleSetLow] = el;
                   }}
                   className={`inline-flex flex-wrap items-center gap-1 rounded-xl px-2 py-1 border transition ${
                     isExpanded
@@ -14052,7 +14207,7 @@ function MultiSetScopeFilterBar({
                     <button
                       type="button"
                       onClick={(e) => {
-                        activeSubfilterAnchorRef.current = setChipRefsMap.current[rule.set.toLowerCase()] || e.currentTarget;
+                        activeSubfilterAnchorRef.current = setChipRefsMap.current[ruleSetLow] || e.currentTarget;
                         setExpandedSet(isExpanded ? '' : rule.set);
                       }}
                       title={`Click to refine subsets, parallels, card types & attributes for ${rule.set}`}
@@ -14218,7 +14373,7 @@ function MultiSetScopeFilterBar({
                           type="button"
                           onClick={() => setExpandedSet(r.set)}
                           className={`px-2 py-0.5 rounded-lg text-[10px] font-semibold border transition ${
-                            r.set.toLowerCase() === expandedRule.set.toLowerCase()
+                            String(r?.set || '').toLowerCase() === String(expandedRule?.set || '').toLowerCase()
                               ? 'bg-cyan-500/25 border-cyan-400 text-cyan-100'
                               : 'bg-slate-950 border-slate-800 text-slate-400 hover:text-slate-200'
                           }`}
@@ -16404,7 +16559,7 @@ function ValuesCompsHistoryChart({ history = [] }) {
         </div>
         {hovered && (
           <div className="font-mono text-[10.5px] text-sky-300">
-            {String(hovered.timestamp || '').slice(0, 10)} • Active: {hovered.active_value != null ? `$${Number(hovered.active_value).toFixed(2)}` : '—'} • {hovered.source || ''}
+            {String(hovered.timestamp || '').slice(0, 10)} • Active: {hovered.active_value != null && hovered.active_value !== '' && Number.isFinite(safeNum(hovered.active_value, NaN)) ? `$${safeNum(hovered.active_value, 0).toFixed(2)}` : '—'} • {hovered.source || ''}
           </div>
         )}
       </div>
@@ -16541,7 +16696,11 @@ function ValuesCompsWorkspace({ skin, inventory, openInventoryEditorForSkus, pus
     [rows]
   );
 
-  const fmtMoney = (v) => (v === null || v === undefined || v === '' || Number.isNaN(Number(v)) ? '—' : `$${Number(v).toFixed(2)}`);
+  const fmtMoney = (v) => {
+    if (v === null || v === undefined || v === '') return '—';
+    const n = safeNum(v, NaN);
+    return Number.isFinite(n) ? `$${n.toFixed(2)}` : '—';
+  };
 
   const fetchList = () => {
     setLoadingList(true);
@@ -16917,7 +17076,7 @@ function ValuesCompsWorkspace({ skin, inventory, openInventoryEditorForSkus, pus
         sku: activeCopy.sku,
         card_key: detail?.card_key || selectedCardKey,
         action,
-        amount: action === 'set' ? Number(manualAmount) : undefined,
+        amount: action === 'set' ? safeNum(manualAmount, NaN) : undefined,
         grade_context: manualGradeCtx,
         note: manualNote,
         apply_to_all_copies: manualApplyAllCopies,
@@ -16933,7 +17092,7 @@ function ValuesCompsWorkspace({ skin, inventory, openInventoryEditorForSkus, pus
             action === 'clear' ? 'Manual Value Cleared' : 'Manual Value Saved',
             action === 'clear'
               ? `Cleared manual override on ${manualApplyAllCopies ? 'all active copies' : `SKU ${activeCopy.sku}`}.`
-              : `Set manual value $${Number(manualAmount).toFixed(2)} on ${manualApplyAllCopies ? 'all active copies' : `SKU ${activeCopy.sku}`}.`,
+              : `Set manual value $${safeNum(manualAmount, 0).toFixed(2)} on ${manualApplyAllCopies ? 'all active copies' : `SKU ${activeCopy.sku}`}.`,
             'Collection',
             'success',
             { toastOnly: true }
@@ -18315,7 +18474,11 @@ function MarketplaceAutomationWorkspace({ skin, inventory, pushNotification }) {
   const [collxDispatchReport, setCollxDispatchReport] = useState(null);
   const [companionModalData, setCompanionModalData] = useState(null);
 
-  const fmtMoney = (v) => (v === null || v === undefined || v === '' || Number.isNaN(Number(v)) ? '—' : `$${Number(v).toFixed(2)}`);
+  const fmtMoney = (v) => {
+    if (v === null || v === undefined || v === '') return '—';
+    const n = safeNum(v, NaN);
+    return Number.isFinite(n) ? `$${n.toFixed(2)}` : '—';
+  };
 
   const INTEGRATION_BADGES = {
     official_api: { label: 'Official API', cls: 'bg-sky-950 border-sky-700 text-sky-200' },
@@ -21259,8 +21422,8 @@ function StorefrontPricingPolicyStudioCard({ skin, pushNotification }) {
           <div className="bg-slate-900/90 border border-slate-800 rounded-lg p-2">
             <div className="text-[10px] text-slate-400 font-sans">Gross / Bundle Sale</div>
             <div className="text-white font-bold">
-              ${Number(activePrev.discounted_sale_price ?? 0).toFixed(2)}
-              {Number(activePrev.discount_pct || 0) > 0 && <span className="text-[10px] text-amber-300 ml-1">(-{activePrev.discount_pct}%)</span>}
+              ${safeNum(activePrev.discounted_sale_price, 0).toFixed(2)}
+              {safeNum(activePrev.discount_pct, 0) > 0 && <span className="text-[10px] text-amber-300 ml-1">(-{activePrev.discount_pct}%)</span>}
             </div>
           </div>
           <div className="bg-slate-900/90 border border-slate-800 rounded-lg p-2">
@@ -21269,26 +21432,26 @@ function StorefrontPricingPolicyStudioCard({ skin, pushNotification }) {
           </div>
           <div className="bg-slate-900/90 border border-slate-800 rounded-lg p-2">
             <div className="text-[10px] text-slate-400 font-sans">Est. Postage</div>
-            <div className="text-slate-200 font-bold">${Number(activePrev.shipping_cost_est ?? 0).toFixed(2)}</div>
+            <div className="text-slate-200 font-bold">${safeNum(activePrev.shipping_cost_est, 0).toFixed(2)}</div>
           </div>
           <div className="bg-slate-900/90 border border-slate-800 rounded-lg p-2">
             <div className="text-[10px] text-slate-400 font-sans">Platform Fee</div>
-            <div className="text-rose-300 font-bold">-${Number(activePrev.platform_fee ?? 0).toFixed(2)}</div>
+            <div className="text-rose-300 font-bold">-${safeNum(activePrev.platform_fee, 0).toFixed(2)}</div>
           </div>
           <div className="bg-slate-900/90 border border-slate-800 rounded-lg p-2">
             <div className="text-[10px] text-slate-400 font-sans">Supplies COGS</div>
-            <div className="text-rose-300 font-bold">-${Number(activePrev.supplies_cost ?? 0).toFixed(2)}</div>
+            <div className="text-rose-300 font-bold">-${safeNum(activePrev.supplies_cost, 0).toFixed(2)}</div>
           </div>
           <div className="bg-emerald-950/75 border border-emerald-600/75 rounded-lg p-2">
             <div className="text-[10px] text-emerald-300 font-sans font-bold">Net Pocket Profit</div>
-            <div className={`text-sm font-extrabold ${Number(activePrev.net_pocket_profit ?? 0) >= 0 ? 'text-emerald-300' : 'text-rose-300'}`}>
-              ${Number(activePrev.net_pocket_profit ?? 0).toFixed(2)}
+            <div className={`text-sm font-extrabold ${safeNum(activePrev.net_pocket_profit, 0) >= 0 ? 'text-emerald-300' : 'text-rose-300'}`}>
+              ${safeNum(activePrev.net_pocket_profit, 0).toFixed(2)}
             </div>
           </div>
         </div>
         {activePrev.requires_bundle_min_order && (
           <div className="text-[11px] text-amber-300 font-semibold">
-            ⚠️ Below min-order policy (${Number(activePrev.min_order_total ?? 2).toFixed(2)} or {activePrev.min_cards_under_dollar ?? 2}+ sub-$1 cards) — recommend bundling!
+            ⚠️ Below min-order policy (${safeNum(activePrev.min_order_total, 2).toFixed(2)} or {activePrev.min_cards_under_dollar ?? 2}+ sub-$1 cards) — recommend bundling!
           </div>
         )}
       </div>
@@ -21383,7 +21546,7 @@ function CompAuditDrawer({ target, onClose, skin, pushNotification, onValuationU
         if (res && (res.ok || res.success)) {
           fetchAudit();
           if (onValuationUpdated) onValuationUpdated(res);
-          pushNotification('🧠 AI Deep-Comp Complete', `Grounded valuation via ${aiModel}: Market $${Number(res.Market_Value ?? res.market_value ?? 0).toFixed(2)}`, 'Valuation', 'success');
+          pushNotification('🧠 AI Deep-Comp Complete', `Grounded valuation via ${aiModel}: Market $${safeNum(res.Market_Value ?? res.market_value, 0).toFixed(2)}`, 'Valuation', 'success');
         } else {
           pushNotification('AI Deep-Comp Failed', res?.error || 'Check GEMINI_API_KEY in Private API Vault.', 'Valuation', 'warning');
         }
@@ -21466,27 +21629,27 @@ function CompAuditDrawer({ target, onClose, skin, pushNotification, onValuationU
             <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 font-mono">
               <div className="bg-slate-950 border border-slate-800 rounded-xl p-3">
                 <div className="text-[10px] text-slate-400 font-sans">Market Value (55th pct)</div>
-                <div className="text-base font-extrabold text-white">${Number(audit?.market_value ?? cardObj.Raw_Price ?? 0).toFixed(2)}</div>
-                <div className="text-[10px] text-slate-500 font-sans">Floor: ${Number(audit?.Min_Sale_Price ?? cardObj.Min_Sale_Price ?? 0.20).toFixed(2)}</div>
+                <div className="text-base font-extrabold text-white">${safeNum(audit?.market_value ?? cardObj.Raw_Price, 0).toFixed(2)}</div>
+                <div className="text-[10px] text-slate-500 font-sans">Floor: ${safeNum(audit?.Min_Sale_Price ?? cardObj.Min_Sale_Price, 0.20).toFixed(2)}</div>
               </div>
               <div className="bg-slate-950 border border-emerald-700/60 rounded-xl p-3">
                 <div className="text-[10px] text-emerald-300 font-sans">Suggested Ask (80th pct)</div>
-                <div className="text-base font-extrabold text-emerald-300">${Number(audit?.suggested_list_price ?? cardObj.Rec_Sale_Price ?? 0).toFixed(2)}</div>
+                <div className="text-base font-extrabold text-emerald-300">${safeNum(audit?.suggested_list_price ?? cardObj.Rec_Sale_Price, 0).toFixed(2)}</div>
                 <div className="text-[10px] text-slate-400 font-sans">
-                  CollX ${Number(audit?.collx_list_price ?? audit?.suggested_list_price ?? 0.99).toFixed(2)} • eBay ${Number(audit?.ebay_list_price ?? 1.25).toFixed(2)}
+                  CollX ${safeNum(audit?.collx_list_price ?? audit?.suggested_list_price, 0.99).toFixed(2)} • eBay ${safeNum(audit?.ebay_list_price, 1.25).toFixed(2)}
                 </div>
               </div>
               <div className="bg-slate-950 border border-slate-800 rounded-xl p-3">
                 <div className="text-[10px] text-slate-400 font-sans">Shipping Tier</div>
                 <div className="text-xs font-extrabold text-sky-300 truncate">{audit?.shipping_tier || profit.shipping_tier || 'PWE'}</div>
-                <div className="text-[10px] text-slate-400">Est. Postage: ${Number(profit.shipping_cost_est ?? audit?.Shipping_Cost_Est ?? 0.78).toFixed(2)}</div>
+                <div className="text-[10px] text-slate-400">Est. Postage: ${safeNum(profit.shipping_cost_est ?? audit?.Shipping_Cost_Est, 0.78).toFixed(2)}</div>
               </div>
               <div className="bg-slate-950 border border-cyan-700/60 rounded-xl p-3">
                 <div className="text-[10px] text-cyan-300 font-sans">Net Pocket Profit</div>
-                <div className={`text-base font-extrabold ${Number(audit?.net_pocket_profit ?? profit.net_pocket_profit ?? 0) >= 0 ? 'text-cyan-300' : 'text-rose-300'}`}>
-                  ${Number(audit?.net_pocket_profit ?? profit.net_pocket_profit ?? 0).toFixed(2)}
+                <div className={`text-base font-extrabold ${safeNum(audit?.net_pocket_profit ?? profit.net_pocket_profit, 0) >= 0 ? 'text-cyan-300' : 'text-rose-300'}`}>
+                  ${safeNum(audit?.net_pocket_profit ?? profit.net_pocket_profit, 0).toFixed(2)}
                 </div>
-                <div className="text-[10px] text-slate-400">Fees -${Number(profit.platform_fee ?? 0).toFixed(2)} • COGS -${Number(profit.supplies_cost ?? 0).toFixed(2)}</div>
+                <div className="text-[10px] text-slate-400">Fees -${safeNum(profit.platform_fee, 0).toFixed(2)} • COGS -${safeNum(profit.supplies_cost, 0).toFixed(2)}</div>
               </div>
             </div>
 
@@ -21501,30 +21664,30 @@ function CompAuditDrawer({ target, onClose, skin, pushNotification, onValuationU
               <div className="grid grid-cols-2 sm:grid-cols-6 gap-2 font-mono text-[11px]">
                 <div className="bg-slate-900/90 rounded-lg p-2 border border-slate-800">
                   <div className="text-[10px] text-slate-400 font-sans">Proj. PSA 9</div>
-                  <div className="text-white font-bold">${Number(grading.projected_psa9 ?? grading.PSA_9_Price ?? 0).toFixed(2)}</div>
+                  <div className="text-white font-bold">${safeNum(grading.projected_psa9 ?? grading.PSA_9_Price, 0).toFixed(2)}</div>
                 </div>
                 <div className="bg-slate-900/90 rounded-lg p-2 border border-slate-800">
                   <div className="text-[10px] text-slate-400 font-sans">Proj. PSA 10</div>
-                  <div className="text-emerald-300 font-bold">${Number(grading.projected_psa10 ?? grading.PSA_10_Price ?? 0).toFixed(2)}</div>
+                  <div className="text-emerald-300 font-bold">${safeNum(grading.projected_psa10 ?? grading.PSA_10_Price, 0).toFixed(2)}</div>
                 </div>
                 <div className="bg-slate-900/90 rounded-lg p-2 border border-slate-800">
                   <div className="text-[10px] text-slate-400 font-sans">PSA Fee</div>
-                  <div className="text-rose-300 font-bold">${Number(grading.grading_fee_psa ?? 24.99).toFixed(2)}</div>
+                  <div className="text-rose-300 font-bold">${safeNum(grading.grading_fee_psa, 24.99).toFixed(2)}</div>
                 </div>
                 <div className="bg-slate-900/90 rounded-lg p-2 border border-slate-800">
                   <div className="text-[10px] text-slate-400 font-sans">Gem Rate</div>
                   <div className="text-sky-300 font-bold">
-                    {grading.gem_rate !== null && grading.gem_rate !== undefined ? `${(Number(grading.gem_rate) * 100).toFixed(1)}%` : 'Est. Matrix'}
+                    {grading.gem_rate !== null && grading.gem_rate !== undefined && Number.isFinite(safeNum(grading.gem_rate, NaN)) ? `${(safeNum(grading.gem_rate, 0) * 100).toFixed(1)}%` : 'Est. Matrix'}
                   </div>
                 </div>
                 <div className="bg-slate-900/90 rounded-lg p-2 border border-slate-800">
                   <div className="text-[10px] text-slate-400 font-sans">Grading Net EV</div>
-                  <div className="text-violet-200 font-bold">${Number(grading.grading_net_ev ?? grading.Grading_Net_EV ?? 0).toFixed(2)}</div>
+                  <div className="text-violet-200 font-bold">${safeNum(grading.grading_net_ev ?? grading.Grading_Net_EV, 0).toFixed(2)}</div>
                 </div>
                 <div className="bg-slate-900/90 rounded-lg p-2 border border-slate-800">
                   <div className="text-[10px] text-slate-400 font-sans">Grading ROI %</div>
-                  <div className={`font-bold ${Number(grading.grading_roi_pct ?? 0) >= 25 ? 'text-emerald-300' : 'text-amber-300'}`}>
-                    {Number(grading.grading_roi_pct ?? grading.Grading_ROI_Pct ?? 0).toFixed(1)}%
+                  <div className={`font-bold ${safeNum(grading.grading_roi_pct ?? grading.Grading_ROI_Pct, 0) >= 25 ? 'text-emerald-300' : 'text-amber-300'}`}>
+                    {safeNum(grading.grading_roi_pct ?? grading.Grading_ROI_Pct, 0).toFixed(1)}%
                   </div>
                 </div>
               </div>
@@ -21576,7 +21739,7 @@ function CompAuditDrawer({ target, onClose, skin, pushNotification, onValuationU
                           )}
                           <span className="text-[10px] text-slate-400">{lc.relationship || 'Lateral Anchor'} {lc.sale_date ? `• ${lc.sale_date}` : ''}</span>
                         </div>
-                        <span className="font-mono font-bold text-emerald-300">${Number(lc.item_price ?? lc.price ?? 0).toFixed(2)}</span>
+                        <span className="font-mono font-bold text-emerald-300">${safeNum(lc.item_price ?? lc.price, 0).toFixed(2)}</span>
                       </div>
                     ))}
                   </div>
@@ -21615,8 +21778,8 @@ function CompAuditDrawer({ target, onClose, skin, pushNotification, onValuationU
                               )}
                             </td>
                             <td className="p-2 font-mono text-slate-400 whitespace-nowrap">{c.sale_date || c.date || '—'}</td>
-                            <td className="p-2 font-mono font-bold text-emerald-300 text-right">${Number(c.item_price ?? c.price ?? 0).toFixed(2)}</td>
-                            <td className="p-2 font-mono text-slate-400 text-right">{Number(c.recency_weight ?? c.weight ?? 1.0).toFixed(2)}×</td>
+                            <td className="p-2 font-mono font-bold text-emerald-300 text-right">${safeNum(c.item_price ?? c.price, 0).toFixed(2)}</td>
+                            <td className="p-2 font-mono text-slate-400 text-right">{safeNum(c.recency_weight ?? c.weight, 1.0).toFixed(2)}×</td>
                           </tr>
                         );
                       })}
@@ -21664,7 +21827,7 @@ function CompAuditDrawer({ target, onClose, skin, pushNotification, onValuationU
                                 </span>
                               </td>
                               <td className="p-2 font-mono text-slate-500 text-right">
-                                {vc.item_price || vc.price ? `$${Number(vc.item_price ?? vc.price ?? 0).toFixed(2)}` : '—'}
+                                {vc.item_price || vc.price ? `$${safeNum(vc.item_price ?? vc.price, 0).toFixed(2)}` : '—'}
                               </td>
                             </tr>
                           );
@@ -22164,10 +22327,10 @@ function TwoPhaseCommitActionGroup({
                   <span className="font-mono font-bold text-white truncate">{b.batchName}</span>
                   <div className="flex items-center gap-1.5 shrink-0">
                     <span className="px-2 py-0.5 rounded-full bg-emerald-950 border border-emerald-700/70 text-emerald-200 font-bold">
-                      {Number(b.readyCount ?? Math.max(0, b.cardCount - b.needsReviewCount)).toLocaleString()} ready
+                      {safeNum(b.readyCount, Math.max(0, safeNum(b.cardCount, 0) - safeNum(b.needsReviewCount, 0))).toLocaleString()} ready
                     </span>
                     <span className="px-2 py-0.5 rounded-full bg-amber-950 border border-amber-600/70 text-amber-200 font-bold">
-                      {Number(b.holdoutCount ?? b.needsReviewCount).toLocaleString()} holdout(s)
+                      {safeNum(b.holdoutCount ?? b.needsReviewCount, 0).toLocaleString()} holdout(s)
                     </span>
                   </div>
                 </div>
@@ -25200,9 +25363,143 @@ function LabelHubBulkPrintButton({ queuedSkuList, setInventory, pushNotification
   );
 }
 
+function RemoteMobileAuthBanner({ onAuthenticated }) {
+  const [authNeeded, setAuthNeeded] = useState(() => {
+    if (typeof window === 'undefined') return false;
+    if (isLoopbackHostname(window.location && window.location.hostname)) return false;
+    return Boolean(window.__tabulasMobileAuthNeeded);
+  });
+  const [dismissed, setDismissed] = useState(false);
+  const [tokenInput, setTokenInput] = useState('');
+  const [submitting, setSubmitting] = useState(false);
+  const [errMsg, setErrMsg] = useState('');
+  const [hasSavedToken, setHasSavedToken] = useState(() => {
+    if (typeof window === 'undefined' || typeof window.__tabulasGetSavedMobileToken !== 'function') return false;
+    return Boolean(window.__tabulasGetSavedMobileToken());
+  });
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return undefined;
+    if (isLoopbackHostname(window.location && window.location.hostname)) return undefined;
+    const onAuthReq = (ev) => {
+      setAuthNeeded(true);
+      setDismissed(false);
+      const saved = typeof window.__tabulasGetSavedMobileToken === 'function' ? Boolean(window.__tabulasGetSavedMobileToken()) : false;
+      setHasSavedToken(saved);
+      if (ev?.detail?.reason === 'invalid_or_revoked') {
+        setErrMsg('Saved Mobile Companion token was rejected or revoked. Paste an active token below.');
+      }
+    };
+    const onSessionReady = () => {
+      setAuthNeeded(false);
+      setDismissed(false);
+      setErrMsg('');
+      setTokenInput('');
+      setHasSavedToken(true);
+    };
+    window.addEventListener('tabulas:mobile-auth-required', onAuthReq);
+    window.addEventListener('tabulas:mobile-session-ready', onSessionReady);
+    return () => {
+      window.removeEventListener('tabulas:mobile-auth-required', onAuthReq);
+      window.removeEventListener('tabulas:mobile-session-ready', onSessionReady);
+    };
+  }, []);
+
+  if (!authNeeded || dismissed) return null;
+  if (typeof window !== 'undefined' && isLoopbackHostname(window.location && window.location.hostname)) return null;
+
+  const handleConnect = (e) => {
+    if (e && typeof e.preventDefault === 'function') e.preventDefault();
+    const candidate = String(tokenInput || '').trim();
+    if (!candidate || submitting) return;
+    setSubmitting(true);
+    setErrMsg('');
+    const syncFn = typeof window !== 'undefined' && typeof window.__tabulasSyncMobileSession === 'function'
+      ? window.__tabulasSyncMobileSession
+      : null;
+    Promise.resolve(syncFn ? syncFn(candidate) : { ok: false, status: 0 })
+      .then((res) => {
+        if (res && res.ok) {
+          setTokenInput('');
+          setHasSavedToken(true);
+          setAuthNeeded(false);
+          if (typeof onAuthenticated === 'function') onAuthenticated();
+        } else {
+          setErrMsg('Invalid or revoked Mobile Companion token. Pair a device in Desktop Settings → Private API Vault.');
+        }
+      })
+      .catch(() => {
+        setErrMsg('Network error establishing Mobile Companion session.');
+      })
+      .finally(() => setSubmitting(false));
+  };
+
+  const handleClearSaved = () => {
+    if (typeof window !== 'undefined' && typeof window.__tabulasClearMobileSession === 'function') {
+      window.__tabulasClearMobileSession();
+    } else {
+      safeLocalStorageRemove('tabulas.mobileBearerToken');
+    }
+    setTokenInput('');
+    setHasSavedToken(false);
+    setErrMsg('Cleared saved token from this browser.');
+  };
+
+  const bannerNode = (
+    <div
+      style={{ position: 'fixed', top: '10px', left: '50%', transform: 'translateX(-50%)', zIndex: 100090 }}
+      className="w-[94vw] max-w-2xl rounded-2xl bg-slate-950/95 border border-cyan-500/80 shadow-2xl backdrop-blur-md px-3.5 py-2.5 text-xs text-slate-100"
+    >
+      <form onSubmit={handleConnect} className="flex flex-wrap items-center gap-2">
+        <span className="font-extrabold text-cyan-300 whitespace-nowrap">📱 Remote Mobile Auth</span>
+        <input
+          type="password"
+          autoComplete="off"
+          spellCheck={false}
+          value={tokenInput}
+          onChange={(e) => setTokenInput(e.target.value)}
+          placeholder="Paste Mobile Companion Bearer token (tch_mob_...)"
+          aria-label="Mobile Companion Bearer Token"
+          className="flex-1 min-w-[200px] bg-slate-900 border border-slate-700 focus:border-cyan-400 rounded-xl px-2.5 py-1.5 text-xs font-mono text-white placeholder-slate-500 focus:outline-none"
+        />
+        <button
+          type="submit"
+          disabled={submitting || !String(tokenInput || '').trim()}
+          className="px-3 py-1.5 rounded-xl bg-cyan-600 hover:bg-cyan-500 disabled:opacity-45 text-white font-bold text-xs"
+        >
+          {submitting ? '⏳ Connecting...' : '🔑 Connect'}
+        </button>
+        {hasSavedToken && (
+          <button
+            type="button"
+            onClick={handleClearSaved}
+            className="px-2.5 py-1.5 rounded-xl bg-rose-950/80 hover:bg-rose-900 border border-rose-700/70 text-rose-200 font-semibold text-[11px]"
+          >
+            Clear Saved
+          </button>
+        )}
+        <button
+          type="button"
+          onClick={() => setDismissed(true)}
+          title="Dismiss banner"
+          className="px-2 py-1 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-700 text-slate-400 hover:text-white font-bold"
+        >
+          ✕
+        </button>
+      </form>
+      {errMsg && <div className="mt-1.5 text-[11px] text-amber-300 font-medium">{errMsg}</div>}
+    </div>
+  );
+
+  if (typeof ReactDOM !== 'undefined' && typeof ReactDOM.createPortal === 'function' && typeof document !== 'undefined' && document.body) {
+    return ReactDOM.createPortal(bannerNode, document.body);
+  }
+  return bannerNode;
+}
+
 function App() {
-  const [skinKey, setSkinKey] = useState(() => resolveChromePulseSkinKey(localStorage.getItem('tabulas_skin')));
-  const [devMode, setDevMode] = useState(() => localStorage.getItem('tabulas_dev_mode') === 'true');
+  const [skinKey, setSkinKey] = useState(() => resolveChromePulseSkinKey(safeLocalStorageGet('tabulas_skin', '')));
+  const [devMode, setDevMode] = useState(() => safeLocalStorageGet('tabulas_dev_mode', 'false') === 'true');
   const [deepDiveEditorMode, setDeepDiveEditorMode] = useState(() => loadDeepDivePrefsV2().editorMode);
   const updateDeepDiveEditorMode = (mode) => {
     const next = mode === 'frame' ? 'frame' : 'overlay';
@@ -28117,10 +28414,10 @@ function App() {
     setActivePage(pageId);
   };
 
-  const changeSkin = (key) => { setSkinKey(key); localStorage.setItem('tabulas_skin', key); };
+  const changeSkin = (key) => { setSkinKey(key); safeLocalStorageSet('tabulas_skin', key); };
   const toggleDevMode = (val) => {
     setDevMode(val);
-    localStorage.setItem('tabulas_dev_mode', String(val));
+    safeLocalStorageSet('tabulas_dev_mode', String(val));
     if (!val && activePage === 'dev_tools') {
       setActivePage('dashboard');
     }
@@ -28144,7 +28441,10 @@ function App() {
     if (q) params.set('q', q);
     params.set('page', String(pg));
     params.set('limit', String(lim));
-    fetch(`${NODE_API_BASE}/checklists?${params.toString()}`).then((r) => r.json()).then((d) => d && setChkData(d)).catch(() => {});
+    fetch(`${NODE_API_BASE}/checklists?${params.toString()}`)
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d) => { if (d && Array.isArray(d.rows)) setChkData(d); })
+      .catch(() => {});
   };
 
   const multifeedPollInFlightRef = useRef(false);
@@ -28364,14 +28664,18 @@ function App() {
     }).catch(() => {});
     fetch(`${NODE_API_BASE}/directory`).then((r) => r.json()).then((d) => Array.isArray(d) && setDirectoryRows(d)).catch(() => {});
     fetch(`${NODE_API_BASE}/config/set-cart`).then((r) => r.json()).then((c) => { if (Array.isArray(c)) { setSetCart(c); if (c.length > 0) setShowCartSidebar(true); } }).catch(() => {});
-    fetch(`${NODE_API_BASE}/market-data`).then((r) => r.json()).then((m) => {
-      if (m) {
+    fetch(`${NODE_API_BASE}/market-data`).then((r) => (r.ok ? r.json() : null)).then((m) => {
+      if (m && m.ok !== false && m.success !== false) {
         setMarketData(m);
         if (m.alertSettings) setAlertCfg((prev) => ({ ...prev, ...m.alertSettings }));
       }
     }).catch(() => {});
-    fetch(`${NODE_API_BASE}/sales/lots`).then((r) => r.json()).then((l) => l && setLotsData(l)).catch(() => {});
-    fetch(`${NODE_API_BASE}/sales/strategy-recommendations`).then((r) => r.json()).then((sr) => sr && setStrategyRecs(sr)).catch(() => {});
+    fetch(`${NODE_API_BASE}/sales/lots`).then((r) => (r.ok ? r.json() : null)).then((l) => {
+      if (l && Array.isArray(l.lots)) setLotsData(l);
+    }).catch(() => {});
+    fetch(`${NODE_API_BASE}/sales/strategy-recommendations`).then((r) => (r.ok ? r.json() : null)).then((sr) => {
+      if (sr && sr.ok !== false && sr.success !== false) setStrategyRecs(sr);
+    }).catch(() => {});
     fetch(`${NODE_API_BASE}/sales-data`).then((r) => r.json()).then((sd) => sd && Array.isArray(sd.listingDrafts) && setListingDrafts(sd.listingDrafts)).catch(() => {});
     fetch(`${NODE_API_BASE}/expenses`).then((r) => r.json()).then((ex) => {
       if (ex) {
@@ -28390,9 +28694,11 @@ function App() {
       if (nt && Array.isArray(nt.history)) setNotificationHistory(nt.history);
       else if (nt && Array.isArray(nt.notifications)) setNotificationHistory(nt.notifications);
     }).catch(() => {});
-    fetch(`${NODE_API_BASE}/rate-learner`).then((r) => r.json()).then((rl) => rl && setRateLearnerStats(rl)).catch(() => {});
-    fetch(`${NODE_API_BASE}/dashboard/summary`).then((r) => r.json()).then((ds) => {
-      if (ds && typeof ds === 'object') setDashboardSummary(ds);
+    fetch(`${NODE_API_BASE}/rate-learner`).then((r) => (r.ok ? r.json() : null)).then((rl) => {
+      if (rl && rl.ok !== false && rl.success !== false) setRateLearnerStats(rl);
+    }).catch(() => {});
+    fetch(`${NODE_API_BASE}/dashboard/summary`).then((r) => (r.ok ? r.json() : null)).then((ds) => {
+      if (ds && typeof ds === 'object' && ds.ok !== false && ds.success !== false) setDashboardSummary(ds);
     }).catch(() => {});
     refreshComputeStatus(false);
     fetch(`${NODE_API_BASE}/scraper/settings`)
@@ -28417,6 +28723,20 @@ function App() {
 
   const refreshAllHubDataRef = useRef(refreshAllHubData);
   refreshAllHubDataRef.current = refreshAllHubData;
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return undefined;
+    const onMobSessionReady = () => {
+      invalidatePollETagCache();
+      setBatchImgBust((v) => v + 1);
+      setInvEditorImgBust(Date.now());
+      if (typeof refreshAllHubDataRef.current === 'function') {
+        refreshAllHubDataRef.current();
+      }
+    };
+    window.addEventListener('tabulas:mobile-session-ready', onMobSessionReady);
+    return () => window.removeEventListener('tabulas:mobile-session-ready', onMobSessionReady);
+  }, []);
 
   const refreshInventoryAssets = () => {
     setLoadingInventoryAssets(true);
@@ -28735,7 +29055,9 @@ function App() {
         .catch(() => {});
     }
     if (activePage === 'dev_tools' && devMode) {
-      fetch(`${NODE_API_BASE}/rate-learner`).then((r) => r.json()).then((rl) => rl && setRateLearnerStats(rl)).catch(() => {});
+      fetch(`${NODE_API_BASE}/rate-learner`).then((r) => (r.ok ? r.json() : null)).then((rl) => {
+        if (rl && rl.ok !== false && rl.success !== false) setRateLearnerStats(rl);
+      }).catch(() => {});
       refreshGradingLearningStatus();
     }
   }, [activePage, devMode]);
@@ -28774,7 +29096,7 @@ function App() {
 
   useEffect(() => {
     if (activePage !== 'listing_writer') return;
-    const activeCard = inventory.find((c) => c.SKU === writerSku);
+    const activeCard = inventory.find((c) => String(c.SKU ?? '') === String(writerSku ?? ''));
     const targetSet = activeCard?.Set || '';
     if (!targetSet || targetSet === setBlurbSet) return;
     setSetBlurbSet(targetSet);
@@ -28809,8 +29131,8 @@ function App() {
     setCompletionLoading(true);
     const p = new URLSearchParams({ set: completionSet, modeIdx: String(completionModeIdx), excludeSN: String(completionExclSN) });
     fetch(`${NODE_API_BASE}/completion?${p.toString()}`)
-      .then((r) => r.json())
-      .then((d) => { if (!cancelled && d) setCompletionData(d); })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d) => { if (!cancelled && d && d.ok !== false && d.success !== false) setCompletionData(d); })
       .catch(() => {})
       .finally(() => { if (!cancelled) setCompletionLoading(false); });
     return () => { cancelled = true; };
@@ -28820,7 +29142,9 @@ function App() {
     if (activePage !== 'card_purchase_planner' || !plannerSet) return;
     const timer = setTimeout(() => {
       const p = new URLSearchParams({ set: plannerSet, subset: plannerSubset, player: plannerPlayer, maxBudget: String(plannerMaxBudget), excludeSN: String(plannerExclSN) });
-      fetch(`${NODE_API_BASE}/purchase-planner?${p.toString()}`).then((r) => r.json()).then((d) => d && setPlannerData(d)).catch(() => {});
+      fetch(`${NODE_API_BASE}/purchase-planner?${p.toString()}`).then((r) => (r.ok ? r.json() : null)).then((d) => {
+        if (d && d.ok !== false && d.success !== false) setPlannerData(d);
+      }).catch(() => {});
     }, plannerPlayer ? 240 : 0);
     return () => clearTimeout(timer);
   }, [activePage, plannerSet, plannerSubset, plannerPlayer, plannerMaxBudget, plannerExclSN]);
@@ -29482,8 +29806,10 @@ function App() {
       .then((r) => r.json().then((res) => ({ ok: r.ok, status: r.status, res })))
       .then(({ ok, status, res }) => {
         if (ok && res && res.success) {
-          if (res.inventoryRows) setInventory(res.inventoryRows);
-          fetch(`${NODE_API_BASE}/sales/strategy-recommendations`).then((r) => r.json()).then((sr) => sr && setStrategyRecs(sr)).catch(() => {});
+          if (Array.isArray(res.inventoryRows)) setInventory(res.inventoryRows);
+          fetch(`${NODE_API_BASE}/sales/strategy-recommendations`).then((r) => (r.ok ? r.json() : null)).then((sr) => {
+            if (sr && sr.ok !== false && sr.success !== false) setStrategyRecs(sr);
+          }).catch(() => {});
           pushNotification(applyToInv ? 'Strategy Applied' : 'Expenses.csv Saved', `Saved ${ledgerToSave.length} expense row(s) to Data\\Bookkeeping\\Expenses.csv.`, 'Bookkeeping', 'success', { toastOnly: true });
         } else {
           pushNotification('Save Expenses Failed', res?.error || `HTTP ${status} saving Expenses.csv.`, 'Bookkeeping', 'error');
@@ -31018,6 +31344,7 @@ function App() {
 
   return (
     <div className={`h-screen w-screen overflow-hidden flex ${skin.appBg} ${skin.textMain} font-sans select-none`}>
+      <RemoteMobileAuthBanner />
       {/* LEFT CHROME-PULSE AUTO-COLLAPSING & PINNABLE NAVIGATION RAIL */}
       <div
         onMouseEnter={() => setNavHovered(true)}
@@ -32623,15 +32950,29 @@ function App() {
               };
 
               const executeCommitBatches = (namesList) => {
-                if (!namesList || namesList.length === 0 || committingBatches || isCommitRunning) return;
+                if (!namesList || namesList.length === 0 || committingBatches || isCommitRunning) return Promise.resolve(false);
                 setCommittingBatches(true);
+                const isParkedOnlyCommit = namesList.length === 1 && namesList[0] === '_Parked_Unknowns';
                 const runCommit = () =>
                   fetch(`${NODE_API_BASE}/batches/commit`, {
                     method: 'POST', headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ batchNames: namesList, moveImages: batchMoveAndArchive }),
+                    body: JSON.stringify({
+                      batchNames: namesList,
+                      moveImages: batchMoveAndArchive,
+                      commit_ready_only: isParkedOnlyCommit,
+                    }),
                   })
                     .then((r) => r.json())
                     .then((res) => {
+                      if (res && res.error_code === 'contains_unknown_cards') {
+                        pushNotification(
+                          '⚠️ Unknown / Unconfirmed Holdouts Present',
+                          res.error || 'Park unknown holdouts first or use Smart Commit to commit ready cards and park holdouts.',
+                          'Batch',
+                          'warning'
+                        );
+                        return false;
+                      }
                       if (res?.success) {
                         setBatchDraftEdits({});
                         setBatchSelectedSkus([]);
@@ -32646,7 +32987,7 @@ function App() {
                           const slotLbl = PROCESS_LANES[assignedSlot]?.shortName || assignedSlot;
                           pushNotification(
                             `🎉 Committing ${namesList.length} Batch${namesList.length === 1 ? '' : 'es'} to Inventory`,
-                            `Running in parallel on ${slotLbl} (${Number(res.estimatedCards || 0).toLocaleString()} cards). Track live progress in the Monitor!`,
+                            `Running in parallel on ${slotLbl} (${Number(res.estimatedCards || res.committed_cards || 0).toLocaleString()} cards). Track live progress in the Monitor!`,
                             'Batch',
                             'info'
                           );
@@ -32670,30 +33011,34 @@ function App() {
                             );
                           }
                         }
-                      } else {
-                        pushNotification('Commit Failed', res?.error || 'Could not commit batch(es) to Inventory.', 'Batch', 'error');
+                        return true;
                       }
+                      pushNotification('Commit Failed', res?.error || 'Could not commit batch(es) to Inventory.', 'Batch', 'error');
+                      return false;
                     })
-                    .catch((err) => pushNotification('Commit Error', err.message || 'Network error while committing.', 'Batch', 'error'))
+                    .catch((err) => {
+                      pushNotification('Commit Error', err.message || 'Network error while committing.', 'Batch', 'error');
+                      return false;
+                    })
                     .finally(() => setCommittingBatches(false));
 
                 if (dirtyEditCount > 0) {
-                  flushDirtyEditsAcrossBatches()
+                  return flushDirtyEditsAcrossBatches()
                     .then((saveRes) => {
                       if (!saveRes.ok) {
                         setCommittingBatches(false);
                         pushNotification('Save Before Commit Failed', saveRes.error, 'Batch', 'error');
-                        return;
+                        return false;
                       }
-                      runCommit();
+                      return runCommit();
                     })
                     .catch((err) => {
                       setCommittingBatches(false);
                       pushNotification('Save Error', err.message, 'Batch', 'error');
+                      return false;
                     });
-                } else {
-                  runCommit();
                 }
+                return runCommit();
               };
 
               const executeDeleteBatchCards = (itemsArr) => {
@@ -33434,7 +33779,7 @@ function App() {
                                 const isSel = batchSelectedSkuSet.has(c.SKU);
                                 const isDirty = !!batchDraftEdits[c.SKU];
                                 const tier = parseCardIdTier(c);
-                                const visTipStr = tier.visPct !== null ? `${tier.visPct}% (${tier.vis.toFixed(3)})` : 'No Reference Image';
+                                const visTipStr = tier.visPct !== null ? `${tier.visPct}% (${safeNum(tier.vis, 0).toFixed(3)})` : 'No Reference Image';
                                 const signalTip = `Batch: ${rowBatch}\nOCR Score: ${tier.ocr}\nVisual Confidence: ${visTipStr}\nSignals: ${c.OCR_Signals || 'None'}\nCandidates: ${c.Top_3_Template_Candidates || 'N/A'}`;
                                 const rowCandidateStacks = batchStacksIndex.candidateStacksByBatch.get(rowBatch) || [];
                                 const isCardSightRowBusy = Boolean(
@@ -33898,7 +34243,7 @@ function App() {
                   if (res?.success) {
                     setBatchSelectedSkus((prev) => prev.filter((s) => s !== cObj.SKU));
                     setBatchDraftEdits((prev) => { const cp = { ...prev }; delete cp[cObj.SKU]; return cp; });
-                    if (Array.isArray(res.batches)) setBatches(res.batches);
+                    if (Array.isArray(res.batches)) setBatches(sortBatchesStatically(res.batches));
                     loadBatchesFromDisk(activeBatchName || bn);
                     pushNotification(`Removed SKU ${cObj.SKU}`, `Deleted card from batch '${bn}'.`, 'Batch', 'warning');
                   } else {
@@ -34003,7 +34348,7 @@ function App() {
                           if (Array.isArray(res?.cards)) {
                             setBatches((prev) => prev.map((b) => (b.batchName === ddCardBatch ? { ...b, cards: res.cards.map((x) => ({ ...x, _BatchName: ddCardBatch })) } : b)));
                           } else if (res?.card) {
-                            setBatches((prev) => prev.map((b) => (b.batchName === ddCardBatch ? { ...b, cards: (b.cards || []).map((x) => (x.SKU === res.card.SKU ? { ...x, ...res.card, _BatchName: ddCardBatch } : x)) } : b)));
+                            setBatches((prev) => prev.map((b) => (b.batchName === ddCardBatch ? { ...b, cards: (b.cards || []).map((x) => (String(x.SKU) === String(res.card.SKU) ? { ...x, ...res.card, _BatchName: ddCardBatch } : x)) } : b)));
                           }
                         }}
                         skin={skin}
@@ -34142,7 +34487,7 @@ function App() {
                   if (res?.success) {
                     setBatchSelectedSkus((prev) => prev.filter((s) => s !== cObj.SKU));
                     setBatchDraftEdits((prev) => { const cp = { ...prev }; delete cp[cObj.SKU]; return cp; });
-                    if (Array.isArray(res.batches)) setBatches(res.batches);
+                    if (Array.isArray(res.batches)) setBatches(sortBatchesStatically(res.batches));
                     loadBatchesFromDisk(activeBatchName || bn);
                     pushNotification(`Removed SKU ${cObj.SKU}`, `Deleted card from batch '${bn}'.`, 'Batch', 'warning');
                   } else {
@@ -34971,11 +35316,17 @@ function App() {
                         value={manualCard.CardNumber}
                         onChange={(e) => setManualCard({ ...manualCard, CardNumber: e.target.value })}
                         onBlur={() => {
-                          if (!manualCard.Set || !manualCard.CardNumber.trim()) return;
-                          const p = new URLSearchParams({ set: manualCard.Set, cardNumber: manualCard.CardNumber.trim(), subset: manualCard.Subset || 'Base' });
+                          const cleanManualCn = String(manualCard.CardNumber ?? '').trim();
+                          if (!manualCard.Set || !cleanManualCn) return;
+                          const p = new URLSearchParams({ set: manualCard.Set, cardNumber: cleanManualCn, subset: manualCard.Subset || 'Base' });
                           fetch(`${NODE_API_BASE}/checklists/lookup?${p.toString()}`).then((r) => r.json()).then((d) => {
                             if (d && d.exact && d.exact.player && d.exact.player !== 'Unknown Player') {
-                              setManualCard((prev) => ({ ...prev, Player: d.exact.player, Team: d.exact.team || prev.Team, PrintRun: d.exact.print_run || prev.PrintRun }));
+                              setManualCard((prev) => ({
+                                ...prev,
+                                Player: String(d.exact.player ?? ''),
+                                Team: String(d.exact.team ?? prev.Team ?? ''),
+                                PrintRun: String(d.exact.print_run ?? prev.PrintRun ?? ''),
+                              }));
                             }
                           }).catch(() => {});
                         }}
@@ -34988,7 +35339,7 @@ function App() {
                       <input type="number" min="1" max="50" value={manualCard.Qty} onChange={(e) => setManualCard({ ...manualCard, Qty: Math.max(1, parseInt(e.target.value, 10) || 1) })} placeholder="Qty" className="bg-slate-950 border border-slate-700 rounded-lg px-2 py-1.5 text-xs font-mono" />
                       <button
                         onClick={() => {
-                          if (!manualCard.CardNumber.trim() || !manualCard.Player.trim()) {
+                          if (!String(manualCard.CardNumber ?? '').trim() || !String(manualCard.Player ?? '').trim()) {
                             pushNotification('Missing Fields', 'Enter at least a Card # and Player Name.', 'Inventory', 'warning');
                             return;
                           }
@@ -34996,8 +35347,8 @@ function App() {
                           const newRows = Array.from({ length: manualCard.Qty || 1 }).map(() => ({
                             SKU: '', Status: 'In Stock', Hold_Tag: manualCard.HoldTag || 'For Sale',
                             Set: normalizeSetName(manualCard.Set), Subset: manualCard.Subset || 'Base',
-                            'Card Number': manualCard.CardNumber.replace(/^#/, ''), Player: manualCard.Player,
-                            Team: manualCard.Team, 'Print Run': manualCard.PrintRun, Attributes: '',
+                            'Card Number': String(manualCard.CardNumber ?? '').replace(/^#/, ''), Player: String(manualCard.Player ?? ''),
+                            Team: String(manualCard.Team ?? ''), 'Print Run': String(manualCard.PrintRun ?? ''), Attributes: '',
                             Raw_Price: manualCard.RawPrice || '1.00', Grading_Notes: 'Manual Entry',
                             Label_Printed: 'False', Needs_Review: 'False', Date_Added: nowStr, Source_Batch: 'Manual_Entry',
                           }));
@@ -35893,7 +36244,7 @@ function App() {
                           if (Array.isArray(res?.rows)) {
                             setInventory(res.rows);
                           } else if (res?.card) {
-                            setInventory((prev) => prev.map((row) => (row.SKU === res.card.SKU ? { ...row, ...res.card } : row)));
+                            setInventory((prev) => prev.map((row) => (String(row.SKU) === String(res.card.SKU) ? { ...row, ...res.card } : row)));
                           }
                         }}
                         skin={skin}
@@ -36853,7 +37204,7 @@ function App() {
                     return compareReleaseDateDescThenAlpha(a, b, (x) => x._dispName || x.Folder_Name, trackedSortDir);
                   }
                   const dir = trackedSortDir === 'asc' ? 1 : -1;
-                  if (trackedSortBy === '_sid') return (parseInt(a._sid || '0', 10) - parseInt(b._sid || '0', 10)) * dir;
+                  if (trackedSortBy === '_sid') return ((parseInt(a._sid || '0', 10) || 0) - (parseInt(b._sid || '0', 10) || 0)) * dir;
                   if (trackedSortBy === '_subsetUpdates') return (a._subsetUpdates - b._subsetUpdates) * dir;
                   if (trackedSortBy === '_missingFbTotal') return (a._missingFbTotal - b._missingFbTotal) * dir;
                   const va = String(trackedSortBy === 'Folder_Name' ? a._dispName : (a[trackedSortBy] || '')).toLowerCase();
@@ -37212,7 +37563,7 @@ function App() {
                 <div className="flex flex-wrap items-center justify-between gap-2 shrink-0">
                   <div>
                     <h2 className="text-sm font-bold text-white">
-                      📊 Unified Checklist Viewer — Showing {chkData.rows.length.toLocaleString()} of{' '}
+                      📊 Unified Checklist Viewer — Showing {(chkData.rows || []).length.toLocaleString()} of{' '}
                       <span className={skin.accentText}>{(chkData.totalMatchingCount || 0).toLocaleString()}</span> matching records
                       <span className="text-slate-400 font-normal"> (out of {(chkData.totalRecords || 0).toLocaleString()} total)</span>
                     </h2>
@@ -37260,7 +37611,7 @@ function App() {
                 </div>
                 <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-400 shrink-0 pt-1">
                   <span>
-                    Page {chkPage} of {Math.max(1, Math.ceil((chkData.totalMatchingCount || 0) / chkLimit))} ({(chkData.totalMatchingCount || 0).toLocaleString()} matching records)
+                    Page {Math.min(chkPage, Math.max(1, Math.ceil((chkData.totalMatchingCount || 0) / chkLimit)))} of {Math.max(1, Math.ceil((chkData.totalMatchingCount || 0) / chkLimit))} ({(chkData.totalMatchingCount || 0).toLocaleString()} matching records)
                   </span>
                   <div className="flex items-center gap-2">
                     <select value={chkLimit} onChange={(e) => { setChkLimit(parseInt(e.target.value, 10) || 350); setChkPage(1); }} className="bg-slate-950 border border-slate-700 rounded-lg px-2 py-1 text-xs">
@@ -37405,7 +37756,7 @@ function App() {
                     return compareReleaseDateDescThenAlpha(a, b, (x) => x.Set_Name, dirSortDir);
                   }
                   const dir = dirSortDir === 'asc' ? 1 : -1;
-                  if (dirSortBy === 'SID') return (parseInt(a.SID || '0', 10) - parseInt(b.SID || '0', 10)) * dir;
+                  if (dirSortBy === 'SID') return ((parseInt(a.SID || '0', 10) || 0) - (parseInt(b.SID || '0', 10) || 0)) * dir;
                   const va = String(a[dirSortBy] || '').toLowerCase();
                   const vb = String(b[dirSortBy] || '').toLowerCase();
                   const cmp = va.localeCompare(vb, undefined, { numeric: true }) * dir;
@@ -38033,7 +38384,7 @@ function App() {
                           if (Array.isArray(res?.rows)) {
                             setInventory(res.rows);
                           } else if (res?.card) {
-                            setInventory((prev) => prev.map((row) => (row.SKU === res.card.SKU ? { ...row, ...res.card } : row)));
+                            setInventory((prev) => prev.map((row) => (String(row.SKU) === String(res.card.SKU) ? { ...row, ...res.card } : row)));
                           }
                         }}
                         skin={skin}
@@ -38102,7 +38453,7 @@ function App() {
                 <div className={`${skin.cardBg} border ${skin.border} rounded-2xl p-4 space-y-3 shrink-0`}>
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div>
-                      <h2 className="text-sm font-bold text-white">📚 Multi-Card, Lot &amp; Set Suggestions ({lotsData.lots.length} Bundles)</h2>
+                      <h2 className="text-sm font-bold text-white">📚 Multi-Card, Lot &amp; Set Suggestions ({(lotsData.lots || []).length} Bundles)</h2>
                       <p className="text-xs text-slate-400">Retains your best-graded copy for PC and packages surplus duplicates into Complete Sets, Team Sets &amp; Rainbow Lots.</p>
                     </div>
                     <button onClick={() => fetch(`${NODE_API_BASE}/sales/action`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'auto_allocate', defaultRetainQty: 1 }) }).then((r) => r.json()).then((res) => { if (res.success) { refreshAllHubData(); pushNotification('Auto-Allocation Complete', `Retained ${res.stats?.pc_tagged || 0} PC copies, marked ${res.stats?.for_sale_tagged || 0} surplus For Sale.`, 'Sales', 'success', { toastOnly: true }); } })} className={`px-3 py-1.5 rounded-xl font-bold text-xs ${skin.accentBtn}`}>
@@ -38110,9 +38461,9 @@ function App() {
                     </button>
                   </div>
                   <div className="grid grid-cols-2 md:grid-cols-6 gap-2">
-                    <select value={lotCatF} onChange={(e) => setLotCatF(e.target.value)} className="bg-slate-950 border border-slate-700 rounded-xl px-2.5 py-1.5 text-xs"><option>All Categories</option>{Array.from(new Set(lotsData.lots.map((l) => l.Lot_Category).filter(Boolean))).map((c) => <option key={c}>{c}</option>)}</select>
+                    <select value={lotCatF} onChange={(e) => setLotCatF(e.target.value)} className="bg-slate-950 border border-slate-700 rounded-xl px-2.5 py-1.5 text-xs"><option>All Categories</option>{Array.from(new Set((lotsData.lots || []).map((l) => l.Lot_Category).filter(Boolean))).map((c) => <option key={c}>{c}</option>)}</select>
                     <select value={lotSportF} onChange={(e) => setLotSportF(e.target.value)} className="bg-slate-950 border border-slate-700 rounded-xl px-2.5 py-1.5 text-xs"><option>All Sports</option><option>Baseball</option><option>Football</option><option>Basketball</option><option>Hockey</option><option>Soccer</option><option>Racing</option></select>
-                    <select value={lotSetF} onChange={(e) => setLotSetF(e.target.value)} className="bg-slate-950 border border-slate-700 rounded-xl px-2.5 py-1.5 text-xs"><option>All Sets</option>{Array.from(new Set(lotsData.lots.map((l) => l.Set).filter(Boolean))).map((s) => <option key={s}>{s}</option>)}</select>
+                    <select value={lotSetF} onChange={(e) => setLotSetF(e.target.value)} className="bg-slate-950 border border-slate-700 rounded-xl px-2.5 py-1.5 text-xs"><option>All Sets</option>{Array.from(new Set((lotsData.lots || []).map((l) => l.Set).filter(Boolean))).map((s) => <option key={s}>{s}</option>)}</select>
                     <input value={lotTeamF} onChange={(e) => setLotTeamF(e.target.value)} placeholder="Filter Team..." className="bg-slate-950 border border-slate-700 rounded-xl px-2.5 py-1.5 text-xs" />
                     <input value={lotPlayerF} onChange={(e) => setLotPlayerF(e.target.value)} placeholder="Filter Player..." className="bg-slate-950 border border-slate-700 rounded-xl px-2.5 py-1.5 text-xs" />
                     <button onClick={() => { setLotCatF('All Categories'); setLotSportF('All Sports'); setLotSetF('All Sets'); setLotTeamF(''); setLotPlayerF(''); }} className="px-2.5 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs font-semibold text-slate-300">🧹 Clear Filters</button>
@@ -38124,7 +38475,7 @@ function App() {
                       <tr><th className="p-2">Stage</th><th className="p-2">Lot ID</th><th className="p-2">Category</th><th className="p-2">Sport</th><th className="p-2">Lot Title</th><th className="p-2">Cards</th><th className="p-2">Indiv. Sum</th><th className="p-2">Rec. Lot Price</th><th className="p-2">Strategy</th></tr>
                     </thead>
                     <tbody className="divide-y divide-slate-800">
-                      {lotsData.lots.filter((l) => {
+                      {(lotsData.lots || []).filter((l) => {
                         if (lotCatF !== 'All Categories' && l.Lot_Category !== lotCatF) return false;
                         if (lotSportF !== 'All Sports' && inferSportFromSet(l.Set) !== lotSportF) return false;
                         if (lotSetF !== 'All Sets' && l.Set !== lotSetF) return false;
@@ -38810,7 +39161,7 @@ function App() {
                   {showRecordSaleForm && (
                     <div className="p-4 bg-slate-950/90 border border-slate-800 rounded-xl grid grid-cols-2 md:grid-cols-6 gap-2.5">
                       <div><label className="block text-[10px] text-slate-400 mb-0.5">Sale Date</label><input type="date" value={newSale.Sale_Date} onChange={(e) => setNewSale({ ...newSale, Sale_Date: e.target.value })} className="w-full bg-slate-900 border border-slate-700 rounded-lg px-2 py-1.5 text-xs" /></div>
-                      <div><label className="block text-[10px] text-slate-400 mb-0.5">SKU (Auto-Fills)</label><input value={newSale.SKU} onChange={(e) => { const sVal = e.target.value; const match = inventory.find((c) => c.SKU === sVal.trim()); setNewSale(match ? { ...newSale, SKU: sVal, Set: match.Set, Subset: match.Subset, Card_Number: match['Card Number'], Player: match.Player } : { ...newSale, SKU: sVal }); }} placeholder="1000001" className="w-full bg-slate-900 border border-slate-700 rounded-lg px-2 py-1.5 text-xs font-mono" /></div>
+                      <div><label className="block text-[10px] text-slate-400 mb-0.5">SKU (Auto-Fills)</label><input value={newSale.SKU} onChange={(e) => { const sVal = e.target.value; const match = inventory.find((c) => String(c.SKU ?? '').trim() === sVal.trim()); setNewSale(match ? { ...newSale, SKU: sVal, Set: match.Set, Subset: match.Subset, Card_Number: match['Card Number'], Player: match.Player } : { ...newSale, SKU: sVal }); }} placeholder="1000001" className="w-full bg-slate-900 border border-slate-700 rounded-lg px-2 py-1.5 text-xs font-mono" /></div>
                       <div><label className="block text-[10px] text-slate-400 mb-0.5">Set</label><input value={newSale.Set} onChange={(e) => setNewSale({ ...newSale, Set: e.target.value })} className="w-full bg-slate-900 border border-slate-700 rounded-lg px-2 py-1.5 text-xs" /></div>
                       <div><label className="block text-[10px] text-slate-400 mb-0.5">Card #</label><input value={newSale.Card_Number} onChange={(e) => setNewSale({ ...newSale, Card_Number: e.target.value })} className="w-full bg-slate-900 border border-slate-700 rounded-lg px-2 py-1.5 text-xs font-mono" /></div>
                       <div><label className="block text-[10px] text-slate-400 mb-0.5">Player</label><input value={newSale.Player} onChange={(e) => setNewSale({ ...newSale, Player: e.target.value })} className="w-full bg-slate-900 border border-slate-700 rounded-lg px-2 py-1.5 text-xs" /></div>
@@ -39265,10 +39616,10 @@ function App() {
                   <div className="grid grid-cols-1 md:grid-cols-5 gap-2.5">
                     {(completionData.modes || []).map((m) => (
                       <button key={m.modeIdx} onClick={() => setCompletionModeIdx(m.modeIdx)} className={`text-left p-3 rounded-xl border transition ${completionModeIdx === m.modeIdx ? skin.accentActive : 'bg-slate-950 border-slate-800 hover:border-slate-700'}`}>
-                        <div className="text-[11px] font-semibold text-slate-300 truncate">{m.label.split('(')[0]}</div>
-                        <div className="text-xl font-bold text-white mt-0.5">{m.completion_pct.toFixed(1)}%</div>
-                        <div className="w-full h-1.5 bg-slate-800 rounded-full overflow-hidden my-1.5"><div className="h-full bg-emerald-500" style={{ width: `${m.completion_pct}%` }} /></div>
-                        <div className="text-[10px] font-mono text-sky-400">{m.owned_count.toLocaleString()} / {m.total_count.toLocaleString()} cards</div>
+                        <div className="text-[11px] font-semibold text-slate-300 truncate">{String(m.label || '').split('(')[0]}</div>
+                        <div className="text-xl font-bold text-white mt-0.5">{safeNum(m.completion_pct, 0).toFixed(1)}%</div>
+                        <div className="w-full h-1.5 bg-slate-800 rounded-full overflow-hidden my-1.5"><div className="h-full bg-emerald-500" style={{ width: `${Math.min(100, Math.max(0, safeNum(m.completion_pct, 0)))}%` }} /></div>
+                        <div className="text-[10px] font-mono text-sky-400">{safeNum(m.owned_count, 0).toLocaleString()} / {safeNum(m.total_count, 0).toLocaleString()} cards</div>
                       </button>
                     ))}
                   </div>

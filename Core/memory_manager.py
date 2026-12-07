@@ -1151,6 +1151,7 @@ def purge_memory(
             for dict_attr in (
                 "_LAZY_VEC_CACHE",
                 "_LAZY_BORDER_SIG_CACHE",
+                "_CAND_REF_RGB_CACHE",
                 "_SUBSET_FORMAT_CACHE",
                 "_BACK_EXEMPLAR_RGB_CACHE",
                 "_LAZY_PROTO_BANK_CACHE",
@@ -1262,9 +1263,41 @@ def purge_memory(
         try:
             _db._CACHED_CHECKLIST_TUPLE = None
             _db._CACHED_CHECKLIST_MTIME = None
+            if hasattr(_db, "_INV_COPY_COUNT_CACHE") and isinstance(_db._INV_COPY_COUNT_CACHE, dict):
+                _db._INV_COPY_COUNT_CACHE["sig"] = None
+                _db._INV_COPY_COUNT_CACHE["counts"] = {}
             cleared_caches.append("database_checklist")
         except Exception:
             pass
+
+        rah_mod = sys.modules.get("Core.review_api_helpers")
+        if rah_mod is not None:
+            try:
+                for lock_attr, cache_attrs in (
+                    ("_MANIFEST_MEM_CACHE_LOCK", ("_MANIFEST_MEM_CACHE", "_ITEMS_META_MEM_CACHE")),
+                    ("_INV_FAST_MEM_LOCK", ("_INV_FAST_MEM_CACHE",)),
+                    ("_DIAG_FAST_MEM_LOCK", ("_DIAG_FAST_MEM_CACHE",)),
+                    ("_INV_IMG_LOC_LOCK", ("_INV_IMG_LOC_CACHE",)),
+                    ("_CHK_FAST_INDEX_LOCK", ("_CHK_FAST_INDEX_CACHE",)),
+                ):
+                    lk_obj = getattr(rah_mod, lock_attr, None)
+                    if lk_obj is not None:
+                        with lk_obj:
+                            for ca in cache_attrs:
+                                d_c = getattr(rah_mod, ca, None)
+                                if hasattr(d_c, "clear"):
+                                    d_c.clear()
+                cleared_caches.append("review_api_helpers")
+            except Exception:
+                pass
+
+        bp_mod = sys.modules.get("Core.batch_processor")
+        if bp_mod is not None and hasattr(bp_mod, "clear_worker_batch_scope_cache"):
+            try:
+                bp_mod.clear_worker_batch_scope_cache()
+                cleared_caches.append("batch_processor_scope")
+            except Exception:
+                pass
 
     # 9. Two-pass GC + Win32 Working Set trim
     gc.collect()

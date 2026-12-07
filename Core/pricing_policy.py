@@ -142,7 +142,10 @@ def _to_int(val: Any, default: int = 0) -> int:
     if not s:
         return default
     try:
-        return int(float(s))
+        num = float(s)
+        if math.isnan(num) or math.isinf(num):
+            return default
+        return int(num)
     except (TypeError, ValueError):
         return default
 
@@ -479,7 +482,7 @@ def calculate_shipping_tier(
     ga_min_rate = _to_float(ship_cfg.get("ground_advantage_min_rate"), 5.90)
     ga_max_rate = _to_float(ship_cfg.get("ground_advantage_max_rate"), 12.00)
 
-    count = max(int(card_count or 1), 1)
+    count = max(_to_int(card_count, 1), 1)
     val = max(_to_float(item_value, 0.0), 0.0)
     holder = _clean_str(holder_type).lower() or "semi_rigid"
 
@@ -593,7 +596,7 @@ def calculate_bundle_and_net_profit(
     bf_cfg = pol.get("bundles_and_fees", DEFAULT_PRICING_POLICY["bundles_and_fees"])
     supplies = bf_cfg.get("supplies_cogs", DEFAULT_PRICING_POLICY["bundles_and_fees"]["supplies_cogs"])
 
-    count = max(int(card_count or 1), 1)
+    count = max(_to_int(card_count, 1), 1)
     raw_price = max(_to_float(list_price, 0.0), 0.0)
     gross_subtotal = round(raw_price if is_total_price else (raw_price * count), 2)
     unit_price = round(gross_subtotal / count, 2)
@@ -757,28 +760,44 @@ def calculate_grading_ev_and_roi(
     bundle_base_max = _to_float(g_cfg.get("bundle_base_max_market_value"), 0.75)
 
     # Resolve Stage-3 pre-grade estimates
-    resolved_psa_grade = est_psa
-    if resolved_psa_grade is None and isinstance(card, Mapping):
+    resolved_psa_grade: Optional[float] = None
+    if est_psa is not None and _clean_str(est_psa) != "":
+        resolved_psa_grade = _to_float(est_psa, 9.0)
+    elif isinstance(card, Mapping):
         raw_est_p = _get_card_field(card, "Est_PSA", "Est_Grade")
         resolved_psa_grade = _to_float(raw_est_p, 9.0) if raw_est_p else 9.0
     if resolved_psa_grade is None:
         resolved_psa_grade = 9.0
 
-    resolved_bgs_grade = est_bgs
-    if resolved_bgs_grade is None and isinstance(card, Mapping):
+    resolved_bgs_grade: Optional[float] = None
+    if est_bgs is not None and _clean_str(est_bgs) != "":
+        resolved_bgs_grade = _to_float(est_bgs, float(resolved_psa_grade))
+    elif isinstance(card, Mapping):
         raw_est_b = _get_card_field(card, "Est_BGS", "Est_Grade")
         resolved_bgs_grade = _to_float(raw_est_b, float(resolved_psa_grade)) if raw_est_b else float(resolved_psa_grade)
     if resolved_bgs_grade is None:
         resolved_bgs_grade = float(resolved_psa_grade)
 
+    p10_pop_clean: Optional[int] = None
+    if psa10_pop is not None and _clean_str(psa10_pop) != "":
+        p10_v = _to_int(psa10_pop, -1)
+        if p10_v >= 0:
+            p10_pop_clean = p10_v
+
+    tot_pop_clean: Optional[int] = None
+    if total_pop is not None and _clean_str(total_pop) != "":
+        tot_v = _to_int(total_pop, -1)
+        if tot_v >= 0:
+            tot_pop_clean = tot_v
+
     # Resolve Gem Rate (0..1)
     resolved_gem_rate: Optional[float] = None
-    if gem_rate is not None:
+    if gem_rate is not None and _clean_str(gem_rate) != "":
         gr = _to_float(gem_rate, -1.0)
         if gr >= 0.0:
             resolved_gem_rate = gr / 100.0 if gr > 1.0 else gr
-    elif psa10_pop is not None and total_pop is not None and int(total_pop) > 0:
-        resolved_gem_rate = max(0.0, min(1.0, float(psa10_pop) / float(total_pop)))
+    elif p10_pop_clean is not None and tot_pop_clean is not None and tot_pop_clean > 0:
+        resolved_gem_rate = max(0.0, min(1.0, float(p10_pop_clean) / float(tot_pop_clean)))
 
     psa_key = _snap_prob_grade_key(float(resolved_psa_grade), _cfg.PSA_PROB_MATRIX)
     psa_dist = dict(_cfg.PSA_PROB_MATRIX[psa_key])
@@ -844,7 +863,7 @@ def calculate_grading_ev_and_roi(
     else:
         # Detect Pop Trap: enticing PSA 10 ceiling or decent raw value, yet high PSA 10 pop / low gem rate
         # causes PSA 9 downside to wipe out expected net gain.
-        high_pop_flag = psa10_pop is not None and int(psa10_pop) >= pop_trap_high_pop
+        high_pop_flag = p10_pop_clean is not None and p10_pop_clean >= pop_trap_high_pop
         low_gem_flag = resolved_gem_rate is not None and resolved_gem_rate <= pop_trap_max_gem
         psa9_loses_money = (psa9_val - psa_fee - raw_val) < 0.0
         has_grading_illusion = (psa10_val - psa_fee - raw_val) > 5.0 or raw_val >= 3.00
@@ -883,8 +902,8 @@ def calculate_grading_ev_and_roi(
         "grading_fee_bgs": bgs_fee,
         "grading_fee_sgc": sgc_fee,
         "gem_rate": round(resolved_gem_rate, 4) if resolved_gem_rate is not None else None,
-        "psa10_pop": int(psa10_pop) if psa10_pop is not None else None,
-        "total_pop": int(total_pop) if total_pop is not None else None,
+        "psa10_pop": p10_pop_clean,
+        "total_pop": tot_pop_clean,
         "psa_prob_distribution": {str(k): round(v, 4) for k, v in psa_dist.items()},
         "best_grader": best_grader,
         "grading_net_ev": best_net_ev,

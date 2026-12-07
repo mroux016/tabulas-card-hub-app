@@ -1932,25 +1932,41 @@ def reprocess_batch_from_scratch(payload: Optional[dict[str, Any]] = None) -> tu
                     "keep_manual_overrides": keep_manual,
                     "in_place_parked_reprocess": True,
                 }
-            # Snapshot exact provenance & SKUs before re-identifying so nothing can drift
+            p_meta_pre = load_batch_items_metadata(b_dir)
             provenance_by_sku: dict[str, dict[str, str]] = {}
+            manual_rows_by_sku: dict[str, dict[str, str]] = {}
+            manual_meta_by_sku: dict[str, dict[str, Any]] = {}
+            non_manual_skus: list[str] = []
             for pr in p_rows:
                 sk_p = str(pr.get("SKU") or "").strip()
                 if not sk_p:
                     continue
+                m_pre = dict(p_meta_pre.get(sk_p) or {})
                 provenance_by_sku[sk_p] = {
-                    "Original_Batch": str(pr.get("Original_Batch") or "").strip(),
-                    "Parked_At": str(pr.get("Parked_At") or "").strip(),
-                    "Parked_Note": str(pr.get("Parked_Note") or "").strip(),
-                    "Holder_Type": str(pr.get("Holder_Type") or "").strip(),
+                    "Original_Batch": str(pr.get("Original_Batch") or m_pre.get("original_batch") or "").strip(),
+                    "Parked_At": str(pr.get("Parked_At") or m_pre.get("parked_at") or "").strip(),
+                    "Parked_Note": str(pr.get("Parked_Note") or m_pre.get("parked_note") or "").strip(),
+                    "Holder_Type": str(pr.get("Holder_Type") or m_pre.get("holder_type") or "").strip(),
                 }
-                if not keep_manual:
-                    if "Manual_Override" in pr:
-                        pr["Manual_Override"] = "False"
-                    if "Excluded_Identities" in pr:
-                        pr["Excluded_Identities"] = ""
+                is_man_card = _parse_bool_flag(pr.get("Manual_Override")) or bool(m_pre.get("manual_override"))
+                if keep_manual and is_man_card:
+                    manual_rows_by_sku[sk_p] = dict(pr)
+                    manual_meta_by_sku[sk_p] = dict(m_pre)
+                else:
+                    non_manual_skus.append(sk_p)
+                    if not keep_manual:
+                        if "Manual_Override" in pr:
+                            pr["Manual_Override"] = "False"
+                        if "Centering_Manual_Override" in pr:
+                            pr["Centering_Manual_Override"] = "False"
+                        if "Excluded_Identities" in pr:
+                            pr["Excluded_Identities"] = ""
+                        if sk_p in p_meta_pre and isinstance(p_meta_pre[sk_p], dict):
+                            p_meta_pre[sk_p]["manual_override"] = False
+                            p_meta_pre[sk_p]["centering_manual_override"] = False
             if not keep_manual:
                 write_manifest_csv_rows(parked_man_p, p_fields, p_rows)
+                save_batch_items_metadata(b_dir, p_meta_pre)
 
             # Force fresh catalog check so newly downloaded TCDB checklists/templates match immediately
             try:
@@ -1962,19 +1978,37 @@ def reprocess_batch_from_scratch(payload: Optional[dict[str, Any]] = None) -> tu
 
             from Core.vision_grader import reidentify_batch_cards
 
-            df_out, changed_cnt, _ = reidentify_batch_cards(
-                b_dir,
-                target_mode="flagged_and_suspect" if keep_manual else "all",
-            )
+            if keep_manual and manual_rows_by_sku:
+                if non_manual_skus:
+                    df_out, changed_cnt, _ = reidentify_batch_cards(
+                        b_dir,
+                        target_mode="selected",
+                        selected_skus=non_manual_skus,
+                    )
+                else:
+                    changed_cnt = 0
+            else:
+                df_out, changed_cnt, _ = reidentify_batch_cards(
+                    b_dir,
+                    target_mode="flagged_and_suspect" if keep_manual else "all",
+                )
 
-            # Re-verify provenance columns survived intact and sync batch_items_metadata.json
+            # Re-verify provenance & preserved manual overrides survived intact and sync batch_items_metadata.json
             f_after, r_after = read_manifest_csv_rows(parked_man_p)
-            for col_req in ("Original_Batch", "Parked_At", "Parked_Note"):
+            for col_req in ("Original_Batch", "Parked_At", "Parked_Note", "Holder_Type"):
                 if col_req not in f_after:
                     f_after.append(col_req)
             p_meta = load_batch_items_metadata(b_dir)
-            for row_a in r_after:
+            for idx_a, row_a in enumerate(r_after):
                 sk_a = str(row_a.get("SKU") or "").strip()
+                if keep_manual and sk_a in manual_rows_by_sku:
+                    saved_mr = manual_rows_by_sku[sk_a]
+                    for k_mr, v_mr in saved_mr.items():
+                        if k_mr not in f_after:
+                            f_after.append(k_mr)
+                        row_a[k_mr] = v_mr
+                    if sk_a in manual_meta_by_sku:
+                        p_meta[sk_a] = dict(manual_meta_by_sku[sk_a])
                 prov = provenance_by_sku.get(sk_a) or {}
                 for pk_col, pv_val in prov.items():
                     if pv_val and not str(row_a.get(pk_col) or "").strip():
@@ -1987,6 +2021,8 @@ def reprocess_batch_from_scratch(payload: Optional[dict[str, Any]] = None) -> tu
                     m_a["parked_at"] = prov["Parked_At"]
                 if prov.get("Parked_Note"):
                     m_a["parked_note"] = prov["Parked_Note"]
+                if prov.get("Holder_Type"):
+                    m_a["holder_type"] = prov["Holder_Type"]
                 p_meta[sk_a] = m_a
             write_manifest_csv_rows(parked_man_p, f_after, r_after)
             save_batch_items_metadata(b_dir, p_meta)
@@ -2013,6 +2049,7 @@ def reprocess_batch_from_scratch(payload: Optional[dict[str, Any]] = None) -> tu
                 "batch_name": "_Parked_Unknowns",
                 "restored_pairs": len(r_after),
                 "changed_cards": int(changed_cnt or 0),
+                "preserved_manual_overrides": len(manual_rows_by_sku) if keep_manual else 0,
                 "keep_manual_overrides": keep_manual,
                 "in_place_parked_reprocess": True,
             }

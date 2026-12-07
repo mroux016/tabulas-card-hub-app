@@ -259,6 +259,46 @@ def _read_file_bytes_once(path_in: Path | str) -> Optional[bytes]:
         return None
 
 
+def _coerce_ndarray_to_u8(arr: np.ndarray) -> np.ndarray:
+    if arr.dtype == np.uint8:
+        return arr
+    if arr.dtype == np.uint16:
+        return (arr >> 8).astype(np.uint8)
+    arr_f = np.nan_to_num(arr.astype(np.float32), nan=0.0, posinf=255.0, neginf=0.0)
+    f_max = float(arr_f.max()) if arr_f.size > 0 else 0.0
+    if 0.0 < f_max <= 1.001 and np.issubdtype(arr.dtype, np.floating):
+        arr_f = arr_f * 255.0
+    elif f_max > 255.5 and np.issubdtype(arr.dtype, np.integer):
+        arr_f = arr_f / 257.0
+    return np.clip(np.round(arr_f), 0.0, 255.0).astype(np.uint8)
+
+
+def _ndarray_u8_to_gray(arr_u8: np.ndarray) -> np.ndarray:
+    if arr_u8.ndim == 2:
+        return arr_u8
+    ch = arr_u8.shape[2]
+    if ch in (1, 2):
+        return np.ascontiguousarray(arr_u8[:, :, 0])
+    if ch == 3:
+        return cv2.cvtColor(arr_u8, cv2.COLOR_BGR2GRAY)
+    if ch == 4:
+        return cv2.cvtColor(arr_u8, cv2.COLOR_BGRA2GRAY)
+    return cv2.cvtColor(np.ascontiguousarray(arr_u8[:, :, :3]), cv2.COLOR_BGR2GRAY)
+
+
+def _ndarray_u8_to_bgr(arr_u8: np.ndarray) -> np.ndarray:
+    if arr_u8.ndim == 2:
+        return cv2.cvtColor(arr_u8, cv2.COLOR_GRAY2BGR)
+    ch = arr_u8.shape[2]
+    if ch in (1, 2):
+        return cv2.cvtColor(arr_u8[:, :, 0], cv2.COLOR_GRAY2BGR)
+    if ch == 4:
+        return cv2.cvtColor(arr_u8, cv2.COLOR_BGRA2BGR)
+    if ch == 3:
+        return arr_u8
+    return np.ascontiguousarray(arr_u8[:, :, :3])
+
+
 def _decode_bytes_to_work_gray(buf: bytes, max_dim: int = MAX_WORK_DIM) -> Optional[np.ndarray]:
     """
     Single-read in-memory grayscale DCT decode (`IMREAD_REDUCED_GRAYSCALE_8/4/2` via `cv2.imdecode`)
@@ -289,10 +329,7 @@ def _decode_bytes_to_work_gray(buf: bytes, max_dim: int = MAX_WORK_DIM) -> Optio
         return _decode_pil_draft_stream(io.BytesIO(buf), max_dim=max_dim, grayscale=True)
     if arr.size == 0 or arr.ndim < 2:
         return None
-    if arr.ndim == 3:
-        arr = cv2.cvtColor(arr, cv2.COLOR_BGR2GRAY if arr.shape[2] == 3 else cv2.COLOR_BGRA2GRAY)
-    if arr.dtype != np.uint8:
-        arr = np.clip(arr, 0, 255).astype(np.uint8)
+    arr = _ndarray_u8_to_gray(_coerce_ndarray_to_u8(arr))
 
     h, w = arr.shape[:2]
     longest = max(h, w)
@@ -347,14 +384,7 @@ def _decode_bytes_to_work_bgr(buf: bytes, max_dim: int = MAX_WORK_DIM) -> Option
         h, w = arr.shape[:2]
         longest = max(h, w)
 
-    if arr.dtype != np.uint8:
-        arr = np.clip(arr, 0, 255).astype(np.uint8)
-    if arr.ndim == 2:
-        arr = cv2.cvtColor(arr, cv2.COLOR_GRAY2BGR)
-    elif arr.shape[2] == 4:
-        arr = cv2.cvtColor(arr, cv2.COLOR_BGRA2BGR)
-    elif arr.shape[2] != 3:
-        arr = np.ascontiguousarray(arr[:, :, :3])
+    arr = _ndarray_u8_to_bgr(_coerce_ndarray_to_u8(arr))
 
     if longest > max_dim:
         scale = float(max_dim) / float(longest)
@@ -399,10 +429,7 @@ def _to_fast_work_gray(img_in: Any, max_dim: int = MAX_WORK_DIM) -> Optional[np.
 
     if arr.size == 0 or arr.ndim < 2:
         return None
-    if arr.ndim == 3:
-        arr = cv2.cvtColor(arr, cv2.COLOR_BGR2GRAY if arr.shape[2] == 3 else cv2.COLOR_BGRA2GRAY)
-    if arr.dtype != np.uint8:
-        arr = np.clip(arr, 0, 255).astype(np.uint8)
+    arr = _ndarray_u8_to_gray(_coerce_ndarray_to_u8(arr))
 
     h, w = arr.shape[:2]
     longest = max(h, w)
@@ -466,15 +493,7 @@ def _to_fast_work_bgr(img_in: Any, max_dim: int = MAX_WORK_DIM) -> Optional[np.n
         h, w = arr.shape[:2]
         longest = max(h, w)
 
-    if arr.dtype != np.uint8:
-        arr = np.clip(arr, 0, 255).astype(np.uint8)
-
-    if arr.ndim == 2:
-        arr = cv2.cvtColor(arr, cv2.COLOR_GRAY2BGR)
-    elif arr.shape[2] == 4:
-        arr = cv2.cvtColor(arr, cv2.COLOR_BGRA2BGR)
-    elif arr.shape[2] != 3:
-        arr = np.ascontiguousarray(arr[:, :, :3])
+    arr = _ndarray_u8_to_bgr(_coerce_ndarray_to_u8(arr))
 
     if longest > max_dim:
         scale = float(max_dim) / float(longest)
@@ -642,28 +661,31 @@ def _compute_aspect_ratio(roi_gray: np.ndarray, fg_mask: Optional[np.ndarray] = 
     """
     h, w = roi_gray.shape[:2]
     if fg_mask is not None and h >= 32 and w >= 32:
-        if h >= w:
-            step_r = max(1, h // 32)
-            sub_m = fg_mask[::step_r]
-            has_fg = sub_m.any(axis=1)
-            if float(np.mean(has_fg)) >= 0.85:
-                valid_m = sub_m if bool(has_fg.all()) else sub_m[has_fg]
-                left_x = np.argmax(valid_m, axis=1)
-                right_x = w - np.argmax(valid_m[:, ::-1], axis=1)
-                med_w = float(np.median(right_x - left_x))
-                if w * 0.84 <= med_w <= w * 0.985:
-                    return float(h) / max(1.0, med_w)
-        else:
-            step_c = max(1, w // 32)
-            sub_m = fg_mask[:, ::step_c]
-            has_fg = sub_m.any(axis=0)
-            if float(np.mean(has_fg)) >= 0.85:
-                valid_m = sub_m if bool(has_fg.all()) else sub_m[:, has_fg]
-                top_y = np.argmax(valid_m, axis=0)
-                bot_y = h - np.argmax(valid_m[::-1, :], axis=0)
-                med_h = float(np.median(bot_y - top_y))
-                if h * 0.84 <= med_h <= h * 0.985:
-                    return float(w) / max(1.0, med_h)
+        p_mask = np.rot90(fg_mask) if w > h else fg_mask
+        notch_ok, _ = _detect_silhouette_stair_step_notch(p_mask)
+        if notch_ok:
+            if h >= w:
+                step_r = max(1, h // 32)
+                sub_m = fg_mask[::step_r]
+                has_fg = sub_m.any(axis=1)
+                if float(np.mean(has_fg)) >= 0.85:
+                    valid_m = sub_m if bool(has_fg.all()) else sub_m[has_fg]
+                    left_x = np.argmax(valid_m, axis=1)
+                    right_x = w - np.argmax(valid_m[:, ::-1], axis=1)
+                    med_w = float(np.median(right_x - left_x))
+                    if w * 0.84 <= med_w <= w * 0.985:
+                        return float(h) / max(1.0, med_w)
+            else:
+                step_c = max(1, w // 32)
+                sub_m = fg_mask[:, ::step_c]
+                has_fg = sub_m.any(axis=0)
+                if float(np.mean(has_fg)) >= 0.85:
+                    valid_m = sub_m if bool(has_fg.all()) else sub_m[:, has_fg]
+                    top_y = np.argmax(valid_m, axis=0)
+                    bot_y = h - np.argmax(valid_m[::-1, :], axis=0)
+                    med_h = float(np.median(bot_y - top_y))
+                    if h * 0.84 <= med_h <= h * 0.985:
+                        return float(w) / max(1.0, med_h)
 
     long_e = float(max(w, h))
     short_e = float(max(1, min(w, h)))
@@ -1213,11 +1235,17 @@ def detect_multifeed_pair(
     eff_back_text_raw = back_ocr_text if back_ocr_text is not None else back_text
     eff_back_text = str(eff_back_text_raw or "").strip()
     hint_low = str(batch_holder_hint or "").strip().lower()
-    is_rigid_hint = any(tok in hint_low for tok in _RIGID_HOLDER_TOKENS)
-    is_soft_hint = any(tok in hint_low for tok in ("penny", "sleeve", "ps", "raw", "flatbed"))
-
     f_is_path = isinstance(front_bgr, (str, Path))
     b_is_path = isinstance(back_bgr, (str, Path))
+    if not hint_low:
+        f_stem_up = Path(front_bgr).name.upper() if f_is_path else ""
+        b_stem_up = Path(back_bgr).name.upper() if b_is_path else ""
+        if f_stem_up.startswith(("TL_", "SR_")) or b_stem_up.startswith(("TL_", "SR_")):
+            hint_low = "toploader"
+        elif f_stem_up.startswith("PS_") or b_stem_up.startswith("PS_"):
+            hint_low = "penny_sleeve"
+    is_rigid_hint = any(tok in hint_low for tok in _RIGID_HOLDER_TOKENS)
+    is_soft_hint = any(tok in hint_low for tok in ("penny", "sleeve", "ps", "raw", "flatbed"))
     f_buf: Optional[bytes] = None
     b_buf: Optional[bytes] = None
 
@@ -1261,7 +1289,7 @@ def detect_multifeed_pair(
                 min_a = min(f_asp, b_asp)
                 max_a = max(f_asp, b_asp)
                 need_rim_check = (not is_rigid_hint) and (not is_soft_hint) and (1.26 <= min_a <= 1.36)
-                comp_lim = 1.27 if is_rigid_hint else 1.34
+                comp_lim = 1.25 if is_rigid_hint else 1.34
                 mini_ok = ("mini" in hint_low) or (
                     1.70 <= f_asp <= 1.92 and 1.70 <= b_asp <= 1.92 and a_diff <= 0.06
                 )
@@ -1362,7 +1390,7 @@ def detect_multifeed_pair(
             _detect_plastic_holder_rim(b_roi, b_gray) if (b_roi is not None and b_gray is not None) else False
         )
 
-    compressed_limit = 1.27 if (is_rigid_hint or plastic_rim) else 1.34
+    compressed_limit = 1.25 if (is_rigid_hint or plastic_rim) else 1.34
     is_compressed = (front_aspect < compressed_limit) or (back_aspect < compressed_limit)
     is_mismatch = aspect_diff > 0.06
 
@@ -1454,8 +1482,96 @@ def detect_multifeed_pair(
                     b_gray if b_gray is not None else f_gray,
                     back_ocr_text=None,
                 )
-        elif b_roi is not None:
+        elif b_roi is not None and (seam_detected or seam_score >= 0.30):
             _, cv_markers = _detect_duplicate_back_signals(b_roi, b_gray, back_ocr_text=None)
+
+    # ------------------------------------------------------------------
+    # Translucent Sleeve / Toploader Outer-Lip Guard (`PS_*` / `TL_*` / `SR_*`):
+    # When an oversized clear penny sleeve or carrier pouch inflates the outer dark-platen
+    # silhouette (`aspect < 1.22` or asymmetric glare `aspect_diff > 0.06`), verify whether
+    # `locate_inner_card_in_toploader` cleanly isolates a single opaque card (`1.31..1.49`)
+    # with zero interior card seam inside the stripped card body.
+    # ------------------------------------------------------------------
+    if (signals or cv_markers) and not txt_markers:
+        try:
+            from Core.parallel_inference import locate_inner_card_in_toploader
+
+            f_hint_s = str(front_bgr) if f_is_path else hint_low
+            b_hint_s = str(back_bgr) if b_is_path else hint_low
+            f_rgb_w = cv2.cvtColor(f_work, cv2.COLOR_BGR2RGB)
+            tl_f = locate_inner_card_in_toploader(f_rgb_w, holder_type="auto", source_hint=f_hint_s)
+            tl_b = None
+            if b_work is not None:
+                b_rgb_w = cv2.cvtColor(b_work, cv2.COLOR_BGR2RGB)
+                tl_b = locate_inner_card_in_toploader(b_rgb_w, holder_type="auto", source_hint=b_hint_s)
+
+            def _is_genuine_translucent_outer_band(work_img: np.ndarray, tl_d: dict[str, Any]) -> bool:
+                """
+                True only when `locate_inner_card_in_toploader` stripped a real sleeve/toploader AND the stripped
+                inner box sits on a genuine physical card edge (strong gradient along all 4 inner boundaries).
+                Cropping a `~1.40` box out of a uniform opaque overlapped body yields ~0 boundary gradient.
+                """
+                if not bool(tl_d.get("holder_stripped") and (tl_d.get("is_penny_sleeve") or tl_d.get("is_toploader"))):
+                    return False
+                wh, ww = work_img.shape[:2]
+                ix1, iy1, ix2, iy2 = [int(v) for v in tl_d["box_px"]]
+                ix1, iy1 = max(0, ix1), max(0, iy1)
+                ix2, iy2 = min(ww, ix2), min(wh, iy2)
+                if ix2 - ix1 < 24 or iy2 - iy1 < 24:
+                    return False
+                g_f = cv2.cvtColor(work_img, cv2.COLOR_BGR2GRAY).astype(np.float32)
+                gx_e = np.abs(cv2.Sobel(g_f, cv2.CV_32F, 1, 0, ksize=3))
+                gy_e = np.abs(cv2.Sobel(g_f, cv2.CV_32F, 0, 1, ksize=3))
+                ys_c = slice(iy1 + (iy2 - iy1) // 5, iy2 - (iy2 - iy1) // 5)
+                xs_c = slice(ix1 + (ix2 - ix1) // 5, ix2 - (ix2 - ix1) // 5)
+                side_vals = []
+                for arr_e, sl in (
+                    (gx_e, (ys_c, slice(max(0, ix1 - 2), min(ww, ix1 + 3)))),
+                    (gx_e, (ys_c, slice(max(0, ix2 - 3), min(ww, ix2 + 2)))),
+                    (gy_e, (slice(max(0, iy1 - 2), min(wh, iy1 + 3)), xs_c)),
+                    (gy_e, (slice(max(0, iy2 - 3), min(wh, iy2 + 2)), xs_c)),
+                ):
+                    seg = arr_e[sl]
+                    side_vals.append(float(seg.mean()) if seg.size else 0.0)
+                strong_sides = sum(1 for v in side_vals if v >= 18.0)
+                return bool(float(np.mean(side_vals)) >= 30.0 and strong_sides >= 3)
+
+            f_stripped = _is_genuine_translucent_outer_band(f_work, tl_f)
+            b_stripped = _is_genuine_translucent_outer_band(b_work, tl_b) if (tl_b is not None and b_work is not None) else False
+            if f_stripped or b_stripped:
+                fx1, fy1, fx2, fy2 = tl_f["box_px"]
+                f_in_bgr = f_work[max(0, fy1) : min(f_work.shape[0], fy2), max(0, fx1) : min(f_work.shape[1], fx2)]
+                f_in_gray = cv2.cvtColor(f_in_bgr, cv2.COLOR_BGR2GRAY) if f_in_bgr.size > 0 else f_gray
+                f_in_asp = float(tl_f.get("aspect_ratio") or _compute_aspect_ratio(f_in_gray, None))
+                if tl_b is not None and b_work is not None:
+                    bx1, by1, bx2, by2 = tl_b["box_px"]
+                    b_in_bgr = b_work[max(0, by1) : min(b_work.shape[0], by2), max(0, bx1) : min(b_work.shape[1], bx2)]
+                    b_in_gray = cv2.cvtColor(b_in_bgr, cv2.COLOR_BGR2GRAY) if b_in_bgr.size > 0 else f_in_gray
+                    b_in_asp = float(tl_b.get("aspect_ratio") or _compute_aspect_ratio(b_in_gray, None))
+                else:
+                    b_in_bgr = None
+                    b_in_gray = None
+                    b_in_asp = f_in_asp
+
+                if 1.31 <= f_in_asp <= 1.49 and 1.31 <= b_in_asp <= 1.49 and abs(f_in_asp - b_in_asp) <= 0.06:
+                    f_in_seam, f_in_sc = _detect_interior_card_seam_single(f_in_bgr, f_in_gray, None)
+                    b_in_seam, b_in_sc = (
+                        _detect_interior_card_seam_single(b_in_bgr, b_in_gray, None)
+                        if (b_in_bgr is not None and b_in_gray is not None)
+                        else (False, 0.0)
+                    )
+                    if not f_in_seam and not b_in_seam:
+                        signals = []
+                        reasons = []
+                        cv_markers = []
+                        confidence = 0.0
+                        front_aspect = f_in_asp
+                        back_aspect = b_in_asp
+                        aspect_diff = abs(f_in_asp - b_in_asp)
+                        seam_detected = False
+                        seam_score = max(f_in_sc, b_in_sc)
+        except Exception:
+            pass
 
     dup_markers: list[str] = []
     for m_k in txt_markers + cv_markers:
@@ -1569,7 +1685,7 @@ def quarantine_or_delete_multifeed_files(
             quarantine_id = f"{safe_b}::{f_name}"
             q_ts = str(quarantined_at or "").strip() or datetime.now().isoformat(timespec="seconds")
             sig_list = [str(s) for s in (signals or []) if str(s or "").strip()]
-            man_p = q_dir / "_quarantine_manifest.json"
+            man_p = q_base / f".{safe_b}_quarantine_manifest.json"
             existing_items: list[dict[str, Any]] = []
             if man_p.is_file():
                 try:

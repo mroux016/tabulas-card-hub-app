@@ -16,9 +16,25 @@ from typing import Optional
 __version__ = "0.24.0-beta.5"
 __last_updated__ = "2026-11-19 18:20:00"
 
+import Core.config as _cfg
 from Core.config import LOGS_DIR, SET_LIBRARY_CACHE_DIR, atomic_write_text, ensure_directories
 
 RATE_LEARNER_STATE_FILE = LOGS_DIR / "adaptive_rate_learner.json"
+_ORIG_RATE_LEARNER_STATE_FILE = RATE_LEARNER_STATE_FILE
+
+
+def _resolve_live_rate_learner_state_file() -> Path:
+    if Path(RATE_LEARNER_STATE_FILE) != _ORIG_RATE_LEARNER_STATE_FILE:
+        return Path(RATE_LEARNER_STATE_FILE)
+    init_base = getattr(_cfg, "_INITIAL_BASE_DIR", None)
+    cfg_logs = getattr(_cfg, "LOGS_DIR", None)
+    init_logs = (Path(init_base) / "Cache" / "System") if init_base is not None else None
+    if cfg_logs is not None and init_logs is not None and Path(cfg_logs) != init_logs:
+        return Path(cfg_logs) / "adaptive_rate_learner.json"
+    cfg_sys = getattr(_cfg, "CACHE_SYSTEM_DIR", None)
+    if cfg_sys is not None and init_logs is not None and Path(cfg_sys) != init_logs:
+        return Path(cfg_sys) / "adaptive_rate_learner.json"
+    return _cfg.get_live_base_dir() / "Cache" / "System" / "adaptive_rate_learner.json"
 
 DEFAULT_ENDPOINT_PROFILES: dict[str, dict] = {
     "tcdb_domain": {
@@ -142,8 +158,8 @@ class AdaptiveRateLearner:
       5. Card-count-driven Tier-1 Overall & Tier-2 Active Parallel learning ETA models.
     """
 
-    def __init__(self, state_file: Path = RATE_LEARNER_STATE_FILE):
-        self.state_file = Path(state_file)
+    def __init__(self, state_file: Optional[Path] = None):
+        self.state_file = Path(state_file) if state_file is not None else _resolve_live_rate_learner_state_file()
         self._lock = threading.RLock()
         self._windows: dict[str, deque[float]] = {}
         self._last_req_ts: dict[str, float] = {}
@@ -181,13 +197,16 @@ class AdaptiveRateLearner:
             "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         }
         if not self.state_file.exists():
-            legacy_state = SET_LIBRARY_CACHE_DIR / "adaptive_rate_learner.json"
-            if legacy_state.exists():
-                try:
-                    self.state_file.parent.mkdir(parents=True, exist_ok=True)
-                    self.state_file.write_text(legacy_state.read_text(encoding="utf-8-sig"), encoding="utf-8")
-                except Exception:
-                    pass
+            live_base = _cfg.get_live_base_dir()
+            init_base = getattr(_cfg, "_INITIAL_BASE_DIR", None)
+            if init_base is None or live_base == Path(init_base):
+                legacy_state = SET_LIBRARY_CACHE_DIR / "adaptive_rate_learner.json"
+                if legacy_state.exists():
+                    try:
+                        self.state_file.parent.mkdir(parents=True, exist_ok=True)
+                        atomic_write_text(self.state_file, legacy_state.read_text(encoding="utf-8-sig"), encoding="utf-8")
+                    except Exception:
+                        pass
         if self.state_file.exists():
             try:
                 loaded = json.loads(self.state_file.read_text(encoding="utf-8-sig"))
@@ -810,11 +829,14 @@ class AdaptiveRateLearner:
             }
 
 
+_SINGLETON_LOCK = threading.RLock()
 _SINGLETON_LEARNER: Optional[AdaptiveRateLearner] = None
 
 
 def get_rate_learner() -> AdaptiveRateLearner:
     global _SINGLETON_LEARNER
-    if _SINGLETON_LEARNER is None:
-        _SINGLETON_LEARNER = AdaptiveRateLearner()
-    return _SINGLETON_LEARNER
+    target = _resolve_live_rate_learner_state_file()
+    with _SINGLETON_LOCK:
+        if _SINGLETON_LEARNER is None or Path(_SINGLETON_LEARNER.state_file) != Path(target):
+            _SINGLETON_LEARNER = AdaptiveRateLearner(state_file=target)
+        return _SINGLETON_LEARNER

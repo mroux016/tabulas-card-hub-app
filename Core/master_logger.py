@@ -164,6 +164,12 @@ def _append_text_with_retry(
     """
     if not payload:
         return True
+    try:
+        from Core.secret_vault import scrub_secrets_from_text
+
+        payload = scrub_secrets_from_text(payload)
+    except Exception:
+        pass
     backoffs = (0.006, 0.011, 0.015)
     with _MASTER_LOG_LOCK:
         try:
@@ -257,6 +263,13 @@ def log_http_access(
         m_up = str(method or "GET").strip().upper() or "GET"
         p_str = str(path or "/").strip() or "/"
         q_str = str(query or "").strip().lstrip("?")
+        if q_str:
+            try:
+                from Core.secret_vault import redact_query_string
+
+                q_str = redact_query_string(q_str)
+            except Exception:
+                pass
         full_path = f"{p_str}?{q_str}" if (q_str and "?" not in p_str) else p_str
         st_code = int(status or 0)
         dur_val = float(duration_ms or 0.0)

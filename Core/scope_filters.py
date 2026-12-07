@@ -40,7 +40,6 @@ from Core.config import (
     norm,
     strip_accents,
 )
-from Core.parallel_inference import decompose_parallel_name, load_parallel_taxonomy
 
 __version__ = "0.25.0-w2"
 
@@ -241,6 +240,8 @@ def _get_taxonomy_parallel_token_re() -> re.Pattern[str]:
         return _TAXONOMY_WORD_RE_CACHE
     phrases: set[str] = set()
     try:
+        from Core.parallel_inference import load_parallel_taxonomy
+
         tax = load_parallel_taxonomy()
         for axis in ("colors", "finishes"):
             axis_map = tax.get(axis) or {}
@@ -1782,7 +1783,7 @@ def handle_scope_filter_http_request(
                 presets = list_scope_filter_presets()
                 return 200, {"ok": True, "success": True, "presets": presets}
 
-            if m_up == "POST":
+            if m_up in ("POST", "PUT"):
                 action = str(body.get("action") or "").strip().lower()
                 if action == "delete":
                     ident = str(body.get("id") or body.get("name") or "").strip()

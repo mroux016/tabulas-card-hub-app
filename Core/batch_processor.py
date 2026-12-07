@@ -2408,7 +2408,7 @@ def _process_batch_v2_locked(
 
     def _flush_batch_state_preserving_user_edits(force_final: bool = False):
         man_path = out_dir / "Batch_Inventory_Manifest.csv"
-        with interprocess_file_lock(man_path.with_suffix(".csv.lock"), timeout=20.0):
+        with interprocess_file_lock(out_dir / ".manifest_flush.lock", timeout=20.0):
             if man_path.exists() and last_written_by_sku:
                 try:
                     disk_df = pd.read_csv(man_path, dtype=str, keep_default_na=False)
@@ -4652,42 +4652,57 @@ def patch_stage2_manifest_for_sku(
     with interprocess_file_lock(out_p / ".manifest_flush.lock", timeout=30.0):
         t_hold_0 = time.perf_counter()
         man_path = out_p / "Batch_Inventory_Manifest.csv"
+        patched_dict_rows: list[dict[str, str]] = []
         if man_path.is_file():
-            try:
-                raw_csv = man_path.read_text(encoding="utf-8-sig")
-                rows_list = list(csv.reader(io.StringIO(raw_csv)))
-                if rows_list:
-                    header = list(rows_list[0])
-                    col_idx = {c: i for i, c in enumerate(header)}
-                    sku_col_i = col_idx.get("SKU")
-                    if sku_col_i is not None:
-                        added_cols = False
-                        for fk in safe_fields.keys():
-                            if fk not in col_idx:
-                                col_idx[fk] = len(header)
-                                header.append(fk)
-                                added_cols = True
-                        n_cols = len(header)
-                        hit_any = False
-                        for r_i in range(1, len(rows_list)):
-                            row_vals = rows_list[r_i]
-                            if added_cols and len(row_vals) < n_cols:
-                                row_vals.extend([""] * (n_cols - len(row_vals)))
-                            if sku_col_i < len(row_vals) and row_vals[sku_col_i].strip() == sku_s:
-                                if len(row_vals) < n_cols:
+            raw_csv = ""
+            last_read_err: Optional[Exception] = None
+            for _att in range(8):
+                try:
+                    raw_csv = man_path.read_text(encoding="utf-8-sig")
+                    last_read_err = None
+                    break
+                except PermissionError as exc:
+                    last_read_err = exc
+                    time.sleep(0.015 * (_att + 1))
+                except Exception as exc:
+                    last_read_err = exc
+                    break
+            if last_read_err is None:
+                try:
+                    rows_list = list(csv.reader(io.StringIO(raw_csv)))
+                    if rows_list:
+                        header = list(rows_list[0])
+                        col_idx = {c: i for i, c in enumerate(header)}
+                        sku_col_i = col_idx.get("SKU")
+                        if sku_col_i is not None:
+                            added_cols = False
+                            for fk in safe_fields.keys():
+                                if fk not in col_idx:
+                                    col_idx[fk] = len(header)
+                                    header.append(fk)
+                                    added_cols = True
+                            n_cols = len(header)
+                            hit_any = False
+                            for r_i in range(1, len(rows_list)):
+                                row_vals = rows_list[r_i]
+                                if added_cols and len(row_vals) < n_cols:
                                     row_vals.extend([""] * (n_cols - len(row_vals)))
-                                for fk, fv in safe_fields.items():
-                                    row_vals[col_idx[fk]] = fv
-                                hit_any = True
-                        if hit_any:
-                            rows_list[0] = header
-                            out_buf = io.StringIO()
-                            writer = csv.writer(out_buf, lineterminator="\n")
-                            writer.writerows(rows_list)
-                            atomic_write_text(man_path, out_buf.getvalue(), encoding="utf-8-sig")
-                            patched_csv = True
-            except Exception:
-                pass
+                                if sku_col_i < len(row_vals) and row_vals[sku_col_i].strip() == sku_s:
+                                    if len(row_vals) < n_cols:
+                                        row_vals.extend([""] * (n_cols - len(row_vals)))
+                                    for fk, fv in safe_fields.items():
+                                        row_vals[col_idx[fk]] = fv
+                                    hit_any = True
+                            if hit_any:
+                                rows_list[0] = header
+                                out_buf = io.StringIO()
+                                writer = csv.writer(out_buf, lineterminator="\n")
+                                writer.writerows(rows_list)
+                                atomic_write_text(man_path, out_buf.getvalue(), encoding="utf-8-sig")
+                                patched_csv = True
+                                patched_dict_rows = [dict(zip(header, rv)) for rv in rows_list[1:]]
+                except Exception:
+                    patched_csv = False
 
         im_path = out_p / "batch_items_metadata.json"
         if im_path.is_file():
@@ -4751,18 +4766,18 @@ def patch_stage2_manifest_for_sku(
         s2_tot = int(stage2_progress.get("stage2_total") or 0)
         if s2_tot > 0 and s2_done >= s2_tot:
             should_run_consolidation = True
-    if not should_run_consolidation and patched_csv:
+    if not should_run_consolidation and patched_csv and patched_dict_rows:
         try:
             from Core.copy_stacker import canonical_stack_card_number
 
-            t_row_chk = next((r for r in rows if str(r.get("SKU") or "").strip() == sku_s), None)
+            t_row_chk = next((r for r in patched_dict_rows if str(r.get("SKU") or "").strip() == sku_s), None)
             if t_row_chk is not None:
                 t_set = canonical_set_key(str(t_row_chk.get("Set") or ""))
                 t_sub = canonical_subset_key(str(t_row_chk.get("Subset_Parallel") or "Base"), str(t_row_chk.get("Set") or ""))
                 t_cn = canonical_stack_card_number(t_row_chk.get("Card_Number"))
                 t_pl = norm(str(t_row_chk.get("Player") or ""))
                 if t_set and t_cn and t_cn != "0" and t_pl:
-                    for other_r in rows:
+                    for other_r in patched_dict_rows:
                         if str(other_r.get("SKU") or "").strip() == sku_s:
                             continue
                         if (
@@ -4902,7 +4917,11 @@ def _run_committed_inventory_stage2_polish(
     if str(inv_row.get("Is_Graded", "False")).strip().lower() == "true":
         return {"ok": True, "sku": sku_s, "committed_inventory": True, "skipped": "graded_slab", "grade_fields": {}, "corners_file": ""}
 
-    reviewed_root = Path(getattr(_db, "REVIEWED_CARDS_DIR", inv_path.parent))
+    reviewed_root = (
+        _db._resolve_live_reviewed_cards_dir_db()
+        if hasattr(_db, "_resolve_live_reviewed_cards_dir_db")
+        else Path(getattr(_db, "REVIEWED_CARDS_DIR", inv_path.parent))
+    )
     set_name = _db.normalize_set_name(inv_row.get("Set", ""))
     set_folder = reviewed_root / sanitize_filename_part(set_name) if set_name else reviewed_root
     if not set_folder.is_dir():
@@ -5069,6 +5088,12 @@ def run_stage2_polish_for_sku(
     with vg.stage2_cpu_only_context():
         f_im = _stage2_load_side(out_p, meta, "F", row)
         if f_im is None:
+            # Handle race where batch was committed/archived concurrently after pickup
+            committed_fallback = _run_committed_inventory_stage2_polish(
+                sku_s, write_corners=write_corners, log_cb=log_cb
+            )
+            if committed_fallback is not None:
+                return committed_fallback
             if persist_manifest:
                 patch_stage2_manifest_for_sku(out_p, sku_s, status="failed", grade_fields={}, corners_file="")
             return {"ok": False, "sku": sku_s, "error": "front image not found", "grade_fields": {}, "corners_file": ""}

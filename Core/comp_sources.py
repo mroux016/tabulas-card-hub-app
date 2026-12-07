@@ -105,7 +105,12 @@ _VALID_SOURCE_TYPES = {"value", "comp"}
 def _resolve_comp_sources_path(path: Optional[Path] = None) -> Path:
     if path is not None:
         return Path(path)
-    return Path(_cfg.DATA_DIR) / COMP_SOURCES_FILENAME
+    init_base = getattr(_cfg, "_INITIAL_BASE_DIR", None)
+    init_data = (Path(init_base) / "Data") if init_base is not None else None
+    cfg_data = getattr(_cfg, "DATA_DIR", None)
+    if cfg_data is not None and init_data is not None and Path(cfg_data) != init_data:
+        return Path(cfg_data) / COMP_SOURCES_FILENAME
+    return _cfg.get_live_base_dir() / "Data" / COMP_SOURCES_FILENAME
 
 
 def _slugify_source_id(name: str) -> str:

@@ -912,7 +912,14 @@ def lookup_graded_cert(
 
 
 def _resolve_graded_settings_path() -> Path:
-    base = getattr(_cfg, "DATA_DIR", None) or getattr(_cfg, "LOGS_DIR", None)
+    init_base = getattr(_cfg, "_INITIAL_BASE_DIR", None)
+    init_data = (Path(init_base) / "Data") if init_base is not None else None
+    cfg_data = getattr(_cfg, "DATA_DIR", None)
+    if cfg_data is not None and init_data is not None and Path(cfg_data) != init_data:
+        return Path(cfg_data) / "graded_cards_settings.json"
+    if hasattr(_cfg, "get_live_base_dir"):
+        return _cfg.get_live_base_dir() / "Data" / "graded_cards_settings.json"
+    base = cfg_data or getattr(_cfg, "LOGS_DIR", None)
     return Path(base) / "graded_cards_settings.json"
 
 
@@ -959,10 +966,7 @@ def save_graded_settings(updates: Mapping[str, Any]) -> dict[str, Any]:
                 current[k] = v
 
     path.parent.mkdir(parents=True, exist_ok=True)
-    payload = json.dumps(current, indent=2, ensure_ascii=False).encode("utf-8")
-    tmp_path = path.with_suffix(".json.tmp")
-    tmp_path.write_bytes(payload)
-    os.replace(str(tmp_path), str(path))
+    _cfg.atomic_write_text(path, json.dumps(current, indent=2, ensure_ascii=False), encoding="utf-8")
 
     out = dict(current)
     out["has_psa_api_token"] = bool(_clean_str(out.get("psa_api_token", "")))

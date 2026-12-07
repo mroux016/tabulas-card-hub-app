@@ -141,7 +141,12 @@ def _normalize_handle(handle: str) -> str:
 
 
 def _default_state_path() -> Path:
-    return Path(_cfg.DATA_DIR) / "collx_messaging.json"
+    init_base = getattr(_cfg, "_INITIAL_BASE_DIR", None)
+    init_data = (Path(init_base) / "Data") if init_base is not None else None
+    cfg_data = getattr(_cfg, "DATA_DIR", None)
+    if cfg_data is not None and init_data is not None and Path(cfg_data) != init_data:
+        return Path(cfg_data) / "collx_messaging.json"
+    return _cfg.get_live_base_dir() / "Data" / "collx_messaging.json"
 
 
 def _resolve_state_path(path: Optional[Path | str] = None) -> Path:

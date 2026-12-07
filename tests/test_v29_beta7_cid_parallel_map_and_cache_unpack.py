@@ -374,11 +374,13 @@ def test_checklist_cid_extraction_from_tcdb_id_card_id_and_front_url(isolated_va
 # 5. `App.jsx` Babel compile + retry cooldown & honest sample/base toggle guards
 # ------------------------------------------------------------------------------
 def test_app_jsx_babel_compile_and_ui_guards():
+    import Core.app_version as app_version
     import launch_tabulas_hub as hub
 
     app_jsx_path = Path(__file__).resolve().parent.parent / "App.jsx"
     html = hub._build_tabulas_react_html_v2(app_jsx_path)
-    assert "0.29.0-beta.7" in html
+    assert app_version.compare_versions(app_version.APP_VERSION, "0.29.0-beta.7") >= 0
+    assert app_version.APP_VERSION in html
 
     src = app_jsx_path.read_text(encoding="utf-8")
     assert "_failedCardParallelsMap" in src

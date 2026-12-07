@@ -2098,6 +2098,9 @@ def ensure_global_scan_queue_workers(
     }
 
 
+ensure_scan_queue_workers = ensure_global_scan_queue_workers
+
+
 def _get_running_stage2_polish_slots() -> list[str]:
     running: list[str] = []
     for sk in STAGE2_POLISH_LANE_KEYS:
@@ -5192,7 +5195,7 @@ def run_background_job_from_file(payload_path: Path):
                                     for k_u, v_u in rg_partial_rows[sk_m].items():
                                         if k_u in df_m.columns:
                                             df_m.at[i_r, k_u] = str(v_u)
-                            with interprocess_file_lock(man_p.with_suffix(".csv.lock")):
+                            with interprocess_file_lock(b_dir_rg / ".manifest_flush.lock"):
                                 atomic_write_text(man_p, df_m.to_csv(index=False), encoding="utf-8-sig")
                     except Exception:
                         pass

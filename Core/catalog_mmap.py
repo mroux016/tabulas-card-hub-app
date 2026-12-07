@@ -47,23 +47,95 @@ from Core.scope_filters import decompose_checklist_subset_and_parallel
 
 __version__ = "0.29.0-beta.7"
 
-CATALOG_SCHEMA_VERSION = "v29_beta7_cid_catalog_1"
+CATALOG_SCHEMA_VERSION = "v29_beta8_taxonomy_unicode_1"
 DEFAULT_MMAP_BYTES = 536870912  # 512 MB
 
 _ORIG_CFG_CHECKLIST_PATH = _cfg.CHECKLIST_PATH
 _ORIG_CFG_INVENTORY_FILE = _cfg.INVENTORY_FILE
 
+_UNICODE_ASCII_FOLD_TABLE = str.maketrans(
+    {
+        "ø": "o",
+        "Ø": "O",
+        "ł": "l",
+        "Ł": "L",
+        "đ": "d",
+        "Đ": "D",
+        "ð": "d",
+        "Ð": "D",
+        "ħ": "h",
+        "Ħ": "H",
+        "ı": "i",
+        "İ": "I",
+        "ĸ": "k",
+        "ß": "ss",
+        "ẞ": "SS",
+        "æ": "ae",
+        "Æ": "AE",
+        "œ": "oe",
+        "Œ": "OE",
+        "þ": "th",
+        "Þ": "TH",
+        # Cyrillic homoglyphs present in scraped TCDB checklist rows
+        "\u0430": "a",
+        "\u0410": "A",
+        "\u0435": "e",
+        "\u0415": "E",
+        "\u043e": "o",
+        "\u041e": "O",
+        "\u0440": "p",
+        "\u0420": "P",
+        "\u0441": "c",
+        "\u0421": "C",
+        "\u0443": "y",
+        "\u0423": "Y",
+        "\u0445": "x",
+        "\u0425": "X",
+        # Curly apostrophes / quotes / prime marks & Unicode dashes
+        "\u2018": "'",
+        "\u2019": "'",
+        "\u02bc": "'",
+        "\u2032": "'",
+        "`": "'",
+        "\u201c": '"',
+        "\u201d": '"',
+        "\u2010": "-",
+        "\u2011": "-",
+        "\u2012": "-",
+        "\u2013": "-",
+        "\u2014": "-",
+        "\u2015": "-",
+        "\u2212": "-",
+    }
+)
+
+
+def _fold_unicode_ascii(text: Any) -> str:
+    """Folds NFKD accents PLUS non-NFKD Latin stroke/ligature letters, Cyrillic homoglyphs, curly quotes, and dashes."""
+    if text is None:
+        return ""
+    s = str(text)
+    if not s:
+        return ""
+    return strip_accents(s.translate(_UNICODE_ASCII_FOLD_TABLE))
+
+
+def _norm_folded(text: Any) -> str:
+    """Canonical uppercase alphanumeric normalizer preserving folded stroke/ligature letters (ø->O, ł->L, Đ->D, ß->SS)."""
+    return re.sub(r"[^A-Z0-9]", "", _fold_unicode_ascii(text).upper())
+
+
 # Distinct variation / companion families whose inner photography or card layout differs from Base
 # and MUST NEVER be averaged or collapsed into `Design_Family_Root = "Base"`.
 _DISTINCT_VARIATION_FAMILY_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
-    (re.compile(r"^(?:base\s*[-:]\s*)?golden\s+mirror(?:\s+image\s+variations?|\s+ssp|\s+variations?)?$", re.IGNORECASE), "Golden Mirror"),
-    (re.compile(r"^(?:base\s*[-:]\s*)?true\s+photo(?:\s+variations?)?$", re.IGNORECASE), "True Photo"),
-    (re.compile(r"^(?:base\s*[-:]\s*)?rookie\s+design\s+variations?$", re.IGNORECASE), "Rookie Design Variation"),
-    (re.compile(r"^(?:base\s*[-:]\s*)?image\s+variations?$", re.IGNORECASE), "Image Variation"),
-    (re.compile(r"^(?:base\s*[-:]\s*)?photo\s+variations?$", re.IGNORECASE), "Photo Variation"),
-    (re.compile(r"^(?:base\s*[-:]\s*)?design\s+variations?$", re.IGNORECASE), "Design Variation"),
-    (re.compile(r"^super\s+box\s+companion(?:\s+cards?)?$", re.IGNORECASE), "Super Box Companion Cards"),
-    (re.compile(r"^companion\s+cards?$", re.IGNORECASE), "Companion Cards"),
+    (re.compile(r"^(?:base(?:\s*[-:]\s*|\s+))?golden\s+mirror(?:\s+image\s+variations?|\s+ssp|\s+variations?)?$", re.IGNORECASE), "Golden Mirror"),
+    (re.compile(r"^(?:base(?:\s*[-:]\s*|\s+))?true\s+photo(?:\s+variations?)?$", re.IGNORECASE), "True Photo"),
+    (re.compile(r"^(?:base(?:\s*[-:]\s*|\s+))?rookie\s+design\s+variations?$", re.IGNORECASE), "Rookie Design Variation"),
+    (re.compile(r"^(?:base(?:\s*[-:]\s*|\s+))?image\s+variations?$", re.IGNORECASE), "Image Variation"),
+    (re.compile(r"^(?:base(?:\s*[-:]\s*|\s+))?photo\s+variations?$", re.IGNORECASE), "Photo Variation"),
+    (re.compile(r"^(?:base(?:\s*[-:]\s*|\s+))?design\s+variations?$", re.IGNORECASE), "Design Variation"),
+    (re.compile(r"^super\s+box\s+companion(?:\s+cards?)?(?:\s*\([^)]+\))?$", re.IGNORECASE), "Super Box Companion Cards"),
+    (re.compile(r"^companion\s+cards?(?:\s*\([^)]+\))?$", re.IGNORECASE), "Companion Cards"),
     (re.compile(r"^dugout\s+peeks$", re.IGNORECASE), "Dugout Peeks"),
 )
 
@@ -87,6 +159,28 @@ _PLAYER_STOP_TOKENS = {
     "BASE",
     "TOPPS",
     "BOWMAN",
+}
+
+_OCR_BLOB_BOILERPLATE_TOKENS = {
+    "HT",
+    "WT",
+    "BATS",
+    "THROWS",
+    "THR0WS",
+    "B0RN",
+    "H0ME",
+    "DRFTD",
+    "DRAFTED",
+    "ACQ",
+    "ACQUIRED",
+    "OFFICIALLY",
+    "LICENSED",
+    "PRODUCT",
+    "MLBPLAYERS",
+    "PLAYERSCHOICE",
+    "TOPPSCOM",
+    "WWWTOPPSCOM",
+    "CODECMP",
 }
 
 _READER_REGISTRY_LOCK = threading.RLock()
@@ -158,6 +252,11 @@ def extract_cmp_code_5_to_9(text_or_lines: Any) -> str:
             if 5 <= len(tail_b) <= 9 and sum(1 for ch in tail_b if "0" <= ch <= "9") >= 3:
                 mapped_b = tail_b.translate(_CMP_5_9_TRANS)
                 if mapped_b.isdigit():
+                    # Guard against 5-digit CMP glued to a 4-digit copyright year (e.g. "CODE#CMP12345 © 2025 THE TOPPS")
+                    if len(mapped_b) == 9 and re.match(r"^(?:199\d|20[0-3]\d)$", mapped_b[-4:]):
+                        after_blob = up_blob[m_b.end() : m_b.end() + 24]
+                        if re.match(r"^(?:THE|TOPPS|BOWMAN|PANINI|UPPER|MLB|ALLRIGHTS|COMPANY|INC)", after_blob):
+                            mapped_b = mapped_b[:5]
                     return f"CMP{mapped_b}"
     return ""
 
@@ -218,10 +317,31 @@ def extract_cmp_from_back_image_2p5x(
     elif isinstance(img_or_path, Image.Image):
         rgb = np.asarray(img_or_path.convert("RGB"), dtype=np.uint8)
     elif isinstance(img_or_path, np.ndarray):
-        if img_or_path.ndim == 2:
-            rgb = cv2.cvtColor(img_or_path, cv2.COLOR_GRAY2RGB)
+        arr_in = img_or_path
+        if arr_in.size == 0:
+            return ""
+        if arr_in.dtype == np.uint8:
+            arr_u8 = arr_in
+        elif arr_in.dtype == np.uint16:
+            arr_u8 = (arr_in >> 8).astype(np.uint8)
         else:
-            rgb = np.asarray(img_or_path[:, :, :3], dtype=np.uint8)
+            arr_f = np.nan_to_num(arr_in.astype(np.float32), nan=0.0, posinf=255.0, neginf=0.0)
+            finite_max = float(arr_f.max()) if arr_f.size > 0 else 0.0
+            if 0.0 < finite_max <= 1.001:
+                arr_f = arr_f * 255.0
+            elif finite_max > 255.5 and np.issubdtype(arr_in.dtype, np.integer):
+                arr_f = arr_f / 257.0
+            arr_u8 = np.clip(np.round(arr_f), 0.0, 255.0).astype(np.uint8)
+        if arr_u8.ndim == 2:
+            rgb = cv2.cvtColor(arr_u8, cv2.COLOR_GRAY2RGB)
+        elif arr_u8.ndim == 3 and arr_u8.shape[2] == 1:
+            rgb = cv2.cvtColor(arr_u8[:, :, 0], cv2.COLOR_GRAY2RGB)
+        elif arr_u8.ndim == 3 and arr_u8.shape[2] == 2:
+            rgb = cv2.cvtColor(arr_u8[:, :, 0], cv2.COLOR_GRAY2RGB)
+        elif arr_u8.ndim == 3 and arr_u8.shape[2] >= 3:
+            rgb = np.ascontiguousarray(arr_u8[:, :, :3], dtype=np.uint8)
+        else:
+            return ""
     else:
         return ""
 
@@ -288,10 +408,252 @@ def extract_cmp_from_back_image_2p5x(
 
 def canonical_design_family_key(family_name: str) -> str:
     """Normalizes a `Design_Family_Root` name into a collision-free uppercase alphanumeric key."""
-    s = strip_accents(str(family_name or "Base")).upper().strip()
+    s = _fold_unicode_ascii(family_name or "Base").upper().strip()
     if s in ("", "BASE", "BASE SET", "BASE CARD", "PAPER BASE"):
         return "BASE"
     return re.sub(r"[^A-Z0-9]", "", s) or "BASE"
+
+
+_PURE_BASE_PARALLEL_PHRASE_TOKENS = {
+    # Connectors & shades
+    "and",
+    "dark",
+    "light",
+    "bright",
+    "deep",
+    "electric",
+    "hot",
+    "neon",
+    "powder",
+    "royal",
+    "sky",
+    "ice",
+    "lime",
+    "forest",
+    "navy",
+    "crimson",
+    "blood",
+    "cherry",
+    "blossom",
+    "tie",
+    "dye",
+    "rose",
+    "atomic",
+    # Colors
+    "white",
+    "black",
+    "red",
+    "blue",
+    "green",
+    "gold",
+    "golden",
+    "silver",
+    "orange",
+    "purple",
+    "pink",
+    "yellow",
+    "aqua",
+    "aquamarine",
+    "teal",
+    "cyan",
+    "magenta",
+    "brown",
+    "bronze",
+    "copper",
+    "platinum",
+    "pearl",
+    "sepia",
+    "negative",
+    "burgundy",
+    "maroon",
+    "violet",
+    "lavender",
+    "indigo",
+    "emerald",
+    "ruby",
+    "sapphire",
+    "canary",
+    "charcoal",
+    "slate",
+    # Finishes, borders, plates & stocks
+    "base",
+    "chrome",
+    "prizm",
+    "prizms",
+    "choice",
+    "refractor",
+    "refractors",
+    "xfractor",
+    "x",
+    "fractor",
+    "superfractor",
+    "foilfractor",
+    "logofractor",
+    "foil",
+    "foilboard",
+    "rainbow",
+    "holo",
+    "holographic",
+    "border",
+    "borders",
+    "bordered",
+    "printing",
+    "plate",
+    "plates",
+    "framed",
+    "mini",
+    "vintage",
+    "stock",
+    "clear",
+    "acetate",
+    "wood",
+    "metal",
+    "metallic",
+    "matte",
+    # Parallel textures, camos, geometric & cosmic refractor finishes
+    "ray",
+    "wave",
+    "raywave",
+    "waves",
+    "lava",
+    "pulsar",
+    "geometric",
+    "camo",
+    "camouflage",
+    "snow",
+    "team",
+    "sparkle",
+    "sparkles",
+    "speckle",
+    "shimmer",
+    "mojo",
+    "lazer",
+    "laser",
+    "prism",
+    "hyper",
+    "velocity",
+    "surge",
+    "power",
+    "digital",
+    "static",
+    "spark",
+    "shock",
+    "high",
+    "voltage",
+    "checker",
+    "checkered",
+    "flag",
+    "flags",
+    "plaid",
+    "diamante",
+    "diamond",
+    "diamonds",
+    "cracked",
+    "disco",
+    "scope",
+    "mosaic",
+    "swirl",
+    "nebula",
+    "galactic",
+    "interstellar",
+    "equinox",
+    "eclipse",
+    "lunar",
+    "moon",
+    "space",
+    "dust",
+    "nucleus",
+    "flare",
+    "hole",
+    "cosmos",
+    "skylight",
+    "molten",
+    "mercury",
+    "pulse",
+    "denim",
+    "tear",
+    "football",
+    "leather",
+    "basketball",
+    "topps",
+    "polka",
+    "dot",
+    "dots",
+    "holiday",
+    "snowflake",
+    "snowflakes",
+    "glitter",
+    "confetti",
+    "union",
+    "jack",
+}
+
+_BASE_HOLIDAY_STAMP_PARALLEL_RE = re.compile(
+    r"^(?:father(?:'|\s+)?s\s+day|mother(?:'|\s+)?s\s+day|independence\s+day|memorial\s+day|"
+    r"st\.?\s*patrick(?:'|\s+)?s\s+day|valentine(?:'|\s+)?s\s+day|opening\s+day|spring\s+training)\b",
+    re.IGNORECASE,
+)
+
+_SET_PREFIXED_BASE_PARALLEL_RE = re.compile(
+    r"^(?:19|20)\d{2}(?:-\d{2})?\s+(?:topps\s+)?(?:stadium\s+club|finest|heritage|bowman)\s+(.+)$",
+    re.IGNORECASE,
+)
+
+
+def _is_pure_base_parallel_phrase(
+    raw_sub: str,
+    known_insert_roots: Optional[set[str]] = None,
+) -> bool:
+    """
+    Returns True when `raw_sub` consists solely of Base parallel finish/color/shade/pattern/plate/holiday
+    modifiers (e.g. `White Refractor`, `Dark Green Border`, `Ray Wave Refractor`, `Red White and Blue`,
+    `Father s Day Powder Blue`, `Printing Plates Black`, `Prizms Choice Blue`, `2025 Stadium Club Blue Foil`)
+    and does NOT match any known insert root.
+    """
+    s = _fold_unicode_ascii(raw_sub).strip()
+    if not s or _MANDATORY_VISUAL_VARIATION_RE.search(s):
+        return False
+
+    s_orig_low = s.lower()
+
+    # Strip leading `<YYYY> Stadium Club / Finest` prefix ONLY to test if the remainder is pure Base parallel tokens
+    m_sp = _SET_PREFIXED_BASE_PARALLEL_RE.match(s)
+    if m_sp:
+        s = m_sp.group(1).strip()
+
+    # Strip holiday parallel prefix (e.g. "Father s Day Powder Blue", "Mother's Day Hot Pink")
+    m_hol = _BASE_HOLIDAY_STAMP_PARALLEL_RE.match(s)
+    if m_hol:
+        rem = s[m_hol.end() :].strip(" -:/")
+        if not rem:
+            toks = ["holiday"]
+        else:
+            s = rem
+            toks = []
+    else:
+        toks = []
+
+    if not toks:
+        # Strip trailing print-run denominator (e.g. "/99", "#/50")
+        s = re.sub(r"(?:\s*#?\s*/\s*\d+|\b1\s*of\s*1\b)\s*$", "", s, flags=re.IGNORECASE).strip()
+        if not s:
+            return False
+        toks = re.findall(r"[a-z0-9]+", s.lower())
+        if not toks:
+            return False
+        if len(toks) == 1 and toks[0] in ("topps", "basketball", "football", "leather", "team", "snow", "forest", "navy", "holiday", "union", "jack", "checker", "flag", "power", "high", "space", "dust", "moon", "hole", "flare"):
+            return False
+        if not all(t in _PURE_BASE_PARALLEL_PHRASE_TOKENS for t in toks):
+            return False
+
+    if known_insert_roots:
+        for ins in known_insert_roots:
+            ins_clean = _fold_unicode_ascii(ins).strip().lower()
+            if ins_clean and ins_clean != "base":
+                if s_orig_low == ins_clean or s_orig_low.startswith(ins_clean + " ") or s_orig_low.startswith(ins_clean + " -"):
+                    return False
+
+    return True
 
 
 def resolve_design_family_root(
@@ -304,15 +666,17 @@ def resolve_design_family_root(
 
     Guarantees strict separation across shared card numbers:
       - `Base` and its true color/foil/stamp parallels (`Gold`, `Pink`, `Spring Training`,
-        `1st Edition`, `Team Color Border`, `Vintage Stock`, `Advanced Stats`) -> `("Base", <subset>, False)`
+        `1st Edition`, `Team Color Border`, `Vintage Stock`, `Advanced Stats`, `White Refractor`,
+        `Dark Green Border`, `Ray Wave Refractor`, `Printing Plates Black`, `Father s Day Powder Blue`)
+        -> `("Base", <subset>, False)`
       - Distinct variations & companion sets (`Golden Mirror`, `True Photo`, `Dugout Peeks`,
         `Super Box Companion Cards`, `Flagship Collection (Series One)`, `Flagship Collection (Series Two)`,
         `Big Ticket Players`, `Flagship Collection Big Time Players`) -> keep their own `Design_Family_Root`!
       - Insert parallels (`Gameday Drip - Pink`, `8-Bit Ballers Gold`, `Big Ticket Players - Red`) ->
         group under their parent insert `Design_Family_Root` (`"Gameday Drip"`, `"8-Bit Ballers"`, `"Big Ticket Players"`).
     """
-    raw_sub = re.sub(r"\s+", " ", strip_accents(str(subset_name or "")).strip()) or "Base"
-    raw_par = re.sub(r"\s+", " ", strip_accents(str(parallel_name or "")).strip())
+    raw_sub = re.sub(r"\s+", " ", _fold_unicode_ascii(subset_name or "").strip()) or "Base"
+    raw_par = re.sub(r"\s+", " ", _fold_unicode_ascii(parallel_name or "").strip())
     if raw_par.lower() in ("none", "nan", "null", "n/a", "base", "base set"):
         raw_par = ""
 
@@ -325,8 +689,9 @@ def resolve_design_family_root(
 
     # Prefix match on distinct variation families with parallel qualifiers (e.g., "Dugout Peeks - Gold", "Companion Cards Pink")
     for pat_pref, canon_root in (
-        (r"^golden\s+mirror\b", "Golden Mirror"),
-        (r"^true\s+photo\b", "True Photo"),
+        (r"^(?:base(?:\s*[-:]\s*|\s+))?golden\s+mirror\b", "Golden Mirror"),
+        (r"^(?:base(?:\s*[-:]\s*|\s+))?true\s+photo\b", "True Photo"),
+        (r"^(?:base(?:\s*[-:]\s*|\s+))?image\s+variations?\b", "Image Variation"),
         (r"^super\s+box\s+companion(?:\s+cards?)?\b", "Super Box Companion Cards"),
         (r"^companion\s+cards?\b", "Companion Cards"),
         (r"^dugout\s+peeks\b", "Dugout Peeks"),
@@ -335,12 +700,12 @@ def resolve_design_family_root(
         if m_v:
             return canon_root, full_subset, True
 
-    # Explicit Flagship Collection families (keep "(Series One)" vs "(Series Two)" vs "Big Time Players" strictly distinct!)
+    # Explicit Flagship Collection families (keep "(Series One)" vs "(Series Two)" vs "Chrome" vs "Big Time Players" strictly distinct!)
     m_flagship_sep = re.match(
-        r"^(flagship\s+collection(?:\s*\([^)]+\)|\s+[A-Za-z0-9 '&]+?)?)\s*(?:[-:]\s*|\s+)"
-        r"(gold|red|blue|green|orange|purple|pink|black|platinum|foilfractor|superfractor|canary|aqua|magenta"
-        r"|(?:light|sky|royal|powder|navy|ice)\s+blue|(?:hot)\s+pink|(?:neon|lime|forest)\s+green|rose\s+gold)"
-        r"(?:\s+foil|\s+refractor|\s*/\s*\d+)?$",
+        r"^(flagship\s+collection(?:\s+chrome)?(?:\s*\([^)]+\)|\s+[A-Za-z0-9 '&]+?)?)\s*(?:[-:]\s*|\s+)"
+        r"(gold|red|blue|green|orange|purple|pink|black|white|platinum|foilfractor|superfractor|canary|aqua|magenta"
+        r"|(?:light|sky|royal|powder|navy|ice)\s+blue|(?:hot)\s+pink|(?:neon|lime|forest|dark)\s+green|rose\s+gold)"
+        r"(?:\s+foil|\s+refractors?|\s*/\s*\d+)?$",
         raw_sub,
         flags=re.IGNORECASE,
     )
@@ -351,7 +716,7 @@ def resolve_design_family_root(
         if raw_par:
             return raw_sub, full_subset, True
         # Check "<Family> - <Qual>" separator
-        for sep in (" - ", ": ", " – ", " — "):
+        for sep in (" - ", ": "):
             if sep in raw_sub:
                 left_f, right_f = raw_sub.split(sep, 1)
                 if left_f.strip() and right_f.strip():
@@ -371,16 +736,23 @@ def resolve_design_family_root(
         eff_par = full_subset if par_qual else "Base"
         return "Base", eff_par, False
 
+    # 3. Catch multi-token Base parallels left split by generic decomposer (`White Refractor`, `Dark Green Border`,
+    #    `Ray Wave Refractor`, `Red White & Blue`, `Father s Day Powder Blue`, `Printing Plates Black`, `Prizms ...`)
+    if _is_pure_base_parallel_phrase(raw_sub, known_insert_roots=known_insert_roots):
+        return "Base", full_subset, False
+
     return root_sub or raw_sub, full_subset, True
 
 
-def _extract_player_tokens(player_name: str) -> list[str]:
-    cleaned = strip_accents(str(player_name or "")).upper()
+def _extract_player_tokens(player_name: str, *, filter_ocr_boilerplate: bool = False) -> list[str]:
+    cleaned = _fold_unicode_ascii(player_name or "").upper()
     raw_toks = re.findall(r"[A-Z0-9]{2,}", cleaned)
     out: list[str] = []
     seen: set[str] = set()
     for t in raw_toks:
         if t in _PLAYER_STOP_TOKENS or t.isdigit():
+            continue
+        if filter_ocr_boilerplate and t in _OCR_BLOB_BOILERPLATE_TOKENS:
             continue
         if t not in seen:
             seen.add(t)
@@ -438,8 +810,8 @@ def normalize_excluded_identities(excluded_identities: Any) -> list[dict[str, st
                 "Player": plr_raw,
                 "set_key": canonical_set_key(s_raw) if s_raw else "",
                 "subset_canon": canonical_subset_key(sub_raw, s_raw) if sub_raw else "",
-                "norm_cnum": norm(cn_raw) if cn_raw else "",
-                "norm_player": norm(plr_raw) if plr_raw else "",
+                "norm_cnum": _norm_folded(cn_raw) if cn_raw else "",
+                "norm_player": _norm_folded(plr_raw) if plr_raw else "",
             }
         )
     return out
@@ -475,8 +847,8 @@ def is_identity_excluded(
 
     c_set_k = str(candidate.get("set_key") or (canonical_set_key(c_set) if c_set else ""))
     c_sub_k = str(candidate.get("subset_canon") or (canonical_subset_key(c_sub, c_set) if c_sub else ""))
-    c_cn_k = str(candidate.get("norm_cnum") or (norm(c_cn) if c_cn else ""))
-    c_plr_k = str(candidate.get("norm_player") or (norm(c_plr) if c_plr else ""))
+    c_cn_k = str(candidate.get("norm_cnum") or (_norm_folded(c_cn) if c_cn else ""))
+    c_plr_k = str(candidate.get("norm_player") or (_norm_folded(c_plr) if c_plr else ""))
 
     for ex in norm_excls:
         if ex["set_key"] and c_set_k and ex["set_key"] != c_set_k:
@@ -636,13 +1008,24 @@ def _open_readonly_mmap_sqlite(db_path: Path) -> sqlite3.Connection:
     # Encode special path chars safely for SQLite file URI while keeping drive colon on Windows
     if re.match(r"^[A-Za-z]:/", posix_p):
         drv, rest = posix_p[:2], posix_p[2:]
-        uri = f"file:/{drv}{quote(rest, safe='/')}?mode=ro"
+        uris = (
+            f"file:///{drv}{quote(rest, safe='/')}?mode=ro",
+            f"file:/{drv}{quote(rest, safe='/')}?mode=ro",
+        )
     else:
-        uri = f"file:{quote(posix_p, safe='/')}?mode=ro"
-    try:
-        conn = sqlite3.connect(uri, uri=True, check_same_thread=False, timeout=5.0)
-    except Exception:
-        conn = sqlite3.connect(str(db_path), check_same_thread=False, timeout=5.0)
+        uris = (f"file:{quote(posix_p, safe='/')}?mode=ro",)
+    conn: Optional[sqlite3.Connection] = None
+    last_err: Optional[Exception] = None
+    for uri in uris:
+        try:
+            conn = sqlite3.connect(uri, uri=True, check_same_thread=False, timeout=5.0)
+            break
+        except Exception as exc:
+            last_err = exc
+    if conn is None:
+        if last_err is not None and not db_path.exists():
+            raise last_err
+        conn = sqlite3.connect(f"file:{posix_p}?mode=ro", uri=True, check_same_thread=False, timeout=5.0)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA busy_timeout=5000;")
     conn.execute(f"PRAGMA mmap_size={DEFAULT_MMAP_BYTES};")
@@ -1198,13 +1581,13 @@ class CatalogReader:
         for k in ("raw_text", "text", "back_ocr_blob", "front_ocr_blob", "OCR_Signals"):
             if sig.get(k):
                 text_chunks.append(str(sig[k]))
-        for lk in ("back_lines", "front_lines", "top_center_lines", "full_lines", "ricoh_0deg", "header_norm"):
+        for lk in ("stitched_box_cnums", "top_center_lines", "top_center_cnum_lines", "header_norm", "back_lines", "front_lines", "full_lines", "ricoh_0deg"):
             vals = sig.get(lk)
             if isinstance(vals, (list, tuple)):
                 text_chunks.extend(str(x) for x in vals if x)
             elif isinstance(vals, str) and vals.strip():
                 text_chunks.append(vals)
-        joined_text = "\n".join(text_chunks)
+        joined_text = _fold_unicode_ascii("\n".join(text_chunks))
 
         cmp_code = str(sig.get("cmp_code") or sig.get("cmp") or sig.get("detected_cmp_code") or "").strip()
         if not cmp_code and joined_text:
@@ -1215,39 +1598,87 @@ class CatalogReader:
         explicit_cnum_input = str(sig.get("card_number") or sig.get("Card_Number") or sig.get("cnum") or "").strip().lstrip("#")
         if not explicit_cnum_input and isinstance(sig.get("card_numbers"), (list, tuple)) and sig["card_numbers"]:
             explicit_cnum_input = str(sig["card_numbers"][0]).strip().lstrip("#")
+        if not explicit_cnum_input and isinstance(sig.get("stitched_box_cnums"), (list, tuple)) and sig["stitched_box_cnums"]:
+            explicit_cnum_input = str(sig["stitched_box_cnums"][0]).strip().lstrip("#")
         if explicit_cnum_input == "0":
             explicit_cnum_input = ""
 
         has_explicit_cnum = bool(explicit_cnum_input) or bool(sig.get("explicit_card_number_read"))
         raw_cnum = explicit_cnum_input
+        if not raw_cnum:
+            # 1. Check dedicated top-center / corner card-number ROI lines FIRST
+            tc_vals = sig.get("top_center_lines") or sig.get("top_center_cnum_lines") or ()
+            for tc_ln in (tc_vals if isinstance(tc_vals, (list, tuple)) else (tc_vals,)):
+                tc_s = _fold_unicode_ascii(tc_ln).strip()
+                m_tc = re.match(
+                    r"^\s*(?:NO\.?\s*|CARD\s*)?#?\s*([A-Z]{1,6}\-\d{1,4}[A-Z]?|[A-Z]{1,4}\d{1,4}[A-Z]?|\d{1,4}[A-Z]?)\s*$",
+                    tc_s,
+                    flags=re.IGNORECASE,
+                )
+                if m_tc:
+                    cand_tc = m_tc.group(1).strip()
+                    num_only = int(re.sub(r"\D", "", cand_tc) or "0")
+                    if num_only > 0 and not (cand_tc.isdigit() and 1980 <= num_only <= 2035):
+                        raw_cnum = cand_tc
+                        has_explicit_cnum = True
+                        break
+
         if not raw_cnum and joined_text:
-            m_cn = re.search(
-                r"(?:#\s*([A-Z]{0,6}\-?\d{1,4}[A-Z]?)\b|\b([A-Z0-9]{1,6}\-\d{1,4}[A-Z]?)\b|\b(?:No\.?|Card)\s*#?\s*([A-Z0-9\-]{1,8})\b)",
+            # 2. Stitched 2-line card numbers (e.g. "91C-\n80", "T91-\n17", or "90CB-\nNEWYORKYANKEES\n11")
+            m_st = re.search(
+                r"(?:^|[\r\n])\s*(?:NO\.?\s*)?#?([A-Z0-9]{1,6})\s*-\s*[\r\n]+(?:\s*[A-Z .'\-]{4,36}[\r\n]+)?\s*#?(\d{1,4}[A-Z]?)\s*(?:$|[\r\n])",
                 joined_text,
+                flags=re.IGNORECASE,
+            )
+            if m_st and any(ch.isalpha() for ch in m_st.group(1)) and not re.match(r"^(?:19|20)\d{2}$", m_st.group(1)):
+                raw_cnum = f"{m_st.group(1).upper()}-{m_st.group(2).upper()}"
+                has_explicit_cnum = True
+
+        if not raw_cnum:
+            # 3. Standalone short card-number header line at top of back (e.g. "H82", "111", "BST-11", "FGW-12")
+            hdr_cands: list[str] = []
+            for hk in ("header_norm", "back_lines", "full_lines"):
+                hv = sig.get(hk)
+                if isinstance(hv, (list, tuple)):
+                    hdr_cands.extend(str(x) for x in hv[:6] if x)
+            for h_ln in hdr_cands[:8]:
+                hs = _fold_unicode_ascii(h_ln).strip()
+                m_hl = re.match(
+                    r"^\s*(?:NO\.?\s*|CARD\s*)?#?\s*([A-Z]{1,6}\-\d{1,4}[A-Z]?|[A-Z]{1,3}\d{1,4}[A-Z]?|\d{1,4}[A-Z]?)\s*$",
+                    hs,
+                    flags=re.IGNORECASE,
+                )
+                if m_hl:
+                    cand_hl = m_hl.group(1).strip()
+                    up_hl = cand_hl.upper()
+                    num_hl = int(re.sub(r"\D", "", up_hl) or "0")
+                    if (
+                        num_hl > 0
+                        and not (up_hl.isdigit() and 1980 <= num_hl <= 2035)
+                        and not up_hl.startswith(("CMP", "PKG", "WT", "HT", "PR"))
+                    ):
+                        raw_cnum = cand_hl
+                        has_explicit_cnum = True
+                        break
+
+        if not raw_cnum and joined_text:
+            # 4. General inline search AFTER stripping draft-pick / birthdate / height bio clauses
+            #    (so `DRFTD: YANKEES #1-JUNE, 2013` or `DRAFTED: ROCKIES NO1-JULY, 2025` never hijacks `#1`!)
+            scrubbed_cnum_text = re.sub(
+                r"(?:DRFTD|DRAFTED)\s*:?[^\r\n]*|#\s*\d{1,3}\s*-\s*(?:JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)[A-Z]*",
+                " ",
+                joined_text,
+                flags=re.IGNORECASE,
+            )
+            m_cn = re.search(
+                r"(?:#\s*([A-Z]{0,6}\-?\d{1,4}[A-Z]?)\b|\b([A-Z]{1,6}[0-9]{0,2}\-\d{1,4}[A-Z]?)\b|\b(?:No\.?|Card)\s*#?\s*([A-Z]{0,5}\-?\d{1,4}[A-Z]?)\b)",
+                scrubbed_cnum_text,
                 flags=re.IGNORECASE,
             )
             if m_cn:
                 cand_cn = next((g for g in m_cn.groups() if g), "").strip()
                 if not re.match(r"^(?:19|20)\d{2}\-", cand_cn):
                     raw_cnum = cand_cn
-                    has_explicit_cnum = True
-            if not raw_cnum:
-                tc_vals = sig.get("top_center_lines") or sig.get("top_center_cnum_lines") or ()
-                for tc_ln in (tc_vals if isinstance(tc_vals, (list, tuple)) else (tc_vals,)):
-                    m_tc = re.match(r"^\s*#?\s*(\d{1,4}[A-Z]?)\s*$", str(tc_ln or ""), flags=re.IGNORECASE)
-                    if m_tc and int(re.sub(r"\D", "", m_tc.group(1)) or "0") not in (1990, 2020, 2021, 2022, 2023, 2024, 2025, 2026):
-                        raw_cnum = m_tc.group(1).strip()
-                        has_explicit_cnum = True
-                        break
-            if not raw_cnum:
-                # Stitched 2-line card numbers (e.g. "91C-\n80" or "T91-\n17")
-                m_st = re.search(
-                    r"\b([A-Z0-9]{1,6})\s*-\s*[\r\n]+\s*#?(\d{1,4}[A-Z]?)\b",
-                    joined_text,
-                    flags=re.IGNORECASE,
-                )
-                if m_st and any(ch.isalpha() for ch in m_st.group(1)) and not re.match(r"^(?:19|20)\d{2}$", m_st.group(1)):
-                    raw_cnum = f"{m_st.group(1).upper()}-{m_st.group(2).upper()}"
                     has_explicit_cnum = True
 
         plr_input = sig.get("player_tokens") or sig.get("name_tokens") or sig.get("player") or sig.get("Player") or ""
@@ -1261,15 +1692,23 @@ class CatalogReader:
         else:
             plr_tokens = []
         if not plr_tokens and joined_text:
-            plr_tokens = _extract_player_tokens(joined_text)[:10]
+            plr_tokens = _extract_player_tokens(joined_text, filter_ocr_boilerplate=True)[:18]
 
         serial_denom = format_print_run(
             sig.get("stamped_serial") or sig.get("serial") or sig.get("print_run") or ""
         )
         if not serial_denom and joined_text:
-            m_sn = re.search(r"\b\d{1,4}\s*/\s*(\d{1,4})\b|#\s*/\s*(\d{1,4})\b", joined_text)
+            # Remove 3-part slash dates (`4/26/92`, `06/03/1999`) before looking for stamped `/NNN` serials!
+            scrubbed_serial_text = re.sub(r"\b\d{1,2}\s*/\s*\d{1,2}\s*/\s*\d{2,4}\b", " ", joined_text)
+            m_sn = re.search(
+                r"(?:#\s*/\s*(\d{1,4})\b|\b0\d{1,3}\s*/\s*(\d{1,4})\b|\b([1-9]\d{0,3})\s*/\s*(1|5|10|15|25|50|75|99|125|150|199|250|299|350|399|499|599|799|999|2024|2025|2026)\b)",
+                scrubbed_serial_text,
+            )
             if m_sn:
-                serial_denom = format_print_run(m_sn.group(1) or m_sn.group(2))
+                if m_sn.group(1) or m_sn.group(2):
+                    serial_denom = format_print_run(m_sn.group(1) or m_sn.group(2))
+                elif m_sn.group(3) and m_sn.group(4) and int(m_sn.group(3)) <= int(m_sn.group(4)):
+                    serial_denom = format_print_run(m_sn.group(4))
 
         eff_scope = set_scope or sig.get("set_scope") or sig.get("set_name") or sig.get("Set")
 
@@ -1518,6 +1957,8 @@ def _populate_catalog_db(
     #    Pass B populates `parallels_by_set_card`, `roots`, `design_family_roots`, `player_tokens`, and inline CMPs.
     raw_rows: list[tuple[str, str, str, str, str, str, str, str, str]] = []
     known_inserts_by_set: dict[str, set[str]] = {}
+    pass_a_cache: dict[tuple[str, str], tuple[str, str, bool]] = {}
+    set_key_cache: dict[str, str] = {}
 
     if checklist_p.exists() and checklist_p.is_file():
         with open(checklist_p, "r", encoding="utf-8-sig", errors="replace", newline="") as f:
@@ -1538,24 +1979,44 @@ def _populate_catalog_db(
                     continue
                 raw_rows.append((s_name, sub_name, par_col, c_num, plr, team, pr, attr, cid))
                 # Seed plain insert roots when no parallel separator or serial is present
-                fam_r0, _, is_ins0 = resolve_design_family_root(sub_name, par_col)
+                pa_k = (sub_name, par_col)
+                res0 = pass_a_cache.get(pa_k)
+                if res0 is None:
+                    res0 = resolve_design_family_root(sub_name, par_col)
+                    pass_a_cache[pa_k] = res0
+                fam_r0, _, is_ins0 = res0
                 if is_ins0 and fam_r0 == sub_name and not pr:
-                    known_inserts_by_set.setdefault(canonical_set_key(s_name), set()).add(fam_r0)
+                    sk0 = set_key_cache.get(s_name)
+                    if sk0 is None:
+                        sk0 = canonical_set_key(s_name)
+                        set_key_cache[s_name] = sk0
+                    known_inserts_by_set.setdefault(sk0, set()).add(fam_r0)
 
     par_batch: list[tuple[Any, ...]] = []
     # Deduplicated roots per `(set_key, design_family_key, norm_cnum, norm_player)` preferring canonical family root row
     roots_map: dict[tuple[str, str, str, str], tuple[int, tuple[Any, ...]]] = {}
     family_stats: dict[tuple[str, str], dict[str, Any]] = {}
     inline_cmps: dict[tuple[str, str, str], tuple[str, str, str, str, float, str]] = {}
+    pass_b_cache: dict[tuple[str, str, str], tuple[str, str, bool, str, str]] = {}
 
     for s_name, sub_name, par_col, c_num, plr, team, pr, attr, cid in raw_rows:
-        s_key = canonical_set_key(s_name)
-        known_ins = known_inserts_by_set.get(s_key)
-        fam_root, full_sub, is_dist = resolve_design_family_root(sub_name, par_col, known_insert_roots=known_ins)
-        fam_key = canonical_design_family_key(fam_root)
-        sub_canon = canonical_subset_key(full_sub, s_name)
-        n_cnum = norm(c_num)
-        n_plr = norm(plr)
+        s_key = set_key_cache.get(s_name)
+        if s_key is None:
+            s_key = canonical_set_key(s_name)
+            set_key_cache[s_name] = s_key
+        pb_k = (s_name, sub_name, par_col)
+        pb_val = pass_b_cache.get(pb_k)
+        if pb_val is None:
+            known_ins = known_inserts_by_set.get(s_key)
+            fam_root, full_sub, is_dist = resolve_design_family_root(sub_name, par_col, known_insert_roots=known_ins)
+            fam_key = canonical_design_family_key(fam_root)
+            sub_canon = canonical_subset_key(full_sub, s_name)
+            pb_val = (fam_root, full_sub, is_dist, fam_key, sub_canon)
+            pass_b_cache[pb_k] = pb_val
+        else:
+            fam_root, full_sub, is_dist, fam_key, sub_canon = pb_val
+        n_cnum = _norm_folded(c_num)
+        n_plr = _norm_folded(plr)
         if not s_key or not n_cnum:
             continue
 

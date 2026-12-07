@@ -6,10 +6,10 @@ from pathlib import Path
 from typing import Any, Optional
 
 CHANGELOG_JSON_PATH = Path(__file__).resolve().parent.parent / "CHANGELOG.json"
-DEFAULT_FALLBACK_VERSION = "0.29.0-beta.7"
+DEFAULT_FALLBACK_VERSION = "0.29.0-beta.8"
 DEFAULT_FALLBACK_DATE = "2026-12-07"
 DEFAULT_FALLBACK_TITLE = (
-    "TCDB<CID>-First Exact Parallel Image Resolution, Tuple-Agnostic Checklist Cache & Honest Parallel Sample UI Toggle"
+    "Full-System Bug Hunt Hardening: Strict RFC-8259 JSON, Remote Mobile Session Auth, Pipeline Resilience & Null/NaN UI Guards"
 )
 
 _PRE_STAGE_RANKS = {

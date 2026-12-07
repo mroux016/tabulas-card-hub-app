@@ -4,6 +4,7 @@ from __future__ import annotations
 # Core/ai_comp_analyst.py - GEMINI GROUNDED SEARCH DEEP-COMP ANALYST (1-OF-1 / /10 / SSP)
 # ==============================================================================
 import json
+import math
 import os
 import re
 from pathlib import Path
@@ -76,6 +77,22 @@ def build_ai_deep_comp_prompt(card_dict: Mapping[str, Any]) -> str:
         '  "rationale": "Concise 2-4 sentence valuation synthesis explaining direct vs lateral anchors."\n'
         "}"
     )
+
+
+def _safe_positive_float(val: Any, default: float = 0.0) -> float:
+    if val is None or isinstance(val, bool):
+        return default
+    if isinstance(val, (int, float)):
+        f = float(val)
+        return f if (math.isfinite(f) and f >= 0.0) else default
+    s = str(val).strip().replace("$", "").replace(",", "")
+    if not s or s.lower() in ("nan", "none", "null", "n/a", "na", "unknown", "<na>"):
+        return default
+    try:
+        f = float(s)
+        return f if (math.isfinite(f) and f >= 0.0) else default
+    except (TypeError, ValueError):
+        return default
 
 
 def _extract_json_dict(raw_text: str) -> dict[str, Any]:
@@ -209,8 +226,8 @@ def run_ai_deep_comp(
 
     parsed, grounding_sources = _parse_gemini_envelope(raw_resp)
 
-    raw_mv = float(parsed.get("market_value") or 0.0)
-    raw_ask = float(parsed.get("suggested_list_price") or 0.0)
+    raw_mv = _safe_positive_float(parsed.get("market_value"), 0.0)
+    raw_ask = _safe_positive_float(parsed.get("suggested_list_price"), 0.0)
     confidence = str(parsed.get("confidence") or "medium").strip().lower()
     rationale = str(parsed.get("rationale") or "").strip()
 
@@ -220,7 +237,8 @@ def run_ai_deep_comp(
     direct_comps: list[dict[str, Any]] = []
     for dc in direct_raw:
         if isinstance(dc, Mapping):
-            p = float(dc.get("item_price", dc.get("price")) or 0.0)
+            raw_dc_p = dc.get("item_price") if dc.get("item_price") is not None else dc.get("price")
+            p = _safe_positive_float(raw_dc_p, 0.0)
             if p > 0:
                 direct_comps.append(
                     {
@@ -240,7 +258,8 @@ def run_ai_deep_comp(
     lateral_comps: list[dict[str, Any]] = []
     for lc in lateral_raw:
         if isinstance(lc, Mapping):
-            p = float(lc.get("item_price", lc.get("price")) or 0.0)
+            raw_lc_p = lc.get("item_price") if lc.get("item_price") is not None else lc.get("price")
+            p = _safe_positive_float(raw_lc_p, 0.0)
             lateral_comps.append(
                 {
                     "title": str(lc.get("title") or "Lateral Comp"),
@@ -253,8 +272,10 @@ def run_ai_deep_comp(
             )
 
     pol = policy if isinstance(policy, Mapping) else load_pricing_policy()
-    psa9_hint = [float(parsed["projected_psa9"])] if parsed.get("projected_psa9") else ()
-    psa10_hint = [float(parsed["projected_psa10"])] if parsed.get("projected_psa10") else ()
+    p9_f = _safe_positive_float(parsed.get("projected_psa9"), 0.0)
+    p10_f = _safe_positive_float(parsed.get("projected_psa10"), 0.0)
+    psa9_hint = [p9_f] if p9_f > 0 else ()
+    psa10_hint = [p10_f] if p10_f > 0 else ()
 
     source_badge = f"🧠 AI Grounded Comp ({chosen_model})"
     full = build_full_valuation_payload(

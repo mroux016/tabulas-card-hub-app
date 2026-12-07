@@ -4,6 +4,7 @@ from __future__ import annotations
 # Core/valuation_store.py - VALUATION HISTORY, OVERRIDES & VALUES/COMPS STORE
 # ==============================================================================
 import json
+import math
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Mapping, Optional
@@ -44,7 +45,7 @@ def _to_float_or_none(val: Any) -> Optional[float]:
         num = float(s)
     except (TypeError, ValueError):
         return None
-    if num != num:  # NaN check
+    if not math.isfinite(num):
         return None
     return round(num, 2)
 
@@ -66,12 +67,21 @@ def _get_first(record: Mapping[str, Any], keys: tuple[str, ...], default: Any = 
     return default
 
 
+def _resolve_live_data_dir() -> Path:
+    init_base = getattr(_cfg, "_INITIAL_BASE_DIR", None)
+    init_data = (Path(init_base) / "Data") if init_base is not None else None
+    cfg_data = getattr(_cfg, "DATA_DIR", None)
+    if cfg_data is not None and init_data is not None and Path(cfg_data) != init_data:
+        return Path(cfg_data)
+    return _cfg.get_live_base_dir() / "Data"
+
+
 def _default_history_path() -> Path:
-    return Path(_cfg.DATA_DIR) / "valuation_history.json"
+    return _resolve_live_data_dir() / "valuation_history.json"
 
 
 def _default_overrides_path() -> Path:
-    return Path(_cfg.DATA_DIR) / "valuation_overrides.json"
+    return _resolve_live_data_dir() / "valuation_overrides.json"
 
 
 def _resolve_history_path(path: Optional[Path | str] = None) -> Path:

@@ -90,17 +90,39 @@ def _coerce_bgr(img: np.ndarray | Image.Image) -> np.ndarray:
         rgb = np.asarray(img.convert("RGB"), dtype=np.uint8)
         return cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
     arr = np.asarray(img)
-    if arr.ndim == 2:
-        return cv2.cvtColor(arr.astype(np.uint8), cv2.COLOR_GRAY2BGR)
-    if arr.ndim == 3 and arr.shape[2] == 4:
-        return cv2.cvtColor(arr.astype(np.uint8), cv2.COLOR_BGRA2BGR)
-    return np.ascontiguousarray(arr[:, :, :3], dtype=np.uint8)
+    if arr.size == 0:
+        return np.zeros((1, 1, 3), dtype=np.uint8)
+    if arr.dtype == np.uint8:
+        arr_u8 = arr
+    elif arr.dtype == np.uint16:
+        arr_u8 = (arr >> 8).astype(np.uint8)
+    else:
+        arr_f = np.nan_to_num(arr.astype(np.float32), nan=0.0, posinf=255.0, neginf=0.0)
+        f_max = float(arr_f.max()) if arr_f.size > 0 else 0.0
+        if 0.0 < f_max <= 1.001 and np.issubdtype(arr.dtype, np.floating):
+            arr_f = arr_f * 255.0
+        elif f_max > 255.5 and np.issubdtype(arr.dtype, np.integer):
+            arr_f = arr_f / 257.0
+        arr_u8 = np.clip(np.round(arr_f), 0.0, 255.0).astype(np.uint8)
+    if arr_u8.ndim == 2:
+        return cv2.cvtColor(arr_u8, cv2.COLOR_GRAY2BGR)
+    if arr_u8.ndim == 3:
+        ch = arr_u8.shape[2]
+        if ch == 1:
+            return cv2.cvtColor(arr_u8[:, :, 0], cv2.COLOR_GRAY2BGR)
+        if ch == 2:
+            return cv2.cvtColor(arr_u8[:, :, 0], cv2.COLOR_GRAY2BGR)
+        if ch == 4:
+            return cv2.cvtColor(arr_u8, cv2.COLOR_BGRA2BGR)
+        if ch >= 3:
+            return np.ascontiguousarray(arr_u8[:, :, :3], dtype=np.uint8)
+    return np.zeros((1, 1, 3), dtype=np.uint8)
 
 
 def _l2_norm(vec: np.ndarray, eps: float = 1e-6) -> np.ndarray:
-    arr = np.asarray(vec, dtype=np.float32)
+    arr = np.nan_to_num(np.asarray(vec, dtype=np.float32), nan=0.0, posinf=0.0, neginf=0.0)
     n = float(np.linalg.norm(arr))
-    return (arr / n) if n > eps else arr
+    return (arr / n).astype(np.float32) if n > eps else np.zeros_like(arr, dtype=np.float32)
 
 
 def is_team_conditioned_parallel(subset_name: str) -> bool:
@@ -1093,11 +1115,11 @@ class PrototypeLibrary:
         self.generation = int(generation)
         self.cache_dir = Path(cache_dir)
         self.meta = dict(meta)
-        self.card_subject_vecs = np.asarray(card_subject_vecs, dtype=np.float32)
-        self.card_patch_grids = np.asarray(card_patch_grids, dtype=np.float32)
-        self.card_base_raw_finish_vecs = np.asarray(card_base_raw_finish_vecs, dtype=np.float32)
-        self.finish_vecs = np.asarray(finish_vecs, dtype=np.float32)
-        self.finish_residual_vecs = np.asarray(finish_residual_vecs, dtype=np.float32)
+        self.card_subject_vecs = np.nan_to_num(np.asarray(card_subject_vecs, dtype=np.float32), nan=0.0, posinf=0.0, neginf=0.0)
+        self.card_patch_grids = np.nan_to_num(np.asarray(card_patch_grids, dtype=np.float32), nan=0.0, posinf=0.0, neginf=0.0)
+        self.card_base_raw_finish_vecs = np.nan_to_num(np.asarray(card_base_raw_finish_vecs, dtype=np.float32), nan=0.0, posinf=0.0, neginf=0.0)
+        self.finish_vecs = np.nan_to_num(np.asarray(finish_vecs, dtype=np.float32), nan=0.0, posinf=0.0, neginf=0.0)
+        self.finish_residual_vecs = np.nan_to_num(np.asarray(finish_residual_vecs, dtype=np.float32), nan=0.0, posinf=0.0, neginf=0.0)
 
         self.card_records: list[dict[str, Any]] = list(meta.get("proto_cards") or [])
         self.finish_records: list[dict[str, Any]] = list(meta.get("proto_finishes") or [])
@@ -1463,14 +1485,24 @@ def get_prototype_cache_status(
     }
 
 
-def _discover_set_template_pairs(ref_root: Path, target_set_keys: Optional[set[str]] = None) -> dict[str, list[dict[str, Any]]]:
+def _discover_set_template_pairs(
+    ref_root: Path,
+    target_set_keys: Optional[set[str]] = None,
+    *,
+    parent_set_hint: Optional[str] = None,
+) -> dict[str, list[dict[str, Any]]]:
     """
     Scans `<set_library_dir>/Reference_Library` (supporting flat or nested set/subset folders)
     and pairs `_F` and `_B` template images per card upload.
+    Recovers untruncated set names from parent set folders when `[Set]` brackets are 48-char truncated.
     """
     by_set_key: dict[str, list[dict[str, Any]]] = {}
     if not ref_root.exists():
         return by_set_key
+
+    ref_root_res = ref_root.resolve()
+    hint_clean = str(parent_set_hint or "").replace("_", " ").strip()
+    hint_key = canonical_set_key(hint_clean) if hint_clean else ""
 
     # Pair `_F` and `_B` files by `(parent_dir, stem_without_side)`
     front_files: dict[tuple[str, str], Path] = {}
@@ -1478,24 +1510,42 @@ def _discover_set_template_pairs(ref_root: Path, target_set_keys: Optional[set[s
     parsed_meta: dict[tuple[str, str], dict[str, Any]] = {}
 
     for dirpath, _dirnames, filenames in os.walk(str(ref_root)):
+        folder_set = hint_clean
+        folder_key = hint_key
+        if not folder_set:
+            try:
+                rel_parts = Path(dirpath).resolve().relative_to(ref_root_res).parts
+                if rel_parts:
+                    folder_set = rel_parts[0].replace("_", " ").strip()
+                    folder_key = canonical_set_key(folder_set)
+            except Exception:
+                pass
         for fn in filenames:
             low = fn.lower()
-            if not (low.endswith(".jpg") or low.endswith(".jpeg") or low.endswith(".png")):
+            if not (low.endswith(".jpg") or low.endswith(".jpeg") or low.endswith(".png") or low.endswith(".webp")):
                 continue
             parsed = parse_unified_card_filename(fn)
             if not parsed or parsed.get("side") not in ("F", "B"):
                 continue
-            s_k = canonical_set_key(parsed["set"])
+            parsed_sk = canonical_set_key(parsed["set"])
+            # Promote 48-char truncated `[Set]` filename bracket to untruncated parent set folder name
+            if folder_key and parsed_sk and folder_key.startswith(parsed_sk) and len(folder_key) >= len(parsed_sk):
+                eff_set = folder_set
+                s_k = folder_key
+            else:
+                eff_set = parsed["set"]
+                s_k = parsed_sk
             if target_set_keys is not None and s_k not in target_set_keys:
                 continue
+            parsed_eff = {**parsed, "set": eff_set}
             base_id_key = (dirpath, f"{s_k}|{parsed['subset']}|{parsed['card_number']}|{parsed['id_tag']}")
             fp = Path(dirpath) / fn
             if parsed["side"] == "F":
                 front_files[base_id_key] = fp
-                parsed_meta[base_id_key] = parsed
+                parsed_meta[base_id_key] = parsed_eff
             else:
                 back_files[base_id_key] = fp
-                parsed_meta.setdefault(base_id_key, parsed)
+                parsed_meta.setdefault(base_id_key, parsed_eff)
 
     for id_k, f_path in front_files.items():
         meta = parsed_meta[id_k]
@@ -1561,26 +1611,35 @@ def _build_set_prototypes(
         it_cid = clean_valid_tcdb_cid(it.get("cid") or "")
 
         matched_by_cid = False
+        cat_fam_root = ""
         if catalog_reader is not None:
-            pars = catalog_reader.get_parallels_by_set_card(s_name, c_num)
+            best_p = None
+            # 1. Exact TCDB<CID> lookup FIRST (even when 48-char `[Set]` truncation or card-# formatting emptied `pars`!)
+            if it_cid and hasattr(catalog_reader, "get_card_by_cid"):
+                try:
+                    cid_hit = catalog_reader.get_card_by_cid(it_cid, s_name)
+                    if not cid_hit:
+                        orig_sk = canonical_set_key(s_name)
+                        unscoped_hit = catalog_reader.get_card_by_cid(it_cid)
+                        if unscoped_hit:
+                            hit_sk = canonical_set_key(unscoped_hit.get("Set") or "")
+                            if not orig_sk or hit_sk.startswith(orig_sk) or orig_sk.startswith(hit_sk):
+                                cid_hit = unscoped_hit
+                    if cid_hit:
+                        best_p = cid_hit
+                        matched_by_cid = True
+                except Exception:
+                    pass
+
+            pars = catalog_reader.get_parallels_by_set_card(best_p["Set"] if best_p else s_name, best_p["Card_Number"] if best_p else c_num)
             if pars:
                 s_name = pars[0]["Set"] or s_name
-                best_p = None
-                # 1. Exact TCDB<CID> match FIRST (prevents 42-char truncated subset collisions!)
-                if it_cid:
+                if best_p is None and it_cid:
                     for p_row in pars:
                         if clean_valid_tcdb_cid(p_row.get("TCDB_CID") or "") == it_cid:
                             best_p = p_row
                             matched_by_cid = True
                             break
-                if best_p is None and it_cid and hasattr(catalog_reader, "get_card_by_cid"):
-                    try:
-                        cid_hit = catalog_reader.get_card_by_cid(it_cid, s_name)
-                        if cid_hit:
-                            best_p = cid_hit
-                            matched_by_cid = True
-                    except Exception:
-                        pass
                 # 2. Fallback to filename subset ONLY when CID did not match a row
                 if best_p is None:
                     sub_canon_raw = canonical_subset_key(sub_full, s_name)
@@ -1598,14 +1657,17 @@ def _build_set_prototypes(
                                 break
                             if best_p is None:
                                 best_p = p_row
-                if best_p is not None:
-                    sub_full = best_p["Subset"]
-                    plr = best_p["Player"] or plr
-                    team = best_p["Team"] or ""
-                else:
-                    # Fallback team from any row matching card_number + player
+                if best_p is None:
                     plr_row = next((p_r for p_r in pars if norm(plr) and norm(plr) == p_r["norm_player"]), pars[0])
                     team = plr_row.get("Team") or ""
+
+            if best_p is not None:
+                s_name = best_p.get("Set") or s_name
+                c_num = best_p.get("Card_Number") or c_num
+                sub_full = best_p["Subset"]
+                plr = best_p["Player"] or plr
+                team = best_p.get("Team") or team
+                cat_fam_root = str(best_p.get("Design_Family_Root") or "").strip()
 
         # Supplement via direct checklist CID map even when catalog_reader is None or lacked TCDB_CID
         if not matched_by_cid and it_cid and it_cid in row_by_cid_proto:
@@ -1616,6 +1678,10 @@ def _build_set_prototypes(
                 plr = str(cid_rec["player"])
 
         fam_root, par_sub, is_dist = resolve_design_family_root(sub_full, known_insert_roots=known_roots or None)
+        if cat_fam_root:
+            fam_root = cat_fam_root
+            par_sub = sub_full
+            is_dist = (canonical_design_family_key(fam_root) != "BASE")
         fam_key = canonical_design_family_key(fam_root)
         is_root_card = (canonical_subset_key(par_sub, s_name) == canonical_subset_key(fam_root, s_name))
 
@@ -1857,7 +1923,7 @@ def _scan_set_folder_fingerprints(ref_root: Path) -> dict[str, dict[str, Any]]:
                                 stack.append(ent.path)
                             elif ent.is_file(follow_symlinks=False):
                                 low = ent.name.lower()
-                                if low.endswith(".jpg") or low.endswith(".jpeg") or low.endswith(".png"):
+                                if low.endswith(".jpg") or low.endswith(".jpeg") or low.endswith(".png") or low.endswith(".webp"):
                                     cnt += 1
                                     mt = int(ent.stat(follow_symlinks=False).st_mtime_ns)
                                     if mt > max_mt:
@@ -1884,7 +1950,7 @@ def _scan_set_folder_fingerprints(ref_root: Path) -> dict[str, dict[str, Any]]:
                             }
                     elif ent.is_file(follow_symlinks=False):
                         low = ent.name.lower()
-                        if low.endswith(".jpg") or low.endswith(".jpeg") or low.endswith(".png"):
+                        if low.endswith(".jpg") or low.endswith(".jpeg") or low.endswith(".png") or low.endswith(".webp"):
                             parsed = parse_unified_card_filename(ent.name)
                             if parsed and parsed.get("side") in ("F", "B"):
                                 sk = canonical_set_key(parsed["set"])
@@ -1930,7 +1996,11 @@ def _discover_set_template_pairs_in_folders(
         sub_root = ref_root / folder_name
         if not sub_root.is_dir():
             continue
-        sub_disc = _discover_set_template_pairs(sub_root, target_set_keys=target_set_keys)
+        sub_disc = _discover_set_template_pairs(
+            sub_root,
+            target_set_keys=target_set_keys,
+            parent_set_hint=folder_name,
+        )
         for sk, items in sub_disc.items():
             merged.setdefault(sk, []).extend(items)
     return merged

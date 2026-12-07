@@ -89,8 +89,45 @@ def load_parallel_taxonomy(taxonomy_path: Optional[Path | str] = None) -> dict[s
     return raw
 
 
+_PAR_UNICODE_FOLD_TABLE = str.maketrans(
+    {
+        "ø": "o",
+        "Ø": "o",
+        "ł": "l",
+        "Ł": "l",
+        "đ": "d",
+        "Đ": "d",
+        "ð": "d",
+        "Ð": "d",
+        "ß": "ss",
+        "æ": "ae",
+        "Æ": "ae",
+        "œ": "oe",
+        "Œ": "oe",
+        "\u0435": "e",
+        "\u0415": "e",
+        "\u0430": "a",
+        "\u0410": "a",
+        "\u043e": "o",
+        "\u041e": "o",
+        "\u2018": "'",
+        "\u2019": "'",
+        "\u02bc": "'",
+        "\u2010": "-",
+        "\u2011": "-",
+        "\u2012": "-",
+        "\u2013": "-",
+        "\u2014": "-",
+        "\u2015": "-",
+    }
+)
+
+
 def _normalize_parallel_text(text: str, strip_serials: bool = True) -> str:
-    s = str(text or "").strip().lower()
+    import unicodedata
+
+    raw_s = str(text or "").translate(_PAR_UNICODE_FOLD_TABLE)
+    s = "".join(c for c in unicodedata.normalize("NFKD", raw_s) if not unicodedata.combining(c)).strip().lower()
     if strip_serials:
         s = _SERIAL_RE.sub(" ", s)
     s = s.replace("_", " ")
@@ -240,22 +277,35 @@ def _ensure_rgb_uint8(img: Any) -> np.ndarray:
         arr = np.asarray(img.convert("RGB"), dtype=np.uint8)
     else:
         arr = np.asarray(img)
+        if arr.size == 0:
+            return np.zeros((1, 1, 3), dtype=np.uint8)
+        if arr.dtype == np.uint16:
+            arr = (arr >> 8).astype(np.uint8)
+        elif arr.dtype != np.uint8:
+            arr_f = np.nan_to_num(arr.astype(np.float32), nan=0.0, posinf=255.0, neginf=0.0)
+            f_max = float(arr_f.max()) if arr_f.size > 0 else 0.0
+            if 0.0 < f_max <= 1.001 and np.issubdtype(arr.dtype, np.floating):
+                arr_f = arr_f * 255.0
+            elif f_max > 255.5 and np.issubdtype(arr.dtype, np.integer):
+                arr_f = arr_f / 257.0
+            arr = np.clip(np.round(arr_f), 0.0, 255.0).astype(np.uint8)
         if arr.ndim == 2:
             arr = np.stack([arr, arr, arr], axis=-1)
-        elif arr.ndim == 3 and arr.shape[2] == 4:
+        elif arr.ndim == 3 and arr.shape[2] == 1:
+            g = arr[:, :, 0]
+            arr = np.stack([g, g, g], axis=-1)
+        elif arr.ndim == 3 and arr.shape[2] == 2:
+            g = arr[:, :, 0]
+            arr = np.stack([g, g, g], axis=-1)
+        elif arr.ndim == 3 and arr.shape[2] >= 4:
             arr = arr[:, :, :3]
         elif arr.ndim != 3 or arr.shape[2] != 3:
             raise ValueError(f"Expected RGB image (H, W, 3), got shape {arr.shape}")
-        if arr.dtype != np.uint8:
-            arr_f = arr.astype(np.float32)
-            if arr_f.size > 0 and float(arr_f.max()) <= 1.0:
-                arr_f = arr_f * 255.0
-            arr = np.clip(np.round(arr_f), 0, 255).astype(np.uint8)
     return np.ascontiguousarray(arr, dtype=np.uint8)
 
 
 def _l2_normalize(vec: np.ndarray, eps: float = 1e-6) -> np.ndarray:
-    arr = np.asarray(vec, dtype=np.float32)
+    arr = np.nan_to_num(np.asarray(vec, dtype=np.float32), nan=0.0, posinf=0.0, neginf=0.0)
     norm = float(np.linalg.norm(arr))
     if norm < eps:
         return np.zeros_like(arr, dtype=np.float32)
@@ -263,7 +313,7 @@ def _l2_normalize(vec: np.ndarray, eps: float = 1e-6) -> np.ndarray:
 
 
 def _l2_normalize_rows(mat: np.ndarray, eps: float = 1e-6) -> np.ndarray:
-    arr = np.asarray(mat, dtype=np.float32)
+    arr = np.nan_to_num(np.asarray(mat, dtype=np.float32), nan=0.0, posinf=0.0, neginf=0.0)
     norms = np.linalg.norm(arr, axis=-1, keepdims=True)
     safe = np.where(norms < eps, 1.0, norms)
     out = arr / safe

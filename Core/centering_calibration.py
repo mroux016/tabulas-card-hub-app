@@ -216,11 +216,8 @@ def infer_frame_edge_polarity(
     or darker (`"dark_to_light"`, e.g. black border).
     """
     try:
-        if isinstance(card_img, Image.Image):
-            gray = cv2.cvtColor(np.asarray(card_img.convert("RGB"), dtype=np.uint8), cv2.COLOR_RGB2GRAY).astype(np.float32)
-        else:
-            arr = np.asarray(card_img)
-            gray = cv2.cvtColor(arr[:, :, :3].astype(np.uint8), cv2.COLOR_BGR2GRAY).astype(np.float32) if arr.ndim == 3 else arr.astype(np.float32)
+        bgr_p = _coerce_bgr(card_img)
+        gray = cv2.cvtColor(bgr_p, cv2.COLOR_BGR2GRAY).astype(np.float32)
         ih, iw = gray.shape[:2]
         o_xyxy, i_xyxy, fmt = _parse_box_representation(outer_box, inner_box)
         if fmt.startswith("norm") or (fmt.startswith("dict") and max(o_xyxy) <= 1.5):
@@ -579,9 +576,31 @@ def _coerce_bgr(img: np.ndarray | Image.Image) -> np.ndarray:
     if isinstance(img, Image.Image):
         return cv2.cvtColor(np.asarray(img.convert("RGB"), dtype=np.uint8), cv2.COLOR_RGB2BGR)
     arr = np.asarray(img)
-    if arr.ndim == 2:
-        return cv2.cvtColor(arr.astype(np.uint8), cv2.COLOR_GRAY2BGR)
-    return np.ascontiguousarray(arr[:, :, :3], dtype=np.uint8)
+    if arr.size == 0:
+        return np.zeros((1, 1, 3), dtype=np.uint8)
+    if arr.dtype == np.uint8:
+        arr_u8 = arr
+    elif arr.dtype == np.uint16:
+        arr_u8 = (arr >> 8).astype(np.uint8)
+    else:
+        arr_f = np.nan_to_num(arr.astype(np.float32), nan=0.0, posinf=255.0, neginf=0.0)
+        f_max = float(arr_f.max()) if arr_f.size > 0 else 0.0
+        if 0.0 < f_max <= 1.001 and np.issubdtype(arr.dtype, np.floating):
+            arr_f = arr_f * 255.0
+        elif f_max > 255.5 and np.issubdtype(arr.dtype, np.integer):
+            arr_f = arr_f / 257.0
+        arr_u8 = np.clip(np.round(arr_f), 0.0, 255.0).astype(np.uint8)
+    if arr_u8.ndim == 2:
+        return cv2.cvtColor(arr_u8, cv2.COLOR_GRAY2BGR)
+    if arr_u8.ndim == 3:
+        ch = arr_u8.shape[2]
+        if ch in (1, 2):
+            return cv2.cvtColor(arr_u8[:, :, 0], cv2.COLOR_GRAY2BGR)
+        if ch == 4:
+            return cv2.cvtColor(arr_u8, cv2.COLOR_BGRA2BGR)
+        if ch >= 3:
+            return np.ascontiguousarray(arr_u8[:, :, :3], dtype=np.uint8)
+    return np.zeros((1, 1, 3), dtype=np.uint8)
 
 
 def _measure_back_cut_centering_bgr(back_bgr: np.ndarray) -> dict[str, int]:

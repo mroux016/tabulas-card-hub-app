@@ -376,12 +376,29 @@ def _to_bgr_array(img_or_path: Any, max_long_side: int = 512) -> Optional[np.nda
         return None
     bgr: Optional[np.ndarray] = None
     if isinstance(img_or_path, np.ndarray):
-        if img_or_path.ndim == 2:
-            bgr = cv2.cvtColor(img_or_path, cv2.COLOR_GRAY2BGR)
-        elif img_or_path.ndim == 3 and img_or_path.shape[2] == 4:
-            bgr = cv2.cvtColor(img_or_path, cv2.COLOR_BGRA2BGR)
-        elif img_or_path.ndim == 3 and img_or_path.shape[2] == 3:
-            bgr = img_or_path
+        arr = img_or_path
+        if arr.size == 0:
+            return None
+        if arr.dtype == np.uint8:
+            arr_u8 = arr
+        elif arr.dtype == np.uint16:
+            arr_u8 = (arr >> 8).astype(np.uint8)
+        else:
+            arr_f = np.nan_to_num(arr.astype(np.float32), nan=0.0, posinf=255.0, neginf=0.0)
+            f_max = float(arr_f.max()) if arr_f.size > 0 else 0.0
+            if 0.0 < f_max <= 1.001 and np.issubdtype(arr.dtype, np.floating):
+                arr_f = arr_f * 255.0
+            elif f_max > 255.5 and np.issubdtype(arr.dtype, np.integer):
+                arr_f = arr_f / 257.0
+            arr_u8 = np.clip(np.round(arr_f), 0.0, 255.0).astype(np.uint8)
+        if arr_u8.ndim == 2:
+            bgr = cv2.cvtColor(arr_u8, cv2.COLOR_GRAY2BGR)
+        elif arr_u8.ndim == 3 and arr_u8.shape[2] in (1, 2):
+            bgr = cv2.cvtColor(arr_u8[:, :, 0], cv2.COLOR_GRAY2BGR)
+        elif arr_u8.ndim == 3 and arr_u8.shape[2] == 4:
+            bgr = cv2.cvtColor(arr_u8, cv2.COLOR_BGRA2BGR)
+        elif arr_u8.ndim == 3 and arr_u8.shape[2] >= 3:
+            bgr = np.ascontiguousarray(arr_u8[:, :, :3], dtype=np.uint8)
     elif isinstance(img_or_path, Image.Image):
         rgb = np.asarray(img_or_path.convert("RGB"), dtype=np.uint8)
         bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
@@ -579,25 +596,29 @@ def _dhash_similarity(h1: np.ndarray, h2: np.ndarray) -> float:
 def _cosine_sim(v1: Optional[np.ndarray], v2: Optional[np.ndarray]) -> float:
     if v1 is None or v2 is None or v1.size == 0 or v2.size == 0 or v1.shape != v2.shape:
         return 0.0
-    n1 = float(np.linalg.norm(v1))
-    n2 = float(np.linalg.norm(v2))
+    a = np.nan_to_num(np.asarray(v1, dtype=np.float32), nan=0.0, posinf=0.0, neginf=0.0)
+    b = np.nan_to_num(np.asarray(v2, dtype=np.float32), nan=0.0, posinf=0.0, neginf=0.0)
+    n1 = float(np.linalg.norm(a))
+    n2 = float(np.linalg.norm(b))
     if n1 <= 1e-8 or n2 <= 1e-8:
         return 0.0
-    return float(np.dot(v1, v2) / (n1 * n2))
+    return float(np.clip(np.dot(a, b) / (n1 * n2), -1.0, 1.0))
 
 
 def _normalized_patch_ncc(p1: Optional[np.ndarray], p2: Optional[np.ndarray]) -> float:
     if p1 is None or p2 is None or p1.shape != p2.shape or p1.size == 0:
         return 0.0
-    a = p1.astype(np.float32) - float(np.mean(p1))
-    b = p2.astype(np.float32) - float(np.mean(p2))
+    p1_f = np.nan_to_num(np.asarray(p1, dtype=np.float32), nan=0.0, posinf=0.0, neginf=0.0)
+    p2_f = np.nan_to_num(np.asarray(p2, dtype=np.float32), nan=0.0, posinf=0.0, neginf=0.0)
+    a = p1_f - float(np.mean(p1_f))
+    b = p2_f - float(np.mean(p2_f))
     na = float(np.linalg.norm(a))
     nb = float(np.linalg.norm(b))
     if na <= 1e-5 and nb <= 1e-5:
         return 1.0
     if na <= 1e-5 or nb <= 1e-5:
         return 0.0
-    return float(np.dot(a.ravel(), b.ravel()) / (na * nb))
+    return float(np.clip(np.dot(a.ravel(), b.ravel()) / (na * nb), -1.0, 1.0))
 
 
 def _count_text_stroke_transitions(strip_gray: np.ndarray) -> int:

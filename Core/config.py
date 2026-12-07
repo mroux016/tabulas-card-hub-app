@@ -254,32 +254,67 @@ _INITIAL_ARCHIVE_DIR = ARCHIVE_DIR
 _INITIAL_SET_LIBRARY_ROOT = SET_LIBRARY_ROOT
 
 
-def _is_temp_override_path(p: Path) -> bool:
-    """Returns True when `p` points inside a temp/pytest directory (test isolation guard)."""
-    try:
-        p_res = Path(p).resolve()
-    except Exception:
-        p_res = Path(p)
-    temp_candidates: list[Path] = []
-    for raw_t in (
+_TEMP_ROOTS_CACHE: dict[tuple, tuple[str, ...]] = {}
+
+
+def _get_temp_root_prefixes() -> tuple[str, ...]:
+    """Resolved, normcased temp roots (cached per `TEMP`/`TMP`/`TMPDIR` env signature)."""
+    env_sig = (
         tempfile.gettempdir(),
         os.environ.get("TEMP"),
         os.environ.get("TMP"),
         os.environ.get("TMPDIR"),
-    ):
-        if raw_t:
+    )
+    hit = _TEMP_ROOTS_CACHE.get(env_sig)
+    if hit is not None:
+        return hit
+    roots: list[str] = []
+    for raw_t in env_sig:
+        if not raw_t:
+            continue
+        for cand in (os.path.abspath(raw_t),):
             try:
-                temp_candidates.append(Path(raw_t).resolve())
+                roots.append(os.path.normcase(str(Path(cand).resolve())))
             except Exception:
                 pass
-    for tc in temp_candidates:
-        try:
-            if p_res == tc or p_res.is_relative_to(tc):
+            roots.append(os.path.normcase(cand))
+    out = tuple(dict.fromkeys(r.rstrip("\\/") for r in roots if r))
+    _TEMP_ROOTS_CACHE.clear()
+    _TEMP_ROOTS_CACHE[env_sig] = out
+    return out
+
+
+def _is_temp_override_path(p: Path) -> bool:
+    """Returns True when `p` points inside a temp/pytest directory (test isolation guard)."""
+    roots = _get_temp_root_prefixes()
+
+    def _under_any(p_str: str) -> bool:
+        p_nc = os.path.normcase(p_str).rstrip("\\/")
+        for r in roots:
+            if p_nc == r or p_nc.startswith(r + os.sep) or p_nc.startswith(r + "/"):
                 return True
-        except Exception:
-            pass
+        return False
+
+    try:
+        abs_s = os.path.abspath(str(p))
+    except Exception:
+        abs_s = str(p)
+    if _under_any(abs_s):
+        return True
+    try:
+        p_res = Path(p).resolve()
+    except Exception:
+        p_res = Path(p)
+    if _under_any(str(p_res)):
+        return True
     parts_low = [part.lower() for part in p_res.parts]
     return any("pytest" in part or "tabulas_sandbox" in part for part in parts_low)
+
+
+try:
+    _get_temp_root_prefixes()  # pre-warm once at import so hot-path isolation checks stay <0.1ms
+except Exception:
+    pass
 
 
 def get_live_archive_dir() -> Path:
@@ -360,6 +395,79 @@ def get_live_base_dir() -> Path:
         return Path(BASE_DIR)
     env_b = str(os.environ.get("CARDS_BASE_DIR") or "").strip()
     return Path(env_b) if env_b else Path(BASE_DIR)
+
+
+def get_live_batches_dir() -> Path:
+    """Returns active `BATCHES_DIR` (`<SET_LIBRARY_ROOT>/Unprocessed_Cards/Batches`) dynamically at call time."""
+    init_v24_b = _INITIAL_SET_LIBRARY_ROOT / "Unprocessed_Cards" / "Batches"
+    init_leg_b = _INITIAL_BASE_DIR / "Inventory" / "Batches"
+    if BATCHES_DIR not in (init_v24_b, init_leg_b):
+        return Path(BATCHES_DIR)
+    live_sl = get_live_set_library_root()
+    if (
+        IS_REORGANIZED_V24
+        or live_sl != _INITIAL_SET_LIBRARY_ROOT
+        or (live_sl / "Reference_Library").exists()
+        or (live_sl / "Unprocessed_Cards").exists()
+    ):
+        return live_sl / "Unprocessed_Cards" / "Batches"
+    return get_live_base_dir() / "Inventory" / "Batches"
+
+
+def get_live_input_path() -> Path:
+    """Returns active `INPUT_PATH` (`<SET_LIBRARY_ROOT>/Unprocessed_Cards/Incoming_Scans`) dynamically at call time."""
+    init_v24_in = _INITIAL_SET_LIBRARY_ROOT / "Unprocessed_Cards" / "Incoming_Scans"
+    init_leg_in = _INITIAL_BASE_DIR / "Incoming_Scans"
+    if INPUT_PATH not in (init_v24_in, init_leg_in):
+        return Path(INPUT_PATH)
+    live_sl = get_live_set_library_root()
+    if (
+        IS_REORGANIZED_V24
+        or live_sl != _INITIAL_SET_LIBRARY_ROOT
+        or (live_sl / "Reference_Library").exists()
+        or (live_sl / "Unprocessed_Cards").exists()
+    ):
+        return live_sl / "Unprocessed_Cards" / "Incoming_Scans"
+    return get_live_base_dir() / "Incoming_Scans"
+
+
+def get_live_fallback_scan_path() -> Path:
+    """Returns active `FALLBACK_SCAN_PATH` (`<BASE_DIR>/Raw_Scans`) dynamically at call time."""
+    init_fb = _INITIAL_BASE_DIR / "Raw_Scans"
+    if FALLBACK_SCAN_PATH != init_fb:
+        return Path(FALLBACK_SCAN_PATH)
+    return get_live_base_dir() / "Raw_Scans"
+
+
+def get_live_reviewed_cards_dir() -> Path:
+    """Returns active `REVIEWED_CARDS_DIR` (`<SET_LIBRARY_ROOT>/_My_Collection`) dynamically at call time."""
+    init_v24_rc = _INITIAL_SET_LIBRARY_ROOT / "_My_Collection"
+    init_leg_rc = _INITIAL_BASE_DIR / "_Cards"
+    if REVIEWED_CARDS_DIR not in (init_v24_rc, init_leg_rc):
+        return Path(REVIEWED_CARDS_DIR)
+    live_sl = get_live_set_library_root()
+    if (
+        IS_REORGANIZED_V24
+        or live_sl != _INITIAL_SET_LIBRARY_ROOT
+        or (live_sl / "Reference_Library").exists()
+        or (live_sl / "_My_Collection").exists()
+    ):
+        return live_sl / "_My_Collection"
+    return get_live_base_dir() / "_Cards"
+
+
+def get_live_inventory_file() -> Path:
+    """Returns active `INVENTORY_FILE` (`<BASE_DIR>/Data/Inventory_Management/Inventory.csv`) dynamically at call time."""
+    init_v24_inv = _INITIAL_BASE_DIR / "Data" / "Inventory_Management" / "Inventory.csv"
+    init_leg_inv = _INITIAL_BASE_DIR / "Inventory" / "Inventory.csv"
+    if INVENTORY_FILE not in (init_v24_inv, init_leg_inv):
+        return Path(INVENTORY_FILE)
+    live_b = get_live_base_dir()
+    v24_cand = live_b / "Data" / "Inventory_Management" / "Inventory.csv"
+    leg_cand = live_b / "Inventory" / "Inventory.csv"
+    if v24_cand.exists() or (live_b / "Data").exists() or IS_REORGANIZED_V24 or not leg_cand.exists():
+        return v24_cand
+    return leg_cand
 
 # Singular unified Cache & Daily Logs structure on C:
 CACHE_DIR = BASE_DIR / "Cache"
@@ -875,13 +983,50 @@ NON_BORDER_VARIANT_KEYWORDS = (
 )
 
 
+_NON_NFKD_FOLD_MAP = str.maketrans(
+    {
+        "Ø": "O",
+        "ø": "o",
+        "Ł": "L",
+        "ł": "l",
+        "Đ": "D",
+        "đ": "d",
+        "Ð": "D",
+        "ð": "d",
+        "ß": "ss",
+        "Æ": "AE",
+        "æ": "ae",
+        "Œ": "OE",
+        "œ": "oe",
+        "Þ": "TH",
+        "þ": "th",
+        "\u0410": "A",
+        "\u0430": "a",
+        "\u0415": "E",
+        "\u0435": "e",
+        "\u041e": "O",
+        "\u043e": "o",
+        "\u0421": "C",
+        "\u0441": "c",
+        "\u2018": "'",
+        "\u2019": "'",
+        "\u201c": '"',
+        "\u201d": '"',
+    }
+)
+
+
 def strip_accents(val) -> str:
     if val is None:
         return ""
     s = str(val)
+    if s.isascii():
+        return s
+    s = s.translate(_NON_NFKD_FOLD_MAP)
+    if s.isascii():
+        return s
     s = unicodedata.normalize("NFKD", s)
-    s = "".join(c for c in s if not unicodedata.combining(c))
-    return s
+    return "".join(c for c in s if not unicodedata.combining(c))
 
 
 def norm(val) -> str:
@@ -1446,16 +1591,19 @@ def _is_lock_holder_pid_alive(pid: int) -> bool:
 def atomic_write_bytes(
     target_path: Path,
     writer_fn: Callable[[Path], None],
-    retries: int = 5,
+    retries: int = 8,
 ):
     """
     Writes `target_path` atomically via a PID+thread-qualified `.tmp` file and `os.replace()`
-    with short retry backoff for Windows transient file-lock/AV contention and guaranteed `.tmp` cleanup.
+    with short retry backoff for Windows transient file-lock/AV contention (`WinError 5`/`WinError 32`)
+    and guaranteed `.tmp` cleanup.
     """
     target = Path(target_path)
-    target.parent.mkdir(parents=True, exist_ok=True)
+    parent_s = str(target.parent)
+    if parent_s and not os.path.isdir(parent_s):
+        target.parent.mkdir(parents=True, exist_ok=True)
     tmp_p = target.with_name(f"{target.name}.{os.getpid()}.{threading.get_ident()}.tmp")
-    backoffs = (0.04, 0.06, 0.09, 0.12, 0.15)
+    backoffs = (0.005, 0.015, 0.03, 0.05, 0.08, 0.12, 0.16, 0.22)
     try:
         writer_fn(tmp_p)
         last_err: Optional[Exception] = None
@@ -1466,6 +1614,7 @@ def atomic_write_bytes(
                 return
             except (PermissionError, OSError) as exc:
                 last_err = exc
+                _clear_readonly_attr(target)
                 if attempt + 1 < attempts:
                     time.sleep(backoffs[min(attempt, len(backoffs) - 1)])
         if last_err is not None:
@@ -1769,8 +1918,10 @@ def interprocess_file_lock(
     Automatically recovers stale locks left by crashed/force-killed workers (dead PID or age > `stale_seconds`).
     """
     lp = Path(lock_path)
-    lp.parent.mkdir(parents=True, exist_ok=True)
-    key = str(lp.resolve()).lower()
+    lp_parent_s = str(lp.parent)
+    if lp_parent_s and not os.path.isdir(lp_parent_s):
+        lp.parent.mkdir(parents=True, exist_ok=True)
+    key = os.path.normcase(os.path.abspath(str(lp)))
     tid = threading.get_ident()
 
     with _LOCAL_LOCK_REGISTRY_GUARD:

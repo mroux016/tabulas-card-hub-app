@@ -669,21 +669,23 @@ def normalize_print_label_df(df: pd.DataFrame) -> pd.DataFrame:
 def load_inventory_df() -> pd.DataFrame:
     """Loads Inventory/Inventory.csv ensuring all EFFECTIVE_INVENTORY_COLUMNS exist and SKUs are assigned."""
     ensure_directories()
-    if not INVENTORY_FILE.exists():
+    inv_file = get_live_inventory_csv_path()
+    if not inv_file.exists():
         empty_df = pd.DataFrame(columns=EFFECTIVE_INVENTORY_COLUMNS)
-        inv_lock = INVENTORY_FILE.with_suffix(".csv.lock")
+        inv_lock = inv_file.with_suffix(".csv.lock")
         with interprocess_file_lock(inv_lock):
-            if not INVENTORY_FILE.exists():
+            if not inv_file.exists():
                 atomic_write_bytes(
-                    INVENTORY_FILE,
+                    inv_file,
                     lambda tmp_p: empty_df.to_csv(tmp_p, index=False, encoding="utf-8-sig"),
                 )
         return empty_df
 
     try:
-        df = pd.read_csv(INVENTORY_FILE, dtype=str, keep_default_na=False)
+        df = pd.read_csv(inv_file, dtype=str, keep_default_na=False)
     except Exception:
         return pd.DataFrame(columns=EFFECTIVE_INVENTORY_COLUMNS)
+    df = df.fillna("")
 
     if "Subset_Parallel" in df.columns and "Subset" not in df.columns:
         df.rename(columns={"Subset_Parallel": "Subset"}, inplace=True)
@@ -729,16 +731,24 @@ def load_inventory_df() -> pd.DataFrame:
         vs if str(vs).strip() else ("Uncomped" if not str(raw or "").strip() else "")
         for vs, raw in zip(df["Valuation_Source"], df["Raw_Price"])
     ]
-    df["Card Number"] = df["Card Number"].astype(str).str.strip().str.lstrip("#")
+    df["Card Number"] = df["Card Number"].fillna("").astype(str).str.strip().str.lstrip("#")
     df["Print Run"] = df["Print Run"].map(format_print_run)
     df = assign_missing_skus(df)
-    return df[EFFECTIVE_INVENTORY_COLUMNS]
+    ordered_cols = list(EFFECTIVE_INVENTORY_COLUMNS) + [
+        c for c in df.columns if c not in EFFECTIVE_INVENTORY_COLUMNS
+    ]
+    return df[ordered_cols]
 
 
 def save_inventory_df(df: pd.DataFrame) -> pd.DataFrame:
-    """Saves Inventory/Inventory.csv safely with all standard and graded columns."""
+    """Saves Inventory/Inventory.csv safely with all standard, graded, and preserved extra columns."""
     ensure_directories()
+    inv_file = get_live_inventory_csv_path()
     out = df.fillna("").copy()
+    for col in out.columns:
+        out[col] = out[col].map(
+            lambda v: "" if (v is None or (isinstance(v, float) and pd.isna(v)) or str(v).strip() in ("nan", "NaN", "<NA>")) else v
+        )
     for col in EFFECTIVE_INVENTORY_COLUMNS:
         if col not in out.columns:
             if col == "Hold_Tag":
@@ -757,13 +767,16 @@ def save_inventory_df(df: pd.DataFrame) -> pd.DataFrame:
     out["Slab_Verified"] = out["Slab_Verified"].replace("", "False")
     out["Skip_Label"] = out["Skip_Label"].replace("", "False")
     out = normalize_print_label_df(out)
-    out["Card Number"] = out["Card Number"].astype(str).str.strip().str.lstrip("#")
+    out["Card Number"] = out["Card Number"].fillna("").astype(str).str.strip().str.lstrip("#")
     out["Print Run"] = out["Print Run"].map(format_print_run)
-    out = out[EFFECTIVE_INVENTORY_COLUMNS]
-    inv_lock = INVENTORY_FILE.with_suffix(".csv.lock")
+    ordered_cols = list(EFFECTIVE_INVENTORY_COLUMNS) + [
+        c for c in out.columns if c not in EFFECTIVE_INVENTORY_COLUMNS
+    ]
+    out = out[ordered_cols]
+    inv_lock = inv_file.with_suffix(".csv.lock")
     with interprocess_file_lock(inv_lock):
         atomic_write_bytes(
-            INVENTORY_FILE,
+            inv_file,
             lambda tmp_p: out.to_csv(tmp_p, index=False, encoding="utf-8-sig"),
         )
     return out
@@ -778,7 +791,8 @@ def update_inventory_df_atomic(
     HTTP requests and background workers never overwrite each other's commits or edits.
     """
     ensure_directories()
-    inv_lock = INVENTORY_FILE.with_suffix(".csv.lock")
+    inv_file = get_live_inventory_csv_path()
+    inv_lock = inv_file.with_suffix(".csv.lock")
     with interprocess_file_lock(inv_lock, timeout=timeout):
         current_df = load_inventory_df()
         updated_df = mutator_fn(current_df.copy())
@@ -1149,7 +1163,7 @@ def _extract_card_image_ext(filename: str | Path | None, default: str = ".jpg") 
 
 def _get_sku_counter_file() -> Path:
     """Derives the persisted SKU counter path from live `INVENTORY_FILE` so isolated test paths auto-isolate."""
-    return Path(INVENTORY_FILE).parent / ".sku_counter.json"
+    return get_live_inventory_csv_path().parent / ".sku_counter.json"
 
 
 def _read_persisted_sku_high_water() -> int:
@@ -1173,7 +1187,7 @@ def _scan_disk_max_sku_int(include_reviewed_images: bool = True) -> int:
     """
     max_sku = SKU_START - 1
 
-    csv_candidates: list[Path] = [Path(INVENTORY_FILE), Path(ACTIVE_BATCH_FILE)]
+    csv_candidates: list[Path] = [get_live_inventory_csv_path(), Path(INVENTORY_FILE), Path(ACTIVE_BATCH_FILE)]
     batches_roots: list[Path] = [Path(BATCHES_DIR)]
     try:
         from Core.config import get_live_batches_dir as _get_live_bdir
@@ -1221,10 +1235,10 @@ def _scan_disk_max_sku_int(include_reviewed_images: bool = True) -> int:
 
         q_db = resolve_queue_db_path(None)
         if q_db and Path(q_db).is_file():
-            q_conn = sqlite3.connect(str(q_db), timeout=5.0)
+            q_uri = f"file:{Path(q_db).resolve().as_posix()}?mode=ro"
+            q_conn = sqlite3.connect(q_uri, uri=True, timeout=5.0)
             try:
-                q_conn.execute("PRAGMA journal_mode=WAL;")
-                q_conn.execute("PRAGMA synchronous=NORMAL;")
+                q_conn.execute("PRAGMA query_only=ON;")
                 q_conn.execute("PRAGMA busy_timeout=5000;")
                 has_tbl = q_conn.execute(
                     "SELECT 1 FROM sqlite_master WHERE type='table' AND name='scan_card_items'"
@@ -1241,9 +1255,10 @@ def _scan_disk_max_sku_int(include_reviewed_images: bool = True) -> int:
     except Exception:
         pass
 
-    if include_reviewed_images and REVIEWED_CARDS_DIR.exists():
+    eff_rev_dir = _resolve_live_reviewed_cards_dir_db()
+    if include_reviewed_images and eff_rev_dir.exists():
         sku_re = re.compile(r"_\[(\d{7})\]_[FB]\.(?:jpe?g|png)$", re.IGNORECASE)
-        for p in iter_reviewed_card_images(REVIEWED_CARDS_DIR, skip_corner_sheets=True):
+        for p in iter_reviewed_card_images(eff_rev_dir, skip_corner_sheets=True):
             m = sku_re.search(p.name)
             if m:
                 max_sku = max(max_sku, int(m.group(1)))
@@ -1331,14 +1346,39 @@ def assign_missing_skus(df: pd.DataFrame) -> pd.DataFrame:
     if not needs_sku_indices:
         return out
 
-    next_val = max(get_next_sku_int(), max_in_df + 1)
+    reserved_first = reserve_next_sku_int(len(needs_sku_indices))
+    next_val = max(reserved_first, max_in_df + 1)
+    assigned_max = max_in_df
     for idx in needs_sku_indices:
         while f"{next_val:07d}" in existing_valid:
             next_val += 1
         sku_str = f"{next_val:07d}"
         out.at[idx, "SKU"] = sku_str
         existing_valid.add(sku_str)
+        assigned_max = max(assigned_max, next_val)
         next_val += 1
+
+    # Ensure persisted `.sku_counter.json` high-water mark never lags behind `assigned_max`
+    counter_file = _get_sku_counter_file()
+    lock_path = counter_file.with_suffix(".json.lock")
+    try:
+        with interprocess_file_lock(lock_path, timeout=15.0):
+            cur_hw = _read_persisted_sku_high_water()
+            if assigned_max > cur_hw:
+                atomic_write_text(
+                    counter_file,
+                    json.dumps(
+                        {
+                            "last_reserved_sku": int(assigned_max),
+                            "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                            "pid": os.getpid(),
+                        },
+                        indent=2,
+                    ),
+                    encoding="utf-8",
+                )
+    except Exception:
+        pass
 
     return out
 
@@ -1561,7 +1601,7 @@ def sync_inventory_copy_numbers_and_files(
         return inv_df, 0
 
     ensure_directories()
-    out = assign_missing_skus(inv_df.copy())
+    out = assign_missing_skus(inv_df.fillna("").copy())
 
     prev_by_sku = {}
     if previous_inv_df is not None and not previous_inv_df.empty and "SKU" in previous_inv_df.columns:
@@ -1743,8 +1783,29 @@ def delete_inventory_skus(
 _INV_COPY_COUNT_CACHE: dict[str, Any] = {"sig": None, "counts": {}}
 
 
+def _resolve_live_reviewed_cards_dir_db() -> Path:
+    """Returns canonical live `REVIEWED_CARDS_DIR` (`_My_Collection`), honoring monkeypatches & env overrides."""
+    import Core.config as _cfg_live_db
+
+    init_v24_rc = getattr(_cfg_live_db, "_INITIAL_SET_LIBRARY_ROOT", Path("__none__")) / "_My_Collection"
+    init_leg_rc = getattr(_cfg_live_db, "_INITIAL_BASE_DIR", Path("__none__")) / "_Cards"
+    if Path(REVIEWED_CARDS_DIR) not in (init_v24_rc, init_leg_rc):
+        return Path(REVIEWED_CARDS_DIR)
+    if hasattr(_cfg_live_db, "get_live_reviewed_cards_dir"):
+        return Path(_cfg_live_db.get_live_reviewed_cards_dir())
+    return Path(REVIEWED_CARDS_DIR)
+
+
 def get_live_inventory_csv_path() -> Path:
-    """Returns the canonical live `Inventory.csv` path (`Core.config.INVENTORY_FILE`)."""
+    """Returns the canonical live `Inventory.csv` path, honoring both monkeypatches and `CARDS_BASE_DIR` overrides."""
+    import Core.config as _cfg_live_db
+
+    init_v24_inv = getattr(_cfg_live_db, "_INITIAL_BASE_DIR", Path("__none__")) / "Data" / "Inventory_Management" / "Inventory.csv"
+    init_leg_inv = getattr(_cfg_live_db, "_INITIAL_BASE_DIR", Path("__none__")) / "Inventory" / "Inventory.csv"
+    if Path(INVENTORY_FILE) not in (init_v24_inv, init_leg_inv):
+        return Path(INVENTORY_FILE)
+    if hasattr(_cfg_live_db, "get_live_inventory_file"):
+        return Path(_cfg_live_db.get_live_inventory_file())
     return Path(INVENTORY_FILE)
 
 
@@ -2817,28 +2878,28 @@ def remove_cards_from_batch(
                     except Exception:
                         pass
 
-    tmp_man = man_p.with_suffix(".csv.tmp")
-    kept_df.to_csv(tmp_man, index=False, encoding="utf-8-sig")
-    os.replace(str(tmp_man), str(man_p))
+    with interprocess_file_lock(batch_dir / ".manifest_flush.lock", timeout=20.0):
+        atomic_write_bytes(
+            man_p,
+            lambda tmp_p: kept_df.to_csv(tmp_p, index=False, encoding="utf-8-sig"),
+        )
 
-    # Preserve deleted PDFs in .processed_pdfs.json so batch resume won't re-ingest deleted scans
-    cp_file = batch_dir / ".processed_pdfs.json"
-    if cp_file.exists() and removed_skus:
-        try:
-            cp_data = json.loads(cp_file.read_text(encoding="utf-8-sig"))
-            if isinstance(cp_data, dict):
-                rm_set = set(removed_skus)
-                changed_cp = False
-                for k_pdf, v_sku in list(cp_data.items()):
-                    if str(v_sku).strip() in rm_set:
-                        cp_data[k_pdf] = f"DELETED_{v_sku}"
-                        changed_cp = True
-                if changed_cp:
-                    tmp_cp = cp_file.with_suffix(".json.tmp")
-                    tmp_cp.write_text(json.dumps(cp_data, indent=2), encoding="utf-8")
-                    os.replace(str(tmp_cp), str(cp_file))
-        except Exception:
-            pass
+        # Preserve deleted PDFs in .processed_pdfs.json so batch resume won't re-ingest deleted scans
+        cp_file = batch_dir / ".processed_pdfs.json"
+        if cp_file.exists() and removed_skus:
+            try:
+                cp_data = json.loads(cp_file.read_text(encoding="utf-8-sig"))
+                if isinstance(cp_data, dict):
+                    rm_set = set(removed_skus)
+                    changed_cp = False
+                    for k_pdf, v_sku in list(cp_data.items()):
+                        if str(v_sku).strip() in rm_set:
+                            cp_data[k_pdf] = f"DELETED_{v_sku}"
+                            changed_cp = True
+                    if changed_cp:
+                        atomic_write_text(cp_file, json.dumps(cp_data, indent=2), encoding="utf-8")
+            except Exception:
+                pass
 
     return {
         "success": True,
