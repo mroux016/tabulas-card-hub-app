@@ -1970,6 +1970,19 @@ def ensure_global_scan_queue_workers(
         _MAX_ID_W = 1
     eff_cap = max(1, min(int(eff_cap), int(_MAX_ID_W)))
 
+    # If any existing `scan_ingest` consumer slot was previously PAUSED, unpause it so it wakes up immediately!
+    if pending_cards > 0:
+        for sk_chk in list(PROCESS_LANES.keys()):
+            try:
+                st_chk = get_active_job_state(lane=sk_chk)
+                if (
+                    str(st_chk.get("job_type") or "") == "scan_ingest"
+                    and (str(st_chk.get("status") or "").upper() == "PAUSED" or get_lane_pause_file(sk_chk).exists())
+                ):
+                    resume_active_job(lane=sk_chk)
+            except Exception:
+                pass
+
     running_slots = _get_running_scan_slots()
     if pending_cards <= 0:
         pids_now = [int(get_active_job_state(lane=sk).get("pid") or 0) for sk in running_slots]

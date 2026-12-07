@@ -3,6 +3,22 @@
   "product": "Tabulas Card Hub",
   "releases": [
     {
+      "version": "0.28.0-beta.3",
+      "date": "2026-12-06",
+      "title": "Hotfix Reprocess Batch & Process Batch: v0.27->v0.28 SQLite Migration Order, Space/Underscore Batch Resolution, Auto-Unpause & UI Error/Auto-Stage Guards",
+      "summary": "Fixes the live v0.28.0-beta.2 Reprocess Batch and Process Scoped Batches failures diagnosed from 2026-12-06 production logs and global_scan_queue.sqlite3 forensics: moves v0.28 SQLite index creation strictly after idempotent ALTER TABLE column migrations so pre-existing v0.27 databases never throw 'sqlite3.OperationalError: no such column: priority_lane'; normalizes spaced vs. underscored batch names ('Toploaders - ...' <-> 'Toploaders_-_...') across Reprocess, Clear Batch, Incoming_Scans, Archive/Raw_Scans, _Quarantine_Multifeeds, batch_scope_assignments.json, and SQLite; purges stale SQLite rows on Clear Batch (with explicit COMMIT; on autocommit connections) so cleared/redropped folders never skip cards; automatically clears all queue/SQLite/lane pause states on Process and Reprocess; and surfaces modal/async-staging errors above backdrop portals while auto-staging checked or single unassigned incoming folders on Process.",
+      "sections": {
+        "SQLite Migration & Queue Lifecycle Fixes": [
+          "Fixed v0.27 -> v0.28 SQLite Schema Migration Order (Core/global_scan_queue.py): Removed idx_scan_items_priority_claim and idx_scan_items_stack from base _SCHEMA_SQL executescript so they run strictly inside _ensure_v28_scan_queue_schema() AFTER all ALTER TABLE ... ADD COLUMN statements across scan_batches, scan_card_items, stage2_polish_queue, and queue_control, and ensured first-open migration runs even when helpers pass ensure_schema=False.",
+          "Fixed Space-vs-Underscore Batch Resolution & Quarantine Restoration in Reprocess & Clear (Core/scope_staging.py, Core/database.py, Core/global_scan_queue.py, launch_tabulas_hub.py): Normalized 'Toploaders - ...' (Incoming_Scans / Archive/Raw_Scans / batch_scope_assignments.json / SQLite) vs. 'Toploaders_-_...' (Batches/) across reprocess_batch_from_scratch(), clear_uncommitted_batch(), cancel_and_remove_batch_from_queue(), clear_stale_completed_batch_for_redrop(), and enqueue_scoped_batches(). Fixed clear_stale_completed_batch_for_redrop() to issue explicit SQL 'COMMIT;' / 'ROLLBACK;' on isolation_level=None connections and purged stale SQLite rows when clearing batches so re-staged folders never skip cards as already processed.",
+          "Unified Auto-Unpause & /api/scan-staging/process Support (Core/global_scan_queue.py, Core/scope_staging.py, cli.py, launch_tabulas_hub.py): Added clear_all_scan_queue_pause_states() clearing global_scan_queue.pause.json, SQLite queue_control.paused, and paused scan_ingest / stage2_polish lane flags automatically on Process Scoped Batches, Reprocess Batch, and Resume Queue; added POST /api/scan-staging/process alongside /api/scan-staging/start with automatic unassigned-folder staging and worker wakeup."
+        ],
+        "UI Error Visibility & Process Button Guards": [
+          "Toast z-Index Above Modals, Inline Reprocess/Staging Error Banners & Smart Auto-Stage on Process (App.jsx): Raised global toast container z-index (100100) above modal portals (100020), added inline error alert banners inside the Step1BToolbar Reprocess modal and ScanStagingWorkspace when async staging fails (staging_progress.status === 'failed'), preserved full queue pause/resume fields in applyStagingPayload(), wired immediate cross-toolbar staging refresh on Reprocess and Clear, and updated Process Scoped Batches to auto-stage checked or single unassigned incoming folders (or expand Section 3 with an actionable prompt when multiple unassigned folders exist)."
+        ]
+      }
+    },
+    {
       "version": "0.28.0-beta.2",
       "date": "2026-12-06",
       "title": "Expandable Copy Stacks & Unknowns UX, Unified Inventory Card Threads, Parallel Hover Previews, <15ms Deep-Dive Save & 1-Click Reprocess Batch",

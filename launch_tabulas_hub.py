@@ -5432,8 +5432,13 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                 else:
                     self._send_json(st_body, status=int(st_code))
                 return
-            if route == "/api/scan-staging/start":
-                st_code, st_body = start_scoped_batches(body_obj)
+            if route in ("/api/scan-staging/start", "/api/scan-staging/process"):
+                eff_start_body = (
+                    {**body_obj, "_allow_auto_stage_unassigned": True}
+                    if route == "/api/scan-staging/process" and "auto_assign_unassigned" not in body_obj
+                    else body_obj
+                )
+                st_code, st_body = start_scoped_batches(eff_start_body)
                 if st_code == 200:
                     _bump_revision("lanes")
                     st_body = dict(st_body)
@@ -5940,6 +5945,8 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
             if st_rp == 200:
                 _bump_revision("batches")
                 _bump_revision("lanes")
+                rp_res = dict(rp_res)
+                rp_res["lanes"] = _get_live_lanes_and_logs()
                 _log_ui_action_to_file(
                     "Batch",
                     f"Reprocess Batch From Scratch — {rp_res.get('batch_name', '')}",
@@ -8096,16 +8103,27 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
             return
 
         if route == "/api/batches/clear" and isinstance(payload, dict):
+            from Core.config import sanitize_filename_part
             from Core.database import clear_uncommitted_batch
-            b_name = str(payload.get("batchName") or "").strip()
-            b_dir = (BATCHES_DIR / b_name) if b_name else None
+            from Core.scope_staging import clear_scope_staging_caches
+
+            b_name = str(payload.get("batchName") or payload.get("batch_name") or "").strip()
+            b_dir = None
+            if b_name:
+                b_dir = BATCHES_DIR / b_name
+                if not b_dir.exists():
+                    b_san = sanitize_filename_part(b_name)
+                    if b_san and (BATCHES_DIR / b_san).exists():
+                        b_dir = BATCHES_DIR / b_san
             with _track_inline_task("batch_clear", f"Clearing Batch ({b_name or 'ALL'})", icon="🧹"):
                 res_clr = clear_uncommitted_batch(
                     batch_dir=b_dir,
                     clear_all=bool(payload.get("clearAll", False)),
                     restore_raw_scans_from_archive=True,
                 )
+            clear_scope_staging_caches()
             _bump_revision("batches")
+            _bump_revision("lanes")
             _log_ui_action_to_file("Batch", f"Cleared {b_name or 'ALL'}", f"restored_pdfs={res_clr.get('restored_pdfs', 0)}")
             self._send_json({"success": True, **res_clr, "batches": _discover_uncommitted_batches()})
             return
