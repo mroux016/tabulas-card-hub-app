@@ -3,6 +3,25 @@
   "product": "Tabulas Card Hub",
   "releases": [
     {
+      "version": "0.29.0-beta.7",
+      "date": "2026-12-07",
+      "title": "TCDB<CID>-First Exact Parallel Image Resolution, Tuple-Agnostic Checklist Cache & Honest Parallel Sample UI Toggle",
+      "summary": "Eliminates the live terminal ValueError flood during [PRELOAD] and fixes wrong-parallel / unmarked-[Base] TCDB reference displays in Guided Review, hover previews, and Phase 3B: snapshots _CHECKLIST_RAM_INDEX_CACHE safely with tuple-length-agnostic key extraction and guards client /api/templates/card-parallels-map fetches with an in-flight + 15s negative-result cooldown cache; upgrades Set Library & checklist indexing to resolve images by exact TCDB<CID> first (stopping immediately when a row's CID is not on disk so 42-char truncated [Subset] brackets like [1991_Topps_Baseball_35th_Anniversary_All_S] never collide across Base / All-Star Game / Pink / Silver Crackle, and forbidding short-prefix collisions like Holiday vs Holiday_Polka_Dots); maps CID -> canonical_subset_name in vision_grader.py and prototype_composites.py; and syncs Guided Review / Deep-Dive TCDB Front & Back with clear amber badges and a 1-click [Parallel Sample | #CardNum Base] toggle.",
+      "sections": {
+        "Thread-Safe Tuple-Length-Agnostic Checklist Cache & Client Cooldown Guard": [
+          "Tuple-Agnostic _CHECKLIST_RAM_INDEX_CACHE Snapshot Iteration (Core/review_api_helpers.py, launch_tabulas_hub.py): Replaced fixed 2-tuple unpacking on _CHECKLIST_RAM_INDEX_CACHE with thread-safe list(_CHECKLIST_RAM_INDEX_CACHE.items()) snapshots under _CHECKLIST_RAM_INDEX_LOCK and safe key/value extraction supporting string keys, 2-tuples, and 3+-tuple [PRELOAD] keys without ValueError or dictionary-size RuntimeError; wired clear_checklist_ram_index_cache() into _invalidate_checklist_ram_cache().",
+          "Client /api/templates/card-parallels-map Retry Cooldown Guard (App.jsx): Guarded prefetchCardParallelsMap() with HTTP r.ok validation, in-flight deduplication, and a 15-second _failedCardParallelsMap cooldown timestamp so transient HTTP 4xx/5xx responses can never trigger a tight re-render retry storm."
+        ],
+        "TCDB<CID>-First Exact Parallel Image Resolution & Zero Prefix Collisions": [
+          "Canonical Checklist CID Extraction & Fast Per-Set CID Lookup Map (Core/config.py, Core/catalog_mmap.py, Core/review_api_helpers.py): Added extract_checklist_row_cid() (reading TCDB_CID, TCDB_ID, Card_ID, and Front_URL/Back_URL digits while filtering placeholder '0'), indexed parallels_by_set_card(tcdb_cid) in catalog_mmap (v29_beta7_cid_catalog_1), and built <5ms mtime-cached get_set_checklist_cid_index() + by_cid Set Library indexing.",
+          "Strict 3-Rule Resolver & Zero 42-Char / Short-Prefix Collisions (Core/review_api_helpers.py, Core/vision_grader.py, Core/prototype_composites.py, launch_tabulas_hub.py): Enforced exact TCDB<CID> lookup first (stopping immediately when a checklist row's CID is missing on disk), 100% exact canonical [Subset] equality for non-truncated (<40-char) filenames so 'Holiday' never matches 'Holiday_Polka_Dots' and 'Dugout_Peeks' never matches 'Dugout_Peeks_Gold', CID-verified sibling parallel_sample fallbacks with separate base_front_url/base_back_url (never returning unmarked Base as the parallel), and CID -> canonical_subset_name bucketing in vision_grader.py and prototype_composites.py."
+        ],
+        "Honest Guided Review & Deep-Dive TCDB Reference Sync With Sample Toggle": [
+          "Zero Stale TCDB URLs, Clear Amber Badges & 1-Click Sample/Base Toggle (App.jsx): Removed the 32-char client truncPrefix collision loop in lookupCardParallelUrlsSync(), cleared stale row.tcdb_front_url/back_url whenever Subset/Parallel/Set/Card_Number changes or card-parallels-map finishes loading, and added clear amber warning badges plus a 1-click [Parallel Sample | #CardNum Base] toggle in SideBySideCardComparison."
+        ]
+      }
+    },
+    {
       "version": "0.29.0-beta.6",
       "date": "2026-12-06",
       "title": "Exclusive Atomic Stage-2 SKU Claiming, Per-Worker Lane Telemetry & Post-Commit Auto-Grading",

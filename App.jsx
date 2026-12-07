@@ -1,7 +1,7 @@
 // @ts-nocheck
 const { useState, useEffect, useMemo, useRef, useCallback, memo } = React;
 
-const APP_VERSION = "0.29.0-beta.6";
+const APP_VERSION = "0.29.0-beta.7";
 
 // Optional Mobile Companion Bearer Token auto-attach for non-loopback Tailscale/LAN sessions
 if (typeof window !== 'undefined' && typeof window.fetch === 'function' && !window.__tabulasBearerFetchInstalled) {
@@ -1742,7 +1742,9 @@ function ZoomableCardImagePane({
 const setChecklistCacheRef = { current: new Map() };
 const _sharedCardParallelsMapMemo = new Map();
 const _inFlightCardParallelsMap = new Map();
+const _failedCardParallelsMap = new Map();
 const _cardParallelsListeners = new Set();
+const CARD_PARALLELS_FAIL_COOLDOWN_MS = 15000;
 
 function _normParallelLookupKey(val) {
   return String(val || '').trim().toLowerCase().replace(/[^a-z0-9]+/g, '');
@@ -1763,23 +1765,13 @@ function lookupCardParallelUrlsSync(setName, cardNumber, subsetName) {
   const rawSub = String(subsetName || 'Base').trim() || 'Base';
   const lowSub = rawSub.toLowerCase();
   const normSub = _normParallelLookupKey(rawSub);
-  const direct = parMap[rawSub] || parMap[lowSub] || parMap[normSub];
-  if (direct && (direct.front_url || direct.back_url)) return direct;
-  if (normSub && normSub.length >= 4) {
-    const truncPrefix = normSub.slice(0, 32);
-    const keys = Object.keys(parMap);
-    for (let i = 0; i < keys.length; i += 1) {
-      const kNorm = _normParallelLookupKey(keys[i]);
-      if (kNorm && (kNorm.startsWith(truncPrefix) || normSub.startsWith(kNorm.slice(0, 32))) && kNorm.length >= 6) {
-        const hit = parMap[keys[i]];
-        if (hit && (hit.front_url || hit.back_url)) return hit;
-      }
-    }
-  }
+  const baseKey = (lowSub === 'base' || lowSub === 'base set') ? 'base' : '';
+  const direct = parMap[rawSub] || parMap[lowSub] || parMap[normSub] || (baseKey ? parMap[baseKey] : null);
+  if (direct && typeof direct === 'object') return direct;
   return null;
 }
 
-function prefetchCardParallelsMap(setName, cardNumber) {
+function prefetchCardParallelsMap(setName, cardNumber, opts = {}) {
   const cleanSet = String(setName || '').trim();
   if (!cleanSet || cleanSet === 'Unknown Set') return Promise.resolve(null);
   const cleanCn = String(cardNumber || '').trim().replace(/^#/, '');
@@ -1791,23 +1783,44 @@ function prefetchCardParallelsMap(setName, cardNumber) {
   if (_inFlightCardParallelsMap.has(ck)) {
     return _inFlightCardParallelsMap.get(ck);
   }
+  if (!opts?.force && _failedCardParallelsMap.has(ck)) {
+    const failRec = _failedCardParallelsMap.get(ck);
+    if (failRec && (Date.now() - Number(failRec.failedAt || 0)) < CARD_PARALLELS_FAIL_COOLDOWN_MS) {
+      return Promise.resolve(null);
+    }
+    _failedCardParallelsMap.delete(ck);
+  }
   const qs = new URLSearchParams({ set_name: cleanSet, card_number: cleanCn });
   const req = fetch(`${NODE_API_BASE}/templates/card-parallels-map?${qs.toString()}`)
-    .then((r) => r.json())
+    .then((r) => {
+      if (!r.ok) {
+        const err = new Error(`HTTP ${r.status}`);
+        err.status = r.status;
+        throw err;
+      }
+      return r.json();
+    })
     .then((d) => {
+      if (!d || d.ok === false || d.success === false) {
+        throw new Error(d?.error || 'card-parallels-map failed');
+      }
+      _failedCardParallelsMap.delete(ck);
       const mapObj = (d && (d.parallels || d.map)) || {};
       const byPar = (d && d.by_parallel) || {};
       const stored = { map: mapObj, byParallel: byPar, fetchedAt: Date.now() };
       _sharedCardParallelsMapMemo.set(ck, stored);
       if (typeof _sharedParallelPreviewMemo !== 'undefined' && _sharedParallelPreviewMemo instanceof Map) {
         Object.entries(byPar).forEach(([subName, info]) => {
-          if (info && (info.front_url || info.back_url)) {
+          if (info && typeof info === 'object') {
             _sharedParallelPreviewMemo.set(`${cleanSet}::${cleanCn}::${subName}`, {
               ok: true,
-              found: true,
+              found: Boolean(info.front_url || info.back_url),
               exact_card_match: Boolean(info.exact_card_match),
+              match_type: info.match_type || '',
               front_url: info.front_url || '',
               back_url: info.back_url || '',
+              base_front_url: info.base_front_url || '',
+              base_back_url: info.base_back_url || '',
               sample_label: info.sample_label || '',
             });
           }
@@ -1818,7 +1831,13 @@ function prefetchCardParallelsMap(setName, cardNumber) {
       });
       return stored;
     })
-    .catch(() => null)
+    .catch((err) => {
+      _failedCardParallelsMap.set(ck, {
+        failedAt: Date.now(),
+        status: Number(err?.status || 0),
+      });
+      return null;
+    })
     .finally(() => {
       _inFlightCardParallelsMap.delete(ck);
     });
@@ -1844,24 +1863,45 @@ function _filterCachedChecklistMatches(matches, qStr) {
 function SideBySideCardComparison({
   scanFrontUrl, scanBackUrl, cornersUrl, setName, subsetName, cardNumber, tcdbCid = '',
   initialTmplFrontRel, initialTmplBackRel,
-  preResolvedTcdbFrontUrl = '', preResolvedTcdbBackUrl = '', initialSubsetName = '',
+  preResolvedTcdbFrontUrl = '', preResolvedTcdbBackUrl = '',
+  preResolvedExactMatch = undefined, preResolvedMatchType = '', preResolvedSampleLabel = '',
+  preResolvedBaseFrontUrl = '', preResolvedBaseBackUrl = '', preResolvedCidTag = '',
+  initialSetName = '', initialCardNumber = '', initialSubsetName = '',
   heightClass = 'h-48', lazyLoad = false,
   onRotateFront = null, onRotateBack = null, rotateDisabled = false,
 }) {
   const [, bumpMapTick] = useState(0);
+  const [sampleViewMode, setSampleViewMode] = useState('sample');
   const [tmplRef, setTmplRef] = useState({
-    front_rel: initialTmplFrontRel || '',
-    back_rel: initialTmplBackRel || '',
+    front_rel: '',
+    back_rel: '',
     cid_tag: '',
     front_data_url: '',
     is_synthetic_preview: false,
     synthetic_peer_count: 0,
+    exact_card_match: false,
+    match_type: '',
+    sample_label: '',
+    base_front_url: '',
+    base_back_url: '',
   });
 
   const targetKey = _cardParallelsCacheKey(setName, cardNumber);
+  const cleanCardNum = String(cardNumber || '').trim().replace(/^#/, '');
   const cleanCurSub = String(subsetName || 'Base').trim() || 'Base';
   const cleanInitSub = String(initialSubsetName || 'Base').trim() || 'Base';
-  const isOnInitialSub = cleanCurSub.toLowerCase() === cleanInitSub.toLowerCase();
+  const cleanInitSet = String(initialSetName || setName || '').trim();
+  const cleanInitCn = String(initialCardNumber !== '' ? initialCardNumber : cleanCardNum).trim().replace(/^#/, '');
+  const isOnInitialIdentity = (
+    normalizeSetName(setName) === normalizeSetName(cleanInitSet) &&
+    cleanCardNum.toLowerCase() === cleanInitCn.toLowerCase() &&
+    cleanCurSub.toLowerCase() === cleanInitSub.toLowerCase()
+  );
+
+  // Reset Sample vs Base toggle whenever card identity or Subset/Parallel switches
+  useEffect(() => {
+    setSampleViewMode('sample');
+  }, [setName, cleanCardNum, cleanCurSub]);
 
   // Subscribe to pre-fetched `card-parallels-map` cache completions for this `(setName, cardNumber)`
   useEffect(() => {
@@ -1876,23 +1916,34 @@ function SideBySideCardComparison({
     };
   }, [targetKey, setName, cardNumber]);
 
-  // 0ms synchronous RAM lookup whenever `Validated Subset / Parallel` switches!
+  // 0ms synchronous RAM lookup whenever `Validated Subset / Parallel` switches or `parallelsMap` completes!
+  const mapLoadedForCard = Boolean(targetKey && _sharedCardParallelsMapMemo.has(targetKey));
   const memParallelHit = lookupCardParallelUrlsSync(setName, cardNumber, cleanCurSub);
-  const hasPreResolvedForSub = Boolean(
-    (memParallelHit && (memParallelHit.front_url || memParallelHit.back_url)) ||
-    (isOnInitialSub && (preResolvedTcdbFrontUrl || preResolvedTcdbBackUrl))
+  const hasMapAuthoritativeHit = Boolean(mapLoadedForCard && memParallelHit);
+  const hasInitialPreResolved = Boolean(
+    !mapLoadedForCard &&
+    isOnInitialIdentity &&
+    (preResolvedTcdbFrontUrl || preResolvedTcdbBackUrl || preResolvedBaseFrontUrl || preResolvedBaseBackUrl)
   );
+  const skipLookupFetch = hasMapAuthoritativeHit || hasInitialPreResolved;
 
   useEffect(() => {
     if (!setName || setName === 'Unknown Set') return undefined;
-    if (hasPreResolvedForSub) {
+    if (skipLookupFetch) {
       setTmplRef((prev) => (
-        prev.is_synthetic_preview || prev.front_data_url
+        prev.is_synthetic_preview || prev.front_data_url || prev.front_rel || prev.back_rel
           ? {
-              ...prev,
+              front_rel: '',
+              back_rel: '',
+              cid_tag: '',
               front_data_url: '',
               is_synthetic_preview: false,
               synthetic_peer_count: 0,
+              exact_card_match: false,
+              match_type: '',
+              sample_label: '',
+              base_front_url: '',
+              base_back_url: '',
             }
           : prev
       ));
@@ -1900,102 +1951,222 @@ function SideBySideCardComparison({
     }
     let active = true;
     const controller = new AbortController();
-    setTmplRef((prev) => ({
-      ...prev,
-      front_rel: isOnInitialSub ? (initialTmplFrontRel || '') : '',
-      back_rel: isOnInitialSub ? (initialTmplBackRel || '') : '',
+    setTmplRef({
+      front_rel: '',
+      back_rel: '',
+      cid_tag: '',
       front_data_url: '',
       is_synthetic_preview: false,
       synthetic_peer_count: 0,
-    }));
+      exact_card_match: false,
+      match_type: '',
+      sample_label: '',
+      base_front_url: '',
+      base_back_url: '',
+    });
     const params = new URLSearchParams({
       set: setName,
       subset: cleanCurSub,
-      cardNumber: String(cardNumber || '').replace(/^#/, ''),
+      cardNumber: cleanCardNum,
     });
-    if (tcdbCid) params.set('tcdbCid', String(tcdbCid));
+    if (tcdbCid && isOnInitialIdentity) params.set('tcdbCid', String(tcdbCid));
     fetch(`${NODE_API_BASE}/templates/lookup?${params.toString()}`, { signal: controller.signal })
-      .then((r) => r.json())
+      .then((r) => (r.ok ? r.json() : null))
       .then((res) => active && res && setTmplRef({
-        front_rel: res.front_rel || (isOnInitialSub ? (initialTmplFrontRel || '') : ''),
-        back_rel: res.back_rel || (isOnInitialSub ? (initialTmplBackRel || '') : ''),
+        front_rel: res.front_rel || '',
+        back_rel: res.back_rel || '',
         cid_tag: res.cid_tag || '',
         front_data_url: res.front_data_url || '',
         is_synthetic_preview: Boolean(res.is_synthetic_preview),
         synthetic_peer_count: Number(res.synthetic_peer_count || 0),
+        exact_card_match: Boolean(res.exact_card_match || res.match_kind === 'exact_card'),
+        match_type: res.match_type || (res.match_kind === 'exact_card' ? 'exact_cid' : (res.match_kind === 'subset_exemplar' ? 'parallel_sample' : '')),
+        sample_label: res.sample_label || '',
+        base_front_url: res.base_front_url || '',
+        base_back_url: res.base_back_url || '',
       }))
       .catch(() => {});
     return () => {
       active = false;
       controller.abort();
     };
-  }, [setName, cleanCurSub, cardNumber, tcdbCid, initialTmplFrontRel, initialTmplBackRel, hasPreResolvedForSub, isOnInitialSub]);
+  }, [setName, cleanCurSub, cleanCardNum, tcdbCid, skipLookupFetch, isOnInitialIdentity]);
 
-  const isSynthFront = Boolean(!hasPreResolvedForSub && tmplRef.is_synthetic_preview && tmplRef.front_data_url);
-  const tmplFrontUrl = memParallelHit?.front_url
-    ? toAbsoluteHubUrl(memParallelHit.front_url)
-    : (isOnInitialSub && preResolvedTcdbFrontUrl)
-    ? toAbsoluteHubUrl(preResolvedTcdbFrontUrl)
-    : isSynthFront
-    ? tmplRef.front_data_url
-    : (tmplRef.front_rel ? `${API_ORIGIN}/static/templates/${tmplRef.front_rel.split('/').map(encodeURIComponent).join('/')}` : '');
-  const tmplBackUrl = memParallelHit?.back_url
-    ? toAbsoluteHubUrl(memParallelHit.back_url)
-    : (isOnInitialSub && preResolvedTcdbBackUrl)
-    ? toAbsoluteHubUrl(preResolvedTcdbBackUrl)
-    : (tmplRef.back_rel ? `${API_ORIGIN}/static/templates/${tmplRef.back_rel.split('/').map(encodeURIComponent).join('/')}` : '');
+  // Authoritative resolution state — NEVER stays stuck on stale row URLs once `parallelsMap` loads or identity changes!
+  let effExact = false;
+  let effMatchType = 'none';
+  let effFrontUrl = '';
+  let effBackUrl = '';
+  let effBaseFrontUrl = '';
+  let effBaseBackUrl = '';
+  let effSampleLabel = '';
+  let effCidTag = '';
+  let isSynthFront = false;
+
+  if (hasMapAuthoritativeHit) {
+    effExact = Boolean(memParallelHit.exact_card_match);
+    effFrontUrl = memParallelHit.front_url ? toAbsoluteHubUrl(memParallelHit.front_url) : '';
+    effBackUrl = memParallelHit.back_url ? toAbsoluteHubUrl(memParallelHit.back_url) : '';
+    effBaseFrontUrl = memParallelHit.base_front_url ? toAbsoluteHubUrl(memParallelHit.base_front_url) : '';
+    effBaseBackUrl = memParallelHit.base_back_url ? toAbsoluteHubUrl(memParallelHit.base_back_url) : '';
+    effMatchType = memParallelHit.match_type || (
+      effExact ? 'exact_cid' : (effFrontUrl || effBackUrl ? 'parallel_sample' : (effBaseFrontUrl || effBaseBackUrl ? 'base_fallback' : 'none'))
+    );
+    effSampleLabel = memParallelHit.sample_label || '';
+    effCidTag = memParallelHit.cid_tag || '';
+  } else if (hasInitialPreResolved) {
+    effFrontUrl = preResolvedTcdbFrontUrl ? toAbsoluteHubUrl(preResolvedTcdbFrontUrl) : '';
+    effBackUrl = preResolvedTcdbBackUrl ? toAbsoluteHubUrl(preResolvedTcdbBackUrl) : '';
+    effBaseFrontUrl = preResolvedBaseFrontUrl ? toAbsoluteHubUrl(preResolvedBaseFrontUrl) : '';
+    effBaseBackUrl = preResolvedBaseBackUrl ? toAbsoluteHubUrl(preResolvedBaseBackUrl) : '';
+    effExact = preResolvedExactMatch !== undefined ? Boolean(preResolvedExactMatch) : Boolean(effFrontUrl || effBackUrl);
+    effMatchType = preResolvedMatchType || (
+      effExact ? 'exact_cid' : (effFrontUrl || effBackUrl ? 'parallel_sample' : (effBaseFrontUrl || effBaseBackUrl ? 'base_fallback' : 'none'))
+    );
+    effSampleLabel = preResolvedSampleLabel || '';
+    effCidTag = preResolvedCidTag || '';
+  } else {
+    isSynthFront = Boolean(tmplRef.is_synthetic_preview && tmplRef.front_data_url);
+    effFrontUrl = isSynthFront
+      ? tmplRef.front_data_url
+      : (tmplRef.front_rel ? `${API_ORIGIN}/static/templates/${tmplRef.front_rel.split('/').map(encodeURIComponent).join('/')}` : '');
+    effBackUrl = tmplRef.back_rel ? `${API_ORIGIN}/static/templates/${tmplRef.back_rel.split('/').map(encodeURIComponent).join('/')}` : '';
+    effBaseFrontUrl = tmplRef.base_front_url ? toAbsoluteHubUrl(tmplRef.base_front_url) : '';
+    effBaseBackUrl = tmplRef.base_back_url ? toAbsoluteHubUrl(tmplRef.base_back_url) : '';
+    effExact = Boolean(tmplRef.exact_card_match);
+    effMatchType = tmplRef.match_type || (
+      effExact ? 'exact_cid' : (effFrontUrl || effBackUrl ? 'parallel_sample' : (effBaseFrontUrl || effBaseBackUrl ? 'base_fallback' : 'none'))
+    );
+    effSampleLabel = tmplRef.sample_label || '';
+    effCidTag = tmplRef.cid_tag || '';
+  }
+
+  const hasParallelSample = Boolean(!effExact && !isSynthFront && (effFrontUrl || effBackUrl));
+  const hasBasePhoto = Boolean(effBaseFrontUrl || effBaseBackUrl);
+  const isBaseOnlyFallback = Boolean(!effExact && !isSynthFront && !hasParallelSample && hasBasePhoto);
+  const showingBaseViaToggle = Boolean(hasParallelSample && sampleViewMode === 'base' && hasBasePhoto);
+
+  const tmplFrontUrl = (showingBaseViaToggle || isBaseOnlyFallback) ? effBaseFrontUrl : effFrontUrl;
+  const tmplBackUrl = (showingBaseViaToggle || isBaseOnlyFallback) ? effBaseBackUrl : effBackUrl;
+
+  const cidSuffix = (effExact && effCidTag) ? ` (${effCidTag})` : '';
+  const tcdbFrontLabel = effExact
+    ? `TCDB Front • ${cleanCurSub}${cidSuffix}`
+    : showingBaseViaToggle || isBaseOnlyFallback
+    ? `TCDB Front • #${cleanCardNum || '?'} Base`
+    : hasParallelSample
+    ? `TCDB Front • ${cleanCurSub} Sample`
+    : `TCDB Front • ${cleanCurSub}`;
+  const tcdbBackLabel = effExact
+    ? `TCDB Back • ${cleanCurSub}${cidSuffix}`
+    : showingBaseViaToggle || isBaseOnlyFallback
+    ? `TCDB Back • #${cleanCardNum || '?'} Base`
+    : hasParallelSample
+    ? `TCDB Back • ${cleanCurSub} Sample`
+    : `TCDB Back • ${cleanCurSub}`;
+
+  const tcdbBorderCls = isSynthFront
+    ? 'border-fuchsia-500/75 text-fuchsia-200'
+    : (hasParallelSample || isBaseOnlyFallback)
+    ? 'border-amber-500/75 text-amber-200'
+    : 'border-sky-700/70 text-sky-300';
+
   const cols = cornersUrl ? 'grid-cols-2 sm:grid-cols-5' : 'grid-cols-2 sm:grid-cols-4';
   return (
-    <div className={`grid ${cols} gap-2`}>
-      {[
-        ['Scan Front (_F)', scanFrontUrl, 'border-slate-700 text-slate-300', false, true, 'front', onRotateFront],
-        [`TCDB Front ${tmplRef.cid_tag ? `(${tmplRef.cid_tag})` : ''}`, tmplFrontUrl, isSynthFront ? 'border-fuchsia-500/75 text-fuchsia-200' : 'border-sky-700/70 text-sky-300', isSynthFront, true, 'front', null],
-        ['Scan Back (_B)', scanBackUrl, 'border-slate-700 text-slate-300', false, true, 'back', onRotateBack],
-        [`TCDB Back ${tmplRef.cid_tag ? `(${tmplRef.cid_tag})` : ''}`, tmplBackUrl, 'border-sky-700/70 text-sky-300', false, true, 'back', null],
-        ...(cornersUrl ? [['8-Corner Sheet (_C)', cornersUrl, 'border-amber-700/60 text-amber-300', false, false, 'front', null]] : []),
-      ].map(([lbl, u, cls, showSynthBadge, isZoomable, pSide, rotHandler], idx) => (
-        <div key={idx} className={`bg-slate-950/90 border ${cls} rounded-xl p-2 flex flex-col items-center shadow-inner`}>
-          <div className="flex flex-wrap items-center justify-center gap-1 mb-1 max-w-full">
-            <span className="text-[10px] font-bold truncate max-w-full">{lbl}</span>
-            {showSynthBadge && (
-              <span
-                title={`Synthetic Peer Preview — composited in-memory from this player's Base interior + median border from ${tmplRef.synthetic_peer_count || 1} peer parallel scan(s).`}
-                className="px-1.5 py-0.5 rounded-full bg-fuchsia-950/90 border border-fuchsia-500/70 text-fuchsia-200 text-[9px] font-extrabold tracking-tight cursor-help"
-              >
-                ✨ Synthetic Peer Preview{tmplRef.synthetic_peer_count > 0 ? ` (${tmplRef.synthetic_peer_count})` : ''}
+    <div className="space-y-1.5">
+      {(hasParallelSample || isBaseOnlyFallback) && (
+        <div className="flex flex-wrap items-center justify-between gap-2 px-2.5 py-1.5 rounded-xl bg-amber-950/75 border border-amber-500/70 text-amber-100 text-[11px]">
+          <div className="flex flex-wrap items-center gap-1.5 font-semibold min-w-0">
+            <span className="truncate">
+              {hasParallelSample
+                ? `⚠️ No TCDB Scan for #${cleanCardNum || '?'} ${cleanCurSub} • Showing ${showingBaseViaToggle ? `#${cleanCardNum || '?'} Base` : `${cleanCurSub} Sample`}`
+                : `⚠️ No TCDB Scan for ${cleanCurSub} • Showing Base Photo`}
+            </span>
+            {hasParallelSample && !showingBaseViaToggle && effSampleLabel && (
+              <span className="px-1.5 py-0.5 rounded bg-amber-900/90 border border-amber-500/60 text-amber-200 font-mono text-[9.5px] shrink-0">
+                {effSampleLabel}
               </span>
             )}
           </div>
-          {u ? (
-            isZoomable ? (
-              <ZoomableCardImagePane
-                src={u}
-                alt={lbl}
-                heightClass={heightClass}
-                panelSide={pSide}
-                onRotate={rotHandler}
-                rotateDisabled={rotateDisabled}
-                rotateSideLabel={lbl}
-                lazyLoad={lazyLoad}
-                enableFullResUpgrade={typeof u === 'string' && (u.includes('/static/batches/') || u.includes('/api/batches/card-image'))}
-              />
-            ) : (
-              <img src={u} alt={lbl} loading={lazyLoad ? 'lazy' : 'eager'} decoding="async" className={`${heightClass} w-auto object-contain rounded`} />
-            )
-          ) : (
-            <div className={`${heightClass} w-full relative flex items-center justify-center text-[10px] text-slate-500`}>
-              <span>No Image</span>
-              {rotHandler && (
-                <ScanViewportRotateOverlay
-                  onRotate={rotHandler}
-                  disabled={rotateDisabled}
-                  sideLabel={lbl}
-                />
-              )}
+          {hasParallelSample && hasBasePhoto && (
+            <div className="inline-flex items-center rounded-lg bg-slate-950/90 border border-amber-500/60 p-0.5 shrink-0 text-[10px] font-bold">
+              <button
+                type="button"
+                onClick={() => setSampleViewMode('sample')}
+                className={`px-2 py-0.5 rounded-md transition ${
+                  sampleViewMode !== 'base'
+                    ? 'bg-amber-600 text-slate-950 shadow'
+                    : 'text-amber-200 hover:bg-amber-900/60'
+                }`}
+              >
+                🎨 Parallel Sample
+              </button>
+              <button
+                type="button"
+                onClick={() => setSampleViewMode('base')}
+                className={`px-2 py-0.5 rounded-md transition ${
+                  sampleViewMode === 'base'
+                    ? 'bg-sky-600 text-white shadow'
+                    : 'text-slate-300 hover:bg-slate-800'
+                }`}
+              >
+                👤 #{cleanCardNum || '?'} Base
+              </button>
             </div>
           )}
         </div>
-      ))}
+      )}
+      <div className={`grid ${cols} gap-2`}>
+        {[
+          ['Scan Front (_F)', scanFrontUrl, 'border-slate-700 text-slate-300', false, true, 'front', onRotateFront],
+          [tcdbFrontLabel, tmplFrontUrl, tcdbBorderCls, isSynthFront, true, 'front', null],
+          ['Scan Back (_B)', scanBackUrl, 'border-slate-700 text-slate-300', false, true, 'back', onRotateBack],
+          [tcdbBackLabel, tmplBackUrl, tcdbBorderCls, false, true, 'back', null],
+          ...(cornersUrl ? [['8-Corner Sheet (_C)', cornersUrl, 'border-amber-700/60 text-amber-300', false, false, 'front', null]] : []),
+        ].map(([lbl, u, cls, showSynthBadge, isZoomable, pSide, rotHandler], idx) => (
+          <div key={idx} className={`bg-slate-950/90 border ${cls} rounded-xl p-2 flex flex-col items-center shadow-inner`}>
+            <div className="flex flex-wrap items-center justify-center gap-1 mb-1 max-w-full">
+              <span className="text-[10px] font-bold truncate max-w-full" title={lbl}>{lbl}</span>
+              {showSynthBadge && (
+                <span
+                  title={`Synthetic Peer Preview — composited in-memory from this player's Base interior + median border from ${tmplRef.synthetic_peer_count || 1} peer parallel scan(s).`}
+                  className="px-1.5 py-0.5 rounded-full bg-fuchsia-950/90 border border-fuchsia-500/70 text-fuchsia-200 text-[9px] font-extrabold tracking-tight cursor-help"
+                >
+                  ✨ Synthetic Peer Preview{tmplRef.synthetic_peer_count > 0 ? ` (${tmplRef.synthetic_peer_count})` : ''}
+                </span>
+              )}
+            </div>
+            {u ? (
+              isZoomable ? (
+                <ZoomableCardImagePane
+                  src={u}
+                  alt={lbl}
+                  heightClass={heightClass}
+                  panelSide={pSide}
+                  onRotate={rotHandler}
+                  rotateDisabled={rotateDisabled}
+                  rotateSideLabel={lbl}
+                  lazyLoad={lazyLoad}
+                  enableFullResUpgrade={typeof u === 'string' && (u.includes('/static/batches/') || u.includes('/api/batches/card-image'))}
+                />
+              ) : (
+                <img src={u} alt={lbl} loading={lazyLoad ? 'lazy' : 'eager'} decoding="async" className={`${heightClass} w-auto object-contain rounded`} />
+              )
+            ) : (
+              <div className={`${heightClass} w-full relative flex items-center justify-center text-[10px] text-slate-500`}>
+                <span>No Image</span>
+                {rotHandler && (
+                  <ScanViewportRotateOverlay
+                    onRotate={rotHandler}
+                    disabled={rotateDisabled}
+                    sideLabel={lbl}
+                  />
+                )}
+              </div>
+            )}
+          </div>
+        ))}
+      </div>
     </div>
   );
 }
@@ -2557,13 +2728,16 @@ function QuickPickParallelPillButton({
       }
       const memoStore = cacheMapRef.current;
       const syncHit = lookupCardParallelUrlsSync(cleanSet, cleanCardNum, parallelName);
-      if (syncHit && (syncHit.front_url || syncHit.back_url)) {
+      if (syncHit && typeof syncHit === 'object') {
         const hitPayload = {
           ok: true,
-          found: true,
+          found: Boolean(syncHit.front_url || syncHit.back_url),
           exact_card_match: Boolean(syncHit.exact_card_match),
+          match_type: syncHit.match_type || '',
           front_url: syncHit.front_url || '',
           back_url: syncHit.back_url || '',
+          base_front_url: syncHit.base_front_url || '',
+          base_back_url: syncHit.base_back_url || '',
           sample_label: syncHit.sample_label || '',
         };
         if (memoStore) memoStore.set(cacheKey, hitPayload);
@@ -5127,9 +5301,17 @@ function GuidedReviewCardItem({
         tcdbCid={draft.TCDB_CID || card.TCDB_CID || ''}
         initialTmplFrontRel={draft.Matched_Template_Front !== undefined ? draft.Matched_Template_Front : card.Matched_Template_Front}
         initialTmplBackRel={draft.Matched_Template_Back !== undefined ? draft.Matched_Template_Back : card.Matched_Template_Back}
-        preResolvedTcdbFrontUrl={normalizeSetName(curSet) === normalizeSetName(card.Set) && String(curCnum) === String(card.Card_Number || '').replace(/^#/, '') ? (card.tcdb_front_url || '') : ''}
-        preResolvedTcdbBackUrl={normalizeSetName(curSet) === normalizeSetName(card.Set) && String(curCnum) === String(card.Card_Number || '').replace(/^#/, '') ? (card.tcdb_back_url || '') : ''}
+        initialSetName={card.Set || ''}
+        initialCardNumber={String(card.Card_Number || '').replace(/^#/, '')}
         initialSubsetName={card.Subset_Parallel !== undefined ? card.Subset_Parallel : (card.Subset || 'Base')}
+        preResolvedTcdbFrontUrl={card.tcdb_front_url || ''}
+        preResolvedTcdbBackUrl={card.tcdb_back_url || ''}
+        preResolvedExactMatch={card.tcdb_exact_match}
+        preResolvedMatchType={card.tcdb_match_type || ''}
+        preResolvedSampleLabel={card.tcdb_sample_label || ''}
+        preResolvedBaseFrontUrl={card.tcdb_base_front_url || ''}
+        preResolvedBaseBackUrl={card.tcdb_base_back_url || ''}
+        preResolvedCidTag={card.tcdb_cid_tag || ''}
         heightClass={imageHeightClass}
         lazyLoad={!isDeepDive && cardIndex >= 3}
         rotateDisabled={swappingFB}
@@ -5780,6 +5962,9 @@ function InventoryGuidedCardItem({
         tcdbCid={draft.TCDB_CID || card.TCDB_CID || ''}
         initialTmplFrontRel={draft.Matched_Template_Front !== undefined ? draft.Matched_Template_Front : card.Matched_Template_Front}
         initialTmplBackRel={draft.Matched_Template_Back !== undefined ? draft.Matched_Template_Back : card.Matched_Template_Back}
+        initialSetName={card.Set || ''}
+        initialCardNumber={String(card['Card Number'] || card.Card_Number || '').replace(/^#/, '')}
+        initialSubsetName={card.Subset_Parallel !== undefined ? card.Subset_Parallel : (card.Subset || 'Base')}
         heightClass={imageHeightClass}
         onRotateFront={
           onRotateSide && card.Front_File

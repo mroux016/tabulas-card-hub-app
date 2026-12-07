@@ -35,6 +35,8 @@ from Core.config import (
     atomic_write_text,
     canonical_set_key,
     canonical_subset_key,
+    clean_valid_tcdb_cid,
+    extract_checklist_row_cid,
     format_print_run,
     get_live_base_dir,
     interprocess_file_lock,
@@ -43,9 +45,9 @@ from Core.config import (
 )
 from Core.scope_filters import decompose_checklist_subset_and_parallel
 
-__version__ = "0.28.0-beta.1"
+__version__ = "0.29.0-beta.7"
 
-CATALOG_SCHEMA_VERSION = "v28_immutable_catalog_1"
+CATALOG_SCHEMA_VERSION = "v29_beta7_cid_catalog_1"
 DEFAULT_MMAP_BYTES = 536870912  # 512 MB
 
 _ORIG_CFG_CHECKLIST_PATH = _cfg.CHECKLIST_PATH
@@ -788,6 +790,63 @@ class CatalogReader:
             out = [d for d in out if not is_identity_excluded(d, excluded_identities, match_subset=True)]
         return out
 
+    def get_card_by_cid(self, tcdb_cid: str, set_name: str = "") -> Optional[dict[str, Any]]:
+        """O(log N) lookup of a checklist row by its numeric `tcdb_cid` (`TCDB<CID>`)."""
+        cid_clean = clean_valid_tcdb_cid(tcdb_cid)
+        if not cid_clean:
+            return None
+        conn = self._get_conn()
+        s_key = canonical_set_key(set_name) if set_name else ""
+        if s_key:
+            row = conn.execute(
+                """
+                SELECT * FROM parallels_by_set_card
+                WHERE tcdb_cid = ? AND set_key = ?
+                ORDER BY id ASC
+                LIMIT 1
+                """,
+                (cid_clean, s_key),
+            ).fetchone()
+        else:
+            row = conn.execute(
+                """
+                SELECT * FROM parallels_by_set_card
+                WHERE tcdb_cid = ?
+                ORDER BY id ASC
+                LIMIT 1
+                """,
+                (cid_clean,),
+            ).fetchone()
+        return self._row_to_card_dict(row) if row is not None else None
+
+    def get_set_cid_rows(self, set_name: str) -> list[dict[str, Any]]:
+        """Returns all checklist rows `(subset, subset_canon, card_number, norm_cnum, player, tcdb_cid, design_family_root)` for a set."""
+        s_key = canonical_set_key(set_name)
+        if not s_key:
+            return []
+        conn = self._get_conn()
+        rows = conn.execute(
+            """
+            SELECT subset, subset_canon, card_number, norm_cnum, player, tcdb_cid, design_family_root
+            FROM parallels_by_set_card
+            WHERE set_key = ?
+            ORDER BY id ASC
+            """,
+            (s_key,),
+        ).fetchall()
+        return [
+            {
+                "subset": str(r["subset"] or "Base"),
+                "subset_canon": str(r["subset_canon"] or ""),
+                "card_number": str(r["card_number"] or ""),
+                "cnum_norm": str(r["norm_cnum"] or ""),
+                "player": str(r["player"] or ""),
+                "tcdb_cid": clean_valid_tcdb_cid(r["tcdb_cid"]),
+                "design_family_root": str(r["design_family_root"] or "Base"),
+            }
+            for r in rows
+        ]
+
     def get_design_family_roots(
         self,
         set_name: str,
@@ -1438,6 +1497,7 @@ def _create_catalog_indexes(conn: sqlite3.Connection) -> None:
         CREATE INDEX idx_roots_set_cnum ON roots(set_key, norm_cnum);
         CREATE INDEX idx_par_set_cnum ON parallels_by_set_card(set_key, norm_cnum);
         CREATE INDEX idx_par_set_fam_cnum ON parallels_by_set_card(set_key, design_family_key, norm_cnum);
+        CREATE INDEX IF NOT EXISTS idx_par_cid ON parallels_by_set_card(tcdb_cid);
         CREATE INDEX idx_ptok_token ON player_tokens(token);
         CREATE INDEX idx_ptok_cnum_tok ON player_tokens(norm_cnum, token);
         CREATE INDEX idx_cmp_code ON cmp_codes(cmp_code);
@@ -1473,7 +1533,7 @@ def _populate_catalog_db(
                 team = str(row.get("Team") or "").strip()
                 pr = format_print_run(row.get("Print Run") or row.get("Print_Run") or "")
                 attr = str(row.get("Attributes") or "").strip()
-                cid = str(row.get("TCDB_CID") or "").strip()
+                cid = extract_checklist_row_cid(row)
                 if not s_name or not c_num:
                     continue
                 raw_rows.append((s_name, sub_name, par_col, c_num, plr, team, pr, attr, cid))

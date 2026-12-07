@@ -1078,9 +1078,15 @@ def _invalidate_checklist_ram_cache() -> dict[str, object]:
         _CHK_MASTER_CACHE["known_sets"] = []
         _CHK_MASTER_CACHE["known_years"] = []
         _CHK_SET_CACHE.clear()
+    try:
+        from Core.review_api_helpers import clear_checklist_ram_index_cache
+
+        clear_checklist_ram_index_cache()
+    except Exception:
+        pass
     _bump_revision("checklist")
     _bump_revision("status")
-    return {"cleared": ["chk_master_cache", "chk_set_cache"]}
+    return {"cleared": ["chk_master_cache", "chk_set_cache", "checklist_ram_index_cache"]}
 
 
 def _build_undo_memory_server_context() -> dict:
@@ -2717,29 +2723,35 @@ def _lookup_template_with_synthetic_fallback(
     with an in-memory synthetic parallel preview fallback (`Core.color_calibration.build_synthetic_parallel_preview`)
     when an exact `(Player, Parallel)` Front reference image is missing.
     """
-    from Core.config import canonical_subset_key, norm
-    from Core.database import normalize_set_name, resolve_template_reference_paths
+    from Core.config import canonical_subset_key, clean_valid_tcdb_cid, norm
+    from Core.database import normalize_set_name
     from Core.review_api_helpers import (
         get_or_build_checklist_ram_index,
+        get_set_checklist_cid_index,
         resolve_template_reference_paths_tolerant,
     )
 
-    eff_cid = str(tcdb_cid or "").strip()
-    if not eff_cid and set_name and card_number:
+    norm_s = normalize_set_name(set_name) if set_name else ""
+    sub_ck = canonical_subset_key(subset_name or "Base", norm_s) if norm_s else ""
+    cid_idx = get_set_checklist_cid_index(norm_s) if norm_s else {}
+    row_by_cid = (cid_idx.get("row_by_cid") or {}) if isinstance(cid_idx, dict) else {}
+
+    eff_cid = clean_valid_tcdb_cid(tcdb_cid)
+    # Never allow a stale caller CID (e.g. Base's CID after dropdown switch) to override another subset!
+    if eff_cid and sub_ck and eff_cid in row_by_cid:
+        r_info = row_by_cid[eff_cid]
+        if r_info.get("subset_canon") != sub_ck and r_info.get("raw_subset_canon") != sub_ck:
+            eff_cid = ""
+
+    if not eff_cid and norm_s and card_number:
         try:
-            norm_s = normalize_set_name(set_name)
-            s_df, mt_ns = _get_cached_checklist_df_and_mtime(norm_s)
-            if s_df is not None and not s_df.empty:
-                idx = get_or_build_checklist_ram_index(s_df, set_name=norm_s, mtime_ns=mt_ns)
-                cn_n = norm(str(card_number or "").lstrip("#"))
-                sub_ck = canonical_subset_key(subset_name or "Base", norm_s)
-                eff_cid = idx["cid_by_key"].get((cn_n, sub_ck), "")
-                if not eff_cid:
-                    rows = idx["exact_rows_by_cn"].get(cn_n, [])
-                    for r in rows:
-                        if r.get("tcdb_cid"):
-                            eff_cid = r["tcdb_cid"]
-                            break
+            cn_n = norm(str(card_number or "").lstrip("#"))
+            eff_cid = str((cid_idx.get("cid_by_sub_cnum") or {}).get((sub_ck, cn_n)) or "")
+            if not eff_cid:
+                s_df, mt_ns = _get_cached_checklist_df_and_mtime(norm_s)
+                if s_df is not None and not s_df.empty:
+                    idx = get_or_build_checklist_ram_index(s_df, set_name=norm_s, mtime_ns=mt_ns)
+                    eff_cid = clean_valid_tcdb_cid(idx["cid_by_key"].get((cn_n, sub_ck), ""))
         except Exception:
             eff_cid = ""
 
@@ -2757,12 +2769,17 @@ def _lookup_template_with_synthetic_fallback(
     res.setdefault("front_abs", "")
     res.setdefault("back_abs", "")
     res.setdefault("match_kind", "none")
+    res.setdefault("match_type", "none")
+    res.setdefault("exact_card_match", res.get("match_kind") == "exact_card")
+    res.setdefault("sample_label", "")
+    res.setdefault("base_front_url", "")
+    res.setdefault("base_back_url", "")
     res.setdefault("cid_tag", "")
     res["is_synthetic_preview"] = False
     res["synthetic_peer_count"] = 0
     res["front_data_url"] = ""
 
-    if res.get("match_kind") == "exact_card" or not set_name or not card_number:
+    if res.get("match_kind") in ("exact_card", "subset_exemplar") or not set_name or not card_number:
         return res
 
     try:
@@ -2780,7 +2797,7 @@ def _lookup_template_with_synthetic_fallback(
             return res
 
         # Player A's own Base Front supplies the unmodified interior
-        base_res = resolve_template_reference_paths(set_name, "Base", card_number) or {}
+        base_res = resolve_template_reference_paths_tolerant(set_name, "Base", card_number) or {}
         base_front_abs = str(base_res.get("front_abs") or "")
         if not base_front_abs or base_res.get("match_kind") != "exact_card":
             return res
@@ -2798,7 +2815,15 @@ def _lookup_template_with_synthetic_fallback(
             parsed = parse_unified_card_filename(p.name)
             if not parsed or parsed.get("side") != "F":
                 continue
-            if canonical_subset_key(parsed.get("subset") or "Base", set_name) != target_sub_canon:
+            p_cid = clean_valid_tcdb_cid(parsed.get("cid") or "")
+            if p_cid and p_cid in row_by_cid:
+                p_sub_canon = row_by_cid[p_cid].get("subset_canon") or ""
+            else:
+                raw_br = str(parsed.get("subset_bracket") or parsed.get("subset") or "")
+                if len(raw_br) >= 40:
+                    continue
+                p_sub_canon = canonical_subset_key(parsed.get("subset") or "Base", set_name)
+            if p_sub_canon != target_sub_canon:
                 continue
             if norm(parsed.get("card_number") or "") == target_cnum_norm:
                 continue
