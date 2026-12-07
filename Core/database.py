@@ -1874,27 +1874,94 @@ def clear_uncommitted_batch(
     restore_raw_scans_from_archive: bool = True,
 ) -> dict:
     """
-    Clears one or all uncommitted batch folders in `Inventory/Batches` and optionally
-    restores any archived raw PDFs from `Archive/Raw_Scans/<batch_name>` back into `Incoming_Scans`.
+    Clears one or all uncommitted batch folders in `Batches/` (`BATCHES_DIR`), restores any archived
+    raw scans from `Archive/Raw_Scans/<batch>` (plus any pre-quarantined multifeed scans) back into
+    `Incoming_Scans/<canonical_batch_name>` supporting space-vs-underscore normalization, and purges
+    stale SQLite queue records so re-staging and processing NEVER skips the folder!
     """
+    from Core.config import get_legacy_archive_fallback_dirs, sanitize_filename_part
+
     ensure_directories()
     targets = list_uncommitted_batch_folders() if clear_all else ([Path(batch_dir)] if batch_dir else [])
     cleared_batches = []
     restored_pdfs = 0
 
+    def _find_matching_dir(parent_p: Path, target_nm: str) -> Optional[Path]:
+        if not parent_p or not parent_p.is_dir():
+            return None
+        ex = parent_p / target_nm
+        if ex.is_dir():
+            return ex
+        t_san = sanitize_filename_part(target_nm)
+        if t_san:
+            sp = parent_p / t_san
+            if sp.is_dir():
+                return sp
+            try:
+                for sub_d in sorted(parent_p.iterdir()):
+                    if sub_d.is_dir() and sanitize_filename_part(sub_d.name) == t_san:
+                        return sub_d
+            except OSError:
+                pass
+        return None
+
+    arc_roots = [Path(ARCHIVE_SCAN_PATH)]
+    try:
+        for fb_d in get_legacy_archive_fallback_dirs():
+            fb_rs = Path(fb_d) / "Raw_Scans"
+            if fb_rs not in arc_roots:
+                arc_roots.append(fb_rs)
+    except Exception:
+        pass
+
     for t_dir in targets:
-        if not t_dir or not t_dir.exists():
+        if not t_dir:
             continue
+        if not t_dir.exists() and t_dir.parent.is_dir():
+            alt_t = _find_matching_dir(t_dir.parent, t_dir.name)
+            if alt_t is not None:
+                t_dir = alt_t
+        if not t_dir.exists() or t_dir.name.startswith("_"):
+            continue
+
         b_name = t_dir.name
+        matched_inc = _find_matching_dir(Path(INPUT_PATH), b_name)
+        matched_arc: Optional[Path] = None
+        for ar in arc_roots:
+            ma = _find_matching_dir(ar, b_name)
+            if ma is not None:
+                matched_arc = ma
+                break
+
+        canonical_inc_name = (
+            matched_inc.name
+            if matched_inc is not None
+            else (matched_arc.name if matched_arc is not None else b_name)
+        )
+        dst_inc = matched_inc if matched_inc is not None else (Path(INPUT_PATH) / canonical_inc_name)
+
         if restore_raw_scans_from_archive:
-            arc_raw = ARCHIVE_SCAN_PATH / b_name
-            if arc_raw.exists() and arc_raw.is_dir():
-                dst_inc = INPUT_PATH / b_name
+            if matched_arc is not None and matched_arc.is_dir():
                 dst_inc.mkdir(parents=True, exist_ok=True)
-                for scan_f in sorted(arc_raw.iterdir()):
+                for scan_f in sorted(matched_arc.iterdir()):
                     if scan_f.is_file() and scan_f.suffix.lower() in _RESTORABLE_SCAN_EXTENSIONS:
                         if _safe_move_file(scan_f, dst_inc / scan_f.name):
                             restored_pdfs += 1
+
+            quar_parent = t_dir.parent / "_Quarantine_Multifeeds"
+            matched_quar = _find_matching_dir(quar_parent, b_name)
+            if matched_quar is not None and matched_quar.is_dir():
+                dst_inc.mkdir(parents=True, exist_ok=True)
+                for q_f in sorted(matched_quar.iterdir()):
+                    if q_f.is_file() and q_f.suffix.lower() in _RESTORABLE_SCAN_EXTENSIONS:
+                        dst_qf = dst_inc / q_f.name
+                        if not dst_qf.exists():
+                            if _safe_move_file(q_f, dst_qf):
+                                restored_pdfs += 1
+                try:
+                    shutil.rmtree(str(matched_quar), ignore_errors=True)
+                except Exception:
+                    pass
 
         try:
             def _on_rm_err(func, p, _exc):
@@ -1904,7 +1971,10 @@ def clear_uncommitted_batch(
                 except Exception:
                     pass
 
-            shutil.rmtree(str(t_dir), onexc=_on_rm_err)
+            try:
+                shutil.rmtree(str(t_dir), onexc=_on_rm_err)
+            except TypeError:
+                shutil.rmtree(str(t_dir), onerror=lambda f, p, e: _on_rm_err(f, p, e))
         except Exception:
             pass
 
@@ -1916,7 +1986,24 @@ def clear_uncommitted_batch(
                     man_p.unlink()
                 except Exception:
                     pass
+
+        try:
+            from Core.global_scan_queue import cancel_and_remove_batch_from_queue
+
+            cancel_and_remove_batch_from_queue(b_name)
+            if canonical_inc_name != b_name:
+                cancel_and_remove_batch_from_queue(canonical_inc_name)
+        except Exception:
+            pass
+
         cleared_batches.append(b_name)
+
+    try:
+        from Core.scope_staging import clear_scope_staging_caches
+
+        clear_scope_staging_caches()
+    except Exception:
+        pass
 
     return {
         "cleared_count": len(cleared_batches),

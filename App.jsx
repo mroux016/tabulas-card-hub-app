@@ -3189,6 +3189,8 @@ function Step1BToolbar({
   refreshAllHubData,
   refreshIncomingScans,
   onQueueSummaryChange,
+  syncLanesPayload,
+  setSelectedMonitorLane,
   executeCommitBatches,
   confirmClearBatchName,
   setConfirmClearBatchName,
@@ -3197,6 +3199,7 @@ function Step1BToolbar({
   const [batchActionLock, setBatchActionLock] = useState('');
   const [showReprocessModal, setShowReprocessModal] = useState(false);
   const [reprocessFromScratchBusy, setReprocessFromScratchBusy] = useState(false);
+  const [reprocessModalError, setReprocessModalError] = useState('');
   const anyTargetLocked = sortedBatches
     .filter((b) => commitTargetBatchNames.includes(b.batchName))
     .some((b) => Boolean(b.isLockedByScanIngest));
@@ -3208,6 +3211,7 @@ function Step1BToolbar({
 
   const executeReprocessBatchFromScratch = (keepManualOverrides) => {
     if (reprocessFromScratchBusy || reprocessTargetBatches.length === 0) return;
+    setReprocessModalError('');
     setReprocessFromScratchBusy(true);
     Promise.all(
       reprocessTargetBatches.map((bn) =>
@@ -3218,17 +3222,42 @@ function Step1BToolbar({
             batch_name: bn,
             keep_manual_overrides: Boolean(keepManualOverrides),
           }),
-        }).then((r) => r.json().then((res) => ({ bn, res })))
+        }).then((r) =>
+          r.text().then((rawTxt) => {
+            let parsed = null;
+            try {
+              parsed = rawTxt ? JSON.parse(rawTxt) : {};
+            } catch (_e) {
+              parsed = { ok: false, success: false, error: `HTTP ${r.status}: ${String(rawTxt || '').slice(0, 180)}` };
+            }
+            return { bn, httpOk: r.ok, httpStatus: r.status, res: parsed };
+          })
+        )
       )
     )
       .then((results) => {
-        const okItems = results.filter(({ res }) => res?.ok || res?.success);
+        const okItems = results.filter(({ httpOk, res }) => httpOk && (res?.ok || res?.success));
         if (okItems.length > 0) {
+          setReprocessModalError('');
           setShowReprocessModal(false);
           setBatchDraftEdits({});
           setBatchSelectedSkus([]);
+          okItems.forEach(({ res }) => {
+            if (res?.lanes && typeof syncLanesPayload === 'function') {
+              syncLanesPayload(res.lanes);
+            }
+            const firstSlot = Array.isArray(res?.enqueue_result?.spawned_slots) && res.enqueue_result.spawned_slots.length > 0
+              ? res.enqueue_result.spawned_slots[0]
+              : (res?.lane || '');
+            if (firstSlot && typeof setSelectedMonitorLane === 'function') {
+              setSelectedMonitorLane(firstSlot);
+            }
+          });
           invalidatePollETagCache('/scan-staging/state');
-          fetch(`${NODE_API_BASE}/scan-staging/state`)
+          if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
+            window.dispatchEvent(new CustomEvent('tabulas:scan-staging-refresh'));
+          }
+          fetch(`${NODE_API_BASE}/scan-staging/state?refresh=1`)
             .then((r) => r.json())
             .then((st) => {
               if (st?.active_queue_summary && typeof onQueueSummaryChange === 'function') {
@@ -3244,7 +3273,7 @@ function Step1BToolbar({
           const totPairs = okItems.reduce((acc, { res }) => acc + Number(res?.restored_pairs || 0), 0);
           const totKept = okItems.reduce((acc, { res }) => acc + Number(res?.preserved_manual_overrides || 0), 0);
           const jobIds = okItems.map(({ res }) => res?.staging_job_id).filter(Boolean);
-          const targetLabel = okItems.length === 1 ? `'${okItems[0].bn}'` : `${okItems.length} batches`;
+          const targetLabel = okItems.length === 1 ? `'${okItems[0].res?.canonical_batch_name || okItems[0].bn}'` : `${okItems.length} batches`;
           pushNotification(
             keepManualOverrides
               ? `🔄 Reprocess Unconfirmed Started (${targetLabel})`
@@ -3256,17 +3285,18 @@ function Step1BToolbar({
             'info'
           );
         } else {
-          const errItem = results.find(({ res }) => !(res?.ok || res?.success));
-          pushNotification(
-            'Reprocess Batch Failed',
-            errItem?.res?.error || 'Could not start batch reprocess from scratch.',
-            'Batch',
-            'error'
-          );
+          const errItem = results.find(({ httpOk, res }) => !(httpOk && (res?.ok || res?.success)));
+          const errMsg =
+            errItem?.res?.error ||
+            (errItem?.httpStatus ? `HTTP ${errItem.httpStatus} starting batch reprocess.` : 'Could not start batch reprocess from scratch.');
+          setReprocessModalError(errMsg);
+          pushNotification('Reprocess Batch Failed', errMsg, 'Batch', 'error');
         }
       })
       .catch((err) => {
-        pushNotification('Reprocess Batch Error', err?.message || 'Network error starting reprocess.', 'Batch', 'error');
+        const netMsg = err?.message || 'Network error starting reprocess.';
+        setReprocessModalError(netMsg);
+        pushNotification('Reprocess Batch Error', netMsg, 'Batch', 'error');
       })
       .finally(() => {
         setReprocessFromScratchBusy(false);
@@ -3420,7 +3450,7 @@ function Step1BToolbar({
       <button
         type="button"
         disabled={isCurrentLocked || reprocessTargetBatches.length === 0 || reprocessFromScratchBusy}
-        onClick={() => setShowReprocessModal(true)}
+        onClick={() => { setReprocessModalError(''); setShowReprocessModal(true); }}
         title="Reprocess batch from raw scans (Full Clean Reprocess or Keep Manual Edits)"
         className="px-2.5 py-1.5 rounded-xl bg-cyan-950/90 hover:bg-cyan-800 disabled:opacity-50 border border-cyan-600/80 text-cyan-200 font-bold text-xs"
       >
@@ -3463,6 +3493,12 @@ function Step1BToolbar({
                   </span>
                 </p>
               </div>
+              {reprocessModalError && (
+                <div className="rounded-xl bg-rose-950/90 border border-rose-500/80 px-3 py-2 text-xs text-rose-200 space-y-0.5">
+                  <div className="font-extrabold text-rose-100">⚠️ Reprocess Failed</div>
+                  <div className="font-mono text-[11px] break-words">{reprocessModalError}</div>
+                </div>
+              )}
               <div className="space-y-2.5">
                 <button
                   type="button"
@@ -3589,8 +3625,21 @@ function Step1BToolbar({
                   if (res && res.success) {
                     setBatchDraftEdits({});
                     setBatchSelectedSkus([]);
+                    invalidatePollETagCache('/scan-staging/state');
+                    if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
+                      window.dispatchEvent(new CustomEvent('tabulas:scan-staging-refresh'));
+                    }
+                    fetch(`${NODE_API_BASE}/scan-staging/state?refresh=1`)
+                      .then((r) => r.json())
+                      .then((st) => {
+                        if (st?.active_queue_summary && typeof onQueueSummaryChange === 'function') {
+                          onQueueSummaryChange(st.active_queue_summary);
+                        }
+                      })
+                      .catch(() => {});
+                    if (typeof refreshIncomingScans === 'function') refreshIncomingScans();
                     refreshAllHubData('');
-                    pushNotification('Batch Cleared', `Cleared '${clearName}' and restored raw PDFs.`, 'Batch', 'warning');
+                    pushNotification('Batch Cleared', `Cleared '${clearName}' and restored raw scans.`, 'Batch', 'warning');
                   } else {
                     pushNotification('Clear Batch Failed', res?.error || 'Could not clear batch.', 'Batch', 'error');
                   }
@@ -10859,6 +10908,10 @@ function MultiSetScopeFilterBar({
   refreshAllHubDataRef.current = refreshAllHubData;
   const onQueueSummaryChangeRef = useRef(onQueueSummaryChange);
   onQueueSummaryChangeRef.current = onQueueSummaryChange;
+  const pushNotificationRef = useRef(pushNotification);
+  pushNotificationRef.current = pushNotification;
+  const lastFailedStagingJobRef = useRef('');
+  const [stagingErrorBanner, setStagingErrorBanner] = useState('');
 
   const activeRules = useMemo(
     () => normalizeClientScopeFilters(builderScopeFilters),
@@ -10877,16 +10930,37 @@ function MultiSetScopeFilterBar({
         ? rawQ.staging_progress
         : null;
     const nextQueueSummary = {
+      ...rawQ,
       is_running: Boolean(rawQ.is_running),
       is_staging: Boolean(rawQ.is_staging || rawStagingProg?.is_staging),
+      is_paused: Boolean(rawQ.is_paused),
+      can_resume: Boolean(rawQ.can_resume),
+      queue_state: String(rawQ.queue_state || 'idle'),
+      remaining_cards: Number(rawQ.remaining_cards || 0),
+      stage2_remaining: Number(rawQ.stage2_remaining || 0),
       total_cards: Number(rawQ.total_cards || 0),
       completed_cards: Number(rawQ.completed_cards || 0),
       stage2_completed: Number(rawQ.stage2_completed || 0),
       stage2_total: Number(rawQ.stage2_total || 0),
       active_workers: Number(rawQ.active_workers || 0),
+      stage2_active_workers: Number(rawQ.stage2_active_workers || 0),
       per_batch_progress: Array.isArray(rawQ.per_batch_progress) ? rawQ.per_batch_progress : [],
       staging_progress: rawStagingProg,
     };
+
+    if (rawStagingProg && String(rawStagingProg.status || '') === 'failed') {
+      const failJobId = String(rawStagingProg.staging_job_id || rawStagingProg.last_message || 'failed');
+      const failErrMsg = String(rawStagingProg.error || rawStagingProg.last_message || 'Batch staging failed.');
+      setStagingErrorBanner(failErrMsg);
+      if (lastFailedStagingJobRef.current !== failJobId) {
+        lastFailedStagingJobRef.current = failJobId;
+        if (typeof pushNotificationRef.current === 'function') {
+          pushNotificationRef.current('Batch Staging Failed', failErrMsg, 'Queue', 'error');
+        }
+      }
+    } else if (rawStagingProg && Boolean(rawStagingProg.is_staging)) {
+      setStagingErrorBanner('');
+    }
 
     if (d.revision) {
       stagingEtagRef.current = String(d.revision);
@@ -10977,10 +11051,20 @@ function MultiSetScopeFilterBar({
       .join('|');
   }, [incomingScans]);
 
-  // Sync staging state on mount and whenever incomingScans refreshes
+  // Sync staging state on mount, whenever incomingScans refreshes, or on explicit cross-toolbar refresh event
   useEffect(() => {
     fetchStagingState({ refresh: false });
   }, [incomingScansSignature, fetchStagingState]);
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.addEventListener !== 'function') return undefined;
+    const onRefreshEvt = () => {
+      stagingEtagRef.current = '';
+      fetchStagingState({ refresh: true });
+    };
+    window.addEventListener('tabulas:scan-staging-refresh', onRefreshEvt);
+    return () => window.removeEventListener('tabulas:scan-staging-refresh', onRefreshEvt);
+  }, [fetchStagingState]);
 
   const isStagingServerActive = Boolean(
     stagingState.active_queue_summary?.is_staging ||
@@ -11779,12 +11863,51 @@ function MultiSetScopeFilterBar({
   );
   const unstartedCount = unstartedScopedBatches.length;
 
+  const autoStageCandidates = useMemo(() => {
+    const hasScopedTargets = isStagingOrRunning ? unstartedCount > 0 : readyCount > 0;
+    if (hasScopedTargets) return [];
+    if (validCheckedUnassigned.length > 0) {
+      const chkSet = new Set(validCheckedUnassigned);
+      return unassignedBatches.filter((b) => chkSet.has(getStagingBatchName(b)));
+    }
+    if (!isStagingOrRunning && unassignedBatches.length === 1) {
+      return [unassignedBatches[0]];
+    }
+    return [];
+  }, [isStagingOrRunning, unstartedCount, readyCount, validCheckedUnassigned, unassignedBatches]);
+
+  const autoStageCount = autoStageCandidates.length;
+  const autoStageCards = useMemo(
+    () => autoStageCandidates.reduce((sum, b) => sum + getStagingCardCount(b), 0),
+    [autoStageCandidates]
+  );
+
   const handleStartScopedQueue = () => {
     if (startingQueue) return;
-    if (isStagingOrRunning && unstartedCount === 0) return;
-    if (!isStagingOrRunning && readyCount === 0) return;
+    setStagingErrorBanner('');
+    const baseTargetBatches = isStagingOrRunning ? unstartedScopedBatches : readyToStartBatches;
+    const usingAutoStage = baseTargetBatches.length === 0 && autoStageCandidates.length > 0;
+    const targetBatches = usingAutoStage ? autoStageCandidates : baseTargetBatches;
 
-    const targetBatches = isStagingOrRunning ? unstartedScopedBatches : readyToStartBatches;
+    if (targetBatches.length === 0) {
+      if (!isStagingOrRunning && unassignedBatches.length > 1) {
+        updateStagingLayout((prev) => ({
+          ...prev,
+          unassignedCollapsed: false,
+          reviewFocusActive: false,
+        }));
+        if (pushNotification) {
+          pushNotification(
+            'Select Incoming Batch(es) to Process',
+            `Check one or more folders in Unassigned Incoming Batches (${unassignedBatches.length} available) or click Assign Scope first.`,
+            'Queue',
+            'warning'
+          );
+        }
+      }
+      return;
+    }
+
     const targetNames = targetBatches.map(getStagingBatchName).filter(Boolean);
     const targetCardsEst = targetBatches.reduce((sum, b) => sum + getStagingCardCount(b), 0);
 
@@ -11800,6 +11923,12 @@ function MultiSetScopeFilterBar({
       multifeeds_quarantined: 0,
     });
 
+    if (usingAutoStage) {
+      const rmAuto = new Set(targetNames);
+      setCheckedUnassignedBatches((prev) => prev.filter((bn) => !rmAuto.has(bn)));
+      lastCheckedIndexRef.current = null;
+    }
+
     // Auto-collapse Scope Builder (Section 2) & empty Section 3 while keeping Section 1 visible
     setSetPickerOpen(false);
     setPresetMenuOpen(false);
@@ -11812,19 +11941,28 @@ function MultiSetScopeFilterBar({
       reviewFocusActive: false,
     }));
 
+    const startBody = {
+      batch_names: targetNames,
+      fast_id_only: Boolean(fastIdOnly),
+      card_size: preselectCardSize || 'auto',
+      default_raw_price: safeNum(defaultRawPrice, 1.0),
+      apply_uniform_crop: Boolean(ingestAutoCrop),
+      parallel_heavy_mode: Boolean(ingestParallelHeavy),
+      auto_split_flatbed: Boolean(ingestAutoSplitFlatbed),
+      enable_cardsight_fallback: Boolean(ingestCardSightFb),
+    };
+    if (usingAutoStage) {
+      startBody.auto_assign_unassigned = true;
+      startBody.unscoped_auto = activeRules.length === 0;
+      startBody.scope_mode = activeRules.length === 0 ? 'unscoped_auto' : 'scoped';
+      startBody.scope_filters = activeRules.length === 0 ? [] : activeRules;
+      startBody.preset_name = activeRules.length === 0 ? '' : (activePresetName || '');
+    }
+
     fetch(`${NODE_API_BASE}/scan-staging/start`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        batch_names: targetNames,
-        fast_id_only: Boolean(fastIdOnly),
-        card_size: preselectCardSize || 'auto',
-        default_raw_price: safeNum(defaultRawPrice, 1.0),
-        apply_uniform_crop: Boolean(ingestAutoCrop),
-        parallel_heavy_mode: Boolean(ingestParallelHeavy),
-        auto_split_flatbed: Boolean(ingestAutoSplitFlatbed),
-        enable_cardsight_fallback: Boolean(ingestCardSightFb),
-      }),
+      body: JSON.stringify(startBody),
     })
       .then((r) => r.json().then((res) => ({ ok: r.ok, status: r.status, res })))
       .then(({ ok, status, res }) => {
@@ -12407,17 +12545,30 @@ function MultiSetScopeFilterBar({
 
   const processBtnDisabled =
     startingQueue ||
-    (isStagingOrRunning ? unstartedCount === 0 : readyCount === 0);
+    (isStagingOrRunning
+      ? (unstartedCount === 0 && autoStageCount === 0)
+      : (readyCount === 0 && autoStageCount === 0 && unassignedBatches.length === 0));
 
   const processBtnLabel = (() => {
-    if (startingQueue || (isStagingActive && unstartedCount === 0)) {
+    if (startingQueue || (isStagingActive && unstartedCount === 0 && autoStageCount === 0)) {
       return `⏳ Staging Batch ${stgCurrentBatchIdx}/${stgTotalBatches}...`;
     }
     if (isStagingOrRunning) {
       if (unstartedCount > 0) {
         return `➕ Append ${unstartedCount} Scoped Batch${unstartedCount === 1 ? '' : 'es'}${scopedCollapsed ? '' : ' to Running Queue'}`;
       }
+      if (autoStageCount > 0) {
+        return `➕ Stage & Append ${autoStageCount} Checked Batch${autoStageCount === 1 ? '' : 'es'} (${autoStageCards.toLocaleString()} cards)`;
+      }
       return `⚙️ Processing Queue (${overallQueueDone.toLocaleString()}/${Number(activeQueueSummary.total_cards || 0).toLocaleString()} cards • ${Number(activeQueueSummary.active_workers || 0)} workers)`;
+    }
+    if (readyCount === 0 && autoStageCount > 0) {
+      return validCheckedUnassigned.length > 0
+        ? `🚀 Process Checked Batch${autoStageCount === 1 ? '' : 'es'} (${autoStageCount} batch${autoStageCount === 1 ? '' : 'es'} • ${autoStageCards.toLocaleString()} cards)`
+        : `🚀 Process Batch (1 batch • ${autoStageCards.toLocaleString()} cards)`;
+    }
+    if (readyCount === 0 && unassignedBatches.length > 1) {
+      return `🚀 Process Scoped Batches (Select Incoming Below • ${unassignedBatches.length} unassigned)`;
     }
     return `🚀 Process Scoped Batches (${readyCount} batch${readyCount === 1 ? '' : 'es'} • ${readyCards.toLocaleString()} cards)`;
   })();
@@ -12565,7 +12716,7 @@ function MultiSetScopeFilterBar({
                 >
                   {queueActionBusy === 'reset' ? '⏳ Resetting...' : '↺ Reset Queue (Keep Scopes)'}
                 </button>
-                {unstartedCount > 0 && (
+                {(unstartedCount > 0 || readyCount > 0 || autoStageCount > 0) && (
                   <button
                     type="button"
                     data-testid="process-scoped-batches-btn"
@@ -12610,6 +12761,24 @@ function MultiSetScopeFilterBar({
 
         {!scopedCollapsed && (
           <>
+            {stagingErrorBanner && (
+              <div
+                data-testid="staging-error-banner"
+                className="rounded-xl bg-rose-950/85 border border-rose-500/80 px-3 py-2 flex items-start justify-between gap-2 text-xs text-rose-200"
+              >
+                <div className="min-w-0 space-y-0.5">
+                  <div className="font-extrabold text-rose-100">⚠️ Batch Staging / Queue Error</div>
+                  <div className="font-mono text-[11px] break-words">{stagingErrorBanner}</div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setStagingErrorBanner('')}
+                  className="px-2 py-0.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-[11px] text-slate-300 shrink-0"
+                >
+                  ✕
+                </button>
+              </div>
+            )}
             {isStagingActive && (
               <div
                 data-testid="live-staging-progress-banner"
@@ -30355,7 +30524,7 @@ function App() {
         )}
 
         {activeToasts.length > 0 && (
-          <div className="fixed bottom-4 right-4 z-50 space-y-2 max-w-md">
+          <div style={{ zIndex: 100100 }} className="fixed bottom-4 right-4 space-y-2 max-w-md">
             {activeToasts.slice(0, 3).map((t) => {
               const sevBorder =
                 t.Severity === 'error'
@@ -31765,6 +31934,8 @@ function App() {
                           refreshAllHubData={refreshAllHubData}
                           refreshIncomingScans={refreshIncomingScans}
                           onQueueSummaryChange={setActiveQueueSummary}
+                          syncLanesPayload={syncLanesPayload}
+                          setSelectedMonitorLane={setSelectedMonitorLane}
                           executeCommitBatches={executeCommitBatches}
                           confirmClearBatchName={confirmClearBatchName}
                           setConfirmClearBatchName={setConfirmClearBatchName}
