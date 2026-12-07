@@ -15444,10 +15444,15 @@ def identify_card_with_cardsight_fallback(
     sport_hint=None,
     ocr_signals=None,
     allow_back_api_call=False,
+    *legacy_extra,
     **kwargs,
 ) -> Optional[dict]:
     """
     CardSightAI Identification Fallback & Private Key Vault Integration (`v0.29.0-beta.3`):
+      - Supports BOTH legacy positional calls `(front_img, front_box, root_df, parallels_map, locked_set, skip_reason_out, excluded_identities)`
+        AND on-demand API calls `(front_img, checklist_df=None, back_img=None, sport_hint=None, ocr_signals=None, allow_back_api_call=False, **kwargs)`
+        (detecting runtime positional arg types, auto-computing `front_box` via `locate_inner_card_in_toploader`, and resolving
+        checklist/parallels via `catalog_mmap` when `checklist_df`/`root_df`/`parallels_map` are omitted).
       - Reads `CARDSIGHT_API_KEY` from `Core.secret_vault.get_secret("CARDSIGHT_API_KEY")`,
         unwrapping `.reveal()` strictly inside `X-API-Key` HTTP header construction (stripping UUID hyphens).
       - Tight-crops `front_img` to the inner physical card (`0%` PVC rim) before multipart JPEG upload.
@@ -15458,33 +15463,72 @@ def identify_card_with_cardsight_fallback(
         cleanly (`catalog_matched=False`) when the set is not downloaded locally yet.
     """
     import Core.valuation_engine as _ve
-    from Core.catalog_mmap import extract_cmp_code_5_to_9, extract_cmp_from_back_image_2p5x, is_identity_excluded
+    from Core.catalog_mmap import (
+        ensure_shared_catalog,
+        extract_cmp_code_5_to_9,
+        extract_cmp_from_back_image_2p5x,
+        is_identity_excluded,
+    )
     from Core.parallel_inference import detect_back_refractor_or_prism, locate_inner_card_in_toploader
     from Core.scope_filters import subset_matches_truncated_prefix
 
-    # Support legacy positional call shape: `(front_img, front_box, root_df, parallels_map, ...)`
+    # Runtime argument normalization supporting BOTH:
+    #   1. Legacy positional pipeline call: `(front_img, front_box, root_df, parallels_map, locked_set, skip_reason_out, excluded_identities)`
+    #   2. On-demand API / direct calls: `(front_img, checklist_df=None, back_img=None, ...)` or `(front_img, back_pil)`
     front_box = kwargs.get("front_box")
     parallels_map = kwargs.get("parallels_map")
-    if (
+    locked_set_arg: Optional[str] = None
+    skip_reason_arg: Any = None
+    excluded_arg: Any = None
+
+    is_pos_front_box = (
         front_box is None
         and isinstance(checklist_df, (tuple, list))
         and len(checklist_df) == 4
         and all(isinstance(v, (int, float, np.integer)) for v in checklist_df)
-    ):
-        front_box = tuple(int(v) for v in checklist_df)
+    )
+    is_legacy_pos_shape = is_pos_front_box or (
+        front_box is None
+        and checklist_df is None
+        and isinstance(back_img, pd.DataFrame)
+    )
+
+    if is_legacy_pos_shape:
+        if is_pos_front_box:
+            front_box = tuple(int(v) for v in checklist_df)
         checklist_df = back_img if isinstance(back_img, pd.DataFrame) else None
-        if isinstance(back_img, pd.DataFrame):
-            back_img = kwargs.get("back_img")
+        back_img = kwargs.get("back_img")
         if parallels_map is None and isinstance(sport_hint, dict):
             parallels_map = sport_hint
-            sport_hint = kwargs.get("sport_hint")
+        sport_hint = kwargs.get("sport_hint")
+        if isinstance(ocr_signals, str):
+            locked_set_arg = ocr_signals
+        ocr_signals = kwargs.get("ocr_signals")
+        if isinstance(allow_back_api_call, dict):
+            skip_reason_arg = allow_back_api_call
+            allow_back_api_call = bool(kwargs.get("allow_back_api_call", False))
+        elif allow_back_api_call is None:
+            allow_back_api_call = bool(kwargs.get("allow_back_api_call", False))
+        if len(legacy_extra) >= 1:
+            excluded_arg = legacy_extra[0]
+    elif (
+        back_img is None
+        and (
+            isinstance(checklist_df, (Image.Image, np.ndarray, Path))
+            or (isinstance(checklist_df, str) and checklist_df.strip() != "")
+        )
+    ):
+        # Positional `(front_img, back_img)` call shape
+        back_img = checklist_df
+        checklist_df = kwargs.get("checklist_df")
 
     if checklist_df is None:
         checklist_df = kwargs.get("root_df") if kwargs.get("root_df") is not None else kwargs.get("active_root_df")
+    checklist_explicitly_provided = isinstance(checklist_df, pd.DataFrame)
     parallels_map = parallels_map if isinstance(parallels_map, dict) else {}
-    locked_set = str(kwargs.get("locked_set") or "").strip()
-    skip_reason_out = kwargs.get("skip_reason_out")
-    excluded_identities = kwargs.get("excluded_identities")
+    locked_set = str(kwargs.get("locked_set") if "locked_set" in kwargs else (locked_set_arg or "")).strip()
+    skip_reason_out = kwargs.get("skip_reason_out") if "skip_reason_out" in kwargs else skip_reason_arg
+    excluded_identities = kwargs.get("excluded_identities") if "excluded_identities" in kwargs else excluded_arg
     db_path = kwargs.get("db_path")
     transport = kwargs.get("transport")
     holder_type = str(kwargs.get("holder_type") or "auto")
@@ -15752,7 +15796,7 @@ def identify_card_with_cardsight_fallback(
                 ref_sg = next((sg["name"] for sg in suggs if "refractor" in sg["name"].lower()), "Refractor")
                 det_sub = ref_sg
 
-        # Attempt snapping to local `Master_Checklist` (`checklist_df`)
+        # Attempt snapping to local `Master_Checklist` (`checklist_df`) or `catalog_mmap` when omitted
         catalog_matched = False
         s_final = det_set or "Unknown Set"
         cn_final = det_cnum or "0"
@@ -15761,6 +15805,67 @@ def identify_card_with_cardsight_fallback(
         attr_final = ""
         valid_subs: list[str] = [det_sub]
         chosen_sub = det_sub
+        cat_pr_map: dict[str, str] = {}
+
+        def _finalize_matched_subsets(
+            matched_set: str,
+            matched_cnum: str,
+            matched_plr: str,
+            matched_attr: str,
+            raw_valid_subs: list[str],
+            fallback_sub: str,
+            extra_pr_map: Optional[dict[str, str]] = None,
+        ) -> tuple[list[str], str]:
+            subs_clean = list(dict.fromkeys([str(s).strip() for s in raw_valid_subs if str(s).strip()])) or [fallback_sub]
+            if excluded_identities:
+                subs_clean = [
+                    vs
+                    for vs in subs_clean
+                    if not is_identity_excluded(
+                        {"Set": matched_set, "Subset_Parallel": vs, "Card_Number": matched_cnum, "Player": matched_plr},
+                        excluded_identities,
+                        match_subset=True,
+                    )
+                ] or [fallback_sub]
+
+            from Core.parallel_inference import apply_stage1_parallel_eligibility_vetoes
+
+            eff_pr_map = dict(extra_pr_map or {})
+            if isinstance(kwargs.get("print_run_map"), dict):
+                eff_pr_map.update(kwargs["print_run_map"])
+
+            s1_cs = apply_stage1_parallel_eligibility_vetoes(
+                subs_clean,
+                set_name=matched_set,
+                card_number=matched_cnum,
+                stamped_serial=local_serial or None,
+                print_run_map=eff_pr_map or None,
+                front_ocr_text=front_lines_local,
+                back_ocr_text=back_lines_local,
+                scan_cmp=local_cmp,
+                inner_back_rgb=back_rgb_tight,
+                card_attributes=matched_attr,
+                ocr_fn=_run_rapidocr_lines,
+            )
+            eligible_cs_subs = list(s1_cs.get("eligible_subsets") or subs_clean)
+            target_sub_k = canonical_subset_key(det_sub, matched_set)
+            sel_sub = next(
+                (vs for vs in eligible_cs_subs if canonical_subset_key(vs, matched_set) == target_sub_k),
+                None,
+            )
+            if sel_sub is None and suggs:
+                for sg in suggs:
+                    sg_k = canonical_subset_key(sg["name"], matched_set)
+                    hit_sg = next((vs for vs in eligible_cs_subs if canonical_subset_key(vs, matched_set) == sg_k), None)
+                    if hit_sg is not None:
+                        sel_sub = hit_sg
+                        break
+            if sel_sub is None:
+                sel_sub = next(
+                    (vs for vs in eligible_cs_subs if subset_matches_truncated_prefix(det_sub, vs, matched_set)),
+                    eligible_cs_subs[0],
+                )
+            return subs_clean, sel_sub
 
         if isinstance(checklist_df, pd.DataFrame) and not checklist_df.empty:
             cand_df = _ensure_checklist_norm_cols(checklist_df)
@@ -15835,52 +15940,118 @@ def identify_card_with_cardsight_fallback(
                         & (sib_df["norm_player"] == matched["norm_player"])
                     ]
                     valid_subs = list(dict.fromkeys([str(s) for s in sib_hits["Subset"].tolist() if str(s).strip()] or [str(matched["Subset"])]))
+                    if "Print Run" in sib_hits.columns:
+                        for _, s_row in sib_hits.iterrows():
+                            s_nm = str(s_row.get("Subset") or "").strip()
+                            s_pr = format_print_run(s_row.get("Print Run") or "")
+                            if s_nm and s_pr:
+                                cat_pr_map[s_nm] = s_pr
+                    if len(valid_subs) <= 1:
+                        try:
+                            cat_r = ensure_shared_catalog()
+                            par_rows = cat_r.get_parallels_by_set_card(
+                                s_final, cn_final, excluded_identities=excluded_identities
+                            )
+                            m_nplr = str(matched["norm_player"])
+                            par_rows = [
+                                pr for pr in par_rows
+                                if not m_nplr or not pr.get("norm_player") or m_nplr in pr["norm_player"] or pr["norm_player"] in m_nplr
+                            ] or par_rows
+                            if par_rows:
+                                valid_subs = list(dict.fromkeys([str(r.get("Subset") or "").strip() for r in par_rows if str(r.get("Subset") or "").strip()])) or valid_subs
+                                for pr in par_rows:
+                                    p_sub = str(pr.get("Subset") or "").strip()
+                                    p_run = format_print_run(pr.get("Print_Run") or "")
+                                    if p_sub and p_run:
+                                        cat_pr_map[p_sub] = p_run
+                        except Exception:
+                            pass
 
-                if excluded_identities:
-                    valid_subs = [
-                        vs
-                        for vs in valid_subs
-                        if not is_identity_excluded(
-                            {"Set": s_final, "Subset_Parallel": vs, "Card_Number": cn_final, "Player": plr_final},
-                            excluded_identities,
-                            match_subset=True,
+                valid_subs, chosen_sub = _finalize_matched_subsets(
+                    s_final, cn_final, plr_final, attr_final, valid_subs, str(matched["Subset"]), cat_pr_map
+                )
+        elif not checklist_explicitly_provided:
+            # Resolve checklist + parallels automatically via `catalog_mmap` when `checklist_df`/`root_df`/`parallels_map` are omitted
+            try:
+                cat_r = ensure_shared_catalog()
+                cat_hits = cat_r.lookup_by_card_and_player(
+                    det_cnum or None,
+                    det_plr or (),
+                    set_scope=locked_set or None,
+                    excluded_identities=excluded_identities,
+                )
+                if cat_hits and not locked_set and det_set:
+                    target_sk = canonical_set_key(det_set)
+                    exact_hits = [h for h in cat_hits if canonical_set_key(h.get("Set", "")) == target_sk]
+                    if not exact_hits and chosen_det.get("raw_release_name"):
+                        rel_sk = canonical_set_key(f"{chosen_det.get('year', '')} {chosen_det['raw_release_name']}".strip())
+                        exact_hits = [h for h in cat_hits if canonical_set_key(h.get("Set", "")) == rel_sk]
+                    if not exact_hits:
+                        det_yr = extract_set_year(det_set)
+                        det_set_n = norm(det_set)
+                        exact_hits = [
+                            h
+                            for h in cat_hits
+                            if (det_yr is None or extract_set_year(str(h.get("Set", ""))) == det_yr)
+                            and (det_set_n in norm(str(h.get("Set", ""))) or norm(str(h.get("Set", ""))) in det_set_n)
+                        ]
+                    cat_hits = exact_hits
+                if cat_hits and det_plr:
+                    n_p_tok = norm(det_plr)
+                    plr_cat_hits = [
+                        h for h in cat_hits
+                        if h.get("norm_player") and (n_p_tok in str(h["norm_player"]) or str(h["norm_player"]) in n_p_tok)
+                    ]
+                    if plr_cat_hits:
+                        cat_hits = plr_cat_hits
+                    elif not det_cnum:
+                        cat_hits = []
+                if cat_hits:
+                    if det_plr and len(cat_hits) > 1:
+                        n_p_tok = norm(det_plr)
+                        cat_hits.sort(
+                            key=lambda h: -(
+                                2.0 if norm(str(h.get("Player", ""))) == n_p_tok
+                                else 1.0 / max(1, len(_split_player_entities(str(h.get("Player", "")))))
+                            )
                         )
-                    ] or [str(matched["Subset"])]
+                    matched_cat = cat_hits[0]
+                    catalog_matched = True
+                    s_final = locked_set or str(matched_cat.get("Set") or "").strip()
+                    cn_final = str(matched_cat.get("Card_Number") or "").strip().lstrip("#")
+                    plr_final = str(matched_cat.get("Player") or "").strip()
+                    tm_final = str(matched_cat.get("Team") or "").strip() or det_team
+                    attr_final = str(matched_cat.get("Attributes") or "").strip()
 
-                # Apply local serial / CMP / REFRACTOR vetoes across `valid_subs`!
-                from Core.parallel_inference import apply_stage1_parallel_eligibility_vetoes
+                    par_key = (s_final, norm(cn_final), norm(plr_final))
+                    if par_key in parallels_map and parallels_map[par_key]:
+                        valid_subs = list(parallels_map[par_key])
+                    else:
+                        par_rows = cat_r.get_parallels_by_set_card(
+                            s_final,
+                            cn_final,
+                            design_family_root=str(matched_cat.get("Design_Family_Root") or "") or None,
+                            excluded_identities=excluded_identities,
+                        )
+                        m_nplr = str(matched_cat.get("norm_player") or norm(plr_final))
+                        par_rows = [
+                            pr for pr in par_rows
+                            if not m_nplr or not pr.get("norm_player") or m_nplr in pr["norm_player"] or pr["norm_player"] in m_nplr
+                        ] or par_rows
+                        valid_subs = list(
+                            dict.fromkeys([str(r.get("Subset") or "").strip() for r in par_rows if str(r.get("Subset") or "").strip()])
+                        ) or [str(matched_cat.get("Subset") or "Base")]
+                        for pr in par_rows:
+                            p_sub = str(pr.get("Subset") or "").strip()
+                            p_run = format_print_run(pr.get("Print_Run") or "")
+                            if p_sub and p_run:
+                                cat_pr_map[p_sub] = p_run
 
-                s1_cs = apply_stage1_parallel_eligibility_vetoes(
-                    valid_subs,
-                    set_name=s_final,
-                    card_number=cn_final,
-                    stamped_serial=local_serial or None,
-                    print_run_map=kwargs.get("print_run_map"),
-                    front_ocr_text=front_lines_local,
-                    back_ocr_text=back_lines_local,
-                    scan_cmp=local_cmp,
-                    inner_back_rgb=back_rgb_tight,
-                    card_attributes=attr_final,
-                    ocr_fn=_run_rapidocr_lines,
-                )
-                eligible_cs_subs = list(s1_cs.get("eligible_subsets") or valid_subs)
-                target_sub_k = canonical_subset_key(det_sub, s_final)
-                chosen_sub = next(
-                    (vs for vs in eligible_cs_subs if canonical_subset_key(vs, s_final) == target_sub_k),
-                    None,
-                )
-                if chosen_sub is None and suggs:
-                    for sg in suggs:
-                        sg_k = canonical_subset_key(sg["name"], s_final)
-                        hit_sg = next((vs for vs in eligible_cs_subs if canonical_subset_key(vs, s_final) == sg_k), None)
-                        if hit_sg is not None:
-                            chosen_sub = hit_sg
-                            break
-                if chosen_sub is None:
-                    chosen_sub = next(
-                        (vs for vs in eligible_cs_subs if subset_matches_truncated_prefix(det_sub, vs, s_final)),
-                        eligible_cs_subs[0],
+                    valid_subs, chosen_sub = _finalize_matched_subsets(
+                        s_final, cn_final, plr_final, attr_final, valid_subs, str(matched_cat.get("Subset") or "Base"), cat_pr_map
                     )
+            except Exception:
+                pass
 
         # Enforce strict unnumbered rule: NEVER populate Print_Run if no serial was read locally and CardSight didn't report an explicit serial
         if not local_serial and canonical_subset_key(chosen_sub, s_final) == "BASE":

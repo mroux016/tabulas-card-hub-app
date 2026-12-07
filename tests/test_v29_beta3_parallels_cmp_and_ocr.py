@@ -1108,3 +1108,180 @@ def test_two_pass_copy_stacker_stage0_orientation_and_post_stage2_consolidation(
     # Re-running consolidation is idempotent (`consolidated_stacks == 0`)
     idem = consolidate_post_stage2_copy_stacks(b_dir)
     assert idem["ok"] is True and idem["consolidated_stacks"] == 0
+
+
+# ==============================================================================
+# 10. Dual CardSight Call Shapes (Legacy Positional vs Omitted Args + catalog_mmap)
+#     & Non-Masking `_call_with_supported_kwargs`
+# ==============================================================================
+def test_cardsight_legacy_positional_and_omitted_args_catalog_mmap_and_kwarg_helper(
+    tmp_path: Path,
+    isolated_sandbox_env: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from Core.batch_processor import _call_with_supported_kwargs
+
+    db_p = tmp_path / "quota_compat.sqlite3"
+    secret_vault.set_secret("CARDSIGHT_API_KEY", str(uuid.uuid4()))
+
+    # Seed `%TEMP%` Master_Checklist.csv so `catalog_mmap` resolves checklist + parallels when omitted
+    data_dir = isolated_sandbox_env / "Data"
+    data_dir.mkdir(parents=True, exist_ok=True)
+    chk_csv = data_dir / "Master_Checklist.csv"
+    with chk_csv.open("w", encoding="utf-8", newline="") as f_csv:
+        w = csv.DictWriter(
+            f_csv,
+            fieldnames=["Set", "Subset", "Card Number", "Player", "Team", "Print Run", "Attributes"],
+        )
+        w.writeheader()
+        w.writerow({
+            "Set": "2026 Topps Chrome",
+            "Subset": "Base",
+            "Card Number": "101",
+            "Player": "Shohei Ohtani",
+            "Team": "Los Angeles Dodgers",
+            "Print Run": "",
+            "Attributes": "",
+        })
+        w.writerow({
+            "Set": "2026 Topps Chrome",
+            "Subset": "Prism Refractor",
+            "Card Number": "101",
+            "Player": "Shohei Ohtani",
+            "Team": "Los Angeles Dodgers",
+            "Print Run": "",
+            "Attributes": "",
+        })
+        w.writerow({
+            "Set": "2026 Topps Chrome",
+            "Subset": "Purple Refractor",
+            "Card Number": "101",
+            "Player": "Shohei Ohtani",
+            "Team": "Los Angeles Dodgers",
+            "Print Run": "250",
+            "Attributes": "",
+        })
+    ensure_shared_catalog(checklist_path=chk_csv, force_rebuild=True)
+
+    root_df = pd.DataFrame(
+        [
+            {
+                "Set": "2026 Topps Chrome",
+                "Subset": "Base",
+                "Card Number": "101",
+                "Player": "Shohei Ohtani",
+                "Team": "Los Angeles Dodgers",
+                "Print Run": "",
+                "Attributes": "",
+            }
+        ]
+    )
+    parallels_map = {
+        ("2026 Topps Chrome", "101", vg.norm("Shohei Ohtani")): ["Base", "Prism Refractor"],
+    }
+
+    tl_front_pil = Image.fromarray(_wrap_in_toploader_pvc(_make_card_rgb(border_rgb=(235, 235, 238))))
+    raw_front_pil = Image.fromarray(_make_card_rgb(border_rgb=(235, 235, 238)))
+    back_pil = Image.fromarray(_make_back_rgb())
+
+    cs_payload = {
+        "detections": [
+            {
+                "confidence": 0.95,
+                "card": {
+                    "id": "cs_2026_tc_101",
+                    "releaseYear": "2026",
+                    "releaseName": "Topps Chrome",
+                    "setName": "Base Set",
+                    "number": "101",
+                    "name": "Shohei Ohtani",
+                    "team": "Los Angeles Dodgers",
+                    "parallel": "Base",
+                    "parallelSuggestions": [
+                        {"name": "Prism Refractor", "confidence": 0.80},
+                    ],
+                },
+            }
+        ]
+    }
+
+    class _MockResp:
+        status_code = 200
+        content = b"{}"
+
+        def json(self) -> dict[str, Any]:
+            return cs_payload
+
+    posted_edges: list[float] = []
+
+    def _mock_post(url: str, headers: dict[str, str], files: dict[str, Any], timeout: int = 15) -> _MockResp:
+        raw_bytes = files["image"][1].read()
+        up_arr = np.asarray(Image.open(io.BytesIO(raw_bytes)).convert("RGB"), dtype=np.uint8)
+        posted_edges.append(float(np.mean(up_arr[:6, :, 2].astype(np.float32) - up_arr[:6, :, 0].astype(np.float32))))
+        return _MockResp()
+
+    monkeypatch.setattr(requests, "post", _mock_post)
+    monkeypatch.setattr(
+        vg,
+        "extract_back_ocr_and_orient",
+        lambda *_a, **_kw: (back_pil, {"full_lines": ["#101", "SHOHEI OHTANI", "PRISM"]}),
+    )
+
+    # Pattern A: Full 7-positional-arg legacy pipeline call `(front_img, front_box, root_df, parallels_map, locked_set, skip_reason_out, excluded_identities)`
+    skip_box_legacy: dict[str, str] = {}
+    res_legacy = vg.identify_card_with_cardsight_fallback(
+        raw_front_pil,
+        (8, 8, 292, 412),
+        root_df,
+        parallels_map,
+        "2026 Topps Chrome",
+        skip_box_legacy,
+        [],
+        db_path=db_p,
+    )
+    assert res_legacy is not None and res_legacy["ok"] is True and res_legacy["matched"] is True
+    assert res_legacy["catalog_matched"] is True
+    assert res_legacy["Set"] == "2026 Topps Chrome"
+    assert res_legacy["Card_Number"] == "101"
+    assert res_legacy["Player"] == "Shohei Ohtani"
+    assert "Prism Refractor" in res_legacy["valid_subsets"]
+
+    # Pattern B: On-demand API call omitting `front_box`, `checklist_df`, `root_df`, and `parallels_map`
+    # -> must auto-crop PVC toploader via `locate_inner_card_in_toploader` AND snap via `catalog_mmap`!
+    res_omitted = vg.identify_card_with_cardsight_fallback(
+        tl_front_pil,
+        back_img=back_pil,
+        db_path=db_p,
+    )
+    assert res_omitted is not None and res_omitted["ok"] is True and res_omitted["matched"] is True
+    assert res_omitted["catalog_matched"] is True
+    assert res_omitted["Set"] == "2026 Topps Chrome"
+    assert res_omitted["Card_Number"] == "101"
+    assert res_omitted["Player"] == "Shohei Ohtani"
+    assert res_omitted["Subset_Parallel"] == "Prism Refractor"
+    assert "Prism Refractor" in res_omitted["valid_subsets"]
+    assert posted_edges[-1] < 15.0  # PVC blue rim auto-cropped when `front_box` omitted!
+
+    # Pattern C: Positional `(front_img, back_pil)` call shape
+    res_pos_back = vg.identify_card_with_cardsight_fallback(tl_front_pil, back_pil, db_path=db_p)
+    assert res_pos_back is not None and res_pos_back["ok"] is True and res_pos_back["catalog_matched"] is True
+    assert res_pos_back["Subset_Parallel"] == "Prism Refractor"
+
+    # Pattern D: `_call_with_supported_kwargs` filters extra kwargs AND never masks missing positional args!
+    def _sample_fn(a: int, b: int, *, flag: bool = False) -> tuple[int, int, bool]:
+        return (a, b, flag)
+
+    assert _call_with_supported_kwargs(_sample_fn, 1, 2, flag=True, unsupported_kw="ignored") == (1, 2, True)
+
+    with pytest.raises(TypeError, match=r"missing 1 required positional argument: 'b'"):
+        _call_with_supported_kwargs(_sample_fn, 1, unsupported_kw="must_not_mask_error")
+
+    invocations = {"count": 0}
+
+    def _raises_internal_type_error(x: int) -> None:
+        invocations["count"] += 1
+        raise TypeError("internal_type_error_inside_body")
+
+    with pytest.raises(TypeError, match="internal_type_error_inside_body"):
+        _call_with_supported_kwargs(_raises_internal_type_error, 42, unsupported_kw="ignored")
+    assert invocations["count"] == 1
