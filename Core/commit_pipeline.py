@@ -557,7 +557,7 @@ def run_phase2_from_manifest(
         if isinstance(b_spec.get("geom_manifest"), dict):
             merged_geom.update(b_spec["geom_manifest"])
 
-        if move_images and b_name:
+        if move_images and b_name and not bool(b_spec.get("skip_archive", False)):
             man_p = b_dir / "Batch_Inventory_Manifest.csv"
             batch_df = pd.DataFrame()
             if man_p.is_file():
@@ -746,11 +746,75 @@ def _spawn_phase2_worker(manifest_path: Path, paths: dict[str, Path]) -> int:
     return int(getattr(proc, "pid", 0) or 0)
 
 
+def _classify_manifest_rows_for_commit(
+    bdf: pd.DataFrame,
+    items_meta: Optional[dict[str, Any]] = None,
+) -> dict[str, Any]:
+    """
+    Splits a batch manifest DataFrame into:
+      - `unknown_indices`: Unknown_Card / empty or 'Unknown Set' / 'Unknown Player' rows (HARD-BLOCKED from Inventory.csv)
+      - `unconfirmed_indices`: non-unknown rows flagged `Needs_Review == True`
+      - `ready_indices`: non-unknown rows with `Needs_Review != True`
+    """
+    from Core.review_api_helpers import is_unknown_or_unmatched_card_row
+
+    meta_map = items_meta if isinstance(items_meta, dict) else {}
+    unknown_idx: list[Any] = []
+    unconfirmed_idx: list[Any] = []
+    ready_idx: list[Any] = []
+
+    for r_i, r_ser in bdf.iterrows():
+        r_d = r_ser.to_dict()
+        sk = str(r_d.get("SKU") or "").strip()
+        m_e = meta_map.get(sk) or meta_map.get(sk.upper())
+        if is_unknown_or_unmatched_card_row(r_d, m_e):
+            unknown_idx.append(r_i)
+        elif str(r_d.get("Needs_Review") or "").strip().lower() == "true":
+            unconfirmed_idx.append(r_i)
+        else:
+            ready_idx.append(r_i)
+
+    return {
+        "unknown_indices": unknown_idx,
+        "unconfirmed_indices": unconfirmed_idx,
+        "ready_indices": ready_idx,
+        "unknown_count": len(unknown_idx),
+        "unconfirmed_count": len(unconfirmed_idx),
+        "holdout_count": len(unknown_idx) + len(unconfirmed_idx),
+        "ready_count": len(ready_idx),
+    }
+
+
+def _cleanup_committed_parked_files(bdir: Path, committed_skus: set[str]) -> None:
+    """Remove preview `.webp` and leftover sidecar files for SKUs committed out of `_Parked_Unknowns`."""
+    if not committed_skus:
+        return
+    sk_ups = {str(s).strip().upper() for s in committed_skus if str(s or "").strip()}
+    if not sk_ups:
+        return
+    for scan_d in (bdir, bdir / "_previews", bdir / "_raw_originals"):
+        if not scan_d.is_dir():
+            continue
+        for fp in list(scan_d.iterdir()):
+            if not fp.is_file():
+                continue
+            fn_up = fp.name.upper()
+            for sku_u in sk_ups:
+                if f"_[{sku_u}]_" in fn_up or fn_up.startswith(f"{sku_u}_") or f"_{sku_u}_" in fn_up:
+                    try:
+                        fp.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                    break
+
+
 def commit_batches(
     batch_names: list[str] | tuple[str, ...] | str,
     move_images: bool = True,
     wait_phase2: bool = False,
     recalculate_sales_strategy: bool = True,
+    auto_park_holdouts: bool = False,
+    commit_ready_only: bool = False,
     log_cb: Optional[Callable[[str], None]] = None,
     progress_cb: Optional[Callable[[int, int, dict], None]] = None,
 ) -> dict:
@@ -842,6 +906,141 @@ def commit_batches(
             "missing_batches": missing_batches,
         }
 
+    # --- PHASE 1 STEP 1B: Hard Unknown-Set Guard, Auto-Park Holdouts & Partial `_Parked_Unknowns` ---
+    from Core.review_api_helpers import (
+        PARKED_UNKNOWNS_BATCH_NAME,
+        park_batch_cards,
+        read_manifest_csv_rows,
+        save_batch_items_metadata,
+        write_manifest_csv_rows,
+    )
+
+    total_parked_cards = 0
+    parked_skus_out: list[str] = []
+    remaining_parked_cnt = 0
+
+    # Pre-check normal batches for hard-blocked Unknown Set rows when neither auto_park_holdouts nor commit_ready_only is set
+    if not auto_park_holdouts and not commit_ready_only:
+        tot_unknown_norm = 0
+        tot_unconf_norm = 0
+        tot_ready_norm = 0
+        for bn_chk, bdir_chk, bdf_chk in valid_batches:
+            if bn_chk == PARKED_UNKNOWNS_BATCH_NAME:
+                continue
+            cls_chk = _classify_manifest_rows_for_commit(bdf_chk, _load_json_dict(bdir_chk / "batch_items_metadata.json"))
+            tot_unknown_norm += int(cls_chk["unknown_count"])
+            tot_unconf_norm += int(cls_chk["unconfirmed_count"])
+            tot_ready_norm += int(cls_chk["ready_count"])
+        if tot_unknown_norm > 0:
+            tot_hold_norm = tot_unknown_norm + tot_unconf_norm
+            return {
+                "success": False,
+                "error_code": "contains_unknown_cards",
+                "has_holdouts": True,
+                "unknown_count": tot_unknown_norm,
+                "unconfirmed_count": tot_unconf_norm,
+                "holdout_count": tot_hold_norm,
+                "ready_count": tot_ready_norm,
+                "error": (
+                    f"Cannot commit {tot_unknown_norm} Unknown Set/Card row(s) into Inventory. "
+                    f"Use 'Commit Ready & Park Holdouts' to park them safely in {PARKED_UNKNOWNS_BATCH_NAME} first."
+                ),
+                "locked_batches": [],
+            }
+
+    # Prepare effective batch slices: (bn, bdir, bdf_to_commit, is_parked_partial, remaining_parked_df)
+    effective_batches: list[tuple[str, Path, pd.DataFrame, bool, Optional[pd.DataFrame]]] = []
+    for bn, bdir, bdf in valid_batches:
+        if bn == PARKED_UNKNOWNS_BATCH_NAME:
+            cls_p = _classify_manifest_rows_for_commit(bdf, _load_json_dict(bdir / "batch_items_metadata.json"))
+            ready_idx_p = cls_p["ready_indices"]
+            if not ready_idx_p:
+                remaining_parked_cnt = len(bdf)
+                if len(valid_batches) == 1:
+                    return {
+                        "success": False,
+                        "error_code": "no_ready_parked_cards",
+                        "remaining_parked": remaining_parked_cnt,
+                        "error": (
+                            f"No confirmed, identified cards in {PARKED_UNKNOWNS_BATCH_NAME} are ready to commit yet "
+                            f"({remaining_parked_cnt} still unknown or flagged for review)."
+                        ),
+                        "locked_batches": [],
+                    }
+                continue
+            ready_df_p = bdf.loc[ready_idx_p].copy()
+            rem_idx_p = cls_p["unknown_indices"] + cls_p["unconfirmed_indices"]
+            rem_df_p = bdf.loc[rem_idx_p].copy() if rem_idx_p else pd.DataFrame(columns=bdf.columns)
+            remaining_parked_cnt = len(rem_df_p)
+            effective_batches.append((bn, bdir, ready_df_p, True, rem_df_p))
+            continue
+
+        if auto_park_holdouts or commit_ready_only:
+            cls_n = _classify_manifest_rows_for_commit(bdf, _load_json_dict(bdir / "batch_items_metadata.json"))
+            if cls_n["holdout_count"] > 0:
+                p_st, p_res = park_batch_cards(
+                    paths["batches_dir"],
+                    bn,
+                    park_all_unknowns=True,
+                    park_all_unconfirmed=True,
+                    note="Auto-parked during batch commit",
+                )
+                if p_st != 200 or not p_res.get("success"):
+                    return {
+                        "success": False,
+                        "error": p_res.get("error") or f"Failed auto-parking holdout cards from '{bn}'.",
+                        "locked_batches": p_res.get("locked_batches") or [],
+                    }
+                total_parked_cards += int(p_res.get("parked_count") or 0)
+                parked_skus_out.extend(list(p_res.get("parked_skus") or []))
+                remaining_parked_cnt = int(p_res.get("parked_total_count") or remaining_parked_cnt)
+                man_p_reload = bdir / "Batch_Inventory_Manifest.csv"
+                if not bdir.is_dir() or not man_p_reload.is_file():
+                    continue
+                try:
+                    bdf = pd.read_csv(man_p_reload, dtype=str, keep_default_na=False)
+                except Exception:
+                    continue
+                if bdf.empty:
+                    continue
+
+        effective_batches.append((bn, bdir, bdf, False, None))
+
+    if not effective_batches:
+        if total_parked_cards > 0:
+            return {
+                "success": True,
+                "batch_names": [],
+                "committed_batches": 0,
+                "committed_cards": 0,
+                "parked_cards": total_parked_cards,
+                "parked_skus": parked_skus_out,
+                "remaining_parked": remaining_parked_cnt,
+                "skipped_duplicate_skus": 0,
+                "moved_images": 0,
+                "skus": [],
+                "commit_ids": [],
+                "locked_batches": [],
+                "phase2_detached": False,
+                "phase2_pid": 0,
+                "phase2_manifest": "",
+                "archived": False,
+                "archived_scans": False,
+                "archived_batch": False,
+                "archive_paths": {},
+                "archive_warning": "",
+                "prototypes_recorded": 0,
+                "sales_strategy_recalculated": False,
+                "sales_strategy_summary": {},
+            }
+        return {
+            "success": False,
+            "error": "No committable ready cards remained after filtering holdouts.",
+            "locked_batches": [],
+            "parked_cards": total_parked_cards,
+            "remaining_parked": remaining_parked_cnt,
+        }
+
     # Snapshot existing Inventory SKUs & Source_Batch map for idempotency & collision avoidance
     prev_inv_df = _db.load_inventory_df()
     existing_skus: set[str] = set()
@@ -860,7 +1059,7 @@ def commit_batches(
                 max_sku_num = max(max_sku_num, int(s_v))
 
     today_str = datetime.now().strftime("%Y-%m-%d")
-    total_est = sum(len(bdf) for _, _, bdf in valid_batches)
+    total_est = sum(len(bdf) for _, _, bdf, _, _ in effective_batches)
     global_pos = 0
 
     all_new_rows: list[dict] = []
@@ -871,7 +1070,7 @@ def commit_batches(
     committed_batch_names: list[str] = []
     batch_commit_records: list[dict[str, Any]] = []
 
-    for bn, bdir, bdf in valid_batches:
+    for bn, bdir, bdf, is_parked_partial, rem_parked_df in effective_batches:
         items_meta = _load_json_dict(bdir / "batch_items_metadata.json")
         geom_manifest = _db._load_batch_geometry_manifest(bdir)
         ingest_report = _db._load_batch_ingest_report(bdir)
@@ -883,19 +1082,25 @@ def commit_batches(
         batch_final_skus: set[str] = set(already_committed_in_batch)
 
         if log_cb:
-            log_cb(f"📂 Phase 1 committing batch '{bn}' ({len(bdf):,} row(s), move_images={move_images})...")
+            mode_tag = " [partial parked commit]" if is_parked_partial else ""
+            log_cb(f"📂 Phase 1 committing batch '{bn}'{mode_tag} ({len(bdf):,} row(s), move_images={move_images})...")
 
         for _, r_ser in bdf.iterrows():
             global_pos += 1
             r = r_ser.to_dict()
             orig_sku_s = str(r.get("SKU") or "").strip()
+            eff_source_batch = (
+                str(r.get("Original_Batch") or "").strip() or bn
+                if is_parked_partial
+                else bn
+            )
 
             # Idempotent duplicate-SKU protection
             if orig_sku_s:
                 if orig_sku_s in already_committed_in_batch or orig_sku_s in seen_in_this_batch:
                     skipped_duplicate_skus += 1
                     continue
-                if orig_sku_s in existing_skus and inv_source_by_sku.get(orig_sku_s, "") == bn:
+                if orig_sku_s in existing_skus and inv_source_by_sku.get(orig_sku_s, "") in (bn, eff_source_batch):
                     batch_final_skus.add(orig_sku_s)
                     skipped_duplicate_skus += 1
                     continue
@@ -1005,7 +1210,7 @@ def commit_batches(
                 "Print Label": print_lbl,
                 "Label_Printed": "True" if print_lbl == "No" else "False",
                 "Needs_Review": str(r.get("Needs_Review") or "False").strip() or "False",
-                "Source_Batch": bn,
+                "Source_Batch": eff_source_batch,
                 "Date_Added": today_str,
                 "Front_File": final_files["Front_File"],
                 "Back_File": final_files["Back_File"],
@@ -1065,13 +1270,15 @@ def commit_batches(
         batch_commit_records.append({
             "batch_name": bn,
             "batch_dir": bdir,
+            "is_parked_partial": is_parked_partial,
+            "remaining_parked_df": rem_parked_df,
             "items_meta": items_meta,
             "geom_manifest": geom_manifest,
             "final_skus": batch_final_skus,
             "new_rows": batch_new_rows,
             "new_rows_count": len(batch_new_rows),
             "proto_candidates": batch_proto_candidates,
-            "source_scan_dirs": [str(p) for p in src_scan_dirs],
+            "source_scan_dirs": [] if is_parked_partial else [str(p) for p in src_scan_dirs],
         })
 
     # --- PHASE 1 STEP 2: Single Atomic Append + Single Copy_Number Sync ---
@@ -1103,8 +1310,71 @@ def commit_batches(
                 _db.save_inventory_df(synced_df)
 
     # Persist `.committed_skus.json`, clear `pending_rename`, and stamp `_COMMITTED.lock` immediately
+    # (For `_Parked_Unknowns` partial commit: rewrite manifest with remaining parked rows & NEVER stamp `_COMMITTED.lock`,
+    #  or cleanly remove `_Parked_Unknowns` once 0 cards remain!)
     for rec in batch_commit_records:
         bdir = rec["batch_dir"]
+        is_parked_rec = bool(rec.get("is_parked_partial", False))
+        if is_parked_rec:
+            rem_df_rec = rec.get("remaining_parked_df")
+            committed_skus_rec = {
+                str(nr.get("SKU") or "").strip()
+                for nr in (rec.get("new_rows") or [])
+                if str(nr.get("SKU") or "").strip()
+            }
+            _cleanup_committed_parked_files(bdir, committed_skus_rec)
+            if isinstance(rem_df_rec, pd.DataFrame) and not rem_df_rec.empty:
+                remaining_parked_cnt = len(rem_df_rec)
+                rem_skus_up = {
+                    str(s).strip().upper()
+                    for s in rem_df_rec["SKU"].astype(str).tolist()
+                    if str(s or "").strip()
+                }
+                man_p_parked = bdir / "Batch_Inventory_Manifest.csv"
+                orig_fields_p, _ = read_manifest_csv_rows(man_p_parked) if man_p_parked.is_file() else (list(rem_df_rec.columns), [])
+                out_fields_p = list(orig_fields_p) or list(rem_df_rec.columns)
+                for col_p in rem_df_rec.columns:
+                    if col_p not in out_fields_p:
+                        out_fields_p.append(col_p)
+                write_manifest_csv_rows(man_p_parked, out_fields_p, rem_df_rec.to_dict(orient="records"))
+
+                rem_meta_p = {
+                    k: v
+                    for k, v in (rec.get("items_meta") or {}).items()
+                    if str(k).strip().upper() in rem_skus_up
+                }
+                save_batch_items_metadata(bdir, rem_meta_p)
+
+                gm_p = bdir / "batch_geometry_manifest.json"
+                if gm_p.is_file() and isinstance(rec.get("geom_manifest"), dict):
+                    rem_gm = {
+                        k: v
+                        for k, v in rec["geom_manifest"].items()
+                        if str(k).strip().upper() in rem_skus_up
+                    }
+                    try:
+                        _cfg.atomic_write_text(gm_p, json.dumps(rem_gm, indent=2), encoding="utf-8")
+                    except Exception:
+                        pass
+
+                try:
+                    from Core.copy_stacker import recompute_batch_copy_stacks
+
+                    recompute_batch_copy_stacks(
+                        PARKED_UNKNOWNS_BATCH_NAME,
+                        respect_detached=True,
+                        batch_dir=bdir,
+                    )
+                except Exception:
+                    pass
+            else:
+                remaining_parked_cnt = 0
+                try:
+                    shutil.rmtree(bdir, ignore_errors=True)
+                except Exception:
+                    pass
+            continue
+
         try:
             _save_committed_skus(bdir, rec["final_skus"])
         except Exception:
@@ -1256,6 +1526,7 @@ def commit_batches(
             "batch_name": bn,
             "commit_id": rec_commit_id,
             "batch_dir": str(bdir),
+            "skip_archive": bool(rec.get("is_parked_partial", False)),
             "source_scan_dirs": rec["source_scan_dirs"],
             "proto_items": proto_items,
             "geom_manifest": rec["geom_manifest"],
@@ -1300,6 +1571,9 @@ def commit_batches(
         "batch_names": committed_batch_names,
         "committed_batches": len(committed_batch_names),
         "committed_cards": len(all_new_rows),
+        "parked_cards": total_parked_cards,
+        "parked_skus": parked_skus_out,
+        "remaining_parked": remaining_parked_cnt,
         "skipped_duplicate_skus": skipped_duplicate_skus,
         "moved_images": moved_images_tot,
         "skus": [str(r.get("SKU") or "") for r in all_new_rows],

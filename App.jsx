@@ -1,7 +1,7 @@
 // @ts-nocheck
 const { useState, useEffect, useMemo, useRef, useCallback, memo } = React;
 
-const APP_VERSION = "0.29.0-beta.4";
+const APP_VERSION = "0.29.0-beta.5";
 
 // Optional Mobile Companion Bearer Token auto-attach for non-loopback Tailscale/LAN sessions
 if (typeof window !== 'undefined' && typeof window.fetch === 'function' && !window.__tabulasBearerFetchInstalled) {
@@ -1341,6 +1341,10 @@ function playCloudflareAlertChime() {
 function sortBatchesStatically(list) {
   if (!Array.isArray(list)) return [];
   return [...list].sort((a, b) => {
+    const aParked = (a?.batchName === '_Parked_Unknowns' || Boolean(a?.isParkedBatch)) ? 1 : 0;
+    const bParked = (b?.batchName === '_Parked_Unknowns' || Boolean(b?.isParkedBatch)) ? 1 : 0;
+    if (aParked !== bParked) return aParked - bParked;
+
     const qaRaw = a && a.queue_order !== undefined && a.queue_order !== null && a.queue_order !== '' ? Number(a.queue_order) : Number.MAX_SAFE_INTEGER;
     const qbRaw = b && b.queue_order !== undefined && b.queue_order !== null && b.queue_order !== '' ? Number(b.queue_order) : Number.MAX_SAFE_INTEGER;
     const qa = Number.isFinite(qaRaw) ? qaRaw : Number.MAX_SAFE_INTEGER;
@@ -3440,6 +3444,9 @@ function Step1BToolbar({
   setConfirmDeleteBatchSkus,
   activeViewCards,
   executeDeleteBatchCards,
+  executeParkBatchCards,
+  parkBusy,
+  onReviewHoldoutsFirst,
   executeRedetectParallels,
   executeRestackBatch,
   restackBusy,
@@ -3475,6 +3482,15 @@ function Step1BToolbar({
     .filter((b) => commitTargetBatchNames.includes(b.batchName))
     .some((b) => Boolean(b.isLockedByScanIngest));
   const isCurrentLocked = Boolean(currentBatchObj?.isLockedByScanIngest);
+  const isCurrentParkedBatch = !isAllBatchesView && (currentBatchObj?.batchName === '_Parked_Unknowns' || Boolean(currentBatchObj?.isParkedBatch));
+  const activeUnknownCount = isAllBatchesView
+    ? sortedBatches
+        .filter((b) => b.batchName !== '_Parked_Unknowns' && !b.isParkedBatch)
+        .reduce((acc, b) => acc + Number(b.unknownCount || 0), 0)
+    : Math.max(
+        Number(currentBatchObj?.unknownCount || 0),
+        (activeViewCards || []).filter((c) => isUnknownBatchCard(c)).length
+      );
 
   const reprocessTargetBatches = isAllBatchesView
     ? sortedBatches.filter((b) => b?.batchName && !b.isLockedByScanIngest).map((b) => b.batchName)
@@ -3603,6 +3619,48 @@ function Step1BToolbar({
           className="px-3 py-1.5 rounded-xl bg-amber-600 hover:bg-amber-500 text-white font-bold text-xs animate-pulse"
         >
           💾 Apply Edits &amp; Rename ({dirtyEditCount})
+        </button>
+      )}
+      {batchSelectedSkus.length > 0 && !isCurrentParkedBatch && typeof executeParkBatchCards === 'function' && (
+        <button
+          type="button"
+          disabled={Boolean(parkBusy) || isCurrentLocked}
+          onClick={() => {
+            const byB = {};
+            batchSelectedSkus.forEach((sk) => {
+              const cObj = (activeViewCards || []).find((x) => x.SKU === sk);
+              const bn = cObj?._BatchName || currentBatchObj?.batchName || '';
+              if (bn && bn !== '_Parked_Unknowns') {
+                if (!byB[bn]) byB[bn] = [];
+                byB[bn].push(sk);
+              }
+            });
+            Object.entries(byB).forEach(([bn, sks]) => {
+              executeParkBatchCards({ batchName: bn, skus: sks, note: 'Missing TCDB Set' });
+            });
+          }}
+          title="Move selected card(s) safely into the persistent _Parked_Unknowns holding batch while preserving their exact 7-digit SKUs"
+          className="px-2.5 py-1.5 rounded-xl bg-amber-950/90 hover:bg-amber-800/90 disabled:opacity-50 border border-amber-500/80 text-amber-200 font-bold text-xs"
+        >
+          {parkBusy ? '⏳ Parking...' : `🅿️ Park Selected (${batchSelectedSkus.length})`}
+        </button>
+      )}
+      {!isCurrentParkedBatch && !isAllBatchesView && activeUnknownCount > 0 && typeof executeParkBatchCards === 'function' && (
+        <button
+          type="button"
+          disabled={Boolean(parkBusy) || isCurrentLocked}
+          onClick={() => {
+            if (!currentBatchObj?.batchName) return;
+            executeParkBatchCards({
+              batchName: currentBatchObj.batchName,
+              parkAllUnknowns: true,
+              note: 'Missing TCDB Set',
+            });
+          }}
+          title="Park all Unknown / missing-set cards in this batch into _Parked_Unknowns so the remaining cards can be committed immediately"
+          className="px-2.5 py-1.5 rounded-xl bg-amber-700/90 hover:bg-amber-600 disabled:opacity-50 border border-amber-400/80 text-white font-bold text-xs shadow-sm"
+        >
+          {parkBusy ? '⏳ Parking...' : `🅿️ Park Unknowns (${activeUnknownCount})`}
         </button>
       )}
       {batchSelectedSkus.length > 0 && (
@@ -3853,6 +3911,7 @@ function Step1BToolbar({
           refreshAllHubData={refreshAllHubData}
           loadBatchesFromDisk={loadBatchesFromDisk}
           activeBatchName={activeBatchName}
+          onReviewHoldoutsFirst={onReviewHoldoutsFirst}
           pushNotification={pushNotification}
           skin={skin}
         />
@@ -4323,6 +4382,7 @@ function GuidedReviewCardItem({
   onInputGradingInfo,
   onDeleteOne,
   onDeleteMultifeed,
+  onParkOne = null,
   onReprocessOne,
   onOpenDeepDive,
   stackInfo = null,
@@ -4352,6 +4412,9 @@ function GuidedReviewCardItem({
   const [confirmRemove, setConfirmRemove] = useState(false);
   const [deletingOne, setDeletingOne] = useState(false);
   const [deletingMultifeed, setDeletingMultifeed] = useState(false);
+  const [showParkPrompt, setShowParkPrompt] = useState(false);
+  const [parkNoteInput, setParkNoteInput] = useState('');
+  const [parkingOne, setParkingOne] = useState(false);
   const [reviewTouched, setReviewTouched] = useState(false);
   const [imgBust, setImgBust] = useState(0);
   const [stackDrawerOpen, setStackDrawerOpen] = useState(false);
@@ -4636,6 +4699,22 @@ function GuidedReviewCardItem({
               ❓ Unknown Set / Card
             </span>
           )}
+          {String(card.Original_Batch || '').trim() && (
+            <span
+              title={`Parked from batch '${card.Original_Batch}'${card.Parked_At ? ` on ${card.Parked_At}` : ''}`}
+              className="px-2 py-0.5 rounded-lg bg-slate-900/95 border border-sky-600/65 text-sky-200 text-[10px] font-mono font-semibold"
+            >
+              📂 From: {card.Original_Batch}
+            </span>
+          )}
+          {String(card.Parked_Note || '').trim() && (
+            <span
+              title="Parked Holdout Note"
+              className="px-2 py-0.5 rounded-lg bg-amber-950/85 border border-amber-600/65 text-amber-200 text-[10px] font-semibold"
+            >
+              📝 {card.Parked_Note}
+            </span>
+          )}
           {isUnknownCardRow && onCardSightIdentify && (
             <button
               type="button"
@@ -4744,6 +4823,84 @@ function GuidedReviewCardItem({
             >
               🏆 Input Grading Info
             </button>
+          )}
+          {onParkOne && effectiveBatchName !== '_Parked_Unknowns' && (
+            showParkPrompt ? (
+              <span className="inline-flex items-center gap-1 bg-amber-950/95 border border-amber-500/80 rounded-lg px-1.5 py-0.5">
+                <input
+                  type="text"
+                  value={parkNoteInput}
+                  onChange={(e) => setParkNoteInput(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault();
+                      setParkingOne(true);
+                      Promise.resolve(
+                        onParkOne(card, {
+                          note: parkNoteInput.trim(),
+                          applyToStack: shouldApplyToStack,
+                        })
+                      ).finally(() => {
+                        setParkingOne(false);
+                        setShowParkPrompt(false);
+                      });
+                    } else if (e.key === 'Escape') {
+                      setShowParkPrompt(false);
+                    }
+                  }}
+                  placeholder="Missing TCDB Set"
+                  className="w-32 bg-slate-950 border border-amber-600/70 rounded px-1.5 py-0.5 text-[10px] text-amber-100 placeholder-slate-500 focus:outline-none"
+                  autoFocus
+                />
+                <button
+                  type="button"
+                  disabled={parkingOne}
+                  onClick={() => {
+                    setParkingOne(true);
+                    Promise.resolve(
+                      onParkOne(card, {
+                        note: parkNoteInput.trim(),
+                        applyToStack: shouldApplyToStack,
+                      })
+                    ).finally(() => {
+                      setParkingOne(false);
+                      setShowParkPrompt(false);
+                    });
+                  }}
+                  className="px-1.5 py-0.5 rounded bg-amber-600 hover:bg-amber-500 text-white text-[10px] font-bold disabled:opacity-50"
+                >
+                  {parkingOne ? '...' : (shouldApplyToStack ? `🅿️ Park ×${effectiveStackCount}` : '🅿️ Park')}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setShowParkPrompt(false)}
+                  className="px-1 py-0.5 rounded bg-slate-800 text-slate-300 text-[10px]"
+                >
+                  ✖
+                </button>
+              </span>
+            ) : (
+              <button
+                type="button"
+                disabled={parkingOne}
+                onClick={() => {
+                  setParkNoteInput(isUnknownCardRow ? 'Missing TCDB Set' : '');
+                  setShowParkPrompt(true);
+                }}
+                title={
+                  shouldApplyToStack
+                    ? `Park all ${effectiveStackCount} cards in this stack into _Parked_Unknowns so you can commit the rest of the batch`
+                    : 'Park this card into _Parked_Unknowns while keeping its exact 7-digit SKU'
+                }
+                className={`px-2 py-0.5 rounded-lg border text-[10.5px] font-bold disabled:opacity-50 ${
+                  isUnknownCardRow
+                    ? 'bg-amber-600 hover:bg-amber-500 border-amber-400 text-white shadow-sm'
+                    : 'bg-amber-950/90 hover:bg-amber-800 border-amber-600/80 text-amber-200'
+                }`}
+              >
+                {parkingOne ? '⏳ Parking...' : (shouldApplyToStack ? `🅿️ Park ×${effectiveStackCount}` : '🅿️ Park')}
+              </button>
+            )
           )}
           {onDeleteOne && (
             confirmRemove ? (
@@ -21389,6 +21546,7 @@ function TwoPhaseCommitActionGroup({
   refreshAllHubData,
   loadBatchesFromDisk,
   activeBatchName,
+  onReviewHoldoutsFirst,
   pushNotification,
   skin,
 }) {
@@ -21400,15 +21558,47 @@ function TwoPhaseCommitActionGroup({
   const phase2BtnRef = useRef(null);
 
   const safeBatches = Array.isArray(batches) ? batches : [];
+  const committableNonParkedBatches = safeBatches.filter(
+    (b) => b && b.batchName !== '_Parked_Unknowns' && !b.isParkedBatch
+  );
   const targetNamesList = Array.isArray(commitTargetBatchNames) ? commitTargetBatchNames : [];
   const targetSet = new Set(targetNamesList);
   const targetBatchObjs = safeBatches.filter((b) => targetSet.has(b.batchName));
+  const isSingleParkedTarget =
+    targetNamesList.length === 1 &&
+    (targetNamesList[0] === '_Parked_Unknowns' || Boolean(targetBatchObjs[0]?.isParkedBatch));
+  const parkedBatchObj = isSingleParkedTarget ? targetBatchObjs[0] : null;
+  const parkedReadyCount = isSingleParkedTarget
+    ? Math.max(
+        0,
+        Number(
+          parkedBatchObj?.readyCount ??
+            (Number(parkedBatchObj?.cardCount || 0) - Number(parkedBatchObj?.holdoutCount ?? parkedBatchObj?.needsReviewCount ?? 0))
+        )
+      )
+    : 0;
+  const parkedRemainingCount = isSingleParkedTarget
+    ? Math.max(0, Number(parkedBatchObj?.cardCount || 0) - parkedReadyCount)
+    : 0;
   const lockedTargetBatches = targetBatchObjs.filter((b) => Boolean(b.isLockedByScanIngest));
-  const allLockedBatches = safeBatches.filter((b) => Boolean(b.isLockedByScanIngest));
+  const allLockedBatches = committableNonParkedBatches.filter((b) => Boolean(b.isLockedByScanIngest));
 
   const actionLocked = batchActionLock === 'clearing' || batchActionLock === 'committing';
-  const commitDisabled = Boolean(committingBatches || isCommitRunning || actionLocked || targetNamesList.length === 0 || lockedTargetBatches.length > 0);
-  const commitAllDisabled = Boolean(committingBatches || isCommitRunning || actionLocked || allLockedBatches.length > 0);
+  const commitDisabled = Boolean(
+    committingBatches ||
+    isCommitRunning ||
+    actionLocked ||
+    targetNamesList.length === 0 ||
+    lockedTargetBatches.length > 0 ||
+    (isSingleParkedTarget && parkedReadyCount <= 0)
+  );
+  const commitAllDisabled = Boolean(
+    committingBatches ||
+    isCommitRunning ||
+    actionLocked ||
+    committableNonParkedBatches.length === 0 ||
+    allLockedBatches.length > 0
+  );
 
   const fetchCommitStatus = (force = false) => {
     if (!force && typeof document !== 'undefined' && document.hidden) return Promise.resolve();
@@ -21446,8 +21636,10 @@ function TwoPhaseCommitActionGroup({
     };
   }, [shouldPollCommitStatus]);
 
-  const performCommit = (namesList) => {
+  const performCommit = (namesList, opts = {}) => {
     if (!namesList || namesList.length === 0 || committingBatches || isCommitRunning || batchActionLock === 'clearing') return;
+    const autoParkHoldouts = Boolean(opts?.autoParkHoldouts);
+    const commitReadyOnly = Boolean(opts?.commitReadyOnly);
     setLockBanner(null);
     setConfirmUnreviewedInfo(null);
     setCommittingBatches(true);
@@ -21457,10 +21649,39 @@ function TwoPhaseCommitActionGroup({
       fetch(`${NODE_API_BASE}/batches/commit`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ batchNames: namesList, moveImages: batchMoveAndArchive }),
+        body: JSON.stringify({
+          batchNames: namesList,
+          moveImages: batchMoveAndArchive,
+          auto_park_holdouts: autoParkHoldouts,
+          commit_ready_only: commitReadyOnly,
+        }),
       })
         .then((r) => r.json().then((res) => ({ status: r.status, ok: r.ok, res })).catch(() => ({ status: r.status, ok: r.ok, res: null })))
         .then(({ status, res }) => {
+          if (res && res.error_code === 'contains_unknown_cards') {
+            const targetsNow = safeBatches.filter((b) => namesList.includes(b.batchName));
+            const totUnk = Number(res.unknown_count || 0);
+            const totUnconf = Number(res.unconfirmed_count || 0);
+            const totHold = Number(res.holdout_count || (totUnk + totUnconf));
+            const totReady = Number(res.ready_count || 0);
+            setConfirmUnreviewedInfo({
+              namesList,
+              batches: targetsNow.map((b) => ({
+                batchName: b.batchName,
+                needsReviewCount: Number(b.needsReviewCount || 0),
+                unknownCount: Number(b.unknownCount || 0),
+                holdoutCount: Number(b.holdoutCount ?? b.needsReviewCount ?? 0),
+                readyCount: Number(b.readyCount ?? Math.max(0, Number(b.cardCount || 0) - Number(b.holdoutCount ?? b.needsReviewCount ?? 0))),
+                cardCount: Number(b.cardCount || 0),
+              })),
+              totalUnreviewed: totUnconf,
+              totalUnknown: totUnk,
+              totalHoldouts: totHold,
+              totalReady: totReady,
+              totalCards: totReady + totHold,
+            });
+            return;
+          }
           if (status === 409 || (res && Array.isArray(res.locked_batches) && res.locked_batches.length > 0)) {
             const lockedList = res?.locked_batches || [];
             const lockDetails = res?.lock_details || {};
@@ -21484,13 +21705,18 @@ function TwoPhaseCommitActionGroup({
               );
             } else {
               if (Array.isArray(res.inventoryRows) && typeof setInventory === 'function') setInventory(res.inventoryRows);
-              if (Array.isArray(res.batches) && typeof setBatches === 'function') setBatches(res.batches);
+              if (Array.isArray(res.batches) && typeof setBatches === 'function') setBatches(sortBatchesStatically(res.batches));
               if (typeof refreshAllHubData === 'function') refreshAllHubData('');
               const batchWord = Number(res.committed_batches || namesList.length) === 1 ? 'batch' : 'batches';
+              const parkedN = Number(res.parked_cards || 0);
+              const remParkedN = Number(res.remaining_parked || 0);
+              const parkedNote = parkedN > 0
+                ? ` Parked ${parkedN.toLocaleString()} holdout(s) into _Parked_Unknowns.`
+                : (commitReadyOnly && remParkedN > 0 ? ` Kept ${remParkedN.toLocaleString()} card(s) parked in _Parked_Unknowns.` : '');
               const phase2Note = res.phase2_detached ? ' Phase 2 archiving running in background.' : '';
               pushNotification(
-                '✅ Phase 1 Committed to Inventory',
-                `Committed ${Number(res.committed_cards || 0).toLocaleString()} card(s) from ${res.committed_batches || namesList.length} ${batchWord}.${phase2Note}`,
+                parkedN > 0 ? '✅ Committed Ready & Parked Holdouts' : '✅ Phase 1 Committed to Inventory',
+                `Committed ${Number(res.committed_cards || 0).toLocaleString()} card(s) from ${res.committed_batches || namesList.length} ${batchWord}.${parkedNote}${phase2Note}`,
                 'Batch',
                 'success'
               );
@@ -21532,7 +21758,23 @@ function TwoPhaseCommitActionGroup({
 
   const requestCommit = (namesList) => {
     if (!namesList || namesList.length === 0) return;
-    const targets = safeBatches.filter((b) => namesList.includes(b.batchName));
+    const isParkedReq = namesList.length === 1 && namesList[0] === '_Parked_Unknowns';
+    if (isParkedReq) {
+      if (parkedReadyCount <= 0) {
+        pushNotification(
+          '🅿️ No Ready Parked Cards',
+          'Download the missing TCDB set, run Re-Identify, and confirm at least 1 card in _Parked_Unknowns first.',
+          'Batch',
+          'warning'
+        );
+        return;
+      }
+      performCommit(['_Parked_Unknowns'], { commitReadyOnly: true });
+      return;
+    }
+    const cleanNames = namesList.filter((bn) => bn !== '_Parked_Unknowns');
+    if (cleanNames.length === 0) return;
+    const targets = safeBatches.filter((b) => cleanNames.includes(b.batchName));
     const locked = targets.filter((b) => Boolean(b.isLockedByScanIngest));
     if (locked.length > 0) {
       const msg = `Cannot commit while scan_ingest is active on: ${locked.map((b) => b.batchName).join(', ')}`;
@@ -21540,20 +21782,40 @@ function TwoPhaseCommitActionGroup({
       pushNotification('🔒 Commit Blocked — Batch Locked', msg, 'Batch', 'warning');
       return;
     }
-    const unreviewed = targets.filter((b) => Number(b.needsReviewCount || 0) > 0);
-    if (unreviewed.length > 0) {
+    const batchStats = targets.map((b) => {
+      const cardC = Number(b.cardCount || 0);
+      const unkC = Number(b.unknownCount || 0);
+      const revC = Number(b.needsReviewCount || 0);
+      const holdC = Number(b.holdoutCount ?? Math.max(unkC, revC));
+      const rdyC = Number(b.readyCount ?? Math.max(0, cardC - holdC));
+      return {
+        batchName: b.batchName,
+        cardCount: cardC,
+        unknownCount: unkC,
+        needsReviewCount: revC,
+        holdoutCount: holdC,
+        readyCount: rdyC,
+      };
+    });
+    const totalUnknown = batchStats.reduce((acc, b) => acc + b.unknownCount, 0);
+    const totalHoldouts = batchStats.reduce((acc, b) => acc + b.holdoutCount, 0);
+    const totalReady = batchStats.reduce((acc, b) => acc + b.readyCount, 0);
+    const totalCards = batchStats.reduce((acc, b) => acc + b.cardCount, 0);
+    const totalUnreviewed = batchStats.reduce((acc, b) => acc + b.needsReviewCount, 0);
+
+    if (totalUnknown > 0 || totalHoldouts > 0 || totalUnreviewed > 0) {
       setConfirmUnreviewedInfo({
-        namesList,
-        batches: unreviewed.map((b) => ({
-          batchName: b.batchName,
-          needsReviewCount: Number(b.needsReviewCount || 0),
-          cardCount: Number(b.cardCount || 0),
-        })),
-        totalUnreviewed: unreviewed.reduce((acc, b) => acc + Number(b.needsReviewCount || 0), 0),
+        namesList: cleanNames,
+        batches: batchStats.filter((b) => b.unknownCount > 0 || b.holdoutCount > 0 || b.needsReviewCount > 0),
+        totalUnknown,
+        totalHoldouts: Math.max(totalHoldouts, totalUnknown, totalUnreviewed),
+        totalReady,
+        totalCards,
+        totalUnreviewed,
       });
       return;
     }
-    performCommit(namesList);
+    performCommit(cleanNames);
   };
 
   return (
@@ -21563,7 +21825,11 @@ function TwoPhaseCommitActionGroup({
         disabled={commitDisabled}
         onClick={() => requestCommit(targetNamesList)}
         title={
-          lockedTargetBatches.length > 0
+          isSingleParkedTarget
+            ? parkedReadyCount > 0
+              ? `Commit ${parkedReadyCount} confirmed ready card(s) to Inventory.csv (preserving their Original_Batch) and keep ${parkedRemainingCount} card(s) parked`
+              : 'Download missing TCDB sets, run Re-Identify, and confirm cards in _Parked_Unknowns to commit them'
+            : lockedTargetBatches.length > 0
             ? `🔒 Locked by active scan_ingest: ${lockedTargetBatches.map((b) => b.batchName).join(', ')}`
             : batchActionLock === 'clearing'
             ? 'Blocked while batch clear is in progress'
@@ -21575,28 +21841,38 @@ function TwoPhaseCommitActionGroup({
           <span>🔒 Locked ({lockedTargetBatches.length})</span>
         ) : committingBatches || isCommitRunning || batchActionLock === 'committing' ? (
           <span>⏳ Committing Phase 1...</span>
+        ) : isSingleParkedTarget ? (
+          parkedReadyCount > 0 ? (
+            parkedRemainingCount > 0 ? (
+              <span>✅ Commit {parkedReadyCount.toLocaleString()} Ready (Keep {parkedRemainingCount.toLocaleString()} Parked)</span>
+            ) : (
+              <span>✅ Commit All {parkedReadyCount.toLocaleString()} Ready Cards</span>
+            )
+          ) : (
+            <span>🅿️ 0 Ready ({parkedRemainingCount.toLocaleString()} Parked)</span>
+          )
         ) : validSelectedCommitBatches && validSelectedCommitBatches.length > 1 ? (
           <span>🎉 Commit {validSelectedCommitBatches.length} Selected Batches ({Number(commitTargetCardsCount || 0).toLocaleString()})</span>
         ) : isAllBatchesView ? (
-          <span>🎉 Commit All {safeBatches.length} Batches ({Number(commitTargetCardsCount || 0).toLocaleString()})</span>
+          <span>🎉 Commit All {committableNonParkedBatches.length} Batches ({Number(commitTargetCardsCount || 0).toLocaleString()})</span>
         ) : (
           <span>🎉 Commit ({Number(commitTargetCardsCount || 0).toLocaleString()})</span>
         )}
       </button>
 
-      {!isAllBatchesView && safeBatches.length > 1 && (!validSelectedCommitBatches || validSelectedCommitBatches.length === 0) && (
+      {!isAllBatchesView && !isSingleParkedTarget && committableNonParkedBatches.length > 1 && (!validSelectedCommitBatches || validSelectedCommitBatches.length === 0) && (
         <button
           type="button"
           disabled={commitAllDisabled}
-          onClick={() => requestCommit(safeBatches.map((b) => b.batchName))}
+          onClick={() => requestCommit(committableNonParkedBatches.map((b) => b.batchName))}
           title={
             allLockedBatches.length > 0
               ? `🔒 Locked by active scan_ingest: ${allLockedBatches.map((b) => b.batchName).join(', ')}`
-              : 'Commit all uncommitted batches to Inventory.csv while keeping each batch separate via Source_Batch'
+              : 'Commit all non-parked uncommitted batches to Inventory.csv while keeping each batch separate via Source_Batch'
           }
           className="px-2.5 py-1.5 rounded-xl bg-emerald-950/90 hover:bg-emerald-700 border border-emerald-600/80 text-emerald-200 hover:text-white font-bold text-xs disabled:opacity-50"
         >
-          {allLockedBatches.length > 0 ? `🔒 Commit All (${safeBatches.length})` : `🎉 Commit All (${safeBatches.length})`}
+          {allLockedBatches.length > 0 ? `🔒 Commit All (${committableNonParkedBatches.length})` : `🎉 Commit All (${committableNonParkedBatches.length})`}
         </button>
       )}
 
@@ -21662,43 +21938,92 @@ function TwoPhaseCommitActionGroup({
 
       {confirmUnreviewedInfo && ReactDOM.createPortal(
         <div className="fixed inset-0 z-[9999] bg-black/75 backdrop-blur-sm flex items-center justify-center p-4">
-          <div className={`w-full max-w-lg ${skin?.cardBg || 'bg-slate-900'} border border-amber-500/70 rounded-2xl p-5 shadow-2xl space-y-4 text-xs`}>
+          <div className={`w-full max-w-xl ${skin?.cardBg || 'bg-slate-900'} border border-amber-500/70 rounded-2xl p-5 shadow-2xl space-y-4 text-xs`}>
             <div className="flex items-start justify-between gap-2">
               <div>
                 <h3 className="text-sm font-extrabold text-amber-300 flex items-center gap-2">
-                  <span>⚠️</span>
-                  <span>Unreviewed Cards Remaining ({confirmUnreviewedInfo.totalUnreviewed})</span>
+                  <span>🅿️</span>
+                  <span>
+                    Smart Commit — {Number(confirmUnreviewedInfo.totalReady || 0).toLocaleString()} Ready &amp;{' '}
+                    {Number(confirmUnreviewedInfo.totalHoldouts || confirmUnreviewedInfo.totalUnreviewed || 0).toLocaleString()} Holdout(s)
+                  </span>
                 </h3>
                 <p className="text-[11px] text-slate-300 mt-1">
-                  The following selected batch(es) still contain cards flagged <code className="text-amber-200">Needs_Review = True</code>. Commit anyway?
+                  {Number(confirmUnreviewedInfo.totalUnknown || 0) > 0
+                    ? 'Unknown Set / Card rows cannot be committed directly into Inventory. Park holdouts safely into _Parked_Unknowns (preserving exact 7-digit SKUs) and commit all ready cards now.'
+                    : 'This batch still has unconfirmed cards flagged Needs_Review = True. Park holdouts into _Parked_Unknowns while committing all confirmed cards now, or review them first.'}
                 </p>
               </div>
               <button type="button" onClick={() => setConfirmUnreviewedInfo(null)} className="text-slate-400 hover:text-white font-bold">✖</button>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="px-2.5 py-1 rounded-lg bg-emerald-950/90 border border-emerald-600/70 text-emerald-200 font-bold">
+                ✅ Ready to Commit: {Number(confirmUnreviewedInfo.totalReady || 0).toLocaleString()}
+              </span>
+              {Number(confirmUnreviewedInfo.totalUnknown || 0) > 0 && (
+                <span className="px-2.5 py-1 rounded-lg bg-amber-950/95 border border-amber-500/80 text-amber-200 font-bold">
+                  ❓ Unknown / Missing Set: {Number(confirmUnreviewedInfo.totalUnknown || 0).toLocaleString()}
+                </span>
+              )}
+              {Math.max(0, Number(confirmUnreviewedInfo.totalHoldouts || 0) - Number(confirmUnreviewedInfo.totalUnknown || 0)) > 0 && (
+                <span className="px-2.5 py-1 rounded-lg bg-rose-950/90 border border-rose-600/70 text-rose-200 font-bold">
+                  🚩 Unconfirmed: {Math.max(0, Number(confirmUnreviewedInfo.totalHoldouts || 0) - Number(confirmUnreviewedInfo.totalUnknown || 0)).toLocaleString()}
+                </span>
+              )}
             </div>
             <div className="max-h-56 overflow-y-auto divide-y divide-slate-800 rounded-xl border border-slate-800 bg-slate-950/80">
               {confirmUnreviewedInfo.batches.map((b) => (
                 <div key={b.batchName} className="px-3 py-2 flex items-center justify-between gap-2">
                   <span className="font-mono font-bold text-white truncate">{b.batchName}</span>
-                  <span className="px-2 py-0.5 rounded-full bg-amber-950 border border-amber-600/70 text-amber-200 font-bold shrink-0">
-                    {b.needsReviewCount} unreviewed / {b.cardCount} cards
-                  </span>
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <span className="px-2 py-0.5 rounded-full bg-emerald-950 border border-emerald-700/70 text-emerald-200 font-bold">
+                      {Number(b.readyCount ?? Math.max(0, b.cardCount - b.needsReviewCount)).toLocaleString()} ready
+                    </span>
+                    <span className="px-2 py-0.5 rounded-full bg-amber-950 border border-amber-600/70 text-amber-200 font-bold">
+                      {Number(b.holdoutCount ?? b.needsReviewCount).toLocaleString()} holdout(s)
+                    </span>
+                  </div>
                 </div>
               ))}
             </div>
-            <div className="flex items-center justify-end gap-2 pt-1">
+            <div className="flex flex-wrap items-center justify-end gap-2 pt-1">
               <button
                 type="button"
                 onClick={() => setConfirmUnreviewedInfo(null)}
-                className="px-3.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 font-semibold"
+                className="px-3 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 font-semibold"
               >
-                Cancel &amp; Review
+                Cancel
               </button>
               <button
                 type="button"
-                onClick={() => performCommit(confirmUnreviewedInfo.namesList)}
+                onClick={() => {
+                  const hasUnk = Number(confirmUnreviewedInfo.totalUnknown || 0) > 0;
+                  setConfirmUnreviewedInfo(null);
+                  if (typeof onReviewHoldoutsFirst === 'function') {
+                    onReviewHoldoutsFirst(hasUnk ? 'unknowns_only' : 'selected_or_flagged');
+                  }
+                }}
+                className="px-3.5 py-2 rounded-xl bg-sky-950 hover:bg-sky-800 border border-sky-600/70 text-sky-200 font-bold"
+              >
+                🔎 Review Holdouts First
+              </button>
+              {Number(confirmUnreviewedInfo.totalUnknown || 0) === 0 && (
+                <button
+                  type="button"
+                  onClick={() => performCommit(confirmUnreviewedInfo.namesList)}
+                  className="px-3.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-600 text-slate-200 font-bold"
+                >
+                  Commit All ({Number(confirmUnreviewedInfo.totalCards || 0).toLocaleString()}) Without Parking
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => performCommit(confirmUnreviewedInfo.namesList, { autoParkHoldouts: true })}
                 className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold shadow"
               >
-                🎉 Commit Anyway (Phase 1)
+                {Number(confirmUnreviewedInfo.totalReady || 0) > 0
+                  ? `✅ Commit ${Number(confirmUnreviewedInfo.totalReady || 0).toLocaleString()} Ready Cards & 🅿️ Park ${Number(confirmUnreviewedInfo.totalHoldouts || 0).toLocaleString()} Holdouts`
+                  : `🅿️ Park All ${Number(confirmUnreviewedInfo.totalHoldouts || 0).toLocaleString()} Holdouts`}
               </button>
             </div>
           </div>
@@ -25645,6 +25970,7 @@ function App() {
   const [expandedBatchStacks, setExpandedBatchStacks] = useState({});
   const [stackBusyBySku, setStackBusyBySku] = useState({});
   const [restackBusy, setRestackBusy] = useState(false);
+  const [parkBusy, setParkBusy] = useState(false);
   const [cardSightBusyKey, setCardSightBusyKey] = useState('');
   const mainScrollRef = useRef(null);
 
@@ -25838,6 +26164,73 @@ function App() {
       })
       .finally(() => {
         setRestackBusy(false);
+      });
+  }, []);
+
+  const executeParkBatchCards = useCallback((opts = {}) => {
+    const cleanBn = String(opts?.batchName || opts?.batch_name || activeBatchNameRef.current || '').trim();
+    if (!cleanBn || cleanBn === '_Parked_Unknowns') return Promise.resolve(false);
+    const skusList = Array.isArray(opts?.skus) ? opts.skus.map((s) => String(s || '').trim()).filter(Boolean) : [];
+    const parkAllUnk = Boolean(opts?.parkAllUnknowns || opts?.park_all_unknowns);
+    const parkAllUnconf = Boolean(opts?.parkAllUnconfirmed || opts?.park_all_unconfirmed);
+    if (!parkAllUnk && !parkAllUnconf && skusList.length === 0) return Promise.resolve(false);
+
+    setParkBusy(true);
+    return fetch(`${NODE_API_BASE}/batches/park-cards`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        batch_name: cleanBn,
+        skus: skusList,
+        park_all_unknowns: parkAllUnk,
+        park_all_unconfirmed: parkAllUnconf,
+        note: String(opts?.note || '').trim(),
+        apply_to_stack: opts?.applyToStack === undefined ? null : Boolean(opts.applyToStack),
+        activeBatchName: activeBatchNameRef.current || cleanBn,
+      }),
+    })
+      .then((r) => r.json())
+      .then((res) => {
+        if (res?.ok || res?.success) {
+          const movedSet = new Set(res.parked_skus || skusList);
+          setBatchSelectedSkus((prev) => prev.filter((s) => !movedSet.has(s)));
+          setBatchDraftEdits((prev) => {
+            const cp = { ...prev };
+            movedSet.forEach((s) => delete cp[s]);
+            return cp;
+          });
+          if (Array.isArray(res.batches)) {
+            const nextSorted = sortBatchesStatically(res.batches);
+            setBatches(nextSorted);
+            if (res.source_batch_removed && activeBatchNameRef.current === cleanBn) {
+              const fallbackBn = nextSorted[0]?.batchName || '';
+              setActiveBatchName(fallbackBn);
+              if (fallbackBn) loadBatchesFromDisk(fallbackBn, { manualRefresh: true });
+            }
+          } else {
+            loadBatchesFromDisk(activeBatchNameRef.current || cleanBn, { manualRefresh: true });
+          }
+          const pCnt = Number(res.parked_count || 0);
+          pushNotification(
+            pCnt > 0 ? `🅿️ Parked ${pCnt.toLocaleString()} Card${pCnt === 1 ? '' : 's'}` : '🅿️ No Cards Parked',
+            pCnt > 0
+              ? `Moved ${pCnt.toLocaleString()} card(s) from '${cleanBn}' into _Parked_Unknowns (exact 7-digit SKUs preserved; ${Number(res.remaining_count || 0).toLocaleString()} remaining).`
+              : `No matching holdout cards found in '${cleanBn}'.`,
+            'Batch',
+            pCnt > 0 ? 'success' : 'info',
+            { toastOnly: true }
+          );
+          return res;
+        }
+        pushNotification('Park Cards Failed', res?.error || 'Could not park card(s) into _Parked_Unknowns.', 'Batch', 'error');
+        return false;
+      })
+      .catch((err) => {
+        pushNotification('Park Cards Error', err?.message || 'Network error parking cards.', 'Batch', 'error');
+        return false;
+      })
+      .finally(() => {
+        setParkBusy(false);
       });
   }, []);
 
@@ -32386,6 +32779,13 @@ function App() {
                           setConfirmDeleteBatchSkus={setConfirmDeleteBatchSkus}
                           activeViewCards={activeViewCards}
                           executeDeleteBatchCards={executeDeleteBatchCards}
+                          executeParkBatchCards={executeParkBatchCards}
+                          parkBusy={parkBusy}
+                          onReviewHoldoutsFirst={(scopeMode) => {
+                            setGuidedScopeMode(scopeMode || 'selected_or_flagged');
+                            setGuidedPage(1);
+                            openHiddenPage('batch_guided_review');
+                          }}
                           executeRedetectParallels={executeRedetectParallels}
                           executeRestackBatch={executeRestackBatch}
                           restackBusy={restackBusy}
@@ -32447,20 +32847,26 @@ function App() {
                         )}
                         {sortedBatches.map((b) => {
                           const isTabAct = !isAllBatchesView && currentBatchObj?.batchName === b.batchName;
-                          const isCheckedCommit = validSelectedCommitBatches.includes(b.batchName);
+                          const isParkedTab = b.batchName === '_Parked_Unknowns' || Boolean(b.isParkedBatch);
+                          const isCheckedCommit = !isParkedTab && validSelectedCommitBatches.includes(b.batchName);
                           const isTabLocked = Boolean(b.isLockedByScanIngest);
+                          const readyCntTab = Number(b.readyCount || 0);
                           return (
                             <div
                               key={b.batchName}
                               className={`px-2.5 py-1 rounded-xl text-xs font-bold whitespace-nowrap border transition flex items-center gap-1.5 ${
                                 isTabAct
-                                  ? skin.accentActive
+                                  ? isParkedTab
+                                    ? 'bg-amber-900/80 border-amber-400 text-amber-100 shadow'
+                                    : skin.accentActive
+                                  : isParkedTab
+                                  ? 'bg-amber-950/60 border-amber-600/75 text-amber-200 hover:bg-amber-900/60 hover:text-white'
                                   : isCheckedCommit
                                   ? 'bg-emerald-950/40 border-emerald-600/70 text-emerald-200'
                                   : 'bg-slate-950/70 border-slate-800 text-slate-400 hover:text-white hover:border-slate-700'
                               }`}
                             >
-                              {sortedBatches.length > 1 && (
+                              {sortedBatches.length > 1 && !isParkedTab && (
                                 <input
                                   type="checkbox"
                                   checked={isCheckedCommit}
@@ -32488,10 +32894,15 @@ function App() {
                                 }}
                                 className="flex items-center gap-1.5 py-0.5"
                               >
-                                <span>📂 {b.batchName}</span>
-                                <span className="font-mono text-[10.5px] px-1.5 py-0.5 rounded bg-slate-900/90 text-sky-300">
+                                <span>{isParkedTab ? '🅿️ Parked / Missing Sets' : `📂 ${b.batchName}`}</span>
+                                <span className={`font-mono text-[10.5px] px-1.5 py-0.5 rounded ${isParkedTab ? 'bg-amber-950/95 border border-amber-500/70 text-amber-200' : 'bg-slate-900/90 text-sky-300'}`}>
                                   {Number(b.cardCount || 0).toLocaleString()}
                                 </span>
+                                {isParkedTab && readyCntTab > 0 && (
+                                  <span className="font-mono text-[10.5px] px-1.5 py-0.5 rounded bg-emerald-950/90 border border-emerald-500/75 text-emerald-200">
+                                    ✅ {readyCntTab} Ready
+                                  </span>
+                                )}
                                 {Number(b.needsReviewCount || 0) > 0 && (
                                   <span className="font-mono text-[10.5px] px-1.5 py-0.5 rounded bg-rose-950/90 border border-rose-700/70 text-rose-200">
                                     🚩 {b.needsReviewCount}
@@ -32930,6 +33341,38 @@ function App() {
                                             >
                                               {isCardSightRowBusy ? '⏳...' : '🔍 Identify with CardSightAI'}
                                             </button>
+                                          )}
+                                          {isUnknownRow && rowBatch !== '_Parked_Unknowns' && (
+                                            <button
+                                              type="button"
+                                              disabled={Boolean(parkBusy)}
+                                              onClick={() => executeParkBatchCards({
+                                                batchName: rowBatch,
+                                                skus: [c.SKU],
+                                                note: 'Missing TCDB Set',
+                                                applyToStack: stackSyncOnRowEdit,
+                                              })}
+                                              title="Park this Unknown card into _Parked_Unknowns while keeping its exact 7-digit SKU"
+                                              className="px-1.5 py-0.5 rounded bg-amber-950/95 hover:bg-amber-700 disabled:opacity-50 border border-amber-500/80 text-amber-200 text-[9.5px] font-sans font-bold"
+                                            >
+                                              🅿️ Park
+                                            </button>
+                                          )}
+                                          {rowBatch === '_Parked_Unknowns' && String(c.Original_Batch || '').trim() && (
+                                            <span
+                                              title={`Parked from '${c.Original_Batch}'${c.Parked_Note ? ` — ${c.Parked_Note}` : ''}`}
+                                              className="px-1.5 py-0.5 rounded bg-slate-900 border border-sky-600/60 text-sky-200 text-[9.5px] font-mono font-semibold"
+                                            >
+                                              📂 {c.Original_Batch}
+                                            </span>
+                                          )}
+                                          {rowBatch === '_Parked_Unknowns' && String(c.Parked_Note || '').trim() && (
+                                            <span
+                                              title="Parked Note"
+                                              className="px-1.5 py-0.5 rounded bg-amber-950/90 border border-amber-600/60 text-amber-200 text-[9.5px] font-semibold"
+                                            >
+                                              📝 {c.Parked_Note}
+                                            </span>
                                           )}
                                         </div>
                                       </td>
@@ -33639,6 +34082,40 @@ function App() {
                             {cardSightBusyKey ? '⏳ CardSight Running...' : `🔍 CardSight All Unknowns (${unknownGuidedCount})`}
                           </button>
                         )}
+                        {!gIsAll && currentBatchObj?.batchName !== '_Parked_Unknowns' && unknownGuidedCount > 0 && (
+                          <button
+                            type="button"
+                            disabled={Boolean(parkBusy)}
+                            onClick={() =>
+                              executeParkBatchCards({
+                                batchName: currentBatchObj.batchName,
+                                parkAllUnknowns: true,
+                                note: 'Missing TCDB Set',
+                              })
+                            }
+                            title="Move all Unknown Set/Card rows in this batch into _Parked_Unknowns so you can commit the remaining cards now"
+                            className="px-2.5 py-1 rounded-xl bg-amber-950/95 hover:bg-amber-700 disabled:opacity-50 border border-amber-500/80 text-amber-200 hover:text-white font-bold text-xs shadow"
+                          >
+                            {parkBusy ? '⏳ Parking...' : `🅿️ Park Unknowns (${unknownGuidedCount})`}
+                          </button>
+                        )}
+                        {!gIsAll && currentBatchObj?.batchName !== '_Parked_Unknowns' && batchSelectedSkus.length > 0 && (
+                          <button
+                            type="button"
+                            disabled={Boolean(parkBusy)}
+                            onClick={() =>
+                              executeParkBatchCards({
+                                batchName: currentBatchObj.batchName,
+                                skus: batchSelectedSkus,
+                                note: 'Missing TCDB Set',
+                              })
+                            }
+                            title="Move selected cards into _Parked_Unknowns while preserving exact 7-digit SKUs"
+                            className="px-2.5 py-1 rounded-xl bg-amber-950/90 hover:bg-amber-800 disabled:opacity-50 border border-amber-600/75 text-amber-200 font-bold text-xs"
+                          >
+                            {parkBusy ? '⏳ Parking...' : `🅿️ Park Selected (${batchSelectedSkus.length})`}
+                          </button>
+                        )}
                       </div>
                       <GuidedBulkConfirmButton
                         dirtyCount={dirtyGuidedSkus.length}
@@ -33795,6 +34272,14 @@ function App() {
                           })
                         }
                         onReprocessOne={(skuVal, lockedSetVal) => triggerBatchCardsReprocess(cBatch, [skuVal], lockedSetVal || '')}
+                        onParkOne={(cObj, parkOpts = {}) =>
+                          executeParkBatchCards({
+                            batchName: cObj?._BatchName || cBatch,
+                            skus: [cObj.SKU],
+                            note: parkOpts?.note || '',
+                            applyToStack: parkOpts?.applyToStack,
+                          })
+                        }
                         onDeleteOne={handleDeleteGuidedCard}
                         onDeleteMultifeed={handleDeleteGuidedMultifeed}
                         onReplaceImages={(cObj) => setReplaceImgTarget({

@@ -60,7 +60,13 @@ HYDRATE_META_KEYS: tuple[str, ...] = (
     "unknown_card",
     "priority_lane",
     "centering_manual_override",
+    "original_batch",
+    "parked_at",
+    "parked_note",
 )
+
+PARKED_UNKNOWNS_BATCH_NAME: str = "_Parked_Unknowns"
+PARKED_EXTRA_MANIFEST_COLUMNS: tuple[str, ...] = ("Original_Batch", "Parked_At", "Parked_Note")
 
 META_ONLY_UPDATE_KEYS: frozenset[str] = frozenset({
     "swapFb", "swap_fb", "isFbSwapped", "is_fb_swapped",
@@ -426,6 +432,42 @@ def _normalize_card_stack_fields_inplace(card: dict[str, Any], m_entry: Optional
     card["stack_seq"] = seq_int
 
 
+def is_unknown_or_unmatched_card_row(
+    row: dict[str, Any],
+    m_entry: Optional[dict[str, Any]] = None,
+) -> bool:
+    """
+    Returns True if a batch manifest row represents an Unknown / unmatched card that MUST NOT
+    be committed into Inventory.csv / _My_Collection:
+      - `Unknown_Card == True` (in CSV row or `batch_items_metadata.json`), OR
+      - `Set` normalizes to `""`, `"Unknown"`, or `"Unknown Set"`, OR
+      - `Player` is `""`, `"Unknown"`, `"Unknown Card"`, or `"Unknown Player"`.
+    """
+    if not isinstance(row, dict):
+        return True
+    if _parse_bool_flag(row.get("Unknown_Card")):
+        return True
+    if isinstance(m_entry, dict) and _parse_bool_flag(m_entry.get("unknown_card")):
+        return True
+    norm_set = str(normalize_set_name(row.get("Set")) or "").strip()
+    if not norm_set or norm_set.lower() in ("unknown", "unknown set"):
+        return True
+    plr_s = str(row.get("Player") or "").strip()
+    if not plr_s or plr_s.lower() in ("unknown", "unknown card", "unknown player"):
+        return True
+    return False
+
+
+def is_unconfirmed_holdout_card_row(
+    row: dict[str, Any],
+    m_entry: Optional[dict[str, Any]] = None,
+) -> bool:
+    """Returns True if a row is either Unknown/unmatched OR flagged `Needs_Review == True`."""
+    if is_unknown_or_unmatched_card_row(row, m_entry):
+        return True
+    return _parse_bool_flag(row.get("Needs_Review"))
+
+
 def hydrate_card_dict(row: dict[str, Any], b_name: str, m_entry: Optional[dict[str, Any]]) -> dict[str, Any]:
     """Attach `_BatchName` and hydrated `batch_items_metadata.json` keys onto a manifest card dict."""
     out = {**row, "_BatchName": b_name}
@@ -433,6 +475,12 @@ def hydrate_card_dict(row: dict[str, Any], b_name: str, m_entry: Optional[dict[s
         for hk in HYDRATE_META_KEYS:
             if hk in m_entry and m_entry[hk] is not None:
                 out[hk] = m_entry[hk]
+        if not str(out.get("Original_Batch") or "").strip() and str(m_entry.get("original_batch") or "").strip():
+            out["Original_Batch"] = str(m_entry.get("original_batch") or "").strip()
+        if not str(out.get("Parked_At") or "").strip() and str(m_entry.get("parked_at") or "").strip():
+            out["Parked_At"] = str(m_entry.get("parked_at") or "").strip()
+        if not str(out.get("Parked_Note") or "").strip() and str(m_entry.get("parked_note") or "").strip():
+            out["Parked_Note"] = str(m_entry.get("parked_note") or "").strip()
     _normalize_card_stack_fields_inplace(out, m_entry)
     return out
 
@@ -4767,7 +4815,11 @@ def restack_batch_skus(
         processed_batches: list[str] = []
         t0_all = time.perf_counter()
         for sub_d in sorted(batches_root.iterdir()):
-            if not sub_d.is_dir() or sub_d.name.startswith("_") or sub_d.name.lower() == "archive":
+            if (
+                not sub_d.is_dir()
+                or sub_d.name.lower() == "archive"
+                or (sub_d.name.startswith("_") and sub_d.name != PARKED_UNKNOWNS_BATCH_NAME)
+            ):
                 continue
             if (sub_d / "_COMMITTED.lock").exists() or not (sub_d / "Batch_Inventory_Manifest.csv").is_file():
                 continue
@@ -4831,6 +4883,598 @@ def restack_batch_skus(
         "stack_groups": int(res.get("stack_groups") or 0),
         "grouped_duplicates": int(res.get("grouped_duplicates") or 0),
         "elapsed_ms": float(res.get("elapsed_ms") or 0.0),
+    }
+
+
+def _build_preview_webp_for_parked_side(src_img_path: Path, dst_preview_path: Path) -> bool:
+    """Create a lightweight `.webp` preview inside `_Parked_Unknowns/_previews/` if missing."""
+    try:
+        if not src_img_path.is_file():
+            return False
+        from PIL import Image as _PILImage
+
+        dst_preview_path.parent.mkdir(parents=True, exist_ok=True)
+        with _PILImage.open(src_img_path) as im:
+            im_rgb = im.convert("RGB")
+            im_rgb.thumbnail((900, 900))
+            tmp_p = dst_preview_path.with_suffix(dst_preview_path.suffix + ".tmp")
+            im_rgb.save(tmp_p, format="WEBP", quality=82, method=4)
+            os.replace(str(tmp_p), str(dst_preview_path))
+        return True
+    except Exception:
+        return False
+
+
+def _remove_parked_skus_from_queue_db(
+    batch_name: str,
+    moved_skus: list[str],
+    remaining_count: int,
+    *,
+    db_path: Optional[Path] = None,
+) -> dict[str, int]:
+    """
+    Remove parked SKUs from `scan_card_items` and `stage2_polish_queue` for `batch_name`
+    (updating or removing `scan_batches` count) using WAL/NORMAL/busy_timeout=5000.
+    """
+    import sqlite3
+
+    clean_skus = sorted({str(s).strip().upper() for s in (moved_skus or []) if str(s or "").strip()})
+    if not batch_name or not clean_skus:
+        return {"scan_items_deleted": 0, "stage2_deleted": 0}
+    try:
+        from Core.global_scan_queue import _build_batch_name_aliases, resolve_queue_db_path
+
+        eff_db = resolve_queue_db_path(db_path)
+        aliases = _build_batch_name_aliases(batch_name) or [batch_name]
+    except Exception:
+        return {"scan_items_deleted": 0, "stage2_deleted": 0}
+
+    if not eff_db or not Path(eff_db).exists():
+        return {"scan_items_deleted": 0, "stage2_deleted": 0}
+
+    conn = sqlite3.connect(str(eff_db), timeout=5.0)
+    try:
+        conn.execute("PRAGMA journal_mode=WAL;")
+        conn.execute("PRAGMA synchronous=NORMAL;")
+        conn.execute("PRAGMA busy_timeout=5000;")
+        sku_ph = ",".join("?" for _ in clean_skus)
+        bn_ph = ",".join("?" for _ in aliases)
+        s1_del = 0
+        s2_del = 0
+        with conn:
+            has_s1 = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='scan_card_items'"
+            ).fetchone()
+            if has_s1 is not None:
+                cur1 = conn.execute(
+                    f"DELETE FROM scan_card_items "
+                    f"WHERE batch_name IN ({bn_ph}) AND UPPER(TRIM(preassigned_sku)) IN ({sku_ph})",
+                    [*aliases, *clean_skus],
+                )
+                s1_del = int(cur1.rowcount or 0)
+            has_s2 = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='stage2_polish_queue'"
+            ).fetchone()
+            if has_s2 is not None:
+                cur2 = conn.execute(
+                    f"DELETE FROM stage2_polish_queue "
+                    f"WHERE batch_name IN ({bn_ph}) AND UPPER(TRIM(sku)) IN ({sku_ph})",
+                    [*aliases, *clean_skus],
+                )
+                s2_del = int(cur2.rowcount or 0)
+            has_sb = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='scan_batches'"
+            ).fetchone()
+            if has_sb is not None:
+                if int(remaining_count) <= 0:
+                    conn.execute(
+                        f"DELETE FROM scan_batches WHERE batch_name IN ({bn_ph})",
+                        list(aliases),
+                    )
+                elif has_s1 is not None:
+                    for al_bn in aliases:
+                        cnt_row = conn.execute(
+                            "SELECT COUNT(*), SUM(CASE WHEN status IN ('done','completed','stacked_done','stacked_member') THEN 1 ELSE 0 END) "
+                            "FROM scan_card_items WHERE batch_name = ? AND status != 'deleted_by_user'",
+                            (al_bn,),
+                        ).fetchone()
+                        if cnt_row is not None and int(cnt_row[0] or 0) > 0:
+                            tot_c = int(cnt_row[0] or 0)
+                            done_c = int(cnt_row[1] or 0)
+                            conn.execute(
+                                "UPDATE scan_batches SET total_cards = ?, completed_cards = ? WHERE batch_name = ?",
+                                (tot_c, min(done_c, tot_c), al_bn),
+                            )
+        return {"scan_items_deleted": s1_del, "stage2_deleted": s2_del}
+    except Exception:
+        return {"scan_items_deleted": 0, "stage2_deleted": 0}
+    finally:
+        conn.close()
+
+
+def park_batch_cards(
+    batches_dir: Path,
+    batch_name: str,
+    *,
+    skus: Optional[list[str]] = None,
+    park_all_unknowns: bool = False,
+    park_all_unconfirmed: bool = False,
+    note: str = "",
+    apply_to_stack: Optional[bool] = None,
+    db_path: Optional[Path] = None,
+) -> tuple[int, dict[str, Any]]:
+    """
+    Atomically moves selected / Unknown / unconfirmed cards from `Batches/<batch_name>` into
+    the persistent `Batches/_Parked_Unknowns` holding batch while preserving each card's exact
+    7-digit `SKU`, `Holder_Type`, `Raw_OCR`, `OCR_Signals`, `Identification_Signals`, and
+    materializing self-contained `_F`/`_B`/`_C`/`_previews/*.webp` image files so the source
+    batch immediately becomes clean and 100% committable.
+    """
+    import contextlib
+
+    b_name = str(batch_name or "").strip()
+    if not b_name:
+        return 400, {"ok": False, "success": False, "error": "batch_name is required."}
+    if b_name == PARKED_UNKNOWNS_BATCH_NAME:
+        return 400, {
+            "ok": False,
+            "success": False,
+            "error": f"Cards in '{PARKED_UNKNOWNS_BATCH_NAME}' are already parked.",
+        }
+
+    batches_root = Path(batches_dir).resolve()
+    b_dir = (batches_root / b_name).resolve()
+    try:
+        if not b_dir.is_relative_to(batches_root):
+            return 403, {"ok": False, "success": False, "error": "Invalid batch path."}
+    except OSError:
+        return 400, {"ok": False, "success": False, "error": "Invalid batch path."}
+
+    man_p = b_dir / "Batch_Inventory_Manifest.csv"
+    if not b_dir.is_dir() or not man_p.is_file():
+        return 404, {
+            "ok": False,
+            "success": False,
+            "error": f"Batch manifest not found for '{b_name}'.",
+        }
+
+    # Block parking while an active Stage-1 scan worker holds this batch
+    try:
+        from Core.commit_pipeline import check_active_scan_locks
+
+        lock_map = check_active_scan_locks([b_name], batches_dir=batches_root)
+        if b_name in lock_map:
+            return 409, {
+                "ok": False,
+                "success": False,
+                "error": f"Cannot park cards while Scan/Ingest is active on '{b_name}': {lock_map[b_name]}",
+                "locked_batches": [b_name],
+            }
+    except Exception:
+        pass
+
+    parked_dir = (batches_root / PARKED_UNKNOWNS_BATCH_NAME).resolve()
+    parked_dir.mkdir(parents=True, exist_ok=True)
+    parked_previews = parked_dir / "_previews"
+    parked_previews.mkdir(parents=True, exist_ok=True)
+    # Ensure no stale _COMMITTED.lock exists on holding batch
+    stale_lock_p = parked_dir / "_COMMITTED.lock"
+    if stale_lock_p.exists():
+        try:
+            stale_lock_p.unlink()
+        except OSError:
+            pass
+
+    # Acquire per-batch locks in deterministic resolved-path order to avoid deadlocks
+    lock_dirs = sorted([b_dir, parked_dir], key=lambda p: str(p).lower())
+    src_meta_lock = (b_dir / "batch_items_metadata.json").with_suffix(".json.lock")
+    dst_meta_lock = (parked_dir / "batch_items_metadata.json").with_suffix(".json.lock")
+    file_locks = sorted([src_meta_lock, dst_meta_lock], key=lambda p: str(p).lower())
+
+    clean_note = str(note or "").strip()
+    parked_ts = datetime.now().isoformat(timespec="seconds")
+
+    with contextlib.ExitStack() as lock_stack:
+        for ld in lock_dirs:
+            lock_stack.enter_context(_get_batch_lock(ld))
+        for fl in file_locks:
+            lock_stack.enter_context(interprocess_file_lock(fl))
+
+        src_fields, src_rows = read_manifest_csv_rows(man_p)
+        src_meta = load_batch_items_metadata(b_dir)
+        src_geom_p = b_dir / "batch_geometry_manifest.json"
+        src_geom: dict[str, Any] = {}
+        if src_geom_p.is_file():
+            try:
+                raw_gm = json.loads(src_geom_p.read_text(encoding="utf-8-sig"))
+                if isinstance(raw_gm, dict):
+                    src_geom = raw_gm
+            except Exception:
+                src_geom = {}
+
+        # Index stacks inside source batch for stack expansion/splitting
+        rows_by_sku_up: dict[str, dict[str, str]] = {}
+        skus_by_stack_id: dict[str, list[str]] = {}
+        for r in src_rows:
+            sk = str(r.get("SKU") or "").strip()
+            if not sk:
+                continue
+            sk_up = sk.upper()
+            rows_by_sku_up[sk_up] = r
+            m_ent = src_meta.get(sk) or src_meta.get(sk_up) or {}
+            sid = str(r.get("Stack_ID") or m_ent.get("stack_id") or "").strip()
+            if sid:
+                skus_by_stack_id.setdefault(sid, []).append(sk_up)
+
+        target_skus_up: set[str] = set()
+        detached_split_skus: set[str] = set()
+
+        for raw_sk in (skus or []):
+            sk_s = str(raw_sk or "").strip()
+            if not sk_s:
+                continue
+            sk_up = sk_s.upper()
+            row_hit = rows_by_sku_up.get(sk_up)
+            if row_hit is None:
+                continue
+            m_hit = src_meta.get(row_hit.get("SKU", "")) or src_meta.get(sk_up) or {}
+            sid = str(row_hit.get("Stack_ID") or m_hit.get("stack_id") or "").strip()
+            srole = str(row_hit.get("Stack_Role") or m_hit.get("stack_role") or "leader").strip().lower()
+            members = skus_by_stack_id.get(sid, []) if sid else []
+            if len(members) > 1:
+                if apply_to_stack is True or (apply_to_stack is None and srole == "leader"):
+                    target_skus_up.update(members)
+                else:
+                    target_skus_up.add(sk_up)
+                    detached_split_skus.add(sk_up)
+            else:
+                target_skus_up.add(sk_up)
+
+        if park_all_unknowns:
+            for r in src_rows:
+                sk = str(r.get("SKU") or "").strip()
+                if sk and is_unknown_or_unmatched_card_row(r, src_meta.get(sk)):
+                    target_skus_up.add(sk.upper())
+
+        if park_all_unconfirmed:
+            for r in src_rows:
+                sk = str(r.get("SKU") or "").strip()
+                if sk and is_unconfirmed_holdout_card_row(r, src_meta.get(sk)):
+                    target_skus_up.add(sk.upper())
+
+        if not target_skus_up:
+            if park_all_unknowns or park_all_unconfirmed:
+                return 200, {
+                    "ok": True,
+                    "success": True,
+                    "batch_name": b_name,
+                    "parked_batch": PARKED_UNKNOWNS_BATCH_NAME,
+                    "parked_count": 0,
+                    "parked_skus": [],
+                    "remaining_count": len(src_rows),
+                    "source_batch_removed": False,
+                }
+            return 404, {
+                "ok": False,
+                "success": False,
+                "error": f"No matching SKU(s) found in batch '{b_name}'.",
+            }
+
+        moved_rows: list[dict[str, str]] = []
+        kept_rows: list[dict[str, str]] = []
+        for r in src_rows:
+            sk_up = str(r.get("SKU") or "").strip().upper()
+            if sk_up in target_skus_up:
+                moved_rows.append(dict(r))
+            else:
+                kept_rows.append(r)
+
+        # Load destination `_Parked_Unknowns` manifest, metadata, and geometry
+        dst_man_p = parked_dir / "Batch_Inventory_Manifest.csv"
+        dst_fields: list[str] = []
+        dst_rows: list[dict[str, str]] = []
+        if dst_man_p.is_file():
+            dst_fields, dst_rows = read_manifest_csv_rows(dst_man_p)
+        dst_meta = load_batch_items_metadata(parked_dir)
+        dst_geom_p = parked_dir / "batch_geometry_manifest.json"
+        dst_geom: dict[str, Any] = {}
+        if dst_geom_p.is_file():
+            try:
+                raw_dgm = json.loads(dst_geom_p.read_text(encoding="utf-8-sig"))
+                if isinstance(raw_dgm, dict):
+                    dst_geom = raw_dgm
+            except Exception:
+                dst_geom = {}
+
+        try:
+            from Core.commit_pipeline import _materialize_card_image, _resolve_batch_card_sources
+            from Core.config import get_live_fallback_scan_path, get_live_input_path
+
+            live_input_p = get_live_input_path()
+            live_fallback_p = get_live_fallback_scan_path()
+        except Exception:
+            _materialize_card_image = None
+            _resolve_batch_card_sources = None
+            live_input_p = None
+            live_fallback_p = None
+
+        moved_skus_ordered: list[str] = []
+        moved_files_count = 0
+
+        def _move_or_copy_file(src_f: Path, dst_f: Path, *, move: bool = True) -> bool:
+            nonlocal moved_files_count
+            try:
+                if not src_f.is_file():
+                    return False
+                if src_f.resolve() == dst_f.resolve():
+                    return True
+                dst_f.parent.mkdir(parents=True, exist_ok=True)
+                if move:
+                    shutil.move(str(src_f), str(dst_f))
+                else:
+                    shutil.copy2(str(src_f), str(dst_f))
+                moved_files_count += 1
+                return True
+            except Exception:
+                try:
+                    shutil.copy2(str(src_f), str(dst_f))
+                    if move:
+                        src_f.unlink(missing_ok=True)
+                    moved_files_count += 1
+                    return True
+                except Exception:
+                    return False
+
+        # Move / materialize per-SKU images, previews, sidecars, and metadata
+        for row in moved_rows:
+            sku_s = str(row.get("SKU") or "").strip()
+            sku_up = sku_s.upper()
+            moved_skus_ordered.append(sku_s)
+
+            # Pop source metadata & geometry entries
+            m_entry: dict[str, Any] = {}
+            for km in list(src_meta.keys()):
+                if str(km).strip().upper() == sku_up:
+                    val = src_meta.pop(km)
+                    if isinstance(val, dict):
+                        m_entry = dict(val)
+                    break
+            g_entry = None
+            for kg in list(src_geom.keys()):
+                if str(kg).strip().upper() == sku_up:
+                    g_entry = src_geom.pop(kg)
+                    break
+            if g_entry is not None:
+                dst_geom[sku_s] = g_entry
+
+            # 1. Move batch-local Front / Back / Corners files & raw originals
+            f_fn = str(row.get("Front_File") or "").strip()
+            b_fn = str(row.get("Back_File") or "").strip()
+            c_fn = str(row.get("Corners_File") or "").strip()
+
+            moved_side_paths: dict[str, Optional[Path]] = {"F": None, "B": None, "C": None}
+            for col_name, side_tag, fn_val in (("Front_File", "F", f_fn), ("Back_File", "B", b_fn), ("Corners_File", "C", c_fn)):
+                if fn_val:
+                    sp = b_dir / fn_val
+                    if sp.is_file():
+                        dp = parked_dir / sp.name
+                        if _move_or_copy_file(sp, dp, move=True):
+                            moved_side_paths[side_tag] = dp
+                            row[col_name] = dp.name
+                    # Also carry any `.raw_orig.*` backup file sitting beside it
+                    raw_orig_dir = b_dir / "_raw_originals"
+                    if raw_orig_dir.is_dir():
+                        for rop in raw_orig_dir.iterdir():
+                            if rop.is_file() and sku_up in rop.name.upper():
+                                _move_or_copy_file(rop, parked_dir / "_raw_originals" / rop.name, move=True)
+
+            # Sweep any remaining SKU-named files in b_dir and b_dir/_previews (e.g. `_F.jpg`, `_B.jpg`, `_C.jpg`, `_F.webp`, `_B.webp`, `_diag.json`)
+            sku_pat = re.compile(
+                rf"(?:_\[{re.escape(sku_up)}\]_|(?:^|_){re.escape(sku_up)}_)",
+                re.IGNORECASE,
+            )
+            for fp in list(b_dir.iterdir()):
+                if fp.is_file() and sku_pat.search(fp.name):
+                    dp = parked_dir / fp.name
+                    if _move_or_copy_file(fp, dp, move=True):
+                        low_n = dp.name.lower()
+                        if moved_side_paths["F"] is None and re.search(r"_f\.[a-z0-9]+$", low_n):
+                            moved_side_paths["F"] = dp
+                            if not str(row.get("Front_File") or "").strip():
+                                row["Front_File"] = dp.name
+                        elif moved_side_paths["B"] is None and re.search(r"_b\.[a-z0-9]+$", low_n):
+                            moved_side_paths["B"] = dp
+                            if not str(row.get("Back_File") or "").strip():
+                                row["Back_File"] = dp.name
+                        elif moved_side_paths["C"] is None and re.search(r"_c\.[a-z0-9]+$", low_n):
+                            moved_side_paths["C"] = dp
+                            if not str(row.get("Corners_File") or "").strip():
+                                row["Corners_File"] = dp.name
+
+            src_prev_dir = b_dir / "_previews"
+            if src_prev_dir.is_dir():
+                for pp in list(src_prev_dir.iterdir()):
+                    if pp.is_file() and sku_pat.search(pp.name):
+                        _move_or_copy_file(pp, parked_previews / pp.name, move=True)
+
+            # 2. Stage-1 Preview-Only Materialization Fallback: if `_F` or `_B` wasn't inside b_dir,
+            #    materialize directly from `raw_front_path`/`raw_back_path` (applying swap/rotation)
+            if (moved_side_paths["F"] is None or moved_side_paths["B"] is None) and _resolve_batch_card_sources and _materialize_card_image:
+                try:
+                    resolved_src = _resolve_batch_card_sources(
+                        batch_dir=b_dir,
+                        row=row,
+                        meta_entry=m_entry,
+                        input_path=live_input_p,
+                        fallback_scan_path=live_fallback_p,
+                    )
+                    if moved_side_paths["F"] is None and resolved_src.get("src_f") is not None and resolved_src["src_f"].is_file():
+                        f_ext = resolved_src.get("f_ext") or ".jpg"
+                        dst_f_name = f"{sku_s}_F{f_ext}"
+                        dst_f_p = parked_dir / dst_f_name
+                        if _materialize_card_image(
+                            resolved_src["src_f"],
+                            dst_f_p,
+                            rotation_cw=int(resolved_src.get("rot_f") or 0),
+                            move_file=False,
+                            preserve_source_for_archive=True,
+                        ):
+                            moved_side_paths["F"] = dst_f_p
+                            row["Front_File"] = dst_f_name
+                            m_entry["front_rotation_cw"] = 0
+                            m_entry["raw_front_path"] = str(dst_f_p)
+                            moved_files_count += 1
+                    if moved_side_paths["B"] is None and resolved_src.get("src_b") is not None and resolved_src["src_b"].is_file():
+                        b_ext = resolved_src.get("b_ext") or ".jpg"
+                        dst_b_name = f"{sku_s}_B{b_ext}"
+                        dst_b_p = parked_dir / dst_b_name
+                        if _materialize_card_image(
+                            resolved_src["src_b"],
+                            dst_b_p,
+                            rotation_cw=int(resolved_src.get("rot_b") or 0),
+                            move_file=False,
+                            preserve_source_for_archive=True,
+                        ):
+                            moved_side_paths["B"] = dst_b_p
+                            row["Back_File"] = dst_b_name
+                            m_entry["back_rotation_cw"] = 0
+                            m_entry["raw_back_path"] = str(dst_b_p)
+                            moved_files_count += 1
+                    if moved_side_paths["F"] is not None and moved_side_paths["B"] is not None and m_entry.get("is_fb_swapped"):
+                        m_entry["is_fb_swapped"] = False
+                except Exception:
+                    pass
+
+            # Update preview paths in metadata & ensure lightweight `.webp` previews exist
+            for side_tag, p_key, raw_key in (("F", "preview_f_path", "raw_front_path"), ("B", "preview_b_path", "raw_back_path")):
+                dst_prev_p = parked_previews / f"{sku_s}_{side_tag}.webp"
+                if not dst_prev_p.is_file() and moved_side_paths[side_tag] is not None:
+                    _build_preview_webp_for_parked_side(moved_side_paths[side_tag], dst_prev_p)
+                if dst_prev_p.is_file():
+                    m_entry[p_key] = f"_previews/{dst_prev_p.name}"
+                else:
+                    m_entry.pop(p_key, None)
+                if moved_side_paths[side_tag] is not None:
+                    m_entry[raw_key] = str(moved_side_paths[side_tag])
+
+            # 3. Stamp provenance (`Original_Batch`, `Parked_At`, `Parked_Note`) & exact SKU preservation
+            orig_b = str(row.get("Original_Batch") or m_entry.get("original_batch") or "").strip() or b_name
+            eff_note = clean_note or str(row.get("Parked_Note") or m_entry.get("parked_note") or "").strip()
+            row["SKU"] = sku_s
+            row["Original_Batch"] = orig_b
+            row["Parked_At"] = parked_ts
+            row["Parked_Note"] = eff_note
+            m_entry["original_batch"] = orig_b
+            m_entry["parked_at"] = parked_ts
+            m_entry["parked_note"] = eff_note
+            m_entry["pending_rename"] = False
+            if sku_up in detached_split_skus:
+                m_entry["stack_detached"] = True
+                row["Stack_ID"] = ""
+                row["Stack_Role"] = "leader"
+                row["Stack_Count"] = "1"
+                row["Stack_Seq"] = "1"
+                m_entry["stack_id"] = ""
+                m_entry["stack_role"] = "leader"
+                m_entry["stack_count"] = 1
+                m_entry["stack_seq"] = 1
+
+            dst_meta[sku_s] = m_entry
+
+        # Merge destination manifest columns & upsert rows by SKU
+        merged_dst_fields: list[str] = []
+        for col in list(dst_fields) + list(src_fields) + list(PARKED_EXTRA_MANIFEST_COLUMNS):
+            if col and col not in merged_dst_fields:
+                merged_dst_fields.append(col)
+
+        moved_by_sku_up = {str(r.get("SKU") or "").strip().upper(): r for r in moved_rows}
+        updated_dst_rows: list[dict[str, Any]] = []
+        seen_dst_up: set[str] = set()
+        for dr in dst_rows:
+            d_sk_up = str(dr.get("SKU") or "").strip().upper()
+            if d_sk_up in moved_by_sku_up:
+                updated_dst_rows.append(moved_by_sku_up[d_sk_up])
+                seen_dst_up.add(d_sk_up)
+            else:
+                updated_dst_rows.append(dr)
+                if d_sk_up:
+                    seen_dst_up.add(d_sk_up)
+        for mr in moved_rows:
+            m_sk_up = str(mr.get("SKU") or "").strip().upper()
+            if m_sk_up not in seen_dst_up:
+                updated_dst_rows.append(mr)
+                seen_dst_up.add(m_sk_up)
+
+        write_manifest_csv_rows(dst_man_p, merged_dst_fields, updated_dst_rows)
+        save_batch_items_metadata(parked_dir, dst_meta)
+        if dst_geom:
+            try:
+                _fast_atomic_write_bytes(dst_geom_p, json.dumps(dst_geom, indent=2).encode("utf-8"))
+            except Exception:
+                pass
+
+        # Update or clean up source batch
+        source_removed = False
+        if kept_rows:
+            write_manifest_csv_rows(man_p, src_fields, kept_rows)
+            save_batch_items_metadata(b_dir, src_meta)
+            if src_geom_p.is_file():
+                try:
+                    _fast_atomic_write_bytes(src_geom_p, json.dumps(src_geom, indent=2).encode("utf-8"))
+                except Exception:
+                    pass
+        else:
+            source_removed = True
+
+    # Outside batch locks: clean SQLite queue rows & recompute copy stacks on source + _Parked_Unknowns
+    q_cleanup = _remove_parked_skus_from_queue_db(
+        b_name,
+        moved_skus_ordered,
+        remaining_count=len(kept_rows),
+        db_path=db_path,
+    )
+    if source_removed:
+        try:
+            shutil.rmtree(b_dir, ignore_errors=True)
+        except Exception:
+            pass
+    else:
+        try:
+            from Core.copy_stacker import recompute_batch_copy_stacks
+
+            recompute_batch_copy_stacks(
+                b_name,
+                respect_detached=True,
+                batch_dir=b_dir,
+                db_path=db_path,
+            )
+        except Exception:
+            pass
+
+    try:
+        from Core.copy_stacker import recompute_batch_copy_stacks
+
+        recompute_batch_copy_stacks(
+            PARKED_UNKNOWNS_BATCH_NAME,
+            respect_detached=True,
+            batch_dir=parked_dir,
+            db_path=db_path,
+        )
+    except Exception:
+        pass
+
+    return 200, {
+        "ok": True,
+        "success": True,
+        "batch_name": b_name,
+        "parked_batch": PARKED_UNKNOWNS_BATCH_NAME,
+        "parked_count": len(moved_skus_ordered),
+        "parked_skus": moved_skus_ordered,
+        "moved_files": moved_files_count,
+        "remaining_count": len(kept_rows),
+        "parked_total_count": len(updated_dst_rows),
+        "source_batch_removed": source_removed,
+        "queue_cleanup": q_cleanup,
     }
 
 

@@ -535,10 +535,14 @@ def test_restack_endpoint_groups_existing_manifest_and_ui_bootloader(
         assert cards_by_sku["1019946"]["stack_count"] == 3 and cards_by_sku["1019946"]["Stack_Role"] == "member"
         assert cards_by_sku["1019947"]["stack_count"] == 3 and cards_by_sku["1019947"]["Stack_Role"] == "member"
 
-    # Verify App.jsx compiles cleanly through `_build_tabulas_react_html_v2` with `0.29.0-beta.4` & Re-Stack UI wired
+    # Verify App.jsx compiles cleanly through `_build_tabulas_react_html_v2` with version >= `0.29.0-beta.4` & Re-Stack UI wired
+    from Core.app_version import DEFAULT_FALLBACK_VERSION, parse_version_tuple
+
+    cur_ver = DEFAULT_FALLBACK_VERSION
+    assert parse_version_tuple(cur_ver) >= parse_version_tuple("0.29.0-beta.4")
     app_jsx_p = Path(__file__).resolve().parent.parent / "App.jsx"
     html = hub._build_tabulas_react_html_v2(app_jsx_p)
-    assert "0.29.0-beta.4" in html
+    assert cur_ver in html
     assert "/batches/stacks/restack" in html
     assert "📚 Re-Stack" in html
     m_src = re.search(r"<script[^>]*id=[\"']tabulas-jsx-source[\"'][^>]*>(.*?)</script>", html, re.S)
