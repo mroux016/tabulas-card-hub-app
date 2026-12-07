@@ -821,13 +821,13 @@ def test_active_only_scan_queue_summary_and_spaced_underscored_stage2_purge(
 # ==============================================================================
 def test_app_jsx_bootloader_compact_rows_reset_widths_and_version_sync() -> None:
     import launch_tabulas_hub as hub
-    from Core.app_version import APP_VERSION, DEFAULT_FALLBACK_VERSION
+    from Core.app_version import APP_VERSION, DEFAULT_FALLBACK_VERSION, parse_version_tuple
     from tools.check_or_bump_version import verify_version_sync
 
     ok_ver, ver_msg = verify_version_sync()
     assert ok_ver is True, ver_msg
-    assert DEFAULT_FALLBACK_VERSION == "0.29.0-beta.3"
-    assert APP_VERSION == "0.29.0-beta.3"
+    assert parse_version_tuple(DEFAULT_FALLBACK_VERSION) >= parse_version_tuple("0.29.0-beta.3")
+    assert parse_version_tuple(APP_VERSION) >= parse_version_tuple("0.29.0-beta.3")
 
     repo_root = Path(__file__).resolve().parent.parent
     jsx_path = repo_root / "App.jsx"
@@ -838,7 +838,7 @@ def test_app_jsx_bootloader_compact_rows_reset_widths_and_version_sync() -> None
     assert top_level_es == [], f"Unexpected top-level ES import/export in App.jsx: {top_level_es}"
 
     html_out = hub._build_tabulas_react_html_v2(jsx_path)
-    assert "0.29.0-beta.3" in html_out
+    assert APP_VERSION in html_out
     assert "Babel.transform" in html_out
 
     # Verify Guided Review 1.35x full-res upgrade, lazy loading >= 3, card-parallels-map, & CardSight quota/key UI

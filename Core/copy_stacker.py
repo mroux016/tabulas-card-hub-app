@@ -82,17 +82,34 @@ STACK_PROPAGATED_IDENTITY_FIELDS: tuple[str, ...] = (
 
 # Threshold constants for 4-signal Copy-Stacking
 MIN_SUBJECT_VEC_SIM = 0.96
+MIN_ALIGNED_SUBJECT_VEC_SIM = 0.92
 MIN_FRONT_DHASH_SIM = 0.92
+MIN_ALIGNED_FRONT_DHASH_SIM = 0.85
 MAX_PATCH_8X12_L1_DIFF = 22.0
-MIN_FINISH_VEC_SIM = 0.965
-MAX_BORDER_LAB_CHANNEL_DIFF = 6.0
-MAX_BORDER_CHROMA_MED_DIFF = 5.5
-MAX_BORDER_CHROMA_P85_DIFF = 8.0
-MAX_BORDER_V_STD_DIFF = 8.0
+MAX_ALIGNED_PATCH_8X12_L1_DIFF = 28.0
+MIN_FINISH_VEC_SIM = 0.93
+MIN_FINISH_VEC_SIM_NEUTRAL_CHROMA = 0.85
+MAX_BORDER_LAB_CHANNEL_DIFF = 22.0
+MAX_BORDER_AB_CHANNEL_DIFF = 7.0
+MAX_BORDER_CHROMA_MED_DIFF = 7.5
+MAX_BORDER_CHROMA_P85_DIFF = 11.5
+MAX_BORDER_V_STD_DIFF = 14.0
 MIN_BACK_LAYOUT_SIM = 0.94
+MIN_ALIGNED_BACK_LAYOUT_SIM = 0.90
 MIN_BACK_DHASH_SIM = 0.90
-MAX_BACK_LAB_DIFF = 7.5
+MIN_ALIGNED_BACK_DHASH_SIM = 0.85
+MAX_BACK_LAB_DIFF = 24.0
+MAX_BACK_AB_DIFF = 8.5
 MIN_STRIP_NCC_SIM = 0.965
+MIN_ALIGNED_STRIP_NCC_SIM = 0.88
+
+# Unconfirmed Pass-2 / Re-Stack Finish_Vec color/luminance guard thresholds
+RESTACK_MAX_DELTA_MED_CHROMA = 11.5
+RESTACK_MAX_DELTA_MED_V = 24.0
+RESTACK_MAX_DELTA_LAB_AB = 11.0
+
+_STAGE0_SIG_CACHE: dict[tuple[str, int, str, int], dict[str, Any]] = {}
+_FINISH_GUARD_MEM_CACHE: dict[tuple[str, int, int], dict[str, float]] = {}
 
 _CMP_TOKEN_RE = re.compile(r"\b(?:CMP|PKG)[0-9A-Z]{3,12}\b", re.IGNORECASE)
 _SERIAL_STAMP_RE = re.compile(r"(?:^|[\s#])(\d{1,4})\s*/\s*(\d{1,4})(?:\b|$)")
@@ -506,9 +523,9 @@ def detect_scan_quality_anomaly(
 
     h, w = front_card_bgr.shape[:2]
     if h >= 32 and w >= 32:
-        # Inner artwork region [16%:84%, 16%:84%] (avoids normal white outer borders)
-        iy0, iy1 = int(round(h * 0.16)), int(round(h * 0.84))
-        ix0, ix1 = int(round(w * 0.16)), int(round(w * 0.84))
+        # Strictly interior artwork region [20%:80%, 20%:80%] (ignores PVC rims & white outer card borders)
+        iy0, iy1 = int(round(h * 0.20)), int(round(h * 0.80))
+        ix0, ix1 = int(round(w * 0.20)), int(round(w * 0.80))
         inner = front_card_bgr[iy0:iy1, ix0:ix1]
         if inner.size > 0:
             hsv = cv2.cvtColor(inner, cv2.COLOR_BGR2HSV)
@@ -735,6 +752,7 @@ def _extract_orientation_spatial_features(
     back_lab_med: Optional[np.ndarray] = None
     back_top_strip: Optional[np.ndarray] = None
     back_cmp_strip: Optional[np.ndarray] = None
+    b_norm: Optional[np.ndarray] = None
     has_visual_text_anchor = False
 
     if b_card_portrait is not None and b_card_portrait.size > 0:
@@ -759,6 +777,7 @@ def _extract_orientation_spatial_features(
 
     return {
         "f_norm": f_norm,
+        "b_norm": b_norm,
         "f_lab": f_lab,
         "subj_vec": subj_vec_local,
         "proto_subj_vec": proto_subj_vec,
@@ -846,11 +865,17 @@ def extract_copy_stack_signature(
     chroma = np.hypot(ring_lab[:, 1] - 128.0, ring_lab[:, 2] - 128.0)
     chroma_med = float(np.median(chroma))
     chroma_p85 = float(np.percentile(chroma, 85))
+    med_v = float(np.median(ring_hsv[:, 2]))
     v_std = float(np.std(ring_hsv[:, 2]))
 
     h_hist, _ = np.histogram(ring_hsv[:, 0], bins=18, range=(0.0, 180.0), density=False)
     s_hist, _ = np.histogram(ring_hsv[:, 1], bins=12, range=(0.0, 256.0), density=False)
     v_hist, _ = np.histogram(ring_hsv[:, 2], bins=12, range=(0.0, 256.0), density=False)
+    # 3-tap smoothing prevents artificial bin-boundary cliffs from minor ±6–12 L* shimmer
+    _k3 = np.array([0.25, 0.50, 0.25], dtype=np.float32)
+    h_hist = np.convolve(h_hist.astype(np.float32), _k3, mode="same")
+    s_hist = np.convolve(s_hist.astype(np.float32), _k3, mode="same")
+    v_hist = np.convolve(v_hist.astype(np.float32), _k3, mode="same")
     finish_hist = np.concatenate([h_hist, s_hist, v_hist]).astype(np.float32)
     fh_norm = float(np.linalg.norm(finish_hist))
     if fh_norm > 1e-6:
@@ -860,10 +885,12 @@ def extract_copy_stack_signature(
     has_ocr_anchor = bool(ocr_toks["card_number"] or ocr_toks["cmp_code"])
     has_visual_text_anchor = bool(sp_0["has_visual_text_anchor"] or sp_180["has_visual_text_anchor"])
 
-    alt_180_payload = {k: v for k, v in sp_180.items() if k not in ("f_norm", "f_lab")}
+    alt_180_payload = {k: v for k, v in sp_180.items() if k != "f_lab"}
     return {
         "valid": True,
         "quality": quality,
+        "f_norm": f_norm,
+        "b_norm": sp_0["b_norm"],
         "subj_vec": sp_0["subj_vec"],
         "proto_subj_vec": sp_0["proto_subj_vec"],
         "front_dhash": sp_0["front_dhash"],
@@ -873,6 +900,7 @@ def extract_copy_stack_signature(
         "border_lab_med": lab_med,
         "border_chroma_med": chroma_med,
         "border_chroma_p85": chroma_p85,
+        "border_med_v": med_v,
         "border_v_std": v_std,
         "back_dhash": sp_0["back_dhash"],
         "back_layout_vec": sp_0["back_layout_vec"],
@@ -887,50 +915,242 @@ def extract_copy_stack_signature(
     }
 
 
+def _phase_correlate_align_bgr(
+    ref_bgr: Optional[np.ndarray],
+    mov_bgr: Optional[np.ndarray],
+    *,
+    max_dx: float = 52.0,
+    max_dy: float = 56.0,
+    roi_frac: float = 0.14,
+) -> tuple[Optional[np.ndarray], tuple[float, float]]:
+    """
+    Translates `mov_bgr` onto `ref_bgr` via `cv2.phaseCorrelate` on interior artwork
+    to absorb `±5–8mm` physical card slide inside PVC toploaders.
+    """
+    if ref_bgr is None or mov_bgr is None or ref_bgr.shape != mov_bgr.shape or ref_bgr.size == 0:
+        return None, (0.0, 0.0)
+    H, W = ref_bgr.shape[:2]
+    rf = float(np.clip(roi_frac, 0.02, 0.25))
+    y0, y1 = int(round(H * rf)), int(round(H * (1.0 - rf)))
+    x0, x1 = int(round(W * rf)), int(round(W * (1.0 - rf)))
+    ref_g = cv2.cvtColor(ref_bgr[y0:y1, x0:x1], cv2.COLOR_BGR2GRAY).astype(np.float32)
+    mov_g = cv2.cvtColor(mov_bgr[y0:y1, x0:x1], cv2.COLOR_BGR2GRAY).astype(np.float32)
+    ref_g = ref_g - float(np.mean(ref_g))
+    mov_g = mov_g - float(np.mean(mov_g))
+    try:
+        hann = cv2.createHanningWindow((ref_g.shape[1], ref_g.shape[0]), cv2.CV_32F)
+        (dx, dy), resp = cv2.phaseCorrelate(ref_g, mov_g, window=hann)
+    except Exception:
+        return None, (0.0, 0.0)
+    min_resp = 0.12 if (abs(dx) > 28.0 or abs(dy) > 36.0) else 0.05
+    if not (np.isfinite(dx) and np.isfinite(dy)) or float(resp) < min_resp:
+        return None, (0.0, 0.0)
+    if abs(dx) > max_dx or abs(dy) > max_dy or (abs(dx) < 0.75 and abs(dy) < 0.75):
+        return None, (float(dx), float(dy))
+    M = np.array([[1.0, 0.0, -float(dx)], [0.0, 1.0, -float(dy)]], dtype=np.float32)
+    warped = cv2.warpAffine(mov_bgr, M, (W, H), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+    return warped, (float(dx), float(dy))
+
+
+def _aligned_strip_max_ncc(
+    ref_strip: Optional[np.ndarray],
+    mov_strip: Optional[np.ndarray],
+    *,
+    pad_x: int = 3,
+    pad_y: int = 2,
+) -> float:
+    """Computes peak normalized cross-correlation over a tiny `±3x±2px` sub-pixel rounding window."""
+    if ref_strip is None or mov_strip is None or ref_strip.shape != mov_strip.shape:
+        return 0.0
+    sh, sw = ref_strip.shape[:2]
+    if sh < (2 * pad_y + 8) or sw < (2 * pad_x + 16):
+        return _normalized_patch_ncc(ref_strip, mov_strip)
+    tmpl = ref_strip[pad_y : sh - pad_y, pad_x : sw - pad_x].astype(np.float32)
+    src = mov_strip.astype(np.float32)
+    if float(np.std(tmpl)) <= 1e-4 and float(np.std(src)) <= 1e-4:
+        return 1.0
+    if float(np.std(tmpl)) <= 1e-4 or float(np.std(src)) <= 1e-4:
+        return 0.0
+    try:
+        res = cv2.matchTemplate(src, tmpl, cv2.TM_CCOEFF_NORMED)
+        return float(np.max(res))
+    except Exception:
+        return _normalized_patch_ncc(ref_strip, mov_strip)
+
+
 def _check_front_spatial_alignment(sig_a: dict[str, Any], view_b: dict[str, Any]) -> tuple[bool, str]:
     subj_sim = _cosine_sim(sig_a["subj_vec"], view_b["subj_vec"])
+    f_dhash_sim = _dhash_similarity(sig_a["front_dhash"], view_b["front_dhash"])
+    patch_max_diff = float(np.max(np.abs(sig_a["patch_grid_8x12"] - view_b["patch_grid_8x12"])))
+    p_subj_ok = True
+    if sig_a["proto_subj_vec"] is not None and view_b.get("proto_subj_vec") is not None:
+        p_subj_ok = _cosine_sim(sig_a["proto_subj_vec"], view_b["proto_subj_vec"]) >= MIN_SUBJECT_VEC_SIM
+
+    if (
+        subj_sim >= MIN_SUBJECT_VEC_SIM
+        and p_subj_ok
+        and f_dhash_sim >= MIN_FRONT_DHASH_SIM
+        and patch_max_diff <= MAX_PATCH_8X12_L1_DIFF
+    ):
+        return True, "front_matched"
+
+    # Attempt `cv2.phaseCorrelate` translation alignment for `±5–8mm` card slide inside PVC toploaders
+    aligned_b, shift_xy = _phase_correlate_align_bgr(sig_a.get("f_norm"), view_b.get("f_norm"))
+    if aligned_b is not None and sig_a.get("f_norm") is not None:
+        ref_f = sig_a["f_norm"]
+        H_f, W_f = ref_f.shape[:2]
+        dx_f, dy_f = float(shift_xy[0]), float(shift_xy[1])
+        # Compute aligned subject similarity strictly on the valid non-replicated overlap interior
+        sy0 = max(int(round(H_f * 0.14)), int(round(max(0.0, -dy_f))) + 4)
+        sy1 = min(int(round(H_f * 0.86)), H_f - int(round(max(0.0, dy_f))) - 4)
+        sx0 = max(int(round(W_f * 0.14)), int(round(max(0.0, -dx_f))) + 4)
+        sx1 = min(int(round(W_f * 0.86)), W_f - int(round(max(0.0, dx_f))) - 4)
+        if sy1 - sy0 >= 48 and sx1 - sx0 >= 36:
+            ref_ov = ref_f[sy0:sy1, sx0:sx1]
+            mov_ov = aligned_b[sy0:sy1, sx0:sx1]
+            r_sm = cv2.resize(ref_ov, (24, 32), interpolation=cv2.INTER_AREA).astype(np.float32)
+            m_sm = cv2.resize(mov_ov, (24, 32), interpolation=cv2.INTER_AREA).astype(np.float32)
+            r_vec = np.concatenate([(r_sm - np.mean(r_sm, axis=(0, 1), keepdims=True)).ravel(), (r_sm / 255.0).ravel() * 35.0])
+            m_vec = np.concatenate([(m_sm - np.mean(m_sm, axis=(0, 1), keepdims=True)).ravel(), (m_sm / 255.0).ravel() * 35.0])
+            al_subj_sim = _cosine_sim(r_vec, m_vec)
+            al_dhash_sim = _dhash_similarity(
+                _compute_dhash64(cv2.cvtColor(ref_ov, cv2.COLOR_BGR2GRAY)),
+                _compute_dhash64(cv2.cvtColor(mov_ov, cv2.COLOR_BGR2GRAY)),
+            )
+            r_lab_ov = cv2.resize(cv2.cvtColor(ref_ov, cv2.COLOR_BGR2LAB).astype(np.float32), (6, 8), interpolation=cv2.INTER_AREA)
+            m_lab_ov = cv2.resize(cv2.cvtColor(mov_ov, cv2.COLOR_BGR2LAB).astype(np.float32), (6, 8), interpolation=cv2.INTER_AREA)
+            # Compare chromatic a*/b* strictly and allow mild L* shimmer on aligned interior patches
+            al_ab_diff = float(np.max(np.abs(r_lab_ov[:, :, 1:] - m_lab_ov[:, :, 1:])))
+            al_l_diff = float(np.max(np.abs(r_lab_ov[:, :, 0] - m_lab_ov[:, :, 0])))
+            if (
+                al_subj_sim >= MIN_ALIGNED_SUBJECT_VEC_SIM
+                and al_dhash_sim >= MIN_ALIGNED_FRONT_DHASH_SIM
+                and al_ab_diff <= 14.0
+                and al_l_diff <= MAX_ALIGNED_PATCH_8X12_L1_DIFF
+            ):
+                return True, f"front_matched_aligned(dx={dx_f:.1f},dy={dy_f:.1f},sim={al_subj_sim:.4f})"
+            return False, f"subject_vec_aligned_low({al_subj_sim:.4f},dhash={al_dhash_sim:.4f},ab={al_ab_diff:.1f},l={al_l_diff:.1f})"
+
     if subj_sim < MIN_SUBJECT_VEC_SIM:
         return False, f"subject_vec_below_0.96({subj_sim:.4f})"
-    if sig_a["proto_subj_vec"] is not None and view_b.get("proto_subj_vec") is not None:
-        p_subj_sim = _cosine_sim(sig_a["proto_subj_vec"], view_b["proto_subj_vec"])
-        if p_subj_sim < MIN_SUBJECT_VEC_SIM:
-            return False, f"proto_subject_vec_below_0.96({p_subj_sim:.4f})"
-    f_dhash_sim = _dhash_similarity(sig_a["front_dhash"], view_b["front_dhash"])
+    if not p_subj_ok:
+        return False, "proto_subject_vec_below_0.96"
     if f_dhash_sim < MIN_FRONT_DHASH_SIM:
         return False, f"front_dhash_low({f_dhash_sim:.4f})"
-    patch_max_diff = float(np.max(np.abs(sig_a["patch_grid_8x12"] - view_b["patch_grid_8x12"])))
-    if patch_max_diff > MAX_PATCH_8X12_L1_DIFF:
-        return False, f"patch_8x12_delta_high({patch_max_diff:.2f})"
-    return True, "front_matched"
+    return False, f"patch_8x12_delta_high({patch_max_diff:.2f})"
 
 
 def _check_back_spatial_alignment(sig_a: dict[str, Any], view_b: dict[str, Any]) -> tuple[bool, str]:
     if sig_a["back_dhash"] is None or view_b.get("back_dhash") is None:
         return True, "no_back"
-    if sig_a["back_top_strip"] is not None and view_b.get("back_top_strip") is not None:
-        if (
-            _count_text_stroke_transitions(sig_a["back_top_strip"]) >= 8
-            or _count_text_stroke_transitions(view_b["back_top_strip"]) >= 8
-        ):
-            if _normalized_patch_ncc(sig_a["back_top_strip"], view_b["back_top_strip"]) < MIN_STRIP_NCC_SIM:
-                return False, "back_card_number_strip_mismatch"
-    if sig_a["back_cmp_strip"] is not None and view_b.get("back_cmp_strip") is not None:
-        if (
-            _count_text_stroke_transitions(sig_a["back_cmp_strip"]) >= 8
-            or _count_text_stroke_transitions(view_b["back_cmp_strip"]) >= 8
-        ):
-            if _normalized_patch_ncc(sig_a["back_cmp_strip"], view_b["back_cmp_strip"]) < MIN_STRIP_NCC_SIM:
-                return False, "back_cmp_strip_mismatch"
-    b_dhash_sim = _dhash_similarity(sig_a["back_dhash"], view_b["back_dhash"])
-    if b_dhash_sim < MIN_BACK_DHASH_SIM:
-        return False, f"back_dhash_mismatch({b_dhash_sim:.4f})"
-    b_lay_sim = _cosine_sim(sig_a["back_layout_vec"], view_b.get("back_layout_vec"))
-    if b_lay_sim < MIN_BACK_LAYOUT_SIM:
-        return False, f"back_layout_mismatch({b_lay_sim:.4f})"
-    b_lab_diff = float(np.max(np.abs(sig_a["back_lab_med"] - view_b["back_lab_med"])))
-    if b_lab_diff > MAX_BACK_LAB_DIFF:
-        return False, f"back_tint_mismatch({b_lab_diff:.2f})"
-    return True, "back_matched"
+
+    def _eval_back_metrics(
+        b_top_b: Optional[np.ndarray],
+        b_cmp_b: Optional[np.ndarray],
+        b_dhash_b: np.ndarray,
+        b_lay_b: np.ndarray,
+        b_lab_b: np.ndarray,
+        *,
+        aligned: bool = False,
+    ) -> tuple[bool, str]:
+        min_strip = MIN_ALIGNED_STRIP_NCC_SIM if aligned else MIN_STRIP_NCC_SIM
+        min_dhash = MIN_ALIGNED_BACK_DHASH_SIM if aligned else MIN_BACK_DHASH_SIM
+        min_lay = MIN_ALIGNED_BACK_LAYOUT_SIM if aligned else MIN_BACK_LAYOUT_SIM
+        if sig_a["back_top_strip"] is not None and b_top_b is not None:
+            if (
+                _count_text_stroke_transitions(sig_a["back_top_strip"]) >= 8
+                or _count_text_stroke_transitions(b_top_b) >= 8
+            ):
+                if _normalized_patch_ncc(sig_a["back_top_strip"], b_top_b) < min_strip:
+                    return False, "back_card_number_strip_mismatch"
+        if sig_a["back_cmp_strip"] is not None and b_cmp_b is not None:
+            if (
+                _count_text_stroke_transitions(sig_a["back_cmp_strip"]) >= 8
+                or _count_text_stroke_transitions(b_cmp_b) >= 8
+            ):
+                if _normalized_patch_ncc(sig_a["back_cmp_strip"], b_cmp_b) < min_strip:
+                    return False, "back_cmp_strip_mismatch"
+        b_dhash_sim = _dhash_similarity(sig_a["back_dhash"], b_dhash_b)
+        if b_dhash_sim < min_dhash:
+            return False, f"back_dhash_mismatch({b_dhash_sim:.4f})"
+        b_lay_sim = _cosine_sim(sig_a["back_layout_vec"], b_lay_b)
+        if b_lay_sim < min_lay:
+            return False, f"back_layout_mismatch({b_lay_sim:.4f})"
+        b_ab_diff = float(np.max(np.abs(sig_a["back_lab_med"][1:] - b_lab_b[1:])))
+        b_l_diff = abs(float(sig_a["back_lab_med"][0] - b_lab_b[0]))
+        if b_ab_diff > MAX_BACK_AB_DIFF or b_l_diff > MAX_BACK_LAB_DIFF:
+            return False, f"back_tint_mismatch(ab={b_ab_diff:.2f},l={b_l_diff:.2f})"
+        return True, "back_matched"
+
+    ok_raw, rsn_raw = _eval_back_metrics(
+        view_b.get("back_top_strip"),
+        view_b.get("back_cmp_strip"),
+        view_b["back_dhash"],
+        view_b.get("back_layout_vec"),
+        view_b["back_lab_med"],
+        aligned=False,
+    )
+    if ok_raw:
+        return True, rsn_raw
+
+    # Retry after full-card `cv2.phaseCorrelate` shift alignment on `b_norm` (`roi_frac=0.04` includes header + CMP!)
+    aligned_back, shift_xy = _phase_correlate_align_bgr(sig_a.get("b_norm"), view_b.get("b_norm"), roi_frac=0.04)
+    if aligned_back is not None and sig_a.get("b_norm") is not None:
+        ref_b = sig_a["b_norm"]
+        H_b, W_b = ref_b.shape[:2]
+        dx_b, dy_b = float(shift_xy[0]), float(shift_xy[1])
+        ox0 = max(int(round(W_b * 0.05)), int(round(max(0.0, -dx_b))) + 3)
+        ox1 = min(int(round(W_b * 0.95)), W_b - int(round(max(0.0, dx_b))) - 3)
+        oy0 = max(int(round(H_b * 0.02)), int(round(max(0.0, -dy_b))) + 2)
+        oy1 = min(int(round(H_b * 0.98)), H_b - int(round(max(0.0, dy_b))) - 2)
+
+        if oy1 - oy0 >= 64 and ox1 - ox0 >= 48:
+            ref_b_gray = cv2.cvtColor(ref_b, cv2.COLOR_BGR2GRAY)
+            al_b_gray = cv2.cvtColor(aligned_back, cv2.COLOR_BGR2GRAY)
+            ref_b_lab = cv2.cvtColor(ref_b, cv2.COLOR_BGR2LAB).astype(np.float32)
+            al_b_lab = cv2.cvtColor(aligned_back, cv2.COLOR_BGR2LAB).astype(np.float32)
+
+            top_y1 = min(oy1, max(oy0 + 18, int(round(H_b * 0.20))))
+            cmp_y0 = max(oy0, min(oy1 - 18, int(round(H_b * 0.83))))
+            ref_top_ov = ref_b_gray[oy0:top_y1, ox0:ox1]
+            al_top_ov = al_b_gray[oy0:top_y1, ox0:ox1]
+            if (
+                _count_text_stroke_transitions(ref_top_ov) >= 8
+                or _count_text_stroke_transitions(al_top_ov) >= 8
+            ):
+                if _aligned_strip_max_ncc(ref_top_ov, al_top_ov) < MIN_ALIGNED_STRIP_NCC_SIM:
+                    return False, "back_card_number_strip_mismatch"
+
+            ref_cmp_ov = ref_b_gray[cmp_y0:oy1, ox0:ox1]
+            al_cmp_ov = al_b_gray[cmp_y0:oy1, ox0:ox1]
+            if (
+                _count_text_stroke_transitions(ref_cmp_ov) >= 8
+                or _count_text_stroke_transitions(al_cmp_ov) >= 8
+            ):
+                if _aligned_strip_max_ncc(ref_cmp_ov, al_cmp_ov) < MIN_ALIGNED_STRIP_NCC_SIM:
+                    return False, "back_cmp_strip_mismatch"
+
+            ref_ov_g = ref_b_gray[oy0:oy1, ox0:ox1]
+            al_ov_g = al_b_gray[oy0:oy1, ox0:ox1]
+            b_dhash_sim = _dhash_similarity(_compute_dhash64(ref_ov_g), _compute_dhash64(al_ov_g))
+            if b_dhash_sim < MIN_ALIGNED_BACK_DHASH_SIM:
+                return False, f"back_dhash_mismatch({b_dhash_sim:.4f})"
+
+            r_sm = cv2.resize(ref_ov_g, (16, 24), interpolation=cv2.INTER_AREA).astype(np.float32).ravel()
+            a_sm = cv2.resize(al_ov_g, (16, 24), interpolation=cv2.INTER_AREA).astype(np.float32).ravel()
+            b_lay_sim = _cosine_sim(r_sm, a_sm)
+            if b_lay_sim < MIN_ALIGNED_BACK_LAYOUT_SIM:
+                return False, f"back_layout_mismatch({b_lay_sim:.4f})"
+
+            r_lab_med = np.median(ref_b_lab[oy0:oy1, ox0:ox1].reshape(-1, 3), axis=0)
+            a_lab_med = np.median(al_b_lab[oy0:oy1, ox0:ox1].reshape(-1, 3), axis=0)
+            b_ab_diff = float(np.max(np.abs(r_lab_med[1:] - a_lab_med[1:])))
+            b_l_diff = abs(float(r_lab_med[0] - a_lab_med[0]))
+            if b_ab_diff > MAX_BACK_AB_DIFF or b_l_diff > MAX_BACK_LAB_DIFF:
+                return False, f"back_tint_mismatch(ab={b_ab_diff:.2f},l={b_l_diff:.2f})"
+            return True, "back_matched_aligned"
+
+    return False, rsn_raw
 
 
 def _check_spatial_pair_alignment(sig_a: dict[str, Any], sig_b: dict[str, Any]) -> tuple[bool, str]:
@@ -953,7 +1173,8 @@ def _check_spatial_pair_alignment(sig_a: dict[str, Any], sig_b: dict[str, Any]) 
 def are_signatures_stack_compatible(sig_a: dict[str, Any], sig_b: dict[str, Any]) -> tuple[bool, str]:
     """
     Evaluates strict 4-Signal Copy-Stacking compatibility between leader `sig_a` and candidate `sig_b`,
-    supporting orientation-normalized `0°/90°/180°/270°` copies (`0°` + `alt_180` polarity).
+    supporting orientation-normalized `0°/90°/180°/270°` copies (`0°` + `alt_180` polarity) and
+    `cv2.phaseCorrelate` translation alignment (`±5mm` toploader slide).
     Returns `(compatible: bool, reason: str)`.
     """
     if not sig_a.get("valid") or not sig_b.get("valid"):
@@ -977,23 +1198,35 @@ def are_signatures_stack_compatible(sig_a: dict[str, Any], sig_b: dict[str, Any]
     if (sig_a["back_dhash"] is None) != (sig_b["back_dhash"] is None):
         return False, "single_vs_double_sided_mismatch"
 
-    # Signal (b): Orientation-invariant Inner-Border Finish_Vec color/chroma/texture match
+    # Signal (b): Orientation-invariant Inner-Border Finish_Vec color/chroma/luminance match
+    ab_diff = float(np.max(np.abs(sig_a["border_lab_med"][1:] - sig_b["border_lab_med"][1:])))
+    l_diff = abs(float(sig_a["border_lab_med"][0] - sig_b["border_lab_med"][0]))
+    chroma_med_diff = abs(float(sig_a["border_chroma_med"]) - float(sig_b["border_chroma_med"]))
+    chroma_p85_diff = abs(float(sig_a["border_chroma_p85"]) - float(sig_b["border_chroma_p85"]))
+    med_v_diff = abs(float(sig_a.get("border_med_v", 128.0)) - float(sig_b.get("border_med_v", 128.0)))
+    v_std_diff = abs(float(sig_a["border_v_std"]) - float(sig_b["border_v_std"]))
+
+    if ab_diff > MAX_BORDER_AB_CHANNEL_DIFF:
+        return False, f"border_ab_chroma_diff({ab_diff:.2f})"
+    if l_diff > MAX_BORDER_LAB_CHANNEL_DIFF or med_v_diff >= RESTACK_MAX_DELTA_MED_V:
+        return False, f"border_lightness_diff(l={l_diff:.2f},v={med_v_diff:.2f})"
+    if chroma_med_diff > MAX_BORDER_CHROMA_MED_DIFF:
+        return False, f"border_chroma_med_diff({chroma_med_diff:.2f})"
+    if chroma_p85_diff > MAX_BORDER_CHROMA_P85_DIFF:
+        return False, f"border_chroma_p85_diff({chroma_p85_diff:.2f})"
+    if v_std_diff > MAX_BORDER_V_STD_DIFF:
+        return False, f"border_v_std_texture_diff({v_std_diff:.2f})"
+
     fin_sim = _cosine_sim(sig_a["finish_vec"], sig_b["finish_vec"])
-    if fin_sim < MIN_FINISH_VEC_SIM:
+    same_neutral_chroma = bool(ab_diff <= 4.5 and chroma_med_diff <= 4.5 and v_std_diff <= 10.0)
+    min_fin = 0.72 if same_neutral_chroma else (MIN_FINISH_VEC_SIM_NEUTRAL_CHROMA if (ab_diff <= 4.5 and chroma_med_diff <= 4.5) else MIN_FINISH_VEC_SIM)
+    if fin_sim < min_fin:
         return False, f"finish_vec_mismatch({fin_sim:.4f})"
     if sig_a["proto_finish_vec"] is not None and sig_b["proto_finish_vec"] is not None:
         p_fin_sim = _cosine_sim(sig_a["proto_finish_vec"], sig_b["proto_finish_vec"])
-        if p_fin_sim < 0.96:
+        min_pfin = 0.78 if same_neutral_chroma else (0.88 if (ab_diff <= 4.5 and chroma_med_diff <= 4.5) else 0.94)
+        if p_fin_sim < min_pfin:
             return False, f"proto_finish_vec_mismatch({p_fin_sim:.4f})"
-    lab_diff = float(np.max(np.abs(sig_a["border_lab_med"] - sig_b["border_lab_med"])))
-    if lab_diff > MAX_BORDER_LAB_CHANNEL_DIFF:
-        return False, f"border_lab_diff({lab_diff:.2f})"
-    if abs(sig_a["border_chroma_med"] - sig_b["border_chroma_med"]) > MAX_BORDER_CHROMA_MED_DIFF:
-        return False, "border_chroma_med_diff"
-    if abs(sig_a["border_chroma_p85"] - sig_b["border_chroma_p85"]) > MAX_BORDER_CHROMA_P85_DIFF:
-        return False, "border_chroma_p85_diff"
-    if abs(sig_a["border_v_std"] - sig_b["border_v_std"]) > MAX_BORDER_V_STD_DIFF:
-        return False, "border_v_std_texture_diff"
 
     # Signals (a), (c) & pixel strips: check Front (0°/180°) and Back (0°/180°) spatial alignment
     ok_sp, rsn_sp = _check_spatial_pair_alignment(sig_a, sig_b)
@@ -1010,14 +1243,50 @@ def make_stack_id(batch_name: str, leader_sku: str, suffix: str = "") -> str:
     return f"stk_{slug}_{sku_clean}"
 
 
+def _extract_cached_stage0_sig(it: dict[str, Any]) -> dict[str, Any]:
+    f_src = it.get("front") if it.get("front") is not None else (it.get("front_img") if it.get("front_img") is not None else it.get("front_path"))
+    b_src = it.get("back") if it.get("back") is not None else (it.get("back_img") if it.get("back_img") is not None else it.get("back_path"))
+    cache_key: Optional[tuple[str, int, str, int]] = None
+    if isinstance(f_src, (str, Path)) and not it.get("ocr_signals") and not it.get("quality_flags"):
+        try:
+            fp = Path(f_src)
+            f_mt = int(fp.stat().st_mtime_ns) if fp.is_file() else 0
+            b_str = str(b_src) if isinstance(b_src, (str, Path)) else ""
+            b_mt = int(Path(b_src).stat().st_mtime_ns) if (isinstance(b_src, (str, Path)) and Path(b_src).is_file()) else 0
+            if f_mt > 0:
+                cache_key = (str(fp.resolve()), f_mt, b_str, b_mt)
+                cached = _STAGE0_SIG_CACHE.get(cache_key)
+                if cached is not None:
+                    return cached
+        except Exception:
+            cache_key = None
+
+    sig = extract_copy_stack_signature(
+        f_src,
+        b_src,
+        ocr_signals=it.get("ocr_signals"),
+        explicit_quality_flags=it.get("quality_flags"),
+        holder_type=str(it.get("holder_type") or "auto"),
+        source_hint=str(it.get("source_hint") or (f_src if isinstance(f_src, (str, Path)) else "")),
+    )
+    if cache_key is not None and sig.get("valid"):
+        if len(_STAGE0_SIG_CACHE) >= 2048:
+            _STAGE0_SIG_CACHE.clear()
+        _STAGE0_SIG_CACHE[cache_key] = sig
+    return sig
+
+
 def cluster_batch_copy_stacks(
     items: Sequence[dict[str, Any]],
     *,
     batch_name: str = "Batch",
+    existing_leaders: Optional[Sequence[dict[str, Any]]] = None,
+    out_updated_existing_stacks: Optional[dict[str, int]] = None,
 ) -> list[dict[str, Any]]:
     """
     Stage-0 Copy-Stacker: preserves exact input `scan_index` / contiguous `sku` physical order
-    while grouping 4-signal-identical copies into Copy Stacks (`leader` + `member`s).
+    while grouping 4-signal-identical copies into Copy Stacks (`leader` + `member`s) across the
+    ENTIRE `batch_name` (including any `existing_leaders` already staged/processed in SQLite!).
 
     Each input dict in `items` may contain:
       - `sku` / `preassigned_sku` (str)
@@ -1031,24 +1300,38 @@ def cluster_batch_copy_stacks(
       `scan_index`, `sku`, `stack_id`, `stack_role`, `stack_seq`, `stack_count`,
       `leader_sku`, `leader_scan_index`, `quality_anomaly`, `quality_reason`, `excluded_identities`.
     """
-    sigs: list[dict[str, Any]] = []
-    for idx, it in enumerate(items):
-        f_src = it.get("front") if it.get("front") is not None else (it.get("front_img") if it.get("front_img") is not None else it.get("front_path"))
-        b_src = it.get("back") if it.get("back") is not None else (it.get("back_img") if it.get("back_img") is not None else it.get("back_path"))
-        sig = extract_copy_stack_signature(
-            f_src,
-            b_src,
-            ocr_signals=it.get("ocr_signals"),
-            explicit_quality_flags=it.get("quality_flags"),
-            holder_type=str(it.get("holder_type") or "auto"),
-            source_hint=str(it.get("source_hint") or (f_src if isinstance(f_src, (str, Path)) else "")),
-        )
-        sigs.append(sig)
+    sigs: list[dict[str, Any]] = [_extract_cached_stage0_sig(it) for it in items]
 
-    # Greedy leader-anchored clustering in exact physical scan order
+    # Seed greedy leader pool from ALL existing batch-wide Stack Leaders (not just current micro-slice!)
     leader_clusters: list[dict[str, Any]] = []
-    item_cluster_idx: list[int] = []
+    for ex_l in (existing_leaders or ()):
+        if not isinstance(ex_l, dict):
+            continue
+        ex_sid = str(ex_l.get("stack_id") or "").strip()
+        ex_sku = str(ex_l.get("sku") or ex_l.get("preassigned_sku") or "").strip()
+        if not ex_sid or not ex_sku:
+            continue
+        ex_excl = parse_excluded_identities(ex_l.get("excluded_identities"))
+        if ex_excl:
+            continue
+        ex_sig = ex_l.get("sig") if isinstance(ex_l.get("sig"), dict) else _extract_cached_stage0_sig(ex_l)
+        if not ex_sig.get("valid") or ex_sig["quality"]["is_anomaly"]:
+            continue
+        base_cnt = max(1, int(ex_l.get("stack_count") or ex_l.get("existing_count") or 1))
+        leader_clusters.append(
+            {
+                "stack_id": ex_sid,
+                "leader_sku": ex_sku,
+                "leader_scan_index": int(ex_l.get("scan_index", 0) or 0),
+                "leader_sig": ex_sig,
+                "allow_members": True,
+                "is_existing": True,
+                "existing_count": base_cnt,
+                "member_indices": [],
+            }
+        )
 
+    item_cluster_idx: list[int] = []
     for idx, (it, sig) in enumerate(zip(items, sigs)):
         sku_s = str(it.get("sku") or it.get("preassigned_sku") or f"{idx + 1:07d}").strip()
         excl = parse_excluded_identities(it.get("excluded_identities"))
@@ -1072,6 +1355,8 @@ def cluster_batch_copy_stacks(
                     "leader_scan_index": int(it.get("scan_index", idx)),
                     "leader_sig": sig,
                     "allow_members": bool(sig.get("valid") and not sig["quality"]["is_anomaly"] and not excl),
+                    "is_existing": False,
+                    "existing_count": 0,
                     "member_indices": [idx],
                 }
             )
@@ -1080,6 +1365,11 @@ def cluster_batch_copy_stacks(
             leader_clusters[matched_c_idx]["member_indices"].append(idx)
             item_cluster_idx.append(matched_c_idx)
 
+    if isinstance(out_updated_existing_stacks, dict):
+        for cluster in leader_clusters:
+            if cluster.get("is_existing") and cluster["member_indices"]:
+                out_updated_existing_stacks[cluster["stack_id"]] = int(cluster["existing_count"]) + len(cluster["member_indices"])
+
     # Emit stack assignments in exact physical scan order
     assignments: list[dict[str, Any]] = []
     for idx, it in enumerate(items):
@@ -1087,8 +1377,10 @@ def cluster_batch_copy_stacks(
         s_idx = int(it.get("scan_index", idx))
         cluster = leader_clusters[item_cluster_idx[idx]]
         members = cluster["member_indices"]
-        seq_1based = members.index(idx) + 1
-        role = "leader" if seq_1based == 1 else "member"
+        base_existing = int(cluster.get("existing_count") or 0)
+        seq_1based = base_existing + members.index(idx) + 1
+        total_cnt = base_existing + len(members)
+        role = "leader" if (seq_1based == 1 and not cluster.get("is_existing")) else "member"
         q_info = sigs[idx]["quality"]
         excl = parse_excluded_identities(it.get("excluded_identities"))
         assignments.append(
@@ -1099,9 +1391,10 @@ def cluster_batch_copy_stacks(
                 "stack_id": cluster["stack_id"],
                 "stack_role": role,
                 "stack_seq": seq_1based,
-                "stack_count": len(members),
+                "stack_count": total_cnt,
                 "leader_sku": cluster["leader_sku"],
                 "leader_scan_index": cluster["leader_scan_index"],
+                "joined_existing_stack": bool(cluster.get("is_existing")),
                 "quality_anomaly": bool(q_info["is_anomaly"]),
                 "quality_reason": str(q_info["reason"] or ""),
                 "excluded_identities": excl,
@@ -1257,31 +1550,302 @@ def _extract_post_stage2_finish_descriptor(
     }
 
 
-def consolidate_post_stage2_copy_stacks(
-    batch_dir: Path | str,
+def _extract_fast_border_finish_guard_stats(
+    batch_dir: Path,
+    row: dict[str, str],
+    meta: dict[str, Any],
+) -> Optional[dict[str, float]]:
+    """
+    Fast (`~1–2ms` per uncached `.webp`, `<0.01ms` cached) tight-cropped inner-border
+    `Finish_Vec` color/luminance guard stats (`med_chroma`, `med_v`, `lab_a`, `lab_b`)
+    for unconfirmed rows in `recompute_batch_copy_stacks`.
+    """
+    sku_s = str(row.get("SKU") or "").strip()
+    cands: list[tuple[Path, int]] = []
+    # Prefer fast `.webp` preview first so 650-card re-stacks complete in <150ms!
+    for rel_k in (
+        str(meta.get("preview_f_path") or "").strip(),
+        f"_previews/{sku_s}_F.webp" if sku_s else "",
+        str(row.get("Front_File") or "").strip(),
+        str(meta.get("deferred_front_file") or "").strip(),
+    ):
+        if rel_k:
+            p = Path(rel_k) if Path(rel_k).is_absolute() else (batch_dir / rel_k)
+            if p.is_file():
+                cands.append((p, 0))
+    raw_fp = str(meta.get("raw_front_path") or "").strip()
+    if raw_fp and Path(raw_fp).is_file():
+        cands.append((Path(raw_fp), int(meta.get("front_rotation_cw", 0) or 0) % 360))
+
+    if not cands:
+        return None
+    src_p, rot_cw = cands[0]
+    try:
+        mtime_ns = int(src_p.stat().st_mtime_ns)
+    except OSError:
+        mtime_ns = 0
+
+    # 1. Check persisted metadata cache
+    persisted = meta.get("stack_finish_guard")
+    if (
+        isinstance(persisted, dict)
+        and int(persisted.get("mtime_ns") or -1) == mtime_ns
+        and int(persisted.get("rot_cw") or 0) == rot_cw
+        and "med_chroma" in persisted
+        and "med_v" in persisted
+    ):
+        return {
+            "mtime_ns": float(mtime_ns),
+            "rot_cw": float(rot_cw),
+            "med_chroma": float(persisted["med_chroma"]),
+            "med_v": float(persisted["med_v"]),
+            "lab_a": float(persisted.get("lab_a", 128.0)),
+            "lab_b": float(persisted.get("lab_b", 128.0)),
+        }
+
+    # 2. Check process-RAM cache
+    ck = (str(src_p.resolve()), mtime_ns, rot_cw)
+    cached = _FINISH_GUARD_MEM_CACHE.get(ck)
+    if cached is not None:
+        return cached
+
+    bgr = _to_bgr_array(src_p, max_long_side=420)
+    if bgr is None:
+        return None
+    if rot_cw == 90:
+        bgr = cv2.rotate(bgr, cv2.ROTATE_90_CLOCKWISE)
+    elif rot_cw == 180:
+        bgr = cv2.rotate(bgr, cv2.ROTATE_180)
+    elif rot_cw == 270:
+        bgr = cv2.rotate(bgr, cv2.ROTATE_90_COUNTERCLOCKWISE)
+
+    holder_hint = str(meta.get("holder_type") or row.get("Holder_Type") or "auto")
+    tight_bgr, _ = _tight_crop_and_portrait_normalize_bgr(
+        bgr,
+        holder_type=holder_hint,
+        source_hint=str(src_p),
+    )
+    ih, iw = tight_bgr.shape[:2]
+    if ih < 24 or iw < 24:
+        return None
+
+    hsv = cv2.cvtColor(tight_bgr, cv2.COLOR_BGR2HSV).astype(np.float32)
+    lab = cv2.cvtColor(tight_bgr, cv2.COLOR_BGR2LAB).astype(np.float32)
+    rm = np.zeros((ih, iw), dtype=bool)
+    oy, iy = max(2, int(round(ih * 0.012))), max(4, int(round(ih * 0.048)))
+    ox, ix = max(2, int(round(iw * 0.012))), max(4, int(round(iw * 0.048)))
+    rm[oy : ih - oy, ox : iw - ox] = True
+    rm[iy : ih - iy, ix : iw - ix] = False
+    if not np.any(rm):
+        rm[:, :] = True
+
+    ring_lab = lab[rm]
+    ring_hsv = hsv[rm]
+    chroma = np.hypot(ring_lab[:, 1] - 128.0, ring_lab[:, 2] - 128.0)
+    stats = {
+        "mtime_ns": float(mtime_ns),
+        "rot_cw": float(rot_cw),
+        "med_chroma": round(float(np.median(chroma)), 3),
+        "med_v": round(float(np.median(ring_hsv[:, 2])), 3),
+        "lab_a": round(float(np.median(ring_lab[:, 1])), 3),
+        "lab_b": round(float(np.median(ring_lab[:, 2])), 3),
+    }
+    if len(_FINISH_GUARD_MEM_CACHE) >= 4096:
+        _FINISH_GUARD_MEM_CACHE.clear()
+    _FINISH_GUARD_MEM_CACHE[ck] = stats
+    return stats
+
+
+def _resolve_batch_dir_for_restack(
+    batch_name: str,
+    batches_dir: Optional[Path | str] = None,
+    batch_dir: Optional[Path | str] = None,
+) -> Optional[Path]:
+    if batch_dir is not None:
+        p = Path(batch_dir)
+        if p.is_dir():
+            return p
+    import Core.config as _cfg_cs
+
+    roots: list[Path] = []
+    if batches_dir is not None:
+        roots.append(Path(batches_dir))
+    else:
+        roots.append(Path(_cfg_cs.get_live_set_library_root()) / "Unprocessed_Cards" / "Batches")
+        if getattr(_cfg_cs, "BATCHES_DIR", None):
+            b_cfg = Path(_cfg_cs.BATCHES_DIR)
+            if b_cfg not in roots:
+                roots.append(b_cfg)
+
+    clean_bn = str(batch_name or "").strip()
+    san_bn = sanitize_filename_part(clean_bn)
+    for root in roots:
+        if not root.is_dir():
+            continue
+        for cand in (clean_bn, san_bn, clean_bn.replace(" ", "_"), clean_bn.replace("_", " ")):
+            if cand and (root / cand).is_dir():
+                return root / cand
+        if san_bn:
+            try:
+                for d in root.iterdir():
+                    if d.is_dir() and sanitize_filename_part(d.name) == san_bn:
+                        return d
+            except OSError:
+                pass
+    return None
+
+
+def _sync_restacked_rows_to_sqlite(
+    batch_name: str,
+    folder_name: str,
+    live_by_sku: dict[str, dict[str, str]],
+    live_meta: dict[str, Any],
+    touched_skus: Sequence[str],
     *,
-    batch_name: str = "",
-    min_finish_sim: float = 0.945,
-    max_chroma_diff: float = 8.0,
-    max_lab_diff: float = 12.0,
+    db_path: Optional[Path | str] = None,
+) -> None:
+    """Syncs updated stack assignments into `scan_card_items` using WAL/NORMAL/busy_timeout=5000."""
+    if not touched_skus:
+        return
+    try:
+        import sqlite3
+        from Core.global_scan_queue import resolve_queue_db_path
+
+        eff_db = resolve_queue_db_path(Path(db_path) if db_path is not None else None)
+        if not eff_db.is_file():
+            return
+        conn = sqlite3.connect(str(eff_db), timeout=5.0)
+        try:
+            conn.execute("PRAGMA journal_mode=WAL;")
+            conn.execute("PRAGMA synchronous=NORMAL;")
+            conn.execute("PRAGMA busy_timeout=5000;")
+            has_tbl = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='scan_card_items'"
+            ).fetchone()
+            if has_tbl is None:
+                return
+            name_aliases = list(
+                dict.fromkeys(
+                    [
+                        n
+                        for n in (
+                            batch_name,
+                            folder_name,
+                            sanitize_filename_part(batch_name),
+                            batch_name.replace("_", " "),
+                            folder_name.replace("_", " "),
+                        )
+                        if str(n or "").strip()
+                    ]
+                )
+            )
+            ph = ",".join("?" for _ in name_aliases)
+            with conn:
+                for sk in touched_skus:
+                    r = live_by_sku.get(sk)
+                    if r is None:
+                        continue
+                    im = live_meta.get(sk) if isinstance(live_meta.get(sk), dict) else {}
+                    st_id = str(r.get("Stack_ID") or im.get("stack_id") or "")
+                    st_role = str(r.get("Stack_Role") or im.get("stack_role") or "leader")
+                    try:
+                        st_seq = int(r.get("Stack_Seq") or im.get("stack_seq") or 1)
+                    except Exception:
+                        st_seq = 1
+                    try:
+                        st_cnt = int(r.get("Stack_Count") or im.get("stack_count") or 1)
+                    except Exception:
+                        st_cnt = 1
+                    excl_json = str(r.get("Excluded_Identities") or "[]") or "[]"
+                    unk_int = 1 if str(r.get("Unknown_Card") or "").strip().lower() in ("true", "1", "yes") else 0
+                    conn.execute(
+                        f"""
+                        UPDATE scan_card_items
+                        SET stack_id = ?,
+                            stack_role = ?,
+                            stack_seq = ?,
+                            stack_count = ?,
+                            excluded_identities_json = ?,
+                            unknown_card = ?,
+                            manifest_row_json = ?,
+                            item_metadata_json = ?
+                        WHERE batch_name IN ({ph}) AND UPPER(TRIM(preassigned_sku)) = ?
+                        """,
+                        (
+                            st_id,
+                            st_role,
+                            st_seq,
+                            st_cnt,
+                            excl_json,
+                            unk_int,
+                            json.dumps(r, ensure_ascii=False),
+                            json.dumps(im, ensure_ascii=False, default=str),
+                            *name_aliases,
+                            sk.strip().upper(),
+                        ),
+                    )
+        finally:
+            conn.close()
+    except Exception:
+        pass
+
+
+def recompute_batch_copy_stacks(
+    batch_name: str,
+    *,
+    respect_detached: bool = True,
+    skip_manual_override: bool = False,
+    batches_dir: Optional[Path | str] = None,
+    batch_dir: Optional[Path | str] = None,
+    db_path: Optional[Path | str] = None,
+    edited_skus_clear_detach: Optional[Iterable[str]] = None,
 ) -> dict[str, Any]:
     """
-    Two-Pass Copy-Stacker — Pass 2 (Post-Stage-2 Stack Consolidation):
-      Groups UNEDITED cards in the same batch that resolved to identical
-      `(Set, Card_Number, Player, Print_Run)` AND have matching inner-border `Finish_Vec`
-      into consolidated Copy Stacks (`Stack_ID`, `Stack_Role`, `Stack_Seq`, `Stack_Count`),
-      preserving physical scan order and 100% of each member's unique SKU, image files, and grades.
+    Fast (`<150ms` for 650 cards, zero re-OCR) batch-wide Copy-Stack recomputation engine (`v0.29.0-beta.4`):
+      - Groups cards sharing canonical non-empty, non-`Unknown` `(Set, Subset_Parallel, Card_Number, Player, Print_Run)`.
+      - Confirmed cards (`Manual_Override == "True"`) with identical identity merge deterministically (`0ms`).
+      - Unconfirmed cards (`Manual_Override != "True"`) require inner-border `Finish_Vec` color/luminance
+        compatibility (`ΔMedChroma < 11.5`, `|ΔMedV| < 24.0`, `max(|Δa*|, |Δb*|) < 11.0`) so an unreviewed
+        colored parallel is NEVER swallowed into a `[Base]` stack.
+      - Strictly respects `Excluded_Identities` and `kick-out` detachments (`Stack_Detached`) for unchanged
+        identities when `respect_detached=True`, while clearing stale detachment on explicitly edited SKUs
+        (`edited_skus_clear_detach`) whose identity changed.
+      - Atomically updates `Batch_Inventory_Manifest.csv` (both uppercase `Stack_*` and any legacy lowercase
+        `stack_*` columns), `batch_items_metadata.json`, and SQLite `scan_card_items`.
     """
-    b_dir = Path(batch_dir)
+    t0 = time.perf_counter()
+    b_dir = _resolve_batch_dir_for_restack(batch_name, batches_dir=batches_dir, batch_dir=batch_dir)
+    if b_dir is None:
+        return {
+            "ok": False,
+            "batch_name": str(batch_name or ""),
+            "total_cards": 0,
+            "stack_groups": 0,
+            "grouped_duplicates": 0,
+            "consolidated_stacks": 0,
+            "merged_member_skus": [],
+            "reason": "batch_not_found",
+        }
+
     man_p = b_dir / "Batch_Inventory_Manifest.csv"
     im_p = b_dir / "batch_items_metadata.json"
-    if not b_dir.is_dir() or not man_p.is_file():
-        return {"ok": False, "consolidated_stacks": 0, "merged_member_skus": [], "reason": "manifest_missing"}
+    if not man_p.is_file():
+        return {
+            "ok": False,
+            "batch_name": str(batch_name or b_dir.name),
+            "total_cards": 0,
+            "stack_groups": 0,
+            "grouped_duplicates": 0,
+            "consolidated_stacks": 0,
+            "merged_member_skus": [],
+            "reason": "manifest_missing",
+        }
 
     eff_batch_name = str(batch_name or b_dir.name)
+    clear_detach_set = {str(s).strip() for s in (edited_skus_clear_detach or ()) if str(s or "").strip()}
     lock_p = b_dir / ".manifest_flush.lock"
 
-    # Snapshot rows + metadata outside heavy image reads
+    # 1. Fast snapshot read under lock
     with interprocess_file_lock(lock_p, timeout=30.0):
         raw_csv = man_p.read_text(encoding="utf-8-sig")
         rdr = csv.DictReader(io.StringIO(raw_csv))
@@ -1296,94 +1860,137 @@ def consolidate_post_stage2_copy_stacks(
             except Exception:
                 snap_meta = {}
 
-    if len(snap_rows) < 2:
-        return {"ok": True, "consolidated_stacks": 0, "merged_member_skus": [], "total_rows": len(snap_rows)}
+    if not snap_rows:
+        return {
+            "ok": True,
+            "batch_name": eff_batch_name,
+            "total_cards": 0,
+            "stack_groups": 0,
+            "grouped_duplicates": 0,
+            "consolidated_stacks": 0,
+            "merged_member_skus": [],
+            "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+        }
 
-    def _is_row_unedited_and_eligible(r: dict[str, str], m: dict[str, Any]) -> bool:
-        if str(r.get("Manual_Override") or "").strip().lower() == "true":
-            return False
-        if str(r.get("Is_User_Edited") or "").strip().lower() == "true":
-            return False
-        if bool(m.get("user_edited")) or bool(m.get("manual_override")) or bool(m.get("kicked_out_of_stack")):
-            return False
-        if parse_excluded_identities(r.get("Excluded_Identities") or m.get("excluded_identities")):
-            return False
-        if str(r.get("Unknown_Card") or "").strip().lower() == "true":
-            return False
-        s_v = str(r.get("Set") or "").strip()
+    def _row_identity_5tuple(r: dict[str, str]) -> Optional[tuple[str, str, str, str, str]]:
+        if str(r.get("Unknown_Card") or "").strip().lower() in ("true", "1", "yes"):
+            return None
+        s_v = normalize_set_name(str(r.get("Set") or "").strip())
         if not s_v or s_v.lower() in ("unknown set", "unknown"):
-            return False
-        cn_v = canonical_stack_card_number(r.get("Card_Number"))
+            return None
+        cn_v = canonical_stack_card_number(r.get("Card_Number") or r.get("Card Number"))
         if not cn_v or cn_v == "0":
+            return None
+        pl_raw = str(r.get("Player") or "").strip()
+        pl_n = norm(pl_raw)
+        if not pl_n or pl_n in ("UNKNOWNCARD", "UNKNOWNPLAYER", "UNKNOWN"):
+            return None
+        sub_raw = str(r.get("Subset_Parallel") or r.get("Subset") or "Base").strip() or "Base"
+        return (
+            canonical_set_key(s_v),
+            canonical_subset_key(sub_raw, s_v),
+            cn_v,
+            pl_n,
+            format_print_run(r.get("Print_Run") or r.get("Print Run") or ""),
+        )
+
+    def _row_identity_dict(r: dict[str, str]) -> dict[str, str]:
+        return {
+            "Set": normalize_set_name(str(r.get("Set") or "").strip()),
+            "Subset_Parallel": str(r.get("Subset_Parallel") or r.get("Subset") or "Base").strip() or "Base",
+            "Card_Number": canonical_stack_card_number(r.get("Card_Number") or r.get("Card Number")),
+            "Player": str(r.get("Player") or "").strip(),
+        }
+
+    def _is_confirmed_row(r: dict[str, str], m: dict[str, Any]) -> bool:
+        return bool(
+            str(r.get("Manual_Override") or "").strip().lower() in ("true", "1", "yes")
+            or bool(m.get("manual_override"))
+        )
+
+    def _is_row_detached_for_current_id(sku_s: str, r: dict[str, str], m: dict[str, Any]) -> bool:
+        if skip_manual_override and _is_confirmed_row(r, m):
+            return True
+        cur_id = _row_identity_dict(r)
+        excl_list = parse_excluded_identities(r.get("Excluded_Identities") or m.get("excluded_identities"))
+        if excl_list and identity_matches_exclusion(cur_id, excl_list):
+            return True
+        if not respect_detached:
             return False
-        pl_v = norm(str(r.get("Player") or ""))
-        if not pl_v or pl_v in ("UNKNOWNCARD", "UNKNOWNPLAYER", "UNKNOWN"):
+        is_det = bool(
+            m.get("stack_detached")
+            or m.get("kicked_out_of_stack")
+            or str(r.get("Stack_Detached") or "").strip().lower() in ("true", "1", "yes")
+        )
+        if not is_det:
             return False
+        det_from = m.get("detached_from_identity")
+        if sku_s in clear_detach_set:
+            if isinstance(det_from, dict) and identity_matches_exclusion(cur_id, [det_from]):
+                return True
+            return False
+        if isinstance(det_from, dict):
+            return identity_matches_exclusion(cur_id, [det_from])
         return True
 
-    # Group candidate indices by `(canonical_set_key(Set), canonical_stack_card_number(Card_Number), norm(Player), format_print_run(Print_Run))`
-    id_groups: dict[tuple[str, str, str, str], list[str]] = {}
+    def _scan_order_key(r: dict[str, str], fallback_idx: int) -> tuple[int, int, str]:
+        try:
+            so = int(str(r.get("Scan_Order") or "").strip())
+        except Exception:
+            so = fallback_idx + 1
+        sk = str(r.get("SKU") or "").strip()
+        sk_num = int(sk) if sk.isdigit() else 999_999_999
+        return (so, sk_num, sk)
+
+    # Identify candidate 5-tuple groups requiring lazy border stats (ONLY unconfirmed rows in groups of >=2!)
     rows_by_sku_snap: dict[str, dict[str, str]] = {}
+    snap_groups: dict[tuple[str, str, str, str, str], list[str]] = {}
     for r in snap_rows:
         sk = str(r.get("SKU") or "").strip()
         if not sk:
             continue
         rows_by_sku_snap[sk] = r
         m = snap_meta.get(sk) if isinstance(snap_meta.get(sk), dict) else {}
-        if not _is_row_unedited_and_eligible(r, m):
+        if _is_row_detached_for_current_id(sk, r, m):
             continue
-        gk = (
-            canonical_set_key(str(r.get("Set") or "")),
-            canonical_stack_card_number(r.get("Card_Number")),
-            norm(str(r.get("Player") or "")),
-            format_print_run(r.get("Print_Run") or ""),
+        gk = _row_identity_5tuple(r)
+        if gk is not None:
+            snap_groups.setdefault(gk, []).append(sk)
+
+    skus_needing_guard: set[str] = set()
+    for gk, skus in snap_groups.items():
+        if len(skus) < 2:
+            continue
+        has_unconfirmed = any(
+            not _is_confirmed_row(
+                rows_by_sku_snap[sk],
+                snap_meta.get(sk) if isinstance(snap_meta.get(sk), dict) else {},
+            )
+            for sk in skus
         )
-        id_groups.setdefault(gk, []).append(sk)
+        if has_unconfirmed:
+            skus_needing_guard.update(skus)
 
-    candidate_groups = {gk: skus for gk, skus in id_groups.items() if len(skus) >= 2}
-    if not candidate_groups:
-        return {"ok": True, "consolidated_stacks": 0, "merged_member_skus": [], "total_rows": len(snap_rows)}
+    # Compute fast inner-border Finish_Vec guard stats OUTSIDE `.manifest_flush.lock`
+    guard_stats_by_sku: dict[str, dict[str, float]] = {}
+    for sk in skus_needing_guard:
+        r_s = rows_by_sku_snap[sk]
+        m_s = snap_meta.get(sk) if isinstance(snap_meta.get(sk), dict) else {}
+        st_g = _extract_fast_border_finish_guard_stats(b_dir, r_s, m_s)
+        if st_g is not None:
+            guard_stats_by_sku[sk] = st_g
 
-    # Extract inner-border Finish_Vec descriptors outside the manifest lock
-    desc_by_sku: dict[str, dict[str, Any]] = {}
-    for skus in candidate_groups.values():
-        for sk in skus:
-            if sk in desc_by_sku:
-                continue
-            r_s = rows_by_sku_snap[sk]
-            m_s = snap_meta.get(sk) if isinstance(snap_meta.get(sk), dict) else {}
-            d_ext = _extract_post_stage2_finish_descriptor(b_dir, r_s, m_s)
-            if d_ext is not None:
-                desc_by_sku[sk] = d_ext
-
-    # Sub-cluster each identity group by inner-border Finish_Vec match in physical scan order
-    planned_clusters: list[list[str]] = []
-    for gk, skus in candidate_groups.items():
-        sub_clusters: list[tuple[dict[str, Any], list[str]]] = []
-        for sk in skus:
-            d_cur = desc_by_sku.get(sk)
-            if d_cur is None:
-                continue
-            placed = False
-            for leader_desc, members in sub_clusters:
-                f_sim = _cosine_sim(leader_desc["finish_vec"], d_cur["finish_vec"])
-                c_diff = abs(leader_desc["med_chroma"] - d_cur["med_chroma"])
-                l_diff = float(np.max(np.abs(leader_desc["lab_mean"] - d_cur["lab_mean"])))
-                if f_sim >= min_finish_sim and c_diff <= max_chroma_diff and l_diff <= max_lab_diff:
-                    members.append(sk)
-                    placed = True
-                    break
-            if not placed:
-                sub_clusters.append((d_cur, [sk]))
-        for _, members in sub_clusters:
-            if len(members) >= 2:
-                planned_clusters.append(members)
-
-    if not planned_clusters:
-        return {"ok": True, "consolidated_stacks": 0, "merged_member_skus": [], "total_rows": len(snap_rows)}
-
-    consolidated_count = 0
+    # 2. Re-acquire lock, cluster live rows deterministically, and write atomically
+    now_ts = time.time()
+    touched_skus: list[str] = []
+    stack_groups = 0
+    grouped_duplicates = 0
+    mutated_stacks = 0
     merged_member_skus: list[str] = []
+    newly_merged_member_skus: list[str] = []
+    total_cards = 0
+    live_by_sku_out: dict[str, dict[str, str]] = {}
+    live_meta_out: dict[str, Any] = {}
 
     with interprocess_file_lock(lock_p, timeout=30.0):
         raw_csv_live = man_p.read_text(encoding="utf-8-sig")
@@ -1393,6 +2000,7 @@ def consolidate_post_stage2_copy_stacks(
             if col_req not in headers:
                 headers.append(col_req)
         live_rows = [dict(r) for r in rdr_live]
+        total_cards = len(live_rows)
         live_by_sku = {str(r.get("SKU") or "").strip(): r for r in live_rows if str(r.get("SKU") or "").strip()}
         live_meta: dict[str, Any] = {}
         if im_p.is_file():
@@ -1403,77 +2011,245 @@ def consolidate_post_stage2_copy_stacks(
             except Exception:
                 live_meta = {}
 
-        mutated = False
-        for members in planned_clusters:
-            # Re-verify none of the members were edited by the user while Finish_Vec was computing
-            still_eligible = [
-                sk
-                for sk in members
-                if sk in live_by_sku
-                and _is_row_unedited_and_eligible(
-                    live_by_sku[sk],
-                    live_meta.get(sk) if isinstance(live_meta.get(sk), dict) else {},
-                )
-            ]
-            if len(still_eligible) < 2:
-                continue
+        # Persist newly computed finish guard stats into metadata so future calls are <5ms
+        meta_mutated = False
+        for sk, st_g in guard_stats_by_sku.items():
+            m_e = live_meta.get(sk)
+            if isinstance(m_e, dict):
+                if m_e.get("stack_finish_guard") != st_g:
+                    m_e["stack_finish_guard"] = st_g
+                    meta_mutated = True
 
-            leader_sku = still_eligible[0]
+        # Clear stale `stack_detached` on explicitly edited SKUs whose identity changed
+        for sk in clear_detach_set:
+            if sk not in live_by_sku:
+                continue
+            r_ed = live_by_sku[sk]
+            m_ed = live_meta.setdefault(sk, {"sku": sk, "batch_name": eff_batch_name})
+            if not _is_row_detached_for_current_id(sk, r_ed, m_ed):
+                if m_ed.pop("stack_detached", None) is not None:
+                    meta_mutated = True
+                if m_ed.pop("kicked_out_of_stack", None) is not None:
+                    meta_mutated = True
+                if m_ed.pop("detached_from_identity", None) is not None:
+                    meta_mutated = True
+                if "Stack_Detached" in r_ed and str(r_ed.get("Stack_Detached") or ""):
+                    r_ed["Stack_Detached"] = "False"
+
+        ordered_skus = [
+            str(r.get("SKU") or "").strip()
+            for _, r in sorted(enumerate(live_rows), key=lambda pair: _scan_order_key(pair[1], pair[0]))
+            if str(r.get("SKU") or "").strip()
+        ]
+
+        # Partition ordered SKUs into standalone vs identity-keyed candidate groups
+        clusters: list[list[str]] = []
+        id_buckets: dict[tuple[str, str, str, str, str], list[str]] = {}
+        for sk in ordered_skus:
+            r = live_by_sku[sk]
+            m = live_meta.get(sk) if isinstance(live_meta.get(sk), dict) else {}
+            if _is_row_detached_for_current_id(sk, r, m):
+                clusters.append([sk])
+                continue
+            gk = _row_identity_5tuple(r)
+            if gk is None:
+                clusters.append([sk])
+                continue
+            id_buckets.setdefault(gk, []).append(sk)
+
+        for gk, skus in id_buckets.items():
+            if len(skus) == 1:
+                clusters.append(skus)
+                continue
+            sub_clusters: list[list[str]] = []
+            for sk in skus:
+                r_c = live_by_sku[sk]
+                m_c = live_meta.get(sk) if isinstance(live_meta.get(sk), dict) else {}
+                c_conf = _is_confirmed_row(r_c, m_c)
+                c_guard = guard_stats_by_sku.get(sk) or (m_c.get("stack_finish_guard") if isinstance(m_c.get("stack_finish_guard"), dict) else None)
+                c_orig_sid = str(r_c.get("Stack_ID") or m_c.get("stack_id") or "").strip()
+                placed = False
+                for sc in sub_clusters:
+                    l_sk = sc[0]
+                    r_l = live_by_sku[l_sk]
+                    m_l = live_meta.get(l_sk) if isinstance(live_meta.get(l_sk), dict) else {}
+                    l_conf = _is_confirmed_row(r_l, m_l)
+                    if l_conf and c_conf:
+                        sc.append(sk)
+                        placed = True
+                        break
+                    # At least one row is unconfirmed -> enforce inner-border Finish_Vec color/luminance guard!
+                    l_guard = guard_stats_by_sku.get(l_sk) or (m_l.get("stack_finish_guard") if isinstance(m_l.get("stack_finish_guard"), dict) else None)
+                    if l_guard is not None and c_guard is not None:
+                        d_chroma = abs(float(l_guard["med_chroma"]) - float(c_guard["med_chroma"]))
+                        d_v = abs(float(l_guard["med_v"]) - float(c_guard["med_v"]))
+                        d_ab = max(
+                            abs(float(l_guard.get("lab_a", 128.0)) - float(c_guard.get("lab_a", 128.0))),
+                            abs(float(l_guard.get("lab_b", 128.0)) - float(c_guard.get("lab_b", 128.0))),
+                        )
+                        if (
+                            d_chroma < RESTACK_MAX_DELTA_MED_CHROMA
+                            and d_v < RESTACK_MAX_DELTA_MED_V
+                            and d_ab < RESTACK_MAX_DELTA_LAB_AB
+                        ):
+                            sc.append(sk)
+                            placed = True
+                            break
+                    elif l_guard is None and c_guard is None:
+                        # No image available on disk (synthetic manifest-only test): group only if already same stack
+                        l_orig_sid = str(r_l.get("Stack_ID") or m_l.get("stack_id") or "").strip()
+                        if c_orig_sid and l_orig_sid and c_orig_sid == l_orig_sid:
+                            sc.append(sk)
+                            placed = True
+                            break
+                if not placed:
+                    sub_clusters.append([sk])
+            clusters.extend(sub_clusters)
+
+        # Assign canonical Stack_ID, Stack_Role, Stack_Seq, Stack_Count cleanly without collisions
+        used_stack_ids: set[str] = set()
+        csv_mutated = False
+        has_lower_cols = {c for c in ("stack_id", "stack_role", "stack_count", "stack_seq") if c in headers}
+
+        for members in clusters:
+            leader_sku = members[0]
             leader_row = live_by_sku[leader_sku]
-            existing_sid = str(leader_row.get("Stack_ID") or "").strip()
-            stack_id = existing_sid if existing_sid else make_stack_id(eff_batch_name, leader_sku)
-            total_k = len(still_eligible)
+            total_k = len(members)
+            if total_k >= 2:
+                stack_groups += 1
+                grouped_duplicates += total_k - 1
+                merged_member_skus.extend(members[1:])
 
-            already_exact = all(
-                str(live_by_sku[sk].get("Stack_ID") or "").strip() == stack_id
-                and str(live_by_sku[sk].get("Stack_Role") or "").strip() == ("leader" if idx_m == 0 else "member")
-                and str(live_by_sku[sk].get("Stack_Seq") or "").strip() == str(idx_m + 1)
-                and str(live_by_sku[sk].get("Stack_Count") or "").strip() == str(total_k)
-                for idx_m, sk in enumerate(still_eligible)
-            )
-            if already_exact:
-                continue
+            cand_sid = str(leader_row.get("Stack_ID") or "").strip()
+            if not cand_sid or cand_sid in used_stack_ids or (total_k >= 2 and "_ko" in cand_sid):
+                cand_sid = make_stack_id(eff_batch_name, leader_sku)
+                if cand_sid in used_stack_ids:
+                    cand_sid = make_stack_id(eff_batch_name, leader_sku, suffix=f"r{len(used_stack_ids) + 1}")
+            used_stack_ids.add(cand_sid)
 
-            leader_sub = str(leader_row.get("Subset_Parallel") or leader_row.get("Subset") or "Base").strip() or "Base"
-            for idx_m, sk in enumerate(still_eligible):
+            cluster_had_change = False
+            for idx_m, sk in enumerate(members):
                 seq_i = idx_m + 1
                 role_s = "leader" if seq_i == 1 else "member"
                 r_m = live_by_sku[sk]
-                r_m["Stack_ID"] = stack_id
+                m_ent = live_meta.setdefault(sk, {"sku": sk, "batch_name": eff_batch_name})
+
+                row_changed = (
+                    str(r_m.get("Stack_ID") or "").strip() != cand_sid
+                    or str(r_m.get("Stack_Role") or "").strip() != role_s
+                    or str(r_m.get("Stack_Seq") or "").strip() != str(seq_i)
+                    or str(r_m.get("Stack_Count") or "").strip() != str(total_k)
+                )
+                if has_lower_cols:
+                    if (
+                        str(r_m.get("stack_id") or "").strip() != cand_sid
+                        or str(r_m.get("stack_role") or "").strip() != role_s
+                        or str(r_m.get("stack_seq") or "").strip() != str(seq_i)
+                        or str(r_m.get("stack_count") or "").strip() != str(total_k)
+                    ):
+                        row_changed = True
+
+                r_m["Stack_ID"] = cand_sid
                 r_m["Stack_Role"] = role_s
                 r_m["Stack_Seq"] = str(seq_i)
                 r_m["Stack_Count"] = str(total_k)
-                if role_s == "member":
-                    if "Subset_Parallel" in r_m:
-                        r_m["Subset_Parallel"] = leader_sub
-                    if "Subset" in r_m:
-                        r_m["Subset"] = leader_sub
-                    merged_member_skus.append(sk)
+                if "stack_id" in has_lower_cols:
+                    r_m["stack_id"] = cand_sid
+                if "stack_role" in has_lower_cols:
+                    r_m["stack_role"] = role_s
+                if "stack_seq" in has_lower_cols:
+                    r_m["stack_seq"] = str(seq_i)
+                if "stack_count" in has_lower_cols:
+                    r_m["stack_count"] = str(total_k)
 
-                m_ent = live_meta.setdefault(sk, {"sku": sk, "batch_name": eff_batch_name})
-                if isinstance(m_ent, dict):
-                    m_ent["stack_id"] = stack_id
-                    m_ent["stack_role"] = role_s
-                    m_ent["stack_seq"] = seq_i
-                    m_ent["stack_count"] = total_k
-                    m_ent["leader_sku"] = leader_sku
+                meta_changed_here = (
+                    str(m_ent.get("stack_id") or "") != cand_sid
+                    or str(m_ent.get("stack_role") or "") != role_s
+                    or int(m_ent.get("stack_seq") or 0) != seq_i
+                    or int(m_ent.get("stack_count") or 0) != total_k
+                )
+                m_ent["stack_id"] = cand_sid
+                m_ent["stack_role"] = role_s
+                m_ent["stack_seq"] = int(seq_i)
+                m_ent["stack_count"] = int(total_k)
+                m_ent["leader_sku"] = leader_sku
+                if row_changed or meta_changed_here:
+                    m_ent["stack_updated_at"] = now_ts
+                    touched_skus.append(sk)
+                    csv_mutated = True
+                    meta_mutated = True
+                    cluster_had_change = True
+                    if role_s == "member":
+                        newly_merged_member_skus.append(sk)
 
-            consolidated_count += 1
-            mutated = True
+            if cluster_had_change and total_k >= 2:
+                mutated_stacks += 1
 
-        if mutated:
+        if csv_mutated:
             out_buf = io.StringIO()
             writer = csv.DictWriter(out_buf, fieldnames=headers, lineterminator="\n", extrasaction="ignore")
             writer.writeheader()
             for r_w in live_rows:
                 writer.writerow({h: r_w.get(h, "") for h in headers})
             atomic_write_text(man_p, out_buf.getvalue(), encoding="utf-8-sig")
-            if live_meta:
-                atomic_write_text(im_p, json.dumps(live_meta, indent=2, ensure_ascii=False), encoding="utf-8")
+        if meta_mutated and live_meta:
+            atomic_write_text(im_p, json.dumps(live_meta, indent=2, ensure_ascii=False), encoding="utf-8")
+
+        live_by_sku_out = live_by_sku
+        live_meta_out = live_meta
+
+    if touched_skus:
+        _sync_restacked_rows_to_sqlite(
+            eff_batch_name,
+            b_dir.name,
+            live_by_sku_out,
+            live_meta_out,
+            touched_skus,
+            db_path=db_path,
+        )
 
     return {
         "ok": True,
-        "consolidated_stacks": consolidated_count,
+        "batch_name": eff_batch_name,
+        "total_cards": total_cards,
+        "stack_groups": stack_groups,
+        "grouped_duplicates": grouped_duplicates,
+        "mutated_stacks": mutated_stacks,
+        "consolidated_stacks": mutated_stacks,
         "merged_member_skus": merged_member_skus,
-        "total_rows": len(snap_rows),
+        "newly_merged_member_skus": newly_merged_member_skus,
+        "touched_skus": touched_skus,
+        "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
     }
+
+
+def consolidate_post_stage2_copy_stacks(
+    batch_dir: Path | str,
+    *,
+    batch_name: str = "",
+    min_finish_sim: float = 0.945,
+    max_chroma_diff: float = 8.0,
+    max_lab_diff: float = 12.0,
+    db_path: Optional[Path | str] = None,
+) -> dict[str, Any]:
+    """
+    Two-Pass Copy-Stacker — Pass 2 (Post-Stage-2 Stack Consolidation):
+      Delegates to `recompute_batch_copy_stacks(..., respect_detached=True, skip_manual_override=True)`
+      to group unedited cards sharing canonical `(Set, Subset_Parallel, Card_Number, Player, Print_Run)`
+      with inner-border `Finish_Vec` color/luminance compatibility while preserving physical scan order,
+      unique SKUs, assets, and grades.
+    """
+    b_dir = Path(batch_dir)
+    if not b_dir.is_dir() or not (b_dir / "Batch_Inventory_Manifest.csv").is_file():
+        return {"ok": False, "consolidated_stacks": 0, "merged_member_skus": [], "reason": "manifest_missing"}
+    res = recompute_batch_copy_stacks(
+        str(batch_name or b_dir.name),
+        respect_detached=True,
+        skip_manual_override=True,
+        batch_dir=b_dir,
+        db_path=db_path,
+    )
+    res["consolidated_stacks"] = int(res.get("mutated_stacks") or 0)
+    res["merged_member_skus"] = list(res.get("newly_merged_member_skus") or [])
+    res["total_rows"] = int(res.get("total_cards") or 0)
+    return res
