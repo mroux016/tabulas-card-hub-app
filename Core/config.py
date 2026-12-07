@@ -1300,6 +1300,33 @@ _LOCAL_PATH_RLOCKS: dict[str, threading.RLock] = {}
 _LOCAL_LOCK_DEPTH: dict[tuple[str, int], int] = {}
 
 
+_WIN32_KERNEL32_PID_CHECKER = None
+
+
+def _get_win32_kernel32_pid_checker():
+    global _WIN32_KERNEL32_PID_CHECKER
+    if _WIN32_KERNEL32_PID_CHECKER is not None:
+        return _WIN32_KERNEL32_PID_CHECKER
+    import ctypes
+    from ctypes import wintypes
+
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    open_proc = k32.OpenProcess
+    open_proc.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    open_proc.restype = wintypes.HANDLE
+
+    get_exit = k32.GetExitCodeProcess
+    get_exit.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+    get_exit.restype = wintypes.BOOL
+
+    close_handle = k32.CloseHandle
+    close_handle.argtypes = [wintypes.HANDLE]
+    close_handle.restype = wintypes.BOOL
+
+    _WIN32_KERNEL32_PID_CHECKER = (open_proc, get_exit, close_handle, wintypes.DWORD)
+    return _WIN32_KERNEL32_PID_CHECKER
+
+
 def _is_lock_holder_pid_alive(pid: int) -> bool:
     try:
         pid_i = int(pid or 0)
@@ -1307,17 +1334,18 @@ def _is_lock_holder_pid_alive(pid: int) -> bool:
             return False
         if os.name == "nt":
             import ctypes
-            k32 = ctypes.windll.kernel32
-            h = k32.OpenProcess(0x1000, False, pid_i)
+
+            open_proc, get_exit, close_handle, dword_t = _get_win32_kernel32_pid_checker()
+            h = open_proc(0x1000, False, pid_i)
             if not h:
-                return ctypes.GetLastError() == 5
+                return ctypes.get_last_error() == 5
             try:
-                code = ctypes.c_ulong()
-                if k32.GetExitCodeProcess(h, ctypes.byref(code)):
-                    return code.value == 259
+                code = dword_t(0)
+                if get_exit(h, ctypes.byref(code)):
+                    return int(code.value) == 259
                 return True
             finally:
-                k32.CloseHandle(h)
+                close_handle(h)
         os.kill(pid_i, 0)
         return True
     except ProcessLookupError:

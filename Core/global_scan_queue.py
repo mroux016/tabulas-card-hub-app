@@ -32,7 +32,7 @@ import sqlite3
 import sys
 import threading
 import time
-from typing import Any, Callable, Optional, Sequence
+from typing import Any, Callable, Mapping, Optional, Sequence
 import uuid
 
 import numpy as np
@@ -596,7 +596,11 @@ CREATE TABLE IF NOT EXISTS stage2_polish_queue (
     sku TEXT NOT NULL,
     out_dir TEXT NOT NULL DEFAULT '',
     status TEXT NOT NULL DEFAULT 'pending',
-    source TEXT NOT NULL DEFAULT 'stage1_definitive',
+    source TEXT NOT NULL DEFAULT 'post_commit_auto',
+    scope TEXT NOT NULL DEFAULT 'committed',
+    batch_or_set TEXT NOT NULL DEFAULT '',
+    priority INTEGER NOT NULL DEFAULT 100,
+    claimed_by TEXT,
     worker_id TEXT,
     worker_pid INTEGER,
     enqueued_at REAL NOT NULL DEFAULT 0.0,
@@ -675,8 +679,23 @@ def _ensure_v28_scan_queue_schema(conn: sqlite3.Connection) -> None:
         (
             "stage2_polish_queue",
             (
+                "out_dir TEXT NOT NULL DEFAULT ''",
+                "status TEXT NOT NULL DEFAULT 'pending'",
+                "source TEXT NOT NULL DEFAULT 'post_commit_auto'",
+                "scope TEXT NOT NULL DEFAULT 'committed'",
+                "batch_or_set TEXT NOT NULL DEFAULT ''",
+                "priority INTEGER NOT NULL DEFAULT 100",
+                "claimed_by TEXT",
+                "worker_id TEXT",
+                "worker_pid INTEGER",
+                "enqueued_at REAL NOT NULL DEFAULT 0.0",
+                "claimed_at REAL",
+                "completed_at REAL",
+                "attempt_count INTEGER NOT NULL DEFAULT 0",
                 "retry_count INTEGER NOT NULL DEFAULT 0",
                 "available_after REAL NOT NULL DEFAULT 0.0",
+                "result_json TEXT",
+                "error_msg TEXT",
             ),
         ),
         (
@@ -711,6 +730,8 @@ def _ensure_v28_scan_queue_schema(conn: sqlite3.Connection) -> None:
     for idx_sql in (
         "CREATE INDEX IF NOT EXISTS idx_scan_items_priority_claim ON scan_card_items(status, priority_lane, batting_order, item_id)",
         "CREATE INDEX IF NOT EXISTS idx_scan_items_stack ON scan_card_items(batch_name, stack_id, stack_seq)",
+        "CREATE INDEX IF NOT EXISTS idx_stage2_claim_prio ON stage2_polish_queue(status, priority)",
+        "CREATE INDEX IF NOT EXISTS idx_stage2_claimed_by ON stage2_polish_queue(status, claimed_by)",
     ):
         try:
             conn.execute(idx_sql)
@@ -3080,7 +3101,7 @@ def record_card_item_result(
     error_msg: str = "",
     heartbeat_sibling_ids: Optional[Sequence[int]] = None,
     db_path: Optional[Path] = None,
-    auto_enqueue_stage2: bool = True,
+    auto_enqueue_stage2: bool = False,
     start_stage2_workers: bool = True,
 ) -> None:
     """Persists a completed/quarantined/errored card item into SQLite WAL, propagates Stack Leader identity to `stacked_member`s, and refreshes sibling heartbeats."""
@@ -4216,11 +4237,16 @@ def _empty_stage2_workers_telemetry() -> list[dict[str, Any]]:
             "slot": slot,
             "worker_id": slot,
             "lane": slot,
+            "worker_index": idx,
             "title": f"📐 Stage-2 CPU Pre-Grade Worker #{idx}",
             "pid": 0,
             "status": "idle",
             "active_batch": "",
+            "batch_name": "",
+            "batch": "",
             "current_sku": "",
+            "subtitle": "",
+            "claimed_at": 0.0,
             "cards_done": 0,
             "cards_per_min": 0.0,
             "avg_sec_per_card": 0.0,
@@ -4314,72 +4340,115 @@ def _query_live_worker_telemetry(
 
     if chk_s2 is not None:
         try:
-            claimed_s2 = conn.execute(
-                """
-                SELECT worker_id, worker_pid, batch_name, sku, claimed_at
-                FROM stage2_polish_queue
-                WHERE status = 'claimed'
-                ORDER BY claimed_at ASC, s2_id ASC
-                """
-            ).fetchall()
-            for idx_c, r_c in enumerate(claimed_s2):
-                wid_raw = str(r_c["worker_id"] or "")
-                slot_base = wid_raw.split(":", 1)[0] if wid_raw else ""
-                if slot_base not in s2_by_slot:
-                    slot_base = STAGE2_POLISH_SLOTS[min(idx_c, len(STAGE2_POLISH_SLOTS) - 1)]
-                w_ent = s2_by_slot[slot_base]
-                w_ent["worker_id"] = wid_raw or slot_base
-                w_ent["pid"] = int(r_c["worker_pid"] or 0)
+            s2_cols = {
+                str(r[1]).strip().lower()
+                for r in conn.execute("PRAGMA table_info(stage2_polish_queue)").fetchall()
+            }
+            has_claimed_by = "claimed_by" in s2_cols
+            has_batch_or_set = "batch_or_set" in s2_cols
+            has_worker_id = "worker_id" in s2_cols
+            has_worker_pid = "worker_pid" in s2_cols
+            has_claimed_at = "claimed_at" in s2_cols
+            has_completed_at = "completed_at" in s2_cols
+            has_enqueued_at = "enqueued_at" in s2_cols
+
+            owner_expr = (
+                "COALESCE(NULLIF(TRIM(claimed_by), ''), TRIM(worker_id))"
+                if (has_claimed_by and has_worker_id)
+                else ("TRIM(claimed_by)" if has_claimed_by else ("TRIM(worker_id)" if has_worker_id else "''"))
+            )
+            bos_sel = "batch_or_set" if has_batch_or_set else "'' AS batch_or_set"
+            pid_sel = "worker_pid" if has_worker_pid else "0 AS worker_pid"
+            cat_sel = "claimed_at" if has_claimed_at else "0.0 AS claimed_at"
+            wid_sel = f"{owner_expr} AS lane_owner"
+
+            claimed_skus_by_lane: dict[str, str] = {}
+            for slot_p in STAGE2_POLISH_SLOTS:
+                r_c = conn.execute(
+                    f"""
+                    SELECT rowid AS _pk_id, {wid_sel}, {pid_sel}, batch_name, {bos_sel}, sku, {cat_sel}
+                    FROM stage2_polish_queue
+                    WHERE status = 'claimed'
+                      AND (
+                        {owner_expr} = ?
+                        OR {owner_expr} LIKE ?
+                      )
+                    ORDER BY {cat_sel.split(' AS ')[0]} DESC, rowid DESC
+                    LIMIT 1
+                    """,
+                    (slot_p, f"{slot_p}:%"),
+                ).fetchone()
+                if r_c is None:
+                    continue
+                pid_c = int(r_c["worker_pid"] or 0)
+                if pid_c > 0 and not _is_worker_pid_alive(pid_c):
+                    continue
+                w_ent = s2_by_slot[slot_p]
+                sku_val = str(r_c["sku"] or "").strip()
+                bn_val = str(r_c["batch_name"] or r_c["batch_or_set"] or "").strip()
+                w_ent["worker_id"] = slot_p
+                w_ent["lane"] = slot_p
+                w_ent["slot"] = slot_p
+                w_ent["pid"] = pid_c
                 w_ent["status"] = "running"
-                w_ent["active_batch"] = str(r_c["batch_name"] or "")
-                w_ent["current_sku"] = str(r_c["sku"] or "")
+                w_ent["active_batch"] = bn_val
+                w_ent["batch_name"] = bn_val
+                w_ent["batch"] = bn_val
+                w_ent["current_sku"] = sku_val
+                w_ent["subtitle"] = f"Grading SKU {sku_val}" if sku_val else ""
+                w_ent["claimed_at"] = float(r_c["claimed_at"] or 0.0)
                 if r_c["claimed_at"]:
                     w_ent["elapsed_sec"] = round(max(0.0, now_ts - float(r_c["claimed_at"])), 1)
+                if sku_val:
+                    claimed_skus_by_lane[slot_p] = sku_val
 
-            stats_s2 = conn.execute(
-                """
-                SELECT
-                    worker_id,
-                    MAX(worker_pid) AS last_pid,
-                    COUNT(*) AS done_cnt,
-                    MIN(COALESCE(claimed_at, enqueued_at)) AS min_ts,
-                    MAX(completed_at) AS max_ts,
-                    AVG(
-                        CASE
-                            WHEN completed_at IS NOT NULL AND claimed_at IS NOT NULL AND completed_at >= claimed_at
-                            THEN (completed_at - claimed_at)
-                            ELSE NULL
-                        END
-                    ) AS avg_dur
-                FROM stage2_polish_queue
-                WHERE status = 'done'
-                GROUP BY COALESCE(worker_id, 'slot_polish_1')
-                """
-            ).fetchall()
-            dur_weighted_sum = 0.0
-            dur_cnt_sum = 0
-            for idx_st, st_r in enumerate(stats_s2):
-                wid_st = str(st_r["worker_id"] or "")
-                slot_st = wid_st.split(":", 1)[0] if wid_st else ""
-                if slot_st not in s2_by_slot:
-                    slot_st = STAGE2_POLISH_SLOTS[min(idx_st, len(STAGE2_POLISH_SLOTS) - 1)]
-                w_ent = s2_by_slot[slot_st]
-                d_cnt = int(st_r["done_cnt"] or 0)
-                w_ent["cards_done"] = int(w_ent.get("cards_done", 0)) + d_cnt
-                if not w_ent["pid"] and st_r["last_pid"]:
-                    w_ent["pid"] = int(st_r["last_pid"] or 0)
-                a_dur = float(st_r["avg_dur"] or 0.0)
-                if a_dur <= 0.0 and d_cnt > 0 and st_r["min_ts"] and st_r["max_ts"] and float(st_r["max_ts"]) > float(st_r["min_ts"]):
-                    a_dur = (float(st_r["max_ts"]) - float(st_r["min_ts"])) / float(d_cnt)
-                if a_dur > 0.0:
-                    w_ent["avg_sec_per_card"] = round(a_dur, 3)
-                    w_ent["cards_per_min"] = round(60.0 / a_dur, 2)
-                    dur_weighted_sum += a_dur * d_cnt
-                    dur_cnt_sum += d_cnt
-            if dur_cnt_sum > 0:
-                avg_s2_all = dur_weighted_sum / float(dur_cnt_sum)
+            if has_completed_at and has_claimed_at and has_enqueued_at:
+                stats_s2 = conn.execute(
+                    f"""
+                    SELECT
+                        {owner_expr} AS lane_owner,
+                        MAX({pid_sel.split(' AS ')[0]}) AS last_pid,
+                        COUNT(*) AS done_cnt,
+                        MIN(COALESCE(claimed_at, enqueued_at)) AS min_ts,
+                        MAX(completed_at) AS max_ts,
+                        AVG(
+                            CASE
+                                WHEN completed_at IS NOT NULL AND claimed_at IS NOT NULL AND completed_at >= claimed_at
+                                THEN (completed_at - claimed_at)
+                                ELSE NULL
+                            END
+                        ) AS avg_dur
+                    FROM stage2_polish_queue
+                    WHERE status = 'done'
+                    GROUP BY COALESCE(NULLIF({owner_expr}, ''), 'slot_polish_1')
+                    """
+                ).fetchall()
+                dur_weighted_sum = 0.0
+                dur_cnt_sum = 0
+                for st_r in stats_s2:
+                    wid_st = str(st_r["lane_owner"] or "")
+                    slot_st = wid_st.split(":", 1)[0].strip() if wid_st else ""
+                    if slot_st not in s2_by_slot:
+                        continue
+                    w_ent = s2_by_slot[slot_st]
+                    d_cnt = int(st_r["done_cnt"] or 0)
+                    w_ent["cards_done"] = int(w_ent.get("cards_done", 0)) + d_cnt
+                    if not w_ent["pid"] and st_r["last_pid"]:
+                        w_ent["pid"] = int(st_r["last_pid"] or 0)
+                    a_dur = float(st_r["avg_dur"] or 0.0)
+                    if a_dur <= 0.0 and d_cnt > 0 and st_r["min_ts"] and st_r["max_ts"] and float(st_r["max_ts"]) > float(st_r["min_ts"]):
+                        a_dur = (float(st_r["max_ts"]) - float(st_r["min_ts"])) / float(d_cnt)
+                    if a_dur > 0.0:
+                        w_ent["avg_sec_per_card"] = round(a_dur, 3)
+                        w_ent["cards_per_min"] = round(60.0 / a_dur, 2)
+                        dur_weighted_sum += a_dur * d_cnt
+                        dur_cnt_sum += d_cnt
+                if dur_cnt_sum > 0:
+                    avg_s2_all = dur_weighted_sum / float(dur_cnt_sum)
         except Exception:
-            pass
+            claimed_skus_by_lane = {}
+    else:
+        claimed_skus_by_lane = {}
 
     # 3. Fast (<0.1ms) mtime-cached peek at `job_state_<slot>.json` when viewing live DB (zero Win32 overhead)
     try:
@@ -4430,12 +4499,19 @@ def _query_live_worker_telemetry(
                         w_ent["elapsed_sec"] = round(float(st_p.get("active_elapsed_seconds") or w_ent["elapsed_sec"] or 0.0), 1)
                         w_ent["log_file"] = str(st_p.get("run_log_file") or st_p.get("log_file") or "")
                         ef_p = st_p.get("extra_fields") if isinstance(st_p.get("extra_fields"), dict) else {}
-                        if not w_ent["active_batch"] and ef_p.get("batch_name"):
-                            w_ent["active_batch"] = str(ef_p["batch_name"])
-                        if not w_ent["current_sku"] and ef_p.get("current_sku"):
-                            w_ent["current_sku"] = str(ef_p["current_sku"])
-                        if not w_ent["cards_per_min"] and ef_p.get("cards_per_min"):
-                            w_ent["cards_per_min"] = float(ef_p["cards_per_min"])
+                        st_bn = str(st_p.get("batch_name") or st_p.get("batch") or ef_p.get("batch_name") or "").strip()
+                        st_sku = str(st_p.get("current_sku") or ef_p.get("current_sku") or "").strip()
+                        st_cpm = st_p.get("cards_per_min") or ef_p.get("cards_per_min")
+                        other_claimed_skus = {v for k_o, v in claimed_skus_by_lane.items() if k_o != slot_p and v}
+                        if not w_ent["active_batch"] and st_bn:
+                            w_ent["active_batch"] = st_bn
+                            w_ent["batch_name"] = st_bn
+                            w_ent["batch"] = st_bn
+                        if not w_ent["current_sku"] and st_sku and st_sku not in other_claimed_skus:
+                            w_ent["current_sku"] = st_sku
+                            w_ent["subtitle"] = f"Grading SKU {st_sku}"
+                        if not w_ent["cards_per_min"] and st_cpm:
+                            w_ent["cards_per_min"] = float(st_cpm)
     except Exception:
         pass
 
@@ -4501,15 +4577,25 @@ def _inspect_and_release_dead_claims(eff_db_path: Path) -> dict[str, Any]:
                 "SELECT name FROM sqlite_master WHERE type='table' AND name='stage2_polish_queue'"
             ).fetchone()
             if chk_s2 is not None:
+                s2_cols_live = {
+                    str(r[1]).strip().lower()
+                    for r in conn_ro.execute("PRAGMA table_info(stage2_polish_queue)").fetchall()
+                }
+                owner_sel = (
+                    "COALESCE(NULLIF(TRIM(claimed_by), ''), TRIM(worker_id)) AS owner_wid"
+                    if ("claimed_by" in s2_cols_live and "worker_id" in s2_cols_live)
+                    else ("TRIM(claimed_by) AS owner_wid" if "claimed_by" in s2_cols_live else ("TRIM(worker_id) AS owner_wid" if "worker_id" in s2_cols_live else "'' AS owner_wid"))
+                )
+                pid_sel_live = "worker_pid" if "worker_pid" in s2_cols_live else "0 AS worker_pid"
                 s2_claimed = conn_ro.execute(
-                    "SELECT s2_id, worker_id, worker_pid FROM stage2_polish_queue WHERE status = 'claimed'"
+                    f"SELECT rowid AS _pk_id, {owner_sel}, {pid_sel_live} FROM stage2_polish_queue WHERE status = 'claimed'"
                 ).fetchall()
                 for r in s2_claimed:
                     if _pid_alive(r["worker_pid"]):
-                        wid = str(r["worker_id"] or "").strip() or "slot_polish_1"
-                        live_s2_wids.add(wid)
+                        wid = str(r["owner_wid"] or "").strip() or "slot_polish_1"
+                        live_s2_wids.add(wid.split(":", 1)[0])
                     else:
-                        dead_s2_ids.append(int(r["s2_id"]))
+                        dead_s2_ids.append(int(r["_pk_id"]))
         except Exception:
             pass
     finally:
@@ -4539,14 +4625,24 @@ def _inspect_and_release_dead_claims(eff_db_path: Path) -> dict[str, Any]:
                     released_s1 = int(cur1.rowcount or 0)
                 if dead_s2_ids:
                     ph2 = ",".join("?" for _ in dead_s2_ids)
+                    s2_cols_rw = {
+                        str(r[1]).strip().lower()
+                        for r in conn_rw.execute("PRAGMA table_info(stage2_polish_queue)").fetchall()
+                    }
+                    set_parts = ["status = 'pending'"]
+                    if "claimed_by" in s2_cols_rw:
+                        set_parts.append("claimed_by = NULL")
+                    if "worker_id" in s2_cols_rw:
+                        set_parts.append("worker_id = NULL")
+                    if "worker_pid" in s2_cols_rw:
+                        set_parts.append("worker_pid = NULL")
+                    if "claimed_at" in s2_cols_rw:
+                        set_parts.append("claimed_at = NULL")
                     cur2 = conn_rw.execute(
                         f"""
                         UPDATE stage2_polish_queue
-                        SET status = 'pending',
-                            worker_id = NULL,
-                            worker_pid = NULL,
-                            claimed_at = NULL
-                        WHERE status = 'claimed' AND s2_id IN ({ph2})
+                        SET {', '.join(set_parts)}
+                        WHERE status = 'claimed' AND rowid IN ({ph2})
                         """,
                         dead_s2_ids,
                     )
@@ -4913,7 +5009,7 @@ def get_active_queue_summary(db_path: Optional[Path] = None) -> dict[str, Any]:
     finally:
         conn.close()
 
-    if not rows:
+    if not rows and not s2_by_alias:
         return _build_empty_or_staging_only()
 
     per_batch: list[dict[str, Any]] = []
@@ -5714,10 +5810,6 @@ def run_queue_consumer_worker(
                         db_path=eff_db_path,
                         auto_enqueue_stage2=False,
                     )
-                    if _STAGE2_POLISH_FN is not None and _is_definitive_manifest_row(norm_res.get("manifest_row")):
-                        sku_cf = str(it.get("preassigned_sku") or "").strip()
-                        if sku_cf:
-                            pending_s2_inj.append(sku_cf)
                     cards_done += 1
 
                 cards_processed += 1
@@ -5748,19 +5840,6 @@ def run_queue_consumer_worker(
                 db_path=eff_db_path,
                 finalize_if_complete=not stopped_early,
             )
-            if pending_s2_inj:
-                try:
-                    enqueue_stage2_polish(
-                        b_name,
-                        pending_s2_inj,
-                        source="stage1_definitive",
-                        db_path=eff_db_path,
-                        out_dir=out_dir,
-                        start_workers=True,
-                    )
-                except Exception:
-                    pass
-                pending_s2_inj.clear()
             if flush_res.get("status") == "READY_FOR_REVIEW":
                 batches_completed.add(b_name)
         else:
@@ -5864,29 +5943,12 @@ def run_queue_consumer_worker(
                         db_path=eff_db_path,
                         auto_enqueue_stage2=False,
                     )
-                    if _is_definitive_manifest_row(ev.get("manifest_row")):
-                        sku_cf = str(ev.get("preassigned_sku") or "").strip()
-                        if sku_cf:
-                            pending_s2_real.append(sku_cf)
                     cards_done += 1
 
                 cards_processed += 1
                 cards_in_slice_counter += 1
                 if cards_in_slice_counter % INCREMENTAL_MANIFEST_FLUSH_EVERY_N == 0:
                     flush_batch_outputs_from_queue(b_name, db_path=eff_db_path, finalize_if_complete=False)
-                    if pending_s2_real:
-                        try:
-                            enqueue_stage2_polish(
-                                b_name,
-                                pending_s2_real,
-                                source="stage1_definitive",
-                                db_path=eff_db_path,
-                                out_dir=out_dir,
-                                start_workers=True,
-                            )
-                        except Exception:
-                            pass
-                        pending_s2_real.clear()
 
                 if progress_cb is not None:
                     try:
@@ -5972,19 +6034,6 @@ def run_queue_consumer_worker(
                 db_path=eff_db_path,
                 finalize_if_complete=not stopped_early,
             )
-            if pending_s2_real:
-                try:
-                    enqueue_stage2_polish(
-                        b_name,
-                        pending_s2_real,
-                        source="stage1_definitive",
-                        db_path=eff_db_path,
-                        out_dir=out_dir,
-                        start_workers=True,
-                    )
-                except Exception:
-                    pass
-                pending_s2_real.clear()
             if flush_res.get("status") == "READY_FOR_REVIEW":
                 batches_completed.add(b_name)
 
@@ -6057,7 +6106,11 @@ CREATE TABLE IF NOT EXISTS stage2_polish_queue (
     sku TEXT NOT NULL,
     out_dir TEXT NOT NULL DEFAULT '',
     status TEXT NOT NULL DEFAULT 'pending',
-    source TEXT NOT NULL DEFAULT 'stage1_definitive',
+    source TEXT NOT NULL DEFAULT 'post_commit_auto',
+    scope TEXT NOT NULL DEFAULT 'committed',
+    batch_or_set TEXT NOT NULL DEFAULT '',
+    priority INTEGER NOT NULL DEFAULT 100,
+    claimed_by TEXT,
     worker_id TEXT,
     worker_pid INTEGER,
     enqueued_at REAL NOT NULL DEFAULT 0.0,
@@ -6085,15 +6138,154 @@ def set_stage2_polish_fn(fn: Optional[Callable[..., dict]]) -> None:
     _STAGE2_POLISH_FN = fn
 
 
-def _ensure_stage2_schema(conn: sqlite3.Connection) -> None:
-    conn.executescript(_STAGE2_SCHEMA_SQL)
-    for col_def in (
-        "retry_count INTEGER NOT NULL DEFAULT 0",
-        "available_after REAL NOT NULL DEFAULT 0.0",
+_STAGE2_SCHEMA_MIGRATED_MTIMES: dict[str, int] = {}
+
+_STAGE2_REQUIRED_COLS: tuple[str, ...] = (
+    "out_dir TEXT NOT NULL DEFAULT ''",
+    "status TEXT NOT NULL DEFAULT 'pending'",
+    "source TEXT NOT NULL DEFAULT 'post_commit_auto'",
+    "scope TEXT NOT NULL DEFAULT 'committed'",
+    "batch_or_set TEXT NOT NULL DEFAULT ''",
+    "priority INTEGER NOT NULL DEFAULT 100",
+    "claimed_by TEXT",
+    "worker_id TEXT",
+    "worker_pid INTEGER",
+    "enqueued_at REAL NOT NULL DEFAULT 0.0",
+    "claimed_at REAL",
+    "completed_at REAL",
+    "attempt_count INTEGER NOT NULL DEFAULT 0",
+    "retry_count INTEGER NOT NULL DEFAULT 0",
+    "available_after REAL NOT NULL DEFAULT 0.0",
+    "result_json TEXT",
+    "error_msg TEXT",
+)
+
+
+def _canonical_stage2_lane_id(lane_or_worker_id: Any) -> str:
+    raw = str(lane_or_worker_id or "").strip()
+    if not raw:
+        return "slot_polish_1"
+    base = raw.split(":", 1)[0].split("__p", 1)[0].strip()
+    return base or "slot_polish_1"
+
+
+def _resolve_stage2_scope_and_key(
+    batch_name: str,
+    *,
+    scope: Optional[str] = None,
+    batch_or_set: Optional[str] = None,
+    source: str = "",
+    out_dir: str = "",
+) -> tuple[str, str]:
+    bn_s = str(batch_name or "").strip()
+    src_l = str(source or "").strip().lower()
+    scope_l = str(scope or "").strip().lower()
+    od_s = str(out_dir or "").strip()
+    is_committed_dir = False
+    if od_s:
+        try:
+            is_committed_dir = (Path(od_s) / "_COMMITTED.lock").is_file()
+        except Exception:
+            is_committed_dir = False
+
+    if (
+        scope_l == "committed"
+        or src_l in ("post_commit_auto", "inventory_backfill", "committed_inventory")
+        or bn_s in ("Committed_Inventory", "_My_Collection")
+        or is_committed_dir
     ):
+        eff_scope = "committed"
+        eff_key = str(batch_or_set or "_My_Collection").strip() or "_My_Collection"
+    else:
+        eff_scope = "uncommitted_batch"
+        eff_key = _normalize_batch_alias_key(batch_or_set or bn_s) or bn_s
+    return eff_scope, eff_key
+
+
+def _ensure_stage2_schema(conn: sqlite3.Connection, db_path: Optional[Path] = None) -> None:
+    """
+    Ensures `stage2_polish_queue` exists and has all v0.29-beta.6 columns/indexes WITHOUT
+    running `conn.executescript()` or DDL statements on every claim call.
+    """
+    cache_key = ""
+    cur_mtime = 0
+    if db_path is not None:
+        try:
+            cache_key = str(db_path.resolve()).lower()
+            if db_path.exists():
+                cur_mtime = int(db_path.stat().st_mtime_ns)
+        except OSError:
+            cache_key = str(db_path).lower()
+            cur_mtime = 0
+        if cache_key and cur_mtime > 0 and _STAGE2_SCHEMA_MIGRATED_MTIMES.get(cache_key) == cur_mtime:
+            return
+
+    tbl = conn.execute(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name='stage2_polish_queue'"
+    ).fetchone()
+    if tbl is None:
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS stage2_polish_queue (
+                s2_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                batch_name TEXT NOT NULL,
+                sku TEXT NOT NULL,
+                out_dir TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT 'pending',
+                source TEXT NOT NULL DEFAULT 'post_commit_auto',
+                scope TEXT NOT NULL DEFAULT 'committed',
+                batch_or_set TEXT NOT NULL DEFAULT '',
+                priority INTEGER NOT NULL DEFAULT 100,
+                claimed_by TEXT,
+                worker_id TEXT,
+                worker_pid INTEGER,
+                enqueued_at REAL NOT NULL DEFAULT 0.0,
+                claimed_at REAL,
+                completed_at REAL,
+                attempt_count INTEGER NOT NULL DEFAULT 0,
+                retry_count INTEGER NOT NULL DEFAULT 0,
+                available_after REAL NOT NULL DEFAULT 0.0,
+                result_json TEXT,
+                error_msg TEXT,
+                UNIQUE(batch_name, sku)
+            )
+            """
+        )
+
+    existing_cols = {
+        str(r[1]).strip().lower()
+        for r in conn.execute("PRAGMA table_info(stage2_polish_queue)").fetchall()
+    }
+    for col_def in _STAGE2_REQUIRED_COLS:
+        col_name = col_def.split()[0].strip().lower()
+        if col_name in existing_cols:
+            continue
         try:
             conn.execute(f"ALTER TABLE stage2_polish_queue ADD COLUMN {col_def}")
+            existing_cols.add(col_name)
         except sqlite3.OperationalError:
+            pass
+
+    for idx_sql in (
+        "CREATE INDEX IF NOT EXISTS idx_stage2_batch ON stage2_polish_queue(batch_name, status)",
+        "CREATE INDEX IF NOT EXISTS idx_stage2_claim_prio ON stage2_polish_queue(status, priority)",
+        "CREATE INDEX IF NOT EXISTS idx_stage2_claimed_by ON stage2_polish_queue(status, claimed_by)",
+    ):
+        try:
+            conn.execute(idx_sql)
+        except sqlite3.OperationalError:
+            pass
+
+    if "s2_id" in existing_cols:
+        try:
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_stage2_status ON stage2_polish_queue(status, s2_id)")
+        except sqlite3.OperationalError:
+            pass
+
+    if cache_key and db_path is not None:
+        try:
+            _STAGE2_SCHEMA_MIGRATED_MTIMES[cache_key] = int(db_path.stat().st_mtime_ns)
+        except OSError:
             pass
 
 
@@ -6114,27 +6306,136 @@ def _stage2_insert_rows(
     *,
     out_dir: str = "",
     source: str = "",
+    scope: Optional[str] = None,
+    batch_or_set: Optional[str] = None,
+    priority: int = 100,
     force_requeue: bool = False,
 ) -> int:
     now_ts = time.time()
     n = 0
-    conflict_where = "" if force_requeue else "WHERE stage2_polish_queue.status = 'failed'"
+    bn_s = str(batch_name or "").strip()
+    od_s = str(out_dir or "").strip()
+    src_s = str(source or "post_commit_auto").strip()
+    eff_scope, eff_key = _resolve_stage2_scope_and_key(
+        bn_s,
+        scope=scope,
+        batch_or_set=batch_or_set,
+        source=src_s,
+        out_dir=od_s,
+    )
+    prio_i = int(priority if priority is not None else 100)
+
+    seen_skus: set[str] = set()
     for sku in skus:
         sku_s = str(sku or "").strip()
         if not sku_s:
             continue
-        cur = conn.execute(
-            f"""
-            INSERT INTO stage2_polish_queue (batch_name, sku, out_dir, status, source, enqueued_at, retry_count, available_after)
-            VALUES (?, ?, ?, 'pending', ?, ?, 0, 0.0)
-            ON CONFLICT(batch_name, sku) DO UPDATE SET
-                status = 'pending', source = excluded.source, enqueued_at = excluded.enqueued_at,
-                out_dir = CASE WHEN excluded.out_dir != '' THEN excluded.out_dir ELSE stage2_polish_queue.out_dir END,
-                worker_id = NULL, worker_pid = NULL, claimed_at = NULL,
-                retry_count = 0, available_after = 0.0, error_msg = NULL
-            {conflict_where}
+        sku_up = sku_s.upper()
+        if sku_up in seen_skus:
+            continue
+        seen_skus.add(sku_up)
+
+        existing_rows = conn.execute(
+            """
+            SELECT rowid AS _pk_id, status, worker_pid, scope, batch_or_set, batch_name
+            FROM stage2_polish_queue
+            WHERE (scope = ? AND batch_or_set = ? AND UPPER(TRIM(sku)) = ?)
+               OR UPPER(TRIM(sku)) = ?
+            ORDER BY
+              CASE status WHEN 'claimed' THEN 0 WHEN 'pending' THEN 1 ELSE 2 END ASC,
+              rowid ASC
             """,
-            (str(batch_name), sku_s, str(out_dir or ""), str(source or "stage1_definitive"), now_ts),
+            (eff_scope, eff_key, sku_up, sku_up),
+        ).fetchall()
+
+        if existing_rows:
+            # 1. Never duplicate or clobber a SKU actively claimed by a live worker
+            live_claimed = [
+                r
+                for r in existing_rows
+                if str(r["status"] or "") == "claimed" and _is_worker_pid_alive(int(r["worker_pid"] or 0))
+            ]
+            if live_claimed:
+                # Purge any stray duplicate pending rows for the same SKU so it cannot be double-claimed
+                dup_pending_ids = [
+                    int(r["_pk_id"])
+                    for r in existing_rows
+                    if str(r["status"] or "") == "pending"
+                ]
+                if dup_pending_ids:
+                    ph_dp = ",".join("?" for _ in dup_pending_ids)
+                    conn.execute(f"DELETE FROM stage2_polish_queue WHERE rowid IN ({ph_dp})", dup_pending_ids)
+                continue
+
+            # 2. Deduplicate already-pending rows for the same (scope, batch_or_set, sku) / SKU
+            pending_rows = [r for r in existing_rows if str(r["status"] or "") == "pending"]
+            if pending_rows:
+                keep_pk = int(pending_rows[0]["_pk_id"])
+                extra_pks = [int(r["_pk_id"]) for r in pending_rows[1:]]
+                if extra_pks:
+                    ph_ep = ",".join("?" for _ in extra_pks)
+                    conn.execute(f"DELETE FROM stage2_polish_queue WHERE rowid IN ({ph_ep})", extra_pks)
+                cur_u = conn.execute(
+                    """
+                    UPDATE stage2_polish_queue
+                    SET scope = ?,
+                        batch_or_set = ?,
+                        priority = MIN(COALESCE(priority, 100), ?),
+                        out_dir = CASE WHEN ? != '' THEN ? ELSE out_dir END,
+                        source = CASE WHEN ? != '' THEN ? ELSE source END
+                    WHERE rowid = ? AND status = 'pending'
+                    """,
+                    (eff_scope, eff_key, prio_i, od_s, od_s, src_s, src_s, keep_pk),
+                )
+                if force_requeue:
+                    n += int(cur_u.rowcount or 0)
+                continue
+
+            # 3. Existing row(s) are done/failed/dead-claimed: reuse primary row in-place if eligible
+            prim = existing_rows[0]
+            prim_pk = int(prim["_pk_id"])
+            prim_st = str(prim["status"] or "")
+            if force_requeue or prim_st in ("failed", "claimed"):
+                extra_ids = [int(r["_pk_id"]) for r in existing_rows[1:]]
+                if extra_ids:
+                    ph_ex = ",".join("?" for _ in extra_ids)
+                    conn.execute(f"DELETE FROM stage2_polish_queue WHERE rowid IN ({ph_ex})", extra_ids)
+                cur_r = conn.execute(
+                    """
+                    UPDATE stage2_polish_queue
+                    SET batch_name = ?,
+                        scope = ?,
+                        batch_or_set = ?,
+                        priority = ?,
+                        status = 'pending',
+                        source = ?,
+                        enqueued_at = ?,
+                        out_dir = CASE WHEN ? != '' THEN ? ELSE out_dir END,
+                        claimed_by = NULL,
+                        worker_id = NULL,
+                        worker_pid = NULL,
+                        claimed_at = NULL,
+                        completed_at = NULL,
+                        retry_count = 0,
+                        available_after = 0.0,
+                        error_msg = NULL
+                    WHERE rowid = ?
+                    """,
+                    (bn_s, eff_scope, eff_key, prio_i, src_s, now_ts, od_s, od_s, prim_pk),
+                )
+                n += int(cur_r.rowcount or 0)
+            continue
+
+        # 4. Fresh insert (1 row per unique SKU)
+        cur = conn.execute(
+            """
+            INSERT INTO stage2_polish_queue (
+                batch_name, sku, out_dir, status, source, scope, batch_or_set, priority,
+                enqueued_at, retry_count, available_after
+            )
+            VALUES (?, ?, ?, 'pending', ?, ?, ?, ?, ?, 0, 0.0)
+            """,
+            (bn_s, sku_s, od_s, src_s, eff_scope, eff_key, prio_i, now_ts),
         )
         n += int(cur.rowcount or 0)
     return n
@@ -6154,25 +6455,57 @@ def enqueue_stage2_polish(
     batch_name: str,
     skus: Sequence[str],
     *,
-    source: str = "stage1_definitive",
+    source: str = "post_commit_auto",
+    scope: Optional[str] = None,
+    batch_or_set: Optional[str] = None,
+    priority: int = 100,
     db_path: Optional[Path] = None,
     out_dir: Optional[Path | str] = None,
     start_workers: bool = True,
     force_requeue: bool = False,
+    force_uncommitted: bool = False,
 ) -> dict[str, Any]:
-    """Enqueues SKUs into `stage2_polish_queue` (idempotent unless `force_requeue=True`)."""
+    """
+    Enqueues SKUs into `stage2_polish_queue` (strictly deduplicated on `(scope, batch_or_set, sku)`).
+    Uncommitted `Batches/<batch>` rows are REFUSED unless `force_uncommitted=True` (explicit manual override).
+    """
     eff_db_path = resolve_queue_db_path(db_path)
     clean = [str(s).strip() for s in (skus or []) if str(s or "").strip()]
     if not batch_name or not clean:
         return {"ok": True, "batch_name": batch_name, "enqueued": 0, "workers_started": 0}
     conn = _open_queue_db(eff_db_path, ensure_schema=True)
     try:
-        _ensure_stage2_schema(conn)
+        _ensure_stage2_schema(conn, eff_db_path)
         resolved_out_dir = str(out_dir) if out_dir is not None else _resolve_batch_out_dir(conn, batch_name)
+        eff_scope, eff_key = _resolve_stage2_scope_and_key(
+            batch_name,
+            scope=scope,
+            batch_or_set=batch_or_set,
+            source=source,
+            out_dir=resolved_out_dir,
+        )
+        if eff_scope == "uncommitted_batch" and not force_uncommitted:
+            return {
+                "ok": True,
+                "batch_name": batch_name,
+                "scope": eff_scope,
+                "batch_or_set": eff_key,
+                "enqueued": 0,
+                "workers_started": 0,
+                "skipped_uncommitted": True,
+            }
         _begin_immediate_with_retry(conn)
         try:
             n = _stage2_insert_rows(
-                conn, batch_name, clean, out_dir=resolved_out_dir, source=source, force_requeue=force_requeue
+                conn,
+                batch_name,
+                clean,
+                out_dir=resolved_out_dir,
+                source=source,
+                scope=eff_scope,
+                batch_or_set=eff_key,
+                priority=priority,
+                force_requeue=force_requeue,
             )
             conn.execute("COMMIT;")
         except Exception:
@@ -6194,7 +6527,14 @@ def enqueue_stage2_polish(
     started = 0
     if start_workers:
         started = int(ensure_stage2_polish_workers(db_path=eff_db_path).get("workers_started") or 0)
-    return {"ok": True, "batch_name": batch_name, "enqueued": n, "workers_started": started}
+    return {
+        "ok": True,
+        "batch_name": batch_name,
+        "scope": eff_scope,
+        "batch_or_set": eff_key,
+        "enqueued": n,
+        "workers_started": started,
+    }
 
 
 def enqueue_confirmed_skus_for_stage2(
@@ -6202,17 +6542,135 @@ def enqueue_confirmed_skus_for_stage2(
     skus: Sequence[str],
     *,
     db_path: Optional[Path] = None,
+    force_uncommitted: bool = False,
 ) -> dict[str, Any]:
     """
-    Called from `POST /api/batches/update` when cards are confirmed (`confirmOnly` / `Needs_Review -> False`):
-    enqueues them for CPU Stage-2 polish/pre-grade and starts idle `slot_polish_1..2` workers.
+    Legacy hook for Guided Review confirmations. In v0.29.0-beta.6+, uncommitted batches are NOT
+    auto-enqueued prior to Commit unless `force_uncommitted=True` is explicitly requested.
     """
-    res = enqueue_stage2_polish(batch_name, skus, source="user_confirmed", db_path=db_path, start_workers=True)
-    try:
-        _bump_hub_revisions("batches", "lanes")
-    except Exception:
-        pass
+    res = enqueue_stage2_polish(
+        batch_name,
+        skus,
+        source="user_confirmed",
+        db_path=db_path,
+        start_workers=bool(force_uncommitted),
+        force_uncommitted=bool(force_uncommitted),
+    )
+    if res.get("enqueued"):
+        try:
+            _bump_hub_revisions("batches", "lanes")
+        except Exception:
+            pass
     return res
+
+
+def claim_next_stage2_polish_item(
+    lane_id: str,
+    *,
+    db_path: Optional[Path] = None,
+    stale_timeout_sec: float = STAGE2_STALE_CLAIM_TIMEOUT_SEC,
+) -> Optional[dict[str, Any]]:
+    """
+    Strictly exclusive atomic single-row claim for `stage2_polish_queue` (`slot_polish_1` vs `slot_polish_2`):
+      1. Enters `_begin_immediate_with_retry(conn)` write lock.
+      2. Recovers stale/dead-PID `'claimed'` rows back to `'pending'`.
+      3. Selects 1 `status = 'pending'` row (`ORDER BY priority ASC, id ASC LIMIT 1`) whose SKU is not
+         currently `'claimed'` by any other worker.
+      4. Immediately runs `UPDATE stage2_polish_queue SET status = 'claimed', claimed_by = ?, worker_id = ?,
+         worker_pid = ?, claimed_at = ? WHERE rowid = ? AND status = 'pending'`, verifies `cursor.rowcount == 1`,
+         and executes explicit `conn.execute("COMMIT;")`.
+    """
+    eff_db_path = resolve_queue_db_path(db_path)
+    if not eff_db_path.is_file():
+        return None
+    claimed_by = _canonical_stage2_lane_id(lane_id)
+    my_pid = os.getpid()
+    now_ts = time.time()
+
+    conn = _open_queue_db(eff_db_path, ensure_schema=False)
+    try:
+        _ensure_stage2_schema(conn, eff_db_path)
+        _begin_immediate_with_retry(conn)
+        try:
+            # 1. Recover stale claims from dead worker PIDs first
+            for st in conn.execute(
+                "SELECT rowid AS _pk_id, worker_pid, claimed_at FROM stage2_polish_queue WHERE status = 'claimed'"
+            ).fetchall():
+                pid_i = int(st["worker_pid"] or 0)
+                dead = (pid_i <= 0) or (not _is_worker_pid_alive(pid_i))
+                c_at = float(st["claimed_at"] or 0.0)
+                stale = (c_at > 0.0) and ((now_ts - c_at) > float(stale_timeout_sec))
+                if dead or stale:
+                    conn.execute(
+                        """
+                        UPDATE stage2_polish_queue
+                        SET status = 'pending',
+                            claimed_by = NULL,
+                            worker_id = NULL,
+                            worker_pid = NULL,
+                            claimed_at = NULL
+                        WHERE rowid = ? AND status = 'claimed'
+                        """,
+                        (int(st["_pk_id"]),),
+                    )
+
+            # 2. Atomically select 1 pending row (ORDER BY priority ASC, id ASC LIMIT 1)
+            cand = conn.execute(
+                """
+                SELECT s2.rowid AS _pk_id, s2.*
+                FROM stage2_polish_queue s2
+                WHERE s2.status = 'pending'
+                  AND (s2.available_after IS NULL OR s2.available_after <= ?)
+                  AND NOT EXISTS (
+                      SELECT 1 FROM stage2_polish_queue c2
+                      WHERE c2.status = 'claimed'
+                        AND UPPER(TRIM(c2.sku)) = UPPER(TRIM(s2.sku))
+                  )
+                ORDER BY COALESCE(s2.priority, 100) ASC, s2.rowid ASC
+                LIMIT 1
+                """,
+                (now_ts,),
+            ).fetchone()
+            if cand is None:
+                conn.execute("COMMIT;")
+                return None
+
+            row_pk = int(cand["_pk_id"])
+            cur = conn.execute(
+                """
+                UPDATE stage2_polish_queue
+                SET status = 'claimed',
+                    claimed_by = ?,
+                    worker_id = ?,
+                    worker_pid = ?,
+                    claimed_at = ?,
+                    attempt_count = COALESCE(attempt_count, 0) + 1
+                WHERE rowid = ? AND status = 'pending'
+                """,
+                (claimed_by, claimed_by, my_pid, now_ts, row_pk),
+            )
+            if int(cur.rowcount or 0) != 1:
+                conn.execute("ROLLBACK;")
+                return None
+            conn.execute("COMMIT;")
+            item_out = dict(cand)
+            item_out.pop("_pk_id", None)
+            item_out["id"] = row_pk
+            item_out["s2_id"] = row_pk
+            item_out["status"] = "claimed"
+            item_out["claimed_by"] = claimed_by
+            item_out["worker_id"] = claimed_by
+            item_out["worker_pid"] = my_pid
+            item_out["claimed_at"] = now_ts
+            return item_out
+        except Exception:
+            try:
+                conn.execute("ROLLBACK;")
+            except Exception:
+                pass
+            raise
+    finally:
+        conn.close()
 
 
 def claim_next_stage2_items(
@@ -6222,63 +6680,16 @@ def claim_next_stage2_items(
     db_path: Optional[Path] = None,
     stale_timeout_sec: float = STAGE2_STALE_CLAIM_TIMEOUT_SEC,
 ) -> list[dict[str, Any]]:
-    eff_db_path = resolve_queue_db_path(db_path)
-    if not eff_db_path.is_file():
-        return []
-    now_ts = time.time()
-    conn = _open_queue_db(eff_db_path, ensure_schema=False)
-    try:
-        _ensure_stage2_schema(conn)
-        _begin_immediate_with_retry(conn)
-        try:
-            for st in conn.execute(
-                "SELECT s2_id, worker_pid, claimed_at FROM stage2_polish_queue WHERE status = 'claimed'"
-            ).fetchall():
-                dead = not _is_worker_pid_alive(int(st["worker_pid"] or 0))
-                stale = (now_ts - float(st["claimed_at"] or 0.0)) > float(stale_timeout_sec)
-                if dead or stale:
-                    conn.execute(
-                        "UPDATE stage2_polish_queue SET status='pending', worker_id=NULL, worker_pid=NULL WHERE s2_id=?",
-                        (int(st["s2_id"]),),
-                    )
-            rows = conn.execute(
-                """
-                SELECT s2.*
-                FROM stage2_polish_queue s2
-                LEFT JOIN scan_batches sb ON sb.batch_name = s2.batch_name
-                WHERE s2.status = 'pending'
-                  AND (s2.available_after IS NULL OR s2.available_after <= ?)
-                ORDER BY
-                  CASE
-                    WHEN NOT EXISTS (
-                      SELECT 1 FROM scan_card_items sci
-                      WHERE sci.batch_name = s2.batch_name
-                        AND sci.status IN ('pending', 'claimed')
-                    ) THEN 0
-                    ELSE 1
-                  END ASC,
-                  COALESCE(sb.batting_order, 999999) ASC,
-                  s2.s2_id ASC
-                LIMIT ?
-                """,
-                (now_ts, max(1, int(limit))),
-            ).fetchall()
-            claimed = [dict(r) for r in rows]
-            for r in claimed:
-                conn.execute(
-                    """UPDATE stage2_polish_queue SET status='claimed', worker_id=?, worker_pid=?, claimed_at=?,
-                       attempt_count = attempt_count + 1 WHERE s2_id=?""",
-                    (str(worker_id), os.getpid(), now_ts, int(r["s2_id"])),
-                )
-            conn.execute("COMMIT;")
-        except Exception:
-            try:
-                conn.execute("ROLLBACK;")
-            except Exception:
-                pass
-            raise
-    finally:
-        conn.close()
+    claimed: list[dict[str, Any]] = []
+    for _ in range(max(1, int(limit))):
+        item = claim_next_stage2_polish_item(
+            worker_id,
+            db_path=db_path,
+            stale_timeout_sec=stale_timeout_sec,
+        )
+        if item is None:
+            break
+        claimed.append(item)
     return claimed
 
 
@@ -6433,7 +6844,7 @@ def _complete_stage2_item(s2_id: int, *, ok: bool, result: dict, error_msg: str,
         _begin_immediate_with_retry(conn)
         try:
             conn.execute(
-                "UPDATE stage2_polish_queue SET status=?, completed_at=?, result_json=?, error_msg=? WHERE s2_id=?",
+                "UPDATE stage2_polish_queue SET status=?, completed_at=?, result_json=?, error_msg=? WHERE rowid=?",
                 (
                     "done" if ok else "failed",
                     time.time(),
@@ -6500,7 +6911,8 @@ def tombstone_deleted_skus(
             conn = _open_queue_db(eff_db_path, ensure_schema=False)
             try:
                 ph = ",".join("?" for _ in sku_uppers)
-                with conn:
+                _begin_immediate_with_retry(conn)
+                try:
                     cur1 = conn.execute(
                         f"UPDATE scan_card_items SET status = 'deleted_by_user' "
                         f"WHERE batch_name = ? AND UPPER(TRIM(preassigned_sku)) IN ({ph})",
@@ -6517,6 +6929,13 @@ def tombstone_deleted_skus(
                             [b_name, *sku_uppers],
                         )
                         s2_cancelled = int(cur2.rowcount or 0)
+                    conn.execute("COMMIT;")
+                except Exception:
+                    try:
+                        conn.execute("ROLLBACK;")
+                    except Exception:
+                        pass
+                    raise
             finally:
                 conn.close()
 
@@ -6540,11 +6959,11 @@ def _requeue_stage2_item_with_backoff(
     """Requeues a retryable Stage-2 item (`status='pending'`, `retry_count + 1`, `available_after = now + 3s`) up to `max_retries`."""
     conn = _open_queue_db(db_path, ensure_schema=False)
     try:
-        _ensure_stage2_schema(conn)
+        _ensure_stage2_schema(conn, db_path)
         _begin_immediate_with_retry(conn)
         try:
             row = conn.execute(
-                "SELECT retry_count FROM stage2_polish_queue WHERE s2_id = ?",
+                "SELECT retry_count FROM stage2_polish_queue WHERE rowid = ?",
                 (int(s2_id),),
             ).fetchone()
             cur_retries = int((row["retry_count"] if row is not None else 0) or 0)
@@ -6555,13 +6974,14 @@ def _requeue_stage2_item_with_backoff(
                     """
                     UPDATE stage2_polish_queue
                     SET status = 'pending',
+                        claimed_by = NULL,
                         worker_id = NULL,
                         worker_pid = NULL,
                         claimed_at = NULL,
                         retry_count = ?,
                         available_after = ?,
                         error_msg = ?
-                    WHERE s2_id = ?
+                    WHERE rowid = ?
                     """,
                     (next_retries, now_ts + float(delay_sec), str(error_msg or ""), int(s2_id)),
                 )
@@ -6573,7 +6993,7 @@ def _requeue_stage2_item_with_backoff(
                     SET status = 'failed',
                         completed_at = ?,
                         error_msg = ?
-                    WHERE s2_id = ?
+                    WHERE rowid = ?
                     """,
                     (now_ts, f"max_retries_exceeded ({max_retries}): {error_msg}", int(s2_id)),
                 )
@@ -6596,6 +7016,7 @@ def process_stage2_item(item: dict[str, Any], *, db_path: Optional[Path] = None,
     then acquires `.manifest_flush.lock` ONCE for the final <5ms in-place CSV/JSON field patch.
     """
     eff_db_path = resolve_queue_db_path(db_path)
+    item_pk = int(item.get("id") or item.get("s2_id") or 0)
     b_name = str(item.get("batch_name") or "")
     sku_s = str(item.get("sku") or "")
     out_dir = Path(str(item.get("out_dir") or "")) if item.get("out_dir") else (
@@ -6623,7 +7044,7 @@ def process_stage2_item(item: dict[str, Any], *, db_path: Optional[Path] = None,
         finally:
             conn_chk.close()
     if is_deleted:
-        _complete_stage2_item(int(item["s2_id"]), ok=True, result={"skipped": True, "reason": "deleted_by_user"}, error_msg="", db_path=eff_db_path)
+        _complete_stage2_item(item_pk, ok=True, result={"skipped": True, "reason": "deleted_by_user"}, error_msg="", db_path=eff_db_path)
         return {"ok": True, "skipped": True, "reason": "deleted_by_user", "batch_name": b_name, "sku": sku_s}
     polish_fn = _STAGE2_POLISH_FN
     if polish_fn is None:
@@ -6645,7 +7066,7 @@ def process_stage2_item(item: dict[str, Any], *, db_path: Optional[Path] = None,
 
     if not ok and (res.get("retryable") or res.get("reason") == "manifest_not_flushed_yet"):
         rq = _requeue_stage2_item_with_backoff(
-            int(item["s2_id"]),
+            item_pk,
             error_msg=err or str(res.get("reason") or "manifest_not_flushed_yet"),
             db_path=eff_db_path,
             delay_sec=3.0,
@@ -6681,7 +7102,7 @@ def process_stage2_item(item: dict[str, Any], *, db_path: Optional[Path] = None,
             if log_cb:
                 log_cb(f"  ⚠️ [Stage-2] Write-back failed for {sku_s}: {w_exc}")
             rq = _requeue_stage2_item_with_backoff(
-                int(item["s2_id"]),
+                item_pk,
                 error_msg=f"write_back_failed: {w_exc}",
                 db_path=eff_db_path,
                 delay_sec=3.0,
@@ -6699,7 +7120,7 @@ def process_stage2_item(item: dict[str, Any], *, db_path: Optional[Path] = None,
             }
 
     # Mark SQLite stage2_polish_queue row completed ONLY AFTER write-back succeeds!
-    _complete_stage2_item(int(item["s2_id"]), ok=ok, result=res, error_msg=err, db_path=eff_db_path)
+    _complete_stage2_item(item_pk, ok=ok, result=res, error_msg=err, db_path=eff_db_path)
     if not res.get("committed_inventory") and out_dir.is_dir():
         try:
             with interprocess_file_lock(out_dir / ".manifest_flush.lock", timeout=10.0):
@@ -6774,6 +7195,7 @@ def run_stage2_polish_worker(
     Stage-0/1/2 scan item is `pending`/`claimed` across `global_scan_queue` unless `force=True`.
     """
     eff_db_path = resolve_queue_db_path(db_path)
+    lane_id = _canonical_stage2_lane_id(worker_id)
     log_fn = log_cb or (lambda _m: None)
     processed = 0
     failed = 0
@@ -6785,7 +7207,7 @@ def run_stage2_polish_worker(
         if stop_event is not None and stop_event.is_set():
             stopped_early = True
             break
-        if _wait_if_paused(worker_id, pause_check_cb, stop_check_cb, log_fn):
+        if _wait_if_paused(lane_id, pause_check_cb, stop_check_cb, log_fn):
             stopped_early = True
             break
         if not force and has_active_scan_queue_work(eff_db_path):
@@ -6793,11 +7215,11 @@ def run_stage2_polish_worker(
             break
 
         try:
-            items = claim_next_stage2_items(worker_id, limit=1, db_path=eff_db_path)
+            it = claim_next_stage2_polish_item(lane_id, db_path=eff_db_path)
         except Exception:
-            items = []
+            it = None
 
-        if not items:
+        if it is None:
             if idle_since is None:
                 idle_since = time.time()
             if (time.time() - idle_since) >= float(idle_exit_sec):
@@ -6806,38 +7228,39 @@ def run_stage2_polish_worker(
             continue
 
         idle_since = None
-        for it in items:
-            if progress_cb is not None:
-                try:
-                    progress_cb(
-                        {
-                            "event": "item_claimed",
-                            "worker_id": worker_id,
-                            "batch_name": str(it.get("batch_name") or ""),
-                            "sku": str(it.get("sku") or ""),
-                        }
-                    )
-                except Exception:
-                    pass
-            r = process_stage2_item(it, db_path=eff_db_path, log_cb=log_cb)
-            processed += 1
-            failed += 0 if r.get("ok") else 1
-            if progress_cb is not None:
-                try:
-                    progress_cb(
-                        {
-                            "event": "item_completed",
-                            "worker_id": worker_id,
-                            "batch_name": str(r.get("batch_name") or ""),
-                            "sku": str(r.get("sku") or ""),
-                            "ok": bool(r.get("ok")),
-                            "grade_fields": r.get("grade_fields") or {},
-                            "elapsed_s": r.get("elapsed_s", 0.0),
-                            "lock_hold_ms": r.get("lock_hold_ms", 0.0),
-                        }
-                    )
-                except Exception:
-                    pass
+        if progress_cb is not None:
+            try:
+                progress_cb(
+                    {
+                        "event": "item_claimed",
+                        "worker_id": lane_id,
+                        "claimed_by": lane_id,
+                        "batch_name": str(it.get("batch_name") or ""),
+                        "sku": str(it.get("sku") or ""),
+                    }
+                )
+            except Exception:
+                pass
+        r = process_stage2_item(it, db_path=eff_db_path, log_cb=log_cb)
+        processed += 1
+        failed += 0 if r.get("ok") else 1
+        if progress_cb is not None:
+            try:
+                progress_cb(
+                    {
+                        "event": "item_completed",
+                        "worker_id": lane_id,
+                        "claimed_by": lane_id,
+                        "batch_name": str(r.get("batch_name") or ""),
+                        "sku": str(r.get("sku") or ""),
+                        "ok": bool(r.get("ok")),
+                        "grade_fields": r.get("grade_fields") or {},
+                        "elapsed_s": r.get("elapsed_s", 0.0),
+                        "lock_hold_ms": r.get("lock_hold_ms", 0.0),
+                    }
+                )
+            except Exception:
+                pass
     try:
         _bump_hub_revisions("batches")
     except Exception:
@@ -6888,14 +7311,27 @@ def ensure_stage2_polish_workers(
     )
 
     if not use_in_proc:
+        in_pytest = bool(os.environ.get("PYTEST_CURRENT_TEST", "").strip())
+        allow_subproc_in_pytest = os.environ.get("TABULAS_ALLOW_SUBPROCESS_IN_PYTEST", "").strip().lower() in ("1", "true", "yes")
         try:
             import cli as _cli_mod
 
             spawn_fn = getattr(_cli_mod, "ensure_stage2_polish_subprocess_workers", None)
-            if callable(spawn_fn):
+            spawn_is_mocked = callable(spawn_fn) and getattr(spawn_fn, "__module__", "") != "cli"
+            if callable(spawn_fn) and (not in_pytest or allow_subproc_in_pytest or spawn_is_mocked):
                 return spawn_fn(db_path=eff_db_path, max_workers=cap, pending_hint=pending, force=force)
         except Exception:
             pass
+        if in_pytest:
+            return {
+                "ok": True,
+                "workers_started": 0,
+                "active_workers": 0,
+                "slots": [],
+                "pending": pending,
+                "dormant": False,
+                "skipped_subprocess_in_pytest": True,
+            }
 
     db_key = _db_state_key(eff_db_path)
     started = 0
@@ -6916,7 +7352,7 @@ def ensure_stage2_polish_workers(
                 target=run_stage2_polish_worker,
                 name=f"tabulas-{slot}",
                 kwargs={
-                    "worker_id": f"{slot}:{os.getpid()}",
+                    "worker_id": slot,
                     "db_path": eff_db_path,
                     "force": bool(force),
                     "log_cb": log_cb,
@@ -6941,6 +7377,44 @@ def ensure_stage2_polish_workers(
     }
 
 
+def _committed_row_needs_stage2_pregrade(
+    row: Mapping[str, Any],
+    reviewed_root: Optional[Path] = None,
+) -> bool:
+    """
+    Returns True if a committed `_My_Collection` / `Inventory.csv` raw card needs Stage-2 CPU pre-grading:
+      - Not a graded slab (`Is_Graded != 'True'`)
+      - Missing `Est_PSA` (`""`, `"-"`, `"N/A"`, `"NONE"`, `"UNGRADED"`)
+      - OR missing `Centering_LR` / `Centering_TB`
+      - OR missing `Corners_File` / `_C.jpg` on disk in `_My_Collection/<Set>/`.
+    """
+    if str(row.get("Is_Graded") or "False").strip().lower() == "true":
+        return False
+    est_psa = str(row.get("Est_PSA") or "").strip().upper()
+    if est_psa in ("", "-", "N/A", "NONE", "UNGRADED"):
+        return True
+    c_lr = str(row.get("Centering_LR") or "").strip().upper()
+    c_tb = str(row.get("Centering_TB") or "").strip().upper()
+    if c_lr in ("", "-", "N/A", "NONE") or c_tb in ("", "-", "N/A", "NONE"):
+        return True
+    c_file = str(row.get("Corners_File") or "").strip()
+    if not c_file:
+        return True
+    if reviewed_root is not None:
+        try:
+            set_name = _db.normalize_set_name(row.get("Set") or "")
+            if set_name:
+                c_path = reviewed_root / sanitize_filename_part(set_name) / c_file
+                if c_path.is_file():
+                    return False
+            if (reviewed_root / c_file).is_file():
+                return False
+            return True
+        except Exception:
+            return False
+    return False
+
+
 def enqueue_committed_skus_for_stage3(
     skus: Optional[Sequence[str]] = None,
     *,
@@ -6950,13 +7424,15 @@ def enqueue_committed_skus_for_stage3(
 ) -> dict[str, Any]:
     """
     Post-Commit Stage-3 Pre-Grade Trigger:
-      - Enqueues committed `_My_Collection` non-graded SKUs lacking `Est_PSA` into `stage2_polish_queue`.
+      - Enqueues committed `_My_Collection` raw SKUs lacking `Est_PSA`, centering, or `_C.jpg`
+        into `stage2_polish_queue` (`scope='committed'`, `batch_or_set='_My_Collection'`).
       - Starts `slot_polish_1..2` immediately ONLY if `has_active_scan_queue_work(db_path)` is False
         (or `force=True`); otherwise leaves them queued to wake automatically as soon as the scan queue drains!
     """
     eff_db_path = resolve_queue_db_path(db_path)
     target_skus: list[str] = []
     req_set = {str(s).strip() for s in (skus or []) if str(s or "").strip()}
+    reviewed_root = Path(getattr(_db, "REVIEWED_CARDS_DIR", _cfg.get_live_set_library_root() / "_My_Collection"))
 
     try:
         inv_df = _db.load_inventory_df()
@@ -6970,10 +7446,7 @@ def enqueue_committed_skus_for_stage3(
                 continue
             if req_set and sku_s not in req_set:
                 continue
-            if str(row.get("Is_Graded") or "False").strip().lower() == "true":
-                continue
-            est_psa = str(row.get("Est_PSA") or "").strip().upper()
-            if est_psa not in ("", "-", "N/A", "NONE"):
+            if not _committed_row_needs_stage2_pregrade(row, reviewed_root):
                 continue
             target_skus.append(sku_s)
     elif req_set:
@@ -6985,16 +7458,114 @@ def enqueue_committed_skus_for_stage3(
             batch_name or "Committed_Inventory",
             target_skus,
             source="post_commit_auto",
+            scope="committed",
+            batch_or_set="_My_Collection",
+            priority=50,
             db_path=eff_db_path,
             out_dir="",
             start_workers=False,
-            force_requeue=True,
+            force_requeue=False,
         )
         enq_cnt = int(eq.get("enqueued") or 0)
 
     w_res = ensure_stage2_polish_workers(db_path=eff_db_path, force=force)
     return {
         "ok": True,
+        "enqueued": enq_cnt,
+        "matched_skus": target_skus,
+        "workers_started": int(w_res.get("workers_started") or 0),
+        "dormant": bool(w_res.get("dormant", False)),
+        "slots": list(w_res.get("slots") or []),
+    }
+
+
+def enqueue_batch_for_manual_pregrade(
+    batch_name: str,
+    skus: Optional[Sequence[str]] = None,
+    *,
+    out_dir: Optional[Path | str] = None,
+    db_path: Optional[Path] = None,
+    only_unfinished: bool = False,
+    force_uncommitted: bool = True,
+    force_workers: bool = False,
+) -> dict[str, Any]:
+    """
+    Explicit manual override (`📐 Re-Grade Batch` / `Grade Unfinished Cards` with `force_uncommitted=True`):
+    enqueues non-graded cards from an uncommitted `Batches/<batch_name>` folder into `stage2_polish_queue`
+    and wakes `slot_polish_1..2` (respecting active Stage-1 scan dormancy unless `force_workers=True`).
+    """
+    eff_db_path = resolve_queue_db_path(db_path)
+    bn_s = str(batch_name or "").strip()
+    if not bn_s or not force_uncommitted:
+        return {"ok": True, "batch_name": bn_s, "enqueued": 0, "matched_skus": [], "workers_started": 0, "dormant": False, "slots": []}
+
+    live_batches = _resolve_live_batches_dir()
+    if out_dir is not None and str(out_dir).strip():
+        b_dir = Path(out_dir)
+    else:
+        cand_exact = live_batches / bn_s
+        cand_san = live_batches / sanitize_filename_part(bn_s)
+        b_dir = cand_exact if cand_exact.is_dir() else cand_san
+
+    req_set = {str(s).strip() for s in (skus or []) if str(s or "").strip()}
+    tombstones: set[str] = set()
+    ts_p = b_dir / ".deleted_skus.json"
+    if ts_p.is_file():
+        try:
+            raw_ts = json.loads(ts_p.read_text(encoding="utf-8-sig"))
+            if isinstance(raw_ts, list):
+                tombstones = {str(x).strip().upper() for x in raw_ts if str(x or "").strip()}
+        except Exception:
+            pass
+
+    target_skus: list[str] = []
+    man_p = b_dir / "Batch_Inventory_Manifest.csv"
+    if man_p.is_file():
+        try:
+            with man_p.open("r", encoding="utf-8-sig", newline="") as mf:
+                for drow in csv.DictReader(mf):
+                    sku_d = str(drow.get("SKU") or "").strip()
+                    if not sku_d or sku_d.upper() in tombstones:
+                        continue
+                    if req_set and sku_d not in req_set:
+                        continue
+                    if str(drow.get("Is_Graded") or "False").strip().lower() == "true":
+                        continue
+                    if only_unfinished:
+                        est_p = str(drow.get("Est_PSA") or "").strip().upper()
+                        c_lr = str(drow.get("Centering_LR") or "").strip().upper()
+                        c_tb = str(drow.get("Centering_TB") or "").strip().upper()
+                        c_f = str(drow.get("Corners_File") or "").strip()
+                        has_c = bool(c_f) and (b_dir / c_f).is_file()
+                        if est_p not in ("", "-", "N/A", "NONE", "UNGRADED") and c_lr not in ("", "-", "N/A", "NONE") and c_tb not in ("", "-", "N/A", "NONE") and has_c:
+                            continue
+                    target_skus.append(sku_d)
+        except Exception:
+            target_skus = sorted(req_set)
+    elif req_set:
+        target_skus = sorted(req_set)
+
+    enq_cnt = 0
+    if target_skus:
+        eq = enqueue_stage2_polish(
+            bn_s,
+            target_skus,
+            source="manual_regrade_batch",
+            scope="uncommitted_batch",
+            batch_or_set=_normalize_batch_alias_key(bn_s) or bn_s,
+            priority=10,
+            db_path=eff_db_path,
+            out_dir=b_dir,
+            start_workers=False,
+            force_requeue=True,
+            force_uncommitted=True,
+        )
+        enq_cnt = int(eq.get("enqueued") or 0)
+
+    w_res = ensure_stage2_polish_workers(db_path=eff_db_path, force=force_workers) if target_skus else {"workers_started": 0, "dormant": False, "slots": []}
+    return {
+        "ok": True,
+        "batch_name": bn_s,
         "enqueued": enq_cnt,
         "matched_skus": target_skus,
         "workers_started": int(w_res.get("workers_started") or 0),
@@ -7026,13 +7597,13 @@ def reconcile_missing_stage2_items(
     *,
     db_path: Optional[Path] = None,
     release_orphaned_claimed: bool = True,
+    include_uncommitted: bool = False,
 ) -> dict[str, Any]:
     """
     Recovers any orphaned `'claimed'` rows in `scan_card_items` and `stage2_polish_queue`
-    (dead PID or when `release_orphaned_claimed=True` and no live workers are active) back
-    to `'pending'` WITHOUT re-staging or changing pre-assigned SKUs, and backfills any
-    confirmed (`Needs_Review == False`, `Stage2_Status != 'done'`) done Stage-1 cards that
-    are missing from `stage2_polish_queue`.
+    whose `worker_pid` is genuinely dead (or stale past `STAGE2_STALE_CLAIM_TIMEOUT_SEC`) back
+    to `'pending'` WITHOUT ever releasing rows owned by a live worker PID, and NEVER auto-enqueues
+    uncommitted `Batches/<batch>` manifests unless `include_uncommitted=True`.
     """
     eff_db_path = resolve_queue_db_path(db_path)
     if not eff_db_path.is_file():
@@ -7041,20 +7612,21 @@ def reconcile_missing_stage2_items(
     released_s1 = 0
     released_s2 = 0
     reconciled_s2 = 0
+    now_ts = time.time()
 
     conn = _open_queue_db(eff_db_path, ensure_schema=True)
     try:
-        _ensure_stage2_schema(conn)
+        _ensure_stage2_schema(conn, eff_db_path)
         _begin_immediate_with_retry(conn)
         try:
-            # 1. Recover orphaned claimed Stage-1 items
+            # 1. Recover orphaned claimed Stage-1 items (only dead PIDs)
             s1_claimed = conn.execute(
                 "SELECT item_id, worker_pid FROM scan_card_items WHERE status = 'claimed'"
             ).fetchall()
             s1_to_release: list[int] = []
             for r in s1_claimed:
                 pid_v = int(r["worker_pid"] or 0)
-                if release_orphaned_claimed or not _is_worker_pid_alive(pid_v):
+                if pid_v <= 0 or not _is_worker_pid_alive(pid_v):
                     s1_to_release.append(int(r["item_id"]))
             if s1_to_release:
                 ph1 = ",".join("?" for _ in s1_to_release)
@@ -7072,148 +7644,153 @@ def reconcile_missing_stage2_items(
                 )
                 released_s1 = int(cur1.rowcount or 0)
 
-            # 2. Recover orphaned claimed Stage-2 items
+            # 2. Recover orphaned claimed Stage-2 items (NEVER release a live worker_pid's active claim!)
             s2_claimed = conn.execute(
-                "SELECT s2_id, worker_pid FROM stage2_polish_queue WHERE status = 'claimed'"
+                "SELECT rowid AS _pk_id, worker_pid, claimed_at FROM stage2_polish_queue WHERE status = 'claimed'"
             ).fetchall()
             s2_to_release: list[int] = []
             for r in s2_claimed:
                 pid_v = int(r["worker_pid"] or 0)
-                if release_orphaned_claimed or not _is_worker_pid_alive(pid_v):
-                    s2_to_release.append(int(r["s2_id"]))
+                c_at = float(r["claimed_at"] or 0.0)
+                dead = (pid_v <= 0) or (not _is_worker_pid_alive(pid_v))
+                stale = (c_at > 0.0) and ((now_ts - c_at) > float(STAGE2_STALE_CLAIM_TIMEOUT_SEC))
+                if dead or stale:
+                    s2_to_release.append(int(r["_pk_id"]))
             if s2_to_release:
                 ph2 = ",".join("?" for _ in s2_to_release)
                 cur2 = conn.execute(
                     f"""
                     UPDATE stage2_polish_queue
                     SET status = 'pending',
+                        claimed_by = NULL,
                         worker_id = NULL,
                         worker_pid = NULL,
                         claimed_at = NULL
-                    WHERE status = 'claimed' AND s2_id IN ({ph2})
+                    WHERE status = 'claimed' AND rowid IN ({ph2})
                     """,
                     s2_to_release,
                 )
                 released_s2 = int(cur2.rowcount or 0)
 
-            # 3. Reconcile missing Stage-2 rows AND repair previously skipped PSA - cards in Uncommitted_Batches
-            existing_s2_map: dict[tuple[str, str], str] = {
-                (str(r["batch_name"]), str(r["sku"])): str(r["status"] or "")
-                for r in conn.execute("SELECT batch_name, sku, status FROM stage2_polish_queue").fetchall()
-            }
-            deleted_s1_keys: set[tuple[str, str]] = {
-                (str(r["batch_name"]), str(r["preassigned_sku"]).strip().upper())
-                for r in conn.execute(
-                    "SELECT batch_name, preassigned_sku FROM scan_card_items WHERE status = 'deleted_by_user'"
+            # 3. Only backfill uncommitted batches if explicitly requested (`include_uncommitted=True`)
+            if include_uncommitted:
+                existing_s2_map: dict[tuple[str, str], str] = {
+                    (str(r["batch_name"]), str(r["sku"])): str(r["status"] or "")
+                    for r in conn.execute("SELECT batch_name, sku, status FROM stage2_polish_queue").fetchall()
+                }
+                deleted_s1_keys: set[tuple[str, str]] = {
+                    (str(r["batch_name"]), str(r["preassigned_sku"]).strip().upper())
+                    for r in conn.execute(
+                        "SELECT batch_name, preassigned_sku FROM scan_card_items WHERE status = 'deleted_by_user'"
+                    ).fetchall()
+                    if str(r["preassigned_sku"] or "").strip()
+                }
+                done_rows = conn.execute(
+                    """
+                    SELECT batch_name, preassigned_sku, manifest_row_json
+                    FROM scan_card_items
+                    WHERE status = 'done'
+                    ORDER BY batting_order ASC, scan_index ASC
+                    """
                 ).fetchall()
-                if str(r["preassigned_sku"] or "").strip()
-            }
-            done_rows = conn.execute(
-                """
-                SELECT batch_name, preassigned_sku, manifest_row_json
-                FROM scan_card_items
-                WHERE status = 'done'
-                ORDER BY batting_order ASC, scan_index ASC
-                """
-            ).fetchall()
 
-            missing_by_batch: dict[str, list[str]] = {}
-            requeue_keys: list[tuple[str, str]] = []
-            for dr in done_rows:
-                bn = str(dr["batch_name"] or "").strip()
-                if not bn:
-                    continue
-                raw_json = str(dr["manifest_row_json"] or "").strip()
-                if not raw_json:
-                    continue
+                missing_by_batch: dict[str, list[str]] = {}
+                requeue_keys: list[tuple[str, str]] = []
+                for dr in done_rows:
+                    bn = str(dr["batch_name"] or "").strip()
+                    if not bn:
+                        continue
+                    raw_json = str(dr["manifest_row_json"] or "").strip()
+                    if not raw_json:
+                        continue
+                    try:
+                        mrow = json.loads(raw_json)
+                    except Exception:
+                        continue
+                    if not isinstance(mrow, dict):
+                        continue
+                    if not _is_definitive_manifest_row(mrow):
+                        continue
+                    if str(mrow.get("Stage2_Status") or "").strip().lower() == "done":
+                        continue
+                    sku_s = str(dr["preassigned_sku"] or mrow.get("SKU") or "").strip()
+                    if not sku_s or (bn, sku_s.upper()) in deleted_s1_keys:
+                        continue
+                    if (bn, sku_s) in existing_s2_map:
+                        continue
+                    existing_s2_map[(bn, sku_s)] = "pending"
+                    missing_by_batch.setdefault(bn, []).append(sku_s)
+
                 try:
-                    mrow = json.loads(raw_json)
-                except Exception:
-                    continue
-                if not isinstance(mrow, dict):
-                    continue
-                if not _is_definitive_manifest_row(mrow):
-                    continue
-                if str(mrow.get("Stage2_Status") or "").strip().lower() == "done":
-                    continue
-                sku_s = str(dr["preassigned_sku"] or mrow.get("SKU") or "").strip()
-                if not sku_s or (bn, sku_s.upper()) in deleted_s1_keys:
-                    continue
-                if (bn, sku_s) in existing_s2_map:
-                    continue
-                existing_s2_map[(bn, sku_s)] = "pending"
-                missing_by_batch.setdefault(bn, []).append(sku_s)
-
-            # Also check Uncommitted_Batches manifests on disk for confirmed cards still having empty/ungraded Est_PSA
-            try:
-                live_batches_dir = _resolve_live_batches_dir()
-                if live_batches_dir.is_dir():
-                    for b_dir in sorted(live_batches_dir.iterdir()):
-                        if not b_dir.is_dir() or (b_dir / "_COMMITTED.lock").is_file():
-                            continue
-                        man_p = b_dir / "Batch_Inventory_Manifest.csv"
-                        if not man_p.is_file():
-                            continue
-                        bn_disk = b_dir.name
-                        tombstones: set[str] = set()
-                        ts_p = b_dir / ".deleted_skus.json"
-                        if ts_p.is_file():
+                    live_batches_dir = _resolve_live_batches_dir()
+                    if live_batches_dir.is_dir():
+                        for b_dir in sorted(live_batches_dir.iterdir()):
+                            if not b_dir.is_dir() or (b_dir / "_COMMITTED.lock").is_file():
+                                continue
+                            man_p = b_dir / "Batch_Inventory_Manifest.csv"
+                            if not man_p.is_file():
+                                continue
+                            bn_disk = b_dir.name
+                            tombstones: set[str] = set()
+                            ts_p = b_dir / ".deleted_skus.json"
+                            if ts_p.is_file():
+                                try:
+                                    raw_ts = json.loads(ts_p.read_text(encoding="utf-8-sig"))
+                                    if isinstance(raw_ts, list):
+                                        tombstones = {str(x).strip().upper() for x in raw_ts if str(x or "").strip()}
+                                except Exception:
+                                    pass
                             try:
-                                raw_ts = json.loads(ts_p.read_text(encoding="utf-8-sig"))
-                                if isinstance(raw_ts, list):
-                                    tombstones = {str(x).strip().upper() for x in raw_ts if str(x or "").strip()}
+                                with man_p.open("r", encoding="utf-8-sig", newline="") as mf:
+                                    for drow in csv.DictReader(mf):
+                                        sku_d = str(drow.get("SKU") or "").strip()
+                                        if not sku_d:
+                                            continue
+                                        if sku_d.upper() in tombstones or (bn_disk, sku_d.upper()) in deleted_s1_keys:
+                                            continue
+                                        if not _is_definitive_manifest_row(drow):
+                                            continue
+                                        cur_st = existing_s2_map.get((bn_disk, sku_d))
+                                        if cur_st in ("done", "failed"):
+                                            requeue_keys.append((bn_disk, sku_d))
+                                            existing_s2_map[(bn_disk, sku_d)] = "pending"
+                                        elif cur_st is None:
+                                            existing_s2_map[(bn_disk, sku_d)] = "pending"
+                                            missing_by_batch.setdefault(bn_disk, []).append(sku_d)
                             except Exception:
                                 pass
-                        try:
-                            with man_p.open("r", encoding="utf-8-sig", newline="") as mf:
-                                for drow in csv.DictReader(mf):
-                                    sku_d = str(drow.get("SKU") or "").strip()
-                                    if not sku_d:
-                                        continue
-                                    if sku_d.upper() in tombstones or (bn_disk, sku_d.upper()) in deleted_s1_keys:
-                                        continue
-                                    if not _is_definitive_manifest_row(drow):
-                                        continue
-                                    cur_st = existing_s2_map.get((bn_disk, sku_d))
-                                    if cur_st in ("done", "failed"):
-                                        requeue_keys.append((bn_disk, sku_d))
-                                        existing_s2_map[(bn_disk, sku_d)] = "pending"
-                                    elif cur_st is None:
-                                        existing_s2_map[(bn_disk, sku_d)] = "pending"
-                                        missing_by_batch.setdefault(bn_disk, []).append(sku_d)
-                        except Exception:
-                            pass
-            except Exception:
-                pass
+                except Exception:
+                    pass
 
-            for bn_rq, sku_rq in requeue_keys:
-                cur_rq = conn.execute(
-                    """
-                    UPDATE stage2_polish_queue
-                    SET status = 'pending',
-                        worker_id = NULL,
-                        worker_pid = NULL,
-                        claimed_at = NULL,
-                        completed_at = NULL,
-                        retry_count = 0,
-                        available_after = 0.0,
-                        error_msg = NULL
-                    WHERE batch_name = ? AND sku = ? AND status IN ('done', 'failed')
-                    """,
-                    (bn_rq, sku_rq),
-                )
-                reconciled_s2 += int(cur_rq.rowcount or 0)
+                for bn_rq, sku_rq in requeue_keys:
+                    cur_rq = conn.execute(
+                        """
+                        UPDATE stage2_polish_queue
+                        SET status = 'pending',
+                            claimed_by = NULL,
+                            worker_id = NULL,
+                            worker_pid = NULL,
+                            claimed_at = NULL,
+                            completed_at = NULL,
+                            retry_count = 0,
+                            available_after = 0.0,
+                            error_msg = NULL
+                        WHERE batch_name = ? AND sku = ? AND status IN ('done', 'failed')
+                        """,
+                        (bn_rq, sku_rq),
+                    )
+                    reconciled_s2 += int(cur_rq.rowcount or 0)
 
-            for bn, skus_list in missing_by_batch.items():
-                b_out = _resolve_batch_out_dir(conn, bn)
-                reconciled_s2 += _stage2_insert_rows(
-                    conn,
-                    bn,
-                    skus_list,
-                    out_dir=b_out,
-                    source="stage2_reconcile",
-                    force_requeue=False,
-                )
+                for bn, skus_list in missing_by_batch.items():
+                    b_out = _resolve_batch_out_dir(conn, bn)
+                    reconciled_s2 += _stage2_insert_rows(
+                        conn,
+                        bn,
+                        skus_list,
+                        out_dir=b_out,
+                        source="stage2_reconcile",
+                        force_requeue=False,
+                    )
 
             conn.execute("COMMIT;")
         except Exception:
@@ -8626,7 +9203,10 @@ __all__ = [
     "STAGE1_ID_SLOT",
     "STAGE2_POLISH_SLOTS",
     "claim_next_stage2_items",
+    "claim_next_stage2_polish_item",
     "delete_quarantined_multifeeds",
+    "enqueue_batch_for_manual_pregrade",
+    "enqueue_committed_skus_for_stage3",
     "enqueue_confirmed_skus_for_stage2",
     "enqueue_stage2_polish",
     "ensure_stage2_polish_workers",

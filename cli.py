@@ -1804,7 +1804,8 @@ def start_or_queue_background_job(
             pass
 
         log_ts = datetime.now().strftime("%Y%m%d_%H%M%S")
-        payload_file = LOGS_DIR / f"bg_job_payload_{target_slot}_{int(time.time()*1000)}.json"
+        live_logs_dir = _resolve_live_logs_dir()
+        payload_file = live_logs_dir / f"bg_job_payload_{target_slot}_{int(time.time()*1000)}.json"
         payload_file.write_text(
             json.dumps(
                 {
@@ -1838,9 +1839,9 @@ def start_or_queue_background_job(
             creation_flags |= int(getattr(subprocess, "BELOW_NORMAL_PRIORITY_CLASS", 0x00004000))
 
         env = os.environ.copy()
-        env["CARDS_BASE_DIR"] = str(BASE_DIR)
-        env["TABULAS_SET_LIBRARY_DIR"] = str(SET_LIBRARY_ROOT)
-        env["TABULAS_ARCHIVE_DIR"] = str(ARCHIVE_DIR)
+        env["CARDS_BASE_DIR"] = os.environ.get("CARDS_BASE_DIR") or str(BASE_DIR)
+        env["TABULAS_SET_LIBRARY_DIR"] = os.environ.get("TABULAS_SET_LIBRARY_DIR") or str(SET_LIBRARY_ROOT)
+        env["TABULAS_ARCHIVE_DIR"] = os.environ.get("TABULAS_ARCHIVE_DIR") or str(ARCHIVE_DIR)
         env["PYTHONIOENCODING"] = "utf-8"
         env["PYTHONUTF8"] = "1"
         env["TABULAS_BG_SUBPROCESS"] = "1"
@@ -4945,7 +4946,17 @@ def run_background_job_from_file(payload_path: Path):
                 b_tot_s2 = max(1, int(b_s2.get("stage2_total") or 1))
 
                 if ev_t == "item_claimed":
+                    subtitle_msg = f"Grading SKU {sku_ev}" if sku_ev else "Claiming next SKU..."
                     item_msg = f"📐 [{bn_ev}] Grading SKU {sku_ev} (CPU full-DPI polish & centering)..."
+                    ef_claimed = {
+                        "batch_name": bn_ev,
+                        "batch": bn_ev,
+                        "current_sku": sku_ev,
+                        "subtitle": subtitle_msg,
+                        "worker_role": "stage2_polish",
+                    }
+                    state_tracker["extra_fields"] = ef_claimed
+                    cp_tracker["current_item"] = item_msg
                     write_job_state(
                         "RUNNING",
                         job_type,
@@ -4959,14 +4970,11 @@ def run_background_job_from_file(payload_path: Path):
                         sub_current=b_done_s2,
                         sub_total=b_tot_s2,
                         sub_label=bn_ev,
+                        sub_start_epoch=now_ep,
                         active_set_name=bn_ev,
                         completed_cards=s2_done,
                         total_cards=s2_tot,
-                        extra_fields={
-                            "batch_name": bn_ev,
-                            "current_sku": sku_ev,
-                            "worker_role": "stage2_polish",
-                        },
+                        extra_fields=ef_claimed,
                     )
                 elif ev_t == "item_completed":
                     s2_worker_stats["cards_done"] = int(s2_worker_stats["cards_done"]) + 1
@@ -4995,7 +5003,10 @@ def run_background_job_from_file(payload_path: Path):
                     state_tracker["total_cards"] = s2_tot
                     state_tracker["extra_fields"] = {
                         "batch_name": bn_ev,
-                        "current_sku": sku_ev,
+                        "batch": bn_ev,
+                        "current_sku": "",
+                        "last_completed_sku": sku_ev,
+                        "subtitle": f"Completed SKU {sku_ev}",
                         "cards_per_min": cpm,
                         "eta_sec": eta_s,
                         "worker_role": "stage2_polish",
@@ -5142,54 +5153,68 @@ def run_background_job_from_file(payload_path: Path):
                 )
                 if isinstance(rp_res, dict) and int(rp_res.get("enqueued_stage2") or 0) > 0:
                     try:
-                        from Core.global_scan_queue import ensure_stage2_workers_started
+                        from Core.global_scan_queue import ensure_stage2_polish_workers
 
-                        ensure_stage2_workers_started()
+                        ensure_stage2_polish_workers()
                     except Exception:
                         pass
         elif job_type == "regrade_batch":
             b_dir_rg = Path(payload.get("batch_dir", ""))
             cp_tracker["batch_name"] = b_dir_rg.name
-            rg_partial_rows: dict[str, dict] = {}
+            if bool(payload.get("use_stage2_queue", False)):
+                from Core.global_scan_queue import enqueue_batch_for_manual_pregrade
 
-            def _flush_regrade_batch_partial():
-                if not rg_partial_rows:
-                    return
-                man_p = b_dir_rg / "Batch_Inventory_Manifest.csv"
-                if not man_p.exists():
-                    return
-                try:
-                    df_m = pd.read_csv(man_p, dtype=str, keep_default_na=False)
-                    if "SKU" in df_m.columns:
-                        for i_r, r_m in df_m.iterrows():
-                            sk_m = str(r_m.get("SKU") or "").strip()
-                            if sk_m in rg_partial_rows:
-                                for k_u, v_u in rg_partial_rows[sk_m].items():
-                                    if k_u in df_m.columns:
-                                        df_m.at[i_r, k_u] = str(v_u)
-                        with interprocess_file_lock(man_p.with_suffix(".csv.lock")):
-                            atomic_write_text(man_p, df_m.to_csv(index=False), encoding="utf-8-sig")
-                except Exception:
-                    pass
+                q_rg = enqueue_batch_for_manual_pregrade(
+                    str(payload.get("batch_name") or b_dir_rg.name),
+                    out_dir=b_dir_rg,
+                    only_unfinished=bool(payload.get("only_unfinished", False)),
+                    force_uncommitted=bool(payload.get("force_uncommitted", True)),
+                    force_workers=bool(payload.get("force", False)),
+                )
+                _worker_log_cb(
+                    f"📐 Enqueued {q_rg.get('enqueued', 0)} card(s) from '{b_dir_rg.name}' to Stage-2 CPU Pre-Grade workers."
+                )
+            else:
+                rg_partial_rows: dict[str, dict] = {}
 
-            def _on_regrade_batch_card(c_i: int, t_i: int, rec: dict):
-                sku_v = str(rec.get("SKU") or "").strip()
-                if sku_v:
-                    rg_partial_rows[sku_v] = dict(rec)
-                    _record_completed_key(sku_v)
-                msg_l = f"[{c_i}/{t_i}] Re-Graded Batch SKU {sku_v} — PSA {rec.get('Est_PSA','')} / BGS {rec.get('Est_BGS','')} ({rec.get('Player','')})"
-                cp_tracker["done"] = c_i
-                cp_tracker["total"] = max(t_i, c_i)
-                cp_tracker["current_item"] = msg_l
-                _worker_log_cb(msg_l)
-                _wait_if_paused_or_raise_stop(on_flush_cb=_flush_regrade_batch_partial)
+                def _flush_regrade_batch_partial():
+                    if not rg_partial_rows:
+                        return
+                    man_p = b_dir_rg / "Batch_Inventory_Manifest.csv"
+                    if not man_p.exists():
+                        return
+                    try:
+                        df_m = pd.read_csv(man_p, dtype=str, keep_default_na=False)
+                        if "SKU" in df_m.columns:
+                            for i_r, r_m in df_m.iterrows():
+                                sk_m = str(r_m.get("SKU") or "").strip()
+                                if sk_m in rg_partial_rows:
+                                    for k_u, v_u in rg_partial_rows[sk_m].items():
+                                        if k_u in df_m.columns:
+                                            df_m.at[i_r, k_u] = str(v_u)
+                            with interprocess_file_lock(man_p.with_suffix(".csv.lock")):
+                                atomic_write_text(man_p, df_m.to_csv(index=False), encoding="utf-8-sig")
+                    except Exception:
+                        pass
 
-            regrade_batch_cards(
-                batch_dir=b_dir_rg,
-                regenerate_corner_sheets=bool(payload.get("regenerate_corner_sheets", True)),
-                log_cb=_worker_log_cb,
-                progress_callback=_on_regrade_batch_card,
-            )
+                def _on_regrade_batch_card(c_i: int, t_i: int, rec: dict):
+                    sku_v = str(rec.get("SKU") or "").strip()
+                    if sku_v:
+                        rg_partial_rows[sku_v] = dict(rec)
+                        _record_completed_key(sku_v)
+                    msg_l = f"[{c_i}/{t_i}] Re-Graded Batch SKU {sku_v} — PSA {rec.get('Est_PSA','')} / BGS {rec.get('Est_BGS','')} ({rec.get('Player','')})"
+                    cp_tracker["done"] = c_i
+                    cp_tracker["total"] = max(t_i, c_i)
+                    cp_tracker["current_item"] = msg_l
+                    _worker_log_cb(msg_l)
+                    _wait_if_paused_or_raise_stop(on_flush_cb=_flush_regrade_batch_partial)
+
+                regrade_batch_cards(
+                    batch_dir=b_dir_rg,
+                    regenerate_corner_sheets=bool(payload.get("regenerate_corner_sheets", True)),
+                    log_cb=_worker_log_cb,
+                    progress_callback=_on_regrade_batch_card,
+                )
         elif job_type == "regrade_inventory":
             inv_all_rg = load_inventory_df()
             orig_total_rg = len(inv_all_rg)
@@ -5524,12 +5549,18 @@ def run_background_job_from_file(payload_path: Path):
                     f"{res_fast_commit.get('committed_batches', len(batch_names))} batch(es)!"
                 )
                 try:
-                    from Core.global_scan_queue import enqueue_committed_skus_for_stage3
-
-                    s3_post = enqueue_committed_skus_for_stage3(
-                        skus=res_fast_commit.get("skus") or [],
-                        batch_name="Committed_Inventory",
+                    s3_post = (
+                        dict(res_fast_commit.get("stage3_grading"))
+                        if isinstance(res_fast_commit.get("stage3_grading"), dict)
+                        else None
                     )
+                    if s3_post is None:
+                        from Core.global_scan_queue import enqueue_committed_skus_for_stage3
+
+                        s3_post = enqueue_committed_skus_for_stage3(
+                            skus=res_fast_commit.get("skus") or [],
+                            batch_name="Committed_Inventory",
+                        )
                     state_tracker["extra_fields"]["stage3_grading"] = s3_post
                     if s3_post.get("enqueued"):
                         mode_s3 = "dormant (scan queue active)" if s3_post.get("dormant") else f"started ({s3_post.get('workers_started', 0)} worker(s))"

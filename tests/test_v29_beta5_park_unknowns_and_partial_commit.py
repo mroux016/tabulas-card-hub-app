@@ -823,9 +823,11 @@ def test_scenario4_http_park_cards_smart_commit_and_app_jsx_bootloader(
         t.join(timeout=5)
 
     # Bootloader & App.jsx invariants check
+    from Core.app_version import DEFAULT_FALLBACK_VERSION
+
     app_jsx_p = Path(__file__).resolve().parent.parent / "App.jsx"
     html = hub._build_tabulas_react_html_v2(app_jsx_p)
-    assert "0.29.0-beta.5" in html
+    assert DEFAULT_FALLBACK_VERSION in html
     assert "/batches/park-cards" in html
     assert "🅿️ Parked / Missing Sets" in html
     assert "auto_park_holdouts" in html

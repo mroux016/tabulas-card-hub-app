@@ -1760,23 +1760,9 @@ def rotate_batch_card_or_preview(
             info["learned_orientation"] = True
         except Exception:
             pass
-        s2_stat = str(card_row.get("Stage2_Status") or "").strip().lower()
-        c_file = str(card_row.get("Corners_File") or "").strip()
-        has_c_file = bool(c_file) and (b_dir / c_file).is_file()
-        if s2_stat == "done" or has_c_file:
-            try:
-                from Core.global_scan_queue import enqueue_stage2_polish
-
-                enqueue_stage2_polish(
-                    b_name,
-                    [sku],
-                    source="manual_rotate",
-                    out_dir=b_dir,
-                    force_requeue=True,
-                )
-                info["requeued_stage2"] = True
-            except Exception:
-                pass
+        # v0.29.0-beta.6: Do NOT auto-enqueue uncommitted batch cards into `stage2_polish_queue`
+        # during Guided Review rotations; committed cards will auto-grade post-commit.
+        info["requeued_stage2"] = False
         return info
 
     rot_res: dict[str, Any] = {}
@@ -2117,19 +2103,9 @@ def bulk_rotate_batch_cards(
         except Exception:
             pass
 
-    if requeue_skus:
-        try:
-            from Core.global_scan_queue import enqueue_stage2_polish
-
-            enqueue_stage2_polish(
-                b_name,
-                requeue_skus,
-                source="bulk_rotate",
-                out_dir=b_dir,
-                force_requeue=True,
-            )
-        except Exception:
-            pass
+    # v0.29.0-beta.6: Do NOT auto-enqueue uncommitted batch cards into `stage2_polish_queue`
+    # during Guided Review bulk rotations; committed cards will auto-grade post-commit.
+    requeue_skus = []
 
     fresh_bulk_mt = max((int(r.get("max_mtime_ns") or 0) for r in results if r["ok"]), default=0) or int(time.time_ns())
     per_sku_mtimes = {r["sku"]: r.get("side_mtimes") or {} for r in results if r["ok"]}
@@ -3557,7 +3533,7 @@ def redetect_batch_parallels(
     checklist_path: Optional[Path] = None,
     templates_dir: Optional[Path] = None,
     reviewed_dir: Optional[Path] = None,
-    enqueue_stage2: bool = True,
+    enqueue_stage2: bool = False,
     progress_callback: Optional[Callable[[int, int, dict[str, Any]], None]] = None,
     log_cb: Optional[Callable[[str], None]] = None,
 ) -> tuple[int, dict[str, Any]]:
@@ -4018,6 +3994,7 @@ def redetect_batch_parallels(
                 source="redetect_parallels",
                 out_dir=b_dir,
                 start_workers=False,
+                force_uncommitted=bool(enqueue_stage2),
             )
             enqueued_s2 = int(s2_res.get("enqueued", 0) or 0)
         except Exception:
