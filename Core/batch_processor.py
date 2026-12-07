@@ -4742,18 +4742,47 @@ def patch_stage2_manifest_for_sku(
 
         lock_hold_ms = round((time.perf_counter() - t_hold_0) * 1000.0, 3)
 
-    # Pass 2 Copy-Stacker: run post-Stage-2 Stack Consolidation once all Stage-2 items in the batch finish
+    # Pass 2 Copy-Stacker: run post-Stage-2 Stack Consolidation when Stage-2 batch finishes OR when
+    # the completed card shares a candidate identity with another card in the batch!
     consolidation_info: Optional[dict[str, Any]] = None
+    should_run_consolidation = False
     if isinstance(stage2_progress, dict):
         s2_done = int(stage2_progress.get("stage2_completed") or 0)
         s2_tot = int(stage2_progress.get("stage2_total") or 0)
         if s2_tot > 0 and s2_done >= s2_tot:
-            try:
-                from Core.copy_stacker import consolidate_post_stage2_copy_stacks
+            should_run_consolidation = True
+    if not should_run_consolidation and patched_csv:
+        try:
+            from Core.copy_stacker import canonical_stack_card_number
 
-                consolidation_info = consolidate_post_stage2_copy_stacks(out_p, batch_name=out_p.name)
-            except Exception:
-                consolidation_info = None
+            t_row_chk = next((r for r in rows if str(r.get("SKU") or "").strip() == sku_s), None)
+            if t_row_chk is not None:
+                t_set = canonical_set_key(str(t_row_chk.get("Set") or ""))
+                t_sub = canonical_subset_key(str(t_row_chk.get("Subset_Parallel") or "Base"), str(t_row_chk.get("Set") or ""))
+                t_cn = canonical_stack_card_number(t_row_chk.get("Card_Number"))
+                t_pl = norm(str(t_row_chk.get("Player") or ""))
+                if t_set and t_cn and t_cn != "0" and t_pl:
+                    for other_r in rows:
+                        if str(other_r.get("SKU") or "").strip() == sku_s:
+                            continue
+                        if (
+                            canonical_set_key(str(other_r.get("Set") or "")) == t_set
+                            and canonical_subset_key(str(other_r.get("Subset_Parallel") or "Base"), str(other_r.get("Set") or "")) == t_sub
+                            and canonical_stack_card_number(other_r.get("Card_Number")) == t_cn
+                            and norm(str(other_r.get("Player") or "")) == t_pl
+                        ):
+                            should_run_consolidation = True
+                            break
+        except Exception:
+            pass
+
+    if should_run_consolidation:
+        try:
+            from Core.copy_stacker import consolidate_post_stage2_copy_stacks
+
+            consolidation_info = consolidate_post_stage2_copy_stacks(out_p, batch_name=out_p.name)
+        except Exception:
+            consolidation_info = None
 
     total_patch_ms = round((time.perf_counter() - t_lock_0) * 1000.0, 3)
     out_patch_res: dict[str, Any] = {

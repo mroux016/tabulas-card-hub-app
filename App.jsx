@@ -1,7 +1,7 @@
 // @ts-nocheck
 const { useState, useEffect, useMemo, useRef, useCallback, memo } = React;
 
-const APP_VERSION = "0.29.0-beta.3";
+const APP_VERSION = "0.29.0-beta.4";
 
 // Optional Mobile Companion Bearer Token auto-attach for non-loopback Tailscale/LAN sessions
 if (typeof window !== 'undefined' && typeof window.fetch === 'function' && !window.__tabulasBearerFetchInstalled) {
@@ -3441,6 +3441,8 @@ function Step1BToolbar({
   activeViewCards,
   executeDeleteBatchCards,
   executeRedetectParallels,
+  executeRestackBatch,
+  restackBusy,
   below190Skus,
   triggerJob,
   preselectCardSize,
@@ -3677,6 +3679,19 @@ function Step1BToolbar({
         className="px-2.5 py-1.5 rounded-xl bg-fuchsia-950/80 hover:bg-fuchsia-800/90 disabled:opacity-50 border border-fuchsia-700/80 text-fuchsia-200 font-semibold text-xs"
       >
         🎨 Re-Detect Parallels{batchSelectedSkus.length > 0 ? ` (${batchSelectedSkus.length})` : ''}
+      </button>
+      <button
+        type="button"
+        disabled={isCurrentLocked || activeViewCards.length === 0 || Boolean(restackBusy)}
+        onClick={() => {
+          if (executeRestackBatch) {
+            executeRestackBatch(isAllBatchesView ? '__ALL__' : currentBatchObj?.batchName);
+          }
+        }}
+        title="Fast (<150ms) batch-wide Copy-Stack grouping by canonical identity + inner-border Finish_Vec guard (zero re-OCR)"
+        className="px-2.5 py-1.5 rounded-xl bg-indigo-950/90 hover:bg-indigo-800/90 disabled:opacity-50 border border-indigo-600/80 text-indigo-200 font-semibold text-xs"
+      >
+        {restackBusy ? '⏳ Re-Stacking...' : '📚 Re-Stack'}
       </button>
       <button
         type="button"
@@ -25629,6 +25644,7 @@ function App() {
   const [guidedStacksViewMode, setGuidedStacksViewMode] = useState('stacks');
   const [expandedBatchStacks, setExpandedBatchStacks] = useState({});
   const [stackBusyBySku, setStackBusyBySku] = useState({});
+  const [restackBusy, setRestackBusy] = useState(false);
   const [cardSightBusyKey, setCardSightBusyKey] = useState('');
   const mainScrollRef = useRef(null);
 
@@ -25778,6 +25794,50 @@ function App() {
           cleanMembers.forEach((m) => delete cp[m]);
           return cp;
         });
+      });
+  }, []);
+
+  const executeRestackBatch = useCallback((targetBatchName) => {
+    const cleanBn = String(targetBatchName || activeBatchNameRef.current || '').trim();
+    if (!cleanBn) return Promise.resolve(false);
+    setRestackBusy(true);
+    return fetch(`${NODE_API_BASE}/batches/stacks/restack`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ batch_name: cleanBn }),
+    })
+      .then((r) => r.json())
+      .then((res) => {
+        if (res?.ok || res?.success) {
+          if (Array.isArray(res.batches)) {
+            setBatches(res.batches);
+          } else {
+            loadBatchesFromDisk(activeBatchNameRef.current || cleanBn, { manualRefresh: true });
+          }
+          const sg = Number(res.stack_groups || 0);
+          const gd = Number(res.grouped_duplicates || 0);
+          if (sg > 0) {
+            setBatchTableViewMode('stacks');
+            setGuidedStacksViewMode('stacks');
+          }
+          pushNotification(
+            'Batch Copy-Stacks Updated',
+            `📚 Re-Stacked: ${sg} stacks formed (${gd} duplicate copies grouped)`,
+            'Batch',
+            'success',
+            { toastOnly: true }
+          );
+          return res;
+        }
+        pushNotification('Re-Stack Failed', res?.error || 'Could not recompute Copy-Stacks for batch.', 'Batch', 'error');
+        return false;
+      })
+      .catch((err) => {
+        pushNotification('Re-Stack Error', err?.message || 'Network error recomputing Copy-Stacks.', 'Batch', 'error');
+        return false;
+      })
+      .finally(() => {
+        setRestackBusy(false);
       });
   }, []);
 
@@ -32327,6 +32387,8 @@ function App() {
                           activeViewCards={activeViewCards}
                           executeDeleteBatchCards={executeDeleteBatchCards}
                           executeRedetectParallels={executeRedetectParallels}
+                          executeRestackBatch={executeRestackBatch}
+                          restackBusy={restackBusy}
                           below190Skus={below190Skus}
                           triggerJob={triggerJob}
                           preselectCardSize={preselectCardSize}
@@ -32599,6 +32661,15 @@ function App() {
                                 📄 Flat SKUs ({filteredBatchCards.length})
                               </button>
                             </div>
+                            <button
+                              type="button"
+                              disabled={Boolean(restackBusy) || Boolean(currentBatchObj?.isLockedByScanIngest)}
+                              onClick={() => executeRestackBatch(isAllBatchesView ? '__ALL__' : currentBatchObj?.batchName)}
+                              title="Recompute Copy-Stacks across the entire batch in <150ms (zero re-OCR)"
+                              className="px-2 py-0.5 rounded-lg border border-indigo-600/80 bg-indigo-950/90 hover:bg-indigo-800/90 disabled:opacity-50 text-indigo-200 text-[10.5px] font-bold transition"
+                            >
+                              {restackBusy ? '⏳ Re-Stacking...' : '📚 Re-Stack'}
+                            </button>
                             <button
                               type="button"
                               onClick={() => {
@@ -33528,6 +33599,15 @@ function App() {
                             📄 Flat SKUs
                           </button>
                         </div>
+                        <button
+                          type="button"
+                          disabled={Boolean(restackBusy) || Boolean(currentBatchObj?.isLockedByScanIngest)}
+                          onClick={() => executeRestackBatch(gIsAll ? '__ALL__' : currentBatchObj?.batchName)}
+                          title="Recompute Copy-Stacks across the entire batch in <150ms (zero re-OCR)"
+                          className="px-2.5 py-1 rounded-xl border border-indigo-600/80 bg-indigo-950/90 hover:bg-indigo-800/90 disabled:opacity-50 text-indigo-200 font-bold text-xs transition"
+                        >
+                          {restackBusy ? '⏳ Re-Stacking...' : '📚 Re-Stack'}
+                        </button>
                         <button
                           type="button"
                           onClick={() => {

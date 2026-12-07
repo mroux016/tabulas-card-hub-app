@@ -6512,6 +6512,31 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
             self._send_json(mg_res, status=st_mg)
             return
 
+        if route == "/api/batches/stacks/restack" and isinstance(payload, dict):
+            from Core.review_api_helpers import restack_batch_skus
+
+            b_name = str(payload.get("batch_name") or payload.get("batchName") or "").strip()
+            db_override = Path(payload["db_path"]) if payload.get("db_path") else None
+            st_rs, rs_res = restack_batch_skus(
+                BATCHES_DIR,
+                b_name,
+                db_path=db_override,
+            )
+            if st_rs == 200:
+                _bump_revision("batches")
+                _log_ui_action_to_file(
+                    "Batch",
+                    f"Re-Stack Batch — {rs_res.get('batch_name', b_name)}",
+                    f"stack_groups={rs_res.get('stack_groups', 0)}, grouped_duplicates={rs_res.get('grouped_duplicates', 0)}, total_cards={rs_res.get('total_cards', 0)}",
+                )
+                rs_out = dict(rs_res)
+                inc_target = "__ALL__" if b_name == "__ALL__" else str(rs_res.get("batch_name") or b_name)
+                rs_out["batches"] = _discover_uncommitted_batches(include_cards_for=inc_target)
+                self._send_json(rs_out, status=200)
+                return
+            self._send_json(rs_res, status=st_rs)
+            return
+
         if route == "/api/batches/cardsight-identify" and isinstance(payload, dict):
             from Core.review_api_helpers import cardsight_identify_batch_skus
 

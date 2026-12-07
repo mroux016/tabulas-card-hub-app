@@ -3,6 +3,22 @@
   "product": "Tabulas Card Hub",
   "releases": [
     {
+      "version": "0.29.0-beta.4",
+      "date": "2026-12-06",
+      "title": "Toploader-Aligned Batch-Wide Copy-Stacking, Automatic Dynamic Split/Merge Re-Stacking & 1-Click Re-Stack Batch",
+      "summary": "Fixes the zero-stacking bug on large toploader batches by adding cv2.phaseCorrelate translation alignment (±5mm toploader slide), 20%–80% interior glare checks, batch-wide SQLite Stack Leader pooling across drops and micro-slices, authoritative Stack_ID/Stack_Role/Stack_Count flush & API sync, <150ms automatic dynamic split/merge recompute_batch_copy_stacks() with Finish_Vec color/luminance protection on unconfirmed rows, and a 1-click POST /api/batches/stacks/restack endpoint + Re-Stack toolbar buttons in Uncommitted Batches and Guided Batch Review.",
+      "sections": {
+        "Copy-Stacker Toploader Alignment & Batch-Wide Leader Pool": [
+          "Toploader Slide Alignment & 20%–80% Interior Glare Gate (Core/copy_stacker.py): Upgraded Stage-0 stacking to tight-crop inner cards via locate_inner_card_in_toploader(), restrict glare/blur checks strictly to the interior 20%–80% artwork zone, align 0°/180° + cv2.phaseCorrelate translation shifts (±5mm inside PVC toploaders) before scoring aligned Subject_Vec (>=0.92), and separate chromatic a*/b* parallel guards from specular L* shimmer so identical toploader copies stack reliably without merging distinct colored parallels.",
+          "Batch-Wide Leader Pooling & Authoritative Manifest/SQLite Stack Sync (Core/global_scan_queue.py, Core/copy_stacker.py, Core/batch_processor.py, Core/review_api_helpers.py): Seeded Stage-0 clustering from all existing batch-wide Stack Leaders in SQLite, fixed flush_batch_outputs_from_queue() so stale disk Stack_Count='1' never clobbers updated stack assignments, triggered batch-wide consolidation on Stage-1 drain and Stage-2 completion across micro-slices, and normalized authoritative integer Stack_Count / Stack_Role across GET /api/batches and review hydration."
+        ],
+        "Automatic Dynamic Split/Merge & 1-Click Re-Stack Batch": [
+          "Fast (<150ms) recompute_batch_copy_stacks() with Automatic Split/Merge (Core/copy_stacker.py, Core/review_api_helpers.py): Built recompute_batch_copy_stacks(batch_name, respect_detached=True) grouping canonical non-Unknown (Set, Subset_Parallel, Card_Number, Player, Print_Run) rows with a cached inner-border Finish_Vec guard (DeltaMedChroma < 11.5, |DeltaMedV| < 24) on unconfirmed rows. Editing a single stack member (apply_to_stack=False) automatically splits it out of its old stack and merges it into any matching target stack, editing/confirming matching identities merges stacks deterministically while respecting kick-out detachments and Excluded_Identities, and CardSightAI/Deep-Dive updates automatically trigger re-stacking.",
+          "POST /api/batches/stacks/restack & Re-Stack UI Buttons (launch_tabulas_hub.py, Core/review_api_helpers.py, App.jsx): Added POST /api/batches/stacks/restack returning {ok, batch_name, total_cards, stack_groups, grouped_duplicates} and wired a 1-click Re-Stack button into Step1BToolbar, the Uncommitted Batches Stacks/Flat SKUs bar, and the Guided Batch Review toolbar with instant batch refresh and toast feedback."
+        ]
+      }
+    },
+    {
       "version": "0.29.0-beta.3",
       "date": "2026-12-06",
       "title": "DPAPI CardSightAI 1-Call Identification, 3-Stage Parallel Funnel & Scanner Prototype Memory, Instant Frame-1 Guided Review & 0ms Parallel Swaps, Atomic Full-Res Rotation Sync & Active-Only Queue Progress",

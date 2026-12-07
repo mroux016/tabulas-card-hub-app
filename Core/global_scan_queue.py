@@ -2122,7 +2122,45 @@ def enqueue_scoped_batches(
                             return d_map[cand_k]
                     return None
 
+                updated_existing_stacks: dict[str, int] = {}
+                done_existing_stack_ids: set[str] = set()
                 if bool(spec.get("enable_copy_stacking", True)) and n_cards > 0:
+                    existing_batch_leaders: list[dict[str, Any]] = []
+                    if prev_row is not None:
+                        try:
+                            conn_ex = _open_queue_db(eff_db_path, ensure_schema=True)
+                            try:
+                                ex_rows = conn_ex.execute(
+                                    """
+                                    SELECT scan_index, preassigned_sku, stack_id, stack_count, status,
+                                           unit_json, excluded_identities_json
+                                    FROM scan_card_items
+                                    WHERE batch_name = ? AND stack_role = 'leader'
+                                      AND status NOT IN ('quarantined_multifeed', 'error', 'deleted_by_user')
+                                    ORDER BY scan_index ASC, item_id ASC
+                                    """,
+                                    (b_name,),
+                                ).fetchall()
+                                for ex_r in ex_rows:
+                                    ex_u = json.loads(ex_r["unit_json"] or "{}")
+                                    if str(ex_r["status"] or "") == "done":
+                                        done_existing_stack_ids.add(str(ex_r["stack_id"] or ""))
+                                    existing_batch_leaders.append(
+                                        {
+                                            "scan_index": int(ex_r["scan_index"] or 0),
+                                            "sku": str(ex_r["preassigned_sku"] or ""),
+                                            "stack_id": str(ex_r["stack_id"] or ""),
+                                            "stack_count": int(ex_r["stack_count"] or 1),
+                                            "front_path": ex_u.get("front_path"),
+                                            "back_path": None if ex_u.get("single_sided") else ex_u.get("back_path"),
+                                            "excluded_identities": ex_r["excluded_identities_json"],
+                                        }
+                                    )
+                            finally:
+                                conn_ex.close()
+                        except Exception:
+                            existing_batch_leaders = []
+
                     stack_inputs = []
                     for local_idx, unit in enumerate(valid_units):
                         s_idx = start_scan_idx + local_idx
@@ -2137,7 +2175,12 @@ def enqueue_scoped_batches(
                                 "quality_flags": _lookup_src_dict(qflags_by_src, unit, sku_s),
                             }
                         )
-                    stack_assignments = cluster_batch_copy_stacks(stack_inputs, batch_name=b_name)
+                    stack_assignments = cluster_batch_copy_stacks(
+                        stack_inputs,
+                        batch_name=b_name,
+                        existing_leaders=existing_batch_leaders or None,
+                        out_updated_existing_stacks=updated_existing_stacks,
+                    )
                 else:
                     stack_assignments = [
                         {
@@ -2269,7 +2312,8 @@ def enqueue_scoped_batches(
                             sseq = int(st_asgn["stack_seq"])
                             scnt = int(st_asgn["stack_count"])
                             p_lane, t_score, t_json = leader_triage_by_stack.get(sid, (2, 0.0, "{}"))
-                            init_status = "pending" if srole == "leader" else "stacked_member"
+                            joined_done_leader = bool(st_asgn.get("joined_existing_stack")) and (sid in done_existing_stack_ids)
+                            init_status = "pending" if (srole == "leader" or joined_done_leader) else "stacked_member"
                             item_rows_to_insert.append(
                                 (
                                     b_name,
@@ -2290,6 +2334,13 @@ def enqueue_scoped_batches(
                                     1 if allow_cs_bool else 0,
                                 )
                             )
+
+                        if updated_existing_stacks:
+                            for upd_sid, upd_cnt in updated_existing_stacks.items():
+                                conn_b.execute(
+                                    "UPDATE scan_card_items SET stack_count = ? WHERE batch_name = ? AND stack_id = ?",
+                                    (int(upd_cnt), b_name, str(upd_sid)),
+                                )
 
                         conn_b.executemany(
                             """
@@ -3678,12 +3729,42 @@ def flush_batch_outputs_from_queue(
             has_user_confirmed_sig = bool(
                 disk_r is not None and "UserConfirmed" in str(disk_r.get("OCR_Signals") or "")
             )
+            db_im = json.loads(ir["item_metadata_json"] or "{}") if ir.get("item_metadata_json") else {}
+            db_gm = json.loads(ir["card_geometry_json"] or "{}") if ir.get("card_geometry_json") else {}
+            if ir.get("phase_timings_json") and isinstance(db_im, dict) and "phase_timings" not in db_im:
+                try:
+                    db_im["phase_timings"] = json.loads(ir["phase_timings_json"])
+                except Exception:
+                    pass
+
+            # Authoritative SQLite stack columns on `scan_card_items`
+            if ir.get("stack_id"):
+                rec["Stack_ID"] = str(ir["stack_id"])
+            if ir.get("stack_role"):
+                rec["Stack_Role"] = str(ir["stack_role"])
+            if ir.get("stack_seq") is not None:
+                rec["Stack_Seq"] = str(int(ir["stack_seq"] or 1))
+            if ir.get("stack_count") is not None:
+                rec["Stack_Count"] = str(int(ir["stack_count"] or 1))
+
+            _stack_fields_set = {"Stack_ID", "Stack_Role", "Stack_Count", "Stack_Seq"}
+            disk_st_ts = float((disk_im_entry or {}).get("stack_updated_at") or 0.0) if isinstance(disk_im_entry, dict) else 0.0
+            db_st_ts = float((db_im or {}).get("stack_updated_at") or 0.0) if isinstance(db_im, dict) else 0.0
+            disk_stack_authoritative = bool(
+                isinstance(disk_im_entry, dict)
+                and (disk_st_ts > db_st_ts or bool(disk_im_entry.get("stack_detached")))
+            )
+
             if disk_r is not None:
                 for u_fld in _USER_EDITABLE_MANIFEST_FIELDS:
                     d_val = _db.normalize_set_name(disk_r.get(u_fld, "")) if u_fld == "Set" else str(disk_r.get(u_fld, ""))
                     db_val = _db.normalize_set_name(rec.get(u_fld, "")) if u_fld == "Set" else str(rec.get(u_fld, ""))
                     if d_val != db_val:
-                        if is_disk_manual or has_user_confirmed_sig or (u_fld == "Print_Run" and is_explicit_pr_clear) or d_val != "":
+                        if u_fld in _stack_fields_set:
+                            # Never let stale disk `"1"` / `"leader"` clobber updated SQLite stack assignments!
+                            if disk_stack_authoritative and d_val != "":
+                                rec[u_fld] = d_val
+                        elif is_disk_manual or has_user_confirmed_sig or (u_fld == "Print_Run" and is_explicit_pr_clear) or d_val != "":
                             rec[u_fld] = d_val
                 if has_user_confirmed_sig and "UserConfirmed" not in str(rec.get("OCR_Signals") or ""):
                     rec["OCR_Signals"] = str(disk_r.get("OCR_Signals") or "")
@@ -3709,18 +3790,11 @@ def flush_batch_outputs_from_queue(
                         if d_s2:
                             rec[s2_fld] = d_s2
 
-            db_im = json.loads(ir["item_metadata_json"] or "{}") if ir.get("item_metadata_json") else {}
-            db_gm = json.loads(ir["card_geometry_json"] or "{}") if ir.get("card_geometry_json") else {}
-            if ir.get("phase_timings_json") and isinstance(db_im, dict) and "phase_timings" not in db_im:
-                try:
-                    db_im["phase_timings"] = json.loads(ir["phase_timings_json"])
-                except Exception:
-                    pass
-
             if isinstance(disk_im_entry, dict):
                 if (
                     is_disk_manual
                     or is_explicit_pr_clear
+                    or disk_stack_authoritative
                     or disk_im_entry.get("fb_swap_reason") == "guided_review_swap"
                     or (
                         disk_im_entry.get("deferred_front_file")
@@ -3888,6 +3962,18 @@ def flush_batch_outputs_from_queue(
                 im_clean["batch_name"] = batch_name
                 im_clean["scan_index"] = int(s_idx)
                 im_clean["queue_order"] = int(seq_pos)
+                if rec.get("Stack_ID"):
+                    im_clean["stack_id"] = str(rec["Stack_ID"])
+                if rec.get("Stack_Role"):
+                    im_clean["stack_role"] = str(rec["Stack_Role"])
+                try:
+                    im_clean["stack_seq"] = int(rec.get("Stack_Seq") or im_clean.get("stack_seq") or 1)
+                except Exception:
+                    im_clean["stack_seq"] = 1
+                try:
+                    im_clean["stack_count"] = int(rec.get("Stack_Count") or im_clean.get("stack_count") or 1)
+                except Exception:
+                    im_clean["stack_count"] = 1
                 merged_items_meta[sku_s] = im_clean
                 if isinstance(gm_dict, dict):
                     gm_clean = dict(gm_dict)
@@ -4020,7 +4106,7 @@ def flush_batch_outputs_from_queue(
                 finally:
                     conn_fin.close()
 
-        return {
+        flush_result = {
             "ok": True,
             "batch_name": batch_name,
             "out_dir": str(out_dir),
@@ -4033,6 +4119,24 @@ def flush_batch_outputs_from_queue(
             "quarantined_cards": int(b_dict.get("pre_quarantined_count") or 0) + len(mid_quarantined_rows),
             "error_cards": len(error_rows),
         }
+
+    # Batch-wide Copy-Stack consolidation outside `.manifest_flush.lock` once Stage-1 drains
+    if unlocked_now and len(sorted_manifest_rows) >= 2:
+        try:
+            from Core.copy_stacker import recompute_batch_copy_stacks
+
+            restack_res = recompute_batch_copy_stacks(
+                batch_name,
+                respect_detached=True,
+                skip_manual_override=True,
+                batch_dir=out_dir,
+                db_path=eff_db_path,
+            )
+            flush_result["stack_consolidation"] = restack_res
+        except Exception:
+            pass
+
+    return flush_result
 
 
 _LANE_PEEK_CACHE_LOCK = threading.RLock()

@@ -386,6 +386,46 @@ def write_manifest_csv_rows(man_p: Path, fieldnames: list[str], rows: list[dict[
         pass
 
 
+def _normalize_card_stack_fields_inplace(card: dict[str, Any], m_entry: Optional[dict[str, Any]] = None) -> None:
+    """
+    Guarantees consistent authoritative `Stack_ID`, `Stack_Role` (`"leader"` | `"member"`),
+    integer `Stack_Count` / `stack_count`, and integer `Stack_Seq` / `stack_seq` across
+    `GET /api/batches`, `/api/batches/update`, and Guided Review hydration.
+    """
+    me = m_entry if isinstance(m_entry, dict) else {}
+    raw_sid = str(card.get("Stack_ID") or "").strip() or str(me.get("stack_id") or card.get("stack_id") or "").strip()
+    raw_role = str(card.get("Stack_Role") or "").strip().lower() or str(me.get("stack_role") or card.get("stack_role") or "leader").strip().lower()
+    if raw_role not in ("leader", "member"):
+        raw_role = "leader"
+
+    def _to_pos_int(val: Any, fallback: int = 1) -> int:
+        try:
+            n = int(float(str(val).strip()))
+            return n if n >= 1 else fallback
+        except Exception:
+            return fallback
+
+    raw_cnt_src = card.get("Stack_Count")
+    if raw_cnt_src is None or str(raw_cnt_src).strip() == "":
+        raw_cnt_src = me.get("stack_count") if me.get("stack_count") is not None else card.get("stack_count")
+    cnt_int = _to_pos_int(raw_cnt_src, 1)
+
+    raw_seq_src = card.get("Stack_Seq")
+    if raw_seq_src is None or str(raw_seq_src).strip() == "":
+        raw_seq_src = me.get("stack_seq") if me.get("stack_seq") is not None else card.get("stack_seq")
+    seq_int = _to_pos_int(raw_seq_src, 1)
+
+    if raw_sid:
+        card["Stack_ID"] = raw_sid
+        card["stack_id"] = raw_sid
+    card["Stack_Role"] = raw_role
+    card["stack_role"] = raw_role
+    card["Stack_Count"] = str(cnt_int)
+    card["stack_count"] = cnt_int
+    card["Stack_Seq"] = str(seq_int)
+    card["stack_seq"] = seq_int
+
+
 def hydrate_card_dict(row: dict[str, Any], b_name: str, m_entry: Optional[dict[str, Any]]) -> dict[str, Any]:
     """Attach `_BatchName` and hydrated `batch_items_metadata.json` keys onto a manifest card dict."""
     out = {**row, "_BatchName": b_name}
@@ -393,6 +433,7 @@ def hydrate_card_dict(row: dict[str, Any], b_name: str, m_entry: Optional[dict[s
         for hk in HYDRATE_META_KEYS:
             if hk in m_entry and m_entry[hk] is not None:
                 out[hk] = m_entry[hk]
+    _normalize_card_stack_fields_inplace(out, m_entry)
     return out
 
 
@@ -564,6 +605,14 @@ def fast_confirm_batch_cards(
             sync_user_card_edits_to_queue(b_name, updated_map, meta_map)
         except Exception:
             pass
+        try:
+            from Core.copy_stacker import recompute_batch_copy_stacks
+
+            recompute_batch_copy_stacks(b_name, respect_detached=True, batch_dir=b_dir)
+            fieldnames, rows = read_manifest_csv_rows(man_p)
+            items_meta = load_batch_items_metadata(b_dir)
+        except Exception:
+            pass
 
     out_cards = [hydrate_card_dict(r, b_name, items_meta.get(str(r.get("SKU") or "").strip())) for r in rows]
     enrich_batch_cards_for_guided_review(b_dir, b_name, out_cards, items_meta)
@@ -618,6 +667,8 @@ def fast_deferred_batch_update(
             row_by_sku[s_k] = r
 
     target_skus_set: set[str] = set()
+    identity_changed_skus: set[str] = set()
+    any_identity_or_confirm_touched = False
     swapped_skus: set[str] = set()
     price_or_grade_changed = False
     override_applied_count = 0
@@ -673,6 +724,10 @@ def fast_deferred_batch_update(
         explicit_pr_cleared = explicit_pr_in_payload and _is_explicit_print_run_clear(raw_pr_payload)
 
         prev_sub_before = str(row.get("Subset_Parallel", row.get("Subset", "Base")) or "Base").strip() or "Base"
+        prev_set_before = normalize_set_name(row.get("Set", ""))
+        prev_cnum_before = str(row.get("Card_Number", row.get("Card Number", "")) or "").strip().lstrip("#").upper()
+        prev_plr_before = str(row.get("Player") or "").strip().lower()
+        prev_pr_before = format_print_run(row.get("Print_Run") or row.get("Print Run") or "")
         prev_manual_bool = _parse_bool_flag(row.get("Manual_Override")) or bool(m_entry.get("manual_override"))
         explicit_manual_in_payload = "Manual_Override" in u_raw
         explicit_manual_bool = _parse_bool_flag(u_raw.get("Manual_Override")) if explicit_manual_in_payload else False
@@ -838,6 +893,30 @@ def fast_deferred_batch_update(
                     row["Unknown_Card"] = "False"
                 m_entry["unknown_card"] = False
 
+        new_set_after = normalize_set_name(row.get("Set", ""))
+        new_sub_after = str(row.get("Subset_Parallel", row.get("Subset", "Base")) or "Base").strip() or "Base"
+        new_cnum_after = str(row.get("Card_Number", row.get("Card Number", "")) or "").strip().lstrip("#").upper()
+        new_plr_after = str(row.get("Player") or "").strip().lower()
+        new_pr_after = format_print_run(row.get("Print_Run") or row.get("Print Run") or "")
+        row_identity_changed_now = (
+            new_set_after.lower() != prev_set_before.lower()
+            or canonical_subset_key(new_sub_after, new_set_after) != canonical_subset_key(prev_sub_before, prev_set_before)
+            or new_cnum_after != prev_cnum_before
+            or new_plr_after != prev_plr_before
+            or new_pr_after != prev_pr_before
+        )
+        if row_identity_changed_now:
+            identity_changed_skus.add(u_sku)
+        if (
+            row_identity_changed_now
+            or has_identity_update
+            or subset_changed_in_save
+            or user_edited_card
+            or explicit_manual_in_payload
+            or "Needs_Review" in normalized_u
+        ):
+            any_identity_or_confirm_touched = True
+
         # Stack-aware identity propagation across `Stack_ID` while preserving member SKU, _F/_B/_C, and grades/centering!
         u_apply = _parse_optional_bool_flag(
             u_raw.get("apply_to_stack") if "apply_to_stack" in u_raw else u_raw.get("applyToStack")
@@ -943,6 +1022,8 @@ def fast_deferred_batch_update(
                 if old_mf != new_mf:
                     renamed_count += 1
                 target_skus_set.add(m_sku)
+                if row_identity_changed_now:
+                    identity_changed_skus.add(m_sku)
 
     if price_or_grade_changed and target_skus_set and recalc_roi_fn is not None:
         import pandas as pd
@@ -964,6 +1045,7 @@ def fast_deferred_batch_update(
     except Exception:
         pass
 
+    restack_info: Optional[dict[str, Any]] = None
     if target_skus_set:
         _record_confirmed_parallel_memory_for_skus(b_dir, rows, items_meta, target_skus_set)
         try:
@@ -975,6 +1057,20 @@ def fast_deferred_batch_update(
             _sync_sqlite_stack_rows(b_name, updated_map, items_meta, sorted(target_skus_set))
         except Exception:
             pass
+        if any_identity_or_confirm_touched:
+            try:
+                from Core.copy_stacker import recompute_batch_copy_stacks
+
+                restack_info = recompute_batch_copy_stacks(
+                    b_name,
+                    respect_detached=True,
+                    batch_dir=b_dir,
+                    edited_skus_clear_detach=identity_changed_skus,
+                )
+                fieldnames, rows = read_manifest_csv_rows(man_p)
+                items_meta = load_batch_items_metadata(b_dir)
+            except Exception:
+                restack_info = None
 
     out_cards = [hydrate_card_dict(r, b_name, items_meta.get(str(r.get("SKU") or "").strip())) for r in rows]
     enrich_batch_cards_for_guided_review(b_dir, b_name, out_cards, items_meta)
@@ -986,6 +1082,7 @@ def fast_deferred_batch_update(
         "overridesApplied": override_applied_count,
         "renamedCount": renamed_count,
         "updatedSkus": sorted(target_skus_set),
+        **({"restack": restack_info} if isinstance(restack_info, dict) else {}),
         "cards": out_cards,
     }
 
@@ -4402,16 +4499,23 @@ def kick_out_batch_stack_sku(
         )
 
         fresh_stack_id = make_stack_id(b_name, target_sku, suffix=f"ko{int(time.time() * 1000) % 100000}")
+        if "Stack_Detached" not in fieldnames:
+            fieldnames.append("Stack_Detached")
         target_row["Stack_ID"] = fresh_stack_id
         target_row["Stack_Role"] = "leader"
         target_row["Stack_Count"] = "1"
         target_row["Stack_Seq"] = "1"
+        target_row["Stack_Detached"] = "True"
         target_row["Excluded_Identities"] = serialize_excluded_identities(updated_excl)
 
         m_target["stack_id"] = fresh_stack_id
         m_target["stack_role"] = "leader"
         m_target["stack_count"] = 1
         m_target["stack_seq"] = 1
+        m_target["stack_detached"] = True
+        m_target["kicked_out_of_stack"] = True
+        m_target["detached_from_identity"] = dict(former_identity)
+        m_target["stack_updated_at"] = time.time()
         m_target["excluded_identities"] = updated_excl
         touched_skus.append(target_sku)
 
@@ -4632,6 +4736,101 @@ def merge_batch_stack_skus(
         "leader_sku": leader_sku,
         "stack_count": new_stack_cnt,
         "merged_member_skus": clean_members,
+    }
+
+
+def restack_batch_skus(
+    batches_dir: Path,
+    b_name: str,
+    *,
+    respect_detached: bool = True,
+    db_path: Optional[Path] = None,
+) -> tuple[int, dict[str, Any]]:
+    """
+    `POST /api/batches/stacks/restack`:
+      Recomputes Copy Stacks across an entire uncommitted batch (or `"__ALL__"` unlocked
+      uncommitted batches) in `<150ms` with zero re-OCR, extracting & caching inner-border
+      `Finish_Vec` color/luminance guard stats lazily for unconfirmed rows.
+    """
+    from Core.config import sanitize_filename_part
+    from Core.copy_stacker import recompute_batch_copy_stacks
+
+    batches_root = Path(batches_dir).resolve()
+    raw_bn = str(b_name or "").strip()
+    if not raw_bn or not batches_root.is_dir():
+        return 400, {"ok": False, "success": False, "error": "batch_name is required."}
+
+    if raw_bn == "__ALL__":
+        total_cards_all = 0
+        stack_groups_all = 0
+        grouped_dups_all = 0
+        processed_batches: list[str] = []
+        t0_all = time.perf_counter()
+        for sub_d in sorted(batches_root.iterdir()):
+            if not sub_d.is_dir() or sub_d.name.startswith("_") or sub_d.name.lower() == "archive":
+                continue
+            if (sub_d / "_COMMITTED.lock").exists() or not (sub_d / "Batch_Inventory_Manifest.csv").is_file():
+                continue
+            res_one = recompute_batch_copy_stacks(
+                sub_d.name,
+                respect_detached=respect_detached,
+                batch_dir=sub_d,
+                db_path=db_path,
+            )
+            if res_one.get("ok"):
+                processed_batches.append(sub_d.name)
+                total_cards_all += int(res_one.get("total_cards") or 0)
+                stack_groups_all += int(res_one.get("stack_groups") or 0)
+                grouped_dups_all += int(res_one.get("grouped_duplicates") or 0)
+        return 200, {
+            "ok": True,
+            "success": True,
+            "batch_name": "__ALL__",
+            "batches_processed": processed_batches,
+            "total_cards": total_cards_all,
+            "stack_groups": stack_groups_all,
+            "grouped_duplicates": grouped_dups_all,
+            "elapsed_ms": round((time.perf_counter() - t0_all) * 1000.0, 2),
+        }
+
+    # Resolve exact or sanitized/space-vs-underscore batch directory safely inside `batches_root`
+    b_dir: Optional[Path] = None
+    san_bn = sanitize_filename_part(raw_bn)
+    for cand in (raw_bn, san_bn, raw_bn.replace(" ", "_"), raw_bn.replace("_", " ")):
+        if not cand:
+            continue
+        cp = (batches_root / cand).resolve()
+        if cp.is_relative_to(batches_root) and cp.is_dir():
+            b_dir = cp
+            break
+    if b_dir is None and san_bn:
+        for sub_d in batches_root.iterdir():
+            if sub_d.is_dir() and sanitize_filename_part(sub_d.name) == san_bn:
+                b_dir = sub_d.resolve()
+                break
+
+    if b_dir is None or not b_dir.is_relative_to(batches_root) or not b_dir.is_dir():
+        return 404, {"ok": False, "success": False, "error": f"Batch not found: {raw_bn}"}
+    if not (b_dir / "Batch_Inventory_Manifest.csv").is_file():
+        return 404, {"ok": False, "success": False, "error": f"Manifest not found for batch: {raw_bn}"}
+
+    res = recompute_batch_copy_stacks(
+        b_dir.name,
+        respect_detached=respect_detached,
+        batch_dir=b_dir,
+        db_path=db_path,
+    )
+    if not res.get("ok"):
+        return 500, {"ok": False, "success": False, "error": str(res.get("reason") or "restack_failed"), **res}
+
+    return 200, {
+        "ok": True,
+        "success": True,
+        "batch_name": b_dir.name,
+        "total_cards": int(res.get("total_cards") or 0),
+        "stack_groups": int(res.get("stack_groups") or 0),
+        "grouped_duplicates": int(res.get("grouped_duplicates") or 0),
+        "elapsed_ms": float(res.get("elapsed_ms") or 0.0),
     }
 
 
@@ -4933,6 +5132,20 @@ def cardsight_identify_batch_skus(
             write_manifest_csv_rows(man_p, fieldnames, rows)
             save_batch_items_metadata(b_dir, items_meta)
             _sync_sqlite_stack_rows(b_name, rows_by_sku, items_meta, updated_skus, db_path=db_path)
+
+        if updated_skus:
+            try:
+                from Core.copy_stacker import recompute_batch_copy_stacks
+
+                recompute_batch_copy_stacks(
+                    b_name,
+                    respect_detached=True,
+                    batch_dir=b_dir,
+                    db_path=db_path,
+                    edited_skus_clear_detach=updated_skus,
+                )
+            except Exception:
+                pass
 
     quota_info = _read_cardsight_quota()
     identified_count = len(call_results)
@@ -5546,6 +5759,7 @@ def enrich_batch_cards_for_guided_review(
     for card in cards:
         sku_s = str(card.get("SKU") or "").strip()
         m_e = meta_map.get(sku_s) if sku_s else None
+        _normalize_card_stack_fields_inplace(card, m_e)
         is_swapped = bool(
             card.get("is_fb_swapped")
             if card.get("is_fb_swapped") is not None
@@ -6889,6 +7103,27 @@ def fast_deep_dive_save(
                 sync_user_card_edits_to_queue(batch_name, {sku_s: row_d}, {sku_s: m_entry})
             except Exception:
                 pass
+            if any(
+                k in meta_src
+                for k in ("Set", "Subset_Parallel", "Subset", "Card_Number", "Card Number", "Player", "Print_Run", "Print Run", "Needs_Review", "Manual_Override")
+            ):
+                try:
+                    from Core.copy_stacker import recompute_batch_copy_stacks
+
+                    recompute_batch_copy_stacks(
+                        batch_name,
+                        respect_detached=True,
+                        batch_dir=b_dir,
+                        edited_skus_clear_detach=[sku_s],
+                    )
+                    _, rows_ref = read_manifest_csv_rows(man_p)
+                    items_meta_ref = load_batch_items_metadata(b_dir)
+                    ref_r = next((r for r in rows_ref if str(r.get("SKU") or "").strip() == sku_s), None)
+                    if ref_r is not None:
+                        row_d = ref_r
+                        m_entry = items_meta_ref.get(sku_s, m_entry)
+                except Exception:
+                    pass
             updated_card_out = hydrate_card_dict(row_d, batch_name, m_entry)
         elif inv_p is not None:
             _write_inventory_csv_fast(inv_p, fieldnames, rows, idx_map)
