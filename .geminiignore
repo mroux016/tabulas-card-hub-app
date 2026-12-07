@@ -1,0 +1,22 @@
+# Tabulas Card Hub — AI Context Secret & Credential Exclusions
+.env
+.env.*
+*.env
+*.env.*
+*secret*
+*credentials*
+*token*
+*.pem
+*.key
+*.pfx
+*.p12
+Data/Settings/mobile_devices.json
+**/mobile_devices.json
+**/test_vault_store.json
+
+# Keep first-party vault implementation & unit test suites visible
+!Core/secret_vault.py
+!Core/*.py
+!tests/test_v29_vault_and_valuation.py
+!tests/test_v29_api_mobile_and_policy.py
+!tests/*.py

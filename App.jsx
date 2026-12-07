@@ -1,7 +1,45 @@
 // @ts-nocheck
 const { useState, useEffect, useMemo, useRef, useCallback, memo } = React;
 
-const APP_VERSION = "0.28.0-beta.3";
+const APP_VERSION = "0.29.0-beta.1";
+
+// Optional Mobile Companion Bearer Token auto-attach for non-loopback Tailscale/LAN sessions
+if (typeof window !== 'undefined' && typeof window.fetch === 'function' && !window.__tabulasBearerFetchInstalled) {
+  window.__tabulasBearerFetchInstalled = true;
+  try {
+    const urlParams = new URLSearchParams(window.location.search || '');
+    const urlMobTok = (urlParams.get('mobile_token') || '').trim();
+    if (urlMobTok && window.localStorage) {
+      window.localStorage.setItem('tabulas.mobileBearerToken', urlMobTok);
+      urlParams.delete('mobile_token');
+      const cleanQ = urlParams.toString();
+      const nextUrl = `${window.location.pathname}${cleanQ ? `?${cleanQ}` : ''}${window.location.hash || ''}`;
+      if (window.history && typeof window.history.replaceState === 'function') {
+        window.history.replaceState({}, '', nextUrl);
+      }
+    }
+  } catch (_) {}
+  const origFetch = window.fetch.bind(window);
+  window.fetch = function tabulasBearerFetch(input, init) {
+    try {
+      const savedTok = window.localStorage ? (window.localStorage.getItem('tabulas.mobileBearerToken') || '').trim() : '';
+      if (savedTok) {
+        const reqUrl = typeof input === 'string' ? input : (input && input.url ? String(input.url) : '');
+        const isLocalOrigin = !reqUrl || reqUrl.startsWith('/') || (window.location && reqUrl.startsWith(window.location.origin));
+        if (isLocalOrigin) {
+          const nextInit = Object.assign({}, init || {});
+          const hdrs = new Headers(nextInit.headers || (typeof input === 'object' && input && input.headers ? input.headers : undefined));
+          if (!hdrs.has('Authorization')) {
+            hdrs.set('Authorization', `Bearer ${savedTok}`);
+          }
+          nextInit.headers = hdrs;
+          return origFetch(input, nextInit);
+        }
+      }
+    } catch (_) {}
+    return origFetch(input, init);
+  };
+}
 
 function matchesMultiTokenSearch(haystack, query) {
   const trimmed = String(query || '').trim();
@@ -3373,6 +3411,44 @@ function Step1BToolbar({
       </button>
       <button
         type="button"
+        disabled={isCurrentLocked || reprocessTargetBatches.length === 0}
+        onClick={() => {
+          const targetBn = currentBatchObj?.batchName || reprocessTargetBatches[0] || '';
+          if (!targetBn) return;
+          fetch(`${NODE_API_BASE}/valuation/price-cards`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              batch_name: targetBn,
+              skus: batchSelectedSkus.length > 0 ? batchSelectedSkus : undefined,
+            }),
+          })
+            .then((r) => r.json())
+            .then((res) => {
+              if (res && (res.ok || res.success)) {
+                if (typeof loadBatchesFromDisk === 'function') loadBatchesFromDisk(activeBatchName || targetBn, { manualRefresh: true });
+                pushNotification(
+                  res.asyncJob ? '💵 Batch Pricing Queued' : '💵 Batch Cards Priced',
+                  res.asyncJob
+                    ? `Dispatched stack-deduplicated pricing for '${targetBn}' to ${res.lane || 'worker pool'}.`
+                    : `Priced ${res.total_cards || 0} card(s) via ${res.deduped_queries || 0} stack lookup(s).`,
+                  'Valuation',
+                  'success',
+                  { toastOnly: !res.asyncJob }
+                );
+              } else {
+                pushNotification('Batch Pricing Failed', res?.error || 'Could not price batch.', 'Valuation', 'error');
+              }
+            })
+            .catch((err) => pushNotification('Batch Pricing Error', err.message, 'Valuation', 'error'));
+        }}
+        title="Stack-deduplicated Market Value (55th pct), Suggested Ask (80th pct) & Grading ROI pricing via Valuation Engine"
+        className="px-2.5 py-1.5 rounded-xl bg-emerald-950/85 hover:bg-emerald-800/90 disabled:opacity-50 border border-emerald-600/80 text-emerald-200 font-semibold text-xs"
+      >
+        💵 Price {batchSelectedSkus.length > 0 ? `(${batchSelectedSkus.length})` : 'Batch'}
+      </button>
+      <button
+        type="button"
         disabled={isCurrentLocked || reprocessTargetBatches.length === 0 || reprocessFromScratchBusy}
         onClick={() => { setReprocessModalError(''); setShowReprocessModal(true); }}
         title="Reprocess batch from raw scans (Full Clean Reprocess or Keep Manual Edits)"
@@ -3970,6 +4046,8 @@ function GuidedReviewCardItem({
   onKickOutMember = null,
   onMergeIntoStack = null,
   onCardSightIdentify = null,
+  onOpenCompAudit = null,
+  onToggleRipStatus = null,
   stackBusyBySku = {},
   cardSightBusyKey = '',
   isDirty,
@@ -4865,6 +4943,19 @@ function GuidedReviewCardItem({
           </button>
         </div>
       </div>
+
+      {/* v0.29 VALUATION, SHIPPING TIER, RIP STATUS & COMP AUDIT BAR */}
+      <div className="pt-1.5 border-t border-slate-800/75 flex flex-wrap items-center justify-between gap-2">
+        <CardValuationSummaryStrip
+          card={card}
+          batchName={batchName}
+          onOpenAudit={onOpenCompAudit}
+          onToggleRipStatus={onToggleRipStatus}
+        />
+        <span className="text-[10px] font-mono text-slate-400">
+          Est PSA {card.Est_PSA || '—'} • Centering {card.Centering_LR || '—'}{card.Centering_TB ? ` / ${card.Centering_TB}` : ''}
+        </span>
+      </div>
     </div>
   );
 }
@@ -4883,6 +4974,8 @@ function InventoryGuidedCardItem({
   onOpenDeepDive,
   onAutoAssignPrice,
   onEditSku,
+  onOpenCompAudit = null,
+  onToggleRipStatus = null,
   externalImgBust = 0,
   isReprocessingExternal = false,
   imageHeightClass = 'h-48',
@@ -5448,9 +5541,13 @@ function InventoryGuidedCardItem({
             {showGradeFields ? '▲ Hide Grading, Centering, Batch & Notes Fields' : '▼ Edit Grading, Subgrades, Centering, Batch & Notes Fields'}
           </button>
           <div className="flex flex-wrap items-center gap-2 font-mono text-slate-400">
-            <span>Min: {fmtCurrency(draft.Min_Sale_Price)}</span>
+            <CardValuationSummaryStrip
+              card={card}
+              onOpenAudit={onOpenCompAudit}
+              onToggleRipStatus={onToggleRipStatus}
+            />
             <span>•</span>
-            <span>Action: <span className="text-sky-300">{card.Recommended_Action || '—'}</span></span>
+            <span>Min: {fmtCurrency(draft.Min_Sale_Price)}</span>
             <span>•</span>
             <span>Batch: {draft.Source_Batch || '—'}</span>
             {card.Date_Added && <><span>•</span><span>Added: {card.Date_Added}</span></>}
@@ -18040,6 +18137,7 @@ function MarketplaceAutomationWorkspace({ skin, inventory, pushNotification }) {
         <div className="flex flex-wrap gap-2 pt-1 border-t border-slate-800/80">
           {[
             { id: 'platforms', label: '🔌 Platforms & Connections' },
+            { id: 'pricing_policy', label: '🏪 Storefront Pricing & Shipping Policy' },
             { id: 'queue', label: `📋 Queue & Scheduler (${summary.total_queue_items ?? 0})` },
             { id: 'repricing', label: '💲 Auto-Repricing Engine' },
             { id: 'collx_messaging', label: `💬 CollX Messaging Hub (${collxSummary.total_outbox ?? 0})` },
@@ -18059,6 +18157,10 @@ function MarketplaceAutomationWorkspace({ skin, inventory, pushNotification }) {
           ))}
         </div>
       </div>
+
+      {subTab === 'pricing_policy' && (
+        <StorefrontPricingPolicyStudioCard skin={skin} pushNotification={pushNotification} />
+      )}
 
       {/* =================================================================== */}
       {/* SUB-VIEW 1: PLATFORMS & CONNECTIONS                                 */}
@@ -19558,6 +19660,1336 @@ function CompSourcesSettingsPanel({ skin, pushNotification }) {
             </div>
           </div>
         ))}
+      </div>
+    </div>
+  );
+}
+
+// ============================================================================
+// v0.29.0-beta.1 — PRIVATE API VAULT, STOREFRONT PRICING POLICY & COMP AUDIT
+// ============================================================================
+function isRipCardRow(card) {
+  if (!card || typeof card !== 'object') return false;
+  if (card.Is_Rip_Card === true || card.is_rip_card === true) return true;
+  const sub = String(card.Subset_Parallel ?? card.Subset ?? '').toLowerCase();
+  const attrs = String(card.Attributes ?? '').toLowerCase();
+  return /\b(?:rip\s*cards?|double\s*rips?|boxloader\s*rips?|triple\s*rips?|mini\s*rips?)\b/i.test(`${sub} ${attrs}`);
+}
+
+function resolveCardRipStatus(card) {
+  if (!card || typeof card !== 'object') return 'Unripped';
+  const explicit = String(card.Rip_Status || card.rip_status || '').trim();
+  if (explicit.toLowerCase() === 'ripped') return 'Ripped';
+  if (explicit.toLowerCase() === 'unripped') return 'Unripped';
+  const attrs = String(card.Attributes || '').toLowerCase();
+  if (attrs.includes('ripped') && !attrs.includes('unripped')) return 'Ripped';
+  return 'Unripped';
+}
+
+function resolveShippingBadge(card) {
+  if (!card || typeof card !== 'object') return { label: '✉️ PWE', isGround: false };
+  const tier = String(card.Shipping_Tier || card.shipping_tier || '').toLowerCase();
+  if (tier.includes('ground')) return { label: '📦 Ground', isGround: true };
+  if (tier.includes('pwe')) return { label: '✉️ PWE', isGround: false };
+  const ask = parseFloat(String(card.Rec_Sale_Price ?? card.Suggested_List_Price ?? card.Raw_Price ?? '0').replace(/[^0-9.-]/g, '')) || 0;
+  const subAttr = `${card.Subset_Parallel || card.Subset || ''} ${card.Attributes || ''}`;
+  const isRelic = /\b(?:relic|patch|memorabilia|booklet|framed|rip\s*cards?|double\s*rips?|boxloader\s*rips?)\b/i.test(subAttr);
+  if (isCardGradedRow(card) || isRelic || ask >= 50) {
+    return { label: '📦 Ground', isGround: true };
+  }
+  return { label: '✉️ PWE', isGround: false };
+}
+
+function resolveCompSourceBadge(card) {
+  const src = String(card?.Valuation_Source || card?.Comp_Source || '').trim();
+  const low = src.toLowerCase();
+  const cnt = parseInt(card?.Comp_Count ?? card?.comp_count ?? 0, 10) || 0;
+  if (!src || low === 'uncomped') {
+    return { label: 'Uncomped', cls: 'bg-slate-900 border-slate-700 text-slate-400' };
+  }
+  if (low.includes('ai grounded') || low.includes('gemini') || src.includes('🧠')) {
+    return { label: '🧠 AI Grounded Comp', cls: 'bg-fuchsia-950/85 border-fuchsia-600/75 text-fuchsia-200' };
+  }
+  if (low.includes('verified') || low.includes('sold') || src.includes('✓')) {
+    return {
+      label: cnt > 0 ? `✓ Verified Sold (${cnt})` : '✓ Verified Sold',
+      cls: 'bg-emerald-950/85 border-emerald-600/75 text-emerald-200',
+    };
+  }
+  if (low.includes('manual')) {
+    return { label: '✍️ Manual', cls: 'bg-amber-950/85 border-amber-600/75 text-amber-200' };
+  }
+  return { label: '≈ Est. Model', cls: 'bg-sky-950/85 border-sky-700/75 text-sky-200' };
+}
+
+function resolveActionRoiBadge(card) {
+  const act = String(card?.Recommended_Action || '').trim();
+  const low = act.toLowerCase();
+  if (!act) return null;
+  if (low.includes('pop trap') || act.includes('⚠️')) {
+    return { label: '⚠️ Pop Trap', cls: 'bg-rose-950/90 border-rose-600/80 text-rose-200' };
+  }
+  if (low.includes('grade') || act.includes('💎')) {
+    return { label: act.includes('💎') ? act : `💎 ${act}`, cls: 'bg-violet-950/90 border-violet-500/80 text-violet-200' };
+  }
+  if (low.includes('bundle') || act.includes('📦')) {
+    return { label: '📦 Bundle Base', cls: 'bg-amber-950/80 border-amber-700/70 text-amber-200' };
+  }
+  return { label: act.includes('💵') ? act : '💵 Sell Raw', cls: 'bg-emerald-950/80 border-emerald-700/70 text-emerald-200' };
+}
+
+function formatTtlTierBadge(tierRaw) {
+  const t = String(tierRaw || '').toLowerCase();
+  if (t.includes('hot') || t.startsWith('3d')) {
+    return { label: '🔥 3d Hot', cls: 'bg-orange-950/90 border-orange-500/80 text-orange-200' };
+  }
+  if (t.includes('active') || t.startsWith('7d')) {
+    return { label: '⚡ 7d Active', cls: 'bg-sky-950/90 border-sky-500/80 text-sky-200' };
+  }
+  return { label: '🛡️ 30d Stable', cls: 'bg-slate-900 border-slate-600 text-slate-200' };
+}
+
+function CardValuationSummaryStrip({ card, batchName = '', compact = false, onOpenAudit, onToggleRipStatus }) {
+  if (!card || typeof card !== 'object') return null;
+  const rawVal = parseFloat(String(card.Raw_Price ?? card.Market_Value ?? '').replace(/[^0-9.-]/g, ''));
+  const askVal = parseFloat(String(card.Rec_Sale_Price ?? card.Suggested_List_Price ?? '').replace(/[^0-9.-]/g, ''));
+  const hasPrice = Number.isFinite(rawVal) && rawVal > 0;
+  const shipBadge = resolveShippingBadge(card);
+  const srcBadge = resolveCompSourceBadge(card);
+  const actBadge = resolveActionRoiBadge(card);
+  const isRip = isRipCardRow(card);
+  const ripStatus = resolveCardRipStatus(card);
+
+  return (
+    <div className="inline-flex flex-wrap items-center gap-1 text-[10px]">
+      <button
+        type="button"
+        onClick={(e) => {
+          e.stopPropagation();
+          if (onOpenAudit) onOpenAudit(card, batchName);
+        }}
+        title="Click to open 📊 Comp Audit & Grading ROI Drawer"
+        className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-slate-950 hover:bg-slate-800 border border-cyan-600/60 text-cyan-200 font-mono font-bold transition"
+      >
+        <span>📊</span>
+        {hasPrice ? (
+          <span>
+            Mkt ${rawVal.toFixed(2)}
+            {Number.isFinite(askVal) && askVal > 0 ? ` • Ask $${askVal.toFixed(2)}` : ''}
+          </span>
+        ) : (
+          <span>Price / Audit</span>
+        )}
+      </button>
+      <button
+        type="button"
+        onClick={(e) => {
+          e.stopPropagation();
+          if (onOpenAudit) onOpenAudit(card, batchName);
+        }}
+        title="Valuation comp source — click to inspect sold comps & vetoes"
+        className={`px-1.5 py-0.5 rounded border font-semibold ${srcBadge.cls}`}
+      >
+        {srcBadge.label}
+      </button>
+      <span
+        title={`Storefront Shipping Tier: ${card.Shipping_Tier || shipBadge.label}`}
+        className={`px-1.5 py-0.5 rounded border font-semibold ${
+          shipBadge.isGround
+            ? 'bg-indigo-950/80 border-indigo-600/70 text-indigo-200'
+            : 'bg-slate-900 border-slate-700 text-slate-300'
+        }`}
+      >
+        {shipBadge.label}
+      </span>
+      {actBadge && (
+        <button
+          type="button"
+          onClick={(e) => {
+            e.stopPropagation();
+            if (onOpenAudit) onOpenAudit(card, batchName);
+          }}
+          title="Grading EV & Storefront Action — click to inspect PSA 9 / PSA 10 ROI"
+          className={`px-1.5 py-0.5 rounded border font-bold ${actBadge.cls}`}
+        >
+          {actBadge.label}
+        </button>
+      )}
+      {isRip && (
+        <button
+          type="button"
+          onClick={(e) => {
+            e.stopPropagation();
+            if (onToggleRipStatus) {
+              onToggleRipStatus(card, ripStatus === 'Ripped' ? 'Unripped' : 'Ripped', batchName);
+            }
+          }}
+          title="Rip Card Status — click to toggle Unripped vs Ripped and re-price cleanly"
+          className={`px-1.5 py-0.5 rounded border font-bold transition ${
+            ripStatus === 'Ripped'
+              ? 'bg-rose-950/90 border-rose-500/80 text-rose-200 hover:bg-rose-900'
+              : 'bg-emerald-950/90 border-emerald-500/80 text-emerald-200 hover:bg-emerald-900'
+          }`}
+        >
+          {ripStatus === 'Ripped' ? '✂️ Ripped' : '🛡️ Unripped'}
+        </button>
+      )}
+    </div>
+  );
+}
+
+const VAULT_PROVIDER_ROWS = [
+  { key: 'CARDSIGHT_API_KEY', label: 'CardSightAI', desc: 'Visual card ID fallback + PSA population / gem-rate lookups (750/mo free tier)' },
+  { key: 'GEMINI_API_KEY', label: 'Gemini API (AI Deep-Comp)', desc: 'On-demand Hydrogen / Flash grounded search for /5, /10, 1/1 & SSP cards (5,000/mo)' },
+  { key: 'EBAY_CLIENT_ID', label: 'eBay Client ID', desc: 'Official eBay Browse API OAuth App ID for active BIN floor sanity checks' },
+  { key: 'EBAY_CLIENT_SECRET', label: 'eBay Client Secret', desc: 'Official eBay Browse API OAuth Client Secret (stored strictly in DPAPI Vault)' },
+  { key: 'CARDHEDGE_API_KEY', label: 'CardHedge', desc: 'Optional Tier-4 paid market feed adapter when subscribed' },
+];
+
+function PrivateApiVaultPanel({ skin, pushNotification }) {
+  const [statusData, setStatusData] = useState({ providers: {}, quotas: {}, mobile_devices: [], backend: '' });
+  const [inputs, setInputs] = useState({});
+  const [busyKey, setBusyKey] = useState('');
+  const [migrating, setMigrating] = useState(false);
+  const [deviceLabel, setDeviceLabel] = useState('');
+  const [pairingBusy, setPairingBusy] = useState(false);
+  const [oneTimeToken, setOneTimeToken] = useState(null);
+
+  const loadVaultStatus = useCallback(() => {
+    fetch(`${NODE_API_BASE}/security/secrets/status`)
+      .then((r) => r.json())
+      .then((res) => {
+        if (res && (res.ok || res.success)) {
+          setStatusData({
+            providers: res.providers || res.secrets || {},
+            quotas: res.quotas || {},
+            mobile_devices: Array.isArray(res.mobile_devices) ? res.mobile_devices : [],
+            backend: res.backend || '',
+          });
+        }
+      })
+      .catch(() => {});
+  }, []);
+
+  useEffect(() => {
+    loadVaultStatus();
+  }, [loadVaultStatus]);
+
+  const handleSaveSecret = (providerKey) => {
+    const rawVal = String(inputs[providerKey] || '').trim();
+    if (!rawVal) return;
+    setBusyKey(providerKey);
+    fetch(`${NODE_API_BASE}/security/secrets`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ provider: providerKey, value: rawVal }),
+    })
+      .then((r) => r.json())
+      .then((res) => {
+        setInputs((prev) => ({ ...prev, [providerKey]: '' }));
+        if (res && (res.ok || res.success)) {
+          setStatusData({
+            providers: res.providers || res.secrets || {},
+            quotas: res.quotas || statusData.quotas || {},
+            mobile_devices: Array.isArray(res.mobile_devices) ? res.mobile_devices : statusData.mobile_devices,
+            backend: res.backend || statusData.backend,
+          });
+          pushNotification('Saved to DPAPI Vault', `${providerKey} encrypted in local OS Vault (write-only).`, 'Security', 'success', { toastOnly: true });
+        } else {
+          pushNotification('Vault Save Failed', res?.error || 'Unable to store secret.', 'Security', 'error');
+        }
+      })
+      .catch((e) => pushNotification('Vault Error', e.message, 'Security', 'error'))
+      .finally(() => setBusyKey(''));
+  };
+
+  const handleClearSecret = (providerKey) => {
+    setBusyKey(providerKey);
+    fetch(`${NODE_API_BASE}/security/secrets/${encodeURIComponent(providerKey)}`, {
+      method: 'DELETE',
+    })
+      .then((r) => r.json())
+      .then((res) => {
+        setInputs((prev) => ({ ...prev, [providerKey]: '' }));
+        if (res && (res.ok || res.success)) {
+          setStatusData({
+            providers: res.providers || res.secrets || {},
+            quotas: res.quotas || statusData.quotas || {},
+            mobile_devices: Array.isArray(res.mobile_devices) ? res.mobile_devices : statusData.mobile_devices,
+            backend: res.backend || statusData.backend,
+          });
+          pushNotification('Secret Cleared', `Removed ${providerKey} from local Vault.`, 'Security', 'info', { toastOnly: true });
+        }
+      })
+      .catch((e) => pushNotification('Vault Clear Error', e.message, 'Security', 'error'))
+      .finally(() => setBusyKey(''));
+  };
+
+  const handleMigrateLegacy = () => {
+    setMigrating(true);
+    fetch(`${NODE_API_BASE}/security/secrets`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'migrate_legacy' }),
+    })
+      .then((r) => r.json())
+      .then((res) => {
+        if (res && (res.ok || res.success)) {
+          setStatusData({
+            providers: res.providers || res.secrets || {},
+            quotas: res.quotas || statusData.quotas || {},
+            mobile_devices: Array.isArray(res.mobile_devices) ? res.mobile_devices : statusData.mobile_devices,
+            backend: res.backend || statusData.backend,
+          });
+          const cnt = res.migration?.migrated_count || 0;
+          pushNotification(
+            'Legacy Key Migration Complete',
+            cnt > 0
+              ? `Imported ${cnt} key(s) into DPAPI Vault and scrubbed ${res.migration?.scrubbed_files?.length || 0} JSON file(s).`
+              : 'No plaintext legacy API keys found on disk — Vault is clean.',
+            'Security',
+            'success'
+          );
+        } else {
+          pushNotification('Migration Failed', res?.error || 'Could not migrate legacy keys.', 'Security', 'error');
+        }
+      })
+      .catch((e) => pushNotification('Migration Error', e.message, 'Security', 'error'))
+      .finally(() => setMigrating(false));
+  };
+
+  const handlePairMobileDevice = () => {
+    setPairingBusy(true);
+    fetch(`${NODE_API_BASE}/security/mobile-devices`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ label: deviceLabel.trim() || 'Mobile Companion' }),
+    })
+      .then((r) => r.json())
+      .then((res) => {
+        if (res && (res.ok || res.success) && res.token) {
+          setOneTimeToken({
+            device_id: res.device_id,
+            label: res.label,
+            token: res.token,
+          });
+          setDeviceLabel('');
+          if (Array.isArray(res.mobile_devices)) {
+            setStatusData((prev) => ({ ...prev, mobile_devices: res.mobile_devices }));
+          } else {
+            loadVaultStatus();
+          }
+          pushNotification('Mobile Token Generated', `Paired '${res.label}'. Copy the one-time Bearer token now.`, 'Security', 'success', { toastOnly: true });
+        } else {
+          pushNotification('Pairing Failed', res?.error || 'Could not create mobile token.', 'Security', 'error');
+        }
+      })
+      .catch((e) => pushNotification('Pairing Error', e.message, 'Security', 'error'))
+      .finally(() => setPairingBusy(false));
+  };
+
+  const handleRevokeDevice = (deviceId, label) => {
+    fetch(`${NODE_API_BASE}/security/mobile-devices/${encodeURIComponent(deviceId)}`, {
+      method: 'DELETE',
+    })
+      .then((r) => r.json())
+      .then((res) => {
+        if (res && (res.ok || res.success)) {
+          setStatusData((prev) => ({
+            ...prev,
+            mobile_devices: Array.isArray(res.mobile_devices) ? res.mobile_devices : prev.mobile_devices,
+          }));
+          pushNotification('Device Revoked', `Revoked remote Bearer token for '${label || deviceId}'.`, 'Security', 'info', { toastOnly: true });
+        }
+      })
+      .catch((e) => pushNotification('Revoke Error', e.message, 'Security', 'error'));
+  };
+
+  const csQuota = statusData.quotas?.cardsight || { used: 0, limit: 750, reserve_buffer: 100, remaining: 750 };
+  const gemQuota = statusData.quotas?.gemini_grounded_search || { used: 0, limit: 5000, remaining: 5000 };
+  const csPct = Math.min(100, Math.round(((csQuota.used || 0) / Math.max(1, csQuota.limit || 750)) * 100));
+  const gemPct = Math.min(100, Math.round(((gemQuota.used || 0) / Math.max(1, gemQuota.limit || 5000)) * 100));
+
+  return (
+    <div className={`lg:col-span-12 ${skin.cardBg} border border-emerald-500/40 rounded-2xl p-4 space-y-4`}>
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div>
+          <div className="text-sm font-extrabold text-emerald-300 flex items-center gap-2">
+            <span>🔐</span>
+            <span>Private API Vault &amp; Mobile Access</span>
+            {statusData.backend && (
+              <span className="px-2 py-0.5 rounded-full text-[10px] font-mono bg-emerald-950/90 border border-emerald-600/70 text-emerald-200">
+                {statusData.backend}
+              </span>
+            )}
+          </div>
+          <p className="text-xs text-slate-400 mt-0.5">
+            Write-only OS-encrypted credential storage (Windows CredMan + CryptProtectData DPAPI). Raw secrets are never echoed to the UI, logs, or JSON files.
+          </p>
+        </div>
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            disabled={migrating}
+            onClick={handleMigrateLegacy}
+            className="px-3 py-1.5 rounded-xl bg-amber-950/85 hover:bg-amber-900 border border-amber-600/75 text-amber-200 text-xs font-bold disabled:opacity-50"
+          >
+            {migrating ? '⏳ Scanning...' : '🔄 Migrate Legacy Keys'}
+          </button>
+          <button
+            type="button"
+            onClick={loadVaultStatus}
+            className="px-2.5 py-1.5 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-700 text-slate-300 text-xs font-semibold"
+          >
+            ↻ Refresh
+          </button>
+        </div>
+      </div>
+
+      {/* LIVE MONTHLY API QUOTA METERS */}
+      <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+        <div className="bg-slate-950/90 border border-slate-800 rounded-xl p-3 space-y-1.5">
+          <div className="flex items-center justify-between text-xs">
+            <span className="font-bold text-sky-300">🔍 CardSight Monthly Quota</span>
+            <span className="font-mono text-white font-bold">
+              CardSight: {(csQuota.used || 0).toLocaleString()} / {(csQuota.limit || 750).toLocaleString()}
+            </span>
+          </div>
+          <div className="w-full h-2 rounded-full bg-slate-900 overflow-hidden border border-slate-800">
+            <div
+              className={`h-full transition-all ${csQuota.in_reserve ? 'bg-amber-500' : 'bg-sky-500'}`}
+              style={{ width: `${csPct}%` }}
+            />
+          </div>
+          <div className="text-[10.5px] text-slate-400 flex justify-between">
+            <span>Reserve buffer: {csQuota.reserve_buffer ?? 100} calls protected for manual ID</span>
+            <span className="font-mono text-emerald-300">{(csQuota.remaining ?? 750).toLocaleString()} left</span>
+          </div>
+        </div>
+
+        <div className="bg-slate-950/90 border border-slate-800 rounded-xl p-3 space-y-1.5">
+          <div className="flex items-center justify-between text-xs">
+            <span className="font-bold text-fuchsia-300">🧠 Gemini Grounded Search Quota</span>
+            <span className="font-mono text-white font-bold">
+              Gemini Grounded Search: {(gemQuota.used || 0).toLocaleString()} / {(gemQuota.limit || 5000).toLocaleString()}
+            </span>
+          </div>
+          <div className="w-full h-2 rounded-full bg-slate-900 overflow-hidden border border-slate-800">
+            <div className="h-full bg-fuchsia-500 transition-all" style={{ width: `${gemPct}%` }} />
+          </div>
+          <div className="text-[10.5px] text-slate-400 flex justify-between">
+            <span>Hydrogen / Flash deep-comp grounding</span>
+            <span className="font-mono text-emerald-300">{(gemQuota.remaining ?? 5000).toLocaleString()} left</span>
+          </div>
+        </div>
+      </div>
+
+      {/* WRITE-ONLY SECRET PROVIDER ROWS */}
+      <div className="divide-y divide-slate-800/90 rounded-xl border border-slate-800 bg-slate-950/75">
+        {VAULT_PROVIDER_ROWS.map((row) => {
+          const info = statusData.providers?.[row.key] || {};
+          const configured = Boolean(info.configured);
+          const inputVal = inputs[row.key] || '';
+          const isBusy = busyKey === row.key;
+          return (
+            <div key={row.key} className="p-3 flex flex-col lg:flex-row lg:items-center justify-between gap-2.5 text-xs">
+              <div className="min-w-0 flex-1">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="font-bold text-white">{row.label}</span>
+                  <span className="font-mono text-[10px] text-slate-500">{row.key}</span>
+                  <span
+                    className={`px-2 py-0.5 rounded-full font-mono text-[10.5px] border ${
+                      configured
+                        ? 'bg-emerald-950/90 border-emerald-600/75 text-emerald-200'
+                        : 'bg-slate-900 border-slate-700 text-slate-400'
+                    }`}
+                  >
+                    {configured ? `Configured (${info.masked_hint || '••••'})` : 'Not Set'}
+                  </span>
+                </div>
+                <div className="text-[11px] text-slate-400 mt-0.5">{row.desc}</div>
+              </div>
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                <input
+                  type="password"
+                  autoComplete="off"
+                  value={inputVal}
+                  onChange={(e) => setInputs((prev) => ({ ...prev, [row.key]: e.target.value }))}
+                  placeholder={configured ? 'Write-only: paste new key to overwrite...' : `Paste ${row.label} secret...`}
+                  className="w-64 bg-slate-900 border border-slate-700 rounded-xl px-3 py-1.5 text-xs font-mono text-white"
+                />
+                <button
+                  type="button"
+                  disabled={isBusy || !inputVal.trim()}
+                  onClick={() => handleSaveSecret(row.key)}
+                  className={`px-3 py-1.5 rounded-xl font-bold text-xs ${skin.accentBtn} disabled:opacity-40`}
+                >
+                  {isBusy ? '⏳...' : 'Save to DPAPI Vault'}
+                </button>
+                <button
+                  type="button"
+                  disabled={isBusy || !configured}
+                  onClick={() => handleClearSecret(row.key)}
+                  className="px-2.5 py-1.5 rounded-xl bg-rose-950/80 hover:bg-rose-900 border border-rose-700/70 text-rose-200 font-semibold text-xs disabled:opacity-35"
+                >
+                  Clear
+                </button>
+              </div>
+            </div>
+          );
+        })}
+      </div>
+
+      {/* MOBILE BEARER PAIRING & REVOCATION */}
+      <div className="rounded-xl border border-cyan-700/45 bg-slate-950/85 p-3.5 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <div className="text-xs font-extrabold text-cyan-300 flex items-center gap-1.5">
+              <span>📱</span>
+              <span>Pair Mobile Device (Stateless Bearer Auth for Tailscale / LAN)</span>
+            </div>
+            <p className="text-[11px] text-slate-400">
+              Desktop loopback (`127.0.0.1`) never needs a token. Remote Tailscale/LAN requests must present `Authorization: Bearer &lt;token&gt;` (only SHA-256 hash stored on disk).
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <input
+              type="text"
+              value={deviceLabel}
+              onChange={(e) => setDeviceLabel(e.target.value)}
+              placeholder="Device label (e.g. iPhone Tailscale)"
+              className="w-56 bg-slate-900 border border-slate-700 rounded-xl px-3 py-1.5 text-xs text-white"
+            />
+            <button
+              type="button"
+              disabled={pairingBusy}
+              onClick={handlePairMobileDevice}
+              className="px-3 py-1.5 rounded-xl bg-cyan-700 hover:bg-cyan-600 text-white font-bold text-xs disabled:opacity-50"
+            >
+              {pairingBusy ? '⏳ Pairing...' : '📱 Pair Mobile Device'}
+            </button>
+          </div>
+        </div>
+
+        {oneTimeToken && (
+          <div className="rounded-xl bg-amber-950/85 border border-amber-500/85 p-3 space-y-2 text-xs">
+            <div className="flex items-center justify-between gap-2">
+              <span className="font-bold text-amber-200">
+                ⚠️ One-Time Mobile Bearer Token for "{oneTimeToken.label}" — Copy now! Shown ONLY once.
+              </span>
+              <button type="button" onClick={() => setOneTimeToken(null)} className="text-amber-300 hover:text-white font-bold">✕ Dismiss</button>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <code className="flex-1 min-w-0 bg-slate-950 border border-amber-600/60 rounded-lg px-3 py-1.5 font-mono text-emerald-300 break-all">
+                {oneTimeToken.token}
+              </code>
+              <button
+                type="button"
+                onClick={() => {
+                  if (navigator?.clipboard?.writeText) {
+                    navigator.clipboard.writeText(oneTimeToken.token);
+                    pushNotification('Bearer Token Copied', 'Copied one-time mobile Bearer token to clipboard.', 'Security', 'success', { toastOnly: true });
+                  }
+                }}
+                className="px-3 py-1.5 rounded-lg bg-emerald-700 hover:bg-emerald-600 text-white font-bold"
+              >
+                📋 Copy Token
+              </button>
+            </div>
+          </div>
+        )}
+
+        {statusData.mobile_devices?.length > 0 && (
+          <div className="overflow-x-auto rounded-lg border border-slate-800">
+            <table className="w-full text-left text-[11px]">
+              <thead className="bg-slate-900 text-slate-400">
+                <tr>
+                  <th className="p-2">Device Label</th>
+                  <th className="p-2">Token Prefix</th>
+                  <th className="p-2">Created</th>
+                  <th className="p-2">Last Used</th>
+                  <th className="p-2">Status</th>
+                  <th className="p-2 text-right">Action</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-800/80">
+                {statusData.mobile_devices.map((dev) => (
+                  <tr key={dev.device_id}>
+                    <td className="p-2 font-bold text-white">{dev.label}</td>
+                    <td className="p-2 font-mono text-slate-300">{dev.token_prefix}</td>
+                    <td className="p-2 font-mono text-slate-400">{dev.created_at || '—'}</td>
+                    <td className="p-2 font-mono text-slate-400">{dev.last_used_at || 'Never'}</td>
+                    <td className="p-2">
+                      <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold border ${dev.revoked ? 'bg-rose-950 border-rose-700 text-rose-300' : 'bg-emerald-950 border-emerald-700 text-emerald-200'}`}>
+                        {dev.revoked ? 'Revoked' : 'Active'}
+                      </span>
+                    </td>
+                    <td className="p-2 text-right">
+                      {!dev.revoked && (
+                        <button
+                          type="button"
+                          onClick={() => handleRevokeDevice(dev.device_id, dev.label)}
+                          className="px-2.5 py-1 rounded-lg bg-rose-950 hover:bg-rose-800 border border-rose-700 text-rose-200 font-bold"
+                        >
+                          Revoke
+                        </button>
+                      )}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function StorefrontPricingPolicyStudioCard({ skin, pushNotification }) {
+  const [policy, setPolicy] = useState(null);
+  const [preview, setPreview] = useState(null);
+  const [saving, setSaving] = useState(false);
+  const [calcParams, setCalcParams] = useState({
+    unit_price: '2.50',
+    card_count: '3',
+    platform: 'collx',
+    buyer_pays_shipping: true,
+  });
+
+  const loadPolicy = useCallback(() => {
+    fetch(`${NODE_API_BASE}/valuation/policy`)
+      .then((r) => r.json())
+      .then((res) => {
+        if (res && (res.ok || res.success) && res.policy) {
+          setPolicy(res.policy);
+          if (res.preview) setPreview(res.preview);
+        }
+      })
+      .catch(() => {});
+  }, []);
+
+  useEffect(() => {
+    loadPolicy();
+  }, [loadPolicy]);
+
+  const runLivePreview = useCallback((candPolicy, nextCalc) => {
+    if (!candPolicy) return;
+    fetch(`${NODE_API_BASE}/valuation/policy`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        preview_only: true,
+        policy: candPolicy,
+        preview_params: {
+          unit_price: parseFloat(nextCalc.unit_price) || 0,
+          card_count: Math.max(1, parseInt(nextCalc.card_count, 10) || 1),
+          platform: nextCalc.platform,
+          buyer_pays_shipping: Boolean(nextCalc.buyer_pays_shipping),
+        },
+      }),
+    })
+      .then((r) => r.json())
+      .then((res) => {
+        if (res?.preview) setPreview(res.preview);
+      })
+      .catch(() => {});
+  }, []);
+
+  if (!policy) {
+    return (
+      <div className={`lg:col-span-12 ${skin.cardBg} border border-indigo-500/35 rounded-2xl p-4 text-xs text-slate-400`}>
+        Loading Storefront Pricing, Shipping, Cache TTL &amp; Bundle Policy...
+      </div>
+    );
+  }
+
+  const patchNested = (section, key, val) => {
+    setPolicy((prev) => {
+      const next = {
+        ...prev,
+        [section]: { ...(prev[section] || {}), [key]: val },
+      };
+      return next;
+    });
+  };
+
+  const patchBundleTier = (idx, field, val) => {
+    setPolicy((prev) => {
+      const tiers = Array.isArray(prev.bundles_and_fees?.bundle_tiers)
+        ? prev.bundles_and_fees.bundle_tiers.map((t, i) => (i === idx ? { ...t, [field]: val } : t))
+        : [];
+      return {
+        ...prev,
+        bundles_and_fees: { ...(prev.bundles_and_fees || {}), bundle_tiers: tiers },
+      };
+    });
+  };
+
+  const handleSavePolicy = () => {
+    setSaving(true);
+    fetch(`${NODE_API_BASE}/valuation/policy`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        policy,
+        preview_params: {
+          unit_price: parseFloat(calcParams.unit_price) || 0,
+          card_count: Math.max(1, parseInt(calcParams.card_count, 10) || 1),
+          platform: calcParams.platform,
+          buyer_pays_shipping: Boolean(calcParams.buyer_pays_shipping),
+        },
+      }),
+    })
+      .then((r) => r.json())
+      .then((res) => {
+        if (res && (res.ok || res.success) && res.policy) {
+          setPolicy(res.policy);
+          if (res.preview) setPreview(res.preview);
+          pushNotification('Storefront Policy Saved', 'Updated dual pricing floors, cache TTLs, shipping tiers & bundle discounts.', 'Valuation', 'success', { toastOnly: true });
+        } else {
+          pushNotification('Policy Save Failed', res?.error || 'Could not save policy.', 'Valuation', 'error');
+        }
+      })
+      .catch((e) => pushNotification('Policy Error', e.message, 'Valuation', 'error'))
+      .finally(() => setSaving(false));
+  };
+
+  const mf = policy.marketplace_floors || {};
+  const inf = policy.intrinsic_floors || {};
+  const ttl = policy.cache_ttl || {};
+  const shp = policy.shipping || {};
+  const bf = policy.bundles_and_fees || {};
+  const tiers = Array.isArray(bf.bundle_tiers) ? bf.bundle_tiers : [];
+  const activePrev = preview?.active || {};
+
+  return (
+    <div className={`lg:col-span-12 ${skin.cardBg} border border-indigo-500/40 rounded-2xl p-4 space-y-4`}>
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div>
+          <div className="text-sm font-extrabold text-indigo-300 flex items-center gap-2">
+            <span>🏪</span>
+            <span>Storefront Pricing, Shipping, Cache TTL &amp; Bundle Policy</span>
+          </div>
+          <p className="text-xs text-slate-400 mt-0.5">
+            Dual-price 55th/80th percentiles, CollX ($0.99) &amp; eBay ($1.25) listing floors, 3d/7d/30d cache TTLs, PWE vs. Ground Advantage postage, and live Net Pocket Profit preview.
+          </p>
+        </div>
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() => runLivePreview(policy, calcParams)}
+            className="px-3 py-1.5 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-700 text-xs font-semibold text-sky-300"
+          >
+            🧮 Recalculate Preview
+          </button>
+          <button
+            type="button"
+            disabled={saving}
+            onClick={handleSavePolicy}
+            className={`px-3.5 py-1.5 rounded-xl font-bold text-xs ${skin.accentBtn} disabled:opacity-50`}
+          >
+            {saving ? '⏳ Saving...' : '💾 Save Pricing Policy'}
+          </button>
+        </div>
+      </div>
+
+      <div className="grid grid-cols-1 lg:grid-cols-4 gap-3 text-xs">
+        {/* 1. LISTING & INTRINSIC FLOORS */}
+        <div className="bg-slate-950/85 border border-slate-800 rounded-xl p-3 space-y-2">
+          <div className="font-bold text-emerald-300">💲 Listing &amp; Intrinsic Floors</div>
+          <div className="grid grid-cols-2 gap-2">
+            <label className="block">
+              <span className="text-[10px] text-slate-400">CollX Floor ($)</span>
+              <input type="number" step="0.05" value={mf.collx ?? 0.99} onChange={(e) => patchNested('marketplace_floors', 'collx', parseFloat(e.target.value) || 0)} className="w-full bg-slate-900 border border-slate-700 rounded-lg px-2 py-1 font-mono" />
+            </label>
+            <label className="block">
+              <span className="text-[10px] text-slate-400">eBay Floor ($)</span>
+              <input type="number" step="0.05" value={mf.ebay ?? 1.25} onChange={(e) => patchNested('marketplace_floors', 'ebay', parseFloat(e.target.value) || 0)} className="w-full bg-slate-900 border border-slate-700 rounded-lg px-2 py-1 font-mono" />
+            </label>
+            <label className="block">
+              <span className="text-[10px] text-slate-400">Base Common ($)</span>
+              <input type="number" step="0.05" value={inf.base_common ?? 0.20} onChange={(e) => patchNested('intrinsic_floors', 'base_common', parseFloat(e.target.value) || 0)} className="w-full bg-slate-900 border border-slate-700 rounded-lg px-2 py-1 font-mono" />
+            </label>
+            <label className="block">
+              <span className="text-[10px] text-slate-400">RC / Insert ($)</span>
+              <input type="number" step="0.05" value={inf.rc_star_insert ?? 0.50} onChange={(e) => patchNested('intrinsic_floors', 'rc_star_insert', parseFloat(e.target.value) || 0)} className="w-full bg-slate-900 border border-slate-700 rounded-lg px-2 py-1 font-mono" />
+            </label>
+            <label className="block">
+              <span className="text-[10px] text-slate-400">Parallel ($)</span>
+              <input type="number" step="0.05" value={inf.parallel ?? 0.75} onChange={(e) => patchNested('intrinsic_floors', 'parallel', parseFloat(e.target.value) || 0)} className="w-full bg-slate-900 border border-slate-700 rounded-lg px-2 py-1 font-mono" />
+            </label>
+            <label className="block">
+              <span className="text-[10px] text-slate-400">Numbered ($)</span>
+              <input type="number" step="0.10" value={inf.serial_numbered ?? 1.50} onChange={(e) => patchNested('intrinsic_floors', 'serial_numbered', parseFloat(e.target.value) || 0)} className="w-full bg-slate-900 border border-slate-700 rounded-lg px-2 py-1 font-mono" />
+            </label>
+          </div>
+        </div>
+
+        {/* 2. 3-TIER CACHE TTL */}
+        <div className="bg-slate-950/85 border border-slate-800 rounded-xl p-3 space-y-2">
+          <div className="font-bold text-orange-300">⏱️ 3-Tier Cache TTL</div>
+          <div className="grid grid-cols-2 gap-2">
+            <label className="block">
+              <span className="text-[10px] text-slate-400">🔥 Hot Release (d)</span>
+              <input type="number" min="1" value={ttl.hot_days ?? 3} onChange={(e) => patchNested('cache_ttl', 'hot_days', parseInt(e.target.value, 10) || 3)} className="w-full bg-slate-900 border border-slate-700 rounded-lg px-2 py-1 font-mono" />
+            </label>
+            <label className="block">
+              <span className="text-[10px] text-slate-400">⚡ Active (d)</span>
+              <input type="number" min="1" value={ttl.active_days ?? 7} onChange={(e) => patchNested('cache_ttl', 'active_days', parseInt(e.target.value, 10) || 7)} className="w-full bg-slate-900 border border-slate-700 rounded-lg px-2 py-1 font-mono" />
+            </label>
+            <label className="block">
+              <span className="text-[10px] text-slate-400">🛡️ Stable (d)</span>
+              <input type="number" min="1" value={ttl.stable_days ?? 30} onChange={(e) => patchNested('cache_ttl', 'stable_days', parseInt(e.target.value, 10) || 30)} className="w-full bg-slate-900 border border-slate-700 rounded-lg px-2 py-1 font-mono" />
+            </label>
+            <label className="block">
+              <span className="text-[10px] text-slate-400">Active Val (&ge;$)</span>
+              <input type="number" step="0.50" value={ttl.active_value_threshold ?? 5.0} onChange={(e) => patchNested('cache_ttl', 'active_value_threshold', parseFloat(e.target.value) || 5.0)} className="w-full bg-slate-900 border border-slate-700 rounded-lg px-2 py-1 font-mono" />
+            </label>
+          </div>
+          <div className="text-[10.5px] text-slate-400 pt-1">
+            Current release RCs/parallels refresh every {ttl.hot_days ?? 3}d; stable base &amp; vintage stay cached {ttl.stable_days ?? 30}d.
+          </div>
+        </div>
+
+        {/* 3. PWE vs GROUND ADVANTAGE */}
+        <div className="bg-slate-950/85 border border-slate-800 rounded-xl p-3 space-y-2">
+          <div className="font-bold text-sky-300">✉️ PWE vs 📦 Ground Advantage</div>
+          <div className="grid grid-cols-2 gap-2">
+            <label className="block">
+              <span className="text-[10px] text-slate-400">PWE Max ($)</span>
+              <input type="number" step="1" value={shp.pwe_max_value ?? 50} onChange={(e) => patchNested('shipping', 'pwe_max_value', parseFloat(e.target.value) || 50)} className="w-full bg-slate-900 border border-slate-700 rounded-lg px-2 py-1 font-mono" />
+            </label>
+            <label className="block">
+              <span className="text-[10px] text-slate-400">PWE Max (oz)</span>
+              <input type="number" step="0.5" value={shp.pwe_max_weight_oz ?? 3.0} onChange={(e) => patchNested('shipping', 'pwe_max_weight_oz', parseFloat(e.target.value) || 3.0)} className="w-full bg-slate-900 border border-slate-700 rounded-lg px-2 py-1 font-mono" />
+            </label>
+            <label className="block">
+              <span className="text-[10px] text-slate-400">PWE Min–Max ($)</span>
+              <div className="flex gap-1">
+                <input type="number" step="0.05" value={shp.pwe_min_rate ?? 0.78} onChange={(e) => patchNested('shipping', 'pwe_min_rate', parseFloat(e.target.value) || 0.78)} className="w-1/2 bg-slate-900 border border-slate-700 rounded-lg px-1.5 py-1 font-mono" />
+                <input type="number" step="0.05" value={shp.pwe_max_rate ?? 3.83} onChange={(e) => patchNested('shipping', 'pwe_max_rate', parseFloat(e.target.value) || 3.83)} className="w-1/2 bg-slate-900 border border-slate-700 rounded-lg px-1.5 py-1 font-mono" />
+              </div>
+            </label>
+            <label className="block">
+              <span className="text-[10px] text-slate-400">Ground Min–Max ($)</span>
+              <div className="flex gap-1">
+                <input type="number" step="0.10" value={shp.ground_advantage_min_rate ?? 5.90} onChange={(e) => patchNested('shipping', 'ground_advantage_min_rate', parseFloat(e.target.value) || 5.90)} className="w-1/2 bg-slate-900 border border-slate-700 rounded-lg px-1.5 py-1 font-mono" />
+                <input type="number" step="0.25" value={shp.ground_advantage_max_rate ?? 12.00} onChange={(e) => patchNested('shipping', 'ground_advantage_max_rate', parseFloat(e.target.value) || 12.00)} className="w-1/2 bg-slate-900 border border-slate-700 rounded-lg px-1.5 py-1 font-mono" />
+              </div>
+            </label>
+          </div>
+        </div>
+
+        {/* 4. MIN ORDER & BUNDLE DISCOUNTS */}
+        <div className="bg-slate-950/85 border border-slate-800 rounded-xl p-3 space-y-2">
+          <div className="font-bold text-amber-300">📦 Min-Order &amp; Bundle Tiers</div>
+          <div className="grid grid-cols-2 gap-2">
+            <label className="block">
+              <span className="text-[10px] text-slate-400">Min Order ($)</span>
+              <input type="number" step="0.25" value={bf.min_order_total ?? 2.00} onChange={(e) => patchNested('bundles_and_fees', 'min_order_total', parseFloat(e.target.value) || 2.0)} className="w-full bg-slate-900 border border-slate-700 rounded-lg px-2 py-1 font-mono" />
+            </label>
+            <label className="block">
+              <span className="text-[10px] text-slate-400">Sub-$1 Min Qty</span>
+              <input type="number" min="1" value={bf.min_cards_under_dollar ?? 2} onChange={(e) => patchNested('bundles_and_fees', 'min_cards_under_dollar', parseInt(e.target.value, 10) || 2)} className="w-full bg-slate-900 border border-slate-700 rounded-lg px-2 py-1 font-mono" />
+            </label>
+          </div>
+          <div className="space-y-1 pt-0.5">
+            {tiers.map((t, idx) => (
+              <div key={idx} className="flex items-center gap-1.5 text-[11px]">
+                <input type="number" min="2" value={t.min_cards} onChange={(e) => patchBundleTier(idx, 'min_cards', parseInt(e.target.value, 10) || 2)} className="w-12 bg-slate-900 border border-slate-700 rounded px-1.5 py-0.5 font-mono" />
+                <span className="text-slate-400">+ cards &rarr;</span>
+                <input type="number" step="1" value={t.discount_pct} onChange={(e) => patchBundleTier(idx, 'discount_pct', parseFloat(e.target.value) || 0)} className="w-14 bg-slate-900 border border-slate-700 rounded px-1.5 py-0.5 font-mono text-emerald-300" />
+                <span className="text-slate-400">% off</span>
+              </div>
+            ))}
+          </div>
+        </div>
+      </div>
+
+      {/* LIVE NET POCKET PROFIT PREVIEW CALCULATOR */}
+      <div className="rounded-xl bg-slate-950/90 border border-emerald-700/45 p-3.5 space-y-2.5 text-xs">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="font-extrabold text-emerald-300">🧮 Live Net Pocket Profit Preview</div>
+          <div className="flex flex-wrap items-center gap-2">
+            <label className="inline-flex items-center gap-1">
+              <span className="text-slate-400">Unit Ask ($):</span>
+              <input
+                type="number"
+                step="0.25"
+                value={calcParams.unit_price}
+                onChange={(e) => {
+                  const next = { ...calcParams, unit_price: e.target.value };
+                  setCalcParams(next);
+                  runLivePreview(policy, next);
+                }}
+                className="w-20 bg-slate-900 border border-slate-700 rounded-lg px-2 py-1 font-mono text-white"
+              />
+            </label>
+            <label className="inline-flex items-center gap-1">
+              <span className="text-slate-400">Cards:</span>
+              <input
+                type="number"
+                min="1"
+                value={calcParams.card_count}
+                onChange={(e) => {
+                  const next = { ...calcParams, card_count: e.target.value };
+                  setCalcParams(next);
+                  runLivePreview(policy, next);
+                }}
+                className="w-16 bg-slate-900 border border-slate-700 rounded-lg px-2 py-1 font-mono text-white"
+              />
+            </label>
+            <select
+              value={calcParams.platform}
+              onChange={(e) => {
+                const next = { ...calcParams, platform: e.target.value };
+                setCalcParams(next);
+                runLivePreview(policy, next);
+              }}
+              className="bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1 font-semibold text-white"
+            >
+              <option value="collx">CollX</option>
+              <option value="ebay">eBay</option>
+            </select>
+            <label className="inline-flex items-center gap-1.5 cursor-pointer text-slate-300">
+              <input
+                type="checkbox"
+                checked={calcParams.buyer_pays_shipping}
+                onChange={(e) => {
+                  const next = { ...calcParams, buyer_pays_shipping: e.target.checked };
+                  setCalcParams(next);
+                  runLivePreview(policy, next);
+                }}
+                className="accent-emerald-500"
+              />
+              <span>Buyer pays shipping</span>
+            </label>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-2 md:grid-cols-6 gap-2 font-mono">
+          <div className="bg-slate-900/90 border border-slate-800 rounded-lg p-2">
+            <div className="text-[10px] text-slate-400 font-sans">Gross / Bundle Sale</div>
+            <div className="text-white font-bold">
+              ${Number(activePrev.discounted_sale_price ?? 0).toFixed(2)}
+              {Number(activePrev.discount_pct || 0) > 0 && <span className="text-[10px] text-amber-300 ml-1">(-{activePrev.discount_pct}%)</span>}
+            </div>
+          </div>
+          <div className="bg-slate-900/90 border border-slate-800 rounded-lg p-2">
+            <div className="text-[10px] text-slate-400 font-sans">Shipping Tier</div>
+            <div className="text-sky-300 font-bold text-[11px] truncate">{activePrev.shipping_tier || 'PWE'}</div>
+          </div>
+          <div className="bg-slate-900/90 border border-slate-800 rounded-lg p-2">
+            <div className="text-[10px] text-slate-400 font-sans">Est. Postage</div>
+            <div className="text-slate-200 font-bold">${Number(activePrev.shipping_cost_est ?? 0).toFixed(2)}</div>
+          </div>
+          <div className="bg-slate-900/90 border border-slate-800 rounded-lg p-2">
+            <div className="text-[10px] text-slate-400 font-sans">Platform Fee</div>
+            <div className="text-rose-300 font-bold">-${Number(activePrev.platform_fee ?? 0).toFixed(2)}</div>
+          </div>
+          <div className="bg-slate-900/90 border border-slate-800 rounded-lg p-2">
+            <div className="text-[10px] text-slate-400 font-sans">Supplies COGS</div>
+            <div className="text-rose-300 font-bold">-${Number(activePrev.supplies_cost ?? 0).toFixed(2)}</div>
+          </div>
+          <div className="bg-emerald-950/75 border border-emerald-600/75 rounded-lg p-2">
+            <div className="text-[10px] text-emerald-300 font-sans font-bold">Net Pocket Profit</div>
+            <div className={`text-sm font-extrabold ${Number(activePrev.net_pocket_profit ?? 0) >= 0 ? 'text-emerald-300' : 'text-rose-300'}`}>
+              ${Number(activePrev.net_pocket_profit ?? 0).toFixed(2)}
+            </div>
+          </div>
+        </div>
+        {activePrev.requires_bundle_min_order && (
+          <div className="text-[11px] text-amber-300 font-semibold">
+            ⚠️ Below min-order policy (${Number(activePrev.min_order_total ?? 2).toFixed(2)} or {activePrev.min_cards_under_dollar ?? 2}+ sub-$1 cards) — recommend bundling!
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function CompAuditDrawer({ target, onClose, skin, pushNotification, onValuationUpdated }) {
+  const [audit, setAudit] = useState(null);
+  const [loading, setLoading] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
+  const [aiBusy, setAiBusy] = useState(false);
+  const [aiModel, setAiModel] = useState('gemini-4-hydrogen');
+  const [showVetoed, setShowVetoed] = useState(true);
+
+  const sku = String(target?.sku || target?.card?.SKU || '').trim();
+  const batchName = String(target?.batchName || target?.card?._BatchName || '').trim();
+
+  const fetchAudit = useCallback(() => {
+    if (!sku) return;
+    setLoading(true);
+    const q = batchName ? `?batch_name=${encodeURIComponent(batchName)}` : '';
+    fetch(`${NODE_API_BASE}/valuation/audit/${encodeURIComponent(sku)}${q}`)
+      .then((r) => r.json())
+      .then((res) => {
+        if (res && (res.ok || res.success)) {
+          setAudit(res);
+        }
+      })
+      .catch(() => {})
+      .finally(() => setLoading(false));
+  }, [sku, batchName]);
+
+  useEffect(() => {
+    if (sku) {
+      setAudit(null);
+      fetchAudit();
+    }
+  }, [sku, fetchAudit]);
+
+  if (!target || !sku) return null;
+
+  const handleForceRefresh = (ripOverride = null) => {
+    setRefreshing(true);
+    const body = {
+      sku,
+      batch_name: batchName || undefined,
+      force_refresh: true,
+      instant: true,
+    };
+    if (ripOverride) body.rip_status = ripOverride;
+    fetch(`${NODE_API_BASE}/valuation/price-cards`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    })
+      .then((r) => r.json())
+      .then((res) => {
+        if (res && (res.ok || res.success)) {
+          fetchAudit();
+          if (onValuationUpdated) onValuationUpdated(res);
+          pushNotification(
+            ripOverride ? `Rip Status -> ${ripOverride}` : 'Valuation Refreshed',
+            `Updated SKU ${sku} market value & grading EV.`,
+            'Valuation',
+            'success',
+            { toastOnly: true }
+          );
+        } else {
+          pushNotification('Refresh Failed', res?.error || 'Could not refresh valuation.', 'Valuation', 'error');
+        }
+      })
+      .catch((e) => pushNotification('Refresh Error', e.message, 'Valuation', 'error'))
+      .finally(() => setRefreshing(false));
+  };
+
+  const handleRunAiDeepComp = () => {
+    setAiBusy(true);
+    fetch(`${NODE_API_BASE}/valuation/ai-deep-comp`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        sku,
+        batch_name: batchName || undefined,
+        card: audit?.card || target?.card || undefined,
+        model_id: aiModel,
+        persist: true,
+      }),
+    })
+      .then((r) => r.json())
+      .then((res) => {
+        if (res && (res.ok || res.success)) {
+          fetchAudit();
+          if (onValuationUpdated) onValuationUpdated(res);
+          pushNotification('🧠 AI Deep-Comp Complete', `Grounded valuation via ${aiModel}: Market $${Number(res.Market_Value ?? res.market_value ?? 0).toFixed(2)}`, 'Valuation', 'success');
+        } else {
+          pushNotification('AI Deep-Comp Failed', res?.error || 'Check GEMINI_API_KEY in Private API Vault.', 'Valuation', 'warning');
+        }
+      })
+      .catch((e) => pushNotification('AI Deep-Comp Error', e.message, 'Valuation', 'error'))
+      .finally(() => setAiBusy(false));
+  };
+
+  const cardObj = audit?.card || target?.card || {};
+  const accepted = Array.isArray(audit?.accepted_comps) ? audit.accepted_comps : [];
+  const vetoed = Array.isArray(audit?.vetoed_comps) ? audit.vetoed_comps : [];
+  const lateralComps = Array.isArray(audit?.lateral_comps) ? audit.lateral_comps : (Array.isArray(audit?.ai_deep_comp?.lateral_comps) ? audit.ai_deep_comp.lateral_comps : []);
+  const rationale = audit?.rationale || audit?.ai_deep_comp?.rationale || '';
+  const grading = audit?.grading_ev || audit?.grading_breakdown || {};
+  const profit = audit?.profit || audit?.bundle_profit_breakdown || {};
+  const ttlBadge = formatTtlTierBadge(audit?.Cache_TTL_Tier || audit?.cache_ttl_tier);
+  const isRip = Boolean(audit?.is_rip_card || isRipCardRow(cardObj));
+  const curRip = String(audit?.rip_status || resolveCardRipStatus(cardObj));
+
+  return (
+    <div
+      onClick={onClose}
+      style={{ position: 'fixed', inset: 0, zIndex: 100040 }}
+      className="bg-black/75 backdrop-blur-sm flex justify-end"
+    >
+      <div
+        onClick={(e) => e.stopPropagation()}
+        className={`${skin.cardBg} border-l ${skin.border} w-full max-w-2xl h-full p-5 flex flex-col gap-4 overflow-y-auto shadow-2xl text-xs`}
+      >
+        <div className="flex items-start justify-between gap-3 border-b border-slate-800 pb-3">
+          <div className="space-y-1">
+            <div className="flex flex-wrap items-center gap-2">
+              <h3 className="text-sm font-extrabold text-white">📊 Comp Audit &amp; Grading ROI Drawer</h3>
+              <span className="px-2 py-0.5 rounded bg-slate-900 border border-slate-700 font-mono text-sky-300 font-bold">SKU {sku}</span>
+              <span className={`px-2 py-0.5 rounded-full border font-bold text-[10.5px] ${ttlBadge.cls}`}>{ttlBadge.label}</span>
+            </div>
+            <div className="text-slate-300 font-semibold">
+              {cardObj.Set || '—'} • #{cardObj.Card_Number || cardObj['Card Number'] || '—'} {cardObj.Player || ''} [{cardObj.Subset_Parallel || cardObj.Subset || 'Base'}]
+              {(cardObj.Print_Run || cardObj['Print Run']) ? ` /${String(cardObj.Print_Run || cardObj['Print Run']).replace(/^[/]/, '')}` : ''}
+            </div>
+            <div className="text-[10.5px] font-mono text-slate-400">
+              Source: <span className="text-emerald-300">{audit?.Comp_Source || audit?.Valuation_Source || cardObj.Valuation_Source || 'Uncomped'}</span>
+              {audit?.cached_at ? ` • Cached: ${audit.cached_at}` : ''}
+            </div>
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            {isRip && (
+              <button
+                type="button"
+                disabled={refreshing}
+                onClick={() => handleForceRefresh(curRip === 'Ripped' ? 'Unripped' : 'Ripped')}
+                className={`px-2.5 py-1.5 rounded-xl border font-bold ${
+                  curRip === 'Ripped'
+                    ? 'bg-rose-950 border-rose-500 text-rose-200'
+                    : 'bg-emerald-950 border-emerald-500 text-emerald-200'
+                }`}
+              >
+                {curRip === 'Ripped' ? '✂️ Ripped (Switch Unripped)' : '🛡️ Unripped (Switch Ripped)'}
+              </button>
+            )}
+            <button
+              type="button"
+              disabled={refreshing}
+              onClick={() => handleForceRefresh(null)}
+              className="px-3 py-1.5 rounded-xl bg-sky-950 hover:bg-sky-900 border border-sky-600/80 text-sky-200 font-bold disabled:opacity-50"
+            >
+              {refreshing ? '⏳...' : '🔄 Force Refresh'}
+            </button>
+            <button type="button" onClick={onClose} className="px-2.5 py-1.5 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-700 text-slate-300 font-bold">
+              ✕
+            </button>
+          </div>
+        </div>
+
+        {loading && <div className="p-6 text-center text-slate-400 font-mono">Loading valuation audit for SKU {sku}...</div>}
+
+        {!loading && (
+          <>
+            {/* DUAL PRICING + SHIPPING + NET PROFIT SUMMARY */}
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 font-mono">
+              <div className="bg-slate-950 border border-slate-800 rounded-xl p-3">
+                <div className="text-[10px] text-slate-400 font-sans">Market Value (55th pct)</div>
+                <div className="text-base font-extrabold text-white">${Number(audit?.market_value ?? cardObj.Raw_Price ?? 0).toFixed(2)}</div>
+                <div className="text-[10px] text-slate-500 font-sans">Floor: ${Number(audit?.Min_Sale_Price ?? cardObj.Min_Sale_Price ?? 0.20).toFixed(2)}</div>
+              </div>
+              <div className="bg-slate-950 border border-emerald-700/60 rounded-xl p-3">
+                <div className="text-[10px] text-emerald-300 font-sans">Suggested Ask (80th pct)</div>
+                <div className="text-base font-extrabold text-emerald-300">${Number(audit?.suggested_list_price ?? cardObj.Rec_Sale_Price ?? 0).toFixed(2)}</div>
+                <div className="text-[10px] text-slate-400 font-sans">
+                  CollX ${Number(audit?.collx_list_price ?? audit?.suggested_list_price ?? 0.99).toFixed(2)} • eBay ${Number(audit?.ebay_list_price ?? 1.25).toFixed(2)}
+                </div>
+              </div>
+              <div className="bg-slate-950 border border-slate-800 rounded-xl p-3">
+                <div className="text-[10px] text-slate-400 font-sans">Shipping Tier</div>
+                <div className="text-xs font-extrabold text-sky-300 truncate">{audit?.shipping_tier || profit.shipping_tier || 'PWE'}</div>
+                <div className="text-[10px] text-slate-400">Est. Postage: ${Number(profit.shipping_cost_est ?? audit?.Shipping_Cost_Est ?? 0.78).toFixed(2)}</div>
+              </div>
+              <div className="bg-slate-950 border border-cyan-700/60 rounded-xl p-3">
+                <div className="text-[10px] text-cyan-300 font-sans">Net Pocket Profit</div>
+                <div className={`text-base font-extrabold ${Number(audit?.net_pocket_profit ?? profit.net_pocket_profit ?? 0) >= 0 ? 'text-cyan-300' : 'text-rose-300'}`}>
+                  ${Number(audit?.net_pocket_profit ?? profit.net_pocket_profit ?? 0).toFixed(2)}
+                </div>
+                <div className="text-[10px] text-slate-400">Fees -${Number(profit.platform_fee ?? 0).toFixed(2)} • COGS -${Number(profit.supplies_cost ?? 0).toFixed(2)}</div>
+              </div>
+            </div>
+
+            {/* PSA 9 / PSA 10 GRADING EV & ROI BREAKDOWN */}
+            <div className="rounded-xl bg-slate-950/90 border border-violet-600/45 p-3.5 space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="font-extrabold text-violet-300">💎 PSA 9 / PSA 10 Grading EV, Gem Rate &amp; ROI</span>
+                <span className="px-2.5 py-0.5 rounded-full bg-violet-950 border border-violet-500/80 text-violet-200 font-bold">
+                  {grading.Recommended_Action || grading.recommended_action || cardObj.Recommended_Action || '💵 Sell Raw'}
+                </span>
+              </div>
+              <div className="grid grid-cols-2 sm:grid-cols-6 gap-2 font-mono text-[11px]">
+                <div className="bg-slate-900/90 rounded-lg p-2 border border-slate-800">
+                  <div className="text-[10px] text-slate-400 font-sans">Proj. PSA 9</div>
+                  <div className="text-white font-bold">${Number(grading.projected_psa9 ?? grading.PSA_9_Price ?? 0).toFixed(2)}</div>
+                </div>
+                <div className="bg-slate-900/90 rounded-lg p-2 border border-slate-800">
+                  <div className="text-[10px] text-slate-400 font-sans">Proj. PSA 10</div>
+                  <div className="text-emerald-300 font-bold">${Number(grading.projected_psa10 ?? grading.PSA_10_Price ?? 0).toFixed(2)}</div>
+                </div>
+                <div className="bg-slate-900/90 rounded-lg p-2 border border-slate-800">
+                  <div className="text-[10px] text-slate-400 font-sans">PSA Fee</div>
+                  <div className="text-rose-300 font-bold">${Number(grading.grading_fee_psa ?? 24.99).toFixed(2)}</div>
+                </div>
+                <div className="bg-slate-900/90 rounded-lg p-2 border border-slate-800">
+                  <div className="text-[10px] text-slate-400 font-sans">Gem Rate</div>
+                  <div className="text-sky-300 font-bold">
+                    {grading.gem_rate !== null && grading.gem_rate !== undefined ? `${(Number(grading.gem_rate) * 100).toFixed(1)}%` : 'Est. Matrix'}
+                  </div>
+                </div>
+                <div className="bg-slate-900/90 rounded-lg p-2 border border-slate-800">
+                  <div className="text-[10px] text-slate-400 font-sans">Grading Net EV</div>
+                  <div className="text-violet-200 font-bold">${Number(grading.grading_net_ev ?? grading.Grading_Net_EV ?? 0).toFixed(2)}</div>
+                </div>
+                <div className="bg-slate-900/90 rounded-lg p-2 border border-slate-800">
+                  <div className="text-[10px] text-slate-400 font-sans">Grading ROI %</div>
+                  <div className={`font-bold ${Number(grading.grading_roi_pct ?? 0) >= 25 ? 'text-emerald-300' : 'text-amber-300'}`}>
+                    {Number(grading.grading_roi_pct ?? grading.Grading_ROI_Pct ?? 0).toFixed(1)}%
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            {/* 1-CLICK AI DEEP COMP (HYDROGEN) */}
+            <div className="rounded-xl bg-fuchsia-950/25 border border-fuchsia-600/50 p-3.5 space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <div className="font-extrabold text-fuchsia-200">🧠 AI Deep-Comp Analyst (Google Grounded Search)</div>
+                  <div className="text-[10.5px] text-slate-400">Synthesizes direct + same-set lateral + prior-year comps for /5, /10, 1/1 &amp; SSP cards.</div>
+                </div>
+                <div className="flex items-center gap-2">
+                  <select
+                    value={aiModel}
+                    onChange={(e) => setAiModel(e.target.value)}
+                    className="bg-slate-950 border border-fuchsia-700/70 rounded-xl px-2.5 py-1.5 text-xs font-mono text-fuchsia-100"
+                  >
+                    <option value="gemini-4-hydrogen">gemini-4-hydrogen (Default)</option>
+                    <option value="gemini-3.8-flash">gemini-3.8-flash</option>
+                    <option value="gemini-3.5-flash-lite">gemini-3.5-flash-lite</option>
+                  </select>
+                  <button
+                    type="button"
+                    disabled={aiBusy}
+                    onClick={handleRunAiDeepComp}
+                    className="px-3 py-1.5 rounded-xl bg-fuchsia-700 hover:bg-fuchsia-600 text-white font-bold disabled:opacity-50"
+                  >
+                    {aiBusy ? '⏳ Searching...' : '🧠 Run AI Deep Comp (Hydrogen)'}
+                  </button>
+                </div>
+              </div>
+              {rationale && (
+                <div className="bg-slate-950/90 border border-fuchsia-800/60 rounded-lg p-2.5 text-[11px] text-slate-200 leading-relaxed">
+                  <span className="font-bold text-fuchsia-300">AI Rationale: </span>{rationale}
+                </div>
+              )}
+              {lateralComps.length > 0 && (
+                <div className="space-y-1">
+                  <div className="text-[10.5px] font-bold text-fuchsia-300">Lateral Comps ({lateralComps.length})</div>
+                  <div className="divide-y divide-slate-800 rounded-lg border border-slate-800 bg-slate-950/80">
+                    {lateralComps.map((lc, i) => (
+                      <div key={i} className="p-2 flex items-center justify-between gap-2 text-[11px]">
+                        <div className="min-w-0 flex-1">
+                          {lc.url ? (
+                            <a href={lc.url} target="_blank" rel="noreferrer" className="text-sky-300 hover:underline font-semibold truncate block">{lc.title}</a>
+                          ) : (
+                            <span className="text-slate-200 font-semibold truncate block">{lc.title}</span>
+                          )}
+                          <span className="text-[10px] text-slate-400">{lc.relationship || 'Lateral Anchor'} {lc.sale_date ? `• ${lc.sale_date}` : ''}</span>
+                        </div>
+                        <span className="font-mono font-bold text-emerald-300">${Number(lc.item_price ?? lc.price ?? 0).toFixed(2)}</span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </div>
+
+            {/* ACCEPTED SOLD COMPS TABLE */}
+            <div className="space-y-1.5">
+              <div className="font-bold text-emerald-300">✓ Accepted Sold Comps ({accepted.length})</div>
+              {accepted.length === 0 ? (
+                <div className="p-3 rounded-xl bg-slate-950/70 border border-slate-800 text-slate-400 text-[11px]">
+                  No direct verified sold comps cached yet — priced via intrinsic/scarcity policy floor or click Force Refresh / AI Deep Comp above.
+                </div>
+              ) : (
+                <div className="overflow-x-auto rounded-xl border border-slate-800 bg-slate-950/80">
+                  <table className="w-full text-left text-[11px]">
+                    <thead className="bg-slate-900 text-slate-400">
+                      <tr>
+                        <th className="p-2">Sold Listing Title</th>
+                        <th className="p-2">Sale Date</th>
+                        <th className="p-2 text-right">Item Price</th>
+                        <th className="p-2 text-right">Weight</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-800/80">
+                      {accepted.map((c, idx) => {
+                        const link = c.url || c.link || '';
+                        return (
+                          <tr key={idx}>
+                            <td className="p-2 max-w-xs truncate">
+                              {link ? (
+                                <a href={link} target="_blank" rel="noreferrer" className="text-sky-300 hover:underline font-semibold">{c.title || link}</a>
+                              ) : (
+                                <span className="text-slate-200">{c.title || 'Sold Comp'}</span>
+                              )}
+                            </td>
+                            <td className="p-2 font-mono text-slate-400 whitespace-nowrap">{c.sale_date || c.date || '—'}</td>
+                            <td className="p-2 font-mono font-bold text-emerald-300 text-right">${Number(c.item_price ?? c.price ?? 0).toFixed(2)}</td>
+                            <td className="p-2 font-mono text-slate-400 text-right">{Number(c.recency_weight ?? c.weight ?? 1.0).toFixed(2)}×</td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
+
+            {/* VETOED NON-COMPS COLLAPSIBLE TABLE */}
+            <div className="space-y-1.5">
+              <button
+                type="button"
+                onClick={() => setShowVetoed((v) => !v)}
+                className="font-bold text-rose-300 hover:text-rose-200 flex items-center gap-1.5"
+              >
+                <span>{showVetoed ? '▾' : '▸'}</span>
+                <span>🚫 Rejected Non-Comps &amp; Exact Veto Reasons ({vetoed.length})</span>
+              </button>
+              {showVetoed && (
+                vetoed.length === 0 ? (
+                  <div className="p-2.5 rounded-xl bg-slate-950/60 border border-slate-800 text-slate-500 text-[11px]">
+                    Zero noisy listings vetoed in the latest query.
+                  </div>
+                ) : (
+                  <div className="overflow-x-auto rounded-xl border border-rose-900/50 bg-slate-950/80">
+                    <table className="w-full text-left text-[11px]">
+                      <thead className="bg-slate-900 text-slate-400">
+                        <tr>
+                          <th className="p-2">Rejected Listing Title</th>
+                          <th className="p-2">Exact Veto Badge</th>
+                          <th className="p-2 text-right">Price</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-800/80">
+                        {vetoed.map((vc, idx) => {
+                          const rawReason = String(vc.veto_reason || vc.reason || 'Mismatch').trim();
+                          const badgeText = rawReason.toLowerCase().startsWith('vetoed:') ? rawReason : `Vetoed: ${rawReason}`;
+                          return (
+                            <tr key={idx}>
+                              <td className="p-2 max-w-xs truncate text-slate-400">{vc.title || 'Rejected Listing'}</td>
+                              <td className="p-2">
+                                <span className="px-2 py-0.5 rounded-full bg-rose-950/90 border border-rose-600/80 text-rose-200 font-bold text-[10px] whitespace-nowrap">
+                                  {badgeText}
+                                </span>
+                              </td>
+                              <td className="p-2 font-mono text-slate-500 text-right">
+                                {vc.item_price || vc.price ? `$${Number(vc.item_price ?? vc.price ?? 0).toFixed(2)}` : '—'}
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                )
+              )}
+            </div>
+          </>
+        )}
       </div>
     </div>
   );
@@ -23724,7 +25156,87 @@ function App() {
   const [quarantinedMultifeeds, setQuarantinedMultifeeds] = useState([]);
   const [loadingMultifeeds, setLoadingMultifeeds] = useState(false);
   const [showMultifeedModal, setShowMultifeedModal] = useState(false);
+  const [compAuditTarget, setCompAuditTarget] = useState(null);
+  const [pricingInvBusy, setPricingInvBusy] = useState(false);
   const lastMultifeedPollAtRef = useRef(0);
+
+  const handleOpenCompAudit = useCallback((cardObj, batchName = '') => {
+    if (!cardObj) return;
+    const skuStr = String(cardObj.SKU || cardObj.sku || '').trim();
+    if (!skuStr) return;
+    setCompAuditTarget({
+      sku: skuStr,
+      batchName: String(batchName || cardObj._BatchName || '').trim(),
+      card: cardObj,
+    });
+  }, []);
+
+  const handleToggleCardRipStatus = useCallback((cardObj, nextRipStatus, batchName = '') => {
+    const skuStr = String(cardObj?.SKU || '').trim();
+    if (!skuStr) return;
+    const bn = String(batchName || cardObj?._BatchName || '').trim();
+    fetch(`${NODE_API_BASE}/valuation/price-cards`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        sku: skuStr,
+        batch_name: bn || undefined,
+        rip_status: nextRipStatus,
+        instant: true,
+      }),
+    })
+      .then((r) => r.json())
+      .then((res) => {
+        if (res && (res.ok || res.success)) {
+          if (bn) {
+            loadBatchesFromDisk(activeBatchNameRef.current || bn, { manualRefresh: true });
+          } else if (typeof refreshAllHubData === 'function') {
+            refreshAllHubData('');
+          }
+          pushNotification(
+            `Rip Status -> ${nextRipStatus}`,
+            `Re-priced SKU ${skuStr} as ${nextRipStatus} ($${Number(res.result?.Raw_Price ?? 0).toFixed(2)}).`,
+            'Valuation',
+            'success',
+            { toastOnly: true }
+          );
+        }
+      })
+      .catch((err) => pushNotification('Rip Status Error', err.message, 'Valuation', 'error'));
+  }, []);
+
+  const handlePriceInventoryCards = useCallback((skusList = [], opts = {}) => {
+    setPricingInvBusy(true);
+    fetch(`${NODE_API_BASE}/valuation/price-cards`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        target: 'inventory',
+        skus: Array.isArray(skusList) && skusList.length > 0 ? skusList : undefined,
+        unvalued_only: Boolean(opts.unvaluedOnly),
+        force_refresh: Boolean(opts.forceRefresh),
+      }),
+    })
+      .then((r) => r.json())
+      .then((res) => {
+        if (res && (res.ok || res.success)) {
+          if (typeof refreshAllHubData === 'function') refreshAllHubData('');
+          pushNotification(
+            res.asyncJob ? '💵 Inventory Pricing Started' : '💵 Inventory Priced',
+            res.asyncJob
+              ? `Dispatched stack-deduplicated pricing job to ${res.lane || 'worker pool'}.`
+              : `Updated ${res.total_cards || 0} SKU(s) via ${res.deduped_queries || 0} stack lookup(s).`,
+            'Valuation',
+            'success',
+            { toastOnly: !res.asyncJob }
+          );
+        } else {
+          pushNotification('Pricing Failed', res?.error || 'Could not price inventory cards.', 'Valuation', 'error');
+        }
+      })
+      .catch((err) => pushNotification('Pricing Error', err.message, 'Valuation', 'error'))
+      .finally(() => setPricingInvBusy(false));
+  }, []);
 
   const markBatchCardsRecentlySaved = useCallback((batchName, cardsArr) => {
     const GRACE_MS = 8000;
@@ -30942,7 +32454,18 @@ function App() {
                                           `PSA ${c.Est_PSA || '—'} / BGS ${c.Est_BGS || '—'}`
                                         )}
                                       </td>
-                                      <td className="p-1.5 text-[11px] text-slate-400 truncate" title={c.Grading_Notes || ''}>{c.Grading_Notes || '—'}</td>
+                                      <td className="p-1.5 text-[11px] text-slate-400 overflow-hidden" title={c.Grading_Notes || ''}>
+                                        <div className="flex flex-wrap items-center gap-1.5">
+                                          <CardValuationSummaryStrip
+                                            card={c}
+                                            batchName={rowBatch}
+                                            compact
+                                            onOpenAudit={handleOpenCompAudit}
+                                            onToggleRipStatus={handleToggleCardRipStatus}
+                                          />
+                                          {c.Grading_Notes && <span className="truncate max-w-[120px]">{c.Grading_Notes}</span>}
+                                        </div>
+                                      </td>
                                       <td className="p-1.5 text-right">
                                         {confirmDeleteRowSku === c.SKU ? (
                                           <span className="inline-flex items-center gap-1">
@@ -31734,6 +33257,8 @@ function App() {
                         onKickOutMember={executeKickOutStackMember}
                         onMergeIntoStack={executeMergeBatchStack}
                         onCardSightIdentify={executeCardSightIdentify}
+                        onOpenCompAudit={handleOpenCompAudit}
+                        onToggleRipStatus={handleToggleCardRipStatus}
                         stackBusyBySku={stackBusyBySku}
                         cardSightBusyKey={cardSightBusyKey}
                         onDraftChange={(updater) =>
@@ -32061,6 +33586,19 @@ function App() {
                     <button onClick={() => setSelectedInvSkus([])} className="px-2.5 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs">⬜ Clear ({selectedInvSkus.length})</button>
                     <button onClick={() => setShowManualAddInv(!showManualAddInv)} className="px-2.5 py-1.5 rounded-xl bg-emerald-950/80 hover:bg-emerald-900 border border-emerald-700 text-emerald-200 font-bold text-xs">
                       {showManualAddInv ? '▲ Close Manual Entry' : '➕ Add Card'}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={pricingInvBusy || inventory.length === 0}
+                      onClick={() => handlePriceInventoryCards(selectedInvSkus, { unvaluedOnly: selectedInvSkus.length === 0 })}
+                      title="Run stack-deduplicated Market Value (55th pct), Suggested Ask (80th pct) & Grading ROI pricing"
+                      className="px-2.5 py-1.5 rounded-xl bg-cyan-950/90 hover:bg-cyan-800 border border-cyan-600/80 text-cyan-200 font-bold text-xs disabled:opacity-45"
+                    >
+                      {pricingInvBusy
+                        ? '⏳ Pricing...'
+                        : selectedInvSkus.length > 0
+                        ? `💵 Price Selected (${selectedInvSkus.length})`
+                        : '💵 Price Unvalued'}
                     </button>
                     <div ref={invEditMenuRef}>
                       <button
@@ -32531,6 +34069,14 @@ function App() {
                                       <span className="text-emerald-400 font-bold" title="Total sellable/in-stock stack valuation">
                                         Σ {fmtCurrency(grp.totalSaleVal)}
                                       </span>
+                                      {grp.members?.[0] && (
+                                        <CardValuationSummaryStrip
+                                          card={grp.members[0]}
+                                          compact
+                                          onOpenAudit={handleOpenCompAudit}
+                                          onToggleRipStatus={handleToggleCardRipStatus}
+                                        />
+                                      )}
                                     </div>
                                   </td>
                                   <td className="p-2 text-right" onClick={(e) => e.stopPropagation()}>
@@ -32697,6 +34243,14 @@ function App() {
                                             >
                                               ✨
                                             </button>
+                                            <button
+                                              type="button"
+                                              onClick={() => handleOpenCompAudit(m)}
+                                              title="Open 📊 Comp Audit & Grading ROI Drawer"
+                                              className="px-1.5 py-0.5 rounded bg-cyan-950 hover:bg-cyan-800 border border-cyan-700/70 text-cyan-200 text-[10px] font-bold"
+                                            >
+                                              📊
+                                            </button>
                                             {renderInventoryPrintLabelControl(m)}
                                           </div>
                                         </td>
@@ -32833,9 +34387,28 @@ function App() {
                                   <div className="flex items-center gap-1">
                                     <input type="number" step="0.25" value={card.Rec_Sale_Price || ''} onChange={(e) => updateInventoryRowInline(card.SKU, 'Rec_Sale_Price', e.target.value)} className="w-16 bg-slate-950 border border-emerald-700/60 rounded px-1 py-0.5 font-mono text-emerald-300 font-bold" />
                                     <button onClick={() => updateInventoryRowInline(card.SKU, 'Rec_Sale_Price', computeRecommendedPriceForRow(card))} title="Auto-Assign Recommended Sale Price" className="px-1.5 py-0.5 rounded bg-amber-950 hover:bg-amber-800 text-amber-300 text-[10px]">✨</button>
+                                    <button type="button" onClick={() => handleOpenCompAudit(card)} title="Open 📊 Comp Audit & Grading ROI Drawer" className="px-1.5 py-0.5 rounded bg-cyan-950 hover:bg-cyan-800 border border-cyan-700/70 text-cyan-200 text-[10px] font-bold">📊</button>
                                   </div>
                                 </td>
-                                <td className="p-1.5 text-[11px] text-sky-300">{card.Recommended_Action}</td>
+                                <td className="p-1.5 text-[11px] text-sky-300">
+                                  <div className="inline-flex items-center gap-1">
+                                    <button type="button" onClick={() => handleOpenCompAudit(card)} className="hover:underline text-left">
+                                      {card.Recommended_Action || resolveCompSourceBadge(card).label}
+                                    </button>
+                                    <span className="px-1 py-0.5 rounded bg-slate-900 border border-slate-700 text-[9.5px] text-slate-300 font-semibold">
+                                      {resolveShippingBadge(card).label}
+                                    </span>
+                                    {isRipCardRow(card) && (
+                                      <button
+                                        type="button"
+                                        onClick={() => handleToggleCardRipStatus(card, resolveCardRipStatus(card) === 'Ripped' ? 'Unripped' : 'Ripped')}
+                                        className="px-1 py-0.5 rounded bg-emerald-950 border border-emerald-600 text-[9.5px] text-emerald-200 font-bold"
+                                      >
+                                        {resolveCardRipStatus(card)}
+                                      </button>
+                                    )}
+                                  </div>
+                                </td>
                                 <td className="p-1.5 font-mono text-[10.5px]">
                                   {renderInventoryPrintLabelControl(card)}
                                 </td>
@@ -33053,6 +34626,8 @@ function App() {
                           onInputGradingInfo={(cObj) => setGradingInfoTarget(cObj)}
                           onEditSku={(cObj) => openEditSkuModalForCard(cObj)}
                           onAutoAssignPrice={(rowObj) => computeRecommendedPriceForRow(rowObj)}
+                          onOpenCompAudit={handleOpenCompAudit}
+                          onToggleRipStatus={handleToggleCardRipStatus}
                           onOpenDeepDive={(skuVal) => {
                             const idxHit = searchedEdCards.findIndex((x) => x.SKU === skuVal);
                             setInvEditorIdx(idxHit >= 0 ? idxHit : 0);
@@ -38302,6 +39877,10 @@ function App() {
                       </div>
                     </div>
 
+                    {/* v0.29 PRIVATE API VAULT & STOREFRONT PRICING POLICY */}
+                    <PrivateApiVaultPanel skin={skin} pushNotification={pushNotification} />
+                    <StorefrontPricingPolicyStudioCard skin={skin} pushNotification={pushNotification} />
+
                     {/* COMP & VALUE SOURCES MANAGER */}
                     <CompSourcesSettingsPanel skin={skin} pushNotification={pushNotification} />
                   </div>
@@ -38635,6 +40214,9 @@ function App() {
                       <button type="button" onClick={() => setDevOpsStatsBanner('')} className="text-slate-400 hover:text-white shrink-0" title="Dismiss">✖</button>
                     </div>
                   )}
+
+                  {/* SECTION 0: PRIVATE API VAULT & MOBILE ACCESS */}
+                  <PrivateApiVaultPanel skin={skin} pushNotification={pushNotification} />
 
                   {/* SECTION 1: INVENTORY INTEGRITY AUDIT */}
                   <DevToolsInventoryAuditPanel
@@ -40564,6 +42146,20 @@ function App() {
             });
           }
           if (typeof refreshAllHubData === 'function') {
+            refreshAllHubData('');
+          }
+        }}
+      />
+
+      <CompAuditDrawer
+        target={compAuditTarget}
+        onClose={() => setCompAuditTarget(null)}
+        skin={skin}
+        pushNotification={pushNotification}
+        onValuationUpdated={() => {
+          if (compAuditTarget?.batchName) {
+            loadBatchesFromDisk(activeBatchName || compAuditTarget.batchName, { manualRefresh: true });
+          } else if (typeof refreshAllHubData === 'function') {
             refreshAllHubData('');
           }
         }}

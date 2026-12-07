@@ -6,10 +6,10 @@ from pathlib import Path
 from typing import Any, Optional
 
 CHANGELOG_JSON_PATH = Path(__file__).resolve().parent.parent / "CHANGELOG.json"
-DEFAULT_FALLBACK_VERSION = "0.28.0-beta.3"
+DEFAULT_FALLBACK_VERSION = "0.29.0-beta.1"
 DEFAULT_FALLBACK_DATE = "2026-12-06"
 DEFAULT_FALLBACK_TITLE = (
-    "Hotfix Reprocess Batch & Process Batch: v0.27->v0.28 SQLite Migration Order, Space/Underscore Batch Resolution, Auto-Unpause & UI Error/Auto-Stage Guards"
+    "Clean-Slate Valuation Engine, DPAPI Secret Vault, Stateless Mobile Bearer Auth, AI Grounded Deep-Comp & Storefront Pricing Policy"
 )
 
 _PRE_STAGE_RANKS = {

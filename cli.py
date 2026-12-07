@@ -26,11 +26,16 @@ import pandas as pd
 __version__ = "0.24.0-beta.45"
 __last_updated__ = "2026-11-21 15:05:00"
 
+_CLI_SCRIPT_DIR = Path(__file__).resolve().parent
 _DEFAULT_HUB_DIR = r"C:\Tabulas Card Hub" if os.path.exists(r"C:\Tabulas Card Hub") else r"D:\OneDrive\Pictures\Cards"
 _ROOT_DIR = Path(os.environ.get("CARDS_BASE_DIR", _DEFAULT_HUB_DIR))
 for _sp in (_ROOT_DIR / "App", _ROOT_DIR):
     if _sp.exists() and str(_sp) not in sys.path:
         sys.path.insert(0, str(_sp))
+if str(_CLI_SCRIPT_DIR) not in sys.path or sys.path[0] != str(_CLI_SCRIPT_DIR):
+    if str(_CLI_SCRIPT_DIR) in sys.path:
+        sys.path.remove(str(_CLI_SCRIPT_DIR))
+    sys.path.insert(0, str(_CLI_SCRIPT_DIR))
 
 from Core.config import (
     APP_DIR,
@@ -141,6 +146,19 @@ from Core.vision_grader import (
     reprocess_inventory_skus,
 )
 
+
+def _ensure_secret_redaction_installed() -> None:
+    """Installs Core.secret_vault log redaction filter safely at CLI/worker startup."""
+    try:
+        from Core.secret_vault import install_secret_redacting_filter
+
+        install_secret_redacting_filter()
+    except Exception:
+        pass
+
+
+_ensure_secret_redaction_installed()
+
 # 8-Slot Dynamic Parallel Process Pool (`slot_1`..`slot_8`) + 2 Dedicated CPU Stage-2 Pre-Grade Lanes (`slot_polish_1`..`slot_polish_2`)
 PROCESS_LANES = {
     "slot_1": {"name": "Worker Slot 1", "short_name": "Worker 1", "icon": "⚡", "port": 8501},
@@ -209,13 +227,15 @@ JOB_TYPE_ICON_MAP = {
     "reconcile_downloads": "🔁",
     "crawl_tcdb_directory": "🌐",
     "refresh_market_valuations": "💰",
+    "price_cards": "💵",
     "batch_generate_listings": "✍️",
     "system_startup": "🛠️",
     "system_maintenance": "🛠️",
 }
 
 # ONLY TCDB web scrapers serialize against each other (respecting TCDB's ~25 req/min Cloudflare rate limit).
-# Everything else — including non-TCDB scrapers (SportsCardsPro, Dugout Vault, MLB StatsAPI, Wikipedia),
+# Everything else — including non-TCDB valuation jobs (`price_cards`, `refresh_market_valuations` via Core.valuation_engine;
+# SportsCardsPro automated scraping is retired in v0.29), Dugout Vault, MLB StatsAPI, Wikipedia,
 # Scan Ingestion, Card Reprocessing, Pre-Grading, Local Repairs/Syncs, and System Maintenance — runs in parallel!
 TCDB_RATE_LIMITED_JOB_TYPES = {
     "tcdb_scrape",
@@ -3291,28 +3311,27 @@ def run_grading_valuation_sale_prep_job(
         progress_callback=_on_prep_grade,
     )
 
-    # Step 2: Offline/Cached Market Valuation (ZERO live web/TCDB/SCP requests)
+    # Step 2: Offline/Cached Market Valuation via Core.valuation_engine (ZERO live web/TCDB/SCP requests)
     inv_after_grade = load_inventory_df()
-    log_fn("💰 [Stage-2 Post-Inventory Prep] Applying offline/cached market valuations (zero live web calls)...")
-    val_slice = inv_after_grade
-    if req_skus and "SKU" in inv_after_grade.columns:
-        val_slice = inv_after_grade[inv_after_grade["SKU"].astype(str).str.strip().isin(req_skus)].copy()
-    elif source_batch and "Source_Batch" in inv_after_grade.columns:
-        val_slice = inv_after_grade[inv_after_grade["Source_Batch"].astype(str).str.strip() == source_batch].copy()
-
-    valued_count = 0
-    if not val_slice.empty:
-        baseline_slice = val_slice.copy()
-        updated_val_df, _alerts, _val_sum = refresh_inventory_market_valuations(
-            val_slice,
-            fetch_live_web_comps=False,
-            refresh_grading_tiers=False,
-            unvalued_only=False,
-            force_refresh=False,
-            set_filter=set_filter,
-        )
-        merge_inventory_updates_by_sku(updated_val_df, baseline_df=baseline_slice)
-        valued_count = len(updated_val_df)
+    log_fn("💰 [Stage-2 Post-Inventory Prep] Applying offline/cached market valuations via valuation_engine (zero live web calls)...")
+    prep_skus_list = sorted(req_skus) if req_skus else None
+    if not prep_skus_list and source_batch and "Source_Batch" in inv_after_grade.columns:
+        prep_skus_list = [
+            str(s).strip()
+            for s in inv_after_grade.loc[
+                inv_after_grade["Source_Batch"].astype(str).str.strip() == source_batch, "SKU"
+            ].tolist()
+            if str(s).strip()
+        ]
+    val_wf = execute_valuation_pricing_workflow(
+        target="inventory",
+        skus=prep_skus_list,
+        set_filter=set_filter,
+        offline_only=True,
+        force_refresh=False,
+        log_cb=log_fn,
+    )
+    valued_count = int(val_wf.get("total_cards") or 0)
 
     # Step 3: Recalculate Sales Strategy from cache
     log_fn("📈 [Stage-2 Post-Inventory Prep] Recalculating Sales Strategy & multi-grader ROI...")
@@ -3333,7 +3352,744 @@ def run_grading_valuation_sale_prep_job(
     }
 
 
+VALUATION_EXTENDED_META_KEYS: tuple[str, ...] = (
+    "Rip_Status",
+    "Is_Rip_Card",
+    "Shipping_Tier",
+    "Net_Pocket_Profit",
+    "Grading_Net_EV",
+    "Grading_ROI_Pct",
+    "Cache_TTL_Tier",
+    "Comp_Count",
+    "Comp_Confidence",
+    "Market_Value",
+    "Suggested_List_Price",
+    "Projected_PSA9",
+    "Projected_PSA10",
+    "Last_Priced_At",
+)
+
+
+def get_inventory_valuation_meta_path(cache_system_dir: Optional[Path] = None) -> Path:
+    """Resolves the sidecar JSON storing extended v0.29 valuation fields per Inventory SKU."""
+    if cache_system_dir is not None:
+        return Path(cache_system_dir) / "inventory_valuation_meta.json"
+    import Core.config as _cfg
+
+    env_base = os.environ.get("CARDS_BASE_DIR", "").strip()
+    cfg_sys = Path(getattr(_cfg, "CACHE_SYSTEM_DIR", BASE_DIR / "Cache" / "System"))
+    if env_base:
+        env_sys = Path(env_base) / "Cache" / "System"
+        if str(cfg_sys).lower().startswith(r"c:\tabulas card hub") and not str(env_sys).lower().startswith(r"c:\tabulas card hub"):
+            return env_sys / "inventory_valuation_meta.json"
+    return cfg_sys / "inventory_valuation_meta.json"
+
+
+def load_inventory_valuation_meta(meta_path: Optional[Path] = None) -> dict[str, dict]:
+    target = Path(meta_path) if meta_path is not None else get_inventory_valuation_meta_path()
+    if not target.is_file():
+        return {}
+    try:
+        raw = json.loads(target.read_text(encoding="utf-8-sig"))
+        if isinstance(raw, dict):
+            return {str(k).strip(): dict(v) for k, v in raw.items() if isinstance(v, dict)}
+    except Exception:
+        pass
+    return {}
+
+
+def upsert_inventory_valuation_meta(updates_by_sku: dict[str, dict], meta_path: Optional[Path] = None) -> None:
+    if not updates_by_sku:
+        return
+    target = Path(meta_path) if meta_path is not None else get_inventory_valuation_meta_path()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    lock_p = target.with_suffix(".json.lock")
+    with interprocess_file_lock(lock_p):
+        cur = load_inventory_valuation_meta(target)
+        for sku_k, meta_v in updates_by_sku.items():
+            sk = str(sku_k or "").strip()
+            if not sk or not isinstance(meta_v, dict):
+                continue
+            merged = dict(cur.get(sk) or {})
+            for k, v in meta_v.items():
+                if v is not None:
+                    merged[k] = v
+            cur[sk] = merged
+        atomic_write_text(target, json.dumps(cur, indent=2, ensure_ascii=False), encoding="utf-8")
+
+
+def _pick_first_present(mapping: dict, keys: tuple[str, ...], default=None):
+    for k in keys:
+        if k in mapping and mapping[k] not in (None, ""):
+            return mapping[k]
+    return default
+
+
+def _safe_pos_float(val, allow_zero: bool = False) -> Optional[float]:
+    if val in (None, ""):
+        return None
+    try:
+        s = str(val).strip().replace("$", "").replace(",", "").replace("%", "")
+        if not s:
+            return None
+        f = float(s)
+        if f > 0 or (allow_zero and f == 0.0):
+            return round(f, 2)
+    except Exception:
+        pass
+    return None
+
+
+def _safe_signed_float(val) -> Optional[float]:
+    if val in (None, ""):
+        return None
+    try:
+        s = str(val).strip().replace("$", "").replace(",", "").replace("%", "")
+        if not s:
+            return None
+        return round(float(s), 2)
+    except Exception:
+        return None
+
+
+def apply_rip_status_to_card_dict(card: dict, rip_status: str) -> dict:
+    """Normalizes Rip_Status ('Unripped' | 'Ripped') onto a card dict and its Attributes token list."""
+    clean_rip = "Ripped" if str(rip_status or "").strip().lower() == "ripped" else "Unripped"
+    out = dict(card)
+    out["Rip_Status"] = clean_rip
+    out["rip_status"] = clean_rip
+    attrs_raw = str(out.get("Attributes") or "").strip()
+    tokens = [t.strip() for t in re.split(r"[,;|]+", attrs_raw) if t.strip()]
+    filtered = [t for t in tokens if t.lower() not in ("ripped", "unripped")]
+    filtered.append(clean_rip)
+    out["Attributes"] = ", ".join(filtered)
+    return out
+
+
+def _build_valuation_dedup_key(card: dict, *, is_batch: bool = False) -> str:
+    rip_st = str(card.get("Rip_Status") or card.get("rip_status") or "").strip().lower()
+    if not rip_st:
+        attrs_l = str(card.get("Attributes") or "").lower()
+        if "ripped" in attrs_l and "unripped" not in attrs_l:
+            rip_st = "ripped"
+        elif "unripped" in attrs_l:
+            rip_st = "unripped"
+    is_grd = str(card.get("Is_Graded") or "").strip().lower() in ("true", "1", "yes")
+    grd_co = str(card.get("Grading_Company") or "").strip().upper() if is_grd else ""
+    grd_val = str(card.get("Graded_Grade") or "").strip() if is_grd else ""
+    if is_batch:
+        st_id = str(card.get("Stack_ID") or "").strip()
+        if st_id and not is_grd:
+            return f"stack::{st_id}::{rip_st}"
+    set_n = str(card.get("Set") or "").strip().lower()
+    sub_n = str(card.get("Subset_Parallel") if "Subset_Parallel" in card else (card.get("Subset") or "Base")).strip().lower() or "base"
+    cnum_n = str(card.get("Card_Number") if "Card_Number" in card else (card.get("Card Number") or "")).strip().lstrip("#").lower()
+    plr_n = str(card.get("Player") or "").strip().lower()
+    pr_n = str(card.get("Print_Run") if "Print_Run" in card else (card.get("Print Run") or "")).strip().lower()
+    return f"card::{set_n}||{sub_n}||{cnum_n}||{plr_n}||{pr_n}||{rip_st}||{grd_co}||{grd_val}"
+
+
+def normalize_priced_card_fields(card_row: dict, priced_res: dict) -> tuple[dict[str, str], dict[str, object]]:
+    """
+    Maps a `Core.valuation_engine` or `Core.ai_comp_analyst` result dict into:
+      1. Backward-compatible CSV/Manifest string columns (`Raw_Price`, `Rec_Sale_Price`, `Min_Sale_Price`, `Valuation_Source`, etc.)
+      2. Extended v0.29 metadata dict (`Rip_Status`, `Shipping_Tier`, `Net_Pocket_Profit`, `Grading_Net_EV`, `Grading_ROI_Pct`, `Cache_TTL_Tier`, `Comp_Count`, `Comp_Confidence`, etc.)
+    """
+    pr = dict(priced_res or {})
+    grading_sub = pr.get("grading") or pr.get("grading_ev") or {}
+    if not isinstance(grading_sub, dict):
+        grading_sub = {}
+    shipping_sub = pr.get("shipping") or pr.get("shipping_info") or {}
+    if not isinstance(shipping_sub, dict):
+        shipping_sub = {}
+    profit_sub = pr.get("profit") or pr.get("bundle_and_profit") or {}
+    if not isinstance(profit_sub, dict):
+        profit_sub = {}
+
+    mkt_val = _safe_pos_float(
+        _pick_first_present(pr, ("Market_Value", "market_value", "Raw_Price", "raw_price", "raw_value", "fair_market_value"))
+    )
+    ask_val = _safe_pos_float(
+        _pick_first_present(pr, ("Suggested_List_Price", "suggested_list_price", "Rec_Sale_Price", "rec_sale_price", "suggested_ask", "list_price"))
+    )
+    if ask_val is None and mkt_val is not None:
+        ask_val = mkt_val
+    min_val = _safe_pos_float(
+        _pick_first_present(pr, ("Min_Sale_Price", "min_sale_price", "floor_price", "intrinsic_floor", "listing_floor"))
+    )
+    psa9_val = _safe_pos_float(
+        _pick_first_present(pr, ("Projected_PSA9", "projected_psa9", "PSA_9_Price", "psa_9_price", "psa9_price"))
+        or _pick_first_present(grading_sub, ("Projected_PSA9", "projected_psa9", "psa9_price", "psa_9_price"))
+    )
+    psa10_val = _safe_pos_float(
+        _pick_first_present(pr, ("Projected_PSA10", "projected_psa10", "PSA_10_Price", "psa_10_price", "psa10_price"))
+        or _pick_first_present(grading_sub, ("Projected_PSA10", "projected_psa10", "psa10_price", "psa_10_price"))
+    )
+    bgs95_val = _safe_pos_float(
+        _pick_first_present(pr, ("BGS_9_5_Price", "bgs_9_5_price", "Projected_BGS95", "projected_bgs95"))
+        or _pick_first_present(grading_sub, ("BGS_9_5_Price", "bgs_9_5_price", "bgs95_price"))
+    )
+
+    # Per-SKU grading recalculation if this copy's Est_PSA differs from the stack representative
+    rep_est = str(pr.get("_rep_est_psa") or "").strip()
+    row_est = str(card_row.get("Est_PSA") or card_row.get("Est_Grade") or "").strip()
+    if rep_est and row_est and rep_est != row_est and mkt_val is not None and (psa9_val is not None or psa10_val is not None):
+        try:
+            import inspect as _insp
+            from Core.pricing_policy import calculate_grading_ev_and_roi
+
+            sig = _insp.signature(calculate_grading_ev_and_roi)
+            kw_ev: dict[str, object] = {}
+            for pname in sig.parameters:
+                pl = pname.lower()
+                if pl in ("raw_price", "raw_value", "market_value"):
+                    kw_ev[pname] = mkt_val
+                elif pl in ("psa9_price", "psa_9_price", "projected_psa9"):
+                    kw_ev[pname] = psa9_val or 0.0
+                elif pl in ("psa10_price", "psa_10_price", "projected_psa10"):
+                    kw_ev[pname] = psa10_val or 0.0
+                elif pl in ("est_psa", "est_grade", "estimated_grade"):
+                    kw_ev[pname] = row_est
+                elif pl == "card":
+                    kw_ev[pname] = card_row
+            re_ev = calculate_grading_ev_and_roi(**kw_ev)
+            if isinstance(re_ev, dict):
+                grading_sub = {**grading_sub, **re_ev}
+        except Exception:
+            pass
+
+    ev_psa = _safe_signed_float(
+        _pick_first_present(grading_sub, ("EV_PSA", "ev_psa", "expected_value", "gross_ev", "net_ev", "Grading_Net_EV", "grading_net_ev"))
+        or _pick_first_present(pr, ("EV_PSA", "ev_psa", "Grading_Net_EV", "grading_net_ev"))
+    )
+    ev_bgs = _safe_signed_float(
+        _pick_first_present(grading_sub, ("EV_BGS", "ev_bgs"))
+        or _pick_first_present(pr, ("EV_BGS", "ev_bgs"))
+    )
+    grading_net_ev = _safe_signed_float(
+        _pick_first_present(grading_sub, ("Grading_Net_EV", "grading_net_ev", "net_ev", "ev_psa"))
+        or _pick_first_present(pr, ("Grading_Net_EV", "grading_net_ev", "EV_PSA", "ev_psa"))
+    )
+    max_net_gain = _safe_signed_float(
+        _pick_first_present(grading_sub, ("Max_Net_Gain", "max_net_gain", "Grading_Net_Gain", "grading_net_gain", "psa_net_gain"))
+        or _pick_first_present(pr, ("Max_Net_Gain", "max_net_gain", "Grading_Net_Gain", "grading_net_gain"))
+    )
+    if max_net_gain is None and grading_net_ev is not None and mkt_val is not None:
+        max_net_gain = round(grading_net_ev - mkt_val, 2)
+    grading_roi_pct = _safe_signed_float(
+        _pick_first_present(grading_sub, ("Grading_ROI_Pct", "grading_roi_pct", "roi_pct", "roi"))
+        or _pick_first_present(pr, ("Grading_ROI_Pct", "grading_roi_pct", "roi_pct"))
+    )
+    best_grader = str(
+        _pick_first_present(grading_sub, ("Best_Grader", "best_grader", "grader"))
+        or _pick_first_present(pr, ("Best_Grader", "best_grader"))
+        or ("PSA" if (psa10_val or psa9_val or ev_psa is not None) else "")
+    ).strip()
+    rec_action = str(
+        _pick_first_present(grading_sub, ("Recommended_Action", "recommended_action", "action", "decision"))
+        or _pick_first_present(pr, ("Recommended_Action", "recommended_action", "action"))
+        or ""
+    ).strip()
+
+    comp_source = str(
+        _pick_first_present(pr, ("Comp_Source", "comp_source", "Valuation_Source", "valuation_source", "source"))
+        or ("Uncomped" if mkt_val is None else "Estimated Model")
+    ).strip()
+
+    est_psa_num = _safe_pos_float(row_est)
+    est_graded_psa = _safe_pos_float(
+        _pick_first_present(pr, ("Est_Graded_PSA", "est_graded_psa"))
+        or _pick_first_present(grading_sub, ("Est_Graded_PSA", "est_graded_psa"))
+    )
+    if est_graded_psa is None:
+        if est_psa_num is not None and est_psa_num >= 9.5 and psa10_val is not None:
+            est_graded_psa = psa10_val
+        elif psa9_val is not None:
+            est_graded_psa = psa9_val
+        elif psa10_val is not None:
+            est_graded_psa = psa10_val
+
+    csv_cols: dict[str, str] = {}
+    if mkt_val is not None:
+        csv_cols["Raw_Price"] = f"{mkt_val:.2f}"
+    if ask_val is not None:
+        csv_cols["Rec_Sale_Price"] = f"{ask_val:.2f}"
+    if min_val is not None:
+        csv_cols["Min_Sale_Price"] = f"{min_val:.2f}"
+    if comp_source:
+        csv_cols["Valuation_Source"] = comp_source
+    if psa9_val is not None:
+        csv_cols["PSA_9_Price"] = f"{psa9_val:.2f}"
+    if psa10_val is not None:
+        csv_cols["PSA_10_Price"] = f"{psa10_val:.2f}"
+    if bgs95_val is not None:
+        csv_cols["BGS_9_5_Price"] = f"{bgs95_val:.2f}"
+    if est_graded_psa is not None:
+        csv_cols["Est_Graded_PSA"] = f"{est_graded_psa:.2f}"
+    if ev_psa is not None:
+        csv_cols["EV_PSA"] = f"{ev_psa:.2f}"
+    if ev_bgs is not None:
+        csv_cols["EV_BGS"] = f"{ev_bgs:.2f}"
+    if best_grader:
+        csv_cols["Best_Grader"] = best_grader
+    if max_net_gain is not None:
+        csv_cols["Max_Net_Gain"] = f"{max_net_gain:.2f}"
+    if rec_action:
+        csv_cols["Recommended_Action"] = rec_action
+
+    rip_status = str(
+        _pick_first_present(pr, ("Rip_Status", "rip_status"))
+        or _pick_first_present(card_row, ("Rip_Status", "rip_status"))
+        or ""
+    ).strip()
+    is_rip = bool(
+        pr.get("Is_Rip_Card")
+        or pr.get("is_rip_card")
+        or card_row.get("Is_Rip_Card")
+        or rip_status.lower() in ("ripped", "unripped")
+    )
+    shipping_tier = str(
+        _pick_first_present(pr, ("Shipping_Tier", "shipping_tier"))
+        or _pick_first_present(shipping_sub, ("Shipping_Tier", "shipping_tier", "tier", "method", "label"))
+        or ""
+    ).strip()
+    net_profit = _safe_signed_float(
+        _pick_first_present(pr, ("Net_Pocket_Profit", "net_pocket_profit"))
+        or _pick_first_present(profit_sub, ("Net_Pocket_Profit", "net_pocket_profit", "net_profit", "pocket_profit"))
+    )
+    cache_ttl_tier = str(
+        _pick_first_present(pr, ("Cache_TTL_Tier", "cache_ttl_tier", "ttl_tier"))
+        or ""
+    ).strip()
+    comp_count_raw = _pick_first_present(pr, ("Comp_Count", "comp_count"))
+    if comp_count_raw is None:
+        acc_list = pr.get("accepted_comps") or pr.get("comps_used") or pr.get("sold_comps") or []
+        comp_count_raw = len(acc_list) if isinstance(acc_list, list) else 0
+    try:
+        comp_count = int(float(str(comp_count_raw or 0)))
+    except Exception:
+        comp_count = 0
+    comp_conf = str(
+        _pick_first_present(pr, ("Comp_Confidence", "comp_confidence", "confidence"))
+        or ("High" if comp_count >= 5 else ("Medium" if comp_count >= 2 else "Low"))
+    ).strip()
+    now_iso = datetime.now().isoformat(timespec="seconds")
+
+    ext_meta: dict[str, object] = {
+        "Rip_Status": rip_status,
+        "Is_Rip_Card": is_rip,
+        "Shipping_Tier": shipping_tier,
+        "Net_Pocket_Profit": net_profit,
+        "Grading_Net_EV": grading_net_ev,
+        "Grading_ROI_Pct": grading_roi_pct,
+        "Cache_TTL_Tier": cache_ttl_tier,
+        "Comp_Count": comp_count,
+        "Comp_Confidence": comp_conf,
+        "Market_Value": mkt_val,
+        "Suggested_List_Price": ask_val,
+        "Projected_PSA9": psa9_val,
+        "Projected_PSA10": psa10_val,
+        "Last_Priced_At": str(_pick_first_present(pr, ("Last_Priced_At", "priced_at", "cached_at", "updated_at")) or now_iso),
+    }
+    if rip_status:
+        patched_c = apply_rip_status_to_card_dict(card_row, rip_status)
+        csv_cols["Attributes"] = str(patched_c.get("Attributes") or "")
+
+    return csv_cols, ext_meta
+
+
+def _extract_batch_priced_items(batch_out: object, expected_len: int) -> tuple[list[dict], dict]:
+    if isinstance(batch_out, list):
+        return [dict(x) if isinstance(x, dict) else {} for x in batch_out], {}
+    if isinstance(batch_out, dict):
+        items = batch_out.get("results")
+        if not isinstance(items, list):
+            items = batch_out.get("cards")
+        if not isinstance(items, list):
+            items = batch_out.get("items")
+        summary = dict(batch_out.get("summary") or {k: v for k, v in batch_out.items() if k not in ("results", "cards", "items")})
+        if isinstance(items, list):
+            return [dict(x) if isinstance(x, dict) else {} for x in items], summary
+        if expected_len == 1:
+            return [dict(batch_out)], summary
+    return [{} for _ in range(expected_len)], {}
+
+
+def execute_valuation_pricing_workflow(
+    *,
+    target: str = "inventory",
+    batch_name: str = "",
+    batches_dir: Optional[Path] = None,
+    inventory_file: Optional[Path] = None,
+    meta_sidecar_path: Optional[Path] = None,
+    skus: Optional[list[str]] = None,
+    cards: Optional[list[dict]] = None,
+    unvalued_only: bool = False,
+    set_filter: str = "",
+    force_refresh: bool = False,
+    offline_only: bool = False,
+    rip_status: Optional[str] = None,
+    apply_to_stack: bool = True,
+    persist: bool = True,
+    transport=None,
+    db_path: Optional[Path] = None,
+    progress_cb=None,
+    log_cb=None,
+) -> dict:
+    """
+    Unified stack-deduplicated pricing workflow backed by `Core.valuation_engine`.
+    Persists standard columns to `Batch_Inventory_Manifest.csv` or `Inventory.csv` AND
+    extended v0.29 fields to `batch_items_metadata.json` or `inventory_valuation_meta.json`.
+    """
+    from Core.valuation_engine import price_card_batch, price_single_card
+
+    req_skus = {str(s).strip() for s in (skus or []) if str(s or "").strip()}
+    eff_batches_dir = Path(batches_dir) if batches_dir is not None else BATCHES_DIR
+
+    # 1. Ad-hoc card dict(s) mode when caller passed `cards` explicitly without batch/inventory persistence
+    if cards is not None and not batch_name and (not persist or not req_skus):
+        in_cards = [dict(c) for c in cards if isinstance(c, dict)]
+        if rip_status:
+            in_cards = [apply_rip_status_to_card_dict(c, rip_status) for c in in_cards]
+        if not in_cards:
+            return {"ok": True, "success": True, "results": [], "updated_skus": [], "deduped_queries": 0, "total_cards": 0, "summary": {}}
+        if len(in_cards) == 1:
+            one_res = price_single_card(
+                in_cards[0],
+                force_refresh=force_refresh,
+                offline_only=offline_only,
+                transport=transport,
+                db_path=db_path,
+            )
+            priced_list, summary_d = [dict(one_res or {})], {"unique_stacks": 1, "network_lookups": 0 if (one_res or {}).get("cache_hit") else 1}
+        else:
+            b_res = price_card_batch(
+                in_cards,
+                force_refresh=force_refresh,
+                offline_only=offline_only,
+                progress_cb=progress_cb,
+                transport=transport,
+                db_path=db_path,
+            )
+            priced_list, summary_d = _extract_batch_priced_items(b_res, len(in_cards))
+        deduped_q = int(summary_d.get("unique_stacks") or len({
+            _build_valuation_dedup_key(c, is_batch=bool(c.get("Stack_ID"))) for c in in_cards
+        }))
+        final_results = []
+        for idx_c, c_item in enumerate(in_cards):
+            raw_pr = priced_list[idx_c] if idx_c < len(priced_list) else {}
+            csv_u, ext_u = normalize_priced_card_fields(c_item, raw_pr)
+            final_results.append({**c_item, **raw_pr, **csv_u, **ext_u})
+        return {
+            "ok": True,
+            "success": True,
+            "results": final_results,
+            "updated_skus": [str(r.get("SKU") or "") for r in final_results if str(r.get("SKU") or "").strip()],
+            "deduped_queries": deduped_q,
+            "unique_stacks": deduped_q,
+            "network_lookups": int(summary_d.get("network_lookups", deduped_q)),
+            "total_cards": len(in_cards),
+            "summary": summary_d,
+        }
+
+    # Auto-detect uncommitted batch if SKUs were supplied without batch_name and aren't in Inventory.csv
+    eff_batch_name = str(batch_name or "").strip()
+    if not eff_batch_name and target != "batch" and req_skus and eff_batches_dir.is_dir():
+        inv_cur = load_inventory_df()
+        inv_skus_present = (
+            set(inv_cur["SKU"].astype(str).str.strip())
+            if (inv_cur is not None and not inv_cur.empty and "SKU" in inv_cur.columns)
+            else set()
+        )
+        if not (req_skus & inv_skus_present):
+            for cand_d in eff_batches_dir.iterdir():
+                if not cand_d.is_dir() or (cand_d / "_COMMITTED.lock").exists():
+                    continue
+                cand_man = cand_d / "Batch_Inventory_Manifest.csv"
+                if not cand_man.is_file():
+                    continue
+                try:
+                    cdf = pd.read_csv(cand_man, dtype=str, keep_default_na=False)
+                    if "SKU" in cdf.columns and (req_skus & set(cdf["SKU"].astype(str).str.strip())):
+                        eff_batch_name = cand_d.name
+                        break
+                except Exception:
+                    continue
+
+    # 2. Uncommitted Batch Manifest + batch_items_metadata.json mode
+    if eff_batch_name or target == "batch":
+        b_dir = eff_batches_dir / eff_batch_name
+        man_p = b_dir / "Batch_Inventory_Manifest.csv"
+        if not eff_batch_name or not man_p.is_file():
+            return {"ok": False, "success": False, "error": f"Batch manifest not found: {eff_batch_name}", "results": [], "updated_skus": [], "deduped_queries": 0, "total_cards": 0}
+        df_man = pd.read_csv(man_p, dtype=str, keep_default_na=False)
+        meta_p = b_dir / "batch_items_metadata.json"
+        items_meta: dict[str, dict] = {}
+        if meta_p.is_file():
+            try:
+                raw_m = json.loads(meta_p.read_text(encoding="utf-8-sig"))
+                if isinstance(raw_m, dict):
+                    items_meta = {str(k).strip(): dict(v) for k, v in raw_m.items() if isinstance(v, dict)}
+            except Exception:
+                items_meta = {}
+
+        # Expand req_skus across Stack_ID when apply_to_stack is enabled and rip_status or SKU pricing was requested
+        if req_skus and apply_to_stack and "SKU" in df_man.columns and "Stack_ID" in df_man.columns:
+            touched_stacks = {
+                str(r.get("Stack_ID") or "").strip()
+                for _, r in df_man.iterrows()
+                if str(r.get("SKU") or "").strip() in req_skus and str(r.get("Stack_ID") or "").strip()
+            }
+            if touched_stacks:
+                for _, r in df_man.iterrows():
+                    if str(r.get("Stack_ID") or "").strip() in touched_stacks:
+                        sk_s = str(r.get("SKU") or "").strip()
+                        if sk_s:
+                            req_skus.add(sk_s)
+
+        selected_indices: list[int] = []
+        selected_cards: list[dict] = []
+        for idx_r, row_s in df_man.iterrows():
+            r_dict = row_s.to_dict()
+            sk_s = str(r_dict.get("SKU") or "").strip()
+            if sk_s and sk_s in items_meta:
+                for mk, mv in items_meta[sk_s].items():
+                    if mv is not None and mk not in r_dict:
+                        r_dict[mk] = mv
+                    elif mk in VALUATION_EXTENDED_META_KEYS and mv is not None:
+                        r_dict[mk] = mv
+            if req_skus and sk_s not in req_skus:
+                continue
+            if set_filter and str(r_dict.get("Set") or "").strip().lower() != set_filter.strip().lower():
+                continue
+            if unvalued_only:
+                cur_raw = _safe_pos_float(r_dict.get("Raw_Price"))
+                if cur_raw is not None:
+                    continue
+            if rip_status:
+                r_dict = apply_rip_status_to_card_dict(r_dict, rip_status)
+            selected_indices.append(int(idx_r))
+            selected_cards.append(r_dict)
+
+        if not selected_cards:
+            return {"ok": True, "success": True, "batch_name": eff_batch_name, "results": [], "updated_skus": [], "deduped_queries": 0, "total_cards": 0, "summary": {}}
+
+        if len(selected_cards) == 1:
+            one_res = price_single_card(
+                selected_cards[0],
+                force_refresh=force_refresh,
+                offline_only=offline_only,
+                transport=transport,
+                db_path=db_path,
+            )
+            priced_list, summary_d = [dict(one_res or {})], {"unique_stacks": 1, "network_lookups": 0 if (one_res or {}).get("cache_hit") else 1}
+            if progress_cb:
+                progress_cb(1, 1, f"Priced {selected_cards[0].get('Player', '')}")
+        else:
+            b_res = price_card_batch(
+                selected_cards,
+                force_refresh=force_refresh,
+                offline_only=offline_only,
+                progress_cb=progress_cb,
+                transport=transport,
+                db_path=db_path,
+            )
+            priced_list, summary_d = _extract_batch_priced_items(b_res, len(selected_cards))
+
+        deduped_q = int(summary_d.get("unique_stacks") or 1)
+        if log_cb:
+            log_cb(f"💵 Priced {len(selected_cards)} card(s) in batch '{eff_batch_name}' ({deduped_q} unique stack/card queries).")
+
+        updated_skus: list[str] = []
+        final_results: list[dict] = []
+        csv_updates_by_idx: dict[int, dict[str, str]] = {}
+        meta_updates_by_sku: dict[str, dict] = {}
+
+        for idx_c, (r_idx, c_item) in enumerate(zip(selected_indices, selected_cards)):
+            raw_pr = priced_list[idx_c] if idx_c < len(priced_list) else {}
+            csv_u, ext_u = normalize_priced_card_fields(c_item, raw_pr)
+            sk_s = str(c_item.get("SKU") or "").strip()
+            csv_updates_by_idx[r_idx] = csv_u
+            if sk_s:
+                updated_skus.append(sk_s)
+                meta_updates_by_sku[sk_s] = ext_u
+            final_results.append({**c_item, **raw_pr, **csv_u, **ext_u, "_BatchName": eff_batch_name})
+
+        if persist:
+            flush_lock = b_dir / ".manifest_flush.lock"
+            with interprocess_file_lock(flush_lock):
+                fresh_man = pd.read_csv(man_p, dtype=str, keep_default_na=False)
+                sku_to_fidx = {
+                    str(r.get("SKU") or "").strip(): i
+                    for i, r in fresh_man.iterrows()
+                    if str(r.get("SKU") or "").strip()
+                }
+                for r_idx, c_item in zip(selected_indices, selected_cards):
+                    sk_s = str(c_item.get("SKU") or "").strip()
+                    f_i = sku_to_fidx.get(sk_s, r_idx if r_idx < len(fresh_man) else None)
+                    if f_i is None:
+                        continue
+                    for col_k, col_v in csv_updates_by_idx.get(r_idx, {}).items():
+                        if col_k not in fresh_man.columns:
+                            fresh_man[col_k] = ""
+                        fresh_man.at[f_i, col_k] = str(col_v)
+                atomic_write_text(man_p, fresh_man.to_csv(index=False), encoding="utf-8-sig")
+
+                fresh_meta: dict[str, dict] = {}
+                if meta_p.is_file():
+                    try:
+                        rm2 = json.loads(meta_p.read_text(encoding="utf-8-sig"))
+                        if isinstance(rm2, dict):
+                            fresh_meta = {str(k).strip(): dict(v) for k, v in rm2.items() if isinstance(v, dict)}
+                    except Exception:
+                        fresh_meta = {}
+                for sk_s, ext_u in meta_updates_by_sku.items():
+                    cur_m = dict(fresh_meta.get(sk_s) or {})
+                    cur_m.update(ext_u)
+                    fresh_meta[sk_s] = cur_m
+                atomic_write_text(meta_p, json.dumps(fresh_meta, indent=2, ensure_ascii=False), encoding="utf-8")
+
+        return {
+            "ok": True,
+            "success": True,
+            "batch_name": eff_batch_name,
+            "results": final_results,
+            "updated_skus": updated_skus,
+            "deduped_queries": deduped_q,
+            "unique_stacks": deduped_q,
+            "network_lookups": int(summary_d.get("network_lookups", deduped_q)),
+            "total_cards": len(selected_cards),
+            "summary": summary_d,
+        }
+
+    # 3. Committed Inventory.csv + inventory_valuation_meta.json mode
+    if inventory_file is not None and Path(inventory_file).exists():
+        inv_df = pd.read_csv(inventory_file, dtype=str, keep_default_na=False)
+    else:
+        inv_df = load_inventory_df()
+
+    if inv_df is None or inv_df.empty:
+        return {"ok": True, "success": True, "results": [], "updated_skus": [], "deduped_queries": 0, "total_cards": 0, "summary": {}}
+
+    orig_inv_df = inv_df.copy()
+    existing_inv_meta = load_inventory_valuation_meta(meta_sidecar_path)
+
+    # Expand across identical stack siblings in Inventory when apply_to_stack is True and specific SKUs were targeted
+    if req_skus and apply_to_stack and "SKU" in inv_df.columns:
+        seed_keys = set()
+        for _, r in inv_df.iterrows():
+            sk_s = str(r.get("SKU") or "").strip()
+            if sk_s in req_skus:
+                rd = r.to_dict()
+                if sk_s in existing_inv_meta:
+                    rd.update(existing_inv_meta[sk_s])
+                seed_keys.add(_build_valuation_dedup_key(rd, is_batch=False))
+        if seed_keys:
+            for _, r in inv_df.iterrows():
+                if str(r.get("Status") or "").strip().lower() == "sold":
+                    continue
+                sk_s = str(r.get("SKU") or "").strip()
+                rd = r.to_dict()
+                if sk_s in existing_inv_meta:
+                    rd.update(existing_inv_meta[sk_s])
+                if _build_valuation_dedup_key(rd, is_batch=False) in seed_keys and sk_s:
+                    req_skus.add(sk_s)
+
+    selected_indices = []
+    selected_cards = []
+    for idx_r, row_s in inv_df.iterrows():
+        r_dict = row_s.to_dict()
+        sk_s = str(r_dict.get("SKU") or "").strip()
+        if str(r_dict.get("Status") or "").strip().lower() == "sold" and sk_s not in req_skus:
+            continue
+        if sk_s in existing_inv_meta:
+            for mk, mv in existing_inv_meta[sk_s].items():
+                if mv is not None:
+                    r_dict[mk] = mv
+        if req_skus and sk_s not in req_skus:
+            continue
+        if set_filter and str(r_dict.get("Set") or "").strip().lower() != set_filter.strip().lower():
+            continue
+        if unvalued_only:
+            cur_raw = _safe_pos_float(r_dict.get("Raw_Price"))
+            if cur_raw is not None:
+                continue
+        if rip_status:
+            r_dict = apply_rip_status_to_card_dict(r_dict, rip_status)
+        selected_indices.append(int(idx_r))
+        selected_cards.append(r_dict)
+
+    if not selected_cards:
+        return {"ok": True, "success": True, "results": [], "updated_skus": [], "deduped_queries": 0, "total_cards": 0, "summary": {}}
+
+    if len(selected_cards) == 1:
+        one_res = price_single_card(
+            selected_cards[0],
+            force_refresh=force_refresh,
+            offline_only=offline_only,
+            transport=transport,
+            db_path=db_path,
+        )
+        priced_list, summary_d = [dict(one_res or {})], {"unique_stacks": 1, "network_lookups": 0 if (one_res or {}).get("cache_hit") else 1}
+        if progress_cb:
+            progress_cb(1, 1, f"Priced {selected_cards[0].get('Player', '')}")
+    else:
+        b_res = price_card_batch(
+            selected_cards,
+            force_refresh=force_refresh,
+            offline_only=offline_only,
+            progress_cb=progress_cb,
+            transport=transport,
+            db_path=db_path,
+        )
+        priced_list, summary_d = _extract_batch_priced_items(b_res, len(selected_cards))
+
+    deduped_q = int(summary_d.get("unique_stacks") or 1)
+    if log_cb:
+        log_cb(f"💵 Priced {len(selected_cards):,} inventory SKU(s) via {deduped_q:,} stack-deduplicated comp query/queries.")
+
+    updated_skus = []
+    final_results = []
+    meta_updates_by_sku = {}
+    upd_df = inv_df.copy()
+
+    for idx_c, (r_idx, c_item) in enumerate(zip(selected_indices, selected_cards)):
+        raw_pr = priced_list[idx_c] if idx_c < len(priced_list) else {}
+        csv_u, ext_u = normalize_priced_card_fields(c_item, raw_pr)
+        sk_s = str(c_item.get("SKU") or "").strip()
+        for col_k, col_v in csv_u.items():
+            if col_k not in upd_df.columns:
+                upd_df[col_k] = ""
+            upd_df.at[r_idx, col_k] = str(col_v)
+        if sk_s:
+            updated_skus.append(sk_s)
+            meta_updates_by_sku[sk_s] = ext_u
+        final_results.append({**c_item, **raw_pr, **csv_u, **ext_u})
+
+    if persist:
+        if inventory_file is not None:
+            lock_inv = Path(inventory_file).with_suffix(".csv.lock")
+            with interprocess_file_lock(lock_inv):
+                atomic_write_text(Path(inventory_file), upd_df.to_csv(index=False), encoding="utf-8-sig")
+        else:
+            merge_inventory_updates_by_sku(upd_df.loc[selected_indices], baseline_df=orig_inv_df.loc[selected_indices])
+        upsert_inventory_valuation_meta(meta_updates_by_sku, meta_sidecar_path)
+
+    return {
+        "ok": True,
+        "success": True,
+        "results": final_results,
+        "updated_skus": updated_skus,
+        "deduped_queries": deduped_q,
+        "unique_stacks": deduped_q,
+        "network_lookups": int(summary_d.get("network_lookups", deduped_q)),
+        "total_cards": len(selected_cards),
+        "summary": summary_d,
+    }
+
+
 def run_background_job_from_file(payload_path: Path):
+    _ensure_secret_redaction_installed()
     try:
         if hasattr(sys.stdout, "reconfigure"):
             sys.stdout.reconfigure(line_buffering=True)
@@ -5095,34 +5851,52 @@ def run_background_job_from_file(payload_path: Path):
                 era_mode="pre_1952_vintage" if eff_vintage else str(payload.get("era_mode") or "modern"),
                 vintage_pre_1952=eff_vintage,
             )
-        elif job_type == "refresh_market_valuations":
-            inv_df = load_inventory_df()
-            orig_inv_df = inv_df.copy()
-            unvalued_only = bool(payload.get("unvalued_only", False))
+        elif job_type in ("price_cards", "refresh_market_valuations"):
+            unvalued_only = bool(payload.get("unvalued_only", False)) or str(payload.get("scope") or "").strip().lower() == "unvalued_only"
             force_refresh = bool(payload.get("force_refresh", False))
+            offline_only = bool(payload.get("offline_only", False)) or (
+                "fetch_live_web_comps" in payload and not bool(payload.get("fetch_live_web_comps"))
+            )
             set_filter = str(payload.get("set_filter") or payload.get("set_name") or "").strip()
-            stale_days_raw = payload.get("stale_days")
-            stale_days = int(stale_days_raw) if stale_days_raw not in (None, "") else None
-            _worker_log_cb(
-                f"💰 Starting Market Valuation & Grading Tiers Refresh across {len(inv_df):,} inventory SKU(s) "
-                f"(live_comps={bool(payload.get('fetch_live_web_comps', True))}, tiers={bool(payload.get('refresh_grading_tiers', True))}, "
-                f"unvalued_only={unvalued_only}, force_refresh={force_refresh}, set_filter={set_filter or 'ALL'}, stale_days={stale_days})..."
+            b_name_val = str(payload.get("batch_name") or payload.get("batchName") or "").strip()
+            raw_skus_val = payload.get("skus") if isinstance(payload.get("skus"), list) else (
+                [payload["sku"]] if payload.get("sku") else None
             )
-            updated_inv, new_alerts, val_summary = refresh_inventory_market_valuations(
-                inv_df,
-                fetch_live_web_comps=bool(payload.get("fetch_live_web_comps", True)),
-                refresh_grading_tiers=bool(payload.get("refresh_grading_tiers", True)),
-                progress_callback=lambda c_i, t_i, msg: _worker_log_cb(f"[{c_i}/{t_i}] {msg}"),
+            skus_val = [str(s).strip() for s in (raw_skus_val or []) if str(s or "").strip()] or None
+            rip_status_ovr = str(payload.get("rip_status") or payload.get("Rip_Status") or "").strip() or None
+            apply_stack_val = bool(payload.get("apply_to_stack", True))
+
+            if bool(payload.get("refresh_grading_tiers", False)) and not offline_only:
+                try:
+                    refresh_dugout_vault_grading_tiers()
+                except Exception:
+                    pass
+
+            def _on_price_progress(c_i: int, t_i: int, msg: str = ""):
+                cp_tracker["done"] = int(c_i)
+                cp_tracker["total"] = max(1, int(t_i))
+                if msg:
+                    cp_tracker["current_item"] = str(msg)
+                    _worker_log_cb(f"[{c_i}/{t_i}] {msg}")
+                _wait_if_paused_or_raise_stop()
+
+            wf_res = execute_valuation_pricing_workflow(
+                target="batch" if b_name_val else str(payload.get("target") or "inventory"),
+                batch_name=b_name_val,
+                skus=skus_val,
                 unvalued_only=unvalued_only,
-                force_refresh=force_refresh,
                 set_filter=set_filter,
-                stale_days=stale_days,
+                force_refresh=force_refresh,
+                offline_only=offline_only,
+                rip_status=rip_status_ovr,
+                apply_to_stack=apply_stack_val,
+                progress_cb=_on_price_progress,
+                log_cb=_worker_log_cb,
             )
-            updated_inv = merge_inventory_updates_by_sku(updated_inv, baseline_df=orig_inv_df)
             _worker_log_cb(
-                f"✅ Saved updated valuations for {len(updated_inv):,} cards | "
-                f"Raw=${val_summary.get('Total_Raw_Value', 0):,.2f} | Optimal EV=${val_summary.get('Total_Optimal_EV', 0):,.2f} | "
-                f"New Alerts: {len(new_alerts)}"
+                f"✅ Valuation complete ({job_type}): priced {wf_res.get('total_cards', 0):,} card(s) "
+                f"via {wf_res.get('deduped_queries', 0):,} stack-deduplicated comp query/queries | "
+                f"Updated SKUs: {len(wf_res.get('updated_skus') or []):,}"
             )
         elif job_type == "batch_generate_listings":
             inv_df = load_inventory_df()
@@ -5446,17 +6220,14 @@ def main():
         crawl_tcdb_master_set_directory()
         return
     if args.auto_market:
-        inv_df = load_inventory_df()
-        updated_inv, _, _ = refresh_inventory_market_valuations(
-            inv_df,
-            fetch_live_web_comps=True,
-            refresh_grading_tiers=True,
+        execute_valuation_pricing_workflow(
+            target="inventory",
             unvalued_only=bool(args.unvalued_only),
             force_refresh=bool(args.force_refresh),
             set_filter=str(args.set_filter or "").strip(),
-            stale_days=args.stale_days,
+            offline_only=False,
+            log_cb=lambda m: print(f"[Valuation] {m}"),
         )
-        save_inventory_df(updated_inv)
         return
     if args.process_scans:
         discovered = discover_incoming_scan_batches()

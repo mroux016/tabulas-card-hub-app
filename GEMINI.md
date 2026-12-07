@@ -34,3 +34,9 @@ Follow these rules strictly on every task in this workspace (`C:\Tabulas Card Hu
 1. Run `python -m py_compile` on every modified `.py` file.
 2. If `App.jsx` or `launch_tabulas_hub.py` was modified, start `launch_tabulas_hub.py --browser`, verify `http://localhost:5000` loads cleanly with zero Babel/JS/React console errors in the browser subagent, and stop the test server cleanly afterward.
 3. Keep changes surgical, preserve existing user features/themes/layouts, and clearly summarize every modified file so the user can review `git diff` and commit.
+
+## 5. Security, DPAPI Private Key Vault & Zero-Leakage Guardrails (`v0.29+`)
+- **NEVER** hardcode, print, log, commit, or echo raw API keys (`CARDSIGHT_API_KEY`, `GEMINI_API_KEY`, `EBAY_CLIENT_ID`, `EBAY_CLIENT_SECRET`, `CARDHEDGE_API_KEY`) or Mobile Bearer tokens (`tch_mob_*`) into chat context, terminal stdout, JSON responses, or log files.
+- **NEVER** query or dump live Windows Credential Manager (`TabulasCardHub:*` via `cmdkey`, PowerShell, or `Win32CredBackend`) or `Data/Settings/mobile_devices.json` into agent context.
+- **Strict `SecretValue` Usage (`Core/secret_vault.py`):** All secrets loaded via `get_secret()` are wrapped in `SecretValue` (`str`/`repr` == `"[REDACTED_SECRET]"`). **NEVER** call `.reveal()` inside `print()`, `logging.*`, f-strings written to logs/UI, exception messages, or return payloads — call `.reveal()` **strictly** inside outbound HTTP authentication header construction (`Authorization` / `x-goog-api-key`).
+- **Pytest Isolation:** Every test touching secrets or valuation caches **MUST** set `TABULAS_TEST_VAULT_DIR` inside `%TEMP%` / `tmp_path` so live OS credentials and live `C:\Tabulas Card Hub` files are never read or mutated.
