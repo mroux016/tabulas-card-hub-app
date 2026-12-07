@@ -1845,6 +1845,8 @@ def check_github_release(
     tag_name = str(selected.get("tag_name") or "").strip()
     latest_ver = tag_name.lstrip("vV")
     clean_current = str(current_version or "").strip().lstrip("vV")
+    if not clean_current or clean_current == "0.0.0":
+        clean_current = _resolve_live_app_version()
 
     assets = selected.get("assets") or []
     zip_asset: Optional[dict] = None
@@ -2193,7 +2195,10 @@ def _parse_sha256sums(sums_text: str, target_asset_name: str = "") -> str:
 def _create_pre_update_backup_zip(app_root: Path, backup_dir: Path, current_version: str) -> Path:
     backup_dir.mkdir(parents=True, exist_ok=True)
     ts = datetime.now().strftime("%Y%m%d_%H%M%S")
-    clean_v = re.sub(r"[^0-9A-Za-z._-]+", "_", str(current_version or "unknown").lstrip("vV"))
+    raw_v = str(current_version or "").strip().lstrip("vV")
+    if not raw_v or raw_v == "0.0.0":
+        raw_v = _resolve_live_app_version()
+    clean_v = re.sub(r"[^0-9A-Za-z._-]+", "_", raw_v)
     backup_path = backup_dir / f"pre_update_v{clean_v}_{ts}.zip"
     skip_dirs = {
         ".git",
@@ -2245,10 +2250,40 @@ def apply_github_release_update(
     cache_dir: Optional[Path] = None,
     registry_path: Optional[Path] = None,
     timeout: float = 60.0,
+    allow_downgrade: bool = False,
 ) -> dict:
     """
     Safely downloads, verifies (SHA-256 + zip-slip check), backs up, and extracts a GitHub Release zip.
+    Enforces a strict semver downgrade guard against live `Core.app_version.APP_VERSION` so older or
+    identical GitHub release tags can never overwrite a newer running installation.
     """
+    # Strict local version resolution + semver downgrade guard BEFORE any download or disk mutation
+    live_app_ver = _resolve_live_app_version()
+    req_cur_ver = str(release_info.get("current_version") or "").strip().lstrip("vV")
+    if req_cur_ver and req_cur_ver != "0.0.0" and is_newer_release_version(req_cur_ver, live_app_ver):
+        effective_cur_ver = req_cur_ver
+    else:
+        effective_cur_ver = live_app_ver
+
+    cand_ver = str(release_info.get("latest_version") or release_info.get("tag_name") or "").strip().lstrip("vV")
+    if not allow_downgrade and cand_ver and not is_newer_release_version(cand_ver, effective_cur_ver):
+        msg = (
+            f"Blocked downgrade/same-version GitHub release: candidate v{cand_ver} "
+            f"is <= running version v{effective_cur_ver}."
+        )
+        _log_updater_event(f"[DOWNGRADE_BLOCKED] {msg}")
+        return {
+            "success": False,
+            "aborted": True,
+            "reason": "downgrade_blocked",
+            "error": msg,
+            "message": msg,
+            "current_version": effective_cur_ver,
+            "candidate_version": cand_ver,
+            "restart_required": False,
+            "requirements_changed": False,
+        }
+
     checker = busy_checker or is_worker_pool_busy
     busy_res = checker()
     if isinstance(busy_res, tuple):
@@ -2345,7 +2380,10 @@ def apply_github_release_update(
                             reg_data = parsed_reg
                     except Exception:
                         reg_data = {}
-                cur_ver = str(reg_data.get("current_release_version") or release_info.get("current_version") or "0.0.0").lstrip("vV")
+                reg_ver = str(reg_data.get("current_release_version") or "").strip().lstrip("vV")
+                cur_ver = effective_cur_ver
+                if reg_ver and reg_ver != "0.0.0" and is_newer_release_version(reg_ver, cur_ver):
+                    cur_ver = reg_ver
 
                 req_file = app_root_p / "requirements.txt"
                 req_sha_before = hashlib.sha256(req_file.read_bytes()).hexdigest() if req_file.exists() else ""

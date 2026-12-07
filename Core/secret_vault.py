@@ -670,13 +670,14 @@ def migrate_legacy_plaintext_keys(base_dir: Optional[Path] = None) -> dict[str, 
             candidate_files.append(p)
 
     if root.exists():
-        for top_json in sorted(root.glob("*.json")):
-            _collect_json(top_json)
-        for sub_name in ("Data", "Cache", "Inventory"):
-            sub_dir = root / sub_name
-            if sub_dir.exists() and sub_dir.is_dir():
-                for jf in sorted(sub_dir.rglob("*.json")):
-                    _collect_json(jf)
+        # Strictly scan explicit root/settings config files ONLY (`config.json`, `.env`,
+        # `Data/Settings/*.json`) — NEVER recursive `rglob`/`os.walk` over `Cache`, `Logs`,
+        # `.git`, or worktrees.
+        _collect_json(root / "config.json")
+        settings_dir = root / "Data" / "Settings"
+        if settings_dir.exists() and settings_dir.is_dir():
+            for jf in sorted(settings_dir.glob("*.json")):
+                _collect_json(jf)
 
     migrated_keys: list[str] = []
     scrubbed_files: list[str] = []
@@ -696,6 +697,48 @@ def migrate_legacy_plaintext_keys(base_dir: Optional[Path] = None) -> dict[str, 
                     migrated_keys.append(canon_key)
             _cfg.atomic_write_text(jf, json.dumps(parsed, indent=2))
             scrubbed_files.append(str(jf))
+
+    # Also support explicit root `.env` plaintext key scrubbing
+    env_file = root / ".env"
+    if env_file.is_file():
+        try:
+            env_lines = env_file.read_text(encoding="utf-8", errors="replace").splitlines()
+            new_lines: list[str] = []
+            env_mutated = False
+            for line in env_lines:
+                stripped = line.strip()
+                if not stripped or stripped.startswith("#") or "=" not in line:
+                    new_lines.append(line)
+                    continue
+                k_raw, v_raw = line.split("=", 1)
+                k_clean = k_raw.strip()
+                k_up = k_clean.upper()
+                if k_up in (
+                    "CARDSIGHT_API_KEY",
+                    "GEMINI_API_KEY",
+                    "EBAY_CLIENT_ID",
+                    "EBAY_CLIENT_SECRET",
+                    "CARDHEDGE_API_KEY",
+                    "CARDHEDGER_API_KEY",
+                ):
+                    canon_k = "CARDHEDGE_API_KEY" if k_up == "CARDHEDGER_API_KEY" else k_up
+                else:
+                    canon_k = _LEGACY_JSON_KEY_MAP.get(k_clean.lower())
+                val_clean = v_raw.strip().strip('"').strip("'")
+                if canon_k and val_clean and val_clean != REDACTED_PLACEHOLDER and not val_clean.startswith("••••"):
+                    register_secret_for_redaction(val_clean)
+                    set_secret(canon_k, val_clean)
+                    if canon_k not in migrated_keys:
+                        migrated_keys.append(canon_k)
+                    new_lines.append(f"{k_clean}=")
+                    env_mutated = True
+                else:
+                    new_lines.append(line)
+            if env_mutated:
+                _cfg.atomic_write_text(env_file, "\n".join(new_lines) + "\n")
+                scrubbed_files.append(str(env_file))
+        except Exception:
+            pass
 
     return {
         "migrated_keys": migrated_keys,

@@ -68,6 +68,7 @@ MAX_ITEM_ATTEMPTS = 3
 
 _DB_INIT_LOCK = threading.RLock()
 _INITIALIZED_DB_PATHS: set[str] = set()
+_SCHEMA_MIGRATED_DB_MTIMES: dict[str, int] = {}
 
 _STAGING_LOCK = threading.RLock()
 _ACTIVE_SESSIONS_BY_DB: dict[str, OrderedDict[str, dict[str, Any]]] = defaultdict(OrderedDict)
@@ -721,14 +722,32 @@ def _open_queue_db(db_path: Optional[Path | str] = None, *, ensure_schema: bool 
     existed_before = eff_path.is_file()
     eff_path.parent.mkdir(parents=True, exist_ok=True)
     key = str(eff_path.resolve()).lower() if existed_before else str(eff_path).lower()
+    cur_mtime_ns = 0
+    if existed_before:
+        try:
+            cur_mtime_ns = int(eff_path.stat().st_mtime_ns)
+        except OSError:
+            cur_mtime_ns = 0
 
     conn = sqlite3.connect(str(eff_path), timeout=15.0, isolation_level=None)
     conn.row_factory = sqlite3.Row
     try:
         _configure_sqlite_pragmas(conn)
-        # Always run idempotent v0.28 column migration on first open of any pre-existing DB file
-        # even when a helper passes `ensure_schema=False`, preventing `no such column` crashes.
-        should_migrate = bool(ensure_schema or (existed_before and key not in _INITIALIZED_DB_PATHS))
+        # Fast-path: cache (db_path, mtime_ns) schema-migrated state in process memory so
+        # repeated opens / polls NEVER re-run `_ensure_v28_scan_queue_schema` ALTER TABLE /
+        # CREATE INDEX checks when the DB file is already migrated.
+        already_migrated_for_mtime = (
+            existed_before
+            and key in _INITIALIZED_DB_PATHS
+            and cur_mtime_ns > 0
+            and _SCHEMA_MIGRATED_DB_MTIMES.get(key) == cur_mtime_ns
+        )
+        if not ensure_schema and existed_before and key in _INITIALIZED_DB_PATHS:
+            should_migrate = False
+        elif already_migrated_for_mtime:
+            should_migrate = False
+        else:
+            should_migrate = bool(ensure_schema or (existed_before and key not in _INITIALIZED_DB_PATHS))
         if should_migrate:
             with _DB_INIT_LOCK:
                 key_resolved = str(eff_path.resolve()).lower() if eff_path.exists() else key
@@ -743,6 +762,10 @@ def _open_queue_db(db_path: Optional[Path | str] = None, *, ensure_schema: bool 
                 _configure_sqlite_pragmas(conn)
                 if chk is not None or ensure_schema:
                     _INITIALIZED_DB_PATHS.add(key_resolved)
+                    try:
+                        _SCHEMA_MIGRATED_DB_MTIMES[key_resolved] = int(eff_path.stat().st_mtime_ns)
+                    except OSError:
+                        pass
     except Exception:
         conn.close()
         raise
@@ -4015,9 +4038,14 @@ _LANE_PEEK_CACHE: dict[str, tuple[int, int, dict[str, Any]]] = {}
 
 
 def _open_readonly_queue_db(eff_path: Path) -> sqlite3.Connection:
-    conn = sqlite3.connect(str(eff_path), timeout=5.0, isolation_level=None)
+    try:
+        uri_str = eff_path.resolve().as_uri() + "?mode=ro"
+        conn = sqlite3.connect(uri_str, uri=True, timeout=1.5, isolation_level=None)
+    except Exception:
+        conn = sqlite3.connect(str(eff_path), timeout=1.5, isolation_level=None)
     conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA busy_timeout=5000;")
+    conn.execute("PRAGMA query_only=ON;")
+    conn.execute("PRAGMA busy_timeout=1500;")
     return conn
 
 

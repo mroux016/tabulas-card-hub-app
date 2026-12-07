@@ -2883,7 +2883,12 @@ def _get_live_lanes_and_logs() -> dict:
     bg_tasks: list[dict] = []
     try:
         from Core.maintenance_scheduler import get_active_background_tasks
-        for bt in get_active_background_tasks(include_recent_seconds=12.0):
+        raw_bg = _run_lanes_probe_bounded(
+            "bg_tasks",
+            lambda: get_active_background_tasks(include_recent_seconds=12.0),
+            [],
+        )
+        for bt in (raw_bg or []):
             if isinstance(bt, dict):
                 bcp = dict(bt)
                 bcp["is_background"] = True
@@ -2933,9 +2938,13 @@ def _get_live_lanes_and_logs() -> dict:
     active_processes: list[dict] = []
     try:
         import cli
-        all_states = cli.get_all_lanes_state()
+        all_states = _run_lanes_probe_bounded("all_lanes_state", cli.get_all_lanes_state, {}) or {}
         safe_states = {}
-        logs_by_lane = {lk: cli.get_active_job_logs(max_lines=500, lane=lk) for lk in cli.PROCESS_LANES.keys()}
+        logs_by_lane = _run_lanes_probe_bounded(
+            "lane_logs",
+            lambda: {lk: cli.get_active_job_logs(max_lines=500, lane=lk) for lk in cli.PROCESS_LANES.keys()},
+            {},
+        ) or {}
         for lk, st_obj in all_states.items():
             clean_st = {k: v for k, v in st_obj.items() if k != "parallel_workers"}
             clean_st["is_paused"] = (clean_st.get("status") == "PAUSED")
@@ -3073,14 +3082,14 @@ def _get_live_lanes_and_logs() -> dict:
         resumable_cps: list[dict] = []
         try:
             from Core.job_checkpoints import list_resumable_checkpoints
-            resumable_cps = list_resumable_checkpoints()
+            resumable_cps = _run_lanes_probe_bounded("checkpoints", list_resumable_checkpoints, []) or []
         except Exception:
             resumable_cps = []
 
         active_q_summary: dict = {}
         try:
             from Core.global_scan_queue import get_active_queue_summary
-            active_q_summary = get_active_queue_summary()
+            active_q_summary = _run_lanes_probe_bounded("queue_summary", get_active_queue_summary, {}) or {}
         except Exception:
             active_q_summary = {}
 
@@ -3112,6 +3121,157 @@ def _get_live_lanes_and_logs() -> dict:
             "cloudflare_alert": cloudflare_alert,
             "error": str(e),
         }
+
+
+_LANES_PROBE_TIMEOUT_SEC = 1.5
+_LANES_REFRESH_INTERVAL_SEC = 0.5
+_LANES_SNAPSHOT_PAIR: Optional[tuple[str, dict]] = None
+_LANES_SNAPSHOT_UPDATED_AT: float = 0.0
+_LANES_REFRESH_THREAD: Optional[threading.Thread] = None
+_LANES_REFRESH_STOP = threading.Event()
+_LANES_REFRESH_WAKE = threading.Event()
+_LANES_REFRESH_START_LOCK = threading.Lock()
+_LANES_PROBE_LOCK = threading.Lock()
+_LANES_PROBE_INFLIGHT: dict[str, threading.Thread] = {}
+_LANES_PROBE_CACHE: dict[str, Any] = {}
+
+
+def _run_lanes_probe_bounded(probe_key: str, fn, fallback: Any, timeout_sec: float = _LANES_PROBE_TIMEOUT_SEC) -> Any:
+    """
+    Runs a potentially slow backend probe (`cli.get_all_lanes_state`, SQLite queue summary,
+    checkpoint scan, log tailing) on a bounded helper thread with a hard `<=1.5s` timeout.
+    Never spawns duplicate concurrent threads for the same `probe_key`; if a prior probe is
+    still stuck, immediately returns the last known good value (or `fallback`).
+    """
+    done_ev = threading.Event()
+    box: dict[str, Any] = {}
+
+    with _LANES_PROBE_LOCK:
+        existing = _LANES_PROBE_INFLIGHT.get(probe_key)
+        if existing is not None and existing.is_alive():
+            return _LANES_PROBE_CACHE.get(probe_key, fallback)
+
+        def _runner():
+            try:
+                val = fn()
+                box["value"] = val
+                with _LANES_PROBE_LOCK:
+                    _LANES_PROBE_CACHE[probe_key] = val
+            except Exception:
+                pass
+            finally:
+                with _LANES_PROBE_LOCK:
+                    if _LANES_PROBE_INFLIGHT.get(probe_key) is threading.current_thread():
+                        _LANES_PROBE_INFLIGHT.pop(probe_key, None)
+                done_ev.set()
+
+        th = threading.Thread(target=_runner, name=f"lanes-probe-{probe_key}", daemon=True)
+        _LANES_PROBE_INFLIGHT[probe_key] = th
+        th.start()
+
+    if done_ev.wait(timeout=max(0.05, float(timeout_sec))) and "value" in box:
+        return box["value"]
+    with _LANES_PROBE_LOCK:
+        return _LANES_PROBE_CACHE.get(probe_key, fallback)
+
+
+def _build_empty_lanes_snapshot() -> dict:
+    return {
+        "lanes": {},
+        "logs": {},
+        "inline_tasks": [],
+        "background_tasks": [],
+        "active_processes": [],
+        "resumable_checkpoints": [],
+        "cloudflare_alert": {
+            "needed": False,
+            "ts": 0.0,
+            "alert_id": "",
+            "reason": "",
+            "proxy_profile": "",
+            "lane": "",
+        },
+        "active_queue_summary": {},
+        "runLogFiles": [],
+        "revision": "ln-0-init",
+    }
+
+
+def _collect_live_lanes_snapshot_once() -> tuple[str, dict]:
+    """
+    Executes on the single background daemon thread (`_lanes_snapshot_refresher_loop`).
+    Every heavy probe is bounded to `<=1.5s` so the refresher itself can never wedge,
+    and writes an immutable `(rev, payload)` pair to `_LANES_SNAPSHOT_PAIR` for `<10ms`
+    lock-free RAM reads by `GET /api/lanes`.
+    """
+    global _LANES_SNAPSHOT_PAIR, _LANES_SNAPSHOT_UPDATED_AT
+    rev_l = _run_lanes_probe_bounded("revision", _compute_lanes_revision, f"ln-{int(time.time())}")
+    data = _run_lanes_probe_bounded("payload", _get_live_lanes_and_logs, None)
+    if not isinstance(data, dict):
+        prev = _LANES_SNAPSHOT_PAIR
+        if prev is not None:
+            return prev
+        data = _build_empty_lanes_snapshot()
+    else:
+        data = dict(data)
+        data["revision"] = str(rev_l)
+    pair = (str(rev_l), data)
+    _LANES_SNAPSHOT_PAIR = pair
+    _LANES_SNAPSHOT_UPDATED_AT = time.time()
+    return pair
+
+
+def _lanes_snapshot_refresher_loop() -> None:
+    while not _LANES_REFRESH_STOP.is_set():
+        try:
+            _collect_live_lanes_snapshot_once()
+        except Exception:
+            pass
+        _LANES_REFRESH_WAKE.wait(timeout=_LANES_REFRESH_INTERVAL_SEC)
+        _LANES_REFRESH_WAKE.clear()
+
+
+def _ensure_lanes_snapshot_refresher_started() -> None:
+    global _LANES_REFRESH_THREAD
+    th = _LANES_REFRESH_THREAD
+    if th is not None and th.is_alive():
+        return
+    with _LANES_REFRESH_START_LOCK:
+        th = _LANES_REFRESH_THREAD
+        if th is not None and th.is_alive():
+            return
+        _LANES_REFRESH_STOP.clear()
+        th = threading.Thread(
+            target=_lanes_snapshot_refresher_loop,
+            name="tabulas-lanes-snapshot-refresher",
+            daemon=True,
+        )
+        _LANES_REFRESH_THREAD = th
+        th.start()
+
+
+def wake_lanes_snapshot_refresher() -> None:
+    _ensure_lanes_snapshot_refresher_started()
+    _LANES_REFRESH_WAKE.set()
+
+
+def stop_lanes_snapshot_refresher() -> None:
+    _LANES_REFRESH_STOP.set()
+    _LANES_REFRESH_WAKE.set()
+
+
+def get_cached_lanes_snapshot() -> tuple[str, dict]:
+    """
+    Strictly lock-free `<1ms` RAM read used by `GET /api/lanes`.
+    NEVER performs disk I/O, SQLite opens, subprocess calls, or blocking locks on the HTTP thread.
+    """
+    _ensure_lanes_snapshot_refresher_started()
+    pair = _LANES_SNAPSHOT_PAIR
+    if pair is not None:
+        return pair
+    _LANES_REFRESH_WAKE.set()
+    empty = _build_empty_lanes_snapshot()
+    return (str(empty["revision"]), empty)
 
 
 def _normalize_player_alnum(name: str) -> str:
@@ -4743,12 +4903,9 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
             return
 
         if route == "/api/lanes":
-            rev_l = _compute_lanes_revision()
+            rev_l, lanes_data = get_cached_lanes_snapshot()
             if self._check_etag_304(rev_l):
                 return
-            lanes_data = _get_live_lanes_and_logs()
-            if isinstance(lanes_data, dict):
-                lanes_data["revision"] = rev_l
             self._send_json_with_etag(lanes_data, no_cache=True, etag=rev_l)
             return
 

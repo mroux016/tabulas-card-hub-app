@@ -1444,7 +1444,19 @@ def get_active_job_logs(max_lines: int = 500, lane: Optional[str] = None) -> str
     if not log_f.exists():
         return "No log output recorded for this lane yet."
     try:
-        lines = log_f.read_text(encoding="utf-8", errors="replace").splitlines()
+        max_tail_bytes = 262144
+        f_size = log_f.stat().st_size
+        if f_size <= max_tail_bytes:
+            raw_text = log_f.read_text(encoding="utf-8", errors="replace")
+        else:
+            with open(log_f, "rb") as fh:
+                fh.seek(max(0, f_size - max_tail_bytes))
+                chunk = fh.read()
+            raw_text = chunk.decode("utf-8", errors="replace")
+            nl_idx = raw_text.find("\n")
+            if nl_idx != -1:
+                raw_text = raw_text[nl_idx + 1 :]
+        lines = raw_text.splitlines()
         return "\n".join(lines[-max_lines:]) if lines else "Log is empty."
     except Exception as e:
         return f"Error reading log: {e}"

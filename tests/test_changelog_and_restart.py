@@ -145,7 +145,8 @@ def test_check_github_release_formats_notes_and_falls_back_to_changelog(tmp_path
     assert res["changelog_sections"][0]["heading"] == "Features & Improvements"
 
 
-def test_apply_github_release_update_persists_formatted_changelog(tmp_path: Path):
+def test_apply_github_release_update_persists_formatted_changelog(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr(updater, "_resolve_live_app_version", lambda: "0.25.0-beta.7")
     app_root = tmp_path / "App"
     app_root.mkdir()
     reg_path = tmp_path / "Updates" / "version_registry.json"
