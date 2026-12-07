@@ -325,6 +325,12 @@ def _connect_sqlite(db_path: Optional[Path | str] = None) -> Iterator[sqlite3.Co
         _ensure_schema(conn)
         yield conn
         conn.commit()
+    except Exception:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        raise
     finally:
         conn.close()
 
@@ -956,6 +962,21 @@ def increment_quota_usage(
             (provider, m_key, inc, lim, buf, now_s, monthly_limit, reserve_buffer),
         )
     return get_quota_status(db_path=db_path, month_key=m_key)[provider]
+
+
+def record_cardsight_call(
+    count: int = 1,
+    *,
+    db_path: Optional[Path | str] = None,
+    month_key: Optional[str] = None,
+) -> dict[str, Any]:
+    """Atomically increments monthly CardSightAI call usage (`cardsight` provider) and returns updated quota status."""
+    return increment_quota_usage(
+        "cardsight",
+        count,
+        db_path=db_path,
+        month_key=month_key,
+    )
 
 
 def can_spend_cardsight_quota(

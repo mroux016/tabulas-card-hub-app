@@ -26,6 +26,7 @@ import csv
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import sqlite3
 import sys
@@ -1681,10 +1682,11 @@ def enqueue_scoped_batches(
                     _begin_immediate_with_retry(conn)
                     try:
                         for bn_del in stale_db_names:
-                            try:
-                                conn.execute("DELETE FROM stage2_polish_queue WHERE batch_name = ?", (bn_del,))
-                            except sqlite3.OperationalError:
-                                pass
+                            for alias_bn in _build_batch_name_aliases(bn_del):
+                                try:
+                                    conn.execute("DELETE FROM stage2_polish_queue WHERE batch_name = ?", (alias_bn,))
+                                except sqlite3.OperationalError:
+                                    pass
                             conn.execute("DELETE FROM scan_card_items WHERE batch_name = ?", (bn_del,))
                             conn.execute("DELETE FROM scan_batches WHERE batch_name = ?", (bn_del,))
                         conn.execute("COMMIT;")
@@ -4038,14 +4040,25 @@ _LANE_PEEK_CACHE: dict[str, tuple[int, int, dict[str, Any]]] = {}
 
 
 def _open_readonly_queue_db(eff_path: Path) -> sqlite3.Connection:
+    conn: Optional[sqlite3.Connection] = None
+    cand: Optional[sqlite3.Connection] = None
     try:
         uri_str = eff_path.resolve().as_uri() + "?mode=ro"
-        conn = sqlite3.connect(uri_str, uri=True, timeout=1.5, isolation_level=None)
+        cand = sqlite3.connect(uri_str, uri=True, timeout=5.0, isolation_level=None)
+        cand.execute("PRAGMA busy_timeout=5000;")
+        cand.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
+        conn = cand
     except Exception:
-        conn = sqlite3.connect(str(eff_path), timeout=1.5, isolation_level=None)
+        if cand is not None:
+            try:
+                cand.close()
+            except Exception:
+                pass
+        conn = sqlite3.connect(str(eff_path), timeout=5.0, isolation_level=None)
+        _configure_sqlite_pragmas(conn)
     conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA busy_timeout=5000;")
     conn.execute("PRAGMA query_only=ON;")
-    conn.execute("PRAGMA busy_timeout=1500;")
     return conn
 
 
@@ -4626,18 +4639,18 @@ def get_active_queue_summary(db_path: Optional[Path] = None) -> dict[str, Any]:
                     claimed_at,
                     completed_at,
                     CASE
-                        WHEN status = 'done'
-                        THEN LOWER(TRIM(COALESCE(json_extract(manifest_row_json, '$.Needs_Review'), '')))
+                        WHEN status = 'done' AND json_valid(COALESCE(NULLIF(TRIM(manifest_row_json), ''), '{}'))
+                        THEN LOWER(TRIM(COALESCE(json_extract(COALESCE(NULLIF(TRIM(manifest_row_json), ''), '{}'), '$.Needs_Review'), '')))
                         ELSE ''
                     END AS rev_low,
                     CASE
-                        WHEN status = 'done'
-                        THEN COALESCE(json_extract(manifest_row_json, '$.OCR_Signals'), '')
+                        WHEN status = 'done' AND json_valid(COALESCE(NULLIF(TRIM(manifest_row_json), ''), '{}'))
+                        THEN COALESCE(json_extract(COALESCE(NULLIF(TRIM(manifest_row_json), ''), '{}'), '$.OCR_Signals'), '')
                         ELSE ''
                     END AS sig_txt,
                     CASE
-                        WHEN status = 'done'
-                        THEN COALESCE(CAST(json_extract(phase_timings_json, '$.total_s') AS REAL), 0.0)
+                        WHEN status = 'done' AND json_valid(COALESCE(NULLIF(TRIM(phase_timings_json), ''), '{}'))
+                        THEN COALESCE(CAST(json_extract(COALESCE(NULLIF(TRIM(phase_timings_json), ''), '{}'), '$.total_s') AS REAL), 0.0)
                         ELSE 0.0
                     END AS card_s
                 FROM scan_card_items
@@ -4684,59 +4697,100 @@ def get_active_queue_summary(db_path: Optional[Path] = None) -> dict[str, Any]:
         ).fetchall()
         s2_map = _query_stage2_progress(conn)
 
-        s2_unqueued_confirmed = 0
+        s2_unqueued_by_alias: dict[str, int] = {}
         try:
             has_s2_tbl = conn.execute(
                 "SELECT name FROM sqlite_master WHERE type='table' AND name='stage2_polish_queue'"
             ).fetchone()
             if has_s2_tbl is not None:
-                r_unq = conn.execute(
+                unq_rows = conn.execute(
                     """
-                    SELECT COUNT(*) AS cnt
+                    SELECT i.batch_name AS batch_name, COUNT(*) AS cnt
                     FROM scan_card_items i
                     WHERE i.status = 'done'
-                      AND LOWER(TRIM(COALESCE(json_extract(i.manifest_row_json, '$.Needs_Review'), ''))) NOT IN ('true', '1', 'yes')
-                      AND LOWER(TRIM(COALESCE(json_extract(i.manifest_row_json, '$.Is_Graded'), 'false'))) != 'true'
-                      AND TRIM(COALESCE(json_extract(i.manifest_row_json, '$.Est_PSA'), '')) = ''
-                      AND LOWER(TRIM(COALESCE(json_extract(i.manifest_row_json, '$.Stage2_Status'), ''))) != 'done'
+                      AND json_valid(COALESCE(NULLIF(TRIM(i.manifest_row_json), ''), '{}'))
+                      AND LOWER(TRIM(COALESCE(json_extract(COALESCE(NULLIF(TRIM(i.manifest_row_json), ''), '{}'), '$.Needs_Review'), ''))) NOT IN ('true', '1', 'yes')
+                      AND LOWER(TRIM(COALESCE(json_extract(COALESCE(NULLIF(TRIM(i.manifest_row_json), ''), '{}'), '$.Is_Graded'), 'false'))) != 'true'
+                      AND TRIM(COALESCE(json_extract(COALESCE(NULLIF(TRIM(i.manifest_row_json), ''), '{}'), '$.Est_PSA'), '')) = ''
+                      AND LOWER(TRIM(COALESCE(json_extract(COALESCE(NULLIF(TRIM(i.manifest_row_json), ''), '{}'), '$.Stage2_Status'), ''))) != 'done'
                       AND NOT EXISTS (
                           SELECT 1 FROM stage2_polish_queue s2
-                          WHERE s2.batch_name = i.batch_name
+                          WHERE (
+                                s2.batch_name = i.batch_name
+                             OR LOWER(REPLACE(s2.batch_name, ' ', '_')) = LOWER(REPLACE(i.batch_name, ' ', '_'))
+                          )
                             AND s2.sku = COALESCE(
                                 NULLIF(TRIM(i.preassigned_sku), ''),
-                                TRIM(COALESCE(json_extract(i.manifest_row_json, '$.SKU'), ''))
+                                TRIM(COALESCE(json_extract(COALESCE(NULLIF(TRIM(i.manifest_row_json), ''), '{}'), '$.SKU'), ''))
                             )
                       )
+                    GROUP BY i.batch_name
                     """
-                ).fetchone()
-                s2_unqueued_confirmed = int((r_unq["cnt"] if r_unq is not None else 0) or 0)
+                ).fetchall()
             else:
-                r_unq = conn.execute(
+                unq_rows = conn.execute(
                     """
-                    SELECT COUNT(*) AS cnt
+                    SELECT i.batch_name AS batch_name, COUNT(*) AS cnt
                     FROM scan_card_items i
                     WHERE i.status = 'done'
-                      AND LOWER(TRIM(COALESCE(json_extract(i.manifest_row_json, '$.Needs_Review'), ''))) NOT IN ('true', '1', 'yes')
-                      AND LOWER(TRIM(COALESCE(json_extract(i.manifest_row_json, '$.Is_Graded'), 'false'))) != 'true'
-                      AND TRIM(COALESCE(json_extract(i.manifest_row_json, '$.Est_PSA'), '')) = ''
-                      AND LOWER(TRIM(COALESCE(json_extract(i.manifest_row_json, '$.Stage2_Status'), ''))) != 'done'
+                      AND json_valid(COALESCE(NULLIF(TRIM(i.manifest_row_json), ''), '{}'))
+                      AND LOWER(TRIM(COALESCE(json_extract(COALESCE(NULLIF(TRIM(i.manifest_row_json), ''), '{}'), '$.Needs_Review'), ''))) NOT IN ('true', '1', 'yes')
+                      AND LOWER(TRIM(COALESCE(json_extract(COALESCE(NULLIF(TRIM(i.manifest_row_json), ''), '{}'), '$.Is_Graded'), 'false'))) != 'true'
+                      AND TRIM(COALESCE(json_extract(COALESCE(NULLIF(TRIM(i.manifest_row_json), ''), '{}'), '$.Est_PSA'), '')) = ''
+                      AND LOWER(TRIM(COALESCE(json_extract(COALESCE(NULLIF(TRIM(i.manifest_row_json), ''), '{}'), '$.Stage2_Status'), ''))) != 'done'
+                    GROUP BY i.batch_name
                     """
-                ).fetchone()
-                s2_unqueued_confirmed = int((r_unq["cnt"] if r_unq is not None else 0) or 0)
+                ).fetchall()
+            for ur in unq_rows:
+                u_key = _normalize_batch_alias_key(ur["batch_name"])
+                if u_key:
+                    s2_unqueued_by_alias[u_key] = s2_unqueued_by_alias.get(u_key, 0) + int(ur["cnt"] or 0)
         except Exception:
-            s2_unqueued_confirmed = 0
+            s2_unqueued_by_alias = {}
 
-        tot_done_pre = sum(int(r["done_cards"] or 0) for r in rows)
-        tot_rem_pre = sum(int(r["pending_cards"] or 0) + int(r["claimed_cards"] or 0) for r in rows)
-        sum_s1_s = sum(float(r["sum_card_total_s"] or 0.0) for r in rows)
-        first_ts_cands = [float(r["first_item_ts"]) for r in rows if r["first_item_ts"] is not None and float(r["first_item_ts"]) > 0.0]
-        last_ts_cands = [float(r["last_item_done_ts"]) for r in rows if r["last_item_done_ts"] is not None and float(r["last_item_done_ts"]) > 0.0]
+        s2_by_alias: dict[str, dict[str, int]] = {}
+        for raw_s2_bn, s2_vals in s2_map.items():
+            a_key = _normalize_batch_alias_key(raw_s2_bn) or str(raw_s2_bn)
+            agg = s2_by_alias.setdefault(
+                a_key,
+                {
+                    "stage2_total": 0,
+                    "stage2_completed": 0,
+                    "stage2_failed": 0,
+                    "stage2_pending": 0,
+                    "stage2_active": 0,
+                },
+            )
+            for k_s2 in ("stage2_total", "stage2_completed", "stage2_failed", "stage2_pending", "stage2_active"):
+                agg[k_s2] += int(s2_vals.get(k_s2) or 0)
+
+        active_rows_pre = []
+        for r in rows:
+            p_pre = int(r["pending_cards"] or 0) + int(r["claimed_cards"] or 0)
+            r_alias = _normalize_batch_alias_key(r["batch_name"])
+            s2_pre = s2_by_alias.get(r_alias) or {}
+            s2_rem_pre = int(s2_pre.get("stage2_pending") or 0) + int(s2_pre.get("stage2_active") or 0)
+            st_pre = str(r["status"] or "staged").strip().upper()
+            is_hist_done = (
+                st_pre in ("READY_FOR_REVIEW", "COMPLETED", "DONE", "CANCELLED", "CLEARED")
+                and p_pre == 0
+                and s2_rem_pre == 0
+            )
+            if not is_hist_done:
+                active_rows_pre.append(r)
+
+        tot_done_pre = sum(int(r["done_cards"] or 0) for r in active_rows_pre)
+        tot_rem_pre = sum(int(r["pending_cards"] or 0) + int(r["claimed_cards"] or 0) for r in active_rows_pre)
+        sum_s1_s = sum(float(r["sum_card_total_s"] or 0.0) for r in (active_rows_pre or rows))
+        src_ts_rows = active_rows_pre if active_rows_pre else rows
+        first_ts_cands = [float(r["first_item_ts"]) for r in src_ts_rows if r["first_item_ts"] is not None and float(r["first_item_ts"]) > 0.0]
+        last_ts_cands = [float(r["last_item_done_ts"]) for r in src_ts_rows if r["last_item_done_ts"] is not None and float(r["last_item_done_ts"]) > 0.0]
         first_s1_ts = min(first_ts_cands) if first_ts_cands else 0.0
         last_s1_ts = max(last_ts_cands) if last_ts_cands else 0.0
 
-        tot_s2_pending_pre = sum(int(v.get("stage2_pending") or 0) for v in s2_map.values())
-        tot_s2_active_pre = sum(int(v.get("stage2_active") or 0) for v in s2_map.values())
-        tot_s2_done_pre = sum(int(v.get("stage2_completed") or 0) for v in s2_map.values())
+        tot_s2_pending_pre = sum(int(v.get("stage2_pending") or 0) for v in s2_by_alias.values())
+        tot_s2_active_pre = sum(int(v.get("stage2_active") or 0) for v in s2_by_alias.values())
+        tot_s2_done_pre = sum(int(v.get("stage2_completed") or 0) for v in s2_by_alias.values())
 
         s1_worker_tel, s2_workers_tel, avg_s1_sec, s2_cpm, s2_eta = _query_live_worker_telemetry(
             conn,
@@ -4854,23 +4908,13 @@ def get_active_queue_summary(db_path: Optional[Path] = None) -> dict[str, Any]:
             }
         )
 
-        tot_cards += b_total
-        tot_completed += b_comp
-        tot_done += d_cnt
-        tot_quarantined += b_quar
-        tot_error += e_cnt
-        tot_pending += p_cnt
-        tot_claimed += c_cnt
-        tot_t1 += t1_cnt
-        tot_t2 += t2_cnt
-        tot_flagged += flg_cnt
-
     if is_staging_now and pending_staging_specs:
         max_db_order = max((int(b.get("batting_order") or 0) for b in per_batch), default=0)
         added_synth = False
+        seen_alias_keys = {_normalize_batch_alias_key(bn_s) for bn_s in seen_db_batches}
         for sp in pending_staging_specs:
             sp_bn = str(sp["batch_name"])
-            if sp_bn in seen_db_batches:
+            if sp_bn in seen_db_batches or _normalize_batch_alias_key(sp_bn) in seen_alias_keys:
                 continue
             sp_ord = int(sp.get("batting_order") or (max_db_order + 1))
             per_batch.append(
@@ -4909,19 +4953,63 @@ def get_active_queue_summary(db_path: Optional[Path] = None) -> dict[str, Any]:
     tot_s2_failed = 0
     tot_s2_pending = 0
     tot_s2_active = 0
+    s2_unqueued_confirmed = 0
+    consumed_s2_aliases: set[str] = set()
     for b in per_batch:
-        s2 = s2_map.get(str(b.get("batch_name") or "")) or {}
+        b_bn = str(b.get("batch_name") or "")
+        b_alias = _normalize_batch_alias_key(b_bn)
+        if b_alias and b_alias not in consumed_s2_aliases and b_alias in s2_by_alias:
+            s2 = s2_by_alias[b_alias]
+            consumed_s2_aliases.add(b_alias)
+        else:
+            s2 = s2_map.get(b_bn) if not b_alias else {}
+            s2 = s2 or {}
         b["stage2_completed"] = int(s2.get("stage2_completed") or 0)
         b["stage2_done"] = b["stage2_completed"]
         b["stage2_total"] = int(s2.get("stage2_total") or 0)
         b["stage2_failed"] = int(s2.get("stage2_failed") or 0)
         b["stage2_pending"] = int(s2.get("stage2_pending") or 0)
         b["stage2_active"] = int(s2.get("stage2_active") or 0)
-        tot_s2_done += b["stage2_completed"]
-        tot_s2_total += b["stage2_total"]
-        tot_s2_failed += b["stage2_failed"]
-        tot_s2_pending += b["stage2_pending"]
-        tot_s2_active += b["stage2_active"]
+
+        b_rem_s1 = int(b.get("pending_cards") or 0) + int(b.get("claimed_cards") or 0)
+        b_rem_s2 = b["stage2_pending"] + b["stage2_active"]
+        b_st_up = str(b.get("status") or "").strip().upper()
+        is_active_batch = bool(
+            b_rem_s1 > 0
+            or b_rem_s2 > 0
+            or b_st_up not in ("READY_FOR_REVIEW", "COMPLETED", "DONE", "CANCELLED", "CLEARED")
+        )
+        b["is_active"] = is_active_batch
+        if is_active_batch:
+            tot_cards += int(b.get("total_cards") or 0)
+            tot_completed += int(b.get("completed_cards") or 0)
+            tot_done += int(b.get("done_cards") or 0)
+            tot_quarantined += int(b.get("quarantined_cards") or 0)
+            tot_error += int(b.get("error_cards") or 0)
+            tot_pending += int(b.get("pending_cards") or 0)
+            tot_claimed += int(b.get("claimed_cards") or 0)
+            tot_t1 += int(b.get("t1_locked") or 0)
+            tot_t2 += int(b.get("t2_visual") or 0)
+            tot_flagged += int(b.get("flagged_review") or 0)
+            tot_s2_done += b["stage2_completed"]
+            tot_s2_total += b["stage2_total"]
+            tot_s2_failed += b["stage2_failed"]
+            tot_s2_pending += b["stage2_pending"]
+            tot_s2_active += b["stage2_active"]
+            if b_alias:
+                s2_unqueued_confirmed += int(s2_unqueued_by_alias.get(b_alias) or 0)
+
+    # Also include any active pending/claimed orphan stage2 rows whose batch_name is not in scan_batches
+    for orphan_alias, orphan_s2 in s2_by_alias.items():
+        if orphan_alias in consumed_s2_aliases:
+            continue
+        o_rem = int(orphan_s2.get("stage2_pending") or 0) + int(orphan_s2.get("stage2_active") or 0)
+        if o_rem > 0:
+            tot_s2_done += int(orphan_s2.get("stage2_completed") or 0)
+            tot_s2_total += int(orphan_s2.get("stage2_total") or 0)
+            tot_s2_failed += int(orphan_s2.get("stage2_failed") or 0)
+            tot_s2_pending += int(orphan_s2.get("stage2_pending") or 0)
+            tot_s2_active += int(orphan_s2.get("stage2_active") or 0)
 
     live_s1_workers = int(liveness_info.get("live_s1_workers") or 0)
     live_s2_workers = int(liveness_info.get("live_s2_workers") or 0)
@@ -5001,6 +5089,7 @@ def get_active_queue_summary(db_path: Optional[Path] = None) -> dict[str, Any]:
 
 
 get_queue_summary = get_active_queue_summary
+get_scan_queue_summary = get_active_queue_summary
 
 
 def get_locked_scan_batches(
@@ -7199,22 +7288,64 @@ def reset_scan_queue(*, db_path: Optional[Path] = None) -> dict[str, Any]:
     }
 
 
+def _normalize_batch_alias_key(name: Any) -> str:
+    """Normalizes spaced vs. underscored batch names to a single lowercase comparison key."""
+    s = str(name or "").strip()
+    if not s:
+        return ""
+    san = sanitize_filename_part(s)
+    base = san if (san and san != "Unknown") else s
+    return re.sub(r"[\s_]+", "_", base).strip("_").lower()
+
+
+def _build_batch_name_aliases(batch_name: str) -> list[str]:
+    """Returns deduplicated spaced, underscored, and sanitized aliases for `batch_name`."""
+    bn = str(batch_name or "").strip()
+    if not bn:
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+
+    def _add(val: str) -> None:
+        v = str(val or "").strip()
+        if v and v not in seen:
+            seen.add(v)
+            out.append(v)
+
+    _add(bn)
+    bn_san = sanitize_filename_part(bn)
+    if bn_san and bn_san != "Unknown":
+        _add(bn_san)
+    _add(re.sub(r"\s+", "_", bn))
+    _add(bn.replace(" ", "_"))
+    _add(bn.replace("_-_", " - ").replace("_", " "))
+    _add(re.sub(r"\s+", " ", bn.replace("_", " ")))
+    return out
+
+
+def _batch_names_match_alias(cand_bn: Any, target_bn: Any) -> bool:
+    c = str(cand_bn or "").strip()
+    t = str(target_bn or "").strip()
+    if not c or not t:
+        return False
+    if c.lower() == t.lower():
+        return True
+    ck = _normalize_batch_alias_key(c)
+    tk = _normalize_batch_alias_key(t)
+    return bool(ck and tk and ck == tk)
+
+
 def _match_batch_names_in_queue_db(conn: sqlite3.Connection, batch_name: str) -> list[sqlite3.Row]:
     """Matches `scan_batches` rows by exact `batch_name` OR space/underscore-normalized `sanitize_filename_part`."""
     bn = str(batch_name or "").strip()
     if not bn:
         return []
-    bn_san = sanitize_filename_part(bn)
     matched: list[sqlite3.Row] = []
     for r in conn.execute("SELECT * FROM scan_batches").fetchall():
         r_bn = str(r["batch_name"] or "").strip()
         r_out = str(r["out_dir"] or "").strip()
         r_out_name = Path(r_out).name if r_out else ""
-        if (
-            r_bn == bn
-            or (bn_san and sanitize_filename_part(r_bn) == bn_san)
-            or (bn_san and r_out_name and sanitize_filename_part(r_out_name) == bn_san)
-        ):
+        if _batch_names_match_alias(r_bn, bn) or (r_out_name and _batch_names_match_alias(r_out_name, bn)):
             matched.append(r)
     # Sort exact match first if multiple
     matched.sort(key=lambda r: (0 if str(r["batch_name"] or "").strip() == bn else 1, int(r["batch_id"] or 0)))
@@ -7263,10 +7394,11 @@ def clear_stale_completed_batch_for_redrop(
                 conn.execute("ROLLBACK;")
                 return False
             for r_bn in deletable_names:
-                try:
-                    conn.execute("DELETE FROM stage2_polish_queue WHERE batch_name = ?", (r_bn,))
-                except sqlite3.OperationalError:
-                    pass
+                for alias_bn in _build_batch_name_aliases(r_bn):
+                    try:
+                        conn.execute("DELETE FROM stage2_polish_queue WHERE batch_name = ?", (alias_bn,))
+                    except sqlite3.OperationalError:
+                        pass
                 conn.execute("DELETE FROM scan_card_items WHERE batch_name = ?", (r_bn,))
                 conn.execute("DELETE FROM scan_batches WHERE batch_name = ?", (r_bn,))
             conn.execute("COMMIT;")
@@ -7308,10 +7440,7 @@ def cancel_and_remove_batch_from_queue(
         return out_info
 
     def _matches_target(cand_bn: str) -> bool:
-        c = str(cand_bn or "").strip()
-        if not c:
-            return False
-        return c == bn or (bool(bn_san) and sanitize_filename_part(c) == bn_san)
+        return _batch_names_match_alias(cand_bn, bn)
 
     with _STAGING_LOCK:
         for active_map in _ACTIVE_SESSIONS_BY_DB.values():
@@ -7339,7 +7468,14 @@ def cancel_and_remove_batch_from_queue(
         _begin_immediate_with_retry(conn)
         try:
             matched_rows = _match_batch_names_in_queue_db(conn, bn)
-            target_names = list(dict.fromkeys([bn, *(str(r["batch_name"]) for r in matched_rows if r["batch_name"])]))
+            target_names = list(
+                dict.fromkeys(
+                    [
+                        *_build_batch_name_aliases(bn),
+                        *(str(r["batch_name"]) for r in matched_rows if r["batch_name"]),
+                    ]
+                )
+            )
             if matched_rows:
                 b_dict = dict(matched_rows[0])
                 out_info["canonical_batch_name"] = str(b_dict.get("batch_name") or bn)
@@ -8406,6 +8542,7 @@ __all__ = [
     "flush_batch_outputs_from_queue",
     "get_active_queue_summary",
     "get_queue_summary",
+    "get_scan_queue_summary",
     "get_locked_scan_batches",
     "get_staging_progress",
     "heartbeat_claimed_items",

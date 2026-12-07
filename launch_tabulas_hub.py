@@ -2133,7 +2133,11 @@ setattr(_discover_incoming_scans, "_is_scope_staging_incoming_wrapper", True)
 
 def _discover_uncommitted_batches(include_cards_for: str = "") -> list[dict]:
     from Core.database import normalize_set_name
-    from Core.review_api_helpers import HYDRATE_META_KEYS, extract_batch_sort_metadata
+    from Core.review_api_helpers import (
+        HYDRATE_META_KEYS,
+        enrich_batch_cards_for_guided_review,
+        extract_batch_sort_metadata,
+    )
 
     batches_dir = BATCHES_DIR
     if not batches_dir.exists():
@@ -2276,6 +2280,7 @@ def _discover_uncommitted_batches(include_cards_for: str = "") -> list[dict]:
                         if vmk in m_entry and m_entry[vmk] is not None:
                             row_copy[vmk] = m_entry[vmk]
                 tagged_rows.append(row_copy)
+            enrich_batch_cards_for_guided_review(d, d.name, tagged_rows, items_meta)
         lock_reason = str(lock_map.get(d.name) or "")
         out.append({
             "batchName": d.name,
@@ -4531,6 +4536,14 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
             })
             return
 
+        if route == "/api/templates/card-parallels-map":
+            from Core.review_api_helpers import resolve_card_parallels_map
+
+            set_n = (query.get("set_name") or query.get("set") or query.get("setName") or [""])[0].strip()
+            cnum_n = (query.get("card_number") or query.get("cardNumber") or query.get("card_num") or [""])[0].strip()
+            self._send_json(resolve_card_parallels_map(set_n, cnum_n))
+            return
+
         if route == "/api/templates/parallel-preview":
             from Core.review_api_helpers import resolve_parallel_preview
 
@@ -6505,12 +6518,14 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
             b_name = str(payload.get("batch_name") or payload.get("batchName") or "").strip()
             raw_skus = payload.get("skus") if isinstance(payload.get("skus"), list) else None
             skus_list = [str(s).strip() for s in raw_skus if str(s or "").strip()] if raw_skus is not None else None
+            db_override = Path(payload["db_path"]) if payload.get("db_path") else None
             st_cs, cs_res = cardsight_identify_batch_skus(
                 BATCHES_DIR,
                 b_name,
                 skus=skus_list,
+                db_path=db_override,
             )
-            if st_cs == 200:
+            if st_cs == 200 and cs_res.get("identified_count", 0):
                 _bump_revision("batches")
             self._send_json(cs_res, status=st_cs)
             return
@@ -10505,8 +10520,18 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                     return
                 elif act == "check_cardsight":
                     from Core.config import CARDSIGHT_API_KEY
-                    has_key = bool(str(CARDSIGHT_API_KEY or "").strip())
-                    msg_k = "CARDSIGHT_API_KEY is configured." if has_key else "CARDSIGHT_API_KEY is not set in environment."
+                    try:
+                        from Core.secret_vault import has_secret
+
+                        has_vault_key = bool(has_secret("CARDSIGHT_API_KEY"))
+                    except Exception:
+                        has_vault_key = False
+                    has_key = bool(has_vault_key or str(CARDSIGHT_API_KEY or "").strip())
+                    msg_k = (
+                        "CARDSIGHT_API_KEY is configured in the DPAPI Private Key Vault."
+                        if has_vault_key
+                        else ("CARDSIGHT_API_KEY is configured." if has_key else "CARDSIGHT_API_KEY is not configured in Private Key Vault or environment.")
+                    )
                     dlog.emit(msg_k)
                     log_p = dlog.finish(ok=True, summary={"has_key": has_key})
                     self._send_json({"success": True, "message": msg_k, "dev_log_path": str(log_p)})

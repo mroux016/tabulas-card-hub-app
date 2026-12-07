@@ -25,7 +25,7 @@ import re
 import sqlite3
 import threading
 import time
-from typing import Any, Iterable, Optional
+from typing import Any, Callable, Iterable, Mapping, Optional, Sequence
 from urllib.parse import quote
 
 import Core.config as _cfg
@@ -90,6 +90,198 @@ _PLAYER_STOP_TOKENS = {
 _READER_REGISTRY_LOCK = threading.RLock()
 _ACTIVE_READERS: list["CatalogReader"] = []
 _SHARED_READER_BY_DIR: dict[str, "CatalogReader"] = {}
+
+_CMP_5_9_TRANS = str.maketrans(
+    {
+        "O": "0",
+        "o": "0",
+        "Q": "0",
+        "D": "0",
+        "I": "1",
+        "l": "1",
+        "|": "1",
+        "!": "1",
+        "S": "5",
+        "s": "5",
+        "B": "8",
+        "Z": "2",
+        "z": "2",
+        "G": "6",
+    }
+)
+_CODE_CMP_5_9_RE = re.compile(
+    r"(?:CODE\s*#?\s*)?(?<![A-Za-z0-9])CMP[\s\-.:#]*([0-9OoQDIl|!SsBZzG]{5,9})(?![A-Za-z0-9])",
+    re.IGNORECASE,
+)
+_CODE_CMP_BLOB_5_9_RE = re.compile(r"CMP([0-9OISLBZG]{5,9})(?![0-9])", re.IGNORECASE)
+_VARIATION_OR_INSERT_CMP_EXCLUSIVE_RE = re.compile(
+    r"\b(?:first\s+card|1st\s+card|75\s+years\s+of\s+topps|real\s+one\s+relics?|relics?|memorabilia|"
+    r"golden\s+mirror|true\s+photo|flagship\s+collection|companion|super\s+box|dugout\s+peeks|"
+    r"image\s+variation|photo\s+variation|design\s+variation|autographs?)\b",
+    re.IGNORECASE,
+)
+
+_TCDB_BACK_CMP_LOCK = threading.RLock()
+_TCDB_BACK_CMP_MEM_CACHE: dict[tuple[str, int], str] = {}
+
+
+def extract_cmp_code_5_to_9(text_or_lines: Any) -> str:
+    """
+    Extracts canonical `CMP\\d{5,9}` (including `CODE#CMP(\\d{5,6})` and `CMP(\\d{6,9})`)
+    from raw OCR lines or normalized blobs without gluing trailing copyright years onto 5-digit CMPs.
+    """
+    if text_or_lines is None:
+        return ""
+    raw_text = (
+        "\n".join(str(x or "") for x in text_or_lines)
+        if isinstance(text_or_lines, (list, tuple))
+        else str(text_or_lines or "")
+    )
+    if not raw_text:
+        return ""
+    # 1. Check boundary-aware 5..9 digit token pattern FIRST before any space-stripping blob fallback!
+    for m in _CODE_CMP_5_9_RE.finditer(raw_text):
+        tail = re.sub(r"[\s\-.:#]+", "", m.group(1) or "")
+        if 5 <= len(tail) <= 9 and sum(1 for ch in tail if "0" <= ch <= "9") >= 2:
+            mapped = tail.translate(_CMP_5_9_TRANS)
+            if mapped.isdigit():
+                return f"CMP{mapped}"
+    hit6 = extract_cmp_code_from_text(text_or_lines)
+    if hit6:
+        return hit6
+    if "CMP" in raw_text.upper():
+        up_blob = re.sub(r"[^A-Z0-9]", "", raw_text.upper())
+        for m_b in _CODE_CMP_BLOB_5_9_RE.finditer(up_blob):
+            tail_b = m_b.group(1) or ""
+            if 5 <= len(tail_b) <= 9 and sum(1 for ch in tail_b if "0" <= ch <= "9") >= 3:
+                mapped_b = tail_b.translate(_CMP_5_9_TRANS)
+                if mapped_b.isdigit():
+                    return f"CMP{mapped_b}"
+    return ""
+
+
+def _resolve_tcdb_back_cmp_cache_path(base_dir: Optional[Path | str] = None) -> Path:
+    root = Path(base_dir) if base_dir is not None else get_live_base_dir()
+    test_vault_env = os.environ.get("TABULAS_TEST_VAULT_DIR", "").strip()
+    if test_vault_env and not _cfg._is_temp_override_path(root):
+        return Path(test_vault_env) / "tcdb_back_cmp_cache.json"
+    return root / "Cache" / "Checklists" / "tcdb_back_cmp_cache.json"
+
+
+def extract_cmp_from_back_image_2p5x(
+    img_or_path: Any,
+    *,
+    ocr_fn: Optional[Callable[[Any], list[str]]] = None,
+    base_dir: Optional[Path | str] = None,
+) -> str:
+    """
+    Extracts `CODE#CMP(\\d{5,6})` / `CMP(\\d{5,9})` from a `2.5x`-upscaled bottom fine-print ROI
+    on `_B` (with lazy `(resolved_path, mtime_ns)` caching when `img_or_path` is a file path).
+    """
+    import cv2
+    import numpy as np
+    from PIL import Image
+
+    cache_key: Optional[tuple[str, int]] = None
+    disk_cache_p: Optional[Path] = None
+    path_key_str = ""
+    if isinstance(img_or_path, (str, Path)):
+        p_obj = Path(img_or_path)
+        if not p_obj.is_file():
+            return ""
+        try:
+            path_key_str = os.path.normcase(str(p_obj.resolve()))
+            mt_ns = int(p_obj.stat().st_mtime_ns)
+            cache_key = (path_key_str, mt_ns)
+            with _TCDB_BACK_CMP_LOCK:
+                if cache_key in _TCDB_BACK_CMP_MEM_CACHE:
+                    return _TCDB_BACK_CMP_MEM_CACHE[cache_key]
+            disk_cache_p = _resolve_tcdb_back_cmp_cache_path(base_dir=base_dir)
+            if disk_cache_p.is_file():
+                raw_dc = json.loads(disk_cache_p.read_text(encoding="utf-8-sig"))
+                if isinstance(raw_dc, dict):
+                    ent = raw_dc.get(path_key_str)
+                    if isinstance(ent, dict) and int(ent.get("mtime_ns", -1)) == mt_ns:
+                        val_c = str(ent.get("cmp_code") or "")
+                        with _TCDB_BACK_CMP_LOCK:
+                            _TCDB_BACK_CMP_MEM_CACHE[cache_key] = val_c
+                        return val_c
+        except Exception:
+            pass
+        try:
+            with Image.open(p_obj) as im_o:
+                rgb = np.asarray(im_o.convert("RGB"), dtype=np.uint8)
+        except Exception:
+            return ""
+    elif isinstance(img_or_path, Image.Image):
+        rgb = np.asarray(img_or_path.convert("RGB"), dtype=np.uint8)
+    elif isinstance(img_or_path, np.ndarray):
+        if img_or_path.ndim == 2:
+            rgb = cv2.cvtColor(img_or_path, cv2.COLOR_GRAY2RGB)
+        else:
+            rgb = np.asarray(img_or_path[:, :, :3], dtype=np.uint8)
+    else:
+        return ""
+
+    if rgb.size == 0 or rgb.shape[0] < 24 or rgb.shape[1] < 24:
+        return ""
+
+    if ocr_fn is None:
+        try:
+            from Core.vision_grader import _run_rapidocr_lines as _default_ocr_fn
+
+            ocr_fn = _default_ocr_fn
+        except Exception:
+            return ""
+
+    h, w = rgb.shape[:2]
+    rois = [
+        rgb[int(h * 0.80) : max(int(h * 0.80) + 8, int(h * 0.99)), int(w * 0.03) : max(int(w * 0.03) + 8, int(w * 0.97))],
+        rgb[int(h * 0.01) : max(int(h * 0.01) + 8, int(h * 0.18)), int(w * 0.03) : max(int(w * 0.03) + 8, int(w * 0.97))],
+    ]
+    found_cmp = ""
+    for roi in rois:
+        if roi.size == 0:
+            continue
+        rh, rw = roi.shape[:2]
+        up_w = max(48, int(round(rw * 2.5)))
+        up_h = max(24, int(round(rh * 2.5)))
+        up_rgb = cv2.resize(roi, (up_w, up_h), interpolation=cv2.INTER_CUBIC)
+        gray = cv2.cvtColor(up_rgb, cv2.COLOR_RGB2GRAY)
+        clahe = cv2.createCLAHE(clipLimit=2.2, tileGridSize=(8, 4)).apply(gray)
+        blur = cv2.GaussianBlur(clahe, (0, 0), 1.0)
+        sharp = cv2.addWeighted(clahe, 1.45, blur, -0.45, 0)
+        sharp_rgb = cv2.cvtColor(sharp, cv2.COLOR_GRAY2RGB)
+        lines = list(ocr_fn(sharp_rgb) or [])
+        found_cmp = extract_cmp_code_5_to_9(lines)
+        if not found_cmp:
+            inv_lines = list(ocr_fn(255 - sharp_rgb) or [])
+            found_cmp = extract_cmp_code_5_to_9(inv_lines)
+        if found_cmp:
+            break
+
+    if cache_key is not None:
+        with _TCDB_BACK_CMP_LOCK:
+            _TCDB_BACK_CMP_MEM_CACHE[cache_key] = found_cmp
+        if disk_cache_p is not None and path_key_str:
+            try:
+                disk_cache_p.parent.mkdir(parents=True, exist_ok=True)
+                cur_map: dict[str, Any] = {}
+                if disk_cache_p.is_file():
+                    try:
+                        loaded_m = json.loads(disk_cache_p.read_text(encoding="utf-8-sig"))
+                        if isinstance(loaded_m, dict):
+                            cur_map = loaded_m
+                    except Exception:
+                        cur_map = {}
+                cur_map[path_key_str] = {
+                    "mtime_ns": cache_key[1],
+                    "cmp_code": found_cmp,
+                }
+                atomic_write_text(disk_cache_p, json.dumps(cur_map, indent=2))
+            except Exception:
+                pass
+    return found_cmp
 
 
 def canonical_design_family_key(family_name: str) -> str:
@@ -643,7 +835,7 @@ class CatalogReader:
         excluded_identities: Any = None,
     ) -> list[dict[str, Any]]:
         conn = self._get_conn()
-        canon_cmp = extract_cmp_code_from_text(cmp_code) or str(cmp_code or "").strip().upper()
+        canon_cmp = extract_cmp_code_5_to_9(cmp_code) or str(cmp_code or "").strip().upper()
         if not canon_cmp.startswith("CMP"):
             return []
         scope_keys = _compile_set_scope_keys(set_scope)
@@ -716,6 +908,92 @@ class CatalogReader:
                     )
                     results.append(d)
         return results
+
+    def get_subset_cmp_map(
+        self,
+        set_name: str,
+        *,
+        disk_back_paths: Optional[Mapping[str, Any]] = None,
+        ocr_fn: Optional[Callable[[Any], list[str]]] = None,
+        base_dir: Optional[Path | str] = None,
+    ) -> dict[str, set[str]]:
+        """
+        Returns canonical subset key -> set of known `CMP\\d{5,9}` codes for `set_name`,
+        combining `cmp_codes` in `catalog_mmap`, live `cmp_code_index.json`, and lazy-cached
+        `2.5x` bottom-strip OCR of on-disk TCDB `_B` reference images.
+        Also populates `FAM:<design_family_key>` keys for family-level CMP lookups.
+        """
+        sk = canonical_set_key(set_name)
+        if not sk:
+            return {}
+        out: dict[str, set[str]] = {}
+
+        def _register(sub_raw: str, fam_raw: str, code_raw: str) -> None:
+            c_norm = extract_cmp_code_5_to_9(code_raw)
+            if not c_norm:
+                return
+            sub_k = canonical_subset_key(sub_raw or "Base", set_name)
+            out.setdefault(sub_k, set()).add(c_norm)
+            fam_eff = fam_raw or resolve_design_family_root(sub_raw or "Base")[0]
+            fam_k = canonical_design_family_key(fam_eff)
+            if fam_k:
+                out.setdefault(f"FAM:{fam_k}", set()).add(c_norm)
+
+        try:
+            conn = self._get_conn()
+            rows = conn.execute(
+                "SELECT cmp_code, subset, design_family_root FROM cmp_codes WHERE set_key = ?",
+                (sk,),
+            ).fetchall()
+            for r in rows:
+                _register(str(r["subset"]), str(r["design_family_root"]), str(r["cmp_code"]))
+        except Exception:
+            pass
+
+        cmp_idx_p = _resolve_cmp_index_path(base_dir=base_dir)
+        if cmp_idx_p.is_file():
+            try:
+                raw_j = json.loads(cmp_idx_p.read_text(encoding="utf-8-sig"))
+                entries = (
+                    raw_j.get("entries")
+                    if isinstance(raw_j, dict) and isinstance(raw_j.get("entries"), dict)
+                    else raw_j
+                )
+                if isinstance(entries, dict):
+                    for k_c, v_c in entries.items():
+                        if not isinstance(v_c, dict):
+                            continue
+                        if canonical_set_key(str(v_c.get("set") or "")) != sk:
+                            continue
+                        subs_v = v_c.get("subsets")
+                        if isinstance(subs_v, (list, tuple)):
+                            for sv in subs_v:
+                                _register(str(sv), str(v_c.get("design_family_root") or ""), str(k_c))
+                        else:
+                            _register(
+                                str(v_c.get("subset") or "Base"),
+                                str(v_c.get("design_family_root") or ""),
+                                str(k_c),
+                            )
+            except Exception:
+                pass
+
+        if isinstance(disk_back_paths, Mapping):
+            for sub_name, paths_val in disk_back_paths.items():
+                p_list = (
+                    [paths_val]
+                    if isinstance(paths_val, (str, Path))
+                    else list(paths_val or [])
+                )
+                for bp in p_list[:2]:
+                    if not bp:
+                        continue
+                    c_hit = extract_cmp_from_back_image_2p5x(bp, ocr_fn=ocr_fn, base_dir=base_dir)
+                    if c_hit:
+                        _register(str(sub_name), "", c_hit)
+                        break
+
+        return out
 
     def lookup_by_card_and_player(
         self,
@@ -871,25 +1149,47 @@ class CatalogReader:
 
         cmp_code = str(sig.get("cmp_code") or sig.get("cmp") or sig.get("detected_cmp_code") or "").strip()
         if not cmp_code and joined_text:
-            cmp_code = extract_cmp_code_from_text(joined_text)
+            cmp_code = extract_cmp_code_5_to_9(joined_text)
         else:
-            cmp_code = extract_cmp_code_from_text(cmp_code) or cmp_code.upper()
+            cmp_code = extract_cmp_code_5_to_9(cmp_code) or cmp_code.upper()
 
-        raw_cnum = str(sig.get("card_number") or sig.get("Card_Number") or sig.get("cnum") or "").strip().lstrip("#")
-        if not raw_cnum and isinstance(sig.get("card_numbers"), (list, tuple)) and sig["card_numbers"]:
-            raw_cnum = str(sig["card_numbers"][0]).strip().lstrip("#")
+        explicit_cnum_input = str(sig.get("card_number") or sig.get("Card_Number") or sig.get("cnum") or "").strip().lstrip("#")
+        if not explicit_cnum_input and isinstance(sig.get("card_numbers"), (list, tuple)) and sig["card_numbers"]:
+            explicit_cnum_input = str(sig["card_numbers"][0]).strip().lstrip("#")
+        if explicit_cnum_input == "0":
+            explicit_cnum_input = ""
+
+        has_explicit_cnum = bool(explicit_cnum_input) or bool(sig.get("explicit_card_number_read"))
+        raw_cnum = explicit_cnum_input
         if not raw_cnum and joined_text:
             m_cn = re.search(
-                r"(?:#\s*([A-Z]{0,5}\-?\d{1,4}[A-Z]?)\b|\b([A-Z]{1,5}\-\d{1,4})\b|\bNo\.?\s*(\d{1,4})\b)",
+                r"(?:#\s*([A-Z]{0,6}\-?\d{1,4}[A-Z]?)\b|\b([A-Z0-9]{1,6}\-\d{1,4}[A-Z]?)\b|\b(?:No\.?|Card)\s*#?\s*([A-Z0-9\-]{1,8})\b)",
                 joined_text,
                 flags=re.IGNORECASE,
             )
             if m_cn:
-                raw_cnum = next((g for g in m_cn.groups() if g), "").strip()
-            else:
-                m_num = re.search(r"\b(\d{1,4})\b", joined_text)
-                if m_num and int(m_num.group(1)) not in (1990, 2020, 2021, 2022, 2023, 2024, 2025, 2026):
-                    raw_cnum = m_num.group(1)
+                cand_cn = next((g for g in m_cn.groups() if g), "").strip()
+                if not re.match(r"^(?:19|20)\d{2}\-", cand_cn):
+                    raw_cnum = cand_cn
+                    has_explicit_cnum = True
+            if not raw_cnum:
+                tc_vals = sig.get("top_center_lines") or sig.get("top_center_cnum_lines") or ()
+                for tc_ln in (tc_vals if isinstance(tc_vals, (list, tuple)) else (tc_vals,)):
+                    m_tc = re.match(r"^\s*#?\s*(\d{1,4}[A-Z]?)\s*$", str(tc_ln or ""), flags=re.IGNORECASE)
+                    if m_tc and int(re.sub(r"\D", "", m_tc.group(1)) or "0") not in (1990, 2020, 2021, 2022, 2023, 2024, 2025, 2026):
+                        raw_cnum = m_tc.group(1).strip()
+                        has_explicit_cnum = True
+                        break
+            if not raw_cnum:
+                # Stitched 2-line card numbers (e.g. "91C-\n80" or "T91-\n17")
+                m_st = re.search(
+                    r"\b([A-Z0-9]{1,6})\s*-\s*[\r\n]+\s*#?(\d{1,4}[A-Z]?)\b",
+                    joined_text,
+                    flags=re.IGNORECASE,
+                )
+                if m_st and any(ch.isalpha() for ch in m_st.group(1)) and not re.match(r"^(?:19|20)\d{2}$", m_st.group(1)):
+                    raw_cnum = f"{m_st.group(1).upper()}-{m_st.group(2).upper()}"
+                    has_explicit_cnum = True
 
         plr_input = sig.get("player_tokens") or sig.get("name_tokens") or sig.get("player") or sig.get("Player") or ""
         if isinstance(plr_input, str):
@@ -969,6 +1269,11 @@ class CatalogReader:
         else:
             triage_score = top_cand_score
 
+        # Kill Set Confirmation Bias: NEVER award P1 / T1 Lock (>=155) or CMP_SetLock when Card_Number
+        # was NOT explicitly read in OCR!
+        if not has_explicit_cnum:
+            triage_score = min(float(triage_score), 145.0)
+
         # Count distinct design families sharing this card number in the top candidate's set
         shared_families = 0
         has_mandatory_var = False
@@ -981,21 +1286,27 @@ class CatalogReader:
                 bool(_MANDATORY_VISUAL_VARIATION_RE.search(p["Subset"])) for p in all_pars
             )
 
+        eff_cmp_lock = bool(has_cmp_anchor and has_explicit_cnum)
         reasons: list[str] = []
         if candidate_count == 0 or triage_score < 120.0:
             priority_lane = 3
+            if not has_explicit_cnum:
+                reasons.append("missing_explicit_card_number")
             reasons.append("zero_candidates" if candidate_count == 0 else f"low_ocr({triage_score:.0f}<120)")
         elif (
-            triage_score >= 185.0
+            has_explicit_cnum
+            and triage_score >= 185.0
             and not serial_denom
-            and (shared_families <= 1 or has_cmp_anchor)
-            and not (has_mandatory_var and not has_cmp_anchor and shared_families > 1)
+            and (shared_families <= 1 or eff_cmp_lock)
+            and not (has_mandatory_var and not eff_cmp_lock and shared_families > 1)
         ):
             priority_lane = 1
-            reasons.append("cmp_anchor_lock" if has_cmp_anchor else f"high_conf_lock({triage_score:.0f})")
+            reasons.append("cmp_anchor_lock" if eff_cmp_lock else f"high_conf_lock({triage_score:.0f})")
         else:
             priority_lane = 2
-            if shared_families > 1 and not has_cmp_anchor:
+            if not has_explicit_cnum:
+                reasons.append("missing_explicit_card_number_4angle_tournament_required")
+            if shared_families > 1 and not eff_cmp_lock:
                 reasons.append(f"shared_card_number_families({shared_families})")
             if serial_denom:
                 reasons.append(f"stamped_serial(/{serial_denom})")
@@ -1010,11 +1321,11 @@ class CatalogReader:
                 "Subset": c["Subset"],
                 "Subset_Parallel": c["Subset_Parallel"],
                 "Design_Family_Root": c["Design_Family_Root"],
-                "Card_Number": c["Card_Number"],
-                "Player": c["Player"],
-                "Team": c["Team"],
-                "Print_Run": c["Print_Run"],
-                "Attributes": c["Attributes"],
+                "Card_Number": c.get("Card_Number", ""),
+                "Player": c.get("Player", ""),
+                "Team": c.get("Team", ""),
+                "Print_Run": c.get("Print_Run", ""),
+                "Attributes": c.get("Attributes", ""),
                 "score": float(c.get("triage_candidate_score") or 0.0),
             }
             for c in merged[:5]
@@ -1025,7 +1336,8 @@ class CatalogReader:
             "triage_score": round(float(triage_score), 2),
             "candidate_count": int(candidate_count),
             "shared_card_number_families": int(shared_families),
-            "has_cmp_anchor": bool(has_cmp_anchor),
+            "has_cmp_anchor": bool(eff_cmp_lock),
+            "has_explicit_card_number": bool(has_explicit_cnum),
             "top_candidates": top_candidates,
             "reason": "+".join(reasons) if reasons else f"P{priority_lane}",
         }
@@ -1306,7 +1618,7 @@ def _populate_catalog_db(
     # 2. Populate CMP mappings (builtin hints + cmp_code_index.json + inline checklist attrs)
     cmp_records: dict[tuple[str, str, str], tuple[str, str, str, str, float, str]] = {}
     for raw_c, (s_h, sub_h) in (CMP_SUBSET_HINTS or {}).items():
-        canon_c = extract_cmp_code_from_text(raw_c) or str(raw_c).strip().upper()
+        canon_c = extract_cmp_code_5_to_9(raw_c) or str(raw_c).strip().upper()
         if canon_c:
             sk_h = canonical_set_key(s_h)
             fam_h, _, _ = resolve_design_family_root(sub_h, known_insert_roots=known_inserts_by_set.get(sk_h))
@@ -1318,18 +1630,25 @@ def _populate_catalog_db(
             entries = raw_cmp_json.get("entries") if isinstance(raw_cmp_json, dict) and isinstance(raw_cmp_json.get("entries"), dict) else raw_cmp_json
             if isinstance(entries, dict):
                 for k_c, v_c in entries.items():
-                    canon_c = extract_cmp_code_from_text(k_c) or str(k_c or "").strip().upper()
+                    canon_c = extract_cmp_code_5_to_9(k_c) or str(k_c or "").strip().upper()
                     if not canon_c.startswith("CMP") or not isinstance(v_c, dict):
                         continue
                     s_c = str(v_c.get("set") or "").strip()
-                    sub_c = str(v_c.get("subset") or "Base").strip() or "Base"
                     if not s_c:
                         continue
                     sk_c = canonical_set_key(s_c)
-                    fam_c, _, _ = resolve_design_family_root(sub_c, known_insert_roots=known_inserts_by_set.get(sk_c))
                     conf_c = float(v_c.get("confidence", 0.90) or 0.90)
                     src_c = str(v_c.get("source") or "learned")
-                    cmp_records[(canon_c, sk_c, sub_c)] = (canon_c, s_c, sk_c, sub_c, fam_c, conf_c, src_c)
+                    subs_list = v_c.get("subsets")
+                    if isinstance(subs_list, (list, tuple)) and subs_list:
+                        for sv_i in subs_list:
+                            sub_c_i = str(sv_i or "Base").strip() or "Base"
+                            fam_c_i, _, _ = resolve_design_family_root(sub_c_i, known_insert_roots=known_inserts_by_set.get(sk_c))
+                            cmp_records[(canon_c, sk_c, sub_c_i)] = (canon_c, s_c, sk_c, sub_c_i, fam_c_i, conf_c, src_c)
+                    else:
+                        sub_c = str(v_c.get("subset") or "Base").strip() or "Base"
+                        fam_c, _, _ = resolve_design_family_root(sub_c, known_insert_roots=known_inserts_by_set.get(sk_c))
+                        cmp_records[(canon_c, sk_c, sub_c)] = (canon_c, s_c, sk_c, sub_c, fam_c, conf_c, src_c)
         except Exception:
             pass
 
@@ -1580,3 +1899,125 @@ def close_all_catalog_readers() -> None:
             r.close()
         except Exception:
             pass
+
+
+def evaluate_cmp_subset_vetoes(
+    scan_cmp: str,
+    set_name: str,
+    candidate_subsets: Sequence[str],
+    *,
+    subset_cmp_map: Optional[Mapping[str, Any]] = None,
+    catalog_reader: Optional[CatalogReader] = None,
+    disk_back_paths: Optional[Mapping[str, Any]] = None,
+    ocr_fn: Optional[Callable[[Any], list[str]]] = None,
+    base_dir: Optional[Path | str] = None,
+) -> dict[str, Any]:
+    """
+    Subset-Level CMP Code Verification & Veto:
+      - If `scan_cmp` matches `[Base]` CMP and a candidate subset/variation (`First Card`,
+        `75 Years of Topps`, `Flagship Real One Relics`, `Golden Mirror`, `True Photo`,
+        `Flagship Collection`, `Companion`, etc.) has a different known CMP code -> HARD-VETO that subset.
+      - Conversely, if `scan_cmp` matches a variation/insert CMP and differs from `[Base]` CMP ->
+        HARD-VETO `[Base]` (and any other subset whose known CMP differs from `scan_cmp`).
+    """
+    cands = list(candidate_subsets or [])
+    canon_scan = extract_cmp_code_5_to_9(scan_cmp)
+    if not canon_scan or not cands:
+        return {
+            "scan_cmp": canon_scan,
+            "allowed_subsets": cands,
+            "vetoed": {},
+            "matched_subsets": [],
+        }
+
+    eff_map: dict[str, set[str]] = {}
+    if catalog_reader is not None:
+        try:
+            for k, v in catalog_reader.get_subset_cmp_map(
+                set_name,
+                disk_back_paths=disk_back_paths,
+                ocr_fn=ocr_fn,
+                base_dir=base_dir,
+            ).items():
+                eff_map.setdefault(k, set()).update(v)
+        except Exception:
+            pass
+    elif disk_back_paths or base_dir is not None:
+        try:
+            rdr = get_shared_catalog(base_dir=base_dir)
+            for k, v in rdr.get_subset_cmp_map(
+                set_name,
+                disk_back_paths=disk_back_paths,
+                ocr_fn=ocr_fn,
+                base_dir=base_dir,
+            ).items():
+                eff_map.setdefault(k, set()).update(v)
+        except Exception:
+            pass
+
+    if isinstance(subset_cmp_map, Mapping):
+        for k_raw, v_raw in subset_cmp_map.items():
+            sub_k = (
+                str(k_raw)
+                if str(k_raw).startswith("FAM:")
+                else canonical_subset_key(str(k_raw or "Base"), set_name)
+            )
+            vals = [v_raw] if isinstance(v_raw, str) else list(v_raw or [])
+            for cv in vals:
+                cc = extract_cmp_code_5_to_9(cv)
+                if cc:
+                    eff_map.setdefault(sub_k, set()).add(cc)
+
+    def _cmps_for_subset(sub_name: str) -> set[str]:
+        sk_sub = canonical_subset_key(sub_name, set_name)
+        direct = set(eff_map.get(sk_sub) or ())
+        if direct:
+            return direct
+        # Only fall back to family CMP if the subset IS the family root or not an exclusive variation/stamp/relic
+        if not _VARIATION_OR_INSERT_CMP_EXCLUSIVE_RE.search(sub_name):
+            fam_r, _, _ = resolve_design_family_root(sub_name)
+            fam_k = canonical_design_family_key(fam_r)
+            if fam_k and fam_k != "BASE":
+                return set(eff_map.get(f"FAM:{fam_k}") or ())
+        return set()
+
+    base_cmps = set(eff_map.get("BASE") or ())
+    matched_subsets: list[str] = []
+    matched_non_base: list[str] = []
+    for sub_c in cands:
+        c_set = _cmps_for_subset(sub_c)
+        if canon_scan in c_set:
+            matched_subsets.append(sub_c)
+            if canonical_subset_key(sub_c, set_name) != "BASE":
+                matched_non_base.append(sub_c)
+
+    vetoed: dict[str, str] = {}
+    for sub_c in cands:
+        sk_sub = canonical_subset_key(sub_c, set_name)
+        c_set = _cmps_for_subset(sub_c)
+        if sk_sub == "BASE":
+            if base_cmps and canon_scan not in base_cmps:
+                vetoed[sub_c] = f"cmp_base_mismatch(scan={canon_scan},base={sorted(base_cmps)[0]})"
+            elif not base_cmps and matched_non_base and any(
+                _VARIATION_OR_INSERT_CMP_EXCLUSIVE_RE.search(m_s) for m_s in matched_non_base
+            ):
+                vetoed[sub_c] = f"cmp_variation_match(scan={canon_scan})"
+            continue
+
+        if c_set and canon_scan not in c_set:
+            vetoed[sub_c] = f"cmp_subset_mismatch(scan={canon_scan},expected={sorted(c_set)[0]})"
+
+    allowed = [s for s in cands if s not in vetoed]
+    if not allowed:
+        return {
+            "scan_cmp": canon_scan,
+            "allowed_subsets": cands,
+            "vetoed": {},
+            "matched_subsets": matched_subsets,
+        }
+    return {
+        "scan_cmp": canon_scan,
+        "allowed_subsets": allowed,
+        "vetoed": vetoed,
+        "matched_subsets": matched_subsets,
+    }

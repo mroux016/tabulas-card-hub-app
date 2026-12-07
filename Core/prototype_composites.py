@@ -37,6 +37,7 @@ import cv2
 import numpy as np
 from PIL import Image
 
+import Core.config as _cfg
 from Core.catalog_mmap import (
     canonical_design_family_key,
     ensure_shared_catalog,
@@ -75,6 +76,13 @@ _BORDERLESS_NAME_HINT_RE = re.compile(
 
 _PROTO_CACHE_LOCK = threading.RLock()
 _MEM_PROTO_LIBRARIES: dict[tuple[str, int], "PrototypeLibrary"] = {}
+
+_SCANNER_MEM_LOCK = threading.RLock()
+_SCANNER_MEM_CACHE: dict[tuple[str, int], dict[tuple[str, str, str], dict[str, Any]]] = {}
+_MINI_NAME_HINT_RE = re.compile(
+    r"\b(?:mini|tobacco|t206|topps\s+206|a\s*&\s*g\s+back|brooklyn\s+back|no\s+number)\b",
+    re.IGNORECASE,
+)
 
 
 def _coerce_bgr(img: np.ndarray | Image.Image) -> np.ndarray:
@@ -358,6 +366,177 @@ def _detect_borderless_front_visual(sm_bgr: np.ndarray) -> bool:
     if med_l_std >= 22.0 and med_s_std >= 14.0:
         return True
     return False
+
+
+def has_uniform_outer_border_frame(
+    img: np.ndarray | Image.Image,
+    *,
+    is_rgb: bool = False,
+) -> bool:
+    """
+    Returns True when a tight-cropped inner card has a uniform outer border frame (`0.8%–3.3%`),
+    used by Stage-1 `True Photo` Borderless Gate to hard-veto `True Photo` / `True Photo Variation`
+    on bordered cards.
+    """
+    if isinstance(img, Image.Image):
+        bgr = _coerce_bgr(img)
+    else:
+        arr = np.asarray(img)
+        if arr.size == 0:
+            return False
+        if is_rgb and arr.ndim == 3 and arr.shape[2] >= 3:
+            bgr = cv2.cvtColor(np.asarray(arr[:, :, :3], dtype=np.uint8), cv2.COLOR_RGB2BGR)
+        else:
+            bgr = _coerce_bgr(arr)
+    fh, fw = bgr.shape[:2]
+    if fh < 32 or fw < 32:
+        return False
+    target_wh = (350, 250) if fw > fh else (250, 350)
+    sm_bgr = cv2.resize(bgr, target_wh, interpolation=cv2.INTER_AREA)
+    return not _detect_borderless_front_visual(sm_bgr)
+
+
+def is_macro_snippet_reference(
+    img: Any,
+    *,
+    base_ref_img: Any = None,
+    subset_name: str = "",
+    is_rgb: bool = False,
+) -> tuple[bool, str]:
+    """
+    Detects partial macro-zoom TCDB reference uploads (e.g. `First Card 1/1` corner-only zooms
+    or `Real One Relics` swatch-only crops whose aspect ratio or edge structure is not a full card)
+    so they are excluded from full-card `Proto_Finish` and template similarity.
+    """
+    if img is None:
+        return True, "empty_reference"
+    if isinstance(img, (str, Path)):
+        bgr = _imread_unicode_bgr(Path(img))
+        if bgr is None:
+            return True, "unreadable_reference"
+    elif isinstance(img, Image.Image):
+        bgr = _coerce_bgr(img)
+    else:
+        arr = np.asarray(img)
+        if arr.size == 0:
+            return True, "empty_reference"
+        if is_rgb and arr.ndim == 3 and arr.shape[2] >= 3:
+            bgr = cv2.cvtColor(np.asarray(arr[:, :, :3], dtype=np.uint8), cv2.COLOR_RGB2BGR)
+        else:
+            bgr = _coerce_bgr(arr)
+
+    h0, w0 = bgr.shape[:2]
+    if min(h0, w0) < 24:
+        return True, f"tiny_snippet({w0}x{h0})"
+    raw_aspect = float(max(h0, w0)) / float(max(1, min(h0, w0)))
+    if max(h0, w0) < 96 and 1.18 <= raw_aspect <= 1.66:
+        return False, "valid_small_card_tensor"
+
+    trimmed, _ = trim_scanner_margins_bgr(bgr)
+    th, tw = trimmed.shape[:2]
+    if min(th, tw) < 24:
+        return True, f"tiny_trimmed_snippet({tw}x{th})"
+
+    aspect = float(max(th, tw)) / float(max(1, min(th, tw)))
+    is_mini_hint = bool(_MINI_NAME_HINT_RE.search(str(subset_name or "")))
+    max_allowed_aspect = 1.98 if is_mini_hint else 1.66
+    if aspect < 1.18 or aspect > max_allowed_aspect:
+        return True, f"non_card_aspect({aspect:.2f})"
+
+    # Check for L-shaped / 1-2 edge corner-zoom macro crop:
+    # A zoomed-in corner photo balloons the 3% physical card border to >=9% flat strip on 1-2 sides
+    # while the opposite 2 edges slice directly through high-gradient photo/text/swatch interior!
+    target_wh = (280, 200) if tw > th else (200, 280)
+    sm = cv2.resize(trimmed, target_wh, interpolation=cv2.INTER_AREA)
+    sh, sw = sm.shape[:2]
+    lab = cv2.cvtColor(sm, cv2.COLOR_BGR2LAB).astype(np.float32)
+    gray = cv2.cvtColor(sm, cv2.COLOR_BGR2GRAY).astype(np.float32)
+
+    band_t = lab[2 : max(5, int(sh * 0.11)), int(sw * 0.15) : int(sw * 0.85)]
+    band_b = lab[sh - max(5, int(sh * 0.11)) : sh - 2, int(sw * 0.15) : int(sw * 0.85)]
+    band_l = lab[int(sh * 0.15) : int(sh * 0.85), 2 : max(5, int(sw * 0.11))]
+    band_r = lab[int(sh * 0.15) : int(sh * 0.85), sw - max(5, int(sw * 0.11)) : sw - 2]
+
+    edge_t = gray[0:3, int(sw * 0.15) : int(sw * 0.85)]
+    edge_b = gray[sh - 3 : sh, int(sw * 0.15) : int(sw * 0.85)]
+    edge_l = gray[int(sh * 0.15) : int(sh * 0.85), 0:3]
+    edge_r = gray[int(sh * 0.15) : int(sh * 0.85), sw - 3 : sw]
+
+    std_bands = [
+        float(np.std(band_t[:, :, 0])),
+        float(np.std(band_b[:, :, 0])),
+        float(np.std(band_l[:, :, 0])),
+        float(np.std(band_r[:, :, 0])),
+    ]
+    std_edges = [
+        float(np.std(edge_t)),
+        float(np.std(edge_b)),
+        float(np.std(edge_l)),
+        float(np.std(edge_r)),
+    ]
+    means_lab = [
+        np.mean(band_t.reshape(-1, 3), axis=0),
+        np.mean(band_b.reshape(-1, 3), axis=0),
+        np.mean(band_l.reshape(-1, 3), axis=0),
+        np.mean(band_r.reshape(-1, 3), axis=0),
+    ]
+    de_tb = float(np.linalg.norm(means_lab[0] - means_lab[1]))
+    de_lr = float(np.linalg.norm(means_lab[2] - means_lab[3]))
+
+    # Top-vs-Bottom AND Left-vs-Right both show one thick dead-flat margin (<4.5 std over 11% depth)
+    # and the opposite side slicing straight through high-variance interior (>20 std at pixel 0..2, dE > 36)
+    tb_corner_cut = (
+        (std_bands[0] < 4.5 and std_edges[1] > 20.0 and de_tb > 36.0)
+        or (std_bands[1] < 4.5 and std_edges[0] > 20.0 and de_tb > 36.0)
+    )
+    lr_corner_cut = (
+        (std_bands[2] < 4.5 and std_edges[3] > 20.0 and de_lr > 36.0)
+        or (std_bands[3] < 4.5 and std_edges[2] > 20.0 and de_lr > 36.0)
+    )
+    if tb_corner_cut and lr_corner_cut:
+        return True, "asymmetric_corner_macro_crop"
+
+    if base_ref_img is not None:
+        try:
+            if isinstance(base_ref_img, (str, Path)):
+                b_bgr = _imread_unicode_bgr(Path(base_ref_img))
+            elif isinstance(base_ref_img, Image.Image):
+                b_bgr = _coerce_bgr(base_ref_img)
+            else:
+                b_arr = np.asarray(base_ref_img)
+                b_bgr = (
+                    cv2.cvtColor(np.asarray(b_arr[:, :, :3], dtype=np.uint8), cv2.COLOR_RGB2BGR)
+                    if (is_rgb and b_arr.ndim == 3 and b_arr.shape[2] >= 3)
+                    else _coerce_bgr(b_arr)
+                )
+            if b_bgr is not None and b_bgr.size > 0:
+                b_trim, _ = trim_scanner_margins_bgr(b_bgr)
+                b_sm = cv2.resize(b_trim, target_wh, interpolation=cv2.INTER_AREA)
+                cand_subj, _, _ = _extract_subject_and_patch_grid(sm)
+                base_subj, _, _ = _extract_subject_and_patch_grid(b_sm)
+                full_subj_sim = float(np.dot(cand_subj, base_subj))
+                if full_subj_sim < 0.45:
+                    b_gray = cv2.cvtColor(b_sm, cv2.COLOR_BGR2GRAY)
+                    c_gray = cv2.cvtColor(sm, cv2.COLOR_BGR2GRAY)
+                    best_sub_ncc = -1.0
+                    for sc_f in (0.30, 0.38, 0.46, 0.55):
+                        tw_s = max(24, int(round(sw * sc_f)))
+                        th_s = max(24, int(round(sh * sc_f)))
+                        if tw_s >= sw - 8 or th_s >= sh - 8:
+                            continue
+                        tpl = cv2.resize(c_gray, (tw_s, th_s), interpolation=cv2.INTER_AREA)
+                        if float(np.std(tpl)) < 6.0:
+                            continue
+                        res_tm = cv2.matchTemplate(b_gray, tpl, cv2.TM_CCOEFF_NORMED)
+                        m_val = float(np.max(res_tm))
+                        if m_val > best_sub_ncc:
+                            best_sub_ncc = m_val
+                    if best_sub_ncc >= 0.72:
+                        return True, f"subpatch_macro_zoom(ncc={best_sub_ncc:.2f},fullSim={full_subj_sim:.2f})"
+        except Exception:
+            pass
+
+    return False, ""
 
 
 def _extract_subject_and_patch_grid(sm_bgr: np.ndarray) -> tuple[np.ndarray, np.ndarray, Optional[np.ndarray]]:
@@ -726,6 +905,10 @@ def extract_card_dual_vectors(
     *,
     clean_reference: bool = False,
     base_ref_bgr: Optional[np.ndarray | Image.Image] = None,
+    holder_type: str = "auto",
+    source_hint: str = "",
+    strip_holder: bool = False,
+    subset_name: str = "",
 ) -> dict[str, Any]:
     """
     Extracts zone-decomposed card vectors and border/surface statistics:
@@ -734,14 +917,34 @@ def extract_card_dual_vectors(
       - `finish_vec`: `112-d` float32 L2-normalized `0.8%–3.3%` border + foil finish descriptor
       - `border_stats`: dict (`med_chroma`, `p85_chroma`, `p95_chroma`, `v_std`, `spatial_hue_spread`, etc.)
       - `is_borderless_front`: bool
+      - `is_macro_snippet`: bool (True when a reference upload is a partial corner/swatch zoom)
       - `low_res_weight`: float (`1.0` for `>=500px`, down-weighted for `<500px`)
     """
     f_bgr = _coerce_bgr(front_bgr)
+    if not clean_reference and (strip_holder or str(holder_type or "").lower() not in ("", "raw", "none")):
+        try:
+            from Core.parallel_inference import locate_inner_card_in_toploader
+
+            f_rgb_in = cv2.cvtColor(f_bgr, cv2.COLOR_BGR2RGB)
+            tl_f = locate_inner_card_in_toploader(f_rgb_in, holder_type=holder_type, source_hint=source_hint)
+            if tl_f.get("holder_stripped") or tl_f.get("is_toploader"):
+                f_bgr = cv2.cvtColor(tl_f["inner_crop_rgb"], cv2.COLOR_RGB2BGR)
+        except Exception:
+            pass
+
     orig_h, orig_w = f_bgr.shape[:2]
     low_res_weight = compute_low_res_weight(orig_h, orig_w)
     clean_meta: Optional[dict[str, Any]] = None
+    is_macro = False
+    macro_reason = ""
     if clean_reference:
-        f_bgr, clean_meta = clean_reference_image(f_bgr, base_ref_bgr=base_ref_bgr)
+        is_macro, macro_reason = is_macro_snippet_reference(
+            f_bgr,
+            base_ref_img=base_ref_bgr,
+            subset_name=subset_name,
+            is_rgb=False,
+        )
+        f_bgr, clean_meta = clean_reference_image(f_bgr, base_ref_bgr=base_ref_bgr if not is_macro else None)
 
     fh, fw = f_bgr.shape[:2]
     target_wh = (350, 250) if fw > fh else (250, 350)
@@ -754,6 +957,16 @@ def extract_card_dual_vectors(
     back_stats: Optional[dict[str, Any]] = None
     if back_bgr is not None:
         b_bgr = _coerce_bgr(back_bgr)
+        if not clean_reference and (strip_holder or str(holder_type or "").lower() not in ("", "raw", "none")):
+            try:
+                from Core.parallel_inference import locate_inner_card_in_toploader
+
+                b_rgb_in = cv2.cvtColor(b_bgr, cv2.COLOR_BGR2RGB)
+                tl_b = locate_inner_card_in_toploader(b_rgb_in, holder_type=holder_type, source_hint=source_hint)
+                if tl_b.get("holder_stripped") or tl_b.get("is_toploader"):
+                    b_bgr = cv2.cvtColor(tl_b["inner_crop_rgb"], cv2.COLOR_RGB2BGR)
+            except Exception:
+                pass
         if clean_reference:
             b_bgr, _ = trim_scanner_margins_bgr(b_bgr)
         back_stats = _extract_back_cardboard_stats(b_bgr)
@@ -765,6 +978,9 @@ def extract_card_dual_vectors(
         "_raw_finish_vec": raw_finish_vec,
         "border_stats": border_stats,
         "is_borderless_front": bool(is_borderless),
+        "has_uniform_outer_border": not bool(is_borderless),
+        "is_macro_snippet": bool(is_macro),
+        "macro_reason": macro_reason,
         "low_res_weight": float(low_res_weight),
         "back_stats": back_stats,
     }
@@ -986,13 +1202,29 @@ class PrototypeLibrary:
         team_name: str = "",
         allowed_subsets: Optional[list[str]] = None,
         base_dual: Optional[dict[str, Any]] = None,
+        memory_path: Optional[Path | str] = None,
+        scanner_memory_weight: float = 1.5,
+        preloaded_scanner_memory: Optional[dict[tuple[str, str, str], dict[str, Any]]] = None,
     ) -> list[dict[str, Any]]:
         """
         Sub-1ms vectorized Phase 3B scorer comparing `scan_dual`'s `finish_vec` and
-        `Card-Relative Residual` against all `Proto_Finish` composites for `(set_name, design_family_root)`.
+        `Card-Relative Residual` against all `Proto_Finish` composites for `(set_name, design_family_root)`,
+        blending confirmed scanner-native parallel memory at `1.5x` weight over noisy TCDB photos.
         """
         cands = self.get_proto_finishes(set_name, design_family_root=design_family_root, team_name=team_name)
-        if not cands:
+        scanner_mem = (
+            preloaded_scanner_memory
+            if preloaded_scanner_memory is not None
+            else load_scanner_parallel_memory(memory_path=memory_path)
+        )
+        s_key = canonical_set_key(set_name)
+        fam_key = canonical_design_family_key(design_family_root)
+        mem_for_family = {
+            k[2]: v
+            for k, v in scanner_mem.items()
+            if k[0] == s_key and (k[1] == fam_key or not fam_key)
+        }
+        if not cands and not mem_for_family:
             return []
 
         if base_dual is None and card_number:
@@ -1017,6 +1249,7 @@ class PrototypeLibrary:
                 canon_to_display.setdefault(ck_a, s_a)
 
         filtered_cands: list[dict[str, Any]] = []
+        seen_cand_canons: set[str] = set()
         for c in cands:
             sub_c = str(c["parallel_subset"])
             ck_c = canonical_subset_key(sub_c, set_name)
@@ -1036,40 +1269,91 @@ class PrototypeLibrary:
             else:
                 c = dict(c)
                 c["matched_subset"] = sub_c
+            seen_cand_canons.add(canonical_subset_key(c["matched_subset"], set_name))
             filtered_cands.append(c)
 
-        if not filtered_cands:
-            return []
+        scored_by_canon: dict[str, dict[str, Any]] = {}
+        if filtered_cands:
+            f_mat = np.stack([c["finish_vec"] for c in filtered_cands], axis=0)
+            f_sims = f_mat @ scan_f_vec
 
-        f_mat = np.stack([c["finish_vec"] for c in filtered_cands], axis=0)
-        f_sims = f_mat @ scan_f_vec
+            if scan_res_vec is not None:
+                r_mat = np.stack([c["residual_vec"] for c in filtered_cands], axis=0)
+                r_sims = r_mat @ scan_res_vec
+                has_res = np.array([bool(c.get("has_residual")) for c in filtered_cands], dtype=bool)
+                # On borderless cards, Card-Relative Residual carries dominant weight (0.72) to cancel artwork bleed!
+                w_res = 0.72 if is_borderless else 0.52
+                combined = np.where(has_res, (1.0 - w_res) * f_sims + w_res * r_sims, f_sims)
+            else:
+                r_sims = np.zeros(len(filtered_cands), dtype=np.float32)
+                combined = f_sims
 
-        if scan_res_vec is not None:
-            r_mat = np.stack([c["residual_vec"] for c in filtered_cands], axis=0)
-            r_sims = r_mat @ scan_res_vec
-            has_res = np.array([bool(c.get("has_residual")) for c in filtered_cands], dtype=bool)
-            # On borderless cards, Card-Relative Residual carries dominant weight (0.72) to cancel artwork bleed!
-            w_res = 0.72 if is_borderless else 0.52
-            combined = np.where(has_res, (1.0 - w_res) * f_sims + w_res * r_sims, f_sims)
-        else:
-            r_sims = np.zeros(len(filtered_cands), dtype=np.float32)
-            combined = f_sims
-
-        scored: list[dict[str, Any]] = []
-        for i, c in enumerate(filtered_cands):
-            scored.append(
-                {
-                    "subset": str(c["matched_subset"]),
+            for i, c in enumerate(filtered_cands):
+                m_sub = str(c["matched_subset"])
+                mc_k = canonical_subset_key(m_sub, set_name)
+                scored_by_canon[mc_k] = {
+                    "subset": m_sub,
                     "parallel_subset": str(c["parallel_subset"]),
                     "design_family_root": str(c["design_family_root"]),
                     "is_team_conditioned": bool(c.get("is_team_conditioned", False)),
                     "team": str(c.get("team") or ""),
                     "score": round(float(combined[i]), 4),
+                    "tcdb_score": round(float(combined[i]), 4),
+                    "scanner_memory_sim": None,
+                    "used_scanner_memory": False,
                     "finish_sim": round(float(f_sims[i]), 4),
                     "residual_sim": round(float(r_sims[i]), 4),
                     "sample_count": int(c.get("sample_count", 1)),
                 }
-            )
+
+        # Blend scanner-native parallel memory at `1.5x` weight over TCDB photos (or inject directly when TCDB lacks photos)
+        if mem_for_family:
+            w_mem = max(0.1, float(scanner_memory_weight))
+            mem_base_ent = mem_for_family.get("BASE") or mem_for_family.get(canonical_subset_key(design_family_root, set_name))
+            for sub_ck, mem_ent in mem_for_family.items():
+                if allowed_canons is not None and sub_ck not in allowed_canons:
+                    continue
+                mem_fvec = _l2_norm(np.asarray(mem_ent["finish_vec"], dtype=np.float32))
+                mem_f_sim = float(np.dot(scan_f_vec, mem_fvec))
+                mem_comb = mem_f_sim
+                if scan_res_vec is not None and mem_ent.get("raw_finish_vec") is not None:
+                    ref_base_dual = (
+                        {"_raw_finish_vec": mem_base_ent["raw_finish_vec"], "finish_vec": mem_base_ent["finish_vec"]}
+                        if (mem_base_ent is not None and mem_base_ent.get("raw_finish_vec") is not None)
+                        else base_dual
+                    )
+                    if ref_base_dual is not None and sub_ck not in ("BASE", canonical_subset_key(design_family_root, set_name)):
+                        mem_res = compute_card_relative_residual(
+                            {"_raw_finish_vec": mem_ent["raw_finish_vec"], "finish_vec": mem_fvec},
+                            ref_base_dual,
+                        )
+                        w_res_m = 0.72 if is_borderless else 0.52
+                        mem_comb = (1.0 - w_res_m) * mem_f_sim + w_res_m * float(np.dot(scan_res_vec, mem_res))
+
+                if sub_ck in scored_by_canon:
+                    prev_sc = float(scored_by_canon[sub_ck]["tcdb_score"])
+                    blended = (w_mem * mem_comb + 1.0 * prev_sc) / (w_mem + 1.0)
+                    scored_by_canon[sub_ck]["score"] = round(float(blended), 4)
+                    scored_by_canon[sub_ck]["scanner_memory_sim"] = round(float(mem_comb), 4)
+                    scored_by_canon[sub_ck]["used_scanner_memory"] = True
+                else:
+                    disp_sub = canon_to_display.get(sub_ck) or str(mem_ent.get("subset_parallel") or sub_ck)
+                    scored_by_canon[sub_ck] = {
+                        "subset": disp_sub,
+                        "parallel_subset": str(mem_ent.get("subset_parallel") or disp_sub),
+                        "design_family_root": str(mem_ent.get("design_family_root") or design_family_root),
+                        "is_team_conditioned": False,
+                        "team": "",
+                        "score": round(float(mem_comb), 4),
+                        "tcdb_score": None,
+                        "scanner_memory_sim": round(float(mem_comb), 4),
+                        "used_scanner_memory": True,
+                        "finish_sim": round(float(mem_f_sim), 4),
+                        "residual_sim": 0.0,
+                        "sample_count": int(mem_ent.get("sample_count", 1)),
+                    }
+
+        scored = list(scored_by_canon.values())
         scored.sort(key=lambda d: -d["score"])
         return scored
 
@@ -1317,18 +1601,22 @@ def _build_set_prototypes(
         f_bgr = _imread_unicode_bgr(rec["front_path"])
         if f_bgr is None:
             continue
+        is_mac_r, _ = is_macro_snippet_reference(f_bgr, subset_name=rec["parallel_subset"], is_rgb=False)
+        if is_mac_r:
+            continue
         b_bgr = _imread_unicode_bgr(rec["back_path"]) if rec.get("back_path") else None
         clean_f, clean_m = clean_reference_image(f_bgr, base_ref_bgr=None)
-        dual = extract_card_dual_vectors(clean_f, b_bgr, clean_reference=False)
+        dual = extract_card_dual_vectors(clean_f, b_bgr, clean_reference=False, subset_name=rec["parallel_subset"])
         dual["low_res_weight"] = clean_m["low_res_weight"]
         ck = (rec["design_family_key"], rec["norm_cnum"])
         root_bgr_by_card[ck] = clean_f
         root_dual_by_card[ck] = dual
         extracted_by_idx[idx] = dual
 
-    # Second pass: extract parallel uploads aligned via `cv2.phaseCorrelate` against their card's canonical root `_F`
+    # Second pass: extract parallel uploads aligned via `cv2.phaseCorrelate` against their card's canonical root `_F`,
+    # rejecting partial macro-zoom TCDB snippets (`First Card 1/1` corner crops, `Real One Relics` swatch crops)
     for idx, rec in enumerate(enriched):
-        if idx in extracted_by_idx:
+        if idx in extracted_by_idx or rec["is_root_card"]:
             continue
         f_bgr = _imread_unicode_bgr(rec["front_path"])
         if f_bgr is None:
@@ -1336,7 +1624,15 @@ def _build_set_prototypes(
         b_bgr = _imread_unicode_bgr(rec["back_path"]) if rec.get("back_path") else None
         ck = (rec["design_family_key"], rec["norm_cnum"])
         base_f = root_bgr_by_card.get(ck)
-        dual = extract_card_dual_vectors(f_bgr, b_bgr, clean_reference=True, base_ref_bgr=base_f)
+        dual = extract_card_dual_vectors(
+            f_bgr,
+            b_bgr,
+            clean_reference=True,
+            base_ref_bgr=base_f,
+            subset_name=rec["parallel_subset"],
+        )
+        if dual.get("is_macro_snippet"):
+            continue
         extracted_by_idx[idx] = dual
 
     # Aggregate `is_borderless_front` per `(set_key, design_family_key)`
@@ -1894,7 +2190,266 @@ def rebuild_prototype_composites(
     return status
 
 
+_SCANNER_MEM_STAT_TTL: dict[str, tuple[float, dict[tuple[str, str, str], dict[str, Any]]]] = {}
+
+
 def clear_prototype_memory_cache() -> None:
-    """Clears in-memory cached `PrototypeLibrary` handles."""
+    """Clears in-memory cached `PrototypeLibrary` handles and scanner parallel memory cache."""
     with _PROTO_CACHE_LOCK:
         _MEM_PROTO_LIBRARIES.clear()
+    with _SCANNER_MEM_LOCK:
+        _SCANNER_MEM_CACHE.clear()
+        _SCANNER_MEM_STAT_TTL.clear()
+
+
+# ==============================================================================
+# STAGE 3: LIVE SCANNER-NATIVE PARALLEL PROTOTYPE MEMORY (`scanner_parallel_memory.npz`)
+# ==============================================================================
+def get_scanner_parallel_memory_path(
+    memory_path: Optional[Path | str] = None,
+    *,
+    base_dir: Optional[Path | str] = None,
+) -> Path:
+    """Returns `<get_live_base_dir()>/Cache/System/scanner_parallel_memory.npz` (honoring `TABULAS_TEST_VAULT_DIR`)."""
+    if memory_path is not None:
+        return Path(memory_path)
+    live_base = Path(base_dir) if base_dir is not None else get_live_base_dir()
+    test_vault_env = os.environ.get("TABULAS_TEST_VAULT_DIR", "").strip()
+    if test_vault_env and not _cfg._is_temp_override_path(live_base):
+        return Path(test_vault_env) / "scanner_parallel_memory.npz"
+    return live_base / "Cache" / "System" / "scanner_parallel_memory.npz"
+
+
+def load_scanner_parallel_memory(
+    memory_path: Optional[Path | str] = None,
+) -> dict[tuple[str, str, str], dict[str, Any]]:
+    """
+    Loads persisted scanner-native parallel `Finish_Vec` memory keyed by:
+      `(canonical_set_key(Set), canonical_design_family_key(Design_Family_Root), canonical_subset_key(Subset_Parallel, Set))`.
+    """
+    target = get_scanner_parallel_memory_path(memory_path)
+    raw_key = os.path.normcase(str(target))
+    now_mono = time.perf_counter()
+    with _SCANNER_MEM_LOCK:
+        ttl_hit = _SCANNER_MEM_STAT_TTL.get(raw_key)
+        if ttl_hit is not None and (now_mono - ttl_hit[0]) < 0.35:
+            return dict(ttl_hit[1])
+
+    if not target.is_file():
+        with _SCANNER_MEM_LOCK:
+            _SCANNER_MEM_STAT_TTL[raw_key] = (now_mono, {})
+        return {}
+    try:
+        resolved_s = os.path.normcase(str(target.resolve()))
+        mt_ns = int(target.stat().st_mtime_ns)
+    except Exception:
+        return {}
+
+    ck = (resolved_s, mt_ns)
+    with _SCANNER_MEM_LOCK:
+        cached = _SCANNER_MEM_CACHE.get(ck)
+        if cached is not None:
+            _SCANNER_MEM_STAT_TTL[raw_key] = (now_mono, cached)
+            return dict(cached)
+
+    out: dict[tuple[str, str, str], dict[str, Any]] = {}
+    try:
+        with np.load(str(target), allow_pickle=False) as npz:
+            keys_raw = json.loads(str(npz["keys_json"].item()))
+            meta_raw = json.loads(str(npz["meta_json"].item()))
+            f_vecs = np.asarray(npz["finish_vecs"], dtype=np.float32)
+            raw_f_vecs = (
+                np.asarray(npz["raw_finish_vecs"], dtype=np.float32)
+                if "raw_finish_vecs" in npz.files
+                else f_vecs.copy()
+            )
+            for i, k_trip in enumerate(keys_raw):
+                if not isinstance(k_trip, (list, tuple)) or len(k_trip) != 3 or i >= len(f_vecs):
+                    continue
+                kt = (str(k_trip[0]), str(k_trip[1]), str(k_trip[2]))
+                m_i = meta_raw[i] if (isinstance(meta_raw, list) and i < len(meta_raw) and isinstance(meta_raw[i], dict)) else {}
+                out[kt] = {
+                    **m_i,
+                    "key": kt,
+                    "finish_vec": _l2_norm(f_vecs[i]),
+                    "raw_finish_vec": raw_f_vecs[i].copy(),
+                    "sample_count": max(1, int(m_i.get("sample_count", 1) or 1)),
+                }
+    except Exception:
+        return {}
+
+    with _SCANNER_MEM_LOCK:
+        stale = [k for k in _SCANNER_MEM_CACHE if k[0] == resolved_s and k != ck]
+        for sk in stale:
+            _SCANNER_MEM_CACHE.pop(sk, None)
+        _SCANNER_MEM_CACHE[ck] = out
+        _SCANNER_MEM_STAT_TTL[raw_key] = (now_mono, out)
+    return dict(out)
+
+
+def record_scanner_parallel_memory(
+    img_or_path: Any,
+    set_name: str,
+    subset_parallel: str,
+    *,
+    design_family_root: str = "",
+    card_number: str = "",
+    holder_type: str = "auto",
+    memory_path: Optional[Path | str] = None,
+) -> dict[str, Any]:
+    """
+    Persists a confirmed tight-cropped inner-border `Finish_Vec` signature in
+    `<get_live_base_dir()>/Cache/System/scanner_parallel_memory.npz` keyed by:
+      `(canonical_set_key(Set), canonical_design_family_key(Design_Family_Root), canonical_subset_key(Subset_Parallel, Set))`.
+    """
+    s_clean = " ".join(str(set_name or "").split()).strip()
+    sub_clean = " ".join(str(subset_parallel or "").split()).strip()
+    if not s_clean or not sub_clean:
+        return {"ok": False, "error": "missing_set_or_subset"}
+
+    source_hint = ""
+    if isinstance(img_or_path, (str, Path)):
+        p_in = Path(img_or_path)
+        source_hint = str(p_in)
+        bgr = _imread_unicode_bgr(p_in)
+        if bgr is None:
+            return {"ok": False, "error": f"image_not_found:{p_in}"}
+    elif isinstance(img_or_path, Image.Image):
+        bgr = _coerce_bgr(img_or_path)
+    elif isinstance(img_or_path, np.ndarray):
+        if img_or_path.size == 0:
+            return {"ok": False, "error": "empty_image"}
+        bgr = _coerce_bgr(img_or_path)
+    else:
+        return {"ok": False, "error": "unsupported_image_input"}
+
+    # Tight-crop inner physical card (stripping toploader PVC rim & penny sleeve halo)
+    inner_bgr = bgr
+    try:
+        from Core.parallel_inference import locate_inner_card_in_toploader
+
+        rgb_in = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+        tl_res = locate_inner_card_in_toploader(rgb_in, holder_type=holder_type, source_hint=source_hint)
+        inner_rgb = tl_res["inner_crop_rgb"]
+        if not (tl_res.get("holder_stripped") or tl_res.get("is_toploader")):
+            try:
+                from Core.neural_vision import strip_holder_glare_to_inner_card
+
+                inner_rgb, _ = strip_holder_glare_to_inner_card(inner_rgb, holder_hint=holder_type)
+            except Exception:
+                pass
+        inner_bgr = cv2.cvtColor(inner_rgb, cv2.COLOR_RGB2BGR)
+    except Exception:
+        inner_bgr = bgr
+
+    eff_fam_root = str(design_family_root or "").strip()
+    if not eff_fam_root:
+        eff_fam_root, _, _ = resolve_design_family_root(sub_clean)
+    s_key = canonical_set_key(s_clean)
+    fam_key = canonical_design_family_key(eff_fam_root)
+    sub_key = canonical_subset_key(sub_clean, s_clean)
+    if not s_key or not sub_key:
+        return {"ok": False, "error": "invalid_canonical_key"}
+
+    dual = extract_card_dual_vectors(inner_bgr, clean_reference=False, subset_name=sub_clean)
+    new_fvec = _l2_norm(np.asarray(dual["finish_vec"], dtype=np.float32))
+    new_raw_fvec = np.asarray(dual["_raw_finish_vec"], dtype=np.float32)
+
+    target_p = get_scanner_parallel_memory_path(memory_path)
+    target_p.parent.mkdir(parents=True, exist_ok=True)
+    lock_p = target_p.with_suffix(".npz.lock")
+    key_tup = (s_key, fam_key, sub_key)
+
+    with _SCANNER_MEM_LOCK, interprocess_file_lock(lock_p, timeout=15.0):
+        current_map = load_scanner_parallel_memory(target_p)
+        prev = current_map.get(key_tup)
+        cnum_clean = str(card_number or "").strip().lstrip("#")
+        now_s = datetime.now().isoformat(timespec="seconds")
+        if prev is not None:
+            old_n = max(1, int(prev.get("sample_count", 1) or 1))
+            old_f = np.asarray(prev["finish_vec"], dtype=np.float32)
+            old_rf = np.asarray(prev.get("raw_finish_vec", old_f), dtype=np.float32)
+            new_n = old_n + 1
+            merged_f = _l2_norm(old_f * float(old_n) + new_fvec)
+            merged_rf = ((old_rf * float(old_n) + new_raw_fvec) / float(new_n)).astype(np.float32)
+            prev_cnums = [str(x) for x in (prev.get("card_numbers") or []) if str(x)]
+            if cnum_clean and cnum_clean not in prev_cnums:
+                prev_cnums.append(cnum_clean)
+            cnums_list = prev_cnums[-20:]
+        else:
+            new_n = 1
+            merged_f = new_fvec
+            merged_rf = new_raw_fvec
+            cnums_list = [cnum_clean] if cnum_clean else []
+
+        b_stats_clean = {
+            str(bk): round(float(bv), 4)
+            for bk, bv in (dual.get("border_stats") or {}).items()
+            if isinstance(bv, (int, float, np.floating, np.integer))
+        }
+        current_map[key_tup] = {
+            "key": key_tup,
+            "set_name": s_clean,
+            "set_key": s_key,
+            "design_family_root": eff_fam_root,
+            "design_family_key": fam_key,
+            "subset_parallel": sub_clean,
+            "subset_canon": sub_key,
+            "sample_count": new_n,
+            "card_numbers": cnums_list,
+            "border_stats": b_stats_clean,
+            "updated_at": now_s,
+            "finish_vec": merged_f,
+            "raw_finish_vec": merged_rf,
+        }
+
+        ordered_keys = sorted(current_map.keys())
+        f_mat = np.stack([current_map[k]["finish_vec"] for k in ordered_keys], axis=0).astype(np.float32)
+        rf_mat = np.stack([current_map[k]["raw_finish_vec"] for k in ordered_keys], axis=0).astype(np.float32)
+        meta_list = [
+            {
+                mk: mv
+                for mk, mv in current_map[k].items()
+                if mk not in ("finish_vec", "raw_finish_vec", "key")
+            }
+            for k in ordered_keys
+        ]
+        tmp_p = target_p.parent / f"{target_p.stem}.tmp.{os.getpid()}.{threading.get_ident()}.npz"
+        try:
+            np.savez_compressed(
+                str(tmp_p),
+                keys_json=np.array(json.dumps([list(k) for k in ordered_keys])),
+                meta_json=np.array(json.dumps(meta_list)),
+                finish_vecs=f_mat,
+                raw_finish_vecs=rf_mat,
+            )
+            os.replace(str(tmp_p), str(target_p))
+        finally:
+            if tmp_p.exists():
+                try:
+                    tmp_p.unlink()
+                except Exception:
+                    pass
+
+        try:
+            _SCANNER_MEM_STAT_TTL.clear()
+            res_s = os.path.normcase(str(target_p.resolve()))
+            mt_new = int(target_p.stat().st_mtime_ns)
+            stale = [k for k in _SCANNER_MEM_CACHE if k[0] == res_s]
+            for sk_old in stale:
+                _SCANNER_MEM_CACHE.pop(sk_old, None)
+            _SCANNER_MEM_CACHE[(res_s, mt_new)] = dict(current_map)
+            _SCANNER_MEM_STAT_TTL[os.path.normcase(str(target_p))] = (time.perf_counter(), dict(current_map))
+        except Exception:
+            pass
+
+    return {
+        "ok": True,
+        "key": key_tup,
+        "set_name": s_clean,
+        "design_family_root": eff_fam_root,
+        "subset_parallel": sub_clean,
+        "sample_count": new_n,
+        "memory_path": str(target_p),
+        "finish_vec": merged_f,
+    }

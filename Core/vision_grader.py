@@ -66,15 +66,37 @@ def _compute_hybrid_neural_sim(
     if not allow_neural or not is_neural_embeddings_enabled():
         return classical_sim, scan_emb
     try:
+        from Core.prototype_composites import is_macro_snippet_reference
+
+        if ref_crop_rgb is not None:
+            is_mac_n, _ = is_macro_snippet_reference(ref_crop_rgb, is_rgb=True)
+            if is_mac_n:
+                return 0.0, scan_emb
+        elif ref_path:
+            is_mac_p, _ = is_macro_snippet_reference(ref_path)
+            if is_mac_p:
+                return 0.0, scan_emb
+
         eng = get_neural_embedding_engine(load_now=True)
         if eng is None or not eng.is_ready:
             return classical_sim, scan_emb
+
+        eff_scan_rgb = scan_crop_rgb
+        if scan_desc is None and scan_emb is None and isinstance(scan_crop_rgb, np.ndarray) and scan_crop_rgb.size > 0:
+            try:
+                from Core.parallel_inference import locate_inner_card_in_toploader
+
+                tl_n = locate_inner_card_in_toploader(scan_crop_rgb, holder_type="auto")
+                if tl_n.get("holder_stripped") or tl_n.get("is_toploader"):
+                    eff_scan_rgb = tl_n["inner_crop_rgb"]
+            except Exception:
+                eff_scan_rgb = scan_crop_rgb
 
         q_desc = scan_desc
         if q_desc is None and scan_emb is not None:
             q_desc = {"vec": scan_emb}
         if q_desc is None:
-            q_desc = eng.extract_descriptor(scan_crop_rgb, include_color_foil=(match_mode != "identity"))
+            q_desc = eng.extract_descriptor(eff_scan_rgb, include_color_foil=(match_mode != "identity"))
         if not isinstance(q_desc, dict) or q_desc.get("vec") is None:
             return classical_sim, None
         q_emb = q_desc["vec"]
@@ -3591,26 +3613,46 @@ def extract_back_ocr_and_orient(
     tw, th = best_text_img.size
     hdr_crop = best_text_img.crop((int(tw * 0.02), int(th * 0.02), int(tw * 0.98), int(th * 0.32)))
     hdr_np = np.array(hdr_crop)
-    hdr_norm = _run_rapidocr_lines(hdr_np)
+    hdr_items = _run_rapidocr_detailed(hdr_np)
+    hdr_norm = [it["text"] for it in hdr_items]
     hdr_inv = _run_rapidocr_lines(255 - hdr_np)
 
     tr_crop = best_text_img.crop((int(tw * 0.62), int(th * 0.02), int(tw * 0.98), int(th * 0.28)))
     tl_crop = best_text_img.crop((int(tw * 0.02), int(th * 0.02), int(tw * 0.38), int(th * 0.28)))
+    tl_items = _run_rapidocr_detailed(np.array(tl_crop))
+    tr_items = _run_rapidocr_detailed(np.array(tr_crop))
     tc_lines, tc_digits = _extract_top_center_cnum_roi_lines(best_text_img)
-    corner_lines = _run_rapidocr_lines(np.array(tl_crop)) + _run_rapidocr_lines(np.array(tr_crop)) + tc_lines
+    stitched_boxes = (
+        stitch_vertical_card_number_boxes(tl_items)
+        + stitch_vertical_card_number_boxes(tr_items)
+        + stitch_vertical_card_number_boxes(hdr_items)
+    )
+    corner_lines = [it["text"] for it in tl_items] + [it["text"] for it in tr_items] + stitched_boxes + tc_lines
 
     ftr_crop = best_text_img.crop((int(tw * 0.05), int(th * 0.76), int(tw * 0.95), int(th * 0.98)))
     ftr_lines = _run_rapidocr_lines(np.array(ftr_crop))
+    if not _extract_cmp_code_from_blob(ftr_lines):
+        try:
+            from Core.catalog_mmap import extract_cmp_from_back_image_2p5x
+
+            cmp_25 = extract_cmp_from_back_image_2p5x(best_text_img, ocr_fn=_run_rapidocr_lines)
+            if cmp_25:
+                ftr_lines = list(ftr_lines) + [f"CODE#{cmp_25}"]
+        except Exception:
+            pass
 
     # PIL `.rotate(angle)` is CCW; convert to CW degrees (`0, 90, 180, 270`)
     winning_cw = (360 - int(best_angle)) % 360
 
     # Return the truly upright back image (landscape when back is landscape, portrait when portrait!)
     return best_text_img, {
-        "full_lines": hdr_norm + tc_lines + best_text_lines + ftr_lines,
+        "full_lines": hdr_norm + stitched_boxes + tc_lines + best_text_lines + ftr_lines,
         "back_single_pass_lines": list(best_text_lines),
         "header_norm": hdr_norm,
         "header_inv": hdr_inv,
+        "header_boxes": hdr_items,
+        "corner_boxes": tl_items + tr_items,
+        "stitched_box_cnums": stitched_boxes,
         "corner_zoom": corner_lines,
         "top_center_cnum_lines": tc_lines,
         "top_center_cnum_digits": tc_digits,
@@ -3811,7 +3853,7 @@ def _extract_central_artwork_22_78(
             from Core.parallel_inference import locate_inner_card_in_toploader
 
             tl_res = locate_inner_card_in_toploader(work, holder_type=holder_type)
-            if tl_res["is_toploader"]:
+            if tl_res.get("holder_stripped") or tl_res.get("is_toploader"):
                 work = tl_res["inner_crop_rgb"]
             else:
                 from Core.neural_vision import strip_holder_glare_to_inner_card
@@ -4341,16 +4383,33 @@ def orient_scan_back_upright(
     tw, th = upright_card_crop.size
     hdr_crop = upright_card_crop.crop((int(tw * 0.02), int(th * 0.02), max(int(tw * 0.02) + 1, int(tw * 0.98)), max(int(th * 0.02) + 1, int(th * 0.32))))
     hdr_np = np.array(hdr_crop)
-    hdr_norm = _run_rapidocr_lines(hdr_np)
+    hdr_items = _run_rapidocr_detailed(hdr_np)
+    hdr_norm = [it["text"] for it in hdr_items]
     hdr_inv = _run_rapidocr_lines(255 - hdr_np)
 
     tr_crop = upright_card_crop.crop((int(tw * 0.62), int(th * 0.02), max(int(tw * 0.62) + 1, int(tw * 0.98)), max(int(th * 0.02) + 1, int(th * 0.28))))
     tl_crop = upright_card_crop.crop((int(tw * 0.02), int(th * 0.02), max(int(tw * 0.02) + 1, int(tw * 0.38)), max(int(th * 0.02) + 1, int(th * 0.28))))
+    tl_items = _run_rapidocr_detailed(np.array(tl_crop))
+    tr_items = _run_rapidocr_detailed(np.array(tr_crop))
     tc_lines, tc_digits = _extract_top_center_cnum_roi_lines(upright_card_crop)
-    corner_lines = _run_rapidocr_lines(np.array(tl_crop)) + _run_rapidocr_lines(np.array(tr_crop)) + tc_lines
+    stitched_boxes = (
+        stitch_vertical_card_number_boxes(tl_items)
+        + stitch_vertical_card_number_boxes(tr_items)
+        + stitch_vertical_card_number_boxes(hdr_items)
+    )
+    corner_lines = [it["text"] for it in tl_items] + [it["text"] for it in tr_items] + stitched_boxes + tc_lines
 
     ftr_crop = upright_card_crop.crop((int(tw * 0.05), int(th * 0.76), max(int(tw * 0.05) + 1, int(tw * 0.95)), max(int(th * 0.76) + 1, int(th * 0.98))))
     ftr_lines = _run_rapidocr_lines(np.array(ftr_crop))
+    if not _extract_cmp_code_from_blob(ftr_lines):
+        try:
+            from Core.catalog_mmap import extract_cmp_from_back_image_2p5x
+
+            cmp_25 = extract_cmp_from_back_image_2p5x(upright_card_crop, ocr_fn=_run_rapidocr_lines)
+            if cmp_25:
+                ftr_lines = list(ftr_lines) + [f"CODE#{cmp_25}"]
+        except Exception:
+            pass
 
     if learned_fast_exited:
         reason = f"BatchLearnedBackOCR({best_cw}deg_CW,score={best_score:.1f})"
@@ -4362,10 +4421,13 @@ def orient_scan_back_upright(
         reason = f"BackOCR_Fallback({best_cw}deg_CW,score={best_score:.1f})"
 
     ocr_bundle = {
-        "full_lines": hdr_norm + tc_lines + best_lines + ftr_lines,
+        "full_lines": hdr_norm + stitched_boxes + tc_lines + best_lines + ftr_lines,
         "back_single_pass_lines": list(best_lines),
         "header_norm": hdr_norm,
         "header_inv": hdr_inv,
+        "header_boxes": hdr_items,
+        "corner_boxes": tl_items + tr_items,
+        "stitched_box_cnums": stitched_boxes,
         "corner_zoom": corner_lines,
         "top_center_cnum_lines": tc_lines,
         "top_center_cnum_digits": tc_digits,
@@ -5016,15 +5078,16 @@ def _parse_serial_denominator_from_lines(lines: list[str]) -> Optional[str]:
 
 
 def extract_stamped_serial_print_run(
-    front_img: Image.Image,
-    back_ocr_lines: list[str],
+    front_img: Optional[Image.Image],
+    back_ocr_lines: Optional[list[str]] = None,
     front_ocr_lines: Optional[list[str]] = None,
     scan_front_for_stamp: bool = False,
+    back_img: Optional[Image.Image] = None,
 ) -> Optional[str]:
     """
     Detects foil-stamped serial numbers (e.g. 0412/2026, 017/099, 12/50, 1/1) from Back OCR,
-    any already-extracted Front OCR, and (when `scan_front_for_stamp=True` on serial-numbered parallel
-    candidates) targeted Front top/bottom foil-stamp zones.
+    any already-extracted Front OCR, and (when `scan_front_for_stamp=True`) targeted Front + Back
+    top/bottom/corner foil-stamp zones.
     """
     back_hit = _parse_serial_denominator_from_lines(back_ocr_lines or [])
     if back_hit:
@@ -5033,23 +5096,51 @@ def extract_stamped_serial_print_run(
         f_hit = _parse_serial_denominator_from_lines(front_ocr_lines)
         if f_hit:
             return f_hit
-    if scan_front_for_stamp and front_img is not None:
-        try:
-            fw, fh = front_img.size
-            scale = min(1.0, 1100.0 / max(fw, fh))
-            f_sm = front_img.resize((max(80, int(fw * scale)), max(80, int(fh * scale))), Image.Resampling.BILINEAR)
-            f_np = np.array(f_sm)
-            sh, sw = f_np.shape[:2]
-            stamp_lines = []
-            for band in (f_np[: int(sh * 0.25), :], f_np[int(sh * 0.72) :, :]):
-                if band.size == 0:
-                    continue
-                stamp_lines.extend(_run_rapidocr_lines(band))
-                stamp_lines.extend(_run_rapidocr_lines(255 - band))
-            return _parse_serial_denominator_from_lines(stamp_lines)
-        except Exception:
-            pass
+    if scan_front_for_stamp:
+        for side_im in (front_img, back_img):
+            if side_im is None:
+                continue
+            try:
+                fw, fh = side_im.size
+                scale = min(1.0, 1100.0 / max(1, max(fw, fh)))
+                f_sm = side_im.resize((max(80, int(fw * scale)), max(80, int(fh * scale))), Image.Resampling.BILINEAR)
+                f_np = np.array(f_sm.convert("RGB"))
+                sh, sw = f_np.shape[:2]
+                stamp_lines: list[str] = []
+                for band in (
+                    f_np[: int(sh * 0.26), :],
+                    f_np[int(sh * 0.72) :, :],
+                    f_np[int(sh * 0.25) : int(sh * 0.75), : int(sw * 0.24)],
+                    f_np[int(sh * 0.25) : int(sh * 0.75), int(sw * 0.76) :],
+                ):
+                    if band.size == 0:
+                        continue
+                    stamp_lines.extend(_run_rapidocr_lines(band))
+                    stamp_lines.extend(_run_rapidocr_lines(255 - band))
+                hit_s = _parse_serial_denominator_from_lines(stamp_lines)
+                if hit_s:
+                    return hit_s
+            except Exception:
+                pass
     return None
+
+
+def detect_stamped_serial_print_run(
+    front_img: Optional[Image.Image] = None,
+    back_img: Optional[Image.Image] = None,
+    *,
+    back_ocr_lines: Optional[list[str]] = None,
+    front_ocr_lines: Optional[list[str]] = None,
+    scan_margins: bool = True,
+) -> Optional[str]:
+    """Scans Front + Back OCR lines and corner/margin foil-stamp ROIs for `/N` serial print runs."""
+    return extract_stamped_serial_print_run(
+        front_img,
+        back_ocr_lines=list(back_ocr_lines or []),
+        front_ocr_lines=list(front_ocr_lines or []),
+        scan_front_for_stamp=scan_margins,
+        back_img=back_img,
+    )
 
 
 # ==============================================================================
@@ -5066,17 +5157,39 @@ from Core.cmp_indexer import (
 
 
 def _extract_cmp_code_from_blob(full_blob: Any) -> str:
-    return _cmp_extract_code_from_text(full_blob)
+    hit = _cmp_extract_code_from_text(full_blob)
+    if hit:
+        return hit
+    try:
+        from Core.catalog_mmap import extract_cmp_code_5_to_9
+
+        return extract_cmp_code_5_to_9(full_blob)
+    except Exception:
+        return ""
 
 
-def _extract_cmp_code_from_ocr_bundle(ocr_bundle: Optional[dict], fallback_blob: str = "") -> str:
+def _extract_cmp_code_from_ocr_bundle(
+    ocr_bundle: Optional[dict],
+    fallback_blob: str = "",
+    back_img: Optional[Image.Image] = None,
+) -> str:
     if isinstance(ocr_bundle, dict):
         raw_lines = list(ocr_bundle.get("full_lines") or []) + list(ocr_bundle.get("ricoh_0deg") or [])
         # Scan bottom/footer lines in reverse order first since Topps legal/CMP strip sits at bottom
-        hit_rev = _cmp_extract_code_from_text(list(reversed(raw_lines)))
+        hit_rev = _extract_cmp_code_from_blob(list(reversed(raw_lines)))
         if hit_rev:
             return hit_rev
-    return _cmp_extract_code_from_text(fallback_blob)
+    fb_hit = _extract_cmp_code_from_blob(fallback_blob)
+    if fb_hit:
+        return fb_hit
+    if back_img is not None:
+        try:
+            from Core.catalog_mmap import extract_cmp_from_back_image_2p5x
+
+            return extract_cmp_from_back_image_2p5x(back_img, ocr_fn=_run_rapidocr_lines)
+        except Exception:
+            pass
+    return ""
 
 
 def _load_learned_cmp_map() -> dict[str, dict[str, Any]]:
@@ -6001,6 +6114,11 @@ def _score_candidates(
             if not _back_ocr_has_relic_or_auto_text(full_blob) and not has_auto_ocr:
                 score -= 40
 
+        # Kill Set Confirmation Bias: never allow an OCR candidate without an explicit Card_Number
+        # match to reach T1_OCR_Lock (>=155)!
+        if not cnum_matched and score >= 145:
+            score = 144
+
         if score > best_score:
             best_score = score
             best_row = row
@@ -6052,41 +6170,184 @@ def _extract_cnum_tokens_from_line(raw_line: str) -> tuple[set[str], set[str]]:
 
 
 _SPLIT_INSERT_PREFIX_RE = re.compile(r"^#?([A-Z0-9]{1,6})\s*[-\u2010-\u2015]$")
-_SPLIT_INSERT_SUFFIX_RE = re.compile(r"^#?(\d{1,3}[A-Z]?)$")
+_SPLIT_INSERT_SUFFIX_RE = re.compile(r"^#?([A-Z0-9]{1,4})$")
+_BARE_STACKED_PREFIX_STOPWORDS = {
+    "BORN", "HOME", "BATS", "THROWS", "YEAR", "YEARS", "TEAM", "CLUB", "CARD",
+    "SERIES", "TOPPS", "BOWMAN", "FINEST", "CHROME", "DRAFT", "HEIGHT", "WEIGHT",
+    "TOTAL", "TOTALS", "CAREER", "SEASON", "LEAGUE", "MINOR", "MAJOR", "STAT",
+    "STATS", "RECORD", "PITCH", "HITS", "RUNS", "GAMES", "AVG", "ERA", "RBI",
+    "OPS", "WHIP", "WAR", "SO", "BB", "HR", "SB", "AB", "IP", "NO", "NUM",
+}
 
 
-def stitch_split_insert_card_numbers(lines: list, max_gap: int = 3) -> list[str]:
+def _is_valid_stacked_cnum_suffix(tok: str) -> bool:
+    s = str(tok or "").strip().lstrip("#").upper()
+    if not (1 <= len(s) <= 4) or not _SPLIT_INSERT_SUFFIX_RE.match(s):
+        return False
+    if not any(ch.isdigit() for ch in s):
+        return False
+    if re.match(r"^(?:19[5-9]\d|20[0-3]\d)$", s):
+        return False
+    return True
+
+
+def stitch_vertical_card_number_boxes(ocr_items: list | tuple) -> list[str]:
     """
-    Stitches 2-line hyphenated insert card numbers split by back OCR, e.g. `"T91-"` + `"17"` ->
-    `"T91-17"`, `"91B2-"` + `"15"` -> `"91B2-15"`. The prefix must be the last token of a line,
-    contain at least one letter (so `1991-` years / stat ranges never stitch), and the suffix must
-    be the first token of one of the next `max_gap` lines. Returns raw hyphenated strings in order.
+    Universal 2D Bounding-Box Vertical Card-Number Stitcher across ALL sets:
+      - Stitches any OCR box ending with `-` (`91C-`, `T91-`, `SMLB-`, `BCP-`, etc.)
+        OR any short uppercase prefix (`2–6` chars, non-stopword, >=1 letter)
+        positioned directly above (`Δy <= 2.0 * box_h`) a `1–4` char number/code!
+    """
+    if not ocr_items:
+        return []
+    parsed_boxes: list[dict[str, Any]] = []
+    for it in ocr_items:
+        if not isinstance(it, dict):
+            continue
+        txt = strip_accents(str(it.get("text") or "")).strip().upper()
+        box = it.get("box")
+        if not txt or not isinstance(box, (list, tuple)) or len(box) < 2:
+            continue
+        try:
+            if isinstance(box[0], (list, tuple)):
+                xs = [float(pt[0]) for pt in box]
+                ys = [float(pt[1]) for pt in box]
+                x0, x1 = min(xs), max(xs)
+                y0, y1 = min(ys), max(ys)
+            elif len(box) == 4:
+                x0, y0, x1, y1 = float(box[0]), float(box[1]), float(box[2]), float(box[3])
+            else:
+                continue
+        except Exception:
+            continue
+        bh = max(4.0, y1 - y0)
+        bw = max(4.0, x1 - x0)
+        parsed_boxes.append(
+            {
+                "text": txt,
+                "x0": x0,
+                "y0": y0,
+                "x1": x1,
+                "y1": y1,
+                "cx": 0.5 * (x0 + x1),
+                "cy": 0.5 * (y0 + y1),
+                "w": bw,
+                "h": bh,
+            }
+        )
+
+    parsed_boxes.sort(key=lambda b: (b["y0"], b["x0"]))
+    out: list[str] = []
+    seen: set[str] = set()
+
+    for i, top_b in enumerate(parsed_boxes):
+        t_clean = re.sub(r"^(?:NO\.?\s*|CARD\s*)?#?\s*", "", top_b["text"]).strip()
+        if not t_clean:
+            continue
+        has_dash = bool(re.search(r"[-\u2010-\u2015]\s*$", t_clean))
+        pre_core = re.sub(r"\s*[-\u2010-\u2015]\s*$", "", t_clean).strip("#.,:;()[] ")
+        # Allow last token on the top box if preceded by label text (e.g. "NO. 91C-")
+        if " " in pre_core:
+            pre_core = pre_core.split()[-1].strip("#.,:;()[] ")
+        if has_dash:
+            if not re.match(r"^[A-Z0-9]{1,6}$", pre_core):
+                continue
+        else:
+            if not re.match(r"^[A-Z0-9]{2,6}$", pre_core) or pre_core in _BARE_STACKED_PREFIX_STOPWORDS:
+                continue
+        if not any(ch.isalpha() for ch in pre_core) or re.match(r"^(?:19|20)\d{2}$", pre_core):
+            continue
+
+        for j in range(i + 1, len(parsed_boxes)):
+            bot_b = parsed_boxes[j]
+            if bot_b["cy"] <= top_b["cy"]:
+                continue
+            dy_gap = bot_b["y0"] - top_b["y1"]
+            dy_center = bot_b["cy"] - top_b["cy"]
+            if dy_gap > 2.0 * top_b["h"] and dy_center > 2.6 * top_b["h"]:
+                if bot_b["y0"] - top_b["y1"] > 3.5 * top_b["h"]:
+                    break
+                continue
+            if dy_gap < -0.55 * top_b["h"]:
+                continue
+            overlap_x = min(top_b["x1"], bot_b["x1"]) - max(top_b["x0"], bot_b["x0"])
+            max_w = max(top_b["w"], bot_b["w"])
+            min_w = min(top_b["w"], bot_b["w"])
+            horiz_aligned = (overlap_x >= 0.15 * min_w) or (abs(bot_b["cx"] - top_b["cx"]) <= 1.25 * max_w)
+            if not horiz_aligned:
+                continue
+
+            suf_raw = bot_b["text"].strip().split()[0].strip("#.,:;()[]-")
+            if _is_valid_stacked_cnum_suffix(suf_raw):
+                stitched = f"{pre_core}-{suf_raw}"
+                if stitched not in seen:
+                    seen.add(stitched)
+                    out.append(stitched)
+                break
+    return out
+
+
+def stitch_split_insert_card_numbers(
+    lines: list,
+    max_gap: int = 3,
+    ocr_boxes: Optional[list] = None,
+    allow_bare_prefix: bool = False,
+) -> list[str]:
+    """
+    Stitches 2-line vertical card numbers split by back/front OCR across ALL sets:
+      - Any line/box ending with `-` (`"91C-"` + `"80"` -> `"91C-80"`, `"T91-"` + `"17"` -> `"T91-17"`,
+        `"SMLB-"` + `"14"` -> `"SMLB-14"`, `"BCP-"` + `"50"` -> `"BCP-50"`)
+      - Any 2D vertically stacked short uppercase prefix (`2–6` chars) directly above (`Δy <= 2.0 * box_h`)
+        a `1–4` char number/code via `ocr_boxes` (or adjacent lines in tight corner/header ROIs when
+        `allow_bare_prefix=True`).
     """
     out: list[str] = []
     seen: set[str] = set()
+    if ocr_boxes:
+        for sb in stitch_vertical_card_number_boxes(ocr_boxes):
+            if sb not in seen:
+                seen.add(sb)
+                out.append(sb)
+
     clean_lines = [strip_accents(str(l or "")).strip().upper() for l in (lines or [])]
     for i, cur in enumerate(clean_lines):
         if not cur:
             continue
         toks = cur.split()
         last_tok = toks[-1] if toks else ""
-        # Allow `T91 -` (hyphen detached as its own token)
+        # Allow `91C -` (hyphen detached as its own token)
         if last_tok in ("-", "\u2010", "\u2011", "\u2012", "\u2013", "\u2014", "\u2015") and len(toks) >= 2:
             last_tok = toks[-2] + "-"
         m_pre = _SPLIT_INSERT_PREFIX_RE.match(last_tok)
-        if not m_pre:
+        has_dash = bool(m_pre)
+        if m_pre:
+            pre = m_pre.group(1)
+        elif allow_bare_prefix and len(toks) == 1:
+            cand_bare = last_tok.lstrip("#").strip(".,:;()[]")
+            if (
+                re.match(r"^[A-Z0-9]{2,6}$", cand_bare)
+                and cand_bare not in _BARE_STACKED_PREFIX_STOPWORDS
+                and any(ch.isalpha() for ch in cand_bare)
+            ):
+                pre = cand_bare
+            else:
+                continue
+        else:
             continue
-        pre = m_pre.group(1)
+
         if not any(ch.isalpha() for ch in pre) or re.match(r"^(19|20)\d{2}$", pre):
             continue
-        for j in range(i + 1, min(len(clean_lines), i + 1 + max(1, int(max_gap)))):
+        eff_gap = max(1, int(max_gap)) if has_dash else 1
+        for j in range(i + 1, min(len(clean_lines), i + 1 + eff_gap)):
             nxt = clean_lines[j]
             if not nxt:
                 continue
-            first_tok = nxt.split()[0].strip(".,:;()[]")
-            m_suf = _SPLIT_INSERT_SUFFIX_RE.match(first_tok)
-            if m_suf:
-                stitched = f"{pre}-{m_suf.group(1)}"
+            nxt_toks = nxt.split()
+            if not has_dash and len(nxt_toks) > 1:
+                continue
+            first_tok = nxt_toks[0].strip("#.,:;()[]-")
+            if _is_valid_stacked_cnum_suffix(first_tok):
+                stitched = f"{pre}-{first_tok}"
                 if stitched not in seen:
                     seen.add(stitched)
                     out.append(stitched)
@@ -6099,9 +6360,16 @@ def _apply_stitched_insert_cnums(
     cnum_candidates: set,
     series_badge_cnums: Optional[set] = None,
     header_corner_cnums: Optional[set] = None,
+    *,
+    ocr_boxes: Optional[list] = None,
+    allow_bare_prefix: bool = False,
 ) -> list[str]:
-    """Adds stitched insert numbers with badge/header priority and demotes their bare stat-table suffix ints."""
-    stitched = stitch_split_insert_card_numbers(all_lines)
+    """Adds stitched 2-line card numbers with badge/header priority and demotes their bare stat-table suffix ints."""
+    stitched = stitch_split_insert_card_numbers(
+        all_lines,
+        ocr_boxes=ocr_boxes,
+        allow_bare_prefix=allow_bare_prefix,
+    )
     for raw_s in stitched:
         tok = norm(raw_s)
         if not tok:
@@ -6254,10 +6522,29 @@ def match_card_identity(
                 cnum_candidates.add(m_inline_ser.group(1))
                 series_badge_cnums.add(m_inline_ser.group(1))
 
-    # Split 2-line insert numbers (`T91-` / `17`) take priority over stat-table integers
+    # Split 2-line insert & universal vertical stacked card numbers (`91C-` / `80`, `T91-` / `17`, 2D boxes)
     stitched_all: list[str] = []
-    for _st_src in (top_center_lines, corner_zoom, top_norm, top_inv, full_lines, ricoh_lines):
-        stitched_all.extend(_apply_stitched_insert_cnums(list(_st_src or []), cnum_candidates, series_badge_cnums, header_corner_cnums))
+    bundle_boxes = list(ocr_bundle.get("corner_boxes") or []) + list(ocr_bundle.get("header_boxes") or []) + list(ocr_bundle.get("ocr_boxes") or [])
+    if bundle_boxes:
+        stitched_all.extend(
+            _apply_stitched_insert_cnums(
+                [],
+                cnum_candidates,
+                series_badge_cnums,
+                header_corner_cnums,
+                ocr_boxes=bundle_boxes,
+            )
+        )
+    for _st_idx, _st_src in enumerate((top_center_lines, corner_zoom, top_norm, top_inv, full_lines, ricoh_lines)):
+        stitched_all.extend(
+            _apply_stitched_insert_cnums(
+                list(_st_src or []),
+                cnum_candidates,
+                series_badge_cnums,
+                header_corner_cnums,
+                allow_bare_prefix=(_st_idx in (0, 1)),
+            )
+        )
 
     # Promote standalone 1-3 digit card numbers (`1`..`200`) from Top-Center Header ROI when no hyphenated card # exists
     _promote_top_center_standalone_cnums(
@@ -7475,14 +7762,18 @@ def _extract_border_ring_color_stats(
         }
 
     used_tl_locator = False
+    h_raw, w_raw = raw_crop_rgb.shape[:2]
+    raw_ar = float(max(h_raw, w_raw)) / float(max(1, min(h_raw, w_raw)))
     try:
         from Core.parallel_inference import locate_inner_card_in_toploader
 
         tl_loc = locate_inner_card_in_toploader(raw_crop_rgb, holder_type=holder_type)
-        if tl_loc["is_toploader"]:
+        if tl_loc.get("holder_stripped") or tl_loc.get("is_toploader"):
             crop_rgb = tl_loc["inner_crop_rgb"]
             holder_stripped = True
             used_tl_locator = True
+        elif (already_cropped or str(holder_type or "").lower() in ("auto", "raw", "")) and 1.28 <= raw_ar <= 1.52:
+            crop_rgb, holder_stripped = raw_crop_rgb, False
         else:
             from Core.neural_vision import strip_holder_glare_to_inner_card
 
@@ -7495,12 +7786,12 @@ def _extract_border_ring_color_stats(
     sm = cv2.resize(crop_rgb, target_wh, interpolation=cv2.INTER_AREA)
     sh, sw = sm.shape[:2]
 
-    # Sample strictly at 0.8%–3.3% inside located inner card edge on TL scans (3%–8% on standard crops)
-    if used_tl_locator:
+    # Sample strictly at 0.8%–3.8% inside located/already-cropped inner card edge (3%–9% on uncropped mats)
+    if used_tl_locator or already_cropped:
         o_y = max(2, int(round(sh * 0.008)))
         o_x = max(2, int(round(sw * 0.008)))
-        i_y = max(o_y + 3, int(round(sh * 0.033)))
-        i_x = max(o_x + 3, int(round(sw * 0.033)))
+        i_y = max(o_y + 3, int(round(sh * 0.038)))
+        i_x = max(o_x + 3, int(round(sw * 0.038)))
     else:
         o_y = max(2, int(round(sh * 0.03)))
         o_x = max(2, int(round(sw * 0.03)))
@@ -8994,6 +9285,7 @@ def _run_zeroshot_parallel_tournament(
     prototype_bank: Optional[Any] = None,
     scanner_source: Optional[str] = None,
     canonical_insert_root: Optional[str] = None,
+    eliminate_base_and_insert_root: bool = False,
 ) -> dict[str, Any]:
     """
     Runs Card ID v2 `ZeroShotParallelInferencer` across `candidates_to_check` when at least
@@ -9007,6 +9299,7 @@ def _run_zeroshot_parallel_tournament(
         return {}
 
     n_cnum = norm(card_number)
+    raw_cnum_zs = str(card_number or "").strip().lstrip("#")
     canon_size = (560, 784)
     query_canon = cv2.resize(scan_front_cal, canon_size, interpolation=cv2.INTER_AREA)
     canon_ins_key = canonical_subset_key(canonical_insert_root, set_name) if canonical_insert_root else ""
@@ -9016,7 +9309,14 @@ def _run_zeroshot_parallel_tournament(
     for t_sub, t_bkt in (set_tmpls or {}).items():
         if not isinstance(t_bkt, dict):
             continue
-        c_list = (t_bkt.get("cards") or {}).get(n_cnum, [])
+        b_cards_zs = t_bkt.get("cards") or {}
+        c_list = (
+            b_cards_zs.get(n_cnum)
+            or b_cards_zs.get(n_cnum.lower())
+            or b_cards_zs.get(raw_cnum_zs)
+            or b_cards_zs.get(raw_cnum_zs.lower())
+            or []
+        )
         for c_rec in c_list[:1]:
             fp = str(c_rec.get("front_path") or "").strip()
             if fp and Path(fp).exists():
@@ -9076,7 +9376,7 @@ def _run_zeroshot_parallel_tournament(
 
     peer_refs_map: dict[str, dict[str, Any]] = {}
     for p_id, sub_canon_fp_map in cached_set_peers:
-        if p_id == n_cnum:
+        if norm(str(p_id)) == n_cnum:
             continue
         loaded_sub_map: dict[str, Any] = {}
         for sc_k, fp in sub_canon_fp_map.items():
@@ -9124,6 +9424,7 @@ def _run_zeroshot_parallel_tournament(
         card_number=card_number,
         scanner_source=scanner_source,
         canonical_insert_root=canonical_insert_root,
+        eliminate_base_and_insert_root=eliminate_base_and_insert_root,
     )
     return {canonical_subset_key(r.subset_name, set_name): r for r in ranked}
 
@@ -9269,11 +9570,23 @@ def verify_and_correct_parallel_match(
     base_ref_rgb: Optional[np.ndarray] = None
     anchor_ref_canon = "BASE" if has_base_valid else canonical_insert_canon
     raw_cnum_k = str(card_number or "").strip().lstrip("#")
+
+    def _lookup_cards_map_exact(cards_map: dict) -> list:
+        if not isinstance(cards_map, dict):
+            return []
+        return (
+            cards_map.get(n_cnum)
+            or cards_map.get(n_cnum.lower())
+            or cards_map.get(raw_cnum_k)
+            or cards_map.get(raw_cnum_k.lower())
+            or []
+        )
+
     if anchor_ref_canon:
         for t_sub_b, t_bkt_b in set_tmpls.items():
             if isinstance(t_bkt_b, dict) and canonical_subset_key(t_sub_b, set_name) == anchor_ref_canon:
                 b_cards_map = t_bkt_b.get("cards") or {}
-                c_b_exact = b_cards_map.get(n_cnum) or b_cards_map.get(raw_cnum_k) or []
+                c_b_exact = _lookup_cards_map_exact(b_cards_map)
                 for c_b in c_b_exact[:2]:
                     fp_b = c_b.get("front_path") or ""
                     if fp_b and Path(fp_b).exists():
@@ -9318,35 +9631,84 @@ def verify_and_correct_parallel_match(
                     if base_ref_rgb is not None:
                         break
 
-    # Aspect-Constrained Inner-Card Locator + Base-Delta Hard-Lock Gate against Set Library `[Base]` `_F`
+    # Aspect-Constrained Inner-Card Locator + Stage-1 Hard Vetoes + Stage-2 Base-Delta Elimination
     from Core.parallel_inference import (
+        apply_stage1_parallel_eligibility_vetoes,
         evaluate_base_delta_gate,
         format_clean_top3_candidates,
         locate_inner_card_in_toploader,
         sanitize_parallel_candidates,
     )
+    from Core.prototype_composites import is_macro_snippet_reference
 
     tl_front_loc = locate_inner_card_in_toploader(scan_front_crop, holder_type=holder_type, source_hint=source_hint)
-    if tl_front_loc["is_toploader"]:
+    if tl_front_loc.get("holder_stripped") or tl_front_loc.get("is_toploader"):
         scan_front_crop = tl_front_loc["inner_crop_rgb"]
+    if scan_back_crop is not None:
+        tl_back_loc_v = locate_inner_card_in_toploader(scan_back_crop, holder_type=holder_type, source_hint=source_hint)
+        if tl_back_loc_v.get("holder_stripped") or tl_back_loc_v.get("is_toploader"):
+            scan_back_crop = tl_back_loc_v["inner_crop_rgb"]
+
+    # Stage 1: Hard Eligibility Vetoes across candidates_to_check
+    disk_back_map_v: dict[str, list[str]] = {}
+    for t_sub_m, t_bkt_m in (set_tmpls or {}).items():
+        if isinstance(t_bkt_m, dict):
+            for _cn_m, _cl_m in (t_bkt_m.get("cards") or {}).items():
+                for _cr_m in (_cl_m or [])[:1]:
+                    if isinstance(_cr_m, dict) and _cr_m.get("back_path"):
+                        disk_back_map_v.setdefault(t_sub_m, []).append(str(_cr_m["back_path"]))
+                        break
+    s1_res = apply_stage1_parallel_eligibility_vetoes(
+        candidates_to_check,
+        set_name=set_name,
+        card_number=card_number,
+        stamped_serial=detected_serial_denom,
+        print_run_map=pr_map,
+        back_ocr_text=back_ocr_blob,
+        disk_back_paths=disk_back_map_v or None,
+        inner_front_rgb=scan_front_crop,
+        inner_back_rgb=scan_back_crop,
+        card_attributes=card_attributes,
+        ocr_fn=_run_rapidocr_lines,
+    )
+    for v_sub_s1, v_rsn_s1 in (s1_res.get("vetoed") or {}).items():
+        rejected_notes.append(f"S1Veto({v_sub_s1}:{v_rsn_s1})")
+    if s1_res.get("eligible_subsets"):
+        candidates_to_check = list(s1_res["eligible_subsets"])
+        has_base_valid = any(canonical_subset_key(s, set_name) == "BASE" for s in candidates_to_check)
+
+    # Interior-anchored CIELAB calibration (fixes scanner exposure/white balance without washing out borders)
+    scan_front_cal = scan_front_crop
+    if player_base_rgb is not None and bool(RUNTIME_CONFIG.get("enable_lab_interior_calibration", True)):
+        try:
+            from Core.color_calibration import calibrate_scan_to_reference
+
+            scan_front_cal = calibrate_scan_to_reference(
+                scan_front_crop, player_base_rgb, interior_margin=0.15
+            )
+        except Exception:
+            scan_front_cal = scan_front_crop
 
     has_back_auto_relic = _back_ocr_has_relic_or_auto_text(back_ocr_blob) or _ocr_has_autograph_signal(back_ocr_blob)
-    if has_base_valid and player_base_rgb is not None and not has_ag_back_tournament:
+    stage2_eliminate_base = False
+    stage2_elim_note = ""
+    anchor_ref_for_stage2 = player_base_rgb if player_base_rgb is not None else base_ref_rgb
+    if anchor_ref_for_stage2 is not None and not has_ag_back_tournament:
         base_delta_res = evaluate_base_delta_gate(
             scan_front_crop,
-            player_base_rgb,
-            holder_type="raw" if tl_front_loc["is_toploader"] else holder_type,
+            anchor_ref_for_stage2,
+            holder_type="raw" if (tl_front_loc.get("holder_stripped") or tl_front_loc.get("is_toploader")) else holder_type,
             source_hint=source_hint,
             stamped_serial=detected_serial_denom,
             has_back_auto_or_relic_ocr=has_back_auto_relic,
         )
-        if base_delta_res.get("lock_base"):
+        if base_delta_res.get("lock_base") and has_base_valid and player_base_rgb is not None:
             base_sub_name = next((s for s in candidates_to_check if canonical_subset_key(s, set_name) == "BASE"), "Base")
             base_whole_sim = _compute_single_side_whole_image_similarity(scan_front_crop, player_base_rgb)
             b_front_rel = ""
             for t_sub_b, t_bkt_b in set_tmpls.items():
                 if isinstance(t_bkt_b, dict) and canonical_subset_key(t_sub_b, set_name) == "BASE":
-                    c_b_exact = (t_bkt_b.get("cards") or {}).get(n_cnum) or (t_bkt_b.get("cards") or {}).get(raw_cnum_k) or []
+                    c_b_exact = _lookup_cards_map_exact(t_bkt_b.get("cards") or {})
                     if c_b_exact and c_b_exact[0].get("front_path"):
                         b_front_rel = _format_rel_template_ref(Path(c_b_exact[0]["front_path"]), REFERENCE_TEMPLATES_DIR, REVIEWED_CARDS_DIR)
                         break
@@ -9366,18 +9728,17 @@ def verify_and_correct_parallel_match(
                 "back_rel": "",
                 "note": base_delta_res["reason"],
             }
-
-    # Interior-anchored CIELAB calibration (fixes scanner exposure/white balance without washing out borders)
-    scan_front_cal = scan_front_crop
-    if player_base_rgb is not None and bool(RUNTIME_CONFIG.get("enable_lab_interior_calibration", True)):
-        try:
-            from Core.color_calibration import calibrate_scan_to_reference
-
-            scan_front_cal = calibrate_scan_to_reference(
-                scan_front_crop, player_base_rgb, interior_margin=0.15
-            )
-        except Exception:
-            scan_front_cal = scan_front_crop
+        if base_delta_res.get("eliminate_base"):
+            non_root_eligible = [
+                s_e
+                for s_e in candidates_to_check
+                if canonical_subset_key(s_e, set_name) != "BASE"
+                and (not canonical_insert_canon or canonical_subset_key(s_e, set_name) != canonical_insert_canon)
+            ]
+            if non_root_eligible:
+                stage2_eliminate_base = True
+                stage2_elim_note = str(base_delta_res.get("reason") or "Stage2EliminateBase")
+                rejected_notes.append(stage2_elim_note)
 
     # Compute border foil signature and optional neural descriptor on the calibrated tight crop
     q_border_sig = _compute_border_foil_signature(scan_front_cal)
@@ -9414,6 +9775,7 @@ def verify_and_correct_parallel_match(
                 prototype_bank=active_proto_bank,
                 scanner_source=scanner_source,
                 canonical_insert_root=canonical_insert_root,
+                eliminate_base_and_insert_root=stage2_eliminate_base,
             )
         except Exception:
             zs_by_canon = {}
@@ -9501,13 +9863,16 @@ def verify_and_correct_parallel_match(
                 continue
             if canonical_subset_key(t_sub, set_name) == sub_canon:
                 cards_map = t_bkt.get("cards") or {}
-                exact_c_list = cards_map.get(n_cnum) or cards_map.get(raw_cnum_k) or []
+                exact_c_list = _lookup_cards_map_exact(cards_map)
                 for c_rec in exact_c_list[:2]:
-                    if c_rec.get("front_path"):
-                        exact_pairs.append((c_rec.get("front_path", ""), c_rec.get("back_path", "")))
+                    fp_ex = c_rec.get("front_path") or ""
+                    if fp_ex:
+                        is_mac_ex, _ = is_macro_snippet_reference(fp_ex, base_ref_img=player_base_rgb, subset_name=sub_cand, is_rgb=True)
+                        if not is_mac_ex:
+                            exact_pairs.append((fp_ex, c_rec.get("back_path", "")))
                 other_recs = [
                     c_list[0] for k_cn, c_list in cards_map.items()
-                    if k_cn not in (n_cnum, raw_cnum_k, "_GENERIC") and c_list and c_list[0].get("front_path")
+                    if k_cn != "_GENERIC" and norm(str(k_cn)) != n_cnum and c_list and c_list[0].get("front_path")
                 ]
                 if len(other_recs) > eff_sample_limit:
                     step = max(1, len(other_recs) // eff_sample_limit)
@@ -9516,6 +9881,9 @@ def verify_and_correct_parallel_match(
                     fp_e = rec_e.get("front_path") or ""
                     bp_e = rec_e.get("back_path") or ""
                     if fp_e:
+                        is_mac_ot, _ = is_macro_snippet_reference(fp_e, subset_name=sub_cand)
+                        if is_mac_ot:
+                            continue
                         exemplar_front_paths.append(fp_e)
                     if bp_e:
                         exemplar_back_paths.append(bp_e)
@@ -9892,7 +10260,61 @@ def verify_and_correct_parallel_match(
             "back_rel": _format_rel_template_ref(Path(best_bp), REFERENCE_TEMPLATES_DIR, REVIEWED_CARDS_DIR) if best_bp else "",
         })
 
+    def _build_stage2_non_root_fallback() -> Optional[dict]:
+        non_root_cands = [
+            s_e
+            for s_e in candidates_to_check
+            if canonical_subset_key(s_e, set_name) != "BASE"
+            and (not canonical_insert_canon or canonical_subset_key(s_e, set_name) != canonical_insert_canon)
+        ]
+        if not non_root_cands:
+            return None
+        ranked_bdr_fb: list[tuple[float, str]] = []
+        for s_nr in non_root_cands:
+            b_nr = score_border_ring_parallel(
+                scan_front_cal,
+                subset_name=s_nr,
+                base_ref=anchor_ref_for_stage2,
+                scan_already_cropped=True,
+                refs_already_cropped=True,
+                is_insert_family=is_insert_family,
+                is_canonical_insert_root=False,
+            )
+            zs_nr = zs_by_canon.get(canonical_subset_key(s_nr, set_name))
+            zs_bonus = 0.20 * float(zs_nr.total_score) if zs_nr is not None else 0.0
+            ranked_bdr_fb.append((0.55 + float(b_nr.get("score_delta", 0.0)) + zs_bonus, s_nr))
+        ranked_bdr_fb.sort(key=lambda kv: kv[0], reverse=True)
+        best_sc_fb, best_sub_fb = ranked_bdr_fb[0]
+        clean_s2_cands, _ = sanitize_parallel_candidates(
+            [s for _, s in ranked_bdr_fb[:3]],
+            valid_subsets=valid_subsets,
+            set_name=set_name,
+        )
+        return {
+            "subset": best_sub_fb,
+            "score": round(max(0.50, float(best_sc_fb)), 4),
+            "exact_parallel_ref_sim": None,
+            "verified_parallel_lock": False,
+            "self_corrected": (canonical_subset_key(current_subset, set_name) != canonical_subset_key(best_sub_fb, set_name)),
+            "is_ambiguous": True,
+            "top3_str": format_clean_top3_candidates(
+                [(s, max(0.50, sc)) for sc, s in ranked_bdr_fb[:3]],
+                valid_subsets=valid_subsets,
+                set_name=set_name,
+            ),
+            "Parallel_Candidates": " | ".join(clean_s2_cands),
+            "parallel_candidates": clean_s2_cands,
+            "Identification_Signals": f"{stage2_elim_note}->TopEligible({best_sub_fb})",
+            "front_rel": "",
+            "back_rel": "",
+            "note": f"{stage2_elim_note}->TopEligible({best_sub_fb})",
+        }
+
     if not scored:
+        if stage2_eliminate_base:
+            s2_fb_res = _build_stage2_non_root_fallback()
+            if s2_fb_res is not None:
+                return s2_fb_res
         fb_sub_no_ref = "Base" if has_base_valid else (canonical_insert_root or current_subset)
         clean_cands_nr, _ = sanitize_parallel_candidates([fb_sub_no_ref], valid_subsets=valid_subsets, set_name=set_name)
         return {
@@ -9927,22 +10349,27 @@ def verify_and_correct_parallel_match(
     validated: list[dict] = []
     for item in scored:
         if item["is_base"]:
-            if det_sn_val and has_numbered_in_scored:
-                rejected_notes.append(f"SN_BaseDisqualified(#/{det_sn_val})")
+            if (det_sn_val and has_numbered_in_scored) or stage2_eliminate_base:
+                rejected_notes.append(
+                    f"SN_BaseDisqualified(#/{det_sn_val})" if det_sn_val else "Stage2_BaseEliminated"
+                )
                 continue
             validated.append(item)
             continue
 
         if item.get("is_canon_ins_root"):
-            if det_sn_val and has_numbered_in_scored and not item.get("cand_pr_denom"):
-                rejected_notes.append(f"SN_InsertRootDisqualified(#/{det_sn_val})")
+            if (det_sn_val and has_numbered_in_scored and not item.get("cand_pr_denom")) or stage2_eliminate_base:
+                rejected_notes.append(
+                    f"SN_InsertRootDisqualified(#/{det_sn_val})" if det_sn_val else "Stage2_BaseInsertEliminated"
+                )
                 continue
             validated.append(item)
             continue
 
         # Strong Base-Insert Prior Gate: non-canonical insert parallels (Pink Foil, Green Foil, Koi Fish, etc.)
-        # must clear BOTH `>= ins_override_margin` (0.06) score margin AND explicit color/foil evidence!
-        if is_insert_family and canon_ins_entry is not None and not item.get("sn_matches_cand"):
+        # must clear BOTH `>= ins_override_margin` (0.06) score margin AND explicit color/foil evidence,
+        # UNLESS Stage 2 (`stage2_eliminate_base=True`) already proved the physical border is non-Base!
+        if is_insert_family and canon_ins_entry is not None and not item.get("sn_matches_cand") and not stage2_eliminate_base:
             raw_margin_vs_ins = float(item["raw_score"] - canon_ins_entry["raw_score"])
             exact_bdr_delta = (
                 float(item["exact_border"] - canon_ins_entry["exact_border"])
@@ -10006,7 +10433,11 @@ def verify_and_correct_parallel_match(
                     continue
 
         else:
-            req_conf = 0.45 if item.get("sn_matches_cand") else (min_par_conf if item["has_exact"] else min_grp_conf)
+            req_conf = (
+                0.30
+                if stage2_eliminate_base
+                else (0.45 if item.get("sn_matches_cand") else (min_par_conf if item["has_exact"] else min_grp_conf))
+            )
             if item["raw_score"] < req_conf:
                 rejected_notes.append(f"ParLowConf({item['subset']}:{item['raw_score']:.2f})")
                 continue
@@ -10014,9 +10445,21 @@ def verify_and_correct_parallel_match(
         validated.append(item)
 
     if not validated:
-        if base_entry is not None:
+        if stage2_eliminate_base:
+            non_root_fb = [
+                x
+                for x in sorted(scored, key=lambda d: float(d["adj_score"]), reverse=True)
+                if not x["is_base"] and not x.get("is_canon_ins_root")
+            ]
+            if non_root_fb:
+                validated = [non_root_fb[0]]
+            else:
+                s2_fb_res = _build_stage2_non_root_fallback()
+                if s2_fb_res is not None:
+                    return s2_fb_res
+        if not validated and base_entry is not None and not stage2_eliminate_base:
             validated = [base_entry]
-        elif canon_ins_entry is not None:
+        elif not validated and canon_ins_entry is not None and not stage2_eliminate_base:
             validated = [canon_ins_entry]
         else:
             fallback_sub = "Base" if has_base_valid else (canonical_insert_root or current_subset)
@@ -10170,6 +10613,8 @@ def _get_cached_ref_dual_vectors(
             clean_reference=True,
             base_ref_bgr=base_ref_front_bgr,
         )
+        if dual.get("is_macro_snippet"):
+            return None
         with _DUAL_VEC_REF_CACHE_LOCK:
             _DUAL_VEC_REF_CACHE[ck] = dual
             while len(_DUAL_VEC_REF_CACHE) > 512:
@@ -10413,6 +10858,8 @@ def run_phase3b_composite_parallel_matcher(
     base_dual: Optional[dict[str, Any]] = None,
     phase3a_result: Optional[dict[str, Any]] = None,
     proto_library: Any = None,
+    memory_path: Optional[Path | str] = None,
+    scanner_memory_weight: float = 1.5,
 ) -> dict[str, Any]:
     """
     Phase 3B — Sub-1ms Composite Parallel Matcher:
@@ -10424,9 +10871,13 @@ def run_phase3b_composite_parallel_matcher(
     narrowed by `stamped_print_run` when present.
     """
     from Core.catalog_mmap import canonical_design_family_key, resolve_design_family_root
-    from Core.prototype_composites import compute_card_relative_residual, get_prototype_library
+    from Core.prototype_composites import (
+        compute_card_relative_residual,
+        get_prototype_library,
+        load_scanner_parallel_memory,
+    )
 
-    # Warm disk reference dual vectors BEFORE starting the pure vector-scoring timer
+    # Warm disk reference dual vectors & scanner parallel memory BEFORE starting the pure vector-scoring timer
     ref_duals: list[tuple[dict[str, Any], dict[str, Any]]] = []
     target_fk = canonical_design_family_key(design_family_root)
     for d_ref in (disk_parallel_refs or []):
@@ -10442,6 +10893,7 @@ def run_phase3b_composite_parallel_matcher(
             ref_duals.append((d_ref, r_dual))
 
     lib = proto_library if proto_library is not None else get_prototype_library()
+    scanner_mem = load_scanner_parallel_memory(memory_path=memory_path)
 
     t0 = time.perf_counter()
     subs_pool = list(valid_subsets or [])
@@ -10503,8 +10955,9 @@ def run_phase3b_composite_parallel_matcher(
                         "back_path": str(d_ref.get("back_path") or ""),
                     }
 
-    # 2. Vectorized score against set-wide `Proto_Finish` composites
+    # 2. Vectorized score against set-wide `Proto_Finish` composites + Stage-3 Scanner-Native Parallel Memory (`1.5x` weight)
     used_proto = False
+    used_scanner_mem = False
     if lib is not None:
         proto_hits = lib.score_phase3b_parallel_composites(
             scan_dual,
@@ -10514,25 +10967,87 @@ def run_phase3b_composite_parallel_matcher(
             team_name=team_name,
             allowed_subsets=scoring_pool if scoring_pool else None,
             base_dual=base_dual,
+            memory_path=memory_path,
+            scanner_memory_weight=scanner_memory_weight,
+            preloaded_scanner_memory=scanner_mem,
         )
         for ph in proto_hits:
             mc = canonical_subset_key(ph["subset"], set_name)
             if mc in ("BASE", fam_canon) and non_root_pool:
                 continue
             used_proto = True
+            if ph.get("used_scanner_memory"):
+                used_scanner_mem = True
             prev = merged_scores.get(mc)
             if prev is None:
                 merged_scores[mc] = {
                     "subset": ph["subset"],
                     "sub_canon": mc,
                     "score": float(ph["score"]),
-                    "source": "proto_finish",
+                    "source": "scanner_memory" if ph.get("used_scanner_memory") and ph.get("tcdb_score") is None else "proto_finish",
                     "front_path": "",
                     "back_path": "",
                 }
             else:
-                merged_scores[mc]["score"] = 0.58 * prev["score"] + 0.42 * float(ph["score"])
-                merged_scores[mc]["source"] = "direct+proto_finish"
+                if ph.get("used_scanner_memory") and ph.get("scanner_memory_sim") is not None:
+                    # Blend scanner-native parallel memory at `1.5x` weight over direct TCDB photo!
+                    w_m = max(0.1, float(scanner_memory_weight))
+                    merged_scores[mc]["score"] = (w_m * float(ph["scanner_memory_sim"]) + 1.0 * float(prev["score"])) / (w_m + 1.0)
+                    merged_scores[mc]["source"] = "direct+scanner_memory"
+                else:
+                    merged_scores[mc]["score"] = 0.58 * prev["score"] + 0.42 * float(ph["score"])
+                    merged_scores[mc]["source"] = "direct+proto_finish"
+
+    # Direct Stage-3 Scanner-Native Parallel Memory blend even when `lib` (Prototypes disk generation) is None!
+    if not used_scanner_mem and scanner_mem:
+        s_key_m = canonical_set_key(set_name)
+        mem_hits = {
+            k[2]: v
+            for k, v in scanner_mem.items()
+            if k[0] == s_key_m and (k[1] == target_fk or not target_fk)
+        }
+        if mem_hits:
+            w_m = max(0.1, float(scanner_memory_weight))
+            canon_disp = {canonical_subset_key(s, set_name): s for s in scoring_pool}
+            mem_base_e = mem_hits.get("BASE") or mem_hits.get(fam_canon)
+            for sub_ck, mem_e in mem_hits.items():
+                if sub_ck in ("BASE", fam_canon) and non_root_pool:
+                    continue
+                if allowed_canons is not None and sub_ck not in allowed_canons:
+                    continue
+                mem_fvec = np.asarray(mem_e["finish_vec"], dtype=np.float32)
+                n_mf = float(np.linalg.norm(mem_fvec))
+                if n_mf > 1e-6:
+                    mem_fvec = mem_fvec / n_mf
+                mem_f_sim = float(np.dot(scan_f, mem_fvec))
+                mem_sc = mem_f_sim
+                if scan_res is not None and mem_e.get("raw_finish_vec") is not None:
+                    ref_b_d = (
+                        {"_raw_finish_vec": mem_base_e["raw_finish_vec"], "finish_vec": mem_base_e["finish_vec"]}
+                        if (mem_base_e is not None and mem_base_e.get("raw_finish_vec") is not None)
+                        else base_dual
+                    )
+                    if ref_b_d is not None:
+                        mem_res = compute_card_relative_residual(
+                            {"_raw_finish_vec": mem_e["raw_finish_vec"], "finish_vec": mem_fvec},
+                            ref_b_d,
+                        )
+                        mem_sc = (1.0 - w_res) * mem_f_sim + w_res * float(np.dot(scan_res, mem_res))
+                used_proto = True
+                used_scanner_mem = True
+                prev = merged_scores.get(sub_ck)
+                if prev is None:
+                    merged_scores[sub_ck] = {
+                        "subset": canon_disp.get(sub_ck) or str(mem_e.get("subset_parallel") or sub_ck),
+                        "sub_canon": sub_ck,
+                        "score": float(mem_sc),
+                        "source": "scanner_memory",
+                        "front_path": "",
+                        "back_path": "",
+                    }
+                else:
+                    merged_scores[sub_ck]["score"] = (w_m * float(mem_sc) + 1.0 * float(prev["score"])) / (w_m + 1.0)
+                    merged_scores[sub_ck]["source"] = f"{prev['source']}+scanner_memory"
 
     # 3. Semantic Phase 3A anomaly boosts (Advanced Stats, Vintage Stock, Golden Mirror, Stamp, Auto)
     if isinstance(phase3a_result, dict) and scoring_pool:
@@ -11288,7 +11803,7 @@ def identify_and_verify_card_pipeline(
                 pass
             return df_in[df_in["Set"].astype(str).map(canonical_set_key) == target_sk]
 
-        # 1. CMP Code Set Fast-Lock when CMP is already indexed
+        # 1. CMP Code Set Fast-Lock when CMP is already indexed AND Card_Number was explicitly read in OCR!
         if detected_cmp_code and learned_cmp_entry:
             cmp_set_k = canonical_set_key(str(learned_cmp_entry.get("set") or ""))
             cmp_conf_v = float(learned_cmp_entry.get("confidence", 0.0) or 0.0)
@@ -11296,7 +11811,7 @@ def identify_and_verify_card_pipeline(
                 cmp_df = _slice_pool_by_set_key(pool_df, cmp_set_k)
                 if not cmp_df.empty:
                     c_row, c_sc, c_rsn = match_card_identity(bundle_in, cmp_df)
-                    if c_row is not None and c_sc >= 120:
+                    if c_row is not None and c_sc >= 120 and _reasons_have_explicit_ocr_card_number(c_rsn):
                         boosted_sc = int(c_sc + 20)
                         c_yr = extract_set_year(str(c_row["Set"]))
                         return c_row, boosted_sc, f"{c_rsn}+CMP_SetLock({detected_cmp_code})".strip("+"), ({c_yr} if c_yr else None)
@@ -11661,7 +12176,42 @@ def identify_and_verify_card_pipeline(
         t3_locked_same = False
 
         t_12_0 = time.perf_counter()
-        if cur_row is not None and cur_score >= top_tier_thresh:
+        has_explicit_cnum_ocr = _reasons_have_explicit_ocr_card_number(cur_reasons)
+        if cur_row is not None and not has_explicit_cnum_ocr and cur_score >= top_tier_thresh:
+            cur_score = max(0, int(top_tier_thresh) - 10)
+
+        # Kill Set Confirmation Bias: when Card_Number was NOT explicitly read in OCR, run a 4-Angle
+        # (0°/90°/180°/270°) Cropped Front + Back Cardstock Color/Layout Tournament across candidate sets sharing that Player!
+        if cur_row is not None and not has_explicit_cnum_ocr and p_n and p_n != "Unknown Player":
+            tourn_pool = cand_df if (cand_df is not None and not cand_df.empty) else work_root_df
+            tourn_res = run_player_set_4angle_cardstock_tournament(
+                scan_front_crop,
+                scan_back_crop,
+                player_name=p_n,
+                candidate_df=tourn_pool,
+                template_catalog=template_catalog,
+                reviewed_by_card=reviewed_by_card,
+                holder_type=holder_type,
+                source_hint=source_hint,
+                locked_set=locked_set_use,
+            )
+            if tourn_res.get("matched") and tourn_res.get("row") is not None:
+                win_f_cw = int(tourn_res.get("best_front_cw", 0) or 0) % 360
+                win_b_cw = int(tourn_res.get("best_back_cw", 0) or 0) % 360
+                if win_f_cw in (90, 180, 270) and _auto_rotate_front_cw == 0:
+                    _apply_front_cw_rotation(win_f_cw)
+                if win_b_cw in (90, 180, 270) and _auto_rotate_back_cw == 0:
+                    _apply_back_cw_rotation(win_b_cw)
+                cur_row = tourn_res["row"]
+                s_n, cn_s, p_n, t_n, a_s, v_subs = _unpack_row_from(cur_row, par_map_use, locked_set_use)
+                id_sim = max(id_sim, float(tourn_res.get("score", 0.0)))
+                base_tested_sim = max(base_tested_sim, id_sim)
+                m_front = str(tourn_res.get("front_rel") or m_front)
+                m_back = str(tourn_res.get("back_rel") or m_back)
+                orig_src = "Set4AngleTournament"
+                cur_reasons = f"{cur_reasons}+{tourn_res['reason']}".strip("+")
+
+        if cur_row is not None and has_explicit_cnum_ocr and cur_score >= top_tier_thresh:
             t_tag = "T1_OCR_Lock"
             cur_reasons = f"{cur_reasons}+T1_OCR_Lock".strip("+")
             t1_sub_chk = _pick_identity_verify_subset(s_n, v_subs, locked_sub_use)
@@ -12083,28 +12633,42 @@ def identify_and_verify_card_pipeline(
         t5_par_pool = base_parallels_map if (outside_scope_filter and allow_scope_escape_hatch) else work_parallels_map
         if eff_allow_cardsight:
             cs_res = identify_card_with_cardsight_fallback(
-                front_img=front_img,
+                front_img,
+                checklist_df=t5_df_pool,
+                back_img=back_oriented,
+                sport_hint=detected_sport,
+                ocr_signals=working_ocr_bundle,
+                allow_back_api_call=False,
                 front_box=front_box,
-                root_df=t5_df_pool,
                 parallels_map=t5_par_pool,
                 locked_set="" if outside_scope_filter else clean_locked_set,
                 skip_reason_out=t5_skip_box,
                 excluded_identities=excluded_identities,
+                holder_type=holder_type,
+                source_hint=source_hint,
             )
-            t5_skip_reason = str(t5_skip_box.get("reason") or "")
+            t5_skip_reason = str(
+                (cs_res.get("reason") if isinstance(cs_res, dict) else "")
+                or t5_skip_box.get("reason")
+                or ""
+            )
         else:
             cs_res = None
             t5_skip_reason = "allow_cardsight_disabled"
         dt_t5 = time.perf_counter() - t_t5_start
         phase_timings["t5_cs"] = round(dt_t5, 6)
         phase_timings["t5_cs_s"] = round(dt_t5, 6)
-        if cs_res is not None:
+        if isinstance(cs_res, dict) and cs_res.get("Set"):
             set_name = cs_res["Set"]
             cnum_str = cs_res["Card_Number"]
             player_name = cs_res["Player"]
-            team_name = cs_res["Team"]
-            attr_str = cs_res["Attributes"]
-            valid_subsets = cs_res["valid_subsets"]
+            team_name = cs_res.get("Team", "")
+            attr_str = cs_res.get("Attributes", "")
+            valid_subsets = list(cs_res.get("valid_subsets") or [cs_res.get("Subset") or "Base"])
+            if cs_res.get("Subset"):
+                chosen_sub = str(cs_res["Subset"])
+            if cs_res.get("Print_Run"):
+                stamped_pr = format_print_run(cs_res["Print_Run"])
             tier_tag = "T5_CardSightAI"
             ocr_reasons = f"{ocr_reasons}+T5_CardSightAI".strip("+")
             if cnum_str != "0":
@@ -12139,6 +12703,7 @@ def identify_and_verify_card_pipeline(
     # ------------------------------------------------------------------
     t_par_start = time.perf_counter()
     parallel_conf: Optional[float] = None
+    effective_stamped_pr: Optional[str] = stamped_pr
     eff_locked_sub = "" if outside_scope_filter else clean_locked_subset
     is_locked_base = bool(eff_locked_sub and canonical_subset_key(eff_locked_sub, set_name) == "BASE")
 
@@ -12676,6 +13241,7 @@ def identify_and_verify_card_pipeline(
     except Exception:
         pass
 
+    final_stamped_pr = format_print_run(effective_stamped_pr or "")
     final_payload = {
         "Set": set_name,
         "Card_Number": cnum_str,
@@ -12684,6 +13250,8 @@ def identify_and_verify_card_pipeline(
         "Attributes": attr_str,
         "Subset": chosen_sub,
         "Subset_Parallel": chosen_sub,
+        "Print_Run": final_stamped_pr,
+        "detected_serial_denom": final_stamped_pr,
         "Unknown_Card": False,
         "best_subject_sim": round(best_subj_sim, 4),
         "has_exact_cmp_anchor": bool(detected_cmp_code and learned_cmp_entry),
@@ -13055,14 +13623,16 @@ def detect_parallel_variant(
     # 1. Aspect-Constrained Inner Card-Edge Isolation First (strip outer PVC toploader / penny-sleeve margin)
     from Core.neural_vision import strip_holder_glare_to_inner_card
     from Core.parallel_inference import (
+        apply_stage1_parallel_eligibility_vetoes,
         evaluate_base_delta_gate,
         format_clean_top3_candidates,
         locate_inner_card_in_toploader,
         sanitize_parallel_candidates,
     )
+    from Core.prototype_composites import is_macro_snippet_reference
 
     tl_loc_front = locate_inner_card_in_toploader(raw_front_crop, holder_type=holder_type, source_hint=source_hint)
-    if tl_loc_front["is_toploader"]:
+    if tl_loc_front.get("holder_stripped") or tl_loc_front.get("is_toploader"):
         inner_front_crop = tl_loc_front["inner_crop_rgb"]
         f_holder_stripped = True
     else:
@@ -13070,7 +13640,7 @@ def detect_parallel_variant(
     inner_back_crop = raw_back_crop
     if raw_back_crop is not None:
         tl_loc_back = locate_inner_card_in_toploader(raw_back_crop, holder_type=holder_type, source_hint=source_hint)
-        if tl_loc_back["is_toploader"]:
+        if tl_loc_back.get("holder_stripped") or tl_loc_back.get("is_toploader"):
             inner_back_crop = tl_loc_back["inner_crop_rgb"]
         else:
             inner_back_crop, _ = strip_holder_glare_to_inner_card(raw_back_crop, holder_hint=holder_type)
@@ -13135,8 +13705,8 @@ def detect_parallel_variant(
                 "note": f"SerialPrintRunLock({only_sn_sub}:#/{eff_sn})",
             }
 
-    # 3. Direct Set Library Parallel Image Comparison across ALL reference variants on disk
-    all_disk_refs = (
+    # 3. Direct Set Library Parallel Image Comparison across ALL full-card reference variants on disk
+    raw_disk_refs = (
         list(disk_parallel_refs)
         if disk_parallel_refs is not None
         else collect_reference_variants_for_card(
@@ -13148,6 +13718,37 @@ def detect_parallel_variant(
             allow_disk_scan=True,
         )
     )
+    all_disk_refs: list[dict] = []
+    disk_back_map_det: dict[str, list[str]] = {}
+    for d_r in (raw_disk_refs or []):
+        fp_chk = str(d_r.get("front_path") or "")
+        sub_chk_r = str(d_r.get("subset") or "Base")
+        if fp_chk and Path(fp_chk).exists():
+            is_mac_d, _ = is_macro_snippet_reference(fp_chk, subset_name=sub_chk_r)
+            if is_mac_d:
+                continue
+        all_disk_refs.append(d_r)
+        if d_r.get("back_path") and Path(str(d_r["back_path"])).exists():
+            disk_back_map_det.setdefault(sub_chk_r, []).append(str(d_r["back_path"]))
+
+    # Run Stage-1 Hard Eligibility Vetoes across narrowed_subs BEFORE hydrating disk refs or Phase 3A/3B!
+    s1_det = apply_stage1_parallel_eligibility_vetoes(
+        narrowed_subs,
+        set_name=set_name,
+        card_number=card_number,
+        stamped_serial=eff_sn,
+        print_run_map=print_run_map,
+        front_ocr_text=list(front_ocr_lines or []),
+        back_ocr_text=list(back_ocr_lines or []) + ([back_ocr_blob] if back_ocr_blob else []),
+        disk_back_paths=disk_back_map_det or None,
+        inner_front_rgb=inner_front_crop,
+        inner_back_rgb=inner_back_crop,
+        card_attributes=card_attributes,
+        ocr_fn=_run_rapidocr_lines,
+    )
+    if s1_det.get("eligible_subsets"):
+        narrowed_subs = list(s1_det["eligible_subsets"])
+    s1_vetoed_canons = {canonical_subset_key(vs, set_name) for vs in (s1_det.get("vetoed") or {}).keys()}
 
     # Ensure disk parallel refs are hydrated into a local `template_catalog` view so `verify_and_correct_parallel_match` sees them too
     s_key = canonical_set_key(set_name)
@@ -13159,12 +13760,32 @@ def detect_parallel_variant(
         for d_ref in all_disk_refs:
             raw_d_sub = str(d_ref.get("subset") or "Base").strip()
             mapped_sub = raw_d_sub
-            for vs_cand in narrowed_subs:
+            for vs_cand in valid_subs_list:
                 if _subset_tolerant_eq(raw_d_sub, vs_cand, set_name):
                     mapped_sub = vs_cand
                     break
             d_ref["mapped_subset"] = mapped_sub
+            if canonical_subset_key(mapped_sub, set_name) in s1_vetoed_canons:
+                continue
             if not eff_sn and all(canonical_subset_key(mapped_sub, set_name) != canonical_subset_key(x, set_name) for x in narrowed_subs):
+                # Check Stage-1 eligibility for newly discovered disk subset too
+                chk_new = apply_stage1_parallel_eligibility_vetoes(
+                    ["Base", mapped_sub],
+                    set_name=set_name,
+                    card_number=card_number,
+                    stamped_serial=eff_sn,
+                    print_run_map=print_run_map,
+                    front_ocr_text=list(front_ocr_lines or []),
+                    back_ocr_text=list(back_ocr_lines or []) + ([back_ocr_blob] if back_ocr_blob else []),
+                    disk_back_paths=disk_back_map_det or None,
+                    inner_front_rgb=inner_front_crop,
+                    inner_back_rgb=inner_back_crop,
+                    card_attributes=card_attributes,
+                    ocr_fn=_run_rapidocr_lines,
+                )
+                if mapped_sub in (chk_new.get("vetoed") or {}):
+                    s1_vetoed_canons.add(canonical_subset_key(mapped_sub, set_name))
+                    continue
                 narrowed_subs.append(mapped_sub)
             sub_bkt = dict(set_bkt_copy.get(mapped_sub) or {"front_vecs": [], "back_vecs": [], "cards": {}})
             cards_copy = dict(sub_bkt.get("cards") or {})
@@ -13219,6 +13840,25 @@ def detect_parallel_variant(
         except Exception:
             b_inner_cal = None
 
+    stage2_det_elim_base = False
+    if b_inner_cal is not None:
+        s2_det_gate = evaluate_base_delta_gate(
+            inner_front_crop,
+            b_inner_cal,
+            holder_type="raw",
+            source_hint=source_hint,
+            stamped_serial=eff_sn,
+            has_back_auto_or_relic_ocr=bool(s1_det.get("has_auth_ocr")),
+        )
+        if s2_det_gate.get("eliminate_base"):
+            non_root_det = [
+                s_c for s_c in narrowed_subs if canonical_subset_key(s_c, set_name) not in ("BASE", fam_canon_det)
+            ]
+            if non_root_det:
+                stage2_det_elim_base = True
+                narrowed_subs = non_root_det
+                has_root_in_narrowed = False
+
     if b_inner_cal is not None or (proto_lib_det is not None and proto_lib_det.get_proto_card(set_name, fam_root_det, card_number) is not None):
         phase3a_res = evaluate_phase3a_base_exclusion(
             inner_front_crop,
@@ -13235,6 +13875,7 @@ def detect_parallel_variant(
         )
         if (
             phase3a_res.get("lock_base")
+            and not stage2_det_elim_base
             and has_root_in_narrowed
             and not eff_sn
             and not has_ag_back_cands
@@ -13358,10 +13999,16 @@ def detect_parallel_variant(
                 continue
             m_sub = str(d_ref.get("mapped_subset") or d_ref.get("subset") or "Base")
             m_canon = canonical_subset_key(m_sub, set_name)
-            if eff_sn and m_canon not in allowed_canons:
+            if m_canon in s1_vetoed_canons:
+                continue
+            if (eff_sn or stage2_det_elim_base) and m_canon not in allowed_canons:
                 continue
             if _is_golden_mirror_subset(m_sub) and inner_back_crop is not None and gold_back_sc < 0.18:
                 continue
+            if b_inner_cal is not None and m_canon not in ("BASE", fam_canon_det):
+                is_mac_sub, _ = is_macro_snippet_reference(fp_d, base_ref_img=b_inner_cal, subset_name=m_sub, is_rgb=True)
+                if is_mac_sub:
+                    continue
             try:
                 ref_rgb_raw = _get_cached_cand_ref_rgb(fp_d)
                 if ref_rgb_raw is None:
@@ -14344,152 +14991,950 @@ def match_front_to_templates(
     )
 
 
-def identify_card_with_cardsight_fallback(
-    front_img: Image.Image,
-    front_box: tuple[int, int, int, int],
-    root_df: pd.DataFrame,
-    parallels_map: dict,
+_CARDSIGHT_UUID_HEX_RE = re.compile(
+    r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+)
+
+
+def _reasons_have_explicit_ocr_card_number(reasons_in: Any) -> bool:
+    """Returns True ONLY when an explicit `Card#(...)` / `Insert#(...)` token was matched in OCR."""
+    if isinstance(reasons_in, (list, tuple, set)):
+        s_r = "+".join(str(x) for x in reasons_in if x)
+    else:
+        s_r = str(reasons_in or "")
+    return ("Card#(" in s_r) or ("Insert#(" in s_r) or ("LL_Card#Match" in s_r)
+
+
+def _ensure_checklist_norm_cols(df_in: pd.DataFrame) -> pd.DataFrame:
+    """Ensures `Card Number`, `Player`, `Subset`, `Team`, `norm_cnum`, and `norm_player` exist on `df_in`."""
+    out = sanitize_checklist_df(df_in).copy()
+    if "Card Number" not in out.columns and "Card_Number" in out.columns:
+        out["Card Number"] = out["Card_Number"]
+    if "Card Number" not in out.columns:
+        out["Card Number"] = ""
+    if "Player" not in out.columns:
+        out["Player"] = ""
+    if "Subset" not in out.columns and "Subset_Parallel" in out.columns:
+        out["Subset"] = out["Subset_Parallel"]
+    if "Subset" not in out.columns:
+        out["Subset"] = "Base"
+    if "Team" not in out.columns:
+        out["Team"] = ""
+    if "norm_cnum" not in out.columns:
+        out["norm_cnum"] = out["Card Number"].astype(str).map(lambda x: norm(x.strip().lstrip("#")))
+    if "norm_player" not in out.columns:
+        out["norm_player"] = out["Player"].astype(str).map(norm)
+    return out
+
+
+def run_player_set_4angle_cardstock_tournament(
+    scan_front_rgb: Any,
+    scan_back_rgb: Any = None,
+    *,
+    player_name: str,
+    candidate_df: Optional[pd.DataFrame],
+    template_catalog: Optional[dict] = None,
+    reviewed_by_card: Optional[dict] = None,
+    templates_dir: Optional[Path] = None,
+    holder_type: str = "auto",
+    source_hint: str = "",
     locked_set: str = "",
-    skip_reason_out: Optional[dict] = None,
-    excluded_identities: Any = None,
-) -> Optional[dict]:
-    eff_api_key = str(
+) -> dict[str, Any]:
+    """
+    4-Angle (`0°/90°/180°/270°`) Cropped Front + Back Cardstock Color/Layout Tournament:
+    Breaks set confirmation bias when `Player` is read in OCR without an explicit `Card_Number`
+    by evaluating all 4 CW orientations of tight-cropped Front (`Subject_Vec` + layout + border color)
+    and Back (cardboard `CIELAB` cardstock tint + `16x24` structural layout) across candidate sets
+    sharing `player_name`.
+    """
+    if candidate_df is None or candidate_df.empty or not player_name:
+        return {"matched": False, "reason": "empty_candidates"}
+
+    from Core.parallel_inference import locate_inner_card_in_toploader
+    from Core.prototype_composites import extract_card_dual_vectors
+
+    def _to_tight_rgb(im_in: Any) -> Optional[np.ndarray]:
+        if im_in is None:
+            return None
+        rgb = _coerce_id_crop_rgb(im_in) if not isinstance(im_in, np.ndarray) else np.asarray(im_in[:, :, :3], dtype=np.uint8)
+        if rgb.size == 0:
+            return None
+        tl = locate_inner_card_in_toploader(rgb, holder_type=holder_type, source_hint=source_hint)
+        out_c = tl["inner_crop_rgb"]
+        if not (tl.get("holder_stripped") or tl.get("is_toploader")):
+            try:
+                from Core.neural_vision import strip_holder_glare_to_inner_card
+
+                out_c, _ = strip_holder_glare_to_inner_card(out_c, holder_hint=holder_type)
+            except Exception:
+                pass
+        return out_c
+
+    def _rot_rgb_cw(arr: np.ndarray, cw: int) -> np.ndarray:
+        c = int(cw) % 360
+        if c == 90:
+            return cv2.rotate(arr, cv2.ROTATE_90_CLOCKWISE)
+        if c == 180:
+            return cv2.rotate(arr, cv2.ROTATE_180)
+        if c == 270:
+            return cv2.rotate(arr, cv2.ROTATE_90_COUNTERCLOCKWISE)
+        return arr
+
+    def _back_cardstock_layout_vec(rgb_b: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        wh = (240, 336) if rgb_b.shape[0] >= rgb_b.shape[1] else (336, 240)
+        rs = cv2.resize(rgb_b, wh, interpolation=cv2.INTER_AREA)
+        lab = cv2.cvtColor(rs, cv2.COLOR_RGB2LAB).astype(np.float32)
+        gray = cv2.cvtColor(rs, cv2.COLOR_RGB2GRAY).astype(np.float32)
+        h_b, w_b = rs.shape[:2]
+        stock_med = np.median(lab[int(h_b * 0.08) : int(h_b * 0.92), int(w_b * 0.08) : int(w_b * 0.92)].reshape(-1, 3), axis=0)
+        lay = cv2.resize(gray, (16, 24) if h_b >= w_b else (24, 16), interpolation=cv2.INTER_AREA).ravel()
+        lay_z = lay - float(np.mean(lay))
+        ln = float(np.linalg.norm(lay_z))
+        if ln > 1e-6:
+            lay_z = lay_z / ln
+        return stock_med, lay_z
+
+    f_crop = _to_tight_rgb(scan_front_rgb)
+    b_crop = _to_tight_rgb(scan_back_rgb)
+    if f_crop is None and b_crop is None:
+        return {"matched": False, "reason": "missing_scan_crops"}
+
+    n_plr = norm(player_name)
+    work_df = _ensure_checklist_norm_cols(candidate_df)
+    if locked_set:
+        work_df = work_df[work_df["Set"].astype(str).map(canonical_set_key) == canonical_set_key(locked_set)]
+    plr_df = work_df[work_df["norm_player"].apply(lambda x: bool(x) and (x == n_plr or n_plr in x or x in n_plr))]
+    if plr_df.empty:
+        return {"matched": False, "reason": "no_player_rows"}
+
+    f_by_cw: dict[int, tuple[np.ndarray, dict[str, Any]]] = {}
+    if f_crop is not None:
+        for cw in (0, 90, 180, 270):
+            rc = _rot_rgb_cw(f_crop, cw)
+            f_by_cw[cw] = (rc, extract_card_dual_vectors(cv2.cvtColor(rc, cv2.COLOR_RGB2BGR), clean_reference=False))
+
+    b_by_cw: dict[int, tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
+    if b_crop is not None:
+        for cw in (0, 90, 180, 270):
+            rb = _rot_rgb_cw(b_crop, cw)
+            st_m, ly_v = _back_cardstock_layout_vec(rb)
+            b_by_cw[cw] = (rb, st_m, ly_v)
+
+    t_cat = template_catalog if isinstance(template_catalog, dict) else {}
+    rev_cat = reviewed_by_card if isinstance(reviewed_by_card, dict) else {}
+    t_dir = templates_dir or REFERENCE_TEMPLATES_DIR
+
+    seen_set_cnum: set[tuple[str, str]] = set()
+    cand_rows: list[Any] = []
+    for _, r in plr_df.iterrows():
+        sk_r = (canonical_set_key(str(r["Set"])), norm(str(r["Card Number"])))
+        if sk_r not in seen_set_cnum:
+            seen_set_cnum.add(sk_r)
+            cand_rows.append(r)
+        if len(cand_rows) >= 28:
+            break
+
+    best_entry: Optional[dict[str, Any]] = None
+    for r in cand_rows:
+        s_cand = str(r["Set"]).strip()
+        sub_cand = str(r.get("Subset") or "Base").strip() or "Base"
+        cn_cand = str(r["Card Number"]).strip().lstrip("#")
+        ref_hit = resolve_reference_card_tolerant(
+            s_cand,
+            sub_cand,
+            cn_cand,
+            template_catalog=t_cat,
+            templates_dir=t_dir,
+        )
+        fp_s = str((ref_hit or {}).get("front_path") or "")
+        bp_s = str((ref_hit or {}).get("back_path") or "")
+        if not fp_s and not bp_s:
+            # Check reviewed_by_card or set-level exemplar back/front layout for cardstock color matching
+            s_k = canonical_set_key(s_cand)
+            revs = rev_cat.get((s_k, norm(cn_cand))) or []
+            if revs and len(revs[0]) >= 4:
+                fp_s = str(revs[0][3] or "")
+                bp_s = str(revs[0][4] if len(revs[0]) >= 5 else "")
+            if not fp_s and not bp_s and s_k in t_cat:
+                for _sb_k, _bkt in (t_cat.get(s_k) or {}).items():
+                    if isinstance(_bkt, dict):
+                        for _cl in (_bkt.get("cards") or {}).values():
+                            if _cl and isinstance(_cl[0], dict):
+                                bp_s = str(_cl[0].get("back_path") or "")
+                                break
+                    if bp_s:
+                        break
+        if not fp_s and not bp_s:
+            continue
+
+        best_f_sim = -1.0
+        best_f_cw = 0
+        f_sim_0 = 0.0
+        if fp_s and Path(fp_s).is_file() and f_by_cw:
+            ref_f_rgb = _get_cached_cand_ref_rgb(fp_s)
+            if ref_f_rgb is None:
+                try:
+                    with Image.open(fp_s) as _imf:
+                        ref_f_rgb = np.asarray(_imf.convert("RGB"), dtype=np.uint8)
+                except Exception:
+                    ref_f_rgb = None
+            if ref_f_rgb is not None and ref_f_rgb.size > 0:
+                ref_f_dual = extract_card_dual_vectors(cv2.cvtColor(ref_f_rgb, cv2.COLOR_RGB2BGR), clean_reference=True)
+                ref_f_land = ref_f_rgb.shape[1] > ref_f_rgb.shape[0]
+                for cw, (rc_f, s_f_dual) in f_by_cw.items():
+                    if (rc_f.shape[1] > rc_f.shape[0]) != ref_f_land:
+                        sc_f = 0.0
+                    else:
+                        subj_s = float(np.clip(np.dot(s_f_dual["subject_vec"], ref_f_dual["subject_vec"]), 0.0, 1.0))
+                        fin_s = float(np.clip(np.dot(s_f_dual["finish_vec"], ref_f_dual["finish_vec"]), 0.0, 1.0))
+                        sc_f = 0.72 * subj_s + 0.28 * fin_s
+                    if cw == 0:
+                        f_sim_0 = sc_f
+                    if sc_f > best_f_sim:
+                        best_f_sim = sc_f
+                        best_f_cw = cw
+                if best_f_cw != 0 and (best_f_sim - f_sim_0) < 0.04:
+                    best_f_cw = 0
+                    best_f_sim = f_sim_0
+
+        best_b_sim = -1.0
+        best_b_cw = 0
+        b_sim_0 = 0.0
+        if bp_s and Path(bp_s).is_file() and b_by_cw:
+            ref_b_rgb = _get_cached_cand_ref_rgb(bp_s)
+            if ref_b_rgb is None:
+                try:
+                    with Image.open(bp_s) as _imb:
+                        ref_b_rgb = np.asarray(_imb.convert("RGB"), dtype=np.uint8)
+                except Exception:
+                    ref_b_rgb = None
+            if ref_b_rgb is not None and ref_b_rgb.size > 0:
+                ref_st_m, ref_ly_v = _back_cardstock_layout_vec(ref_b_rgb)
+                ref_b_land = ref_b_rgb.shape[1] > ref_b_rgb.shape[0]
+                for cw, (rb_c, st_m, ly_v) in b_by_cw.items():
+                    if (rb_c.shape[1] > rb_c.shape[0]) != ref_b_land or ly_v.shape != ref_ly_v.shape:
+                        sc_b = 0.0
+                    else:
+                        de_stock = float(np.linalg.norm(st_m - ref_st_m))
+                        stock_sim = float(np.clip(1.0 - (de_stock / 55.0), 0.0, 1.0))
+                        lay_sim = float(np.clip(0.5 * (float(np.dot(ly_v, ref_ly_v)) + 1.0), 0.0, 1.0))
+                        sc_b = 0.56 * stock_sim + 0.44 * lay_sim
+                    if cw == 0:
+                        b_sim_0 = sc_b
+                    if sc_b > best_b_sim:
+                        best_b_sim = sc_b
+                        best_b_cw = cw
+                if best_b_cw != 0 and (best_b_sim - b_sim_0) < 0.04:
+                    best_b_cw = 0
+                    best_b_sim = b_sim_0
+
+        if best_f_sim < 0.0 and best_b_sim < 0.0:
+            continue
+        if best_f_sim >= 0.0 and best_b_sim >= 0.0:
+            comb = 0.58 * best_f_sim + 0.42 * best_b_sim
+        elif best_f_sim >= 0.0:
+            comb = best_f_sim
+        else:
+            comb = best_b_sim
+
+        if best_entry is None or comb > best_entry["score"]:
+            best_entry = {
+                "matched": True,
+                "row": r,
+                "Set": s_cand,
+                "Subset": sub_cand,
+                "Card_Number": cn_cand,
+                "score": round(float(comb), 4),
+                "front_sim": round(float(max(0.0, best_f_sim)), 4),
+                "back_sim": round(float(max(0.0, best_b_sim)), 4),
+                "best_front_cw": best_f_cw,
+                "best_back_cw": best_b_cw,
+                "front_rel": _format_rel_template_ref(Path(fp_s), t_dir, REVIEWED_CARDS_DIR) if fp_s and Path(fp_s).is_file() else "",
+                "back_rel": _format_rel_template_ref(Path(bp_s), t_dir, REVIEWED_CARDS_DIR) if bp_s and Path(bp_s).is_file() else "",
+            }
+
+    if best_entry is None or best_entry["score"] < 0.55:
+        return {"matched": False, "reason": "no_confident_4angle_visual_match"}
+
+    best_entry["reason"] = (
+        f"Set4AngleTournament({best_entry['Set']}:#{best_entry['Card_Number']},"
+        f"fCW={best_entry['best_front_cw']},bCW={best_entry['best_back_cw']},sim={best_entry['score']:.2f})"
+    )
+    return best_entry
+
+
+def _load_cardsight_secret() -> Any:
+    """Loads `CARDSIGHT_API_KEY` from the DPAPI Private Key Vault (`SecretValue`), with config/env fallback wrapped in `SecretValue`."""
+    import Core.secret_vault as _sv
+
+    sec = _sv.get_secret("CARDSIGHT_API_KEY")
+    if sec is not None:
+        return sec
+    fb = str(
         RUNTIME_CONFIG.get("cardsight_api_key")
         or os.environ.get("CARDSIGHT_API_KEY")
         or CARDSIGHT_API_KEY
         or ""
     ).strip()
-    if not bool(RUNTIME_CONFIG.get("enable_cardsight_fallback", True)):
-        if isinstance(skip_reason_out, dict):
-            skip_reason_out["reason"] = "disabled_in_config"
+    if fb:
+        return _sv.SecretValue(fb)
+    return None
+
+
+def _build_cardsight_auth_headers(secret_val: Any) -> dict[str, str]:
+    """
+    Unwraps `SecretValue.reveal()` ONLY inside outbound HTTP header construction,
+    stripping hyphens when formatted as a 36-char hex UUID (`8-4-4-4-12`) per CardSight `X-API-Key` spec.
+    """
+    raw_k = secret_val.reveal().strip()
+    if len(raw_k) == 36 and _CARDSIGHT_UUID_HEX_RE.match(raw_k):
+        raw_k = raw_k.replace("-", "")
+    return {"X-API-Key": raw_k}
+
+
+def _resolve_cardsight_endpoint(sport_hint: Optional[str] = None, locked_set: str = "", ocr_signals: Any = None) -> str:
+    """Maps `sport_hint` (or `locked_set`) cleanly to `/v1/identify/card/{segment}` (default `baseball`)."""
+    probe = " ".join(
+        str(x or "")
+        for x in (
+            sport_hint,
+            locked_set,
+            (ocr_signals.get("detected_sport") if isinstance(ocr_signals, dict) else ""),
+        )
+    ).strip().lower()
+    if any(k in probe for k in ("football", "nfl", "gridiron")):
+        return CARDSIGHT_SPORT_ENDPOINTS.get("football", "https://api.cardsight.ai/v1/identify/card/football")
+    if any(k in probe for k in ("basketball", "nba", "wnba", "hoops")):
+        return CARDSIGHT_SPORT_ENDPOINTS.get("basketball", "https://api.cardsight.ai/v1/identify/card/basketball")
+    if any(k in probe for k in ("hockey", "nhl", "puck")):
+        return CARDSIGHT_SPORT_ENDPOINTS.get("hockey", "https://api.cardsight.ai/v1/identify/card/hockey")
+    if any(k in probe for k in ("soccer", "mls", "fifa", "uefa", "premier league", "futbol")):
+        return CARDSIGHT_SPORT_ENDPOINTS.get("soccer", "https://api.cardsight.ai/v1/identify/card/soccer")
+    if any(k in probe for k in ("baseball", "mlb", "bowman", "series 1", "series 2", "allen & ginter")):
+        return CARDSIGHT_SPORT_ENDPOINTS.get("baseball", "https://api.cardsight.ai/v1/identify/card/baseball")
+    if sport_hint and str(sport_hint).strip().lower() in ("any", "all", "generic", "multi", "nonsport", "non-sport"):
+        return "https://api.cardsight.ai/v1/identify/card"
+    return CARDSIGHT_SPORT_ENDPOINTS.get("baseball", "https://api.cardsight.ai/v1/identify/card/baseball")
+
+
+def _coerce_pil_rgb_for_cardsight(img_in: Any, *, is_bgr: bool = False) -> Optional[Image.Image]:
+    if img_in is None:
         return None
-    if not eff_api_key:
+    if isinstance(img_in, Image.Image):
+        return img_in.convert("RGB")
+    if isinstance(img_in, (str, Path)):
+        p = Path(img_in)
+        if not p.is_file():
+            return None
+        with Image.open(p) as im_o:
+            return im_o.convert("RGB")
+    if isinstance(img_in, np.ndarray):
+        if img_in.size == 0:
+            return None
+        arr = np.asarray(img_in)
+        if arr.ndim == 2:
+            arr = cv2.cvtColor(arr.astype(np.uint8), cv2.COLOR_GRAY2RGB)
+        elif is_bgr and arr.ndim == 3 and arr.shape[2] >= 3:
+            arr = cv2.cvtColor(arr[:, :, :3].astype(np.uint8), cv2.COLOR_BGR2RGB)
+        else:
+            arr = np.asarray(arr[:, :, :3], dtype=np.uint8)
+        return Image.fromarray(arr)
+    return None
+
+
+def _synthesize_cardsight_set_and_fields(card_obj: dict[str, Any], top_det: dict[str, Any]) -> dict[str, Any]:
+    """Parses both `detections[].card` (`id`, `releaseName`/`year`, `setName`, `name`, `number`, `parallel`, `parallelSuggestions`) and legacy shapes."""
+    from Core.database import normalize_set_name
+
+    cs_id = str(card_obj.get("id") or top_det.get("id") or top_det.get("cardId") or "").strip()
+    year_s = str(card_obj.get("releaseYear") or card_obj.get("year") or top_det.get("year") or "").strip()
+    rel_name = str(card_obj.get("releaseName") or card_obj.get("release") or "").strip()
+    set_raw = str(card_obj.get("setName") or card_obj.get("set") or top_det.get("setName") or "").strip()
+
+    if rel_name and set_raw:
+        if set_raw.lower() in ("base", "base set", "base cards") or set_raw.lower() in rel_name.lower():
+            synth_set = rel_name
+        elif rel_name.lower() in set_raw.lower():
+            synth_set = set_raw
+        else:
+            synth_set = f"{rel_name} {set_raw}"
+    else:
+        synth_set = rel_name or set_raw
+
+    if year_s and synth_set and not synth_set.startswith(year_s):
+        synth_set = f"{year_s} {synth_set}"
+    elif year_s and not synth_set:
+        synth_set = year_s
+
+    det_cnum = str(card_obj.get("cardNumber") or card_obj.get("number") or top_det.get("number") or "").strip().lstrip("#")
+    det_plr = strip_accents(str(card_obj.get("playerName") or card_obj.get("name") or card_obj.get("subject") or "")).strip()
+    det_team = strip_accents(str(card_obj.get("teamName") or card_obj.get("team") or "")).strip()
+
+    par_obj = card_obj.get("parallel")
+    par_name = ""
+    par_pr = ""
+    if isinstance(par_obj, dict):
+        par_name = str(par_obj.get("name") or par_obj.get("parallelName") or "").strip()
+        par_pr = format_print_run(par_obj.get("numberedTo") or par_obj.get("printRun") or par_obj.get("serialMax") or "")
+    elif isinstance(par_obj, str):
+        par_name = par_obj.strip()
+    if not par_name:
+        par_name = str(card_obj.get("parallelName") or "").strip()
+    if not par_pr:
+        par_pr = format_print_run(
+            card_obj.get("numberedTo") or card_obj.get("printRun") or top_det.get("numberedTo") or ""
+        )
+
+    ins_name = str(card_obj.get("insertName") or "").strip()
+    if not ins_name and rel_name and set_raw and set_raw.lower() not in ("base", "base set", "base cards", "series 1", "series 2", "update", "update series"):
+        if set_raw.lower() not in rel_name.lower():
+            # e.g. releaseName="2026 Topps Series 1", setName="1991 Topps Baseball" -> Set="2026 Topps Series 1", insert="1991 Topps Baseball"
+            if any(s_tok in rel_name.lower() for s_tok in ("topps", "bowman", "panini", "prizm", "select", "donruss", "upper deck", "stadium club")):
+                synth_set = f"{year_s} {rel_name}".strip() if (year_s and not rel_name.startswith(year_s)) else rel_name
+                ins_name = set_raw
+
+    if ins_name and par_name and par_name.lower() not in ("base", "none"):
+        det_sub = f"{ins_name} - {par_name}" if ins_name.lower() not in par_name.lower() else par_name
+    elif par_name and par_name.lower() not in ("base", "none"):
+        det_sub = par_name
+    elif ins_name:
+        det_sub = ins_name
+    else:
+        det_sub = "Base"
+    det_sub = strip_accents(det_sub).strip() or "Base"
+
+    raw_suggs = card_obj.get("parallelSuggestions") or top_det.get("parallelSuggestions") or []
+    suggestions: list[dict[str, Any]] = []
+    if isinstance(raw_suggs, (list, tuple)):
+        for sg in raw_suggs:
+            if isinstance(sg, dict):
+                sg_n = strip_accents(str(sg.get("name") or sg.get("parallel") or "")).strip()
+                sg_pr = format_print_run(sg.get("numberedTo") or sg.get("printRun") or "")
+                if sg_n:
+                    suggestions.append({"name": sg_n, "print_run": sg_pr, "confidence": float(sg.get("confidence", 0.0) or 0.0)})
+            elif isinstance(sg, str) and sg.strip():
+                suggestions.append({"name": strip_accents(sg).strip(), "print_run": "", "confidence": 0.0})
+
+    conf_raw = top_det.get("confidence") if top_det.get("confidence") is not None else card_obj.get("confidence")
+    try:
+        det_conf = float(conf_raw) if conf_raw is not None else 0.88
+    except Exception:
+        det_conf = 0.88
+
+    return {
+        "card_id": cs_id,
+        "set_name": normalize_set_name(synth_set) if synth_set else "",
+        "raw_release_name": rel_name,
+        "raw_set_name": set_raw,
+        "year": year_s,
+        "card_number": det_cnum,
+        "player": det_plr,
+        "team": det_team,
+        "subset": det_sub,
+        "print_run": par_pr,
+        "parallel_suggestions": suggestions,
+        "confidence": det_conf,
+    }
+
+
+def identify_card_with_cardsight_fallback(
+    front_img,
+    checklist_df=None,
+    back_img=None,
+    sport_hint=None,
+    ocr_signals=None,
+    allow_back_api_call=False,
+    **kwargs,
+) -> Optional[dict]:
+    """
+    CardSightAI Identification Fallback & Private Key Vault Integration (`v0.29.0-beta.3`):
+      - Reads `CARDSIGHT_API_KEY` from `Core.secret_vault.get_secret("CARDSIGHT_API_KEY")`,
+        unwrapping `.reveal()` strictly inside `X-API-Key` HTTP header construction (stripping UUID hyphens).
+      - Tight-crops `front_img` to the inner physical card (`0%` PVC rim) before multipart JPEG upload.
+      - Enforces 1-Call Quota Efficiency (`allow_back_api_call=False` by default): runs local serial `/NNNN`
+        + `CMP` + `REFRACTOR` + `Card_Number` cross-verification on `back_img` without burning a 2nd API call,
+        recording 1 call via `Core.valuation_engine.record_cardsight_call(1, db_path=db_path)`.
+      - Snaps to canonical `Master_Checklist` / `catalog_mmap` OR returns CardSight's exact set/card metadata
+        cleanly (`catalog_matched=False`) when the set is not downloaded locally yet.
+    """
+    import Core.valuation_engine as _ve
+    from Core.catalog_mmap import extract_cmp_code_5_to_9, extract_cmp_from_back_image_2p5x, is_identity_excluded
+    from Core.parallel_inference import detect_back_refractor_or_prism, locate_inner_card_in_toploader
+    from Core.scope_filters import subset_matches_truncated_prefix
+
+    # Support legacy positional call shape: `(front_img, front_box, root_df, parallels_map, ...)`
+    front_box = kwargs.get("front_box")
+    parallels_map = kwargs.get("parallels_map")
+    if (
+        front_box is None
+        and isinstance(checklist_df, (tuple, list))
+        and len(checklist_df) == 4
+        and all(isinstance(v, (int, float, np.integer)) for v in checklist_df)
+    ):
+        front_box = tuple(int(v) for v in checklist_df)
+        checklist_df = back_img if isinstance(back_img, pd.DataFrame) else None
+        if isinstance(back_img, pd.DataFrame):
+            back_img = kwargs.get("back_img")
+        if parallels_map is None and isinstance(sport_hint, dict):
+            parallels_map = sport_hint
+            sport_hint = kwargs.get("sport_hint")
+
+    if checklist_df is None:
+        checklist_df = kwargs.get("root_df") if kwargs.get("root_df") is not None else kwargs.get("active_root_df")
+    parallels_map = parallels_map if isinstance(parallels_map, dict) else {}
+    locked_set = str(kwargs.get("locked_set") or "").strip()
+    skip_reason_out = kwargs.get("skip_reason_out")
+    excluded_identities = kwargs.get("excluded_identities")
+    db_path = kwargs.get("db_path")
+    transport = kwargs.get("transport")
+    holder_type = str(kwargs.get("holder_type") or "auto")
+    source_hint = str(kwargs.get("source_hint") or "")
+    explicit_allow = bool(kwargs.get("allow_cardsight", False))
+
+    def _fail(reason_code: str, message: str, api_calls: int = 0, quota_d: Optional[dict] = None) -> dict[str, Any]:
         if isinstance(skip_reason_out, dict):
-            skip_reason_out["reason"] = "missing_api_key"
-        return None
-    if root_df is None or root_df.empty:
-        if isinstance(skip_reason_out, dict):
-            skip_reason_out["reason"] = "empty_checklist"
-        return None
+            skip_reason_out["reason"] = reason_code
+        out_err: dict[str, Any] = {
+            "ok": False,
+            "matched": False,
+            "error": reason_code,
+            "reason": reason_code,
+            "api_calls_made": int(api_calls),
+            "message": message,
+        }
+        if quota_d is not None:
+            out_err["quota"] = quota_d
+        return out_err
+
+    if not explicit_allow and not bool(RUNTIME_CONFIG.get("enable_cardsight_fallback", True)):
+        return _fail("disabled_in_config", "CardSightAI fallback is disabled in runtime configuration.", 0)
+
+    sec_val = _load_cardsight_secret()
+    if sec_val is None:
+        return _fail(
+            "cardsight_key_missing",
+            "CardSightAI API key is not configured in the Private Key Vault.",
+            0,
+        )
+
+    front_src = front_img if front_img is not None else kwargs.get("img_bgr")
+    front_is_bgr = bool(front_img is None and kwargs.get("img_bgr") is not None)
+    front_pil = _coerce_pil_rgb_for_cardsight(front_src, is_bgr=front_is_bgr)
+    if front_pil is None:
+        return _fail("missing_front_image", "Front card image is missing or unreadable.", 0)
 
     try:
-        fx1, fy1, fx2, fy2 = front_box
-        crop = front_img.crop((fx1, fy1, max(fx1 + 40, fx2), max(fy1 + 40, fy2)))
-        crop.thumbnail((900, 1250), Image.Resampling.LANCZOS)
-        buf = io.BytesIO()
-        crop.save(buf, format="JPEG", quality=88)
-        buf.seek(0)
+        q_before = _ve.get_quota_status(db_path=db_path).get("cardsight", {})
+    except Exception:
+        q_before = {}
+    if q_before and (bool(q_before.get("exhausted")) or int(q_before.get("remaining", 750)) <= 0):
+        return _fail(
+            "quota_exhausted",
+            "CardSightAI monthly quota is exhausted (0 remaining).",
+            0,
+            quota_d=q_before,
+        )
 
-        endpoint = CARDSIGHT_IDENTIFY_URL
-        s_low = str(locked_set or "").lower()
-        for sp_key, sp_url in CARDSIGHT_SPORT_ENDPOINTS.items():
-            if sp_key in s_low:
-                endpoint = sp_url
-                break
+    api_calls_made = 0
+    q_after = q_before
 
-        resp = requests.post(
-            endpoint,
-            headers={"Authorization": f"Bearer {eff_api_key}"},
-            files={"image": ("card_front.jpg", buf, "image/jpeg")},
+    def _prepare_tight_card_jpeg(pil_im: Image.Image, box_opt: Any = None) -> bytes:
+        work_im = pil_im
+        if isinstance(box_opt, (tuple, list)) and len(box_opt) == 4:
+            bx1, by1, bx2, by2 = [int(v) for v in box_opt]
+            work_im = work_im.crop((max(0, bx1), max(0, by1), max(bx1 + 32, bx2), max(by1 + 32, by2)))
+        rgb_arr = np.asarray(work_im.convert("RGB"), dtype=np.uint8)
+        tl_c = locate_inner_card_in_toploader(rgb_arr, holder_type=holder_type, source_hint=source_hint)
+        inner_rgb = tl_c["inner_crop_rgb"]
+        if not (tl_c.get("holder_stripped") or tl_c.get("is_toploader")):
+            try:
+                from Core.neural_vision import strip_holder_glare_to_inner_card
+
+                inner_rgb, _ = strip_holder_glare_to_inner_card(inner_rgb, holder_hint=holder_type)
+            except Exception:
+                pass
+        tight_pil = Image.fromarray(inner_rgb)
+        tight_pil.thumbnail((900, 1250), Image.Resampling.LANCZOS)
+        buf_out = io.BytesIO()
+        tight_pil.save(buf_out, format="JPEG", quality=88)
+        return buf_out.getvalue()
+
+    def _post_identify(jpeg_bytes: bytes, ep_url: str) -> tuple[int, dict[str, Any]]:
+        nonlocal api_calls_made, q_after
+        file_buf = io.BytesIO(jpeg_bytes)
+        files_payload = {"image": ("card.jpg", file_buf, "image/jpeg")}
+        headers_out = _build_cardsight_auth_headers(sec_val)
+        if callable(transport):
+            try:
+                raw_resp = transport(
+                    ep_url,
+                    headers=headers_out,
+                    files=files_payload,
+                    timeout=15,
+                )
+            except TypeError:
+                file_buf.seek(0)
+                raw_resp = transport(
+                    {
+                        "url": ep_url,
+                        "method": "POST",
+                        "headers": headers_out,
+                        "files": files_payload,
+                        "image_bytes": jpeg_bytes,
+                        "timeout": 15,
+                    }
+                )
+            api_calls_made += 1
+            try:
+                q_after = _ve.record_cardsight_call(1, db_path=db_path)
+            except Exception:
+                pass
+            if isinstance(raw_resp, dict):
+                st_code = int(raw_resp.get("status_code", 200) or 200)
+                body = raw_resp.get("json") if isinstance(raw_resp.get("json"), dict) else raw_resp
+                return st_code, body
+            st_code = int(getattr(raw_resp, "status_code", 200) or 200)
+            body = raw_resp.json() if hasattr(raw_resp, "json") else {}
+            return st_code, (body if isinstance(body, dict) else {})
+
+        resp_http = requests.post(
+            ep_url,
+            headers=headers_out,
+            files=files_payload,
             timeout=15,
         )
-        if resp.status_code != 200:
-            if isinstance(skip_reason_out, dict):
-                skip_reason_out["reason"] = f"http_{resp.status_code}"
-            return None
+        api_calls_made += 1
+        try:
+            q_after = _ve.record_cardsight_call(1, db_path=db_path)
+        except Exception:
+            pass
+        body_http = resp_http.json() if getattr(resp_http, "content", None) else {}
+        return int(resp_http.status_code), (body_http if isinstance(body_http, dict) else {})
 
-        payload = resp.json() if resp.content else {}
-        detections = payload.get("detections") or payload.get("cards") or ([payload] if isinstance(payload, dict) else [])
+    try:
+        endpoint = _resolve_cardsight_endpoint(sport_hint=sport_hint, locked_set=locked_set, ocr_signals=ocr_signals)
+        front_jpeg = _prepare_tight_card_jpeg(front_pil, front_box)
+        status_code, payload = _post_identify(front_jpeg, endpoint)
+        if status_code == 429:
+            return _fail("quota_exhausted", "CardSightAI rate limit or monthly quota reached (HTTP 429).", api_calls_made, q_after)
+        if status_code != 200:
+            return _fail(f"http_{status_code}", f"CardSightAI HTTP {status_code} error.", api_calls_made, q_after)
+
+        def _extract_det_list(pl: dict[str, Any]) -> list[dict[str, Any]]:
+            dets = pl.get("detections")
+            if dets is None:
+                dets = pl.get("cards")
+            if dets is None and any(k in pl for k in ("card", "cardNumber", "number", "playerName", "name")):
+                dets = [pl]
+            return [d for d in (dets or []) if isinstance(d, dict)]
+
+        detections = _extract_det_list(payload)
+        back_pil = _coerce_pil_rgb_for_cardsight(back_img)
+
+        # Optional 2nd call ONLY when allow_back_api_call=True and front returned 0 detections
+        if not detections and allow_back_api_call and back_pil is not None:
+            rem_now = int((q_after or {}).get("remaining", 1))
+            if rem_now > 0:
+                back_jpeg = _prepare_tight_card_jpeg(back_pil, kwargs.get("back_box"))
+                b_status, b_payload = _post_identify(back_jpeg, endpoint)
+                if b_status == 200:
+                    detections = _extract_det_list(b_payload)
+
         if not detections:
-            if isinstance(skip_reason_out, dict):
-                skip_reason_out["reason"] = "no_detections"
-            return None
+            return _fail("no_detections", "CardSightAI returned no card detections for this image.", api_calls_made, q_after)
 
-        top_det = detections[0] if isinstance(detections[0], dict) else {}
-        card_obj = top_det.get("card") if isinstance(top_det.get("card"), dict) else top_det
+        # Local Back Cross-Verification (0 extra API calls!): extract serial `/NNNN`, `CMP`, `REFRACTOR`/`PRISM`, and `Card_Number`
+        back_lines_local: list[str] = []
+        front_lines_local: list[str] = []
+        if isinstance(ocr_signals, dict):
+            for lk in ("full_lines", "back_lines", "header_norm", "corner_zoom", "top_center_cnum_lines", "ricoh_0deg"):
+                if isinstance(ocr_signals.get(lk), (list, tuple)):
+                    back_lines_local.extend(str(x) for x in ocr_signals[lk] if x)
+            if isinstance(ocr_signals.get("front_lines"), (list, tuple)):
+                front_lines_local.extend(str(x) for x in ocr_signals["front_lines"] if x)
+        elif isinstance(ocr_signals, str) and ocr_signals.strip():
+            back_lines_local.append(ocr_signals)
 
-        det_cnum = str(card_obj.get("cardNumber") or card_obj.get("number") or "").strip().lstrip("#")
-        det_plr = strip_accents(str(card_obj.get("playerName") or card_obj.get("name") or "")).strip()
-        det_sub = strip_accents(str(card_obj.get("parallelName") or card_obj.get("insertName") or "Base")).strip() or "Base"
+        back_rgb_tight: Optional[np.ndarray] = None
+        if back_pil is not None:
+            b_arr_raw = np.asarray(back_pil, dtype=np.uint8)
+            tl_b = locate_inner_card_in_toploader(b_arr_raw, holder_type=holder_type, source_hint=source_hint)
+            back_rgb_tight = tl_b["inner_crop_rgb"]
+            if not back_lines_local:
+                try:
+                    _, b_bundle = extract_back_ocr_and_orient(Image.fromarray(back_rgb_tight))
+                    back_lines_local.extend(list(b_bundle.get("full_lines") or []))
+                except Exception:
+                    pass
 
-        if not det_cnum and not det_plr:
-            if isinstance(skip_reason_out, dict):
-                skip_reason_out["reason"] = "empty_card_fields"
-            return None
-
-        cand_df = sanitize_checklist_df(root_df)
-        eff_par_map = parallels_map
-        if excluded_identities:
-            cand_df, eff_par_map = _apply_excluded_identities_to_pools(
-                cand_df, eff_par_map, excluded_identities, ocr_blob=det_plr
+        local_serial = format_print_run(
+            (ocr_signals.get("stamped_serial") if isinstance(ocr_signals, dict) else "")
+            or detect_stamped_serial_print_run(
+                front_pil,
+                back_pil,
+                back_ocr_lines=back_lines_local,
+                front_ocr_lines=front_lines_local,
+                scan_margins=bool(back_pil is not None and not back_lines_local),
             )
-        if locked_set:
-            cand_df = cand_df[cand_df["Set"] == locked_set]
-        if det_cnum:
-            cnum_hits = cand_df[cand_df["norm_cnum"] == norm(det_cnum)]
-            if not cnum_hits.empty:
+            or ""
+        )
+        local_cmp = (
+            extract_cmp_code_5_to_9(ocr_signals.get("cmp_code") if isinstance(ocr_signals, dict) else "")
+            or extract_cmp_code_5_to_9(back_lines_local)
+        )
+        if not local_cmp and back_rgb_tight is not None:
+            local_cmp = extract_cmp_from_back_image_2p5x(back_rgb_tight, ocr_fn=_run_rapidocr_lines)
+        local_ref_prism = detect_back_refractor_or_prism(back_lines_local, back_rgb_tight, ocr_fn=_run_rapidocr_lines)
+
+        local_cnum_norms: set[str] = set()
+        if isinstance(ocr_signals, dict) and ocr_signals.get("card_number"):
+            local_cnum_norms.add(norm(str(ocr_signals["card_number"]).lstrip("#")))
+        for bl in back_lines_local:
+            c_t, _ = _extract_cnum_tokens_from_line(bl)
+            local_cnum_norms.update(c_t)
+        for st_c in stitch_split_insert_card_numbers(back_lines_local):
+            local_cnum_norms.add(norm(st_c))
+
+        parsed_dets: list[dict[str, Any]] = []
+        for d_item in detections:
+            c_obj = d_item.get("card") if isinstance(d_item.get("card"), dict) else d_item
+            info = _synthesize_cardsight_set_and_fields(c_obj, d_item)
+            if not info["card_number"] and not info["player"] and not info["set_name"]:
+                continue
+            # Rank detection by confidence + local back Card_Number / CMP agreement
+            rank_sc = float(info["confidence"])
+            info["back_cnum_agreed"] = bool(info["card_number"] and norm(info["card_number"]) in local_cnum_norms)
+            if info["back_cnum_agreed"]:
+                rank_sc += 0.25
+            info["_rank"] = rank_sc
+            parsed_dets.append(info)
+
+        if not parsed_dets:
+            return _fail("empty_card_fields", "CardSightAI detection did not contain card identity fields.", api_calls_made, q_after)
+
+        parsed_dets.sort(key=lambda x: -float(x["_rank"]))
+
+        # Filter out excluded identities if any
+        chosen_det: Optional[dict[str, Any]] = None
+        for pd_cand in parsed_dets:
+            cand_id_chk = {
+                "Set": locked_set or pd_cand["set_name"],
+                "Subset_Parallel": pd_cand["subset"],
+                "Card_Number": pd_cand["card_number"],
+                "Player": pd_cand["player"],
+            }
+            if excluded_identities and is_identity_excluded(cand_id_chk, excluded_identities, match_subset=True):
+                continue
+            chosen_det = pd_cand
+            break
+
+        if chosen_det is None:
+            return _fail("all_detections_excluded", "All CardSightAI detections matched excluded identities.", api_calls_made, q_after)
+
+        det_set = locked_set or chosen_det["set_name"]
+        det_cnum = chosen_det["card_number"]
+        det_plr = chosen_det["player"]
+        det_team = chosen_det["team"]
+        det_sub = chosen_det["subset"] or "Base"
+        det_pr = local_serial or chosen_det["print_run"]
+
+        # Refine parallel using local back signals (`local_serial`, `REFRACTOR`/`PRISM`, `CMP`) + `parallelSuggestions`
+        suggs = chosen_det["parallel_suggestions"]
+        if local_serial and canonical_subset_key(det_sub, det_set) == "BASE" and suggs:
+            sn_sugg = next((sg for sg in suggs if sg.get("print_run") == local_serial), None)
+            if sn_sugg:
+                det_sub = sn_sugg["name"]
+        if local_ref_prism.get("has_any") and canonical_subset_key(det_sub, det_set) == "BASE":
+            if local_ref_prism.get("has_prism"):
+                prism_sg = next((sg["name"] for sg in suggs if "prism" in sg["name"].lower()), "Prism Refractor")
+                det_sub = prism_sg
+            else:
+                ref_sg = next((sg["name"] for sg in suggs if "refractor" in sg["name"].lower()), "Refractor")
+                det_sub = ref_sg
+
+        # Attempt snapping to local `Master_Checklist` (`checklist_df`)
+        catalog_matched = False
+        s_final = det_set or "Unknown Set"
+        cn_final = det_cnum or "0"
+        plr_final = det_plr or "Unknown Player"
+        tm_final = det_team
+        attr_final = ""
+        valid_subs: list[str] = [det_sub]
+        chosen_sub = det_sub
+
+        if isinstance(checklist_df, pd.DataFrame) and not checklist_df.empty:
+            cand_df = _ensure_checklist_norm_cols(checklist_df)
+            eff_par_map = dict(parallels_map)
+            if excluded_identities:
+                cand_df, eff_par_map = _apply_excluded_identities_to_pools(
+                    cand_df, eff_par_map, excluded_identities, ocr_blob=det_plr
+                )
+            if locked_set:
+                cand_df = cand_df[cand_df["Set"].astype(str).map(canonical_set_key) == canonical_set_key(locked_set)]
+            elif det_set:
+                target_sk = canonical_set_key(det_set)
+                exact_set_df = cand_df[cand_df["Set"].astype(str).map(canonical_set_key) == target_sk]
+                if exact_set_df.empty and chosen_det.get("raw_release_name"):
+                    rel_sk = canonical_set_key(f"{chosen_det.get('year', '')} {chosen_det['raw_release_name']}".strip())
+                    exact_set_df = cand_df[cand_df["Set"].astype(str).map(canonical_set_key) == rel_sk]
+                if exact_set_df.empty:
+                    # Fuzzy set token match ONLY if year + brand match!
+                    det_yr = extract_set_year(det_set)
+                    det_set_n = norm(det_set)
+                    fuzzy_set_df = cand_df[
+                        cand_df["Set"].apply(
+                            lambda s_r: (
+                                (det_yr is None or extract_set_year(str(s_r)) == det_yr)
+                                and (det_set_n in norm(str(s_r)) or norm(str(s_r)) in det_set_n)
+                            )
+                        )
+                    ]
+                    exact_set_df = fuzzy_set_df
+                cand_df = exact_set_df
+
+            if not cand_df.empty and det_cnum:
+                cnum_hits = cand_df[cand_df["norm_cnum"] == norm(det_cnum)]
                 cand_df = cnum_hits
-        if det_plr:
-            n_p = norm(det_plr)
-            plr_hits = cand_df[cand_df["norm_player"].apply(lambda x: bool(x) and (n_p in x or x in n_p))]
-            if not plr_hits.empty:
-                cand_df = plr_hits
+            if not cand_df.empty and det_plr:
+                n_p = norm(det_plr)
+                plr_hits = cand_df[cand_df["norm_player"].apply(lambda x: bool(x) and (n_p in x or x in n_p))]
+                if not plr_hits.empty:
+                    cand_df = plr_hits
+                elif not det_cnum:
+                    cand_df = cand_df.iloc[0:0]
 
-        if cand_df.empty:
-            if isinstance(skip_reason_out, dict):
-                skip_reason_out["reason"] = "no_checklist_match"
-            return None
+            if not cand_df.empty:
+                if det_plr and len(cand_df) > 1:
+                    n_p_tok = norm(det_plr)
+                    cand_df = cand_df.assign(
+                        _cs_plr_rank=cand_df["Player"].apply(
+                            lambda p_raw: (
+                                2.0 if norm(str(p_raw)) == n_p_tok
+                                else 1.0 / max(1, len(_split_player_entities(str(p_raw))))
+                            )
+                        )
+                    ).sort_values("_cs_plr_rank", ascending=False)
 
-        # Prefer exact normalized single-player match over slash/ampersand multi-player strings
-        if det_plr and len(cand_df) > 1:
-            n_p_tok = norm(det_plr)
-            cand_df = cand_df.assign(
-                _cs_plr_rank=cand_df["Player"].apply(
-                    lambda p_raw: (
-                        2.0 if norm(str(p_raw)) == n_p_tok
-                        else 1.0 / max(1, len(_split_player_entities(str(p_raw))))
+                matched = cand_df.iloc[0]
+                catalog_matched = True
+                s_final = locked_set or str(matched["Set"]).strip()
+                cn_final = str(matched["Card Number"]).strip().lstrip("#")
+                plr_final = str(matched["Player"]).strip()
+                tm_final = str(matched["Team"]).strip() or det_team
+                attr_final = str(matched.get("Attributes", "")).strip()
+
+                par_key = (s_final, matched["norm_cnum"], matched["norm_player"])
+                if par_key in eff_par_map and eff_par_map[par_key]:
+                    valid_subs = list(eff_par_map[par_key])
+                else:
+                    # Pull all subsets sharing `(Set, norm_cnum, norm_player)` from checklist_df
+                    sib_df = _ensure_checklist_norm_cols(checklist_df)
+                    sib_hits = sib_df[
+                        (sib_df["Set"] == s_final)
+                        & (sib_df["norm_cnum"] == matched["norm_cnum"])
+                        & (sib_df["norm_player"] == matched["norm_player"])
+                    ]
+                    valid_subs = list(dict.fromkeys([str(s) for s in sib_hits["Subset"].tolist() if str(s).strip()] or [str(matched["Subset"])]))
+
+                if excluded_identities:
+                    valid_subs = [
+                        vs
+                        for vs in valid_subs
+                        if not is_identity_excluded(
+                            {"Set": s_final, "Subset_Parallel": vs, "Card_Number": cn_final, "Player": plr_final},
+                            excluded_identities,
+                            match_subset=True,
+                        )
+                    ] or [str(matched["Subset"])]
+
+                # Apply local serial / CMP / REFRACTOR vetoes across `valid_subs`!
+                from Core.parallel_inference import apply_stage1_parallel_eligibility_vetoes
+
+                s1_cs = apply_stage1_parallel_eligibility_vetoes(
+                    valid_subs,
+                    set_name=s_final,
+                    card_number=cn_final,
+                    stamped_serial=local_serial or None,
+                    print_run_map=kwargs.get("print_run_map"),
+                    front_ocr_text=front_lines_local,
+                    back_ocr_text=back_lines_local,
+                    scan_cmp=local_cmp,
+                    inner_back_rgb=back_rgb_tight,
+                    card_attributes=attr_final,
+                    ocr_fn=_run_rapidocr_lines,
+                )
+                eligible_cs_subs = list(s1_cs.get("eligible_subsets") or valid_subs)
+                target_sub_k = canonical_subset_key(det_sub, s_final)
+                chosen_sub = next(
+                    (vs for vs in eligible_cs_subs if canonical_subset_key(vs, s_final) == target_sub_k),
+                    None,
+                )
+                if chosen_sub is None and suggs:
+                    for sg in suggs:
+                        sg_k = canonical_subset_key(sg["name"], s_final)
+                        hit_sg = next((vs for vs in eligible_cs_subs if canonical_subset_key(vs, s_final) == sg_k), None)
+                        if hit_sg is not None:
+                            chosen_sub = hit_sg
+                            break
+                if chosen_sub is None:
+                    chosen_sub = next(
+                        (vs for vs in eligible_cs_subs if subset_matches_truncated_prefix(det_sub, vs, s_final)),
+                        eligible_cs_subs[0],
                     )
-                )
-            ).sort_values("_cs_plr_rank", ascending=False)
 
-        matched = cand_df.iloc[0]
-        s_final = locked_set or str(matched["Set"]).strip()
-        cn_final = str(matched["Card Number"]).strip().lstrip("#")
-        plr_final = str(matched["Player"]).strip()
-        tm_final = str(matched["Team"]).strip()
-        attr_final = str(matched.get("Attributes", "")).strip()
+        # Enforce strict unnumbered rule: NEVER populate Print_Run if no serial was read locally and CardSight didn't report an explicit serial
+        if not local_serial and canonical_subset_key(chosen_sub, s_final) == "BASE":
+            det_pr = ""
 
-        par_key = (s_final, matched["norm_cnum"], matched["norm_player"])
-        valid_subs = list(eff_par_map.get(par_key) or [str(matched["Subset"])])
-        if excluded_identities:
-            from Core.catalog_mmap import is_identity_excluded
-
-            valid_subs = [
-                vs
-                for vs in valid_subs
-                if not is_identity_excluded(
-                    {"Set": s_final, "Subset_Parallel": vs, "Card_Number": cn_final, "Player": plr_final},
-                    excluded_identities,
-                    match_subset=True,
-                )
-            ] or [str(matched["Subset"])]
-        chosen_sub = next((vs for vs in valid_subs if canonical_subset_key(vs, s_final) == canonical_subset_key(det_sub, s_final)), valid_subs[0])
+        back_verified = bool(chosen_det.get("back_cnum_agreed") or local_cmp or local_serial or local_ref_prism.get("has_any"))
+        needs_rev = bool(not catalog_matched or float(chosen_det["confidence"]) < 0.85 or (canonical_subset_key(chosen_sub, s_final) != "BASE" and not local_serial))
+        rev_rsn = (
+            "cardsight_unindexed_set"
+            if not catalog_matched
+            else ("tier5_cardsight" if needs_rev else "")
+        )
+        sig_parts = ["Tier5_CardSightAI"]
+        if not catalog_matched:
+            sig_parts.append("UnindexedSet")
+        if local_serial:
+            sig_parts.append(f"BackSN(/{local_serial})")
+        if local_cmp:
+            sig_parts.append(f"BackCMP({local_cmp})")
+        if local_ref_prism.get("has_prism"):
+            sig_parts.append("BackPRISM")
+        elif local_ref_prism.get("has_refractor"):
+            sig_parts.append("BackREFRACTOR")
+        if chosen_det.get("back_cnum_agreed"):
+            sig_parts.append(f"BackCard#({cn_final})")
 
         if isinstance(skip_reason_out, dict):
             skip_reason_out["reason"] = ""
+
         return {
+            "ok": True,
+            "matched": True,
+            "catalog_matched": catalog_matched,
             "Set": s_final,
+            "Subset_Parallel": chosen_sub,
+            "Subset": chosen_sub,
             "Card_Number": cn_final,
             "Player": plr_final,
             "Team": tm_final,
+            "Print_Run": format_print_run(det_pr),
             "Attributes": attr_final,
-            "Subset": chosen_sub,
             "valid_subsets": valid_subs,
+            "Needs_Review": needs_rev,
+            "Review_Reason": rev_rsn,
+            "OCR_Signals": "+".join(sig_parts),
+            "cardsight_card_id": chosen_det["card_id"],
+            "confidence": round(float(chosen_det["confidence"]), 4),
+            "parallel_suggestions": [sg["name"] for sg in suggs],
+            "back_verified": back_verified,
+            "api_calls_made": api_calls_made,
+            "quota": q_after,
         }
-    except Exception:
-        if isinstance(skip_reason_out, dict):
-            skip_reason_out["reason"] = "request_error"
-        return None
+    except Exception as exc:
+        return _fail("request_error", f"CardSightAI request failed: {type(exc).__name__}", api_calls_made, q_after)
 
 
 # ==============================================================================
@@ -18560,8 +20005,9 @@ def revert_deep_dive_session_for_sku(
 
 
 def run_cardsight_api_benchmark(test_image_path: Optional[Path] = None):
-    if not CARDSIGHT_API_KEY:
-        print("[!] CARDSIGHT_API_KEY environment variable is not set.")
+    sec = _load_cardsight_secret()
+    if sec is None:
+        print("[!] CARDSIGHT_API_KEY is not configured in the Private Key Vault.")
         return
     target = test_image_path or (ARCHIVE_DIR / "tray_scan_test.jpg")
     if not target.exists():
@@ -18571,13 +20017,13 @@ def run_cardsight_api_benchmark(test_image_path: Optional[Path] = None):
         with open(target, "rb") as f:
             resp = requests.post(
                 CARDSIGHT_IDENTIFY_URL,
-                headers={"Authorization": f"Bearer {CARDSIGHT_API_KEY}"},
-                files={"image": f},
+                headers=_build_cardsight_auth_headers(sec),
+                files={"image": ("card.jpg", f, "image/jpeg")},
                 timeout=20,
             )
         print(f"CardSightAI HTTP {resp.status_code}: {resp.text[:500]}")
     except Exception as e:
-        print(f"CardSightAI benchmark error: {e}")
+        print(f"CardSightAI benchmark error: {type(e).__name__}")
 
 
 # ==============================================================================
@@ -18960,13 +20406,18 @@ def process_single_batch(
         matched_tmpl_back = id_res["Matched_Template_Back"]
         needs_rev = id_res["Needs_Review"]
 
-        # Never assign a Print_Run to Base or any unnumbered subset; use checklist print run only for numbered parallels
+        # Never assign a Print_Run on an unnumbered scan (`detected_serial_denom` / `Print_Run` empty)
+        det_pr_scan = format_print_run(id_res.get("detected_serial_denom") or id_res.get("Print_Run") or "")
         checklist_pr_val = (
             print_run_map.get((set_name, chosen_sub, norm(cnum_str)))
             or print_run_map.get((set_name, chosen_sub, cnum_str))
             or ""
         )
-        pr_val = "" if (canonical_subset_key(chosen_sub, set_name) == "BASE" or not checklist_pr_val) else checklist_pr_val
+        pr_val = (
+            ""
+            if (canonical_subset_key(chosen_sub, set_name) == "BASE" or not det_pr_scan)
+            else (checklist_pr_val or det_pr_scan)
+        )
 
         sku_str = f"{next_sku_i:07d}"
         next_sku_i += 1
@@ -19463,12 +20914,13 @@ def reidentify_batch_cards(
                 if log_cb:
                     log_cb(f"    ↻ [Auto-Rotated SKU {row.get('SKU','')}] Front ↻{front_rot_ang}° | Back ↻{back_rot_ang}° -> Updated Corners & Grade")
 
+            det_pr_reid = format_print_run(id_res.get("detected_serial_denom") or id_res.get("Print_Run") or "")
             chk_pr_reid = (
                 print_run_map.get((new_set, chosen_sub, norm(new_cnum)))
                 or print_run_map.get((new_set, chosen_sub, new_cnum))
                 or ""
             )
-            pr_val = "" if (canonical_subset_key(chosen_sub, new_set) == "BASE" or not chk_pr_reid) else chk_pr_reid
+            pr_val = "" if (canonical_subset_key(chosen_sub, new_set) == "BASE" or not det_pr_reid) else (chk_pr_reid or det_pr_reid)
 
             if new_cnum != old_cnum or new_plr != old_plr:
                 changed_count += 1
@@ -19626,10 +21078,136 @@ def regrade_inventory_cards(
 
 
 
+def _atomic_save_webp_preview_from_pil(rot_im: Image.Image, preview_path: Path, max_dim: int = 860) -> int:
+    """Atomically overwrites a `.webp` preview file from `rot_im` and returns its fresh `st_mtime_ns`."""
+    preview_path.parent.mkdir(parents=True, exist_ok=True)
+    prev_im = rot_im.copy()
+    if max(prev_im.size) > max_dim:
+        prev_im.thumbnail((max_dim, max_dim), Image.Resampling.LANCZOS)
+    tmp_p = preview_path.parent / f"{preview_path.stem}.tmp.{os.getpid()}.{threading.get_ident()}.webp"
+    try:
+        prev_im.save(tmp_p, format="WEBP", quality=85, method=4)
+        os.replace(str(tmp_p), str(preview_path))
+    finally:
+        if tmp_p.exists():
+            try:
+                tmp_p.unlink()
+            except Exception:
+                pass
+    invalidate_image_caches(preview_path)
+    return int(preview_path.stat().st_mtime_ns)
+
+
+def _discover_paired_preview_and_full_paths(p_obj: Path) -> tuple[list[Path], list[Path]]:
+    """
+    Discovers all paired `.webp` preview paths (`<stem>_preview.webp`, `_previews/<sku>_F.webp` / `_B.webp`,
+    `_previews/<stem>.webp`, and `batch_items_metadata.json` preview references) AND paired full-res
+    batch `_F`/`_B` files when `p_obj` itself is a `.webp` preview inside `_previews/`.
+    """
+    previews: list[Path] = []
+    fulls: list[Path] = []
+    seen_p: set[str] = set()
+    seen_f: set[str] = set()
+
+    def _add_prev(cand: Path) -> None:
+        k = os.path.normcase(str(cand))
+        if k not in seen_p and cand.is_file() and cand != p_obj:
+            seen_p.add(k)
+            previews.append(cand)
+
+    def _add_full(cand: Path) -> None:
+        k = os.path.normcase(str(cand))
+        if k not in seen_f and cand.is_file() and cand != p_obj:
+            seen_f.add(k)
+            fulls.append(cand)
+
+    is_in_previews_dir = p_obj.parent.name.lower() == "_previews"
+    is_preview_file = is_in_previews_dir or (p_obj.suffix.lower() == ".webp" and p_obj.stem.lower().endswith("_preview"))
+    batch_dir = p_obj.parent.parent if is_in_previews_dir else p_obj.parent
+
+    stem = p_obj.stem
+    base_stem = stem[:-8] if stem.lower().endswith("_preview") else stem
+    m_sku_side = re.match(r"^([A-Za-z0-9]+)(?:_.*)?_([FBfb])$", base_stem)
+    sku_tok = m_sku_side.group(1) if m_sku_side else ""
+    side_tok = m_sku_side.group(2).upper() if m_sku_side else ""
+
+    if not is_preview_file:
+        # `p_obj` is a full-res `_F`/`_B` image: find all paired `.webp` previews!
+        _add_prev(batch_dir / f"{stem}_preview.webp")
+        _add_prev(batch_dir / "_previews" / f"{stem}.webp")
+        if sku_tok and side_tok:
+            _add_prev(batch_dir / "_previews" / f"{sku_tok}_{side_tok}.webp")
+            _add_prev(batch_dir / f"{sku_tok}_{side_tok}_preview.webp")
+    else:
+        # `p_obj` is a `.webp` preview: find any paired full-res `_F`/`_B` inside `batch_dir`
+        # plus any sibling `<stem>_preview.webp` / `_previews/<sku>_<side>.webp`!
+        for ext in (".png", ".jpg", ".jpeg"):
+            _add_full(batch_dir / f"{base_stem}{ext}")
+        if sku_tok and side_tok:
+            _add_prev(batch_dir / "_previews" / f"{sku_tok}_{side_tok}.webp")
+            _add_prev(batch_dir / f"{sku_tok}_{side_tok}_preview.webp")
+            for ext in (".png", ".jpg", ".jpeg"):
+                _add_full(batch_dir / f"{sku_tok}_{side_tok}{ext}")
+                _add_full(batch_dir / "_raw_pdf_pages" / f"{sku_tok}_{side_tok}{ext}")
+            try:
+                for g_cand in batch_dir.glob(f"{sku_tok}_*_{side_tok}.*"):
+                    if g_cand.suffix.lower() in (".png", ".jpg", ".jpeg"):
+                        _add_full(g_cand)
+                        _add_prev(batch_dir / f"{g_cand.stem}_preview.webp")
+            except Exception:
+                pass
+
+    # Also consult `batch_items_metadata.json` inside `batch_dir` (strictly for paths inside `batch_dir`)
+    im_p = batch_dir / "batch_items_metadata.json"
+    if im_p.is_file():
+        try:
+            b_res = os.path.normcase(str(batch_dir.resolve()))
+            im_data = json.loads(im_p.read_text(encoding="utf-8-sig"))
+            if isinstance(im_data, dict):
+                entries_to_scan = [im_data[sku_tok]] if (sku_tok and isinstance(im_data.get(sku_tok), dict)) else [
+                    v for v in im_data.values() if isinstance(v, dict)
+                ]
+                p_norm = os.path.normcase(str(p_obj.resolve()))
+                for ent in entries_to_scan:
+                    for side_c, side_word in (("F", "front"), ("B", "back")):
+                        if side_tok and side_c != side_tok:
+                            continue
+                        prev_rel = str(ent.get(f"preview_{side_c.lower()}_path") or "").strip()
+                        def_rel = str(ent.get(f"deferred_{side_word}_file") or "").strip()
+                        raw_p_s = str(ent.get(f"raw_{side_word}_path") or "").strip()
+                        cand_prev = (batch_dir / prev_rel) if prev_rel and not Path(prev_rel).is_absolute() else (Path(prev_rel) if prev_rel else None)
+                        cand_def = (batch_dir / def_rel) if def_rel else None
+                        cand_raw = Path(raw_p_s) if raw_p_s else None
+
+                        matched_this_side = bool(sku_tok)
+                        if not matched_this_side:
+                            for cp in (cand_prev, cand_def, cand_raw):
+                                if cp is not None and cp.exists() and os.path.normcase(str(cp.resolve())) == p_norm:
+                                    matched_this_side = True
+                                    break
+                        if not matched_this_side:
+                            continue
+                        if cand_prev is not None and cand_prev.is_file():
+                            _add_prev(cand_prev)
+                        if cand_def is not None and cand_def.is_file():
+                            _add_full(cand_def)
+                        if cand_raw is not None and cand_raw.is_file():
+                            # Only rotate `raw_*_path` when it resides inside `batch_dir` (never mutate external user source folders!)
+                            raw_res = os.path.normcase(str(cand_raw.resolve()))
+                            if raw_res.startswith(b_res + os.sep):
+                                _add_full(cand_raw)
+        except Exception:
+            pass
+
+    return previews, fulls
+
+
 def rotate_card_image_file(img_path: Path | str, degrees: int | float | str = 90) -> dict:
     """
     Atomically rotates a card image file on disk clockwise by +90, 180, or 270 (normalizing -90 -> 270),
-    and invalidates all cached visual/neural features for that image path.
+    atomically overwrites BOTH the full-res `_F`/`_B` file AND any paired `.webp` preview
+    (`<stem>_preview.webp` and `_previews/<sku>_F.webp` / `_B.webp`), invalidates all visual caches,
+    and returns fresh `mtimeNs` / `fullMtimeNs` / `previewMtimeNs`.
     """
     p_obj = Path(img_path)
     if not p_obj.exists():
@@ -19644,27 +21222,79 @@ def rotate_card_image_file(img_path: Path | str, degrees: int | float | str = 90
     if norm_deg not in (0, 90, 180, 270):
         raise ValueError(f"Unsupported rotation angle {degrees}; expected 90, 180, -90, or 270.")
 
+    def _transpose_cw(rgb_in: Image.Image) -> Image.Image:
+        if norm_deg == 90:
+            return rgb_in.transpose(Image.Transpose.ROTATE_270)
+        if norm_deg == 180:
+            return rgb_in.transpose(Image.Transpose.ROTATE_180)
+        if norm_deg == 270:
+            return rgb_in.transpose(Image.Transpose.ROTATE_90)
+        return rgb_in
+
     with Image.open(p_obj) as im:
         rgb_im = im.convert("RGB")
-        if norm_deg == 90:
-            rot_im = rgb_im.transpose(Image.Transpose.ROTATE_270)
-        elif norm_deg == 180:
-            rot_im = rgb_im.transpose(Image.Transpose.ROTATE_180)
-        elif norm_deg == 270:
-            rot_im = rgb_im.transpose(Image.Transpose.ROTATE_90)
-        else:
-            rot_im = rgb_im
+        rot_im = _transpose_cw(rgb_im)
         out_w, out_h = rot_im.size
 
+    is_target_preview = (
+        p_obj.parent.name.lower() == "_previews"
+        or (p_obj.suffix.lower() == ".webp" and p_obj.stem.lower().endswith("_preview"))
+    )
     if norm_deg != 0:
-        _save_card_image_preserving_format(rot_im, p_obj, jpeg_quality=94)
+        if p_obj.suffix.lower() == ".webp":
+            _atomic_save_webp_preview_from_pil(rot_im, p_obj, max_dim=max(860, max(rot_im.size)))
+        else:
+            _save_card_image_preserving_format(rot_im, p_obj, jpeg_quality=94)
     invalidate_image_caches(p_obj)
+    primary_mtime_ns = int(p_obj.stat().st_mtime_ns)
+
+    paired_previews, paired_fulls = _discover_paired_preview_and_full_paths(p_obj)
+    full_mtime_ns = primary_mtime_ns
+    preview_mtime_ns = primary_mtime_ns
+
+    full_rot_source: Optional[Image.Image] = None if is_target_preview else rot_im
+    for fp_full in paired_fulls:
+        try:
+            with Image.open(fp_full) as im_f:
+                rot_full = _transpose_cw(im_f.convert("RGB"))
+            if norm_deg != 0:
+                _save_card_image_preserving_format(rot_full, fp_full, jpeg_quality=94)
+            invalidate_image_caches(fp_full)
+            full_mtime_ns = int(fp_full.stat().st_mtime_ns)
+            if full_rot_source is None:
+                full_rot_source = rot_full
+        except Exception:
+            pass
+
+    src_for_webp = full_rot_source if full_rot_source is not None else rot_im
+    for pp_webp in paired_previews:
+        try:
+            if norm_deg != 0:
+                preview_mtime_ns = _atomic_save_webp_preview_from_pil(src_for_webp, pp_webp)
+            else:
+                invalidate_image_caches(pp_webp)
+                preview_mtime_ns = int(pp_webp.stat().st_mtime_ns)
+        except Exception:
+            pass
+
+    if is_target_preview and not paired_fulls:
+        full_mtime_ns = primary_mtime_ns
+        preview_mtime_ns = primary_mtime_ns
+    elif not is_target_preview and not paired_previews:
+        full_mtime_ns = primary_mtime_ns
+        preview_mtime_ns = primary_mtime_ns
+
     return {
         "success": True,
         "fileName": p_obj.name,
         "rotatedDegrees": norm_deg,
         "width": out_w,
         "height": out_h,
+        "mtimeNs": int(full_mtime_ns),
+        "fullMtimeNs": int(full_mtime_ns),
+        "previewMtimeNs": int(preview_mtime_ns),
+        "rotatedPreviewPaths": [str(pp) for pp in paired_previews],
+        "rotatedFullPaths": [str(fp) for fp in paired_fulls],
     }
 
 
@@ -19874,18 +21504,29 @@ def reprocess_single_batch_card(
             front_rot_ang = (front_rot_ang + front_rot_2) % 360
             f_box = detect_physical_card_box(f_img)
 
-    # Persist corrected upright Front & Back images whenever rotation was needed
+    # Persist corrected upright Front & Back images AND any paired `.webp` previews whenever rotation was needed
     if front_rot_ang != 0:
         _save_card_image_preserving_format(f_img, f_path, jpeg_quality=94)
+        for pp_f in _discover_paired_preview_and_full_paths(f_path)[0]:
+            try:
+                _atomic_save_webp_preview_from_pil(f_img, pp_f)
+            except Exception:
+                pass
     if back_rot_ang != 0:
         _save_card_image_preserving_format(b_oriented, b_path, jpeg_quality=94)
+        for pp_b in _discover_paired_preview_and_full_paths(b_path)[0]:
+            try:
+                _atomic_save_webp_preview_from_pil(b_oriented, pp_b)
+            except Exception:
+                pass
 
+    det_pr_single = format_print_run(id_res.get("detected_serial_denom") or id_res.get("Print_Run") or "")
     chk_pr_single = (
         print_run_map.get((new_set, chosen_sub, norm(new_cnum)))
         or print_run_map.get((new_set, chosen_sub, new_cnum))
         or ""
     )
-    pr_val = "" if (canonical_subset_key(chosen_sub, new_set) == "BASE" or not chk_pr_single) else chk_pr_single
+    pr_val = "" if (canonical_subset_key(chosen_sub, new_set) == "BASE" or not det_pr_single) else (chk_pr_single or det_pr_single)
 
     df.at[r_idx, "Set"] = new_set
     df.at[r_idx, "Card_Number"] = f"#{new_cnum}"
@@ -20203,12 +21844,13 @@ def reprocess_inventory_skus(
             new_plr = id_res["Player"]
             new_tm = id_res["Team"]
             chosen_sub = id_res["Subset"]
+            det_pr_inv = format_print_run(id_res.get("detected_serial_denom") or id_res.get("Print_Run") or "")
             chk_pr = (
                 print_run_map.get((new_set, chosen_sub, norm(new_cnum)))
                 or print_run_map.get((new_set, chosen_sub, new_cnum))
                 or ""
             )
-            new_pr = "" if (canonical_subset_key(chosen_sub, new_set) == "BASE" or not chk_pr) else format_print_run(chk_pr)
+            new_pr = "" if (canonical_subset_key(chosen_sub, new_set) == "BASE" or not det_pr_inv) else format_print_run(chk_pr or det_pr_inv)
 
             label_changed = (
                 new_set != str(row_d.get("Set") or "").strip()
