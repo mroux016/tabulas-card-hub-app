@@ -335,13 +335,108 @@ def _get_queue_pause_flag_path(db_path: Optional[Path | str] = None) -> Path:
     return eff_db.parent / "global_scan_queue.pause.json"
 
 
+def _is_sqlite_queue_control_paused(db_path: Optional[Path | str] = None) -> bool:
+    """Checks optional/canonical `queue_control` table (`paused` column or `key='paused'`) read-only."""
+    try:
+        eff_db = resolve_queue_db_path(db_path)
+        if not eff_db.is_file():
+            return False
+        uri = f"{eff_db.resolve().as_uri()}?mode=ro"
+        conn = sqlite3.connect(uri, uri=True, timeout=2.0)
+        try:
+            tbl = conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name='queue_control'"
+            ).fetchone()
+            if tbl is None:
+                return False
+            cols = {
+                str(r[1]).strip().lower()
+                for r in conn.execute("PRAGMA table_info(queue_control)").fetchall()
+            }
+            if "paused" in cols:
+                row = conn.execute(
+                    "SELECT COALESCE(MAX(CASE WHEN LOWER(TRIM(CAST(paused AS TEXT))) IN ('1', 'true', 'yes') THEN 1 ELSE 0 END), 0) FROM queue_control"
+                ).fetchone()
+                if row is not None and int(row[0] or 0) > 0:
+                    return True
+            if "key" in cols and "value" in cols:
+                row_kv = conn.execute(
+                    "SELECT value FROM queue_control WHERE LOWER(TRIM(key)) = 'paused' LIMIT 1"
+                ).fetchone()
+                if row_kv is not None and str(row_kv[0] or "").strip().lower() in ("1", "true", "yes"):
+                    return True
+        finally:
+            conn.close()
+    except Exception:
+        pass
+    return False
+
+
+def _set_sqlite_queue_control_paused(
+    db_path: Optional[Path | str] = None,
+    *,
+    paused: bool,
+    reason: str = "",
+) -> None:
+    """Synchronizes `queue_control` table pause state across canonical (`id=1, paused`) and minimal schemas."""
+    try:
+        eff_db = resolve_queue_db_path(db_path)
+        if not paused and not eff_db.is_file():
+            return
+        conn = _open_queue_db(eff_db, ensure_schema=True)
+        try:
+            _begin_immediate_with_retry(conn)
+            try:
+                cols = {
+                    str(r["name"]).strip().lower()
+                    for r in conn.execute("PRAGMA table_info(queue_control)").fetchall()
+                }
+                now_ts = time.time()
+                p_int = 1 if paused else 0
+                rsn = str(reason or "") if paused else ""
+                if "paused" in cols:
+                    cur = conn.execute("UPDATE queue_control SET paused = ?", (p_int,))
+                    if "reason" in cols:
+                        conn.execute("UPDATE queue_control SET reason = ?", (rsn,))
+                    if "updated_at" in cols:
+                        conn.execute("UPDATE queue_control SET updated_at = ?", (now_ts,))
+                    if int(cur.rowcount or 0) == 0 and paused:
+                        if {"id", "paused", "reason", "updated_at"}.issubset(cols):
+                            conn.execute(
+                                "INSERT OR REPLACE INTO queue_control (id, paused, reason, updated_at) VALUES (1, ?, ?, ?)",
+                                (p_int, rsn, now_ts),
+                            )
+                        else:
+                            conn.execute("INSERT INTO queue_control (paused) VALUES (?)", (p_int,))
+                if "key" in cols and "value" in cols:
+                    cur_kv = conn.execute(
+                        "UPDATE queue_control SET value = ? WHERE LOWER(TRIM(key)) = 'paused'",
+                        (str(p_int),),
+                    )
+                    if int(cur_kv.rowcount or 0) == 0 and paused:
+                        conn.execute(
+                            "INSERT INTO queue_control (key, value) VALUES ('paused', ?)",
+                            (str(p_int),),
+                        )
+                conn.execute("COMMIT;")
+            except Exception:
+                try:
+                    conn.execute("ROLLBACK;")
+                except Exception:
+                    pass
+        finally:
+            conn.close()
+    except Exception:
+        pass
+
+
 def _is_queue_pause_flag_set(db_path: Optional[Path | str] = None) -> bool:
     try:
         if _get_queue_pause_flag_path(db_path).is_file():
             return True
     except Exception:
         pass
-    return False
+    return _is_sqlite_queue_control_paused(db_path)
 
 
 def _write_queue_pause_flag(db_path: Optional[Path | str] = None, reason: str = "") -> Path:
@@ -355,6 +450,7 @@ def _write_queue_pause_flag(db_path: Optional[Path | str] = None, reason: str = 
             "reason": str(reason or "Paused by user"),
         },
     )
+    _set_sqlite_queue_control_paused(db_path, paused=True, reason=reason)
     return p
 
 
@@ -363,6 +459,52 @@ def _clear_queue_pause_flag(db_path: Optional[Path | str] = None) -> None:
         _get_queue_pause_flag_path(db_path).unlink(missing_ok=True)
     except Exception:
         pass
+    if _is_sqlite_queue_control_paused(db_path):
+        _set_sqlite_queue_control_paused(db_path, paused=False, reason="")
+
+
+def clear_all_scan_queue_pause_states(db_path: Optional[Path | str] = None) -> dict[str, Any]:
+    """
+    Clears ALL global scan queue pause states (`global_scan_queue.pause.json`, SQLite `queue_control.paused`,
+    and any paused `scan_ingest` / `stage2_polish` worker lane pause flags in `cli.py`).
+    Called automatically on `Process Scoped Batches`, `Reprocess Batch`, and `Resume Queue`.
+    """
+    eff_db = resolve_queue_db_path(db_path)
+    was_paused = _is_queue_pause_flag_set(eff_db)
+    _clear_queue_pause_flag(eff_db)
+    resumed_lanes: list[str] = []
+    try:
+        cli_mod = sys.modules.get("cli")
+        default_live_db = resolve_queue_db_path(None)
+        if cli_mod is not None and str(eff_db).lower() == str(default_live_db).lower():
+            proc_lanes = getattr(cli_mod, "PROCESS_LANES", {}) or {}
+            resume_fn = getattr(cli_mod, "resume_active_job", None)
+            get_state_fn = getattr(cli_mod, "get_active_job_state", None)
+            get_pause_fn = getattr(cli_mod, "get_lane_pause_file", None)
+            for lk in list(proc_lanes.keys()):
+                lk_s = str(lk)
+                st_l = get_state_fn(lane=lk_s) if callable(get_state_fn) else {}
+                jt = str((st_l or {}).get("job_type") or "").strip()
+                st_u = str((st_l or {}).get("status") or "").strip().upper()
+                has_pf = callable(get_pause_fn) and Path(get_pause_fn(lk_s)).exists()
+                if jt in ("scan_ingest", "stage2_polish") and (has_pf or st_u == "PAUSED"):
+                    if callable(resume_fn):
+                        resume_fn(lane=lk_s)
+                    elif has_pf:
+                        Path(get_pause_fn(lk_s)).unlink(missing_ok=True)
+                    resumed_lanes.append(lk_s)
+                elif lk_s.startswith("slot_polish_") and has_pf:
+                    if callable(resume_fn):
+                        resume_fn(lane=lk_s)
+                    else:
+                        Path(get_pause_fn(lk_s)).unlink(missing_ok=True)
+                    resumed_lanes.append(lk_s)
+    except Exception:
+        pass
+    return {
+        "was_paused": bool(was_paused or resumed_lanes),
+        "resumed_lanes": resumed_lanes,
+    }
 
 
 def _is_worker_pid_alive(pid: int) -> bool:
@@ -443,12 +585,6 @@ CREATE INDEX IF NOT EXISTS idx_scan_batches_order_status
 CREATE INDEX IF NOT EXISTS idx_scan_items_claim
     ON scan_card_items(status, batting_order, batch_name, scan_index);
 
-CREATE INDEX IF NOT EXISTS idx_scan_items_priority_claim
-    ON scan_card_items(status, priority_lane, batting_order, item_id);
-
-CREATE INDEX IF NOT EXISTS idx_scan_items_stack
-    ON scan_card_items(batch_name, stack_id, stack_seq);
-
 CREATE INDEX IF NOT EXISTS idx_scan_items_batch_scan
     ON scan_card_items(batch_name, scan_index);
 
@@ -471,6 +607,13 @@ CREATE TABLE IF NOT EXISTS stage2_polish_queue (
     error_msg TEXT,
     UNIQUE(batch_name, sku)
 );
+
+CREATE TABLE IF NOT EXISTS queue_control (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    paused INTEGER NOT NULL DEFAULT 0,
+    reason TEXT NOT NULL DEFAULT '',
+    updated_at REAL NOT NULL DEFAULT 0.0
+);
 """
 
 
@@ -482,7 +625,27 @@ def _configure_sqlite_pragmas(conn: sqlite3.Connection) -> None:
 
 
 def _ensure_v28_scan_queue_schema(conn: sqlite3.Connection) -> None:
-    """Idempotent `ALTER TABLE` migration for v0.28 priority lanes, Copy Stacks, and CardSightAI caps."""
+    """
+    Idempotent `ALTER TABLE` migration for v0.27 -> v0.28 priority lanes, Copy Stacks,
+    CardSightAI caps, Stage-2 backoff columns, and `queue_control`.
+    CRITICAL INVARIANT: ALL `ALTER TABLE ... ADD COLUMN` statements MUST execute BEFORE
+    any `CREATE INDEX` referencing v0.28 columns so pre-existing v0.27 SQLite DBs never
+    fail with `sqlite3.OperationalError: no such column`.
+    """
+    try:
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS queue_control (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                paused INTEGER NOT NULL DEFAULT 0,
+                reason TEXT NOT NULL DEFAULT '',
+                updated_at REAL NOT NULL DEFAULT 0.0
+            )
+            """
+        )
+    except sqlite3.OperationalError:
+        pass
+
     for tbl, col_defs in (
         (
             "scan_batches",
@@ -507,12 +670,42 @@ def _ensure_v28_scan_queue_schema(conn: sqlite3.Connection) -> None:
                 "allow_cardsight INTEGER NOT NULL DEFAULT 0",
             ),
         ),
+        (
+            "stage2_polish_queue",
+            (
+                "retry_count INTEGER NOT NULL DEFAULT 0",
+                "available_after REAL NOT NULL DEFAULT 0.0",
+            ),
+        ),
+        (
+            "queue_control",
+            (
+                "paused INTEGER NOT NULL DEFAULT 0",
+                "reason TEXT NOT NULL DEFAULT ''",
+                "updated_at REAL NOT NULL DEFAULT 0.0",
+            ),
+        ),
     ):
+        tbl_exists = conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name=?",
+            (tbl,),
+        ).fetchone()
+        if tbl_exists is None:
+            continue
+        existing_cols = {
+            str(r[1]).strip().lower()
+            for r in conn.execute(f"PRAGMA table_info({tbl})").fetchall()
+        }
         for c_def in col_defs:
+            col_name = c_def.split()[0].strip().lower()
+            if col_name in existing_cols:
+                continue
             try:
                 conn.execute(f"ALTER TABLE {tbl} ADD COLUMN {c_def}")
+                existing_cols.add(col_name)
             except sqlite3.OperationalError:
                 pass
+
     for idx_sql in (
         "CREATE INDEX IF NOT EXISTS idx_scan_items_priority_claim ON scan_card_items(status, priority_lane, batting_order, item_id)",
         "CREATE INDEX IF NOT EXISTS idx_scan_items_stack ON scan_card_items(batch_name, stack_id, stack_seq)",
@@ -525,29 +718,31 @@ def _ensure_v28_scan_queue_schema(conn: sqlite3.Connection) -> None:
 
 def _open_queue_db(db_path: Optional[Path | str] = None, *, ensure_schema: bool = True) -> sqlite3.Connection:
     eff_path = resolve_queue_db_path(db_path)
+    existed_before = eff_path.is_file()
     eff_path.parent.mkdir(parents=True, exist_ok=True)
-    key = str(eff_path.resolve()).lower() if eff_path.exists() else str(eff_path).lower()
+    key = str(eff_path.resolve()).lower() if existed_before else str(eff_path).lower()
 
     conn = sqlite3.connect(str(eff_path), timeout=15.0, isolation_level=None)
     conn.row_factory = sqlite3.Row
     try:
         _configure_sqlite_pragmas(conn)
-        if ensure_schema:
+        # Always run idempotent v0.28 column migration on first open of any pre-existing DB file
+        # even when a helper passes `ensure_schema=False`, preventing `no such column` crashes.
+        should_migrate = bool(ensure_schema or (existed_before and key not in _INITIALIZED_DB_PATHS))
+        if should_migrate:
             with _DB_INIT_LOCK:
-                if key not in _INITIALIZED_DB_PATHS or not eff_path.exists():
+                key_resolved = str(eff_path.resolve()).lower() if eff_path.exists() else key
+                chk = conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table' AND name='scan_batches'"
+                ).fetchone()
+                if ensure_schema and chk is None:
                     conn.executescript(_SCHEMA_SQL)
-                    _ensure_v28_scan_queue_schema(conn)
-                    _configure_sqlite_pragmas(conn)
-                    _INITIALIZED_DB_PATHS.add(key)
-                else:
-                    # Verify table exists in case temp dir reused path
-                    chk = conn.execute(
-                        "SELECT name FROM sqlite_master WHERE type='table' AND name='scan_batches'"
-                    ).fetchone()
-                    if chk is None:
-                        conn.executescript(_SCHEMA_SQL)
-                    _ensure_v28_scan_queue_schema(conn)
-                    _configure_sqlite_pragmas(conn)
+                elif ensure_schema and key_resolved not in _INITIALIZED_DB_PATHS:
+                    conn.executescript(_SCHEMA_SQL)
+                _ensure_v28_scan_queue_schema(conn)
+                _configure_sqlite_pragmas(conn)
+                if chk is not None or ensure_schema:
+                    _INITIALIZED_DB_PATHS.add(key_resolved)
     except Exception:
         conn.close()
         raise
@@ -1152,6 +1347,7 @@ def _finalize_staging_session_context(
         prog["current_pair_idx"] = int(prog.get("current_batch_pairs") or 0)
         prog["elapsed_ms"] = elapsed_ms
         prog["last_message"] = final_msg
+        prog["error"] = err_str
         sess["pending_specs"].clear()
         final_prog_snap = dict(prog)
         active_map = _ACTIVE_SESSIONS_BY_DB.get(db_key)
@@ -1210,6 +1406,7 @@ def start_async_staging_session(
     from Core.batch_processor import pair_scan_folder_inputs
 
     eff_db_path = resolve_queue_db_path(db_path)
+    clear_all_scan_queue_pause_states(eff_db_path)
 
     normalized_specs: list[dict[str, Any]] = []
     seen_names: set[str] = set()
@@ -1316,6 +1513,7 @@ def enqueue_scoped_batches(
 
     ensure_directories()
     eff_db_path = init_queue_db(db_path)
+    clear_all_scan_queue_pause_states(eff_db_path)
     eff_batches_dir = _resolve_live_batches_dir()
     eff_batches_dir.mkdir(parents=True, exist_ok=True)
     staging_lock_path = eff_db_path.with_suffix(".staging.lock")
@@ -1408,6 +1606,11 @@ def enqueue_scoped_batches(
 
     try:
         with interprocess_file_lock(staging_lock_path, timeout=120.0):
+            requested_sanitized = {
+                sanitize_filename_part(s["batch_name"])
+                for s in normalized_specs
+                if s.get("batch_name")
+            }
             conn = _open_queue_db(eff_db_path, ensure_schema=True)
             try:
                 existing_batch_rows = {
@@ -1425,11 +1628,53 @@ def enqueue_scoped_batches(
                     sidx_i = int(ir["scan_index"] or 0)
                     if bn_i not in max_scan_idx_by_batch or sidx_i > max_scan_idx_by_batch[bn_i]:
                         max_scan_idx_by_batch[bn_i] = sidx_i
-                    if st_i in ("pending", "claimed"):
+                    if st_i in ("pending", "claimed", "stacked_member"):
                         active_counts_by_batch[bn_i] = active_counts_by_batch.get(bn_i, 0) + 1
                     sk_i = str(ir["source_key"] or "").strip().lower()
                     if sk_i:
                         existing_keys_by_batch[bn_i].add(sk_i)
+
+                # Purge stale non-active SQLite rows (`COMPLETED`/`CANCELLED`/`FAILED` or cleared
+                # `READY_FOR_REVIEW` batches whose `Batch_Inventory_Manifest.csv` no longer exists)
+                # for any batch being re-staged so `existing_keys_by_batch` NEVER silently skips it!
+                stale_db_names: list[str] = []
+                for bn_db, b_row_db in list(existing_batch_rows.items()):
+                    bn_san = sanitize_filename_part(bn_db)
+                    out_dir_db = Path(str(b_row_db.get("out_dir") or "")) if b_row_db.get("out_dir") else (eff_batches_dir / bn_san)
+                    if bn_san not in requested_sanitized and out_dir_db.name not in requested_sanitized:
+                        continue
+                    st_db = str(b_row_db.get("status") or "").strip().upper()
+                    if active_counts_by_batch.get(bn_db, 0) > 0 or st_db in ("STAGING", "STAGED", "RUNNING"):
+                        continue
+                    man_alive = (
+                        out_dir_db.is_dir()
+                        and (out_dir_db / "Batch_Inventory_Manifest.csv").is_file()
+                        and not (out_dir_db / "_COMMITTED.lock").is_file()
+                    )
+                    if st_db in ("COMPLETED", "CANCELLED", "CANCELED", "ABORTED", "FAILED", "ERROR") or not man_alive:
+                        stale_db_names.append(bn_db)
+
+                if stale_db_names:
+                    _begin_immediate_with_retry(conn)
+                    try:
+                        for bn_del in stale_db_names:
+                            try:
+                                conn.execute("DELETE FROM stage2_polish_queue WHERE batch_name = ?", (bn_del,))
+                            except sqlite3.OperationalError:
+                                pass
+                            conn.execute("DELETE FROM scan_card_items WHERE batch_name = ?", (bn_del,))
+                            conn.execute("DELETE FROM scan_batches WHERE batch_name = ?", (bn_del,))
+                        conn.execute("COMMIT;")
+                        for bn_del in stale_db_names:
+                            existing_batch_rows.pop(bn_del, None)
+                            existing_keys_by_batch.pop(bn_del, None)
+                            max_scan_idx_by_batch.pop(bn_del, None)
+                            active_counts_by_batch.pop(bn_del, None)
+                    except Exception:
+                        try:
+                            conn.execute("ROLLBACK;")
+                        except Exception:
+                            pass
 
                 was_running_before = any(cnt > 0 for cnt in active_counts_by_batch.values())
                 max_active_batting_order = max(
@@ -1445,9 +1690,10 @@ def enqueue_scoped_batches(
                 conn.close()
 
             discovered_by_name: Optional[dict[str, Path]] = None
+            discovered_by_sanitized: Optional[dict[str, Path]] = None
 
             def _resolve_folder_for_batch(b_name: str, explicit_fp: str) -> Optional[Path]:
-                nonlocal discovered_by_name
+                nonlocal discovered_by_name, discovered_by_sanitized
                 if explicit_fp:
                     p = Path(explicit_fp)
                     if p.exists() and p.is_dir():
@@ -1455,12 +1701,20 @@ def enqueue_scoped_batches(
                 if discovered_by_name is None:
                     disc = discover_incoming_scan_batches(scan_roots=_resolve_live_scan_roots())
                     discovered_by_name = {d.batch_name: d.folder_path for d in disc}
+                    discovered_by_sanitized = {sanitize_filename_part(d.batch_name): d.folder_path for d in disc}
                 if b_name in discovered_by_name:
                     return discovered_by_name[b_name]
+                b_san = sanitize_filename_part(b_name)
+                if discovered_by_sanitized and b_san in discovered_by_sanitized:
+                    return discovered_by_sanitized[b_san]
                 for root_cand in _resolve_live_scan_roots():
                     cand_sub = root_cand / b_name
                     if cand_sub.exists() and cand_sub.is_dir():
                         return cand_sub
+                    if root_cand.is_dir():
+                        for sub_d in root_cand.iterdir():
+                            if sub_d.is_dir() and sanitize_filename_part(sub_d.name) == b_san:
+                                return sub_d
                 return None
 
             seen_in_call: set[str] = set()
@@ -5108,8 +5362,15 @@ def run_queue_consumer_worker(
             }
         )
 
+    def _combined_pause_cb() -> bool:
+        if pause_check_cb is not None:
+            r_p = pause_check_cb()
+            if r_p is True:
+                return True
+        return _is_queue_pause_flag_set(eff_db_path)
+
     while True:
-        if _wait_if_paused(worker_id, pause_check_cb, stop_check_cb, log_fn):
+        if _wait_if_paused(worker_id, _combined_pause_cb, stop_check_cb, log_fn):
             stopped_early = True
             break
 
@@ -5151,7 +5412,7 @@ def run_queue_consumer_worker(
             pending_s2_inj: list[str] = []
             preempted_by_higher_lane = False
             for pos, it in enumerate(slice_items):
-                if _wait_if_paused(worker_id, pause_check_cb, stop_check_cb, log_fn):
+                if _wait_if_paused(worker_id, _combined_pause_cb, stop_check_cb, log_fn):
                     release_unprocessed_claimed_items(remaining_ids[pos:], db_path=eff_db_path)
                     stopped_early = True
                     break
@@ -5423,10 +5684,7 @@ def run_queue_consumer_worker(
                         pass
 
             def _slice_pause_bool() -> bool:
-                if pause_check_cb is None:
-                    return False
-                r = pause_check_cb()
-                return bool(r is True)
+                return _combined_pause_cb()
 
             def _slice_should_stop_or_preempt() -> bool:
                 if stop_check_cb is not None and stop_check_cb():
@@ -5470,7 +5728,7 @@ def run_queue_consumer_worker(
                 on_item_result_cb=_on_real_item_result,
                 log_cb=log_fn,
                 should_stop_cb=_slice_should_stop_or_preempt,
-                pause_check_cb=_slice_pause_bool if pause_check_cb is not None else None,
+                pause_check_cb=_slice_pause_bool,
             )
 
             unproc_ids = [sid for sid in all_slice_ids if sid not in completed_in_slice_ids]
@@ -6767,29 +7025,7 @@ def resume_scan_queue(
     (if Stage-2 `queued > 0`) registered in Task Monitor.
     """
     eff_db_path = resolve_queue_db_path(db_path)
-    _clear_queue_pause_flag(eff_db_path)
-
-    # Clear any paused scan_ingest / stage2_polish lane flags in cli if loaded
-    try:
-        cli_mod = sys.modules.get("cli")
-        default_live_db = resolve_queue_db_path(None)
-        if cli_mod is not None and str(eff_db_path).lower() == str(default_live_db).lower():
-            proc_lanes = getattr(cli_mod, "PROCESS_LANES", {}) or {}
-            resume_fn = getattr(cli_mod, "resume_active_job", None)
-            get_state_fn = getattr(cli_mod, "get_active_job_state", None)
-            get_pause_fn = getattr(cli_mod, "get_lane_pause_file", None)
-            for lk in proc_lanes.keys():
-                lk_s = str(lk)
-                st_l = get_state_fn(lane=lk_s) if callable(get_state_fn) else {}
-                jt = str((st_l or {}).get("job_type") or "").strip()
-                has_pf = callable(get_pause_fn) and Path(get_pause_fn(lk_s)).exists()
-                if jt in ("scan_ingest", "stage2_polish") or (lk_s.startswith("slot_polish_") and has_pf):
-                    if callable(resume_fn):
-                        resume_fn(lane=lk_s)
-                    elif has_pf:
-                        Path(get_pause_fn(lk_s)).unlink(missing_ok=True)
-    except Exception:
-        pass
+    clear_all_scan_queue_pause_states(eff_db_path)
 
     reconcile_res = reconcile_missing_stage2_items(db_path=eff_db_path, release_orphaned_claimed=True)
     summary_before = get_active_queue_summary(db_path=eff_db_path)
@@ -6935,15 +7171,38 @@ def reset_scan_queue(*, db_path: Optional[Path] = None) -> dict[str, Any]:
     }
 
 
+def _match_batch_names_in_queue_db(conn: sqlite3.Connection, batch_name: str) -> list[sqlite3.Row]:
+    """Matches `scan_batches` rows by exact `batch_name` OR space/underscore-normalized `sanitize_filename_part`."""
+    bn = str(batch_name or "").strip()
+    if not bn:
+        return []
+    bn_san = sanitize_filename_part(bn)
+    matched: list[sqlite3.Row] = []
+    for r in conn.execute("SELECT * FROM scan_batches").fetchall():
+        r_bn = str(r["batch_name"] or "").strip()
+        r_out = str(r["out_dir"] or "").strip()
+        r_out_name = Path(r_out).name if r_out else ""
+        if (
+            r_bn == bn
+            or (bn_san and sanitize_filename_part(r_bn) == bn_san)
+            or (bn_san and r_out_name and sanitize_filename_part(r_out_name) == bn_san)
+        ):
+            matched.append(r)
+    # Sort exact match first if multiple
+    matched.sort(key=lambda r: (0 if str(r["batch_name"] or "").strip() == bn else 1, int(r["batch_id"] or 0)))
+    return matched
+
+
 def clear_stale_completed_batch_for_redrop(
     batch_name: str,
     *,
     db_path: Optional[Path] = None,
 ) -> bool:
     """
-    Clears a historical completed/aborted SQLite batch record when a folder with
-    the same name is physically present in `Incoming_Scans` and NOT actively
-    staging, running, or mid-claim. Returns True if a stale row was cleared.
+    Clears a historical completed/cancelled/cleared SQLite batch record when a folder with
+    the same name (or space/underscore alias) is physically present in `Incoming_Scans` and NOT
+    actively staging, running, or mid-claim. Uses explicit `COMMIT;` on `isolation_level=None`.
+    Returns True if one or more stale rows were cleared.
     """
     bn = str(batch_name or "").strip()
     if not bn:
@@ -6951,36 +7210,45 @@ def clear_stale_completed_batch_for_redrop(
     eff_db_path = resolve_queue_db_path(db_path)
     if not eff_db_path.exists():
         return False
-    conn = _open_queue_db(eff_db_path, ensure_schema=False)
+    conn = _open_queue_db(eff_db_path, ensure_schema=True)
     try:
-        conn.execute("BEGIN IMMEDIATE")
-        b_row = conn.execute(
-            "SELECT status FROM scan_batches WHERE batch_name = ?", (bn,)
-        ).fetchone()
-        if b_row is None:
-            conn.rollback()
-            return False
-        st = str(b_row["status"] or "").strip()
-        if st in ("staging", "staged", "running"):
-            conn.rollback()
-            return False
-        active_cnt_row = conn.execute(
-            "SELECT COUNT(*) AS cnt FROM scan_card_items WHERE batch_name = ? AND status IN ('pending', 'claimed')",
-            (bn,),
-        ).fetchone()
-        if active_cnt_row is not None and int(active_cnt_row["cnt"] or 0) > 0:
-            conn.rollback()
-            return False
-        conn.execute("DELETE FROM scan_card_items WHERE batch_name = ?", (bn,))
-        conn.execute("DELETE FROM scan_batches WHERE batch_name = ?", (bn,))
-        conn.commit()
-        return True
-    except Exception:
+        _begin_immediate_with_retry(conn)
         try:
-            conn.rollback()
+            matched_rows = _match_batch_names_in_queue_db(conn, bn)
+            if not matched_rows:
+                conn.execute("ROLLBACK;")
+                return False
+            deletable_names: list[str] = []
+            for b_row in matched_rows:
+                r_bn = str(b_row["batch_name"] or "").strip()
+                st = str(b_row["status"] or "").strip()
+                if st in ("staging", "staged", "running"):
+                    continue
+                active_cnt_row = conn.execute(
+                    "SELECT COUNT(*) AS cnt FROM scan_card_items WHERE batch_name = ? AND status IN ('pending', 'claimed', 'stacked_member')",
+                    (r_bn,),
+                ).fetchone()
+                if active_cnt_row is not None and int(active_cnt_row["cnt"] or 0) > 0:
+                    continue
+                deletable_names.append(r_bn)
+            if not deletable_names:
+                conn.execute("ROLLBACK;")
+                return False
+            for r_bn in deletable_names:
+                try:
+                    conn.execute("DELETE FROM stage2_polish_queue WHERE batch_name = ?", (r_bn,))
+                except sqlite3.OperationalError:
+                    pass
+                conn.execute("DELETE FROM scan_card_items WHERE batch_name = ?", (r_bn,))
+                conn.execute("DELETE FROM scan_batches WHERE batch_name = ?", (r_bn,))
+            conn.execute("COMMIT;")
+            return True
         except Exception:
-            pass
-        return False
+            try:
+                conn.execute("ROLLBACK;")
+            except Exception:
+                pass
+            return False
     finally:
         conn.close()
 
@@ -6992,14 +7260,17 @@ def cancel_and_remove_batch_from_queue(
 ) -> dict[str, Any]:
     """
     Safely cancels and deletes ALL pending, claimed, stacked_member, and completed SQLite
-    rows for `batch_name` across `stage2_polish_queue`, `scan_card_items`, and `scan_batches`.
+    rows for `batch_name` (including space vs. underscore aliases such as `Toploaders - ...`
+    vs `Toploaders_-_...`) across `stage2_polish_queue`, `scan_card_items`, and `scan_batches`.
     Returns prior batch config & SKU block metadata so `reprocess-from-scratch` can preserve
     scope rules and SKU blocks cleanly without SQLITE_BUSY or WinError 32.
     """
     bn = str(batch_name or "").strip()
+    bn_san = sanitize_filename_part(bn) if bn else ""
     out_info: dict[str, Any] = {
         "ok": True,
         "batch_name": bn,
+        "canonical_batch_name": bn,
         "removed_items": 0,
         "removed_stage2": 0,
         "removed_batch": False,
@@ -7007,6 +7278,12 @@ def cancel_and_remove_batch_from_queue(
     }
     if not bn:
         return out_info
+
+    def _matches_target(cand_bn: str) -> bool:
+        c = str(cand_bn or "").strip()
+        if not c:
+            return False
+        return c == bn or (bool(bn_san) and sanitize_filename_part(c) == bn_san)
 
     with _STAGING_LOCK:
         for active_map in _ACTIVE_SESSIONS_BY_DB.values():
@@ -7016,9 +7293,13 @@ def cancel_and_remove_batch_from_queue(
                 if not isinstance(sess, dict):
                     continue
                 pend = sess.get("pending_specs")
-                if isinstance(pend, list):
+                if isinstance(pend, OrderedDict) or isinstance(pend, dict):
+                    for k_p in list(pend.keys()):
+                        if _matches_target(k_p):
+                            pend.pop(k_p, None)
+                elif isinstance(pend, list):
                     sess["pending_specs"] = [
-                        sp for sp in pend if str(sp.get("batch_name") or "").strip() != bn
+                        sp for sp in pend if not _matches_target(str(sp.get("batch_name") or ""))
                     ]
 
     eff_db_path = resolve_queue_db_path(db_path)
@@ -7029,12 +7310,11 @@ def cancel_and_remove_batch_from_queue(
     try:
         _begin_immediate_with_retry(conn)
         try:
-            b_row = conn.execute(
-                "SELECT * FROM scan_batches WHERE batch_name = ?",
-                (bn,),
-            ).fetchone()
-            if b_row is not None:
-                b_dict = dict(b_row)
+            matched_rows = _match_batch_names_in_queue_db(conn, bn)
+            target_names = list(dict.fromkeys([bn, *(str(r["batch_name"]) for r in matched_rows if r["batch_name"])]))
+            if matched_rows:
+                b_dict = dict(matched_rows[0])
+                out_info["canonical_batch_name"] = str(b_dict.get("batch_name") or bn)
                 try:
                     b_dict["scope_filters"] = json.loads(b_dict.get("scope_filters_json") or "[]")
                 except Exception:
@@ -7045,17 +7325,29 @@ def cancel_and_remove_batch_from_queue(
                     b_dict["batch_config"] = {}
                 out_info["prior_batch"] = b_dict
 
-            try:
-                cur_s2 = conn.execute("DELETE FROM stage2_polish_queue WHERE batch_name = ?", (bn,))
-                out_info["removed_stage2"] = int(cur_s2.rowcount or 0)
-            except sqlite3.OperationalError:
-                pass
+            # Also include any orphaned item/stage2 batch_names matching sanitized name
+            for tbl_chk in ("scan_card_items", "stage2_polish_queue"):
+                try:
+                    for dr in conn.execute(f"SELECT DISTINCT batch_name FROM {tbl_chk}").fetchall():
+                        db_bn = str(dr[0] or "").strip()
+                        if _matches_target(db_bn) and db_bn not in target_names:
+                            target_names.append(db_bn)
+                except sqlite3.OperationalError:
+                    pass
 
-            cur_it = conn.execute("DELETE FROM scan_card_items WHERE batch_name = ?", (bn,))
-            out_info["removed_items"] = int(cur_it.rowcount or 0)
+            for t_bn in target_names:
+                try:
+                    cur_s2 = conn.execute("DELETE FROM stage2_polish_queue WHERE batch_name = ?", (t_bn,))
+                    out_info["removed_stage2"] += int(cur_s2.rowcount or 0)
+                except sqlite3.OperationalError:
+                    pass
 
-            cur_b = conn.execute("DELETE FROM scan_batches WHERE batch_name = ?", (bn,))
-            out_info["removed_batch"] = bool((cur_b.rowcount or 0) > 0)
+                cur_it = conn.execute("DELETE FROM scan_card_items WHERE batch_name = ?", (t_bn,))
+                out_info["removed_items"] += int(cur_it.rowcount or 0)
+
+                cur_b = conn.execute("DELETE FROM scan_batches WHERE batch_name = ?", (t_bn,))
+                if int(cur_b.rowcount or 0) > 0:
+                    out_info["removed_batch"] = True
 
             conn.execute("COMMIT;")
         except Exception:

@@ -590,6 +590,7 @@ def _default_staging_progress() -> dict[str, Any]:
         "elapsed_ms": 0,
         "log_file": "",
         "last_message": "",
+        "error": "",
     }
 
 
@@ -615,6 +616,7 @@ def _normalize_staging_progress(raw: Any) -> dict[str, Any]:
             "elapsed_ms": int(raw.get("elapsed_ms") or 0),
             "log_file": str(raw.get("log_file") or ""),
             "last_message": str(raw.get("last_message") or ""),
+            "error": str(raw.get("error") or ""),
         }
     )
     return base
@@ -725,6 +727,26 @@ def _build_dual_case_batch_item(inc: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _resolve_batch_dir_for_name(batches_dir: Path, batch_name: str) -> Path:
+    """Resolves `Batches/<batch_name>` supporting both exact names and `sanitize_filename_part` underscores."""
+    exact = batches_dir / batch_name
+    if exact.is_dir():
+        return exact
+    san = _cfg.sanitize_filename_part(batch_name)
+    if san and san != batch_name:
+        cand = batches_dir / san
+        if cand.is_dir():
+            return cand
+    if san and batches_dir.is_dir():
+        try:
+            for d in batches_dir.iterdir():
+                if d.is_dir() and _cfg.sanitize_filename_part(d.name) == san:
+                    return d
+        except OSError:
+            pass
+    return batches_dir / (san or batch_name)
+
+
 def _is_batch_already_completed_on_disk(
     batch_name: str,
     card_count: int,
@@ -732,31 +754,41 @@ def _is_batch_already_completed_on_disk(
     progress_entry: Optional[dict[str, Any]],
 ) -> bool:
     """
-    Returns True when a batch is 100% ingested into `Batches/` (with 0 remaining
-    unprocessed incoming units) and `READY_FOR_REVIEW` or `_COMMITTED.lock`.
+    Returns True ONLY when a batch has an active uncommitted output folder in `Batches/`
+    that is `READY_FOR_REVIEW` and accounts for all `card_count` incoming pairs in `.processed_pdfs.json`
+    (or `card_count <= 0` when raw scans were archived).
+    Never returns True if `Batches/<batch>` was cleared/deleted or if new scans were redropped after commit!
     """
+    b_dir = _resolve_batch_dir_for_name(batches_dir, batch_name)
+    if not b_dir.is_dir():
+        return False
+    if (b_dir / "_COMMITTED.lock").is_file():
+        return card_count <= 0
+
+    is_ready_status = False
     if progress_entry is not None:
         st_q = str(progress_entry.get("status") or "").strip()
         pend = int(progress_entry.get("pending_cards") or 0)
         clm = int(progress_entry.get("claimed_cards") or 0)
         tot = int(progress_entry.get("total_cards") or 0)
         if st_q == "READY_FOR_REVIEW" and pend == 0 and clm == 0 and tot > 0:
-            return True
+            if (b_dir / "Batch_Inventory_Manifest.csv").is_file() or (b_dir / "ingest_report.json").is_file():
+                is_ready_status = True
 
-    b_dir = batches_dir / batch_name
-    if not b_dir.is_dir():
-        return False
-    if (b_dir / "_COMMITTED.lock").is_file():
-        return True
+    if not is_ready_status:
+        for rep_name in ("ingest_report.json", "batch_ingest_report.json"):
+            rep_p = b_dir / rep_name
+            if not rep_p.is_file():
+                continue
+            try:
+                rep = json.loads(rep_p.read_text(encoding="utf-8-sig"))
+                if isinstance(rep, dict) and str(rep.get("status") or "") == "READY_FOR_REVIEW":
+                    is_ready_status = True
+                    break
+            except Exception:
+                continue
 
-    rep_p = b_dir / "ingest_report.json"
-    if not rep_p.is_file():
-        return False
-    try:
-        rep = json.loads(rep_p.read_text(encoding="utf-8-sig"))
-    except Exception:
-        return False
-    if not isinstance(rep, dict) or str(rep.get("status") or "") != "READY_FOR_REVIEW":
+    if not is_ready_status:
         return False
     if card_count <= 0:
         return True
@@ -868,11 +900,16 @@ def get_scan_staging_state(*, force_refresh: bool = False) -> dict[str, Any]:
     batches_dir = _get_live_batches_dir()
 
     progress_by_batch: dict[str, dict[str, Any]] = {}
+    progress_by_sanitized: dict[str, dict[str, Any]] = {}
     for p_entry in queue_summary.get("per_batch_progress") or []:
         if isinstance(p_entry, dict):
             bn = str(p_entry.get("batch_name") or "").strip()
             if bn:
                 progress_by_batch[bn] = p_entry
+                progress_by_sanitized.setdefault(_cfg.sanitize_filename_part(bn), p_entry)
+
+    def _lookup_progress(b_nm: str) -> Optional[dict[str, Any]]:
+        return progress_by_batch.get(b_nm) or progress_by_sanitized.get(_cfg.sanitize_filename_part(b_nm))
 
     queue_is_running = bool(queue_summary.get("is_running", False))
     incoming_by_name: dict[str, dict[str, Any]] = {}
@@ -881,9 +918,10 @@ def get_scan_staging_state(*, force_refresh: bool = False) -> dict[str, Any]:
         if bn:
             incoming_by_name[bn] = inc
 
-    # If a folder with raw scan files is physically sitting in Incoming_Scans and its
-    # historical SQLite batch row is NOT actively staging/running/mid-claim, clear the
-    # stale SQLite row so the live folder is never hidden and can be staged & run cleanly.
+    # If a folder with raw scan files is physically sitting in Incoming_Scans, is NOT already
+    # an active READY_FOR_REVIEW uncommitted batch on disk (e.g. it was cleared, cancelled, or
+    # redropped after commit), and its historical SQLite row is NOT actively staging/running/mid-claim,
+    # purge the stale SQLite row so the live folder is never hidden or skipped!
     cleared_stale_any = False
     gsq_mod = _resolve_global_scan_queue_module()
     clear_stale_fn = getattr(gsq_mod, "clear_stale_completed_batch_for_redrop", None) if gsq_mod is not None else None
@@ -891,37 +929,40 @@ def get_scan_staging_state(*, force_refresh: bool = False) -> dict[str, Any]:
         inc_cards = int(inc_entry.get("cardCount") or 0)
         if inc_cards <= 0:
             continue
-        p_ent = progress_by_batch.get(bn)
-        p_status = str((p_ent or {}).get("status") or "").strip()
+        p_ent = _lookup_progress(bn)
+        if p_ent is None:
+            continue
+        p_status = str(p_ent.get("status") or "").strip()
         is_active_p = (
-            p_ent is not None
-            and (
-                p_status in ("staging", "staged", "running")
-                or int(p_ent.get("pending_cards") or 0) > 0
-                or int(p_ent.get("claimed_cards") or 0) > 0
-            )
+            p_status in ("staging", "staged", "running")
+            or int(p_ent.get("pending_cards") or 0) > 0
+            or int(p_ent.get("claimed_cards") or 0) > 0
         )
         if not is_active_p and callable(clear_stale_fn):
-            try:
-                if clear_stale_fn(bn):
-                    progress_by_batch.pop(bn, None)
-                    cleared_stale_any = True
-            except Exception:
-                pass
+            if not _is_batch_already_completed_on_disk(bn, inc_cards, batches_dir, p_ent):
+                try:
+                    if clear_stale_fn(bn):
+                        progress_by_batch.pop(bn, None)
+                        progress_by_sanitized.pop(_cfg.sanitize_filename_part(bn), None)
+                        cleared_stale_any = True
+                except Exception:
+                    pass
     if cleared_stale_any:
         queue_summary = _safe_get_active_queue_summary()
         queue_is_running = bool(queue_summary.get("is_running", False))
         progress_by_batch = {}
+        progress_by_sanitized = {}
         for p_entry in queue_summary.get("per_batch_progress") or []:
             if isinstance(p_entry, dict):
                 bn_p = str(p_entry.get("batch_name") or "").strip()
                 if bn_p:
                     progress_by_batch[bn_p] = p_entry
+                    progress_by_sanitized.setdefault(_cfg.sanitize_filename_part(bn_p), p_entry)
 
     # Auto-prune stale completed assignments so ghosts don't linger across reloads
     pruned_keys: list[str] = []
     for bn in list(assignments.keys()):
-        p_ent = progress_by_batch.get(bn)
+        p_ent = _lookup_progress(bn)
         p_status = str((p_ent or {}).get("status") or "").strip()
         is_active_in_queue = (
             p_ent is not None
@@ -944,10 +985,9 @@ def get_scan_staging_state(*, force_refresh: bool = False) -> dict[str, Any]:
                 pruned_keys.append(bn)
         else:
             inc_cards = int(inc_entry.get("cardCount") or 0)
-            if inc_cards <= 0:
-                is_done_disk = _is_batch_already_completed_on_disk(bn, inc_cards, batches_dir, p_ent)
-                if is_done_disk and not queue_is_running:
-                    pruned_keys.append(bn)
+            is_done_disk = _is_batch_already_completed_on_disk(bn, inc_cards, batches_dir, p_ent)
+            if is_done_disk and not queue_is_running:
+                pruned_keys.append(bn)
 
     if pruned_keys:
         for pk in pruned_keys:
@@ -955,17 +995,21 @@ def get_scan_staging_state(*, force_refresh: bool = False) -> dict[str, Any]:
         assignments = save_scope_assignments(assignments)
 
     # Partition unassigned incoming batches
+    assigned_sanitized = {_cfg.sanitize_filename_part(k) for k in assignments.keys()}
     unassigned_batches: list[dict[str, Any]] = []
     for inc in incoming_list:
         bn = str(inc.get("batchName") or inc.get("batch_name") or "").strip()
-        if not bn or bn in assignments:
+        if not bn or bn in assignments or _cfg.sanitize_filename_part(bn) in assigned_sanitized:
             continue
-        p_ent = progress_by_batch.get(bn)
+        p_ent = _lookup_progress(bn)
         if p_ent is not None and (
             str(p_ent.get("status") or "") in ("staging", "staged", "running")
             or int(p_ent.get("pending_cards") or 0) > 0
             or int(p_ent.get("claimed_cards") or 0) > 0
         ):
+            continue
+        inc_cards = int(inc.get("cardCount") or 0)
+        if _is_batch_already_completed_on_disk(bn, inc_cards, batches_dir, p_ent):
             continue
         unassigned_batches.append(_build_dual_case_batch_item(inc))
 
@@ -982,7 +1026,7 @@ def get_scan_staging_state(*, force_refresh: bool = False) -> dict[str, Any]:
     for norm_order, bn in enumerate(ordered_scoped_names, start=1):
         rec = assignments[bn]
         inc = incoming_by_name.get(bn)
-        p_ent = progress_by_batch.get(bn)
+        p_ent = _lookup_progress(bn)
         if inc is not None:
             base_item = _build_dual_case_batch_item(inc)
         else:
@@ -1419,19 +1463,100 @@ def reorder_scoped_batches(payload: dict[str, Any]) -> tuple[int, dict[str, Any]
 
 def start_scoped_batches(payload: Optional[dict[str, Any]] = None) -> tuple[int, dict[str, Any]]:
     body = payload if isinstance(payload, dict) else {}
+    db_path = Path(body["db_path"]) if body.get("db_path") else None
+    auto_spawn = _coerce_bool(body.get("auto_spawn_workers"), True)
+
+    try:
+        _gsq_mod = _resolve_global_scan_queue_module()
+    except ImportError as exc:
+        return 501, {"ok": False, "success": False, "error": f"global_scan_queue module unavailable: {exc}"}
+
+    # Auto-unpause UP FRONT whenever Process Scoped Batches / Start Queue is invoked!
+    clear_pause_fn = getattr(_gsq_mod, "clear_all_scan_queue_pause_states", None)
+    was_paused_before = False
+    if callable(clear_pause_fn):
+        try:
+            pause_res = clear_pause_fn(db_path)
+            was_paused_before = bool((pause_res or {}).get("was_paused"))
+        except Exception:
+            pass
+
     state = get_scan_staging_state(force_refresh=False)
     scoped = list(state.get("scoped_batches") or [])
+    unassigned = list(state.get("unassigned_batches") or [])
+    requested_names = _extract_batch_names_list(body)
+    auto_assign_flag = _coerce_bool(
+        body.get("auto_assign_unassigned")
+        if "auto_assign_unassigned" in body
+        else body.get("_allow_auto_stage_unassigned"),
+        False,
+    )
+
+    # Auto-stage requested (or unassigned when auto_assign_flag=True) incoming folders if not yet scoped
+    scoped_san_map = {_cfg.sanitize_filename_part(b["batch_name"]): b["batch_name"] for b in scoped}
+    unassigned_by_san = {_cfg.sanitize_filename_part(u["batch_name"]): u["batch_name"] for u in unassigned}
+    to_auto_assign: list[str] = []
+    if requested_names:
+        for rn in requested_names:
+            rn_san = _cfg.sanitize_filename_part(rn)
+            if rn not in {b["batch_name"] for b in scoped} and rn_san not in scoped_san_map:
+                if rn_san in unassigned_by_san:
+                    to_auto_assign.append(unassigned_by_san[rn_san])
+    elif not scoped and unassigned and auto_assign_flag:
+        to_auto_assign = [u["batch_name"] for u in unassigned]
+
+    if to_auto_assign:
+        raw_rules = body.get("scope_filters") if isinstance(body.get("scope_filters"), list) else []
+        use_unscoped = len(raw_rules) == 0 or bool(body.get("unscoped_auto"))
+        asg_code, asg_state = assign_batch_scopes(
+            {
+                "batch_names": to_auto_assign,
+                "scope_mode": "unscoped_auto" if use_unscoped else "scoped",
+                "unscoped_auto": use_unscoped,
+                "scope_filters": [] if use_unscoped else raw_rules,
+                "preset_name": str(body.get("preset_name") or ""),
+                "fast_id_only": body.get("fast_id_only", True),
+                "card_size": body.get("card_size", "auto"),
+                "default_raw_price": body.get("default_raw_price", 1.0),
+                "apply_uniform_crop": body.get("apply_uniform_crop", True),
+                "parallel_heavy_mode": body.get("parallel_heavy_mode", False),
+                "auto_split_flatbed": body.get("auto_split_flatbed", True),
+                "enable_cardsight_fallback": body.get("enable_cardsight_fallback", True),
+            }
+        )
+        if asg_code == 200 and isinstance(asg_state, dict):
+            state = asg_state
+            scoped = list(state.get("scoped_batches") or [])
+
     if not scoped:
+        # Even if `scoped` is empty on disk assignments, if SQLite already has paused/pending items, resume & spawn workers!
+        cur_q_chk = state.get("active_queue_summary") or {}
+        if int(cur_q_chk.get("pending_cards") or 0) > 0 or int(cur_q_chk.get("remaining_cards") or 0) > 0 or was_paused_before:
+            resume_fn = getattr(_gsq_mod, "resume_scan_queue", None)
+            if callable(resume_fn):
+                res_r = resume_fn(db_path=db_path, auto_spawn_workers=auto_spawn)
+                updated_st = get_scan_staging_state(force_refresh=False)
+                return 200, {
+                    "ok": True,
+                    "success": True,
+                    "status": "resumed",
+                    "resume_result": res_r,
+                    **updated_st,
+                }
         return 400, {
             "ok": False,
             "success": False,
             "error": "No scoped batches ready to process. Assign scope to one or more batches first.",
         }
 
-    requested_names = _extract_batch_names_list(body)
     if requested_names:
         req_set = set(requested_names)
-        selected = [b for b in scoped if b["batch_name"] in req_set]
+        req_san_set = {_cfg.sanitize_filename_part(x) for x in requested_names}
+        selected = [
+            b
+            for b in scoped
+            if b["batch_name"] in req_set or _cfg.sanitize_filename_part(b["batch_name"]) in req_san_set
+        ]
         if not selected:
             return 404, {
                 "ok": False,
@@ -1439,15 +1564,32 @@ def start_scoped_batches(payload: Optional[dict[str, Any]] = None) -> tuple[int,
                 "error": f"None of the requested batch(es) are currently scoped: {', '.join(requested_names)}",
             }
     else:
-        selected = [
-            b
-            for b in scoped
-            if str((b.get("queue_progress") or {}).get("status") or "unstarted")
-            not in ("staging", "staged", "running", "READY_FOR_REVIEW")
-        ]
+        batches_dir_chk = _get_live_batches_dir()
+        selected = []
+        for b in scoped:
+            b_st = str((b.get("queue_progress") or {}).get("status") or "unstarted")
+            if b_st in ("staging", "staged", "running"):
+                continue
+            if b_st == "READY_FOR_REVIEW":
+                b_out_chk = _resolve_batch_dir_for_name(batches_dir_chk, b["batch_name"])
+                if (b_out_chk / "Batch_Inventory_Manifest.csv").is_file() or (b_out_chk / "ingest_report.json").is_file():
+                    continue
+            selected.append(b)
         if not selected:
             cur_q = state.get("active_queue_summary") or {}
             cur_sp = cur_q.get("staging_progress") or {}
+            # If batches are already staged in SQLite (`pending_cards > 0`) and workers were paused/stopped, spawn workers now!
+            resume_fn = getattr(_gsq_mod, "resume_scan_queue", None)
+            if callable(resume_fn) and (
+                was_paused_before
+                or int(cur_q.get("pending_cards") or 0) > 0
+                or int(cur_q.get("remaining_cards") or 0) > 0
+                or bool(cur_q.get("can_resume"))
+            ):
+                res_r = resume_fn(db_path=db_path, auto_spawn_workers=auto_spawn)
+                state = get_scan_staging_state(force_refresh=False)
+                cur_q = state.get("active_queue_summary") or {}
+                cur_sp = cur_q.get("staging_progress") or {}
             return 200, {
                 "ok": True,
                 "success": True,
@@ -1519,22 +1661,22 @@ def start_scoped_batches(payload: Optional[dict[str, Any]] = None) -> tuple[int,
             }
         )
 
-    try:
-        _gsq_mod = _resolve_global_scan_queue_module()
-    except ImportError as exc:
-        return 501, {"ok": False, "success": False, "error": f"global_scan_queue module unavailable: {exc}"}
-
     sync_mode = bool(body.get("sync") is True)
     async_fn = getattr(_gsq_mod, "start_async_staging_session", None)
     sync_fn = getattr(_gsq_mod, "enqueue_scoped_batches", None)
     used_async = False
 
+    def _invoke_stage_fn(fn_target):
+        if db_path is not None:
+            return fn_target(ordered_specs, db_path=db_path, auto_spawn_workers=auto_spawn)
+        return fn_target(ordered_specs, auto_spawn_workers=auto_spawn)
+
     try:
         if not sync_mode and callable(async_fn):
             used_async = True
-            enqueue_res = async_fn(ordered_specs, auto_spawn_workers=True)
+            enqueue_res = _invoke_stage_fn(async_fn)
         elif callable(sync_fn):
-            enqueue_res = sync_fn(ordered_specs, auto_spawn_workers=True)
+            enqueue_res = _invoke_stage_fn(sync_fn)
         else:
             return 501, {"ok": False, "success": False, "error": "global_scan_queue staging entrypoints unavailable"}
     except Exception as exc:
@@ -1751,7 +1893,8 @@ def reprocess_batch_from_scratch(payload: Optional[dict[str, Any]] = None) -> tu
     db_path = Path(body["db_path"]) if body.get("db_path") else None
 
     batches_dir = _get_live_batches_dir()
-    b_dir = batches_dir / batch_name
+    sanitized_name = _cfg.sanitize_filename_part(batch_name)
+    b_dir = _resolve_batch_dir_for_name(batches_dir, batch_name)
     if (b_dir / "_COMMITTED.lock").is_file():
         return 409, {
             "ok": False,
@@ -1762,12 +1905,63 @@ def reprocess_batch_from_scratch(payload: Optional[dict[str, Any]] = None) -> tu
     scan_roots = _get_live_scan_roots()
     incoming_root = scan_roots[0]
     incoming_root.mkdir(parents=True, exist_ok=True)
-    dst_incoming = incoming_root / batch_name
-    arc_raw_dir = _resolve_live_archive_raw_scans_dir() / batch_name
 
-    # 1. Snapshot scope assignment BEFORE touching SQLite or disk folders
+    def _find_matching_subdir(parent_dir: Path, target_nm: str) -> Optional[Path]:
+        if not parent_dir.is_dir():
+            return None
+        exact_p = parent_dir / target_nm
+        if exact_p.is_dir():
+            return exact_p
+        t_san = _cfg.sanitize_filename_part(target_nm)
+        if t_san:
+            san_p = parent_dir / t_san
+            if san_p.is_dir():
+                return san_p
+            try:
+                for sub_d in sorted(parent_dir.iterdir(), key=lambda p: _natural_sort_key(p.name)):
+                    if sub_d.is_dir() and _cfg.sanitize_filename_part(sub_d.name) == t_san:
+                        return sub_d
+            except OSError:
+                pass
+        return None
+
+    # Resolve archive Raw_Scans across primary + legacy fallback archive roots (matching spaces or underscores)
+    arc_roots = [_resolve_live_archive_raw_scans_dir()]
+    try:
+        for fb_arc in _cfg.get_legacy_archive_fallback_dirs():
+            fb_rs = Path(fb_arc) / "Raw_Scans"
+            if fb_rs not in arc_roots:
+                arc_roots.append(fb_rs)
+    except Exception:
+        pass
+    arc_raw_dir: Optional[Path] = None
+    for ar in arc_roots:
+        m_arc = _find_matching_subdir(ar, batch_name)
+        if m_arc is not None:
+            arc_raw_dir = m_arc
+            break
+
+    existing_inc_dir: Optional[Path] = None
+    for sr in scan_roots:
+        m_inc = _find_matching_subdir(sr, batch_name)
+        if m_inc is not None:
+            existing_inc_dir = m_inc
+            break
+
+    quar_root = batches_dir / "_Quarantine_Multifeeds"
+    existing_quar_dir = _find_matching_subdir(quar_root, batch_name)
+
+    # 1. Snapshot scope assignment BEFORE touching SQLite or disk folders (matching exact or space/underscore alias)
     existing_assignments = load_scope_assignments()
-    saved_assignment = dict(existing_assignments[batch_name]) if batch_name in existing_assignments else None
+    matched_asg_key = ""
+    if batch_name in existing_assignments:
+        matched_asg_key = batch_name
+    elif sanitized_name:
+        for k_asg in existing_assignments.keys():
+            if _cfg.sanitize_filename_part(k_asg) == sanitized_name:
+                matched_asg_key = k_asg
+                break
+    saved_assignment = dict(existing_assignments[matched_asg_key]) if matched_asg_key else None
 
     # 2. Snapshot prior manifest manual overrides & SKU block BEFORE resetting `Batches/<batch_name>`
     preserved_overrides: list[dict[str, Any]] = []
@@ -1802,7 +1996,7 @@ def reprocess_batch_from_scratch(payload: Optional[dict[str, Any]] = None) -> tu
                         dp_old = _compute_live_diagnostics_path(
                             sku=sku_s,
                             target_type="batch",
-                            batch_name=batch_name,
+                            batch_name=b_dir.name,
                             front_file=str(r.get("Front_File") or ""),
                         )
                         diag_snap = _load_diag_fast(dp_old)
@@ -1819,25 +2013,44 @@ def reprocess_batch_from_scratch(payload: Optional[dict[str, Any]] = None) -> tu
         except Exception:
             pass
 
-    # 3. Cancel & remove pending/claimed/completed SQLite rows for `batch_name`
+    # 3. Auto-unpause & cancel/remove pending/claimed/completed SQLite rows (matching exact + space/underscore alias)
     _gsq_mod = _resolve_global_scan_queue_module()
+    clear_pause_fn = getattr(_gsq_mod, "clear_all_scan_queue_pause_states", None)
+    if callable(clear_pause_fn):
+        try:
+            clear_pause_fn(db_path)
+        except Exception:
+            pass
+
     cancel_fn = getattr(_gsq_mod, "cancel_and_remove_batch_from_queue", None)
     prior_batch_db: Optional[dict[str, Any]] = None
+    db_canonical_name = ""
     if callable(cancel_fn):
         cancel_info = cancel_fn(batch_name, db_path=db_path)
         if isinstance(cancel_info, dict):
             prior_batch_db = cancel_info.get("prior_batch")
+            db_canonical_name = str(cancel_info.get("canonical_batch_name") or "").strip()
             if not prior_first_sku and isinstance(prior_batch_db, dict):
                 pf_db = str(prior_batch_db.get("first_sku") or "").strip()
                 if pf_db.isdigit():
                     prior_first_sku = pf_db
                     prior_card_count = prior_card_count or int(prior_batch_db.get("total_cards") or 0)
 
+    # Determine canonical batch name (preserving original spaces in Incoming_Scans / Raw_Scans / assignments)
+    canonical_batch_name = (
+        (existing_inc_dir.name if existing_inc_dir is not None else "")
+        or (arc_raw_dir.name if arc_raw_dir is not None else "")
+        or matched_asg_key
+        or db_canonical_name
+        or batch_name
+    )
+    dst_incoming = existing_inc_dir if (existing_inc_dir is not None and existing_inc_dir.parent == incoming_root) else (incoming_root / canonical_batch_name)
+
     if saved_assignment is None:
         if isinstance(prior_batch_db, dict):
             b_cfg_prev = prior_batch_db.get("batch_config") or {}
             saved_assignment = _normalize_assignment_record(
-                batch_name,
+                canonical_batch_name,
                 {
                     "batting_order": int(prior_batch_db.get("batting_order") or (len(existing_assignments) + 1)),
                     "scope_mode": str(prior_batch_db.get("scope_mode") or "unscoped_auto"),
@@ -1855,7 +2068,7 @@ def reprocess_batch_from_scratch(payload: Optional[dict[str, Any]] = None) -> tu
             )
         else:
             saved_assignment = _normalize_assignment_record(
-                batch_name,
+                canonical_batch_name,
                 {"scope_mode": "unscoped_auto", "scope_filters": []},
                 default_order=len(existing_assignments) + 1,
             )
@@ -1867,8 +2080,8 @@ def reprocess_batch_from_scratch(payload: Optional[dict[str, Any]] = None) -> tu
     stage_tmp_dir = incoming_root / f".reprocess_stage_{os.getpid()}_{int(time.time() * 1000)}"
 
     try:
-        # Priority A: `Archive/Raw_Scans/<batch_name>`
-        if arc_raw_dir.is_dir():
+        # Priority A: `Archive/Raw_Scans/<canonical_or_batch_name>`
+        if arc_raw_dir is not None and arc_raw_dir.is_dir():
             arc_files = [
                 f for f in sorted(arc_raw_dir.iterdir(), key=lambda p: _natural_sort_key(p.name))
                 if f.is_file() and f.suffix.lower() in restorable_exts
@@ -1885,8 +2098,20 @@ def reprocess_batch_from_scratch(payload: Optional[dict[str, Any]] = None) -> tu
                 else:
                     _rmtree_force(stage_tmp_dir)
 
-        # Priority B: Existing raw scans already present in `Incoming_Scans/<batch_name>`
-        if restored_pairs <= 0 and dst_incoming.is_dir():
+        # Priority B: Existing raw scans already present in `Incoming_Scans/<canonical_or_batch_name>`
+        #             (also restoring any prior `_Quarantine_Multifeeds/<batch>` files back into `dst_incoming`)
+        if restored_pairs <= 0 and existing_inc_dir is not None and existing_inc_dir.is_dir():
+            if existing_inc_dir != dst_incoming:
+                dst_incoming.mkdir(parents=True, exist_ok=True)
+                for inf in sorted(existing_inc_dir.iterdir(), key=lambda p: _natural_sort_key(p.name)):
+                    if inf.is_file() and inf.suffix.lower() in restorable_exts:
+                        shutil.copy2(str(inf), str(dst_incoming / inf.name))
+            if existing_quar_dir is not None and existing_quar_dir.is_dir():
+                for qf in sorted(existing_quar_dir.iterdir(), key=lambda p: _natural_sort_key(p.name)):
+                    if qf.is_file() and qf.suffix.lower() in restorable_exts:
+                        dst_qf = dst_incoming / qf.name
+                        if not dst_qf.exists():
+                            shutil.copy2(str(qf), str(dst_qf))
             inc_units, _ = pair_scan_folder_inputs(dst_incoming)
             if inc_units:
                 restored_pairs = len(inc_units)
@@ -1971,30 +2196,36 @@ def reprocess_batch_from_scratch(payload: Optional[dict[str, Any]] = None) -> tu
             "error": f"No raw or working scans found to reprocess batch '{batch_name}'. Existing batch left untouched.",
         }
 
-    # 5. Now that `dst_incoming` is verified non-empty on disk, safely reset `Batches/<batch_name>`!
+    # 5. Now that `dst_incoming` is verified non-empty on disk, safely reset `Batches/<batch_name>` & prior quarantine!
     if b_dir.exists():
         _rmtree_force(b_dir)
+    if existing_quar_dir is not None and existing_quar_dir.exists():
+        _rmtree_force(existing_quar_dir)
     with _MANIFEST_MEM_CACHE_LOCK:
         _MANIFEST_MEM_CACHE.pop(str(man_p), None)
         _ITEMS_META_MEM_CACHE.pop(str(b_dir / "batch_items_metadata.json"), None)
 
-    # 6. Persist preserved `batch_scope_assignments.json` rule for `batch_name`
+    # 6. Persist preserved `batch_scope_assignments.json` rule for `canonical_batch_name` (deduping space/underscore aliases)
     lock_path = get_assignments_path().with_suffix(".json.lock")
     with interprocess_file_lock(lock_path, timeout=15.0):
         cur_asg = load_scope_assignments()
-        if batch_name not in cur_asg:
-            cur_asg[batch_name] = dict(saved_assignment)
+        for k_old in list(cur_asg.keys()):
+            if k_old != canonical_batch_name and _cfg.sanitize_filename_part(k_old) == sanitized_name:
+                old_v = cur_asg.pop(k_old)
+                if canonical_batch_name not in cur_asg:
+                    saved_assignment = dict(old_v)
+        if canonical_batch_name not in cur_asg:
+            cur_asg[canonical_batch_name] = dict(saved_assignment)
         else:
-            # Keep exact existing scope rule in `batch_scope_assignments.json` untouched
-            saved_assignment = dict(cur_asg[batch_name])
+            saved_assignment = dict(cur_asg[canonical_batch_name])
         cur_asg = save_scope_assignments(cur_asg)
-        saved_assignment = dict(cur_asg[batch_name])
+        saved_assignment = dict(cur_asg[canonical_batch_name])
 
     clear_scope_staging_caches()
 
     # 7. Launch async staging + phased triage immediately
     spec_item: dict[str, Any] = {
-        "batch_name": batch_name,
+        "batch_name": canonical_batch_name,
         "folder_path": str(dst_incoming),
         "batting_order": int(saved_assignment.get("batting_order") or 1),
         "estimated_cards": int(restored_pairs),
@@ -2029,6 +2260,7 @@ def reprocess_batch_from_scratch(payload: Optional[dict[str, Any]] = None) -> tu
         "ok": True,
         "success": True,
         "batch_name": batch_name,
+        "canonical_batch_name": canonical_batch_name,
         "restored_pairs": int(restored_pairs),
         "preserved_manual_overrides": len(preserved_overrides) if keep_manual else 0,
         "staging_job_id": staging_job_id,
