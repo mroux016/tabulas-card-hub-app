@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 import os
 import re
+import uuid
 from datetime import datetime
 from pathlib import Path
 from typing import Callable, Optional, Union
@@ -20,6 +21,7 @@ from reportlab.pdfgen import canvas
 __version__ = "0.21.0-beta.1"
 __last_updated__ = "2026-11-15 11:30:00"
 
+import Core.config as _cfg
 from Core.config import (
     FONTS_DIR,
     LABELS_OUTPUT_DIR,
@@ -28,6 +30,105 @@ from Core.config import (
     format_print_run,
     strip_accents,
 )
+
+_ORIG_LABELS_OUTPUT_DIR = LABELS_OUTPUT_DIR
+
+_BUILTIN_PRINTER_TEMPLATE_ALIASES: dict[str, dict] = {
+    "NELKO_PL70E": {
+        "name": 'Nelko PL70E Thermal Roll (1.5" x 0.5", 1/label)',
+        "page_w": 1.5,
+        "page_h": 0.5,
+        "cols": 1,
+        "rows": 1,
+        "label_w": 1.5,
+        "label_h": 0.5,
+        "margin_x": 0.0,
+        "margin_y": 0.0,
+        "pitch_x": 1.5,
+        "pitch_y": 0.5,
+    },
+    "PL70E": {
+        "name": 'Nelko PL70E Thermal Roll (1.5" x 0.5", 1/label)',
+        "page_w": 1.5,
+        "page_h": 0.5,
+        "cols": 1,
+        "rows": 1,
+        "label_w": 1.5,
+        "label_h": 0.5,
+        "margin_x": 0.0,
+        "margin_y": 0.0,
+        "pitch_x": 1.5,
+        "pitch_y": 0.5,
+    },
+    "NELKO_PL70E_2X1": {
+        "name": 'Nelko PL70E Thermal Roll (2.0" x 1.0", 1/label)',
+        "page_w": 2.0,
+        "page_h": 1.0,
+        "cols": 1,
+        "rows": 1,
+        "label_w": 2.0,
+        "label_h": 1.0,
+        "margin_x": 0.0,
+        "margin_y": 0.0,
+        "pitch_x": 2.0,
+        "pitch_y": 1.0,
+    },
+}
+
+_UNICODE_PUNCT_TRANSLATE = str.maketrans(
+    {
+        "\u2018": "'",
+        "\u2019": "'",
+        "\u201a": "'",
+        "\u2032": "'",
+        "\u201c": '"',
+        "\u201d": '"',
+        "\u201e": '"',
+        "\u2033": '"',
+        "\u2013": "-",
+        "\u2014": "-",
+        "\u2212": "-",
+        "\u00a0": " ",
+        "\u0141": "L",
+        "\u0142": "l",
+        "\u00d8": "O",
+        "\u00f8": "o",
+        "\u00df": "ss",
+        "\u00c6": "AE",
+        "\u00e6": "ae",
+        "\u0152": "OE",
+        "\u0153": "oe",
+    }
+)
+
+
+def _resolve_live_labels_output_dir() -> Path:
+    if Path(LABELS_OUTPUT_DIR) != Path(_ORIG_LABELS_OUTPUT_DIR):
+        return Path(LABELS_OUTPUT_DIR)
+    cfg_lbl = getattr(_cfg, "LABELS_OUTPUT_DIR", None)
+    if cfg_lbl is not None and Path(cfg_lbl) != Path(_ORIG_LABELS_OUTPUT_DIR):
+        return Path(cfg_lbl)
+    return _cfg.get_live_base_dir() / "Data" / "Inventory_Management" / "Labels"
+
+
+def _clean_label_text(val: object, default: str = "") -> str:
+    """
+    Normalizes arbitrary CSV/JSON card fields into safe, printable single-line text for ReportLab
+    (supporting both TTF and Type1 Helvetica fallback without `None`/`nan` pollution or crashes).
+    """
+    if val is None or isinstance(val, bool):
+        return default
+    raw = str(val).strip()
+    if not raw or raw.lower() in ("nan", "none", "null", "<na>"):
+        return default
+    s = strip_accents(raw.translate(_UNICODE_PUNCT_TRANSLATE))
+    # Keep printable ASCII + safe Latin-1 punctuation; strip control chars & non-BMP emoji glyphs
+    cleaned_chars = [
+        ch for ch in s
+        if (0x20 <= ord(ch) <= 0x7E) or ch in ("\u00ae", "\u00a9", "\u00b0")
+    ]
+    collapsed = re.sub(r"\s+", " ", "".join(cleaned_chars)).strip()
+    return collapsed if collapsed else default
 
 # Points conversion constants
 INCH = 72.0
@@ -412,12 +513,20 @@ def ensure_and_load_fonts() -> tuple[str, str, str]:
 # 2. TEMPLATE GEOMETRY & PARTIAL SHEET CELL RESOLVER
 # ==============================================================================
 def resolve_template_spec(template_key: str = "R037L", custom_spec: Optional[dict] = None) -> dict:
-    """Returns a normalized geometry dictionary for any built-in or custom label sheet."""
-    if template_key == "CUSTOM" and custom_spec:
+    """Returns a normalized geometry dictionary for any built-in, thermal-roll, or custom label sheet."""
+    norm_k = str(template_key or "R037L").strip().upper().replace(" ", "_").replace("-", "_")
+    if norm_k in ("HP_6001", "HP_SMART_TANK_6001", "SPARTAN_R037L"):
+        norm_k = "R037L"
+    if (template_key == "CUSTOM" or norm_k == "CUSTOM") and custom_spec:
         spec = dict(custom_spec)
         key_name = "CUSTOM"
+    elif norm_k in _BUILTIN_PRINTER_TEMPLATE_ALIASES:
+        spec = dict(_BUILTIN_PRINTER_TEMPLATE_ALIASES[norm_k])
+        if isinstance(custom_spec, dict):
+            spec.update(custom_spec)
+        key_name = "NELKO_PL70E_2X1" if norm_k == "NELKO_PL70E_2X1" else "NELKO_PL70E"
     else:
-        key_name = template_key if template_key in LABEL_TEMPLATES else "R037L"
+        key_name = template_key if template_key in LABEL_TEMPLATES else (norm_k if norm_k in LABEL_TEMPLATES else "R037L")
         spec = dict(LABEL_TEMPLATES[key_name])
 
     cols = max(1, int(spec.get("cols", 5)))
@@ -867,6 +976,9 @@ def _split_subset_into_lines(
         return [(line_str, sz)]
 
     l1_raw, l2_raw = _find_intelligent_subset_break(base_sub, font_name, avail_single_w, min_two_line_size)
+    if not l2_raw:
+        l1_str, sz1 = _fit_single_line_font_size(l1_raw, font_name, avail_single_w, preferred_size, min_two_line_size)
+        return [(l1_str, sz1)]
     l1_str, sz1 = _fit_single_line_font_size(l1_raw, font_name, avail_single_w, preferred_size, min_two_line_size)
     l2_str, sz2 = _fit_single_line_font_size(l2_raw, font_name, avail_single_w, preferred_size, min_two_line_size)
     common_sz = min(sz1, sz2)
@@ -954,23 +1066,21 @@ def render_single_card_label(
         c.rect(cell_x, cell_y, cell_w, cell_h, stroke=1, fill=0)
         c.restoreState()
 
-    sku_str = str(card_row.get("SKU", "1000001")).strip() or "1000001"
-    set_raw = str(card_row.get("Set", "")).strip()
-    sub_raw = str(
-        card_row.get("Subset_Parallel")
-        or card_row.get("Subset")
+    sku_str = _clean_label_text(card_row.get("SKU"), default="1000001")
+    set_raw = _clean_label_text(card_row.get("Set"), default="")
+    sub_raw = (
+        _clean_label_text(card_row.get("Subset_Parallel"), default="")
+        or _clean_label_text(card_row.get("Subset"), default="")
         or "Base"
-    ).strip()
-    cnum_raw = str(
-        card_row.get("Card_Number")
-        or card_row.get("Card Number")
-        or ""
-    ).strip().lstrip("#")
-    player_raw = strip_accents(str(card_row.get("Player", "Unknown Player"))).strip() or "Unknown Player"
-    team_raw = strip_accents(str(card_row.get("Team", ""))).strip()
-    pr_raw = format_print_run(
-        card_row.get("Print_Run") if "Print_Run" in card_row else card_row.get("Print Run", "")
     )
+    cnum_raw = (
+        _clean_label_text(card_row.get("Card_Number"), default="")
+        or _clean_label_text(card_row.get("Card Number"), default="")
+    ).lstrip("#")
+    player_raw = _clean_label_text(card_row.get("Player"), default="Unknown Player")
+    team_raw = _clean_label_text(card_row.get("Team"), default="")
+    pr_in = card_row.get("Print_Run") if "Print_Run" in card_row else card_row.get("Print Run", "")
+    pr_raw = format_print_run("" if _clean_label_text(pr_in, "") == "" else pr_in)
 
     league_tag = infer_league_tag(set_raw, team_raw)
     set_short = shorten_set_header(set_raw)
@@ -1233,6 +1343,9 @@ def _draw_top_left_orientation_mark(
     ('TOP-LEFT CORNER (12.2mm Left Margin)') so you can immediately verify sheet orientation
     against your marked Top-Left corner without touching any sticker cells.
     """
+    if float(geom.get("margin_y", 0.0)) < 0.12 or int(geom.get("cells_per_page", 1)) <= 1:
+        # 1-up thermal roll label (e.g. Nelko PL70E) has no top sheet waste margin
+        return
     page_h_pt = geom["page_h"] * INCH
     margin_x_pt = geom["margin_x"] * INCH + (x_offset_mm * MM)
     top_grid_y_pt = page_h_pt - (geom["margin_y"] * INCH) + (y_offset_mm * MM)
@@ -1322,8 +1435,9 @@ def generate_labels_pdf(
     font_reg, font_bold, font_label = ensure_and_load_fonts()
 
     if output_pdf_path is None:
-        ts = datetime.now().strftime("%Y%m%d_%H%M%S")
-        output_pdf_path = LABELS_OUTPUT_DIR / f"Labels_{geom['key']}_{ts}.pdf"
+        now_dt = datetime.now()
+        ts = f"{now_dt.strftime('%Y%m%d_%H%M%S')}_{now_dt.microsecond:06d}_{uuid.uuid4().hex[:4]}"
+        output_pdf_path = _resolve_live_labels_output_dir() / f"Labels_{geom['key']}_{ts}.pdf"
     else:
         output_pdf_path = Path(output_pdf_path)
     output_pdf_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1461,7 +1575,7 @@ def generate_alignment_test_pdf(
     font_reg, font_bold, font_label = ensure_and_load_fonts()
 
     if output_pdf_path is None:
-        output_pdf_path = LABELS_OUTPUT_DIR / f"Alignment_Test_{geom['key']}.pdf"
+        output_pdf_path = _resolve_live_labels_output_dir() / f"Alignment_Test_{geom['key']}.pdf"
     else:
         output_pdf_path = Path(output_pdf_path)
     output_pdf_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1474,18 +1588,19 @@ def generate_alignment_test_pdf(
     c = canvas.Canvas(str(output_pdf_path), pagesize=(page_w_pt, page_h_pt))
     c.setTitle(f"Alignment Test Sheet - {geom['name']}")
 
-    _draw_calibration_rulers(c, page_w_pt, page_h_pt, font_reg)
-    _draw_top_left_orientation_mark(c, geom, font_bold, x_offset_mm=x_offset_mm, y_offset_mm=y_offset_mm)
+    if int(geom.get("cells_per_page", cols * rows)) > 1:
+        _draw_calibration_rulers(c, page_w_pt, page_h_pt, font_reg)
+        _draw_top_left_orientation_mark(c, geom, font_bold, x_offset_mm=x_offset_mm, y_offset_mm=y_offset_mm)
 
-    hdr_y = page_h_pt - max(22.0, (geom["margin_y"] * INCH) * 0.62)
-    c.setFont(font_bold, 6.8)
-    c.setFillColorRGB(0.10, 0.16, 0.30)
-    hdr_line = (
-        f"ALIGNMENT TEST SHEET: {geom['name']}  |  Font: {font_label}  |  "
-        f"Offset: X={x_offset_mm:+.1f}mm, Y={y_offset_mm:+.1f}mm  |  "
-        f"Print at 100% / Actual Size"
-    )
-    c.drawCentredString(page_w_pt * 0.5, hdr_y, hdr_line)
+        hdr_y = page_h_pt - max(22.0, (geom["margin_y"] * INCH) * 0.62)
+        c.setFont(font_bold, 6.8)
+        c.setFillColorRGB(0.10, 0.16, 0.30)
+        hdr_line = (
+            f"ALIGNMENT TEST SHEET: {geom['name']}  |  Font: {font_label}  |  "
+            f"Offset: X={x_offset_mm:+.1f}mm, Y={y_offset_mm:+.1f}mm  |  "
+            f"Print at 100% / Actual Size"
+        )
+        c.drawCentredString(page_w_pt * 0.5, hdr_y, hdr_line)
 
     used_set = set()
     start_linear = (max(1, start_row) - 1) * cols + (max(1, start_col) - 1)
@@ -1599,3 +1714,23 @@ def generate_alignment_test_pdf(
 
     c.save()
     return output_pdf_path
+
+
+def render_label_pdf_page_to_png_bytes(pdf_path: Union[Path, str], page_index: int = 0, dpi: int = 203) -> bytes:
+    """Rasterizes a generated label PDF page to crisp PNG bytes (default 203 DPI thermal resolution)."""
+    try:
+        import pymupdf as fitz
+    except ImportError:
+        import fitz
+
+    doc = fitz.open(str(pdf_path))
+    try:
+        if len(doc) == 0:
+            raise ValueError(f"Label PDF {pdf_path} has 0 pages.")
+        idx = max(0, min(int(page_index), len(doc) - 1))
+        page = doc[idx]
+        zoom = max(72, int(dpi)) / 72.0
+        pix = page.get_pixmap(matrix=fitz.Matrix(zoom, zoom), alpha=False)
+        return pix.tobytes("png")
+    finally:
+        doc.close()

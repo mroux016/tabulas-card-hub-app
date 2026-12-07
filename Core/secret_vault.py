@@ -11,9 +11,11 @@ import ipaddress
 import json
 import logging
 import os
+import re
 import secrets
 import sys
 import threading
+import time
 import traceback
 import uuid
 from datetime import datetime, timezone
@@ -116,15 +118,39 @@ def register_secret_for_redaction(raw_secret: str) -> None:
             _REGISTERED_SECRETS.add(raw_secret)
 
 
+_TOKEN_PATTERN_RE = re.compile(r"\b(?:tch_mob|mob_sess)_[A-Za-z0-9_\-]{8,}\b")
+_SENSITIVE_QUERY_PARAM_RE = re.compile(
+    r"(?i)((?:^|[?&])(?:mobile_token|token|auth|authorization|cookie|api_key|apikey|secret|access_token)=)([^&#\s]*)"
+)
+_SENSITIVE_HEADER_RE = re.compile(
+    r"(?i)\b((?:Authorization|Cookie|Set-Cookie)\s*[:=]\s*)([^\r\n;|,]+)"
+)
+
+
+def redact_query_string(query: str) -> str:
+    """Redacts sensitive query parameters (`mobile_token`, `token`, `auth`, `cookie`, etc.) and tokens."""
+    if not isinstance(query, str) or not query:
+        return query
+    raw_q = query.lstrip("?")
+    redacted_q = _SENSITIVE_QUERY_PARAM_RE.sub(r"\1" + REDACTED_PLACEHOLDER, "?" + raw_q)
+    if redacted_q.startswith("?") and not query.startswith("?"):
+        redacted_q = redacted_q[1:]
+    return scrub_secrets_from_text(redacted_q)
+
+
 def scrub_secrets_from_text(text: str) -> str:
-    """Replaces all registered secret substrings (`len >= 4`) in `text` with `[REDACTED_SECRET]`."""
+    """Replaces all registered secret substrings (`len >= 4`), mobile bearer tokens, and session tickets with `[REDACTED_SECRET]`."""
     if not isinstance(text, str) or not text:
         return text
+    out = _TOKEN_PATTERN_RE.sub(REDACTED_PLACEHOLDER, text)
+    if "mobile_token" in out.lower() or "token=" in out.lower() or "auth=" in out.lower() or "cookie=" in out.lower():
+        out = _SENSITIVE_QUERY_PARAM_RE.sub(r"\1" + REDACTED_PLACEHOLDER, out)
+    if "authorization" in out.lower() or "cookie" in out.lower():
+        out = _SENSITIVE_HEADER_RE.sub(r"\1" + REDACTED_PLACEHOLDER, out)
     with _REDACTION_LOCK:
         if not _REGISTERED_SECRETS:
-            return text
+            return out
         ordered = sorted(_REGISTERED_SECRETS, key=len, reverse=True)
-    out = text
     for secret_str in ordered:
         if secret_str and secret_str in out:
             out = out.replace(secret_str, REDACTED_PLACEHOLDER)
@@ -203,11 +229,6 @@ class SecretValue:
 
 
 def _scrub_log_record_in_place(record: logging.LogRecord) -> logging.LogRecord:
-    with _REDACTION_LOCK:
-        has_secrets = bool(_REGISTERED_SECRETS)
-    if not has_secrets and not isinstance(getattr(record, "msg", None), SecretValue):
-        return record
-
     if isinstance(record.msg, SecretValue):
         record.msg = REDACTED_PLACEHOLDER
     elif isinstance(record.msg, str):
@@ -555,6 +576,14 @@ def get_secret(key_name: str) -> Optional[SecretValue]:
     return None
 
 
+def has_secret(key_name: str) -> bool:
+    """Returns True if `key_name` is configured and non-empty in the active Vault (or allowed env fallback)."""
+    try:
+        return bool(get_secret(key_name))
+    except ValueError:
+        return False
+
+
 def delete_secret(key_name: str) -> bool:
     """Deletes a secret from the active Vault. Returns True if an entry existed and was deleted."""
     canon_key = canonicalize_secret_key(key_name)
@@ -658,10 +687,14 @@ def migrate_legacy_plaintext_keys(base_dir: Optional[Path] = None) -> dict[str, 
     candidate_files: list[Path] = []
     seen_paths: set[str] = set()
 
+    _SKIP_SUBDIRS = {".git", "logs", "app", "app_sandbox", "system", "vendor_js", "__pycache__", "batches"}
+
     def _collect_json(p: Path) -> None:
         if p.name.lower() in protected_filenames or not p.is_file():
             return
         try:
+            if p.stat().st_size > 1_048_576:
+                return
             norm_p = os.path.normcase(os.path.abspath(str(p)))
         except Exception:
             norm_p = str(p).lower()
@@ -670,14 +703,23 @@ def migrate_legacy_plaintext_keys(base_dir: Optional[Path] = None) -> dict[str, 
             candidate_files.append(p)
 
     if root.exists():
-        # Strictly scan explicit root/settings config files ONLY (`config.json`, `.env`,
-        # `Data/Settings/*.json`) — NEVER recursive `rglob`/`os.walk` over `Cache`, `Logs`,
-        # `.git`, or worktrees.
+        # Strictly scan explicit config locations (`config.json`, `Data/*.json`,
+        # `Data/Settings/*.json`, `Inventory/*.json`, and config/key JSONs in
+        # `Cache/Sales_and_Market/`) — NEVER walk arbitrary `Cache/*` or `Logs/`.
         _collect_json(root / "config.json")
-        settings_dir = root / "Data" / "Settings"
-        if settings_dir.exists() and settings_dir.is_dir():
-            for jf in sorted(settings_dir.glob("*.json")):
-                _collect_json(jf)
+        for explicit_dir in (
+            root / "Data",
+            root / "Data" / "Settings",
+            root / "Inventory",
+        ):
+            if explicit_dir.is_dir():
+                for jf in sorted(explicit_dir.glob("*.json")):
+                    _collect_json(jf)
+        sales_mkt_dir = root / "Cache" / "Sales_and_Market"
+        if sales_mkt_dir.is_dir():
+            for pat in ("*cfg*.json", "*config*.json", "*settings*.json", "*key*.json", "*oauth*.json"):
+                for jf in sorted(sales_mkt_dir.glob(pat)):
+                    _collect_json(jf)
 
     migrated_keys: list[str] = []
     scrubbed_files: list[str] = []
@@ -837,8 +879,110 @@ def list_mobile_devices() -> list[dict[str, Any]]:
         return [_public_device_metadata(rec) for rec in records]
 
 
+_MOBILE_SESSION_LOCK = threading.RLock()
+_MOBILE_SESSIONS: dict[str, dict[str, Any]] = {}
+_MAX_MOBILE_SESSIONS = 512
+_MOBILE_SESSION_TTL_SECONDS = 30 * 24 * 3600
+
+
+def revoke_mobile_sessions_for_device(device_id: str) -> int:
+    """Immediately invalidates all in-memory `mob_sess_*` cookies bound to `device_id`."""
+    target_id = str(device_id or "").strip()
+    if not target_id:
+        return 0
+    removed = 0
+    with _MOBILE_SESSION_LOCK:
+        for ticket in [t for t, meta in _MOBILE_SESSIONS.items() if str(meta.get("device_id") or "") == target_id]:
+            _MOBILE_SESSIONS.pop(ticket, None)
+            removed += 1
+    return removed
+
+
+def clear_all_mobile_sessions() -> None:
+    """Clears all in-memory mobile session tickets."""
+    with _MOBILE_SESSION_LOCK:
+        _MOBILE_SESSIONS.clear()
+
+
+def is_mobile_device_active(device_id: str) -> Optional[dict[str, Any]]:
+    """Checks `mobile_devices.json` and returns public device metadata iff `device_id` exists and is NOT revoked."""
+    target_id = str(device_id or "").strip()
+    if not target_id:
+        return None
+    with _VAULT_LOCK:
+        records = _load_mobile_device_records()
+        for rec in records:
+            if str(rec.get("device_id") or "") == target_id:
+                if bool(rec.get("revoked", False)):
+                    return None
+                return _public_device_metadata(rec)
+    return None
+
+
+def create_mobile_session_ticket(device_id: str) -> str:
+    """
+    Creates an opaque random in-memory session ticket (`mob_sess_<random>`) mapped strictly
+    to `device_id` (NEVER storing raw `tch_mob_*` tokens).
+    """
+    dev_meta = is_mobile_device_active(device_id)
+    if not dev_meta:
+        raise ValueError(f"Cannot create mobile session for unknown or revoked device: {device_id}")
+    ticket = f"mob_sess_{secrets.token_urlsafe(32)}"
+    register_secret_for_redaction(ticket)
+    now_mono = time.monotonic()
+    with _MOBILE_SESSION_LOCK:
+        expired = [
+            t for t, m in _MOBILE_SESSIONS.items()
+            if (now_mono - float(m.get("created_mono") or now_mono)) > _MOBILE_SESSION_TTL_SECONDS
+        ]
+        for t in expired:
+            _MOBILE_SESSIONS.pop(t, None)
+        while len(_MOBILE_SESSIONS) >= _MAX_MOBILE_SESSIONS:
+            oldest_key = next(iter(_MOBILE_SESSIONS))
+            _MOBILE_SESSIONS.pop(oldest_key, None)
+        _MOBILE_SESSIONS[ticket] = {
+            "device_id": str(dev_meta["device_id"]),
+            "created_at": _now_iso(),
+            "created_mono": now_mono,
+        }
+    return ticket
+
+
+def delete_mobile_session_ticket(ticket: str) -> bool:
+    """Deletes a single `mob_sess_*` session ticket from memory."""
+    clean = str(ticket or "").strip()
+    if not clean:
+        return False
+    with _MOBILE_SESSION_LOCK:
+        return _MOBILE_SESSIONS.pop(clean, None) is not None
+
+
+def verify_mobile_session_ticket(ticket: str) -> Optional[dict[str, Any]]:
+    """
+    Verifies an in-memory `mob_sess_*` cookie ticket AND re-checks `mobile_devices.json`
+    on EVERY request so revoking a device immediately invalidates active session cookies.
+    """
+    clean = str(ticket or "").strip()
+    if not clean or not clean.startswith("mob_sess_"):
+        return None
+    now_mono = time.monotonic()
+    with _MOBILE_SESSION_LOCK:
+        sess = _MOBILE_SESSIONS.get(clean)
+        if not sess:
+            return None
+        if (now_mono - float(sess.get("created_mono") or now_mono)) > _MOBILE_SESSION_TTL_SECONDS:
+            _MOBILE_SESSIONS.pop(clean, None)
+            return None
+        dev_id = str(sess.get("device_id") or "")
+    dev_meta = is_mobile_device_active(dev_id)
+    if not dev_meta:
+        delete_mobile_session_ticket(clean)
+        return None
+    return dev_meta
+
+
 def revoke_mobile_device(device_id: str) -> bool:
-    """Marks a paired mobile device token as revoked immediately. Returns True if found."""
+    """Marks a paired mobile device token as revoked immediately (and drops session cookies). Returns True if found."""
     target_id = str(device_id or "").strip()
     if not target_id:
         return False
@@ -852,7 +996,9 @@ def revoke_mobile_device(device_id: str) -> bool:
                 found = True
         if found:
             _save_mobile_device_records(records)
-        return found
+    if found:
+        revoke_mobile_sessions_for_device(target_id)
+    return found
 
 
 def verify_mobile_bearer_token(token: str) -> Optional[dict[str, Any]]:

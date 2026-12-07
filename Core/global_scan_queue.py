@@ -78,12 +78,25 @@ _STAGING_EVENTS_BY_JOB: dict[str, threading.Event] = {}
 _STAGING_RESULTS_BY_JOB: dict[str, dict[str, Any]] = {}
 
 
+_DB_STATE_KEY_CACHE: dict[str, str] = {}
+
+
 def _db_state_key(db_path: Optional[Path | str] = None) -> str:
     eff = resolve_queue_db_path(db_path)
+    raw_k = str(eff)
+    hit = _DB_STATE_KEY_CACHE.get(raw_k)
+    if hit is not None:
+        return hit
     try:
-        return str(eff.resolve()).lower() if eff.exists() else str(eff).lower()
+        if not eff.exists():
+            return raw_k.lower()
+        out_k = str(eff.resolve()).lower()
     except Exception:
-        return str(eff).lower()
+        return raw_k.lower()
+    if len(_DB_STATE_KEY_CACHE) > 64:
+        _DB_STATE_KEY_CACHE.clear()
+    _DB_STATE_KEY_CACHE[raw_k] = out_k
+    return out_k
 
 
 def _default_staging_progress() -> dict[str, Any]:
@@ -337,24 +350,30 @@ def _get_queue_pause_flag_path(db_path: Optional[Path | str] = None) -> Path:
     return eff_db.parent / "global_scan_queue.pause.json"
 
 
-def _is_sqlite_queue_control_paused(db_path: Optional[Path | str] = None) -> bool:
+def _is_sqlite_queue_control_paused(
+    db_path: Optional[Path | str] = None,
+    *,
+    readonly_conn: Optional[sqlite3.Connection] = None,
+) -> bool:
     """Checks optional/canonical `queue_control` table (`paused` column or `key='paused'`) read-only."""
     try:
-        eff_db = resolve_queue_db_path(db_path)
-        if not eff_db.is_file():
-            return False
-        uri = f"{eff_db.resolve().as_uri()}?mode=ro"
-        conn = sqlite3.connect(uri, uri=True, timeout=2.0)
-        try:
-            tbl = conn.execute(
-                "SELECT name FROM sqlite_master WHERE type='table' AND name='queue_control'"
-            ).fetchone()
-            if tbl is None:
+        owns_conn = False
+        if readonly_conn is not None:
+            conn = readonly_conn
+        else:
+            eff_db = resolve_queue_db_path(db_path)
+            if not eff_db.is_file():
                 return False
+            uri = f"{eff_db.resolve().as_uri()}?mode=ro"
+            conn = sqlite3.connect(uri, uri=True, timeout=2.0)
+            owns_conn = True
+        try:
             cols = {
                 str(r[1]).strip().lower()
                 for r in conn.execute("PRAGMA table_info(queue_control)").fetchall()
             }
+            if not cols:
+                return False
             if "paused" in cols:
                 row = conn.execute(
                     "SELECT COALESCE(MAX(CASE WHEN LOWER(TRIM(CAST(paused AS TEXT))) IN ('1', 'true', 'yes') THEN 1 ELSE 0 END), 0) FROM queue_control"
@@ -368,7 +387,8 @@ def _is_sqlite_queue_control_paused(db_path: Optional[Path | str] = None) -> boo
                 if row_kv is not None and str(row_kv[0] or "").strip().lower() in ("1", "true", "yes"):
                     return True
         finally:
-            conn.close()
+            if owns_conn:
+                conn.close()
     except Exception:
         pass
     return False
@@ -432,13 +452,17 @@ def _set_sqlite_queue_control_paused(
         pass
 
 
-def _is_queue_pause_flag_set(db_path: Optional[Path | str] = None) -> bool:
+def _is_queue_pause_flag_set(
+    db_path: Optional[Path | str] = None,
+    *,
+    readonly_conn: Optional[sqlite3.Connection] = None,
+) -> bool:
     try:
         if _get_queue_pause_flag_path(db_path).is_file():
             return True
     except Exception:
         pass
-    return _is_sqlite_queue_control_paused(db_path)
+    return _is_sqlite_queue_control_paused(db_path, readonly_conn=readonly_conn)
 
 
 def _write_queue_pause_flag(db_path: Optional[Path | str] = None, reason: str = "") -> Path:
@@ -4164,14 +4188,23 @@ _LANE_PEEK_CACHE_LOCK = threading.RLock()
 _LANE_PEEK_CACHE: dict[str, tuple[int, int, dict[str, Any]]] = {}
 
 
+_RO_URI_CACHE: dict[str, str] = {}
+
+
 def _open_readonly_queue_db(eff_path: Path) -> sqlite3.Connection:
     conn: Optional[sqlite3.Connection] = None
     cand: Optional[sqlite3.Connection] = None
     try:
-        uri_str = eff_path.resolve().as_uri() + "?mode=ro"
+        p_key = str(eff_path)
+        uri_str = _RO_URI_CACHE.get(p_key)
+        if uri_str is None:
+            uri_str = Path(os.path.abspath(str(eff_path))).as_uri() + "?mode=ro"
+            if len(_RO_URI_CACHE) > 32:
+                _RO_URI_CACHE.clear()
+            _RO_URI_CACHE[p_key] = uri_str
         cand = sqlite3.connect(uri_str, uri=True, timeout=5.0, isolation_level=None)
         cand.execute("PRAGMA busy_timeout=5000;")
-        cand.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
+        cand.execute("PRAGMA query_only=ON;")
         conn = cand
     except Exception:
         if cand is not None:
@@ -4181,10 +4214,45 @@ def _open_readonly_queue_db(eff_path: Path) -> sqlite3.Connection:
                 pass
         conn = sqlite3.connect(str(eff_path), timeout=5.0, isolation_level=None)
         _configure_sqlite_pragmas(conn)
+        conn.execute("PRAGMA query_only=ON;")
     conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA busy_timeout=5000;")
-    conn.execute("PRAGMA query_only=ON;")
     return conn
+
+
+_LOGS_DIR_RESOLVE_CACHE: dict[tuple[str, str], Path] = {}
+
+
+def _resolve_live_cli_logs_dir(eff_db_path: Path, cli_mod: Any) -> Optional[Path]:
+    """
+    Resolves `LOGS_DIR` for `job_state_<slot>.json` peeks without leaking host `C:\\Tabulas Card Hub\\Logs\\Logs`
+    into `%TEMP%` sandbox/pytest runs when `cli.LOGS_DIR` was not monkeypatched.
+    """
+    raw_logs = Path(getattr(cli_mod, "LOGS_DIR", eff_db_path.parent))
+    cache_k = (str(eff_db_path), str(raw_logs))
+    hit = _LOGS_DIR_RESOLVE_CACHE.get(cache_k)
+    if hit is not None:
+        return hit
+    eff_logs = raw_logs
+    try:
+        if _cfg._is_temp_override_path(eff_db_path) and not _cfg._is_temp_override_path(raw_logs):
+            eff_logs = _cfg.get_live_base_dir() / "Logs" / "Logs"
+    except Exception:
+        eff_logs = raw_logs
+    if len(_LOGS_DIR_RESOLVE_CACHE) > 32:
+        _LOGS_DIR_RESOLVE_CACHE.clear()
+    _LOGS_DIR_RESOLVE_CACHE[cache_k] = eff_logs
+    return eff_logs
+
+
+def _list_lane_state_files(logs_dir: Optional[Path]) -> set[str]:
+    """Single `os.scandir` listing of `job_state_*.json` (replaces ~20 per-lane `stat()` probes)."""
+    if logs_dir is None:
+        return set()
+    try:
+        with os.scandir(logs_dir) as it:
+            return {e.name for e in it if e.name.startswith("job_state_") and e.name.endswith(".json")}
+    except OSError:
+        return set()
 
 
 def _peek_lane_state_fast(logs_dir: Path, lane_key: str) -> Optional[dict[str, Any]]:
@@ -4289,18 +4357,20 @@ def _query_live_worker_telemetry(
         else (round(tot_remaining_s1 * avg_s1, 1) if avg_s1 > 0.0 else None)
     )
 
-    try:
-        cur_s1 = conn.execute(
-            """
-            SELECT batch_name, preassigned_sku, worker_id, worker_pid, claimed_at
-            FROM scan_card_items
-            WHERE status = 'claimed'
-            ORDER BY batting_order ASC, scan_index ASC
-            LIMIT 1
-            """
-        ).fetchone()
-    except Exception:
-        cur_s1 = None
+    cur_s1 = None
+    if tot_remaining_s1 > 0:
+        try:
+            cur_s1 = conn.execute(
+                """
+                SELECT batch_name, preassigned_sku, worker_id, worker_pid, claimed_at
+                FROM scan_card_items
+                WHERE status = 'claimed'
+                ORDER BY batting_order ASC, scan_index ASC
+                LIMIT 1
+                """
+            ).fetchone()
+        except Exception:
+            cur_s1 = None
 
     if cur_s1 is not None:
         wid_s1 = str(cur_s1["worker_id"] or "slot_1")
@@ -4331,12 +4401,14 @@ def _query_live_worker_telemetry(
     s2_by_slot: dict[str, dict[str, Any]] = {w["slot"]: w for w in s2_workers}
 
     avg_s2_all = 0.0
-    try:
-        chk_s2 = conn.execute(
-            "SELECT name FROM sqlite_master WHERE type='table' AND name='stage2_polish_queue'"
-        ).fetchone()
-    except Exception:
-        chk_s2 = None
+    chk_s2 = None
+    if tot_s2_active > 0 or tot_s2_done > 0:
+        try:
+            chk_s2 = conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name='stage2_polish_queue'"
+            ).fetchone()
+        except Exception:
+            chk_s2 = None
 
     if chk_s2 is not None:
         try:
@@ -4363,46 +4435,47 @@ def _query_live_worker_telemetry(
             wid_sel = f"{owner_expr} AS lane_owner"
 
             claimed_skus_by_lane: dict[str, str] = {}
-            for slot_p in STAGE2_POLISH_SLOTS:
-                r_c = conn.execute(
-                    f"""
-                    SELECT rowid AS _pk_id, {wid_sel}, {pid_sel}, batch_name, {bos_sel}, sku, {cat_sel}
-                    FROM stage2_polish_queue
-                    WHERE status = 'claimed'
-                      AND (
-                        {owner_expr} = ?
-                        OR {owner_expr} LIKE ?
-                      )
-                    ORDER BY {cat_sel.split(' AS ')[0]} DESC, rowid DESC
-                    LIMIT 1
-                    """,
-                    (slot_p, f"{slot_p}:%"),
-                ).fetchone()
-                if r_c is None:
-                    continue
-                pid_c = int(r_c["worker_pid"] or 0)
-                if pid_c > 0 and not _is_worker_pid_alive(pid_c):
-                    continue
-                w_ent = s2_by_slot[slot_p]
-                sku_val = str(r_c["sku"] or "").strip()
-                bn_val = str(r_c["batch_name"] or r_c["batch_or_set"] or "").strip()
-                w_ent["worker_id"] = slot_p
-                w_ent["lane"] = slot_p
-                w_ent["slot"] = slot_p
-                w_ent["pid"] = pid_c
-                w_ent["status"] = "running"
-                w_ent["active_batch"] = bn_val
-                w_ent["batch_name"] = bn_val
-                w_ent["batch"] = bn_val
-                w_ent["current_sku"] = sku_val
-                w_ent["subtitle"] = f"Grading SKU {sku_val}" if sku_val else ""
-                w_ent["claimed_at"] = float(r_c["claimed_at"] or 0.0)
-                if r_c["claimed_at"]:
-                    w_ent["elapsed_sec"] = round(max(0.0, now_ts - float(r_c["claimed_at"])), 1)
-                if sku_val:
-                    claimed_skus_by_lane[slot_p] = sku_val
+            if tot_s2_active > 0:
+                for slot_p in STAGE2_POLISH_SLOTS:
+                    r_c = conn.execute(
+                        f"""
+                        SELECT rowid AS _pk_id, {wid_sel}, {pid_sel}, batch_name, {bos_sel}, sku, {cat_sel}
+                        FROM stage2_polish_queue
+                        WHERE status = 'claimed'
+                          AND (
+                            {owner_expr} = ?
+                            OR {owner_expr} LIKE ?
+                          )
+                        ORDER BY {cat_sel.split(' AS ')[0]} DESC, rowid DESC
+                        LIMIT 1
+                        """,
+                        (slot_p, f"{slot_p}:%"),
+                    ).fetchone()
+                    if r_c is None:
+                        continue
+                    pid_c = int(r_c["worker_pid"] or 0)
+                    if pid_c > 0 and not _is_worker_pid_alive(pid_c):
+                        continue
+                    w_ent = s2_by_slot[slot_p]
+                    sku_val = str(r_c["sku"] or "").strip()
+                    bn_val = str(r_c["batch_name"] or r_c["batch_or_set"] or "").strip()
+                    w_ent["worker_id"] = slot_p
+                    w_ent["lane"] = slot_p
+                    w_ent["slot"] = slot_p
+                    w_ent["pid"] = pid_c
+                    w_ent["status"] = "running"
+                    w_ent["active_batch"] = bn_val
+                    w_ent["batch_name"] = bn_val
+                    w_ent["batch"] = bn_val
+                    w_ent["current_sku"] = sku_val
+                    w_ent["subtitle"] = f"Grading SKU {sku_val}" if sku_val else ""
+                    w_ent["claimed_at"] = float(r_c["claimed_at"] or 0.0)
+                    if r_c["claimed_at"]:
+                        w_ent["elapsed_sec"] = round(max(0.0, now_ts - float(r_c["claimed_at"])), 1)
+                    if sku_val:
+                        claimed_skus_by_lane[slot_p] = sku_val
 
-            if has_completed_at and has_claimed_at and has_enqueued_at:
+            if tot_s2_done > 0 and has_completed_at and has_claimed_at and has_enqueued_at:
                 stats_s2 = conn.execute(
                     f"""
                     SELECT
@@ -4455,14 +4528,9 @@ def _query_live_worker_telemetry(
         cli_mod = sys.modules.get("cli")
         default_live_db = resolve_queue_db_path(None)
         if cli_mod is not None and str(eff_db_path).lower() == str(default_live_db).lower():
-            logs_dir_p = Path(getattr(cli_mod, "LOGS_DIR", eff_db_path.parent))
+            logs_dir_p = _resolve_live_cli_logs_dir(eff_db_path, cli_mod)
             proc_lanes = getattr(cli_mod, "PROCESS_LANES", {}) or {}
-            try:
-                present_state_files = {
-                    e.name for e in os.scandir(logs_dir_p) if e.name.startswith("job_state_") and e.name.endswith(".json")
-                }
-            except OSError:
-                present_state_files = set()
+            present_state_files = _list_lane_state_files(logs_dir_p)
             if present_state_files:
                 for lk in proc_lanes.keys():
                     if str(lk).startswith("slot_polish_"):
@@ -4534,7 +4602,11 @@ def _query_live_worker_telemetry(
 # ==============================================================================
 # 8. FAST (<2ms) QUEUE SUMMARY, LIVE PID CROSS-CHECK & RESUME/PAUSE/RESET
 # ==============================================================================
-def _inspect_and_release_dead_claims(eff_db_path: Path) -> dict[str, Any]:
+def _inspect_and_release_dead_claims(
+    eff_db_path: Path,
+    *,
+    readonly_conn: Optional[sqlite3.Connection] = None,
+) -> dict[str, Any]:
     """
     Cross-checks claimed rows in `scan_card_items` and `stage2_polish_queue` against
     actual live OS PIDs and Hub Task Monitor job states. Releases any dead-PID `'claimed'`
@@ -4557,7 +4629,8 @@ def _inspect_and_release_dead_claims(eff_db_path: Path) -> dict[str, Any]:
             pid_alive_cache[p_i] = _is_worker_pid_alive(p_i)
         return pid_alive_cache[p_i]
 
-    conn_ro = _open_readonly_queue_db(eff_db_path)
+    owns_conn_ro = readonly_conn is None
+    conn_ro = readonly_conn if readonly_conn is not None else _open_readonly_queue_db(eff_db_path)
     try:
         try:
             s1_claimed = conn_ro.execute(
@@ -4573,14 +4646,11 @@ def _inspect_and_release_dead_claims(eff_db_path: Path) -> dict[str, Any]:
             pass
 
         try:
-            chk_s2 = conn_ro.execute(
-                "SELECT name FROM sqlite_master WHERE type='table' AND name='stage2_polish_queue'"
-            ).fetchone()
-            if chk_s2 is not None:
-                s2_cols_live = {
-                    str(r[1]).strip().lower()
-                    for r in conn_ro.execute("PRAGMA table_info(stage2_polish_queue)").fetchall()
-                }
+            s2_cols_live = {
+                str(r[1]).strip().lower()
+                for r in conn_ro.execute("PRAGMA table_info(stage2_polish_queue)").fetchall()
+            }
+            if s2_cols_live:
                 owner_sel = (
                     "COALESCE(NULLIF(TRIM(claimed_by), ''), TRIM(worker_id)) AS owner_wid"
                     if ("claimed_by" in s2_cols_live and "worker_id" in s2_cols_live)
@@ -4599,7 +4669,8 @@ def _inspect_and_release_dead_claims(eff_db_path: Path) -> dict[str, Any]:
         except Exception:
             pass
     finally:
-        conn_ro.close()
+        if owns_conn_ro:
+            conn_ro.close()
 
     released_s1 = 0
     released_s2 = 0
@@ -4666,28 +4737,32 @@ def _inspect_and_release_dead_claims(eff_db_path: Path) -> dict[str, Any]:
         cli_mod = sys.modules.get("cli")
         default_live_db = resolve_queue_db_path(None)
         if cli_mod is not None and str(eff_db_path).lower() == str(default_live_db).lower():
-            logs_dir_p = Path(getattr(cli_mod, "LOGS_DIR", eff_db_path.parent))
+            logs_dir_p = _resolve_live_cli_logs_dir(eff_db_path, cli_mod)
             proc_lanes = getattr(cli_mod, "PROCESS_LANES", {}) or {}
             get_pause_fn = getattr(cli_mod, "get_lane_pause_file", None)
-            for lk in proc_lanes.keys():
-                lk_s = str(lk)
-                st_l = _peek_lane_state_fast(logs_dir_p, lk_s)
-                if not st_l:
-                    continue
-                st_status = str(st_l.get("status") or "").strip().upper()
-                jt = str(st_l.get("job_type") or "").strip()
-                pid_l = int(st_l.get("pid") or 0)
-                is_paused_l = st_status == "PAUSED" or (callable(get_pause_fn) and Path(get_pause_fn(lk_s)).exists())
-                if jt == "scan_ingest":
-                    if is_paused_l and _pid_alive(pid_l):
-                        tm_paused = True
-                    elif st_status == "RUNNING" and _pid_alive(pid_l):
-                        tm_s1_running.add(lk_s)
-                elif jt == "stage2_polish":
-                    if is_paused_l and _pid_alive(pid_l):
-                        tm_paused = True
-                    elif st_status == "RUNNING" and _pid_alive(pid_l):
-                        tm_s2_running.add(lk_s)
+            present_state_files = _list_lane_state_files(logs_dir_p)
+            if present_state_files:
+                for lk in proc_lanes.keys():
+                    lk_s = str(lk)
+                    if f"job_state_{lk_s}.json" not in present_state_files:
+                        continue
+                    st_l = _peek_lane_state_fast(logs_dir_p, lk_s)
+                    if not st_l:
+                        continue
+                    st_status = str(st_l.get("status") or "").strip().upper()
+                    jt = str(st_l.get("job_type") or "").strip()
+                    pid_l = int(st_l.get("pid") or 0)
+                    is_paused_l = st_status == "PAUSED" or (callable(get_pause_fn) and Path(get_pause_fn(lk_s)).exists())
+                    if jt == "scan_ingest":
+                        if is_paused_l and _pid_alive(pid_l):
+                            tm_paused = True
+                        elif st_status == "RUNNING" and _pid_alive(pid_l):
+                            tm_s1_running.add(lk_s)
+                    elif jt == "stage2_polish":
+                        if is_paused_l and _pid_alive(pid_l):
+                            tm_paused = True
+                        elif st_status == "RUNNING" and _pid_alive(pid_l):
+                            tm_s2_running.add(lk_s)
     except Exception:
         pass
 
@@ -4700,7 +4775,7 @@ def _inspect_and_release_dead_claims(eff_db_path: Path) -> dict[str, Any]:
             if (_STAGE2_THREADS.get((db_key, s)) is not None and _STAGE2_THREADS[(db_key, s)].is_alive())
         }
 
-    pause_flag_set = _is_queue_pause_flag_set(eff_db_path) or tm_paused
+    pause_flag_set = _is_queue_pause_flag_set(eff_db_path, readonly_conn=readonly_conn) or tm_paused
     if pause_flag_set:
         live_s1_count = 0
         live_s2_count = 0
@@ -4811,49 +4886,50 @@ def get_active_queue_summary(db_path: Optional[Path] = None) -> dict[str, Any]:
         return _build_empty_or_staging_only()
 
     try:
-        liveness_info = _inspect_and_release_dead_claims(eff_db_path)
-    except Exception:
-        liveness_info = {
-            "live_s1_workers": 0,
-            "live_s2_workers": 0,
-            "live_s1_worker_ids": [],
-            "pause_flag_set": _is_queue_pause_flag_set(eff_db_path),
-            "released_s1": 0,
-            "released_s2": 0,
-        }
-
-    try:
         conn = _open_readonly_queue_db(eff_db_path)
     except Exception:
         return _build_empty_or_staging_only()
 
     now_ts = time.time()
     try:
+        try:
+            liveness_info = _inspect_and_release_dead_claims(eff_db_path, readonly_conn=conn)
+        except Exception:
+            liveness_info = {
+                "live_s1_workers": 0,
+                "live_s2_workers": 0,
+                "live_s1_worker_ids": [],
+                "pause_flag_set": _is_queue_pause_flag_set(eff_db_path, readonly_conn=conn),
+                "released_s1": 0,
+                "released_s2": 0,
+            }
         rows = conn.execute(
             """
-            WITH item_parsed AS (
+            WITH item_raw AS (
                 SELECT
                     batch_name,
                     status,
                     worker_id,
+                    preassigned_sku,
                     claimed_at,
                     completed_at,
-                    CASE
-                        WHEN status = 'done' AND json_valid(COALESCE(NULLIF(TRIM(manifest_row_json), ''), '{}'))
-                        THEN LOWER(TRIM(COALESCE(json_extract(COALESCE(NULLIF(TRIM(manifest_row_json), ''), '{}'), '$.Needs_Review'), '')))
-                        ELSE ''
-                    END AS rev_low,
-                    CASE
-                        WHEN status = 'done' AND json_valid(COALESCE(NULLIF(TRIM(manifest_row_json), ''), '{}'))
-                        THEN COALESCE(json_extract(COALESCE(NULLIF(TRIM(manifest_row_json), ''), '{}'), '$.OCR_Signals'), '')
-                        ELSE ''
-                    END AS sig_txt,
-                    CASE
-                        WHEN status = 'done' AND json_valid(COALESCE(NULLIF(TRIM(phase_timings_json), ''), '{}'))
-                        THEN COALESCE(CAST(json_extract(COALESCE(NULLIF(TRIM(phase_timings_json), ''), '{}'), '$.total_s') AS REAL), 0.0)
-                        ELSE 0.0
-                    END AS card_s
+                    CASE WHEN status = 'done' AND json_valid(manifest_row_json) THEN manifest_row_json ELSE NULL END AS m_json,
+                    CASE WHEN status = 'done' AND json_valid(phase_timings_json) THEN phase_timings_json ELSE NULL END AS t_json
                 FROM scan_card_items
+            ),
+            item_parsed AS (
+                SELECT
+                    batch_name,
+                    status,
+                    worker_id,
+                    preassigned_sku,
+                    m_json,
+                    claimed_at,
+                    completed_at,
+                    CASE WHEN m_json IS NOT NULL THEN LOWER(TRIM(COALESCE(json_extract(m_json, '$.Needs_Review'), ''))) ELSE '' END AS rev_low,
+                    CASE WHEN m_json IS NOT NULL THEN COALESCE(json_extract(m_json, '$.OCR_Signals'), '') ELSE '' END AS sig_txt,
+                    CASE WHEN t_json IS NOT NULL THEN COALESCE(CAST(json_extract(t_json, '$.total_s') AS REAL), 0.0) ELSE 0.0 END AS card_s
+                FROM item_raw
             )
             SELECT
                 b.batch_id,
@@ -4888,7 +4964,19 @@ def get_active_queue_summary(db_path: Optional[Path] = None) -> dict[str, Any]:
                 MIN(COALESCE(i.claimed_at, i.completed_at)) AS first_item_ts,
                 MAX(i.completed_at) AS last_item_done_ts,
                 COALESCE(SUM(i.card_s), 0.0) AS sum_card_total_s,
-                GROUP_CONCAT(DISTINCT CASE WHEN i.status = 'claimed' THEN i.worker_id ELSE NULL END) AS claimed_workers
+                GROUP_CONCAT(DISTINCT CASE WHEN i.status = 'claimed' THEN i.worker_id ELSE NULL END) AS claimed_workers,
+                GROUP_CONCAT(
+                    CASE
+                        WHEN i.status = 'done'
+                         AND i.m_json IS NOT NULL
+                         AND i.rev_low NOT IN ('true', '1', 'yes')
+                         AND LOWER(TRIM(COALESCE(json_extract(i.m_json, '$.Is_Graded'), 'false'))) != 'true'
+                         AND TRIM(COALESCE(json_extract(i.m_json, '$.Est_PSA'), '')) = ''
+                         AND LOWER(TRIM(COALESCE(json_extract(i.m_json, '$.Stage2_Status'), ''))) != 'done'
+                        THEN COALESCE(NULLIF(TRIM(i.preassigned_sku), ''), TRIM(COALESCE(json_extract(i.m_json, '$.SKU'), '')))
+                        ELSE NULL
+                    END
+                ) AS unq_cand_skus
             FROM scan_batches b
             LEFT JOIN item_parsed i ON i.batch_name = b.batch_name
             GROUP BY b.batch_id
@@ -4896,57 +4984,6 @@ def get_active_queue_summary(db_path: Optional[Path] = None) -> dict[str, Any]:
             """
         ).fetchall()
         s2_map = _query_stage2_progress(conn)
-
-        s2_unqueued_by_alias: dict[str, int] = {}
-        try:
-            has_s2_tbl = conn.execute(
-                "SELECT name FROM sqlite_master WHERE type='table' AND name='stage2_polish_queue'"
-            ).fetchone()
-            if has_s2_tbl is not None:
-                unq_rows = conn.execute(
-                    """
-                    SELECT i.batch_name AS batch_name, COUNT(*) AS cnt
-                    FROM scan_card_items i
-                    WHERE i.status = 'done'
-                      AND json_valid(COALESCE(NULLIF(TRIM(i.manifest_row_json), ''), '{}'))
-                      AND LOWER(TRIM(COALESCE(json_extract(COALESCE(NULLIF(TRIM(i.manifest_row_json), ''), '{}'), '$.Needs_Review'), ''))) NOT IN ('true', '1', 'yes')
-                      AND LOWER(TRIM(COALESCE(json_extract(COALESCE(NULLIF(TRIM(i.manifest_row_json), ''), '{}'), '$.Is_Graded'), 'false'))) != 'true'
-                      AND TRIM(COALESCE(json_extract(COALESCE(NULLIF(TRIM(i.manifest_row_json), ''), '{}'), '$.Est_PSA'), '')) = ''
-                      AND LOWER(TRIM(COALESCE(json_extract(COALESCE(NULLIF(TRIM(i.manifest_row_json), ''), '{}'), '$.Stage2_Status'), ''))) != 'done'
-                      AND NOT EXISTS (
-                          SELECT 1 FROM stage2_polish_queue s2
-                          WHERE (
-                                s2.batch_name = i.batch_name
-                             OR LOWER(REPLACE(s2.batch_name, ' ', '_')) = LOWER(REPLACE(i.batch_name, ' ', '_'))
-                          )
-                            AND s2.sku = COALESCE(
-                                NULLIF(TRIM(i.preassigned_sku), ''),
-                                TRIM(COALESCE(json_extract(COALESCE(NULLIF(TRIM(i.manifest_row_json), ''), '{}'), '$.SKU'), ''))
-                            )
-                      )
-                    GROUP BY i.batch_name
-                    """
-                ).fetchall()
-            else:
-                unq_rows = conn.execute(
-                    """
-                    SELECT i.batch_name AS batch_name, COUNT(*) AS cnt
-                    FROM scan_card_items i
-                    WHERE i.status = 'done'
-                      AND json_valid(COALESCE(NULLIF(TRIM(i.manifest_row_json), ''), '{}'))
-                      AND LOWER(TRIM(COALESCE(json_extract(COALESCE(NULLIF(TRIM(i.manifest_row_json), ''), '{}'), '$.Needs_Review'), ''))) NOT IN ('true', '1', 'yes')
-                      AND LOWER(TRIM(COALESCE(json_extract(COALESCE(NULLIF(TRIM(i.manifest_row_json), ''), '{}'), '$.Is_Graded'), 'false'))) != 'true'
-                      AND TRIM(COALESCE(json_extract(COALESCE(NULLIF(TRIM(i.manifest_row_json), ''), '{}'), '$.Est_PSA'), '')) = ''
-                      AND LOWER(TRIM(COALESCE(json_extract(COALESCE(NULLIF(TRIM(i.manifest_row_json), ''), '{}'), '$.Stage2_Status'), ''))) != 'done'
-                    GROUP BY i.batch_name
-                    """
-                ).fetchall()
-            for ur in unq_rows:
-                u_key = _normalize_batch_alias_key(ur["batch_name"])
-                if u_key:
-                    s2_unqueued_by_alias[u_key] = s2_unqueued_by_alias.get(u_key, 0) + int(ur["cnt"] or 0)
-        except Exception:
-            s2_unqueued_by_alias = {}
 
         s2_by_alias: dict[str, dict[str, int]] = {}
         for raw_s2_bn, s2_vals in s2_map.items():
@@ -4964,17 +5001,45 @@ def get_active_queue_summary(db_path: Optional[Path] = None) -> dict[str, Any]:
             for k_s2 in ("stage2_total", "stage2_completed", "stage2_failed", "stage2_pending", "stage2_active"):
                 agg[k_s2] += int(s2_vals.get(k_s2) or 0)
 
+        s2_unqueued_by_alias: dict[str, int] = {}
+        if any(r["unq_cand_skus"] for r in rows):
+            try:
+                s2_queued_pairs: set[tuple[str, str]] = set()
+                try:
+                    for s2_r in conn.execute("SELECT batch_name, sku FROM stage2_polish_queue").fetchall():
+                        s2_al = _normalize_batch_alias_key(s2_r["batch_name"])
+                        s2_sk = str(s2_r["sku"] or "").strip()
+                        if s2_al and s2_sk:
+                            s2_queued_pairs.add((s2_al, s2_sk))
+                except Exception:
+                    pass
+                for r in rows:
+                    raw_cands = str(r["unq_cand_skus"] or "").strip()
+                    if not raw_cands:
+                        continue
+                    u_key = _normalize_batch_alias_key(r["batch_name"])
+                    if not u_key:
+                        continue
+                    for u_sku in raw_cands.split(","):
+                        sk_clean = u_sku.strip()
+                        if sk_clean and (not s2_queued_pairs or (u_key, sk_clean) not in s2_queued_pairs):
+                            s2_unqueued_by_alias[u_key] = s2_unqueued_by_alias.get(u_key, 0) + 1
+            except Exception:
+                s2_unqueued_by_alias = {}
+
         active_rows_pre = []
         for r in rows:
             p_pre = int(r["pending_cards"] or 0) + int(r["claimed_cards"] or 0)
             r_alias = _normalize_batch_alias_key(r["batch_name"])
             s2_pre = s2_by_alias.get(r_alias) or {}
             s2_rem_pre = int(s2_pre.get("stage2_pending") or 0) + int(s2_pre.get("stage2_active") or 0)
+            s2_unq_pre = int(s2_unqueued_by_alias.get(r_alias) or 0) if r_alias else 0
             st_pre = str(r["status"] or "staged").strip().upper()
             is_hist_done = (
                 st_pre in ("READY_FOR_REVIEW", "COMPLETED", "DONE", "CANCELLED", "CLEARED")
                 and p_pre == 0
                 and s2_rem_pre == 0
+                and s2_unq_pre == 0
             )
             if not is_hist_done:
                 active_rows_pre.append(r)
@@ -5173,10 +5238,12 @@ def get_active_queue_summary(db_path: Optional[Path] = None) -> dict[str, Any]:
 
         b_rem_s1 = int(b.get("pending_cards") or 0) + int(b.get("claimed_cards") or 0)
         b_rem_s2 = b["stage2_pending"] + b["stage2_active"]
+        b_unq_s2 = int(s2_unqueued_by_alias.get(b_alias) or 0) if b_alias else 0
         b_st_up = str(b.get("status") or "").strip().upper()
         is_active_batch = bool(
             b_rem_s1 > 0
             or b_rem_s2 > 0
+            or b_unq_s2 > 0
             or b_st_up not in ("READY_FOR_REVIEW", "COMPLETED", "DONE", "CANCELLED", "CLEARED")
         )
         b["is_active"] = is_active_batch
@@ -5196,8 +5263,7 @@ def get_active_queue_summary(db_path: Optional[Path] = None) -> dict[str, Any]:
             tot_s2_failed += b["stage2_failed"]
             tot_s2_pending += b["stage2_pending"]
             tot_s2_active += b["stage2_active"]
-            if b_alias:
-                s2_unqueued_confirmed += int(s2_unqueued_by_alias.get(b_alias) or 0)
+            s2_unqueued_confirmed += b_unq_s2
 
     # Also include any active pending/claimed orphan stage2 rows whose batch_name is not in scan_batches
     for orphan_alias, orphan_s2 in s2_by_alias.items():
@@ -6783,11 +6849,6 @@ def _query_stage2_progress(conn: sqlite3.Connection, batch_name: Optional[str] =
     """Stage-2 per-batch counts on an already-open connection (no extra connect -> keeps summary <5ms)."""
     out: dict[str, dict[str, int]] = {}
     try:
-        chk = conn.execute(
-            "SELECT name FROM sqlite_master WHERE type='table' AND name='stage2_polish_queue'"
-        ).fetchone()
-        if chk is None:
-            return out
         q = """
             SELECT batch_name,
                    COUNT(*) AS total,
@@ -6902,9 +6963,7 @@ def tombstone_deleted_skus(
             except Exception:
                 existing_ts = []
         merged_ts = sorted(set(existing_ts) | set(sku_uppers))
-        tmp_ts = ts_path.with_suffix(".json.tmp")
-        tmp_ts.write_text(json.dumps(merged_ts, indent=2), encoding="utf-8")
-        os.replace(str(tmp_ts), str(ts_path))
+        _cfg.atomic_write_text(ts_path, json.dumps(merged_ts, indent=2), encoding="utf-8")
 
         # 2. Mark SQLite scan_card_items + remove from stage2_polish_queue
         if eff_db_path.exists():
@@ -8459,8 +8518,9 @@ def _collect_quarantine_records_internal(
             safe_low = safe_seg.lower()
             claimed_files_low: set[str] = set()
 
-            # 2a. Explicit `_quarantine_manifest.json` entries whose file(s) still exist on disk
-            q_man_p = b_dir / "_quarantine_manifest.json"
+            # 2a. Explicit sidecar `.{batch}_quarantine_manifest.json` (or legacy `_quarantine_manifest.json`) entries whose file(s) still exist on disk
+            sidecar_man_p = b_dir.parent / f".{b_dir.name}_quarantine_manifest.json"
+            q_man_p = sidecar_man_p if sidecar_man_p.is_file() else (b_dir / "_quarantine_manifest.json")
             if q_man_p.is_file():
                 try:
                     raw_qm = json.loads(q_man_p.read_text(encoding="utf-8-sig"))
@@ -8733,23 +8793,22 @@ def _prune_quarantine_metadata_and_db(
             db_item_ids.append(int(r["db_item_id"]))
 
     for q_dir, id_set in by_qdir.items():
-        man_p = q_dir / "_quarantine_manifest.json"
-        if man_p.is_file():
-            try:
-                raw_m = json.loads(man_p.read_text(encoding="utf-8-sig"))
-                if isinstance(raw_m, list):
-                    kept = [x for x in raw_m if isinstance(x, dict) and str(x.get("id") or "") not in id_set]
-                    if kept:
-                        tmp_m = man_p.with_suffix(".json.tmp")
-                        tmp_m.write_text(json.dumps(kept, indent=2, ensure_ascii=False), encoding="utf-8")
-                        os.replace(str(tmp_m), str(man_p))
-                    else:
-                        man_p.unlink(missing_ok=True)
-            except Exception:
-                pass
+        for man_p in (q_dir.parent / f".{q_dir.name}_quarantine_manifest.json", q_dir / "_quarantine_manifest.json"):
+            if man_p.is_file():
+                try:
+                    raw_m = json.loads(man_p.read_text(encoding="utf-8-sig"))
+                    if isinstance(raw_m, list):
+                        kept = [x for x in raw_m if isinstance(x, dict) and str(x.get("id") or "") not in id_set]
+                        if kept:
+                            _cfg.atomic_write_text(man_p, json.dumps(kept, indent=2, ensure_ascii=False), encoding="utf-8")
+                        else:
+                            man_p.unlink(missing_ok=True)
+                except Exception:
+                    pass
         try:
             if q_dir.is_dir() and not any(q_dir.iterdir()):
                 q_dir.rmdir()
+                (q_dir.parent / f".{q_dir.name}_quarantine_manifest.json").unlink(missing_ok=True)
         except Exception:
             pass
 
@@ -8842,18 +8901,23 @@ def _is_batch_already_committed(
     if out_dir.is_dir():
         return False
 
-    # `out_dir` does not exist under `Batches/` — check `Inventory.csv` or `Archive` for committed history
-    inv_p = Path(inventory_path) if inventory_path is not None else (_cfg.get_live_base_dir() / "Data" / "Inventory.csv")
-    if inv_p.is_file():
-        try:
-            with open(inv_p, "r", encoding="utf-8-sig", newline="") as fh:
-                rdr = csv.DictReader(fh)
-                for r in rdr:
-                    sb = str(r.get("Source_Batch") or r.get("Batch") or "").strip()
-                    if sb.lower() == batch_name.lower() or sanitize_filename_part(sb).lower() == safe_b.lower():
-                        return True
-        except Exception:
-            pass
+    # `out_dir` does not exist under `Batches/` — check `Inventory.csv` (v0.24 + legacy fallback) for committed history
+    if inventory_path is not None:
+        inv_cands = [Path(inventory_path)]
+    else:
+        live_inv = _cfg.get_live_inventory_file() if hasattr(_cfg, "get_live_inventory_file") else (_cfg.get_live_base_dir() / "Data" / "Inventory_Management" / "Inventory.csv")
+        inv_cands = [live_inv, _cfg.get_live_base_dir() / "Data" / "Inventory.csv"]
+    for inv_p in inv_cands:
+        if inv_p.is_file():
+            try:
+                with open(inv_p, "r", encoding="utf-8-sig", newline="") as fh:
+                    rdr = csv.DictReader(fh)
+                    for r in rdr:
+                        sb = str(r.get("Source_Batch") or r.get("Batch") or "").strip()
+                        if sb.lower() == batch_name.lower() or sanitize_filename_part(sb).lower() == safe_b.lower():
+                            return True
+            except Exception:
+                pass
 
     # If SQLite has a `completed` scan_batches row whose `out_dir` was removed after commit, treat as committed
     if eff_db.is_file():
@@ -9103,9 +9167,14 @@ def restore_quarantined_multifeeds(
                 import sys as _sys_mod
 
                 cli_m = _sys_mod.modules.get("cli")
-                spawn_w = getattr(cli_m, "ensure_scan_queue_workers", None) if cli_m else None
+                if cli_m is None:
+                    import cli as cli_m  # type: ignore
+                spawn_w = (
+                    getattr(cli_m, "ensure_global_scan_queue_workers", None)
+                    or getattr(cli_m, "ensure_scan_queue_workers", None)
+                ) if cli_m else None
                 if callable(spawn_w):
-                    spawn_w()
+                    spawn_w(db_path=eff_db)
             except Exception:
                 pass
 

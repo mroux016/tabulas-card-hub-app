@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import contextlib
+import copy
 import csv
 import io
 import json
@@ -158,40 +160,48 @@ def load_batch_items_metadata(b_dir: Path) -> dict[str, dict]:
 
 def _fast_locked_write_bytes(target: Path, data: bytes) -> None:
     """
-    Fastest locked file writer on Windows NTFS (<0.5ms): writes in-place under `_get_batch_lock`
-    when `target` already exists (avoiding Windows Defender `MoveFileExW` / `.tmp` scan latency),
-    falling back to atomic temp-file + `os.replace` when creating or on lock contention.
+    Atomic locked file writer on Windows NTFS (<1.5ms): always writes via a PID+thread-qualified
+    `.tmp` file + retry-hardened `os.replace` under `_get_batch_lock(target.parent)` so concurrent
+    readers and background workers NEVER observe torn/truncated CSV or JSON files.
     """
     with _get_batch_lock(target.parent):
-        if target.exists():
-            try:
-                with open(target, "r+b") as fh:
-                    fh.seek(0)
-                    fh.write(data)
-                    fh.truncate()
-                return
-            except (PermissionError, OSError):
-                pass
         _fast_atomic_write_bytes(target, data)
 
 
 def _fast_atomic_write_bytes(target: Path, data: bytes) -> None:
-    """Fast single-write + `os.replace` atomic writer for already-existing batch directories."""
+    """Fast single-write + `os.replace` atomic writer with Windows `WinError 5`/`WinError 32` retry fallback."""
     tmp_p = target.with_name(f"{target.name}.{os.getpid()}.{threading.get_ident()}.tmp")
     replaced = False
     try:
-        with open(tmp_p, "wb") as fh:
-            fh.write(data)
+        try:
+            with open(tmp_p, "wb") as fh:
+                fh.write(data)
+        except FileNotFoundError:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with open(tmp_p, "wb") as fh:
+                fh.write(data)
         os.replace(tmp_p, target)
         replaced = True
     except (PermissionError, OSError):
         atomic_write_bytes(target, lambda p: p.write_bytes(data))
+        replaced = True
     finally:
         if not replaced:
             try:
                 tmp_p.unlink()
             except OSError:
                 pass
+
+
+@contextlib.contextmanager
+def _batch_manifest_atomic_lock(b_dir: Path, timeout: float = 30.0):
+    """
+    Serializes all in-process & cross-process read-modify-write mutations on a batch directory's
+    `Batch_Inventory_Manifest.csv` and `batch_items_metadata.json` using both `_get_batch_lock(b_dir)`
+    and `interprocess_file_lock(b_dir / '.manifest_flush.lock')`.
+    """
+    with _get_batch_lock(b_dir), interprocess_file_lock(b_dir / ".manifest_flush.lock", timeout=timeout):
+        yield
 
 
 def save_batch_items_metadata(b_dir: Path, items_meta: dict[str, dict]) -> None:
@@ -574,76 +584,77 @@ def fast_confirm_batch_cards(
     Propagates confirmation across `Stack_ID` members when `apply_to_stack=True` (or `None` on leader).
     """
     man_p = b_dir / "Batch_Inventory_Manifest.csv"
-    fieldnames, rows = read_manifest_csv_rows(man_p)
-    items_meta = load_batch_items_metadata(b_dir)
+    with _batch_manifest_atomic_lock(b_dir):
+        fieldnames, rows = read_manifest_csv_rows(man_p)
+        items_meta = load_batch_items_metadata(b_dir)
 
-    row_by_sku = {str(r.get("SKU") or "").strip(): r for r in rows if str(r.get("SKU") or "").strip()}
-    target_skus_set: set[str] = set()
-    stack_propagated_skus: list[str] = []
+        row_by_sku = {str(r.get("SKU") or "").strip(): r for r in rows if str(r.get("SKU") or "").strip()}
+        target_skus_set: set[str] = set()
+        stack_propagated_skus: list[str] = []
 
-    for u in updates_list:
-        if not isinstance(u, dict):
-            continue
-        u_sku = str(u.get("SKU") or "").strip()
-        if not u_sku:
-            continue
-        target_skus_set.add(u_sku)
-        u_apply = _parse_optional_bool_flag(
-            u.get("apply_to_stack") if "apply_to_stack" in u else u.get("applyToStack")
-        )
-        eff_apply = u_apply if u_apply is not None else apply_to_stack
-        r_obj = row_by_sku.get(u_sku)
-        if r_obj is None:
-            continue
-        m_obj = items_meta.get(u_sku) or {}
-        sid = str(r_obj.get("Stack_ID") or m_obj.get("stack_id") or "").strip()
-        srole = str(r_obj.get("Stack_Role") or m_obj.get("stack_role") or "").strip()
-        if sid and (eff_apply is True or (eff_apply is None and srole == "leader")):
-            for mr in rows:
-                m_sku = str(mr.get("SKU") or "").strip()
-                if not m_sku or m_sku == u_sku:
-                    continue
-                mm = items_meta.get(m_sku) or {}
-                m_sid = str(mr.get("Stack_ID") or mm.get("stack_id") or "").strip()
-                if m_sid != sid:
-                    continue
-                if eff_apply is not True and (
-                    _parse_bool_flag(mr.get("Manual_Override")) or bool(mm.get("manual_override"))
-                ):
-                    continue
-                if m_sku not in target_skus_set:
-                    target_skus_set.add(m_sku)
-                    stack_propagated_skus.append(m_sku)
+        for u in updates_list:
+            if not isinstance(u, dict):
+                continue
+            u_sku = str(u.get("SKU") or "").strip()
+            if not u_sku:
+                continue
+            target_skus_set.add(u_sku)
+            u_apply = _parse_optional_bool_flag(
+                u.get("apply_to_stack") if "apply_to_stack" in u else u.get("applyToStack")
+            )
+            eff_apply = u_apply if u_apply is not None else apply_to_stack
+            r_obj = row_by_sku.get(u_sku)
+            if r_obj is None:
+                continue
+            m_obj = items_meta.get(u_sku) or {}
+            sid = str(r_obj.get("Stack_ID") or m_obj.get("stack_id") or "").strip()
+            srole = str(r_obj.get("Stack_Role") or m_obj.get("stack_role") or "").strip()
+            if sid and (eff_apply is True or (eff_apply is None and srole == "leader")):
+                for mr in rows:
+                    m_sku = str(mr.get("SKU") or "").strip()
+                    if not m_sku or m_sku == u_sku:
+                        continue
+                    mm = items_meta.get(m_sku) or {}
+                    m_sid = str(mr.get("Stack_ID") or mm.get("stack_id") or "").strip()
+                    if m_sid != sid:
+                        continue
+                    if eff_apply is not True and (
+                        _parse_bool_flag(mr.get("Manual_Override")) or bool(mm.get("manual_override"))
+                    ):
+                        continue
+                    if m_sku not in target_skus_set:
+                        target_skus_set.add(m_sku)
+                        stack_propagated_skus.append(m_sku)
 
-    for col_req in ("Needs_Review", "OCR_Signals"):
-        if col_req not in fieldnames:
-            fieldnames.append(col_req)
+        for col_req in ("Needs_Review", "OCR_Signals"):
+            if col_req not in fieldnames:
+                fieldnames.append(col_req)
 
-    confirmed_count = 0
-    for row in rows:
-        r_sku = str(row.get("SKU") or "").strip()
-        if r_sku not in target_skus_set:
-            continue
-        confirmed_count += 1
-        row["Needs_Review"] = "False"
-        sig_now = str(row.get("OCR_Signals") or "").strip()
-        if "UserConfirmed" not in sig_now:
-            row["OCR_Signals"] = f"{sig_now}+UserConfirmed".strip("+")
+        confirmed_count = 0
+        for row in rows:
+            r_sku = str(row.get("SKU") or "").strip()
+            if r_sku not in target_skus_set:
+                continue
+            confirmed_count += 1
+            row["Needs_Review"] = "False"
+            sig_now = str(row.get("OCR_Signals") or "").strip()
+            if "UserConfirmed" not in sig_now:
+                row["OCR_Signals"] = f"{sig_now}+UserConfirmed".strip("+")
 
-        m_e = items_meta.setdefault(r_sku, {"sku": r_sku, "batch_name": b_name})
-        m_e["sku"] = r_sku
-        m_e["batch_name"] = b_name
-        if not m_e.get("deferred_front_file"):
-            m_e["deferred_front_file"] = str(row.get("Front_File") or "").strip()
-        if not m_e.get("deferred_back_file"):
-            m_e["deferred_back_file"] = str(row.get("Back_File") or "").strip()
-        m_e["pending_rename"] = True
+            m_e = items_meta.setdefault(r_sku, {"sku": r_sku, "batch_name": b_name})
+            m_e["sku"] = r_sku
+            m_e["batch_name"] = b_name
+            if not m_e.get("deferred_front_file"):
+                m_e["deferred_front_file"] = str(row.get("Front_File") or "").strip()
+            if not m_e.get("deferred_back_file"):
+                m_e["deferred_back_file"] = str(row.get("Back_File") or "").strip()
+            m_e["pending_rename"] = True
 
-    write_manifest_csv_rows(man_p, fieldnames, rows)
-    try:
-        save_batch_items_metadata(b_dir, items_meta)
-    except Exception:
-        pass
+        write_manifest_csv_rows(man_p, fieldnames, rows)
+        try:
+            save_batch_items_metadata(b_dir, items_meta)
+        except Exception:
+            pass
 
     if target_skus_set:
         _record_confirmed_parallel_memory_for_skus(b_dir, rows, items_meta, target_skus_set)
@@ -698,6 +709,34 @@ def fast_deferred_batch_update(
     physical disk files or running heavy multi-grader ROI unless price/grade changed.
     """
     man_p = b_dir / "Batch_Inventory_Manifest.csv"
+    _def_lock_stack = contextlib.ExitStack()
+    _def_lock_stack.enter_context(_batch_manifest_atomic_lock(b_dir))
+    try:
+        return _fast_deferred_batch_update_inner(
+            b_dir,
+            b_name,
+            man_p,
+            updates_list,
+            get_checklist_df_fn,
+            recalc_roi_fn,
+            apply_to_stack=apply_to_stack,
+            lock_stack=_def_lock_stack,
+        )
+    finally:
+        _def_lock_stack.close()
+
+
+def _fast_deferred_batch_update_inner(
+    b_dir: Path,
+    b_name: str,
+    man_p: Path,
+    updates_list: list[dict[str, Any]],
+    get_checklist_df_fn: Callable[[str], Any],
+    recalc_roi_fn: Optional[Callable[[Any], Any]] = None,
+    *,
+    apply_to_stack: Optional[bool] = None,
+    lock_stack: contextlib.ExitStack,
+) -> dict[str, Any]:
     fieldnames, rows = read_manifest_csv_rows(man_p)
     items_meta = load_batch_items_metadata(b_dir)
 
@@ -1094,6 +1133,7 @@ def fast_deferred_batch_update(
         save_batch_items_metadata(b_dir, items_meta)
     except Exception:
         pass
+    lock_stack.close()
 
     restack_info: Optional[dict[str, Any]] = None
     if target_skus_set:
@@ -4200,7 +4240,7 @@ def _sync_sqlite_stack_rows(
     if not touched_skus:
         return
     try:
-        from Core.global_scan_queue import _open_queue_db, resolve_queue_db_path
+        from Core.global_scan_queue import _begin_immediate_with_retry, _open_queue_db, resolve_queue_db_path
 
         eff_db = resolve_queue_db_path(db_path)
         if not eff_db.is_file():
@@ -4212,7 +4252,8 @@ def _sync_sqlite_stack_rows(
             ).fetchone()
             if has_items_tbl is None:
                 return
-            with conn:
+            _begin_immediate_with_retry(conn)
+            try:
                 for sk in touched_skus:
                     r = rows_by_sku.get(sk)
                     if r is None:
@@ -4256,6 +4297,13 @@ def _sync_sqlite_stack_rows(
                             sk.strip().upper(),
                         ),
                     )
+                conn.execute("COMMIT;")
+            except Exception:
+                try:
+                    conn.execute("ROLLBACK;")
+                except Exception:
+                    pass
+                raise
         finally:
             conn.close()
     except Exception:
@@ -4951,9 +4999,7 @@ def _build_preview_webp_for_parked_side(src_img_path: Path, dst_preview_path: Pa
         with _PILImage.open(src_img_path) as im:
             im_rgb = im.convert("RGB")
             im_rgb.thumbnail((900, 900))
-            tmp_p = dst_preview_path.with_suffix(dst_preview_path.suffix + ".tmp")
-            im_rgb.save(tmp_p, format="WEBP", quality=82, method=4)
-            os.replace(str(tmp_p), str(dst_preview_path))
+            atomic_write_bytes(dst_preview_path, lambda tmp_p: im_rgb.save(tmp_p, format="WEBP", quality=82, method=4))
         return True
     except Exception:
         return False
@@ -5026,6 +5072,10 @@ def _remove_parked_skus_from_queue_db(
                         list(aliases),
                     )
                 elif has_s1 is not None:
+                    sb_cols = {
+                        str(r_ci[1]).strip().lower()
+                        for r_ci in conn.execute("PRAGMA table_info(scan_batches)").fetchall()
+                    }
                     for al_bn in aliases:
                         cnt_row = conn.execute(
                             "SELECT COUNT(*), SUM(CASE WHEN status IN ('done','completed','stacked_done','stacked_member') THEN 1 ELSE 0 END) "
@@ -5035,9 +5085,18 @@ def _remove_parked_skus_from_queue_db(
                         if cnt_row is not None and int(cnt_row[0] or 0) > 0:
                             tot_c = int(cnt_row[0] or 0)
                             done_c = int(cnt_row[1] or 0)
+                            upd_clauses = ["total_cards = ?"]
+                            upd_vals: list[Any] = [tot_c]
+                            if "completed_cards" in sb_cols:
+                                upd_clauses.append("completed_cards = ?")
+                                upd_vals.append(min(done_c, tot_c))
+                            if "updated_at" in sb_cols:
+                                upd_clauses.append("updated_at = ?")
+                                upd_vals.append(time.time())
+                            upd_vals.append(al_bn)
                             conn.execute(
-                                "UPDATE scan_batches SET total_cards = ?, completed_cards = ? WHERE batch_name = ?",
-                                (tot_c, min(done_c, tot_c), al_bn),
+                                f"UPDATE scan_batches SET {', '.join(upd_clauses)} WHERE batch_name = ?",
+                                tuple(upd_vals),
                             )
         return {"scan_items_deleted": s1_del, "stage2_deleted": s2_del}
     except Exception:
@@ -5579,11 +5638,7 @@ def cardsight_identify_batch_skus(
             str(r.get("SKU") or "").strip()
             for r in rows
             if str(r.get("SKU") or "").strip()
-            and (
-                _parse_bool_flag(r.get("Unknown_Card"))
-                or str(r.get("Set") or "").strip() == "Unknown Set"
-                or str(r.get("Player") or "").strip() == "Unknown Card"
-            )
+            and is_unknown_or_unmatched_card_row(r, items_meta.get(str(r.get("SKU") or "").strip()))
         ]
 
     def _read_cardsight_quota() -> dict[str, Any]:
@@ -7500,15 +7555,13 @@ def _load_diag_fast(diag_path: Path) -> Optional[dict[str, Any]]:
 
 
 def _save_diag_fast(diag_path: Path, data: dict[str, Any]) -> None:
-    if not diag_path.parent.is_dir():
-        diag_path.parent.mkdir(parents=True, exist_ok=True)
     raw_bytes = json.dumps(data, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
     _fast_locked_write_bytes(diag_path, raw_bytes)
     try:
         st = diag_path.stat()
         key = os.path.normcase(os.path.abspath(str(diag_path)))
         with _DIAG_FAST_MEM_LOCK:
-            _DIAG_FAST_MEM_CACHE[key] = (int(st.st_mtime_ns), int(st.st_size), json.loads(raw_bytes.decode("utf-8")))
+            _DIAG_FAST_MEM_CACHE[key] = (int(st.st_mtime_ns), int(st.st_size), copy.deepcopy(data))
     except OSError:
         pass
 
@@ -7975,9 +8028,7 @@ def _spawn_async_deep_dive_regrade_task(
                         f_bx = _norm_rect_to_px_box((cent_state.get("front") or {}).get("outer_card_rect"), f_im_c) or vg.detect_physical_card_box(f_im_c)
                         b_bx = _norm_rect_to_px_box((cent_state.get("back") or {}).get("outer_card_rect"), b_im_c) or vg.detect_physical_card_box(b_im_c)
                         c_im = vg.build_corners_inspection_sheet(f_im_c, b_im_c, front_box=f_bx, back_box=b_bx)
-                        tmp_c = eff_c_path.with_name(f".{eff_c_path.name}.{os.getpid()}.{threading.get_ident()}.tmp.jpg")
-                        c_im.save(tmp_c, format="JPEG", quality=92)
-                        os.replace(str(tmp_c), str(eff_c_path))
+                        atomic_write_bytes(eff_c_path, lambda tmp_c: c_im.save(tmp_c, format="JPEG", quality=92))
                         vg.invalidate_image_caches(eff_c_path)
                     except Exception:
                         pass
@@ -8003,36 +8054,38 @@ def _spawn_async_deep_dive_regrade_task(
                         b_dir = _resolve_live_batches_root_dir() / batch_name
                         man_p = b_dir / "Batch_Inventory_Manifest.csv"
                         if man_p.is_file():
-                            fns, rws = read_manifest_csv_rows(man_p)
-                            for gk in csv_g:
-                                if gk not in fns:
-                                    fns.append(gk)
-                            if eff_c_path is not None and eff_c_path.is_file() and "Corners_File" not in fns:
-                                fns.append("Corners_File")
-                            for rr in rws:
-                                if str(rr.get("SKU") or "").strip() == sku:
-                                    for gk, gv in csv_g.items():
-                                        rr[gk] = str(gv)
-                                    if eff_c_path is not None and eff_c_path.is_file():
-                                        rr["Corners_File"] = eff_c_path.name
-                                    break
-                            write_manifest_csv_rows(man_p, fns, rws)
-                    else:
-                        inv_p = _resolve_live_inventory_csv_path()
-                        if inv_p.is_file():
-                            fns, rws, idx_m = _read_inventory_csv_fast(inv_p)
-                            r_i = idx_m.get(sku)
-                            if r_i is not None:
+                            with _batch_manifest_atomic_lock(b_dir):
+                                fns, rws = read_manifest_csv_rows(man_p)
                                 for gk in csv_g:
                                     if gk not in fns:
                                         fns.append(gk)
                                 if eff_c_path is not None and eff_c_path.is_file() and "Corners_File" not in fns:
                                     fns.append("Corners_File")
-                                for gk, gv in csv_g.items():
-                                    rws[r_i][gk] = str(gv)
-                                if eff_c_path is not None and eff_c_path.is_file():
-                                    rws[r_i]["Corners_File"] = eff_c_path.name
-                                _write_inventory_csv_fast(inv_p, fns, rws, idx_m)
+                                for rr in rws:
+                                    if str(rr.get("SKU") or "").strip() == sku:
+                                        for gk, gv in csv_g.items():
+                                            rr[gk] = str(gv)
+                                        if eff_c_path is not None and eff_c_path.is_file():
+                                            rr["Corners_File"] = eff_c_path.name
+                                        break
+                                write_manifest_csv_rows(man_p, fns, rws)
+                    else:
+                        inv_p = _resolve_live_inventory_csv_path()
+                        if inv_p.is_file():
+                            with interprocess_file_lock(inv_p.with_suffix(".csv.lock"), timeout=30.0):
+                                fns, rws, idx_m = _read_inventory_csv_fast(inv_p)
+                                r_i = idx_m.get(sku)
+                                if r_i is not None:
+                                    for gk in csv_g:
+                                        if gk not in fns:
+                                            fns.append(gk)
+                                    if eff_c_path is not None and eff_c_path.is_file() and "Corners_File" not in fns:
+                                        fns.append("Corners_File")
+                                    for gk, gv in csv_g.items():
+                                        rws[r_i][gk] = str(gv)
+                                    if eff_c_path is not None and eff_c_path.is_file():
+                                        rws[r_i]["Corners_File"] = eff_c_path.name
+                                    _write_inventory_csv_fast(inv_p, fns, rws, idx_m)
         finally:
             with _DEEP_DIVE_IDLE_COND:
                 _ACTIVE_DEEP_DIVE_THREADS.discard(threading.current_thread())
@@ -8084,7 +8137,7 @@ def fast_deep_dive_save(
     lock_key = f"{target_type}::{batch_name}::{sku_s}"
     sku_lock = _get_deep_dive_sku_lock(lock_key)
 
-    with sku_lock:
+    with sku_lock, contextlib.ExitStack() as _rmw_stack:
         b_dir: Optional[Path] = None
         man_p: Optional[Path] = None
         inv_p: Optional[Path] = None
@@ -8098,6 +8151,7 @@ def fast_deep_dive_save(
             man_p = b_dir / "Batch_Inventory_Manifest.csv"
             if not man_p.is_file():
                 return {"ok": False, "success": False, "error": f"Batch manifest not found: {batch_name}"}
+            _rmw_stack.enter_context(_batch_manifest_atomic_lock(b_dir))
             fieldnames, rows = read_manifest_csv_rows(man_p)
             r_idx = next((i for i, r in enumerate(rows) if str(r.get("SKU") or "").strip() == sku_s), None)
             if r_idx is None:
@@ -8119,6 +8173,7 @@ def fast_deep_dive_save(
             inv_p = _resolve_live_inventory_csv_path()
             if not inv_p.is_file():
                 return {"ok": False, "success": False, "error": "Inventory is empty."}
+            _rmw_stack.enter_context(interprocess_file_lock(inv_p.with_suffix(".csv.lock"), timeout=30.0))
             fieldnames, rows, idx_map = _read_inventory_csv_fast(inv_p)
             r_idx = idx_map.get(sku_s)
             if r_idx is None:
@@ -8515,6 +8570,7 @@ def fast_deep_dive_save(
         if target_type == "batch" and man_p is not None and b_dir is not None:
             write_manifest_csv_rows(man_p, fieldnames, rows)
             save_batch_items_metadata(b_dir, items_meta)
+            _rmw_stack.close()
             try:
                 from Core.global_scan_queue import sync_user_card_edits_to_queue
 
@@ -8545,8 +8601,10 @@ def fast_deep_dive_save(
             updated_card_out = hydrate_card_dict(row_d, batch_name, m_entry)
         elif inv_p is not None:
             _write_inventory_csv_fast(inv_p, fieldnames, rows, idx_map)
+            _rmw_stack.close()
             updated_card_out = dict(row_d)
         else:
+            _rmw_stack.close()
             updated_card_out = dict(row_d)
 
         # Determine whether crop / rotation / corner warp geometry actually changed -> queue async regrade

@@ -3163,15 +3163,26 @@ def deduplicate_tracked_sets_and_directory() -> dict:
             "release_status": rel_status,
         }
 
-    atomic_write_text(TRACKING_FILE, json.dumps(final_tracked, indent=2), encoding="utf-8")
+    try:
+        import Core.config as _c
+        live_base = _c.get_live_base_dir()
+        if live_base != _c._INITIAL_BASE_DIR:
+            track_file = live_base / "Cache" / "Checklists" / "tracked_sets.json"
+            track_file.parent.mkdir(parents=True, exist_ok=True)
+        else:
+            track_file = Path(TRACKING_FILE)
+    except Exception:
+        track_file = Path(TRACKING_FILE)
+    atomic_write_text(track_file, json.dumps(final_tracked, indent=2), encoding="utf-8")
 
     dir_before, dir_after, dir_removed = 0, 0, 0
-    if MASTER_DIRECTORY_FILE.exists():
+    dir_file = _resolve_live_master_directory_file()
+    if dir_file.exists():
         try:
-            raw_dir = pd.read_csv(MASTER_DIRECTORY_FILE, dtype=str, keep_default_na=False)
+            raw_dir = pd.read_csv(dir_file, dtype=str, keep_default_na=False)
             dir_before = len(raw_dir)
             clean_dir, dir_removed = _normalize_and_deduplicate_directory_df(raw_dir)
-            clean_dir.to_csv(MASTER_DIRECTORY_FILE, index=False, encoding="utf-8-sig")
+            clean_dir.to_csv(dir_file, index=False, encoding="utf-8-sig")
             dir_after = len(clean_dir)
         except Exception:
             pass
@@ -3468,6 +3479,20 @@ def _parse_tcdb_viewall_page(html: str, sport: str, year_str: str) -> list[dict]
     return records
 
 
+def _resolve_live_master_directory_file() -> Path:
+    """Resolves `TCDB_Set_Directory.csv` dynamically against `CARDS_BASE_DIR` / `Core.config.BASE_DIR`."""
+    try:
+        import Core.config as _c
+        live_base = _c.get_live_base_dir()
+        if live_base != _c._INITIAL_BASE_DIR or (live_base / "Data" / "Checklists_and_Resources").exists():
+            cand = live_base / "Data" / "Checklists_and_Resources" / "TCDB_Set_Directory.csv"
+            cand.parent.mkdir(parents=True, exist_ok=True)
+            return cand
+    except Exception:
+        pass
+    return Path(MASTER_DIRECTORY_FILE)
+
+
 def repair_tcdb_set_directory(fetch_missing_image_pct: bool = False, max_live_fetches: int = 120) -> dict:
     """
     Repairs `TCDB_Set_Directory.csv` with full verbose step-by-step logging:
@@ -3478,12 +3503,13 @@ def repair_tcdb_set_directory(fetch_missing_image_pct: bool = False, max_live_fe
     """
     ensure_directories()
     t0 = time.time()
-    log_msg(f"🔧 Loading TCDB Set Directory from {MASTER_DIRECTORY_FILE}...")
-    raw_df = pd.read_csv(MASTER_DIRECTORY_FILE, dtype=str, keep_default_na=False) if MASTER_DIRECTORY_FILE.exists() else load_tcdb_master_directory()
+    dir_file = _resolve_live_master_directory_file()
+    log_msg(f"🔧 Loading TCDB Set Directory from {dir_file}...")
+    raw_df = pd.read_csv(dir_file, dtype=str, keep_default_na=False) if dir_file.exists() else load_tcdb_master_directory()
     before_cnt = len(raw_df)
     log_msg(f"[1/2] Inspecting & normalizing {before_cnt:,} directory rows (Manufacturers, Categories, Uniform Names & Local Img %)...")
     clean_df, dup_rm = _normalize_and_deduplicate_directory_df(raw_df)
-    clean_df.to_csv(MASTER_DIRECTORY_FILE, index=False, encoding="utf-8-sig")
+    clean_df.to_csv(dir_file, index=False, encoding="utf-8-sig")
 
     live_updated = 0
     if fetch_missing_image_pct and not clean_df.empty:

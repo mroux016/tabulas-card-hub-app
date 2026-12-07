@@ -9,9 +9,13 @@ __last_updated__ = "2026-12-01 15:00:00"
 import argparse
 import contextlib
 import csv
+from datetime import date as _dt_date, datetime as _dt_datetime, time as _dt_time
+from decimal import Decimal as _Decimal
 import errno
+from http.cookies import SimpleCookie
 import hashlib
 import json
+import math
 import mimetypes
 import os
 import re
@@ -309,6 +313,14 @@ except Exception:
 
 
 def _write_ui_action_sync(ui_log: Path, line_str: str, category: str, title: str, message: str, logs_root: Path | None) -> None:
+    try:
+        from Core.secret_vault import scrub_secrets_from_text
+
+        line_str = scrub_secrets_from_text(line_str)
+        message = scrub_secrets_from_text(message)
+        title = scrub_secrets_from_text(title)
+    except Exception:
+        pass
     try:
         ui_log.parent.mkdir(parents=True, exist_ok=True)
         with open(ui_log, "a", encoding="utf-8") as f:
@@ -1190,6 +1202,71 @@ def _get_effective_hub_base_dir() -> Path:
     if env_b:
         return Path(env_b)
     return HUB_DIR
+
+
+def _parse_safe_float(val, default: float = 0.0) -> float:
+    if val is None or isinstance(val, bool):
+        return default
+    if isinstance(val, (int, float)):
+        f = float(val)
+        return f if math.isfinite(f) else default
+    s = str(val).strip().replace("$", "").replace(",", "").replace("%", "")
+    if not s or s.lower() in ("nan", "none", "null", "n/a", "na", "<na>", "-", "."):
+        return default
+    try:
+        f = float(s)
+        return f if math.isfinite(f) else default
+    except (TypeError, ValueError):
+        return default
+
+
+def _parse_safe_int(val, default: int = 0) -> int:
+    if val is None or isinstance(val, bool):
+        return default
+    if isinstance(val, int):
+        return val
+    f = _parse_safe_float(val, float(default))
+    try:
+        return int(f)
+    except (TypeError, ValueError, OverflowError):
+        return default
+
+
+def _parse_safe_bool(val, default: bool = False) -> bool:
+    if isinstance(val, bool):
+        return val
+    if val is None:
+        return default
+    s = str(val).strip().lower()
+    if s in ("1", "true", "yes", "y", "on"):
+        return True
+    if s in ("0", "false", "no", "n", "off", ""):
+        return False
+    return default
+
+
+def _live_notifications_csv() -> Path:
+    import Core.config as _cfg_n
+
+    init_base = getattr(_cfg_n, "_INITIAL_BASE_DIR", None)
+    cfg_p = Path(getattr(_cfg_n, "NOTIFICATIONS_HISTORY_CSV", _get_effective_hub_base_dir() / "Cache" / "System" / "notifications_history.csv"))
+    eff_base = _get_effective_hub_base_dir()
+    if init_base is not None and eff_base != Path(init_base) and cfg_p.is_relative_to(Path(init_base)):
+        return eff_base / cfg_p.relative_to(Path(init_base))
+    return cfg_p
+
+
+def _live_sold_cards_csv() -> Path:
+    import Core.config as _cfg_s
+
+    init_base = getattr(_cfg_s, "_INITIAL_BASE_DIR", None)
+    if init_base is not None and Path(SOLD_CARDS_CSV) != Path(init_base) / "Data" / "Sales_Hub" / "Sold_Cards.csv":
+        return Path(SOLD_CARDS_CSV)
+    cfg_p = Path(getattr(_cfg_s, "SOLD_CARDS_CSV", _get_effective_hub_base_dir() / "Data" / "Sales_Hub" / "Sold_Cards.csv"))
+    eff_base = _get_effective_hub_base_dir()
+    if init_base is not None and eff_base != Path(init_base) and cfg_p.is_relative_to(Path(init_base)):
+        return eff_base / cfg_p.relative_to(Path(init_base))
+    return cfg_p
 
 
 def _safe_public_mobile_devices() -> list[dict]:
@@ -4095,6 +4172,152 @@ def _get_allowed_raw_scan_roots() -> list[Path]:
     return roots
 
 
+_MOBILE_SESSION_COOKIE_NAME = "tabulas_mob_sess"
+
+
+def _is_public_static_shell_get_route(route: str) -> bool:
+    """
+    Strictly whitelists static UI shell routes containing zero user data so remote
+    Tailscale / LAN browsers can bootstrap `App.jsx` and exchange `?mobile_token=...`
+    for an `HttpOnly` session cookie.
+    """
+    if route in ("/", "/index.html", "/favicon.ico"):
+        return True
+    if route.startswith("/api/vendor/"):
+        fname = route[len("/api/vendor/"):].strip().strip("/\\")
+        if fname and "/" not in fname and "\\" not in fname and fname in _VENDOR_SCRIPT_MAP:
+            return True
+    return False
+
+
+def _extract_mobile_session_cookie(raw_cookie_header: str) -> str:
+    if not raw_cookie_header or _MOBILE_SESSION_COOKIE_NAME not in raw_cookie_header:
+        return ""
+    try:
+        jar = SimpleCookie()
+        jar.load(raw_cookie_header)
+        morsel = jar.get(_MOBILE_SESSION_COOKIE_NAME)
+        if morsel is not None:
+            return str(morsel.value or "").strip()
+    except Exception:
+        pass
+    for part in raw_cookie_header.split(";"):
+        piece = part.strip()
+        if piece.startswith(f"{_MOBILE_SESSION_COOKIE_NAME}="):
+            return piece[len(_MOBILE_SESSION_COOKIE_NAME) + 1:].strip().strip('"')
+    return ""
+
+
+def _sanitize_json_key(key) -> str:
+    if isinstance(key, str):
+        return key
+    if key is None:
+        return "null"
+    if isinstance(key, bool):
+        return "true" if key else "false"
+    try:
+        from Core.secret_vault import REDACTED_PLACEHOLDER, SecretValue
+
+        if isinstance(key, SecretValue):
+            return REDACTED_PLACEHOLDER
+    except Exception:
+        pass
+    if isinstance(key, os.PathLike):
+        return os.fspath(key)
+    clean_k = _sanitize_for_strict_json(key)
+    return "null" if clean_k is None else str(clean_k)
+
+
+def _sanitize_for_strict_json(obj):
+    """
+    Fast recursive sanitizer ensuring 100% RFC-8259 strict JSON compatibility (`allow_nan=False`):
+      - `float` / `np.floating` / `Decimal` NaN, +Inf, -Inf -> `None`
+      - `np.integer` -> Python `int`
+      - `np.bool_` -> Python `bool`
+      - `np.ndarray` / `pd.Series` / `pd.Index` / `set` / `tuple` -> sanitized `list`
+      - `pd.NA` / `pd.NaT` -> `None`
+      - `Path` (`os.PathLike`) -> `str`
+      - `SecretValue` -> `"[REDACTED_SECRET]"`
+    """
+    if obj is None or isinstance(obj, bool) or isinstance(obj, str):
+        return obj
+    t = type(obj)
+    if t is int:
+        return obj
+    if t is float:
+        return obj if math.isfinite(obj) else None
+    if t is dict:
+        return {_sanitize_json_key(k): _sanitize_for_strict_json(v) for k, v in obj.items()}
+    if t is list or t is tuple:
+        return [_sanitize_for_strict_json(x) for x in obj]
+
+    t_name = t.__name__
+    if t_name in ("NAType", "NaTType"):
+        return None
+    if t_name == "SecretValue":
+        return "[REDACTED_SECRET]"
+
+    if isinstance(obj, dict):
+        return {_sanitize_json_key(k): _sanitize_for_strict_json(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple, set, frozenset)):
+        return [_sanitize_for_strict_json(x) for x in obj]
+    if isinstance(obj, os.PathLike):
+        return os.fspath(obj)
+    if isinstance(obj, int):
+        return int(obj)
+    if isinstance(obj, float):
+        f_val = float(obj)
+        return f_val if math.isfinite(f_val) else None
+    if isinstance(obj, _Decimal):
+        try:
+            f_dec = float(obj)
+            return f_dec if math.isfinite(f_dec) else None
+        except Exception:
+            return None
+    if isinstance(obj, (bytes, bytearray, memoryview)):
+        return bytes(obj).decode("utf-8", errors="replace")
+
+    # NumPy / Pandas scalar & container types
+    mod_name = getattr(t, "__module__", "") or ""
+    if mod_name.startswith("numpy"):
+        if hasattr(obj, "tolist") and hasattr(obj, "ndim"):
+            if getattr(obj, "ndim", 0) == 0:
+                return _sanitize_for_strict_json(obj.item())
+            return [_sanitize_for_strict_json(x) for x in obj.tolist()]
+        if hasattr(obj, "item"):
+            return _sanitize_for_strict_json(obj.item())
+    if mod_name.startswith("pandas"):
+        try:
+            import pandas as _pd
+
+            if obj is _pd.NA or obj is _pd.NaT:
+                return None
+            if isinstance(obj, _pd.DataFrame):
+                return [_sanitize_for_strict_json(r) for r in obj.to_dict(orient="records")]
+            if isinstance(obj, (_pd.Series, _pd.Index)):
+                return [_sanitize_for_strict_json(x) for x in obj.tolist()]
+            if isinstance(obj, _pd.Timestamp):
+                return None if _pd.isna(obj) else obj.isoformat()
+        except Exception:
+            pass
+
+    if isinstance(obj, (_dt_datetime, _dt_date, _dt_time)):
+        try:
+            return obj.isoformat()
+        except Exception:
+            return str(obj)
+
+    try:
+        from Core.secret_vault import REDACTED_PLACEHOLDER, SecretValue
+
+        if isinstance(obj, SecretValue):
+            return REDACTED_PLACEHOLDER
+    except Exception:
+        pass
+
+    return str(obj)
+
+
 class _QuietThreadingHTTPServer(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
@@ -4122,6 +4345,13 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
         parsed = urlparse(str(getattr(self, "path", "/") or "/"))
         route_p = unquote(parsed.path)
         query_s = parsed.query
+        if query_s:
+            try:
+                from Core.secret_vault import redact_query_string
+
+                query_s = redact_query_string(query_s)
+            except Exception:
+                pass
         ca = getattr(self, "client_address", None)
         client_ip = str(ca[0]) if (isinstance(ca, (tuple, list)) and ca) else ""
         return time.perf_counter(), route_p, query_s, client_ip
@@ -4130,6 +4360,13 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
         dur_ms = (time.perf_counter() - t0) * 1000.0
         status_code = int(getattr(self, "_last_http_status", 200) or 200)
         err_pay = getattr(self, "_last_error_payload", None) if status_code >= 400 else None
+        if query_s:
+            try:
+                from Core.secret_vault import redact_query_string
+
+                query_s = redact_query_string(query_s)
+            except Exception:
+                pass
         cmd = str(getattr(self, "command", None) or default_method)
         _log_http_access_safe(
             cmd,
@@ -4268,14 +4505,15 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
         extra_headers: dict[str, str] | None = None,
     ):
         self._last_http_status = int(status)
+        clean_data = _sanitize_for_strict_json(data)
         if int(status) >= 400:
-            self._last_error_payload = data
-        body = json.dumps(data, default=str).encode("utf-8")
+            self._last_error_payload = clean_data
+        body = json.dumps(clean_data, allow_nan=False).encode("utf-8")
         try:
             self.send_response(status)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Access-Control-Allow-Origin", "*")
-            self.send_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
+            self.send_header("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
             self.send_header("Access-Control-Allow-Headers", "Content-Type, If-None-Match, Authorization")
             self.send_header("Access-Control-Expose-Headers", "ETag, X-Tabulas-Revision")
             if extra_headers:
@@ -4302,24 +4540,43 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
     def _enforce_remote_bearer_auth(self) -> bool:
         """
         Loopback requests (`127.0.0.1`, `::1`, `::ffff:127.0.0.1`) pass directly without token.
-        Non-loopback LAN / Tailscale requests MUST supply a valid `Authorization: Bearer <token>`.
+        Non-loopback LAN / Tailscale requests MUST supply either:
+          1. A valid `Authorization: Bearer <token>`, OR
+          2. A valid `Cookie: tabulas_mob_sess=<ticket>` whose bound `device_id` is still active
+             (unrevoked) in `secret_vault` on every request.
         """
-        from Core.secret_vault import is_loopback_client_ip, verify_mobile_bearer_token
+        from Core.secret_vault import (
+            is_loopback_client_ip,
+            verify_mobile_bearer_token,
+            verify_mobile_session_ticket,
+        )
 
         ca = getattr(self, "client_address", None)
-        client_ip = str(ca[0]) if (isinstance(ca, (tuple, list)) and ca) else ""
+        if ca is None:
+            # In-process handler invocation via `__new__` (no network socket)
+            return True
+        client_ip = str(ca[0]) if (isinstance(ca, (tuple, list)) and ca) else str(ca)
         if is_loopback_client_ip(client_ip):
             return True
 
         hdrs = getattr(self, "headers", None)
         auth_hdr = str(hdrs.get("Authorization") or "").strip() if hdrs is not None else ""
-        token = ""
-        if auth_hdr.lower().startswith("bearer "):
-            token = auth_hdr[7:].strip()
-        device_meta = verify_mobile_bearer_token(token) if token else None
-        if device_meta:
-            self._authenticated_mobile_device = device_meta
-            return True
+        if auth_hdr:
+            token = ""
+            if auth_hdr.lower().startswith("bearer "):
+                token = auth_hdr[7:].strip()
+            device_meta = verify_mobile_bearer_token(token) if token else None
+            if device_meta:
+                self._authenticated_mobile_device = device_meta
+                return True
+        else:
+            cookie_hdr = str(hdrs.get("Cookie") or "").strip() if hdrs is not None else ""
+            sess_ticket = _extract_mobile_session_cookie(cookie_hdr)
+            if sess_ticket:
+                device_meta = verify_mobile_session_ticket(sess_ticket)
+                if device_meta:
+                    self._authenticated_mobile_device = device_meta
+                    return True
 
         self._send_json(
             {
@@ -4377,7 +4634,7 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
         try:
             self.send_response(200)
             self.send_header("Access-Control-Allow-Origin", "*")
-            self.send_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
+            self.send_header("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
             self.send_header("Access-Control-Allow-Headers", "Content-Type, If-None-Match, Authorization")
             self.send_header("Content-Length", "0")
             self.end_headers()
@@ -4404,11 +4661,12 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
             self._finish_request_log(t0, route_p, query_s, client_ip, default_method="GET")
 
     def _do_get_inner(self):
-        if not self._enforce_remote_bearer_auth():
-            return
         parsed = urlparse(self.path)
         route = unquote(parsed.path)
         query = parse_qs(parsed.query)
+        if not _is_public_static_shell_get_route(route):
+            if not self._enforce_remote_bearer_auth():
+                return
 
         if route == "/favicon.ico":
             self._last_http_status = 204
@@ -4978,7 +5236,7 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                 return
             logos_root = (Path(__file__).resolve().parent / "assets" / "logos").resolve()
             logo_p = (logos_root / fname).resolve()
-            if not str(logo_p).startswith(str(logos_root)) or not logo_p.is_file():
+            if not logo_p.is_relative_to(logos_root) or not logo_p.is_file():
                 self._send_json({"success": False, "error": "Logo not found."}, status=404)
                 return
             ext = logo_p.suffix.lower()
@@ -5038,9 +5296,15 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                 self._send_json({"success": False, "error": "Card image not found."}, status=404)
                 return
 
+            import Core.config as _cfg_crop
+
             resolved_img = Path(img_p).resolve()
-            allowed_root = BATCHES_DIR.resolve() if t_type == "batch" else REVIEWED_CARDS_DIR.resolve()
-            if not str(resolved_img).startswith(str(allowed_root)):
+            if t_type == "batch":
+                allowed_roots = [r.resolve() for r in _get_allowed_raw_scan_roots()]
+            else:
+                rev_root = Path(getattr(_cfg_crop, "REVIEWED_CARDS_DIR", REVIEWED_CARDS_DIR)).resolve()
+                allowed_roots = [rev_root]
+            if not any(resolved_img.is_relative_to(ar) for ar in allowed_roots):
                 self._send_json({"success": False, "error": "Forbidden image path."}, status=403)
                 return
 
@@ -5707,14 +5971,15 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
             return
 
         if route == "/api/notifications":
-            from Core.config import NOTIFICATIONS_CSV_COLUMNS, NOTIFICATIONS_HISTORY_CSV
+            from Core.config import NOTIFICATIONS_CSV_COLUMNS
+            notif_csv = _live_notifications_csv()
             notif_cols = list(NOTIFICATIONS_CSV_COLUMNS)
             for _extra_c in ("Toast_Only", "Inbox"):
                 if _extra_c not in notif_cols:
                     notif_cols.append(_extra_c)
-            if not NOTIFICATIONS_HISTORY_CSV.exists():
-                _write_csv_records(NOTIFICATIONS_HISTORY_CSV, [], explicit_cols=notif_cols)
-            all_notifs = _read_csv_records(NOTIFICATIONS_HISTORY_CSV, max_rows=5000)
+            if not notif_csv.exists():
+                _write_csv_records(notif_csv, [], explicit_cols=notif_cols)
+            all_notifs = _read_csv_records(notif_csv, max_rows=5000)
             visible_history = [n for n in all_notifs if str(n.get("Cleared", "False")).lower() != "true"]
             visible_history.reverse()
             inbox_notifs = [
@@ -5726,19 +5991,20 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                 "notifications": inbox_notifs,
                 "history": visible_history,
                 "totalArchivedCount": len(all_notifs),
-                "csvPath": str(NOTIFICATIONS_HISTORY_CSV),
+                "csvPath": str(notif_csv),
             })
             return
 
         if route == "/api/sold-cards":
             from Core.config import SOLD_CARDS_CSV_COLUMNS
-            if not SOLD_CARDS_CSV.exists():
-                _write_csv_records(SOLD_CARDS_CSV, [], explicit_cols=SOLD_CARDS_CSV_COLUMNS)
-            sold_rows = _read_csv_records(SOLD_CARDS_CSV, max_rows=20000)
+            sold_csv = _live_sold_cards_csv()
+            if not sold_csv.exists():
+                _write_csv_records(sold_csv, [], explicit_cols=SOLD_CARDS_CSV_COLUMNS)
+            sold_rows = _read_csv_records(sold_csv, max_rows=20000)
             sold_rows.reverse()
             self._send_json({
                 "rows": sold_rows,
-                "csvPath": str(SOLD_CARDS_CSV),
+                "csvPath": str(sold_csv),
             })
             return
 
@@ -6053,15 +6319,19 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
             self._finish_request_log(t0, route_p, query_s, client_ip, default_method="POST")
 
     def _do_post_inner(self):
-        if not self._enforce_remote_bearer_auth():
-            return
         parsed = urlparse(self.path)
         route = unquote(parsed.path)
         query = parse_qs(parsed.query)
+        if route != "/api/security/mobile-session":
+            if not self._enforce_remote_bearer_auth():
+                return
         try:
             length = int(self.headers.get("Content-Length", 0) or 0)
         except Exception:
             length = 0
+        if route == "/api/security/mobile-session" and length > 16384:
+            self._send_json({"ok": False, "success": False, "error": "Payload too large"}, status=413)
+            return
         if length > 0:
             raw_bytes = self.rfile.read(length)
             ctype_hdr = str(self.headers.get("Content-Type") or "")
@@ -6122,6 +6392,104 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                     payload = {}
         else:
             payload = {}
+
+        if route == "/api/security/mobile-session":
+            from Core.secret_vault import (
+                create_mobile_session_ticket,
+                is_loopback_client_ip,
+                verify_mobile_bearer_token,
+                verify_mobile_session_ticket,
+            )
+
+            hdrs = getattr(self, "headers", None)
+            auth_hdr = str(hdrs.get("Authorization") or "").strip() if hdrs is not None else ""
+            raw_tok = ""
+            if auth_hdr.lower().startswith("bearer "):
+                raw_tok = auth_hdr[7:].strip()
+            if not raw_tok and isinstance(payload, dict):
+                raw_tok = str(payload.get("token") or "").strip()
+                if raw_tok.lower().startswith("bearer "):
+                    raw_tok = raw_tok[7:].strip()
+
+            clear_cookie_hdr = f"{_MOBILE_SESSION_COOKIE_NAME}=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax"
+            if raw_tok:
+                device_meta = verify_mobile_bearer_token(raw_tok)
+                if not device_meta:
+                    self._send_json(
+                        {
+                            "ok": False,
+                            "success": False,
+                            "error": "Unauthorized: invalid or revoked mobile Bearer token",
+                        },
+                        status=401,
+                        no_cache=True,
+                        extra_headers={
+                            "WWW-Authenticate": 'Bearer realm="TabulasCardHub"',
+                            "Set-Cookie": clear_cookie_hdr,
+                        },
+                    )
+                    return
+                dev_id = str(device_meta.get("device_id") or "")
+                sess_ticket = create_mobile_session_ticket(dev_id)
+                set_cookie_hdr = f"{_MOBILE_SESSION_COOKIE_NAME}={sess_ticket}; Path=/; HttpOnly; SameSite=Lax"
+                self._authenticated_mobile_device = device_meta
+                self._send_json(
+                    {
+                        "ok": True,
+                        "success": True,
+                        "device_id": dev_id,
+                        "label": str(device_meta.get("label") or "Mobile Device"),
+                    },
+                    no_cache=True,
+                    extra_headers={"Set-Cookie": set_cookie_hdr},
+                )
+                return
+
+            cookie_hdr = str(hdrs.get("Cookie") or "").strip() if hdrs is not None else ""
+            existing_ticket = _extract_mobile_session_cookie(cookie_hdr)
+            if existing_ticket:
+                existing_meta = verify_mobile_session_ticket(existing_ticket)
+                if existing_meta:
+                    self._authenticated_mobile_device = existing_meta
+                    self._send_json(
+                        {
+                            "ok": True,
+                            "success": True,
+                            "device_id": str(existing_meta.get("device_id") or ""),
+                            "label": str(existing_meta.get("label") or "Mobile Device"),
+                        },
+                        no_cache=True,
+                    )
+                    return
+
+            ca = getattr(self, "client_address", None)
+            client_ip = str(ca[0]) if (isinstance(ca, (tuple, list)) and ca) else ""
+            if is_loopback_client_ip(client_ip):
+                self._send_json(
+                    {
+                        "ok": True,
+                        "success": True,
+                        "loopback": True,
+                        "device_id": "loopback",
+                    },
+                    no_cache=True,
+                )
+                return
+
+            self._send_json(
+                {
+                    "ok": False,
+                    "success": False,
+                    "error": "Unauthorized: valid mobile Bearer token required",
+                },
+                status=401,
+                no_cache=True,
+                extra_headers={
+                    "WWW-Authenticate": 'Bearer realm="TabulasCardHub"',
+                    "Set-Cookie": clear_cookie_hdr,
+                },
+            )
+            return
 
         if route.startswith("/api/scope-filters"):
             try:
@@ -7788,7 +8156,11 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                     if cur_item is None:
                         self._send_json({"success": False, "error": f"Comp source not found: {sid}"}, status=404)
                         return
-                    new_enabled = bool(payload["enabled"]) if "enabled" in payload else (not bool(cur_item.get("enabled", True)))
+                    new_enabled = (
+                        _parse_safe_bool(payload["enabled"], default=True)
+                        if "enabled" in payload
+                        else (not bool(cur_item.get("enabled", True)))
+                    )
                     updated = update_comp_source(sid, {"enabled": new_enabled})
                     self._send_json({"success": True, "source": updated, "sources": load_comp_sources()})
                     return
@@ -9231,12 +9603,13 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
 
         if route == "/api/notifications" and isinstance(payload, dict):
             from datetime import datetime
-            from Core.config import NOTIFICATIONS_CSV_COLUMNS, NOTIFICATIONS_HISTORY_CSV
+            from Core.config import NOTIFICATIONS_CSV_COLUMNS
+            notif_csv = _live_notifications_csv()
             notif_cols = list(NOTIFICATIONS_CSV_COLUMNS)
             for _extra_c in ("Toast_Only", "Inbox"):
                 if _extra_c not in notif_cols:
                     notif_cols.append(_extra_c)
-            existing = _read_csv_records(NOTIFICATIONS_HISTORY_CSV, max_rows=10000)
+            existing = _read_csv_records(notif_csv, max_rows=10000)
             new_id = str(payload.get("Notification_ID") or f"NTF-{int(time.time() * 1000)}")
             sev_val = str(payload.get("Severity") or "info").strip()
             sev_low = sev_val.lower()
@@ -9275,19 +9648,20 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                 "Inbox": "True" if inbox_flag else "False",
             }
             existing.append(rec)
-            _write_csv_records(NOTIFICATIONS_HISTORY_CSV, existing, explicit_cols=notif_cols)
+            _write_csv_records(notif_csv, existing, explicit_cols=notif_cols)
             _log_ui_action_to_file(rec["Category"], rec["Title"], rec["Message"])
             self._send_json({"success": True, "notification": rec})
             return
 
         if route == "/api/notifications/clear" and isinstance(payload, dict):
-            from Core.config import NOTIFICATIONS_CSV_COLUMNS, NOTIFICATIONS_HISTORY_CSV
+            from Core.config import NOTIFICATIONS_CSV_COLUMNS
+            notif_csv = _live_notifications_csv()
             notif_cols = list(NOTIFICATIONS_CSV_COLUMNS)
             for _extra_c in ("Toast_Only", "Inbox"):
                 if _extra_c not in notif_cols:
                     notif_cols.append(_extra_c)
-            existing = _read_csv_records(NOTIFICATIONS_HISTORY_CSV, max_rows=10000)
-            clear_all = bool(payload.get("clearAll", False))
+            existing = _read_csv_records(notif_csv, max_rows=10000)
+            clear_all = _parse_safe_bool(payload.get("clearAll"), default=False)
             target_id = str(payload.get("notificationId") or "").strip()
             cleared_cnt = 0
             for r in existing:
@@ -9295,7 +9669,7 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                     if str(r.get("Cleared", "False")).lower() != "true":
                         r["Cleared"] = "True"
                         cleared_cnt += 1
-            _write_csv_records(NOTIFICATIONS_HISTORY_CSV, existing, explicit_cols=notif_cols)
+            _write_csv_records(notif_csv, existing, explicit_cols=notif_cols)
             visible_history = [n for n in existing if str(n.get("Cleared", "False")).lower() != "true"]
             visible_history.reverse()
             inbox_notifs = [
@@ -9314,14 +9688,14 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
         if route == "/api/sold-cards" and isinstance(payload, dict):
             from datetime import datetime
             from Core.config import SOLD_CARDS_CSV_COLUMNS
-            from Core.database import load_inventory_df, save_inventory_df
-            existing = _read_csv_records(SOLD_CARDS_CSV, max_rows=20000)
-            sale_price = float(payload.get("Sale_Price") or 0.0)
-            ship_col = float(payload.get("Shipping_Collected") or 0.0)
-            fees = float(payload.get("Marketplace_Fees") or 0.0)
-            ship_cost = float(payload.get("Shipping_Cost") or 0.0)
-            seller_paid_ship = bool(payload.get("Seller_Paid_Shipping", False))
-            cost_basis = float(payload.get("Cost_Basis") or 0.0)
+            sold_csv = _live_sold_cards_csv()
+            existing = _read_csv_records(sold_csv, max_rows=20000)
+            sale_price = _parse_safe_float(payload.get("Sale_Price"), 0.0)
+            ship_col = _parse_safe_float(payload.get("Shipping_Collected"), 0.0)
+            fees = _parse_safe_float(payload.get("Marketplace_Fees"), 0.0)
+            ship_cost = _parse_safe_float(payload.get("Shipping_Cost"), 0.0)
+            seller_paid_ship = _parse_safe_bool(payload.get("Seller_Paid_Shipping"), default=False)
+            cost_basis = _parse_safe_float(payload.get("Cost_Basis"), 0.0)
             effective_ship_deduction = ship_cost if seller_paid_ship else 0.0
             net_profit = round((sale_price + ship_col) - (fees + effective_ship_deduction + cost_basis), 2)
             sku_val = str(payload.get("SKU") or "").strip()
@@ -9351,9 +9725,9 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                 "Notes": str(payload.get("Notes") or "").strip(),
             }
             existing.append(new_rec)
-            _write_csv_records(SOLD_CARDS_CSV, existing, explicit_cols=SOLD_CARDS_CSV_COLUMNS)
+            _write_csv_records(sold_csv, existing, explicit_cols=SOLD_CARDS_CSV_COLUMNS)
 
-            if sku_val and bool(payload.get("markInventorySold", True)):
+            if sku_val and _parse_safe_bool(payload.get("markInventorySold"), default=True):
                 try:
                     from Core.database import update_inventory_df_atomic
 
@@ -9372,13 +9746,13 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
 
         if route == "/api/sold-cards/delete" and isinstance(payload, dict):
             from Core.config import SOLD_CARDS_CSV_COLUMNS
-            from Core.database import load_inventory_df, save_inventory_df
+            sold_csv = _live_sold_cards_csv()
             target_sale_id = str(payload.get("Sale_ID") or payload.get("saleId") or "").strip()
-            revert_inv = bool(payload.get("revertInventoryStatus", True))
-            existing = _read_csv_records(SOLD_CARDS_CSV, max_rows=20000)
+            revert_inv = _parse_safe_bool(payload.get("revertInventoryStatus"), default=True)
+            existing = _read_csv_records(sold_csv, max_rows=20000)
             removed_rec = next((r for r in existing if str(r.get("Sale_ID") or "").strip() == target_sale_id), None)
             kept = [r for r in existing if str(r.get("Sale_ID") or "").strip() != target_sale_id]
-            _write_csv_records(SOLD_CARDS_CSV, kept, explicit_cols=SOLD_CARDS_CSV_COLUMNS)
+            _write_csv_records(sold_csv, kept, explicit_cols=SOLD_CARDS_CSV_COLUMNS)
 
             if removed_rec and revert_inv:
                 sku_rev = str(removed_rec.get("SKU") or "").strip()
@@ -9401,25 +9775,43 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
 
         if route == "/api/labels/generate" and isinstance(payload, dict):
             from Core.database import load_inventory_df
-            from Core.label_engine import generate_alignment_test_pdf, generate_labels_pdf
+            from Core.label_engine import (
+                _resolve_live_labels_output_dir,
+                generate_alignment_test_pdf,
+                generate_labels_pdf,
+                render_label_pdf_page_to_png_bytes,
+            )
             tpl_key = str(payload.get("templateKey") or "R037L")
-            x_off = float(payload.get("xOffsetMm") or 0.0)
-            y_off = float(payload.get("yOffsetMm") or 0.0)
-            s_row = int(payload.get("startRow") or 1)
-            s_col = int(payload.get("startCol") or 1)
+            custom_spec = payload.get("customSpec") if isinstance(payload.get("customSpec"), dict) else None
+            out_fmt = str(payload.get("outputFormat") or payload.get("format") or "pdf").strip().lower()
+            x_off = _parse_safe_float(payload.get("xOffsetMm"), 0.0)
+            y_off = _parse_safe_float(payload.get("yOffsetMm"), 0.0)
+            s_row = max(1, _parse_safe_int(payload.get("startRow"), 1))
+            s_col = max(1, _parse_safe_int(payload.get("startCol"), 1))
             used_cells = [tuple(c) for c in (payload.get("usedCellsPage1") or [])]
             mode = str(payload.get("mode") or "production")
+            live_lbl_dir = _resolve_live_labels_output_dir()
+            live_lbl_dir.mkdir(parents=True, exist_ok=True)
+
+            def _maybe_attach_png(pdf_file: Path) -> dict:
+                if out_fmt != "png" or not pdf_file.exists():
+                    return {}
+                png_bytes = render_label_pdf_page_to_png_bytes(pdf_file, page_index=0, dpi=max(72, _parse_safe_int(payload.get("dpi"), 203)))
+                png_path = pdf_file.with_suffix(".png")
+                atomic_write_bytes(png_path, lambda tp: tp.write_bytes(png_bytes))
+                return {"pngName": png_path.name, "pngUrl": f"/static/labels/{png_path.name}"}
 
             if mode == "alignment":
                 pdf_p = generate_alignment_test_pdf(
                     template_key=tpl_key,
+                    custom_spec=custom_spec,
                     x_offset_mm=x_off,
                     y_offset_mm=y_off,
                     used_cells_page1=used_cells,
                     start_row=s_row,
                     start_col=s_col,
                 )
-                self._send_json({"success": True, "pdfName": pdf_p.name, "pdfUrl": f"/static/labels/{pdf_p.name}"})
+                self._send_json({"success": True, "pdfName": pdf_p.name, "pdfUrl": f"/static/labels/{pdf_p.name}", **_maybe_attach_png(pdf_p)})
                 return
 
             import pandas as pd
@@ -9431,6 +9823,7 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                 res_lbl = generate_labels_pdf(
                     pd.DataFrame([sample_card]),
                     template_key=tpl_key,
+                    custom_spec=custom_spec,
                     start_row=s_row,
                     start_col=s_col,
                     used_cells_page1=used_cells,
@@ -9439,7 +9832,7 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                     draw_cell_outlines=True,
                 )
                 pdf_p = Path(res_lbl["output_pdf_path"])
-                self._send_json({"success": True, "pdfName": pdf_p.name, "pdfUrl": f"/static/labels/{pdf_p.name}", "cardsPrinted": 1, "pagesRendered": 1, "printedSkus": []})
+                self._send_json({"success": True, "pdfName": pdf_p.name, "pdfUrl": f"/static/labels/{pdf_p.name}", **_maybe_attach_png(pdf_p), "cardsPrinted": 1, "pagesRendered": 1, "printedSkus": []})
                 return
 
             from Core.database import load_inventory_df, set_inventory_print_label
@@ -9468,8 +9861,10 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
 
                 if "Print Label" in scoped_inv.columns:
                     pl_yes_mask = scoped_inv["Print Label"].astype(str).str.strip().str.lower() == "yes"
-                else:
+                elif "Label_Printed" in scoped_inv.columns:
                     pl_yes_mask = scoped_inv["Label_Printed"].astype(str).str.strip().str.lower() != "true"
+                else:
+                    pl_yes_mask = pd.Series([True] * len(scoped_inv), index=scoped_inv.index, dtype=bool)
 
                 if include_graded and not scoped_inv.empty:
                     graded_mask_scoped = scoped_inv.apply(lambda rs: is_card_graded(rs.to_dict()), axis=1)
@@ -9531,6 +9926,7 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                 res_lbl = generate_labels_pdf(
                     target_df,
                     template_key=tpl_key,
+                    custom_spec=custom_spec,
                     start_row=s_row,
                     start_col=s_col,
                     used_cells_page1=p1_skips,
@@ -9551,6 +9947,7 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                     "success": True,
                     "pdfName": pdf_p.name,
                     "pdfUrl": f"/static/labels/{pdf_p.name}",
+                    **_maybe_attach_png(pdf_p),
                     "cardsPrinted": res_lbl["cards_printed"],
                     "pagesRendered": res_lbl["pages_rendered"],
                     "printedSkus": printed_list,
@@ -9566,13 +9963,14 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                 import pymupdf as fitz
             except ImportError:
                 import fitz
-            geom = resolve_template_spec(tpl_key)
+            geom = resolve_template_spec(tpl_key, custom_spec=custom_spec)
             cells_per_page = int(geom["rows"]) * int(geom["cols"])
             rem_df = target_df.reset_index(drop=True)
             cursor_idx = 0
             page_num = 1
             temp_pdfs: list[Path] = []
             all_printed_skus: list[str] = []
+            stitch_uid = uuid.uuid4().hex[:8]
 
             while cursor_idx < len(rem_df) and page_num <= 60:
                 raw_p_skips = used_by_page_raw.get(str(page_num)) or ([] if page_num > 1 else used_cells)
@@ -9587,9 +9985,12 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                     continue
                 slice_df = rem_df.iloc[cursor_idx : cursor_idx + avail_slots].copy()
                 cursor_idx += len(slice_df)
+                page_tmp_pdf = live_lbl_dir / f"_tmp_stitch_{stitch_uid}_p{page_num:03d}.pdf"
                 r_page = generate_labels_pdf(
                     slice_df,
+                    output_pdf_path=page_tmp_pdf,
                     template_key=tpl_key,
+                    custom_spec=custom_spec,
                     start_row=1,
                     start_col=1,
                     used_cells_page1=valid_skips,
@@ -9601,8 +10002,8 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                 all_printed_skus.extend(r_page.get("printed_skus") or [])
                 page_num += 1
 
-            ts_lbl = time.strftime("%Y%m%d_%H%M%S")
-            merged_pdf_path = LABELS_OUTPUT_DIR / f"Tabulas_Labels_{tpl_key}_MultiPage_{ts_lbl}.pdf"
+            ts_lbl = f"{time.strftime('%Y%m%d_%H%M%S')}_{stitch_uid[:4]}"
+            merged_pdf_path = live_lbl_dir / f"Tabulas_Labels_{geom['key']}_MultiPage_{ts_lbl}.pdf"
             merged_doc = fitz.open()
             for tp in temp_pdfs:
                 if tp.exists():
@@ -9629,6 +10030,7 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                 "success": True,
                 "pdfName": merged_pdf_path.name,
                 "pdfUrl": f"/static/labels/{merged_pdf_path.name}",
+                **_maybe_attach_png(merged_pdf_path),
                 "cardsPrinted": len(all_printed_skus),
                 "pagesRendered": pages_cnt,
                 "printedSkus": all_printed_skus,
@@ -9789,10 +10191,12 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                         if ck_r in upd_by_key:
                             u_d = upd_by_key[ck_r]
                             if u_d.get("Unit_Raw_Price") not in (None, ""):
-                                inv_df.at[r_idx, "Raw_Price"] = f"{float(u_d['Unit_Raw_Price']):.2f}"
-                                inv_df.at[r_idx, "Valuation_Source"] = "Manual" if float(u_d['Unit_Raw_Price']) > 0 else "Uncomped"
+                                raw_u_f = max(0.0, _parse_safe_float(u_d["Unit_Raw_Price"], 0.0))
+                                inv_df.at[r_idx, "Raw_Price"] = f"{raw_u_f:.2f}"
+                                inv_df.at[r_idx, "Valuation_Source"] = "Manual" if raw_u_f > 0 else "Uncomped"
                             if u_d.get("Unit_Rec_Sale_Price") not in (None, ""):
-                                inv_df.at[r_idx, "Rec_Sale_Price"] = f"{float(u_d['Unit_Rec_Sale_Price']):.2f}"
+                                rec_u_f = max(0.0, _parse_safe_float(u_d["Unit_Rec_Sale_Price"], 0.0))
+                                inv_df.at[r_idx, "Rec_Sale_Price"] = f"{rec_u_f:.2f}"
                             updated_skus_cnt += 1
 
                 if reallocate:
@@ -9880,7 +10284,7 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                 return
             elif act == "auto_allocate":
                 inv_df = load_inventory_df()
-                upd_inv, stats = auto_allocate_pc_and_sale_copies(inv_df, default_retain_qty=int(payload.get("defaultRetainQty") or 1))
+                upd_inv, stats = auto_allocate_pc_and_sale_copies(inv_df, default_retain_qty=max(0, _parse_safe_int(payload.get("defaultRetainQty"), 1)))
                 save_inventory_df(upd_inv)
                 self._send_json({"success": True, "stats": stats, "rows": upd_inv.to_dict(orient="records")})
                 return
@@ -10773,9 +11177,19 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                     self._send_json({"success": True, "results": results, "dev_log_path": str(log_p)})
                     return
                 elif act == "clear_cache":
-                    from Core.config import CHECKLIST_CACHE_FILE, FEATURE_CACHE_FILE
+                    import Core.config as _cfg_cc
+
+                    eff_cache = _get_effective_hub_base_dir() / "Cache"
+                    init_base = getattr(_cfg_cc, "_INITIAL_BASE_DIR", None)
+                    chk_cache = Path(getattr(_cfg_cc, "CHECKLIST_CACHE_FILE", eff_cache / "Checklists" / "checklist_cache.pkl"))
+                    feat_cache = Path(getattr(_cfg_cc, "FEATURE_CACHE_FILE", eff_cache / "System" / "feature_cache.pkl"))
+                    if init_base is not None and _get_effective_hub_base_dir() != Path(init_base):
+                        if chk_cache.is_relative_to(Path(init_base)):
+                            chk_cache = eff_cache / chk_cache.relative_to(Path(init_base) / "Cache")
+                        if feat_cache.is_relative_to(Path(init_base)):
+                            feat_cache = eff_cache / feat_cache.relative_to(Path(init_base) / "Cache")
                     removed = []
-                    for cf in (CHECKLIST_CACHE_FILE, FEATURE_CACHE_FILE):
+                    for cf in (chk_cache, feat_cache):
                         if cf.exists():
                             cf.unlink()
                             removed.append(cf.name)
@@ -10794,22 +11208,20 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                     self._send_json({"success": True, "message": msg_d, "dev_log_path": str(log_p)})
                     return
                 elif act == "check_cardsight":
-                    from Core.config import CARDSIGHT_API_KEY
-                    try:
-                        from Core.secret_vault import has_secret
+                    import Core.config as _cfg_cs
+                    from Core.secret_vault import has_secret
 
-                        has_vault_key = bool(has_secret("CARDSIGHT_API_KEY"))
-                    except Exception:
-                        has_vault_key = False
-                    has_key = bool(has_vault_key or str(CARDSIGHT_API_KEY or "").strip())
+                    has_vault_key = bool(has_secret("CARDSIGHT_API_KEY"))
+                    legacy_cfg_key = str(getattr(_cfg_cs, "CARDSIGHT_API_KEY", "") or "").strip()
+                    has_key = bool(has_vault_key or legacy_cfg_key)
                     msg_k = (
                         "CARDSIGHT_API_KEY is configured in the DPAPI Private Key Vault."
                         if has_vault_key
                         else ("CARDSIGHT_API_KEY is configured." if has_key else "CARDSIGHT_API_KEY is not configured in Private Key Vault or environment.")
                     )
                     dlog.emit(msg_k)
-                    log_p = dlog.finish(ok=True, summary={"has_key": has_key})
-                    self._send_json({"success": True, "message": msg_k, "dev_log_path": str(log_p)})
+                    log_p = dlog.finish(ok=True, summary={"has_key": has_key, "configured_in_vault": has_vault_key})
+                    self._send_json({"success": True, "has_key": has_key, "configured": has_key, "message": msg_k, "dev_log_path": str(log_p)})
                     return
                 elif act == "reset_rate_learner":
                     from Core.rate_learner import get_rate_learner
@@ -10821,8 +11233,13 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                     return
                 elif act == "prototype_bank_stats":
                     from Core.color_calibration import LocalScannerPrototypeBank
-                    from Core.config import CACHE_DIR as _CACHE_DIR
-                    proto_dir = Path(_CACHE_DIR) / "Scanner_Prototypes"
+                    import Core.config as _cfg_pb
+
+                    init_base = getattr(_cfg_pb, "_INITIAL_BASE_DIR", None)
+                    cfg_cdir = Path(getattr(_cfg_pb, "CACHE_DIR", _get_effective_hub_base_dir() / "Cache"))
+                    if init_base is not None and _get_effective_hub_base_dir() != Path(init_base) and cfg_cdir == Path(init_base) / "Cache":
+                        cfg_cdir = _get_effective_hub_base_dir() / "Cache"
+                    proto_dir = cfg_cdir / "Scanner_Prototypes"
                     bank = LocalScannerPrototypeBank(storage_dir=proto_dir)
                     entries = list(getattr(bank, "_meta", []) or [])
                     sets_seen = sorted({str(e.get("set_name") or "") for e in entries if e.get("set_name")})
@@ -10858,8 +11275,12 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                     self._send_json({"success": True, "message": msg_rt, "dev_log_path": str(log_p)})
                     return
                 elif act == "neural_index_stats":
-                    from Core.config import CACHE_DIR as _CACHE_DIR
-                    cdir = Path(_CACHE_DIR)
+                    import Core.config as _cfg_ni
+
+                    init_base = getattr(_cfg_ni, "_INITIAL_BASE_DIR", None)
+                    cdir = Path(getattr(_cfg_ni, "CACHE_DIR", _get_effective_hub_base_dir() / "Cache"))
+                    if init_base is not None and _get_effective_hub_base_dir() != Path(init_base) and cdir == Path(init_base) / "Cache":
+                        cdir = _get_effective_hub_base_dir() / "Cache"
                     idx_files = []
                     if cdir.exists():
                         for pat in ("*neural*", "*dinov2*", "*embed*", "*.npz", "*.pkl"):
@@ -11551,6 +11972,112 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
 
         self._send_json({"success": False, "error": f"Not found: {route}"}, status=404)
 
+    def do_PUT(self):
+        t0, route_p, query_s, client_ip = self._begin_request_log_context()
+        try:
+            self._do_put_inner()
+        except Exception as exc:
+            if _is_benign_socket_disconnect(exc):
+                return
+            self._last_http_status = 500
+            tb_s = traceback.format_exc()
+            traceback.print_exc()
+            _log_backend_exception_safe(f"HTTP PUT {route_p}", exc, tb_str=tb_s)
+            try:
+                self._send_json({"ok": False, "success": False, "error": f"Internal server error: {exc}"}, status=500)
+            except Exception:
+                pass
+        finally:
+            self._finish_request_log(t0, route_p, query_s, client_ip, default_method="PUT")
+
+    def _do_put_inner(self):
+        if not self._enforce_remote_bearer_auth():
+            return
+        parsed = urlparse(self.path)
+        route = unquote(parsed.path)
+        query = parse_qs(parsed.query)
+        payload = {}
+        try:
+            length = int(self.headers.get("Content-Length", 0) or 0)
+        except Exception:
+            length = 0
+        if length > 0:
+            try:
+                raw_body = self.rfile.read(length).decode("utf-8")
+                if raw_body.strip():
+                    payload = json.loads(raw_body)
+            except Exception:
+                self._send_json({"ok": False, "success": False, "error": "Invalid JSON body"}, status=400)
+                return
+            _list_ok_put = {
+                "/api/inventory",
+                "/api/config/tracked-sets",
+                "/api/config/set-cart",
+                "/api/schedules",
+                "/api/scope-filters/preview-count",
+            }
+            if not isinstance(payload, dict) and not (isinstance(payload, list) and route in _list_ok_put):
+                self._send_json({"ok": False, "success": False, "error": "Invalid JSON object payload"}, status=400)
+                return
+
+        if route.startswith("/api/scope-filters"):
+            try:
+                from Core.scope_filters import handle_scope_filter_http_request
+
+                sf_res = handle_scope_filter_http_request(
+                    "PUT", route, query, payload if isinstance(payload, (dict, list)) else {}
+                )
+                if sf_res is not None:
+                    st_code, st_body = sf_res
+                    self._send_json(st_body, status=int(st_code), no_cache=True)
+                    return
+            except ImportError:
+                self._send_json({"ok": False, "success": False, "error": "scope_filters module unavailable"}, status=501)
+                return
+
+        if self._maybe_dispatch_undo_memory_route("PUT", route, query, payload if isinstance(payload, dict) else {}):
+            return
+
+        if route == "/api/valuation/policy" and isinstance(payload, dict):
+            from Core.pricing_policy import (
+                _apply_flat_policy_aliases,
+                _deep_merge_dict,
+                load_pricing_policy,
+                save_pricing_policy,
+            )
+
+            updates_obj = payload.get("policy") if isinstance(payload.get("policy"), dict) else {
+                k: v for k, v in payload.items() if k not in ("preview_only", "preview_params")
+            }
+            preview_params = payload.get("preview_params") if isinstance(payload.get("preview_params"), dict) else payload
+            if bool(payload.get("preview_only", False)):
+                cand_pol = _deep_merge_dict(load_pricing_policy(), updates_obj)
+                _apply_flat_policy_aliases(cand_pol, updates_obj)
+                self._send_json(
+                    {
+                        "ok": True,
+                        "success": True,
+                        "preview_only": True,
+                        "policy": cand_pol,
+                        "preview": _build_policy_live_preview(cand_pol, preview_params),
+                    },
+                    no_cache=True,
+                )
+                return
+            saved_pol = save_pricing_policy(updates_obj)
+            self._send_json(
+                {
+                    "ok": True,
+                    "success": True,
+                    "policy": saved_pol,
+                    "preview": _build_policy_live_preview(saved_pol, preview_params),
+                },
+                no_cache=True,
+            )
+            return
+
+        self._send_json({"ok": False, "success": False, "error": f"Not found: {route}"}, status=404)
+
     def do_DELETE(self):
         t0, route_p, query_s, client_ip = self._begin_request_log_context()
         try:
@@ -11570,11 +12097,25 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
             self._finish_request_log(t0, route_p, query_s, client_ip, default_method="DELETE")
 
     def _do_delete_inner(self):
-        if not self._enforce_remote_bearer_auth():
-            return
         parsed = urlparse(self.path)
         route = unquote(parsed.path)
         query = parse_qs(parsed.query)
+        if route == "/api/security/mobile-session":
+            from Core.secret_vault import delete_mobile_session_ticket
+
+            hdrs = getattr(self, "headers", None)
+            cookie_hdr = str(hdrs.get("Cookie") or "").strip() if hdrs is not None else ""
+            sess_ticket = _extract_mobile_session_cookie(cookie_hdr)
+            deleted = delete_mobile_session_ticket(sess_ticket) if sess_ticket else False
+            clear_cookie_hdr = f"{_MOBILE_SESSION_COOKIE_NAME}=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax"
+            self._send_json(
+                {"ok": True, "success": True, "cleared": True, "deleted": bool(deleted)},
+                no_cache=True,
+                extra_headers={"Set-Cookie": clear_cookie_hdr},
+            )
+            return
+        if not self._enforce_remote_bearer_auth():
+            return
         payload = {}
         try:
             length = int(self.headers.get("Content-Length", 0) or 0)

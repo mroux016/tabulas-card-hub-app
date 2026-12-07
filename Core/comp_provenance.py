@@ -84,7 +84,7 @@ def _to_float_or_none(val: Any) -> Optional[float]:
         num = float(s)
     except (TypeError, ValueError):
         return None
-    if num != num:  # NaN check
+    if num != num or num == float("inf") or num == float("-inf"):
         return None
     return round(num, 2)
 
@@ -102,10 +102,15 @@ def _to_int(val: Any, default: int = 0) -> int:
 
 
 def resolve_comp_provenance_path(path: Optional[Path | str] = None) -> Path:
-    """Resolves `comp_provenance.json` under `Core.config.DATA_DIR` (or custom path)."""
+    """Resolves `comp_provenance.json` under live `DATA_DIR` (or custom path)."""
     if path is not None:
         return Path(path)
-    return Path(_cfg.DATA_DIR) / "comp_provenance.json"
+    init_base = getattr(_cfg, "_INITIAL_BASE_DIR", None)
+    init_data = (Path(init_base) / "Data") if init_base is not None else None
+    cfg_data = getattr(_cfg, "DATA_DIR", None)
+    if cfg_data is not None and init_data is not None and Path(cfg_data) != init_data:
+        return Path(cfg_data) / "comp_provenance.json"
+    return _cfg.get_live_base_dir() / "Data" / "comp_provenance.json"
 
 
 def _read_json_dict(target_path: Path) -> dict[str, Any]:

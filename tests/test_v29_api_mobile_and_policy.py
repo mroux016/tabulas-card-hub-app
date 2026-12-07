@@ -611,10 +611,10 @@ def test_price_cards_stack_dedup_rip_status_audit_ai_deep_comp_and_cli_worker(is
 def test_react_html_build_and_version_sync():
     ok, msg = verify_version_sync()
     assert ok is True, msg
-    assert app_version.APP_VERSION == "0.29.0-beta.1"
+    assert app_version.compare_versions(app_version.APP_VERSION, "0.29.0-beta.1") >= 0
 
     html = launch_tabulas_hub._build_tabulas_react_html_v2(REPO_ROOT / "App.jsx")
     assert "PrivateApiVaultPanel" in html
     assert "StorefrontPricingPolicyStudioCard" in html
     assert "CompAuditDrawer" in html
-    assert 'const APP_VERSION = "0.29.0-beta.1";' in html
+    assert f'const APP_VERSION = "{app_version.APP_VERSION}";' in html

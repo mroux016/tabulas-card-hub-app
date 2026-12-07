@@ -268,7 +268,9 @@ def load_version_registry() -> dict:
 def save_version_registry(reg: dict):
     ensure_updater_dirs()
     reg["last_checked"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    REGISTRY_FILE.write_text(json.dumps(reg, indent=2), encoding="utf-8")
+    REGISTRY_FILE.parent.mkdir(parents=True, exist_ok=True)
+    with interprocess_file_lock(REGISTRY_FILE.with_suffix(".lock")):
+        atomic_write_text(REGISTRY_FILE, json.dumps(reg, indent=2), encoding="utf-8")
 
 
 # ==============================================================================
@@ -744,7 +746,7 @@ def apply_update_package(pkg: dict, dry_run: bool = False) -> dict:
     for rel_path, final_txt in staged_writes.items():
         dst_p = _resolve_disk_path(rel_path)
         dst_p.parent.mkdir(parents=True, exist_ok=True)
-        dst_p.write_text(final_txt, encoding="utf-8")
+        atomic_write_text(dst_p, final_txt, encoding="utf-8")
         if dst_p.suffix == ".py":
             try:
                 shutil.copy2(dst_p, VERIFIED_BACKUPS_DIR / dst_p.name)
@@ -889,11 +891,24 @@ def archive_old_updates(keep_recent: int = 5) -> dict:
     and older snapshots to `D:\\Tabulas Archive\\Updates\\` (still 100% restorable!).
     """
     ensure_updater_dirs()
-    if not _DEFAULT_ARC_ROOT.exists() and not _DEFAULT_ARC_ROOT.parent.exists() and not os.path.exists("D:\\"):
-        return {"archived_packages": 0, "archived_snapshots": 0}
+    eff_arc_pkgs = Path(ARCHIVE_UPDATES_PACKAGES_DIR)
+    eff_arc_snaps = Path(ARCHIVE_UPDATES_SNAPSHOTS_DIR)
+    init_arc_pkgs = _DEFAULT_ARC_ROOT / "Updates" / "Packages"
+    init_arc_snaps = _DEFAULT_ARC_ROOT / "Updates" / "Snapshots"
+    live_arc_root = get_live_archive_dir()
+    if eff_arc_pkgs == init_arc_pkgs and live_arc_root != _DEFAULT_ARC_ROOT:
+        eff_arc_pkgs = live_arc_root / "Updates" / "Packages"
+    if eff_arc_snaps == init_arc_snaps and live_arc_root != _DEFAULT_ARC_ROOT:
+        eff_arc_snaps = live_arc_root / "Updates" / "Snapshots"
+    eff_arc_root = eff_arc_pkgs.parent.parent
 
-    ARCHIVE_UPDATES_PACKAGES_DIR.mkdir(parents=True, exist_ok=True)
-    ARCHIVE_UPDATES_SNAPSHOTS_DIR.mkdir(parents=True, exist_ok=True)
+    is_temp_isolated = _is_temp_override_path(eff_arc_root) or _is_temp_override_path(UPDATES_DIR)
+    if not eff_arc_root.exists() and not eff_arc_root.parent.exists():
+        if is_temp_isolated or not os.path.exists("D:\\"):
+            return {"archived_packages": 0, "archived_snapshots": 0}
+
+    eff_arc_pkgs.mkdir(parents=True, exist_ok=True)
+    eff_arc_snaps.mkdir(parents=True, exist_ok=True)
 
     reg = load_version_registry()
     cur_ver = reg.get("current_release_version", "")
@@ -904,7 +919,7 @@ def archive_old_updates(keep_recent: int = 5) -> dict:
     for txt_p in sorted(UPDATES_DIR.glob("*.txt")):
         if is_rolled_back_package_file(txt_p):
             try:
-                dst = ARCHIVE_UPDATES_PACKAGES_DIR / txt_p.name
+                dst = eff_arc_pkgs / txt_p.name
                 ok_mv, _, _ = fast_atomic_move_dir_or_file(txt_p, dst, merge_if_exists=False, collision_safe_rename=False)
                 if ok_mv:
                     archived_pkgs += 1
@@ -922,7 +937,7 @@ def archive_old_updates(keep_recent: int = 5) -> dict:
     for _, old_txt in applied_local[keep_recent:]:
         try:
             ok_mv, _, _ = fast_atomic_move_dir_or_file(
-                old_txt, ARCHIVE_UPDATES_PACKAGES_DIR / old_txt.name, merge_if_exists=False, collision_safe_rename=False
+                old_txt, eff_arc_pkgs / old_txt.name, merge_if_exists=False, collision_safe_rename=False
             )
             if ok_mv:
                 archived_pkgs += 1
@@ -944,7 +959,7 @@ def archive_old_updates(keep_recent: int = 5) -> dict:
             kept += 1
             continue
         try:
-            dst_s = ARCHIVE_UPDATES_SNAPSHOTS_DIR / snap_d.name
+            dst_s = eff_arc_snaps / snap_d.name
             if dst_s.exists():
                 shutil.rmtree(dst_s, ignore_errors=True)
             ok_mv, _, _ = fast_atomic_move_dir_or_file(snap_d, dst_s, merge_if_exists=True, collision_safe_rename=False)
@@ -954,7 +969,7 @@ def archive_old_updates(keep_recent: int = 5) -> dict:
             pass
 
     if archived_pkgs or archived_snaps:
-        _log_updater_event(f"ARCHIVED {archived_pkgs} older package(s) & {archived_snaps} older snapshot(s) -> {ARCHIVE_UPDATES_PACKAGES_DIR.parent}")
+        _log_updater_event(f"ARCHIVED {archived_pkgs} older package(s) & {archived_snaps} older snapshot(s) -> {eff_arc_pkgs.parent}")
     return {"archived_packages": archived_pkgs, "archived_snapshots": archived_snaps}
 
 
@@ -1054,7 +1069,7 @@ def rollback_to_version(target_version: str) -> dict:
         rel = item.relative_to(snap_dir).as_posix()
         dst_p = _resolve_disk_path(rel)
         dst_p.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(item, dst_p)
+        atomic_write_bytes(dst_p, lambda tmp_p, src=item: shutil.copy2(src, tmp_p))
         if dst_p.suffix == ".py":
             try:
                 shutil.copy2(dst_p, VERIFIED_BACKUPS_DIR / dst_p.name)

@@ -130,10 +130,12 @@ def _to_int_or_none(val: Any) -> Optional[int]:
     if val is None or isinstance(val, bool):
         return None
     try:
-        num = int(float(str(val).strip()))
-    except (TypeError, ValueError):
+        f = float(str(val).strip().replace(",", ""))
+        if not math.isfinite(f):
+            return None
+        return int(f)
+    except (TypeError, ValueError, OverflowError):
         return None
-    return num
 
 
 def _to_bool(val: Any, default: bool = False) -> bool:
@@ -171,12 +173,21 @@ def _parse_iso_dt(value: Any) -> datetime:
     return dt.astimezone(timezone.utc)
 
 
+def _resolve_live_data_dir() -> Path:
+    init_base = getattr(_cfg, "_INITIAL_BASE_DIR", None)
+    init_data = (Path(init_base) / "Data") if init_base is not None else None
+    cfg_data = getattr(_cfg, "DATA_DIR", None)
+    if cfg_data is not None and init_data is not None and Path(cfg_data) != init_data:
+        return Path(cfg_data)
+    return _cfg.get_live_base_dir() / "Data"
+
+
 def _default_config_path() -> Path:
-    return Path(_cfg.DATA_DIR) / "marketplace_config.json"
+    return _resolve_live_data_dir() / "marketplace_config.json"
 
 
 def _default_queue_path() -> Path:
-    return Path(_cfg.DATA_DIR) / "marketplace_queue.json"
+    return _resolve_live_data_dir() / "marketplace_queue.json"
 
 
 def _resolve_config_path(path: Optional[Path | str] = None) -> Path:

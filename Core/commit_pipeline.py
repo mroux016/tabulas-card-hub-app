@@ -25,15 +25,42 @@ def _resolve_runtime_paths() -> dict[str, Path]:
     Resolves canonical 3-drive paths dynamically at call time so both production
     env overrides and pytest monkeypatches on `Core.config` / `Core.database` apply cleanly.
     """
-    cfg_base = Path(getattr(_cfg, "BASE_DIR", _cfg.get_live_base_dir()))
-    cfg_set_lib = Path(getattr(_cfg, "SET_LIBRARY_ROOT", _cfg.get_live_set_library_root()))
-    cfg_archive = Path(getattr(_cfg, "ARCHIVE_DIR", _cfg.ARCHIVE_DIR))
+    cfg_base = Path(_cfg.get_live_base_dir())
+    cfg_set_lib = Path(_cfg.get_live_set_library_root())
+    cfg_archive = Path(_cfg.get_live_archive_dir())
 
-    batches_dir = Path(getattr(_db, "BATCHES_DIR", getattr(_cfg, "BATCHES_DIR", cfg_set_lib / "Unprocessed_Cards" / "Batches")))
-    reviewed_dir = Path(getattr(_db, "REVIEWED_CARDS_DIR", getattr(_cfg, "REVIEWED_CARDS_DIR", cfg_set_lib / "_My_Collection")))
-    input_path = Path(getattr(_db, "INPUT_PATH", getattr(_cfg, "INPUT_PATH", cfg_set_lib / "Unprocessed_Cards" / "Incoming_Scans")))
-    fallback_scan_path = Path(getattr(_db, "FALLBACK_SCAN_PATH", getattr(_cfg, "FALLBACK_SCAN_PATH", cfg_set_lib / "Unprocessed_Cards" / "Raw_Scans")))
-    inventory_file = Path(getattr(_db, "INVENTORY_FILE", getattr(_cfg, "INVENTORY_FILE", cfg_base / "Data" / "Inventory_Management" / "Inventory.csv")))
+    init_b = getattr(_cfg, "_INITIAL_BASE_DIR", Path("__none__"))
+    init_sl = getattr(_cfg, "_INITIAL_SET_LIBRARY_ROOT", Path("__none__"))
+
+    db_batches = Path(getattr(_db, "BATCHES_DIR", _cfg.get_live_batches_dir()))
+    batches_dir = (
+        db_batches
+        if db_batches not in (init_sl / "Unprocessed_Cards" / "Batches", init_b / "Inventory" / "Batches")
+        else _cfg.get_live_batches_dir()
+    )
+
+    db_rev = Path(getattr(_db, "REVIEWED_CARDS_DIR", _cfg.get_live_reviewed_cards_dir()))
+    reviewed_dir = (
+        db_rev
+        if db_rev not in (init_sl / "_My_Collection", init_b / "_Cards")
+        else _cfg.get_live_reviewed_cards_dir()
+    )
+
+    db_in = Path(getattr(_db, "INPUT_PATH", _cfg.get_live_input_path()))
+    input_path = (
+        db_in
+        if db_in not in (init_sl / "Unprocessed_Cards" / "Incoming_Scans", init_b / "Incoming_Scans")
+        else _cfg.get_live_input_path()
+    )
+
+    db_fb = Path(getattr(_db, "FALLBACK_SCAN_PATH", _cfg.get_live_fallback_scan_path()))
+    fallback_scan_path = (
+        db_fb
+        if db_fb != (init_b / "Raw_Scans")
+        else _cfg.get_live_fallback_scan_path()
+    )
+
+    inventory_file = _db.get_live_inventory_csv_path() if hasattr(_db, "get_live_inventory_csv_path") else _cfg.get_live_inventory_file()
 
     archive_scan_path = Path(getattr(_db, "ARCHIVE_SCAN_PATH", getattr(_cfg, "ARCHIVE_SCAN_PATH", cfg_archive / "Raw_Scans")))
     processed_archive_dir = Path(getattr(_db, "PROCESSED_ARCHIVE_DIR", getattr(_cfg, "PROCESSED_ARCHIVE_DIR", cfg_archive / "Committed_Batches")))
@@ -371,7 +398,11 @@ def _materialize_card_image(
     except Exception:
         pass
 
-    if rot_norm in (90, 180, 270):
+    needs_pil_reencode = (rot_norm in (90, 180, 270)) or (
+        src_p.suffix.lower() != dst_p.suffix.lower()
+        and (src_p.suffix.lower() == ".webp" or dst_p.suffix.lower() in (".png", ".jpg", ".jpeg"))
+    )
+    if needs_pil_reencode:
         from PIL import Image, ImageOps
 
         transpose_map = {
@@ -381,7 +412,7 @@ def _materialize_card_image(
         }
         with Image.open(src_p) as raw_im:
             im = ImageOps.exif_transpose(raw_im)
-            rotated = im.transpose(transpose_map[rot_norm])
+            rotated = im.transpose(transpose_map[rot_norm]) if rot_norm in transpose_map else im.copy()
             if dst_p.suffix.lower() in (".jpg", ".jpeg") and rotated.mode != "RGB":
                 rotated = rotated.convert("RGB")
             fmt = "PNG" if dst_p.suffix.lower() == ".png" else "JPEG"
@@ -442,6 +473,50 @@ def _resolve_batch_card_sources(
     raw_f = Path(raw_f_str) if raw_f_str and Path(raw_f_str).is_file() else None
     raw_b = Path(raw_b_str) if raw_b_str and Path(raw_b_str).is_file() else None
 
+    live_arc_dirs: list[Path] = [_cfg.get_live_archive_dir()]
+    try:
+        for leg_a in _cfg.get_legacy_archive_fallback_dirs():
+            if leg_a not in live_arc_dirs:
+                live_arc_dirs.append(Path(leg_a))
+    except Exception:
+        pass
+
+    def _find_archived_raw_scan(raw_s: str) -> Optional[Path]:
+        if not raw_s:
+            return None
+        rp = Path(raw_s)
+        r_name = rp.name
+        if not r_name:
+            return None
+        batch_hints: list[str] = []
+        for bh in (
+            rp.parent.name,
+            str(meta_entry.get("original_batch") or ""),
+            str(meta_entry.get("batch_name") or ""),
+            str(row.get("Original_Batch") or ""),
+            str(row.get("Source_Batch") or ""),
+            batch_dir.name,
+        ):
+            bh_c = bh.strip()
+            if bh_c:
+                for v_bh in (bh_c, bh_c.replace("_", " "), bh_c.replace(" ", "_"), _cfg.sanitize_filename_part(bh_c)):
+                    if v_bh and v_bh not in batch_hints:
+                        batch_hints.append(v_bh)
+        for arc_root in live_arc_dirs:
+            rs_root = arc_root / "Raw_Scans"
+            if not rs_root.is_dir():
+                continue
+            for bh in batch_hints:
+                cand_a = rs_root / bh / r_name
+                if cand_a.is_file():
+                    return cand_a
+        return None
+
+    if disk_f is None and raw_f is None and raw_f_str:
+        raw_f = _find_archived_raw_scan(raw_f_str)
+    if disk_b is None and raw_b is None and raw_b_str:
+        raw_b = _find_archived_raw_scan(raw_b_str)
+
     is_stage1 = bool(meta_entry.get("fast_id_only", False)) or (disk_f is None and raw_f is not None)
     pending_rename = bool(meta_entry.get("pending_rename", False))
     is_swapped = bool(meta_entry.get("is_fb_swapped", False))
@@ -461,9 +536,34 @@ def _resolve_batch_card_sources(
     else:
         src_b = disk_b or raw_b
 
+    # Last-resort fallback for Stage-1 preview-only parked cards whose raw scans are unavailable:
+    # materialize from `_previews/<sku>_F.webp` / `_B.webp` (already upright-rotated during Stage 1 -> rot=0)
+    used_preview_f = False
+    used_preview_b = False
+    sku_hint = str(row.get("SKU") or meta_entry.get("sku") or "").strip()
+    if src_f is None:
+        pf_rel = str(meta_entry.get("preview_f_path") or (f"_previews/{sku_hint}_F.webp" if sku_hint else "")).strip()
+        if pf_rel:
+            pf_cand = Path(pf_rel) if Path(pf_rel).is_absolute() else (batch_dir / pf_rel)
+            if pf_cand.is_file():
+                src_f = pf_cand
+                used_preview_f = True
+    if src_b is None:
+        pb_rel = str(meta_entry.get("preview_b_path") or (f"_previews/{sku_hint}_B.webp" if sku_hint else "")).strip()
+        if pb_rel:
+            pb_cand = Path(pb_rel) if Path(pb_rel).is_absolute() else (batch_dir / pb_rel)
+            if pb_cand.is_file():
+                src_b = pb_cand
+                used_preview_b = True
+
     def _should_preserve_raw(src_p: Optional[Path], legacy_fn: str) -> bool:
         if src_p is None:
             return False
+        for arc_root in live_arc_dirs:
+            if _is_path_under_dir(src_p, arc_root):
+                return True
+        if _is_path_under_dir(src_p, batch_dir / "_previews"):
+            return True
         if _is_path_under_dir(src_p, batch_dir):
             return False
         # Check if a _Raw_Originals backup already exists for this card
@@ -481,14 +581,14 @@ def _resolve_batch_card_sources(
         # Preserve raw files in Incoming_Scans / Raw_Scans so Phase 2 can archive them cleanly
         return _is_path_under_dir(src_p, input_path) or _is_path_under_dir(src_p, fallback_scan_path)
 
-    rot_f = int(meta_entry.get("front_rotation_cw") or 0) % 360
-    rot_b = int(meta_entry.get("back_rotation_cw") or 0) % 360
+    rot_f = 0 if used_preview_f else (int(meta_entry.get("front_rotation_cw") or 0) % 360)
+    rot_b = 0 if used_preview_b else (int(meta_entry.get("back_rotation_cw") or 0) % 360)
 
     def_f = str(meta_entry.get("deferred_front_file") or "").strip()
     def_b = str(meta_entry.get("deferred_back_file") or "").strip()
 
-    f_ext = _extract_image_ext(str(src_f or def_f or old_f), default=".jpg")
-    b_ext = _extract_image_ext(str(src_b or def_b or old_b or f_ext), default=f_ext)
+    f_ext = _extract_image_ext(str((None if used_preview_f else src_f) or def_f or old_f), default=".jpg")
+    b_ext = _extract_image_ext(str((None if used_preview_b else src_b) or def_b or old_b or f_ext), default=f_ext)
 
     return {
         "src_f": src_f,
@@ -1069,245 +1169,316 @@ def commit_batches(
     skipped_duplicate_skus = 0
     committed_batch_names: list[str] = []
     batch_commit_records: list[dict[str, Any]] = []
+    rollback_ops: list[tuple[str, Path, Optional[Path]]] = []
+    rollback_created_dirs: list[Path] = []
+    max_committed_sku_int = max_sku_num
 
-    for bn, bdir, bdf, is_parked_partial, rem_parked_df in effective_batches:
-        items_meta = _load_json_dict(bdir / "batch_items_metadata.json")
-        geom_manifest = _db._load_batch_geometry_manifest(bdir)
-        ingest_report = _db._load_batch_ingest_report(bdir)
-        already_committed_in_batch = _load_committed_skus(bdir)
-        seen_in_this_batch: set[str] = set()
+    def _rollback_phase1_materialized_files() -> None:
+        for op_kind, dst_r, orig_src_r in reversed(rollback_ops):
+            try:
+                if op_kind == "move" and orig_src_r is not None:
+                    if dst_r.is_file() and not orig_src_r.exists():
+                        orig_src_r.parent.mkdir(parents=True, exist_ok=True)
+                        _cfg.fast_atomic_move_dir_or_file(dst_r, orig_src_r, merge_if_exists=False, collision_safe_rename=False)
+                elif op_kind == "copy":
+                    if dst_r.is_file():
+                        dst_r.unlink(missing_ok=True)
+            except Exception:
+                pass
+        for cr_d in reversed(rollback_created_dirs):
+            try:
+                if cr_d.is_dir() and not any(cr_d.iterdir()):
+                    cr_d.rmdir()
+            except Exception:
+                pass
 
-        batch_new_rows: list[dict] = []
-        batch_proto_candidates: list[dict] = []
-        batch_final_skus: set[str] = set(already_committed_in_batch)
+    try:
+        for bn, bdir, bdf, is_parked_partial, rem_parked_df in effective_batches:
+            items_meta = _load_json_dict(bdir / "batch_items_metadata.json")
+            geom_manifest = _db._load_batch_geometry_manifest(bdir)
+            ingest_report = _db._load_batch_ingest_report(bdir)
+            already_committed_in_batch = _load_committed_skus(bdir)
+            seen_in_this_batch: set[str] = set()
 
-        if log_cb:
-            mode_tag = " [partial parked commit]" if is_parked_partial else ""
-            log_cb(f"📂 Phase 1 committing batch '{bn}'{mode_tag} ({len(bdf):,} row(s), move_images={move_images})...")
+            batch_new_rows: list[dict] = []
+            batch_proto_candidates: list[dict] = []
+            batch_final_skus: set[str] = set(already_committed_in_batch)
 
-        for _, r_ser in bdf.iterrows():
-            global_pos += 1
-            r = r_ser.to_dict()
-            orig_sku_s = str(r.get("SKU") or "").strip()
-            eff_source_batch = (
-                str(r.get("Original_Batch") or "").strip() or bn
-                if is_parked_partial
-                else bn
-            )
+            if log_cb:
+                mode_tag = " [partial parked commit]" if is_parked_partial else ""
+                log_cb(f"📂 Phase 1 committing batch '{bn}'{mode_tag} ({len(bdf):,} row(s), move_images={move_images})...")
 
-            # Idempotent duplicate-SKU protection
-            if orig_sku_s:
-                if orig_sku_s in already_committed_in_batch or orig_sku_s in seen_in_this_batch:
-                    skipped_duplicate_skus += 1
-                    continue
-                if orig_sku_s in existing_skus and inv_source_by_sku.get(orig_sku_s, "") in (bn, eff_source_batch):
+            for _, r_ser in bdf.iterrows():
+                global_pos += 1
+                r = r_ser.to_dict()
+                orig_sku_s = str(r.get("SKU") or "").strip()
+                eff_source_batch = (
+                    str(r.get("Original_Batch") or "").strip() or bn
+                    if is_parked_partial
+                    else bn
+                )
+
+                # Idempotent duplicate-SKU protection
+                if orig_sku_s:
+                    if orig_sku_s in already_committed_in_batch or orig_sku_s in seen_in_this_batch:
+                        skipped_duplicate_skus += 1
+                        continue
+                    if orig_sku_s in existing_skus and inv_source_by_sku.get(orig_sku_s, "") in (bn, eff_source_batch):
+                        batch_final_skus.add(orig_sku_s)
+                        skipped_duplicate_skus += 1
+                        continue
+                    seen_in_this_batch.add(orig_sku_s)
+
+                sku_s = orig_sku_s
+                if not sku_s or sku_s in existing_skus:
+                    while True:
+                        cand_num = _db.reserve_next_sku_int(1)
+                        cand_s = f"{cand_num:07d}"
+                        if cand_s not in existing_skus:
+                            sku_s = cand_s
+                            break
+                if sku_s.isdigit():
+                    max_committed_sku_int = max(max_committed_sku_int, int(sku_s))
+                existing_skus.add(sku_s)
+                batch_final_skus.add(sku_s)
+                if orig_sku_s:
                     batch_final_skus.add(orig_sku_s)
-                    skipped_duplicate_skus += 1
-                    continue
-                seen_in_this_batch.add(orig_sku_s)
 
-            sku_s = orig_sku_s
-            if not sku_s or sku_s in existing_skus:
-                max_sku_num += 1
-                sku_s = f"{max_sku_num:07d}"
-            existing_skus.add(sku_s)
-            batch_final_skus.add(sku_s)
-            if orig_sku_s:
-                batch_final_skus.add(orig_sku_s)
+                set_n = _db.normalize_set_name(r.get("Set")) or "Unknown Set"
+                sub_n = str(r.get("Subset_Parallel") or r.get("Subset") or "Base").strip() or "Base"
+                cnum_n = str(r.get("Card_Number") or r.get("Card Number") or "0").strip().lstrip("#") or "0"
+                plr_n = str(r.get("Player") or "Unknown Player").strip() or "Unknown Player"
+                tm_n = str(r.get("Team") or "").strip()
+                pr_n = (
+                    ""
+                    if _cfg.canonical_subset_key(sub_n, set_n) == "BASE"
+                    else _cfg.format_print_run(r.get("Print_Run") or r.get("Print Run") or "")
+                )
 
-            set_n = _db.normalize_set_name(r.get("Set")) or "Unknown Set"
-            sub_n = str(r.get("Subset_Parallel") or r.get("Subset") or "Base").strip() or "Base"
-            cnum_n = str(r.get("Card_Number") or r.get("Card Number") or "0").strip().lstrip("#") or "0"
-            plr_n = str(r.get("Player") or "Unknown Player").strip() or "Unknown Player"
-            tm_n = str(r.get("Team") or "").strip()
-            pr_n = (
-                ""
-                if _cfg.canonical_subset_key(sub_n, set_n) == "BASE"
-                else _cfg.format_print_run(r.get("Print_Run") or r.get("Print Run") or "")
-            )
+                if set_n and set_n.lower() not in seen_sets_low:
+                    seen_sets_low.add(set_n.lower())
+                    committed_sets_all.append(set_n)
 
-            if set_n and set_n.lower() not in seen_sets_low:
-                seen_sets_low.add(set_n.lower())
-                committed_sets_all.append(set_n)
+                meta_entry = dict(geom_manifest.get(orig_sku_s) or geom_manifest.get(sku_s) or {})
+                meta_item = items_meta.get(orig_sku_s) or items_meta.get(sku_s)
+                if isinstance(meta_item, dict):
+                    meta_entry.update(meta_item)
 
-            meta_entry = dict(geom_manifest.get(orig_sku_s) or geom_manifest.get(sku_s) or {})
-            meta_item = items_meta.get(orig_sku_s) or items_meta.get(sku_s)
-            if isinstance(meta_item, dict):
-                meta_entry.update(meta_item)
+                resolved_src = _resolve_batch_card_sources(
+                    batch_dir=bdir,
+                    row=r,
+                    meta_entry=meta_entry,
+                    input_path=paths["input_path"],
+                    fallback_scan_path=paths["fallback_scan_path"],
+                )
 
-            resolved_src = _resolve_batch_card_sources(
+                canon_f, _, canon_c = _cfg.build_card_image_filenames(
+                    set_n, sub_n, cnum_n, plr_n, sku_s, ext=resolved_src["f_ext"]
+                )
+                _, canon_b, _ = _cfg.build_card_image_filenames(
+                    set_n, sub_n, cnum_n, plr_n, sku_s, ext=resolved_src["b_ext"]
+                )
+
+                dest_set_dir = paths["reviewed_dir"] / _cfg.sanitize_filename_part(set_n)
+                if not dest_set_dir.exists():
+                    dest_set_dir.mkdir(parents=True, exist_ok=True)
+                    rollback_created_dirs.append(dest_set_dir)
+
+                final_files = {"Front_File": "", "Back_File": "", "Corners_File": ""}
+                for col_f, src_p, canon_fn, old_fn, rot_deg, preserve_src in (
+                    ("Front_File", resolved_src["src_f"], canon_f, resolved_src["old_f"], resolved_src["rot_f"], resolved_src["preserve_f"]),
+                    ("Back_File", resolved_src["src_b"], canon_b, resolved_src["old_b"], resolved_src["rot_b"], resolved_src["preserve_b"]),
+                    ("Corners_File", resolved_src["src_c"], canon_c, resolved_src["old_c"], 0, False),
+                ):
+                    if src_p is not None and src_p.is_file():
+                        dst_fp = dest_set_dir / canon_fn
+                        dst_existed_before = dst_fp.is_file()
+                        if _materialize_card_image(
+                            src_p,
+                            dst_fp,
+                            rotation_cw=rot_deg,
+                            move_file=bool(move_images),
+                            preserve_source_for_archive=bool(preserve_src),
+                        ):
+                            moved_images_tot += 1
+                            final_files[col_f] = canon_fn
+                            if not src_p.exists() and int(rot_deg or 0) % 360 == 0 and src_p.suffix.lower() == dst_fp.suffix.lower():
+                                rollback_ops.append(("move", dst_fp, src_p))
+                            elif not dst_existed_before:
+                                rollback_ops.append(("copy", dst_fp, None))
+                        else:
+                            final_files[col_f] = old_fn
+                    elif old_fn and col_f != "Corners_File":
+                        final_files[col_f] = old_fn
+
+                    if col_f in ("Front_File", "Back_File") and old_fn:
+                        _db._carry_raw_original_image(
+                            bdir,
+                            old_fn,
+                            dest_set_dir,
+                            final_files[col_f] or canon_fn,
+                            move_file=bool(move_images),
+                        )
+
+                batch_proto_candidates.append({
+                    "orig_sku": orig_sku_s,
+                    "sku": sku_s,
+                    "set_name": set_n,
+                    "subset_name": sub_n,
+                    "old_front_file": resolved_src["old_f"],
+                    "initial_front_file": final_files["Front_File"],
+                })
+
+                print_lbl = _db.resolve_print_label_value(r)
+                inv_rec = {col: "" for col in _db.EFFECTIVE_INVENTORY_COLUMNS}
+                inv_rec.update({
+                    "SKU": sku_s,
+                    "Set": set_n,
+                    "Subset": sub_n,
+                    "Card Number": cnum_n,
+                    "Player": plr_n,
+                    "Team": tm_n,
+                    "Print Run": pr_n,
+                    "Attributes": str(r.get("Attributes") or "").strip(),
+                    "Copy_Number": str(r.get("Copy_Number") or "1").strip(),
+                    "Status": str(r.get("Status") or "In Stock").strip() or "In Stock",
+                    "Hold_Tag": str(r.get("Hold_Tag") or "For Sale").strip() or "For Sale",
+                    "Print Label": print_lbl,
+                    "Label_Printed": "True" if print_lbl == "No" else "False",
+                    "Needs_Review": str(r.get("Needs_Review") or "False").strip() or "False",
+                    "Source_Batch": eff_source_batch,
+                    "Date_Added": today_str,
+                    "Front_File": final_files["Front_File"],
+                    "Back_File": final_files["Back_File"],
+                    "Corners_File": final_files["Corners_File"],
+                    "Matched_Template_Front": str(r.get("Matched_Template_Front") or "").strip(),
+                    "Matched_Template_Back": str(r.get("Matched_Template_Back") or "").strip(),
+                    "OCR_Confidence": str(r.get("OCR_Confidence") or "").strip(),
+                    "Template_Similarity": str(r.get("Template_Similarity") or "").strip(),
+                    "Est_Grade": str(r.get("Est_Grade") or "").strip(),
+                    "Est_PSA": str(r.get("Est_PSA") or "").strip(),
+                    "Est_BGS": str(r.get("Est_BGS") or "").strip(),
+                    "Centering_LR": str(r.get("Centering_LR") or "").strip(),
+                    "Centering_TB": str(r.get("Centering_TB") or "").strip(),
+                    "Sub_Centering": str(r.get("Sub_Centering") or "").strip(),
+                    "Sub_Corners": str(r.get("Sub_Corners") or "").strip(),
+                    "Sub_Edges": str(r.get("Sub_Edges") or "").strip(),
+                    "Sub_Surface": str(r.get("Sub_Surface") or "").strip(),
+                    "Grading_Notes": str(r.get("Grading_Notes") or "").strip(),
+                    "Raw_Price": str(r.get("Raw_Price") or "").strip(),
+                    "Valuation_Source": str(r.get("Valuation_Source") or "").strip() or (
+                        "Uncomped" if not str(r.get("Raw_Price") or "").strip() else "Verified SCP Exact"
+                    ),
+                    "Min_Sale_Price": str(r.get("Min_Sale_Price") or "").strip(),
+                    "Rec_Sale_Price": str(r.get("Rec_Sale_Price") or r.get("Raw_Price") or "").strip(),
+                    "PSA_9_Price": str(r.get("PSA_9_Price") or "").strip(),
+                    "BGS_9_5_Price": str(r.get("BGS_9_5_Price") or "").strip(),
+                    "PSA_10_Price": str(r.get("PSA_10_Price") or "").strip(),
+                    "Est_Graded_PSA": str(r.get("Est_Graded_PSA") or "").strip(),
+                    "Est_Graded_BGS": str(r.get("Est_Graded_BGS") or "").strip(),
+                    "EV_PSA": str(r.get("EV_PSA") or "").strip(),
+                    "EV_BGS": str(r.get("EV_BGS") or "").strip(),
+                    "Best_Grader": str(r.get("Best_Grader") or "").strip(),
+                    "Max_Net_Gain": str(r.get("Max_Net_Gain") or "").strip(),
+                    "Recommended_Action": str(r.get("Recommended_Action") or "").strip(),
+                })
+                inv_rec.update(_db.normalize_graded_fields(r))
+                inv_rec["Print Label"] = _db.resolve_print_label_value(inv_rec)
+                inv_rec["Label_Printed"] = "True" if inv_rec["Print Label"] == "No" else "False"
+                if inv_rec["Is_Graded"] == "True":
+                    inv_rec["Corners_File"] = ""
+
+                batch_new_rows.append(inv_rec)
+                all_new_rows.append(inv_rec)
+
+                if progress_cb is not None:
+                    progress_cb(global_pos, max(1, total_est), inv_rec)
+
+            src_scan_dirs = _db._resolve_source_scan_dirs_for_batch(
                 batch_dir=bdir,
-                row=r,
-                meta_entry=meta_entry,
+                batch_df=bdf,
                 input_path=paths["input_path"],
                 fallback_scan_path=paths["fallback_scan_path"],
+                ingest_report=ingest_report,
             )
 
-            canon_f, _, canon_c = _cfg.build_card_image_filenames(
-                set_n, sub_n, cnum_n, plr_n, sku_s, ext=resolved_src["f_ext"]
-            )
-            _, canon_b, _ = _cfg.build_card_image_filenames(
-                set_n, sub_n, cnum_n, plr_n, sku_s, ext=resolved_src["b_ext"]
-            )
-
-            dest_set_dir = paths["reviewed_dir"] / _cfg.sanitize_filename_part(set_n)
-            dest_set_dir.mkdir(parents=True, exist_ok=True)
-
-            final_files = {"Front_File": "", "Back_File": "", "Corners_File": ""}
-            for col_f, src_p, canon_fn, old_fn, rot_deg, preserve_src in (
-                ("Front_File", resolved_src["src_f"], canon_f, resolved_src["old_f"], resolved_src["rot_f"], resolved_src["preserve_f"]),
-                ("Back_File", resolved_src["src_b"], canon_b, resolved_src["old_b"], resolved_src["rot_b"], resolved_src["preserve_b"]),
-                ("Corners_File", resolved_src["src_c"], canon_c, resolved_src["old_c"], 0, False),
-            ):
-                if src_p is not None and src_p.is_file():
-                    dst_fp = dest_set_dir / canon_fn
-                    if _materialize_card_image(
-                        src_p,
-                        dst_fp,
-                        rotation_cw=rot_deg,
-                        move_file=bool(move_images),
-                        preserve_source_for_archive=bool(preserve_src),
-                    ):
-                        moved_images_tot += 1
-                        final_files[col_f] = canon_fn
-                    else:
-                        final_files[col_f] = old_fn
-                elif old_fn and col_f != "Corners_File":
-                    final_files[col_f] = old_fn
-
-                if col_f in ("Front_File", "Back_File") and old_fn:
-                    _db._carry_raw_original_image(
-                        bdir,
-                        old_fn,
-                        dest_set_dir,
-                        final_files[col_f] or canon_fn,
-                        move_file=bool(move_images),
-                    )
-
-            batch_proto_candidates.append({
-                "orig_sku": orig_sku_s,
-                "sku": sku_s,
-                "set_name": set_n,
-                "subset_name": sub_n,
-                "old_front_file": resolved_src["old_f"],
-                "initial_front_file": final_files["Front_File"],
+            committed_batch_names.append(bn)
+            batch_commit_records.append({
+                "batch_name": bn,
+                "batch_dir": bdir,
+                "is_parked_partial": is_parked_partial,
+                "remaining_parked_df": rem_parked_df,
+                "items_meta": items_meta,
+                "geom_manifest": geom_manifest,
+                "final_skus": batch_final_skus,
+                "new_rows": batch_new_rows,
+                "new_rows_count": len(batch_new_rows),
+                "proto_candidates": batch_proto_candidates,
+                "source_scan_dirs": [] if is_parked_partial else [str(p) for p in src_scan_dirs],
             })
 
-            print_lbl = _db.resolve_print_label_value(r)
-            inv_rec = {col: "" for col in _db.EFFECTIVE_INVENTORY_COLUMNS}
-            inv_rec.update({
-                "SKU": sku_s,
-                "Set": set_n,
-                "Subset": sub_n,
-                "Card Number": cnum_n,
-                "Player": plr_n,
-                "Team": tm_n,
-                "Print Run": pr_n,
-                "Attributes": str(r.get("Attributes") or "").strip(),
-                "Copy_Number": str(r.get("Copy_Number") or "1").strip(),
-                "Status": str(r.get("Status") or "In Stock").strip() or "In Stock",
-                "Hold_Tag": str(r.get("Hold_Tag") or "For Sale").strip() or "For Sale",
-                "Print Label": print_lbl,
-                "Label_Printed": "True" if print_lbl == "No" else "False",
-                "Needs_Review": str(r.get("Needs_Review") or "False").strip() or "False",
-                "Source_Batch": eff_source_batch,
-                "Date_Added": today_str,
-                "Front_File": final_files["Front_File"],
-                "Back_File": final_files["Back_File"],
-                "Corners_File": final_files["Corners_File"],
-                "Matched_Template_Front": str(r.get("Matched_Template_Front") or "").strip(),
-                "Matched_Template_Back": str(r.get("Matched_Template_Back") or "").strip(),
-                "OCR_Confidence": str(r.get("OCR_Confidence") or "").strip(),
-                "Template_Similarity": str(r.get("Template_Similarity") or "").strip(),
-                "Est_Grade": str(r.get("Est_Grade") or "").strip(),
-                "Est_PSA": str(r.get("Est_PSA") or "").strip(),
-                "Est_BGS": str(r.get("Est_BGS") or "").strip(),
-                "Centering_LR": str(r.get("Centering_LR") or "").strip(),
-                "Centering_TB": str(r.get("Centering_TB") or "").strip(),
-                "Sub_Centering": str(r.get("Sub_Centering") or "").strip(),
-                "Sub_Corners": str(r.get("Sub_Corners") or "").strip(),
-                "Sub_Edges": str(r.get("Sub_Edges") or "").strip(),
-                "Sub_Surface": str(r.get("Sub_Surface") or "").strip(),
-                "Grading_Notes": str(r.get("Grading_Notes") or "").strip(),
-                "Raw_Price": str(r.get("Raw_Price") or "").strip(),
-                "Valuation_Source": str(r.get("Valuation_Source") or "").strip() or (
-                    "Uncomped" if not str(r.get("Raw_Price") or "").strip() else "Verified SCP Exact"
-                ),
-                "Min_Sale_Price": str(r.get("Min_Sale_Price") or "").strip(),
-                "Rec_Sale_Price": str(r.get("Rec_Sale_Price") or r.get("Raw_Price") or "").strip(),
-                "PSA_9_Price": str(r.get("PSA_9_Price") or "").strip(),
-                "BGS_9_5_Price": str(r.get("BGS_9_5_Price") or "").strip(),
-                "PSA_10_Price": str(r.get("PSA_10_Price") or "").strip(),
-                "Est_Graded_PSA": str(r.get("Est_Graded_PSA") or "").strip(),
-                "Est_Graded_BGS": str(r.get("Est_Graded_BGS") or "").strip(),
-                "EV_PSA": str(r.get("EV_PSA") or "").strip(),
-                "EV_BGS": str(r.get("EV_BGS") or "").strip(),
-                "Best_Grader": str(r.get("Best_Grader") or "").strip(),
-                "Max_Net_Gain": str(r.get("Max_Net_Gain") or "").strip(),
-                "Recommended_Action": str(r.get("Recommended_Action") or "").strip(),
-            })
-            inv_rec.update(_db.normalize_graded_fields(r))
-            inv_rec["Print Label"] = _db.resolve_print_label_value(inv_rec)
-            inv_rec["Label_Printed"] = "True" if inv_rec["Print Label"] == "No" else "False"
-            if inv_rec["Is_Graded"] == "True":
-                inv_rec["Corners_File"] = ""
-
-            batch_new_rows.append(inv_rec)
-            all_new_rows.append(inv_rec)
-
-            if progress_cb is not None:
-                progress_cb(global_pos, max(1, total_est), inv_rec)
-
-        src_scan_dirs = _db._resolve_source_scan_dirs_for_batch(
-            batch_dir=bdir,
-            batch_df=bdf,
-            input_path=paths["input_path"],
-            fallback_scan_path=paths["fallback_scan_path"],
-            ingest_report=ingest_report,
-        )
-
-        committed_batch_names.append(bn)
-        batch_commit_records.append({
-            "batch_name": bn,
-            "batch_dir": bdir,
-            "is_parked_partial": is_parked_partial,
-            "remaining_parked_df": rem_parked_df,
-            "items_meta": items_meta,
-            "geom_manifest": geom_manifest,
-            "final_skus": batch_final_skus,
-            "new_rows": batch_new_rows,
-            "new_rows_count": len(batch_new_rows),
-            "proto_candidates": batch_proto_candidates,
-            "source_scan_dirs": [] if is_parked_partial else [str(p) for p in src_scan_dirs],
-        })
-
-    # --- PHASE 1 STEP 2: Single Atomic Append + Single Copy_Number Sync ---
-    synced_df = prev_inv_df
-    if all_new_rows:
-        inv_lock = paths["inventory_file"].with_suffix(".csv.lock")
-        with _cfg.interprocess_file_lock(inv_lock):
-            latest_inv_df = _db.load_inventory_df()
-            latest_skus = (
-                set(latest_inv_df["SKU"].astype(str).str.strip().tolist())
-                if not latest_inv_df.empty and "SKU" in latest_inv_df.columns
-                else set()
-            )
-            deduped_new_rows = [nr for nr in all_new_rows if str(nr.get("SKU") or "").strip() not in latest_skus]
-            skipped_duplicate_skus += len(all_new_rows) - len(deduped_new_rows)
-            all_new_rows = deduped_new_rows
-
-            if all_new_rows:
-                new_df = pd.DataFrame(all_new_rows, columns=_db.EFFECTIVE_INVENTORY_COLUMNS)
-                combined_df = new_df if latest_inv_df.empty else pd.concat([latest_inv_df, new_df], ignore_index=True)
-                combined_df = _db.assign_missing_skus(combined_df)
-                combined_df = _db.normalize_print_label_df(combined_df)
-                # ONE single copy-number & file sync across all newly committed batches
-                synced_df, _ = _db.sync_inventory_copy_numbers_and_files(
-                    combined_df,
-                    previous_inv_df=latest_inv_df,
+        # --- PHASE 1 STEP 2: Single Atomic Append + Single Copy_Number Sync ---
+        synced_df = prev_inv_df
+        if all_new_rows:
+            inv_lock = paths["inventory_file"].with_suffix(".csv.lock")
+            with _cfg.interprocess_file_lock(inv_lock):
+                latest_inv_df = _db.load_inventory_df()
+                latest_skus = (
+                    set(latest_inv_df["SKU"].astype(str).str.strip().tolist())
+                    if not latest_inv_df.empty and "SKU" in latest_inv_df.columns
+                    else set()
                 )
-                synced_df = _db.normalize_print_label_df(synced_df)
-                _db.save_inventory_df(synced_df)
+                deduped_new_rows = [nr for nr in all_new_rows if str(nr.get("SKU") or "").strip() not in latest_skus]
+                skipped_duplicate_skus += len(all_new_rows) - len(deduped_new_rows)
+                all_new_rows = deduped_new_rows
+
+                if all_new_rows:
+                    target_cols = list(_db.EFFECTIVE_INVENTORY_COLUMNS)
+                    if not latest_inv_df.empty:
+                        for ex_c in latest_inv_df.columns:
+                            if ex_c not in target_cols:
+                                target_cols.append(ex_c)
+                    new_df = pd.DataFrame(all_new_rows, columns=target_cols).fillna("")
+                    combined_df = (
+                        new_df
+                        if latest_inv_df.empty
+                        else pd.concat([latest_inv_df, new_df], ignore_index=True).fillna("")
+                    )
+                    combined_df = _db.assign_missing_skus(combined_df)
+                    combined_df = _db.normalize_print_label_df(combined_df)
+                    # ONE single copy-number & file sync across all newly committed batches
+                    synced_df, _ = _db.sync_inventory_copy_numbers_and_files(
+                        combined_df,
+                        previous_inv_df=latest_inv_df,
+                    )
+                    synced_df = _db.normalize_print_label_df(synced_df)
+                    _db.save_inventory_df(synced_df)
+
+        # Keep persisted `.sku_counter.json` high-water mark strictly >= max committed SKU
+        if max_committed_sku_int >= int(_cfg.SKU_START):
+            try:
+                counter_f = _db._get_sku_counter_file()
+                counter_f.parent.mkdir(parents=True, exist_ok=True)
+                with _cfg.interprocess_file_lock(counter_f.with_suffix(".json.lock"), timeout=10.0):
+                    cur_hw = _db._read_persisted_sku_high_water()
+                    if max_committed_sku_int > cur_hw:
+                        _cfg.atomic_write_text(
+                            counter_f,
+                            json.dumps(
+                                {
+                                    "last_reserved_sku": int(max_committed_sku_int),
+                                    "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                                    "pid": os.getpid(),
+                                },
+                                indent=2,
+                            ),
+                            encoding="utf-8",
+                        )
+            except Exception:
+                pass
+    except BaseException:
+        _rollback_phase1_materialized_files()
+        raise
 
     # Persist `.committed_skus.json`, clear `pending_rename`, and stamp `_COMMITTED.lock` immediately
     # (For `_Parked_Unknowns` partial commit: rewrite manifest with remaining parked rows & NEVER stamp `_COMMITTED.lock`,

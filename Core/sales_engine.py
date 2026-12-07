@@ -20,6 +20,7 @@ import requests
 __version__ = "0.25.0-beta.1"
 __last_updated__ = "2026-11-21 18:45:00"
 
+import Core.config as _cfg
 from Core.config import (
     CARD_LEVEL_TARGETS_FILE,
     CHECKLIST_PATH,
@@ -85,6 +86,58 @@ EXPENSE_CATEGORIES = [
 ]
 
 SET_BLURBS_CACHE_FILE = PLAYER_BIOS_CACHE_FILE.parent / "set_blurbs_cache.json"
+_ORIG_SALES_PATHS = {
+    "EXPENSES_CSV_FILE": EXPENSES_CSV_FILE,
+    "EXPENSES_PRICING_CONFIG_FILE": EXPENSES_PRICING_CONFIG_FILE,
+    "CARD_LEVEL_TARGETS_FILE": CARD_LEVEL_TARGETS_FILE,
+    "LISTING_DRAFTS_FILE": LISTING_DRAFTS_FILE,
+    "PLAYER_BIOS_CACHE_FILE": PLAYER_BIOS_CACHE_FILE,
+    "RECOMMENDED_LOTS_FILE": RECOMMENDED_LOTS_FILE,
+    "SET_BLURBS_CACHE_FILE": SET_BLURBS_CACHE_FILE,
+}
+
+
+def _resolve_sales_path(attr_name: str, rel_from_base: tuple[str, ...]) -> Path:
+    cur_mod_val = globals().get(attr_name)
+    orig_val = _ORIG_SALES_PATHS.get(attr_name)
+    if cur_mod_val is not None and orig_val is not None and Path(cur_mod_val) != Path(orig_val):
+        return Path(cur_mod_val)
+    cfg_val = getattr(_cfg, attr_name, None)
+    if cfg_val is not None and orig_val is not None and Path(cfg_val) != Path(orig_val):
+        return Path(cfg_val)
+    base = _cfg.get_live_base_dir()
+    out = base
+    for part in rel_from_base:
+        out = out / part
+    return out
+
+
+def _live_expenses_csv() -> Path:
+    return _resolve_sales_path("EXPENSES_CSV_FILE", ("Data", "Bookkeeping", "Expenses.csv"))
+
+
+def _live_expenses_cfg() -> Path:
+    return _resolve_sales_path("EXPENSES_PRICING_CONFIG_FILE", ("Cache", "Sales_and_Market", "pricing_strategy.json"))
+
+
+def _live_card_targets() -> Path:
+    return _resolve_sales_path("CARD_LEVEL_TARGETS_FILE", ("Cache", "Sales_and_Market", "card_level_targets.json"))
+
+
+def _live_listing_drafts() -> Path:
+    return _resolve_sales_path("LISTING_DRAFTS_FILE", ("Data", "Sales_Hub", "Listing_Drafts.csv"))
+
+
+def _live_player_bios() -> Path:
+    return _resolve_sales_path("PLAYER_BIOS_CACHE_FILE", ("Cache", "Sales_and_Market", "player_bios_cache.json"))
+
+
+def _live_set_blurbs() -> Path:
+    return _resolve_sales_path("SET_BLURBS_CACHE_FILE", ("Cache", "Sales_and_Market", "set_blurbs_cache.json"))
+
+
+def _live_recommended_lots() -> Path:
+    return _resolve_sales_path("RECOMMENDED_LOTS_FILE", ("Cache", "Sales_and_Market", "recommended_lots.json"))
 
 DEFAULT_LISTING_CONTENT_OPTIONS = {
     "include_opening": True,
@@ -199,11 +252,12 @@ def load_expenses_csv_rows() -> list[dict]:
     and preserves existing files on disk without overwriting them.
     """
     ensure_directories()
-    if EXPENSES_CSV_FILE.exists():
+    exp_p = _live_expenses_csv()
+    if exp_p.exists():
         try:
-            if EXPENSES_CSV_FILE.stat().st_size == 0:
+            if exp_p.stat().st_size == 0:
                 return []
-            df = pd.read_csv(EXPENSES_CSV_FILE, dtype=str, keep_default_na=False)
+            df = pd.read_csv(exp_p, dtype=str, keep_default_na=False)
             df.columns = [str(c).strip() for c in df.columns]
 
             # Map any legacy column names if encountered
@@ -277,7 +331,10 @@ def save_expenses_csv_rows(rows: list[dict]) -> list[dict]:
 
     all_cols = list(EXPENSES_CSV_COLUMNS) + extra_cols
     out_df = pd.DataFrame(cleaned, columns=all_cols) if cleaned else pd.DataFrame(columns=all_cols)
-    out_df.to_csv(EXPENSES_CSV_FILE, index=False, encoding="utf-8-sig")
+    exp_p = _live_expenses_csv()
+    exp_p.parent.mkdir(parents=True, exist_ok=True)
+    with _cfg.interprocess_file_lock(exp_p.with_suffix(".csv.lock")):
+        atomic_write_text(exp_p, out_df.to_csv(index=False), encoding="utf-8-sig")
     return cleaned
 
 
@@ -287,9 +344,10 @@ def load_expenses_and_pricing_config() -> dict:
     default_cfg = _default_expenses_and_pricing_config()
     default_cfg["last_recalculated_at"] = ""
     default_cfg["last_recalc_trigger"] = ""
-    if EXPENSES_PRICING_CONFIG_FILE.exists():
+    cfg_p = _live_expenses_cfg()
+    if cfg_p.exists():
         try:
-            loaded = json.loads(EXPENSES_PRICING_CONFIG_FILE.read_text(encoding="utf-8-sig"))
+            loaded = json.loads(cfg_p.read_text(encoding="utf-8-sig"))
             if isinstance(loaded, dict) and isinstance(loaded.get("pricing_strategy"), dict):
                 default_cfg["pricing_strategy"].update(loaded["pricing_strategy"])
             if isinstance(loaded, dict):
@@ -309,14 +367,17 @@ def save_expenses_and_pricing_config(cfg: dict) -> dict:
         saved_rows = save_expenses_csv_rows(ledger_rows)
         cfg["expenses_ledger"] = saved_rows
 
+    exp_p = _live_expenses_csv()
+    cfg_p = _live_expenses_cfg()
     strat_payload = {
         "pricing_strategy": cfg.get("pricing_strategy", _default_expenses_and_pricing_config()["pricing_strategy"]),
-        "expenses_csv_path": str(EXPENSES_CSV_FILE),
+        "expenses_csv_path": str(exp_p),
         "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         "last_recalculated_at": str(cfg.get("last_recalculated_at") or "").strip(),
-        "last_recalc_trigger": str(cfg.get("last_recalc_trigger") or "").strip(),
+        "last_recalc_trigger": str(cfg.get("last_recalculated_trigger") or cfg.get("last_recalc_trigger") or "").strip(),
     }
-    atomic_write_text(EXPENSES_PRICING_CONFIG_FILE, json.dumps(strat_payload, indent=2), encoding="utf-8")
+    cfg_p.parent.mkdir(parents=True, exist_ok=True)
+    atomic_write_text(cfg_p, json.dumps(strat_payload, indent=2), encoding="utf-8")
     return cfg
 
 
@@ -465,11 +526,11 @@ def apply_pricing_strategy_to_inventory_df(inv_df: pd.DataFrame, cfg: Optional[d
 def load_card_level_targets() -> dict[str, dict]:
     """Loads custom per-card target retain quantities from Inventory/card_level_targets.json."""
     ensure_directories()
-    if not CARD_LEVEL_TARGETS_FILE.exists():
+    ct_p = _live_card_targets()
+    if not ct_p.exists():
         return {}
     try:
-        with open(CARD_LEVEL_TARGETS_FILE, "r", encoding="utf-8") as f:
-            data = json.load(f)
+        data = json.loads(ct_p.read_text(encoding="utf-8-sig"))
         return data if isinstance(data, dict) else {}
     except Exception:
         return {}
@@ -477,8 +538,9 @@ def load_card_level_targets() -> dict[str, dict]:
 
 def save_card_level_targets(targets_map: dict[str, dict]) -> dict[str, dict]:
     ensure_directories()
-    with open(CARD_LEVEL_TARGETS_FILE, "w", encoding="utf-8") as f:
-        json.dump(targets_map, f, indent=2)
+    ct_p = _live_card_targets()
+    ct_p.parent.mkdir(parents=True, exist_ok=True)
+    atomic_write_text(ct_p, json.dumps(targets_map, indent=2), encoding="utf-8")
     return targets_map
 
 
@@ -1314,8 +1376,10 @@ def generate_lot_and_set_recommendations(
 
     rec_df = pd.DataFrame(recommendations, columns=cols)
     try:
+        lots_p = _live_recommended_lots()
+        lots_p.parent.mkdir(parents=True, exist_ok=True)
         atomic_write_text(
-            RECOMMENDED_LOTS_FILE,
+            lots_p,
             json.dumps(recommendations, indent=2, allow_nan=False),
             encoding="utf-8",
         )
@@ -1330,11 +1394,11 @@ def generate_lot_and_set_recommendations(
 def load_player_bios_cache() -> dict[str, dict]:
     """Loads cached web player bios, stats, and accolades from Inventory/player_bios_cache.json."""
     ensure_directories()
-    if not PLAYER_BIOS_CACHE_FILE.exists():
+    pb_p = _live_player_bios()
+    if not pb_p.exists():
         return {}
     try:
-        with open(PLAYER_BIOS_CACHE_FILE, "r", encoding="utf-8") as f:
-            data = json.load(f)
+        data = json.loads(pb_p.read_text(encoding="utf-8-sig"))
         return data if isinstance(data, dict) else {}
     except Exception:
         return {}
@@ -1343,8 +1407,9 @@ def load_player_bios_cache() -> dict[str, dict]:
 def save_player_bios_cache(cache_map: dict[str, dict]) -> dict[str, dict]:
     ensure_directories()
     try:
-        with open(PLAYER_BIOS_CACHE_FILE, "w", encoding="utf-8") as f:
-            json.dump(cache_map, f, indent=2)
+        pb_p = _live_player_bios()
+        pb_p.parent.mkdir(parents=True, exist_ok=True)
+        atomic_write_text(pb_p, json.dumps(cache_map, indent=2), encoding="utf-8")
     except Exception:
         pass
     return cache_map
@@ -1613,10 +1678,11 @@ def extract_card_back_blurb_and_accolades(card_row: dict, force_web_refresh: boo
 
 def load_set_blurbs_cache() -> dict[str, dict]:
     ensure_directories()
-    if not SET_BLURBS_CACHE_FILE.exists():
+    sb_p = _live_set_blurbs()
+    if not sb_p.exists():
         return {}
     try:
-        data = json.loads(SET_BLURBS_CACHE_FILE.read_text(encoding="utf-8-sig"))
+        data = json.loads(sb_p.read_text(encoding="utf-8-sig"))
         return data if isinstance(data, dict) else {}
     except Exception:
         return {}
@@ -1625,8 +1691,9 @@ def load_set_blurbs_cache() -> dict[str, dict]:
 def save_set_blurbs_cache(cache_map: dict[str, dict]) -> dict[str, dict]:
     ensure_directories()
     try:
-        SET_BLURBS_CACHE_FILE.parent.mkdir(parents=True, exist_ok=True)
-        SET_BLURBS_CACHE_FILE.write_text(json.dumps(cache_map, indent=2), encoding="utf-8")
+        sb_p = _live_set_blurbs()
+        sb_p.parent.mkdir(parents=True, exist_ok=True)
+        atomic_write_text(sb_p, json.dumps(cache_map, indent=2), encoding="utf-8")
     except Exception:
         pass
     return cache_map
@@ -1934,10 +2001,11 @@ def generate_lot_listing_copy(lot_row: dict, inv_df: pd.DataFrame) -> dict[str, 
 
 def load_listing_drafts_df() -> pd.DataFrame:
     ensure_directories()
-    if not LISTING_DRAFTS_FILE.exists():
+    ld_p = _live_listing_drafts()
+    if not ld_p.exists():
         return pd.DataFrame(columns=LISTING_DRAFTS_COLUMNS)
     try:
-        df = pd.read_csv(LISTING_DRAFTS_FILE, dtype=str, keep_default_na=False)
+        df = pd.read_csv(ld_p, dtype=str, keep_default_na=False)
         for c in LISTING_DRAFTS_COLUMNS:
             if c not in df.columns:
                 df[c] = ""
@@ -1953,7 +2021,10 @@ def save_listing_drafts_df(df: pd.DataFrame) -> pd.DataFrame:
         if c not in out.columns:
             out[c] = ""
     out = out.drop_duplicates(subset=["Draft_ID"], keep="last")[LISTING_DRAFTS_COLUMNS].reset_index(drop=True)
-    out.to_csv(LISTING_DRAFTS_FILE, index=False, encoding="utf-8-sig")
+    ld_p = _live_listing_drafts()
+    ld_p.parent.mkdir(parents=True, exist_ok=True)
+    with _cfg.interprocess_file_lock(ld_p.with_suffix(".csv.lock")):
+        atomic_write_text(ld_p, out.to_csv(index=False), encoding="utf-8-sig")
     return out
 
 
@@ -1972,7 +2043,7 @@ def delete_listing_drafts_bulk(draft_ids, drafts_path=None) -> dict:
 
     Only touches Listing_Drafts.csv (or `drafts_path`); never inventory files.
     """
-    path = Path(drafts_path) if drafts_path else Path(LISTING_DRAFTS_FILE)
+    path = Path(drafts_path) if drafts_path else _live_listing_drafts()
     ids: list = []
     for d in (draft_ids or []):
         s = str(d).strip()

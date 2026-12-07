@@ -271,11 +271,23 @@ def _run_rapidocr_detailed(img_np: np.ndarray, use_cls: Optional[bool] = None) -
                 conf = float(item[2]) if len(item) >= 3 and item[2] is not None else 0.85
                 xs = [float(pt[0]) for pt in box] if box else [0.0, 1.0]
                 ys = [float(pt[1]) for pt in box] if box else [0.0, 1.0]
-                bw = max(1.0, max(xs) - min(xs))
-                bh = max(1.0, max(ys) - min(ys))
-                cx = (min(xs) + max(xs)) * 0.5 / iw
-                cy = (min(ys) + max(ys)) * 0.5 / ih
-                out.append({"text": txt, "conf": conf, "bw": bw, "bh": bh, "cx": cx, "cy": cy})
+                x0_b, x1_b = min(xs), max(xs)
+                y0_b, y1_b = min(ys), max(ys)
+                bw = max(1.0, x1_b - x0_b)
+                bh = max(1.0, y1_b - y0_b)
+                cx = (x0_b + x1_b) * 0.5 / iw
+                cy = (y0_b + y1_b) * 0.5 / ih
+                out.append(
+                    {
+                        "text": txt,
+                        "conf": conf,
+                        "bw": bw,
+                        "bh": bh,
+                        "cx": cx,
+                        "cy": cy,
+                        "box": [round(x0_b, 2), round(y0_b, 2), round(x1_b, 2), round(y1_b, 2)],
+                    }
+                )
             return out
         except Exception as e:
             if attempt == 0:
@@ -5157,15 +5169,15 @@ from Core.cmp_indexer import (
 
 
 def _extract_cmp_code_from_blob(full_blob: Any) -> str:
-    hit = _cmp_extract_code_from_text(full_blob)
-    if hit:
-        return hit
     try:
         from Core.catalog_mmap import extract_cmp_code_5_to_9
 
-        return extract_cmp_code_5_to_9(full_blob)
+        hit59 = extract_cmp_code_5_to_9(full_blob)
+        if hit59:
+            return hit59
     except Exception:
-        return ""
+        pass
+    return _cmp_extract_code_from_text(full_blob)
 
 
 def _extract_cmp_code_from_ocr_bundle(
@@ -6205,17 +6217,31 @@ def stitch_vertical_card_number_boxes(ocr_items: list | tuple) -> list[str]:
         if not isinstance(it, dict):
             continue
         txt = strip_accents(str(it.get("text") or "")).strip().upper()
-        box = it.get("box")
-        if not txt or not isinstance(box, (list, tuple)) or len(box) < 2:
+        if not txt:
             continue
+        box = it.get("box")
         try:
-            if isinstance(box[0], (list, tuple)):
-                xs = [float(pt[0]) for pt in box]
-                ys = [float(pt[1]) for pt in box]
-                x0, x1 = min(xs), max(xs)
-                y0, y1 = min(ys), max(ys)
-            elif len(box) == 4:
-                x0, y0, x1, y1 = float(box[0]), float(box[1]), float(box[2]), float(box[3])
+            if isinstance(box, (list, tuple)) and len(box) >= 2:
+                if isinstance(box[0], (list, tuple)):
+                    xs = [float(pt[0]) for pt in box]
+                    ys = [float(pt[1]) for pt in box]
+                    x0, x1 = min(xs), max(xs)
+                    y0, y1 = min(ys), max(ys)
+                elif len(box) == 4:
+                    x0, y0, x1, y1 = float(box[0]), float(box[1]), float(box[2]), float(box[3])
+                else:
+                    continue
+            elif all(k in it for k in ("cx", "cy", "bw", "bh")):
+                bw_r = max(4.0, float(it["bw"]))
+                bh_r = max(4.0, float(it["bh"]))
+                cx_r = float(it["cx"])
+                cy_r = float(it["cy"])
+                # Support normalized [0..1] cx/cy when raw pixel box was omitted
+                scale_xy = 1000.0 if (0.0 <= cx_r <= 1.5 and 0.0 <= cy_r <= 1.5 and (bw_r > 2.0 or bh_r > 2.0)) else 1.0
+                cx_px = cx_r * scale_xy
+                cy_px = cy_r * scale_xy
+                x0, x1 = cx_px - 0.5 * bw_r, cx_px + 0.5 * bw_r
+                y0, y1 = cy_px - 0.5 * bh_r, cy_px + 0.5 * bh_r
             else:
                 continue
         except Exception:
@@ -7726,15 +7752,26 @@ def _coerce_id_crop_rgb(img: Image.Image | np.ndarray) -> np.ndarray:
     if isinstance(img, Image.Image):
         return np.ascontiguousarray(img.convert("RGB"), dtype=np.uint8)
     arr = np.asarray(img)
+    if arr.size == 0:
+        return np.zeros((1, 1, 3), dtype=np.uint8)
+    if arr.dtype == np.uint16:
+        arr = (arr >> 8).astype(np.uint8)
+    elif arr.dtype != np.uint8:
+        arr_f = np.nan_to_num(arr.astype(np.float32), nan=0.0, posinf=255.0, neginf=0.0)
+        f_max = float(arr_f.max()) if arr_f.size > 0 else 0.0
+        if 0.0 < f_max <= 1.001 and np.issubdtype(arr.dtype, np.floating):
+            arr_f = arr_f * 255.0
+        elif f_max > 255.5 and np.issubdtype(arr.dtype, np.integer):
+            arr_f = arr_f / 257.0
+        arr = np.clip(np.round(arr_f), 0.0, 255.0).astype(np.uint8)
     if arr.ndim == 2:
         arr = cv2.cvtColor(arr, cv2.COLOR_GRAY2RGB)
-    elif arr.ndim == 3 and arr.shape[2] == 4:
+    elif arr.ndim == 3 and arr.shape[2] in (1, 2):
+        arr = cv2.cvtColor(arr[:, :, 0], cv2.COLOR_GRAY2RGB)
+    elif arr.ndim == 3 and arr.shape[2] >= 4:
         arr = arr[:, :, :3]
-    if arr.dtype != np.uint8:
-        arr_f = arr.astype(np.float32)
-        if arr_f.size > 0 and float(arr_f.max()) <= 1.0:
-            arr_f = arr_f * 255.0
-        arr = np.clip(np.round(arr_f), 0, 255).astype(np.uint8)
+    elif arr.ndim != 3 or arr.shape[2] != 3:
+        return np.zeros((1, 1, 3), dtype=np.uint8)
     return np.ascontiguousarray(arr, dtype=np.uint8)
 
 
@@ -8301,7 +8338,7 @@ def invalidate_all_visual_caches(
       - Disk caches: `FEATURE_CACHE_FILE` and `_BORDER_SIG_CACHE_FILE` (pruned by `changed_sets` or removed)
       - Delegates to `Core.neural_vision.invalidate_neural_caches(...)` safely.
     """
-    global _MEM_TEMPLATE_CACHE, _BORDER_SIG_DISK_LOADED, _BORDER_SIG_DIRTY_CNT
+    global _MEM_TEMPLATE_CACHE, _MEM_TEMPLATE_CACHE_KEY, _BORDER_SIG_DISK_LOADED, _BORDER_SIG_DIRTY_CNT
 
     norm_sets = [str(s or "").strip() for s in (changed_sets or []) if str(s or "").strip()]
     canon_set_keys = {canonical_set_key(s) for s in norm_sets if s}
@@ -8312,6 +8349,7 @@ def invalidate_all_visual_caches(
 
     if _MEM_TEMPLATE_CACHE is not None:
         _MEM_TEMPLATE_CACHE = None
+        _MEM_TEMPLATE_CACHE_KEY = None
         cleared_memory.append("_MEM_TEMPLATE_CACHE")
     else:
         cleared_memory.append("_MEM_TEMPLATE_CACHE")
@@ -14414,6 +14452,7 @@ def resolve_reference_card_tolerant(
 
 
 _MEM_TEMPLATE_CACHE = None
+_MEM_TEMPLATE_CACHE_KEY: Optional[tuple[str, str]] = None
 _LAZY_VEC_CACHE: OrderedDict[str, Optional[np.ndarray]] = OrderedDict()
 _LAZY_VEC_CACHE_MAX_SIZE = 12000
 
@@ -14460,8 +14499,20 @@ def index_set_templates_and_reviewed_cards(
       - When `locked_set` or `scope_filters` is specified, scopes directory scanning and subset indexing
         strictly to the allowed sets/subsets/parallels (`is_set_subset_allowed_by_scope`).
     """
-    global _MEM_TEMPLATE_CACHE
+    global _MEM_TEMPLATE_CACHE, _MEM_TEMPLATE_CACHE_KEY
     ensure_directories()
+    eff_tmpl_dir = Path(templates_dir)
+    eff_rev_dir = Path(reviewed_dir)
+    req_cache_key = (
+        os.path.normcase(str(eff_tmpl_dir.resolve())) if eff_tmpl_dir.exists() else os.path.normcase(str(eff_tmpl_dir)),
+        os.path.normcase(str(eff_rev_dir.resolve())) if eff_rev_dir.exists() else os.path.normcase(str(eff_rev_dir)),
+    )
+    def_cache_key = (
+        os.path.normcase(str(Path(REFERENCE_TEMPLATES_DIR).resolve())) if Path(REFERENCE_TEMPLATES_DIR).exists() else os.path.normcase(str(REFERENCE_TEMPLATES_DIR)),
+        os.path.normcase(str(Path(REVIEWED_CARDS_DIR).resolve())) if Path(REVIEWED_CARDS_DIR).exists() else os.path.normcase(str(REVIEWED_CARDS_DIR)),
+    )
+    is_default_dirs = (req_cache_key == def_cache_key)
+
     locked_key = canonical_set_key(locked_set) if locked_set else ""
     norm_scope_rules: list[dict] = []
     if scope_filters:
@@ -14478,18 +14529,20 @@ def index_set_templates_and_reviewed_cards(
 
     is_scoped_query = bool(locked_key or norm_scope_rules)
 
-    if not is_scoped_query and not force_rebuild and _MEM_TEMPLATE_CACHE is not None:
+    if not is_scoped_query and not force_rebuild and _MEM_TEMPLATE_CACHE is not None and _MEM_TEMPLATE_CACHE_KEY == req_cache_key:
         return _MEM_TEMPLATE_CACHE
 
-    if not is_scoped_query and not force_rebuild and FEATURE_CACHE_FILE.exists():
+    if not is_scoped_query and is_default_dirs and not force_rebuild and FEATURE_CACHE_FILE.exists():
         try:
             with open(FEATURE_CACHE_FILE, "rb") as f:
                 cached = pickle.load(f)
             if isinstance(cached, dict) and cached.get("schema") == "v24_lazy" and isinstance(cached.get("data"), tuple):
                 _MEM_TEMPLATE_CACHE = cached["data"]
+                _MEM_TEMPLATE_CACHE_KEY = req_cache_key
                 return _MEM_TEMPLATE_CACHE
             if isinstance(cached, tuple) and len(cached) == 3:
                 _MEM_TEMPLATE_CACHE = cached
+                _MEM_TEMPLATE_CACHE_KEY = req_cache_key
                 return _MEM_TEMPLATE_CACHE
         except Exception:
             pass
@@ -14528,10 +14581,17 @@ def index_set_templates_and_reviewed_cards(
                 set_cid_map_idx = (_ci_s.get("row_by_cid") or {}) if isinstance(_ci_s, dict) else {}
             except Exception:
                 set_cid_map_idx = {}
-            for img_p in set_sub.glob("*.jpg"):
+            folder_set_disp = set_sub.name.replace("_", " ").strip()
+            folder_set_k = canonical_set_key(folder_set_disp)
+            for img_p in set_sub.iterdir():
+                if not img_p.is_file() or img_p.suffix.lower() not in (".jpg", ".jpeg", ".png", ".webp"):
+                    continue
                 parsed = parse_unified_card_filename(img_p.name)
                 if parsed is not None:
                     s_name = parsed["set"]
+                    p_sk = canonical_set_key(s_name)
+                    if folder_set_k and p_sk and folder_set_k.startswith(p_sk):
+                        s_name = folder_set_disp
                     sub_raw = parsed["subset"]
                     sub_br_raw = str(parsed.get("subset_bracket") or sub_raw)
                     cnum_raw = parsed["card_number"]
@@ -14652,7 +14712,7 @@ def index_set_templates_and_reviewed_cards(
         rev_buckets: dict[tuple[str, str, str, str], dict] = defaultdict(dict)
         for r_dir in rev_dirs:
             for img_p in r_dir.iterdir():
-                if not img_p.is_file() or img_p.suffix.lower() not in (".jpg", ".jpeg", ".png"):
+                if not img_p.is_file() or img_p.suffix.lower() not in (".jpg", ".jpeg", ".png", ".webp"):
                     continue
                 parsed = parse_unified_card_filename(img_p.name)
                 if not parsed or parsed["side"] not in ("F", "B"):
@@ -14738,13 +14798,15 @@ def index_set_templates_and_reviewed_cards(
 
     if not is_scoped_query:
         _MEM_TEMPLATE_CACHE = out_tuple
-        try:
-            def _dump_feat_cache(tmp_p: Path):
-                with open(tmp_p, "wb") as f:
-                    pickle.dump({"schema": "v24_lazy", "data": out_tuple}, f, protocol=pickle.HIGHEST_PROTOCOL)
-            atomic_write_bytes(FEATURE_CACHE_FILE, _dump_feat_cache)
-        except Exception:
-            pass
+        _MEM_TEMPLATE_CACHE_KEY = req_cache_key
+        if is_default_dirs:
+            try:
+                def _dump_feat_cache(tmp_p: Path):
+                    with open(tmp_p, "wb") as f:
+                        pickle.dump({"schema": "v24_lazy", "data": out_tuple}, f, protocol=pickle.HIGHEST_PROTOCOL)
+                atomic_write_bytes(FEATURE_CACHE_FILE, _dump_feat_cache)
+            except Exception:
+                pass
 
     return out_tuple
 
@@ -16358,7 +16420,9 @@ def _measure_side_centering(
         borderless_det = False
     else:
         card_crop = img.crop((x1, y1, x2, y2))
-        arr = np.array(card_crop)
+        if card_crop.mode != "RGB":
+            card_crop = card_crop.convert("RGB")
+        arr = np.asarray(card_crop, dtype=np.uint8)
         gray = cv2.cvtColor(arr, cv2.COLOR_RGB2GRAY)
 
         mid_y1, mid_y2 = int(ch * 0.20), int(ch * 0.80)
@@ -17328,6 +17392,10 @@ def estimate_card_pregrade(
     card_meta: Optional[dict] = None,
     batch_geometry: Optional[dict] = None,
 ) -> dict | tuple[dict, dict]:
+    if isinstance(front_img, Image.Image) and front_img.mode != "RGB":
+        front_img = front_img.convert("RGB")
+    if isinstance(back_img, Image.Image) and back_img.mode != "RGB":
+        back_img = back_img.convert("RGB")
     ov = _default_grading_overrides()
     if isinstance(overrides, dict):
         ov.update(overrides)

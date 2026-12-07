@@ -438,11 +438,11 @@ def classify_cache_ttl_tier(
     """
     pol = policy if isinstance(policy, Mapping) else load_pricing_policy()
     ttl_cfg = pol.get("cache_ttl", {})
-    hot_days = max(int(ttl_cfg.get("hot_days", 3) or 3), 1)
-    active_days = max(int(ttl_cfg.get("active_days", 7) or 7), 1)
-    stable_days = max(int(ttl_cfg.get("stable_days", 30) or 30), 1)
+    hot_days = max(int(_to_float(ttl_cfg.get("hot_days"), 3.0) or 3), 1)
+    active_days = max(int(_to_float(ttl_cfg.get("active_days"), 7.0) or 7), 1)
+    stable_days = max(int(_to_float(ttl_cfg.get("stable_days"), 30.0) or 30), 1)
     active_val_thresh = _to_float(ttl_cfg.get("active_value_threshold"), 5.00)
-    current_year = int(ttl_cfg.get("current_release_year", 2026) or 2026)
+    current_year = int(_to_float(ttl_cfg.get("current_release_year"), 2026.0) or 2026)
 
     set_name = _get_field(card, "Set", "set")
     subset = _get_field(card, "Subset", "Subset_Parallel", "subset")
@@ -630,8 +630,10 @@ def evaluate_comp_candidate(
     """
     norm_card = normalize_card_input(card)
     title = _clean_str(listing.get("title") or listing.get("name"))
-    item_price = _to_float(listing.get("item_price", listing.get("price")), -1.0)
-    shipping_price = max(_to_float(listing.get("shipping_price", listing.get("shipping")), 0.0), 0.0)
+    raw_ip = listing.get("item_price") if listing.get("item_price") is not None else listing.get("price")
+    raw_sp = listing.get("shipping_price") if listing.get("shipping_price") is not None else listing.get("shipping")
+    item_price = _to_float(raw_ip, -1.0)
+    shipping_price = max(_to_float(raw_sp, 0.0), 0.0)
     sale_date = _clean_str(listing.get("sale_date") or listing.get("sold_date") or listing.get("date"))
     url = _clean_str(listing.get("url") or listing.get("link"))
 
@@ -1310,10 +1312,12 @@ def fetch_cardsight_population(
 
     if not isinstance(resp, Mapping):
         return {"psa10_pop": None, "total_pop": None, "gem_rate": None}
-    psa10 = resp.get("psa10_pop", resp.get("psa_10", resp.get("gem_pop")))
-    total = resp.get("total_pop", resp.get("total_graded", resp.get("total")))
-    p10_i = int(psa10) if psa10 is not None and str(psa10).isdigit() else None
-    tot_i = int(total) if total is not None and str(total).isdigit() else None
+    psa10 = next((resp.get(k) for k in ("psa10_pop", "psa_10", "gem_pop") if resp.get(k) is not None), None)
+    total = next((resp.get(k) for k in ("total_pop", "total_graded", "total") if resp.get(k) is not None), None)
+    p10_f = _to_float(psa10, -1.0)
+    tot_f = _to_float(total, -1.0)
+    p10_i = int(p10_f) if p10_f >= 0 else None
+    tot_i = int(tot_f) if tot_f >= 0 else None
     gem_r = round(p10_i / tot_i, 4) if (p10_i is not None and tot_i and tot_i > 0) else None
     return {"psa10_pop": p10_i, "total_pop": tot_i, "gem_rate": gem_r}
 
@@ -1879,20 +1883,44 @@ def price_single_card(
                 explicit_high_value=explicit_high_value,
                 db_path=db_path,
             )
-            if allowed and transport is not None:
-                resp = transport(
-                    {
-                        "source": "cardsight_single",
-                        "endpoint": "pricing.card",
-                        "method": "GET",
-                        "url": "https://api.cardsight.ai/v1/pricing/card",
-                        "headers": {"Authorization": f"Bearer {_vault.get_secret('CARDSIGHT_API_KEY').reveal()}"},
-                        "card": norm_card,
-                    }
-                )
+            if allowed:
+                cs_sec = _vault.get_secret("CARDSIGHT_API_KEY")
+                cs_hdrs = {"Authorization": f"Bearer {cs_sec.reveal()}"} if cs_sec else {}
+                req_single = {
+                    "source": "cardsight_single",
+                    "endpoint": "pricing.card",
+                    "method": "GET",
+                    "url": "https://api.cardsight.ai/v1/pricing/card",
+                    "headers": cs_hdrs,
+                    "card": norm_card,
+                }
+                if transport is not None:
+                    resp = transport(req_single)
+                else:
+                    _throttle_cardsight_live()
+                    try:
+                        r_cs = requests.get(
+                            req_single["url"],
+                            headers=cs_hdrs,
+                            params={
+                                "set": norm_card["Set"],
+                                "subset": norm_card["Subset"],
+                                "card_number": norm_card["Card_Number"],
+                                "player": norm_card["Player"],
+                                "print_run": norm_card["Print_Run"],
+                            },
+                            timeout=10.0,
+                        )
+                        resp = r_cs.json() if r_cs.status_code == 200 else {}
+                    except Exception:
+                        resp = {}
                 if isinstance(resp, Mapping) and _to_float(resp.get("raw_price"), 0.0) > 0:
                     increment_quota_usage("cardsight", 1, db_path=db_path)
                     fallback_val = _to_float(resp.get("raw_price"), 0.0)
+                    if _to_float(resp.get("psa9_price"), 0.0) > 0:
+                        psa9_comps = [_to_float(resp.get("psa9_price"), 0.0)]
+                    if _to_float(resp.get("psa10_price"), 0.0) > 0:
+                        psa10_comps = [_to_float(resp.get("psa10_price"), 0.0)]
                     source_label = "CardSightAI Verified"
                     confidence = "catalog_index"
 
@@ -2102,28 +2130,30 @@ def apply_valuation_to_inventory_and_batches(
     def _apply_to_csv(csv_path: Path) -> int:
         if not csv_path.exists():
             return 0
-        df = pd.read_csv(csv_path, dtype=str, keep_default_na=False)
-        if "SKU" not in df.columns or df.empty:
-            return 0
-        count = 0
-        for col in canonical_cols:
-            if col not in df.columns:
-                df[col] = ""
-        for idx, row_sku in df["SKU"].items():
-            s_key = str(row_sku).strip()
-            res = results_by_sku.get(s_key)
-            if not res:
-                continue
+        lock_path = csv_path.with_suffix(csv_path.suffix + ".lock")
+        with _cfg.interprocess_file_lock(lock_path):
+            df = pd.read_csv(csv_path, dtype=str, keep_default_na=False)
+            if "SKU" not in df.columns or df.empty:
+                return 0
+            count = 0
             for col in canonical_cols:
-                if col in res and res[col] is not None:
-                    df.at[idx, col] = str(res[col])
-            for ocol in optional_cols:
-                if ocol in df.columns and ocol in res and res[ocol] is not None:
-                    df.at[idx, ocol] = str(res[ocol])
-            count += 1
-        if count > 0:
-            _cfg.atomic_write_text(csv_path, df.to_csv(index=False))
-        return count
+                if col not in df.columns:
+                    df[col] = ""
+            for idx, row_sku in df["SKU"].items():
+                s_key = str(row_sku).strip()
+                res = results_by_sku.get(s_key)
+                if not res:
+                    continue
+                for col in canonical_cols:
+                    if col in res and res[col] is not None:
+                        df.at[idx, col] = str(res[col])
+                for ocol in optional_cols:
+                    if ocol in df.columns and ocol in res and res[ocol] is not None:
+                        df.at[idx, ocol] = str(res[ocol])
+                count += 1
+            if count > 0:
+                _cfg.atomic_write_text(csv_path, df.to_csv(index=False), encoding="utf-8-sig")
+            return count
 
     if inventory_path is not None:
         updated_inv = _apply_to_csv(Path(inventory_path))
@@ -2133,29 +2163,30 @@ def apply_valuation_to_inventory_and_batches(
         meta_path = bm_path.parent / "batch_items_metadata.json"
         if meta_path.exists():
             try:
-                meta = json.loads(meta_path.read_text(encoding="utf-8"))
-                if isinstance(meta, dict):
-                    mut = False
-                    items_dict = meta.get("items") if isinstance(meta.get("items"), dict) else meta
-                    for s_key, res in results_by_sku.items():
-                        if s_key in items_dict and isinstance(items_dict[s_key], dict):
-                            for k_sem in (
-                                "Rip_Status",
-                                "Is_Rip_Card",
-                                "Shipping_Tier",
-                                "Shipping_Cost_Est",
-                                "Net_Pocket_Profit",
-                                "Grading_Net_EV",
-                                "Grading_ROI_Pct",
-                                "Cache_TTL_Tier",
-                                "Comp_Count",
-                                "Comp_Confidence",
-                            ):
-                                if k_sem in res:
-                                    items_dict[s_key][k_sem] = res[k_sem]
-                            mut = True
-                    if mut:
-                        _cfg.atomic_write_text(meta_path, json.dumps(meta, indent=2))
+                with _cfg.interprocess_file_lock(meta_path.with_suffix(".json.lock")):
+                    meta = json.loads(meta_path.read_text(encoding="utf-8-sig"))
+                    if isinstance(meta, dict):
+                        mut = False
+                        items_dict = meta.get("items") if isinstance(meta.get("items"), dict) else meta
+                        for s_key, res in results_by_sku.items():
+                            if s_key in items_dict and isinstance(items_dict[s_key], dict):
+                                for k_sem in (
+                                    "Rip_Status",
+                                    "Is_Rip_Card",
+                                    "Shipping_Tier",
+                                    "Shipping_Cost_Est",
+                                    "Net_Pocket_Profit",
+                                    "Grading_Net_EV",
+                                    "Grading_ROI_Pct",
+                                    "Cache_TTL_Tier",
+                                    "Comp_Count",
+                                    "Comp_Confidence",
+                                ):
+                                    if k_sem in res:
+                                        items_dict[s_key][k_sem] = res[k_sem]
+                                mut = True
+                        if mut:
+                            _cfg.atomic_write_text(meta_path, json.dumps(meta, indent=2, ensure_ascii=False), encoding="utf-8")
             except Exception:
                 pass
 
