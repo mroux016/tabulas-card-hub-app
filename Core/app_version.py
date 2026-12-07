@@ -9,7 +9,7 @@ CHANGELOG_JSON_PATH = Path(__file__).resolve().parent.parent / "CHANGELOG.json"
 DEFAULT_FALLBACK_VERSION = "0.29.0-beta.3"
 DEFAULT_FALLBACK_DATE = "2026-12-06"
 DEFAULT_FALLBACK_TITLE = (
-    "DPAPI CardSightAI 1-Call Identification, 3-Stage Parallel Funnel & Scanner Prototype Memory, Instant Frame-1 Guided Review & 0ms Parallel Swaps, Atomic Full-Res Rotation Sync & Active-Only Queue Progress"
+    "DPAPI CardSightAI 1-Call Identification (Dual Legacy/API Signatures & Catalog Auto-Resolve), 3-Stage Parallel Funnel & Scanner Prototype Memory, Instant Frame-1 Guided Review & 0ms Parallel Swaps, Atomic Full-Res Rotation Sync & Active-Only Queue Progress"
 )
 
 _PRE_STAGE_RANKS = {

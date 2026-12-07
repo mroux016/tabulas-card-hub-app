@@ -996,13 +996,13 @@ def _call_with_supported_kwargs(fn: Callable, /, *args, **kwargs):
     """Calls `fn(*args, **filtered_kwargs)` keeping only kwargs accepted by `fn` unless `fn` accepts `**kwargs`."""
     try:
         sig = inspect.signature(fn)
-        params = sig.parameters
-        if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
-            return fn(*args, **kwargs)
-        filtered = {k: v for k, v in kwargs.items() if k in params}
-        return fn(*args, **filtered)
-    except Exception:
+    except (TypeError, ValueError):
         return fn(*args, **kwargs)
+    params = sig.parameters
+    if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        return fn(*args, **kwargs)
+    filtered = {k: v for k, v in kwargs.items() if k in params}
+    return fn(*args, **filtered)
 
 
 def _normalize_card_size_mode(value: Any) -> str:
