@@ -2044,6 +2044,24 @@ def reprocess_batch_from_scratch(payload: Optional[dict[str, Any]] = None) -> tu
         or db_canonical_name
         or batch_name
     )
+    if callable(cancel_fn):
+        seen_cancel_aliases = {batch_name}
+        for alias_cand in (
+            canonical_batch_name,
+            b_dir.name,
+            sanitized_name,
+            batch_name.replace(" ", "_"),
+            batch_name.replace("_", " "),
+            canonical_batch_name.replace(" ", "_"),
+            canonical_batch_name.replace("_", " "),
+        ):
+            ac = str(alias_cand or "").strip()
+            if ac and ac not in seen_cancel_aliases:
+                seen_cancel_aliases.add(ac)
+                try:
+                    cancel_fn(ac, db_path=db_path)
+                except Exception:
+                    pass
     dst_incoming = existing_inc_dir if (existing_inc_dir is not None and existing_inc_dir.parent == incoming_root) else (incoming_root / canonical_batch_name)
 
     if saved_assignment is None:

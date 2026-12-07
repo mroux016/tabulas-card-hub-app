@@ -25,7 +25,7 @@ import re
 import threading
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Mapping, Optional, Sequence
 
 import cv2
 import numpy as np
@@ -1190,6 +1190,14 @@ class ZeroShotParallelInferencer:
                 loaded = _load_rgb_image_any(img_source)
                 if loaded is None or loaded.size == 0:
                     return None
+                try:
+                    from Core.prototype_composites import is_macro_snippet_reference
+
+                    is_mac, _ = is_macro_snippet_reference(loaded, subset_name=subset_name, is_rgb=True)
+                    if is_mac:
+                        return None
+                except Exception:
+                    pass
                 if (loaded.shape[1], loaded.shape[0]) != (560, 784):
                     loaded = cv2.resize(loaded, (560, 784), interpolation=cv2.INTER_AREA)
                 rgb = loaded
@@ -1198,8 +1206,33 @@ class ZeroShotParallelInferencer:
                 if loaded is None:
                     return None
                 rgb = _ensure_rgb_uint8(loaded)
+                try:
+                    from Core.prototype_composites import is_macro_snippet_reference
+
+                    is_mac, _ = is_macro_snippet_reference(rgb, subset_name=subset_name, is_rgb=True)
+                    if is_mac:
+                        return None
+                except Exception:
+                    pass
             else:
                 rgb = _ensure_rgb_uint8(img_source)
+                try:
+                    from Core.prototype_composites import is_macro_snippet_reference
+
+                    is_mac, _ = is_macro_snippet_reference(rgb, subset_name=subset_name, is_rgb=True)
+                    if is_mac:
+                        return None
+                except Exception:
+                    pass
+        else:
+            try:
+                from Core.prototype_composites import is_macro_snippet_reference
+
+                is_mac, _ = is_macro_snippet_reference(rgb, subset_name=subset_name, is_rgb=True)
+                if is_mac:
+                    return None
+            except Exception:
+                pass
 
         int_v, border_g, full_v = self.extractor.extract(rgb)
         color_v, finish_v = self.extractor.extract_color_finish_vectors(border_g)
@@ -1311,6 +1344,7 @@ class ZeroShotParallelInferencer:
         scanner_source: Optional[str] = None,
         canonical_insert_root: Optional[str] = None,
         base_insert_prior_margin: float = 0.06,
+        eliminate_base_and_insert_root: bool = False,
     ) -> list[ParallelCandidateScore]:
         """
         Scores and ranks all `candidate_parallels` descending by `total_score`
@@ -1609,8 +1643,17 @@ class ZeroShotParallelInferencer:
         # Strong Base-Insert Prior Gate: for non-Base Insert families (e.g. "Beam Team",
         # "Stars of MLB", "All Etch"), non-canonical parallels (Pink Foil, Green Foil, Koi Fish, etc.)
         # must clear `>= base_insert_prior_margin` (0.06) AND carry explicit color/foil evidence
-        # (direct_sim, style_delta_sim, or prototype_sim) over the canonical insert root.
-        if insert_root_nk and len(results) > 1:
+        # (direct_sim, style_delta_sim, or prototype_sim) over the canonical insert root — UNLESS
+        # Stage 2 (`eliminate_base_and_insert_root=True`) already proved the physical border is non-Base!
+        if eliminate_base_and_insert_root and len(results) > 1:
+            non_root_res = [
+                r
+                for r in results
+                if not r.taxonomy.is_base and (not insert_root_nk or _norm_subset_key(r.subset_name) != insert_root_nk)
+            ]
+            if non_root_res:
+                results = non_root_res
+        elif insert_root_nk and len(results) > 1:
             root_entry = next(
                 (r for r in results if _norm_subset_key(r.subset_name) == insert_root_nk),
                 None,
@@ -2471,8 +2514,8 @@ def _is_toploader_hint_or_pvc_band(
 ) -> tuple[bool, float]:
     """
     Detects whether `rgb` is a `TL_*` toploader scan via explicit holder/filename hint OR
-    characteristic blue-tinted rigid PVC plastic (`BGR~(225,195,185)`, OpenCV `H~102..124`)
-    in the `5.0%–11.8%` outer ring surrounding an inner physical card edge.
+    characteristic blue-tinted rigid PVC plastic (`BGR~(225,195,185)`, OpenCV `H~98..126`)
+    in the outer ring or asymmetric open-top pocket margins (both portrait `h > w` and landscape `w > h`).
     Returns `(is_toploader, pvc_blue_fraction)`.
     """
     h_low = str(holder_type or "").strip().lower()
@@ -2482,6 +2525,7 @@ def _is_toploader_hint_or_pvc_band(
         or any(seg.startswith("tl_") or seg.startswith("tl-") for seg in re.split(r"[/\\]+", s_low) if seg)
         or "toploader" in s_low
     )
+    explicit_non_tl = h_low in ("raw", "none", "penny_sleeve", "penny-sleeve", "ps", "sleeve")
 
     h, w = rgb.shape[:2]
     if h < 48 or w < 48:
@@ -2491,48 +2535,174 @@ def _is_toploader_hint_or_pvc_band(
     sm = cv2.resize(rgb, (sm_w, sm_h), interpolation=cv2.INTER_AREA)
     hsv = cv2.cvtColor(sm, cv2.COLOR_RGB2HSV).astype(np.float32)
 
+    def _pvc_frac_in_mask(mask: np.ndarray) -> float:
+        if not np.any(mask):
+            return 0.0
+        h_p = hsv[:, :, 0][mask]
+        s_p = hsv[:, :, 1][mask]
+        v_p = hsv[:, :, 2][mask]
+        b_dom = sm[:, :, 2][mask].astype(np.float32) - sm[:, :, 0][mask].astype(np.float32)
+        pvc_px = (
+            (h_p >= 96.0)
+            & (h_p <= 128.0)
+            & (s_p >= 12.0)
+            & (s_p <= 105.0)
+            & (v_p >= 142.0)
+            & (b_dom >= 9.0)
+        )
+        return float(np.mean(pvc_px))
+
     pvc_mask = np.zeros((sm_h, sm_w), dtype=bool)
-    o_y, i_y = max(2, int(round(sm_h * 0.050))), max(4, int(round(sm_h * 0.118)))
-    o_x, i_x = max(2, int(round(sm_w * 0.050))), max(4, int(round(sm_w * 0.118)))
+    o_y, i_y = max(2, int(round(sm_h * 0.030))), max(4, int(round(sm_h * 0.105)))
+    o_x, i_x = max(2, int(round(sm_w * 0.030))), max(4, int(round(sm_w * 0.105)))
     pvc_mask[o_y : sm_h - o_y, o_x : sm_w - o_x] = True
     pvc_mask[i_y : sm_h - i_y, i_x : sm_w - i_x] = False
+    pvc_frac = _pvc_frac_in_mask(pvc_mask)
 
-    h_p = hsv[:, :, 0][pvc_mask]
-    s_p = hsv[:, :, 1][pvc_mask]
-    v_p = hsv[:, :, 2][pvc_mask]
-    b_dom = sm[:, :, 2][pvc_mask].astype(np.float32) - sm[:, :, 0][pvc_mask].astype(np.float32)
-
-    if h_p.size == 0:
-        return explicit_tl, 0.0
-
-    pvc_pixels = (
-        (h_p >= 98.0)
-        & (h_p <= 126.0)
-        & (s_p >= 14.0)
-        & (s_p <= 95.0)
-        & (v_p >= 150.0)
-        & (b_dom >= 10.0)
-    )
-    pvc_frac = float(np.mean(pvc_pixels))
     if explicit_tl:
         return True, pvc_frac
+    if explicit_non_tl:
+        return False, pvc_frac
 
-    # Auto-detect unlabelled TL scan if >= 48% of the 5.0%-11.8% band is cool-blue PVC plastic
-    # AND there is a clear inner card edge step at ~11%-16% inset
-    if pvc_frac >= 0.48 and h_low in ("", "auto"):
+    # Also measure per-side bands (handling asymmetric up-to-18% open-top pocket seating in portrait or landscape)
+    side_masks = []
+    for (y0, y1, x0, x1) in (
+        (int(sm_h * 0.025), int(sm_h * 0.155), int(sm_w * 0.15), int(sm_w * 0.85)),  # Top
+        (int(sm_h * 0.845), int(sm_h * 0.975), int(sm_w * 0.15), int(sm_w * 0.85)),  # Bottom
+        (int(sm_h * 0.15), int(sm_h * 0.85), int(sm_w * 0.025), int(sm_w * 0.155)),  # Left
+        (int(sm_h * 0.15), int(sm_h * 0.85), int(sm_w * 0.845), int(sm_w * 0.975)),  # Right
+    ):
+        m_s = np.zeros((sm_h, sm_w), dtype=bool)
+        m_s[max(0, y0) : min(sm_h, y1), max(0, x0) : min(sm_w, x1)] = True
+        side_masks.append(_pvc_frac_in_mask(m_s))
+    high_pvc_sides = sum(1 for f_s in side_masks if f_s >= 0.42)
+    eff_pvc_frac = max(pvc_frac, float(np.mean(sorted(side_masks, reverse=True)[:3])))
+
+    if (pvc_frac >= 0.42 or high_pvc_sides >= 3) and h_low in ("", "auto"):
         gray = cv2.cvtColor(sm, cv2.COLOR_RGB2GRAY).astype(np.float32)
         gx = np.abs(cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3))
         gy = np.abs(cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3))
-        ix0, ix1 = int(round(sm_w * 0.105)), int(round(sm_w * 0.165))
-        iy0, iy1 = int(round(sm_h * 0.105)), int(round(sm_h * 0.165))
+        ix0, ix1 = int(round(sm_w * 0.055)), int(round(sm_w * 0.215))
+        iy0, iy1 = int(round(sm_h * 0.055)), int(round(sm_h * 0.215))
         edge_peak = max(
             float(np.max(gx[int(sm_h * 0.2) : int(sm_h * 0.8), ix0:ix1])) if ix1 > ix0 else 0.0,
             float(np.max(gy[iy0:iy1, int(sm_w * 0.2) : int(sm_w * 0.8)])) if iy1 > iy0 else 0.0,
         )
-        if edge_peak >= 18.0:
-            return True, pvc_frac
+        if edge_peak >= 16.0:
+            return True, eff_pvc_frac
 
-    return False, pvc_frac
+    return False, eff_pvc_frac
+
+
+def _is_penny_sleeve_hint_or_halo(
+    rgb: np.ndarray,
+    holder_type: str = "auto",
+    source_hint: str = "",
+) -> bool:
+    """Detects `PS_*` penny-sleeve scans via explicit holder/filename hint or clear polypropylene sleeve rim."""
+    h_low = str(holder_type or "").strip().lower()
+    s_low = str(source_hint or "").strip().lower()
+    if h_low in ("raw", "none", "toploader", "top_loader", "top-loader", "tl"):
+        return False
+    if (
+        h_low in ("penny_sleeve", "penny-sleeve", "ps", "sleeve")
+        or any(seg.startswith("ps_") or seg.startswith("ps-") for seg in re.split(r"[/\\]+", s_low) if seg)
+        or "penny_sleeve" in s_low
+        or "pennysleeve" in s_low
+    ):
+        return True
+    return False
+
+
+def _shave_residual_pvc_rim(
+    rgb_full: np.ndarray,
+    x1: int,
+    y1: int,
+    x2: int,
+    y2: int,
+    *,
+    is_landscape: bool,
+    min_asp: float,
+    max_asp: float,
+) -> tuple[int, int, int, int]:
+    """
+    Guarantees `0%` PVC rim remains inside `(x1, y1, x2, y2)` by checking the outer `0%–6%`
+    of each side for cool-blue PVC pixels (`H in 96..128`, `B - R >= 9`, `V >= 138`) followed
+    by an inward transition to physical cardstock.
+    """
+    h, w = rgb_full.shape[:2]
+    crop = rgb_full[y1:y2, x1:x2]
+    ch, cw = crop.shape[:2]
+    if ch < 48 or cw < 48:
+        return x1, y1, x2, y2
+
+    hsv = cv2.cvtColor(crop, cv2.COLOR_RGB2HSV).astype(np.float32)
+    b_dom = crop[:, :, 2].astype(np.float32) - crop[:, :, 0].astype(np.float32)
+    pvc_map = (
+        (hsv[:, :, 0] >= 96.0)
+        & (hsv[:, :, 0] <= 128.0)
+        & (hsv[:, :, 1] >= 12.0)
+        & (hsv[:, :, 1] <= 105.0)
+        & (hsv[:, :, 2] >= 138.0)
+        & (b_dom >= 9.0)
+    ).astype(np.float32)
+
+    ys0, ys1 = int(ch * 0.22), int(ch * 0.78)
+    xs0, xs1 = int(cw * 0.22), int(cw * 0.78)
+    max_shave_y = max(3, int(round(ch * 0.085)))
+    max_shave_x = max(3, int(round(cw * 0.085)))
+
+    def _find_pvc_exit(prof_1d: np.ndarray, max_k: int) -> int:
+        if prof_1d.size < 6 or float(np.mean(prof_1d[: min(3, len(prof_1d))])) < 0.35:
+            return 0
+        # Only shave if interior past `max_k` is NOT a blue-bordered card itself!
+        interior_ref = float(np.mean(prof_1d[min(len(prof_1d) - 1, max_k) : min(len(prof_1d), max_k + 8)]))
+        if interior_ref >= 0.45:
+            return 0
+        for k in range(1, min(max_k, len(prof_1d) - 2) + 1):
+            if float(np.mean(prof_1d[k : min(len(prof_1d), k + 3)])) < 0.10:
+                return k
+        return 0
+
+    dy_top = _find_pvc_exit(pvc_map[:, xs0:xs1].mean(axis=1), max_shave_y)
+    dy_bot = _find_pvc_exit(pvc_map[::-1, xs0:xs1].mean(axis=1), max_shave_y)
+    dx_left = _find_pvc_exit(pvc_map[ys0:ys1, :].mean(axis=0), max_shave_x)
+    dx_right = _find_pvc_exit(pvc_map[ys0:ys1, ::-1].mean(axis=0), max_shave_x)
+
+    nx1 = min(x2 - 32, x1 + dx_left)
+    nx2 = max(nx1 + 32, x2 - dx_right)
+    ny1 = min(y2 - 32, y1 + dy_top)
+    ny2 = max(ny1 + 32, y2 - dy_bot)
+
+    ncw = max(16, nx2 - nx1)
+    nch = max(16, ny2 - ny1)
+    cur_asp = (ncw / float(nch)) if is_landscape else (nch / float(ncw))
+    if not (min_asp <= cur_asp <= max_asp):
+        clamped_asp = min(max_asp, max(min_asp, cur_asp))
+        if is_landscape:
+            # Adjust width or height INWARD (never expanding back into shaved PVC!)
+            if cur_asp > max_asp:
+                target_cw = int(round(nch * clamped_asp))
+                cx = (nx1 + nx2) // 2
+                nx1 = max(nx1, cx - target_cw // 2)
+                nx2 = min(nx2, nx1 + target_cw)
+            else:
+                target_ch = int(round(ncw / clamped_asp))
+                cy = (ny1 + ny2) // 2
+                ny1 = max(ny1, cy - target_ch // 2)
+                ny2 = min(ny2, ny1 + target_ch)
+        else:
+            if cur_asp > max_asp:
+                target_ch = int(round(ncw * clamped_asp))
+                cy = (ny1 + ny2) // 2
+                ny1 = max(ny1, cy - target_ch // 2)
+                ny2 = min(ny2, ny1 + target_ch)
+            else:
+                target_cw = int(round(nch / clamped_asp))
+                cx = (nx1 + nx2) // 2
+                nx1 = max(nx1, cx - target_cw // 2)
+                nx2 = min(nx2, nx1 + target_cw)
+    return int(max(0, nx1)), int(max(0, ny1)), int(min(w, nx2)), int(min(h, ny2))
 
 
 def locate_inner_card_in_toploader(
@@ -2541,22 +2711,23 @@ def locate_inner_card_in_toploader(
     holder_type: str = "auto",
     source_hint: str = "",
     target_aspect: float = 1.40,
-    aspect_tol: float = 0.04,
+    aspect_tol: float = 0.045,
 ) -> dict[str, Any]:
     """
-    Aspect-Constrained Inner-Card Locator for `TL_*` toploader scans:
-      - Recognizes that `5.0%–11.8%` on `TL_*` scans is blue-tinted PVC plastic
-        (`BGR~(225,195,185)`, OpenCV `H~111–113`).
-      - Locates the inner `3.5"x2.5"` physical card (`~11.5%–14.5%` inset, aspect `1.40 ± 0.04`).
-      - Builds the true border sampling mask strictly at `0.8%–3.3%` INSIDE the located card edge.
+    Universal Aspect-Constrained Inner-Card Locator for BOTH:
+      - `TL_*` Toploader scans in **landscape (`w > h`)** AND **portrait (`h > w`)**,
+        including asymmetric up-to-`18%`+ open-top toploader pocket depth (`0%` PVC rim), AND
+      - `PS_*` Penny Sleeve scans (`2%–9.5%` clear polypropylene sleeve halo).
+    Builds the true border sampling mask strictly at `0.8%–3.3%` INSIDE the located physical card edge.
     """
     rgb = _ensure_rgb_uint8(img_rgb)
     h, w = rgb.shape[:2]
     is_tl, pvc_frac = _is_toploader_hint_or_pvc_band(rgb, holder_type=holder_type, source_hint=source_hint)
+    is_ps = (not is_tl) and _is_penny_sleeve_hint_or_halo(rgb, holder_type=holder_type, source_hint=source_hint)
     is_landscape = w > h
 
-    if not is_tl or h < 48 or w < 48:
-        # Already a raw/penny-sleeve/cropped card: full box is the card, border at 0.8%-3.3% inside
+    if (not is_tl and not is_ps) or h < 48 or w < 48:
+        # Already a raw/cropped card: full box is the card, border at 0.8%-3.3% inside
         oy = max(1, int(round(h * 0.008)))
         ox = max(1, int(round(w * 0.008)))
         iy = max(oy + 2, int(round(h * 0.033)))
@@ -2567,6 +2738,8 @@ def locate_inner_card_in_toploader(
         asp = float(max(h, w)) / float(max(1, min(h, w)))
         return {
             "is_toploader": False,
+            "is_penny_sleeve": False,
+            "holder_stripped": False,
             "pvc_blue_fraction": round(pvc_frac, 4),
             "box_px": (0, 0, w, h),
             "insets_frac": (0.0, 0.0, 0.0, 0.0),
@@ -2575,19 +2748,18 @@ def locate_inner_card_in_toploader(
             "border_ring_mask": bmask,
         }
 
-    # Work on a deterministic medium-res grid for sub-millisecond edge & PVC-exit profiling
-    sm_w, sm_h = (320, 228) if is_landscape else (228, 320)
+    # Work on a deterministic medium-res grid for sub-millisecond edge & PVC/sleeve-exit profiling
+    sm_w, sm_h = (336, 240) if is_landscape else (240, 336)
     sm = cv2.resize(rgb, (sm_w, sm_h), interpolation=cv2.INTER_AREA)
     gray = cv2.cvtColor(sm, cv2.COLOR_RGB2GRAY).astype(np.float32)
     hsv = cv2.cvtColor(sm, cv2.COLOR_RGB2HSV).astype(np.float32)
     lab = cv2.cvtColor(sm, cv2.COLOR_RGB2LAB).astype(np.float32)
 
-    # Blue PVC plastic indicator map: high in PVC (`H~111-113`, `B > R`), drops at physical card edge
     b_minus_r = sm[:, :, 2].astype(np.float32) - sm[:, :, 0].astype(np.float32)
     pvc_likeness = (
-        ((hsv[:, :, 0] >= 98.0) & (hsv[:, :, 0] <= 126.0)).astype(np.float32)
-        * np.clip((b_minus_r - 6.0) / 28.0, 0.0, 1.0)
-        * np.clip((hsv[:, :, 2] - 135.0) / 80.0, 0.0, 1.0)
+        ((hsv[:, :, 0] >= 96.0) & (hsv[:, :, 0] <= 128.0)).astype(np.float32)
+        * np.clip((b_minus_r - 5.0) / 26.0, 0.0, 1.0)
+        * np.clip((hsv[:, :, 2] - 132.0) / 80.0, 0.0, 1.0)
     )
 
     gx = np.abs(cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3))
@@ -2603,52 +2775,85 @@ def locate_inner_card_in_toploader(
         grad_prof: np.ndarray,
         lab_step_prof: np.ndarray,
         pvc_prof: np.ndarray,
-        min_frac: float = 0.098,
-        max_frac: float = 0.158,
-        prior_center: float = 0.130,
+        min_frac: float,
+        max_frac: float,
+        prior_center: float,
+        prior_sigma: float,
     ) -> list[tuple[int, float]]:
-        k_min = max(3, int(round(axis_len * min_frac)))
-        k_max = min(axis_len // 3, max(k_min + 2, int(round(axis_len * max_frac))))
+        k_min = max(1, int(round(axis_len * min_frac)))
+        k_max = min(int(axis_len * 0.36), max(k_min + 2, int(round(axis_len * max_frac))))
         cands: list[tuple[int, float]] = []
         for k in range(k_min, k_max + 1):
             frac = k / float(axis_len)
-            # Never land inside the 5.0%-11.0% outer PVC rail unless strong non-PVC step already occurred
-            out_pvc = float(np.mean(pvc_prof[max(1, k - 6) : k])) if k > 1 else 0.0
+            out_pvc = float(np.mean(pvc_prof[max(0, k - 6) : k])) if k > 0 else 0.0
             in_pvc = float(np.mean(pvc_prof[k : min(axis_len, k + 6)]))
             pvc_drop = max(0.0, out_pvc - in_pvc)
-            g_s = min(75.0, float(grad_prof[k]))
-            l_s = min(42.0, float(lab_step_prof[min(len(lab_step_prof) - 1, max(0, k - 1))]))
-            # Gaussian prior centered on 13.0% (11.5%-14.5% nominal inset)
-            prior_pen = ((frac - prior_center) / 0.024) ** 2
-            pvc_inside_pen = 24.0 * in_pvc if frac < 0.115 else 8.0 * in_pvc
-            sc = g_s * 0.45 + l_s * 1.05 + pvc_drop * 65.0 - prior_pen * 6.5 - pvc_inside_pen
+            g_s = min(80.0, float(grad_prof[min(len(grad_prof) - 1, k)]))
+            l_s = min(45.0, float(lab_step_prof[min(len(lab_step_prof) - 1, max(0, k - 1))]))
+            prior_pen = ((frac - prior_center) / max(0.015, prior_sigma)) ** 2
+            if is_tl:
+                pvc_inside_pen = 32.0 * in_pvc if frac < 0.125 else 14.0 * in_pvc
+                sc = g_s * 0.45 + l_s * 1.10 + pvc_drop * 72.0 - prior_pen * 3.8 - pvc_inside_pen
+            else:
+                # Penny sleeve: look for sharp outer sleeve-to-cardstock gradient + LAB step
+                sc = g_s * 0.65 + l_s * 1.25 - prior_pen * 4.5
             cands.append((k, sc))
         cands.sort(key=lambda kv: kv[1], reverse=True)
-        return cands[:6]
+        return cands[:8]
+
+    if is_tl:
+        # Open-top pocket sits along the long axis (Top/Bottom in portrait, Left/Right in landscape)
+        # and can reach 18%-22% inset while the seated opposite edge can be 4.5%-15%!
+        if is_landscape:
+            lr_min, lr_max, lr_center, lr_sigma = 0.045, 0.225, 0.130, 0.055
+            tb_min, tb_max, tb_center, tb_sigma = 0.045, 0.185, 0.125, 0.040
+        else:
+            lr_min, lr_max, lr_center, lr_sigma = 0.045, 0.185, 0.125, 0.040
+            tb_min, tb_max, tb_center, tb_sigma = 0.045, 0.225, 0.130, 0.055
+    else:
+        # Penny sleeve (`PS_*`): 0.8%-9.5% clear polypropylene rim
+        lr_min, lr_max, lr_center, lr_sigma = 0.008, 0.100, 0.040, 0.032
+        tb_min, tb_max, tb_center, tb_sigma = 0.008, 0.100, 0.040, 0.032
 
     left_cands = _score_edge_candidates(
         sm_w,
         gx[y_span0:y_span1, :].mean(axis=0),
         lab_gx[y_span0:y_span1, :].mean(axis=0),
         pvc_likeness[y_span0:y_span1, :].mean(axis=0),
+        lr_min,
+        lr_max,
+        lr_center,
+        lr_sigma,
     )
     right_cands = _score_edge_candidates(
         sm_w,
         gx[y_span0:y_span1, ::-1].mean(axis=0),
         lab_gx[y_span0:y_span1, ::-1].mean(axis=0),
         pvc_likeness[y_span0:y_span1, ::-1].mean(axis=0),
+        lr_min,
+        lr_max,
+        lr_center,
+        lr_sigma,
     )
     top_cands = _score_edge_candidates(
         sm_h,
         gy[:, x_span0:x_span1].mean(axis=1),
         lab_gy[:, x_span0:x_span1].mean(axis=1),
         pvc_likeness[:, x_span0:x_span1].mean(axis=1),
+        tb_min,
+        tb_max,
+        tb_center,
+        tb_sigma,
     )
     bot_cands = _score_edge_candidates(
         sm_h,
         gy[::-1, x_span0:x_span1].mean(axis=1),
         lab_gy[::-1, x_span0:x_span1].mean(axis=1),
         pvc_likeness[::-1, x_span0:x_span1].mean(axis=1),
+        tb_min,
+        tb_max,
+        tb_center,
+        tb_sigma,
     )
 
     min_asp = float(target_aspect - aspect_tol)
@@ -2659,16 +2864,16 @@ def locate_inner_card_in_toploader(
     for lk, l_sc in left_cands:
         for rk, r_sc in right_cands:
             cw_px = (sm_w - rk - lk) * (w / float(sm_w))
-            if cw_px <= w * 0.55:
+            if cw_px <= w * 0.50:
                 continue
             for tk, t_sc in top_cands:
                 for bk, b_sc in bot_cands:
                     ch_px = (sm_h - bk - tk) * (h / float(sm_h))
-                    if ch_px <= h * 0.55:
+                    if ch_px <= h * 0.50:
                         continue
                     asp_cand = (cw_px / ch_px) if is_landscape else (ch_px / cw_px)
                     if min_asp <= asp_cand <= max_asp:
-                        asp_bonus = -abs(asp_cand - target_aspect) * 35.0
+                        asp_bonus = -abs(asp_cand - target_aspect) * 32.0
                         tot = l_sc + r_sc + t_sc + b_sc + asp_bonus
                         if tot > best_total_sc:
                             best_total_sc = tot
@@ -2680,18 +2885,17 @@ def locate_inner_card_in_toploader(
         x2 = int(round(best_quad[2] * (w / float(sm_w))))
         y2 = int(round(best_quad[3] * (h / float(sm_h))))
     else:
-        # Deterministic 13.0% inset fallback adjusted to exact 1.40 physical card aspect
-        nom_in_x = 0.130
-        cw_nom = w * (1.0 - 2.0 * nom_in_x)
+        nom_in = 0.130 if is_tl else 0.038
+        cw_nom = w * (1.0 - 2.0 * nom_in)
         if is_landscape:
             ch_nom = cw_nom / target_aspect
-            if ch_nom > h * (1.0 - 2.0 * 0.115):
-                ch_nom = h * (1.0 - 2.0 * 0.130)
+            if ch_nom > h * (1.0 - 2.0 * (nom_in * 0.88)):
+                ch_nom = h * (1.0 - 2.0 * nom_in)
                 cw_nom = ch_nom * target_aspect
         else:
             ch_nom = cw_nom * target_aspect
-            if ch_nom > h * (1.0 - 2.0 * 0.115):
-                ch_nom = h * (1.0 - 2.0 * 0.130)
+            if ch_nom > h * (1.0 - 2.0 * (nom_in * 0.88)):
+                ch_nom = h * (1.0 - 2.0 * nom_in)
                 cw_nom = ch_nom / target_aspect
         x1 = max(0, int(round((w - cw_nom) * 0.5)))
         x2 = min(w, int(round(x1 + cw_nom)))
@@ -2715,6 +2919,19 @@ def locate_inner_card_in_toploader(
             x1 = max(0, cx - target_cw // 2)
             x2 = min(w, x1 + target_cw)
 
+    # Shave any residual PVC strip so `0%` PVC rim survives into inner_crop_rgb
+    if is_tl:
+        x1, y1, x2, y2 = _shave_residual_pvc_rim(
+            rgb,
+            x1,
+            y1,
+            x2,
+            y2,
+            is_landscape=is_landscape,
+            min_asp=min_asp,
+            max_asp=max_asp,
+        )
+
     inner_crop = np.ascontiguousarray(rgb[y1:y2, x1:x2])
     ih, iw = inner_crop.shape[:2]
 
@@ -2735,7 +2952,9 @@ def locate_inner_card_in_toploader(
         round((h - y2) / float(max(1, h)), 4),
     )
     return {
-        "is_toploader": True,
+        "is_toploader": bool(is_tl),
+        "is_penny_sleeve": bool(is_ps),
+        "holder_stripped": bool(is_tl or is_ps),
         "pvc_blue_fraction": round(pvc_frac, 4),
         "box_px": (int(x1), int(y1), int(x2), int(y2)),
         "insets_frac": insets,
@@ -2745,8 +2964,35 @@ def locate_inner_card_in_toploader(
     }
 
 
+def _count_border_glyph_transitions(gray_2d: np.ndarray, oy: int, iy: int, ox: int, ix: int) -> float:
+    """Measures local high-contrast glyph stroke transition density along the 4 outer border strips."""
+    sh, sw = gray_2d.shape[:2]
+    mx0, mx1 = int(sw * 0.14), int(sw * 0.86)
+    my0, my1 = int(sh * 0.14), int(sh * 0.86)
+    strips = [
+        gray_2d[oy:iy, mx0:mx1],                        # Top horizontal
+        gray_2d[sh - iy : sh - oy, mx0:mx1],            # Bottom horizontal
+        gray_2d[my0:my1, ox:ix].T,                      # Left vertical -> horizontal
+        gray_2d[my0:my1, sw - ix : sw - ox].T,          # Right vertical -> horizontal
+    ]
+    trans_counts: list[float] = []
+    for st in strips:
+        if st.size < 16:
+            continue
+        p05 = float(np.percentile(st, 5))
+        p95 = float(np.percentile(st, 95))
+        if (p95 - p05) < 35.0:
+            trans_counts.append(0.0)
+            continue
+        mid = 0.5 * (p05 + p95)
+        b_mask = st >= mid
+        transitions = int(np.sum(b_mask[:, 1:] != b_mask[:, :-1]))
+        trans_counts.append(float(transitions) / float(max(1, st.shape[0])))
+    return float(np.mean(trans_counts)) if trans_counts else 0.0
+
+
 def _sample_card_inner_border_stats_08_33(card_rgb: np.ndarray) -> dict[str, float]:
-    """Samples HSV & CIELAB border statistics strictly at `0.8%–3.3%` inside `card_rgb`."""
+    """Samples HSV, CIELAB, Laplacian texture & printed-text stroke statistics strictly at `0.8%–3.3%` inside `card_rgb`."""
     h, w = card_rgb.shape[:2]
     target_wh = (336, 240) if w > h else (240, 336)
     sm = cv2.resize(card_rgb, target_wh, interpolation=cv2.INTER_AREA)
@@ -2763,13 +3009,17 @@ def _sample_card_inner_border_stats_08_33(card_rgb: np.ndarray) -> dict[str, flo
 
     lab = cv2.cvtColor(sm, cv2.COLOR_RGB2LAB).astype(np.float32)
     hsv = cv2.cvtColor(sm, cv2.COLOR_RGB2HSV).astype(np.float32)
+    gray = cv2.cvtColor(sm, cv2.COLOR_RGB2GRAY).astype(np.float32)
+    lap_abs = np.abs(cv2.Laplacian(gray, cv2.CV_32F, ksize=3))
 
     a_v = lab[:, :, 1][ring_mask] - 128.0
     b_v = lab[:, :, 2][ring_mask] - 128.0
     l_v = lab[:, :, 0][ring_mask]
     v_v = hsv[:, :, 2][ring_mask]
     s_v = hsv[:, :, 1][ring_mask]
+    lap_v = lap_abs[ring_mask]
     chroma = np.sqrt(a_v * a_v + b_v * b_v)
+    stroke_trans = _count_border_glyph_transitions(gray, oy, max(iy, int(round(sh * 0.042))), ox, max(ix, int(round(sw * 0.042))))
 
     return {
         "med_chroma": float(np.median(chroma)),
@@ -2778,6 +3028,8 @@ def _sample_card_inner_border_stats_08_33(card_rgb: np.ndarray) -> dict[str, flo
         "med_v": float(np.median(v_v)),
         "med_l": float(np.median(l_v)),
         "med_s": float(np.median(s_v)),
+        "laplacian": float(np.mean(lap_v)),
+        "stroke_transitions": float(stroke_trans),
     }
 
 
@@ -2860,7 +3112,13 @@ def evaluate_base_delta_gate(
 
     tl_info = locate_inner_card_in_toploader(s_rgb, holder_type=holder_type, source_hint=source_hint)
     s_card = tl_info["inner_crop_rgb"]
-    if not tl_info["is_toploader"]:
+    h_hint_low = str(holder_type or "auto").strip().lower()
+    already_card_aspect = 1.34 <= float(tl_info["aspect_ratio"]) <= 1.46
+    if (
+        not (tl_info.get("holder_stripped") or tl_info.get("is_toploader"))
+        and h_hint_low not in ("raw", "none")
+        and not (h_hint_low in ("", "auto") and already_card_aspect)
+    ):
         try:
             from Core.neural_vision import strip_holder_glare_to_inner_card
 
@@ -2893,21 +3151,56 @@ def evaluate_base_delta_gate(
         s_cal = s_card
 
     st_scan = _sample_card_inner_border_stats_08_33(s_cal)
+    st_scan_raw = _sample_card_inner_border_stats_08_33(s_card)
     st_base = _sample_card_inner_border_stats_08_33(b_card)
+
+    # Preserve true border luminance contrast (`|ΔMedV|`) when interior luminance is already matched
+    sh_c, sw_c = s_card.shape[:2]
+    bh_c, bw_c = b_card.shape[:2]
+    s_int_v = float(np.median(cv2.cvtColor(s_card[int(sh_c * 0.22) : int(sh_c * 0.78), int(sw_c * 0.22) : int(sw_c * 0.78)], cv2.COLOR_RGB2HSV)[:, :, 2]))
+    b_int_v = float(np.median(cv2.cvtColor(b_card[int(bh_c * 0.22) : int(bh_c * 0.78), int(bw_c * 0.22) : int(bw_c * 0.78)], cv2.COLOR_RGB2HSV)[:, :, 2]))
 
     delta_med_chroma = abs(st_scan["med_chroma"] - st_base["med_chroma"])
     delta_p85_chroma = abs(st_scan["p85_chroma"] - st_base["p85_chroma"])
     delta_v_std = abs(st_scan["v_std"] - st_base["v_std"])
-    delta_med_v = abs(st_scan["med_v"] - st_base["med_v"])
+    delta_med_v_cal = abs(st_scan["med_v"] - st_base["med_v"])
+    delta_med_v_raw = abs(st_scan_raw["med_v"] - st_base["med_v"])
+    delta_med_v = max(delta_med_v_cal, delta_med_v_raw) if abs(s_int_v - b_int_v) < 16.0 else delta_med_v_cal
+    delta_laplacian = abs(st_scan["laplacian"] - st_base["laplacian"])
+    delta_strokes = st_scan["stroke_transitions"] - st_base["stroke_transitions"]
 
+    printed_border_text = bool(st_scan["stroke_transitions"] >= 4.0 and delta_strokes >= 3.0)
     has_patch_jump, patch_jump_de, patch_jump_note = _detect_localized_stamp_auto_relic_jump(s_cal, b_card)
+    asg_foil_crest = bool(has_patch_jump)
     sn_clean = Core.config.format_print_run(stamped_serial or "")
 
+    # Stage 2 Hard-Elimination triggers against `[Base]` / Base-Insert reference:
+    # ΔMedChroma >= 13.5, |ΔMedV| >= 30, ΔP85_Chroma >= 16, ΔLaplacian >= 10, printed_border_text, or ASG foil crest!
+    elim_reasons: list[str] = []
+    if delta_med_chroma >= 13.5:
+        elim_reasons.append(f"dMedChroma({delta_med_chroma:.1f}>=13.5)")
+    if delta_med_v >= 30.0:
+        elim_reasons.append(f"dMedV({delta_med_v:.1f}>=30)")
+    if delta_p85_chroma >= 16.0:
+        elim_reasons.append(f"dP85Chroma({delta_p85_chroma:.1f}>=16)")
+    if delta_laplacian >= 10.0:
+        elim_reasons.append(f"dLaplacian({delta_laplacian:.1f}>=10)")
+    if printed_border_text:
+        elim_reasons.append(f"printed_border_text(strokes={st_scan['stroke_transitions']:.1f})")
+    if asg_foil_crest:
+        elim_reasons.append(f"asg_foil_crest({patch_jump_note})")
+    if sn_clean:
+        elim_reasons.append(f"serial_stamped(#/{sn_clean})")
+
+    eliminate_base = len(elim_reasons) > 0
+
     lock_base = bool(
-        delta_med_chroma < 9.0
+        not eliminate_base
+        and delta_med_chroma < 9.0
         and delta_p85_chroma < 13.5
         and delta_v_std < 15.0
-        and delta_med_v < 38.0
+        and delta_med_v < 30.0
+        and delta_laplacian < 8.5
         and not has_patch_jump
         and not sn_clean
         and not has_back_auto_or_relic_ocr
@@ -2917,16 +3210,22 @@ def evaluate_base_delta_gate(
         f"BaseDeltaLock(dMedC={delta_med_chroma:.2f},dP85C={delta_p85_chroma:.2f},dVstd={delta_v_std:.2f})"
         if lock_base
         else (
-            patch_jump_note
-            or (f"SerialStamped(#/{sn_clean})" if sn_clean else "")
-            or ("BackAutoRelicOCR" if has_back_auto_or_relic_ocr else "")
-            or f"BorderDeltaExceedsBase(dMedC={delta_med_chroma:.2f},dP85C={delta_p85_chroma:.2f},dVstd={delta_v_std:.2f},dMedV={delta_med_v:.1f})"
+            f"Stage2EliminateBase({','.join(elim_reasons)})"
+            if eliminate_base
+            else (
+                ("BackAutoRelicOCR" if has_back_auto_or_relic_ocr else "")
+                or f"BorderDeltaExceedsBase(dMedC={delta_med_chroma:.2f},dP85C={delta_p85_chroma:.2f},dVstd={delta_v_std:.2f},dMedV={delta_med_v:.1f},dLap={delta_laplacian:.1f})"
+            )
         )
     )
 
     return {
         "lock_base": lock_base,
+        "eliminate_base": eliminate_base,
+        "eliminate_reasons": elim_reasons,
         "is_toploader": bool(tl_info["is_toploader"]),
+        "is_penny_sleeve": bool(tl_info.get("is_penny_sleeve", False)),
+        "holder_stripped": bool(tl_info.get("holder_stripped", tl_info["is_toploader"])),
         "inner_box_px": tl_info["box_px"],
         "inner_aspect_ratio": tl_info["aspect_ratio"],
         "insets_frac": tl_info["insets_frac"],
@@ -2934,11 +3233,323 @@ def evaluate_base_delta_gate(
         "delta_p85_chroma": round(delta_p85_chroma, 3),
         "delta_v_std": round(delta_v_std, 3),
         "delta_med_v": round(delta_med_v, 3),
+        "delta_laplacian": round(delta_laplacian, 3),
+        "printed_border_text": printed_border_text,
+        "asg_foil_crest": asg_foil_crest,
         "has_localized_patch_jump": bool(has_patch_jump),
         "patch_jump_de": patch_jump_de,
         "stamped_serial": sn_clean,
         "inner_crop_rgb": s_card,
         "reason": reason,
+    }
+
+
+# ==============================================================================
+# STAGE 1: HARD ELIGIBILITY VETOES (SERIAL, AUTO/RELIC, CMP, BACK REFRACTOR, TRUE PHOTO)
+# ==============================================================================
+_KNOWN_SERIAL_ONLY_SUBSET_RE = re.compile(
+    r"(?:"
+    r"\b(?:first|1st)\s+card\b"
+    r"|\b75\s+years\s+of\s+topps\b"
+    r"|\bcanvas\b"
+    r"|\bsuper\s*fractors?\b"
+    r"|\bprinting\s+plates?\b"
+    r"|\b(?:cyan|magenta|yellow|black)\s+plate\b"
+    r"|\bindependence\s+day\b"
+    r"|\bmemorial\s+day\b"
+    r"|\bvintage\s+stock\b"
+    r"|\bclear\b(?!\s+cut)"
+    r"|\bwood\b"
+    r")",
+    re.IGNORECASE,
+)
+
+_AUTO_OR_RELIC_SUBSET_VETO_RE = re.compile(
+    r"\b(?:"
+    r"autographs?|autos?|certified\s+auto|signatures?|signed|on[\s\-]*card\s+auto"
+    r"|relics?|memorabilia|jerseys?|patch(?:es)?|swatche?s?|materials?|threads"
+    r"|game[\s\-]*used|player[\s\-]*worn|event[\s\-]*worn|manufactured\s+relic|medallions?"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_AUTH_OCR_KEYWORDS_RE = re.compile(
+    r"(?:"
+    r"CERTIFIED\s*AUTOGRAPH"
+    r"|\bWITNESSED\b"
+    r"|\bCONGRATULATIONS\b"
+    r"|GAME[\s\-]*USED"
+    r"|\bMEMORABILIA\b"
+    r"|PLAYER[\s\-]*WORN"
+    r"|EVENT[\s\-]*WORN"
+    r"|\bRELIC\b"
+    r")",
+    re.IGNORECASE,
+)
+
+_AUTH_OCR_NORM_TOKENS: tuple[str, ...] = (
+    "CERTIFIEDAUTOGRAPH",
+    "WITNESSED",
+    "CONGRATULATIONS",
+    "GAMEUSED",
+    "MEMORABILIA",
+    "PLAYERWORN",
+    "EVENTWORN",
+    "RELIC",
+)
+
+_BACK_REFRACTOR_RE = re.compile(r"\bREFRACTORS?\b", re.IGNORECASE)
+_BACK_PRISM_RE = re.compile(r"\bPRISM\b", re.IGNORECASE)
+_CHROME_BRAND_HINT_RE = re.compile(r"\b(?:chrome|finest|sterling|bowman\s+best)\b", re.IGNORECASE)
+_TRUE_PHOTO_SUBSET_RE = re.compile(r"\btrue\s*photo(?:\s+variations?)?\b", re.IGNORECASE)
+_INLINE_PRINT_RUN_RE = re.compile(r"#?\s*/\s*(\d{1,4})\b")
+
+
+def _lookup_candidate_print_run(
+    set_name: str,
+    subset_name: str,
+    card_number: str,
+    print_run_map: Optional[Mapping[Any, Any]],
+) -> str:
+    pr_map = print_run_map or {}
+    raw_cn = str(card_number or "").strip().lstrip("#")
+    n_cn = Core.config.norm(raw_cn)
+    for k in (
+        (set_name, subset_name, n_cn),
+        (set_name, subset_name, raw_cn),
+        (Core.config.canonical_set_key(set_name), Core.config.canonical_subset_key(subset_name, set_name), n_cn),
+        subset_name,
+    ):
+        val = pr_map.get(k)
+        if val:
+            pr_s = Core.config.format_print_run(val)
+            if pr_s:
+                return pr_s
+    m_in = _INLINE_PRINT_RUN_RE.search(str(subset_name or ""))
+    if m_in:
+        return Core.config.format_print_run(m_in.group(1))
+    return ""
+
+
+def _has_authenticity_ocr_text(front_ocr_text: Any, back_ocr_text: Any) -> bool:
+    parts: list[str] = []
+    for src in (front_ocr_text, back_ocr_text):
+        if isinstance(src, (list, tuple, set)):
+            parts.extend(str(x) for x in src if x)
+        elif src:
+            parts.append(str(src))
+    joined = "\n".join(parts)
+    if not joined.strip():
+        return False
+    if _AUTH_OCR_KEYWORDS_RE.search(joined):
+        return True
+    n_blob = Core.config.norm(joined)
+    return any(tok in n_blob for tok in _AUTH_OCR_NORM_TOKENS)
+
+
+def detect_back_refractor_or_prism(
+    back_ocr_text: Any = "",
+    inner_back_rgb: Optional[np.ndarray] = None,
+    *,
+    ocr_fn: Optional[Callable[[Any], list[str]]] = None,
+) -> dict[str, bool]:
+    """
+    Scans Back OCR (including a `2x` upscaled crop around the card-number/header zone on `inner_back_rgb`
+    when `ocr_fn` is available) for `\\bREFRACTORS?\\b` and `\\bPRISM\\b`.
+    """
+    text_str = (
+        "\n".join(str(x) for x in back_ocr_text if x)
+        if isinstance(back_ocr_text, (list, tuple, set))
+        else str(back_ocr_text or "")
+    )
+    has_ref = bool(_BACK_REFRACTOR_RE.search(text_str))
+    has_prism = bool(_BACK_PRISM_RE.search(text_str))
+
+    if not (has_ref and has_prism) and inner_back_rgb is not None and inner_back_rgb.size > 0:
+        if ocr_fn is None:
+            try:
+                from Core.vision_grader import _run_rapidocr_lines as _vg_ocr_lines
+
+                ocr_fn = _vg_ocr_lines
+            except Exception:
+                ocr_fn = None
+        if callable(ocr_fn):
+            bh, bw = inner_back_rgb.shape[:2]
+            if bh >= 32 and bw >= 32:
+                hdr_zone = inner_back_rgb[0 : max(16, int(bh * 0.30)), 0:bw]
+                up_hdr = cv2.resize(
+                    hdr_zone,
+                    (max(64, hdr_zone.shape[1] * 2), max(32, hdr_zone.shape[0] * 2)),
+                    interpolation=cv2.INTER_CUBIC,
+                )
+                extra_lines = list(ocr_fn(up_hdr) or [])
+                if not extra_lines:
+                    extra_lines = list(ocr_fn(255 - up_hdr) or [])
+                extra_txt = "\n".join(str(x) for x in extra_lines if x)
+                if _BACK_REFRACTOR_RE.search(extra_txt):
+                    has_ref = True
+                if _BACK_PRISM_RE.search(extra_txt):
+                    has_prism = True
+
+    return {
+        "has_refractor": has_ref,
+        "has_prism": has_prism,
+        "has_any": bool(has_ref or has_prism),
+    }
+
+
+def apply_stage1_parallel_eligibility_vetoes(
+    candidate_subsets: Sequence[str],
+    *,
+    set_name: str = "",
+    card_number: str = "",
+    stamped_serial: Optional[str] = None,
+    print_run_map: Optional[Mapping[Any, Any]] = None,
+    front_ocr_text: Any = "",
+    back_ocr_text: Any = "",
+    scan_cmp: str = "",
+    subset_cmp_map: Optional[Mapping[str, Any]] = None,
+    catalog_reader: Any = None,
+    disk_back_paths: Optional[Mapping[str, Any]] = None,
+    inner_front_rgb: Optional[np.ndarray] = None,
+    inner_back_rgb: Optional[np.ndarray] = None,
+    card_attributes: str = "",
+    ocr_fn: Optional[Callable[[Any], list[str]]] = None,
+    base_dir: Optional[Path | str] = None,
+) -> dict[str, Any]:
+    """
+    3-Stage Parallel Funnel — Stage 1 Hard Eligibility Vetoes (Front + Back First):
+      1. Serial Stamp Veto (`/N` strict Print_Run filter; no `/N` -> veto `Print_Run != ""` + known serial-only subsets)
+      2. Front + Back Auto / Relic / Memorabilia Veto (unless authenticity OCR keywords exist)
+      3. Subset-Level CMP Code Verification & Veto (`CODE#CMP(\\d{5,6})` vs `catalog_mmap` / `cmp_code_index` / TCDB `_B`)
+      4. Back `"REFRACTOR"` / `"PRISM"` Detector (hard-vetoes non-refractor `[Base]` on Chrome/Finest cards)
+      5. `True Photo` Borderless Gate (hard-vetoes `True Photo` whenever tight-cropped inner card has a uniform outer border)
+    """
+    from Core.catalog_mmap import evaluate_cmp_subset_vetoes, extract_cmp_code_5_to_9, extract_cmp_from_back_image_2p5x
+    from Core.prototype_composites import has_uniform_outer_border_frame
+
+    orig_cands = list(dict.fromkeys(str(s).strip() for s in (candidate_subsets or []) if str(s).strip()))
+    if not orig_cands:
+        return {
+            "eligible_subsets": [],
+            "vetoed": {},
+            "detected_serial": "",
+            "has_auth_ocr": False,
+            "has_back_refractor": False,
+            "has_back_prism": False,
+            "has_uniform_border": False,
+            "scan_cmp": "",
+        }
+
+    vetoed: dict[str, str] = {}
+    det_sn = Core.config.format_print_run(stamped_serial or "")
+    has_auth_ocr = _has_authenticity_ocr_text(front_ocr_text, back_ocr_text)
+
+    # 1. Serial Stamp Veto
+    if det_sn:
+        pr_matches: list[str] = []
+        for sub_c in orig_cands:
+            c_pr = _lookup_candidate_print_run(set_name, sub_c, card_number, print_run_map)
+            if c_pr == det_sn:
+                pr_matches.append(sub_c)
+        if pr_matches:
+            for sub_c in orig_cands:
+                if sub_c not in pr_matches:
+                    c_pr = _lookup_candidate_print_run(set_name, sub_c, card_number, print_run_map)
+                    vetoed[sub_c] = f"serial_mismatch(read=/{det_sn},cand={c_pr or 'unnumbered'})"
+        else:
+            # Fallback to canonical year-gold / print-run name hints while still vetoing Base & conflicting Print_Runs
+            for sub_c in orig_cands:
+                sk_sub = Core.config.canonical_subset_key(sub_c, set_name)
+                c_pr = _lookup_candidate_print_run(set_name, sub_c, card_number, print_run_map)
+                if sk_sub == "BASE":
+                    vetoed[sub_c] = f"serial_vetoes_base(read=/{det_sn})"
+                elif c_pr and c_pr != det_sn:
+                    vetoed[sub_c] = f"serial_mismatch(read=/{det_sn},cand=/{c_pr})"
+    else:
+        for sub_c in orig_cands:
+            sk_sub = Core.config.canonical_subset_key(sub_c, set_name)
+            if sk_sub == "BASE":
+                continue
+            c_pr = _lookup_candidate_print_run(set_name, sub_c, card_number, print_run_map)
+            if c_pr:
+                vetoed[sub_c] = f"unnumbered_scan_vetoes_print_run(/{c_pr})"
+            elif _KNOWN_SERIAL_ONLY_SUBSET_RE.search(sub_c):
+                vetoed[sub_c] = "unnumbered_scan_vetoes_serial_only_subset"
+
+    # 2. Front + Back Auto / Relic / Memorabilia Veto
+    if not has_auth_ocr:
+        for sub_c in orig_cands:
+            if sub_c in vetoed or Core.config.canonical_subset_key(sub_c, set_name) == "BASE":
+                continue
+            if _AUTO_OR_RELIC_SUBSET_VETO_RE.search(sub_c):
+                vetoed[sub_c] = "missing_auto_relic_authenticity_ocr"
+
+    # 3. Subset-Level CMP Code Verification & Veto
+    eff_cmp = extract_cmp_code_5_to_9(scan_cmp) or extract_cmp_code_5_to_9(back_ocr_text)
+    if not eff_cmp and inner_back_rgb is not None and inner_back_rgb.size > 0 and ocr_fn is not None:
+        eff_cmp = extract_cmp_from_back_image_2p5x(inner_back_rgb, ocr_fn=ocr_fn, base_dir=base_dir)
+    survivors_pre_cmp = [s for s in orig_cands if s not in vetoed]
+    if eff_cmp and survivors_pre_cmp:
+        cmp_res = evaluate_cmp_subset_vetoes(
+            eff_cmp,
+            set_name,
+            survivors_pre_cmp,
+            subset_cmp_map=subset_cmp_map,
+            catalog_reader=catalog_reader,
+            disk_back_paths=disk_back_paths,
+            ocr_fn=ocr_fn,
+            base_dir=base_dir,
+        )
+        for v_sub, v_rsn in (cmp_res.get("vetoed") or {}).items():
+            vetoed[v_sub] = v_rsn
+
+    # 4. Back "REFRACTOR" / "PRISM" Detector
+    ref_det = detect_back_refractor_or_prism(back_ocr_text, inner_back_rgb, ocr_fn=ocr_fn)
+    is_chrome_context = bool(
+        _CHROME_BRAND_HINT_RE.search(set_name)
+        or any(_BACK_REFRACTOR_RE.search(s) or _BACK_PRISM_RE.search(s) or "CHROME" in s.upper() for s in orig_cands)
+    )
+    if ref_det["has_any"] and is_chrome_context:
+        survivors_now = [s for s in orig_cands if s not in vetoed]
+        has_non_base_refractor_cand = any(
+            Core.config.canonical_subset_key(s, set_name) != "BASE"
+            and s.strip().upper() != "CHROME"
+            for s in survivors_now
+        )
+        if has_non_base_refractor_cand:
+            for sub_c in list(survivors_now):
+                sk_sub = Core.config.canonical_subset_key(sub_c, set_name)
+                if sk_sub == "BASE" or sub_c.strip().upper() == "CHROME":
+                    tag_kw = "PRISM" if ref_det["has_prism"] else "REFRACTOR"
+                    vetoed[sub_c] = f"back_{tag_kw.lower()}_text_vetoes_non_refractor_base"
+
+    # 5. True Photo Borderless Gate
+    has_uniform_border = False
+    if inner_front_rgb is not None and inner_front_rgb.size > 0:
+        has_uniform_border = has_uniform_outer_border_frame(inner_front_rgb, is_rgb=True)
+        if has_uniform_border:
+            for sub_c in orig_cands:
+                if sub_c in vetoed:
+                    continue
+                if _TRUE_PHOTO_SUBSET_RE.search(sub_c):
+                    vetoed[sub_c] = "uniform_outer_border_vetoes_true_photo"
+
+    eligible = [s for s in orig_cands if s not in vetoed]
+    if not eligible:
+        # Never return an empty list if every single candidate was vetoed; keep Base or first candidate as last resort
+        base_fb = next((s for s in orig_cands if Core.config.canonical_subset_key(s, set_name) == "BASE"), orig_cands[0])
+        eligible = [base_fb]
+
+    return {
+        "eligible_subsets": eligible,
+        "vetoed": vetoed,
+        "detected_serial": det_sn,
+        "has_auth_ocr": has_auth_ocr,
+        "has_back_refractor": bool(ref_det["has_refractor"]),
+        "has_back_prism": bool(ref_det["has_prism"]),
+        "has_uniform_border": has_uniform_border,
+        "scan_cmp": eff_cmp,
     }
 
 
@@ -2952,8 +3563,10 @@ __all__ = [
     "ParallelTaxonomyMatch",
     "PatchEmbeddingExtractor",
     "ZeroShotParallelInferencer",
+    "apply_stage1_parallel_eligibility_vetoes",
     "classify_subset_size_family",
     "decompose_parallel_name",
+    "detect_back_refractor_or_prism",
     "detect_canonical_insert_root",
     "disambiguate_mini_back_variation",
     "evaluate_base_delta_gate",

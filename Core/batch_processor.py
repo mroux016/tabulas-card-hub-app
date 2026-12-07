@@ -3321,18 +3321,30 @@ def _process_batch_v2_locked(
                             "Player": cs_hit.get("Player", ""),
                         }
                         if not identity_matches_exclusion(cand_cs, cur_excluded_identities):
+                            cs_pr = format_print_run(cs_hit.get("Print_Run") or "")
                             id_res = {
                                 **id_res,
                                 "Set": cs_hit.get("Set"),
                                 "Subset": cand_cs["Subset_Parallel"],
+                                "Subset_Parallel": cand_cs["Subset_Parallel"],
                                 "Card_Number": str(cs_hit.get("Card_Number") or "0").strip().lstrip("#"),
                                 "Player": str(cs_hit.get("Player") or "Unknown Player"),
                                 "Team": str(cs_hit.get("Team") or id_res.get("Team") or ""),
+                                "Print_Run": cs_pr,
+                                "detected_serial_denom": cs_pr,
                                 "OCR_Signals": str(cs_hit.get("OCR_Signals") or "Tier5_CardSightAI"),
                                 "Needs_Review": bool(cs_hit.get("Needs_Review", True)),
                                 "Review_Reason": str(cs_hit.get("Review_Reason") or "tier5_cardsight"),
                                 "Unknown_Card": False,
                             }
+                    elif isinstance(cs_hit, dict) and cs_hit.get("reason"):
+                        cs_skip_rsn = str(cs_hit.get("reason") or "")
+                        prev_sig = str(id_res.get("OCR_Signals") or "").strip()
+                        id_res = {
+                            **id_res,
+                            "t5_skip_reason": cs_skip_rsn,
+                            "OCR_Signals": f"{prev_sig}+T5Skip({cs_skip_rsn})".strip("+") if cs_skip_rsn else prev_sig,
+                        }
 
             unknown_card_abstained = _is_strikeout_for_abstinence(id_res) and not str(
                 id_res.get("OCR_Signals") or ""
@@ -3770,7 +3782,16 @@ def _process_batch_v2_locked(
                             if not attr_str and r_s.get("Attributes"):
                                 attr_str = str(r_s["Attributes"])
                             break
-            pr_val = "" if (canonical_subset_key(chosen_sub, set_name) == "BASE" or not checklist_pr_val) else checklist_pr_val
+            det_pr_scan = format_print_run(id_res.get("detected_serial_denom") or id_res.get("Print_Run") or "")
+            if canonical_subset_key(chosen_sub, set_name) == "BASE":
+                pr_val = ""
+            elif det_pr_scan:
+                pr_val = checklist_pr_val or det_pr_scan
+            elif clean_locked_subset and checklist_pr_val:
+                pr_val = checklist_pr_val
+            else:
+                # NEVER populate Print_Run on an unnumbered scan!
+                pr_val = ""
 
             if _slice_mode and cur_slice_meta is not None and str(cur_slice_meta.get("preassigned_sku") or "").strip():
                 sku_str = str(cur_slice_meta["preassigned_sku"]).strip()
@@ -3849,6 +3870,17 @@ def _process_batch_v2_locked(
                     back_box_px=back_box_px,
                     apply_breathable_crop=bool(do_uniform_crop),
                 )
+                # Keep any existing batch-local full-res `_F`/`_B` files rotation-synced with `_previews/`
+                for side_im_sync, side_fn_sync in ((front_img, f_fname), (back_oriented, b_fname)):
+                    cand_full_sync = out_dir / side_fn_sync
+                    if cand_full_sync.is_file() and side_im_sync is not None:
+                        try:
+                            if out_ext == ".png":
+                                _atomic_save_pil_image(side_im_sync, cand_full_sync, fmt="PNG", compress_level=1, optimize=False)
+                            else:
+                                _atomic_save_pil_image(side_im_sync, cand_full_sync, fmt="JPEG", quality=94)
+                        except Exception:
+                            pass
                 # Only if the source unit was a legacy PDF (no standalone raw image file on disk),
                 # stage extracted JPEG pages under `<out_dir>/_raw_pdf_pages/` while leaving `source_folder` untouched.
                 if unit.unit_type == "pdf":
@@ -3999,6 +4031,14 @@ def _process_batch_v2_locked(
                         else:
                             _atomic_save_pil_image(f_work_im, fp, fmt="JPEG", quality=94)
                             _atomic_save_pil_image(b_work_im, bp, fmt="JPEG", quality=94)
+                        # Sync any paired `.webp` previews (`<stem>_preview.webp` & `_previews/<sku>_F.webp` / `_B.webp`)
+                        if hasattr(vg, "_discover_paired_preview_and_full_paths") and hasattr(vg, "_atomic_save_webp_preview_from_pil"):
+                            for work_im_s, full_p_s in ((f_work_im, fp), (b_work_im, bp)):
+                                for pp_s in vg._discover_paired_preview_and_full_paths(full_p_s)[0]:
+                                    try:
+                                        vg._atomic_save_webp_preview_from_pil(work_im_s, pp_s)
+                                    except Exception:
+                                        pass
                         if cp is not None:
                             c_im = vg.build_corners_inspection_sheet(f_work_im, b_work_im, front_box=fb, back_box=bb)
                             _atomic_save_pil_image(c_im, cp, fmt="JPEG", quality=92)
@@ -4359,6 +4399,17 @@ def _process_batch_v2_locked(
             }
     else:
         _flush_batch_state_preserving_user_edits(force_final=True)
+        if not do_fast_id_only:
+            try:
+                from Core.copy_stacker import consolidate_post_stage2_copy_stacks
+
+                consolidate_post_stage2_copy_stacks(out_dir, batch_name=batch_name)
+                if existing_man_path.is_file():
+                    reloaded_df = pd.read_csv(existing_man_path, dtype=str, keep_default_na=False)
+                    if not reloaded_df.empty:
+                        records = reloaded_df.to_dict(orient="records")
+            except Exception:
+                pass
     manifest_df = pd.DataFrame(records, columns=manifest_columns)
     if "Set" in manifest_df.columns and not manifest_df.empty:
         manifest_df["Set"] = manifest_df["Set"].map(normalize_set_name)
@@ -4691,8 +4742,21 @@ def patch_stage2_manifest_for_sku(
 
         lock_hold_ms = round((time.perf_counter() - t_hold_0) * 1000.0, 3)
 
+    # Pass 2 Copy-Stacker: run post-Stage-2 Stack Consolidation once all Stage-2 items in the batch finish
+    consolidation_info: Optional[dict[str, Any]] = None
+    if isinstance(stage2_progress, dict):
+        s2_done = int(stage2_progress.get("stage2_completed") or 0)
+        s2_tot = int(stage2_progress.get("stage2_total") or 0)
+        if s2_tot > 0 and s2_done >= s2_tot:
+            try:
+                from Core.copy_stacker import consolidate_post_stage2_copy_stacks
+
+                consolidation_info = consolidate_post_stage2_copy_stacks(out_p, batch_name=out_p.name)
+            except Exception:
+                consolidation_info = None
+
     total_patch_ms = round((time.perf_counter() - t_lock_0) * 1000.0, 3)
-    return {
+    out_patch_res: dict[str, Any] = {
         "ok": True,
         "sku": sku_s,
         "patched_csv": patched_csv,
@@ -4701,6 +4765,9 @@ def patch_stage2_manifest_for_sku(
         "total_patch_ms": total_patch_ms,
         "patched_fields": safe_fields,
     }
+    if consolidation_info is not None:
+        out_patch_res["stack_consolidation"] = consolidation_info
+    return out_patch_res
 
 
 def _stage2_rotate_cw(img: Image.Image, cw_deg: Any) -> Image.Image:

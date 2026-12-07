@@ -1872,6 +1872,8 @@ def clear_uncommitted_batch(
     batch_dir: Optional[Path] = None,
     clear_all: bool = False,
     restore_raw_scans_from_archive: bool = True,
+    *,
+    db_path: Optional[Path] = None,
 ) -> dict:
     """
     Clears one or all uncommitted batch folders in `Batches/` (`BATCHES_DIR`), restores any archived
@@ -1914,14 +1916,40 @@ def clear_uncommitted_batch(
     except Exception:
         pass
 
+    def _purge_queue_aliases_for_name(raw_nm: str, extra_nm: str = "") -> None:
+        try:
+            from Core.global_scan_queue import cancel_and_remove_batch_from_queue
+
+            seen_q: set[str] = set()
+            for base_nm in (raw_nm, extra_nm):
+                bn_clean = str(base_nm or "").strip()
+                if not bn_clean:
+                    continue
+                for cand_nm in (
+                    bn_clean,
+                    sanitize_filename_part(bn_clean),
+                    bn_clean.replace(" ", "_"),
+                    bn_clean.replace("_-_", " - ").replace("_", " "),
+                    bn_clean.replace("_", " "),
+                ):
+                    c_s = str(cand_nm or "").strip()
+                    if c_s and c_s not in seen_q and c_s != "Unknown":
+                        seen_q.add(c_s)
+                        cancel_and_remove_batch_from_queue(c_s, db_path=db_path)
+        except Exception:
+            pass
+
     for t_dir in targets:
         if not t_dir:
             continue
+        req_name = t_dir.name
         if not t_dir.exists() and t_dir.parent.is_dir():
             alt_t = _find_matching_dir(t_dir.parent, t_dir.name)
             if alt_t is not None:
                 t_dir = alt_t
         if not t_dir.exists() or t_dir.name.startswith("_"):
+            if req_name and not req_name.startswith("_"):
+                _purge_queue_aliases_for_name(req_name)
             continue
 
         b_name = t_dir.name
@@ -1987,14 +2015,9 @@ def clear_uncommitted_batch(
                 except Exception:
                     pass
 
-        try:
-            from Core.global_scan_queue import cancel_and_remove_batch_from_queue
-
-            cancel_and_remove_batch_from_queue(b_name)
-            if canonical_inc_name != b_name:
-                cancel_and_remove_batch_from_queue(canonical_inc_name)
-        except Exception:
-            pass
+        _purge_queue_aliases_for_name(b_name, req_name if req_name != b_name else canonical_inc_name)
+        if canonical_inc_name not in (b_name, req_name):
+            _purge_queue_aliases_for_name(canonical_inc_name)
 
         cleared_batches.append(b_name)
 

@@ -555,6 +555,7 @@ def fast_confirm_batch_cards(
         pass
 
     if target_skus_set:
+        _record_confirmed_parallel_memory_for_skus(b_dir, rows, items_meta, target_skus_set)
         try:
             from Core.global_scan_queue import sync_user_card_edits_to_queue
 
@@ -565,6 +566,7 @@ def fast_confirm_batch_cards(
             pass
 
     out_cards = [hydrate_card_dict(r, b_name, items_meta.get(str(r.get("SKU") or "").strip())) for r in rows]
+    enrich_batch_cards_for_guided_review(b_dir, b_name, out_cards, items_meta)
     return {
         "success": True,
         "ok": True,
@@ -963,6 +965,7 @@ def fast_deferred_batch_update(
         pass
 
     if target_skus_set:
+        _record_confirmed_parallel_memory_for_skus(b_dir, rows, items_meta, target_skus_set)
         try:
             from Core.global_scan_queue import sync_user_card_edits_to_queue
 
@@ -974,6 +977,7 @@ def fast_deferred_batch_update(
             pass
 
     out_cards = [hydrate_card_dict(r, b_name, items_meta.get(str(r.get("SKU") or "").strip())) for r in rows]
+    enrich_batch_cards_for_guided_review(b_dir, b_name, out_cards, items_meta)
     return {
         "success": True,
         "ok": True,
@@ -984,6 +988,78 @@ def fast_deferred_batch_update(
         "updatedSkus": sorted(target_skus_set),
         "cards": out_cards,
     }
+
+
+def _record_confirmed_parallel_memory_for_skus(
+    b_dir: Path,
+    rows: list[dict[str, Any]],
+    items_meta: dict[str, dict[str, Any]],
+    target_skus_set: set[str],
+) -> None:
+    """
+    Best-effort hook into `Core.prototype_composites.record_scanner_parallel_memory`
+    whenever a card is manually confirmed (`Needs_Review == False` or `Manual_Override`)
+    with a subset/parallel. Never blocks or raises on missing files or imports.
+    """
+    if not target_skus_set:
+        return
+    try:
+        from Core.prototype_composites import record_scanner_parallel_memory
+    except Exception:
+        return
+
+    seen_keys: set[tuple[str, str, str]] = set()
+    for r in rows:
+        sku_s = str(r.get("SKU") or "").strip()
+        if not sku_s or sku_s not in target_skus_set:
+            continue
+        if _parse_bool_flag(r.get("Unknown_Card")):
+            continue
+        man_val = str(r.get("Manual_Override") or "").strip()
+        has_man = _parse_bool_flag(man_val) or (
+            bool(man_val) and man_val.lower() not in ("false", "0", "no", "none")
+        )
+        is_confirmed = (not _parse_bool_flag(r.get("Needs_Review"))) or has_man
+        if not is_confirmed:
+            continue
+
+        set_nm = normalize_set_name(str(r.get("Set") or "").strip())
+        sub_nm = str(r.get("Subset_Parallel") or r.get("Subset") or "").strip()
+        cn_nm = str(r.get("Card_Number") or "").strip().lstrip("#")
+        if not set_nm or set_nm == "Unknown Set" or not sub_nm:
+            continue
+
+        m_e = items_meta.get(sku_s) or {}
+        front_p: Optional[Path] = None
+        f_fn = str(r.get("Front_File") or "").strip()
+        if f_fn:
+            cand_f = (b_dir / f_fn).resolve()
+            if cand_f.is_relative_to(b_dir.resolve()) and cand_f.is_file() and cand_f.suffix.lower() != ".pdf":
+                front_p = cand_f
+        if front_p is None:
+            raw_f_s = str(m_e.get("raw_front_path") or "").strip()
+            if raw_f_s:
+                rf_p = Path(raw_f_s)
+                if rf_p.is_file() and rf_p.suffix.lower() != ".pdf":
+                    front_p = rf_p
+        if front_p is None:
+            front_p = _find_preview_file(b_dir, sku_s, "F", m_e, filename_hint=f_fn)
+        if front_p is None or not front_p.is_file():
+            continue
+
+        dedup_k = (set_nm, sub_nm, str(front_p))
+        if dedup_k in seen_keys:
+            continue
+        seen_keys.add(dedup_k)
+        try:
+            record_scanner_parallel_memory(
+                front_p,
+                set_name=set_nm,
+                subset_parallel=sub_nm,
+                card_number=cn_nm,
+            )
+        except Exception:
+            pass
 
 
 def update_batch_card(
@@ -1106,14 +1182,21 @@ def _resolve_sku_and_side_in_batch(
     return sku, side
 
 
-def _find_preview_file(b_dir: Path, sku: str, side: str, m_entry: Optional[dict[str, Any]]) -> Optional[Path]:
+def _find_preview_file(
+    b_dir: Path,
+    sku: str,
+    side: str,
+    m_entry: Optional[dict[str, Any]],
+    filename_hint: str = "",
+) -> Optional[Path]:
     """Resolve the cached ~800px WebP/image preview inside `b_dir` for `(sku, side)`."""
+    b_res = b_dir.resolve()
     if isinstance(m_entry, dict):
         key = "preview_b_path" if side == "B" else "preview_f_path"
         prev_rel = str(m_entry.get(key) or "").strip().replace("\\", "/").lstrip("/")
         if prev_rel:
             cand = (b_dir / prev_rel).resolve()
-            if cand.is_relative_to(b_dir.resolve()) and cand.is_file():
+            if cand.is_relative_to(b_res) and cand.is_file():
                 return cand
 
     is_swapped = bool((m_entry or {}).get("is_fb_swapped", False))
@@ -1123,7 +1206,116 @@ def _find_preview_file(b_dir: Path, sku: str, side: str, m_entry: Optional[dict[
             cand = b_dir / "_previews" / f"{sku}_{eff_side}{ext_c}"
             if cand.is_file():
                 return cand
+
+    if filename_hint:
+        stem = Path(str(filename_hint).replace("\\", "/")).stem
+        if stem:
+            for cand_st in (
+                b_dir / "_previews" / f"{stem}_preview.webp",
+                b_dir / "_previews" / f"{stem}.webp",
+                b_dir / f"{stem}_preview.webp",
+            ):
+                try:
+                    c_res = cand_st.resolve()
+                    if c_res.is_relative_to(b_res) and c_res.is_file():
+                        return c_res
+                except OSError:
+                    pass
     return None
+
+
+def _is_preview_path_in_batch(b_dir: Path, cand_p: Path) -> bool:
+    nm_low = cand_p.name.lower()
+    if nm_low.endswith("_preview.webp") or nm_low.endswith(".preview.webp"):
+        return True
+    try:
+        rel_parts = cand_p.resolve().relative_to(b_dir.resolve()).parts
+        return "_previews" in rel_parts
+    except Exception:
+        return "_previews" in cand_p.parts
+
+
+def _collect_all_preview_files_for_side(
+    b_dir: Path,
+    sku: str,
+    side: str,
+    m_entry: Optional[dict[str, Any]],
+    *,
+    full_p: Optional[Path] = None,
+    explicit_cand: Optional[Path] = None,
+    filename_hint: str = "",
+) -> list[Path]:
+    """Collects all existing `.webp` / `_previews` files for `(sku, side)` inside `b_dir`."""
+    b_res = b_dir.resolve()
+    full_res = full_p.resolve() if (full_p is not None and full_p.exists()) else None
+    found: list[Path] = []
+    seen: set[Path] = set()
+
+    def _push(p_opt: Optional[Path]) -> None:
+        if p_opt is None:
+            return
+        try:
+            rp = p_opt.resolve()
+        except OSError:
+            return
+        if not rp.is_relative_to(b_res) or not rp.is_file():
+            return
+        if full_res is not None and rp == full_res:
+            return
+        if rp not in seen:
+            seen.add(rp)
+            found.append(p_opt)
+
+    if explicit_cand is not None and _is_preview_path_in_batch(b_dir, explicit_cand):
+        _push(explicit_cand)
+
+    _push(_find_preview_file(b_dir, sku, side, m_entry, filename_hint=filename_hint))
+
+    is_swapped = bool((m_entry or {}).get("is_fb_swapped", False))
+    eff_side = ("B" if side == "F" else "F") if is_swapped else side
+    if sku and eff_side in ("F", "B"):
+        for ext_c in (".webp", ".jpg", ".jpeg", ".png"):
+            _push(b_dir / "_previews" / f"{sku}_{eff_side}{ext_c}")
+
+    stems: list[str] = []
+    if full_p is not None:
+        stems.append(full_p.stem)
+    if filename_hint:
+        st = Path(str(filename_hint).replace("\\", "/")).stem
+        if st and st not in stems:
+            stems.append(st)
+    for st in stems:
+        _push(b_dir / f"{st}_preview.webp")
+        _push(b_dir / "_previews" / f"{st}_preview.webp")
+        _push(b_dir / "_previews" / f"{st}.webp")
+    return found
+
+
+def _bump_existing_file_mtime_after(path_obj: Path, floor_ns: int) -> int:
+    try:
+        cur_ns = int(path_obj.stat().st_mtime_ns)
+        if cur_ns <= floor_ns:
+            bumped = max(floor_ns + 1_000_000, time.time_ns())
+            os.utime(path_obj, ns=(bumped, bumped))
+            return bumped
+        return cur_ns
+    except OSError:
+        return max(floor_ns + 1_000_000, time.time_ns())
+
+
+def _rotate_file_and_bump_mtime(
+    target_p: Path,
+    degrees: Any,
+    rotate_fn: Callable[[Path, Any], dict],
+) -> tuple[dict[str, Any], int]:
+    """Rotates `target_p` via `rotate_fn` and guarantees a strictly monotonic `st_mtime_ns`."""
+    try:
+        old_mt = int(target_p.stat().st_mtime_ns)
+    except OSError:
+        old_mt = 0
+    res = rotate_fn(target_p, degrees)
+    new_mt = _bump_existing_file_mtime_after(target_p, old_mt)
+    return (res if isinstance(res, dict) else {}), new_mt
 
 
 def _is_under_any_root(path_obj: Path, allowed_roots: list[Path]) -> bool:
@@ -1299,10 +1491,11 @@ def rotate_batch_card_or_preview(
     apply_to_stack: bool = False,
 ) -> tuple[int, dict[str, Any]]:
     """
-    Rotates a batch card image. For Stage-1 deferred cards (`fast_id_only` or raw outside
-    `b_dir` or preview-only), updates `front_rotation_cw`/`back_rotation_cw` in
-    `batch_items_metadata.json` and rotates `_previews/<sku>_F.webp` / `_B.webp`.
-    Falls back cleanly to rotating the physical batch file on disk when present.
+    Atomically rotates BOTH the full-res `_F`/`_B` file on disk inside `b_dir` (whenever a
+    batch full-res file or `raw_front_path`/`raw_back_path` under `b_dir` exists) AND all
+    matching `.webp` / `_previews` files (`_previews/<sku>_F.webp`, `<stem>_preview.webp`),
+    returning updated `mtime_ns` (`cacheBust` / `fullMtimeNs` / `previewMtimeNs`) so zooming
+    past `1.35x` NEVER shows an unrotated sideways original.
     """
     b_dir = (batches_dir / b_name).resolve()
     if not b_name or not b_dir.is_relative_to(batches_dir.resolve()) or not b_dir.is_dir():
@@ -1314,143 +1507,215 @@ def rotate_batch_card_or_preview(
     )
     m_entry = items_meta.get(sku) if sku else None
 
-    img_p: Optional[Path] = None
+    explicit_cand: Optional[Path] = None
     if file_name:
         cand_p = (b_dir / file_name).resolve()
         if not cand_p.is_relative_to(b_dir):
             return 403, {"success": False, "error": "Invalid file path."}
         if cand_p.is_file():
-            img_p = cand_p
+            explicit_cand = cand_p
 
-    if img_p is None and sku and side in ("F", "B"):
+    man_p = b_dir / "Batch_Inventory_Manifest.csv"
+    card_row: Optional[dict[str, str]] = None
+    if sku and man_p.is_file():
+        try:
+            _, m_rows_all = read_manifest_csv_rows(man_p)
+            for r in m_rows_all:
+                if str(r.get("SKU") or "").strip().upper() == sku.upper():
+                    card_row = r
+                    break
+        except Exception:
+            card_row = None
+
+    is_swapped = bool((m_entry or {}).get("is_fb_swapped", False))
+    eff_disk_side = ("B" if side == "F" else "F") if (is_swapped and side in ("F", "B")) else side
+
+    full_p: Optional[Path] = None
+    if explicit_cand is not None and not _is_preview_path_in_batch(b_dir, explicit_cand) and explicit_cand.suffix.lower() != ".pdf":
+        full_p = explicit_cand
+
+    row_side_fn = ""
+    if card_row is not None and side in ("F", "B"):
+        col_pick = ("Back_File" if is_swapped else "Front_File") if side == "F" else ("Front_File" if is_swapped else "Back_File")
+        row_side_fn = str(card_row.get(col_pick) or "").strip()
+        if full_p is None and row_side_fn:
+            cand_rf = (b_dir / row_side_fn).resolve()
+            if (
+                cand_rf.is_relative_to(b_dir)
+                and cand_rf.is_file()
+                and not _is_preview_path_in_batch(b_dir, cand_rf)
+                and cand_rf.suffix.lower() != ".pdf"
+            ):
+                full_p = cand_rf
+
+    if full_p is None and sku and side in ("F", "B"):
         raw_k_fb = "raw_back_path" if side == "B" else "raw_front_path"
         raw_cand_s = str((m_entry or {}).get(raw_k_fb) or "").strip()
         if raw_cand_s:
             rc_p = Path(raw_cand_s)
-            if _is_under_any_root(rc_p, [b_dir]) and rc_p.is_file():
-                img_p = rc_p
-        if img_p is None:
-            sku_tag = f"_[{sku}]_{side}."
+            if (
+                _is_under_any_root(rc_p, [b_dir])
+                and rc_p.is_file()
+                and not _is_preview_path_in_batch(b_dir, rc_p)
+                and rc_p.suffix.lower() != ".pdf"
+            ):
+                full_p = rc_p.resolve()
+        if full_p is None and eff_disk_side in ("F", "B"):
+            sku_tag = f"_[{sku}]_{eff_disk_side}."
             for f_c in b_dir.iterdir():
-                if f_c.is_file() and sku_tag.lower() in f_c.name.lower():
-                    img_p = f_c
+                if (
+                    f_c.is_file()
+                    and sku_tag.lower() in f_c.name.lower()
+                    and not _is_preview_path_in_batch(b_dir, f_c)
+                    and f_c.suffix.lower() != ".pdf"
+                ):
+                    full_p = f_c.resolve()
                     break
 
-    preview_p = _find_preview_file(b_dir, sku, side, m_entry) if (sku and side in ("F", "B")) else None
+    preview_paths = (
+        _collect_all_preview_files_for_side(
+            b_dir,
+            sku,
+            side,
+            m_entry,
+            full_p=full_p,
+            explicit_cand=explicit_cand,
+            filename_hint=row_side_fn or file_name,
+        )
+        if (sku and side in ("F", "B")) or explicit_cand is not None
+        else []
+    )
 
-    # Determine whether the raw source is deferred (Stage-1 / missing batch disk file / preview-only)
+    if full_p is None and not preview_paths:
+        return 404, {"success": False, "error": f"Image or preview not found: {file_name or sku}"}
+
     raw_key = "raw_back_path" if side == "B" else "raw_front_path"
     raw_str = str((m_entry or {}).get(raw_key) or "").strip()
     raw_outside_batch = bool(raw_str) and not _is_under_any_root(Path(raw_str), [b_dir])
-    is_preview_file = img_p is not None and "_previews" in img_p.parts
-    is_deferred = bool((m_entry or {}).get("fast_id_only", False)) or raw_outside_batch or (img_p is None) or is_preview_file
+    needs_deferred_meta_rot = raw_outside_batch or (full_p is None)
 
     has_snap = bool(snapshot_cb(sku)) if (snapshot_cb is not None and sku) else False
 
     def _post_rotate_learn_and_sync_corners(rot_deg: int, total_cw: Optional[int] = None) -> dict[str, Any]:
         info: dict[str, Any] = {"learned_orientation": False, "requeued_stage2": False}
-        if not sku or rot_deg == 0:
+        if not sku or rot_deg == 0 or card_row is None:
             return info
-        man_p = b_dir / "Batch_Inventory_Manifest.csv"
-        card_row: Optional[dict[str, str]] = None
-        if man_p.is_file():
-            try:
-                _, m_rows = read_manifest_csv_rows(man_p)
-                for r in m_rows:
-                    if str(r.get("SKU") or "").strip().upper() == sku.upper():
-                        card_row = r
-                        break
-            except Exception:
-                card_row = None
-        if card_row is not None:
-            try:
-                from Core.vision_grader import learn_orientation_from_manual_rotate
+        try:
+            from Core.vision_grader import learn_orientation_from_manual_rotate
 
-                learn_orientation_from_manual_rotate(
-                    str(card_row.get("Set") or ""),
-                    str(card_row.get("Subset_Parallel") or card_row.get("Subset") or "Base"),
-                    str(card_row.get("Card_Number") or ""),
-                    batch_dir=b_dir,
-                    side=side or "F",
-                    degrees=rot_deg,
-                    total_cw=total_cw,
+            learn_orientation_from_manual_rotate(
+                str(card_row.get("Set") or ""),
+                str(card_row.get("Subset_Parallel") or card_row.get("Subset") or "Base"),
+                str(card_row.get("Card_Number") or ""),
+                batch_dir=b_dir,
+                side=side or "F",
+                degrees=rot_deg,
+                total_cw=total_cw,
+            )
+            info["learned_orientation"] = True
+        except Exception:
+            pass
+        s2_stat = str(card_row.get("Stage2_Status") or "").strip().lower()
+        c_file = str(card_row.get("Corners_File") or "").strip()
+        has_c_file = bool(c_file) and (b_dir / c_file).is_file()
+        if s2_stat == "done" or has_c_file:
+            try:
+                from Core.global_scan_queue import enqueue_stage2_polish
+
+                enqueue_stage2_polish(
+                    b_name,
+                    [sku],
+                    source="manual_rotate",
+                    out_dir=b_dir,
+                    force_requeue=True,
                 )
-                info["learned_orientation"] = True
+                info["requeued_stage2"] = True
             except Exception:
                 pass
-            s2_stat = str(card_row.get("Stage2_Status") or "").strip().lower()
-            c_file = str(card_row.get("Corners_File") or "").strip()
-            has_c_file = bool(c_file) and (b_dir / c_file).is_file()
-            if s2_stat == "done" or has_c_file:
-                try:
-                    from Core.global_scan_queue import enqueue_stage2_polish
-
-                    enqueue_stage2_polish(
-                        b_name,
-                        [sku],
-                        source="manual_rotate",
-                        out_dir=b_dir,
-                        force_requeue=True,
-                    )
-                    info["requeued_stage2"] = True
-                except Exception:
-                    pass
         return info
 
-    if is_deferred:
-        target_prev = img_p if is_preview_file else preview_p
-        if target_prev is None or not target_prev.is_file():
-            if img_p is None or not img_p.is_file():
-                return 404, {"success": False, "error": f"Image or preview not found: {file_name or sku}"}
-            target_prev = img_p
+    rot_res: dict[str, Any] = {}
+    full_mtime_ns = 0
+    preview_mtime_ns = 0
+    already_rotated: set[Path] = set()
+    pre_mtimes: dict[Path, int] = {}
+    for p_pre in ([full_p] if full_p is not None else []) + list(preview_paths):
+        if p_pre is not None and p_pre.is_file():
+            try:
+                pre_mtimes[p_pre.resolve()] = int(p_pre.stat().st_mtime_ns)
+            except OSError:
+                pass
 
-        rot_res = rotate_fn(target_prev, degrees)
-        norm_deg = int(rot_res.get("rotatedDegrees", 0)) % 360
+    def _record_paired_rotations(r_dict: dict[str, Any]) -> None:
+        nonlocal full_mtime_ns, preview_mtime_ns
+        for fp_s in r_dict.get("rotatedFullPaths") or []:
+            fp_p = Path(fp_s)
+            if fp_p.is_file():
+                rp = fp_p.resolve()
+                already_rotated.add(rp)
+                full_mtime_ns = max(full_mtime_ns, _bump_existing_file_mtime_after(fp_p, pre_mtimes.get(rp, 0)))
+        for pp_s in r_dict.get("rotatedPreviewPaths") or []:
+            pp_p = Path(pp_s)
+            if pp_p.is_file():
+                rp = pp_p.resolve()
+                already_rotated.add(rp)
+                preview_mtime_ns = max(preview_mtime_ns, _bump_existing_file_mtime_after(pp_p, pre_mtimes.get(rp, 0)))
 
-        total_cw_val = None
-        if sku and side in ("F", "B"):
+    if full_p is not None and full_p.is_file():
+        rot_res, full_mtime_ns = _rotate_file_and_bump_mtime(full_p, degrees, rotate_fn)
+        already_rotated.add(full_p.resolve())
+        _record_paired_rotations(rot_res)
+
+    for p_prev in preview_paths:
+        if p_prev.is_file():
+            rp_prev = p_prev.resolve()
+            if rp_prev in already_rotated:
+                preview_mtime_ns = max(preview_mtime_ns, _bump_existing_file_mtime_after(p_prev, pre_mtimes.get(rp_prev, 0)))
+                continue
+            try:
+                p_res, p_mt = _rotate_file_and_bump_mtime(p_prev, degrees, rotate_fn)
+                already_rotated.add(rp_prev)
+                preview_mtime_ns = max(preview_mtime_ns, p_mt)
+                _record_paired_rotations(p_res)
+                if not rot_res:
+                    rot_res = p_res
+            except Exception:
+                if full_p is None and not rot_res:
+                    raise
+
+    norm_deg = int(rot_res.get("rotatedDegrees", degrees if isinstance(degrees, (int, float)) else 0)) % 360
+    total_cw_val: Optional[int] = None
+
+    if sku and side in ("F", "B"):
+        rot_key = "back_rotation_cw" if side == "B" else "front_rotation_cw"
+        if needs_deferred_meta_rot:
             m_e = items_meta.setdefault(sku, {"sku": sku, "batch_name": b_name})
-            rot_key = "back_rotation_cw" if side == "B" else "front_rotation_cw"
             m_e[rot_key] = (int(m_e.get(rot_key) or 0) + norm_deg) % 360
             total_cw_val = int(m_e[rot_key])
             m_e["pending_rename"] = True
             save_batch_items_metadata(b_dir, items_meta)
             rot_res["front_rotation_cw"] = int(m_e.get("front_rotation_cw") or 0)
             rot_res["back_rotation_cw"] = int(m_e.get("back_rotation_cw") or 0)
+        elif isinstance(m_entry, dict) and int(m_entry.get(rot_key) or 0) != 0:
+            m_entry[rot_key] = 0
+            save_batch_items_metadata(b_dir, items_meta)
+            rot_res["front_rotation_cw"] = int(m_entry.get("front_rotation_cw") or 0)
+            rot_res["back_rotation_cw"] = int(m_entry.get("back_rotation_cw") or 0)
 
-        sync_info = _post_rotate_learn_and_sync_corners(norm_deg, total_cw=total_cw_val)
-        rot_res.update(sync_info)
-        rot_res["ok"] = True
-        rot_res["deferred"] = True
-        rot_res["sku"] = sku
-        rot_res["side"] = side
-        rot_res["cacheBust"] = int(time.time() * 1000)
-        if has_snap:
-            rot_res["has_session_snapshot"] = True
-        if apply_to_stack and sku and side in ("F", "B") and norm_deg:
-            rot_res["stackRotatedSkus"] = _propagate_rotate_across_stack(
-                b_dir, b_name, sku, side, norm_deg, rotate_fn
-            )
-        return 200, rot_res
-
-    # Physical batch file exists on disk (non-deferred)
-    if img_p is None or not img_p.is_file():
-        return 404, {"success": False, "error": f"Image not found: {file_name}"}
-
-    rot_res = rotate_fn(img_p, degrees)
-    norm_deg = int(rot_res.get("rotatedDegrees", 0)) % 360
-    if preview_p is not None and preview_p.is_file() and preview_p.resolve() != img_p.resolve():
-        try:
-            rotate_fn(preview_p, degrees)
-        except Exception:
-            pass
-    sync_info = _post_rotate_learn_and_sync_corners(norm_deg)
+    fresh_mtime_ns = max(full_mtime_ns, preview_mtime_ns) or int(time.time_ns())
+    sync_info = _post_rotate_learn_and_sync_corners(norm_deg, total_cw=total_cw_val)
     rot_res.update(sync_info)
     rot_res["ok"] = True
-    rot_res["deferred"] = False
+    rot_res["success"] = True
+    rot_res["deferred"] = bool(needs_deferred_meta_rot)
+    rot_res["rotatedFullRes"] = bool(full_p is not None and full_mtime_ns > 0)
+    rot_res["rotatedPreviewCount"] = int(len(preview_paths))
     rot_res["sku"] = sku
     rot_res["side"] = side
-    rot_res["cacheBust"] = int(time.time() * 1000)
+    rot_res["fullMtimeNs"] = int(full_mtime_ns)
+    rot_res["previewMtimeNs"] = int(preview_mtime_ns)
+    rot_res["mtime_ns"] = int(fresh_mtime_ns)
+    rot_res["cacheBust"] = int(fresh_mtime_ns)
     if has_snap:
         rot_res["has_session_snapshot"] = True
     if apply_to_stack and sku and side in ("F", "B") and norm_deg:
@@ -1557,43 +1822,96 @@ def bulk_rotate_batch_cards(
     def _rotate_one_sku(row: dict[str, str]) -> dict[str, Any]:
         sku_s = str(row.get("SKU") or "").strip()
         m_entry = items_meta.get(sku_s) if isinstance(items_meta.get(sku_s), dict) else None
+        is_swapped = bool((m_entry or {}).get("is_fb_swapped", False))
         did_any = False
         rot_updates: dict[str, int] = {}
+        side_mtimes: dict[str, int] = {}
+        max_mt = 0
 
         for side in sides:
-            col_name = "Front_File" if side == "F" else "Back_File"
+            col_name = ("Back_File" if is_swapped else "Front_File") if side == "F" else ("Front_File" if is_swapped else "Back_File")
             fname = str(row.get(col_name) or "").strip()
+            eff_disk_side = ("B" if side == "F" else "F") if is_swapped else side
             img_p: Optional[Path] = None
             if fname:
                 cand = (b_dir / fname).resolve()
-                if cand.is_relative_to(b_dir) and cand.is_file():
+                if (
+                    cand.is_relative_to(b_dir)
+                    and cand.is_file()
+                    and not _is_preview_path_in_batch(b_dir, cand)
+                    and cand.suffix.lower() != ".pdf"
+                ):
                     img_p = cand
+            raw_k_b = "raw_back_path" if side == "B" else "raw_front_path"
+            raw_s_b = str((m_entry or {}).get(raw_k_b) or "").strip()
+            raw_outside = bool(raw_s_b) and not _is_under_any_root(Path(raw_s_b), [b_dir])
             if img_p is None and sku_s:
-                raw_k_b = "raw_back_path" if side == "B" else "raw_front_path"
-                raw_s_b = str((m_entry or {}).get(raw_k_b) or "").strip()
-                if raw_s_b and _is_under_any_root(Path(raw_s_b), [b_dir]) and Path(raw_s_b).is_file():
-                    img_p = Path(raw_s_b)
+                if (
+                    raw_s_b
+                    and _is_under_any_root(Path(raw_s_b), [b_dir])
+                    and Path(raw_s_b).is_file()
+                    and not _is_preview_path_in_batch(b_dir, Path(raw_s_b))
+                    and Path(raw_s_b).suffix.lower() != ".pdf"
+                ):
+                    img_p = Path(raw_s_b).resolve()
                 else:
-                    sku_tag_b = f"_[{sku_s}]_{side}."
+                    sku_tag_b = f"_[{sku_s}]_{eff_disk_side}."
                     for f_cb in b_dir.iterdir():
-                        if f_cb.is_file() and sku_tag_b.lower() in f_cb.name.lower():
-                            img_p = f_cb
+                        if (
+                            f_cb.is_file()
+                            and sku_tag_b.lower() in f_cb.name.lower()
+                            and not _is_preview_path_in_batch(b_dir, f_cb)
+                            and f_cb.suffix.lower() != ".pdf"
+                        ):
+                            img_p = f_cb.resolve()
                             break
-            prev_p = _find_preview_file(b_dir, sku_s, side, m_entry)
+
+            prev_list = _collect_all_preview_files_for_side(
+                b_dir,
+                sku_s,
+                side,
+                m_entry,
+                full_p=img_p,
+                filename_hint=fname,
+            )
 
             rotated_paths: set[Path] = set()
-            for p_cand in (img_p, prev_p):
+            pre_side_mtimes: dict[Path, int] = {}
+            for p_init in (img_p, *prev_list):
+                if p_init is not None and p_init.is_file():
+                    try:
+                        pre_side_mtimes[p_init.resolve()] = int(p_init.stat().st_mtime_ns)
+                    except OSError:
+                        pass
+            did_side = False
+            side_mt = 0
+            for p_cand in (img_p, *prev_list):
                 if p_cand is not None and p_cand.is_file():
                     rp = p_cand.resolve()
                     if rp not in rotated_paths:
-                        rotate_fn(p_cand, norm_deg)
+                        r_info, p_mt = _rotate_file_and_bump_mtime(p_cand, norm_deg, rotate_fn)
                         rotated_paths.add(rp)
+                        for extra_s in list(r_info.get("rotatedPreviewPaths") or []) + list(r_info.get("rotatedFullPaths") or []):
+                            ex_p = Path(extra_s)
+                            if ex_p.is_file():
+                                ex_rp = ex_p.resolve()
+                                rotated_paths.add(ex_rp)
+                                ex_mt = _bump_existing_file_mtime_after(ex_p, pre_side_mtimes.get(ex_rp, 0))
+                                side_mt = max(side_mt, ex_mt)
+                                max_mt = max(max_mt, ex_mt)
                         did_any = True
+                        did_side = True
+                        side_mt = max(side_mt, p_mt)
+                        max_mt = max(max_mt, p_mt)
 
-            if did_any:
+            if did_side:
+                side_mtimes[side] = side_mt
                 rot_key = "back_rotation_cw" if side == "B" else "front_rotation_cw"
-                prev_cw = int((m_entry or {}).get(rot_key) or 0)
-                rot_updates[rot_key] = (prev_cw + norm_deg) % 360
+                if raw_outside or img_p is None:
+                    prev_cw = int((m_entry or {}).get(rot_key) or 0)
+                    rot_updates[rot_key] = (prev_cw + norm_deg) % 360
+                elif isinstance(m_entry, dict) and int(m_entry.get(rot_key) or 0) != 0:
+                    rot_updates[rot_key] = 0
 
         s2_done = str(row.get("Stage2_Status") or "").strip().lower() == "done"
         c_file = str(row.get("Corners_File") or "").strip()
@@ -1602,6 +1920,8 @@ def bulk_rotate_batch_cards(
             "sku": sku_s,
             "ok": did_any,
             "rot_updates": rot_updates,
+            "side_mtimes": side_mtimes,
+            "max_mtime_ns": max_mt,
             "needs_s2": needs_s2,
             "set": str(row.get("Set") or ""),
             "subset": str(row.get("Subset_Parallel") or row.get("Subset") or "Base"),
@@ -1666,6 +1986,8 @@ def bulk_rotate_batch_cards(
         except Exception:
             pass
 
+    fresh_bulk_mt = max((int(r.get("max_mtime_ns") or 0) for r in results if r["ok"]), default=0) or int(time.time_ns())
+    per_sku_mtimes = {r["sku"]: r.get("side_mtimes") or {} for r in results if r["ok"]}
     return 200, {
         "ok": True,
         "success": True,
@@ -1675,7 +1997,9 @@ def bulk_rotate_batch_cards(
         "target": tgt,
         "degrees": norm_deg,
         "requeuedStage2Count": len(requeue_skus),
-        "cacheBust": int(time.time() * 1000),
+        "mtime_ns": int(fresh_bulk_mt),
+        "cacheBust": int(fresh_bulk_mt),
+        "perSkuMtimes": per_sku_mtimes,
     }
 
 
@@ -3682,8 +4006,13 @@ def _sync_sqlite_stack_rows(
         eff_db = resolve_queue_db_path(db_path)
         if not eff_db.is_file():
             return
-        conn = _open_queue_db(eff_db, ensure_schema=True)
+        conn = _open_queue_db(eff_db, ensure_schema=False)
         try:
+            has_items_tbl = conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name='scan_card_items'"
+            ).fetchone()
+            if has_items_tbl is None:
+                return
             with conn:
                 for sk in touched_skus:
                     r = rows_by_sku.get(sk)
@@ -4360,14 +4689,30 @@ def cardsight_identify_batch_skus(
             )
         ]
 
+    def _read_cardsight_quota() -> dict[str, Any]:
+        try:
+            from Core.valuation_engine import get_quota_status
+
+            q_all = get_quota_status(db_path=db_path)
+            if isinstance(q_all, dict) and isinstance(q_all.get("cardsight"), dict):
+                return dict(q_all["cardsight"])
+        except Exception:
+            pass
+        return {"provider": "cardsight", "used": 0, "limit": 750, "remaining": 750, "reserve_buffer": 100}
+
     if not candidate_skus:
         return 200, {
             "ok": True,
             "success": True,
             "batch_name": b_name,
             "calls_made": 0,
+            "identified_count": 0,
             "updated_skus": [],
             "propagated_member_skus": [],
+            "per_sku_outcomes": {},
+            "error_code": "",
+            "message": "No Unknown cards found to identify.",
+            "quota": _read_cardsight_quota(),
         }
 
     # Deduplicate targets to 1 call per Copy Stack (preferring stack leader if stack has multiple cards)
@@ -4382,7 +4727,7 @@ def cardsight_identify_batch_skus(
                 continue
             seen_stacks.add(sid)
             # If `sk` is a member and its stack leader exists in `rows_by_sku`, call on leader unless `sk` was explicitly sole target
-            if str(r.get("Stack_Role") or m.get("stack_role") or "leader") == "member" and not req_skus:
+            if str(r.get("Stack_Role") or m.get("stack_role") or "leader") == "member" and len(req_skus) != 1:
                 leader_in_stack = next(
                     (
                         str(rr.get("SKU") or "").strip()
@@ -4402,7 +4747,12 @@ def cardsight_identify_batch_skus(
     root_df, parallels_map, _, _ = load_master_checklist(eff_chk_p, force_reload=False)
 
     call_results: dict[str, dict[str, Any]] = {}
+    per_sku_outcomes: dict[str, dict[str, Any]] = {}
     calls_made = 0
+    abort_error_code = ""
+    abort_message = ""
+    first_diag_code = ""
+    first_diag_msg = ""
 
     for t_sku in targets_to_call:
         t_row = rows_by_sku[t_sku]
@@ -4414,8 +4764,12 @@ def cardsight_identify_batch_skus(
         back_pil = _load_existing_batch_side_pil(b_dir, t_row, t_meta, "B")
         masked_df, _ = filter_candidates_by_excluded_identities(root_df, parallels_map, excl_list)
 
+        raw_sport = str(t_row.get("Sport") or t_meta.get("sport_hint") or "").strip()
+        raw_set_hint = str(t_row.get("Set") or "").strip()
+        sport_hint: Optional[str] = raw_sport or (raw_set_hint if raw_set_hint and raw_set_hint != "Unknown Set" else None)
+        ocr_signals_str = str(t_row.get("OCR_Signals") or "").strip()
+
         cs_res: Optional[dict[str, Any]] = None
-        calls_made += 1
         if callable(cardsight_fn):
             cs_res = cardsight_fn(
                 sku=t_sku,
@@ -4424,18 +4778,22 @@ def cardsight_identify_batch_skus(
                 back_img=back_pil,
                 excluded_identities=excl_list,
                 checklist_df=masked_df,
+                sport_hint=sport_hint,
+                ocr_signals=ocr_signals_str,
+                allow_back_api_call=False,
+                db_path=db_path,
             )
         elif hasattr(vg, "identify_card_with_cardsight_fallback") and callable(vg.identify_card_with_cardsight_fallback):
-            from Core.batch_processor import _call_with_supported_kwargs
-
-            cs_res = _call_with_supported_kwargs(
-                vg.identify_card_with_cardsight_fallback,
+            cs_res = vg.identify_card_with_cardsight_fallback(
                 front_pil,
-                back_img=back_pil,
                 checklist_df=masked_df,
-                active_root_df=masked_df,
-                excluded_identities=excl_list,
+                back_img=back_pil,
+                sport_hint=sport_hint,
+                ocr_signals=ocr_signals_str,
+                allow_back_api_call=False,
                 allow_cardsight=True,
+                excluded_identities=excl_list,
+                db_path=db_path,
             )
         elif hasattr(vg, "identify_card_via_cardsight") and callable(vg.identify_card_via_cardsight):
             from Core.batch_processor import _call_with_supported_kwargs
@@ -4446,26 +4804,85 @@ def cardsight_identify_batch_skus(
                 checklist_df=masked_df,
             )
 
-        if isinstance(cs_res, dict) and cs_res:
-            cand = {
-                "Set": cs_res.get("Set") or cs_res.get("set_name") or "",
-                "Subset_Parallel": cs_res.get("Subset_Parallel") or cs_res.get("Subset") or cs_res.get("subset") or "Base",
-                "Card_Number": cs_res.get("Card_Number") or cs_res.get("card_number") or "",
-                "Player": cs_res.get("Player") or cs_res.get("player") or "",
+        res_dict = cs_res if isinstance(cs_res, dict) else {}
+        reason_code = str(res_dict.get("reason") or res_dict.get("error") or "").strip()
+        res_msg = str(res_dict.get("message") or "").strip()
+
+        if reason_code == "cardsight_key_missing":
+            sku_calls = 0
+        elif "api_calls_made" in res_dict and res_dict.get("api_calls_made") is not None:
+            sku_calls = max(0, int(res_dict.get("api_calls_made") or 0))
+        elif reason_code in ("quota_exhausted", "missing_image", "front_image_missing"):
+            sku_calls = 0
+        else:
+            sku_calls = 1 if (front_pil is not None or callable(cardsight_fn)) else 0
+        calls_made += sku_calls
+
+        cand = {
+            "Set": res_dict.get("Set") or res_dict.get("set_name") or "",
+            "Subset_Parallel": res_dict.get("Subset_Parallel") or res_dict.get("Subset") or res_dict.get("subset") or "Base",
+            "Card_Number": res_dict.get("Card_Number") or res_dict.get("card_number") or "",
+            "Player": res_dict.get("Player") or res_dict.get("player") or "",
+        }
+        is_matched = bool(cand["Set"]) and res_dict.get("matched", True) is not False and res_dict.get("ok", True) is not False
+        if is_matched and not identity_matches_exclusion(cand, excl_list):
+            resolved_entry = {
+                "Set": normalize_set_name(str(cand["Set"])),
+                "Subset_Parallel": str(cand["Subset_Parallel"] or "Base"),
+                "Card_Number": str(cand["Card_Number"] or "0").strip().lstrip("#"),
+                "Player": str(cand["Player"] or "Unknown Player"),
+                "Team": str(res_dict.get("Team") or res_dict.get("team") or ""),
+                "Print_Run": format_print_run(res_dict.get("Print_Run") or res_dict.get("print_run") or ""),
+                "Needs_Review": bool(res_dict.get("Needs_Review", False)),
+                "Review_Reason": str(res_dict.get("Review_Reason") or ""),
+                "OCR_Signals": str(res_dict.get("OCR_Signals") or "Tier5_CardSightAI_OnDemand"),
+                "Unknown_Card": False,
             }
-            if cand["Set"] and not identity_matches_exclusion(cand, excl_list):
-                call_results[t_sku] = {
-                    "Set": normalize_set_name(str(cand["Set"])),
-                    "Subset_Parallel": str(cand["Subset_Parallel"] or "Base"),
-                    "Card_Number": str(cand["Card_Number"] or "0").strip().lstrip("#"),
-                    "Player": str(cand["Player"] or "Unknown Player"),
-                    "Team": str(cs_res.get("Team") or cs_res.get("team") or ""),
-                    "Print_Run": format_print_run(cs_res.get("Print_Run") or cs_res.get("print_run") or ""),
-                    "Needs_Review": bool(cs_res.get("Needs_Review", False)),
-                    "Review_Reason": str(cs_res.get("Review_Reason") or ""),
-                    "OCR_Signals": str(cs_res.get("OCR_Signals") or "Tier5_CardSightAI_OnDemand"),
-                    "Unknown_Card": False,
-                }
+            call_results[t_sku] = resolved_entry
+            per_sku_outcomes[t_sku] = {
+                "sku": t_sku,
+                "ok": True,
+                "matched": True,
+                "reason": "matched",
+                "error_code": "",
+                "api_calls_made": sku_calls,
+                "message": res_msg or f"Identified {resolved_entry['Set']} #{resolved_entry['Card_Number']} {resolved_entry['Player']}",
+                "Set": resolved_entry["Set"],
+                "Subset_Parallel": resolved_entry["Subset_Parallel"],
+                "Card_Number": resolved_entry["Card_Number"],
+                "Player": resolved_entry["Player"],
+            }
+        else:
+            eff_reason = (
+                "excluded_identity"
+                if (bool(cand["Set"]) and identity_matches_exclusion(cand, excl_list))
+                else (reason_code or "no_detections")
+            )
+            eff_msg = res_msg or (
+                "CardSightAI API key is not configured in the Private Key Vault."
+                if eff_reason == "cardsight_key_missing"
+                else (
+                    "CardSightAI monthly quota is exhausted."
+                    if eff_reason == "quota_exhausted"
+                    else "No matching CardSightAI detection returned."
+                )
+            )
+            per_sku_outcomes[t_sku] = {
+                "sku": t_sku,
+                "ok": False,
+                "matched": False,
+                "reason": eff_reason,
+                "error_code": eff_reason,
+                "api_calls_made": sku_calls,
+                "message": eff_msg,
+            }
+            if not first_diag_code:
+                first_diag_code = eff_reason
+                first_diag_msg = eff_msg
+            if eff_reason in ("cardsight_key_missing", "quota_exhausted"):
+                abort_error_code = eff_reason
+                abort_message = eff_msg
+                break
 
     updated_skus: list[str] = []
     propagated_members: list[str] = []
@@ -4517,14 +4934,37 @@ def cardsight_identify_batch_skus(
             save_batch_items_metadata(b_dir, items_meta)
             _sync_sqlite_stack_rows(b_name, rows_by_sku, items_meta, updated_skus, db_path=db_path)
 
-    return 200, {
-        "ok": True,
-        "success": True,
+    quota_info = _read_cardsight_quota()
+    identified_count = len(call_results)
+    is_hard_err = bool(
+        identified_count == 0
+        and (
+            abort_error_code in ("cardsight_key_missing", "quota_exhausted")
+            or first_diag_code.startswith("http_")
+        )
+    )
+    eff_err_code = "" if identified_count > 0 else (abort_error_code or first_diag_code or "no_detections")
+    if identified_count > 0:
+        eff_message = f"Identified {identified_count} card(s) via CardSightAI ({len(updated_skus)} SKU(s) updated)."
+    else:
+        eff_message = abort_message or first_diag_msg or "No matching CardSightAI detection returned."
+
+    resp_payload: dict[str, Any] = {
+        "ok": not is_hard_err,
+        "success": not is_hard_err,
         "batch_name": b_name,
         "calls_made": calls_made,
+        "identified_count": identified_count,
         "updated_skus": updated_skus,
         "propagated_member_skus": propagated_members,
+        "per_sku_outcomes": per_sku_outcomes,
+        "error_code": eff_err_code,
+        "message": eff_message,
+        "quota": quota_info,
     }
+    if is_hard_err:
+        resp_payload["error"] = eff_message
+    return 200, resp_payload
 
 
 # ==============================================================================
@@ -4535,6 +4975,7 @@ _SET_LIB_ROOT_MAP_CACHE: dict[tuple[str, int], dict[str, Path]] = {}
 
 _SET_LIB_PARALLEL_IDX_LOCK = threading.Lock()
 _SET_LIB_PARALLEL_IDX_CACHE: dict[tuple[str, int], list[dict[str, Any]]] = {}
+_SET_LIB_GROUPED_CARD_CACHE: dict[tuple[str, int], dict[str, Any]] = {}
 
 _IMG_PIXEL_AREA_LOCK = threading.Lock()
 _IMG_PIXEL_AREA_CACHE: dict[tuple[str, int, int], int] = {}
@@ -4842,6 +5283,373 @@ def resolve_parallel_preview(
         }
 
     return empty_out
+
+
+def _to_static_template_url(rel_posix: str) -> str:
+    if not rel_posix:
+        return ""
+    return "/static/templates/" + _url_quote(rel_posix, safe="/")
+
+
+def _get_grouped_set_library_index_cached(base_dir: Path, s_dir: Path) -> dict[str, Any]:
+    """
+    `<0.5ms` mtime-cached grouped Set Library index for `s_dir`:
+      - `by_cnum`: `cnum_norm -> list[entry]`
+      - `best_sibling_by_subset`: `subset -> {front_url, back_url, front_rel, back_rel, exact_card_match, sample_label}`
+      - `rel_set`: `set[rel_posix]` for instant verification of `Matched_Template_Front`/`Back`
+    """
+    try:
+        mt_ns = int(s_dir.stat().st_mtime_ns)
+    except OSError:
+        return {"entries": [], "by_cnum": {}, "best_sibling_by_subset": {}, "distinct_subsets": [], "rel_set": set()}
+
+    ck = (os.path.normcase(str(s_dir.resolve())), mt_ns)
+    with _SET_LIB_PARALLEL_IDX_LOCK:
+        hit = _SET_LIB_GROUPED_CARD_CACHE.get(ck)
+        if hit is not None:
+            return hit
+
+    entries = _index_set_library_folder_for_preview(base_dir, s_dir)
+    by_cnum: dict[str, list[dict[str, Any]]] = {}
+    fronts_by_sub: dict[str, dict[str, Any]] = {}
+    backs_by_sub_cn: dict[tuple[str, str], dict[str, Any]] = {}
+    rel_set: set[str] = set()
+
+    for it in entries:
+        rel_set.add(it["rel_posix"])
+        cn_n = it["cnum_norm"]
+        sub_s = it["subset"]
+        if cn_n:
+            by_cnum.setdefault(cn_n, []).append(it)
+        if it["side"] == "F":
+            cur_best = fronts_by_sub.get(sub_s)
+            if cur_best is None or int(it["byte_size"]) > int(cur_best["byte_size"]):
+                fronts_by_sub[sub_s] = it
+        elif it["side"] == "B" and cn_n:
+            bk = (sub_s, cn_n)
+            cur_b = backs_by_sub_cn.get(bk)
+            if cur_b is None or int(it["byte_size"]) > int(cur_b["byte_size"]):
+                backs_by_sub_cn[bk] = it
+
+    best_sibling_by_subset: dict[str, dict[str, Any]] = {}
+    for sub_s, best_f in fronts_by_sub.items():
+        sib_b = backs_by_sub_cn.get((sub_s, best_f["cnum_norm"]))
+        sib_num = str(best_f.get("card_number") or "").lstrip("#").strip() or "?"
+        best_sibling_by_subset[sub_s] = {
+            "front_url": _to_static_template_url(best_f["rel_posix"]),
+            "back_url": _to_static_template_url(sib_b["rel_posix"]) if sib_b is not None else "",
+            "front_rel": best_f["rel_posix"],
+            "back_rel": sib_b["rel_posix"] if sib_b is not None else "",
+            "exact_card_match": False,
+            "sample_label": f"Set Parallel Sample (#{sib_num})",
+        }
+
+    grouped = {
+        "entries": entries,
+        "by_cnum": by_cnum,
+        "best_sibling_by_subset": best_sibling_by_subset,
+        "distinct_subsets": sorted(fronts_by_sub.keys()),
+        "rel_set": rel_set,
+    }
+    with _SET_LIB_PARALLEL_IDX_LOCK:
+        stale = [k for k in _SET_LIB_GROUPED_CARD_CACHE if k[0] == ck[0] and k != ck]
+        for sk_del in stale:
+            _SET_LIB_GROUPED_CARD_CACHE.pop(sk_del, None)
+        if len(_SET_LIB_GROUPED_CARD_CACHE) > 256:
+            _SET_LIB_GROUPED_CARD_CACHE.clear()
+        _SET_LIB_GROUPED_CARD_CACHE[ck] = grouped
+    return grouped
+
+
+def resolve_card_parallels_map(
+    set_name: str,
+    card_number: str = "",
+    *,
+    reference_templates_dir: Optional[Path | str] = None,
+    extra_subsets: Optional[Sequence[str]] = None,
+) -> dict[str, Any]:
+    """
+    `GET /api/templates/card-parallels-map?set_name=...&card_number=...`:
+      - `<5ms` backed by the mtime-cached Set Library index (ZERO `rglob`!).
+      - Returns a map of all parallel/subset names AND normalized keys -> `{front_url, back_url}`
+        for `(set_name, card_number)` so Guided Review parallel dropdown switches swap
+        `TCDB Front` and `TCDB Back` in `0ms` from client memory!
+    """
+    from Core.scope_filters import subset_matches_truncated_prefix
+
+    clean_cn = str(card_number or "").strip().lstrip("#")
+    set_clean = normalize_set_name(str(set_name or "").strip())
+    empty_resp = {
+        "ok": True,
+        "success": True,
+        "set_name": set_clean,
+        "card_number": clean_cn,
+        "parallels": {},
+        "by_parallel": {},
+        "normalized": {},
+        "map": {},
+    }
+    if not set_clean or set_clean == "Unknown Set":
+        return empty_resp
+
+    base_dir = _resolve_live_reference_templates_dir(reference_templates_dir)
+    if not base_dir.is_dir():
+        return empty_resp
+    s_dir = _resolve_set_library_subdir_cached(base_dir, set_clean)
+    if s_dir is None or not s_dir.is_dir():
+        return empty_resp
+
+    grouped = _get_grouped_set_library_index_cached(base_dir, s_dir)
+    if not grouped["entries"]:
+        return empty_resp
+
+    target_cnum_norm = norm(clean_cn)
+    by_parallel: dict[str, dict[str, Any]] = {}
+
+    if target_cnum_norm:
+        cnum_entries = grouped["by_cnum"].get(target_cnum_norm) or []
+        exact_f_by_sub: dict[str, dict[str, Any]] = {}
+        exact_b_by_sub: dict[str, dict[str, Any]] = {}
+        for it in cnum_entries:
+            sub_s = it["subset"]
+            if it["side"] == "F":
+                prev = exact_f_by_sub.get(sub_s)
+                if prev is None or int(it["byte_size"]) > int(prev["byte_size"]):
+                    exact_f_by_sub[sub_s] = it
+            elif it["side"] == "B":
+                prev_b = exact_b_by_sub.get(sub_s)
+                if prev_b is None or int(it["byte_size"]) > int(prev_b["byte_size"]):
+                    exact_b_by_sub[sub_s] = it
+
+        for sub_s in set(exact_f_by_sub.keys()) | set(exact_b_by_sub.keys()):
+            bf = exact_f_by_sub.get(sub_s)
+            bb = exact_b_by_sub.get(sub_s)
+            if bf is None and bb is None:
+                continue
+            by_parallel[sub_s] = {
+                "front_url": _to_static_template_url(bf["rel_posix"]) if bf is not None else "",
+                "back_url": _to_static_template_url(bb["rel_posix"]) if bb is not None else "",
+                "front_rel": bf["rel_posix"] if bf is not None else "",
+                "back_rel": bb["rel_posix"] if bb is not None else "",
+                "exact_card_match": True,
+                "sample_label": "Exact Card Ref",
+            }
+
+    for sub_s, sib_info in grouped["best_sibling_by_subset"].items():
+        if sub_s not in by_parallel:
+            by_parallel[sub_s] = dict(sib_info)
+        elif not by_parallel[sub_s].get("front_url") and sib_info.get("front_url"):
+            by_parallel[sub_s]["front_url"] = sib_info["front_url"]
+            by_parallel[sub_s]["front_rel"] = sib_info["front_rel"]
+
+    # Also bridge 42-char truncated disk `[Subset]` prefixes onto any loaded RAM checklist subsets
+    known_chk_subs: list[str] = list(extra_subsets or [])
+    with _CHECKLIST_RAM_INDEX_LOCK:
+        for (ck_set_norm, _), ram_idx in _CHECKLIST_RAM_INDEX_CACHE.items():
+            if ck_set_norm == set_clean.lower():
+                known_chk_subs.extend(ram_idx.get("subsets") or [])
+                break
+
+    if known_chk_subs and by_parallel:
+        disk_items = list(by_parallel.items())
+        for chk_sub in known_chk_subs:
+            cs = str(chk_sub or "").strip()
+            if not cs or cs in by_parallel:
+                continue
+            for disk_sub, entry_val in disk_items:
+                if subset_matches_truncated_prefix(disk_sub, cs, set_clean):
+                    by_parallel[cs] = dict(entry_val)
+                    break
+
+    normalized_map: dict[str, dict[str, Any]] = {}
+    combined_map: dict[str, dict[str, Any]] = {}
+    # Insert exact-card matches first so normalized collisions prefer exact card over sibling sample
+    ordered_items = sorted(
+        by_parallel.items(),
+        key=lambda kv: (0 if kv[1].get("exact_card_match") else 1, kv[0]),
+    )
+    for sub_k, val_d in ordered_items:
+        combined_map[sub_k] = val_d
+        for nk in (
+            sub_k.strip().lower(),
+            norm(sub_k),
+            canonical_subset_key(sub_k, set_clean),
+            canonical_subset_key(sub_k, set_clean).lower(),
+        ):
+            if nk and nk not in normalized_map:
+                normalized_map[nk] = val_d
+            if nk and nk not in combined_map:
+                combined_map[nk] = val_d
+
+    return {
+        "ok": True,
+        "success": True,
+        "set_name": set_clean,
+        "card_number": clean_cn,
+        "parallels": combined_map,
+        "by_parallel": by_parallel,
+        "normalized": normalized_map,
+        "map": combined_map,
+    }
+
+
+def enrich_batch_cards_for_guided_review(
+    b_dir: Path,
+    b_name: str,
+    cards: list[dict[str, Any]],
+    items_meta: Optional[dict[str, dict[str, Any]]] = None,
+    *,
+    reference_templates_dir: Optional[Path | str] = None,
+) -> list[dict[str, Any]]:
+    """
+    Pre-resolves `tcdb_front_url`, `tcdb_back_url`, `scan_front_url`, `scan_back_url`, and
+    `?v=<mtime_ns>` across all `cards` in `b_dir` in `<3ms` using flat `os.scandir` mtime maps
+    and the mtime-cached Set Library index (ZERO `rglob`, ZERO per-card `Path.stat()` storm).
+    """
+    if not cards:
+        return cards
+    from Core.scope_filters import subset_matches_truncated_prefix
+
+    meta_map = items_meta if isinstance(items_meta, dict) else {}
+    batch_mtimes: dict[str, int] = {}
+    prev_mtimes: dict[str, int] = {}
+
+    if b_dir.is_dir():
+        try:
+            with os.scandir(b_dir) as it_b:
+                for ent in it_b:
+                    if ent.is_file():
+                        try:
+                            batch_mtimes[ent.name] = int(ent.stat().st_mtime_ns)
+                        except OSError:
+                            pass
+        except OSError:
+            pass
+        prev_dir = b_dir / "_previews"
+        if prev_dir.is_dir():
+            try:
+                with os.scandir(prev_dir) as it_p:
+                    for ent in it_p:
+                        if ent.is_file():
+                            try:
+                                prev_mtimes[ent.name] = int(ent.stat().st_mtime_ns)
+                            except OSError:
+                                pass
+            except OSError:
+                pass
+
+    base_tmpl_dir = _resolve_live_reference_templates_dir(reference_templates_dir)
+    has_tmpl_root = base_tmpl_dir.is_dir()
+    grouped_by_set: dict[str, Optional[dict[str, Any]]] = {}
+    b_enc = _url_quote(str(b_name or b_dir.name), safe="")
+
+    for card in cards:
+        sku_s = str(card.get("SKU") or "").strip()
+        m_e = meta_map.get(sku_s) if sku_s else None
+        is_swapped = bool(
+            card.get("is_fb_swapped")
+            if card.get("is_fb_swapped") is not None
+            else (m_e or {}).get("is_fb_swapped", False)
+        )
+        f_file = str(card.get("Front_File") or "").strip()
+        b_file = str(card.get("Back_File") or "").strip()
+        c_file = str(card.get("Corners_File") or "").strip()
+
+        def _resolve_side_mtime_and_url(side_ch: str, file_nm: str) -> tuple[int, str]:
+            eff_p_side = ("B" if side_ch == "F" else "F") if is_swapped else side_ch
+            p_key = "preview_b_path" if side_ch == "B" else "preview_f_path"
+            p_rel = str((m_e or {}).get(p_key) or "").strip().replace("\\", "/").lstrip("/")
+            p_mt = 0
+            if p_rel.startswith("_previews/"):
+                p_mt = prev_mtimes.get(p_rel[len("_previews/"):], 0)
+            elif p_rel:
+                p_mt = batch_mtimes.get(p_rel, 0)
+            if not p_mt and sku_s:
+                for ext_c in (".webp", ".jpg", ".jpeg", ".png"):
+                    cand_nm = f"{sku_s}_{eff_p_side}{ext_c}"
+                    if cand_nm in prev_mtimes:
+                        p_mt = prev_mtimes[cand_nm]
+                        break
+            if not p_mt and file_nm:
+                st = Path(file_nm).stem
+                p_mt = prev_mtimes.get(f"{st}_preview.webp", 0) or batch_mtimes.get(f"{st}_preview.webp", 0)
+            full_mt = batch_mtimes.get(file_nm, 0) if file_nm else 0
+            comb_mt = max(p_mt, full_mt)
+            v_qs = f"?v={comb_mt}" if comb_mt > 0 else ""
+            if file_nm:
+                url_s = f"/static/batches/{b_enc}/{_url_quote(file_nm, safe='')}{v_qs}"
+            elif sku_s and (p_mt > 0 or bool((m_e or {}).get("raw_back_path" if side_ch == "B" else "raw_front_path"))):
+                amp_v = f"&v={comb_mt}" if comb_mt > 0 else ""
+                url_s = f"/api/batches/card-image?batch={b_enc}&sku={_url_quote(sku_s, safe='')}&side={side_ch}{amp_v}"
+            else:
+                url_s = ""
+            return comb_mt, url_s
+
+        f_mt, scan_f_url = _resolve_side_mtime_and_url("F", f_file)
+        b_mt, scan_b_url = _resolve_side_mtime_and_url("B", b_file)
+        c_mt = batch_mtimes.get(c_file, 0) if c_file else 0
+        c_v_qs = f"?v={c_mt}" if c_mt > 0 else ""
+        corners_url = f"/static/batches/{b_enc}/{_url_quote(c_file, safe='')}{c_v_qs}" if (c_file and c_mt > 0) else ""
+
+        card["front_mtime_ns"] = f_mt
+        card["back_mtime_ns"] = b_mt
+        card["corners_mtime_ns"] = c_mt
+        card["scan_front_url"] = scan_f_url
+        card["scan_back_url"] = scan_b_url
+        if corners_url:
+            card["corners_url"] = corners_url
+
+        # Pre-resolve TCDB Front / Back URLs from `<5ms` cached Set Library index
+        tcdb_f_url = ""
+        tcdb_b_url = ""
+        set_clean = normalize_set_name(str(card.get("Set") or "").strip())
+        if has_tmpl_root and set_clean and set_clean != "Unknown Set":
+            if set_clean not in grouped_by_set:
+                s_dir = _resolve_set_library_subdir_cached(base_tmpl_dir, set_clean)
+                grouped_by_set[set_clean] = (
+                    _get_grouped_set_library_index_cached(base_tmpl_dir, s_dir)
+                    if (s_dir is not None and s_dir.is_dir())
+                    else None
+                )
+            grp = grouped_by_set.get(set_clean)
+            if grp is not None:
+                sub_val = str(card.get("Subset_Parallel") or card.get("Subset") or "Base").strip() or "Base"
+                cn_norm = norm(str(card.get("Card_Number") or "").strip().lstrip("#"))
+                if cn_norm and cn_norm in grp["by_cnum"]:
+                    best_f = None
+                    best_b = None
+                    for it in grp["by_cnum"][cn_norm]:
+                        if not subset_matches_truncated_prefix(it["subset"], sub_val, set_clean):
+                            continue
+                        if it["side"] == "F" and (best_f is None or int(it["byte_size"]) > int(best_f["byte_size"])):
+                            best_f = it
+                        elif it["side"] == "B" and (best_b is None or int(it["byte_size"]) > int(best_b["byte_size"])):
+                            best_b = it
+                    if best_f is not None:
+                        tcdb_f_url = _to_static_template_url(best_f["rel_posix"])
+                    if best_b is not None:
+                        tcdb_b_url = _to_static_template_url(best_b["rel_posix"])
+
+                if not tcdb_f_url:
+                    mt_f_rel = str(card.get("Matched_Template_Front") or "").strip().replace("\\", "/").lstrip("/")
+                    if mt_f_rel and mt_f_rel in grp["rel_set"]:
+                        tcdb_f_url = _to_static_template_url(mt_f_rel)
+                if not tcdb_b_url:
+                    mt_b_rel = str(card.get("Matched_Template_Back") or "").strip().replace("\\", "/").lstrip("/")
+                    if mt_b_rel and mt_b_rel in grp["rel_set"]:
+                        tcdb_b_url = _to_static_template_url(mt_b_rel)
+                if not tcdb_f_url:
+                    for disk_sub, sib_d in grp["best_sibling_by_subset"].items():
+                        if subset_matches_truncated_prefix(disk_sub, sub_val, set_clean):
+                            tcdb_f_url = str(sib_d.get("front_url") or "")
+                            if not tcdb_b_url:
+                                tcdb_b_url = str(sib_d.get("back_url") or "")
+                            break
+
+        card["tcdb_front_url"] = tcdb_f_url
+        card["tcdb_back_url"] = tcdb_b_url
+
+    return cards
 
 
 # ------------------------------------------------------------------------------

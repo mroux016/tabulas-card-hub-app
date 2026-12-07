@@ -26,8 +26,11 @@ Key Guarantees:
      identities out of ALL candidate pools during re-identification and CardSightAI lookups.
 """
 
+import csv
 import hashlib
+import io
 import json
+import os
 import re
 import time
 from pathlib import Path
@@ -39,9 +42,11 @@ import pandas as pd
 from PIL import Image
 
 from Core.config import (
+    atomic_write_text,
     canonical_set_key,
     canonical_subset_key,
     format_print_run,
+    interprocess_file_lock,
     norm,
     sanitize_filename_part,
 )
@@ -395,27 +400,32 @@ def _detect_card_bbox_and_skew(bgr: np.ndarray) -> tuple[tuple[int, int, int, in
         return (0, 0, w, h), 0.0
 
     gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+    hsv_bdr = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
     border_pixels = np.concatenate([gray[0, :], gray[-1, :], gray[:, 0], gray[:, -1]])
+    border_sat = np.concatenate([hsv_bdr[0, :, 1], hsv_bdr[-1, :, 1], hsv_bdr[:, 0, 1], hsv_bdr[:, -1, 1]])
     bg_med = float(np.median(border_pixels))
+    is_neutral_scanner_platen = bool(float(np.median(border_sat)) < 26.0 and (bg_med <= 45.0 or bg_med >= 246.0))
 
     skew_deg = 0.0
     x0, y0, x1, y1 = 0, 0, w, h
 
-    # Detect foreground mask against dark or bright scanner platen
-    diff = np.abs(gray.astype(np.float32) - bg_med)
-    fg_mask = (diff > 22.0).astype(np.uint8) * 255
-    kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (5, 5))
-    fg_mask = cv2.morphologyEx(fg_mask, cv2.MORPH_CLOSE, kernel)
-
-    contours, _ = cv2.findContours(fg_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    # Detect foreground mask ONLY against a neutral dark or pure-white scanner platen
+    # (never eat an already-cropped card's colored or off-white physical border!)
     best_cnt = None
     best_area = 0.0
     img_area = float(w * h)
-    for cnt in contours:
-        area = float(cv2.contourArea(cnt))
-        if area > best_area and area >= 0.18 * img_area:
-            best_area = area
-            best_cnt = cnt
+    if is_neutral_scanner_platen:
+        diff = np.abs(gray.astype(np.float32) - bg_med)
+        fg_mask = (diff > 22.0).astype(np.uint8) * 255
+        kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (5, 5))
+        fg_mask = cv2.morphologyEx(fg_mask, cv2.MORPH_CLOSE, kernel)
+
+        contours, _ = cv2.findContours(fg_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        for cnt in contours:
+            area = float(cv2.contourArea(cnt))
+            if area > best_area and area >= 0.18 * img_area:
+                best_area = area
+                best_cnt = cnt
 
     if best_cnt is not None and best_area < 0.97 * img_area:
         bx, by, bw, bh = cv2.boundingRect(best_cnt)
@@ -455,16 +465,17 @@ def _detect_card_bbox_and_skew(bgr: np.ndarray) -> tuple[tuple[int, int, int, in
                 med_idx = int(np.searchsorted(cum_w, 0.5 * cum_w[-1]))
                 skew_deg = float(np.asarray(tilts)[order][min(med_idx, len(tilts) - 1)])
 
-    # Trim 1.5% outer sleeve/holder edge margin if box is large enough
-    cw = max(1, x1 - x0)
-    ch = max(1, y1 - y0)
-    pad_x = int(round(cw * 0.015))
-    pad_y = int(round(ch * 0.015))
-    if cw - 2 * pad_x >= 24 and ch - 2 * pad_y >= 32:
-        x0 += pad_x
-        x1 -= pad_x
-        y0 += pad_y
-        y1 -= pad_y
+    # Trim 1.5% outer sleeve/holder edge margin ONLY when an actual platen crop occurred
+    if best_cnt is not None and best_area < 0.94 * img_area:
+        cw = max(1, x1 - x0)
+        ch = max(1, y1 - y0)
+        pad_x = int(round(cw * 0.015))
+        pad_y = int(round(ch * 0.015))
+        if cw - 2 * pad_x >= 24 and ch - 2 * pad_y >= 32:
+            x0 += pad_x
+            x1 -= pad_x
+            y0 += pad_y
+            y1 -= pad_y
 
     return (x0, y0, x1, y1), round(float(skew_deg), 3)
 
@@ -635,58 +646,65 @@ def extract_ocr_stack_tokens(ocr_signals: Optional[dict[str, Any]]) -> dict[str,
     return {"card_number": cnum, "cmp_code": cmp_code, "print_run": pr_val}
 
 
-def extract_copy_stack_signature(
-    front_source: Any,
-    back_source: Any = None,
+def _tight_crop_and_portrait_normalize_bgr(
+    bgr: np.ndarray,
     *,
-    ocr_signals: Optional[dict[str, Any]] = None,
-    explicit_quality_flags: Optional[dict[str, Any]] = None,
+    holder_type: str = "auto",
+    source_hint: str = "",
+) -> tuple[np.ndarray, float]:
+    """
+    Stage-0 Inner-Card Cropper & Portrait Orientation Normalizer:
+      1. Strips `TL_*` toploader PVC rims (portrait & landscape, up to 18%+ pocket depth)
+         and `PS_*` penny-sleeve halos via `locate_inner_card_in_toploader`.
+      2. Falls back to `_detect_card_bbox_and_skew` on raw scans.
+      3. Rotates landscape (`w > h`) cards `90° CW` into canonical portrait (`h >= w`) aspect
+         before perceptual/vector hashing (paired with `180°`-symmetric matching in
+         `are_signatures_stack_compatible` so `0°/90°/180°/270°` copies stack deterministically!).
+    """
+    card_bgr = bgr
+    skew_deg = 0.0
+    stripped = False
+    try:
+        from Core.parallel_inference import locate_inner_card_in_toploader
+
+        rgb_from_bgr = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+        tl_bgr = locate_inner_card_in_toploader(rgb_from_bgr, holder_type=holder_type, source_hint=source_hint)
+        tl_raw = locate_inner_card_in_toploader(bgr, holder_type=holder_type, source_hint=source_hint)
+        best_tl = tl_raw if float(tl_raw.get("pvc_blue_fraction", 0.0)) > float(tl_bgr.get("pvc_blue_fraction", 0.0)) + 0.05 else tl_bgr
+        if best_tl.get("holder_stripped") or best_tl.get("is_toploader"):
+            bx1, by1, bx2, by2 = best_tl["box_px"]
+            cand_tl = bgr[max(0, by1) : min(bgr.shape[0], by2), max(0, bx1) : min(bgr.shape[1], bx2)]
+            if cand_tl.size > 0:
+                card_bgr = cand_tl
+                stripped = True
+    except Exception:
+        stripped = False
+
+    if not stripped:
+        (x0, y0, x1, y1), skew_deg = _detect_card_bbox_and_skew(bgr)
+        cand = bgr[y0:y1, x0:x1]
+        if cand.size > 0:
+            card_bgr = cand
+
+    if card_bgr.shape[1] > card_bgr.shape[0]:
+        card_bgr = cv2.rotate(card_bgr, cv2.ROTATE_90_CLOCKWISE)
+
+    return np.ascontiguousarray(card_bgr), float(skew_deg)
+
+
+def _extract_orientation_spatial_features(
+    f_card_portrait: np.ndarray,
+    b_card_portrait: Optional[np.ndarray],
 ) -> dict[str, Any]:
-    """
-    Computes the 4-Signal Copy-Stacking signature for a single card scan pair:
-      (a) Cropped inner-card Front perceptual dHash + `Subject` vector + `8x12` local patch grid
-      (b) Inner-Border `Finish_Vec` color/chroma/texture stats (`3%..11%` physical border ring)
-      (c) Back layout structural vector + dHash + back cardboard LAB tint
-      (d) Stage-1 `Card # + CMP` OCR tokens + high-res Card-# & CMP pixel strip templates
-    """
-    front_bgr = _to_bgr_array(front_source, max_long_side=512)
-    back_bgr = _to_bgr_array(back_source, max_long_side=512) if back_source is not None else None
-
-    if front_bgr is None:
-        return {"valid": False, "quality": {"is_anomaly": True, "reason": "missing_front_image", "reasons": ["missing_front_image"]}}
-
-    (fx0, fy0, fx1, fy1), f_skew = _detect_card_bbox_and_skew(front_bgr)
-    f_card = front_bgr[fy0:fy1, fx0:fx1]
-    if f_card.size == 0:
-        f_card = front_bgr
-
-    b_card: Optional[np.ndarray] = None
-    b_skew = 0.0
-    if back_bgr is not None:
-        (bx0, by0, bx1, by1), b_skew = _detect_card_bbox_and_skew(back_bgr)
-        b_card = back_bgr[by0:by1, bx0:bx1]
-        if b_card.size == 0:
-            b_card = back_bgr
-
-    quality = detect_scan_quality_anomaly(
-        f_card,
-        b_card,
-        skew_deg=max(f_skew, b_skew),
-        explicit_flags=explicit_quality_flags,
-    )
-
-    # Canonical resize of inner physical card: 240 x 336
-    f_norm = cv2.resize(f_card, (240, 336), interpolation=cv2.INTER_AREA)
+    """Extracts orientation-dependent spatial features for `0°` or `180°` portrait alignment."""
+    f_norm = cv2.resize(f_card_portrait, (240, 336), interpolation=cv2.INTER_AREA)
     f_gray = cv2.cvtColor(f_norm, cv2.COLOR_BGR2GRAY)
     f_lab = cv2.cvtColor(f_norm, cv2.COLOR_BGR2LAB).astype(np.float32)
-    f_hsv = cv2.cvtColor(f_norm, cv2.COLOR_BGR2HSV).astype(np.float32)
 
-    # Signal (a): Inner Subject zone (14%..86% H and W) + 8x12 local patch grid + optional prototype_composites
     sy0, sy1 = int(round(336 * 0.14)), int(round(336 * 0.86))
     sx0, sx1 = int(round(240 * 0.14)), int(round(240 * 0.86))
     subj_bgr = f_norm[sy0:sy1, sx0:sx1]
     subj_small = cv2.resize(subj_bgr, (24, 32), interpolation=cv2.INTER_AREA).astype(np.float32)
-    # Combine zero-mean contrast structure + normalized color so flat-vs-patterned & photo differences are sharp
     subj_centered = subj_small - np.mean(subj_small, axis=(0, 1), keepdims=True)
     subj_vec_local = np.concatenate([subj_centered.ravel(), (subj_small / 255.0).ravel() * 35.0]).astype(np.float32)
     n_sv = float(np.linalg.norm(subj_vec_local))
@@ -701,7 +719,7 @@ def extract_copy_stack_signature(
     try:
         from Core.prototype_composites import extract_card_dual_vectors as _extract_dual_vecs
 
-        dual = _extract_dual_vecs(f_card, b_card)
+        dual = _extract_dual_vecs(f_card_portrait, b_card_portrait)
         if isinstance(dual, dict):
             sv_raw = dual.get("subject_vec")
             fv_raw = dual.get("finish_vec")
@@ -712,10 +730,112 @@ def extract_copy_stack_signature(
     except Exception:
         pass
 
-    # Signal (b): Inner-Border Finish_Vec (3%..11% ring inside physical card edge)
+    back_dhash: Optional[np.ndarray] = None
+    back_layout_vec: Optional[np.ndarray] = None
+    back_lab_med: Optional[np.ndarray] = None
+    back_top_strip: Optional[np.ndarray] = None
+    back_cmp_strip: Optional[np.ndarray] = None
+    has_visual_text_anchor = False
+
+    if b_card_portrait is not None and b_card_portrait.size > 0:
+        b_norm = cv2.resize(b_card_portrait, (240, 336), interpolation=cv2.INTER_AREA)
+        b_gray = cv2.cvtColor(b_norm, cv2.COLOR_BGR2GRAY)
+        b_lab = cv2.cvtColor(b_norm, cv2.COLOR_BGR2LAB).astype(np.float32)
+        back_dhash = _compute_dhash64(b_gray)
+        b_small = cv2.resize(b_gray, (16, 24), interpolation=cv2.INTER_AREA).astype(np.float32).ravel()
+        b_small_norm = float(np.linalg.norm(b_small))
+        back_layout_vec = (b_small / b_small_norm) if b_small_norm > 1e-6 else b_small
+        back_lab_med = np.median(b_lab[24:312, 20:220].reshape(-1, 3), axis=0)
+
+        back_top_strip = b_gray[int(336 * 0.02) : int(336 * 0.20), int(240 * 0.05) : int(240 * 0.95)]
+        back_cmp_strip = b_gray[int(336 * 0.83) : int(336 * 0.98), int(240 * 0.05) : int(240 * 0.95)]
+        top_strokes = _count_text_stroke_transitions(back_top_strip)
+        cmp_strokes = _count_text_stroke_transitions(back_cmp_strip)
+        has_visual_text_anchor = (top_strokes >= 10) or (cmp_strokes >= 10)
+
+    front_top_strip = f_gray[int(336 * 0.02) : int(336 * 0.18), int(240 * 0.08) : int(240 * 0.92)]
+    if not has_visual_text_anchor and _count_text_stroke_transitions(front_top_strip) >= 12:
+        has_visual_text_anchor = True
+
+    return {
+        "f_norm": f_norm,
+        "f_lab": f_lab,
+        "subj_vec": subj_vec_local,
+        "proto_subj_vec": proto_subj_vec,
+        "proto_finish_vec": proto_finish_vec,
+        "front_dhash": front_dhash,
+        "patch_grid_8x12": patch_grid_8x12,
+        "back_dhash": back_dhash,
+        "back_layout_vec": back_layout_vec,
+        "back_lab_med": back_lab_med,
+        "front_top_strip": front_top_strip,
+        "back_top_strip": back_top_strip,
+        "back_cmp_strip": back_cmp_strip,
+        "has_visual_text_anchor": has_visual_text_anchor,
+    }
+
+
+def extract_copy_stack_signature(
+    front_source: Any,
+    back_source: Any = None,
+    *,
+    ocr_signals: Optional[dict[str, Any]] = None,
+    explicit_quality_flags: Optional[dict[str, Any]] = None,
+    holder_type: str = "auto",
+    source_hint: str = "",
+) -> dict[str, Any]:
+    """
+    Computes the 4-Signal Copy-Stacking signature for a single card scan pair
+    after tight-cropping the inner physical card (`0%` PVC/sleeve rim) and normalizing
+    orientation to portrait (`0°` + precomputed `alt_180` polarity):
+      (a) Cropped inner-card Front perceptual dHash + `Subject` vector + `8x12` local patch grid
+      (b) Inner-Border `Finish_Vec` color/chroma/texture stats (`0.8%..4.5%` physical border ring)
+      (c) Back layout structural vector + dHash + back cardboard LAB tint
+      (d) Stage-1 `Card # + CMP` OCR tokens + high-res Card-# & CMP pixel strip templates
+    """
+    if not source_hint and isinstance(front_source, (str, Path)):
+        source_hint = str(front_source)
+    front_bgr = _to_bgr_array(front_source, max_long_side=512)
+    back_bgr = _to_bgr_array(back_source, max_long_side=512) if back_source is not None else None
+
+    if front_bgr is None:
+        return {"valid": False, "quality": {"is_anomaly": True, "reason": "missing_front_image", "reasons": ["missing_front_image"]}}
+
+    f_card, f_skew = _tight_crop_and_portrait_normalize_bgr(
+        front_bgr,
+        holder_type=holder_type,
+        source_hint=source_hint,
+    )
+    b_card: Optional[np.ndarray] = None
+    b_skew = 0.0
+    if back_bgr is not None:
+        b_hint = str(back_source) if isinstance(back_source, (str, Path)) else source_hint
+        b_card, b_skew = _tight_crop_and_portrait_normalize_bgr(
+            back_bgr,
+            holder_type=holder_type,
+            source_hint=b_hint,
+        )
+
+    quality = detect_scan_quality_anomaly(
+        f_card,
+        b_card,
+        skew_deg=max(f_skew, b_skew),
+        explicit_flags=explicit_quality_flags,
+    )
+
+    sp_0 = _extract_orientation_spatial_features(f_card, b_card)
+    f_card_180 = cv2.rotate(f_card, cv2.ROTATE_180)
+    b_card_180 = cv2.rotate(b_card, cv2.ROTATE_180) if (b_card is not None and b_card.size > 0) else None
+    sp_180 = _extract_orientation_spatial_features(f_card_180, b_card_180)
+
+    f_norm = sp_0["f_norm"]
+    f_lab = sp_0["f_lab"]
+    f_hsv = cv2.cvtColor(f_norm, cv2.COLOR_BGR2HSV).astype(np.float32)
+
+    # Signal (b): Inner-Border Finish_Vec (1.0%..4.8% ring inside tight-cropped physical card edge)
     H, W = 336, 240
-    in_o_y, in_i_y = int(round(H * 0.03)), int(round(H * 0.11))
-    in_o_x, in_i_x = int(round(W * 0.03)), int(round(W * 0.11))
+    in_o_y, in_i_y = max(2, int(round(H * 0.010))), int(round(H * 0.048))
+    in_o_x, in_i_x = max(2, int(round(W * 0.010))), int(round(W * 0.048))
     ring_mask = np.zeros((H, W), dtype=bool)
     ring_mask[in_o_y : H - in_o_y, in_o_x : W - in_o_x] = True
     ring_mask[in_i_y : H - in_i_y, in_i_x : W - in_i_x] = False
@@ -736,66 +856,104 @@ def extract_copy_stack_signature(
     if fh_norm > 1e-6:
         finish_hist = finish_hist / fh_norm
 
-    # Signal (c): Back layout hash & cardboard tint
-    back_dhash: Optional[np.ndarray] = None
-    back_layout_vec: Optional[np.ndarray] = None
-    back_lab_med: Optional[np.ndarray] = None
-    back_top_strip: Optional[np.ndarray] = None
-    back_cmp_strip: Optional[np.ndarray] = None
-    has_visual_text_anchor = False
-
-    if b_card is not None and b_card.size > 0:
-        b_norm = cv2.resize(b_card, (240, 336), interpolation=cv2.INTER_AREA)
-        b_gray = cv2.cvtColor(b_norm, cv2.COLOR_BGR2GRAY)
-        b_lab = cv2.cvtColor(b_norm, cv2.COLOR_BGR2LAB).astype(np.float32)
-        back_dhash = _compute_dhash64(b_gray)
-        b_small = cv2.resize(b_gray, (16, 24), interpolation=cv2.INTER_AREA).astype(np.float32).ravel()
-        b_small_norm = float(np.linalg.norm(b_small))
-        back_layout_vec = (b_small / b_small_norm) if b_small_norm > 1e-6 else b_small
-        back_lab_med = np.median(b_lab[24:312, 20:220].reshape(-1, 3), axis=0)
-
-        # Signal (d) pixel strips: Back top Card-# strip (2%..20% H) + bottom CMP strip (83%..98% H)
-        back_top_strip = b_gray[int(336 * 0.02) : int(336 * 0.20), int(240 * 0.05) : int(240 * 0.95)]
-        back_cmp_strip = b_gray[int(336 * 0.83) : int(336 * 0.98), int(240 * 0.05) : int(240 * 0.95)]
-        top_strokes = _count_text_stroke_transitions(back_top_strip)
-        cmp_strokes = _count_text_stroke_transitions(back_cmp_strip)
-        has_visual_text_anchor = (top_strokes >= 10) or (cmp_strokes >= 10)
-
-    front_top_strip = f_gray[int(336 * 0.02) : int(336 * 0.18), int(240 * 0.08) : int(240 * 0.92)]
-    if not has_visual_text_anchor and _count_text_stroke_transitions(front_top_strip) >= 12:
-        has_visual_text_anchor = True
-
     ocr_toks = extract_ocr_stack_tokens(ocr_signals)
     has_ocr_anchor = bool(ocr_toks["card_number"] or ocr_toks["cmp_code"])
+    has_visual_text_anchor = bool(sp_0["has_visual_text_anchor"] or sp_180["has_visual_text_anchor"])
 
+    alt_180_payload = {k: v for k, v in sp_180.items() if k not in ("f_norm", "f_lab")}
     return {
         "valid": True,
         "quality": quality,
-        "subj_vec": subj_vec_local,
-        "proto_subj_vec": proto_subj_vec,
-        "front_dhash": front_dhash,
-        "patch_grid_8x12": patch_grid_8x12,
+        "subj_vec": sp_0["subj_vec"],
+        "proto_subj_vec": sp_0["proto_subj_vec"],
+        "front_dhash": sp_0["front_dhash"],
+        "patch_grid_8x12": sp_0["patch_grid_8x12"],
         "finish_vec": finish_hist,
-        "proto_finish_vec": proto_finish_vec,
+        "proto_finish_vec": sp_0["proto_finish_vec"],
         "border_lab_med": lab_med,
         "border_chroma_med": chroma_med,
         "border_chroma_p85": chroma_p85,
         "border_v_std": v_std,
-        "back_dhash": back_dhash,
-        "back_layout_vec": back_layout_vec,
-        "back_lab_med": back_lab_med,
-        "front_top_strip": front_top_strip,
-        "back_top_strip": back_top_strip,
-        "back_cmp_strip": back_cmp_strip,
+        "back_dhash": sp_0["back_dhash"],
+        "back_layout_vec": sp_0["back_layout_vec"],
+        "back_lab_med": sp_0["back_lab_med"],
+        "front_top_strip": sp_0["front_top_strip"],
+        "back_top_strip": sp_0["back_top_strip"],
+        "back_cmp_strip": sp_0["back_cmp_strip"],
         "ocr_tokens": ocr_toks,
         "has_ocr_anchor": has_ocr_anchor,
         "has_visual_text_anchor": has_visual_text_anchor,
+        "alt_180": alt_180_payload,
     }
+
+
+def _check_front_spatial_alignment(sig_a: dict[str, Any], view_b: dict[str, Any]) -> tuple[bool, str]:
+    subj_sim = _cosine_sim(sig_a["subj_vec"], view_b["subj_vec"])
+    if subj_sim < MIN_SUBJECT_VEC_SIM:
+        return False, f"subject_vec_below_0.96({subj_sim:.4f})"
+    if sig_a["proto_subj_vec"] is not None and view_b.get("proto_subj_vec") is not None:
+        p_subj_sim = _cosine_sim(sig_a["proto_subj_vec"], view_b["proto_subj_vec"])
+        if p_subj_sim < MIN_SUBJECT_VEC_SIM:
+            return False, f"proto_subject_vec_below_0.96({p_subj_sim:.4f})"
+    f_dhash_sim = _dhash_similarity(sig_a["front_dhash"], view_b["front_dhash"])
+    if f_dhash_sim < MIN_FRONT_DHASH_SIM:
+        return False, f"front_dhash_low({f_dhash_sim:.4f})"
+    patch_max_diff = float(np.max(np.abs(sig_a["patch_grid_8x12"] - view_b["patch_grid_8x12"])))
+    if patch_max_diff > MAX_PATCH_8X12_L1_DIFF:
+        return False, f"patch_8x12_delta_high({patch_max_diff:.2f})"
+    return True, "front_matched"
+
+
+def _check_back_spatial_alignment(sig_a: dict[str, Any], view_b: dict[str, Any]) -> tuple[bool, str]:
+    if sig_a["back_dhash"] is None or view_b.get("back_dhash") is None:
+        return True, "no_back"
+    if sig_a["back_top_strip"] is not None and view_b.get("back_top_strip") is not None:
+        if (
+            _count_text_stroke_transitions(sig_a["back_top_strip"]) >= 8
+            or _count_text_stroke_transitions(view_b["back_top_strip"]) >= 8
+        ):
+            if _normalized_patch_ncc(sig_a["back_top_strip"], view_b["back_top_strip"]) < MIN_STRIP_NCC_SIM:
+                return False, "back_card_number_strip_mismatch"
+    if sig_a["back_cmp_strip"] is not None and view_b.get("back_cmp_strip") is not None:
+        if (
+            _count_text_stroke_transitions(sig_a["back_cmp_strip"]) >= 8
+            or _count_text_stroke_transitions(view_b["back_cmp_strip"]) >= 8
+        ):
+            if _normalized_patch_ncc(sig_a["back_cmp_strip"], view_b["back_cmp_strip"]) < MIN_STRIP_NCC_SIM:
+                return False, "back_cmp_strip_mismatch"
+    b_dhash_sim = _dhash_similarity(sig_a["back_dhash"], view_b["back_dhash"])
+    if b_dhash_sim < MIN_BACK_DHASH_SIM:
+        return False, f"back_dhash_mismatch({b_dhash_sim:.4f})"
+    b_lay_sim = _cosine_sim(sig_a["back_layout_vec"], view_b.get("back_layout_vec"))
+    if b_lay_sim < MIN_BACK_LAYOUT_SIM:
+        return False, f"back_layout_mismatch({b_lay_sim:.4f})"
+    b_lab_diff = float(np.max(np.abs(sig_a["back_lab_med"] - view_b["back_lab_med"])))
+    if b_lab_diff > MAX_BACK_LAB_DIFF:
+        return False, f"back_tint_mismatch({b_lab_diff:.2f})"
+    return True, "back_matched"
+
+
+def _check_spatial_pair_alignment(sig_a: dict[str, Any], sig_b: dict[str, Any]) -> tuple[bool, str]:
+    """Checks Front (`0°` or `180°`) and Back (`0°` or `180°`) spatial alignment across duplex scan polarities."""
+    alt_b = sig_b.get("alt_180") if isinstance(sig_b.get("alt_180"), dict) else None
+    f_ok, f_rsn = _check_front_spatial_alignment(sig_a, sig_b)
+    if not f_ok and alt_b is not None:
+        f_ok, _ = _check_front_spatial_alignment(sig_a, alt_b)
+    if not f_ok:
+        return False, f_rsn
+
+    b_ok, b_rsn = _check_back_spatial_alignment(sig_a, sig_b)
+    if not b_ok and alt_b is not None:
+        b_ok, _ = _check_back_spatial_alignment(sig_a, alt_b)
+    if not b_ok:
+        return False, b_rsn
+    return True, "spatial_matched"
 
 
 def are_signatures_stack_compatible(sig_a: dict[str, Any], sig_b: dict[str, Any]) -> tuple[bool, str]:
     """
-    Evaluates strict 4-Signal Copy-Stacking compatibility between leader `sig_a` and candidate `sig_b`.
+    Evaluates strict 4-Signal Copy-Stacking compatibility between leader `sig_a` and candidate `sig_b`,
+    supporting orientation-normalized `0°/90°/180°/270°` copies (`0°` + `alt_180` polarity).
     Returns `(compatible: bool, reason: str)`.
     """
     if not sig_a.get("valid") or not sig_b.get("valid"):
@@ -803,7 +961,7 @@ def are_signatures_stack_compatible(sig_a: dict[str, Any], sig_b: dict[str, Any]
     if sig_a["quality"]["is_anomaly"] or sig_b["quality"]["is_anomaly"]:
         return False, "scan_quality_anomaly"
 
-    # Signal (d): Stage-1 `Card # + CMP` strip match (positive anchor required!)
+    # Signal (d): Stage-1 `Card # + CMP` token match (positive anchor required!)
     tok_a = sig_a["ocr_tokens"]
     tok_b = sig_b["ocr_tokens"]
     if sig_a["has_ocr_anchor"] or sig_b["has_ocr_anchor"]:
@@ -814,41 +972,12 @@ def are_signatures_stack_compatible(sig_a: dict[str, Any], sig_b: dict[str, Any]
         if tok_a["print_run"] != tok_b["print_run"]:
             return False, f"print_run_mismatch({tok_a['print_run']}!={tok_b['print_run']})"
     elif not (sig_a["has_visual_text_anchor"] and sig_b["has_visual_text_anchor"]):
-        # Unanchored blank/synthetic cards without Card # or CMP text NEVER merge into stacks
         return False, "missing_card_num_cmp_anchor"
 
-    # Verify Card-# & CMP pixel strips agree when present (catches `#CSMLB-1` vs `#SMLB-1` even pre-OCR!)
-    if sig_a["back_top_strip"] is not None and sig_b["back_top_strip"] is not None:
-        if (
-            _count_text_stroke_transitions(sig_a["back_top_strip"]) >= 8
-            or _count_text_stroke_transitions(sig_b["back_top_strip"]) >= 8
-        ):
-            if _normalized_patch_ncc(sig_a["back_top_strip"], sig_b["back_top_strip"]) < MIN_STRIP_NCC_SIM:
-                return False, "back_card_number_strip_mismatch"
-    if sig_a["back_cmp_strip"] is not None and sig_b["back_cmp_strip"] is not None:
-        if (
-            _count_text_stroke_transitions(sig_a["back_cmp_strip"]) >= 8
-            or _count_text_stroke_transitions(sig_b["back_cmp_strip"]) >= 8
-        ):
-            if _normalized_patch_ncc(sig_a["back_cmp_strip"], sig_b["back_cmp_strip"]) < MIN_STRIP_NCC_SIM:
-                return False, "back_cmp_strip_mismatch"
+    if (sig_a["back_dhash"] is None) != (sig_b["back_dhash"] is None):
+        return False, "single_vs_double_sided_mismatch"
 
-    # Signal (a): Front Subject hash + vector similarity >= 0.96 + 8x12 patch gate
-    subj_sim = _cosine_sim(sig_a["subj_vec"], sig_b["subj_vec"])
-    if subj_sim < MIN_SUBJECT_VEC_SIM:
-        return False, f"subject_vec_below_0.96({subj_sim:.4f})"
-    if sig_a["proto_subj_vec"] is not None and sig_b["proto_subj_vec"] is not None:
-        p_subj_sim = _cosine_sim(sig_a["proto_subj_vec"], sig_b["proto_subj_vec"])
-        if p_subj_sim < MIN_SUBJECT_VEC_SIM:
-            return False, f"proto_subject_vec_below_0.96({p_subj_sim:.4f})"
-    f_dhash_sim = _dhash_similarity(sig_a["front_dhash"], sig_b["front_dhash"])
-    if f_dhash_sim < MIN_FRONT_DHASH_SIM:
-        return False, f"front_dhash_low({f_dhash_sim:.4f})"
-    patch_max_diff = float(np.max(np.abs(sig_a["patch_grid_8x12"] - sig_b["patch_grid_8x12"])))
-    if patch_max_diff > MAX_PATCH_8X12_L1_DIFF:
-        return False, f"patch_8x12_delta_high({patch_max_diff:.2f})"
-
-    # Signal (b): Inner-Border Finish_Vec color/chroma/texture match
+    # Signal (b): Orientation-invariant Inner-Border Finish_Vec color/chroma/texture match
     fin_sim = _cosine_sim(sig_a["finish_vec"], sig_b["finish_vec"])
     if fin_sim < MIN_FINISH_VEC_SIM:
         return False, f"finish_vec_mismatch({fin_sim:.4f})"
@@ -866,21 +995,11 @@ def are_signatures_stack_compatible(sig_a: dict[str, Any], sig_b: dict[str, Any]
     if abs(sig_a["border_v_std"] - sig_b["border_v_std"]) > MAX_BORDER_V_STD_DIFF:
         return False, "border_v_std_texture_diff"
 
-    # Signal (c): Back layout hash & cardboard tint
-    if (sig_a["back_dhash"] is None) != (sig_b["back_dhash"] is None):
-        return False, "single_vs_double_sided_mismatch"
-    if sig_a["back_dhash"] is not None and sig_b["back_dhash"] is not None:
-        b_dhash_sim = _dhash_similarity(sig_a["back_dhash"], sig_b["back_dhash"])
-        if b_dhash_sim < MIN_BACK_DHASH_SIM:
-            return False, f"back_dhash_mismatch({b_dhash_sim:.4f})"
-        b_lay_sim = _cosine_sim(sig_a["back_layout_vec"], sig_b["back_layout_vec"])
-        if b_lay_sim < MIN_BACK_LAYOUT_SIM:
-            return False, f"back_layout_mismatch({b_lay_sim:.4f})"
-        b_lab_diff = float(np.max(np.abs(sig_a["back_lab_med"] - sig_b["back_lab_med"])))
-        if b_lab_diff > MAX_BACK_LAB_DIFF:
-            return False, f"back_tint_mismatch({b_lab_diff:.2f})"
-
-    return True, "matched_all_4_signals"
+    # Signals (a), (c) & pixel strips: check Front (0°/180°) and Back (0°/180°) spatial alignment
+    ok_sp, rsn_sp = _check_spatial_pair_alignment(sig_a, sig_b)
+    if ok_sp:
+        return True, "matched_all_4_signals"
+    return False, rsn_sp
 
 
 def make_stack_id(batch_name: str, leader_sku: str, suffix: str = "") -> str:
@@ -921,6 +1040,8 @@ def cluster_batch_copy_stacks(
             b_src,
             ocr_signals=it.get("ocr_signals"),
             explicit_quality_flags=it.get("quality_flags"),
+            holder_type=str(it.get("holder_type") or "auto"),
+            source_hint=str(it.get("source_hint") or (f_src if isinstance(f_src, (str, Path)) else "")),
         )
         sigs.append(sig)
 
@@ -1071,3 +1192,288 @@ def build_member_manifest_and_meta_from_leader(
         "stage2_status": "",
     }
     return m_row, m_meta
+
+
+def _extract_post_stage2_finish_descriptor(
+    batch_dir: Path,
+    row: dict[str, str],
+    meta: dict[str, Any],
+) -> Optional[dict[str, Any]]:
+    """Extracts tight-cropped inner-border `Finish_Vec` + CIELAB/chroma stats for Pass-2 Stack Consolidation."""
+    from Core.prototype_composites import extract_card_dual_vectors
+
+    cands: list[tuple[Path, int]] = []
+    for rel_k in (
+        str(row.get("Front_File") or "").strip(),
+        str(meta.get("deferred_front_file") or "").strip(),
+        str(meta.get("preview_f_path") or "").strip(),
+        f"_previews/{str(row.get('SKU') or '').strip()}_F.webp",
+    ):
+        if rel_k:
+            p = Path(rel_k) if Path(rel_k).is_absolute() else (batch_dir / rel_k)
+            if p.is_file():
+                cands.append((p, 0))
+    raw_fp = str(meta.get("raw_front_path") or "").strip()
+    if raw_fp and Path(raw_fp).is_file():
+        cands.append((Path(raw_fp), int(meta.get("front_rotation_cw", 0) or 0) % 360))
+
+    if not cands:
+        return None
+    src_p, rot_cw = cands[0]
+    bgr = _to_bgr_array(src_p, max_long_side=512)
+    if bgr is None:
+        return None
+    if rot_cw == 90:
+        bgr = cv2.rotate(bgr, cv2.ROTATE_90_CLOCKWISE)
+    elif rot_cw == 180:
+        bgr = cv2.rotate(bgr, cv2.ROTATE_180)
+    elif rot_cw == 270:
+        bgr = cv2.rotate(bgr, cv2.ROTATE_90_COUNTERCLOCKWISE)
+
+    holder_hint = str(meta.get("holder_type") or row.get("Holder_Type") or "auto")
+    tight_bgr, _ = _tight_crop_and_portrait_normalize_bgr(
+        bgr,
+        holder_type=holder_hint,
+        source_hint=str(src_p),
+    )
+    dual = extract_card_dual_vectors(tight_bgr, clean_reference=False)
+    f_vec = np.asarray(dual["finish_vec"], dtype=np.float32).ravel()
+    fn = float(np.linalg.norm(f_vec))
+    if fn > 1e-6:
+        f_vec = f_vec / fn
+    bst = dual.get("border_stats") or {}
+    return {
+        "finish_vec": f_vec,
+        "med_chroma": float(bst.get("med_chroma", 0.0)),
+        "p85_chroma": float(bst.get("p85_chroma", 0.0)),
+        "lab_mean": np.array(
+            [
+                float(bst.get("mean_l", 128.0)),
+                float(bst.get("mean_a", 128.0)),
+                float(bst.get("mean_b", 128.0)),
+            ],
+            dtype=np.float32,
+        ),
+    }
+
+
+def consolidate_post_stage2_copy_stacks(
+    batch_dir: Path | str,
+    *,
+    batch_name: str = "",
+    min_finish_sim: float = 0.945,
+    max_chroma_diff: float = 8.0,
+    max_lab_diff: float = 12.0,
+) -> dict[str, Any]:
+    """
+    Two-Pass Copy-Stacker — Pass 2 (Post-Stage-2 Stack Consolidation):
+      Groups UNEDITED cards in the same batch that resolved to identical
+      `(Set, Card_Number, Player, Print_Run)` AND have matching inner-border `Finish_Vec`
+      into consolidated Copy Stacks (`Stack_ID`, `Stack_Role`, `Stack_Seq`, `Stack_Count`),
+      preserving physical scan order and 100% of each member's unique SKU, image files, and grades.
+    """
+    b_dir = Path(batch_dir)
+    man_p = b_dir / "Batch_Inventory_Manifest.csv"
+    im_p = b_dir / "batch_items_metadata.json"
+    if not b_dir.is_dir() or not man_p.is_file():
+        return {"ok": False, "consolidated_stacks": 0, "merged_member_skus": [], "reason": "manifest_missing"}
+
+    eff_batch_name = str(batch_name or b_dir.name)
+    lock_p = b_dir / ".manifest_flush.lock"
+
+    # Snapshot rows + metadata outside heavy image reads
+    with interprocess_file_lock(lock_p, timeout=30.0):
+        raw_csv = man_p.read_text(encoding="utf-8-sig")
+        rdr = csv.DictReader(io.StringIO(raw_csv))
+        snap_headers = list(rdr.fieldnames or [])
+        snap_rows = [dict(r) for r in rdr]
+        snap_meta: dict[str, Any] = {}
+        if im_p.is_file():
+            try:
+                loaded_m = json.loads(im_p.read_text(encoding="utf-8-sig"))
+                if isinstance(loaded_m, dict):
+                    snap_meta = loaded_m
+            except Exception:
+                snap_meta = {}
+
+    if len(snap_rows) < 2:
+        return {"ok": True, "consolidated_stacks": 0, "merged_member_skus": [], "total_rows": len(snap_rows)}
+
+    def _is_row_unedited_and_eligible(r: dict[str, str], m: dict[str, Any]) -> bool:
+        if str(r.get("Manual_Override") or "").strip().lower() == "true":
+            return False
+        if str(r.get("Is_User_Edited") or "").strip().lower() == "true":
+            return False
+        if bool(m.get("user_edited")) or bool(m.get("manual_override")) or bool(m.get("kicked_out_of_stack")):
+            return False
+        if parse_excluded_identities(r.get("Excluded_Identities") or m.get("excluded_identities")):
+            return False
+        if str(r.get("Unknown_Card") or "").strip().lower() == "true":
+            return False
+        s_v = str(r.get("Set") or "").strip()
+        if not s_v or s_v.lower() in ("unknown set", "unknown"):
+            return False
+        cn_v = canonical_stack_card_number(r.get("Card_Number"))
+        if not cn_v or cn_v == "0":
+            return False
+        pl_v = norm(str(r.get("Player") or ""))
+        if not pl_v or pl_v in ("UNKNOWNCARD", "UNKNOWNPLAYER", "UNKNOWN"):
+            return False
+        return True
+
+    # Group candidate indices by `(canonical_set_key(Set), canonical_stack_card_number(Card_Number), norm(Player), format_print_run(Print_Run))`
+    id_groups: dict[tuple[str, str, str, str], list[str]] = {}
+    rows_by_sku_snap: dict[str, dict[str, str]] = {}
+    for r in snap_rows:
+        sk = str(r.get("SKU") or "").strip()
+        if not sk:
+            continue
+        rows_by_sku_snap[sk] = r
+        m = snap_meta.get(sk) if isinstance(snap_meta.get(sk), dict) else {}
+        if not _is_row_unedited_and_eligible(r, m):
+            continue
+        gk = (
+            canonical_set_key(str(r.get("Set") or "")),
+            canonical_stack_card_number(r.get("Card_Number")),
+            norm(str(r.get("Player") or "")),
+            format_print_run(r.get("Print_Run") or ""),
+        )
+        id_groups.setdefault(gk, []).append(sk)
+
+    candidate_groups = {gk: skus for gk, skus in id_groups.items() if len(skus) >= 2}
+    if not candidate_groups:
+        return {"ok": True, "consolidated_stacks": 0, "merged_member_skus": [], "total_rows": len(snap_rows)}
+
+    # Extract inner-border Finish_Vec descriptors outside the manifest lock
+    desc_by_sku: dict[str, dict[str, Any]] = {}
+    for skus in candidate_groups.values():
+        for sk in skus:
+            if sk in desc_by_sku:
+                continue
+            r_s = rows_by_sku_snap[sk]
+            m_s = snap_meta.get(sk) if isinstance(snap_meta.get(sk), dict) else {}
+            d_ext = _extract_post_stage2_finish_descriptor(b_dir, r_s, m_s)
+            if d_ext is not None:
+                desc_by_sku[sk] = d_ext
+
+    # Sub-cluster each identity group by inner-border Finish_Vec match in physical scan order
+    planned_clusters: list[list[str]] = []
+    for gk, skus in candidate_groups.items():
+        sub_clusters: list[tuple[dict[str, Any], list[str]]] = []
+        for sk in skus:
+            d_cur = desc_by_sku.get(sk)
+            if d_cur is None:
+                continue
+            placed = False
+            for leader_desc, members in sub_clusters:
+                f_sim = _cosine_sim(leader_desc["finish_vec"], d_cur["finish_vec"])
+                c_diff = abs(leader_desc["med_chroma"] - d_cur["med_chroma"])
+                l_diff = float(np.max(np.abs(leader_desc["lab_mean"] - d_cur["lab_mean"])))
+                if f_sim >= min_finish_sim and c_diff <= max_chroma_diff and l_diff <= max_lab_diff:
+                    members.append(sk)
+                    placed = True
+                    break
+            if not placed:
+                sub_clusters.append((d_cur, [sk]))
+        for _, members in sub_clusters:
+            if len(members) >= 2:
+                planned_clusters.append(members)
+
+    if not planned_clusters:
+        return {"ok": True, "consolidated_stacks": 0, "merged_member_skus": [], "total_rows": len(snap_rows)}
+
+    consolidated_count = 0
+    merged_member_skus: list[str] = []
+
+    with interprocess_file_lock(lock_p, timeout=30.0):
+        raw_csv_live = man_p.read_text(encoding="utf-8-sig")
+        rdr_live = csv.DictReader(io.StringIO(raw_csv_live))
+        headers = list(rdr_live.fieldnames or snap_headers)
+        for col_req in ("Stack_ID", "Stack_Role", "Stack_Count", "Stack_Seq"):
+            if col_req not in headers:
+                headers.append(col_req)
+        live_rows = [dict(r) for r in rdr_live]
+        live_by_sku = {str(r.get("SKU") or "").strip(): r for r in live_rows if str(r.get("SKU") or "").strip()}
+        live_meta: dict[str, Any] = {}
+        if im_p.is_file():
+            try:
+                loaded_lm = json.loads(im_p.read_text(encoding="utf-8-sig"))
+                if isinstance(loaded_lm, dict):
+                    live_meta = loaded_lm
+            except Exception:
+                live_meta = {}
+
+        mutated = False
+        for members in planned_clusters:
+            # Re-verify none of the members were edited by the user while Finish_Vec was computing
+            still_eligible = [
+                sk
+                for sk in members
+                if sk in live_by_sku
+                and _is_row_unedited_and_eligible(
+                    live_by_sku[sk],
+                    live_meta.get(sk) if isinstance(live_meta.get(sk), dict) else {},
+                )
+            ]
+            if len(still_eligible) < 2:
+                continue
+
+            leader_sku = still_eligible[0]
+            leader_row = live_by_sku[leader_sku]
+            existing_sid = str(leader_row.get("Stack_ID") or "").strip()
+            stack_id = existing_sid if existing_sid else make_stack_id(eff_batch_name, leader_sku)
+            total_k = len(still_eligible)
+
+            already_exact = all(
+                str(live_by_sku[sk].get("Stack_ID") or "").strip() == stack_id
+                and str(live_by_sku[sk].get("Stack_Role") or "").strip() == ("leader" if idx_m == 0 else "member")
+                and str(live_by_sku[sk].get("Stack_Seq") or "").strip() == str(idx_m + 1)
+                and str(live_by_sku[sk].get("Stack_Count") or "").strip() == str(total_k)
+                for idx_m, sk in enumerate(still_eligible)
+            )
+            if already_exact:
+                continue
+
+            leader_sub = str(leader_row.get("Subset_Parallel") or leader_row.get("Subset") or "Base").strip() or "Base"
+            for idx_m, sk in enumerate(still_eligible):
+                seq_i = idx_m + 1
+                role_s = "leader" if seq_i == 1 else "member"
+                r_m = live_by_sku[sk]
+                r_m["Stack_ID"] = stack_id
+                r_m["Stack_Role"] = role_s
+                r_m["Stack_Seq"] = str(seq_i)
+                r_m["Stack_Count"] = str(total_k)
+                if role_s == "member":
+                    if "Subset_Parallel" in r_m:
+                        r_m["Subset_Parallel"] = leader_sub
+                    if "Subset" in r_m:
+                        r_m["Subset"] = leader_sub
+                    merged_member_skus.append(sk)
+
+                m_ent = live_meta.setdefault(sk, {"sku": sk, "batch_name": eff_batch_name})
+                if isinstance(m_ent, dict):
+                    m_ent["stack_id"] = stack_id
+                    m_ent["stack_role"] = role_s
+                    m_ent["stack_seq"] = seq_i
+                    m_ent["stack_count"] = total_k
+                    m_ent["leader_sku"] = leader_sku
+
+            consolidated_count += 1
+            mutated = True
+
+        if mutated:
+            out_buf = io.StringIO()
+            writer = csv.DictWriter(out_buf, fieldnames=headers, lineterminator="\n", extrasaction="ignore")
+            writer.writeheader()
+            for r_w in live_rows:
+                writer.writerow({h: r_w.get(h, "") for h in headers})
+            atomic_write_text(man_p, out_buf.getvalue(), encoding="utf-8-sig")
+            if live_meta:
+                atomic_write_text(im_p, json.dumps(live_meta, indent=2, ensure_ascii=False), encoding="utf-8")
+
+    return {
+        "ok": True,
+        "consolidated_stacks": consolidated_count,
+        "merged_member_skus": merged_member_skus,
+        "total_rows": len(snap_rows),
+    }

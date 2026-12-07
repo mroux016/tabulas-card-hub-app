@@ -1,7 +1,7 @@
 // @ts-nocheck
 const { useState, useEffect, useMemo, useRef, useCallback, memo } = React;
 
-const APP_VERSION = "0.29.0-beta.2";
+const APP_VERSION = "0.29.0-beta.3";
 
 // Optional Mobile Companion Bearer Token auto-attach for non-loopback Tailscale/LAN sessions
 if (typeof window !== 'undefined' && typeof window.fetch === 'function' && !window.__tabulasBearerFetchInstalled) {
@@ -92,6 +92,24 @@ const NODE_API_BASE = `${API_ORIGIN}/api`;
 
 const MIN_RESIZABLE_COL_PX = 56;
 
+const DEFAULT_BATCH_COL_WIDTHS = Object.freeze({
+  sel: 56,
+  sku: 230,
+  batch: 150,
+  ocr: 175,
+  visual: 105,
+  review: 105,
+  set: 175,
+  subset: 185,
+  card_num: 80,
+  player: 165,
+  team: 130,
+  print_run: 80,
+  grade: 145,
+  notes: 200,
+  del: 64,
+});
+
 function sanitizeColWidths(raw, defaultCols) {
   const out = {};
   const defaults = defaultCols && typeof defaultCols === 'object' ? defaultCols : {};
@@ -167,13 +185,25 @@ function useResizableColumns(storageKey, defaultCols) {
     });
   }, [persistWidths]);
 
-  const resetAllColumns = useCallback(() => {
-    const fresh = sanitizeColWidths(null, defaultColsRef.current);
-    setWidths(fresh);
-    persistWidths(fresh);
+  const setColWidths = useCallback((nextOrUpdater) => {
+    setWidths((prev) => {
+      const rawNext = typeof nextOrUpdater === 'function' ? nextOrUpdater(prev) : nextOrUpdater;
+      const sanitized = sanitizeColWidths(rawNext, defaultColsRef.current);
+      widthsRef.current = sanitized;
+      persistWidths(sanitized);
+      return sanitized;
+    });
   }, [persistWidths]);
 
-  return { widths, startResize, resetColumn, resetAllColumns };
+  const resetAllColumns = useCallback(() => {
+    const fresh = { ...sanitizeColWidths(null, defaultColsRef.current) };
+    widthsRef.current = fresh;
+    setWidths(fresh);
+    persistWidths(fresh);
+    return fresh;
+  }, [persistWidths]);
+
+  return { widths, colWidths: widths, setColWidths, startResize, resetColumn, resetAllColumns };
 }
 
 function ResizableTh({ colKey, widths, onStartResize, onResetCol, className = '', title, children }) {
@@ -1330,10 +1360,26 @@ function sortBatchesStatically(list) {
   });
 }
 
+function appendVersionQueryParam(u, versionVal) {
+  if (!u || typeof u !== 'string') return '';
+  if (u.startsWith('data:') || !versionVal) return u;
+  const vEnc = encodeURIComponent(String(versionVal));
+  if (/[?&]v=[^&]*/.test(u)) {
+    return u.replace(/([?&])v=[^&]*/, `$1v=${vEnc}`);
+  }
+  return `${u}${u.includes('?') ? '&' : '?'}v=${vEnc}`;
+}
+
 function buildBatchFullResUrl(u) {
   if (!u || typeof u !== 'string') return '';
   if (u.startsWith('data:') || u.includes('full=1')) return u;
   return `${u}${u.includes('?') ? '&' : '?'}full=1`;
+}
+
+function toAbsoluteHubUrl(u) {
+  if (!u || typeof u !== 'string') return '';
+  if (u.startsWith('http://') || u.startsWith('https://') || u.startsWith('data:')) return u;
+  return `${API_ORIGIN}${u.startsWith('/') ? '' : '/'}${u}`;
 }
 
 function ScanViewportRotateOverlay({ onRotate, disabled = false, sideLabel = 'Scan', className = 'absolute top-1 right-1 z-20' }) {
@@ -1403,10 +1449,12 @@ function ZoomableCardImagePane({
   onRotate = null,
   rotateDisabled = false,
   rotateSideLabel = '',
+  lazyLoad = false,
 }) {
   const [zoom, setZoom] = useState(1);
   const [pan, setPan] = useState({ x: 0, y: 0 });
   const [isDragging, setIsDragging] = useState(false);
+  const [presetZoomActive, setPresetZoomActive] = useState(false);
   const [fullLoadedForSrc, setFullLoadedForSrc] = useState('');
   const containerRef = useRef(null);
   const imgRef = useRef(null);
@@ -1419,8 +1467,10 @@ function ZoomableCardImagePane({
     panRef.current = pan;
   }, [zoom, pan]);
 
+  const wantsFullRes = Boolean(enableFullResUpgrade && src && !src.startsWith('data:') && (zoom > 1.35 || presetZoomActive));
+
   useEffect(() => {
-    if (!enableFullResUpgrade || !src || src.startsWith('data:') || zoom <= 1.5) return undefined;
+    if (!wantsFullRes) return undefined;
     if (fullLoadedForSrc === src) return undefined;
     let cancelled = false;
     const fullUrl = buildBatchFullResUrl(src);
@@ -1432,7 +1482,7 @@ function ZoomableCardImagePane({
     return () => {
       cancelled = true;
     };
-  }, [enableFullResUpgrade, src, zoom, fullLoadedForSrc]);
+  }, [wantsFullRes, src, fullLoadedForSrc]);
 
   const clampPan = (px, py, z) => {
     if (z <= 1.01) return { x: 0, y: 0 };
@@ -1490,6 +1540,7 @@ function ZoomableCardImagePane({
       if (rawZ <= 1.03) {
         setZoom(1);
         setPan({ x: 0, y: 0 });
+        setPresetZoomActive(false);
         return;
       }
       const scaleRatio = rawZ / oldZ;
@@ -1528,9 +1579,11 @@ function ZoomableCardImagePane({
     if (e) e.stopPropagation();
     setZoom(1);
     setPan({ x: 0, y: 0 });
+    setPresetZoomActive(false);
   };
 
   const jumpToPreset = (nx, ny, targetZoom = 2.6) => {
+    setPresetZoomActive(true);
     const el = containerRef.current;
     if (!el) return;
     const rect = el.getBoundingClientRect();
@@ -1558,7 +1611,7 @@ function ZoomableCardImagePane({
     setPan(clampPan(rawX, rawY, targetZoom));
   };
 
-  const isHdActive = Boolean(enableFullResUpgrade && zoom > 1.5 && fullLoadedForSrc === src);
+  const isHdActive = Boolean(enableFullResUpgrade && (zoom > 1.35 || presetZoomActive) && fullLoadedForSrc === src);
   const activeSrc = isHdActive ? buildBatchFullResUrl(src) : src;
 
   return (
@@ -1591,6 +1644,8 @@ function ZoomableCardImagePane({
             ref={imgRef}
             src={activeSrc}
             alt={alt}
+            loading={lazyLoad ? 'lazy' : 'eager'}
+            decoding="async"
             draggable={false}
             className="max-h-full max-w-full w-auto h-full object-contain rounded select-none pointer-events-none"
           />
@@ -1681,6 +1736,91 @@ function ZoomableCardImagePane({
 }
 
 const setChecklistCacheRef = { current: new Map() };
+const _sharedCardParallelsMapMemo = new Map();
+const _inFlightCardParallelsMap = new Map();
+const _cardParallelsListeners = new Set();
+
+function _normParallelLookupKey(val) {
+  return String(val || '').trim().toLowerCase().replace(/[^a-z0-9]+/g, '');
+}
+
+function _cardParallelsCacheKey(setName, cardNumber) {
+  const s = String(setName || '').trim().toLowerCase();
+  const c = String(cardNumber || '').trim().replace(/^#/, '').toLowerCase();
+  return s ? `${s}::${c}` : '';
+}
+
+function lookupCardParallelUrlsSync(setName, cardNumber, subsetName) {
+  const ck = _cardParallelsCacheKey(setName, cardNumber);
+  if (!ck || !_sharedCardParallelsMapMemo.has(ck)) return null;
+  const entry = _sharedCardParallelsMapMemo.get(ck);
+  const parMap = entry && entry.map;
+  if (!parMap || typeof parMap !== 'object') return null;
+  const rawSub = String(subsetName || 'Base').trim() || 'Base';
+  const lowSub = rawSub.toLowerCase();
+  const normSub = _normParallelLookupKey(rawSub);
+  const direct = parMap[rawSub] || parMap[lowSub] || parMap[normSub];
+  if (direct && (direct.front_url || direct.back_url)) return direct;
+  if (normSub && normSub.length >= 4) {
+    const truncPrefix = normSub.slice(0, 32);
+    const keys = Object.keys(parMap);
+    for (let i = 0; i < keys.length; i += 1) {
+      const kNorm = _normParallelLookupKey(keys[i]);
+      if (kNorm && (kNorm.startsWith(truncPrefix) || normSub.startsWith(kNorm.slice(0, 32))) && kNorm.length >= 6) {
+        const hit = parMap[keys[i]];
+        if (hit && (hit.front_url || hit.back_url)) return hit;
+      }
+    }
+  }
+  return null;
+}
+
+function prefetchCardParallelsMap(setName, cardNumber) {
+  const cleanSet = String(setName || '').trim();
+  if (!cleanSet || cleanSet === 'Unknown Set') return Promise.resolve(null);
+  const cleanCn = String(cardNumber || '').trim().replace(/^#/, '');
+  const ck = _cardParallelsCacheKey(cleanSet, cleanCn);
+  if (!ck) return Promise.resolve(null);
+  if (_sharedCardParallelsMapMemo.has(ck)) {
+    return Promise.resolve(_sharedCardParallelsMapMemo.get(ck));
+  }
+  if (_inFlightCardParallelsMap.has(ck)) {
+    return _inFlightCardParallelsMap.get(ck);
+  }
+  const qs = new URLSearchParams({ set_name: cleanSet, card_number: cleanCn });
+  const req = fetch(`${NODE_API_BASE}/templates/card-parallels-map?${qs.toString()}`)
+    .then((r) => r.json())
+    .then((d) => {
+      const mapObj = (d && (d.parallels || d.map)) || {};
+      const byPar = (d && d.by_parallel) || {};
+      const stored = { map: mapObj, byParallel: byPar, fetchedAt: Date.now() };
+      _sharedCardParallelsMapMemo.set(ck, stored);
+      if (typeof _sharedParallelPreviewMemo !== 'undefined' && _sharedParallelPreviewMemo instanceof Map) {
+        Object.entries(byPar).forEach(([subName, info]) => {
+          if (info && (info.front_url || info.back_url)) {
+            _sharedParallelPreviewMemo.set(`${cleanSet}::${cleanCn}::${subName}`, {
+              ok: true,
+              found: true,
+              exact_card_match: Boolean(info.exact_card_match),
+              front_url: info.front_url || '',
+              back_url: info.back_url || '',
+              sample_label: info.sample_label || '',
+            });
+          }
+        });
+      }
+      _cardParallelsListeners.forEach((fn) => {
+        try { fn(ck); } catch (_) {}
+      });
+      return stored;
+    })
+    .catch(() => null)
+    .finally(() => {
+      _inFlightCardParallelsMap.delete(ck);
+    });
+  _inFlightCardParallelsMap.set(ck, req);
+  return req;
+}
 
 function _filterCachedChecklistMatches(matches, qStr) {
   const safe = Array.isArray(matches) ? matches : [];
@@ -1699,9 +1839,12 @@ function _filterCachedChecklistMatches(matches, qStr) {
 
 function SideBySideCardComparison({
   scanFrontUrl, scanBackUrl, cornersUrl, setName, subsetName, cardNumber, tcdbCid = '',
-  initialTmplFrontRel, initialTmplBackRel, heightClass = 'h-48',
+  initialTmplFrontRel, initialTmplBackRel,
+  preResolvedTcdbFrontUrl = '', preResolvedTcdbBackUrl = '', initialSubsetName = '',
+  heightClass = 'h-48', lazyLoad = false,
   onRotateFront = null, onRotateBack = null, rotateDisabled = false,
 }) {
+  const [, bumpMapTick] = useState(0);
   const [tmplRef, setTmplRef] = useState({
     front_rel: initialTmplFrontRel || '',
     back_rel: initialTmplBackRel || '',
@@ -1711,29 +1854,67 @@ function SideBySideCardComparison({
     synthetic_peer_count: 0,
   });
 
+  const targetKey = _cardParallelsCacheKey(setName, cardNumber);
+  const cleanCurSub = String(subsetName || 'Base').trim() || 'Base';
+  const cleanInitSub = String(initialSubsetName || 'Base').trim() || 'Base';
+  const isOnInitialSub = cleanCurSub.toLowerCase() === cleanInitSub.toLowerCase();
+
+  // Subscribe to pre-fetched `card-parallels-map` cache completions for this `(setName, cardNumber)`
   useEffect(() => {
-    if (!setName) return;
+    if (!targetKey) return undefined;
+    const onMapReady = (readyKey) => {
+      if (readyKey === targetKey) bumpMapTick((v) => v + 1);
+    };
+    _cardParallelsListeners.add(onMapReady);
+    prefetchCardParallelsMap(setName, cardNumber);
+    return () => {
+      _cardParallelsListeners.delete(onMapReady);
+    };
+  }, [targetKey, setName, cardNumber]);
+
+  // 0ms synchronous RAM lookup whenever `Validated Subset / Parallel` switches!
+  const memParallelHit = lookupCardParallelUrlsSync(setName, cardNumber, cleanCurSub);
+  const hasPreResolvedForSub = Boolean(
+    (memParallelHit && (memParallelHit.front_url || memParallelHit.back_url)) ||
+    (isOnInitialSub && (preResolvedTcdbFrontUrl || preResolvedTcdbBackUrl))
+  );
+
+  useEffect(() => {
+    if (!setName || setName === 'Unknown Set') return undefined;
+    if (hasPreResolvedForSub) {
+      setTmplRef((prev) => (
+        prev.is_synthetic_preview || prev.front_data_url
+          ? {
+              ...prev,
+              front_data_url: '',
+              is_synthetic_preview: false,
+              synthetic_peer_count: 0,
+            }
+          : prev
+      ));
+      return undefined;
+    }
     let active = true;
     const controller = new AbortController();
     setTmplRef((prev) => ({
       ...prev,
-      front_rel: initialTmplFrontRel || '',
-      back_rel: initialTmplBackRel || '',
+      front_rel: isOnInitialSub ? (initialTmplFrontRel || '') : '',
+      back_rel: isOnInitialSub ? (initialTmplBackRel || '') : '',
       front_data_url: '',
       is_synthetic_preview: false,
       synthetic_peer_count: 0,
     }));
     const params = new URLSearchParams({
       set: setName,
-      subset: subsetName || 'Base',
+      subset: cleanCurSub,
       cardNumber: String(cardNumber || '').replace(/^#/, ''),
     });
     if (tcdbCid) params.set('tcdbCid', String(tcdbCid));
     fetch(`${NODE_API_BASE}/templates/lookup?${params.toString()}`, { signal: controller.signal })
       .then((r) => r.json())
       .then((res) => active && res && setTmplRef({
-        front_rel: res.front_rel || initialTmplFrontRel || '',
-        back_rel: res.back_rel || initialTmplBackRel || '',
+        front_rel: res.front_rel || (isOnInitialSub ? (initialTmplFrontRel || '') : ''),
+        back_rel: res.back_rel || (isOnInitialSub ? (initialTmplBackRel || '') : ''),
         cid_tag: res.cid_tag || '',
         front_data_url: res.front_data_url || '',
         is_synthetic_preview: Boolean(res.is_synthetic_preview),
@@ -1744,13 +1925,21 @@ function SideBySideCardComparison({
       active = false;
       controller.abort();
     };
-  }, [setName, subsetName, cardNumber, tcdbCid, initialTmplFrontRel, initialTmplBackRel]);
+  }, [setName, cleanCurSub, cardNumber, tcdbCid, initialTmplFrontRel, initialTmplBackRel, hasPreResolvedForSub, isOnInitialSub]);
 
-  const isSynthFront = Boolean(tmplRef.is_synthetic_preview && tmplRef.front_data_url);
-  const tmplFrontUrl = isSynthFront
+  const isSynthFront = Boolean(!hasPreResolvedForSub && tmplRef.is_synthetic_preview && tmplRef.front_data_url);
+  const tmplFrontUrl = memParallelHit?.front_url
+    ? toAbsoluteHubUrl(memParallelHit.front_url)
+    : (isOnInitialSub && preResolvedTcdbFrontUrl)
+    ? toAbsoluteHubUrl(preResolvedTcdbFrontUrl)
+    : isSynthFront
     ? tmplRef.front_data_url
     : (tmplRef.front_rel ? `${API_ORIGIN}/static/templates/${tmplRef.front_rel.split('/').map(encodeURIComponent).join('/')}` : '');
-  const tmplBackUrl = tmplRef.back_rel ? `${API_ORIGIN}/static/templates/${tmplRef.back_rel.split('/').map(encodeURIComponent).join('/')}` : '';
+  const tmplBackUrl = memParallelHit?.back_url
+    ? toAbsoluteHubUrl(memParallelHit.back_url)
+    : (isOnInitialSub && preResolvedTcdbBackUrl)
+    ? toAbsoluteHubUrl(preResolvedTcdbBackUrl)
+    : (tmplRef.back_rel ? `${API_ORIGIN}/static/templates/${tmplRef.back_rel.split('/').map(encodeURIComponent).join('/')}` : '');
   const cols = cornersUrl ? 'grid-cols-2 sm:grid-cols-5' : 'grid-cols-2 sm:grid-cols-4';
   return (
     <div className={`grid ${cols} gap-2`}>
@@ -1783,10 +1972,11 @@ function SideBySideCardComparison({
                 onRotate={rotHandler}
                 rotateDisabled={rotateDisabled}
                 rotateSideLabel={lbl}
-                enableFullResUpgrade={typeof u === 'string' && u.includes('/static/batches/')}
+                lazyLoad={lazyLoad}
+                enableFullResUpgrade={typeof u === 'string' && (u.includes('/static/batches/') || u.includes('/api/batches/card-image'))}
               />
             ) : (
-              <img src={u} alt={lbl} className={`${heightClass} w-auto object-contain rounded`} />
+              <img src={u} alt={lbl} loading={lazyLoad ? 'lazy' : 'eager'} decoding="async" className={`${heightClass} w-auto object-contain rounded`} />
             )
           ) : (
             <div className={`${heightClass} w-full relative flex items-center justify-center text-[10px] text-slate-500`}>
@@ -2362,6 +2552,20 @@ function QuickPickParallelPillButton({
         return;
       }
       const memoStore = cacheMapRef.current;
+      const syncHit = lookupCardParallelUrlsSync(cleanSet, cleanCardNum, parallelName);
+      if (syncHit && (syncHit.front_url || syncHit.back_url)) {
+        const hitPayload = {
+          ok: true,
+          found: true,
+          exact_card_match: Boolean(syncHit.exact_card_match),
+          front_url: syncHit.front_url || '',
+          back_url: syncHit.back_url || '',
+          sample_label: syncHit.sample_label || '',
+        };
+        if (memoStore) memoStore.set(cacheKey, hitPayload);
+        setPreviewState({ loading: false, data: hitPayload });
+        return;
+      }
       if (memoStore && memoStore.has(cacheKey)) {
         setPreviewState({ loading: false, data: memoStore.get(cacheKey) });
         return;
@@ -4118,6 +4322,7 @@ function GuidedReviewCardItem({
   isDirty,
   imageHeightClass = 'h-48',
   isDeepDive = false,
+  cardIndex = 0,
   externalImgBust = 0,
   isReprocessingExternal = false,
 }) {
@@ -4337,12 +4542,18 @@ function GuidedReviewCardItem({
     return merged;
   }, [parallelOptsData.options, parallelOptsData.parallels, curSub, card.Valid_Checklist_Subsets, lookupData.subsets]);
 
-  const rawFrontUrl = card.Front_File ? `${API_ORIGIN}/static/batches/${bEnc}/${encodeURIComponent(card.Front_File)}${bustQ}` : '';
-  const rawBackUrl = card.Back_File ? `${API_ORIGIN}/static/batches/${bEnc}/${encodeURIComponent(card.Back_File)}${bustQ}` : '';
+  const baseFrontScanUrl = card.scan_front_url
+    ? toAbsoluteHubUrl(card.scan_front_url)
+    : (card.Front_File ? `${API_ORIGIN}/static/batches/${bEnc}/${encodeURIComponent(card.Front_File)}${card.front_mtime_ns ? `?v=${card.front_mtime_ns}` : ''}` : '');
+  const baseBackScanUrl = card.scan_back_url
+    ? toAbsoluteHubUrl(card.scan_back_url)
+    : (card.Back_File ? `${API_ORIGIN}/static/batches/${bEnc}/${encodeURIComponent(card.Back_File)}${card.back_mtime_ns ? `?v=${card.back_mtime_ns}` : ''}` : '');
+  const rawFrontUrl = bustVal ? appendVersionQueryParam(baseFrontScanUrl, bustVal) : baseFrontScanUrl;
+  const rawBackUrl = bustVal ? appendVersionQueryParam(baseBackScanUrl, bustVal) : baseBackScanUrl;
   const displayFrontUrl = optimisticSwapped ? rawBackUrl : rawFrontUrl;
   const displayBackUrl = optimisticSwapped ? rawFrontUrl : rawBackUrl;
-  const activeFrontFile = optimisticSwapped ? card.Back_File : card.Front_File;
-  const activeBackFile = optimisticSwapped ? card.Front_File : card.Back_File;
+  const activeFrontFile = optimisticSwapped ? (card.Back_File || `${card.SKU}_B`) : (card.Front_File || `${card.SKU}_F`);
+  const activeBackFile = optimisticSwapped ? (card.Front_File || `${card.SKU}_F`) : (card.Back_File || `${card.SKU}_B`);
 
   const triggerSwapFB = (reidentify = false) => {
     if (!onSwapFB || swappingFB) return;
@@ -4726,23 +4937,46 @@ function GuidedReviewCardItem({
       <SideBySideCardComparison
         scanFrontUrl={displayFrontUrl}
         scanBackUrl={displayBackUrl}
-        cornersUrl={!isCardGradedRow(card) && card.Corners_File ? `${API_ORIGIN}/static/batches/${bEnc}/${encodeURIComponent(card.Corners_File)}${bustQ}` : ''}
+        cornersUrl={
+          !isCardGradedRow(card) && (card.corners_url || card.Corners_File)
+            ? appendVersionQueryParam(
+                card.corners_url
+                  ? toAbsoluteHubUrl(card.corners_url)
+                  : `${API_ORIGIN}/static/batches/${bEnc}/${encodeURIComponent(card.Corners_File)}`,
+                bustVal
+              )
+            : ''
+        }
         setName={curSet}
         subsetName={curSub}
         cardNumber={curCnum}
         tcdbCid={draft.TCDB_CID || card.TCDB_CID || ''}
         initialTmplFrontRel={draft.Matched_Template_Front !== undefined ? draft.Matched_Template_Front : card.Matched_Template_Front}
         initialTmplBackRel={draft.Matched_Template_Back !== undefined ? draft.Matched_Template_Back : card.Matched_Template_Back}
+        preResolvedTcdbFrontUrl={normalizeSetName(curSet) === normalizeSetName(card.Set) && String(curCnum) === String(card.Card_Number || '').replace(/^#/, '') ? (card.tcdb_front_url || '') : ''}
+        preResolvedTcdbBackUrl={normalizeSetName(curSet) === normalizeSetName(card.Set) && String(curCnum) === String(card.Card_Number || '').replace(/^#/, '') ? (card.tcdb_back_url || '') : ''}
+        initialSubsetName={card.Subset_Parallel !== undefined ? card.Subset_Parallel : (card.Subset || 'Base')}
         heightClass={imageHeightClass}
+        lazyLoad={!isDeepDive && cardIndex >= 3}
         rotateDisabled={swappingFB}
         onRotateFront={
           onRotateSide && activeFrontFile
-            ? (deg) => Promise.resolve(onRotateSide(activeFrontFile, deg, { applyToStack: shouldApplyToStack })).then((ok) => { if (ok !== false) setImgBust(Date.now()); })
+            ? (deg) => Promise.resolve(onRotateSide(activeFrontFile, deg, { applyToStack: shouldApplyToStack, side: 'F' })).then((rotResp) => {
+                if (rotResp !== false) {
+                  const nextMt = (rotResp && typeof rotResp === 'object' && (rotResp.mtime_ns || rotResp.fullMtimeNs || rotResp.previewMtimeNs || rotResp.cacheBust)) || Date.now();
+                  setImgBust(nextMt);
+                }
+              })
             : null
         }
         onRotateBack={
           onRotateSide && activeBackFile
-            ? (deg) => Promise.resolve(onRotateSide(activeBackFile, deg, { applyToStack: shouldApplyToStack })).then((ok) => { if (ok !== false) setImgBust(Date.now()); })
+            ? (deg) => Promise.resolve(onRotateSide(activeBackFile, deg, { applyToStack: shouldApplyToStack, side: 'B' })).then((rotResp) => {
+                if (rotResp !== false) {
+                  const nextMt = (rotResp && typeof rotResp === 'object' && (rotResp.mtime_ns || rotResp.fullMtimeNs || rotResp.previewMtimeNs || rotResp.cacheBust)) || Date.now();
+                  setImgBust(nextMt);
+                }
+              })
             : null
         }
       />
@@ -19953,6 +20187,22 @@ function PrivateApiVaultPanel({ skin, pushNotification }) {
     loadVaultStatus();
   }, [loadVaultStatus]);
 
+  useEffect(() => {
+    if (typeof window === 'undefined') return undefined;
+    const onQuotaRefresh = (ev) => {
+      const csQuotaNext = ev?.detail?.cardsight;
+      if (csQuotaNext && typeof csQuotaNext === 'object') {
+        setStatusData((prev) => ({
+          ...prev,
+          quotas: { ...(prev.quotas || {}), cardsight: csQuotaNext },
+        }));
+      }
+      loadVaultStatus();
+    };
+    window.addEventListener('tabulas:vault-quota-refresh', onQuotaRefresh);
+    return () => window.removeEventListener('tabulas:vault-quota-refresh', onQuotaRefresh);
+  }, [loadVaultStatus]);
+
   const handleSaveSecret = (providerKey) => {
     const rawVal = String(inputs[providerKey] || '').trim();
     if (!rawVal) return;
@@ -25159,23 +25409,9 @@ function App() {
   const [monitorPageTab, setMonitorPageTab] = useState('workers');
   const [pendingEditScopeBatch, setPendingEditScopeBatch] = useState('');
 
-  const batchCols = useResizableColumns('tabulas.colWidths.batches.v2', {
-    sel: 56,
-    sku: 255,
-    batch: 150,
-    ocr: 175,
-    visual: 105,
-    review: 105,
-    set: 175,
-    subset: 185,
-    card_num: 80,
-    player: 165,
-    team: 130,
-    print_run: 80,
-    grade: 145,
-    notes: 220,
-    del: 64,
-  });
+  const batchCols = useResizableColumns('tabulas.colWidths.batches.v2', DEFAULT_BATCH_COL_WIDTHS);
+  const colWidths = batchCols.widths;
+  const setColWidths = batchCols.setColWidths;
 
   const invCols = useResizableColumns('tabulas.colWidths.inventory.v1', {
     sel: 56,
@@ -25582,9 +25818,56 @@ function App() {
       )
     )
       .then((results) => {
+        let latestQuota = null;
+        results.forEach(({ res }) => {
+          if (res?.quota && typeof res.quota === 'object') {
+            latestQuota = res.quota;
+          }
+        });
+        if (typeof window !== 'undefined') {
+          window.dispatchEvent(new CustomEvent('tabulas:vault-quota-refresh', { detail: { cardsight: latestQuota } }));
+        }
+        fetch(`${NODE_API_BASE}/security/secrets/status`)
+          .then((r) => r.json())
+          .then((stRes) => {
+            const qFresh = stRes?.quotas?.cardsight;
+            if (qFresh && typeof window !== 'undefined') {
+              window.dispatchEvent(new CustomEvent('tabulas:vault-quota-refresh', { detail: { cardsight: qFresh } }));
+            }
+          })
+          .catch(() => {});
+
+        const quotaBadge = latestQuota
+          ? ` • Quota: ${Number(latestQuota.used || 0).toLocaleString()}/${Number(latestQuota.limit || 750).toLocaleString()} mo`
+          : '';
+
+        const missingKeyItem = results.find(({ res }) => res?.error_code === 'cardsight_key_missing');
+        if (missingKeyItem) {
+          pushNotification(
+            '🔐 CardSightAI Vault Key Missing',
+            missingKeyItem.res?.message || 'Save CARDSIGHT_API_KEY in Settings → Private API Vault (750/mo free tier) to enable on-demand CardSightAI identification.',
+            'Security',
+            'warning'
+          );
+          return false;
+        }
+
+        const quotaExhaustedItem = results.find(({ res }) => res?.error_code === 'quota_exhausted' || res?.quota?.exhausted);
+        const totId = results.reduce((acc, { res }) => acc + Number(res?.identified_count || 0), 0);
+        if (quotaExhaustedItem && totId === 0) {
+          pushNotification(
+            '⚠️ CardSightAI Monthly Quota Exhausted',
+            `${quotaExhaustedItem.res?.message || 'CardSightAI 750/mo quota limit has been reached.'}${quotaBadge}`,
+            'Batch',
+            'warning'
+          );
+          return false;
+        }
+
         const okList = results.filter(({ res }) => res?.ok || res?.success);
         if (okList.length > 0) {
           const allUpdatedSkus = okList.flatMap(({ res }) => (Array.isArray(res?.updated_skus) ? res.updated_skus : []));
+          const allPropagated = okList.flatMap(({ res }) => (Array.isArray(res?.propagated_member_skus) ? res.propagated_member_skus : []));
           if (allUpdatedSkus.length > 0) {
             setBatchDraftEdits((prev) => {
               const cp = { ...prev };
@@ -25592,18 +25875,25 @@ function App() {
               return cp;
             });
           }
-          loadBatchesFromDisk(activeBatchNameRef.current || entries[0][0], { manualRefresh: true });
-          const totId = okList.reduce((acc, { res }) => acc + Number(res?.identified_count || 0), 0);
-          const totUpd = allUpdatedSkus.length;
+          if (totId > 0 || allUpdatedSkus.length > 0) {
+            loadBatchesFromDisk(activeBatchNameRef.current || entries[0][0], { manualRefresh: true });
+            const totUpd = allUpdatedSkus.length || totId;
+            const propNote = allPropagated.length > 0 ? ` (propagated to ${allPropagated.length} stack member${allPropagated.length === 1 ? '' : 's'})` : '';
+            pushNotification(
+              `🔍 CardSightAI Identified ${totId || totUpd} Card${(totId || totUpd) === 1 ? '' : 's'}`,
+              `Updated ${totUpd} SKU(s) across ${okList.length} batch${okList.length === 1 ? '' : 'es'}${propNote}${quotaBadge}.`,
+              'Batch',
+              'success',
+              { toastOnly: true }
+            );
+            return okList;
+          }
+          const noDetMsg = okList.find(({ res }) => res?.message)?.res?.message || 'CardSightAI found no matching card detection for the selected Unknown scan(s).';
           pushNotification(
-            totId > 0
-              ? `🔍 CardSightAI Identified ${totId} Card${totId === 1 ? '' : 's'}`
-              : '🔍 CardSightAI Lookup Finished',
-            totId > 0
-              ? `Updated ${totUpd || totId} SKU(s) across ${okList.length} batch${okList.length === 1 ? '' : 'es'} (including stack members).`
-              : 'No high-confidence CardSightAI match returned for the requested Unknown card(s).',
+            '🔍 CardSightAI — No Detection Found',
+            `${noDetMsg}${quotaBadge}`,
             'Batch',
-            totId > 0 ? 'success' : 'warning',
+            'warning',
             { toastOnly: true }
           );
           return okList;
@@ -25611,7 +25901,7 @@ function App() {
         const failItem = results.find(({ res }) => !(res?.ok || res?.success));
         pushNotification(
           'CardSightAI Identify Failed',
-          failItem?.res?.error || 'Could not run CardSightAI lookup.',
+          `${failItem?.res?.message || failItem?.res?.error || 'Could not run CardSightAI lookup.'}${quotaBadge}`,
           'Batch',
           'error'
         );
@@ -31819,6 +32109,8 @@ function App() {
                     const okRes = results.filter((r) => r?.success);
                     const totalRot = okRes.reduce((acc, r) => acc + Number(r.rotatedCount || 0), 0);
                     if (totalRot > 0) {
+                      const nextBulkMt = okRes.reduce((mx, r) => Math.max(mx, Number(r?.mtime_ns || r?.cacheBust || 0)), 0) || Date.now();
+                      setBatchImgBust(nextBulkMt);
                       loadBatchesFromDisk(activeBatchName || currentBatchObj?.batchName || '');
                       pushNotification('Bulk Rotate Complete', `Rotated ${totalRot} card(s) (${targetSide}, ${degrees}°).`, 'Batch', 'info', { toastOnly: true });
                       return true;
@@ -32357,7 +32649,22 @@ function App() {
                             <button onClick={() => setBatchSelectedSkus([])} className="px-2 py-0.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-[10.5px] text-slate-300">⬜ Clear ({batchSelectedSkus.length})</button>
                             <button
                               type="button"
-                              onClick={batchCols.resetAllColumns}
+                              onClick={() => {
+                                const freshColWidths = { ...DEFAULT_BATCH_COL_WIDTHS };
+                                setColWidths(freshColWidths);
+                                try {
+                                  if (typeof window !== 'undefined' && window.localStorage) {
+                                    window.localStorage.setItem('tabulas.colWidths.batches.v2', JSON.stringify(freshColWidths));
+                                  }
+                                } catch (_) {}
+                                pushNotification(
+                                  '↔ Column Widths Reset',
+                                  'Restored Uncommitted Batches table column widths to default layout.',
+                                  'Batch',
+                                  'info',
+                                  { toastOnly: true }
+                                );
+                              }}
                               title="Reset batch table column widths to defaults"
                               className="px-2 py-0.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-[10.5px] font-semibold text-slate-300"
                             >
@@ -32408,10 +32715,26 @@ function App() {
                             className="text-left text-xs whitespace-nowrap"
                             style={{
                               tableLayout: 'fixed',
-                              width: `${Object.entries(batchCols.widths).reduce((acc, [k, w]) => (k === 'batch' && !isAllBatchesView ? acc : acc + w), 0)}px`,
-                              minWidth: '100%',
+                              width: `${Object.entries(colWidths).reduce((acc, [k, w]) => (k === 'batch' && !isAllBatchesView ? acc : acc + w), 0)}px`,
                             }}
                           >
+                            <colgroup>
+                              <col style={{ width: `${colWidths.sel}px` }} />
+                              <col style={{ width: `${colWidths.sku}px` }} />
+                              {isAllBatchesView && <col style={{ width: `${colWidths.batch}px` }} />}
+                              <col style={{ width: `${colWidths.ocr}px` }} />
+                              <col style={{ width: `${colWidths.visual}px` }} />
+                              <col style={{ width: `${colWidths.review}px` }} />
+                              <col style={{ width: `${colWidths.set}px` }} />
+                              <col style={{ width: `${colWidths.subset}px` }} />
+                              <col style={{ width: `${colWidths.card_num}px` }} />
+                              <col style={{ width: `${colWidths.player}px` }} />
+                              <col style={{ width: `${colWidths.team}px` }} />
+                              <col style={{ width: `${colWidths.print_run}px` }} />
+                              <col style={{ width: `${colWidths.grade}px` }} />
+                              <col style={{ width: `${colWidths.notes}px` }} />
+                              <col style={{ width: `${colWidths.del}px` }} />
+                            </colgroup>
                             <thead className="bg-slate-950 text-slate-400 sticky top-0 z-10">
                               <tr>
                                 <ResizableTh colKey="sel" widths={batchCols.widths} onStartResize={batchCols.startResize} onResetCol={batchCols.resetColumn} className="p-2">Sel</ResizableTh>
@@ -32453,7 +32776,8 @@ function App() {
                                 return (
                                   <React.Fragment key={`${rowBatch}-${isCollapsedParentStack ? `stack-${stInfo.stackId}` : c.SKU}`}>
                                     <tr
-                                      className={
+                                      style={{ height: '34px', whiteSpace: 'nowrap' }}
+                                      className={`h-[34px] whitespace-nowrap ${
                                         isDirty
                                           ? 'bg-amber-950/30'
                                           : isSel
@@ -32463,9 +32787,9 @@ function App() {
                                           : isUnknownRow
                                           ? 'bg-amber-950/15 hover:bg-amber-950/30'
                                           : 'hover:bg-slate-800/40'
-                                      }
+                                      }`}
                                     >
-                                      <td className="p-1.5">
+                                      <td className="px-1.5 py-1 whitespace-nowrap">
                                         <input
                                           type="checkbox"
                                           checked={isSel}
@@ -32476,8 +32800,8 @@ function App() {
                                           }
                                         />
                                       </td>
-                                      <td className="p-1.5 font-mono text-sky-400 font-bold overflow-hidden">
-                                        <div className="flex flex-wrap items-center gap-1">
+                                      <td className="px-1.5 py-1 font-mono text-sky-400 font-bold overflow-hidden whitespace-nowrap" style={{ whiteSpace: 'nowrap' }}>
+                                        <div className="flex flex-nowrap items-center gap-1 whitespace-nowrap overflow-hidden">
                                           {isCollapsedParentStack ? (
                                             <button
                                               type="button"
@@ -32513,8 +32837,8 @@ function App() {
                                         </div>
                                       </td>
                                       {isAllBatchesView && <td className="p-1.5 font-mono text-[10.5px] text-slate-400">{rowBatch}</td>}
-                                      <td className="p-1.5 overflow-hidden" title={signalTip}>
-                                        <div className="flex flex-wrap items-center gap-1">
+                                      <td className="px-1.5 py-1 overflow-hidden whitespace-nowrap" title={signalTip}>
+                                        <div className="flex flex-nowrap items-center gap-1 whitespace-nowrap overflow-hidden">
                                           {isUnknownRow ? (
                                             <span className="px-1.5 py-0.5 rounded-md bg-amber-950/95 border border-amber-500/85 text-amber-200 text-[10px] font-bold">
                                               ❓ Unknown Set / Card
@@ -32572,17 +32896,8 @@ function App() {
                                           `PSA ${c.Est_PSA || '—'} / BGS ${c.Est_BGS || '—'}`
                                         )}
                                       </td>
-                                      <td className="p-1.5 text-[11px] text-slate-400 overflow-hidden" title={c.Grading_Notes || ''}>
-                                        <div className="flex flex-wrap items-center gap-1.5">
-                                          <CardValuationSummaryStrip
-                                            card={c}
-                                            batchName={rowBatch}
-                                            compact
-                                            onOpenAudit={handleOpenCompAudit}
-                                            onToggleRipStatus={handleToggleCardRipStatus}
-                                          />
-                                          {c.Grading_Notes && <span className="truncate max-w-[120px]">{c.Grading_Notes}</span>}
-                                        </div>
+                                      <td className="px-1.5 py-1 text-[11px] text-slate-400 overflow-hidden whitespace-nowrap" style={{ whiteSpace: 'nowrap' }} title={c.Grading_Notes || ''}>
+                                        <div className="truncate whitespace-nowrap">{c.Grading_Notes || '—'}</div>
                                       </td>
                                       <td className="p-1.5 text-right">
                                         {confirmDeleteRowSku === c.SKU ? (
@@ -32781,12 +33096,22 @@ function App() {
                 : ddRawCard;
               const ddCardBatch = ddCard?._BatchName || currentBatchObj.batchName;
 
-              const handleDdRotate = (fileName, degrees = 90) =>
+              const handleDdRotate = (fileName, degrees = 90, rotOpts = {}) =>
                 fetch(`${NODE_API_BASE}/batches/rotate-image`, {
                   method: 'POST', headers: { 'Content-Type': 'application/json' },
-                  body: JSON.stringify({ batchName: ddCardBatch, fileName, degrees }),
+                  body: JSON.stringify({
+                    batchName: ddCardBatch,
+                    sku: ddCard?.SKU || '',
+                    side: rotOpts?.side || '',
+                    fileName,
+                    degrees,
+                    apply_to_stack: Boolean(rotOpts?.applyToStack),
+                    applyToStack: Boolean(rotOpts?.applyToStack),
+                  }),
                 }).then((r) => r.json()).then((res) => {
                   if (res?.success) {
+                    const freshMt = res?.mtime_ns || res?.fullMtimeNs || res?.previewMtimeNs || res?.cacheBust || Date.now();
+                    setBatchImgBust(freshMt);
                     pushNotification('Image Rotated', `Rotated ${fileName} ${formatRotateDegreesLabel(degrees)}.`, 'Batch', 'info', { toastOnly: true });
                     return res;
                   }
@@ -33355,15 +33680,18 @@ function App() {
                     </div>
                   </div>
 
-                  {gSlice.map((card) => {
+                  {gSlice.map((card, gIdx) => {
                     const cBatch = card._BatchName || currentBatchObj.batchName;
                     const cardStackInfo = card._stackInfo || gStacksIndex.getForCard(card, cBatch);
                     const cardCandStacks = gStacksIndex.candidateStacksByBatch.get(cBatch) || [];
+                    const effDraft = batchDraftEdits[card.SKU] || card;
+                    prefetchCardParallelsMap(effDraft.Set || card.Set, effDraft.Card_Number || card.Card_Number);
                     return (
                       <GuidedReviewCardItem
                         key={`${cBatch}-${card.SKU}`}
                         card={card}
-                        draft={batchDraftEdits[card.SKU] || card}
+                        cardIndex={gIdx}
+                        draft={effDraft}
                         isDirty={!!batchDraftEdits[card.SKU]}
                         batchName={cBatch}
                         skin={skin}
@@ -33415,6 +33743,7 @@ function App() {
                             body: JSON.stringify({
                               batchName: cBatch,
                               sku: card.SKU,
+                              side: rotOpts?.side || '',
                               fileName,
                               degrees,
                               apply_to_stack: Boolean(rotOpts?.applyToStack),
@@ -33424,7 +33753,7 @@ function App() {
                             if (res?.success) {
                               if (rotOpts?.applyToStack) loadBatchesFromDisk(activeBatchName || cBatch);
                               pushNotification('Image Rotated', `Rotated ${fileName} ${formatRotateDegreesLabel(degrees)}${rotOpts?.applyToStack ? ' (synced stack)' : ''}.`, 'Batch', 'info', { toastOnly: true });
-                              return true;
+                              return res;
                             }
                             pushNotification('Rotate Failed', res?.error || 'Unable to rotate image.', 'Batch', 'error');
                             return false;
