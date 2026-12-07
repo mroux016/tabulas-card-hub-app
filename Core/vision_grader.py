@@ -13346,6 +13346,7 @@ def register_reference_card_record(
     cid: str = "",
     front_path: str = "",
     back_path: str = "",
+    subset_bracket: str = "",
 ) -> None:
     """Registers one Set Library reference card in the TCDB-cid + (set, card #) tolerant indexes."""
     if not front_path and not back_path:
@@ -13353,9 +13354,12 @@ def register_reference_card_record(
     cid_s = str(cid or "").strip()
     if cid_s.upper().startswith("TCDB"):
         cid_s = cid_s[4:]
+    if cid_s == "0":
+        cid_s = ""
     rec = {
         "s_key": str(s_key or ""),
         "subset": str(sub_raw or "Base"),
+        "subset_bracket": str(subset_bracket or ""),
         "n_cnum": str(n_cnum or ""),
         "cid": cid_s,
         "front_path": str(front_path or ""),
@@ -13404,7 +13408,16 @@ def _scan_reference_dir_into_tolerant_index(set_dir: Path) -> None:
         if _REF_SCANNED_DIRS.get(key) == mt:
             return
     pairs: dict[tuple[str, str, str, str], dict] = {}
-    default_s_key = canonical_set_key(set_dir.name.replace("_", " "))
+    default_set_name = set_dir.name.replace("_", " ").strip()
+    default_s_key = canonical_set_key(default_set_name)
+    row_by_cid_scan: dict[str, dict[str, str]] = {}
+    try:
+        from Core.review_api_helpers import get_set_checklist_cid_index
+
+        cid_idx_scan = get_set_checklist_cid_index(default_set_name)
+        row_by_cid_scan = (cid_idx_scan.get("row_by_cid") or {}) if isinstance(cid_idx_scan, dict) else {}
+    except Exception:
+        row_by_cid_scan = {}
     try:
         for folder_subset, scan_d in sub_dirs_to_scan:
             for img_p in scan_d.iterdir():
@@ -13412,13 +13425,19 @@ def _scan_reference_dir_into_tolerant_index(set_dir: Path) -> None:
                     continue
                 parsed = parse_unified_card_filename(img_p.name)
                 if parsed and parsed.get("side") in ("F", "B"):
-                    s_key_p = canonical_set_key(parsed["set"] or set_dir.name.replace("_", " "))
+                    s_key_p = canonical_set_key(parsed["set"] or default_set_name)
+                    cid_p = str(parsed.get("cid") or "").strip()
+                    if cid_p == "0":
+                        cid_p = ""
                     sub_p = str(parsed.get("subset") or "").strip()
-                    if (not sub_p or sub_p.upper() == "BASE") and folder_subset:
+                    sub_br_p = str(parsed.get("subset_bracket") or sub_p)
+                    if cid_p and cid_p in row_by_cid_scan and row_by_cid_scan[cid_p].get("subset"):
+                        sub_p = str(row_by_cid_scan[cid_p]["subset"])
+                    elif (not sub_p or sub_p.upper() == "BASE") and folder_subset:
                         sub_p = folder_subset
                     sub_p = sub_p or "Base"
                     pk = (s_key_p, sub_p, norm(parsed["card_number"]), str(parsed.get("id_tag") or folder_subset or ""))
-                    ent = pairs.setdefault(pk, {"cid": parsed.get("cid") or ""})
+                    ent = pairs.setdefault(pk, {"cid": cid_p, "subset_bracket": sub_br_p})
                     ent["front_path" if parsed["side"] == "F" else "back_path"] = str(img_p)
                 elif folder_subset:
                     # Also support simple `#<num>_F.jpg` / `<num>_F.jpg` or semi-bracketed filenames inside `<Set>/<Subset>/`
@@ -13464,7 +13483,13 @@ def _scan_reference_dir_into_tolerant_index(set_dir: Path) -> None:
         return
     for (s_k, sub_r, n_c, _idt), ent in pairs.items():
         register_reference_card_record(
-            s_k, sub_r, n_c, ent.get("cid", ""), ent.get("front_path", ""), ent.get("back_path", "")
+            s_k,
+            sub_r,
+            n_c,
+            ent.get("cid", ""),
+            ent.get("front_path", ""),
+            ent.get("back_path", ""),
+            subset_bracket=ent.get("subset_bracket", ""),
         )
     with _REF_TOL_LOCK:
         _REF_SCANNED_DIRS[key] = mt
@@ -13495,13 +13520,14 @@ def collect_reference_variants_for_card(
     out: list[dict] = []
     seen_fp: set[str] = set()
 
-    def _add_ref(sub_s: str, fp_s: str, bp_s: str = "", cid_s: str = "") -> None:
+    def _add_ref(sub_s: str, fp_s: str, bp_s: str = "", cid_s: str = "", sub_br: str = "") -> None:
         fp_clean = str(fp_s or "").strip()
         if not fp_clean or fp_clean in seen_fp:
             return
         seen_fp.add(fp_clean)
         out.append({
             "subset": str(sub_s or "Base").strip() or "Base",
+            "subset_bracket": str(sub_br or ""),
             "front_path": fp_clean,
             "back_path": str(bp_s or "").strip(),
             "cid": str(cid_s or ""),
@@ -13510,7 +13536,13 @@ def collect_reference_variants_for_card(
     with _REF_TOL_LOCK:
         disk_items = [dict(x) for x in _REF_SETCARD_INDEX.get((s_key, n_cnum), [])]
     for it in disk_items:
-        _add_ref(it.get("subset") or "Base", it.get("front_path") or "", it.get("back_path") or "", it.get("cid") or "")
+        _add_ref(
+            it.get("subset") or "Base",
+            it.get("front_path") or "",
+            it.get("back_path") or "",
+            it.get("cid") or "",
+            it.get("subset_bracket") or "",
+        )
 
     if isinstance(template_catalog, dict):
         for t_sub, t_bkt in (template_catalog.get(s_key) or {}).items():
@@ -13519,7 +13551,13 @@ def collect_reference_variants_for_card(
             cards_m = t_bkt.get("cards") or {}
             for c_rec in (cards_m.get(n_cnum) or cards_m.get(raw_cnum) or []):
                 if isinstance(c_rec, dict) and c_rec.get("front_path"):
-                    _add_ref(t_sub, c_rec.get("front_path") or "", c_rec.get("back_path") or "", c_rec.get("cid") or "")
+                    _add_ref(
+                        t_sub,
+                        c_rec.get("front_path") or "",
+                        c_rec.get("back_path") or "",
+                        c_rec.get("cid") or "",
+                        c_rec.get("subset_bracket") or "",
+                    )
 
     if isinstance(reviewed_by_card, dict):
         for r_item in (reviewed_by_card.get((s_key, n_cnum)) or []):
@@ -13679,7 +13717,7 @@ def detect_parallel_variant(
             sn_hit_ref = resolve_reference_card_tolerant(
                 set_name, only_sn_sub, card_number, template_catalog=template_catalog, templates_dir=templates_dir
             )
-            if isinstance(sn_hit_ref, dict) and sn_hit_ref.get("match") in ("Exact", "SubsetPrefix"):
+            if isinstance(sn_hit_ref, dict) and sn_hit_ref.get("match") in ("TCDB", "Exact", "SubsetPrefix"):
                 if sn_hit_ref.get("front_path"):
                     sn_rel_f = _format_rel_template_ref(Path(sn_hit_ref["front_path"]), templates_dir or REFERENCE_TEMPLATES_DIR, REVIEWED_CARDS_DIR)
                 if sn_hit_ref.get("back_path"):
@@ -13757,13 +13795,40 @@ def detect_parallel_variant(
     if all_disk_refs:
         merged_cat = dict(template_catalog)
         set_bkt_copy = dict(merged_cat.get(s_key) or {})
+        cid_idx_det: dict[str, Any] = {}
+        try:
+            from Core.review_api_helpers import get_set_checklist_cid_index
+
+            cid_idx_det = get_set_checklist_cid_index(set_name) or {}
+        except Exception:
+            cid_idx_det = {}
+        row_by_cid_det = cid_idx_det.get("row_by_cid") or {}
+        cid_by_sub_cnum_det = cid_idx_det.get("cid_by_sub_cnum") or {}
         for d_ref in all_disk_refs:
             raw_d_sub = str(d_ref.get("subset") or "Base").strip()
+            raw_d_br = str(d_ref.get("subset_bracket") or "")
+            d_cid = str(d_ref.get("cid") or "").strip()
+            if d_cid.upper().startswith("TCDB"):
+                d_cid = d_cid[4:]
+            if d_cid == "0":
+                d_cid = ""
             mapped_sub = raw_d_sub
-            for vs_cand in valid_subs_list:
-                if _subset_tolerant_eq(raw_d_sub, vs_cand, set_name):
-                    mapped_sub = vs_cand
-                    break
+            if d_cid and d_cid in row_by_cid_det and row_by_cid_det[d_cid].get("subset"):
+                mapped_sub = str(row_by_cid_det[d_cid]["subset"])
+            else:
+                raw_d_canon = canonical_subset_key(raw_d_sub, set_name)
+                allow_prefix_det = bool(raw_d_br and len(raw_d_br) >= 40) or (not raw_d_br and len(raw_d_sub) >= 38)
+                for vs_cand in valid_subs_list:
+                    vs_canon = canonical_subset_key(vs_cand, set_name)
+                    if raw_d_canon == vs_canon:
+                        mapped_sub = vs_cand
+                        break
+                    if allow_prefix_det and _subset_tolerant_eq(raw_d_sub, vs_cand, set_name, vs_canon):
+                        cand_cid = cid_by_sub_cnum_det.get((vs_canon, n_cnum), "")
+                        if d_cid and cand_cid and cand_cid != d_cid:
+                            continue
+                        mapped_sub = vs_cand
+                        break
             d_ref["mapped_subset"] = mapped_sub
             if canonical_subset_key(mapped_sub, set_name) in s1_vetoed_canons:
                 continue
@@ -14152,7 +14217,7 @@ def detect_parallel_variant(
             )
             rf_rel = out_res.get("front_rel") or ""
             rb_rel = out_res.get("back_rel") or ""
-            if isinstance(res_ref, dict) and res_ref.get("match") in ("Exact", "SubsetPrefix"):
+            if isinstance(res_ref, dict) and res_ref.get("match") in ("TCDB", "Exact", "SubsetPrefix"):
                 t_dir = templates_dir or REFERENCE_TEMPLATES_DIR
                 if res_ref.get("front_path"):
                     rf_rel = _format_rel_template_ref(Path(res_ref["front_path"]), t_dir, REVIEWED_CARDS_DIR)
@@ -14227,23 +14292,46 @@ def resolve_reference_card_tolerant(
     allow_disk_scan: bool = True,
 ) -> Optional[dict]:
     """
-    Resolves a Set Library `_F`/`_B` reference pair with:
-      1. exact `TCDB<cid>`;
-      2. exact canonical `[Subset]` in the `(Set, Card_Number)` bucket;
-      3. prefix-tolerant truncated `[Subset]` (longest disk prefix wins);
-      4. base/root ref in the bucket (Base, or a disk subset that is a root prefix of the target);
-      5. any ref in that bucket (same set + same card number).
+    `TCDB<CID>`-First Reference Card Resolver:
+      1. Explicit `tcdb_id` OR checklist `CID` for `(Set, Subset, Card_Number)`:
+         - If `[TCDB<cid>]` exists on disk -> returns `{..., match="TCDB"}`.
+         - If checklist row has a `CID` and `[TCDB<cid>]` is NOT on disk -> STOP and return `None`
+           (never falling through to 42-char `[Subset]` prefix collisions or Base!).
+      2. When checklist row lacks a `CID`:
+         - Rejects any disk file whose `CID` belongs to a different checklist subset.
+         - Matches exact canonical `[Subset]` first (`match="Exact"`).
+         - Only allows `SubsetPrefix` when `len(subset_bracket) >= 40` (never prefix-matching
+           short names like `"Holiday"` against `"Holiday_Polka_Dots"`).
     Returns `{front_path, back_path, subset, cid, match}` or None.
     """
     cid_s = normalize_numeric_tcdb_cid(tcdb_id) if str(tcdb_id or "").strip() else ""
     if cid_s == "0":
         cid_s = ""
 
+    s_key = canonical_set_key(set_name)
+    n_cnum = norm(str(card_number or "").lstrip("#"))
+    tgt_sub = subset_name or "Base"
+    t_canon = canonical_subset_key(tgt_sub, set_name)
+
+    cid_idx: dict[str, Any] = {}
+    if set_name:
+        try:
+            from Core.review_api_helpers import get_set_checklist_cid_index
+
+            cid_idx = get_set_checklist_cid_index(set_name) or {}
+        except Exception:
+            cid_idx = {}
+    row_by_cid = cid_idx.get("row_by_cid") or {}
+    row_cid = ""
+    if not cid_s and n_cnum:
+        row_cid = str((cid_idx.get("cid_by_sub_cnum") or {}).get((t_canon, n_cnum)) or "")
+    eff_cid = cid_s or row_cid
+
     def _tcdb_hit() -> Optional[dict]:
-        if not cid_s:
+        if not eff_cid:
             return None
         with _REF_TOL_LOCK:
-            hit = dict(_REF_TCDB_INDEX.get(cid_s) or {})
+            hit = dict(_REF_TCDB_INDEX.get(eff_cid) or {})
         if hit.get("front_path") or hit.get("back_path"):
             hit["match"] = "TCDB"
             return hit
@@ -14252,9 +14340,6 @@ def resolve_reference_card_tolerant(
     hit0 = _tcdb_hit()
     if hit0:
         return hit0
-
-    s_key = canonical_set_key(set_name)
-    n_cnum = norm(str(card_number or "").lstrip("#"))
 
     def _collect() -> list[dict]:
         if not s_key or not n_cnum or n_cnum == "0":
@@ -14272,6 +14357,7 @@ def resolve_reference_card_tolerant(
                     if fp and not any(i.get("front_path") == fp for i in items):
                         items.append({
                             "subset": t_sub,
+                            "subset_bracket": str(c_rec.get("subset_bracket") or ""),
                             "cid": str(c_rec.get("cid") or ""),
                             "front_path": fp,
                             "back_path": str(c_rec.get("back_path") or ""),
@@ -14279,33 +14365,52 @@ def resolve_reference_card_tolerant(
         return items
 
     items = _collect()
-    if allow_disk_scan and (not items or cid_s):
+    if allow_disk_scan and (not items or eff_cid):
         for sd in _iter_reference_set_dirs(set_name, templates_dir):
             _scan_reference_dir_into_tolerant_index(sd)
         hit1 = _tcdb_hit()
         if hit1:
             return hit1
         items = _collect()
+
+    # STRICT RULE 1 STOP: If checklist (or caller) specifies a CID and `[TCDB<CID>]` is NOT on disk -> STOP!
+    if eff_cid:
+        return None
+
     if not items:
         return None
 
-    tgt_sub = subset_name or "Base"
-    t_canon = canonical_subset_key(tgt_sub, set_name)
-    exact = [i for i in items if canonical_subset_key(i.get("subset") or "Base", set_name) == t_canon]
+    # Filter out any item whose CID is mapped in checklist to a different subset
+    safe_items: list[dict] = []
+    for it in items:
+        it_cid = str(it.get("cid") or "").strip()
+        if it_cid.upper().startswith("TCDB"):
+            it_cid = it_cid[4:]
+        if it_cid and it_cid in row_by_cid:
+            r_info = row_by_cid[it_cid]
+            if r_info.get("subset_canon") != t_canon and r_info.get("raw_subset_canon") != t_canon:
+                continue
+        safe_items.append(it)
+
+    if not safe_items:
+        return None
+
+    exact = [i for i in safe_items if canonical_subset_key(i.get("subset") or "Base", set_name) == t_canon]
     if exact:
         return {**exact[0], "match": "Exact"}
-    pref = [i for i in items if _subset_tolerant_eq(i.get("subset"), tgt_sub, set_name, t_canon)]
+
+    pref = []
+    for i in safe_items:
+        raw_br = str(i.get("subset_bracket") or i.get("subset") or "")
+        if len(raw_br) < 40:
+            continue
+        if _subset_tolerant_eq(i.get("subset"), tgt_sub, set_name, t_canon):
+            pref.append(i)
     if pref:
         pref.sort(key=lambda i: len(canonical_subset_key(i.get("subset") or "", set_name)), reverse=True)
         return {**pref[0], "match": "SubsetPrefix"}
-    roots = []
-    for i in items:
-        ck = canonical_subset_key(i.get("subset") or "Base", set_name)
-        if ck == "BASE" or (len(ck) >= 6 and t_canon.startswith(ck)):
-            roots.append(i)
-    if roots:
-        return {**roots[0], "match": "BaseRoot"}
-    return {**items[0], "match": "SetCardBucket"}
+
+    return None
 
 
 _MEM_TEMPLATE_CACHE = None
@@ -14415,23 +14520,42 @@ def index_set_templates_and_reviewed_cards(
         tot_sdirs = len(set_dirs)
         for sd_idx, set_sub in enumerate(set_dirs, 1):
             pair_buckets: dict[tuple[str, str, str], dict] = defaultdict(dict)
+            set_cid_map_idx: dict[str, dict[str, str]] = {}
+            try:
+                from Core.review_api_helpers import get_set_checklist_cid_index
+
+                _ci_s = get_set_checklist_cid_index(set_sub.name.replace("_", " ").strip())
+                set_cid_map_idx = (_ci_s.get("row_by_cid") or {}) if isinstance(_ci_s, dict) else {}
+            except Exception:
+                set_cid_map_idx = {}
             for img_p in set_sub.glob("*.jpg"):
                 parsed = parse_unified_card_filename(img_p.name)
                 if parsed is not None:
                     s_name = parsed["set"]
                     sub_raw = parsed["subset"]
+                    sub_br_raw = str(parsed.get("subset_bracket") or sub_raw)
                     cnum_raw = parsed["card_number"]
                     id_tag = parsed["id_tag"]
                     side_c = parsed["side"]
+                    cid_clean_i = str(parsed.get("cid") or "").strip()
+                    if cid_clean_i == "0":
+                        cid_clean_i = ""
                 else:
                     m_leg = _LEGACY_TMPL_FILENAME_RE.match(img_p.name)
                     if not m_leg:
                         continue
                     s_name = m_leg.group("set").replace("_", " ").strip()
-                    sub_raw = m_leg.group("subset").replace("_", " ").strip() or "Base"
+                    sub_br_raw = m_leg.group("subset")
+                    sub_raw = sub_br_raw.replace("_", " ").strip() or "Base"
                     cnum_raw = ""
                     id_tag = m_leg.group("cid")
                     side_c = "B" if m_leg.group("side").upper().startswith("B") else "F"
+                    cid_clean_i = normalize_numeric_tcdb_cid(id_tag) if str(id_tag or "").upper().startswith("TCDB") else ""
+                    if cid_clean_i == "0":
+                        cid_clean_i = ""
+
+                if cid_clean_i and cid_clean_i in set_cid_map_idx and set_cid_map_idx[cid_clean_i].get("subset"):
+                    sub_raw = str(set_cid_map_idx[cid_clean_i]["subset"])
 
                 eff_set_name = s_name or set_sub.name.replace("_", " ")
                 if norm_scope_rules and not is_set_subset_allowed_by_scope(
@@ -14449,8 +14573,9 @@ def index_set_templates_and_reviewed_cards(
                 b_key = (s_key, sub_raw, f"{n_cnum}_{id_tag}")
                 pair_buckets[b_key]["s_key"] = s_key
                 pair_buckets[b_key]["sub_raw"] = sub_raw
+                pair_buckets[b_key]["sub_br_raw"] = sub_br_raw
                 pair_buckets[b_key]["n_cnum"] = n_cnum
-                pair_buckets[b_key]["cid"] = normalize_numeric_tcdb_cid(id_tag) if str(id_tag or "").upper().startswith("TCDB") else ""
+                pair_buckets[b_key]["cid"] = cid_clean_i
                 if side_c == "F":
                     pair_buckets[b_key]["front_path"] = img_p
                 elif side_c == "B":
@@ -14493,9 +14618,16 @@ def index_set_templates_and_reviewed_cards(
                     "front_vec": f_vec,
                     "back_vec": b_vec,
                     "cid": str(b_info.get("cid") or ""),
+                    "subset_bracket": str(b_info.get("sub_br_raw") or ""),
                 }
                 register_reference_card_record(
-                    s_key, sub_raw, n_cnum, card_rec["cid"], card_rec["front_path"], card_rec["back_path"]
+                    s_key,
+                    sub_raw,
+                    n_cnum,
+                    card_rec["cid"],
+                    card_rec["front_path"],
+                    card_rec["back_path"],
+                    subset_bracket=card_rec["subset_bracket"],
                 )
                 if n_cnum:
                     sub_bucket["cards"][n_cnum].append(card_rec)

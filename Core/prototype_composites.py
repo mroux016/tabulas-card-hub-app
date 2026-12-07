@@ -1505,6 +1505,7 @@ def _discover_set_template_pairs(ref_root: Path, target_set_keys: Optional[set[s
                 "set_raw": meta["set"],
                 "set_key": s_k,
                 "subset_raw": meta["subset"],
+                "subset_bracket": meta.get("subset_bracket") or meta["subset"],
                 "card_number": meta["card_number"],
                 "player_raw": meta["player"],
                 "cid": meta["cid"],
@@ -1535,31 +1536,68 @@ def _build_set_prototypes(
     if not items:
         return [], [], []
 
-    # Resolve full checklist metadata (exact Set name, full Subset, Design_Family_Root, Team) via catalog_mmap
+    # Resolve full checklist metadata (exact Set name, full Subset, Design_Family_Root, Team) via CID-first lookup
+    from Core.config import clean_valid_tcdb_cid
+
     sample_set = items[0]["set_raw"]
     known_roots = set(catalog_reader.get_design_family_roots(sample_set)) if catalog_reader is not None else set()
+    cid_idx_proto: dict[str, Any] = {}
+    try:
+        from Core.review_api_helpers import get_set_checklist_cid_index
+
+        cid_idx_proto = get_set_checklist_cid_index(sample_set) or {}
+    except Exception:
+        cid_idx_proto = {}
+    row_by_cid_proto = cid_idx_proto.get("row_by_cid") or {}
 
     enriched: list[dict[str, Any]] = []
     for it in items:
         s_name = it["set_raw"]
         sub_full = it["subset_raw"]
+        raw_br = str(it.get("subset_bracket") or sub_full)
         c_num = it["card_number"]
         plr = it["player_raw"]
         team = ""
+        it_cid = clean_valid_tcdb_cid(it.get("cid") or "")
 
+        matched_by_cid = False
         if catalog_reader is not None:
             pars = catalog_reader.get_parallels_by_set_card(s_name, c_num)
             if pars:
                 s_name = pars[0]["Set"] or s_name
-                # Match exact or filename-truncated subset + player
                 best_p = None
-                for p_row in pars:
-                    if subset_matches_truncated_prefix(sub_full, p_row["Subset"], s_name):
-                        if not plr or norm(plr) in p_row["norm_player"] or p_row["norm_player"] in norm(plr):
+                # 1. Exact TCDB<CID> match FIRST (prevents 42-char truncated subset collisions!)
+                if it_cid:
+                    for p_row in pars:
+                        if clean_valid_tcdb_cid(p_row.get("TCDB_CID") or "") == it_cid:
                             best_p = p_row
+                            matched_by_cid = True
                             break
-                        if best_p is None:
-                            best_p = p_row
+                if best_p is None and it_cid and hasattr(catalog_reader, "get_card_by_cid"):
+                    try:
+                        cid_hit = catalog_reader.get_card_by_cid(it_cid, s_name)
+                        if cid_hit:
+                            best_p = cid_hit
+                            matched_by_cid = True
+                    except Exception:
+                        pass
+                # 2. Fallback to filename subset ONLY when CID did not match a row
+                if best_p is None:
+                    sub_canon_raw = canonical_subset_key(sub_full, s_name)
+                    for p_row in pars:
+                        p_cid = clean_valid_tcdb_cid(p_row.get("TCDB_CID") or "")
+                        if it_cid and p_cid and p_cid != it_cid:
+                            continue
+                        if len(raw_br) < 40:
+                            sub_ok = canonical_subset_key(p_row["Subset"], s_name) == sub_canon_raw
+                        else:
+                            sub_ok = subset_matches_truncated_prefix(sub_full, p_row["Subset"], s_name)
+                        if sub_ok:
+                            if not plr or norm(plr) in p_row["norm_player"] or p_row["norm_player"] in norm(plr):
+                                best_p = p_row
+                                break
+                            if best_p is None:
+                                best_p = p_row
                 if best_p is not None:
                     sub_full = best_p["Subset"]
                     plr = best_p["Player"] or plr
@@ -1568,6 +1606,14 @@ def _build_set_prototypes(
                     # Fallback team from any row matching card_number + player
                     plr_row = next((p_r for p_r in pars if norm(plr) and norm(plr) == p_r["norm_player"]), pars[0])
                     team = plr_row.get("Team") or ""
+
+        # Supplement via direct checklist CID map even when catalog_reader is None or lacked TCDB_CID
+        if not matched_by_cid and it_cid and it_cid in row_by_cid_proto:
+            cid_rec = row_by_cid_proto[it_cid]
+            if cid_rec.get("subset"):
+                sub_full = str(cid_rec["subset"])
+            if cid_rec.get("player") and not plr:
+                plr = str(cid_rec["player"])
 
         fam_root, par_sub, is_dist = resolve_design_family_root(sub_full, known_insert_roots=known_roots or None)
         fam_key = canonical_design_family_key(fam_root)

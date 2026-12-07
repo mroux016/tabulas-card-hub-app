@@ -17,7 +17,7 @@ import time
 import unicodedata
 from datetime import datetime
 from pathlib import Path
-from typing import Callable, Optional
+from typing import Any, Callable, Mapping, Optional
 from urllib.parse import urlparse
 
 __version__ = "0.24.0-beta.45"
@@ -996,6 +996,86 @@ def normalize_numeric_tcdb_cid(raw_cid: str) -> str:
     return digits or sanitize_filename_part(s) or "0"
 
 
+def clean_valid_tcdb_cid(val: Any) -> str:
+    """
+    Returns canonical numeric TCDB Card ID digits, or `""` when empty, non-numeric, or `"0"`.
+    Unlike `normalize_numeric_tcdb_cid` (which returns `"0"` for filename formatting), this
+    never returns placeholder `"0"` so CID-first lookups never collide on `[TCDB0]` files.
+    """
+    raw = str(val or "").strip()
+    if not raw:
+        return ""
+    norm_c = normalize_numeric_tcdb_cid(raw)
+    if not norm_c or norm_c == "0" or not norm_c.isdigit():
+        return ""
+    try:
+        if int(norm_c) <= 0:
+            return ""
+    except ValueError:
+        return ""
+    return norm_c
+
+
+_TCDB_URL_CID_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"\[TCDB(\d+)\]", re.IGNORECASE),
+    re.compile(r"(?:^|[^A-Za-z0-9])TCDB(\d+)(?:[^0-9]|$)", re.IGNORECASE),
+    re.compile(r"[?&](?:cid|card_?id)=(\d+)", re.IGNORECASE),
+    re.compile(r"/\d+-(\d+)(?:Fr|Bk|Front|Back|F|B)?\.(?:jpe?g|png|webp)(?:[?#].*)?$", re.IGNORECASE),
+    re.compile(r"[-_](\d{5,12})(?:[-_]?(?:Fr|Bk|Front|Back|F|B))?\.(?:jpe?g|png|webp)(?:[?#].*)?$", re.IGNORECASE),
+    re.compile(r"/(\d{4,12})(?:[-_]?(?:Fr|Bk|Front|Back|F|B))?\.(?:jpe?g|png|webp)(?:[?#].*)?$", re.IGNORECASE),
+)
+
+
+def extract_checklist_row_cid(
+    row_or_cid: Any = "",
+    *,
+    tcdb_id: Any = "",
+    card_id: Any = "",
+    front_url: Any = "",
+    back_url: Any = "",
+) -> str:
+    """
+    Extracts a canonical numeric TCDB Card ID (`""` if absent or `"0"`) from a checklist row
+    dict/mapping or explicit column values, checking `TCDB_CID`, `TCDB_ID`, `Card_ID`, and
+    numeric card ID digits embedded inside `Front_URL` / `Back_URL`.
+    """
+    direct_vals: list[Any] = []
+    url_vals: list[Any] = []
+    if isinstance(row_or_cid, Mapping):
+        for k in ("TCDB_CID", "tcdb_cid", "TCDB_ID", "tcdb_id", "Card_ID", "card_id", "CID", "cid"):
+            v = row_or_cid.get(k)
+            if v is not None and str(v).strip():
+                direct_vals.append(v)
+        for k in ("Front_URL", "front_url", "Back_URL", "back_url"):
+            v = row_or_cid.get(k)
+            if v is not None and str(v).strip():
+                url_vals.append(v)
+    else:
+        for v in (row_or_cid, tcdb_id, card_id):
+            if v is not None and str(v).strip():
+                direct_vals.append(v)
+        for v in (front_url, back_url):
+            if v is not None and str(v).strip():
+                url_vals.append(v)
+
+    for v in direct_vals:
+        cleaned = clean_valid_tcdb_cid(v)
+        if cleaned:
+            return cleaned
+
+    for u in url_vals:
+        u_s = str(u or "").strip()
+        if not u_s:
+            continue
+        for pat in _TCDB_URL_CID_PATTERNS:
+            m = pat.search(u_s)
+            if m:
+                cleaned = clean_valid_tcdb_cid(m.group(1))
+                if cleaned:
+                    return cleaned
+    return ""
+
+
 def format_tcdb_cid_tag(cid: str) -> str:
     """Formats a TCDB card ID as `TCDB{CID}` (e.g., '58544801' -> 'TCDB58544801')."""
     clean_cid = normalize_numeric_tcdb_cid(cid)
@@ -1036,17 +1116,23 @@ def build_template_image_filenames(
 
 
 _UNIFIED_CARD_FILENAME_RE = re.compile(
-    r"^\[([^\]]+)\]_\[([^\]]+)\]_\[#?([^\]]+)\]_\[([^\]]+)\]_\[([^\]]+)\]_([FBC])\.(?:jpe?g|png)$",
+    r"^\[([^\]]+)\]_\[([^\]]+)\]_\[#?([^\]]+)\]_\[([^\]]+)\]_\[([^\]]+)\]_([FBC])\.(?:jpe?g|png|webp)$",
+    re.IGNORECASE,
+)
+_SEMI_BRACKET_CARD_FILENAME_RE = re.compile(
+    r"^\[?([^\[\]]+?)\]?_\[([^\]]+)\]_\[?#?([^\]_\[]+)\]?_\[?([^\[\]]+?)\]?_\[([^\]]+)\]_([FBC])\.(?:jpe?g|png|webp)$",
     re.IGNORECASE,
 )
 
 
 def parse_unified_card_filename(filename: str) -> Optional[dict]:
     """
-    Parses `[Set]_[Subset]_[#CardNumber]_[Player]_[ID]_{F|B|C}.jpg` for both
+    Parses `[Set]_[Subset]_[#CardNumber]_[Player]_[ID]_{F|B|C}.jpg` (and semi-bracketed
+    variants like `Set_[Subset]_[#CardNumber]_Player_[TCDB{CID}]_{F|B}.jpg`) for both
     scanned cards (`[1000001]`) and Set Library templates (`[TCDB58544801]`).
     """
-    m = _UNIFIED_CARD_FILENAME_RE.match(Path(filename).name)
+    fname = Path(filename).name
+    m = _UNIFIED_CARD_FILENAME_RE.match(fname) or _SEMI_BRACKET_CARD_FILENAME_RE.match(fname)
     if not m:
         return None
     s_raw, sub_raw, cn_raw, p_raw, id_raw, side_raw = m.groups()
@@ -1054,11 +1140,12 @@ def parse_unified_card_filename(filename: str) -> Optional[dict]:
     return {
         "set": s_raw.replace("_", " ").strip(),
         "subset": sub_raw.replace("_", " ").strip() or "Base",
+        "subset_bracket": sub_raw,
         "card_number": cn_raw.lstrip("#").strip(),
         "player": p_raw.replace("_", " ").strip(),
         "id_tag": id_raw,
         "is_template": is_tmpl,
-        "cid": normalize_numeric_tcdb_cid(id_raw) if is_tmpl else "",
+        "cid": clean_valid_tcdb_cid(id_raw) if is_tmpl else "",
         "sku": "" if is_tmpl else id_raw,
         "side": side_raw.upper(),
     }

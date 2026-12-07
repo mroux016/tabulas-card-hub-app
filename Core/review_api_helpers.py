@@ -19,6 +19,8 @@ from Core.config import (
     build_card_image_filenames,
     canonical_set_key,
     canonical_subset_key,
+    clean_valid_tcdb_cid,
+    extract_checklist_row_cid,
     format_print_run,
     interprocess_file_lock,
     norm,
@@ -2865,10 +2867,70 @@ def delete_multifeed_from_batch(
 # ==============================================================================
 
 _CHECKLIST_RAM_INDEX_LOCK = threading.RLock()
-_CHECKLIST_RAM_INDEX_CACHE: dict[str, tuple[Any, dict[str, Any]]] = {}
+_CHECKLIST_RAM_INDEX_CACHE: dict[Any, Any] = {}
+
+_SET_CHECKLIST_CID_LOCK = threading.RLock()
+_SET_CHECKLIST_CID_CACHE: dict[tuple[str, str, int, int], dict[str, Any]] = {}
+_MASTER_CHECKLIST_CID_FILE_CACHE: dict[tuple[str, int, int], dict[str, dict[str, Any]]] = {}
 
 _SET_LIB_DIR_CACHE_LOCK = threading.RLock()
 _SET_LIB_DIR_CACHE: dict[str, tuple[int, list[tuple[Path, dict[str, Any]]]]] = {}
+
+
+def clear_checklist_ram_index_cache() -> None:
+    """Thread-safe invalidation of RAM checklist & per-set CID lookup caches."""
+    with _CHECKLIST_RAM_INDEX_LOCK:
+        _CHECKLIST_RAM_INDEX_CACHE.clear()
+    with _SET_CHECKLIST_CID_LOCK:
+        _SET_CHECKLIST_CID_CACHE.clear()
+        _MASTER_CHECKLIST_CID_FILE_CACHE.clear()
+
+
+def _extract_ram_index_dict_safe(ram_val: Any) -> Optional[dict[str, Any]]:
+    """Unwraps a `_CHECKLIST_RAM_INDEX_CACHE` value whether stored as a `dict` or a tuple containing a `dict`."""
+    if isinstance(ram_val, dict):
+        return ram_val
+    if isinstance(ram_val, tuple):
+        for elem in ram_val:
+            if isinstance(elem, dict):
+                return elem
+    return None
+
+
+def _iter_checklist_ram_index_subsets_for_set(set_clean: str) -> list[str]:
+    """
+    Thread-safe, tuple-length-agnostic reader of `_CHECKLIST_RAM_INDEX_CACHE`.
+    Snapshots `list(_CHECKLIST_RAM_INDEX_CACHE.items())` under `_CHECKLIST_RAM_INDEX_LOCK`
+    and handles arbitrary key shapes (string keys like `"set::2026 topps"`, 2-tuples,
+    3+-tuples populated by `[PRELOAD]`) without ever unpacking a fixed 2-tuple.
+    """
+    if not set_clean:
+        return []
+    target_low = set_clean.strip().lower()
+    target_skey = canonical_set_key(set_clean)
+    with _CHECKLIST_RAM_INDEX_LOCK:
+        items_snap = list(_CHECKLIST_RAM_INDEX_CACHE.items())
+
+    out: list[str] = []
+    seen: set[str] = set()
+    for ck_key, ram_val in items_snap:
+        ck_set_raw = ck_key[0] if (isinstance(ck_key, tuple) and len(ck_key) >= 1) else str(ck_key)
+        ck_set_norm = str(ck_set_raw or "").strip().lower()
+        if ck_set_norm.startswith("set::"):
+            ck_set_norm = ck_set_norm[5:].strip()
+        if not ck_set_norm or ck_set_norm == "__master__":
+            continue
+        if ck_set_norm != target_low and canonical_set_key(ck_set_norm) != target_skey:
+            continue
+        ram_dict = _extract_ram_index_dict_safe(ram_val)
+        if not isinstance(ram_dict, dict):
+            continue
+        for sub_v in (ram_dict.get("subsets_sorted") or ram_dict.get("subsets") or []):
+            s_clean = str(sub_v or "").strip()
+            if s_clean and s_clean not in seen:
+                seen.add(s_clean)
+                out.append(s_clean)
+    return out
 
 
 def _build_set_checklist_ram_index(set_df, set_name: str = "") -> dict[str, Any]:
@@ -2885,6 +2947,9 @@ def _build_set_checklist_ram_index(set_df, set_name: str = "") -> dict[str, Any]
             "exact_rows_by_cn": {},
             "all_roots_options": {},
             "cid_by_key": {},
+            "has_row_by_key": set(),
+            "row_by_cid": {},
+            "cids_by_subset": {},
         }
 
     known_roots = _collect_known_insert_roots(set_df)
@@ -2905,15 +2970,23 @@ def _build_set_checklist_ram_index(set_df, set_name: str = "") -> dict[str, Any]
     teams_col = set_df["Team"].tolist() if "Team" in set_df.columns else [""] * n_rows
     attrs_col = set_df["Attributes"].tolist() if "Attributes" in set_df.columns else [""] * n_rows
     cids_col = set_df["TCDB_CID"].tolist() if "TCDB_CID" in set_df.columns else [""] * n_rows
+    tcdb_ids_col = set_df["TCDB_ID"].tolist() if "TCDB_ID" in set_df.columns else [""] * n_rows
+    card_ids_col = set_df["Card_ID"].tolist() if "Card_ID" in set_df.columns else [""] * n_rows
+    furls_col = set_df["Front_URL"].tolist() if "Front_URL" in set_df.columns else [""] * n_rows
+    burls_col = set_df["Back_URL"].tolist() if "Back_URL" in set_df.columns else [""] * n_rows
 
     grouped: dict[tuple[str, str, str, str], dict[str, Any]] = {}
     decomp_cache: dict[tuple[str, str], tuple[str, str, bool, str]] = {}
     exact_rows_by_cn: dict[str, list[dict[str, str]]] = {}
     all_roots_options: dict[str, tuple[bool, list[tuple[str, str]]]] = {}
     cid_by_key: dict[tuple[str, str], str] = {}
+    has_row_by_key: set[tuple[str, str]] = set()
+    row_by_cid: dict[str, dict[str, str]] = {}
+    cids_by_subset: dict[str, list[dict[str, str]]] = {}
 
-    for row_set_v, cn_v, plr_v, sub_v, par_v, pr_v, tm_v, attr_v, cid_v in zip(
-        sets_col, cns_col, plrs_col, subs_col, pars_col, prs_col, teams_col, attrs_col, cids_col
+    for row_set_v, cn_v, plr_v, sub_v, par_v, pr_v, tm_v, attr_v, cid_v, tid_v, card_id_v, furl_v, burl_v in zip(
+        sets_col, cns_col, plrs_col, subs_col, pars_col, prs_col, teams_col, attrs_col, cids_col,
+        tcdb_ids_col, card_ids_col, furls_col, burls_col
     ):
         row_set_s = normalize_set_name(str(row_set_v or set_name or ""))
         cn = str(cn_v or "").strip().lstrip("#")
@@ -2923,7 +2996,9 @@ def _build_set_checklist_ram_index(set_df, set_name: str = "") -> dict[str, Any]
         tm_s = str(tm_v or "").strip()
         attr_s = str(attr_v or "").strip()
         pr_str = format_print_run(pr_v or "")
-        cid_norm = normalize_numeric_tcdb_cid(str(cid_v or "").strip())
+        cid_norm = extract_checklist_row_cid(
+            cid_v, tcdb_id=tid_v, card_id=card_id_v, front_url=furl_v, back_url=burl_v
+        )
 
         dk = (sub_s, par_s)
         cached_d = decomp_cache.get(dk)
@@ -2938,6 +3013,8 @@ def _build_set_checklist_ram_index(set_df, set_name: str = "") -> dict[str, Any]
         r_sub, eff_sub, is_base, root_key = cached_d
 
         cn_norm = norm(cn)
+        sub_ck = canonical_subset_key(eff_sub, row_set_s or set_name)
+        raw_sub_ck = canonical_subset_key(sub_s, row_set_s or set_name)
         if cn_norm:
             exact_rows_by_cn.setdefault(cn_norm, []).append({
                 "set": row_set_s,
@@ -2953,11 +3030,26 @@ def _build_set_checklist_ram_index(set_df, set_name: str = "") -> dict[str, Any]
                 "attributes": attr_s,
                 "tcdb_cid": cid_norm,
             })
+            has_row_by_key.add((cn_norm, sub_ck))
+            has_row_by_key.add((cn_norm, raw_sub_ck))
             if cid_norm:
-                sub_ck = canonical_subset_key(eff_sub, row_set_s or set_name)
                 cid_by_key.setdefault((cn_norm, sub_ck), cid_norm)
-                raw_sub_ck = canonical_subset_key(sub_s, row_set_s or set_name)
                 cid_by_key.setdefault((cn_norm, raw_sub_ck), cid_norm)
+                cid_rec = {
+                    "subset": eff_sub,
+                    "raw_subset": sub_s,
+                    "subset_canon": sub_ck,
+                    "raw_subset_canon": raw_sub_ck,
+                    "card_number": cn,
+                    "cnum_norm": cn_norm,
+                    "player": plr,
+                    "root_key": root_key,
+                    "cid": cid_norm,
+                }
+                row_by_cid.setdefault(cid_norm, cid_rec)
+                cids_by_subset.setdefault(sub_ck, []).append(cid_rec)
+                if raw_sub_ck != sub_ck:
+                    cids_by_subset.setdefault(raw_sub_ck, []).append(cid_rec)
 
         if root_key not in all_roots_options:
             all_roots_options[root_key] = (is_base, [])
@@ -3043,6 +3135,9 @@ def _build_set_checklist_ram_index(set_df, set_name: str = "") -> dict[str, Any]
         "exact_rows_by_cn": exact_rows_by_cn,
         "all_roots_options": all_roots_options,
         "cid_by_key": cid_by_key,
+        "has_row_by_key": has_row_by_key,
+        "row_by_cid": row_by_cid,
+        "cids_by_subset": cids_by_subset,
     }
 
 
@@ -3353,15 +3448,21 @@ def _scan_set_library_dir_cached(s_dir: Path) -> list[tuple[Path, dict[str, Any]
     return items
 
 
-def _is_prefix_tolerant_subset_match(disk_subset: str, target_subset: str, set_name: str) -> bool:
+def _is_prefix_tolerant_subset_match(
+    disk_subset: str,
+    target_subset: str,
+    set_name: str,
+    *,
+    disk_subset_bracket: str = "",
+) -> bool:
     if canonical_subset_key(disk_subset, set_name) == canonical_subset_key(target_subset, set_name):
         return True
-    d_norm = norm(disk_subset or "")
-    t_norm = norm(target_subset or "")
-    if len(d_norm) >= 8 and len(t_norm) >= 8:
-        if t_norm.startswith(d_norm) or d_norm.startswith(t_norm):
-            return True
-    return False
+    raw_br = str(disk_subset_bracket or disk_subset or "").strip()
+    if len(raw_br) < 40:
+        return False
+    from Core.scope_filters import subset_matches_truncated_prefix
+
+    return subset_matches_truncated_prefix(disk_subset, target_subset, set_name)
 
 
 def resolve_template_reference_paths_tolerant(
@@ -3373,11 +3474,14 @@ def resolve_template_reference_paths_tolerant(
     reference_templates_dir: Optional[Path] = None,
 ) -> dict[str, Any]:
     """
-    Resolves Front (`_F`) and Back (`_B`) Set Library reference images with:
-      1. Exact `Core.database.resolve_template_reference_paths()` fast-path when both sides resolve.
-      2. `TCDB<cid>` exact match (e.g. `[TCDB33550909]`) regardless of truncated `[Subset]` on disk.
-      3. `(card_number + prefix-tolerant [Subset])` match so truncated disk names like
-         `[1991_Topps_Baseball_35th_Anniversary_(Seri]` resolve cleanly.
+    `TCDB<CID>`-First Exact Parallel Image Resolver:
+      1. Exact `TCDB<CID>` match (`match_type="exact_cid"`, `match_kind="exact_card"`).
+         If checklist row has a `CID` and `[TCDB<CID>]` is NOT on disk -> STOP exact matching
+         (never falling through to 42-char `[Subset]` prefix collisions!).
+      2. Exact non-truncated filename match (only when checklist row lacks a `CID`), requiring
+         100% exact normalized `[Subset]` equality when `len(subset_bracket) < 40`.
+      3. Honest sibling parallel sample (`match_type="parallel_sample"`, `match_kind="subset_exemplar"`)
+         verified by sibling `CID`, with `base_front_url` / `base_back_url` attached separately.
     """
     empty_res: dict[str, Any] = {
         "front_rel": "",
@@ -3385,88 +3489,61 @@ def resolve_template_reference_paths_tolerant(
         "front_abs": "",
         "back_abs": "",
         "match_kind": "none",
+        "match_type": "none",
+        "exact_card_match": False,
+        "sample_label": "",
         "cid_tag": "",
+        "base_front_url": "",
+        "base_back_url": "",
     }
     set_clean = normalize_set_name(set_name)
-    base_dir = reference_templates_dir or REFERENCE_TEMPLATES_DIR
-    if not set_clean or not base_dir.exists():
+    base_dir = _resolve_live_reference_templates_dir(reference_templates_dir)
+    if not set_clean or not base_dir.is_dir():
         return empty_res
 
-    base_res = empty_res
-    if reference_templates_dir is None:
-        base_res = dict(resolve_template_reference_paths(set_clean, subset_name, card_number) or empty_res)
-        if base_res.get("match_kind") == "exact_card" and base_res.get("front_abs") and base_res.get("back_abs"):
-            return base_res
+    s_dir = _resolve_set_library_subdir_cached(base_dir, set_clean)
+    if s_dir is None or not s_dir.is_dir():
+        return empty_res
 
-    s_dir = base_dir / sanitize_filename_part(set_clean)
-    if not s_dir.exists() or not s_dir.is_dir():
-        target_s_key = canonical_set_key(set_clean)
-        s_dir = next(
-            (
-                d for d in base_dir.iterdir()
-                if d.is_dir()
-                and d.name.lower() not in ("logs", "reports", ".verified_backups")
-                and canonical_set_key(d.name.replace("_", " ")) == target_s_key
-            ),
-            None,
-        )
-    if s_dir is None or not s_dir.exists():
-        return base_res
+    grouped = _get_grouped_set_library_index_cached(base_dir, s_dir)
+    if not grouped.get("entries"):
+        return empty_res
 
-    target_cid = normalize_numeric_tcdb_cid(tcdb_cid)
-    target_cnum_norm = norm(str(card_number or "").lstrip("#"))
-    target_sub = str(subset_name or "Base").strip() or "Base"
+    cid_idx = get_set_checklist_cid_index(set_clean)
+    resolved = _resolve_card_parallel_strict(
+        set_clean,
+        subset_name or "Base",
+        card_number or "",
+        grouped,
+        cid_idx,
+        explicit_cid=tcdb_cid,
+    )
 
-    cid_f: Optional[Path] = None
-    cid_b: Optional[Path] = None
-    cid_tag_found = ""
+    f_rel = str(resolved.get("front_rel") or "")
+    b_rel = str(resolved.get("back_rel") or "")
+    f_abs = str((base_dir / f_rel)) if f_rel else ""
+    b_abs = str((base_dir / b_rel)) if b_rel else ""
+    m_type = str(resolved.get("match_type") or "none")
+    if resolved.get("exact_card_match"):
+        m_kind = "exact_card"
+    elif m_type == "parallel_sample" and (f_rel or b_rel):
+        m_kind = "subset_exemplar"
+    else:
+        m_kind = "none"
 
-    pref_f: Optional[Path] = None
-    pref_b: Optional[Path] = None
-    pref_cid = ""
-
-    for img_p, parsed in _scan_set_library_dir_cached(s_dir):
-        side_c = parsed["side"]
-        id_tag = parsed["id_tag"]
-        p_cid = parsed.get("cid") or ""
-
-        if target_cid and p_cid == target_cid:
-            if side_c == "F" and cid_f is None:
-                cid_f = img_p
-                cid_tag_found = id_tag
-            elif side_c == "B" and cid_b is None:
-                cid_b = img_p
-                if not cid_tag_found:
-                    cid_tag_found = id_tag
-            if cid_f is not None and cid_b is not None:
-                break
-            continue
-
-        if target_cnum_norm and norm(parsed["card_number"]) == target_cnum_norm:
-            if _is_prefix_tolerant_subset_match(parsed["subset"], target_sub, set_clean):
-                if side_c == "F" and pref_f is None:
-                    pref_f = img_p
-                    pref_cid = id_tag
-                elif side_c == "B" and pref_b is None:
-                    pref_b = img_p
-                    if not pref_cid:
-                        pref_cid = id_tag
-
-    chosen_f = cid_f or pref_f
-    chosen_b = cid_b or pref_b
-    chosen_cid = cid_tag_found or pref_cid
-
-    if chosen_f is not None or chosen_b is not None:
-        return {
-            "front_rel": chosen_f.relative_to(base_dir).as_posix() if chosen_f else base_res.get("front_rel", ""),
-            "back_rel": chosen_b.relative_to(base_dir).as_posix() if chosen_b else base_res.get("back_rel", ""),
-            "front_abs": str(chosen_f) if chosen_f else base_res.get("front_abs", ""),
-            "back_abs": str(chosen_b) if chosen_b else base_res.get("back_abs", ""),
-            "match_kind": "exact_card",
-            "cid_tag": chosen_cid or base_res.get("cid_tag", ""),
-        }
-
-    return base_res
+    return {
+        "front_rel": f_rel,
+        "back_rel": b_rel,
+        "front_abs": f_abs,
+        "back_abs": b_abs,
+        "match_kind": m_kind,
+        "match_type": m_type,
+        "exact_card_match": bool(resolved.get("exact_card_match")),
+        "sample_label": str(resolved.get("sample_label") or ""),
+        "cid_tag": str(resolved.get("cid_tag") or ""),
+        "base_front_url": str(resolved.get("base_front_url") or ""),
+        "base_back_url": str(resolved.get("base_back_url") or ""),
+    }
 
 
 def _load_existing_batch_side_pil(
@@ -5850,6 +5927,9 @@ def _resolve_live_reference_templates_dir(explicit_dir: Optional[Path | str] = N
 def _parse_set_library_filename_any(fname: str) -> Optional[dict[str, Any]]:
     parsed = parse_unified_card_filename(fname)
     if parsed:
+        if "subset_bracket" not in parsed:
+            m_br = re.search(r"_\[([^\]]+)\]_", fname)
+            parsed["subset_bracket"] = m_br.group(1) if m_br else str(parsed.get("subset") or "")
         return parsed
     m = _LEGACY_TEMPLATE_FILENAME_RE.match(fname)
     if not m:
@@ -5860,14 +5940,390 @@ def _parse_set_library_filename_any(fname: str) -> Optional[dict[str, Any]]:
     return {
         "set": s_raw.replace("_", " ").strip(),
         "subset": sub_raw.replace("_", " ").strip() or "Base",
+        "subset_bracket": sub_raw,
         "card_number": cn_raw.lstrip("#").strip(),
         "player": p_raw.replace("_", " ").strip(),
         "id_tag": id_s,
         "is_template": is_tmpl,
-        "cid": normalize_numeric_tcdb_cid(id_s) if is_tmpl else "",
+        "cid": clean_valid_tcdb_cid(id_s) if is_tmpl else "",
         "sku": "" if is_tmpl else id_s,
         "side": side_raw.upper(),
     }
+
+
+def _resolve_live_checklist_sources(
+    checklist_path: Optional[Path | str] = None,
+    set_checklists_dir: Optional[Path | str] = None,
+) -> tuple[Path, Path]:
+    """Resolves live `Master_Checklist.csv` and `Set_Checklists/` respecting `%TEMP%` test overrides."""
+    import sys as _sys
+    import Core.config as _cfg_rt
+
+    init_base = Path(getattr(_cfg_rt, "_INITIAL_BASE_DIR", _cfg_rt.BASE_DIR))
+    orig_chk = init_base / "Data" / "Master_Checklist.csv"
+    orig_sdir = init_base / "Data" / "Set_Checklists"
+
+    if set_checklists_dir is not None:
+        eff_sdir = Path(set_checklists_dir)
+    else:
+        cfg_sdir = Path(getattr(_cfg_rt, "SET_CHECKLISTS_DIR", orig_sdir))
+        if cfg_sdir != orig_sdir:
+            eff_sdir = cfg_sdir
+        else:
+            hub_mod = _sys.modules.get("launch_tabulas_hub")
+            hub_sdir = getattr(hub_mod, "SET_CHECKLISTS_DIR", None) if hub_mod is not None else None
+            if hub_sdir is not None and Path(hub_sdir) != orig_sdir:
+                eff_sdir = Path(hub_sdir)
+            else:
+                live_b = _cfg_rt.get_live_base_dir()
+                eff_sdir = (live_b / "Data" / "Set_Checklists") if live_b != init_base else cfg_sdir
+
+    if checklist_path is not None:
+        eff_chk = Path(checklist_path)
+    else:
+        cfg_chk = Path(getattr(_cfg_rt, "CHECKLIST_PATH", orig_chk))
+        if cfg_chk != orig_chk:
+            eff_chk = cfg_chk
+        else:
+            hub_mod = _sys.modules.get("launch_tabulas_hub")
+            hub_chk = getattr(hub_mod, "CHECKLIST_PATH", None) if hub_mod is not None else None
+            if hub_chk is not None and Path(hub_chk) != orig_chk:
+                eff_chk = Path(hub_chk)
+            else:
+                live_b = _cfg_rt.get_live_base_dir()
+                eff_chk = (live_b / "Data" / "Master_Checklist.csv") if live_b != init_base else cfg_chk
+
+    return eff_chk, eff_sdir
+
+
+def _empty_set_checklist_cid_index(set_clean: str = "") -> dict[str, Any]:
+    return {
+        "empty": True,
+        "set_name": set_clean,
+        "subsets": [],
+        "subsets_by_cnum": {},
+        "cid_by_sub_cnum": {},
+        "has_row_sub_cnum": set(),
+        "row_by_cid": {},
+        "cids_by_subset": {},
+        "canon_to_display": {},
+        "root_by_sub_cnum": {},
+    }
+
+
+def _build_cid_index_from_raw_rows(
+    set_clean: str,
+    raw_rows: list[dict[str, str]],
+) -> dict[str, Any]:
+    if not raw_rows:
+        return _empty_set_checklist_cid_index(set_clean)
+
+    # First pass: collect plain non-parallel insert titles as known_roots
+    known_roots: set[str] = set()
+    for r in raw_rows:
+        sub_s = str(r.get("subset") or "Base").strip() or "Base"
+        par_s = str(r.get("parallel") or "").strip()
+        pr_s = str(r.get("print_run") or "").strip()
+        if sub_s.lower() not in ("base", "base set") and not par_s and not pr_s:
+            r0, p0, is_b0 = decompose_checklist_subset_and_parallel(sub_s, "")
+            if not is_b0 and not p0 and r0:
+                known_roots.add(r0)
+
+    subsets_order: list[str] = []
+    subsets_seen: set[str] = set()
+    subsets_by_cnum: dict[str, list[str]] = {}
+    subsets_by_cnum_seen: dict[str, set[str]] = {}
+    cid_by_sub_cnum: dict[tuple[str, str], str] = {}
+    has_row_sub_cnum: set[tuple[str, str]] = set()
+    row_by_cid: dict[str, dict[str, str]] = {}
+    cids_by_subset: dict[str, list[dict[str, str]]] = {}
+    canon_to_display: dict[str, str] = {}
+    root_by_sub_cnum: dict[tuple[str, str], str] = {}
+    decomp_cache: dict[tuple[str, str], tuple[str, str, bool, str]] = {}
+
+    for r in raw_rows:
+        row_set = normalize_set_name(str(r.get("set") or set_clean)) or set_clean
+        cn = str(r.get("card_number") or "").strip().lstrip("#")
+        cn_norm = norm(cn)
+        sub_s = str(r.get("subset") or "Base").strip() or "Base"
+        par_s = str(r.get("parallel") or "").strip()
+        plr = str(r.get("player") or "").strip()
+        cid_norm = clean_valid_tcdb_cid(r.get("cid") or "")
+
+        dk = (sub_s, par_s)
+        cached_d = decomp_cache.get(dk)
+        if cached_d is None:
+            r_sub, _p_qual, is_base = decompose_checklist_subset_and_parallel(
+                sub_s, par_s, known_insert_roots=known_roots
+            )
+            eff_sub = _effective_subset_name(sub_s, par_s, r_sub, is_base)
+            root_key = "Base" if is_base else r_sub
+            cached_d = (r_sub, eff_sub, is_base, root_key)
+            decomp_cache[dk] = cached_d
+        _r_sub, eff_sub, _is_base, root_key = cached_d
+
+        eff_canon = canonical_subset_key(eff_sub, row_set)
+        raw_canon = canonical_subset_key(sub_s, row_set)
+
+        if eff_sub and eff_sub not in subsets_seen:
+            subsets_seen.add(eff_sub)
+            subsets_order.append(eff_sub)
+        if eff_canon and eff_canon not in canon_to_display:
+            canon_to_display[eff_canon] = eff_sub
+        if raw_canon and raw_canon not in canon_to_display:
+            canon_to_display[raw_canon] = sub_s
+
+        if cn_norm:
+            cn_seen = subsets_by_cnum_seen.setdefault(cn_norm, set())
+            if eff_sub not in cn_seen:
+                cn_seen.add(eff_sub)
+                subsets_by_cnum.setdefault(cn_norm, []).append(eff_sub)
+            has_row_sub_cnum.add((eff_canon, cn_norm))
+            has_row_sub_cnum.add((raw_canon, cn_norm))
+            root_by_sub_cnum.setdefault((eff_canon, cn_norm), root_key)
+            root_by_sub_cnum.setdefault((raw_canon, cn_norm), root_key)
+            if cid_norm:
+                cid_by_sub_cnum.setdefault((eff_canon, cn_norm), cid_norm)
+                cid_by_sub_cnum.setdefault((raw_canon, cn_norm), cid_norm)
+                rec = {
+                    "subset": eff_sub,
+                    "raw_subset": sub_s,
+                    "subset_canon": eff_canon,
+                    "raw_subset_canon": raw_canon,
+                    "card_number": cn,
+                    "cnum_norm": cn_norm,
+                    "player": plr,
+                    "root_key": root_key,
+                    "cid": cid_norm,
+                }
+                row_by_cid.setdefault(cid_norm, rec)
+                cids_by_subset.setdefault(eff_canon, []).append(rec)
+                if raw_canon != eff_canon:
+                    cids_by_subset.setdefault(raw_canon, []).append(rec)
+
+    return {
+        "empty": False,
+        "set_name": set_clean,
+        "subsets": subsets_order,
+        "subsets_by_cnum": subsets_by_cnum,
+        "cid_by_sub_cnum": cid_by_sub_cnum,
+        "has_row_sub_cnum": has_row_sub_cnum,
+        "row_by_cid": row_by_cid,
+        "cids_by_subset": cids_by_subset,
+        "canon_to_display": canon_to_display,
+        "root_by_sub_cnum": root_by_sub_cnum,
+    }
+
+
+def _find_set_checklist_csv(set_checklists_dir: Path, set_clean: str) -> Optional[Path]:
+    if not set_checklists_dir.is_dir():
+        return None
+    direct_san = sanitize_filename_part(set_clean)
+    for nm in (f"{direct_san}.csv", f"{set_clean}.csv"):
+        if nm and nm != ".csv":
+            cand = set_checklists_dir / nm
+            if cand.is_file():
+                return cand
+    target_s_key = canonical_set_key(set_clean)
+    try:
+        with os.scandir(set_checklists_dir) as it:
+            for ent in it:
+                if ent.is_file() and ent.name.lower().endswith(".csv"):
+                    stem = os.path.splitext(ent.name)[0]
+                    if canonical_set_key(stem.replace("_", " ")) == target_s_key:
+                        return Path(ent.path)
+    except OSError:
+        return None
+    return None
+
+
+def get_set_checklist_cid_index(
+    set_name: str,
+    *,
+    checklist_path: Optional[Path | str] = None,
+    set_checklists_dir: Optional[Path | str] = None,
+) -> dict[str, Any]:
+    """
+    Fast `<5ms` mtime-cached per-set checklist CID lookup map:
+      - `cid_by_sub_cnum`: `(subset_canon, cnum_norm) -> cid`
+      - `row_by_cid`: `cid -> {subset, subset_canon, card_number, cnum_norm, player, root_key}`
+      - `cids_by_subset`: `subset_canon -> list[sibling rows with CIDs]`
+      - `subsets` & `subsets_by_cnum`
+    Reads `Set_Checklists/<Set>.csv` first, then `Master_Checklist.csv` / `catalog_mmap`.
+    """
+    set_clean = normalize_set_name(str(set_name or "").strip())
+    if not set_clean or set_clean == "Unknown Set":
+        return _empty_set_checklist_cid_index("")
+    target_s_key = canonical_set_key(set_clean)
+
+    eff_chk, eff_sdir = _resolve_live_checklist_sources(checklist_path, set_checklists_dir)
+
+    # 1. Per-set CSV under Set_Checklists/ (fastest, <3ms)
+    set_csv = _find_set_checklist_csv(eff_sdir, set_clean)
+    if set_csv is not None and set_csv.is_file():
+        try:
+            st = set_csv.stat()
+            ck = (target_s_key, os.path.normcase(str(set_csv.resolve())), int(st.st_mtime_ns), int(st.st_size))
+        except OSError:
+            ck = None
+        if ck is not None:
+            with _SET_CHECKLIST_CID_LOCK:
+                hit = _SET_CHECKLIST_CID_CACHE.get(ck)
+                if hit is not None:
+                    return hit
+            rows_parsed: list[dict[str, str]] = []
+            try:
+                with open(set_csv, "r", encoding="utf-8-sig", errors="replace", newline="") as f:
+                    for row in csv.DictReader(f):
+                        if not isinstance(row, dict):
+                            continue
+                        cn_v = str(row.get("Card Number") or row.get("Card_Number") or "").strip().lstrip("#")
+                        if not cn_v:
+                            continue
+                        rows_parsed.append(
+                            {
+                                "set": str(row.get("Set") or set_clean),
+                                "subset": str(row.get("Subset") or row.get("Subset_Parallel") or "Base"),
+                                "parallel": str(row.get("Parallel") or ""),
+                                "print_run": str(row.get("Print Run") or row.get("Print_Run") or ""),
+                                "card_number": cn_v,
+                                "player": str(row.get("Player") or ""),
+                                "cid": extract_checklist_row_cid(row),
+                            }
+                        )
+            except Exception:
+                rows_parsed = []
+            built = _build_cid_index_from_raw_rows(set_clean, rows_parsed)
+            with _SET_CHECKLIST_CID_LOCK:
+                stale = [k for k in _SET_CHECKLIST_CID_CACHE if k[0] == target_s_key and k[1] == ck[1] and k != ck]
+                for sk_d in stale:
+                    _SET_CHECKLIST_CID_CACHE.pop(sk_d, None)
+                if len(_SET_CHECKLIST_CID_CACHE) > 256:
+                    _SET_CHECKLIST_CID_CACHE.clear()
+                _SET_CHECKLIST_CID_CACHE[ck] = built
+            return built
+
+    # 2. Master_Checklist.csv (mtime-cached partitioned by set_key)
+    if eff_chk.is_file():
+        try:
+            st_m = eff_chk.stat()
+            m_ck = (os.path.normcase(str(eff_chk.resolve())), int(st_m.st_mtime_ns), int(st_m.st_size))
+        except OSError:
+            m_ck = None
+        if m_ck is not None:
+            with _SET_CHECKLIST_CID_LOCK:
+                master_map = _MASTER_CHECKLIST_CID_FILE_CACHE.get(m_ck)
+                if master_map is not None and target_s_key in master_map:
+                    return master_map[target_s_key]
+
+            # Fast path via active CatalogReader if already mounted and matching this checklist file
+            rows_from_cat: Optional[list[dict[str, str]]] = None
+            try:
+                from Core.catalog_mmap import get_active_catalog_reader
+
+                reader = get_active_catalog_reader(auto_build=False)
+                if reader is not None:
+                    fp_chk = (getattr(reader, "meta", {}) or {}).get("fingerprint", {}).get("checklist", {})
+                    if (
+                        int(fp_chk.get("mtime_ns") or -1) == m_ck[1]
+                        and int(fp_chk.get("size") or -1) == m_ck[2]
+                    ):
+                        c_rows = reader.get_set_cid_rows(set_clean)
+                        rows_from_cat = [
+                            {
+                                "set": set_clean,
+                                "subset": cr["subset"],
+                                "parallel": "",
+                                "print_run": "",
+                                "card_number": cr["card_number"],
+                                "player": cr["player"],
+                                "cid": cr["tcdb_cid"],
+                            }
+                            for cr in c_rows
+                        ]
+            except Exception:
+                rows_from_cat = None
+
+            if rows_from_cat is not None:
+                built_cat = _build_cid_index_from_raw_rows(set_clean, rows_from_cat)
+                with _SET_CHECKLIST_CID_LOCK:
+                    mm = _MASTER_CHECKLIST_CID_FILE_CACHE.setdefault(m_ck, {})
+                    mm[target_s_key] = built_cat
+                return built_cat
+
+            # Single-pass partition scan of Master_Checklist.csv (cached by file mtime+size)
+            rows_by_skey: dict[str, list[dict[str, str]]] = {}
+            set_name_by_skey: dict[str, str] = {}
+            try:
+                with open(eff_chk, "r", encoding="utf-8-sig", errors="replace", newline="") as f:
+                    for row in csv.DictReader(f):
+                        if not isinstance(row, dict):
+                            continue
+                        s_v = normalize_set_name(str(row.get("Set") or "").strip())
+                        cn_v = str(row.get("Card Number") or row.get("Card_Number") or "").strip().lstrip("#")
+                        if not s_v or not cn_v:
+                            continue
+                        sk_r = canonical_set_key(s_v)
+                        if sk_r not in set_name_by_skey:
+                            set_name_by_skey[sk_r] = s_v
+                        rows_by_skey.setdefault(sk_r, []).append(
+                            {
+                                "set": s_v,
+                                "subset": str(row.get("Subset") or row.get("Subset_Parallel") or "Base"),
+                                "parallel": str(row.get("Parallel") or ""),
+                                "print_run": str(row.get("Print Run") or row.get("Print_Run") or ""),
+                                "card_number": cn_v,
+                                "player": str(row.get("Player") or ""),
+                                "cid": extract_checklist_row_cid(row),
+                            }
+                        )
+            except Exception:
+                rows_by_skey = {}
+
+            built_partition: dict[str, dict[str, Any]] = {
+                sk_r: _build_cid_index_from_raw_rows(set_name_by_skey.get(sk_r, set_clean), r_list)
+                for sk_r, r_list in rows_by_skey.items()
+            }
+            with _SET_CHECKLIST_CID_LOCK:
+                stale_m = [k for k in _MASTER_CHECKLIST_CID_FILE_CACHE if k[0] == m_ck[0] and k != m_ck]
+                for sm_k in stale_m:
+                    _MASTER_CHECKLIST_CID_FILE_CACHE.pop(sm_k, None)
+                if len(_MASTER_CHECKLIST_CID_FILE_CACHE) > 8:
+                    _MASTER_CHECKLIST_CID_FILE_CACHE.clear()
+                _MASTER_CHECKLIST_CID_FILE_CACHE[m_ck] = built_partition
+            return built_partition.get(target_s_key) or _empty_set_checklist_cid_index(set_clean)
+
+    # 3. Fallback: inspect pre-populated `_CHECKLIST_RAM_INDEX_CACHE` safely
+    with _CHECKLIST_RAM_INDEX_LOCK:
+        items_snap = list(_CHECKLIST_RAM_INDEX_CACHE.items())
+    target_low = set_clean.lower()
+    for ck_key, ram_val in items_snap:
+        ck_raw = ck_key[0] if (isinstance(ck_key, tuple) and len(ck_key) >= 1) else str(ck_key)
+        ck_norm = str(ck_raw or "").strip().lower()
+        if ck_norm.startswith("set::"):
+            ck_norm = ck_norm[5:].strip()
+        if ck_norm != target_low and canonical_set_key(ck_norm) != target_s_key:
+            continue
+        ram_dict = _extract_ram_index_dict_safe(ram_val)
+        if isinstance(ram_dict, dict) and ram_dict.get("row_by_cid"):
+            cid_by_sub_cnum_r: dict[tuple[str, str], str] = {}
+            for (cn_k, sub_ck), cid_v in (ram_dict.get("cid_by_key") or {}).items():
+                cid_by_sub_cnum_r[(sub_ck, cn_k)] = cid_v
+            has_row_r = {(sub_ck, cn_k) for (cn_k, sub_ck) in (ram_dict.get("has_row_by_key") or set())}
+            return {
+                "empty": False,
+                "set_name": set_clean,
+                "subsets": list(ram_dict.get("subsets_sorted") or ram_dict.get("subsets") or []),
+                "subsets_by_cnum": {},
+                "cid_by_sub_cnum": cid_by_sub_cnum_r,
+                "has_row_sub_cnum": has_row_r,
+                "row_by_cid": dict(ram_dict.get("row_by_cid") or {}),
+                "cids_by_subset": dict(ram_dict.get("cids_by_subset") or {}),
+                "canon_to_display": {},
+                "root_by_sub_cnum": {},
+            }
+
+    return _empty_set_checklist_cid_index(set_clean)
 
 
 def _resolve_set_library_subdir_cached(base_dir: Path, set_clean: str) -> Optional[Path]:
@@ -5952,14 +6408,19 @@ def _index_set_library_folder_for_preview(base_dir: Path, s_dir: Path) -> list[d
                     b_size = 0
                     f_mtime = 0
                 cnum_s = str(parsed.get("card_number") or "").lstrip("#").strip()
+                cid_clean = clean_valid_tcdb_cid(parsed.get("cid") or "")
                 entries.append(
                     {
                         "abs_path": ent.path,
                         "rel_posix": f"{rel_prefix}/{fname}" if rel_prefix and rel_prefix != "." else fname,
                         "name": fname,
                         "subset": str(parsed.get("subset") or "Base"),
+                        "subset_bracket": str(parsed.get("subset_bracket") or parsed.get("subset") or ""),
                         "card_number": cnum_s,
                         "cnum_norm": norm(cnum_s),
+                        "player": str(parsed.get("player") or "").strip(),
+                        "id_tag": str(parsed.get("id_tag") or ""),
+                        "cid": cid_clean,
                         "side": side_c,
                         "byte_size": b_size,
                         "mtime_ns": f_mtime,
@@ -6000,125 +6461,6 @@ def _get_cached_image_pixel_area(abs_path: str, mtime_ns: int, byte_size: int) -
     return area
 
 
-def resolve_parallel_preview(
-    set_name: str,
-    card_number: str = "",
-    subset_parallel: str = "Base",
-    *,
-    reference_templates_dir: Optional[Path | str] = None,
-) -> dict[str, Any]:
-    """
-    `GET /api/templates/parallel-preview`:
-      - `<5ms` mtime-cached Set Library directory/file index (ZERO `rglob`!).
-      - Matches exact `(Set, Subset_Parallel, Card_Number)` `_F`/`_B` first (prefix-tolerant on
-        42-char truncated `[Subset]` filenames via `subset_matches_truncated_prefix`).
-      - Falls back to the highest-resolution (largest pixel area / byte size) downloaded sibling `_F`
-        image in the same `(Set, Subset_Parallel)` marked `exact_card_match=False`,
-        `sample_label="Set Parallel Sample (#<SiblingCardNum>)"`.
-    """
-    from Core.scope_filters import subset_matches_truncated_prefix
-
-    empty_out = {
-        "ok": True,
-        "found": False,
-        "exact_card_match": False,
-        "front_url": "",
-        "back_url": "",
-        "sample_label": "",
-    }
-    set_clean = normalize_set_name(str(set_name or "").strip())
-    if not set_clean:
-        return empty_out
-
-    base_dir = _resolve_live_reference_templates_dir(reference_templates_dir)
-    if not base_dir.is_dir():
-        return empty_out
-
-    s_dir = _resolve_set_library_subdir_cached(base_dir, set_clean)
-    if s_dir is None or not s_dir.is_dir():
-        return empty_out
-
-    entries = _index_set_library_folder_for_preview(base_dir, s_dir)
-    if not entries:
-        return empty_out
-
-    target_sub = str(subset_parallel or "Base").strip() or "Base"
-    target_cnum_norm = norm(str(card_number or "").strip().lstrip("#"))
-
-    exact_fronts: list[dict[str, Any]] = []
-    exact_backs: list[dict[str, Any]] = []
-    sibling_fronts: list[dict[str, Any]] = []
-    sibling_backs_by_cn: dict[str, list[dict[str, Any]]] = {}
-
-    for item in entries:
-        if not subset_matches_truncated_prefix(item["subset"], target_sub, set_clean):
-            continue
-        cn_n = item["cnum_norm"]
-        side_c = item["side"]
-        if target_cnum_norm and cn_n == target_cnum_norm:
-            if side_c == "F":
-                exact_fronts.append(item)
-            elif side_c == "B":
-                exact_backs.append(item)
-        else:
-            if side_c == "F":
-                sibling_fronts.append(item)
-            elif side_c == "B" and cn_n:
-                sibling_backs_by_cn.setdefault(cn_n, []).append(item)
-
-    def _rank_key(it: dict[str, Any], *, check_pixels: bool) -> tuple[int, int]:
-        px = (
-            _get_cached_image_pixel_area(it["abs_path"], it["mtime_ns"], it["byte_size"])
-            if check_pixels
-            else 0
-        )
-        return (px, int(it["byte_size"]))
-
-    def _to_template_url(rel_posix: str) -> str:
-        if not rel_posix:
-            return ""
-        return "/static/templates/" + _url_quote(rel_posix, safe="/")
-
-    if exact_fronts:
-        use_px = len(exact_fronts) > 1
-        best_f = max(exact_fronts, key=lambda it: _rank_key(it, check_pixels=use_px))
-        best_b = (
-            max(exact_backs, key=lambda it: _rank_key(it, check_pixels=(len(exact_backs) > 1)))
-            if exact_backs
-            else None
-        )
-        return {
-            "ok": True,
-            "found": True,
-            "exact_card_match": True,
-            "front_url": _to_template_url(best_f["rel_posix"]),
-            "back_url": _to_template_url(best_b["rel_posix"]) if best_b is not None else "",
-            "sample_label": "Exact Card Ref",
-        }
-
-    if sibling_fronts:
-        use_px_sib = len(sibling_fronts) > 1
-        best_sib_f = max(sibling_fronts, key=lambda it: _rank_key(it, check_pixels=use_px_sib))
-        sib_cn_norm = best_sib_f["cnum_norm"]
-        sib_backs = sibling_backs_by_cn.get(sib_cn_norm) or []
-        best_sib_b = (
-            max(sib_backs, key=lambda it: _rank_key(it, check_pixels=(len(sib_backs) > 1)))
-            if sib_backs
-            else None
-        )
-        sib_label_num = str(best_sib_f.get("card_number") or "").lstrip("#").strip() or "?"
-        return {
-            "ok": True,
-            "found": True,
-            "exact_card_match": False,
-            "front_url": _to_template_url(best_sib_f["rel_posix"]),
-            "back_url": _to_template_url(best_sib_b["rel_posix"]) if best_sib_b is not None else "",
-            "sample_label": f"Set Parallel Sample (#{sib_label_num})",
-        }
-
-    return empty_out
-
-
 def _to_static_template_url(rel_posix: str) -> str:
     if not rel_posix:
         return ""
@@ -6128,14 +6470,23 @@ def _to_static_template_url(rel_posix: str) -> str:
 def _get_grouped_set_library_index_cached(base_dir: Path, s_dir: Path) -> dict[str, Any]:
     """
     `<0.5ms` mtime-cached grouped Set Library index for `s_dir`:
+      - `by_cid`: `cid -> {"F": best_f_entry, "B": best_b_entry}` (FIRST priority!)
       - `by_cnum`: `cnum_norm -> list[entry]`
-      - `best_sibling_by_subset`: `subset -> {front_url, back_url, front_rel, back_rel, exact_card_match, sample_label}`
-      - `rel_set`: `set[rel_posix]` for instant verification of `Matched_Template_Front`/`Back`
+      - `by_rel`: `rel_posix -> entry`
+      - `rel_set`: `set[rel_posix]`
     """
     try:
         mt_ns = int(s_dir.stat().st_mtime_ns)
     except OSError:
-        return {"entries": [], "by_cnum": {}, "best_sibling_by_subset": {}, "distinct_subsets": [], "rel_set": set()}
+        return {
+            "entries": [],
+            "by_cid": {},
+            "by_cnum": {},
+            "by_rel": {},
+            "best_sibling_by_subset": {},
+            "distinct_subsets": [],
+            "rel_set": set(),
+        }
 
     ck = (os.path.normcase(str(s_dir.resolve())), mt_ns)
     with _SET_LIB_PARALLEL_IDX_LOCK:
@@ -6144,22 +6495,33 @@ def _get_grouped_set_library_index_cached(base_dir: Path, s_dir: Path) -> dict[s
             return hit
 
     entries = _index_set_library_folder_for_preview(base_dir, s_dir)
+    by_cid: dict[str, dict[str, dict[str, Any]]] = {}
     by_cnum: dict[str, list[dict[str, Any]]] = {}
+    by_rel: dict[str, dict[str, Any]] = {}
     fronts_by_sub: dict[str, dict[str, Any]] = {}
     backs_by_sub_cn: dict[tuple[str, str], dict[str, Any]] = {}
     rel_set: set[str] = set()
 
     for it in entries:
-        rel_set.add(it["rel_posix"])
+        rel_p = it["rel_posix"]
+        rel_set.add(rel_p)
+        by_rel[rel_p] = it
+        cid_c = str(it.get("cid") or "")
+        side_c = it["side"]
+        if cid_c:
+            pair = by_cid.setdefault(cid_c, {})
+            prev_c = pair.get(side_c)
+            if prev_c is None or int(it["byte_size"]) > int(prev_c["byte_size"]):
+                pair[side_c] = it
         cn_n = it["cnum_norm"]
         sub_s = it["subset"]
         if cn_n:
             by_cnum.setdefault(cn_n, []).append(it)
-        if it["side"] == "F":
+        if side_c == "F":
             cur_best = fronts_by_sub.get(sub_s)
             if cur_best is None or int(it["byte_size"]) > int(cur_best["byte_size"]):
                 fronts_by_sub[sub_s] = it
-        elif it["side"] == "B" and cn_n:
+        elif side_c == "B" and cn_n:
             bk = (sub_s, cn_n)
             cur_b = backs_by_sub_cn.get(bk)
             if cur_b is None or int(it["byte_size"]) > int(cur_b["byte_size"]):
@@ -6169,18 +6531,24 @@ def _get_grouped_set_library_index_cached(base_dir: Path, s_dir: Path) -> dict[s
     for sub_s, best_f in fronts_by_sub.items():
         sib_b = backs_by_sub_cn.get((sub_s, best_f["cnum_norm"]))
         sib_num = str(best_f.get("card_number") or "").lstrip("#").strip() or "?"
+        sib_plr = str(best_f.get("player") or "").strip()
         best_sibling_by_subset[sub_s] = {
             "front_url": _to_static_template_url(best_f["rel_posix"]),
             "back_url": _to_static_template_url(sib_b["rel_posix"]) if sib_b is not None else "",
             "front_rel": best_f["rel_posix"],
             "back_rel": sib_b["rel_posix"] if sib_b is not None else "",
             "exact_card_match": False,
-            "sample_label": f"Set Parallel Sample (#{sib_num})",
+            "match_type": "parallel_sample",
+            "sample_card_number": sib_num,
+            "sample_player": sib_plr,
+            "sample_label": f"Parallel Sample (#{sib_num} {sib_plr})".strip() if sib_plr else f"Parallel Sample (#{sib_num})",
         }
 
     grouped = {
         "entries": entries,
+        "by_cid": by_cid,
         "by_cnum": by_cnum,
+        "by_rel": by_rel,
         "best_sibling_by_subset": best_sibling_by_subset,
         "distinct_subsets": sorted(fronts_by_sub.keys()),
         "rel_set": rel_set,
@@ -6195,6 +6563,393 @@ def _get_grouped_set_library_index_cached(base_dir: Path, s_dir: Path) -> dict[s
     return grouped
 
 
+def _entry_belongs_to_other_subset_by_cid(
+    entry: dict[str, Any],
+    wanted_sub_canon: str,
+    cid_idx: dict[str, Any],
+) -> bool:
+    ent_cid = str(entry.get("cid") or "")
+    if not ent_cid:
+        return False
+    row_info = (cid_idx.get("row_by_cid") or {}).get(ent_cid)
+    if not row_info:
+        return False
+    return (
+        row_info.get("subset_canon") != wanted_sub_canon
+        and row_info.get("raw_subset_canon") != wanted_sub_canon
+    )
+
+
+def _non_cid_filename_subset_matches(
+    entry: dict[str, Any],
+    wanted_sub: str,
+    wanted_sub_canon: str,
+    set_clean: str,
+    cid_idx: dict[str, Any],
+) -> bool:
+    """
+    Strict filename `[Subset]` matcher (only used when the checklist row lacks a `CID`):
+      - Rejects any file whose `[TCDB<CID>]` maps in checklist `row_by_cid` to a DIFFERENT subset.
+      - When `len(subset_bracket) < 40`, requires 100% exact canonical `[Subset]` equality
+        (so `"Holiday"` NEVER matches `"Holiday_Polka_Dots"`, `"Holo_Foil"` NEVER matches
+        `"Pink_Holo_Foil"`, and `"Dugout_Peeks"` NEVER matches `"Dugout_Peeks_Gold"`).
+      - Only allows 42-char prefix matching when `len(subset_bracket) >= 40`.
+    """
+    if _entry_belongs_to_other_subset_by_cid(entry, wanted_sub_canon, cid_idx):
+        return False
+    if canonical_subset_key(entry.get("subset") or "Base", set_clean) == wanted_sub_canon:
+        return True
+    raw_br = str(entry.get("subset_bracket") or entry.get("subset") or "")
+    if len(raw_br) < 40:
+        return False
+    from Core.scope_filters import subset_matches_truncated_prefix
+
+    return subset_matches_truncated_prefix(entry.get("subset") or "", wanted_sub, set_clean)
+
+
+def _resolve_base_subset_name_for_card(
+    set_clean: str,
+    target_sub_clean: str,
+    target_sub_canon: str,
+    target_cnum_norm: str,
+    cid_idx: dict[str, Any],
+    grouped: dict[str, Any],
+) -> str:
+    """Finds the Base (or Insert Design-Family Root) subset name for `(set_clean, card_number)`."""
+    if not target_cnum_norm:
+        return "Base"
+
+    # 1. Explicit "Base" row for this card number in checklist
+    if ("BASE", target_cnum_norm) in (cid_idx.get("has_row_sub_cnum") or set()):
+        return "Base"
+
+    # 2. Insert family root from checklist decomposition
+    root_k = (cid_idx.get("root_by_sub_cnum") or {}).get((target_sub_canon, target_cnum_norm), "")
+    if root_k and canonical_subset_key(root_k, set_clean) != target_sub_canon:
+        r_canon = canonical_subset_key(root_k, set_clean)
+        if (r_canon, target_cnum_norm) in (cid_idx.get("has_row_sub_cnum") or set()):
+            return root_k
+
+    # 3. Longest word-boundary prefix subset belonging to this same card number in checklist
+    #    (e.g. "1991 Topps Baseball 35th Anniversary All Stars" for "... All Stars All-Star Game" / "... Pink")
+    card_subs = (cid_idx.get("subsets_by_cnum") or {}).get(target_cnum_norm) or []
+    t_low = target_sub_clean.strip().lower()
+    best_pref = ""
+    for cand_s in card_subs:
+        c_low = str(cand_s or "").strip().lower()
+        if not c_low or c_low == t_low:
+            continue
+        if t_low.startswith(c_low + " ") or t_low.startswith(c_low + "-") or t_low.startswith(c_low + " - "):
+            if len(c_low) > len(best_pref):
+                best_pref = cand_s
+    if best_pref:
+        return best_pref
+
+    # 4. If no checklist loaded, check if disk has an exact non-truncated "Base" file for this card
+    for it in (grouped.get("by_cnum") or {}).get(target_cnum_norm) or []:
+        if canonical_subset_key(it.get("subset") or "Base", set_clean) == "BASE":
+            return "Base"
+
+    return "Base"
+
+
+def _resolve_exact_only_for_subset(
+    set_clean: str,
+    sub_name: str,
+    target_cnum_norm: str,
+    grouped: dict[str, Any],
+    cid_idx: dict[str, Any],
+    explicit_cid: str = "",
+) -> tuple[Optional[dict[str, Any]], Optional[dict[str, Any]], str, str]:
+    """
+    Resolves ONLY an exact card match (Rule 1: CID-first -> STOP if CID missing on disk;
+    Rule 2: exact non-truncated filename only when checklist row lacks a CID).
+    Returns `(best_f, best_b, match_type, resolved_cid)`.
+    """
+    sub_clean = str(sub_name or "Base").strip() or "Base"
+    sub_canon = canonical_subset_key(sub_clean, set_clean)
+    by_cid = grouped.get("by_cid") or {}
+
+    eff_cid = clean_valid_tcdb_cid(explicit_cid)
+    # Guard against stale caller CIDs belonging to a different subset (e.g. Base CID passed after dropdown switch)
+    if eff_cid:
+        r_info = (cid_idx.get("row_by_cid") or {}).get(eff_cid)
+        if r_info and r_info.get("subset_canon") != sub_canon and r_info.get("raw_subset_canon") != sub_canon:
+            eff_cid = ""
+
+    if not eff_cid and target_cnum_norm:
+        eff_cid = str((cid_idx.get("cid_by_sub_cnum") or {}).get((sub_canon, target_cnum_norm)) or "")
+
+    # Rule 1: Checklist row has a CID -> exact CID lookup ONLY; STOP if missing on disk!
+    if eff_cid:
+        pair = by_cid.get(eff_cid)
+        if pair and (pair.get("F") or pair.get("B")):
+            return pair.get("F"), pair.get("B"), "exact_cid", eff_cid
+        return None, None, "", eff_cid
+
+    # Rule 2: Checklist row lacks a CID -> strict non-truncated filename match
+    if not target_cnum_norm:
+        return None, None, "", ""
+
+    best_f = None
+    best_b = None
+    for it in (grouped.get("by_cnum") or {}).get(target_cnum_norm) or []:
+        if not _non_cid_filename_subset_matches(it, sub_clean, sub_canon, set_clean, cid_idx):
+            continue
+        if it["side"] == "F" and (best_f is None or int(it["byte_size"]) > int(best_f["byte_size"])):
+            best_f = it
+        elif it["side"] == "B" and (best_b is None or int(it["byte_size"]) > int(best_b["byte_size"])):
+            best_b = it
+
+    if best_f is not None or best_b is not None:
+        found_cid = str((best_f or best_b).get("cid") or "")
+        return best_f, best_b, "exact_filename", found_cid
+    return None, None, "", ""
+
+
+def _resolve_card_parallel_strict(
+    set_clean: str,
+    target_sub: str,
+    card_number: str,
+    grouped: dict[str, Any],
+    cid_idx: dict[str, Any],
+    *,
+    explicit_cid: str = "",
+    precomputed_base_urls: Optional[tuple[str, str]] = None,
+) -> dict[str, Any]:
+    """
+    Unified `TCDB<CID>`-First Exact Parallel Image Resolver implementing all 3 strict rules:
+      1. Exact CID match (`exact_card_match=True`, `match_type="exact_cid"`). If checklist row
+         has a CID and `[TCDB<CID>]` is NOT on disk -> STOP exact matching (never prefix-collide!).
+      2. Exact non-truncated filename match (only when checklist row lacks a CID, requiring 100%
+         exact normalized `[Subset]` equality when `len(subset_bracket) < 40`).
+      3. Honest fallback: real downloaded sibling card of `(Set, Subset_Parallel)` verified by
+         sibling `CID` (`exact_card_match=False`, `match_type="parallel_sample"`,
+         `sample_label="Parallel Sample (#<num> <player>)"`) + separate `base_front_url`/`base_back_url`,
+         or `match_type="base_fallback"` with `front_url=""` when zero scans of that parallel exist!
+    """
+    clean_cn = str(card_number or "").strip().lstrip("#")
+    target_cnum_norm = norm(clean_cn)
+    target_sub_clean = str(target_sub or "Base").strip() or "Base"
+    target_sub_canon = canonical_subset_key(target_sub_clean, set_clean)
+
+    # Step 0: Resolve #<Card_Number> [Base] (or design-family root) URLs separately
+    if precomputed_base_urls is not None:
+        base_f_url, base_b_url = precomputed_base_urls
+    else:
+        base_sub_nm = _resolve_base_subset_name_for_card(
+            set_clean, target_sub_clean, target_sub_canon, target_cnum_norm, cid_idx, grouped
+        )
+        bf_base, bb_base, _, _ = _resolve_exact_only_for_subset(
+            set_clean, base_sub_nm, target_cnum_norm, grouped, cid_idx
+        )
+        base_f_url = _to_static_template_url(bf_base["rel_posix"]) if bf_base is not None else ""
+        base_b_url = _to_static_template_url(bb_base["rel_posix"]) if bb_base is not None else ""
+
+    # Rules 1 & 2: Exact match (CID-first -> STOP if CID missing; else non-truncated exact filename)
+    ex_f, ex_b, ex_type, ex_cid = _resolve_exact_only_for_subset(
+        set_clean, target_sub_clean, target_cnum_norm, grouped, cid_idx, explicit_cid=explicit_cid
+    )
+    if ex_type and (ex_f is not None or ex_b is not None):
+        return {
+            "front_url": _to_static_template_url(ex_f["rel_posix"]) if ex_f is not None else "",
+            "back_url": _to_static_template_url(ex_b["rel_posix"]) if ex_b is not None else "",
+            "front_rel": ex_f["rel_posix"] if ex_f is not None else "",
+            "back_rel": ex_b["rel_posix"] if ex_b is not None else "",
+            "cid": ex_cid,
+            "cid_tag": f"TCDB{ex_cid}" if ex_cid else str((ex_f or ex_b).get("id_tag") or ""),
+            "exact_card_match": True,
+            "match_type": ex_type,
+            "sample_card_number": clean_cn,
+            "sample_player": str((ex_f or ex_b).get("player") or ""),
+            "sample_label": "Exact Card Ref",
+            "base_front_url": base_f_url,
+            "base_back_url": base_b_url,
+        }
+
+    # Rule 3: Honest Fallback — real downloaded sibling of THIS exact `(Set, Subset_Parallel)`
+    by_cid = grouped.get("by_cid") or {}
+    sib_candidates: list[tuple[Optional[dict[str, Any]], Optional[dict[str, Any]], str, str, str]] = []
+    cid_rows_for_sub = (cid_idx.get("cids_by_subset") or {}).get(target_sub_canon) or []
+
+    # 3a. CID-verified siblings FIRST (eliminates 42-char truncation ambiguity completely)
+    if cid_rows_for_sub:
+        seen_sib_cids: set[str] = set()
+        for s_row in cid_rows_for_sub:
+            s_cid = str(s_row.get("cid") or "")
+            if not s_cid or s_cid in seen_sib_cids:
+                continue
+            if target_cnum_norm and s_row.get("cnum_norm") == target_cnum_norm:
+                continue
+            pair = by_cid.get(s_cid)
+            if not pair or not (pair.get("F") or pair.get("B")):
+                continue
+            seen_sib_cids.add(s_cid)
+            sib_f = pair.get("F")
+            sib_b = pair.get("B")
+            sib_num = str(s_row.get("card_number") or (sib_f or sib_b).get("card_number") or "").lstrip("#").strip()
+            sib_plr = str(s_row.get("player") or (sib_f or sib_b).get("player") or "").strip()
+            sib_candidates.append((sib_f, sib_b, sib_num, sib_plr, s_cid))
+
+    # 3b. Non-CID exact non-truncated disk siblings ONLY if this subset has no CID rows in checklist
+    if not sib_candidates and not cid_rows_for_sub:
+        sib_f_by_cn: dict[str, dict[str, Any]] = {}
+        sib_b_by_cn: dict[str, dict[str, Any]] = {}
+        for it in grouped.get("entries") or []:
+            cn_n = it["cnum_norm"]
+            if target_cnum_norm and cn_n == target_cnum_norm:
+                continue
+            if _entry_belongs_to_other_subset_by_cid(it, target_sub_canon, cid_idx):
+                continue
+            raw_br = str(it.get("subset_bracket") or it.get("subset") or "")
+            if len(raw_br) < 40:
+                if canonical_subset_key(it.get("subset") or "Base", set_clean) != target_sub_canon:
+                    continue
+            else:
+                from Core.scope_filters import subset_matches_truncated_prefix
+
+                if not subset_matches_truncated_prefix(it.get("subset") or "", target_sub_clean, set_clean):
+                    continue
+            k_cn = cn_n or it["name"]
+            if it["side"] == "F":
+                prev = sib_f_by_cn.get(k_cn)
+                if prev is None or int(it["byte_size"]) > int(prev["byte_size"]):
+                    sib_f_by_cn[k_cn] = it
+            elif it["side"] == "B":
+                prev_b = sib_b_by_cn.get(k_cn)
+                if prev_b is None or int(it["byte_size"]) > int(prev_b["byte_size"]):
+                    sib_b_by_cn[k_cn] = it
+        for k_cn, sf in sib_f_by_cn.items():
+            sb = sib_b_by_cn.get(k_cn)
+            sib_num = str(sf.get("card_number") or "").lstrip("#").strip()
+            sib_plr = str(sf.get("player") or "").strip()
+            sib_candidates.append((sf, sb, sib_num, sib_plr, str(sf.get("cid") or "")))
+
+    if sib_candidates:
+        check_px_sib = len(sib_candidates) > 1
+
+        def _sib_rank(cand: tuple[Optional[dict[str, Any]], Optional[dict[str, Any]], str, str, str]) -> tuple[int, int, int, int]:
+            sf, sb, _, _, _ = cand
+            has_f = 1 if sf is not None else 0
+            px = (
+                _get_cached_image_pixel_area(sf["abs_path"], sf["mtime_ns"], sf["byte_size"])
+                if (check_px_sib and sf is not None)
+                else 0
+            )
+            has_b = 1 if sb is not None else 0
+            b_sz = int((sf or sb)["byte_size"]) if (sf or sb) is not None else 0
+            return (has_f, px, has_b, b_sz)
+
+        best_sf, best_sb, sib_num, sib_plr, sib_cid = max(sib_candidates, key=_sib_rank)
+        sib_num_disp = sib_num or "?"
+        sample_lbl = (
+            f"Parallel Sample (#{sib_num_disp} {sib_plr})".strip()
+            if sib_plr
+            else f"Parallel Sample (#{sib_num_disp})"
+        )
+        return {
+            "front_url": _to_static_template_url(best_sf["rel_posix"]) if best_sf is not None else "",
+            "back_url": _to_static_template_url(best_sb["rel_posix"]) if best_sb is not None else "",
+            "front_rel": best_sf["rel_posix"] if best_sf is not None else "",
+            "back_rel": best_sb["rel_posix"] if best_sb is not None else "",
+            "cid": sib_cid,
+            "cid_tag": f"TCDB{sib_cid}" if sib_cid else "",
+            "exact_card_match": False,
+            "match_type": "parallel_sample",
+            "sample_card_number": sib_num_disp,
+            "sample_player": sib_plr,
+            "sample_label": sample_lbl,
+            "base_front_url": base_f_url,
+            "base_back_url": base_b_url,
+        }
+
+    # Zero images of this parallel exist anywhere in the set -> NEVER return Base unmarked in `front_url`!
+    has_base = bool(base_f_url or base_b_url)
+    return {
+        "front_url": "",
+        "back_url": "",
+        "front_rel": "",
+        "back_rel": "",
+        "cid": "",
+        "cid_tag": "",
+        "exact_card_match": False,
+        "match_type": "base_fallback" if has_base else "none",
+        "sample_card_number": clean_cn if has_base else "",
+        "sample_player": "",
+        "sample_label": f"Base Photo (#{clean_cn})" if has_base else "",
+        "base_front_url": base_f_url,
+        "base_back_url": base_b_url,
+    }
+
+
+def resolve_parallel_preview(
+    set_name: str,
+    card_number: str = "",
+    subset_parallel: str = "Base",
+    *,
+    reference_templates_dir: Optional[Path | str] = None,
+) -> dict[str, Any]:
+    """
+    `GET /api/templates/parallel-preview`:
+      - `<5ms` mtime-cached `TCDB<CID>`-first Set Library resolver (ZERO `rglob`!).
+      - Exact `(Set, Subset_Parallel, Card_Number)` match by `CID` first (stopping if `CID`
+        is missing on disk so 42-char `[Subset]` prefixes NEVER collide!), else exact
+        non-truncated `[Subset]` equality when `len(subset_bracket) < 40`.
+      - Honest sibling `parallel_sample` verified by sibling `CID`, with `base_front_url` /
+        `base_back_url` attached separately (never returning Base unmarked as `front_url`).
+    """
+    empty_out = {
+        "ok": True,
+        "found": False,
+        "exact_card_match": False,
+        "match_type": "none",
+        "front_url": "",
+        "back_url": "",
+        "sample_label": "",
+        "base_front_url": "",
+        "base_back_url": "",
+    }
+    set_clean = normalize_set_name(str(set_name or "").strip())
+    if not set_clean:
+        return empty_out
+
+    base_dir = _resolve_live_reference_templates_dir(reference_templates_dir)
+    if not base_dir.is_dir():
+        return empty_out
+
+    s_dir = _resolve_set_library_subdir_cached(base_dir, set_clean)
+    if s_dir is None or not s_dir.is_dir():
+        return empty_out
+
+    grouped = _get_grouped_set_library_index_cached(base_dir, s_dir)
+    if not grouped.get("entries"):
+        return empty_out
+
+    cid_idx = get_set_checklist_cid_index(set_clean)
+    res = _resolve_card_parallel_strict(
+        set_clean,
+        subset_parallel or "Base",
+        card_number or "",
+        grouped,
+        cid_idx,
+    )
+    has_real_parallel_img = bool(res.get("front_url") or res.get("back_url"))
+    return {
+        "ok": True,
+        "found": has_real_parallel_img,
+        "exact_card_match": bool(res.get("exact_card_match")),
+        "match_type": str(res.get("match_type") or "none"),
+        "front_url": str(res.get("front_url") or ""),
+        "back_url": str(res.get("back_url") or ""),
+        "sample_card_number": str(res.get("sample_card_number") or ""),
+        "sample_player": str(res.get("sample_player") or ""),
+        "sample_label": str(res.get("sample_label") or ""),
+        "cid_tag": str(res.get("cid_tag") or ""),
+        "base_front_url": str(res.get("base_front_url") or ""),
+        "base_back_url": str(res.get("base_back_url") or ""),
+    }
+
+
 def resolve_card_parallels_map(
     set_name: str,
     card_number: str = "",
@@ -6204,13 +6959,14 @@ def resolve_card_parallels_map(
 ) -> dict[str, Any]:
     """
     `GET /api/templates/card-parallels-map?set_name=...&card_number=...`:
-      - `<5ms` backed by the mtime-cached Set Library index (ZERO `rglob`!).
-      - Returns a map of all parallel/subset names AND normalized keys -> `{front_url, back_url}`
-        for `(set_name, card_number)` so Guided Review parallel dropdown switches swap
-        `TCDB Front` and `TCDB Back` in `0ms` from client memory!
+      - `<5ms` backed by the mtime-cached `by_cid` Set Library index + per-set checklist CID map.
+      - Thread-safe, tuple-length-agnostic `_CHECKLIST_RAM_INDEX_CACHE` snapshot iteration.
+      - Strict `TCDB<CID>`-first resolution: zero 42-char `[Subset]` collisions and zero
+        short-prefix collisions (`"Holiday"` never matches `"Holiday_Polka_Dots"`).
+      - Returns honest `exact_card_match`, `match_type` (`exact_cid` | `exact_filename` |
+        `parallel_sample` | `base_fallback` | `none`), `sample_label`, `base_front_url`,
+        and `base_back_url` for every parallel so Guided Review updates in `0ms`!
     """
-    from Core.scope_filters import subset_matches_truncated_prefix
-
     clean_cn = str(card_number or "").strip().lstrip("#")
     set_clean = normalize_set_name(str(set_name or "").strip())
     empty_resp = {
@@ -6226,6 +6982,9 @@ def resolve_card_parallels_map(
     if not set_clean or set_clean == "Unknown Set":
         return empty_resp
 
+    # Always exercise safe RAM checklist snapshot even when templates dir is empty
+    ram_chk_subs = _iter_checklist_ram_index_subsets_for_set(set_clean)
+
     base_dir = _resolve_live_reference_templates_dir(reference_templates_dir)
     if not base_dir.is_dir():
         return empty_resp
@@ -6234,73 +6993,93 @@ def resolve_card_parallels_map(
         return empty_resp
 
     grouped = _get_grouped_set_library_index_cached(base_dir, s_dir)
-    if not grouped["entries"]:
+    if not grouped.get("entries"):
         return empty_resp
 
+    cid_idx = get_set_checklist_cid_index(set_clean)
     target_cnum_norm = norm(clean_cn)
-    by_parallel: dict[str, dict[str, Any]] = {}
+
+    # Collect all canonical candidate subset names cleanly (CID-mapped FIRST to avoid 42-char truncation noise)
+    candidate_subsets: list[str] = []
+    seen_sub_low: set[str] = set()
+
+    def _add_sub(raw_s: Any) -> None:
+        s_c = str(raw_s or "").strip()
+        if not s_c:
+            return
+        kl = s_c.lower()
+        if kl not in seen_sub_low:
+            seen_sub_low.add(kl)
+            candidate_subsets.append(s_c)
 
     if target_cnum_norm:
-        cnum_entries = grouped["by_cnum"].get(target_cnum_norm) or []
-        exact_f_by_sub: dict[str, dict[str, Any]] = {}
-        exact_b_by_sub: dict[str, dict[str, Any]] = {}
-        for it in cnum_entries:
-            sub_s = it["subset"]
-            if it["side"] == "F":
-                prev = exact_f_by_sub.get(sub_s)
-                if prev is None or int(it["byte_size"]) > int(prev["byte_size"]):
-                    exact_f_by_sub[sub_s] = it
-            elif it["side"] == "B":
-                prev_b = exact_b_by_sub.get(sub_s)
-                if prev_b is None or int(it["byte_size"]) > int(prev_b["byte_size"]):
-                    exact_b_by_sub[sub_s] = it
+        for s_c in (cid_idx.get("subsets_by_cnum") or {}).get(target_cnum_norm) or []:
+            _add_sub(s_c)
+    for s_c in (cid_idx.get("subsets") or []):
+        _add_sub(s_c)
+    for s_c in ram_chk_subs:
+        _add_sub(s_c)
+    for s_c in (extra_subsets or []):
+        _add_sub(s_c)
 
-        for sub_s in set(exact_f_by_sub.keys()) | set(exact_b_by_sub.keys()):
-            bf = exact_f_by_sub.get(sub_s)
-            bb = exact_b_by_sub.get(sub_s)
-            if bf is None and bb is None:
-                continue
-            by_parallel[sub_s] = {
-                "front_url": _to_static_template_url(bf["rel_posix"]) if bf is not None else "",
-                "back_url": _to_static_template_url(bb["rel_posix"]) if bb is not None else "",
-                "front_rel": bf["rel_posix"] if bf is not None else "",
-                "back_rel": bb["rel_posix"] if bb is not None else "",
-                "exact_card_match": True,
-                "sample_label": "Exact Card Ref",
-            }
+    row_by_cid = cid_idx.get("row_by_cid") or {}
+    for it in grouped.get("entries") or []:
+        ent_cid = str(it.get("cid") or "")
+        if ent_cid and ent_cid in row_by_cid:
+            _add_sub(row_by_cid[ent_cid].get("subset"))
+        else:
+            raw_br = str(it.get("subset_bracket") or it.get("subset") or "")
+            if len(raw_br) < 40 or cid_idx.get("empty"):
+                _add_sub(it.get("subset"))
 
-    for sub_s, sib_info in grouped["best_sibling_by_subset"].items():
-        if sub_s not in by_parallel:
-            by_parallel[sub_s] = dict(sib_info)
-        elif not by_parallel[sub_s].get("front_url") and sib_info.get("front_url"):
-            by_parallel[sub_s]["front_url"] = sib_info["front_url"]
-            by_parallel[sub_s]["front_rel"] = sib_info["front_rel"]
+    # Cache base URLs by resolved base_sub_name so we don't recompute per parallel
+    base_url_cache: dict[str, tuple[str, str]] = {}
+    by_parallel: dict[str, dict[str, Any]] = {}
+    card_chk_subs_set = {
+        canonical_subset_key(s, set_clean)
+        for s in ((cid_idx.get("subsets_by_cnum") or {}).get(target_cnum_norm) or [])
+    }
 
-    # Also bridge 42-char truncated disk `[Subset]` prefixes onto any loaded RAM checklist subsets
-    known_chk_subs: list[str] = list(extra_subsets or [])
-    with _CHECKLIST_RAM_INDEX_LOCK:
-        for (ck_set_norm, _), ram_idx in _CHECKLIST_RAM_INDEX_CACHE.items():
-            if ck_set_norm == set_clean.lower():
-                known_chk_subs.extend(ram_idx.get("subsets") or [])
-                break
+    for sub_nm in candidate_subsets:
+        sub_canon = canonical_subset_key(sub_nm, set_clean)
+        base_sub_nm = _resolve_base_subset_name_for_card(
+            set_clean, sub_nm, sub_canon, target_cnum_norm, cid_idx, grouped
+        )
+        if base_sub_nm not in base_url_cache:
+            bf_b, bb_b, _, _ = _resolve_exact_only_for_subset(
+                set_clean, base_sub_nm, target_cnum_norm, grouped, cid_idx
+            )
+            base_url_cache[base_sub_nm] = (
+                _to_static_template_url(bf_b["rel_posix"]) if bf_b is not None else "",
+                _to_static_template_url(bb_b["rel_posix"]) if bb_b is not None else "",
+            )
 
-    if known_chk_subs and by_parallel:
-        disk_items = list(by_parallel.items())
-        for chk_sub in known_chk_subs:
-            cs = str(chk_sub or "").strip()
-            if not cs or cs in by_parallel:
-                continue
-            for disk_sub, entry_val in disk_items:
-                if subset_matches_truncated_prefix(disk_sub, cs, set_clean):
-                    by_parallel[cs] = dict(entry_val)
-                    break
+        res = _resolve_card_parallel_strict(
+            set_clean,
+            sub_nm,
+            clean_cn,
+            grouped,
+            cid_idx,
+            precomputed_base_urls=base_url_cache[base_sub_nm],
+        )
+        if (
+            res["front_url"]
+            or res["back_url"]
+            or res["base_front_url"]
+            or res["base_back_url"]
+            or sub_canon in card_chk_subs_set
+        ):
+            by_parallel[sub_nm] = res
 
     normalized_map: dict[str, dict[str, Any]] = {}
     combined_map: dict[str, dict[str, Any]] = {}
-    # Insert exact-card matches first so normalized collisions prefer exact card over sibling sample
+    # Insert exact-card matches first, then real parallel samples, then base fallbacks
     ordered_items = sorted(
         by_parallel.items(),
-        key=lambda kv: (0 if kv[1].get("exact_card_match") else 1, kv[0]),
+        key=lambda kv: (
+            0 if kv[1].get("exact_card_match") else (1 if kv[1].get("match_type") == "parallel_sample" else 2),
+            kv[0],
+        ),
     )
     for sub_k, val_d in ordered_items:
         combined_map[sub_k] = val_d
@@ -6375,6 +7154,7 @@ def enrich_batch_cards_for_guided_review(
     base_tmpl_dir = _resolve_live_reference_templates_dir(reference_templates_dir)
     has_tmpl_root = base_tmpl_dir.is_dir()
     grouped_by_set: dict[str, Optional[dict[str, Any]]] = {}
+    cid_idx_by_set: dict[str, dict[str, Any]] = {}
     b_enc = _url_quote(str(b_name or b_dir.name), safe="")
 
     for card in cards:
@@ -6434,9 +7214,15 @@ def enrich_batch_cards_for_guided_review(
         if corners_url:
             card["corners_url"] = corners_url
 
-        # Pre-resolve TCDB Front / Back URLs from `<5ms` cached Set Library index
+        # Pre-resolve TCDB Front / Back URLs using strict `TCDB<CID>`-first resolution
         tcdb_f_url = ""
         tcdb_b_url = ""
+        tcdb_exact = False
+        tcdb_match_type = "none"
+        tcdb_sample_label = ""
+        tcdb_base_f_url = ""
+        tcdb_base_b_url = ""
+        tcdb_cid_tag = ""
         set_clean = normalize_set_name(str(card.get("Set") or "").strip())
         if has_tmpl_root and set_clean and set_clean != "Unknown Set":
             if set_clean not in grouped_by_set:
@@ -6448,41 +7234,52 @@ def enrich_batch_cards_for_guided_review(
                 )
             grp = grouped_by_set.get(set_clean)
             if grp is not None:
+                if set_clean not in cid_idx_by_set:
+                    cid_idx_by_set[set_clean] = get_set_checklist_cid_index(set_clean)
+                cid_idx_s = cid_idx_by_set[set_clean]
                 sub_val = str(card.get("Subset_Parallel") or card.get("Subset") or "Base").strip() or "Base"
-                cn_norm = norm(str(card.get("Card_Number") or "").strip().lstrip("#"))
-                if cn_norm and cn_norm in grp["by_cnum"]:
-                    best_f = None
-                    best_b = None
-                    for it in grp["by_cnum"][cn_norm]:
-                        if not subset_matches_truncated_prefix(it["subset"], sub_val, set_clean):
-                            continue
-                        if it["side"] == "F" and (best_f is None or int(it["byte_size"]) > int(best_f["byte_size"])):
-                            best_f = it
-                        elif it["side"] == "B" and (best_b is None or int(it["byte_size"]) > int(best_b["byte_size"])):
-                            best_b = it
-                    if best_f is not None:
-                        tcdb_f_url = _to_static_template_url(best_f["rel_posix"])
-                    if best_b is not None:
-                        tcdb_b_url = _to_static_template_url(best_b["rel_posix"])
+                cn_str = str(card.get("Card_Number") or "").strip().lstrip("#")
+                ref_res = _resolve_card_parallel_strict(
+                    set_clean,
+                    sub_val,
+                    cn_str,
+                    grp,
+                    cid_idx_s,
+                    explicit_cid=str(card.get("TCDB_CID") or ""),
+                )
+                tcdb_f_url = str(ref_res.get("front_url") or "")
+                tcdb_b_url = str(ref_res.get("back_url") or "")
+                tcdb_exact = bool(ref_res.get("exact_card_match"))
+                tcdb_match_type = str(ref_res.get("match_type") or "none")
+                tcdb_sample_label = str(ref_res.get("sample_label") or "")
+                tcdb_base_f_url = str(ref_res.get("base_front_url") or "")
+                tcdb_base_b_url = str(ref_res.get("base_back_url") or "")
+                tcdb_cid_tag = str(ref_res.get("cid_tag") or "")
 
-                if not tcdb_f_url:
+                # Only fall back to manifest `Matched_Template_Front`/`Back` when NO checklist exists
+                # AND the referenced file's own `[Subset]`/`[TCDB<CID>]` genuinely matches `sub_val`.
+                if tcdb_match_type == "none" and cid_idx_s.get("empty"):
+                    sub_canon = canonical_subset_key(sub_val, set_clean)
+                    by_rel = grp.get("by_rel") or {}
                     mt_f_rel = str(card.get("Matched_Template_Front") or "").strip().replace("\\", "/").lstrip("/")
-                    if mt_f_rel and mt_f_rel in grp["rel_set"]:
-                        tcdb_f_url = _to_static_template_url(mt_f_rel)
-                if not tcdb_b_url:
+                    if mt_f_rel and mt_f_rel in by_rel:
+                        if _non_cid_filename_subset_matches(by_rel[mt_f_rel], sub_val, sub_canon, set_clean, cid_idx_s):
+                            tcdb_f_url = _to_static_template_url(mt_f_rel)
+                            tcdb_exact = True
+                            tcdb_match_type = "exact_filename"
                     mt_b_rel = str(card.get("Matched_Template_Back") or "").strip().replace("\\", "/").lstrip("/")
-                    if mt_b_rel and mt_b_rel in grp["rel_set"]:
-                        tcdb_b_url = _to_static_template_url(mt_b_rel)
-                if not tcdb_f_url:
-                    for disk_sub, sib_d in grp["best_sibling_by_subset"].items():
-                        if subset_matches_truncated_prefix(disk_sub, sub_val, set_clean):
-                            tcdb_f_url = str(sib_d.get("front_url") or "")
-                            if not tcdb_b_url:
-                                tcdb_b_url = str(sib_d.get("back_url") or "")
-                            break
+                    if mt_b_rel and mt_b_rel in by_rel:
+                        if _non_cid_filename_subset_matches(by_rel[mt_b_rel], sub_val, sub_canon, set_clean, cid_idx_s):
+                            tcdb_b_url = _to_static_template_url(mt_b_rel)
 
         card["tcdb_front_url"] = tcdb_f_url
         card["tcdb_back_url"] = tcdb_b_url
+        card["tcdb_exact_match"] = tcdb_exact
+        card["tcdb_match_type"] = tcdb_match_type
+        card["tcdb_sample_label"] = tcdb_sample_label
+        card["tcdb_base_front_url"] = tcdb_base_f_url
+        card["tcdb_base_back_url"] = tcdb_base_b_url
+        card["tcdb_cid_tag"] = tcdb_cid_tag
 
     return cards
 
