@@ -1166,23 +1166,80 @@ def _read_persisted_sku_high_water() -> int:
 
 
 def _scan_disk_max_sku_int(include_reviewed_images: bool = True) -> int:
-    """Scans Inventory.csv, Active_Staging_Batch.csv, staged batch manifests, and optionally reviewed images for max SKU."""
+    """
+    Scans Inventory.csv, Active_Staging_Batch.csv, staged batch manifests (explicitly including
+    `Batches/_Parked_Unknowns/Batch_Inventory_Manifest.csv`), active SQLite queue SKUs, and
+    optionally reviewed images for the global max SKU so parked/staged SKUs are NEVER re-issued.
+    """
     max_sku = SKU_START - 1
 
-    csv_candidates = [INVENTORY_FILE, ACTIVE_BATCH_FILE]
-    if BATCHES_DIR.exists():
-        csv_candidates.extend(BATCHES_DIR.rglob("Batch_Inventory_Manifest.csv"))
+    csv_candidates: list[Path] = [Path(INVENTORY_FILE), Path(ACTIVE_BATCH_FILE)]
+    batches_roots: list[Path] = [Path(BATCHES_DIR)]
+    try:
+        from Core.config import get_live_batches_dir as _get_live_bdir
+
+        live_bdir = Path(_get_live_bdir())
+        if live_bdir not in batches_roots:
+            batches_roots.append(live_bdir)
+    except Exception:
+        pass
+
+    seen_csv: set[str] = set()
+    for b_root in batches_roots:
+        if not b_root.exists():
+            continue
+        # Explicitly include the persistent `_Parked_Unknowns` holding batch manifest first
+        parked_man = b_root / "_Parked_Unknowns" / "Batch_Inventory_Manifest.csv"
+        if parked_man.is_file():
+            csv_candidates.append(parked_man)
+        for cand_m in b_root.rglob("Batch_Inventory_Manifest.csv"):
+            csv_candidates.append(cand_m)
 
     for csv_p in csv_candidates:
-        if csv_p.exists():
+        if not csv_p.is_file():
+            continue
+        try:
+            ck = str(csv_p.resolve()).lower()
+        except OSError:
+            ck = str(csv_p).lower()
+        if ck in seen_csv:
+            continue
+        seen_csv.add(ck)
+        try:
+            s_df = pd.read_csv(csv_p, usecols=lambda c: c == "SKU", dtype=str, keep_default_na=False)
+            if "SKU" in s_df.columns:
+                nums = pd.to_numeric(s_df["SKU"], errors="coerce").dropna()
+                if not nums.empty:
+                    max_sku = max(max_sku, int(nums.max()))
+        except Exception:
+            pass
+
+    # Cross-check live SQLite scan queue `scan_card_items.preassigned_sku` (read-safe WAL)
+    try:
+        import sqlite3
+        from Core.global_scan_queue import resolve_queue_db_path
+
+        q_db = resolve_queue_db_path(None)
+        if q_db and Path(q_db).is_file():
+            q_conn = sqlite3.connect(str(q_db), timeout=5.0)
             try:
-                s_df = pd.read_csv(csv_p, usecols=lambda c: c == "SKU", dtype=str, keep_default_na=False)
-                if "SKU" in s_df.columns:
-                    nums = pd.to_numeric(s_df["SKU"], errors="coerce").dropna()
-                    if not nums.empty:
-                        max_sku = max(max_sku, int(nums.max()))
-            except Exception:
-                pass
+                q_conn.execute("PRAGMA journal_mode=WAL;")
+                q_conn.execute("PRAGMA synchronous=NORMAL;")
+                q_conn.execute("PRAGMA busy_timeout=5000;")
+                has_tbl = q_conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='scan_card_items'"
+                ).fetchone()
+                if has_tbl is not None:
+                    row_max = q_conn.execute(
+                        "SELECT MAX(CAST(preassigned_sku AS INTEGER)) FROM scan_card_items "
+                        "WHERE preassigned_sku GLOB '[0-9]*'"
+                    ).fetchone()
+                    if row_max and row_max[0] is not None:
+                        max_sku = max(max_sku, int(row_max[0]))
+            finally:
+                q_conn.close()
+    except Exception:
+        pass
 
     if include_reviewed_images and REVIEWED_CARDS_DIR.exists():
         sku_re = re.compile(r"_\[(\d{7})\]_[FB]\.(?:jpe?g|png)$", re.IGNORECASE)
@@ -3332,15 +3389,18 @@ def commit_batches(
     move_images: bool = True,
     wait_phase2: bool = False,
     recalculate_sales_strategy: bool = True,
+    auto_park_holdouts: bool = False,
+    commit_ready_only: bool = False,
     log_cb: Optional[Callable[[str], None]] = None,
     progress_cb: Optional[Callable[[int, int, dict], None]] = None,
 ) -> dict:
     """
     Two-Phase Batch Commit Engine (`Core/commit_pipeline.py`):
-      - Phase 1 (Fast Foreground): active scan_ingest lock guard, idempotent SKU deduplication,
-        deferred Guided Review renames / F-B swaps / rotations / Stage-1 raw materialization,
-        fast os.replace moves to _My_Collection, single end-of-commit Copy_Number sync &
-        Sales Strategy recalculation, and immediate _COMMITTED.lock stamp.
+      - Phase 1 (Fast Foreground): active scan_ingest lock guard, hard Unknown-Set commit guard,
+        optional `auto_park_holdouts` / `_Parked_Unknowns` partial `commit_ready_only`,
+        idempotent SKU deduplication, deferred Guided Review renames / F-B swaps / rotations /
+        Stage-1 raw materialization, fast os.replace moves to _My_Collection, single end-of-commit
+        Copy_Number sync & Sales Strategy recalculation, and immediate _COMMITTED.lock stamp.
       - Phase 2 (Detached Background Worker unless wait_phase2=True): raw & batch archival to
         ARCHIVE_DIR, Scanner_Prototypes updates, and visual cache refresh.
     """
@@ -3351,6 +3411,8 @@ def commit_batches(
         move_images=move_images,
         wait_phase2=wait_phase2,
         recalculate_sales_strategy=recalculate_sales_strategy,
+        auto_park_holdouts=auto_park_holdouts,
+        commit_ready_only=commit_ready_only,
         log_cb=log_cb,
         progress_cb=progress_cb,
     )

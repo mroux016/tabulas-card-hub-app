@@ -2135,14 +2135,22 @@ def _discover_uncommitted_batches(include_cards_for: str = "") -> list[dict]:
     from Core.database import normalize_set_name
     from Core.review_api_helpers import (
         HYDRATE_META_KEYS,
+        PARKED_UNKNOWNS_BATCH_NAME,
         enrich_batch_cards_for_guided_review,
         extract_batch_sort_metadata,
+        is_unknown_or_unmatched_card_row,
     )
 
     batches_dir = BATCHES_DIR
     if not batches_dir.exists():
         return []
-    dirs = [d for d in batches_dir.iterdir() if d.is_dir() and d.name.lower() != "archive"]
+    dirs = [
+        d
+        for d in batches_dir.iterdir()
+        if d.is_dir()
+        and d.name.lower() != "archive"
+        and (not d.name.startswith("_") or d.name == PARKED_UNKNOWNS_BATCH_NAME)
+    ]
     raw_entries = []
     for d in dirs:
         if (d / "_COMMITTED.lock").exists():
@@ -2183,6 +2191,7 @@ def _discover_uncommitted_batches(include_cards_for: str = "") -> list[dict]:
             d, ingest_report=ingest_report, items_meta=items_meta
         )
         sort_key = (
+            1 if d.name == PARKED_UNKNOWNS_BATCH_NAME else 0,
             0 if q_order is not None else 1,
             int(q_order) if q_order is not None else 0,
             str(created_at or ""),
@@ -2217,6 +2226,17 @@ def _discover_uncommitted_batches(include_cards_for: str = "") -> list[dict]:
                 if "Set" in r:
                     r["Set"] = normalize_set_name(r.get("Set"))
             needs_rev = sum(1 for r in rows if str(r.get("Needs_Review", "")).lower() == "true")
+            unknown_cnt = 0
+            holdout_cnt = 0
+            for r in rows:
+                sk_c = str(r.get("SKU") or "").strip()
+                m_c = items_meta.get(sk_c)
+                is_unk = is_unknown_or_unmatched_card_row(r, m_c)
+                if is_unk:
+                    unknown_cnt += 1
+                if is_unk or str(r.get("Needs_Review", "")).lower() == "true":
+                    holdout_cnt += 1
+            ready_cnt = max(0, len(rows) - holdout_cnt)
             below_185 = 0
             for r in rows:
                 try:
@@ -2225,7 +2245,7 @@ def _discover_uncommitted_batches(include_cards_for: str = "") -> list[dict]:
                 except Exception:
                     below_185 += 1
             valid_entries.append((
-                d, rows, needs_rev, below_185, q_order, created_at,
+                d, rows, needs_rev, unknown_cnt, holdout_cnt, ready_cnt, below_185, q_order, created_at,
                 ingest_report, holder_badges, holder_counts, orphans_list, orphan_count, items_meta,
             ))
         except Exception:
@@ -2247,7 +2267,7 @@ def _discover_uncommitted_batches(include_cards_for: str = "") -> list[dict]:
 
     out = []
     for (
-        d, rows, needs_rev, below_190, q_order, created_at,
+        d, rows, needs_rev, unknown_cnt, holdout_cnt, ready_cnt, below_190, q_order, created_at,
         ingest_report, holder_badges, holder_counts, orphans_list, orphan_count, items_meta,
     ) in valid_entries:
         should_load = include_all or (d.name == active_target)
@@ -2261,6 +2281,12 @@ def _discover_uncommitted_batches(include_cards_for: str = "") -> list[dict]:
                     for mk in HYDRATE_META_KEYS:
                         if mk in m_entry and m_entry[mk] is not None:
                             row_copy[mk] = m_entry[mk]
+                    if not str(row_copy.get("Original_Batch") or "").strip() and str(m_entry.get("original_batch") or "").strip():
+                        row_copy["Original_Batch"] = str(m_entry.get("original_batch") or "").strip()
+                    if not str(row_copy.get("Parked_At") or "").strip() and str(m_entry.get("parked_at") or "").strip():
+                        row_copy["Parked_At"] = str(m_entry.get("parked_at") or "").strip()
+                    if not str(row_copy.get("Parked_Note") or "").strip() and str(m_entry.get("parked_note") or "").strip():
+                        row_copy["Parked_Note"] = str(m_entry.get("parked_note") or "").strip()
                     for vmk in (
                         "Rip_Status",
                         "Is_Rip_Card",
@@ -2284,9 +2310,13 @@ def _discover_uncommitted_batches(include_cards_for: str = "") -> list[dict]:
         lock_reason = str(lock_map.get(d.name) or "")
         out.append({
             "batchName": d.name,
+            "isParkedBatch": bool(d.name == PARKED_UNKNOWNS_BATCH_NAME),
             "folderPath": str(d),
             "cardCount": len(rows),
             "needsReviewCount": needs_rev,
+            "unknownCount": unknown_cnt,
+            "holdoutCount": holdout_cnt,
+            "readyCount": ready_cnt,
             "below190Count": below_190,
             "created_at": created_at,
             "queue_order": q_order,
@@ -8468,23 +8498,41 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
 
         if route == "/api/batches/commit" and isinstance(payload, dict):
             from Core.database import commit_batches
+            from Core.review_api_helpers import PARKED_UNKNOWNS_BATCH_NAME
             try:
                 move_imgs = bool(payload.get("moveImages", True))
                 raw_names = payload.get("batchNames") if isinstance(payload.get("batchNames"), list) else []
-                single_name = str(payload.get("batchName") or "").strip()
+                single_name = str(payload.get("batchName") or payload.get("batch_name") or "").strip()
                 commit_all = bool(payload.get("commitAll", False))
+                auto_park_holdouts = bool(
+                    payload.get("auto_park_holdouts")
+                    if "auto_park_holdouts" in payload
+                    else payload.get("autoParkHoldouts", False)
+                )
+                commit_ready_only = bool(
+                    payload.get("commit_ready_only")
+                    if "commit_ready_only" in payload
+                    else payload.get("commitReadyOnly", False)
+                )
 
                 discovered_now = _discover_uncommitted_batches()
-                counts_by_name = {b["batchName"]: int(b.get("cardCount", 0) or 0) for b in discovered_now}
 
                 if commit_all:
-                    target_names = [b["batchName"] for b in discovered_now]
+                    target_names = [
+                        b["batchName"]
+                        for b in discovered_now
+                        if b["batchName"] != PARKED_UNKNOWNS_BATCH_NAME
+                    ]
                 elif raw_names:
                     target_names = [str(n).strip() for n in raw_names if str(n or "").strip() and str(n).strip() != "__ALL__"]
                 elif single_name and single_name != "__ALL__":
                     target_names = [single_name]
                 else:
-                    target_names = [b["batchName"] for b in discovered_now]
+                    target_names = [
+                        b["batchName"]
+                        for b in discovered_now
+                        if b["batchName"] != PARKED_UNKNOWNS_BATCH_NAME
+                    ]
 
                 valid_names = [bn for bn in target_names if (BATCHES_DIR / bn / "Batch_Inventory_Manifest.csv").exists()]
                 if not valid_names:
@@ -8507,9 +8555,11 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                     move_images=move_imgs,
                     wait_phase2=wait_phase2,
                     recalculate_sales_strategy=recalc_strat,
+                    auto_park_holdouts=auto_park_holdouts,
+                    commit_ready_only=commit_ready_only,
                 )
 
-                if res_commit.get("locked_batches"):
+                if res_commit.get("locked_batches") or res_commit.get("error_code") == "contains_unknown_cards":
                     self._send_json(res_commit, status=409)
                     return
 
@@ -8520,19 +8570,20 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                 _bump_revision("batches")
                 _bump_revision("commit_status")
                 s3_post_res: dict = {}
-                try:
-                    from Core.global_scan_queue import enqueue_committed_skus_for_stage3
+                if res_commit.get("skus"):
+                    try:
+                        from Core.global_scan_queue import enqueue_committed_skus_for_stage3
 
-                    s3_post_res = enqueue_committed_skus_for_stage3(
-                        skus=res_commit.get("skus") or [],
-                        batch_name="Committed_Inventory",
-                    )
-                except Exception:
-                    s3_post_res = {}
+                        s3_post_res = enqueue_committed_skus_for_stage3(
+                            skus=res_commit.get("skus") or [],
+                            batch_name="Committed_Inventory",
+                        )
+                    except Exception:
+                        s3_post_res = {}
                 _log_ui_action_to_file(
                     "Batch",
                     f"Committed {res_commit.get('committed_batches', len(valid_names))} batch(es)",
-                    f"cards={res_commit.get('committed_cards', 0)} | phase2_detached={res_commit.get('phase2_detached', False)}",
+                    f"cards={res_commit.get('committed_cards', 0)} | parked={res_commit.get('parked_cards', 0)} | remaining_parked={res_commit.get('remaining_parked', 0)} | phase2_detached={res_commit.get('phase2_detached', False)}",
                 )
                 self._send_json({
                     "success": True,
@@ -8540,6 +8591,9 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                     "batchNames": res_commit.get("batch_names") or valid_names,
                     "committed_batches": int(res_commit.get("committed_batches") or 0),
                     "committed_cards": int(res_commit.get("committed_cards") or 0),
+                    "parked_cards": int(res_commit.get("parked_cards") or 0),
+                    "parked_skus": res_commit.get("parked_skus") or [],
+                    "remaining_parked": int(res_commit.get("remaining_parked") or 0),
                     "skipped_duplicate_skus": int(res_commit.get("skipped_duplicate_skus") or 0),
                     "moved_images": int(res_commit.get("moved_images") or 0),
                     "skus": res_commit.get("skus") or [],
@@ -8557,6 +8611,65 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                 traceback.print_exc()
                 _log_ui_action_to_file("Batch", "Commit Dispatch Error", str(e))
                 self._send_json({"success": False, "error": f"Commit dispatch failed: {e}"}, status=500)
+            return
+
+        if route == "/api/batches/park-cards" and isinstance(payload, dict):
+            from Core.review_api_helpers import park_batch_cards
+
+            try:
+                bn_p = str(payload.get("batch_name") or payload.get("batchName") or "").strip()
+                raw_skus = payload.get("skus")
+                if not isinstance(raw_skus, list):
+                    single_sku = str(payload.get("sku") or "").strip()
+                    raw_skus = [single_sku] if single_sku else []
+                park_all_unk = bool(
+                    payload.get("park_all_unknowns")
+                    if "park_all_unknowns" in payload
+                    else payload.get("parkAllUnknowns", False)
+                )
+                park_all_unconf = bool(
+                    payload.get("park_all_unconfirmed")
+                    if "park_all_unconfirmed" in payload
+                    else payload.get("parkAllUnconfirmed", False)
+                )
+                note_p = str(payload.get("note") or "").strip()
+                apply_stack_raw = (
+                    payload.get("apply_to_stack")
+                    if "apply_to_stack" in payload
+                    else payload.get("applyToStack")
+                )
+                apply_stack_val = None if apply_stack_raw is None else bool(apply_stack_raw)
+
+                with _track_inline_task("batch_park_cards", f"Parking Cards ({bn_p or 'Batch'})", icon="🅿️"):
+                    st_park, res_park = park_batch_cards(
+                        BATCHES_DIR,
+                        bn_p,
+                        skus=[str(s).strip() for s in raw_skus if str(s or "").strip()],
+                        park_all_unknowns=park_all_unk,
+                        park_all_unconfirmed=park_all_unconf,
+                        note=note_p,
+                        apply_to_stack=apply_stack_val,
+                    )
+
+                if st_park == 200 and res_park.get("success"):
+                    _bump_revision("batches")
+                    _log_ui_action_to_file(
+                        "Batch",
+                        f"Parked {res_park.get('parked_count', 0)} card(s) from {bn_p}",
+                        f"SKUs: {', '.join(res_park.get('parked_skus') or [])[:200]} | note={note_p[:80]}",
+                    )
+                    view_batch = str(payload.get("activeBatchName") or bn_p)
+                    if res_park.get("source_batch_removed"):
+                        view_batch = ""
+                    out_park = {
+                        **res_park,
+                        "batches": _discover_uncommitted_batches(include_cards_for=view_batch),
+                    }
+                    self._send_json(out_park, status=200, no_cache=True)
+                else:
+                    self._send_json(res_park, status=st_park, no_cache=True)
+            except Exception as e:
+                self._send_json({"ok": False, "success": False, "error": f"Park cards failed: {e}"}, status=500)
             return
 
         if route == "/api/batches/delete-cards" and isinstance(payload, dict):

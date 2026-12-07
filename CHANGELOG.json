@@ -3,6 +3,25 @@
   "product": "Tabulas Card Hub",
   "releases": [
     {
+      "version": "0.29.0-beta.5",
+      "date": "2026-12-06",
+      "title": "Park Unknown Holdouts, Smart Commit Remainder & Partial Commit From _Parked_Unknowns",
+      "summary": "Adds a persistent _Parked_Unknowns holding batch and POST /api/batches/park-cards API so Unknown or missing-set cards can be parked safely (preserving exact 7-digit SKUs, Original_Batch provenance, Parked_At, Parked_Note, and self-contained _F/_B/_C/.webp images) while committing the rest of a batch immediately; enforces a hard Unknown-Set commit guard with 1-click Smart Commit (Commit Ready & Park Holdouts); protects parked SKUs in the global SKU high-water mark allocator; supports SKU-preserving in-place Re-Identify and Reprocess on _Parked_Unknowns with live Master_Checklist/shared-catalog reloads; and enables Partial Commit from _Parked_Unknowns so confirmed cards commit with their Original_Batch while unresolved cards stay safely parked.",
+      "sections": {
+        "Persistent _Parked_Unknowns Holding Batch & Global SKU Collision Guard": [
+          "POST /api/batches/park-cards & Self-Contained Image Materialization (Core/review_api_helpers.py, launch_tabulas_hub.py): Implemented park_batch_cards() and POST /api/batches/park-cards supporting explicit SKUs, park_all_unknowns, park_all_unconfirmed, optional quick notes, and Copy-Stack expand/split semantics (apply_to_stack=True moves all stack members; apply_to_stack=False splits out a single member). Moves _F/_B/_C/_previews/*.webp files (and materializes Stage-1 preview-only raw scans directly into _Parked_Unknowns when needed), preserves exact 7-digit SKUs alongside Holder_Type/Raw_OCR/OCR_Signals/Identification_Signals, stamps Original_Batch/Parked_At/Parked_Note, removes moved SKUs from the source manifest and SQLite scan_card_items/stage2_polish_queue (WAL/NORMAL/busy_timeout=5000), and recomputes copy stacks on both batches.",
+          "Global SKU High-Water Mark Collision Guard (Core/database.py): Hardened _scan_disk_max_sku_int() to explicitly scan Batches/_Parked_Unknowns/Batch_Inventory_Manifest.csv and active SQLite scan_card_items.preassigned_sku entries so parked 7-digit SKUs are never re-issued to incoming batches even if .sku_counter.json is stale or deleted."
+        ],
+        "Hard Unknown-Set Commit Guard, Smart Commit Remainder & Partial Parked Commit": [
+          "Smart Commit Guard & Partial Commit Pipeline (Core/commit_pipeline.py, Core/database.py, launch_tabulas_hub.py): Added a hard commit guard rejecting Unknown_Card / empty / Unknown Set / Unknown Player rows from entering Inventory.csv or _My_Collection; added auto_park_holdouts=True to auto-park Unknown and unconfirmed holdouts into _Parked_Unknowns before committing ready cards; and enabled partial commit_ready_only on _Parked_Unknowns so confirmed valid-Set rows commit into Inventory.csv preserving Original_Batch as Source_Batch while unresolved cards remain safely in _Parked_Unknowns (skipping _COMMITTED.lock and Phase-2 archival until 0 cards remain).",
+          "In-Place Re-Identify & Reprocess for _Parked_Unknowns (Core/vision_grader.py, Core/scope_staging.py): Updated reidentify_batch_cards() to force-reload Master_Checklist.csv and refresh catalog_mmap so newly downloaded TCDB sets match immediately while clearing Unknown_Card on matched rows and recomputing copy stacks; added SKU-preserving in-place reprocessing for _Parked_Unknowns inside reprocess_batch_from_scratch() with zero Archive/Raw_Scans dependency and zero SKU renumbering."
+        ],
+        "Uncommitted Batches & Guided Batch Review UI Controls": [
+          "Parked Holding Batch Tab, 1-Click Park Buttons & Smart Commit Modal (App.jsx): Styled _Parked_Unknowns as a distinct pinned 'Parked / Missing Sets (N)' tab with Ready counts and Original_Batch/Parked_Note pills; added 1-click Park buttons on GuidedReviewCardItem headers (with inline note prompt), Park Selected (N) and Park Unknowns (N) buttons in Step1BToolbar and Guided Batch Review; upgraded TwoPhaseCommitActionGroup with a Smart Commit Modal ('Commit X Ready Cards & Park Y Holdouts' + 'Review Holdouts First') and a partial-commit button ('Commit X Ready (Keep Y Parked)') when viewing _Parked_Unknowns."
+        ]
+      }
+    },
+    {
       "version": "0.29.0-beta.4",
       "date": "2026-12-06",
       "title": "Toploader-Aligned Batch-Wide Copy-Stacking, Automatic Dynamic Split/Merge Re-Stacking & 1-Click Re-Stack Batch",

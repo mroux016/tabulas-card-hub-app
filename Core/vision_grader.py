@@ -20739,9 +20739,40 @@ def reidentify_batch_cards(
         log_cb(f"🧠 Re-Identify Batch '{batch_dir.name}' ({len(df):,} cards total | mode={target_mode})...")
         log_cb("📚 Loading checklist & lazy-indexing Reference Library + Collection images...")
 
-    root_df, parallels_map, ordinary_roots, print_run_map = load_master_checklist(CHECKLIST_PATH, force_reload=False)
+    # Refresh shared mmap catalog & master checklist on Re-Identify so newly scraped TCDB
+    # checklists / Reference_Library sets are matched immediately (especially for _Parked_Unknowns).
+    try:
+        from Core.catalog_mmap import ensure_shared_catalog as _ensure_shared_cat_reid
+
+        _ensure_shared_cat_reid(force_rebuild=False)
+    except Exception:
+        pass
+    try:
+        import Core.config as _cfg_reid
+
+        eff_chk_path = Path(
+            _cfg_reid.get_live_checklist_path()
+            if callable(getattr(_cfg_reid, "get_live_checklist_path", None))
+            else _cfg_reid.CHECKLIST_PATH
+        )
+        eff_ref_dir = Path(
+            _cfg_reid.get_live_reference_templates_dir()
+            if callable(getattr(_cfg_reid, "get_live_reference_templates_dir", None))
+            else _cfg_reid.REFERENCE_TEMPLATES_DIR
+        )
+        eff_rev_dir = Path(
+            _cfg_reid.get_live_reviewed_cards_dir()
+            if callable(getattr(_cfg_reid, "get_live_reviewed_cards_dir", None))
+            else _cfg_reid.REVIEWED_CARDS_DIR
+        )
+    except Exception:
+        eff_chk_path = CHECKLIST_PATH
+        eff_ref_dir = REFERENCE_TEMPLATES_DIR
+        eff_rev_dir = REVIEWED_CARDS_DIR
+
+    root_df, parallels_map, ordinary_roots, print_run_map = load_master_checklist(eff_chk_path, force_reload=True)
     template_catalog, reviewed_by_card, reviewed_parallels = index_set_templates_and_reviewed_cards(
-        REFERENCE_TEMPLATES_DIR, REVIEWED_CARDS_DIR, lazy_vectors=True, log_cb=log_cb
+        eff_ref_dir, eff_rev_dir, lazy_vectors=True, log_cb=log_cb
     )
 
     clean_locked_set = str(locked_set or "").strip()
@@ -21110,6 +21141,12 @@ def reidentify_batch_cards(
             df.at[r_idx, "Matched_Template_Front"] = id_res["Matched_Template_Front"]
             df.at[r_idx, "Matched_Template_Back"] = id_res["Matched_Template_Back"]
             df.at[r_idx, "Needs_Review"] = "True" if id_res["Needs_Review"] else "False"
+            is_valid_reid = bool(
+                str(new_set or "").strip().lower() not in ("", "unknown", "unknown set")
+                and str(new_plr or "").strip().lower() not in ("", "unknown", "unknown card", "unknown player")
+            )
+            if "Unknown_Card" in df.columns:
+                df.at[r_idx, "Unknown_Card"] = "False" if is_valid_reid else "True"
         except Exception:
             pass
 
@@ -21118,6 +21155,37 @@ def reidentify_batch_cards(
 
     flush_neural_embeddings_if_dirty()
     df, _, renamed_cnt = apply_manifest_overrides_and_rename(batch_dir, df_override=df)
+    # Sync `unknown_card` / `needs_review` in batch_items_metadata.json and recompute copy stacks
+    try:
+        from Core.review_api_helpers import (
+            is_unknown_or_unmatched_card_row,
+            load_batch_items_metadata,
+            save_batch_items_metadata,
+        )
+
+        meta_sync = load_batch_items_metadata(batch_dir)
+        meta_changed = False
+        for _, m_row in df.iterrows():
+            r_dict = m_row.to_dict()
+            sk_m = str(r_dict.get("SKU") or "").strip()
+            if not sk_m:
+                continue
+            cur_m = dict(meta_sync.get(sk_m) or {})
+            unk_now = is_unknown_or_unmatched_card_row(r_dict, None)
+            if cur_m.get("unknown_card") != unk_now:
+                cur_m["unknown_card"] = unk_now
+                meta_sync[sk_m] = cur_m
+                meta_changed = True
+        if meta_changed:
+            save_batch_items_metadata(batch_dir, meta_sync)
+    except Exception:
+        pass
+    try:
+        from Core.copy_stacker import recompute_batch_copy_stacks
+
+        recompute_batch_copy_stacks(batch_dir.name, respect_detached=True, batch_dir=batch_dir)
+    except Exception:
+        pass
     return df, changed_count, renamed_cnt
 
 

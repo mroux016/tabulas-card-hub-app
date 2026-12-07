@@ -1902,6 +1902,127 @@ def reprocess_batch_from_scratch(payload: Optional[dict[str, Any]] = None) -> tu
             "error": f"Cannot reprocess already-committed batch '{batch_name}'.",
         }
 
+    # Dedicated in-place reprocess for persistent `_Parked_Unknowns` holding batch:
+    # preserves every card's exact non-contiguous 7-digit SKU, Original_Batch, Parked_At,
+    # Parked_Note, and Holder_Type directly from `_Parked_Unknowns`'s `_F`/`_B` files without
+    # requiring `Archive/Raw_Scans/_Parked_Unknowns` or contiguous SKU reallocation!
+    if batch_name == "_Parked_Unknowns" or b_dir.name == "_Parked_Unknowns":
+        parked_man_p = b_dir / "Batch_Inventory_Manifest.csv"
+        if not b_dir.is_dir() or not parked_man_p.is_file():
+            return 404, {
+                "ok": False,
+                "success": False,
+                "error": f"No manifest found for holding batch '{batch_name}'.",
+            }
+        try:
+            from Core.review_api_helpers import (
+                is_unknown_or_unmatched_card_row,
+                save_batch_items_metadata,
+                write_manifest_csv_rows,
+            )
+
+            p_fields, p_rows = read_manifest_csv_rows(parked_man_p)
+            if not p_rows:
+                return 200, {
+                    "ok": True,
+                    "success": True,
+                    "batch_name": "_Parked_Unknowns",
+                    "restored_pairs": 0,
+                    "changed_cards": 0,
+                    "keep_manual_overrides": keep_manual,
+                    "in_place_parked_reprocess": True,
+                }
+            # Snapshot exact provenance & SKUs before re-identifying so nothing can drift
+            provenance_by_sku: dict[str, dict[str, str]] = {}
+            for pr in p_rows:
+                sk_p = str(pr.get("SKU") or "").strip()
+                if not sk_p:
+                    continue
+                provenance_by_sku[sk_p] = {
+                    "Original_Batch": str(pr.get("Original_Batch") or "").strip(),
+                    "Parked_At": str(pr.get("Parked_At") or "").strip(),
+                    "Parked_Note": str(pr.get("Parked_Note") or "").strip(),
+                    "Holder_Type": str(pr.get("Holder_Type") or "").strip(),
+                }
+                if not keep_manual:
+                    if "Manual_Override" in pr:
+                        pr["Manual_Override"] = "False"
+                    if "Excluded_Identities" in pr:
+                        pr["Excluded_Identities"] = ""
+            if not keep_manual:
+                write_manifest_csv_rows(parked_man_p, p_fields, p_rows)
+
+            # Force fresh catalog check so newly downloaded TCDB checklists/templates match immediately
+            try:
+                from Core.catalog_mmap import ensure_shared_catalog
+
+                ensure_shared_catalog(force_rebuild=False)
+            except Exception:
+                pass
+
+            from Core.vision_grader import reidentify_batch_cards
+
+            df_out, changed_cnt, _ = reidentify_batch_cards(
+                b_dir,
+                target_mode="flagged_and_suspect" if keep_manual else "all",
+            )
+
+            # Re-verify provenance columns survived intact and sync batch_items_metadata.json
+            f_after, r_after = read_manifest_csv_rows(parked_man_p)
+            for col_req in ("Original_Batch", "Parked_At", "Parked_Note"):
+                if col_req not in f_after:
+                    f_after.append(col_req)
+            p_meta = load_batch_items_metadata(b_dir)
+            for row_a in r_after:
+                sk_a = str(row_a.get("SKU") or "").strip()
+                prov = provenance_by_sku.get(sk_a) or {}
+                for pk_col, pv_val in prov.items():
+                    if pv_val and not str(row_a.get(pk_col) or "").strip():
+                        row_a[pk_col] = pv_val
+                m_a = dict(p_meta.get(sk_a) or {})
+                m_a["unknown_card"] = is_unknown_or_unmatched_card_row(row_a, None)
+                if prov.get("Original_Batch"):
+                    m_a["original_batch"] = prov["Original_Batch"]
+                if prov.get("Parked_At"):
+                    m_a["parked_at"] = prov["Parked_At"]
+                if prov.get("Parked_Note"):
+                    m_a["parked_note"] = prov["Parked_Note"]
+                p_meta[sk_a] = m_a
+            write_manifest_csv_rows(parked_man_p, f_after, r_after)
+            save_batch_items_metadata(b_dir, p_meta)
+
+            try:
+                from Core.copy_stacker import recompute_batch_copy_stacks
+
+                recompute_batch_copy_stacks(
+                    "_Parked_Unknowns",
+                    respect_detached=keep_manual,
+                    batch_dir=b_dir,
+                    db_path=db_path,
+                )
+            except Exception:
+                pass
+
+            with _MANIFEST_MEM_CACHE_LOCK:
+                _MANIFEST_MEM_CACHE.clear()
+                _ITEMS_META_MEM_CACHE.clear()
+
+            return 200, {
+                "ok": True,
+                "success": True,
+                "batch_name": "_Parked_Unknowns",
+                "restored_pairs": len(r_after),
+                "changed_cards": int(changed_cnt or 0),
+                "keep_manual_overrides": keep_manual,
+                "in_place_parked_reprocess": True,
+            }
+        except Exception as exc_park_rp:
+            return 500, {
+                "ok": False,
+                "success": False,
+                "error": f"Failed reprocessing '{batch_name}': {exc_park_rp}",
+            }
+
     scan_roots = _get_live_scan_roots()
     incoming_root = scan_roots[0]
     incoming_root.mkdir(parents=True, exist_ok=True)
