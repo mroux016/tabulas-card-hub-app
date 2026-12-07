@@ -3,6 +3,25 @@
   "product": "Tabulas Card Hub",
   "releases": [
     {
+      "version": "0.29.0-beta.6",
+      "date": "2026-12-06",
+      "title": "Exclusive Atomic Stage-2 SKU Claiming, Per-Worker Lane Telemetry & Post-Commit Auto-Grading",
+      "summary": "Eliminates duplicate simultaneous Stage-2 SKU claiming and premature uncommitted batch grading: hardens stage2_polish_queue with strictly exclusive BEGIN IMMEDIATE atomic single-row claiming (ORDER BY priority ASC, rowid ASC LIMIT 1, WHERE rowid = ? AND status = 'pending', cursor.rowcount == 1, explicit COMMIT;), 64-bit Win32 PID liveness checking, and (scope, batch_or_set, sku) enqueue deduplication; isolates /api/lanes and Task Monitor per-worker cards strictly to each lane's own claimed_by row so Worker #1 and Worker #2 always display distinct active SKUs; stops auto-enqueueing uncommitted batches during Stage-1/2 scan ingestion and Guided Review; and triggers post-commit auto-grading strictly from commit_pipeline.py on committed _My_Collection SKUs (ungraded / missing centering or _C.jpg) while preserving manual Re-Grade Batch / Grade Unfinished Cards (force_uncommitted=True).",
+      "sections": {
+        "Strictly Exclusive Atomic Stage-2 SKU Claiming & Deduplication": [
+          "Atomic Single-Row Claiming & Explicit COMMIT; (Core/global_scan_queue.py, cli.py): Added claim_next_stage2_polish_item() inside _begin_immediate_with_retry(conn) to recover stale/dead-PID claims first, atomically select 1 pending row (ORDER BY priority ASC, rowid ASC LIMIT 1) whose SKU is not actively claimed, update WHERE rowid = ? AND status = 'pending' with claimed_by = lane_id ('slot_polish_1' vs 'slot_polish_2'), verify cursor.rowcount == 1, and execute explicit conn.execute('COMMIT;'); cached schema migration to eliminate per-claim DDL contention and deduplicated enqueue inserts across (scope, batch_or_set, sku) and active SKUs.",
+          "64-Bit Win32 PID Liveness & Live-Claim Protection (Core/config.py, Core/global_scan_queue.py): Fixed _is_lock_holder_pid_alive() with explicit 64-bit ctypes wintypes.HANDLE argtypes/restype so live worker PIDs are never falsely treated as dead, and hardened reconcile_missing_stage2_items() so active claims owned by live worker PIDs are never released back to pending."
+        ],
+        "Distinct Per-Worker SKU & Progress Telemetry in /api/lanes": [
+          "Per-Lane SQLite Claim & Job State Isolation (Core/global_scan_queue.py, cli.py, launch_tabulas_hub.py, App.jsx): Populated slot_polish_1 and slot_polish_2 lane cards in /api/lanes strictly from each lane's own claimed SQLite row (WHERE status = 'claimed' AND claimed_by = lane_id) plus per-lane job_state_<lane>.json telemetry rather than sharing a global latest_claimed record, ensuring Worker #1 displays 'Grading SKU 1019612' while Worker #2 displays 'Grading SKU 1019613' with independent batch, subtitle, elapsed, and progress fields."
+        ],
+        "Strict Post-Commit Auto-Grading & Manual Override Preservation": [
+          "Stop Auto-Enqueueing Uncommitted Batches (Core/global_scan_queue.py, Core/review_api_helpers.py, launch_tabulas_hub.py): Removed Stage-1/2 scan ingestion auto-enqueueing of uncommitted Batches/<batch> cards and Guided Review confirmation/rotation auto-enqueueing so uncommitted batches stay 100% uncontended prior to Commit.",
+          "Post-Commit Auto-Enqueue in commit_pipeline.py & Manual Override (Core/commit_pipeline.py, Core/global_scan_queue.py, Core/vision_grader.py, launch_tabulas_hub.py, cli.py, App.jsx): Wired commit_batches() (including auto_park_holdouts=True and partial commit_ready_only=True commits from _Parked_Unknowns) to auto-enqueue strictly the committed _My_Collection SKUs missing Est_PSA, Centering_LR/TB, or _C.jpg into stage2_polish_queue and wake slot_polish_1..2 only when 0 Stage-0/1/2 scan items are pending or claimed; preserved explicit manual pre-commit batch grading via Re-Grade Batch / Grade Unfinished Cards (force_uncommitted=True) and Stage-1 Fast-ID fallback in regrade_batch_cards()."
+        ]
+      }
+    },
+    {
       "version": "0.29.0-beta.5",
       "date": "2026-12-06",
       "title": "Park Unknown Holdouts, Smart Commit Remainder & Partial Commit From _Parked_Unknowns",

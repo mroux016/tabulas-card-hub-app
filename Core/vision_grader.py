@@ -21248,6 +21248,32 @@ def regrade_batch_cards(
                 regraded_count += 1
             except Exception:
                 pass
+        else:
+            # Stage-1 Fast-ID uncommitted batch fallback: load raw scan / preview via `run_stage2_polish_for_sku`
+            sku_row = str(row.get("SKU") or "").strip()
+            if sku_row and str(row.get("Is_Graded", "False")).strip().lower() != "true":
+                try:
+                    from Core.batch_processor import run_stage2_polish_for_sku
+
+                    s2_r = run_stage2_polish_for_sku(
+                        batch_dir,
+                        sku_row,
+                        manifest_row=row.to_dict(),
+                        write_corners=bool(regenerate_corner_sheets),
+                        persist_manifest=False,
+                        log_cb=log_cb,
+                    )
+                    if isinstance(s2_r, dict) and s2_r.get("ok"):
+                        for k_g, v_g in (s2_r.get("grade_fields") or {}).items():
+                            if k_g in df.columns:
+                                df.at[idx, k_g] = str(v_g)
+                        if s2_r.get("corners_file") and "Corners_File" in df.columns:
+                            df.at[idx, "Corners_File"] = str(s2_r["corners_file"])
+                        if "Stage2_Status" in df.columns:
+                            df.at[idx, "Stage2_Status"] = "done"
+                        regraded_count += 1
+                except Exception:
+                    pass
         if progress_callback is not None:
             progress_callback(pos_i, total_rows, df.loc[idx].to_dict())
 

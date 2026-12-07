@@ -1416,6 +1416,44 @@ def commit_batches(
             if log_cb:
                 log_cb(f"  [!] Warning: Auto Sales Strategy recalculation skipped: {strat_err}")
 
+    # Post-Commit Stage-3 Pre-Grade Trigger (strictly committed `_My_Collection` SKUs only;
+    # wakes `slot_polish_1` + `slot_polish_2` ONLY when 0 Stage-0/1/2 scan items are pending/claimed)
+    stage3_grading_res: dict[str, Any] = {
+        "ok": True,
+        "enqueued": 0,
+        "matched_skus": [],
+        "workers_started": 0,
+        "dormant": False,
+        "slots": [],
+    }
+    if all_new_rows:
+        committed_skus_for_s3 = [
+            str(r.get("SKU") or "").strip()
+            for r in all_new_rows
+            if str(r.get("SKU") or "").strip()
+        ]
+        if committed_skus_for_s3:
+            try:
+                from Core.global_scan_queue import enqueue_committed_skus_for_stage3
+
+                stage3_grading_res = enqueue_committed_skus_for_stage3(
+                    skus=committed_skus_for_s3,
+                    batch_name="Committed_Inventory",
+                    db_path=paths["cache_system_dir"] / "global_scan_queue.sqlite3",
+                )
+                if log_cb and int(stage3_grading_res.get("enqueued") or 0) > 0:
+                    mode_s3 = (
+                        "dormant (scan queue active)"
+                        if stage3_grading_res.get("dormant")
+                        else f"started ({stage3_grading_res.get('workers_started', 0)} worker(s))"
+                    )
+                    log_cb(
+                        f"📐 Post-Commit Pre-Grade queued {stage3_grading_res['enqueued']} committed SKU(s) -> {mode_s3}."
+                    )
+            except Exception as s3_err:
+                if log_cb:
+                    log_cb(f"  [!] Warning: Post-Commit Stage-2 pre-grade trigger skipped: {s3_err}")
+
     # Build Phase 2 manifest (archive + prototypes + visual cache invalidation)
     synced_by_sku: dict[str, dict] = {}
     if isinstance(synced_df, pd.DataFrame) and not synced_df.empty and "SKU" in synced_df.columns:
@@ -1578,6 +1616,7 @@ def commit_batches(
         "moved_images": moved_images_tot,
         "skus": [str(r.get("SKU") or "") for r in all_new_rows],
         "commit_ids": commit_ids_out,
+        "stage3_grading": stage3_grading_res,
         "locked_batches": [],
         "phase2_detached": bool((not wait_phase2) and phase2_pid > 0),
         "phase2_pid": phase2_pid,

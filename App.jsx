@@ -1,7 +1,7 @@
 // @ts-nocheck
 const { useState, useEffect, useMemo, useRef, useCallback, memo } = React;
 
-const APP_VERSION = "0.29.0-beta.5";
+const APP_VERSION = "0.29.0-beta.6";
 
 // Optional Mobile Companion Bearer Token auto-attach for non-loopback Tailscale/LAN sessions
 if (typeof window !== 'undefined' && typeof window.fetch === 'function' && !window.__tabulasBearerFetchInstalled) {
@@ -3803,15 +3803,17 @@ function Step1BToolbar({
           const targets = isAllBatchesView ? sortedBatches : [currentBatchObj];
           targets.forEach((bObj) => {
             triggerJob('ingest_inventory', `Re-Grade Batch (${bObj.batchName})`, 'regrade_batch', {
+              batch_name: bObj.batchName,
               batch_dir: bObj.folderPath,
               regenerate_corner_sheets: true,
+              force_uncommitted: true,
               estimated_total: Math.max(1, Number(bObj.cardCount || 1)),
             });
           });
         }}
         className="px-2.5 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-amber-300 font-semibold text-xs"
       >
-        🔄 Re-Grade {isAllBatchesView ? 'All' : 'Batch'}
+        📐 Re-Grade {isAllBatchesView ? 'All' : 'Batch'}
       </button>
       {showReprocessModal && (() => {
         const modalBody = (
@@ -29875,7 +29877,7 @@ function App() {
 
           const s2WorkersRaw = Array.isArray(qSum.stage2_workers) ? qSum.stage2_workers : [];
           const s2Slots = ['slot_polish_1', 'slot_polish_2'].map((lk, idx) => {
-            const fromQ = s2WorkersRaw.find((w) => w && (w.lane === lk || w.slot === lk || w.worker_index === idx + 1)) || s2WorkersRaw[idx] || {};
+            const fromQ = s2WorkersRaw.find((w) => w && (w.lane === lk || w.slot === lk)) || {};
             const laneObj = liveLanes[lk] || {};
             return { laneKey: lk, idx: idx + 1, q: fromQ, lane: laneObj };
           });
@@ -30024,9 +30026,9 @@ function App() {
 
                 {/* Stage-2 CPU Pre-Grade #1 & #2 */}
                 {s2Slots.map(({ laneKey, idx, q, lane }) => {
-                  const isRun = lane.status === 'RUNNING' || q.status === 'RUNNING';
-                  const activeBatch = q.batch_name || lane.active_set_name || lane.sub_name || '—';
-                  const curSku = q.current_sku || lane.current_item || lane.detail || 'Idle';
+                  const isRun = lane.status === 'RUNNING' || String(q.status || '').toUpperCase() === 'RUNNING';
+                  const activeBatch = q.batch_name || q.active_batch || lane.batch || lane.batch_name || lane.active_set_name || lane.sub_name || '—';
+                  const curSku = q.subtitle || (q.current_sku ? `Grading SKU ${q.current_sku}` : '') || lane.subtitle || (lane.current_sku ? `Grading SKU ${lane.current_sku}` : '') || lane.current_item || lane.detail || 'Idle';
                   const pct = safeNum(q.percent ?? lane.percent, 0);
                   return (
                     <div key={laneKey} className={`p-3 rounded-xl border space-y-2 ${isRun ? 'bg-violet-950/35 border-violet-500/60' : 'bg-slate-950/80 border-slate-800'}`}>

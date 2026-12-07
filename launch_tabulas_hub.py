@@ -3128,6 +3128,103 @@ def _get_live_lanes_and_logs() -> dict:
         except Exception:
             active_q_summary = {}
 
+        # Synchronize `slot_polish_1` and `slot_polish_2` strictly from each lane's own SQLite claimed row
+        # (`WHERE status = 'claimed' AND claimed_by = lane_id`) + per-lane state file (never shared globally).
+        try:
+            s2_workers_list = active_q_summary.get("stage2_workers") if isinstance(active_q_summary, dict) else []
+            s2_by_lane: dict[str, dict] = {}
+            for w_item in (s2_workers_list or []):
+                if isinstance(w_item, dict):
+                    w_slot = str(w_item.get("slot") or w_item.get("lane") or "").strip()
+                    if w_slot in ("slot_polish_1", "slot_polish_2"):
+                        s2_by_lane[w_slot] = w_item
+
+            s2_done_all = int((active_q_summary or {}).get("stage2_completed") or 0)
+            s2_tot_raw = int((active_q_summary or {}).get("stage2_total") or 0)
+            s2_tot_all = max(1, s2_tot_raw or 1)
+            s2_rem_all = int((active_q_summary or {}).get("stage2_queued") or 0) + int((active_q_summary or {}).get("stage2_in_progress") or 0)
+            s2_pct_all = (
+                min(99, int(round(100.0 * s2_done_all / float(s2_tot_all))))
+                if s2_rem_all > 0
+                else (100 if s2_done_all > 0 else 0)
+            )
+            claimed_by_other_lane = {
+                lk_o: str((s2_by_lane.get(lk_o) or {}).get("current_sku") or "").strip()
+                for lk_o in ("slot_polish_1", "slot_polish_2")
+            }
+            active_proc_ids = {str(p.get("id") or "") for p in active_processes}
+
+            for idx_p, lk_p in enumerate(("slot_polish_1", "slot_polish_2"), start=1):
+                st_lane = safe_states.get(lk_p)
+                if not isinstance(st_lane, dict):
+                    st_lane = cli._default_idle_state(lk_p)
+                    safe_states[lk_p] = st_lane
+                w_q = s2_by_lane.get(lk_p) or {}
+                own_sku = str(w_q.get("current_sku") or "").strip()
+                own_batch = str(w_q.get("batch_name") or w_q.get("active_batch") or "").strip()
+                own_status_l = str(w_q.get("status") or "").strip().lower()
+                sibling_skus = {v for k_s, v in claimed_by_other_lane.items() if k_s != lk_p and v}
+
+                if own_sku and own_status_l == "running":
+                    if st_lane.get("status") not in ("RUNNING", "PAUSED"):
+                        st_lane["status"] = "RUNNING"
+                        st_lane["job_type"] = "stage2_polish"
+                        st_lane["job_icon"] = "📐"
+                        st_lane["title"] = str(w_q.get("title") or f"📐 Stage-2 CPU Pre-Grade Worker #{idx_p}")
+                        st_lane["process_name"] = st_lane["title"]
+                        st_lane["is_terminal"] = False
+                        st_lane["is_paused"] = False
+                    if int(w_q.get("pid") or 0) > 0 and not int(st_lane.get("pid") or 0):
+                        st_lane["pid"] = int(w_q["pid"])
+                    st_lane["current_sku"] = own_sku
+                    st_lane["batch"] = own_batch
+                    st_lane["batch_name"] = own_batch
+                    st_lane["active_set_name"] = own_batch
+                    st_lane["sub_name"] = own_batch
+                    st_lane["sub_label"] = own_batch
+                    st_lane["subtitle"] = f"Grading SKU {own_sku}"
+                    st_lane["current_item"] = (
+                        f"📐 [{own_batch}] Grading SKU {own_sku}" if own_batch else f"📐 Grading SKU {own_sku}"
+                    )
+                    st_lane["current"] = s2_done_all
+                    st_lane["total"] = s2_tot_all
+                    st_lane["completed_cards"] = s2_done_all
+                    st_lane["total_cards"] = s2_tot_raw or s2_tot_all
+                    if not st_lane.get("percent"):
+                        st_lane["percent"] = s2_pct_all
+                    if float(st_lane.get("active_elapsed_seconds") or 0.0) <= 0.0 and float(w_q.get("elapsed_sec") or 0.0) > 0.0:
+                        st_lane["active_elapsed_seconds"] = round(float(w_q["elapsed_sec"]), 1)
+                        st_lane["elapsed_seconds"] = st_lane["active_elapsed_seconds"]
+                    if lk_p not in active_proc_ids:
+                        active_processes.append({
+                            "id": lk_p,
+                            "title": str(st_lane.get("process_name") or st_lane.get("title") or lk_p),
+                            "job_type": "stage2_polish",
+                            "status": str(st_lane.get("status") or "RUNNING"),
+                            "is_background": False,
+                            "active_elapsed_seconds": float(st_lane.get("active_elapsed_seconds") or 0.0),
+                            "paused_at_epoch": st_lane.get("paused_at_epoch", None),
+                            "total_paused_seconds": float(st_lane.get("total_paused_seconds") or 0.0),
+                            "proxy_profile": "",
+                            "cloudflare_captcha_needed": False,
+                            "cloudflare_captcha_ts": 0.0,
+                            "cloudflare_alert_id": "",
+                        })
+                        active_proc_ids.add(lk_p)
+                else:
+                    cur_l_sku = str(st_lane.get("current_sku") or "").strip()
+                    if not cur_l_sku or cur_l_sku in sibling_skus or st_lane.get("status") not in ("RUNNING", "PAUSED"):
+                        st_lane["current_sku"] = ""
+                        st_lane["subtitle"] = (
+                            str(st_lane.get("subtitle") or st_lane.get("current_item") or "Idle")
+                            if st_lane.get("status") in ("RUNNING", "PAUSED")
+                            else "Idle"
+                        )
+                    else:
+                        st_lane["subtitle"] = f"Grading SKU {cur_l_sku}"
+        except Exception:
+            pass
+
         return {
             "lanes": safe_states,
             "logs": logs_by_lane,
@@ -6625,11 +6722,47 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
 
         if route == "/api/inventory/backfill-stage2":
             from Core.database import load_inventory_df
-            from Core.global_scan_queue import enqueue_stage2_polish, ensure_stage2_polish_workers
+            from Core.global_scan_queue import (
+                _committed_row_needs_stage2_pregrade,
+                enqueue_batch_for_manual_pregrade,
+                enqueue_stage2_polish,
+                ensure_stage2_polish_workers,
+            )
 
             pl = payload if isinstance(payload, dict) else {}
             force_flag = bool(pl.get("force", False))
+            force_uncommitted = bool(pl.get("force_uncommitted", False))
+            target_batch_raw = str(pl.get("batch_name") or pl.get("batchName") or "").strip()
             req_skus = {str(s).strip() for s in (pl.get("skus") or []) if str(s or "").strip()}
+
+            # Explicit manual pre-commit batch grading (`force_uncommitted=True` + `batch_name`)
+            if force_uncommitted and target_batch_raw:
+                man_res = enqueue_batch_for_manual_pregrade(
+                    target_batch_raw,
+                    skus=sorted(req_skus) if req_skus else None,
+                    only_unfinished=bool(pl.get("only_unfinished", False)),
+                    force_uncommitted=True,
+                    force_workers=force_flag,
+                )
+                if man_res.get("matched_skus"):
+                    _bump_revision("batches")
+                    _bump_revision("lanes")
+                self._send_json(
+                    {
+                        "success": True,
+                        "ok": True,
+                        "batch_name": target_batch_raw,
+                        "enqueued": int(man_res.get("enqueued") or 0),
+                        "matched": len(man_res.get("matched_skus") or []),
+                        "skus": list(man_res.get("matched_skus") or []),
+                        "workers_started": int(man_res.get("workers_started") or 0),
+                        "dormant": bool(man_res.get("dormant", False)),
+                        "force": force_flag,
+                        "force_uncommitted": True,
+                    }
+                )
+                return
+
             min_sku_raw = pl.get("min_sku")
             min_sku_val: Optional[int] = None
             if min_sku_raw is not None and str(min_sku_raw).strip():
@@ -6639,17 +6772,13 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                     min_sku_val = None
 
             inv_df = load_inventory_df()
-            by_batch: dict[str, list[str]] = {}
             matched_skus: list[str] = []
             if inv_df is not None and not inv_df.empty and "SKU" in inv_df.columns:
                 for _, row in inv_df.iterrows():
                     sku_s = str(row.get("SKU") or "").strip()
                     if not sku_s:
                         continue
-                    if str(row.get("Is_Graded") or "False").strip().lower() == "true":
-                        continue
-                    est_psa = str(row.get("Est_PSA") or "").strip().upper()
-                    if est_psa not in ("", "-", "N/A", "NONE"):
+                    if not _committed_row_needs_stage2_pregrade(row, REVIEWED_CARDS_DIR):
                         continue
                     if req_skus:
                         if sku_s not in req_skus:
@@ -6660,28 +6789,24 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                                 continue
                         except Exception:
                             continue
-                    else:
-                        g_notes = str(row.get("Grading_Notes") or "").strip()
-                        if g_notes and "stage-1 fast id" not in g_notes.lower():
-                            continue
-                    bn = str(row.get("Source_Batch") or "").strip() or "Committed_Inventory"
-                    by_batch.setdefault(bn, []).append(sku_s)
                     matched_skus.append(sku_s)
 
             total_enqueued = 0
             workers_started = 0
-            for bn, skus_b in by_batch.items():
+            dormant_s2 = False
+            if matched_skus:
                 eq_res = enqueue_stage2_polish(
-                    bn,
-                    skus_b,
+                    "Committed_Inventory",
+                    matched_skus,
                     source="inventory_backfill",
+                    scope="committed",
+                    batch_or_set="_My_Collection",
+                    priority=100,
                     out_dir="",
                     start_workers=False,
                     force_requeue=True,
                 )
-                total_enqueued += int(eq_res.get("enqueued") or 0)
-            dormant_s2 = False
-            if matched_skus:
+                total_enqueued = int(eq_res.get("enqueued") or 0)
                 w_res = ensure_stage2_polish_workers(force=force_flag)
                 workers_started = int(w_res.get("workers_started") or 0)
                 dormant_s2 = bool(w_res.get("dormant", False))
@@ -6742,22 +6867,9 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                 any_deferred = bool(explicit_defer)
 
             def _maybe_enqueue_stage2_for_confirmed_skus(confirmed_skus_list: list[str]) -> None:
-                if not b_name or not confirmed_skus_list:
-                    return
-                skus_snapshot = list(confirmed_skus_list)
-                batch_snapshot = str(b_name)
-
-                def _bg_enqueue() -> None:
-                    try:
-                        from Core.global_scan_queue import enqueue_confirmed_skus_for_stage2
-                        enqueue_confirmed_skus_for_stage2(batch_snapshot, skus_snapshot)
-                    except Exception:
-                        pass
-
-                try:
-                    threading.Thread(target=_bg_enqueue, daemon=True, name="stage2-confirm-enqueue").start()
-                except Exception:
-                    pass
+                # v0.29.0-beta.6: Uncommitted batches stay 100% uncontended during Guided Review.
+                # Post-commit auto-grading runs strictly inside `commit_batches()` on committed `_My_Collection` SKUs.
+                return
 
             if confirm_only and updates_list:
                 res_confirm = fast_confirm_batch_cards(
@@ -8569,8 +8681,8 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
 
                 _bump_revision("batches")
                 _bump_revision("commit_status")
-                s3_post_res: dict = {}
-                if res_commit.get("skus"):
+                s3_post_res: dict = dict(res_commit.get("stage3_grading") or {}) if isinstance(res_commit.get("stage3_grading"), dict) else {}
+                if not s3_post_res and res_commit.get("skus"):
                     try:
                         from Core.global_scan_queue import enqueue_committed_skus_for_stage3
 
