@@ -980,14 +980,17 @@ def get_memory_stats(
 def _terminate_pid_tree_safely(root_pid: int, timeout_sec: float = 1.5) -> list[int]:
     """
     Terminates `root_pid` and all of its descendant subprocesses cleanly:
-      `terminate()` -> short wait (`timeout_sec`) -> `kill()` fallback.
+      `terminate()` -> short wait (`timeout_sec`) -> `kill()` + Windows `taskkill /F /T /PID` fallback
+      (timeout=3s) for both wrapper and child worker PIDs.
     NEVER calls global `taskkill /IM`.
     """
     pid_i = int(root_pid or 0)
-    if pid_i <= 0 or pid_i in _get_current_process_ancestors():
+    ancestors = _get_current_process_ancestors()
+    if pid_i <= 0 or pid_i in ancestors:
         return []
 
     terminated_pids: list[int] = []
+    still_alive = False
     if _psutil is not None:
         try:
             parent = _psutil.Process(pid_i)
@@ -1005,7 +1008,7 @@ def _terminate_pid_tree_safely(root_pid: int, timeout_sec: float = 1.5) -> list[
         # Terminate children first, then parent
         for p in procs:
             try:
-                if int(p.pid) not in _get_current_process_ancestors():
+                if int(p.pid) not in ancestors:
                     p.terminate()
                     terminated_pids.append(int(p.pid))
             except Exception:
@@ -1015,18 +1018,34 @@ def _terminate_pid_tree_safely(root_pid: int, timeout_sec: float = 1.5) -> list[
             _gone, alive = _psutil.wait_procs(procs, timeout=max(0.1, float(timeout_sec)))
             for p in alive:
                 try:
-                    if int(p.pid) not in _get_current_process_ancestors():
+                    if int(p.pid) not in ancestors:
                         p.kill()
                 except Exception:
                     pass
             if alive:
-                _psutil.wait_procs(alive, timeout=0.5)
+                _gone2, alive2 = _psutil.wait_procs(alive, timeout=0.5)
+                still_alive = bool(alive2)
         except Exception:
-            pass
+            still_alive = True
     else:
+        still_alive = True
         try:
             os.kill(pid_i, signal.SIGTERM)
             terminated_pids.append(pid_i)
+        except Exception:
+            pass
+
+    if os.name == "nt" and (still_alive or _psutil is None):
+        try:
+            tk_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(pid_i)],
+                capture_output=True,
+                timeout=3,
+                creationflags=tk_flags,
+            )
+            if pid_i not in terminated_pids:
+                terminated_pids.append(pid_i)
         except Exception:
             pass
 

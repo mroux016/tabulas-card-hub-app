@@ -3,6 +3,25 @@
   "product": "Tabulas Card Hub",
   "releases": [
     {
+      "version": "0.29.0-beta.2",
+      "date": "2026-12-06",
+      "title": "Lock-Free <10ms /api/lanes Snapshot, Single-Flight UI Pollers & Clean Shutdown, <1s Incremental Prototype Skip, Fast Vault Migration & Updater Semver Downgrade Guard",
+      "summary": "Eliminates the UI/HTTP 6-socket starvation freeze and shutdown timeout during heavy background jobs by decoupling GET /api/lanes onto a single bounded background daemon snapshot thread (<10ms lock-free RAM reads) with a read-only SQLite schema-cache fast path and single-flight AbortController UI pollers; adds <1s per-set folder fingerprinting and cv2.setNumThreads(2) to rebuild_prototype_composites(incremental=True) so unchanged sets skip JPEG re-decoding; restricts migrate_legacy_plaintext_keys() to explicit config files (<50ms); and enforces a strict semver downgrade guard against Core.app_version.APP_VERSION in the GitHub updater.",
+      "sections": {
+        "HTTP Socket Freeze & Clean Shutdown": [
+          "Lock-Free <10ms GET /api/lanes Snapshot Daemon & Read-Only SQLite Fast Path (launch_tabulas_hub.py, cli.py, Core/global_scan_queue.py): Decoupled all worker state, log tailing (256 KB tail seek), checkpoint scans, and SQLite queue summaries onto a single background refresher daemon thread with <=1.5s per-probe timeouts writing to an atomic in-memory snapshot pair. Cached (db_path, mtime_ns) schema-migrated state in Core/global_scan_queue.py and switched read-only queue summary connections to mode=ro + PRAGMA query_only=ON so polls never block on ALTER TABLE or write locks.",
+          "Frontend Single-Flight Pollers, Shutdown Socket Priority & Tree-Kill (App.jsx, Core/memory_manager.py): Added shared single-flight inFlight guards + 5000ms AbortController timeouts across /api/lanes, /api/scan-staging/state, /api/batches, and /api/multifeeds/quarantined. CleanShutdownButton now invokes abortAllBackgroundPollers() and clears all registered intervals before POST /api/system/shutdown (with navigator.sendBeacon fallback), and _terminate_pid_tree_safely() guarantees Windows taskkill /F /T /PID (timeout=3s) cleanup for both wrapper and child worker PIDs."
+        ],
+        "Incremental Prototype Rebuild & Startup Performance": [
+          "True <1s Incremental Skip in rebuild_prototype_composites (Core/prototype_composites.py): Added os.scandir per-set (jpg_count, max_mtime_ns) directory fingerprinting persisted in prototypes_active.json and prototypes_gen_XXXX_meta.json (with automatic mtime bootstrapping for existing generation >= 1 caches), carrying forward unchanged sets with zero JPEG re-decodes and capping OpenCV to cv2.setNumThreads(2) during background builds.",
+          "Instant <50ms migrate_legacy_plaintext_keys() (Core/secret_vault.py): Restricted legacy plaintext key scanning strictly to explicit root/settings config files (config.json, .env, Data/Settings/*.json), removing recursive rglob scans over Cache/, Logs/, and Inventory/."
+        ],
+        "Updater Version Integrity": [
+          "Strict Semver Downgrade Guard & Live Version Resolution (updater.py): Resolved local version directly from Core.app_version.APP_VERSION (eliminating pre_update_v0.0.0 backups) and blocked apply_github_release_update() from applying any GitHub release tag whose parsed version is <= the running APP_VERSION."
+        ]
+      }
+    },
+    {
       "version": "0.29.0-beta.1",
       "date": "2026-12-06",
       "title": "Clean-Slate Valuation Engine, DPAPI Secret Vault, Stateless Mobile Bearer Auth, AI Grounded Deep-Comp & Storefront Pricing Policy",

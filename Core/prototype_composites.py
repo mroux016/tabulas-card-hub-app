@@ -1491,6 +1491,109 @@ def _build_set_prototypes(
     return proto_cards_out, proto_finishes_out, family_meta_list
 
 
+def _scan_set_folder_fingerprints(ref_root: Path) -> dict[str, dict[str, Any]]:
+    """
+    Fast `os.scandir`-based per-set directory fingerprinting:
+      `{ set_folder: { "set_key": str, "jpg_count": int, "max_mtime_ns": int, "is_flat": bool } }`
+    Supports both nested `<Reference_Library>/<Set Folder>/...` layouts and loose flat files.
+    """
+    fps: dict[str, dict[str, Any]] = {}
+    if not ref_root.exists():
+        return fps
+
+    def _scan_dir_tree(root_dir: Path) -> tuple[int, int]:
+        cnt = 0
+        max_mt = 0
+        stack = [str(root_dir)]
+        while stack:
+            cur = stack.pop()
+            try:
+                with os.scandir(cur) as it:
+                    for ent in it:
+                        try:
+                            if ent.is_dir(follow_symlinks=False):
+                                stack.append(ent.path)
+                            elif ent.is_file(follow_symlinks=False):
+                                low = ent.name.lower()
+                                if low.endswith(".jpg") or low.endswith(".jpeg") or low.endswith(".png"):
+                                    cnt += 1
+                                    mt = int(ent.stat(follow_symlinks=False).st_mtime_ns)
+                                    if mt > max_mt:
+                                        max_mt = mt
+                        except OSError:
+                            continue
+            except OSError:
+                continue
+        return cnt, max_mt
+
+    flat_acc: dict[str, list[int]] = {}
+    try:
+        with os.scandir(str(ref_root)) as top_it:
+            for ent in top_it:
+                try:
+                    if ent.is_dir(follow_symlinks=False):
+                        cnt, max_mt = _scan_dir_tree(Path(ent.path))
+                        if cnt > 0:
+                            fps[ent.name] = {
+                                "set_key": canonical_set_key(ent.name),
+                                "jpg_count": int(cnt),
+                                "max_mtime_ns": int(max_mt),
+                                "is_flat": False,
+                            }
+                    elif ent.is_file(follow_symlinks=False):
+                        low = ent.name.lower()
+                        if low.endswith(".jpg") or low.endswith(".jpeg") or low.endswith(".png"):
+                            parsed = parse_unified_card_filename(ent.name)
+                            if parsed and parsed.get("side") in ("F", "B"):
+                                sk = canonical_set_key(parsed["set"])
+                                mt = int(ent.stat(follow_symlinks=False).st_mtime_ns)
+                                cur_pair = flat_acc.get(sk)
+                                if cur_pair is None:
+                                    flat_acc[sk] = [1, mt]
+                                else:
+                                    cur_pair[0] += 1
+                                    if mt > cur_pair[1]:
+                                        cur_pair[1] = mt
+                except OSError:
+                    continue
+    except OSError:
+        return fps
+
+    for sk, (cnt, max_mt) in flat_acc.items():
+        fps[f"__flat__:{sk}"] = {
+            "set_key": sk,
+            "jpg_count": int(cnt),
+            "max_mtime_ns": int(max_mt),
+            "is_flat": True,
+        }
+    return fps
+
+
+def _discover_set_template_pairs_in_folders(
+    ref_root: Path,
+    folder_names: set[str],
+    target_set_keys: Optional[set[str]] = None,
+) -> dict[str, list[dict[str, Any]]]:
+    """
+    Discovers template pairs ONLY inside the specified `folder_names` (avoiding walking unchanged sets).
+    """
+    has_flat = any(fn.startswith("__flat__:") for fn in folder_names)
+    if has_flat:
+        flat_keys = {fn.split(":", 1)[1] for fn in folder_names if fn.startswith("__flat__:")}
+        eff_keys = (target_set_keys | flat_keys) if target_set_keys is not None else flat_keys
+        return _discover_set_template_pairs(ref_root, target_set_keys=eff_keys)
+
+    merged: dict[str, list[dict[str, Any]]] = {}
+    for folder_name in sorted(folder_names):
+        sub_root = ref_root / folder_name
+        if not sub_root.is_dir():
+            continue
+        sub_disc = _discover_set_template_pairs(sub_root, target_set_keys=target_set_keys)
+        for sk, items in sub_disc.items():
+            merged.setdefault(sk, []).extend(items)
+    return merged
+
+
 def rebuild_prototype_composites(
     set_names: Optional[list[str] | tuple[str, ...] | set[str]] = None,
     incremental: bool = True,
@@ -1502,6 +1605,9 @@ def rebuild_prototype_composites(
     """
     Builds or incrementally updates `Proto_Card` and `Proto_Finish` float16 composites
     under `<base_dir or get_live_base_dir()>/Cache/System/Prototypes/`.
+    When `incremental=True` and an active generation (`>= 1`) exists on disk, compares
+    per-set folder `(jpg_count, max_mtime_ns)` fingerprints and carries forward unchanged
+    sets in `<1s` with zero JPEG re-decodes.
     """
     t0 = time.perf_counter()
     cache_dir = get_prototypes_dir(base_dir)
@@ -1512,142 +1618,279 @@ def rebuild_prototype_composites(
     if set_names:
         target_set_keys = {canonical_set_key(s) for s in set_names if canonical_set_key(s)}
 
-    cat_reader = ensure_shared_catalog(base_dir=base_dir, checklist_path=checklist_path)
+    prev_cv_threads = None
+    try:
+        prev_cv_threads = int(cv2.getNumThreads())
+        cv2.setNumThreads(2)
+    except Exception:
+        prev_cv_threads = None
 
-    with interprocess_file_lock(cache_dir / "prototypes_build.lock"):
-        prev_lib = get_prototype_library(base_dir=base_dir, set_library_dir=set_library_dir) if incremental else None
-        prev_active = _read_active_proto_pointer(cache_dir)
-        next_gen = int((prev_active or {}).get("generation") or 0) + 1
-        for p_ex in cache_dir.glob("prototypes_gen_*_meta.json"):
-            m_g = re.match(r"^prototypes_gen_(\d+)_meta\.json$", p_ex.name)
-            if m_g:
-                next_gen = max(next_gen, int(m_g.group(1)) + 1)
+    reused_sets_count = 0
+    rebuilt_sets_count = 0
+    skipped_unchanged = False
 
-        discovered = _discover_set_template_pairs(ref_root, target_set_keys=target_set_keys)
+    try:
+        with interprocess_file_lock(cache_dir / "prototypes_build.lock"):
+            prev_active = _read_active_proto_pointer(cache_dir)
+            prev_gen = int((prev_active or {}).get("generation") or 0)
+            prev_lib = (
+                get_prototype_library(base_dir=base_dir, set_library_dir=set_library_dir)
+                if (incremental and prev_gen >= 1)
+                else None
+            )
 
-        kept_cards: list[dict[str, Any]] = []
-        kept_finishes: list[dict[str, Any]] = []
-        kept_families: list[dict[str, Any]] = []
+            current_fps = _scan_set_folder_fingerprints(ref_root)
+            saved_fps: dict[str, dict[str, Any]] = {}
+            if isinstance(prev_active, dict) and isinstance(prev_active.get("set_folder_fingerprints"), dict):
+                saved_fps = dict(prev_active["set_folder_fingerprints"])
+            elif prev_lib is not None and isinstance(prev_lib.meta.get("set_folder_fingerprints"), dict):
+                saved_fps = dict(prev_lib.meta["set_folder_fingerprints"])
 
-        if prev_lib is not None and target_set_keys is not None:
-            # Preserve untouched sets from previous generation
-            for idx_c, crec in enumerate(prev_lib.card_records):
-                if str(crec.get("set_key") or "") not in target_set_keys:
-                    c_copy = dict(crec)
-                    c_copy["_subject_vec"] = prev_lib.card_subject_vecs[idx_c]
-                    c_copy["_patch_grid_8x12"] = prev_lib.card_patch_grids[idx_c]
-                    c_copy["_base_raw_finish_vec"] = prev_lib.card_base_raw_finish_vecs[idx_c]
-                    kept_cards.append(c_copy)
-            for idx_f, frec in enumerate(prev_lib.finish_records):
-                if str(frec.get("set_key") or "") not in target_set_keys:
-                    f_copy = dict(frec)
-                    f_copy["_finish_vec"] = prev_lib.finish_vecs[idx_f]
-                    f_copy["_residual_vec"] = prev_lib.finish_residual_vecs[idx_f]
-                    kept_finishes.append(f_copy)
-            for fam_m in (prev_lib.meta.get("family_meta") or []):
-                if isinstance(fam_m, dict) and str(fam_m.get("set_key") or "") not in target_set_keys:
-                    kept_families.append(dict(fam_m))
-
-        set_keys_sorted = sorted(discovered.keys())
-        total_sets = len(set_keys_sorted)
-        for s_idx, sk in enumerate(set_keys_sorted, start=1):
-            s_items = discovered[sk]
-            if progress_cb is not None:
-                try:
-                    progress_cb(s_idx, total_sets, s_items[0]["set_raw"] if s_items else sk)
-                except Exception:
-                    pass
-            p_cards, p_fins, p_fams = _build_set_prototypes(s_items, cat_reader)
-            kept_cards.extend(p_cards)
-            kept_finishes.extend(p_fins)
-            kept_families.extend(p_fams)
-
-        if kept_cards:
-            card_subj_f16 = np.stack([c.pop("_subject_vec") for c in kept_cards], axis=0).astype(np.float16)
-            card_patch_f16 = np.stack([c.pop("_patch_grid_8x12") for c in kept_cards], axis=0).astype(np.float16)
-            card_braw_f16 = np.stack([c.pop("_base_raw_finish_vec") for c in kept_cards], axis=0).astype(np.float16)
-        else:
-            card_subj_f16 = np.zeros((0, SUBJECT_DIM), dtype=np.float16)
-            card_patch_f16 = np.zeros((0, *PATCH_GRID_SHAPE), dtype=np.float16)
-            card_braw_f16 = np.zeros((0, FINISH_DIM), dtype=np.float16)
-
-        if kept_finishes:
-            fin_vecs_f16 = np.stack([f.pop("_finish_vec") for f in kept_finishes], axis=0).astype(np.float16)
-            fin_res_f16 = np.stack([f.pop("_residual_vec") for f in kept_finishes], axis=0).astype(np.float16)
-        else:
-            fin_vecs_f16 = np.zeros((0, FINISH_DIM), dtype=np.float16)
-            fin_res_f16 = np.zeros((0, FINISH_DIM), dtype=np.float16)
-
-        npz_filename = f"prototypes_gen_{next_gen:04d}.npz"
-        meta_filename = f"prototypes_gen_{next_gen:04d}_meta.json"
-        npz_path = cache_dir / npz_filename
-        meta_path = cache_dir / meta_filename
-        built_at = datetime.now().isoformat(timespec="seconds")
-
-        distinct_sets = {str(c["set_key"]) for c in kept_cards} | {str(f["set_key"]) for f in kept_finishes}
-        borderless_cnt = sum(1 for fm in kept_families if bool(fm.get("is_borderless_front")))
-        team_cond_cnt = sum(1 for f in kept_finishes if bool(f.get("is_team_conditioned")))
-
-        def _write_npz(tmp_p: Path) -> None:
-            with open(tmp_p, "wb") as fh_npz:
-                np.savez_compressed(
-                    fh_npz,
-                    card_subject_vecs=card_subj_f16,
-                    card_patch_grids=card_patch_f16,
-                    card_base_raw_finish_vecs=card_braw_f16,
-                    finish_vecs=fin_vecs_f16,
-                    finish_residual_vecs=fin_res_f16,
+            prev_set_keys: set[str] = set()
+            if prev_lib is not None:
+                prev_set_keys = (
+                    {str(c.get("set_key") or "") for c in prev_lib.card_records}
+                    | {str(f.get("set_key") or "") for f in prev_lib.finish_records}
                 )
+                prev_set_keys.discard("")
 
-        atomic_write_bytes(npz_path, _write_npz)
+            # Bootstrap fingerprints from existing generation >= 1 mtime if missing so unchanged sets
+            # built prior to v0.29.0-beta.2 are reused immediately instead of re-decoding all JPEGs.
+            bootstrapped_fps = False
+            if incremental and prev_lib is not None and prev_gen >= 1 and not saved_fps and current_fps:
+                active_json_path = cache_dir / "prototypes_active.json"
+                prev_cutoff_ns = 0
+                try:
+                    if active_json_path.is_file():
+                        prev_cutoff_ns = int(active_json_path.stat().st_mtime_ns)
+                except OSError:
+                    prev_cutoff_ns = 0
+                built_at_str = str((prev_active or {}).get("built_at") or "").strip()
+                if built_at_str:
+                    try:
+                        built_ns = int(datetime.fromisoformat(built_at_str).timestamp() * 1_000_000_000)
+                        prev_cutoff_ns = max(prev_cutoff_ns, built_ns)
+                    except Exception:
+                        pass
+                if prev_cutoff_ns > 0:
+                    for folder_nm, fp_obj in current_fps.items():
+                        sk_f = str(fp_obj.get("set_key") or "")
+                        if sk_f and sk_f in prev_set_keys and int(fp_obj.get("max_mtime_ns") or 0) <= prev_cutoff_ns:
+                            saved_fps[folder_nm] = dict(fp_obj)
+                    if saved_fps:
+                        bootstrapped_fps = True
 
-        full_meta = {
-            "schema_version": PROTOTYPE_SCHEMA_VERSION,
-            "generation": next_gen,
-            "built_at": built_at,
-            "proto_cards": kept_cards,
-            "proto_finishes": kept_finishes,
-            "family_meta": kept_families,
-        }
-        atomic_write_text(meta_path, json.dumps(full_meta, indent=2))
+            unchanged_folders: set[str] = set()
+            unchanged_set_keys: set[str] = set()
+            dirty_folders: set[str] = set()
+            deleted_set_keys: set[str] = set()
 
-        active_payload = {
-            "schema_version": PROTOTYPE_SCHEMA_VERSION,
-            "generation": next_gen,
-            "npz_filename": npz_filename,
-            "meta_filename": meta_filename,
-            "built_at": built_at,
-            "sets_indexed": len(distinct_sets),
-            "proto_cards_count": len(kept_cards),
-            "proto_finishes_count": len(kept_finishes),
-            "borderless_families_count": borderless_cnt,
-            "team_conditioned_finishes_count": team_cond_cnt,
-        }
-        atomic_write_text(cache_dir / "prototypes_active.json", json.dumps(active_payload, indent=2, sort_keys=True))
+            if incremental and prev_lib is not None and prev_gen >= 1:
+                cur_set_keys = {str(v.get("set_key") or "") for v in current_fps.values()}
+                cur_set_keys.discard("")
+                for folder_nm, fp_obj in current_fps.items():
+                    sk_f = str(fp_obj.get("set_key") or "")
+                    explicitly_targeted = target_set_keys is not None and sk_f in target_set_keys
+                    old_fp = saved_fps.get(folder_nm)
+                    fp_matches = (
+                        isinstance(old_fp, dict)
+                        and int(old_fp.get("jpg_count") or -1) == int(fp_obj.get("jpg_count") or -2)
+                        and int(old_fp.get("max_mtime_ns") or -1) == int(fp_obj.get("max_mtime_ns") or -2)
+                        and sk_f in prev_set_keys
+                    )
+                    if fp_matches and not explicitly_targeted:
+                        unchanged_folders.add(folder_nm)
+                        if sk_f:
+                            unchanged_set_keys.add(sk_f)
+                    elif target_set_keys is None or sk_f in target_set_keys:
+                        dirty_folders.add(folder_nm)
+                    elif sk_f in prev_set_keys:
+                        # Untargeted set when caller passed explicit `set_names`
+                        unchanged_folders.add(folder_nm)
+                        unchanged_set_keys.add(sk_f)
 
-        # Populate in-memory cache immediately
-        lib = PrototypeLibrary(
-            generation=next_gen,
-            cache_dir=cache_dir,
-            meta=full_meta,
-            card_subject_vecs=card_subj_f16.astype(np.float32),
-            card_patch_grids=card_patch_f16.astype(np.float32),
-            card_base_raw_finish_vecs=card_braw_f16.astype(np.float32),
-            finish_vecs=fin_vecs_f16.astype(np.float32),
-            finish_residual_vecs=fin_res_f16.astype(np.float32),
-        )
-        ck = (os.path.normcase(str(cache_dir.resolve())), next_gen)
-        with _PROTO_CACHE_LOCK:
-            stale = [k for k in _MEM_PROTO_LIBRARIES if k[0] == ck[0] and k != ck]
-            for sk_old in stale:
-                _MEM_PROTO_LIBRARIES.pop(sk_old, None)
-            _MEM_PROTO_LIBRARIES[ck] = lib
+                if target_set_keys is None:
+                    deleted_set_keys = prev_set_keys - cur_set_keys
+            else:
+                dirty_folders = set(current_fps.keys())
 
-        _best_effort_gc_old_proto_generations(cache_dir, keep_gen=next_gen)
+            # Zero-work fast path: all sets unchanged and nothing deleted!
+            if (
+                incremental
+                and prev_lib is not None
+                and prev_gen >= 1
+                and not dirty_folders
+                and not deleted_set_keys
+            ):
+                skipped_unchanged = True
+                reused_sets_count = len(unchanged_set_keys)
+                if bootstrapped_fps and isinstance(prev_active, dict):
+                    updated_active = dict(prev_active)
+                    updated_active["set_folder_fingerprints"] = current_fps
+                    atomic_write_text(
+                        cache_dir / "prototypes_active.json",
+                        json.dumps(updated_active, indent=2, sort_keys=True),
+                    )
+                status = get_prototype_cache_status(base_dir=base_dir, set_library_dir=set_library_dir)
+                status["elapsed_s"] = round(time.perf_counter() - t0, 4)
+                status["incremental"] = True
+                status["skipped_unchanged"] = True
+                status["reused_sets"] = reused_sets_count
+                status["rebuilt_sets"] = 0
+                return status
+
+            cat_reader = ensure_shared_catalog(base_dir=base_dir, checklist_path=checklist_path)
+
+            next_gen = prev_gen + 1
+            for p_ex in cache_dir.glob("prototypes_gen_*_meta.json"):
+                m_g = re.match(r"^prototypes_gen_(\d+)_meta\.json$", p_ex.name)
+                if m_g:
+                    next_gen = max(next_gen, int(m_g.group(1)) + 1)
+
+            if incremental and prev_lib is not None and unchanged_folders:
+                discovered = (
+                    _discover_set_template_pairs_in_folders(ref_root, dirty_folders, target_set_keys=target_set_keys)
+                    if dirty_folders
+                    else {}
+                )
+            else:
+                discovered = _discover_set_template_pairs(ref_root, target_set_keys=target_set_keys)
+
+            kept_cards: list[dict[str, Any]] = []
+            kept_finishes: list[dict[str, Any]] = []
+            kept_families: list[dict[str, Any]] = []
+
+            if prev_lib is not None and unchanged_set_keys:
+                reused_sets_count = len(unchanged_set_keys)
+                for idx_c, crec in enumerate(prev_lib.card_records):
+                    if str(crec.get("set_key") or "") in unchanged_set_keys:
+                        c_copy = dict(crec)
+                        c_copy["_subject_vec"] = prev_lib.card_subject_vecs[idx_c]
+                        c_copy["_patch_grid_8x12"] = prev_lib.card_patch_grids[idx_c]
+                        c_copy["_base_raw_finish_vec"] = prev_lib.card_base_raw_finish_vecs[idx_c]
+                        kept_cards.append(c_copy)
+                for idx_f, frec in enumerate(prev_lib.finish_records):
+                    if str(frec.get("set_key") or "") in unchanged_set_keys:
+                        f_copy = dict(frec)
+                        f_copy["_finish_vec"] = prev_lib.finish_vecs[idx_f]
+                        f_copy["_residual_vec"] = prev_lib.finish_residual_vecs[idx_f]
+                        kept_finishes.append(f_copy)
+                for fam_m in (prev_lib.meta.get("family_meta") or []):
+                    if isinstance(fam_m, dict) and str(fam_m.get("set_key") or "") in unchanged_set_keys:
+                        kept_families.append(dict(fam_m))
+
+            set_keys_sorted = sorted(discovered.keys())
+            total_sets = len(set_keys_sorted)
+            rebuilt_sets_count = total_sets
+            for s_idx, sk in enumerate(set_keys_sorted, start=1):
+                s_items = discovered[sk]
+                if progress_cb is not None:
+                    try:
+                        progress_cb(s_idx, total_sets, s_items[0]["set_raw"] if s_items else sk)
+                    except Exception:
+                        pass
+                p_cards, p_fins, p_fams = _build_set_prototypes(s_items, cat_reader)
+                kept_cards.extend(p_cards)
+                kept_finishes.extend(p_fins)
+                kept_families.extend(p_fams)
+
+            if kept_cards:
+                card_subj_f16 = np.stack([c.pop("_subject_vec") for c in kept_cards], axis=0).astype(np.float16)
+                card_patch_f16 = np.stack([c.pop("_patch_grid_8x12") for c in kept_cards], axis=0).astype(np.float16)
+                card_braw_f16 = np.stack([c.pop("_base_raw_finish_vec") for c in kept_cards], axis=0).astype(np.float16)
+            else:
+                card_subj_f16 = np.zeros((0, SUBJECT_DIM), dtype=np.float16)
+                card_patch_f16 = np.zeros((0, *PATCH_GRID_SHAPE), dtype=np.float16)
+                card_braw_f16 = np.zeros((0, FINISH_DIM), dtype=np.float16)
+
+            if kept_finishes:
+                fin_vecs_f16 = np.stack([f.pop("_finish_vec") for f in kept_finishes], axis=0).astype(np.float16)
+                fin_res_f16 = np.stack([f.pop("_residual_vec") for f in kept_finishes], axis=0).astype(np.float16)
+            else:
+                fin_vecs_f16 = np.zeros((0, FINISH_DIM), dtype=np.float16)
+                fin_res_f16 = np.zeros((0, FINISH_DIM), dtype=np.float16)
+
+            npz_filename = f"prototypes_gen_{next_gen:04d}.npz"
+            meta_filename = f"prototypes_gen_{next_gen:04d}_meta.json"
+            npz_path = cache_dir / npz_filename
+            meta_path = cache_dir / meta_filename
+            built_at = datetime.now().isoformat(timespec="seconds")
+
+            distinct_sets = {str(c["set_key"]) for c in kept_cards} | {str(f["set_key"]) for f in kept_finishes}
+            borderless_cnt = sum(1 for fm in kept_families if bool(fm.get("is_borderless_front")))
+            team_cond_cnt = sum(1 for f in kept_finishes if bool(f.get("is_team_conditioned")))
+
+            def _write_npz(tmp_p: Path) -> None:
+                with open(tmp_p, "wb") as fh_npz:
+                    np.savez_compressed(
+                        fh_npz,
+                        card_subject_vecs=card_subj_f16,
+                        card_patch_grids=card_patch_f16,
+                        card_base_raw_finish_vecs=card_braw_f16,
+                        finish_vecs=fin_vecs_f16,
+                        finish_residual_vecs=fin_res_f16,
+                    )
+
+            atomic_write_bytes(npz_path, _write_npz)
+
+            full_meta = {
+                "schema_version": PROTOTYPE_SCHEMA_VERSION,
+                "generation": next_gen,
+                "built_at": built_at,
+                "set_folder_fingerprints": current_fps,
+                "proto_cards": kept_cards,
+                "proto_finishes": kept_finishes,
+                "family_meta": kept_families,
+            }
+            atomic_write_text(meta_path, json.dumps(full_meta, indent=2))
+
+            active_payload = {
+                "schema_version": PROTOTYPE_SCHEMA_VERSION,
+                "generation": next_gen,
+                "npz_filename": npz_filename,
+                "meta_filename": meta_filename,
+                "built_at": built_at,
+                "sets_indexed": len(distinct_sets),
+                "proto_cards_count": len(kept_cards),
+                "proto_finishes_count": len(kept_finishes),
+                "borderless_families_count": borderless_cnt,
+                "team_conditioned_finishes_count": team_cond_cnt,
+                "set_folder_fingerprints": current_fps,
+            }
+            atomic_write_text(cache_dir / "prototypes_active.json", json.dumps(active_payload, indent=2, sort_keys=True))
+
+            # Populate in-memory cache immediately
+            lib = PrototypeLibrary(
+                generation=next_gen,
+                cache_dir=cache_dir,
+                meta=full_meta,
+                card_subject_vecs=card_subj_f16.astype(np.float32),
+                card_patch_grids=card_patch_f16.astype(np.float32),
+                card_base_raw_finish_vecs=card_braw_f16.astype(np.float32),
+                finish_vecs=fin_vecs_f16.astype(np.float32),
+                finish_residual_vecs=fin_res_f16.astype(np.float32),
+            )
+            ck = (os.path.normcase(str(cache_dir.resolve())), next_gen)
+            with _PROTO_CACHE_LOCK:
+                stale = [k for k in _MEM_PROTO_LIBRARIES if k[0] == ck[0] and k != ck]
+                for sk_old in stale:
+                    _MEM_PROTO_LIBRARIES.pop(sk_old, None)
+                _MEM_PROTO_LIBRARIES[ck] = lib
+
+            _best_effort_gc_old_proto_generations(cache_dir, keep_gen=next_gen)
+    finally:
+        if prev_cv_threads is not None and prev_cv_threads >= 0:
+            try:
+                cv2.setNumThreads(prev_cv_threads)
+            except Exception:
+                pass
 
     status = get_prototype_cache_status(base_dir=base_dir, set_library_dir=set_library_dir)
     status["elapsed_s"] = round(time.perf_counter() - t0, 4)
     status["incremental"] = bool(incremental)
+    status["skipped_unchanged"] = bool(skipped_unchanged)
+    status["reused_sets"] = int(reused_sets_count)
+    status["rebuilt_sets"] = int(rebuilt_sets_count)
     return status
 
 

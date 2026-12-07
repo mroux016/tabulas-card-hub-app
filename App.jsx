@@ -1,7 +1,7 @@
 // @ts-nocheck
 const { useState, useEffect, useMemo, useRef, useCallback, memo } = React;
 
-const APP_VERSION = "0.29.0-beta.1";
+const APP_VERSION = "0.29.0-beta.2";
 
 // Optional Mobile Companion Bearer Token auto-attach for non-loopback Tailscale/LAN sessions
 if (typeof window !== 'undefined' && typeof window.fetch === 'function' && !window.__tabulasBearerFetchInstalled) {
@@ -582,11 +582,76 @@ function _fastJsonDigest(val) {
   }
 }
 
-function fetchPolledJsonWithETag(url, cacheKey = '') {
+const _ACTIVE_POLLER_CONTROLLERS = new Set();
+const _ACTIVE_POLLER_INTERVALS = new Set();
+const _POLLER_INFLIGHT_MAP = new Map();
+let _SHUTDOWN_IN_PROGRESS = false;
+
+function registerPollerInterval(intervalId) {
+  if (intervalId != null) _ACTIVE_POLLER_INTERVALS.add(intervalId);
+  return intervalId;
+}
+
+function unregisterPollerInterval(intervalId) {
+  if (intervalId != null) {
+    try { clearInterval(intervalId); } catch (_e) {}
+    _ACTIVE_POLLER_INTERVALS.delete(intervalId);
+  }
+}
+
+function abortAllBackgroundPollers() {
+  _SHUTDOWN_IN_PROGRESS = true;
+  _ACTIVE_POLLER_INTERVALS.forEach((id) => {
+    try { clearInterval(id); } catch (_e) {}
+  });
+  _ACTIVE_POLLER_INTERVALS.clear();
+  _ACTIVE_POLLER_CONTROLLERS.forEach((ctrl) => {
+    try { ctrl.abort(); } catch (_e) {}
+  });
+  _ACTIVE_POLLER_CONTROLLERS.clear();
+  _POLLER_INFLIGHT_MAP.clear();
+}
+
+function fetchWithPollerGuard(pollerKey, url, fetchOpts = {}, opts = {}) {
+  const timeoutMs = Number(opts.timeoutMs || 5000);
+  const allowConcurrent = Boolean(opts.allowConcurrent);
+  if (_SHUTDOWN_IN_PROGRESS) {
+    return Promise.resolve(null);
+  }
+  if (!allowConcurrent && pollerKey && _POLLER_INFLIGHT_MAP.get(pollerKey)) {
+    return Promise.resolve(null);
+  }
+  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  if (controller) _ACTIVE_POLLER_CONTROLLERS.add(controller);
+  if (pollerKey && !allowConcurrent) _POLLER_INFLIGHT_MAP.set(pollerKey, true);
+  let timerId = null;
+  if (controller && timeoutMs > 0) {
+    timerId = setTimeout(() => {
+      try { controller.abort(); } catch (_e) {}
+    }, timeoutMs);
+  }
+  const mergedOpts = controller ? { ...fetchOpts, signal: controller.signal } : fetchOpts;
+  return fetch(url, mergedOpts).finally(() => {
+    if (timerId != null) clearTimeout(timerId);
+    if (controller) _ACTIVE_POLLER_CONTROLLERS.delete(controller);
+    if (pollerKey && !allowConcurrent) _POLLER_INFLIGHT_MAP.delete(pollerKey);
+  });
+}
+
+function fetchPolledJsonWithETag(url, cacheKey = '', opts = {}) {
   const key = cacheKey || url;
+  const pollerKey = opts.pollerKey || key;
   const prev = _POLL_ETAG_CACHE.get(key);
   const headers = prev && prev.etag ? { 'If-None-Match': prev.etag } : undefined;
-  return fetch(url, headers ? { headers } : undefined).then((r) => {
+  return fetchWithPollerGuard(
+    pollerKey,
+    url,
+    headers ? { headers } : {},
+    { timeoutMs: Number(opts.timeoutMs || 5000), allowConcurrent: Boolean(opts.allowConcurrent) }
+  ).then((r) => {
+    if (!r) {
+      return { ok: true, status: 0, notModified: true, changed: false, skippedInFlight: true, data: prev ? prev.data : null };
+    }
     if (r.status === 304) {
       return { ok: true, status: 304, notModified: true, changed: false, data: prev ? prev.data : null };
     }
@@ -11017,21 +11082,31 @@ function MultiSetScopeFilterBar({
     return true;
   }, []);
 
+  const stagingPollInFlightRef = useRef(false);
   const fetchStagingState = useCallback((opts = {}) => {
     const isRefresh = Boolean(opts && opts.refresh);
     const isSilentPoll = Boolean(opts && opts.silent);
+    if (isSilentPoll && stagingPollInFlightRef.current) {
+      return Promise.resolve(null);
+    }
     const qs = isRefresh ? `?refresh=1&_t=${Date.now()}` : '';
     const headers = {};
     if (!isRefresh && isSilentPoll && stagingEtagRef.current) {
       headers['If-None-Match'] = stagingEtagRef.current;
     }
-    return fetch(`${NODE_API_BASE}/scan-staging/state${qs}`, {
-      method: 'GET',
-      headers,
-      cache: 'no-store',
-    })
+    if (isSilentPoll) stagingPollInFlightRef.current = true;
+    return fetchWithPollerGuard(
+      '/api/scan-staging/state',
+      `${NODE_API_BASE}/scan-staging/state${qs}`,
+      {
+        method: 'GET',
+        headers,
+        cache: 'no-store',
+      },
+      { timeoutMs: 5000, allowConcurrent: !isSilentPoll }
+    )
       .then((r) => {
-        if (r.status === 304) return null;
+        if (!r || r.status === 304) return null;
         const etag = r.headers.get('ETag');
         if (etag) stagingEtagRef.current = etag;
         if (!r.ok) return null;
@@ -11041,7 +11116,10 @@ function MultiSetScopeFilterBar({
         if (d) applyStagingPayload(d);
         return d;
       })
-      .catch(() => null);
+      .catch(() => null)
+      .finally(() => {
+        if (isSilentPoll) stagingPollInFlightRef.current = false;
+      });
   }, [applyStagingPayload]);
 
   const incomingScansSignature = useMemo(() => {
@@ -11080,11 +11158,11 @@ function MultiSetScopeFilterBar({
   useEffect(() => {
     if (!isQueueActive) return undefined;
     const pollIntervalMs = isStagingServerActive ? 500 : 1500;
-    const timer = setInterval(() => {
+    const timer = registerPollerInterval(setInterval(() => {
       if (typeof document !== 'undefined' && document.hidden) return;
       fetchStagingState({ refresh: false, silent: true });
-    }, pollIntervalMs);
-    return () => clearInterval(timer);
+    }, pollIntervalMs));
+    return () => unregisterPollerInterval(timer);
   }, [isQueueActive, isStagingServerActive, fetchStagingState]);
 
   const unassignedBatches = useMemo(() => {
@@ -21895,10 +21973,14 @@ function CleanShutdownButton({ pushNotification, compact = true }) {
   const triggerShutdown = () => {
     if (shuttingDown) return;
     setShuttingDown(true);
-    fetch(`${NODE_API_BASE}/system/shutdown`, {
+    // Abort all in-flight pollers & clear intervals FIRST so shutdown immediately gets a free socket
+    abortAllBackgroundPollers();
+    const shutdownUrl = `${NODE_API_BASE}/system/shutdown`;
+    const bodyText = JSON.stringify({ force: false });
+    fetch(shutdownUrl, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ force: false }),
+      body: bodyText,
     })
       .then((r) => r.json().then((res) => ({ ok: r.ok, res })).catch(() => ({ ok: r.ok, res: {} })))
       .then(({ ok, res }) => {
@@ -21907,6 +21989,7 @@ function CleanShutdownButton({ pushNotification, compact = true }) {
             pushNotification('🔌 Clean Shutdown Initiated', res?.message || 'Stopping workers and Hub server cleanly...', 'System', 'warning');
           }
         } else {
+          _SHUTDOWN_IN_PROGRESS = false;
           setShuttingDown(false);
           setConfirming(false);
           if (typeof pushNotification === 'function') {
@@ -21915,6 +21998,22 @@ function CleanShutdownButton({ pushNotification, compact = true }) {
         }
       })
       .catch((e) => {
+        let beaconSent = false;
+        try {
+          if (typeof navigator !== 'undefined' && typeof navigator.sendBeacon === 'function') {
+            beaconSent = navigator.sendBeacon(
+              shutdownUrl,
+              new Blob([bodyText], { type: 'application/json' })
+            );
+          }
+        } catch (_be) {}
+        if (beaconSent) {
+          if (typeof pushNotification === 'function') {
+            pushNotification('🔌 Clean Shutdown Initiated', 'Shutdown signal dispatched via sendBeacon...', 'System', 'warning');
+          }
+          return;
+        }
+        _SHUTDOWN_IN_PROGRESS = false;
         setShuttingDown(false);
         setConfirming(false);
         if (typeof pushNotification === 'function') pushNotification('Shutdown Error', e?.message || 'Request failed.', 'System', 'error');
@@ -24474,8 +24573,8 @@ function App() {
   };
 
   const fetchMonitorStagingState = useCallback(() => {
-    return fetch(`${NODE_API_BASE}/scan-staging/state`)
-      .then((r) => r.json())
+    return fetchWithPollerGuard('/api/scan-staging/state:monitor', `${NODE_API_BASE}/scan-staging/state`, {}, { timeoutMs: 5000 })
+      .then((r) => (r && r.ok ? r.json() : null))
       .then((d) => {
         if (!d || typeof d !== 'object') return;
         const scoped = Array.isArray(d.scoped_batches) ? d.scoped_batches : [];
@@ -27118,16 +27217,23 @@ function App() {
     fetch(`${NODE_API_BASE}/checklists?${params.toString()}`).then((r) => r.json()).then((d) => d && setChkData(d)).catch(() => {});
   };
 
+  const multifeedPollInFlightRef = useRef(false);
   const fetchQuarantinedMultifeeds = useCallback((opts = {}) => {
     const isBg = Boolean(opts && opts.backgroundPoll);
     const now = Date.now();
-    if (isBg && now - lastMultifeedPollAtRef.current < 3500) {
+    if (isBg && (multifeedPollInFlightRef.current || now - lastMultifeedPollAtRef.current < 3500)) {
       return Promise.resolve(null);
     }
     lastMultifeedPollAtRef.current = now;
+    if (isBg) multifeedPollInFlightRef.current = true;
     if (!isBg) setLoadingMultifeeds(true);
-    return fetch(`${API_ORIGIN}/api/multifeeds/quarantined`, { cache: 'no-store' })
-      .then((r) => (r.ok ? r.json() : null))
+    return fetchWithPollerGuard(
+      '/api/multifeeds/quarantined',
+      `${API_ORIGIN}/api/multifeeds/quarantined`,
+      { cache: 'no-store' },
+      { timeoutMs: 5000, allowConcurrent: !isBg }
+    )
+      .then((r) => (r && r.ok ? r.json() : null))
       .then((d) => {
         if (d && Array.isArray(d.items)) {
           setQuarantinedMultifeeds(d.items);
@@ -27136,20 +27242,26 @@ function App() {
       })
       .catch(() => null)
       .finally(() => {
+        if (isBg) multifeedPollInFlightRef.current = false;
         if (!isBg) setLoadingMultifeeds(false);
       });
   }, []);
 
+  const batchesPollInFlightRef = useRef(false);
   const loadBatchesFromDisk = (preferredBatch = null, opts = {}) => {
     const targetB = preferredBatch !== null ? preferredBatch : activeBatchNameRef.current;
     const url = targetB ? `${NODE_API_BASE}/batches?batch=${encodeURIComponent(targetB)}` : `${NODE_API_BASE}/batches`;
     const isBackgroundPoll = Boolean(opts && opts.backgroundPoll);
     const isManualRefresh = Boolean(opts && opts.manualRefresh);
     if (isBackgroundPoll && typeof document !== 'undefined' && document.hidden) return;
+    if (isBackgroundPoll && batchesPollInFlightRef.current) return;
+    if (isBackgroundPoll) batchesPollInFlightRef.current = true;
     fetchQuarantinedMultifeeds({ backgroundPoll: isBackgroundPoll });
     if (!isBackgroundPoll) invalidatePollETagCache('/api/batches');
     const reqPromise = isBackgroundPoll
-      ? fetchPolledJsonWithETag(url, `/api/batches|${targetB || ''}`).then(({ changed, data }) => (changed ? data : null))
+      ? fetchPolledJsonWithETag(url, `/api/batches|${targetB || ''}`, { pollerKey: '/api/batches', timeoutMs: 5000 })
+          .then(({ changed, data }) => (changed ? data : null))
+          .finally(() => { batchesPollInFlightRef.current = false; })
       : fetch(url).then((r) => r.json());
     reqPromise.then((rawList) => {
       if (!Array.isArray(rawList)) return;
@@ -27461,11 +27573,15 @@ function App() {
 
   useEffect(() => { refreshAllHubData(); }, []);
 
+  const lanesPollInFlightRef = useRef(false);
   useEffect(() => {
     const poll = (force = false) => {
+      if (_SHUTDOWN_IN_PROGRESS) return;
       if (!force && typeof document !== 'undefined' && document.hidden) return;
+      if (lanesPollInFlightRef.current) return;
+      lanesPollInFlightRef.current = true;
       if (force) invalidatePollETagCache('/api/lanes');
-      fetchPolledJsonWithETag(`${NODE_API_BASE}/lanes`, '/api/lanes').then(({ changed, data: d }) => {
+      fetchPolledJsonWithETag(`${NODE_API_BASE}/lanes`, '/api/lanes', { pollerKey: '/api/lanes', timeoutMs: 5000 }).then(({ changed, data: d }) => {
         if (!changed || !d || !d.lanes) return;
         if (d && d.lanes) {
           const prevMap = prevLaneStatesRef.current || {};
@@ -27649,16 +27765,18 @@ function App() {
             });
           }
         }
-      }).catch(() => {});
+      }).catch(() => {}).finally(() => {
+        lanesPollInFlightRef.current = false;
+      });
     };
     poll(true);
-    const id = setInterval(() => poll(false), 1000);
+    const id = registerPollerInterval(setInterval(() => poll(false), 1000));
     const onVis = () => {
       if (typeof document !== 'undefined' && !document.hidden) poll(false);
     };
     document.addEventListener('visibilitychange', onVis);
     return () => {
-      clearInterval(id);
+      unregisterPollerInterval(id);
       document.removeEventListener('visibilitychange', onVis);
     };
   }, [filterDismissedCheckpoints]);
