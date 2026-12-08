@@ -314,3 +314,259 @@ def delete_job_checkpoint(
         return True
     except Exception:
         return False
+
+
+# ==============================================================================
+# v0.29.0-beta.9 (contract C4) — ATOMIC HELPERS + UNIFIED LIVE JOB SCHEMA
+# ==============================================================================
+import threading as _threading
+from datetime import datetime as _dt
+
+
+def atomic_write_text(path: Path | str, text: str, encoding: str = "utf-8") -> Path:
+    """Atomic text write (unique `.tmp` sibling + `os.replace`, Windows retry/backoff)."""
+    target = Path(path)
+    _cfg.atomic_write_text(target, str(text), encoding=encoding)
+    return target
+
+
+def atomic_write_json(path: Path | str, data: Any, *, indent: int = 2) -> Path:
+    """Atomic JSON write so pollers never observe a torn/0-byte state file."""
+    return atomic_write_text(path, json.dumps(data, indent=indent, ensure_ascii=False, default=str))
+
+
+_STATUS_MAP = {
+    "RUNNING": "running",
+    "PAUSED": "paused",
+    "QUEUED": "queued",
+    "COMPLETED": "completed",
+    "FAILED": "failed",
+    "INTERRUPTED": "failed",
+    "STOPPED": "failed",
+}
+LIVE_JOB_STATUSES = ("running", "paused", "queued", "completed", "failed")
+
+
+def _epoch_to_iso(ep: Any) -> Optional[str]:
+    try:
+        f = float(ep or 0.0)
+        if f <= 0:
+            return None
+        return _dt.fromtimestamp(f).isoformat(timespec="seconds")
+    except Exception:
+        return None
+
+
+def make_live_job_id(lane: str, task_type: str, start_epoch: Any) -> str:
+    """Stable `<lane>:<task_type>:<int start_epoch>` id (unchanged across pause/resume of the same run)."""
+    try:
+        ep_i = int(float(start_epoch or 0.0))
+    except Exception:
+        ep_i = 0
+    return f"{str(lane or 'slot_1').strip()}:{str(task_type or 'task').strip()}:{ep_i}"
+
+
+def parse_live_job_id(job_id: str) -> dict[str, str]:
+    parts = str(job_id or "").split(":")
+    if len(parts) >= 3:
+        return {"lane": parts[0], "task_type": ":".join(parts[1:-1]), "suffix": parts[-1]}
+    if len(parts) == 2:
+        return {"lane": parts[0], "task_type": parts[1], "suffix": ""}
+    return {"lane": parts[0] if parts and parts[0] else "", "task_type": "", "suffix": ""}
+
+
+def _safe_int(val: Any) -> int:
+    try:
+        return int(float(val or 0))
+    except Exception:
+        return 0
+
+
+def _tail_lines(recent_logs: Any, limit: int = 50) -> list[str]:
+    if recent_logs is None:
+        return []
+    if isinstance(recent_logs, str):
+        lines = [ln for ln in recent_logs.splitlines() if ln.strip()]
+    else:
+        lines = [str(ln) for ln in list(recent_logs) if str(ln).strip()]
+    return lines[-max(0, int(limit)):]
+
+
+def build_unified_job(
+    state: Optional[dict[str, Any]],
+    *,
+    lane: str = "",
+    recent_logs: Any = None,
+    log_limit: int = 50,
+) -> dict[str, Any]:
+    """Normalizes a `job_state_<slot>.json` dict into the single C4 job object schema."""
+    st = dict(state or {})
+    lane_s = str(lane or st.get("lane") or "slot_1").strip()
+    task_type = str(st.get("job_type") or st.get("task_type") or "task").strip() or "task"
+    raw_status = str(st.get("status") or "IDLE").strip().upper()
+    status = _STATUS_MAP.get(raw_status, "completed" if raw_status == "IDLE" else "failed")
+    try:
+        total = max(0, int(st.get("total") or 0))
+    except Exception:
+        total = 0
+    try:
+        completed = max(0, int(st.get("current") if st.get("current") is not None else st.get("completed") or 0))
+    except Exception:
+        completed = 0
+    if total and completed > total:
+        completed = total
+    if status == "completed" and raw_status == "COMPLETED" and total:
+        completed = total
+    try:
+        pct_raw = st.get("percent")
+        percent = float(pct_raw) if pct_raw is not None else (100.0 * completed / total if total else 0.0)
+    except Exception:
+        percent = 100.0 * completed / total if total else 0.0
+    if total and (st.get("percent") is None):
+        percent = 100.0 * completed / total
+    percent = round(max(0.0, min(100.0, percent)), 1)
+    stage = str(st.get("current_item") or st.get("sub_label") or st.get("stage") or "").strip()
+    start_ep = st.get("start_epoch")
+    job_id = str(st.get("job_id") or "").strip() or make_live_job_id(lane_s, task_type, start_ep)
+    return {
+        "job_id": job_id,
+        "task_type": task_type,
+        "title": str(st.get("title") or st.get("process_name") or task_type).strip(),
+        "lane": lane_s,
+        "stage": stage[:240],
+        "completed": completed,
+        "total": total,
+        "percent": percent,
+        "status": status,
+        "raw_status": raw_status,
+        "started_at": _epoch_to_iso(start_ep),
+        "updated_at": _epoch_to_iso(st.get("updated_epoch")) or (str(st.get("updated_at") or "") or None),
+        "pid": _safe_int(st.get("pid")),
+        "pause_reason": str(st.get("pause_reason") or ""),
+        "elapsed_seconds": st.get("active_elapsed_seconds", st.get("elapsed_seconds")),
+        "eta_seconds": st.get("eta_seconds"),
+        "recent_logs": _tail_lines(recent_logs, limit=log_limit),
+    }
+
+
+def build_queued_job(q_item: dict[str, Any], *, lane: str = "") -> dict[str, Any]:
+    """Normalizes a lane queue entry (`job_queue_<lane>.json`) into a `queued` C4 job object."""
+    qi = dict(q_item or {})
+    lane_s = str(lane or qi.get("lane") or "slot_1").strip()
+    task_type = str(qi.get("job_type") or "task").strip() or "task"
+    qid = str(qi.get("queue_id") or "").strip() or "0"
+    return {
+        "job_id": f"{lane_s}:{task_type}:{qid}",
+        "task_type": task_type,
+        "title": str(qi.get("title") or task_type),
+        "lane": lane_s,
+        "stage": f"Queued at {qi.get('queued_at') or ''}".strip(),
+        "completed": 0,
+        "total": 0,
+        "percent": 0.0,
+        "status": "queued",
+        "raw_status": "QUEUED",
+        "started_at": None,
+        "updated_at": None,
+        "pid": 0,
+        "pause_reason": "",
+        "elapsed_seconds": None,
+        "eta_seconds": None,
+        "recent_logs": [],
+    }
+
+
+class JobProgressTracker:
+    """
+    Per-process high-water mark so `completed`/`total` never move backwards for the same
+    `job_id` while it is running/paused (e.g. a resumed worker re-emitting `current=0`).
+    """
+
+    def __init__(self, max_entries: int = 256) -> None:
+        self._lock = _threading.Lock()
+        self._marks: dict[str, tuple[int, int]] = {}
+        self._max = max(16, int(max_entries))
+
+    def apply(self, job: dict[str, Any]) -> dict[str, Any]:
+        jid = str(job.get("job_id") or "")
+        if not jid:
+            return job
+        with self._lock:
+            prev = self._marks.get(jid)
+            c_new = int(job.get("completed") or 0)
+            t_new = int(job.get("total") or 0)
+            if prev is not None and job.get("status") in ("running", "paused", "completed"):
+                c_prev, t_prev = prev
+                if t_new <= 1 < t_prev:
+                    t_new = t_prev
+                if t_new == t_prev:
+                    c_new = max(c_new, c_prev)
+                job["completed"] = min(c_new, t_new) if t_new else c_new
+                job["total"] = t_new
+                if t_new:
+                    job["percent"] = round(max(float(job.get("percent") or 0.0), 100.0 * job["completed"] / t_new), 1)
+                    job["percent"] = min(100.0, job["percent"])
+            self._marks[jid] = (int(job.get("completed") or 0), int(job.get("total") or 0))
+            if len(self._marks) > self._max:
+                for k in list(self._marks.keys())[: len(self._marks) - self._max]:
+                    self._marks.pop(k, None)
+        return job
+
+    def reset(self) -> None:
+        with self._lock:
+            self._marks.clear()
+
+
+def sort_live_jobs(jobs: list[dict[str, Any]], *, max_terminal: int = 10) -> list[dict[str, Any]]:
+    """running/paused/queued first (in that order), then <= `max_terminal` most recent completed/failed."""
+    order = {"running": 0, "paused": 1, "queued": 2}
+    active = [j for j in jobs if j.get("status") in order]
+    active.sort(key=lambda j: (order.get(j.get("status"), 9), str(j.get("lane") or "")))
+    terminal = [j for j in jobs if j.get("status") not in order]
+    terminal.sort(key=lambda j: str(j.get("updated_at") or ""), reverse=True)
+    return active + terminal[: max(0, int(max_terminal))]
+
+
+def clear_stale_paused_flags(
+    state_paths: Iterable[Path | str],
+    *,
+    lane: str,
+    pause_flag_active: bool,
+    now_epoch: Optional[float] = None,
+) -> list[str]:
+    """
+    Flips `status: PAUSED` -> `RUNNING` in the given state JSONs for `lane` when no pause flag is
+    active any more (stale after Resume, e.g. a heartbeat rewrote PAUSED after the flag was removed).
+    Paused time is folded into `total_paused_seconds`; `current`/`total` are left untouched.
+    """
+    if pause_flag_active:
+        return []
+    lane_s = str(lane or "").strip()
+    now_ep = float(now_epoch if now_epoch is not None else time.time())
+    cleared: list[str] = []
+    for raw_p in state_paths:
+        p = Path(raw_p)
+        try:
+            if not p.is_file():
+                continue
+            data = json.loads(p.read_text(encoding="utf-8-sig") or "{}")
+            if not isinstance(data, dict) or str(data.get("status") or "").upper() != "PAUSED":
+                continue
+            d_lane = str(data.get("lane") or "").strip()
+            if lane_s and d_lane and d_lane != lane_s:
+                continue
+            p_ep = data.get("paused_at_epoch")
+            tot_p = max(0.0, float(data.get("total_paused_seconds") or 0.0))
+            if p_ep is not None and float(p_ep or 0.0) > 0.0:
+                tot_p += max(0.0, now_ep - float(p_ep))
+            data["status"] = "RUNNING"
+            data["paused_at_epoch"] = None
+            data["pause_reason"] = ""
+            data["total_paused_seconds"] = round(tot_p, 3)
+            data["updated_epoch"] = now_ep
+            data["updated_at"] = _dt.now().strftime("%Y-%m-%d %H:%M:%S")
+            atomic_write_json(p, data)
+            cleared.append(str(p))
+        except Exception:
+            continue
+    return cleared

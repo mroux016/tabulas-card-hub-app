@@ -92,6 +92,17 @@ DEFAULT_PRICING_POLICY: dict[str, Any] = {
         "pop_trap_high_psa10_pop": 500,
         "bundle_base_max_market_value": 0.75,
     },
+    "active_market": {
+        "policy_version": "active_blend_v1",
+        "ebay_category_ids": "212",
+        "cache_ttl_hours": 48,
+        "daily_budget": 5000,
+        "trim_bottom_pct": 0.10,
+        "trim_top_pct": 0.15,
+        "overpriced_p25_multiplier": 1.15,
+        "sub10_undercut_usd": 0.05,
+        "scarcity_single_comp_multiplier": 1.18,
+    },
 }
 
 _PARALLEL_HINT_RE = re.compile(
@@ -926,4 +937,195 @@ def calculate_grading_ev_and_roi(
         "Grading_Net_Gain": best_net_gain,
         "Grading_ROI_Pct": grading_roi_pct,
         "Recommended_Action": recommended_action,
+    }
+
+
+# ==============================================================================
+# Active-vs-Sold Market Blend & Live BIN Outlier Trimming (v0.29.0-beta.9 C7)
+# ==============================================================================
+ACTIVE_BLEND_POLICY_VERSION = "active_blend_v1"
+FLAG_OVERPRICED_VS_LIVE_SUPPLY = "overpriced_vs_live_supply"
+FLAG_LABEL_OVERPRICED_VS_LIVE_SUPPLY = "Overpriced vs. Live Supply"
+FLAG_LOW_SUPPLY_PRICE_MAKER = "low_supply_price_maker"
+FLAG_LABEL_LOW_SUPPLY_PRICE_MAKER = "Low Supply / Price Maker"
+
+
+def trim_active_bin_prices(
+    prices: Sequence[float],
+    *,
+    trim_bottom_pct: float = 0.10,
+    trim_top_pct: float = 0.15,
+) -> dict[str, Any]:
+    """
+    Trims outlier active BIN total prices (dropping bottom 10% and top 15% when enough items exist)
+    and returns `active_min`, `active_p25`, `active_median`, `active_count`, `raw_count`, `trimmed_count`.
+    """
+    clean = sorted(round(_to_float(p, -1.0), 2) for p in (prices or ()) if _to_float(p, -1.0) > 0.0)
+    raw_count = len(clean)
+    if raw_count == 0:
+        return {
+            "active_min": None,
+            "active_p25": None,
+            "active_median": None,
+            "active_count": 0,
+            "raw_count": 0,
+            "trimmed_count": 0,
+            "trimmed_prices": [],
+        }
+
+    bottom_pct = min(max(float(trim_bottom_pct), 0.0), 0.40)
+    top_pct = min(max(float(trim_top_pct), 0.0), 0.40)
+
+    if raw_count >= 4:
+        drop_low = int(math.floor(raw_count * bottom_pct))
+        drop_high = int(math.ceil(raw_count * top_pct))
+        min_keep = min(3, raw_count)
+        while raw_count - drop_low - drop_high < min_keep and (drop_low > 0 or drop_high > 0):
+            if drop_high > 0:
+                drop_high -= 1
+            elif drop_low > 0:
+                drop_low -= 1
+        end_idx = raw_count - drop_high if drop_high > 0 else raw_count
+        trimmed = clean[drop_low:end_idx]
+    else:
+        trimmed = list(clean)
+
+    trimmed_count = len(trimmed)
+    return {
+        "active_min": round(trimmed[0], 2),
+        "active_p25": compute_weighted_percentile(trimmed, 25.0),
+        "active_median": compute_weighted_percentile(trimmed, 50.0),
+        "active_count": trimmed_count,
+        "raw_count": raw_count,
+        "trimmed_count": trimmed_count,
+        "trimmed_prices": trimmed,
+    }
+
+
+def compute_active_vs_sold_blend(
+    sold_prices: Sequence[float] = (),
+    active_prices: Sequence[float] = (),
+    *,
+    sold_weights: Optional[Sequence[float]] = None,
+    active_stats: Optional[Mapping[str, Any]] = None,
+    fallback_sold_price: Optional[float] = None,
+    active_source: str = "ebay_browse",
+    apply_guardrails: bool = True,
+    card: Optional[Mapping[str, Any]] = None,
+    policy: Optional[Mapping[str, Any]] = None,
+) -> dict[str, Any]:
+    """
+    Blends clean sold comps (`sold_baseline_p75`, `sold_p85`) with trimmed active BIN supply:
+    - Overpriced Guardrail: when `active_count >= 3` and `target_price > active_p25 * 1.15`,
+      flags `overpriced_vs_live_supply` and caps `suggested_price` at `active_median`
+      (or `round(max(0.01, active_min - 0.05), 2)` when `active_median < 10.0`).
+    - Scarcity Premium: when `active_count == 0`, flags `low_supply_price_maker` and holds at
+      `sold_p85` (or +18% over last sold if only 1 sold comp exists).
+    """
+    pol = policy if isinstance(policy, Mapping) else load_pricing_policy()
+    am_cfg = pol.get("active_market", DEFAULT_PRICING_POLICY["active_market"])
+    trim_bot = _to_float(am_cfg.get("trim_bottom_pct"), 0.10)
+    trim_top = _to_float(am_cfg.get("trim_top_pct"), 0.15)
+    p25_mult = _to_float(am_cfg.get("overpriced_p25_multiplier"), 1.15)
+    undercut = _to_float(am_cfg.get("sub10_undercut_usd"), 0.05)
+    single_scarcity_mult = _to_float(am_cfg.get("scarcity_single_comp_multiplier"), 1.18)
+    policy_version = _clean_str(am_cfg.get("policy_version")) or ACTIVE_BLEND_POLICY_VERSION
+
+    if isinstance(active_stats, Mapping):
+        act = {
+            "active_min": active_stats.get("active_min"),
+            "active_p25": active_stats.get("active_p25"),
+            "active_median": active_stats.get("active_median"),
+            "active_count": int(active_stats.get("active_count") or 0),
+            "raw_count": int(active_stats.get("raw_count") or 0),
+            "trimmed_count": int(active_stats.get("trimmed_count") or 0),
+        }
+    else:
+        act = trim_active_bin_prices(active_prices, trim_bottom_pct=trim_bot, trim_top_pct=trim_top)
+
+    clean_sold: list[float] = []
+    clean_weights: list[float] = []
+    raw_weights = (
+        list(sold_weights)
+        if sold_weights is not None and len(sold_weights) == len(sold_prices)
+        else [1.0] * len(sold_prices)
+    )
+    for p, w in zip(sold_prices or (), raw_weights):
+        fp = _to_float(p, -1.0)
+        if fp > 0.0:
+            clean_sold.append(round(fp, 2))
+            clean_weights.append(max(_to_float(w, 1.0), 0.0001))
+
+    sold_comps_count = len(clean_sold)
+    if clean_sold:
+        sold_baseline_p75: Optional[float] = compute_weighted_percentile(clean_sold, 75.0, weights=clean_weights)
+        sold_p85: Optional[float] = compute_weighted_percentile(clean_sold, 85.0, weights=clean_weights)
+        target_price: Optional[float] = sold_baseline_p75
+    else:
+        fb = _to_float(fallback_sold_price, 0.0) if fallback_sold_price is not None else 0.0
+        if fb > 0.0:
+            sold_baseline_p75 = round(fb, 2)
+            sold_p85 = round(fb * 1.15, 2)
+            target_price = sold_baseline_p75
+        else:
+            _, intrinsic_floor = classify_card_intrinsic_floor(card, policy=pol)
+            sold_baseline_p75 = None
+            sold_p85 = None
+            target_price = act["active_median"] if (act["active_count"] > 0 and act["active_median"] is not None) else intrinsic_floor
+
+    suggested_price = target_price
+    flags: list[str] = []
+    flag_labels: list[str] = []
+
+    if apply_guardrails:
+        active_count = int(act["active_count"])
+        active_p25 = act["active_p25"]
+        active_median = act["active_median"]
+        active_min = act["active_min"]
+
+        if (
+            active_count >= 3
+            and active_p25 is not None
+            and active_median is not None
+            and active_min is not None
+            and target_price is not None
+            and target_price > (float(active_p25) * p25_mult)
+        ):
+            flags.append(FLAG_OVERPRICED_VS_LIVE_SUPPLY)
+            flag_labels.append(FLAG_LABEL_OVERPRICED_VS_LIVE_SUPPLY)
+            if float(active_median) < 10.0:
+                suggested_price = round(max(0.01, float(active_min) - undercut), 2)
+            else:
+                suggested_price = round(min(float(target_price), float(active_median)), 2)
+        elif active_count == 0:
+            flags.append(FLAG_LOW_SUPPLY_PRICE_MAKER)
+            flag_labels.append(FLAG_LABEL_LOW_SUPPLY_PRICE_MAKER)
+            if sold_comps_count == 1 and clean_sold:
+                suggested_price = round(clean_sold[0] * single_scarcity_mult, 2)
+            elif sold_p85 is not None:
+                suggested_price = round(float(sold_p85), 2)
+            elif target_price is not None:
+                suggested_price = round(float(target_price) * single_scarcity_mult, 2)
+
+    return {
+        "active": {
+            "active_min": act["active_min"],
+            "active_p25": act["active_p25"],
+            "active_median": act["active_median"],
+            "active_count": act["active_count"],
+            "raw_count": act["raw_count"],
+            "trimmed_count": act["trimmed_count"],
+        },
+        "sold_baseline_p75": sold_baseline_p75,
+        "sold_p85": sold_p85,
+        "target_price": round(float(target_price), 2) if target_price is not None else None,
+        "suggested_price": round(float(suggested_price), 2) if suggested_price is not None else None,
+        "flags": flags,
+        "flag_labels": flag_labels,
+        "sold_comps_count": sold_comps_count,
+        "provenance": {
+            "sold_comps_count": sold_comps_count,
+            "active_source": active_source,
+            "policy_version": policy_version,
+        },
     }

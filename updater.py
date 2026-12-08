@@ -110,7 +110,17 @@ def _resolve_disk_path(rel_path: str) -> Path:
 
 def _log_updater_event(msg: str):
     try:
-        day_dir = BASE_DIR / "Logs" / "Logs" / datetime.now().strftime("%Y%m%d")
+        try:
+            # v0.29.0-beta.9 (C5): unified ISO `<BASE>/Logs/<YYYY-MM-DD>/` via master logger resolver
+            import Core.config as _cfg_u
+            from Core.master_logger import get_daily_log_dir as _ml_daily_dir
+
+            if Path(BASE_DIR) != Path(getattr(_cfg_u, "_INITIAL_BASE_DIR", BASE_DIR)):
+                day_dir = Path(BASE_DIR) / "Logs" / datetime.now().strftime("%Y-%m-%d")
+            else:
+                day_dir = _ml_daily_dir()
+        except Exception:
+            day_dir = BASE_DIR / "Logs" / datetime.now().strftime("%Y-%m-%d")
         day_dir.mkdir(parents=True, exist_ok=True)
         log_f = day_dir / f"{datetime.now().strftime('%Y%m%d')}_updater.log"
         with open(log_f, "a", encoding="utf-8") as f:

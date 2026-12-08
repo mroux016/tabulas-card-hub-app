@@ -23,16 +23,22 @@ import requests
 
 import Core.config as _cfg
 from Core.graded_cards import canonicalize_grading_company, clean_grade_string, is_card_graded
+import Core.market_engine as _market_engine
 from Core.pricing_policy import (
+    ACTIVE_BLEND_POLICY_VERSION,
+    DEFAULT_PRICING_POLICY,
     calculate_bundle_and_net_profit,
     calculate_grading_ev_and_roi,
     calculate_shipping_tier,
     classify_card_intrinsic_floor,
+    compute_active_vs_sold_blend,
     compute_dual_pricing,
     extract_print_run_int,
     load_pricing_policy,
+    trim_active_bin_prices,
 )
 import Core.secret_vault as _vault
+import Core.valuation_store as _valuation_store
 
 __version__ = "0.29.0-beta.1"
 
@@ -51,7 +57,7 @@ DEFAULT_QUOTA_CONFIGS: dict[str, dict[str, int]] = {
 _DB_INIT_LOCK = threading.RLock()
 _CARDSIGHT_RATE_LOCK = threading.Lock()
 _LAST_CARDSIGHT_CALL_TS: float = 0.0
-_EBAY_OAUTH_CACHE: dict[str, Any] = {"token": "", "expires_at": 0.0}
+_EBAY_OAUTH_CACHE: dict[str, Any] = _market_engine._EBAY_OAUTH_CACHE
 
 # Multi-word parallel/variation/modifier phrases checked longest-first in Bidirectional Comp Gate
 _MULTIWORD_MODIFIERS: tuple[str, ...] = (
@@ -382,6 +388,7 @@ def _ensure_schema(conn: sqlite3.Connection) -> None:
         CREATE INDEX IF NOT EXISTS idx_scarcity_set ON scarcity_sales_anchors(set_norm);
         """
     )
+    _valuation_store.ensure_active_market_schema(conn)
 
 
 # ==============================================================================
@@ -1185,7 +1192,7 @@ def fetch_tier2_ebay_browse_floor(
             {
                 "source": "ebay_browse",
                 "method": "GET",
-                "url": "https://api.ebay.com/buy/browse/v1/item_summary/search",
+                "url": _market_engine.EBAY_BROWSE_SEARCH_URL,
                 "query": query,
                 "card": normalize_card_input(card),
             }
@@ -1195,66 +1202,42 @@ def fetch_tier2_ebay_browse_floor(
             items = resp.get("itemSummaries") or resp.get("items") or resp.get("listings") or []
         elif isinstance(resp, list):
             items = resp
-    else:
-        now_ts = time.time()
-        access_token = _EBAY_OAUTH_CACHE.get("token", "")
-        if not access_token or now_ts >= float(_EBAY_OAUTH_CACHE.get("expires_at", 0.0)):
-            basic_raw = f"{cid.reveal()}:{csec.reveal()}".encode("utf-8")
-            basic_b64 = base64.b64encode(basic_raw).decode("ascii")
-            try:
-                tok_resp = requests.post(
-                    "https://api.ebay.com/identity/v1/oauth2/token",
-                    headers={
-                        "Authorization": f"Basic {basic_b64}",
-                        "Content-Type": "application/x-www-form-urlencoded",
-                    },
-                    data={"grant_type": "client_credentials", "scope": "https://api.ebay.com/oauth/api_scope"},
-                    timeout=10.0,
-                )
-                if tok_resp.status_code != 200:
-                    return {"configured": True, "active_bin_floor": None, "active_bin_count": 0}
-                tok_json = tok_resp.json()
-                access_token = str(tok_json.get("access_token") or "")
-                if access_token:
-                    _vault.register_secret_for_redaction(access_token)
-                    _EBAY_OAUTH_CACHE["token"] = access_token
-                    _EBAY_OAUTH_CACHE["expires_at"] = now_ts + max(int(tok_json.get("expires_in", 3600)) - 60, 60)
-            except Exception:
-                return {"configured": True, "active_bin_floor": None, "active_bin_count": 0}
-
-        try:
-            br_resp = requests.get(
-                "https://api.ebay.com/buy/browse/v1/item_summary/search",
-                headers={"Authorization": f"Bearer {access_token}"},
-                params={"q": query, "filter": "buyingOptions:{FIXED_PRICE}", "limit": "25"},
-                timeout=10.0,
+        candidates: list[dict[str, Any]] = []
+        for it in items:
+            if not isinstance(it, Mapping):
+                continue
+            p_val = it.get("item_price")
+            if p_val is None and isinstance(it.get("price"), Mapping):
+                p_val = it["price"].get("value")
+            elif p_val is None:
+                p_val = it.get("price")
+            ship_val = _market_engine.extract_ebay_item_shipping_cost(it)
+            candidates.append(
+                {
+                    "title": it.get("title", ""),
+                    "item_price": p_val,
+                    "shipping_price": ship_val,
+                    "url": it.get("itemWebUrl") or it.get("url") or "",
+                }
             )
-            items = br_resp.json().get("itemSummaries", []) if br_resp.status_code == 200 else []
-        except Exception:
-            items = []
-
-    candidates: list[dict[str, Any]] = []
-    for it in items:
-        if not isinstance(it, Mapping):
-            continue
-        p_val = it.get("item_price")
-        if p_val is None and isinstance(it.get("price"), Mapping):
-            p_val = it["price"].get("value")
-        elif p_val is None:
-            p_val = it.get("price")
-        candidates.append(
+    else:
+        br = _market_engine.search_ebay_browse_active(query, limit=25)
+        if not br.get("ok"):
+            return {"configured": True, "active_bin_floor": None, "active_bin_count": 0}
+        candidates = [
             {
                 "title": it.get("title", ""),
-                "item_price": p_val,
-                "shipping_price": 0.0,
-                "url": it.get("itemWebUrl") or it.get("url") or "",
+                "item_price": it.get("item_price"),
+                "shipping_price": it.get("shipping_price", 0.0),
+                "url": it.get("url", ""),
             }
-        )
+            for it in (br.get("items") or [])
+        ]
 
     accepted, _ = filter_and_trim_comps(card, candidates)
     if not accepted:
         return {"configured": True, "active_bin_floor": None, "active_bin_count": 0}
-    floor_val = round(min(c["item_price"] for c in accepted), 2)
+    floor_val = round(min(float(c["item_price"]) + float(c.get("shipping_price") or 0.0) for c in accepted), 2)
     return {"configured": True, "active_bin_floor": floor_val, "active_bin_count": len(accepted)}
 
 
@@ -2191,3 +2174,526 @@ def apply_valuation_to_inventory_and_batches(
                 pass
 
     return {"inventory_rows_updated": updated_inv, "batch_rows_updated": updated_batch}
+
+
+# ==============================================================================
+# Active-Market Pricing & Batch Refresh (v0.29.0-beta.9 Contract C7)
+# ==============================================================================
+def _load_active_inventory_records() -> list[dict[str, Any]]:
+    import pandas as pd
+
+    inv_path = _cfg.get_live_inventory_file()
+    if not inv_path.exists():
+        return []
+    try:
+        df = pd.read_csv(inv_path, dtype=str, keep_default_na=False)
+    except Exception:
+        return []
+    if df.empty:
+        return []
+    records: list[dict[str, Any]] = []
+    for _, row in df.iterrows():
+        rec = row.to_dict()
+        if _clean_str(rec.get("Status")).lower() == "sold":
+            continue
+        records.append(rec)
+    return records
+
+
+def _find_inventory_record_by_sku(sku: str) -> Optional[dict[str, Any]]:
+    import pandas as pd
+
+    sku_clean = _clean_str(sku)
+    if not sku_clean:
+        return None
+    inv_path = _cfg.get_live_inventory_file()
+    if inv_path.exists():
+        try:
+            df = pd.read_csv(inv_path, dtype=str, keep_default_na=False)
+            if not df.empty and "SKU" in df.columns:
+                sku_up = sku_clean.upper()
+                for _, row in df.iterrows():
+                    if _clean_str(row.get("SKU")).upper() == sku_up:
+                        return row.to_dict()
+        except Exception:
+            pass
+    return None
+
+
+def _find_card_record_for_sku(
+    sku: str,
+    *,
+    db_path: Optional[Path | str] = None,
+) -> tuple[Optional[dict[str, Any]], Optional[dict[str, Any]]]:
+    """Resolves `(card_dict, audit_dict)` from Inventory.csv and/or `card_valuation_audit`."""
+    sku_clean = _clean_str(sku)
+    if not sku_clean:
+        return None, None
+
+    inv_rec = _find_inventory_record_by_sku(sku_clean)
+    audit_dict: Optional[dict[str, Any]] = None
+
+    with _connect_sqlite(db_path) as conn:
+        row = conn.execute(
+            "SELECT audit_json, updated_at FROM card_valuation_audit WHERE sku = ?",
+            (sku_clean,),
+        ).fetchone()
+        if row:
+            try:
+                parsed = json.loads(row["audit_json"])
+                if isinstance(parsed, dict):
+                    parsed["audit_updated_at"] = row["updated_at"]
+                    audit_dict = parsed
+            except Exception:
+                pass
+
+    if inv_rec is not None:
+        return inv_rec, audit_dict
+
+    if audit_dict and isinstance(audit_dict.get("card_summary"), Mapping):
+        summary = dict(audit_dict["card_summary"])
+        summary.setdefault("SKU", sku_clean)
+        for key in ("Raw_Price", "Market_Value", "Est_Value", "Rec_Sale_Price", "Suggested_List_Price"):
+            if audit_dict.get(key) is not None:
+                summary[key] = audit_dict[key]
+        return summary, audit_dict
+
+    return None, audit_dict
+
+
+def _extract_sold_baseline_inputs(
+    norm_card: Mapping[str, Any],
+    audit_dict: Optional[Mapping[str, Any]],
+    *,
+    db_path: Optional[Path | str] = None,
+) -> tuple[list[float], list[float], Optional[float]]:
+    """Extracts `(sold_prices, sold_weights, fallback_sold_price)` for a card."""
+    sold_prices: list[float] = []
+    sold_weights: list[float] = []
+
+    def _consume_comps(comps: Any) -> None:
+        if not isinstance(comps, list):
+            return
+        for c in comps:
+            if not isinstance(c, Mapping):
+                continue
+            p = _to_float(c.get("item_price") if c.get("item_price") is not None else c.get("price"), -1.0)
+            if p > 0.0:
+                sold_prices.append(round(p, 2))
+                sold_weights.append(max(_to_float(c.get("recency_weight"), 1.0), 0.0001))
+
+    if isinstance(audit_dict, Mapping):
+        _consume_comps(audit_dict.get("accepted_comps"))
+
+    if not sold_prices:
+        stack_key = build_stack_cache_key(norm_card)
+        with _connect_sqlite(db_path) as conn:
+            row = conn.execute(
+                "SELECT payload_json FROM valuation_stack_cache WHERE stack_key = ?",
+                (stack_key,),
+            ).fetchone()
+            if row:
+                try:
+                    cached = json.loads(row["payload_json"])
+                    if isinstance(cached, Mapping):
+                        _consume_comps(cached.get("accepted_comps"))
+                except Exception:
+                    pass
+
+    if not sold_prices:
+        try:
+            from Core.comp_provenance import load_comp_provenance
+            from Core.market_engine import build_comp_key
+
+            prov_store = load_comp_provenance()
+            c_key = build_comp_key(
+                norm_card.get("Set", ""),
+                norm_card.get("Subset", "Base"),
+                norm_card.get("Card_Number", ""),
+                norm_card.get("Player", ""),
+                print_run=norm_card.get("Print_Run", ""),
+            )
+            entry = prov_store.get(c_key)
+            if isinstance(entry, Mapping):
+                _consume_comps(entry.get("comps_used"))
+        except Exception:
+            pass
+
+    fallback_price: Optional[float] = None
+    for cand_key in ("Raw_Price", "Market_Value", "Est_Value", "Rec_Sale_Price", "Suggested_List_Price"):
+        val = _to_float(norm_card.get(cand_key), 0.0)
+        if val > 0.0:
+            fallback_price = round(val, 2)
+            break
+    if fallback_price is None and isinstance(audit_dict, Mapping):
+        for cand_key in ("Raw_Price", "Market_Value", "Est_Value", "Rec_Sale_Price"):
+            val = _to_float(audit_dict.get(cand_key), 0.0)
+            if val > 0.0:
+                fallback_price = round(val, 2)
+                break
+
+    return sold_prices, sold_weights, fallback_price
+
+
+def _normalize_active_items_for_card(
+    norm_card: Mapping[str, Any],
+    raw_items: Sequence[Mapping[str, Any]],
+) -> list[dict[str, Any]]:
+    """Filters active Browse API items through the strict comp gate and retains total BIN price."""
+    accepted_items: list[dict[str, Any]] = []
+    for it in raw_items:
+        if not isinstance(it, Mapping):
+            continue
+        base_p = it.get("item_price")
+        if base_p is None and isinstance(it.get("price"), Mapping):
+            base_p = it["price"].get("value")
+        elif base_p is None:
+            base_p = it.get("price")
+        ship_p = _market_engine.extract_ebay_item_shipping_cost(it)
+        cand = {
+            "title": it.get("title", ""),
+            "item_price": base_p,
+            "shipping_price": ship_p,
+            "url": it.get("url") or it.get("itemWebUrl") or "",
+        }
+        ev = evaluate_comp_candidate(norm_card, cand)
+        if ev.get("accepted"):
+            total_p = round(float(ev["item_price"]) + float(ev["shipping_price"]), 2)
+            accepted_items.append(
+                {
+                    "title": ev["title"],
+                    "item_price": ev["item_price"],
+                    "shipping_price": ev["shipping_price"],
+                    "total_price": total_p,
+                    "url": ev["url"],
+                }
+            )
+    return accepted_items
+
+
+def build_active_market_pricing(
+    sku: str,
+    force: bool = False,
+    *,
+    db_path: Optional[Path | str] = None,
+    transport: Optional[Callable[..., Any]] = None,
+    policy: Optional[Mapping[str, Any]] = None,
+    now: Optional[datetime] = None,
+) -> dict[str, Any]:
+    """
+    Builds the C7 active-market pricing blend for `sku`:
+    - Checks SQLite `ebay_active_market_cache` (default 48h TTL, configurable 24–72h) unless `force=True`.
+    - On cache miss, queries eBay Browse API (`category_ids=212`, `filter=buyingOptions:{FIXED_PRICE}`,
+      `sort=price`, `X-EBAY-C-ENDUSERCTX: contextualLocation=country=US`), includes shipping in BIN total,
+      tracks daily budget (5,000/day), trims bottom 10% / top 15% outliers, and blends against sold comps.
+    """
+    sku_clean = _clean_str(sku)
+    if not sku_clean:
+        return {"ok": False, "error": "missing_sku", "message": "sku is required"}
+
+    card_rec, audit_dict = _find_card_record_for_sku(sku_clean, db_path=db_path)
+    if card_rec is None:
+        return {
+            "ok": False,
+            "error": "sku_not_found",
+            "message": f"SKU {sku_clean!r} not found in Inventory or valuation audit",
+            "sku": sku_clean,
+        }
+
+    pol = policy if isinstance(policy, Mapping) else load_pricing_policy()
+    am_cfg = pol.get("active_market", DEFAULT_PRICING_POLICY["active_market"])
+    cat_ids = _clean_str(am_cfg.get("ebay_category_ids")) or _market_engine.EBAY_TRADING_CARDS_CATEGORY_ID
+    ttl_hours = _valuation_store.clamp_active_market_ttl_hours(am_cfg.get("cache_ttl_hours"))
+    daily_budget = max(int(_to_float(am_cfg.get("daily_budget"), _valuation_store.EBAY_BROWSE_DAILY_BUDGET)), 1)
+    trim_bot = _to_float(am_cfg.get("trim_bottom_pct"), 0.10)
+    trim_top = _to_float(am_cfg.get("trim_top_pct"), 0.15)
+    policy_version = _clean_str(am_cfg.get("policy_version")) or ACTIVE_BLEND_POLICY_VERSION
+
+    norm_card = normalize_card_input(card_rec)
+    query = build_comp_search_query(norm_card)
+    stack_key = build_stack_cache_key(norm_card)
+    cache_key = f"ebay_browse|{stack_key}"
+    sold_prices, sold_weights, fallback_sold = _extract_sold_baseline_inputs(norm_card, audit_dict, db_path=db_path)
+
+    cached_entry: Optional[dict[str, Any]] = None
+    cache_hit = False
+    if not force:
+        cached_entry = _valuation_store.read_active_market_cache(cache_key, db_path=db_path, now=now)
+        if cached_entry is not None:
+            cache_hit = True
+
+    fetch_error: Optional[str] = None
+    currency = "USD"
+    fetched_at = _now_iso()
+    active_stats: Optional[dict[str, Any]] = None
+
+    if cache_hit and cached_entry is not None:
+        currency = _clean_str(cached_entry.get("currency")) or "USD"
+        fetched_at = _clean_str(cached_entry.get("fetched_at")) or fetched_at
+        if isinstance(cached_entry.get("active_stats"), Mapping):
+            active_stats = dict(cached_entry["active_stats"])
+        else:
+            cached_totals = [
+                _to_float(it.get("total_price"), 0.0)
+                for it in (cached_entry.get("items") or [])
+                if isinstance(it, Mapping)
+            ]
+            active_stats = trim_active_bin_prices(cached_totals, trim_bottom_pct=trim_bot, trim_top_pct=trim_top)
+    else:
+        budget_ok, _ = _valuation_store.can_spend_daily_api_budget(
+            "ebay_browse", daily_limit=daily_budget, db_path=db_path
+        )
+        if not budget_ok:
+            fetch_error = "ebay_daily_budget_exhausted"
+        elif transport is not None:
+            resp = transport(
+                {
+                    "source": "ebay_browse",
+                    "method": "GET",
+                    "url": _market_engine.EBAY_BROWSE_SEARCH_URL,
+                    "query": query,
+                    "category_ids": cat_ids,
+                    "filter": "buyingOptions:{FIXED_PRICE}",
+                    "sort": "price",
+                    "headers": {"X-EBAY-C-ENDUSERCTX": _market_engine.EBAY_ENDUSER_CTX_US},
+                    "card": norm_card,
+                }
+            )
+            raw_items = []
+            if isinstance(resp, Mapping):
+                raw_items = resp.get("itemSummaries") or resp.get("items") or resp.get("listings") or []
+                currency = _clean_str(resp.get("currency")) or currency
+            elif isinstance(resp, list):
+                raw_items = resp
+            _valuation_store.increment_daily_api_usage("ebay_browse", 1, daily_limit=daily_budget, db_path=db_path)
+            accepted_active = _normalize_active_items_for_card(norm_card, raw_items)
+            active_stats = trim_active_bin_prices(
+                [it["total_price"] for it in accepted_active],
+                trim_bottom_pct=trim_bot,
+                trim_top_pct=trim_top,
+            )
+            saved = _valuation_store.write_active_market_cache(
+                cache_key,
+                {
+                    "items": accepted_active,
+                    "active_stats": active_stats,
+                    "currency": currency,
+                    "source": "ebay_browse",
+                },
+                query=query,
+                category_ids=cat_ids,
+                ttl_hours=ttl_hours,
+                db_path=db_path,
+                now=now,
+            )
+            fetched_at = saved["fetched_at"]
+        else:
+            tok_status = _market_engine.get_ebay_app_token_status()
+            if not tok_status.get("configured"):
+                fetch_error = "ebay_not_configured"
+            else:
+                br = _market_engine.search_ebay_browse_active(
+                    query,
+                    category_ids=cat_ids,
+                    limit=50,
+                )
+                if not br.get("ok"):
+                    fetch_error = _clean_str(br.get("error")) or "ebay_browse_error"
+                else:
+                    _valuation_store.increment_daily_api_usage(
+                        "ebay_browse", 1, daily_limit=daily_budget, db_path=db_path
+                    )
+                    currency = _clean_str(br.get("currency")) or "USD"
+                    accepted_active = _normalize_active_items_for_card(norm_card, br.get("items") or [])
+                    active_stats = trim_active_bin_prices(
+                        [it["total_price"] for it in accepted_active],
+                        trim_bottom_pct=trim_bot,
+                        trim_top_pct=trim_top,
+                    )
+                    saved = _valuation_store.write_active_market_cache(
+                        cache_key,
+                        {
+                            "items": accepted_active,
+                            "active_stats": active_stats,
+                            "currency": currency,
+                            "source": "ebay_browse",
+                        },
+                        query=query,
+                        category_ids=cat_ids,
+                        ttl_hours=ttl_hours,
+                        db_path=db_path,
+                        now=now,
+                    )
+                    fetched_at = saved["fetched_at"]
+
+    if fetch_error is not None and active_stats is None:
+        active_stats = trim_active_bin_prices(())
+
+    blend = compute_active_vs_sold_blend(
+        sold_prices,
+        sold_weights=sold_weights if sold_weights else None,
+        active_stats=active_stats,
+        fallback_sold_price=fallback_sold,
+        active_source="ebay_browse",
+        apply_guardrails=(fetch_error is None),
+        card=norm_card,
+        policy=pol,
+    )
+
+    out: dict[str, Any] = {
+        "ok": fetch_error is None,
+        "sku": sku_clean,
+        "query": query,
+        "active": {
+            "active_min": blend["active"]["active_min"],
+            "active_p25": blend["active"]["active_p25"],
+            "active_median": blend["active"]["active_median"],
+            "active_count": blend["active"]["active_count"],
+            "raw_count": blend["active"]["raw_count"],
+            "trimmed_count": blend["active"]["trimmed_count"],
+            "currency": currency,
+            "fetched_at": fetched_at,
+            "cache_hit": cache_hit,
+            "source": "ebay_browse",
+        },
+        "pricing": {
+            "sold_baseline_p75": blend["sold_baseline_p75"],
+            "sold_p85": blend["sold_p85"],
+            "target_price": blend["target_price"],
+            "suggested_price": blend["suggested_price"],
+            "flags": blend["flags"],
+            "flag_labels": blend["flag_labels"],
+            "provenance": {
+                "sold_comps_count": blend["sold_comps_count"],
+                "active_source": "ebay_browse",
+                "policy_version": policy_version,
+            },
+        },
+    }
+    if fetch_error is not None:
+        out["error"] = fetch_error
+        out["message"] = (
+            "eBay client credentials not configured in vault"
+            if fetch_error == "ebay_not_configured"
+            else fetch_error
+        )
+    return out
+
+
+def _estimate_record_value_for_priority(rec: Mapping[str, Any]) -> float:
+    best = 0.0
+    for key in ("Raw_Price", "Market_Value", "Est_Value", "Rec_Sale_Price", "PSA_10_Price", "PSA_9_Price"):
+        val = _to_float(rec.get(key), 0.0)
+        if val > best:
+            best = val
+    return best
+
+
+def _parse_iso_age_days(ts_str: str, ref_now: datetime) -> Optional[float]:
+    raw = _clean_str(ts_str)
+    if not raw:
+        return None
+    if raw.endswith("Z"):
+        raw = raw[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(raw)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return max((ref_now - dt).total_seconds() / 86400.0, 0.0)
+    except Exception:
+        return None
+
+
+def refresh_active_market_batch(
+    skus: Optional[Sequence[str]] = None,
+    limit: int = 25,
+    min_value: float = 25.0,
+    stale_days: int = 30,
+    *,
+    db_path: Optional[Path | str] = None,
+    force: bool = False,
+    transport: Optional[Callable[..., Any]] = None,
+    policy: Optional[Mapping[str, Any]] = None,
+    now: Optional[datetime] = None,
+) -> dict[str, Any]:
+    """
+    Refreshes active eBay Browse supply & pricing for inventory SKUs, prioritizing
+    high-value (`>= min_value`) and stale (`> stale_days`) items while respecting
+    the daily 5,000 calls/day budget and SQLite cache.
+    """
+    pol = policy if isinstance(policy, Mapping) else load_pricing_policy()
+    am_cfg = pol.get("active_market", DEFAULT_PRICING_POLICY["active_market"])
+    daily_budget = max(int(_to_float(am_cfg.get("daily_budget"), _valuation_store.EBAY_BROWSE_DAILY_BUDGET)), 1)
+    eff_limit = max(int(limit), 1)
+    min_val_f = float(min_value)
+    stale_days_f = float(stale_days)
+    ref_now = now or _now_utc()
+
+    target_skus: list[str] = []
+    if skus is not None:
+        seen_s: set[str] = set()
+        for s in skus:
+            sc = _clean_str(s)
+            if sc and sc not in seen_s:
+                seen_s.add(sc)
+                target_skus.append(sc)
+        target_skus = target_skus[:eff_limit]
+    else:
+        inv_records = _load_active_inventory_records()
+        cache_ts = _valuation_store.get_active_market_cache_timestamps(db_path=db_path)
+        ranked: list[tuple[tuple[int, int, int, float, float], str]] = []
+        seen_s = set()
+        for rec in inv_records:
+            sc = _clean_str(rec.get("SKU"))
+            if not sc or sc in seen_s:
+                continue
+            seen_s.add(sc)
+            norm_c = normalize_card_input(rec)
+            c_key = f"ebay_browse|{build_stack_cache_key(norm_c)}"
+            val = _estimate_record_value_for_priority(rec)
+            ts_info = cache_ts.get(c_key) or {}
+            fetched_ts = ts_info.get("fetched_at") or _clean_str(rec.get("Last_Updated") or rec.get("Date_Added"))
+            age_days = _parse_iso_age_days(fetched_ts, ref_now)
+            is_stale = age_days is None or age_days > stale_days_f
+            is_high = val >= min_val_f
+            is_high_and_stale = int(is_high and is_stale)
+            score = (
+                is_high_and_stale,
+                int(is_high),
+                int(is_stale),
+                float(age_days if age_days is not None else 999999.0),
+                val,
+            )
+            ranked.append((score, sc))
+        ranked.sort(key=lambda item: item[0], reverse=True)
+        target_skus = [sc for _, sc in ranked[:eff_limit]]
+
+    refreshed = 0
+    skipped_cached = 0
+    failed = 0
+
+    for sc in target_skus:
+        res = build_active_market_pricing(
+            sc,
+            force=force,
+            db_path=db_path,
+            transport=transport,
+            policy=pol,
+            now=ref_now,
+        )
+        if not res.get("ok"):
+            failed += 1
+        elif res.get("active", {}).get("cache_hit"):
+            skipped_cached += 1
+        else:
+            refreshed += 1
+
+    usage = _valuation_store.get_daily_api_usage("ebay_browse", daily_limit=daily_budget, db_path=db_path)
+    return {
+        "ok": True,
+        "refreshed": refreshed,
+        "skipped_cached": skipped_cached,
+        "failed": failed,
+        "calls_used_today": int(usage["used"]),
+        "daily_budget": int(usage["daily_budget"]),
+    }

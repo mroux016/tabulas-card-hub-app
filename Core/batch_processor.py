@@ -84,6 +84,59 @@ HOLDER_BADGE_CODES = {
     "flatbed": "FB",
 }
 _EXCLUDED_SUBDIRS = {"archive", "archive_flatbed_sheets"}
+
+# v0.29.0-beta.9: `___Testing` batch trap. Folders whose name contains this marker are developer
+# fixtures and are skipped by backend batch discovery unless Debug Mode OR Sandbox Mode is active.
+# Folders are NEVER deleted/moved/altered on disk — they are simply not enumerated.
+TESTING_BATCH_MARKER = "___Testing"
+
+
+def _env_flag_truthy(name: str) -> bool:
+    return str(os.environ.get(name, "") or "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def testing_batches_visible() -> bool:
+    """
+    Returns True when `___Testing` batch folders should be discoverable: Debug Mode OR Sandbox Mode.
+    Prefers `Core.config.is_debug_mode()` / `Core.config.is_sandbox_mode()` (C3) via `getattr` and
+    falls back to env `TABULAS_DEBUG_MODE=1` / `APP_MODE=sandbox` when those helpers are absent.
+    """
+    try:
+        import Core.config as _cfg_mod
+    except Exception:  # pragma: no cover - config always importable in practice
+        _cfg_mod = None
+
+    def _call_flag(fn_name: str, fallback: Callable[[], bool]) -> bool:
+        fn = getattr(_cfg_mod, fn_name, None) if _cfg_mod is not None else None
+        if callable(fn):
+            try:
+                return bool(fn())
+            except Exception:
+                return bool(fallback())
+        return bool(fallback())
+
+    debug_on = _call_flag("is_debug_mode", lambda: _env_flag_truthy("TABULAS_DEBUG_MODE"))
+    sandbox_on = _call_flag(
+        "is_sandbox_mode",
+        lambda: str(os.environ.get("APP_MODE", "") or "").strip().lower() == "sandbox",
+    )
+    # Explicit env overrides always honored even when the config helpers exist.
+    if _env_flag_truthy("TABULAS_DEBUG_MODE"):
+        debug_on = True
+    if str(os.environ.get("APP_MODE", "") or "").strip().lower() == "sandbox":
+        sandbox_on = True
+    return bool(debug_on or sandbox_on)
+
+
+def is_testing_batch_name(name: Any) -> bool:
+    """True if a batch/folder name contains the `___Testing` marker (case-insensitive)."""
+    return TESTING_BATCH_MARKER.lower() in str(name or "").lower()
+
+
+def should_skip_testing_batch(name: Any) -> bool:
+    """True when `name` is a `___Testing` folder AND neither Debug nor Sandbox mode is active."""
+    return is_testing_batch_name(name) and not testing_batches_visible()
+
 _IMAGE_EXT_TO_FAMILY = {
     ".png": "png",
     ".jpg": "jpg",
@@ -716,6 +769,8 @@ def discover_incoming_scan_batches(
     for root_dir in roots:
         if not root_dir.exists() or not root_dir.is_dir():
             continue
+        if should_skip_testing_batch(root_dir.name):
+            continue
 
         try:
             root_resolved = root_dir.resolve()
@@ -734,6 +789,8 @@ def discover_incoming_scan_batches(
                 continue
             if sub.name.lower() in _EXCLUDED_SUBDIRS or sub.name.startswith("."):
                 continue
+            if should_skip_testing_batch(sub.name):
+                continue
             try:
                 sub_resolved = sub.resolve()
             except Exception:
@@ -747,6 +804,227 @@ def discover_incoming_scan_batches(
                 discovered.append(_make_discovered_batch(sub.name, sub, sub_units, sub_orphans))
 
     return discovered
+
+
+# ==============================================================================
+# 2b. v0.29.0-beta.9 FRONT-ONLY PRE-SWEEP (TENTATIVE VISUAL CLUSTERS)
+# ==============================================================================
+FRONT_PRESWEEP_SIDECAR = ".front_presweep.json"
+FRONT_PRESWEEP_CLAIM_MARKER = ".front_presweep.inprogress"
+FRONT_PRESWEEP_CHUNK = 32
+FRONT_PRESWEEP_MAX_UNITS = 3000
+FRONT_PRESWEEP_TIME_BUDGET_S = 180.0
+
+
+def _presweep_enabled() -> bool:
+    if str(os.environ.get("TABULAS_DISABLE_FRONT_PRESWEEP", "") or "").strip().lower() in ("1", "true", "yes", "on"):
+        return False
+    if str(os.environ.get("TABULAS_FORCE_FRONT_PRESWEEP", "") or "").strip().lower() in ("1", "true", "yes", "on"):
+        return True
+    # Legacy regression suites exercise full ingest with synthetic images; keep them fast/deterministic.
+    if os.environ.get("PYTEST_CURRENT_TEST"):
+        return False
+    try:
+        return bool(RUNTIME_CONFIG.get("front_presweep_enabled", True))
+    except Exception:
+        return True
+
+
+def load_front_presweep_sidecar(out_dir: Path | str) -> dict[str, Any]:
+    """Loads `<batch_out_dir>/.front_presweep.json` (empty dict when missing/corrupt)."""
+    try:
+        p = Path(out_dir) / FRONT_PRESWEEP_SIDECAR
+        if not p.is_file():
+            return {}
+        data = json.loads(p.read_text(encoding="utf-8-sig"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def lookup_pre_cluster_id(sidecar: dict[str, Any], *, source_key: str = "", front_path: str = "") -> Optional[str]:
+    """Resolves a unit's `pre_cluster_id` from a pre-sweep sidecar by source key or front filename."""
+    if not isinstance(sidecar, dict) or not sidecar:
+        return None
+    by_sk = sidecar.get("by_source_key") or {}
+    by_fn = sidecar.get("by_front_name") or {}
+    sk = str(source_key or "").strip().lower()
+    if sk and sk in by_sk:
+        return by_sk.get(sk) or None
+    fn = Path(str(front_path or "")).name.lower() if front_path else ""
+    if fn and fn in by_fn:
+        return by_fn.get(fn) or None
+    return None
+
+
+def _load_presweep_front_image(unit: ScanCardUnit, max_edge: int = 448) -> Any:
+    if unit.unit_type == "pdf":
+        try:
+            from Core.vision_grader import render_pdf_page_to_pil
+
+            img = render_pdf_page_to_pil(unit.front_path, 0, dpi=72)
+            if img is not None and max(img.size) > max_edge:
+                img = img.copy()
+                img.thumbnail((max_edge, max_edge))
+            return img
+        except Exception:
+            return None
+    try:
+        from Core.neural_vision import load_rgb_image_safe
+
+        return load_rgb_image_safe(unit.front_path, max_edge=max_edge)
+    except Exception:
+        return None
+
+
+def run_front_presweep(
+    units: list[ScanCardUnit],
+    *,
+    out_dir: Optional[Path | str] = None,
+    log_cb: Optional[Callable[[str], None]] = None,
+    should_stop_cb: Optional[Callable[[], bool]] = None,
+    embed_fn: Optional[Callable[..., tuple[list, str]]] = None,
+    image_loader: Optional[Callable[[ScanCardUnit], Any]] = None,
+    min_cosine: Optional[float] = None,
+    time_budget_s: float = FRONT_PRESWEEP_TIME_BUDGET_S,
+) -> dict[str, Optional[str]]:
+    """
+    Front-only pre-sweep at batch init: embeds every unit's FRONT (DINOv2 via
+    `Core.neural_vision.embed_front_images_fast`, perceptual-hash fallback when the model is
+    unavailable), clusters cosine >= 0.94 into tentative `pre_cluster_id`s WITHOUT changing scan order,
+    and persists `<out_dir>/.front_presweep.json`. Emits `Embedding fronts X/N` and
+    `Formed K tentative clusters` via `log_cb`. FAIL-SAFE: any error/timeout/stop -> returns `{}`
+    (ingest continues untouched). Returns `{source_key_lower: pre_cluster_id|None}`.
+    """
+    try:
+        from Core.copy_stacker import PRE_CLUSTER_MIN_COSINE, cluster_front_embeddings
+
+        if not units or not _presweep_enabled():
+            return {}
+        eff_units = list(units)[:FRONT_PRESWEEP_MAX_UNITS]
+        n = len(eff_units)
+        if embed_fn is None:
+            from Core.neural_vision import embed_front_images_fast as embed_fn  # type: ignore[no-redef]
+        loader = image_loader or _load_presweep_front_image
+        thr = float(min_cosine if min_cosine is not None else PRE_CLUSTER_MIN_COSINE)
+
+        t0 = time.perf_counter()
+        vectors: list[Optional[np.ndarray]] = []
+        backend_used: Optional[str] = None
+        if log_cb:
+            log_cb(f"  🔎 [Pre-Sweep] Embedding fronts 0/{n}")
+        for c0 in range(0, n, FRONT_PRESWEEP_CHUNK):
+            if should_stop_cb is not None and should_stop_cb():
+                if log_cb:
+                    log_cb("  ⏭️ [Pre-Sweep] Skipped (stop requested).")
+                return {}
+            if (time.perf_counter() - t0) > float(time_budget_s):
+                if log_cb:
+                    log_cb(f"  ⏭️ [Pre-Sweep] Skipped (time budget {time_budget_s:.0f}s exceeded).")
+                return {}
+            chunk = eff_units[c0 : c0 + FRONT_PRESWEEP_CHUNK]
+            imgs = [loader(u) for u in chunk]
+            vecs, backend = embed_fn(imgs)
+            if backend_used is None:
+                backend_used = str(backend)
+            elif str(backend) != backend_used:
+                if log_cb:
+                    log_cb("  ⏭️ [Pre-Sweep] Skipped (embedding backend changed mid-sweep).")
+                return {}
+            vectors.extend(list(vecs)[: len(chunk)] + [None] * max(0, len(chunk) - len(list(vecs))))
+            if log_cb:
+                log_cb(f"  🔎 [Pre-Sweep] Embedding fronts {min(n, c0 + len(chunk))}/{n}")
+
+        ids, k_clusters = cluster_front_embeddings(vectors, min_cosine=thr)
+        result: dict[str, Optional[str]] = {}
+        by_fn: dict[str, Optional[str]] = {}
+        for u, cid in zip(eff_units, ids):
+            result[str(u.source_key or "").strip().lower()] = cid
+            by_fn[Path(str(u.front_path)).name.lower()] = cid
+        if log_cb:
+            log_cb(
+                f"  🧩 [Pre-Sweep] Formed {k_clusters} tentative clusters "
+                f"({backend_used or 'none'}, cos>={thr:.2f}, {time.perf_counter() - t0:.1f}s)"
+            )
+        if out_dir is not None:
+            try:
+                atomic_write_json(
+                    Path(out_dir) / FRONT_PRESWEEP_SIDECAR,
+                    {
+                        "schema_version": 1,
+                        "generated_at": datetime.now().isoformat(timespec="seconds"),
+                        "backend": backend_used or "none",
+                        "min_cosine": thr,
+                        "unit_count": n,
+                        "cluster_count": int(k_clusters),
+                        "by_source_key": result,
+                        "by_front_name": by_fn,
+                    },
+                )
+            except Exception:
+                pass
+        return result
+    except Exception as ps_err:
+        if log_cb:
+            try:
+                log_cb(f"  ⚠️ [Pre-Sweep] Skipped (non-fatal): {ps_err}")
+            except Exception:
+                pass
+        return {}
+
+
+def ensure_front_presweep_for_batch(
+    out_dir: Path | str,
+    *,
+    units: Optional[list[ScanCardUnit]] = None,
+    source_folder: Optional[Path | str] = None,
+    log_cb: Optional[Callable[[str], None]] = None,
+    should_stop_cb: Optional[Callable[[], bool]] = None,
+    stale_claim_s: float = 900.0,
+) -> dict[str, Any]:
+    """
+    Idempotent, multi-worker-safe pre-sweep entry point: returns the existing sidecar when present,
+    else claims `.front_presweep.inprogress` (O_EXCL; stale after 15 min) and runs the sweep over
+    `units` (or every unit paired from `source_folder`). If another worker holds the claim, returns
+    `{}` immediately (callers fall back to lazy sidecar lookup later). Never raises.
+    """
+    try:
+        od = Path(out_dir)
+        existing = load_front_presweep_sidecar(od)
+        if existing:
+            return existing
+        if not _presweep_enabled():
+            return {}
+        od.mkdir(parents=True, exist_ok=True)
+        marker = od / FRONT_PRESWEEP_CLAIM_MARKER
+        try:
+            if marker.exists() and (time.time() - marker.stat().st_mtime) > float(stale_claim_s):
+                marker.unlink()
+        except OSError:
+            pass
+        try:
+            fd = os.open(str(marker), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            os.write(fd, str(os.getpid()).encode("ascii"))
+            os.close(fd)
+        except FileExistsError:
+            return {}
+        except OSError:
+            return {}
+        try:
+            eff_units = list(units or [])
+            if not eff_units and source_folder is not None:
+                eff_units, _orph = pair_scan_folder_inputs(Path(source_folder))
+            if not eff_units:
+                return {}
+            run_front_presweep(eff_units, out_dir=od, log_cb=log_cb, should_stop_cb=should_stop_cb)
+            return load_front_presweep_sidecar(od)
+        finally:
+            try:
+                marker.unlink()
+            except OSError:
+                pass
+    except Exception:
+        return {}
 
 
 # ==============================================================================
@@ -2405,6 +2683,27 @@ def _process_batch_v2_locked(
                 )
 
     total_units = len(units)
+
+    # v0.29.0-beta.9: Front-only pre-sweep (tentative `pre_cluster_id`s; never reorders scan order; fail-safe)
+    presweep_sidecar: dict[str, Any] = {}
+    if total_units > 0:
+        try:
+            if _slice_mode:
+                presweep_sidecar = ensure_front_presweep_for_batch(
+                    out_dir,
+                    source_folder=source_folder,
+                    log_cb=log_cb,
+                    should_stop_cb=should_stop_cb,
+                )
+            else:
+                presweep_sidecar = ensure_front_presweep_for_batch(
+                    out_dir,
+                    units=list(all_units_snapshot or units),
+                    log_cb=log_cb,
+                    should_stop_cb=should_stop_cb,
+                )
+        except Exception:
+            presweep_sidecar = {}
 
     def _flush_batch_state_preserving_user_edits(force_final: bool = False):
         man_path = out_dir / "Batch_Inventory_Manifest.csv"
@@ -4227,6 +4526,35 @@ def _process_batch_v2_locked(
             }
             if _slice_mode and cur_slice_meta is not None and cur_slice_meta.get("scan_index") is not None:
                 item_meta_entry["scan_index"] = int(cur_slice_meta["scan_index"])
+            # v0.29.0-beta.9 Guided Review: structured Top-5 potential matches + pre-sweep cluster id
+            item_meta_entry["pre_cluster_id"] = lookup_pre_cluster_id(
+                presweep_sidecar,
+                source_key=str(unit.source_key or ""),
+                front_path=str(unit.front_path or ""),
+            )
+            item_meta_entry["stack_discrepancy"] = False
+            item_meta_entry["stack_discrepancy_score"] = None
+            item_meta_entry["top_matches"] = []
+            if not eff_unk_bool and set_name and cnum_str and cnum_str != "0":
+                try:
+                    from Core.review_api_helpers import build_structured_top_matches
+
+                    item_meta_entry["top_matches"] = build_structured_top_matches(
+                        set_name=set_name,
+                        card_number=cnum_str,
+                        player=player_name,
+                        chosen_subset=chosen_sub,
+                        top3_str=top3_str,
+                        extra_candidates=list(id_res.get("parallel_candidates") or []),
+                        valid_subsets=valid_subsets,
+                        matched_template_front=str(matched_tmpl_front or ""),
+                        rank1_confidence=tmpl_sim,
+                        resolve_previews=bool(RUNTIME_CONFIG.get("guided_top_matches_previews", True)),
+                    )
+                except Exception as _tm_err:
+                    item_meta_entry["top_matches"] = []
+                    if log_cb:
+                        log_cb(f"  ⚠️ [Top-5 Matches] Skipped for {sku_str}: {_tm_err}")
             batch_items_metadata[sku_str] = item_meta_entry
             card_batch_geom.update(item_meta_entry)
             batch_geometry_manifest[sku_str] = card_batch_geom

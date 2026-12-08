@@ -483,7 +483,11 @@ GRADING_FEEDBACK_LOG_FILE = CACHE_GRADING_FEEDBACK_DIR / "grading_feedback_log.j
 LEARNED_SET_PRIORS_FILE = CACHE_GRADING_FEEDBACK_DIR / "learned_set_priors.json"
 
 LOGS_ROOT_DIR = BASE_DIR / "Logs"
-DAILY_LOGS_ROOT = LOGS_ROOT_DIR / "Logs"
+# v0.29.0-beta.9 (C5): daily log folders are flattened to `<BASE_DIR>/Logs/<YYYY-MM-DD>/`.
+# Legacy `<BASE_DIR>/Logs/Logs/<YYYYMMDD>/` trees stay readable (viewers/listing only, never written).
+DAILY_LOGS_ROOT = LOGS_ROOT_DIR
+LEGACY_DAILY_LOGS_ROOTS = [LOGS_ROOT_DIR / "Logs"]
+DAILY_LOG_DIR_FORMAT = "%Y-%m-%d"
 REPORTS_DIR = LOGS_ROOT_DIR / "Reports"
 DATA_DIR = BASE_DIR / "Data"
 MAINTENANCE_SCHEDULE_FILE = DATA_DIR / "maintenance_schedule.json"
@@ -576,10 +580,129 @@ else:
 
 
 def get_daily_log_dir(date_obj: Optional[datetime] = None) -> Path:
-    """Returns `C:\\Tabulas Card Hub\\Logs\\Logs\\YYYYMMDD\\` and ensures it exists."""
-    d_path = DAILY_LOGS_ROOT / (date_obj or datetime.now()).strftime("%Y%m%d")
+    """Returns `C:\\Tabulas Card Hub\\Logs\\YYYY-MM-DD\\` (ISO, flattened) and ensures it exists."""
+    d_path = Path(DAILY_LOGS_ROOT) / (date_obj or datetime.now()).strftime(DAILY_LOG_DIR_FORMAT)
     d_path.mkdir(parents=True, exist_ok=True)
     return d_path
+
+
+_DAILY_DIR_ISO_RE = re.compile(r"^(\d{4})-(\d{2})-(\d{2})$")
+_DAILY_DIR_COMPACT_RE = re.compile(r"^(\d{4})(\d{2})(\d{2})$")
+
+
+def parse_daily_log_dir_name(name: str) -> Optional[datetime]:
+    """Parses a daily log folder name in ISO `YYYY-MM-DD` or legacy `YYYYMMDD` format (None if neither)."""
+    s = str(name or "").strip()
+    m = _DAILY_DIR_ISO_RE.match(s) or _DAILY_DIR_COMPACT_RE.match(s)
+    if not m:
+        return None
+    try:
+        return datetime(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+    except ValueError:
+        return None
+
+
+def get_all_daily_log_roots() -> list[Path]:
+    """Active `DAILY_LOGS_ROOT` first, then existing read-only legacy roots (deduplicated)."""
+    out: list[Path] = []
+    for cand in [Path(DAILY_LOGS_ROOT), *[Path(p) for p in (LEGACY_DAILY_LOGS_ROOTS or [])]]:
+        if cand not in out:
+            out.append(cand)
+    return out
+
+
+# ==============================================================================
+# APP MODE (prod | sandbox) & DEBUG MODE — v0.29.0-beta.9 (contract C3)
+# ==============================================================================
+SANDBOX_DATA_DIR = BASE_DIR / "Sandbox_Data"
+APP_MODE_FILE = BASE_DIR / "Cache" / "System" / "app_mode.json"
+_VALID_APP_MODES = ("prod", "sandbox")
+
+
+def _resolve_app_mode_file(mode_file: Optional[Path] = None) -> Path:
+    if mode_file is not None:
+        return Path(mode_file)
+    init_base = Path(_INITIAL_BASE_DIR)
+    default_mf = init_base / "Cache" / "System" / "app_mode.json"
+    if Path(APP_MODE_FILE) != default_mf:
+        return Path(APP_MODE_FILE)
+    if Path(BASE_DIR) != init_base:
+        return Path(BASE_DIR) / "Cache" / "System" / "app_mode.json"
+    env_b = str(os.environ.get("CARDS_BASE_DIR") or "").strip()
+    if env_b:
+        return Path(env_b) / "Cache" / "System" / "app_mode.json"
+    return Path(APP_MODE_FILE)
+
+
+def _resolve_sandbox_data_dir(sandbox_root: Optional[Path] = None) -> Path:
+    if sandbox_root is not None:
+        return Path(sandbox_root)
+    init_base = Path(_INITIAL_BASE_DIR)
+    default_sb = init_base / "Sandbox_Data"
+    if Path(SANDBOX_DATA_DIR) != default_sb:
+        return Path(SANDBOX_DATA_DIR)
+    if Path(BASE_DIR) != init_base:
+        return Path(BASE_DIR) / "Sandbox_Data"
+    env_b = str(os.environ.get("CARDS_BASE_DIR") or "").strip()
+    if env_b:
+        return Path(env_b) / "Sandbox_Data"
+    return Path(SANDBOX_DATA_DIR)
+
+
+def _read_persisted_app_mode(mode_file: Optional[Path] = None) -> str:
+    mf = _resolve_app_mode_file(mode_file)
+    try:
+        if mf.is_file():
+            data = json.loads(mf.read_text(encoding="utf-8-sig") or "{}")
+            val = str((data or {}).get("app_mode") or "").strip().lower()
+            if val in _VALID_APP_MODES:
+                return val
+    except Exception:
+        pass
+    return "prod"
+
+
+def get_app_mode() -> str:
+    """`APP_MODE` env var wins (`sandbox`/`prod`); else persisted `Cache/System/app_mode.json`; default `prod`."""
+    env_m = str(os.environ.get("APP_MODE") or "").strip().lower()
+    if env_m in _VALID_APP_MODES:
+        return env_m
+    return _read_persisted_app_mode()
+
+
+def is_sandbox_mode() -> bool:
+    return get_app_mode() == "sandbox"
+
+
+def is_debug_mode() -> bool:
+    """True when `TABULAS_DEBUG_MODE` is truthy (sandbox implies debug-safe visibility of `___Testing` batches)."""
+    raw = str(os.environ.get("TABULAS_DEBUG_MODE") or "").strip().lower()
+    return raw in ("1", "true", "yes", "on")
+
+
+def marketplace_writes_mocked() -> bool:
+    """External marketplace WRITE helpers must log to `Sandbox_Data/Logs/mock_marketplace_writes.jsonl` when True."""
+    return bool(globals().get("SANDBOX_ACTIVE_AT_IMPORT") or is_sandbox_mode())
+
+
+def persist_app_mode(mode: str, mode_file: Optional[Path] = None) -> str:
+    """Persists `{"app_mode": mode}` atomically (takes effect on next process start; path constants bind at import)."""
+    m = str(mode or "prod").strip().lower()
+    if m not in _VALID_APP_MODES:
+        raise ValueError(f"invalid app mode: {mode}")
+    mf = _resolve_app_mode_file(mode_file)
+    atomic_write_text(mf, json.dumps({"app_mode": m, "updated_at": datetime.now().isoformat(timespec="seconds")}, indent=2))
+    return m
+
+
+def log_mock_marketplace_write(action: str, payload: Optional[dict] = None) -> Path:
+    """Appends one JSON line describing a suppressed marketplace write (sandbox only). Never include secrets in payload."""
+    target = _resolve_sandbox_data_dir() / "Logs" / "mock_marketplace_writes.jsonl"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    rec = {"ts": datetime.now().isoformat(timespec="seconds"), "action": str(action or ""), "payload": payload or {}}
+    with open(target, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps(rec, default=str) + "\n")
+    return target
 
 
 # GPU Compute Settings, VRAM Worker Guardrail & Neural Vision Model Foundation Paths
@@ -2191,3 +2314,179 @@ def normalize_brand_name(set_title: str, url: str = "", existing_mfg: str = "", 
 def format_display_set_name(raw_name: str) -> str:
     """Masks underscores as normal spaces for UI display without mutating stored folder/CSV keys."""
     return re.sub(r"\s+", " ", str(raw_name or "").replace("_", " ")).strip()
+
+
+# ==============================================================================
+# SANDBOX PATH REDIRECTION (v0.29.0-beta.9, contract C3)
+# ------------------------------------------------------------------------------
+# When `get_app_mode() == "sandbox"` at import time, every user-data / cache /
+# collection / archive path constant defined above is re-bound under
+# `<BASE_DIR>/Sandbox_Data/...` so the sandboxed process can never mutate live
+# `Data\`, `_My_Collection\`, `Unprocessed_Cards\` or the archive.
+# Shared read-mostly assets stay live: `Cache/Library` (models, catalogs, feature
+# caches), `Reference_Library`, `Logs`, `Updates`, app code. Path constants bind
+# at import, so toggling the mode requires a restart (`restart_required: true`).
+# ==============================================================================
+_SANDBOX_EXCLUDED_NAMES = frozenset({
+    "APP_MODE_FILE",
+    "SANDBOX_DATA_DIR",
+    "BASE_DIR",
+    "APP_DIR",
+    "CORE_DIR",
+    "TOOLS_DIR",
+    "RUNTIME_DIR",
+    "BACKUP_SUBDIR",
+    "FONTS_DIR",
+    "DOWNLOADED_FILES_DIR",
+    "UPDATES_DIR",
+    "LOGS_ROOT_DIR",
+    "DAILY_LOGS_ROOT",
+    "REPORTS_DIR",
+    "TABULAS_VENV_PYTHON",
+    "LEGACY_ARCHIVE_DIR_DEFAULT",
+    "LEGACY_SET_TEMPLATES_DIR",
+    "SET_LIBRARY_ROOT",
+    "REFERENCE_TEMPLATES_DIR",
+})
+
+
+def _build_sandbox_root_map(sandbox_root: Optional[Path] = None) -> list[tuple[Path, Path]]:
+    """Ordered (live_root -> sandbox_root) prefix map; most specific roots first."""
+    sb = Path(sandbox_root) if sandbox_root is not None else Path(SANDBOX_DATA_DIR)
+    base = Path(_INITIAL_BASE_DIR)
+    sl_root = Path(_INITIAL_SET_LIBRARY_ROOT)
+    return [
+        (base / "Data", sb / "Data"),
+        (base / "Cache" / "Checklists", sb / "Cache" / "Checklists"),
+        (base / "Cache" / "Inventory", sb / "Cache" / "Inventory"),
+        (base / "Cache" / "Sales_and_Market", sb / "Cache" / "Sales_and_Market"),
+        (base / "Cache" / "System", sb / "Cache" / "System"),
+        (base / "Cache" / "Grading_Diagnostics", sb / "Cache" / "Grading_Diagnostics"),
+        (base / "Cache" / "Grading_Feedback", sb / "Cache" / "Grading_Feedback"),
+        (base / "Inventory", sb / "Inventory"),
+        (base / "Checklists", sb / "Checklists"),
+        (base / "Incoming_Scans", sb / "Unprocessed_Cards" / "Incoming_Scans"),
+        (base / "Raw_Scans", sb / "Raw_Scans"),
+        (base / "_Cards", sb / "_My_Collection"),
+        (sl_root / "_My_Collection", sb / "_My_Collection"),
+        (sl_root / "Unprocessed_Cards", sb / "Unprocessed_Cards"),
+        (Path(_INITIAL_ARCHIVE_DIR), sb / "Archive"),
+    ]
+
+
+def sandbox_equivalent_path(live_path: Path | str, sandbox_root: Optional[Path] = None) -> Optional[Path]:
+    """Maps a live path into its `Sandbox_Data` equivalent, or None when it is shared/unmapped."""
+    p = Path(live_path)
+    for live_root, sb_root in _build_sandbox_root_map(sandbox_root):
+        try:
+            rel = p.relative_to(live_root)
+        except ValueError:
+            continue
+        return sb_root / rel
+    return None
+
+
+def _snapshot_live_path_constants() -> dict[str, Path]:
+    snap: dict[str, Path] = {}
+    for k, v in list(globals().items()):
+        if k.startswith("_") or not k.isupper() or not isinstance(v, Path):
+            continue
+        snap[k] = v
+    return snap
+
+
+LIVE_PATH_CONSTANTS: dict[str, Path] = _snapshot_live_path_constants()
+SANDBOX_ACTIVE_AT_IMPORT: bool = False
+SANDBOX_REDIRECTED_CONSTANTS: list[str] = []
+
+
+def _apply_sandbox_path_redirection() -> list[str]:
+    """Re-binds module-level path constants into `Sandbox_Data` (idempotent; import-time only)."""
+    changed: list[str] = []
+    g = globals()
+    for name, live_p in LIVE_PATH_CONSTANTS.items():
+        if name in _SANDBOX_EXCLUDED_NAMES:
+            continue
+        sb_p = sandbox_equivalent_path(live_p)
+        if sb_p is not None and g.get(name) != sb_p:
+            g[name] = sb_p
+            changed.append(name)
+    return changed
+
+
+def get_sandbox_seed_targets(sandbox_root: Optional[Path] = None) -> dict[str, Path]:
+    """Sandbox-side paths of the tiny seed checklist + inventory (computed from live constants)."""
+    out: dict[str, Path] = {}
+    for key in ("CHECKLIST_PATH", "INVENTORY_FILE"):
+        live_p = LIVE_PATH_CONSTANTS.get(key)
+        if live_p is None:
+            continue
+        sb_p = sandbox_equivalent_path(live_p, sandbox_root=sandbox_root)
+        if sb_p is not None:
+            out[key] = sb_p
+    return out
+
+
+_SANDBOX_SAMPLE_CHECKLIST_ROWS = [
+    ["2024 Sandbox Sample Set", "Base", "1", "Sample Player One", "Sandbox Sluggers", "", "RC", "", "No", "No", ""],
+    ["2024 Sandbox Sample Set", "Base", "2", "Sample Player Two", "Sandbox Sluggers", "", "", "", "No", "No", ""],
+    ["2024 Sandbox Sample Set", "Gold", "3", "Sample Player Three", "Test Titans", "/50", "SN", "", "No", "No", ""],
+]
+
+
+def is_sandbox_seeded(sandbox_root: Optional[Path] = None) -> bool:
+    targets = get_sandbox_seed_targets(sandbox_root=sandbox_root)
+    return bool(targets) and all(p.is_file() for p in targets.values())
+
+
+def seed_sandbox_data(sandbox_root: Optional[Path] = None) -> dict[str, Any]:
+    """
+    Seeds a tiny synthetic sample checklist + inventory under `Sandbox_Data` on first activation.
+    Never copies live user data and never overwrites existing sandbox files.
+    """
+    import csv as _csv
+
+    sb_root = _resolve_sandbox_data_dir(sandbox_root)
+    created: list[str] = []
+    targets = get_sandbox_seed_targets(sandbox_root=sb_root)
+    for sub in ("Logs", "Unprocessed_Cards/Incoming_Scans", "Unprocessed_Cards/Batches", "_My_Collection"):
+        (sb_root / sub).mkdir(parents=True, exist_ok=True)
+    ck = targets.get("CHECKLIST_PATH")
+    if ck is not None and not ck.exists():
+        ck.parent.mkdir(parents=True, exist_ok=True)
+
+        def _w_ck(tmp_p: Path) -> None:
+            with open(tmp_p, "w", encoding="utf-8-sig", newline="") as fh:
+                w = _csv.writer(fh)
+                w.writerow(CHECKLIST_COLUMNS)
+                w.writerows(_SANDBOX_SAMPLE_CHECKLIST_ROWS)
+
+        atomic_write_bytes(ck, _w_ck)
+        created.append(str(ck))
+    inv = targets.get("INVENTORY_FILE")
+    if inv is not None and not inv.exists():
+        inv.parent.mkdir(parents=True, exist_ok=True)
+        cols = list(globals().get("INVENTORY_COLUMNS") or ["SKU", "Set", "Subset_Parallel", "Card_Number", "Player"])
+        sample = {c: "" for c in cols}
+        for k, v in (("SKU", "9000001"), ("Set", "2024 Sandbox Sample Set"), ("Card_Number", "1"),
+                     ("Player", "Sample Player One"), ("Status", "In Stock")):
+            if k in sample:
+                sample[k] = v
+
+        def _w_inv(tmp_p: Path) -> None:
+            with open(tmp_p, "w", encoding="utf-8-sig", newline="") as fh:
+                w = _csv.DictWriter(fh, fieldnames=cols)
+                w.writeheader()
+                w.writerow(sample)
+
+        atomic_write_bytes(inv, _w_inv)
+        created.append(str(inv))
+    return {"ok": True, "sandbox_root": str(sb_root), "created": created, "seeded": is_sandbox_seeded(sb_root)}
+
+
+try:
+    if get_app_mode() == "sandbox":
+        SANDBOX_REDIRECTED_CONSTANTS = _apply_sandbox_path_redirection()
+        SANDBOX_ACTIVE_AT_IMPORT = True
+except Exception:
+    SANDBOX_ACTIVE_AT_IMPORT = False

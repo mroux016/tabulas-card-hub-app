@@ -3,11 +3,14 @@ from __future__ import annotations
 # ==============================================================================
 # Core/valuation_store.py - VALUATION HISTORY, OVERRIDES & VALUES/COMPS STORE
 # ==============================================================================
+from contextlib import contextmanager
 import json
 import math
-from datetime import datetime, timezone
+import os
+import sqlite3
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Mapping, Optional
+from typing import Any, Iterator, Mapping, Optional
 
 import Core.config as _cfg
 from Core.graded_cards import (
@@ -1014,3 +1017,283 @@ def build_values_comps_detail(
             "total_cards": len(ordered_keys),
         },
     }
+
+
+# ==============================================================================
+# ACTIVE MARKET SQLITE CACHE & DAILY API BUDGET (Cache/System/valuation_cache.sqlite3)
+# ==============================================================================
+DEFAULT_ACTIVE_MARKET_TTL_HOURS = 48
+MIN_ACTIVE_MARKET_TTL_HOURS = 24
+MAX_ACTIVE_MARKET_TTL_HOURS = 72
+EBAY_BROWSE_DAILY_BUDGET = 5000
+
+
+def get_valuation_cache_db_path(db_path: Optional[Path | str] = None) -> Path:
+    """Resolves `Cache/System/valuation_cache.sqlite3` respecting `%TEMP%` test overrides."""
+    if db_path is not None:
+        return Path(db_path)
+    live_base = _cfg.get_live_base_dir()
+    test_vault_env = str(os.environ.get("TABULAS_TEST_VAULT_DIR") or "").strip()
+    if test_vault_env and not _cfg._is_temp_override_path(live_base):
+        return Path(test_vault_env) / "valuation_cache.sqlite3"
+    return live_base / "Cache" / "System" / "valuation_cache.sqlite3"
+
+
+def clamp_active_market_ttl_hours(ttl_hours: Any = None) -> int:
+    """Clamps active market cache TTL into the configured 24–72h window (default 48h)."""
+    raw = ttl_hours
+    if raw is None or _clean_str(raw) == "":
+        raw = os.environ.get("TABULAS_EBAY_CACHE_TTL_HOURS")
+    if raw is None or _clean_str(raw) == "":
+        return DEFAULT_ACTIVE_MARKET_TTL_HOURS
+    try:
+        parsed = int(round(float(raw)))
+    except (TypeError, ValueError):
+        return DEFAULT_ACTIVE_MARKET_TTL_HOURS
+    return max(MIN_ACTIVE_MARKET_TTL_HOURS, min(MAX_ACTIVE_MARKET_TTL_HOURS, parsed))
+
+
+def ensure_active_market_schema(conn: sqlite3.Connection) -> None:
+    """Creates active market cache and daily quota ledger tables if missing."""
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS ebay_active_market_cache (
+            cache_key TEXT PRIMARY KEY,
+            query TEXT NOT NULL,
+            category_ids TEXT NOT NULL,
+            ttl_hours INTEGER NOT NULL,
+            fetched_at TEXT NOT NULL,
+            expires_at TEXT NOT NULL,
+            payload_json TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS api_daily_quota_ledger (
+            provider TEXT NOT NULL,
+            day_key TEXT NOT NULL,
+            used_count INTEGER NOT NULL DEFAULT 0,
+            daily_limit INTEGER NOT NULL DEFAULT 5000,
+            updated_at TEXT NOT NULL,
+            PRIMARY KEY (provider, day_key)
+        );
+        """
+    )
+
+
+@contextmanager
+def _connect_valuation_cache(db_path: Optional[Path | str] = None) -> Iterator[sqlite3.Connection]:
+    target = get_valuation_cache_db_path(db_path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(target), timeout=10.0)
+    conn.row_factory = sqlite3.Row
+    try:
+        conn.execute("PRAGMA journal_mode=WAL;")
+        conn.execute("PRAGMA synchronous=NORMAL;")
+        conn.execute("PRAGMA busy_timeout=5000;")
+        ensure_active_market_schema(conn)
+        yield conn
+        conn.commit()
+    except Exception:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        raise
+    finally:
+        conn.close()
+
+
+def _current_day_key(now: Optional[datetime] = None) -> str:
+    dt = now or datetime.now(timezone.utc)
+    return dt.strftime("%Y-%m-%d")
+
+
+def read_active_market_cache(
+    cache_key: str,
+    *,
+    db_path: Optional[Path | str] = None,
+    now: Optional[datetime] = None,
+    allow_stale: bool = False,
+) -> Optional[dict[str, Any]]:
+    """Reads a cached active-market response from `valuation_cache.sqlite3` if unexpired."""
+    key_clean = _clean_str(cache_key)
+    if not key_clean:
+        return None
+    ref_now = now or datetime.now(timezone.utc)
+    if ref_now.tzinfo is None:
+        ref_now = ref_now.replace(tzinfo=timezone.utc)
+
+    with _connect_valuation_cache(db_path) as conn:
+        row = conn.execute(
+            "SELECT query, category_ids, ttl_hours, fetched_at, expires_at, payload_json "
+            "FROM ebay_active_market_cache WHERE cache_key = ?",
+            (key_clean,),
+        ).fetchone()
+        if not row:
+            return None
+        try:
+            exp_dt = datetime.fromisoformat(str(row["expires_at"]))
+            if exp_dt.tzinfo is None:
+                exp_dt = exp_dt.replace(tzinfo=timezone.utc)
+            is_expired = ref_now >= exp_dt
+            if is_expired and not allow_stale:
+                return None
+            payload = json.loads(row["payload_json"])
+            if not isinstance(payload, dict):
+                return None
+            out = dict(payload)
+            out.setdefault("query", str(row["query"] or ""))
+            out.setdefault("category_ids", str(row["category_ids"] or "212"))
+            out.setdefault("ttl_hours", int(row["ttl_hours"] or DEFAULT_ACTIVE_MARKET_TTL_HOURS))
+            out["fetched_at"] = str(row["fetched_at"] or out.get("fetched_at") or "")
+            out["expires_at"] = str(row["expires_at"] or "")
+            out["stale"] = bool(is_expired)
+            return out
+        except Exception:
+            return None
+
+
+def write_active_market_cache(
+    cache_key: str,
+    payload: Mapping[str, Any],
+    *,
+    query: str = "",
+    category_ids: str = "212",
+    ttl_hours: Optional[int] = None,
+    db_path: Optional[Path | str] = None,
+    now: Optional[datetime] = None,
+) -> dict[str, Any]:
+    """Persists a normalized active-market Browse API response into `valuation_cache.sqlite3`."""
+    key_clean = _clean_str(cache_key)
+    if not key_clean:
+        raise ValueError("cache_key must be a non-empty string")
+    ref_now = now or datetime.now(timezone.utc)
+    if ref_now.tzinfo is None:
+        ref_now = ref_now.replace(tzinfo=timezone.utc)
+    ttl_h = clamp_active_market_ttl_hours(ttl_hours)
+    fetched_s = ref_now.isoformat(timespec="seconds")
+    expires_s = (ref_now + timedelta(hours=ttl_h)).isoformat(timespec="seconds")
+
+    stored = dict(payload)
+    stored["query"] = _clean_str(query) or _clean_str(stored.get("query"))
+    stored["category_ids"] = _clean_str(category_ids) or _clean_str(stored.get("category_ids")) or "212"
+    stored["ttl_hours"] = ttl_h
+    stored["fetched_at"] = fetched_s
+    stored["expires_at"] = expires_s
+
+    with _connect_valuation_cache(db_path) as conn:
+        conn.execute(
+            """
+            INSERT INTO ebay_active_market_cache (
+                cache_key, query, category_ids, ttl_hours, fetched_at, expires_at, payload_json
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(cache_key) DO UPDATE SET
+                query = excluded.query,
+                category_ids = excluded.category_ids,
+                ttl_hours = excluded.ttl_hours,
+                fetched_at = excluded.fetched_at,
+                expires_at = excluded.expires_at,
+                payload_json = excluded.payload_json
+            """,
+            (
+                key_clean,
+                stored["query"],
+                stored["category_ids"],
+                ttl_h,
+                fetched_s,
+                expires_s,
+                json.dumps(stored),
+            ),
+        )
+    return stored
+
+
+def get_active_market_cache_timestamps(
+    *,
+    db_path: Optional[Path | str] = None,
+) -> dict[str, dict[str, str]]:
+    """Returns `{cache_key: {"fetched_at": ..., "expires_at": ...}}` for staleness prioritization."""
+    out: dict[str, dict[str, str]] = {}
+    with _connect_valuation_cache(db_path) as conn:
+        rows = conn.execute(
+            "SELECT cache_key, fetched_at, expires_at FROM ebay_active_market_cache"
+        ).fetchall()
+        for r in rows:
+            out[str(r["cache_key"])] = {
+                "fetched_at": str(r["fetched_at"] or ""),
+                "expires_at": str(r["expires_at"] or ""),
+            }
+    return out
+
+
+def get_daily_api_usage(
+    provider: str = "ebay_browse",
+    *,
+    day_key: Optional[str] = None,
+    daily_limit: int = EBAY_BROWSE_DAILY_BUDGET,
+    db_path: Optional[Path | str] = None,
+) -> dict[str, Any]:
+    """Returns daily API call usage and remaining budget from `valuation_cache.sqlite3`."""
+    prov = _clean_str(provider) or "ebay_browse"
+    d_key = _clean_str(day_key) or _current_day_key()
+    lim = max(int(daily_limit), 1)
+    with _connect_valuation_cache(db_path) as conn:
+        row = conn.execute(
+            "SELECT used_count, daily_limit, updated_at FROM api_daily_quota_ledger WHERE provider = ? AND day_key = ?",
+            (prov, d_key),
+        ).fetchone()
+        used = int(row["used_count"]) if row else 0
+        eff_limit = int(row["daily_limit"]) if (row and int(row["daily_limit"] or 0) > 0) else lim
+        remaining = max(eff_limit - used, 0)
+        return {
+            "provider": prov,
+            "day_key": d_key,
+            "used": used,
+            "daily_budget": eff_limit,
+            "remaining": remaining,
+            "exhausted": remaining <= 0,
+            "updated_at": str(row["updated_at"]) if row else None,
+        }
+
+
+def increment_daily_api_usage(
+    provider: str = "ebay_browse",
+    count: int = 1,
+    *,
+    day_key: Optional[str] = None,
+    daily_limit: int = EBAY_BROWSE_DAILY_BUDGET,
+    db_path: Optional[Path | str] = None,
+) -> dict[str, Any]:
+    """Atomically increments daily API call usage for `provider` and returns updated status."""
+    prov = _clean_str(provider) or "ebay_browse"
+    d_key = _clean_str(day_key) or _current_day_key()
+    lim = max(int(daily_limit), 1)
+    inc = max(int(count), 0)
+    now_s = _now_iso()
+    with _connect_valuation_cache(db_path) as conn:
+        conn.execute(
+            """
+            INSERT INTO api_daily_quota_ledger (provider, day_key, used_count, daily_limit, updated_at)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(provider, day_key) DO UPDATE SET
+                used_count = api_daily_quota_ledger.used_count + excluded.used_count,
+                daily_limit = excluded.daily_limit,
+                updated_at = excluded.updated_at
+            """,
+            (prov, d_key, inc, lim, now_s),
+        )
+    return get_daily_api_usage(prov, day_key=d_key, daily_limit=lim, db_path=db_path)
+
+
+def can_spend_daily_api_budget(
+    provider: str = "ebay_browse",
+    count: int = 1,
+    *,
+    day_key: Optional[str] = None,
+    daily_limit: int = EBAY_BROWSE_DAILY_BUDGET,
+    db_path: Optional[Path | str] = None,
+) -> tuple[bool, dict[str, Any]]:
+    """Checks whether `count` calls fit within the daily API budget for `provider`."""
+    status = get_daily_api_usage(provider, day_key=day_key, daily_limit=daily_limit, db_path=db_path)
+    need = max(int(count), 1)
+    return (status["remaining"] >= need, status)

@@ -78,6 +78,13 @@ def _extract_backend_routes_by_verb() -> dict[str, list[tuple[str, str, str]]]:
         if m2:
             for vm in re.finditer(r'["\']([A-Z]+)["\']', m2.group(2)):
                 routes_by_verb[vm.group(1)].append(("exact", m2.group(1), f"undo_memory_routes.py:{idx}"))
+        m3 = re.search(r'sub\s*==\s*["\']([^"\']+)["\']\s*and\s*m_up\s*==\s*["\']([A-Z]+)["\']', s)
+        if m3:
+            routes_by_verb[m3.group(2)].append(("exact", f"/api/review/guided/{m3.group(1)}", f"undo_memory_routes.py:{idx}"))
+        m4 = re.search(r'sub\s*==\s*["\']([^"\']+)["\']\s*and\s*m_up\s+in\s*\(([^)]+)\)', s)
+        if m4:
+            for vm in re.finditer(r'["\']([A-Z]+)["\']', m4.group(2)):
+                routes_by_verb[vm.group(1)].append(("exact", f"/api/review/guided/{m4.group(1)}", f"undo_memory_routes.py:{idx}"))
 
     # Delegated Core/scope_filters.py routes
     assert "def handle_scope_filter_http_request" in scope_text

@@ -4,8 +4,9 @@ from __future__ import annotations
 Core/master_logger.py — Thread-Safe & Multi-Process-Safe Daily Master Logger & Dev Tool Run Logger.
 
 Writes structured events to:
-  - Daily Master Log: `<DAILY_LOGS_ROOT>/<YYYYMMDD>/<YYYYMMDD>_master.log`
-  - Per-Run Dev Tool Logs: `<DAILY_LOGS_ROOT>/<YYYYMMDD>/<YYYYMMDD>_<HHMMSS>_dev_<slug>.log`
+  - Daily Master Log: `<DAILY_LOGS_ROOT>/<YYYY-MM-DD>/<YYYYMMDD>_master.log`
+  - Per-Run Dev Tool Logs: `<DAILY_LOGS_ROOT>/<YYYY-MM-DD>/<YYYYMMDD>_<HHMMSS>_dev_<slug>.log`
+  (v0.29.0-beta.9: `DAILY_LOGS_ROOT` == `<BASE_DIR>/Logs`, ISO day folders; legacy `Logs/Logs/YYYYMMDD` is read-only.)
 
 Design invariants:
   1. Resolves `DAILY_LOGS_ROOT` dynamically at call time from explicit `logs_root`,
@@ -49,7 +50,7 @@ def _resolve_daily_logs_root(logs_root: Optional[Path | str] = None) -> Path:
         import Core.config as _cfg
 
         init_base = getattr(_cfg, "_INITIAL_BASE_DIR", None)
-        init_dlr = (Path(init_base) / "Logs" / "Logs") if init_base is not None else None
+        init_dlr = (Path(init_base) / "Logs") if init_base is not None else None
         cfg_dlr = getattr(_cfg, "DAILY_LOGS_ROOT", None)
         cfg_base = getattr(_cfg, "BASE_DIR", None)
 
@@ -59,35 +60,43 @@ def _resolve_daily_logs_root(logs_root: Optional[Path | str] = None) -> Path:
 
         # 2. Explicit monkeypatch on Core.config.BASE_DIR
         if cfg_base is not None and init_base is not None and Path(cfg_base) != Path(init_base):
-            return Path(cfg_base) / "Logs" / "Logs"
+            return Path(cfg_base) / "Logs"
 
         # 3. Runtime / test override on CARDS_BASE_DIR environment variable
         if env_base:
-            return Path(env_base) / "Logs" / "Logs"
+            return Path(env_base) / "Logs"
 
         # 4. Configured default DAILY_LOGS_ROOT
         if cfg_dlr is not None:
             return Path(cfg_dlr)
     except Exception:
         if env_base:
-            return Path(env_base) / "Logs" / "Logs"
+            return Path(env_base) / "Logs"
 
-    return Path(tempfile.gettempdir()) / "tabulas_fallback_logs" / "Logs"
+    return Path(tempfile.gettempdir()) / "tabulas_fallback_logs"
 
 
 def get_daily_master_log_dir(
     now: Optional[datetime] = None,
     logs_root: Optional[Path | str] = None,
 ) -> Path:
-    """Returns `<DAILY_LOGS_ROOT>/<YYYYMMDD>` and ensures the directory exists."""
+    """Returns `<DAILY_LOGS_ROOT>/<YYYY-MM-DD>` (ISO, v0.29.0-beta.9 C5) and ensures the directory exists."""
     dt = now if isinstance(now, datetime) else datetime.now()
     root = _resolve_daily_logs_root(logs_root=logs_root)
-    day_dir = root / dt.strftime("%Y%m%d")
+    day_dir = root / dt.strftime("%Y-%m-%d")
     try:
         day_dir.mkdir(parents=True, exist_ok=True)
     except Exception:
         pass
     return day_dir
+
+
+def get_daily_log_dir(
+    dt: Optional[datetime] = None,
+    logs_root: Optional[Path | str] = None,
+) -> Path:
+    """Contract C5 helper: `DAILY_LOGS_ROOT / 'YYYY-MM-DD'` (created on demand, `%TEMP%`-override aware)."""
+    return get_daily_master_log_dir(now=dt, logs_root=logs_root)
 
 
 def get_master_log_path(
@@ -781,6 +790,7 @@ __all__ = [
     "enqueue_async_log_call",
     "flush_async_logs",
     "get_daily_master_log_dir",
+    "get_daily_log_dir",
     "get_master_log_path",
     "log_backend_exception",
     "log_client_error",

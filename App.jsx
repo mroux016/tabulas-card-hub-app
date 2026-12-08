@@ -1,7 +1,7 @@
 // @ts-nocheck
 const { useState, useEffect, useMemo, useRef, useCallback, memo } = React;
 
-const APP_VERSION = "0.29.0-beta.8";
+const APP_VERSION = "0.29.0-beta.9";
 
 function safeLocalStorageGet(key, fallback = '') {
   try {
@@ -620,11 +620,9 @@ const NAV_CATEGORIES = [
     id: 'settings',
     label: 'Settings',
     icon: '⚙️',
+    directPage: 'general_settings',
     items: [
-      { id: 'general_settings', label: 'General Settings', icon: '⚙️' },
-      { id: 'dev_tools', label: 'Developer Tools', icon: '🛠️', devOnly: true },
-      { id: 'about', label: 'Check for Updates', icon: '🔄' },
-      { id: 'notification_history', label: 'Notification History', icon: '🔔', hiddenUntilLaunched: true },
+      { id: 'general_settings', label: 'Settings', icon: '⚙️' },
     ],
   },
 ];
@@ -4702,7 +4700,10 @@ function GuidedReviewCardItem({
   onCardSightIdentify = null,
   onOpenCompAudit = null,
   onToggleRipStatus = null,
+  onOpenPotentialMatches = null,
+  onSplitStackCard = null,
   stackBusyBySku = {},
+  guidedSplitBusyBySku = {},
   cardSightBusyKey = '',
   isDirty,
   imageHeightClass = 'h-48',
@@ -5004,6 +5005,27 @@ function GuidedReviewCardItem({
               onMergeIntoStack={onMergeIntoStack}
             />
           )}
+          {Boolean(card?.stack_discrepancy) && (
+            <span className="inline-flex items-center gap-1">
+              <span
+                title={card?.stack_discrepancy_score != null ? `Stack visual similarity score: ${Number(card.stack_discrepancy_score).toFixed(3)}` : 'This card diverges visually from its Copy Stack'}
+                className="px-2 py-0.5 rounded-lg bg-rose-950/95 border border-rose-500/85 text-rose-200 text-[10.5px] font-bold"
+              >
+                ⚠️ Stack Discrepancy
+              </span>
+              {onSplitStackCard && (
+                <button
+                  type="button"
+                  disabled={Boolean(guidedSplitBusyBySku && guidedSplitBusyBySku[card.SKU])}
+                  onClick={() => onSplitStackCard(effectiveBatchName, card.SKU)}
+                  title="Split / Bump this discrepant card into its own standalone stack (undoable via Ctrl+Z)"
+                  className="px-2 py-0.5 rounded-lg bg-amber-600/95 hover:bg-amber-500 disabled:opacity-50 border border-amber-400 text-white text-[10.5px] font-bold shadow-sm"
+                >
+                  {guidedSplitBusyBySku && guidedSplitBusyBySku[card.SKU] ? '⏳ Splitting...' : '✂️ Split / Bump'}
+                </button>
+              )}
+            </span>
+          )}
           {isUnknownCardRow && (
             <span className="px-2 py-0.5 rounded-lg bg-amber-950/95 border border-amber-500/85 text-amber-200 text-[10.5px] font-bold">
               ❓ Unknown Set / Card
@@ -5074,6 +5096,16 @@ function GuidedReviewCardItem({
               className="px-2 py-0.5 rounded-lg bg-indigo-950/90 hover:bg-indigo-800 border border-indigo-600/70 text-indigo-200 text-[10.5px] font-bold"
             >
               🔬 Deep-Dive
+            </button>
+          )}
+          {onOpenPotentialMatches && (
+            <button
+              type="button"
+              onClick={() => onOpenPotentialMatches(card)}
+              title="Compare top potential candidate matches (#2–#5) in a 2×2 grid and apply to single card or stack"
+              className="px-2 py-0.5 rounded-lg bg-sky-950/90 hover:bg-sky-800 border border-sky-500/70 text-sky-200 text-[10.5px] font-bold"
+            >
+              🎯 Potential Matches
             </button>
           )}
           {onReprocessOne && (
@@ -5380,6 +5412,14 @@ function GuidedReviewCardItem({
                     <span className={`px-1.5 py-0.5 rounded border text-[10px] font-bold ${String(m.Needs_Review).toLowerCase() === 'true' ? 'bg-rose-950/80 border-rose-700 text-rose-200' : 'bg-emerald-950/80 border-emerald-700 text-emerald-200'}`}>
                       {String(m.Needs_Review).toLowerCase() === 'true' ? '🚩 Review' : '✅ Ready'}
                     </span>
+                    {Boolean(m.stack_discrepancy) && (
+                      <span
+                        title={m.stack_discrepancy_score != null ? `Visual similarity ${Number(m.stack_discrepancy_score).toFixed(3)}` : 'Stack Discrepancy detected'}
+                        className="px-1.5 py-0.5 rounded bg-rose-950/95 border border-rose-500/80 text-rose-200 text-[10px] font-bold"
+                      >
+                        ⚠️ Stack Discrepancy
+                      </span>
+                    )}
                   </div>
                   <div className="flex flex-wrap items-center gap-2 font-mono text-[10.5px]">
                     <span className="text-slate-400">
@@ -5395,6 +5435,17 @@ function GuidedReviewCardItem({
                         className="px-2 py-0.5 rounded bg-indigo-950/80 hover:bg-indigo-800 border border-indigo-600/70 text-indigo-200 font-sans font-bold text-[10px]"
                       >
                         🔬 Inspect
+                      </button>
+                    )}
+                    {onSplitStackCard && Boolean(m.stack_discrepancy) && (
+                      <button
+                        type="button"
+                        disabled={Boolean(guidedSplitBusyBySku && guidedSplitBusyBySku[m.SKU])}
+                        onClick={() => onSplitStackCard(effectiveBatchName, m.SKU)}
+                        title="Split / Bump this card out of the stack without changing its identity"
+                        className="px-2 py-0.5 rounded bg-amber-600/95 hover:bg-amber-500 disabled:opacity-50 border border-amber-400 text-white font-sans font-bold text-[10px]"
+                      >
+                        {guidedSplitBusyBySku && guidedSplitBusyBySku[m.SKU] ? '⏳...' : '✂️ Split / Bump'}
                       </button>
                     )}
                     {onKickOutMember && (
@@ -24502,24 +24553,6 @@ function DevToolsMemoryAndShutdownPanel({ skin, pushNotification, onRunDevAction
           >
             {purgingMode === 'full_cold' ? '⏳ Resetting...' : '❄️ Purge All Caches / Cold RAM Reset'}
           </button>
-          {typeof onRunDevAction === 'function' && (
-            <>
-              <button
-                type="button"
-                onClick={() => onRunDevAction('refresh_template_cache', 'Template Cache Refresh')}
-                className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-cyan-300 font-bold"
-              >
-                ♻️ Refresh In-Memory Caches
-              </button>
-              <button
-                type="button"
-                onClick={() => onRunDevAction('clear_cache', 'Purge .pkl Caches')}
-                className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-amber-300 font-bold"
-              >
-                🧹 Purge .pkl Caches
-              </button>
-            </>
-          )}
         </div>
       </div>
 
@@ -24843,15 +24876,6 @@ function DevToolsOrphanAndPrototypeCleanupPanel({ skin, pushNotification, auditD
             </div>
           </div>
           <div className="flex flex-wrap items-center gap-2">
-            {typeof onRunDevAction === 'function' && (
-              <button
-                type="button"
-                onClick={() => onRunDevAction('prototype_bank_stats', 'Prototype Bank Stats')}
-                className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-fuchsia-300 font-bold"
-              >
-                🖨️ Prototype Bank Stats
-              </button>
-            )}
             <button
               type="button"
               disabled={protoScanning || protoPurgeBusy}
@@ -25583,7 +25607,9 @@ function App() {
     () => (
       activePage === 'live_monitor' || activePage === 'dashboard'
         ? ''
-        : (NAV_CATEGORIES.find((c) => c.items.some((it) => it.id === activePage))?.id || 'inventory_mgmt')
+        : ['general_settings', 'dev_tools', 'about', 'notification_history'].includes(activePage)
+          ? 'settings'
+          : (NAV_CATEGORIES.find((c) => c.items.some((it) => it.id === activePage))?.id || 'inventory_mgmt')
     ),
     [activePage]
   );
@@ -25771,7 +25797,7 @@ function App() {
       .then((res) => {
         if (!res?.success) pushNotification('Logs Folder', res?.error || 'Could not open Logs folder.', 'System', 'warning');
       })
-      .catch(() => pushNotification('Logs Folder', `Logs live at ${STORAGE_ROOT}\\Logs\\Logs\\`, 'System', 'info', { toastOnly: true }));
+      .catch(() => pushNotification('Logs Folder', `Logs live at ${STORAGE_ROOT}\\Logs\\`, 'System', 'info', { toastOnly: true }));
   };
 
   const [setLibActionBusy, setSetLibActionBusy] = useState('');
@@ -25906,6 +25932,36 @@ function App() {
   const [lanePendingAction, setLanePendingAction] = useState({});
   const [checkpointActionBusy, setCheckpointActionBusy] = useState({});
   const [localActiveTasks, setLocalActiveTasks] = useState([]);
+  const [sandboxStatus, setSandboxStatus] = useState({
+    app_mode: 'prod',
+    sandbox_active: false,
+    desired_app_mode: 'prod',
+    sandbox_root: '',
+    seeded: false,
+    prod_job_running: false,
+    restart_required: false,
+  });
+  const [sandboxToggleBusy, setSandboxToggleBusy] = useState(false);
+  const [sandboxConfirmPending, setSandboxConfirmPending] = useState(null);
+  const [healthReport, setHealthReport] = useState(null);
+  const [healthLoading, setHealthLoading] = useState(false);
+  const [showHealthModal, setShowHealthModal] = useState(false);
+  const [healthFixBusy, setHealthFixBusy] = useState({});
+  const [healthFixFeedback, setHealthFixFeedback] = useState({});
+  const [liveJobsState, setLiveJobsState] = useState({ revision: 0, active_job_id: '', jobs: [] });
+  const [showLiveLogDrawer, setShowLiveLogDrawer] = useState(false);
+  const [liveJobActionBusy, setLiveJobActionBusy] = useState(false);
+  const [selectedLiveJobId, setSelectedLiveJobId] = useState('');
+  const [settingsCategory, setSettingsCategory] = useState('general');
+  const [potentialMatchesTarget, setPotentialMatchesTarget] = useState(null);
+  const [potentialMatchesData, setPotentialMatchesData] = useState(null);
+  const [potentialMatchesLoading, setPotentialMatchesLoading] = useState(false);
+  const [potentialMatchesSelectedRank, setPotentialMatchesSelectedRank] = useState(null);
+  const [potentialMatchesScope, setPotentialMatchesScope] = useState('single');
+  const [potentialMatchesApplying, setPotentialMatchesApplying] = useState(false);
+  const [guidedUndoDepth, setGuidedUndoDepth] = useState(0);
+  const [guidedUndoBusy, setGuidedUndoBusy] = useState(false);
+  const [guidedSplitBusyBySku, setGuidedSplitBusyBySku] = useState({});
   const dismissedCheckpointIdsRef = useRef(new Map());
 
   const filterDismissedCheckpoints = useCallback((list) => {
@@ -25931,10 +25987,11 @@ function App() {
   const handlePauseLane = (laneKey) => {
     if (!laneKey) return;
     setLanePendingAction((prev) => ({ ...prev, [laneKey]: 'pausing' }));
+    const activeJobForLane = (liveJobsState?.jobs || []).find((j) => j && j.lane === laneKey && ['running', 'paused'].includes(String(j.status || '').toLowerCase()));
     fetch(`${NODE_API_BASE}/jobs/pause`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ lane: laneKey }),
+      body: JSON.stringify(activeJobForLane?.job_id ? { lane: laneKey, job_id: activeJobForLane.job_id } : { lane: laneKey }),
     })
       .then((r) => r.json().then((res) => ({ ok: r.ok, status: r.status, res })))
       .then(({ ok, status, res }) => {
@@ -25943,6 +26000,7 @@ function App() {
           return;
         }
         if (res?.lanes) syncLanesPayload(res.lanes);
+        if (res?.job) syncLiveJobInState(res.job);
       })
       .catch((err) => pushNotification('Pause Failed', err?.message || `Could not pause worker ${laneKey}.`, 'Worker', 'error'))
       .finally(() => {
@@ -25971,6 +26029,7 @@ function App() {
           return;
         }
         if (res?.lanes) syncLanesPayload(res.lanes);
+        if (res?.job) syncLiveJobInState(res.job);
       })
       .catch((err) => pushNotification('Stop Failed', err?.message || `Could not stop worker ${keyId}.`, 'Worker', 'error'))
       .finally(() => {
@@ -28642,6 +28701,13 @@ function App() {
         setBackendConnected(true);
         if (Array.isArray(d.modules)) setModuleList(d.modules);
         if (d.updater) setUpdaterInfo(d.updater);
+        if (d.app_mode !== undefined || d.sandbox_active !== undefined) {
+          setSandboxStatus((prev) => ({
+            ...prev,
+            app_mode: d.app_mode || (d.sandbox_active ? 'sandbox' : 'prod'),
+            sandbox_active: Boolean(d.sandbox_active || d.app_mode === 'sandbox'),
+          }));
+        }
       }
     }).catch(() => setBackendConnected(false));
 
@@ -29053,14 +29119,438 @@ function App() {
         .then((r) => r.json())
         .then((d) => { if (d?.settings) setGradedSettings(d.settings); })
         .catch(() => {});
+      fetch(`${NODE_API_BASE}/updater`)
+        .then((r) => r.json())
+        .then((d) => {
+          if (d && (d.ok !== false && d.success !== false)) {
+            setUpdaterInfo((prev) => ({ ...prev, ...d }));
+            if (d.timeline) setUpdaterTimeline((prev) => ({ ...(prev || {}), ...d.timeline }));
+          }
+        })
+        .catch(() => {});
+      fetchSandboxStatus();
     }
     if (activePage === 'dev_tools' && devMode) {
       fetch(`${NODE_API_BASE}/rate-learner`).then((r) => (r.ok ? r.json() : null)).then((rl) => {
         if (rl && rl.ok !== false && rl.success !== false) setRateLearnerStats(rl);
       }).catch(() => {});
       refreshGradingLearningStatus();
+      fetchSandboxStatus();
+    }
+    if (activePage === 'guided_batch_review') {
+      fetchGuidedUndoStack(activeBatchNameRef.current || '');
     }
   }, [activePage, devMode]);
+
+  const fetchSandboxStatus = useCallback(() => {
+    return fetch(`${NODE_API_BASE}/sandbox/status`)
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d) => {
+        if (d && d.ok !== false) {
+          setSandboxStatus((prev) => ({ ...prev, ...d }));
+        }
+        return d;
+      })
+      .catch(() => null);
+  }, []);
+
+  const handleToggleSandbox = useCallback((targetEnabled, confirm = false) => {
+    if (sandboxToggleBusy) return Promise.resolve(null);
+    setSandboxToggleBusy(true);
+    return fetch(`${NODE_API_BASE}/sandbox/toggle`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ enabled: Boolean(targetEnabled), confirm: Boolean(confirm) }),
+    })
+      .then((r) => r.json().then((res) => ({ ok: r.ok, status: r.status, res })))
+      .then(({ ok, status, res }) => {
+        if (status === 409 && res?.requires_confirm) {
+          setSandboxConfirmPending({
+            enabled: Boolean(targetEnabled),
+            message: res.message || 'A production job is currently running. Confirm switching mode anyway?',
+          });
+          return res;
+        }
+        if (!ok || res?.ok === false) {
+          pushNotification('Sandbox Toggle Failed', res?.message || res?.error || `HTTP ${status}`, 'DevTools', 'error');
+          return res;
+        }
+        setSandboxConfirmPending(null);
+        setSandboxStatus((prev) => ({
+          ...prev,
+          ...res,
+          desired_app_mode: targetEnabled ? 'sandbox' : 'prod',
+        }));
+        fetchSandboxStatus();
+        pushNotification(
+          targetEnabled ? 'Sandbox Mode Enabled' : 'Production Mode Selected',
+          res?.message || (res?.restart_required ? 'Restart Tabulas Hub to activate the selected mode.' : 'Mode updated.'),
+          'DevTools',
+          res?.restart_required ? 'warning' : 'success'
+        );
+        return res;
+      })
+      .catch((err) => {
+        pushNotification('Sandbox Toggle Error', err?.message || 'Could not toggle sandbox mode.', 'DevTools', 'error');
+        return null;
+      })
+      .finally(() => setSandboxToggleBusy(false));
+  }, [sandboxToggleBusy, fetchSandboxStatus]);
+
+  const fetchHealthFull = useCallback((force = false) => {
+    setHealthLoading(true);
+    const url = force ? `${NODE_API_BASE}/health/full?force=1` : `${NODE_API_BASE}/health/full`;
+    return fetch(url)
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d) => {
+        if (d && d.ok !== false && Array.isArray(d.checks)) {
+          setHealthReport(d);
+        }
+        return d;
+      })
+      .catch(() => null)
+      .finally(() => setHealthLoading(false));
+  }, []);
+
+  const handleHealthFix = useCallback((checkId) => {
+    if (!checkId) return;
+    setHealthFixBusy((prev) => ({ ...prev, [checkId]: true }));
+    fetch(`${NODE_API_BASE}/health/fix/${encodeURIComponent(checkId)}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: '{}',
+    })
+      .then((r) => r.json().then((res) => ({ ok: r.ok, status: r.status, res })))
+      .then(({ ok, status, res }) => {
+        if (!ok || res?.ok === false) {
+          const errMsg = res?.message || res?.error || `HTTP ${status}`;
+          setHealthFixFeedback((prev) => ({ ...prev, [checkId]: { ok: false, message: errMsg } }));
+          pushNotification('Health Fix Failed', errMsg, 'System', 'error');
+          return;
+        }
+        setHealthFixFeedback((prev) => ({ ...prev, [checkId]: { ok: true, message: res.message || 'Fixed' } }));
+        if (res?.check) {
+          setHealthReport((prev) => {
+            if (!prev || !Array.isArray(prev.checks)) return prev;
+            const nextChecks = prev.checks.map((c) => (c.id === checkId ? res.check : c));
+            const counts = { green: 0, yellow: 0, red: 0, disabled: 0 };
+            nextChecks.forEach((c) => {
+              const st = String(c.status || 'yellow').toLowerCase();
+              if (counts[st] !== undefined) counts[st] += 1;
+            });
+            const overall = counts.red > 0 ? 'red' : (counts.yellow > 0 ? 'yellow' : 'green');
+            return { ...prev, checks: nextChecks, summary: counts, overall };
+          });
+        } else {
+          fetchHealthFull(true);
+        }
+        pushNotification('Health Check Fixed', res?.message || `Applied fix for ${checkId}.`, 'System', 'success', { toastOnly: true });
+      })
+      .catch((err) => {
+        const errMsg = err?.message || 'Network error';
+        setHealthFixFeedback((prev) => ({ ...prev, [checkId]: { ok: false, message: errMsg } }));
+        pushNotification('Health Fix Error', errMsg, 'System', 'error');
+      })
+      .finally(() => {
+        setHealthFixBusy((prev) => {
+          const next = { ...prev };
+          delete next[checkId];
+          return next;
+        });
+      });
+  }, [fetchHealthFull]);
+
+  const syncLiveJobInState = useCallback((jobObj) => {
+    if (!jobObj || typeof jobObj !== 'object') return;
+    setLiveJobsState((prev) => {
+      const existing = Array.isArray(prev?.jobs) ? prev.jobs : [];
+      let matched = false;
+      const nextJobs = existing.map((j) => {
+        const sameId = jobObj.job_id && j.job_id === jobObj.job_id;
+        const sameLane = !jobObj.job_id && jobObj.lane && j.lane === jobObj.lane;
+        if (!sameId && !sameLane) return j;
+        matched = true;
+        const mergedCompleted = Math.max(safeNum(j.completed, 0), safeNum(jobObj.completed, 0));
+        const mergedTotal = Math.max(safeNum(j.total, 0), safeNum(jobObj.total, 0));
+        const isResumedSameJob = jobObj.job_id && j.job_id === jobObj.job_id;
+        return {
+          ...j,
+          ...jobObj,
+          completed: isResumedSameJob ? mergedCompleted : safeNum(jobObj.completed, 0),
+          total: isResumedSameJob ? mergedTotal : safeNum(jobObj.total, 0),
+        };
+      });
+      if (!matched) nextJobs.unshift(jobObj);
+      return {
+        ...prev,
+        active_job_id: jobObj.job_id || prev.active_job_id,
+        jobs: nextJobs,
+      };
+    });
+  }, []);
+
+  const fetchLiveJobs = useCallback(() => {
+    return fetch(`${NODE_API_BASE}/jobs/live`)
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d) => {
+        if (d && d.ok !== false && Array.isArray(d.jobs)) {
+          setLiveJobsState({
+            revision: d.revision || 0,
+            active_job_id: d.active_job_id || '',
+            jobs: d.jobs,
+          });
+        }
+        return d;
+      })
+      .catch(() => null);
+  }, []);
+
+  const handleLiveJobPauseResume = useCallback((jobObj, action) => {
+    if (!jobObj || liveJobActionBusy) return;
+    setLiveJobActionBusy(true);
+    const bodyPayload = {
+      job_id: jobObj.job_id || '',
+      lane: jobObj.lane || 'slot_1',
+    };
+    const isPause = action === 'pause';
+    const promise = isPause
+      ? fetch(`${NODE_API_BASE}/jobs/pause`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(bodyPayload),
+        })
+      : fetch(`${NODE_API_BASE}/jobs/resume`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(bodyPayload),
+        });
+    promise
+      .then((r) => r.json().then((res) => ({ ok: r.ok, status: r.status, res })))
+      .then(({ ok, status, res }) => {
+        if (!ok || res?.ok === false || res?.success === false) {
+          pushNotification(
+            isPause ? 'Pause Failed' : 'Resume Failed',
+            res?.message || res?.error || `HTTP ${status}`,
+            'Worker',
+            'error'
+          );
+          return;
+        }
+        if (res?.job) syncLiveJobInState(res.job);
+        if (res?.lanes) syncLanesPayload(res.lanes);
+      })
+      .catch((err) => {
+        pushNotification(
+          isPause ? 'Pause Failed' : 'Resume Failed',
+          err?.message || 'Request failed.',
+          'Worker',
+          'error'
+        );
+      })
+      .finally(() => setLiveJobActionBusy(false));
+  }, [liveJobActionBusy, syncLiveJobInState]);
+
+  useEffect(() => {
+    fetchSandboxStatus();
+    fetchHealthFull(false);
+    const id = registerPollerInterval(
+      setInterval(() => {
+        if (typeof document === 'undefined' || !document.hidden) {
+          fetchHealthFull(false);
+        }
+      }, 30000)
+    );
+    const onVis = () => {
+      if (typeof document !== 'undefined' && !document.hidden) {
+        fetchHealthFull(false);
+      }
+    };
+    document.addEventListener('visibilitychange', onVis);
+    return () => {
+      unregisterPollerInterval(id);
+      document.removeEventListener('visibilitychange', onVis);
+    };
+  }, [fetchHealthFull, fetchSandboxStatus]);
+
+  useEffect(() => {
+    fetchLiveJobs();
+    const hasActive = (liveJobsState.jobs || []).some((j) => ['running', 'paused', 'queued'].includes(String(j?.status || '').toLowerCase()));
+    const intervalMs = hasActive || showLiveLogDrawer ? 2000 : 6000;
+    const id = registerPollerInterval(
+      setInterval(() => {
+        if (typeof document === 'undefined' || !document.hidden) {
+          fetchLiveJobs();
+        }
+      }, intervalMs)
+    );
+    return () => unregisterPollerInterval(id);
+  }, [fetchLiveJobs, showLiveLogDrawer, (liveJobsState.jobs || []).some((j) => ['running', 'paused', 'queued'].includes(String(j?.status || '').toLowerCase()))]);
+
+  const fetchGuidedUndoStack = useCallback((bName = '') => {
+    const cleanB = String(bName || '').trim();
+    const qs = cleanB && cleanB !== '__ALL__' ? `?batch=${encodeURIComponent(cleanB)}` : '';
+    return fetch(`${NODE_API_BASE}/review/guided/undo-stack${qs}`)
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d) => {
+        if (d && d.ok !== false) {
+          setGuidedUndoDepth(Number(d.depth || 0));
+        }
+        return d;
+      })
+      .catch(() => null);
+  }, []);
+
+  const openPotentialMatchesModal = useCallback((cardObj) => {
+    if (!cardObj?.SKU) return;
+    const bName = cardObj._BatchName || activeBatchNameRef.current || '';
+    if (!bName || bName === '__ALL__') return;
+    setPotentialMatchesTarget({ batch: bName, sku: cardObj.SKU, card: cardObj });
+    setPotentialMatchesData(null);
+    setPotentialMatchesSelectedRank(null);
+    setPotentialMatchesScope('single');
+    setPotentialMatchesLoading(true);
+    const qs = new URLSearchParams({ batch: bName, sku: cardObj.SKU }).toString();
+    fetch(`${NODE_API_BASE}/review/guided/potential-matches?${qs}`)
+      .then((r) => r.json().then((res) => ({ ok: r.ok, status: r.status, res })))
+      .then(({ ok, status, res }) => {
+        if (!ok || res?.ok === false) {
+          pushNotification('Potential Matches Failed', res?.message || res?.error || `HTTP ${status}`, 'Batch', 'error');
+          return;
+        }
+        setPotentialMatchesData(res);
+        const firstCand = Array.isArray(res?.candidates) && res.candidates.length > 0 ? res.candidates[0] : null;
+        setPotentialMatchesSelectedRank(firstCand ? Number(firstCand.rank) : null);
+      })
+      .catch((err) => {
+        pushNotification('Potential Matches Error', err?.message || 'Request failed.', 'Batch', 'error');
+      })
+      .finally(() => setPotentialMatchesLoading(false));
+  }, []);
+
+  const applyPotentialMatchSelection = useCallback(() => {
+    if (!potentialMatchesTarget || !potentialMatchesSelectedRank || potentialMatchesApplying) return;
+    const { batch, sku } = potentialMatchesTarget;
+    const stackSz = Number(potentialMatchesData?.stack_size || 1);
+    const scope = stackSz > 1 ? potentialMatchesScope : 'single';
+    setPotentialMatchesApplying(true);
+    fetch(`${NODE_API_BASE}/review/guided/apply-match`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ batch, sku, rank: Number(potentialMatchesSelectedRank), scope }),
+    })
+      .then((r) => r.json().then((res) => ({ ok: r.ok, status: r.status, res })))
+      .then(({ ok, status, res }) => {
+        if (!ok || res?.ok === false) {
+          pushNotification('Apply Match Failed', res?.message || res?.error || `HTTP ${status}`, 'Batch', 'error');
+          return;
+        }
+        setBatchDraftEdits((prev) => {
+          const cp = { ...prev };
+          delete cp[sku];
+          (res?.bumped || []).forEach((b) => { if (b?.sku) delete cp[b.sku]; });
+          (res?.discrepancies || []).forEach((d) => { if (d?.sku) delete cp[d.sku]; });
+          return cp;
+        });
+        loadBatchesFromDisk(activeBatchNameRef.current || batch);
+        fetchGuidedUndoStack(activeBatchNameRef.current || batch);
+        const discCnt = Array.isArray(res?.discrepancies) ? res.discrepancies.length : 0;
+        const bumpedCnt = Array.isArray(res?.bumped) ? res.bumped.length : 0;
+        const appLabel = res?.applied ? `${res.applied.subset_parallel || 'Base'} #${res.applied.card_number || ''} ${res.applied.player || ''}` : `Rank #${potentialMatchesSelectedRank}`;
+        pushNotification(
+          '✅ Match Applied',
+          `Applied ${appLabel.trim()} (${scope})${bumpedCnt ? ` • ${bumpedCnt} bumped` : ''}${discCnt ? ` • ${discCnt} stack discrepancy flagged` : ''}.`,
+          'Batch',
+          discCnt > 0 ? 'warning' : 'success',
+          { toastOnly: discCnt === 0 }
+        );
+        setPotentialMatchesTarget(null);
+        setPotentialMatchesData(null);
+      })
+      .catch((err) => {
+        pushNotification('Apply Match Error', err?.message || 'Request failed.', 'Batch', 'error');
+      })
+      .finally(() => setPotentialMatchesApplying(false));
+  }, [potentialMatchesTarget, potentialMatchesSelectedRank, potentialMatchesScope, potentialMatchesData, potentialMatchesApplying, fetchGuidedUndoStack]);
+
+  const handleGuidedSplitCard = useCallback((bName, sku) => {
+    if (!bName || !sku) return;
+    setGuidedSplitBusyBySku((prev) => ({ ...prev, [sku]: true }));
+    fetch(`${NODE_API_BASE}/review/guided/split`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ batch: bName, sku }),
+    })
+      .then((r) => r.json().then((res) => ({ ok: r.ok, status: r.status, res })))
+      .then(({ ok, status, res }) => {
+        if (!ok || res?.ok === false) {
+          pushNotification('Split Failed', res?.message || res?.error || `HTTP ${status}`, 'Batch', 'error');
+          return;
+        }
+        loadBatchesFromDisk(activeBatchNameRef.current || bName);
+        fetchGuidedUndoStack(activeBatchNameRef.current || bName);
+        pushNotification('✂️ Card Split from Stack', `SKU ${sku} moved to its own standalone stack (Ctrl+Z to undo).`, 'Batch', 'success', { toastOnly: true });
+      })
+      .catch((err) => pushNotification('Split Error', err?.message || 'Request failed.', 'Batch', 'error'))
+      .finally(() => {
+        setGuidedSplitBusyBySku((prev) => {
+          const next = { ...prev };
+          delete next[sku];
+          return next;
+        });
+      });
+  }, [fetchGuidedUndoStack]);
+
+  const handleGuidedUndo = useCallback(() => {
+    if (guidedUndoBusy) return;
+    const bName = activeBatchNameRef.current || '';
+    const bodyObj = bName && bName !== '__ALL__' ? { batch: bName } : {};
+    setGuidedUndoBusy(true);
+    fetch(`${NODE_API_BASE}/review/guided/undo`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(bodyObj),
+    })
+      .then((r) => r.json().then((res) => ({ ok: r.ok, status: r.status, res })))
+      .then(({ ok, status, res }) => {
+        if (status === 404 || res?.error === 'undo_stack_empty') {
+          setGuidedUndoDepth(0);
+          pushNotification('Nothing to Undo', 'Guided Review undo stack is empty.', 'Batch', 'info', { toastOnly: true });
+          return;
+        }
+        if (!ok || res?.ok === false) {
+          pushNotification('Undo Failed', res?.message || res?.error || `HTTP ${status}`, 'Batch', 'error');
+          return;
+        }
+        const undoneSkus = Array.isArray(res?.undone?.skus) ? res.undone.skus : [];
+        if (undoneSkus.length > 0) {
+          setBatchDraftEdits((prev) => {
+            const cp = { ...prev };
+            undoneSkus.forEach((s) => delete cp[s]);
+            return cp;
+          });
+        }
+        if (res?.remaining !== undefined) setGuidedUndoDepth(Number(res.remaining || 0));
+        else fetchGuidedUndoStack(bName);
+        loadBatchesFromDisk(bName || res?.undone?.batch || '');
+        pushNotification('↩️ Undid Guided Edit', `Reverted ${res?.undone?.action || 'action'} on ${undoneSkus.length || 1} SKU(s).`, 'Batch', 'success', { toastOnly: true });
+      })
+      .catch((err) => pushNotification('Undo Error', err?.message || 'Request failed.', 'Batch', 'error'))
+      .finally(() => setGuidedUndoBusy(false));
+  }, [guidedUndoBusy, fetchGuidedUndoStack]);
+
+  useEffect(() => {
+    if (activePage !== 'guided_batch_review') return undefined;
+    const onKeyDown = (e) => {
+      const tag = String(e.target?.tagName || '').toLowerCase();
+      if (tag === 'input' || tag === 'textarea' || tag === 'select' || e.target?.isContentEditable) return;
+      if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && String(e.key || '').toLowerCase() === 'z') {
+        e.preventDefault();
+        handleGuidedUndo();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [activePage, handleGuidedUndo]);
 
   const isIngestLaneRunning = Object.values(liveLanes).some(
     (l) => l?.status === 'RUNNING' && ['scan_ingest', 'reidentify_batch', 'redetect_parallels', 'regrade_batch', 'reprocess_batch_cards', 'commit_batches'].includes(l?.job_type)
@@ -30252,7 +30742,7 @@ function App() {
               <button onClick={() => setInvertTerminalLogs(!invertTerminalLogs)} title="Toggle terminal log order between newest-first and oldest-first" className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-sky-300 border border-slate-700 text-xs font-semibold">
                 {invertTerminalLogs ? '⬇️ Newest Top' : '⬆️ Oldest Top'}
               </button>
-              <button onClick={openLogsFolder} title={`Open ${STORAGE_ROOT}\\Logs\\Logs\\ in File Explorer`} className={`px-3 py-1.5 rounded-xl text-xs font-bold ${skin.accentBtn}`}>
+              <button onClick={openLogsFolder} title={`Open ${STORAGE_ROOT}\\Logs\\ in File Explorer`} className={`px-3 py-1.5 rounded-xl text-xs font-bold ${skin.accentBtn}`}>
                 📂 View Logs
               </button>
             </div>
@@ -30309,7 +30799,7 @@ function App() {
               <button onClick={() => setInvertTerminalLogs(!invertTerminalLogs)} title="Toggle newest-top or oldest-top log order" className="py-1.5 px-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-sky-300 border border-slate-700 text-[11px] font-semibold">
                 {invertTerminalLogs ? '⬇️ Newest' : '⬆️ Oldest'}
               </button>
-              <button onClick={openLogsFolder} title={`Open ${STORAGE_ROOT}\\Logs\\Logs\\ in File Explorer`} className="py-1.5 px-2 rounded-lg bg-sky-900/80 hover:bg-sky-700 text-sky-200 border border-sky-700 text-[11px] font-bold">
+              <button onClick={openLogsFolder} title={`Open ${STORAGE_ROOT}\\Logs\\ in File Explorer`} className="py-1.5 px-2 rounded-lg bg-sky-900/80 hover:bg-sky-700 text-sky-200 border border-sky-700 text-[11px] font-bold">
                 📂 View Logs
               </button>
             </div>
@@ -30975,13 +31465,19 @@ function App() {
                           <button
                             onClick={(e) => {
                               e.stopPropagation();
-                              fetch(`${NODE_API_BASE}/jobs/resume`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ lane: lk }) })
+                              const pausedJobForLane = (liveJobsState?.jobs || []).find((j) => j && j.lane === lk && String(j.status || '').toLowerCase() === 'paused');
+                              fetch(`${NODE_API_BASE}/jobs/resume`, {
+                                method: 'POST',
+                                headers: { 'Content-Type': 'application/json' },
+                                body: JSON.stringify(pausedJobForLane?.job_id ? { lane: lk, job_id: pausedJobForLane.job_id } : { lane: lk }),
+                              })
                                 .then((r) => r.json().then((res) => ({ ok: r.ok, status: r.status, res })))
                                 .then(({ ok, status, res }) => {
                                   if (!ok || res?.success === false) {
                                     pushNotification('Resume Failed', res?.error || `HTTP ${status} resuming ${lk}.`, 'Worker', 'error');
                                     return;
                                   }
+                                  if (res?.job) syncLiveJobInState(res.job);
                                   if (res?.lanes) syncLanesPayload(res.lanes);
                                 })
                                 .catch((err) => pushNotification('Resume Failed', err?.message || `Could not resume worker ${lk}.`, 'Worker', 'error'));
@@ -31341,10 +31837,66 @@ function App() {
   };
 
   const navExpanded = navPinned || navHovered;
+  const isSandboxActive = Boolean(sandboxStatus?.sandbox_active || sandboxStatus?.app_mode === 'sandbox');
+  const healthOverall = String(healthReport?.overall || (backendConnected === false ? 'red' : (backendConnected === null ? 'yellow' : 'green'))).toLowerCase();
+  const healthSummary = healthReport?.summary || { green: 0, yellow: 0, red: 0, disabled: 0 };
+  const healthLabel = backendConnected === false
+    ? 'API Offline'
+    : healthOverall === 'red'
+      ? `Issues (${healthSummary.red || 1})`
+      : healthOverall === 'yellow'
+        ? `Warnings (${healthSummary.yellow || 1})`
+        : 'Healthy';
+  const liveJobsList = Array.isArray(liveJobsState?.jobs) ? liveJobsState.jobs : [];
+  const activeLiveJob = liveJobsList.find((j) => j && j.job_id === liveJobsState?.active_job_id)
+    || liveJobsList.find((j) => j && ['running', 'paused', 'queued'].includes(String(j.status || '').toLowerCase()))
+    || null;
+  const drawerLiveJob = liveJobsList.find((j) => j && j.job_id === selectedLiveJobId) || activeLiveJob || liveJobsList[0] || null;
 
   return (
-    <div className={`h-screen w-screen overflow-hidden flex ${skin.appBg} ${skin.textMain} font-sans select-none`}>
+    <div className={`h-screen w-screen overflow-hidden flex flex-col ${skin.appBg} ${skin.textMain} font-sans select-none`}>
       <RemoteMobileAuthBanner />
+      {isSandboxActive && (
+        <div
+          data-testid="sandbox-mode-ribbon"
+          className="w-full px-4 py-1.5 bg-amber-500 text-slate-950 border-b-2 border-amber-300 flex flex-wrap items-center justify-between gap-2 text-xs font-extrabold tracking-wide shrink-0 z-40 shadow-md"
+        >
+          <span className="flex items-center gap-2">
+            <span>🧪</span>
+            <span>SANDBOX MODE — ISOLATED DATA &amp; MOCKED MARKETPLACE WRITES</span>
+          </span>
+          <span className="flex items-center gap-2 text-[11px]">
+            {sandboxStatus?.restart_required && (
+              <span className="px-2 py-0.5 rounded bg-slate-950/90 text-amber-200 font-bold">
+                Restart required to switch to {sandboxStatus?.desired_app_mode || 'production'}
+              </span>
+            )}
+            {devMode && (
+              <button
+                type="button"
+                onClick={() => setActivePage('dev_tools')}
+                className="px-2 py-0.5 rounded bg-slate-950/90 hover:bg-slate-900 text-amber-300 font-bold"
+              >
+                Manage in Debug
+              </button>
+            )}
+          </span>
+        </div>
+      )}
+      {!isSandboxActive && sandboxStatus?.restart_required && (
+        <div className="w-full px-4 py-1 bg-amber-950/95 text-amber-200 border-b border-amber-500/60 flex items-center justify-between gap-2 text-[11px] font-bold shrink-0 z-40">
+          <span>⏳ Sandbox mode toggle saved — restart Tabulas Hub to activate {String(sandboxStatus?.desired_app_mode || 'sandbox').toUpperCase()} mode.</span>
+          <button
+            type="button"
+            onClick={(e) => handleRestartApp(e)}
+            disabled={isRestartingApp}
+            className="px-2.5 py-0.5 rounded bg-amber-500 hover:bg-amber-400 text-slate-950 font-extrabold text-[10.5px] disabled:opacity-50"
+          >
+            {isRestartingApp ? 'Restarting...' : '🔄 Restart App'}
+          </button>
+        </div>
+      )}
+      <div className="flex-1 flex min-h-0 overflow-hidden">
       {/* LEFT CHROME-PULSE AUTO-COLLAPSING & PINNABLE NAVIGATION RAIL */}
       <div
         onMouseEnter={() => setNavHovered(true)}
@@ -31503,27 +32055,160 @@ function App() {
       </div>
 
       {/* CENTER WORKSPACE + TOP BAR */}
-      <div className="flex-1 flex flex-col min-w-0 h-full overflow-hidden">
+      <div className="flex-1 flex flex-col min-w-0 h-full overflow-hidden relative">
         <header className={`${skin.railBg} border-b ${skin.border} px-4 py-2 flex items-center justify-between gap-3 shrink-0 z-20`}>
-          {/* Connecting / Error-Only API Status Pill (Hidden Once Connected & Healthy) */}
-          {backendConnected === null && (
-            <span className="px-2.5 py-1 rounded-xl text-[11px] font-semibold bg-slate-900/90 text-slate-300 border border-slate-700/80 flex items-center gap-1.5 shrink-0">
-              <span className="w-2 h-2 rounded-full bg-sky-400 animate-pulse" />
-              <span>Connecting...</span>
-            </span>
-          )}
-          {backendConnected === false && (
+          {/* TOP-LEFT SYSTEM HEALTH STATUS LIGHT (OPENS HEALTH DIAGNOSTICS MODAL) */}
+          <div className="flex items-center gap-2 shrink-0">
             <button
-              onClick={() => refreshAllHubData()}
-              title="Local Python Disk API is unreachable — click to retry connection"
-              className="px-2.5 py-1 rounded-xl text-[11px] font-extrabold bg-rose-950/90 hover:bg-rose-900 text-rose-200 border border-rose-500/80 flex items-center gap-1.5 shrink-0 animate-pulse shadow"
+              type="button"
+              data-testid="top-health-status-btn"
+              onClick={() => {
+                setShowHealthModal(true);
+                fetchHealthFull(false);
+              }}
+              title="System Health Diagnostics — Click to inspect APIs, storage, models, and network checks"
+              className={`px-2.5 py-1 rounded-xl text-[11px] font-bold border flex items-center gap-1.5 transition cursor-pointer ${
+                healthOverall === 'red'
+                  ? 'bg-rose-950/90 hover:bg-rose-900 border-rose-500/80 text-rose-100'
+                  : healthOverall === 'yellow'
+                    ? 'bg-amber-950/85 hover:bg-amber-900/90 border-amber-500/70 text-amber-100'
+                    : 'bg-emerald-950/80 hover:bg-emerald-900/85 border-emerald-600/70 text-emerald-100'
+              }`}
             >
-              <span className="w-2 h-2 rounded-full bg-rose-400" />
-              <span>API Disconnected</span>
+              <span
+                className={`w-2.5 h-2.5 rounded-full shrink-0 ${
+                  healthOverall === 'red'
+                    ? 'bg-rose-500 animate-pulse'
+                    : healthOverall === 'yellow'
+                      ? 'bg-amber-400'
+                      : 'bg-emerald-400'
+                }`}
+              />
+              <span>{healthLabel}</span>
             </button>
-          )}
-          {/* Compact Dynamic Process Bubbles (Shown on All Non-Monitor Pages) */}
-          <div className="flex-1 flex items-center gap-1.5 min-w-0 overflow-x-auto no-scrollbar">
+            {backendConnected === null && (
+              <span className="px-2 py-1 rounded-xl text-[10.5px] font-semibold bg-slate-900/90 text-slate-300 border border-slate-700/80 flex items-center gap-1.5 shrink-0">
+                <span className="w-2 h-2 rounded-full bg-sky-400 animate-pulse" />
+                <span>Connecting...</span>
+              </span>
+            )}
+            {backendConnected === false && (
+              <button
+                onClick={() => refreshAllHubData()}
+                title="Local Python Disk API is unreachable — click to retry connection"
+                className="px-2 py-1 rounded-xl text-[10.5px] font-extrabold bg-rose-950/90 hover:bg-rose-900 text-rose-200 border border-rose-500/80 flex items-center gap-1.5 shrink-0 animate-pulse shadow"
+              >
+                <span className="w-2 h-2 rounded-full bg-rose-400" />
+                <span>API Disconnected</span>
+              </button>
+            )}
+          </div>
+          {/* TOP-CENTER UNIFIED LIVE MONITOR PILL + COMPACT PROCESS BUBBLES */}
+          <div className="flex-1 flex items-center justify-center gap-1.5 min-w-0 overflow-x-auto no-scrollbar">
+            {activeLiveJob && (() => {
+              const jStatus = String(activeLiveJob.status || '').toLowerCase();
+              const isJobPaused = jStatus === 'paused';
+              const isJobRunning = jStatus === 'running';
+              const jComp = safeNum(activeLiveJob.completed, 0);
+              const jTot = safeNum(activeLiveJob.total, 0);
+              const jPct = activeLiveJob.percent != null
+                ? Math.min(100, Math.max(0, safeNum(activeLiveJob.percent, 0)))
+                : (jTot > 0 ? Math.min(100, Math.round((jComp / jTot) * 100)) : 0);
+              return (
+                <div
+                  data-testid="top-live-monitor-pill"
+                  className={`rounded-xl border px-2.5 py-1 flex items-center gap-2 shrink-0 shadow-md max-w-[540px] ${
+                    isJobPaused
+                      ? 'bg-amber-950/85 border-amber-500/75 text-amber-100'
+                      : 'bg-slate-900/95 border-cyan-500/65 text-slate-100'
+                  }`}
+                >
+                  <button
+                    type="button"
+                    onClick={() => openMonitorPage(activeLiveJob.lane || 'slot_1')}
+                    title="Open Full-Page Live Monitor"
+                    className="flex items-center gap-1.5 min-w-0 text-left"
+                  >
+                    {isJobPaused ? (
+                      <span className="text-xs shrink-0">⏸️</span>
+                    ) : isJobRunning ? (
+                      <span className="inline-block w-2.5 h-2.5 border-2 border-cyan-400 border-t-transparent rounded-full animate-spin shrink-0" />
+                    ) : (
+                      <span className="w-2 h-2 rounded-full bg-sky-400 shrink-0" />
+                    )}
+                    <span className="font-bold text-[11px] text-white truncate max-w-[155px]">
+                      {activeLiveJob.title || activeLiveJob.task_type || 'Active Job'}
+                    </span>
+                    {activeLiveJob.stage && (
+                      <span className="text-[10px] text-cyan-200/90 truncate max-w-[140px] hidden md:inline">
+                        • {activeLiveJob.stage}
+                      </span>
+                    )}
+                  </button>
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <div className="w-16 h-1.5 bg-slate-950 rounded-full overflow-hidden border border-slate-700/60">
+                      <div
+                        className={`h-full transition-all duration-300 ${isJobPaused ? 'bg-amber-400' : 'bg-gradient-to-r from-cyan-400 to-emerald-400'}`}
+                        style={{ width: `${jPct}%` }}
+                      />
+                    </div>
+                    <span className="font-mono text-[10px] font-bold text-emerald-300">
+                      {jTot > 0 ? `${jComp}/${jTot}` : `${Math.round(jPct)}%`}
+                    </span>
+                  </div>
+                  {isJobRunning && (
+                    <button
+                      type="button"
+                      disabled={liveJobActionBusy}
+                      onClick={() => handleLiveJobPauseResume(activeLiveJob, 'pause')}
+                      className="px-2 py-0.5 rounded-lg bg-amber-700 hover:bg-amber-600 disabled:opacity-50 text-white text-[10px] font-bold shrink-0"
+                    >
+                      ⏸ Pause
+                    </button>
+                  )}
+                  {isJobPaused && (
+                    <button
+                      type="button"
+                      disabled={liveJobActionBusy}
+                      onClick={() => handleLiveJobPauseResume(activeLiveJob, 'resume')}
+                      className="px-2 py-0.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white text-[10px] font-extrabold shrink-0"
+                    >
+                      ▶ Resume
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSelectedLiveJobId(activeLiveJob.job_id || '');
+                      setShowLiveLogDrawer((v) => !v);
+                    }}
+                    title="Toggle Verbose Live Log Drawer"
+                    className={`px-2 py-0.5 rounded-lg border text-[10px] font-bold shrink-0 ${
+                      showLiveLogDrawer
+                        ? 'bg-cyan-700 border-cyan-400 text-white'
+                        : 'bg-slate-800 hover:bg-slate-700 border-slate-700 text-cyan-200'
+                    }`}
+                  >
+                    📋 Logs {showLiveLogDrawer ? '▲' : '▼'}
+                  </button>
+                </div>
+              );
+            })()}
+            {!activeLiveJob && liveJobsList.length > 0 && (
+              <button
+                type="button"
+                onClick={() => {
+                  setSelectedLiveJobId(liveJobsList[0]?.job_id || '');
+                  setShowLiveLogDrawer((v) => !v);
+                }}
+                title="View recent background job logs"
+                className="px-2.5 py-1 rounded-xl border border-slate-700 bg-slate-900/90 hover:bg-slate-800 text-slate-300 text-[10.5px] font-semibold flex items-center gap-1.5 shrink-0"
+              >
+                <span>📋</span>
+                <span>Recent Logs ({liveJobsList.length})</span>
+                <span>{showLiveLogDrawer ? '▲' : '▼'}</span>
+              </button>
+            )}
             {activePage === 'live_monitor' ? (
               <span className="text-xs font-extrabold uppercase tracking-wider text-white flex items-center gap-2">
                 🖥️ Live Multi-Lane Monitor Workspace
@@ -31817,8 +32502,102 @@ function App() {
                 {showMonitor ? '▶️ Hide Monitor' : `🖥️ Monitor${anyLaneRunning ? ' (Live)' : ''}`}
               </button>
             )}
+            <button
+              type="button"
+              data-testid="top-right-settings-gear"
+              onClick={() => setActivePage('general_settings')}
+              title="Open Settings"
+              aria-label="Settings"
+              className={`w-10 h-10 rounded-2xl border text-lg flex items-center justify-center shadow transition hover:scale-105 shrink-0 ${
+                activePage === 'general_settings'
+                  ? `${skin.accentActive} ring-1 ring-white/30`
+                  : 'bg-slate-800/90 hover:bg-slate-700 border-slate-700 text-slate-200'
+              }`}
+            >
+              ⚙️
+            </button>
           </div>
         </header>
+
+        {showLiveLogDrawer && (
+          <div
+            data-testid="live-log-drawer"
+            className={`${skin.cardBg} border-b border-cyan-500/45 px-4 py-3 shadow-2xl z-20 shrink-0 max-h-64 flex flex-col gap-2`}
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2 min-w-0">
+                <span className="text-xs font-extrabold text-cyan-300">📜 Verbose Live Job Logs</span>
+                {liveJobsList.length > 1 && (
+                  <select
+                    value={drawerLiveJob?.job_id || ''}
+                    onChange={(e) => setSelectedLiveJobId(e.target.value)}
+                    className="bg-slate-950 border border-slate-700 rounded-lg px-2 py-0.5 text-[11px] text-slate-200"
+                  >
+                    {liveJobsList.map((jb) => (
+                      <option key={jb.job_id} value={jb.job_id}>
+                        {jb.title || jb.task_type} ({jb.status})
+                      </option>
+                    ))}
+                  </select>
+                )}
+                {drawerLiveJob && (
+                  <span className="text-[11px] font-mono text-slate-400 truncate">
+                    {drawerLiveJob.lane} • {drawerLiveJob.stage || drawerLiveJob.status}
+                  </span>
+                )}
+              </div>
+              <div className="flex items-center gap-2">
+                {drawerLiveJob && String(drawerLiveJob.status || '').toLowerCase() === 'running' && (
+                  <button
+                    type="button"
+                    disabled={liveJobActionBusy}
+                    onClick={() => handleLiveJobPauseResume(drawerLiveJob, 'pause')}
+                    className="px-2 py-0.5 rounded-lg bg-amber-700 hover:bg-amber-600 text-white text-[10.5px] font-bold"
+                  >
+                    ⏸ Pause
+                  </button>
+                )}
+                {drawerLiveJob && String(drawerLiveJob.status || '').toLowerCase() === 'paused' && (
+                  <button
+                    type="button"
+                    disabled={liveJobActionBusy}
+                    onClick={() => handleLiveJobPauseResume(drawerLiveJob, 'resume')}
+                    className="px-2 py-0.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-[10.5px] font-bold"
+                  >
+                    ▶ Resume
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setShowLiveLogDrawer(false)}
+                  className="px-2 py-0.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-bold"
+                >
+                  ✖
+                </button>
+              </div>
+            </div>
+            <div className="flex-1 min-h-0 overflow-y-auto bg-slate-950 border border-slate-800 rounded-xl p-2.5 font-mono text-[11px] space-y-0.5">
+              {Array.isArray(drawerLiveJob?.recent_logs) && drawerLiveJob.recent_logs.length > 0 ? (
+                drawerLiveJob.recent_logs.map((ln, idx) => (
+                  <div
+                    key={idx}
+                    className={
+                      String(ln).includes('ERROR') || String(ln).includes('FAIL')
+                        ? 'text-rose-300'
+                        : String(ln).includes('WARN') || String(ln).includes('CLOUDFLARE')
+                          ? 'text-amber-300'
+                          : 'text-emerald-300'
+                    }
+                  >
+                    {String(ln)}
+                  </div>
+                ))
+              ) : (
+                <div className="text-slate-500">No recent log lines for this job yet.</div>
+              )}
+            </div>
+          </div>
+        )}
 
         {replaceImgTarget && (
           <ReplaceCardImagesModal
@@ -34585,6 +35364,15 @@ function App() {
                         </button>
                         <button
                           type="button"
+                          disabled={guidedUndoBusy || guidedUndoDepth === 0}
+                          onClick={handleGuidedUndo}
+                          title="Undo last Guided Review match/split change (Ctrl+Z)"
+                          className="px-2.5 py-1 rounded-xl border border-amber-600/80 bg-amber-950/90 hover:bg-amber-800/90 disabled:opacity-40 text-amber-200 font-bold text-xs transition"
+                        >
+                          {guidedUndoBusy ? '⏳ Undoing...' : `↩️ Undo (Ctrl+Z)${guidedUndoDepth > 0 ? ` (${guidedUndoDepth})` : ''}`}
+                        </button>
+                        <button
+                          type="button"
                           onClick={() => {
                             setGuidedScopeMode((prev) => (prev === 'unknowns_only' ? 'selected_or_flagged' : 'unknowns_only'));
                             setGuidedPage(1);
@@ -34794,7 +35582,10 @@ function App() {
                         onCardSightIdentify={executeCardSightIdentify}
                         onOpenCompAudit={handleOpenCompAudit}
                         onToggleRipStatus={handleToggleCardRipStatus}
+                        onOpenPotentialMatches={openPotentialMatchesModal}
+                        onSplitStackCard={handleGuidedSplitCard}
                         stackBusyBySku={stackBusyBySku}
+                        guidedSplitBusyBySku={guidedSplitBusyBySku}
                         cardSightBusyKey={cardSightBusyKey}
                         onDraftChange={(updater) =>
                           setBatchDraftEdits((p) => {
@@ -40484,11 +41275,11 @@ function App() {
               );
             })()}
 
-            {/* 21. GENERAL SETTINGS — FULL-WIDTH DYNAMIC COLLAGE LAYOUT */}
+            {/* 21. GENERAL SETTINGS — TWO-COLUMN FOCUSED CATEGORY LAYOUT */}
             {activePage === 'general_settings' && (() => {
               const modSpan = (key, defaultSpan) => {
                 const st = settingsLayout[key] || { collapsed: false, wide: false };
-                if (st.collapsed) return 'lg:col-span-4';
+                if (st.collapsed) return 'lg:col-span-12';
                 return st.wide ? 'lg:col-span-12' : defaultSpan;
               };
               const ModHeader = ({ modKey, icon, title, subtitle, accentCls = 'text-white', extra }) => {
@@ -40504,16 +41295,6 @@ function App() {
                     </div>
                     <div className="flex items-center gap-1.5 shrink-0">
                       {extra}
-                      {!st.collapsed && (
-                        <button
-                          type="button"
-                          onClick={() => toggleSettingsMod(modKey, 'wide')}
-                          title={st.wide ? 'Restore compact collage width' : 'Expand module to full width'}
-                          className="px-2 py-1 rounded-lg bg-slate-800/90 hover:bg-slate-700 border border-slate-700 text-[10px] font-semibold text-slate-300"
-                        >
-                          {st.wide ? '⤡ Compact' : '⤢ Wide'}
-                        </button>
-                      )}
                       <button
                         type="button"
                         onClick={() => toggleSettingsMod(modKey, 'collapsed')}
@@ -40527,29 +41308,127 @@ function App() {
                 );
               };
 
+              const settingsCurVer = updaterTimeline?.current_version || updaterInfo.current_version || APP_VERSION;
+              const settingsLatestVer = ghReleaseInfo?.latest_version || updaterTimeline?.latest_version || updaterInfo.latest_version || settingsCurVer;
+              const settingsHasUpdate = Boolean(ghReleaseInfo?.update_available ?? updaterTimeline?.update_available ?? updaterInfo.update_available);
+
+              const settingsCategoriesList = [
+                { id: 'general', label: 'General', icon: '🎨' },
+                { id: 'paths_storage', label: 'Paths & Storage', icon: '💾' },
+                { id: 'api_keys_vault', label: 'API Keys & Vault', icon: '🔐' },
+                { id: 'pricing_rules', label: 'Pricing Rules', icon: '💰' },
+                { id: 'scanner_vision', label: 'Scanner & Vision', icon: '⚡' },
+                { id: 'integrations', label: 'Integrations', icon: '🌐' },
+                { id: 'updates_backup', label: 'Updates & Backup', icon: '🔄' },
+              ];
+
               return (
                 <div className="space-y-4">
-                  {/* TOP COLLAGE TOOLBAR + DEVELOPER MODE SWITCH */}
+                  {/* SETTINGS TOP HEADER WITH PINNED CHECK FOR UPDATES */}
                   <div className={`${skin.cardBg} border ${skin.border} rounded-2xl px-4 py-3 flex flex-wrap items-center justify-between gap-3`}>
                     <div>
-                      <h2 className="text-sm font-extrabold text-white">⚙️ General Settings &amp; Workspace Modules</h2>
-                      <p className="text-[11px] text-slate-400">Dynamic collage layout — resize, expand, or collapse any settings module below.</p>
+                      <h2 className="text-sm font-extrabold text-white">⚙️ Settings</h2>
+                      <p className="text-[11px] text-slate-400">Configure skins, storage paths, DPAPI API vault, pricing policy, GPU vision, integrations, and updates.</p>
                     </div>
                     <div className="flex flex-wrap items-center gap-2">
-                      <label className={`flex items-center gap-2 px-3 py-1.5 rounded-xl border cursor-pointer transition text-xs font-bold ${devMode ? 'bg-fuchsia-950/85 border-fuchsia-500 text-fuchsia-200 shadow' : 'bg-slate-950 border-slate-700 text-slate-300 hover:border-fuchsia-600/60'}`}>
-                        <input type="checkbox" checked={devMode} onChange={(e) => toggleDevMode(e.target.checked)} className="w-3.5 h-3.5 accent-fuchsia-500" />
-                        <span>🧪 Developer Mode: {devMode ? 'ON' : 'OFF'}</span>
-                      </label>
-                      <button onClick={() => setAllSettingsCollapsed(false)} className="px-2.5 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-[11px] font-semibold text-slate-200">Expand All</button>
-                      <button onClick={() => setAllSettingsCollapsed(true)} className="px-2.5 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-[11px] font-semibold text-slate-300">Collapse All</button>
-                      <button onClick={resetSettingsCollage} className="px-2.5 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-[11px] font-semibold text-sky-300">📐 Reset Collage</button>
+                      <span className="font-mono text-[11px] font-bold px-2.5 py-1 rounded-xl bg-slate-950 border border-slate-700 text-emerald-300">
+                        v{settingsCurVer}
+                      </span>
+                      {settingsHasUpdate ? (
+                        <span className="font-mono text-[11px] font-bold px-2.5 py-1 rounded-xl bg-amber-950/90 border border-amber-500/70 text-amber-200">
+                          🆕 v{settingsLatestVer} Available
+                        </span>
+                      ) : (
+                        <span className="text-[11px] font-semibold px-2.5 py-1 rounded-xl bg-slate-900 border border-slate-700 text-slate-300">
+                          🟢 Up to Date (v{settingsLatestVer})
+                        </span>
+                      )}
+                      <button
+                        type="button"
+                        data-testid="settings-check-updates-btn"
+                        disabled={ghChecking}
+                        onClick={() => {
+                          if (!ghConfig.repo.trim()) {
+                            setSettingsCategory('updates_backup');
+                            setShowGhConfigDrawer(true);
+                          }
+                          handleCheckGithubReleases();
+                        }}
+                        className="px-3.5 py-1.5 rounded-xl bg-sky-700 hover:bg-sky-600 disabled:opacity-50 text-white font-bold text-xs shadow"
+                      >
+                        {ghChecking ? '⏳ Checking Updates...' : '🔄 Check for Updates'}
+                      </button>
                     </div>
                   </div>
 
-                  {/* DYNAMIC 12-COLUMN COLLAGE GRID */}
-                  <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start grid-flow-dense">
-                    {/* MODULE 1: CHROME-PULSE 3D SKINS */}
-                    <div className={`${modSpan('skins', 'lg:col-span-7')} ${skin.cardBg} border ${skin.border} rounded-2xl p-4 space-y-3 transition-all duration-200`}>
+                  {/* TWO-COLUMN SETTINGS WORKSPACE */}
+                  <div className="flex flex-col lg:flex-row gap-4 items-start">
+                    {/* LEFT CATEGORY RAIL */}
+                    <aside
+                      data-testid="settings-category-rail"
+                      className={`w-full lg:w-60 shrink-0 ${skin.cardBg} border ${skin.border} rounded-2xl p-2.5 flex lg:flex-col gap-1 overflow-x-auto`}
+                    >
+                      {settingsCategoriesList.map((cat) => {
+                        const isSel = settingsCategory === cat.id;
+                        return (
+                          <button
+                            key={cat.id}
+                            type="button"
+                            onClick={() => setSettingsCategory(cat.id)}
+                            className={`flex items-center justify-between gap-2 px-3 py-2 rounded-xl text-xs font-bold border transition whitespace-nowrap text-left ${
+                              isSel
+                                ? `${skin.accentActive} border-l-4 shadow`
+                                : 'border-transparent text-slate-300 hover:bg-slate-800/80 hover:text-white'
+                            }`}
+                          >
+                            <span className="flex items-center gap-2">
+                              <span>{cat.icon}</span>
+                              <span>{cat.label}</span>
+                            </span>
+                            {cat.id === 'updates_backup' && settingsHasUpdate && (
+                              <span className="w-2 h-2 rounded-full bg-amber-400 shrink-0" />
+                            )}
+                          </button>
+                        );
+                      })}
+                      {devMode && (
+                        <div className="lg:pt-2 lg:mt-2 lg:border-t lg:border-slate-800 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => setActivePage('dev_tools')}
+                            className="w-full flex items-center gap-2 px-3 py-2 rounded-xl text-xs font-bold border border-fuchsia-600/60 bg-fuchsia-950/75 hover:bg-fuchsia-900 text-fuchsia-200 transition whitespace-nowrap"
+                          >
+                            <span>🛠️</span>
+                            <span>Developer Tools</span>
+                          </button>
+                        </div>
+                      )}
+                    </aside>
+
+                    {/* RIGHT FOCUSED SETTINGS PANEL */}
+                    <div className="flex-1 min-w-0 w-full space-y-4">
+                      {settingsCategory === 'general' && (
+                        <div className="space-y-4">
+                          <div className={`${skin.cardBg} border ${skin.border} rounded-2xl p-4 flex flex-wrap items-center justify-between gap-3`}>
+                            <div>
+                              <div className="text-xs font-extrabold text-white">🧪 Developer &amp; Diagnostic Controls</div>
+                              <div className="text-[11px] text-slate-400">Toggle Developer Tools access, view archived notifications, or inspect the release changelog.</div>
+                            </div>
+                            <div className="flex flex-wrap items-center gap-2">
+                              <label className={`flex items-center gap-2 px-3 py-1.5 rounded-xl border cursor-pointer transition text-xs font-bold ${devMode ? 'bg-fuchsia-950/85 border-fuchsia-500 text-fuchsia-200 shadow' : 'bg-slate-950 border-slate-700 text-slate-300 hover:border-fuchsia-600/60'}`}>
+                                <input type="checkbox" checked={devMode} onChange={(e) => toggleDevMode(e.target.checked)} className="w-3.5 h-3.5 accent-fuchsia-500" />
+                                <span>🧪 Developer Mode: {devMode ? 'ON' : 'OFF'}</span>
+                              </label>
+                              <button type="button" onClick={() => openHiddenPage('notification_history')} className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs font-semibold text-slate-200">
+                                🔔 Notification History
+                              </button>
+                              <button type="button" onClick={() => setActivePage('about')} className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs font-semibold text-sky-300">
+                                📜 Changelog Timeline
+                              </button>
+                            </div>
+                          </div>
+                          {/* MODULE 1: CHROME-PULSE 3D SKINS */}
+                          <div className={`${skin.cardBg} border ${skin.border} rounded-2xl p-4 space-y-3 transition-all duration-200`}>
                       <ModHeader modKey="skins" icon="🎨" title="Chrome-Pulse 3D Skins" subtitle={`Active Theme: ${skin.name}`} />
                       {!settingsLayout.skins?.collapsed && (
                         <div className={`grid gap-2.5 ${settingsLayout.skins?.wide ? 'grid-cols-1 sm:grid-cols-3 xl:grid-cols-5' : 'grid-cols-1 sm:grid-cols-2 xl:grid-cols-3'}`}>
@@ -40569,9 +41448,15 @@ function App() {
                         </div>
                       )}
                     </div>
+                        </div>
+                      )}
 
                     {/* MODULE 2: MARKET ALERT THRESHOLDS & NOTIFICATION DELIVERY */}
-                    <div className={`${modSpan('alerts', 'lg:col-span-5')} ${skin.cardBg} border ${skin.border} rounded-2xl p-4 space-y-3 transition-all duration-200`}>
+                    {settingsCategory === 'pricing_rules' && (
+                      <div className="space-y-4">
+                        <StorefrontPricingPolicyStudioCard skin={skin} pushNotification={pushNotification} />
+                        <CompSourcesSettingsPanel skin={skin} pushNotification={pushNotification} />
+                    <div className={`${skin.cardBg} border ${skin.border} rounded-2xl p-4 space-y-3 transition-all duration-200`}>
                       <ModHeader
                         modKey="alerts"
                         icon="🔔"
@@ -40604,9 +41489,13 @@ function App() {
                         </div>
                       )}
                     </div>
+                      </div>
+                    )}
 
                     {/* MODULE 3: UNIFIED TASK SCHEDULER */}
-                    <div className={`${modSpan('scheduler', 'lg:col-span-8')} ${skin.cardBg} border ${skin.border} rounded-2xl p-4 space-y-3 transition-all duration-200`}>
+                    {settingsCategory === 'integrations' && (
+                      <div className="space-y-4">
+                    <div className={`${skin.cardBg} border ${skin.border} rounded-2xl p-4 space-y-3 transition-all duration-200`}>
                       <ModHeader
                         modKey="scheduler"
                         icon="⏰"
@@ -40740,8 +41629,8 @@ function App() {
                       )}
                     </div>
 
-                    {/* MODULE 3B: LOCAL-FIRST MAINTENANCE SCHEDULER */}
-                    <div className={`${modSpan('maintenance', 'lg:col-span-12')} ${skin.cardBg} border ${skin.border} rounded-2xl p-4 space-y-3 transition-all duration-200`}>
+                    {/* MODULE 4A: SCRAPER NETWORK & LOCAL PROXY POOL */}
+                    <div className={`${skin.cardBg} border ${skin.border} rounded-2xl p-4 space-y-3 transition-all duration-200`}>
                       <ModHeader
                         modKey="maintenance"
                         icon="🧹"
@@ -41051,9 +41940,268 @@ function App() {
                         </div>
                       )}
                     </div>
+                      </div>
+                    )}
 
-                    {/* MODULE 4B: HARDWARE & GPU ACCELERATION (DIRECTML / CUDA / OPENCL + STEP-3 NEURAL FOUNDATION) */}
-                    <div className={`${modSpan('hardware', 'lg:col-span-12')} ${skin.cardBg} border border-cyan-500/35 rounded-2xl p-4 space-y-3 transition-all duration-200`}>
+                    {/* UPDATES & BACKUP CATEGORY */}
+                    {settingsCategory === 'updates_backup' && (
+                      <div className="space-y-4">
+                        <div className={`${skin.cardBg} border ${skin.border} rounded-2xl p-4 space-y-3`}>
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div>
+                              <div className="text-xs font-extrabold text-white flex items-center gap-2">
+                                <span>🔄</span>
+                                <span>OTA Updates, GitHub Releases &amp; Rollback Snapshots</span>
+                              </div>
+                              <div className="text-[11px] text-slate-400 mt-0.5">
+                                Installed: <span className="font-mono text-emerald-300">v{settingsCurVer}</span> • Latest: <span className="font-mono text-sky-300">v{settingsLatestVer}</span>
+                                {ghConfig.repo ? ` • ${ghConfig.repo} (${ghConfig.channel})` : ''}
+                              </div>
+                            </div>
+                            <div className="flex flex-wrap items-center gap-2">
+                              <button
+                                type="button"
+                                onClick={handleCheckGithubReleases}
+                                disabled={ghChecking}
+                                className="px-3 py-1.5 rounded-xl bg-sky-700 hover:bg-sky-600 disabled:opacity-50 text-white font-bold text-xs shadow"
+                              >
+                                {ghChecking ? '⏳ Checking...' : '🔍 Check GitHub Now'}
+                              </button>
+                              {ghReleaseInfo?.update_available && ghReleaseInfo?.zip_asset_api_url && (
+                                <button
+                                  type="button"
+                                  onClick={handleApplyGithubRelease}
+                                  disabled={ghApplying}
+                                  className="px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white font-bold text-xs shadow"
+                                >
+                                  {ghApplying ? '⏳ Installing...' : `⬇️ Install v${ghReleaseInfo.latest_version}`}
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                onClick={() => setActivePage('about')}
+                                className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs font-bold text-slate-200"
+                              >
+                                📜 Full Updater &amp; Changelog
+                              </button>
+                            </div>
+                          </div>
+                          {ghError && (
+                            <div className="p-2.5 rounded-xl bg-rose-950/70 border border-rose-600/60 text-rose-200 text-xs">
+                              ⚠️ {ghError}
+                            </div>
+                          )}
+                          <div className="bg-slate-950 border border-slate-800 rounded-xl p-3 space-y-2.5">
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <span className="text-xs font-bold text-sky-300">🐙 GitHub Releases Configuration</span>
+                              <button
+                                type="button"
+                                onClick={() => handleSaveGithubUpdaterConfig(false)}
+                                disabled={ghConfigSaving}
+                                className="px-2.5 py-1 rounded-lg bg-emerald-700 hover:bg-emerald-600 text-white text-[11px] font-bold disabled:opacity-50"
+                              >
+                                {ghConfigSaving ? '💾 Saving...' : '💾 Save Repo Config'}
+                              </button>
+                            </div>
+                            <div className="grid grid-cols-1 md:grid-cols-3 gap-2 text-xs">
+                              <input
+                                type="text"
+                                value={ghConfig.repo}
+                                onChange={(e) => setGhConfig((prev) => ({ ...prev, repo: e.target.value }))}
+                                placeholder="owner/repo"
+                                className="px-2.5 py-1.5 rounded-lg bg-slate-900 border border-slate-700 text-slate-100 font-mono text-xs"
+                              />
+                              <select
+                                value={ghConfig.channel}
+                                onChange={(e) => setGhConfig((prev) => ({ ...prev, channel: e.target.value }))}
+                                className="px-2.5 py-1.5 rounded-lg bg-slate-900 border border-slate-700 text-slate-100 text-xs"
+                              >
+                                <option value="beta">Beta Channel</option>
+                                <option value="stable">Stable Channel</option>
+                              </select>
+                              <input
+                                type="password"
+                                value={ghConfig.tokenInput}
+                                onChange={(e) => setGhConfig((prev) => ({ ...prev, tokenInput: e.target.value }))}
+                                placeholder={ghConfig.hasToken ? ghConfig.maskedToken || '••••••••' : 'Optional GitHub Token'}
+                                className="px-2.5 py-1.5 rounded-lg bg-slate-900 border border-slate-700 text-slate-100 font-mono text-xs"
+                              />
+                            </div>
+                          </div>
+                        </div>
+                    {/* MODULE 3B: LOCAL-FIRST MAINTENANCE SCHEDULER */}
+                    <div className={`${skin.cardBg} border ${skin.border} rounded-2xl p-4 space-y-3 transition-all duration-200`}>
+                      <ModHeader
+                        modKey="maintenance"
+                        icon="🧹"
+                        title="Local Maintenance Scheduler (Caches, Indexes & Hygiene)"
+                        subtitle="Local-first background maintenance in Data/maintenance_schedule.json — automatically defers when any worker slot is active"
+                        accentCls="text-teal-300"
+                        extra={
+                          !settingsLayout.maintenance?.collapsed && (
+                            <div className="flex items-center gap-2">
+                              {maintenanceWorkerBusy.busy && (
+                                <span className="px-2 py-0.5 rounded-full bg-amber-950/80 border border-amber-500/40 text-[10px] font-semibold text-amber-300" title={maintenanceWorkerBusy.reason}>
+                                  ⏸️ Worker Busy (Auto-Defer Active)
+                                </span>
+                              )}
+                              <button
+                                type="button"
+                                onClick={refreshMaintenanceSchedule}
+                                className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-[11px] font-semibold text-slate-200"
+                              >
+                                🔄 Refresh
+                              </button>
+                              <button
+                                type="button"
+                                disabled={savingMaintSchedule}
+                                onClick={saveMaintenanceScheduleConfig}
+                                className={`px-2.5 py-1 rounded-lg font-bold text-[11px] disabled:opacity-50 ${skin.accentBtn}`}
+                              >
+                                {savingMaintSchedule ? 'Saving...' : '💾 Save Schedule'}
+                              </button>
+                            </div>
+                          )
+                        }
+                      />
+                      {!settingsLayout.maintenance?.collapsed && (
+                        <div className="overflow-auto border border-slate-800 rounded-xl">
+                          <table className="w-full text-left text-xs whitespace-nowrap">
+                            <thead className="bg-slate-950 text-slate-400">
+                              <tr>
+                                <th className="p-2">Enabled</th>
+                                <th className="p-2">Maintenance Task</th>
+                                <th className="p-2">Interval</th>
+                                <th className="p-2">Time (24h)</th>
+                                <th className="p-2">Last Run</th>
+                                <th className="p-2">Status</th>
+                                <th className="p-2">Action</th>
+                              </tr>
+                            </thead>
+                            <tbody className="divide-y divide-slate-800">
+                              {Object.values((maintenanceSchedule && maintenanceSchedule.tasks) || {}).map((t) => {
+                                const st = String(t.last_status || 'idle').toLowerCase();
+                                const stCls = st === 'ok'
+                                  ? 'bg-emerald-950 text-emerald-300 border-emerald-700'
+                                  : st === 'deferred'
+                                  ? 'bg-amber-950 text-amber-300 border-amber-700'
+                                  : st === 'error'
+                                  ? 'bg-rose-950 text-rose-300 border-rose-700'
+                                  : 'bg-slate-900 text-slate-400 border-slate-700';
+                                return (
+                                  <tr key={t.task_id}>
+                                    <td className="p-2">
+                                      <input
+                                        type="checkbox"
+                                        checked={!!t.enabled}
+                                        onChange={(e) => {
+                                          const checked = e.target.checked;
+                                          setMaintenanceSchedule((prev) => ({
+                                            ...(prev || {}),
+                                            tasks: {
+                                              ...((prev && prev.tasks) || {}),
+                                              [t.task_id]: { ...t, enabled: checked },
+                                            },
+                                          }));
+                                        }}
+                                      />
+                                    </td>
+                                    <td className="p-2 max-w-[340px]">
+                                      <div className="font-bold text-slate-100 truncate">{t.label}</div>
+                                      <div className="text-[10px] text-slate-400 truncate" title={t.last_message || t.description}>
+                                        {t.last_message || t.description}
+                                      </div>
+                                    </td>
+                                    <td className="p-2">
+                                      <select
+                                        value={t.cron_or_interval || 'daily'}
+                                        onChange={(e) => {
+                                          const val = e.target.value;
+                                          setMaintenanceSchedule((prev) => ({
+                                            ...(prev || {}),
+                                            tasks: {
+                                              ...((prev && prev.tasks) || {}),
+                                              [t.task_id]: { ...t, cron_or_interval: val },
+                                            },
+                                          }));
+                                        }}
+                                        className="bg-slate-950 border border-slate-700 rounded-lg px-2 py-1 text-xs"
+                                      >
+                                        <option value="daily">Daily</option>
+                                        <option value="every_12h">Every 12h</option>
+                                        <option value="every_6h">Every 6h</option>
+                                        <option value="hourly">Hourly</option>
+                                        <option value="weekly">Weekly</option>
+                                      </select>
+                                    </td>
+                                    <td className="p-2">
+                                      <input
+                                        type="time"
+                                        value={t.time_of_day || '03:00'}
+                                        onChange={(e) => {
+                                          const val = e.target.value;
+                                          setMaintenanceSchedule((prev) => ({
+                                            ...(prev || {}),
+                                            tasks: {
+                                              ...((prev && prev.tasks) || {}),
+                                              [t.task_id]: { ...t, time_of_day: val },
+                                            },
+                                          }));
+                                        }}
+                                        className="bg-slate-950 border border-slate-700 rounded-lg px-2 py-1 font-mono text-xs"
+                                      />
+                                    </td>
+                                    <td className="p-2 font-mono text-[11px] text-slate-300">{t.last_run || 'Never'}</td>
+                                    <td className="p-2">
+                                      <span className={`px-2 py-0.5 rounded-full border text-[10px] font-bold uppercase ${stCls}`}>
+                                        {st}{t.deferred_count > 0 ? ` (${t.deferred_count})` : ''}
+                                      </span>
+                                    </td>
+                                    <td className="p-2">
+                                      <button
+                                        type="button"
+                                        disabled={runningMaintTask === t.task_id}
+                                        onClick={() => triggerMaintenanceRunNow(t.task_id)}
+                                        className="px-2.5 py-1 rounded-lg bg-emerald-950 hover:bg-emerald-800 border border-emerald-700 text-emerald-200 text-[11px] font-bold disabled:opacity-40"
+                                      >
+                                        {runningMaintTask === t.task_id ? '⏳ Running...' : '▶️ Run Now'}
+                                      </button>
+                                    </td>
+                                  </tr>
+                                );
+                              })}
+                            </tbody>
+                          </table>
+                        </div>
+                      )}
+                    </div>
+                      </div>
+                    )}
+
+                    {/* PATHS & STORAGE CATEGORY */}
+                    {settingsCategory === 'paths_storage' && (
+                    <div className={`${skin.cardBg} border ${skin.border} rounded-2xl p-4 space-y-3 transition-all duration-200`}>
+                      <ModHeader modKey="storage" icon="💾" title="Storage Architecture & Utilities" subtitle="Active 3-drive Hub layout & quick tools" accentCls="text-emerald-300" />
+                      {!settingsLayout.storage?.collapsed && (
+                        <div className="space-y-3">
+                          <div className="space-y-2 text-xs bg-slate-950 p-3 rounded-xl border border-slate-800 font-mono">
+                            <div><span className="text-slate-400">Hub &amp; Data Root (C:):</span><div className="text-emerald-300 truncate">{STORAGE_ROOT}</div></div>
+                            <div><span className="text-slate-400">Card Media Library (D:):</span><div className="text-sky-300 truncate">{SET_LIBRARY_ROOT}</div></div>
+                            <div><span className="text-slate-400">Cold Archive Vault (F:):</span><div className="text-amber-300 truncate">F:\Tabulas Archive</div></div>
+                          </div>
+                          <div className="grid grid-cols-2 gap-2">
+                            <button onClick={openLogsFolder} className="py-1.5 px-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs font-semibold text-sky-300">📂 Open Logs Folder</button>
+                            <button onClick={openLogsViewerModal} className="py-1.5 px-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-cyan-700/70 text-xs font-semibold text-cyan-300">📄 View / Download Logs</button>
+                            <button onClick={() => openHiddenPage('notification_history')} className="col-span-2 py-1.5 px-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs font-semibold text-slate-200">🔔 Notification Log</button>
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                    )}
+
+                    {/* MODULE 4B: SCANNER & VISION CATEGORY */}
+                    {settingsCategory === 'scanner_vision' && (
+                    <div className={`${skin.cardBg} border border-cyan-500/35 rounded-2xl p-4 space-y-3 transition-all duration-200`}>
                       <ModHeader
                         modKey="hardware"
                         icon="⚡"
@@ -41375,9 +42523,14 @@ function App() {
                         );
                       })()}
                     </div>
+                    )}
 
+                    {/* API KEYS & VAULT CATEGORY */}
+                    {settingsCategory === 'api_keys_vault' && (
+                      <div className="space-y-4">
+                        <PrivateApiVaultPanel skin={skin} pushNotification={pushNotification} />
                     {/* OPTIONAL PSA PUBLIC API TOKEN FOR GRADED CERT LOOKUPS */}
-                    <div className={`lg:col-span-12 ${skin.cardBg} border border-amber-500/35 rounded-2xl p-4 space-y-2.5`}>
+                    <div className={`${skin.cardBg} border border-amber-500/35 rounded-2xl p-4 space-y-2.5`}>
                       <div className="flex flex-wrap items-center justify-between gap-2">
                         <div>
                           <div className="text-sm font-bold text-amber-300 flex items-center gap-2">
@@ -41426,13 +42579,9 @@ function App() {
                         </button>
                       </div>
                     </div>
-
-                    {/* v0.29 PRIVATE API VAULT & STOREFRONT PRICING POLICY */}
-                    <PrivateApiVaultPanel skin={skin} pushNotification={pushNotification} />
-                    <StorefrontPricingPolicyStudioCard skin={skin} pushNotification={pushNotification} />
-
-                    {/* COMP & VALUE SOURCES MANAGER */}
-                    <CompSourcesSettingsPanel skin={skin} pushNotification={pushNotification} />
+                      </div>
+                    )}
+                    </div>
                   </div>
                 </div>
               );
@@ -41679,7 +42828,7 @@ function App() {
                   icon: '🤖',
                   title: 'Check CardSightAI Configuration',
                   impact: 'readonly',
-                  summary: 'Verifies whether CARDSIGHT_API_KEY is present in the environment without making any external network call.',
+                  summary: 'Verifies whether CARDSIGHT_API_KEY is configured in the DPAPI Private Key Vault or environment without making any external network call.',
                   whenToUse: 'Before enabling Tier-5 CardSightAI fallback during scan ingestion.',
                   actionLabel: '🤖 Check CardSightAI',
                   btnCls: 'bg-slate-800 hover:bg-slate-700 border-slate-700 text-emerald-300',
@@ -41701,7 +42850,7 @@ function App() {
                   icon: '📂',
                   title: 'Open Logs Folder in Explorer',
                   impact: 'readonly',
-                  summary: `Opens ${STORAGE_ROOT}\\Logs\\Logs\\ directly in Windows File Explorer.`,
+                  summary: `Opens ${STORAGE_ROOT}\\Logs\\ directly in Windows File Explorer.`,
                   whenToUse: 'When you want to browse or archive raw log directories directly on disk.',
                   actionLabel: '📂 Open Logs Folder',
                   btnCls: 'bg-slate-800 hover:bg-slate-700 border-slate-700 text-sky-300',
@@ -41765,8 +42914,99 @@ function App() {
                     </div>
                   )}
 
-                  {/* SECTION 0: PRIVATE API VAULT & MOBILE ACCESS */}
-                  <PrivateApiVaultPanel skin={skin} pushNotification={pushNotification} />
+                  {/* SECTION 0: SANDBOX MODE ISOLATION TOGGLE */}
+                  <div
+                    data-testid="devtools-sandbox-card"
+                    className={`${skin.cardBg} border ${isSandboxActive ? 'border-amber-500/80' : 'border-sky-500/40'} rounded-2xl p-4 space-y-3 shrink-0`}
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-3">
+                      <div className="space-y-0.5 min-w-0">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <h3 className="text-xs font-extrabold text-amber-300 uppercase tracking-wide">
+                            🧪 Sandbox Mode (Isolated Data &amp; Mocked Marketplace Writes)
+                          </h3>
+                          <span className={`px-2 py-0.5 rounded-full border text-[10px] font-bold font-mono ${isSandboxActive ? 'bg-amber-950/90 border-amber-500 text-amber-200' : 'bg-slate-900 border-slate-700 text-slate-300'}`}>
+                            Running: {String(sandboxStatus?.app_mode || 'prod').toUpperCase()}
+                          </span>
+                          {sandboxStatus?.restart_required && (
+                            <span className="px-2 py-0.5 rounded-full border border-amber-400 bg-amber-950/95 text-amber-200 text-[10px] font-bold">
+                              ⚠️ Restart Required ({String(sandboxStatus?.desired_app_mode || 'sandbox').toUpperCase()})
+                            </span>
+                          )}
+                        </div>
+                        <p className="text-[11px] text-slate-300">
+                          Routes data paths to <span className="font-mono text-sky-300">{sandboxStatus?.sandbox_root || `${STORAGE_ROOT}\\Sandbox_Data`}</span> and logs external marketplace writes locally instead of hitting live stores.
+                          {sandboxStatus?.seeded ? ' (Seeded)' : ''}
+                          {sandboxStatus?.prod_job_running ? ' • Production worker job currently running' : ''}
+                        </p>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-2 shrink-0">
+                        <button
+                          type="button"
+                          onClick={fetchSandboxStatus}
+                          className="px-2.5 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs font-semibold text-sky-300"
+                        >
+                          🔄 Refresh
+                        </button>
+                        {(() => {
+                          const desiredIsSandbox = String(sandboxStatus?.desired_app_mode || sandboxStatus?.app_mode || 'prod').toLowerCase() === 'sandbox';
+                          return (
+                            <button
+                              type="button"
+                              data-testid="sandbox-toggle-btn"
+                              disabled={sandboxToggleBusy}
+                              onClick={() => handleToggleSandbox(!desiredIsSandbox, false)}
+                              className={`px-3.5 py-1.5 rounded-xl font-extrabold text-xs border shadow transition disabled:opacity-50 ${
+                                desiredIsSandbox
+                                  ? 'bg-emerald-700 hover:bg-emerald-600 border-emerald-500 text-white'
+                                  : 'bg-amber-600 hover:bg-amber-500 border-amber-400 text-slate-950'
+                              }`}
+                            >
+                              {sandboxToggleBusy
+                                ? '⏳ Updating...'
+                                : desiredIsSandbox
+                                  ? '🟢 Switch Back to Production Mode'
+                                  : '🧪 Enable Sandbox Mode'}
+                            </button>
+                          );
+                        })()}
+                        {sandboxStatus?.restart_required && (
+                          <button
+                            type="button"
+                            onClick={(e) => handleRestartApp(e)}
+                            disabled={isRestartingApp}
+                            className="px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white text-xs font-extrabold shadow"
+                          >
+                            {isRestartingApp ? '⏳ Restarting...' : '🔄 Restart App'}
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                    {sandboxConfirmPending && (
+                      <div className="p-3 rounded-xl bg-amber-950/90 border border-amber-500/80 flex flex-wrap items-center justify-between gap-2 text-xs">
+                        <span className="text-amber-100 font-bold">
+                          ⚠️ {sandboxConfirmPending.message}
+                        </span>
+                        <div className="flex items-center gap-2 shrink-0">
+                          <button
+                            type="button"
+                            disabled={sandboxToggleBusy}
+                            onClick={() => handleToggleSandbox(sandboxConfirmPending.enabled, true)}
+                            className="px-3 py-1 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 font-extrabold text-xs"
+                          >
+                            Confirm Mode Switch
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setSandboxConfirmPending(null)}
+                            className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-semibold"
+                          >
+                            Cancel
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                  </div>
 
                   {/* SECTION 1: INVENTORY INTEGRITY AUDIT */}
                   <DevToolsInventoryAuditPanel
@@ -43128,6 +44368,7 @@ function App() {
           )}
         </div>
       </div>
+      </div>
 
       {showLogsModal && (
         <div
@@ -43142,7 +44383,7 @@ function App() {
               <div className="min-w-0">
                 <div className="text-sm font-extrabold text-cyan-200">📄 In-App Log Viewer &amp; Downloader</div>
                 <div className="text-[11px] font-mono text-slate-400 truncate">
-                  {logsDirPath || `${STORAGE_ROOT}\\Logs\\Logs`} • {logFilesList.length} recent file(s)
+                  {logsDirPath || `${STORAGE_ROOT}\\Logs`} • {logFilesList.length} recent file(s)
                 </div>
               </div>
               <div className="flex items-center gap-2">
@@ -43730,6 +44971,314 @@ function App() {
         skin={skin}
         pushNotification={pushNotification}
       />
+
+      {showHealthModal && (
+        <div
+          data-testid="health-diagnostics-modal"
+          className="fixed inset-0 z-[100060] bg-black/75 backdrop-blur-sm flex items-center justify-center p-4"
+          onClick={() => setShowHealthModal(false)}
+        >
+          <div
+            className={`w-full max-w-4xl max-h-[86vh] ${skin.cardBg} border border-slate-700 rounded-2xl shadow-2xl flex flex-col overflow-hidden`}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className={`px-4 py-3 border-b ${skin.border} flex flex-wrap items-center justify-between gap-2 shrink-0`}>
+              <div className="flex items-center gap-2.5 min-w-0">
+                <span
+                  className={`w-3 h-3 rounded-full shrink-0 ${
+                    healthOverall === 'red' ? 'bg-rose-500 animate-pulse' : healthOverall === 'yellow' ? 'bg-amber-400' : 'bg-emerald-400'
+                  }`}
+                />
+                <div className="min-w-0">
+                  <div className="text-sm font-extrabold text-white">🩺 System Health Diagnostics</div>
+                  <div className="text-[11px] font-mono text-slate-400 truncate">
+                    Mode: {String(healthReport?.app_mode || sandboxStatus?.app_mode || 'prod').toUpperCase()}
+                    {healthReport?.generated_at ? ` • Checked: ${healthReport.generated_at}` : ''}
+                    {` • ${healthSummary.green || 0} Green / ${healthSummary.yellow || 0} Warn / ${healthSummary.red || 0} Red / ${healthSummary.disabled || 0} Disabled`}
+                  </div>
+                </div>
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  disabled={healthLoading}
+                  onClick={() => fetchHealthFull(true)}
+                  className="px-3 py-1.5 rounded-xl bg-sky-700 hover:bg-sky-600 disabled:opacity-50 text-white text-xs font-bold"
+                >
+                  {healthLoading ? '⏳ Refreshing...' : '🔄 Refresh (?force=1)'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setShowHealthModal(false)}
+                  className="px-2.5 py-1.5 rounded-xl bg-slate-800 hover:bg-rose-900 border border-slate-700 text-slate-200 text-xs font-bold"
+                >
+                  ✖
+                </button>
+              </div>
+            </div>
+            <div className="flex-1 min-h-0 overflow-y-auto p-4 space-y-4">
+              {!healthReport && healthLoading && (
+                <div className="py-12 text-center text-xs text-slate-400">Running system health diagnostics...</div>
+              )}
+              {healthReport && (() => {
+                const catMeta = {
+                  apis_vault: { title: 'APIs & Private Vault', icon: '🔐' },
+                  storage_data: { title: 'Storage & Data Files', icon: '💾' },
+                  models_indexes: { title: 'AI Models & Indexes', icon: '🧬' },
+                  network_system: { title: 'Network & System', icon: '🌐' },
+                };
+                const orderedCats = Array.isArray(healthReport.categories) && healthReport.categories.length > 0
+                  ? healthReport.categories
+                  : ['apis_vault', 'storage_data', 'models_indexes', 'network_system'];
+                const allChecks = Array.isArray(healthReport.checks) ? healthReport.checks : [];
+                return orderedCats.map((catId) => {
+                  const checksInCat = allChecks.filter((c) => c && c.category === catId);
+                  if (checksInCat.length === 0) return null;
+                  const meta = catMeta[catId] || { title: catId, icon: '⚙️' };
+                  return (
+                    <div key={catId} className="rounded-xl bg-slate-950/85 border border-slate-800 overflow-hidden">
+                      <div className="px-3.5 py-2 bg-slate-900/90 border-b border-slate-800 flex items-center justify-between text-xs font-extrabold text-slate-200">
+                        <span>{meta.icon} {meta.title}</span>
+                        <span className="font-mono text-[10px] text-slate-400">{checksInCat.length} check(s)</span>
+                      </div>
+                      <div className="divide-y divide-slate-800/80">
+                        {checksInCat.map((chk) => {
+                          const st = String(chk.status || 'yellow').toLowerCase();
+                          const dotCls = st === 'green'
+                            ? 'bg-emerald-400'
+                            : st === 'red'
+                              ? 'bg-rose-500'
+                              : st === 'disabled'
+                                ? 'bg-slate-600'
+                                : 'bg-amber-400';
+                          const isFixBusy = Boolean(healthFixBusy[chk.id]);
+                          const fb = healthFixFeedback[chk.id];
+                          return (
+                            <div key={chk.id} className="px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+                              <div className="flex items-start gap-2.5 min-w-0 flex-1">
+                                <span className={`w-2.5 h-2.5 rounded-full mt-1 shrink-0 ${dotCls}`} />
+                                <div className="min-w-0 flex-1">
+                                  <div className="flex flex-wrap items-center gap-2">
+                                    <span className="font-bold text-white">{chk.name || chk.id}</span>
+                                    <span className="font-mono text-[10px] text-slate-500">{chk.id}</span>
+                                    {chk.latency_ms != null && (
+                                      <span className="font-mono text-[10px] px-1.5 py-0.5 rounded bg-slate-900 border border-slate-800 text-sky-300">
+                                        {chk.latency_ms} ms
+                                      </span>
+                                    )}
+                                  </div>
+                                  <div className="text-[11px] text-slate-300 break-words mt-0.5">{chk.message}</div>
+                                  {fb && (
+                                    <div className={`text-[10.5px] font-mono mt-0.5 ${fb.ok ? 'text-emerald-300' : 'text-rose-300'}`}>
+                                      {fb.ok ? '✓' : '⚠'} {fb.message}
+                                    </div>
+                                  )}
+                                </div>
+                              </div>
+                              {chk.fixable && (
+                                <button
+                                  type="button"
+                                  disabled={isFixBusy}
+                                  onClick={() => handleHealthFix(chk.id)}
+                                  className="px-3 py-1 rounded-xl bg-emerald-700 hover:bg-emerald-600 disabled:opacity-50 text-white text-[11px] font-bold flex items-center gap-1.5 shrink-0 shadow"
+                                >
+                                  {isFixBusy && <span className="inline-block w-3 h-3 border-2 border-white border-t-transparent rounded-full animate-spin" />}
+                                  <span>{isFixBusy ? 'Fixing...' : (chk.fix_label || '1-Click Fix')}</span>
+                                </button>
+                              )}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  );
+                });
+              })()}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {potentialMatchesTarget && (
+        <div
+          data-testid="potential-matches-modal"
+          className="fixed inset-0 z-[100065] bg-black/80 backdrop-blur-sm flex items-center justify-center p-4"
+          onClick={() => !potentialMatchesApplying && setPotentialMatchesTarget(null)}
+        >
+          <div
+            className={`w-full max-w-4xl max-h-[88vh] ${skin.cardBg} border border-sky-500/45 rounded-2xl shadow-2xl flex flex-col overflow-hidden`}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className={`px-4 py-3 border-b ${skin.border} flex flex-wrap items-center justify-between gap-2 shrink-0`}>
+              <div className="min-w-0">
+                <div className="text-sm font-extrabold text-white">
+                  🎯 Potential Matches — SKU <span className="font-mono text-sky-300">{potentialMatchesTarget.sku}</span>
+                </div>
+                <div className="text-[11px] text-slate-400 truncate">
+                  Batch: <span className="font-mono text-slate-200">{potentialMatchesTarget.batch}</span>
+                  {potentialMatchesData?.stack_size > 1 ? ` • Stack ×${potentialMatchesData.stack_size}` : ''}
+                  {potentialMatchesData?.pre_cluster_id ? ` • Pre-Cluster ${potentialMatchesData.pre_cluster_id}` : ''}
+                </div>
+              </div>
+              <button
+                type="button"
+                disabled={potentialMatchesApplying}
+                onClick={() => setPotentialMatchesTarget(null)}
+                className="px-2.5 py-1 rounded-xl bg-slate-800 hover:bg-rose-900 border border-slate-700 text-slate-200 text-xs font-bold"
+              >
+                ✖
+              </button>
+            </div>
+
+            <div className="flex-1 min-h-0 overflow-y-auto p-4 space-y-3">
+              {potentialMatchesLoading ? (
+                <div className="py-12 text-center text-xs text-slate-400">Loading top candidate matches...</div>
+              ) : (
+                <>
+                  {potentialMatchesData?.active && (
+                    <div className="p-3 rounded-xl bg-slate-950/90 border border-emerald-500/40 flex flex-wrap items-center justify-between gap-2 text-xs">
+                      <div className="min-w-0">
+                        <span className="px-2 py-0.5 rounded bg-emerald-950 border border-emerald-600/70 text-emerald-300 text-[10px] font-bold mr-2">
+                          #1 Active Match
+                        </span>
+                        <span className="font-bold text-white">
+                          {potentialMatchesData.active.set_name} • {potentialMatchesData.active.subset_parallel || 'Base'} #{potentialMatchesData.active.card_number} — {potentialMatchesData.active.player}
+                        </span>
+                      </div>
+                      <span className="font-mono text-emerald-300 font-bold">
+                        {(safeNum(potentialMatchesData.active.confidence_score, 0) * 100).toFixed(1)}%
+                      </span>
+                    </div>
+                  )}
+
+                  {Array.isArray(potentialMatchesData?.candidates) && potentialMatchesData.candidates.length > 0 ? (
+                    <div
+                      data-testid="potential-matches-grid"
+                      className="grid grid-cols-1 sm:grid-cols-2 gap-3"
+                    >
+                      {potentialMatchesData.candidates.slice(0, 4).map((cand) => {
+                        const rankNum = Number(cand.rank);
+                        const isSelected = Number(potentialMatchesSelectedRank) === rankNum;
+                        const thumbUrl = cand.front_image_url ? toAbsoluteHubUrl(cand.front_image_url) : '';
+                        const confPct = (safeNum(cand.confidence_score, 0) * 100).toFixed(1);
+                        return (
+                          <label
+                            key={rankNum}
+                            className={`p-3 rounded-xl border cursor-pointer transition flex gap-3 items-start ${
+                              isSelected
+                                ? 'bg-sky-950/75 border-sky-400 ring-2 ring-sky-400/50 shadow-lg'
+                                : 'bg-slate-950/90 border-slate-800 hover:border-slate-600'
+                            }`}
+                          >
+                            <input
+                              type="radio"
+                              name="potential_match_rank"
+                              value={rankNum}
+                              checked={isSelected}
+                              onChange={() => setPotentialMatchesSelectedRank(rankNum)}
+                              className="mt-1 accent-sky-400 shrink-0"
+                            />
+                            <div className="w-20 h-28 rounded-lg bg-slate-900 border border-slate-700 overflow-hidden shrink-0 flex items-center justify-center">
+                              {thumbUrl ? (
+                                <img
+                                  src={thumbUrl}
+                                  alt={`${cand.subset_parallel || 'Base'} #${cand.card_number || ''}`}
+                                  className="w-full h-full object-contain"
+                                />
+                              ) : (
+                                <span className="text-[10px] text-slate-500 text-center px-1">No Preview</span>
+                              )}
+                            </div>
+                            <div className="min-w-0 flex-1 space-y-1 text-xs">
+                              <div className="flex flex-wrap items-center justify-between gap-1">
+                                <span className="font-mono font-extrabold text-sky-300">Candidate #{rankNum}</span>
+                                <span className="font-mono font-bold text-emerald-300">{confPct}%</span>
+                              </div>
+                              <div className="flex flex-wrap items-center gap-1">
+                                <span className="px-2 py-0.5 rounded bg-indigo-950 border border-indigo-500/70 text-indigo-200 text-[10.5px] font-bold">
+                                  {cand.subset_parallel || 'Base'}
+                                </span>
+                                {Boolean(cand.pre_cluster_hint) && (
+                                  <span className="px-1.5 py-0.5 rounded bg-amber-950/90 border border-amber-500/70 text-amber-200 text-[10px] font-bold">
+                                    ✨ Pre-Cluster Match
+                                  </span>
+                                )}
+                              </div>
+                              <div className="font-bold text-white truncate">
+                                #{String(cand.card_number || '').replace(/^#/, '')} • {cand.player || 'Unknown Player'}
+                              </div>
+                              <div className="text-[11px] text-slate-400 truncate" title={cand.set_name}>
+                                {cand.set_name}
+                              </div>
+                            </div>
+                          </label>
+                        );
+                      })}
+                    </div>
+                  ) : (
+                    <div className="p-8 rounded-xl bg-slate-950 border border-slate-800 text-center text-xs text-slate-400">
+                      No alternative #2–#5 candidates recorded for this card yet.
+                    </div>
+                  )}
+                </>
+              )}
+            </div>
+
+            <div className={`px-4 py-3 border-t ${skin.border} bg-slate-950/90 flex flex-wrap items-center justify-between gap-3 shrink-0`}>
+              <div className="flex flex-wrap items-center gap-3 text-xs">
+                {Number(potentialMatchesData?.stack_size || 1) > 1 ? (
+                  <div className="flex items-center gap-2">
+                    <span className="text-slate-400 font-semibold">Scope:</span>
+                    <label className={`px-2.5 py-1 rounded-lg border cursor-pointer font-bold text-[11px] ${potentialMatchesScope === 'single' ? 'bg-sky-900/80 border-sky-400 text-white' : 'bg-slate-900 border-slate-700 text-slate-300'}`}>
+                      <input
+                        type="radio"
+                        name="potential_match_scope"
+                        value="single"
+                        checked={potentialMatchesScope === 'single'}
+                        onChange={() => setPotentialMatchesScope('single')}
+                        className="mr-1.5 accent-sky-400"
+                      />
+                      Single Card
+                    </label>
+                    <label className={`px-2.5 py-1 rounded-lg border cursor-pointer font-bold text-[11px] ${potentialMatchesScope === 'stack' ? 'bg-indigo-900/80 border-indigo-400 text-white' : 'bg-slate-900 border-slate-700 text-slate-300'}`}>
+                      <input
+                        type="radio"
+                        name="potential_match_scope"
+                        value="stack"
+                        checked={potentialMatchesScope === 'stack'}
+                        onChange={() => setPotentialMatchesScope('stack')}
+                        className="mr-1.5 accent-indigo-400"
+                      />
+                      Apply to Stack (×{potentialMatchesData.stack_size})
+                    </label>
+                  </div>
+                ) : (
+                  <span className="text-[11px] text-slate-400">Applies selected candidate to this card (Ctrl+Z to undo).</span>
+                )}
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  disabled={potentialMatchesApplying}
+                  onClick={() => setPotentialMatchesTarget(null)}
+                  className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-semibold"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  data-testid="potential-matches-apply-btn"
+                  disabled={!potentialMatchesSelectedRank || potentialMatchesApplying || potentialMatchesLoading}
+                  onClick={applyPotentialMatchSelection}
+                  className={`px-4 py-1.5 rounded-xl font-bold text-xs shadow disabled:opacity-45 ${skin.accentBtn}`}
+                >
+                  {potentialMatchesApplying ? '⏳ Applying...' : '✅ Apply'}
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
 
       {showSplitterStudio && pendingSplitterReviews.length > 0 && (
         <MultiCardSplitterReviewStudio

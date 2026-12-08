@@ -2274,3 +2274,210 @@ def consolidate_post_stage2_copy_stacks(
     res["merged_member_skus"] = list(res.get("newly_merged_member_skus") or [])
     res["total_rows"] = int(res.get("total_cards") or 0)
     return res
+
+
+# ==============================================================================
+# v0.29.0-beta.9 GUIDED REVIEW: IDENTITY KEYS, FRONT PRE-SWEEP CLUSTERING &
+# POST-APPLY STACK VISUAL RE-VALIDATION
+# ==============================================================================
+PRE_CLUSTER_MIN_COSINE = 0.94
+STACK_VERIFY_MIN_EMBED_SIM_VS_TEMPLATE = 0.80
+STACK_VERIFY_MIN_EMBED_SIM_VS_PEER = 0.88
+STACK_VERIFY_MAX_BORDER_NORM_DELTA = 1.0
+
+_GUIDED_EMBED_MEM_CACHE: dict[tuple[str, int, str], np.ndarray] = {}
+
+
+def stack_identity_key(row: Optional[dict[str, Any]]) -> tuple[str, str, str, str]:
+    """
+    Canonical `(set_key, subset_key, card_number, player_norm)` identity used to compare a card's
+    identity with its Copy Stack consensus and to find an existing matching stack to merge into.
+    """
+    r = row if isinstance(row, dict) else {}
+    set_n = normalize_set_name(str(r.get("Set") or ""))
+    return (
+        canonical_set_key(set_n),
+        canonical_subset_key(str(r.get("Subset_Parallel") or "Base"), set_n),
+        canonical_stack_card_number(r.get("Card_Number")),
+        norm(str(r.get("Player") or "")),
+    )
+
+
+def cluster_front_embeddings(
+    vectors: Sequence[Optional[np.ndarray]],
+    *,
+    min_cosine: float = PRE_CLUSTER_MIN_COSINE,
+    id_prefix: str = "pc",
+) -> tuple[list[Optional[str]], int]:
+    """
+    Greedy single-pass leader clustering on L2-normalized front embeddings (scan order preserved —
+    clustering NEVER reorders inputs). An item joins the first existing cluster whose centroid
+    cosine >= `min_cosine`; otherwise it opens a new cluster. Returns `(pre_cluster_ids, k)` where
+    `k` is the number of multi-member (tentative) clusters; singletons get `None`.
+    """
+    n = len(vectors)
+    assign: list[int] = [-1] * n
+    centroids: list[np.ndarray] = []
+    sums: list[np.ndarray] = []
+    counts: list[int] = []
+    dim: Optional[int] = None
+    for i, v in enumerate(vectors):
+        if v is None:
+            continue
+        vec = np.asarray(v, dtype=np.float32).ravel()
+        if dim is None:
+            dim = int(vec.shape[0])
+        if vec.shape[0] != dim:
+            continue
+        nv = float(np.linalg.norm(vec))
+        if nv <= 1e-8 or not np.isfinite(nv):
+            continue
+        vec = vec / nv
+        best_c, best_s = -1, -2.0
+        if centroids:
+            sims = np.stack(centroids) @ vec
+            best_c = int(np.argmax(sims))
+            best_s = float(sims[best_c])
+        if best_c >= 0 and best_s >= float(min_cosine):
+            assign[i] = best_c
+            sums[best_c] = sums[best_c] + vec
+            counts[best_c] += 1
+            cn = float(np.linalg.norm(sums[best_c]))
+            centroids[best_c] = sums[best_c] / (cn if cn > 1e-8 else 1.0)
+        else:
+            assign[i] = len(centroids)
+            centroids.append(vec.copy())
+            sums.append(vec.copy())
+            counts.append(1)
+
+    out: list[Optional[str]] = [None] * n
+    multi = [ci for ci, c in enumerate(counts) if c >= 2]
+    label_map = {ci: f"{id_prefix}{k + 1:03d}" for k, ci in enumerate(multi)}
+    for i, ci in enumerate(assign):
+        if ci in label_map:
+            out[i] = label_map[ci]
+    return out, len(multi)
+
+
+def _guided_front_source_path(batch_dir: Path, row: dict[str, Any], meta: dict[str, Any]) -> Optional[Path]:
+    sku_s = str(row.get("SKU") or meta.get("sku") or "").strip()
+    for rel_k in (
+        str(meta.get("preview_f_path") or "").strip(),
+        f"_previews/{sku_s}_F.webp" if sku_s else "",
+        f"_previews/{sku_s}_F.jpg" if sku_s else "",
+        str(row.get("Front_File") or "").strip(),
+        str(meta.get("deferred_front_file") or "").strip(),
+    ):
+        if rel_k:
+            p = Path(rel_k) if Path(rel_k).is_absolute() else (Path(batch_dir) / rel_k)
+            if p.is_file():
+                return p
+    raw_fp = str(meta.get("raw_front_path") or "").strip()
+    if raw_fp and Path(raw_fp).is_file():
+        return Path(raw_fp)
+    return None
+
+
+def _border_norm_delta(ref_st: Optional[dict[str, float]], mem_st: Optional[dict[str, float]]) -> Optional[float]:
+    """Normalized border/foil HSV+LAB delta (1.0 == at the restack guard limit)."""
+    if not ref_st or not mem_st:
+        return None
+    try:
+        d_chroma = abs(float(ref_st["med_chroma"]) - float(mem_st["med_chroma"])) / RESTACK_MAX_DELTA_MED_CHROMA
+        d_v = abs(float(ref_st["med_v"]) - float(mem_st["med_v"])) / RESTACK_MAX_DELTA_MED_V
+        d_ab = float(
+            np.hypot(
+                float(ref_st.get("lab_a", 128.0)) - float(mem_st.get("lab_a", 128.0)),
+                float(ref_st.get("lab_b", 128.0)) - float(mem_st.get("lab_b", 128.0)),
+            )
+        ) / RESTACK_MAX_DELTA_LAB_AB
+        return round(float(max(d_chroma, d_v, d_ab)), 4)
+    except Exception:
+        return None
+
+
+def _embed_paths_cached(paths: list[Path], embed_fn: Optional[Callable] = None) -> tuple[list[Optional[np.ndarray]], str]:
+    """Embeds image paths with a `(path, mtime, backend)` RAM cache; uses one backend for all inputs."""
+    if embed_fn is None:
+        from Core.neural_vision import embed_front_images_fast as embed_fn  # type: ignore[no-redef]
+    keys: list[tuple[str, int]] = []
+    for p in paths:
+        try:
+            keys.append((os.path.normcase(str(Path(p).resolve())), int(Path(p).stat().st_mtime_ns)))
+        except OSError:
+            keys.append((str(p), 0))
+    for backend_try in ("dinov2", "phash"):
+        hits = [_GUIDED_EMBED_MEM_CACHE.get((k[0], k[1], backend_try)) for k in keys]
+        if hits and all(h is not None for h in hits):
+            return list(hits), backend_try
+    vecs, backend = embed_fn([str(p) for p in paths])
+    if len(_GUIDED_EMBED_MEM_CACHE) > 4096:
+        _GUIDED_EMBED_MEM_CACHE.clear()
+    for k, v in zip(keys, vecs):
+        if v is not None:
+            _GUIDED_EMBED_MEM_CACHE[(k[0], k[1], str(backend))] = np.asarray(v, dtype=np.float32)
+    return list(vecs), str(backend)
+
+
+def verify_stack_members_against_reference(
+    batch_dir: Path | str,
+    members: Sequence[tuple[dict[str, Any], dict[str, Any]]],
+    *,
+    reference_path: Optional[Path | str] = None,
+    reference_is_template: bool = True,
+    embed_fn: Optional[Callable] = None,
+    min_similarity: Optional[float] = None,
+    max_border_delta: float = STACK_VERIFY_MAX_BORDER_NORM_DELTA,
+) -> list[dict[str, Any]]:
+    """
+    Fast visual verification of Copy Stack members vs a new parallel reference front:
+      - Front embedding cosine (DINOv2 when available, perceptual-hash fallback; RAM-cached).
+      - Inner-border/foil HSV + LAB guard delta (`_extract_fast_border_finish_guard_stats`, cached).
+    Returns `[{sku, similarity, border_delta, stack_discrepancy}]`; a member is flagged
+    `stack_discrepancy=True` when similarity < threshold OR border delta > `max_border_delta`.
+    Members without a readable front are returned with `similarity=None` and not flagged.
+    Never raises (returns [] on unexpected errors).
+    """
+    b_dir = Path(batch_dir)
+    try:
+        ref_p = Path(reference_path) if reference_path else None
+        if ref_p is None or not ref_p.is_file():
+            return []
+        thr = float(
+            min_similarity
+            if min_similarity is not None
+            else (STACK_VERIFY_MIN_EMBED_SIM_VS_TEMPLATE if reference_is_template else STACK_VERIFY_MIN_EMBED_SIM_VS_PEER)
+        )
+        mem_paths: list[Optional[Path]] = [_guided_front_source_path(b_dir, r, m) for r, m in members]
+        embed_list = [ref_p] + [p for p in mem_paths if p is not None]
+        vecs, _backend = _embed_paths_cached(embed_list, embed_fn=embed_fn)
+        ref_vec = vecs[0] if vecs else None
+        ref_st = _extract_fast_border_finish_guard_stats(b_dir, {"SKU": ""}, {"preview_f_path": str(ref_p)})
+
+        out: list[dict[str, Any]] = []
+        vi = 1
+        for (row, meta), mp in zip(members, mem_paths):
+            sku_s = str(row.get("SKU") or meta.get("sku") or "").strip()
+            if mp is None:
+                out.append({"sku": sku_s, "similarity": None, "border_delta": None, "stack_discrepancy": False})
+                continue
+            mv = vecs[vi] if vi < len(vecs) else None
+            vi += 1
+            sim = _cosine_sim(ref_vec, mv) if (ref_vec is not None and mv is not None) else None
+            try:
+                mem_st = _extract_fast_border_finish_guard_stats(b_dir, row, meta)
+            except Exception:
+                mem_st = None
+            bd = _border_norm_delta(ref_st, mem_st)
+            flagged = bool((sim is not None and sim < thr) or (bd is not None and bd > float(max_border_delta)))
+            out.append(
+                {
+                    "sku": sku_s,
+                    "similarity": round(float(sim), 4) if sim is not None else None,
+                    "border_delta": bd,
+                    "stack_discrepancy": flagged,
+                }
+            )
+        return out
+    except Exception:
+        return []

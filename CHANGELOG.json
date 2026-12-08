@@ -3,6 +3,30 @@
   "product": "Tabulas Card Hub",
   "releases": [
     {
+      "version": "0.29.0-beta.9",
+      "date": "2026-12-07",
+      "title": "Guided Review Top-5 & Stack Undo, Front Pre-Sweep, Unified Health & Live Monitor, Sandbox Mode, eBay Active Pricing & Two-Column Settings",
+      "summary": "Major workflow, operations, pricing, and UI release: adds Top-5 structured candidate persistence, stack re-validation with auto-bump/discrepancy flagging, 1-click Undo (Ctrl+Z), front-only pre-sweep clustering, and the ___Testing batch trap; introduces clean TTY pre-flight launch, unified /api/health/full diagnostics with 1-click fixes, flattened ISO YYYY-MM-DD logging, monotonic Live Monitor pause/resume tracking, runtime Sandbox Mode isolation, and long-path-safe OpenCV I/O; wires eBay Browse API active BIN supply into an active-vs-sold pricing blend with overpriced and scarcity guardrails; and overhauls the React UI with a global top bar, two-column Settings, pruned Debug menu, and 2x2 Potential Matches modal.",
+      "sections": {
+        "Features & Improvements": [
+          "Guided Review Top-5 Matches, Stack Re-Validation, Auto-Bump & 1-Click Undo (Core/batch_processor.py, Core/copy_stacker.py, Core/review_api_helpers.py, Core/undo_memory_routes.py): Persisted structured rank 1-5 match candidates (anchored on TCDB CID / SKU ID), added /api/review/guided/{potential-matches,apply-match,split,undo,undo-stack}, auto-bumping or auto-merging single-card overrides while preserving Scan_Order, fast DINOv2 + HSV/LAB discrepancy verification on apply-to-stack, and bounded atomic per-batch undo snapshots.",
+          "Front-Only Pre-Sweep & ___Testing Batch Trap (Core/batch_processor.py, Core/copy_stacker.py, Core/review_api_helpers.py): Added lightweight batch-init front embedding pre-sweep clustering (cosine >= 0.94 -> pre_cluster_id) without altering scan_order_index, emitting verbose Live Monitor progress and prioritizing pre-cluster siblings; excluded ___Testing batch folders unless debug or sandbox mode is active.",
+          "Unified Health Diagnostics & 1-Click Remediation (Core/health_checks.py, launch_tabulas_hub.py): Added GET /api/health/full (20 categorized checks across APIs & Vault, Storage & Data, Models & Indexes, Network & System with 30s/15m caching) and POST /api/health/fix/{check_id} with master-log auditing and automatic startup stale-temp/pyautogui.lock cleanup.",
+          "Runtime Sandbox Mode, Unified ISO Logs & Long-Path Image I/O (Core/config.py, Core/master_logger.py, Core/safe_image_io.py, cli.py, updater.py, launch_tabulas_hub.py): Added toggleable APP_MODE=sandbox isolation into Sandbox_Data/ with lightweight sample seeding and mocked marketplace writes (/api/sandbox/status, /api/sandbox/toggle); flattened DAILY_LOGS_ROOT to Logs/YYYY-MM-DD with read-only legacy Logs/Logs support; added long_path/imread_safe/imwrite_safe for Windows >240-char paths; cleaned TTY startup output with a fixed-width pre-flight table and Logs/startup.log redirection.",
+          "eBay Browse API & Active-vs-Sold Pricing Blend (Core/market_engine.py, Core/valuation_store.py, Core/pricing_policy.py, Core/valuation_engine.py, Core/secret_vault.py): Wired client-credentials OAuth2 token caching (2h TTL) and Browse API FIXED_PRICE active supply with SQLite valuation_cache (24-72h TTL, 5,000/day quota ledger), outlier trimming (drop bottom 10% / top 15%), Overpriced vs. Live Supply guardrail, Low Supply / Price Maker scarcity premium, and /api/market/active-supply routes."
+        ],
+        "UI & Workflow": [
+          "Global Top Bar & Sandbox Ribbon (App.jsx): Added Top-Left Health Status Light + Diagnostics Modal with 1-Click Fix buttons, Top-Center Live Monitor Pill with Pause/Resume and expandable Verbose Live Log Drawer, persistent Top-Right Settings Gear icon, and high-contrast Sandbox Mode banner.",
+          "Navigation, Two-Column Settings & Debug Menu Prune (App.jsx): Replaced the Settings nav accordion with a single static Settings link, refactored Settings into a two-column category rail + focused panel layout with a pinned Check for Updates button, added the Sandbox Mode toggle in Developer Tools, and pruned duplicate/stale debug controls.",
+          "Guided Review 2x2 Potential Matches Modal, Discrepancy Split & Undo (App.jsx): Added the 2x2 Potential Matches modal (candidates #2-#5 with mutually exclusive radio selection and Single Card vs. Apply to Stack scope), stack_discrepancy badges with 1-click Split/Bump, and a scoped Ctrl+Z Undo button."
+        ],
+        "Bug Fixes": [
+          "Live Monitor Pause/Resume Stall Fix & Atomic State Writes (Core/global_scan_queue.py, Core/job_checkpoints.py, cli.py, launch_tabulas_hub.py): Unified all background tasks under GET /api/jobs/live, preserved monotonic completed/total progress and job_id across pause/resume while clearing stale PAUSED flags, and enforced atomic temp+replace writes on job state JSONs.",
+          "Prototype Store Audit: Verified Cache/Scanner_Prototypes/prototypes_vectors.npz (per-scanner color-calibration bank) and Cache/System/Prototypes/prototypes_active.json (authoritative DINOv2 composite library) are cleanly separated with zero cross-reads."
+        ]
+      }
+    },
+    {
       "version": "0.29.0-beta.8",
       "date": "2026-12-07",
       "title": "Full-System Bug Hunt Hardening: Strict RFC-8259 JSON, Remote Mobile Session Auth, Pipeline Resilience & Null/NaN UI Guards",

@@ -489,6 +489,34 @@ def _clear_queue_pause_flag(db_path: Optional[Path | str] = None) -> None:
         _set_sqlite_queue_control_paused(db_path, paused=False, reason="")
 
 
+def _gsq_long_path(p: Any) -> str:
+    """C9: Windows long-path-safe string for PIL opens (falls back to `str(p)`)."""
+    try:
+        from Core.safe_image_io import long_path
+
+        return long_path(p)
+    except Exception:
+        return str(p)
+
+
+def clear_queue_pause_for_lane_resume(db_path: Optional[Path | str] = None) -> bool:
+    """
+    v0.29.0-beta.9 pause->resume stall fix: clears ONLY the queue-level pause signal
+    (`global_scan_queue.pause.json` + SQLite `queue_control.paused`) when a single
+    `scan_ingest` / `stage2_polish` lane is resumed from the Live Monitor. Without this,
+    a queue-level pause (`pause_scan_queue`) kept `_combined_pause_cb()` True forever after a
+    per-lane Resume, so the consumer never claimed another slice. Never calls back into `cli`.
+    """
+    try:
+        eff_db = resolve_queue_db_path(db_path)
+        was_set = _is_queue_pause_flag_set(eff_db)
+        if was_set:
+            _clear_queue_pause_flag(eff_db)
+        return bool(was_set)
+    except Exception:
+        return False
+
+
 def clear_all_scan_queue_pause_states(db_path: Optional[Path | str] = None) -> dict[str, Any]:
     """
     Clears ALL global scan queue pause states (`global_scan_queue.pause.json`, SQLite `queue_control.paused`,
@@ -3026,10 +3054,10 @@ def _materialize_stacked_member_assets(
     b_path_obj = getattr(member_unit, "back_path", None)
     if f_path_obj is not None and Path(f_path_obj).is_file() and Path(f_path_obj).suffix.lower() != ".pdf":
         try:
-            with Image.open(f_path_obj) as im_f:
+            with Image.open(_gsq_long_path(f_path_obj)) as im_f:
                 f_pil = im_f.convert("RGB")
             if b_path_obj is not None and Path(b_path_obj).is_file():
-                with Image.open(b_path_obj) as im_b:
+                with Image.open(_gsq_long_path(b_path_obj)) as im_b:
                     b_pil = im_b.convert("RGB")
             else:
                 b_pil = f_pil
@@ -4235,7 +4263,8 @@ def _resolve_live_cli_logs_dir(eff_db_path: Path, cli_mod: Any) -> Optional[Path
     eff_logs = raw_logs
     try:
         if _cfg._is_temp_override_path(eff_db_path) and not _cfg._is_temp_override_path(raw_logs):
-            eff_logs = _cfg.get_live_base_dir() / "Logs" / "Logs"
+            live_sys = _cfg.get_live_base_dir() / "Cache" / "System"
+            eff_logs = live_sys if live_sys.exists() else eff_db_path.parent
     except Exception:
         eff_logs = raw_logs
     if len(_LOGS_DIR_RESOLVE_CACHE) > 32:

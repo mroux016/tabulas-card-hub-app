@@ -67,6 +67,11 @@ HYDRATE_META_KEYS: tuple[str, ...] = (
     "original_batch",
     "parked_at",
     "parked_note",
+    # v0.29.0-beta.9 Guided Review (C6)
+    "top_matches",
+    "pre_cluster_id",
+    "stack_discrepancy",
+    "stack_discrepancy_score",
 )
 
 PARKED_UNKNOWNS_BATCH_NAME: str = "_Parked_Unknowns"
@@ -4925,6 +4930,8 @@ def restack_batch_skus(
                 continue
             if (sub_d / "_COMMITTED.lock").exists() or not (sub_d / "Batch_Inventory_Manifest.csv").is_file():
                 continue
+            if _should_skip_testing_batch_dir(sub_d.name):
+                continue
             res_one = recompute_batch_copy_stacks(
                 sub_d.name,
                 respect_detached=respect_detached,
@@ -8671,3 +8678,986 @@ def fast_deep_dive_save(
             "has_raw_original": False,
         }
 
+
+
+# ==============================================================================
+# v0.29.0-beta.9 GUIDED REVIEW: TOP-5 POTENTIAL MATCHES, STACK RE-VALIDATION,
+# AUTO-BUMP / SPLIT & BOUNDED PER-BATCH UNDO STACK (contract C6)
+# ==============================================================================
+TOP_MATCHES_MAX = 5
+GUIDED_UNDO_STACK_FILENAME = ".guided_undo_stack.json"
+GUIDED_UNDO_MAX_DEPTH = 50
+GUIDED_PRESWEEP_SIDECAR = ".front_presweep.json"
+_GUIDED_SCORED_SEG_RE = re.compile(r"^\s*([^\(\[]+?)\s*(?:\(\s*([0-9]*\.?[0-9]+)[^)]*\))?\s*$")
+
+
+def _should_skip_testing_batch_dir(name: Any) -> bool:
+    """`___Testing` trap for processed-batch enumeration (delegates to `Core.batch_processor`)."""
+    if "___testing" not in str(name or "").lower():
+        return False
+    try:
+        from Core.batch_processor import should_skip_testing_batch
+
+        return bool(should_skip_testing_batch(name))
+    except Exception:
+        dbg = str(os.environ.get("TABULAS_DEBUG_MODE", "") or "").strip().lower() in ("1", "true", "yes", "on")
+        sbx = str(os.environ.get("APP_MODE", "") or "").strip().lower() == "sandbox"
+        return not (dbg or sbx)
+
+
+def _parse_scored_candidates_string(raw: Any) -> list[tuple[str, Optional[float]]]:
+    """Parses `Subset(0.892) | Base(0.845)` style strings into `[(subset, score|None)]`."""
+    out: list[tuple[str, Optional[float]]] = []
+    for seg in str(raw or "").replace("||", "|").split("|"):
+        seg_s = seg.strip()
+        if not seg_s:
+            continue
+        m = _GUIDED_SCORED_SEG_RE.match(seg_s)
+        if not m:
+            continue
+        name = m.group(1).strip()
+        if not name:
+            continue
+        sc: Optional[float] = None
+        if m.group(2):
+            try:
+                sc = float(m.group(2))
+            except ValueError:
+                sc = None
+        out.append((name, sc))
+    return out
+
+
+def _static_template_url_to_abs_path(url: str, ref_dir: Optional[Path]) -> str:
+    """Inverts `_to_static_template_url` back to an absolute Reference_Library path ('' if unresolvable)."""
+    from urllib.parse import unquote as _url_unquote
+
+    u = str(url or "")
+    pref = "/static/templates/"
+    if not u.startswith(pref) or ref_dir is None:
+        return ""
+    try:
+        rel = _url_unquote(u[len(pref):])
+        base = Path(ref_dir).resolve()
+        cand = (base / rel).resolve()
+        if cand.is_relative_to(base) and cand.is_file():
+            return str(cand)
+    except Exception:
+        return ""
+    return ""
+
+
+def _clamp_conf(val: Any) -> float:
+    try:
+        f = float(val)
+        if f != f:  # NaN
+            return 0.0
+        return round(max(0.0, min(1.0, f)), 4)
+    except Exception:
+        return 0.0
+
+
+def build_structured_top_matches(
+    *,
+    set_name: str,
+    card_number: str,
+    player: str = "",
+    chosen_subset: str = "Base",
+    top3_str: str = "",
+    extra_candidates: Optional[Sequence[Any]] = None,
+    valid_subsets: Optional[Sequence[str]] = None,
+    matched_template_front: str = "",
+    rank1_confidence: Any = None,
+    max_items: int = TOP_MATCHES_MAX,
+    resolve_previews: bool = True,
+    reference_templates_dir: Optional[Path | str] = None,
+    cid_index: Optional[dict[str, Any]] = None,
+    sku_id: str = "",
+) -> list[dict[str, Any]]:
+    """
+    Builds structured Guided Review potential matches (ranks 1..`max_items`, Candidate shape C6):
+    `{rank, template_path, front_image_url, set_name, subset_parallel, card_number, player,
+      tcdb_id, sku_id, confidence_score, preview_exact}`.
+      - Rank 1 == the current chosen identity; ranks 2.. from scored `top3_str`, then the pipeline's
+        clean `parallel_candidates`, then remaining valid checklist subsets for the card number.
+      - Checklist lookups are ANCHORED ON TCDB CID (`get_set_checklist_cid_index`): the subset display
+        name and player come from the CID row (never truncated `[Subset]` filename prefixes).
+      - `front_image_url` via the CID-first `resolve_parallel_preview` (None when no image).
+    Never raises; returns `[]` for unknown cards.
+    """
+    try:
+        set_clean = normalize_set_name(str(set_name or "").strip())
+        cnum = str(card_number or "").strip().lstrip("#").strip()
+        if not set_clean or set_clean in ("Unknown", "Unknown Set") or not cnum or cnum == "0":
+            return []
+        lim = max(1, int(max_items or TOP_MATCHES_MAX))
+
+        parsed = _parse_scored_candidates_string(top3_str)
+        sc_by_canon: dict[str, float] = {}
+        for nm, sc in parsed:
+            if sc is not None:
+                sc_by_canon.setdefault(canonical_subset_key(nm, set_clean), float(sc))
+
+        ordered: list[list[Any]] = []
+        idx_by_canon: dict[str, int] = {}
+
+        def _push(sub_raw: Any, sc: Optional[float]) -> None:
+            sub_s = str(sub_raw or "").strip()
+            if not sub_s or sub_s.lower() in ("unknown",):
+                return
+            ck = canonical_subset_key(sub_s, set_clean)
+            if ck in idx_by_canon:
+                cur = ordered[idx_by_canon[ck]]
+                if cur[1] is None and sc is not None:
+                    cur[1] = sc
+                return
+            idx_by_canon[ck] = len(ordered)
+            ordered.append([sub_s, sc])
+
+        chosen_s = str(chosen_subset or "Base").strip() or "Base"
+        r1_sc: Optional[float]
+        try:
+            r1_sc = float(rank1_confidence) if rank1_confidence is not None and str(rank1_confidence).strip() != "" else None
+        except (TypeError, ValueError):
+            r1_sc = None
+        if r1_sc is None:
+            r1_sc = sc_by_canon.get(canonical_subset_key(chosen_s, set_clean))
+        _push(chosen_s, r1_sc)
+        for nm, sc in sorted(parsed, key=lambda kv: -(kv[1] if kv[1] is not None else -1.0)):
+            _push(nm, sc)
+        for ec in extra_candidates or []:
+            nm_e = ec.get("subset") if isinstance(ec, dict) else ec
+            _push(nm_e, sc_by_canon.get(canonical_subset_key(str(nm_e or ""), set_clean)))
+        for vs in valid_subsets or []:
+            _push(vs, None)
+        ordered = ordered[:lim]
+
+        cid_idx = cid_index
+        if cid_idx is None:
+            try:
+                cid_idx = get_set_checklist_cid_index(set_clean)
+            except Exception:
+                cid_idx = {}
+        cid_by_sub_cnum = (cid_idx or {}).get("cid_by_sub_cnum") or {}
+        row_by_cid = (cid_idx or {}).get("row_by_cid") or {}
+        cnum_n = norm(cnum)
+
+        ref_dir: Optional[Path] = None
+        if resolve_previews:
+            try:
+                ref_dir = _resolve_live_reference_templates_dir(reference_templates_dir)
+            except Exception:
+                ref_dir = None
+
+        out: list[dict[str, Any]] = []
+        for rank_i, (sub_s, sc) in enumerate(ordered, start=1):
+            canon = canonical_subset_key(sub_s, set_clean)
+            cid = str(cid_by_sub_cnum.get((canon, cnum_n)) or "")
+            rec = row_by_cid.get(cid) if cid else None
+            disp_sub = str((rec or {}).get("subset") or sub_s)
+            plr = str((rec or {}).get("player") or player or "").strip()
+            front_url: Optional[str] = None
+            preview_exact = False
+            tpath = ""
+            if resolve_previews:
+                try:
+                    pv = resolve_parallel_preview(
+                        set_clean, cnum, disp_sub, reference_templates_dir=reference_templates_dir
+                    )
+                    if pv.get("found") and pv.get("front_url"):
+                        front_url = str(pv.get("front_url"))
+                        preview_exact = bool(pv.get("exact_card_match"))
+                        if preview_exact:
+                            tpath = _static_template_url_to_abs_path(front_url, ref_dir)
+                except Exception:
+                    front_url = None
+            if rank_i == 1 and not tpath and matched_template_front:
+                tpath = str(matched_template_front)
+            cand_sku_id = str(sku_id or "")
+            if tpath and (not cid or not cand_sku_id):
+                try:
+                    parsed_tp = _parse_set_library_filename_any(Path(tpath).name)
+                    if parsed_tp:
+                        if not cid and parsed_tp.get("cid"):
+                            cid = str(parsed_tp["cid"])
+                        if not cand_sku_id and parsed_tp.get("sku"):
+                            cand_sku_id = str(parsed_tp["sku"])
+                except Exception:
+                    pass
+            out.append(
+                {
+                    "rank": rank_i,
+                    "template_path": tpath,
+                    "front_image_url": front_url,
+                    "set_name": set_clean,
+                    "subset_parallel": disp_sub,
+                    "card_number": cnum,
+                    "player": plr,
+                    "tcdb_id": cid,
+                    "sku_id": cand_sku_id,
+                    "confidence_score": _clamp_conf(sc) if sc is not None else 0.0,
+                    "preview_exact": preview_exact,
+                }
+            )
+        return out
+    except Exception:
+        return []
+
+
+def _guided_norm_candidate(raw: Any, fallback_row: Optional[dict[str, Any]] = None) -> Optional[dict[str, Any]]:
+    """Sanitizes a client/stored candidate dict into the C6 Candidate shape."""
+    if not isinstance(raw, dict):
+        return None
+    fr = fallback_row if isinstance(fallback_row, dict) else {}
+    set_n = normalize_set_name(str(raw.get("set_name") or raw.get("Set") or fr.get("Set") or "").strip())
+    cnum = str(raw.get("card_number") or raw.get("Card_Number") or fr.get("Card_Number") or "").strip().lstrip("#")
+    sub = str(raw.get("subset_parallel") or raw.get("Subset_Parallel") or "Base").strip() or "Base"
+    if not set_n or not cnum:
+        return None
+    tcdb_id = str(raw.get("tcdb_id") or "").strip()
+    plr = str(raw.get("player") or raw.get("Player") or "").strip()
+    if tcdb_id:
+        try:
+            rec = (get_set_checklist_cid_index(set_n).get("row_by_cid") or {}).get(clean_valid_tcdb_cid(tcdb_id))
+            if rec:
+                sub = str(rec.get("subset") or sub)
+                cnum = str(rec.get("card_number") or cnum)
+                plr = plr or str(rec.get("player") or "")
+        except Exception:
+            pass
+    try:
+        rank_v = int(raw.get("rank") or 0)
+    except (TypeError, ValueError):
+        rank_v = 0
+    fiu = raw.get("front_image_url")
+    return {
+        "rank": rank_v,
+        "template_path": str(raw.get("template_path") or ""),
+        "front_image_url": str(fiu) if fiu else None,
+        "set_name": set_n,
+        "subset_parallel": sub,
+        "card_number": cnum,
+        "player": plr or str(fr.get("Player") or ""),
+        "tcdb_id": tcdb_id,
+        "sku_id": str(raw.get("sku_id") or ""),
+        "confidence_score": _clamp_conf(raw.get("confidence_score")),
+        "preview_exact": bool(raw.get("preview_exact", False)),
+    }
+
+
+def _candidate_identity_key(cand: dict[str, Any]) -> tuple[str, str, str, str]:
+    from Core.copy_stacker import stack_identity_key
+
+    return stack_identity_key(
+        {
+            "Set": cand.get("set_name"),
+            "Subset_Parallel": cand.get("subset_parallel"),
+            "Card_Number": cand.get("card_number"),
+            "Player": cand.get("player"),
+        }
+    )
+
+
+def _candidate_ident_no_player(cand: dict[str, Any]) -> tuple[str, str, str]:
+    k = _candidate_identity_key(cand)
+    return (k[0], k[1], k[2])
+
+
+def _row_ident_no_player(row: dict[str, Any]) -> tuple[str, str, str]:
+    from Core.copy_stacker import stack_identity_key
+
+    k = stack_identity_key(row)
+    return (k[0], k[1], k[2])
+
+
+def _guided_resolve_batch_dir(batches_dir: Path | str, b_name: str) -> Optional[Path]:
+    try:
+        root = Path(batches_dir).resolve()
+        bn = str(b_name or "").strip()
+        if not bn:
+            return None
+        cand = (root / bn).resolve()
+        if cand.is_relative_to(root) and cand.is_dir() and (cand / "Batch_Inventory_Manifest.csv").is_file():
+            return cand
+    except Exception:
+        return None
+    return None
+
+
+def _guided_build_top_from_row(row: dict[str, Any], m_entry: dict[str, Any], *, resolve_previews: bool = True) -> list[dict[str, Any]]:
+    vs_raw = str(row.get("Valid_Checklist_Subsets") or "")
+    return build_structured_top_matches(
+        set_name=str(row.get("Set") or ""),
+        card_number=str(row.get("Card_Number") or ""),
+        player=str(row.get("Player") or ""),
+        chosen_subset=str(row.get("Subset_Parallel") or "Base"),
+        top3_str=str(row.get("Top_3_Template_Candidates") or ""),
+        valid_subsets=[s.strip() for s in vs_raw.split("|") if s.strip()],
+        matched_template_front=str(row.get("Matched_Template_Front") or ""),
+        rank1_confidence=row.get("Template_Similarity"),
+        resolve_previews=resolve_previews,
+    )
+
+
+def _guided_aligned_matches(row: dict[str, Any], m_entry: dict[str, Any]) -> list[dict[str, Any]]:
+    """
+    Returns `[active(rank1), candidates rank2..5]` aligned with the row's CURRENT identity
+    (rebuilding from the manifest when `top_matches` is absent or stale after user edits).
+    """
+    stored = [c for c in (m_entry.get("top_matches") or []) if isinstance(c, dict)]
+    cands = [_guided_norm_candidate(c, row) for c in stored]
+    cands = [c for c in cands if c]
+    if not cands:
+        cands = _guided_build_top_from_row(row, m_entry)
+    if not cands:
+        return []
+    row_key = _row_ident_no_player(row)
+    active_idx = next((i for i, c in enumerate(cands) if _candidate_ident_no_player(c) == row_key), None)
+    if active_idx is None:
+        rebuilt = _guided_build_top_from_row(row, m_entry)
+        active = rebuilt[0] if rebuilt else None
+        if active is None:
+            return []
+        rest = [c for c in cands if _candidate_ident_no_player(c) != row_key]
+        merged = [active] + rest
+    else:
+        merged = [cands[active_idx]] + [c for i, c in enumerate(cands) if i != active_idx]
+    seen: set[tuple[str, str, str]] = set()
+    uniq: list[dict[str, Any]] = []
+    for c in merged:
+        k = _candidate_ident_no_player(c)
+        if k in seen:
+            continue
+        seen.add(k)
+        uniq.append(dict(c))
+    uniq = uniq[:TOP_MATCHES_MAX]
+    for i, c in enumerate(uniq, start=1):
+        c["rank"] = i
+    return uniq
+
+
+def _guided_presweep_sidecar(b_dir: Path) -> dict[str, Any]:
+    try:
+        p = b_dir / GUIDED_PRESWEEP_SIDECAR
+        if p.is_file():
+            data = json.loads(p.read_text(encoding="utf-8-sig"))
+            return data if isinstance(data, dict) else {}
+    except Exception:
+        pass
+    return {}
+
+
+def _guided_pre_cluster_id(row: dict[str, Any], m_entry: dict[str, Any], sidecar: dict[str, Any]) -> Optional[str]:
+    pc = m_entry.get("pre_cluster_id") if isinstance(m_entry, dict) else None
+    if pc:
+        return str(pc)
+    if not sidecar:
+        return None
+    by_sk = sidecar.get("by_source_key") or {}
+    by_fn = sidecar.get("by_front_name") or {}
+    sk = str(row.get("Source_PDF") or "").strip().lower()
+    if sk and by_sk.get(sk):
+        return str(by_sk[sk])
+    rf = str((m_entry or {}).get("raw_front_path") or "").strip()
+    if rf:
+        fn = Path(rf).name.lower()
+        if by_fn.get(fn):
+            return str(by_fn[fn])
+    return None
+
+
+def _guided_stack_id(row: dict[str, Any], m_entry: Optional[dict[str, Any]]) -> str:
+    return str(row.get("Stack_ID") or (m_entry or {}).get("stack_id") or "").strip()
+
+
+def _guided_rebalance_stack(rows: list[dict[str, Any]], items_meta: dict[str, dict], stack_id: str, b_name: str) -> list[str]:
+    """Re-sequences a Copy Stack in exact physical Scan_Order (leader = earliest); returns touched SKUs."""
+    if not stack_id:
+        return []
+    members = sorted(
+        [(i, r) for i, r in enumerate(rows) if _guided_stack_id(r, items_meta.get(str(r.get("SKU") or "").strip())) == stack_id],
+        key=lambda pr: _row_scan_order_tuple(pr[1], pr[0]),
+    )
+    cnt = len(members)
+    touched: list[str] = []
+    for seq_i, (_, r) in enumerate(members, start=1):
+        sk = str(r.get("SKU") or "").strip()
+        role = "leader" if seq_i == 1 else "member"
+        r["Stack_ID"] = stack_id
+        r["Stack_Role"] = role
+        r["Stack_Count"] = str(cnt)
+        r["Stack_Seq"] = str(seq_i)
+        m = items_meta.setdefault(sk, {"sku": sk, "batch_name": b_name})
+        m["stack_id"] = stack_id
+        m["stack_role"] = role
+        m["stack_count"] = cnt
+        m["stack_seq"] = seq_i
+        touched.append(sk)
+    return touched
+
+
+def _guided_apply_identity(
+    b_dir: Path,
+    row: dict[str, Any],
+    m_entry: dict[str, Any],
+    cand: dict[str, Any],
+    *,
+    applied_rank: int = 0,
+) -> None:
+    """Applies a Candidate identity onto a manifest row + meta (manual override, own SKU files kept)."""
+    row["Set"] = str(cand.get("set_name") or row.get("Set") or "")
+    row["Subset_Parallel"] = str(cand.get("subset_parallel") or "Base")
+    row["Card_Number"] = f"#{str(cand.get('card_number') or '').lstrip('#')}"
+    if str(cand.get("player") or "").strip():
+        row["Player"] = str(cand.get("player")).strip()
+    row["Manual_Override"] = "True"
+    row["Unknown_Card"] = "False"
+    m_entry["manual_override"] = True
+    m_entry["unknown_card"] = False
+    m_entry["stack_discrepancy"] = False
+    m_entry["stack_discrepancy_score"] = None
+    m_entry["guided_applied_match"] = {
+        "rank": int(applied_rank or cand.get("rank") or 0),
+        "tcdb_id": str(cand.get("tcdb_id") or ""),
+        "subset_parallel": row["Subset_Parallel"],
+        "applied_at": datetime.now().isoformat(timespec="seconds"),
+    }
+    # Promote applied candidate to rank 1 in the persisted structured list
+    cur_top = [c for c in (m_entry.get("top_matches") or []) if isinstance(c, dict)]
+    cand_key = _candidate_ident_no_player(cand)
+    new_top = [dict(cand)] + [dict(c) for c in cur_top if _candidate_ident_no_player(_guided_norm_candidate(c, row) or c) != cand_key]
+    new_top = new_top[:TOP_MATCHES_MAX]
+    for i, c in enumerate(new_top, start=1):
+        c["rank"] = i
+    m_entry["top_matches"] = new_top
+    _sync_member_filenames_preserving_own_assets(
+        b_dir,
+        row,
+        m_entry,
+        set_name=row["Set"],
+        subset_name=row["Subset_Parallel"],
+        card_number=row["Card_Number"],
+        player_name=str(row.get("Player") or "Unknown Player"),
+    )
+
+
+# ------------------------------ Undo stack IO ---------------------------------
+def _guided_load_undo_entries(b_dir: Path) -> list[dict[str, Any]]:
+    p = b_dir / GUIDED_UNDO_STACK_FILENAME
+    try:
+        if not p.is_file():
+            return []
+        data = json.loads(p.read_text(encoding="utf-8-sig"))
+        ents = data.get("entries") if isinstance(data, dict) else data
+        return [e for e in (ents or []) if isinstance(e, dict)]
+    except Exception:
+        return []
+
+
+def _guided_save_undo_entries(b_dir: Path, entries: list[dict[str, Any]]) -> None:
+    trimmed = list(entries)[-GUIDED_UNDO_MAX_DEPTH:]
+    payload = json.dumps(
+        {"schema_version": 1, "max_depth": GUIDED_UNDO_MAX_DEPTH, "entries": trimmed},
+        ensure_ascii=False,
+        default=str,
+    ).encode("utf-8")
+    _fast_locked_write_bytes(b_dir / GUIDED_UNDO_STACK_FILENAME, payload)
+
+
+def _guided_push_undo(
+    b_dir: Path,
+    b_name: str,
+    action: str,
+    fieldnames_before: list[str],
+    rows_before: list[dict[str, Any]],
+    meta_before: dict[str, dict],
+    rows_after: list[dict[str, Any]],
+    meta_after: dict[str, dict],
+    extra: Optional[dict[str, Any]] = None,
+) -> tuple[str, list[str]]:
+    """Diffs pre/post state and pushes a bounded undo entry holding ONLY changed SKUs' snapshots."""
+    before_by = {str(r.get("SKU") or "").strip(): r for r in rows_before if str(r.get("SKU") or "").strip()}
+    after_by = {str(r.get("SKU") or "").strip(): r for r in rows_after if str(r.get("SKU") or "").strip()}
+    changed: list[str] = []
+    for sk in after_by:
+        if before_by.get(sk) != after_by.get(sk) or meta_before.get(sk) != meta_after.get(sk):
+            changed.append(sk)
+    token = f"gu_{int(time.time() * 1000)}_{os.getpid() % 1000:03d}_{len(changed)}"
+    entry = {
+        "undo_token": token,
+        "action": str(action),
+        "batch": b_name,
+        "skus": changed,
+        "created_at": datetime.now().isoformat(timespec="seconds"),
+        "created_ts": time.time(),
+        "fieldnames_before": list(fieldnames_before),
+        "rows_before": {sk: dict(before_by[sk]) for sk in changed if sk in before_by},
+        "meta_before": {sk: (copy.deepcopy(meta_before[sk]) if sk in meta_before else None) for sk in changed},
+        "extra": dict(extra or {}),
+    }
+    ents = _guided_load_undo_entries(b_dir)
+    ents.append(entry)
+    _guided_save_undo_entries(b_dir, ents)
+    return token, changed
+
+
+def _guided_sqlite_sync_safe(b_name: str, rows: list[dict[str, Any]], items_meta: dict[str, dict], skus: Sequence[str], db_path: Optional[Path]) -> None:
+    try:
+        by_sku = {str(r.get("SKU") or "").strip(): r for r in rows if str(r.get("SKU") or "").strip()}
+        _sync_sqlite_stack_rows(b_name, by_sku, items_meta, list(skus), db_path=db_path)
+    except Exception:
+        pass
+
+
+def _guided_pre_cluster_map(b_dir: Path, rows: list[dict[str, Any]], items_meta: dict[str, dict]) -> dict[str, Optional[str]]:
+    side = _guided_presweep_sidecar(b_dir)
+    out: dict[str, Optional[str]] = {}
+    for r in rows:
+        sk = str(r.get("SKU") or "").strip()
+        if sk:
+            out[sk] = _guided_pre_cluster_id(r, items_meta.get(sk) or {}, side)
+    return out
+
+
+# ------------------------------ Public operations ------------------------------
+def guided_get_potential_matches(batches_dir: Path | str, b_name: str, sku: str) -> tuple[int, dict[str, Any]]:
+    """`GET /api/review/guided/potential-matches` (C6)."""
+    b_dir = _guided_resolve_batch_dir(batches_dir, b_name)
+    sku_s = str(sku or "").strip()
+    if b_dir is None or not sku_s:
+        return 404, {"ok": False, "error": "batch_not_found", "message": f"Batch not found: {b_name}"}
+    _, rows = read_manifest_csv_rows(b_dir / "Batch_Inventory_Manifest.csv")
+    items_meta = load_batch_items_metadata(b_dir)
+    row = next((r for r in rows if str(r.get("SKU") or "").strip() == sku_s), None)
+    if row is None:
+        return 404, {"ok": False, "error": "sku_not_found", "message": f"SKU '{sku_s}' not found in '{b_name}'"}
+    m_entry = items_meta.get(sku_s) or {}
+    aligned = _guided_aligned_matches(row, m_entry)
+    active = aligned[0] if aligned else None
+    cands = aligned[1:]
+
+    pc_map = _guided_pre_cluster_map(b_dir, rows, items_meta)
+    pc_id = pc_map.get(sku_s)
+    stack_id = _guided_stack_id(row, m_entry) or None
+    stack_size = (
+        sum(1 for r in rows if _guided_stack_id(r, items_meta.get(str(r.get("SKU") or "").strip())) == stack_id)
+        if stack_id
+        else 1
+    )
+
+    # Pre-cluster prioritization: identities the user already confirmed on visually-similar siblings
+    if pc_id and active is not None:
+        active_key = _candidate_ident_no_player(active)
+        hint_keys: list[tuple[tuple[str, str, str], dict[str, Any]]] = []
+        for r in rows:
+            sk = str(r.get("SKU") or "").strip()
+            if not sk or sk == sku_s or pc_map.get(sk) != pc_id:
+                continue
+            mm = items_meta.get(sk) or {}
+            if not (bool(mm.get("manual_override")) or _parse_bool_flag(r.get("Manual_Override"))):
+                continue
+            k = _row_ident_no_player(r)
+            if k != active_key and all(k != hk for hk, _ in hint_keys):
+                hint_keys.append((k, r))
+        for hk, hr in reversed(hint_keys):
+            idx = next((i for i, c in enumerate(cands) if _candidate_ident_no_player(c) == hk), None)
+            if idx is not None:
+                c = cands.pop(idx)
+            else:
+                built = build_structured_top_matches(
+                    set_name=str(hr.get("Set") or ""),
+                    card_number=str(hr.get("Card_Number") or ""),
+                    player=str(hr.get("Player") or ""),
+                    chosen_subset=str(hr.get("Subset_Parallel") or "Base"),
+                    max_items=1,
+                )
+                if not built:
+                    continue
+                c = built[0]
+            c["pre_cluster_hint"] = True
+            cands.insert(0, c)
+        cands = cands[: TOP_MATCHES_MAX - 1]
+        for i, c in enumerate(cands, start=2):
+            c["rank"] = i
+
+    return 200, {
+        "ok": True,
+        "batch": b_name,
+        "sku": sku_s,
+        "active": active,
+        "candidates": cands,
+        "stack_id": stack_id,
+        "stack_size": int(stack_size),
+        "pre_cluster_id": pc_id,
+    }
+
+
+def guided_apply_match(
+    batches_dir: Path | str,
+    b_name: str,
+    sku: str,
+    *,
+    rank: Any = None,
+    candidate: Optional[dict[str, Any]] = None,
+    scope: str = "single",
+    db_path: Optional[Path] = None,
+    embed_fn: Optional[Callable] = None,
+) -> tuple[int, dict[str, Any]]:
+    """
+    `POST /api/review/guided/apply-match` (C6).
+      - `scope="single"`: applies the candidate to `sku` only. If it now diverges from its Copy Stack
+        consensus (or it was a singleton), it is auto-bumped: merged into an existing stack with the
+        same identity (closest by scan order) or detached to a standalone stack. `Scan_Order` /
+        `queue_order` / `scan_index` are NEVER modified.
+      - `scope="stack"`: applies the candidate to every stack member (each keeps its own SKU/files),
+        then fast-verifies remaining members against the new parallel reference front (DINOv2 /
+        phash cosine + inner-border HSV/LAB delta) and flags low-similarity members
+        `stack_discrepancy: true` with `stack_discrepancy_score`.
+      - Pushes one bounded undo entry (pre-edit snapshots of all changed rows + meta).
+    """
+    from Core.copy_stacker import make_stack_id, stack_identity_key, verify_stack_members_against_reference
+
+    scope_s = str(scope or "single").strip().lower()
+    if scope_s not in ("single", "stack"):
+        return 400, {"ok": False, "error": "invalid_scope", "message": "scope must be 'single' or 'stack'"}
+    b_dir = _guided_resolve_batch_dir(batches_dir, b_name)
+    sku_s = str(sku or "").strip()
+    if b_dir is None or not sku_s:
+        return 404, {"ok": False, "error": "batch_not_found", "message": f"Batch not found: {b_name}"}
+    man_p = b_dir / "Batch_Inventory_Manifest.csv"
+
+    # Resolve the chosen candidate
+    st_pm, pm = guided_get_potential_matches(batches_dir, b_name, sku_s)
+    if st_pm != 200:
+        return st_pm, pm
+    chosen: Optional[dict[str, Any]] = None
+    if isinstance(candidate, dict) and candidate:
+        _, rows_peek = read_manifest_csv_rows(man_p)
+        row_peek = next((r for r in rows_peek if str(r.get("SKU") or "").strip() == sku_s), {})
+        chosen = _guided_norm_candidate(candidate, row_peek)
+    elif rank is not None:
+        try:
+            rank_i = int(rank)
+        except (TypeError, ValueError):
+            rank_i = -1
+        pool = ([pm.get("active")] if pm.get("active") else []) + list(pm.get("candidates") or [])
+        chosen = next((dict(c) for c in pool if int(c.get("rank") or 0) == rank_i), None)
+    if not chosen:
+        return 400, {"ok": False, "error": "invalid_candidate", "message": "Provide rank (2..5) or a candidate object."}
+    applied_rank = int(chosen.get("rank") or 0)
+
+    bumped: list[dict[str, Any]] = []
+    member_pairs: list[tuple[dict[str, Any], dict[str, Any]]] = []
+    ref_path: Optional[str] = None
+    ref_is_template = True
+    with _batch_manifest_atomic_lock(b_dir):
+        fieldnames, rows = read_manifest_csv_rows(man_p)
+        fieldnames = _ensure_stack_columns_in_fieldnames(fieldnames)
+        for extra_col in ("Stack_Detached", "Manual_Override"):
+            if extra_col not in fieldnames:
+                fieldnames.append(extra_col)
+        items_meta = load_batch_items_metadata(b_dir)
+        fieldnames_before = list(fieldnames)
+        rows_before = copy.deepcopy(rows)
+        meta_before = copy.deepcopy(items_meta)
+
+        target = next((r for r in rows if str(r.get("SKU") or "").strip() == sku_s), None)
+        if target is None:
+            return 404, {"ok": False, "error": "sku_not_found", "message": f"SKU '{sku_s}' not found"}
+        m_t = items_meta.setdefault(sku_s, {"sku": sku_s, "batch_name": b_name})
+        old_sid = _guided_stack_id(target, m_t)
+        stack_rows = [
+            r for r in rows
+            if old_sid and _guided_stack_id(r, items_meta.get(str(r.get("SKU") or "").strip())) == old_sid
+        ]
+        others = [r for r in stack_rows if str(r.get("SKU") or "").strip() != sku_s]
+
+        if scope_s == "stack":
+            for r in stack_rows or [target]:
+                sk = str(r.get("SKU") or "").strip()
+                mm = items_meta.setdefault(sk, {"sku": sk, "batch_name": b_name})
+                _guided_apply_identity(b_dir, r, mm, chosen, applied_rank=applied_rank)
+                if sk != sku_s:
+                    member_pairs.append((dict(r), dict(mm)))
+            tp = str(chosen.get("template_path") or "")
+            if tp and Path(tp).is_file():
+                ref_path, ref_is_template = tp, True
+            else:
+                try:
+                    from Core.copy_stacker import _guided_front_source_path
+
+                    own = _guided_front_source_path(b_dir, target, m_t)
+                except Exception:
+                    own = None
+                ref_path, ref_is_template = (str(own) if own else None), False
+        else:
+            _guided_apply_identity(b_dir, target, m_t, chosen, applied_rank=applied_rank)
+            new_key = stack_identity_key(target)
+            consensus_key = None
+            if others:
+                lead = next((r for r in others if str(r.get("Stack_Role") or "") == "leader"), others[0])
+                consensus_key = stack_identity_key(lead)
+            diverges = consensus_key is not None and consensus_key != new_key
+            if diverges or not others:
+                # Find an existing matching stack (closest by scan order) outside the old stack
+                tgt_so = _row_scan_order_tuple(target, rows.index(target))[0]
+                best_sid, best_dist = "", None
+                for i_r, r in enumerate(rows):
+                    sk_r = str(r.get("SKU") or "").strip()
+                    sid_r = _guided_stack_id(r, items_meta.get(sk_r))
+                    if not sid_r or sid_r == old_sid or sk_r == sku_s:
+                        continue
+                    if stack_identity_key(r) != new_key:
+                        continue
+                    dist = abs(_row_scan_order_tuple(r, i_r)[0] - tgt_so)
+                    if best_dist is None or dist < best_dist:
+                        best_sid, best_dist = sid_r, dist
+                if best_sid:
+                    target["Stack_ID"] = best_sid
+                    target["Stack_Detached"] = ""
+                    m_t["stack_id"] = best_sid
+                    m_t["stack_detached"] = False
+                    _guided_rebalance_stack(rows, items_meta, best_sid, b_name)
+                    if old_sid:
+                        _guided_rebalance_stack(rows, items_meta, old_sid, b_name)
+                    bumped.append({
+                        "sku": sku_s,
+                        "scan_order_index": tgt_so,
+                        "new_stack_id": None,
+                        "merged_into_stack_id": best_sid,
+                    })
+                elif diverges:
+                    fresh = make_stack_id(b_name, sku_s, suffix=f"gr{int(time.time() * 1000) % 100000}")
+                    target["Stack_ID"] = fresh
+                    target["Stack_Detached"] = "True"
+                    m_t["stack_id"] = fresh
+                    m_t["stack_detached"] = True
+                    _guided_rebalance_stack(rows, items_meta, fresh, b_name)
+                    if old_sid:
+                        _guided_rebalance_stack(rows, items_meta, old_sid, b_name)
+                    bumped.append({
+                        "sku": sku_s,
+                        "scan_order_index": tgt_so,
+                        "new_stack_id": fresh,
+                        "merged_into_stack_id": None,
+                    })
+
+        write_manifest_csv_rows(man_p, fieldnames, rows)
+        save_batch_items_metadata(b_dir, items_meta)
+        token, changed = _guided_push_undo(
+            b_dir, b_name, f"apply_match_{scope_s}", fieldnames_before, rows_before, meta_before, rows, items_meta,
+            extra={"applied_rank": applied_rank, "tcdb_id": str(chosen.get("tcdb_id") or "")},
+        )
+        _guided_sqlite_sync_safe(b_name, rows, items_meta, changed, db_path)
+
+    # Stack-scope visual re-validation (outside the lock; images only)
+    discrepancies: list[dict[str, Any]] = []
+    if scope_s == "stack" and member_pairs and ref_path:
+        ver = verify_stack_members_against_reference(
+            b_dir, member_pairs, reference_path=ref_path, reference_is_template=ref_is_template, embed_fn=embed_fn
+        )
+        if ver:
+            with _batch_manifest_atomic_lock(b_dir):
+                items_meta2 = load_batch_items_metadata(b_dir)
+                for v in ver:
+                    sk_v = str(v.get("sku") or "")
+                    if not sk_v:
+                        continue
+                    mm2 = items_meta2.setdefault(sk_v, {"sku": sk_v, "batch_name": b_name})
+                    mm2["stack_discrepancy"] = bool(v.get("stack_discrepancy"))
+                    mm2["stack_discrepancy_score"] = v.get("similarity")
+                    if v.get("stack_discrepancy"):
+                        discrepancies.append({"sku": sk_v, "similarity": v.get("similarity"), "stack_discrepancy": True})
+                save_batch_items_metadata(b_dir, items_meta2)
+
+    _, final_rows = read_manifest_csv_rows(man_p)
+    final_meta = load_batch_items_metadata(b_dir)
+    final_row = next((r for r in final_rows if str(r.get("SKU") or "").strip() == sku_s), None) or {}
+    pc_map = _guided_pre_cluster_map(b_dir, final_rows, final_meta)
+    pc_id = pc_map.get(sku_s)
+    new_sid = _guided_stack_id(final_row, final_meta.get(sku_s))
+    pc_sibs = [
+        sk for sk, pc in pc_map.items()
+        if pc_id and pc == pc_id and sk != sku_s
+        and _guided_stack_id(next((r for r in final_rows if str(r.get("SKU") or "").strip() == sk), {}), final_meta.get(sk)) != new_sid
+    ]
+    applied_out = dict(chosen)
+    applied_out["rank"] = 1
+    return 200, {
+        "ok": True,
+        "batch": b_name,
+        "sku": sku_s,
+        "scope": scope_s,
+        "undo_token": token,
+        "applied": applied_out,
+        "bumped": bumped,
+        "discrepancies": discrepancies,
+        "pre_cluster_id": pc_id,
+        "pre_cluster_siblings": pc_sibs,
+        "card": hydrate_card_dict(final_row, b_name, final_meta.get(sku_s)),
+    }
+
+
+def guided_split_card(batches_dir: Path | str, b_name: str, sku: str, *, db_path: Optional[Path] = None) -> tuple[int, dict[str, Any]]:
+    """`POST /api/review/guided/split` (C6): detaches `sku` from its Copy Stack (identity unchanged)."""
+    from Core.copy_stacker import make_stack_id
+
+    b_dir = _guided_resolve_batch_dir(batches_dir, b_name)
+    sku_s = str(sku or "").strip()
+    if b_dir is None or not sku_s:
+        return 404, {"ok": False, "error": "batch_not_found", "message": f"Batch not found: {b_name}"}
+    man_p = b_dir / "Batch_Inventory_Manifest.csv"
+    with _batch_manifest_atomic_lock(b_dir):
+        fieldnames, rows = read_manifest_csv_rows(man_p)
+        fieldnames = _ensure_stack_columns_in_fieldnames(fieldnames)
+        if "Stack_Detached" not in fieldnames:
+            fieldnames.append("Stack_Detached")
+        items_meta = load_batch_items_metadata(b_dir)
+        fieldnames_before, rows_before, meta_before = list(fieldnames), copy.deepcopy(rows), copy.deepcopy(items_meta)
+        target = next((r for r in rows if str(r.get("SKU") or "").strip() == sku_s), None)
+        if target is None:
+            return 404, {"ok": False, "error": "sku_not_found", "message": f"SKU '{sku_s}' not found"}
+        m_t = items_meta.setdefault(sku_s, {"sku": sku_s, "batch_name": b_name})
+        old_sid = _guided_stack_id(target, m_t)
+        size = sum(1 for r in rows if old_sid and _guided_stack_id(r, items_meta.get(str(r.get("SKU") or "").strip())) == old_sid)
+        if size <= 1:
+            return 409, {"ok": False, "error": "not_in_stack", "message": f"SKU '{sku_s}' is not part of a multi-card stack."}
+        fresh = make_stack_id(b_name, sku_s, suffix=f"sp{int(time.time() * 1000) % 100000}")
+        target["Stack_ID"] = fresh
+        target["Stack_Detached"] = "True"
+        m_t["stack_id"] = fresh
+        m_t["stack_detached"] = True
+        m_t["stack_discrepancy"] = False
+        _guided_rebalance_stack(rows, items_meta, fresh, b_name)
+        _guided_rebalance_stack(rows, items_meta, old_sid, b_name)
+        write_manifest_csv_rows(man_p, fieldnames, rows)
+        save_batch_items_metadata(b_dir, items_meta)
+        token, changed = _guided_push_undo(b_dir, b_name, "split", fieldnames_before, rows_before, meta_before, rows, items_meta)
+        _guided_sqlite_sync_safe(b_name, rows, items_meta, changed, db_path)
+    return 200, {
+        "ok": True,
+        "batch": b_name,
+        "sku": sku_s,
+        "undo_token": token,
+        "bumped": [{
+            "sku": sku_s,
+            "scan_order_index": _row_scan_order_tuple(target, rows.index(target))[0],
+            "new_stack_id": fresh,
+            "merged_into_stack_id": None,
+        }],
+    }
+
+
+def _guided_iter_batch_dirs_with_undo(batches_dir: Path | str) -> list[Path]:
+    out: list[Path] = []
+    try:
+        root = Path(batches_dir)
+        if not root.is_dir():
+            return []
+        for d in root.iterdir():
+            if d.is_dir() and not _should_skip_testing_batch_dir(d.name) and (d / GUIDED_UNDO_STACK_FILENAME).is_file():
+                out.append(d)
+    except Exception:
+        return out
+    return out
+
+
+def guided_undo_stack_listing(batches_dir: Path | str, b_name: Optional[str] = None) -> tuple[int, dict[str, Any]]:
+    """`GET /api/review/guided/undo-stack[?batch=]` (C6) — most recent first, bounded to 50."""
+    dirs: list[Path] = []
+    if str(b_name or "").strip():
+        bd = _guided_resolve_batch_dir(batches_dir, str(b_name))
+        if bd is None:
+            return 404, {"ok": False, "error": "batch_not_found", "message": f"Batch not found: {b_name}"}
+        dirs = [bd]
+    else:
+        dirs = _guided_iter_batch_dirs_with_undo(batches_dir)
+    all_e: list[dict[str, Any]] = []
+    for d in dirs:
+        for e in _guided_load_undo_entries(d):
+            all_e.append(e)
+    all_e.sort(key=lambda e: float(e.get("created_ts") or 0.0), reverse=True)
+    all_e = all_e[:GUIDED_UNDO_MAX_DEPTH]
+    return 200, {
+        "ok": True,
+        "depth": len(all_e),
+        "entries": [
+            {
+                "undo_token": e.get("undo_token"),
+                "action": e.get("action"),
+                "batch": e.get("batch"),
+                "skus": list(e.get("skus") or []),
+                "created_at": e.get("created_at"),
+            }
+            for e in all_e
+        ],
+    }
+
+
+def guided_undo(batches_dir: Path | str, b_name: Optional[str] = None, *, db_path: Optional[Path] = None) -> tuple[int, dict[str, Any]]:
+    """`POST /api/review/guided/undo` (C6): reverts the most recent Guided Review edit in one call."""
+    if str(b_name or "").strip():
+        bd = _guided_resolve_batch_dir(batches_dir, str(b_name))
+        if bd is None:
+            return 404, {"ok": False, "error": "batch_not_found", "message": f"Batch not found: {b_name}"}
+        cand_dirs = [bd]
+    else:
+        cand_dirs = _guided_iter_batch_dirs_with_undo(batches_dir)
+    best_dir, best_ts = None, None
+    for d in cand_dirs:
+        ents = _guided_load_undo_entries(d)
+        if ents:
+            ts = float(ents[-1].get("created_ts") or 0.0)
+            if best_ts is None or ts > best_ts:
+                best_dir, best_ts = d, ts
+    if best_dir is None:
+        return 404, {"ok": False, "error": "undo_stack_empty", "message": "Nothing to undo."}
+
+    man_p = best_dir / "Batch_Inventory_Manifest.csv"
+    with _batch_manifest_atomic_lock(best_dir):
+        ents = _guided_load_undo_entries(best_dir)
+        if not ents:
+            return 404, {"ok": False, "error": "undo_stack_empty", "message": "Nothing to undo."}
+        entry = ents.pop()
+        fieldnames, rows = read_manifest_csv_rows(man_p)
+        items_meta = load_batch_items_metadata(best_dir)
+        fb = [str(f) for f in (entry.get("fieldnames_before") or [])]
+        merged_fields = list(fieldnames) + [f for f in fb if f not in fieldnames]
+        rows_before = entry.get("rows_before") or {}
+        meta_before = entry.get("meta_before") or {}
+        for i, r in enumerate(rows):
+            sk = str(r.get("SKU") or "").strip()
+            if sk not in rows_before:
+                continue
+            prev = dict(rows_before[sk])
+            # Revert any working-file renames performed by identity sync
+            for col in ("Front_File", "Back_File", "Corners_File"):
+                cur_fn = str(r.get(col) or "").strip()
+                old_fn = str(prev.get(col) or "").strip()
+                if cur_fn and old_fn and cur_fn != old_fn:
+                    src_p, dst_p = best_dir / cur_fn, best_dir / old_fn
+                    try:
+                        if src_p.is_file() and not dst_p.exists():
+                            os.replace(str(src_p), str(dst_p))
+                    except OSError:
+                        pass
+            rows[i] = {k: prev.get(k, "") for k in merged_fields}
+        for sk, mb in meta_before.items():
+            if mb is None:
+                items_meta.pop(sk, None)
+            else:
+                items_meta[sk] = mb
+        write_manifest_csv_rows(man_p, merged_fields, rows)
+        save_batch_items_metadata(best_dir, items_meta)
+        _guided_save_undo_entries(best_dir, ents)
+        _guided_sqlite_sync_safe(str(entry.get("batch") or best_dir.name), rows, items_meta, list(entry.get("skus") or []), db_path)
+    return 200, {
+        "ok": True,
+        "undone": {
+            "undo_token": entry.get("undo_token"),
+            "action": entry.get("action"),
+            "batch": entry.get("batch") or best_dir.name,
+            "skus": list(entry.get("skus") or []),
+        },
+        "remaining": len(ents),
+    }

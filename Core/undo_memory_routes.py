@@ -57,8 +57,11 @@ DEV_AND_UNDO_ROUTE_PREFIXES = (
     "/api/dev/memory-stats",
     "/api/dev/purge-memory",
     "/api/system/shutdown",
+    "/api/review/guided",
 )
 _OWNED_ROUTE_PREFIXES = DEV_AND_UNDO_ROUTE_PREFIXES
+
+GUIDED_REVIEW_ROUTE_PREFIX = "/api/review/guided"
 
 _MEM_STATS_CACHE_LOCK = threading.Lock()
 _MEM_STATS_TTL_SECONDS = 2.5
@@ -73,12 +76,22 @@ def invalidate_memory_stats_cache() -> None:
 
 
 def _resolve_daily_log_dir() -> Path:
+    """
+    v0.29.0-beta.9 (C5): delegates to `Core.master_logger.get_daily_log_dir()` (flattened
+    `BASE_DIR/Logs/YYYY-MM-DD`). Guarded fallback when that helper is unavailable/raises:
+    `<CARDS_BASE_DIR or Core.config.BASE_DIR>/Logs/YYYY-MM-DD` (ISO date folder).
+    """
+    try:
+        from Core.master_logger import get_daily_log_dir as _get_daily_log_dir
+
+        day_dir = Path(_get_daily_log_dir())
+        day_dir.mkdir(parents=True, exist_ok=True)
+        return day_dir
+    except Exception:
+        pass
     env_base = os.environ.get("CARDS_BASE_DIR", "").strip()
-    if env_base:
-        base_root = Path(env_base) / "Logs" / "Logs"
-    else:
-        base_root = Path(getattr(_cfg, "DAILY_LOGS_ROOT", Path(_cfg.BASE_DIR) / "Logs" / "Logs"))
-    day_dir = base_root / datetime.now().strftime("%Y%m%d")
+    base_dir = Path(env_base) if env_base else Path(getattr(_cfg, "BASE_DIR", Path.cwd()))
+    day_dir = base_dir / "Logs" / datetime.now().strftime("%Y-%m-%d")
     day_dir.mkdir(parents=True, exist_ok=True)
     return day_dir
 
@@ -258,6 +271,114 @@ def _parse_int(val: Any, default: int, *, min_val: int = 1, max_val: int = 500) 
     return max(min_val, min(max_val, n))
 
 
+def _resolve_guided_batches_dir(ctx: dict[str, Any]) -> Path:
+    raw = ctx.get("batches_dir") if isinstance(ctx, dict) else None
+    if raw:
+        return Path(raw)
+    return Path(getattr(_cfg, "BATCHES_DIR", Path(_cfg.BASE_DIR) / "Inventory" / "Batches"))
+
+
+def _bump_batches_revision_safe(ctx: dict[str, Any]) -> None:
+    bump_fn = ctx.get("bump_revision") if isinstance(ctx, dict) else None
+    if callable(bump_fn):
+        try:
+            bump_fn("batches")
+            return
+        except Exception:
+            pass
+    try:
+        import sys
+
+        for mod_name in ("launch_tabulas_hub", "__main__"):
+            hub_mod = sys.modules.get(mod_name)
+            fn = getattr(hub_mod, "_bump_revision", None) if hub_mod is not None else None
+            if callable(fn):
+                fn("batches")
+                return
+    except Exception:
+        pass
+
+
+def _handle_guided_review_route(
+    m_up: str,
+    clean_route: str,
+    query_params: dict | None,
+    body: dict,
+    ctx: dict[str, Any],
+) -> tuple[int, dict]:
+    """Dispatches `/api/review/guided/*` (potential-matches, apply-match, split, undo, undo-stack)."""
+    from Core.review_api_helpers import (
+        guided_apply_match,
+        guided_get_potential_matches,
+        guided_split_card,
+        guided_undo,
+        guided_undo_stack_listing,
+    )
+
+    sub = clean_route[len(GUIDED_REVIEW_ROUTE_PREFIX):].strip("/")
+    batches_dir = _resolve_guided_batches_dir(ctx)
+    db_override = Path(ctx["queue_db_path"]) if ctx.get("queue_db_path") else None
+
+    def _batch_arg() -> str:
+        return (
+            str(body.get("batch") or body.get("batch_name") or body.get("batchName") or "").strip()
+            or _first_query_param(query_params, "batch", "batch_name", "batchName")
+        )
+
+    def _sku_arg() -> str:
+        return str(body.get("sku") or body.get("SKU") or "").strip() or _first_query_param(query_params, "sku", "SKU")
+
+    if sub == "potential-matches" and m_up in ("GET", "POST"):
+        b_name, sku = _batch_arg(), _sku_arg()
+        if not b_name or not sku:
+            return 400, {"ok": False, "error": "missing_params", "message": "batch and sku are required."}
+        return guided_get_potential_matches(batches_dir, b_name, sku)
+
+    if sub == "apply-match" and m_up == "POST":
+        b_name, sku = _batch_arg(), _sku_arg()
+        if not b_name or not sku:
+            return 400, {"ok": False, "error": "missing_params", "message": "batch and sku are required."}
+        cand = body.get("candidate") if isinstance(body.get("candidate"), dict) else None
+        st, res = guided_apply_match(
+            batches_dir,
+            b_name,
+            sku,
+            rank=body.get("rank"),
+            candidate=cand,
+            scope=str(body.get("scope") or "single"),
+            db_path=db_override,
+        )
+        if st == 200:
+            _bump_batches_revision_safe(ctx)
+            _log_master_safe(
+                "GUIDED_REVIEW",
+                f"apply-match batch={b_name} sku={sku} scope={res.get('scope')} bumped={len(res.get('bumped') or [])} "
+                f"discrepancies={len(res.get('discrepancies') or [])}",
+            )
+        return st, res
+
+    if sub == "split" and m_up == "POST":
+        b_name, sku = _batch_arg(), _sku_arg()
+        if not b_name or not sku:
+            return 400, {"ok": False, "error": "missing_params", "message": "batch and sku are required."}
+        st, res = guided_split_card(batches_dir, b_name, sku, db_path=db_override)
+        if st == 200:
+            _bump_batches_revision_safe(ctx)
+        return st, res
+
+    if sub == "undo" and m_up == "POST":
+        st, res = guided_undo(batches_dir, _batch_arg() or None, db_path=db_override)
+        if st == 200:
+            _bump_batches_revision_safe(ctx)
+            _log_master_safe("GUIDED_REVIEW", f"undo {res.get('undone', {}).get('action')} batch={res.get('undone', {}).get('batch')}")
+        return st, res
+
+    if sub == "undo-stack" and m_up == "GET":
+        return guided_undo_stack_listing(batches_dir, _batch_arg() or None)
+
+    return 404, {"ok": False, "error": "unknown_route", "message": f"Unknown guided review route: {m_up} {clean_route}"}
+
+
 def handle_undo_memory_http_request(
     method: str,
     route: str,
@@ -291,6 +412,10 @@ def handle_undo_memory_http_request(
     ctx = server_context if isinstance(server_context, dict) else {}
 
     try:
+        # 0. v0.29.0-beta.9 Guided Review routes (C6)
+        if clean_route == GUIDED_REVIEW_ROUTE_PREFIX or clean_route.startswith(GUIDED_REVIEW_ROUTE_PREFIX + "/"):
+            return _handle_guided_review_route(m_up, clean_route, query_params, body, ctx)
+
         # 1. GET /api/inventory/committed-batches
         if clean_route == "/api/inventory/committed-batches" and m_up == "GET":
             inc_undone = _parse_bool(

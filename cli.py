@@ -637,14 +637,16 @@ class _WorkerStdoutTee:
 def _resolve_live_daily_logs_root() -> Path:
     import Core.config as _cfg_mod
     cfg_dlr = Path(getattr(_cfg_mod, "DAILY_LOGS_ROOT", DAILY_LOGS_ROOT))
+    init_b0 = getattr(_cfg_mod, "_INITIAL_BASE_DIR", Path("__none__"))
+    # v0.29.0-beta.9 (C5): flattened `<BASE>/Logs`; legacy `<BASE>/Logs/Logs` also treated as a default
+    default_dlrs = (init_b0 / "Logs", init_b0 / "Logs" / "Logs")
     if DAILY_LOGS_ROOT != cfg_dlr:
-        init_dlr = getattr(_cfg_mod, "_INITIAL_BASE_DIR", Path("__none__")) / "Logs" / "Logs"
-        if DAILY_LOGS_ROOT == init_dlr:
+        if DAILY_LOGS_ROOT in default_dlrs:
             return cfg_dlr
     live_base = _cfg_mod.get_live_base_dir()
     init_b = getattr(_cfg_mod, "_INITIAL_BASE_DIR", live_base)
-    if live_base != init_b and DAILY_LOGS_ROOT == init_b / "Logs" / "Logs":
-        return live_base / "Logs" / "Logs"
+    if live_base != init_b and DAILY_LOGS_ROOT in (init_b / "Logs", init_b / "Logs" / "Logs"):
+        return live_base / "Logs"
     return Path(DAILY_LOGS_ROOT)
 
 
@@ -1125,6 +1127,29 @@ def resume_active_job(lane: Optional[str] = None) -> bool:
             state["updated_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
             _atomic_write_json_file(get_lane_state_file(target_lane), state)
             _atomic_write_json_file(_resolve_live_active_job_state_file(), state)
+    # v0.29.0-beta.9 pause->resume stall fix (C4):
+    #  1. A queue-level pause (`pause_scan_queue`) also blocks scan consumers; a per-lane Resume must clear it.
+    #  2. Clear stale PAUSED flags left in `job_state_<slot>.json` / `active_job_state.json` (same job_id kept).
+    try:
+        if str(state.get("job_type") or "") in ("scan_ingest", "stage2_polish"):
+            from Core.global_scan_queue import clear_queue_pause_for_lane_resume
+
+            if clear_queue_pause_for_lane_resume():
+                was_paused = True
+    except Exception:
+        pass
+    try:
+        from Core.job_checkpoints import clear_stale_paused_flags
+
+        if clear_stale_paused_flags(
+            [get_lane_state_file(target_lane), _resolve_live_active_job_state_file()],
+            lane=target_lane,
+            pause_flag_active=is_lane_paused(target_lane),
+            now_epoch=now_ep,
+        ):
+            was_paused = True
+    except Exception:
+        pass
     if was_paused:
         append_job_log("▶️ Resume requested.", lane=target_lane)
         _safe_log_worker_event(
@@ -1806,7 +1831,8 @@ def start_or_queue_background_job(
         log_ts = datetime.now().strftime("%Y%m%d_%H%M%S")
         live_logs_dir = _resolve_live_logs_dir()
         payload_file = live_logs_dir / f"bg_job_payload_{target_slot}_{int(time.time()*1000)}.json"
-        payload_file.write_text(
+        atomic_write_text(
+            payload_file,
             json.dumps(
                 {
                     "lane": target_slot,
@@ -2519,7 +2545,7 @@ def save_and_sync_all_scheduled_jobs(jobs_list: list[dict]) -> tuple[list[dict],
             subprocess.run(["schtasks", "/Delete", "/TN", removed_tn, "/F"], capture_output=True, text=True, timeout=6)
             sync_msgs.append(f"🗑️ Deleted removed OS task '{removed_tn}'")
 
-    UNIFIED_SCHEDULES_FILE.write_text(json.dumps(cleaned_jobs, indent=2), encoding="utf-8")
+    atomic_write_text(UNIFIED_SCHEDULES_FILE, json.dumps(cleaned_jobs, indent=2), encoding="utf-8")
     return cleaned_jobs, sync_msgs or [f"Saved {len(cleaned_jobs)} scheduled job(s)."]
 
 
@@ -2583,12 +2609,26 @@ def run_startup_maintenance(keep_logs_days: int = 30, keep_recent_updates: int =
     archived_log_dirs = 0
     archived_reports = 0
     cutoff_dt = datetime.now() - timedelta(days=keep_logs_days)
-    cutoff_ymd = cutoff_dt.strftime("%Y%m%d")
+    cutoff_day = datetime(cutoff_dt.year, cutoff_dt.month, cutoff_dt.day)
 
-    if DAILY_LOGS_ROOT.exists():
-        for d in sorted(DAILY_LOGS_ROOT.iterdir()):
-            if d.is_dir() and re.fullmatch(r"\d{8}", d.name) and d.name < cutoff_ymd:
-                dst_d = ARCHIVE_LOGS_DIR / f"{d.name[:4]}-{d.name[4:6]}" / d.name
+    # v0.29.0-beta.9 (C5): prune BOTH ISO `YYYY-MM-DD` and legacy `YYYYMMDD` day folders from the
+    # flattened root and any legacy `Logs\Logs` root; non-date folders (Reports, Logs) are never touched.
+    _parse_day = getattr(_cfg, "parse_daily_log_dir_name", None)
+    prune_roots: list[Path] = [Path(DAILY_LOGS_ROOT)]
+    for leg_r in list(getattr(_cfg, "LEGACY_DAILY_LOGS_ROOTS", []) or []) + [Path(DAILY_LOGS_ROOT) / "Logs"]:
+        if Path(leg_r) not in prune_roots:
+            prune_roots.append(Path(leg_r))
+    for prune_root in prune_roots:
+        if not prune_root.exists():
+            continue
+        for d in sorted(prune_root.iterdir()):
+            if not d.is_dir():
+                continue
+            d_dt = _parse_day(d.name) if callable(_parse_day) else (
+                datetime.strptime(d.name, "%Y%m%d") if re.fullmatch(r"\d{8}", d.name) else None
+            )
+            if d_dt is not None and d_dt < cutoff_day:
+                dst_d = ARCHIVE_LOGS_DIR / d_dt.strftime("%Y-%m") / d.name
                 try:
                     dst_d.parent.mkdir(parents=True, exist_ok=True)
                     moved_ok = False
@@ -2651,7 +2691,7 @@ def run_startup_maintenance(keep_logs_days: int = 30, keep_recent_updates: int =
                 if st_d.get("status") == "RUNNING" and not _is_pid_running(int(st_d.get("pid", 0))):
                     st_d["status"] = "IDLE"
                     st_d["current_item"] = "Cleaned orphaned state on startup"
-                    sf.write_text(json.dumps(st_d, indent=2), encoding="utf-8")
+                    _atomic_write_json_file(sf, st_d)
                     cleaned_orphans += 1
             except Exception:
                 pass
@@ -2998,6 +3038,21 @@ def write_job_state(
     )
     tot = max(1, int(total))
     cur = min(tot, max(0, int(current)))
+    if same_run and status in ("RUNNING", "PAUSED") and str(prev_obj.get("job_type") or "") == str(job_type or ""):
+        try:
+            prev_tot = max(0, int(prev_obj.get("total") or 0))
+            prev_cur = max(0, int(prev_obj.get("current") or 0))
+            if tot <= 1 < prev_tot:
+                tot = prev_tot
+            if tot == prev_tot:
+                cur = max(cur, min(tot, prev_cur))
+        except Exception:
+            pass
+    eff_job_id = (
+        str(prev_obj.get("job_id") or "").strip()
+        if same_run and str(prev_obj.get("job_id") or "").strip()
+        else f"{str(lane or 'slot_1').strip()}:{str(job_type or 'task').strip()}:{int(s_ep)}"
+    )
     if status == "COMPLETED":
         pct = 100
     elif percent_override is not None:
@@ -3073,6 +3128,7 @@ def write_job_state(
         cf_reason = ""
 
     state_payload = {
+        "job_id": eff_job_id,
         "lane": lane,
         "base_lane": base_lane_from_slot(lane),
         "status": status,
@@ -4377,6 +4433,22 @@ def run_background_job_from_file(payload_path: Path):
                     st_now = json.loads(sf_hb.read_text(encoding="utf-8-sig"))
                     if st_now.get("status") in ("RUNNING", "PAUSED") and int(st_now.get("pid", 0)) in (my_pid, 0):
                         now_h = time.time()
+                        if (
+                            st_now.get("status") == "PAUSED"
+                            and int(st_now.get("pid", 0) or 0) == my_pid
+                            and not is_lane_paused(target_lane)
+                        ):
+                            # v0.29.0-beta.9: stale PAUSED (heartbeat raced a Resume) -> RUNNING, fold paused time
+                            p_ep_stale = st_now.get("paused_at_epoch")
+                            if p_ep_stale is not None and float(p_ep_stale or 0.0) > 0.0:
+                                st_now["total_paused_seconds"] = round(
+                                    max(0.0, float(st_now.get("total_paused_seconds") or 0.0))
+                                    + max(0.0, now_h - float(p_ep_stale)),
+                                    3,
+                                )
+                            st_now["status"] = "RUNNING"
+                            st_now["pause_reason"] = ""
+                            st_now["paused_at_epoch"] = None
                         st_now["pid"] = my_pid
                         st_now["updated_epoch"] = now_h
                         tot_p_h = max(0.0, float(st_now.get("total_paused_seconds") or 0.0))

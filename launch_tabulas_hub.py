@@ -15,6 +15,7 @@ import errno
 from http.cookies import SimpleCookie
 import hashlib
 import json
+import logging
 import math
 import mimetypes
 import os
@@ -26,6 +27,7 @@ import threading
 import time
 import traceback
 import uuid
+import warnings
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -310,6 +312,48 @@ try:
     _install_hub_secret_redactor()
 except Exception:
     pass
+
+
+def _safe_long_path(p) -> str:
+    """C9: long-path / Windows MAX_PATH-safe string for PIL/cv2 opens (falls back to `str(p)`)."""
+    try:
+        from Core.safe_image_io import long_path
+
+        return long_path(p)
+    except Exception:
+        return str(p)
+
+
+def _current_app_mode_safe() -> str:
+    """C3: effective mode of THIS process (`sandbox` only when paths were redirected at import)."""
+    try:
+        import Core.config as _cfg_m
+
+        return "sandbox" if bool(getattr(_cfg_m, "SANDBOX_ACTIVE_AT_IMPORT", False)) else "prod"
+    except Exception:
+        return "prod"
+
+
+def _sandbox_active_safe() -> bool:
+    return _current_app_mode_safe() == "sandbox"
+
+
+def _get_log_viewer_roots() -> list[Path]:
+    """C5: active `DAILY_LOGS_ROOT` first, then read-only legacy roots (`<root>/Logs` + config legacy list)."""
+    roots: list[Path] = [Path(DAILY_LOGS_ROOT)]
+    try:
+        import Core.config as _cfg_l
+
+        legacy = list(getattr(_cfg_l, "LEGACY_DAILY_LOGS_ROOTS", []) or [])
+        # When this module's DAILY_LOGS_ROOT was overridden (tests / %TEMP%), never mix in config's legacy roots
+        if Path(getattr(_cfg_l, "DAILY_LOGS_ROOT", DAILY_LOGS_ROOT)) != Path(DAILY_LOGS_ROOT):
+            legacy = []
+    except Exception:
+        legacy = []
+    for cand in [Path(DAILY_LOGS_ROOT) / "Logs", *[Path(p) for p in legacy]]:
+        if cand not in roots:
+            roots.append(cand)
+    return roots
 
 
 def _write_ui_action_sync(ui_log: Path, line_str: str, category: str, title: str, message: str, logs_root: Path | None) -> None:
@@ -2068,28 +2112,156 @@ def consolidate_single_react_app_file():
             pass
 
 
+_PREFLIGHT_WIDTH = 84
+_STARTUP_LOG_LOCK = threading.Lock()
+_STARTUP_LOGGING_CONFIGURED = False
+
+
+def clear_terminal_if_tty() -> bool:
+    """Clears the launch console on interactive TTYs (never under pytest or TABULAS_NO_CLEAR=1)."""
+    if os.environ.get("PYTEST_CURRENT_TEST"):
+        return False
+    if str(os.environ.get("TABULAS_NO_CLEAR") or "").strip().lower() in ("1", "true", "yes", "on"):
+        return False
+    try:
+        if not sys.stdout or not sys.stdout.isatty():
+            return False
+        sys.stdout.flush()
+        if os.name == "nt":
+            os.system("cls")
+        else:
+            sys.stdout.write("\033[2J\033[H")
+            sys.stdout.flush()
+        return True
+    except Exception:
+        return False
+
+
+def setup_startup_logging(log_path: Path | None = None) -> Path:
+    """
+    Redirects Python warnings and noisy third-party startup logs into `Logs/startup.log`
+    so the launch terminal only displays the clean pre-flight table and server banner.
+    """
+    global _STARTUP_LOGGING_CONFIGURED
+    import Core.config as _cfg_s
+
+    target = Path(log_path) if log_path is not None else (Path(getattr(_cfg_s, "LOGS_ROOT_DIR", DAILY_LOGS_ROOT)) / "startup.log")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        if target.is_file() and target.stat().st_size > 2 * 1024 * 1024:
+            tail_txt = target.read_text(encoding="utf-8", errors="replace")[-262144:]
+            target.write_text(tail_txt, encoding="utf-8")
+    except Exception:
+        pass
+    try:
+        with _STARTUP_LOG_LOCK:
+            with open(target, "a", encoding="utf-8") as fh:
+                fh.write(f"\n=== Tabulas Hub Startup {_dt_datetime.now().strftime('%Y-%m-%d %H:%M:%S')} (pid={os.getpid()}) ===\n")
+    except Exception:
+        pass
+
+    def _startup_showwarning(message, category, filename, lineno, file=None, line=None):
+        try:
+            formatted = warnings.formatwarning(message, category, filename, lineno, line=line)
+            with _STARTUP_LOG_LOCK:
+                with open(target, "a", encoding="utf-8") as fh:
+                    fh.write(f"[{_dt_datetime.now().strftime('%H:%M:%S')}] {formatted.rstrip()}\n")
+        except Exception:
+            pass
+
+    warnings.showwarning = _startup_showwarning
+    warnings.simplefilter("default")
+
+    if not _STARTUP_LOGGING_CONFIGURED:
+        _STARTUP_LOGGING_CONFIGURED = True
+        try:
+            root_logger = logging.getLogger()
+            fh = logging.FileHandler(target, encoding="utf-8")
+            fh.setLevel(logging.INFO)
+            fh.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s"))
+            for h in list(root_logger.handlers):
+                if isinstance(h, logging.StreamHandler) and not isinstance(h, logging.FileHandler):
+                    h.setLevel(logging.ERROR)
+            root_logger.addHandler(fh)
+            for noisy in ("urllib3", "requests", "PIL", "onnxruntime", "matplotlib", "werkzeug", "numba", "asyncio", "huggingface_hub"):
+                logging.getLogger(noisy).setLevel(logging.WARNING)
+        except Exception:
+            pass
+    return target
+
+
+def _truncate_cell(text: str, width: int, *, left_elide: bool = False) -> str:
+    s = str(text or "")
+    if len(s) <= width:
+        return s
+    if width <= 3:
+        return s[:width]
+    if left_elide:
+        return "..." + s[-(width - 3):]
+    return s[: width - 3] + "..."
+
+
+def format_preflight_table(
+    rows: list[tuple[str, str, str]],
+    *,
+    title: str = "",
+    width: int = _PREFLIGHT_WIDTH,
+) -> list[str]:
+    """Formats a fixed-width pre-flight table where every line stays within `width` characters."""
+    w = max(60, int(width))
+    c1, c2 = 24, 6
+    c3 = w - c1 - c2 - 6  # " | " x 2 == 6
+    sep = "=" * w
+    rule = f"{'-' * c1}-+-{'-' * c2}-+-{'-' * c3}"
+    lines: list[str] = [sep]
+    if title:
+        lines.append(_truncate_cell(title, w))
+        lines.append(sep)
+    lines.append(f"{'Check':<{c1}} | {'Status':<{c2}} | {'Detail':<{c3}}")
+    lines.append(rule)
+    for label, status, detail in rows:
+        l_s = _truncate_cell(label, c1)
+        st_s = _truncate_cell(status, c2)
+        d_s = _truncate_cell(detail, c3, left_elide=True)
+        lines.append(f"{l_s:<{c1}} | {st_s:<{c2}} | {d_s:<{c3}}")
+    lines.append(sep)
+    return lines
+
+
 def run_health_check() -> bool:
-    print("=" * 72)
-    print(f"TABULAS CARD HUB PRE-FLIGHT CHECK ({HUB_DIR})")
-    print("=" * 72)
+    mode_tag = "SANDBOX" if _sandbox_active_safe() else "PROD"
     if not HUB_DIR.exists():
-        print(f"[ERROR] Hub directory not found: {HUB_DIR}")
+        for ln in format_preflight_table(
+            [("Hub Directory", "ERR", f"Not found: {HUB_DIR}")],
+            title=f"TABULAS CARD HUB PRE-FLIGHT CHECK ({HUB_DIR}) [{mode_tag}]",
+        ):
+            print(ln)
         return False
     consolidate_single_react_app_file()
 
+    if _sandbox_active_safe():
+        try:
+            import Core.config as _cfg_sb
+
+            if not _cfg_sb.is_sandbox_seeded():
+                _cfg_sb.seed_sandbox_data()
+        except Exception:
+            pass
+
+    rows: list[tuple[str, str, str]] = []
     # Automatically run updater.py on startup to apply any new packages in .\Updates
     try:
         import updater
         upd_res = updater.check_and_apply_pending_updates(auto_apply=True)
-        print(f"  [UPDATER] {upd_res.get('message')}")
+        rows.append(("Auto-Updater", "OK", str(upd_res.get("message") or "Checked")))
     except Exception as e:
-        print(f"  [UPDATER] Startup check skipped: {e}")
+        rows.append(("Auto-Updater", "WARN", f"Skipped: {e}"))
     try:
         import cli
         maint_res = cli.run_startup_maintenance()
-        print(f"  [SYSTEM]  {maint_res.get('message')}")
+        rows.append(("Startup Maintenance", "OK", str(maint_res.get("message") or "Complete")))
     except Exception as e:
-        print(f"  [SYSTEM]  Startup maintenance skipped: {e}")
+        rows.append(("Startup Maintenance", "WARN", f"Skipped: {e}"))
 
     def _resolve_code_path(rel_p: str) -> Path:
         for root_c in (APP_DIR, HUB_DIR, _SCRIPT_DIR):
@@ -2125,13 +2297,19 @@ def run_health_check() -> bool:
                 else:
                     cnt = sum(1 for p in path.iterdir() if p.is_file())
                     detail = f"{cnt:,} files"
-                print(f"  [OK] {label:<24} : {path} ({detail})")
+                rows.append((label, "OK", f"{path} ({detail})"))
             else:
                 size_mb = path.stat().st_size / (1024.0 * 1024.0)
                 size_str = f"{size_mb:,.1f} MB" if size_mb >= 1.0 else f"{path.stat().st_size / 1024.0:,.1f} KB"
-                print(f"  [OK] {label:<24} : {path} ({size_str})")
+                rows.append((label, "OK", f"{path} ({size_str})"))
         else:
-            print(f"  [--] {label:<24} : {path} (not created yet)")
+            rows.append((label, "--", f"{path} (not created yet)"))
+
+    for ln in format_preflight_table(
+        rows,
+        title=f"TABULAS CARD HUB PRE-FLIGHT CHECK ({HUB_DIR}) [{mode_tag}]",
+    ):
+        print(ln)
     return True
 
 
@@ -2911,13 +3089,13 @@ def _lookup_template_with_synthetic_fallback(
         if not peer_paths:
             return res
 
-        with Image.open(base_front_path) as bim:
+        with Image.open(_safe_long_path(base_front_path)) as bim:
             base_rgb = np.asarray(bim.convert("RGB"), dtype=np.uint8)
 
         peer_rgbs: list[np.ndarray] = []
         for pp in peer_paths:
             try:
-                with Image.open(pp) as pim:
+                with Image.open(_safe_long_path(pp)) as pim:
                     peer_rgbs.append(np.asarray(pim.convert("RGB"), dtype=np.uint8))
             except Exception:
                 continue
@@ -4150,6 +4328,7 @@ DEV_AND_UNDO_ROUTE_PREFIXES = (
     "/api/dev/memory-stats",
     "/api/dev/purge-memory",
     "/api/system/shutdown",
+    "/api/review/guided",
 )
 _UNDO_MEMORY_ROUTE_PREFIXES = DEV_AND_UNDO_ROUTE_PREFIXES
 
@@ -4822,6 +5001,15 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
         if self._maybe_dispatch_undo_memory_route("GET", route, query, {}):
             return
 
+        if route in ("/api/health/full", "/api/jobs/live", "/api/sandbox/status", "/api/market/active-supply"):
+            # v0.29.0-beta.9 ops routes (C1 / C3 / C4 / C7) dispatched via Core.health_checks
+            from Core.health_checks import handle_ops_http_request
+
+            ops_res = handle_ops_http_request("GET", route, query, {})
+            if ops_res is not None:
+                self._send_json(ops_res[1], status=int(ops_res[0]), no_cache=True)
+                return
+
         if route == "/api/status":
             rev_s = _compute_status_revision()
             if self._check_etag_304(rev_s):
@@ -4853,6 +5041,8 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                 "setLibraryDir": str(SET_LIBRARY_DIR),
                 "modules": inspect_all_module_versions(pending_updates_map=pending_mod_map),
                 "resumeState": load_resume_state(),
+                "app_mode": _current_app_mode_safe(),
+                "sandbox_active": _sandbox_active_safe(),
                 "updater": {
                     "status": upd_check.get("status"),
                     "current_version": APP_VERSION,
@@ -5172,22 +5362,51 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
         if route == "/api/logs/list":
             from datetime import datetime
             files_out = []
-            if DAILY_LOGS_ROOT.exists():
-                cands = [p for p in DAILY_LOGS_ROOT.rglob("*.log") if p.is_file()]
-                cands.sort(key=lambda p: p.stat().st_mtime if p.exists() else 0, reverse=True)
-                for p in cands[:80]:
+            seen_log_paths: set[str] = set()
+            cands: list[tuple[Path, Path]] = []
+            # v0.29.0-beta.9 (C5): flattened root first, then read-only legacy `Logs\Logs` roots
+            viewer_roots = _get_log_viewer_roots()
+            legacy_resolved: set[Path] = set()
+            for lr in viewer_roots[1:]:
+                try:
+                    legacy_resolved.add(lr.resolve())
+                except Exception:
+                    legacy_resolved.add(lr)
+            for idx_r, lg_root in enumerate(viewer_roots):
+                if not lg_root.exists():
+                    continue
+                for p in lg_root.rglob("*.log"):
+                    try:
+                        p_res = p.resolve()
+                        if idx_r == 0 and any(lr in p_res.parents for lr in legacy_resolved):
+                            continue
+                        key_p = os.path.normcase(str(p_res))
+                    except Exception:
+                        key_p = os.path.normcase(str(p))
+                    if key_p in seen_log_paths or not p.is_file():
+                        continue
+                    seen_log_paths.add(key_p)
+                    cands.append((lg_root, p))
+            if cands:
+                cands.sort(key=lambda rp: rp[1].stat().st_mtime if rp[1].exists() else 0, reverse=True)
+                for lg_root, p in cands[:80]:
                     try:
                         st = p.stat()
                         files_out.append({
                             "name": p.name,
-                            "relPath": p.relative_to(DAILY_LOGS_ROOT).as_posix(),
+                            "relPath": p.relative_to(lg_root).as_posix(),
                             "fullPath": str(p),
                             "sizeKb": round(st.st_size / 1024.0, 1),
                             "modified": datetime.fromtimestamp(st.st_mtime).strftime("%Y-%m-%d %H:%M:%S"),
+                            "legacy": lg_root != DAILY_LOGS_ROOT,
                         })
                     except Exception:
                         continue
-            self._send_json({"files": files_out, "logsDir": str(DAILY_LOGS_ROOT)})
+            self._send_json({
+                "files": files_out,
+                "logsDir": str(DAILY_LOGS_ROOT),
+                "legacyLogsDirs": [str(r) for r in _get_log_viewer_roots()[1:]],
+            })
             return
 
         if route == "/api/logs/download":
@@ -5199,9 +5418,20 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                 self.end_headers()
                 return
             try:
-                logs_root = DAILY_LOGS_ROOT.resolve()
-                target_log = (DAILY_LOGS_ROOT / rel_f).resolve()
-                if not target_log.is_relative_to(logs_root):
+                target_log = None
+                inside_any_root = False
+                for lg_root in _get_log_viewer_roots():
+                    lg_res = lg_root.resolve()
+                    cand_log = (lg_root / rel_f).resolve()
+                    if not cand_log.is_relative_to(lg_res):
+                        continue
+                    inside_any_root = True
+                    if cand_log.is_file():
+                        target_log = cand_log
+                        break
+                    if target_log is None:
+                        target_log = cand_log
+                if not inside_any_root or target_log is None:
                     self._last_http_status = 403
                     self.send_response(403)
                     self.send_header("Content-Length", "0")
@@ -5309,7 +5539,7 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                 return
 
             try:
-                with Image.open(resolved_img) as im:
+                with Image.open(_safe_long_path(resolved_img)) as im:
                     rgb = im.convert("RGB")
                     iw, ih = rgb.size
                     pad_f = max(0.0, min(0.25, pad_f))
@@ -6392,6 +6622,17 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                     payload = {}
         else:
             payload = {}
+
+        if route.startswith("/api/health/fix/") or route in ("/api/sandbox/toggle", "/api/market/active-supply/refresh"):
+            # v0.29.0-beta.9 ops routes (C2 / C3 / C7) dispatched via Core.health_checks
+            from Core.health_checks import handle_ops_http_request
+
+            ops_res = handle_ops_http_request("POST", route, query, payload if isinstance(payload, dict) else {})
+            if ops_res is not None:
+                if route == "/api/sandbox/toggle" and int(ops_res[0]) == 200:
+                    _bump_revision("status")
+                self._send_json(ops_res[1], status=int(ops_res[0]), no_cache=True)
+                return
 
         if route == "/api/security/mobile-session":
             from Core.secret_vault import (
@@ -11348,7 +11589,9 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
 
         if route == "/api/jobs/pause" and isinstance(payload, dict):
             import cli
-            target_lane_pause = str(payload.get("lane") or "slot_1")
+            from Core.health_checks import get_job_for_lane, resolve_job_lane
+
+            target_lane_pause = resolve_job_lane(payload)
             pause_reason = str(payload.get("reason") or "")
             cli.pause_active_job(
                 lane=target_lane_pause,
@@ -11357,17 +11600,31 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
             _bump_revision("lanes")
             _bump_revision("checkpoints")
             _log_worker_event_safe("job_pause", lane=target_lane_pause, details={"reason": pause_reason})
-            self._send_json({"success": True, "lanes": _get_live_lanes_and_logs()})
+            self._send_json({
+                "ok": True,
+                "success": True,
+                "lane": target_lane_pause,
+                "job": get_job_for_lane(target_lane_pause, cli_mod=cli),
+                "lanes": _get_live_lanes_and_logs(),
+            })
             return
 
         if route == "/api/jobs/resume" and isinstance(payload, dict):
             import cli
-            target_lane_res = str(payload.get("lane") or "slot_1")
+            from Core.health_checks import get_job_for_lane, resolve_job_lane
+
+            target_lane_res = resolve_job_lane(payload)
             cli.resume_active_job(lane=target_lane_res)
             _bump_revision("lanes")
             _bump_revision("checkpoints")
             _log_worker_event_safe("job_resume", lane=target_lane_res)
-            self._send_json({"success": True, "lanes": _get_live_lanes_and_logs()})
+            self._send_json({
+                "ok": True,
+                "success": True,
+                "lane": target_lane_res,
+                "job": get_job_for_lane(target_lane_res, cli_mod=cli),
+                "lanes": _get_live_lanes_and_logs(),
+            })
             return
 
         if route == "/api/jobs/resume-checkpoint" and isinstance(payload, dict):
@@ -12270,18 +12527,20 @@ def launch_zero_node_python_react_server(port: int = 5000, force_browser: bool =
     _ACTIVE_FORCE_BROWSER = bool(force_browser)
     _ACTIVE_OPEN_WINDOW = bool(open_window)
 
-    print("\n" + "=" * 72)
-    print("🚀 TABULAS CARD HUB (DESKTOP APP + FULL PYTHON REST API) IS LIVE!")
+    mode_banner = "SANDBOX" if _sandbox_active_safe() else "PROD"
+    print("\n" + "=" * _PREFLIGHT_WIDTH)
+    print(f"🚀 TABULAS CARD HUB (DESKTOP APP + FULL PYTHON REST API) IS LIVE! [{mode_banner}]")
     print(f"   Local API   : {url}")
     print(f"   Hub Dir     : {HUB_DIR}")
     print(f"   Set Library : {SET_LIBRARY_DIR}")
     print(f"   Logs Dir    : {DAILY_LOGS_ROOT}")
-    print("=" * 72)
+    print("=" * _PREFLIGHT_WIDTH)
     _log_master_safe(
         "STARTUP",
         f"Tabulas Card Hub server listening on {url}",
         extra={
             "port": int(port),
+            "app_mode": _current_app_mode_safe(),
             "hub_dir": str(HUB_DIR),
             "set_library_dir": str(SET_LIBRARY_DIR),
             "daily_logs_root": str(DAILY_LOGS_ROOT),
@@ -12294,6 +12553,12 @@ def launch_zero_node_python_react_server(port: int = 5000, force_browser: bool =
     _start_background_cache_prewarm()
     _start_background_vendor_js_prewarm()
     _start_background_proxy_bootstrap()
+    try:
+        from Core.health_checks import start_startup_health_sweep
+
+        start_startup_health_sweep()
+    except Exception:
+        pass
     try:
         from Core.memory_manager import register_graceful_shutdown_hooks
 
@@ -12401,7 +12666,11 @@ def launch_zero_node_python_react_server(port: int = 5000, force_browser: bool =
 
 
 def main():
+    os.environ.setdefault("ORT_LOG_SEVERITY_LEVEL", "3")
+    os.environ.setdefault("TF_CPP_MIN_LOG_LEVEL", "3")
     set_windows_app_user_model_id()
+    clear_terminal_if_tty()
+    setup_startup_logging()
     parser = argparse.ArgumentParser(description="Launch Tabulas Card Management Hub")
     parser.add_argument("--browser", action="store_true", help="Open in default web browser instead of standalone desktop window")
     parser.add_argument(

@@ -21,6 +21,7 @@ from collections import OrderedDict
 import hashlib
 import json
 import math
+import os
 import re
 import threading
 from dataclasses import dataclass, field
@@ -1900,6 +1901,47 @@ def filter_candidates_by_card_size(
     return candidates
 
 
+def _safe_long_path_str(p: Path | str) -> str:
+    """Windows long-path aware string (C9 `Core.safe_image_io.long_path` with local fallback)."""
+    try:
+        from Core.safe_image_io import long_path as _lp
+
+        return str(_lp(p))
+    except Exception:
+        s = str(p)
+        if os.name == "nt" and len(s) > 240 and not s.startswith("\\\\?\\"):
+            try:
+                s_abs = os.path.abspath(s)
+            except Exception:
+                s_abs = s
+            if s_abs.startswith("\\\\"):
+                return "\\\\?\\UNC\\" + s_abs.lstrip("\\")
+            return "\\\\?\\" + s_abs
+        return s
+
+
+def _imread_bgr_safe(p: Path | str, flags: int = cv2.IMREAD_COLOR) -> Optional[np.ndarray]:
+    """
+    Unicode / long-path safe `cv2.imread` replacement: prefers `Core.safe_image_io.imread_safe` (C9),
+    falling back to `np.fromfile` + `cv2.imdecode` (never raises; returns None on failure).
+    """
+    try:
+        from Core.safe_image_io import imread_safe as _imread_safe
+
+        return _imread_safe(p, flags)
+    except ImportError:
+        pass
+    except Exception:
+        return None
+    try:
+        buf = np.fromfile(_safe_long_path_str(p), dtype=np.uint8)
+        if buf.size == 0:
+            return None
+        return cv2.imdecode(buf, flags)
+    except Exception:
+        return None
+
+
 def _load_rgb_image_any(src: Any) -> Optional[np.ndarray]:
     """Loads a PIL Image, numpy ndarray, or filesystem path into an RGB uint8 array."""
     if src is None:
@@ -1907,12 +1949,13 @@ def _load_rgb_image_any(src: Any) -> Optional[np.ndarray]:
     if isinstance(src, (str, Path)):
         p = Path(src)
         if not p.exists() or not p.is_file():
-            return None
+            if not Path(_safe_long_path_str(p)).is_file():
+                return None
         try:
             if Image is not None:
-                with Image.open(p) as im:
+                with Image.open(_safe_long_path_str(p)) as im:
                     return _ensure_rgb_uint8(im)
-            bgr = cv2.imread(str(p), cv2.IMREAD_COLOR)
+            bgr = _imread_bgr_safe(p, cv2.IMREAD_COLOR)
             if bgr is None:
                 return None
             return cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)

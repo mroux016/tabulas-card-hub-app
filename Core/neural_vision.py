@@ -124,6 +124,159 @@ _PAR_GROUP_MATRIX_CACHE: dict[tuple[str, ...], tuple[int, dict[str, np.ndarray]]
 _SPORT_CENTROID_CACHE: Optional[tuple[int, dict[str, np.ndarray]]] = None
 
 
+def _safe_image_open_path(p: Path | str) -> str:
+    """
+    v0.29.0-beta.9 (C9): Windows long-path aware path string for `Image.open`, preferring
+    `Core.safe_image_io.long_path` with a local extended-length-prefix fallback.
+    """
+    try:
+        from Core.safe_image_io import long_path as _lp
+
+        return str(_lp(p))
+    except Exception:
+        s = str(p)
+        if os.name == "nt" and len(s) > 240 and not s.startswith("\\\\?\\"):
+            s_abs = os.path.abspath(s)
+            if s_abs.startswith("\\\\"):
+                return "\\\\?\\UNC\\" + s_abs.lstrip("\\")
+            return "\\\\?\\" + s_abs
+        return s
+
+
+def load_rgb_image_safe(p: Path | str, max_edge: Optional[int] = None) -> Optional[np.ndarray]:
+    """
+    Long-path / unicode safe RGB uint8 loader (PIL first, then `Core.safe_image_io.imread_safe`,
+    then `np.fromfile` + `cv2.imdecode`). Optional `max_edge` downscale. Never raises.
+    """
+    if p is None:
+        return None
+    arr: Optional[np.ndarray] = None
+    try:
+        with Image.open(_safe_image_open_path(p)) as im:
+            im_rgb = im.convert("RGB")
+            if max_edge and max(im_rgb.size) > int(max_edge):
+                im_rgb.thumbnail((int(max_edge), int(max_edge)), Image.Resampling.BILINEAR)
+            arr = np.array(im_rgb)
+    except Exception:
+        arr = None
+    if arr is None:
+        bgr = None
+        try:
+            from Core.safe_image_io import imread_safe as _imread_safe
+
+            bgr = _imread_safe(p, cv2.IMREAD_COLOR)
+        except Exception:
+            try:
+                buf = np.fromfile(_safe_image_open_path(p), dtype=np.uint8)
+                bgr = cv2.imdecode(buf, cv2.IMREAD_COLOR) if buf.size else None
+            except Exception:
+                bgr = None
+        if bgr is None:
+            return None
+        arr = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+        if max_edge and max(arr.shape[:2]) > int(max_edge):
+            sc = float(max_edge) / float(max(arr.shape[:2]))
+            arr = cv2.resize(arr, (max(1, int(arr.shape[1] * sc)), max(1, int(arr.shape[0] * sc))), interpolation=cv2.INTER_AREA)
+    return arr
+
+
+def compute_perceptual_hash_vector(rgb: np.ndarray, hash_size: int = 16) -> Optional[np.ndarray]:
+    """
+    Fallback embedding when DINOv2 is unavailable: L2-normalized, zero-median DCT perceptual-hash
+    vector concatenated with a coarse 4x4x4 RGB histogram so cosine similarity behaves like a
+    (weak) visual embedding. Never raises.
+    """
+    try:
+        if rgb is None or rgb.size == 0:
+            return None
+        rgb3 = np.ascontiguousarray(rgb[..., :3]).astype(np.uint8)
+        gray = cv2.cvtColor(rgb3, cv2.COLOR_RGB2GRAY)
+        small = cv2.resize(gray, (hash_size * 4, hash_size * 4), interpolation=cv2.INTER_AREA).astype(np.float32)
+        dct = cv2.dct(small)[:hash_size, :hash_size].reshape(-1)[1:]
+        dct = dct - float(np.median(dct))
+        dct_n = dct / (float(np.linalg.norm(dct)) + 1e-6)
+        hist = cv2.calcHist([rgb3], [0, 1, 2], None, [4, 4, 4], [0, 256, 0, 256, 0, 256]).reshape(-1)
+        hist = hist / (float(np.linalg.norm(hist)) + 1e-6)
+        vec = np.concatenate([dct_n * 0.8, hist.astype(np.float32) * 0.6]).astype(np.float32)
+        return vec / (float(np.linalg.norm(vec)) + 1e-6)
+    except Exception:
+        return None
+
+
+def embed_front_images_fast(
+    images: list,
+    *,
+    max_edge: int = 448,
+    batch_size: Optional[int] = None,
+    allow_neural: bool = True,
+    progress_cb: Optional[Callable[[int, int], None]] = None,
+) -> tuple[list[Optional[np.ndarray]], str]:
+    """
+    v0.29.0-beta.9 front-only pre-sweep embedder. Accepts file paths, PIL images or RGB arrays.
+    Returns `(vectors, backend)` where backend is `"dinov2"` or `"phash"`. Uses the DINOv2 engine
+    (dGPU with automatic CPU fallback inside the engine) when available, else perceptual hashes.
+    Any DINOv2 failure transparently downgrades to the perceptual-hash path. Never raises.
+    """
+    n = len(images or [])
+    out: list[Optional[np.ndarray]] = [None] * n
+    if n == 0:
+        return out, "none"
+
+    rgbs: list[Optional[np.ndarray]] = []
+    for it in images:
+        rgb = None
+        try:
+            if isinstance(it, np.ndarray):
+                rgb = it
+            elif isinstance(it, Image.Image):
+                im_c = it.convert("RGB")
+                if max(im_c.size) > max_edge:
+                    im_c = im_c.copy()
+                    im_c.thumbnail((max_edge, max_edge), Image.Resampling.BILINEAR)
+                rgb = np.array(im_c)
+            elif it is not None:
+                rgb = load_rgb_image_safe(it, max_edge=max_edge)
+        except Exception:
+            rgb = None
+        rgbs.append(rgb)
+
+    backend = "phash"
+    if allow_neural:
+        try:
+            cfg = load_compute_settings()
+            if bool(cfg.get("enable_neural_embeddings", True)):
+                eng = get_neural_embedding_engine(load_now=True)
+                if eng is not None and eng.is_ready:
+                    valid_idx = [i for i, r in enumerate(rgbs) if r is not None and r.size > 0]
+                    eff_bs = max(1, int(batch_size or get_recommended_neural_batch_size(cfg) or 16))
+                    for c0 in range(0, len(valid_idx), eff_bs):
+                        sub_idx = valid_idx[c0 : c0 + eff_bs]
+                        vecs = eng.extract_embeddings_batch([rgbs[i] for i in sub_idx], batch_size=eff_bs)
+                        for i, v in zip(sub_idx, vecs):
+                            out[i] = np.asarray(v, dtype=np.float32) if v is not None else None
+                        if progress_cb is not None:
+                            try:
+                                progress_cb(min(len(valid_idx), c0 + len(sub_idx)), n)
+                            except Exception:
+                                pass
+                    if any(v is not None for v in out):
+                        backend = "dinov2"
+        except Exception:
+            out = [None] * n
+            backend = "phash"
+
+    if backend != "dinov2":
+        out = [None] * n
+        for i, rgb in enumerate(rgbs):
+            out[i] = compute_perceptual_hash_vector(rgb) if rgb is not None else None
+            if progress_cb is not None and ((i + 1) % 25 == 0 or i + 1 == n):
+                try:
+                    progress_cb(i + 1, n)
+                except Exception:
+                    pass
+    return out, backend
+
+
 def _choose_dml_bucket(n: int, max_bs: int) -> int:
     """Rounds chunk size `n` up to a power-of-2 DirectML bucket <= `max_bs` to avoid shader recompilation."""
     for b in _DML_BATCH_BUCKETS:
@@ -1379,7 +1532,7 @@ def precompute_batch_image_descriptors(
     def _load_rgb(item):
         p_o, k_s, mt_v = item
         try:
-            with Image.open(p_o) as im:
+            with Image.open(_safe_image_open_path(p_o)) as im:
                 return np.array(im.convert("RGB")), p_o, k_s, mt_v
         except Exception:
             return None, p_o, k_s, mt_v
@@ -1620,7 +1773,7 @@ def build_or_update_neural_embedding_index(
     def _load_rgb_fast(item_tuple):
         img_p, _, _, meta = item_tuple
         try:
-            with Image.open(img_p) as im:
+            with Image.open(_safe_image_open_path(img_p)) as im:
                 # Resize to 224x224 on decode threads (also valid for 160x224 color_foil_vec)
                 arr = np.array(im.convert("RGB").resize((224, 224), Image.Resampling.BILINEAR))
             return arr, meta

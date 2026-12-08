@@ -3,17 +3,19 @@ from __future__ import annotations
 # Core/market_engine.py - PHASE 1 (#1-6): GRADING AVAILABILITY, MARKET COMPS,
 # RECOMMENDATION ENGINE (<7.0 GUARD), ALERTS, 5-MODE COMPLETION & CARDS-TO-BUY
 # ==============================================================================
+import base64
 import json
 import os
 import re
 import smtplib
 import subprocess
 import sys
+import threading
 import time
 from datetime import datetime, timezone
 from email.message import EmailMessage
 from pathlib import Path
-from typing import Callable, Optional
+from typing import Any, Callable, Mapping, Optional
 from urllib.parse import quote, urljoin
 
 import numpy as np
@@ -81,6 +83,10 @@ from Core.comp_validator import (
 )
 from Core.graded_cards import is_card_graded
 from Core.rate_learner import get_rate_learner
+import Core.secret_vault as _vault
+
+_ORIG_REQUESTS_GET = requests.get
+_ORIG_REQUESTS_POST = requests.post
 
 
 def _adaptive_http_get(endpoint: str, url: str, headers: dict, timeout: int = 12, allow_redirects: bool = True, max_rl_retries: int = 3):
@@ -3213,4 +3219,373 @@ def generate_cards_to_buy_list(
         "total_count": total_count,
         "missing_count": len(missing_df),
         "estimated_total_cost": total_cost,
+    }
+
+
+# ==============================================================================
+# 7. OFFICIAL eBAY OAUTH2 & BROWSE API CLIENT (v0.29.0-beta.9 C7)
+# ==============================================================================
+EBAY_OAUTH_TOKEN_URL = "https://api.ebay.com/identity/v1/oauth2/token"
+EBAY_BROWSE_SEARCH_URL = "https://api.ebay.com/buy/browse/v1/item_summary/search"
+EBAY_TRADING_CARDS_CATEGORY_ID = "212"
+EBAY_ENDUSER_CTX_US = "contextualLocation=country=US"
+
+_EBAY_OAUTH_LOCK = threading.RLock()
+_EBAY_OAUTH_CACHE: dict[str, Any] = {
+    "token": "",
+    "expires_at": 0.0,
+    "refresh_at": 0.0,
+    "expires_in": None,
+    "fetched_at": None,
+    "last_error": None,
+}
+
+
+def reset_ebay_app_token_cache() -> None:
+    """Clears the in-memory eBay OAuth token cache (used by tests)."""
+    with _EBAY_OAUTH_LOCK:
+        _EBAY_OAUTH_CACHE.update(
+            {
+                "token": "",
+                "expires_at": 0.0,
+                "refresh_at": 0.0,
+                "expires_in": None,
+                "fetched_at": None,
+                "last_error": None,
+            }
+        )
+
+
+def _has_ebay_user_token_in_vault() -> bool:
+    for key_name in ("EBAY_USER_TOKEN", "EBAY_USER_REFRESH_TOKEN"):
+        try:
+            if _vault.has_secret(key_name):
+                return True
+        except Exception:
+            continue
+    return False
+
+
+def get_ebay_app_token_status() -> dict[str, Any]:
+    """
+    Returns cached eBay Application OAuth token status and vault credential presence.
+    NEVER performs any network calls or exposes raw credentials/tokens.
+    """
+    cid = _vault.get_secret("EBAY_CLIENT_ID")
+    csec = _vault.get_secret("EBAY_CLIENT_SECRET")
+    configured = bool(cid and csec)
+    user_token_present = _has_ebay_user_token_in_vault()
+
+    with _EBAY_OAUTH_LOCK:
+        now_ts = time.time()
+        tok = str(_EBAY_OAUTH_CACHE.get("token") or "")
+        exp_at = float(_EBAY_OAUTH_CACHE.get("expires_at") or 0.0)
+        if tok and exp_at > now_ts:
+            token_cached = True
+            expires_in_s: Optional[int] = max(0, int(round(exp_at - now_ts)))
+        else:
+            token_cached = False
+            expires_in_s = None
+        last_err = _EBAY_OAUTH_CACHE.get("last_error")
+
+    return {
+        "configured": configured,
+        "token_cached": token_cached,
+        "expires_in_s": expires_in_s,
+        "user_token_present": user_token_present,
+        "error": _vault.scrub_secrets_from_text(str(last_err)) if last_err else None,
+    }
+
+
+def refresh_ebay_app_token() -> dict[str, Any]:
+    """
+    Fetches a fresh eBay Application OAuth2 client-credentials token (~2h TTL)
+    using `EBAY_CLIENT_ID` and `EBAY_CLIENT_SECRET` from `Core/secret_vault.py`.
+    """
+    cid = _vault.get_secret("EBAY_CLIENT_ID")
+    csec = _vault.get_secret("EBAY_CLIENT_SECRET")
+    if not cid or not csec:
+        err = "eBay client credentials not configured in vault"
+        with _EBAY_OAUTH_LOCK:
+            _EBAY_OAUTH_CACHE["token"] = ""
+            _EBAY_OAUTH_CACHE["expires_at"] = 0.0
+            _EBAY_OAUTH_CACHE["refresh_at"] = 0.0
+            _EBAY_OAUTH_CACHE["last_error"] = err
+        return {"ok": False, "expires_in_s": None, "error": err}
+
+    if str(os.environ.get("TABULAS_TEST_VAULT_DIR") or "").strip() and requests.post is _ORIG_REQUESTS_POST:
+        err = "Live eBay OAuth disabled in isolated test mode without mocked requests"
+        with _EBAY_OAUTH_LOCK:
+            _EBAY_OAUTH_CACHE["last_error"] = err
+        return {"ok": False, "expires_in_s": None, "error": err}
+
+    basic_raw = f"{cid.reveal()}:{csec.reveal()}".encode("utf-8")
+    basic_b64 = base64.b64encode(basic_raw).decode("ascii")
+    _vault.register_secret_for_redaction(basic_b64)
+
+    try:
+        resp = requests.post(
+            EBAY_OAUTH_TOKEN_URL,
+            headers={
+                "Authorization": f"Basic {basic_b64}",
+                "Content-Type": "application/x-www-form-urlencoded",
+            },
+            data={
+                "grant_type": "client_credentials",
+                "scope": "https://api.ebay.com/oauth/api_scope",
+            },
+            timeout=10.0,
+        )
+    except Exception as exc:
+        safe_err = _vault.scrub_secrets_from_text(f"{type(exc).__name__}: {exc}")[:200]
+        with _EBAY_OAUTH_LOCK:
+            _EBAY_OAUTH_CACHE["last_error"] = safe_err
+        return {"ok": False, "expires_in_s": None, "error": safe_err}
+
+    if getattr(resp, "status_code", 0) != 200:
+        code = getattr(resp, "status_code", 0)
+        safe_err = f"eBay OAuth HTTP {code}"
+        with _EBAY_OAUTH_LOCK:
+            _EBAY_OAUTH_CACHE["token"] = ""
+            _EBAY_OAUTH_CACHE["expires_at"] = 0.0
+            _EBAY_OAUTH_CACHE["refresh_at"] = 0.0
+            _EBAY_OAUTH_CACHE["last_error"] = safe_err
+        return {"ok": False, "expires_in_s": None, "error": safe_err}
+
+    try:
+        tok_json = resp.json() if hasattr(resp, "json") else {}
+    except Exception:
+        tok_json = {}
+
+    access_token = str((tok_json or {}).get("access_token") or "").strip()
+    if not access_token:
+        err = "eBay OAuth response missing access_token"
+        with _EBAY_OAUTH_LOCK:
+            _EBAY_OAUTH_CACHE["last_error"] = err
+        return {"ok": False, "expires_in_s": None, "error": err}
+
+    _vault.register_secret_for_redaction(access_token)
+    try:
+        expires_in = max(int((tok_json or {}).get("expires_in", 7200) or 7200), 1)
+    except (TypeError, ValueError):
+        expires_in = 7200
+
+    now_ts = time.time()
+    refresh_buffer = min(120, max(1, int(expires_in * 0.1))) if expires_in > 2 else 0
+    refresh_at = now_ts + max(expires_in - refresh_buffer, 1)
+
+    with _EBAY_OAUTH_LOCK:
+        _EBAY_OAUTH_CACHE["token"] = access_token
+        _EBAY_OAUTH_CACHE["expires_at"] = now_ts + expires_in
+        _EBAY_OAUTH_CACHE["refresh_at"] = refresh_at
+        _EBAY_OAUTH_CACHE["expires_in"] = expires_in
+        _EBAY_OAUTH_CACHE["fetched_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        _EBAY_OAUTH_CACHE["last_error"] = None
+
+    return {"ok": True, "expires_in_s": expires_in, "error": None}
+
+
+def get_ebay_app_token(*, force_refresh: bool = False) -> tuple[Optional[str], Optional[str]]:
+    """
+    Returns a valid cached eBay Application OAuth token, auto-refreshing before expiry.
+    Returns `(token, None)` on success or `(None, safe_error)` on failure.
+    """
+    with _EBAY_OAUTH_LOCK:
+        if not force_refresh:
+            now_ts = time.time()
+            tok = str(_EBAY_OAUTH_CACHE.get("token") or "")
+            refresh_at = float(_EBAY_OAUTH_CACHE.get("refresh_at") or 0.0)
+            if tok and now_ts < refresh_at:
+                return tok, None
+
+    res = refresh_ebay_app_token()
+    if res.get("ok"):
+        with _EBAY_OAUTH_LOCK:
+            return str(_EBAY_OAUTH_CACHE.get("token") or "") or None, None
+    return None, res.get("error") or "eBay OAuth refresh failed"
+
+
+def extract_ebay_item_shipping_cost(item: Mapping[str, Any]) -> float:
+    """Extracts the lowest fixed shipping cost in USD from a Browse API `itemSummary` dict."""
+    ship_opts = item.get("shippingOptions")
+    if isinstance(ship_opts, list) and ship_opts:
+        costs: list[float] = []
+        for opt in ship_opts:
+            if not isinstance(opt, Mapping):
+                continue
+            cost_type = str(opt.get("shippingCostType") or "").strip().upper()
+            sc = opt.get("shippingCost")
+            if isinstance(sc, Mapping):
+                val = _safe_float(sc.get("value"), -1.0)
+                if val >= 0.0:
+                    costs.append(round(val, 2))
+            elif cost_type == "FREE":
+                costs.append(0.0)
+        if costs:
+            return round(min(costs), 2)
+
+    direct = item.get("shipping_price") if item.get("shipping_price") is not None else item.get("shipping")
+    if direct is not None:
+        return round(max(_safe_float(direct, 0.0), 0.0), 2)
+    return 0.0
+
+
+def search_ebay_browse_active(
+    query: str,
+    *,
+    category_ids: str = EBAY_TRADING_CARDS_CATEGORY_ID,
+    limit: int = 50,
+    timeout: float = 10.0,
+    token: Optional[str] = None,
+) -> dict[str, Any]:
+    """
+    Queries eBay Browse API (`item_summary/search`) filtered to Fixed-Price BIN listings
+    in Trading Cards (`category_ids=212` by default), sorted ascending by price, with
+    US shipping context (`X-EBAY-C-ENDUSERCTX: contextualLocation=country=US`).
+    Includes shipping cost in `total_price` when present.
+    """
+    q_clean = str(query or "").strip()
+    if not q_clean:
+        return {
+            "ok": False,
+            "error": "empty_query",
+            "query": "",
+            "category_ids": str(category_ids or EBAY_TRADING_CARDS_CATEGORY_ID),
+            "items": [],
+            "currency": "USD",
+        }
+
+    if str(os.environ.get("TABULAS_TEST_VAULT_DIR") or "").strip() and requests.get is _ORIG_REQUESTS_GET:
+        return {
+            "ok": False,
+            "error": "Live eBay Browse disabled in isolated test mode without mocked requests",
+            "query": q_clean,
+            "category_ids": str(category_ids or EBAY_TRADING_CARDS_CATEGORY_ID),
+            "items": [],
+            "currency": "USD",
+        }
+
+    active_token = token
+    if not active_token:
+        active_token, tok_err = get_ebay_app_token()
+        if not active_token:
+            return {
+                "ok": False,
+                "error": tok_err or "ebay_oauth_unavailable",
+                "query": q_clean,
+                "category_ids": str(category_ids or EBAY_TRADING_CARDS_CATEGORY_ID),
+                "items": [],
+                "currency": "USD",
+            }
+
+    cat_str = str(category_ids or EBAY_TRADING_CARDS_CATEGORY_ID).strip() or EBAY_TRADING_CARDS_CATEGORY_ID
+    lim_str = str(max(1, min(int(limit), 200)))
+    params = {
+        "q": q_clean,
+        "category_ids": cat_str,
+        "filter": "buyingOptions:{FIXED_PRICE}",
+        "sort": "price",
+        "limit": lim_str,
+    }
+
+    def _do_get(bearer_tok: str):
+        return requests.get(
+            EBAY_BROWSE_SEARCH_URL,
+            headers={
+                "Authorization": f"Bearer {bearer_tok}",
+                "X-EBAY-C-ENDUSERCTX": EBAY_ENDUSER_CTX_US,
+                "Accept": "application/json",
+            },
+            params=params,
+            timeout=timeout,
+        )
+
+    try:
+        resp = _do_get(active_token)
+        if getattr(resp, "status_code", 0) == 401 and token is None:
+            refreshed_tok, tok_err = get_ebay_app_token(force_refresh=True)
+            if refreshed_tok:
+                resp = _do_get(refreshed_tok)
+            else:
+                return {
+                    "ok": False,
+                    "error": tok_err or "eBay Browse HTTP 401",
+                    "query": q_clean,
+                    "category_ids": cat_str,
+                    "items": [],
+                    "currency": "USD",
+                }
+    except Exception as exc:
+        safe_err = _vault.scrub_secrets_from_text(f"{type(exc).__name__}: {exc}")[:200]
+        return {
+            "ok": False,
+            "error": safe_err,
+            "query": q_clean,
+            "category_ids": cat_str,
+            "items": [],
+            "currency": "USD",
+        }
+
+    status_code = getattr(resp, "status_code", 0)
+    if status_code != 200:
+        return {
+            "ok": False,
+            "error": f"eBay Browse HTTP {status_code}",
+            "query": q_clean,
+            "category_ids": cat_str,
+            "items": [],
+            "currency": "USD",
+        }
+
+    try:
+        payload = resp.json() if hasattr(resp, "json") else {}
+    except Exception:
+        payload = {}
+
+    raw_items = (payload or {}).get("itemSummaries") or (payload or {}).get("items") or []
+    normalized_items: list[dict[str, Any]] = []
+    currency = "USD"
+
+    for it in raw_items:
+        if not isinstance(it, dict):
+            continue
+        buying_opts = it.get("buyingOptions")
+        if isinstance(buying_opts, list) and buying_opts:
+            opts_upper = {str(o).strip().upper() for o in buying_opts}
+            if "FIXED_PRICE" not in opts_upper:
+                continue
+
+        price_obj = it.get("price")
+        if isinstance(price_obj, dict):
+            item_price = _safe_float(price_obj.get("value"), -1.0)
+            if price_obj.get("currency"):
+                currency = str(price_obj.get("currency")).strip().upper() or currency
+        else:
+            raw_p = it.get("item_price") if it.get("item_price") is not None else price_obj
+            item_price = _safe_float(raw_p, -1.0)
+
+        if item_price <= 0.0:
+            continue
+
+        ship_price = extract_ebay_item_shipping_cost(it)
+        total_price = round(item_price + ship_price, 2)
+        normalized_items.append(
+            {
+                "item_id": str(it.get("itemId") or ""),
+                "title": str(it.get("title") or "").strip(),
+                "item_price": round(item_price, 2),
+                "shipping_price": round(ship_price, 2),
+                "total_price": total_price,
+                "currency": currency,
+                "url": str(it.get("itemWebUrl") or it.get("url") or "").strip(),
+            }
+        )
+
+    return {
+        "ok": True,
+        "error": None,
+        "query": q_clean,
+        "category_ids": cat_str,
+        "items": normalized_items,
+        "currency": currency,
     }

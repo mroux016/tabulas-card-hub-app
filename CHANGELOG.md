@@ -2,6 +2,25 @@
 
 All notable user-facing changes, workflow improvements, and bug fixes for Tabulas Card Hub are documented in this file.
 
+## [v0.29.0-beta.9] — 2026-12-07 — Guided Review Top-5 & Stack Undo, Front Pre-Sweep, Unified Health & Live Monitor, Sandbox Mode, eBay Active Pricing & Two-Column Settings
+
+### Features & Improvements
+- **Guided Review Top-5 Matches, Stack Re-Validation, Auto-Bump & 1-Click Undo**: Persists structured top-5 match candidates anchored on TCDB CID/SKU ID, auto-bumps/merges diverging single-card overrides while preserving `Scan_Order`, runs fast DINOv2 + HSV/LAB visual verification on apply-to-stack (`stack_discrepancy`), and adds a bounded atomic per-batch undo stack (`/api/review/guided/*`).
+- **Front-Only Pre-Sweep & `___Testing` Batch Trap**: Runs a lightweight front-only DINOv2/perceptual-hash pre-sweep at batch init (cosine >= 0.94 -> `pre_cluster_id`) without altering `scan_order_index`, and hides `___Testing` batch folders unless debug or sandbox mode is active.
+- **Unified Startup Health & 1-Click Fix API**: Adds `GET /api/health/full` (20 categorized checks) and `POST /api/health/fix/{check_id}` with master-log auditing, clean TTY pre-flight table, `Logs/startup.log` warning redirection, and automatic startup cleanup of stale `*.tmp` and `pyautogui.lock`.
+- **Runtime Sandbox Mode, Flattened ISO Logging & Long-Path OpenCV I/O**: Adds toggleable `APP_MODE=sandbox` isolation into `Sandbox_Data/` with sample seeding and mocked marketplace writes, unifies daily logs to `Logs/YYYY-MM-DD` (reading legacy `Logs/Logs` read-only), and adds `Core/safe_image_io.py` (`\\?\` >240-char path safe).
+- **eBay Browse API & Active-vs-Sold Pricing Blend**: Wires eBay client-credentials OAuth2 + `FIXED_PRICE` Browse API supply into `valuation_cache.sqlite3` (24-72h TTL, 5,000/day budget) with trimmed active stats, `Overpriced vs. Live Supply` guardrail, and `Low Supply / Price Maker` scarcity premium.
+
+### UI & Workflow
+- **Global Top Bar & Sandbox Ribbon**: Adds Top-Left Health Status Light + Diagnostics Modal with 1-Click Fix, Top-Center Live Monitor Pill with Pause/Resume and expandable Verbose Live Log Drawer, Top-Right Settings Gear icon, and persistent Sandbox Mode banner.
+- **Navigation, Two-Column Settings & Debug Prune**: Replaces the Settings nav accordion with a single static `Settings` link, refactors Settings into a two-column layout with a pinned **Check for Updates** button, adds the Sandbox Mode toggle in Developer Tools, and prunes duplicate debug controls.
+- **Guided Review 2x2 Potential Matches Modal & Undo**: Adds the 2x2 Potential Matches modal (radio selection + Single Card / Apply to Stack), `stack_discrepancy` Split/Bump buttons, and scoped `Ctrl+Z` Undo.
+
+### Bug Fixes
+- **Live Monitor Pause/Resume Stall**: Unified background jobs under `GET /api/jobs/live`, preserved monotonic `completed`/`total` progress and `job_id` across pause/resume while clearing stale paused flags, and enforced atomic writes on state JSONs.
+
+---
+
 ## [v0.25.0-beta.8] — 2026-11-23 — Collapsible Updates Page, Spacious Changelog Reader, Click-to-Reboot & Actionable Notifications
 
 ### Features & Improvements
