@@ -228,6 +228,57 @@ def test_browse_api_query_params_headers_and_shipping_inclusion(
     assert items[1]["total_price"] == 6.50
 
 
+def test_ebay_sandbox_keyset_guardrail_and_routing(monkeypatch: pytest.MonkeyPatch) -> None:
+    import Core.health_checks as hc
+
+    sbx_cid = "Tabulas-CardHub-SBX-1234567890"
+    sbx_sec = "SBX-secret-999999999"
+    secret_vault.set_secret("EBAY_CLIENT_ID", sbx_cid)
+    secret_vault.set_secret("EBAY_CLIENT_SECRET", sbx_sec)
+
+    # 1. Production mode + -SBX- keyset -> clear diagnostic message, no HTTP 401 call
+    monkeypatch.setenv("APP_MODE", "prod")
+    st_prod = market_engine.get_ebay_app_token_status()
+    assert st_prod["configured"] is True
+    assert "Sandbox (-SBX-) keyset detected" in str(st_prod["error"])
+    assert "developer.ebay.com" in str(st_prod["error"])
+    assert sbx_cid not in str(st_prod["error"])
+
+    ref_prod = market_engine.refresh_ebay_app_token()
+    assert ref_prod["ok"] is False
+    assert ref_prod["error"] == market_engine.EBAY_SBX_PROD_MISMATCH_MSG
+
+    chk = hc.check_ebay_oauth()
+    assert chk["status"] == "yellow"
+    assert chk["fixable"] is False
+    assert chk["message"] == market_engine.EBAY_SBX_PROD_MISMATCH_MSG
+    assert sbx_cid not in chk["message"]
+
+    # 2. Sandbox mode + -SBX- keyset -> routes OAuth & Browse API to api.sandbox.ebay.com
+    monkeypatch.setenv("APP_MODE", "sandbox")
+    seen_urls: list[str] = []
+
+    def _mock_post_sbx(url: str, **_kw: Any) -> _FakeResponse:
+        seen_urls.append(url)
+        return _FakeResponse(200, {"access_token": "sbx_tok_001", "expires_in": 7200})
+
+    def _mock_get_sbx(url: str, **_kw: Any) -> _FakeResponse:
+        seen_urls.append(url)
+        return _FakeResponse(200, {"itemSummaries": []})
+
+    monkeypatch.setattr(requests, "post", _mock_post_sbx)
+    monkeypatch.setattr(requests, "get", _mock_get_sbx)
+
+    ref_sbx = market_engine.refresh_ebay_app_token()
+    assert ref_sbx["ok"] is True
+    browse_sbx = market_engine.search_ebay_browse_active("2026 Topps #1")
+    assert browse_sbx["ok"] is True
+    assert seen_urls == [
+        "https://api.sandbox.ebay.com/identity/v1/oauth2/token",
+        "https://api.sandbox.ebay.com/buy/browse/v1/item_summary/search",
+    ]
+
+
 def test_sqlite_valuation_cache_ttl_expiry_and_daily_budget(
     isolated_ebay_env: Path,
 ) -> None:

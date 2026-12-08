@@ -24,9 +24,15 @@ def test_v029b9_topbar_health_sandbox_and_live_monitor_contracts():
     assert 'data-testid="sandbox-mode-ribbon"' in jsx
     assert "sandboxStatus?.restart_required" in jsx
 
-    # Top-left health status light + Health Diagnostics Modal
+    # Top-left health status light + Health Diagnostics Modal (single status light, clean Refresh)
     assert 'data-testid="top-health-status-btn"' in jsx
     assert 'data-testid="health-diagnostics-modal"' in jsx
+    assert 'data-testid="health-refresh-btn"' in jsx
+    assert "API Disconnected" not in jsx
+    assert "Refresh (?force=1)" not in jsx
+    assert "System Healthy" in jsx
+    assert "useAutoFitColumns" in jsx
+    assert 'data-testid="unified-inventory-stacks-table"' in jsx
     assert "${NODE_API_BASE}/health/full" in jsx
     assert "${NODE_API_BASE}/health/full?force=1" in jsx
     assert "${NODE_API_BASE}/health/fix/${encodeURIComponent(checkId)}" in jsx
@@ -245,6 +251,8 @@ def test_v029b9_headless_ui_flows_e2e(tmp_path: Path):
                     )
                     return
                 if "/api/health/full" in url:
+                    if "force=1" in url:
+                        recorded_calls.append(("health_force_refresh", {}))
                     route.fulfill(
                         status=200,
                         content_type="application/json",
@@ -369,10 +377,18 @@ def test_v029b9_headless_ui_flows_e2e(tmp_path: Path):
             page.locator('[data-testid="sandbox-mode-ribbon"]').wait_for(state="visible", timeout=20000)
             assert "SANDBOX MODE" in page.locator('[data-testid="sandbox-mode-ribbon"]').inner_text()
 
-            # 1. Health status light -> Diagnostics modal -> 1-Click Fix
-            page.locator('[data-testid="top-health-status-btn"]').click()
+            # 1. Health status light -> Diagnostics modal -> Refresh (?force=1) -> 1-Click Fix
+            status_btn = page.locator('[data-testid="top-health-status-btn"]')
+            assert "1 Warning" in status_btn.inner_text()
+            assert "API Disconnected" not in page.locator("header").first.inner_text()
+            status_btn.click()
             modal_h = page.locator('[data-testid="health-diagnostics-modal"]')
             modal_h.wait_for(state="visible", timeout=5000)
+            refresh_btn = modal_h.locator('[data-testid="health-refresh-btn"]')
+            assert "Refresh" in refresh_btn.inner_text() and "(?force=1)" not in refresh_btn.inner_text()
+            refresh_btn.click()
+            page.wait_for_timeout(200)
+            assert any(k == "health_force_refresh" for k, _ in recorded_calls)
             assert "APIs & Private Vault" in modal_h.inner_text()
             modal_h.locator("button:has-text('Clean Temp')").click()
             page.wait_for_timeout(300)

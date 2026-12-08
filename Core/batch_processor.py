@@ -135,6 +135,14 @@ def is_testing_batch_name(name: Any) -> bool:
 
 def should_skip_testing_batch(name: Any) -> bool:
     """True when `name` is a `___Testing` folder AND neither Debug nor Sandbox mode is active."""
+    try:
+        import Core.config as _cfg_mod
+
+        vis_fn = getattr(_cfg_mod, "is_incoming_batch_visible", None)
+        if callable(vis_fn):
+            return not bool(vis_fn(str(name or "")))
+    except Exception:
+        pass
     return is_testing_batch_name(name) and not testing_batches_visible()
 
 _IMAGE_EXT_TO_FAMILY = {

@@ -680,6 +680,20 @@ def is_debug_mode() -> bool:
     return raw in ("1", "true", "yes", "on")
 
 
+TESTING_BATCH_MARKER = "___Testing"
+
+
+def is_incoming_batch_visible(folder_name: str) -> bool:
+    """
+    Returns False if `___testing` (case-insensitive) is in `folder_name`,
+    unless Debug Mode (`is_debug_mode()`) OR Sandbox Mode (`is_sandbox_mode()`) is active.
+    Folders are never deleted or modified on disk — they are simply hidden from enumeration.
+    """
+    if TESTING_BATCH_MARKER.lower() not in str(folder_name or "").lower():
+        return True
+    return bool(is_debug_mode() or is_sandbox_mode())
+
+
 def marketplace_writes_mocked() -> bool:
     """External marketplace WRITE helpers must log to `Sandbox_Data/Logs/mock_marketplace_writes.jsonl` when True."""
     return bool(globals().get("SANDBOX_ACTIVE_AT_IMPORT") or is_sandbox_mode())

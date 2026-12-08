@@ -150,7 +150,14 @@ def check_ebay_oauth() -> dict[str, Any]:
     configured = bool(st.get("configured"))
     if not configured:
         return _check(cid, cat, nm, "yellow", "eBay client credentials not configured in vault", fixable=False)
+    mismatch_fn = getattr(_me, "detect_ebay_keyset_mismatch", None)
+    if callable(mismatch_fn):
+        is_mismatch, mismatch_msg = mismatch_fn()
+        if is_mismatch and mismatch_msg:
+            return _check(cid, cat, nm, "yellow", str(mismatch_msg), fixable=False)
     err = st.get("error")
+    if err and "-SBX-" in str(err):
+        return _check(cid, cat, nm, "yellow", str(err)[:180], fixable=False)
     exp = st.get("expires_in_s")
     user_tok = "present" if st.get("user_token_present") else "absent"
     if st.get("token_cached") and (exp is None or int(exp) > 300):

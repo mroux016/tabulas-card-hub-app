@@ -3227,6 +3227,11 @@ def generate_cards_to_buy_list(
 # ==============================================================================
 EBAY_OAUTH_TOKEN_URL = "https://api.ebay.com/identity/v1/oauth2/token"
 EBAY_BROWSE_SEARCH_URL = "https://api.ebay.com/buy/browse/v1/item_summary/search"
+EBAY_SANDBOX_OAUTH_TOKEN_URL = "https://api.sandbox.ebay.com/identity/v1/oauth2/token"
+EBAY_SANDBOX_BROWSE_SEARCH_URL = "https://api.sandbox.ebay.com/buy/browse/v1/item_summary/search"
+EBAY_SBX_PROD_MISMATCH_MSG = (
+    "Sandbox (-SBX-) keyset detected — create a Production (-PRD-) keyset on developer.ebay.com for live Prod pricing"
+)
 EBAY_TRADING_CARDS_CATEGORY_ID = "212"
 EBAY_ENDUSER_CTX_US = "contextualLocation=country=US"
 
@@ -3238,7 +3243,50 @@ _EBAY_OAUTH_CACHE: dict[str, Any] = {
     "expires_in": None,
     "fetched_at": None,
     "last_error": None,
+    "oauth_url": "",
 }
+
+
+def _is_ebay_sandbox_client_id(cid: Any) -> bool:
+    """Returns True if an eBay client_id contains the `-SBX-` sandbox marker (never logs or leaks the secret)."""
+    if not cid:
+        return False
+    raw = cid.reveal() if hasattr(cid, "reveal") else str(cid or "")
+    return "-SBX-" in str(raw or "").upper()
+
+
+def _resolve_ebay_endpoints(cid: Any = None) -> tuple[str, str, bool, bool]:
+    """
+    Resolves `(oauth_url, browse_url, is_sbx_key, sbx_prod_mismatch)` for the active APP_MODE.
+    - When `-SBX-` is present and `APP_MODE=sandbox`: routes to `api.sandbox.ebay.com`.
+    - When `-SBX-` is present and targeting Prod eBay (`api.ebay.com`): flags `sbx_prod_mismatch=True`.
+    """
+    is_sbx_key = _is_ebay_sandbox_client_id(cid)
+    in_sandbox_mode = False
+    try:
+        import Core.config as _cfg_live
+
+        in_sandbox_mode = bool(_cfg_live.is_sandbox_mode())
+    except Exception:
+        in_sandbox_mode = str(os.environ.get("APP_MODE") or "").strip().lower() == "sandbox"
+
+    if is_sbx_key and in_sandbox_mode:
+        return EBAY_SANDBOX_OAUTH_TOKEN_URL, EBAY_SANDBOX_BROWSE_SEARCH_URL, True, False
+    if is_sbx_key and not in_sandbox_mode:
+        return EBAY_OAUTH_TOKEN_URL, EBAY_BROWSE_SEARCH_URL, True, True
+    return EBAY_OAUTH_TOKEN_URL, EBAY_BROWSE_SEARCH_URL, False, False
+
+
+def detect_ebay_keyset_mismatch() -> tuple[bool, Optional[str]]:
+    """
+    Returns `(True, EBAY_SBX_PROD_MISMATCH_MSG)` when a `-SBX-` client_id is configured
+    while targeting Production eBay (`api.ebay.com`), else `(False, None)`.
+    """
+    cid = _vault.get_secret("EBAY_CLIENT_ID")
+    _, _, _, mismatch = _resolve_ebay_endpoints(cid)
+    if mismatch:
+        return True, EBAY_SBX_PROD_MISMATCH_MSG
+    return False, None
 
 
 def reset_ebay_app_token_cache() -> None:
@@ -3252,6 +3300,7 @@ def reset_ebay_app_token_cache() -> None:
                 "expires_in": None,
                 "fetched_at": None,
                 "last_error": None,
+                "oauth_url": "",
             }
         )
 
@@ -3275,12 +3324,23 @@ def get_ebay_app_token_status() -> dict[str, Any]:
     csec = _vault.get_secret("EBAY_CLIENT_SECRET")
     configured = bool(cid and csec)
     user_token_present = _has_ebay_user_token_in_vault()
+    oauth_url, _, _, sbx_prod_mismatch = _resolve_ebay_endpoints(cid)
+
+    if configured and sbx_prod_mismatch:
+        return {
+            "configured": True,
+            "token_cached": False,
+            "expires_in_s": None,
+            "user_token_present": user_token_present,
+            "error": EBAY_SBX_PROD_MISMATCH_MSG,
+        }
 
     with _EBAY_OAUTH_LOCK:
         now_ts = time.time()
         tok = str(_EBAY_OAUTH_CACHE.get("token") or "")
         exp_at = float(_EBAY_OAUTH_CACHE.get("expires_at") or 0.0)
-        if tok and exp_at > now_ts:
+        cached_url = str(_EBAY_OAUTH_CACHE.get("oauth_url") or "")
+        if tok and exp_at > now_ts and (not cached_url or cached_url == oauth_url):
             token_cached = True
             expires_in_s: Optional[int] = max(0, int(round(exp_at - now_ts)))
         else:
@@ -3313,6 +3373,16 @@ def refresh_ebay_app_token() -> dict[str, Any]:
             _EBAY_OAUTH_CACHE["last_error"] = err
         return {"ok": False, "expires_in_s": None, "error": err}
 
+    oauth_url, _, _, sbx_prod_mismatch = _resolve_ebay_endpoints(cid)
+    if sbx_prod_mismatch:
+        with _EBAY_OAUTH_LOCK:
+            _EBAY_OAUTH_CACHE["token"] = ""
+            _EBAY_OAUTH_CACHE["expires_at"] = 0.0
+            _EBAY_OAUTH_CACHE["refresh_at"] = 0.0
+            _EBAY_OAUTH_CACHE["last_error"] = EBAY_SBX_PROD_MISMATCH_MSG
+            _EBAY_OAUTH_CACHE["oauth_url"] = ""
+        return {"ok": False, "expires_in_s": None, "error": EBAY_SBX_PROD_MISMATCH_MSG}
+
     if str(os.environ.get("TABULAS_TEST_VAULT_DIR") or "").strip() and requests.post is _ORIG_REQUESTS_POST:
         err = "Live eBay OAuth disabled in isolated test mode without mocked requests"
         with _EBAY_OAUTH_LOCK:
@@ -3325,7 +3395,7 @@ def refresh_ebay_app_token() -> dict[str, Any]:
 
     try:
         resp = requests.post(
-            EBAY_OAUTH_TOKEN_URL,
+            oauth_url,
             headers={
                 "Authorization": f"Basic {basic_b64}",
                 "Content-Type": "application/x-www-form-urlencoded",
@@ -3381,6 +3451,7 @@ def refresh_ebay_app_token() -> dict[str, Any]:
         _EBAY_OAUTH_CACHE["expires_in"] = expires_in
         _EBAY_OAUTH_CACHE["fetched_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
         _EBAY_OAUTH_CACHE["last_error"] = None
+        _EBAY_OAUTH_CACHE["oauth_url"] = oauth_url
 
     return {"ok": True, "expires_in_s": expires_in, "error": None}
 
@@ -3390,12 +3461,18 @@ def get_ebay_app_token(*, force_refresh: bool = False) -> tuple[Optional[str], O
     Returns a valid cached eBay Application OAuth token, auto-refreshing before expiry.
     Returns `(token, None)` on success or `(None, safe_error)` on failure.
     """
+    cid = _vault.get_secret("EBAY_CLIENT_ID")
+    oauth_url, _, _, sbx_prod_mismatch = _resolve_ebay_endpoints(cid)
+    if sbx_prod_mismatch:
+        return None, EBAY_SBX_PROD_MISMATCH_MSG
+
     with _EBAY_OAUTH_LOCK:
         if not force_refresh:
             now_ts = time.time()
             tok = str(_EBAY_OAUTH_CACHE.get("token") or "")
             refresh_at = float(_EBAY_OAUTH_CACHE.get("refresh_at") or 0.0)
-            if tok and now_ts < refresh_at:
+            cached_url = str(_EBAY_OAUTH_CACHE.get("oauth_url") or "")
+            if tok and now_ts < refresh_at and (not cached_url or cached_url == oauth_url):
                 return tok, None
 
     res = refresh_ebay_app_token()
@@ -3488,9 +3565,11 @@ def search_ebay_browse_active(
         "limit": lim_str,
     }
 
+    _, browse_url, _, _ = _resolve_ebay_endpoints(_vault.get_secret("EBAY_CLIENT_ID"))
+
     def _do_get(bearer_tok: str):
         return requests.get(
-            EBAY_BROWSE_SEARCH_URL,
+            browse_url,
             headers={
                 "Authorization": f"Bearer {bearer_tok}",
                 "X-EBAY-C-ENDUSERCTX": EBAY_ENDUSER_CTX_US,

@@ -465,6 +465,8 @@ def _scan_incoming_batches_uncached(roots: list[Path]) -> list[dict[str, Any]]:
     for root_dir in roots:
         if not root_dir.exists() or not root_dir.is_dir():
             continue
+        if not _cfg.is_incoming_batch_visible(root_dir.name):
+            continue
         try:
             root_resolved = root_dir.resolve()
         except Exception:
@@ -487,6 +489,8 @@ def _scan_incoming_batches_uncached(roots: list[Path]) -> list[dict[str, Any]]:
             if not sub.is_dir():
                 continue
             if sub.name.lower() in _EXCLUDED_INCOMING_SUBDIRS or sub.name.startswith("."):
+                continue
+            if not _cfg.is_incoming_batch_visible(sub.name):
                 continue
             try:
                 sub_resolved = sub.resolve()
@@ -542,12 +546,18 @@ def discover_incoming_scans_cached(
             try:
                 res_hub = hub_fn(force_refresh=force_refresh)
                 if isinstance(res_hub, list):
-                    return [dict(x) for x in res_hub if isinstance(x, dict)]
+                    return [
+                        dict(x)
+                        for x in res_hub
+                        if isinstance(x, dict)
+                        and _cfg.is_incoming_batch_visible(str(x.get("batchName") or ""))
+                    ]
             except Exception:
                 pass
 
     roots = _get_live_scan_roots(scan_roots)
-    roots_key = tuple(str(r) for r in roots)
+    mode_key = (bool(_cfg.is_debug_mode()), bool(_cfg.is_sandbox_mode()))
+    roots_key = (tuple(str(r) for r in roots), mode_key)
     dir_sig = _compute_scan_roots_dir_sig(roots)
     now_t = time.monotonic()
 

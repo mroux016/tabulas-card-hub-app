@@ -3,6 +3,23 @@
   "product": "Tabulas Card Hub",
   "releases": [
     {
+      "version": "0.29.0-beta.10",
+      "date": "2026-12-07",
+      "title": "Post-Smoke-Test Hotfix: Unified Status Light, Clean Health Refresh, Global ___Testing Filter, Auto-Fit Tables & eBay Sandbox Guardrail",
+      "summary": "Targeted post-smoke-test hotfix unifying the top-left System Health Status Light and removing the redundant API Disconnected pill, cleaning up the Health Diagnostics Refresh button, enforcing the ___Testing folder exclusion across all incoming-scan and batch enumerators via Core/config.py, adding dynamic content + viewport ResizeObserver table column auto-fitting to prevent horizontal clipping on Unified Inventory and wide tables, and adding an eBay -SBX- sandbox keyset guardrail with automatic sandbox endpoint routing.",
+      "sections": {
+        "Bug Fixes": [
+          "Unified Top-Left Status Light & Removed Legacy API Disconnected Pill (App.jsx): Removed the redundant API Disconnected / Connecting pills from the top bar, drove the single Health Status Light dot and label ('System Healthy', '<N> Warning(s)', '<N> Issue(s)', or 'API Offline' only on fetch error) exclusively from /api/health/full, and prevented cold-start /api/status timeouts from leaving backendConnected stuck false.",
+          "Health Diagnostics Refresh Button (App.jsx): Cleaned the modal refresh label to 'Refresh' (showing 'Refreshing...' in-flight), wired cleanly to GET /api/health/full?force=1, and synced refreshed health state back to the top-left Status Light.",
+          "Global ___Testing Batch Filter (Core/config.py, Core/scope_staging.py, Core/batch_processor.py, launch_tabulas_hub.py): Added shared is_incoming_batch_visible(folder_name) helper in Core/config.py and wired it across scope_staging, batch_processor, /api/incoming-scans, and /api/batches so ___Testing folders are hidden in Prod mode without touching files on disk.",
+          "eBay Sandbox (-SBX-) Keyset Guardrail (Core/market_engine.py, Core/health_checks.py): Detected -SBX- client IDs from secret_vault without logging secrets, surfaced a clear Production-vs-Sandbox diagnostic message in Health Checks instead of generic HTTP 401, and routed -SBX- credentials to api.sandbox.ebay.com when APP_MODE=sandbox."
+        ],
+        "UI & Workflow": [
+          "Dynamic Content + Viewport Auto-Fit Table Columns (App.jsx): Added reusable useAutoFitColumns and ResizeObserver-backed auto-fit support to useResizableColumns; sized compact/action columns tightly while dynamically distributing viewport width across Set, Subset / Parallel, Player, and Team with truncate + full-text title tooltips across Unified Inventory (Stacks & Flat SKUs), Batch Review, Set Library, Grading Candidates, and Sales Hub tables."
+        ]
+      }
+    },
+    {
       "version": "0.29.0-beta.9",
       "date": "2026-12-07",
       "title": "Guided Review Top-5 & Stack Undo, Front Pre-Sweep, Unified Health & Live Monitor, Sandbox Mode, eBay Active Pricing & Two-Column Settings",

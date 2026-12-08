@@ -1,7 +1,7 @@
 // @ts-nocheck
 const { useState, useEffect, useMemo, useRef, useCallback, memo } = React;
 
-const APP_VERSION = "0.29.0-beta.9";
+const APP_VERSION = "0.29.0-beta.10";
 
 function safeLocalStorageGet(key, fallback = '') {
   try {
@@ -223,22 +223,77 @@ const NODE_API_BASE = `${API_ORIGIN}/api`;
 const MIN_RESIZABLE_COL_PX = 56;
 
 const DEFAULT_BATCH_COL_WIDTHS = Object.freeze({
-  sel: 56,
-  sku: 230,
-  batch: 150,
-  ocr: 175,
-  visual: 105,
-  review: 105,
-  set: 175,
-  subset: 185,
-  card_num: 80,
-  player: 165,
-  team: 130,
-  print_run: 80,
-  grade: 145,
-  notes: 200,
-  del: 64,
+  sel: 44,
+  sku: 165,
+  batch: 120,
+  ocr: 135,
+  visual: 90,
+  review: 88,
+  set: 150,
+  subset: 145,
+  card_num: 70,
+  player: 140,
+  team: 105,
+  print_run: 72,
+  grade: 120,
+  notes: 150,
+  del: 52,
 });
+
+const BATCH_REVIEW_AUTOFIT_SPECS = Object.freeze([
+  { key: 'sel', width: 44, minWidth: 40, maxWidth: 48 },
+  { key: 'sku', width: 150, minWidth: 125, maxWidth: 190 },
+  { key: 'batch', width: 115, minWidth: 95, maxWidth: 150 },
+  { key: 'ocr', width: 125, minWidth: 105, maxWidth: 155 },
+  { key: 'visual', width: 86, minWidth: 74, maxWidth: 105 },
+  { key: 'review', width: 86, minWidth: 74, maxWidth: 105 },
+  { key: 'set', flex: 1.35, minWidth: 110, maxWidth: 230 },
+  { key: 'subset', flex: 1.25, minWidth: 105, maxWidth: 215 },
+  { key: 'card_num', width: 68, minWidth: 58, maxWidth: 85 },
+  { key: 'player', flex: 1.2, minWidth: 100, maxWidth: 210 },
+  { key: 'team', flex: 0.9, minWidth: 78, maxWidth: 155 },
+  { key: 'print_run', width: 68, minWidth: 58, maxWidth: 84 },
+  { key: 'grade', width: 112, minWidth: 96, maxWidth: 140 },
+  { key: 'notes', flex: 1.1, minWidth: 95, maxWidth: 200 },
+  { key: 'del', width: 52, minWidth: 44, maxWidth: 64 },
+]);
+
+const INV_STACK_AUTOFIT_SPECS = Object.freeze([
+  { key: 'sel', width: 38, minWidth: 36, maxWidth: 44 },
+  { key: 'qty', width: 64, minWidth: 58, maxWidth: 78 },
+  { key: 'set', flex: 1.35, minWidth: 105, maxWidth: 235 },
+  { key: 'subset', flex: 1.25, minWidth: 98, maxWidth: 215 },
+  { key: 'card_num', width: 66, minWidth: 56, maxWidth: 86 },
+  { key: 'player', flex: 1.2, minWidth: 96, maxWidth: 215 },
+  { key: 'team', flex: 0.85, minWidth: 74, maxWidth: 155 },
+  { key: 'sku_range', width: 118, minWidth: 102, maxWidth: 150 },
+  { key: 'grade', width: 128, minWidth: 114, maxWidth: 155 },
+  { key: 'status', width: 152, minWidth: 136, maxWidth: 195 },
+  { key: 'pricing', width: 236, minWidth: 218, maxWidth: 290 },
+  { key: 'actions', width: 100, minWidth: 92, maxWidth: 120 },
+]);
+
+const INV_FLAT_AUTOFIT_SPECS = Object.freeze([
+  { key: 'sel', width: 42, minWidth: 38, maxWidth: 52 },
+  { key: 'sku', width: 148, minWidth: 125, maxWidth: 185 },
+  { key: 'status', width: 96, minWidth: 84, maxWidth: 115 },
+  { key: 'hold', width: 124, minWidth: 105, maxWidth: 150 },
+  { key: 'set', flex: 1.35, minWidth: 105, maxWidth: 220 },
+  { key: 'subset', flex: 1.2, minWidth: 95, maxWidth: 195 },
+  { key: 'card_num', width: 64, minWidth: 54, maxWidth: 80 },
+  { key: 'player', flex: 1.2, minWidth: 95, maxWidth: 205 },
+  { key: 'team', flex: 0.85, minWidth: 74, maxWidth: 145 },
+  { key: 'print_run', width: 66, minWidth: 56, maxWidth: 82 },
+  { key: 'attrs', width: 96, minWidth: 78, maxWidth: 130 },
+  { key: 'copy', width: 56, minWidth: 48, maxWidth: 68 },
+  { key: 'centering', width: 84, minWidth: 72, maxWidth: 100 },
+  { key: 'grade', width: 105, minWidth: 90, maxWidth: 125 },
+  { key: 'raw', width: 74, minWidth: 64, maxWidth: 88 },
+  { key: 'min', width: 74, minWidth: 64, maxWidth: 88 },
+  { key: 'sale', width: 82, minWidth: 72, maxWidth: 98 },
+  { key: 'action', width: 102, minWidth: 88, maxWidth: 124 },
+  { key: 'print_label', width: 82, minWidth: 72, maxWidth: 102 },
+]);
 
 function sanitizeColWidths(raw, defaultCols) {
   const out = {};
@@ -251,9 +306,122 @@ function sanitizeColWidths(raw, defaultCols) {
   return out;
 }
 
-function useResizableColumns(storageKey, defaultCols) {
+function computeAutoFitColWidths(colSpecs, containerWidth, contentEstimates = null) {
+  const specs = Array.isArray(colSpecs) ? colSpecs : [];
+  const avail = Math.max(0, Math.floor(Number(containerWidth) || 0));
+  const out = {};
+  let fixedSum = 0;
+  let flexMinSum = 0;
+  const flexSpecs = [];
+
+  specs.forEach((sp) => {
+    const key = sp.key;
+    const minW = Math.max(32, Math.round(Number(sp.minWidth) || 60));
+    const maxW = sp.maxWidth ? Math.max(minW, Math.round(Number(sp.maxWidth))) : null;
+    const est = contentEstimates && Number.isFinite(Number(contentEstimates[key]))
+      ? Math.round(Number(contentEstimates[key]))
+      : null;
+    if (sp.flex) {
+      out[key] = minW;
+      flexMinSum += minW;
+      const weight = Math.max(0.25, Number(sp.flex) || 1);
+      flexSpecs.push({ key, minW, maxW, weight, est });
+    } else {
+      let w = est !== null ? Math.max(minW, est) : Math.max(minW, Math.round(Number(sp.width) || minW));
+      if (maxW !== null) w = Math.min(maxW, w);
+      out[key] = w;
+      fixedSum += w;
+    }
+  });
+
+  const totalMin = fixedSum + flexMinSum;
+  if (flexSpecs.length > 0 && avail > totalMin) {
+    let remaining = avail - totalMin;
+    // Pass 1: bias extra space toward flex columns whose measured content exceeds minW
+    const needSpecs = flexSpecs.filter((s) => s.est && s.est > out[s.key]);
+    if (needSpecs.length > 0 && remaining > 0) {
+      const totalNeed = needSpecs.reduce((acc, s) => {
+        const cap = s.maxW !== null ? Math.min(s.maxW, s.est) : s.est;
+        return acc + Math.max(0, cap - out[s.key]);
+      }, 0);
+      if (totalNeed > 0) {
+        let used = 0;
+        needSpecs.forEach((s) => {
+          const cap = s.maxW !== null ? Math.min(s.maxW, s.est) : s.est;
+          const need = Math.max(0, cap - out[s.key]);
+          const grant = Math.min(need, Math.floor((remaining * need) / totalNeed));
+          out[s.key] += grant;
+          used += grant;
+        });
+        remaining -= used;
+      }
+    }
+    // Pass 2: distribute remaining viewport width proportionally by flex weight within maxWidth
+    let active = flexSpecs.slice();
+    for (let pass = 0; pass < 3 && remaining > 1 && active.length > 0; pass += 1) {
+      const wSum = active.reduce((acc, s) => acc + s.weight, 0) || 1;
+      const nextActive = [];
+      let distributed = 0;
+      active.forEach((s) => {
+        const share = Math.floor((remaining * s.weight) / wSum);
+        const cur = out[s.key];
+        const cap = s.maxW !== null ? s.maxW : Infinity;
+        const nextVal = Math.min(cap, cur + share);
+        const delta = Math.max(0, nextVal - cur);
+        out[s.key] = nextVal;
+        distributed += delta;
+        if (nextVal < cap) nextActive.push(s);
+      });
+      remaining -= distributed;
+      if (distributed <= 0) break;
+      active = nextActive;
+    }
+  }
+  return out;
+}
+
+function useAutoFitColumns(colSpecs, contentEstimates = null, reattachKey = '') {
+  const containerRef = useRef(null);
+  const [containerWidth, setContainerWidth] = useState(0);
+
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el) return undefined;
+    const measure = () => {
+      const w = Math.floor(el.clientWidth || 0);
+      if (w > 0) setContainerWidth((prev) => (Math.abs(prev - w) >= 4 ? w : prev));
+    };
+    measure();
+    if (typeof ResizeObserver !== 'undefined') {
+      const ro = new ResizeObserver(measure);
+      ro.observe(el);
+      return () => ro.disconnect();
+    }
+    window.addEventListener('resize', measure);
+    return () => window.removeEventListener('resize', measure);
+  }, [reattachKey]);
+
+  const widths = useMemo(
+    () => computeAutoFitColWidths(colSpecs, containerWidth, contentEstimates),
+    [colSpecs, containerWidth, contentEstimates]
+  );
+
+  const totalWidth = useMemo(
+    () => Object.values(widths).reduce((acc, w) => acc + (Number(w) || 0), 0),
+    [widths]
+  );
+
+  return { containerRef, containerWidth, widths, totalWidth };
+}
+
+function useResizableColumns(storageKey, defaultCols, autoFitSpecs = null) {
   const defaultColsRef = useRef(defaultCols);
   defaultColsRef.current = defaultCols;
+  const autoFitSpecsRef = useRef(autoFitSpecs);
+  autoFitSpecsRef.current = autoFitSpecs;
+  const containerRef = useRef(null);
+  const userResizedRef = useRef(false);
+  const [containerWidth, setContainerWidth] = useState(0);
 
   const [widths, setWidths] = useState(() => {
     try {
@@ -273,10 +441,43 @@ function useResizableColumns(storageKey, defaultCols) {
     } catch (_) {}
   }, [storageKey]);
 
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el || !autoFitSpecsRef.current) return undefined;
+    const measure = () => {
+      const w = Math.floor(el.clientWidth || 0);
+      if (w > 0) setContainerWidth((prev) => (Math.abs(prev - w) >= 6 ? w : prev));
+    };
+    measure();
+    if (typeof ResizeObserver !== 'undefined') {
+      const ro = new ResizeObserver(measure);
+      ro.observe(el);
+      return () => ro.disconnect();
+    }
+    window.addEventListener('resize', measure);
+    return () => window.removeEventListener('resize', measure);
+  }, []);
+
+  useEffect(() => {
+    if (!autoFitSpecsRef.current || containerWidth <= 0 || userResizedRef.current) return;
+    const curTotal = Object.values(widthsRef.current || {}).reduce((acc, v) => acc + (Number(v) || 0), 0);
+    // Re-fit automatically if stale/oversized saved pixel widths overflow the container
+    if (curTotal > containerWidth + 8) {
+      const fitted = sanitizeColWidths(
+        computeAutoFitColWidths(autoFitSpecsRef.current, containerWidth),
+        defaultColsRef.current
+      );
+      widthsRef.current = fitted;
+      setWidths(fitted);
+      persistWidths(fitted);
+    }
+  }, [containerWidth, persistWidths]);
+
   const startResize = useCallback((colKey, e) => {
     if (!e) return;
     e.preventDefault();
     e.stopPropagation();
+    userResizedRef.current = true;
     const startX = e.clientX;
     const defW = Math.max(MIN_RESIZABLE_COL_PX, Number(defaultColsRef.current?.[colKey]) || 100);
     const startW = Math.max(MIN_RESIZABLE_COL_PX, Number((widthsRef.current && widthsRef.current[colKey]) || defW));
@@ -326,14 +527,18 @@ function useResizableColumns(storageKey, defaultCols) {
   }, [persistWidths]);
 
   const resetAllColumns = useCallback(() => {
-    const fresh = { ...sanitizeColWidths(null, defaultColsRef.current) };
+    userResizedRef.current = false;
+    const w = containerRef.current ? Math.floor(containerRef.current.clientWidth || 0) : containerWidth;
+    const fresh = autoFitSpecsRef.current && w > 0
+      ? sanitizeColWidths(computeAutoFitColWidths(autoFitSpecsRef.current, w), defaultColsRef.current)
+      : { ...sanitizeColWidths(null, defaultColsRef.current) };
     widthsRef.current = fresh;
     setWidths(fresh);
     persistWidths(fresh);
     return fresh;
-  }, [persistWidths]);
+  }, [containerWidth, persistWidths]);
 
-  return { widths, colWidths: widths, setColWidths, startResize, resetColumn, resetAllColumns };
+  return { widths, colWidths: widths, setColWidths, startResize, resetColumn, resetAllColumns, containerRef };
 }
 
 function ResizableTh({ colKey, widths, onStartResize, onResetCol, className = '', title, children }) {
@@ -25945,6 +26150,7 @@ function App() {
   const [sandboxConfirmPending, setSandboxConfirmPending] = useState(null);
   const [healthReport, setHealthReport] = useState(null);
   const [healthLoading, setHealthLoading] = useState(false);
+  const [healthOffline, setHealthOffline] = useState(false);
   const [showHealthModal, setShowHealthModal] = useState(false);
   const [healthFixBusy, setHealthFixBusy] = useState({});
   const [healthFixFeedback, setHealthFixFeedback] = useState({});
@@ -26292,31 +26498,31 @@ function App() {
   const [monitorPageTab, setMonitorPageTab] = useState('workers');
   const [pendingEditScopeBatch, setPendingEditScopeBatch] = useState('');
 
-  const batchCols = useResizableColumns('tabulas.colWidths.batches.v2', DEFAULT_BATCH_COL_WIDTHS);
+  const batchCols = useResizableColumns('tabulas.colWidths.batches.v2', DEFAULT_BATCH_COL_WIDTHS, BATCH_REVIEW_AUTOFIT_SPECS);
   const colWidths = batchCols.widths;
   const setColWidths = batchCols.setColWidths;
 
   const invCols = useResizableColumns('tabulas.colWidths.inventory.v1', {
-    sel: 56,
-    sku: 185,
-    status: 110,
-    hold: 155,
-    set: 180,
-    subset: 150,
-    card_num: 80,
-    player: 165,
-    team: 130,
-    print_run: 80,
-    attrs: 130,
-    copy: 68,
-    centering: 95,
-    grade: 120,
-    raw: 85,
-    min: 85,
-    sale: 95,
-    action: 120,
-    print_label: 100,
-  });
+    sel: 42,
+    sku: 148,
+    status: 96,
+    hold: 124,
+    set: 150,
+    subset: 135,
+    card_num: 64,
+    player: 140,
+    team: 105,
+    print_run: 66,
+    attrs: 96,
+    copy: 56,
+    centering: 84,
+    grade: 105,
+    raw: 74,
+    min: 74,
+    sale: 82,
+    action: 102,
+    print_label: 82,
+  }, INV_FLAT_AUTOFIT_SPECS);
 
   const updateScanStagingLayout = useCallback((updater) => {
     setScanStagingLayout((prev) => {
@@ -28696,7 +28902,7 @@ function App() {
   };
 
   const refreshAllHubData = (preferredBatch = null, opts = {}) => {
-    fetchPolledJsonWithETag(`${NODE_API_BASE}/status`, '/api/status').then(({ data: d }) => {
+    fetchPolledJsonWithETag(`${NODE_API_BASE}/status`, '/api/status', { timeoutMs: 15000 }).then(({ data: d }) => {
       if (d && d.ok) {
         setBackendConnected(true);
         if (Array.isArray(d.modules)) setModuleList(d.modules);
@@ -28709,7 +28915,7 @@ function App() {
           }));
         }
       }
-    }).catch(() => setBackendConnected(false));
+    }).catch(() => {});
 
     fetch(`${NODE_API_BASE}/inventory`).then((r) => r.json()).then((rows) => {
       if (Array.isArray(rows)) {
@@ -29201,14 +29407,25 @@ function App() {
     setHealthLoading(true);
     const url = force ? `${NODE_API_BASE}/health/full?force=1` : `${NODE_API_BASE}/health/full`;
     return fetch(url)
-      .then((r) => (r.ok ? r.json() : null))
+      .then((r) => {
+        if (!r.ok) {
+          setHealthOffline(true);
+          return null;
+        }
+        return r.json();
+      })
       .then((d) => {
         if (d && d.ok !== false && Array.isArray(d.checks)) {
           setHealthReport(d);
+          setHealthOffline(false);
+          setBackendConnected(true);
         }
         return d;
       })
-      .catch(() => null)
+      .catch(() => {
+        setHealthOffline(true);
+        return null;
+      })
       .finally(() => setHealthLoading(false));
   }, []);
 
@@ -29748,6 +29965,7 @@ function App() {
 
   const [invPrintLabelFilter, setInvPrintLabelFilter] = useState('All');
   const [invViewMode, setInvViewMode] = useState('stacks');
+  const invStackCols = useAutoFitColumns(INV_STACK_AUTOFIT_SPECS, null, `${activePage}:${invViewMode}`);
   const [expandedInvStacks, setExpandedInvStacks] = useState({});
   const [invDuplicatesOnly, setInvDuplicatesOnly] = useState(false);
 
@@ -31838,15 +32056,21 @@ function App() {
 
   const navExpanded = navPinned || navHovered;
   const isSandboxActive = Boolean(sandboxStatus?.sandbox_active || sandboxStatus?.app_mode === 'sandbox');
-  const healthOverall = String(healthReport?.overall || (backendConnected === false ? 'red' : (backendConnected === null ? 'yellow' : 'green'))).toLowerCase();
   const healthSummary = healthReport?.summary || { green: 0, yellow: 0, red: 0, disabled: 0 };
-  const healthLabel = backendConnected === false
+  const healthOverall = healthOffline
+    ? 'red'
+    : (healthReport ? String(healthReport.overall || 'green').toLowerCase() : 'yellow');
+  const healthIssueCount = Number(healthSummary.red || 0) || 1;
+  const healthWarnCount = Number(healthSummary.yellow || 0) || 1;
+  const healthLabel = healthOffline
     ? 'API Offline'
-    : healthOverall === 'red'
-      ? `Issues (${healthSummary.red || 1})`
-      : healthOverall === 'yellow'
-        ? `Warnings (${healthSummary.yellow || 1})`
-        : 'Healthy';
+    : !healthReport
+      ? 'Checking...'
+      : healthOverall === 'red'
+        ? `${healthIssueCount} ${healthIssueCount === 1 ? 'Issue' : 'Issues'}`
+        : healthOverall === 'yellow'
+          ? `${healthWarnCount} ${healthWarnCount === 1 ? 'Warning' : 'Warnings'}`
+          : 'System Healthy';
   const liveJobsList = Array.isArray(liveJobsState?.jobs) ? liveJobsState.jobs : [];
   const activeLiveJob = liveJobsList.find((j) => j && j.job_id === liveJobsState?.active_job_id)
     || liveJobsList.find((j) => j && ['running', 'paused', 'queued'].includes(String(j.status || '').toLowerCase()))
@@ -32086,22 +32310,6 @@ function App() {
               />
               <span>{healthLabel}</span>
             </button>
-            {backendConnected === null && (
-              <span className="px-2 py-1 rounded-xl text-[10.5px] font-semibold bg-slate-900/90 text-slate-300 border border-slate-700/80 flex items-center gap-1.5 shrink-0">
-                <span className="w-2 h-2 rounded-full bg-sky-400 animate-pulse" />
-                <span>Connecting...</span>
-              </span>
-            )}
-            {backendConnected === false && (
-              <button
-                onClick={() => refreshAllHubData()}
-                title="Local Python Disk API is unreachable — click to retry connection"
-                className="px-2 py-1 rounded-xl text-[10.5px] font-extrabold bg-rose-950/90 hover:bg-rose-900 text-rose-200 border border-rose-500/80 flex items-center gap-1.5 shrink-0 animate-pulse shadow"
-              >
-                <span className="w-2 h-2 rounded-full bg-rose-400" />
-                <span>API Disconnected</span>
-              </button>
-            )}
           </div>
           {/* TOP-CENTER UNIFIED LIVE MONITOR PILL + COMPACT PROCESS BUBBLES */}
           <div className="flex-1 flex items-center justify-center gap-1.5 min-w-0 overflow-x-auto no-scrollbar">
@@ -34503,12 +34711,13 @@ function App() {
                         </div>
 
                         {/* BATCH CARDS TABLE WITH CONFIDENCE SCORE / TIER, INLINE EDITING & PER-ROW DELETE */}
-                        <div className="flex-1 min-h-0 overflow-auto border border-slate-800 rounded-xl">
+                        <div ref={batchCols.containerRef} className="flex-1 min-h-0 overflow-auto border border-slate-800 rounded-xl">
                           <table
                             className="text-left text-xs whitespace-nowrap"
                             style={{
                               tableLayout: 'fixed',
                               width: `${Object.entries(colWidths).reduce((acc, [k, w]) => (k === 'batch' && !isAllBatchesView ? acc : acc + w), 0)}px`,
+                              minWidth: '100%',
                             }}
                           >
                             <colgroup>
@@ -36243,22 +36452,44 @@ function App() {
 
                 {invViewMode === 'stacks' ? (
                   <>
-                    <div className="flex-1 min-h-0 overflow-auto border border-slate-800 rounded-2xl bg-slate-900/60">
-                      <table className="w-full text-left text-xs whitespace-nowrap">
+                    <div ref={invStackCols.containerRef} className="flex-1 min-h-0 overflow-auto border border-slate-800 rounded-2xl bg-slate-900/60">
+                      <table
+                        data-testid="unified-inventory-stacks-table"
+                        className="text-left text-xs whitespace-nowrap"
+                        style={{
+                          tableLayout: 'fixed',
+                          width: `${invStackCols.totalWidth}px`,
+                          minWidth: '100%',
+                        }}
+                      >
+                        <colgroup>
+                          <col style={{ width: `${invStackCols.widths.sel}px` }} />
+                          <col style={{ width: `${invStackCols.widths.qty}px` }} />
+                          <col style={{ width: `${invStackCols.widths.set}px` }} />
+                          <col style={{ width: `${invStackCols.widths.subset}px` }} />
+                          <col style={{ width: `${invStackCols.widths.card_num}px` }} />
+                          <col style={{ width: `${invStackCols.widths.player}px` }} />
+                          <col style={{ width: `${invStackCols.widths.team}px` }} />
+                          <col style={{ width: `${invStackCols.widths.sku_range}px` }} />
+                          <col style={{ width: `${invStackCols.widths.grade}px` }} />
+                          <col style={{ width: `${invStackCols.widths.status}px` }} />
+                          <col style={{ width: `${invStackCols.widths.pricing}px` }} />
+                          <col style={{ width: `${invStackCols.widths.actions}px` }} />
+                        </colgroup>
                         <thead className="bg-slate-950 text-slate-400 border-b border-slate-800 sticky top-0 z-10">
                           <tr>
-                            <th className="p-2 w-10">Sel</th>
-                            <th className="p-2 w-24">Qty</th>
-                            <th className="p-2">Set</th>
-                            <th className="p-2">Subset / Parallel</th>
-                            <th className="p-2">Card #</th>
-                            <th className="p-2">Player</th>
-                            <th className="p-2">Team</th>
-                            <th className="p-2">SKU Range / Summary</th>
-                            <th className="p-2">Top PSA / BGS</th>
-                            <th className="p-2">Status &amp; Hold Summary</th>
-                            <th className="p-2">Pricing &amp; Valuation</th>
-                            <th className="p-2 text-right">Actions</th>
+                            <th className="p-2 whitespace-nowrap">Sel</th>
+                            <th className="p-2 whitespace-nowrap">Qty</th>
+                            <th className="p-2 truncate" title="Set">Set</th>
+                            <th className="p-2 truncate" title="Subset / Parallel">Subset / Parallel</th>
+                            <th className="p-2 whitespace-nowrap">Card #</th>
+                            <th className="p-2 truncate" title="Player">Player</th>
+                            <th className="p-2 truncate" title="Team">Team</th>
+                            <th className="p-2 whitespace-nowrap" title="SKU Range / Summary">SKU Range</th>
+                            <th className="p-2 whitespace-nowrap" title="Top PSA / BGS">Top PSA / BGS</th>
+                            <th className="p-2 whitespace-nowrap" title="Status & Hold Summary">Status</th>
+                            <th className="p-2 whitespace-nowrap" title="Pricing & Valuation">Pricing &amp; Valuation</th>
+                            <th className="p-2 text-right whitespace-nowrap">Actions</th>
                           </tr>
                         </thead>
                         <tbody className="divide-y divide-slate-800/70">
@@ -36311,22 +36542,22 @@ function App() {
                                       <span>×{grp.qty}</span>
                                     </span>
                                   </td>
-                                  <td className="p-2 text-slate-200">{grp.set}</td>
-                                  <td className="p-2">
+                                  <td className="p-2 text-slate-200 truncate" title={grp.set || ''}>{grp.set}</td>
+                                  <td className="p-2 truncate" title={`${grp.subset || ''}${grp.printRun ? ` /${String(grp.printRun).replace(/^[/]/, '')}` : ''}`}>
                                     <span className="font-semibold text-white">{grp.subset}</span>
                                     {grp.printRun && (
                                       <span className="ml-1.5 font-mono text-[10.5px] text-amber-300">/{String(grp.printRun).replace(/^[/]/, '')}</span>
                                     )}
                                   </td>
-                                  <td className="p-2 font-mono text-sky-300">#{grp.cardNumber || '—'}</td>
-                                  <td className="p-2 font-bold text-white">
-                                    <div className="inline-flex items-center gap-1.5">
-                                      <span>{grp.player}</span>
+                                  <td className="p-2 font-mono text-sky-300 whitespace-nowrap">#{grp.cardNumber || '—'}</td>
+                                  <td className="p-2 font-bold text-white overflow-hidden" title={grp.player || ''}>
+                                    <div className="flex items-center gap-1.5 min-w-0">
+                                      <span className="truncate">{grp.player}</span>
                                       {grp.attributes && <AttributeBadges attributesStr={grp.attributes} glossary={chkData.glossary} />}
                                     </div>
                                   </td>
-                                  <td className="p-2 text-slate-300">{grp.team || '—'}</td>
-                                  <td className="p-2 font-mono text-[11px] text-sky-400">{grp.skuSummary}</td>
+                                  <td className="p-2 text-slate-300 truncate" title={grp.team || '—'}>{grp.team || '—'}</td>
+                                  <td className="p-2 font-mono text-[11px] text-sky-400 truncate" title={grp.skuSummary || ''}>{grp.skuSummary}</td>
                                   <td className="p-2 font-mono text-slate-200">
                                     <div className="inline-flex items-center gap-1.5">
                                       <span>
@@ -36645,7 +36876,7 @@ function App() {
                   </>
                 ) : (
                   <>
-                    <div className="flex-1 min-h-0 overflow-auto border border-slate-800 rounded-2xl bg-slate-900/60">
+                    <div ref={invCols.containerRef} className="flex-1 min-h-0 overflow-auto border border-slate-800 rounded-2xl bg-slate-900/60">
                       <table
                         className="text-left text-xs whitespace-nowrap"
                         style={{
@@ -38304,7 +38535,7 @@ function App() {
                             return (
                               <tr key={ts.TCDB_URL} className={ts._isDup ? 'bg-amber-950/35 hover:bg-amber-950/50' : (isSel ? 'bg-cyan-950/35' : 'hover:bg-slate-800/40')}>
                                 <td className="p-1.5"><input type="checkbox" checked={isSel} onChange={() => setSelectedTrackedUrls((p) => p.includes(ts.TCDB_URL) ? p.filter((u) => u !== ts.TCDB_URL) : [...p, ts.TCDB_URL])} /></td>
-                                <td className="p-1.5 font-semibold text-white">
+                                <td className="p-1.5 font-semibold text-white max-w-[260px] truncate" title={ts._dispName || ''}>
                                   {ts._dispName}{' '}
                                   {ts._isDup && (
                                     <span title={`Duplicate detected (${ts._dupReason})`} className="ml-1 px-1.5 py-0.5 rounded bg-rose-900/90 border border-rose-600 text-rose-200 text-[9.5px] font-bold">
@@ -39123,10 +39354,10 @@ function App() {
                               <tr key={c.SKU} className="hover:bg-slate-800/40">
                                 <td className="p-2"><button onClick={() => { setInspectorIdx(idx); openHiddenPage('grading_inspector'); }} className="px-2 py-0.5 rounded-lg bg-sky-900/70 hover:bg-sky-700 text-sky-200 text-[10px] font-bold">🔬 Inspect</button></td>
                                 <td className="p-2 font-mono text-sky-400">{c.SKU}</td>
-                                <td className="p-2">{c.Set}</td>
-                                <td className="p-2 font-mono">#{c['Card Number']}</td>
-                                <td className="p-2 font-bold text-white">{c.Player}</td>
-                                <td className="p-2">{c.Subset}</td>
+                                <td className="p-2 max-w-[180px] truncate" title={c.Set || ''}>{c.Set}</td>
+                                <td className="p-2 font-mono whitespace-nowrap">#{c['Card Number']}</td>
+                                <td className="p-2 font-bold text-white max-w-[170px] truncate" title={c.Player || ''}>{c.Player}</td>
+                                <td className="p-2 max-w-[160px] truncate" title={c.Subset || ''}>{c.Subset}</td>
                                 <td className="p-2 font-mono">PSA {c.Est_PSA} / BGS {c.Est_BGS}</td>
                                 <td className="p-2 font-mono">{fmtCurrency(c.Raw_Price)}</td>
                                 <td className="p-2 font-mono text-sky-300">{fmtCurrency(c.Best_Grader === 'BGS' ? (c.Est_Graded_BGS || c.BGS_9_5_Price) : (c.Est_Graded_PSA || c.PSA_10_Price))}</td>
@@ -40007,7 +40238,7 @@ function App() {
                           <td className="p-2 font-mono text-sky-400">{s.Sale_ID}</td>
                           <td className="p-2 font-mono">{s.Sale_Date}</td>
                           <td className="p-2 font-mono">{s.SKU || 'Manual'}</td>
-                          <td className="p-2 font-bold text-white">{s.Set} #{s.Card_Number} {s.Player} [{s.Subset}]</td>
+                          <td className="p-2 font-bold text-white max-w-[260px] truncate" title={`${s.Set || ''} #${s.Card_Number || ''} ${s.Player || ''} [${s.Subset || ''}]`}>{s.Set} #{s.Card_Number} {s.Player} [{s.Subset}]</td>
                           <td className="p-2">{s.Platform}</td>
                           <td className="p-2 font-mono">{fmtCurrency(s.Sale_Price)}</td>
                           <td className="p-2 font-mono">{fmtCurrency(s.Shipping_Collected)}</td>
@@ -45001,11 +45232,12 @@ function App() {
               <div className="flex items-center gap-2">
                 <button
                   type="button"
+                  data-testid="health-refresh-btn"
                   disabled={healthLoading}
                   onClick={() => fetchHealthFull(true)}
                   className="px-3 py-1.5 rounded-xl bg-sky-700 hover:bg-sky-600 disabled:opacity-50 text-white text-xs font-bold"
                 >
-                  {healthLoading ? '⏳ Refreshing...' : '🔄 Refresh (?force=1)'}
+                  {healthLoading ? '⏳ Refreshing...' : '🔄 Refresh'}
                 </button>
                 <button
                   type="button"

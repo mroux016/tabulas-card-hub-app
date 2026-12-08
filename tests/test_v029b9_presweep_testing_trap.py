@@ -80,10 +80,21 @@ def test_testing_batch_trap_prod_vs_debug_vs_sandbox(
         _save_card_img(d / "card_001_B.png", (200, 200, 200))
 
     # 1. Production mode: `___Testing` folders are skipped, never deleted/altered
+    import Core.config as cfg
+    import Core.scope_staging as ss
+    import launch_tabulas_hub as hub
+
     monkeypatch.setenv("APP_MODE", "prod")
     monkeypatch.delenv("TABULAS_DEBUG_MODE", raising=False)
+    assert cfg.is_incoming_batch_visible("2026_Topps_Normal") is True
+    assert cfg.is_incoming_batch_visible("2026_Topps___Testing") is False
+    assert cfg.is_incoming_batch_visible("2026_Bowman___testing_ci") is False
     found_prod = [b.batch_name for b in bp.discover_incoming_scan_batches(scan_roots=[incoming])]
     assert found_prod == ["2026_Topps_Normal"]
+    found_ss_prod = [b["batchName"] for b in ss.discover_incoming_scans_cached(force_refresh=True, scan_roots=[incoming])]
+    assert found_ss_prod == ["2026_Topps_Normal"]
+    found_hub_prod = [b["batchName"] for b in hub._discover_incoming_scans(force_refresh=True)]
+    assert found_hub_prod == ["2026_Topps_Normal"]
     assert test_dir.is_dir() and test_ci_dir.is_dir()
 
     # Processed-batch helpers also respect the trap in prod mode
@@ -107,6 +118,8 @@ def test_testing_batch_trap_prod_vs_debug_vs_sandbox(
     monkeypatch.setenv("TABULAS_DEBUG_MODE", "1")
     found_dbg = sorted(b.batch_name for b in bp.discover_incoming_scan_batches(scan_roots=[incoming]))
     assert found_dbg == ["2026_Bowman___testing_ci", "2026_Topps_Normal", "2026_Topps___Testing"]
+    found_ss_dbg = sorted(b["batchName"] for b in ss.discover_incoming_scans_cached(force_refresh=True, scan_roots=[incoming]))
+    assert found_ss_dbg == ["2026_Bowman___testing_ci", "2026_Topps_Normal", "2026_Topps___Testing"]
     _, restack_dbg = rah.restack_batch_skus(batches, "__ALL__")
     assert sorted(restack_dbg["batches_processed"]) == ["2026_Topps_Normal", "2026_Topps___Testing"]
     _, undo_dbg = rah.guided_undo_stack_listing(batches)
@@ -117,6 +130,8 @@ def test_testing_batch_trap_prod_vs_debug_vs_sandbox(
     monkeypatch.setenv("APP_MODE", "sandbox")
     found_sbx = sorted(b.batch_name for b in bp.discover_incoming_scan_batches(scan_roots=[incoming]))
     assert found_sbx == ["2026_Bowman___testing_ci", "2026_Topps_Normal", "2026_Topps___Testing"]
+    found_ss_sbx = sorted(b["batchName"] for b in ss.discover_incoming_scans_cached(force_refresh=True, scan_roots=[incoming]))
+    assert found_ss_sbx == ["2026_Bowman___testing_ci", "2026_Topps_Normal", "2026_Topps___Testing"]
 
 
 def test_front_presweep_clustering_preserves_order_and_logs(

@@ -6,10 +6,10 @@ from pathlib import Path
 from typing import Any, Optional
 
 CHANGELOG_JSON_PATH = Path(__file__).resolve().parent.parent / "CHANGELOG.json"
-DEFAULT_FALLBACK_VERSION = "0.29.0-beta.9"
+DEFAULT_FALLBACK_VERSION = "0.29.0-beta.10"
 DEFAULT_FALLBACK_DATE = "2026-12-07"
 DEFAULT_FALLBACK_TITLE = (
-    "Guided Review Top-5 & Stack Undo, Front Pre-Sweep, Unified Health & Live Monitor, Sandbox Mode, eBay Active Pricing & Two-Column Settings"
+    "Post-Smoke-Test Hotfix: Unified Status Light, Clean Health Refresh, Global ___Testing Filter, Auto-Fit Tables & eBay Sandbox Guardrail"
 )
 
 _PRE_STAGE_RANKS = {

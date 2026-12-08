@@ -2382,9 +2382,14 @@ def _discover_incoming_scans(force_refresh: bool = False) -> list[dict]:
     cache; `force_refresh=True` bypasses the cache immediately).
     """
     try:
+        from Core.config import is_incoming_batch_visible
         from Core.scope_staging import discover_incoming_scans_cached
 
-        return discover_incoming_scans_cached(force_refresh=force_refresh)
+        return [
+            item
+            for item in discover_incoming_scans_cached(force_refresh=force_refresh)
+            if isinstance(item, dict) and is_incoming_batch_visible(str(item.get("batchName") or ""))
+        ]
     except Exception:
         return []
 
@@ -2402,6 +2407,8 @@ def _discover_uncommitted_batches(include_cards_for: str = "") -> list[dict]:
         is_unknown_or_unmatched_card_row,
     )
 
+    from Core.config import is_incoming_batch_visible
+
     batches_dir = BATCHES_DIR
     if not batches_dir.exists():
         return []
@@ -2411,6 +2418,7 @@ def _discover_uncommitted_batches(include_cards_for: str = "") -> list[dict]:
         if d.is_dir()
         and d.name.lower() != "archive"
         and (not d.name.startswith("_") or d.name == PARKED_UNKNOWNS_BATCH_NAME)
+        and is_incoming_batch_visible(d.name)
     ]
     raw_entries = []
     for d in dirs:
