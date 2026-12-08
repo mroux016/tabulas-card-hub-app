@@ -66,6 +66,13 @@ from Core.graded_cards import (
     normalize_graded_fields,
 )
 
+from Core.parallel_inference import (
+    classify_subset_taxonomy,
+    enrich_checklist_taxonomy_df as _enrich_checklist_taxonomy_df_impl,
+)
+
+CHECKLIST_TAXONOMY_COLUMNS: tuple[str, ...] = ("Subset_Family", "Subset_Tier")
+
 EFFECTIVE_INVENTORY_COLUMNS: list[str] = list(INVENTORY_COLUMNS) + [
     c for c in GRADED_INVENTORY_COLUMNS if c not in INVENTORY_COLUMNS
 ]
@@ -359,13 +366,49 @@ def invalidate_master_checklist_cache(delete_disk_cache: bool = True) -> None:
         pass
 
 
+def enrich_checklist_taxonomy_df(
+    df: pd.DataFrame,
+    *,
+    force_recompute: bool = False,
+) -> pd.DataFrame:
+    """
+    Populates `Subset_Family` and `Subset_Tier` (`"0"`..`"4"`) across a checklist DataFrame
+    using `Core/parallel_taxonomy.json` and per-Set card-number ownership analysis.
+    """
+    return _enrich_checklist_taxonomy_df_impl(df, force_recompute=force_recompute)
+
+
+def persist_checklist_taxonomy(
+    checklist_path: Path,
+    *,
+    force_recompute: bool = False,
+) -> pd.DataFrame:
+    """
+    Reads a checklist CSV, ensures `Subset_Family` and `Subset_Tier` are populated,
+    and atomically persists the enriched CSV back to `checklist_path`.
+    """
+    target = Path(checklist_path)
+    if not target.is_file():
+        return pd.DataFrame(
+            columns=["Set", "Subset", "Card Number", "Player", "Team", "Print Run", "Attributes", *CHECKLIST_TAXONOMY_COLUMNS]
+        )
+    with interprocess_file_lock(target.with_suffix(".csv.lock")):
+        df = pd.read_csv(target, dtype=str, keep_default_na=False)
+        enriched = enrich_checklist_taxonomy_df(df, force_recompute=force_recompute)
+        atomic_write_bytes(
+            target,
+            lambda tmp_p: enriched.to_csv(tmp_p, index=False, encoding="utf-8-sig"),
+        )
+    return enriched
+
+
 def load_master_checklist(
     checklist_path: Path = CHECKLIST_PATH,
     force_reload: bool = False,
 ) -> tuple[pd.DataFrame, dict, set, dict]:
     """
     Loads Master_Checklist.csv and builds:
-      - root_df: Deduplicated base/insert root cards with precomputed norm_cnum, norm_player, norm_team
+      - root_df: Deduplicated base/insert root cards with precomputed Subset_Family, Subset_Tier, norm_cnum, norm_player, norm_team
       - parallels_map: {(Set, norm_cnum, norm_player): [valid Subsets...]}
       - ordinary_roots: set of base/insert root subset names
       - print_run_map: {(Set, Subset, norm_cnum): print_run_str}
@@ -376,7 +419,10 @@ def load_master_checklist(
 
     if not checklist_path.exists():
         empty_root = pd.DataFrame(
-            columns=["Set", "Subset", "Card Number", "Player", "Team", "Print Run", "Attributes", "norm_cnum", "norm_player", "norm_team"]
+            columns=[
+                "Set", "Subset", "Card Number", "Player", "Team", "Print Run", "Attributes",
+                "Subset_Family", "Subset_Tier", "norm_cnum", "norm_player", "norm_team",
+            ]
         )
         return empty_root, {}, {"Base"}, {}
 
@@ -396,9 +442,17 @@ def load_master_checklist(
             with open(CHECKLIST_CACHE_FILE, "rb") as f:
                 cached = pickle.load(f)
             if isinstance(cached, dict) and cached.get("mtime") == mtime and "data" in cached:
-                _CACHED_CHECKLIST_TUPLE = cached["data"]
-                _CACHED_CHECKLIST_MTIME = cache_sig
-                return _CACHED_CHECKLIST_TUPLE
+                cached_data = cached["data"]
+                cached_root = cached_data[0] if isinstance(cached_data, tuple) and len(cached_data) >= 1 else None
+                if (
+                    cached_root is not None
+                    and hasattr(cached_root, "columns")
+                    and "Subset_Family" in cached_root.columns
+                    and "Subset_Tier" in cached_root.columns
+                ):
+                    _CACHED_CHECKLIST_TUPLE = cached_data
+                    _CACHED_CHECKLIST_MTIME = cache_sig
+                    return _CACHED_CHECKLIST_TUPLE
         except Exception:
             pass
 
@@ -411,6 +465,7 @@ def load_master_checklist(
     df["Set"] = df["Set"].map(normalize_set_name)
     df["Subset"] = df["Subset"].replace("", "Base")
     df["Print Run"] = df["Print Run"].map(format_print_run)
+    df = enrich_checklist_taxonomy_df(df)
     df["norm_cnum"] = df["Card Number"].map(norm)
     df["norm_player"] = df["Player"].map(norm)
     df["norm_team"] = df["Team"].map(norm)
@@ -497,10 +552,11 @@ def load_master_checklist(
 
     df["_sub_len"] = df["Subset"].str.len()
     df["_is_base"] = df["Subset"].str.upper().apply(lambda x: 0 if x == "BASE" or x.startswith("BASE ") else 1)
+    df["_tier_int"] = pd.to_numeric(df["Subset_Tier"], errors="coerce").fillna(3).astype(int)
     root_df = (
-        df.sort_values(by=["_is_base", "_sub_len"])
+        df.sort_values(by=["_is_base", "_tier_int", "_sub_len"])
         .drop_duplicates(subset=["Set", "norm_cnum", "norm_player"], keep="first")
-        .drop(columns=["_sub_len", "_is_base"])
+        .drop(columns=["_sub_len", "_is_base", "_tier_int"])
         .reset_index(drop=True)
     )
 
@@ -587,6 +643,43 @@ def lookup_card_details(
     ) and raw_tm and raw_tm.upper() not in ("NO TEAM", "UNKNOWN"):
         raw_plr = raw_tm.split("/")[0].strip()
 
+    raw_sub_chosen = str(chosen_row.get("Subset", subset_name or "Base")).strip() or "Base"
+    fam_chosen = str(chosen_row.get("Subset_Family", "")).strip()
+    tier_raw = str(chosen_row.get("Subset_Tier", "")).strip()
+    if fam_chosen and tier_raw in {"0", "1", "2", "3", "4"}:
+        tier_chosen = int(tier_raw)
+    else:
+        base_cnums = set(
+            set_slice.loc[
+                set_slice["Subset"].astype(str).str.strip().str.upper().isin({"", "BASE", "BASE SET"}),
+                "Card Number",
+            ].astype(str).map(lambda x: norm(x.lstrip("#"))).tolist()
+        )
+        raw_subs_u = [
+            str(s).strip()
+            for s in set_slice["Subset"].dropna().unique().tolist()
+            if str(s).strip() and canonical_subset_key(str(s), clean_set) != "BASE"
+        ]
+        # Keep shortest non-child roots so `<Insert> <Parallel>` resolves to `<Insert>`
+        known_ins: list[str] = []
+        for s_cand in sorted(raw_subs_u, key=len):
+            s_low = s_cand.lower()
+            if not any(
+                s_low.startswith(r.lower() + " ") or s_low.startswith(r.lower() + "-") or s_low.startswith(r.lower() + ":")
+                for r in known_ins
+            ):
+                known_ins.append(s_cand)
+        tax_info = classify_subset_taxonomy(
+            raw_sub_chosen,
+            set_name=clean_set,
+            print_run=chosen_row.get("Print Run", ""),
+            card_numbers=[str(chosen_row.get("Card Number", clean_cnum))],
+            base_card_numbers=base_cnums,
+            known_insert_roots=set(known_ins),
+        )
+        fam_chosen = str(tax_info["subset_family"])
+        tier_chosen = int(tax_info["subset_tier"])
+
     return {
         "card_number": str(chosen_row.get("Card Number", clean_cnum)).strip().lstrip("#"),
         "player": raw_plr,
@@ -594,6 +687,8 @@ def lookup_card_details(
         "print_run": format_print_run(chosen_row.get("Print Run", "")),
         "attributes": str(chosen_row.get("Attributes", "")).strip(),
         "available_subsets": avail_subsets,
+        "subset_family": fam_chosen,
+        "subset_tier": tier_chosen,
     }
 
 

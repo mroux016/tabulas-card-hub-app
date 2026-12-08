@@ -2498,18 +2498,114 @@ def _infer_sport_year_mfg(folder_or_title: str, url: str = "") -> tuple[str, str
 
 
 _DIR_RELEASE_DATE_CACHE = {"mtime": -1.0, "by_sid": {}, "by_key": {}}
+_INITIAL_TRACKING_FILE = TRACKING_FILE
+_INITIAL_CACHE_CHECKPOINTS_DIR = CACHE_CHECKPOINTS_DIR
+_INITIAL_SET_CHECKLISTS_DIR = SET_CHECKLISTS_DIR
+_INITIAL_MASTER_DIRECTORY_FILE = MASTER_DIRECTORY_FILE
+
+
+class TrackedSetsBulkShrinkError(ValueError):
+    """Raised when an unconfirmed write would shrink tracked_sets.json by >50%."""
+
+    def __init__(self, message: str, *, existing_count: int = 0, proposed_count: int = 0):
+        super().__init__(message)
+        self.existing_count = int(existing_count)
+        self.proposed_count = int(proposed_count)
+
+
+def _resolve_tracking_file() -> Path:
+    if Path(TRACKING_FILE) != _INITIAL_TRACKING_FILE:
+        return Path(TRACKING_FILE)
+    try:
+        import Core.config as _c
+
+        if Path(_c.TRACKING_FILE) != _INITIAL_TRACKING_FILE:
+            return Path(_c.TRACKING_FILE)
+        live_base = _c.get_live_base_dir()
+        if live_base != _c._INITIAL_BASE_DIR:
+            return live_base / "Cache" / "Checklists" / "tracked_sets.json"
+    except Exception:
+        pass
+    return Path(TRACKING_FILE)
+
+
+def _resolve_checkpoints_dir() -> Path:
+    if Path(CACHE_CHECKPOINTS_DIR) != _INITIAL_CACHE_CHECKPOINTS_DIR:
+        return Path(CACHE_CHECKPOINTS_DIR)
+    try:
+        import Core.config as _c
+
+        if Path(_c.CACHE_CHECKPOINTS_DIR) != _INITIAL_CACHE_CHECKPOINTS_DIR:
+            return Path(_c.CACHE_CHECKPOINTS_DIR)
+        init_cache_chk = _c._INITIAL_BASE_DIR / "Cache" / "Checklists"
+        if Path(_c.CACHE_CHECKLISTS_DIR) != init_cache_chk:
+            return Path(_c.CACHE_CHECKLISTS_DIR) / "Checkpoints"
+        live_base = _c.get_live_base_dir()
+        if live_base != _c._INITIAL_BASE_DIR:
+            return live_base / "Cache" / "Checklists" / "Checkpoints"
+    except Exception:
+        pass
+    return Path(CACHE_CHECKPOINTS_DIR)
+
+
+def _resolve_release_dates_file() -> Path:
+    try:
+        import Core.config as _c
+
+        init_rel = _c._INITIAL_BASE_DIR / "Cache" / "Checklists" / "set_release_dates.json"
+        if Path(_c.SET_RELEASE_DATES_FILE) != init_rel:
+            return Path(_c.SET_RELEASE_DATES_FILE)
+        init_cache_chk = _c._INITIAL_BASE_DIR / "Cache" / "Checklists"
+        if Path(_c.CACHE_CHECKLISTS_DIR) != init_cache_chk:
+            return Path(_c.CACHE_CHECKLISTS_DIR) / "set_release_dates.json"
+        live_base = _c.get_live_base_dir()
+        if live_base != _c._INITIAL_BASE_DIR:
+            return live_base / "Cache" / "Checklists" / "set_release_dates.json"
+        return Path(_c.SET_RELEASE_DATES_FILE)
+    except Exception:
+        return _resolve_checkpoints_dir().parent / "set_release_dates.json"
+
+
+def _resolve_set_checklists_dir() -> Path:
+    if Path(SET_CHECKLISTS_DIR) != _INITIAL_SET_CHECKLISTS_DIR:
+        return Path(SET_CHECKLISTS_DIR)
+    try:
+        import Core.config as _c
+
+        if Path(_c.SET_CHECKLISTS_DIR) != _INITIAL_SET_CHECKLISTS_DIR:
+            return Path(_c.SET_CHECKLISTS_DIR)
+        live_base = _c.get_live_base_dir()
+        if live_base != _c._INITIAL_BASE_DIR:
+            return live_base / "Data" / "Checklists_and_Resources" / "Set_Checklists"
+    except Exception:
+        pass
+    return Path(SET_CHECKLISTS_DIR)
+
+
+def _write_tracked_sets_backup(track_file: Path) -> Optional[Path]:
+    """Saves a rolling `tracked_sets.bak.json` backup in the same directory before mutation."""
+    try:
+        if track_file.exists() and track_file.is_file() and track_file.stat().st_size > 0:
+            bak_path = track_file.with_name("tracked_sets.bak.json")
+            raw_bytes = track_file.read_bytes()
+            atomic_write_bytes(bak_path, lambda tmp_p: tmp_p.write_bytes(raw_bytes))
+            return bak_path
+    except Exception:
+        pass
+    return None
 
 
 def _get_directory_release_date_lookup() -> tuple[dict[str, tuple[str, str]], dict[str, tuple[str, str]]]:
     """Fast mtime-cached lookup of `(Release_Date, Release_Status)` from `TCDB_Set_Directory.csv`."""
-    if not MASTER_DIRECTORY_FILE.exists():
+    dir_file = _resolve_live_master_directory_file()
+    if not dir_file.exists():
         return {}, {}
     try:
-        mt = MASTER_DIRECTORY_FILE.stat().st_mtime
-        if _DIR_RELEASE_DATE_CACHE["mtime"] != mt:
+        mt = dir_file.stat().st_mtime
+        if _DIR_RELEASE_DATE_CACHE["mtime"] != mt or _DIR_RELEASE_DATE_CACHE.get("path") != str(dir_file):
             by_sid: dict[str, tuple[str, str]] = {}
             by_key: dict[str, tuple[str, str]] = {}
-            df_d = pd.read_csv(MASTER_DIRECTORY_FILE, dtype=str, keep_default_na=False)
+            df_d = pd.read_csv(dir_file, dtype=str, keep_default_na=False)
             for _, r in df_d.iterrows():
                 rel_d = normalize_release_date(str(r.get("Release_Date") or ""))
                 rel_s = str(r.get("Release_Status") or "").strip()
@@ -2522,41 +2618,54 @@ def _get_directory_release_date_lookup() -> tuple[dict[str, tuple[str, str]], di
                 s_n = str(r.get("Set_Name") or "").strip()
                 if s_n:
                     by_key[canonical_set_key(s_n)] = val
-            _DIR_RELEASE_DATE_CACHE.update({"mtime": mt, "by_sid": by_sid, "by_key": by_key})
+            _DIR_RELEASE_DATE_CACHE.update({"mtime": mt, "path": str(dir_file), "by_sid": by_sid, "by_key": by_key})
         return _DIR_RELEASE_DATE_CACHE["by_sid"], _DIR_RELEASE_DATE_CACHE["by_key"]
     except Exception:
         return {}, {}
 
 
-def load_tracked_sets_meta(prioritize: bool = True) -> dict[str, dict]:
-    ensure_directories()
-    raw_data = {}
-    if TRACKING_FILE.exists():
+def _read_tracked_sets_raw(track_file: Path) -> dict[str, Any]:
+    """Reads `tracked_sets.json` (falling back to `tracked_sets.bak.json` only if primary is corrupt)."""
+    raw_data: dict[str, Any] = {}
+    candidates = [track_file]
+    bak_file = track_file.with_name("tracked_sets.bak.json")
+    for idx_c, cand in enumerate(candidates):
+        if not cand.exists():
+            continue
         try:
-            with open(TRACKING_FILE, "r", encoding="utf-8-sig") as f:
-                loaded = json.load(f)
-            if isinstance(loaded, dict):
-                raw_data = loaded
-            elif isinstance(loaded, list):
-                for item in loaded:
-                    if isinstance(item, dict) and item.get("TCDB_URL"):
-                        u = str(item["TCDB_URL"]).strip()
-                        raw_data[u] = {
-                            "folder_name": str(item.get("Folder_Name") or item.get("folder_name") or "").strip(),
-                            "download_level": str(item.get("Download_Level") or item.get("download_level") or "Standard"),
-                            "sport": str(item.get("Sport") or item.get("sport") or "Baseball"),
-                            "year": str(item.get("Year") or item.get("year") or ""),
-                            "manufacturer": str(item.get("Manufacturer") or item.get("manufacturer") or "Topps"),
-                            "last_scraped": str(item.get("Last_Scraped") or item.get("last_scraped") or ""),
-                            "release_date": str(item.get("Release_Date") or item.get("release_date") or ""),
-                            "release_status": str(item.get("Release_Status") or item.get("release_status") or ""),
-                        }
+            loaded = json.loads(cand.read_text(encoding="utf-8-sig"))
         except Exception:
-            raw_data = {}
+            if idx_c == 0 and bak_file.exists():
+                candidates.append(bak_file)
+                log_msg(f"[WARN] {track_file.name} failed JSON parse; falling back to {bak_file.name}.")
+                continue
+            raise
+        if isinstance(loaded, dict):
+            raw_data = loaded
+            break
+        if isinstance(loaded, list):
+            for item in loaded:
+                if isinstance(item, dict) and item.get("TCDB_URL"):
+                    u = str(item["TCDB_URL"]).strip()
+                    raw_data[u] = {
+                        "folder_name": str(item.get("Folder_Name") or item.get("folder_name") or "").strip(),
+                        "download_level": str(item.get("Download_Level") or item.get("download_level") or "Standard"),
+                        "sport": str(item.get("Sport") or item.get("sport") or "Baseball"),
+                        "year": str(item.get("Year") or item.get("year") or ""),
+                        "manufacturer": str(item.get("Manufacturer") or item.get("manufacturer") or "Topps"),
+                        "last_scraped": str(item.get("Last_Scraped") or item.get("last_scraped") or ""),
+                        "last_upgraded": str(item.get("Last_Upgraded") or item.get("last_upgraded") or ""),
+                        "release_date": str(item.get("Release_Date") or item.get("release_date") or ""),
+                        "release_status": str(item.get("Release_Status") or item.get("release_status") or ""),
+                    }
+            break
+    return raw_data
 
+
+def _normalize_tracked_sets_dict(raw_data: dict[str, Any]) -> dict[str, dict]:
     dir_by_sid, dir_by_key = _get_directory_release_date_lookup()
     normalized: dict[str, dict] = {}
-    for url_k, val in raw_data.items():
+    for url_k, val in (raw_data or {}).items():
         u = str(url_k).strip()
         if not u:
             continue
@@ -2611,6 +2720,18 @@ def load_tracked_sets_meta(prioritize: bool = True) -> dict[str, dict]:
                 "release_date_display": format_release_date_display(rel_iso),
                 "release_status": rel_status,
             }
+    return normalized
+
+
+def load_tracked_sets_meta(prioritize: bool = True) -> dict[str, dict]:
+    ensure_directories()
+    track_file = _resolve_tracking_file()
+    try:
+        raw_data = _read_tracked_sets_raw(track_file)
+    except Exception:
+        raw_data = {}
+
+    normalized = _normalize_tracked_sets_dict(raw_data)
 
     if not prioritize:
         return normalized
@@ -2629,83 +2750,257 @@ def load_tracked_sets() -> dict[str, str]:
     return {u: m["folder_name"] for u, m in meta.items()}
 
 
-def save_all_tracked_sets(tracked_dict: dict[str, dict]) -> dict[str, dict]:
-    ensure_directories()
-    existing = load_tracked_sets_meta(prioritize=False)
-    existing_by_sid: dict[str, dict] = {}
-    for ex_u, ex_m in existing.items():
-        ex_sid = canonical_tcdb_sid(url=ex_u)
-        if ex_sid and ex_sid not in existing_by_sid:
-            existing_by_sid[ex_sid] = ex_m
+def _build_tracked_entry_meta(u_clean: str, m: Any, prev: Optional[dict] = None) -> dict:
+    prev = prev or {}
+    if isinstance(m, str):
+        fn = m.strip().replace(" ", "_") or str(prev.get("folder_name") or "Tracked_Set")
+        sp, yr, mfg = _infer_sport_year_mfg(fn, u_clean)
+        rel_iso = normalize_release_date(prev.get("release_date", ""))
+        rel_unrel = str(prev.get("release_status") or "").strip().lower() == "pre-release"
+        return {
+            "folder_name": fn,
+            "sport": prev.get("sport", sp),
+            "year": prev.get("year", yr),
+            "manufacturer": _infer_manufacturer(fn, url=u_clean, existing_mfg=prev.get("manufacturer", mfg)),
+            "checklist_source": prev.get("checklist_source", "Auto"),
+            "checklist_set_name": str(prev.get("checklist_set_name") or canonicalize_checklist_set_title(fn)).strip(),
+            "last_scraped": prev.get("last_scraped", ""),
+            "last_upgraded": prev.get("last_upgraded", ""),
+            "release_date": rel_iso,
+            "release_date_display": format_release_date_display(rel_iso),
+            "release_status": "Pre-Release" if is_pre_release_set(rel_iso, is_unreleased_flag=rel_unrel) else "",
+        }
 
-    merged: dict[str, dict] = {}
-    seen_sid_to_url: dict[str, str] = {}
-    for u, m in tracked_dict.items():
-        u_clean = str(u).strip()
-        if not u_clean:
-            continue
-        sid_u = canonical_tcdb_sid(
-            sid=(m.get("sid") or m.get("SID")) if isinstance(m, dict) else None,
+    m_dict = m if isinstance(m, dict) else {}
+    fn = str(m_dict.get("folder_name") or prev.get("folder_name") or "Set").strip().replace(" ", "_")
+    sp, yr, mfg = _infer_sport_year_mfg(fn, u_clean)
+    chk_title = str(
+        m_dict.get("checklist_set_name")
+        or prev.get("checklist_set_name")
+        or canonicalize_checklist_set_title(fn)
+    ).strip()
+    rel_raw = m_dict.get("release_date") if str(m_dict.get("release_date") or "").strip() else prev.get("release_date", "")
+    rel_iso = normalize_release_date(str(rel_raw or ""))
+    raw_rel_st = str(
+        m_dict.get("release_status") if str(m_dict.get("release_status") or "").strip() else prev.get("release_status", "")
+    ).strip()
+    rel_unrel = raw_rel_st.lower() == "pre-release"
+
+    ls_in = str(m_dict.get("last_scraped") or "").strip()
+    ls_prev = str(prev.get("last_scraped") or "").strip()
+    last_scraped = max([ls_in, ls_prev], key=_parse_timestamp_sortable) if (ls_in or ls_prev) else ""
+
+    lu_in = str(m_dict.get("last_upgraded") or "").strip()
+    lu_prev = str(prev.get("last_upgraded") or "").strip()
+    last_upgraded = max([lu_in, lu_prev], key=_parse_timestamp_sortable) if (lu_in or lu_prev) else ""
+
+    return {
+        "folder_name": fn,
+        "sport": str(m_dict.get("sport") or prev.get("sport") or sp).strip(),
+        "year": str(m_dict.get("year") or prev.get("year") or yr).strip(),
+        "manufacturer": _infer_manufacturer(
+            chk_title or fn,
             url=u_clean,
+            existing_mfg=str(m_dict.get("manufacturer") or prev.get("manufacturer") or mfg).strip(),
+        ),
+        "checklist_source": str(m_dict.get("checklist_source") or prev.get("checklist_source") or "Auto").strip(),
+        "checklist_set_name": chk_title,
+        "last_scraped": last_scraped,
+        "last_upgraded": last_upgraded,
+        "release_date": rel_iso,
+        "release_date_display": format_release_date_display(rel_iso),
+        "release_status": "Pre-Release" if is_pre_release_set(rel_iso, is_unreleased_flag=rel_unrel) else "",
+    }
+
+
+def save_all_tracked_sets(
+    tracked_dict: dict[str, dict],
+    *,
+    allow_shrink: bool = False,
+    deleted_urls: Optional[list[str] | set[str] | tuple[str, ...]] = None,
+    deleted_sids: Optional[list[str] | set[str] | tuple[str, ...]] = None,
+    replace_existing: bool = False,
+) -> dict[str, dict]:
+    """
+    Safely persists `tracked_sets.json` with:
+      - Interprocess file locking
+      - Lossless merge by canonical SID / URL / canonical folder name (unless `replace_existing=True`
+        or `allow_shrink=True` or explicit `deleted_urls`/`deleted_sids` are passed)
+      - Bulk-shrink guardrail (>50% drop when existing >= 2, unless `allow_shrink=True` or single-row delete)
+      - Rolling `tracked_sets.bak.json` backup before every mutation
+      - Atomic `.tmp` -> `os.replace` write
+    """
+    ensure_directories()
+    track_file = _resolve_tracking_file()
+    track_file.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = track_file.with_suffix(".json.lock")
+
+    del_urls_norm: set[str] = {
+        str(x).strip().lower().rstrip("/")
+        for x in (deleted_urls or [])
+        if str(x or "").strip()
+    }
+    del_sids_norm: set[str] = set()
+    for x in (deleted_sids or []):
+        s_id = canonical_tcdb_sid(sid=x, url=x)
+        if s_id:
+            del_sids_norm.add(s_id)
+    for du in (deleted_urls or []):
+        s_id = canonical_tcdb_sid(url=du)
+        if s_id:
+            del_sids_norm.add(s_id)
+
+    def _is_explicitly_deleted(u_val: str, m_val: Any) -> bool:
+        u_low = str(u_val or "").strip().lower().rstrip("/")
+        if u_low and u_low in del_urls_norm:
+            return True
+        sid_v = canonical_tcdb_sid(
+            sid=(m_val.get("sid") or m_val.get("SID")) if isinstance(m_val, dict) else None,
+            url=u_val,
         )
-        prev = existing.get(u_clean) or (existing_by_sid.get(sid_u) if sid_u else None) or {}
-        if isinstance(m, str):
-            fn = m.strip().replace(" ", "_")
-            sp, yr, mfg = _infer_sport_year_mfg(fn, u_clean)
-            rel_iso = normalize_release_date(prev.get("release_date", ""))
-            rel_unrel = str(prev.get("release_status") or "").strip().lower() == "pre-release"
-            entry_meta = {
-                "folder_name": fn,
-                "sport": prev.get("sport", sp),
-                "year": prev.get("year", yr),
-                "manufacturer": _infer_manufacturer(fn, url=u_clean, existing_mfg=prev.get("manufacturer", mfg)),
-                "checklist_source": prev.get("checklist_source", "Auto"),
-                "checklist_set_name": canonicalize_checklist_set_title(fn),
-                "last_scraped": prev.get("last_scraped", ""),
-                "last_upgraded": prev.get("last_upgraded", ""),
-                "release_date": rel_iso,
-                "release_date_display": format_release_date_display(rel_iso),
-                "release_status": "Pre-Release" if is_pre_release_set(rel_iso, is_unreleased_flag=rel_unrel) else "",
-            }
-        else:
-            fn = str(m.get("folder_name") or prev.get("folder_name") or "Set").strip().replace(" ", "_")
-            sp, yr, mfg = _infer_sport_year_mfg(fn, u_clean)
-            chk_title = str(m.get("checklist_set_name") or canonicalize_checklist_set_title(fn)).strip()
-            rel_raw = m.get("release_date") if "release_date" in m else prev.get("release_date", "")
-            rel_iso = normalize_release_date(str(rel_raw or ""))
-            raw_rel_st = str(m.get("release_status") if "release_status" in m else prev.get("release_status", "")).strip()
-            rel_unrel = raw_rel_st.lower() == "pre-release"
-            entry_meta = {
-                "folder_name": fn,
-                "sport": str(m.get("sport") or prev.get("sport") or sp).strip(),
-                "year": str(m.get("year") or prev.get("year") or yr).strip(),
-                "manufacturer": _infer_manufacturer(chk_title or fn, url=u_clean, existing_mfg=str(m.get("manufacturer") or prev.get("manufacturer") or mfg).strip()),
-                "checklist_source": str(m.get("checklist_source") or prev.get("checklist_source") or "Auto").strip(),
-                "checklist_set_name": chk_title,
-                "last_scraped": str(m.get("last_scraped") if "last_scraped" in m else prev.get("last_scraped", "")).strip(),
-                "last_upgraded": str(m.get("last_upgraded") if "last_upgraded" in m else prev.get("last_upgraded", "")).strip(),
-                "release_date": rel_iso,
-                "release_date_display": format_release_date_display(rel_iso),
-                "release_status": "Pre-Release" if is_pre_release_set(rel_iso, is_unreleased_flag=rel_unrel) else "",
-            }
+        return bool(sid_v and sid_v in del_sids_norm)
 
-        # Prevent duplicate canonical SIDs from being written under differing URL slugs
-        if sid_u and sid_u in seen_sid_to_url:
-            prev_u = seen_sid_to_url[sid_u]
-            prev_rank = _tracked_row_rank({**merged[prev_u], "TCDB_URL": prev_u})
-            new_rank = _tracked_row_rank({**entry_meta, "TCDB_URL": u_clean})
-            if new_rank > prev_rank:
-                merged.pop(prev_u, None)
-                merged[u_clean] = entry_meta
-                seen_sid_to_url[sid_u] = u_clean
-            continue
+    with interprocess_file_lock(lock_path):
+        existing_raw = _read_tracked_sets_raw(track_file)
+        existing = _normalize_tracked_sets_dict(existing_raw)
+        existing_count = len(existing)
 
-        merged[u_clean] = entry_meta
-        if sid_u:
-            seen_sid_to_url[sid_u] = u_clean
+        existing_by_sid: dict[str, tuple[str, dict]] = {}
+        existing_by_url: dict[str, tuple[str, dict]] = {}
+        existing_by_folder: dict[str, tuple[str, dict]] = {}
+        for ex_u, ex_m in existing.items():
+            ex_sid = canonical_tcdb_sid(url=ex_u)
+            if ex_sid and ex_sid not in existing_by_sid:
+                existing_by_sid[ex_sid] = (ex_u, ex_m)
+            ex_ulow = ex_u.strip().lower().rstrip("/")
+            if ex_ulow and ex_ulow not in existing_by_url:
+                existing_by_url[ex_ulow] = (ex_u, ex_m)
+            ex_fn = str(ex_m.get("folder_name") or "").strip().lower()
+            if ex_fn and ex_fn not in existing_by_folder:
+                existing_by_folder[ex_fn] = (ex_u, ex_m)
+            ex_ck = canonical_set_key(ex_m.get("checklist_set_name") or ex_fn)
+            if ex_ck and ex_ck not in existing_by_folder:
+                existing_by_folder[ex_ck] = (ex_u, ex_m)
 
-    atomic_write_text(TRACKING_FILE, json.dumps(merged, indent=2), encoding="utf-8")
-    return merged
+        def _find_prev_match(u_val: str, m_val: Any) -> tuple[str, dict]:
+            u_low = str(u_val or "").strip().lower().rstrip("/")
+            sid_v = canonical_tcdb_sid(
+                sid=(m_val.get("sid") or m_val.get("SID")) if isinstance(m_val, dict) else None,
+                url=u_val,
+            )
+            if sid_v and sid_v in existing_by_sid:
+                return existing_by_sid[sid_v]
+            if u_low and u_low in existing_by_url:
+                return existing_by_url[u_low]
+            fn_v = (
+                m_val.strip().replace(" ", "_")
+                if isinstance(m_val, str)
+                else str((m_val or {}).get("folder_name") or "").strip().replace(" ", "_")
+            )
+            if fn_v and fn_v.lower() in existing_by_folder:
+                return existing_by_folder[fn_v.lower()]
+            ck_v = canonical_set_key(
+                (m_val.get("checklist_set_name") if isinstance(m_val, dict) else "") or fn_v
+            )
+            if ck_v and ck_v in existing_by_folder:
+                return existing_by_folder[ck_v]
+            return "", {}
+
+        merged: dict[str, dict] = {}
+        seen_sid_to_url: dict[str, str] = {}
+        seen_folder_to_url: dict[str, str] = {}
+
+        def _insert_or_dedupe(u_key: str, entry_meta: dict) -> None:
+            sid_u = canonical_tcdb_sid(url=u_key)
+            fn_key = str(entry_meta.get("folder_name") or "").strip().lower()
+            ck_key = canonical_set_key(entry_meta.get("checklist_set_name") or fn_key)
+
+            # Prefer canonical SID dedupe
+            if sid_u and sid_u in seen_sid_to_url:
+                prev_u = seen_sid_to_url[sid_u]
+                prev_rank = _tracked_row_rank({**merged[prev_u], "TCDB_URL": prev_u})
+                new_rank = _tracked_row_rank({**entry_meta, "TCDB_URL": u_key})
+                winner_u = u_key if (new_rank > prev_rank or ("viewset.cfm" in u_key.lower() and "viewset.cfm" not in prev_u.lower())) else prev_u
+                loser_meta = merged[prev_u] if winner_u == u_key else entry_meta
+                win_meta = entry_meta if winner_u == u_key else merged[prev_u]
+                combined_meta = _build_tracked_entry_meta(winner_u, win_meta, loser_meta)
+                if prev_u != winner_u:
+                    merged.pop(prev_u, None)
+                merged[winner_u] = combined_meta
+                seen_sid_to_url[sid_u] = winner_u
+                if fn_key:
+                    seen_folder_to_url[fn_key] = winner_u
+                if ck_key:
+                    seen_folder_to_url[ck_key] = winner_u
+                return
+
+            # Canonical folder/set match when SID missing on either side
+            matched_f_u = seen_folder_to_url.get(fn_key) or seen_folder_to_url.get(ck_key) or ""
+            if matched_f_u and matched_f_u in merged:
+                matched_sid = canonical_tcdb_sid(url=matched_f_u)
+                if not sid_u or not matched_sid or sid_u == matched_sid:
+                    winner_u = u_key if (sid_u and not matched_sid) else matched_f_u
+                    loser_meta = merged[matched_f_u] if winner_u == u_key else entry_meta
+                    win_meta = entry_meta if winner_u == u_key else merged[matched_f_u]
+                    combined_meta = _build_tracked_entry_meta(winner_u, win_meta, loser_meta)
+                    if matched_f_u != winner_u:
+                        merged.pop(matched_f_u, None)
+                    merged[winner_u] = combined_meta
+                    eff_sid = canonical_tcdb_sid(url=winner_u)
+                    if eff_sid:
+                        seen_sid_to_url[eff_sid] = winner_u
+                    if fn_key:
+                        seen_folder_to_url[fn_key] = winner_u
+                    if ck_key:
+                        seen_folder_to_url[ck_key] = winner_u
+                    return
+
+            merged[u_key] = entry_meta
+            if sid_u:
+                seen_sid_to_url[sid_u] = u_key
+            if fn_key:
+                seen_folder_to_url[fn_key] = u_key
+            if ck_key:
+                seen_folder_to_url[ck_key] = u_key
+
+        if not replace_existing and not allow_shrink:
+            # Always preserve existing sets (excluding explicitly deleted ones), then merge incoming
+            for ex_u, ex_m in existing.items():
+                if _is_explicitly_deleted(ex_u, ex_m):
+                    continue
+                _insert_or_dedupe(ex_u, _build_tracked_entry_meta(ex_u, ex_m))
+
+        for u, m in (tracked_dict or {}).items():
+            u_clean = str(u).strip()
+            if not u_clean or _is_explicitly_deleted(u_clean, m):
+                continue
+            matched_ex_u, prev = _find_prev_match(u_clean, m)
+            entry_meta = _build_tracked_entry_meta(u_clean, m, prev)
+            target_u = u_clean
+            if (not replace_existing and not allow_shrink) and matched_ex_u and matched_ex_u in merged:
+                # Update existing canonical URL unless incoming upgrades Checklist.cfm -> ViewSet.cfm
+                if "viewset.cfm" in u_clean.lower() and "viewset.cfm" not in matched_ex_u.lower():
+                    merged.pop(matched_ex_u, None)
+                    target_u = u_clean
+                else:
+                    target_u = matched_ex_u
+            _insert_or_dedupe(target_u, entry_meta)
+
+        proposed_count = len(merged)
+        if existing_count >= 2 and not allow_shrink:
+            removed_count = existing_count - proposed_count
+            if removed_count > 1 and (removed_count / float(existing_count)) > 0.5:
+                raise TrackedSetsBulkShrinkError(
+                    f"Blocked bulk shrink of tracked_sets.json: {existing_count} -> {proposed_count} "
+                    f"({removed_count} removed, {removed_count * 100.0 / existing_count:.1f}% reduction). "
+                    f"Pass allow_shrink=True to confirm intentional bulk removal.",
+                    existing_count=existing_count,
+                    proposed_count=proposed_count,
+                )
+
+        _write_tracked_sets_backup(track_file)
+        atomic_write_text(track_file, json.dumps(merged, indent=2), encoding="utf-8")
+        return merged
 
 
 def load_set_cart() -> list[dict]:
@@ -2777,7 +3072,7 @@ def commit_set_cart_to_tracked(auto_search_breakninja: bool = False) -> dict:
         }
     trk = load_tracked_sets_meta(prioritize=False)
     accepted, skipped, summary_msg = filter_new_tracked_sets(trk, cart)
-    added = 0
+    to_add: dict[str, dict] = {}
     for item in accepted:
         u = str(item.get("TCDB_URL") or "").strip()
         fn = str(item.get("Folder_Name") or "").strip().replace(" ", "_")
@@ -2786,7 +3081,7 @@ def commit_set_cart_to_tracked(auto_search_breakninja: bool = False) -> dict:
         prev = trk.get(u, {})
         rel_iso = normalize_release_date(str(item.get("Release_Date") or prev.get("release_date") or ""))
         rel_unrel = str(item.get("Release_Status") or prev.get("release_status") or "").strip().lower() == "pre-release"
-        trk[u] = {
+        to_add[u] = {
             "folder_name": fn,
             "sport": str(item.get("Sport") or "Baseball").strip(),
             "year": str(item.get("Year") or "").strip(),
@@ -2799,15 +3094,347 @@ def commit_set_cart_to_tracked(auto_search_breakninja: bool = False) -> dict:
             "release_date_display": format_release_date_display(rel_iso),
             "release_status": "Pre-Release" if is_pre_release_set(rel_iso, is_unreleased_flag=rel_unrel) else "",
         }
-        added += 1
-    if added > 0:
-        save_all_tracked_sets(trk)
+    if to_add:
+        save_all_tracked_sets(to_add)
     clear_set_cart()
     return {
-        "committed_count": added,
+        "committed_count": len(to_add),
         "skipped_duplicates": len(skipped),
         "skipped_items": skipped,
         "message": summary_msg,
+    }
+
+
+def _checkpoint_to_viewset_url(subset_url: str) -> str:
+    raw = str(subset_url or "").strip()
+    if not raw:
+        return ""
+    cleaned = raw.split("?")[0].split("#")[0].strip()
+    cleaned = re.sub(r"/Checklist\.cfm/", "/ViewSet.cfm/", cleaned, flags=re.IGNORECASE)
+    if cleaned.startswith("/"):
+        cleaned = f"https://www.tcdb.com{cleaned}"
+    elif not cleaned.lower().startswith("http"):
+        cleaned = f"https://www.tcdb.com/{cleaned.lstrip('/')}"
+    return cleaned
+
+
+def _find_checkpoint_base_subset(cp: dict) -> Optional[dict]:
+    subsets = cp.get("subsets")
+    if not isinstance(subsets, dict) or not subsets:
+        return None
+    for sub in subsets.values():
+        if isinstance(sub, dict) and sub.get("is_base") is True:
+            return sub
+    for sub in subsets.values():
+        if isinstance(sub, dict) and str(sub.get("subset_name") or "").strip().casefold() == "base":
+            return sub
+    return None
+
+
+def get_tracked_sets_health() -> dict:
+    """
+    Compares `tracked_sets.json` against local `Set_Checklists/*.csv` and recoverable
+    `Cache/Checklists/Checkpoints/*_checkpoint.json` files (read-only).
+    """
+    tracked = load_tracked_sets_meta(prioritize=False)
+    tracked_count = len(tracked)
+
+    tracked_sids: set[str] = set()
+    tracked_urls: set[str] = set()
+    tracked_keys: set[str] = set()
+    for u, m in tracked.items():
+        u_low = str(u or "").strip().lower().rstrip("/")
+        if u_low:
+            tracked_urls.add(u_low)
+        sid_v = canonical_tcdb_sid(url=u)
+        if sid_v:
+            tracked_sids.add(sid_v)
+        for nm in (
+            m.get("folder_name"),
+            m.get("checklist_set_name"),
+            str(m.get("folder_name") or "").replace("_", " "),
+        ):
+            ck = canonical_set_key(str(nm or ""))
+            if ck:
+                tracked_keys.add(ck)
+
+    local_entries: dict[str, dict[str, str]] = {}
+    chk_dir = _resolve_set_checklists_dir()
+    if chk_dir.exists():
+        for csv_p in sorted(chk_dir.glob("*.csv")):
+            if not csv_p.is_file():
+                continue
+            ck = canonical_set_key(csv_p.stem.replace("_", " ")) or csv_p.stem.lower()
+            local_entries.setdefault(ck, {"key": ck, "sid": "", "url": ""})
+
+    cp_dir = _resolve_checkpoints_dir()
+    if cp_dir.exists():
+        for cp_p in sorted(cp_dir.glob("*_checkpoint.json")):
+            if not cp_p.is_file():
+                continue
+            try:
+                cp = json.loads(cp_p.read_text(encoding="utf-8-sig"))
+            except Exception:
+                continue
+            if not isinstance(cp, dict):
+                continue
+            base_sub = _find_checkpoint_base_subset(cp)
+            if base_sub is None:
+                continue
+            sub_url = str(base_sub.get("subset_url") or "").strip()
+            if not sub_url:
+                continue
+            vs_url = _checkpoint_to_viewset_url(sub_url)
+            sid_v = canonical_tcdb_sid(url=vs_url)
+            raw_nm = str(cp.get("set_name") or cp.get("set_key") or cp_p.stem.removesuffix("_checkpoint")).replace("_", " ")
+            ck = canonical_set_key(raw_nm) or raw_nm.strip().lower()
+            entry = local_entries.setdefault(ck, {"key": ck, "sid": "", "url": ""})
+            if sid_v and not entry["sid"]:
+                entry["sid"] = sid_v
+            if vs_url and not entry["url"]:
+                entry["url"] = vs_url
+
+    missing_count = 0
+    for ent in local_entries.values():
+        is_tracked = (
+            (ent["sid"] and ent["sid"] in tracked_sids)
+            or (ent["url"] and ent["url"].lower().rstrip("/") in tracked_urls)
+            or (ent["key"] and ent["key"] in tracked_keys)
+        )
+        if not is_tracked:
+            missing_count += 1
+
+    return {
+        "success": True,
+        "trackedCount": tracked_count,
+        "localChecklistCount": len(local_entries),
+        "missingCount": missing_count,
+        "needsRecovery": missing_count > 0,
+    }
+
+
+def recover_tracked_sets_from_checkpoints() -> dict:
+    """
+    Losslessly recovers missing sets into `tracked_sets.json` from
+    `Cache/Checklists/Checkpoints/*_checkpoint.json` without overwriting existing entries.
+    """
+    ensure_directories()
+    cp_dir = _resolve_checkpoints_dir()
+    existing = load_tracked_sets_meta(prioritize=False)
+    existing_count = len(existing)
+
+    existing_urls: set[str] = {str(u).strip().lower().rstrip("/") for u in existing if str(u).strip()}
+    existing_sids: set[str] = {
+        canonical_tcdb_sid(url=u) for u in existing if canonical_tcdb_sid(url=u)
+    }
+    existing_folders: set[str] = {
+        str(m.get("folder_name") or "").strip().lower()
+        for m in existing.values()
+        if str(m.get("folder_name") or "").strip()
+    }
+    existing_keys: set[str] = set()
+    for m in existing.values():
+        for nm in (m.get("checklist_set_name"), m.get("folder_name")):
+            ck = canonical_set_key(str(nm or ""))
+            if ck:
+                existing_keys.add(ck)
+
+    # Load enrichment sources: TCDB_Set_Directory.csv & Cache/Checklists/set_release_dates.json
+    dir_by_sid: dict[str, dict[str, str]] = {}
+    dir_by_key: dict[str, dict[str, str]] = {}
+    dir_file = _resolve_live_master_directory_file()
+    if dir_file.exists():
+        try:
+            df_d = pd.read_csv(dir_file, dtype=str, keep_default_na=False)
+            for _, row in df_d.iterrows():
+                r_dict = {
+                    "sport": str(row.get("Sport") or "").strip(),
+                    "year": str(row.get("Year") or "").strip(),
+                    "manufacturer": str(row.get("Manufacturer") or "").strip(),
+                    "release_date": normalize_release_date(str(row.get("Release_Date") or "")),
+                    "release_status": str(row.get("Release_Status") or "").strip(),
+                }
+                sid_d = canonical_tcdb_sid(sid=row.get("SID"), url=row.get("TCDB_URL"))
+                if sid_d and sid_d not in dir_by_sid:
+                    dir_by_sid[sid_d] = r_dict
+                for nm_col in ("Set_Name", "Folder_Name"):
+                    nm_v = str(row.get(nm_col) or "").strip()
+                    if nm_v:
+                        ck_d = canonical_set_key(nm_v)
+                        if ck_d and ck_d not in dir_by_key:
+                            dir_by_key[ck_d] = r_dict
+        except Exception:
+            pass
+
+    rel_by_sid: dict[str, dict[str, str]] = {}
+    rel_by_key: dict[str, dict[str, str]] = {}
+    rel_file = _resolve_release_dates_file()
+    if rel_file.exists():
+        try:
+            rel_raw = json.loads(rel_file.read_text(encoding="utf-8-sig"))
+            if isinstance(rel_raw, dict):
+                raw_by_sid = rel_raw.get("by_sid") if isinstance(rel_raw.get("by_sid"), dict) else {}
+                raw_by_key = rel_raw.get("by_key") if isinstance(rel_raw.get("by_key"), dict) else {}
+                for k_sid, v_info in raw_by_sid.items():
+                    if isinstance(v_info, dict):
+                        sid_c = canonical_tcdb_sid(sid=k_sid, url=v_info.get("tcdb_url"))
+                        if sid_c:
+                            rel_by_sid[sid_c] = v_info
+                for k_key, v_ref in raw_by_key.items():
+                    if isinstance(v_ref, str) and v_ref in rel_by_sid:
+                        rel_by_key[str(k_key)] = rel_by_sid[v_ref]
+                    elif isinstance(v_ref, dict):
+                        rel_by_key[str(k_key)] = v_ref
+                # Also support flat {sid_or_url: {release_date, ...}} format
+                if not raw_by_sid and not raw_by_key:
+                    for rk, rv in rel_raw.items():
+                        if isinstance(rv, dict):
+                            sid_c = canonical_tcdb_sid(sid=rk, url=rv.get("tcdb_url") or rk)
+                            if sid_c:
+                                rel_by_sid[sid_c] = rv
+                            ck_r = canonical_set_key(str(rv.get("set_name") or rk))
+                            if ck_r:
+                                rel_by_key[ck_r] = rv
+        except Exception:
+            pass
+
+    recovered_entries: dict[str, dict] = {}
+    unresolved: list[dict[str, str]] = []
+
+    if cp_dir.exists():
+        for cp_p in sorted(cp_dir.glob("*_checkpoint.json")):
+            if not cp_p.is_file():
+                continue
+            try:
+                cp = json.loads(cp_p.read_text(encoding="utf-8-sig"))
+            except Exception as exc:
+                unresolved.append({
+                    "file": cp_p.name,
+                    "set_key": "",
+                    "set_name": "",
+                    "reason": f"invalid_json: {exc}",
+                })
+                continue
+            if not isinstance(cp, dict):
+                unresolved.append({
+                    "file": cp_p.name,
+                    "set_key": "",
+                    "set_name": "",
+                    "reason": "invalid_checkpoint_format",
+                })
+                continue
+
+            raw_set_key = str(cp.get("set_key") or "").strip()
+            raw_set_name = str(cp.get("set_name") or "").strip()
+            subsets = cp.get("subsets")
+            if not isinstance(subsets, dict) or not subsets:
+                unresolved.append({
+                    "file": cp_p.name,
+                    "set_key": raw_set_key,
+                    "set_name": raw_set_name,
+                    "reason": "empty_subsets",
+                })
+                continue
+
+            base_sub = _find_checkpoint_base_subset(cp)
+            if base_sub is None:
+                unresolved.append({
+                    "file": cp_p.name,
+                    "set_key": raw_set_key,
+                    "set_name": raw_set_name,
+                    "reason": "no_base_subset",
+                })
+                continue
+
+            sub_url = str(base_sub.get("subset_url") or "").strip()
+            if not sub_url:
+                unresolved.append({
+                    "file": cp_p.name,
+                    "set_key": raw_set_key,
+                    "set_name": raw_set_name,
+                    "reason": "missing_base_subset_url",
+                })
+                continue
+
+            viewset_url = _checkpoint_to_viewset_url(sub_url)
+            sid_v = canonical_tcdb_sid(url=viewset_url)
+            folder_name = (raw_set_key or cp_p.stem.removesuffix("_checkpoint")).strip().replace(" ", "_")
+            checklist_set_name = raw_set_name or canonicalize_checklist_set_title(folder_name)
+            ck_item = canonical_set_key(checklist_set_name or folder_name)
+
+            # Skip if already present in tracked_sets.json (never overwrite existing entries!)
+            if (
+                viewset_url.lower().rstrip("/") in existing_urls
+                or (sid_v and sid_v in existing_sids)
+                or (folder_name and folder_name.lower() in existing_folders)
+                or (ck_item and ck_item in existing_keys)
+            ):
+                continue
+
+            verified_timestamps = [
+                str(sub.get("last_verified_at") or "").strip()
+                for sub in subsets.values()
+                if isinstance(sub, dict) and str(sub.get("last_verified_at") or "").strip()
+            ]
+            last_scraped = max(verified_timestamps) if verified_timestamps else str(cp.get("last_verified_at") or "").strip()
+
+            sp_inf, yr_inf, mfg_inf = _infer_sport_year_mfg(folder_name or checklist_set_name, viewset_url)
+            dir_info = (dir_by_sid.get(sid_v) if sid_v else None) or (dir_by_key.get(ck_item) if ck_item else None) or {}
+            rel_info = (rel_by_sid.get(sid_v) if sid_v else None) or (rel_by_key.get(ck_item) if ck_item else None) or {}
+
+            sport = str(dir_info.get("sport") or sp_inf).strip() or "Baseball"
+            year = str(dir_info.get("year") or yr_inf).strip()
+            manufacturer = _infer_manufacturer(
+                checklist_set_name or folder_name,
+                url=viewset_url,
+                existing_mfg=str(dir_info.get("manufacturer") or mfg_inf).strip(),
+            )
+            rel_iso = normalize_release_date(
+                str(rel_info.get("release_date") or dir_info.get("release_date") or "")
+            )
+            raw_rel_st = str(
+                rel_info.get("release_status") or dir_info.get("release_status") or ""
+            ).strip()
+            rel_unrel = raw_rel_st.lower() == "pre-release"
+            rel_status = "Pre-Release" if is_pre_release_set(rel_iso, is_unreleased_flag=rel_unrel) else ""
+
+            recovered_entries[viewset_url] = {
+                "folder_name": folder_name,
+                "sport": sport,
+                "year": year,
+                "manufacturer": manufacturer,
+                "checklist_source": "Auto",
+                "checklist_set_name": checklist_set_name,
+                "last_scraped": last_scraped,
+                "last_upgraded": "",
+                "release_date": rel_iso,
+                "release_date_display": format_release_date_display(rel_iso),
+                "release_status": rel_status,
+            }
+
+            existing_urls.add(viewset_url.lower().rstrip("/"))
+            if sid_v:
+                existing_sids.add(sid_v)
+            if folder_name:
+                existing_folders.add(folder_name.lower())
+            if ck_item:
+                existing_keys.add(ck_item)
+
+    if recovered_entries:
+        save_all_tracked_sets(recovered_entries)
+
+    total_count = existing_count + len(recovered_entries)
+    msg = (
+        f"Recovered {len(recovered_entries)} missing tracked set(s) from checkpoints "
+        f"(existing={existing_count}, total={total_count}, unresolved={len(unresolved)})."
+    )
+    return {
+        "success": True,
+        "recovered_count": len(recovered_entries),
+        "existing_count": existing_count,
+        "total_count": total_count,
+        "unresolved": unresolved,
+        "message": msg,
     }
 
 
@@ -3163,17 +3790,11 @@ def deduplicate_tracked_sets_and_directory() -> dict:
             "release_status": rel_status,
         }
 
-    try:
-        import Core.config as _c
-        live_base = _c.get_live_base_dir()
-        if live_base != _c._INITIAL_BASE_DIR:
-            track_file = live_base / "Cache" / "Checklists" / "tracked_sets.json"
-            track_file.parent.mkdir(parents=True, exist_ok=True)
-        else:
-            track_file = Path(TRACKING_FILE)
-    except Exception:
-        track_file = Path(TRACKING_FILE)
-    atomic_write_text(track_file, json.dumps(final_tracked, indent=2), encoding="utf-8")
+    track_file = _resolve_tracking_file()
+    track_file.parent.mkdir(parents=True, exist_ok=True)
+    with interprocess_file_lock(track_file.with_suffix(".json.lock")):
+        _write_tracked_sets_backup(track_file)
+        atomic_write_text(track_file, json.dumps(final_tracked, indent=2), encoding="utf-8")
 
     dir_before, dir_after, dir_removed = 0, 0, 0
     dir_file = _resolve_live_master_directory_file()

@@ -220,6 +220,33 @@ def _coerce_card_size(val: Any, default: str = "auto") -> str:
     return s if s in _VALID_CARD_SIZES else default
 
 
+def _dedupe_scope_filter_sets(rules: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Deduplicates scope filter rules case-insensitively and normalizes set casing."""
+    if not rules:
+        return []
+    try:
+        from Core.checklist_cleaner import build_canonical_set_name_lookup, normalize_set_name_casing
+
+        canon_lkp = build_canonical_set_name_lookup()
+    except Exception:
+        normalize_set_name_casing = None
+        canon_lkp = {"unknown set": "Unknown Set"}
+
+    cleaned_rules: list[dict[str, Any]] = []
+    for r in rules:
+        if not isinstance(r, dict):
+            continue
+        r_copy = dict(r)
+        raw_set = str(r_copy.get("set") or "").strip()
+        if raw_set:
+            if normalize_set_name_casing is not None:
+                r_copy["set"] = normalize_set_name_casing(raw_set, canonical_lookup=canon_lkp)
+            elif raw_set.casefold() == "unknown set":
+                r_copy["set"] = "Unknown Set"
+        cleaned_rules.append(r_copy)
+    return normalize_scope_filters(cleaned_rules)
+
+
 def _normalize_assignment_record(
     batch_name: str,
     raw: dict[str, Any],
@@ -240,10 +267,12 @@ def _normalize_assignment_record(
         eff_mode = "unscoped_auto"
         eff_filters: list[dict[str, Any]] = []
     else:
-        eff_filters = normalize_scope_filters(
-            raw_filters,
-            locked_set=raw.get("locked_set") or raw.get("lockedSet"),
-            locked_subset=raw.get("locked_subset") or raw.get("lockedSubset"),
+        eff_filters = _dedupe_scope_filter_sets(
+            normalize_scope_filters(
+                raw_filters,
+                locked_set=raw.get("locked_set") or raw.get("lockedSet"),
+                locked_subset=raw.get("locked_subset") or raw.get("lockedSubset"),
+            )
         )
         eff_mode = "scoped" if eff_filters else "unscoped_auto"
 
@@ -1264,10 +1293,12 @@ def assign_batch_scopes(payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         eff_mode = "unscoped_auto"
         eff_filters: list[dict[str, Any]] = []
     else:
-        eff_filters = normalize_scope_filters(
-            raw_filters,
-            locked_set=payload.get("locked_set") or payload.get("lockedSet"),
-            locked_subset=payload.get("locked_subset") or payload.get("lockedSubset"),
+        eff_filters = _dedupe_scope_filter_sets(
+            normalize_scope_filters(
+                raw_filters,
+                locked_set=payload.get("locked_set") or payload.get("lockedSet"),
+                locked_subset=payload.get("locked_subset") or payload.get("lockedSubset"),
+            )
         )
         if not eff_filters:
             return 400, {

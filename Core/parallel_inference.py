@@ -17,16 +17,17 @@ Provides:
       5. Optional `prototype_sim` via `LocalScannerPrototypeBank.score_subset(...)`
 """
 
-from collections import OrderedDict
+import contextlib
 import hashlib
 import json
 import math
 import os
 import re
 import threading
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Mapping, Optional, Sequence
+from typing import Any, Callable, Iterator, Mapping, Optional, Sequence
 
 import cv2
 import numpy as np
@@ -42,6 +43,26 @@ except Exception:  # pragma: no cover - Pillow is always installed in project en
 __version__ = "2.0.0-phase0"
 
 DEFAULT_TAXONOMY_PATH = Path(__file__).resolve().parent / "parallel_taxonomy.json"
+DEFAULT_RARITY_PRIOR_MAX_DELTA: float = 0.10
+
+SUBSET_TIER_BASE = 0
+SUBSET_TIER_PARALLEL = 1
+SUBSET_TIER_PARALLEL_1 = 2
+SUBSET_TIER_INSERT = 3
+SUBSET_TIER_INSERT_1 = 4
+SUBSET_TIER_LABELS: dict[int, str] = {
+    0: "Base",
+    1: "Parallel",
+    2: "Parallel 1",
+    3: "Insert",
+    4: "Insert 1",
+}
+
+_RARITY_GUARDRAIL_TLS = threading.local()
+_PACK_ODDS_JSON_LOCK = threading.Lock()
+_PACK_ODDS_JSON_CACHE: dict[tuple[str, int, int], dict[str, Any]] = {}
+_TAXONOMY_TIER_CACHE_LOCK = threading.Lock()
+_TAXONOMY_TIER_COMPILED_CACHE: dict[int, dict[str, Any]] = {}
 
 _IMAGENET_MEAN = np.array([0.485, 0.456, 0.406], dtype=np.float32).reshape(1, 3, 1, 1)
 _IMAGENET_STD = np.array([0.229, 0.224, 0.225], dtype=np.float32).reshape(1, 3, 1, 1)
@@ -267,6 +288,965 @@ def decompose_parallel_name(
         color_matched=color_matched,
         finish_matched=finish_matched,
     )
+
+
+# ==============================================================================
+# CHECKLIST TAXONOMY (Subset_Family & Subset_Tier) + PACK ODDS RARITY LOG-PRIOR
+# ==============================================================================
+_AUTO_SUBSET_HINT_RE = re.compile(
+    r"(?<![A-Za-z0-9])(?:autographs?|autos?|signatures?|signed|cut\s+sig(?:nature)?s?|"
+    r"(?:red|blue|green|gold|black|silver|purple|orange|pink)\s+ink)(?![A-Za-z0-9])",
+    re.IGNORECASE,
+)
+_RELIC_SUBSET_HINT_RE = re.compile(
+    r"(?<![A-Za-z0-9])(?:relics?|memorabilia|patch(?:es)?|jerseys?|swatch(?:es)?|"
+    r"materials?|bats?|artifacts?|framed\s+mini\s+(?:cloth|silk)|silk\s+collection)(?![A-Za-z0-9])",
+    re.IGNORECASE,
+)
+_ULTRA_RARE_NAME_RE = re.compile(
+    r"(?<![A-Za-z0-9])(?:1\s*/\s*1|superfractor|foilfractor|frozenfractor|platinum|printing\s+plate|golden\s+mirror)(?![A-Za-z0-9])",
+    re.IGNORECASE,
+)
+_NEUTRAL_PARALLEL_WORDS = frozenset({
+    "base", "set", "card", "cards", "parallel", "parallels", "variation", "variations",
+    "back", "backs", "border", "borders", "edition", "issue", "version", "stock",
+    "foil", "chrome", "mini", "minis", "and", "the", "of", "in", "on", "with",
+    "no", "number", "numbered", "serial", "print", "run",
+})
+_DEFAULT_PROTECTED_INSERT_ROOTS = frozenset({
+    "black gold",
+    "1993 topps black gold",
+    "topps black gold",
+    "topps black and gold",
+    "heavy lumber",
+    "gold label",
+    "gold medallion",
+    "golden greats",
+    "silver pack",
+    "1990 topps baseball silver pack",
+    "1991 topps baseball silver pack",
+    "green light",
+    "red hot rookies",
+    "blue chip",
+    "blue ribbon",
+    "chrome perspectives",
+    "chrome titans",
+    "chrome stars of the mlb",
+    "stars of the mlb",
+    "titans of the game",
+    "chrome variation",
+})
+_DEFAULT_COLORED_OR_PATTERNED_MODIFIERS = (
+    "superfractor", "foilfractor", "frozenfractor", "printing plate", "golden mirror",
+    "true photo", "vintage stock", "independence day", "memorial day", "mothers day",
+    "mother's day", "fathers day", "father's day", "first day issue", "members only",
+    "photographers proof", "photographer's proof", "gold minted", "team color",
+    "koi fish", "cherry blossom", "crackle", "crackleboard", "crackle foil",
+    "cracked ice", "shattered ice", "ice foil", "shimmer", "wave", "raywave",
+    "ray wave", "lava", "mojo", "pulsar", "cosmic", "galaxy", "nebula", "atomic",
+    "negative", "x-fractor", "xfractor", "prism", "prizm", "hyper", "sparkle",
+    "speckle", "stardust", "glitter", "snowflake", "holiday", "spring training",
+    "meijer", "walmart", "target", "fanatics", "clear", "acetate", "wood",
+    "canvas", "metal", "stained glass", "brooklyn back", "a&g back", "no number",
+    "image variation", "photo variation", "design variation",
+)
+
+
+def _compile_taxonomy_tier_helpers(tax: dict[str, Any]) -> dict[str, Any]:
+    key = id(tax)
+    with _TAXONOMY_TIER_CACHE_LOCK:
+        hit = _TAXONOMY_TIER_COMPILED_CACHE.get(key)
+        if hit is not None:
+            return hit
+
+    tiers_cfg = tax.get("taxonomy_tiers") if isinstance(tax.get("taxonomy_tiers"), dict) else {}
+    protected = {
+        _normalize_parallel_text(p, strip_serials=False)
+        for p in (tiers_cfg.get("protected_insert_roots") or _DEFAULT_PROTECTED_INSERT_ROOTS)
+        if _normalize_parallel_text(p, strip_serials=False)
+    }
+    protected.update(_PROTECTED_INSERT_TITLES)
+
+    level0_phrases = [
+        _normalize_parallel_text(p, strip_serials=False)
+        for p in (tiers_cfg.get("level0_parallel_phrases") or [])
+        if _normalize_parallel_text(p, strip_serials=False)
+    ]
+    pat_mods = [
+        _normalize_parallel_text(p, strip_serials=False)
+        for p in (tiers_cfg.get("colored_or_patterned_modifiers") or _DEFAULT_COLORED_OR_PATTERNED_MODIFIERS)
+        if _normalize_parallel_text(p, strip_serials=False)
+    ]
+
+    all_par_tokens: set[str] = set(level0_phrases) | set(pat_mods)
+    for axis_name in ("colors", "finishes"):
+        axis_map = tax.get(axis_name) or {}
+        for canon_k, spec in axis_map.items():
+            if canon_k in ("base_white", "paper_base"):
+                continue
+            ck_p = _normalize_parallel_text(canon_k.replace("_", " "), strip_serials=False)
+            if ck_p:
+                all_par_tokens.add(ck_p)
+            syns = spec.get("synonyms", []) if isinstance(spec, dict) else (spec or [])
+            for s in syns:
+                sp = _normalize_parallel_text(str(s), strip_serials=False)
+                if sp and sp not in ("base", "paper", "regular", "standard", "common"):
+                    all_par_tokens.add(sp)
+
+    # Also include explicit non-default base_white synonyms like "white", "clear", "acetate"
+    bw_spec = (tax.get("colors") or {}).get("base_white") or {}
+    for s in (bw_spec.get("synonyms") or []):
+        sp = _normalize_parallel_text(str(s), strip_serials=False)
+        if sp and sp not in ("base", "base white"):
+            all_par_tokens.add(sp)
+
+    sorted_par_phrases = sorted((p for p in all_par_tokens if p), key=len, reverse=True)
+    par_phrase_re = (
+        re.compile(r"(?<!\w)(?:" + "|".join(re.escape(p) for p in sorted_par_phrases) + r")(?!\w)", re.IGNORECASE)
+        if sorted_par_phrases
+        else None
+    )
+    sorted_pat_mods = sorted((p for p in set(pat_mods) if p), key=len, reverse=True)
+    pat_mod_re = (
+        re.compile(r"(?<!\w)(?:" + "|".join(re.escape(p) for p in sorted_pat_mods) + r")(?!\w)", re.IGNORECASE)
+        if sorted_pat_mods
+        else None
+    )
+    sorted_lvl0 = sorted((p for p in set(level0_phrases) if p), key=len, reverse=True)
+    lvl0_re = (
+        re.compile(r"(?<!\w)(?:" + "|".join(re.escape(p) for p in sorted_lvl0) + r")(?!\w)", re.IGNORECASE)
+        if sorted_lvl0
+        else None
+    )
+
+    color_phrases: set[str] = set()
+    for canon_k, spec in (tax.get("colors") or {}).items():
+        syns = spec.get("synonyms", []) if isinstance(spec, dict) else (spec or [])
+        for s in syns:
+            sp = _normalize_parallel_text(str(s), strip_serials=False)
+            if sp and sp not in ("base", "base white"):
+                color_phrases.add(sp)
+    sorted_colors = sorted((p for p in color_phrases if p), key=len, reverse=True)
+    suffix_phrases = sorted(set(sorted_par_phrases) | set(sorted_colors), key=len, reverse=True)
+    trailing_par_re = (
+        re.compile(
+            r"^(?P<root>.+?)\s*(?:[-:]\s*|\(\s*)?(?P<qual>(?:"
+            + "|".join(re.escape(p) for p in suffix_phrases)
+            + r")(?:\s+(?:"
+            + "|".join(re.escape(p) for p in suffix_phrases)
+            + r"))*)(?:\s*#\s*/\s*\d+|\s*/\s*\d+|\s*\))?$",
+            re.IGNORECASE,
+        )
+        if suffix_phrases
+        else None
+    )
+
+    compiled = {
+        "protected_insert_roots": protected,
+        "par_phrase_re": par_phrase_re,
+        "pat_mod_re": pat_mod_re,
+        "lvl0_re": lvl0_re,
+        "trailing_par_re": trailing_par_re,
+        "color_phrases": color_phrases,
+    }
+    with _TAXONOMY_TIER_CACHE_LOCK:
+        if len(_TAXONOMY_TIER_COMPILED_CACHE) > 16:
+            _TAXONOMY_TIER_COMPILED_CACHE.clear()
+        _TAXONOMY_TIER_COMPILED_CACHE[key] = compiled
+    return compiled
+
+
+def _extract_print_run_int_from_text(print_run: Any = "", subset_name: str = "") -> Optional[int]:
+    for src in (print_run, subset_name):
+        s = str(src or "").strip()
+        if not s:
+            continue
+        pr_fmt = Core.config.format_print_run(s)
+        if pr_fmt:
+            m_d = re.search(r"(\d+)", pr_fmt)
+            if m_d:
+                val = int(m_d.group(1))
+                if val >= 1:
+                    return val
+        m_inline = re.search(r"(?:#\s*/\s*(\d+)|\b\d+\s*/\s*(\d+)\b|/\s*(\d+)\b)", s)
+        if m_inline:
+            raw_num = next((g for g in m_inline.groups() if g), None)
+            if raw_num:
+                val = int(raw_num)
+                if val >= 1:
+                    return val
+    if _ULTRA_RARE_NAME_RE.search(str(subset_name or "")):
+        return 1
+    return None
+
+
+def _is_pure_base_parallel_name(
+    eff_sub: str,
+    tax: dict[str, Any],
+    compiled: dict[str, Any],
+) -> bool:
+    cleaned = _normalize_parallel_text(eff_sub, strip_serials=True)
+    if not cleaned:
+        # Pure serial like "/50" or "/2026"
+        return bool(_SERIAL_RE.search(str(eff_sub or "")))
+    if cleaned in compiled["protected_insert_roots"]:
+        return False
+    for prot in compiled["protected_insert_roots"]:
+        if cleaned.startswith(prot + " ") or cleaned.startswith(prot + "-"):
+            return False
+    if _AUTO_SUBSET_HINT_RE.search(eff_sub) or _RELIC_SUBSET_HINT_RE.search(eff_sub):
+        return False
+    rem = cleaned
+    if compiled["par_phrase_re"] is not None:
+        rem = compiled["par_phrase_re"].sub(" ", rem)
+    tokens = [t for t in re.split(r"[\s\-]+", rem) if t and t not in _NEUTRAL_PARALLEL_WORDS]
+    return len(tokens) == 0
+
+
+def _strip_trailing_insert_parallel(
+    eff_sub: str,
+    tax: dict[str, Any],
+    compiled: dict[str, Any],
+) -> tuple[str, str]:
+    """
+    Splits `<Insert Root> <Parallel Qualifier>` (e.g. `Stars of the MLB Crackle Foil` ->
+    `('Stars of the MLB', 'Crackle Foil')`). Returns `(eff_sub, '')` if no split applies.
+    """
+    raw = str(eff_sub or "").strip()
+    if not raw:
+        return "Base", ""
+    cleaned_full = _normalize_parallel_text(raw, strip_serials=False)
+    if cleaned_full in compiled["protected_insert_roots"]:
+        return raw, ""
+
+    # Explicit separator "<Insert> - <Parallel>" or "<Insert>: <Parallel>"
+    for sep in (" - ", ": ", " \u2013 ", " \u2014 "):
+        if sep in raw:
+            left_s, right_s = raw.split(sep, 1)
+            left_s, right_s = left_s.strip(), right_s.strip()
+            if left_s and right_s:
+                tm_r = decompose_parallel_name(right_s, taxonomy=tax)
+                if (
+                    tm_r.color_matched
+                    or tm_r.finish_matched
+                    or _SERIAL_RE.search(right_s)
+                    or (compiled["pat_mod_re"] is not None and compiled["pat_mod_re"].search(_normalize_parallel_text(right_s, strip_serials=False)))
+                    or _is_pure_base_parallel_name(right_s, tax, compiled)
+                ):
+                    return left_s, right_s
+
+    # Trailing serial-only suffix (e.g. "Stars of the MLB /50")
+    m_ser = re.match(r"^(?P<root>.+?)\s*(?:#\s*/\s*\d+|\b\d+\s*/\s*\d+|/\s*\d+)$", raw, re.IGNORECASE)
+    if m_ser:
+        r_part = m_ser.group("root").strip(" -:")
+        if r_part and not _is_pure_base_parallel_name(r_part, tax, compiled):
+            # Also recursively strip trailing color/finish inside r_part (e.g. "Stars of the MLB Red /5")
+            sub_r, sub_q = _strip_trailing_insert_parallel(r_part, tax, compiled)
+            if sub_q:
+                return sub_r, f"{sub_q} {raw[len(r_part):].strip()}".strip()
+            return r_part, raw[len(r_part):].strip()
+
+    trailing_re = compiled.get("trailing_par_re")
+    if trailing_re is not None and not _AUTO_SUBSET_HINT_RE.search(raw) and not _RELIC_SUBSET_HINT_RE.search(raw):
+        m_tr = trailing_re.match(raw)
+        if m_tr:
+            root_part = m_tr.group("root").strip(" -:")
+            qual_part = m_tr.group("qual").strip()
+            root_norm = _normalize_parallel_text(root_part, strip_serials=False)
+            base_names = {
+                _normalize_parallel_text(str(n), strip_serials=False)
+                for n in tax.get("base_names", ["", "base"])
+            }
+            if (
+                root_part
+                and qual_part
+                and root_norm not in base_names
+                and root_norm not in compiled["color_phrases"]
+                and not _is_pure_base_parallel_name(root_part, tax, compiled)
+            ):
+                return root_part, raw[len(root_part):].strip(" -:")
+
+    return raw, ""
+
+
+def classify_subset_taxonomy(
+    subset_name: str,
+    *,
+    set_name: str = "",
+    parallel_name: str = "",
+    print_run: Any = "",
+    card_numbers: Optional[Sequence[str] | set[str]] = None,
+    base_card_numbers: Optional[set[str]] = None,
+    known_insert_roots: Optional[Sequence[str] | set[str]] = None,
+    insert_root_cnums: Optional[Mapping[str, set[str]]] = None,
+    taxonomy: Optional[dict[str, Any]] = None,
+) -> dict[str, Any]:
+    """
+    Classifies a subset/parallel into canonical `(subset_family, subset_tier)`:
+      - `0` = `Base` (main-set base card)
+      - `1` = `Parallel` (level-0 base parallel: Rainbow Foil, Holo Foil, Foil Filigree, Refractor, ...)
+      - `2` = `Parallel 1` (colored/patterned/numbered base parallel: Aqua Rainbow Foil, Gold /2026, ...)
+      - `3` = `Insert` (base level of an insert: Stars of the MLB, Titans of the Game, ...)
+      - `4` = `Insert 1` (parallel of an insert: Stars of the MLB Crackle Foil, ...)
+    """
+    tax = taxonomy if taxonomy is not None else load_parallel_taxonomy()
+    compiled = _compile_taxonomy_tier_helpers(tax)
+
+    raw_sub = str(subset_name or "").strip() or "Base"
+    raw_par = str(parallel_name or "").strip()
+    if raw_par.lower() in ("none", "nan", "null", "n/a", "base", "base set"):
+        raw_par = ""
+
+    raw_sub_canon = Core.config.canonical_subset_key(raw_sub, set_name) if raw_sub else "BASE"
+    raw_tm = decompose_parallel_name(raw_sub, taxonomy=tax)
+
+    explicit_insert_from_par = False
+    if raw_par:
+        if raw_sub_canon == "BASE" or raw_tm.is_base:
+            eff_sub = raw_par
+        else:
+            eff_sub = f"{raw_sub} - {raw_par}"
+            explicit_insert_from_par = True
+    else:
+        eff_sub = raw_sub
+
+    eff_canon = Core.config.canonical_subset_key(eff_sub, set_name)
+    eff_tm = decompose_parallel_name(eff_sub, taxonomy=tax)
+    eff_norm = _normalize_parallel_text(eff_sub, strip_serials=False)
+    eff_serial_pr = _extract_print_run_int_from_text(print_run, eff_sub)
+
+    # Tier 0: Main-set Base (never Tier 0 if serial/print-run is present, e.g. '/50' or '/2026')
+    if (eff_canon == "BASE" or eff_tm.is_base) and eff_serial_pr is None:
+        return {
+            "subset_name": "Base" if eff_canon == "BASE" else eff_sub,
+            "subset_family": "Base",
+            "subset_tier": SUBSET_TIER_BASE,
+            "tier_label": SUBSET_TIER_LABELS[SUBSET_TIER_BASE],
+        }
+
+    # Explicit "Base - <X>" or "Base <X>"
+    m_base_pref = re.match(r"^base(?:\s+set)?(?:\s*[-:]\s*|\s+)(?P<qual>.+)$", eff_sub, re.IGNORECASE)
+    is_explicit_base_pref = bool(m_base_pref and m_base_pref.group("qual").strip())
+
+    cnums_set = {Core.config.norm(str(c).lstrip("#")) for c in (card_numbers or []) if str(c).strip()}
+    base_cnums = {Core.config.norm(str(c).lstrip("#")) for c in (base_card_numbers or set()) if str(c).strip()}
+    overlaps_base = bool(cnums_set and base_cnums and (cnums_set & base_cnums))
+
+    is_pure_base_par = _is_pure_base_parallel_name(eff_sub, tax, compiled)
+
+    # Check known insert roots (card-number ownership + prefix matching)
+    matched_insert_root: Optional[str] = None
+    is_matched_root_exact = False
+    if not is_explicit_base_pref and known_insert_roots:
+        for root_cand in sorted((str(r).strip() for r in known_insert_roots if str(r).strip()), key=len, reverse=True):
+            rc_low = root_cand.lower()
+            eff_low = eff_sub.lower()
+            if eff_low == rc_low:
+                matched_insert_root = root_cand
+                is_matched_root_exact = True
+                break
+            if (
+                eff_low.startswith(rc_low + " ")
+                or eff_low.startswith(rc_low + "-")
+                or eff_low.startswith(rc_low + ":")
+            ):
+                tail = eff_sub[len(root_cand):].strip(" -:")
+                if tail:
+                    # Prefer card-number overlap if insert_root_cnums was provided
+                    if insert_root_cnums and cnums_set and root_cand in insert_root_cnums:
+                        if cnums_set & insert_root_cnums[root_cand]:
+                            matched_insert_root = root_cand
+                            break
+                    matched_insert_root = root_cand
+                    break
+
+    if explicit_insert_from_par:
+        return {
+            "subset_name": eff_sub,
+            "subset_family": raw_sub,
+            "subset_tier": SUBSET_TIER_INSERT_1,
+            "tier_label": SUBSET_TIER_LABELS[SUBSET_TIER_INSERT_1],
+        }
+
+    if matched_insert_root is not None:
+        tier = SUBSET_TIER_INSERT if is_matched_root_exact else SUBSET_TIER_INSERT_1
+        return {
+            "subset_name": eff_sub,
+            "subset_family": matched_insert_root,
+            "subset_tier": tier,
+            "tier_label": SUBSET_TIER_LABELS[tier],
+        }
+
+    # Check if Base parallel (explicit "Base ...", pure parallel tokens, or overlaps Base numbers)
+    is_protected_insert = eff_norm in compiled["protected_insert_roots"]
+    if not is_protected_insert and (is_explicit_base_pref or is_pure_base_par or (overlaps_base and not _AUTO_SUBSET_HINT_RE.search(eff_sub) and not _RELIC_SUBSET_HINT_RE.search(eff_sub))):
+        # Distinguish Tier 1 (level-0 uncolored/unnumbered parallel) vs Tier 2 (colored/patterned/numbered)
+        qual_text = m_base_pref.group("qual").strip() if is_explicit_base_pref else eff_sub
+        qual_tm = decompose_parallel_name(qual_text, taxonomy=tax)
+        qual_norm = _normalize_parallel_text(qual_text, strip_serials=False)
+        has_serial = _extract_print_run_int_from_text(print_run, qual_text) is not None
+        has_color = bool(qual_tm.color_matched)
+        has_pat_mod = bool(compiled["pat_mod_re"] is not None and compiled["pat_mod_re"].search(qual_norm))
+        tier = (
+            SUBSET_TIER_PARALLEL
+            if (not has_serial and not has_color and not has_pat_mod)
+            else SUBSET_TIER_PARALLEL_1
+        )
+        return {
+            "subset_name": eff_sub,
+            "subset_family": "Base",
+            "subset_tier": tier,
+            "tier_label": SUBSET_TIER_LABELS[tier],
+        }
+
+    # Non-Base Insert vs Insert 1 via trailing parallel suffix stripping
+    strip_root, strip_qual = _strip_trailing_insert_parallel(eff_sub, tax, compiled)
+    if strip_qual and strip_root:
+        return {
+            "subset_name": eff_sub,
+            "subset_family": strip_root,
+            "subset_tier": SUBSET_TIER_INSERT_1,
+            "tier_label": SUBSET_TIER_LABELS[SUBSET_TIER_INSERT_1],
+        }
+
+    return {
+        "subset_name": eff_sub,
+        "subset_family": eff_sub,
+        "subset_tier": SUBSET_TIER_INSERT,
+        "tier_label": SUBSET_TIER_LABELS[SUBSET_TIER_INSERT],
+    }
+
+
+def infer_known_insert_roots_from_subsets(
+    subsets: Sequence[str],
+    set_name: str = "",
+    *,
+    has_base_overlap: bool = False,
+    taxonomy: Optional[dict[str, Any]] = None,
+) -> set[str]:
+    """
+    Infers canonical non-Base insert root names from a collection of subset names,
+    filtering out pure Base parallels and `<Insert> <Parallel>` child variants.
+    """
+    tax = taxonomy if taxonomy is not None else load_parallel_taxonomy()
+    compiled = _compile_taxonomy_tier_helpers(tax)
+    cand_roots: list[str] = []
+    seen_low: set[str] = set()
+    for raw_s in subsets or ():
+        s = str(raw_s or "").strip()
+        if not s or s.lower() in seen_low:
+            continue
+        seen_low.add(s.lower())
+        if Core.config.canonical_subset_key(s, set_name) == "BASE" or decompose_parallel_name(s, taxonomy=tax).is_base:
+            continue
+        if _is_pure_base_parallel_name(s, tax, compiled):
+            continue
+        cand_roots.append(s)
+
+    if has_base_overlap:
+        # Exclude single-entry base-overlap subsets unless protected or having child variants
+        filtered: list[str] = []
+        for s in cand_roots:
+            s_low = s.lower()
+            has_child = any(
+                o != s and (o.lower().startswith(s_low + " ") or o.lower().startswith(s_low + "-") or o.lower().startswith(s_low + ":"))
+                for o in cand_roots
+            )
+            if has_child or _normalize_parallel_text(s, strip_serials=False) in compiled["protected_insert_roots"]:
+                filtered.append(s)
+        cand_roots = filtered
+
+    final_roots: set[str] = set()
+    for rc in sorted(cand_roots, key=len):
+        rc_low = rc.lower()
+        if any(
+            rc_low.startswith(er.lower() + " ") or rc_low.startswith(er.lower() + "-") or rc_low.startswith(er.lower() + ":")
+            for er in final_roots
+        ):
+            continue
+        strip_r, strip_q = _strip_trailing_insert_parallel(rc, tax, compiled)
+        if strip_q and strip_r and any(c.lower() == strip_r.lower() for c in cand_roots):
+            continue
+        final_roots.add(rc)
+    return final_roots
+
+
+def enrich_checklist_taxonomy_df(
+    df: Any,
+    *,
+    force_recompute: bool = False,
+    taxonomy: Optional[dict[str, Any]] = None,
+) -> Any:
+    """
+    Populates `Subset_Family` and `Subset_Tier` (`"0"`..`"4"`) across a checklist DataFrame
+    using `Core/parallel_taxonomy.json` + per-Set card-number ownership analysis.
+    Fully backward-compatible when `Subset_Family`/`Subset_Tier` are absent in existing CSVs.
+    """
+    if df is None or getattr(df, "empty", True):
+        if df is not None:
+            for col in ("Subset_Family", "Subset_Tier"):
+                if col not in df.columns:
+                    df[col] = ""
+        return df
+
+    tax = taxonomy if taxonomy is not None else load_parallel_taxonomy()
+    compiled = _compile_taxonomy_tier_helpers(tax)
+    out = df.copy()
+    has_fam = "Subset_Family" in out.columns
+    has_tier = "Subset_Tier" in out.columns
+    if not has_fam:
+        out["Subset_Family"] = ""
+    if not has_tier:
+        out["Subset_Tier"] = ""
+
+    if not force_recompute and has_fam and has_tier:
+        fam_ok = out["Subset_Family"].astype(str).str.strip().ne("").all()
+        tier_ok = out["Subset_Tier"].astype(str).str.strip().isin({"0", "1", "2", "3", "4"}).all()
+        if fam_ok and tier_ok:
+            return out
+
+    has_par_col = "Parallel" in out.columns
+    has_pr_col = "Print Run" in out.columns or "Print_Run" in out.columns
+    pr_col = "Print Run" if "Print Run" in out.columns else ("Print_Run" if "Print_Run" in out.columns else None)
+    cn_col = "Card Number" if "Card Number" in out.columns else ("Card_Number" if "Card_Number" in out.columns else None)
+    sub_col = "Subset" if "Subset" in out.columns else ("Subset_Parallel" if "Subset_Parallel" in out.columns else None)
+
+    sets_list = out["Set"].tolist() if "Set" in out.columns else [""] * len(out)
+    subs_list = out[sub_col].tolist() if sub_col else ["Base"] * len(out)
+    pars_list = out["Parallel"].tolist() if has_par_col else [""] * len(out)
+    cns_list = out[cn_col].tolist() if cn_col else [""] * len(out)
+    prs_list = out[pr_col].tolist() if pr_col else [""] * len(out)
+
+    # Pass 1: Gather per-Set Base card numbers and per-Subset card numbers
+    set_base_cnums: dict[str, set[str]] = {}
+    set_subset_cnums: dict[str, dict[str, set[str]]] = {}
+    eff_subs_per_row: list[str] = []
+
+    for s_v, sub_v, par_v, cn_v in zip(sets_list, subs_list, pars_list, cns_list):
+        s_clean = " ".join(str(s_v or "").replace("\u00a0", " ").split())
+        sub_s = str(sub_v or "").strip() or "Base"
+        par_s = str(par_v or "").strip()
+        if par_s.lower() in ("none", "nan", "null", "n/a", "base", "base set"):
+            par_s = ""
+        sub_canon = Core.config.canonical_subset_key(sub_s, s_clean)
+        tm_s = decompose_parallel_name(sub_s, taxonomy=tax)
+        if par_s:
+            eff_sub = par_s if (sub_canon == "BASE" or tm_s.is_base) else f"{sub_s} - {par_s}"
+        else:
+            eff_sub = sub_s
+        eff_subs_per_row.append(eff_sub)
+
+        cn_n = Core.config.norm(str(cn_v or "").strip().lstrip("#"))
+        if not cn_n:
+            continue
+        eff_canon = Core.config.canonical_subset_key(eff_sub, s_clean)
+        eff_tm = decompose_parallel_name(eff_sub, taxonomy=tax)
+        if eff_canon == "BASE" or eff_tm.is_base:
+            set_base_cnums.setdefault(s_clean, set()).add(cn_n)
+        set_subset_cnums.setdefault(s_clean, {}).setdefault(eff_sub, set()).add(cn_n)
+
+    # Pass 2: Infer per-Set known insert roots from card-number ownership + naming
+    set_insert_roots: dict[str, set[str]] = {}
+    for s_clean, sub_cnums_map in set_subset_cnums.items():
+        base_cns = set_base_cnums.get(s_clean, set())
+        cand_roots: set[str] = set()
+        for sub_nm, cns in sub_cnums_map.items():
+            eff_canon = Core.config.canonical_subset_key(sub_nm, s_clean)
+            if eff_canon == "BASE" or decompose_parallel_name(sub_nm, taxonomy=tax).is_base:
+                continue
+            if _is_pure_base_parallel_name(sub_nm, tax, compiled):
+                continue
+            if base_cns and (cns & base_cns):
+                # Overlaps Base: only treat as an insert root if protected or has a longer prefix+modifier sibling
+                sub_low = sub_nm.lower()
+                has_child = any(
+                    other_nm != sub_nm
+                    and (
+                        other_nm.lower().startswith(sub_low + " ")
+                        or other_nm.lower().startswith(sub_low + "-")
+                        or other_nm.lower().startswith(sub_low + ":")
+                    )
+                    and bool(cns & other_cns)
+                    for other_nm, other_cns in sub_cnums_map.items()
+                )
+                if not has_child and _normalize_parallel_text(sub_nm, strip_serials=False) not in compiled["protected_insert_roots"]:
+                    continue
+            cand_roots.add(sub_nm)
+
+        # Keep shortest canonical roots (filter out "<root> <parallel>" children from roots)
+        final_roots: set[str] = set()
+        for rc in sorted(cand_roots, key=len):
+            rc_low = rc.lower()
+            is_child_of_earlier = any(
+                (
+                    rc_low.startswith(er.lower() + " ")
+                    or rc_low.startswith(er.lower() + "-")
+                    or rc_low.startswith(er.lower() + ":")
+                )
+                and bool(sub_cnums_map.get(rc, set()) & sub_cnums_map.get(er, set()))
+                for er in final_roots
+            )
+            if not is_child_of_earlier:
+                strip_r, strip_q = _strip_trailing_insert_parallel(rc, tax, compiled)
+                if strip_q and strip_r and strip_r in cand_roots:
+                    continue
+                final_roots.add(rc)
+        set_insert_roots[s_clean] = final_roots
+
+    # Pass 3: Classify each unique (Set, Subset, Parallel, PrintRun) memoized
+    memo: dict[tuple[str, str, str, str], tuple[str, str]] = {}
+    existing_fams = out["Subset_Family"].tolist()
+    existing_tiers = out["Subset_Tier"].tolist()
+    out_fams: list[str] = []
+    out_tiers: list[str] = []
+
+    for idx, (s_v, sub_v, par_v, pr_v, eff_sub) in enumerate(
+        zip(sets_list, subs_list, pars_list, prs_list, eff_subs_per_row)
+    ):
+        ex_f = str(existing_fams[idx] or "").strip()
+        ex_t = str(existing_tiers[idx] or "").strip()
+        if not force_recompute and ex_f and ex_t in {"0", "1", "2", "3", "4"}:
+            out_fams.append(ex_f)
+            out_tiers.append(ex_t)
+            continue
+
+        s_clean = " ".join(str(s_v or "").replace("\u00a0", " ").split())
+        sub_s = str(sub_v or "").strip() or "Base"
+        par_s = str(par_v or "").strip()
+        pr_s = str(pr_v or "").strip()
+        mk = (s_clean, sub_s, par_s, pr_s)
+        cached = memo.get(mk)
+        if cached is None:
+            sub_cnums_map = set_subset_cnums.get(s_clean, {})
+            res = classify_subset_taxonomy(
+                sub_s,
+                set_name=s_clean,
+                parallel_name=par_s,
+                print_run=pr_s,
+                card_numbers=sub_cnums_map.get(eff_sub),
+                base_card_numbers=set_base_cnums.get(s_clean),
+                known_insert_roots=set_insert_roots.get(s_clean),
+                insert_root_cnums=sub_cnums_map,
+                taxonomy=tax,
+            )
+            cached = (str(res["subset_family"]), str(int(res["subset_tier"])))
+            memo[mk] = cached
+        out_fams.append(cached[0])
+        out_tiers.append(cached[1])
+
+    out["Subset_Family"] = out_fams
+    out["Subset_Tier"] = out_tiers
+    return out
+
+
+def resolve_set_pack_odds_path(pack_odds_path: Optional[Path | str] = None) -> Path:
+    if pack_odds_path is not None:
+        return Path(pack_odds_path)
+    chk_dir = getattr(Core.config, "CHECKLIST_DIR", None)
+    if chk_dir is not None:
+        return Path(chk_dir) / "Set_Pack_Odds.json"
+    return Path(Core.config.get_live_base_dir()) / "Data" / "Checklists_and_Resources" / "Set_Pack_Odds.json"
+
+
+def load_set_pack_odds(pack_odds_path: Optional[Path | str] = None) -> dict[str, Any]:
+    """Safely loads and mtime-caches `Data/Checklists_and_Resources/Set_Pack_Odds.json`."""
+    target = resolve_set_pack_odds_path(pack_odds_path)
+    try:
+        st = target.stat()
+    except OSError:
+        return {}
+    ck = (os.path.normcase(str(target.resolve())), int(st.st_mtime_ns), int(st.st_size))
+    with _PACK_ODDS_JSON_LOCK:
+        hit = _PACK_ODDS_JSON_CACHE.get(ck)
+        if hit is not None:
+            return hit
+    try:
+        raw = json.loads(target.read_text(encoding="utf-8-sig"))
+        data = raw if isinstance(raw, dict) else {}
+    except Exception:
+        data = {}
+    with _PACK_ODDS_JSON_LOCK:
+        if len(_PACK_ODDS_JSON_CACHE) > 16:
+            _PACK_ODDS_JSON_CACHE.clear()
+        _PACK_ODDS_JSON_CACHE[ck] = data
+    return data
+
+
+def _extract_subset_entry_from_pack_odds_dict(
+    pack_odds_data: Mapping[str, Any],
+    set_name: str,
+    subset_name: str,
+) -> tuple[bool, Optional[dict[str, Any]]]:
+    """Returns `(set_found, subset_entry_or_none)` across common `Set_Pack_Odds.json` layouts."""
+    if not isinstance(pack_odds_data, Mapping) or not set_name:
+        return False, None
+
+    sets_container = (
+        pack_odds_data.get("sets")
+        if isinstance(pack_odds_data.get("sets"), Mapping)
+        else pack_odds_data
+    )
+    if not isinstance(sets_container, Mapping):
+        return False, None
+
+    set_clean = str(set_name or "").strip()
+    set_canon = Core.config.canonical_set_key(set_clean)
+    set_entry: Optional[Any] = None
+    for k, v in sets_container.items():
+        ks = str(k or "").strip()
+        if ks in ("version", "schema_version", "updated_at", "metadata"):
+            continue
+        if ks == set_clean or ks.lower() == set_clean.lower() or Core.config.canonical_set_key(ks) == set_canon:
+            set_entry = v
+            break
+    if set_entry is None:
+        return False, None
+
+    sub_clean = str(subset_name or "").strip() or "Base"
+    sub_canon = Core.config.canonical_subset_key(sub_clean, set_clean)
+
+    subs_obj: Any = None
+    if isinstance(set_entry, Mapping):
+        if isinstance(set_entry.get("subsets"), (Mapping, list)):
+            subs_obj = set_entry.get("subsets")
+        elif isinstance(set_entry.get("odds"), (Mapping, list)):
+            subs_obj = set_entry.get("odds")
+        else:
+            subs_obj = set_entry
+    elif isinstance(set_entry, list):
+        subs_obj = set_entry
+
+    def _norm_entry(raw_e: Mapping[str, Any]) -> dict[str, Any]:
+        pr_raw = raw_e.get("est_print_run")
+        if pr_raw is None:
+            pr_raw = raw_e.get("print_run")
+        pr_int: Optional[int] = None
+        if pr_raw is not None and str(pr_raw).strip():
+            try:
+                pr_int = int(float(str(pr_raw).strip().lstrip("#/")))
+            except Exception:
+                pr_int = _extract_print_run_int_from_text(pr_raw, sub_clean)
+        rr_raw = raw_e.get("rarity_rank")
+        rr_int: Optional[int] = None
+        if rr_raw is not None and str(rr_raw).strip():
+            try:
+                rr_int = int(rr_raw)
+            except Exception:
+                rr_int = None
+        return {
+            "est_print_run": pr_int,
+            "rarity_rank": rr_int,
+            "odds": raw_e.get("odds"),
+            "source": "pack_odds_json",
+        }
+
+    if isinstance(subs_obj, Mapping):
+        for k, v in subs_obj.items():
+            ks = str(k or "").strip()
+            if ks == sub_clean or ks.lower() == sub_clean.lower() or Core.config.canonical_subset_key(ks, set_clean) == sub_canon:
+                if isinstance(v, Mapping):
+                    return True, _norm_entry(v)
+    elif isinstance(subs_obj, list):
+        for item in subs_obj:
+            if not isinstance(item, Mapping):
+                continue
+            nm = str(item.get("subset_name") or item.get("subset") or item.get("name") or "").strip()
+            if nm and (nm == sub_clean or nm.lower() == sub_clean.lower() or Core.config.canonical_subset_key(nm, set_clean) == sub_canon):
+                return True, _norm_entry(item)
+
+    return True, None
+
+
+def get_subset_pack_odds_info(
+    set_name: str,
+    subset_name: str,
+    *,
+    pack_odds_data: Optional[Mapping[str, Any]] = None,
+    pack_odds_path: Optional[Path | str] = None,
+) -> tuple[bool, Optional[dict[str, Any]]]:
+    """
+    Returns `(has_set_pack_odds, subset_rarity_info)` using:
+      1. `pack_odds_data` if explicitly supplied
+      2. `Core.pack_odds_engine.get_subset_rarity_info` (lazy import) when no custom path override
+      3. Direct safe read of `Set_Pack_Odds.json`
+    """
+    if pack_odds_data is not None:
+        return _extract_subset_entry_from_pack_odds_dict(pack_odds_data, set_name, subset_name)
+
+    if pack_odds_path is None:
+        try:
+            from Core.pack_odds_engine import get_subset_rarity_info as _po_get  # type: ignore[import-not-found]
+
+            res = _po_get(set_name, subset_name)
+            if isinstance(res, dict) and (res.get("est_print_run") is not None or res.get("rarity_rank") is not None or res.get("found")):
+                pr_v = res.get("est_print_run")
+                rr_v = res.get("rarity_rank")
+                return True, {
+                    "est_print_run": int(pr_v) if pr_v is not None else None,
+                    "rarity_rank": int(rr_v) if rr_v is not None else None,
+                    "odds": res.get("odds"),
+                    "source": "pack_odds_engine",
+                }
+        except Exception:
+            pass
+
+    data = load_set_pack_odds(pack_odds_path=pack_odds_path)
+    if not data:
+        return False, None
+    return _extract_subset_entry_from_pack_odds_dict(data, set_name, subset_name)
+
+
+def extract_ocr_serial_from_bundle(ocr_bundle: Any) -> str:
+    """
+    Extracts a clean stamped serial print-run denominator (e.g. `'50'`, `'2026'`, `'1'`)
+    from an `ocr_bundle` dict/list when OCR detected an `/XX` serial stamp.
+    """
+    if not ocr_bundle:
+        return ""
+    if isinstance(ocr_bundle, Mapping):
+        for k in ("stamped_pr", "detected_serial_denom", "ocr_print_run", "serial_denom", "Print_Run"):
+            v = ocr_bundle.get(k)
+            if v is not None and str(v).strip():
+                fmt = Core.config.format_print_run(v)
+                if fmt:
+                    return fmt
+        texts: list[str] = []
+        for lk in (
+            "full_lines", "back_single_pass_lines", "ricoh_0deg",
+            "header_norm", "header_inv", "corner_zoom", "lines", "ocr_lines",
+        ):
+            lv = ocr_bundle.get(lk)
+            if isinstance(lv, (list, tuple)):
+                texts.extend(str(x) for x in lv if x)
+        for tk in ("raw_text", "text", "back_ocr_text", "front_ocr_text"):
+            tv = ocr_bundle.get(tk)
+            if isinstance(tv, str) and tv.strip():
+                texts.append(tv)
+        blob = "\n".join(texts)
+    elif isinstance(ocr_bundle, (list, tuple)):
+        blob = "\n".join(str(x) for x in ocr_bundle if x)
+    else:
+        blob = str(ocr_bundle or "")
+
+    if not blob.strip():
+        return ""
+    for m in re.finditer(r"(?:#\s*/\s*(\d{1,4})\b|\b(\d{1,4})\s*/\s*(\d{1,4})\b)", blob):
+        if m.group(1):
+            denom = int(m.group(1))
+            if 1 <= denom <= 2500 and not (1950 <= denom <= 2024):
+                return Core.config.format_print_run(str(denom))
+        elif m.group(2) and m.group(3):
+            num = int(m.group(2))
+            denom = int(m.group(3))
+            if 1 <= num <= denom <= 2500 and not (1950 <= denom <= 2024):
+                return Core.config.format_print_run(str(denom))
+    return ""
+
+
+@contextlib.contextmanager
+def rarity_guardrail_context(
+    *,
+    parallel_heavy_stack: Optional[bool] = None,
+    serial_detected: Optional[bool] = None,
+    ocr_print_run: Optional[str | int] = None,
+) -> Iterator[None]:
+    """Thread-local guardrail context propagating `parallel_heavy_stack` and OCR `/XX` serial flags."""
+    prev = getattr(_RARITY_GUARDRAIL_TLS, "state", None)
+    new_state = dict(prev) if isinstance(prev, dict) else {}
+    if parallel_heavy_stack is not None:
+        new_state["parallel_heavy_stack"] = bool(parallel_heavy_stack)
+    if serial_detected is not None:
+        new_state["serial_detected"] = bool(serial_detected)
+    if ocr_print_run is not None:
+        new_state["ocr_print_run"] = ocr_print_run
+    _RARITY_GUARDRAIL_TLS.state = new_state
+    try:
+        yield
+    finally:
+        _RARITY_GUARDRAIL_TLS.state = prev
+
+
+def _get_active_rarity_guardrail_state() -> dict[str, Any]:
+    st = getattr(_RARITY_GUARDRAIL_TLS, "state", None)
+    return dict(st) if isinstance(st, dict) else {}
+
+
+def compute_rarity_log_prior(
+    subset_name: str,
+    *,
+    set_name: str = "",
+    est_print_run: Optional[int] = None,
+    rarity_rank: Optional[int] = None,
+    subset_tier: Optional[int] = None,
+    max_delta: float = DEFAULT_RARITY_PRIOR_MAX_DELTA,
+    parallel_heavy_stack: bool = False,
+    serial_detected: bool = False,
+    ocr_print_run: Optional[str | int] = None,
+    pack_odds_data: Optional[Mapping[str, Any]] = None,
+    pack_odds_path: Optional[Path | str] = None,
+) -> float:
+    """
+    Computes a clamped `[-max_delta, +max_delta]` (default `±0.10`) log-prior confidence nudge
+    favoring common Base / Insert / level-0 parallels over rare low-numbered foils.
+
+    Rare-Batch Guardrails: returns `0.0` whenever EITHER:
+      - `parallel_heavy_stack=True` (Scope Builder `Parallel-Heavy Stack`), OR
+      - `serial_detected=True` or `ocr_print_run` is non-empty (`/XX` OCR serial detected).
+    """
+    if parallel_heavy_stack or serial_detected or (ocr_print_run is not None and str(ocr_print_run).strip() != ""):
+        return 0.0
+
+    cap = max(0.0, float(max_delta))
+    if cap <= 0.0:
+        return 0.0
+
+    eff_pr = est_print_run
+    eff_rank = rarity_rank
+    if (eff_pr is None and eff_rank is None) and set_name:
+        _, po_info = get_subset_pack_odds_info(
+            set_name,
+            subset_name,
+            pack_odds_data=pack_odds_data,
+            pack_odds_path=pack_odds_path,
+        )
+        if po_info:
+            eff_pr = po_info.get("est_print_run")
+            eff_rank = po_info.get("rarity_rank")
+
+    if eff_pr is None:
+        eff_pr = _extract_print_run_int_from_text("", subset_name)
+
+    if subset_tier is None:
+        subset_tier = int(classify_subset_taxonomy(subset_name, set_name=set_name)["subset_tier"])
+
+    delta = 0.0
+    if eff_pr is not None and int(eff_pr) >= 1:
+        pr_val = max(1, int(eff_pr))
+        # Centered log10 scale around /1000: /1 -> -cap, /1000 -> 0.0, /1000000 -> +cap
+        delta = ((math.log10(float(pr_val)) - 3.0) / 3.0) * cap
+    elif eff_rank is not None and int(eff_rank) >= 1:
+        rk = int(eff_rank)
+        if rk == 1:
+            delta = 0.85 * cap
+        elif rk == 2:
+            delta = 0.45 * cap
+        elif rk == 3:
+            delta = 0.20 * cap
+        else:
+            delta = -min(cap, 0.22 * math.log1p(rk - 3) * (cap / 0.10))
+    else:
+        if subset_tier == SUBSET_TIER_BASE:
+            delta = 0.85 * cap
+        elif subset_tier == SUBSET_TIER_INSERT:
+            delta = 0.60 * cap
+        elif subset_tier == SUBSET_TIER_PARALLEL:
+            delta = 0.30 * cap
+        elif subset_tier == SUBSET_TIER_INSERT_1:
+            delta = -0.25 * cap
+        else:
+            delta = -0.30 * cap
+
+    return float(max(-cap, min(cap, delta)))
 
 
 # ==============================================================================
@@ -1115,6 +2095,7 @@ class ZeroShotParallelInferencer:
     INTERIOR_BLEND_WEIGHT: float = 0.10
     FACTORIZED_ONLY_DISCOUNT: float = 0.80
     DEFAULT_REF_CACHE_MAX_SIZE: int = 4096
+    DEFAULT_RARITY_PRIOR_MAX_DELTA: float = DEFAULT_RARITY_PRIOR_MAX_DELTA
 
     def __init__(
         self,
@@ -1128,6 +2109,8 @@ class ZeroShotParallelInferencer:
         interior_blend_weight: Optional[float] = None,
         factorized_only_discount: Optional[float] = None,
         ref_cache_max_size: int = DEFAULT_REF_CACHE_MAX_SIZE,
+        rarity_prior_max_delta: Optional[float] = None,
+        pack_odds_path: Optional[Path | str] = None,
     ) -> None:
         self.extractor = (
             extractor
@@ -1156,6 +2139,16 @@ class ZeroShotParallelInferencer:
             self.factorized_only_discount: float = float(self.FACTORIZED_ONLY_DISCOUNT)
         else:
             self.factorized_only_discount = max(0.0, min(1.0, float(factorized_only_discount)))
+
+        if rarity_prior_max_delta is None:
+            self.rarity_prior_max_delta: float = float(
+                Core.config.RUNTIME_CONFIG.get("rarity_prior_max_delta", self.DEFAULT_RARITY_PRIOR_MAX_DELTA)
+                if hasattr(Core.config, "RUNTIME_CONFIG") and isinstance(Core.config.RUNTIME_CONFIG, Mapping)
+                else self.DEFAULT_RARITY_PRIOR_MAX_DELTA
+            )
+        else:
+            self.rarity_prior_max_delta = max(0.0, float(rarity_prior_max_delta))
+        self.pack_odds_path: Optional[Path | str] = pack_odds_path
 
         self._ref_cache_max_size: int = max(0, int(ref_cache_max_size))
         self._ref_cache: OrderedDict[Any, _ExtractedRef] = OrderedDict()
@@ -1396,13 +2389,34 @@ class ZeroShotParallelInferencer:
         canonical_insert_root: Optional[str] = None,
         base_insert_prior_margin: float = 0.06,
         eliminate_base_and_insert_root: bool = False,
+        parallel_heavy_stack: Optional[bool] = None,
+        serial_detected: Optional[bool] = None,
+        ocr_print_run: Optional[str | int] = None,
+        apply_rarity_prior: bool = True,
+        pack_odds_data: Optional[Mapping[str, Any]] = None,
+        pack_odds_path: Optional[Path | str] = None,
     ) -> list[ParallelCandidateScore]:
         """
         Scores and ranks all `candidate_parallels` descending by `total_score`
-        with full transparent score breakdowns and a Strong Base-Insert Prior for non-Base inserts.
+        with full transparent score breakdowns, a Strong Base-Insert Prior for non-Base inserts,
+        and a clamped Set_Pack_Odds rarity log-prior (disabled on Rare-Batch Guardrails).
         """
         if not candidate_parallels:
             return []
+
+        guardrail_ctx = _get_active_rarity_guardrail_state()
+        eff_parallel_heavy_stack = bool(
+            parallel_heavy_stack
+            if parallel_heavy_stack is not None
+            else guardrail_ctx.get("parallel_heavy_stack", False)
+        )
+        eff_ocr_print_run = ocr_print_run if ocr_print_run is not None else guardrail_ctx.get("ocr_print_run")
+        eff_serial_detected = bool(
+            (serial_detected if serial_detected is not None else guardrail_ctx.get("serial_detected", False))
+            or (eff_ocr_print_run is not None and str(eff_ocr_print_run).strip() != "")
+        )
+        rarity_guardrail_active = bool(eff_parallel_heavy_stack or eff_serial_detected)
+        eff_pack_odds_path = pack_odds_path if pack_odds_path is not None else self.pack_odds_path
 
         q_rgb = _ensure_rgb_uint8(query_rgb)
         q_interior, q_border, _q_full = self.extractor.extract(q_rgb)
@@ -1646,6 +2660,30 @@ class ZeroShotParallelInferencer:
                 # Apply canonical Base-Insert prior bonus (+0.045)
                 total_score = float(min(1.0, total_score + 0.045))
 
+            has_set_pack_odds = False
+            pack_info: Optional[dict[str, Any]] = None
+            rarity_prior_delta = 0.0
+            if apply_rarity_prior and (set_name or pack_odds_data is not None or eff_pack_odds_path is not None):
+                has_set_pack_odds, pack_info = get_subset_pack_odds_info(
+                    set_name,
+                    cand,
+                    pack_odds_data=pack_odds_data,
+                    pack_odds_path=eff_pack_odds_path,
+                )
+                if has_set_pack_odds:
+                    rarity_prior_delta = compute_rarity_log_prior(
+                        cand,
+                        set_name=set_name,
+                        est_print_run=pack_info.get("est_print_run") if pack_info else None,
+                        rarity_rank=pack_info.get("rarity_rank") if pack_info else None,
+                        max_delta=self.rarity_prior_max_delta,
+                        parallel_heavy_stack=eff_parallel_heavy_stack,
+                        serial_detected=eff_serial_detected,
+                        ocr_print_run=eff_ocr_print_run,
+                    )
+                    if rarity_prior_delta != 0.0:
+                        total_score = float(max(0.0, min(1.0, total_score + rarity_prior_delta)))
+
             breakdown = {
                 "parallel_score": round(float(parallel_score), 6),
                 "interior_sim": round(float(interior_sim), 6),
@@ -1655,6 +2693,10 @@ class ZeroShotParallelInferencer:
                 "color_sim": round(float(color_sim), 6) if color_sim is not None else None,
                 "finish_sim": round(float(finish_sim), 6) if finish_sim is not None else None,
                 "prototype_sim": round(float(prototype_sim), 6) if prototype_sim is not None else None,
+                "rarity_prior_delta": round(float(rarity_prior_delta), 6),
+                "rarity_guardrail_active": bool(rarity_guardrail_active),
+                "est_print_run": pack_info.get("est_print_run") if pack_info else None,
+                "rarity_rank": pack_info.get("rarity_rank") if pack_info else None,
                 "active_weights": active_weights,
                 "evidence_confidence": round(float(evidence_confidence), 4),
                 "color_ref_count": len(color_pools.get(cand_tax.color, [])) if use_color else 0,
@@ -3648,25 +4690,41 @@ def apply_stage1_parallel_eligibility_vetoes(
 
 __all__ = [
     "COLOR_DIM",
+    "DEFAULT_RARITY_PRIOR_MAX_DELTA",
     "DEFAULT_TAXONOMY_PATH",
     "EMBED_DIM",
     "FINISH_DIM",
     "SPATIAL_DIM",
+    "SUBSET_TIER_BASE",
+    "SUBSET_TIER_INSERT",
+    "SUBSET_TIER_INSERT_1",
+    "SUBSET_TIER_LABELS",
+    "SUBSET_TIER_PARALLEL",
+    "SUBSET_TIER_PARALLEL_1",
     "ParallelCandidateScore",
     "ParallelTaxonomyMatch",
     "PatchEmbeddingExtractor",
     "ZeroShotParallelInferencer",
     "apply_stage1_parallel_eligibility_vetoes",
     "classify_subset_size_family",
+    "classify_subset_taxonomy",
+    "compute_rarity_log_prior",
     "decompose_parallel_name",
     "detect_back_refractor_or_prism",
     "detect_canonical_insert_root",
     "disambiguate_mini_back_variation",
+    "enrich_checklist_taxonomy_df",
     "evaluate_base_delta_gate",
+    "extract_ocr_serial_from_bundle",
     "filter_candidates_by_card_size",
     "format_clean_top3_candidates",
+    "get_subset_pack_odds_info",
+    "infer_known_insert_roots_from_subsets",
     "is_telemetry_or_diagnostic_token",
     "load_parallel_taxonomy",
+    "load_set_pack_odds",
     "locate_inner_card_in_toploader",
+    "rarity_guardrail_context",
+    "resolve_set_pack_odds_path",
     "sanitize_parallel_candidates",
 ]

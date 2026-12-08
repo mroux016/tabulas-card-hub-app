@@ -295,7 +295,49 @@ def _clean_card_types(val: Any) -> list[str]:
 def _normalize_set_str(val: Any) -> str:
     if val is None:
         return ""
-    return " ".join(str(val).replace("\u00a0", " ").split()).strip()
+    cleaned = " ".join(str(val).replace("\u00a0", " ").split()).strip()
+    if cleaned.casefold() == "unknown set":
+        return "Unknown Set"
+    return cleaned
+
+
+def _pick_canonical_set_display_name(
+    variants_counts: dict[str, int],
+    canonical_lookup: Optional[dict[str, str]] = None,
+) -> str:
+    """
+    Chooses a single canonical Title-Case / Set_Checklists / TCDB_Set_Directory display
+    name from case/whitespace variants in a set bucket.
+    """
+    if not variants_counts:
+        return ""
+    try:
+        from Core.checklist_cleaner import normalize_set_name_casing
+    except Exception:
+        normalize_set_name_casing = None
+
+    if canonical_lookup:
+        # Prefer exact casefold match in canonical lookup (highest row-count variant wins ties)
+        for v, _cnt in sorted(variants_counts.items(), key=lambda kv: (-kv[1], kv[0].casefold())):
+            hit = canonical_lookup.get(v.strip().casefold())
+            if hit:
+                return hit
+
+    def _variant_score(item: tuple[str, int]) -> tuple[int, int, int, int, str]:
+        name, cnt = item
+        if name.casefold() == "unknown set":
+            return (1, 1, 1, cnt, "Unknown Set")
+        is_mixed = 1 if (not name.islower() and not name.isupper()) else 0
+        norm_title = normalize_set_name_casing(name) if normalize_set_name_casing is not None else name
+        matches_title = 1 if name == norm_title else 0
+        return (matches_title, is_mixed, cnt, len(name), name)
+
+    best_raw = max(variants_counts.items(), key=_variant_score)[0]
+    if best_raw.casefold() == "unknown set":
+        return "Unknown Set"
+    if best_raw.islower() or best_raw.isupper():
+        return normalize_set_name_casing(best_raw) if normalize_set_name_casing is not None else best_raw.title()
+    return normalize_set_name_casing(best_raw) if normalize_set_name_casing is not None else best_raw
 
 
 def _is_canon_base_text(text: str) -> bool:
@@ -581,8 +623,9 @@ def normalize_scope_filters(
             rule_obj["exclude_subset_keywords"] = exc_skw
 
         if sk in normalized_by_set_key:
-            # Merge duplicate rules targeting the same canonical set cleanly
+            # Merge duplicate rules targeting the same canonical set cleanly, preferring Title-Case display name
             prev = normalized_by_set_key[sk]
+            prev["set"] = _pick_canonical_set_display_name({prev["set"]: 1, set_str: 1})
             if prev["mode"] == "all" or eff_mode == "all":
                 prev["mode"] = "all"
                 for k_lst in (
@@ -843,34 +886,51 @@ class _CompiledChecklistIndex:
             copy=False,
         )
 
-        # First pass: collect distinct subsets per set to identify multi-variant insert roots accurately
+        # First pass: collect distinct subsets & casing variants per canonical set key
         raw_groups = grouped_df.groupby(["s", "sub", "par", "attr", "pr_pos"], sort=False, observed=True).indices
-        subsets_per_set: dict[str, set[str]] = defaultdict(set)
-        for (s_raw, sub_raw, par_raw, _attr_raw, _pr_pos) in raw_groups.keys():
+        subsets_per_set_key: dict[str, set[str]] = defaultdict(set)
+        set_variants_by_key: dict[str, dict[str, int]] = defaultdict(lambda: defaultdict(int))
+        for (s_raw, sub_raw, par_raw, _attr_raw, _pr_pos), idx_arr in raw_groups.items():
             s_clean = _normalize_set_str(s_raw)
-            if s_clean:
-                subsets_per_set[s_clean].add(_normalize_set_str(sub_raw) or "Base")
+            if not s_clean:
+                continue
+            sk = _fast_canonical_set_key(s_clean)
+            if not sk:
+                continue
+            set_variants_by_key[sk][s_clean] += int(len(idx_arr))
+            subsets_per_set_key[sk].add(_normalize_set_str(sub_raw) or "Base")
 
-        insert_roots_by_set: dict[str, set[str]] = {}
-        for s_clean, sub_set in subsets_per_set.items():
+        try:
+            from Core.checklist_cleaner import build_canonical_set_name_lookup
+
+            canon_set_lookup = build_canonical_set_name_lookup()
+        except Exception:
+            canon_set_lookup = {"unknown set": "Unknown Set"}
+
+        for sk, var_counts in set_variants_by_key.items():
+            self.set_display_by_key[sk] = _pick_canonical_set_display_name(
+                var_counts, canonical_lookup=canon_set_lookup
+            )
+
+        insert_roots_by_set_key: dict[str, set[str]] = {}
+        for sk, sub_set in subsets_per_set_key.items():
             cand_roots: set[str] = set()
             for sv in sub_set:
                 r_sub, p_qual, is_b = decompose_checklist_subset_and_parallel(sv, "")
                 if not is_b and not p_qual:
                     cand_roots.add(r_sub)
-            insert_roots_by_set[s_clean] = cand_roots
+            insert_roots_by_set_key[sk] = cand_roots
 
         for (s_raw, sub_raw, par_raw, attr_raw, pr_pos), idx_arr in raw_groups.items():
             s_clean = _normalize_set_str(s_raw)
             if not s_clean:
                 continue
-            sk = canonical_set_key(s_clean)
+            sk = _fast_canonical_set_key(s_clean)
             if not sk:
                 continue
-            if sk not in self.set_display_by_key:
-                self.set_display_by_key[sk] = s_clean
+            canon_disp = self.set_display_by_key.get(sk, s_clean)
 
-            known_roots = insert_roots_by_set.get(s_clean)
+            known_roots = insert_roots_by_set_key.get(sk)
             sub_clean = _normalize_set_str(sub_raw) or "Base"
             par_clean = _normalize_set_str(par_raw)
             if par_clean.lower() in ("none", "nan", "null", "n/a", "base", "base set"):
@@ -893,16 +953,16 @@ class _CompiledChecklistIndex:
             else:
                 eff_sub_str = sub_clean
 
-            eff_sub_canon = canonical_subset_key(eff_sub_str, s_clean)
-            root_sub_canon = canonical_subset_key(root_sub, s_clean)
-            par_canon = canonical_subset_key(par_qual, s_clean) if par_qual else ""
+            eff_sub_canon = canonical_subset_key(eff_sub_str, canon_disp)
+            root_sub_canon = canonical_subset_key(root_sub, canon_disp)
+            par_canon = canonical_subset_key(par_qual, canon_disp) if par_qual else ""
 
             sub_par_low = f"{sub_clean} {par_clean}".strip().lower()
             par_low = (par_qual or (sub_clean if "Parallel" in c_types else "")).strip().lower()
             idx_np = np.asarray(idx_arr, dtype=np.int64)
 
             entry = _IndexedGroupEntry(
-                set_name=s_clean,
+                set_name=canon_disp,
                 set_key=sk,
                 raw_subset=sub_clean,
                 raw_parallel=par_clean,
@@ -921,7 +981,12 @@ class _CompiledChecklistIndex:
             )
             self.groups_by_set_key[sk].append(entry)
 
-        self.all_sets_sorted = sorted(self.set_display_by_key.values())
+        dedup_sets_cf: dict[str, str] = {}
+        for disp_s in self.set_display_by_key.values():
+            cf_s = disp_s.strip().casefold()
+            if cf_s and cf_s not in dedup_sets_cf:
+                dedup_sets_cf[cf_s] = disp_s
+        self.all_sets_sorted = sorted(dedup_sets_cf.values(), key=lambda x: x.casefold())
 
 
 def _match_group_against_rule(grp: _IndexedGroupEntry, rule: _CompiledSetRule) -> bool:
@@ -1473,11 +1538,20 @@ def preview_scope_filter_counts(
 
     total_rows = idx_obj.total_rows
     if not norm_rules:
-        per_set_all = {
-            idx_obj.set_display_by_key[sk]: sum(g.row_count for g in grps)
-            for sk, grps in idx_obj.groups_by_set_key.items()
-            if sk in idx_obj.set_display_by_key
-        }
+        per_set_all: dict[str, int] = {}
+        cf_to_disp: dict[str, str] = {}
+        for sk, grps in idx_obj.groups_by_set_key.items():
+            if sk not in idx_obj.set_display_by_key:
+                continue
+            disp = idx_obj.set_display_by_key[sk]
+            cf = disp.strip().casefold()
+            cnt = sum(g.row_count for g in grps)
+            if cf in cf_to_disp:
+                canon_d = cf_to_disp[cf]
+                per_set_all[canon_d] = per_set_all.get(canon_d, 0) + cnt
+            else:
+                cf_to_disp[cf] = disp
+                per_set_all[disp] = cnt
         elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
         return {
             "ok": True,
@@ -1490,7 +1564,8 @@ def preview_scope_filter_counts(
         }
 
     rules_map = _compile_rules_map(norm_rules)
-    per_set_counts: dict[str, int] = {r["set"]: 0 for r in norm_rules}
+    per_set_counts: dict[str, int] = {}
+    cf_rule_to_disp: dict[str, str] = {}
     scoped_rows = 0
 
     for sk, rule in rules_map.items():
@@ -1498,7 +1573,14 @@ def preview_scope_filter_counts(
         for grp in idx_obj.groups_by_set_key.get(sk, []):
             if _match_group_against_rule(grp, rule):
                 set_cnt += grp.row_count
-        per_set_counts[rule.set_name] = set_cnt
+        disp_nm = idx_obj.set_display_by_key.get(sk) or rule.set_name
+        cf_nm = disp_nm.strip().casefold()
+        if cf_nm in cf_rule_to_disp:
+            target_nm = cf_rule_to_disp[cf_nm]
+            per_set_counts[target_nm] = per_set_counts.get(target_nm, 0) + set_cnt
+        else:
+            cf_rule_to_disp[cf_nm] = disp_nm
+            per_set_counts[disp_nm] = set_cnt
         scoped_rows += set_cnt
 
     elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)

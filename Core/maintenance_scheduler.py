@@ -73,6 +73,14 @@ TASK_DEFINITIONS: dict[str, dict[str, Any]] = {
         "default_cron_or_interval": "daily",
         "default_time_of_day": "04:00",
     },
+    "refresh_pack_odds": {
+        "task_id": "refresh_pack_odds",
+        "label": "Refresh Pack Odds & Card Counts",
+        "description": "Recomputes derived pack print runs, subset rarity ranks, and Set_Pack_Odds.json / Set_Pack_Odds.csv summaries.",
+        "default_enabled": False,
+        "default_cron_or_interval": "weekly",
+        "default_time_of_day": "04:30",
+    },
 }
 
 _VALID_INTERVALS = {"daily", "weekly", "hourly", "every_6h", "every_12h"}
@@ -85,6 +93,7 @@ _TASK_ICONS: dict[str, str] = {
     "master_checklist_rollup": "📋",
     "learned_set_priors_refresh": "🎯",
     "housekeeping_hygiene": "🧹",
+    "refresh_pack_odds": "🎲",
 }
 
 # ==============================================================================
@@ -748,6 +757,15 @@ def _default_task_runner(
     if task_id == "housekeeping_hygiene":
         res = _run_housekeeping_hygiene(log_cb=log_cb)
         return bool(res.get("ok")), str(res.get("message") or "Housekeeping complete.")
+
+    if task_id == "refresh_pack_odds":
+        from Core.pack_odds_engine import refresh_all_pack_odds
+
+        _emit("Refreshing Set_Pack_Odds.json & Set_Pack_Odds.csv...")
+        res = refresh_all_pack_odds(fetch_online=False)
+        msg = str(res.get("message") or "Refreshed pack odds & card counts.")
+        _emit(msg)
+        return bool(res.get("success", True)), msg
 
     raise ValueError(f"Unknown maintenance task_id: {task_id}")
 

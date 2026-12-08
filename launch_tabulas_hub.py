@@ -2022,17 +2022,27 @@ def _expand_sku_tokens(raw_skus: list[str]) -> list[str]:
 def _get_cached_checklist_df_and_mtime(set_name: str = "") -> tuple[Any, Optional[int]]:
     """Returns `(df, mtime_ns)` from the mtime-validated checklist cache."""
     import pandas as pd
-    from Core.config import CHECKLIST_COLUMNS, CHECKLIST_PATH, SET_CHECKLISTS_DIR, sanitize_filename_part
+    from Core.checklist_cleaner import build_canonical_set_name_lookup, normalize_set_name_casing
+    from Core.config import CHECKLIST_COLUMNS, CHECKLIST_PATH, MASTER_DIRECTORY_CSV_FILE, SET_CHECKLISTS_DIR, sanitize_filename_part
     from Core.database import normalize_set_name
 
-    set_name = normalize_set_name(set_name)
+    canon_lkp = build_canonical_set_name_lookup(
+        set_checklists_dir=SET_CHECKLISTS_DIR,
+        directory_csv=MASTER_DIRECTORY_CSV_FILE,
+    )
+    set_name = normalize_set_name_casing(normalize_set_name(set_name), canonical_lookup=canon_lkp)
 
     def _ensure_cols(df_in):
         for col in CHECKLIST_COLUMNS:
             if col not in df_in.columns:
                 df_in[col] = ""
         if not df_in.empty and "Set" in df_in.columns:
-            df_in["Set"] = df_in["Set"].map(normalize_set_name)
+            uniq_raw = df_in["Set"].unique().tolist()
+            val_map = {
+                raw_v: normalize_set_name_casing(normalize_set_name(raw_v), canonical_lookup=canon_lkp)
+                for raw_v in uniq_raw
+            }
+            df_in["Set"] = df_in["Set"].map(val_map)
         return df_in
 
     with _MEM_CACHE_LOCK:
@@ -2062,7 +2072,12 @@ def _get_cached_checklist_df_and_mtime(set_name: str = "") -> tuple[Any, Optiona
             or _CHK_MASTER_CACHE.get("path") != str(CHECKLIST_PATH)
         ):
             df_m = _ensure_cols(pd.read_csv(CHECKLIST_PATH, dtype=str, keep_default_na=False))
-            k_sets = sorted([s for s in df_m["Set"].dropna().unique().tolist() if str(s).strip()])
+            k_sets_cf: dict[str, str] = {}
+            for raw_s in df_m["Set"].dropna().unique().tolist():
+                s_clean = normalize_set_name_casing(str(raw_s), canonical_lookup=canon_lkp)
+                if s_clean:
+                    k_sets_cf.setdefault(s_clean.strip().casefold(), s_clean)
+            k_sets = sorted(k_sets_cf.values(), key=lambda x: x.casefold())
             k_yrs = set()
             for s_v in k_sets:
                 m_yr = re.search(r"\b((?:19|20)\d{2}(?:-\d{2})?)\b", str(s_v))
@@ -2076,11 +2091,11 @@ def _get_cached_checklist_df_and_mtime(set_name: str = "") -> tuple[Any, Optiona
 
         master_df = _CHK_MASTER_CACHE["df"]
         if set_name:
-            slice_key = f"__master_slice__::{set_name}"
+            slice_key = f"__master_slice__::{set_name.strip().casefold()}"
             cached_slice = _CHK_SET_CACHE.get(slice_key)
             if cached_slice is not None and cached_slice[0] == mt_master_ns:
                 return cached_slice[1], mt_master_ns
-            df_slice = master_df[master_df["Set"] == set_name]
+            df_slice = master_df[master_df["Set"].astype(str).str.strip().str.casefold() == set_name.strip().casefold()]
             _CHK_SET_CACHE[slice_key] = (mt_master_ns, df_slice)
             return df_slice, mt_master_ns
         return master_df, mt_master_ns
@@ -4034,11 +4049,17 @@ def _load_tracked_sets_list() -> list[dict]:
     return sort_sets_by_release_date(items, date_key="Release_Date", name_key="Display_Name")
 
 
-def _save_tracked_sets_list(items: list[dict]) -> dict:
+def _save_tracked_sets_list(
+    items: list[dict],
+    *,
+    allow_shrink: bool = False,
+    deleted_urls: Optional[list[str]] = None,
+) -> dict:
     from Core.config import normalize_brand_name
     from Core.scraper_engine import is_pre_release_set, normalize_release_date, save_all_tracked_sets
     from Core.tcdb_directory import deduplicate_tracked_sets
 
+    del_urls_clean = [str(u).strip() for u in (deleted_urls or []) if str(u or "").strip()]
     valid_items = [
         r for r in (items or [])
         if isinstance(r, dict)
@@ -4066,17 +4087,24 @@ def _save_tracked_sets_list(items: list[dict]) -> dict:
             "release_date": rel_iso,
             "release_status": "Pre-Release" if is_pre_release_set(rel_iso, is_unreleased_flag=rel_unrel) else "",
         }
-    save_all_tracked_sets(new_dict)
+    replace_flag = bool(allow_shrink) or not (del_urls_clean and not new_dict)
+    saved_map = save_all_tracked_sets(
+        new_dict,
+        allow_shrink=bool(allow_shrink),
+        deleted_urls=del_urls_clean or None,
+        replace_existing=replace_flag,
+    )
     with _MEM_CACHE_LOCK:
         _DIR_MEM_CACHE["mtime"] = -1.0
     removed_count = len(removed_rows)
+    saved_n = len(saved_map)
     msg = (
-        f"Saved {len(new_dict)} set(s); skipped {removed_count} duplicate SID/set row(s)."
+        f"Saved {saved_n} set(s); skipped {removed_count} duplicate SID/set row(s)."
         if removed_count > 0
-        else f"Saved {len(new_dict)} set(s) to tracked_sets.json."
+        else f"Saved {saved_n} set(s) to tracked_sets.json."
     )
     return {
-        "saved_count": len(new_dict),
+        "saved_count": saved_n,
         "removed_duplicates": removed_count,
         "skipped_duplicates": removed_count,
         "stats": stats,
@@ -6206,6 +6234,11 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
 
         if route == "/api/config/tracked-sets":
             self._send_json(_load_tracked_sets_list())
+            return
+
+        if route == "/api/tracked-sets/health":
+            from Core.scraper_engine import get_tracked_sets_health
+            self._send_json(get_tracked_sets_health(), no_cache=True)
             return
 
         if route == "/api/notifications":
@@ -9723,14 +9756,79 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
             })
             return
 
-        if route == "/api/config/tracked-sets" and isinstance(payload, list):
-            save_res = _save_tracked_sets_list(payload)
+        if route == "/api/config/tracked-sets" and isinstance(payload, (list, dict)):
+            from Core.scraper_engine import TrackedSetsBulkShrinkError, load_tracked_sets_meta
+
+            if isinstance(payload, list):
+                items_in = payload
+                allow_shrink_flag = False
+                deleted_urls_in: list[str] = []
+            else:
+                raw_items = payload.get("items")
+                if raw_items is None:
+                    raw_items = payload.get("trackedSets")
+                items_in = raw_items if isinstance(raw_items, list) else []
+                allow_shrink_flag = bool(payload.get("allow_shrink") or payload.get("allowShrink") or False)
+                raw_del = payload.get("deleted_urls") or payload.get("deletedUrls") or []
+                deleted_urls_in = list(raw_del) if isinstance(raw_del, list) else []
+                if raw_items is None and not deleted_urls_in:
+                    self._send_json({"success": False, "error": "Expected list or {items: [...], allow_shrink, deleted_urls}."}, status=400)
+                    return
+
+            try:
+                save_res = _save_tracked_sets_list(
+                    items_in,
+                    allow_shrink=allow_shrink_flag,
+                    deleted_urls=deleted_urls_in,
+                )
+            except TrackedSetsBulkShrinkError as exc:
+                self._send_json(
+                    {
+                        "success": False,
+                        "code": "BULK_SHRINK_BLOCKED",
+                        "error": str(exc),
+                        "existingCount": exc.existing_count,
+                        "proposedCount": exc.proposed_count,
+                    },
+                    status=409,
+                )
+                return
+            except ValueError as exc:
+                ex_cnt = len(load_tracked_sets_meta(prioritize=False))
+                self._send_json(
+                    {
+                        "success": False,
+                        "code": "BULK_SHRINK_BLOCKED",
+                        "error": str(exc),
+                        "existingCount": ex_cnt,
+                        "proposedCount": len(items_in),
+                    },
+                    status=409,
+                )
+                return
+
             self._send_json({
                 "success": True,
                 "trackedSets": _load_tracked_sets_list(),
                 "removedDuplicates": save_res.get("removed_duplicates", 0),
                 "skippedDuplicates": save_res.get("skipped_duplicates", 0),
                 "message": save_res.get("message", ""),
+            })
+            return
+
+        if route == "/api/tracked-sets/recover":
+            from Core.scraper_engine import recover_tracked_sets_from_checkpoints
+            rec_res = recover_tracked_sets_from_checkpoints()
+            with _MEM_CACHE_LOCK:
+                _DIR_MEM_CACHE["mtime"] = -1.0
+            self._send_json({
+                "success": True,
+                "recoveredCount": rec_res.get("recovered_count", 0),
+                "existingCount": rec_res.get("existing_count", 0),
+                "totalCount": rec_res.get("total_count", 0),
+                "unresolved": rec_res.get("unresolved", []),
+                "message": rec_res.get("message", ""),
+                "trackedSets": _load_tracked_sets_list(),
             })
             return
 
@@ -11364,6 +11462,84 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                 self._send_json({"success": False, "error": str(exc)}, status=400)
                 return
 
+        if route == "/api/devtools/refresh-pack-odds":
+            from Core.pack_odds_engine import refresh_all_pack_odds
+            p_dict = payload if isinstance(payload, dict) else {}
+            fetch_online_flag = bool(p_dict.get("fetch_online") or p_dict.get("fetchOnline") or False)
+            set_names_arg = p_dict.get("set_names") or p_dict.get("setNames")
+            res = refresh_all_pack_odds(
+                set_names=set_names_arg if isinstance(set_names_arg, list) else None,
+                fetch_online=fetch_online_flag,
+            )
+            self._send_json({
+                "success": bool(res.get("success", True)),
+                "setsProcessed": int(res.get("setsProcessed", 0)),
+                "subsetsRanked": int(res.get("subsetsRanked", 0)),
+                "updatedAt": str(res.get("updatedAt") or ""),
+                "message": str(res.get("message") or ""),
+            })
+            return
+
+        if route == "/api/pack-odds/upload" and isinstance(payload, dict):
+            import base64 as _b64
+            from Core.pack_odds_engine import ingest_uploaded_pdf
+
+            mp_files = payload.get("_multipart_files") if isinstance(payload.get("_multipart_files"), dict) else {}
+            mp_entry = None
+            for cand_k in ("file", "pdf", "document", "upload"):
+                if isinstance(mp_files.get(cand_k), dict):
+                    mp_entry = mp_files[cand_k]
+                    break
+            if mp_entry is None and mp_files:
+                first_v = next(iter(mp_files.values()), None)
+                if isinstance(first_v, dict):
+                    mp_entry = first_v
+
+            pdf_bytes: Optional[bytes] = None
+            filename = str(payload.get("filename") or payload.get("fileName") or "").strip()
+            if isinstance(mp_entry, dict) and mp_entry.get("bytes"):
+                pdf_bytes = bytes(mp_entry["bytes"])
+                if not filename:
+                    filename = str(mp_entry.get("filename") or "").strip()
+            else:
+                b64_raw = str(
+                    payload.get("content_base64")
+                    or payload.get("contentBase64")
+                    or payload.get("pdf_base64")
+                    or payload.get("pdfBase64")
+                    or ""
+                ).strip()
+                if b64_raw:
+                    if "," in b64_raw and b64_raw.lower().startswith("data:"):
+                        b64_raw = b64_raw.split(",", 1)[1]
+                    try:
+                        pdf_bytes = _b64.b64decode(b64_raw)
+                    except Exception as exc:
+                        self._send_json({"success": False, "error": f"Invalid base64 payload: {exc}"}, status=400)
+                        return
+
+            if not pdf_bytes:
+                self._send_json({"success": False, "error": "Missing PDF file or content_base64."}, status=400)
+                return
+
+            set_name_arg = str(payload.get("set_name") or payload.get("setName") or "").strip()
+            source_type_arg = str(payload.get("source_type") or payload.get("sourceType") or "auto").strip()
+            res = ingest_uploaded_pdf(
+                pdf_bytes,
+                filename=filename,
+                set_name=set_name_arg,
+                source_type=source_type_arg,
+            )
+            self._send_json({
+                "success": bool(res.get("success", True)),
+                "setName": str(res.get("set_name") or set_name_arg),
+                "sourceType": str(res.get("source_type") or source_type_arg),
+                "subsetsUpdated": int(res.get("subsets_updated", 0)),
+                "sample": list(res.get("sample") or []),
+                "message": str(res.get("message") or ""),
+            })
+            return
+
         if route == "/api/devtools/action" and isinstance(payload, dict):
             import ast
             from Core.undo_memory_routes import _create_dev_tool_logger
@@ -11404,6 +11580,7 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                         "Core/market_engine.py",
                         "Core/sales_engine.py",
                         "Core/bookkeeping_assets.py",
+                        "Core/pack_odds_engine.py",
                         "cli.py",
                         "launch_tabulas_hub.py",
                         "updater.py",

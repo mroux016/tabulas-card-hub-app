@@ -12,7 +12,7 @@ import threading
 import time
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Callable, Optional, Sequence
+from typing import Any, Callable, Mapping, Optional, Sequence
 from urllib.parse import quote as _url_quote
 
 from Core.config import (
@@ -38,7 +38,20 @@ from Core.database import (
     resolve_manual_override_subset,
     resolve_template_reference_paths,
 )
-from Core.scope_filters import decompose_checklist_subset_and_parallel
+from Core.parallel_inference import (
+    _extract_print_run_int_from_text,
+    classify_subset_size_family,
+    classify_subset_taxonomy,
+    get_subset_pack_odds_info,
+    infer_known_insert_roots_from_subsets,
+)
+from Core.scope_filters import (
+    _AUTO_ATTR_RE,
+    _AUTO_SUBSET_RE,
+    _RELIC_ATTR_RE,
+    _RELIC_SUBSET_RE,
+    decompose_checklist_subset_and_parallel,
+)
 
 HYDRATE_META_KEYS: tuple[str, ...] = (
     "is_fb_swapped",
@@ -72,6 +85,12 @@ HYDRATE_META_KEYS: tuple[str, ...] = (
     "pre_cluster_id",
     "stack_discrepancy",
     "stack_discrepancy_score",
+    # v0.29.0-beta.11 Taxonomy & Guided Review
+    "subset_family",
+    "subset_tier",
+    "quick_base_target",
+    "quick_base_label",
+    "detected_attributes",
 )
 
 PARKED_UNKNOWNS_BATCH_NAME: str = "_Parked_Unknowns"
@@ -303,8 +322,10 @@ def _fast_lookup_card_details(
         tms_c = set_chk_df["Team"].tolist() if "Team" in set_chk_df.columns else []
         prs_c = set_chk_df["Print Run"].tolist() if "Print Run" in set_chk_df.columns else []
         attrs_c = set_chk_df["Attributes"].tolist() if "Attributes" in set_chk_df.columns else []
-        for s_v, cn_v, sub_v, par_v, p_v, t_v, pr_v, a_v in zip(
-            sets_c, cns_c, subs_c, pars_c, plrs_c, tms_c, prs_c, attrs_c
+        fams_c = set_chk_df["Subset_Family"].tolist() if "Subset_Family" in set_chk_df.columns else [""] * len(sets_c)
+        tiers_c = set_chk_df["Subset_Tier"].tolist() if "Subset_Tier" in set_chk_df.columns else [""] * len(sets_c)
+        for s_v, cn_v, sub_v, par_v, p_v, t_v, pr_v, a_v, fam_v, tier_v in zip(
+            sets_c, cns_c, subs_c, pars_c, plrs_c, tms_c, prs_c, attrs_c, fams_c, tiers_c
         ):
             if str(s_v or "").strip() != clean_set and normalize_set_name(s_v) != clean_set:
                 continue
@@ -316,6 +337,8 @@ def _fast_lookup_card_details(
                 eff_sub = _effective_subset_name(sub_s, par_s, r_sub, is_b)
             else:
                 eff_sub = sub_s
+            fam_s = str(fam_v or "").strip()
+            tier_s = str(tier_v or "").strip()
             row_d = {
                 "card_number": cn_s,
                 "subset": eff_sub,
@@ -324,6 +347,8 @@ def _fast_lookup_card_details(
                 "team": str(t_v or "").strip(),
                 "print_run": format_print_run(pr_v or ""),
                 "attributes": str(a_v or "").strip(),
+                "subset_family": fam_s,
+                "subset_tier": tier_s,
             }
             built.setdefault(cn_s.lower(), []).append(row_d)
             nk = norm(cn_s)
@@ -368,6 +393,22 @@ def _fast_lookup_card_details(
         if sub_match is not None:
             chosen = sub_match
 
+    chosen_sub_s = str(chosen.get("subset") or "Base")
+    chosen_fam = str(chosen.get("subset_family") or "").strip()
+    chosen_tier_s = str(chosen.get("subset_tier") or "").strip()
+    if not chosen_fam or chosen_tier_s not in {"0", "1", "2", "3", "4"}:
+        tax_c = classify_subset_taxonomy(
+            chosen_sub_s,
+            set_name=clean_set,
+            print_run=chosen.get("print_run", ""),
+            card_numbers=[chosen.get("card_number") or clean_cnum],
+            known_insert_roots=infer_known_insert_roots_from_subsets(avail_subs, set_name=clean_set) or None,
+        )
+        chosen_fam = str(tax_c["subset_family"])
+        chosen_tier_i = int(tax_c["subset_tier"])
+    else:
+        chosen_tier_i = int(chosen_tier_s)
+
     return {
         "card_number": chosen["card_number"] or clean_cnum,
         "player": chosen["player"] or (player_hint.strip() if player_hint else "Unknown Player"),
@@ -375,6 +416,8 @@ def _fast_lookup_card_details(
         "print_run": chosen["print_run"],
         "attributes": chosen["attributes"],
         "available_subsets": avail_subs,
+        "subset_family": chosen_fam,
+        "subset_tier": chosen_tier_i,
     }
 
 
@@ -938,6 +981,22 @@ def _fast_deferred_batch_update_inner(
             if "Print Run" in fieldnames:
                 row["Print Run"] = pr_final
             row["Attributes"] = attr_final
+            try:
+                _upd_tax = classify_subset_taxonomy(
+                    final_sub,
+                    set_name=set_name,
+                    print_run=pr_final,
+                    card_numbers=[cnum_final] if cnum_final else None,
+                    known_insert_roots=infer_known_insert_roots_from_subsets(valid_subsets, set_name=set_name) or None,
+                )
+                m_entry["subset_family"] = str(_upd_tax["subset_family"])
+                m_entry["subset_tier"] = int(_upd_tax["subset_tier"])
+                if "Subset_Family" in fieldnames:
+                    row["Subset_Family"] = str(_upd_tax["subset_family"])
+                if "Subset_Tier" in fieldnames:
+                    row["Subset_Tier"] = str(int(_upd_tax["subset_tier"]))
+            except Exception:
+                pass
 
             for oc in override_cols:
                 if oc != "Manual_Override":
@@ -3019,6 +3078,8 @@ def _build_set_checklist_ram_index(set_df, set_name: str = "") -> dict[str, Any]
     card_ids_col = set_df["Card_ID"].tolist() if "Card_ID" in set_df.columns else [""] * n_rows
     furls_col = set_df["Front_URL"].tolist() if "Front_URL" in set_df.columns else [""] * n_rows
     burls_col = set_df["Back_URL"].tolist() if "Back_URL" in set_df.columns else [""] * n_rows
+    fams_col = set_df["Subset_Family"].tolist() if "Subset_Family" in set_df.columns else [""] * n_rows
+    tiers_col = set_df["Subset_Tier"].tolist() if "Subset_Tier" in set_df.columns else [""] * n_rows
 
     grouped: dict[tuple[str, str, str, str], dict[str, Any]] = {}
     decomp_cache: dict[tuple[str, str], tuple[str, str, bool, str]] = {}
@@ -3028,10 +3089,11 @@ def _build_set_checklist_ram_index(set_df, set_name: str = "") -> dict[str, Any]
     has_row_by_key: set[tuple[str, str]] = set()
     row_by_cid: dict[str, dict[str, str]] = {}
     cids_by_subset: dict[str, list[dict[str, str]]] = {}
+    ram_tax_memo: dict[tuple[str, str, str], tuple[str, str]] = {}
 
-    for row_set_v, cn_v, plr_v, sub_v, par_v, pr_v, tm_v, attr_v, cid_v, tid_v, card_id_v, furl_v, burl_v in zip(
+    for row_set_v, cn_v, plr_v, sub_v, par_v, pr_v, tm_v, attr_v, cid_v, tid_v, card_id_v, furl_v, burl_v, fam_v, tier_v in zip(
         sets_col, cns_col, plrs_col, subs_col, pars_col, prs_col, teams_col, attrs_col, cids_col,
-        tcdb_ids_col, card_ids_col, furls_col, burls_col
+        tcdb_ids_col, card_ids_col, furls_col, burls_col, fams_col, tiers_col
     ):
         row_set_s = normalize_set_name(str(row_set_v or set_name or ""))
         cn = str(cn_v or "").strip().lstrip("#")
@@ -3060,6 +3122,22 @@ def _build_set_checklist_ram_index(set_df, set_name: str = "") -> dict[str, Any]
         cn_norm = norm(cn)
         sub_ck = canonical_subset_key(eff_sub, row_set_s or set_name)
         raw_sub_ck = canonical_subset_key(sub_s, row_set_s or set_name)
+        fam_s = str(fam_v or "").strip()
+        tier_s = str(tier_v or "").strip()
+        if not fam_s or tier_s not in {"0", "1", "2", "3", "4"}:
+            tmk = (sub_s, par_s, pr_str)
+            cached_t = ram_tax_memo.get(tmk)
+            if cached_t is None:
+                t_res = classify_subset_taxonomy(
+                    sub_s,
+                    set_name=row_set_s or set_name,
+                    parallel_name=par_s,
+                    print_run=pr_str,
+                    known_insert_roots=known_roots,
+                )
+                cached_t = (str(t_res["subset_family"]), str(int(t_res["subset_tier"])))
+                ram_tax_memo[tmk] = cached_t
+            fam_s, tier_s = cached_t
         if cn_norm:
             exact_rows_by_cn.setdefault(cn_norm, []).append({
                 "set": row_set_s,
@@ -3074,6 +3152,8 @@ def _build_set_checklist_ram_index(set_df, set_name: str = "") -> dict[str, Any]
                 "print_run": pr_str,
                 "attributes": attr_s,
                 "tcdb_cid": cid_norm,
+                "subset_family": fam_s,
+                "subset_tier": tier_s,
             })
             has_row_by_key.add((cn_norm, sub_ck))
             has_row_by_key.add((cn_norm, raw_sub_ck))
@@ -6070,6 +6150,10 @@ def _empty_set_checklist_cid_index(set_clean: str = "") -> dict[str, Any]:
         "cids_by_subset": {},
         "canon_to_display": {},
         "root_by_sub_cnum": {},
+        "subset_taxonomy": {},
+        "rows_by_cnum": {},
+        "base_cnums": set(),
+        "known_insert_roots": set(),
     }
 
 
@@ -6080,8 +6164,33 @@ def _build_cid_index_from_raw_rows(
     if not raw_rows:
         return _empty_set_checklist_cid_index(set_clean)
 
-    # First pass: collect plain non-parallel insert titles as known_roots
-    known_roots: set[str] = set()
+    # First pass: collect base card numbers and plain non-parallel insert titles as known_roots
+    base_cnums: set[str] = set()
+    sub_cnums_map: dict[str, set[str]] = {}
+    all_eff_subs: list[str] = []
+    for r in raw_rows:
+        sub_s = str(r.get("subset") or "Base").strip() or "Base"
+        par_s = str(r.get("parallel") or "").strip()
+        if par_s.lower() in ("none", "nan", "null", "n/a", "base", "base set"):
+            par_s = ""
+        cn = str(r.get("card_number") or "").strip().lstrip("#")
+        cn_norm = norm(cn)
+        if par_s:
+            r0, _, is_b0 = decompose_checklist_subset_and_parallel(sub_s, par_s)
+            eff0 = _effective_subset_name(sub_s, par_s, r0, is_b0)
+        else:
+            eff0 = sub_s
+        all_eff_subs.append(eff0)
+        if cn_norm:
+            if canonical_subset_key(eff0, set_clean) == "BASE":
+                base_cnums.add(cn_norm)
+            sub_cnums_map.setdefault(eff0, set()).add(cn_norm)
+
+    known_roots: set[str] = infer_known_insert_roots_from_subsets(
+        all_eff_subs,
+        set_name=set_clean,
+        has_base_overlap=bool(base_cnums),
+    )
     for r in raw_rows:
         sub_s = str(r.get("subset") or "Base").strip() or "Base"
         par_s = str(r.get("parallel") or "").strip()
@@ -6089,7 +6198,12 @@ def _build_cid_index_from_raw_rows(
         if sub_s.lower() not in ("base", "base set") and not par_s and not pr_s:
             r0, p0, is_b0 = decompose_checklist_subset_and_parallel(sub_s, "")
             if not is_b0 and not p0 and r0:
-                known_roots.add(r0)
+                if not any(
+                    r0.lower().startswith(kr.lower() + " ") or r0.lower().startswith(kr.lower() + "-")
+                    for kr in known_roots
+                    if kr != r0
+                ):
+                    known_roots.add(r0)
 
     subsets_order: list[str] = []
     subsets_seen: set[str] = set()
@@ -6101,7 +6215,10 @@ def _build_cid_index_from_raw_rows(
     cids_by_subset: dict[str, list[dict[str, str]]] = {}
     canon_to_display: dict[str, str] = {}
     root_by_sub_cnum: dict[tuple[str, str], str] = {}
+    subset_taxonomy: dict[str, dict[str, Any]] = {}
+    rows_by_cnum: dict[str, list[dict[str, Any]]] = {}
     decomp_cache: dict[tuple[str, str], tuple[str, str, bool, str]] = {}
+    tax_memo: dict[tuple[str, str, str, str, str], dict[str, Any]] = {}
 
     for r in raw_rows:
         row_set = normalize_set_name(str(r.get("set") or set_clean)) or set_clean
@@ -6109,8 +6226,12 @@ def _build_cid_index_from_raw_rows(
         cn_norm = norm(cn)
         sub_s = str(r.get("subset") or "Base").strip() or "Base"
         par_s = str(r.get("parallel") or "").strip()
+        pr_s = format_print_run(r.get("print_run") or "")
+        attr_s = str(r.get("attributes") or "").strip()
         plr = str(r.get("player") or "").strip()
         cid_norm = clean_valid_tcdb_cid(r.get("cid") or "")
+        raw_fam = str(r.get("subset_family") or "").strip()
+        raw_tier_s = str(r.get("subset_tier") or "").strip()
 
         dk = (sub_s, par_s)
         cached_d = decomp_cache.get(dk)
@@ -6123,6 +6244,40 @@ def _build_cid_index_from_raw_rows(
             cached_d = (r_sub, eff_sub, is_base, root_key)
             decomp_cache[dk] = cached_d
         _r_sub, eff_sub, _is_base, root_key = cached_d
+
+        if raw_fam and raw_tier_s in {"0", "1", "2", "3", "4"}:
+            sub_fam = raw_fam
+            sub_tier = int(raw_tier_s)
+        else:
+            tmk = (sub_s, par_s, pr_s, raw_fam, raw_tier_s)
+            t_res = tax_memo.get(tmk)
+            if t_res is None:
+                t_res = classify_subset_taxonomy(
+                    sub_s,
+                    set_name=row_set,
+                    parallel_name=par_s,
+                    print_run=pr_s,
+                    card_numbers=sub_cnums_map.get(eff_sub) or ([cn] if cn else None),
+                    base_card_numbers=base_cnums,
+                    known_insert_roots=known_roots,
+                    insert_root_cnums=sub_cnums_map,
+                )
+                tax_memo[tmk] = t_res
+            sub_fam = str(t_res["subset_family"])
+            sub_tier = int(t_res["subset_tier"])
+
+        if eff_sub and eff_sub not in subset_taxonomy:
+            subset_taxonomy[eff_sub] = {
+                "subset_family": sub_fam,
+                "subset_tier": sub_tier,
+                "print_run": pr_s,
+                "attributes": attr_s,
+            }
+        elif eff_sub in subset_taxonomy:
+            if pr_s and not subset_taxonomy[eff_sub].get("print_run"):
+                subset_taxonomy[eff_sub]["print_run"] = pr_s
+            if attr_s and not subset_taxonomy[eff_sub].get("attributes"):
+                subset_taxonomy[eff_sub]["attributes"] = attr_s
 
         eff_canon = canonical_subset_key(eff_sub, row_set)
         raw_canon = canonical_subset_key(sub_s, row_set)
@@ -6140,10 +6295,22 @@ def _build_cid_index_from_raw_rows(
             if eff_sub not in cn_seen:
                 cn_seen.add(eff_sub)
                 subsets_by_cnum.setdefault(cn_norm, []).append(eff_sub)
+            rows_by_cnum.setdefault(cn_norm, []).append(
+                {
+                    "subset": eff_sub,
+                    "raw_subset": sub_s,
+                    "card_number": cn,
+                    "player": plr,
+                    "print_run": pr_s,
+                    "attributes": attr_s,
+                    "subset_family": sub_fam,
+                    "subset_tier": sub_tier,
+                }
+            )
             has_row_sub_cnum.add((eff_canon, cn_norm))
             has_row_sub_cnum.add((raw_canon, cn_norm))
-            root_by_sub_cnum.setdefault((eff_canon, cn_norm), root_key)
-            root_by_sub_cnum.setdefault((raw_canon, cn_norm), root_key)
+            root_by_sub_cnum.setdefault((eff_canon, cn_norm), sub_fam or root_key)
+            root_by_sub_cnum.setdefault((raw_canon, cn_norm), sub_fam or root_key)
             if cid_norm:
                 cid_by_sub_cnum.setdefault((eff_canon, cn_norm), cid_norm)
                 cid_by_sub_cnum.setdefault((raw_canon, cn_norm), cid_norm)
@@ -6155,7 +6322,9 @@ def _build_cid_index_from_raw_rows(
                     "card_number": cn,
                     "cnum_norm": cn_norm,
                     "player": plr,
-                    "root_key": root_key,
+                    "root_key": sub_fam or root_key,
+                    "subset_family": sub_fam,
+                    "subset_tier": str(sub_tier),
                     "cid": cid_norm,
                 }
                 row_by_cid.setdefault(cid_norm, rec)
@@ -6174,6 +6343,10 @@ def _build_cid_index_from_raw_rows(
         "cids_by_subset": cids_by_subset,
         "canon_to_display": canon_to_display,
         "root_by_sub_cnum": root_by_sub_cnum,
+        "subset_taxonomy": subset_taxonomy,
+        "rows_by_cnum": rows_by_cnum,
+        "base_cnums": base_cnums,
+        "known_insert_roots": known_roots,
     }
 
 
@@ -6248,6 +6421,9 @@ def get_set_checklist_cid_index(
                                 "subset": str(row.get("Subset") or row.get("Subset_Parallel") or "Base"),
                                 "parallel": str(row.get("Parallel") or ""),
                                 "print_run": str(row.get("Print Run") or row.get("Print_Run") or ""),
+                                "attributes": str(row.get("Attributes") or ""),
+                                "subset_family": str(row.get("Subset_Family") or ""),
+                                "subset_tier": str(row.get("Subset_Tier") or ""),
                                 "card_number": cn_v,
                                 "player": str(row.get("Player") or ""),
                                 "cid": extract_checklist_row_cid(row),
@@ -6334,6 +6510,9 @@ def get_set_checklist_cid_index(
                                 "subset": str(row.get("Subset") or row.get("Subset_Parallel") or "Base"),
                                 "parallel": str(row.get("Parallel") or ""),
                                 "print_run": str(row.get("Print Run") or row.get("Print_Run") or ""),
+                                "attributes": str(row.get("Attributes") or ""),
+                                "subset_family": str(row.get("Subset_Family") or ""),
+                                "subset_tier": str(row.get("Subset_Tier") or ""),
                                 "card_number": cn_v,
                                 "player": str(row.get("Player") or ""),
                                 "cid": extract_checklist_row_cid(row),
@@ -7168,6 +7347,512 @@ def resolve_card_parallels_map(
     }
 
 
+_SN_SERIAL_CUE_RE = re.compile(
+    r"(?:SN_Match|SN_OpposesBase|(?<![A-Za-z0-9])SN(?![A-Za-z0-9])|#\s*/\s*\d{1,4}\b|\b\d{1,4}\s*/\s*\d{1,4}\b)",
+    re.IGNORECASE,
+)
+_SP_VAR_CUE_RE = re.compile(
+    r"(?<![A-Za-z0-9])(?:sp|ssp|var|short\s+print|super\s+short\s+print|variation|"
+    r"image\s+variation|photo\s+variation|design\s+variation|back\s+variation|"
+    r"golden\s+mirror|true\s+photo|brooklyn\s+back|a\s*&\s*g\s+back|no\s+number)(?![A-Za-z0-9])",
+    re.IGNORECASE,
+)
+_MINI_CUE_RE = re.compile(
+    r"(?<![A-Za-z0-9])(?:mini|minis|a\s*&\s*g\s+back|brooklyn\s+back|no\s+number|t206|topps\s+206)(?![A-Za-z0-9])",
+    re.IGNORECASE,
+)
+
+
+def _compute_subset_attributes(
+    subset_name: str,
+    *,
+    set_name: str = "",
+    attributes: str = "",
+    print_run: Any = "",
+    est_print_run: Optional[int] = None,
+) -> dict[str, bool]:
+    sub_s = str(subset_name or "").strip()
+    attr_s = str(attributes or "").strip()
+    pr_fmt = format_print_run(print_run or "")
+    combined = f"{sub_s} {attr_s}".strip()
+    has_auto = bool(_AUTO_ATTR_RE.search(attr_s) or _AUTO_SUBSET_RE.search(sub_s))
+    has_relic = bool(_RELIC_ATTR_RE.search(attr_s) or _RELIC_SUBSET_RE.search(sub_s))
+    has_sn = bool(
+        pr_fmt
+        or (est_print_run is not None and int(est_print_run) >= 1)
+        or _extract_print_run_int_from_text("", sub_s) is not None
+        or _SN_SERIAL_CUE_RE.search(attr_s)
+    )
+    has_mini = bool(
+        classify_subset_size_family(sub_s, set_name) == "mini"
+        or _MINI_CUE_RE.search(combined)
+    )
+    has_sp_var = bool(_SP_VAR_CUE_RE.search(combined))
+    return {
+        "auto": has_auto,
+        "relic": has_relic,
+        "sn": has_sn,
+        "mini": has_mini,
+        "sp_var": has_sp_var,
+    }
+
+
+def _normalize_subset_rows_input(
+    subset_rows: Optional[Sequence[Mapping[str, Any]]],
+    checklist_df: Any = None,
+    set_clean: str = "",
+) -> list[dict[str, Any]]:
+    rows_out: list[dict[str, Any]] = []
+    raw_seq: list[Mapping[str, Any]] = []
+    if subset_rows is not None:
+        raw_seq = [r for r in subset_rows if isinstance(r, Mapping)]
+    elif checklist_df is not None and not getattr(checklist_df, "empty", True):
+        try:
+            df_work = checklist_df
+            if set_clean and "Set" in df_work.columns:
+                df_work = df_work[df_work["Set"].map(normalize_set_name) == set_clean]
+            raw_seq = df_work.to_dict(orient="records")
+        except Exception:
+            raw_seq = []
+
+    for r in raw_seq:
+        sub_nm = str(r.get("subset_name") or r.get("Subset") or r.get("subset") or r.get("Subset_Parallel") or "Base").strip() or "Base"
+        par_nm = str(r.get("Parallel") or r.get("parallel") or "").strip()
+        if par_nm.lower() in ("none", "nan", "null", "n/a", "base", "base set"):
+            par_nm = ""
+        if par_nm:
+            if canonical_subset_key(sub_nm, set_clean) == "BASE":
+                sub_nm = par_nm
+            else:
+                sub_nm = f"{sub_nm} - {par_nm}"
+        cn_v = str(r.get("Card Number") or r.get("Card_Number") or r.get("card_number") or "").strip().lstrip("#")
+        fam_v = str(r.get("Subset_Family") or r.get("subset_family") or "").strip()
+        tier_raw = r.get("Subset_Tier") if "Subset_Tier" in r else r.get("subset_tier")
+        tier_v: Optional[int] = None
+        if tier_raw is not None and str(tier_raw).strip() in {"0", "1", "2", "3", "4"}:
+            tier_v = int(str(tier_raw).strip())
+        rows_out.append({
+            "subset": sub_nm,
+            "card_number": cn_v,
+            "cnum_norm": norm(cn_v) if cn_v else "",
+            "print_run": format_print_run(r.get("Print Run") or r.get("Print_Run") or r.get("print_run") or ""),
+            "attributes": str(r.get("Attributes") or r.get("attributes") or "").strip(),
+            "subset_family": fam_v,
+            "subset_tier": tier_v,
+        })
+    return rows_out
+
+
+def resolve_quick_base(
+    set_name: str,
+    card_number: str,
+    current_subset: str,
+    *,
+    subset_rows: Optional[Sequence[Mapping[str, Any]]] = None,
+    cid_idx: Optional[dict[str, Any]] = None,
+    checklist_df: Any = None,
+    checklist_path: Optional[Path | str] = None,
+    set_checklists_dir: Optional[Path | str] = None,
+) -> dict[str, Any]:
+    """
+    Context-aware Quick "Base" resolution for Guided Review:
+      - If the card belongs to an Insert family (e.g. `Stars of the MLB Crackle Foil`, `#SMLB-14`),
+        resolves to that `Subset_Family` at Tier `3` (`Insert`) ->
+        `quick_base_target = "Stars of the MLB"`, `quick_base_label = "Base Insert"` (NEVER main-set `"Base"`).
+      - If the card belongs to main-set `Base` (Tier `0`..`2`), resolves to Tier `0` (`Base`) ->
+        `quick_base_target = "Base"`, `quick_base_label = "Base"`.
+    """
+    set_clean = normalize_set_name(str(set_name or "").strip())
+    cn_clean = str(card_number or "").strip().lstrip("#")
+    cn_norm = norm(cn_clean)
+    sub_clean = str(current_subset or "").strip() or "Base"
+
+    norm_rows = _normalize_subset_rows_input(subset_rows, checklist_df=checklist_df, set_clean=set_clean)
+    if not norm_rows and cid_idx is None and set_clean and set_clean != "Unknown Set":
+        cid_idx = get_set_checklist_cid_index(
+            set_clean, checklist_path=checklist_path, set_checklists_dir=set_checklists_dir
+        )
+
+    base_cnums: set[str] = set()
+    all_subs: list[str] = [sub_clean]
+    card_rows: list[dict[str, Any]] = []
+
+    if norm_rows:
+        for r in norm_rows:
+            all_subs.append(r["subset"])
+            if r["cnum_norm"] and (canonical_subset_key(r["subset"], set_clean) == "BASE" or r.get("subset_tier") == 0):
+                base_cnums.add(r["cnum_norm"])
+            if not cn_norm or not r["cnum_norm"] or r["cnum_norm"] == cn_norm:
+                card_rows.append(r)
+    elif isinstance(cid_idx, dict) and not cid_idx.get("empty"):
+        base_cnums = set(cid_idx.get("base_cnums") or set())
+        all_subs.extend(list(cid_idx.get("subsets") or []))
+        card_rows = list((cid_idx.get("rows_by_cnum") or {}).get(cn_norm) or [])
+
+    known_roots = infer_known_insert_roots_from_subsets(
+        all_subs, set_name=set_clean, has_base_overlap=bool(base_cnums)
+    )
+    if isinstance(cid_idx, dict) and cid_idx.get("known_insert_roots"):
+        known_roots = set(known_roots) | set(cid_idx["known_insert_roots"])
+
+    # Determine taxonomy of `current_subset` in card/set context
+    sub_canon = canonical_subset_key(sub_clean, set_clean)
+    matched_row = next(
+        (
+            r for r in card_rows
+            if str(r.get("subset") or "").strip().lower() == sub_clean.lower()
+            or canonical_subset_key(str(r.get("subset") or ""), set_clean) == sub_canon
+        ),
+        None,
+    )
+    if matched_row and matched_row.get("subset_family") and matched_row.get("subset_tier") is not None:
+        sub_family = str(matched_row["subset_family"])
+        sub_tier = int(matched_row["subset_tier"])
+    elif isinstance(cid_idx, dict) and sub_clean in (cid_idx.get("subset_taxonomy") or {}):
+        st_info = cid_idx["subset_taxonomy"][sub_clean]
+        sub_family = str(st_info["subset_family"])
+        sub_tier = int(st_info["subset_tier"])
+    else:
+        tax = classify_subset_taxonomy(
+            sub_clean,
+            set_name=set_clean,
+            card_numbers=[cn_clean] if cn_clean else None,
+            base_card_numbers=base_cnums,
+            known_insert_roots=known_roots,
+        )
+        sub_family = str(tax["subset_family"])
+        sub_tier = int(tax["subset_tier"])
+
+    # Resolve target at Tier 0 (Base) or Tier 3 (Base Insert)
+    if sub_family.strip().lower() == "base" or sub_tier in (0, 1, 2):
+        target_name = "Base"
+        for r in card_rows:
+            rt = r.get("subset_tier")
+            if rt is None:
+                rt = int(classify_subset_taxonomy(r["subset"], set_name=set_clean, base_card_numbers=base_cnums, known_insert_roots=known_roots)["subset_tier"])
+            if rt == 0:
+                target_name = str(r["subset"] or "Base")
+                break
+        return {
+            "quick_base_target": target_name,
+            "quick_base_label": "Base",
+            "subset_family": "Base",
+            "subset_tier": sub_tier,
+            "target_tier": 0,
+        }
+
+    # Insert family: resolve to Tier 3 Insert in same Subset_Family (NEVER main-set "Base")
+    target_insert = sub_family
+    fam_low = sub_family.strip().lower()
+    for pool in (card_rows, norm_rows):
+        found_tier3 = None
+        for r in pool:
+            rf = str(r.get("subset_family") or "").strip()
+            rt = r.get("subset_tier")
+            if not rf or rt is None:
+                c_tax = classify_subset_taxonomy(
+                    r["subset"],
+                    set_name=set_clean,
+                    card_numbers=[r["card_number"]] if r.get("card_number") else None,
+                    base_card_numbers=base_cnums,
+                    known_insert_roots=known_roots,
+                )
+                rf = str(c_tax["subset_family"])
+                rt = int(c_tax["subset_tier"])
+            if rt == 3 and rf.strip().lower() == fam_low:
+                found_tier3 = str(r["subset"])
+                break
+        if found_tier3:
+            target_insert = found_tier3
+            break
+
+    return {
+        "quick_base_target": target_insert,
+        "quick_base_label": "Base Insert",
+        "subset_family": sub_family,
+        "subset_tier": sub_tier,
+        "target_tier": 3,
+    }
+
+
+def extract_card_detected_attributes(
+    card: Mapping[str, Any],
+    m_entry: Optional[Mapping[str, Any]] = None,
+    *,
+    checklist_rows: Optional[Sequence[Mapping[str, Any]]] = None,
+    cid_idx: Optional[dict[str, Any]] = None,
+    set_name: str = "",
+    card_number: str = "",
+) -> dict[str, bool]:
+    """
+    Derives `{"auto": bool, "relic": bool, "sn": bool, "mini": bool, "sp_var": bool}` for a scanned
+    card from OCR/vision signals intersected/augmented with card-number checklist metadata.
+    """
+    me = m_entry if isinstance(m_entry, Mapping) else {}
+    eff_set = normalize_set_name(str(set_name or card.get("Set") or "").strip())
+    eff_cn = str(card_number or card.get("Card_Number") or card.get("Card Number") or "").strip().lstrip("#")
+    cn_norm = norm(eff_cn)
+    chosen_sub = str(card.get("Subset_Parallel") or card.get("Subset") or "").strip()
+
+    ocr_parts = [
+        str(card.get("OCR_Signals") or ""),
+        str(me.get("ocr_signals") or ""),
+        str(card.get("ocr_text") or ""),
+        str(me.get("front_ocr_text") or ""),
+        str(me.get("back_ocr_text") or ""),
+        str(card.get("Review_Reason") or ""),
+    ]
+    ocr_blob = " ".join(p for p in ocr_parts if p).strip()
+    attr_str = str(card.get("Attributes") or "").strip()
+    pr_str = format_print_run(card.get("Print_Run") or card.get("Print Run") or me.get("detected_serial_denom") or "")
+    card_size = str(card.get("Card_Size") or me.get("card_size") or "").strip().lower()
+
+    norm_rows = _normalize_subset_rows_input(checklist_rows, set_clean=eff_set)
+    card_rows: list[dict[str, Any]] = []
+    if norm_rows:
+        card_rows = [r for r in norm_rows if not cn_norm or not r["cnum_norm"] or r["cnum_norm"] == cn_norm]
+    elif isinstance(cid_idx, dict) and not cid_idx.get("empty") and cn_norm:
+        card_rows = list((cid_idx.get("rows_by_cnum") or {}).get(cn_norm) or [])
+
+    row_attrs: list[dict[str, bool]] = []
+    chosen_row_attr: Optional[dict[str, bool]] = None
+    chosen_canon = canonical_subset_key(chosen_sub, eff_set) if chosen_sub else ""
+    for r in card_rows:
+        ra = _compute_subset_attributes(
+            r["subset"],
+            set_name=eff_set,
+            attributes=r.get("attributes", ""),
+            print_run=r.get("print_run", ""),
+        )
+        row_attrs.append(ra)
+        if chosen_canon and canonical_subset_key(r["subset"], eff_set) == chosen_canon:
+            chosen_row_attr = ra
+
+    all_rows_auto = bool(row_attrs) and all(a["auto"] for a in row_attrs)
+    all_rows_relic = bool(row_attrs) and all(a["relic"] for a in row_attrs)
+    all_rows_mini = bool(row_attrs) and all(a["mini"] for a in row_attrs)
+    all_rows_sp_var = bool(row_attrs) and all(a["sp_var"] for a in row_attrs)
+
+    sn_flag = bool(
+        pr_str
+        or _SN_SERIAL_CUE_RE.search(f"{ocr_blob} {attr_str}")
+        or (chosen_row_attr and chosen_row_attr["sn"])
+    )
+    auto_flag = bool(
+        _AUTO_ATTR_RE.search(attr_str)
+        or _AUTO_SUBSET_RE.search(ocr_blob)
+        or (chosen_row_attr and chosen_row_attr["auto"])
+        or all_rows_auto
+    )
+    relic_flag = bool(
+        _RELIC_ATTR_RE.search(attr_str)
+        or _RELIC_SUBSET_RE.search(ocr_blob)
+        or (chosen_row_attr and chosen_row_attr["relic"])
+        or all_rows_relic
+    )
+    mini_flag = bool(
+        card_size == "mini"
+        or _MINI_CUE_RE.search(f"{attr_str} {ocr_blob}")
+        or (chosen_row_attr and chosen_row_attr["mini"])
+        or all_rows_mini
+    )
+    sp_var_flag = bool(
+        _SP_VAR_CUE_RE.search(f"{attr_str} {ocr_blob}")
+        or (chosen_row_attr and chosen_row_attr["sp_var"])
+        or all_rows_sp_var
+    )
+
+    return {
+        "auto": auto_flag,
+        "relic": relic_flag,
+        "sn": sn_flag,
+        "mini": mini_flag,
+        "sp_var": sp_var_flag,
+    }
+
+
+def build_guided_subset_options(
+    set_name: str,
+    card_number: str = "",
+    *,
+    current_subset: str = "Base",
+    subset_rows: Optional[Sequence[Mapping[str, Any]]] = None,
+    cid_idx: Optional[dict[str, Any]] = None,
+    checklist_df: Any = None,
+    extra_subsets: Optional[Sequence[str]] = None,
+    pack_odds_data: Optional[Mapping[str, Any]] = None,
+    pack_odds_path: Optional[Path | str] = None,
+    checklist_path: Optional[Path | str] = None,
+    set_checklists_dir: Optional[Path | str] = None,
+) -> list[dict[str, Any]]:
+    """
+    Builds enriched, common-to-rare sorted Guided Review `subset_options` for `(Set, Card_Number)`.
+
+    Sort order (strict):
+      1. `matches_card_number` DESC
+      2. `subset_tier` ASC (`0` Base -> `1` Parallel -> `2` Parallel 1 -> `3` Insert -> `4` Insert 1)
+      3. `rarity_rank` ASC (`1` = most common; from `Core.pack_odds_engine.get_subset_rarity_info` /
+         `Set_Pack_Odds.json`, with deterministic fallback `Subset_Tier ASC -> Serial Print Run DESC -> Alphabetical`)
+      4. `subset_name.casefold()` ASC
+    """
+    set_clean = normalize_set_name(str(set_name or "").strip())
+    cn_clean = str(card_number or "").strip().lstrip("#")
+    cn_norm = norm(cn_clean)
+
+    norm_rows = _normalize_subset_rows_input(subset_rows, checklist_df=checklist_df, set_clean=set_clean)
+    if not norm_rows and cid_idx is None and set_clean and set_clean != "Unknown Set":
+        cid_idx = get_set_checklist_cid_index(
+            set_clean, checklist_path=checklist_path, set_checklists_dir=set_checklists_dir
+        )
+
+    base_cnums: set[str] = set()
+    card_match_meta: dict[str, dict[str, Any]] = {}
+    set_sub_meta: dict[str, dict[str, Any]] = {}
+    all_subs_order: list[str] = []
+    seen_low: set[str] = set()
+
+    def _add_sub(nm: str) -> None:
+        s = str(nm or "").strip()
+        if not s:
+            return
+        kl = s.lower()
+        if kl not in seen_low:
+            seen_low.add(kl)
+            all_subs_order.append(s)
+
+    if norm_rows:
+        for r in norm_rows:
+            s_nm = r["subset"]
+            _add_sub(s_nm)
+            if r["cnum_norm"] and (canonical_subset_key(s_nm, set_clean) == "BASE" or r.get("subset_tier") == 0):
+                base_cnums.add(r["cnum_norm"])
+            if s_nm not in set_sub_meta:
+                set_sub_meta[s_nm] = dict(r)
+            if cn_norm and r["cnum_norm"] == cn_norm:
+                card_match_meta[s_nm] = dict(r)
+    elif isinstance(cid_idx, dict) and not cid_idx.get("empty"):
+        base_cnums = set(cid_idx.get("base_cnums") or set())
+        for s_nm in (cid_idx.get("subsets") or []):
+            _add_sub(s_nm)
+        for s_nm, t_info in (cid_idx.get("subset_taxonomy") or {}).items():
+            set_sub_meta[s_nm] = {"subset": s_nm, **t_info}
+        if cn_norm:
+            for r in (cid_idx.get("rows_by_cnum") or {}).get(cn_norm) or []:
+                s_nm = str(r.get("subset") or "").strip()
+                if s_nm:
+                    _add_sub(s_nm)
+                    card_match_meta[s_nm] = dict(r)
+
+    for s_ex in (extra_subsets or ()):
+        _add_sub(s_ex)
+    if current_subset and str(current_subset).strip() not in ("", "Unknown"):
+        _add_sub(current_subset)
+    if not all_subs_order:
+        _add_sub("Base")
+
+    known_roots = infer_known_insert_roots_from_subsets(
+        all_subs_order, set_name=set_clean, has_base_overlap=bool(base_cnums)
+    )
+    if isinstance(cid_idx, dict) and cid_idx.get("known_insert_roots"):
+        known_roots = set(known_roots) | set(cid_idx["known_insert_roots"])
+
+    # Build preliminary records with taxonomy, attributes, and pack odds
+    prelim: list[dict[str, Any]] = []
+    for sub_nm in all_subs_order:
+        cm = card_match_meta.get(sub_nm)
+        sm = set_sub_meta.get(sub_nm)
+        if cm is None and cn_norm:
+            sub_ck = canonical_subset_key(sub_nm, set_clean)
+            cm = next(
+                (v for k, v in card_match_meta.items() if canonical_subset_key(k, set_clean) == sub_ck),
+                None,
+            )
+        matches_cnum = cm is not None
+        ref_meta = cm or sm or {}
+        pr_str = str(ref_meta.get("print_run") or "")
+        attr_str = str(ref_meta.get("attributes") or "")
+
+        fam = str(ref_meta.get("subset_family") or "").strip()
+        tier_raw = ref_meta.get("subset_tier")
+        if fam and tier_raw is not None and str(tier_raw).strip() in {"0", "1", "2", "3", "4"}:
+            tier = int(str(tier_raw).strip())
+        else:
+            c_nums_arg = [cn_clean] if (matches_cnum and cn_clean) else None
+            tax = classify_subset_taxonomy(
+                sub_nm,
+                set_name=set_clean,
+                print_run=pr_str,
+                card_numbers=c_nums_arg,
+                base_card_numbers=base_cnums,
+                known_insert_roots=known_roots,
+            )
+            fam = str(tax["subset_family"])
+            tier = int(tax["subset_tier"])
+
+        _, po_info = get_subset_pack_odds_info(
+            set_clean,
+            sub_nm,
+            pack_odds_data=pack_odds_data,
+            pack_odds_path=pack_odds_path,
+        )
+        est_pr = po_info.get("est_print_run") if po_info else None
+        if est_pr is None:
+            est_pr = _extract_print_run_int_from_text(pr_str, sub_nm)
+        explicit_rank = po_info.get("rarity_rank") if po_info else None
+
+        attrs_dict = _compute_subset_attributes(
+            sub_nm,
+            set_name=set_clean,
+            attributes=attr_str,
+            print_run=pr_str,
+            est_print_run=est_pr,
+        )
+        prelim.append(
+            {
+                "subset_name": sub_nm,
+                "subset_family": fam,
+                "subset_tier": tier,
+                "_explicit_rarity_rank": int(explicit_rank) if explicit_rank is not None else None,
+                "est_print_run": int(est_pr) if est_pr is not None else None,
+                "matches_card_number": bool(matches_cnum),
+                "attributes": attrs_dict,
+            }
+        )
+
+    # Deterministic fallback rank: Subset_Tier ASC -> Serial Print Run DESC -> Alphabetical
+    fallback_order = sorted(
+        range(len(prelim)),
+        key=lambda i: (
+            int(prelim[i]["subset_tier"]),
+            -(int(prelim[i]["est_print_run"]) if prelim[i]["est_print_run"] is not None else 10**9),
+            str(prelim[i]["subset_name"]).casefold(),
+        ),
+    )
+    fallback_ranks = {idx: rank for rank, idx in enumerate(fallback_order, start=1)}
+    max_exp = max((p["_explicit_rarity_rank"] for p in prelim if p["_explicit_rarity_rank"] is not None), default=0)
+
+    options: list[dict[str, Any]] = []
+    for idx, item in enumerate(prelim):
+        exp_r = item.pop("_explicit_rarity_rank")
+        if exp_r is not None:
+            item["rarity_rank"] = int(exp_r)
+        elif max_exp > 0:
+            item["rarity_rank"] = int(max_exp + fallback_ranks[idx])
+        else:
+            item["rarity_rank"] = int(fallback_ranks[idx])
+        options.append(item)
+
+    options.sort(
+        key=lambda opt: (
+            0 if opt["matches_card_number"] else 1,
+            int(opt["subset_tier"]),
+            int(opt["rarity_rank"]),
+            str(opt["subset_name"]).casefold(),
+        )
+    )
+    return options
+
+
 def enrich_batch_cards_for_guided_review(
     b_dir: Path,
     b_name: str,
@@ -7175,6 +7860,9 @@ def enrich_batch_cards_for_guided_review(
     items_meta: Optional[dict[str, dict[str, Any]]] = None,
     *,
     reference_templates_dir: Optional[Path | str] = None,
+    checklist_path: Optional[Path | str] = None,
+    set_checklists_dir: Optional[Path | str] = None,
+    pack_odds_path: Optional[Path | str] = None,
 ) -> list[dict[str, Any]]:
     """
     Pre-resolves `tcdb_front_url`, `tcdb_back_url`, `scan_front_url`, `scan_back_url`, and
@@ -7286,6 +7974,19 @@ def enrich_batch_cards_for_guided_review(
         tcdb_base_b_url = ""
         tcdb_cid_tag = ""
         set_clean = normalize_set_name(str(card.get("Set") or "").strip())
+        sub_val = str(card.get("Subset_Parallel") or card.get("Subset") or "Base").strip() or "Base"
+        cn_str = str(card.get("Card_Number") or card.get("Card Number") or "").strip().lstrip("#")
+
+        cid_idx_s: Optional[dict[str, Any]] = None
+        if set_clean and set_clean != "Unknown Set":
+            if set_clean not in cid_idx_by_set:
+                cid_idx_by_set[set_clean] = get_set_checklist_cid_index(
+                    set_clean,
+                    checklist_path=checklist_path,
+                    set_checklists_dir=set_checklists_dir,
+                )
+            cid_idx_s = cid_idx_by_set[set_clean]
+
         if has_tmpl_root and set_clean and set_clean != "Unknown Set":
             if set_clean not in grouped_by_set:
                 s_dir = _resolve_set_library_subdir_cached(base_tmpl_dir, set_clean)
@@ -7296,11 +7997,14 @@ def enrich_batch_cards_for_guided_review(
                 )
             grp = grouped_by_set.get(set_clean)
             if grp is not None:
-                if set_clean not in cid_idx_by_set:
-                    cid_idx_by_set[set_clean] = get_set_checklist_cid_index(set_clean)
-                cid_idx_s = cid_idx_by_set[set_clean]
-                sub_val = str(card.get("Subset_Parallel") or card.get("Subset") or "Base").strip() or "Base"
-                cn_str = str(card.get("Card_Number") or "").strip().lstrip("#")
+                if cid_idx_s is None:
+                    if set_clean not in cid_idx_by_set:
+                        cid_idx_by_set[set_clean] = get_set_checklist_cid_index(
+                            set_clean,
+                            checklist_path=checklist_path,
+                            set_checklists_dir=set_checklists_dir,
+                        )
+                    cid_idx_s = cid_idx_by_set[set_clean]
                 ref_res = _resolve_card_parallel_strict(
                     set_clean,
                     sub_val,
@@ -7342,6 +8046,42 @@ def enrich_batch_cards_for_guided_review(
         card["tcdb_base_front_url"] = tcdb_base_f_url
         card["tcdb_base_back_url"] = tcdb_base_b_url
         card["tcdb_cid_tag"] = tcdb_cid_tag
+
+        # v0.29.0-beta.11: Context-aware Quick Base, Common-to-Rare subset_options & detected_attributes
+        valid_subs_raw = str(card.get("Valid_Checklist_Subsets") or "")
+        extra_subs_list = [s.strip() for s in valid_subs_raw.split("|") if s.strip()]
+        qb_info = resolve_quick_base(
+            set_clean,
+            cn_str,
+            sub_val,
+            cid_idx=cid_idx_s,
+            checklist_path=checklist_path,
+            set_checklists_dir=set_checklists_dir,
+        )
+        card["quick_base_target"] = qb_info["quick_base_target"]
+        card["quick_base_label"] = qb_info["quick_base_label"]
+        card["subset_family"] = qb_info["subset_family"]
+        card["subset_tier"] = qb_info["subset_tier"]
+        card["Subset_Family"] = str(card.get("Subset_Family") or qb_info["subset_family"])
+        if str(card.get("Subset_Tier") or "").strip() not in {"0", "1", "2", "3", "4"}:
+            card["Subset_Tier"] = str(qb_info["subset_tier"])
+        card["subset_options"] = build_guided_subset_options(
+            set_clean,
+            cn_str,
+            current_subset=sub_val,
+            cid_idx=cid_idx_s,
+            extra_subsets=extra_subs_list,
+            pack_odds_path=pack_odds_path,
+            checklist_path=checklist_path,
+            set_checklists_dir=set_checklists_dir,
+        )
+        card["detected_attributes"] = extract_card_detected_attributes(
+            card,
+            m_e,
+            cid_idx=cid_idx_s,
+            set_name=set_clean,
+            card_number=cn_str,
+        )
 
     return cards
 
@@ -9483,6 +10223,11 @@ def guided_apply_match(
     ]
     applied_out = dict(chosen)
     applied_out["rank"] = 1
+    hydrated_card = hydrate_card_dict(final_row, b_name, final_meta.get(sku_s))
+    try:
+        enrich_batch_cards_for_guided_review(b_dir, b_name, [hydrated_card], final_meta)
+    except Exception:
+        pass
     return 200, {
         "ok": True,
         "batch": b_name,
@@ -9494,7 +10239,7 @@ def guided_apply_match(
         "discrepancies": discrepancies,
         "pre_cluster_id": pc_id,
         "pre_cluster_siblings": pc_sibs,
-        "card": hydrate_card_dict(final_row, b_name, final_meta.get(sku_s)),
+        "card": hydrated_card,
     }
 
 

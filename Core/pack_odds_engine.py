@@ -1,0 +1,1308 @@
+from __future__ import annotations
+
+"""
+Core/pack_odds_engine.py — Persistent Pack Odds & Derived Print-Run Store.
+
+Supports:
+  1. Topps Odds PDF extraction (via `pdfplumber` when installed, with `pymupdf`/`fitz`
+     coordinate/table/text extraction as seamless primary/fallback).
+  2. Manual Odds & Third-Party Print-Run Guide PDF drop-ins (e.g. SlabSquatch
+     Substack lines like `Base Foil Filagree- ~820 ea`, `Gold /2026`, etc.).
+  3. Serial-numbered anchor print-run derivation:
+       total_packs[fmt] = serial_max * card_count * odds_denom
+       est_print_run    = round(sum(total_packs[fmt] / odds_denom[fmt]) / card_count)
+  4. Universal deterministic fallback for non-odds / Panini / Vintage sets:
+       Subset_Tier ASC -> Serial Print Run DESC (Unnumbered -> /2026 -> ... -> /1) -> Alphabetical
+  5. Persistent storage in:
+       Data/Checklists_and_Resources/Set_Pack_Odds.json
+       Data/Checklists_and_Resources/Set_Pack_Odds.csv
+"""
+
+import csv
+from datetime import datetime
+from difflib import SequenceMatcher
+import io
+import json
+import math
+from pathlib import Path
+import re
+from statistics import median
+from typing import Any, Iterable, Optional, Union
+
+import Core.config as _cfg
+
+try:
+    import pdfplumber  # type: ignore
+except ImportError:
+    pdfplumber = None
+
+try:
+    import pymupdf  # type: ignore
+except ImportError:
+    try:
+        import fitz as pymupdf  # type: ignore
+    except ImportError:
+        pymupdf = None
+
+__version__ = "0.29.0-beta.11"
+
+SCHEMA_VERSION = 1
+TOPPS_ODDS_INDEX_URL = "https://www.topps.com/pages/odds"
+
+_ORIG_CHECKLIST_DIR = Path(getattr(_cfg, "CHECKLIST_DIR", Path(_cfg._INITIAL_BASE_DIR) / "Data" / "Checklists_and_Resources"))
+
+DEFAULT_PACK_CONFIGS: dict[str, int] = {
+    "Hobby": 12,
+    "Jumbo": 40,
+    "Value": 12,
+    "Blaster": 12,
+    "Fat Pack": 36,
+    "Hanger": 59,
+    "Mega": 16,
+    "Super Box": 14,
+    "Retail": 12,
+}
+
+_FORMAT_ALIASES: dict[str, str] = {
+    "hobby": "Hobby",
+    "hby": "Hobby",
+    "jumbo": "Jumbo",
+    "hta": "Jumbo",
+    "hta jumbo": "Jumbo",
+    "hobby jumbo": "Jumbo",
+    "value": "Value",
+    "value box": "Value",
+    "blaster": "Blaster",
+    "blaster box": "Blaster",
+    "fat pack": "Fat Pack",
+    "cello": "Fat Pack",
+    "value pack": "Fat Pack",
+    "hanger": "Hanger",
+    "hanger box": "Hanger",
+    "mega": "Mega",
+    "mega box": "Mega",
+    "monster": "Mega",
+    "monster box": "Mega",
+    "super box": "Super Box",
+    "retail": "Retail",
+    "collector": "Collector",
+    "breaker": "Breaker",
+    "fanatics": "Fanatics",
+}
+
+_ODDS_RATIO_RE = re.compile(
+    r"(?:1\s*[:]\s*(\d[\d,]*(?:\.\d+)?)|\b1\s+in\s+(\d[\d,]*(?:\.\d+)?))",
+    re.IGNORECASE,
+)
+_SERIAL_SLASH_RE = re.compile(
+    r"(?<![A-Za-z0-9:/])(?:#\s*/\s*|/\s*|to\s*/\s*)(\d{1,5})\b|\b1\s*/\s*(1)\b",
+    re.IGNORECASE,
+)
+_PACK_CARDS_RE = re.compile(
+    r"\b(hobby|jumbo|hta|value|blaster|fat\s*pack|hanger|mega|super\s*box|retail|collector)\b"
+    r"[^0-9]{0,25}(\d{1,3})\s*cards?\s*(?:per\s*pack|/\s*pack)",
+    re.IGNORECASE,
+)
+_GUIDE_PR_RE = re.compile(
+    r"(?:~|approx\.?|est\.?|about)?\s*(\d[\d,]*)\s*(?:ea\.?|each|copies|printed|cards?)\b"
+    r"|print\s*run\s*[:\-]\s*~?\s*(\d[\d,]*)\b",
+    re.IGNORECASE,
+)
+_GUIDE_TILDE_NUM_RE = re.compile(r"~\s*(\d[\d,]*)\b")
+
+_AUTO_RE = re.compile(
+    r"\b(?:autographs?|autos?|signatures?|signed|cut\s+sig(?:nature)?s?|ink)\b",
+    re.IGNORECASE,
+)
+_RELIC_RE = re.compile(
+    r"\b(?:relics?|memorabilia|patch(?:es)?|jerseys?|swatch(?:es)?|materials?|bats?|artifacts?|leather|wood)\b",
+    re.IGNORECASE,
+)
+_BASE_EXACT_RE = re.compile(
+    r"^(?:base(?:\s+set|\s+cards?|\s+paper)?|paper\s+base)$",
+    re.IGNORECASE,
+)
+_PARALLEL_HINT_RE = re.compile(
+    r"\b(?:foil|refractor|x[\s\-]?fractor|superfractor|foilfractor|logofractor|prism|wave|"
+    r"shimmer|speckle|sparkle|mojo|lava|sapphire|diamante|sandglitter|filigree|filagree|"
+    r"holo|rainbow|sepia|border|printing\s+plate|vintage\s+stock|independence\s+day|"
+    r"mother'?s\s+day|father'?s\s+day|memorial\s+day|camo|clear|acetate|canvas|mini|"
+    r"red|blue|green|gold|orange|purple|pink|black|silver|yellow|aqua|teal|magenta)\b",
+    re.IGNORECASE,
+)
+_SP_HINT_RE = re.compile(
+    r"\b(?:ssp|sp|short\s+prints?|golden\s+mirror|true\s+photo|heavy\s+lumber|"
+    r"home\s+field\s+advantage|all\s+kings|image\s+variation|photo\s+variation)\b",
+    re.IGNORECASE,
+)
+
+
+# ==============================================================================
+# 1. PATHS & STORE PERSISTENCE
+# ==============================================================================
+def get_pack_odds_json_path(store_path: Optional[Path | str] = None) -> Path:
+    """Resolves `Data/Checklists_and_Resources/Set_Pack_Odds.json` dynamically."""
+    if store_path is not None:
+        return Path(store_path)
+    cfg_dir = Path(getattr(_cfg, "CHECKLIST_DIR", _ORIG_CHECKLIST_DIR))
+    if cfg_dir != _ORIG_CHECKLIST_DIR:
+        return cfg_dir / "Set_Pack_Odds.json"
+    return _cfg.get_live_base_dir() / "Data" / "Checklists_and_Resources" / "Set_Pack_Odds.json"
+
+
+def get_pack_odds_csv_path(store_path: Optional[Path | str] = None) -> Path:
+    """Resolves the flat CSV summary path alongside `Set_Pack_Odds.json`."""
+    return get_pack_odds_json_path(store_path).with_suffix(".csv")
+
+
+def _empty_store() -> dict[str, Any]:
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "updated_at": "",
+        "sets": {},
+    }
+
+
+def load_pack_odds_store(store_path: Optional[Path | str] = None) -> dict[str, Any]:
+    """Loads `Set_Pack_Odds.json` safely, returning normalized schema dict."""
+    path = get_pack_odds_json_path(store_path)
+    if not path.exists() or not path.is_file():
+        return _empty_store()
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8-sig"))
+        if not isinstance(raw, dict):
+            return _empty_store()
+        sets = raw.get("sets")
+        return {
+            "schema_version": int(raw.get("schema_version") or SCHEMA_VERSION),
+            "updated_at": str(raw.get("updated_at") or ""),
+            "sets": dict(sets) if isinstance(sets, dict) else {},
+        }
+    except Exception:
+        return _empty_store()
+
+
+def save_pack_odds_store(
+    store: dict[str, Any],
+    store_path: Optional[Path | str] = None,
+) -> dict[str, Any]:
+    """Atomically writes `Set_Pack_Odds.json` AND flat `Set_Pack_Odds.csv` summary."""
+    json_path = get_pack_odds_json_path(store_path)
+    csv_path = get_pack_odds_csv_path(json_path)
+    json_path.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = json_path.with_suffix(".json.lock")
+
+    now_iso = datetime.now().isoformat(timespec="seconds")
+    out_store: dict[str, Any] = {
+        "schema_version": SCHEMA_VERSION,
+        "updated_at": now_iso,
+        "sets": dict(store.get("sets") or {}),
+    }
+
+    csv_cols = [
+        "Set",
+        "Subset",
+        "Subset_Family",
+        "Subset_Tier",
+        "Serial_Max",
+        "Est_Print_Run",
+        "Rarity_Rank",
+        "Odds_By_Format",
+        "Source",
+        "Updated_At",
+    ]
+    csv_rows: list[dict[str, Any]] = []
+    for set_key in sorted(out_store["sets"].keys()):
+        set_rec = out_store["sets"][set_key]
+        if not isinstance(set_rec, dict):
+            continue
+        set_disp = str(set_rec.get("set_name") or set_key)
+        set_upd = str(set_rec.get("updated_at") or now_iso)
+        subs_map = set_rec.get("subsets") or {}
+        ordered_subs = sorted(
+            (s for s in subs_map.values() if isinstance(s, dict)),
+            key=lambda s: (int(s.get("rarity_rank") or 999999), str(s.get("subset_name") or "").casefold()),
+        )
+        for sub_rec in ordered_subs:
+            odds_fmt = sub_rec.get("odds_by_format") or {}
+            odds_str = "; ".join(f"{k}: 1:{v}" for k, v in sorted(odds_fmt.items())) if isinstance(odds_fmt, dict) else ""
+            csv_rows.append({
+                "Set": set_disp,
+                "Subset": str(sub_rec.get("subset_name") or ""),
+                "Subset_Family": str(sub_rec.get("subset_family") or ""),
+                "Subset_Tier": int(sub_rec.get("subset_tier") or 0),
+                "Serial_Max": "" if sub_rec.get("serial_max") is None else int(sub_rec["serial_max"]),
+                "Est_Print_Run": "" if sub_rec.get("est_print_run") is None else int(sub_rec["est_print_run"]),
+                "Rarity_Rank": int(sub_rec.get("rarity_rank") or 0),
+                "Odds_By_Format": odds_str,
+                "Source": str(sub_rec.get("source") or set_rec.get("source") or ""),
+                "Updated_At": set_upd,
+            })
+
+    buf = io.StringIO()
+    writer = csv.DictWriter(buf, fieldnames=csv_cols, extrasaction="ignore")
+    writer.writeheader()
+    writer.writerows(csv_rows)
+
+    with _cfg.interprocess_file_lock(lock_path):
+        _cfg.atomic_write_text(json_path, json.dumps(out_store, indent=2), encoding="utf-8")
+        _cfg.atomic_write_text(csv_path, buf.getvalue(), encoding="utf-8-sig")
+
+    return out_store
+
+
+# ==============================================================================
+# 2. TEXT, TOKEN & PDF EXTRACTION HELPERS
+# ==============================================================================
+def _clean_label(val: Any) -> str:
+    return " ".join(str(val or "").replace("\u00a0", " ").split()).strip()
+
+
+def _normalize_format_name(fmt: str) -> str:
+    s = _clean_label(fmt).lower()
+    if not s:
+        return "Hobby"
+    for alias, canon in _FORMAT_ALIASES.items():
+        if alias in s:
+            return canon
+    return _clean_label(fmt).title()
+
+
+def parse_odds_ratio(raw: str) -> Optional[float]:
+    """Parses `'1:18'`, `'1 : 24'`, `'1:1,250'`, `'1 in 24'` -> denominator float."""
+    if not raw:
+        return None
+    m = _ODDS_RATIO_RE.search(str(raw))
+    if not m:
+        return None
+    num_s = (m.group(1) or m.group(2) or "").replace(",", "").strip()
+    try:
+        val = float(num_s)
+        return val if math.isfinite(val) and val > 0 else None
+    except Exception:
+        return None
+
+
+def extract_serial_max(text: str) -> Optional[int]:
+    """Extracts serial print run cap from text like `'Gold /2026'`, `'Red /5'`, `'1/1'`."""
+    if not text:
+        return None
+    # Strip odds ratios first so `1:50` isn't mistaken for serial
+    cleaned = _ODDS_RATIO_RE.sub(" ", str(text))
+    matches: list[int] = []
+    for m in _SERIAL_SLASH_RE.finditer(cleaned):
+        grp = m.group(1) or m.group(2)
+        if not grp:
+            continue
+        try:
+            v = int(grp)
+            if 1 <= v <= 25000:
+                matches.append(v)
+        except Exception:
+            continue
+    if not matches:
+        return None
+    return min(matches)
+
+
+def infer_subset_tier(subset_name: str, serial_max: Optional[int] = None) -> int:
+    """
+    Infers deterministic subset rarity tier:
+      0 = Base
+      1 = Unnumbered Parallel / Unnumbered Insert
+      2 = Serial-Numbered Parallel or Short Print / SSP
+      3 = Autograph / Relic / 1-of-1 Superfractor / Printing Plate
+    """
+    s = _clean_label(subset_name)
+    if not s or _BASE_EXACT_RE.match(s):
+        return 0
+    if _AUTO_RE.search(s) or _RELIC_RE.search(s):
+        return 3
+    if serial_max is not None and serial_max <= 1:
+        return 3
+    if re.search(r"\b(?:superfractor|foilfractor|printing\s+plate|1\s*/\s*1)\b", s, re.IGNORECASE):
+        return 3
+    if serial_max is not None or _SP_HINT_RE.search(s):
+        return 2
+    if _PARALLEL_HINT_RE.search(s):
+        return 1
+    return 1
+
+
+def infer_subset_family(subset_name: str) -> str:
+    """Extracts root subset family (`Base`, `Beam Team`, etc.)."""
+    s = _clean_label(subset_name) or "Base"
+    try:
+        from Core.scope_filters import decompose_checklist_subset_and_parallel
+
+        root_sub, _par_qual, is_base = decompose_checklist_subset_and_parallel(s, "")
+        return "Base" if is_base else (root_sub or s)
+    except Exception:
+        return "Base" if _BASE_EXACT_RE.match(s) else s
+
+
+def _norm_match_tokens(text: str) -> list[str]:
+    s = re.sub(r"\b(?:base|cards?|parallels?|inserts?|autographs?|relics?)\b", " ", str(text or ""), flags=re.IGNORECASE)
+    # Normalize minor spelling differences (e.g., Filagree vs Filigree)
+    s = s.lower().replace("filagree", "filigree")
+    s = re.sub(r"[^a-z0-9]+", " ", s).strip()
+    return [t for t in s.split() if t]
+
+
+def match_subset_to_checklist(
+    raw_label: str,
+    checklist_subsets: Optional[Iterable[str]] = None,
+) -> str:
+    """Fuzzy/token-matches a parsed PDF row label to canonical TCDB checklist subset names."""
+    clean = _clean_label(raw_label)
+    if not clean or not checklist_subsets:
+        return clean
+
+    candidates = [_clean_label(c) for c in checklist_subsets if _clean_label(c)]
+    if not candidates:
+        return clean
+
+    cf_map = {c.casefold(): c for c in candidates}
+    if clean.casefold() in cf_map:
+        return cf_map[clean.casefold()]
+
+    raw_toks = set(_norm_match_tokens(clean))
+    best_cand = clean
+    best_score = 0.0
+    for cand in candidates:
+        c_toks = set(_norm_match_tokens(cand))
+        seq_ratio = SequenceMatcher(None, clean.casefold(), cand.casefold()).ratio()
+        if raw_toks and c_toks:
+            jacc = len(raw_toks & c_toks) / float(len(raw_toks | c_toks))
+            score = 0.55 * jacc + 0.45 * seq_ratio
+        else:
+            score = seq_ratio
+        if score > best_score:
+            best_score = score
+            best_cand = cand
+
+    return best_cand if best_score >= 0.68 else clean
+
+
+def _reconstruct_lines_from_pymupdf_page(page: Any) -> list[str]:
+    """Reconstructs table/wrapped rows from PyMuPDF word coordinates (`get_text('words')`)."""
+    lines_out: list[str] = []
+    try:
+        words = page.get_text("words") or []
+    except Exception:
+        words = []
+
+    if words:
+        # Group words by y0 band (tolerance 3.5 pt)
+        words_sorted = sorted(words, key=lambda w: (round(float(w[1]) / 3.5), float(w[0])))
+        rows: list[list[tuple[float, float, str]]] = []
+        cur_y: Optional[float] = None
+        for w in words_sorted:
+            x0, y0, x1, _y1, txt = float(w[0]), float(w[1]), float(w[2]), float(w[3]), str(w[4])
+            if not txt.strip():
+                continue
+            if cur_y is None or abs(y0 - cur_y) > 3.5:
+                rows.append([(x0, x1, txt)])
+                cur_y = y0
+            else:
+                rows[-1].append((x0, x1, txt))
+
+        for row in rows:
+            row.sort(key=lambda item: item[0])
+            parts: list[str] = []
+            prev_x1: Optional[float] = None
+            for x0, x1, txt in row:
+                if prev_x1 is not None and (x0 - prev_x1) > 16.0:
+                    parts.append(" | ")
+                elif parts:
+                    parts.append(" ")
+                parts.append(txt)
+                prev_x1 = x1
+            line_s = "".join(parts).strip()
+            if line_s:
+                lines_out.append(line_s)
+
+    if not lines_out:
+        try:
+            raw_txt = page.get_text("text") or ""
+            lines_out = [ln.strip() for ln in raw_txt.splitlines() if ln.strip()]
+        except Exception:
+            pass
+    return lines_out
+
+
+def extract_pdf_lines(pdf_source: Union[str, Path, bytes]) -> list[str]:
+    """
+    Extracts text lines from a PDF (Path, bytes, or plain text string).
+    Uses `pdfplumber` when installed, with `pymupdf` (`fitz`) as primary/fallback.
+    """
+    if isinstance(pdf_source, str):
+        p_cand = Path(pdf_source)
+        if not (p_cand.exists() and p_cand.is_file()):
+            return [ln.strip() for ln in pdf_source.splitlines() if ln.strip()]
+        pdf_bytes = p_cand.read_bytes()
+    elif isinstance(pdf_source, Path):
+        if pdf_source.suffix.lower() in (".txt", ".md", ".csv"):
+            return [ln.strip() for ln in pdf_source.read_text(encoding="utf-8-sig").splitlines() if ln.strip()]
+        pdf_bytes = pdf_source.read_bytes()
+    elif isinstance(pdf_source, (bytes, bytearray)):
+        pdf_bytes = bytes(pdf_source)
+        if not pdf_bytes.lstrip().startswith(b"%PDF"):
+            return [ln.strip() for ln in pdf_bytes.decode("utf-8", errors="replace").splitlines() if ln.strip()]
+    else:
+        return []
+
+    lines: list[str] = []
+
+    if pdfplumber is not None:
+        try:
+            with pdfplumber.open(io.BytesIO(pdf_bytes)) as pdf:
+                for page in pdf.pages:
+                    tables = page.extract_tables() or []
+                    if tables:
+                        for tbl in tables:
+                            for row in tbl:
+                                cells = [_clean_label(c) for c in (row or []) if _clean_label(c)]
+                                if cells:
+                                    lines.append(" | ".join(cells))
+                    txt = page.extract_text() or ""
+                    for ln in txt.splitlines():
+                        if ln.strip():
+                            lines.append(ln.strip())
+            if lines:
+                return lines
+        except Exception:
+            lines = []
+
+    if pymupdf is not None:
+        try:
+            doc = pymupdf.open(stream=pdf_bytes, filetype="pdf")
+            try:
+                for page in doc:
+                    lines.extend(_reconstruct_lines_from_pymupdf_page(page))
+            finally:
+                doc.close()
+        except Exception:
+            pass
+
+    return lines
+
+
+# ==============================================================================
+# 3. PRINT-RUN DERIVATION & RANKING MATH
+# ==============================================================================
+def compute_derived_print_runs(
+    subsets_list: list[dict[str, Any]],
+    *,
+    default_card_count: int = 350,
+) -> tuple[list[dict[str, Any]], dict[str, int]]:
+    """
+    Computes `total_packs_by_format` from serial-numbered anchor subsets (`/50`,
+    `/25`, `/10`, `/5`, `/1`, `/2026`, etc.), then derives `est_print_run` per card
+    for unnumbered subsets using pack odds and checklist card counts.
+    """
+    anchors_by_fmt: dict[str, list[float]] = {}
+    base_cc = max(1, int(default_card_count or 350))
+
+    for sub in subsets_list:
+        s_max = sub.get("serial_max")
+        if s_max is None or int(s_max) <= 0:
+            continue
+        card_cnt = max(1, int(sub.get("card_count") or base_cc))
+        odds_map = sub.get("odds_by_format") or {}
+        if not isinstance(odds_map, dict):
+            continue
+        for fmt, denom in odds_map.items():
+            try:
+                d_val = float(denom)
+                if d_val > 0:
+                    packs_est = float(s_max) * float(card_cnt) * d_val
+                    anchors_by_fmt.setdefault(str(fmt), []).append(packs_est)
+            except Exception:
+                continue
+
+    total_packs_by_fmt: dict[str, int] = {
+        fmt: int(round(median(vals)))
+        for fmt, vals in anchors_by_fmt.items()
+        if vals
+    }
+
+    updated: list[dict[str, Any]] = []
+    for sub in subsets_list:
+        rec = dict(sub)
+        s_max = rec.get("serial_max")
+        explicit_pr = rec.get("est_print_run")
+        card_cnt = max(1, int(rec.get("card_count") or base_cc))
+
+        if explicit_pr is not None and int(explicit_pr) > 0:
+            rec["est_print_run"] = int(explicit_pr)
+        elif s_max is not None and int(s_max) > 0:
+            rec["est_print_run"] = int(s_max)
+        else:
+            odds_map = rec.get("odds_by_format") or {}
+            total_copies = 0.0
+            matched_any = False
+            if isinstance(odds_map, dict):
+                for fmt, denom in odds_map.items():
+                    tot_packs = total_packs_by_fmt.get(str(fmt))
+                    try:
+                        d_val = float(denom)
+                    except Exception:
+                        d_val = 0.0
+                    if tot_packs and d_val > 0:
+                        total_copies += float(tot_packs) / d_val
+                        matched_any = True
+            if matched_any and total_copies > 0:
+                rec["est_print_run"] = max(1, int(round(total_copies / float(card_cnt))))
+            else:
+                rec["est_print_run"] = None
+        updated.append(rec)
+
+    return updated, total_packs_by_fmt
+
+
+def assign_rarity_ranks(
+    subsets_list: list[dict[str, Any]],
+    *,
+    has_odds_data: Optional[bool] = None,
+) -> list[dict[str, Any]]:
+    """
+    Assigns 1-based `rarity_rank` (`1` = most common) deterministically.
+
+    - When odds/print-run data is present: sorts by effective commonality
+      (unnumbered Base first -> highest `est_print_run` / `serial_max` -> lowest min odds ratio ->
+      lowest `subset_tier` -> alphabetical).
+    - Universal fallback (Panini / Vintage / non-odds sets): sorts strictly by
+      `subset_tier` ASC -> Serial Print Run DESC (Unnumbered -> `/2026` -> `/999` -> ... -> `/1`) ->
+      Alphabetical.
+    """
+    if not subsets_list:
+        return []
+
+    if has_odds_data is None:
+        has_odds_data = any(
+            (s.get("est_print_run") is not None) or bool(s.get("odds_by_format"))
+            for s in subsets_list
+        )
+
+    def _min_odds(s: dict[str, Any]) -> float:
+        om = s.get("odds_by_format") or {}
+        if not isinstance(om, dict) or not om:
+            return float("inf")
+        vals = []
+        for v in om.values():
+            try:
+                fv = float(v)
+                if fv > 0:
+                    vals.append(fv)
+            except Exception:
+                continue
+        return min(vals) if vals else float("inf")
+
+    def _fallback_sort_key(s: dict[str, Any]) -> tuple:
+        tier = int(s.get("subset_tier") if s.get("subset_tier") is not None else infer_subset_tier(str(s.get("subset_name") or ""), s.get("serial_max")))
+        s_max = s.get("serial_max")
+        pr_sort = float("inf") if s_max is None else float(s_max)
+        return (tier, -pr_sort, str(s.get("subset_name") or "").casefold())
+
+    def _odds_sort_key(s: dict[str, Any]) -> tuple:
+        name = str(s.get("subset_name") or "")
+        s_max = s.get("serial_max")
+        tier = int(s.get("subset_tier") if s.get("subset_tier") is not None else infer_subset_tier(name, s_max))
+        est_pr = s.get("est_print_run")
+        eff_pr = est_pr if est_pr is not None else s_max
+        # Plain unnumbered Base always ranks #1 when it has no lower serial cap
+        is_plain_base = 0 if (tier == 0 and s_max is None and (est_pr is None or est_pr >= 10000)) else 1
+        pr_rank_val = float(eff_pr) if eff_pr is not None else (1e12 if tier == 0 else -1.0)
+        min_odd = _min_odds(s)
+        return (is_plain_base, -pr_rank_val, min_odd, tier, name.casefold())
+
+    sort_fn = _odds_sort_key if has_odds_data else _fallback_sort_key
+    ordered = sorted((dict(s) for s in subsets_list), key=sort_fn)
+    for idx, item in enumerate(ordered, 1):
+        item["rarity_rank"] = idx
+    return ordered
+
+
+# ==============================================================================
+# 4. TOPPS ODDS PDF & THIRD-PARTY PRINT-RUN GUIDE PARSERS
+# ==============================================================================
+def _detect_format_columns(header_line: str) -> list[str]:
+    low = header_line.lower()
+    found: list[tuple[int, str]] = []
+    for alias, canon in _FORMAT_ALIASES.items():
+        m = re.search(rf"\b{re.escape(alias)}\b", low)
+        if m:
+            found.append((m.start(), canon))
+    if not found:
+        return []
+    found.sort(key=lambda pair: pair[0])
+    ordered: list[str] = []
+    for _, canon in found:
+        if canon not in ordered:
+            ordered.append(canon)
+    return ordered
+
+
+def parse_topps_odds_pdf(
+    pdf_source: Union[str, Path, bytes],
+    *,
+    set_name: str = "",
+    checklist_subsets: Optional[Iterable[str]] = None,
+    pack_configs: Optional[dict[str, int]] = None,
+    default_card_count: int = 350,
+    subset_card_counts: Optional[dict[str, int]] = None,
+) -> dict[str, Any]:
+    """
+    Parses a Topps Odds PDF (or extracted text) handling wrapped labels and
+    scrambled colon ratios (`1:18`, `1 : 24`, `1:1,250`), fuzzy-matches rows to
+    TCDB subset names, derives total packs & `est_print_run`, and assigns `rarity_rank`.
+    """
+    lines = extract_pdf_lines(pdf_source)
+    cfg_packs = dict(DEFAULT_PACK_CONFIGS)
+    if pack_configs:
+        cfg_packs.update({str(k): int(v) for k, v in pack_configs.items() if int(v) > 0})
+
+    active_formats: list[str] = []
+    parsed_rows: dict[str, dict[str, Any]] = {}
+    label_buffer: list[str] = []
+
+    for raw_ln in lines:
+        ln = _clean_label(raw_ln)
+        if not ln:
+            continue
+
+        # Detect pack configuration lines
+        for m_pk in _PACK_CARDS_RE.finditer(ln):
+            fmt_k = _normalize_format_name(m_pk.group(1))
+            cfg_packs[fmt_k] = int(m_pk.group(2))
+
+        # Detect format column header lines (no odds ratios on header line)
+        ratios = list(_ODDS_RATIO_RE.finditer(ln))
+        if not ratios:
+            detected_fmts = _detect_format_columns(ln)
+            if len(detected_fmts) >= 2 or (
+                len(detected_fmts) == 1
+                and any(w in ln.lower() for w in ("odds", "pack", "format", "hobby", "jumbo", "blaster", "value"))
+                and len(ln) <= 90
+            ):
+                active_formats = detected_fmts
+                label_buffer.clear()
+                continue
+            # Ignore obvious page boilerplate
+            if re.match(r"^(?:page\s+\d+|no\s+purchase\s+necessary|\*?odds\s+stated)", ln, re.IGNORECASE):
+                continue
+            # Wrapped label continuation
+            clean_cont = ln.replace("|", " ").strip(" -:")
+            if clean_cont and len(clean_cont) <= 80:
+                label_buffer.append(clean_cont)
+                if len(label_buffer) > 3:
+                    label_buffer.pop(0)
+            continue
+
+        # Line has odds ratios: extract label before first ratio
+        first_ratio_pos = ratios[0].start()
+        inline_label = ln[:first_ratio_pos].replace("|", " ").strip(" -:")
+        if label_buffer and inline_label:
+            full_label = f"{' '.join(label_buffer)} {inline_label}".strip()
+        elif inline_label:
+            full_label = inline_label
+        else:
+            full_label = " ".join(label_buffer).strip()
+        label_buffer.clear()
+
+        full_label = _clean_label(full_label)
+        if not full_label:
+            continue
+
+        denom_vals: list[float] = []
+        for rm in ratios:
+            d_val = parse_odds_ratio(rm.group(0))
+            if d_val is not None:
+                denom_vals.append(d_val)
+        if not denom_vals:
+            continue
+
+        fmt_names = active_formats if len(active_formats) >= len(denom_vals) else (
+            ["Hobby", "Jumbo", "Value", "Blaster", "Fat Pack", "Hanger"][: len(denom_vals)]
+            if len(denom_vals) > 1
+            else ([active_formats[0]] if active_formats else ["Hobby"])
+        )
+
+        # Check if inline text mentions explicit format alongside single ratio (e.g. "Hobby 1:24")
+        if len(denom_vals) == 1:
+            inline_fmts = _detect_format_columns(inline_label)
+            if inline_fmts:
+                fmt_names = [inline_fmts[0]]
+                # Strip trailing format token from label if it was a format tag
+                full_label = re.sub(rf"\b{re.escape(inline_fmts[0])}\b\s*$", "", full_label, flags=re.IGNORECASE).strip(" -:")
+
+        s_max = extract_serial_max(full_label)
+        clean_sub_label = re.sub(r"\s*#\s*/\s*\d+|\s*/\s*\d+\b", "", full_label).strip(" -:")
+        clean_sub_label = clean_sub_label or full_label
+        matched_name = match_subset_to_checklist(clean_sub_label, checklist_subsets=checklist_subsets)
+
+        key_cf = matched_name.casefold()
+        entry = parsed_rows.setdefault(
+            key_cf,
+            {
+                "subset_name": matched_name,
+                "subset_family": infer_subset_family(matched_name),
+                "subset_tier": infer_subset_tier(matched_name, s_max),
+                "odds_by_format": {},
+                "est_print_run": None,
+                "serial_max": s_max,
+                "card_count": (subset_card_counts or {}).get(key_cf, default_card_count),
+                "source": "topps_odds_pdf",
+            },
+        )
+        if s_max is not None and (entry["serial_max"] is None or s_max < entry["serial_max"]):
+            entry["serial_max"] = s_max
+            entry["subset_tier"] = infer_subset_tier(matched_name, entry["serial_max"])
+        for fmt_n, d_v in zip(fmt_names, denom_vals):
+            entry["odds_by_format"][fmt_n] = d_v
+
+    derived_list, total_packs = compute_derived_print_runs(
+        list(parsed_rows.values()),
+        default_card_count=default_card_count,
+    )
+    ranked = assign_rarity_ranks(derived_list, has_odds_data=True)
+    subsets_out = {}
+    for item in ranked:
+        sk = str(item["subset_name"]).casefold()
+        item.pop("card_count", None)
+        subsets_out[sk] = item
+
+    return {
+        "set_name": _clean_label(set_name) or "Unknown Set",
+        "source": "topps_odds_pdf",
+        "pack_configs": cfg_packs,
+        "total_packs_by_format": total_packs,
+        "subsets": subsets_out,
+    }
+
+
+def parse_print_run_guide_pdf(
+    pdf_source: Union[str, Path, bytes],
+    *,
+    set_name: str = "",
+    checklist_subsets: Optional[Iterable[str]] = None,
+) -> dict[str, Any]:
+    """
+    Parses third-party print-run guide PDFs/text (e.g. SlabSquatch Substack lines like
+    `'Base Foil Filagree- ~820 ea'`, `'Gold /2026'`, `'Rainbow Foil ~1,500 copies'`).
+    """
+    lines = extract_pdf_lines(pdf_source)
+    parsed_rows: dict[str, dict[str, Any]] = {}
+
+    for raw_ln in lines:
+        ln = _clean_label(raw_ln).replace("|", " ")
+        if not ln:
+            continue
+
+        s_max = extract_serial_max(ln)
+        m_guide = _GUIDE_PR_RE.search(ln)
+        m_tilde = _GUIDE_TILDE_NUM_RE.search(ln) if not m_guide else None
+
+        est_pr: Optional[int] = None
+        cut_pos = len(ln)
+        if m_guide:
+            try:
+                num_tok = (m_guide.group(1) or m_guide.group(2) or "").replace(",", "")
+                est_pr = int(num_tok)
+                cut_pos = min(cut_pos, m_guide.start())
+            except Exception:
+                est_pr = None
+        elif m_tilde:
+            try:
+                est_pr = int(m_tilde.group(1).replace(",", ""))
+                cut_pos = min(cut_pos, m_tilde.start())
+            except Exception:
+                est_pr = None
+
+        if est_pr is None and s_max is not None:
+            est_pr = s_max
+
+        if est_pr is None:
+            continue
+
+        label_part = ln[:cut_pos]
+        label_part = re.sub(r"\s*#\s*/\s*\d+|\s*/\s*\d+\b", "", label_part)
+        label_part = re.sub(r"[\-\–\—:•\*]+$", "", label_part).strip()
+        label_part = _clean_label(label_part)
+        if not label_part or len(label_part) > 90:
+            continue
+
+        matched_name = match_subset_to_checklist(label_part, checklist_subsets=checklist_subsets)
+        key_cf = matched_name.casefold()
+        parsed_rows[key_cf] = {
+            "subset_name": matched_name,
+            "subset_family": infer_subset_family(matched_name),
+            "subset_tier": infer_subset_tier(matched_name, s_max),
+            "odds_by_format": {},
+            "est_print_run": int(est_pr),
+            "serial_max": s_max,
+            "source": "print_run_guide_pdf",
+        }
+
+    ranked = assign_rarity_ranks(list(parsed_rows.values()), has_odds_data=True)
+    subsets_out = {str(it["subset_name"]).casefold(): it for it in ranked}
+    return {
+        "set_name": _clean_label(set_name) or "Unknown Set",
+        "source": "print_run_guide_pdf",
+        "pack_configs": {},
+        "total_packs_by_format": {},
+        "subsets": subsets_out,
+    }
+
+
+def _detect_pdf_source_type(lines: list[str], source_type: str = "auto") -> str:
+    st = str(source_type or "auto").strip().lower()
+    if st in ("topps_odds", "topps_odds_pdf", "odds"):
+        return "topps_odds"
+    if st in ("print_run_guide", "print_run_guide_pdf", "guide", "slabsquatch"):
+        return "print_run_guide"
+    blob = "\n".join(lines[:120])
+    odds_hits = len(_ODDS_RATIO_RE.findall(blob))
+    guide_hits = len(_GUIDE_PR_RE.findall(blob)) + len(_GUIDE_TILDE_NUM_RE.findall(blob))
+    return "topps_odds" if odds_hits >= max(1, guide_hits) else "print_run_guide"
+
+
+def _get_checklist_subsets_for_set(set_name: str) -> tuple[list[str], dict[str, int]]:
+    """Reads subset names & card counts for `set_name` from local checklists if present."""
+    clean_set = _clean_label(set_name)
+    if not clean_set:
+        return [], {}
+    subsets: list[str] = []
+    counts: dict[str, int] = {}
+    try:
+        import pandas as pd
+
+        chk_dir = Path(getattr(_cfg, "SET_CHECKLISTS_DIR", _ORIG_CHECKLIST_DIR / "Set_Checklists"))
+        cand = chk_dir / f"{_cfg.sanitize_filename_part(clean_set)}.csv"
+        if not cand.exists() and chk_dir.exists():
+            low_stem = _cfg.sanitize_filename_part(clean_set).lower()
+            cand = next((p for p in chk_dir.glob("*.csv") if p.stem.lower() == low_stem), cand)
+        df_s = None
+        if cand.exists():
+            df_s = pd.read_csv(cand, dtype=str, keep_default_na=False, usecols=lambda c: c in ("Set", "Subset"))
+        else:
+            master_p = Path(getattr(_cfg, "CHECKLIST_PATH", _ORIG_CHECKLIST_DIR / "Master_Checklist.csv"))
+            if master_p.exists():
+                df_m = pd.read_csv(master_p, dtype=str, keep_default_na=False, usecols=lambda c: c in ("Set", "Subset"))
+                if not df_m.empty and "Set" in df_m.columns:
+                    df_s = df_m[df_m["Set"].astype(str).str.strip().str.casefold() == clean_set.casefold()]
+        if df_s is not None and not df_s.empty and "Subset" in df_s.columns:
+            vc = df_s["Subset"].astype(str).str.strip().value_counts()
+            for sub_nm, cnt in vc.items():
+                if sub_nm:
+                    subsets.append(sub_nm)
+                    counts[sub_nm.casefold()] = int(cnt)
+    except Exception:
+        pass
+    return subsets, counts
+
+
+def ingest_uploaded_pdf(
+    pdf_source: Union[str, Path, bytes],
+    *,
+    filename: str = "",
+    set_name: str = "",
+    source_type: str = "auto",
+    checklist_subsets: Optional[Iterable[str]] = None,
+    store_path: Optional[Path | str] = None,
+) -> dict[str, Any]:
+    """
+    Ingests an uploaded Topps Odds PDF or third-party Print-Run Guide PDF,
+    merges overrides into `Set_Pack_Odds.json` & `.csv`, and returns summary + sample.
+    """
+    eff_set = _clean_label(set_name)
+    if not eff_set and filename:
+        eff_set = _clean_label(Path(filename).stem.replace("_", " ").replace("-", " "))
+    if not eff_set:
+        eff_set = "Unknown Set"
+
+    lines = extract_pdf_lines(pdf_source)
+    detected_type = _detect_pdf_source_type(lines, source_type=source_type)
+
+    known_subs, sub_counts = _get_checklist_subsets_for_set(eff_set)
+    eff_subs = list(checklist_subsets) if checklist_subsets is not None else known_subs
+    base_cc = sub_counts.get("base", 350)
+
+    if detected_type == "topps_odds":
+        parsed = parse_topps_odds_pdf(
+            pdf_source,
+            set_name=eff_set,
+            checklist_subsets=eff_subs,
+            default_card_count=base_cc,
+            subset_card_counts=sub_counts,
+        )
+    else:
+        parsed = parse_print_run_guide_pdf(
+            pdf_source,
+            set_name=eff_set,
+            checklist_subsets=eff_subs,
+        )
+
+    store = load_pack_odds_store(store_path=store_path)
+    sets_map = store.setdefault("sets", {})
+    set_key = eff_set.casefold()
+    now_iso = datetime.now().isoformat(timespec="seconds")
+
+    existing_set = sets_map.get(set_key) if isinstance(sets_map.get(set_key), dict) else {}
+    merged_subs: dict[str, dict[str, Any]] = dict(existing_set.get("subsets") or {})
+    merged_packs: dict[str, int] = dict(existing_set.get("pack_configs") or {})
+    merged_packs.update(parsed.get("pack_configs") or {})
+
+    new_subs = parsed.get("subsets") or {}
+    for sk, s_rec in new_subs.items():
+        prev_s = merged_subs.get(sk) if isinstance(merged_subs.get(sk), dict) else {}
+        combined_odds = dict(prev_s.get("odds_by_format") or {})
+        combined_odds.update(s_rec.get("odds_by_format") or {})
+        merged_subs[sk] = {
+            "subset_name": s_rec.get("subset_name") or prev_s.get("subset_name") or sk,
+            "subset_family": s_rec.get("subset_family") or prev_s.get("subset_family") or infer_subset_family(sk),
+            "subset_tier": int(s_rec.get("subset_tier") if s_rec.get("subset_tier") is not None else prev_s.get("subset_tier", 1)),
+            "odds_by_format": combined_odds,
+            "est_print_run": s_rec.get("est_print_run") if s_rec.get("est_print_run") is not None else prev_s.get("est_print_run"),
+            "rarity_rank": int(s_rec.get("rarity_rank") or prev_s.get("rarity_rank") or 1),
+            "serial_max": s_rec.get("serial_max") if s_rec.get("serial_max") is not None else prev_s.get("serial_max"),
+            "source": s_rec.get("source") or parsed.get("source") or detected_type,
+        }
+
+    ranked_all = assign_rarity_ranks(list(merged_subs.values()))
+    final_subs = {str(it["subset_name"]).casefold(): it for it in ranked_all}
+
+    sets_map[set_key] = {
+        "set_name": eff_set,
+        "source": parsed.get("source") or detected_type,
+        "updated_at": now_iso,
+        "pack_configs": merged_packs,
+        "subsets": final_subs,
+    }
+    save_pack_odds_store(store, store_path=store_path)
+
+    sample = ranked_all[:8]
+    return {
+        "success": True,
+        "set_name": eff_set,
+        "source_type": detected_type,
+        "subsets_updated": len(new_subs),
+        "total_subsets": len(final_subs),
+        "sample": sample,
+        "message": f"Ingested {len(new_subs)} subset(s) for '{eff_set}' ({detected_type}).",
+    }
+
+
+def fetch_topps_odds_index(timeout: int = 15) -> list[dict[str, str]]:
+    """
+    Fetches the Topps Odds index page (`https://www.topps.com/pages/odds`) and
+    returns discovered PDF links `[{'title': ..., 'url': ...}, ...]`.
+    """
+    import requests
+
+    resp = requests.get(
+        TOPPS_ODDS_INDEX_URL,
+        timeout=timeout,
+        headers={"User-Agent": "Mozilla/5.0 (compatible; TabulasCardHub/0.29)"},
+    )
+    resp.raise_for_status()
+    html = resp.text or ""
+    links: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for m in re.finditer(r'<a[^>]+href=["\']([^"\']+\.pdf[^"\']*)["\'][^>]*>(.*?)</a>', html, re.IGNORECASE | re.DOTALL):
+        href = _clean_label(m.group(1))
+        title = _clean_label(re.sub(r"<[^>]+>", " ", m.group(2)))
+        if href.startswith("/"):
+            href = f"https://www.topps.com{href}"
+        if href and href not in seen:
+            seen.add(href)
+            links.append({"title": title or Path(href).stem, "url": href})
+    return links
+
+
+# ==============================================================================
+# 5. WORKER 2 QUERY & RANKING APIs
+# ==============================================================================
+def get_set_pack_odds(
+    set_name: str,
+    *,
+    store_path: Optional[Path | str] = None,
+) -> dict[str, Any]:
+    """Returns the persisted pack odds record for `set_name` (or empty skeleton)."""
+    clean_set = _clean_label(set_name)
+    if not clean_set:
+        return {"set_name": "", "source": "", "updated_at": "", "pack_configs": {}, "subsets": {}}
+    store = load_pack_odds_store(store_path=store_path)
+    sets_map = store.get("sets") or {}
+    hit = sets_map.get(clean_set.casefold())
+    if isinstance(hit, dict):
+        return dict(hit)
+    return {
+        "set_name": clean_set,
+        "source": "fallback",
+        "updated_at": "",
+        "pack_configs": {},
+        "subsets": {},
+    }
+
+
+def get_subset_rarity_info(
+    set_name: str,
+    subset_name: str,
+    *,
+    subset_tier: Optional[int] = None,
+    serial_max: Optional[int] = None,
+    store_path: Optional[Path | str] = None,
+) -> dict[str, Any]:
+    """
+    Returns `{subset_name, subset_family, subset_tier, odds_by_format, est_print_run,
+    rarity_rank, serial_max, source}` for a `(set_name, subset_name)` pair, falling back
+    deterministically when not present in `Set_Pack_Odds.json`.
+    """
+    clean_set = _clean_label(set_name)
+    clean_sub = _clean_label(subset_name) or "Base"
+    set_rec = get_set_pack_odds(clean_set, store_path=store_path)
+    subs_map = set_rec.get("subsets") or {}
+
+    hit = subs_map.get(clean_sub.casefold())
+    if not isinstance(hit, dict) and subs_map:
+        matched_key = match_subset_to_checklist(clean_sub, checklist_subsets=[v.get("subset_name", k) for k, v in subs_map.items()])
+        hit = subs_map.get(matched_key.casefold())
+
+    if isinstance(hit, dict):
+        s_max = serial_max if serial_max is not None else hit.get("serial_max")
+        tier = int(subset_tier) if subset_tier is not None else int(hit.get("subset_tier") if hit.get("subset_tier") is not None else infer_subset_tier(clean_sub, s_max))
+        return {
+            "subset_name": str(hit.get("subset_name") or clean_sub),
+            "subset_family": str(hit.get("subset_family") or infer_subset_family(clean_sub)),
+            "subset_tier": tier,
+            "odds_by_format": dict(hit.get("odds_by_format") or {}),
+            "est_print_run": hit.get("est_print_run"),
+            "rarity_rank": int(hit.get("rarity_rank") or (1 if tier == 0 else tier + 1)),
+            "serial_max": s_max,
+            "source": str(hit.get("source") or set_rec.get("source") or "pack_odds_store"),
+        }
+
+    eff_serial = serial_max if serial_max is not None else extract_serial_max(clean_sub)
+    eff_tier = int(subset_tier) if subset_tier is not None else infer_subset_tier(clean_sub, eff_serial)
+    est_pr = int(eff_serial) if eff_serial is not None else None
+    return {
+        "subset_name": clean_sub,
+        "subset_family": infer_subset_family(clean_sub),
+        "subset_tier": eff_tier,
+        "odds_by_format": {},
+        "est_print_run": est_pr,
+        "rarity_rank": 1 if eff_tier == 0 else (eff_tier * 100 + (0 if eff_serial is None else max(1, 100000 - int(eff_serial)))),
+        "serial_max": eff_serial,
+        "source": "deterministic_fallback",
+    }
+
+
+def rank_subsets_for_set(
+    set_name: str,
+    subsets: list[dict[str, Any]],
+    *,
+    store_path: Optional[Path | str] = None,
+) -> list[dict[str, Any]]:
+    """
+    Enriches and deterministically ranks a list of subset dicts for `set_name`,
+    merging persisted odds/print-run overrides when available and using universal
+    fallback (`Subset_Tier` ASC -> Serial Print Run DESC -> Alphabetical) otherwise.
+    """
+    if not subsets:
+        return []
+    set_rec = get_set_pack_odds(set_name, store_path=store_path)
+    subs_map = set_rec.get("subsets") or {}
+    has_odds_data = any(
+        isinstance(v, dict) and ((v.get("est_print_run") is not None) or bool(v.get("odds_by_format")))
+        for v in subs_map.values()
+    )
+
+    enriched: list[dict[str, Any]] = []
+    for raw_item in subsets:
+        if isinstance(raw_item, str):
+            item: dict[str, Any] = {"subset_name": raw_item}
+        else:
+            item = dict(raw_item or {})
+        sub_nm = _clean_label(item.get("subset_name") or item.get("Subset") or item.get("name") or "Base") or "Base"
+        in_serial = item.get("serial_max")
+        if in_serial is None and item.get("Print Run"):
+            try:
+                in_serial = int(str(item.get("Print Run")).strip().lstrip("/"))
+            except Exception:
+                in_serial = None
+        if in_serial is None:
+            in_serial = extract_serial_max(sub_nm)
+
+        in_tier = item.get("subset_tier")
+        if in_tier is None:
+            in_tier = item.get("Subset_Tier")
+        if in_tier is not None:
+            try:
+                in_tier = int(in_tier)
+            except Exception:
+                in_tier = None
+
+        stored = subs_map.get(sub_nm.casefold())
+        if isinstance(stored, dict):
+            eff_serial = in_serial if in_serial is not None else stored.get("serial_max")
+            eff_tier = in_tier if in_tier is not None else int(stored.get("subset_tier") if stored.get("subset_tier") is not None else infer_subset_tier(sub_nm, eff_serial))
+            est_pr = item.get("est_print_run") if item.get("est_print_run") is not None else stored.get("est_print_run")
+            odds_fmt = dict(stored.get("odds_by_format") or {})
+            src = str(stored.get("source") or set_rec.get("source") or "pack_odds_store")
+            fam = str(stored.get("subset_family") or infer_subset_family(sub_nm))
+        else:
+            eff_serial = in_serial
+            eff_tier = in_tier if in_tier is not None else infer_subset_tier(sub_nm, eff_serial)
+            est_pr = item.get("est_print_run") if item.get("est_print_run") is not None else (int(eff_serial) if eff_serial is not None else None)
+            odds_fmt = dict(item.get("odds_by_format") or {})
+            src = str(item.get("source") or "deterministic_fallback")
+            fam = str(item.get("subset_family") or infer_subset_family(sub_nm))
+
+        item.update({
+            "subset_name": sub_nm,
+            "subset_family": fam,
+            "subset_tier": eff_tier,
+            "odds_by_format": odds_fmt,
+            "est_print_run": est_pr,
+            "serial_max": eff_serial,
+            "source": src,
+        })
+        enriched.append(item)
+
+    if any((e.get("est_print_run") is not None and e.get("source") != "deterministic_fallback") or bool(e.get("odds_by_format")) for e in enriched):
+        has_odds_data = True
+
+    return assign_rarity_ranks(enriched, has_odds_data=has_odds_data)
+
+
+def refresh_all_pack_odds(
+    *,
+    set_names: Optional[Iterable[str]] = None,
+    fetch_online: bool = False,
+    store_path: Optional[Path | str] = None,
+) -> dict[str, Any]:
+    """
+    Refreshes `Set_Pack_Odds.json` and `Set_Pack_Odds.csv` across local checklists
+    and existing pack-odds entries (with optional online Topps index fetch when
+    `fetch_online=True`).
+    """
+    store = load_pack_odds_store(store_path=store_path)
+    sets_map = store.setdefault("sets", {})
+    now_iso = datetime.now().isoformat(timespec="seconds")
+
+    target_sets: dict[str, str] = {}
+    if set_names is not None:
+        for sn in set_names:
+            c = _clean_label(sn)
+            if c:
+                target_sets[c.casefold()] = c
+    else:
+        for sk, srec in sets_map.items():
+            if isinstance(srec, dict):
+                sn = _clean_label(srec.get("set_name") or sk)
+                if sn:
+                    target_sets[sn.casefold()] = sn
+        try:
+            chk_dir = Path(getattr(_cfg, "SET_CHECKLISTS_DIR", _ORIG_CHECKLIST_DIR / "Set_Checklists"))
+            if chk_dir.exists():
+                for csv_p in sorted(chk_dir.glob("*.csv")):
+                    sn = _clean_label(csv_p.stem.replace("_", " "))
+                    if sn:
+                        target_sets.setdefault(sn.casefold(), sn)
+        except Exception:
+            pass
+
+    online_links: list[dict[str, str]] = []
+    if fetch_online:
+        try:
+            online_links = fetch_topps_odds_index()
+        except Exception:
+            online_links = []
+
+    sets_processed = 0
+    subsets_ranked = 0
+    for s_cf, s_disp in sorted(target_sets.items()):
+        existing_set = sets_map.get(s_cf) if isinstance(sets_map.get(s_cf), dict) else {}
+        subs_map = dict(existing_set.get("subsets") or {})
+        chk_subs, sub_counts = _get_checklist_subsets_for_set(s_disp)
+
+        for sub_nm in chk_subs:
+            sub_cf = sub_nm.casefold()
+            if sub_cf not in subs_map:
+                s_max = extract_serial_max(sub_nm)
+                subs_map[sub_cf] = {
+                    "subset_name": sub_nm,
+                    "subset_family": infer_subset_family(sub_nm),
+                    "subset_tier": infer_subset_tier(sub_nm, s_max),
+                    "odds_by_format": {},
+                    "est_print_run": int(s_max) if s_max is not None else None,
+                    "serial_max": s_max,
+                    "source": "checklist_fallback",
+                }
+
+        if not subs_map:
+            continue
+
+        for sub_cf, s_rec in subs_map.items():
+            if isinstance(s_rec, dict) and sub_cf in sub_counts:
+                s_rec["card_count"] = sub_counts[sub_cf]
+
+        derived, total_packs = compute_derived_print_runs(
+            [v for v in subs_map.values() if isinstance(v, dict)],
+            default_card_count=sub_counts.get("base", 350),
+        )
+        ranked = assign_rarity_ranks(derived)
+        clean_subs: dict[str, dict[str, Any]] = {}
+        for item in ranked:
+            item.pop("card_count", None)
+            clean_subs[str(item["subset_name"]).casefold()] = item
+
+        sets_map[s_cf] = {
+            "set_name": str(existing_set.get("set_name") or s_disp),
+            "source": str(existing_set.get("source") or "checklist_fallback"),
+            "updated_at": now_iso,
+            "pack_configs": dict(existing_set.get("pack_configs") or {}),
+            "subsets": clean_subs,
+        }
+        if total_packs:
+            sets_map[s_cf]["total_packs_by_format"] = total_packs
+        sets_processed += 1
+        subsets_ranked += len(clean_subs)
+
+    saved = save_pack_odds_store(store, store_path=store_path)
+    return {
+        "success": True,
+        "setsProcessed": sets_processed,
+        "subsetsRanked": subsets_ranked,
+        "updatedAt": saved.get("updated_at", now_iso),
+        "onlineLinksFound": len(online_links),
+        "message": f"Refreshed pack odds & rarity ranks across {sets_processed} set(s) ({subsets_ranked} subset(s)).",
+    }
+
+
+__all__ = [
+    "DEFAULT_PACK_CONFIGS",
+    "SCHEMA_VERSION",
+    "assign_rarity_ranks",
+    "compute_derived_print_runs",
+    "extract_pdf_lines",
+    "extract_serial_max",
+    "fetch_topps_odds_index",
+    "get_pack_odds_csv_path",
+    "get_pack_odds_json_path",
+    "get_set_pack_odds",
+    "get_subset_rarity_info",
+    "infer_subset_family",
+    "infer_subset_tier",
+    "ingest_uploaded_pdf",
+    "load_pack_odds_store",
+    "match_subset_to_checklist",
+    "parse_odds_ratio",
+    "parse_print_run_guide_pdf",
+    "parse_topps_odds_pdf",
+    "rank_subsets_for_set",
+    "refresh_all_pack_odds",
+    "save_pack_odds_store",
+]

@@ -1032,6 +1032,12 @@ def deduplicate_tracked_sets_json(
 
     modified = stats["removed_count"] > 0
     if modified:
+        try:
+            if path.exists() and path.stat().st_size > 0:
+                bak_path = path.with_name(f"{path.stem}.bak{path.suffix}")
+                _atomic_write_text_local(bak_path, path.read_text(encoding="utf-8"), encoding="utf-8")
+        except Exception:
+            pass
         if is_dict_format:
             out_dict: dict[str, dict] = {}
             for row in deduped_rows:

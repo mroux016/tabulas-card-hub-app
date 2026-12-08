@@ -397,6 +397,140 @@ def _has_real_auto_or_relic_hit(subset_s: str, player_s: str, attr_s: str) -> bo
     return False
 
 
+_UPPER_SET_TOKENS: frozenset[str] = frozenset(
+    {
+        "MLB", "NBA", "NFL", "NHL", "MLS", "WNBA", "NCAA", "UFC", "WWE", "USA", "UK",
+        "A&G", "GPK", "MVP", "SP", "SSP", "F1", "UD", "OPC", "NOW", "SPX", "SPA",
+        "II", "III", "IV", "VI", "VII", "VIII", "IX", "X", "XL",
+    }
+)
+_LOWER_SET_CONNECTORS: frozenset[str] = frozenset(
+    {"of", "the", "and", "in", "for", "on", "at", "by", "to", "de", "la", "vs", "a", "an"}
+)
+
+
+def _title_case_set_token(tok: str, *, is_edge: bool, preserve_mixed: bool) -> str:
+    if not tok:
+        return tok
+    if tok == "&" or tok.startswith("'") or tok.isdigit():
+        return tok
+    up = tok.upper()
+    if up in _UPPER_SET_TOKENS:
+        return up
+    if "-" in tok:
+        parts = tok.split("-")
+        return "-".join(
+            _title_case_set_token(p, is_edge=(is_edge and idx == 0), preserve_mixed=preserve_mixed)
+            for idx, p in enumerate(parts)
+        )
+    low = tok.lower()
+    if not is_edge and low in _LOWER_SET_CONNECTORS:
+        return low
+    if preserve_mixed and any(ch.isupper() for ch in tok[1:]) and not tok.isupper():
+        return tok[0].upper() + tok[1:]
+    if tok[0].isalpha():
+        return tok[0].upper() + tok[1:].lower()
+    return tok
+
+
+def normalize_set_name_casing(
+    name: Any,
+    *,
+    canonical_lookup: Optional[dict[str, str]] = None,
+    canonical_names: Optional[Sequence[str]] = None,
+) -> str:
+    """
+    Canonicalizes set-name whitespace and casing so case variants (e.g.
+    `'2026 topps baseball'` vs `'2026 Topps Baseball'`, `'Unknown set'` vs
+    `'Unknown Set'`) collapse to a single consistent Title-Case / canonical display name.
+    """
+    clean = _db.normalize_set_name(name)
+    if not clean:
+        return ""
+    cf = clean.casefold()
+    if cf == "unknown set":
+        return "Unknown Set"
+
+    if canonical_lookup:
+        hit = canonical_lookup.get(cf)
+        if hit:
+            return hit
+    if canonical_names:
+        for cand in canonical_names:
+            c_clean = _db.normalize_set_name(cand)
+            if c_clean and c_clean.casefold() == cf:
+                return c_clean
+
+    # Collapse spaces around '&' neatly before tokenizing
+    clean = re.sub(r"\s*&\s*", " & ", clean)
+    clean = re.sub(r"\s+", " ", clean).strip()
+    is_all_upper = clean.isupper()
+    is_all_lower = clean.islower()
+    preserve_mixed = not (is_all_upper or is_all_lower)
+
+    tokens = clean.split(" ")
+    last_i = len(tokens) - 1
+    out_tokens = [
+        _title_case_set_token(tok, is_edge=(i == 0 or i == last_i), preserve_mixed=preserve_mixed)
+        for i, tok in enumerate(tokens)
+    ]
+    res = " ".join(out_tokens)
+    res = re.sub(r"\bAllen\s*&\s*Ginter\b", "Allen & Ginter", res, flags=re.IGNORECASE)
+    return res
+
+
+def build_canonical_set_name_lookup(
+    set_checklists_dir: Optional[Path] = None,
+    directory_csv: Optional[Path] = None,
+) -> dict[str, str]:
+    """
+    Builds a `{casefolded_name: canonical_display_name}` lookup from
+    `Set_Checklists/*.csv` and `TCDB_Set_Directory.csv`.
+    """
+    lookup: dict[str, str] = {"unknown set": "Unknown Set"}
+
+    def _resolve_dir_csv() -> Path:
+        if directory_csv is not None:
+            return Path(directory_csv)
+        cand_cfg = getattr(_cfg, "MASTER_DIRECTORY_CSV_FILE", None)
+        if cand_cfg is not None:
+            return Path(cand_cfg)
+        return _cfg.get_live_base_dir() / "Data" / "Checklists_and_Resources" / "TCDB_Set_Directory.csv"
+
+    def _resolve_chk_dir() -> Path:
+        if set_checklists_dir is not None:
+            return Path(set_checklists_dir)
+        cand_cfg = getattr(_cfg, "SET_CHECKLISTS_DIR", None)
+        if cand_cfg is not None:
+            return Path(cand_cfg)
+        return _cfg.get_live_base_dir() / "Data" / "Checklists_and_Resources" / "Set_Checklists"
+
+    dir_p = _resolve_dir_csv()
+    if dir_p.exists() and dir_p.is_file():
+        try:
+            df_d = pd.read_csv(dir_p, dtype=str, keep_default_na=False, usecols=lambda c: c in ("Set_Name",))
+            for raw_sn in df_d.get("Set_Name", []):
+                sn = _db.normalize_set_name(raw_sn)
+                if sn:
+                    lookup.setdefault(sn.casefold(), sn)
+        except Exception:
+            pass
+
+    chk_d = _resolve_chk_dir()
+    if chk_d.exists() and chk_d.is_dir():
+        try:
+            for csv_p in sorted(chk_d.glob("*.csv")):
+                if not csv_p.is_file():
+                    continue
+                disp = _db.normalize_set_name(csv_p.stem.replace("_", " "))
+                if disp:
+                    lookup[disp.casefold()] = disp
+        except Exception:
+            pass
+
+    return lookup
+
+
 def _is_franchise_only_player(player_s: str) -> bool:
     clean = str(player_s or "").strip()
     if not clean:
@@ -478,7 +612,7 @@ def _evaluate_checklist_dataframe(df: pd.DataFrame) -> dict[str, list[tuple[int,
 
         # Build exact duplicate key `(Set, Subset, Card Number, Player, Print Run)`
         if cn_low not in ("", "nan", "none", "null", "<na>"):
-            norm_s = _db.normalize_set_name(s_raw)
+            norm_s = normalize_set_name_casing(_db.normalize_set_name(s_raw)).casefold()
             norm_sub = sub_raw or "Base"
             norm_cn = cn_clean.upper()
             norm_plr = re.sub(r"\s+", " ", plr_raw).strip().lower()
@@ -1081,6 +1215,9 @@ def apply_auto_clean_to_dataframe(
         }
 
     work_df = df.reset_index(drop=True)
+    if "Set" in work_df.columns:
+        canon_lkp = build_canonical_set_name_lookup()
+        work_df["Set"] = work_df["Set"].map(lambda v: normalize_set_name_casing(v, canonical_lookup=canon_lkp))
     before_rows = int(len(work_df))
     eval_hits = _evaluate_checklist_dataframe(work_df)
 
@@ -1145,8 +1282,10 @@ __all__ = [
     "DEFAULT_CATEGORY_STATES",
     "QUARANTINE_META_COLUMNS",
     "apply_auto_clean_to_dataframe",
+    "build_canonical_set_name_lookup",
     "clean_checklist_issues",
     "load_checklist_cleanup_rules",
+    "normalize_set_name_casing",
     "restore_quarantined_rows",
     "save_checklist_cleanup_rules",
     "scan_checklist_issues",

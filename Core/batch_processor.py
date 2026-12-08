@@ -58,8 +58,12 @@ from Core.market_engine import (
 )
 from Core.parallel_inference import (
     classify_subset_size_family,
+    classify_subset_taxonomy,
     disambiguate_mini_back_variation,
+    extract_ocr_serial_from_bundle,
     filter_candidates_by_card_size,
+    infer_known_insert_roots_from_subsets,
+    rarity_guardrail_context,
 )
 
 # ==============================================================================
@@ -1917,6 +1921,7 @@ def process_scan_batch(
     reviewed_by_card: Optional[dict] = None,
     reviewed_parallels: Optional[dict] = None,
     parallel_heavy_mode: bool = False,
+    parallel_heavy_stack: Optional[bool] = None,
     default_raw_price: float = 1.00,
     locked_set: Optional[str] = None,
     locked_subset: Optional[str] = None,
@@ -2103,6 +2108,7 @@ def process_scan_batch(
             auto_delete_multifeeds=auto_delete_multifeeds,
             permanent_delete_multifeeds=permanent_delete_multifeeds,
             parallel_heavy_mode=parallel_heavy_mode,
+            parallel_heavy_stack=parallel_heavy_stack,
             default_raw_price=default_raw_price,
             allow_cardsight=allow_cardsight,
             progress_callback=progress_callback,
@@ -2145,6 +2151,7 @@ def _process_batch_v2_locked(
     auto_delete_multifeeds: bool = True,
     permanent_delete_multifeeds: bool = False,
     parallel_heavy_mode: bool = False,
+    parallel_heavy_stack: Optional[bool] = None,
     default_raw_price: float = 1.0,
     allow_cardsight: bool = False,
     progress_callback: Optional[Callable[[int, int, dict], None]] = None,
@@ -2210,7 +2217,7 @@ def _process_batch_v2_locked(
     )
 
     manifest_columns = list(BATCH_MANIFEST_COLUMNS)
-    for _extra_col in ("Print Label", "Card_Size", "Stage2_Status") + GRADED_MANIFEST_COLUMNS + STACK_MANIFEST_COLUMNS:
+    for _extra_col in ("Print Label", "Card_Size", "Stage2_Status", "Subset_Family", "Subset_Tier") + GRADED_MANIFEST_COLUMNS + STACK_MANIFEST_COLUMNS:
         if _extra_col not in manifest_columns:
             manifest_columns.append(_extra_col)
     _inproc_cs_calls_used = 0
@@ -3499,39 +3506,58 @@ def _process_batch_v2_locked(
                     cur_excluded_identities,
                 )
 
+            eff_parallel_heavy_stack = bool(
+                parallel_heavy_mode
+                or parallel_heavy_stack
+                or (cur_slice_meta or {}).get("parallel_heavy_stack")
+                or (cur_slice_meta or {}).get("parallel_heavy_mode")
+                or any(
+                    bool(r.get("parallel_heavy_stack") or r.get("parallel_heavy_mode"))
+                    for r in (norm_scope_rules or scope_filters or [])
+                    if isinstance(r, dict)
+                )
+            )
+            ocr_serial_pr = extract_ocr_serial_from_bundle(ocr_bundle)
+
             _prev_rt_cs = RUNTIME_CONFIG.get("enable_cardsight_fallback", True)
             RUNTIME_CONFIG["enable_cardsight_fallback"] = False
             try:
-                id_res = _call_with_supported_kwargs(
-                    vg.identify_and_verify_card_pipeline,
-                    front_img=front_img,
-                    back_oriented=back_oriented,
-                    front_box=front_box_px,
-                    back_box=back_box_px,
-                    ocr_bundle=ocr_bundle,
-                    active_root_df=eff_unit_root_df,
-                    full_root_df=eff_full_root_df,
-                    parallels_map=eff_unit_pmap,
-                    ordinary_roots=ordinary_roots,
-                    template_catalog=template_catalog,
-                    reviewed_by_card=reviewed_by_card,
-                    reviewed_parallels=reviewed_parallels,
-                    clean_locked_set=clean_locked_set,
-                    clean_locked_subset=clean_locked_subset,
-                    scope_filters=norm_scope_rules if norm_scope_rules else scope_filters,
-                    parallel_heavy_mode=parallel_heavy_mode,
-                    stamped_pr=None,
-                    batch_visual_memory=batch_visual_memory,
-                    log_cb=log_cb,
-                    print_run_map=print_run_map,
-                    front_id_crop_img=front_id_crop_img,
-                    back_id_crop_img=back_id_crop_img,
-                    card_size_override=effective_card_size,
-                    holder_type=unit.holder_type,
-                    excluded_identities=cur_excluded_identities,
-                    allow_cardsight=False,
-                    source_hint=f"{batch_name}/{unit.source_key}",
-                )
+                with rarity_guardrail_context(
+                    parallel_heavy_stack=eff_parallel_heavy_stack,
+                    serial_detected=bool(ocr_serial_pr),
+                    ocr_print_run=ocr_serial_pr or None,
+                ):
+                    id_res = _call_with_supported_kwargs(
+                        vg.identify_and_verify_card_pipeline,
+                        front_img=front_img,
+                        back_oriented=back_oriented,
+                        front_box=front_box_px,
+                        back_box=back_box_px,
+                        ocr_bundle=ocr_bundle,
+                        active_root_df=eff_unit_root_df,
+                        full_root_df=eff_full_root_df,
+                        parallels_map=eff_unit_pmap,
+                        ordinary_roots=ordinary_roots,
+                        template_catalog=template_catalog,
+                        reviewed_by_card=reviewed_by_card,
+                        reviewed_parallels=reviewed_parallels,
+                        clean_locked_set=clean_locked_set,
+                        clean_locked_subset=clean_locked_subset,
+                        scope_filters=norm_scope_rules if norm_scope_rules else scope_filters,
+                        parallel_heavy_mode=eff_parallel_heavy_stack,
+                        parallel_heavy_stack=eff_parallel_heavy_stack,
+                        stamped_pr=ocr_serial_pr or None,
+                        batch_visual_memory=batch_visual_memory,
+                        log_cb=log_cb,
+                        print_run_map=print_run_map,
+                        front_id_crop_img=front_id_crop_img,
+                        back_id_crop_img=back_id_crop_img,
+                        card_size_override=effective_card_size,
+                        holder_type=unit.holder_type,
+                        excluded_identities=cur_excluded_identities,
+                        allow_cardsight=False,
+                        source_hint=f"{batch_name}/{unit.source_key}",
+                    )
             finally:
                 RUNTIME_CONFIG["enable_cardsight_fallback"] = _prev_rt_cs
 
@@ -4394,6 +4420,20 @@ def _process_batch_v2_locked(
             eff_unk_bool = bool(id_res.get("Unknown_Card", False)) or (
                 set_name == "Unknown Set" and player_name in ("Unknown Card", "Unknown Player", "")
             )
+            if eff_unk_bool:
+                rec_sub_family = ""
+                rec_sub_tier = ""
+            else:
+                _card_tax = classify_subset_taxonomy(
+                    chosen_sub,
+                    set_name=set_name,
+                    print_run=pr_val,
+                    card_numbers=[cnum_str] if cnum_str else None,
+                    base_card_numbers={norm(cnum_str)} if any(canonical_subset_key(s, set_name) == "BASE" for s in (valid_subsets or [])) and cnum_str else None,
+                    known_insert_roots=infer_known_insert_roots_from_subsets(valid_subsets or [], set_name=set_name) or None,
+                )
+                rec_sub_family = str(_card_tax["subset_family"])
+                rec_sub_tier = str(int(_card_tax["subset_tier"]))
 
             base_rec = {
                 "Scan_Order": str(eff_seq_order),
@@ -4404,6 +4444,8 @@ def _process_batch_v2_locked(
                 "Review_Reason": rev_reason if needs_rev else "",
                 "Set": "Unknown Set" if eff_unk_bool else set_name,
                 "Subset_Parallel": "Unknown" if eff_unk_bool else chosen_sub,
+                "Subset_Family": rec_sub_family,
+                "Subset_Tier": rec_sub_tier,
                 "Card_Number": f"#{cnum_str}",
                 "Player": "Unknown Card" if eff_unk_bool else player_name,
                 "Team": team_name,
@@ -4509,6 +4551,10 @@ def _process_batch_v2_locked(
                 "excluded_identities": cur_excluded_identities,
                 "unknown_card": eff_unk_bool,
                 "priority_lane": cur_priority_lane,
+                "subset_family": rec_sub_family,
+                "subset_tier": int(rec_sub_tier) if rec_sub_tier.isdigit() else None,
+                "parallel_heavy_stack": eff_parallel_heavy_stack,
+                "ocr_serial_detected": bool(ocr_serial_pr or det_pr_scan),
                 "phase_timings": {
                     "load_s": round(t_load_s, 4),
                     "fb_heuristic_s": round(t_fb_heuristic_s, 4),
@@ -4781,6 +4827,7 @@ def process_scan_micro_slice(
     auto_delete_multifeeds: bool = True,
     permanent_delete_multifeeds: bool = False,
     parallel_heavy_mode: bool = False,
+    parallel_heavy_stack: Optional[bool] = None,
     default_raw_price: float = 1.0,
     allow_cardsight: bool = False,
     queue_db_path: Optional[Path] = None,
@@ -4882,6 +4929,7 @@ def process_scan_micro_slice(
         auto_delete_multifeeds=auto_delete_multifeeds,
         permanent_delete_multifeeds=permanent_delete_multifeeds,
         parallel_heavy_mode=parallel_heavy_mode,
+        parallel_heavy_stack=parallel_heavy_stack,
         default_raw_price=default_raw_price,
         allow_cardsight=allow_cardsight,
         progress_callback=progress_callback,
