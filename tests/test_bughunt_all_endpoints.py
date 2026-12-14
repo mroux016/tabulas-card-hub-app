@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ast
+import base64
 from decimal import Decimal
 import io
 import json
@@ -9,6 +10,7 @@ import os
 import re
 import subprocess
 import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -31,13 +33,16 @@ import Core.comp_sources as comp_sources
 import Core.config as core_config
 import Core.database as core_database
 import Core.graded_cards as graded_cards
+import Core.health_checks as health_checks
 import Core.inventory_analytics as inventory_analytics
 import Core.label_engine as label_engine
 import Core.marketplace_hub as marketplace_hub
 import Core.master_logger as master_logger
+import Core.pack_odds_engine as pack_odds_engine
 import Core.pricing_policy as pricing_policy
 import Core.rate_learner as rate_learner
 import Core.sales_engine as sales_engine
+import Core.scraper_engine as scraper_engine
 import Core.secret_vault as secret_vault
 import Core.valuation_engine as valuation_engine
 import Core.valuation_store as valuation_store
@@ -535,7 +540,8 @@ def isolated_bughunt_server(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     set_lib = tmp_path / "SetLib"
     arc_dir = tmp_path / "Archive"
     vault_dir = tmp_path / "Vault"
-    for d in (base_dir, set_lib, arc_dir, vault_dir):
+    sandbox_dir = tmp_path / "SandboxData"
+    for d in (base_dir, set_lib, arc_dir, vault_dir, sandbox_dir, base_dir / "Downloads", base_dir / "Cache" / "Checklists" / "Checkpoints"):
         d.mkdir(parents=True, exist_ok=True)
 
     monkeypatch.setenv("CARDS_BASE_DIR", str(base_dir))
@@ -543,9 +549,16 @@ def isolated_bughunt_server(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv("TABULAS_ARCHIVE_DIR", str(arc_dir))
     monkeypatch.setenv("TABULAS_TEST_VAULT_DIR", str(vault_dir))
     monkeypatch.setenv("TABULAS_LEGACY_ARCHIVE_DIR", "NONE")
+    monkeypatch.setenv("TABULAS_DISABLE_HEALTH_NET_PROBES", "1")
 
     seeded = _seed_isolated_dataset(base_dir, set_lib)
     secret_vault.clear_all_mobile_sessions()
+    pack_odds_engine.clear_pack_odds_cache()
+
+    stale_tmp = base_dir / "Cache" / "System" / "bughunt_stale.tmp"
+    stale_tmp.write_text("stale", encoding="utf-8")
+    aged_ts = time.time() - 3600.0
+    os.utime(stale_tmp, (aged_ts, aged_ts))
 
     path_overrides = {
         "BASE_DIR": base_dir,
@@ -553,6 +566,12 @@ def isolated_bughunt_server(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         "DATA_DIR": base_dir / "Data",
         "CACHE_DIR": base_dir / "Cache",
         "CACHE_SYSTEM_DIR": base_dir / "Cache" / "System",
+        "CACHE_CHECKLISTS_DIR": base_dir / "Cache" / "Checklists",
+        "CACHE_CHECKPOINTS_DIR": base_dir / "Cache" / "Checklists" / "Checkpoints",
+        "DOWNLOADED_FILES_DIR": base_dir / "Downloads",
+        "SETTINGS_DIR": base_dir / "Data" / "Settings",
+        "APP_MODE_FILE": base_dir / "Cache" / "System" / "app_mode.json",
+        "SANDBOX_DATA_DIR": sandbox_dir,
         "LOGS_DIR": base_dir / "Cache" / "System",
         "LOGS_ROOT_DIR": base_dir / "Logs",
         "DAILY_LOGS_ROOT": base_dir / "Logs" / "Logs",
@@ -588,13 +607,16 @@ def isolated_bughunt_server(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         "ARCHIVE_SCAN_PATH": arc_dir / "Raw_Scans",
         "PROCESSED_ARCHIVE_DIR": arc_dir / "Committed_Batches",
     }
-    for mod in (core_config, core_database, cli, hub, label_engine, sales_engine):
+    for mod in (core_config, core_database, cli, hub, label_engine, sales_engine, scraper_engine, pack_odds_engine, health_checks):
         for attr_k, attr_v in path_overrides.items():
             if hasattr(mod, attr_k):
                 monkeypatch.setattr(mod, attr_k, attr_v)
 
     val_db_path = base_dir / "Cache" / "System" / "valuation_cache.sqlite3"
     monkeypatch.setattr(hub, "_DEFAULT_VALUATION_DB_PATH", val_db_path)
+    monkeypatch.setattr(valuation_store, "DEFAULT_VALUATION_DB_PATH", val_db_path, raising=False)
+    if hasattr(valuation_engine, "DEFAULT_VALUATION_DB_PATH"):
+        monkeypatch.setattr(valuation_engine, "DEFAULT_VALUATION_DB_PATH", val_db_path)
 
     def _mock_val_transport(req: dict[str, Any]) -> Any:
         src = str(req.get("source") or "")
@@ -1132,6 +1154,16 @@ def test_programmatic_100_percent_route_coverage_and_zero_500s(isolated_bughunt_
             unexpected_500s.append((method, path, st, body or raw_b.decode("utf-8", errors="replace")[:300]))
         return st, body
 
+    for html_route in ("/", "/index.html"):
+        st_h, hdrs_h, _b_h, _raw_h = call("GET", html_route)
+        assert st_h == 200
+        hdrs_low = {str(k).lower(): str(v) for k, v in hdrs_h.items()}
+        assert "no-store" in hdrs_low.get("cache-control", "")
+        assert "no-cache" in hdrs_low.get("cache-control", "")
+        assert "must-revalidate" in hdrs_low.get("cache-control", "")
+        assert hdrs_low.get("pragma", "").lower() == "no-cache"
+        assert hdrs_low.get("expires", "") == "0"
+
     # --- 1. Exercise 100% of GET routes ---
     get_calls = [
         "/",
@@ -1206,6 +1238,11 @@ def test_programmatic_100_percent_route_coverage_and_zero_500s(isolated_bughunt_
         "/api/maintenance/reconcile-downloads/status",
         "/api/jobs/checkpoints",
         "/api/config/tracked-sets",
+        "/api/tracked-sets/health",
+        "/api/health/full",
+        "/api/jobs/live",
+        "/api/sandbox/status",
+        "/api/market/active-supply?sku=1000001",
         "/api/notifications",
         "/api/sold-cards",
         "/api/inventory/card-level",
@@ -1261,6 +1298,7 @@ def test_programmatic_100_percent_route_coverage_and_zero_500s(isolated_bughunt_
         hit("POST", "/api/set-library/action", {"action": sl_act, "dryRun": True})
 
     hit("POST", "/api/config/tracked-sets", ["2026 Topps Baseball"])
+    hit("POST", "/api/tracked-sets/recover", {})
     hit("POST", "/api/config/set-cart", [])
     hit("POST", "/api/schedules", [])
     hit("POST", "/api/expenses", {"pricing_strategy": {"target_profit_margin_pct": 22.0}, "applyToInventory": False})
@@ -1280,6 +1318,17 @@ def test_programmatic_100_percent_route_coverage_and_zero_500s(isolated_bughunt_
     hit("POST", "/api/inventory/print-label", {"print_label": "Yes", "skus": ["1000001"]})
 
     hit("POST", "/api/dev/prototypes/rebuild", {"incremental": True})
+    st_bu, b_bu = hit(
+        "POST",
+        "/api/batches/bulk-update",
+        {
+            "batchName": b_name,
+            "skus": ["2000001"],
+            "fields": {"Subset_Parallel": "Base", "Print_Run": "", "clearPrintRun": True, "Needs_Review": "False"},
+            "applyToStack": True,
+        },
+    )
+    assert st_bu == 200 and b_bu.get("success") is True and int(b_bu.get("updatedCount") or 0) >= 1
     hit("POST", "/api/batches/stacks/kick-out", {"batch_name": b_name, "sku": "2000001"})
     hit("POST", "/api/batches/stacks/merge", {"batch_name": b_name, "skus": ["2000001"]})
     hit("POST", "/api/batches/stacks/restack", {"batch_name": b_name})
@@ -1428,6 +1477,24 @@ def test_programmatic_100_percent_route_coverage_and_zero_500s(isolated_bughunt_
 
     hit("POST", "/api/system/maintenance", {})
     hit("POST", "/api/system/restart", {"force": True})
+    hit("POST", "/api/sandbox/toggle", {"enabled": False, "confirm": True})
+    hit("POST", "/api/health/fix/stale_temp", {})
+    st_sf, b_sf = hit("POST", "/api/health/fix/stale_temp_files", {})
+    assert st_sf == 200 and b_sf.get("ok") is True
+    hit("POST", "/api/market/active-supply/refresh", {"skus": ["1000001"], "limit": 1})
+    hit("POST", "/api/devtools/refresh-pack-odds", {"fetch_online": False})
+    sample_pdf_b64 = base64.b64encode(b"%PDF-1.4\n1 0 obj<<>>endobj\ntrailer<<>>\n%%EOF\n").decode("ascii")
+    st_po, b_po = hit(
+        "POST",
+        "/api/pack-odds/upload",
+        {
+            "filename": "2026_Topps_Odds.pdf",
+            "set_name": "2026 Topps Baseball",
+            "source_type": "auto",
+            "content_base64": sample_pdf_b64,
+        },
+    )
+    assert st_po == 200 and b_po.get("success") is True
     hit("POST", "/api/compute/settings", {"compute_mode": "auto"})
     hit("POST", "/api/compute/benchmark", {})
 

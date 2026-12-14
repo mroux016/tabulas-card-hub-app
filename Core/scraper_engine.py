@@ -3209,6 +3209,7 @@ def get_tracked_sets_health() -> dict:
         "trackedCount": tracked_count,
         "localChecklistCount": len(local_entries),
         "missingCount": missing_count,
+        "missing_from_tracked_count": missing_count,
         "needsRecovery": missing_count > 0,
     }
 
