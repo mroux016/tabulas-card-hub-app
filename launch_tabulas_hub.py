@@ -7,6 +7,7 @@ from __future__ import annotations
 __version__ = "0.25.0-beta.9"
 __last_updated__ = "2026-12-01 15:00:00"
 import argparse
+from collections import OrderedDict
 import contextlib
 import csv
 from datetime import date as _dt_date, datetime as _dt_datetime, time as _dt_time
@@ -1119,8 +1120,9 @@ def _build_tabulas_react_html_v2(jsx_path: Path) -> str:
 # MTIME-KEYED IN-MEMORY CHECKLIST CACHE & SKU RANGE PARSER
 # ==============================================================================
 _MEM_CACHE_LOCK = threading.RLock()
+_SHUTDOWN_EVENT = threading.Event()
 _CHK_MASTER_CACHE = {"mtime": -1.0, "path": "", "df": None, "known_sets": [], "known_years": []}
-_CHK_SET_CACHE: dict[str, tuple[float, object]] = {}
+_CHK_SET_CACHE: "OrderedDict[str, tuple[float, object]]" = OrderedDict()
 _INV_MEM_CACHE = {"mtime": -1.0, "rows": []}
 _DIR_MEM_CACHE = {"mtime": -1.0, "rows": []}
 
@@ -1197,13 +1199,27 @@ def _build_undo_memory_server_context() -> dict:
 
     def _stop_http_server() -> None:
         global _ACTIVE_HTTP_SERVER, _ACTIVE_WEBVIEW_WINDOW
+        _SHUTDOWN_EVENT.set()
+        _LANES_REFRESH_STOP.set()
+        _LANES_REFRESH_WAKE.set()
+        try:
+            from Core.maintenance_scheduler import stop_maintenance_scheduler_daemon
+
+            stop_maintenance_scheduler_daemon()
+        except Exception:
+            pass
         win = _ACTIVE_WEBVIEW_WINDOW
         _ACTIVE_WEBVIEW_WINDOW = None
         if win is not None:
-            try:
-                win.destroy()
-            except Exception:
-                pass
+            def _do_win_destroy():
+                try:
+                    win.destroy()
+                except Exception:
+                    pass
+
+            t_win = threading.Thread(target=_do_win_destroy, daemon=True, name="tabulas-win-destroy")
+            t_win.start()
+            t_win.join(timeout=1.0)
         srv = _ACTIVE_HTTP_SERVER
         _ACTIVE_HTTP_SERVER = None
         if srv is not None:
@@ -1220,7 +1236,7 @@ def _build_undo_memory_server_context() -> dict:
             t_stop = threading.Thread(target=_do_srv_stop, daemon=True, name="tabulas-http-stop")
             t_stop.start()
             if threading.current_thread().name != "tabulas-http-stop":
-                t_stop.join(timeout=2.0)
+                t_stop.join(timeout=1.5)
 
     return {
         "get_hub_cache_stats": _get_hub_cache_stats,
@@ -1231,6 +1247,7 @@ def _build_undo_memory_server_context() -> dict:
         "update_inline_task": _update_inline_task,
         "end_inline_task": _end_inline_task,
         "stop_http_server": _stop_http_server,
+        "shutdown_event": _SHUTDOWN_EVENT,
         "server_pid": os.getpid(),
     }
 
@@ -2057,9 +2074,13 @@ def _get_cached_checklist_df_and_mtime(set_name: str = "") -> tuple[Any, Optiona
                 key = str(cand_csv)
                 cached = _CHK_SET_CACHE.get(key)
                 if cached is not None and cached[0] == mt_ns:
+                    _CHK_SET_CACHE.move_to_end(key)
                     return cached[1], mt_ns
                 df_s = _ensure_cols(pd.read_csv(cand_csv, dtype=str, keep_default_na=False))
                 _CHK_SET_CACHE[key] = (mt_ns, df_s)
+                _CHK_SET_CACHE.move_to_end(key)
+                while len(_CHK_SET_CACHE) > 24:
+                    _CHK_SET_CACHE.popitem(last=False)
                 return df_s, mt_ns
 
         if not CHECKLIST_PATH.exists():
@@ -2071,6 +2092,9 @@ def _get_cached_checklist_df_and_mtime(set_name: str = "") -> tuple[Any, Optiona
             or _CHK_MASTER_CACHE["mtime"] != mt_master_ns
             or _CHK_MASTER_CACHE.get("path") != str(CHECKLIST_PATH)
         ):
+            # Evict stale master slice views before replacing master DataFrame
+            for old_sk in [k for k in _CHK_SET_CACHE if str(k).startswith("__master_slice__::")]:
+                _CHK_SET_CACHE.pop(old_sk, None)
             df_m = _ensure_cols(pd.read_csv(CHECKLIST_PATH, dtype=str, keep_default_na=False))
             k_sets_cf: dict[str, str] = {}
             for raw_s in df_m["Set"].dropna().unique().tolist():
@@ -2094,9 +2118,13 @@ def _get_cached_checklist_df_and_mtime(set_name: str = "") -> tuple[Any, Optiona
             slice_key = f"__master_slice__::{set_name.strip().casefold()}"
             cached_slice = _CHK_SET_CACHE.get(slice_key)
             if cached_slice is not None and cached_slice[0] == mt_master_ns:
+                _CHK_SET_CACHE.move_to_end(slice_key)
                 return cached_slice[1], mt_master_ns
-            df_slice = master_df[master_df["Set"].astype(str).str.strip().str.casefold() == set_name.strip().casefold()]
+            df_slice = master_df[master_df["Set"].astype(str).str.strip().str.casefold() == set_name.strip().casefold()].copy()
             _CHK_SET_CACHE[slice_key] = (mt_master_ns, df_slice)
+            _CHK_SET_CACHE.move_to_end(slice_key)
+            while len(_CHK_SET_CACHE) > 24:
+                _CHK_SET_CACHE.popitem(last=False)
             return df_slice, mt_master_ns
         return master_df, mt_master_ns
 
@@ -2590,7 +2618,7 @@ def _discover_uncommitted_batches(include_cards_for: str = "") -> list[dict]:
                         if vmk in m_entry and m_entry[vmk] is not None:
                             row_copy[vmk] = m_entry[vmk]
                 tagged_rows.append(row_copy)
-            enrich_batch_cards_for_guided_review(d, d.name, tagged_rows, items_meta)
+            enrich_batch_cards_for_guided_review(d, d.name, tagged_rows, items_meta, include_subset_options=False)
         lock_reason = str(lock_map.get(d.name) or "")
         out.append({
             "batchName": d.name,
@@ -3657,7 +3685,7 @@ def _collect_live_lanes_snapshot_once() -> tuple[str, dict]:
 
 
 def _lanes_snapshot_refresher_loop() -> None:
-    while not _LANES_REFRESH_STOP.is_set():
+    while not _LANES_REFRESH_STOP.is_set() and not _SHUTDOWN_EVENT.is_set():
         try:
             _collect_live_lanes_snapshot_once()
         except Exception:
@@ -7500,6 +7528,45 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                     "force": force_flag,
                 }
             )
+            return
+
+        if route == "/api/batches/bulk-update" and isinstance(payload, dict):
+            from Core.review_api_helpers import bulk_update_batch_cards
+
+            b_name = str(payload.get("batchName") or payload.get("batch_name") or "").strip()
+            b_dir = BATCHES_DIR / b_name
+            man_p = b_dir / "Batch_Inventory_Manifest.csv"
+            if not b_name or not man_p.exists():
+                self._send_json({"ok": False, "success": False, "error": f"Batch manifest not found in {BATCHES_DIR}: {b_name}"}, status=404)
+                return
+            skus_in = payload.get("skus")
+            fields_in = payload.get("fields")
+            if not isinstance(skus_in, list) or not skus_in or not isinstance(fields_in, dict):
+                self._send_json({"ok": False, "success": False, "error": "Expected non-empty 'skus' list and 'fields' dict."}, status=400)
+                return
+            raw_apply_stack = (
+                payload.get("apply_to_stack")
+                if "apply_to_stack" in payload
+                else payload.get("applyToStack")
+            )
+            apply_stack_flag = bool(raw_apply_stack) if not isinstance(raw_apply_stack, str) else raw_apply_stack.strip().lower() in ("1", "true", "yes", "on")
+            res_bulk = bulk_update_batch_cards(
+                b_dir,
+                b_name,
+                skus_in,
+                fields_in,
+                apply_to_stack=apply_stack_flag,
+            )
+            if res_bulk.get("success"):
+                _bump_revision("batches")
+                _log_ui_action_to_file(
+                    "Batch",
+                    f"Bulk updated {res_bulk.get('updatedCount', 0)} card(s) in {b_name}",
+                    f"applyToStack={apply_stack_flag}, renamed={res_bulk.get('renamedCount', 0)}",
+                )
+                self._send_json(res_bulk)
+            else:
+                self._send_json(res_bulk, status=400)
             return
 
         if route == "/api/batches/update" and isinstance(payload, dict):
@@ -11764,12 +11831,22 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                 self._send_json({"success": True, "lanes": _get_live_lanes_and_logs()})
                 return
             import cli
-            target_lane_stop = str(payload.get("lane") or "slot_1")
-            cli.stop_active_job(lane=target_lane_stop)
+            from Core.health_checks import resolve_job_lane
+
+            if lane_arg.lower() == "all":
+                all_states = cli.get_all_lanes_state() or {}
+                for l_nm, st_l in all_states.items():
+                    if isinstance(st_l, dict) and str(st_l.get("status") or "").upper() in ("RUNNING", "PAUSED", "STARTING", "QUEUED"):
+                        cli.stop_active_job(lane=l_nm, wait_timeout=1.5)
+                target_lane_stop = "all"
+            else:
+                target_lane_stop = resolve_job_lane(payload, cli_mod=cli)
+                cli.stop_active_job(lane=target_lane_stop, wait_timeout=1.5)
             _bump_revision("lanes")
             _bump_revision("checkpoints")
+            wake_lanes_snapshot_refresher()
             _log_worker_event_safe("job_stop", lane=target_lane_stop)
-            self._send_json({"success": True, "lanes": _get_live_lanes_and_logs()})
+            self._send_json({"ok": True, "success": True, "lane": target_lane_stop, "lanes": _get_live_lanes_and_logs()})
             return
 
         if route == "/api/jobs/pause" and isinstance(payload, dict):
@@ -12754,7 +12831,7 @@ def launch_zero_node_python_react_server(port: int = 5000, force_browser: bool =
         pass
     try:
         from Core.maintenance_scheduler import start_maintenance_scheduler_daemon
-        start_maintenance_scheduler_daemon(poll_seconds=60)
+        start_maintenance_scheduler_daemon(poll_seconds=60, shutdown_event=_SHUTDOWN_EVENT)
     except Exception:
         pass
 

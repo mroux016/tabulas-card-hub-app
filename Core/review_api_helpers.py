@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import contextlib
 import copy
+from collections import OrderedDict
 import csv
 import io
 import json
@@ -2594,6 +2595,75 @@ def build_parallel_options_payload(
         for p_name in parallels_sorted
     ]
 
+    # Enriched common-to-rare subset_options + Quick Base metadata (bounded per-set LRU cache)
+    po_sig: tuple[int, int] = (0, 0)
+    try:
+        from Core.pack_odds_engine import get_pack_odds_json_path
+
+        po_p = get_pack_odds_json_path()
+        if po_p.is_file():
+            st_po = po_p.stat()
+            po_sig = (int(st_po.st_mtime_ns), int(st_po.st_size))
+    except Exception:
+        po_sig = (0, 0)
+
+    g_key = (
+        normalize_set_name(set_name),
+        cn_norm,
+        sub_clean or default_sub,
+        int(mtime_ns or 0),
+        po_sig,
+    )
+    guided_bundle: Optional[dict[str, Any]] = None
+    with _GUIDED_SUBSET_OPTS_LOCK:
+        hit_g = _GUIDED_SUBSET_OPTS_CACHE.get(g_key)
+        if hit_g is not None:
+            _GUIDED_SUBSET_OPTS_CACHE.move_to_end(g_key)
+            guided_bundle = hit_g
+
+    if guided_bundle is None:
+        cid_idx_g = get_set_checklist_cid_index(set_name) if set_name else _empty_set_checklist_cid_index("")
+        if cid_idx_g.get("empty") and matched_rows:
+            sub_rows_arg: Optional[list[dict[str, Any]]] = [
+                {
+                    "subset": r.get("eff_sub") or r.get("raw_subset") or "Base",
+                    "card_number": r.get("card_number") or cn_clean,
+                    "print_run": r.get("print_run") or "",
+                    "attributes": r.get("attributes") or "",
+                    "subset_family": r.get("subset_family") or "",
+                    "subset_tier": r.get("subset_tier") or "",
+                }
+                for r in matched_rows
+            ]
+        else:
+            sub_rows_arg = None
+
+        qb_res = resolve_quick_base(
+            set_name,
+            cn_clean,
+            sub_clean or default_sub,
+            subset_rows=sub_rows_arg,
+            cid_idx=None if sub_rows_arg else cid_idx_g,
+        )
+        sub_opts_enriched = build_guided_subset_options(
+            set_name,
+            cn_clean,
+            current_subset=sub_clean or default_sub,
+            subset_rows=sub_rows_arg,
+            cid_idx=None if sub_rows_arg else cid_idx_g,
+            extra_subsets=parallels_sorted,
+        )
+        guided_bundle = {
+            "subset_options": sub_opts_enriched,
+            "quick_base_target": qb_res["quick_base_target"],
+            "quick_base_label": qb_res["quick_base_label"],
+        }
+        with _GUIDED_SUBSET_OPTS_LOCK:
+            _GUIDED_SUBSET_OPTS_CACHE[g_key] = guided_bundle
+            _GUIDED_SUBSET_OPTS_CACHE.move_to_end(g_key)
+            while len(_GUIDED_SUBSET_OPTS_CACHE) > 64:
+                _GUIDED_SUBSET_OPTS_CACHE.popitem(last=False)
+
     return {
         "ok": True,
         "success": True,
@@ -2607,6 +2677,9 @@ def build_parallel_options_payload(
         "options": options_list,
         "printRuns": print_runs,
         "totalCount": len(parallels_sorted),
+        "subset_options": guided_bundle["subset_options"],
+        "quick_base_target": guided_bundle["quick_base_target"],
+        "quick_base_label": guided_bundle["quick_base_label"],
     }
 
 
@@ -2974,8 +3047,12 @@ _CHECKLIST_RAM_INDEX_LOCK = threading.RLock()
 _CHECKLIST_RAM_INDEX_CACHE: dict[Any, Any] = {}
 
 _SET_CHECKLIST_CID_LOCK = threading.RLock()
-_SET_CHECKLIST_CID_CACHE: dict[tuple[str, str, int, int], dict[str, Any]] = {}
-_MASTER_CHECKLIST_CID_FILE_CACHE: dict[tuple[str, int, int], dict[str, dict[str, Any]]] = {}
+_SET_CHECKLIST_CID_BUILD_LOCK = threading.Lock()
+_SET_CHECKLIST_CID_CACHE: OrderedDict[tuple[str, str, int, int], dict[str, Any]] = OrderedDict()
+_MASTER_CHECKLIST_CID_FILE_CACHE: OrderedDict[tuple[str, int, int, str], dict[str, Any]] = OrderedDict()
+
+_GUIDED_SUBSET_OPTS_LOCK = threading.Lock()
+_GUIDED_SUBSET_OPTS_CACHE: OrderedDict[tuple[Any, ...], dict[str, Any]] = OrderedDict()
 
 _SET_LIB_DIR_CACHE_LOCK = threading.RLock()
 _SET_LIB_DIR_CACHE: dict[str, tuple[int, list[tuple[Path, dict[str, Any]]]]] = {}
@@ -2988,6 +3065,24 @@ def clear_checklist_ram_index_cache() -> None:
     with _SET_CHECKLIST_CID_LOCK:
         _SET_CHECKLIST_CID_CACHE.clear()
         _MASTER_CHECKLIST_CID_FILE_CACHE.clear()
+    with _GUIDED_SUBSET_OPTS_LOCK:
+        _GUIDED_SUBSET_OPTS_CACHE.clear()
+
+
+def clear_review_api_caches() -> None:
+    """Clears all in-memory manifest, inventory, checklist, CID, and guided-options caches."""
+    for lock_obj, cache_attrs in (
+        (_MANIFEST_MEM_CACHE_LOCK, (_MANIFEST_MEM_CACHE, _ITEMS_META_MEM_CACHE)),
+        (_INV_FAST_MEM_LOCK, (_INV_FAST_MEM_CACHE,)),
+        (_DIAG_FAST_MEM_LOCK, (_DIAG_FAST_MEM_CACHE,)),
+        (_INV_IMG_LOC_LOCK, (_INV_IMG_LOC_CACHE,)),
+        (_CHK_FAST_INDEX_LOCK, (_CHK_FAST_INDEX_CACHE,)),
+        (_SET_LIB_DIR_CACHE_LOCK, (_SET_LIB_DIR_CACHE,)),
+    ):
+        with lock_obj:
+            for c_dict in cache_attrs:
+                c_dict.clear()
+    clear_checklist_ram_index_cache()
 
 
 def _extract_ram_index_dict_safe(ram_val: Any) -> Optional[dict[str, Any]]:
@@ -3532,6 +3627,75 @@ def fast_parallel_options(
         for p_name in parallels_sorted
     ]
 
+    # Enriched common-to-rare subset_options + Quick Base metadata (bounded per-set LRU cache)
+    po_sig: tuple[int, int] = (0, 0)
+    try:
+        from Core.pack_odds_engine import get_pack_odds_json_path
+
+        po_p = get_pack_odds_json_path()
+        if po_p.is_file():
+            st_po = po_p.stat()
+            po_sig = (int(st_po.st_mtime_ns), int(st_po.st_size))
+    except Exception:
+        po_sig = (0, 0)
+
+    g_key = (
+        normalize_set_name(set_name),
+        cn_norm,
+        sub_clean or default_sub,
+        int(mtime_ns or 0),
+        po_sig,
+    )
+    guided_bundle: Optional[dict[str, Any]] = None
+    with _GUIDED_SUBSET_OPTS_LOCK:
+        hit_g = _GUIDED_SUBSET_OPTS_CACHE.get(g_key)
+        if hit_g is not None:
+            _GUIDED_SUBSET_OPTS_CACHE.move_to_end(g_key)
+            guided_bundle = hit_g
+
+    if guided_bundle is None:
+        cid_idx_g = get_set_checklist_cid_index(set_name) if set_name else _empty_set_checklist_cid_index("")
+        if cid_idx_g.get("empty") and matched_rows:
+            sub_rows_arg: Optional[list[dict[str, Any]]] = [
+                {
+                    "subset": r.get("eff_sub") or r.get("raw_subset") or "Base",
+                    "card_number": r.get("card_number") or cn_clean,
+                    "print_run": r.get("print_run") or "",
+                    "attributes": r.get("attributes") or "",
+                    "subset_family": r.get("subset_family") or "",
+                    "subset_tier": r.get("subset_tier") or "",
+                }
+                for r in matched_rows
+            ]
+        else:
+            sub_rows_arg = None
+
+        qb_res = resolve_quick_base(
+            set_name,
+            cn_clean,
+            sub_clean or default_sub,
+            subset_rows=sub_rows_arg,
+            cid_idx=None if sub_rows_arg else cid_idx_g,
+        )
+        sub_opts_enriched = build_guided_subset_options(
+            set_name,
+            cn_clean,
+            current_subset=sub_clean or default_sub,
+            subset_rows=sub_rows_arg,
+            cid_idx=None if sub_rows_arg else cid_idx_g,
+            extra_subsets=parallels_sorted,
+        )
+        guided_bundle = {
+            "subset_options": sub_opts_enriched,
+            "quick_base_target": qb_res["quick_base_target"],
+            "quick_base_label": qb_res["quick_base_label"],
+        }
+        with _GUIDED_SUBSET_OPTS_LOCK:
+            _GUIDED_SUBSET_OPTS_CACHE[g_key] = guided_bundle
+            _GUIDED_SUBSET_OPTS_CACHE.move_to_end(g_key)
+            while len(_GUIDED_SUBSET_OPTS_CACHE) > 64:
+                _GUIDED_SUBSET_OPTS_CACHE.popitem(last=False)
+
     return {
         "ok": True,
         "success": True,
@@ -3545,6 +3709,9 @@ def fast_parallel_options(
         "options": options_list,
         "printRuns": print_runs,
         "totalCount": len(parallels_sorted),
+        "subset_options": guided_bundle["subset_options"],
+        "quick_base_target": guided_bundle["quick_base_target"],
+        "quick_base_label": guided_bundle["quick_base_label"],
     }
 
 
@@ -6405,6 +6572,7 @@ def get_set_checklist_cid_index(
             with _SET_CHECKLIST_CID_LOCK:
                 hit = _SET_CHECKLIST_CID_CACHE.get(ck)
                 if hit is not None:
+                    _SET_CHECKLIST_CID_CACHE.move_to_end(ck)
                     return hit
             rows_parsed: list[dict[str, str]] = []
             try:
@@ -6436,12 +6604,13 @@ def get_set_checklist_cid_index(
                 stale = [k for k in _SET_CHECKLIST_CID_CACHE if k[0] == target_s_key and k[1] == ck[1] and k != ck]
                 for sk_d in stale:
                     _SET_CHECKLIST_CID_CACHE.pop(sk_d, None)
-                if len(_SET_CHECKLIST_CID_CACHE) > 256:
-                    _SET_CHECKLIST_CID_CACHE.clear()
                 _SET_CHECKLIST_CID_CACHE[ck] = built
+                _SET_CHECKLIST_CID_CACHE.move_to_end(ck)
+                while len(_SET_CHECKLIST_CID_CACHE) > 64:
+                    _SET_CHECKLIST_CID_CACHE.popitem(last=False)
             return built
 
-    # 2. Master_Checklist.csv (mtime-cached partitioned by set_key)
+    # 2. Master_Checklist.csv (single-flight per-set LRU cache; never materializes all sets at once)
     if eff_chk.is_file():
         try:
             st_m = eff_chk.stat()
@@ -6449,10 +6618,12 @@ def get_set_checklist_cid_index(
         except OSError:
             m_ck = None
         if m_ck is not None:
+            m_set_ck = (m_ck[0], m_ck[1], m_ck[2], target_s_key)
             with _SET_CHECKLIST_CID_LOCK:
-                master_map = _MASTER_CHECKLIST_CID_FILE_CACHE.get(m_ck)
-                if master_map is not None and target_s_key in master_map:
-                    return master_map[target_s_key]
+                hit_m = _MASTER_CHECKLIST_CID_FILE_CACHE.get(m_set_ck)
+                if hit_m is not None:
+                    _MASTER_CHECKLIST_CID_FILE_CACHE.move_to_end(m_set_ck)
+                    return hit_m
 
             # Fast path via active CatalogReader if already mounted and matching this checklist file
             rows_from_cat: Optional[list[dict[str, str]]] = None
@@ -6485,54 +6656,77 @@ def get_set_checklist_cid_index(
             if rows_from_cat is not None:
                 built_cat = _build_cid_index_from_raw_rows(set_clean, rows_from_cat)
                 with _SET_CHECKLIST_CID_LOCK:
-                    mm = _MASTER_CHECKLIST_CID_FILE_CACHE.setdefault(m_ck, {})
-                    mm[target_s_key] = built_cat
+                    stale_m = [k for k in _MASTER_CHECKLIST_CID_FILE_CACHE if k[0] == m_ck[0] and (k[1], k[2]) != (m_ck[1], m_ck[2])]
+                    for sm_k in stale_m:
+                        _MASTER_CHECKLIST_CID_FILE_CACHE.pop(sm_k, None)
+                    _MASTER_CHECKLIST_CID_FILE_CACHE[m_set_ck] = built_cat
+                    _MASTER_CHECKLIST_CID_FILE_CACHE.move_to_end(m_set_ck)
+                    while len(_MASTER_CHECKLIST_CID_FILE_CACHE) > 32:
+                        _MASTER_CHECKLIST_CID_FILE_CACHE.popitem(last=False)
                 return built_cat
 
-            # Single-pass partition scan of Master_Checklist.csv (cached by file mtime+size)
-            rows_by_skey: dict[str, list[dict[str, str]]] = {}
-            set_name_by_skey: dict[str, str] = {}
-            try:
-                with open(eff_chk, "r", encoding="utf-8-sig", errors="replace", newline="") as f:
-                    for row in csv.DictReader(f):
-                        if not isinstance(row, dict):
-                            continue
-                        s_v = normalize_set_name(str(row.get("Set") or "").strip())
-                        cn_v = str(row.get("Card Number") or row.get("Card_Number") or "").strip().lstrip("#")
-                        if not s_v or not cn_v:
-                            continue
-                        sk_r = canonical_set_key(s_v)
-                        if sk_r not in set_name_by_skey:
-                            set_name_by_skey[sk_r] = s_v
-                        rows_by_skey.setdefault(sk_r, []).append(
-                            {
-                                "set": s_v,
-                                "subset": str(row.get("Subset") or row.get("Subset_Parallel") or "Base"),
-                                "parallel": str(row.get("Parallel") or ""),
-                                "print_run": str(row.get("Print Run") or row.get("Print_Run") or ""),
-                                "attributes": str(row.get("Attributes") or ""),
-                                "subset_family": str(row.get("Subset_Family") or ""),
-                                "subset_tier": str(row.get("Subset_Tier") or ""),
-                                "card_number": cn_v,
-                                "player": str(row.get("Player") or ""),
-                                "cid": extract_checklist_row_cid(row),
-                            }
-                        )
-            except Exception:
-                rows_by_skey = {}
+            with _SET_CHECKLIST_CID_BUILD_LOCK:
+                with _SET_CHECKLIST_CID_LOCK:
+                    hit_m2 = _MASTER_CHECKLIST_CID_FILE_CACHE.get(m_set_ck)
+                    if hit_m2 is not None:
+                        _MASTER_CHECKLIST_CID_FILE_CACHE.move_to_end(m_set_ck)
+                        return hit_m2
 
-            built_partition: dict[str, dict[str, Any]] = {
-                sk_r: _build_cid_index_from_raw_rows(set_name_by_skey.get(sk_r, set_clean), r_list)
-                for sk_r, r_list in rows_by_skey.items()
-            }
-            with _SET_CHECKLIST_CID_LOCK:
-                stale_m = [k for k in _MASTER_CHECKLIST_CID_FILE_CACHE if k[0] == m_ck[0] and k != m_ck]
-                for sm_k in stale_m:
-                    _MASTER_CHECKLIST_CID_FILE_CACHE.pop(sm_k, None)
-                if len(_MASTER_CHECKLIST_CID_FILE_CACHE) > 8:
-                    _MASTER_CHECKLIST_CID_FILE_CACHE.clear()
-                _MASTER_CHECKLIST_CID_FILE_CACHE[m_ck] = built_partition
-            return built_partition.get(target_s_key) or _empty_set_checklist_cid_index(set_clean)
+                # Filtered single-pass scan of Master_Checklist.csv collecting ONLY `target_s_key`
+                target_rows: list[dict[str, str]] = []
+                disp_set_name = set_clean
+                set_key_memo: dict[str, str] = {}
+                try:
+                    with open(eff_chk, "r", encoding="utf-8-sig", errors="replace", newline="") as f:
+                        for row in csv.DictReader(f):
+                            if not isinstance(row, dict):
+                                continue
+                            raw_s_cell = str(row.get("Set") or "").strip()
+                            if not raw_s_cell:
+                                continue
+                            sk_r = set_key_memo.get(raw_s_cell)
+                            if sk_r is None:
+                                s_v_norm = normalize_set_name(raw_s_cell)
+                                sk_r = canonical_set_key(s_v_norm) if s_v_norm else ""
+                                set_key_memo[raw_s_cell] = sk_r
+                            if sk_r != target_s_key:
+                                continue
+                            cn_v = str(row.get("Card Number") or row.get("Card_Number") or "").strip().lstrip("#")
+                            if not cn_v:
+                                continue
+                            s_v = normalize_set_name(raw_s_cell)
+                            disp_set_name = s_v or disp_set_name
+                            target_rows.append(
+                                {
+                                    "set": disp_set_name,
+                                    "subset": str(row.get("Subset") or row.get("Subset_Parallel") or "Base"),
+                                    "parallel": str(row.get("Parallel") or ""),
+                                    "print_run": str(row.get("Print Run") or row.get("Print_Run") or ""),
+                                    "attributes": str(row.get("Attributes") or ""),
+                                    "subset_family": str(row.get("Subset_Family") or ""),
+                                    "subset_tier": str(row.get("Subset_Tier") or ""),
+                                    "card_number": cn_v,
+                                    "player": str(row.get("Player") or ""),
+                                    "cid": extract_checklist_row_cid(row),
+                                }
+                            )
+                except Exception:
+                    target_rows = []
+
+                built_target = (
+                    _build_cid_index_from_raw_rows(disp_set_name, target_rows)
+                    if target_rows
+                    else _empty_set_checklist_cid_index(set_clean)
+                )
+                with _SET_CHECKLIST_CID_LOCK:
+                    stale_m = [k for k in _MASTER_CHECKLIST_CID_FILE_CACHE if k[0] == m_ck[0] and (k[1], k[2]) != (m_ck[1], m_ck[2])]
+                    for sm_k in stale_m:
+                        _MASTER_CHECKLIST_CID_FILE_CACHE.pop(sm_k, None)
+                    _MASTER_CHECKLIST_CID_FILE_CACHE[m_set_ck] = built_target
+                    _MASTER_CHECKLIST_CID_FILE_CACHE.move_to_end(m_set_ck)
+                    while len(_MASTER_CHECKLIST_CID_FILE_CACHE) > 32:
+                        _MASTER_CHECKLIST_CID_FILE_CACHE.popitem(last=False)
+                return built_target
 
     # 3. Fallback: inspect pre-populated `_CHECKLIST_RAM_INDEX_CACHE` safely
     with _CHECKLIST_RAM_INDEX_LOCK:
@@ -7486,14 +7680,25 @@ def resolve_quick_base(
                 card_rows.append(r)
     elif isinstance(cid_idx, dict) and not cid_idx.get("empty"):
         base_cnums = set(cid_idx.get("base_cnums") or set())
-        all_subs.extend(list(cid_idx.get("subsets") or []))
         card_rows = list((cid_idx.get("rows_by_cnum") or {}).get(cn_norm) or [])
+        if "known_insert_roots" in cid_idx:
+            known_roots = set(cid_idx.get("known_insert_roots") or set())
+        else:
+            all_subs.extend(list(cid_idx.get("subsets") or []))
+            known_roots = infer_known_insert_roots_from_subsets(
+                all_subs, set_name=set_clean, has_base_overlap=bool(base_cnums)
+            )
+    else:
+        known_roots = infer_known_insert_roots_from_subsets(
+            all_subs, set_name=set_clean, has_base_overlap=bool(base_cnums)
+        )
 
-    known_roots = infer_known_insert_roots_from_subsets(
-        all_subs, set_name=set_clean, has_base_overlap=bool(base_cnums)
-    )
-    if isinstance(cid_idx, dict) and cid_idx.get("known_insert_roots"):
-        known_roots = set(known_roots) | set(cid_idx["known_insert_roots"])
+    if norm_rows:
+        known_roots = infer_known_insert_roots_from_subsets(
+            all_subs, set_name=set_clean, has_base_overlap=bool(base_cnums)
+        )
+        if isinstance(cid_idx, dict) and cid_idx.get("known_insert_roots"):
+            known_roots = set(known_roots) | set(cid_idx["known_insert_roots"])
 
     # Determine taxonomy of `current_subset` in card/set context
     sub_canon = canonical_subset_key(sub_clean, set_clean)
@@ -7863,6 +8068,7 @@ def enrich_batch_cards_for_guided_review(
     checklist_path: Optional[Path | str] = None,
     set_checklists_dir: Optional[Path | str] = None,
     pack_odds_path: Optional[Path | str] = None,
+    include_subset_options: bool = True,
 ) -> list[dict[str, Any]]:
     """
     Pre-resolves `tcdb_front_url`, `tcdb_back_url`, `scan_front_url`, `scan_back_url`, and
@@ -8065,16 +8271,17 @@ def enrich_batch_cards_for_guided_review(
         card["Subset_Family"] = str(card.get("Subset_Family") or qb_info["subset_family"])
         if str(card.get("Subset_Tier") or "").strip() not in {"0", "1", "2", "3", "4"}:
             card["Subset_Tier"] = str(qb_info["subset_tier"])
-        card["subset_options"] = build_guided_subset_options(
-            set_clean,
-            cn_str,
-            current_subset=sub_val,
-            cid_idx=cid_idx_s,
-            extra_subsets=extra_subs_list,
-            pack_odds_path=pack_odds_path,
-            checklist_path=checklist_path,
-            set_checklists_dir=set_checklists_dir,
-        )
+        if include_subset_options:
+            card["subset_options"] = build_guided_subset_options(
+                set_clean,
+                cn_str,
+                current_subset=sub_val,
+                cid_idx=cid_idx_s,
+                extra_subsets=extra_subs_list,
+                pack_odds_path=pack_odds_path,
+                checklist_path=checklist_path,
+                set_checklists_dir=set_checklists_dir,
+            )
         card["detected_attributes"] = extract_card_detected_attributes(
             card,
             m_e,
@@ -10405,4 +10612,223 @@ def guided_undo(batches_dir: Path | str, b_name: Optional[str] = None, *, db_pat
             "skus": list(entry.get("skus") or []),
         },
         "remaining": len(ents),
+    }
+
+
+def bulk_update_batch_cards(
+    b_dir: Path,
+    b_name: str,
+    skus: Sequence[str],
+    fields: Mapping[str, Any],
+    *,
+    apply_to_stack: bool = False,
+) -> dict[str, Any]:
+    """
+    Atomic single-write bulk updater for Uncommitted Batch Review.
+    Reads `Batch_Inventory_Manifest.csv` & `items_meta.json` ONCE under `_batch_manifest_atomic_lock`,
+    applies `fields` across all target SKUs (plus Copy-Stack siblings when `apply_to_stack=True`),
+    and persists both files ONCE atomically.
+    """
+    b_dir = Path(b_dir)
+    man_p = b_dir / "Batch_Inventory_Manifest.csv"
+    if not man_p.is_file():
+        return {"ok": False, "success": False, "error": f"Batch manifest not found: {b_name}"}
+
+    target_skus = {str(s or "").strip() for s in (skus or []) if str(s or "").strip()}
+    if not target_skus:
+        return {"ok": False, "success": False, "error": "No target SKUs provided."}
+
+    f_map = dict(fields or {})
+    has_set = any(k in f_map for k in ("Set", "set"))
+    raw_set = str(f_map.get("Set") if "Set" in f_map else (f_map.get("set") or "")).strip()
+    has_sub = any(k in f_map for k in ("Subset_Parallel", "Subset", "Parallel", "subset"))
+    raw_sub = str(
+        f_map.get("Subset_Parallel")
+        if "Subset_Parallel" in f_map
+        else (f_map.get("Subset") if "Subset" in f_map else (f_map.get("Parallel") if "Parallel" in f_map else (f_map.get("subset") or "")))
+    ).strip()
+    has_attr = any(k in f_map for k in ("Attributes", "attributes"))
+    raw_attr = str(f_map.get("Attributes") if "Attributes" in f_map else (f_map.get("attributes") or "")).strip()
+    clear_pr_flag = bool(f_map.get("clearPrintRun") or f_map.get("clear_print_run"))
+    has_pr = clear_pr_flag or any(k in f_map for k in ("Print_Run", "Print Run", "print_run", "printRun"))
+    raw_pr = "" if clear_pr_flag else str(
+        f_map.get("Print_Run")
+        if "Print_Run" in f_map
+        else (f_map.get("Print Run") if "Print Run" in f_map else (f_map.get("print_run") if "print_run" in f_map else (f_map.get("printRun") or "")))
+    ).strip()
+
+    has_review = any(k in f_map for k in ("Needs_Review", "needs_review", "review_status", "reviewStatus"))
+    raw_rev = (
+        f_map.get("Needs_Review")
+        if "Needs_Review" in f_map
+        else (
+            f_map.get("needs_review")
+            if "needs_review" in f_map
+            else (f_map.get("review_status") if "review_status" in f_map else f_map.get("reviewStatus"))
+        )
+    )
+    rev_str = str(raw_rev or "").strip().lower()
+    rev_is_confirmed = rev_str in ("false", "0", "no", "confirmed", "ready", "ok")
+
+    updated_skus: list[str] = []
+    stack_expanded_count = 0
+    renamed_count = 0
+    tax_memo: dict[tuple[str, str, str], tuple[str, int]] = {}
+
+    with _batch_manifest_atomic_lock(b_dir):
+        fieldnames, rows = read_manifest_csv_rows(man_p)
+        items_meta = load_batch_items_metadata(b_dir)
+
+        effective_skus = set(target_skus)
+        if apply_to_stack:
+            selected_stacks: set[str] = set()
+            for r in rows:
+                sk = str(r.get("SKU") or "").strip()
+                if sk in target_skus:
+                    m_e = items_meta.get(sk) or {}
+                    sid = str(r.get("Stack_ID") or m_e.get("stack_id") or "").strip()
+                    if sid:
+                        selected_stacks.add(sid)
+            if selected_stacks:
+                for r in rows:
+                    sk = str(r.get("SKU") or "").strip()
+                    if not sk or sk in effective_skus:
+                        continue
+                    m_e = items_meta.get(sk) or {}
+                    sid = str(r.get("Stack_ID") or m_e.get("stack_id") or "").strip()
+                    if sid and sid in selected_stacks:
+                        effective_skus.add(sk)
+                        stack_expanded_count += 1
+
+        for extra_col in ("Subset_Parallel", "Manual_Override", "Print_Run", "Attributes", "Needs_Review", "Subset_Family", "Subset_Tier"):
+            if extra_col not in fieldnames:
+                fieldnames.append(extra_col)
+
+        for row in rows:
+            sku = str(row.get("SKU") or "").strip()
+            if not sku or sku not in effective_skus:
+                continue
+            m_e = items_meta.setdefault(sku, {})
+            old_f = str(row.get("Front_File") or "").strip()
+            old_b = str(row.get("Back_File") or "").strip()
+            old_c = str(row.get("Corners_File") or "").strip()
+
+            identity_changed = False
+            if has_set and raw_set:
+                norm_s = normalize_set_name(raw_set)
+                if norm_s and norm_s != str(row.get("Set") or "").strip():
+                    row["Set"] = norm_s
+                    identity_changed = True
+                if norm_s and norm_s != "Unknown Set" and "Unknown_Card" in fieldnames:
+                    row["Unknown_Card"] = "False"
+                    m_e["unknown_card"] = False
+
+            if has_sub and raw_sub:
+                if raw_sub != str(row.get("Subset_Parallel") or row.get("Subset") or "").strip():
+                    identity_changed = True
+                row["Subset_Parallel"] = raw_sub
+                if "Subset" in fieldnames:
+                    row["Subset"] = raw_sub
+                if "Parallel" in fieldnames:
+                    row["Parallel"] = raw_sub
+
+            if has_attr:
+                row["Attributes"] = raw_attr
+
+            cur_set = normalize_set_name(row.get("Set", ""))
+            cur_sub = str(row.get("Subset_Parallel") or row.get("Subset") or "Base").strip() or "Base"
+            is_base_sub = canonical_subset_key(cur_sub, cur_set) == "BASE"
+
+            if has_pr:
+                if clear_pr_flag or _is_explicit_print_run_clear(raw_pr):
+                    pr_final = ""
+                    m_e["explicit_print_run_cleared"] = True
+                else:
+                    pr_final = "" if is_base_sub else format_print_run(raw_pr)
+                    m_e["explicit_print_run_cleared"] = (pr_final == "")
+                row["Print_Run"] = pr_final
+                if "Print Run" in fieldnames:
+                    row["Print Run"] = pr_final
+                identity_changed = True
+            elif has_sub and is_base_sub:
+                # Switching to Base automatically clears stale parallel Print_Run
+                row["Print_Run"] = ""
+                if "Print Run" in fieldnames:
+                    row["Print Run"] = ""
+                m_e["explicit_print_run_cleared"] = True
+
+            if has_review:
+                if rev_is_confirmed:
+                    row["Needs_Review"] = "False"
+                    if "Review_Reason" in fieldnames:
+                        row["Review_Reason"] = ""
+                    sig_now = str(row.get("OCR_Signals") or "").strip()
+                    if "UserConfirmed" not in sig_now:
+                        row["OCR_Signals"] = f"{sig_now}+UserConfirmed".strip("+")
+                else:
+                    row["Needs_Review"] = "True"
+
+            if has_set or has_sub or has_pr or has_attr:
+                row["Manual_Override"] = "True"
+                m_e["manual_override"] = True
+
+            pr_cur = str(row.get("Print_Run") or "").strip()
+            cn_cur = str(row.get("Card_Number") or row.get("Card Number") or "").strip().lstrip("#")
+            plr_cur = str(row.get("Player") or "").strip()
+
+            t_key = (cur_set, cur_sub, pr_cur)
+            t_hit = tax_memo.get(t_key)
+            if t_hit is None:
+                t_res = classify_subset_taxonomy(
+                    cur_sub,
+                    set_name=cur_set,
+                    print_run=pr_cur,
+                    card_numbers=[cn_cur] if cn_cur else None,
+                )
+                t_hit = (str(t_res["subset_family"]), int(t_res["subset_tier"]))
+                tax_memo[t_key] = t_hit
+            m_e["subset_family"] = t_hit[0]
+            m_e["subset_tier"] = t_hit[1]
+            row["Subset_Family"] = t_hit[0]
+            row["Subset_Tier"] = str(t_hit[1])
+
+            if identity_changed or has_set or has_sub:
+                f_ext = _extract_img_ext(old_f or str(m_e.get("raw_front_path") or ""), ".jpg")
+                b_ext = _extract_img_ext(old_b or str(m_e.get("raw_back_path") or "") or old_f, f_ext)
+                new_f, new_b, new_c = build_card_image_filenames(
+                    cur_set, cur_sub, cn_cur, plr_cur, sku, ext=f_ext
+                )
+                if b_ext != f_ext:
+                    _, new_b, _ = build_card_image_filenames(
+                        cur_set, cur_sub, cn_cur, plr_cur, sku, ext=b_ext
+                    )
+                if not m_e.get("raw_front_path") and old_f and old_f != new_f and (b_dir / old_f).is_file():
+                    m_e["raw_front_path"] = str(b_dir / old_f)
+                if not m_e.get("raw_back_path") and old_b and old_b != new_b and (b_dir / old_b).is_file():
+                    m_e["raw_back_path"] = str(b_dir / old_b)
+                row["Front_File"] = new_f
+                row["Back_File"] = new_b
+                row["Corners_File"] = new_c
+                m_e["deferred_front_file"] = new_f
+                m_e["deferred_back_file"] = new_b
+                m_e["pending_rename"] = True
+                if (old_f, old_b, old_c) != (new_f, new_b, new_c):
+                    renamed_count += 1
+
+            updated_skus.append(sku)
+
+        write_manifest_csv_rows(man_p, fieldnames, rows)
+        save_batch_items_metadata(b_dir, items_meta)
+
+    out_cards = [hydrate_card_dict(r, b_name, items_meta.get(str(r.get("SKU") or "").strip())) for r in rows]
+    enrich_batch_cards_for_guided_review(b_dir, b_name, out_cards, items_meta, include_subset_options=False)
+    return {
+        "ok": True,
+        "success": True,
+        "batchName": b_name,
+        "updatedCount": len(updated_skus),
+        "updatedSkus": updated_skus,
+        "stackExpandedCount": stack_expanded_count,
+        "renamedCount": renamed_count,
+        "cards": out_cards,
     }

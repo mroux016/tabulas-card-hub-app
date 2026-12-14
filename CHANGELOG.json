@@ -3,6 +3,23 @@
   "product": "Tabulas Card Hub",
   "releases": [
     {
+      "version": "0.29.0-beta.11",
+      "date": "2026-12-14",
+      "title": "Wave 1 Phase A Stabilization: RAM Leak Fix, Strict Card ID Scope & Image Variation(s), Responsive Stop/Quit & Atomic Bulk Batch Update",
+      "summary": "Phase A backend stabilization for v0.29.0-beta.11: eliminates the beta.11 main-process RAM leak across pack-odds store reads, per-card /api/batches subset_options enrichment, uncached canonical set-name lookups, unbounded set-slice/CID caches, and 1M-row taxonomy enrichment; upgrades /api/dev/purge-memory to report true private_mb deltas and /api/dev/memory-stats to expose active threads + tracemalloc; enforces strict Base-only and Insert-without-Parallel scope bypass alongside first-class Image Variation(s) filtering; hardens Stop (job_id/all resolution) and Quit (shared shutdown_event + 3.5s os._exit watchdog); and adds the atomic single-write POST /api/batches/bulk-update endpoint and lazy enriched subset_options on parallel-options.",
+      "sections": {
+        "Bug Fixes": [
+          "42.8 GB Main-Process RAM Leak (Core/pack_odds_engine.py, Core/review_api_helpers.py, Core/checklist_cleaner.py, Core/database.py, Core/parallel_inference.py, Core/scope_filters.py, launch_tabulas_hub.py): Added mtime+size LRU caching to load_pack_odds_store() and build_canonical_set_name_lookup(); passed include_subset_options=False in _discover_uncommitted_batches while serving lazy enriched subset_options + quick_base metadata from bounded fast_parallel_options cache; bounded _CHK_SET_CACHE (24 LRU, cleared on master reload with .copy() slices), _FILE_INDEX_CACHE (2), _DF_INDEX_CACHE (4), _SET_CHECKLIST_CID_CACHE (64), and _MASTER_CHECKLIST_CID_FILE_CACHE (32 per-set single-flight); added _CHECKLIST_LOAD_LOCK and inplace=True + Pass-1 memoization in enrich_checklist_taxonomy_df.",
+          "Card ID Scope Leakage & Image Variation(s) (Core/scope_filters.py, Core/vision_grader.py, Core/batch_processor.py): Added Image Variation(s) to VALID_CARD_TYPES with strict word-boundary matching on Subset/Parallel/Attributes (never Set name, protecting SP Authentic / SPx / SP Game Used); enforced classify_scope_parallel_policy() so strictly Base-only scopes bypass parallel inference and front visual matching completely, Insert-without-Parallels preserves matched Insert subsets while skipping parallel inference, and Image Variation(s) without Parallels blocks Parallels while preserving front-image comparison; filtered on-disk parallel refs and reviewed_by_card entries by subset.",
+          "Responsive Stop & Non-Deadlocking Quit (launch_tabulas_hub.py, Core/undo_memory_routes.py, Core/memory_manager.py, Core/maintenance_scheduler.py): Resolved target lane from job_id (and lane='all') in POST /api/jobs/stop; added shared _SHUTDOWN_EVENT across daemon background threads and a 3.5s failsafe os._exit(0) watchdog in POST /api/system/shutdown."
+        ],
+        "Features & Improvements": [
+          "Real Private-Byte Memory Telemetry (Core/memory_manager.py, Core/undo_memory_routes.py): Updated /api/dev/purge-memory to report real private_mb deltas (Win32 PrivateUsage / psutil USS) and clear all new beta.11 caches; added active thread enumeration and on-demand tracemalloc (?tracemalloc=start|stop|snapshot) top allocators to /api/dev/memory-stats.",
+          "Atomic Bulk Batch Update (Core/review_api_helpers.py, launch_tabulas_hub.py): Added bulk_update_batch_cards() and POST /api/batches/bulk-update performing single-lock, single-read, single-write atomic updates across selected SKUs and Copy-Stack siblings."
+        ]
+      }
+    },
+    {
       "version": "0.29.0-beta.10",
       "date": "2026-12-07",
       "title": "Post-Smoke-Test Hotfix: Unified Status Light, Clean Health Refresh, Global ___Testing Filter, Auto-Fit Tables & eBay Sandbox Guardrail",

@@ -50,6 +50,7 @@ VALID_CARD_TYPES: tuple[str, ...] = (
     "Autograph",
     "Relic",
     "Numbered",
+    "Image Variation(s)",
 )
 _CARD_TYPE_CANON_MAP: dict[str, str] = {
     "base": "Base",
@@ -73,6 +74,23 @@ _CARD_TYPE_CANON_MAP: dict[str, str] = {
     "serial": "Numbered",
     "serial numbered": "Numbered",
     "sn": "Numbered",
+    "image variation(s)": "Image Variation(s)",
+    "image variation": "Image Variation(s)",
+    "image variations": "Image Variation(s)",
+    "photo variation": "Image Variation(s)",
+    "photo variations": "Image Variation(s)",
+    "design variation": "Image Variation(s)",
+    "design variations": "Image Variation(s)",
+    "variation": "Image Variation(s)",
+    "variations": "Image Variation(s)",
+    "sp": "Image Variation(s)",
+    "ssp": "Image Variation(s)",
+    "short print": "Image Variation(s)",
+    "short prints": "Image Variation(s)",
+    "super short print": "Image Variation(s)",
+    "super short prints": "Image Variation(s)",
+    "golden mirror": "Image Variation(s)",
+    "true photo": "Image Variation(s)",
 }
 
 _TYPE_BIT = {
@@ -82,6 +100,7 @@ _TYPE_BIT = {
     "Autograph": 1 << 3,
     "Relic": 1 << 4,
     "Numbered": 1 << 5,
+    "Image Variation(s)": 1 << 6,
 }
 
 _IGNORE_SET_SENTINELS = {
@@ -159,6 +178,20 @@ _RELIC_SUBSET_RE = re.compile(
 )
 _SN_ATTR_RE = re.compile(r"(?<![A-Z0-9])SN(?![A-Z0-9])|#\s*/\s*\d+|(?<!\d)/\s*\d{1,4}\b", re.IGNORECASE)
 _SERIAL_IN_TEXT_RE = re.compile(r"(?:#\s*/\s*\d{1,4}\b|\b1\s*/\s*1\b|(?<!\d)/\s*\d{1,4}\b)", re.IGNORECASE)
+_IMAGE_VAR_SUBSET_RE = re.compile(
+    r"(?:"
+    r"\b(?:image|photo|design|back|action|nickname|throwback)\s+variations?\b"
+    r"|\b(?:super\s+)?short\s+prints?\b"
+    r"|\b(?:ssp|sp)\b"
+    r"|\bgolden\s+mirror\b"
+    r"|\btrue\s+photo\b"
+    r"|\bcolor\s+swap\b"
+    r"|\b(?:french|spanish)\s+text\b"
+    r"|\bvariations?\b"
+    r")",
+    re.IGNORECASE,
+)
+_IMAGE_VAR_ATTR_RE = re.compile(r"\b(?:VAR|SP|SSP|IV)\b", re.IGNORECASE)
 
 # Parallel qualifier tokens that frequently appear on Topps / Bowman / Allen & Ginter / Stadium Club / Chrome sets
 _EXTRA_PARALLEL_QUALIFIER_RE = re.compile(
@@ -473,13 +506,15 @@ def classify_checklist_row_card_types(
 ) -> set[str]:
     """
     Classifies a checklist row into a subset of:
-      `{"Base", "Insert", "Parallel", "Autograph", "Relic", "Numbered"}`.
+      `{"Base", "Insert", "Parallel", "Autograph", "Relic", "Numbered", "Image Variation(s)"}`.
 
     Rules:
       - `AU` / `Auto` -> `"Autograph"`
       - `MEM` / `REL` / `Relic` / `Patch` / `Jersey` -> `"Relic"`
       - `SN` or positive numeric `Print Run` -> `"Numbered"`
-      - Canonical `Base` root with no parallel qualifier (and not AU/Relic/Numbered) -> `"Base"`
+      - Image/Photo/Design Variation, SP/SSP, Golden Mirror, True Photo (matched strictly on
+        `Subset`/`Parallel`/`Attributes` with word boundaries, never `Set` name) -> `"Image Variation(s)"`
+      - Canonical `Base` root with no parallel/variation qualifier (and not AU/Relic/Numbered) -> `"Base"`
       - Parallel of Base or Insert -> `"Parallel"`
       - Non-Base insert subset -> `"Insert"`
     """
@@ -504,11 +539,30 @@ def classify_checklist_row_card_types(
     if has_pos_pr or _SN_ATTR_RE.search(attr_s) or _SERIAL_IN_TEXT_RE.search(combined_sub):
         types.add("Numbered")
 
-    # 4. Base vs Insert vs Parallel
+    # 4. Image Variation(s) — strictly on Subset / Parallel / Attributes (never Set name)
+    is_image_var = bool(_IMAGE_VAR_SUBSET_RE.search(combined_sub) or _IMAGE_VAR_ATTR_RE.search(attr_s))
+    if is_image_var:
+        types.add("Image Variation(s)")
+
+    # 5. Base vs Insert vs Parallel
     root_sub, par_qual, is_base_root = decompose_checklist_subset_and_parallel(
         sub_s, par_s, known_insert_roots=known_insert_roots
     )
-    if is_base_root:
+    if is_image_var:
+        # Pure image/photo variations (e.g. "Image Variation", "Golden Mirror", "SP", "SSP")
+        # should NOT be tagged "Parallel" unless they also carry a color/finish/serial qualifier.
+        rem_no_var = _IMAGE_VAR_SUBSET_RE.sub(" ", combined_sub)
+        rem_no_var = _SERIAL_IN_TEXT_RE.sub(" ", rem_no_var)
+        has_extra_par = bool(
+            has_pos_pr
+            or _EXTRA_PARALLEL_QUALIFIER_RE.search(rem_no_var)
+            or _get_taxonomy_parallel_token_re().search(rem_no_var)
+        )
+        if has_extra_par:
+            types.add("Parallel")
+        if not is_base_root:
+            types.add("Insert")
+    elif is_base_root:
         if par_qual:
             types.add("Parallel")
         elif "Autograph" in types or "Relic" in types:
@@ -1080,9 +1134,12 @@ def _get_or_build_file_index(checklist_path: Optional[Path | str] = None) -> _Co
     )
     idx_obj = _CompiledChecklistIndex(df)
     with _INDEX_CACHE_LOCK:
+        stale = [k for k in _FILE_INDEX_CACHE if k[0] == key[0] and k != key]
+        for sk_old in stale:
+            _FILE_INDEX_CACHE.pop(sk_old, None)
         _FILE_INDEX_CACHE[key] = idx_obj
         _FILE_INDEX_CACHE.move_to_end(key)
-        while len(_FILE_INDEX_CACHE) > 8:
+        while len(_FILE_INDEX_CACHE) > 2:
             _FILE_INDEX_CACHE.popitem(last=False)
     return idx_obj
 
@@ -1107,7 +1164,7 @@ def _get_or_build_df_index(df: pd.DataFrame) -> _CompiledChecklistIndex:
     with _INDEX_CACHE_LOCK:
         _DF_INDEX_CACHE[key] = idx_obj
         _DF_INDEX_CACHE.move_to_end(key)
-        while len(_DF_INDEX_CACHE) > 12:
+        while len(_DF_INDEX_CACHE) > 4:
             _DF_INDEX_CACHE.popitem(last=False)
     return idx_obj
 
@@ -2412,6 +2469,192 @@ def get_or_build_unscoped_checklist_index(
     return bundle
 
 
+def classify_scope_parallel_policy(
+    scope_filters: Any = None,
+    set_name: str = "",
+    *,
+    locked_set: Optional[str] = None,
+    locked_subset: Optional[str] = None,
+) -> dict[str, Any]:
+    """
+    Evaluates strict parallel-ID bypass policy for `(scope_filters, set_name)`:
+      - `strict_base_only`: True ONLY when Base is in scope and NO Parallels, Inserts,
+        Image Variation(s), Autographs, Relics, or Numbered types are in scope.
+        -> `bypass_parallel_inference=True`, `skip_front_visual_match=True`.
+      - Inserts in scope WITHOUT Parallels (and without Image Variation(s)):
+        -> `bypass_parallel_inference=True`, `skip_front_visual_match=False` (preserves Insert `chosen_sub`).
+      - `Image Variation(s)` in scope WITHOUT Parallels:
+        -> `parallels_allowed=False` (blocks all Parallels), `bypass_parallel_inference=False`
+           (keeps front-image comparison needed to separate photo/image variations from Base).
+    """
+    norm_rules = normalize_scope_filters(
+        scope_filters=scope_filters,
+        locked_set=locked_set,
+        locked_subset=locked_subset,
+    )
+    if not norm_rules:
+        return {
+            "scoped": False,
+            "strict_base_only": False,
+            "base_allowed": True,
+            "parallels_allowed": True,
+            "inserts_allowed": True,
+            "image_variations_allowed": True,
+            "bypass_parallel_inference": False,
+            "skip_front_visual_match": False,
+        }
+
+    rules_map = _compile_rules_map(norm_rules)
+    target_rules: list[_CompiledSetRule] = []
+    if set_name:
+        sk = _fast_canonical_set_key(set_name)
+        r = rules_map.get(sk)
+        if r is not None:
+            target_rules = [r]
+    if not target_rules:
+        target_rules = list(rules_map.values())
+
+    if not target_rules or any(r.is_all for r in target_rules):
+        return {
+            "scoped": bool(target_rules),
+            "strict_base_only": False,
+            "base_allowed": True,
+            "parallels_allowed": True,
+            "inserts_allowed": True,
+            "image_variations_allowed": True,
+            "bypass_parallel_inference": False,
+            "skip_front_visual_match": False,
+        }
+
+    any_base = False
+    any_par = False
+    any_ins = False
+    any_img_var = False
+    any_special = False  # Autograph / Relic / Numbered
+
+    for r in target_rules:
+        inc_mask = r.inc_type_mask
+        exc_mask = r.exc_type_mask
+
+        # Base allowed?
+        r_base = not bool(exc_mask & _TYPE_BIT["Base"])
+        if inc_mask:
+            r_base = r_base and bool(inc_mask & _TYPE_BIT["Base"])
+        elif r.has_union_selector:
+            r_base = r_base and (
+                "BASE" in r.inc_sub_canons
+                or any("base" in kw for kw in r.inc_sub_kws)
+            )
+            if r.inc_par_canons or r.inc_par_kws:
+                if "BASE" not in r.inc_sub_canons:
+                    r_base = False
+
+        # Image Variation(s) allowed?
+        r_img_var = not bool(exc_mask & _TYPE_BIT["Image Variation(s)"])
+        if inc_mask:
+            r_img_var = r_img_var and bool(inc_mask & _TYPE_BIT["Image Variation(s)"])
+        elif r.has_union_selector:
+            r_img_var = r_img_var and any(
+                _IMAGE_VAR_SUBSET_RE.search(s)
+                for s in (
+                    list(r.inc_sub_canons)
+                    + list(r.inc_par_canons)
+                    + list(r.inc_sub_kws)
+                    + list(r.inc_par_kws)
+                )
+            )
+
+        # Parallels allowed?
+        r_par = not bool(exc_mask & _TYPE_BIT["Parallel"])
+        if inc_mask:
+            r_par = r_par and bool(inc_mask & (_TYPE_BIT["Parallel"] | _TYPE_BIT["Numbered"]))
+        elif r.has_union_selector:
+            if r.inc_par_canons or r.inc_par_kws:
+                r_par = r_par and True
+            else:
+                # Only allow parallels if any included subset itself decomposes into a parallel qualifier
+                r_par = r_par and any(
+                    bool(decompose_checklist_subset_and_parallel(s, "")[1])
+                    and not _IMAGE_VAR_SUBSET_RE.search(s)
+                    for s in r.inc_sub_canons
+                    if s != "BASE"
+                ) or bool(r.inc_sub_kws)
+
+        # Inserts allowed?
+        r_ins = not bool(exc_mask & _TYPE_BIT["Insert"])
+        if inc_mask:
+            r_ins = r_ins and bool(inc_mask & (_TYPE_BIT["Insert"] | _TYPE_BIT["Autograph"] | _TYPE_BIT["Relic"]))
+        elif r.has_union_selector:
+            r_ins = r_ins and (
+                any(s != "BASE" and not decompose_checklist_subset_and_parallel(s, "")[2] for s in r.inc_sub_canons)
+                or any("base" not in kw for kw in r.inc_sub_kws)
+            )
+
+        # Autograph / Relic / Numbered allowed?
+        r_spec = bool(inc_mask & (_TYPE_BIT["Autograph"] | _TYPE_BIT["Relic"] | _TYPE_BIT["Numbered"]))
+
+        any_base = any_base or r_base
+        any_par = any_par or r_par
+        any_ins = any_ins or r_ins
+        any_img_var = any_img_var or r_img_var
+        any_special = any_special or r_spec
+
+    strict_base_only = (
+        any_base
+        and not any_par
+        and not any_ins
+        and not any_img_var
+        and not any_special
+    )
+    bypass_parallel = (not any_par) and (not any_img_var) and (any_base or any_ins)
+    return {
+        "scoped": True,
+        "strict_base_only": strict_base_only,
+        "base_allowed": any_base,
+        "parallels_allowed": any_par,
+        "inserts_allowed": any_ins,
+        "image_variations_allowed": any_img_var,
+        "bypass_parallel_inference": bypass_parallel,
+        "skip_front_visual_match": strict_base_only,
+    }
+
+
+def is_scope_base_only(
+    scope_filters: Any = None,
+    set_name: str = "",
+    *,
+    locked_set: Optional[str] = None,
+    locked_subset: Optional[str] = None,
+) -> bool:
+    """Returns True ONLY when the active scope strictly allows Base and excludes Parallels/Inserts/Variations."""
+    return bool(
+        classify_scope_parallel_policy(
+            scope_filters=scope_filters,
+            set_name=set_name,
+            locked_set=locked_set,
+            locked_subset=locked_subset,
+        )["strict_base_only"]
+    )
+
+
+def should_bypass_parallel_inference(
+    scope_filters: Any = None,
+    set_name: str = "",
+    *,
+    locked_set: Optional[str] = None,
+    locked_subset: Optional[str] = None,
+) -> bool:
+    """Returns True when Parallels & Image Variation(s) are both out of scope so Parallel ID can be skipped."""
+    return bool(
+        classify_scope_parallel_policy(
+            scope_filters=scope_filters,
+            set_name=set_name,
+            locked_set=locked_set,
+            locked_subset=locked_subset,
+        )["bypass_parallel_inference"]
+    )
+
+
 def clear_scope_filter_caches() -> None:
     """Clears in-memory compiled checklist index caches (useful in unit tests)."""
     with _INDEX_CACHE_LOCK:
@@ -2426,6 +2669,7 @@ def clear_scope_filter_caches() -> None:
 __all__ = [
     "VALID_CARD_TYPES",
     "classify_checklist_row_card_types",
+    "classify_scope_parallel_policy",
     "clear_scope_filter_caches",
     "compile_scoped_checklist",
     "compute_scope_hash",
@@ -2435,6 +2679,7 @@ __all__ = [
     "get_scope_filter_options",
     "get_scope_filter_presets_path",
     "handle_scope_filter_http_request",
+    "is_scope_base_only",
     "is_set_allowed_by_scope",
     "is_set_subset_allowed_by_scope",
     "list_scope_filter_presets",
@@ -2442,4 +2687,5 @@ __all__ = [
     "normalize_scope_filters",
     "preview_scope_filter_counts",
     "save_scope_filter_preset",
+    "should_bypass_parallel_inference",
 ]

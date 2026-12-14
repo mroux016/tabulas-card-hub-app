@@ -18,6 +18,7 @@ STRICT PROCESS SAFETY INVARIANT:
 """
 
 import atexit
+from collections import Counter
 import ctypes
 from datetime import datetime
 import errno
@@ -33,6 +34,7 @@ import sys
 import threading
 import time
 import traceback
+import tracemalloc
 from typing import Any, Callable, Optional
 
 import cv2
@@ -286,9 +288,18 @@ def _get_process_memory_mb(pid: int) -> tuple[float, float]:
             rss_mb = round(float(getattr(mi, "rss", 0) or 0) / (1024.0 * 1024.0), 2)
             priv_raw = getattr(mi, "private", None)
             if priv_raw is None:
-                priv_raw = getattr(mi, "vms", None) or getattr(mi, "rss", 0)
-            priv_mb = round(float(priv_raw or 0) / (1024.0 * 1024.0), 2)
-            return rss_mb, priv_mb
+                try:
+                    mfi = proc.memory_full_info()
+                    priv_raw = getattr(mfi, "uss", None)
+                except Exception:
+                    priv_raw = None
+            if priv_raw is not None:
+                priv_mb = round(float(priv_raw) / (1024.0 * 1024.0), 2)
+                return rss_mb, priv_mb
+            w32_fb = _get_process_memory_win32(pid_i)
+            if w32_fb is not None:
+                return rss_mb, w32_fb[1]
+            return rss_mb, rss_mb
         except Exception:
             pass
 
@@ -895,6 +906,30 @@ def _inspect_loaded_caches(server_context: Optional[dict[str, Any]] = None) -> d
         "master_checklist_tuple_cached": getattr(_db, "_CACHED_CHECKLIST_TUPLE", None) is not None,
     }
 
+    rah_stats: dict[str, Any] = {}
+    rah_mod = sys.modules.get("Core.review_api_helpers")
+    if rah_mod is not None:
+        try:
+            rah_stats = {
+                "set_cid_cache": len(getattr(rah_mod, "_SET_CHECKLIST_CID_CACHE", {}) or {}),
+                "master_cid_cache": len(getattr(rah_mod, "_MASTER_CHECKLIST_CID_FILE_CACHE", {}) or {}),
+                "guided_subset_opts_cache": len(getattr(rah_mod, "_GUIDED_SUBSET_OPTS_CACHE", {}) or {}),
+                "checklist_ram_index_cache": len(getattr(rah_mod, "_CHECKLIST_RAM_INDEX_CACHE", {}) or {}),
+            }
+        except Exception:
+            rah_stats = {}
+
+    po_stats: dict[str, Any] = {}
+    po_mod = sys.modules.get("Core.pack_odds_engine")
+    if po_mod is not None:
+        try:
+            po_stats = {
+                "store_cache_entries": len(getattr(po_mod, "_PACK_ODDS_STORE_CACHE", {}) or {}),
+                "fuzzy_cache_entries": len(getattr(po_mod, "_PACK_ODDS_FUZZY_CACHE", {}) or {}),
+            }
+        except Exception:
+            po_stats = {}
+
     return {
         "hub": hub_stats,
         "scope_filters": scope_stats,
@@ -902,7 +937,67 @@ def _inspect_loaded_caches(server_context: Optional[dict[str, Any]] = None) -> d
         "vision_grader": vg_stats,
         "compute_backend": cb_stats,
         "database": db_stats,
+        "review_api_helpers": rah_stats,
+        "pack_odds": po_stats,
     }
+
+
+def _inspect_threads() -> dict[str, Any]:
+    """Returns live Python thread counts and names for main-process diagnostics."""
+    try:
+        all_threads = list(threading.enumerate())
+    except Exception:
+        all_threads = []
+    names = [str(getattr(t, "name", "") or "Thread") for t in all_threads]
+    daemon_cnt = sum(1 for t in all_threads if getattr(t, "daemon", False))
+    return {
+        "count": len(all_threads),
+        "daemon_count": daemon_cnt,
+        "non_daemon_count": len(all_threads) - daemon_cnt,
+        "names": names,
+        "by_name": dict(Counter(names)),
+    }
+
+
+def _inspect_tracemalloc(limit: int = 15) -> dict[str, Any]:
+    """Returns tracemalloc status and top allocators when tracing is enabled."""
+    try:
+        enabled = bool(tracemalloc.is_tracing())
+    except Exception:
+        enabled = False
+    if not enabled:
+        return {
+            "enabled": False,
+            "current_mb": 0.0,
+            "peak_mb": 0.0,
+            "top_allocators": [],
+        }
+    try:
+        cur_b, peak_b = tracemalloc.get_traced_memory()
+        snap = tracemalloc.take_snapshot()
+        stats = snap.statistics("lineno")[: max(1, int(limit))]
+        top_list = []
+        for st in stats:
+            frame = st.traceback[0] if st.traceback else None
+            loc = f"{frame.filename}:{frame.lineno}" if frame is not None else "unknown"
+            top_list.append({
+                "location": loc,
+                "size_mb": round(float(st.size) / (1024.0 * 1024.0), 3),
+                "count": int(st.count),
+            })
+        return {
+            "enabled": True,
+            "current_mb": round(float(cur_b) / (1024.0 * 1024.0), 3),
+            "peak_mb": round(float(peak_b) / (1024.0 * 1024.0), 3),
+            "top_allocators": top_list,
+        }
+    except Exception:
+        return {
+            "enabled": True,
+            "current_mb": 0.0,
+            "peak_mb": 0.0,
+            "top_allocators": [],
+        }
 
 
 def get_memory_stats(
@@ -963,6 +1058,8 @@ def get_memory_stats(
         "total_rss_mb": total_rss_mb,
         "total_private_mb": total_priv_mb,
         "caches": _inspect_loaded_caches(server_context=ctx),
+        "threads": _inspect_threads(),
+        "tracemalloc": _inspect_tracemalloc(),
         "gpu": _get_gpu_stats_fast(),
     }
 
@@ -1119,10 +1216,12 @@ def purge_memory(
     ctx = server_context if isinstance(server_context, dict) else {}
     server_pid = int(ctx.get("server_pid") or os.getpid())
 
-    b_before, _ = _get_process_memory_mb(server_pid)
+    b_rss_before, b_priv_before = _get_process_memory_mb(server_pid)
     workers_before = _discover_hub_workers(server_pid, rt)
-    w_before = sum(float(w.get("rss_mb") or 0.0) for w in workers_before)
-    before_ram_mb = round(b_before + w_before, 2)
+    w_rss_before = sum(float(w.get("rss_mb") or 0.0) for w in workers_before)
+    w_priv_before = sum(float(w.get("private_mb") or 0.0) for w in workers_before)
+    before_rss_mb = round(b_rss_before + w_rss_before, 2)
+    before_private_mb = round(b_priv_before + w_priv_before, 2)
 
     cleared_caches: list[str] = []
 
@@ -1273,23 +1372,39 @@ def purge_memory(
         rah_mod = sys.modules.get("Core.review_api_helpers")
         if rah_mod is not None:
             try:
-                for lock_attr, cache_attrs in (
-                    ("_MANIFEST_MEM_CACHE_LOCK", ("_MANIFEST_MEM_CACHE", "_ITEMS_META_MEM_CACHE")),
-                    ("_INV_FAST_MEM_LOCK", ("_INV_FAST_MEM_CACHE",)),
-                    ("_DIAG_FAST_MEM_LOCK", ("_DIAG_FAST_MEM_CACHE",)),
-                    ("_INV_IMG_LOC_LOCK", ("_INV_IMG_LOC_CACHE",)),
-                    ("_CHK_FAST_INDEX_LOCK", ("_CHK_FAST_INDEX_CACHE",)),
-                ):
-                    lk_obj = getattr(rah_mod, lock_attr, None)
-                    if lk_obj is not None:
-                        with lk_obj:
-                            for ca in cache_attrs:
-                                d_c = getattr(rah_mod, ca, None)
-                                if hasattr(d_c, "clear"):
-                                    d_c.clear()
+                if hasattr(rah_mod, "clear_review_api_caches"):
+                    rah_mod.clear_review_api_caches()
+                else:
+                    for lock_attr, cache_attrs in (
+                        ("_MANIFEST_MEM_CACHE_LOCK", ("_MANIFEST_MEM_CACHE", "_ITEMS_META_MEM_CACHE")),
+                        ("_INV_FAST_MEM_LOCK", ("_INV_FAST_MEM_CACHE",)),
+                        ("_DIAG_FAST_MEM_LOCK", ("_DIAG_FAST_MEM_CACHE",)),
+                        ("_INV_IMG_LOC_LOCK", ("_INV_IMG_LOC_CACHE",)),
+                        ("_CHK_FAST_INDEX_LOCK", ("_CHK_FAST_INDEX_CACHE",)),
+                    ):
+                        lk_obj = getattr(rah_mod, lock_attr, None)
+                        if lk_obj is not None:
+                            with lk_obj:
+                                for ca in cache_attrs:
+                                    d_c = getattr(rah_mod, ca, None)
+                                    if hasattr(d_c, "clear"):
+                                        d_c.clear()
                 cleared_caches.append("review_api_helpers")
             except Exception:
                 pass
+
+        for mod_name, fn_name, label in (
+            ("Core.pack_odds_engine", "clear_pack_odds_cache", "pack_odds_engine"),
+            ("Core.parallel_inference", "clear_parallel_inference_caches", "parallel_inference_caches"),
+            ("Core.checklist_cleaner", "clear_canonical_set_lookup_cache", "checklist_cleaner_lookup"),
+        ):
+            m_obj = sys.modules.get(mod_name)
+            if m_obj is not None and hasattr(m_obj, fn_name):
+                try:
+                    getattr(m_obj, fn_name)()
+                    cleared_caches.append(label)
+                except Exception:
+                    pass
 
         bp_mod = sys.modules.get("Core.batch_processor")
         if bp_mod is not None and hasattr(bp_mod, "clear_worker_batch_scope_cache"):
@@ -1299,16 +1414,20 @@ def purge_memory(
             except Exception:
                 pass
 
-    # 9. Two-pass GC + Win32 Working Set trim
+    # 9. Two-pass GC + Win32 Working Set trim (report real private_mb delta, not EmptyWorkingSet RSS illusion)
     gc.collect()
     gc.collect()
     working_set_trimmed = _trim_current_process_working_set()
 
-    b_after, _ = _get_process_memory_mb(server_pid)
+    b_rss_after, b_priv_after = _get_process_memory_mb(server_pid)
     workers_after = _discover_hub_workers(server_pid, rt)
-    w_after = sum(float(w.get("rss_mb") or 0.0) for w in workers_after)
-    after_ram_mb = round(b_after + w_after, 2)
-    freed_ram_mb = round(before_ram_mb - after_ram_mb, 2)
+    w_rss_after = sum(float(w.get("rss_mb") or 0.0) for w in workers_after)
+    w_priv_after = sum(float(w.get("private_mb") or 0.0) for w in workers_after)
+    after_rss_mb = round(b_rss_after + w_rss_after, 2)
+    after_private_mb = round(b_priv_after + w_priv_after, 2)
+    freed_rss_mb = round(before_rss_mb - after_rss_mb, 2)
+    freed_private_mb = round(before_private_mb - after_private_mb, 2)
+    backend_freed_private_mb = round(b_priv_before - b_priv_after, 2)
 
     invalidate_memory_stats_cache()
     fresh_stats = get_memory_stats(server_context=ctx, use_ttl_cache=False)
@@ -1318,11 +1437,20 @@ def purge_memory(
         "success": True,
         "mode": clean_mode,
         "clear_disk_temp": bool(clear_disk_temp),
-        "before_ram_mb": before_ram_mb,
-        "after_ram_mb": after_ram_mb,
-        "freed_ram_mb": freed_ram_mb,
-        "backend_before_ram_mb": b_before,
-        "backend_after_ram_mb": b_after,
+        "before_ram_mb": before_private_mb,
+        "after_ram_mb": after_private_mb,
+        "freed_ram_mb": freed_private_mb,
+        "before_private_mb": before_private_mb,
+        "after_private_mb": after_private_mb,
+        "freed_private_mb": freed_private_mb,
+        "backend_before_ram_mb": b_priv_before,
+        "backend_after_ram_mb": b_priv_after,
+        "backend_before_private_mb": b_priv_before,
+        "backend_after_private_mb": b_priv_after,
+        "backend_freed_private_mb": backend_freed_private_mb,
+        "before_rss_mb": before_rss_mb,
+        "after_rss_mb": after_rss_mb,
+        "freed_rss_mb": freed_rss_mb,
         "working_set_trimmed": working_set_trimmed,
         "recycled_idle_workers": recycled_idle_workers,
         "recycled_idle_worker_count": len(recycled_idle_workers),
@@ -1512,6 +1640,13 @@ def shutdown_all_resources(
         except Exception:
             ctx = {}
 
+        sd_ev = ctx.get("shutdown_event")
+        if sd_ev is not None and hasattr(sd_ev, "set"):
+            try:
+                sd_ev.set()
+            except Exception:
+                pass
+
         rt = _resolve_runtime_paths()
         server_pid = int(ctx.get("server_pid") or os.getpid())
         shutdown_log_path, sd_fh = _open_shutdown_log_file(started_dt, rt["daily_logs_root"])
@@ -1555,7 +1690,7 @@ def shutdown_all_resources(
             for w in workers:
                 w_pid = int(w.get("pid") or 0)
                 if w_pid > 0:
-                    tree_killed = _terminate_pid_tree_safely(w_pid, timeout_sec=1.5)
+                    tree_killed = _terminate_pid_tree_safely(w_pid, timeout_sec=(0.8 if exit_process else 1.5))
                     if tree_killed:
                         terminated_workers.append(w_pid)
                         terminated_tree_pids.extend(tree_killed)
@@ -1593,23 +1728,26 @@ def shutdown_all_resources(
         else:
             _write_shutdown_log_line(sd_fh, "STEP_2_HTTP_SERVER skipped=no_callback")
 
-        # Step 3: Full cold RAM & GPU session purge
-        try:
-            purge_res = purge_memory(mode="full_cold", server_context=ctx)
-            gpu_after = (purge_res.get("stats") or {}).get("gpu") or {}
-            _write_shutdown_log_line(
-                sd_fh,
-                f"STEP_3_PURGE_MEMORY mode=full_cold before_ram_mb={purge_res.get('before_ram_mb')} "
-                f"after_ram_mb={purge_res.get('after_ram_mb')} freed_ram_mb={purge_res.get('freed_ram_mb')} "
-                f"backend_before_mb={purge_res.get('backend_before_ram_mb')} "
-                f"backend_after_mb={purge_res.get('backend_after_ram_mb')} "
-                f"cleared_caches={purge_res.get('cleared_caches')} "
-                f"gpu_used_vram_after_mb={gpu_after.get('used_vram_mb')}",
-            )
-        except Exception:
-            tb_s3 = traceback.format_exc()
-            step_errors.append(f"step3_purge_memory: {tb_s3}")
-            _write_shutdown_log_line(sd_fh, f"STEP_3_PURGE_ERROR\n{tb_s3.rstrip()}")
+        # Step 3: Full cold RAM & GPU session purge (skipped on hard exit_process=True so OS reclaims instantly)
+        if not exit_process:
+            try:
+                purge_res = purge_memory(mode="full_cold", server_context=ctx)
+                gpu_after = (purge_res.get("stats") or {}).get("gpu") or {}
+                _write_shutdown_log_line(
+                    sd_fh,
+                    f"STEP_3_PURGE_MEMORY mode=full_cold before_private_mb={purge_res.get('before_private_mb')} "
+                    f"after_private_mb={purge_res.get('after_private_mb')} freed_private_mb={purge_res.get('freed_private_mb')} "
+                    f"backend_before_mb={purge_res.get('backend_before_private_mb')} "
+                    f"backend_after_mb={purge_res.get('backend_after_private_mb')} "
+                    f"cleared_caches={purge_res.get('cleared_caches')} "
+                    f"gpu_used_vram_after_mb={gpu_after.get('used_vram_mb')}",
+                )
+            except Exception:
+                tb_s3 = traceback.format_exc()
+                step_errors.append(f"step3_purge_memory: {tb_s3}")
+                _write_shutdown_log_line(sd_fh, f"STEP_3_PURGE_ERROR\n{tb_s3.rstrip()}")
+        else:
+            _write_shutdown_log_line(sd_fh, "STEP_3_PURGE_MEMORY skipped=fast_os_exit")
 
         elapsed_pre_flush_ms = round((time.monotonic() - t0_mono) * 1000.0, 2)
         if callable(_log_master_sd):

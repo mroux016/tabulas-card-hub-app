@@ -31,8 +31,10 @@ Categories (`DEFAULT_CATEGORY_STATES`):
        protected from accidental removal!
 """
 
-from collections import defaultdict
+from collections import OrderedDict, defaultdict
 from datetime import datetime
+import os
+import threading
 import json
 import os
 from pathlib import Path
@@ -479,16 +481,24 @@ def normalize_set_name_casing(
     return res
 
 
+_CANON_SET_LOOKUP_LOCK = threading.Lock()
+_CANON_SET_LOOKUP_CACHE: OrderedDict[tuple[Any, ...], dict[str, str]] = OrderedDict()
+
+
+def clear_canonical_set_lookup_cache() -> None:
+    """Clears the mtime-cached canonical set name lookup."""
+    with _CANON_SET_LOOKUP_LOCK:
+        _CANON_SET_LOOKUP_CACHE.clear()
+
+
 def build_canonical_set_name_lookup(
     set_checklists_dir: Optional[Path] = None,
     directory_csv: Optional[Path] = None,
 ) -> dict[str, str]:
     """
-    Builds a `{casefolded_name: canonical_display_name}` lookup from
+    Builds an mtime-cached `{casefolded_name: canonical_display_name}` lookup from
     `Set_Checklists/*.csv` and `TCDB_Set_Directory.csv`.
     """
-    lookup: dict[str, str] = {"unknown set": "Unknown Set"}
-
     def _resolve_dir_csv() -> Path:
         if directory_csv is not None:
             return Path(directory_csv)
@@ -506,6 +516,35 @@ def build_canonical_set_name_lookup(
         return _cfg.get_live_base_dir() / "Data" / "Checklists_and_Resources" / "Set_Checklists"
 
     dir_p = _resolve_dir_csv()
+    chk_d = _resolve_chk_dir()
+    try:
+        st_d = dir_p.stat()
+        dir_sig = (os.path.normcase(str(dir_p.resolve())), int(st_d.st_mtime_ns), int(st_d.st_size))
+    except OSError:
+        dir_sig = (os.path.normcase(str(dir_p)), 0, 0)
+
+    csv_files: list[str] = []
+    chk_mtime_ns = 0
+    try:
+        if chk_d.exists() and chk_d.is_dir():
+            chk_mtime_ns = int(chk_d.stat().st_mtime_ns)
+            with os.scandir(chk_d) as it:
+                for ent in it:
+                    if ent.is_file() and ent.name.lower().endswith(".csv"):
+                        csv_files.append(ent.name)
+    except OSError:
+        csv_files = []
+    csv_files.sort()
+    cache_key = (dir_sig[0], dir_sig[1], dir_sig[2], os.path.normcase(str(chk_d)), chk_mtime_ns, len(csv_files))
+
+    with _CANON_SET_LOOKUP_LOCK:
+        hit = _CANON_SET_LOOKUP_CACHE.get(cache_key)
+        if hit is not None:
+            _CANON_SET_LOOKUP_CACHE.move_to_end(cache_key)
+            return hit
+
+    lookup: dict[str, str] = {"unknown set": "Unknown Set"}
+
     if dir_p.exists() and dir_p.is_file():
         try:
             df_d = pd.read_csv(dir_p, dtype=str, keep_default_na=False, usecols=lambda c: c in ("Set_Name",))
@@ -516,17 +555,20 @@ def build_canonical_set_name_lookup(
         except Exception:
             pass
 
-    chk_d = _resolve_chk_dir()
-    if chk_d.exists() and chk_d.is_dir():
-        try:
-            for csv_p in sorted(chk_d.glob("*.csv")):
-                if not csv_p.is_file():
-                    continue
-                disp = _db.normalize_set_name(csv_p.stem.replace("_", " "))
-                if disp:
-                    lookup[disp.casefold()] = disp
-        except Exception:
-            pass
+    for fname in csv_files:
+        stem = os.path.splitext(fname)[0]
+        disp = _db.normalize_set_name(stem.replace("_", " "))
+        if disp:
+            lookup[disp.casefold()] = disp
+
+    with _CANON_SET_LOOKUP_LOCK:
+        stale = [k for k in _CANON_SET_LOOKUP_CACHE if k[0] == cache_key[0] and k[3] == cache_key[3] and k != cache_key]
+        for sk in stale:
+            _CANON_SET_LOOKUP_CACHE.pop(sk, None)
+        _CANON_SET_LOOKUP_CACHE[cache_key] = lookup
+        _CANON_SET_LOOKUP_CACHE.move_to_end(cache_key)
+        while len(_CANON_SET_LOOKUP_CACHE) > 8:
+            _CANON_SET_LOOKUP_CACHE.popitem(last=False)
 
     return lookup
 
@@ -1284,6 +1326,7 @@ __all__ = [
     "apply_auto_clean_to_dataframe",
     "build_canonical_set_name_lookup",
     "clean_checklist_issues",
+    "clear_canonical_set_lookup_cache",
     "load_checklist_cleanup_rules",
     "normalize_set_name_casing",
     "restore_quarantined_rows",

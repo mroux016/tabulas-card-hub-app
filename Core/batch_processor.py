@@ -1821,8 +1821,27 @@ def _filter_reference_catalogs_for_scope(
     filtered_rc: dict = {}
     for rc_key, rc_val in (reviewed_by_card or {}).items():
         if isinstance(rc_key, (tuple, list)) and len(rc_key) >= 1:
-            if is_set_allowed_by_scope(str(rc_key[0] or ""), norm_scope_rules):
-                filtered_rc[rc_key] = rc_val
+            s_rc = str(rc_key[0] or "")
+            if is_set_allowed_by_scope(s_rc, norm_scope_rules):
+                if isinstance(rc_val, list):
+                    kept_entries = [
+                        ent for ent in rc_val
+                        if not isinstance(ent, dict)
+                        or not (ent.get("subset") or ent.get("Subset") or ent.get("Subset_Parallel"))
+                        or is_set_subset_allowed_by_scope(
+                            s_rc,
+                            str(ent.get("subset") or ent.get("Subset") or ent.get("Subset_Parallel")),
+                            norm_scope_rules,
+                        )
+                    ]
+                    if kept_entries:
+                        filtered_rc[rc_key] = kept_entries
+                elif isinstance(rc_val, dict):
+                    sub_rc = rc_val.get("subset") or rc_val.get("Subset") or rc_val.get("Subset_Parallel")
+                    if not sub_rc or is_set_subset_allowed_by_scope(s_rc, str(sub_rc), norm_scope_rules):
+                        filtered_rc[rc_key] = rc_val
+                else:
+                    filtered_rc[rc_key] = rc_val
         elif isinstance(rc_key, str):
             if is_set_allowed_by_scope(rc_key, norm_scope_rules):
                 filtered_rc[rc_key] = rc_val

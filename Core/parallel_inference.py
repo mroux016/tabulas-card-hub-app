@@ -776,6 +776,7 @@ def enrich_checklist_taxonomy_df(
     *,
     force_recompute: bool = False,
     taxonomy: Optional[dict[str, Any]] = None,
+    inplace: bool = False,
 ) -> Any:
     """
     Populates `Subset_Family` and `Subset_Tier` (`"0"`..`"4"`) across a checklist DataFrame
@@ -791,7 +792,7 @@ def enrich_checklist_taxonomy_df(
 
     tax = taxonomy if taxonomy is not None else load_parallel_taxonomy()
     compiled = _compile_taxonomy_tier_helpers(tax)
-    out = df.copy()
+    out = df if inplace else df.copy()
     has_fam = "Subset_Family" in out.columns
     has_tier = "Subset_Tier" in out.columns
     if not has_fam:
@@ -806,42 +807,51 @@ def enrich_checklist_taxonomy_df(
             return out
 
     has_par_col = "Parallel" in out.columns
-    has_pr_col = "Print Run" in out.columns or "Print_Run" in out.columns
     pr_col = "Print Run" if "Print Run" in out.columns else ("Print_Run" if "Print_Run" in out.columns else None)
     cn_col = "Card Number" if "Card Number" in out.columns else ("Card_Number" if "Card_Number" in out.columns else None)
     sub_col = "Subset" if "Subset" in out.columns else ("Subset_Parallel" if "Subset_Parallel" in out.columns else None)
 
-    sets_list = out["Set"].tolist() if "Set" in out.columns else [""] * len(out)
-    subs_list = out[sub_col].tolist() if sub_col else ["Base"] * len(out)
-    pars_list = out["Parallel"].tolist() if has_par_col else [""] * len(out)
-    cns_list = out[cn_col].tolist() if cn_col else [""] * len(out)
-    prs_list = out[pr_col].tolist() if pr_col else [""] * len(out)
+    sets_col = out["Set"] if "Set" in out.columns else ("",) * len(out)
+    subs_col = out[sub_col] if sub_col else ("Base",) * len(out)
+    pars_col = out["Parallel"] if has_par_col else ("",) * len(out)
+    cns_col = out[cn_col] if cn_col else ("",) * len(out)
+    prs_col = out[pr_col] if pr_col else ("",) * len(out)
 
-    # Pass 1: Gather per-Set Base card numbers and per-Subset card numbers
+    # Pass 1: Gather per-Set Base card numbers and per-Subset card numbers (memoized per unique Set/Sub/Par)
+    set_clean_memo: dict[Any, str] = {}
+    eff_sub_memo: dict[tuple[str, str, str], tuple[str, bool]] = {}
     set_base_cnums: dict[str, set[str]] = {}
     set_subset_cnums: dict[str, dict[str, set[str]]] = {}
-    eff_subs_per_row: list[str] = []
 
-    for s_v, sub_v, par_v, cn_v in zip(sets_list, subs_list, pars_list, cns_list):
-        s_clean = " ".join(str(s_v or "").replace("\u00a0", " ").split())
+    for s_v, sub_v, par_v, cn_v in zip(sets_col, subs_col, pars_col, cns_col):
+        s_clean = set_clean_memo.get(s_v)
+        if s_clean is None:
+            s_clean = " ".join(str(s_v or "").replace("\u00a0", " ").split())
+            set_clean_memo[s_v] = s_clean
         sub_s = str(sub_v or "").strip() or "Base"
         par_s = str(par_v or "").strip()
         if par_s.lower() in ("none", "nan", "null", "n/a", "base", "base set"):
             par_s = ""
-        sub_canon = Core.config.canonical_subset_key(sub_s, s_clean)
-        tm_s = decompose_parallel_name(sub_s, taxonomy=tax)
-        if par_s:
-            eff_sub = par_s if (sub_canon == "BASE" or tm_s.is_base) else f"{sub_s} - {par_s}"
-        else:
-            eff_sub = sub_s
-        eff_subs_per_row.append(eff_sub)
+        ek = (s_clean, sub_s, par_s)
+        em_hit = eff_sub_memo.get(ek)
+        if em_hit is None:
+            sub_canon = Core.config.canonical_subset_key(sub_s, s_clean)
+            tm_s = decompose_parallel_name(sub_s, taxonomy=tax)
+            if par_s:
+                eff_sub = par_s if (sub_canon == "BASE" or tm_s.is_base) else f"{sub_s} - {par_s}"
+                eff_canon = Core.config.canonical_subset_key(eff_sub, s_clean)
+                eff_is_base = (eff_canon == "BASE") or decompose_parallel_name(eff_sub, taxonomy=tax).is_base
+            else:
+                eff_sub = sub_s
+                eff_is_base = (sub_canon == "BASE") or tm_s.is_base
+            em_hit = (eff_sub, eff_is_base)
+            eff_sub_memo[ek] = em_hit
+        eff_sub, eff_is_base = em_hit
 
         cn_n = Core.config.norm(str(cn_v or "").strip().lstrip("#"))
         if not cn_n:
             continue
-        eff_canon = Core.config.canonical_subset_key(eff_sub, s_clean)
-        eff_tm = decompose_parallel_name(eff_sub, taxonomy=tax)
-        if eff_canon == "BASE" or eff_tm.is_base:
+        if eff_is_base:
             set_base_cnums.setdefault(s_clean, set()).add(cn_n)
         set_subset_cnums.setdefault(s_clean, {}).setdefault(eff_sub, set()).add(cn_n)
 
@@ -895,33 +905,37 @@ def enrich_checklist_taxonomy_df(
 
     # Pass 3: Classify each unique (Set, Subset, Parallel, PrintRun) memoized
     memo: dict[tuple[str, str, str, str], tuple[str, str]] = {}
-    existing_fams = out["Subset_Family"].tolist()
-    existing_tiers = out["Subset_Tier"].tolist()
     out_fams: list[str] = []
     out_tiers: list[str] = []
 
-    for idx, (s_v, sub_v, par_v, pr_v, eff_sub) in enumerate(
-        zip(sets_list, subs_list, pars_list, prs_list, eff_subs_per_row)
+    for s_v, sub_v, par_v, pr_v, ex_f_raw, ex_t_raw in zip(
+        sets_col, subs_col, pars_col, prs_col, out["Subset_Family"], out["Subset_Tier"]
     ):
-        ex_f = str(existing_fams[idx] or "").strip()
-        ex_t = str(existing_tiers[idx] or "").strip()
+        ex_f = str(ex_f_raw or "").strip()
+        ex_t = str(ex_t_raw or "").strip()
         if not force_recompute and ex_f and ex_t in {"0", "1", "2", "3", "4"}:
             out_fams.append(ex_f)
             out_tiers.append(ex_t)
             continue
 
-        s_clean = " ".join(str(s_v or "").replace("\u00a0", " ").split())
+        s_clean = set_clean_memo.get(s_v) or " ".join(str(s_v or "").replace("\u00a0", " ").split())
         sub_s = str(sub_v or "").strip() or "Base"
         par_s = str(par_v or "").strip()
+        if par_s.lower() in ("none", "nan", "null", "n/a", "base", "base set"):
+            par_s_norm = ""
+        else:
+            par_s_norm = par_s
         pr_s = str(pr_v or "").strip()
-        mk = (s_clean, sub_s, par_s, pr_s)
+        mk = (s_clean, sub_s, par_s_norm, pr_s)
         cached = memo.get(mk)
         if cached is None:
+            em_hit = eff_sub_memo.get((s_clean, sub_s, par_s_norm))
+            eff_sub = em_hit[0] if em_hit is not None else sub_s
             sub_cnums_map = set_subset_cnums.get(s_clean, {})
             res = classify_subset_taxonomy(
                 sub_s,
                 set_name=s_clean,
-                parallel_name=par_s,
+                parallel_name=par_s_norm,
                 print_run=pr_s,
                 card_numbers=sub_cnums_map.get(eff_sub),
                 base_card_numbers=set_base_cnums.get(s_clean),
@@ -934,9 +948,24 @@ def enrich_checklist_taxonomy_df(
         out_fams.append(cached[0])
         out_tiers.append(cached[1])
 
+    set_base_cnums.clear()
+    set_subset_cnums.clear()
+    set_insert_roots.clear()
+    eff_sub_memo.clear()
+    set_clean_memo.clear()
+    memo.clear()
+
     out["Subset_Family"] = out_fams
     out["Subset_Tier"] = out_tiers
     return out
+
+
+def clear_parallel_inference_caches() -> None:
+    """Clears in-memory pack-odds JSON and compiled taxonomy tier caches."""
+    with _PACK_ODDS_JSON_LOCK:
+        _PACK_ODDS_JSON_CACHE.clear()
+    with _TAXONOMY_TIER_CACHE_LOCK:
+        _TAXONOMY_TIER_COMPILED_CACHE.clear()
 
 
 def resolve_set_pack_odds_path(pack_odds_path: Optional[Path | str] = None) -> Path:
@@ -966,7 +995,10 @@ def load_set_pack_odds(pack_odds_path: Optional[Path | str] = None) -> dict[str,
     except Exception:
         data = {}
     with _PACK_ODDS_JSON_LOCK:
-        if len(_PACK_ODDS_JSON_CACHE) > 16:
+        stale = [k for k in _PACK_ODDS_JSON_CACHE if k[0] == ck[0] and k != ck]
+        for sk in stale:
+            _PACK_ODDS_JSON_CACHE.pop(sk, None)
+        if len(_PACK_ODDS_JSON_CACHE) > 8:
             _PACK_ODDS_JSON_CACHE.clear()
         _PACK_ODDS_JSON_CACHE[ck] = data
     return data
@@ -4708,6 +4740,7 @@ __all__ = [
     "apply_stage1_parallel_eligibility_vetoes",
     "classify_subset_size_family",
     "classify_subset_taxonomy",
+    "clear_parallel_inference_caches",
     "compute_rarity_log_prior",
     "decompose_parallel_name",
     "detect_back_refractor_or_prism",

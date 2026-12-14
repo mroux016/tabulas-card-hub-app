@@ -557,9 +557,23 @@ def handle_undo_memory_http_request(
             finally:
                 end_inline()
 
-        # 6. GET /api/dev/memory-stats (2.5s TTL cache, ?force=1 bypasses)
+        # 6. GET /api/dev/memory-stats (2.5s TTL cache, ?force=1 bypasses, ?tracemalloc=start|stop|snapshot)
         if clean_route == "/api/dev/memory-stats" and m_up == "GET":
-            force = _parse_bool(_first_query_param(query_params, "force", "refresh"), default=False)
+            import tracemalloc as _tm
+
+            tm_cmd = _first_query_param(query_params, "tracemalloc", "trace").lower()
+            if tm_cmd in ("start", "on", "1", "true"):
+                if not _tm.is_tracing():
+                    _tm.start(10)
+                invalidate_memory_stats_cache()
+            elif tm_cmd in ("stop", "off", "0", "false"):
+                if _tm.is_tracing():
+                    _tm.stop()
+                invalidate_memory_stats_cache()
+            elif tm_cmd == "snapshot":
+                invalidate_memory_stats_cache()
+
+            force = _parse_bool(_first_query_param(query_params, "force", "refresh"), default=False) or bool(tm_cmd)
             now_mono = time.monotonic()
             if not force:
                 with _MEM_STATS_CACHE_LOCK:
@@ -599,8 +613,10 @@ def handle_undo_memory_http_request(
                 res = purge_memory(mode=mode, clear_disk_temp=clear_disk, server_context=ctx)
                 invalidate_memory_stats_cache()
                 dlog.emit(
-                    f"RAM before={res.get('before_ram_mb')} MB -> after={res.get('after_ram_mb')} MB "
-                    f"(freed={res.get('freed_ram_mb')} MB)"
+                    f"Private RAM before={res.get('before_private_mb', res.get('before_ram_mb'))} MB -> "
+                    f"after={res.get('after_private_mb', res.get('after_ram_mb'))} MB "
+                    f"(freed_private={res.get('freed_private_mb', res.get('freed_ram_mb'))} MB, "
+                    f"freed_rss={res.get('freed_rss_mb', 0.0)} MB)"
                 )
                 dlog.emit(f"Cleared caches: {', '.join(res.get('cleared_caches') or []) or 'none'}")
                 if res.get("recycled_idle_workers"):
@@ -640,6 +656,12 @@ def handle_undo_memory_http_request(
                     "message": "Dry-run clean shutdown check passed.",
                 }
             _log_master_safe("SHUTDOWN", "POST /api/system/shutdown requested", extra={"defer_exit": defer_exit})
+            sd_ev = ctx.get("shutdown_event") if isinstance(ctx, dict) else None
+            if sd_ev is not None and hasattr(sd_ev, "set"):
+                try:
+                    sd_ev.set()
+                except Exception:
+                    pass
             if defer_exit:
                 sd_res = shutdown_all_resources(
                     server_context=ctx,
@@ -655,6 +677,11 @@ def handle_undo_memory_http_request(
                     "shutdown_result": sd_res,
                 }
 
+            watchdog = threading.Timer(3.5, lambda: os._exit(0))
+            watchdog.daemon = True
+            watchdog.name = "tabulas-shutdown-watchdog"
+            watchdog.start()
+
             timer = threading.Timer(
                 0.15,
                 lambda: shutdown_all_resources(
@@ -664,6 +691,7 @@ def handle_undo_memory_http_request(
                 ),
             )
             timer.daemon = True
+            timer.name = "tabulas-shutdown-graceful"
             timer.start()
             return 200, {
                 "ok": True,

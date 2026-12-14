@@ -926,7 +926,10 @@ def tick_maintenance_scheduler(
 evaluate_and_run_due_tasks = tick_maintenance_scheduler
 
 
-def start_maintenance_scheduler_daemon(poll_seconds: int = 60) -> bool:
+def start_maintenance_scheduler_daemon(
+    poll_seconds: int = 60,
+    shutdown_event: Optional[threading.Event] = None,
+) -> bool:
     """Starts the singleton background maintenance scheduler thread."""
     global _DAEMON_STARTED
     with _DAEMON_LOCK:
@@ -936,18 +939,26 @@ def start_maintenance_scheduler_daemon(poll_seconds: int = 60) -> bool:
 
     interval = max(10, int(poll_seconds or 60))
 
+    def _should_stop() -> bool:
+        return _DAEMON_STOP_EVENT.is_set() or (shutdown_event is not None and shutdown_event.is_set())
+
     def _loop():
         # Short initial delay so startup cache prewarm finishes first
-        if _DAEMON_STOP_EVENT.wait(timeout=min(15, interval)):
+        if _DAEMON_STOP_EVENT.wait(timeout=min(15, interval)) or _should_stop():
             return
-        while not _DAEMON_STOP_EVENT.is_set():
+        while not _should_stop():
             try:
                 evaluate_and_run_due_tasks()
             except Exception:
                 pass
-            if _DAEMON_STOP_EVENT.wait(timeout=interval):
+            if _DAEMON_STOP_EVENT.wait(timeout=interval) or _should_stop():
                 break
 
     t = threading.Thread(target=_loop, name="tabulas-maintenance-scheduler", daemon=True)
     t.start()
     return True
+
+
+def stop_maintenance_scheduler_daemon() -> None:
+    """Signals the maintenance scheduler daemon thread to exit promptly."""
+    _DAEMON_STOP_EVENT.set()

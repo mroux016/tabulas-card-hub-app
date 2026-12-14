@@ -18,15 +18,18 @@ Supports:
        Data/Checklists_and_Resources/Set_Pack_Odds.csv
 """
 
+from collections import OrderedDict
 import csv
 from datetime import datetime
 from difflib import SequenceMatcher
 import io
 import json
 import math
+import os
 from pathlib import Path
 import re
 from statistics import median
+import threading
 from typing import Any, Iterable, Optional, Union
 
 import Core.config as _cfg
@@ -50,6 +53,17 @@ SCHEMA_VERSION = 1
 TOPPS_ODDS_INDEX_URL = "https://www.topps.com/pages/odds"
 
 _ORIG_CHECKLIST_DIR = Path(getattr(_cfg, "CHECKLIST_DIR", Path(_cfg._INITIAL_BASE_DIR) / "Data" / "Checklists_and_Resources"))
+
+_PACK_ODDS_STORE_LOCK = threading.Lock()
+_PACK_ODDS_STORE_CACHE: OrderedDict[tuple[str, int, int], dict[str, Any]] = OrderedDict()
+_PACK_ODDS_FUZZY_CACHE: OrderedDict[tuple[str, int, int, str, str], str] = OrderedDict()
+
+
+def clear_pack_odds_cache() -> None:
+    """Clears in-memory mtime-validated `Set_Pack_Odds.json` and fuzzy-match caches."""
+    with _PACK_ODDS_STORE_LOCK:
+        _PACK_ODDS_STORE_CACHE.clear()
+        _PACK_ODDS_FUZZY_CACHE.clear()
 
 DEFAULT_PACK_CONFIGS: dict[str, int] = {
     "Hobby": 12,
@@ -163,23 +177,48 @@ def _empty_store() -> dict[str, Any]:
     }
 
 
+def _store_cache_sig(path: Path) -> Optional[tuple[str, int, int]]:
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    return (os.path.normcase(str(path.resolve())), int(st.st_mtime_ns), int(st.st_size))
+
+
 def load_pack_odds_store(store_path: Optional[Path | str] = None) -> dict[str, Any]:
-    """Loads `Set_Pack_Odds.json` safely, returning normalized schema dict."""
+    """Loads `Set_Pack_Odds.json` safely with mtime+size LRU caching."""
     path = get_pack_odds_json_path(store_path)
-    if not path.exists() or not path.is_file():
+    sig = _store_cache_sig(path)
+    if sig is None:
         return _empty_store()
+    with _PACK_ODDS_STORE_LOCK:
+        hit = _PACK_ODDS_STORE_CACHE.get(sig)
+        if hit is not None:
+            _PACK_ODDS_STORE_CACHE.move_to_end(sig)
+            return hit
     try:
         raw = json.loads(path.read_text(encoding="utf-8-sig"))
         if not isinstance(raw, dict):
-            return _empty_store()
-        sets = raw.get("sets")
-        return {
-            "schema_version": int(raw.get("schema_version") or SCHEMA_VERSION),
-            "updated_at": str(raw.get("updated_at") or ""),
-            "sets": dict(sets) if isinstance(sets, dict) else {},
-        }
+            data = _empty_store()
+        else:
+            sets = raw.get("sets")
+            data = {
+                "schema_version": int(raw.get("schema_version") or SCHEMA_VERSION),
+                "updated_at": str(raw.get("updated_at") or ""),
+                "sets": dict(sets) if isinstance(sets, dict) else {},
+            }
     except Exception:
-        return _empty_store()
+        data = _empty_store()
+
+    with _PACK_ODDS_STORE_LOCK:
+        stale = [k for k in _PACK_ODDS_STORE_CACHE if k[0] == sig[0] and k != sig]
+        for sk in stale:
+            _PACK_ODDS_STORE_CACHE.pop(sk, None)
+        _PACK_ODDS_STORE_CACHE[sig] = data
+        _PACK_ODDS_STORE_CACHE.move_to_end(sig)
+        while len(_PACK_ODDS_STORE_CACHE) > 8:
+            _PACK_ODDS_STORE_CACHE.popitem(last=False)
+    return data
 
 
 def save_pack_odds_store(
@@ -247,6 +286,16 @@ def save_pack_odds_store(
     with _cfg.interprocess_file_lock(lock_path):
         _cfg.atomic_write_text(json_path, json.dumps(out_store, indent=2), encoding="utf-8")
         _cfg.atomic_write_text(csv_path, buf.getvalue(), encoding="utf-8-sig")
+
+    try:
+        norm_p = os.path.normcase(str(json_path.resolve()))
+        with _PACK_ODDS_STORE_LOCK:
+            for k in [k for k in _PACK_ODDS_STORE_CACHE if k[0] == norm_p]:
+                _PACK_ODDS_STORE_CACHE.pop(k, None)
+            for fk in [fk for fk in _PACK_ODDS_FUZZY_CACHE if fk[0] == norm_p]:
+                _PACK_ODDS_FUZZY_CACHE.pop(fk, None)
+    except Exception:
+        pass
 
     return out_store
 
@@ -1066,8 +1115,24 @@ def get_subset_rarity_info(
     subs_map = set_rec.get("subsets") or {}
 
     hit = subs_map.get(clean_sub.casefold())
-    if not isinstance(hit, dict) and subs_map:
-        matched_key = match_subset_to_checklist(clean_sub, checklist_subsets=[v.get("subset_name", k) for k, v in subs_map.items()])
+    if not isinstance(hit, dict) and subs_map and len(subs_map) <= 250:
+        sig = _store_cache_sig(get_pack_odds_json_path(store_path)) or ("", 0, 0)
+        f_key = (sig[0], sig[1], sig[2], clean_set.casefold(), clean_sub.casefold())
+        matched_key: Optional[str] = None
+        with _PACK_ODDS_STORE_LOCK:
+            matched_key = _PACK_ODDS_FUZZY_CACHE.get(f_key)
+            if matched_key is not None:
+                _PACK_ODDS_FUZZY_CACHE.move_to_end(f_key)
+        if matched_key is None:
+            matched_key = match_subset_to_checklist(
+                clean_sub,
+                checklist_subsets=[v.get("subset_name", k) for k, v in subs_map.items()],
+            )
+            with _PACK_ODDS_STORE_LOCK:
+                _PACK_ODDS_FUZZY_CACHE[f_key] = matched_key
+                _PACK_ODDS_FUZZY_CACHE.move_to_end(f_key)
+                while len(_PACK_ODDS_FUZZY_CACHE) > 2048:
+                    _PACK_ODDS_FUZZY_CACHE.popitem(last=False)
         hit = subs_map.get(matched_key.casefold())
 
     if isinstance(hit, dict):
@@ -1286,6 +1351,7 @@ __all__ = [
     "DEFAULT_PACK_CONFIGS",
     "SCHEMA_VERSION",
     "assign_rarity_ranks",
+    "clear_pack_odds_cache",
     "compute_derived_print_runs",
     "extract_pdf_lines",
     "extract_serial_max",

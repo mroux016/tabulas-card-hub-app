@@ -12,6 +12,7 @@ import re
 import shutil
 import stat
 import sys
+import threading
 import time
 from collections import defaultdict
 from datetime import datetime
@@ -370,12 +371,13 @@ def enrich_checklist_taxonomy_df(
     df: pd.DataFrame,
     *,
     force_recompute: bool = False,
+    inplace: bool = False,
 ) -> pd.DataFrame:
     """
     Populates `Subset_Family` and `Subset_Tier` (`"0"`..`"4"`) across a checklist DataFrame
     using `Core/parallel_taxonomy.json` and per-Set card-number ownership analysis.
     """
-    return _enrich_checklist_taxonomy_df_impl(df, force_recompute=force_recompute)
+    return _enrich_checklist_taxonomy_df_impl(df, force_recompute=force_recompute, inplace=inplace)
 
 
 def persist_checklist_taxonomy(
@@ -400,6 +402,9 @@ def persist_checklist_taxonomy(
             lambda tmp_p: enriched.to_csv(tmp_p, index=False, encoding="utf-8-sig"),
         )
     return enriched
+
+
+_CHECKLIST_LOAD_LOCK = threading.Lock()
 
 
 def load_master_checklist(
@@ -437,143 +442,147 @@ def load_master_checklist(
     if not force_reload and _CACHED_CHECKLIST_TUPLE is not None and _CACHED_CHECKLIST_MTIME == cache_sig:
         return _CACHED_CHECKLIST_TUPLE
 
-    if is_master_file and not force_reload and CHECKLIST_CACHE_FILE.exists():
-        try:
-            with open(CHECKLIST_CACHE_FILE, "rb") as f:
-                cached = pickle.load(f)
-            if isinstance(cached, dict) and cached.get("mtime") == mtime and "data" in cached:
-                cached_data = cached["data"]
-                cached_root = cached_data[0] if isinstance(cached_data, tuple) and len(cached_data) >= 1 else None
-                if (
-                    cached_root is not None
-                    and hasattr(cached_root, "columns")
-                    and "Subset_Family" in cached_root.columns
-                    and "Subset_Tier" in cached_root.columns
-                ):
-                    _CACHED_CHECKLIST_TUPLE = cached_data
-                    _CACHED_CHECKLIST_MTIME = cache_sig
-                    return _CACHED_CHECKLIST_TUPLE
-        except Exception:
-            pass
+    with _CHECKLIST_LOAD_LOCK:
+        if not force_reload and _CACHED_CHECKLIST_TUPLE is not None and _CACHED_CHECKLIST_MTIME == cache_sig:
+            return _CACHED_CHECKLIST_TUPLE
 
-    df = pd.read_csv(checklist_path, dtype=str, keep_default_na=False)
-    for col in ("Set", "Subset", "Card Number", "Player", "Team", "Print Run", "Attributes"):
-        if col not in df.columns:
-            df[col] = ""
-        df[col] = df[col].map(strip_accents).str.strip()
+        if is_master_file and not force_reload and CHECKLIST_CACHE_FILE.exists():
+            try:
+                with open(CHECKLIST_CACHE_FILE, "rb") as f:
+                    cached = pickle.load(f)
+                if isinstance(cached, dict) and cached.get("mtime") == mtime and "data" in cached:
+                    cached_data = cached["data"]
+                    cached_root = cached_data[0] if isinstance(cached_data, tuple) and len(cached_data) >= 1 else None
+                    if (
+                        cached_root is not None
+                        and hasattr(cached_root, "columns")
+                        and "Subset_Family" in cached_root.columns
+                        and "Subset_Tier" in cached_root.columns
+                    ):
+                        _CACHED_CHECKLIST_TUPLE = cached_data
+                        _CACHED_CHECKLIST_MTIME = cache_sig
+                        return _CACHED_CHECKLIST_TUPLE
+            except Exception:
+                pass
 
-    df["Set"] = df["Set"].map(normalize_set_name)
-    df["Subset"] = df["Subset"].replace("", "Base")
-    df["Print Run"] = df["Print Run"].map(format_print_run)
-    df = enrich_checklist_taxonomy_df(df)
-    df["norm_cnum"] = df["Card Number"].map(norm)
-    df["norm_player"] = df["Player"].map(norm)
-    df["norm_team"] = df["Team"].map(norm)
+        df = pd.read_csv(checklist_path, dtype=str, keep_default_na=False)
+        for col in ("Set", "Subset", "Card Number", "Player", "Team", "Print Run", "Attributes"):
+            if col not in df.columns:
+                df[col] = ""
+            df[col] = df[col].map(strip_accents).str.strip()
 
-    def _extract_attr_tags_and_subplayers(p_str: str, attr_str: str) -> tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]:
-        raw_parts = [p.strip() for p in str(p_str or "").split("/") if p.strip()]
-        m_br = re.search(r"\[([^\]]+)\]", str(attr_str or ""))
-        if m_br:
-            for sub_p in m_br.group(1).split("/"):
-                sp_clean = sub_p.strip()
-                if sp_clean and sp_clean not in raw_parts:
-                    raw_parts.append(sp_clean)
+        df["Set"] = df["Set"].map(normalize_set_name)
+        df["Subset"] = df["Subset"].replace("", "Base")
+        df["Print Run"] = df["Print Run"].map(format_print_run)
+        df = enrich_checklist_taxonomy_df(df, inplace=True)
+        df["norm_cnum"] = df["Card Number"].map(norm)
+        df["norm_player"] = df["Player"].map(norm)
+        df["norm_team"] = df["Team"].map(norm)
 
-        tag_tokens = []
-        clean_attr_no_br = re.sub(r"\[[^\]]*\]", "", str(attr_str or ""))
-        for tok in clean_attr_no_br.split(","):
-            t_c = tok.strip().upper()
-            if t_c:
-                tag_tokens.append(t_c)
+        def _extract_attr_tags_and_subplayers(p_str: str, attr_str: str) -> tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]:
+            raw_parts = [p.strip() for p in str(p_str or "").split("/") if p.strip()]
+            m_br = re.search(r"\[([^\]]+)\]", str(attr_str or ""))
+            if m_br:
+                for sub_p in m_br.group(1).split("/"):
+                    sp_clean = sub_p.strip()
+                    if sp_clean and sp_clean not in raw_parts:
+                        raw_parts.append(sp_clean)
 
-        norm_parts = tuple(norm(p) for p in raw_parts if norm(p))
-        lasts = []
-        for p in raw_parts:
-            toks = [t for t in re.split(r"\s+", strip_accents(p).strip()) if t]
-            if not toks:
-                continue
-            if len(toks) >= 2 and toks[-1].upper().rstrip(".") in ("JR", "SR", "II", "III", "IV"):
-                last_tok = norm(toks[-2])
-                init_last = norm(toks[0][0] + toks[-2])
-            else:
-                last_tok = norm(toks[-1])
-                init_last = norm(toks[0][0] + toks[-1]) if len(toks) >= 2 else last_tok
-            if last_tok:
-                lasts.append(last_tok)
-            if init_last and init_last != last_tok:
-                lasts.append(init_last)
-        return tuple(tag_tokens), norm_parts, tuple(lasts)
+            tag_tokens = []
+            clean_attr_no_br = re.sub(r"\[[^\]]*\]", "", str(attr_str or ""))
+            for tok in clean_attr_no_br.split(","):
+                t_c = tok.strip().upper()
+                if t_c:
+                    tag_tokens.append(t_c)
 
-    parsed_meta = [
-        _extract_attr_tags_and_subplayers(p_v, a_v)
-        for p_v, a_v in zip(df["Player"], df["Attributes"])
-    ]
-    df["attr_tags"] = [m[0] for m in parsed_meta]
-    df["norm_player_parts"] = [m[1] for m in parsed_meta]
-    df["norm_player_lasts"] = [m[2] for m in parsed_meta]
-    df["is_multi_player"] = [
-        ("/" in str(p_v)) or ("[" in str(a_v))
-        for p_v, a_v in zip(df["Player"], df["Attributes"])
-    ]
+            norm_parts = tuple(norm(p) for p in raw_parts if norm(p))
+            lasts = []
+            for p in raw_parts:
+                toks = [t for t in re.split(r"\s+", strip_accents(p).strip()) if t]
+                if not toks:
+                    continue
+                if len(toks) >= 2 and toks[-1].upper().rstrip(".") in ("JR", "SR", "II", "III", "IV"):
+                    last_tok = norm(toks[-2])
+                    init_last = norm(toks[0][0] + toks[-2])
+                else:
+                    last_tok = norm(toks[-1])
+                    init_last = norm(toks[0][0] + toks[-1]) if len(toks) >= 2 else last_tok
+                if last_tok:
+                    lasts.append(last_tok)
+                if init_last and init_last != last_tok:
+                    lasts.append(init_last)
+            return tuple(tag_tokens), norm_parts, tuple(lasts)
 
-    parallels_map: dict[tuple[str, str, str], list[str]] = defaultdict(list)
-    card_num_subsets: dict[tuple[str, str], list[str]] = defaultdict(list)
-    print_run_map: dict[tuple[str, str, str], str] = {}
+        parsed_meta = [
+            _extract_attr_tags_and_subplayers(p_v, a_v)
+            for p_v, a_v in zip(df["Player"], df["Attributes"])
+        ]
+        df["attr_tags"] = [m[0] for m in parsed_meta]
+        df["norm_player_parts"] = [m[1] for m in parsed_meta]
+        df["norm_player_lasts"] = [m[2] for m in parsed_meta]
+        df["is_multi_player"] = [
+            ("/" in str(p_v)) or ("[" in str(a_v))
+            for p_v, a_v in zip(df["Player"], df["Attributes"])
+        ]
 
-    for s_val, sub_val, cn_val, n_cn, plr_val, n_plr, pr_val in zip(
-        df["Set"],
-        df["Subset"],
-        df["Card Number"],
-        df["norm_cnum"],
-        df["Player"],
-        df["norm_player"],
-        df["Print Run"],
-    ):
-        k_norm = (s_val, n_cn, n_plr)
-        if sub_val not in parallels_map[k_norm]:
-            parallels_map[k_norm].append(sub_val)
+        parallels_map: dict[tuple[str, str, str], list[str]] = defaultdict(list)
+        card_num_subsets: dict[tuple[str, str], list[str]] = defaultdict(list)
+        print_run_map: dict[tuple[str, str, str], str] = {}
 
-        k_raw = (s_val, cn_val, plr_val)
-        if k_raw != k_norm and sub_val not in parallels_map[k_raw]:
-            parallels_map[k_raw].append(sub_val)
+        for s_val, sub_val, cn_val, n_cn, plr_val, n_plr, pr_val in zip(
+            df["Set"],
+            df["Subset"],
+            df["Card Number"],
+            df["norm_cnum"],
+            df["Player"],
+            df["norm_player"],
+            df["Print Run"],
+        ):
+            k_norm = (s_val, n_cn, n_plr)
+            if sub_val not in parallels_map[k_norm]:
+                parallels_map[k_norm].append(sub_val)
 
-        if sub_val not in card_num_subsets[(s_val, n_cn)]:
-            card_num_subsets[(s_val, n_cn)].append(sub_val)
+            k_raw = (s_val, cn_val, plr_val)
+            if k_raw != k_norm and sub_val not in parallels_map[k_raw]:
+                parallels_map[k_raw].append(sub_val)
 
-        if pr_val:
-            print_run_map[(s_val, sub_val, n_cn)] = pr_val
-            print_run_map[(s_val, sub_val, cn_val)] = pr_val
+            if sub_val not in card_num_subsets[(s_val, n_cn)]:
+                card_num_subsets[(s_val, n_cn)].append(sub_val)
 
-    ordinary_roots = {"Base"}
-    for (_, _), subs in card_num_subsets.items():
-        if subs:
-            shortest = min(subs, key=len)
-            ordinary_roots.add(shortest)
+            if pr_val:
+                print_run_map[(s_val, sub_val, n_cn)] = pr_val
+                print_run_map[(s_val, sub_val, cn_val)] = pr_val
 
-    df["_sub_len"] = df["Subset"].str.len()
-    df["_is_base"] = df["Subset"].str.upper().apply(lambda x: 0 if x == "BASE" or x.startswith("BASE ") else 1)
-    df["_tier_int"] = pd.to_numeric(df["Subset_Tier"], errors="coerce").fillna(3).astype(int)
-    root_df = (
-        df.sort_values(by=["_is_base", "_tier_int", "_sub_len"])
-        .drop_duplicates(subset=["Set", "norm_cnum", "norm_player"], keep="first")
-        .drop(columns=["_sub_len", "_is_base", "_tier_int"])
-        .reset_index(drop=True)
-    )
+        ordinary_roots = {"Base"}
+        for (_, _), subs in card_num_subsets.items():
+            if subs:
+                shortest = min(subs, key=len)
+                ordinary_roots.add(shortest)
 
-    result_tuple = (root_df, dict(parallels_map), ordinary_roots, print_run_map)
-    _CACHED_CHECKLIST_TUPLE = result_tuple
-    _CACHED_CHECKLIST_MTIME = cache_sig
+        df["_sub_len"] = df["Subset"].str.len()
+        df["_is_base"] = df["Subset"].str.upper().apply(lambda x: 0 if x == "BASE" or x.startswith("BASE ") else 1)
+        df["_tier_int"] = pd.to_numeric(df["Subset_Tier"], errors="coerce").fillna(3).astype(int)
+        root_df = (
+            df.sort_values(by=["_is_base", "_tier_int", "_sub_len"])
+            .drop_duplicates(subset=["Set", "norm_cnum", "norm_player"], keep="first")
+            .drop(columns=["_sub_len", "_is_base", "_tier_int"])
+            .reset_index(drop=True)
+        )
 
-    if is_master_file:
-        try:
-            def _dump_chk_cache(tmp_p: Path):
-                with open(tmp_p, "wb") as f:
-                    pickle.dump({"mtime": mtime, "data": result_tuple}, f, protocol=pickle.HIGHEST_PROTOCOL)
-            atomic_write_bytes(CHECKLIST_CACHE_FILE, _dump_chk_cache)
-        except Exception:
-            pass
+        result_tuple = (root_df, dict(parallels_map), ordinary_roots, print_run_map)
+        _CACHED_CHECKLIST_TUPLE = result_tuple
+        _CACHED_CHECKLIST_MTIME = cache_sig
 
-    return result_tuple
+        if is_master_file:
+            try:
+                def _dump_chk_cache(tmp_p: Path):
+                    with open(tmp_p, "wb") as f:
+                        pickle.dump({"mtime": mtime, "data": result_tuple}, f, protocol=pickle.HIGHEST_PROTOCOL)
+                atomic_write_bytes(CHECKLIST_CACHE_FILE, _dump_chk_cache)
+            except Exception:
+                pass
+
+        return result_tuple
 
 
 def lookup_card_details(

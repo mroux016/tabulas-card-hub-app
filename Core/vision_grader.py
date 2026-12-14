@@ -11513,7 +11513,8 @@ def identify_and_verify_card_pipeline(
             parallels_map=base_parallels_map,
             print_run_map=print_run_map,
         )
-        work_parallels_map = scope_meta.get("scoped_parallels_map") or parallels_map
+        scoped_pmap_meta = scope_meta.get("scoped_parallels_map") if isinstance(scope_meta, dict) else None
+        work_parallels_map = scoped_pmap_meta if isinstance(scoped_pmap_meta, dict) else {}
     else:
         work_root_df = clean_active_df
         work_parallels_map = parallels_map
@@ -12745,13 +12746,50 @@ def identify_and_verify_card_pipeline(
     eff_locked_sub = "" if outside_scope_filter else clean_locked_subset
     is_locked_base = bool(eff_locked_sub and canonical_subset_key(eff_locked_sub, set_name) == "BASE")
 
-    if is_locked_base:
-        chosen_sub = eff_locked_sub
-        top3_str = (
-            f"{eff_locked_sub}({confirmed_vis_sim:.3f} [{tier_tag}])"
-            if confirmed_vis_sim > 0
-            else f"{eff_locked_sub}(Locked - NoRef)"
+    from Core.scope_filters import (
+        classify_scope_parallel_policy as _classify_scope_par_policy_fn,
+        is_set_subset_allowed_by_scope as _scope_sub_ok_fn,
+    )
+
+    eff_scope_rules_par = explicit_scope_rules if (has_explicit_scope and not outside_scope_filter) else None
+    scope_par_policy = (
+        _classify_scope_par_policy_fn(
+            eff_scope_rules_par,
+            set_name=set_name,
+            locked_set=clean_locked_set,
+            locked_subset=eff_locked_sub,
         )
+        if eff_scope_rules_par
+        else {
+            "scoped": False,
+            "strict_base_only": False,
+            "bypass_parallel_inference": False,
+            "skip_front_visual_match": False,
+        }
+    )
+
+    if eff_scope_rules_par and valid_subsets:
+        scoped_vs = [
+            vs_e for vs_e in valid_subsets
+            if _scope_sub_ok_fn(set_name, vs_e, eff_scope_rules_par)
+        ]
+        if scoped_vs:
+            valid_subsets = scoped_vs
+        elif scope_par_policy.get("strict_base_only"):
+            valid_subsets = ["Base"]
+
+    if is_locked_base or scope_par_policy.get("strict_base_only"):
+        chosen_sub = eff_locked_sub or (valid_subsets[0] if valid_subsets else "Base") or "Base"
+        if canonical_subset_key(chosen_sub, set_name) != "BASE":
+            chosen_sub = "Base"
+        valid_subsets = [chosen_sub]
+        top3_str = (
+            f"{chosen_sub}({confirmed_vis_sim:.3f} [{tier_tag}])"
+            if confirmed_vis_sim > 0
+            else f"{chosen_sub}(ScopeBaseOnly)"
+        )
+        if not is_locked_base and "ScopeBaseOnlyBypass" not in ocr_reasons:
+            ocr_reasons = f"{ocr_reasons}+ScopeBaseOnlyBypass".strip("+")
         if not matched_tmpl_front:
             s_tmpls_lk = template_catalog.get(canonical_set_key(set_name), {})
             n_cn_lk = norm(cnum_str)
@@ -12770,6 +12808,8 @@ def identify_and_verify_card_pipeline(
                         break
     else:
         mf_src_lbl = "Prior"
+        if eff_scope_rules_par and rescued_subset and not _scope_sub_ok_fn(set_name, rescued_subset, eff_scope_rules_par):
+            rescued_subset = ""
         if eff_locked_sub:
             chosen_sub = eff_locked_sub
             top3_str = f"{eff_locked_sub}(PreSelected)"
@@ -12822,257 +12862,275 @@ def identify_and_verify_card_pipeline(
             if mb_rel:
                 matched_tmpl_back = mb_rel
 
-        # Hydrate any Set Library parallel reference images on disk for `(Set, Card_Number)` into `valid_subsets`
-        disk_parallel_refs = collect_reference_variants_for_card(
-            set_name, cnum_str, template_catalog=template_catalog, reviewed_by_card=reviewed_by_card
-        ) if (set_name and cnum_str and cnum_str != "0") else []
-        if disk_parallel_refs and not has_explicit_scope:
-            existing_canons = {canonical_subset_key(vs_e, set_name) for vs_e in valid_subsets}
-            for dv_r in disk_parallel_refs:
-                dv_sub_r = str(dv_r.get("subset") or "").strip()
-                if dv_sub_r and canonical_subset_key(dv_sub_r, set_name) not in existing_canons:
-                    if not any(_subset_tolerant_eq(dv_sub_r, vs_e, set_name) for vs_e in valid_subsets):
-                        valid_subsets.append(dv_sub_r)
-                        existing_canons.add(canonical_subset_key(dv_sub_r, set_name))
-
-        has_base_in_valid = any(canonical_subset_key(s, set_name) == "BASE" for s in (valid_subsets or []))
-        is_insert_family_card = not has_base_in_valid
-        canon_ins_root_card: Optional[str] = None
-        if is_insert_family_card:
-            canon_ins_root_card = next((s for s in valid_subsets if s in (ordinary_roots or set())), None)
-            if canon_ins_root_card is None:
-                try:
-                    from Core.parallel_inference import detect_canonical_insert_root
-
-                    canon_ins_root_card = detect_canonical_insert_root(valid_subsets)
-                except Exception:
-                    canon_ins_root_card = None
-
-        is_non_root_card = (
-            canonical_subset_key(chosen_sub, set_name) != "BASE"
-            and not (
-                canon_ins_root_card
-                and canonical_subset_key(chosen_sub, set_name) == canonical_subset_key(canon_ins_root_card, set_name)
-            )
-        )
-        has_mini_or_ag_subs = any(
-            _is_unframed_mini_subset(s, set_name, template_catalog) or _is_ag_back_subset(s) or _is_brooklyn_back_subset(s)
-            for s in (valid_subsets or [])
-        )
-        bdr_probe = (
-            score_border_ring_parallel(
-                scan_front_crop,
-                subset_name=canon_ins_root_card or "Base",
-                scan_already_cropped=True,
-                is_insert_family=is_insert_family_card,
-                is_canonical_insert_root=is_insert_family_card,
-            )
-            if len(valid_subsets) > 1
-            else {"is_colored_border": False}
-        )
-
-        # Check ALL Back & Front OCR tokens for stamped serial numbers BEFORE deciding parallel tournament
-        all_front_ocr_lines = (
-            list(working_ocr_bundle.get("header_norm") or [])
-            + list(working_ocr_bundle.get("header_inv") or [])
-            + list(working_ocr_bundle.get("corner_zoom") or [])
-        )
-        all_back_ocr_lines = (
-            list(working_ocr_bundle.get("full_lines") or [])
-            + list(working_ocr_bundle.get("ricoh_0deg") or [])
-        )
-        pre_sn_denom = stamped_pr or extract_stamped_serial_print_run(
-            front_img,
-            all_back_ocr_lines,
-            front_ocr_lines=all_front_ocr_lines,
-            scan_front_for_stamp=False,
-        )
-        has_numbered_valid_sub = any(
-            bool(
-                _extract_subset_print_run_denom(
-                    s_chk,
-                    (print_run_map or {}).get((set_name, s_chk, norm(cnum_str)))
-                    or (print_run_map or {}).get((set_name, s_chk, cnum_str))
-                    or "",
-                )
-            )
-            for s_chk in (valid_subsets or [])
-        ) or any(s_chk.strip().upper() == "GOLD" for s_chk in (valid_subsets or []))
-
-        has_parallel_variants = (len(valid_subsets) > 1) or (len(disk_parallel_refs) > 1)
-        is_tier2_matched = str(tier_tag).startswith("T2_") or t3_confirmed or t4_confirmed
-
-        # NEVER skip parallel detection whenever `(Set, Card_Number)` has parallel variants AND
-        # (`OCR >= 150` OR Tier-2 matched)—even in Stage-1 Fast ID and even when `vis_sim < 0.75`!
-        should_run_par_verify = (
-            len(valid_subsets) >= 1
-            and not bool(eff_locked_sub)
-            and (
-                (has_parallel_variants and (ocr_score >= 150 or is_tier2_matched))
-                or is_non_root_card
-                or bool(rescued_subset)
-                or bool(bdr_probe.get("is_colored_border") and has_parallel_variants)
-                or bool(pre_sn_denom)
-                or (card_geom["is_mini"] and has_mini_or_ag_subs)
-                or (has_mini_or_ag_subs and (ag_back_ocr["has_ag_ad_text"] or ag_back_ocr["has_brooklyn_text"]))
-            )
-        )
-
-        effective_stamped_pr = pre_sn_denom
-        if (
-            should_run_par_verify
-            and not effective_stamped_pr
-            and has_numbered_valid_sub
-            and (
-                bdr_probe.get("is_colored_border")
-                or (0.0 < confirmed_vis_sim < t1_low_vis_flag)
-                or parallel_heavy_mode
-            )
-        ):
-            effective_stamped_pr = extract_stamped_serial_print_run(
-                front_img, all_back_ocr_lines, front_ocr_lines=all_front_ocr_lines, scan_front_for_stamp=True
-            )
-
-        par_res = None
-        if should_run_par_verify:
-            par_res = detect_parallel_variant(
-                front_img=front_img,
-                front_box=front_box,
-                back_img=back_oriented,
-                back_box=back_box,
-                set_name=set_name,
-                card_number=cnum_str,
-                current_subset=chosen_sub,
-                valid_subsets=valid_subsets,
-                ordinary_roots=ordinary_roots,
-                template_catalog=template_catalog,
-                reviewed_by_card=reviewed_by_card,
-                reviewed_parallels=reviewed_parallels,
-                parallel_heavy_mode=eff_parallel_heavy,
-                parallel_heavy_stack=eff_parallel_heavy,
-                back_ocr_blob=back_ocr_blob,
-                front_ocr_lines=all_front_ocr_lines,
-                back_ocr_lines=all_back_ocr_lines,
-                print_run_map=print_run_map,
-                detected_serial_denom=effective_stamped_pr,
-                card_attributes=attr_str,
-                cmp_hint_subset=cmp_hint_sub,
-                scan_front_desc=scan_front_desc,
-                front_id_crop_img=scan_front_crop,
-                back_id_crop_img=scan_back_crop,
-                holder_type=holder_type,
-                source_hint=source_hint,
-                card_size_override=card_size_override,
-                batch_dominant_subset_canon=batch_dom_sub_canon,
-                rescued_subset=rescued_subset,
-                rescued_sim=confirmed_vis_sim if rescued_subset else 0.0,
-                base_vis_sim=base_tested_sim_val if base_tested_sim_val > 0 else confirmed_vis_sim,
-                vis_confirm_thresh=vis_confirm_thresh,
-                disk_parallel_refs=disk_parallel_refs,
-                team_name=team_name,
-                excluded_identities=excluded_identities,
-            )
-
-            # Escape Hatch for stray excluded-Base cards inside a parallel-only set scope
-            full_card_subs = list(
-                base_parallels_map.get((set_name, norm(cnum_str), norm(player_name)))
-                or base_parallels_map.get((set_name, cnum_str, player_name))
-                or []
-            )
-            if (
-                has_explicit_scope
-                and not outside_scope_filter
-                and _scope_escape_gate_fn(
-                    True,
-                    foreign_cmp_exact=cmp_foreign_exact,
-                    ocr_score=ocr_score,
-                    id_vis_sim=confirmed_vis_sim,
-                )
-                and len(full_card_subs) > len(valid_subsets)
-                and any(canonical_subset_key(fs, set_name) == "BASE" for fs in full_card_subs)
-                and not has_base_in_valid
-                and not bdr_probe.get("is_colored_border")
-                and not effective_stamped_pr
-                and (par_res["score"] <= 0.0 or par_res["is_ambiguous"])
-            ):
-                outside_scope_filter = True
-                force_needs_review = True
-                if "outside_scope_filter" not in review_reasons:
-                    review_reasons.insert(0, "outside_scope_filter")
-                if allow_scope_escape_hatch:
-                    valid_subsets = full_card_subs
-                    par_res = detect_parallel_variant(
-                        front_img=front_img,
-                        front_box=front_box,
-                        back_img=back_oriented,
-                        back_box=back_box,
-                        set_name=set_name,
-                        card_number=cnum_str,
-                        current_subset="Base",
-                        valid_subsets=valid_subsets,
-                        ordinary_roots=ordinary_roots,
-                        template_catalog=template_catalog,
-                        reviewed_by_card=reviewed_by_card,
-                        reviewed_parallels=reviewed_parallels,
-                        parallel_heavy_mode=parallel_heavy_mode,
-                        back_ocr_blob=back_ocr_blob,
-                        front_ocr_lines=all_front_ocr_lines,
-                        back_ocr_lines=all_back_ocr_lines,
-                        print_run_map=print_run_map,
-                        detected_serial_denom=effective_stamped_pr,
-                        card_attributes=attr_str,
-                        cmp_hint_subset=cmp_hint_sub,
-                        scan_front_desc=scan_front_desc,
-                        front_id_crop_img=scan_front_crop,
-                        back_id_crop_img=scan_back_crop,
-                        card_size_override=card_size_override,
-                        batch_dominant_subset_canon=batch_dom_sub_canon,
-                        vis_confirm_thresh=vis_confirm_thresh,
-                    )
-
-            chosen_sub = par_res["subset"]
-            if par_res["score"] > 0:
-                parallel_conf = round(float(par_res["score"]), 4)
-            if float(par_res.get("lifted_vis_sim") or 0.0) > confirmed_vis_sim:
-                confirmed_vis_sim = float(par_res["lifted_vis_sim"])
-            if par_res.get("clear_low_vis_sim"):
-                review_reasons = [r for r in review_reasons if r not in ("low_vis_sim", "tier3_reread")]
-                if not review_reasons and not outside_scope_filter:
-                    force_needs_review = False
-            top3_str = par_res["top3_str"]
-            if par_res["front_rel"]:
-                matched_tmpl_front = par_res["front_rel"]
-            if par_res["back_rel"]:
-                matched_tmpl_back = par_res["back_rel"]
-            ocr_reasons = f"{ocr_reasons}+{par_res['note']}".strip("+")
-            is_chosen_root = (
-                canonical_subset_key(chosen_sub, set_name) == "BASE"
-                or (
-                    canon_ins_root_card is not None
-                    and canonical_subset_key(chosen_sub, set_name) == canonical_subset_key(canon_ins_root_card, set_name)
-                )
-            )
-            if par_res["is_ambiguous"] and not is_chosen_root:
-                is_ambig = True
-                force_needs_review = True
-                review_reasons.append("parallel_ambiguous")
-            elif not par_res["is_ambiguous"] and not outside_scope_filter and (
-                is_chosen_root or par_res.get("clear_low_vis_sim") or bool(rescued_subset)
-            ):
-                if not review_reasons:
-                    force_needs_review = False
+        if scope_par_policy.get("bypass_parallel_inference"):
+            # Inserts / Base in scope without Parallels or Image Variation(s): preserve matched Base/Insert
+            # `chosen_sub` and bypass parallel inference completely (0s overhead, zero false parallels).
+            if eff_scope_rules_par and not _scope_sub_ok_fn(set_name, chosen_sub, eff_scope_rules_par):
+                chosen_sub = valid_subsets[0] if valid_subsets else "Base"
+            if "ScopeNoParallelBypass" not in ocr_reasons:
+                ocr_reasons = f"{ocr_reasons}+ScopeNoParallelBypass".strip("+")
+            is_confirmed_tier = (tier_tag == "T1_OCR_Lock") or str(tier_tag).startswith("T2_Visual")
+            if is_confirmed_tier and not force_needs_review:
                 is_ambig = False
         else:
-            is_confirmed_tier = (tier_tag == "T1_OCR_Lock") or str(tier_tag).startswith("T2_Visual")
-            is_chosen_root = (
-                canonical_subset_key(chosen_sub, set_name) == "BASE"
-                or (
-                    canon_ins_root_card is not None
+            # Hydrate any Set Library parallel reference images on disk for `(Set, Card_Number)` into `valid_subsets`
+            disk_parallel_refs = collect_reference_variants_for_card(
+                set_name, cnum_str, template_catalog=template_catalog, reviewed_by_card=reviewed_by_card
+            ) if (set_name and cnum_str and cnum_str != "0") else []
+            if eff_scope_rules_par and disk_parallel_refs:
+                disk_parallel_refs = [
+                    dv_r for dv_r in disk_parallel_refs
+                    if _scope_sub_ok_fn(set_name, str(dv_r.get("subset") or "Base"), eff_scope_rules_par)
+                ]
+            if disk_parallel_refs and not has_explicit_scope:
+                existing_canons = {canonical_subset_key(vs_e, set_name) for vs_e in valid_subsets}
+                for dv_r in disk_parallel_refs:
+                    dv_sub_r = str(dv_r.get("subset") or "").strip()
+                    if dv_sub_r and canonical_subset_key(dv_sub_r, set_name) not in existing_canons:
+                        if not any(_subset_tolerant_eq(dv_sub_r, vs_e, set_name) for vs_e in valid_subsets):
+                            valid_subsets.append(dv_sub_r)
+                            existing_canons.add(canonical_subset_key(dv_sub_r, set_name))
+
+        if not scope_par_policy.get("bypass_parallel_inference"):
+            has_base_in_valid = any(canonical_subset_key(s, set_name) == "BASE" for s in (valid_subsets or []))
+            is_insert_family_card = not has_base_in_valid
+            canon_ins_root_card: Optional[str] = None
+            if is_insert_family_card:
+                canon_ins_root_card = next((s for s in valid_subsets if s in (ordinary_roots or set())), None)
+                if canon_ins_root_card is None:
+                    try:
+                        from Core.parallel_inference import detect_canonical_insert_root
+
+                        canon_ins_root_card = detect_canonical_insert_root(valid_subsets)
+                    except Exception:
+                        canon_ins_root_card = None
+
+            is_non_root_card = (
+                canonical_subset_key(chosen_sub, set_name) != "BASE"
+                and not (
+                    canon_ins_root_card
                     and canonical_subset_key(chosen_sub, set_name) == canonical_subset_key(canon_ins_root_card, set_name)
                 )
             )
-            if is_confirmed_tier and is_chosen_root and not force_needs_review:
-                is_ambig = False
+            has_mini_or_ag_subs = any(
+                _is_unframed_mini_subset(s, set_name, template_catalog) or _is_ag_back_subset(s) or _is_brooklyn_back_subset(s)
+                for s in (valid_subsets or [])
+            )
+            bdr_probe = (
+                score_border_ring_parallel(
+                    scan_front_crop,
+                    subset_name=canon_ins_root_card or "Base",
+                    scan_already_cropped=True,
+                    is_insert_family=is_insert_family_card,
+                    is_canonical_insert_root=is_insert_family_card,
+                )
+                if len(valid_subsets) > 1
+                else {"is_colored_border": False}
+            )
+
+            # Check ALL Back & Front OCR tokens for stamped serial numbers BEFORE deciding parallel tournament
+            all_front_ocr_lines = (
+                list(working_ocr_bundle.get("header_norm") or [])
+                + list(working_ocr_bundle.get("header_inv") or [])
+                + list(working_ocr_bundle.get("corner_zoom") or [])
+            )
+            all_back_ocr_lines = (
+                list(working_ocr_bundle.get("full_lines") or [])
+                + list(working_ocr_bundle.get("ricoh_0deg") or [])
+            )
+            pre_sn_denom = stamped_pr or extract_stamped_serial_print_run(
+                front_img,
+                all_back_ocr_lines,
+                front_ocr_lines=all_front_ocr_lines,
+                scan_front_for_stamp=False,
+            )
+            has_numbered_valid_sub = any(
+                bool(
+                    _extract_subset_print_run_denom(
+                        s_chk,
+                        (print_run_map or {}).get((set_name, s_chk, norm(cnum_str)))
+                        or (print_run_map or {}).get((set_name, s_chk, cnum_str))
+                        or "",
+                    )
+                )
+                for s_chk in (valid_subsets or [])
+            ) or any(s_chk.strip().upper() == "GOLD" for s_chk in (valid_subsets or []))
+
+            has_parallel_variants = (len(valid_subsets) > 1) or (len(disk_parallel_refs) > 1)
+            is_tier2_matched = str(tier_tag).startswith("T2_") or t3_confirmed or t4_confirmed
+
+            # NEVER skip parallel detection whenever `(Set, Card_Number)` has parallel variants AND
+            # (`OCR >= 150` OR Tier-2 matched)—even in Stage-1 Fast ID and even when `vis_sim < 0.75`!
+            should_run_par_verify = (
+                len(valid_subsets) >= 1
+                and not bool(eff_locked_sub)
+                and (
+                    (has_parallel_variants and (ocr_score >= 150 or is_tier2_matched))
+                    or is_non_root_card
+                    or bool(rescued_subset)
+                    or bool(bdr_probe.get("is_colored_border") and has_parallel_variants)
+                    or bool(pre_sn_denom)
+                    or (card_geom["is_mini"] and has_mini_or_ag_subs)
+                    or (has_mini_or_ag_subs and (ag_back_ocr["has_ag_ad_text"] or ag_back_ocr["has_brooklyn_text"]))
+                )
+            )
+
+            effective_stamped_pr = pre_sn_denom
+            if (
+                should_run_par_verify
+                and not effective_stamped_pr
+                and has_numbered_valid_sub
+                and (
+                    bdr_probe.get("is_colored_border")
+                    or (0.0 < confirmed_vis_sim < t1_low_vis_flag)
+                    or parallel_heavy_mode
+                )
+            ):
+                effective_stamped_pr = extract_stamped_serial_print_run(
+                    front_img, all_back_ocr_lines, front_ocr_lines=all_front_ocr_lines, scan_front_for_stamp=True
+                )
+
+            par_res = None
+            if should_run_par_verify:
+                par_res = detect_parallel_variant(
+                    front_img=front_img,
+                    front_box=front_box,
+                    back_img=back_oriented,
+                    back_box=back_box,
+                    set_name=set_name,
+                    card_number=cnum_str,
+                    current_subset=chosen_sub,
+                    valid_subsets=valid_subsets,
+                    ordinary_roots=ordinary_roots,
+                    template_catalog=template_catalog,
+                    reviewed_by_card=reviewed_by_card,
+                    reviewed_parallels=reviewed_parallels,
+                    parallel_heavy_mode=eff_parallel_heavy,
+                    parallel_heavy_stack=eff_parallel_heavy,
+                    back_ocr_blob=back_ocr_blob,
+                    front_ocr_lines=all_front_ocr_lines,
+                    back_ocr_lines=all_back_ocr_lines,
+                    print_run_map=print_run_map,
+                    detected_serial_denom=effective_stamped_pr,
+                    card_attributes=attr_str,
+                    cmp_hint_subset=cmp_hint_sub,
+                    scan_front_desc=scan_front_desc,
+                    front_id_crop_img=scan_front_crop,
+                    back_id_crop_img=scan_back_crop,
+                    holder_type=holder_type,
+                    source_hint=source_hint,
+                    card_size_override=card_size_override,
+                    batch_dominant_subset_canon=batch_dom_sub_canon,
+                    rescued_subset=rescued_subset,
+                    rescued_sim=confirmed_vis_sim if rescued_subset else 0.0,
+                    base_vis_sim=base_tested_sim_val if base_tested_sim_val > 0 else confirmed_vis_sim,
+                    vis_confirm_thresh=vis_confirm_thresh,
+                    disk_parallel_refs=disk_parallel_refs,
+                    team_name=team_name,
+                    excluded_identities=excluded_identities,
+                    scope_filters=eff_scope_rules_par,
+                )
+
+                # Escape Hatch for stray excluded-Base cards inside a parallel-only set scope
+                full_card_subs = list(
+                    base_parallels_map.get((set_name, norm(cnum_str), norm(player_name)))
+                    or base_parallels_map.get((set_name, cnum_str, player_name))
+                    or []
+                )
+                if (
+                    has_explicit_scope
+                    and not outside_scope_filter
+                    and _scope_escape_gate_fn(
+                        True,
+                        foreign_cmp_exact=cmp_foreign_exact,
+                        ocr_score=ocr_score,
+                        id_vis_sim=confirmed_vis_sim,
+                    )
+                    and len(full_card_subs) > len(valid_subsets)
+                    and any(canonical_subset_key(fs, set_name) == "BASE" for fs in full_card_subs)
+                    and not has_base_in_valid
+                    and not bdr_probe.get("is_colored_border")
+                    and not effective_stamped_pr
+                    and (par_res["score"] <= 0.0 or par_res["is_ambiguous"])
+                ):
+                    outside_scope_filter = True
+                    force_needs_review = True
+                    if "outside_scope_filter" not in review_reasons:
+                        review_reasons.insert(0, "outside_scope_filter")
+                    if allow_scope_escape_hatch:
+                        valid_subsets = full_card_subs
+                        par_res = detect_parallel_variant(
+                            front_img=front_img,
+                            front_box=front_box,
+                            back_img=back_oriented,
+                            back_box=back_box,
+                            set_name=set_name,
+                            card_number=cnum_str,
+                            current_subset="Base",
+                            valid_subsets=valid_subsets,
+                            ordinary_roots=ordinary_roots,
+                            template_catalog=template_catalog,
+                            reviewed_by_card=reviewed_by_card,
+                            reviewed_parallels=reviewed_parallels,
+                            parallel_heavy_mode=parallel_heavy_mode,
+                            back_ocr_blob=back_ocr_blob,
+                            front_ocr_lines=all_front_ocr_lines,
+                            back_ocr_lines=all_back_ocr_lines,
+                            print_run_map=print_run_map,
+                            detected_serial_denom=effective_stamped_pr,
+                            card_attributes=attr_str,
+                            cmp_hint_subset=cmp_hint_sub,
+                            scan_front_desc=scan_front_desc,
+                            front_id_crop_img=scan_front_crop,
+                            back_id_crop_img=scan_back_crop,
+                            card_size_override=card_size_override,
+                            batch_dominant_subset_canon=batch_dom_sub_canon,
+                            vis_confirm_thresh=vis_confirm_thresh,
+                        )
+
+                chosen_sub = par_res["subset"]
+                if par_res["score"] > 0:
+                    parallel_conf = round(float(par_res["score"]), 4)
+                if float(par_res.get("lifted_vis_sim") or 0.0) > confirmed_vis_sim:
+                    confirmed_vis_sim = float(par_res["lifted_vis_sim"])
+                if par_res.get("clear_low_vis_sim"):
+                    review_reasons = [r for r in review_reasons if r not in ("low_vis_sim", "tier3_reread")]
+                    if not review_reasons and not outside_scope_filter:
+                        force_needs_review = False
+                top3_str = par_res["top3_str"]
+                if par_res["front_rel"]:
+                    matched_tmpl_front = par_res["front_rel"]
+                if par_res["back_rel"]:
+                    matched_tmpl_back = par_res["back_rel"]
+                ocr_reasons = f"{ocr_reasons}+{par_res['note']}".strip("+")
+                is_chosen_root = (
+                    canonical_subset_key(chosen_sub, set_name) == "BASE"
+                    or (
+                        canon_ins_root_card is not None
+                        and canonical_subset_key(chosen_sub, set_name) == canonical_subset_key(canon_ins_root_card, set_name)
+                    )
+                )
+                if par_res["is_ambiguous"] and not is_chosen_root:
+                    is_ambig = True
+                    force_needs_review = True
+                    review_reasons.append("parallel_ambiguous")
+                elif not par_res["is_ambiguous"] and not outside_scope_filter and (
+                    is_chosen_root or par_res.get("clear_low_vis_sim") or bool(rescued_subset)
+                ):
+                    if not review_reasons:
+                        force_needs_review = False
+                    is_ambig = False
+            else:
+                is_confirmed_tier = (tier_tag == "T1_OCR_Lock") or str(tier_tag).startswith("T2_Visual")
+                is_chosen_root = (
+                    canonical_subset_key(chosen_sub, set_name) == "BASE"
+                    or (
+                        canon_ins_root_card is not None
+                        and canonical_subset_key(chosen_sub, set_name) == canonical_subset_key(canon_ins_root_card, set_name)
+                    )
+                )
+                if is_confirmed_tier and is_chosen_root and not force_needs_review:
+                    is_ambig = False
 
     dt_par = time.perf_counter() - t_par_start
     phase_timings["parallel"] = round(dt_par, 3)
@@ -13645,6 +13703,7 @@ def detect_parallel_variant(
     source_hint: str = "",
     team_name: str = "",
     excluded_identities: Any = None,
+    scope_filters: Any = None,
 ) -> dict:
     """
     Upgraded Stage-1 & Toploader-aware parallel variant detector:
@@ -13868,6 +13927,11 @@ def detect_parallel_variant(
                         mapped_sub = vs_cand
                         break
             d_ref["mapped_subset"] = mapped_sub
+            if scope_filters:
+                from Core.scope_filters import is_set_subset_allowed_by_scope as _det_scope_ok_fn
+
+                if not _det_scope_ok_fn(set_name, mapped_sub, scope_filters):
+                    continue
             if canonical_subset_key(mapped_sub, set_name) in s1_vetoed_canons:
                 continue
             if not eff_sn and all(canonical_subset_key(mapped_sub, set_name) != canonical_subset_key(x, set_name) for x in narrowed_subs):
