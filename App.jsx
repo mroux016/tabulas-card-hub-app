@@ -26821,6 +26821,51 @@ function App() {
   const [activeToasts, setActiveToasts] = useState([]);
   const notifContainerRef = useRef(null);
 
+  const pushNotification = useCallback((title, message, category = 'System', severity = 'info', extra = {}) => {
+    const nowMs = Date.now();
+    const id = `NTF-${nowMs}-${Math.floor(Math.random() * 1000)}`;
+    const ts = new Date().toISOString().replace('T', ' ').slice(0, 19);
+    const sevLow = String(severity || 'info').toLowerCase();
+    // Errors and warnings ALWAYS route to the notification bell/inbox
+    const isToastOnly = Boolean(extra && (extra.toastOnly || extra.toast_only)) && sevLow !== 'error' && sevLow !== 'warning';
+    const obj = {
+      Notification_ID: id,
+      Timestamp: ts,
+      Category: category,
+      Title: title,
+      Message: message,
+      Severity: severity,
+      Cleared: 'False',
+      Toast_Only: isToastOnly ? 'True' : 'False',
+      Inbox: isToastOnly ? 'False' : 'True',
+      ...extra,
+      toast_only: isToastOnly,
+      inbox: !isToastOnly,
+    };
+    setActiveToasts((prev) => {
+      const nextCount = Math.min(3, prev.length + 1);
+      const baseTtl = isToastOnly
+        ? (nextCount >= 3 ? 2000 : nextCount === 2 ? 2600 : 3500)
+        : (nextCount >= 3 ? 2000 : nextCount === 2 ? 2800 : 4000);
+      const errBonus = nextCount >= 3 ? 1000 : nextCount === 2 ? 1000 : 1200;
+      const newTtl = extra?.ActionType === 'restart_app' ? 15000 : (sevLow === 'error' ? baseTtl + errBonus : baseTtl);
+      const acceleratedPrev = prev.map((t) => {
+        if (t.ActionType === 'restart_app') return t;
+        const capForT = t.Severity === 'error' ? baseTtl + errBonus : baseTtl;
+        const capExp = Math.max(nowMs + 450, (t._createdAt || nowMs) + capForT);
+        return { ...t, _expiresAt: Math.min(t._expiresAt || capExp, capExp) };
+      });
+      const newToast = { ...obj, _createdAt: nowMs, _expiresAt: nowMs + newTtl };
+      return [newToast, ...acceleratedPrev].slice(0, 3);
+    });
+    setNotificationHistory((prev) => [obj, ...prev]);
+    if (!isToastOnly) {
+      setNotifications((prev) => [obj, ...prev]);
+    }
+    fetch(`${NODE_API_BASE}/notifications`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(obj) })
+      .catch((err) => console.warn('Notification log mirror failed:', err));
+  }, []);
+
   const [backendConnected, setBackendConnected] = useState(null);
   const [inventory, setInventory] = useState([]);
   const [inventoryDirty, setInventoryDirty] = useState(false);
@@ -29331,51 +29376,6 @@ function App() {
       .then((r) => r.json())
       .then((d) => d && !d.error && setComputeStatus(d))
       .catch(() => {});
-  };
-
-  const pushNotification = (title, message, category = 'System', severity = 'info', extra = {}) => {
-    const nowMs = Date.now();
-    const id = `NTF-${nowMs}-${Math.floor(Math.random() * 1000)}`;
-    const ts = new Date().toISOString().replace('T', ' ').slice(0, 19);
-    const sevLow = String(severity || 'info').toLowerCase();
-    // Errors and warnings ALWAYS route to the notification bell/inbox
-    const isToastOnly = Boolean(extra && (extra.toastOnly || extra.toast_only)) && sevLow !== 'error' && sevLow !== 'warning';
-    const obj = {
-      Notification_ID: id,
-      Timestamp: ts,
-      Category: category,
-      Title: title,
-      Message: message,
-      Severity: severity,
-      Cleared: 'False',
-      Toast_Only: isToastOnly ? 'True' : 'False',
-      Inbox: isToastOnly ? 'False' : 'True',
-      ...extra,
-      toast_only: isToastOnly,
-      inbox: !isToastOnly,
-    };
-    setActiveToasts((prev) => {
-      const nextCount = Math.min(3, prev.length + 1);
-      const baseTtl = isToastOnly
-        ? (nextCount >= 3 ? 2000 : nextCount === 2 ? 2600 : 3500)
-        : (nextCount >= 3 ? 2000 : nextCount === 2 ? 2800 : 4000);
-      const errBonus = nextCount >= 3 ? 1000 : nextCount === 2 ? 1000 : 1200;
-      const newTtl = extra?.ActionType === 'restart_app' ? 15000 : (sevLow === 'error' ? baseTtl + errBonus : baseTtl);
-      const acceleratedPrev = prev.map((t) => {
-        if (t.ActionType === 'restart_app') return t;
-        const capForT = t.Severity === 'error' ? baseTtl + errBonus : baseTtl;
-        const capExp = Math.max(nowMs + 450, (t._createdAt || nowMs) + capForT);
-        return { ...t, _expiresAt: Math.min(t._expiresAt || capExp, capExp) };
-      });
-      const newToast = { ...obj, _createdAt: nowMs, _expiresAt: nowMs + newTtl };
-      return [newToast, ...acceleratedPrev].slice(0, 3);
-    });
-    setNotificationHistory((prev) => [obj, ...prev]);
-    if (!isToastOnly) {
-      setNotifications((prev) => [obj, ...prev]);
-    }
-    fetch(`${NODE_API_BASE}/notifications`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(obj) })
-      .catch((err) => console.warn('Notification log mirror failed:', err));
   };
 
   const handleCopyNotification = (notif, e) => {
@@ -35188,7 +35188,7 @@ function App() {
                           confirmClearBatchName={confirmClearBatchName}
                           setConfirmClearBatchName={setConfirmClearBatchName}
                           filteredBatchCards={filteredBatchCards}
-                          dynamicSets={dynamicSets}
+                          dynamicSets={dynamicSetsNewestFirst}
                           skin={skin}
                         />
                       )}
@@ -44187,7 +44187,7 @@ function App() {
                   <DevToolsPackOddsPanel
                     skin={skin}
                     pushNotification={pushNotification}
-                    dynamicSets={dynamicSets}
+                    dynamicSets={dynamicSetsNewestFirst}
                   />
 
                   {/* SECTION 2: MEMORY & CACHE / SHUTDOWN */}

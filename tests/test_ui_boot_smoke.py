@@ -1,0 +1,449 @@
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+import threading
+import webbrowser
+from pathlib import Path
+from typing import Any
+
+import pandas as pd
+import pytest
+
+import cli
+import Core.app_version as app_version
+import Core.config as core_config
+import Core.database as core_database
+import Core.health_checks as health_checks
+import Core.label_engine as label_engine
+import Core.pack_odds_engine as pack_odds_engine
+import Core.sales_engine as sales_engine
+import Core.scraper_engine as scraper_engine
+import Core.secret_vault as secret_vault
+import Core.valuation_engine as valuation_engine
+import Core.valuation_store as valuation_store
+import launch_tabulas_hub as hub
+
+
+class _MockHttpResp:
+    def __init__(self, status_code: int = 200, payload: Any = None, text: str = "") -> None:
+        self.status_code = status_code
+        self.ok = 200 <= status_code < 400
+        self._payload = payload
+        self.text = text if text else (json.dumps(payload) if payload is not None else "")
+        self.content = self.text.encode("utf-8")
+        self.headers = {"Content-Type": "application/json"}
+
+    def json(self) -> Any:
+        if self._payload is not None:
+            return self._payload
+        return json.loads(self.text or "{}")
+
+
+def _seed_isolated_ui_smoke_dataset(base_dir: Path, set_lib: Path) -> dict[str, Path]:
+    inv_dir = base_dir / "Data" / "Inventory_Management"
+    chk_dir = base_dir / "Data" / "Checklists_and_Resources"
+    set_chk_dir = chk_dir / "Set_Checklists"
+    bk_dir = base_dir / "Data" / "Bookkeeping"
+    sales_dir = base_dir / "Data" / "Sales_Hub"
+    col_dir = base_dir / "Data" / "Collection"
+    settings_dir = base_dir / "Data" / "Settings"
+    cache_sys = base_dir / "Cache" / "System"
+    cache_chk = base_dir / "Cache" / "Checklists"
+    cache_sales = base_dir / "Cache" / "Sales_and_Market"
+    logs_dir = base_dir / "Logs" / "Logs"
+    batches_dir = set_lib / "Unprocessed_Cards" / "Batches"
+    batch_dir = batches_dir / "Smoke_Batch_001"
+    incoming_dir = set_lib / "Unprocessed_Cards" / "Incoming_Scans"
+    raw_dir = set_lib / "Unprocessed_Cards" / "Raw_Scans"
+    splitter_dir = set_lib / "Unprocessed_Cards" / "Splitter_Staging"
+    reviewed_dir = set_lib / "_My_Collection"
+    ref_dir = set_lib / "Reference_Library"
+
+    for d in (
+        inv_dir,
+        chk_dir,
+        set_chk_dir,
+        bk_dir,
+        sales_dir,
+        col_dir,
+        settings_dir,
+        cache_sys,
+        cache_chk,
+        cache_sales,
+        logs_dir,
+        batch_dir,
+        incoming_dir,
+        raw_dir,
+        splitter_dir,
+        reviewed_dir,
+        ref_dir,
+    ):
+        d.mkdir(parents=True, exist_ok=True)
+
+    inv_file = inv_dir / "Inventory.csv"
+    pd.DataFrame(
+        [
+            {
+                "SKU": "100001",
+                "Set": "2026 Topps Baseball",
+                "Subset_Parallel": "Base",
+                "Card_Number": "1",
+                "Player": "Aaron Judge",
+                "Team": "New York Yankees",
+                "Attributes": "",
+                "Print_Run": "",
+                "Status": "In Stock",
+                "Hold_Tag": "For Sale",
+                "Market_Value": "2.50",
+            }
+        ]
+    ).to_csv(inv_file, index=False, encoding="utf-8-sig")
+
+    chk_file = chk_dir / "Master_Checklist.csv"
+    pd.DataFrame(
+        [
+            {
+                "Set": "2026 Topps Baseball",
+                "Year": "2026",
+                "Sport": "Baseball",
+                "Subset_Parallel": "Base",
+                "Card_Number": "1",
+                "Player": "Aaron Judge",
+                "Team": "New York Yankees",
+                "Attributes": "",
+                "Print_Run": "",
+                "CID": "1001",
+                "SID": "400001",
+            }
+        ]
+    ).to_csv(chk_file, index=False, encoding="utf-8-sig")
+
+    dir_file = chk_dir / "TCDB_Set_Directory.csv"
+    pd.DataFrame(
+        [
+            {
+                "Sport": "Baseball",
+                "Year": "2026",
+                "Set_Name": "2026 Topps Baseball",
+                "SID": "400001",
+                "URL": "https://www.tcdb.com/ViewSet.cfm/sid/400001/2026-Topps",
+                "Release_Date": "2026-02-12",
+            }
+        ]
+    ).to_csv(dir_file, index=False, encoding="utf-8-sig")
+
+    exp_file = bk_dir / "Expenses.csv"
+    pd.DataFrame(columns=["ID", "Date", "Category", "Vendor", "Description", "Set Scope", "Cost"]).to_csv(
+        exp_file, index=False, encoding="utf-8-sig"
+    )
+
+    sold_file = sales_dir / "Sold_Cards.csv"
+    pd.DataFrame(columns=core_config.SOLD_CARDS_CSV_COLUMNS).to_csv(
+        sold_file, index=False, encoding="utf-8-sig"
+    )
+
+    (cache_chk / "tracked_sets.json").write_text("[]", encoding="utf-8")
+    (cache_chk / "tcdb_set_cart.json").write_text("[]", encoding="utf-8")
+
+    man_cols = list(core_config.BATCH_MANIFEST_COLUMNS) + ["Stack_ID", "Stack_Role", "Stack_Count", "Stack_Seq"]
+    b_row = {c: "" for c in man_cols}
+    b_row.update(
+        {
+            "Scan_Order": "1",
+            "SKU": "2000001",
+            "Status": "In Stock",
+            "Hold_Tag": "For Sale",
+            "Needs_Review": "False",
+            "Set": "2026 Topps Baseball",
+            "Subset_Parallel": "Base",
+            "Card_Number": "1",
+            "Player": "Aaron Judge",
+            "Team": "New York Yankees",
+            "Front_File": "2000001_F.png",
+            "Back_File": "2000001_B.png",
+            "Stack_ID": "STK_SMOKE_1",
+            "Stack_Role": "leader",
+            "Stack_Count": "1",
+            "Stack_Seq": "1",
+        }
+    )
+    pd.DataFrame([b_row]).to_csv(batch_dir / "Batch_Manifest.csv", index=False, encoding="utf-8-sig")
+
+    return {
+        "inv_file": inv_file,
+        "chk_file": chk_file,
+        "dir_file": dir_file,
+        "exp_file": exp_file,
+        "sold_file": sold_file,
+    }
+
+
+@pytest.fixture()
+def isolated_ui_boot_server(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    base_dir = tmp_path / "Base"
+    set_lib = tmp_path / "SetLib"
+    arc_dir = tmp_path / "Archive"
+    vault_dir = tmp_path / "Vault"
+    sandbox_dir = tmp_path / "SandboxData"
+    vendor_dest = base_dir / "Cache" / "System" / "vendor_js"
+    for d in (
+        base_dir,
+        set_lib,
+        arc_dir,
+        vault_dir,
+        sandbox_dir,
+        vendor_dest,
+        base_dir / "Downloads",
+        base_dir / "Cache" / "Checklists" / "Checkpoints",
+        arc_dir / "Raw_Scans",
+        arc_dir / "Committed_Batches",
+    ):
+        d.mkdir(parents=True, exist_ok=True)
+
+    # Copy local cached React/ReactDOM/Babel vendor scripts BEFORE monkeypatching path constants
+    for vname in ("react.production.min.js", "react-dom.production.min.js", "babel.min.js"):
+        vp = hub._find_cached_vendor_script(vname)
+        if vp is None or not vp.is_file():
+            pytest.skip(f"Cached vendor script {vname} not present locally")
+        shutil.copy2(vp, vendor_dest / vname)
+
+    monkeypatch.setenv("CARDS_BASE_DIR", str(base_dir))
+    monkeypatch.setenv("TABULAS_SET_LIBRARY_DIR", str(set_lib))
+    monkeypatch.setenv("TABULAS_ARCHIVE_DIR", str(arc_dir))
+    monkeypatch.setenv("TABULAS_TEST_VAULT_DIR", str(vault_dir))
+    monkeypatch.setenv("TABULAS_LEGACY_ARCHIVE_DIR", "NONE")
+    monkeypatch.setenv("TABULAS_DISABLE_HEALTH_NET_PROBES", "1")
+
+    seeded = _seed_isolated_ui_smoke_dataset(base_dir, set_lib)
+    secret_vault.clear_all_mobile_sessions()
+    pack_odds_engine.clear_pack_odds_cache()
+
+    path_overrides = {
+        "BASE_DIR": base_dir,
+        "HUB_DIR": base_dir,
+        "DATA_DIR": base_dir / "Data",
+        "CACHE_DIR": base_dir / "Cache",
+        "CACHE_SYSTEM_DIR": base_dir / "Cache" / "System",
+        "CACHE_CHECKLISTS_DIR": base_dir / "Cache" / "Checklists",
+        "CACHE_CHECKPOINTS_DIR": base_dir / "Cache" / "Checklists" / "Checkpoints",
+        "DOWNLOADED_FILES_DIR": base_dir / "Downloads",
+        "SETTINGS_DIR": base_dir / "Data" / "Settings",
+        "APP_MODE_FILE": base_dir / "Cache" / "System" / "app_mode.json",
+        "SANDBOX_DATA_DIR": sandbox_dir,
+        "LOGS_DIR": base_dir / "Cache" / "System",
+        "LOGS_ROOT_DIR": base_dir / "Logs",
+        "DAILY_LOGS_ROOT": base_dir / "Logs" / "Logs",
+        "RUNTIME_DIR": base_dir / "Cache" / "System",
+        "INVENTORY_DIR": base_dir / "Data" / "Inventory_Management",
+        "INVENTORY_FILE": seeded["inv_file"],
+        "LABELS_OUTPUT_DIR": base_dir / "Data" / "Inventory_Management" / "Labels",
+        "CHECKLIST_DIR": base_dir / "Data" / "Checklists_and_Resources",
+        "CHECKLIST_PATH": seeded["chk_file"],
+        "SET_CHECKLISTS_DIR": base_dir / "Data" / "Checklists_and_Resources" / "Set_Checklists",
+        "MASTER_DIRECTORY_CSV_FILE": seeded["dir_file"],
+        "EXPENSES_CSV_FILE": seeded["exp_file"],
+        "EXPENSES_PRICING_CONFIG_FILE": base_dir / "Cache" / "Sales_and_Market" / "pricing_strategy.json",
+        "SOLD_CARDS_CSV": seeded["sold_file"],
+        "LISTING_DRAFTS_FILE": base_dir / "Data" / "Sales_Hub" / "Listing_Drafts.csv",
+        "MARKET_COMPS_CACHE_FILE": base_dir / "Data" / "Sales_Hub" / "Market_Comps.csv",
+        "MARKET_ALERTS_FILE": base_dir / "Cache" / "Sales_and_Market" / "market_alerts.json",
+        "MARKET_SETTINGS_FILE": base_dir / "Cache" / "Sales_and_Market" / "market_alert_settings.json",
+        "RECOMMENDED_LOTS_FILE": base_dir / "Cache" / "Sales_and_Market" / "recommended_lots.json",
+        "CARD_LEVEL_TARGETS_FILE": base_dir / "Cache" / "Sales_and_Market" / "card_level_targets.json",
+        "COLLECTION_HISTORY_FILE": base_dir / "Data" / "Collection" / "Collection_Value_History.csv",
+        "TRACKING_FILE": base_dir / "Cache" / "Checklists" / "tracked_sets.json",
+        "SET_CART_JSON_FILE": base_dir / "Cache" / "Checklists" / "tcdb_set_cart.json",
+        "SET_LIBRARY_ROOT": set_lib,
+        "BATCHES_DIR": set_lib / "Unprocessed_Cards" / "Batches",
+        "INPUT_PATH": set_lib / "Unprocessed_Cards" / "Incoming_Scans",
+        "FALLBACK_SCAN_PATH": set_lib / "Unprocessed_Cards" / "Raw_Scans",
+        "SPLITTER_STAGING_DIR": set_lib / "Unprocessed_Cards" / "Splitter_Staging",
+        "REVIEWED_CARDS_DIR": set_lib / "_My_Collection",
+        "REFERENCE_TEMPLATES_DIR": set_lib / "Reference_Library",
+        "SET_LIBRARY_DIR": set_lib / "Reference_Library",
+        "ARCHIVE_DIR": arc_dir,
+        "ARCHIVE_SCAN_PATH": arc_dir / "Raw_Scans",
+        "PROCESSED_ARCHIVE_DIR": arc_dir / "Committed_Batches",
+    }
+    for mod in (
+        core_config,
+        core_database,
+        cli,
+        hub,
+        label_engine,
+        sales_engine,
+        scraper_engine,
+        pack_odds_engine,
+        health_checks,
+    ):
+        for attr_k, attr_v in path_overrides.items():
+            if hasattr(mod, attr_k):
+                monkeypatch.setattr(mod, attr_k, attr_v)
+
+    val_db_path = base_dir / "Cache" / "System" / "valuation_cache.sqlite3"
+    monkeypatch.setattr(hub, "_DEFAULT_VALUATION_DB_PATH", val_db_path)
+    monkeypatch.setattr(valuation_store, "DEFAULT_VALUATION_DB_PATH", val_db_path, raising=False)
+    if hasattr(valuation_engine, "DEFAULT_VALUATION_DB_PATH"):
+        monkeypatch.setattr(valuation_engine, "DEFAULT_VALUATION_DB_PATH", val_db_path)
+
+    import requests
+
+    def _mock_http_dispatch(*_args: Any, **_kwargs: Any) -> _MockHttpResp:
+        return _MockHttpResp(200, {"ok": True})
+
+    monkeypatch.setattr(requests, "get", _mock_http_dispatch)
+    monkeypatch.setattr(requests, "post", _mock_http_dispatch)
+    monkeypatch.setattr(requests.Session, "request", _mock_http_dispatch)
+    monkeypatch.setattr(webbrowser, "open", lambda *_a, **_kw: True)
+    monkeypatch.setattr(os, "_exit", lambda _code=0: None)
+    monkeypatch.setattr(
+        cli,
+        "start_or_queue_background_job",
+        lambda **kw: {
+            "queued": False,
+            "started": True,
+            "lane": kw.get("lane") or "slot_1",
+            "job_id": "mock_ui_boot_smoke",
+            "job_type": kw.get("job_type", "mock"),
+        },
+    )
+
+    class _DummyPopen:
+        pid = 88889
+        returncode = 0
+
+        def __init__(self, *_a: Any, **_kw: Any) -> None:
+            pass
+
+        def poll(self) -> int:
+            return 0
+
+        def wait(self, timeout: Any = None) -> int:
+            return 0
+
+        def communicate(self, input: Any = None, timeout: Any = None) -> tuple[bytes, bytes]:
+            return (b"", b"")
+
+    monkeypatch.setattr(subprocess, "Popen", _DummyPopen)
+
+    def _clear_caches() -> None:
+        with hub._MEM_CACHE_LOCK:
+            hub._INV_MEM_CACHE["mtime"] = -1.0
+            hub._INV_MEM_CACHE["rows"] = []
+            hub._INV_META_MTIME_CACHE["mtime"] = -1.0
+            hub._INV_META_MTIME_CACHE["map"] = {}
+            hub._DIR_MEM_CACHE["mtime"] = -1.0
+            hub._CHK_MASTER_CACHE["mtime"] = -1.0
+            hub._CHK_SET_CACHE.clear()
+        pack_odds_engine.clear_pack_odds_cache()
+        secret_vault.clear_all_mobile_sessions()
+
+    _clear_caches()
+    server = hub._QuietThreadingHTTPServer(("127.0.0.1", 0), hub._TabulasPythonApiAndReactHandler)
+    port = int(server.server_address[1])
+    assert port != 5000, "UI boot smoke test must never bind live port 5000"
+    srv_thread = threading.Thread(target=server.serve_forever, daemon=True)
+    srv_thread.start()
+
+    try:
+        yield {"base_url": f"http://127.0.0.1:{port}", "port": port}
+    finally:
+        server.shutdown()
+        server.server_close()
+        _clear_caches()
+
+
+def test_ui_boot_smoke_renders_cleanly_without_errors(isolated_ui_boot_server: dict[str, Any]) -> None:
+    """
+    Loads `/` from an isolated ephemeral-port Hub server in headless Chromium, compiles App.jsx via
+    live @babel/standalone, and asserts zero uncaught page errors, zero React Root Render Errors,
+    and clean UI shell mount with the expected version marker (`0.29.0-beta.11`).
+    """
+    playwright_sync = pytest.importorskip("playwright.sync_api")
+    chrome_exe = Path(r"C:\Program Files\Google\Chrome\Application\chrome.exe")
+    edge_exe = Path(r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe")
+    browser_exe = chrome_exe if chrome_exe.exists() else (edge_exe if edge_exe.exists() else None)
+
+    base_url = str(isolated_ui_boot_server["base_url"])
+    expected_version = str(app_version.APP_VERSION).strip()
+    assert expected_version == "0.29.0-beta.11"
+
+    page_errors: list[str] = []
+    console_errors: list[str] = []
+    client_error_reports: list[str] = []
+
+    with playwright_sync.sync_playwright() as p:
+        launch_kwargs: dict[str, Any] = {"headless": True}
+        if browser_exe is not None:
+            launch_kwargs["executable_path"] = str(browser_exe)
+        browser = p.chromium.launch(**launch_kwargs)
+        try:
+            context = browser.new_context(viewport={"width": 1440, "height": 900})
+
+            def _route_handler(route) -> None:
+                url = route.request.url
+                if url.startswith(base_url):
+                    route.continue_()
+                    return
+                if "tailwindcss" in url or url.endswith(".js"):
+                    route.fulfill(status=200, content_type="application/javascript; charset=utf-8", body="")
+                    return
+                route.fulfill(status=204, body="")
+
+            context.route("**/*", _route_handler)
+            page = context.new_page()
+            page.on("pageerror", lambda err: page_errors.append(str(err)))
+            page.on(
+                "console",
+                lambda msg: console_errors.append(msg.text)
+                if msg.type == "error" and "Failed to load resource" not in msg.text
+                else None,
+            )
+            page.on(
+                "request",
+                lambda req: client_error_reports.append(req.post_data or req.url)
+                if req.method == "POST" and "/api/client-error" in req.url
+                else None,
+            )
+
+            page.goto(f"{base_url}/", wait_until="domcontentloaded", timeout=30000)
+            page.wait_for_function(
+                """() => {
+                    const root = document.getElementById('root');
+                    if (!root) return false;
+                    const txt = root.innerText || '';
+                    if (txt.includes('React Root Render Error') || document.getElementById('tabulas-fatal-diag')) return true;
+                    return txt.includes('Tabulas') && !txt.includes('Compiling UI bundle...');
+                }""",
+                timeout=30000,
+            )
+            page.wait_for_timeout(500)
+
+            root_text = page.evaluate("() => (document.getElementById('root')?.innerText || '')")
+            assert "React Root Render Error" not in root_text, f"React Root Render Error shown:\n{root_text[:800]}"
+            assert not page.evaluate("() => Boolean(document.getElementById('tabulas-fatal-diag'))")
+            assert page_errors == [], f"Uncaught page errors: {page_errors}"
+            assert console_errors == [], f"Console errors: {console_errors}"
+            assert client_error_reports == [], f"Client error reports sent: {client_error_reports}"
+            assert "Tabulas" in root_text
+            assert expected_version in root_text
+
+            # Smoke-navigate into Batch Scan Processor (exercises Step1BToolbar + dynamicSetsNewestFirst)
+            # and Checklist Builder (exercises Tracked Sets health & handlers).
+            for nav_label in ("Batch Scan Processor", "Checklist Builder"):
+                btn = page.locator(f"button:has-text('{nav_label}')").first
+                if btn.count() > 0 and btn.is_visible():
+                    btn.click()
+                    page.wait_for_timeout(300)
+                    nav_root_text = page.evaluate("() => (document.getElementById('root')?.innerText || '')")
+                    assert "React Root Render Error" not in nav_root_text, (
+                        f"React Root Render Error after clicking {nav_label}:\n{nav_root_text[:800]}"
+                    )
+                    assert page_errors == [], f"Uncaught page errors after {nav_label}: {page_errors}"
+                    assert console_errors == [], f"Console errors after {nav_label}: {console_errors}"
+                    assert client_error_reports == [], f"Client errors after {nav_label}: {client_error_reports}"
+        finally:
+            browser.close()
